@@ -1,598 +1,444 @@
-//! Structure BSPs as preview geometry: the native decode or the JMS/ASS scene, its portals and collision.
+//! Structure BSPs as display geometry: their drawn meshes, each where it is
+//! placed, or their ASS scene; the cluster portals and the collision.
 
-use crate::models::models::LoadedRenderModel;
-use crate::models::models::{RenderModelLayer, RenderModelBatch, RenderModelMaterial, RenderModelVertex};
-use blam_tags::{TagFieldData, TagFile, TagStruct};
-use crate::render::render_error_report::append_model_errors;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use blam_tags::game::Game;
+use blam_tags::geometry::{CollisionEdge, collision_ring};
+use blam_tags::math::RealMatrix4x3;
+use blam_tags::math::matrix_math::{frame, transform_point};
+use blam_tags::math::real_math::{IDENTITY3, basis_apply};
+use blam_tags::render_geometry::{GeometryParams, RenderGeometry};
+use blam_tags::render_model::{GeometryPartType, RenderMeshPart};
+use blam_tags::{AssFile, Column, JmsFile, Reads, TagBlock, TagFile, TagLoadError, TagStruct, Want};
+use blam_tags_definitions::runtime::TagReference;
+
 use super::ass_scene::ass_scene_geometry;
 use super::{
-    Overflow, PORTAL_COLOR, append_jms_collision_by_material, empty_preview,
-    ensure_region, face_normal, finish_geometry, point, push_collision_surface_batches,
-    push_derived_batch,
+    Corner, DEFAULT_PERMUTATION, MeshBuilder, PORTAL_COLOR, PORTAL_REGION, RENDER_REGION, append_jms_collision_by_material,
+    nothing_to_show, object_of_mesh, push_fan,
 };
-use crate::models::render_models::{part_indices, push_vertices, valid_triangles};
-use crate::models::render_models::part_draws;
-use blam_tags::geometry::{CompressionBounds, read_compression_bounds_at};
-use blam_tags::math::RealVector3d;
-use blam_tags::render_model::extract_sbsp_render_geometry_meshes;
-use blam_tags::{AssFile, JmsFile};
-use std::collections::HashMap;
+use crate::models::models::{LoadedObject, LoadedRenderModel, RenderModelBatch, RenderModelLayer, RenderModelMaterial, RenderModelVertex};
+use crate::render::render_error_report::append_model_errors;
+use crate::structures::structures::StructureBspModel;
+use crate::tag_files::Tags;
 
-/// A structure BSP's geometry, per engine: H3-family and H2 through the ASS
-/// scene builders, H1 through its JMS render/collision extractors.
-/// `render_only` drops the collision/portal/weather layers — the scenario
-/// composite wants just the visible world. A layer that will not decode,
-/// though the BSP draws, goes into `notes`.
-pub fn structure_bsp_geometry(
-    tag: &TagFile,
-    render_only: bool,
-    notes: &mut Vec<String>,
-) -> Result<LoadedRenderModel, String> {
-    let mut preview = match blam_tags::game::Game::of(tag) {
-        blam_tags::game::Game::Halo1 => {
-            let mut preview = structure_bsp_geometry_halo1(tag)?;
-            if !render_only {
-                match JmsFile::from_scenario_structure_bsp_ce_collision(tag) {
-                    Ok(jms) => append_jms_collision_by_material(&mut preview, &jms),
-                    Err(error) => notes.push(format!("the collision BSP: {error}")),
+/// A structure BSP as one plain mesh in world space, with the import tools'
+/// error reports: from its own geometry where it has some, else from the ASS
+/// scene. Every placement of an instanced mesh is a copy of its vertices.
+/// `render_only` leaves the collision, portal and weather layers out. A layer
+/// that does not decode, though the BSP draws, is noted.
+pub fn structure_bsp_geometry(tag: &TagReference, render_only: bool, tags: &Tags) -> Result<LoadedRenderModel, String> {
+    // The scenario composite needs no collision or portal rows. Keep its
+    // drawn BSP on the same skim/range path as the level unless it has a
+    // report to display or needs the ASS fallback.
+    if render_only && tags.game().is_some_and(|game| game.generation() == Game::Halo3) {
+        let skim = tags.skim(tag).map_err(|error| error.to_string())?;
+        let root = skim.root();
+        let has_reports = block(&root, "errors").is_some_and(|rows| !rows.is_empty());
+        if has_drawn_rows(&root) && !has_reports {
+            let drawn = DrawnStructure::read(tag, tags)?;
+            let mut mesh = MeshBuilder::new();
+            append_drawn_meshes(&mut mesh, &drawn);
+            return mesh.finish("structure BSP");
+        }
+    }
+    let raw = tags.raw(tag).map_err(|error| error.to_string())?;
+    structure_bsp_from_raw(tag, &raw, render_only, tags)
+}
+
+fn structure_bsp_from_raw(tag: &TagReference, raw: &TagFile, render_only: bool, tags: &Tags) -> Result<LoadedRenderModel, String> {
+    let game = Game::of(raw);
+    let native = match game {
+        Game::Halo1 => true,
+        Game::Halo2 => false,
+        // Campaign Evolved's BSPs ship no render geometry: Unreal owns
+        // everything drawn, and the ASS builder shows their collision.
+        Game::Halo3 => tags.game().is_some() && has_drawn_rows(&raw.root()),
+    };
+    let mut model = if native {
+        let drawn = DrawnStructure::read(tag, tags)?;
+        let mut mesh = MeshBuilder::new();
+        append_drawn_meshes(&mut mesh, &drawn);
+        if !render_only {
+            append_layers(&mut mesh, raw, &drawn.model, tags);
+        }
+        mesh.build()
+    } else {
+        let scene = match game {
+            Game::Halo2 => AssFile::from_scenario_structure_bsp_h2(raw),
+            Game::Halo1 | Game::Halo3 => AssFile::from_scenario_structure_bsp(raw),
+        };
+        ass_scene_geometry(&scene.map_err(|error| error.to_string())?, render_only)
+    };
+    if model.vertices.is_empty() {
+        return Err(nothing_to_show("structure BSP"));
+    }
+    append_model_errors(raw, &mut model, RenderModelLayer::Render);
+    Ok(model)
+}
+
+/// A structure BSP opened on its own: [`structure_bsp_geometry`] with all its
+/// layers.
+pub fn structure_bsp_object(tag: &TagReference, tags: &Tags) -> Result<LoadedObject, String> {
+    let raw = tags.raw(tag).map_err(|error| error.to_string())?;
+    Ok(object_of_mesh(&raw, structure_bsp_from_raw(tag, &raw, false, tags)?, tags))
+}
+
+fn has_drawn_rows(root: &TagStruct<'_>) -> bool {
+    root.field_path("render geometry/per mesh temporary").and_then(|field| field.as_block()).is_some_and(|rows| !rows.is_empty())
+}
+
+/// A structure BSP drawn from its own render geometry, as the level view reads
+/// it: real UVs, tangent frames and the materials' shaders.
+struct DrawnStructure {
+    model: Arc<StructureBspModel>,
+    geometry: Arc<RenderGeometry>,
+}
+
+impl DrawnStructure {
+    fn read(tag: &TagReference, tags: &Tags) -> Result<Self, String> {
+        let model = tags.runtime::<StructureBspModel>(tag, &()).map_err(|error| error.to_string())?;
+        let geometry = match tags.runtime::<RenderGeometry>(tag, &GeometryParams::level()) {
+            Ok(geometry) => geometry,
+            // A BSP that draws nothing still shows its portals and collision.
+            Err(TagLoadError::NotUsable { .. }) if tags.game().is_some() => Arc::new(RenderGeometry { meshes: Box::default() }),
+            Err(error) => return Err(error.to_string()),
+        };
+        Ok(Self { model, geometry })
+    }
+
+    /// The meshes as they are placed: the clusters', which are stored in world
+    /// space, then the instances'.
+    fn placed(&self) -> impl Iterator<Item = Placed<'_>> {
+        let model: &StructureBspModel = &self.model;
+        let clusters = model.clusters.iter().filter_map(|cluster| Some(Placed { mesh: cluster.mesh?, at: None }));
+        let instances = model.instances.iter().filter_map(move |instance| {
+            let definition = model.definitions.get(usize::from(instance.definition?))?;
+            Some(Placed { mesh: definition.mesh?, at: Some(&instance.transform) })
+        });
+        clusters.chain(instances)
+    }
+
+    /// Whether the game's color passes draw `part`. Halo 3's
+    /// `part_is_renderable` (halo3.dll 0x18069EB90; Ares
+    /// `render/render_mesh.cpp:414-423`) refuses a lightmap-only part (the
+    /// invisible surfaces baked only to feed the lightmapper), and a part whose
+    /// material names no shader. It is the only test of the part's type, so the
+    /// not-drawn and shadow-only types still draw. Halo CE's parts pass the
+    /// first test and are held to the second.
+    fn draws(&self, part: &RenderMeshPart) -> bool {
+        part.part_type != GeometryPartType::LightmapOnly && self.model.materials.get(usize::from(part.material_index)).is_some_and(names_shader)
+    }
+}
+
+fn names_shader(material: &TagReference) -> bool {
+    !material.path.trim().is_empty()
+}
+
+/// A mesh of the BSP and where it stands.
+struct Placed<'a> {
+    mesh: u16,
+    /// `None`: world space, as stored.
+    at: Option<&'a RealMatrix4x3>,
+}
+
+impl Placed<'_> {
+    /// Forward, left and up without the scale, which turn the vertices'
+    /// normals and tangents.
+    fn axes(&self) -> [[f32; 3]; 3] {
+        self.at.map_or(IDENTITY3, |at| [at.forward, at.left, at.up].map(|axis| axis.to_array()))
+    }
+
+    /// The axes scaled, then the position. A scale that is 0 or no number
+    /// counts as 1: the instance would be a point.
+    fn transform(&self) -> [f32; 12] {
+        let (origin, scale) = self.at.map_or(([0.0; 3], 1.0), |at| (at.position.to_array(), at.scale));
+        frame(self.axes(), origin, if scale.is_finite() && scale != 0.0 { scale } else { 1.0 })
+    }
+}
+
+/// Every placed mesh, in one batch a material and in material order: a level
+/// is thousands of cluster and instance parts, and one draw a part would be
+/// the slow way to spend a frame.
+fn append_drawn_meshes(out: &mut MeshBuilder, drawn: &DrawnStructure) {
+    // Numbered as the parts name them.
+    for material in &drawn.model.materials {
+        out.material(if names_shader(material) {
+            RenderModelMaterial { shader_path: material.path.clone(), shader_group: material.group.unwrap_or_default(), ..Default::default() }
+        } else {
+            RenderModelMaterial::default()
+        });
+    }
+    let mut by_material: Vec<Vec<u32>> = vec![Vec::new(); drawn.model.materials.len()];
+    for placed in drawn.placed() {
+        let Some(mesh) = drawn.geometry.mesh(usize::from(placed.mesh)) else { continue };
+        let (transform, axes) = (placed.transform(), placed.axes());
+        for piece in mesh.pieces.iter() {
+            let view = piece.view();
+            // No weights: a BSP is static.
+            let vertices = (0..view.vertex_count()).map(|vertex| RenderModelVertex {
+                position: transform_point(&transform, view.position(vertex)),
+                normal: basis_apply(&axes, view.normal(vertex)),
+                texcoord: view.texcoord(vertex),
+                tangent: basis_apply(&axes, view.tangent(vertex)),
+                binormal: basis_apply(&axes, view.binormal(vertex)),
+                ..Default::default()
+            });
+            let Some(first) = out.append(vertices) else { continue };
+            for part in piece.parts.iter().filter(|part| drawn.draws(part)) {
+                let Some(indices) = by_material.get_mut(usize::from(part.material_index)) else { continue };
+                // No more than the mesh has: a broken count is no loop.
+                for triangle in 0..part.index_count.min(piece.indices.count) / 3 {
+                    let corner = |k: u32| part.index_start.checked_add(3 * triangle + k).and_then(|at| piece.indices.get(at));
+                    if let [Some(a), Some(b), Some(c)] = [corner(0), corner(1), corner(2)]
+                        && a.max(b).max(c) < view.vertex_count()
+                    {
+                        indices.extend([a, b, c].map(|vertex| first + vertex));
+                    }
                 }
             }
-            preview
-        }
-        blam_tags::game::Game::Halo2 => ass_scene_geometry(
-            &AssFile::from_scenario_structure_bsp_h2(tag).map_err(|error| error.to_string())?,
-            render_only,
-        ),
-        blam_tags::game::Game::Halo3 => {
-            // Campaign Evolved's Blam/Unreal hybrid BSPs ship no render
-            // geometry at all (`per mesh temporary` is empty; Unreal owns
-            // everything rendered) — the ASS builder already knows to source
-            // their content from collision, so those stay on that path.
-            let has_render_geometry = tag
-                .root()
-                .field_path("render geometry/per mesh temporary")
-                .and_then(|field| field.as_block())
-                .is_some_and(|block| !block.is_empty());
-            if has_render_geometry {
-                structure_bsp_geometry_gen3(tag, render_only)?
-            } else {
-                ass_scene_geometry(
-                    &AssFile::from_scenario_structure_bsp(tag)
-                        .map_err(|error| error.to_string())?,
-                    render_only,
-                )
-            }
-        }
-    };
-    append_model_errors(tag, &mut preview, RenderModelLayer::Render);
-    finish_geometry(preview, "structure BSP")
-}
-
-/// The H3-family structure BSP, decoded natively so the render layer keeps
-/// what the ASS text format throws away: real UVs, the authored tangent
-/// frames, and the `materials` block's shader references. That is what lets
-/// the existing shader→texture pipeline shade a BSP exactly like a model —
-/// diffuse, normal maps, and alpha-test cutouts included.
-fn structure_bsp_geometry_gen3(tag: &TagFile, render_only: bool) -> Result<LoadedRenderModel, String> {
-    let root = tag.root();
-    let mut preview = empty_preview();
-    preview.materials = structure_bsp_materials(&root);
-    if preview.materials.is_empty() {
-        preview
-            .materials
-            .push(RenderModelMaterial::default());
-    }
-
-    let clusters = root
-        .field_path("clusters")
-        .and_then(|field| field.as_block())
-        .ok_or("This structure BSP has no clusters block.")?;
-    let defs = root
-        .field_path(
-            "resource interface/raw_resources[0]/raw_items/instanced geometries definitions",
-        )
-        .and_then(|field| field.as_block());
-    let instances = root
-        .field_path("instanced geometry instances")
-        .and_then(|field| field.as_block());
-
-    // Which compression bounds decode which mesh. Cluster meshes are stored
-    // in world units (identity); each instanced-geometry definition names its
-    // own `compression index`. An odd number of negative-span axes flips the
-    // unpacker's winding, which the append below undoes per triangle.
-    let mut mesh_compression: HashMap<usize, usize> = HashMap::new();
-    if let Some(defs) = &defs {
-        for def in defs.iter() {
-            let mesh_index = def.read_int_any("mesh index").unwrap_or(-1);
-            let compression = def.read_int_any("compression index").unwrap_or(0).max(0) as usize;
-            if mesh_index >= 0 {
-                mesh_compression.insert(mesh_index as usize, compression);
-            }
         }
     }
-    let meshes = extract_sbsp_render_geometry_meshes(&root, |mesh_index| {
-        match mesh_compression.get(&mesh_index) {
-            Some(&compression) => read_compression_bounds_at(&root, compression),
-            None => CompressionBounds::identity(),
-        }
-    })
-    .map_err(|error| error.to_string())?;
-
-    // Everything lands in one `render` region, batched per material at the
-    // end: a level is thousands of cluster/instance parts, and one draw call
-    // per part would be the slow way to spend a frame.
-    let mut render_indices: Vec<Vec<u32>> = vec![Vec::new(); preview.materials.len()];
-    // Held aside while the meshes append, for the drawn-part test. The
-    // stand-in pushed above names no shader, so a BSP with no materials draws
-    // nothing, as in the game.
-    let materials = std::mem::take(&mut preview.materials);
-    let identity = InstancePlacement::identity();
-    for cluster in clusters.iter() {
-        let mesh_index = cluster.read_int_any("mesh index").unwrap_or(-1);
-        let Some(mesh) = usize::try_from(mesh_index).ok().and_then(|i| meshes.get(i)) else {
-            continue;
-        };
-        append_sbsp_mesh(&mut preview, &materials, &mut render_indices, mesh, &identity, false);
-    }
-    if let (Some(defs), Some(instances)) = (&defs, &instances) {
-        for instance in instances.iter() {
-            let def_index = instance.read_int_any("instance definition").unwrap_or(-1);
-            let Some(def) = usize::try_from(def_index)
-                .ok()
-                .and_then(|i| defs.element(i))
-            else {
-                continue;
-            };
-            let mesh_index = def.read_int_any("mesh index").unwrap_or(-1);
-            let Some(mesh) = usize::try_from(mesh_index).ok().and_then(|i| meshes.get(i)) else {
-                continue;
-            };
-            let flip = mesh_compression
-                .get(&(mesh_index as usize))
-                .map(|&compression| {
-                    bounds_axis_flip(&read_compression_bounds_at(&root, compression))
-                })
-                .unwrap_or(false);
-            let placement = InstancePlacement {
-                forward: vector(&instance.read_vec3("forward")),
-                left: vector(&instance.read_vec3("left")),
-                up: vector(&instance.read_vec3("up")),
-                position: point(&instance.read_point3d("position")),
-                scale: instance.read_real("scale").unwrap_or(1.0),
-            };
-            append_sbsp_mesh(
-                &mut preview,
-                &materials,
-                &mut render_indices,
-                mesh,
-                &placement,
-                flip,
-            );
-        }
-    }
-    preview.materials = materials;
-    push_render_batches(&mut preview, render_indices);
-
-    if !render_only {
-        append_sbsp_portals(&root, &mut preview);
-        append_sbsp_collision(&root, &mut preview);
-    }
-    Ok(preview)
-}
-
-/// Each material's triangles as one `render` batch, in material order: a
-/// level is thousands of cluster parts, and one draw call per part would be
-/// the slow way to spend a frame.
-fn push_render_batches(preview: &mut LoadedRenderModel, render_indices: Vec<Vec<u32>>) {
-    for (material_index, indices) in render_indices.into_iter().enumerate() {
-        if indices.is_empty() {
-            continue;
-        }
-        let index_start = preview.indices.len() as u32;
-        let index_count = indices.len() as u32;
-        preview.indices.extend(indices);
-        preview.batches.push(RenderModelBatch {
-            region_name: "render".to_owned(),
-            permutation_name: "default".to_owned(),
-            material_index: material_index.min(u16::MAX as usize) as u16,
-            index_start,
-            index_count,
-            flat_color: None,
-            layer: RenderModelLayer::Render,
-            outline: Default::default(),
-            sort_position: None,
-        });
-    }
-    if !preview.batches.is_empty() {
-        ensure_region(preview, "render");
+    for (material, indices) in by_material.into_iter().enumerate() {
+        let start = out.indices.len();
+        out.indices.extend(indices);
+        out.batch(
+            start,
+            RenderModelBatch {
+                region_name: RENDER_REGION.to_owned(),
+                permutation_name: DEFAULT_PERMUTATION.to_owned(),
+                material_index: material.min(usize::from(u16::MAX)) as u16,
+                ..Default::default()
+            },
+        );
     }
 }
 
-/// The Halo CE structure BSP's render geometry as the level view reads it
-/// (`structure_bsp_read_halo1`: each `lightmaps[]/materials[]` entry's
-/// vertices, the surfaces its clusters name, a surface two clusters share
-/// once), batched per material with the material's `shader` reference, its
-/// UVs and authored tangent frame kept — what the CE shader passes draw
-/// with. The JMS reconstruction this replaced kept neither: one shaderless
-/// batch, which drew untextured and left the CE game frame nothing to build.
-fn structure_bsp_geometry_halo1(tag: &TagFile) -> Result<LoadedRenderModel, String> {
-    let (_, geometry, _) = crate::structures::structures_halo1::structure_bsp_read_halo1(tag)
-        .map_err(|error| error.to_string())?;
-    let mut preview = empty_preview();
-    // The materials in the reader's order: every lightmap's, in turn.
-    let root = tag.root();
-    preview.materials = root
-        .field_path("lightmaps")
-        .and_then(|field| field.as_block())
-        .into_iter()
-        .flat_map(|lightmaps| lightmaps.iter().collect::<Vec<_>>())
-        .flat_map(|lightmap| {
-            lightmap
-                .field("materials")
-                .and_then(|field| field.as_block())
-                .map(|block| block.iter().collect::<Vec<_>>())
-                .unwrap_or_default()
-        })
-        .map(|material| {
-            material
-                .read_tag_ref_with_group("shader")
-                .filter(|(_, path)| !path.trim().is_empty())
-                .map(|(shader_group, shader_path)| RenderModelMaterial {
-                    shader_path,
-                    shader_group,
-                    ..Default::default()
-                })
-                .unwrap_or_default()
-        })
-        .collect();
-    let mut render_indices: Vec<Vec<u32>> = vec![Vec::new(); preview.materials.len()];
-    for mesh in &geometry.meshes {
-        let vertices = mesh.vertices.iter().map(|vertex| RenderModelVertex {
-            position: point(&vertex.position),
-            normal: vector(&vertex.normal),
-            texcoord: [vertex.texcoord.x, vertex.texcoord.y],
-            tangent: vector(&vertex.tangent),
-            binormal: vector(&vertex.binormal),
-            // BSPs are static; zero weights keep the skinning path inert.
-            ..Default::default()
-        });
-        let Some(vertex_base) = push_vertices(&mut preview, vertices, Overflow::RefusesAppend) else {
-            continue;
-        };
-        for part in &mesh.parts {
-            // A material naming no shader draws nothing, as in the game.
-            let material = usize::from(part.material_index);
-            if preview.materials.get(material).is_none_or(|material| material.shader_path.is_empty()) {
-                continue;
-            }
-            let Some(indices) = render_indices.get_mut(material) else {
-                continue;
-            };
-            let source = part_indices(&mesh.indices, part.index_start as usize, part.index_count as usize);
-            for triangle in valid_triangles(source, mesh.vertices.len()) {
-                indices.extend(triangle.map(|index| vertex_base.offset(index)));
-            }
+/// The layers beside the drawn geometry: from Halo 3 on the cluster portals
+/// and the collision, in Halo CE the collision alone.
+fn append_layers(mesh: &mut MeshBuilder, raw: &TagFile, model: &StructureBspModel, tags: &Tags) {
+    match Game::of(raw) {
+        Game::Halo1 => match JmsFile::from_scenario_structure_bsp_ce_collision(raw) {
+            Ok(jms) => append_jms_collision_by_material(mesh, &jms),
+            Err(error) => tags.note(format!("the collision BSP: {error}")),
+        },
+        Game::Halo2 | Game::Halo3 => {
+            append_portals(mesh, &raw.root());
+            append_collision(mesh, &raw.root(), model);
         }
     }
-    push_render_batches(&mut preview, render_indices);
-    Ok(preview)
 }
 
-/// The sbsp `materials` block's shader references, index-aligned with the
-/// mesh parts' `material_index` — the same contract the render_model preview
-/// keeps, so `resolve_model_textures` needs nothing new.
-fn structure_bsp_materials(root: &TagStruct<'_>) -> Vec<RenderModelMaterial> {
-    let Some(block) = root
-        .field_path("materials")
-        .and_then(|field| field.as_block())
-    else {
-        return Vec::new();
-    };
-    (0..block.len())
-        .map(|index| {
-            block
-                .element(index)
-                .and_then(|element| element.read_tag_ref_with_group("render method"))
-                .filter(|(_, path)| !path.trim().is_empty())
-                .map(|(shader_group, path)| RenderModelMaterial {
-                    shader_path: path,
-                    shader_group,
-                    ce: Default::default(),
-                    h2: Default::default(),
-                    object: 0,
-                    surface: String::new(),
-                })
-                .unwrap_or_default()
-        })
-        .collect()
-}
-
-/// One instanced-geometry placement: basis columns, position, uniform scale.
-pub struct InstancePlacement {
-    pub forward: [f32; 3],
-    pub left: [f32; 3],
-    pub up: [f32; 3],
-    pub position: [f32; 3],
-    pub scale: f32,
-}
-
-impl InstancePlacement {
-    pub fn identity() -> Self {
-        Self {
-            forward: [1.0, 0.0, 0.0],
-            left: [0.0, 1.0, 0.0],
-            up: [0.0, 0.0, 1.0],
-            position: [0.0; 3],
-            scale: 1.0,
-        }
-    }
-
-    pub fn apply(&self, p: [f32; 3]) -> [f32; 3] {
-        let s = if self.scale.is_finite() && self.scale != 0.0 {
-            self.scale
-        } else {
-            1.0
-        };
-        [
-            self.position[0]
-                + s * (self.forward[0] * p[0] + self.left[0] * p[1] + self.up[0] * p[2]),
-            self.position[1]
-                + s * (self.forward[1] * p[0] + self.left[1] * p[1] + self.up[1] * p[2]),
-            self.position[2]
-                + s * (self.forward[2] * p[0] + self.left[2] * p[1] + self.up[2] * p[2]),
-        ]
-    }
-
-    pub fn rotate(&self, v: [f32; 3]) -> [f32; 3] {
-        [
-            self.forward[0] * v[0] + self.left[0] * v[1] + self.up[0] * v[2],
-            self.forward[1] * v[0] + self.left[1] * v[1] + self.up[1] * v[2],
-            self.forward[2] * v[0] + self.left[2] * v[1] + self.up[2] * v[2],
-        ]
-    }
-}
-
-fn vector(v: &RealVector3d) -> [f32; 3] {
-    [v.i, v.j, v.k]
-}
-
-/// Whether decompressing through these bounds mirrors an odd number of axes,
-/// inverting triangle winding against the stored normals.
-pub fn bounds_axis_flip(bounds: &CompressionBounds) -> bool {
-    if !bounds.pos_compressed {
-        return false;
-    }
-    [
-        bounds.px_max < bounds.px_min,
-        bounds.py_max < bounds.py_min,
-        bounds.pz_max < bounds.pz_min,
-    ]
-    .into_iter()
-    .filter(|flipped| *flipped)
-    .count()
-        % 2
-        == 1
-}
-
-/// Append one decoded render mesh under `placement`, keeping UVs and rotating
-/// the full tangent frame, and file its triangles into the per-material index
-/// lists. `flip` swaps winding for meshes whose compression bounds mirror.
-fn append_sbsp_mesh(
-    preview: &mut LoadedRenderModel,
-    materials: &[RenderModelMaterial],
-    render_indices: &mut [Vec<u32>],
-    mesh: &blam_tags::render_model::RenderMesh,
-    placement: &InstancePlacement,
-    flip: bool,
-) {
-    let vertices = mesh.vertices.iter().map(|vertex| RenderModelVertex {
-        position: placement.apply(point(&vertex.position)),
-        normal: placement.rotate(vector(&vertex.normal)),
-        texcoord: [vertex.texcoord.x, vertex.texcoord.y],
-        tangent: placement.rotate(vector(&vertex.tangent)),
-        binormal: placement.rotate(vector(&vertex.binormal)),
-        // BSPs are static; zero weights keep the skinning path inert.
-        ..Default::default()
-    });
-    let Some(vertex_base) = push_vertices(preview, vertices, Overflow::RefusesAppend) else {
-        return;
-    };
-    for part in &mesh.parts {
-        let source = part_indices(&mesh.indices, part.index_start as usize, part.index_count as usize);
-        if source.is_empty() {
-            continue;
-        }
-        // Only the parts the game's colour passes draw: no lightmap-only
-        // quads, and none naming a missing or empty material (which would
-        // otherwise be drawn with whichever shader happens to come last).
-        if !part_draws(part, materials) {
-            continue;
-        }
-        let Some(indices) = render_indices.get_mut(part.material_index as usize) else {
-            continue;
-        };
-        for triangle in valid_triangles(source, mesh.vertices.len()) {
-            let (b, c) = if flip { (2, 1) } else { (1, 2) };
-            indices.push(vertex_base.offset(triangle[0]));
-            indices.push(vertex_base.offset(triangle[b]));
-            indices.push(vertex_base.offset(triangle[c]));
-        }
-    }
+fn block<'a>(holder: &TagStruct<'a>, name: &str) -> Option<TagBlock<'a>> {
+    holder.field(name).and_then(|field| field.as_block())
 }
 
 /// Cluster portals as a fan-triangulated `portals` layer. Portal points are
 /// stored in world units, so no rescale.
-fn append_sbsp_portals(root: &TagStruct<'_>, preview: &mut LoadedRenderModel) {
-    let Some(portals) = root
-        .field_path("cluster portals")
-        .and_then(|field| field.as_block())
-    else {
-        return;
-    };
-    let mut triples: Vec<([f32; 3], [f32; 3])> = Vec::new();
-    for portal in portals.iter() {
-        let Some(vertices) = portal.field("vertices").and_then(|field| field.as_block()) else {
-            continue;
-        };
-        let ring: Vec<[f32; 3]> = (0..vertices.len())
-            .filter_map(|vi| vertices.element(vi))
-            .map(|element| point(&element.read_point3d("point")))
-            .collect();
-        for k in 1..ring.len().saturating_sub(1) {
-            let normal = face_normal(ring[0], ring[k], ring[k + 1]);
-            triples.push((ring[0], normal));
-            triples.push((ring[k], normal));
-            triples.push((ring[k + 1], normal));
-        }
+fn append_portals(mesh: &mut MeshBuilder, root: &TagStruct<'_>) {
+    let mut corners = Vec::new();
+    for portal in root.elements("cluster portals") {
+        push_fan(&mut corners, &points(block(&portal, "vertices")));
     }
-    push_derived_batch(preview, "portals", Some(PORTAL_COLOR), &triples);
+    mesh.flat_batch(PORTAL_REGION, PORTAL_COLOR, "", &corners);
 }
 
 /// The sealed-world collision BSP as a `collision` layer, walked straight off
 /// the winged-edge blocks. H3/ODST keep it in `collision bsp`; Reach-era
-/// tags moved it to `large collision bsp` — read whichever are present.
+/// tags moved it to `large collision bsp`: read whichever are present.
 /// A batch per collision material, named as the Halo CE path names them
 /// (`JmsFile::from_scenario_structure_bsp_ce_collision`): by the basename of
 /// the `collision materials` entry's render method; a surface whose index
 /// names no entry takes no name.
-fn append_sbsp_collision(root: &TagStruct<'_>, preview: &mut LoadedRenderModel) {
-    let mut by_material: std::collections::BTreeMap<i128, super::CornerList> = Default::default();
+fn append_collision(mesh: &mut MeshBuilder, root: &TagStruct<'_>, model: &StructureBspModel) {
+    let mut by_material = BTreeMap::new();
     for name in ["collision bsp", "large collision bsp"] {
-        let Some(block) = root
-            .field_path(&format!(
-                "resource interface/raw_resources[0]/raw_items/{name}"
-            ))
-            .and_then(|field| field.as_block())
-        else {
-            continue;
-        };
-        for bsp in block.iter() {
-            append_collision_bsp_triangles(&bsp, &mut by_material);
+        for bsp in root.elements(&format!("resource interface/raw_resources[0]/raw_items/{name}")) {
+            append_collision_surfaces(&bsp, &mut by_material);
         }
     }
-    let materials = root.field_path("collision materials").and_then(|field| field.as_block());
-    let name_of = |material: i128| -> String {
-        usize::try_from(material)
-            .ok()
-            .and_then(|index| materials.as_ref()?.element(index))
-            .and_then(|entry| entry.read_tag_ref_path("render method"))
-            .map(|path| path.rsplit_once('\\').map_or(path.as_str(), |(_, name)| name).to_owned())
-            .unwrap_or_default()
+    let name_of = |material: i32| {
+        let material = usize::try_from(material).ok().and_then(|index| model.collision_materials.get(index));
+        let path = material.and_then(|material| material.render_method.as_ref()).map_or("", |reference| reference.path.as_str());
+        path.rsplit_once('\\').map_or(path, |(_, name)| name)
     };
     // Two entries can share a render method: one batch per name.
-    let mut by_surface: Vec<(String, super::CornerList)> = Vec::new();
-    for (material, triples) in by_material {
+    let mut by_surface: Vec<(String, Vec<Corner>)> = Vec::new();
+    for (material, corners) in by_material {
         let surface = name_of(material);
-        match by_surface.iter_mut().find(|(name, _)| *name == surface) {
-            Some((_, existing)) => existing.extend(triples),
-            None => by_surface.push((surface, triples)),
+        match by_surface.iter_mut().find(|(name, _)| name == surface) {
+            Some((_, existing)) => existing.extend(corners),
+            None => by_surface.push((surface.to_owned(), corners)),
         }
     }
-    push_collision_surface_batches(preview, by_surface);
+    mesh.collision_batches(&by_surface);
 }
 
-/// Walk one collision BSP's surfaces: each surface rings its edges (an edge
-/// belongs to two surfaces; which side it is on decides start-vs-end vertex
-/// and forward-vs-reverse continuation), then fan-triangulates the ring
-/// into the triangles of the surface's `material` (-1 for none).
-/// Returns how many surfaces closed their ring.
-pub fn append_collision_bsp_triangles(
-    bsp: &TagStruct<'_>,
-    by_material: &mut std::collections::BTreeMap<i128, super::CornerList>,
-) -> usize {
-    let (Some(surfaces), Some(edges), Some(vertices)) = (
-        bsp.field_path("surfaces")
-            .and_then(|field| field.as_block()),
-        bsp.field_path("edges").and_then(|field| field.as_block()),
-        bsp.field_path("vertices")
-            .and_then(|field| field.as_block()),
-    ) else {
-        return 0;
+/// Walk one collision BSP's surfaces and fan-triangulate the ring of each into
+/// the triangles of the surface's `material` (-1 for none). A surface whose
+/// ring does not close, or names a vertex that is not there, is not a face:
+/// fanning it would draw garbage across the BSP. Returns how many are faces.
+fn append_collision_surfaces(bsp: &TagStruct<'_>, by_material: &mut BTreeMap<i32, Vec<Corner>>) -> usize {
+    let (Some(surfaces), Some(edges)) = (block(bsp, "surfaces"), block(bsp, "edges")) else { return 0 };
+    let vertices = points(block(bsp, "vertices"));
+    let [first_edges, materials] = indices::<SurfaceFields, 2>(&surfaces);
+    let [starts, ends, forwards, reverses, lefts, rights] = indices::<EdgeFields, 6>(&edges);
+    let edge = |at: i32| {
+        let at = usize::try_from(at).ok().filter(|&at| at < edges.len())?;
+        Some(CollisionEdge { start: starts[at], end: ends[at], forward: forwards[at], reverse: reverses[at], left: lefts[at], right: rights[at] })
     };
-    // The later games keep these in 16 bits that index past 32767 (Reach's
-    // edges run to `UNSIGNED_SHORT_MAX`); only 0xFFFF is none.
-    let index = |entry: &TagStruct<'_>, name: &str| -> i128 {
-        match entry.field(name).and_then(|field| field.value()) {
-            Some(TagFieldData::ShortInteger(-1)) | None => -1,
-            Some(TagFieldData::ShortInteger(value)) => i128::from(value as u16),
-            _ => entry.read_int_any(name).unwrap_or(-1),
-        }
-    };
-    let read_edge = |at: i128| -> Option<EdgeRow> {
-        let edge = edges.element(usize::try_from(at).ok()?)?;
-        Some((
-            index(&edge, "start vertex"),
-            index(&edge, "end vertex"),
-            index(&edge, "forward edge"),
-            index(&edge, "reverse edge"),
-            index(&edge, "left surface"),
-            index(&edge, "right surface"),
-        ))
-    };
-    let read_vertex = |at: i128| -> Option<[f32; 3]> {
-        let vertex = vertices.element(usize::try_from(at).ok()?)?;
-        Some(point(&vertex.read_point3d("point")))
-    };
-    // Malformed rings never terminate; the step bound is the bail-out.
-    let max_steps = edges.len() * 2 + 8;
-    let mut closed = 0;
-    for (surface_index, surface) in surfaces.iter().enumerate() {
-        let first_edge = index(&surface, "first edge");
+    let vertex = |at: i32| vertices.get(usize::try_from(at).ok()?).copied();
+    let mut faces = 0;
+    for (surface, (&first_edge, &material)) in first_edges.iter().zip(&materials).enumerate() {
         if first_edge < 0 {
             continue;
         }
-        let Some(ring) = surface_ring(
-            surface_index as i128,
-            first_edge,
-            max_steps,
-            read_edge,
-            read_vertex,
-        ) else {
-            continue;
-        };
-        closed += 1;
-        let triples = by_material.entry(index(&surface, "material")).or_default();
-        for k in 1..ring.len().saturating_sub(1) {
-            let normal = face_normal(ring[0], ring[k], ring[k + 1]);
-            triples.push((ring[0], normal));
-            triples.push((ring[k], normal));
-            triples.push((ring[k + 1], normal));
-        }
+        let Some(ring) = collision_ring(surface as i32, first_edge, edges.len() * 2 + 8, edge) else { continue };
+        let Some(ring) = ring.into_iter().map(vertex).collect::<Option<Vec<_>>>() else { continue };
+        faces += 1;
+        push_fan(by_material.entry(material).or_default(), &ring);
     }
-    closed
+    faces
 }
 
-/// A collision edge's start and end vertices, forward and reverse edges, and
-/// left and right surfaces, as indices with -1 for none.
-pub type EdgeRow = (i128, i128, i128, i128, i128, i128);
+struct PointFields;
+impl Reads for PointFields {
+    const FIELDS: &'static [Want] = &[Want::new("point")];
+}
 
-/// The corners of surface `surface`, walked edge by edge from `first_edge`,
-/// or `None` when the walk breaks off or never comes back to `first_edge`
-/// within `max_steps`: an unclosed ring is not a face, and fanning it would
-/// draw garbage across the BSP.
-pub fn surface_ring(
-    surface: i128,
-    first_edge: i128,
-    max_steps: usize,
-    read_edge: impl Fn(i128) -> Option<EdgeRow>,
-    read_vertex: impl Fn(i128) -> Option<[f32; 3]>,
-) -> Option<Vec<[f32; 3]>> {
-    let mut ring = Vec::new();
-    let mut edge_index = first_edge;
-    for _ in 0..max_steps {
-        let (start, end, forward, reverse, left, right) = read_edge(edge_index)?;
-        let (vertex_index, next) = if left == surface {
-            (start, forward)
-        } else if right == surface {
-            (end, reverse)
-        } else {
-            return None;
-        };
-        ring.push(read_vertex(vertex_index)?);
-        if next == first_edge {
-            return Some(ring);
-        }
-        edge_index = next;
+struct SurfaceFields;
+impl Reads for SurfaceFields {
+    const FIELDS: &'static [Want] = &[Want::new("first edge"), Want::new("material")];
+}
+
+struct EdgeFields;
+impl Reads for EdgeFields {
+    const FIELDS: &'static [Want] = &[
+        Want::new("start vertex"),
+        Want::new("end vertex"),
+        Want::new("forward edge"),
+        Want::new("reverse edge"),
+        Want::new("left surface"),
+        Want::new("right surface"),
+    ];
+}
+
+/// The `point` of every row.
+fn points(rows: Option<TagBlock<'_>>) -> Vec<[f32; 3]> {
+    let Some(rows) = rows else { return Vec::new() };
+    let plan = rows.plan::<PointFields>();
+    let Some(point) = rows.column(&plan, 0) else { return Vec::new() };
+    (0..rows.len()).map(|row| point.reals::<3>(row)).collect()
+}
+
+/// `R`'s fields of every row as indices, -1 for none and for a missing field.
+fn indices<R: Reads, const N: usize>(rows: &TagBlock<'_>) -> [Vec<i32>; N] {
+    let plan = rows.plan::<R>();
+    std::array::from_fn(|field| match rows.column(&plan, field) {
+        Some(column) => (0..rows.len()).map(|row| index(&column, row)).collect(),
+        None => vec![-1; rows.len()],
+    })
+}
+
+/// The later games keep these in 16 bits that index past 32767 (Reach's
+/// edges run to `UNSIGNED_SHORT_MAX`); only 0xFFFF is none.
+fn index(column: &Column<'_>, row: usize) -> i32 {
+    let value = column.int(row);
+    match column.bytes(row).len() {
+        2 => match value as u16 {
+            u16::MAX => -1,
+            stored => i32::from(stored),
+        },
+        _ => i32::try_from(value).unwrap_or(-1),
     }
-    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::derived_geometry::COLLISION_REGION;
+    use crate::tag_files::test_kits::kit;
+    use blam_tags::game::GameId;
+    use blam_tags::math::{RealPoint3d, RealVector3d};
+
+    fn sbsp(path: &str) -> TagReference {
+        TagReference { group: Some(u32::from_be_bytes(*b"sbsp")), path: path.to_owned() }
+    }
+
+    /// The BSP at `path` in `game`'s kit; `None` skips the test, saying why.
+    fn kit_bsp(game: GameId, path: &str) -> Option<(Tags, TagReference)> {
+        let (tags, tag) = (kit(game)?.tags(), sbsp(path));
+        if !tags.exists(&tag) {
+            eprintln!("skipping: {}'s kit has no {path}", game.as_str());
+            return None;
+        }
+        Some((tags, tag))
+    }
+
+    fn built<T, E: std::fmt::Display>(result: Result<T, E>) -> T {
+        result.unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Instanced geometry lands where its basis puts it: a swapped basis or a
+    /// missed scale scatters a level's crates and railings into the wrong
+    /// rooms.
+    #[test]
+    fn a_placement_applies_basis_scale_and_position() {
+        // A quarter turn: local X is world Y, local Y world -X.
+        let mut at = RealMatrix4x3 {
+            scale: 2.0,
+            forward: RealVector3d { i: 0.0, j: 1.0, k: 0.0 },
+            left: RealVector3d { i: -1.0, j: 0.0, k: 0.0 },
+            up: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+            position: RealPoint3d { x: 10.0, y: 20.0, z: 30.0 },
+        };
+        let placed = Placed { mesh: 0, at: Some(&at) };
+        assert_eq!(transform_point(&placed.transform(), [1.0, 0.0, 0.0]), [10.0, 22.0, 30.0]);
+        assert_eq!(transform_point(&placed.transform(), [0.0, 1.0, 0.0]), [8.0, 20.0, 30.0]);
+        assert_eq!(basis_apply(&placed.axes(), [1.0, 0.0, 0.0]), [0.0, 1.0, 0.0], "normals turn and nothing else");
+        for scale in [0.0, f32::NAN] {
+            at.scale = scale;
+            let placed = Placed { mesh: 0, at: Some(&at) };
+            assert_eq!(transform_point(&placed.transform(), [1.0, 0.0, 0.0]), [10.0, 21.0, 30.0], "a scale of {scale} counts as 1");
+        }
+        let cluster = Placed { mesh: 0, at: None };
+        assert_eq!(transform_point(&cluster.transform(), [1.0, 2.0, 3.0]), [1.0, 2.0, 3.0]);
+    }
+
+    /// Sidewinder's collision has 54,540 edges, indexed in 16 bits past 32767:
+    /// every surface still closes its ring. Counted ring by ring, because a
+    /// total of triangles would let large rings hide surfaces that were
+    /// dropped.
+    #[test]
+    fn a_collision_bsp_past_32767_edges_keeps_every_surface() {
+        let Some((tags, tag)) = kit_bsp(GameId::Halo3, r"levels\dlc\sidewinder\sidewinder") else { return };
+        let raw = built(tags.raw(&tag));
+        let bsps = raw.root().elements("resource interface/raw_resources[0]/raw_items/collision bsp");
+        let count = |name: &str| block(&bsps[0], name).map_or(0, |rows| rows.len());
+        assert!(count("edges") > 32768, "{} edges", count("edges"));
+        let mut by_material = BTreeMap::new();
+        assert_eq!(append_collision_surfaces(&bsps[0], &mut by_material), count("surfaces"));
+        assert!(by_material.len() > 1, "{} collision materials", by_material.len());
+    }
+
+    /// Batches by collision material, each named by its render method, so that
+    /// Inspect names the material under the pointer.
+    #[test]
+    fn a_bsps_collision_is_batched_by_its_collision_materials() {
+        let Some((tags, tag)) = kit_bsp(GameId::Halo3, r"levels\dlc\sidewinder\sidewinder") else { return };
+        let plain = built(structure_bsp_geometry(&tag, false, &tags));
+        let mut surfaces: Vec<&str> = plain
+            .batches
+            .iter()
+            .filter(|batch| batch.region_name == COLLISION_REGION)
+            .map(|batch| plain.materials[usize::from(batch.material_index)].surface.as_str())
+            .collect();
+        let batches = surfaces.len();
+        surfaces.sort_unstable();
+        surfaces.dedup();
+        assert!(batches > 1 && surfaces.len() == batches, "one batch a name: {batches} batches of {surfaces:?}");
+        assert!(surfaces.iter().all(|surface| !surface.contains('\\')), "names, not paths: {surfaces:?}");
+    }
 }

@@ -17,6 +17,7 @@
 //! `XGEndianSwapSurface` (Xbox-360 SDK reference implementations).
 
 use crate::io::slice;
+use crate::tag_files::tag_skim::TagDataAt;
 
 /// Compute the BLOCK offset of `(x, y)` inside a tiled buffer.
 /// `width_in_blocks` is the texture's per-row block count rounded
@@ -313,6 +314,58 @@ impl SurfaceDef {
             aligned_height = round_up_to_power_of_two(aligned_height);
         }
         (aligned_width, aligned_height, aligned_depth)
+    }
+}
+
+/// What [`level_data`] and [`interleaved_level_data`] need to find and untile a
+/// level of one image, so that no other image of the tag is converted for it.
+#[derive(Clone, Debug)]
+pub struct XenonTiling {
+    pub surface: SurfaceDef,
+    /// Two pictures in one buffer, in `interleaved texture index` order, and
+    /// which of them this one is.
+    pub pair: Option<([SurfaceDef; 2], usize)>,
+    /// Where the largest level lies when it is not in the main buffer.
+    pub secondary: Option<TagDataAt>,
+}
+
+impl XenonTiling {
+    /// Level `level` as a PC tag stores it: linear, little-endian, its faces or
+    /// layers one behind the other in the PC's order.
+    ///
+    /// `bytes` is the whole buffer that holds the level: the secondary one for
+    /// the largest level where there is one, else the main one.
+    pub fn linear_level(&self, bytes: &[u8], level: u32) -> Result<Vec<u8>, super::BitmapError> {
+        let mut out = Vec::new();
+        for layer in 0..self.surface.layer_count() {
+            out.extend_from_slice(&self.linear_layer(bytes, level, layer)?);
+        }
+        Ok(out)
+    }
+
+    /// One face or layer of [`Self::linear_level`], counted in the PC's order.
+    pub(super) fn linear_layer(&self, bytes: &[u8], level: u32, layer: u32) -> Result<Vec<u8>, super::BitmapError> {
+        let layer = resource_layer(self.surface.texture_type, layer);
+        let (primary, secondary): (&[u8], &[u8]) =
+            if level == 0 && self.surface.high_res_in_secondary { (&[], bytes) } else { (bytes, &[]) };
+        match &self.pair {
+            Some(([first, second], current)) => {
+                interleaved_level_data([first, second], *current, primary, secondary, level, layer)
+            }
+            None => level_data(&self.surface, primary, secondary, level, layer),
+        }
+    }
+}
+
+/// The layer of the resource that holds a PC tag's layer `layer`.
+///
+/// Xenos exchanges a cube's second and third face; the rest sit where they
+/// are, and a surface that is no cube is untouched.
+pub(super) fn resource_layer(texture_type: TextureType, layer: u32) -> u32 {
+    match (texture_type, layer) {
+        (TextureType::CubeMap, 1) => 2,
+        (TextureType::CubeMap, 2) => 1,
+        _ => layer,
     }
 }
 
@@ -767,6 +820,34 @@ mod tests {
                     ),
                 }
             }
+        }
+    }
+
+    /// A cube's faces come out in the PC's order, the resource's second and
+    /// third exchanged, and the largest level is looked for in the buffer it
+    /// is in.
+    #[test]
+    fn a_level_comes_out_with_its_faces_in_the_order_of_a_pc_tag() {
+        // One byte a texel and not tiled: a row takes 256 bytes and a face of
+        // 32 rows two pages.
+        let surface = SurfaceDef {
+            depth: 1,
+            texture_type: TextureType::CubeMap,
+            bits_per_pixel: 8,
+            block_width: 1,
+            block_height: 1,
+            tiled: false,
+            endian_swap: EndianSwap::None,
+            ..dxt1(32, 32, 0)
+        };
+        let buffer: Vec<u8> = (0..6u8).flat_map(|face| vec![face; 0x2000]).collect();
+        for high_res_in_secondary in [false, true] {
+            let surface = SurfaceDef { high_res_in_secondary, ..surface };
+            let tiling = XenonTiling { surface, pair: None, secondary: None };
+            let level = tiling.linear_level(&buffer, 0).expect("the whole buffer reads");
+            let faces: Vec<u8> = level.chunks(32 * 32).map(|face| face[0]).collect();
+            assert_eq!(faces, [0, 2, 1, 3, 4, 5]);
+            assert!(level.chunks(32 * 32).all(|face| face.iter().all(|&texel| texel == face[0])));
         }
     }
 

@@ -1,138 +1,127 @@
-//! One level of one bitmap image decoded to RGBA8: as a tool's bitmap view
-//! shows it, and as a thumbnail capped to an edge.
+//! One level of one bitmap image decoded to RGBA8 from its stored bytes, and
+//! what fitting it into an edge takes. Needs no tag: a [`StoredLevel`] says all
+//! that decoding asks about its bytes.
 
-use crate::tag_files::single_tag_file::TagFile;
+use super::decode::{checked_bytes, decode_buffer, decode_into, rgba_bytes};
+use super::{BitmapError, BitmapFormat, P8Palette, PixelEncoding, StoredLevel, color_plate_rgba};
+use crate::io::slice;
 
-use super::decode::decode_to_rgba8;
-use super::format::mip_extent;
-use super::{Bitmap, BitmapFormat, P8Palette};
+/// One level to RGBA8 from its bytes, which are those of `level.at`.
+///
+/// Faces, layers and slices stand below each other in the picture, in stored
+/// order: it is `level.width` wide and `level.height * level.layers *
+/// level.depth` high, so the first `level.height` rows are the first of them.
+pub fn decode_level(level: &StoredLevel, bytes: &[u8]) -> Result<ThumbnailImage, BitmapError> {
+    let (width, height) = (level.width, level.height);
+    let parts = checked_bytes(u64::from(level.layers.max(1)) * u64::from(level.depth.max(1)), isize::MAX as usize)?;
+    let rgba = match &level.encoding {
+        PixelEncoding::Plain => decode_parts(level.format, width, height, parts, bytes, level.palette)?,
+        PixelEncoding::Tiled(tiling) => {
+            let mut linear = Vec::new();
+            for layer in 0..level.layers.max(1) {
+                linear.extend_from_slice(&tiling.linear_layer(bytes, level.level, layer)?);
+            }
+            decode_parts(level.format, width, height, parts, &linear, level.palette)?
+        }
+        PixelEncoding::Plate { sheet, rect } => return cut_from_plate(level.format, bytes, *sheet, *rect, level.level),
+    };
+    Ok(ThumbnailImage { rgba, width: width as usize, height: height as usize * parts })
+}
 
-/// One level of one image, as compressed bytes plus what decoding them needs.
-/// Owns its bytes, so it can go to another thread; the tag cannot.
-pub struct BitmapLevel {
+/// `parts` pictures of `width × height` in `bytes` decoded one behind the
+/// other. They start at even distances: side by side, or in a mipped array as
+/// far apart as a layer's whole chain is long, the last one ending where
+/// `bytes` ends.
+fn decode_parts(
     format: BitmapFormat,
     width: u32,
     height: u32,
-    bytes: Vec<u8>,
+    parts: usize,
+    bytes: &[u8],
     palette: P8Palette,
-    image_count: usize,
-    mip_count: usize,
-    format_name: String,
-    type_name: String,
+) -> Result<Vec<u8>, BitmapError> {
+    let packed = format.level_bytes(width, height);
+    checked_bytes(packed.saturating_mul(parts as u64), bytes.len())?;
+    let one = checked_bytes(packed, bytes.len())?;
+    let distance = (bytes.len() - one).checked_div(parts.saturating_sub(1)).unwrap_or(0);
+    let texels = rgba_bytes(width, height, 1)?;
+    let mut rgba = decode_buffer(rgba_bytes(width, height, parts)?)?;
+    for (part, out) in rgba.chunks_exact_mut(texels.max(1)).enumerate() {
+        decode_into(format, width, height, slice::bytes(bytes, part * distance, one)?, out, palette)?;
+    }
+    Ok(rgba)
 }
 
-/// A level decoded to RGBA8, with what the tag says of its image.
-#[derive(Debug, Clone)]
-pub struct DecodedBitmapLevel {
-    pub width: u32,
-    pub height: u32,
-    pub image_count: usize,
-    /// Mipmap level count of the decoded image (≥ 1).
-    pub mip_count: usize,
-    pub format_name: String,
-    pub type_name: String,
-    pub rgba: Vec<u8>,
-}
-
-/// Read one mip of one image out of a bitmap tag. An image index past the
-/// last takes the last, and a mip past the last the last.
-pub fn extract_bitmap_level(tag: &TagFile, image_index: usize, mip_index: usize) -> anyhow::Result<BitmapLevel> {
-    let bitmap = Bitmap::new(tag)?;
-    if bitmap.is_empty() {
-        anyhow::bail!("bitmap tag has no images");
+/// Level `level` of a picture of Halo 2 that is made again from the tag's
+/// color plate: `rect` is its x, y, width and height on the `sheet`, `blob` the
+/// compressed plate. The bitmap step does this to 16-bit pictures at load
+/// (MCC Sapien 0x61C770, 0x5F4630), so what is drawn never had their steps of
+/// 16-bit color.
+fn cut_from_plate(
+    format: BitmapFormat,
+    blob: &[u8],
+    sheet: [u32; 2],
+    rect: [u32; 4],
+    level: u32,
+) -> Result<ThumbnailImage, BitmapError> {
+    let [x, y, cut_width, cut_height] = rect;
+    if cut_width == 0 || cut_height == 0 {
+        return Err(BitmapError::EmptySurface { width: cut_width, height: cut_height });
     }
-    let image_count = bitmap.len();
-    let image_index = image_index.min(image_count - 1);
-    let image = bitmap
-        .image(image_index)
-        .ok_or_else(|| anyhow::anyhow!("bitmap tag has no image {image_index}"))?;
-    let format = image.format()?;
-    let base_width = image.width();
-    let base_height = image.height();
-
-    if base_width == 0 || base_height == 0 {
-        anyhow::bail!("bitmap image has empty dimensions");
-    }
-    let mip_count = (image.mipmap_levels() as usize).max(1);
-    let mip = mip_index.min(mip_count - 1);
-
-    // A cube map keeps each level's six faces together, level after level
-    // (the engine's layout rule), so a level past the first is not where a
-    // single chain would put it: take face 0 of that level from the engine.
-    // A volume keeps every slice of a level before the next level, so its
-    // levels past the first are not where a single chain would put them
-    // either: take slice 0 of that level from the engine.
-    if image.is_cube() || image.is_volume() {
-        let level = mip as u32;
-        let bytes = (if image.is_cube() {
-            image.cube_face_level_bytes(level, 0)?
-        } else {
-            image.volume_level_bytes(level, 0)?
-        })
-        .to_vec();
-        return Ok(BitmapLevel {
-            format,
-            width: mip_extent(base_width, level),
-            height: mip_extent(base_height, level),
-            bytes,
-            palette: bitmap.p8_palette(),
-            image_count,
-            mip_count,
-            format_name: image.format_name().unwrap_or_else(|| format!("{format:?}")),
-            type_name: image.type_name().unwrap_or_else(|| "2D texture".to_owned()),
+    let [sheet_width, sheet_height] = sheet;
+    if x.saturating_add(cut_width) > sheet_width || y.saturating_add(cut_height) > sheet_height {
+        let bytes = |width: u32, height: u32| u64::from(width).saturating_mul(u64::from(height)).saturating_mul(4);
+        return Err(BitmapError::PixelSliceOutOfBounds {
+            offset: bytes(sheet_width, y).saturating_add(bytes(x, 1)),
+            size: bytes(cut_width, cut_height),
+            available: bytes(sheet_width, sheet_height),
         });
     }
-    // Any other image is one mip chain per layer, and its first layer's
-    // chain starts at offset 0: walk it to this level, offset = the bytes of
-    // the larger levels, dims halving each step (floored at 1).
-    let mut offset = 0usize;
-    let (mut width, mut height) = (base_width, base_height);
-    for _ in 0..mip {
-        offset += format.level_bytes(width, height) as usize;
-        width = (width / 2).max(1);
-        height = (height / 2).max(1);
+    let plate = color_plate_rgba(blob, sheet_width, sheet_height)?;
+    let (mut width, mut height) = (cut_width as usize, cut_height as usize);
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for row in y as usize..y as usize + height {
+        let start = (row * sheet_width as usize + x as usize) * 4;
+        rgba.extend_from_slice(slice::bytes(&plate, start, width * 4)?);
     }
-    let mip_len = format.level_bytes(width, height) as usize;
+    // The tools take this format for a picture without alpha, and it reads as
+    // opaque whatever the plate holds there.
+    if format == BitmapFormat::R5g6b5 {
+        for [_, _, _, alpha] in rgba.as_chunks_mut::<4>().0 {
+            *alpha = 255;
+        }
+    }
+    for _ in 0..level {
+        if width == 1 && height == 1 {
+            break;
+        }
+        (rgba, width, height) = half_size(&rgba, width, height);
+    }
+    Ok(ThumbnailImage { rgba, width, height })
+}
 
-    let pixel_bytes = image.pixel_bytes()?;
-    let Some(bytes) = pixel_bytes.get(offset..offset + mip_len) else {
-        anyhow::bail!(
-            "bitmap image mip {mip} needs {} bytes at offset {offset} but only {} were available",
-            mip_len,
-            pixel_bytes.len()
-        );
+/// The next smaller level of `rgba`: each texel the rounded mean of four. A
+/// side of one texel counts that texel twice.
+fn half_size(rgba: &[u8], width: usize, height: usize) -> (Vec<u8>, usize, usize) {
+    let texels = rgba.as_chunks::<4>().0;
+    let texel = |x: usize, y: usize| {
+        let (x, y) = (x.min(width.saturating_sub(1)), y.min(height.saturating_sub(1)));
+        texels.get(y * width + x).copied().unwrap_or_default()
     };
-    Ok(BitmapLevel {
-        format,
-        width,
-        height,
-        bytes: bytes.to_vec(),
-        palette: bitmap.p8_palette(),
-        image_count,
-        mip_count,
-        format_name: image.format_name().unwrap_or_else(|| format!("{format:?}")),
-        type_name: image.type_name().unwrap_or_else(|| "2D texture".to_owned()),
-    })
-}
-
-/// Expand a level to RGBA. Needs no tag, so it can run on a worker.
-pub fn decode_bitmap_level(level: BitmapLevel) -> anyhow::Result<DecodedBitmapLevel> {
-    let rgba = decode_to_rgba8(level.format, level.width, level.height, &level.bytes, level.palette)?;
-    Ok(DecodedBitmapLevel {
-        width: level.width,
-        height: level.height,
-        image_count: level.image_count,
-        mip_count: level.mip_count,
-        format_name: level.format_name,
-        type_name: level.type_name,
-        rgba,
-    })
-}
-
-/// Mip `mip_index` of image `image_index`, read and decoded
-/// ([`extract_bitmap_level`], then [`decode_bitmap_level`]).
-pub fn decoded_bitmap_level(tag: &TagFile, image_index: usize, mip_index: usize) -> anyhow::Result<DecodedBitmapLevel> {
-    decode_bitmap_level(extract_bitmap_level(tag, image_index, mip_index)?)
+    let (half_width, half_height) = ((width / 2).max(1), (height / 2).max(1));
+    let mut out = Vec::with_capacity(half_width * half_height * 4);
+    for y in (0..half_height).map(|y| y * 2) {
+        for x in (0..half_width).map(|x| x * 2) {
+            let mut sums = [0u32; 4];
+            for four in [texel(x, y), texel(x + 1, y), texel(x, y + 1), texel(x + 1, y + 1)] {
+                for (sum, value) in sums.iter_mut().zip(four) {
+                    *sum += u32::from(value);
+                }
+            }
+            out.extend(sums.map(|sum| ((sum + 2) / 4) as u8));
+        }
+    }
+    (out, half_width, half_height)
 }
 
 /// `rgba` (`width × height`) scaled by nearest texel to fit within `max` on
@@ -177,52 +166,12 @@ pub fn smallest_mip_covering(width: u32, height: u32, mip_count: usize, max_edge
     level
 }
 
-/// An image decoded within an edge ([`decode_thumbnail`]).
+/// A picture decoded to RGBA8: `width * height * 4` bytes.
 #[derive(Debug, Clone)]
 pub struct ThumbnailImage {
     pub rgba: Vec<u8>,
     pub width: usize,
     pub height: usize,
-}
-
-/// Decode one bitmap down to something a `max_edge`-point cell can draw.
-///
-/// The mip chain does most of the work: a 2048×2048 BC7 decoded at level 0 to
-/// fill a 96-point cell is sixteen megabytes of RGBA thrown away, and a kit has
-/// thousands of these. Pick the smallest level that still covers the cell and
-/// decode only that; [`downscale_rgba`] takes it the rest of the way, and
-/// covers the bitmaps that ship no mips at all.
-pub fn decode_thumbnail(tag: &TagFile, image_index: usize, max_edge: u32) -> anyhow::Result<ThumbnailImage> {
-    let bitmap = Bitmap::new(tag)?;
-    if bitmap.is_empty() {
-        anyhow::bail!("bitmap tag has no images");
-    }
-    // Clamped rather than rejected: a shader may name an image index the
-    // bitmap it points at no longer has, and one stale index should cost the
-    // wrong image rather than the whole material.
-    let image_index = image_index.min(bitmap.len() - 1);
-    let image = bitmap
-        .image(image_index)
-        .ok_or_else(|| anyhow::anyhow!("bitmap tag has no image {image_index}"))?;
-    let mip = smallest_mip_covering(image.width(), image.height(), (image.mipmap_levels() as usize).max(1), max_edge);
-    let data = decoded_bitmap_level(tag, image_index, mip)?;
-    let (width, height) = (data.width as usize, data.height as usize);
-    let texels = width * height * 4;
-    // A level that already fits is the thumbnail as decoded: the downscale
-    // would copy it a texel at a time, which was most of resolving a model's
-    // textures.
-    let fits = width.max(height) <= max_edge as usize && width > 0 && height > 0;
-    let (rgba, width, height) = if fits && data.rgba.len() >= texels {
-        let mut rgba = data.rgba;
-        rgba.truncate(texels);
-        (rgba, width, height)
-    } else {
-        downscale_rgba(&data.rgba, data.width, data.height, max_edge)
-    };
-    if width == 0 || height == 0 {
-        anyhow::bail!("bitmap image is empty at every mip level");
-    }
-    Ok(ThumbnailImage { rgba, width, height })
 }
 
 #[cfg(test)]
@@ -258,5 +207,46 @@ mod tests {
         assert_eq!(smallest_mip_covering(2048, 2048, 1, 96), 0);
         assert_eq!(smallest_mip_covering(2048, 2048, 0, 96), 0);
         assert_eq!(smallest_mip_covering(32, 32, 6, 96), 0);
+    }
+
+    /// Three layers of one byte each: side by side, and with two bytes of
+    /// smaller levels behind each layer but the last.
+    #[test]
+    fn layers_decode_wherever_their_chains_put_them() {
+        let expected = [1u8, 1, 1, 255, 2, 2, 2, 255, 3, 3, 3, 255];
+        for bytes in [&[1u8, 2, 3][..], &[1, 9, 9, 2, 9, 9, 3]] {
+            let rgba = decode_parts(BitmapFormat::Y8, 1, 1, 3, bytes, P8Palette::Halo2).unwrap();
+            assert_eq!(rgba, expected);
+        }
+        assert!(decode_parts(BitmapFormat::Y8, 1, 1, 3, &[1, 2], P8Palette::Halo2).is_err());
+    }
+
+    #[test]
+    fn overflowing_surface_sizes_return_an_error() {
+        for format in [BitmapFormat::Dxt5, BitmapFormat::Abgrfp32] {
+            assert!(decode_parts(format, u32::MAX, u32::MAX, 6, &[], P8Palette::Halo2).is_err());
+        }
+    }
+
+    /// A plate of 4x2 texels whose right half is the picture: level 0 is cut
+    /// out of it, level 1 is the mean of its four texels.
+    #[test]
+    fn a_picture_from_the_plate_is_cut_out_and_averaged_down() {
+        // Stored as blue, green, red, alpha.
+        let texel = |red: u8| [0, 0, red, 0];
+        let plate: Vec<u8> = [99, 99, 10, 20, 99, 99, 30, 41].into_iter().flat_map(texel).collect();
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &plate).unwrap();
+        let mut blob = (plate.len() as u32).to_be_bytes().to_vec();
+        blob.extend_from_slice(&encoder.finish().unwrap());
+
+        let cut = |format, rect, level| cut_from_plate(format, &blob, [4, 2], rect, level);
+        let whole = cut(BitmapFormat::A8y8, [2, 0, 2, 2], 0).unwrap();
+        assert_eq!((whole.width, whole.height), (2, 2));
+        assert_eq!(whole.rgba, [10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0, 41, 0, 0, 0]);
+        let small = cut(BitmapFormat::R5g6b5, [2, 0, 2, 2], 1).unwrap();
+        assert_eq!((small.width, small.height), (1, 1));
+        assert_eq!(small.rgba, [25, 0, 0, 255]);
+        assert!(cut(BitmapFormat::A8y8, [3, 0, 2, 2], 0).is_err());
     }
 }

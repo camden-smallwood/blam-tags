@@ -1,4 +1,4 @@
-//! A bitmap's sequences and sprites as [`BitmapDefinition`] reads them: both
+//! A bitmap's sequences and sprites as [`BitmapHeader`] reads them: both
 //! blocks kept apart, the frame rule the game uses, and the GPU particle frame
 //! list. Expected values are the tags' own fields.
 //!
@@ -7,10 +7,15 @@
 
 mod common;
 
-use blam_tags::bitmap::{BitmapDefinition, BitmapSequence, BitmapSprite, GPU_PARTICLE_MOST_FRAMES};
+use std::sync::Arc;
+
+use blam_tags::bitmap::{BitmapHeader, BitmapSequence, BitmapSprite, GPU_PARTICLE_MOST_FRAMES, PixelId, decode_level};
+use blam_tags::game::GameId;
+use blam_tags::tag_file_backends::TagSource;
 use blam_tags::tag_files::tag_files_dx9::read_classic_tag_file;
 use blam_tags::tag_files::single_tag_file::TagFile;
 use blam_tags::tag_files::tag_group_layout::TagLayout;
+use blam_tags::{OpenTag, OpenTags, TagFileName, TagInstances, TagInstancesPolicy, TagLoadError, TagStore, TagVersion};
 
 fn load_halo_ce(rel: &str) -> Option<TagFile> {
     common::kit_classic_tag("BLAM_TEST_HCEEK", "haloce_mcc", "bitmap", rel)
@@ -18,6 +23,10 @@ fn load_halo_ce(rel: &str) -> Option<TagFile> {
 
 fn load_halo_3(rel: &str) -> Option<TagFile> {
     Some(TagFile::read(common::kit("BLAM_TEST_H3EK")?.tags().join(rel)).unwrap())
+}
+
+fn header(tag: &TagFile) -> BitmapHeader {
+    BitmapHeader::read(&tag.root(), PixelId(0)).unwrap()
 }
 
 fn sprite(bitmap_index: i16) -> BitmapSprite {
@@ -80,16 +89,16 @@ fn a_sprites_registration_hangs_from_its_top_left() {
 #[test]
 fn the_particle_frame_list_takes_manual_sequences_first_at_the_next_index() {
     let named = |name: &str| BitmapSequence { name: name.to_owned(), ..Default::default() };
-    let mut definition = BitmapDefinition {
+    let mut header = BitmapHeader {
         sequences: vec![named("a"), named("b"), named("c")],
         ..Default::default()
     };
-    assert_eq!(definition.gpu_frame_sequence(0).unwrap().name, "b");
-    assert_eq!(definition.gpu_frame_sequence(2).unwrap().name, "a");
-    definition.manual_sequences = vec![named("m0"), named("m1")];
-    assert_eq!(definition.gpu_frame_sequence(0).unwrap().name, "m1");
-    assert_eq!(definition.gpu_frame_sequence(1).unwrap().name, "m0");
-    assert!(BitmapDefinition::default().gpu_frame_sequence(0).is_none());
+    assert_eq!(header.gpu_frame_sequence(0).unwrap().name, "b");
+    assert_eq!(header.gpu_frame_sequence(2).unwrap().name, "a");
+    header.manual_sequences = vec![named("m0"), named("m1")];
+    assert_eq!(header.gpu_frame_sequence(0).unwrap().name, "m1");
+    assert_eq!(header.gpu_frame_sequence(1).unwrap().name, "m0");
+    assert!(BitmapHeader::default().gpu_frame_sequence(0).is_none());
     assert_eq!(GPU_PARTICLE_MOST_FRAMES, 15);
 }
 
@@ -100,13 +109,13 @@ fn halo_ce_sprite_sheet_reads_every_sequence() {
     let Some(tag) = load_halo_ce("ui/hud/bitmaps/combined/hud_msg_icons.bitmap") else {
         return;
     };
-    let definition = BitmapDefinition::from_tag(&tag);
-    assert_eq!(definition.sprite_spacing, 4);
-    assert_eq!(definition.sequences.len(), 25);
-    assert!(definition.manual_sequences.is_empty());
-    assert_eq!(definition.images.len(), 4);
-    assert_eq!((definition.images[3].width, definition.images[3].height), (512, 256));
-    let seventh = &definition.sequences[7];
+    let header = header(&tag);
+    assert_eq!(header.sprite_spacing, 4);
+    assert_eq!(header.sequences.len(), 25);
+    assert!(header.manual_sequences.is_empty());
+    assert_eq!(header.images.len(), 4);
+    assert_eq!((header.images[3].width, header.images[3].height), (512, 256));
+    let seventh = &header.sequences[7];
     assert_eq!(
         seventh.sprites,
         [BitmapSprite {
@@ -119,9 +128,9 @@ fn halo_ce_sprite_sheet_reads_every_sequence() {
         }]
     );
     assert_eq!(seventh.frame_bitmap(0), 1);
-    assert_eq!(definition.sequences[3].frame_bitmap(0), 0);
-    assert_eq!(definition.sequences[8].name, "import #8");
-    assert_eq!(definition.sequences[8].display_name(), None);
+    assert_eq!(header.sequences[3].frame_bitmap(0), 0);
+    assert_eq!(header.sequences[8].name, "import #8");
+    assert_eq!(header.sequences[8].display_name(), None);
 }
 
 /// One sequence whose eight sprites are each on their own page.
@@ -130,8 +139,8 @@ fn halo_ce_sprites_can_spread_over_pages() {
     let Some(tag) = load_halo_ce("effects/particles/energy/bitmaps/shield c generic.bitmap") else {
         return;
     };
-    let definition = BitmapDefinition::from_tag(&tag);
-    let only = &definition.sequences[0];
+    let header = header(&tag);
+    let only = &header.sequences[0];
     assert_eq!((only.first_bitmap_index, only.bitmap_count), (0, 0));
     assert_eq!((0..8).map(|frame| only.frame_bitmap(frame)).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 6, 7]);
     assert_eq!(only.frame_bitmap(9), 1);
@@ -143,11 +152,11 @@ fn halo_3_empty_sequence_has_no_frames() {
     let Some(tag) = load_halo_3("ui/chud/bitmaps/medals/medals.bitmap") else {
         return;
     };
-    let definition = BitmapDefinition::from_tag(&tag);
-    let empty = &definition.sequences[62];
+    let header = header(&tag);
+    let empty = &header.sequences[62];
     assert_eq!((empty.first_bitmap_index, empty.bitmap_count), (-1, 0));
     assert_eq!(empty.frame_count(), 0);
-    assert_eq!(definition.sequences[0].frame_count(), 1);
+    assert_eq!(header.sequences[0].frame_count(), 1);
 }
 
 /// A plate with only manual sequences: the processed block stays empty, and
@@ -157,23 +166,62 @@ fn halo_3_manual_sequences_stay_apart() {
     let Some(tag) = load_halo_3("fx/particles/atmospheric/_bitmaps/rolling_smoke_plate.bitmap") else {
         return;
     };
-    let definition = BitmapDefinition::from_tag(&tag);
-    assert!(definition.sequences.is_empty());
-    assert_eq!(definition.sprite_spacing, -1);
-    assert_eq!(definition.manual_sequences.len(), 1);
-    let small = &definition.manual_sequences[0];
+    let header = header(&tag);
+    assert!(header.sequences.is_empty());
+    assert_eq!(header.sprite_spacing, -1);
+    assert_eq!(header.manual_sequences.len(), 1);
+    let small = &header.manual_sequences[0];
     assert_eq!(small.display_name(), Some("small"));
     assert_eq!(small.sprites.len(), 4);
     assert_eq!(small.sprites[1].rect(), [6.145_025_7, 5.795_026, 6.239_09, 5.889_09]);
-    assert_eq!(definition.gpu_frame_sequence(0), Some(small));
+    assert_eq!(header.gpu_frame_sequence(0), Some(small));
 }
 
-/// Every bitmap in every kit that is set up reads into a definition without
+#[test]
+fn skimmed_bitmap_levels_read_only_from_the_version_the_header_saw() {
+    let Some(kit) = common::kit("BLAM_TEST_H3EK") else { return };
+    let source = TagSource::LooseFolder {
+        root: kit.tags(),
+        game: Some(GameId::Halo3),
+        definitions_root: common::definitions_root(),
+    };
+    let open = OpenTags::default();
+    let store = TagStore::new(Arc::new(source), TagInstances::new(TagInstancesPolicy { kept_bytes: 0 }), open.clone());
+    let name = TagFileName::new(
+        u32::from_be_bytes(*b"bitm"),
+        "bitmap",
+        r"fx\particles\atmospheric\_bitmaps\rolling_smoke_plate",
+    );
+    let skim = store.view().skim(&name).unwrap();
+    let root = skim.root();
+    let payload = root.field_path("processed pixel data").unwrap();
+    assert!(payload.data_shared().is_none(), "the skim must leave the pixel blob unread");
+    let header = BitmapHeader::read(&root, PixelId(0)).unwrap();
+    let level = header.first_part_of_level(0, 0).unwrap();
+    assert!(level.at.len() < payload.data_at().unwrap().len() || header.levels(0).len() == 1);
+    let bytes = store.read_data(&level.at).unwrap();
+    let image = decode_level(&level, &bytes).unwrap();
+    assert_eq!((image.width, image.height), (level.width as usize, level.height as usize));
+
+    let document = store.view().load(&name).unwrap().tag;
+    let root = document.root();
+    let blob = root.field_path("processed pixel data").unwrap().data_shared().unwrap();
+    let first = header.images[0].pixels_offset as usize;
+    assert_eq!(&bytes[..], &blob[first..first + level.at.len()]);
+    open.set(skim.key().clone(), OpenTag { tag: document, version: TagVersion::Document { id: 1, revision: 1 } });
+    assert!(matches!(store.read_data(&level.at), Err(TagLoadError::Changed { .. })));
+    let draft = store.view().skim(&name).unwrap();
+    let header = BitmapHeader::read(&draft.root(), PixelId(1)).unwrap();
+    let level = header.first_part_of_level(0, 0).unwrap();
+    assert_eq!(&store.read_data(&level.at).unwrap()[..], &bytes[..]);
+}
+
+/// Every bitmap in every kit that is set up reads into a header without
 /// panicking: its typed enums resolve every option the kits store, and its
 /// sprites and sequences read. The preview reads every bitmap through this.
 #[test]
 #[ignore = "reads every bitmap in each kit; run with --ignored"]
-fn every_kit_bitmap_reads_its_definition() {
+fn every_kit_bitmap_reads_its_header() {
     let kits = [
         ("BLAM_TEST_HCEEK", Some("haloce_mcc")),
         ("BLAM_TEST_H2EK", Some("halo2_mcc")),
@@ -200,7 +248,7 @@ fn every_kit_bitmap_reads_its_definition() {
                 continue;
             };
             read += 1;
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| BitmapDefinition::from_tag(&tag))).is_err() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| header(&tag))).is_err() {
                 failures.push(path.display().to_string());
             }
         }

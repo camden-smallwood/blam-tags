@@ -1,115 +1,138 @@
-//! W1c's water gates (`geometry::water_halo4`), on the Halo 4 kit.
+//! Halo 4's water (`geometry::water::water_parts`) on the editing kit.
 //!
-//! The kit census (every root's BSPs and their prefab bodies, by tag) finds
-//! 44 cluster parts flagged `is water surface`: `ca_gore_valley` 12,
-//! `z11_valhalla` 12, `ff92_valhalla` 12, `ff155_breach` 5,
-//! `ff151_mezzanine` 2, `dlc_forge_island` 1. A loaded level holds only its
-//! zone set's BSPs, so the counts here are the loaded ones (printed).
+//! The kit's BSPs and their prefab bodies have 44 cluster parts flagged `is
+//! water surface`: `ca_gore_valley` 12, `z11_valhalla` 12, `ff92_valhalla` 12,
+//! `ff155_breach` 5, `ff151_mezzanine` 2, `dlc_forge_island` 1. A loaded level
+//! holds only the BSPs of its zone set, so fewer are found here; the counts
+//! print.
 //!
-//! - Each level with water reads parts, triangles and records; every corner
-//!   lies on a vertex of its loaded cluster mesh (the build reads the drawn
-//!   geometry's own raw vertices); every part's material is water. The
-//!   control: corners moved by 1 wu lie on none.
-//! - `ca_warhouse` has no water: nothing is read (the control level).
-//! - The cluster rule: read with no mesh owned by a cluster, every part
-//!   would be skipped (MCC walks clusters), so ownership is what keeps them.
+//! - Every part belongs to a cluster, and its corners are what the tag says
+//!   when it is read row by row: the raw vertex the corner names, and the
+//!   water vertex of the part's own index list. The control: the raw vertex
+//!   after it is another one.
+//! - `ca_warhouse` has no water.
 //!
-//! Kit from `BLAM_TEST_H4EK` (root) through `blam_tags::test_kits`. Release
-//! only. Counts print.
+//! The kit's folder is `BLAM_TEST_H4EK`; without it the tests pass over.
 
-use blam_sim::geometry::water_halo4::{Halo4BspWater, halo4_water_load, halo4_water_parts_read, triangle_record};
+use blam_sim::geometry::geometry_definitions::GeometrySource;
+use blam_sim::geometry::water::{WaterCorner, WaterPart, water_parts};
 use blam_sim::objects::object_placement::CreationOptions;
-use blam_sim::scenario::scenario_zone_state::{Level, level_load};
-use blam_sim::tag_files::BackendTags;
+use blam_sim::scenario::scenario_zone_state::{Level, LevelInputs, LoadedBsp};
+use blam_sim::tag_files::{TagKit, Tags};
 use blam_tags::game::GameId;
+use blam_tags::tag_file_backends::TagSource;
 use blam_tags::test_kits::{definitions_root, kit_tags};
+use blam_tags::{TagHandle, TagStruct};
 
 const WITH_WATER: [&str; 6] = [
-    "levels\\multi\\ca_gore_valley\\ca_gore_valley",
-    "levels\\multi\\z11_valhalla\\z11_valhalla",
-    "levels\\firefight\\ff92_valhalla\\ff92_valhalla",
-    "levels\\dlc\\ff155_breach\\ff155_breach",
-    "levels\\dlc\\ff151_mezzanine\\ff151_mezzanine",
-    "levels\\dlc\\dlc_forge_island\\dlc_forge_island",
+    r"levels\multi\ca_gore_valley\ca_gore_valley",
+    r"levels\multi\z11_valhalla\z11_valhalla",
+    r"levels\firefight\ff92_valhalla\ff92_valhalla",
+    r"levels\dlc\ff155_breach\ff155_breach",
+    r"levels\dlc\ff151_mezzanine\ff151_mezzanine",
+    r"levels\dlc\dlc_forge_island\dlc_forge_island",
 ];
 
-fn load(path: &str) -> Option<(BackendTags, Level)> {
-    let tags = kit_tags("BLAM_TEST_H4EK")?;
-    let kit = BackendTags::kit_folder(GameId::Halo4, tags, definitions_root());
-    let level = level_load(&kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
-    Some((kit, level))
+fn kit() -> Option<TagKit> {
+    let root = kit_tags("BLAM_TEST_H4EK")?;
+    let definitions_root = definitions_root();
+    let source = TagSource::LooseFolder { root, game: Some(GameId::Halo4), definitions_root: definitions_root.clone() };
+    Some(TagKit::of_source(&source, &definitions_root))
 }
 
-/// Whether `p` is within 1e-3 of a vertex of BSP `bsp`'s loaded mesh `mesh`.
-fn on_mesh(level: &Level, bsp: u8, mesh: usize, p: [f32; 3]) -> bool {
-    let Some(m) = level.bsps.iter().find(|b| b.index == bsp).and_then(|b| b.geometry.meshes.get(mesh)) else { return false };
-    m.vertices.iter().any(|v| (v.position.x - p[0]).abs() < 1e-3 && (v.position.y - p[1]).abs() < 1e-3 && (v.position.z - p[2]).abs() < 1e-3)
+fn load(kit: &TagKit, scenario: &str) -> (Tags, Level) {
+    let tags = kit.tags();
+    let inputs = LevelInputs { scenario, selection: None, creation: CreationOptions::default(), previous: None, threads: 4 };
+    let level = Level::load(&tags, &inputs).unwrap_or_else(|error| panic!("{scenario}: {error:?}"));
+    (tags, level)
 }
 
-fn summary(name: &str, water: &[Halo4BspWater], warnings: &[String]) -> (usize, usize) {
-    let parts: usize = water.iter().map(|b| b.parts.len()).sum();
-    let triangles: usize = water.iter().flat_map(|b| &b.parts).map(|p| p.triangles.len()).sum();
-    let skipped: usize = water.iter().map(|b| b.skipped).sum();
-    eprintln!("{name}: {} BSPs with water, {parts} parts, {triangles} triangles, {skipped} skipped; warnings {:?}", water.len(), warnings.iter().take(6).collect::<Vec<_>>());
-    for b in water {
-        eprintln!("  bsp {} from {:?}: {} parts", b.bsp, b.tag.as_ref().map(|t| t.path.as_str()), b.parts.len());
+/// The tag whose meshes the BSP draws, and the name of its render geometry.
+fn drawn_tag(tags: &Tags, level: &Level, bsp: &LoadedBsp) -> Option<(TagHandle, &'static str)> {
+    if bsp.geometry.source == GeometrySource::Structure {
+        let structure = level.scenario.bsps.get(usize::from(bsp.index))?.structure.as_ref()?;
+        return Some((tags.raw(structure).ok()?, "render geometry"));
     }
-    (parts, triangles)
+    let lightmap = tags.raw(level.scenario.lightmap.as_ref()?).ok()?;
+    let row = lightmap.root().elements("lightmap BSP references").get(usize::from(bsp.index)).copied()?;
+    Some((tags.raw(row.reference("lightmap bsp data reference")?).ok()?, "imported geometry"))
+}
+
+fn near<const N: usize>(a: [f32; N], b: [f32; N]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3)
+}
+
+/// A mesh's rows, found by name and read one at a time.
+struct TagRows<'a> {
+    starts: Vec<TagStruct<'a>>,
+    vertices: Vec<TagStruct<'a>>,
+    water_indices: Vec<TagStruct<'a>>,
+    water_vertices: Vec<TagStruct<'a>>,
+}
+
+impl<'a> TagRows<'a> {
+    fn of(tag: &'a TagHandle, geometry: &str, mesh: u16) -> Self {
+        let root = tag.root();
+        let raw = format!("{geometry}/per mesh temporary[{mesh}]");
+        Self {
+            starts: root.elements(&format!("{geometry}/meshes[{mesh}]/water indices start")),
+            vertices: root.elements(&format!("{raw}/raw vertices")),
+            water_indices: root.elements(&format!("{raw}/raw water data[0]/raw water indices")),
+            water_vertices: root.elements(&format!("{raw}/raw water data[0]/raw water vertices")),
+        }
+    }
+
+    fn vertex_is(&self, vertex: u32, corner: &WaterCorner) -> bool {
+        self.vertices.get(vertex as usize).is_some_and(|row| {
+            let (position, color) = (row.read_point3d("position"), row.read_point3d("vertex color"));
+            near([position.x, position.y, position.z], corner.position) && near([color.x], [corner.water_scale])
+        })
+    }
+
+    /// Whether corner `at` of the part has the base texcoord of its water
+    /// vertex.
+    fn water_is(&self, part: &WaterPart, at: usize, corner: &WaterCorner) -> bool {
+        let word = |rows: &[TagStruct<'_>], row: usize| rows.get(row).map(|row| usize::from(row.int("word") as u16));
+        let water = word(&self.starts, usize::from(part.part)).and_then(|start| word(&self.water_indices, start + at)).and_then(|row| self.water_vertices.get(row));
+        water.is_some_and(|row| {
+            let base = row.read_point2d("base texcoord");
+            near([base.x, base.y, 0.0], corner.base_texcoord)
+        })
+    }
 }
 
 #[test]
-fn halo4_kit_water_reads_its_cluster_parts() {
-    let mut levels_with = 0;
-    let mut total_parts = 0;
-    for path in WITH_WATER {
-        let Some((kit, level)) = load(path) else { return };
-        let mut warnings = Vec::new();
-        let water = halo4_water_load(&kit, &level, &mut warnings);
-        let (parts, triangles) = summary(path, &water, &warnings);
-        total_parts += parts;
-        levels_with += usize::from(parts > 0);
-        let (mut on, mut moved_on, mut corners) = (0usize, 0usize, 0usize);
-        for b in &water {
-            for part in &b.parts {
-                assert!(part.cluster.is_some(), "{path}: a kept part has no cluster");
-                for t in &part.triangles {
-                    assert_eq!(triangle_record(t).len() * 4, 192);
-                    for c in t {
-                        corners += 1;
-                        on += usize::from(on_mesh(&level, b.bsp, part.mesh, c.position));
-                        moved_on += usize::from(on_mesh(&level, b.bsp, part.mesh, [c.position[0] + 1.0, c.position[1], c.position[2] + 1.0]));
-                    }
-                }
+fn water_parts_are_what_the_tags_say() {
+    let Some(kit) = kit() else { return };
+    let mut levels_with_water = 0;
+    for scenario in WITH_WATER {
+        let (tags, level) = load(&kit, scenario);
+        let parts = water_parts(&level, &tags);
+        let triangles: usize = parts.iter().map(|part| part.triangles.len()).sum();
+        eprintln!("{scenario}: {} water parts, {triangles} triangles", parts.len());
+        levels_with_water += usize::from(!parts.is_empty());
+        let (mut corners, mut next_is_same) = (0usize, 0usize);
+        for part in &parts {
+            let at = format!("{scenario}, BSP {} mesh {} part {}", part.bsp, part.mesh, part.part);
+            assert!(part.cluster.is_some(), "{at}: no cluster");
+            let bsp = level.bsps.iter().find(|bsp| bsp.index == part.bsp).unwrap_or_else(|| panic!("{at}: not a loaded BSP"));
+            let (tag, geometry) = drawn_tag(&tags, &level, bsp).unwrap_or_else(|| panic!("{at}: no tag"));
+            let rows = TagRows::of(&tag, geometry, part.mesh);
+            for (k, corner) in part.triangles.iter().flatten().enumerate() {
+                assert!(rows.vertex_is(corner.vertex_index, corner), "{at}: corner {k} is not raw vertex {}", corner.vertex_index);
+                assert!(rows.water_is(part, k, corner), "{at}: corner {k} has another water vertex");
+                corners += 1;
+                next_is_same += usize::from(rows.vertex_is(corner.vertex_index + 1, corner));
             }
         }
-        eprintln!("  corners on their loaded mesh {on} of {corners}; moved by 1 wu {moved_on}");
-        if parts > 0 {
-            assert!(triangles > 0, "{path}: water parts without triangles");
-            assert!(on * 10 >= corners * 9, "{path}: corners off their loaded cluster mesh ({on} of {corners})");
-            assert!(moved_on * 10 < corners, "the control: moved corners should not lie on the mesh ({moved_on} of {corners})");
-        }
+        assert!(next_is_same * 10 <= corners, "{scenario}: {next_is_same} of {corners} corners are the next raw vertex as well");
     }
-    eprintln!("Halo 4 kit water: {levels_with} of {} levels, {total_parts} parts loaded", WITH_WATER.len());
-    assert!(levels_with >= 2, "fewer than two of the census's water levels read water");
+    assert!(levels_with_water >= 2, "{levels_with_water} levels with water");
 }
 
 #[test]
-fn halo4_kit_water_control_levels() {
-    let Some((kit, level)) = load("levels\\multi\\ca_warhouse\\ca_warhouse") else { return };
-    let mut warnings = Vec::new();
-    let water = halo4_water_load(&kit, &level, &mut warnings);
-    let (parts, _) = summary("ca_warhouse", &water, &warnings);
-    assert_eq!(parts, 0, "ca_warhouse has no water");
-
-    // The cluster rule: z11_valhalla's river read as if no cluster owned
-    // its meshes keeps the parts' triangles but names no cluster, which
-    // `halo4_water_load` skips; read with its owners, every part has one.
-    let Some((kit, level)) = load("levels\\multi\\z11_valhalla\\z11_valhalla") else { return };
-    let Some(sbsp) = level.scenario.bsps.first().and_then(|b| b.structure.clone()) else { panic!("z11_valhalla names no BSP") };
-    let tag = kit.read_reference(&sbsp).unwrap_or_else(|e| panic!("{}: {e}", sbsp.path));
-    let (unowned, _) = halo4_water_parts_read(tag.root(), "render geometry", |_| None);
-    let (owned, _) = halo4_water_parts_read(tag.root(), "render geometry", |_| Some(0));
-    eprintln!("z11_valhalla sbsp: {} water parts read", owned.len());
-    assert!(!owned.is_empty() && owned.iter().all(|p| p.cluster.is_some()));
-    assert!(unowned.iter().all(|p| p.cluster.is_none()), "the control: no owner, no cluster");
+fn a_dry_level_has_no_water() {
+    let Some(kit) = kit() else { return };
+    let (tags, level) = load(&kit, r"levels\multi\ca_warhouse\ca_warhouse");
+    assert!(water_parts(&level, &tags).is_empty());
 }

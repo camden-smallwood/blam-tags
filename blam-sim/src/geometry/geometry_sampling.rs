@@ -29,7 +29,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use blam_tags::bitmap::decode::decode_to_rgba8;
+use blam_tags::bitmap::decode_block_rgba8;
 use blam_tags::bitmap::level::decode_level;
 use blam_tags::bitmap::{BitmapFormat, BitmapHeader, P8Palette, PixelEncoding, StoredLevel};
 use blam_tags::game::GameId;
@@ -345,7 +345,10 @@ impl StoredTexels {
         let block = (y / bh) as usize * blocks_x + (x / bw) as usize;
         let start = layer as usize * self.layer_bytes + block * bb as usize;
         let raw = self.bytes.get(start..start + bb as usize)?;
-        let rgba = decode_to_rgba8(format, bw, bh, raw, self.palette).ok()?;
+        // A probe can make thousands of these single-texel queries. One
+        // decoded block fits on the stack, including both BC5 variants.
+        let mut rgba = [0; 64];
+        decode_block_rgba8(format, raw, self.palette, &mut rgba).ok()?;
         let at = (((y % bh) * bw + (x % bw)) * 4) as usize;
         let p = rgba.get(at..at + 4)?;
         Some([p[0], p[1], p[2], p[3]])

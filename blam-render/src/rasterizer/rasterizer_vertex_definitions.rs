@@ -1,58 +1,39 @@
-//! Ares `rasterizer/rasterizer_vertex_definitions`: the GPU vertex
-//! vocabulary, defined once: attribute formats, attributes at the fixed
-//! locations (`blam_shade::hlsl::wgpu_layout`, by semantic), interleaved
-//! layouts and how a stream steps, plus the layouts several passes share.
-//! Each game's own vertex records (their layouts differ as the games'
-//! vertex types do) are built from these where the pass that draws them
-//! lives.
+//! Ares `rasterizer/rasterizer_vertex_definitions`: vertex layouts as a
+//! pipeline takes them: attributes at the fixed locations
+//! (`blam_shade::hlsl::wgpu_layout`, by semantic), interleaved layouts and
+//! how a stream steps, plus the layouts several passes share.
+//!
+//! What a tag's vertices look like (formats, tables, strides) is defined
+//! once, in `blam_tags::render_geometry::vertex_layout`, beside the code that
+//! writes them. [`VertexLayout::of`] and [`VertexLayout::of_table`] turn such
+//! a table into a pipeline's layout; layouts of our own meshes are written
+//! out here or where the pass that draws them lives.
 
 use std::hash::{Hash, Hasher};
 
-use blam_sim::models::models::RenderModelVertex;
+pub use blam_tags::render_geometry::vertex_layout::{LevelVertexLayout, VertexElement, VertexFormat, VertexStream, VertexTable};
 
 use crate::rasterizer::VertexLayoutId;
 use crate::rasterizer::rasterizer_states::VertexBufferDesc;
 
-/// A vertex attribute's format. The renderer's own list, so layouts hash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VertexFormat {
-    Float32,
-    Float32x2,
-    Float32x3,
-    Float32x4,
-    Unorm8x4,
-    Snorm8x4,
-    Snorm16x2,
-    Snorm16x4,
-    Unorm16x2,
-    Unorm16x4,
-    Uint8x4,
-    Uint16x4,
-    Uint32,
-}
-
-impl VertexFormat {
-    pub fn wgpu(self) -> wgpu::VertexFormat {
-        match self {
-            Self::Float32 => wgpu::VertexFormat::Float32,
-            Self::Float32x2 => wgpu::VertexFormat::Float32x2,
-            Self::Float32x3 => wgpu::VertexFormat::Float32x3,
-            Self::Float32x4 => wgpu::VertexFormat::Float32x4,
-            Self::Unorm8x4 => wgpu::VertexFormat::Unorm8x4,
-            Self::Snorm8x4 => wgpu::VertexFormat::Snorm8x4,
-            Self::Snorm16x2 => wgpu::VertexFormat::Snorm16x2,
-            Self::Snorm16x4 => wgpu::VertexFormat::Snorm16x4,
-            Self::Unorm16x2 => wgpu::VertexFormat::Unorm16x2,
-            Self::Unorm16x4 => wgpu::VertexFormat::Unorm16x4,
-            Self::Uint8x4 => wgpu::VertexFormat::Uint8x4,
-            Self::Uint16x4 => wgpu::VertexFormat::Uint16x4,
-            Self::Uint32 => wgpu::VertexFormat::Uint32,
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn size(self) -> u32 {
-        self.wgpu().size() as u32
+/// `format` as wgpu names it.
+pub const fn wgpu_format(format: VertexFormat) -> wgpu::VertexFormat {
+    match format {
+        VertexFormat::Float32 => wgpu::VertexFormat::Float32,
+        VertexFormat::Float32x2 => wgpu::VertexFormat::Float32x2,
+        VertexFormat::Float32x3 => wgpu::VertexFormat::Float32x3,
+        VertexFormat::Float32x4 => wgpu::VertexFormat::Float32x4,
+        VertexFormat::Float16x2 => wgpu::VertexFormat::Float16x2,
+        VertexFormat::Float16x4 => wgpu::VertexFormat::Float16x4,
+        VertexFormat::Unorm8x4 => wgpu::VertexFormat::Unorm8x4,
+        VertexFormat::Snorm8x4 => wgpu::VertexFormat::Snorm8x4,
+        VertexFormat::Snorm16x2 => wgpu::VertexFormat::Snorm16x2,
+        VertexFormat::Snorm16x4 => wgpu::VertexFormat::Snorm16x4,
+        VertexFormat::Unorm16x2 => wgpu::VertexFormat::Unorm16x2,
+        VertexFormat::Unorm16x4 => wgpu::VertexFormat::Unorm16x4,
+        VertexFormat::Uint8x4 => wgpu::VertexFormat::Uint8x4,
+        VertexFormat::Uint16x4 => wgpu::VertexFormat::Uint16x4,
+        VertexFormat::Uint32 => wgpu::VertexFormat::Uint32,
     }
 }
 
@@ -74,9 +55,22 @@ pub struct VertexLayout {
 }
 
 impl VertexLayout {
-    /// The layout every Phase 1 mesh uses and `stages/plain.rs` reads:
-    /// position (0), normal (1) and lightmap coordinate (2), all floats,
-    /// 32 bytes (the level scene's `LEVEL_VERTEX_STRIDE` records).
+    /// The layout of a level, object or effect mesh of the tags.
+    pub fn of(layout: LevelVertexLayout) -> Self {
+        Self::of_table(layout.table())
+    }
+
+    /// Each element at its semantic's fixed location.
+    pub fn of_table(table: &VertexTable) -> Self {
+        Self {
+            stride: table.stride,
+            attributes: table.elements.iter().map(|element| attribute(element.semantic, element.format, element.offset)).collect(),
+        }
+    }
+
+    /// What `render_plain.rs` draws: position (0), normal (1) and texture
+    /// coordinate (2), all floats, 32 bytes, as
+    /// [`LevelVertexLayout::Plain`].
     pub fn plain() -> Self {
         let attribute = |location, format, offset| VertexAttribute { location, format, offset };
         Self {
@@ -101,16 +95,23 @@ impl VertexLayout {
         self.buffer_desc_stepped(StreamStep::Vertex)
     }
 
-    /// The layout as a pipeline's vertex buffer read once per `step`.
+    /// The layout as a pipeline's vertex buffer read once per `step`. A
+    /// stride of 0 gives every vertex the buffer's one element.
     pub fn buffer_desc_stepped(&self, step: StreamStep) -> VertexBufferDesc {
         VertexBufferDesc {
-            stride: u64::from(self.stride),
-            step: step.wgpu(),
+            stride: match step {
+                StreamStep::Vertex | StreamStep::Instance => u64::from(self.stride),
+                StreamStep::Constant => 0,
+            },
+            step: match step {
+                StreamStep::Vertex | StreamStep::Constant => wgpu::VertexStepMode::Vertex,
+                StreamStep::Instance => wgpu::VertexStepMode::Instance,
+            },
             attributes: self
                 .attributes
                 .iter()
                 .map(|a| wgpu::VertexAttribute {
-                    format: a.format.wgpu(),
+                    format: wgpu_format(a.format),
                     offset: u64::from(a.offset),
                     shader_location: a.location,
                 })
@@ -121,23 +122,16 @@ impl VertexLayout {
 
 /// How often a bound stream advances: once a vertex, or once an instance
 /// of the draw (`D3DSTREAMSOURCE_INSTANCEDATA`, `D3D11_INPUT_PER_INSTANCE_DATA`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StreamStep {
     Vertex,
     Instance,
+    /// One element for the whole draw: stride 0.
+    Constant,
 }
 
-impl StreamStep {
-    pub fn wgpu(self) -> wgpu::VertexStepMode {
-        match self {
-            Self::Vertex => wgpu::VertexStepMode::Vertex,
-            Self::Instance => wgpu::VertexStepMode::Instance,
-        }
-    }
-}
-
-/// `attribute`'s fixed location (`core::hlsl::wgpu`'s table, by canonical
-/// semantic).
+/// `semantic`'s fixed location (`blam_shade::hlsl::wgpu_layout`'s table, by
+/// canonical semantic: `TEXCOORD0`).
 pub fn location(semantic: &str) -> u32 {
     blam_shade::hlsl::wgpu_layout::attribute_location(semantic).unwrap_or_else(|| panic!("{semantic} has no fixed location"))
 }
@@ -145,42 +139,6 @@ pub fn location(semantic: &str) -> u32 {
 /// A vertex attribute at `semantic`'s fixed location.
 pub fn attribute(semantic: &str, format: VertexFormat, offset: u32) -> VertexAttribute {
     VertexAttribute { location: location(semantic), format, offset }
-}
-
-/// Value seen by the shader after the PC world vertex writer stores a
-/// component of TEXCOORD0 as binary16 (Reach Sapien 0x140B9F560 →
-/// 0x1404FDC10). Halfway values round away from zero, including subnormals.
-/// Expand back to f32 to keep the renderer's shared world/rigid layout.
-pub(crate) fn world_texcoord(value: f32) -> f32 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exponent = ((bits >> 23) & 255) as i32 - 112;
-    let mantissa = bits & 0x7f_ffff;
-    let magnitude = match exponent {
-        ..=-11 => return 0.0,
-        -10..=0 => {
-            let denormal = (mantissa | 0x80_0000) >> (1 - exponent);
-            (denormal + 0x1000) >> 13
-        }
-        // Addition also carries a rounded significand into the exponent.
-        1..=30 => ((exponent as u32) << 10) + ((mantissa + 0x1000) >> 13),
-        143 if mantissa != 0 => 0x7c02 | (bits & 1),
-        _ => 0x7c00,
-    };
-    blam_tags::math::floating_point_tools::half_to_f32(sign | magnitude as u16)
-}
-
-#[test]
-fn world_uv_rounding_matches_the_mcc_vertex_writer() {
-    for sign in [1.0, -1.0] {
-        assert_eq!(world_texcoord(sign * (1.0 + 2f32.powi(-11))), sign * (1.0 + 2f32.powi(-10)));
-        assert_eq!(world_texcoord(sign * 2f32.powi(-25)), sign * 2f32.powi(-24));
-        assert_eq!(world_texcoord(sign * 65519.0), sign * 65504.0);
-        assert_eq!(world_texcoord(sign * 65520.0), sign * f32::INFINITY);
-    }
-    assert_eq!(world_texcoord(-0.0).to_bits(), 0);
-    assert_eq!(world_texcoord(-2f32.powi(-26)).to_bits(), 0);
-    assert!(world_texcoord(f32::NAN).is_nan());
 }
 
 /// A position-only vertex: three floats at `POSITION0` (location 0), 12
@@ -202,52 +160,6 @@ pub fn placeholder_layout() -> VertexLayout {
     VertexLayout { stride: 4, attributes: vec![VertexAttribute { location: 0, format: VertexFormat::Float32, offset: 0 }] }
 }
 
-/// The skinned vertex every object part is drawn from, at the attribute
-/// locations of `core::hlsl::wgpu` (by semantic): position, texcoord,
-/// normal, tangent, binormal, node indices and weights, all floats: the
-/// preview's own vertex. `s_skinned_vertex` declares `float4 node_indices`
-/// unless `DX_VERSION == 11`, and the translated stages read it as `vec4`
-/// (round 1's gate: every pass refused a `uint4` stream). 88 bytes.
-pub fn skinned_layout() -> VertexLayout {
-    VertexLayout {
-        stride: SKINNED_STRIDE,
-        attributes: vec![
-            attribute("POSITION0", VertexFormat::Float32x3, 0),
-            attribute("NORMAL0", VertexFormat::Float32x3, 12),
-            attribute("TEXCOORD0", VertexFormat::Float32x2, 24),
-            attribute("TANGENT0", VertexFormat::Float32x3, 32),
-            attribute("BINORMAL0", VertexFormat::Float32x3, 44),
-            attribute("BLENDINDICES0", VertexFormat::Float32x4, 56),
-            attribute("BLENDWEIGHT0", VertexFormat::Float32x4, 72),
-        ],
-    }
-}
-
-/// Bytes of one [`skinned_layout`] vertex.
-pub const SKINNED_STRIDE: u32 = 88;
-
-/// `vertices` as [`skinned_layout`] records: each `RenderModelVertex`'s
-/// fields in order, as floats (a weightless vertex stays where the tag put
-/// it).
-pub fn skinned_vertex_bytes(vertices: &[RenderModelVertex]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(vertices.len() * SKINNED_STRIDE as usize);
-    for vertex in vertices {
-        let floats = vertex
-            .position
-            .iter()
-            .chain(&vertex.normal)
-            .chain(&vertex.texcoord)
-            .chain(&vertex.tangent)
-            .chain(&vertex.binormal)
-            .chain(&vertex.node_indices)
-            .chain(&vertex.node_weights);
-        for value in floats {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-    }
-    bytes
-}
-
 /// A position and a texture coordinate in the plain locations: three
 /// floats at 0, two at 2 (`TEXCOORD0`'s), 20 bytes (Halo 2 decals, lens
 /// flares).
@@ -258,5 +170,64 @@ pub fn position_texcoord_layout() -> VertexLayout {
             VertexAttribute { location: 0, format: VertexFormat::Float32x3, offset: 0 },
             VertexAttribute { location: 2, format: VertexFormat::Float32x2, offset: 12 },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LAYOUTS: [LevelVertexLayout; 8] = [
+        LevelVertexLayout::Plain,
+        LevelVertexLayout::Halo1Structure,
+        LevelVertexLayout::World,
+        LevelVertexLayout::ReachWorld,
+        LevelVertexLayout::Halo4World,
+        LevelVertexLayout::Skinned,
+        LevelVertexLayout::ReachSkinned,
+        LevelVertexLayout::Halo4Skinned,
+    ];
+
+    const STREAMS: [VertexStream; 12] = [
+        VertexStream::LightmapUv,
+        VertexStream::ReachLightmapUv,
+        VertexStream::Halo3Light,
+        VertexStream::Halo3LightWide,
+        VertexStream::Halo2Light,
+        VertexStream::Halo2Bones,
+        VertexStream::Halo2Prt,
+        VertexStream::PrtAmbient,
+        VertexStream::PrtLinear,
+        VertexStream::PrtQuadratic,
+        VertexStream::VertexColor,
+        VertexStream::ReachVertexColor,
+    ];
+
+    /// Every semantic of the tables has a location, no layout uses one twice,
+    /// and both crates agree on the size of a format.
+    #[test]
+    fn every_table_makes_a_layout() {
+        let tables = LAYOUTS.iter().map(|layout| layout.table()).chain(STREAMS.iter().map(|stream| stream.table()));
+        for table in tables {
+            let layout = VertexLayout::of_table(table);
+            let mut locations: Vec<u32> = layout.attributes.iter().map(|a| a.location).collect();
+            locations.sort_unstable();
+            locations.dedup();
+            assert_eq!(locations.len(), table.elements.len(), "{table:?}");
+            for a in &layout.attributes {
+                assert_eq!(wgpu_format(a.format).size(), u64::from(a.format.size()), "{:?}", a.format);
+                // A stream of one element may be written with a stride of 0.
+                assert!(layout.stride == 0 || a.offset + a.format.size() <= layout.stride, "{table:?}");
+            }
+        }
+        assert_eq!(VertexLayout::of(LevelVertexLayout::Plain), VertexLayout::plain());
+    }
+
+    #[test]
+    fn a_constant_stream_has_no_stride() {
+        let desc = position_layout().buffer_desc_stepped(StreamStep::Constant);
+        assert_eq!((desc.stride, desc.step), (0, wgpu::VertexStepMode::Vertex));
+        let desc = position_layout().buffer_desc_stepped(StreamStep::Instance);
+        assert_eq!((desc.stride, desc.step), (12, wgpu::VertexStepMode::Instance));
     }
 }

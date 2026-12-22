@@ -1,29 +1,22 @@
-//! Physics models as preview geometry: each shape tessellated and placed by its parent bone.
+//! Physics models as display geometry: each shape tessellated and placed by its parent bone.
 
-use crate::models::render_models::SKINNING_NODE_LIMIT;
-use crate::models::models::LoadedRenderModel;
-use blam_tags::math::real_math::cross;
-use blam_tags::math::real_math::length;
-use blam_tags::math::real_math::minus;
+use std::collections::HashMap;
+
 use blam_tags::jms::physics_jms_for_game;
-use crate::models::models::{BatchOutline, RenderModelLayer, RenderModelBatch, RenderModelMaterial, RenderModelVertex};
-use blam_tags::TagFile;
-use crate::render::render_error_report::append_model_errors;
-use super::{
-    Overflow, PHYSICS_COLOR, PHYSICS_REGION, VertexBase, empty_preview, ensure_region,
-    face_normal, finish_geometry, place, point, rotate, to_world,
-};
-use crate::models::render_models::expand_preview_bounds_local;
-use blam_tags::JmsFile;
 use blam_tags::math::RealQuaternion;
+use blam_tags::math::real_math::{cross, dot, length, minus};
+use blam_tags::{JmsBox, JmsCapsule, JmsConvex, JmsFile, JmsNode, TagFile};
+
+use super::{
+    Corner, DEFAULT_PERMUTATION, MeshBuilder, PHYSICS_COLOR, PHYSICS_REGION, SKINNING_NODE_LIMIT, face_normal, place, point, rotate, to_world,
+};
+use crate::models::models::{BatchOutline, LoadedRenderModel, RenderModelBatch, RenderModelLayer, RenderModelMaterial, RenderModelVertex};
+use crate::render::render_error_report::append_model_errors;
 
 /// A physics tag (`phmo`) tessellated shape by shape. The tag stores
 /// parametric primitives — spheres, boxes, pills, convex polyhedra — with no
 /// mesh anywhere, so the mesh is generated here.
-pub fn physics_model_geometry(
-    tag: &TagFile,
-    skeleton: Option<&[blam_tags::JmsNode]>,
-) -> Result<LoadedRenderModel, String> {
+pub fn physics_model_geometry(tag: &TagFile, skeleton: Option<&[JmsNode]>) -> Result<LoadedRenderModel, String> {
     let jms = physics_jms_for_game(tag, skeleton).map_err(|error| error.to_string())?;
     // Each shape's faces, and its outline as the game's debug view draws
     // it: rings and arcs round a sphere or pill, a box's or hull's corners.
@@ -56,19 +49,16 @@ pub fn physics_model_geometry(
         push_convex(&mut triples, convex);
         place(&triples, &crease_lines(&triples), convex.parent);
     }
-    let mut preview = empty_preview();
-    push_physics_batch(&mut preview, vertices, lines);
-    append_model_errors(tag, &mut preview, RenderModelLayer::Physics);
-    finish_geometry(preview, "physics model")
+    let mut mesh = MeshBuilder::new();
+    push_physics_batches(&mut mesh, vertices, lines);
+    let mut model = mesh.finish("physics model")?;
+    append_model_errors(tag, &mut model, RenderModelLayer::Physics);
+    Ok(model)
 }
 
-pub fn append_physics_shape(
-    output: &mut Vec<RenderModelVertex>,
-    triples: &[([f32; 3], [f32; 3])],
-    parent: i32,
-    jms: &JmsFile,
-    skeleton: Option<&[blam_tags::JmsNode]>,
-) {
+/// Appends a shape's `triples` moved by the bone it hangs on, and weighted to
+/// that bone by its name in `skeleton`.
+fn append_physics_shape(output: &mut Vec<RenderModelVertex>, triples: &[Corner], parent: i32, jms: &JmsFile, skeleton: Option<&[JmsNode]>) {
     let source_node = usize::try_from(parent)
         .ok()
         .and_then(|index| jms.nodes.get(index));
@@ -96,71 +86,36 @@ pub fn append_physics_shape(
 
 /// The shapes' `faces` and the `lines` (point pairs) that outline them, as
 /// two batches sharing one material.
-fn push_physics_batch(
-    preview: &mut LoadedRenderModel,
-    faces: Vec<RenderModelVertex>,
-    lines: Vec<RenderModelVertex>,
-) {
-    let material_index = preview.materials.len().min(u16::MAX as usize) as u16;
-    let faces = push_physics_part(preview, faces, material_index, BatchOutline::Hidden);
-    let lines = push_physics_part(preview, lines, material_index, BatchOutline::Lines);
-    if faces || lines {
-        preview
-            .materials
-            .push(RenderModelMaterial::default());
-        ensure_region(preview, PHYSICS_REGION);
+fn push_physics_batches(mesh: &mut MeshBuilder, faces: Vec<RenderModelVertex>, lines: Vec<RenderModelVertex>) {
+    if faces.is_empty() && lines.is_empty() {
+        return;
     }
-}
-
-/// One physics batch of `vertices`, each used once; false when there are
-/// none.
-fn push_physics_part(
-    preview: &mut LoadedRenderModel,
-    vertices: Vec<RenderModelVertex>,
-    material_index: u16,
-    outline: BatchOutline,
-) -> bool {
-    if vertices.is_empty() {
-        return false;
-    }
-    let Some(vertex_base) = VertexBase::of(
-        preview.vertices.len(),
-        vertices.len(),
-        Overflow::RefusesAppend,
-    ) else {
-        return false;
-    };
-    let index_start = preview.indices.len() as u32;
-    for vertex in &vertices {
-        expand_preview_bounds_local(
-            &mut preview.bounds_min,
-            &mut preview.bounds_max,
-            vertex.position,
+    let material_index = mesh.material(RenderModelMaterial::default());
+    for (vertices, outline) in [(faces, BatchOutline::Hidden), (lines, BatchOutline::Lines)] {
+        let count = vertices.len() as u32;
+        let Some(first) = mesh.append(vertices.into_iter()) else { continue };
+        let start = mesh.indices.len();
+        mesh.indices.extend(first..first + count);
+        mesh.batch(
+            start,
+            RenderModelBatch {
+                region_name: PHYSICS_REGION.to_owned(),
+                permutation_name: DEFAULT_PERMUTATION.to_owned(),
+                material_index,
+                flat_color: Some(PHYSICS_COLOR),
+                layer: RenderModelLayer::Physics,
+                outline,
+                ..Default::default()
+            },
         );
     }
-    preview
-        .indices
-        .extend((0..vertices.len() as u32).map(|offset| vertex_base.offset(offset)));
-    preview.vertices.extend(vertices);
-    preview.batches.push(RenderModelBatch {
-        region_name: PHYSICS_REGION.to_owned(),
-        permutation_name: "default".to_owned(),
-        material_index,
-        index_start,
-        index_count: preview.indices.len() as u32 - index_start,
-        flat_color: Some(PHYSICS_COLOR),
-        layer: RenderModelLayer::Physics,
-        outline,
-        sort_position: None,
-    });
-    true
 }
 
 /// Points round each outline circle or arc's full turn.
 const OUTLINE_SEGMENTS: usize = 32;
 
 /// Line pairs along `points`, a point after point, scaled into world units.
-fn push_polyline(lines: &mut Vec<([f32; 3], [f32; 3])>, points: &[[f32; 3]]) {
+fn push_polyline(lines: &mut Vec<Corner>, points: &[[f32; 3]]) {
     for pair in points.windows(2) {
         lines.push((to_world(pair[0]), [0.0, 0.0, 1.0]));
         lines.push((to_world(pair[1]), [0.0, 0.0, 1.0]));
@@ -178,12 +133,7 @@ fn arc(start: f32, fraction: f32, point: impl Fn(f32) -> [f32; 3]) -> Vec<[f32; 
 
 /// A sphere's outline: its three great circles on its own axes, as the
 /// object's bounding sphere is drawn.
-pub fn push_sphere_outline(
-    lines: &mut Vec<([f32; 3], [f32; 3])>,
-    rotation: &RealQuaternion,
-    center: [f32; 3],
-    radius: f32,
-) {
+fn push_sphere_outline(lines: &mut Vec<Corner>, rotation: &RealQuaternion, center: [f32; 3], radius: f32) {
     if !(radius.is_finite() && radius > 0.0) {
         return;
     }
@@ -196,10 +146,7 @@ pub fn push_sphere_outline(
 
 /// A pill's outline: a ring round each end of its body, four lines down
 /// its sides, and over each end a cross of half circles.
-pub fn push_capsule_outline(
-    lines: &mut Vec<([f32; 3], [f32; 3])>,
-    capsule: &blam_tags::JmsCapsule,
-) {
+fn push_capsule_outline(lines: &mut Vec<Corner>, capsule: &JmsCapsule) {
     let radius = capsule.radius;
     if !(radius.is_finite() && radius > 0.0 && capsule.height.is_finite()) {
         return;
@@ -227,11 +174,10 @@ pub fn push_capsule_outline(
 /// The edges of `triples` (flat-shaded triangles) where their faces meet at
 /// an angle, as line pairs: a box's twelve, not the diagonals that split its
 /// sides.
-pub fn crease_lines(triples: &[([f32; 3], [f32; 3])]) -> Vec<([f32; 3], [f32; 3])> {
-    use std::collections::HashMap;
-    // Positions to a micrometre, so shared corners meet as one key.
+fn crease_lines(triples: &[Corner]) -> Vec<Corner> {
+    // Positions to a micrometer, so shared corners meet as one key.
     let key = |p: [f32; 3]| p.map(|v| (v * 1.0e6).round() as i64);
-    // By edge (its two keyed ends), the far corner of each face beside it.
+    // By edge (its two keyed ends), the normal of each face beside it.
     type FacesByEdge = HashMap<([i64; 3], [i64; 3]), Vec<[f32; 3]>>;
     let mut faces: FacesByEdge = HashMap::new();
     let mut order = Vec::new();
@@ -255,10 +201,7 @@ pub fn crease_lines(triples: &[([f32; 3], [f32; 3])]) -> Vec<([f32; 3], [f32; 3]
         // so a chord of a pentagon lies in three, not two.
         let normals = &faces[&edge];
         let flat = normals.len() >= 2
-            && normals.iter().all(|m| {
-                let n = normals[0];
-                n[0] * m[0] + n[1] * m[1] + n[2] * m[2] > 0.999
-            });
+            && normals.iter().all(|&normal| dot(normals[0], normal) > 0.999);
         if !flat {
             lines.push((a, [0.0, 0.0, 1.0]));
             lines.push((b, [0.0, 0.0, 1.0]));
@@ -268,12 +211,7 @@ pub fn crease_lines(triples: &[([f32; 3], [f32; 3])]) -> Vec<([f32; 3], [f32; 3]
 }
 
 /// Emit one triangle with its flat face normal, ÷100 into world units.
-fn emit_cm_triangle(
-    triples: &mut Vec<([f32; 3], [f32; 3])>,
-    a: [f32; 3],
-    b: [f32; 3],
-    c: [f32; 3],
-) {
+fn emit_cm_triangle(triples: &mut Vec<Corner>, a: [f32; 3], b: [f32; 3], c: [f32; 3]) {
     let (a, b, c) = (to_world(a), to_world(b), to_world(c));
     let normal = face_normal(a, b, c);
     triples.push((a, normal));
@@ -285,12 +223,7 @@ const SPHERE_RINGS: usize = 8;
 
 const SPHERE_SEGMENTS: usize = 14;
 
-pub fn push_sphere(
-    triples: &mut Vec<([f32; 3], [f32; 3])>,
-    rotation: &RealQuaternion,
-    center: [f32; 3],
-    radius: f32,
-) {
+fn push_sphere(triples: &mut Vec<Corner>, rotation: &RealQuaternion, center: [f32; 3], radius: f32) {
     if !(radius.is_finite() && radius > 0.0) {
         return;
     }
@@ -318,7 +251,7 @@ pub fn push_sphere(
     }
 }
 
-pub fn push_box(triples: &mut Vec<([f32; 3], [f32; 3])>, shape: &blam_tags::JmsBox) {
+fn push_box(triples: &mut Vec<Corner>, shape: &JmsBox) {
     let half = [
         (shape.width * 0.5).abs(),
         (shape.length * 0.5).abs(),
@@ -363,10 +296,7 @@ pub fn push_box(triples: &mut Vec<([f32; 3], [f32; 3])>, shape: &blam_tags::JmsB
     }
 }
 
-pub fn push_capsule(
-    triples: &mut Vec<([f32; 3], [f32; 3])>,
-    capsule: &blam_tags::JmsCapsule,
-) {
+fn push_capsule(triples: &mut Vec<Corner>, capsule: &JmsCapsule) {
     if !(capsule.radius.is_finite() && capsule.radius > 0.0 && capsule.height.is_finite()) {
         return;
     }
@@ -422,7 +352,7 @@ pub fn push_capsule(
 /// malformed data not worth O(n⁴) over.
 const MAX_CONVEX_VERTICES: usize = 96;
 
-pub fn push_convex(triples: &mut Vec<([f32; 3], [f32; 3])>, convex: &blam_tags::JmsConvex) {
+fn push_convex(triples: &mut Vec<Corner>, convex: &JmsConvex) {
     let count = convex.vertices.len();
     if !(4..=MAX_CONVEX_VERTICES).contains(&count) {
         return;
@@ -455,11 +385,7 @@ pub fn push_convex(triples: &mut Vec<([f32; 3], [f32; 3])>, convex: &blam_tags::
                 if length <= f32::EPSILON {
                     continue;
                 }
-                let side = |p: [f32; 3]| -> f32 {
-                    (p[0] - points[i][0]) * normal[0]
-                        + (p[1] - points[i][1]) * normal[1]
-                        + (p[2] - points[i][2]) * normal[2]
-                };
+                let side = |p: [f32; 3]| dot(minus(p, points[i]), normal);
                 let mut above = false;
                 let mut below = false;
                 for (index, p) in points.iter().enumerate() {
@@ -484,5 +410,158 @@ pub fn push_convex(triples: &mut Vec<([f32; 3], [f32; 3])>, convex: &blam_tags::
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blam_tags::math::RealPoint3d;
+
+    fn capsule() -> JmsCapsule {
+        JmsCapsule {
+            name: String::new(),
+            parent: -1,
+            material: 0,
+            rotation: RealQuaternion::IDENTITY,
+            translation: RealPoint3d::ZERO,
+            height: 100.0,
+            radius: 25.0,
+        }
+    }
+
+    /// Two meters by one by a half.
+    fn box_triples() -> Vec<Corner> {
+        let shape = JmsBox {
+            name: String::new(),
+            parent: -1,
+            material: 0,
+            rotation: RealQuaternion::IDENTITY,
+            translation: RealPoint3d::ZERO,
+            width: 200.0,
+            length: 100.0,
+            height: 50.0,
+        };
+        let mut triples = Vec::new();
+        push_box(&mut triples, &shape);
+        triples
+    }
+
+    fn convex_triples(vertices: Vec<RealPoint3d>) -> Vec<Corner> {
+        let convex = JmsConvex {
+            name: String::new(),
+            parent: -1,
+            material: 0,
+            rotation: RealQuaternion::IDENTITY,
+            translation: RealPoint3d::ZERO,
+            vertices,
+        };
+        let mut triples = Vec::new();
+        push_convex(&mut triples, &convex);
+        triples
+    }
+
+    fn z_range(corners: &[Corner]) -> (f32, f32) {
+        corners.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), (p, _)| (min.min(p[2]), max.max(p[2])))
+    }
+
+    #[test]
+    fn shapes_are_placed_and_weighted_by_their_parent_bone() {
+        let node = |name: &str| JmsNode {
+            name: name.to_owned(),
+            parent: -1,
+            rotation: RealQuaternion::IDENTITY,
+            translation: RealPoint3d { x: 100.0, y: 0.0, z: 0.0 },
+        };
+        let jms = JmsFile { nodes: vec![node("spine")], ..Default::default() };
+        let mut vertices = Vec::new();
+        let shape = [([0.25, 0.0, 0.0], [0.0, 0.0, 1.0])];
+        append_physics_shape(&mut vertices, &shape, 0, &jms, Some(&[node("pelvis"), node("spine")]));
+        assert_eq!(vertices[0].position, [1.25, 0.0, 0.0]);
+        assert_eq!(vertices[0].node_indices[0], 1.0);
+        assert_eq!(vertices[0].node_weights[0], 1.0);
+    }
+
+    #[test]
+    fn a_sphere_tessellates_onto_its_own_surface() {
+        let mut triples = Vec::new();
+        push_sphere(&mut triples, &RealQuaternion::IDENTITY, [100.0, 0.0, 0.0], 50.0);
+        assert!(!triples.is_empty());
+        for &(position, normal) in &triples {
+            let from_center = length(minus(position, [1.0, 0.0, 0.0]));
+            assert!((from_center - 0.5).abs() < 0.01, "off the sphere: {position:?}");
+            assert!((length(normal) - 1.0).abs() < 0.01, "non-unit normal");
+        }
+    }
+
+    #[test]
+    fn a_box_tessellates_to_its_full_extents() {
+        let triples = box_triples();
+        assert_eq!(triples.len(), 36, "6 faces, 2 triangles, 3 vertices");
+        for (axis, half) in [1.0, 0.5, 0.25].into_iter().enumerate() {
+            let reach = triples.iter().fold(0.0f32, |reach, (p, _)| reach.max(p[axis].abs()));
+            assert!((reach - half).abs() < 1e-4, "axis {axis}: {reach}");
+        }
+    }
+
+    /// Anchored at the bottom cap's center: the caps reach a radius past each
+    /// end of the body.
+    #[test]
+    fn a_capsule_spans_bottom_cap_to_top_cap() {
+        let mut triples = Vec::new();
+        push_capsule(&mut triples, &capsule());
+        let (min, max) = z_range(&triples);
+        assert!((min + 0.25).abs() < 0.01 && (max - 1.25).abs() < 0.01, "{min} to {max}");
+    }
+
+    /// An inside-out hull culls to nothing and reads as no physics at all.
+    #[test]
+    fn a_convex_hull_winds_every_face_outward() {
+        let sides = [-100.0, 100.0];
+        let corners = sides.into_iter().flat_map(|x| sides.into_iter().flat_map(move |y| sides.into_iter().map(move |z| RealPoint3d { x, y, z })));
+        let triples = convex_triples(corners.collect());
+        assert!(!triples.is_empty(), "a cube's corners must produce a hull");
+        for &(position, normal) in &triples {
+            // Round the origin: outward is away from it.
+            assert!(dot(position, normal) > 0.0, "wound inward: {position:?} {normal:?}");
+        }
+    }
+
+    /// A pentagonal prism outlines its fifteen edges: its end caps' chords lie
+    /// in three of the hull's coplanar triangles and stay hidden.
+    #[test]
+    fn a_pentagonal_prism_outlines_its_edges_alone() {
+        let corner = |step: usize, z: f32| {
+            let angle = step as f32 * std::f32::consts::TAU / 5.0;
+            RealPoint3d { x: 100.0 * angle.cos(), y: 100.0 * angle.sin(), z }
+        };
+        let corners = (0..10).map(|index| corner(index % 5, if index < 5 { -50.0 } else { 50.0 }));
+        assert_eq!(crease_lines(&convex_triples(corners.collect())).len(), 30, "15 edges, 2 points");
+    }
+
+    /// A box outlines its twelve edges, not the diagonals that split its sides.
+    #[test]
+    fn a_box_outlines_its_edges_alone() {
+        let lines = crease_lines(&box_triples());
+        assert_eq!(lines.len(), 24, "12 edges, 2 points");
+        for pair in lines.as_chunks::<2>().0 {
+            let differing = (0..3).filter(|&axis| (pair[0].0[axis] - pair[1].0[axis]).abs() > 1e-4).count();
+            assert_eq!(differing, 1, "along one axis: {pair:?}");
+        }
+    }
+
+    /// Every point of a pill's outline is a radius from its axis, and its ends
+    /// reach a radius past the body.
+    #[test]
+    fn a_capsule_outline_lies_on_the_pill() {
+        let mut lines = Vec::new();
+        push_capsule_outline(&mut lines, &capsule());
+        assert!(!lines.is_empty() && lines.len() % 2 == 0);
+        for &(point, _) in &lines {
+            let distance = length(minus(point, [0.0, 0.0, point[2].clamp(0.0, 1.0)]));
+            assert!((distance - 0.25).abs() < 1e-4, "{point:?} is {distance} from the axis");
+        }
+        let (min, max) = z_range(&lines);
+        assert!((min + 0.25).abs() < 1e-4 && (max - 1.25).abs() < 1e-4);
     }
 }

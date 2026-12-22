@@ -1,502 +1,600 @@
-//! Meshes on the GPU, one upload per definition however many instances
-//! place it, under the budget; and the buffers a frame streams (its uniform
-//! ring and instance records). Owned by B-2.
+//! The vertices and indices of drawn meshes on the GPU, under the budget.
+//!
+//! A mesh is a few ranges of shared bytes ([`MeshDesc`]). Each
+//! [`GeometryBuffer`] is one GPU buffer, known by its [`BufferId`], however
+//! many meshes lie in it and however many scenes are built from it. A
+//! [`GpuMesh`] only says where in those buffers a mesh lies.
+//!
+//! The cache holds no bytes of the meshes: what it let go of is written again
+//! from the mesh that asks.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use blam_tags::render_geometry::{BufferId, GeometryBuffer, IndexFormat, IndexRange, VertexRange};
 
-use crate::cache::cache_budget::LruStore;
-use crate::rasterizer::FrameUniforms;
-use crate::rasterizer::Gpu;
-use crate::rasterizer::GpuTexture;
-use crate::render::render_mesh::MeshDesc;
+use crate::cache::cache_budget::{Owners, Released};
+use crate::rasterizer::rasterizer_vertex_definitions::{StreamStep, VertexLayout};
+use crate::rasterizer::{CreateError, Gpu, VertexLayoutId, create};
+use crate::render::render_mesh::{MeshDesc, StreamDesc};
+use crate::render::views::render_view_frame::OwnerId;
 
-/// A mesh definition's identity: the address and length of its shared
-/// vertex and index arrays, and of its streams' bytes (meshes that share one
-/// patch's vertices and indices, each with its own per-instance stream, are
-/// different meshes). The cache entry holds every array, so no address can
-/// be reused while the entry lives.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct MeshKey {
-    vertices: usize,
-    indices: usize,
-    len: usize,
-    /// Each stream's (address, length); 0, 0 for one with no bytes. Empty for
-    /// a mesh with no streams.
-    streams: Vec<(usize, usize)>,
+/// A part of a GPU buffer: `offset` for `set_vertex_buffer`, `size` bytes from
+/// there. The index buffer of a mesh is bound whole.
+#[derive(Clone, Debug)]
+pub struct MeshBinding {
+    pub buffer: Arc<wgpu::Buffer>,
+    pub offset: u64,
+    pub size: u64,
 }
 
-impl MeshKey {
-    pub fn of(desc: &MeshDesc) -> Self {
-        Self {
-            vertices: desc.vertices.as_ptr() as usize,
-            indices: desc.indices.as_ptr() as usize,
-            len: desc.vertices.len() ^ (desc.indices.len() << 1),
-            streams: desc.streams.iter().map(|s| s.bytes.as_ref().map_or((0, 0), |b| (b.as_ptr() as usize, b.len()))).collect(),
-        }
-    }
-}
-
-/// A mesh's vertex, index and stream bytes, kept alive with its GPU buffers.
-type KeptBytes = (Arc<[u8]>, Arc<[u32]>, Vec<Arc<[u8]>>);
-
-/// A mesh's buffers.
+/// Where a mesh lies on the GPU.
+#[derive(Debug)]
 pub struct GpuMesh {
-    sequential: std::sync::OnceLock<bool>,
-    pub vertices: wgpu::Buffer,
-    pub indices: wgpu::Buffer,
-    /// The extra streams, in `MeshDesc::streams` order (`None` where the
-    /// stream has no bytes).
-    pub streams: Vec<Option<wgpu::Buffer>>,
-    pub bytes: u64,
-    _keep: KeptBytes,
+    pub vertices: MeshBinding,
+    pub indices: MeshBinding,
+    pub index_format: wgpu::IndexFormat,
+    /// Added to the first index of every draw: parts count from the mesh's
+    /// first index, and the buffer holds other meshes too.
+    pub first_index: u32,
+    /// In the order of [`MeshDesc::streams`]. One without data is bound to
+    /// zeros.
+    pub streams: Vec<MeshBinding>,
+    layout: VertexLayoutId,
 }
 
 impl GpuMesh {
-    /// Test a placeholder once per immutable upload. Arbitrary index
-    /// buffers must never be shortened using the storage record count.
-    pub(crate) fn sequential_indices(&self) -> bool {
-        *self.sequential.get_or_init(|| self._keep.1.iter().enumerate().all(|(i, &index)| i == index as usize))
+    /// [`MeshDesc::layout_id`], hashed once.
+    pub fn layout_id(&self) -> VertexLayoutId {
+        self.layout
     }
 }
 
-/// What a frame streams to the GPU, kept from frame to frame.
-#[derive(Default)]
-pub struct FrameBuffers {
-    pub uniforms: FrameUniforms,
-    /// The instance records (`stages/executor.rs`), grown as needed.
-    pub records: Option<wgpu::Buffer>,
-    /// The frame's own targets, by format, size and ordinal (the how-manyth
-    /// target of that format and size in the frame: `FrameDesc::target_ordinals`).
-    pub targets: Vec<(wgpu::TextureFormat, [u32; 2], u32, Arc<GpuTexture>)>,
-    /// FRAME-PERF: draws' texture bind groups, kept from frame to frame.
-    pub texture_groups: TextureGroups,
-    pub(crate) storage_groups: StorageGroups,
-    pub(crate) shared_groups: SharedGroups,
+pub enum MeshLookup {
+    Ready(Arc<GpuMesh>),
+    /// The device had no memory for one of its buffers: worth another try when
+    /// something was let go of.
+    OutOfMemory,
 }
 
-/// The exact buffer allocation and layout must survive together. Keep only
-/// entries used on the last turn through the renderer; transient effects
-/// replace their storage sources each frame.
-#[derive(Default)]
-pub(crate) struct StorageGroups {
-    groups: HashMap<(usize, usize), StorageGroup>,
+/// Where a range of a mesh lies: buffer, first byte or index, how many.
+type Place = (BufferId, u32, u32);
+
+fn vertex_place(range: &VertexRange) -> Place {
+    (range.buffer.id(), range.offset, range.len)
 }
 
-struct StorageGroup {
-    _source: crate::render_methods::render_method_submit::StorageData,
-    _layout: Arc<wgpu::BindGroupLayout>,
-    group: wgpu::BindGroup,
-    used: bool,
+fn index_place(range: &IndexRange) -> Place {
+    (range.buffer.id(), range.first, range.count)
 }
 
-impl StorageGroups {
-    pub fn get(&mut self, key: &(usize, usize)) -> Option<wgpu::BindGroup> {
-        let found = self.groups.get_mut(key)?;
-        found.used = true;
-        Some(found.group.clone())
-    }
-
-    pub fn insert(&mut self, key: (usize, usize), source: crate::render_methods::render_method_submit::StorageData,
-        layout: Arc<wgpu::BindGroupLayout>, group: wgpu::BindGroup) {
-        self.groups.insert(key, StorageGroup { _source: source, _layout: layout, group, used: true });
-    }
-
-    pub fn next_frame(&mut self) {
-        self.groups.retain(|_, group| std::mem::take(&mut group.used));
-    }
+fn stream_place(stream: &StreamDesc) -> Option<Place> {
+    stream.data.as_ref().map(vertex_place)
 }
 
-pub(crate) type DrawGroups = (wgpu::BindGroup, Option<wgpu::BindGroup>, wgpu::BindGroup);
-
-/// Uniform and record contents change in place. A resize, a larger binding
-/// range or new GPU buffers invalidate every previously bound layout.
-#[derive(Default)]
-pub(crate) struct SharedGroups {
-    buffers: Option<(wgpu::Buffer, u64, wgpu::Buffer)>,
-    pub layouts: HashMap<usize, (Arc<crate::rasterizer::rasterizer_shader_definitions::StandardLayout>, DrawGroups)>,
+/// What tells one mesh from another: where its bytes lie and how they are
+/// read. It names buffers and does not hold them.
+struct MeshPlaces {
+    layout: VertexLayout,
+    vertices: Place,
+    indices: (Place, IndexFormat),
+    streams: Vec<(VertexLayout, StreamStep, Option<Place>)>,
 }
 
-impl SharedGroups {
-    pub fn bind(&mut self, uniforms: &wgpu::Buffer, size: u64, records: &wgpu::Buffer) {
-        if self.buffers.as_ref().is_none_or(|(u, s, r)| u != uniforms || *s != size || r != records) {
-            self.layouts.clear();
-            self.buffers = Some((uniforms.clone(), size, records.clone()));
+impl MeshPlaces {
+    fn of(mesh: &MeshDesc) -> Self {
+        Self {
+            layout: mesh.layout.clone(),
+            vertices: vertex_place(&mesh.vertices),
+            indices: (index_place(&mesh.indices), mesh.indices.format),
+            streams: mesh.streams.iter().map(|stream| (stream.layout.clone(), stream.step, stream_place(stream))).collect(),
         }
     }
+
+    fn are_of(&self, mesh: &MeshDesc) -> bool {
+        self.vertices == vertex_place(&mesh.vertices)
+            && self.indices == (index_place(&mesh.indices), mesh.indices.format)
+            && self.streams.len() == mesh.streams.len()
+            && self
+                .streams
+                .iter()
+                .zip(&mesh.streams)
+                .all(|((layout, step, place), stream)| *place == stream_place(stream) && *step == stream.step && *layout == stream.layout)
+            && self.layout == mesh.layout
+    }
+
+    fn buffers(&self) -> impl Iterator<Item = BufferId> + '_ {
+        let streams = self.streams.iter().filter_map(|(_, _, place)| *place);
+        [self.vertices, self.indices.0].into_iter().chain(streams).map(|(buffer, _, _)| buffer)
+    }
+
+    /// Finds the few meshes that can be `mesh`; layouts hardly ever differ
+    /// where the places are the same.
+    fn hash(mesh: &MeshDesc) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        vertex_place(&mesh.vertices).hash(&mut hasher);
+        index_place(&mesh.indices).hash(&mut hasher);
+        for stream in &mesh.streams {
+            stream_place(stream).hash(&mut hasher);
+        }
+        hasher.finish()
+    }
 }
 
-/// Keep the layout and samplers alive for their address identity, and the
-/// exact view of each texture binding.
-struct TextureGroup {
-    layout: Arc<wgpu::BindGroupLayout>,
-    views: Vec<wgpu::TextureView>,
-    samplers: Vec<Arc<wgpu::Sampler>>,
-    group: wgpu::BindGroup,
+struct HeldMesh {
+    places: MeshPlaces,
+    mesh: Arc<GpuMesh>,
+    /// The frame and the tab its buffers are noted as used by.
+    used: (u64, Option<OwnerId>),
+}
+
+struct HeldBuffer {
+    /// Why wgpu refused it, if it did: then nobody asks for it again.
+    buffer: Result<Arc<wgpu::Buffer>, Arc<str>>,
     last_used: u64,
+    /// Which buffer it is of all that were made: of two unused since the same
+    /// frame, the older one goes first.
+    made: u64,
+    owners: Owners,
 }
 
-impl TextureGroup {
-    fn matches<'a>(
-        &self,
-        layout: &Arc<wgpu::BindGroupLayout>,
-        views: impl ExactSizeIterator<Item = Option<&'a wgpu::TextureView>>,
-        samplers: &[Arc<wgpu::Sampler>],
-    ) -> bool {
-        Arc::ptr_eq(&self.layout, layout)
-            && self.views.len() == views.len()
-            && self.samplers.len() == samplers.len()
-            && self.views.iter().zip(views).all(|(held, view)| view.is_some_and(|view| held == view))
-            && self.samplers.iter().zip(samplers).all(|(a, b)| Arc::ptr_eq(a, b))
+impl HeldBuffer {
+    fn bytes(&self) -> u64 {
+        self.buffer.as_ref().map_or(0, |buffer| buffer.size())
     }
 }
 
-/// FRAME-PERF: the texture bind groups draws made, by what they bind. A
-/// draw binding the same textures and samplers through the same layout as
-/// in a recent frame takes the group made then instead of making its own
-/// (a bind group is immutable, so the two are the same binding). Groups not
-/// used for [`TextureGroups::KEPT_FRAMES`] frames are let go, and with them
-/// the textures they held.
 #[derive(Default)]
-pub struct TextureGroups {
-    // The hash selects a bucket; a hit still compares every binding.
-    groups: HashMap<u64, Vec<TextureGroup>>,
-    /// Each depth-stencil target's depth-only view, kept as the groups are,
-    /// so a group sampling it is the same group next frame.
-    depth_views: HashMap<wgpu::Texture, (wgpu::TextureView, u64)>,
-    frame: u64,
-    /// Groups made, and groups taken from the cache, since it was made.
-    pub made: u64,
-    pub reused: u64,
+struct Buffers {
+    held: HashMap<BufferId, HeldBuffer>,
+    bytes: u64,
+    made: u64,
 }
 
-impl TextureGroups {
-    /// Frames (`run_frame` calls, over every view) a group is kept unused.
-    pub const KEPT_FRAMES: u64 = 8;
-
-    fn binding_hash<'a>(
-        &self,
-        layout: &Arc<wgpu::BindGroupLayout>,
-        views: impl ExactSizeIterator<Item = Option<&'a wgpu::TextureView>>,
-        samplers: &[Arc<wgpu::Sampler>],
-    ) -> Option<u64> {
-        use std::hash::{BuildHasher, Hash, Hasher};
-
-        let mut hash = self.groups.hasher().build_hasher();
-        Arc::as_ptr(layout).hash(&mut hash);
-        views.len().hash(&mut hash);
-        for view in views {
-            view?.hash(&mut hash);
-        }
-        samplers.len().hash(&mut hash);
-        for sampler in samplers {
-            Arc::as_ptr(sampler).hash(&mut hash);
-        }
-        Some(hash.finish())
-    }
-
-    /// `texture`'s depth-only view (what sampling a depth-stencil target
-    /// binds), made once and kept while used.
-    pub fn depth_view(&mut self, texture: &wgpu::Texture) -> wgpu::TextureView {
-        let frame = self.frame;
-        let entry = self.depth_views.entry(texture.clone()).or_insert_with(|| {
-            let view = texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("sampled depth"),
-                aspect: wgpu::TextureAspect::DepthOnly,
-                ..wgpu::TextureViewDescriptor::default()
-            });
-            (view, frame)
-        });
-        entry.1 = frame;
-        entry.0.clone()
-    }
-
-    /// Find the group for these bindings without allocating a key.
-    pub fn get<'a>(
-        &mut self,
-        layout: &Arc<wgpu::BindGroupLayout>,
-        views: &(impl ExactSizeIterator<Item = Option<&'a wgpu::TextureView>> + Clone),
-        samplers: &[Arc<wgpu::Sampler>],
-    ) -> Option<wgpu::BindGroup> {
-        let hash = self.binding_hash(layout, views.clone(), samplers)?;
-        let found = self.groups.get_mut(&hash)?.iter_mut().find(|group| group.matches(layout, views.clone(), samplers))?;
-        found.last_used = self.frame;
-        self.reused += 1;
-        Some(found.group.clone())
-    }
-
-    /// Keep a successfully created group and its binding identities.
-    pub fn insert<'a>(
-        &mut self,
-        layout: &Arc<wgpu::BindGroupLayout>,
-        views: impl ExactSizeIterator<Item = Option<&'a wgpu::TextureView>> + Clone,
-        samplers: &[Arc<wgpu::Sampler>],
-        group: wgpu::BindGroup,
-    ) {
-        let Some(hash) = self.binding_hash(layout, views.clone(), samplers) else { return };
-        let bucket = self.groups.entry(hash).or_default();
-        if let Some(found) = bucket.iter_mut().find(|entry| entry.matches(layout, views.clone(), samplers)) {
-            found.group = group;
-            found.last_used = self.frame;
-        } else {
-            let Some(views) = views.map(|view| view.cloned()).collect::<Option<_>>() else { return };
-            bucket.push(TextureGroup {
-                layout: Arc::clone(layout),
-                views,
-                samplers: samplers.to_vec(),
-                group,
-                last_used: self.frame,
-            });
+impl Buffers {
+    /// Keeps `buffer`, unless another thread was faster.
+    fn keep(&mut self, id: BufferId, buffer: Result<Arc<wgpu::Buffer>, Arc<str>>, frame: u64) {
+        if self.held.contains_key(&id) {
+            return;
         }
         self.made += 1;
+        let held = HeldBuffer { buffer, last_used: frame, made: self.made, owners: Owners::default() };
+        self.bytes += held.bytes();
+        self.held.insert(id, held);
     }
 
-    /// The next frame: groups unused for [`Self::KEPT_FRAMES`] go.
-    pub fn next_frame(&mut self) {
-        self.frame += 1;
-        let frame = self.frame;
-        self.groups.retain(|_, bucket| {
-            bucket.retain(|group| frame - group.last_used <= Self::KEPT_FRAMES);
-            !bucket.is_empty()
-        });
-        self.depth_views.retain(|_, (_, used)| frame - *used <= Self::KEPT_FRAMES);
+    fn used(&mut self, id: BufferId, frame: u64, owner: Option<OwnerId>) -> Option<&HeldBuffer> {
+        let held = self.held.get_mut(&id)?;
+        held.last_used = frame;
+        held.owners.note(owner);
+        Some(held)
     }
 
-    /// Let every group go (a tab closed: what it held is freed now).
-    pub fn clear(&mut self) {
-        self.groups.clear();
-        self.depth_views.clear();
-    }
-
-}
-
-impl FrameBuffers {
-    /// Cache budget between frames. A single frame can need more targets;
-    /// all its outputs must remain addressable until the next submission.
-    pub(crate) const KEPT_TARGETS: usize = 24;
-
-    /// A buffer holding `bytes` for the records, made larger when needed.
-    pub fn write_records(&mut self, gpu: &Gpu, bytes: &[u8]) -> &wgpu::Buffer {
-        let needed = (bytes.len() as u64).max(256).next_multiple_of(256);
-        if self.records.as_ref().is_none_or(|b| b.size() < needed) {
-            self.records = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("instance records"),
-                size: needed.next_power_of_two(),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-        }
-        let buffer = self.records.as_ref().expect("made above");
-        if !bytes.is_empty() {
-            gpu.queue.write_buffer(buffer, 0, bytes);
-        }
-        buffer
-    }
-
-    /// Acquire the entire layout before evicting any entry. Otherwise a
-    /// later allocation at a different size can evict the still-live
-    /// exposure surface, and readback gets a new, blank texture.
-    pub(crate) fn frame_targets(&mut self, gpu: &Gpu, layout: &[(wgpu::TextureFormat, [u32; 2], u32)]) -> Vec<Arc<GpuTexture>> {
-        let mut held = Vec::with_capacity(layout.len());
-        for (i, &(format, size, nth)) in layout.iter().enumerate() {
-            // Ordinals make each key unique within the frame. Move the
-            // active targets to the front, in layout order.
-            let at = self.target_index(gpu, format, size, nth);
-            debug_assert!(at >= i);
-            self.targets.swap(i, at);
-            held.push(Arc::clone(&self.targets[i].3));
-        }
-        self.targets.truncate(Self::KEPT_TARGETS.max(layout.len()));
-        held
-    }
-
-    /// The `nth` frame target of `format` at `size`, made on first use. Two
-    /// targets of one format in one frame are two `nth`, so two textures.
-    pub fn target_nth(&mut self, gpu: &Gpu, format: wgpu::TextureFormat, size: [u32; 2], nth: u32) -> Arc<GpuTexture> {
-        let previous = self.targets.len();
-        let index = self.target_index(gpu, format, size, nth);
-        let texture = Arc::clone(&self.targets[index].3);
-        if index == previous && previous >= Self::KEPT_TARGETS {
-            // Standalone allocations outside a frame keep the same limit.
-            let oldest = self.targets.iter().position(|(_, s, _, _)| *s != size).unwrap_or(0);
-            self.targets.swap_remove(oldest);
-        }
-        texture
-    }
-
-    fn target_index(&mut self, gpu: &Gpu, format: wgpu::TextureFormat, size: [u32; 2], nth: u32) -> usize {
-        if let Some(index) = self.targets.iter().position(|(f, s, n, _)| *f == format && *s == size && *n == nth) {
-            return index;
-        }
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("frame target"),
-            size: wgpu::Extent3d { width: size[0].max(1), height: size[1].max(1), depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let made = Arc::new(GpuTexture { texture, view, format, size: [size[0], size[1], 1], mips: 1 });
-        self.targets.push((format, size, nth, made));
-        self.targets.len() - 1
+    fn drop_buffer(&mut self, id: BufferId) -> Released {
+        let Some(gone) = self.held.remove(&id) else { return Released::default() };
+        self.bytes -= gone.bytes();
+        Released { entries: 1, bytes: gone.bytes() }
     }
 }
 
-/// Meshes on the GPU.
+/// The meshes on the GPU. A buffer goes when it is the longest unused and the
+/// budget asks for room ([`Self::free_down_to`]), or with the last tab that
+/// used it ([`Self::release`]).
 #[derive(Default)]
 pub struct MeshCache {
-    pub store: LruStore<MeshKey, Arc<GpuMesh>>,
-    /// Instanced patches reuse their model but have separate placement
-    /// streams. A weak reference keeps the LRU in charge of their lifetime.
-    patch_models: HashMap<(usize, usize), Weak<GpuMesh>>,
-    /// Uploads made, re-uploads after an eviction included.
-    pub uploads: u64,
-    pub frame: FrameBuffers,
+    /// Behind a lock for [`Self::preload`], which runs on a worker.
+    buffers: Mutex<Buffers>,
+    /// By [`MeshPlaces::hash`].
+    meshes: HashMap<u64, Vec<HeldMesh>>,
+    /// What a stream or a range without bytes reads, one for all.
+    zeros: Option<Arc<wgpu::Buffer>>,
+    app_frame: Option<u64>,
+    frame: u64,
+    owner: Option<OwnerId>,
 }
 
 impl MeshCache {
-    pub(super) fn forget_evicted_models(&mut self) {
-        self.patch_models.retain(|_, model| model.strong_count() > 0);
-    }
-
-    /// Camera-independent placements are requested with the spare space
-    /// under the joint mesh + texture budget. Already resident meshes
-    /// still acquire the requesting tab's ownership.
-    pub(crate) fn preload(&mut self, gpu: &Gpu, desc: &MeshDesc, limit: u64) {
-        let key = MeshKey::of(desc);
-        if self.store.get(&key).is_some() { return; }
-        let size = |n: usize| (n.max(4) as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
-        let bytes = size(desc.vertices.len()) + size(std::mem::size_of_val(&*desc.indices))
-            + desc.streams.iter().filter_map(|stream| stream.bytes.as_ref().map(|b| size(b.len()))).sum::<u64>();
-        if bytes <= limit.saturating_sub(self.store.bytes()) {
-            self.upload(gpu, desc, key);
+    /// What was used before `app_frame` can be let go of until it is used
+    /// again. Every view of an app frame may say so; the first one counts.
+    pub fn begin_frame(&mut self, app_frame: u64) {
+        if self.app_frame.replace(app_frame) != Some(app_frame) {
+            self.frame += 1;
         }
     }
 
-    /// `desc` on the GPU, uploaded if it is not.
-    pub fn get_or_upload(&mut self, gpu: &Gpu, desc: &MeshDesc) -> Arc<GpuMesh> {
-        let key = MeshKey::of(desc);
-        if let Some(found) = self.store.get(&key) {
-            return found.clone();
-        }
-        self.upload(gpu, desc, key)
-    }
-
-    fn upload(&mut self, gpu: &Gpu, desc: &MeshDesc, key: MeshKey) -> Arc<GpuMesh> {
-        let direct = !crate::render::render::frame_caches_off("campaign_draw");
-        let buffer = |label: &str, contents: &[u8], usage: wgpu::BufferUsages| {
-            // A zero-sized buffer cannot be bound, and sizes go in 4-byte steps.
-            if direct && !contents.is_empty() && contents.len().is_multiple_of(4) {
-                return gpu.buffer_with_contents(label, contents, usage);
+    /// `mesh` on the GPU, writing the buffers that are not there. Meshes that
+    /// share a buffer share it here too.
+    pub fn get(&mut self, gpu: &Gpu, mesh: &MeshDesc) -> MeshLookup {
+        let hash = MeshPlaces::hash(mesh);
+        let used = (self.frame, self.owner);
+        if let Some(held) = self.meshes.get_mut(&hash).and_then(|held| held.iter_mut().find(|held| held.places.are_of(mesh))) {
+            if held.used != used {
+                let buffers = self.buffers.get_mut().unwrap_or_else(PoisonError::into_inner);
+                for id in held.places.buffers() {
+                    buffers.used(id, used.0, used.1);
+                }
+                held.used = used;
             }
-            let mut padded = contents.to_vec();
-            padded.resize(padded.len().max(4).next_multiple_of(4), 0);
-            gpu.buffer_with_contents(label, &padded, usage)
-        };
-        // Each grass block can place the very same blades. Share just
-        // their immutable model buffers; cloth and other writable meshes
-        // have no per-instance stream and never take this path. A live
-        // upload pins both arrays so the addresses cannot have been reused.
-        let model = (key.vertices, key.indices);
-        let instanced = direct && desc.stream_instances().is_some();
-        let shared = instanced.then(|| self.patch_models.get(&model).and_then(Weak::upgrade)).flatten();
-        let (vertices, indices) = if let Some(shared) = &shared {
-            (shared.vertices.clone(), shared.indices.clone())
-        } else {
-            let packed;
-            let index_bytes = if direct && cfg!(target_endian = "little") {
-                bytemuck::cast_slice(&desc.indices)
-            } else {
-                packed = desc.indices.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>();
-                &packed[..]
-            };
-            let vertices = buffer("mesh vertices", &desc.vertices, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST);
-            (vertices, buffer("mesh indices", index_bytes, wgpu::BufferUsages::INDEX))
-        };
-        let streams: Vec<Option<wgpu::Buffer>> = desc
-            .streams
-            .iter()
-            .map(|stream| stream.bytes.as_ref().map(|bytes| buffer("mesh stream", bytes, wgpu::BufferUsages::VERTEX)))
-            .collect();
-        // Each patch is charged for the model so the budget stays
-        // conservative even after the first user of a model is evicted.
-        let bytes = vertices.size() + indices.size() + streams.iter().flatten().map(wgpu::Buffer::size).sum::<u64>();
-        self.uploads += 1;
-        let kept_streams: Vec<Arc<[u8]>> = desc.streams.iter().filter_map(|s| s.bytes.clone()).collect();
-        let mesh = Arc::new(GpuMesh { sequential: Default::default(), vertices, indices, streams, bytes, _keep: (desc.vertices.clone(), desc.indices.clone(), kept_streams) });
-        if instanced && shared.is_none() {
-            self.patch_models.insert(model, Arc::downgrade(&mesh));
+            return MeshLookup::Ready(Arc::clone(&held.mesh));
         }
-        self.store.insert(key, mesh, bytes).clone()
+        // What is refused for good is bound as zeros instead, so a failure
+        // that is left is one of memory.
+        let Ok(made) = self.make(gpu, mesh) else { return MeshLookup::OutOfMemory };
+        let made = Arc::new(made);
+        self.meshes.entry(hash).or_default().push(HeldMesh { places: MeshPlaces::of(mesh), mesh: Arc::clone(&made), used });
+        MeshLookup::Ready(made)
     }
+
+    /// Makes and fills the buffers of `meshes` that are not there yet, on the
+    /// thread that calls. No tab's until one draws with them. Out of memory it
+    /// stops; what is there stays.
+    pub fn preload(&self, gpu: &Gpu, meshes: &[&MeshDesc]) -> Result<(), CreateError> {
+        for mesh in meshes {
+            let streams = mesh.streams.iter().filter_map(|stream| stream.data.as_ref());
+            let vertices = std::iter::once(&mesh.vertices).chain(streams).filter(|range| !range.bytes().is_empty()).map(|range| &range.buffer);
+            let indices = std::iter::once(&mesh.indices).filter(|range| fits(range)).map(|range| &range.buffer);
+            for buffer in vertices.chain(indices) {
+                // Two warm-up lists can name the same page. Serialize the
+                // check and upload so they cannot allocate two copies.
+                let mut buffers = self.lock();
+                if !buffers.held.contains_key(&buffer.id()) {
+                    let made = write_buffer(gpu, buffer)?;
+                    buffers.keep(buffer.id(), made, self.frame);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Bytes on the GPU.
+    pub fn held_bytes(&self) -> u64 {
+        self.lock().bytes + self.zero_bytes()
+    }
+
+    /// Lets go of the longest unused buffers until at most `bytes` are held.
+    /// Nothing the present app frame used goes: then more is held.
+    pub fn free_down_to(&mut self, bytes: u64) -> Released {
+        let mut released = Released::default();
+        let (frame, zeros) = (self.frame, self.zero_bytes());
+        let buffers = self.buffers.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if buffers.bytes + zeros <= bytes {
+            return released;
+        }
+        let unused = buffers.held.iter().filter(|(_, held)| held.last_used < frame);
+        let mut unused: Vec<((u64, u64), BufferId)> = unused.map(|(id, held)| ((held.last_used, held.made), *id)).collect();
+        unused.sort_unstable();
+        for (_, id) in unused {
+            if buffers.bytes + zeros <= bytes {
+                break;
+            }
+            released += buffers.drop_buffer(id);
+        }
+        self.drop_meshes(released);
+        released
+    }
+
+    /// Notes what is asked for from now on as `owner`'s; `None`: as no tab's,
+    /// kept for good.
+    pub fn set_owner(&mut self, owner: Option<OwnerId>) {
+        self.owner = owner;
+    }
+
+    /// Lets go of what only `owner`, a closed tab, used.
+    pub fn release(&mut self, owner: OwnerId) -> Released {
+        let mut released = Released::default();
+        let buffers = self.buffers.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let gone: Vec<BufferId> = buffers.held.iter_mut().filter_map(|(id, held)| held.owners.release(owner).then_some(*id)).collect();
+        for id in gone {
+            released += buffers.drop_buffer(id);
+        }
+        self.drop_meshes(released);
+        released
+    }
+
+    /// Why buffers could not be made, the oldest first. Their meshes draw
+    /// nothing.
+    pub fn failures(&self) -> Vec<Arc<str>> {
+        let buffers = self.lock();
+        let mut failed: Vec<(u64, Arc<str>)> =
+            buffers.held.values().filter_map(|held| held.buffer.as_ref().err().map(|why| (held.made, Arc::clone(why)))).collect();
+        failed.sort_unstable_by_key(|(made, _)| *made);
+        failed.into_iter().map(|(_, why)| why).collect()
+    }
+
+    /// Nothing panics while it holds this lock.
+    fn lock(&self) -> MutexGuard<'_, Buffers> {
+        self.buffers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn zero_bytes(&self) -> u64 {
+        self.zeros.as_ref().map_or(0, |zeros| zeros.size())
+    }
+
+    /// Forgets the meshes that lie in a buffer that went with `released`.
+    fn drop_meshes(&mut self, released: Released) {
+        if released == Released::default() {
+            return;
+        }
+        let buffers = self.buffers.get_mut().unwrap_or_else(PoisonError::into_inner);
+        self.meshes.retain(|_, meshes| {
+            meshes.retain(|mesh| mesh.places.buffers().all(|id| buffers.held.contains_key(&id)));
+            !meshes.is_empty()
+        });
+    }
+
+    fn make(&mut self, gpu: &Gpu, mesh: &MeshDesc) -> Result<GpuMesh, CreateError> {
+        let vertices = self.vertices(gpu, Some(&mesh.vertices), 0)?;
+        let count = mesh.vertices.bytes().len() as u64 / u64::from(mesh.layout.stride.max(1));
+        let mut streams = Vec::with_capacity(mesh.streams.len());
+        for stream in &mesh.streams {
+            // As many zeros as the vertices read of a stream without data.
+            let elements = match stream.step {
+                StreamStep::Vertex => count,
+                StreamStep::Constant => 1,
+                // Such a mesh draws no instance.
+                StreamStep::Instance => 0,
+            };
+            streams.push(self.vertices(gpu, stream.data.as_ref(), elements * element_bytes(&stream.layout))?);
+        }
+        let (indices, first_index) = self.indices(gpu, &mesh.indices)?;
+        let index_format = match mesh.indices.format {
+            IndexFormat::U16 => wgpu::IndexFormat::Uint16,
+            IndexFormat::U32 => wgpu::IndexFormat::Uint32,
+        };
+        Ok(GpuMesh { vertices, indices, index_format, first_index, streams, layout: mesh.layout_id() })
+    }
+
+    /// `range`, or at least `zeros` bytes of zero where it has no bytes.
+    fn vertices(&mut self, gpu: &Gpu, range: Option<&VertexRange>, zeros: u64) -> Result<MeshBinding, CreateError> {
+        if let Some(range) = range.filter(|range| !range.bytes().is_empty())
+            && let Some(buffer) = self.buffer(gpu, &range.buffer)?
+        {
+            return Ok(MeshBinding { buffer, offset: u64::from(range.offset), size: u64::from(range.len) });
+        }
+        self.zeros(gpu, zeros)
+    }
+
+    /// The buffer of `range` and its first index; as many zeros where the range
+    /// does not lie in its buffer, since a draw past the end of an index buffer
+    /// is an error that costs the whole pass.
+    fn indices(&mut self, gpu: &Gpu, range: &IndexRange) -> Result<(MeshBinding, u32), CreateError> {
+        if fits(range)
+            && let Some(buffer) = self.buffer(gpu, &range.buffer)?
+        {
+            let size = buffer.size();
+            return Ok((MeshBinding { buffer, offset: 0, size }, range.first));
+        }
+        Ok((self.zeros(gpu, u64::from(range.count) * index_bytes(range.format))?, 0))
+    }
+
+    /// `None`: wgpu refuses it.
+    fn buffer(&mut self, gpu: &Gpu, from: &GeometryBuffer) -> Result<Option<Arc<wgpu::Buffer>>, CreateError> {
+        let (frame, owner, id) = (self.frame, self.owner, from.id());
+        let buffers = self.buffers.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if !buffers.held.contains_key(&id) {
+            buffers.keep(id, write_buffer(gpu, from)?, frame);
+        }
+        Ok(buffers.used(id, frame, owner).and_then(|held| held.buffer.as_ref().ok().cloned()))
+    }
+
+    /// At least `size` bytes of zero. Meshes that hold an older, smaller buffer
+    /// keep it.
+    fn zeros(&mut self, gpu: &Gpu, size: u64) -> Result<MeshBinding, CreateError> {
+        let size = size.max(wgpu::COPY_BUFFER_ALIGNMENT).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+        if let Some(buffer) = self.zeros.as_ref().filter(|zeros| zeros.size() >= size) {
+            return Ok(MeshBinding { buffer: Arc::clone(buffer), offset: 0, size });
+        }
+        let grown = size.next_power_of_two().min(gpu.limits.max_buffer_size).max(size);
+        // wgpu clears a buffer that nobody wrote.
+        let buffer = Arc::new(create(gpu, || {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mesh zeros"),
+                size: grown,
+                usage: USAGE,
+                mapped_at_creation: false,
+            })
+        })?);
+        self.zeros = Some(Arc::clone(&buffer));
+        Ok(MeshBinding { buffer, offset: 0, size })
+    }
+}
+
+/// Vertices and indices of one mesh may lie in one buffer.
+const USAGE: wgpu::BufferUsages = wgpu::BufferUsages::VERTEX.union(wgpu::BufferUsages::INDEX);
+
+/// The bytes on the GPU, or why wgpu refuses them for good. `Err`: no memory
+/// now.
+fn write_buffer(gpu: &Gpu, from: &GeometryBuffer) -> Result<Result<Arc<wgpu::Buffer>, Arc<str>>, CreateError> {
+    // Checked before wgpu is asked, which would copy the bytes first.
+    let (bytes, most) = (from.bytes(), gpu.limits.max_buffer_size);
+    if bytes.len() as u64 > most {
+        return Ok(Err(format!("a mesh buffer of {} bytes: the GPU takes at most {most}", bytes.len()).into()));
+    }
+    match create(gpu, || gpu.buffer_with_contents("mesh", bytes, USAGE)) {
+        Ok(buffer) => Ok(Ok(Arc::new(buffer))),
+        Err(CreateError::Invalid(why)) => Ok(Err(format!("a mesh buffer of {} bytes: {why}", bytes.len()).into())),
+        Err(CreateError::OutOfMemory) => Err(CreateError::OutOfMemory),
+    }
+}
+
+const fn index_bytes(format: IndexFormat) -> u64 {
+    match format {
+        IndexFormat::U16 => 2,
+        IndexFormat::U32 => 4,
+    }
+}
+
+/// Whether the indices lie in their buffer, and there are any.
+fn fits(range: &IndexRange) -> bool {
+    let end = (u64::from(range.first) + u64::from(range.count)) * index_bytes(range.format);
+    range.count > 0 && end <= range.buffer.bytes().len() as u64
+}
+
+/// Bytes a vertex reads of a layout; a stream of one element can have a stride
+/// of 0.
+fn element_bytes(layout: &VertexLayout) -> u64 {
+    let ends = layout.attributes.iter().map(|attribute| attribute.offset + attribute.format.size());
+    u64::from(ends.max().unwrap_or(0).max(layout.stride))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::harness::device::gpu_for;
+    use crate::rasterizer::rasterizer_vertex_definitions::{VertexStream, position_layout};
     use blam_tags::math::real_math::Aabb;
-    use crate::render::render_mesh::StreamDesc;
-    use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 
-    #[test]
-    fn instanced_patches_share_only_their_immutable_model() {
-        let Some(gpu) = crate::harness::device::gpu_for("instanced patches") else { return };
-        let mut cache = MeshCache::default();
-        let mut patch = MeshDesc {
-            layout: VertexLayout::plain(), vertices: Arc::from([0u8; 96]), indices: Arc::from([0, 1, 2]),
-            parts: Vec::new(), streams: vec![StreamDesc::per_instance(VertexLayout::plain(), Arc::from([0u8; 32]))],
-            bounds: Aabb::EMPTY,
-        };
-        let first = cache.get_or_upload(gpu, &patch);
-        patch.streams[0].bytes = Some(Arc::from([1u8; 32]));
-        cache.preload(gpu, &patch, first.bytes * 2 - 1);
-        assert_eq!(cache.uploads, 1);
-        cache.preload(gpu, &patch, first.bytes * 2);
-        let second = cache.get_or_upload(gpu, &patch);
-        assert_eq!(cache.uploads, 2);
-        assert_eq!(first.vertices, second.vertices);
-        assert_eq!(first.indices, second.indices);
-        assert_ne!(first.streams, second.streams);
-        patch.streams.clear();
-        let writable = cache.get_or_upload(gpu, &patch);
-        assert_ne!(first.vertices, writable.vertices);
-        drop((first, second, writable));
-        cache.store.begin_frame();
-        cache.store.trim(0);
-        cache.forget_evicted_models();
-        assert!(cache.patch_models.is_empty());
+    const BOUNDS: Aabb = Aabb { min: [0.0; 3], max: [1.0; 3] };
+
+    /// `count` triangles one behind the other in the same two buffers.
+    fn neighbors(count: u32) -> Vec<MeshDesc> {
+        let vertices = GeometryBuffer::new(vec![7; 36 * count as usize]);
+        let indices = IndexRange::new(&(0..count).flat_map(|_| [0, 1, 2]).collect::<Vec<_>>());
+        (0..count)
+            .map(|at| {
+                let vertices = VertexRange { buffer: vertices.clone(), offset: at * 36, len: 36 };
+                let indices = IndexRange { first: at * 3, count: 3, ..indices.clone() };
+                MeshDesc::new(position_layout(), vertices, indices, Vec::new(), BOUNDS)
+            })
+            .collect()
     }
 
-    /// Two meshes sharing one patch's vertices and indices, each with its
-    /// own per-instance stream, are two keys; the same arrays and stream are
-    /// one. The control: a mesh with no streams keys as before (the arrays
-    /// alone), so it still equals its clone.
+    fn ready(cache: &mut MeshCache, gpu: &Gpu, mesh: &MeshDesc) -> Arc<GpuMesh> {
+        match cache.get(gpu, mesh) {
+            MeshLookup::Ready(mesh) => mesh,
+            MeshLookup::OutOfMemory => panic!("a few hundred bytes fit"),
+        }
+    }
+
+    fn uploads(cache: &MeshCache) -> u64 {
+        cache.lock().made
+    }
+
+    /// Meshes that lie in one buffer upload it once, and each is bound at its
+    /// own place in it; asked for again, the same mesh comes back, also from a
+    /// description that was built anew.
     #[test]
-    fn meshes_sharing_a_patch_key_apart_by_their_streams() {
-        let vertices: Arc<[u8]> = Arc::from(vec![0u8; 36]);
-        let indices: Arc<[u32]> = Arc::from(vec![0u32, 1, 2]);
-        let mesh = |streams: Vec<StreamDesc>| MeshDesc {
-            layout: VertexLayout::plain(),
-            vertices: vertices.clone(),
-            indices: indices.clone(),
-            parts: Vec::new(),
-            streams,
-            bounds: Aabb { min: [0.0; 3], max: [1.0; 3] },
-        };
-        let a: Arc<[u8]> = Arc::from(vec![1u8; 72]);
-        let b: Arc<[u8]> = Arc::from(vec![1u8; 72]);
-        let with_a = mesh(vec![StreamDesc::per_instance(VertexLayout::plain(), a.clone())]);
-        let with_b = mesh(vec![StreamDesc::per_instance(VertexLayout::plain(), b)]);
-        assert_ne!(MeshKey::of(&with_a), MeshKey::of(&with_b), "one patch, two streams: two meshes");
-        assert_eq!(MeshKey::of(&with_a), MeshKey::of(&mesh(vec![StreamDesc::per_instance(VertexLayout::plain(), a)])));
-        assert_eq!(MeshKey::of(&mesh(Vec::new())), MeshKey::of(&mesh(Vec::new())));
-        assert_ne!(MeshKey::of(&mesh(Vec::new())), MeshKey::of(&with_a));
+    fn meshes_share_the_buffers_they_lie_in() {
+        let Some(gpu) = gpu_for("meshes_share_the_buffers_they_lie_in") else { return };
+        let mut cache = MeshCache::default();
+        let meshes = neighbors(3);
+        let on_gpu: Vec<_> = meshes.iter().map(|mesh| ready(&mut cache, gpu, mesh)).collect();
+        assert_eq!(uploads(&cache), 2, "vertices and indices, for all three");
+        assert_eq!(cache.held_bytes(), 3 * 36 + 20, "nine 16-bit indices are written as five words");
+        for (at, mesh) in (0u32..).zip(&on_gpu) {
+            assert_eq!(mesh.vertices.buffer, on_gpu[0].vertices.buffer);
+            assert_eq!((mesh.vertices.offset, mesh.vertices.size), (u64::from(at) * 36, 36));
+            assert_eq!((mesh.indices.offset, mesh.indices.size, mesh.first_index), (0, 20, at * 3));
+            assert_eq!((mesh.index_format, mesh.layout_id()), (wgpu::IndexFormat::Uint16, meshes[0].layout_id()));
+        }
+        assert!(Arc::ptr_eq(&on_gpu[1], &ready(&mut cache, gpu, &meshes[1].clone())));
+        let other = &neighbors(1)[0];
+        assert_ne!(ready(&mut cache, gpu, other).vertices.buffer, on_gpu[0].vertices.buffer, "equal bytes, another buffer");
+        assert_eq!(uploads(&cache), 4);
+    }
+
+    /// A placement with light of its own adds its stream and nothing else. A
+    /// stream without data reads zeros, one element a vertex.
+    #[test]
+    fn a_stream_is_all_a_placement_adds() {
+        let Some(gpu) = gpu_for("a_stream_is_all_a_placement_adds") else { return };
+        let mut cache = MeshCache::default();
+        let base = neighbors(1).remove(0);
+        let place = |data: Option<VertexRange>| base.clone().with_streams(vec![StreamDesc::of(VertexStream::LightmapUv, data)]);
+        let (a, b, none) = (place(Some(vec![1u8; 24].into())), place(Some(vec![2u8; 24].into())), place(None));
+        let on_gpu = [&base, &a, &b, &none].map(|mesh| ready(&mut cache, gpu, mesh));
+        assert_eq!(uploads(&cache), 4, "vertices, indices, two streams");
+        assert!(on_gpu.iter().all(|mesh| mesh.vertices.buffer == on_gpu[0].vertices.buffer));
+        assert_ne!(on_gpu[1].streams[0].buffer, on_gpu[2].streams[0].buffer);
+        let element = element_bytes(&none.streams[0].layout);
+        assert!(element > 0 && on_gpu[3].streams[0].size == 3 * element);
+        assert_eq!(on_gpu[1].layout_id(), on_gpu[3].layout_id());
+        assert_ne!(on_gpu[0].layout_id(), on_gpu[1].layout_id());
+    }
+
+    /// Ranges that are empty or lie past their buffer get something that can
+    /// be bound and drawn.
+    #[test]
+    fn a_broken_range_reads_zeros() {
+        let Some(gpu) = gpu_for("a_broken_range_reads_zeros") else { return };
+        let mut cache = MeshCache::default();
+        let mut mesh = neighbors(1).remove(0);
+        mesh.indices.first = 90;
+        mesh.indices.count = 300;
+        mesh.vertices.len = 0;
+        let broken = ready(&mut cache, gpu, &mesh);
+        assert_eq!((broken.first_index, broken.indices.size, broken.vertices.size), (0, 600, 4));
+        assert_eq!((uploads(&cache), cache.failures().len()), (0, 0));
+    }
+
+    /// The longest unused buffer goes first and takes its meshes with it; what
+    /// the present app frame used stays, whichever view of it asks for room.
+    #[test]
+    fn the_longest_unused_goes_first() {
+        let Some(gpu) = gpu_for("the_longest_unused_goes_first") else { return };
+        let mut cache = MeshCache::default();
+        let meshes: Vec<_> = (0..3).map(|_| neighbors(1).remove(0)).collect();
+        for (app_frame, mesh) in (1..).zip(&meshes) {
+            cache.begin_frame(app_frame);
+            ready(&mut cache, gpu, mesh);
+        }
+        let one = cache.held_bytes() / 3;
+        // Mesh 0 is used again, by the first of two views of frame 4.
+        cache.begin_frame(4);
+        ready(&mut cache, gpu, &meshes[0]);
+        cache.begin_frame(4);
+        assert_eq!(cache.free_down_to(2 * one), Released { entries: 2, bytes: one });
+        let before = uploads(&cache);
+        ready(&mut cache, gpu, &meshes[2]);
+        assert_eq!(uploads(&cache), before, "mesh 1 went");
+        assert_eq!(cache.free_down_to(0), Released::default(), "all that is left is in use");
+        cache.begin_frame(5);
+        assert_eq!(cache.free_down_to(0).bytes, 2 * one);
+        assert_eq!((cache.held_bytes(), cache.meshes.len()), (0, 0));
+        ready(&mut cache, gpu, &meshes[1]);
+        assert_eq!(cache.held_bytes(), one, "and it comes back when asked for");
+    }
+
+    /// Closing a tab lets go of what only it drew: a buffer that another tab
+    /// uses stays, and so does one used with no tab.
+    #[test]
+    fn a_closed_tab_takes_only_its_own() {
+        let Some(gpu) = gpu_for("a_closed_tab_takes_only_its_own") else { return };
+        let mut cache = MeshCache::default();
+        let [kept, own, shared] = std::array::from_fn(|_| neighbors(1).remove(0));
+        let (one, two) = (OwnerId(1), OwnerId(2));
+        ready(&mut cache, gpu, &kept);
+        for (owner, meshes) in [(one, [&kept, &own, &shared].as_slice()), (two, [&shared].as_slice())] {
+            cache.set_owner(Some(owner));
+            for mesh in meshes {
+                ready(&mut cache, gpu, mesh);
+            }
+        }
+        cache.set_owner(None);
+        assert_eq!((cache.release(one).entries, cache.meshes.len()), (2, 2));
+        assert_eq!(cache.release(one), Released::default(), "a second time there is nothing");
+        assert_eq!((cache.release(two).entries, cache.meshes.len()), (2, 1));
+    }
+
+    /// Buffers made ahead on another thread are the ones the first frame binds,
+    /// and belong to the tab that draws with them.
+    #[test]
+    fn what_was_loaded_ahead_is_not_uploaded_again() {
+        let Some(gpu) = gpu_for("what_was_loaded_ahead_is_not_uploaded_again") else { return };
+        let mut cache = MeshCache::default();
+        let meshes = neighbors(2);
+        std::thread::scope(|threads| {
+            let all: Vec<&MeshDesc> = meshes.iter().collect();
+            let cache = &cache;
+            threads.spawn(move || assert_eq!(cache.preload(gpu, &all).map_err(|error| error.to_string()), Ok(())));
+        });
+        assert_eq!(uploads(&cache), 2);
+        cache.set_owner(Some(OwnerId(1)));
+        for mesh in &meshes {
+            ready(&mut cache, gpu, mesh);
+        }
+        assert_eq!(uploads(&cache), 2);
+        assert_eq!(cache.release(OwnerId(1)).entries, 2);
     }
 }

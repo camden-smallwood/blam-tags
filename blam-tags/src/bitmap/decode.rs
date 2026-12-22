@@ -29,6 +29,23 @@ use crate::io::slice;
 use crate::math::color_math::clamp_unit_to_u8;
 use crate::math::floating_point_tools::half_to_f32;
 
+/// Decode one stored block into row-major RGBA8 without allocating. A
+/// compressed block writes 4×4 texels; an uncompressed one writes a single
+/// texel and leaves the rest zero. Bytes after the first block are ignored.
+pub fn decode_block_rgba8(
+    format: BitmapFormat,
+    input: &[u8],
+    palette: super::P8Palette,
+    out: &mut [u8; 64],
+) -> Result<(), BitmapError> {
+    let (width, height, _) = format
+        .block_dims_and_size()
+        .ok_or_else(|| BitmapError::FormatNotSupported(format!("{format:?}")))?;
+    out.fill(0);
+    let written = (width * height * 4) as usize;
+    decode_into(format, width, height, input, &mut out[..written], palette)
+}
+
 /// Decode one mip level of the given format into RGBA8 (memory order
 /// `[R, G, B, A]`). Output length is always `width * height * 4`.
 ///
@@ -42,71 +59,108 @@ pub fn decode_to_rgba8(
     input: &[u8],
     p8_palette: super::p8::P8Palette,
 ) -> Result<Vec<u8>, BitmapError> {
-    let need = format.level_bytes(width, height) as usize;
-    let input = slice::bytes(input, 0, need)?;
+    // Asked before the output is allocated: a corrupt size is refused by the
+    // bytes it lacks, not by the memory it wants.
+    let stored = checked_bytes(format.level_bytes(width, height), input.len())?;
+    let input = slice::bytes(input, 0, stored)?;
+    let texels = rgba_bytes(width, height, 1)?;
+    let mut out = decode_buffer(texels)?;
+    decode_into(format, width, height, input, &mut out, p8_palette)?;
+    Ok(out)
+}
 
-    let pixels = (width as usize) * (height as usize);
-    let mut out = vec![0u8; pixels * 4];
+pub(super) fn checked_bytes(bytes: u64, available: usize) -> Result<usize, BitmapError> {
+    usize::try_from(bytes)
+        .ok()
+        .filter(|&size| size <= available)
+        .ok_or(BitmapError::PixelSliceOutOfBounds { offset: 0, size: bytes, available: available as u64 })
+}
+
+pub(super) fn rgba_bytes(width: u32, height: u32, parts: usize) -> Result<usize, BitmapError> {
+    let bytes = u64::from(width).saturating_mul(u64::from(height)).saturating_mul(4).saturating_mul(parts as u64);
+    checked_bytes(bytes, isize::MAX as usize)
+}
+
+pub(super) fn decode_buffer(size: usize) -> Result<Vec<u8>, BitmapError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(size).map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))?;
+    out.resize(size, 0);
+    Ok(out)
+}
+
+/// [`decode_to_rgba8`] into `out`, which holds `width * height * 4` bytes: for
+/// a level of several faces, layers or slices, decoded one behind the other
+/// into one buffer.
+pub(super) fn decode_into(
+    format: BitmapFormat,
+    width: u32,
+    height: u32,
+    input: &[u8],
+    out: &mut [u8],
+    p8_palette: super::p8::P8Palette,
+) -> Result<(), BitmapError> {
+    let stored = checked_bytes(format.level_bytes(width, height), input.len())?;
+    let input = &input[..stored];
 
     use BitmapFormat::*;
     match format {
         // 8-bit single-channel
-        A8 => decode_pixels(input, &mut out, a8),
-        Y8 => decode_pixels(input, &mut out, y8),
-        R8 => decode_pixels(input, &mut out, r8),
-        Ay8 => decode_pixels(input, &mut out, ay8),
+        A8 => decode_pixels(input, out, a8),
+        Y8 => decode_pixels(input, out, y8),
+        R8 => decode_pixels(input, out, r8),
+        Ay8 => decode_pixels(input, out, ay8),
 
         // Classic palettized 8-bit (fixed 256-entry palette).
-        P8 | P8Bump => super::p8::decode_p8(input, &mut out, p8_palette),
+        P8 | P8Bump => super::p8::decode_p8(input, out, p8_palette),
 
         // 16-bit packed
-        A8y8 => decode_pixels(input, &mut out, a8y8),
-        R5g6b5 => decode_pixels(input, &mut out, r5g6b5),
-        A1r5g5b5 => decode_pixels(input, &mut out, a1r5g5b5),
-        A4r4g4b4 => decode_pixels(input, &mut out, a4r4g4b4),
+        A8y8 => decode_pixels(input, out, a8y8),
+        R5g6b5 => decode_pixels(input, out, r5g6b5),
+        A1r5g5b5 => decode_pixels(input, out, a1r5g5b5),
+        A4r4g4b4 => decode_pixels(input, out, a4r4g4b4),
         // The font variant has the plain format's 16-bit storage, which is how the
         // DDS writer already stores it (`B4G4R4A4`), so both read it one way.
-        A4r4g4b4Font => decode_pixels(input, &mut out, a4r4g4b4),
-        G8b8 => decode_pixels(input, &mut out, g8b8),
-        V8u8 => decode_pixels(input, &mut out, v8u8),
-        L16 => decode_pixels(input, &mut out, l16),
-        F16Mono => decode_pixels(input, &mut out, f16_mono),
-        F16Red => decode_pixels(input, &mut out, f16_red),
+        A4r4g4b4Font => decode_pixels(input, out, a4r4g4b4),
+        G8b8 => decode_pixels(input, out, g8b8),
+        V8u8 => decode_pixels(input, out, v8u8),
+        L16 => decode_pixels(input, out, l16),
+        F16Mono => decode_pixels(input, out, f16_mono),
+        F16Red => decode_pixels(input, out, f16_red),
 
         // 32-bit packed
-        X8r8g8b8 => decode_pixels(input, &mut out, x8r8g8b8),
-        A8r8g8b8 => decode_pixels(input, &mut out, a8r8g8b8),
-        Q8w8v8u8 => decode_pixels(input, &mut out, q8w8v8u8),
-        A2r10g10b10 => decode_pixels(input, &mut out, a2r10g10b10),
-        V16u16 => decode_pixels(input, &mut out, v16u16),
-        R16g16 => decode_pixels(input, &mut out, r16g16),
+        X8r8g8b8 => decode_pixels(input, out, x8r8g8b8),
+        A8r8g8b8 => decode_pixels(input, out, a8r8g8b8),
+        Q8w8v8u8 => decode_pixels(input, out, q8w8v8u8),
+        A2r10g10b10 => decode_pixels(input, out, a2r10g10b10),
+        V16u16 => decode_pixels(input, out, v16u16),
+        R16g16 => decode_pixels(input, out, r16g16),
 
         // 64-bit / 128-bit multi-cell
-        A16b16g16r16 => decode_pixels(input, &mut out, a16b16g16r16),
-        Signedr16g16b16a16 => decode_pixels(input, &mut out, signedr16g16b16a16),
-        Abgrfp16 => decode_pixels(input, &mut out, abgrfp16),
-        Abgrfp32 => decode_pixels(input, &mut out, abgrfp32),
+        A16b16g16r16 => decode_pixels(input, out, a16b16g16r16),
+        Signedr16g16b16a16 => decode_pixels(input, out, signedr16g16b16a16),
+        Abgrfp16 => decode_pixels(input, out, abgrfp16),
+        Abgrfp32 => decode_pixels(input, out, abgrfp32),
 
         // Block-compressed formats — bcdec_rs ports of bcdec.
-        Dxt1 => decode_bc1(input, width, height, &mut out),
-        Dxt3 => decode_bc2(input, width, height, &mut out),
-        Dxt5 => decode_bc3(input, width, height, &mut out),
-        Dxt5a => decode_bc4_rgba(input, width, height, &mut out, ChannelMask::ALL),
-        Dxt5aMono => decode_bc4_rgba(input, width, height, &mut out, ChannelMask::MONO),
-        Dxt5aAlpha => decode_bc4_rgba(input, width, height, &mut out, ChannelMask::ALPHA_ONLY),
-        Dxn => decode_bc5(input, width, height, &mut out, false),
-        DxnSnorm => decode_bc5(input, width, height, &mut out, true),
-        Dxt3a => decode_dxt3a(input, width, height, &mut out, ChannelMask::ALL),
-        Dxt3aMono => decode_dxt3a(input, width, height, &mut out, ChannelMask::MONO),
-        Dxt3aAlpha => decode_dxt3a(input, width, height, &mut out, ChannelMask::ALPHA_ONLY),
-        Dxt3a1111 => decode_dxt3a_1111(input, width, height, &mut out),
-        Dxt5nm => decode_dxt5nm(input, width, height, &mut out),
-        Ctx1 => decode_ctx1(input, width, height, &mut out),
-        Dxt5Red => decode_bc3_single_channel(input, width, height, &mut out, 0),
-        Dxt5Green => decode_bc3_single_channel(input, width, height, &mut out, 1),
-        Dxt5Blue => decode_bc3_single_channel(input, width, height, &mut out, 2),
-        DxnMonoAlpha => decode_dxn_mono_alpha_rgba(input, width, height, &mut out),
-        Bc7 => decode_bc7(input, width, height, &mut out),
+        Dxt1 => decode_bc1(input, width, height, out),
+        Dxt3 => decode_bc2(input, width, height, out),
+        Dxt5 => decode_bc3(input, width, height, out),
+        Dxt5a => decode_bc4_rgba(input, width, height, out, ChannelMask::ALL),
+        Dxt5aMono => decode_bc4_rgba(input, width, height, out, ChannelMask::MONO),
+        Dxt5aAlpha => decode_bc4_rgba(input, width, height, out, ChannelMask::ALPHA_ONLY),
+        Dxn => decode_bc5(input, width, height, out, false),
+        DxnSnorm => decode_bc5(input, width, height, out, true),
+        Dxt3a => decode_dxt3a(input, width, height, out, ChannelMask::ALL),
+        Dxt3aMono => decode_dxt3a(input, width, height, out, ChannelMask::MONO),
+        Dxt3aAlpha => decode_dxt3a(input, width, height, out, ChannelMask::ALPHA_ONLY),
+        Dxt3a1111 => decode_dxt3a_1111(input, width, height, out),
+        Dxt5nm => decode_dxt5nm(input, width, height, out),
+        Ctx1 => decode_ctx1(input, width, height, out),
+        Dxt5Red => decode_bc3_single_channel(input, width, height, out, 0),
+        Dxt5Green => decode_bc3_single_channel(input, width, height, out, 1),
+        Dxt5Blue => decode_bc3_single_channel(input, width, height, out, 2),
+        DxnMonoAlpha => decode_dxn_mono_alpha_rgba(input, width, height, out),
+        Bc7 => decode_bc7(input, width, height, out),
 
         // Schema-reserved / not-observed slots. Surface as an
         // explicit unsupported error rather than silently producing
@@ -118,7 +172,7 @@ pub fn decode_to_rgba8(
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
 /// Channel-mask flag for BC4-derived decoders that all share the

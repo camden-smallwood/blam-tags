@@ -1,74 +1,78 @@
-//! Meshes: vertex bytes in a layout, indices, parts and extra streams.
-//! A mesh is one definition, uploaded once however many instances place it
-//! (Reach m50: 29,482 instances of 3,497 definitions, 02-kit-census §3).
-//! Owned by B-2.
+//! Meshes: a range of vertices in a layout, a range of indices, parts and
+//! extra streams. A mesh is one definition, uploaded once however many
+//! instances place it (Reach m50: 29,482 instances of 3,497 definitions).
+//!
+//! A [`MeshDesc`] holds no bytes of its own: its ranges lie in shared
+//! [`GeometryBuffer`](blam_tags::render_geometry::GeometryBuffer)s. Meshes of
+//! one tag lie in the same few buffers, and what differs from placement to
+//! placement (lightmap coordinates, light by vertex, transfer) is a stream
+//! beside the same vertices, never a second copy of them.
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use blam_sim::models::models::BatchSortPosition;
 use blam_tags::math::real_math::Aabb;
 use blam_tags::math::real_math::BoundingSphere;
-use blam_sim::models::models::BatchSortPosition;
-use crate::render_methods::render_method_submit::MaterialId;
+use blam_tags::render_geometry::{GeometryPiece, IndexRange, VertexRange};
+
 use crate::rasterizer::VertexLayoutId;
 use crate::rasterizer::rasterizer_states::VertexBufferDesc;
-use crate::rasterizer::rasterizer_vertex_definitions::{StreamStep, VertexLayout};
+use crate::rasterizer::rasterizer_vertex_definitions::{StreamStep, VertexLayout, VertexStream};
+use crate::render_methods::render_method_submit::MaterialId;
 
 /// A mesh's index in [`Scene::meshes`](crate::render::render_scene::Scene::meshes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MeshId(pub u32);
 
-/// What an extra stream carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum StreamKind {
-    LightmapUv,
-    PerVertexProbe,
-    Prt,
-    /// A baked colour a vertex (Halo 3's `mesh has vertex color`).
-    VertexColor,
-}
-
-/// An extra vertex stream: lightmap UV, per-vertex probe, PRT, or a
-/// per-instance stream, in its own buffer beside the mesh's vertices.
+/// An extra vertex stream beside the mesh's vertices: draws bind stream `i`
+/// at vertex buffer slot `i + 1`, its attributes join the pipeline's (their
+/// locations must not repeat the mesh layout's), and it is part of the
+/// mesh's layout id ([`MeshDesc::layout_id`]).
 ///
-/// A stream with a `step` is bound: draws set it at vertex buffer slot
-/// 1, 2, ... in [`MeshDesc::streams`] order among the bound ones, its
-/// attributes join the pipeline's (their locations must not repeat the
-/// mesh layout's), and it is part of the mesh's layout id
-/// ([`MeshDesc::layout_id`]). A stream with no step is uploaded only.
-///
-/// A mesh with a bound [`StreamStep::Instance`] stream draws each part as
-/// that many GPU instances ([`MeshDesc::stream_instances`]: the engine's
-/// `DrawIndexedInstanced(index count, instances)`), not one per instance
-/// record: its passes must not read the instance records (group 3) by
-/// `instance_index`, which then counts the stream's elements.
-#[derive(Debug, Clone, Default)]
+/// A mesh with a [`StreamStep::Instance`] stream draws each part as that
+/// many GPU instances ([`MeshDesc::stream_instances`], or the rows of
+/// [`MeshPart::instances`]: the engine's `DrawIndexedInstanced(index count,
+/// instances)`), not one per scene instance: its passes must not read the
+/// instance rows by `instance_index`, which then counts the stream's
+/// elements.
+#[derive(Clone, Debug)]
 pub struct StreamDesc {
-    pub kind: Option<StreamKind>,
+    /// `None`: a stream of the caller's own layout.
+    pub kind: Option<VertexStream>,
     pub layout: VertexLayout,
-    pub bytes: Option<Arc<[u8]>>,
-    pub step: Option<StreamStep>,
+    /// `None`: the shader declares the stream and this mesh has nothing for
+    /// it; every element reads zero.
+    pub data: Option<VertexRange>,
+    pub step: StreamStep,
 }
 
 impl StreamDesc {
-    /// A bound per-instance stream of `bytes` in `layout`.
-    pub fn per_instance(layout: VertexLayout, bytes: Arc<[u8]>) -> Self {
-        Self { kind: None, layout, bytes: Some(bytes), step: Some(StreamStep::Instance) }
+    pub fn of(stream: VertexStream, data: Option<VertexRange>) -> Self {
+        let step = if stream.is_constant() { StreamStep::Constant } else { StreamStep::Vertex };
+        Self { kind: Some(stream), layout: VertexLayout::of_table(stream.table()), data, step }
+    }
+
+    /// A stream of the caller's own layout: decorators, imposters, water.
+    pub fn own(layout: VertexLayout, data: Option<VertexRange>, step: StreamStep) -> Self {
+        Self { kind: None, layout, data, step }
     }
 }
 
 /// The id of a mesh layout `layout` with `streams` beside it: the layout's
-/// own id when none is bound (every mesh without a bound stream keeps the id
-/// it had), else a hash of the layout and each bound stream's layout and
-/// step, in order. A pass names it as its `PassRef::layout`.
+/// own id without any, else a hash of the layout and each stream's layout
+/// and step, in order. A pass names it as its `PassRef::layout`.
 pub fn layout_id_with<'a>(layout: &VertexLayout, streams: impl IntoIterator<Item = &'a StreamDesc>) -> VertexLayoutId {
-    let bound: Vec<(&VertexLayout, StreamStep)> = streams.into_iter().filter_map(|s| s.step.map(|step| (&s.layout, step))).collect();
-    if bound.is_empty() {
+    let mut streams = streams.into_iter().peekable();
+    if streams.peek().is_none() {
         return layout.id();
     }
     let mut hasher = std::hash::DefaultHasher::new();
     layout.hash(&mut hasher);
-    bound.hash(&mut hasher);
+    for stream in streams {
+        stream.layout.hash(&mut hasher);
+        stream.step.hash(&mut hasher);
+    }
     VertexLayoutId(hasher.finish() as u32)
 }
 
@@ -120,58 +124,99 @@ pub struct SortPlane {
 }
 
 /// One draw range.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MeshPart {
+    /// Relative to [`MeshDesc::indices`]; the executor adds
+    /// `IndexRange::first`.
     pub index_start: u32,
     pub index_count: u32,
     pub material: MaterialId,
     pub kind: PartKind,
     pub sort: Option<SortPoint>,
+    /// Region of the model for a mesh with `region sort`: its transparent
+    /// parts draw region by region. 0: none.
+    pub sort_region: u8,
+    /// Rows of a [`StreamStep::Instance`] stream that this part draws
+    /// (decorators: block, type, level). `None`: every row, or the scene
+    /// instance's own without such a stream.
+    pub instances: Option<std::ops::Range<u32>>,
 }
 
-/// A mesh, on the CPU.
-#[derive(Debug, Clone)]
+impl MeshPart {
+    /// Opaque, no sorting point, no region.
+    pub fn new(index_start: u32, index_count: u32, material: MaterialId) -> Self {
+        Self { index_start, index_count, material, kind: PartKind::Opaque, sort: None, sort_region: 0, instances: None }
+    }
+}
+
+/// A mesh, on the CPU. Cloning it copies the parts and shares the bytes.
+#[derive(Clone, Debug)]
 pub struct MeshDesc {
     pub layout: VertexLayout,
-    pub vertices: Arc<[u8]>,
-    pub indices: Arc<[u32]>,
+    pub vertices: VertexRange,
+    pub indices: IndexRange,
     pub parts: Vec<MeshPart>,
-    /// Lightmap UV, per-vertex probe, PRT.
+    /// In slot order, slot 1 first.
     pub streams: Vec<StreamDesc>,
     pub bounds: Aabb,
+    /// Slot -> node of the model; empty: the mesh has no bones.
+    pub nodes: Arc<[u16]>,
 }
 
 impl MeshDesc {
-    /// The bound streams ([`StreamDesc::step`]), in slot order (slot 1 first),
-    /// with their index in [`Self::streams`].
-    pub fn bound_streams(&self) -> impl Iterator<Item = (usize, &StreamDesc)> {
-        self.streams.iter().enumerate().filter(|(_, s)| s.step.is_some())
+    pub fn new(
+        layout: VertexLayout,
+        vertices: impl Into<VertexRange>,
+        indices: impl Into<IndexRange>,
+        parts: Vec<MeshPart>,
+        bounds: Aabb,
+    ) -> Self {
+        Self { layout, vertices: vertices.into(), indices: indices.into(), parts, streams: Vec::new(), bounds, nodes: Arc::default() }
+    }
+
+    /// Layout, vertices, indices, nodes and own streams of a piece of tag
+    /// geometry. `parts` count from the piece's first index, as
+    /// `GeometryPiece::parts` do.
+    pub fn of_piece(piece: &GeometryPiece, bounds: Aabb, parts: Vec<MeshPart>) -> Self {
+        let streams = piece.streams.iter().map(|(stream, data)| StreamDesc::of(*stream, Some(data.clone()))).collect();
+        Self::new(VertexLayout::of(piece.layout), piece.vertices.clone(), piece.indices.clone(), parts, bounds)
+            .with_streams(streams)
+            .with_nodes(Arc::clone(&piece.nodes))
+    }
+
+    /// In place of the streams it has.
+    pub fn with_streams(self, streams: Vec<StreamDesc>) -> Self {
+        Self { streams, ..self }
+    }
+
+    pub fn with_nodes(self, nodes: Arc<[u16]>) -> Self {
+        Self { nodes, ..self }
     }
 
     /// The layout id its passes must name: [`layout_id_with`] of its layout
-    /// and streams.
+    /// and streams. Hashes: a draw takes `GpuMesh::layout_id`.
     pub fn layout_id(&self) -> VertexLayoutId {
         layout_id_with(&self.layout, &self.streams)
     }
 
     /// The pipeline's vertex buffers: the layout's (per vertex), then each
-    /// bound stream's at its step.
+    /// stream's at its step.
     pub fn buffer_descs(&self) -> Vec<VertexBufferDesc> {
-        let mut buffers = vec![self.layout.buffer_desc()];
-        buffers.extend(self.bound_streams().filter_map(|(_, s)| s.step.map(|step| s.layout.buffer_desc_stepped(step))));
+        let mut buffers = Vec::with_capacity(1 + self.streams.len());
+        buffers.push(self.layout.buffer_desc());
+        buffers.extend(self.streams.iter().map(|stream| stream.layout.buffer_desc_stepped(stream.step)));
         buffers
     }
 
-    /// The GPU instances each part draws when a per-instance stream is
-    /// bound: the fewest whole elements any such stream holds (`None` with
-    /// none bound: one GPU instance per instance record).
+    /// The GPU instances a part without [`MeshPart::instances`] draws when a
+    /// per-instance stream is bound: the fewest whole elements any such
+    /// stream holds (`None` without one: one GPU instance per scene
+    /// instance).
     pub fn stream_instances(&self) -> Option<u32> {
-        self.bound_streams()
-            .filter(|(_, s)| s.step == Some(StreamStep::Instance))
-            .map(|(_, s)| {
-                let bytes = s.bytes.as_ref().map_or(0, |b| b.len());
-                (bytes / s.layout.stride.max(1) as usize) as u32
-            })
+        self.streams
+            .iter()
+            .filter(|stream| stream.step == StreamStep::Instance)
+            .map(|stream| stream.data.as_ref().map_or(0, |data| data.len) / stream.layout.stride.max(1))
             .min()
     }
 }
@@ -215,166 +260,49 @@ mod tests {
         VertexLayout { stride: 36, attributes: vec![attribute(1, 0), attribute(2, 12), attribute(3, 24)] }
     }
 
-    fn bc_mesh(streams: Vec<StreamDesc>) -> MeshDesc {
-        MeshDesc {
-            layout: crate::rasterizer::rasterizer_vertex_definitions::position_layout(),
-            vertices: Arc::from(vec![0u8; 36]),
-            indices: Arc::from(vec![0u32, 1, 2]),
-            parts: Vec::new(),
-            streams,
-            bounds: Aabb { min: [0.0; 3], max: [1.0; 3] },
-        }
+    fn triangle(streams: Vec<StreamDesc>) -> MeshDesc {
+        let layout = crate::rasterizer::rasterizer_vertex_definitions::position_layout();
+        let bounds = Aabb { min: [0.0; 3], max: [1.0; 3] };
+        MeshDesc::new(layout, vec![0u8; 36], vec![0u32, 1, 2], vec![MeshPart::new(0, 3, MaterialId(0))], bounds).with_streams(streams)
     }
 
-    /// A mesh with no bound stream keeps its layout's id and one vertex
-    /// buffer (every mesh before streams were bound); a bound per-instance
-    /// stream changes the id, adds a per-instance buffer, and counts its
-    /// whole elements. Controls: the same stream per vertex is another id;
-    /// an unbound stream changes nothing and draws per record.
+    /// A mesh without streams keeps its layout's id and one vertex buffer; a
+    /// per-instance stream changes the id, adds a per-instance buffer, and
+    /// counts its whole elements. Control: the same stream per vertex is
+    /// another id.
     #[test]
-    fn bound_streams_join_the_layout_id_and_the_buffers() {
-        let plain = bc_mesh(Vec::new());
+    fn streams_join_the_layout_id_and_the_buffers() {
+        let plain = triangle(Vec::new());
         assert_eq!(plain.layout_id(), plain.layout.id());
         assert_eq!(plain.buffer_descs().len(), 1);
         assert_eq!(plain.stream_instances(), None);
-        let unbound = bc_mesh(vec![StreamDesc { kind: Some(StreamKind::Prt), layout: corners_layout(), bytes: Some(Arc::from(vec![0u8; 72])), step: None }]);
-        assert_eq!(unbound.layout_id(), plain.layout_id(), "an unbound stream is not read");
-        assert_eq!((unbound.buffer_descs().len(), unbound.stream_instances()), (1, None));
-        // Two whole elements and a stray byte.
-        let instanced = bc_mesh(vec![StreamDesc::per_instance(corners_layout(), Arc::from(vec![0u8; 73]))]);
+        // Two whole elements and a rest.
+        let stream = |step| StreamDesc::own(corners_layout(), Some(vec![0u8; 76].into()), step);
+        let instanced = triangle(vec![stream(StreamStep::Instance)]);
         assert_ne!(instanced.layout_id(), plain.layout_id());
-        assert_eq!(instanced.layout_id(), layout_id_with(&instanced.layout, &[StreamDesc { bytes: None, ..StreamDesc::per_instance(corners_layout(), Arc::from(Vec::new())) }]), "the id needs no bytes");
+        let empty = StreamDesc::own(corners_layout(), None, StreamStep::Instance);
+        assert_eq!(instanced.layout_id(), layout_id_with(&instanced.layout, [&empty]), "the id needs no bytes");
         let buffers = instanced.buffer_descs();
         assert_eq!(buffers.len(), 2);
         assert_eq!((buffers[0].step, buffers[1].step), (wgpu::VertexStepMode::Vertex, wgpu::VertexStepMode::Instance));
         assert_eq!((buffers[1].stride, buffers[1].attributes.len()), (36, 3));
         assert_eq!(instanced.stream_instances(), Some(2));
-        let per_vertex = bc_mesh(vec![StreamDesc { step: Some(StreamStep::Vertex), ..StreamDesc::per_instance(corners_layout(), Arc::from(vec![0u8; 72])) }]);
+        let per_vertex = triangle(vec![stream(StreamStep::Vertex)]);
         assert_ne!(per_vertex.layout_id(), instanced.layout_id(), "the step is part of the id");
         assert_eq!(per_vertex.stream_instances(), None);
     }
-}
 
-// ---- from Baboon model_preview/common/bytes.rs ----
-
-// A model's draw range in its index data.
-
-pub fn model_draw_range(
-    index_start: u32,
-    index_count: u32,
-    total_indices: usize,
-) -> Option<(i32, i32)> {
-    let start = index_start as usize;
-    let available = total_indices.checked_sub(start)?;
-    let count = (index_count as usize).min(available);
-    let count = count - count % 3;
-    if count == 0 || count > i32::MAX as usize {
-        return None;
-    }
-    let byte_offset = start.checked_mul(std::mem::size_of::<u32>())?;
-    Some((i32::try_from(byte_offset).ok()?, count as i32))
-}
-
-#[cfg(test)]
-mod bytes_tests {
-    use super::*;
-
+    /// Two placements of one definition with lightmap coordinates of their
+    /// own share the vertices and the layout id.
     #[test]
-    fn dense_indices_use_full_u32_offsets_and_counts() {
-        let start = 70_002_u32;
-        let count = 120_003_u32;
-        assert_eq!(
-            model_draw_range(start, count, 250_000),
-            Some(((start * 4) as i32, count as i32))
-        );
+    fn a_stream_shares_the_vertices_of_the_mesh() {
+        let base = triangle(Vec::new());
+        let place = |value: u8| base.clone().with_streams(vec![StreamDesc::of(VertexStream::LightmapUv, Some(vec![value; 24].into()))]);
+        let (a, b) = (place(0), place(1));
+        assert_eq!(a.vertices.buffer.id(), b.vertices.buffer.id());
+        assert_eq!(a.indices.buffer.id(), b.indices.buffer.id());
+        assert_eq!(a.layout_id(), b.layout_id());
+        let of = |mesh: &MeshDesc| mesh.streams[0].data.as_ref().map(|data| data.buffer.id());
+        assert_ne!(of(&a), of(&b));
     }
-
-    #[test]
-    fn draw_range_clamps_to_complete_valid_triangles() {
-        assert_eq!(model_draw_range(6, 10, 14), Some((24, 6)));
-        assert_eq!(model_draw_range(20, 3, 14), None);
-    }
-}
-
-// ---- from Baboon model_preview/common/model_glsl.rs ----
-
-// The main model program's GLSL: its two sources for each dialect, and the
-// vertex declarations every model stage shares.
-
-use crate::rasterizer::rasterizer_shader_include::fill;
-
-/// The skinning palette's length is the engine's node limit.
-pub use blam_sim::models::render_models::SKINNING_NODE_LIMIT;
-
-/// The vertex declarations and helpers every model stage shares: all of the
-/// modern source before its `main`.
-pub fn model_vertex_prelude(version_declaration: &str) -> String {
-    let (vertex, _) = model_shader_sources(version_declaration, true, "");
-    vertex
-        .split("void main()")
-        .next()
-        .unwrap_or_default()
-        .to_owned()
-}
-
-/// Build the two GLSL sources.
-///
-/// Split out of `RenderCore::new` so the shaders can be checked
-/// without a GL context: a compile failure here disables the whole preview
-/// and the only signal is a line on stderr, which no test would see.
-pub fn model_shader_sources(
-    version_declaration: &str,
-    modern: bool,
-    precision: &str,
-) -> (String, String) {
-    let (attribute, varying_out, varying_in, fragment_output, output_name, sample) = if modern {
-        (
-            "in",
-            "out",
-            "in",
-            "out vec4 out_color;",
-            "out_color",
-            "texture",
-        )
-    } else {
-        (
-            "attribute",
-            "varying",
-            "varying",
-            "",
-            "gl_FragColor",
-            "texture2D",
-        )
-    };
-    // Position and normal are required; the rest are read only on the
-    // shaded path and a driver may drop them from an unused program.
-    let bone_rows = SKINNING_NODE_LIMIT * 3;
-    let vertex_source = fill(
-        include_str!("shaders/model.vert"),
-        &[
-            ("version", &version_declaration),
-            ("precision", &precision),
-            ("attribute", &attribute),
-            ("bone_rows", &bone_rows),
-            ("varying_out", &varying_out),
-        ],
-    );
-    // The lighting rig is the one this preview has always used — a key, a
-    // fill, a rim and an overhead term, all in view space so they follow the
-    // camera. It moved from the vertex shader to here so a normal map has
-    // something to perturb: per-vertex lighting would sample the map and
-    // then throw the result away between vertices.
-    let fragment_source = fill(
-        include_str!("shaders/model.frag"),
-        &[
-            ("version", &version_declaration),
-            ("precision", &precision),
-            ("varying_in", &varying_in),
-            ("fragment_output", &fragment_output),
-            ("sample", &sample),
-            ("output_name", &output_name),
-        ],
-    );
-
-    (vertex_source, fragment_source)
 }

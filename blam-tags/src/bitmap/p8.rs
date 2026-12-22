@@ -15,13 +15,26 @@
 //!
 //! Each entry is `[A, R, G, B]`; a raw p8 pixel indexes the table, normal = `rgb*2-1`.
 
+use crate::tag_files::tag_groups::TagStruct;
+
 /// Which engine's p8 palette to decode a palettized-normal bitmap with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum P8Palette {
     /// Halo CE / Gen1.
     Halo1,
     /// Halo 2 / Gen2.
+    #[default]
     Halo2,
+}
+
+impl P8Palette {
+    /// The palette of the engine that a bitmap tag, whose root this is, was
+    /// made for. Told by the layout the tag was read with: `sprite budget
+    /// count` is a field of Halo CE's bitmap and of no later one. Halo 3 and
+    /// later store no palettized format, so theirs is never looked at.
+    pub(super) fn of(root: &TagStruct<'_>) -> Self {
+        if root.field("sprite budget count").is_some() { Self::Halo1 } else { Self::Halo2 }
+    }
 }
 
 /// Halo CE p8 palette (Invader binary). `[A, R, G, B]`.

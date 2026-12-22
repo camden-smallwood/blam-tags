@@ -1,16 +1,16 @@
 //! Halo CE's sprite sheets and secondary maps, which effects, particle systems and contrails share.
 
-use crate::tag_files::tag_loader::TagLoader;
-use crate::bitmaps::bitmap_images::Image;
-use crate::render::render_view::ViewFrame;
-use crate::render::pass_animation_halo1::CeMapAnimation;
-use crate::render::pass_animation_halo1::read_effect_map_animation;
-use blam_tags::bitmap::SamplerKind;
-use crate::tag_files::tag_options_halo1::CeOption;
-use crate::tag_files::tag_options_halo1::ce_options;
-use blam_tags::bitmap::BitmapDefinition;
-use blam_tags::{TagFile, TagStruct};
 use std::sync::Arc;
+
+use blam_tags::TagStruct;
+use blam_tags::bitmap::BitmapHeader;
+use blam_tags_definitions::runtime::TagReference;
+
+use crate::effects::tag_image::TagImage;
+use crate::render::pass_animation_halo1::{CeMapAnimation, read_effect_map_animation};
+use crate::render::render_view::ViewFrame;
+use crate::tag_files::Tags;
+use crate::tag_files::tag_options_halo1::{CeOption, ce_options};
 
 /// One sprite of a bitmap's sequence: its rect across the bitmap, the point
 /// it hangs from, and the image it is cut from.
@@ -23,10 +23,10 @@ pub struct CeSpriteFrame {
 
 /// An effect shader's second map: drawn over the sprite where anchored to
 /// it or to the screen, or read as depth for a `zsprite`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CeSecondaryMap {
     pub anchor: Anchor,
-    pub image: Arc<Image>,
+    pub image: TagImage,
     pub animation: CeMapAnimation,
     /// `zsprite radius scale`, where nothing means one.
     pub zsprite_scale: f32,
@@ -53,10 +53,9 @@ impl Anchor {
     }
 }
 
-/// What a sprite draws its second map with.
-#[derive(Debug, Clone)]
+/// What a sprite draws its second map with at one moment.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CeSecondaryDraw {
-    pub map: Arc<CeSecondaryMap>,
     pub anchor: Anchor,
     /// `C_TEXTURE1_XFORM`'s two rows.
     pub rows: [[f32; 4]; 2],
@@ -64,19 +63,21 @@ pub struct CeSecondaryDraw {
     pub radius: f32,
 }
 
-/// An effect shader's `bitmap` and how it is laid, by the field's name.
+/// An effect shader's `bitmap` and how it is laid, by the field's name. `None`
+/// when it names none, or one that cannot be loaded: that is noted, and the
+/// sprite draws without it.
 pub fn read_secondary_map(
-    reader: &TagLoader,
+    tags: &Tags,
     holder: TagStruct<'_>,
     bitmap_field: &str,
 ) -> Option<Arc<CeSecondaryMap>> {
     let path = holder
         .read_tag_ref_path(bitmap_field)
         .filter(|path| !path.is_empty())?;
-    let image = reader.decode_image(&path, SamplerKind::Texture2D, 0)?;
+    bitmap_header(tags, &path)?;
     Some(Arc::new(CeSecondaryMap {
         anchor: Anchor::read_or_primary(holder),
-        image: Arc::new(image),
+        image: TagImage { bitmap: bitmap_reference(&path), image: 0 },
         animation: read_effect_map_animation(holder),
         zsprite_scale: holder.read_real("zsprite radius scale").unwrap_or(0.0),
     }))
@@ -86,14 +87,13 @@ impl CeSecondaryMap {
     /// What `rasterizer_transparent_geometry_group_draw` sets for it, with
     /// the `secondary map radius` the draw gives the shader.
     /// Sprites draw with no object's animation, which reads every source as one.
-    pub fn draw(self: &Arc<Self>, time: f32, radius: f32) -> CeSecondaryDraw {
+    pub fn draw(&self, time: f64, radius: f32) -> CeSecondaryDraw {
         let scale = if self.zsprite_scale == 0.0 {
             1.0
         } else {
             self.zsprite_scale
         };
         CeSecondaryDraw {
-            map: self.clone(),
             anchor: self.anchor,
             rows: self.animation.rows(time, &[1.0; 4]),
             radius: radius * scale,
@@ -101,53 +101,52 @@ impl CeSecondaryMap {
     }
 }
 
-/// A bitmap's sprites by sequence, each image's size, and the images any
-/// sprite is cut from, decoded.
-#[derive(Debug, Clone, Default)]
+/// A bitmap's sprites by sequence, and each image's size. Its pictures are the
+/// images of `bitmap`.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CeSpriteSheet {
+    pub bitmap: TagReference,
     pub sizes: Vec<[f32; 2]>,
     pub sequences: Vec<Vec<CeSpriteFrame>>,
-    pub images: Vec<Option<Arc<Image>>>,
+    /// The first of each of `sizes`.
+    pub image_widths: Vec<f32>,
 }
 
+/// `None` when the bitmap cannot be loaded, which is noted.
 pub fn read_sprite_sheet(
-    reader: &TagLoader,
+    tags: &Tags,
     bitmap_path: &str,
 ) -> Option<CeSpriteSheet> {
-    let bitmap = reader.load(bitmap_path, "bitmap", *b"bitm").ok()?;
-    let (sizes, sequences) = read_sheet_layout(&bitmap);
-    let used: Vec<usize> = sequences
-        .iter()
-        .flatten()
-        .map(|sprite| sprite.image)
-        .collect();
-    let images = (0..sizes.len())
-        .map(|index| {
-            used.contains(&index)
-                .then(|| reader.decode_image(bitmap_path, SamplerKind::Texture2D, index))
-                .flatten()
-                .map(Arc::new)
-        })
-        .collect();
+    let header = bitmap_header(tags, bitmap_path)?;
+    let (sizes, sequences) = read_sheet_layout(&header);
+    let image_widths = sizes.iter().map(|size| size[0]).collect();
     Some(CeSpriteSheet {
+        bitmap: bitmap_reference(bitmap_path),
         sizes,
         sequences,
-        images,
+        image_widths,
     })
 }
 
-/// A sheet's image sizes and its sprites by sequence, read from the bitmap
-/// without decoding it.
+/// The bitmap's header as the game finishes it; a failure is noted.
+fn bitmap_header(tags: &Tags, path: &str) -> Option<Arc<BitmapHeader>> {
+    tags.noted(tags.runtime::<BitmapHeader>((b"bitm", path), &()))
+}
+
+fn bitmap_reference(path: &str) -> TagReference {
+    TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: path.to_owned() }
+}
+
+/// A sheet's image sizes and its sprites by sequence.
 pub fn read_sheet_layout(
-    bitmap: &TagFile,
+    header: &BitmapHeader,
 ) -> (Vec<[f32; 2]>, Vec<Vec<CeSpriteFrame>>) {
-    let definition = BitmapDefinition::from_tag(bitmap);
-    let sizes: Vec<[f32; 2]> = definition
+    let sizes: Vec<[f32; 2]> = header
         .images
         .iter()
         .map(|image| [f32::from(image.width.max(1)), f32::from(image.height.max(1))])
         .collect();
-    let sequences: Vec<Vec<CeSpriteFrame>> = definition
+    let sequences: Vec<Vec<CeSpriteFrame>> = header
         .sequences
         .iter()
         .map(|sequence| {

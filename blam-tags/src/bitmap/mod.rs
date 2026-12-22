@@ -1,6 +1,7 @@
-//! Bitmap → DDS extraction support for `.bitmap` tag files.
+//! `.bitmap` tags: their header for drawing and viewing, and their pixels for
+//! export.
 //!
-//! Two layers:
+//! Three layers:
 //!
 //! 1. [`BitmapFormat`] — the schema's `bitmap_formats` options this
 //!    reader knows. Those a DDS header can name are written verbatim;
@@ -8,11 +9,16 @@
 //!    [`decode`] first. A format name it does not know is
 //!    [`BitmapError::FormatNotSupported`].
 //!
-//! 2. [`Bitmap`] / [`BitmapImage`] — high-level accessors over a
-//!    parsed [`TagFile`], wrapping the `bitmaps[]` block + the
-//!    top-level `processed pixel data` blob. Each image carries the
-//!    metadata (format, dimensions, mipmap levels, type) plus a
-//!    sliced view of its raw pixel bytes.
+//! 2. [`BitmapHeader`] — everything a view keeps of a bitmap: flags,
+//!    sequences, and each image's shape and the place of its pixels in the
+//!    tag, but no pixels. A level's bytes are read from that place when they
+//!    are needed and decoded with [`decode_level`].
+//!
+//! 3. [`Bitmap`] / [`BitmapImage`] — high-level accessors over a
+//!    parsed [`TagFile`] with its pixels, for export, import and Reimport.
+//!    They wrap the `bitmaps[]` block + the top-level `processed pixel
+//!    data` blob. Each image carries the metadata (format, dimensions,
+//!    mipmap levels, type) plus a sliced view of its raw pixel bytes.
 //!
 //! Block-compressed math: BC formats store one block (8 or 16 bytes)
 //! per 4×4 pixel region. Mips smaller than 4×4 still cost one block.
@@ -33,15 +39,16 @@ use std::io::{Read, Write};
 
 use flate2::read::ZlibDecoder;
 
-use crate::tag_files::tag_groups::{TagBlock, TagStruct};
+use crate::tag_files::tag_groups::{TagBlock, TagField, TagResource, TagStruct};
 use crate::tag_files::single_tag_file::TagFile;
-use crate::typed_enums::{Enum, EnumRead, Flags, SchemaEnum};
+use crate::typed_enums::{Flags, SchemaEnum};
 use xbox360::{EndianSwap, SurfaceDef, TextureType, level_data};
 
 pub mod dds;
 pub mod decode;
 pub mod encode;
 pub mod format;
+pub mod header;
 pub mod layout;
 pub mod level;
 mod p8;
@@ -50,12 +57,15 @@ pub mod tiff;
 pub mod unreal;
 pub mod xbox360;
 
+pub use decode::decode_block_rgba8;
 pub use format::{
     BitmapCurve, BitmapCurveOverride, BitmapDataFlags, BitmapDicerFlags, BitmapDownsampleFilter,
     BitmapDownsampleFlags, BitmapForceFormat, BitmapFormat, BitmapGroupFlags, BitmapMoreFlags,
     BitmapPacker, BitmapSlicer, BitmapSwizzle, BitmapType, BitmapUsage, BitmapUsageFlags,
     SamplerKind,
 };
+pub use header::*;
+pub use level::{ThumbnailImage, downscale_rgba, smallest_mip_covering};
 
 use dds::{needs_decode_for_dds, write_dds, write_dds_dx10};
 
@@ -107,7 +117,7 @@ impl std::fmt::Display for BitmapError {
             Self::NotABitmapTag => write!(f, "tag is not a recognizable bitmap (missing `bitmaps` or `processed pixel data`)"),
             Self::FormatNotSupported(name) => write!(f, "bitmap format `{name}` is not one this reader knows"),
             Self::PixelSliceOutOfBounds { offset, size, available } =>
-                write!(f, "pixels slice [{offset}..{}] exceeds processed pixel data ({available} bytes)", offset + size),
+                write!(f, "pixels slice [{offset}..{}] exceeds processed pixel data ({available} bytes)", offset.saturating_add(*size)),
             Self::NoSuchSurface { face, level } =>
                 write!(f, "the image has no cube face {face} at mip level {level}"),
             Self::UnsupportedTextureType(name) => write!(f, "bitmap type `{name}` is not supported (only `2D texture`, `cube map`, and `array`)"),
@@ -237,9 +247,7 @@ impl<'a> Bitmap<'a> {
     /// `hardware textures[i]/texture resource` for pixel bytes.
     pub fn new(tag: &'a TagFile) -> Result<Self, BitmapError> {
         let root = tag.root();
-
-        let hardware_textures = root.field_path("hardware textures").and_then(|f| f.as_block());
-        let interleaved_textures = root.field_path("interleaved hardware textures").and_then(|f| f.as_block());
+        let x360_textures = X360Textures::of(&root);
 
         let shared_pc_pixels = root
             .field_path("processed pixel data")
@@ -252,10 +260,7 @@ impl<'a> Bitmap<'a> {
         // per-image resources hold in a form this reader converts.
         let (bitmaps, from_xenon) = image_block(&root).ok_or(BitmapError::NotABitmapTag)?;
         let source = if from_xenon {
-            PixelSource::Xenon {
-                hardware_textures: hardware_textures.as_ref(),
-                interleaved_textures: interleaved_textures.as_ref(),
-            }
+            PixelSource::Xenon(&x360_textures)
         } else {
             PixelSource::Pc(shared_pc_pixels)
         };
@@ -290,17 +295,12 @@ impl<'a> Bitmap<'a> {
                 .unwrap_or(BitmapError::NotABitmapTag));
         }
 
-        let p8_palette = if matches!(crate::game::Game::of(tag), crate::game::Game::Halo1) {
-            P8Palette::Halo1
-        } else {
-            P8Palette::Halo2
-        };
         Ok(Self {
             bitmaps,
             per_image_pixels,
             per_image_error,
             per_image_mip_override,
-            p8_palette,
+            p8_palette: P8Palette::of(&root),
             x360: from_xenon,
         })
     }
@@ -479,151 +479,31 @@ fn read_sequence_block(block: Option<&TagBlock<'_>>) -> Vec<BitmapSequence> {
 /// Halo 4 `postprocess_frame_animation`).
 pub const GPU_PARTICLE_MOST_FRAMES: usize = 15;
 
-// ===========================================================================
-// Strongly-typed bitmap-group walker (Ares `bitmap_group_v2` / `bitmap_data`).
-//
-// An owned metadata tree in the `render_model::RenderModel` style, SEPARATE
-// from the lazy pixel decoder [`Bitmap`] (which stays the path for extracting
-// image data). Field order + names mirror Ares `bitmaps/bitmap_group.h`
-// (`bitmap_group_v2`) and `bitmaps/bitmaps.h` (`bitmap_data`). Reads are
-// by-schema-name (fold-matched), so cross-game field-order deltas are tolerated
-// and the struct order is purely for readability.
-// ===========================================================================
-
-/// Ares `bitmap_group_v2` — the authored bitmap-group definition.
-#[derive(Debug, Clone, Default)]
-pub struct BitmapDefinition {
-    /// `usage_index` — how the bitmap is used (drives the cache-build format,
-    /// e.g. [`BitmapUsage::WarpMap`] = EMBM distortion). Engine stores it raw.
-    /// `None` when the tag has no `Usage` or names an option
-    /// [`BitmapUsage`] lacks (CE's `default` and `height map`), rather
-    /// than a real usage it is not.
-    pub usage: Option<Enum<BitmapUsage, i32>>,
-    pub flags: Flags<BitmapGroupFlags, u16>,
-    /// `sprite spacing` as stored. Tool resolves 0 and negatives at import;
-    /// the game reads the stored value (H3 `chud_draw.cpp`, `antenna.cpp`).
-    pub sprite_spacing: i16,
-    /// `bump_height` — apparent bump height, in texture repeats.
-    pub bump_height: f32,
-    /// `detail_fade_factor` — detail/illum-map mip fade, `[0,1]`.
-    pub detail_fade_factor: f32,
-    /// `curve mode`; `None` when absent or not an option this names.
-    pub curve_override: Option<Enum<BitmapCurveOverride, i8>>,
-    /// `mipmap_limit` — max authored mip level (0 = usage default).
-    pub mipmap_limit: i8,
-    /// `force bitmap format`; `None` when absent or not an option this
-    /// names, never [`BitmapForceFormat::UseDefault`] in its place.
-    pub force_format: Option<Enum<BitmapForceFormat, i16>>,
-    /// `usage_override` block — per-usage import overrides (authoring tooling).
-    pub usage_overrides: Vec<BitmapUsageOverride>,
-    /// `sequences[]`: what tool built, and what the game reads.
-    pub sequences: Vec<BitmapSequence>,
-    /// `manual_sequences[]` (H3 on): authored windows that tool neither reads
-    /// nor rebuilds. The game reads them only for decals (a random one, else
-    /// `sequences`) and the GPU particle frame list
-    /// ([`Self::gpu_frame_sequence`]).
-    pub manual_sequences: Vec<BitmapSequence>,
-    /// `bitmaps` block — the per-image metadata (pixels via [`Bitmap`]).
-    pub images: Vec<BitmapImageDef>,
-}
-
-/// Ares `bitmap_data` — one image's authored metadata (a `bitmaps[]` element).
-#[derive(Debug, Clone, Default)]
-pub struct BitmapImageDef {
-    pub width: u16,
-    pub height: u16,
-    pub depth: u8,
-    pub more_flags: Flags<BitmapMoreFlags, u8>,
-    pub bitmap_type: Enum<BitmapType, i16>,
-    /// Pixel format (Ares `e_bitmap_format`). `None` if unrecognized.
-    pub format: Option<BitmapFormat>,
-    pub flags: Flags<BitmapDataFlags, u16>,
-    /// Integer `point2d` — the bitmap "center" (e.g. for particles).
-    pub registration_point: crate::math::Point2d,
-    /// `mipmap_count_excluding_highest` — total mips is this `+ 1`.
-    pub mipmap_count_excluding_highest: i8,
-    pub curve: Enum<BitmapCurve, i8>,
-    pub interleaved_interop_index: i8,
-    pub interleaved_texture_index: i8,
-    pub pixels_offset: i32,
-    pub pixels_size: i32,
-    pub high_res_pixels_offset: i32,
-    pub high_res_pixels_size: i32,
-}
-
-/// Ares `bitmap_usage_block` — a per-usage import override.
-#[derive(Debug, Clone, Default)]
-pub struct BitmapUsageOverride {
-    /// `source gamma` — 0.0 uses the Xenon-curve default.
-    pub source_gamma: f32,
-    pub bitmap_curve: Enum<BitmapCurve, i32>,
-    pub flags: Flags<BitmapUsageFlags, u8>,
-    pub slicer: Enum<BitmapSlicer, i8>,
-    pub dicer_flags: Flags<BitmapDicerFlags, u16>,
-    pub packer: Enum<BitmapPacker, i8>,
-    pub bitmap_type: Enum<BitmapType, i8>,
-    pub mipmap_limit: i16,
-    pub downsample_filter: Enum<BitmapDownsampleFilter, i16>,
-    pub downsample_flags: Flags<BitmapDownsampleFlags, u16>,
-    pub sprite_background_color: crate::math::RealRgbColor,
-    pub swizzle_red: Enum<BitmapSwizzle, i8>,
-    pub swizzle_green: Enum<BitmapSwizzle, i8>,
-    pub swizzle_blue: Enum<BitmapSwizzle, i8>,
-    pub swizzle_alpha: Enum<BitmapSwizzle, i8>,
-    pub bitmap_format: Enum<BitmapForceFormat, i32>,
-}
-
-impl BitmapDefinition {
-    /// Walk a parsed `bitmap` (bitm) tag into the strongly-typed metadata tree.
-    /// By-name reads tolerate cross-game field-order deltas; pixel data is
-    /// delivered separately by [`Bitmap`].
-    pub fn from_tag(tag: &TagFile) -> Self {
-        let root = tag.root();
-        Self {
-            usage: root.enum_value("Usage").and_then(EnumRead::known),
-            flags: root.flags_named("Flags").unwrap_or_default(),
-            sprite_spacing: root.read_int_any("sprite spacing").unwrap_or(0) as i16,
-            bump_height: root.read_real("bump map height").unwrap_or(0.0),
-            detail_fade_factor: root.read_real("fade factor").unwrap_or(0.0),
-            curve_override: root.enum_value("curve mode").and_then(EnumRead::known),
-            mipmap_limit: root.read_int_any("max mipmap level").unwrap_or(0) as i8,
-            force_format: root.enum_value("force bitmap format").and_then(EnumRead::known),
-            usage_overrides: read_usage_overrides(&root),
-            sequences: read_sequence_block(root.field("sequences").and_then(|f| f.as_block()).as_ref()),
-            manual_sequences: read_sequence_block(
-                root.field("manual_sequences").and_then(|f| f.as_block()).as_ref(),
-            ),
-            images: read_image_defs(&root),
-        }
-    }
-
-    /// The sequence a GPU particle takes its frame list from: the manual
-    /// sequences when there are any, else the processed ones, at
-    /// `(first_sequence_index + 1) % count`. Take at most
-    /// [`GPU_PARTICLE_MOST_FRAMES`] of its sprites.
-    pub fn gpu_frame_sequence(&self, first_sequence_index: usize) -> Option<&BitmapSequence> {
-        let listed = if self.manual_sequences.is_empty() { &self.sequences } else { &self.manual_sequences };
-        listed.get((first_sequence_index + 1) % listed.len().max(1))
-    }
-}
-
 /// An image element's `type`, by option name.
 fn texture_type_of(elem: &TagStruct<'_>) -> Option<BitmapType> {
     elem.read_enum_name("type").and_then(|name| BitmapType::from_schema_name(&name))
 }
 
+/// How many bytes a data field holds, those of a payload that a skim passed
+/// over included: such a field reads as empty.
+fn data_len(field: &TagField<'_>) -> usize {
+    match field.as_data() {
+        Some(bytes) if !bytes.is_empty() => bytes.len(),
+        _ => field.data_at().map_or(0, |at| at.len()),
+    }
+}
+
 /// The block that describes a tag's images: `bitmaps[]`, unless the PC
 /// pixel data is empty and there is a `xenon bitmaps[]` (a monolithic Xbox
 /// 360 tag) or there is no `bitmaps[]` at all. The flag is `true` for the
-/// Xbox 360 block. [`Bitmap::new`] and [`BitmapDefinition`] both choose
+/// Xbox 360 block. [`Bitmap::new`] and [`BitmapHeader::read`] both choose
 /// with this, so the two views of one tag agree on how many images it has.
 fn image_block<'r>(root: &TagStruct<'r>) -> Option<(TagBlock<'r>, bool)> {
     let pc = root.field_path("bitmaps").and_then(|f| f.as_block());
     let xenon = root.field_path("xenon bitmaps").and_then(|f| f.as_block());
     let pc_pixels_empty = root
         .field_path("processed pixel data")
-        .and_then(|f| f.as_data())
-        .is_none_or(<[u8]>::is_empty);
+        .is_none_or(|field| data_len(&field) == 0);
     match (pc, xenon) {
         (_, Some(x)) if pc_pixels_empty => Some((x, true)),
         (Some(p), _) => Some((p, false)),
@@ -632,61 +512,14 @@ fn image_block<'r>(root: &TagStruct<'r>) -> Option<(TagBlock<'r>, bool)> {
     }
 }
 
-fn read_image_defs(root: &TagStruct<'_>) -> Vec<BitmapImageDef> {
-    let Some((block, _)) = image_block(root) else { return Vec::new() };
-    let mut out = Vec::with_capacity(block.len());
-    for i in 0..block.len() {
-        let Some(e) = block.element(i) else { continue };
-        out.push(BitmapImageDef {
-            width: e.read_int_any("width").unwrap_or(0).max(0) as u16,
-            height: e.read_int_any("height").unwrap_or(0).max(0) as u16,
-            depth: e.read_int_any("depth").unwrap_or(1).max(0) as u8,
-            more_flags: e.flags_named("more flags").unwrap_or_default(),
-            bitmap_type: e.enum_or_default("type"),
-            format: e.read_enum_name("format").and_then(|n| BitmapFormat::from_schema_name(&n)),
-            flags: e.flags_named("flags").unwrap_or_default(),
-            registration_point: match e.field("registration point").and_then(|f| f.value()) {
-                Some(crate::tag_files::tag_fields::TagFieldData::Point2d(p)) => p,
-                _ => crate::math::Point2d::default(),
-            },
-            mipmap_count_excluding_highest: e.read_int_any("mipmap count").unwrap_or(0) as i8,
-            curve: e.enum_or_default("curve"),
-            interleaved_interop_index: e.read_int_any("interleaved interop").unwrap_or(-1) as i8,
-            interleaved_texture_index: e.read_int_any("interleaved texture index").unwrap_or(0) as i8,
-            pixels_offset: e.read_int_any("pixels offset").unwrap_or(0) as i32,
-            pixels_size: e.read_int_any("pixels size").unwrap_or(0) as i32,
-            high_res_pixels_offset: e.read_int_any("high res pixels offset offset").unwrap_or(0) as i32,
-            high_res_pixels_size: e.read_int_any("high res pixels size").unwrap_or(0) as i32,
-        });
+/// The format an image's texels are read as. The schema spells both DXN
+/// encodings `dxn`, but PC builds store signed endpoints and Xbox 360 builds
+/// unsigned ones.
+fn sampled_format(format: BitmapFormat, x360: bool) -> BitmapFormat {
+    match format {
+        BitmapFormat::Dxn if !x360 => BitmapFormat::DxnSnorm,
+        other => other,
     }
-    out
-}
-
-fn read_usage_overrides(root: &TagStruct<'_>) -> Vec<BitmapUsageOverride> {
-    let Some(block) = root.field("usage override").and_then(|f| f.as_block()) else { return Vec::new() };
-    let mut out = Vec::with_capacity(block.len());
-    for i in 0..block.len() {
-        let Some(e) = block.element(i) else { continue };
-        out.push(BitmapUsageOverride {
-            source_gamma: e.read_real("source gamma").unwrap_or(0.0),
-            bitmap_curve: e.enum_or_default("bitmap curve"),
-            flags: e.flags_named("flags").unwrap_or_default(),
-            slicer: e.enum_or_default("slicer"),
-            dicer_flags: e.flags_named("dicer flags").unwrap_or_default(),
-            packer: e.enum_or_default("packer"),
-            bitmap_type: e.enum_or_default("type"),
-            mipmap_limit: e.read_int_any("mipmap limit").unwrap_or(0) as i16,
-            downsample_filter: e.enum_or_default("downsample filter"),
-            downsample_flags: e.flags_named("downsample flags").unwrap_or_default(),
-            sprite_background_color: e.read_rgb("sprite background color"),
-            swizzle_red: e.enum_or_default("swizzle red"),
-            swizzle_green: e.enum_or_default("swizzle green"),
-            swizzle_blue: e.enum_or_default("swizzle blue"),
-            swizzle_alpha: e.enum_or_default("swizzle alpha"),
-            bitmap_format: e.enum_or_default("bitmap format"),
-        });
-    }
-    out
 }
 
 /// Where [`Bitmap::new`] reads image pixels from, as chosen by which
@@ -694,33 +527,88 @@ fn read_usage_overrides(root: &TagStruct<'_>) -> Vec<BitmapUsageOverride> {
 enum PixelSource<'a, 'b> {
     /// PC/MCC: the shared `processed pixel data` blob.
     Pc(&'a [u8]),
-    /// Xbox 360: each image's `hardware textures[i]` resource, or for an
-    /// interleaved image `interleaved hardware textures[interleaved interop]`.
-    /// The `xenon processed pixel data` blob is never read: the game has no
-    /// path from an image to it.
-    Xenon { hardware_textures: Option<&'b TagBlock<'a>>, interleaved_textures: Option<&'b TagBlock<'a>> },
+    /// Xbox 360: each image's own texture resource.
+    Xenon(&'b X360Textures<'a>),
+}
+
+/// The two blocks of an Xbox 360 bitmap whose elements hold texture resources.
+/// The `xenon processed pixel data` blob is not one of them: the game has no
+/// path from an image to it.
+struct X360Textures<'a> {
+    /// `hardware textures[i]` belongs to image `i`.
+    hardware: Option<TagBlock<'a>>,
+    /// Pairs of images in one buffer, by the images' `interleaved interop`.
+    interleaved: Option<TagBlock<'a>>,
+}
+
+/// One image's Xbox 360 texture.
+struct X360Texture<'a> {
+    /// The field that `resource` was read from.
+    field: TagField<'a>,
+    resource: TagResource<'a>,
+    /// For one half of an interleaved pair: the other image, and which half
+    /// this one is (its `interleaved texture index`, 0 or 1).
+    pair: Option<(TagStruct<'a>, usize)>,
+}
+
+impl<'a> X360Textures<'a> {
+    fn of(root: &TagStruct<'a>) -> Self {
+        let block = |name: &str| root.field_path(name).and_then(|f| f.as_block());
+        Self { hardware: block("hardware textures"), interleaved: block("interleaved hardware textures") }
+    }
+
+    /// The texture of image `index` of `images`, whose element is `elem`.
+    ///
+    /// On Xbox 360 the resource is the only source, as in the game's
+    /// `bitmap_group_get_xenon_hardware_format` (`halo3_cache_debug.xex`
+    /// 0x82C9A9B8; Ares bitmap_xenon_access_inlines.inl:59-71): an interleaved
+    /// image (`more flags` "xbox360 use interleaved textures") reads
+    /// `interleaved hardware textures[interleaved interop]`, sub-image
+    /// `interleaved texture index`, and never `hardware textures[i]`; any other
+    /// image reads `hardware textures[i]`. A missing resource is
+    /// [`BitmapError::X360ResourceMissing`]; nothing falls back to slicing
+    /// `xenon processed pixel data`, which the game never reads. An interleaved
+    /// image is read through its pair's layout
+    /// ([`xbox360::interleaved_level_offset`]); its partner is the other image
+    /// of `images` with the same `interleaved interop`.
+    fn texture(&self, index: usize, elem: &TagStruct<'a>, images: &TagBlock<'a>) -> Result<X360Texture<'a>, BitmapError> {
+        let resource_in = |block: Option<&TagBlock<'a>>, element: usize, name: &str| {
+            let field = block?.element(element)?.field(name)?;
+            let resource = field.as_resource().filter(|resource| resource.exploded_payload().is_some())?;
+            Some((field, resource))
+        };
+        let more_flags: Flags<BitmapMoreFlags, u8> = elem.flags_named("more flags").unwrap_or_default();
+        if !more_flags.contains(BitmapMoreFlags::X360Interleaved) {
+            let (field, resource) = resource_in(self.hardware.as_ref(), index, "texture resource")
+                .ok_or(BitmapError::X360ResourceMissing { image: index, block: "hardware textures" })?;
+            return Ok(X360Texture { field, resource, pair: None });
+        }
+        let interop = elem.read_int_any("interleaved interop").unwrap_or(-1);
+        let (field, resource) = usize::try_from(interop)
+            .ok()
+            .and_then(|interop| resource_in(self.interleaved.as_ref(), interop, "interleaved texture resource"))
+            .ok_or(BitmapError::X360ResourceMissing { image: index, block: "interleaved hardware textures" })?;
+        let current = elem.read_int_any("interleaved texture index").unwrap_or(0);
+        let partner = images
+            .iter()
+            .enumerate()
+            .find(|(i, other)| {
+                *i != index
+                    && other.read_int_any("interleaved interop") == Some(interop)
+                    && other.read_int_any("interleaved texture index").unwrap_or(0) != current
+            })
+            .map(|(_, other)| other)
+            .ok_or(BitmapError::X360Unsupported("interleaved textures without a partner image"))?;
+        Ok(X360Texture { field, resource, pair: Some((partner, usize::from(current != 0))) })
+    }
 }
 
 /// Resolve image `index`'s pixel byte slice plus an optional mip-count
-/// override. On X360 builds the bytes come from
-/// `hardware textures[i]/texture resource`, get detiled +
-/// byte-swapped, and the returned override is the level count of the
-/// whole chain converted. On PC/MCC they're sliced from the shared
-/// `processed pixel data` blob at this image's `pixels offset` and
-/// no override is set.
-///
-/// On Xbox 360 the resource is the only source, as in the game's
-/// `bitmap_group_get_xenon_hardware_format` (`halo3_cache_debug.xex`
-/// 0x82C9A9B8; Ares bitmap_xenon_access_inlines.inl:59-71): an interleaved
-/// image (`more flags` "xbox360 use interleaved textures") reads
-/// `interleaved hardware textures[interleaved interop]`, sub-image
-/// `interleaved texture index`, and never `hardware textures[i]`; any other
-/// image reads `hardware textures[i]`. A missing resource is
-/// [`BitmapError::X360ResourceMissing`]; nothing falls back to slicing
-/// `xenon processed pixel data`, which the game never reads. An interleaved
-/// image is read through its pair's layout ([`xbox360::interleaved_level_offset`]);
-/// its partner is the other image of `images` with the same `interleaved
-/// interop`.
+/// override. On X360 builds the bytes come from the image's texture resource
+/// ([`X360Textures::texture`]), get detiled + byte-swapped, and the returned
+/// override is the level count of the whole chain converted. On PC/MCC they're
+/// sliced from the shared `processed pixel data` blob at this image's `pixels
+/// offset` and no override is set.
 fn resolve_image_pixels<'a>(
     index: usize,
     elem: TagStruct<'a>,
@@ -729,38 +617,14 @@ fn resolve_image_pixels<'a>(
 ) -> Result<(std::borrow::Cow<'a, [u8]>, Option<u32>), BitmapError> {
     use std::borrow::Cow;
     match *source {
-        PixelSource::Xenon { hardware_textures, interleaved_textures } => {
-            let more_flags: Flags<BitmapMoreFlags, u8> = elem.flags_named("more flags").unwrap_or_default();
-            if more_flags.contains(BitmapMoreFlags::X360Interleaved) {
-                let interop = elem.read_int_any("interleaved interop").unwrap_or(-1);
-                let resource = usize::try_from(interop)
-                    .ok()
-                    .and_then(|interop| interleaved_textures.and_then(|block| block.element(interop)))
-                    .and_then(|pair| pair.field("interleaved texture resource").and_then(|f| f.as_resource()))
-                    .filter(|resource| resource.exploded_payload().is_some())
-                    .ok_or(BitmapError::X360ResourceMissing { image: index, block: "interleaved hardware textures" })?;
-                let current = elem.read_int_any("interleaved texture index").unwrap_or(0);
-                let partner = images
-                    .iter()
-                    .enumerate()
-                    .find(|(i, other)| {
-                        *i != index
-                            && other.read_int_any("interleaved interop") == Some(interop)
-                            && other.read_int_any("interleaved texture index").unwrap_or(0) != current
-                    })
-                    .map(|(_, other)| other)
-                    .ok_or(BitmapError::X360Unsupported("interleaved textures without a partner image"))?;
-                let (primary, secondary) = x360_buffers(&resource);
-                return convert_x360_interleaved_image(elem, partner, usize::from(current != 0), primary, secondary)
-                    .map(|(pixels, mips)| (Cow::Owned(pixels), mips));
+        PixelSource::Xenon(textures) => {
+            let texture = textures.texture(index, &elem, images)?;
+            let (primary, secondary) = x360_buffers(&texture.resource);
+            match texture.pair {
+                Some((partner, current)) => convert_x360_interleaved_image(elem, partner, current, primary, secondary),
+                None => convert_x360_image_full(elem, primary, secondary),
             }
-            let resource = hardware_textures
-                .and_then(|block| block.element(index))
-                .and_then(|hw| hw.field("texture resource").and_then(|f| f.as_resource()))
-                .filter(|resource| resource.exploded_payload().is_some())
-                .ok_or(BitmapError::X360ResourceMissing { image: index, block: "hardware textures" })?;
-            let (primary, secondary) = x360_buffers(&resource);
-            convert_x360_image_full(elem, primary, secondary).map(|(pixels, mips)| (Cow::Owned(pixels), mips))
+            .map(|(pixels, mips)| (Cow::Owned(pixels), mips))
         }
         PixelSource::Pc(shared_pixels) => {
             if shared_pixels.is_empty() {
@@ -781,7 +645,6 @@ fn resolve_image_pixels<'a>(
         }
     }
 }
-
 
 /// How the GPU swapped this format's bytes.
 ///
@@ -882,7 +745,7 @@ fn convert_x360_image_full(
     primary: &[u8],
     secondary: &[u8],
 ) -> Result<(Vec<u8>, Option<u32>), BitmapError> {
-    let def = x360_surface(elem, secondary)?;
+    let def = x360_surface(elem, !secondary.is_empty())?;
     convert_x360_levels(&def, |level, layer| level_data(&def, primary, secondary, level, layer))
 }
 
@@ -896,8 +759,8 @@ fn convert_x360_interleaved_image(
     primary: &[u8],
     secondary: &[u8],
 ) -> Result<(Vec<u8>, Option<u32>), BitmapError> {
-    let def = x360_surface(elem, secondary)?;
-    let other = x360_surface(partner, secondary)?;
+    let def = x360_surface(elem, !secondary.is_empty())?;
+    let other = x360_surface(partner, !secondary.is_empty())?;
     let pair = if current == 0 { [&def, &other] } else { [&other, &def] };
     convert_x360_levels(&def, |level, layer| {
         xbox360::interleaved_level_data(pair, current, primary, secondary, level, layer)
@@ -906,7 +769,7 @@ fn convert_x360_interleaved_image(
 
 /// An image's [`SurfaceDef`], refusing an empty one, with the base level in
 /// the secondary buffer when the resource has one.
-fn x360_surface(elem: TagStruct<'_>, secondary: &[u8]) -> Result<SurfaceDef, BitmapError> {
+fn x360_surface(elem: TagStruct<'_>, has_secondary: bool) -> Result<SurfaceDef, BitmapError> {
     let mut def = surface_def(elem)?;
     if def.width == 0 || def.height == 0 {
         return Err(BitmapError::EmptySurface { width: def.width, height: def.height });
@@ -918,7 +781,7 @@ fn x360_surface(elem: TagStruct<'_>, secondary: &[u8]) -> Result<SurfaceDef, Bit
     // `xbox360 high resolution offset is valid` bit does not track this - it is
     // set on images with no secondary buffer at all, and trusting it reads the
     // mip chain as though it were the base.
-    def.high_res_in_secondary = !secondary.is_empty();
+    def.high_res_in_secondary = has_secondary;
     Ok(def)
 }
 
@@ -935,26 +798,13 @@ fn convert_x360_levels(
     };
     let mut out = Vec::new();
     for (layer, level) in order.walk(def.layer_count(), def.level_count()) {
-        let layer = swap_xenos_cube_faces(def.texture_type, layer);
-        let data = level_data(level, layer)?;
+        let data = level_data(level, xbox360::resource_layer(def.texture_type, layer))?;
         out.extend_from_slice(&data);
     }
     if out.is_empty() {
         return Err(BitmapError::EmptySurface { width: def.width, height: def.height });
     }
     Ok((out, Some(def.level_count())))
-}
-
-/// Map a D3D cube face index to the one the Xenos resource stores it at.
-///
-/// Only the second and third are exchanged; the rest sit where they are, and a
-/// non-cube surface is untouched.
-fn swap_xenos_cube_faces(texture_type: TextureType, layer: u32) -> u32 {
-    match (texture_type, layer) {
-        (TextureType::CubeMap, 1) => 2,
-        (TextureType::CubeMap, 2) => 1,
-        _ => layer,
-    }
 }
 
 /// Split a hydrated resource's payload back into its primary and secondary
@@ -964,14 +814,17 @@ fn swap_xenos_cube_faces(texture_type: TextureType, layer: u32) -> u32 {
 /// mip 0 first sees the high-resolution buffer; the layout rules need them
 /// apart, and the xsync header says where the seam is. A resource that was
 /// already exploded on disk has no seam and is all primary.
-fn x360_buffers<'a>(resource: &crate::tag_files::tag_groups::TagResource<'a>) -> (&'a [u8], &'a [u8]) {
+fn x360_buffers<'a>(resource: &TagResource<'a>) -> (&'a [u8], &'a [u8]) {
     let payload = resource.exploded_payload().unwrap_or(&[]);
-    let Some(state) = resource.xsync_state() else {
-        return (payload, &[]);
-    };
-    let secondary_len = (state.header.optional_location_size as usize).min(payload.len());
-    let (secondary, primary) = payload.split_at(secondary_len);
+    let (secondary, primary) = payload.split_at(x360_secondary_len(resource).min(payload.len()));
     (primary, secondary)
+}
+
+/// How many bytes at the head of a hydrated resource's payload are its
+/// secondary buffer, as [`x360_buffers`] splits it. May say more than the
+/// payload holds.
+fn x360_secondary_len(resource: &TagResource<'_>) -> usize {
+    resource.xsync_state().map_or(0, |state| state.header.optional_location_size as usize)
 }
 
 /// A bitmap tag's **color plate** — the artist's original source sheet
@@ -1034,6 +887,12 @@ pub fn color_plate(tag: &TagFile) -> Result<Option<ColorPlate>, BitmapError> {
         return Ok(None);
     }
 
+    let rgba = color_plate_rgba(blob, width, height)?;
+    Ok(Some(ColorPlate { width, height, rgba }))
+}
+
+/// The straight RGBA8 of a compressed color plate of `width × height`.
+fn color_plate_rgba(blob: &[u8], width: u32, height: u32) -> Result<Vec<u8>, BitmapError> {
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
@@ -1045,7 +904,7 @@ pub fn color_plate(tag: &TagFile) -> Result<Option<ColorPlate>, BitmapError> {
     for px in rgba.as_chunks_mut::<4>().0.iter_mut() {
         px.swap(0, 2);
     }
-    Ok(Some(ColorPlate { width, height, rgba }))
+    Ok(rgba)
 }
 
 /// Inflate a color plate blob, `[big-endian u32 uncompressed size][zlib
@@ -1211,10 +1070,7 @@ impl<'a> BitmapImage<'a> {
         let name = self.format_name().ok_or(BitmapError::NotABitmapTag)?;
         let format = BitmapFormat::from_schema_name(&name)
             .ok_or(BitmapError::FormatNotSupported(name))?;
-        Ok(match format {
-            BitmapFormat::Dxn if !self.x360 => BitmapFormat::DxnSnorm,
-            other => other,
-        })
+        Ok(sampled_format(format, self.x360))
     }
 
     /// The schema's per-image type name (e.g. `"2D texture"`, `"cube map"`).
@@ -1561,21 +1417,22 @@ mod tests {
         assert!(inflate_color_plate(&[0, 0], 8).is_err());
     }
 
-    /// A Halo 3 bitmap tag holding `blob` as its pixel data and one `a8`
-    /// image per `(type option, width, height, depth, mipmap count, pixels
-    /// offset)`. Type option 0 is `2D texture`, 1 `3D texture`.
     /// A usage the tag names reads as that usage; a value past the option
     /// list reads as `None`, not as the default usage.
     #[test]
     fn an_unknown_usage_reads_as_none_not_the_default() {
         use crate::tag_files::tag_fields::TagFieldData;
         let mut tag = h3_bitmap(&[], &[]);
-        assert!(BitmapDefinition::from_tag(&tag).usage.is_some());
-        assert!(BitmapDefinition::from_tag(&tag).force_format.is_some());
+        let header = BitmapHeader::read(&tag.root(), PixelId(0)).unwrap();
+        assert!(header.usage.is_some());
+        assert!(header.force_format.is_some());
         tag.root_mut().field_mut("Usage").unwrap().set(TagFieldData::LongEnum { value: 999, name: None }).unwrap();
-        assert_eq!(BitmapDefinition::from_tag(&tag).usage, None);
+        assert_eq!(BitmapHeader::read(&tag.root(), PixelId(0)).unwrap().usage, None);
     }
 
+    /// A Halo 3 bitmap tag holding `blob` as its pixel data and one `a8`
+    /// image per `(type option, width, height, depth, mipmap count, pixels
+    /// offset)`. Type option 0 is `2D texture`, 1 `3D texture`.
     fn h3_bitmap(blob: &[u8], images: &[(i16, i16, i16, i8, i8, i32)]) -> TagFile {
         use crate::tag_files::tag_fields::TagFieldData;
         let mut tag = TagFile::new(crate::test_kits::definition("halo3_mcc/bitmap.json")).unwrap();
@@ -1692,6 +1549,30 @@ mod tests {
         );
         assert!(bitmap.image(2).unwrap().is_cube() && !bitmap.image(2).unwrap().is_array());
         assert!(bitmap.image(3).unwrap().is_array() && bitmap.image(1).unwrap().is_volume());
+    }
+
+    /// The header names each image's own bytes, cut to a level or to its first
+    /// face, layer or slice, and an image that reaches past the blob fails
+    /// alone.
+    #[test]
+    fn a_header_names_the_bytes_of_each_images_levels() {
+        // a8 images of 4x4 with one mip: flat 20 bytes, volume of two slices
+        // 32 + 4, cube 96 + 24, array of three 60.
+        let images = [(0, 4, 4, 1, 1, 0), (1, 4, 4, 2, 1, 20), (2, 4, 4, 1, 1, 56), (3, 4, 4, 3, 1, 176), (0, 4, 4, 1, 1, 220)];
+        let tag = h3_bitmap(&[0; 236], &images);
+        let header = BitmapHeader::read(&tag.root(), PixelId(0)).unwrap();
+        let sizes = |image| header.levels(image).iter().map(|level| (level.at.len(), level.layers, level.depth)).collect::<Vec<_>>();
+        assert_eq!(sizes(0), [(16, 1, 1), (4, 1, 1)]);
+        assert_eq!(sizes(1), [(32, 1, 2), (4, 1, 1)]);
+        assert_eq!(sizes(2), [(96, 6, 1), (24, 6, 1)]);
+        // The layers lie 20 bytes apart: two whole chains and the last level.
+        assert_eq!(sizes(3), [(56, 3, 1), (44, 3, 1)]);
+        assert!(matches!(header.images[4].pixels, Err(BitmapFault::TooShort)));
+        for image in 0..4 {
+            let level = header.level_covering(image, 2).unwrap();
+            assert_eq!((level.level, level.width, level.at.len(), level.layers, level.depth), (1, 2, 4, 1, 1));
+            assert_eq!(header.level_covering(image, 3).unwrap().at.len(), 16);
+        }
     }
 
     /// A tag whose `bitmaps[]` block is empty is an empty bitmap, so callers

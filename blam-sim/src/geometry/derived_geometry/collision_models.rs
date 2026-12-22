@@ -1,29 +1,23 @@
-//! Collision models as preview geometry: the JMS scene, posed by the bind pose, and its error points.
+//! Collision models as display geometry: the JMS scene, posed by the bind pose, and its error points.
 
-use crate::models::render_models::SKINNING_NODE_LIMIT;
-use crate::models::models::LoadedRenderModel;
-use blam_tags::jms::collision_jms_for_game;
-use crate::models::models::{ModelErrorPoint, ModelErrorPrimitive, ModelErrorShape, RenderModelLayer, RenderModelBatch, RenderModelMaterial, RenderModelVertex};
-use blam_tags::TagFile;
-use crate::render::render_error_report::append_model_errors;
-use super::{
-    COLLISION_COLOR, Overflow, VertexBase, empty_preview, ensure_region_permutation,
-    face_normal, finish_geometry, place, point, rotate, to_world,
-};
-use crate::models::render_models::expand_preview_bounds_local;
-use blam_tags::JmsFile;
-use blam_tags::jms_split::MaterialLabel;
 use std::collections::HashMap;
+
+use blam_tags::jms::collision_jms_for_game;
+use blam_tags::jms_split::MaterialLabel;
+use blam_tags::{JmsFile, JmsNode, TagFile};
+
+use super::{COLLISION_COLOR, DEFAULT_PERMUTATION, MeshBuilder, SKINNING_NODE_LIMIT, face_normal, place, point, rotate, to_world};
+use crate::models::models::{
+    LoadedRenderModel, ModelErrorPoint, ModelErrorPrimitive, ModelErrorShape, RenderModelBatch, RenderModelLayer, RenderModelMaterial,
+    RenderModelVertex,
+};
+use crate::render::render_error_report::append_model_errors;
 
 /// Preserve a collision JMS's actual region/permutation cells and bone
 /// influences. The generic derived-mesh path intentionally flattens both,
-/// which is right for BSP helper layers but made model collision static and
-/// immune to the variant controls.
-pub fn append_collision_jms(
-    preview: &mut LoadedRenderModel,
-    jms: &JmsFile,
-    skeleton: Option<&[blam_tags::JmsNode]>,
-) {
+/// which is right for BSP helper layers but would make model collision static
+/// and immune to the variant controls.
+fn append_collision_jms(mesh: &mut MeshBuilder, jms: &JmsFile, skeleton: Option<&[JmsNode]>) {
     let node_map = skeleton.map(|target| {
         jms.nodes
             .iter()
@@ -31,7 +25,7 @@ pub fn append_collision_jms(
             .collect::<Vec<_>>()
     });
     // Each region and permutation's faces, by collision material: a batch
-    // each, so every material takes its own colour and Inspect names it.
+    // each, so every material takes its own color and Inspect names it.
     let mut cells: Vec<(String, String, String, Vec<RenderModelVertex>)> = Vec::new();
     // Each (material, region) pair's cell, found once: the names below are
     // parsed and compared only the first time a pair turns up.
@@ -46,7 +40,7 @@ pub fn append_collision_jms(
         let positions = source_vertices.map(|vertex| to_world(point(&vertex.position)));
         let normal = face_normal(positions[0], positions[1], positions[2]);
         // A negative material is a face with none: it keeps the plain
-        // collision colour rather than taking material 0's name and colour.
+        // collision color rather than taking material 0's name and color.
         let material_index = usize::try_from(triangle.material)
             .ok()
             .filter(|&index| index < jms.materials.len());
@@ -77,8 +71,8 @@ pub fn append_collision_jms(
                     jms.regions
                         .get(triangle.region.max(0) as usize)
                         .cloned()
-                        .unwrap_or_else(|| "default".to_owned()),
-                    "default".to_owned(),
+                        .unwrap_or_else(|| DEFAULT_PERMUTATION.to_owned()),
+                    DEFAULT_PERMUTATION.to_owned(),
                 )
             } else {
                 let label = label.unwrap_or_else(|| MaterialLabel::parse("default default"));
@@ -127,7 +121,6 @@ pub fn append_collision_jms(
                     *weight /= weight_sum;
                 }
             }
-            expand_preview_bounds_local(&mut preview.bounds_min, &mut preview.bounds_max, position);
             cell.push(RenderModelVertex {
                 position,
                 normal,
@@ -139,47 +132,23 @@ pub fn append_collision_jms(
     }
 
     for (region_name, permutation_name, surface, vertices) in cells {
-        if vertices.is_empty() {
-            continue;
-        }
-        let Some(vertex_base) = VertexBase::of(
-            preview.vertices.len(),
-            vertices.len(),
-            Overflow::RefusesAppend,
-        ) else {
-            continue;
-        };
-        let index_start = preview.indices.len() as u32;
-        preview
-            .indices
-            .extend((0..vertices.len() as u32).map(|offset| vertex_base.offset(offset)));
-        preview.vertices.extend(vertices);
-        let material_index = preview.materials.len().min(u16::MAX as usize) as u16;
-        let color = collision_material_color(&surface);
-        preview.materials.push(RenderModelMaterial {
-            surface,
-            ..Default::default()
-        });
-        let index_count = preview.indices.len() as u32 - index_start;
-        preview.batches.push(RenderModelBatch {
-            region_name: region_name.clone(),
-            permutation_name: permutation_name.clone(),
-            material_index,
-            index_start,
-            index_count,
-            flat_color: Some(color),
-            layer: RenderModelLayer::Collision,
-            outline: Default::default(),
-            sort_position: None,
-        });
-        ensure_region_permutation(preview, &region_name, &permutation_name);
+        let count = vertices.len() as u32;
+        let Some(first) = mesh.append(vertices.into_iter()) else { continue };
+        let start = mesh.indices.len();
+        mesh.indices.extend(first..first + count);
+        let flat_color = Some(collision_material_color(&surface));
+        let material_index = mesh.material(RenderModelMaterial { surface, ..Default::default() });
+        mesh.batch(
+            start,
+            RenderModelBatch { region_name, permutation_name, material_index, flat_color, layer: RenderModelLayer::Collision, ..Default::default() },
+        );
     }
 }
 
-/// The colour a collision material's faces draw in: the same for a name
+/// The color a collision material's faces draw in: the same for a name
 /// wherever it is, its hue picked from the name, steering clear of the
 /// pinks Inspect outlines collision in. Unnamed faces keep collision's pink.
-pub fn collision_material_color(name: &str) -> [u8; 3] {
+pub(super) fn collision_material_color(name: &str) -> [u8; 3] {
     if name.is_empty() {
         return COLLISION_COLOR;
     }
@@ -193,7 +162,7 @@ pub fn collision_material_color(name: &str) -> [u8; 3] {
     if hue >= 290.0 {
         hue += 60.0;
     }
-    // A second hash byte varies the shade, so neighbouring hues still part.
+    // A second hash byte varies the shade, so neighboring hues still part.
     let value = if (hash >> 16) & 1 == 0 { 0.92 } else { 0.72 };
     blam_tags::math::color_math::hsv_to_rgb_halo2([hue / 360.0, 0.6, value])
         .map(|channel| (channel * 255.0).round() as u8)
@@ -201,30 +170,23 @@ pub fn collision_material_color(name: &str) -> [u8; 3] {
 
 /// A collision tag (`coll`, or H1 `model_collision_geometry`) as solid flat
 /// geometry, posed by `skeleton` when the owning model supplies one.
-pub fn collision_model_geometry(
-    tag: &TagFile,
-    skeleton: Option<&[blam_tags::JmsNode]>,
-) -> Result<LoadedRenderModel, String> {
+pub fn collision_model_geometry(tag: &TagFile, skeleton: Option<&[JmsNode]>) -> Result<LoadedRenderModel, String> {
     let jms = collision_jms_for_game(tag, skeleton).map_err(|error| error.to_string())?;
-    let mut preview = empty_preview();
-    append_collision_jms(&mut preview, &jms, skeleton);
-    let error_start = preview.errors.len();
-    append_model_errors(tag, &mut preview, RenderModelLayer::Collision);
+    let mut mesh = MeshBuilder::new();
+    append_collision_jms(&mut mesh, &jms, skeleton);
+    let mut model = mesh.finish("collision model")?;
+    append_model_errors(tag, &mut model, RenderModelLayer::Collision);
     if let Some(skeleton) = skeleton {
-        pose_collision_errors(&mut preview.errors[error_start..], &jms, skeleton);
+        pose_collision_errors(&mut model.errors, &jms, skeleton);
     }
-    finish_geometry(preview, "collision model")
+    Ok(model)
 }
 
 /// Collision BSP vertices are converted from bone-local coordinates into the
-/// render skeleton's bind pose by `JmsFile::from_collision_model_with_skeleton`.
+/// render skeleton's bind pose by [`collision_jms_for_game`].
 /// Tool-report points use the same local coordinates and influences, so apply
-/// the identical bind transform before they share the preview with that mesh.
-pub fn pose_collision_errors(
-    errors: &mut [ModelErrorPrimitive],
-    collision: &JmsFile,
-    skeleton: &[blam_tags::JmsNode],
-) {
+/// the identical bind transform before they are drawn with that mesh.
+fn pose_collision_errors(errors: &mut [ModelErrorPrimitive], collision: &JmsFile, skeleton: &[JmsNode]) {
     let node_map = collision
         .nodes
         .iter()
@@ -279,7 +241,7 @@ fn pose_collision_value(
     value: [f32; 3],
     influences: &ModelErrorPoint,
     node_map: &[Option<usize>],
-    skeleton: &[blam_tags::JmsNode],
+    skeleton: &[JmsNode],
     include_translation: bool,
 ) -> PosedCollisionValue {
     let mut posed = PosedCollisionValue {
@@ -313,4 +275,113 @@ fn pose_collision_value(
         posed.total_weight += weight;
     }
     posed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::jms_triangle_vertices;
+    use super::*;
+    use crate::models::models::MODEL_ERROR_FALLBACK_COLOR;
+    use blam_tags::math::{RealPoint3d, RealQuaternion};
+    use blam_tags::{JmsMaterial, JmsTriangle};
+
+    fn node(name: &str, translation: RealPoint3d, rotation: RealQuaternion) -> JmsNode {
+        JmsNode { name: name.to_owned(), parent: -1, rotation, translation }
+    }
+
+    fn rest(name: &str) -> JmsNode {
+        node(name, RealPoint3d::ZERO, RealQuaternion::IDENTITY)
+    }
+
+    fn built(jms: &JmsFile, skeleton: Option<&[JmsNode]>) -> LoadedRenderModel {
+        let mut mesh = MeshBuilder::new();
+        append_collision_jms(&mut mesh, jms, skeleton);
+        mesh.build()
+    }
+
+    /// The cell a Halo CE material label names wins over the JMS's region
+    /// table, or every triangle would be the first region's `default`.
+    #[test]
+    fn cells_keep_variant_names_and_remap_bones_by_name() {
+        let mut vertices = jms_triangle_vertices();
+        for vertex in &mut vertices {
+            vertex.node_sets = vec![(0, 1.0)];
+        }
+        let jms = JmsFile {
+            nodes: vec![rest("spine")],
+            regions: vec!["wrong fallback".to_owned()],
+            materials: vec![JmsMaterial { name: "metal".to_owned(), material_name: "(1) major armor".to_owned() }],
+            vertices,
+            triangles: vec![JmsTriangle { material: 0, v: [0, 1, 2], region: 0 }],
+            ..Default::default()
+        };
+        let model = built(&jms, Some(&[rest("pelvis"), rest("spine")]));
+        assert_eq!(model.batches[0].region_name, "armor");
+        assert_eq!(model.batches[0].permutation_name, "major");
+        assert_eq!(model.batches[0].layer, RenderModelLayer::Collision);
+        assert_eq!(model.vertices[0].node_indices[0], 1.0);
+        assert_eq!(model.vertices[0].node_weights[0], 1.0);
+        assert_eq!(model.regions[0].permutations, ["major"]);
+    }
+
+    /// A face of no material (a negative index) does not take material 0's
+    /// name and color.
+    #[test]
+    fn a_face_with_no_material_takes_no_surface() {
+        let jms = JmsFile {
+            materials: vec![JmsMaterial { name: "metal".to_owned(), material_name: "default default".to_owned() }],
+            vertices: jms_triangle_vertices(),
+            triangles: vec![JmsTriangle { material: -1, v: [0, 1, 2], region: 0 }],
+            ..Default::default()
+        };
+        let model = built(&jms, None);
+        assert_eq!(model.batches.len(), 1);
+        assert_eq!(model.materials[usize::from(model.batches[0].material_index)].surface, "");
+        assert_eq!(model.batches[0].flat_color, Some(COLLISION_COLOR));
+    }
+
+    #[test]
+    fn error_points_follow_the_same_bind_pose_as_the_mesh() {
+        let half_turn = std::f32::consts::FRAC_1_SQRT_2;
+        let collision = JmsFile { nodes: vec![rest("spine")], ..Default::default() };
+        let quarter_turn = RealQuaternion { i: half_turn, j: 0.0, k: 0.0, w: half_turn };
+        let skeleton = [rest("pelvis"), node("spine", RealPoint3d { x: 100.0, y: 200.0, z: 300.0 }, quarter_turn)];
+        let point = ModelErrorPoint { position: [0.0, 1.0, 0.0], node_indices: [0, -1, -1, -1], node_weights: [1.0, 0.0, 0.0, 0.0] };
+        let mut errors = [ModelErrorPrimitive {
+            label: "open edge".into(),
+            non_critical: false,
+            color: MODEL_ERROR_FALLBACK_COLOR,
+            layer: RenderModelLayer::Collision,
+            shape: ModelErrorShape::Vector { point, normal: [0.0, 1.0, 0.0], length: 1.0 },
+        }];
+        pose_collision_errors(&mut errors, &collision, &skeleton);
+        let ModelErrorShape::Vector { point, normal, .. } = &errors[0].shape else {
+            panic!("expected vector error");
+        };
+        assert_eq!(point.node_indices[0], 1, "bone remapped by name");
+        for (at, expected) in point.position.into_iter().zip([1.0, 2.0, 4.0]) {
+            assert!((at - expected).abs() < 0.001, "{:?}", point.position);
+        }
+        assert!(normal[1].abs() < 0.001 && (normal[2] - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn materials_take_steady_colors_clear_of_pink() {
+        assert_eq!(collision_material_color(""), COLLISION_COLOR);
+        assert_eq!(collision_material_color("cyborg_armor"), collision_material_color("Cyborg_Armor"));
+        assert_ne!(collision_material_color("rock"), collision_material_color("metal"));
+        for name in (0..500).map(|index| format!("material_{index}")) {
+            let [r, g, b] = collision_material_color(&name).map(|channel| f32::from(channel) / 255.0);
+            let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+            // The hue, in degrees: collision's pink is about 320.
+            let hue = if max == r {
+                60.0 * ((g - b) / (max - min)).rem_euclid(6.0)
+            } else if max == g {
+                60.0 * ((b - r) / (max - min) + 2.0)
+            } else {
+                60.0 * ((r - g) / (max - min) + 4.0)
+            };
+            assert!(!(291.0..349.0).contains(&hue), "{name}: hue {hue}");
+        }
+    }
 }

@@ -1,7 +1,9 @@
-//! Compose multi-layer bitmaps (cube maps and 2D arrays) into a
-//! single Tool-importable RGBA8 layout.
+//! How a bitmap's faces, layers, slices and levels lie: where each level of
+//! an image is in its stored bytes ([`StoredShape`]), and the composition of
+//! multi-layer bitmaps (cube maps and 2D arrays) into a single
+//! Tool-importable RGBA8 layout.
 //!
-//! Two layouts, and what happens to the third type:
+//! Two composed layouts, and what happens to the third type:
 //!
 //! - **Cube map** → 4×3 horizontal cross, Bungie color-plate
 //!   convention. Six faces arranged with `+Y` on top, `-Y` on
@@ -30,8 +32,113 @@
 //! format. We commit to the DX cross layout here and verify
 //! re-import against Tool empirically (Phase 5).
 
+use std::ops::Range;
+
 use super::decode::decode_to_rgba8;
-use super::{BitmapError, BitmapImage};
+use super::format::mip_extent;
+use super::level::smallest_mip_covering;
+use super::{BitmapError, BitmapFormat, BitmapImage, BitmapImageDef, BitmapType, SubresourceOrder, subresource_offset};
+
+/// An image's shape as its header gives it: what the places of its levels
+/// follow from.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct StoredShape {
+    kind: BitmapType,
+    width: u32,
+    height: u32,
+    depth: u32,
+    /// Stored levels, the largest included.
+    pub(super) levels: u32,
+}
+
+/// One level of an image in the image's own bytes, which start at the first
+/// byte of its largest level.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LevelPlace {
+    /// From the first byte of the level's first layer to the last byte of its
+    /// last. In a mipped array the smaller levels of the layers between lie in
+    /// there too, because an array stores each layer's whole chain together.
+    pub(super) all: Range<u64>,
+    /// The first face, layer or slice alone.
+    pub(super) first: Range<u64>,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    /// Slices of a volume at this level, else 1.
+    pub(super) depth: u32,
+    /// Faces of a cube, layers of an array, else 1.
+    pub(super) layers: u32,
+}
+
+impl StoredShape {
+    pub(super) fn of(image: &BitmapImageDef) -> Self {
+        Self {
+            kind: image.bitmap_type.get(),
+            width: u32::from(image.width),
+            height: u32::from(image.height),
+            depth: u32::from(image.depth).max(1),
+            levels: u32::from(image.mipmap_count_excluding_highest.max(0).unsigned_abs()) + 1,
+        }
+    }
+
+    /// Bytes of the whole image in `format`: every level of every face, layer
+    /// or slice.
+    pub(super) fn bytes(&self, format: BitmapFormat) -> u64 {
+        self.level(format, self.levels - 1).all.end
+    }
+
+    /// The smallest level whose longer side covers `edge`, else the largest.
+    pub(super) fn covering(&self, edge: u32) -> u32 {
+        smallest_mip_covering(self.width, self.height, self.levels as usize, edge) as u32
+    }
+
+    /// Whether all of the image must be there before any of it is read. A
+    /// chain that is cut short says that the shape is wrong. A cube's and a
+    /// volume's levels lie one behind the other, each whole, so those that are
+    /// there can be read without the rest.
+    pub(super) fn needs_every_level(&self) -> bool {
+        match self.kind {
+            BitmapType::TwoDimensional | BitmapType::Array => true,
+            BitmapType::ThreeDimensional | BitmapType::CubeMap => false,
+        }
+    }
+
+    /// Where level `level` lies in `format`.
+    pub(super) fn level(&self, format: BitmapFormat, level: u32) -> LevelPlace {
+        let (width, height) = (mip_extent(self.width, level), mip_extent(self.height, level));
+        let one = format.level_bytes(width, height);
+        let (order, layers) = match self.kind {
+            BitmapType::ThreeDimensional => return self.volume_level(format, level),
+            BitmapType::CubeMap => (SubresourceOrder::LevelMajor, 6),
+            BitmapType::Array => (SubresourceOrder::ChainMajor, self.depth),
+            BitmapType::TwoDimensional => (SubresourceOrder::ChainMajor, 1),
+        };
+        let start = |layer| subresource_offset(format, self.width, self.height, self.levels, layers, order, layer, level);
+        LevelPlace {
+            all: start(0)..start(layers - 1) + one,
+            first: start(0)..start(0) + one,
+            width,
+            height,
+            depth: 1,
+            layers,
+        }
+    }
+
+    /// [`Self::level`] of a volume: each level holds `max(depth >> level, 1)`
+    /// slices ([`BitmapImage::volume_level_bytes`]).
+    fn volume_level(&self, format: BitmapFormat, level: u32) -> LevelPlace {
+        let one = |at: u32| format.level_bytes(mip_extent(self.width, at), mip_extent(self.height, at));
+        let slices = |at: u32| mip_extent(self.depth, at);
+        let start: u64 = (0..level).map(|at| one(at) * u64::from(slices(at))).sum();
+        LevelPlace {
+            all: start..start + one(level) * u64::from(slices(level)),
+            first: start..start + one(level),
+            width: mip_extent(self.width, level),
+            height: mip_extent(self.height, level),
+            depth: slices(level),
+            layers: 1,
+        }
+    }
+}
 
 /// DX cube cross — `(column, row, storage_face_index)` for each of
 /// the 6 occupied cells. Columns 0..3, rows 0..2. Storage faces
@@ -67,7 +174,7 @@ fn layer_mip0_bytes<'a>(
     let bytes = image.pixel_bytes()?;
 
     let mip0_bytes = format.level_bytes(width, height) as usize;
-    let start = super::subresource_offset(
+    let start = subresource_offset(
         format,
         width,
         height,
@@ -165,3 +272,79 @@ fn blit_rgba(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape(kind: BitmapType, width: u32, height: u32, depth: u32, levels: u32) -> StoredShape {
+        StoredShape { kind, width, height, depth, levels }
+    }
+
+    /// `a8`, one byte a texel, so that every place can be counted by hand.
+    fn place(shape: StoredShape, level: u32) -> LevelPlace {
+        shape.level(BitmapFormat::A8, level)
+    }
+
+    /// Odd sizes halve down and stop at 1, side by side.
+    #[test]
+    fn a_flat_images_levels_follow_each_other() {
+        let flat = shape(BitmapType::TwoDimensional, 5, 3, 1, 3);
+        let expected = LevelPlace { all: 0..15, first: 0..15, width: 5, height: 3, depth: 1, layers: 1 };
+        assert_eq!(place(flat, 0), expected);
+        let expected = LevelPlace { all: 15..17, first: 15..17, width: 2, height: 1, depth: 1, layers: 1 };
+        assert_eq!(place(flat, 1), expected);
+        assert_eq!(flat.bytes(BitmapFormat::A8), 18);
+    }
+
+    /// A cube keeps a level's six faces together.
+    #[test]
+    fn a_cubes_level_is_six_faces_in_one_run() {
+        let cube = shape(BitmapType::CubeMap, 4, 4, 1, 3);
+        let expected = LevelPlace { all: 96..120, first: 96..100, width: 2, height: 2, depth: 1, layers: 6 };
+        assert_eq!(place(cube, 1), expected);
+        assert_eq!(cube.bytes(BitmapFormat::A8), 96 + 24 + 6);
+    }
+
+    /// An array keeps a layer's whole chain together, so a level's layers lie
+    /// a chain apart: 16 + 4 bytes here.
+    #[test]
+    fn an_arrays_level_reaches_over_the_chains_of_its_layers() {
+        let array = shape(BitmapType::Array, 4, 4, 3, 2);
+        let expected = LevelPlace { all: 0..56, first: 0..16, width: 4, height: 4, depth: 1, layers: 3 };
+        assert_eq!(place(array, 0), expected);
+        let expected = LevelPlace { all: 16..60, first: 16..20, width: 2, height: 2, depth: 1, layers: 3 };
+        assert_eq!(place(array, 1), expected);
+        assert_eq!(array.bytes(BitmapFormat::A8), 60);
+    }
+
+    /// The level for an edge is asked of the longer side, and only the first
+    /// face or layer of it is read. A picture smaller than the edge gives its
+    /// largest level.
+    #[test]
+    fn the_level_for_an_edge_is_the_smallest_that_covers_it() {
+        let first = |shape: StoredShape, edge: u32| {
+            let place = place(shape, shape.covering(edge));
+            (place.first, [place.width, place.height])
+        };
+        // 13x7, 6x3, 3x1, 1x1.
+        let odd = shape(BitmapType::TwoDimensional, 13, 7, 1, 4);
+        assert_eq!(first(odd, 6), (91..109, [6, 3]));
+        assert_eq!(first(odd, 7), (0..91, [13, 7]));
+        assert_eq!(first(odd, 99), (0..91, [13, 7]));
+        let cube = shape(BitmapType::CubeMap, 8, 8, 1, 4);
+        assert_eq!(first(cube, 4), (384..400, [4, 4]));
+        let array = shape(BitmapType::Array, 8, 8, 5, 4);
+        assert_eq!(first(array, 4), (64..80, [4, 4]));
+        let single = shape(BitmapType::TwoDimensional, 64, 64, 1, 1);
+        assert_eq!(first(single, 4), (0..4096, [64, 64]));
+    }
+
+    /// A volume loses slices as well: 4, then 2.
+    #[test]
+    fn a_volumes_level_starts_after_every_slice_of_the_level_above() {
+        let volume = shape(BitmapType::ThreeDimensional, 4, 4, 4, 2);
+        let expected = LevelPlace { all: 64..72, first: 64..68, width: 2, height: 2, depth: 2, layers: 1 };
+        assert_eq!(place(volume, 1), expected);
+        assert_eq!(volume.bytes(BitmapFormat::A8), 72);
+    }
+}

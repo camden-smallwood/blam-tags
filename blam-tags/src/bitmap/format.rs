@@ -41,7 +41,7 @@ use blam_tags_definitions::runtime::{TagOptionList, UnmappedOption};
 /// - `SoftwareRgbfp32`, `Depth24`, `Unused*` are schema-reserved
 ///   slots not observed in any corpus; they decode as a stub
 ///   "unsupported".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BitmapFormat {
     // 8-bit single / dual channel uncompressed.
     A8,
@@ -434,9 +434,9 @@ impl BitmapFormat {
         if self.is_compressed() {
             let blocks_w = width.div_ceil(4).max(1);
             let blocks_h = height.div_ceil(4).max(1);
-            blocks_w as u64 * blocks_h as u64 * self.block_bytes() as u64
+            (u64::from(blocks_w) * u64::from(blocks_h)).saturating_mul(self.block_bytes() as u64)
         } else {
-            width as u64 * height as u64 * self.bytes_per_pixel() as u64
+            (u64::from(width) * u64::from(height)).saturating_mul(self.bytes_per_pixel() as u64)
         }
     }
 
@@ -447,7 +447,7 @@ impl BitmapFormat {
     pub fn surface_bytes(self, width: u32, height: u32, mipmap_levels: u32) -> u64 {
         (0..mipmap_levels)
             .map(|i| self.level_bytes(mip_extent(width, i), mip_extent(height, i)))
-            .sum()
+            .fold(0, u64::saturating_add)
     }
 }
 
@@ -458,7 +458,7 @@ impl BitmapFormat {
 /// so each variant names the spellings it answers to.
 /// `bitmap_curve_enum` (char_enum). Resolved by embedded schema name
 /// (drift-immune) via the `SchemaEnum` blanket `from_schema_name`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default,
          num_derive::FromPrimitive, num_derive::ToPrimitive,
          strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
 #[strum(ascii_case_insensitive)]
@@ -525,7 +525,7 @@ pub enum BitmapUsage {
 }
 
 /// Ares `e_bitmap_type` (`bitmap_types.h`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default,
          num_derive::FromPrimitive, num_derive::ToPrimitive,
          strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
 #[strum(ascii_case_insensitive)]
@@ -607,7 +607,7 @@ pub enum BitmapMoreFlags {
 /// `bitmap_usage_format_def` — the "force bitmap format" / usage-override
 /// format override. Reserved/unused/separator slots kept so `FromPrimitive`
 /// is total and by-name decode is exact. `Enum` holds only resolved
-/// variants, so [`super::BitmapDefinition::force_format`] reads an option
+/// variants, so [`super::BitmapHeader::force_format`] reads an option
 /// this does not list as `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default,
          num_derive::FromPrimitive, num_derive::ToPrimitive,
