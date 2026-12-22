@@ -14,10 +14,11 @@
 //! [`InstanceImposters::select`] answers it once a view, together with the
 //! visible set, so a piece and its stand-in go by one fade:
 //!
-//! - The game reaches an imposter only through the instance groups of a visible
-//!   cluster, so the walk's volumes are asked with the same collector as the
-//!   pieces ([`InstanceCollector`]). Without a walk, or without usable group
-//!   data, the clusters of the piece and the view's frustum decide.
+//! - The walk's volumes are asked with the same collector as the pieces
+//!   ([`InstanceCollector`]). Reach can reach a group absent from the cluster
+//!   lists: its optimized MOPP path also visits partial hits as raw group
+//!   indices. Without a walk or usable group data, the cluster lists and the
+//!   view's frustum decide.
 //! - Reach draws a group as its imposters at once when the camera is farther
 //!   away than `maximum imposter distance x s + minimum centrifugal distance`.
 //!   All pieces of the group are then out of the visible set.
@@ -342,7 +343,9 @@ impl InstanceImposters {
         let mut left_out: BTreeMap<String, usize> = BTreeMap::new();
         let mut unreached = 0;
         for (bsp, found) in bsps {
-            let (placeable, missing) = placeable(&found.build, &bsp.structure.instances);
+            let query = group_query(form, bsp, &found.build.groups);
+            let mopp_visibility = matches!(&query, Some(GroupQuery { groups: QueriedGroups::Mopps(_), .. }));
+            let (placeable, missing) = placeable(&found.build, &bsp.structure.instances, mopp_visibility);
             unreached += missing;
             let mut placed = Vec::with_capacity(placeable.len());
             for imposter in placeable {
@@ -351,7 +354,7 @@ impl InstanceImposters {
                     Err(why) => *left_out.entry(why).or_default() += 1,
                 }
             }
-            layer.place(sink, bsp.index, &placed, &places, &found.build.groups, group_query(form, bsp, &found.build.groups));
+            layer.place(sink, bsp.index, &placed, &places, &found.build.groups, query);
         }
         for (why, count) in left_out {
             cx.note(format!("{count} imposters left out: {why}"));
@@ -521,9 +524,12 @@ impl InstanceImposters {
     /// without a walk (`region` is `None`: every cluster counts as seen).
     fn by_cluster(&self, bsp: &BspImposters, region: Option<&VisibilityRegion>, frustum: &[Plane], view: &View, scale: f32) -> Reach {
         let seen = |entry: &Entry| {
+            if !listed_in_clusters(&bsp.groups, entry.imposter.group) {
+                return false;
+            }
             region.is_none_or(|region| match entry.clusters.as_slice() {
-                // In no cluster's list: seen with whatever the walk reached. A
-                // camera that reached nothing draws no imposter.
+                // The piece has no individual cluster assignment. A camera
+                // that reached nothing still draws no imposter.
                 [] => !region.clusters.is_empty(),
                 clusters => clusters.iter().any(|cluster| region.contains(*cluster)),
             })
@@ -777,15 +783,19 @@ fn mark_groups(entries: &[Entry], groups: &[u16], reached: &mut [Reached]) {
     }
 }
 
+/// A group past the list has nothing known against it.
+fn listed_in_clusters(groups: &[InstanceGroup], group: u16) -> bool {
+    groups.get(usize::from(group)).is_none_or(|group| group.cluster_count > 0)
+}
+
 /// The imposters of one BSP that a view can show, by instance, and how many
-/// stand in a group that no cluster lists. The game reaches a group only
-/// through a visible cluster's list, so it draws neither such a group nor its
-/// imposters. A piece that is never drawn has no stand-in either.
-fn placeable<'a>(build: &'a ImposterBuild, instances: &[InstanceInfo]) -> (Vec<&'a InstanceImposter>, usize) {
-    // A group past the list has nothing known against it.
-    let listed = |imposter: &InstanceImposter| build.groups.get(usize::from(imposter.group)).is_none_or(|group| group.cluster_count > 0);
+/// were omitted because no cluster lists their group. Reach's MOPP query can
+/// reach unlisted groups through raw partial hits (Sapien `0x140A55DBF`), so
+/// keep them for the collector to decide.
+fn placeable<'a>(build: &'a ImposterBuild, instances: &[InstanceInfo], mopp_visibility: bool) -> (Vec<&'a InstanceImposter>, usize) {
     let hidden = |imposter: &InstanceImposter| instances.get(usize::from(imposter.instance)).is_some_and(|info| CollectorRules::hides(&info.flags));
-    let mut found: Vec<&InstanceImposter> = build.imposters.iter().filter(|imposter| listed(imposter)).collect();
+    let mut found: Vec<&InstanceImposter> =
+        build.imposters.iter().filter(|imposter| mopp_visibility || listed_in_clusters(&build.groups, imposter.group)).collect();
     let unreached = build.imposters.len() - found.len();
     found.retain(|imposter| !hidden(imposter) && !imposter.triangles.is_empty());
     found.sort_by_key(|imposter| imposter.instance);
@@ -966,8 +976,8 @@ mod tests {
         assert_eq!(DrawableTags::NAMED.iter().filter(|named| named.intersects(DrawableTags::IMPOSTER)).count(), 1);
     }
 
-    /// A group that no cluster lists is reached by no view, and a piece that is
-    /// never drawn has no stand-in.
+    /// Cluster lists only exclude groups when no MOPP query can reach them.
+    /// A hidden piece has no stand-in in either case.
     #[test]
     fn what_no_view_can_reach_is_not_placed() {
         let unlisted = InstanceGroup { cluster_count: 0, ..group(&[0], 0.0) };
@@ -979,9 +989,17 @@ mod tests {
         let cinema = InstanceFlagsByName { cinema_only: true, ..InstanceFlagsByName::default() };
         let mut instances = vec![InstanceInfo::default(); 4];
         instances[2].flags = cinema;
-        let (found, unreached) = placeable(&build, &instances);
+        let (found, unreached) = placeable(&build, &instances, false);
         assert_eq!(found.iter().map(|imposter| imposter.instance).collect::<Vec<_>>(), [1, 3], "by instance; a group past the list is not held against it");
         assert_eq!(unreached, 1);
+
+        let (found, unreached) = placeable(&build, &instances, true);
+        assert_eq!(found.iter().map(|imposter| imposter.instance).collect::<Vec<_>>(), [0, 1, 3]);
+        assert_eq!(unreached, 0);
+        let placed: Vec<_> = found.into_iter().map(|imposter| (imposter.clone(), 0)).collect();
+        let layer = layer(GameId::HaloReach, &placed, &build.groups);
+        let fallback = layer.by_cluster(&layer.bsps[0], None, &[], &view_at(200.0), 1.0);
+        assert_eq!(fallback.entries, [Reached::No, Reached::Group, Reached::Piece], "retaining a group for the MOPP does not expose it in the fallback");
     }
 
     /// Past its distance a Reach group gives way at once, whatever the fades of
