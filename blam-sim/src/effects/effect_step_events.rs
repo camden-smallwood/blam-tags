@@ -259,7 +259,7 @@ impl EffectClock {
     /// Returns the run's instance. An effect with no event is over as it is
     /// made and reports nothing.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start(&mut self, owner: SourceOwner, effect: &Arc<EffectDefinition>, times: EffectTimes, at: TickTime, inputs: EffectInputs, step: &Step, out: &mut StepEvents) -> u32 {
+    pub(crate) fn start(&mut self, owner: SourceOwner, effect: &Arc<EffectDefinition>, times: &EffectTimes, at: TickTime, inputs: EffectInputs, step: &Step, out: &mut StepEvents) -> u32 {
         let events = (0..effect.events.len())
             .filter_map(|index| {
                 let begin = f64::from(times.begins_at(index)?);
@@ -652,7 +652,7 @@ mod tests {
         let times = EffectTimes::of(&definition, 17);
         let end = f64::from(times.begins_at(1).expect("the event starts")) + f64::from(times.duration(1).expect("the duration roll"));
         let (mut effects, mut world, mut out) = (EffectClock::default(), WorldClock::new(60.0), StepEvents::default());
-        effects.start(OWNER, &definition, times, TickTime::at(Tick(0)), EffectInputs::default(), &world.advance_ticks(60), &mut out);
+        effects.start(OWNER, &definition, &times, TickTime::at(Tick(0)), EffectInputs::default(), &world.advance_ticks(60), &mut out);
 
         assert!(entered(&out.events, 0).is_empty(), "the skipped event has no onset");
         assert_eq!(entered(&out.events, 1).len(), 1);

@@ -51,7 +51,7 @@ use crate::render::render_objects_static_lighting::ObjectLighter;
 use crate::scenario::level_media::LevelMedia;
 use crate::scenario::level_wind::LevelWind;
 use crate::scenario::par_map::par_map;
-use crate::scenario::scenario::{PlayerStart, ScenarioError, ScenarioModel, ScenarioSky};
+use crate::scenario::scenario::{PlayerStart, ScenarioError, ScenarioModel};
 use crate::scenario::scenario_constants::{BspIndex, BspMask, PlacementSlot};
 use crate::scenario::scenario_layers::ScenarioLayers;
 use crate::scenario::scenario_level_assembly::LevelAssembly;
@@ -59,6 +59,7 @@ use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapValidity, lightmap
 use crate::scenario::scenario_lightmap_reach::UberLightBsps;
 use crate::scenario::scenario_pvs::scenario_zone_set_pvs_repair;
 use crate::scenario::scenario_rules::PlacementBounds;
+use crate::scenario::scenario_sky::ScenarioSky;
 use crate::scenario::scenario_zone_sets::{BspSelection, ZoneSetMode, active_bsps, sapien_initial_selection, scenario_postprocess_zone_sets};
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_instance_groups_halo4::{InstanceGroups, structure_instance_groups_build_halo4};
@@ -409,7 +410,7 @@ impl LoadedLevel {
         if !flocks.is_empty() {
             let creatures: Vec<MadeObject> = flocks
                 .into_iter()
-                .map(|creature| MadeObject { definition: creature.creature, variant: String::new(), transform: creature.transform })
+                .map(|creature| MadeObject { definition: creature.definition, variant: creature.variant, transform: creature.transform })
                 .collect();
             objects.add_made(&creatures, tags);
         }

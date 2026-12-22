@@ -404,6 +404,8 @@ struct SkyLight {
     outdoor: [f32; 3],
 }
 
+type SkyLightSource = ([f32; 3], Option<([f32; 3], f32)>);
+
 impl SkyLight {
     /// Of a `.sky`.
     fn read(sky: &TagReference, tags: &Tags) -> Option<Self> {
@@ -424,7 +426,7 @@ impl SkyLight {
     /// `lights`: the direction of each, then color and power of its
     /// `radiosity`. One without counts for its place alone. Each color is
     /// mixed over those before it by the powers so far.
-    fn of(outdoor: [f32; 3], lights: &[([f32; 3], Option<([f32; 3], f32)>)]) -> Self {
+    fn of(outdoor: [f32; 3], lights: &[SkyLightSource]) -> Self {
         if lights.is_empty() {
             return Self { direction: unit_by_reciprocal([-1.0; 3]), color: None, outdoor };
         }
@@ -819,7 +821,7 @@ impl Halo2ObjectLighter {
         let mut samples = Vec::new();
         if self.available(scene, subject.object) {
             for (row, column) in (0..8u8).flat_map(|row| (0..8u8).map(move |column| (row, column))) {
-                let pitch = f32::from(row) / 7.0 * PI * 0.85 - 1.335_176_9;
+                let pitch = f32::from(row) / 7.0 * PI * 0.85 - 1.335_177;
                 let yaw = f32::from(column) / 8.0 * TAU;
                 if let Found::Light(sample) = self.cast(scene.level, Some(asking), center, scaled(direction_of(yaw, pitch), radius * 4.0)) {
                     samples.push(map_radiosity(&sample.radiosity, self.global.as_deref(), halo2_type_index(ObjectType::Biped), false));

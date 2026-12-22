@@ -27,7 +27,7 @@ use crate::units::vehicle_type_human_jeep::JeepExports;
 #[derive(Debug, Clone)]
 pub enum ObjectFunctions {
     /// Halo CE's: the outputs `A out` to `D out`.
-    Ce(CeObjectFunctions),
+    Ce(Box<CeObjectFunctions>),
     Named(NamedObjectFunctions),
 }
 
@@ -39,7 +39,7 @@ impl ObjectFunctions {
     /// shaders can read what the type exports.
     pub fn read(object: &TagStruct<'_>, model: Option<&TagStruct<'_>>, game: GameId) -> Option<Self> {
         match game {
-            GameId::HaloCe => CeObjectFunctions::read(object).map(Self::Ce),
+            GameId::HaloCe => CeObjectFunctions::read(object).map(|functions| Self::Ce(Box::new(functions))),
             GameId::Halo2
             | GameId::Halo3
             | GameId::Halo3Odst

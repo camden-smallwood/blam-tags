@@ -651,8 +651,10 @@ pub(crate) struct MetObject {
     interior: bool,
 }
 
+type RestGeometryAtHit<'a> = ([f32; 12], &'a [Option<u16>], u128);
+
 impl<'a> LightingScene<'a> {
-    pub(crate) fn rest_geometry_at_hit(&self, met: &MetObject) -> Option<([f32; 12], &'a [Option<u16>], u128)> {
+    pub(crate) fn rest_geometry_at_hit(&self, met: &MetObject) -> Option<RestGeometryAtHit<'a>> {
         let stand = self.stands.get(met.object.at())?;
         let from_world = affine_inverse(&stand.skin_in_world(usize::from(met.node)));
         Some((from_world, stand.permutations, stand.instances))
@@ -1486,7 +1488,7 @@ impl Halo3ObjectLight {
         let away = |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum() };
         let probe: f32 = from.sh.0.iter().zip(&to.sh.0).map(|(a, b)| away(a, b)).sum();
         let lights = away(&from.dominant_intensity, &to.dominant_intensity) + away(&from.dominant_direction, &to.dominant_direction);
-        if probe + lights < 0.05 * to.sh.0.iter().map(|channel| size_of_terms(channel)).sum::<f32>() {
+        if probe + lights < 0.05 * to.sh.0.iter().map(size_of_terms).sum::<f32>() {
             return None;
         }
         let sample = Sh9Light {
@@ -1841,7 +1843,7 @@ mod tests {
         let node = RenderModelPreviewNode { inverse_bind: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, -2.0]], ..Default::default() };
         let rows = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 1.0]];
         let transform = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 10.0, 0.0, 0.0];
-        let stand = Stand { transform, pose: Some(&rows), permutations: &[], dead: false, shown: true };
+        let stand = Stand { transform, velocity: [0.0; 3], pose: Some(&rows), permutations: &[], instances: 0, dead: false, shown: true };
         assert_eq!(transform_point(&stand.node_in_world(std::slice::from_ref(&node), 0), [0.0; 3]), [10.0, 0.0, 3.0]);
         let still = Stand { pose: None, ..stand };
         assert_eq!(transform_point(&still.node_in_world(&[node], 0), [0.0; 3]), [10.0, 0.0, 2.0], "control: at rest");

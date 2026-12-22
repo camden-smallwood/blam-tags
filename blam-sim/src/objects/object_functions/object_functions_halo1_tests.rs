@@ -21,7 +21,7 @@ fn definition(functions: Vec<CeObjectFunction>) -> CeObjectFunctions {
 
 /// Object 0 of that definition with `A in` to `C in` at `inputs`.
 fn object(functions: Vec<CeObjectFunction>, inputs: [f32; 3]) -> ObjectFunctionState {
-    ObjectFunctionState::new(Some(Arc::new(ObjectFunctions::Ce(definition(functions)))), set(inputs), ObjectIndex(0))
+    ObjectFunctionState::new(Some(Arc::new(ObjectFunctions::Ce(Box::new(definition(functions))))), set(inputs), ObjectIndex(0))
 }
 
 fn set(values: [f32; 3]) -> FunctionInputs {
@@ -183,7 +183,7 @@ fn an_additive_function_can_add_what_moves() {
 
 #[test]
 fn like_objects_run_out_of_step() {
-    let functions = Arc::new(ObjectFunctions::Ce(definition(vec![test_function(Slide)])));
+    let functions = Arc::new(ObjectFunctions::Ce(Box::new(definition(vec![test_function(Slide)]))));
     let of = |index: u32| ObjectFunctionState::new(Some(Arc::clone(&functions)), FunctionInputs::default(), ObjectIndex(index));
     // 57 ticks are 1.9 periods.
     assert!((output(&of(1), 0, 0.0) - output(&of(0), 0, 1.9)).abs() < 1e-5);

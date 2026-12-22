@@ -1017,6 +1017,7 @@ const ODST_SPEECH: [f32; 3] = [-14.0, 0.0, -3.0];
 const ODST_DRY: [f32; 3] = [-64.0, -64.0, 0.0];
 const ODST_SAME: [f32; 3] = [-6.0206, -6.0206, 0.0];
 
+#[allow(clippy::too_many_arguments, reason = "keeps each executable default row in the same column order with one argument per field")]
 const fn odst(name: &'static str, limits: [u16; 2], preemption: u32, priority: i16, postpone: bool, distances: [f32; 2], lower_gain: f32, internal: u16, propagation: [f32; 3]) -> OdstClass {
     OdstClass { name, limits, preemption, priority, postpone, distances, lower_gain, internal, propagation, bind: 0, suppress_third_person: false }
 }

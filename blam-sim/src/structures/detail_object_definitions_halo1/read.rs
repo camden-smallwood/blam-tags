@@ -27,7 +27,7 @@ impl RuntimeTag for HaloCeCollection {
             .reference("sprite plate")
             .map(|plate| TagReference { group: Some(plate.group), path: plate.name.to_owned() })
             .ok_or_else(|| not_usable("it names no sprite plate"))?;
-        let plate = Plate::of(&cx.runtime::<BitmapHeader>(&sprite_plate, &())?);
+        let plate = Plate::of(cx.runtime::<BitmapHeader>(&sprite_plate, &())?.as_ref());
         postprocess_types(&mut types, &plate);
         Ok(Self {
             z_offset: root.real("global z offset"),

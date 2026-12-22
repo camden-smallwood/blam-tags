@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use blam_tags::TagLoadError;
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint3d, RealVector3d};
+use blam_tags::render_method::GlobalSortLayer;
 use blam_tags_definitions::runtime::{TagReference, TagStructDecode};
 use blam_tags_definitions::sky_atm::sky_atm_definitions::{AtmosphereSettingBlock, OldSoloFogParameters};
 
@@ -42,7 +43,6 @@ use crate::geometry::geometry_sampling::{Sh9Light, render_model_default_lightpro
 use crate::geometry::lightprobe_definitions::Sh9Rgb;
 use crate::render::camera_fx_settings::parameter_flag;
 use crate::render::lighting_interface::ProbeLighting;
-use crate::render::render_quads::GlobalSortLayer;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_level_assembly::BspAssembly;
 use crate::scenario::scenario_rules::SettingBlend;
@@ -1176,11 +1176,11 @@ mod tests_scattering {
         let (sun, _) = sun_parameters(&guardian_like(), None);
         assert!((c[1][0] - sun[0] / 0.201).abs() < 1e-3);
         // A disabled setting, or none in the block, is the disabled set.
-        let off = LevelAtmosphere { settings: vec![AtmosphereValues { enabled: false, ..guardian_like() }], ..level };
-        assert_eq!(view_constants(&off, None, None), DISABLED);
         assert_eq!(view_constants(&level, Some(3), None), DISABLED, "a palette index past the block is no setting");
         assert_eq!(custom_constants(&level, 0, None), c);
         assert_eq!(custom_constants(&level, -1, None), DISABLED);
+        let off = LevelAtmosphere { settings: vec![AtmosphereValues { enabled: false, ..guardian_like() }], ..level };
+        assert_eq!(view_constants(&off, None, None), DISABLED);
     }
 
     /// A portal in the plane x = 0, centered at the origin, radius 2,

@@ -1083,8 +1083,8 @@ mod tests {
         }
     }
 
-    fn tag(group: &[u8; 4], path: &str) -> TagReference {
-        TagReference { group: Some(u32::from_be_bytes(*group)), path: path.to_owned() }
+    fn tag(group: [u8; 4], path: &str) -> TagReference {
+        TagReference { group: Some(u32::from_be_bytes(group)), path: path.to_owned() }
     }
 
     fn boosts(exposure_boost: f32) -> ScreenEffectElement {
@@ -1093,11 +1093,11 @@ mod tests {
 
     fn graded(path: &str, strength: f32) -> ScreenEffectElement {
         let time_falloff = Some(TagFunction::Blob(BlobFunction::new_constant(strength)));
-        ScreenEffectElement { grading: Some(tag(b"bitm", path)), time_falloff, ..element() }
+        ScreenEffectElement { grading: Some(tag(*b"bitm", path)), time_falloff, ..element() }
     }
 
     fn definition(effects: Vec<ScreenEffectElement>) -> Arc<ScreenEffectDefinition> {
-        Arc::new(ScreenEffectDefinition { tag: tag(b"sefc", r"levels\test\screen"), effects, one_per_object: false })
+        Arc::new(ScreenEffectDefinition { tag: tag(*b"sefc", r"levels\test\screen"), effects, one_per_object: false })
     }
 
     /// `definition` 1 unit off the default view.
@@ -1275,7 +1275,7 @@ mod tests {
     /// eight.
     #[test]
     fn shaders_are_sorted_and_counted() {
-        let drawn = |path: &str, layer, order| ScreenEffectElement { shader: Some(ScreenShaderRef { shader: tag(b"rmss", path), layer, order }), ..element() };
+        let drawn = |path: &str, layer, order| ScreenEffectElement { shader: Some(ScreenShaderRef { shader: tag(*b"rmss", path), layer, order }), ..element() };
         let several = definition(vec![drawn("late", ScreenLayer::PostUi, 0), drawn("second", ScreenLayer::PreUi, 2), drawn("first", ScreenLayer::PreUi, 1)]);
         let paths = |live: &[LiveScreen<'_>]| sampled(GameId::HaloReach, live).shaders.iter().map(|shader| shader.shader.path.clone()).collect::<Vec<_>>();
         assert_eq!(paths(&[alive(&several, 1.0)]), ["first", "second", "late"]);

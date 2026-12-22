@@ -556,11 +556,6 @@ impl std::fmt::Display for StructureError {
 /// structure's raw resource (Halo 3 through Halo 4).
 const RAW_ITEMS: &str = "resource interface/raw_resources[0]/raw_items";
 
-/// Whether `game` reads through the gen3 structure path.
-pub(crate) fn is_gen3(game: GameId) -> bool {
-    !matches!(game, GameId::HaloCe | GameId::Halo2)
-}
-
 impl RuntimeTag for StructureBspModel {
     type Params = ();
     const LAYER: u8 = layer::GEOMETRY;
@@ -648,8 +643,8 @@ impl StructureBspModel {
         Ok(model)
     }
 
-    /// Nothing read yet: the readers fill what their game has.
-    pub(crate) fn empty(game: GameId, import_checksum: u32) -> Self {
+    /// An empty BSP model for readers and synthetic fixtures to populate.
+    pub fn empty(game: GameId, import_checksum: u32) -> Self {
         Self {
             game,
             import_checksum,

@@ -51,7 +51,7 @@ impl RunningFlare {
     /// the inner square. Other games use only `combined`.
     pub fn sprites_at_input(
         &self, input: &FlareInput, functions: Option<FunctionsAt<'_>>, view: &View, time: f64,
-        [combined, outer]: [f32; 2], out: &mut Vec<FlareSprite>,
+        shares: [f32; 2], out: &mut Vec<FlareSprite>,
     ) {
         if self.first_person_only {
             return;
@@ -62,7 +62,7 @@ impl RunningFlare {
         } else {
             time
         };
-        self.definition.sprites_read_by(input, functions, view, time, combined, outer, out);
+        self.definition.sprites_read_by(input, functions, view, time, shares, out);
     }
 }
 
@@ -183,8 +183,8 @@ fn light_flare(light: &RunningLight, lights: &LightWorld, cx: &WorldStep<'_>) ->
     let input = match light.lit.as_ref()? {
         LitLight::Halo1(lit) => input_at_light(lit.position, lit.forward, lit.up, lit.color, 0.0),
         LitLight::Halo2(_) => {
-            let LightDefinition::Halo2(light) = light_definition.as_ref() else { return None };
-            let (color, scale) = light.flare_glow(&now)?;
+            let LightDefinition::Halo2(halo2) = light_definition.as_ref() else { return None };
+            let (color, scale) = halo2.flare_glow(&now, light.key)?;
             input_at(&now, color, scale, 0.0)
         }
         LitLight::Halo3(lit) => input_at_light(lit.position, lit.forward, lit.up, lit.color, now.age),
@@ -217,7 +217,8 @@ fn effect_flare(
     let mut now = cx.started.now(part, cx.states);
     now.frame = part.left.unwrap_or(now.frame);
     let mut scale = part.part.type_specific.into_iter().zip(now.scales)
-        .filter_map(|(applies, scale)| applies.then(|| scale.or_zero()))
+        .filter(|(applies, _)| *applies)
+        .map(|(_, scale)| scale.or_zero())
         .product::<f32>();
     if definition.flags.autofades && part.run.times.duration(part.event).is_some_and(|duration| duration > 0.0) {
         // Halo 3 0x1404F66B0: a running effect uses the part's age, and

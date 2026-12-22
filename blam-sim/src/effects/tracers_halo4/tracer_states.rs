@@ -49,10 +49,10 @@ pub struct ProfileState {
 
 impl TracerElement {
     pub(super) fn state(
-        &self, now: &CarriedNow<'_>, time: f64, tracer_seeds: [f32; 2], progress: f32, distance: f32, speed: f32, length: f32,
+        &self, now: &CarriedNow<'_>, tracer_seeds: [f32; 2], progress: f32, distance: f32, speed: f32, length: f32,
     ) -> TracerState {
         TracerState {
-            game_time: game_time_input(TimeWrap::Fraction, time),
+            game_time: game_time_input(TimeWrap::Fraction, now.time),
             tracer_seeds,
             speed,
             length,

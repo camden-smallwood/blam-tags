@@ -42,7 +42,7 @@ use crate::physics::collisions::BspCollision;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::level_media::LevelMedia;
 use crate::scenario::scenario_zone_state::Level;
-use crate::structures::structures::tag_ref_field;
+use crate::structures::structures::owned;
 use crate::tag_files::Tags;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 use crate::structures::structure_bsp_constants::ClusterReference;
@@ -310,7 +310,7 @@ fn halo1_decal_definition_read(tags: &Tags, tag: TagReference, root: &blam_tags:
         preserve_aspect: has("preserve aspect"),
         kind: option_index(root.read_enum_name("type"), &["scratch", "splatter", "burn", "painted sign"]),
         layer,
-        next: tag_ref_field(root, "next decal in chain"),
+        next: root.reference("next decal in chain").map(owned),
         radius: bounds("radius"),
         intensity: fraction("intensity"),
         color_lower: rgb("color lower bounds"),
@@ -321,7 +321,7 @@ fn halo1_decal_definition_read(tags: &Tags, tag: TagReference, root: &blam_tags:
             root.read_enum_name("framebuffer blend function"),
             &["alpha blend", "multiply", "double multiply", "add", "subtract", "component min", "component max", "alpha-multiply add"],
         ),
-        map: tag_ref_field(root, "map"),
+        map: root.reference("map").map(owned),
         tag,
         ..Halo1DecalDefinition::default()
     };

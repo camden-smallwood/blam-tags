@@ -213,7 +213,9 @@ mod tests {
     }
 
     /// `(pass, its stages' functions)`.
-    fn effect(techniques: &[(&str, &[(&str, &[(&str, &str)])])]) -> Program {
+    type EffectPass<'a> = (&'a str, &'a [(&'a str, &'a str)]);
+
+    fn effect(techniques: &[(&str, &[EffectPass<'_>])]) -> Program {
         let shader = |(stage, function): &(&str, &str)| PassShader {
             stage: Arc::from(*stage),
             function: Arc::from(*function),
@@ -226,7 +228,7 @@ mod tests {
         Program { techniques: techniques.collect(), ..Program::default() }
     }
 
-    fn found(entry: Entry<'_>) -> &str {
+    fn found<'a>(entry: &Entry<'a>) -> &'a str {
         match entry {
             Entry::Function(name, _) => name,
             Entry::NoStage => "no stage",
@@ -241,15 +243,15 @@ mod tests {
             ("shadow_generate", &[("_default", &[("vs", "depth_vs")]), ("world", &[("vs", "depth_world_vs")])]),
             ("", &[("screen", &[("vs", "screen_vs"), ("ps", "screen_ps")]), ("tracer", &[("vs", "tracer_vs"), ("ps", "tracer_ps")])]),
         ]);
-        assert_eq!(found(vertex_entry(&program, "albedo", "skinned", None)), "skinned_vs");
-        assert_eq!(found(pixel_entry(&program, "albedo", Some("skinned"), None)), "albedo_ps");
-        assert_eq!(found(vertex_entry(&program, "albedo", "tiny_position", None)), "missing");
-        assert_eq!(found(pixel_entry(&program, "shadow_generate", Some("world"), None)), "no stage", "it only writes depth");
-        assert_eq!(found(vertex_entry(&program, "albedo", "world", Some("shadow_generate"))), "depth_world_vs", "another technique's");
-        assert_eq!(found(vertex_entry(&program, "2", "world", Some("tracer"))), "tracer_vs", "another pass");
-        assert_eq!(found(pixel_entry(&program, "2", Some("world"), Some("tracer"))), "tracer_ps");
-        assert_eq!(found(pixel_entry(&program, "2", None, None)), "screen_ps", "under our own triangle");
-        assert_eq!(found(pixel_entry(&program, "none", None, None)), "missing");
+        assert_eq!(found(&vertex_entry(&program, "albedo", "skinned", None)), "skinned_vs");
+        assert_eq!(found(&pixel_entry(&program, "albedo", Some("skinned"), None)), "albedo_ps");
+        assert_eq!(found(&vertex_entry(&program, "albedo", "tiny_position", None)), "missing");
+        assert_eq!(found(&pixel_entry(&program, "shadow_generate", Some("world"), None)), "no stage", "it only writes depth");
+        assert_eq!(found(&vertex_entry(&program, "albedo", "world", Some("shadow_generate"))), "depth_world_vs", "another technique's");
+        assert_eq!(found(&vertex_entry(&program, "2", "world", Some("tracer"))), "tracer_vs", "another pass");
+        assert_eq!(found(&pixel_entry(&program, "2", Some("world"), Some("tracer"))), "tracer_ps");
+        assert_eq!(found(&pixel_entry(&program, "2", None, None)), "screen_ps", "under our own triangle");
+        assert_eq!(found(&pixel_entry(&program, "none", None, None)), "missing");
         assert_eq!(*technique_names(&program), ["albedo", "shadow_generate", "2"].map(Box::<str>::from));
     }
 

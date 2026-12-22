@@ -8,8 +8,8 @@
 //! time is the level's in seconds, which never wraps (`0x5053B0`), and 57 ticks
 //! more for each index of the object, so like objects run out of step.
 //!
-//! An `additive` function adds to what it put out the tick before and wraps at
-//! 1. What came of it is a sum over the ticks, not a value of the present
+//! An `additive` function adds to what it put out the tick before and wraps
+//! at 1. What came of it is a sum over the ticks, not a value of the present
 //! input: raised for a moment, it stays where it got to.
 //!
 //! What tool precomputes comes from no code in reach: `rate`, the bounds'

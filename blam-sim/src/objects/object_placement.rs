@@ -1282,7 +1282,7 @@ impl LevelObjects {
     /// itself stands behind it. `None`: `tag` is no object of the game.
     pub(crate) fn add_held(&mut self, parent: ObjectIndex, hand: u8, tag: &TagReference, at: &MarkerAt, connection: &str, tags: &Tags) -> Option<ObjectIndex> {
         let mut pass = ObjectPass::over(std::mem::take(self), None, ObjectInputs { cubemaps: &[], held_weapons: false }, tags);
-        let made = pass.child(parent, NewChild { origin: ObjectOrigin::Held { hand }, tag, variant: "", salt: HELD_SALT | u32::from(hand) }, at, connection);
+        let made = pass.child(parent, &NewChild { origin: ObjectOrigin::Held { hand }, tag, variant: "", salt: HELD_SALT | u32::from(hand) }, at, connection);
         pass.make_children(None);
         pass.finish();
         *self = pass.out;
@@ -1426,7 +1426,8 @@ fn build_objects(
             pass.set_functions(ObjectIndex(index as u32));
         }
     }
-    pass.hang(edited.scenario, hangs);
+    pass.hang(edited.scenario, &hangs);
+    drop(hangs);
     pass.make_children(None);
     pass.finish_with_scenario(Some(edited.scenario));
     pass.out
@@ -1451,7 +1452,7 @@ pub fn opened_object(definition: &TagReference, picks: &ObjectPicks, tags: &Tags
     let root = tags.runtime::<ObjectDefinition>(definition, &()).map_err(|error| format!("{}: {error}", definition.path))?;
     let out = LevelObjects { game: root.game, ..LevelObjects::default() };
     let mut pass = ObjectPass::over(out, None, ObjectInputs { cubemaps: &[], held_weapons: true }, tags);
-    let mut row = pass.row(NewObject {
+    let mut row = pass.row(&NewObject {
         origin: ObjectOrigin::Opened,
         kind: root.kind,
         definition: Some(definition),
@@ -1521,7 +1522,7 @@ impl LevelObjects {
         let mut out = Vec::with_capacity(made.len());
         for object in made {
             let place = position_of(&object.transform);
-            let mut row = pass.row(NewObject {
+            let mut row = pass.row(&NewObject {
                 origin: ObjectOrigin::Made,
                 // No object's tag reads as no definition below.
                 kind: object_type_of_tag(pass.out.game, &object.definition).unwrap_or(ObjectType::Placeholder),
@@ -1645,7 +1646,7 @@ impl<'a> ObjectPass<'a> {
     }
 
     /// The row of a new object that stands at the origin and hangs on nothing.
-    fn row(&mut self, new: NewObject<'_>) -> LevelObject {
+    fn row(&mut self, new: &NewObject<'_>) -> LevelObject {
         let index = new.definition.and_then(|tag| self.definition(tag));
         let definition = index.and_then(|index| self.out.definitions.get(index as usize)).cloned();
         let definition = definition.as_deref();
@@ -1746,7 +1747,7 @@ impl<'a> ObjectPass<'a> {
             }
             let Some(placement) = m.placements.get(created.placement as usize) else { continue };
             let roll = rolls.get(at).copied().flatten().unwrap_or_else(|| placement_roll(m.game, created.placement, placement));
-            let mut row = self.row(NewObject {
+            let mut row = self.row(&NewObject {
                 origin: ObjectOrigin::Placed { created: at as u32, placement: created.placement },
                 kind: placement.kind,
                 definition: placement.definition.as_ref(),
@@ -1815,7 +1816,7 @@ impl<'a> ObjectPass<'a> {
                 self.out.warnings.push(format!("sky {at}: sky objects need to be scenery objects ({named})"));
                 continue;
             }
-            let mut row = self.row(NewObject {
+            let mut row = self.row(&NewObject {
                 origin: ObjectOrigin::Sky { index },
                 kind: ObjectType::Scenery,
                 definition: object,
@@ -1870,7 +1871,7 @@ impl<'a> ObjectPass<'a> {
     /// chain needs (a child may come before its parent). A child of a sky (H3
     /// `020_base` hangs `ark_closed_base` on `main_sky`) takes the place of the
     /// sky's marker and stays a root.
-    fn hang(&mut self, m: &ScenarioModel, hangs: Hangs) {
+    fn hang(&mut self, m: &ScenarioModel, hangs: &Hangs) {
         let sky_of = |name: u16| {
             let index = m.skies.iter().position(|sky| sky.name == Some(name))?;
             let made = |object: &LevelObject| matches!(object.origin, ObjectOrigin::Sky { index: own } if usize::from(own) == index);
@@ -1946,14 +1947,14 @@ impl<'a> ObjectPass<'a> {
 
     /// Append what `parent` makes, hanging from `at` by its own marker
     /// `connection`. `None`, with a warning: it is no object of the game.
-    fn child(&mut self, parent: ObjectIndex, new: NewChild<'_>, at: &MarkerAt, connection: &str) -> Option<ObjectIndex> {
+    fn child(&mut self, parent: ObjectIndex, new: &NewChild<'_>, at: &MarkerAt, connection: &str) -> Option<ObjectIndex> {
         let maker = self.out.get(parent)?;
         let (roll, made_at) = (child_roll(maker.roll, new.salt), position_of(&maker.transform));
         let Some(kind) = object_type_of_tag(self.out.game, new.tag) else {
             self.out.warnings.push(format!("object {}: what it makes, {}, is no object", parent.0, new.tag.path));
             return None;
         };
-        let mut row = self.row(NewObject {
+        let mut row = self.row(&NewObject {
             origin: new.origin,
             kind,
             definition: Some(new.tag),
@@ -2018,7 +2019,7 @@ impl<'a> ObjectPass<'a> {
             // From Reach on a parent without the marker makes no such child.
             let Some(at) = self.out.marker_at_rest(maker, &child.parent_marker, rule) else { continue };
             let new = NewChild { origin: ObjectOrigin::VariantChild { element }, tag: &child.child, variant: &child.child_variant, salt: u32::from(element) };
-            self.child(maker, new, &at, &child.child_marker);
+            self.child(maker, &new, &at, &child.child_marker);
         }
     }
 
@@ -2623,6 +2624,7 @@ pub(crate) mod tests {
         ScenarioModel {
             game,
             family,
+            halo2_decorators: None,
             path: String::new(),
             layers: Arc::default(),
             merges: Arc::default(),
@@ -3217,7 +3219,7 @@ mod level_object_tests {
     fn the_nearest_cubemap_of_the_cluster_wins() {
         use crate::cubemaps::cubemap::ClusterCubemap;
         let entry = |x: f32, bitmap: u16| ClusterCubemap { position: RealPoint3d { x, y: 0.0, z: 0.0 }, scenario_cubemap_index: bitmap + 10, cubemap_bitmap_index: bitmap };
-        let lists = ClusterCubemaps { clusters: vec![vec![entry(0.0, 0), entry(10.0, 1)], vec![]], assigned: Vec::new(), dropped: 0 };
+        let lists = ClusterCubemaps { clusters: vec![vec![entry(0.0, 0), entry(10.0, 1)], vec![]], assigned: Vec::new(), dropped: 0, reach: None };
         assert_eq!(nearest_cluster_cubemap(&lists, 0, [7.0, 0.0, 0.0]), Some((1, 11)));
         assert_eq!(nearest_cluster_cubemap(&lists, 0, [2.0, 0.0, 0.0]), Some((0, 10)));
         assert_eq!(nearest_cluster_cubemap(&lists, 0, [5.0, 0.0, 0.0]), Some((0, 10)), "a tie keeps the first");

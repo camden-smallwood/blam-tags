@@ -295,7 +295,8 @@ impl Index {
         let length = file.metadata().ok()?.len();
         let pack = Arc::new(Pack { stem, file: Mutex::new(file) });
         self.packs.push(Arc::clone(&pack));
-        for record in records.chunks_exact(RECORD) {
+        let (records, _) = records.as_chunks::<RECORD>();
+        for record in records {
             // The end of a pack whose program ended while it wrote.
             let record = Record::read(record).filter(|record| record.offset + u64::from(record.length) <= length)?;
             if record.kind == Kind::Used {
@@ -648,7 +649,8 @@ fn seconds() -> u64 {
 fn texts_of(payload: &[u8]) -> Option<(Vec<ContentHash>, &[u8])> {
     let (count, rest) = payload.split_at_checked(4)?;
     let (texts, json) = rest.split_at_checked(usize::try_from(word(count)).ok()?.checked_mul(16)?)?;
-    let texts = texts.chunks_exact(16).map(|hash| ContentHash::from((word(&hash[..8]), word(&hash[8..]))));
+    let (texts, _) = texts.as_chunks::<16>();
+    let texts = texts.iter().map(|hash| ContentHash::from((word(&hash[..8]), word(&hash[8..]))));
     Some((texts.collect(), json))
 }
 

@@ -1710,7 +1710,7 @@ impl EnvironmentEntry {
             None => definition.room.as_ref().map(|room| RoomParams { environment, transition_ms, ..room.clone() }),
         };
         self.ce = definition.ce;
-        self.aux = definition.aux.clone();
+        self.aux.clone_from(&definition.aux);
         self.forced_lowpass = definition.forced_lowpass;
     }
 }

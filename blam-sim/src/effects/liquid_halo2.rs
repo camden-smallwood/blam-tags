@@ -21,7 +21,6 @@ use crate::render::rasterizer_glow::read_glow;
 use crate::render::render_quads::{facing_quad, screen_axes};
 use crate::render::render_view::{View, ViewFrame, view_frame_of};
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
-use crate::tag_files::tag_fields::{elements, has_flag};
 
 pub const OCTAVES: usize = 9;
 /// `liquid_arc_state_new`'s random starts, which never need to be the game's.
@@ -77,7 +76,7 @@ impl RuntimeTag for LiquidDefinition {
         let root = tag.root();
         let glow = read_glow(cx);
         let arcs = if root.read_enum_option("type").as_deref() == Some("standard") {
-            elements(root, "arcs").into_iter().filter_map(|arc| read_arc(arc, glow.as_ref())).collect()
+            root.elements("arcs").into_iter().filter_map(|arc| read_arc(arc, glow.as_ref())).collect()
         } else {
             Vec::new()
         };
@@ -151,7 +150,7 @@ fn read_arc(arc: TagStruct<'_>, glow: Option<&TagImage>) -> Option<LiquidArc> {
         .next()?
         .parse()
         .ok()?;
-    let cores = elements(arc, "cores").into_iter().filter_map(|core| {
+    let cores = arc.elements("cores").into_iter().filter_map(|core| {
         Some(LiquidCore {
             thickness: function_of(core, "thickness")?,
             color: function_of(core, "color")?,
@@ -171,7 +170,7 @@ fn read_arc(arc: TagStruct<'_>, glow: Option<&TagImage>) -> Option<LiquidArc> {
     }).collect();
     Some(LiquidArc {
         sprites,
-        relative_up: has_flag(arc, "flags", "basis marker-relative"),
+        relative_up: arc.has_flag("flags", "basis marker-relative"),
         length: arc.read_real("natural length")?,
         instances: arc.read_int_any("instances")?.clamp(0, 8) as usize,
         spread: arc.read_real("instance spread angle")?,
@@ -185,7 +184,7 @@ fn read_arc(arc: TagStruct<'_>, glow: Option<&TagImage>) -> Option<LiquidArc> {
                 .unwrap_or(0.0)
         }),
         octaves: std::array::from_fn(|octave| {
-            has_flag(arc, "octave flags", &format!("octave {}", octave + 1))
+            arc.has_flag("octave flags", &format!("octave {}", octave + 1))
         }),
         range_scale: function_of(arc, "range-scale")?,
         brightness_scale: function_of(arc, "brightness-scale")?,
@@ -305,17 +304,25 @@ impl LiquidDefinition {
         let marker_up = clamped_unit([now.frame[6], now.frame[7], now.frame[8]]);
         let to_eye: [f32; 3] = std::array::from_fn(|axis| view.eye[axis] - origin[axis]);
         let fade = camera_fade(self.falloff, dot(to_eye, to_eye).sqrt());
+        let draw = LiquidDraw { origin, forward, marker_up, scale, fade, time };
         for (image, arc) in (0..).zip(&self.arcs) {
-            arc.quads(image, origin, forward, marker_up, scale, fade, view, time, scratch, out);
+            arc.quads(image, &draw, view, scratch, out);
         }
     }
 }
 
+struct LiquidDraw {
+    origin: [f32; 3],
+    forward: [f32; 3],
+    marker_up: [f32; 3],
+    scale: f32,
+    fade: f32,
+    time: f32,
+}
+
 impl LiquidArc {
-    fn quads(
-        &self, image: u16, origin: [f32; 3], forward: [f32; 3], marker_up: [f32; 3], scale: f32,
-        fade: f32, view: &ViewFrame, time: f32, scratch: &mut LiquidScratch, out: &mut Vec<VolumeQuad>,
-    ) {
+    fn quads(&self, image: u16, draw: &LiquidDraw, view: &ViewFrame, scratch: &mut LiquidScratch, out: &mut Vec<VolumeQuad>) {
+        let &LiquidDraw { origin, forward, marker_up, scale, fade, time } = draw;
         let arc = self;
         let up = if arc.relative_up {
             marker_up

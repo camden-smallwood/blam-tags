@@ -240,6 +240,8 @@ struct Parsed {
     program: Result<Program, ShaderFaultKind>,
 }
 
+type ParseRun = (DefinesRead, Weak<Parsed>);
+
 /// The files of one job and the work done on them.
 pub(super) struct Job {
     sources: Arc<dyn ShaderSources>,
@@ -250,7 +252,7 @@ pub(super) struct Job {
     programs: Window<ProgramKey, Arc<Parsed>>,
     /// The programs in the window by their text, each with what it asked its
     /// defines: it is the program of every other set that answers the same.
-    runs: Mutex<HashMap<(Gen3Dialect, StageText), Vec<(DefinesRead, Weak<Parsed>)>>>,
+    runs: Mutex<HashMap<(Gen3Dialect, StageText), Vec<ParseRun>>>,
     /// Every list of files an answer of this job has, once: the passes of one
     /// template are all made from the same.
     lists: Mutex<HashSet<FileList>>,

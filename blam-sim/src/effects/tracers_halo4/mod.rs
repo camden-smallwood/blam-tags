@@ -9,6 +9,7 @@ use blam_tags::math::real_math::{length, minus};
 use crate::effects::effect_world::{PartKey, RunningPart, WorldStep};
 use crate::effects::effects::definition::EffectPartKind;
 use crate::effects::light_volumes::{VolumeLocation, attachment_key, origin};
+#[cfg(test)]
 use crate::effects::tracer_properties_halo4::TracerState;
 use crate::math::random_math::Random;
 use crate::objects::object_attachments::{Carried, CarriedThings};
@@ -119,7 +120,7 @@ impl TracerWorld {
                     if last.is_none() { trail.last_placed = at; }
                     trail.speed = last.filter(|_| dt > 0.0).map_or(0.0, |last| length(minus(last, at)) / dt);
                 }
-                let state = element.state(&now, cx.moment.time, running.seeds, run.progress, distance, trail.speed, trail.length);
+                let state = element.state(&now, running.seeds, run.progress, distance, trail.speed, trail.length);
                 if run.live {
                     trail.place_to(element, &state, at, &mut spawned);
                 }
@@ -157,7 +158,7 @@ impl TracerWorld {
         let elements: Vec<_> = run.definition.tracers.iter().zip(&run.elements).enumerate().filter_map(|(index, (element, running))| {
             if element.most_profiles <= 0 { return None; }
             let trail = &running.trail;
-            let mut state = element.state(&now, now.time, running.seeds, run.progress, distance, trail.speed, trail.length);
+            let mut state = element.state(&now, running.seeds, run.progress, distance, trail.speed, trail.length);
             let rows = if let Some(end) = run.end {
                 vec![element.stateless(&mut state, start, end)]
             } else if trail.count() > 1 {

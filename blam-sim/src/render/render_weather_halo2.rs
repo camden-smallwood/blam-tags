@@ -39,7 +39,7 @@
 //!   tail (each `(int)(o·256)` in the color's top byte), the vertex color
 //!   alone; any other type: a camera-facing sprite of half-size `(frustum
 //!   height at unit depth / 2 / 480) × size × 1000` (× 0.0005 when `max size`
-//!   > 0.1), its projected size clamped the same way, the `sprites` bitmap.
+//!   exceeds 0.1), its projected size clamped the same way, the `sprites` bitmap.
 //!   Within 0.2 wu of the camera a sprite fades: alpha `d²/0.04 × fade`,
 //!   `fade = 1 − min(weight / fade radius, 1)` for a positive weight, else 1.
 //!   Blend SRCALPHA / INVSRCALPHA, depth test LESSEQUAL, no depth write.

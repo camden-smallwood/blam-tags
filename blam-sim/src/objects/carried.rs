@@ -202,17 +202,17 @@ impl<'a> Wearer<'a> {
         })
     }
 
-    fn find(&self, name: &str, rule: &MarkerRule) -> Vec<MarkerAt> {
-        self.model.find(self.object, name, self.permutations, rule)
+    fn find(&self, name: &str, rule: MarkerRule) -> Vec<MarkerAt> {
+        self.model.find(self.object, name, self.permutations, &rule)
     }
 
-    fn first(&self, name: &str, rule: &MarkerRule) -> Option<MarkerAt> {
+    fn first(&self, name: &str, rule: MarkerRule) -> Option<MarkerAt> {
         self.find(name, rule).into_iter().next()
     }
 
     /// The rule of the wearer's game.
-    fn rule(&self, use_: MarkerUse) -> &'static MarkerRule {
-        MarkerRule::of(self.game, use_)
+    fn rule(&self, use_: MarkerUse) -> MarkerRule {
+        *MarkerRule::of(self.game, use_)
     }
 
     /// The places of an attachment. From Halo 3 on `root` is node 0 and never
@@ -293,7 +293,7 @@ impl Hanger {
     }
 
     fn place_effect(self, definition: &Arc<EffectDefinition>, wearer: &Wearer<'_>, name: &str, out: &mut Vec<Carried<EffectDefinition>>) {
-        out.extend(wearer.first(name, &ORIGIN).map(|at| self.at(definition, at)));
+        out.extend(wearer.first(name, ORIGIN).map(|at| self.at(definition, at)));
     }
 }
 
@@ -407,7 +407,7 @@ impl HungLight {
         let hanger = Hanger { policy, ..hanger };
         let places = wearer.lights(name);
         let Some((first, further)) = places.split_first() else {
-            if let (Some(light), Some(at)) = (&self.without_marker, wearer.first("", &ORIGIN)) {
+            if let (Some(light), Some(at)) = (&self.without_marker, wearer.first("", ORIGIN)) {
                 things.lights.push(hanger.at(light, at));
             }
             return;
@@ -443,9 +443,8 @@ fn light_volume_of(light: &TagReference, tags: &Tags) -> Option<Arc<LightVolumeD
 /// `local` with its three axes at unit length.
 fn without_scale(local: [f32; 12]) -> [f32; 12] {
     let mut unscaled = local;
-    for axis in unscaled[..9].chunks_exact_mut(3) {
-        let unit = unit_or_unchanged([axis[0], axis[1], axis[2]]);
-        axis.copy_from_slice(&unit);
+    for axis in unscaled[..9].as_chunks_mut::<3>().0 {
+        *axis = unit_or_unchanged(*axis);
     }
     unscaled
 }
@@ -532,10 +531,10 @@ impl<'a> DefinitionThings<'a> {
             // Without its marker it blows round the middle of the object, as
             // `object_get_bounding_sphere` has it.
             let middle = || {
-                let origin = wearer.first("", &ORIGIN)?;
+                let origin = wearer.first("", ORIGIN)?;
                 Some(MarkerAt { local: compose(&origin.local, &translation(self.definition.bounds.center)), ..origin })
             };
-            let at = wearer.first(&system.marker, &MARKER).or_else(middle);
+            let at = wearer.first(&system.marker, MARKER).or_else(middle);
             things.leaves.extend(at.map(|at| system.hanger.at(&system.definition, at)));
         }
     }
@@ -561,11 +560,11 @@ fn wears_widgets(game: GameId, kind: ObjectType) -> bool {
 /// without its first one.
 fn widget_place(widget: &WidgetDefinition, wearer: &Wearer<'_>) -> Option<MarkerAt> {
     match widget {
-        WidgetDefinition::Glow(glow) => wearer.first(&glow.marker, &ORIGIN),
-        WidgetDefinition::LightVolume(volume) => wearer.first(&volume.marker, &ORIGIN),
+        WidgetDefinition::Glow(glow) => wearer.first(&glow.marker, ORIGIN),
+        WidgetDefinition::LightVolume(volume) => wearer.first(&volume.marker, ORIGIN),
         WidgetDefinition::Lightning(lightning) => match lightning.markers.first()?.marker.as_str() {
-            "" => wearer.first("", &ORIGIN),
-            marker => wearer.first(marker, &MARKER),
+            "" => wearer.first("", ORIGIN),
+            marker => wearer.first(marker, MARKER),
         },
     }
 }
@@ -765,7 +764,7 @@ mod tests {
             }).collect();
             let carried = CarriedThings::of(&level.objects, &sky_rows, &tags);
             let mut started = StartedEffects::new(&level.objects, &carried, &[], &tags);
-            let mut states = ObjectStates::new(Arc::clone(&level.objects), ObjectClips::new(&tags));
+            let mut states = ObjectStates::new(Arc::clone(&level.objects), &ObjectClips::new(&tags));
             let mut clock = WorldClock::for_game(game);
             let step = clock.accept_frame(1.0 / f64::from(clock.tick_rate()));
             let moment = ObjectMoment { time: clock.seconds(), dt: step.seconds() as f32, step, eyes: &[] };

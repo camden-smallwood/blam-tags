@@ -9,7 +9,7 @@ pub const ANTENNA_FADE_PIXELS: f32 = 100.0;
 use blam_tags::math::real_math::{length, minus, nonzero_unit, plus, scaled};
 use crate::effects::surroundings::Surroundings;
 use super::{AntennaDefinition, AntennaVertex, aimed, rest_chain};
-use super::spring::{POINT_RADIUS, TELEPORT, step_point};
+use super::spring::{TELEPORT, step_point};
 
 #[derive(Default)]
 pub(super) struct Chain {
@@ -54,7 +54,7 @@ impl Chain {
             let rest = aimed(vertex.offset, forward);
             let mut place = old;
             if let Some(physics) = &spring.physics {
-                step_point(physics, &mut place, velocity, POINT_RADIUS, around, def.constants, time, dt);
+                step_point(physics, &mut place, velocity, around, def.constants, time, dt);
             }
             let constrained = nonzero_unit(minus(place, from)).map_or(rest, |unit| scaled(unit, length(rest)));
             let pull = spring.strength * def.vertices.get(index + 1).unwrap_or(vertex).strength;

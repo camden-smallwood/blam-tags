@@ -237,7 +237,7 @@ mod tests {
         kept.flags.not_affected_by_inner_occlusion = true;
         let flare = LensFlareDefinition::bare(&FlareRules::HALO2, vec![FlareReflection::bare(), kept]);
         let mut out = Vec::new();
-        flare.sprites_read_by(&white_at([10.0, 0.0, 0.0]), None, &view_ahead(), 0.0, 0.0, 0.5, &mut out);
+        flare.sprites_read_by(&white_at([10.0, 0.0, 0.0]), None, &view_ahead(), 0.0, [0.0, 0.5], &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!((out[0].reflection, out[0].alpha), (1, 0.5));
     }

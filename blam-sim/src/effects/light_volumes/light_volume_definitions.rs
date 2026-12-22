@@ -31,7 +31,7 @@ pub enum LightVolumeDefinition {
     Halo2(H2VolumeDefinition),
     /// One element of a `light_volume_system`: the first of its tag, which
     /// holds the others ([`LightVolumeDefinition::elements`]).
-    Later(Gen3VolumeDefinition),
+    Later(Box<Gen3VolumeDefinition>),
 }
 
 impl RuntimeTag for LightVolumeDefinition {
@@ -42,14 +42,14 @@ impl RuntimeTag for LightVolumeDefinition {
         if cx.key().group == u32::from_be_bytes(*b"MGS2") {
             read_light_volume_halo2(cx).map(Self::Halo2)
         } else {
-            read_light_volumes(cx).map(Self::Later)
+            read_light_volumes(cx).map(|volume| Self::Later(Box::new(volume)))
         }
     }
 
     fn heap_bytes(&self) -> usize {
         match self {
             Self::Halo2(volume) => volume.heap_bytes(),
-            Self::Later(volume) => volume.heap_bytes(),
+            Self::Later(volume) => size_of::<Gen3VolumeDefinition>() + volume.heap_bytes(),
         }
     }
 }
@@ -219,7 +219,7 @@ fn read_light_volumes(cx: &BuildContext<'_>) -> Result<Gen3VolumeDefinition, Tag
             why: "none of its light_volumes can be drawn".into(),
         });
     };
-    let others = volumes.map(|volume| Arc::new(LightVolumeDefinition::Later(volume))).collect();
+    let others = volumes.map(|volume| Arc::new(LightVolumeDefinition::Later(Box::new(volume)))).collect();
     Ok(Gen3VolumeDefinition { others, ..first })
 }
 

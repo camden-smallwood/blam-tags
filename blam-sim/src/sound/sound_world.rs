@@ -4515,7 +4515,11 @@ impl SoundWorld {
         // them it stays closed, the native result for a source with no
         // marker (loop-scheduler.md).
         let plan = Arc::clone(&self.plan);
-        let marked = |path: &Option<String>| path.as_deref().and_then(|p| plan.sound(p)).is_some_and(|s| s.media.iter().any(|m| !m.marker_chunk_ends.is_empty()));
+        let marked = |path: &Option<String>| {
+            path.as_deref()
+                .and_then(|p| plan.sound(p))
+                .is_some_and(|s| s.media.iter().any(|m| m.marker_chunk_ends.as_ref().is_some_and(|ends| !ends.is_empty())))
+        };
         let waits = looping.tracks.iter().filter(|t| t.flags.wait_for_marker || t.flags.layer_wait_for_marker).any(|t| {
             ![&t.r#in, &t.r#loop, &t.out, &t.alt_loop, &t.alt_out, &t.alt_trans_in, &t.alt_trans_out].into_iter().any(&marked)
         });
@@ -7011,7 +7015,7 @@ impl SoundWorld {
             *starts = starts.wrapping_add(1);
             let at = if at < self.now { self.now } else { at };
             let mut events = StepEvents::default();
-            self.clock.start(owner, definition, EffectTimes::of(definition, seed), at, EffectInputs { scale: position, power, marker }, step, &mut events);
+            self.clock.start(owner, definition, &EffectTimes::of(definition, seed), at, EffectInputs { scale: position, power, marker }, step, &mut events);
             events.sort();
             for mut event in events.events {
                 if event.at < at {
@@ -7071,7 +7075,7 @@ impl SoundWorld {
         match self.plan.effect_sounds.get(&effect) {
             None => self.record_owner_once(index, format!("animation effect:{effect}"), Some(role), SilenceReason::MissingTag, format!("animation effect `{effect}`: not in the plan")),
             Some(list) if list.is_empty() => {}
-            Some(_) => self.starting.push(EffectStart { owner: self.owners[index].planned.owner, effect, at, position: None, power: None, marker: c.marker.clone().filter(|m| !m.is_empty()) }),
+            Some(_) => self.starting.push(EffectStart { owner: self.owners[index].planned.owner, effect, at, position: None, power: None, marker: c.marker.filter(|m| !m.is_empty()) }),
         }
     }
 
@@ -10055,7 +10059,7 @@ impl SoundWorld {
         let owner = &mut self.owners[index];
         let Some(attachment) = owner.planned.attachments.iter().find(|a| a.ordinal == attachment).cloned() else { return };
         owner.audition_loops.insert(ordinal, on);
-        let is_record = |producer, record, stopping| producer == ProducerKind::Attachment && record == ordinal && !stopping;
+        let is_record = |producer, record, stopping: bool| producer == ProducerKind::Attachment && record == ordinal && !stopping;
         let classic: Vec<_> = owner.loops.iter().enumerate().filter_map(|(slot, l)| l.as_ref().filter(|l| is_record(l.producer, l.ordinal, l.stopping)).map(|_| slot)).collect();
         let wwise = owner.wwise_loops.iter().position(|l| l.as_ref().is_some_and(|l| is_record(l.producer, l.ordinal, l.stopping)));
         if on {
@@ -10879,14 +10883,14 @@ fn reach_door_portal_sides(level: &crate::scenario::scenario_zone_state::Level) 
     let mut out: HashMap<u32, Vec<ClusterReference>> = HashMap::new();
     let BspSelection::ZoneSet(set) = level.selection else { return out };
     let Some(pvs) = level.scenario.zone_sets.get(usize::from(set)).and_then(|z| z.pvs_index).and_then(|i| level.scenario.zone_set_pvs.get(usize::from(i))) else { return out };
-    for (bsp, map) in pvs.portal_device_map.iter().enumerate() {
+    for (bsp, map) in pvs.device_maps.iter().enumerate() {
         let Ok(bsp) = u8::try_from(bsp) else { break };
         let Some(structure) = level.portals.bsp(bsp) else { continue };
-        for device in &map.devices {
-            let (Ok(first), Ok(count)) = (usize::try_from(device.first_game_portal), usize::try_from(device.game_portal_count)) else { continue };
-            let sides = out.entry(device.unique_id).or_default();
+        for &(unique_id, first, count) in &map.associations {
+            let (Ok(first), Ok(count)) = (usize::try_from(first), usize::try_from(count)) else { continue };
+            let sides = out.entry(unique_id as u32).or_default();
             for game_portal in first..first + count {
-                let Some(portal) = map.game_portal_to_portal.get(game_portal).and_then(|&p| usize::try_from(p).ok()).and_then(|p| structure.portals.get(p)) else { continue };
+                let Some(portal) = map.game_portals.get(game_portal).and_then(|&p| usize::try_from(p).ok()).and_then(|p| structure.portals.get(p)) else { continue };
                 sides.push(ClusterReference { bsp, cluster: portal.back });
                 sides.push(ClusterReference { bsp, cluster: portal.front });
             }

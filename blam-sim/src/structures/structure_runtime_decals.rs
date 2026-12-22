@@ -782,7 +782,7 @@ pub fn decals_place(level: &Level, tags: &Tags, threads: usize) -> Result<Placed
     if !matches!(level.scenario.game, GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp) {
         return Ok(out);
     }
-    for decal in &level.scenario.decals {
+    for decal in level.scenario.decals.iter() {
         if tags.is_cancelled() {
             return Err(LevelError::Cancelled);
         }

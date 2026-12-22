@@ -185,8 +185,10 @@ fn the_ring_goes_round_and_what_is_dead_goes() {
 /// and one whose type has no `depth_range` falls through.
 #[test]
 fn a_particle_lands_on_the_floor() {
-    assert!(COLLISION_TEST.structure);
-    assert!(!COLLISION_TEST.media);
+    const {
+        assert!(COLLISION_TEST.structure);
+        assert!(!COLLISION_TEST.media);
+    }
     assert_eq!(COLLISION_TEST.objects, ObjectKinds::NONE, "the emitting object cannot catch its own particles");
     let floor = GridSurroundings::default();
     let falling = |range: f32, elasticity: f32| {

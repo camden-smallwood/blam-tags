@@ -243,7 +243,7 @@ impl Placements {
         let mut order: Vec<PlacementSlot> = (0..).map(PlacementSlot).zip(placements.rows.iter()).filter(|(_, row)| !row.gone).map(|(slot, _)| slot).collect();
         order.sort_by_key(|slot| {
             let row = &placements.rows[slot.at()];
-            let in_block = Some((row.source, row.block_index)).filter(|_| row.block_index < FIRST_COPIED_ROW);
+            let in_block = (row.block_index < FIRST_COPIED_ROW).then_some((row.source, row.block_index));
             (placements.rank(row.kind), in_block.is_none(), in_block)
         });
         placements.order = order.into();
@@ -1027,10 +1027,12 @@ const UNREAD_BLOCKS: &[&str] = &[
     "zone debugger",
 ];
 
+type PriorBlockPrints<'a> = (&'a BlockPrints, &'a dyn Fn(&str) -> bool);
+
 impl BlockPrints {
     /// `before`: what the same tag held before a change, and whether the
     /// change reaches a block. Only those blocks are hashed again.
-    fn read(root: TagStruct<'_>, before: Option<(&BlockPrints, &dyn Fn(&str) -> bool)>) -> Self {
+    fn read(root: TagStruct<'_>, before: Option<PriorBlockPrints<'_>>) -> Self {
         let mut walk = PrintWalk::default();
         let mut out = Self::default();
         let mut own = IntHasher::default();
@@ -1148,10 +1150,10 @@ fn is_outside(field_type: TagFieldType) -> bool {
 /// Eight bytes a step, as [`IntHasher`] itself takes one.
 fn hash_bytes(hash: &mut IntHasher, bytes: &[u8]) {
     hash.write_usize(bytes.len());
-    let words = bytes.chunks_exact(8);
-    let rest = words.remainder().iter().fold(0, |word, byte| (word << 8) | u64::from(*byte));
+    let (words, remainder) = bytes.as_chunks::<8>();
+    let rest = remainder.iter().fold(0, |word, byte| (word << 8) | u64::from(*byte));
     for word in words {
-        hash.write_u64(<[u8; 8]>::try_from(word).map_or(0, u64::from_le_bytes));
+        hash.write_u64(u64::from_le_bytes(*word));
     }
     hash.write_u64(rest);
 }

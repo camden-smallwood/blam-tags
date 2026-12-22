@@ -49,6 +49,7 @@ use crate::sound::sound_definitions::{
 };
 use crate::sound::sound_definitions_halo1::{self, Units, channels_for, codec_for, rate_for, read_inline_pitch_ranges, unread_samples};
 use crate::sound::sound_media::{InlineCodec, MediaRef, MediaSource, Piece, TagSamples};
+use crate::tag_files::Tags;
 
 /// The engine's sample rates (`sound_definitions.h`), the only ones a tag
 /// can hold.
@@ -66,7 +67,7 @@ pub(crate) fn read(root: &TagStruct<'_>, context: &ReadContext<'_>) -> Result<So
     let redirect = root.reference("remastered sound");
     // What the store calls it, for the definition; the reference as spelled
     // is what the store is asked for.
-    let redirect_key = redirect.and_then(|reference| context.cx.key(reference).ok());
+    let redirect_key = redirect.and_then(|reference| Tags::key(context.cx, reference).ok());
     let remastered = redirect_key.as_ref().map(|key| key.name.as_str().to_owned());
     if remastered_mode
         && let (Some(reference), Some(key)) = (redirect, &redirect_key)

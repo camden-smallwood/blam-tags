@@ -222,7 +222,7 @@ impl WeaponShots {
         let full = ((1u32 << count) - 1) as u16;
         state.used &= full;
         let start = current.unwrap_or(0);
-        let mut index = if definition.random { usize::from(random.bits()) % count } else { start };
+        let mut index = if definition.random { random.bits() as usize % count } else { start };
         loop {
             if state.used == full {
                 state.used = 0;

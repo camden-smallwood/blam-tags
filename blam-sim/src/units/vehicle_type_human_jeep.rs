@@ -4,7 +4,6 @@
 
 use crate::game::game_time::AUTHORED_TICK_RATE;
 use crate::tag_files::LoadedTag;
-use crate::tag_files::tag_fields::elements;
 use blam_tags::TagStruct;
 
 const SHIFT_SECONDS: f32 = 0.45;
@@ -158,11 +157,11 @@ impl JeepEngine {
                 exports_throttle: false,
             });
         }
-        if elements(root.descend("unit")?, "powered seats").is_empty() {
+        if root.descend("unit")?.elements("powered seats").is_empty() {
             return None;
         }
         let types = root.descend("physics types")?;
-        let jeeps = elements(types, "type-human_jeep");
+        let jeeps = types.elements("type-human_jeep");
         let [jeep] = jeeps.as_slice() else { return None };
         let definition = jeep.descend("engine")?;
         let maximum_angular_velocity = definition.read_real("engine max angular velocity")?;
@@ -170,7 +169,7 @@ impl JeepEngine {
         // Reach adds this field to the engine struct in the same layout that
         // first exports throttle (Sapien 0x1410F6A20).
         let exports_throttle = definition.field("load and cruise sound").is_some();
-        let gear_ratios = elements(definition, "gears").iter()
+        let gear_ratios = definition.elements("gears").iter()
             .map(|gear| gear.read_real("gear ratio").filter(|v| v.is_finite()).unwrap_or(0.0)).collect();
         (maximum_angular_velocity.is_finite() && maximum_angular_velocity >= 0.0)
             .then_some(Self { maximum_angular_velocity, audio_speed, gear_ratios, exports_throttle })

@@ -56,45 +56,45 @@ fn finish(tag: &mut TagFile, game: GameId, present: impl Fn(TagReferenceAt<'_>) 
     let locations = root.as_ref().elements("locations").len();
     let blank: Vec<_> = root.as_ref().elements("locations").iter().map(|location| location.string_id("marker name").is_empty()).collect();
 
-    if let Some(mut field) = root.field_mut("events") {
-        if let Some(mut block) = field.as_block_mut() {
-            for (i, kept) in event_map.iter().enumerate().rev() {
-                if kept.is_none() {
-                    let _ = block.delete_element(i);
-                    continue;
-                }
-                let Some(mut event) = block.element_mut(i) else { continue };
-                // The later load steps name the authored slot before they
-                // remove disabled events (Halo 4 0x1406B5498).
-                if game != GameId::Halo2 && event.as_ref().string_id("event name").is_empty() {
-                    write_name(&mut event, "event name", format!("event {i}"));
-                }
-                // Halo 2 0x6C56E0, Halo 4 0x1406B4E90: if zero is possible
-                // the entire duration range becomes one game tick.
-                let [lower, upper] = effect_bounds(event.as_ref(), DURATION);
-                if lower <= 0.0 && upper >= 0.0 {
-                    write(&mut event, DURATION, TagFieldData::RealBounds(RealBounds { lower: tick, upper: tick }));
-                }
-                for (name, reference) in [("parts", "type"), ("particle systems", "particle")] {
-                    let Some(mut field) = event.field_mut(name) else { continue };
-                    let Some(mut rows) = field.as_block_mut() else { continue };
-                    for index in (0..rows.len()).rev() {
-                        let Some(mut row) = rows.element_mut(index) else { continue };
-                        let view = row.as_ref();
-                        let h2_part = game == GameId::Halo2 && name == "parts";
-                        let authored = view.index("location").filter(|&at| at < locations);
-                        let disabled = if h2_part { view.int("flags") & 8 != 0 } else { is_set(view, "flags", DISABLED) };
-                        let at = if name == "parts" && relocate {
-                            authored.filter(|&at| !blank[at]).or(up)
-                        } else {
-                            authored
-                        };
-                        let keeps = !disabled && at.is_some() && view.reference(reference).is_some_and(|tag| !h2_part || present(tag));
-                        if !keeps {
-                            let _ = rows.delete_element(index);
-                        } else if at != authored {
-                            write_index(&mut row, "location", at);
-                        }
+    if let Some(mut field) = root.field_mut("events")
+        && let Some(mut block) = field.as_block_mut()
+    {
+        for (i, kept) in event_map.iter().enumerate().rev() {
+            if kept.is_none() {
+                let _ = block.delete_element(i);
+                continue;
+            }
+            let Some(mut event) = block.element_mut(i) else { continue };
+            // The later load steps name the authored slot before they
+            // remove disabled events (Halo 4 0x1406B5498).
+            if game != GameId::Halo2 && event.as_ref().string_id("event name").is_empty() {
+                write_name(&mut event, "event name", format!("event {i}"));
+            }
+            // Halo 2 0x6C56E0, Halo 4 0x1406B4E90: if zero is possible
+            // the entire duration range becomes one game tick.
+            let [lower, upper] = effect_bounds(event.as_ref(), DURATION);
+            if lower <= 0.0 && upper >= 0.0 {
+                write(&mut event, DURATION, TagFieldData::RealBounds(RealBounds { lower: tick, upper: tick }));
+            }
+            for (name, reference) in [("parts", "type"), ("particle systems", "particle")] {
+                let Some(mut field) = event.field_mut(name) else { continue };
+                let Some(mut rows) = field.as_block_mut() else { continue };
+                for index in (0..rows.len()).rev() {
+                    let Some(mut row) = rows.element_mut(index) else { continue };
+                    let view = row.as_ref();
+                    let h2_part = game == GameId::Halo2 && name == "parts";
+                    let authored = view.index("location").filter(|&at| at < locations);
+                    let disabled = if h2_part { view.int("flags") & 8 != 0 } else { is_set(view, "flags", DISABLED) };
+                    let at = if name == "parts" && relocate {
+                        authored.filter(|&at| !blank[at]).or(up)
+                    } else {
+                        authored
+                    };
+                    let keeps = !disabled && at.is_some() && view.reference(reference).is_some_and(|tag| !h2_part || present(tag));
+                    if !keeps {
+                        let _ = rows.delete_element(index);
+                    } else if at != authored {
+                        write_index(&mut row, "location", at);
                     }
                 }
             }
@@ -102,21 +102,21 @@ fn finish(tag: &mut TagFile, game: GameId, present: impl Fn(TagReferenceAt<'_>) 
     }
     if game == GameId::Halo2 {
         // Halo 2 0x6C56E0: an effect whose authored events take no time.
-        if let Some(mut flags) = root.field_mut("flags") {
-            if let Some(mut value) = flags.as_ref().value() {
-                value.set_flag_bit(1, instantaneous);
-                let _ = flags.set(value);
-            }
+        if let Some(mut flags) = root.field_mut("flags")
+            && let Some(mut value) = flags.as_ref().value()
+        {
+            value.set_flag_bit(1, instantaneous);
+            let _ = flags.set(value);
         }
         compact_h2_locations(&mut root);
     }
     remap_event(&mut root, "loop start event", &event_map);
     remap_event(&mut root, "loop stop event", &event_map);
     remap_sound(&mut root, &event_map);
-    if let Some(mut field) = root.field_mut("looping sounds") {
-        if let Some(mut sounds) = field.as_block_mut() {
-            sounds.for_each_element_mut(|mut sound| remap_sound(&mut sound, &event_map));
-        }
+    if let Some(mut field) = root.field_mut("looping sounds")
+        && let Some(mut sounds) = field.as_block_mut()
+    {
+        sounds.for_each_element_mut(|mut sound| remap_sound(&mut sound, &event_map));
     }
     if matches!(game, GameId::Halo4 | GameId::Halo2Amp) && root.as_ref().real_or("global size scale", 1.0) < 1e-4 {
         write(&mut root, "global size scale", TagFieldData::Real(1.0));
@@ -182,25 +182,25 @@ fn compact_h2_locations(root: &mut TagStructMut<'_>) {
             write_index(root, "location", new);
         }
     }
-    if let Some(mut field) = root.field_mut("events") {
-        if let Some(mut events) = field.as_block_mut() {
-            events.for_each_element_mut(|mut event| {
-                for name in USES {
-                    if let Some(mut field) = event.field_mut(name) {
-                        if let Some(mut rows) = field.as_block_mut() {
-                            rows.for_each_element_mut(&mut remap);
-                        }
-                    }
+    if let Some(mut field) = root.field_mut("events")
+        && let Some(mut events) = field.as_block_mut()
+    {
+        events.for_each_element_mut(|mut event| {
+            for name in USES {
+                if let Some(mut field) = event.field_mut(name)
+                    && let Some(mut rows) = field.as_block_mut()
+                {
+                    rows.for_each_element_mut(&mut remap);
                 }
-            });
-        }
+            }
+        });
     }
-    if let Some(mut field) = root.field_mut("locations") {
-        if let Some(mut locations) = field.as_block_mut() {
-            for (at, used) in used.into_iter().enumerate().rev() {
-                if !used {
-                    let _ = locations.delete_element(at);
-                }
+    if let Some(mut field) = root.field_mut("locations")
+        && let Some(mut locations) = field.as_block_mut()
+    {
+        for (at, used) in used.into_iter().enumerate().rev() {
+            if !used {
+                let _ = locations.delete_element(at);
             }
         }
     }
@@ -230,10 +230,10 @@ fn remap_sound(holder: &mut TagStructMut<'_>, map: &[Option<usize>]) {
 
 fn write_index(holder: &mut TagStructMut<'_>, field: &str, index: Option<usize>) {
     let index = index.and_then(|index| i64::try_from(index).ok()).unwrap_or(-1);
-    if let Some(mut field) = holder.field_mut(field) {
-        if let Some(value) = field.as_ref().value().and_then(|value| value.with_int(index)) {
-            let _ = field.set(value);
-        }
+    if let Some(mut field) = holder.field_mut(field)
+        && let Some(value) = field.as_ref().value().and_then(|value| value.with_int(index))
+    {
+        let _ = field.set(value);
     }
 }
 

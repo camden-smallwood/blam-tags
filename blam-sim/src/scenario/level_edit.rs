@@ -125,6 +125,8 @@ const LOADED_ONCE: [(ScenarioParts, &str); 8] = [
 /// Parts the zone set's PVS and the portals are made of.
 const ZONES: ScenarioParts = ScenarioParts::BSPS.or(ScenarioParts::ZONE_SETS).or(ScenarioParts::PVS);
 
+type DecoratorUpdate = (Option<PlacedDecorators>, Vec<(BspIndex, u16)>);
+
 impl LoadedLevel {
     /// The level after `changes`, which are all changes since this one was
     /// made. `Err`: a changed tag cannot be read, or the job was cancelled;
@@ -393,7 +395,7 @@ impl LoadedLevel {
         level: &Level,
         changes: &[TagChange],
         parts: ScenarioParts,
-    ) -> Result<(Option<PlacedDecorators>, Vec<(BspIndex, u16)>), LevelError> {
+    ) -> Result<DecoratorUpdate, LevelError> {
         let rules = tags.rules().decorators;
         let held = &self.assembly.decorators;
         // A set's own tag, its model or its texture is none of the scenario's.
@@ -928,7 +930,7 @@ mod tests {
 
         let mut version = scenario.layers[row.source.layer()].version.clone();
         let mut edited = |level: &LoadedLevel, before: &TagFile, after: &TagFile| -> ScenarioChange {
-            open_document(&kit, &open, &key.group.to_be_bytes(), key.name.as_str(), after.clone());
+            open_document(&kit, &open, key.group.to_be_bytes(), key.name.as_str(), after.clone());
             let to = kit.tags().raw(&key).expect("the document").version;
             let from = std::mem::replace(&mut version, to.clone());
             let change = TagChange { tag: key.clone(), from, to, parts: ChangedParts::between(before, after, 64), cause: ChangeCause::Edit, settled: true };

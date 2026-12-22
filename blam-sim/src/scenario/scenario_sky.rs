@@ -195,6 +195,7 @@ pub enum DefaultSkyRule {
 
 /// The light Reach keeps for a level without a sky: the direction to it and
 /// its color (0x1421BC69C, 0x1421BC6DC).
+#[allow(clippy::approx_constant, reason = "preserve the original fallback direction's exact components")]
 pub const REACH_BUILTIN_LIGHT: ([f32; 3], [f32; 3]) = ([-0.1228, -0.6964, 0.7071], [4.660, 3.947, 3.601]);
 
 /// The sky whose light a place in `cluster` of `bsp` takes without a

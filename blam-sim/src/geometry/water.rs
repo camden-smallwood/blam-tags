@@ -139,11 +139,11 @@ const HALO3: WaterRules = WaterRules {
 };
 
 /// `None`: the game has no water parts.
-fn water_rules(game: GameId) -> Option<&'static WaterRules> {
+fn water_rules(game: GameId) -> Option<WaterRules> {
     match game {
-        GameId::Halo3 | GameId::Halo3Odst => Some(&HALO3),
-        GameId::HaloReach => Some(&water_reach::REACH),
-        GameId::Halo4 | GameId::Halo2Amp => Some(&water_halo4::HALO4),
+        GameId::Halo3 | GameId::Halo3Odst => Some(HALO3),
+        GameId::HaloReach => Some(water_reach::REACH),
+        GameId::Halo4 | GameId::Halo2Amp => Some(water_halo4::HALO4),
         GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
     }
 }
@@ -177,7 +177,7 @@ pub fn displacement_reach(part: &WaterPart) -> f32 {
 
 // ------------------------------------------------------------------ reading
 
-fn has_water(rules: &WaterRules, bsp: &LoadedBsp) -> bool {
+fn has_water(rules: WaterRules, bsp: &LoadedBsp) -> bool {
     match rules.listed {
         ListedParts::Flagged => !bsp.structure.water.is_empty(),
         ListedParts::Started => (0..bsp.geometry.len()).any(|mesh| bsp.geometry.mesh(mesh).is_some_and(|mesh| flagged_parts(mesh).next().is_some())),
@@ -199,7 +199,7 @@ fn drawn_part(mesh: &GeometryMesh, number: u16) -> Option<(&GeometryPiece, &Rend
 
 /// The tag whose `per mesh temporary` holds the BSP's water, and the name of
 /// its render geometry.
-fn water_tag(rules: &WaterRules, level: &Level, bsp: &LoadedBsp, tags: &Tags) -> Option<(TagSkim, &'static str)> {
+fn water_tag(rules: WaterRules, level: &Level, bsp: &LoadedBsp, tags: &Tags) -> Option<(TagSkim, &'static str)> {
     let of_lightmap = match (rules.listed, bsp.geometry.source) {
         (ListedParts::Flagged, _) | (ListedParts::Started, GeometrySource::Structure) => false,
         (ListedParts::Started, GeometrySource::LightmapCopy | GeometrySource::PerVertexSet) => true,
@@ -215,7 +215,7 @@ fn water_tag(rules: &WaterRules, level: &Level, bsp: &LoadedBsp, tags: &Tags) ->
     Some((tags.noted(tags.skim(reference))?, "render geometry"))
 }
 
-fn read_bsp(rules: &WaterRules, level: &Level, bsp: &LoadedBsp, tags: &Tags, out: &mut Vec<WaterPart>) {
+fn read_bsp(rules: WaterRules, level: &Level, bsp: &LoadedBsp, tags: &Tags, out: &mut Vec<WaterPart>) {
     let Some((tag, name)) = water_tag(rules, level, bsp, tags) else { return };
     let root = tag.root();
     let geometry = root.field(name).and_then(|field| field.as_struct());
@@ -355,7 +355,7 @@ impl Reads for RawVertexFields {
 
 impl MeshWater {
     /// Empty lists where the tag has no `raw water data`.
-    fn read(rules: &WaterRules, raw: &TagStruct<'_>, tags: &Tags) -> Self {
+    fn read(rules: WaterRules, raw: &TagStruct<'_>, tags: &Tags) -> Self {
         let Some(water) = block(raw, "raw water data").and_then(|data| data.element(0)) else {
             return Self { indices: Vec::new(), vertices: Vec::new(), raw: Vec::new() };
         };
@@ -381,7 +381,7 @@ impl MeshWater {
     }
 
     /// The part's triangles, and how many look-ups led nowhere.
-    fn triangles(&self, rules: &WaterRules, piece: &GeometryPiece, part: &RenderMeshPart, start: u32) -> (Vec<[WaterCorner; 3]>, usize) {
+    fn triangles(&self, rules: WaterRules, piece: &GeometryPiece, part: &RenderMeshPart, start: u32) -> (Vec<[WaterCorner; 3]>, usize) {
         let view = piece.view();
         let mut missing = 0;
         // No more than the mesh has: a broken count must not ask for memory.
@@ -415,7 +415,7 @@ impl MeshWater {
         (triangles, missing)
     }
 
-    fn mesh_corner(&self, rules: &WaterRules, view: RenderMeshView<'_>, vertex: u32) -> WaterCorner {
+    fn mesh_corner(&self, rules: WaterRules, view: RenderMeshView<'_>, vertex: u32) -> WaterCorner {
         let raw = self.raw.get(vertex as usize).copied().unwrap_or_default();
         let (binormal, water_scale) = match rules.raw {
             RawVertexValue::None => (view.binormal(vertex), 0.0),
@@ -438,7 +438,7 @@ impl MeshWater {
 
 /// [`WaterRules::raw`] of every raw vertex of the mesh. A binormal is repaired
 /// as the game's load repairs the raw vertices before it reads them.
-fn raw_values(rules: &WaterRules, raw: &TagStruct<'_>, tags: &Tags) -> Vec<[f32; 3]> {
+fn raw_values(rules: WaterRules, raw: &TagStruct<'_>, tags: &Tags) -> Vec<[f32; 3]> {
     if rules.raw == RawVertexValue::None {
         return Vec::new();
     }

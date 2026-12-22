@@ -248,6 +248,7 @@ fn seam_identifiers(root: &TagStruct<'_>) -> Vec<[i32; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::structures::structure_bsp_constants::ClusterReference;
     use blam_tags::math::RealPoint3d;
 
     fn portal(door: bool) -> Portal {

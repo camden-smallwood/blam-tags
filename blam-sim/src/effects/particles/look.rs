@@ -333,13 +333,14 @@ pub(crate) fn read_particle_mesh(tag: &TagFile) -> Result<Arc<[Vec<blam_tags::Pa
     let meshes =
         blam_tags::particle_model_meshes(tag, "particle_model").map_err(|error| error.to_string())?;
     let triangles = |mesh: &blam_tags::ParticleObjectMesh| {
-        mesh.indices
-            .chunks_exact(3)
-            .filter_map(|triangle| {
+        let (triangles, _) = mesh.indices.as_chunks::<3>();
+        triangles
+            .iter()
+            .filter_map(|&[a, b, c]| {
                 Some([
-                    *mesh.vertices.get(triangle[0] as usize)?,
-                    *mesh.vertices.get(triangle[1] as usize)?,
-                    *mesh.vertices.get(triangle[2] as usize)?,
+                    *mesh.vertices.get(a as usize)?,
+                    *mesh.vertices.get(b as usize)?,
+                    *mesh.vertices.get(c as usize)?,
                 ])
             })
             .flatten()
@@ -483,7 +484,7 @@ fn particle_postprocess(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<Pa
     }
     Some(ParticleLook {
         billboard,
-        still_moves: still_particles_move(&rules, billboard),
+        still_moves: still_particles_move(rules, billboard),
         flip_u: flagged("random u mirror"),
         flip_v: flagged("random v mirror"),
         random_rotation: flagged("random starting rotation"),

@@ -136,6 +136,7 @@ mod tests {
         assert_eq!(baked.blocks.len(), 1);
         assert_eq!(baked.blocks[0].mesh_starts, [0, 0]);
         assert_eq!(baked.instances.len(), count * 16);
-        assert!(baked.instances.chunks_exact(16).all(|plant| plant[7] == 1));
+        let (instances, _) = baked.instances.as_chunks::<16>();
+        assert!(instances.iter().all(|plant| plant[7] == 1));
     }
 }

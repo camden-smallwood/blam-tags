@@ -36,10 +36,10 @@ fn quads(lightning: &CeLightningDefinition) -> usize {
         right: [1.0, 0.0, 0.0],
         up: [0.0, 0.0, 1.0],
     };
-    let sprite = SpriteAt { look: &lightning.look, image: 0, key: PartKey { run: 0, slot: 0 }, center: [0.0; 3], cluster: None };
+    let sprite = SpriteAt { view: &view, look: &lightning.look, image: 0, key: PartKey { run: 0, slot: 0 }, center: [0.0; 3], cluster: None };
     let frames: Vec<_> = (0..lightning.markers.len()).map(|at| translation([at as f32, 0.0, 0.0])).collect();
     let mut quads = Vec::new();
-    lightning.quads(&[1.0; 4], &[[1.0; 3]; 4], &frames, &view, 1, &sprite, &mut quads);
+    lightning.quads(&[1.0; 4], &[[1.0; 3]; 4], &frames, 1, &sprite, &mut quads);
     quads.len()
 }
 

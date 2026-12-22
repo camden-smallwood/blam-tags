@@ -889,7 +889,7 @@ impl LensFlareDefinition {
     /// [`RunningFlare::sprites_at_input`](crate::effects::flare_world::RunningFlare::sprites_at_input)
     /// when their results differ.
     pub fn sprites(&self, input: &FlareInput, functions: FunctionsAt<'_>, view: &View, time: f64, share: f32, out: &mut Vec<FlareSprite>) {
-        self.sprites_read_by(input, Some(functions), view, time, share, share, out);
+        self.sprites_read_by(input, Some(functions), view, time, [share; 2], out);
     }
 
     /// [`Self::sprites`], `functions` none for a flare that reads no object.
@@ -899,11 +899,10 @@ impl LensFlareDefinition {
         functions: Option<FunctionsAt<'_>>,
         view: &View,
         time: f64,
-        share: f32,
-        outer: f32,
+        shares: [f32; 2],
         out: &mut Vec<FlareSprite>,
     ) {
-        let (share, outer) = if self.flags.no_occlusion_test { (1.0, 1.0) } else { (share, outer) };
+        let [share, outer] = if self.flags.no_occlusion_test { [1.0; 2] } else { shares };
         if share <= 0.0 && (self.rules.math != FlareMath::Halo2 || outer <= 0.0) {
             return;
         }

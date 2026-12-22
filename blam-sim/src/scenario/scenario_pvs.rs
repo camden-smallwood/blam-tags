@@ -661,7 +661,7 @@ mod tests {
         let pvs = repair(Some(&stale), &inputs, &bsps, None, None).expect("Halo 3 has a zone set PVS");
         assert_eq!(pvs.skies, rebuilt);
         assert_eq!(pvs.checksums, [270_403_843]);
-        assert_eq!(pvs.device_maps, [map.clone()], "the door map is kept");
+        assert_eq!(pvs.device_maps.as_slice(), std::slice::from_ref(&map), "the door map is kept");
         assert_eq!(pvs.row(at(0, 0)), Some(vec![at(0, 0), at(0, 1), at(0, 2)]));
 
         let made = repair(None, &inputs, &bsps, None, None).expect("a missing PVS is made");

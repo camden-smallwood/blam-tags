@@ -175,11 +175,11 @@ impl UnitHolds {
         let mut layer = |id: ClipRef, mask: Option<bool>, center: Option<usize>| -> Result<(), String> {
             let overlay = clips.load(chain, id)?;
             let mut nodes = chain.node_map(id.graph, &self.nodes);
-            if let Some(left) = mask {
-                if let Some(author) = chain.graphs.get(usize::from(id.graph)) {
-                    let keep: Vec<_> = (0..usize::from(overlay.nodes)).map(|node| author.left_arm.get(node).copied().unwrap_or_default() == left).collect();
-                    nodes = Arc::new(nodes.masked(&keep));
-                }
+            if let Some(left) = mask
+                && let Some(author) = chain.graphs.get(usize::from(id.graph))
+            {
+                let keep: Vec<_> = (0..usize::from(overlay.nodes)).map(|node| author.left_arm.get(node).copied().unwrap_or_default() == left).collect();
+                nodes = Arc::new(nodes.masked(&keep));
             }
             let clock = center.map_or(PlaybackClock::Loop, |frame| {
                 let last = usize::from(overlay.frames.saturating_sub(1)).max(1);

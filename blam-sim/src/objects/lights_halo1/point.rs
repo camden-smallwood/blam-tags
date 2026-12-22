@@ -21,8 +21,8 @@ pub fn point_light_rows<'a>(lights: impl IntoIterator<Item = &'a CeLitLight>, ce
         }
     }
     let mut rows = [[0.0; 4]; CE_POINT_LIGHT_ROWS];
-    for (place, (light, _)) in rows.chunks_exact_mut(3).zip(slots.into_iter().flatten()) {
-        place.copy_from_slice(&light.point_rows());
+    for (place, (light, _)) in rows.as_chunks_mut::<3>().0.iter_mut().zip(slots.into_iter().flatten()) {
+        *place = light.point_rows();
     }
     rows
 }

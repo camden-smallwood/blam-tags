@@ -54,14 +54,14 @@ use blam_tags::math::{RealMatrix4x3, RealPoint3d, RealVector3d};
 
 use crate::physics::collision_bsp::{BspHit, CollisionBspModel, CollisionSurface, CollisionTestFlags};
 use crate::physics::collision_instanced_geometry::{InstanceHit, to_local, to_world};
-use crate::physics::collisions::{BspCollision, LeafLocator, NO_CLUSTER};
+use crate::physics::collisions::{BspCollision, NO_CLUSTER};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::cluster_partitions::{engine_point, structure_clusters_in_sphere};
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_runtime_decals_halo1::{DecalBasis, DecalClip, DecalRandom, DecalSheet, decal_cluster, decal_geometry, halo1_decal_polygon_fan, postprocess_decal_bounds, surface_plane};
 pub use crate::structures::structure_runtime_decals_halo1::decal_direction;
-use crate::structures::structures::tag_ref_field;
+use crate::structures::structures::owned;
 use crate::tag_files::Tags;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 use crate::visibility::visibility_collection::PortalGraph;
@@ -143,7 +143,7 @@ impl Halo2DecalDefinition {
             let c = root.read_rgb(name);
             [c.red, c.green, c.blue]
         };
-        let bitmap = tag_ref_field(root, "bitmap");
+        let bitmap = root.reference("bitmap").map(owned);
         let sheet = bitmap.as_ref().and_then(|bitmap| tags.noted(DecalSheet::read(tags, bitmap))).unwrap_or_default();
         Halo2DecalDefinition {
             tag: r,
@@ -151,7 +151,7 @@ impl Halo2DecalDefinition {
             kind: root.read_int_any("type").unwrap_or(0) as u8,
             layer: root.read_int_any("layer").unwrap_or(0) as u8,
             max_overlapping: root.read_int_any("max overlapping count").unwrap_or(0) as u16,
-            next: tag_ref_field(root, "next decal in chain"),
+            next: root.reference("next decal in chain").map(owned),
             radius: bounds("radius"),
             radius_overlap_rejection: root.read_real("radius overlap rejection").unwrap_or(0.0),
             color: (rgb("color lower bounds"), rgb("color upper bounds")),
@@ -237,7 +237,7 @@ pub fn halo2_decal_definitions_add(p: &Tags, out: &mut HashMap<String, Halo2Deca
             Ok(def) => def,
             Err(e) => {
                 warnings.push(format!("decal {}: {e}", r.path));
-                out.insert(key, Halo2DecalDefinition { tag: r.clone(), ..Halo2DecalDefinition::default() }.postprocessed());
+                out.insert(key, Halo2DecalDefinition { tag: r, ..Halo2DecalDefinition::default() }.postprocessed());
                 continue;
             }
         };
@@ -665,44 +665,8 @@ pub fn halo2_effect_decal_new(
     out
 }
 
-// Effects' decals in a level (from Baboon's next/games/halo2/effect_decals,
-// H2-FX-AUDIT): the decals the started effects' `decal` parts make on the
-// level clock (`effect_generate_part` MCC halo2_mcc_tool `0x7CEB90` →
-// `decal_new` `0x7D54C0`), placed by [`halo2_effect_decal_new`]. Each stands
-// for its lifetime ([`Halo2DecalLife`]); `[deviation]` when [`MOST_DECALS`]
-// stand the oldest gives way to a new one, and passes are made for the first
-// [`EFFECT_DECAL_HORIZON`] seconds of the level clock, a part's first
-// [`MOST_DECALS`] at most.
-
 /// The decal array's datums (`decals_initialize` `0x7DA090`: `0x400`).
 pub const MOST_DECALS: usize = 0x400;
-
-/// How far along the level clock passes are made (module doc).
-pub const EFFECT_DECAL_HORIZON: f32 = 3600.0;
-
-/// The seed of the decals' own stream (the game's global stream stand-in).
-const DECAL_STREAM_SEED: u32 = 0x0DEC_A15E;
-
-/// One effect decal: its mesh and when it stands.
-#[derive(Debug, Clone)]
-pub struct H2LevelEffectDecal {
-    pub mesh: Halo2DecalMesh,
-    /// Level clock seconds it is made at, and is gone at (infinite: never).
-    pub born: f32,
-    pub dies: f32,
-    /// Which of the parts given made it.
-    pub part: usize,
-}
-
-/// One object's decal part as the level places it.
-pub struct H2DecalPartAt<'a> {
-    pub part: &'a crate::effects::decals_halo2::H2EffectDecal,
-    /// The object's placement and rest-pose rows.
-    pub transform: [f32; 12],
-    pub rows: Option<&'a [[f32; 4]]>,
-    /// The effect's A and B scales at rest.
-    pub scale: [f32; 2],
-}
 
 /// When each of `made` (its birth and its lifetime, 0 for good; in the order
 /// made) is gone: at the end of its lifetime, or before it when one more is
@@ -720,39 +684,6 @@ pub fn effect_decal_windows(made: &[(f32, f32)]) -> Vec<f32> {
         standing.push_back(at);
     }
     dies
-}
-
-/// Every decal `parts` make over the horizon (module doc), with the decal
-/// tags `definitions` holds.
-pub fn place_effect_decals(level: &Level, definitions: &HashMap<String, Halo2DecalDefinition>, parts: &[H2DecalPartAt<'_>]) -> Vec<H2LevelEffectDecal> {
-    // Every pass, in time order.
-    let mut passes: Vec<(f32, usize, u32)> = Vec::new();
-    for (at, part) in parts.iter().enumerate() {
-        for (pass, born) in part.part.onsets(EFFECT_DECAL_HORIZON, MOST_DECALS).into_iter().enumerate() {
-            passes.push((born, at, pass as u32));
-        }
-    }
-    passes.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    let mut random = DecalRandom(DECAL_STREAM_SEED);
-    let mut recent = Halo2DecalRecent::default();
-    let mut made: Vec<(f32, usize, Halo2DecalMesh)> = Vec::new();
-    for (born, at, pass) in passes {
-        let H2DecalPartAt { part, transform, rows, scale } = &parts[at];
-        let (position, forward) = crate::render::render_view::posed_on(part.node, part.position, part.forward, *rows);
-        let origin = blam_tags::math::matrix_math::transform_point(transform, position);
-        let forward = blam_tags::math::real_math::unit_or_unchanged(blam_tags::math::matrix_math::transform_vector(transform, forward));
-        let Some(roll) = part.roll(pass, *scale, forward) else { continue };
-        let request = Halo2EffectDecalRequest {
-            definition: TagReference { group: Some(u32::from_be_bytes(*b"deca")), path: part.decal.clone() },
-            origin,
-            velocity: roll.velocity,
-            radius_modifier: roll.radius_modifier,
-            time: born,
-        };
-        made.extend(halo2_effect_decal_new(level, definitions, &request, &mut random, &mut recent).into_iter().map(|mesh| (born, at, mesh)));
-    }
-    let lives: Vec<(f32, f32)> = made.iter().map(|(born, _, mesh)| (*born, mesh.life.lifetime)).collect();
-    made.into_iter().zip(effect_decal_windows(&lives)).map(|((born, part, mesh), dies)| H2LevelEffectDecal { mesh, born, dies, part }).collect()
 }
 
 #[cfg(test)]

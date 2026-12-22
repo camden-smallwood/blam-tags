@@ -188,10 +188,10 @@ pub fn kit_equippables(tags: &Tags) -> Arc<[Equippable]> {
             let path = entry.path();
             if kind.is_dir() {
                 pending.push(path);
-            } else if kind.is_file() && path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("weapon")) {
-                if let Ok(relative) = path.strip_prefix(root) {
-                    files.push(relative.with_extension("").to_string_lossy().replace('/', "\\"));
-                }
+            } else if kind.is_file() && path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("weapon"))
+                && let Ok(relative) = path.strip_prefix(root)
+            {
+                files.push(relative.with_extension("").to_string_lossy().replace('/', "\\"));
             }
         }
     }

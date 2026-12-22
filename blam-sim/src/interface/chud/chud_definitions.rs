@@ -935,7 +935,7 @@ enum TemplateData {
     States(Option<States>),
     Placements(Vec<Placement>),
     Animations(Option<(chud::ChudWidgetAnimationBlock, chud::ChudWidgetAnimationBlock)>),
-    Render(Option<Render>),
+    Render(Option<Box<Render>>),
     Datasource(Option<String>),
 }
 
@@ -968,7 +968,7 @@ impl RuntimeTag for HudTemplate {
                     if report.missing.contains_key("render_data/alpha_blend_mode") {
                         render.blend.clear();
                     }
-                    render
+                    Box::new(render)
                 });
                 TemplateData::Render(render)
             }
@@ -991,7 +991,7 @@ impl RuntimeTag for HudTemplate {
             TemplateData::Animations(blocks) => blocks.as_ref().map_or(0, |(boot, active)| {
                 boot.animation_tag.path.capacity() + active.animation_tag.path.capacity()
             }),
-            TemplateData::Render(render) => render.as_ref().map_or(0, render_heap_bytes),
+            TemplateData::Render(render) => render.as_deref().map_or(0, |render| size_of::<Render>() + render_heap_bytes(render)),
             TemplateData::Datasource(source) => source.as_ref().map_or(0, String::capacity),
         }
     }
@@ -1012,9 +1012,9 @@ struct Animations {
 }
 
 impl Reader<'_> {
-    fn template(&self, reference: Option<&TagReference>, group: &[u8; 4]) -> Option<Arc<HudTemplate>> {
+    fn template(&self, reference: Option<&TagReference>, group: [u8; 4]) -> Option<Arc<HudTemplate>> {
         let path = &reference.filter(|reference| !reference.path.is_empty())?.path;
-        self.tags.runtime::<HudTemplate>((group, path.as_str()), &()).ok()
+        self.tags.runtime::<HudTemplate>((u32::from_be_bytes(group), path.as_str()), &()).ok()
     }
 
     fn animation(&self, reference: &TagReference) -> Option<Arc<HudAnimation>> {
@@ -1085,21 +1085,21 @@ impl Reader<'_> {
     fn reach_base(&self, base: &chud::ChudWidgetBase3, shared: Base) -> Base {
         use chud::ChudWidgetBase3BaseFlags as Flag;
         let states = base.state_data.first().and_then(|data| {
-            let template = self.template(data.state_data_template.as_ref(), b"wsdt");
+            let template = self.template(data.state_data_template.as_ref(), *b"wsdt");
             match template.as_deref() {
                 Some(HudTemplate(TemplateData::States(states))) => states.clone(),
                 _ => data.state_data.as_ref()?.first().map(read_states),
             }
         });
         let placements = base.placement_data.first().map(|data| {
-            let template = self.template(data.placement_data_template.as_ref(), b"wpdt");
+            let template = self.template(data.placement_data_template.as_ref(), *b"wpdt");
             match template.as_deref() {
                 Some(HudTemplate(TemplateData::Placements(placements))) => placements.clone(),
                 _ => read_placements(data.placement_data.as_deref().unwrap_or_default(), false),
             }
         });
         let animations = base.animation_data.first().and_then(|data| {
-            let template = self.template(data.animation_data_template.as_ref(), b"wadt");
+            let template = self.template(data.animation_data_template.as_ref(), *b"wadt");
             let (boot, active) = match template.as_deref() {
                 Some(HudTemplate(TemplateData::Animations(blocks))) => {
                     let (boot, active) = blocks.as_ref()?;
@@ -1113,9 +1113,9 @@ impl Reader<'_> {
             Some(self.animations(Some(boot), Some(active)))
         });
         let render = base.render_data.first().and_then(|data| {
-            let template = self.template(data.render_data_template.as_ref(), b"wrdt");
+            let template = self.template(data.render_data_template.as_ref(), *b"wrdt");
             match template.as_deref() {
-                Some(HudTemplate(TemplateData::Render(render))) => render.clone(),
+                Some(HudTemplate(TemplateData::Render(render))) => render.as_deref().cloned(),
                 _ => data.render_data.as_ref()?.first().map(read_render),
             }
         });

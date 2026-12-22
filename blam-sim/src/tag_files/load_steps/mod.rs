@@ -160,16 +160,19 @@ fn name_gap(game: GameId, step: &LoadStep, gap: &str) {
 }
 
 /// A row whose function changes the tag.
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "lets the const load-step tables use four-byte group literals directly")]
 const fn tag(group: &[u8; 4], part: &'static str, address: u64, change: StepFn) -> LoadStep {
     LoadStep { group: *group, part, address, verdict: Verdict::Tag(change) }
 }
 
 /// A row done in a definition.
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "lets the const load-step tables use four-byte group literals directly")]
 const fn form(group: &[u8; 4], part: &'static str, address: u64, function: &'static str) -> LoadStep {
     LoadStep { group: *group, part, address, verdict: Verdict::Form(function) }
 }
 
 /// A row that writes nothing we read.
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "lets the const load-step tables use four-byte group literals directly")]
 const fn no_effect(group: &[u8; 4], part: &'static str, address: u64, writes: &'static str) -> LoadStep {
     LoadStep { group: *group, part, address, verdict: Verdict::NoEffect(writes) }
 }

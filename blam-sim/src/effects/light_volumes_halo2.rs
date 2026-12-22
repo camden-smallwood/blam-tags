@@ -4,8 +4,6 @@
 use blam_tags::{TagFunction, TagLoadError, TagStruct};
 use blam_tags_definitions::runtime::TagReference;
 
-use crate::tag_files::tag_fields::elements;
-use crate::tag_files::tag_fields::has_flag;
 use crate::math::function_definitions::function_of;
 use crate::effects::effect_world::CarriedNow;
 use crate::effects::light_volumes::VolumeQuad;
@@ -65,7 +63,7 @@ pub struct H2Volume {
 pub fn first_volume_flag(volumes: &[TagStruct<'_>], wanted: &str) -> bool {
     volumes
         .first()
-        .is_some_and(|volume| has_flag(*volume, "flags", wanted))
+        .is_some_and(|volume| volume.has_flag("flags", wanted))
 }
 
 /// What a `light_volume` tag gives each volume placed from it.
@@ -86,7 +84,7 @@ pub(super) fn read_light_volume_halo2(cx: &BuildContext<'_>) -> Result<H2VolumeD
     let glow = read_glow(cx);
     let root = tag.root();
     let real = |name: &str| root.read_real(name).unwrap_or(0.0);
-    let volumes = elements(root, "volumes");
+    let volumes = root.elements("volumes");
     let scaled_by_marker = first_volume_flag(&volumes, "scaled by marker");
     let not_scaled_by_duration = first_volume_flag(&volumes, "not scaled by event duration");
     let volumes: Vec<H2Volume> = volumes
@@ -115,8 +113,8 @@ fn read_volume(
     volume: TagStruct<'_>,
     glow: Option<&TagImage>,
 ) -> Option<H2Volume> {
-    let flagged = |wanted: &str| has_flag(volume, "flags", wanted);
-    let aspect = elements(volume, "aspect").first().and_then(|aspect| {
+    let flagged = |wanted: &str| volume.has_flag("flags", wanted);
+    let aspect = volume.elements("aspect").first().and_then(|aspect| {
         Some(VolumeAspect {
             along: function_of(*aspect, "along axis")?,
             across: function_of(*aspect, "away from axis")?,
@@ -428,15 +426,27 @@ impl H2VolumeDefinition {
         if brightness <= 0.0 {
             return;
         }
+        let draw = VolumeDraw { origin, forward, marker_scale: scale, tint_by: tint, brightness, to_eye, unit_eye };
         for (image, volume) in (0..).zip(&self.volumes) {
-            self.volume_quads(volume, image, origin, forward, scale, tint, brightness, to_eye, unit_eye, view, quads);
+            volume.quads(image, &draw, view, quads);
         }
     }
+}
 
-    fn volume_quads(
-        &self, volume: &H2Volume, image: u16, origin: [f32; 3], forward: [f32; 3], marker_scale: f32,
-        tint_by: [f32; 3], brightness: f32, to_eye: [f32; 3], unit_eye: [f32; 3], view: &ViewFrame, quads: &mut Vec<VolumeQuad>,
-    ) {
+struct VolumeDraw {
+    origin: [f32; 3],
+    forward: [f32; 3],
+    marker_scale: f32,
+    tint_by: [f32; 3],
+    brightness: f32,
+    to_eye: [f32; 3],
+    unit_eye: [f32; 3],
+}
+
+impl H2Volume {
+    fn quads(&self, image: u16, draw: &VolumeDraw, view: &ViewFrame, quads: &mut Vec<VolumeQuad>) {
+        let &VolumeDraw { origin, forward, marker_scale, tint_by, brightness, to_eye, unit_eye } = draw;
+        let volume = self;
         let facing_cosine = dot(unit_eye, forward).abs();
         let facing = 1.0
             - volume

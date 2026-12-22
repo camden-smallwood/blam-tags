@@ -121,11 +121,11 @@ impl ClothWorld {
                     continue;
                 }
                 let step_flag = step.ticks() > 0 && run.sleep.tick();
-                if let Some(running) = &mut run.flag {
-                    if step_flag {
-                        running.update(flag, &run.attachments, cx.around, cx.moment.time, step.seconds() as f32);
-                        dirty = true;
-                    }
+                if let Some(running) = &mut run.flag
+                    && step_flag
+                {
+                    running.update(flag, &run.attachments, cx.around, cx.moment.time, step.seconds() as f32);
+                    dirty = true;
                 }
                 let wake = run.sleep.wake(visible);
                 if visible && (wake || run.flag.is_none()) {

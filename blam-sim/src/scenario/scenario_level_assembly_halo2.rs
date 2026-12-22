@@ -136,7 +136,7 @@ pub(super) fn halo2_level_assembly(job: &mut AssemblyJob<'_>) -> Result<Halo2Lev
 
     out.global_lighting = level_global_lighting(level, tags);
     if steps.decorators {
-        out.decorators = level.scenario.halo2_decorators.clone();
+        out.decorators.clone_from(&level.scenario.halo2_decorators);
     }
     job.done("global lighting and decorators")?;
 

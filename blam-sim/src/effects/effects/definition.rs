@@ -398,7 +398,7 @@ impl RuntimeTag for EffectDefinition {
             must_be_deterministic: must_be_deterministic(cx, game)?,
             dark_casings: false,
         };
-        let locations = root.elements("locations").iter().map(|location| EffectLocation::read(*location, game, &flags)).collect();
+        let locations = root.elements("locations").iter().map(|location| EffectLocation::read(*location, game, flags)).collect();
         // `effect_postprocess` (X 0x831F5C58): a scale of nothing is none.
         let size_scale = match root.real_or("global size scale", 1.0) {
             size if size < 1e-4 => 1.0,
@@ -471,7 +471,7 @@ fn must_be_deterministic(cx: &BuildContext<'_>, game: GameId) -> Result<bool, Ta
 }
 
 impl EffectLocation {
-    fn read(location: TagStruct<'_>, game: GameId, flags: &EffectFlags) -> Self {
+    fn read(location: TagStruct<'_>, game: GameId, flags: EffectFlags) -> Self {
         let marker = location.string_id("marker name").to_owned();
         let rule = *MarkerRule::of(game, MarkerUse::EffectLocation);
         // Later games' `root` is the object's own place where the model has no
@@ -919,7 +919,7 @@ fn collect_event_effects<'a>(holder: TagStruct<'a>, inside: Inside<'a>, found: &
                 let trigger = trigger_of(name, inside);
                 let mut marker = marker_beside(holder, name);
                 if marker.is_empty() && matches!(trigger, EffectTrigger::Fire { .. }) {
-                    marker = inside.barrel_marker.to_owned();
+                    inside.barrel_marker.clone_into(&mut marker);
                 }
                 NamedEffect { field: name.to_owned(), tag: named(tag), marker, trigger }
             }));

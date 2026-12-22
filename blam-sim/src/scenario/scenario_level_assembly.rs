@@ -850,7 +850,7 @@ fn scenario_light(level: &Level, index: u32, volume: &LightPlacement, tags: &Tag
     let marched = light_find_valid_point(&|point| level.cluster_at(point), placed.position, placed.target);
     let (point, offset) = marched.unwrap_or((placed.position, 0.0));
     let search = LightSearch { point, bounds: light.bounds(&placed, point, offset), falls_back: light.falls_back, owner: None, end: None };
-    let mut light = tag_light(&light, placed, search, tag, flare, LightSource::Scenario(index), None);
+    let mut light = tag_light(&light, &placed, search, tag, flare, LightSource::Scenario(index), None);
     light.cinematic_only = volume.data.cinematic_only;
     if volume.data.lightmap_only || !lights_the_level {
         light.kind = LevelLightKind::Uber;
@@ -876,13 +876,13 @@ fn marker_lights<'a>(bsp: &'a LoadedBsp, tags: &'a Tags) -> impl Iterator<Item =
             LightSearch { point: placed.position, bounds: light.bounds(&placed, placed.position, 0.0), falls_back: light.falls_back, owner: None, end: None };
         let source = LightSource::Marker { bsp: bsp.index, marker: index as u32 };
         let flare = definition.flare().map(|flare| flare.tag.clone());
-        Some(tag_light(&light, placed, search, tag, flare, source, Some(bsp.index)))
+        Some(tag_light(&light, &placed, search, tag, flare, source, Some(bsp.index)))
     })
 }
 
 fn tag_light(
     light: &TagLight<'_>,
-    placed: Standing,
+    placed: &Standing,
     search: LightSearch,
     tag: &TagReference,
     flare: Option<TagReference>,

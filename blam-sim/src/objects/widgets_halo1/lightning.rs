@@ -8,7 +8,6 @@ use blam_tags::TagStruct;
 use crate::effects::classic_effects::{CeSprite, CeSpriteLook};
 use crate::math::random_math_halo1::CeRandom;
 use crate::objects::antennas::reference;
-use crate::render::render_view::ViewFrame;
 use crate::tag_files::tag_fields::function_slot_of;
 use super::{SpriteAt, additive};
 
@@ -118,7 +117,6 @@ impl CeLightningDefinition {
         outputs: &[f32; 4],
         change_colors: &[[f32; 3]; 4],
         frames: &[[f32; 12]],
-        view: &ViewFrame,
         seed: u32,
         sprite: &SpriteAt<'_>,
         quads: &mut Vec<CeSprite>,
@@ -161,7 +159,7 @@ impl CeLightningDefinition {
                             brightness_scale,
                             tint,
                         };
-                        self.strip(&points, look, view, random.next(), sprite, quads);
+                        self.strip(&points, look, random.next(), sprite, quads);
                         fresh = true;
                     }
                     continue;
@@ -178,7 +176,7 @@ impl CeLightningDefinition {
                 points.resize(start + steps + 1, end);
                 let along: [f32; 3] =
                     std::array::from_fn(|axis| end.place[axis] - points[start].place[axis]);
-                let across = nonzero_unit(cross(along, view.forward)).unwrap_or([0.0, 0.0, 1.0]);
+                let across = nonzero_unit(cross(along, sprite.view.forward)).unwrap_or([0.0, 0.0, 1.0]);
                 let mut amplitude = 1.0;
                 for level in 1..=marker.octaves {
                     let half = 1usize << (marker.octaves - level);
@@ -213,11 +211,11 @@ impl CeLightningDefinition {
         &self,
         points: &[BoltPoint],
         look: BoltLook,
-        view: &ViewFrame,
         start_u: f32,
         sprite: &SpriteAt<'_>,
         quads: &mut Vec<CeSprite>,
     ) {
+        let view = sprite.view;
         let BoltLook {
             thickness_scale,
             brightness_scale,

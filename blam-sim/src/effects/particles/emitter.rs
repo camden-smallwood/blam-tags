@@ -566,34 +566,6 @@ fn turn_of(yaw: f32, pitch: f32) -> [[f32; 3]; 3] {
     euler_basis(RealEulerAngles3d { yaw, pitch, roll: 0.0 })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn emitter_pointing(ends: [[f32; 3]; 2], share: f32) -> Emitter {
-        let constant = |value: f32| ParticleProperty::fixed(value).expect("a constant");
-        let direction = ParticleProperty { ends, ..constant(share) };
-        Emitter { direction, ..Emitter::for_test() }
-    }
-
-    /// Two opposite angles meet halfway in the turn between them, where two
-    /// directions meet in a point.
-    #[test]
-    fn each_games_direction_goes_its_own_way_between_its_ends() {
-        let level = ([0.0; 3], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-        let forward = |ends, share, blend| emitter_pointing(ends, share).frame(blend, level, &ParticleState::default()).1[0];
-        let near = |got: [f32; 3], want: [f32; 3]| got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-4);
-        let quarter = std::f32::consts::FRAC_PI_2;
-        let half = std::f32::consts::FRAC_1_SQRT_2;
-        let angles = [[quarter, 0.0, 0.0], [0.0; 3]];
-        assert!(near(forward(angles, 0.0, DirectionBlend::Turns), [0.0, 1.0, 0.0]));
-        assert!(near(forward(angles, 0.5, DirectionBlend::Turns), [half, half, 0.0]));
-        let vectors = [[1.0, 0.0, 0.0], [0.0, 3.0, 0.0]];
-        let straight = forward(vectors, 0.5, DirectionBlend::Straight);
-        assert!(near(straight, clamped_unit([0.5, 1.5, 0.0])), "{straight:?}");
-    }
-}
-
 #[cfg(any(test, feature = "test-support"))]
 impl Emitter {
     /// A sprayer with every property at a constant: it makes one particle a
@@ -644,5 +616,33 @@ impl Emitter {
             update_terms: None,
             bounding_radius: 0.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn emitter_pointing(ends: [[f32; 3]; 2], share: f32) -> Emitter {
+        let constant = |value: f32| ParticleProperty::fixed(value).expect("a constant");
+        let direction = ParticleProperty { ends, ..constant(share) };
+        Emitter { direction, ..Emitter::for_test() }
+    }
+
+    /// Two opposite angles meet halfway in the turn between them, where two
+    /// directions meet in a point.
+    #[test]
+    fn each_games_direction_goes_its_own_way_between_its_ends() {
+        let level = ([0.0; 3], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let forward = |ends, share, blend| emitter_pointing(ends, share).frame(blend, level, &ParticleState::default()).1[0];
+        let near = |got: [f32; 3], want: [f32; 3]| got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-4);
+        let quarter = std::f32::consts::FRAC_PI_2;
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let angles = [[quarter, 0.0, 0.0], [0.0; 3]];
+        assert!(near(forward(angles, 0.0, DirectionBlend::Turns), [0.0, 1.0, 0.0]));
+        assert!(near(forward(angles, 0.5, DirectionBlend::Turns), [half, half, 0.0]));
+        let vectors = [[1.0, 0.0, 0.0], [0.0, 3.0, 0.0]];
+        let straight = forward(vectors, 0.5, DirectionBlend::Straight);
+        assert!(near(straight, clamped_unit([0.5, 1.5, 0.0])), "{straight:?}");
     }
 }

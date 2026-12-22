@@ -11,10 +11,10 @@
 //! - In loose tags tool's `create_mesh_water_vertex_buffer` (0x140B168C0,
 //!   `geometry/geometry_definitions.cpp`) makes the records: for the mesh's
 //!   first `water indices start` count parts, each asserted a water surface,
-//!   every index `i` of the part takes the raw vertex `raw indices[index start
-//!   + i]` and the `base texcoord` of `raw water vertices[raw water
-//!   indices[water indices start[part] + i]]`. It refuses a mesh without
-//!   16-bit `raw indices` ("more than 64K vertices").
+//!   every index `i` of the part takes the raw vertex at
+//!   `raw indices[index start + i]` and the `base texcoord` of the raw water
+//!   vertex at `raw water indices[water indices start[part] + i]`.
+//!   It refuses a mesh without 16-bit `raw indices` ("more than 64K vertices").
 
 use blam_tags::render_geometry::{VertexFormat, VertexTable};
 

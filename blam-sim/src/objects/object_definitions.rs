@@ -505,7 +505,7 @@ fn read_distances(
     model_root.map_or(ObjectDistances::None, |root| ObjectDistances::read(root, &sphere, game))
 }
 
-fn read_attachments(object: &TagStruct<'_>, game: GameId) -> Vec<ObjectAttachment> {
+pub(crate) fn read_attachments(object: &TagStruct<'_>, game: GameId) -> Vec<ObjectAttachment> {
     let read = |(index, element): (u16, TagStruct<'_>)| {
         let scale = |field: &str| match game {
             // One of the four outputs, `A out` to `D out`.

@@ -417,38 +417,38 @@ fn flat_slots(tags: &Tags, root: TagStruct<'_>) -> Vec<ResourceSlot> {
 /// One field of `new split resources`: the group it takes and the block of
 /// its layers per BSP (Halo 3 and ODST; Reach's tags have no such block).
 struct SplitSlot {
-    group: &'static [u8; 4],
+    group: [u8; 4],
     primary: &'static str,
     bsp_layers: Option<&'static str>,
 }
 
-const fn split(group: &'static [u8; 4], primary: &'static str, bsp_layers: Option<&'static str>) -> SplitSlot {
+const fn split(group: [u8; 4], primary: &'static str, bsp_layers: Option<&'static str>) -> SplitSlot {
     SplitSlot { group, primary, bsp_layers }
 }
 
 /// Halo 3's and ODST's order; the last two are Reach's alone.
 const SPLIT_SLOTS: [SplitSlot; 21] = [
-    split(b"*cen", "scenery resource", Some("scenery per-bsp resources")),
-    split(b"*ipd", "biped resource", Some("biped per-bsp resources")),
-    split(b"*ehi", "vehicle resource", None),
-    split(b"*qip", "equipment resource", None),
-    split(b"*eap", "weapon resource", None),
-    split(b"*sce", "sound scenery resource", None),
-    split(b"*igh", "light resource", None),
-    split(b"dgr*", "device resource", Some("device per-bsp resources")),
-    split(b"*fsc", "effect scenery", None),
-    split(b"dec*", "decal resource", Some("decal per-bsp resources")),
-    split(b"cin*", "cutscene data resource", None),
-    split(b"trg*", "trigger volume resource", None),
-    split(b"clu*", "cluster data resource", None),
-    split(b"/**/", "comment flag resource", None),
-    split(b"*rea", "creature resource", None),
-    split(b"sslt", "structure lighting resource", None),
-    split(b"dc*s", "decorator resource", Some("decorator per-bsp resources")),
-    split(b"sky*", "sky reference resource", None),
-    split(b"cub*", "cubemap reference resource", None),
-    split(b"prf*", "performance reference resource", None),
-    split(b"dmp*", "dumpling reference resource", None),
+    split(*b"*cen", "scenery resource", Some("scenery per-bsp resources")),
+    split(*b"*ipd", "biped resource", Some("biped per-bsp resources")),
+    split(*b"*ehi", "vehicle resource", None),
+    split(*b"*qip", "equipment resource", None),
+    split(*b"*eap", "weapon resource", None),
+    split(*b"*sce", "sound scenery resource", None),
+    split(*b"*igh", "light resource", None),
+    split(*b"dgr*", "device resource", Some("device per-bsp resources")),
+    split(*b"*fsc", "effect scenery", None),
+    split(*b"dec*", "decal resource", Some("decal per-bsp resources")),
+    split(*b"cin*", "cutscene data resource", None),
+    split(*b"trg*", "trigger volume resource", None),
+    split(*b"clu*", "cluster data resource", None),
+    split(*b"/**/", "comment flag resource", None),
+    split(*b"*rea", "creature resource", None),
+    split(*b"sslt", "structure lighting resource", None),
+    split(*b"dc*s", "decorator resource", Some("decorator per-bsp resources")),
+    split(*b"sky*", "sky reference resource", None),
+    split(*b"cub*", "cubemap reference resource", None),
+    split(*b"prf*", "performance reference resource", None),
+    split(*b"dmp*", "dumpling reference resource", None),
 ];
 
 /// The fields of `new split resources` in the order `game` merges them.
@@ -457,8 +457,8 @@ const SPLIT_SLOTS: [SplitSlot; 21] = [
 fn split_order(game: GameId) -> Vec<&'static SplitSlot> {
     let mut order: Vec<&'static SplitSlot> = SPLIT_SLOTS.iter().collect();
     if game == GameId::HaloReach {
-        let place = |order: &[&SplitSlot], group: &[u8; 4]| order.iter().position(|slot| slot.group == group);
-        if let (Some(sound), Some(cluster)) = (place(&order, b"*sce"), place(&order, b"clu*")) {
+        let place = |order: &[&SplitSlot], group: [u8; 4]| order.iter().position(|slot| slot.group == group);
+        if let (Some(sound), Some(cluster)) = (place(&order, *b"*sce"), place(&order, *b"clu*")) {
             // Taking sound out moves cluster data one down, so its old place
             // is the one behind it.
             let slot = order.remove(sound);
@@ -474,7 +474,7 @@ fn split_slots(tags: &Tags, root: TagStruct<'_>, game: GameId) -> Vec<ResourceSl
     let Some(resources) = resources.and_then(|first| first.elements("new split resources").into_iter().next()) else { return Vec::new() };
     let mut slots = Vec::new();
     for slot in split_order(game) {
-        let group = u32::from_be_bytes(*slot.group);
+        let group = u32::from_be_bytes(slot.group);
         // ODST 0x14034ED20 checks the allowed group of a slot: the fields
         // copied from the tag are the slot's, not the group's, so a tag of
         // another group would be read with the wrong layout.
@@ -557,7 +557,7 @@ mod tests {
 
     #[test]
     fn reach_merges_sound_scenery_after_cluster_data() {
-        let groups = |game| split_order(game).iter().map(|slot| *slot.group).collect::<Vec<_>>();
+        let groups = |game| split_order(game).iter().map(|slot| slot.group).collect::<Vec<_>>();
         let halo3 = groups(GameId::Halo3);
         assert_eq!(halo3[5], *b"*sce");
         assert_eq!(halo3[12], *b"clu*");

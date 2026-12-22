@@ -571,7 +571,7 @@ mod tests {
         }
         let inputs = LevelInputs { scenario, selection: None, creation: CreationOptions::default(), previous: None, threads: 4 };
         let level = LoadedLevel::load(&tags, &inputs).expect("03a loads");
-        let mut states = ObjectStates::new(Arc::clone(&level.objects), ObjectClips::new(&tags));
+        let mut states = ObjectStates::new(Arc::clone(&level.objects), &ObjectClips::new(&tags));
         let collision = ObjectCollision::new(&level.objects, &states, &tags);
         println!("03a: {} objects collide; notes {:?}", collision.placed.len(), tags.report().notes().iter().take(5).collect::<Vec<_>>());
         let crates: Vec<ObjectIndex> = level

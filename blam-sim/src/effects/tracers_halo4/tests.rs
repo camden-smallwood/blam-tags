@@ -107,7 +107,7 @@ fn a_tracer_reads_fractional_time_and_live_scales() {
         age: 42.0,
         made_by_effect: true,
     };
-    let state = trail(1.0, None).state(&now, now.time, [0.1, 0.2], 0.75, 5.0, 3.0, 4.0);
+    let state = trail(1.0, None).state(&now, [0.1, 0.2], 0.75, 5.0, 3.0, 4.0);
     assert_eq!([state.game_time, state.system_age, state.effect_a, state.effect_b], [0.25, 0.75, 0.5, 1.0]);
 }
 

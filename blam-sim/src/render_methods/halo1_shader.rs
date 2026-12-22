@@ -924,9 +924,10 @@ fn water_postprocess(reader: &mut ShaderReader<'_, '_>, root: TagStruct<'_>) -> 
     }
     // The weights divide by each pair's sum, so a pair of zeros counts its
     // second in full (0x622740).
-    for pair in ripples.chunks_exact_mut(2) {
-        if pair[0].contribution == 0.0 && pair[1].contribution == 0.0 {
-            pair[1].contribution = 1.0;
+    let (pairs, _) = ripples.as_chunks_mut::<2>();
+    for [first, second] in pairs {
+        if first.contribution == 0.0 && second.contribution == 0.0 {
+            second.contribution = 1.0;
         }
     }
     Ok(Halo1WaterShader {

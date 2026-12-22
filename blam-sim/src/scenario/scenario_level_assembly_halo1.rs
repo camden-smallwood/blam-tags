@@ -478,7 +478,8 @@ impl Halo1LevelAssembly {
         self.bsps.iter().find(|b| b.index == index)
     }
 
-    fn cluster(&self, c: ClusterReference) -> Option<(&Halo1BspAssembly, &Halo1Cluster)> {
+    /// A cluster and the active BSP that contains it.
+    pub fn cluster(&self, c: ClusterReference) -> Option<(&Halo1BspAssembly, &Halo1Cluster)> {
         let b = self.bsp(c.bsp)?;
         Some((b, b.clusters.get(usize::from(c.cluster))?))
     }

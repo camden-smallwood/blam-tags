@@ -863,7 +863,7 @@ impl<'a> Preparation<'a> {
         plan.lineage = input.lineage;
         plan.source = ResourceStamp::source_of(tags.kit().store().id());
         plan.settings = settings.clone();
-        plan.water = input.water.clone();
+        plan.water.clone_from(&input.water);
         // Halo 3's multiplayer cache load (`Halo3MultiplayerMix`) changes the
         // classes before any sound plays. An object opened alone has no
         // scenario: that load's `scnr` is `NONE`.
@@ -1684,7 +1684,7 @@ mod tests {
     fn an_opened_object_is_planned_and_taken_over() {
         let open = OpenTags::default();
         let kit = documents_in(GameId::Halo3, &open);
-        open_document(&kit, &open, b"scen", "objects\\radio", humming_scenery());
+        open_document(&kit, &open, *b"scen", "objects\\radio", humming_scenery());
         let definition = TagReference { group: Some(u32::from_be_bytes(*b"scen")), path: "objects\\radio".to_owned() };
         let plan = |previous: Option<&Arc<SoundPlan>>| {
             let tags = kit.tags();
@@ -1709,7 +1709,7 @@ mod tests {
         assert!(Arc::ptr_eq(&second.owners[0], owner));
 
         let looping = TagFile::new(definitions_root().join(GameId::Halo3.as_str()).join("sound_looping.json")).expect("the looping sound definition");
-        open_document(&kit, &open, b"lsnd", "sound\\hum", looping);
+        open_document(&kit, &open, *b"lsnd", "sound\\hum", looping);
         let repaired = plan(Some(&second));
         assert!(repaired.loops.get(&missing.name).is_some());
         assert!(matches!(repaired.reads.get(&missing), Some(blam_tags::TagVersion::Document { .. })));

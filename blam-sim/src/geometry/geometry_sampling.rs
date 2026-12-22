@@ -488,11 +488,11 @@ struct SampleRules {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MaterialRule {
     /// The first triangle that lies in a part.
-    FirstTriangle,
+    TriangleOrder,
     /// The same, passing over parts without a material.
-    FirstTriangleWithMaterial,
+    MaterialInTriangleOrder,
     /// The first part with a material that holds any of the triangles.
-    FirstPart,
+    MaterialInPartOrder,
 }
 
 /// Which of [`LightmapBsp::per_instance_uvs`] an instance has.
@@ -510,13 +510,13 @@ impl SampleRules {
         let (material, texcoords) = match game {
             // Their collision surfaces name no drawn triangles: a ray of
             // theirs finds its triangle through the leaf it ends in.
-            GameId::HaloCe | GameId::Halo2 => (MaterialRule::FirstTriangle, InstanceTexcoords::None),
+            GameId::HaloCe | GameId::Halo2 => (MaterialRule::TriangleOrder, InstanceTexcoords::None),
             // H3 0x1404640A0.
-            GameId::Halo3 | GameId::Halo3Odst => (MaterialRule::FirstTriangleWithMaterial, InstanceTexcoords::ByBlock),
+            GameId::Halo3 | GameId::Halo3Odst => (MaterialRule::MaterialInTriangleOrder, InstanceTexcoords::ByBlock),
             // Reach 0x1405275D0.
-            GameId::HaloReach | GameId::CampaignEvolved => (MaterialRule::FirstTriangle, InstanceTexcoords::ByInstance),
+            GameId::HaloReach | GameId::CampaignEvolved => (MaterialRule::TriangleOrder, InstanceTexcoords::ByInstance),
             // H4 0x140597140.
-            GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => (MaterialRule::FirstPart, InstanceTexcoords::ByInstance),
+            GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => (MaterialRule::MaterialInPartOrder, InstanceTexcoords::ByInstance),
         };
         Self { material, texcoords }
     }
@@ -572,11 +572,11 @@ pub fn render_method_of(game: GameId, parts: &[RenderMeshPart], triangles: impl 
 fn part_material(rule: MaterialRule, parts: &[RenderMeshPart], mut triangles: impl Iterator<Item = u32> + Clone) -> Option<Option<u16>> {
     let material = |part: &RenderMeshPart| Some(part.material_index).filter(|&material| material != u16::MAX);
     match rule {
-        MaterialRule::FirstTriangle => triangles.find_map(|triangle| parts.iter().find(|part| holds(part, triangle)).map(material)),
-        MaterialRule::FirstTriangleWithMaterial => {
+        MaterialRule::TriangleOrder => triangles.find_map(|triangle| parts.iter().find(|part| holds(part, triangle)).map(material)),
+        MaterialRule::MaterialInTriangleOrder => {
             triangles.find_map(|triangle| parts.iter().filter(|part| holds(part, triangle)).find_map(material)).map(Some)
         }
-        MaterialRule::FirstPart => {
+        MaterialRule::MaterialInPartOrder => {
             parts.iter().filter(|part| triangles.clone().any(|triangle| holds(part, triangle))).find_map(material).map(Some)
         }
     }

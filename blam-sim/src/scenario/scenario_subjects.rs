@@ -35,7 +35,7 @@ use blam_tags::game::GameId;
 use blam_tags::math::matrix_math::{euler_basis, rotation_to_angles};
 use blam_tags::math::real_math::{cross, dot};
 use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealQuaternion, RealVector3d};
-use blam_tags::{TagBlock, TagFieldData, TagFieldDefinition, TagFieldType, TagStruct, TagStructDefinition, clean_field_name};
+use blam_tags::{TagFieldData, TagFieldDefinition, TagFieldType, TagStruct, TagStructDefinition, clean_field_name};
 use blam_tags_definitions::runtime::TagReference;
 
 use crate::objects::object_placement::ObjectType;
@@ -1313,7 +1313,7 @@ fn read_row(
     let mut absent: Vec<String> = Vec::new();
     let mut defaulted: Vec<String> = Vec::new();
     let mut index = ElementIndex::default();
-    walk(block, count, first, &row.block[1..], 0, &mut index, &mut absent, &mut |e, index| {
+    walk(block.iter().take(count), first, &row.block[1..], 0, &mut index, &mut absent, &mut |e, index| {
         let element = read_element(row, e, *index, source, names, &palette, &mut misses);
         for field in &element.defaulted {
             note(&mut defaulted, &format!("{element_path}/{field}"));
@@ -1329,12 +1329,11 @@ fn read_row(
 
 type Visit<'v, 'a> = dyn FnMut(TagStruct<'a>, &ElementIndex) + 'v;
 
-/// Every element under `block` (at `path` from the tag root) through the
+/// Every element under the block at `path` from the tag root through the
 /// remaining hops. A hop the tag's own layout lacks is an older layout's
 /// absence, noted in `absent` by its full path.
 fn walk<'a>(
-    block: TagBlock<'a>,
-    count: usize,
+    elements: impl Iterator<Item = TagStruct<'a>>,
     path: &str,
     rest: &[&'static str],
     depth: usize,
@@ -1343,17 +1342,17 @@ fn walk<'a>(
     visit: &mut Visit<'_, 'a>,
 ) {
     let Some((hop, deeper)) = rest.split_first() else {
-        for (i, e) in block.iter().take(count).enumerate() {
+        for (i, e) in elements.enumerate() {
             index.set(depth, i as u32);
             visit(e, &*index);
         }
         return;
     };
     let inner_path = format!("{path}/{hop}");
-    for (i, e) in block.iter().take(count).enumerate() {
+    for (i, e) in elements.enumerate() {
         index.set(depth, i as u32);
         match e.field_path(hop).and_then(|f| f.as_block()) {
-            Some(inner) => walk(inner, inner.len(), &inner_path, deeper, depth + 1, index, absent, visit),
+            Some(inner) => walk(inner.iter(), &inner_path, deeper, depth + 1, index, absent, visit),
             None => note(absent, &inner_path),
         }
     }

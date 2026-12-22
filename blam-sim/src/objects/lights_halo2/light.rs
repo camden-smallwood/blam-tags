@@ -372,12 +372,12 @@ impl H2LightDefinition {
     /// `around` is its bounding sphere there. None while it does not count, and
     /// for one that no pass draws, though the game counts that one among the
     /// lights a view chooses from.
-    fn lit_as(&self, shape: Shape, place: [[f32; 3]; 3], around: BoundingSphere, shine: Shine) -> Option<H2LitLight> {
+    fn lit_as(&self, shape: Shape, place: [[f32; 3]; 3], around: BoundingSphere, shine: &Shine) -> Option<H2LitLight> {
         if self.dynamic_envmap_only || around.radius <= UNSET {
             return None;
         }
         let [position, forward, up] = place;
-        let Shine { diffuse, specular, brightness, size } = shine;
+        let Shine { diffuse, specular, brightness, size } = *shine;
         let size_sphere = shape.size_sphere(place, around, size);
         let [color, specular] = [diffuse, specular].map(|color| color.map(|channel| channel * brightness));
         match shape {
@@ -410,7 +410,7 @@ impl H2LightDefinition {
     pub(crate) fn lit(&self, now: &CarriedNow<'_>, key: PartKey) -> Option<H2LitLight> {
         let (_, shine) = self.carried_shine(now, key)?;
         let shape = if self.sphere { Shape::Sphere(self.radius.max(self.specular_radius)) } else { Shape::Frustum(self.frustum.clone()?) };
-        self.lit_as(shape, place_of(now), self.reach(now), shine)
+        self.lit_as(shape, place_of(now), self.reach(now), &shine)
     }
 
     fn carried_shine(&self, now: &CarriedNow<'_>, key: PartKey) -> Option<(Values, Shine)> {
@@ -431,7 +431,7 @@ impl H2LightDefinition {
         let bounds = light.search.bounds;
         let around = BoundingSphere { radius: bounds.radius.max(self.bounding_radius), ..bounds };
         let shine = self.shine(Values::PLACED, time, level_animation_code(light))?;
-        self.lit_as(shape, [light.position, light.forward, light.up], around, shine)
+        self.lit_as(shape, [light.position, light.forward, light.up], around, &shine)
     }
 
     /// `shape`, the tag's own or the `custom geometry` of a placement

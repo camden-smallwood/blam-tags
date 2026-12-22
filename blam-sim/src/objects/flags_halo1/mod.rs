@@ -8,7 +8,7 @@
 use blam_tags::math::real_math::{cross, length};
 use crate::effects::surroundings::Surroundings;
 use crate::math::random_math_halo1::CeRandom;
-use crate::objects::antennas::spring::step_point;
+use crate::objects::antennas::spring::{POINT_RADIUS, step_point};
 use crate::objects::cloth::ClothVertex;
 use crate::physics::point_physics::{PhysicsConstants, PointPhysicsDefinition};
 use crate::tag_files::tag_options_halo1::ce_options;
@@ -18,7 +18,6 @@ use std::sync::Arc;
 pub(crate) mod geometry;
 
 pub(crate) const SETTLE: f32 = 5.0;
-const POINT_RADIUS: f32 = 0.02;
 const NEIGHBOURS: [(isize, isize); 3] = [(-1, 0), (0, 1), (0, -1)];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -135,7 +134,7 @@ impl RunningFlag {
                 } = self.points[index];
                 let mut place = old;
                 flag.physics.push(&mut velocity, force, POINT_RADIUS, around.medium(place), constants, dt);
-                step_point(&flag.physics, &mut place, &mut velocity, POINT_RADIUS, around, constants, time, dt);
+                step_point(&flag.physics, &mut place, &mut velocity, around, constants, time, dt);
                 if x != 0 || pinned[y].is_none() {
                     let mut total = 0.0;
                     let mut sum = [0.0f32; 3];
@@ -190,7 +189,7 @@ pub(crate) fn mesh<'a>(flag: &CeFlagShape, running: &'a RunningFlag) -> impl Ite
     let (width, height) = (usize::from(flag.width), usize::from(flag.height));
     let place = move |x: usize, y: usize| running.points[x * height + y].place;
     (0..width)
-        .flat_map(|x| (0..height).map(move |y| (x, y)))
+        .flat_map(move |x| (0..height).map(move |y| (x, y)))
         .map(move |(x, y)| {
             let (cx, cy) = (x.min(width - 2), y.min(height - 2));
             let origin = place(cx, cy);

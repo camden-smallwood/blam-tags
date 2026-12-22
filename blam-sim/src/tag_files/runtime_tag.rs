@@ -884,19 +884,19 @@ mod tests {
     fn a_form_is_made_again_when_a_load_steps_missing_input_appears_or_changes() {
         let open = OpenTags::default();
         let kit = documents_in(GameId::Halo3, &open);
-        open_document(&kit, &open, OWN.0, OWN.1, bitmap());
+        open_document(&kit, &open, *OWN.0, OWN.1, bitmap());
         let before = kit.tags().runtime::<Beside>(OWN, &OTHER).unwrap();
         let over = kit.tags().runtime::<Over>(OWN, &()).unwrap();
         assert!(!before.found);
         assert!(Arc::ptr_eq(&before, &over.0));
         assert!(Arc::ptr_eq(&over, &kit.tags().runtime::<Over>(OWN, &()).unwrap()), "nothing changed");
 
-        open_document(&kit, &open, OWN.0, OTHER, bitmap());
+        open_document(&kit, &open, *OWN.0, OTHER, bitmap());
         assert!(kit.tags().runtime::<Beside>(OWN, &OTHER).unwrap().found);
         assert!(kit.tags().runtime::<Over>(OWN, &()).unwrap().0.found, "an input of an input");
         assert_eq!(kit.forms().stats().built, 4);
 
-        open_document(&kit, &open, OWN.0, OTHER, bitmap());
+        open_document(&kit, &open, *OWN.0, OTHER, bitmap());
         let changed = kit.tags();
         assert!(changed.runtime::<Over>(OWN, &()).unwrap().0.found);
         assert_eq!(changed.finish().len(), 2);
@@ -909,9 +909,9 @@ mod tests {
     fn a_rebuilt_form_that_is_the_same_is_the_old_one() {
         let open = OpenTags::default();
         let kit = documents_in(GameId::Halo3, &open);
-        open_document(&kit, &open, OWN.0, OWN.1, bitmap());
+        open_document(&kit, &open, *OWN.0, OWN.1, bitmap());
         let before = kit.tags().runtime::<Beside>(OWN, &OTHER).unwrap();
-        open_document(&kit, &open, OWN.0, OWN.1, bitmap());
+        open_document(&kit, &open, *OWN.0, OWN.1, bitmap());
         for _ in 0..2 {
             let tags = kit.tags();
             assert!(Arc::ptr_eq(&before, &tags.runtime::<Beside>(OWN, &OTHER).unwrap()));
@@ -926,7 +926,7 @@ mod tests {
     fn a_form_that_asks_for_itself_is_an_error() {
         let open = OpenTags::default();
         let kit = documents_in(GameId::Halo3, &open);
-        open_document(&kit, &open, OWN.0, OWN.1, bitmap());
+        open_document(&kit, &open, *OWN.0, OWN.1, bitmap());
         assert!(matches!(kit.tags().runtime::<Around>(OWN, &()), Err(TagLoadError::Cyclic { .. })));
     }
 
@@ -934,7 +934,7 @@ mod tests {
     fn threads_that_ask_for_one_form_build_it_once() {
         let open = OpenTags::default();
         let kit = documents_in(GameId::Halo3, &open);
-        open_document(&kit, &open, OWN.0, OWN.1, bitmap());
+        open_document(&kit, &open, *OWN.0, OWN.1, bitmap());
         let together = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
             for _ in 0..8 {
@@ -952,7 +952,7 @@ mod tests {
     fn the_budget_lets_go_only_of_what_nobody_holds() {
         let open = OpenTags::default();
         let kit = documents_in(GameId::Halo3, &open);
-        open_document(&kit, &open, OWN.0, OWN.1, bitmap());
+        open_document(&kit, &open, *OWN.0, OWN.1, bitmap());
         let held = kit.tags().runtime::<Beside>(OWN, &OTHER).unwrap();
         assert_eq!(kit.forms().stats().kept, 1);
         kit.forms().trim(0);

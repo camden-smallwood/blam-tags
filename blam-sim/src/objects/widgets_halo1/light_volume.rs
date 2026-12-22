@@ -11,7 +11,6 @@ use blam_tags::math::real_math::dot;
 use blam_tags::TagStruct;
 use crate::effects::classic_effects::{CeSprite, CeSpriteLook};
 use crate::objects::antennas::reference;
-use crate::render::render_view::ViewFrame;
 use crate::tag_files::runtime_tag::BuildContext;
 use crate::tag_files::tag_fields::function_slot_of;
 use super::{SpriteAt, additive};
@@ -114,9 +113,10 @@ impl CeLightVolumeDefinition {
     /// `light_volume_submit` and `light_volume_render`: sprites along the
     /// marker, brighter as it faces the camera the way the tag says.
     pub(super) fn quads(
-        &self, outputs: &[f32; 4], active: [bool; 4], origin: [f32; 3], forward: [f32; 3],
-        view: &ViewFrame, sprite: &SpriteAt<'_>, out: &mut Vec<CeSprite>,
+        &self, outputs: &[f32; 4], active: [bool; 4], forward: [f32; 3],
+        sprite: &SpriteAt<'_>, out: &mut Vec<CeSprite>,
     ) {
+        let (origin, view) = (sprite.center, sprite.view);
         let length = dot(forward, forward).sqrt().max(0.0001);
         let forward = forward.map(|axis| axis / length);
         let value = self.source.map(|slot| outputs[slot]);

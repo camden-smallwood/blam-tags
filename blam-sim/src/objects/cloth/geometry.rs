@@ -30,7 +30,8 @@ impl ClothWorld {
         // The Halo CE flag shader controls back-face culling. Submitting a
         // second set of flag triangles would double blend a two-sided shader.
         if definition.flag.is_none() {
-            indices.extend(definition.indices.chunks_exact(3).rev().flat_map(|face| {
+            let (faces, _) = definition.indices.as_chunks::<3>();
+            indices.extend(faces.iter().rev().flat_map(|face| {
                 [face[2] + count, face[1] + count, face[0] + count]
             }));
         }

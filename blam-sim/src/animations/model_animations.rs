@@ -16,6 +16,7 @@ use super::animation_pose::NodeMap;
 use crate::math::random_math::Random;
 use crate::models::render_model_markers::RenderModelPreviewNode;
 use crate::objects::object_placement::ObjectType;
+use crate::tag_files::Tags;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
 const ANY: &str = "any";
@@ -93,7 +94,7 @@ impl RuntimeTag for AnimationGraphChain {
         let mut root_only = false;
         for depth in 1..=MAX_PARENTS {
             let Some(path) = parent.take() else { break };
-            let key = cx.key((cx.key().group, path.as_str()))?;
+            let key = Tags::key(cx, (cx.key().group, path.as_str()))?;
             if !seen.insert(key.clone()) {
                 cx.note(format!("{path}: circular parent animation graph"));
                 break;
@@ -136,7 +137,7 @@ impl RuntimeTag for AnimationGraphChain {
 
     fn heap_bytes(&self) -> usize {
         self.graphs.capacity() * size_of::<Arc<ModelAnimationGraph>>()
-            + self.names.iter().map(|(name, _)| size_of::<(String, ClipRef)>() + name.capacity()).sum::<usize>()
+            + self.names.keys().map(|name| size_of::<(String, ClipRef)>() + name.capacity()).sum::<usize>()
             + self.listed.len() * size_of::<ClipRef>()
             + self.groups.capacity() * size_of::<(ClipRef, (u8, u16))>()
             + self.merged.as_ref().map_or(0, |merged| mode_bytes(&merged.modes))
@@ -387,7 +388,7 @@ impl AnimationGraphChain {
             && self.graphs.len() == old.graphs.len()
             && self.graphs.iter().zip(&old.graphs).all(|(current, old)| Arc::ptr_eq(current, old))
             && self.facial.len() == old.facial.len()
-            && self.facial.iter().zip(&old.facial).all(|(current, old)| match (current, old) {
+            && self.facial.iter().zip(old.facial.iter()).all(|(current, old)| match (current, old) {
                 (Some(current), Some(old)) => Arc::ptr_eq(current, old),
                 (None, None) => true,
                 (Some(_), None) | (None, Some(_)) => false,

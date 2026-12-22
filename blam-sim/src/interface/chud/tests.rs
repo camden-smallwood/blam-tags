@@ -339,13 +339,13 @@ fn a_ce_hud_form_tracks_a_missing_child_that_appears() {
     })).unwrap();
     let open = OpenTags::default();
     let kit = documents_in(GameId::HaloCe, &open);
-    open_document(&kit, &open, b"wphi", "parent", parent);
+    open_document(&kit, &open, *b"wphi", "parent", parent);
     let first = hud(&kit.tags(), b"wphi", "parent", ScreenMode::FullscreenWide);
     assert!(first.collections.is_empty());
 
     let mut child = TagFile::new(&schema).unwrap();
     child.root_mut().field_path_mut("number elements").unwrap().as_block_mut().unwrap().add_element();
-    open_document(&kit, &open, b"wphi", "child", child);
+    open_document(&kit, &open, *b"wphi", "child", child);
     let second = hud(&kit.tags(), b"wphi", "parent", ScreenMode::FullscreenWide);
     let fields = second.collections[0].widgets[0].base.fields_at.as_ref().unwrap();
     assert_eq!(fields.hud.as_deref(), Some("child"));

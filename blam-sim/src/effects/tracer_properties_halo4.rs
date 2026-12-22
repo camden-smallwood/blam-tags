@@ -41,7 +41,7 @@ pub const APPEARANCE_FLAGS: [(&str, u32); 6] = [
 pub fn read_appearance_flags(element: blam_tags::TagStruct<'_>) -> u32 {
     APPEARANCE_FLAGS
         .iter()
-        .filter(|(name, _)| crate::tag_files::tag_fields::has_flag(element, "appearance flags", name))
+        .filter(|(name, _)| element.has_flag("appearance flags", name))
         .fold(0, |packed, (_, bit)| packed | bit)
 }
 

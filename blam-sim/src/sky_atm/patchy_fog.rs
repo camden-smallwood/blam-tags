@@ -32,13 +32,13 @@ use blam_tags::TagStruct;
 use blam_tags::math::RealQuaternion;
 use blam_tags::math::matrix_math::{matrix3x3_rotation_to_quaternion, quaternion_to_euler_angles};
 use blam_tags::math::real_math::{Aabb, cross, dot, unit_or_unchanged};
+use blam_tags::render_method::GlobalSortLayer;
 use blam_tags_definitions::runtime::TagReference;
 
 use super::atmosphere::{LevelAtmosphere, SettingWeights, accumulate, dense_weights};
 use super::atmosphere_fog_reach::PatchyFog;
 use super::patchy_fog_halo4::Halo4PatchyFog;
 use super::sky_rules::{PatchyAdvance, SkyRules};
-use crate::render::render_quads::GlobalSortLayer;
 use crate::render::render_view::View;
 use crate::scenario::scenario_zone_sets::BspSelection;
 use crate::scenario::scenario_zone_state::{Level, LoadedLevel};
@@ -651,7 +651,7 @@ pub fn planar_fogs(level: &Level, tags: &Tags) -> Vec<PlanarFog> {
             let fog = planar_fog_read(design as u16, index as u16, fog, tags);
             // `render` refuses an appearance of NONE and a vertex count that is
             // not a whole number of triangles.
-            let drawable = fog.appearance.is_some() && fog.vertices.len() >= 3 && fog.vertices.len() % 3 == 0;
+            let drawable = fog.appearance.is_some() && fog.vertices.len() >= 3 && fog.vertices.len().is_multiple_of(3);
             if drawable && fog.test_points().any(|p| level.cluster_at(p).is_some()) {
                 out.push(fog);
             }

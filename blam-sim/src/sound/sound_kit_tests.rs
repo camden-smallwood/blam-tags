@@ -46,9 +46,9 @@ use crate::tag_files::test_kits::kit;
 
 /// `game`'s kit, or `None` (with a line) when it is not set up or has no tag
 /// `path` of `group`.
-fn kit_with(game: GameId, group: &[u8; 4], path: &str) -> Option<Tags> {
+fn kit_with(game: GameId, group: [u8; 4], path: &str) -> Option<Tags> {
     let tags = kit(game)?.tags();
-    if !tags.exists((group, path)) {
+    if !tags.exists((&group, path)) {
         eprintln!("skip: {path} is not in the {game:?} kit");
         return None;
     }
@@ -67,7 +67,7 @@ impl KitLevel {
     /// The level at `path` with the zone set Sapien opens it with, or `None`
     /// as [`kit_with`].
     fn load(game: GameId, path: &str) -> Option<KitLevel> {
-        let tags = kit_with(game, b"scnr", path)?;
+        let tags = kit_with(game, *b"scnr", path)?;
         let inputs = LevelInputs { scenario: path, selection: None, creation: CreationOptions::default(), previous: None, threads: 4 };
         let level = Level::load(&tags, &inputs).unwrap_or_else(|error| panic!("{path} loads: {error:?}"));
         let objects = level_objects(&level, &ObjectInputs { cubemaps: &[], held_weapons: false }, &tags);
@@ -87,8 +87,8 @@ fn sound_tables(tags: &Tags, h2_remastered: bool) -> Arc<SoundTables> {
 }
 
 /// The tag `path` of `group`, as a definition names it.
-fn reference(group: &[u8; 4], path: &str) -> TagReference {
-    TagReference { group: Some(u32::from_be_bytes(*group)), path: path.to_owned() }
+fn reference(group: [u8; 4], path: &str) -> TagReference {
+    TagReference { group: Some(u32::from_be_bytes(group)), path: path.to_owned() }
 }
 
 /// The composed-owner inventory of one level.
@@ -275,7 +275,7 @@ fn kit_odst_h100_composed_owner_inventory() {
 #[test]
 fn kit_halo3_outskirts_saved_audibility_row_decodes() {
     let path = "levels\\solo\\030_outskirts\\030_outskirts";
-    let Some(tags) = kit_with(GameId::Halo3, b"scnr", path) else { return };
+    let Some(tags) = kit_with(GameId::Halo3, *b"scnr", path) else { return };
     let scenario = tags.tag((b"scnr", path)).unwrap_or_else(|error| panic!("{path} reads: {error:?}"));
     let root = scenario.root();
     let zone_sets = root.elements("zone sets");
@@ -392,7 +392,7 @@ fn kit_h2amp_coagulation_composed_owner_inventory() {
 fn kit_reach_m30_detail_is_relative_to_the_end() {
     use crate::sound::looping_sound_definitions::DetailPeriod;
     let path = "levels\\solo\\m30\\music\\m30_music01";
-    let Some(tags) = kit_with(GameId::HaloReach, b"lsnd", path) else { return };
+    let Some(tags) = kit_with(GameId::HaloReach, *b"lsnd", path) else { return };
     let read = tags.runtime::<LoopingSoundDefinition>((b"lsnd", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
     let detail = read.details.iter().find(|d| d.sound.as_deref().is_some_and(|s| s.to_ascii_lowercase().ends_with("spooky1a\\details\\detailtrack"))).unwrap_or_else(|| panic!("the detail track: {:?}", read.details));
     assert_eq!(detail.period_bounds, (20.0, 40.0));
@@ -402,7 +402,7 @@ fn kit_reach_m30_detail_is_relative_to_the_end() {
 #[test]
 fn kit_halo2_warthog_unnamed_inline_samples() {
     let path = r"sound\vehicles\warthog\new_warthog_left\track1\loop";
-    let Some(tags) = kit_with(GameId::Halo2, b"snd!", path) else { return };
+    let Some(tags) = kit_with(GameId::Halo2, *b"snd!", path) else { return };
     let tag = tags.tag((b"snd!", path)).unwrap();
     let range = tag.root().block_containing("pitch range").unwrap().element(0).unwrap();
     let perm = range.block_containing("permutation").unwrap().element(0).unwrap();
@@ -432,7 +432,7 @@ fn kit_halo2_warthog_unnamed_inline_samples() {
 fn kit_reach_sword_base_half_exterior_has_two_unequal_synchronized_tracks() {
     use crate::sound::sound_definitions::SkipFraction;
     let path = "sound\\levels\\solo\\m60\\sword_base_int_small\\sword_base_int_small_half_ext";
-    let Some(tags) = kit_with(GameId::HaloReach, b"lsnd", path) else { return };
+    let Some(tags) = kit_with(GameId::HaloReach, *b"lsnd", path) else { return };
     let read = tags.runtime::<LoopingSoundDefinition>((b"lsnd", path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
     assert!(read.flags.synchronize_tracks, "`synchronize tracks` is set");
     assert_eq!(read.tracks.len(), 2, "two primary loops");
@@ -493,10 +493,10 @@ fn kit_reach_m60_water_four_per_tag_admission() {
     const A: [f32; 3] = [51.0, -75.0, 3.0];
     const B: [f32; 3] = [52.0, -77.0, 3.0];
     /// The group of a `scenario_sound_scenery_resource`.
-    const RESOURCE: &[u8; 4] = b"*sce";
+    const RESOURCE: [u8; 4] = *b"*sce";
     let path = "levels\\solo\\m60\\resources\\m60";
     let Some(tags) = kit_with(GameId::HaloReach, RESOURCE, path) else { return };
-    let resource = tags.tag((RESOURCE, path)).unwrap_or_else(|error| panic!("{path} reads: {error:?}"));
+    let resource = tags.tag((&RESOURCE, path)).unwrap_or_else(|error| panic!("{path} reads: {error:?}"));
     let root = resource.root();
     let palette = root.elements("sound_scenery palette");
     let rows = root.elements("sound_scenerys");
@@ -573,8 +573,8 @@ fn kit_reach_m60_water_four_per_tag_admission() {
 fn kit_halo3_effect_parts_keep_their_type_specific_scale_bits() {
     use crate::sound::game_sound::effect_sounds;
     let path = "objects\\weapons\\rifle\\sniper_rifle\\fx\\firing";
-    let Some(tags) = kit_with(GameId::Halo3, b"effe", path) else { return };
-    let (sounds, notes) = effect_sounds(&reference(b"effe", path), &tags);
+    let Some(tags) = kit_with(GameId::Halo3, *b"effe", path) else { return };
+    let (sounds, notes) = effect_sounds(&reference(*b"effe", path), &tags);
     let fire = sounds.iter().find(|s| s.sound.path.to_ascii_lowercase().ends_with("sniper_fire_h3")).unwrap_or_else(|| panic!("the fire part: {sounds:?} {notes:?}"));
     assert_eq!(fire.type_scales, [true, false]);
 }
@@ -768,7 +768,7 @@ fn kit_halo3_multiplayer_cache_load_moves_the_melee_sound() {
     let path = "levels\\multi\\guardian\\guardian";
     let Some(loaded) = KitLevel::load(GameId::Halo3, path) else { return };
     let tags = &loaded.tags;
-    let melee = reference(b"snd!", "sound\\materials\\soft\\organic_flesh\\melee_impact");
+    let melee = reference(*b"snd!", "sound\\materials\\soft\\organic_flesh\\melee_impact");
     let mix = Halo3MultiplayerMix::read(tags, path).expect("guardian is a multiplayer scenario");
     assert_eq!(mix.melee_sounds, vec![melee.path.clone()]);
     assert_eq!(Halo3MultiplayerMix::read(tags, "levels\\solo\\010_jungle\\010_jungle"), None, "a solo scenario");

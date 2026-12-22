@@ -201,7 +201,7 @@ fn bind<'a>(
     let mut bound = (*chain).clone();
     bound.bind_model(Arc::clone(&model.nodes));
     if matches!(bound.game(), GameId::Halo4 | GameId::Halo2Amp) {
-        bound.bind_render(cx.key(render)?);
+        bound.bind_render(Tags::key(cx, render)?);
     }
     if bound.game() == GameId::HaloCe {
         let tag = cx.skim(render)?;

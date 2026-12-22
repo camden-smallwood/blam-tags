@@ -214,7 +214,7 @@ impl Source {
 
     /// It as it shines `now`, `before` being itself at the last step; none when
     /// it is off, or too dark or too small for the game to make.
-    fn lit(&self, now: &CarriedNow<'_>, rules: &LightRules, before: Option<&LitLight>) -> Option<LitLight> {
+    fn lit(&self, now: &CarriedNow<'_>, key: PartKey, rules: &LightRules, before: Option<&LitLight>) -> Option<LitLight> {
         let light = match self {
             Self::Cheap(light) => return light.lit(now),
             Self::Light(light) => light,
@@ -228,7 +228,7 @@ impl Source {
             }
             // These two test the color themselves: Halo 2 before its brightness
             // is in, Halo 4 before its target color is.
-            LightDefinition::Halo2(light) => return light.lit(now).map(LitLight::Halo2),
+            LightDefinition::Halo2(light) => return light.lit(now, key).map(LitLight::Halo2),
             LightDefinition::Halo4(light) => return light.lit(now).map(LitLight::Halo4),
             LightDefinition::Halo3(light) => {
                 let lit = light.lit(now)?;
@@ -368,7 +368,7 @@ impl Row {
         let rules = GameRules::of(Some(cx.states.objects().game)).lights;
         let before = self.light.lit.take();
         if on && !self.is_off(cx.states, rules) {
-            self.light.lit = self.source.lit(now, rules, before.as_ref());
+            self.light.lit = self.source.lit(now, self.light.key, rules, before.as_ref());
         }
         let bounds = self.source.reach(now);
         let listed = &self.light.search.bounds;

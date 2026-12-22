@@ -186,9 +186,14 @@ fn invert9(m: [[f64; 9]; 9]) -> Option<[[f64; 9]; 9]> {
 
 /// [`SAMPLE_DIRECTIONS`] as unit vectors, and the matrix that takes a
 /// function's values there to its nine coefficients.
-static BASIS_AT_DIRECTIONS: LazyLock<Option<([[f64; 3]; 9], [[f64; 9]; 9])>> = LazyLock::new(|| {
+struct DirectionBasis {
+    directions: [[f64; 3]; 9],
+    inverse: [[f64; 9]; 9],
+}
+
+static BASIS_AT_DIRECTIONS: LazyLock<Option<DirectionBasis>> = LazyLock::new(|| {
     let directions = SAMPLE_DIRECTIONS.map(normalize64);
-    Some((directions, invert9(directions.map(sh_basis))?))
+    Some(DirectionBasis { directions, inverse: invert9(directions.map(sh_basis))? })
 });
 
 /// The engine's hemisphere operator in the frame whose +z is the normal (M
@@ -244,21 +249,21 @@ pub fn remove_hemisphere_from_sh(sh: &Sh27, normal: [f32; 3]) -> Sh27 {
     let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let to_frame = |d: [f64; 3]| [dot(t1, d), dot(t2, d), dot(n, d)];
     let from_frame = |e: [f64; 3]| std::array::from_fn::<f64, 3, _>(|k| e[0] * t1[k] + e[1] * t2[k] + e[2] * n[k]);
-    let Some((dirs, b_inv)) = &*BASIS_AT_DIRECTIONS else { return *sh };
+    let Some(DirectionBasis { directions, inverse }) = &*BASIS_AT_DIRECTIONS else { return *sh };
     let h = hemisphere_matrix();
-    let solve = |values: [f64; 9]| -> [f64; 9] { std::array::from_fn(|i| (0..9).map(|k| b_inv[i][k] * values[k]).sum()) };
+    let solve = |values: [f64; 9]| -> [f64; 9] { std::array::from_fn(|i| (0..9).map(|k| inverse[i][k] * values[k]).sum()) };
     std::array::from_fn(|ch| {
         let c: [f64; 9] = sh[ch].map(f64::from);
         // The function in the normal's frame: g(d) = f(Rᵀ d).
         let v: [f64; 9] = std::array::from_fn(|k| {
-            let y = sh_basis(from_frame(dirs[k]));
+            let y = sh_basis(from_frame(directions[k]));
             (0..9).map(|i| c[i] * y[i]).sum()
         });
         let framed = solve(v);
         let hh: [f64; 9] = std::array::from_fn(|i| (0..9).map(|j| h[i][j] * framed[j]).sum());
         // Back to the world: w(d) = h(R d).
         let u: [f64; 9] = std::array::from_fn(|k| {
-            let y = sh_basis(to_frame(dirs[k]));
+            let y = sh_basis(to_frame(directions[k]));
             (0..9).map(|i| hh[i] * y[i]).sum()
         });
         let removed = solve(u);
@@ -443,10 +448,9 @@ impl Halo4Sampling {
 /// Every active BSP's lightmap textures and finished `stli`.
 pub fn halo4_sampling_load(bsps: Vec<SampledBsp>, tags: &Tags) -> Halo4Sampling {
     let mut out = Halo4Sampling::default();
-    for bsp in &bsps {
-        match &bsp.lighting_info {
-            BspLightingInfo::Halo4(info) => out.lighting_info.push((bsp.index, Arc::clone(info))),
-            BspLightingInfo::None | BspLightingInfo::Reach(_) => {}
+    for bsp in bsps {
+        if let BspLightingInfo::Halo4(info) = bsp.lighting_info {
+            out.lighting_info.push((bsp.index, info));
         }
         // The scenario's entry changes only what is drawn, none of what is
         // sampled.

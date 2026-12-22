@@ -50,13 +50,14 @@ use std::collections::BTreeMap;
 use blam_tags::{TagName, TagStruct};
 use blam_tags::tag_files::tag_fields::TagFieldData;
 use blam_tags::math::{RealPlane3d, RealPoint3d};
+use blam_tags::paths::{group_tag_to_extension, strip_extension_ignore_ascii_case};
 
 use crate::scenario::scenario::{PlacementSource, ScenarioModel};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_layers::Category;
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::structures::structure_cluster_palettes::cluster_palettes;
-use crate::structures::structures::{StructureClusterInfo, tag_ref_field};
+use crate::structures::structures::StructureClusterInfo;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 use crate::tag_files::{TagLoadError, Tags};
 use crate::visibility::visibility_collection::Portal;
@@ -240,8 +241,15 @@ fn first<'a>(s: &TagStruct<'a>, block: &str) -> Option<TagStruct<'a>> {
     s.field(block).and_then(|f| f.as_block()).and_then(|b| b.element(0))
 }
 
+fn reference(s: &TagStruct<'_>, field: &str) -> Option<TagReference> {
+    let at = s.reference(field)?;
+    let extension = group_tag_to_extension(at.group).unwrap_or_default();
+    let path = strip_extension_ignore_ascii_case(at.name, extension).to_owned();
+    Some(TagReference { group: Some(at.group), path })
+}
+
 fn patchy(s: &TagStruct<'_>, color: &str, density: &str, distance: &str) -> PatchyFog {
-    PatchyFog { color: rgb_of(s.read_rgb(color)), density: bounds(s, density), distance: bounds(s, distance), tag: tag_ref_field(s, "patchy fog") }
+    PatchyFog { color: rgb_of(s.read_rgb(color)), density: bounds(s, density), distance: bounds(s, distance), tag: reference(s, "patchy fog") }
 }
 
 /// The `atmospheric fog palette` of a scenario or of its cluster data
@@ -320,7 +328,7 @@ impl Halo2Sky {
             .unwrap_or_default();
         Halo2Sky {
             tag: r.clone(),
-            render_model: tag_ref_field(root, "render model"),
+            render_model: reference(root, "render model"),
             fixed_in_worldspace: fixed,
             fog_only_affects_containing_clusters: flag_set(root, "flags", "fog only affects containing clusters"),
             use_clear_color: flag_set(root, "flags", "use clear color"),

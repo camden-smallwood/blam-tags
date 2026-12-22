@@ -7,7 +7,7 @@ use crate::effects::surroundings::{Surroundings, WindUse};
 use crate::physics::point_physics::{Medium, PhysicsConstants, PointPhysicsDefinition};
 
 /// The radius `antenna_update` (the 360's 0x82C93390) gives the far end's
-/// `point_physics_update`.
+/// `point_physics_update`, also used for Halo CE flag points.
 pub const POINT_RADIUS: f32 = 0.02;
 /// How far `antenna_update_attachment` (the 360's 0x82C93898) lets its marker
 /// move along any axis in a tick before it carries both ends along.
@@ -15,14 +15,14 @@ pub const TELEPORT: f32 = 1.0;
 
 pub(crate) fn step_point(
     physics: &PointPhysicsDefinition, place: &mut [f32; 3], velocity: &mut [f32; 3],
-    radius: f32, around: &dyn Surroundings, constants: &PhysicsConstants, time: f64, dt: f32,
+    around: &dyn Surroundings, constants: &PhysicsConstants, time: f64, dt: f32,
 ) {
     let medium = around.medium(*place);
     let current = match medium {
         Medium::Air => around.wind(*place, time, WindUse { simple: physics.simple_wind, damped: physics.damped_wind }),
         Medium::Water => around.current(*place),
     };
-    physics.update(place, velocity, radius, medium, current, around, constants, dt);
+    physics.update(place, velocity, POINT_RADIUS, medium, current, around, constants, dt);
 }
 
 pub(super) struct Tip {

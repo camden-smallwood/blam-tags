@@ -20,6 +20,7 @@
 //! an undo gives every untouched recording the id it had, so nothing that
 //! plays is cut and nothing is decoded twice.
 
+use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -396,13 +397,13 @@ impl MediaRef {
         let range = range.map_or("", |range| range.name.as_str());
         let mut label = format!("{} \u{b7} ", self.stamp.tag);
         if range.is_empty() {
-            label.push_str(&format!("pitch range {range_index}"));
+            let _ = write!(label, "pitch range {range_index}");
         } else {
             label.push_str(range);
         }
         label.push_str(" \u{b7} ");
         if permutation.is_empty() {
-            label.push_str(&format!("#{permutation_index}"));
+            let _ = write!(label, "#{permutation_index}");
         } else {
             label.push_str(permutation);
         }

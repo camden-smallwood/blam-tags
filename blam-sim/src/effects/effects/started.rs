@@ -37,7 +37,7 @@ use crate::game::world_clock::{
 };
 use crate::items::weapons::WeaponDefinition;
 use crate::math::random_math::Random;
-use crate::objects::object_attachments::{Carried, CarriedSource, CarriedThings, Scales};
+use crate::objects::object_attachments::{CarriedSource, CarriedThings, Scales};
 use crate::objects::object_definitions::{AttachmentPolicy, ObjectAttachment, ObjectModel, ObjectRole};
 use crate::objects::object_functions::names::{FunctionName, FunctionValue, FunctionsAt};
 use crate::objects::object_functions::shield::{ShieldEvent, ShieldState};
@@ -214,8 +214,15 @@ struct DeviceWatch {
 struct ShieldWatch {
     object: ObjectIndex,
     /// By [`ShieldEvent`], with the marker each is made at.
-    effects: [Option<(Arc<Opened>, MarkerAt, Arc<str>)>; 3],
+    effects: [Option<ShieldCue>; 3],
     state: Option<ShieldState>,
+}
+
+#[derive(Debug, Clone)]
+struct ShieldCue {
+    opened: Arc<Opened>,
+    place: MarkerAt,
+    marker: Arc<str>,
 }
 
 #[derive(Debug, Clone)]
@@ -371,19 +378,6 @@ impl PartAt<'_> {
     /// Seconds since its event last began, for what outlives the event.
     pub fn since_begun(&self, time: f64) -> Option<f64> {
         self.run.times.since_begun(self.event, time - self.run.began)
-    }
-
-    /// `definition`, its own, as a thing its object carries; none where no
-    /// object does.
-    pub fn carried<D>(&self, definition: &Arc<D>) -> Option<Carried<D>> {
-        Some(Carried {
-            definition: Arc::clone(definition),
-            at: *self.place.marker()?,
-            scales: self.run.scales,
-            change_color: self.change_color,
-            source: CarriedSource::Effect(self.run.id),
-            policy: self.run.policy,
-        })
     }
 }
 
@@ -680,7 +674,7 @@ impl StartedEffects {
                     let opened = self.open(effect, tags, done)?;
                     let beside = named.iter().find(|switch| switch.trigger == EffectTrigger::Shield(event) && same_effect(&switch.effect, effect));
                     let marker = beside.map(|switch| switch.marker.as_str()).unwrap_or_default();
-                    Some((opened, marker_or_origin(objects, object, marker), Arc::from(marker)))
+                    Some(ShieldCue { opened, place: marker_or_origin(objects, object, marker), marker: Arc::from(marker) })
                 });
                 self.shields.push(ShieldWatch { object, effects, state: None });
             }
@@ -747,12 +741,6 @@ impl StartedEffects {
     /// carries, each once and always in the same order.
     pub(crate) fn opened(&self) -> impl Iterator<Item = &Arc<EffectDefinition>> {
         self.library.values().chain(self.bodies.values()).map(|opened| &opened.definition)
-    }
-
-    /// The effect of that tag, if one here can start it: what a part or a
-    /// particle names.
-    pub(crate) fn definition(&self, effect: &TagReference) -> Option<&Arc<EffectDefinition>> {
-        self.library.get(&key_of(effect)).map(|opened| &opened.definition)
     }
 
     /// After [`ObjectStates::step`]: starts and stops what the objects say, and
@@ -1239,7 +1227,7 @@ impl StartedEffects {
             ];
             for (event, at) in made {
                 let Some(at) = at.filter(|&at| earliest <= at) else { continue };
-                let Some((opened, place, marker)) = &shield.effects[event as usize] else { continue };
+                let Some(ShieldCue { opened, place, marker }) = &shield.effects[event as usize] else { continue };
                 let start = Start::once(opened, EffectHost::Object(*place), EffectTrigger::Shield(event), SHIELD_SLOTS + event as u32, at);
                 self.begin(Start { marker: Arc::clone(marker), ..start });
             }
@@ -1767,7 +1755,7 @@ mod tests {
 
     fn step(started: &mut StartedEffects, clock: &mut WorldClock, ticks: u64) {
         let kit = documents(GameId::Halo3, Vec::new());
-        let states = ObjectStates::new(Arc::default(), ObjectClips::new(&kit.tags()));
+        let states = ObjectStates::new(Arc::default(), &ObjectClips::new(&kit.tags()));
         let step = clock.advance_ticks(ticks);
         started.step(&states, &ObjectMoment { time: clock.seconds(), dt: step.seconds() as f32, step, eyes: &[] });
     }

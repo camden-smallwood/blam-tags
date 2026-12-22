@@ -48,8 +48,6 @@ pub struct EquipmentCharge {
     pub burned: f32,
 }
 
-pub(crate) const COUNTED_NAMES: [&str; 5] = ["age", "death", "on", "energy", "energy_burned"];
-
 impl EquipmentDefinition {
     pub fn read(object: &TagStruct<'_>, model: Option<&TagStruct<'_>>, game: GameId) -> Option<Self> {
         let (reach, named_abilities) = match game {

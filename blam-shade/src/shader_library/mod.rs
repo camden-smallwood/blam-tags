@@ -256,11 +256,10 @@ impl Default for ContentHasher {
 
 impl ContentHasher {
     fn write(&mut self, bytes: &[u8]) {
-        let mut blocks = bytes.chunks_exact(16);
-        for block in &mut blocks {
+        let (blocks, rest) = bytes.as_chunks::<16>();
+        for block in blocks {
             self.block(word(&block[..8]), word(&block[8..]));
         }
-        let rest = blocks.remainder();
         let (low, high) = rest.split_at(rest.len().min(8));
         self.block(word(low), word(high));
         self.block(bytes.len() as u64, 0x9e37_79b9_7f4a_7c15);
@@ -1046,7 +1045,7 @@ technique11 depth { pass world { SetVertexShader(CompileShader(vs_5_0, world_vs(
         let library = in_memory();
         let session = library.session(Files::at_level("2.0f"));
         let first = session.pass(&technique("color")).unwrap();
-        assert!(Arc::ptr_eq(&first, &session.clone().pass(&technique("color")).unwrap()));
+        assert!(Arc::ptr_eq(&first, &session.pass(&technique("color")).unwrap()));
         assert!(Arc::ptr_eq(&first.interface, &session.reflect(&technique("color")).unwrap()));
         assert_eq!(library.stats().asked, 1);
     }

@@ -341,8 +341,8 @@ fn clock_mask(names: impl Iterator<Item = FunctionName>) -> u8 {
 impl ObjectStates {
     /// Builds rest clips on the load worker. Frame updates only sample the
     /// decoded poses retained by the rows.
-    pub fn new(objects: Arc<LevelObjects>, clips: ObjectClips) -> Self {
-        let bank = prepare(&objects, &clips, objects.iter().map(|(index, _)| index));
+    pub fn new(objects: Arc<LevelObjects>, clips: &ObjectClips) -> Self {
+        let bank = prepare(&objects, clips, objects.iter().map(|(index, _)| index));
         let binds: Vec<_> = objects.models.iter().map(|model| bind_nodes(model)).collect();
         let rows: Vec<_> = objects.iter().map(|(index, object)| {
             let bind = object.model.and_then(|model| binds.get(model as usize)).cloned().unwrap_or_default();
@@ -361,6 +361,10 @@ impl ObjectStates {
 
     pub fn len(&self) -> usize {
         self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
     }
 
     pub fn row(&self, object: ObjectIndex) -> &ObjectState {
@@ -675,11 +679,11 @@ impl ObjectStates {
         let rows = Arc::make_mut(&mut self.rows);
         let cluster = cluster.or_else(|| rows.get(root.at()).and_then(|row| row.cluster));
         for index in self.objects.family(root) {
-            if let Some(row) = rows.get_mut(index.at()) {
-                if row.cluster != cluster {
-                    row.cluster = cluster;
-                    row.revision += 1;
-                }
+            if let Some(row) = rows.get_mut(index.at())
+                && row.cluster != cluster
+            {
+                row.cluster = cluster;
+                row.revision += 1;
             }
         }
     }
@@ -1403,17 +1407,22 @@ struct PoseStamp {
 
 type PoseCache = HashMap<PoseStamp, Arc<[[f32; 4]]>>;
 
+struct PoseMoment {
+    game: GameId,
+    time: f64,
+    dt: f32,
+}
+
 fn pose_now(
     row: &mut ObjectState,
     index: ObjectIndex,
     object: &LevelObject,
     model: Option<&ObjectModel>,
-    game: GameId,
-    time: f64,
-    dt: f32,
+    moment: PoseMoment,
     device: Option<DeviceRest>,
     cache: &mut PoseCache,
 ) {
+    let PoseMoment { game, time, dt } = moment;
     if let ObjectAnimation::AsPlaced = &row.animation {
         if let Some(sky) = &row.sky {
             row.pose = Some(sky.bones_at(time));
@@ -1745,7 +1754,7 @@ impl ObjectStates {
             let old_pose = row.pose.clone();
             let device = row.device;
             if row.clips_dirty || values_changed || old_device != row.device || (poses_with_time(row) && dt > 0.0) {
-                pose_now(row, index, object, model, game, time, dt, device, &mut pose_cache);
+                pose_now(row, index, object, model, PoseMoment { game, time, dt }, device, &mut pose_cache);
                 row.clips_dirty = false;
             }
             let pose_changed = !same_handle(old_pose.as_ref(), row.pose.as_ref());
@@ -1800,7 +1809,8 @@ impl ObjectStates {
                     }
                 });
                 let time = if row.sky.is_some() { self.time } else { self.tick_time - f64::from((1.0 - fraction) * duration) };
-                pose_now(row, index, object, model, GameId::HaloCe, time, 0.0, device, &mut pose_cache);
+                let moment = PoseMoment { game: GameId::HaloCe, time, dt: 0.0 };
+                pose_now(row, index, object, model, moment, device, &mut pose_cache);
             }
             if moved || !same_handle(old_pose.as_ref(), row.pose.as_ref()) {
                 let root = node_world(row, 0);
@@ -1957,7 +1967,7 @@ mod tests {
 
     fn states(game: GameId, objects: Vec<LevelObject>) -> ObjectStates {
         let kit = documents(game, Vec::new());
-        ObjectStates::new(Arc::new(LevelObjects { game, objects, ..LevelObjects::default() }), ObjectClips::new(&kit.tags()))
+        ObjectStates::new(Arc::new(LevelObjects { game, objects, ..LevelObjects::default() }), &ObjectClips::new(&kit.tags()))
     }
 
     #[test]
@@ -1994,7 +2004,7 @@ mod tests {
             ..ObjectModel::default()
         };
         let objects = LevelObjects { objects: vec![parent, child], models: vec![Arc::new(model)], ..LevelObjects::default() };
-        let mut states = ObjectStates::new(Arc::new(objects), ObjectClips::new(&kit.tags()));
+        let mut states = ObjectStates::new(Arc::new(objects), &ObjectClips::new(&kit.tags()));
         let original = states.clone();
         states.set_transform(ObjectIndex(0), translation([4.0, 0.0, 0.0]));
         assert_eq!(position(&original.row(ObjectIndex(1)).transform), [5.0, 0.0, 0.0]);

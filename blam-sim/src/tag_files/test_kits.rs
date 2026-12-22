@@ -59,7 +59,7 @@ pub fn documents(game: GameId, tags: Vec<(&[u8; 4], &str, TagFile)>) -> TagKit {
     let open = OpenTags::default();
     let kit = documents_in(game, &open);
     for (group, name, tag) in tags {
-        open_document(&kit, &open, group, name, tag);
+        open_document(&kit, &open, *group, name, tag);
     }
     kit
 }
@@ -73,9 +73,9 @@ pub(crate) fn documents_in(game: GameId, open: &OpenTags) -> TagKit {
 
 /// Opens `tag` in `kit`, or puts it in the place of the one that is open under
 /// this name: each time a version no job has seen.
-pub(crate) fn open_document(kit: &TagKit, open: &OpenTags, group: &[u8; 4], name: &str, tag: TagFile) {
+pub(crate) fn open_document(kit: &TagKit, open: &OpenTags, group: [u8; 4], name: &str, tag: TagFile) {
     static OPENED: AtomicU64 = AtomicU64::new(1);
-    let key = kit.tags().key((group, name)).unwrap_or_else(|error| panic!("{name}: {error}"));
+    let key = kit.tags().key((&group, name)).unwrap_or_else(|error| panic!("{name}: {error}"));
     let version = TagVersion::Document { id: OPENED.fetch_add(1, Ordering::Relaxed), revision: 0 };
     open.set(key, OpenTag { tag: Arc::new(tag), version });
 }

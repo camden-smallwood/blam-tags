@@ -861,6 +861,7 @@ fn assemble<P: MeshPiece>(
 }
 
 /// The plain mesh of `model` over `meshes` that no tag stores.
+#[cfg(any(feature = "iostore", test))]
 pub(crate) fn plain_model(model: &RenderModel, meshes: &[RenderMesh], rule: PartRule, sort: &PartSort) -> LoadedRenderModel {
     assemble(model, meshes.len(), |mesh| meshes.get(mesh).into_iter().collect::<Vec<&RenderMesh>>(), rule, sort)
 }

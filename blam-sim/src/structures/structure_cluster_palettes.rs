@@ -93,7 +93,7 @@ pub struct ClusterPalettes {
 /// (ODST `0x14044DB30`), and Halo 2 takes the first record that names the BSP
 /// (`halo2_tag_test` `0x4C0210`). In the other games record `i` belongs to
 /// BSP `i`.
-pub fn cluster_data_source<'a>(scenario: &'a ScenarioModel, bsp: BspIndex) -> Option<&'a ScenarioClusterData> {
+pub fn cluster_data_source(scenario: &ScenarioModel, bsp: BspIndex) -> Option<&ScenarioClusterData> {
     let structure = scenario.bsps.get(usize::from(bsp)).and_then(|b| b.structure.as_ref());
     source_of(&scenario.cluster_data, scenario.game, usize::from(bsp), structure)
 }
@@ -118,7 +118,7 @@ fn source_of<'a>(records: &'a [ScenarioClusterData], game: GameId, bsp: usize, s
 /// Halo 2 `0x5EB430`): the stored checksum differs from the BSP's `import info
 /// checksum`, or the centroid count from its cluster count.
 fn cluster_data_is_stale(data: &ScenarioClusterData, bsp_checksum: i32, cluster_count: usize) -> bool {
-    data.halo2_stale.unwrap_or_else(|| data.bsp_checksum != bsp_checksum || data.centroids.len() != cluster_count)
+    data.halo2_stale.unwrap_or(data.bsp_checksum != bsp_checksum || data.centroids.len() != cluster_count)
 }
 
 /// Halo 2 stores the checksum in the pad after `import info`, with the

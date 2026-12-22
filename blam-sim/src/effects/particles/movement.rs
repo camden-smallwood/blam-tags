@@ -844,8 +844,10 @@ mod tests {
         assert_eq!(flock.avoidance_normal(&falling(position, [0.0, 0.0, -0.000_05]), &state, &local), None);
         flock.avoidance = Some(fixed(-2.0));
         assert_eq!(flock.avoidance_normal(&falling(position, [0.0, 0.0, 1.0]), &state, &local), Some([0.0, 0.0, 1.0]));
-        assert!(!ParticleRules::ODST.swarm_avoidance_structure);
-        assert!(!ParticleRules::REACH.swarm_avoidance_structure);
+        const {
+            assert!(!ParticleRules::ODST.swarm_avoidance_structure);
+            assert!(!ParticleRules::REACH.swarm_avoidance_structure);
+        }
     }
 
     /// A particle of a system turned on its side falls and lands as the world

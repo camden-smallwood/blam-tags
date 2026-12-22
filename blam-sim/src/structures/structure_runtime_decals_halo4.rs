@@ -188,7 +188,7 @@ pub fn manual_bsps_admit(manual: BspMask, active: BspMask) -> bool {
 fn decal_inputs(tags: &Tags, level: &Level) -> (Vec<Halo4DecalInput>, f32) {
     let mut extras: Vec<Halo4DecalPlacementExtras> = Vec::new();
     let mut depth_bias_override = 0.0;
-    for layer in &level.scenario.layers {
+    for layer in level.scenario.layers.iter() {
         if layer.kind != LayerKind::Scenario && !layer.categories.contains(&Category::Decals) {
             continue;
         }

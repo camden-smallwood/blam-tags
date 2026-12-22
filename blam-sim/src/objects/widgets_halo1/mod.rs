@@ -18,7 +18,7 @@ use crate::objects::object_markers::{MarkerAt, MarkerFallback, MarkerRule};
 use crate::objects::object_placement::ObjectIndex;
 use crate::objects::object_states::ObjectStates;
 use crate::render::render_blend_halo1::FramebufferBlend;
-use crate::render::render_view::View;
+use crate::render::render_view::{View, ViewFrame};
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 use crate::tag_files::tag_options_halo1::FadeMode;
@@ -79,6 +79,7 @@ fn additive(bitmap: TagReference, clamp: bool) -> Arc<CeSpriteLook> {
 }
 
 struct SpriteAt<'a> {
+    view: &'a ViewFrame,
     look: &'a Arc<CeSpriteLook>,
     image: u16,
     key: PartKey,
@@ -216,16 +217,16 @@ impl CeWidgets {
                 WidgetDefinition::Lightning(lightning) => (&lightning.look, lightning.image),
             };
             let center = run.posed.origin();
-            let sprite = SpriteAt { look, image, key, center, cluster: run.posed.cluster };
+            let sprite = SpriteAt { view: &screen.frame, look, image, key, center, cluster: run.posed.cluster };
             let start = out.len();
             match definition {
                 WidgetDefinition::Glow(glow) => run.glow.quads(glow, &self.glow, &screen, &sprite, out),
                 WidgetDefinition::LightVolume(volume) => {
                     let frame = &run.posed.frame;
-                    volume.quads(&run.outputs, run.active, center, [frame[0], frame[1], frame[2]], &screen.frame, &sprite, out);
+                    volume.quads(&run.outputs, run.active, [frame[0], frame[1], frame[2]], &sprite, out);
                 }
                 WidgetDefinition::Lightning(lightning) if run.frames.len() == lightning.markers.len() => {
-                    lightning.quads(&run.outputs, &run.colors, &run.frames, &screen.frame, run.bolt_seed, &sprite, out);
+                    lightning.quads(&run.outputs, &run.colors, &run.frames, run.bolt_seed, &sprite, out);
                 }
                 WidgetDefinition::Lightning(_) => {}
             }

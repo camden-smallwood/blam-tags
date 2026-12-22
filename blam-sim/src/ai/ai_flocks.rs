@@ -47,7 +47,7 @@ use blam_tags::math::matrix_math::{euler_basis, frame};
 use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealVector3d};
 use blam_tags_definitions::runtime::TagReference;
 
-use crate::objects::objects::LevelObjects;
+use crate::objects::object_placement::LevelObjects;
 use crate::physics::collision_bsp::CollisionTestFlags;
 use crate::scenario::scenario::{PlacementSource, ScenarioModel};
 use crate::scenario::scenario_constants::{BspIndex, BspMask};

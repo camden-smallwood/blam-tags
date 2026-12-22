@@ -38,7 +38,8 @@ pub(crate) fn game_of(cx: &BuildContext<'_>) -> Result<GameId, TagLoadError> {
     if let Some(game) = cx.game() {
         return Ok(game);
     }
-    Ok(match Game::of(&cx.own_raw()?) {
+    let tag = cx.own_raw()?;
+    Ok(match Game::of(&tag) {
         Game::Halo1 => GameId::HaloCe,
         Game::Halo2 => GameId::Halo2,
         Game::Halo3 => GameId::Halo3,

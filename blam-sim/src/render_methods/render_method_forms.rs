@@ -692,12 +692,12 @@ impl ShaderReader<'_, '_> {
             ParameterSource::Inline(ResolvedValue::Int(value)) => (Gen3Value::Integer(*value), None),
             ParameterSource::Inline(ResolvedValue::Bool(value)) => (Gen3Value::Integer(i32::from(*value)), None),
             ParameterSource::Inline(ResolvedValue::Bitmap(binding)) => {
-                let biased = biased.iter().any(|name| *name == resolved.name);
+                let biased = biased.contains(&resolved.name);
                 let bitmap = self.method_bitmap(declared, own, binding, biased)?;
                 (Gen3Value::Floats(own.map_or(IDENTITY_TRANSFORM, transform)), Some(bitmap))
             }
             ParameterSource::Extern(source) if resolved.parameter_type == RenderMethodParameterType::Bitmap => {
-                let bitmap = self.extern_bitmap(*source, declared, biased.iter().any(|name| *name == resolved.name))?;
+                let bitmap = self.extern_bitmap(*source, declared, biased.contains(&resolved.name))?;
                 (Gen3Value::Floats(IDENTITY_TRANSFORM), Some(bitmap))
             }
             // A debug tint nobody set: white, without weight.
