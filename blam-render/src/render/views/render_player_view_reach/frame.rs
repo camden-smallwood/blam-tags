@@ -403,7 +403,9 @@ impl Surfaces {
                     // The materials leave depth alone; the stencil stays
                     // writable for the decals drawn on the lit picture.
                     targets: TargetSet { color: vec![TargetRef::Hdr], ..depth.clone() },
-                    reads: vec![(ALBEDO_TARGET, Read::Material), (NORMAL_TARGET, Read::Material)],
+                    // Both inputs are view externs. The per-material bitmap
+                    // list cannot keep these attachments alive on tile GPUs.
+                    reads: vec![(ALBEDO_TARGET, Read::Sample), (NORMAL_TARGET, Read::Sample)],
                     stencil_reference: reference,
                     ..StageDesc::draw(
                         StageId::StaticLighting,
@@ -650,7 +652,7 @@ fn push_camouflage(cx: &FrameContext<'_>, families: &[Camouflaged], out: &mut St
             out.push(ReachSlot::CamoLight, StageDesc {
                 view: view.clone(),
                 targets: TargetSet { color: vec![TargetRef::Hdr], depth, inputs: Vec::new() },
-                reads: vec![(ALBEDO_TARGET, Read::Material), (NORMAL_TARGET, Read::Material)],
+                reads: vec![(ALBEDO_TARGET, Read::Sample), (NORMAL_TARGET, Read::Sample)],
                 stencil_reference: OBJECT_BIT | WHOLE_LEVEL,
                 ..StageDesc::draw(StageId::CamoLight, DrawStage { select, entry: LIT, ..DrawStage::default() })
             });
