@@ -1,159 +1,166 @@
-//! Validated shader modules shared by one device's pipeline workers.
+//! Compiled shader modules by [`ShaderId`], shared by all pipeline workers of
+//! a device: many pipelines have a stage in common, and each compiles its text
+//! once.
+//!
+//! The text was hashed when the stage was made. It is neither hashed nor
+//! copied again here.
 
-use std::collections::{HashMap, VecDeque};
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::mem::size_of;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use super::{Gpu, ShaderCode, make_glsl_module, make_source_module, shaded_depth_define, with_error_scope};
-use crate::rasterizer::rasterizer::block_on;
-use wgpu::naga::ShaderStage;
+use blam_shade::hlsl::emit::SHADED_DEPTH;
+use blam_shade::stage::{ShaderId, ShaderStage, StageSource};
 
+use crate::rasterizer::rasterizer::Gpu;
+use crate::rasterizer::rasterizer_errors::{CreateError, create};
+
+/// Modules kept at most, and bytes of text they came from. A pipeline that
+/// is made keeps nothing of its modules, so what is let go of costs a second
+/// compile at worst.
 const MAX_MODULES: usize = 512;
-const MAX_SOURCE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_TEXT: usize = 32 * 1024 * 1024;
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-enum Source {
-    // WGSL module creation takes neither an entry point nor a shader stage.
-    Wgsl(String),
-    Glsl { text: String, stage: ShaderStage, defines: Vec<(String, String)> },
+/// A stage as it is compiled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ModuleKey {
+    stage: ShaderId,
+    shaded_depth: bool,
 }
 
-impl Source {
-    fn glsl(text: String, stage: ShaderStage, mut defines: Vec<(String, String)>, shaded_depth: bool) -> Self {
-        if let Some((key, value)) = shaded_depth_define(stage, shaded_depth) {
-            defines.push((key.to_owned(), value.to_owned()));
-        }
-        Self::Glsl { text, stage, defines }
-    }
-
-    fn bytes(&self) -> usize {
-        match self {
-            Self::Wgsl(text) => text.capacity(),
-            Self::Glsl { text, defines, .. } => {
-                text.capacity() + defines.capacity() * size_of::<(String, String)>()
-                    + defines.iter().map(|(key, value)| key.capacity() + value.capacity()).sum::<usize>()
-            }
-        }
-    }
-
-    fn compile(&self, gpu: &Gpu, label: &str) -> Compiled<Arc<wgpu::ShaderModule>> {
-        // A failed create_shader_module can still return a handle. Only
-        // publish it after checking all errors from this creation alone.
-        let internal = gpu.device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let module = with_error_scope(gpu, || match self {
-            Self::Wgsl(text) => make_source_module(gpu, label, wgpu::ShaderSource::Wgsl(text.as_str().into())),
-            Self::Glsl { text, stage, defines } => make_glsl_module(gpu, label, text, *stage, defines, false),
-        });
-        let internal = block_on(internal.pop());
-        let module = module.map_err(|error| Arc::<str>::from(error.to_string()))?;
-        match internal {
-            Some(error) => Err(Arc::from(error.to_string())),
-            None => Ok(module),
-        }
+impl ModuleKey {
+    /// `shaded_depth`: the fragment stage writes back its rasterized depth.
+    /// Only a text that knows the switch has a second form.
+    pub(crate) fn new(stage: &ShaderStage, shaded_depth: bool) -> Self {
+        let knows = |source: &StageSource| match source {
+            StageSource::Glsl { source, fragment: true } => source.contains(SHADED_DEPTH),
+            StageSource::Glsl { .. } | StageSource::Wgsl(_) => false,
+        };
+        Self { stage: stage.id(), shaded_depth: shaded_depth && knows(stage.source()) }
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct Key {
-    hash: u64,
-    source: Source,
+/// `stage`'s module, with all of wgpu's checks in it: the counters in its
+/// loops keep a shader of the tags from hanging the GPU, and without them
+/// Metal's compiler gets the light arrays of Halo 4's shaders wrong.
+fn module(gpu: &Gpu, stage: &ShaderStage, key: ModuleKey) -> wgpu::ShaderModule {
+    let defines: &[(&str, &str)] = if key.shaded_depth { &[(SHADED_DEPTH, "1")] } else { &[] };
+    let source = match stage.source() {
+        StageSource::Wgsl(text) => wgpu::ShaderSource::Wgsl((&**text).into()),
+        StageSource::Glsl { source, fragment } => wgpu::ShaderSource::Glsl {
+            shader: (&**source).into(),
+            stage: if *fragment { wgpu::naga::ShaderStage::Fragment } else { wgpu::naga::ShaderStage::Vertex },
+            defines,
+        },
+    };
+    gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(stage.label()), source })
 }
 
-impl Key {
-    fn new(source: Source) -> Self {
-        // Hash potentially large shader text before taking the shared lock.
-        let mut hasher = DefaultHasher::new();
-        source.hash(&mut hasher);
-        Self { hash: hasher.finish(), source }
-    }
+/// [`module`] for a worker: what wgpu refuses, and a panic of a translator,
+/// come back as the error.
+pub(crate) fn compile(gpu: &Gpu, stage: &ShaderStage, key: ModuleKey) -> Result<wgpu::ShaderModule, CreateError> {
+    catch_unwind(AssertUnwindSafe(|| create(gpu, || module(gpu, stage, key))))
+        .unwrap_or_else(|_| Err(CreateError::Invalid(format!("{}: the shader's translation panicked", stage.label()))))
 }
 
-impl Hash for Key {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        // Equality still compares the complete source and compilation inputs.
-        self.hash.hash(state);
-    }
+enum Slot<M> {
+    /// A worker compiles it.
+    Busy,
+    /// `text`: bytes of it. `used`: when it was last handed out.
+    Done { made: Result<M, CreateError>, text: usize, used: u64 },
 }
 
-type Compiled<M> = Result<M, Arc<str>>;
-type Slot<M> = Arc<OnceLock<Compiled<M>>>;
-
-struct Entries<M> {
-    slots: HashMap<Arc<Key>, Slot<M>>,
-    // Only successful creations are retained. Pending slots, at most one
-    // per active worker, cannot be evicted while callers are waiting.
-    ready: VecDeque<Arc<Key>>,
-    source_bytes: usize,
+/// What [`ShaderModules::begin`] finds.
+pub(crate) enum Begin<M> {
+    Done(Result<M, CreateError>),
+    /// The caller compiles it, and tells [`ShaderModules::finish`].
+    Mine,
+    /// Another worker compiles it.
+    Busy,
 }
 
-pub(super) struct ShaderModules<M = Arc<wgpu::ShaderModule>> {
-    entries: Mutex<Entries<M>>,
+struct Slots<M> {
+    by_key: HashMap<ModuleKey, Slot<M>>,
+    /// Bytes of text of those that are done.
+    text: usize,
+    uses: u64,
+}
+
+/// Compiled modules, the least recently used out first. What wgpu refused is
+/// kept as well: equal text is refused again.
+pub(crate) struct ShaderModules<M = wgpu::ShaderModule> {
+    slots: Mutex<Slots<M>>,
 }
 
 impl<M> Default for ShaderModules<M> {
     fn default() -> Self {
-        Self { entries: Mutex::new(Entries { slots: HashMap::new(), ready: VecDeque::new(), source_bytes: 0 }) }
-    }
-}
-
-impl ShaderModules {
-    pub(super) fn make_module(&self, gpu: &Gpu, label: &str, code: ShaderCode, shaded_depth: bool) -> Result<Arc<wgpu::ShaderModule>, String> {
-        let source = match code {
-            // Foreign modules still go through pipeline validation, and
-            // confer no successful shader-module validation on this cache.
-            ShaderCode::Module(module) => return Ok(module),
-            ShaderCode::Wgsl(text) => Source::Wgsl(text),
-            ShaderCode::Glsl { source, stage, defines } => Source::glsl(source, stage, defines, shaded_depth),
-        };
-        self.get_or_compile(source, |source| source.compile(gpu, label)).map_err(|error| error.to_string())
+        Self { slots: Mutex::new(Slots { by_key: HashMap::new(), text: 0, uses: 0 }) }
     }
 }
 
 impl<M: Clone> ShaderModules<M> {
-    fn get_or_compile(&self, source: Source, compile: impl FnOnce(&Source) -> Compiled<M>) -> Compiled<M> {
-        let key = Key::new(source);
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(slot) = entries.slots.get(&key).cloned() {
-            drop(entries);
-            return slot.wait().clone();
-        }
-        let key = Arc::new(key);
-        let slot = Arc::new(OnceLock::new());
-        entries.slots.insert(key.clone(), slot.clone());
-        drop(entries);
+    fn slots(&self) -> MutexGuard<'_, Slots<M>> {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
-        // Wake the duplicate callers even on unwind, then let the original
-        // panic escape the worker just as it does without this cache.
-        let compiled = catch_unwind(AssertUnwindSafe(|| compile(&key.source)));
-        let outcome = match &compiled {
-            Ok(result) => result.clone(),
-            Err(_) => Err(Arc::from("shader module creation panicked on another pipeline worker")),
-        };
-        let bytes = key.source.bytes();
-        let mut evicted = Vec::new();
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if outcome.is_ok() && bytes <= MAX_SOURCE_BYTES {
-            while entries.ready.len() >= MAX_MODULES || entries.source_bytes + bytes > MAX_SOURCE_BYTES {
-                let oldest = entries.ready.pop_front().expect("the module cache needs room");
-                entries.source_bytes -= oldest.source.bytes();
-                evicted.extend(entries.slots.remove_entry(&oldest));
+    /// The module of `key`, or whose turn it is to compile it. Never waits.
+    pub(crate) fn begin(&self, key: ModuleKey) -> Begin<M> {
+        let mut slots = self.slots();
+        slots.uses += 1;
+        let now = slots.uses;
+        match slots.by_key.get_mut(&key) {
+            Some(Slot::Done { made, used, .. }) => {
+                *used = now;
+                Begin::Done(made.clone())
             }
-            entries.source_bytes += bytes;
-            entries.ready.push_back(key);
-        } else {
-            entries.slots.remove(&key);
+            Some(Slot::Busy) => Begin::Busy,
+            None => {
+                slots.by_key.insert(key, Slot::Busy);
+                Begin::Mine
+            }
         }
-        assert!(slot.set(outcome).is_ok(), "the compiling worker owns this slot");
-        drop(entries);
-        // Releasing a shader handle can call into wgpu.
-        drop(evicted);
+    }
 
-        match compiled {
-            Ok(result) => result,
-            Err(panic) => resume_unwind(panic),
+    /// Whether another worker compiles it now.
+    pub(crate) fn is_busy(&self, key: ModuleKey) -> bool {
+        matches!(self.slots().by_key.get(&key), Some(Slot::Busy))
+    }
+
+    /// The caller of a [`Begin::Mine`] is through. A module that found no
+    /// memory is forgotten, so the next one who needs it tries again.
+    pub(crate) fn finish(&self, key: ModuleKey, text: usize, made: &Result<M, CreateError>) {
+        // Letting a module go calls into wgpu: after the lock.
+        let mut gone = Vec::new();
+        let mut slots = self.slots();
+        slots.by_key.remove(&key);
+        if !matches!(made, Err(CreateError::OutOfMemory)) && text <= MAX_TEXT {
+            while slots.by_key.len() >= MAX_MODULES || slots.text + text > MAX_TEXT {
+                let Some(oldest) = slots.oldest() else { break };
+                if let Some(Slot::Done { made, text, .. }) = slots.by_key.remove(&oldest) {
+                    slots.text -= text;
+                    gone.push(made);
+                }
+            }
+            slots.uses += 1;
+            slots.text += text;
+            let used = slots.uses;
+            slots.by_key.insert(key, Slot::Done { made: made.clone(), text, used });
         }
+        drop(slots);
+        drop(gone);
+    }
+}
+
+impl<M> Slots<M> {
+    fn oldest(&self) -> Option<ModuleKey> {
+        self.by_key
+            .iter()
+            .filter_map(|(key, slot)| match slot {
+                Slot::Done { used, .. } => Some((*used, *key)),
+                Slot::Busy => None,
+            })
+            .min_by_key(|(used, _)| *used)
+            .map(|(_, key)| key)
     }
 }
 
@@ -161,66 +168,84 @@ impl<M: Clone> ShaderModules<M> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn shader_keys_use_exact_compilation_inputs() {
-        let glsl = |text: &str, stage, value: &str, shaded_depth| {
-            Source::glsl(text.to_owned(), stage, vec![("DEFINE".to_owned(), value.to_owned())], shaded_depth)
-        };
-        let plain = glsl("source", ShaderStage::Fragment, "0", false);
-        assert_eq!(plain, glsl("source", ShaderStage::Fragment, "0", false));
-        assert_ne!(plain, glsl("source ", ShaderStage::Fragment, "0", false));
-        assert_ne!(plain, glsl("source", ShaderStage::Vertex, "0", false));
-        assert_ne!(plain, glsl("source", ShaderStage::Fragment, "1", false));
-        assert_ne!(plain, glsl("source", ShaderStage::Fragment, "0", true));
-        assert_ne!(plain, Source::Wgsl("source".to_owned()));
-        assert_eq!(glsl("source", ShaderStage::Vertex, "0", false), glsl("source", ShaderStage::Vertex, "0", true));
+    fn key(id: u64) -> ModuleKey {
+        ModuleKey { stage: ShaderId(id), shaded_depth: false }
     }
 
-    #[test]
-    fn duplicate_workers_share_a_compile_and_other_sources_can_compile() {
-        let modules = ShaderModules::<u8>::default();
-        let source = || Source::Wgsl("shared".to_owned());
-        let (started, compiling) = std::sync::mpsc::channel();
-        let (release, finish) = std::sync::mpsc::channel();
-        std::thread::scope(|threads| {
-            let first = threads.spawn(|| modules.get_or_compile(source(), move |_| {
-                started.send(()).unwrap();
-                finish.recv().unwrap();
-                Ok(7)
-            }));
-            compiling.recv().unwrap();
-            let duplicate = threads.spawn(|| modules.get_or_compile(source(), |_| panic!("duplicate compile")));
-            let independent = modules.get_or_compile(Source::Wgsl("different".to_owned()), |_| Ok(8));
-            release.send(()).unwrap();
-            assert_eq!(independent, Ok(8));
-            assert_eq!(first.join().unwrap(), Ok(7));
-            assert_eq!(duplicate.join().unwrap(), Ok(7));
-        });
+    fn compiled(modules: &ShaderModules<u32>, id: u64, text: usize, made: &Result<u32, CreateError>) {
+        assert!(matches!(modules.begin(key(id)), Begin::Mine));
+        modules.finish(key(id), text, made);
     }
 
+    /// One worker compiles a stage. Another that needs it meanwhile is told so
+    /// instead of compiling it too, and later both have the one module.
     #[test]
-    fn unsuccessful_compiles_can_retry_and_old_successes_are_evicted() {
-        let modules = ShaderModules::<usize>::default();
-        let source = || Source::Wgsl("retry".to_owned());
-        assert_eq!(modules.get_or_compile(source(), |_| Err(Arc::from("validation error"))), Err(Arc::from("validation error")));
-        let panic = catch_unwind(AssertUnwindSafe(|| modules.get_or_compile(source(), |_| panic!("compile panic"))));
-        assert!(panic.is_err());
-        assert_eq!(modules.get_or_compile(source(), |_| Ok(0)), Ok(0));
-        for id in 0..MAX_MODULES {
-            assert_eq!(modules.get_or_compile(Source::Wgsl(id.to_string()), |_| Ok(id)), Ok(id));
-        }
-        assert_eq!(modules.get_or_compile(source(), |_| Ok(1)), Ok(1));
+    fn a_stage_is_compiled_once() {
+        let modules = ShaderModules::<u32>::default();
+        assert!(matches!(modules.begin(key(1)), Begin::Mine));
+        assert!(matches!(modules.begin(key(1)), Begin::Busy));
+        assert!(modules.is_busy(key(1)) && !modules.is_busy(key(2)));
+        modules.finish(key(1), 10, &Ok(7));
+        assert!(matches!(modules.begin(key(1)), Begin::Done(Ok(7))));
+        assert!(!modules.is_busy(key(1)));
     }
 
+    /// What wgpu refused stays refused; what found no memory is tried again.
     #[test]
-    fn invalid_wgpu_shader_modules_are_reported_without_retaining_the_handle() {
-        let Some(gpu) = crate::harness::device::gpu_for("shader module validation") else { return };
+    fn only_a_lack_of_memory_is_tried_again() {
         let modules = ShaderModules::default();
-        let valid = || ShaderCode::Wgsl("@compute @workgroup_size(1) fn main() {}".to_owned());
-        let first = modules.make_module(gpu, "valid", valid(), false).unwrap();
-        let second = modules.make_module(gpu, "same source", valid(), true).unwrap();
-        assert!(Arc::ptr_eq(&first, &second));
-        assert!(modules.make_module(gpu, "invalid", ShaderCode::Wgsl("not WGSL".to_owned()), false).is_err());
-        assert_eq!(modules.entries.lock().unwrap().slots.len(), 1);
+        compiled(&modules, 1, 10, &Err(CreateError::Invalid("no".to_owned())));
+        assert!(matches!(modules.begin(key(1)), Begin::Done(Err(CreateError::Invalid(_)))));
+        compiled(&modules, 2, 10, &Err(CreateError::OutOfMemory));
+        compiled(&modules, 2, 10, &Ok(2));
+        assert!(matches!(modules.begin(key(2)), Begin::Done(Ok(2))));
+    }
+
+    /// Too many modules, or too much text: the one longest unused goes, and
+    /// never one that is being compiled.
+    #[test]
+    fn the_longest_unused_module_goes_first() {
+        let modules = ShaderModules::default();
+        assert!(matches!(modules.begin(key(0)), Begin::Mine));
+        for id in 1..MAX_MODULES as u64 {
+            compiled(&modules, id, 1, &Ok(id as u32));
+        }
+        assert!(matches!(modules.begin(key(1)), Begin::Done(Ok(1))), "used again");
+        compiled(&modules, 9_000, 1, &Ok(0));
+        assert!(modules.is_busy(key(0)));
+        assert!(matches!(modules.begin(key(1)), Begin::Done(_)));
+        assert!(matches!(modules.begin(key(2)), Begin::Mine), "2 went");
+
+        let modules = ShaderModules::default();
+        compiled(&modules, 1, MAX_TEXT / 2, &Ok(1));
+        compiled(&modules, 2, MAX_TEXT / 2, &Ok(2));
+        compiled(&modules, 3, 1, &Ok(3));
+        assert!(matches!(modules.begin(key(2)), Begin::Done(_)) && matches!(modules.begin(key(3)), Begin::Done(_)));
+        assert!(matches!(modules.begin(key(1)), Begin::Mine), "1 went");
+        compiled(&modules, 4, MAX_TEXT + 1, &Ok(4));
+        assert!(matches!(modules.begin(key(4)), Begin::Mine), "more text than all may have: not kept");
+        assert!(matches!(modules.begin(key(2)), Begin::Done(_)), "and nothing went for it");
+    }
+
+    /// Only a fragment stage that knows the switch has a second form.
+    #[test]
+    fn a_stage_without_the_switch_is_one_module() {
+        let glsl = |source: &str, fragment| ShaderStage::new("test", StageSource::Glsl { source: source.into(), fragment }, "main");
+        let knows = format!("#ifdef {SHADED_DEPTH}\n#endif\nvoid main() {{}}");
+        let forms = |stage: &ShaderStage| ModuleKey::new(stage, false) != ModuleKey::new(stage, true);
+        assert!(forms(&glsl(&knows, true)));
+        assert!(!forms(&glsl(&knows, false)));
+        assert!(!forms(&glsl("void main() {}", true)));
+        assert!(!forms(&ShaderStage::wgsl("test", "@fragment fn fs() {}", "fs")));
+    }
+
+    /// A refused text comes back as its error, on the thread that asked.
+    #[test]
+    fn a_broken_stage_is_an_error_and_no_panic() {
+        let Some(gpu) = crate::harness::device::gpu_for("a_broken_stage_is_an_error_and_no_panic") else { return };
+        let stage = |text: &str| ShaderStage::wgsl("test", text, "vs");
+        let compile = |stage: &ShaderStage| compile(gpu, stage, ModuleKey::new(stage, false));
+        assert!(matches!(compile(&stage("@vertex fn vs( {")), Err(CreateError::Invalid(_))));
+        assert!(compile(&stage("@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }")).is_ok());
     }
 }

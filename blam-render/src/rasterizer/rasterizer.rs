@@ -1,18 +1,16 @@
 //! The device: windowless for tests, or the host's (the app's, from egui)
-//! when hosted. Owned by B-1.
+//! when hosted.
 //!
 //! Adapter selection asks wgpu for the high-performance adapter with no
-//! surface (`request_adapter` ranks discrete, integrated, other, virtual, CPU;
-//! research 3 section 6). The device gets [`Gpu::WANTED`] as far as the
-//! adapter has it and the adapter's own limits, which lifts the WebGPU
-//! defaults the renderer outgrows (16 sampled textures a stage, 128 MiB
-//! storage bindings; finding 9).
+//! surface (`request_adapter` ranks discrete, integrated, other, virtual,
+//! CPU). The device gets [`Gpu::WANTED`] as far as the adapter has it and
+//! the adapter's own limits, which lifts the WebGPU defaults the renderer
+//! outgrows (16 sampled textures a stage, 128 MiB storage bindings).
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
-
 
 #[cfg(any(test, feature = "test-support"))]
 use crate::rasterizer::rasterizer_errors::GpuError;
@@ -70,6 +68,13 @@ pub struct Gpu {
     pub limits: wgpu::Limits,
     unorm16_targets: bool,
     packed_hdr_targets: bool,
+    /// What the device was made on: Direct3D 12 answers for the memory of a
+    /// process there and not on the device.
+    #[cfg_attr(not(windows), expect(dead_code, reason = "only Direct3D 12 asks the adapter"))]
+    adapter: wgpu::Adapter,
+    /// The limit [`crate::cache::Budget::of`] last gave for this device, 0
+    /// before the first: caches made under it follow the driver.
+    pub(crate) driver_budget: Arc<AtomicU64>,
     /// Which device this is: a new number for each device made into a
     /// `Gpu`, shared by its clones. A host that loses its device (the app's
     /// GPU reset after sleep) makes a new `Gpu` on the new device, and what
@@ -81,10 +86,13 @@ pub struct Gpu {
 impl Gpu {
     /// The features the renderer asks for, where the adapter has them.
     ///
-    /// Beyond the design's list: `ADDRESS_MODE_CLAMP_TO_BORDER` (the bitmap
-    /// address modes include border, [`crate::rasterizer::rasterizer_sampler_state_cache`]) and
+    /// Among them `ADDRESS_MODE_CLAMP_TO_BORDER` and, for an adapter without
+    /// it, `ADDRESS_MODE_CLAMP_TO_ZERO` (the bitmap address modes include
+    /// border, [`crate::rasterizer::rasterizer_sampler_state_cache`]);
     /// `TEXTURE_COMPRESSION_BC_SLICED_3D` (block-compressed volumes upload
-    /// natively where the adapter has it, [`crate::rasterizer::rasterizer_textures`]).
+    /// natively where the adapter has it, [`crate::rasterizer::rasterizer_textures`]);
+    /// and `PIPELINE_CACHE`, which only Vulkan has: what the driver compiled
+    /// is kept from run to run ([`crate::rasterizer::pipeline_list`]).
     pub const WANTED: wgpu::Features = wgpu::Features::TEXTURE_COMPRESSION_BC
         .union(wgpu::Features::POLYGON_MODE_LINE)
         .union(wgpu::Features::DEPTH32FLOAT_STENCIL8)
@@ -96,7 +104,15 @@ impl Gpu {
         .union(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
         .union(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
         .union(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER)
-        .union(wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D);
+        .union(wgpu::Features::ADDRESS_MODE_CLAMP_TO_ZERO)
+        .union(wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D)
+        .union(wgpu::Features::PIPELINE_CACHE);
+
+    /// The blocks Direct3D 12 and Vulkan memory is taken in. The first one
+    /// of a kind is small, so an app that shows one picture does not hold
+    /// 128 MiB for it, and a level's many textures still come out of few
+    /// large ones.
+    const MEMORY_BLOCKS: std::ops::Range<u64> = (32 << 20)..(256 << 20);
 
     /// A device with no surface (`compatible_surface: None`), for tests and
     /// snapshots. Reads no environment (`new_without_display_handle`), so the
@@ -140,9 +156,9 @@ impl Gpu {
     }
 
     /// The host's device, queue and adapter, when the host made them (the
-    /// app's, from egui's render state). Made from [`Self::device_descriptor`]
-    /// (B-4 passes it in `wgpu_options`), so the features read back here are
-    /// what was granted.
+    /// app's, from egui's render state). Made from
+    /// [`Self::device_descriptor`], so the features read back here are what
+    /// was granted.
     pub fn from_host(device: wgpu::Device, queue: wgpu::Queue, adapter: &wgpu::Adapter) -> Gpu {
         Self::from_parts(device, queue, adapter)
     }
@@ -161,7 +177,7 @@ impl Gpu {
             required_features,
             required_limits: adapter.limits(),
             experimental_features: wgpu::ExperimentalFeatures::default(),
-            memory_hints: wgpu::MemoryHints::Performance,
+            memory_hints: wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: Self::MEMORY_BLOCKS },
             trace: wgpu::Trace::Off,
         }
     }
@@ -173,7 +189,35 @@ impl Gpu {
         let packed_hdr_targets = packed_hdr_renderable(adapter, features);
         let limits = device.limits();
         let id = NEXT_GPU_ID.fetch_add(1, Ordering::Relaxed);
-        Gpu { device: Arc::new(device), queue: Arc::new(queue), info, features, limits, unorm16_targets, packed_hdr_targets, id }
+        #[cfg(target_os = "macos")]
+        compile_on_every_core(&device);
+        Gpu {
+            device: Arc::new(device),
+            queue: Arc::new(queue),
+            info,
+            features,
+            limits,
+            unorm16_targets,
+            packed_hdr_targets,
+            adapter: adapter.clone(),
+            driver_budget: Arc::default(),
+            id,
+        }
+    }
+
+    /// The graphics memory the driver gives this process now, in bytes;
+    /// `None` where it does not say. It changes while other programs come
+    /// and go (Direct3D 12, Vulkan).
+    pub(crate) fn driver_memory(&self) -> Option<u64> {
+        match self.info.backend {
+            #[cfg(target_os = "macos")]
+            wgpu::Backend::Metal => metal_memory(&self.device),
+            #[cfg(windows)]
+            wgpu::Backend::Dx12 => dx12_memory(&self.adapter),
+            #[cfg(any(windows, target_os = "linux"))]
+            wgpu::Backend::Vulkan => vulkan_memory(&self.device),
+            _ => None,
+        }
     }
 
     /// A buffer holding `contents` (padded with zeros to whole words), for
@@ -236,6 +280,105 @@ impl Gpu {
             .device
             .poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(30)) });
     }
+}
+
+/// Metal's `recommendedMaxWorkingSetSize`: what a process can use before
+/// its work slows down.
+#[cfg(target_os = "macos")]
+fn metal_memory(device: &wgpu::Device) -> Option<u64> {
+    use objc2_metal::MTLDevice as _;
+    // SAFETY: the Metal device is only asked for a number.
+    let device = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
+    Some(device.raw_device().recommendedMaxWorkingSetSize()).filter(|bytes| *bytes > 0)
+}
+
+/// Let Metal's compiler use every core: without it the system's compile
+/// service keeps to a few of them, however many pipelines wait. A property
+/// of the whole device, so the app's own pipelines gain from it too.
+#[cfg(target_os = "macos")]
+fn compile_on_every_core(device: &wgpu::Device) {
+    use objc2_metal::MTLDevice as _;
+    // Since macOS 13.3; a device before it does not know the property.
+    if macos_version().is_none_or(|version| version < (13, 3)) {
+        return;
+    }
+    // SAFETY: the property may be set at any time, from any thread.
+    if let Some(device) = unsafe { device.as_hal::<wgpu::hal::api::Metal>() } {
+        device.raw_device().setShouldMaximizeConcurrentCompilation(true);
+    }
+}
+
+/// The version of macOS, major and minor.
+#[cfg(target_os = "macos")]
+fn macos_version() -> Option<(u32, u32)> {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+    unsafe extern "C" {
+        fn sysctlbyname(name: *const c_char, old: *mut c_void, old_len: *mut usize, new: *mut c_void, new_len: usize) -> c_int;
+    }
+    let mut text = [0u8; 32];
+    let mut len = text.len();
+    // SAFETY: writes at most `len` bytes into `text`, which has as many.
+    let status = unsafe { sysctlbyname(c"kern.osproductversion".as_ptr(), text.as_mut_ptr().cast(), &raw mut len, std::ptr::null_mut(), 0) };
+    if status != 0 {
+        return None;
+    }
+    let text = CStr::from_bytes_until_nul(&text).ok()?.to_str().ok()?;
+    let mut parts = text.split('.').map(|part| part.parse::<u32>().ok());
+    Some((parts.next()??, parts.next().flatten().unwrap_or(0)))
+}
+
+/// Direct3D 12's `QueryVideoMemoryInfo`: the budget of this process in the
+/// memory next to the GPU, what it already uses included.
+#[cfg(windows)]
+fn dx12_memory(adapter: &wgpu::Adapter) -> Option<u64> {
+    use windows::Win32::Graphics::Dxgi::{DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO};
+    // SAFETY: the adapter is only asked for a number.
+    let adapter = unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() }?;
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: `info` outlives the call that fills it.
+    unsafe { adapter.as_raw().QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &raw mut info) }.ok()?;
+    Some(info.Budget).filter(|bytes| *bytes > 0)
+}
+
+/// Vulkan's `VK_EXT_memory_budget`: the budget of this process in the
+/// largest heap next to the GPU, what it already uses included. `None`
+/// where the driver has no such answer.
+#[cfg(any(windows, target_os = "linux"))]
+fn vulkan_memory(device: &wgpu::Device) -> Option<u64> {
+    use std::ffi::c_void;
+    /// `VkPhysicalDeviceMemoryBudgetPropertiesEXT`.
+    #[repr(C)]
+    struct MemoryBudget {
+        structure: i32,
+        next: *mut c_void,
+        budget: [u64; 16],
+        usage: [u64; 16],
+    }
+    /// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT`.
+    const MEMORY_BUDGET: i32 = 1_000_237_000;
+    /// `VK_API_VERSION_1_1`, the first with the call below.
+    const VERSION_1_1: u32 = 1 << 22 | 1 << 12;
+    /// `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT`.
+    const NEXT_TO_THE_GPU: u32 = 1;
+
+    // SAFETY: the device is only asked for numbers.
+    let device = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    let instance = device.shared_instance();
+    if instance.instance_api_version() < VERSION_1_1 || !device.enabled_device_extensions().contains(&c"VK_EXT_memory_budget") {
+        return None;
+    }
+    let ask = instance.raw_instance();
+    let mut heaps = Default::default();
+    // SAFETY: fills a structure of its own type that has nothing chained.
+    unsafe { ask.get_physical_device_memory_properties2(device.raw_physical_device(), &mut heaps) };
+    let mut memory = MemoryBudget { structure: MEMORY_BUDGET, next: std::ptr::null_mut(), budget: [0; 16], usage: [0; 16] };
+    heaps.p_next = (&raw mut memory).cast();
+    // SAFETY: the extension is on, `memory` has its layout and type number
+    // and outlives the call.
+    unsafe { ask.get_physical_device_memory_properties2(device.raw_physical_device(), &mut heaps) };
+    let count = heaps.memory_properties.memory_heap_count as usize;
+    let next_to_the_gpu = |at: usize| heaps.memory_properties.memory_heaps[at].flags.as_raw() & NEXT_TO_THE_GPU != 0;
+    (0..count.min(memory.budget.len())).filter(|&at| next_to_the_gpu(at)).map(|at| memory.budget[at]).max().filter(|bytes| *bytes > 0)
 }
 
 /// `limits` no better than an NVIDIA GeForce GTX 860M's (Maxwell) on Vulkan
@@ -342,6 +485,17 @@ pub fn gpu_tests_skipped() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The system says what this device may use, and how old it is: numbers
+    /// a Mac can have.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_says_how_much_memory_a_process_has() {
+        assert!(macos_version().is_some_and(|version| version >= (10, 15)), "{:?}", macos_version());
+        let Some(gpu) = crate::harness::device::gpu_for("metal_says_how_much_memory_a_process_has") else { return };
+        let bytes = gpu.driver_memory().expect("Metal's working set size");
+        assert!(bytes > 256 << 20, "{bytes}");
+    }
 
     /// The key keeps letters and digits, lower-cased, with single dashes.
     #[test]

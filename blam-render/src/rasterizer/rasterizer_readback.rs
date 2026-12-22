@@ -1,13 +1,178 @@
-//! Reading a texture back to the CPU, for shots and gates. Owned by B-1.
+//! Reading the GPU's results back to the CPU, two ways.
 //!
-//! A copy to a mapped buffer, then a blocking poll: no `glFinish` analogue
-//! is needed, and repeated frames read back the same bytes (research 3
-//! section 6: 12 sequential and 12 concurrent processes, 8 threads sharing a
-//! device, same hashes).
+//! [`ReadbackRing`] is for a live view: a frame records its copies, and a
+//! later frame takes what has arrived. It never waits on the GPU.
+//!
+//! [`read_back`] and what builds on it are for shots, snapshots and gates: a
+//! copy to a mapped buffer, then a blocking poll. Repeated frames read back
+//! the same bytes, from one thread or from eight sharing a device.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::rasterizer::rasterizer::Gpu;
-#[cfg(any(test, feature = "test-support"))]
+use crate::rasterizer::rasterizer_errors::create;
 use crate::rasterizer::rasterizer_textures::GpuTexture;
+
+/// A copy that waits for its submission or its map.
+const WAITING: u8 = 0;
+/// Its buffer is mapped.
+const MAPPED: u8 = 1;
+/// The map failed (a lost device), or the encoder was dropped unsubmitted.
+const GONE: u8 = 2;
+
+/// Collects after which a copy is taken for never submitted: its encoder is
+/// kept somewhere but will not reach the queue.
+const GIVE_UP_AFTER: u64 = 240;
+
+/// The smallest buffer of a ring: one texel's row, padded to the copy
+/// alignment.
+const SMALLEST: u64 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as u64;
+
+/// Tells a ring how the map of one copy ended. The encoder owns it until its
+/// commands are submitted; an encoder dropped before drops it too, which
+/// ends the copy at once.
+struct MapEnd(Arc<AtomicU8>);
+
+impl MapEnd {
+    fn done(self, mapped: bool) {
+        self.0.store(if mapped { MAPPED } else { GONE }, Ordering::Release);
+    }
+}
+
+impl Drop for MapEnd {
+    fn drop(&mut self) {
+        let _ = self.0.compare_exchange(WAITING, GONE, Ordering::Release, Ordering::Relaxed);
+    }
+}
+
+/// A copy that was recorded.
+struct InFlight<T> {
+    buffer: wgpu::Buffer,
+    /// Bytes to hand out: the buffer is larger.
+    len: usize,
+    tag: T,
+    state: Arc<AtomicU8>,
+    /// Collect epoch when this copy was recorded.
+    recorded: u64,
+}
+
+/// Copies that map themselves after their submission. At most `N` in flight;
+/// a copy whose encoder was never submitted is given up after 240 app
+/// frames. Values come out in the order they were recorded, each with its
+/// tag.
+pub struct ReadbackRing<T> {
+    label: &'static str,
+    /// Copies that may wait at once; further ones are not recorded, so a
+    /// stalled GPU skips measurements instead of filling memory.
+    limit: usize,
+    /// Oldest first.
+    copies: VecDeque<InFlight<T>>,
+    /// Read and unmapped, for the next copy of their size.
+    free: Vec<wgpu::Buffer>,
+    epoch: u64,
+}
+
+impl<T: Send> ReadbackRing<T> {
+    /// A ring of at most `in_flight` copies. It holds no buffer until the
+    /// first copy.
+    pub fn new(label: &'static str, in_flight: usize) -> Self {
+        Self { label, limit: in_flight.max(1), copies: VecDeque::new(), free: Vec::new(), epoch: 0 }
+    }
+
+    /// Record a copy of the first texel of `texture` into `encoder`, unless
+    /// too many already wait. [`Self::collect`] hands out the texel's bytes.
+    pub fn copy_texel(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, texture: &GpuTexture, tag: T) {
+        let Some(texel) = texture.format.block_copy_size(None) else {
+            return;
+        };
+        if texture.format.block_dimensions() != (1, 1) {
+            return;
+        }
+        self.copy(gpu, encoder, u64::from(texel), tag, |encoder, buffer| {
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: &texture.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo {
+                    buffer,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT), rows_per_image: None },
+                },
+                wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            );
+        });
+    }
+
+    /// Record a copy of the first `size` bytes of `source` into `encoder`,
+    /// unless too many already wait. The GPU copies whole words, so a `size`
+    /// that is not one needs the rest of its last word in `source`.
+    pub fn copy_buffer(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, source: &wgpu::Buffer, size: u64, tag: T) {
+        let Some(aligned_size) = size.checked_next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) else { return };
+        if aligned_size == 0 || aligned_size > source.size() {
+            return;
+        }
+        self.copy(gpu, encoder, size, tag, |encoder, buffer| {
+            encoder.copy_buffer_to_buffer(source, 0, buffer, 0, aligned_size);
+        });
+    }
+
+    fn copy(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, len: u64, tag: T, record: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer)) {
+        if self.copies.len() >= self.limit {
+            return;
+        }
+        // Sizes in steps of two, so a source that grows a little keeps its
+        // buffers, and one that shrank does not keep the large ones: only a
+        // buffer of the very step is used again.
+        let Some(size) = len.checked_next_power_of_two().map(|size| size.max(SMALLEST)) else { return };
+        let buffer = match self.free.iter().position(|buffer| buffer.size() == size) {
+            Some(at) => self.free.swap_remove(at),
+            None => {
+                self.free.clear();
+                let Ok(buffer) = create(gpu, || {
+                    gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(self.label),
+                        size,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    })
+                }) else { return };
+                buffer
+            }
+        };
+        record(encoder, &buffer);
+        let state = Arc::new(AtomicU8::new(WAITING));
+        let end = MapEnd(Arc::clone(&state));
+        // Mapped when the encoder's commands are submitted, not before.
+        encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Read, .., move |result| end.done(result.is_ok()));
+        self.copies.push_back(InFlight { buffer, len: len as usize, tag, state, recorded: self.epoch });
+    }
+
+    /// Hand `take` what has arrived since the last call, oldest first. Once
+    /// an app frame.
+    pub fn collect(&mut self, gpu: &Gpu, mut take: impl FnMut(T, &[u8])) {
+        self.epoch += 1;
+        if self.copies.is_empty() {
+            return;
+        }
+        let _ = gpu.device.poll(wgpu::PollType::Poll);
+        while let Some(front) = self.copies.front() {
+            let state = front.state.load(Ordering::Acquire);
+            if state == WAITING && self.epoch - front.recorded <= GIVE_UP_AFTER {
+                return;
+            }
+            let Some(copy) = self.copies.pop_front() else { return };
+            // Anything but a mapped buffer is let go of, not used again: its
+            // map may still come.
+            if state != MAPPED {
+                continue;
+            }
+            if let Ok(mapped) = copy.buffer.slice(..).get_mapped_range() {
+                take(copy.tag, &mapped[..copy.len]);
+            }
+            copy.buffer.unmap();
+            self.free.push(copy.buffer);
+        }
+    }
+}
 
 /// Why a read-back has no texels: the device did not finish its work or
 /// the buffer did not map, as when the device is lost while a snapshot
@@ -153,6 +318,93 @@ pub fn read_back_depth(gpu: &Gpu, tex: &GpuTexture) -> Vec<f32> {
 mod tests {
     use super::*;
     use crate::rasterizer::SceneTargets;
+
+    /// Collect until `want` values are there or the ring has nothing left to
+    /// wait for. The device is shared, so another test's poll may be the one
+    /// that runs a map's callback.
+    fn collected(gpu: &Gpu, ring: &mut ReadbackRing<u32>, want: usize) -> Vec<(u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        for _ in 0..GIVE_UP_AFTER {
+            gpu.wait_idle();
+            ring.collect(gpu, |tag, bytes| out.push((tag, bytes.to_vec())));
+            if out.len() >= want {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        out
+    }
+
+    /// Values come out in the order they were recorded, each with its tag
+    /// and its own length; what is over the limit is not recorded, and a
+    /// read buffer is used again.
+    #[test]
+    fn a_ring_hands_out_its_copies_in_order_with_their_tags() {
+        let Some(gpu) = crate::harness::device::gpu_for("a_ring_hands_out_its_copies_in_order_with_their_tags") else { return };
+        let source = |value: u8| gpu.buffer_with_contents("ring source", &[value; 16], wgpu::BufferUsages::COPY_SRC);
+        let mut ring = ReadbackRing::new("ring", 2);
+        for round in 0..2u8 {
+            let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ring") });
+            ring.copy_buffer(gpu, &mut encoder, &source(round * 3 + 1), 16, 1);
+            ring.copy_buffer(gpu, &mut encoder, &source(round * 3 + 2), 6, 2);
+            ring.copy_buffer(gpu, &mut encoder, &source(round * 3 + 3), 16, 3);
+            assert_eq!(ring.copies.len(), 2, "two in flight at most");
+            gpu.queue.submit([encoder.finish()]);
+            assert_eq!(collected(gpu, &mut ring, 2), [(1, vec![round * 3 + 1; 16]), (2, vec![round * 3 + 2; 6])]);
+            assert!(ring.copies.is_empty());
+            assert_eq!(ring.free.len(), 2, "the same two buffers in every round");
+        }
+    }
+
+    /// The first texel of a texture, as many bytes as its format has.
+    #[test]
+    fn a_ring_reads_the_first_texel() {
+        let Some(gpu) = crate::harness::device::gpu_for("a_ring_reads_the_first_texel") else { return };
+        let texture = texture(gpu);
+        let texels: Vec<u8> = (1..=64).collect();
+        gpu.queue.write_texture(
+            texture.as_image_copy(),
+            &texels,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: None },
+            wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let texture = GpuTexture { format: texture.format(), size: [4, 4, 1], mips: 1, texture, view };
+        let mut ring = ReadbackRing::new("texel", 4);
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("texel") });
+        ring.copy_texel(gpu, &mut encoder, &texture, 7);
+        gpu.queue.submit([encoder.finish()]);
+        assert_eq!(collected(gpu, &mut ring, 1), [(7, vec![1, 2, 3, 4])]);
+    }
+
+    /// An encoder dropped unsubmitted ends its copy at the next collect, and
+    /// one that is kept is given up after its number of collects; what comes
+    /// behind either still arrives.
+    #[test]
+    fn a_copy_that_was_never_submitted_does_not_hold_up_the_ring() {
+        let Some(gpu) = crate::harness::device::gpu_for("a_copy_that_was_never_submitted_does_not_hold_up_the_ring") else { return };
+        let source = gpu.buffer_with_contents("ring source", &[5; 16], wgpu::BufferUsages::COPY_SRC);
+        let encoder = || gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ring") });
+        let mut ring = ReadbackRing::new("ring", 4);
+        let mut dropped = encoder();
+        ring.copy_buffer(gpu, &mut dropped, &source, 16, 1);
+        drop(dropped);
+        let mut submitted = encoder();
+        ring.copy_buffer(gpu, &mut submitted, &source, 16, 2);
+        gpu.queue.submit([submitted.finish()]);
+        assert_eq!(collected(gpu, &mut ring, 1), [(2, vec![5; 16])]);
+
+        let mut kept = encoder();
+        ring.copy_buffer(gpu, &mut kept, &source, 16, 3);
+        ring.copy_buffer(gpu, &mut kept, &source, 16, 4);
+        for _ in 0..GIVE_UP_AFTER {
+            ring.collect(gpu, |_, _| panic!("nothing was submitted"));
+            assert_eq!(ring.copies.len(), 2);
+        }
+        ring.collect(gpu, |_, _| panic!("nothing was submitted"));
+        assert!(ring.copies.is_empty(), "both copies expired in the same frame");
+        drop(kept);
+    }
 
     #[test]
     fn unpack_rg11b10_preserves_lane_bits() {
@@ -321,7 +573,7 @@ mod tests {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         })
     }

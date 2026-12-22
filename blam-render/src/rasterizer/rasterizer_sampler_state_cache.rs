@@ -1,22 +1,24 @@
-//! Samplers, shared by state. Owned by B-1.
+//! Samplers, shared by state.
 //!
 //! A stage binds at most 16 samplers (`max_samplers_per_shader_stage` is 16
-//! on Metal and the WebGPU default; finding 9), while Baboon can author 96
-//! distinct states (4 address modes × 24 filter/anisotropy states,
-//! `gl/texture.rs:142-173`). Textures therefore share sampler objects by
-//! state: two states that make the same wgpu sampler get the same `Arc`.
+//! on Metal and the WebGPU default), while the tags can author 96 distinct
+//! states (4 address modes × 24 filter/anisotropy states). Textures
+//! therefore share sampler objects by state: two states that make the same
+//! wgpu sampler get the same `Arc`.
 
 use blam_tags::math::color_math::luma_601;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::rasterizer::rasterizer::Gpu;
-use crate::render::render::frame_caches_off;
+use crate::rasterizer::rasterizer_errors::create;
 
 /// A texture filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Filter {
     Point,
+    /// Halo CE's unfiltered minification: nearest level and texel, with linear magnification.
+    PointMinified,
     Bilinear,
     Trilinear,
     /// Trilinear drawn smaller than its texels, point drawn larger: a HUD's
@@ -35,11 +37,17 @@ pub struct SamplerState {
     /// The mip levels the level of detail is clamped to, finest first:
     /// Direct3D 11's `MinLOD` and `MaxLOD` (`None`: unclamped, −FLT_MAX
     /// and FLT_MAX). A Halo 4 or H2AMP material's `bitmap max mipmap` and
-    /// `bitmap min mipmap` (`h4::materials::options::h4_sampler`).
+    /// `bitmap min mipmap`; Direct3D 9's `D3DSAMP_MAXMIPLEVEL` where a pass
+    /// of the older games sets one. Part of the texture's own sampler, so a
+    /// limit one draw asks for never reaches the textures of another.
     pub lod: [Option<u8>; 2],
 }
 
 impl SamplerState {
+    /// Bilinear, clamped, the finest mip: how a frame target is read when it
+    /// is not read texel for texel.
+    pub const LINEAR_CLAMP: Self = Self::bilinear_clamp();
+
     /// Trilinear, wrapping on every axis: a bitmap's default.
     pub const fn wrap() -> Self {
         Self { address: [wgpu::AddressMode::Repeat; 3], filter: Filter::Trilinear, anisotropy: 1, border: None, lod: [None; 2] }
@@ -70,29 +78,31 @@ struct SamplerKey {
 }
 
 impl SamplerKey {
-    fn new(gpu: &Gpu, state: SamplerState) -> Self {
-        let border_allowed = gpu.has(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER);
-        let address = state.address.map(|mode| match mode {
-            // Without the feature, border is refused; clamp to the edge is
-            // the nearest the device has.
-            wgpu::AddressMode::ClampToBorder if !border_allowed => wgpu::AddressMode::ClampToEdge,
-            mode => mode,
-        });
-        let border = address
+    fn new(features: wgpu::Features, state: SamplerState) -> Self {
+        let border = state
+            .address
             .contains(&wgpu::AddressMode::ClampToBorder)
-            .then(|| border_color(state.border.unwrap_or([0.0; 4])));
+            .then(|| border_color(state.border.unwrap_or([0.0; 4])))
+            .and_then(|color| border_on(features, color));
+        let address = if border.is_some() { state.address } else { state.address.map(at_the_edge) };
         // wgpu takes anisotropy only with every filter linear; it is 1 for
         // the others, so they share regardless of the anisotropy asked.
         let anisotropy = match state.filter {
             Filter::Anisotropic => state.anisotropy.clamp(1, 16),
-            _ => 1,
+            Filter::Point | Filter::PointMinified | Filter::Bilinear | Filter::Trilinear | Filter::TrilinearCrisp => 1,
         };
         Self { address, filter: state.filter, anisotropy, border, lod: state.lod }
+    }
+
+    /// The same sampler without a border.
+    fn without_border(self) -> Self {
+        Self { address: self.address.map(at_the_edge), border: None, ..self }
     }
 
     fn descriptor(self) -> wgpu::SamplerDescriptor<'static> {
         let (mag, min, mip) = match self.filter {
             Filter::Point => (wgpu::FilterMode::Nearest, wgpu::FilterMode::Nearest, wgpu::MipmapFilterMode::Nearest),
+            Filter::PointMinified => (wgpu::FilterMode::Linear, wgpu::FilterMode::Nearest, wgpu::MipmapFilterMode::Nearest),
             Filter::Bilinear => (wgpu::FilterMode::Linear, wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Nearest),
             Filter::TrilinearCrisp => (wgpu::FilterMode::Nearest, wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Linear),
             Filter::Trilinear | Filter::Anisotropic => {
@@ -126,7 +136,30 @@ fn lod_clamps(lod: [Option<u8>; 2]) -> (f32, f32) {
     (min, max)
 }
 
-/// wgpu has four border colours, not any colour: the nearest of them.
+/// Clamp to the edge where `mode` is a border: the nearest a device without
+/// borders has.
+fn at_the_edge(mode: wgpu::AddressMode) -> wgpu::AddressMode {
+    match mode {
+        wgpu::AddressMode::ClampToBorder => wgpu::AddressMode::ClampToEdge,
+        wgpu::AddressMode::ClampToEdge | wgpu::AddressMode::Repeat | wgpu::AddressMode::MirrorRepeat => mode,
+    }
+}
+
+/// The border a device with `features` has for `color`: itself, else zero
+/// for the black ones (Direct3D 9's border color is 0 in every sampler of
+/// the games, so the border still reads black), else none.
+fn border_on(features: wgpu::Features, color: wgpu::SamplerBorderColor) -> Option<wgpu::SamplerBorderColor> {
+    if features.contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER) {
+        return Some(color);
+    }
+    let black = match color {
+        wgpu::SamplerBorderColor::TransparentBlack | wgpu::SamplerBorderColor::OpaqueBlack | wgpu::SamplerBorderColor::Zero => true,
+        wgpu::SamplerBorderColor::OpaqueWhite => false,
+    };
+    (black && features.contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_ZERO)).then_some(wgpu::SamplerBorderColor::Zero)
+}
+
+/// wgpu has four border colors, not any color: the nearest of them.
 /// Transparent when alpha is under a half, else white or black by luminance.
 fn border_color(rgba: [f32; 4]) -> wgpu::SamplerBorderColor {
     if rgba[3] < 0.5 {
@@ -141,7 +174,7 @@ fn border_color(rgba: [f32; 4]) -> wgpu::SamplerBorderColor {
 const COMMON_SAMPLERS: usize = 3 * 3 * 3 * 8;
 
 /// Dense index for unclamped LODs, three non-border address modes per axis,
-/// and the usual filter/anisotropy combinations. Border colour is immaterial
+/// and the usual filter/anisotropy combinations. Border color is immaterial
 /// here; the remaining states go through the full, device-normalized key.
 fn common_sampler_index(state: SamplerState) -> Option<usize> {
     if state.lod != [None; 2] {
@@ -161,7 +194,7 @@ fn common_sampler_index(state: SamplerState) -> Option<usize> {
         Filter::Trilinear => 2,
         Filter::TrilinearCrisp => 3,
         Filter::Anisotropic if (1..=4).contains(&state.anisotropy) => 3 + usize::from(state.anisotropy),
-        Filter::Anisotropic => return None,
+        Filter::Anisotropic | Filter::PointMinified => return None,
     };
     Some(address * 8 + filter)
 }
@@ -170,7 +203,7 @@ fn common_sampler_index(state: SamplerState) -> Option<usize> {
 #[derive(Default)]
 pub struct SamplerCache {
     // Hot hits skip key normalization and hashing. The map owns the canonical
-    // entry so bypassed states and the A/B control still share the same Arc.
+    // entry, so states outside the table share its sampler.
     common: Option<Box<[Option<Arc<wgpu::Sampler>>; COMMON_SAMPLERS]>>,
     samplers: HashMap<SamplerKey, Arc<wgpu::Sampler>>,
 }
@@ -178,22 +211,37 @@ pub struct SamplerCache {
 impl SamplerCache {
     /// The sampler for `state`, made on first use.
     pub fn get(&mut self, gpu: &Gpu, state: SamplerState) -> Arc<wgpu::Sampler> {
-        let index = if frame_caches_off("campaign_sampler") { None } else { common_sampler_index(state) };
+        let index = common_sampler_index(state);
         if let Some(index) = index
             && let Some(sampler) = self.common.as_ref().and_then(|common| common[index].as_ref())
         {
             return sampler.clone();
         }
 
-        let key = SamplerKey::new(gpu, state);
-        let sampler = self
-            .samplers
-            .entry(key)
-            .or_insert_with(|| Arc::new(gpu.device.create_sampler(&key.descriptor())))
-            .clone();
+        let sampler = self.by_key(gpu, SamplerKey::new(gpu.features, state));
         if let Some(index) = index {
             self.common.get_or_insert_with(|| Box::new([const { None }; COMMON_SAMPLERS]))[index] = Some(sampler.clone());
         }
+        sampler
+    }
+
+    fn by_key(&mut self, gpu: &Gpu, key: SamplerKey) -> Arc<wgpu::Sampler> {
+        if let Some(sampler) = self.samplers.get(&key) {
+            return Arc::clone(sampler);
+        }
+        let make = || gpu.device.create_sampler(&key.descriptor());
+        let sampler = if key.border == Some(wgpu::SamplerBorderColor::Zero) {
+            // wgpu 30.0.2 lists clamp to zero as a feature of its own and
+            // then asks every border sampler for the border color's
+            // feature too. What it refuses reads the edge.
+            match create(gpu, make) {
+                Ok(sampler) => Arc::new(sampler),
+                Err(_) => self.by_key(gpu, key.without_border()),
+            }
+        } else {
+            Arc::new(make())
+        };
+        self.samplers.insert(key, Arc::clone(&sampler));
         sampler
     }
 
@@ -248,40 +296,54 @@ mod tests {
         assert_eq!(common_sampler_index(SamplerState { filter: Filter::Anisotropic, anisotropy: 16, ..state }), None);
     }
 
+    /// States that make one wgpu sampler share it, through the table and
+    /// past it; a mip limit makes a sampler of its own.
     #[test]
-    fn common_sampler_hits_share_the_control_and_fallback_entries() {
-        use crate::render::render::FRAME_PART_OFF;
-        let Some(gpu) = crate::harness::device::gpu_for("common_sampler_hits_share_the_control_and_fallback_entries") else { return };
+    fn states_that_make_one_sampler_share_it() {
+        let Some(gpu) = crate::harness::device::gpu_for("states_that_make_one_sampler_share_it") else { return };
         let mut cache = SamplerCache::default();
         assert!(cache.is_empty());
         let state = SamplerState::point_clamp();
-        let alias = SamplerState { anisotropy: 16, border: Some([f32::NAN; 4]), ..state };
-        let previous = FRAME_PART_OFF.replace(Some("campaign_sampler"));
-        let control = cache.get(gpu, alias);
-        FRAME_PART_OFF.set(previous);
-        assert!(cache.common.is_none());
-
         let common = cache.get(gpu, state);
-        assert!(Arc::ptr_eq(&control, &common));
-        assert_eq!(cache.common.is_some(), !frame_caches_off("campaign_sampler"));
+        // Point sampling has no anisotropy, and no axis here reads a border.
+        let alias = SamplerState { anisotropy: 16, border: Some([f32::NAN; 4]), ..state };
         assert!(Arc::ptr_eq(&common, &cache.get(gpu, alias)));
-        let previous = FRAME_PART_OFF.replace(Some("campaign_sampler"));
-        let bypass = cache.get(gpu, state);
-        FRAME_PART_OFF.set(previous);
-        assert!(Arc::ptr_eq(&common, &bypass));
         assert_eq!(cache.len(), 1);
 
         let lod = SamplerState { lod: [None, Some(3)], ..state };
         let clamped = cache.get(gpu, lod);
         assert!(!Arc::ptr_eq(&common, &clamped));
         assert!(Arc::ptr_eq(&clamped, &cache.get(gpu, lod)));
+        assert!(Arc::ptr_eq(&common, &cache.get(gpu, state)), "the limit stays with the texture that has it");
         assert_eq!(cache.len(), 2);
 
         let border = SamplerState { address: [wgpu::AddressMode::ClampToBorder; 3], ..state };
         let bordered = cache.get(gpu, border);
-        let border_allowed = gpu.has(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER);
-        assert_eq!(Arc::ptr_eq(&common, &bordered), !border_allowed);
-        assert_eq!(cache.len(), 2 + usize::from(border_allowed));
+        if gpu.has(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER) {
+            assert!(!Arc::ptr_eq(&common, &bordered));
+        }
+        assert!(Arc::ptr_eq(&bordered, &cache.get(gpu, border)));
+    }
+
+    /// A black border without the adapter's border colors is zero where
+    /// the adapter has that, else the edge; a white one is never zero.
+    #[test]
+    fn a_black_border_falls_back_to_zero_then_to_the_edge() {
+        use wgpu::AddressMode::{ClampToBorder, ClampToEdge, Repeat};
+        let all = wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER | wgpu::Features::ADDRESS_MODE_CLAMP_TO_ZERO;
+        let zero = wgpu::Features::ADDRESS_MODE_CLAMP_TO_ZERO;
+        let state = SamplerState { address: [ClampToBorder, Repeat, ClampToBorder], border: Some([0.0; 4]), ..SamplerState::wrap() };
+        let key = |features, state| {
+            let key = SamplerKey::new(features, state);
+            (key.address, key.border)
+        };
+        assert_eq!(key(all, state), (state.address, Some(wgpu::SamplerBorderColor::TransparentBlack)));
+        assert_eq!(key(zero, state), (state.address, Some(wgpu::SamplerBorderColor::Zero)));
+        let edge = ([ClampToEdge, Repeat, ClampToEdge], None);
+        assert_eq!(key(wgpu::Features::empty(), state), edge);
+        assert_eq!(key(zero, SamplerState { border: Some([1.0; 4]), ..state }), edge);
+        let refused = SamplerKey::new(zero, state).without_border();
+        assert_eq!((refused.address, refused.border), edge, "what wgpu refuses reads the edge");
     }
 
     /// Mip clamps: none is wgpu's full range; either end alone; a maximum
@@ -294,9 +356,19 @@ mod tests {
         assert_eq!(lod_clamps([Some(4), Some(1)]), (4.0, 4.0));
     }
 
-    /// Border colours go to the nearest of wgpu's four.
     #[test]
-    fn border_colours_round_to_the_four_wgpu_has() {
+    fn ce_point_minification_keeps_linear_magnification_and_its_mip_limit() {
+        let state = SamplerState { filter: Filter::PointMinified, lod: [None, Some(2)], ..SamplerState::wrap() };
+        let sampler = SamplerKey::new(wgpu::Features::empty(), state).descriptor();
+        assert_eq!(sampler.mag_filter, wgpu::FilterMode::Linear);
+        assert_eq!(sampler.min_filter, wgpu::FilterMode::Nearest);
+        assert_eq!(sampler.mipmap_filter, wgpu::MipmapFilterMode::Nearest);
+        assert_eq!(sampler.lod_max_clamp, 2.0);
+    }
+
+    /// Border colors go to the nearest of wgpu's four.
+    #[test]
+    fn border_colors_round_to_the_four_wgpu_has() {
         assert_eq!(border_color([1.0, 1.0, 1.0, 1.0]), wgpu::SamplerBorderColor::OpaqueWhite);
         assert_eq!(border_color([0.1, 0.0, 0.2, 1.0]), wgpu::SamplerBorderColor::OpaqueBlack);
         assert_eq!(border_color([1.0, 1.0, 1.0, 0.0]), wgpu::SamplerBorderColor::TransparentBlack);

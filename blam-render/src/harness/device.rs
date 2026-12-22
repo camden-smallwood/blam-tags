@@ -1,10 +1,12 @@
-//! A windowless [`Gpu`](crate::rasterizer::Gpu) for tests,
-//! one per test thread or shared. Owned by B-1.
+//! A windowless [`Gpu`] for tests, shared or a test's own.
 //!
-//! One device is shared by every test in the binary: the first costs 13–17
-//! ms, and 8 threads sharing one device read back the same hashes as 8
-//! devices (research 3 section 6). Error scopes are per thread, so tests
-//! running at once don't catch each other's errors.
+//! One device is shared by every test in the binary: 8 threads sharing one
+//! device read back the same hashes as 8 devices. Error scopes are per
+//! thread, so tests running at once don't catch each other's errors.
+//!
+//! Caches of a test take [`crate::cache::Budget::UNLIMITED`] or a limit of
+//! the test's own. `Budget::of` answers for the machine the test runs on,
+//! and a picture must not depend on that.
 
 use std::sync::OnceLock;
 
@@ -37,11 +39,6 @@ pub fn gpu() -> Option<&'static Gpu> {
 /// The shared device for test `name`, or `None` after printing that it
 /// skipped.
 pub fn gpu_for(name: &str) -> Option<&'static Gpu> {
-    // GL-P2's toggle: `BABOON_P2_OLD_TEXTURE_WAIT` gives this test's thread
-    // POP-IN's old texture wait (`executor::OLD_TEXTURE_WAIT`).
-    if std::env::var_os("BABOON_P2_OLD_TEXTURE_WAIT").is_some() {
-        crate::render::render::OLD_TEXTURE_WAIT.set(true);
-    }
     let gpu = gpu();
     if gpu.is_none() {
         eprintln!("{name}: skipped, no adapter");
