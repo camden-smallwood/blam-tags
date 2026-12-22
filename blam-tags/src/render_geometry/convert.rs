@@ -97,6 +97,7 @@ pub struct MeshWriter<'a> {
     indices: Vec<u32>,
     draws: Option<MeshDraws>,
     keep_source: bool,
+    halo2_part_lod: Vec<Option<f32>>,
 }
 
 enum Written<'a> {
@@ -121,7 +122,7 @@ impl<'a> MeshWriter<'a> {
             None => Written::Kept(vec![VertexIn::default(); plan.vertices as usize]),
         };
         let exact = exact_values(plan);
-        Self { plan, vertices, exact, bounds: NO_BOUNDS, indices: Vec::new(), draws: None, keep_source: false }
+        Self { plan, vertices, exact, bounds: NO_BOUNDS, indices: Vec::new(), draws: None, keep_source: false, halo2_part_lod: Vec::new() }
     }
 
     /// Vertex `index` of the mesh. One past the plan's count is ignored.
@@ -168,7 +169,7 @@ impl<'a> MeshWriter<'a> {
     }
 
     fn finish(self, params: &GeometryParams) -> WrittenMesh {
-        let Self { plan, vertices, exact, bounds, mut indices, draws, keep_source } = self;
+        let Self { plan, vertices, exact, bounds, mut indices, draws, keep_source, halo2_part_lod } = self;
         let mut draws = draws.unwrap_or_else(|| MeshDraws {
             parts: plan.parts.clone(),
             subparts: plan.subparts.clone(),
@@ -176,7 +177,7 @@ impl<'a> MeshWriter<'a> {
         });
         keep_to_vertices(&mut indices, plan.vertices);
         draws.keep_to(indices.len());
-        let pieces = match vertices {
+        let mut pieces = match vertices {
             Written::Packed(_) => vec![Piece {
                 vertex_count: plan.vertices,
                 packed: None,
@@ -189,6 +190,19 @@ impl<'a> MeshWriter<'a> {
             }],
             Written::Kept(vertices) => SkinnedMesh { plan, params, vertices, indices, draws, keep_source }.pieces(),
         };
+        if !halo2_part_lod.is_empty() {
+            for piece in &mut pieces {
+                // A bone-palette split retains the original part's scale.
+                let mut scales: Vec<_> = piece.draws.parts.iter().zip(piece.part_numbers.iter())
+                    .filter_map(|(part, &number)| {
+                        let scale = (*halo2_part_lod.get(usize::from(number))?)?;
+                        (part.index_count != 0).then_some((part.index_start, part.index_count, scale))
+                    })
+                    .collect();
+                scales.sort_unstable_by_key(|&(start, count, _)| (start, count));
+                piece.indices.halo2_part_lod = Some(scales.into());
+            }
+        }
         WrittenMesh { bounds, pieces, keep_source }
     }
 }
@@ -568,7 +582,10 @@ fn moved(indices: &IndexRange, to: VertexRange) -> IndexRange {
         IndexFormat::U16 => 2,
         IndexFormat::U32 => 4,
     };
-    IndexRange { buffer: to.buffer, format: indices.format, first: to.offset / size, count: indices.count }
+    IndexRange {
+        buffer: to.buffer, format: indices.format, first: to.offset / size, count: indices.count,
+        halo2_part_lod: indices.halo2_part_lod.clone(),
+    }
 }
 
 /// The one element of a constant stream, shared by all meshes of the tag.
@@ -1924,6 +1941,7 @@ struct Halo2Section<'a> {
     body: Option<TagStruct<'a>>,
     /// How a model's section follows the skeleton; `None`: a level's section.
     skin: Option<H2SectionSkin>,
+    section_half_diagonal: Option<f32>,
 }
 
 struct Halo2Reader<'a> {
@@ -1940,14 +1958,27 @@ struct Halo2Reader<'a> {
 /// and a lightmap have it: always triangle lists, in their own order.
 /// [`LevelVertexLayout::World`] adds the light of the vertices beside them.
 pub fn halo2_section_reader<'a>(sections: Vec<TagStruct<'a>>, layout: LevelVertexLayout) -> Box<dyn MeshReader + 'a> {
+    halo2_section_reader_with_info(sections.into_iter().map(|section| (section, None)).collect(), layout)
+}
+
+/// Supply the outer section info when it lives apart from the geometry.
+pub fn halo2_section_reader_with_info<'a>(
+    sections: Vec<(TagStruct<'a>, Option<TagStruct<'a>>)>,
+    layout: LevelVertexLayout,
+) -> Box<dyn MeshReader + 'a> {
     let sections = sections
         .into_iter()
-        .map(|section| match section.field("section data") {
-            Some(data) => Halo2Section {
-                body: data.as_block().and_then(|block| block.element(0)?.field("section")?.as_struct()),
-                skin: Some(H2SectionSkin::read(&section)),
-            },
-            None => Halo2Section { body: Some(section), skin: None },
+        .map(|(section, info)| {
+            let info = info.or_else(|| section.descend("section info"));
+            let section_half_diagonal = info.and_then(halo2_compression_half_diagonal);
+            match section.field("section data") {
+                Some(data) => Halo2Section {
+                    body: data.as_block().and_then(|block| block.element(0)?.field("section")?.as_struct()),
+                    skin: Some(H2SectionSkin::read(&section)),
+                    section_half_diagonal,
+                },
+                None => Halo2Section { body: Some(section), skin: None, section_half_diagonal },
+            }
         })
         .collect();
     Box::new(Halo2Reader { sections, layout })
@@ -2009,8 +2040,12 @@ impl MeshReader for Halo2Reader<'_> {
         let rows = Rows::of(block);
         let vertices = halo2_vertex_rows(&rows);
         let skin = section.skin.as_ref().filter(|skin| self.layout.is_skinned() && skin.whole_node().is_none());
+        let mut lod_vertices = Vec::with_capacity(rows.len());
         for (number, row) in vertices.rows().enumerate() {
             let mut vertex = halo2_vertex(row);
+            let [x, y, z] = vertex.position;
+            let [u, v] = vertex.texcoord;
+            lod_vertices.push([x, y, z, u, v]);
             vertex.color = halo2_light_color(vertex.color);
             if let Some(skin) = skin {
                 let influences = skin.resolve(halo2_influences(row));
@@ -2023,6 +2058,16 @@ impl MeshReader for Halo2Reader<'_> {
             Some(block) => Rows::of(block).integers::<StripIndexField, _>(|index| index as u16)?,
             None => Vec::new(),
         };
+        let section_half_diagonal = section.section_half_diagonal.unwrap_or_else(|| {
+            let extent = halo2_lod_extent(lod_vertices.iter().copied());
+            halo2_half_diagonal([extent[0], extent[1], extent[2]])
+        });
+        out.halo2_part_lod = body.elements("parts").iter().map(|part| {
+            let start = usize::from(part.read_int_any("strip start index").unwrap_or(0) as u16);
+            let count = usize::from(part.read_int_any("strip length").unwrap_or(0) as u16);
+            let span = indices.get(start..start + count)?;
+            halo2_part_lod_scale(&lod_vertices, span, section_half_diagonal)
+        }).collect();
         let (indices, draws) = match section.skin {
             Some(_) => h2_model_draws(&body, &indices),
             None => halo2_level_draws(&body, &indices, rows.len()),
@@ -2031,6 +2076,45 @@ impl MeshReader for Halo2Reader<'_> {
         out.draws(draws);
         Ok(())
     }
+}
+
+fn halo2_compression_half_diagonal(info: TagStruct<'_>) -> Option<f32> {
+    // In the Halo 2 schema this block has no field name.
+    let bounds = info.fields().filter_map(|field| field.as_block())
+        .filter_map(|block| block.element(0))
+        .find(|bounds| bounds.field("position bounds x").is_some())?;
+    let extent = ["position bounds x", "position bounds y", "position bounds z"].map(|axis| {
+        let range = bounds.read_real_bounds(axis);
+        range.upper - range.lower
+    });
+    Some(halo2_half_diagonal(extent))
+}
+
+/// The load step `0x619270` uses the uncompressed positions and base UVs
+/// addressed by the authored index span, before strip expansion or splitting.
+fn halo2_part_lod_scale(vertices: &[[f32; 5]], span: &[u16], section_half_diagonal: f32) -> Option<f32> {
+    let mut points = span.iter().filter_map(|&index| vertices.get(usize::from(index)).copied()).peekable();
+    points.peek()?;
+    let [x, y, z, u, v] = halo2_lod_extent(points);
+    let part_half_diagonal = halo2_half_diagonal([x, y, z]);
+    let uv_diagonal = (u * u + v * v).sqrt().clamp(0.0001, 1.0);
+    Some((part_half_diagonal / section_half_diagonal).clamp(0.2, 1.0) / uv_diagonal)
+}
+
+fn halo2_lod_extent(points: impl Iterator<Item = [f32; 5]>) -> [f32; 5] {
+    let mut low = [f32::INFINITY; 5];
+    let mut high = [f32::NEG_INFINITY; 5];
+    for point in points {
+        for axis in 0..5 {
+            low[axis] = low[axis].min(point[axis]);
+            high[axis] = high[axis].max(point[axis]);
+        }
+    }
+    std::array::from_fn(|axis| (high[axis] - low[axis]).max(0.0))
+}
+
+fn halo2_half_diagonal([x, y, z]: [f32; 3]) -> f32 {
+    ((x * x + y * y + z * z).sqrt() * 0.5).clamp(0.0001, 100.0)
 }
 
 /// The triangles of a level section and its parts. Every part is a triangle
@@ -2357,6 +2441,24 @@ mod tests {
     }
 
     #[test]
+    fn halo2_lod_scale_follows_a_part_through_palette_splits_and_index_buffer_repacking() {
+        let input = mesh(LevelVertexLayout::Skinned, 10, |at| at as u8);
+        let mut writer = MeshWriter::new(&input.plan, None);
+        for (at, vertex) in input.vertices.iter().enumerate() {
+            writer.vertex(at as u32, vertex);
+        }
+        writer.indices(input.indices);
+        writer.halo2_part_lod = vec![Some(0.5)];
+        let written = writer.finish(&GeometryParams::model(5, false));
+        assert!(written.pieces.len() > 1);
+        for piece in written.pieces {
+            let part = &piece.draws.parts[0];
+            let range = moved(&piece.indices, VertexRange::from(piece.indices.buffer.clone()));
+            assert_eq!(range.halo2_part_lod_scale(part.index_start, part.index_count), Some(0.5));
+        }
+    }
+
+    #[test]
     fn whole_parts_share_a_piece_while_their_nodes_fit() {
         let mut test = mesh(LevelVertexLayout::Skinned, 3, |at| at as u8);
         test.plan.parts = vec![part(0, 3), part(3, 3), part(6, 3)];
@@ -2494,6 +2596,25 @@ mod tests {
         // 127.5 goes to the even byte.
         assert_eq!(halo2_weights([0.5, 0.5, 0.0, 0.0]), [127.0, 128.0, 0.0, 0.0].map(|byte| byte / 255.0));
         assert_eq!(halo2_light_color([1.0, 0.999, -1.0]), [1.0, 254.0 / 255.0, 0.0]);
+    }
+
+    #[test]
+    fn halo2_shader_lod_uses_the_authored_part_span_and_base_uv_bounds() {
+        let vertices = [
+            [0.0, 0.0, 0.0, 0.0, 0.0],
+            [3.0, 4.0, 0.0, 0.3, 0.4],
+            [6.0, 8.0, 0.0, 2.0, 2.0],
+        ];
+        let [x, y, z, ..] = halo2_lod_extent(vertices.into_iter());
+        let section = halo2_half_diagonal([x, y, z]);
+        assert_eq!(section, 5.0);
+        assert_eq!(halo2_part_lod_scale(&vertices, &[0, 1, u16::MAX, 1], section), Some(1.0));
+        assert_eq!(halo2_part_lod_scale(&vertices, &[0, 2], section), Some(1.0));
+        assert_eq!(halo2_part_lod_scale(&vertices, &[0, 1], 10.0), Some(0.5));
+        let degenerate = halo2_part_lod_scale(&vertices, &[1, 1], section).unwrap();
+        assert!((degenerate - 2000.0).abs() < 0.001);
+        assert_eq!(halo2_part_lod_scale(&vertices, &[], section), None);
+        assert_eq!(halo2_half_diagonal([1000.0, 0.0, 0.0]), 100.0);
     }
 
     #[test]

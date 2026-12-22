@@ -76,9 +76,12 @@ fn group_passes(shader: &Halo1Shader, image: u32, place: Dx9Place) -> Vec<Dx9Dra
         layers.chain(digits(transparent, own, image)).collect()
     };
     match shader {
-        Halo1Shader::TransparentGeneric(shader) => layered(&shader.transparent, generic_pass(shader, image)),
-        Halo1Shader::TransparentChicago(shader) | Halo1Shader::TransparentChicagoExtended(shader) => {
-            layered(&shader.transparent, chicago_pass(shader, image))
+        Halo1Shader::TransparentGeneric(shader) => layered(&shader.transparent, generic_pass(shader, image, place)),
+        Halo1Shader::TransparentChicago(shader) => {
+            layered(&shader.transparent, chicago_pass(shader, image, place == Dx9Place::Sky))
+        }
+        Halo1Shader::TransparentChicagoExtended(shader) => {
+            layered(&shader.transparent, chicago_pass(shader, image, false))
         }
         Halo1Shader::Water(shader) => special::water_passes(shader, image, place),
         Halo1Shader::Glass(shader) => glass::glass_passes(shader, image, place),
@@ -361,7 +364,7 @@ fn transparent_pass(shader: &Halo1TransparentShader, file: &str, function: &str,
 
 /// `shader_transparent_generic`: its stages are defines of the kit's shader,
 /// written before the name of its function.
-fn generic_pass(shader: &Halo1GenericShader, image: u32) -> Dx9DrawPass {
+fn generic_pass(shader: &Halo1GenericShader, image: u32, place: Dx9Place) -> Dx9DrawPass {
     let transparent = &shader.transparent;
     let mut stages: Vec<String> = Vec::new();
     // Each stage's two colors take a register in each half of the 16.
@@ -377,9 +380,12 @@ fn generic_pass(shader: &Halo1GenericShader, image: u32) -> Dx9DrawPass {
         constants[index].1 = stage.color0;
         constants[index + 8].1 = stage.color1;
     }
-    stages.push(generic_fade_stage(transparent.blend, transparent.fade, stages.len()));
-    // Fog on and not planar: the last stage fades rather than fogs.
-    constants.push((16, [1.0, 0.0, 0.0, 0.0]));
+    let fade_stage = stages.len();
+    let sky_fog = place == Dx9Place::Sky && transparent.blend == FramebufferBlend::AlphaBlend;
+    stages.push(generic_fade_stage(transparent.blend, transparent.fade, fade_stage));
+    // Sapien 0x7B7E90: the extra stage takes either the ordinary fade path
+    // or the planar tint path, using that stage's constant 0 as the tint.
+    constants.push((16, [1.0, truth(sky_fog), 0.0, 0.0]));
 
     let mut function = String::new();
     for (index, stage) in stages.iter().enumerate() {
@@ -391,6 +397,7 @@ fn generic_pass(shader: &Halo1GenericShader, image: u32) -> Dx9DrawPass {
     function += "main";
     let mut pass = transparent_pass(transparent, "transparent_generic_shader.psh", &function, image);
     pass.constants = constants;
+    pass.ce_sky_fog = sky_fog.then_some(fade_stage as u32);
     pass
 }
 
@@ -399,7 +406,7 @@ const MAXIMUM_GENERIC_STAGES: usize = 7;
 
 /// `shader_transparent_chicago` and `_extended`: one shader of the kit, its
 /// stages in constants.
-fn chicago_pass(shader: &Halo1ChicagoShader, image: u32) -> Dx9DrawPass {
+fn chicago_pass(shader: &Halo1ChicagoShader, image: u32, sky: bool) -> Dx9DrawPass {
     let transparent = &shader.transparent;
     let mut replicate = [0.0; 3];
     let mut functions = [(ChicagoFunction::Current, ChicagoFunction::Current); 3];
@@ -428,13 +435,16 @@ fn chicago_pass(shader: &Halo1ChicagoShader, image: u32) -> Dx9DrawPass {
         }
     }
     constants.push((19, [replicate[0], replicate[1], replicate[2], truth(shader.custom_edition_blending)]));
-    let fades = |mode| truth(transparent.fade == mode);
+    // Sapien 0x7B22D0: all three fade selectors off select the sky tint.
+    let sky_fog = sky && transparent.blend == FramebufferBlend::AlphaBlend;
+    let fades = |mode| truth(!sky_fog && transparent.fade == mode);
     constants.push((20, [fades(FadeMode::None), fades(FadeMode::WhenPerpendicular), fades(FadeMode::WhenParallel), 0.0]));
     constants.push((21, [truth(blend == 0), truth(blend == 1), truth(blend == 2), truth(blend == 3)]));
 
     let function = if transparent.first_map.is_cube() { "#define USE_CUBE 1\nmain" } else { "#define USE_CUBE 0\nmain" };
     let mut pass = transparent_pass(transparent, "chicago_shader.psh", function, image);
     pass.constants = constants;
+    pass.ce_sky_fog = sky_fog.then_some(0);
     pass
 }
 
@@ -522,6 +532,46 @@ mod tests {
     }
 
     #[test]
+    fn only_alpha_blended_chicago_and_generic_sky_groups_replace_their_fade() {
+        let alpha = || Halo1TransparentShader {
+            blend: FramebufferBlend::AlphaBlend,
+            fade: FadeMode::WhenParallel,
+            ..plain()
+        };
+        let chicago = chicago(alpha());
+        let extended = Halo1Shader::TransparentChicagoExtended(Halo1ChicagoShader {
+            transparent: alpha(),
+            custom_edition_blending: false,
+        });
+        let generic = Halo1Shader::TransparentGeneric(Halo1GenericShader {
+            transparent: alpha(),
+            stages: Box::default(),
+        });
+        let sky = |shader| transparent_passes(shader, 0, Dx9Place::Sky).remove(0);
+        let constant = |pass: &Dx9DrawPass, register| pass.constants.iter().find(|row| row.0 == register).unwrap().1;
+
+        let pass = sky(&chicago);
+        assert_eq!(pass.ce_sky_fog, Some(0));
+        assert_eq!(constant(&pass, 20), [0.0; 4]);
+        let pass = sky(&extended);
+        assert_eq!(pass.ce_sky_fog, None);
+        assert_eq!(constant(&pass, 20), [0.0, 0.0, 1.0, 0.0]);
+        let pass = sky(&generic);
+        assert_eq!(pass.ce_sky_fog, Some(1), "the stage after the implicit texture stage");
+        assert_eq!(constant(&pass, 16), [1.0, 1.0, 0.0, 0.0]);
+
+        let shader = Halo1Shader::TransparentGeneric(Halo1GenericShader {
+            transparent: Halo1TransparentShader { extra_layers: [chicago].into(), ..plain() },
+            stages: Box::default(),
+        });
+        let [layer, own]: [Dx9DrawPass; 2] = transparent_passes(&shader, 0, Dx9Place::Sky).try_into().unwrap();
+        assert_eq!((layer.ce_sky_fog, own.ce_sky_fog), (Some(0), None));
+        let pass = &transparent_passes(&generic, 0, Dx9Place::Structure)[0];
+        assert_eq!(pass.ce_sky_fog, None);
+        assert_eq!(constant(pass, 16), [1.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
     fn a_numeric_shader_draws_one_of_its_digits() {
         let numeric = CeNumeric { count: 10, limit: 60, digit: 0, place: 0, timer: false };
         let stage = Halo1StageMap {
@@ -553,7 +603,7 @@ mod tests {
     #[test]
     fn a_generic_shader_without_stages_still_has_two() {
         let shader = Halo1GenericShader { transparent: plain(), stages: Box::default() };
-        let PassRequest::Halo1 { entry, .. } = generic_pass(&shader, 0).request else {
+        let PassRequest::Halo1 { entry, .. } = generic_pass(&shader, 0, Dx9Place::Object).request else {
             panic!("a Halo CE request");
         };
         let lines: Vec<&str> = entry.lines().collect();

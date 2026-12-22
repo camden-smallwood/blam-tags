@@ -10,7 +10,7 @@ use blam_sim::render_methods::render_method_definitions_halo2::{Dx9Pass, H2Exter
 use blam_sim::render_methods::surface_shader::SurfaceShader;
 use blam_tags::{StoreId, TagKey};
 
-use super::dx9_material::{CeCarryState, CeCarryWrites, Dx9Material, Dx9Part, Dx9Place, Dx9Rules, animated_pixel, ce_phase, compile_rows, descriptions, layer_entry, sampler};
+use super::dx9_material::{CeCarryState, CeCarryWrites, Dx9Material, Dx9Part, Dx9Place, Dx9Rules, animated_pixel, ce_phase, compile_rows, descriptions, halo2_part_pixels, layer_entry, sampler};
 use super::render_method_submit_dx9::{Dx9Address, Dx9Depth, Dx9DrawPass, Dx9DrawTexture, Dx9Target, Dx9TextureSource};
 use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
 
@@ -151,6 +151,33 @@ fn halo2_turns_stay_in_template_order_at_each_lod() {
     }).collect::<Vec<_>>();
     assert_eq!(selected(48.0), [(0, Some("near0")), (1, Some("near1"))]);
     assert_eq!(selected(10.0), [(2, Some("far0"))]);
+    for (place, is_instance, sizes) in [
+        (Dx9Place::Object, false, [115.5, 116.5]),
+        (Dx9Place::Structure, false, [115.5, 116.5]),
+        (Dx9Place::Structure, true, [66.0, 66.5]),
+    ] {
+        let passes = descriptions(&shader, place, &part);
+        for height in [480, 1080] {
+            // Scale 0.5 requires 116 normalized pixels to reach 48.
+            // A small placed BSP instance reaches it earlier, at 116 / 1.75.
+            for (size, expected) in [(sizes[0], &[2][..]), (sizes[1], &[0, 1][..]), (sizes[0], &[2][..])] {
+                let pixels = halo2_part_pixels(size * height as f32 / 480.0, height, 0.1, is_instance, 0.5);
+                let selected: Vec<_> = passes.iter()
+                    .filter(|(_, pass)| pass.entry == layer_entry(Dx9Layer::Transparent) && pass.pixels.contains(&pixels))
+                    .map(|(turn, _)| *turn)
+                    .collect();
+                assert_eq!(selected, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn halo2_part_diameter_packs_before_scaling_and_only_boosts_small_bsp_instances() {
+    assert_eq!(halo2_part_pixels(7.99, 480, 0.12, false, 2.0), 8.0 * 0.85);
+    assert_eq!(halo2_part_pixels(7.99, 480, 0.12, true, 2.0), 24.0 * 0.85);
+    assert_eq!(halo2_part_pixels(7.99, 480, 0.13, true, 2.0), 8.0 * 0.85);
+    assert_eq!(halo2_part_pixels(4096.0, 480, 1.0, false, 1.0), 1020.0 * 0.85);
 }
 
 #[test]

@@ -36,7 +36,7 @@ pub mod vertex_type;
 
 pub use buffer::{BufferId, GeometryBuffer, IndexFormat, IndexRange, VertexRange};
 pub use convert::{
-    build_render_geometry, gen3_mesh_reader, halo2_section_reader, skinned_bytes, MeshFault, MeshPlan, MeshReader,
+    build_render_geometry, gen3_mesh_reader, halo2_section_reader, halo2_section_reader_with_info, skinned_bytes, MeshFault, MeshPlan, MeshReader,
     MeshWriter, ReadPayload, VertexRepair,
 };
 pub use decode::{decode_vertex_buffer, VertexDecodeError};

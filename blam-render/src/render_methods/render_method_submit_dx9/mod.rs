@@ -208,6 +208,8 @@ pub struct Dx9DrawPass {
     /// Water with `atmospheric fog`: the pixel register that is (1, 0, 0, 0)
     /// while the view has the fog (0x8615B0).
     pub water_fog: Option<u32>,
+    /// Pixel register carrying the planar tint for an alpha-blended Halo CE sky group.
+    pub ce_sky_fog: Option<u32>,
     /// Halo CE's fog pass over the structure: pixel registers 0 to 3 are the
     /// view's fog.
     pub planar_fog: bool,
@@ -259,6 +261,7 @@ impl Dx9DrawPass {
             glows: None,
             water_tint: None,
             water_fog: None,
+            ce_sky_fog: None,
             planar_fog: false,
             template: None,
         }

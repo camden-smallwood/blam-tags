@@ -306,6 +306,21 @@ impl LevelVisibility {
         }
     }
 
+    /// Halo 2 shader LOD uses the placement sphere or the authored cluster
+    /// bounds (Sapien 0x673030 and 0x616CD0), regardless of which parts draw.
+    pub(crate) fn halo2_shader_lod_sphere(&self, origin: InstanceOrigin) -> Option<(BoundingSphere, bool)> {
+        match origin {
+            InstanceOrigin::Instance { .. } => Some((self.stored_sphere(origin)?, true)),
+            InstanceOrigin::Cluster { bsp, cluster } => {
+                let (_, structure) = self.structures.iter().find(|(held, _)| *held == bsp)?;
+                let bounds = structure.clusters.get(usize::from(cluster))?.bounds;
+                let bounds = Aabb { min: bounds.map(|axis| axis.lower), max: bounds.map(|axis| axis.upper) };
+                Some((bounds.sphere(), false))
+            }
+            InstanceOrigin::Layer { .. } => None,
+        }
+    }
+
     /// What is kept for `world`, made anew when rows or objects were added.
     fn kept(&self, world: WorldRef<'_>) -> MutexGuard<'_, Kept> {
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);

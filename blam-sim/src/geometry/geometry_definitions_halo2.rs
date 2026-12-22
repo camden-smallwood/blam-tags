@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use blam_tags::render_geometry::{
     GeometryMeshFlags, LevelVertexLayout, MeshFault, MeshLighting, MeshPlan, MeshReader, MeshWriter, TexcoordRounding, VertexIn, VertexStream,
-    halo2_section_reader,
+    halo2_section_reader, halo2_section_reader_with_info,
 };
 use blam_tags::render_model::MeshVertexType;
 use blam_tags::{Reads, TagStruct, Want};
@@ -37,22 +37,32 @@ use crate::structures::structures_halo2::{H2Probes, h2_probe_sample};
 /// The struct at `path` in every element of `block`. An element without one
 /// stands for itself: it has no vertices, and the numbers of those behind it
 /// stay what they are.
-fn sections_of<'a>(owner: &TagStruct<'a>, block: &str, path: &str) -> Vec<TagStruct<'a>> {
-    owner.elements(block).into_iter().map(|element| element.descend(path).unwrap_or(element)).collect()
+fn sections_of<'a>(
+    owner: &TagStruct<'a>, block: &str, path: &str, info: &str,
+) -> Vec<(TagStruct<'a>, Option<TagStruct<'a>>)> {
+    owner.elements(block).into_iter()
+        .map(|element| (element.descend(path).unwrap_or(element), element.descend(info)))
+        .collect()
 }
 
 /// The sections of the structure BSP at `root` by mesh number: its clusters',
 /// its instance definitions' and its water definitions'.
 pub(crate) fn structure_sections_halo2<'a>(root: &TagStruct<'a>) -> Vec<TagStruct<'a>> {
-    let mut sections = sections_of(root, "clusters", "cluster data[0]/section");
-    sections.extend(sections_of(root, "instanced geometries definitions", "render info/render data[0]/section"));
-    sections.extend(root.elements("water definitions").iter().filter_map(|water| water.descend("section[0]/section")));
+    structure_sections_with_info(root).into_iter().map(|(section, _)| section).collect()
+}
+
+fn structure_sections_with_info<'a>(root: &TagStruct<'a>) -> Vec<(TagStruct<'a>, Option<TagStruct<'a>>)> {
+    let mut sections = sections_of(root, "clusters", "cluster data[0]/section", "section info");
+    sections.extend(sections_of(root, "instanced geometries definitions", "render info/render data[0]/section", "render info/section info"));
+    sections.extend(root.elements("water definitions").iter().filter_map(|water| {
+        Some((water.descend("section[0]/section")?, None))
+    }));
     sections
 }
 
 /// The meshes of the structure BSP at `root`.
 pub(crate) fn structure_mesh_reader_halo2<'a>(root: &TagStruct<'a>) -> Box<dyn MeshReader + 'a> {
-    halo2_section_reader(structure_sections_halo2(root), LevelVertexLayout::World)
+    halo2_section_reader_with_info(structure_sections_with_info(root), LevelVertexLayout::World)
 }
 
 /// The copy of a structure's meshes in the lightmap at `root`, its vertices
@@ -60,10 +70,10 @@ pub(crate) fn structure_mesh_reader_halo2<'a>(root: &TagStruct<'a>) -> Box<dyn M
 pub(crate) fn lightmap_mesh_reader_halo2<'a>(root: &TagStruct<'a>) -> Box<dyn MeshReader + 'a> {
     let mut sections = Vec::new();
     if let Some(group) = root.descend("lightmap groups[0]") {
-        sections.extend(sections_of(&group, "clusters", "cache data[0]/geometry"));
-        sections.extend(sections_of(&group, "poop definitions", "cache data[0]/geometry"));
+        sections.extend(sections_of(&group, "clusters", "cache data[0]/geometry", "geometry info"));
+        sections.extend(sections_of(&group, "poop definitions", "cache data[0]/geometry", "geometry info"));
     }
-    halo2_section_reader(sections, LevelVertexLayout::World)
+    halo2_section_reader_with_info(sections, LevelVertexLayout::World)
 }
 
 /// The meshes of the render model at `root`, one for each of its `sections`.

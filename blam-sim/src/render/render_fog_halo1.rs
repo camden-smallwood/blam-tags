@@ -631,6 +631,19 @@ mod tests {
     }
 
     #[test]
+    fn the_sky_tint_tracks_eye_depth_and_caps_at_maximum_density() {
+        let fog = FogDefinition { maximum_density: 0.75, ..fog(20.0, 4.0) };
+        let plane = RealPlane3d { i: 0.0, j: 0.0, k: 1.0, d: 2.0 };
+        let source = PlanarFogSource::Plane { plane, fog: 0 };
+        let tint = |z| view_fog(&inputs(AtmosphericFog::default(), Some((source, &fog)), [0.0, 0.0, z])).sky_planar_fog();
+
+        assert_eq!(tint(3.0), (fog.color, 0.0));
+        assert_eq!(tint(2.0), (fog.color, 0.0));
+        assert_eq!(tint(0.0), (fog.color, 0.375));
+        assert_eq!(tint(-6.0), (fog.color, 0.75));
+    }
+
+    #[test]
     fn a_region_fills_the_cluster_and_pulls_z_far_in() {
         let f = fog(50.0, 4.0);
         let v = view_fog(&inputs(AtmosphericFog::default(), Some((PlanarFogSource::Region { fog: 0 }, &f)), [0.0; 3]));

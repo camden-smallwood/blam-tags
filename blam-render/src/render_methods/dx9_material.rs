@@ -24,6 +24,7 @@ use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage, Ext
 use blam_sim::render_methods::surface_shader::SurfaceShader;
 use blam_tags::bitmap::BitmapHeader;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+use blam_tags::math::real_math::BoundingSphere;
 use blam_tags::render_geometry::vertex_layout::{LevelVertexLayout, VertexStream};
 
 use crate::cache::texture_table::TextureTable;
@@ -389,6 +390,7 @@ enum RegisterChange {
     WaterTint,
     WaterFog,
     WaterRippleBias,
+    CeSkyFog,
     ModelFog(usize),
     Glow(usize),
     ReceiverColor,
@@ -988,7 +990,7 @@ fn register_lifetime(changes: &[RegisterChange]) -> BlockLifetime {
         RegisterChange::Glow(_) => false,
         RegisterChange::CeAnimation | RegisterChange::Eye | RegisterChange::Color { .. } | RegisterChange::Camo(_) | RegisterChange::Extern(_, _)
         | RegisterChange::CarriedBump(_) | RegisterChange::WaterTint | RegisterChange::WaterFog | RegisterChange::WaterRippleBias | RegisterChange::ModelFog(_)
-        | RegisterChange::ReceiverColor | RegisterChange::ReceiverSpecular => true,
+        | RegisterChange::CeSkyFog | RegisterChange::ReceiverColor | RegisterChange::ReceiverSpecular => true,
     });
     if per_draw { BlockLifetime::Draw } else { BlockLifetime::Material }
 }
@@ -1048,6 +1050,9 @@ pub(super) fn compile_rows(pass: &Dx9DrawPass, shader: &TranslatedPass) -> (Box<
     }
     if ce_water_reflection(pass) {
         registers.entry(1).or_default().1.push(RegisterChange::WaterRippleBias);
+    }
+    if let Some(register) = pass.ce_sky_fog {
+        registers.entry(register).or_default().1.push(RegisterChange::CeSkyFog);
     }
     for (at, name) in FOG_NAMES.into_iter().enumerate() {
         if let Some(register) = named_register(shader, name) {
@@ -1466,6 +1471,21 @@ impl<'a> Moment<'a> {
                         );
                     }
                 }
+                RegisterChange::CeSkyFog => {
+                    // The sky's vertex fog stays off. This is its separate pixel tint,
+                    // from the window's eye and plane rather than the sky projection.
+                    if let Some(view) = self.draw.frame.game.halo1() {
+                        let fog = if self.draw.stage == StageId::MirrorView {
+                            view.mirror.as_ref().map(|mirror| &mirror.fog)
+                        } else {
+                            Some(&view.fog)
+                        };
+                        if let Some(fog) = fog {
+                            let (color, amount) = fog.sky_planar_fog();
+                            value = row4(color, amount);
+                        }
+                    }
+                }
                 RegisterChange::ModelFog(at) => {
                     if let Some(fog) = self.fog {
                         let rows = model_fog.get_or_insert_with(|| fog.object_fog_constants(self.center));
@@ -1589,6 +1609,28 @@ pub(super) fn animated_pixel(precision: ConstantPrecision, lane: usize, value: [
 impl Dx9Material {
     fn plan(&self, entry: EntryName) -> Option<&Dx9PassPlan> {
         self.entries.iter().find(|plan| plan.entry == entry)
+    }
+
+    fn projected_part_pixels(&self, draw: &DrawContext<'_>, sphere: BoundingSphere) -> f32 {
+        if matches!((&self.shader, self.place), (SurfaceShader::Halo2(_), Dx9Place::Structure | Dx9Place::Object)) {
+            let mesh = &draw.world.mesh(draw.mesh).desc;
+            let scale = mesh.parts.get(draw.part as usize)
+                .and_then(|part| mesh.indices.halo2_part_lod_scale(part.index_start, part.index_count));
+            if let Some(scale) = scale {
+                let structure = if self.place == Dx9Place::Structure {
+                    draw.world.assets.origins.instances.get(draw.instance as usize).and_then(|&origin| {
+                        draw.world.assets.visibility.as_ref()?.halo2_shader_lod_sphere(origin)
+                    })
+                } else {
+                    None
+                };
+                let (sphere, instance) = structure.unwrap_or((sphere, false));
+                return halo2_part_pixels(draw.view.sphere_pixels(&sphere), draw.view.size[1], sphere.radius, instance, scale);
+            }
+        }
+        // Generated geometry without an authored Halo 2 part uses its prior
+        // projected-size rule.
+        draw.view.sphere_pixels(&sphere) * 480.0 / draw.view.size[1].max(1) as f32
     }
 
     fn bind_rows(&self, plan: &Dx9PassPlan, draw: &DrawContext<'_>, lifetime: BlockLifetime, block: &UniformBlock, bytes: &mut [u8]) {
@@ -1859,11 +1901,8 @@ impl MaterialPasses for Dx9Material {
                     return Some(0..0);
                 }
             }
-            if plan.pixels != ALWAYS {
-                let pixels = draw.view.sphere_pixels(&sphere) * 480.0 / draw.view.size[1].max(1) as f32;
-                if !plan.pixels.contains(&pixels) {
-                    return Some(0..0);
-                }
+            if plan.pixels != ALWAYS && !plan.pixels.contains(&self.projected_part_pixels(draw, sphere)) {
+                return Some(0..0);
             }
         }
         if let Some(visibility) = &plan.visible && !visibility.shows(&Moment::new(self, draw, true).outputs) {
@@ -1929,6 +1968,16 @@ impl Dx9Material {
             }
         }
     }
+}
+
+/// Sphere diameter in 480 lines (0x7FA6D0), corrected only for small BSP
+/// instances (0x673030), packed to a byte (0x81E4A0), then scaled per part
+/// (0x81F630). The shader's authored bias is already in the pass thresholds.
+pub(super) fn halo2_part_pixels(pixels: f32, viewport_height: u32, radius: f32, instance: bool, part_scale: f32) -> f32 {
+    let projected = pixels * (480.0 / viewport_height.max(1) as f32);
+    let projected = if instance && radius < 0.13 { projected * 1.75 } else { projected };
+    let steps = (projected * 0.25) as u8;
+    f32::from(steps) * 4.0 * part_scale * 0.85
 }
 
 fn shadowed_entry(entry: EntryName) -> bool {

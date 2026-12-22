@@ -158,6 +158,9 @@ pub struct IndexRange {
     pub format: IndexFormat,
     pub first: u32,
     pub count: u32,
+    /// Halo 2 shader LOD scales, sorted by (part start, part count).
+    /// These spans are relative to this mesh's indices.
+    pub halo2_part_lod: Option<Arc<[(u32, u32, f32)]>>,
 }
 
 impl IndexRange {
@@ -179,7 +182,14 @@ impl IndexRange {
             format,
             first: 0,
             count: u32::try_from(indices.len()).unwrap_or(u32::MAX),
+            halo2_part_lod: None,
         }
+    }
+
+    pub fn halo2_part_lod_scale(&self, start: u32, count: u32) -> Option<f32> {
+        let parts = self.halo2_part_lod.as_deref()?;
+        let at = parts.binary_search_by_key(&(start, count), |&(start, count, _)| (start, count)).ok()?;
+        Some(parts[at].2)
     }
 
     /// `None` past the range or past its buffer.
