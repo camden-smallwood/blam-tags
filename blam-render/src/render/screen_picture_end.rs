@@ -125,6 +125,7 @@ impl LaterPicture {
 impl PictureEnd {
     pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Self, LoadError> {
         let game = cx.known_game()?;
+        crate::render::render_screen_stages::request_screen_stages(cx.sink, cx.level.is_some());
         let rules = RenderRules::of(Some(game)).picture;
         let textures = cx.materials()?.textures.clone();
         let bloom = BloomRules::of(game).map(BloomChain::new);

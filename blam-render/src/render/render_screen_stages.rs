@@ -122,6 +122,13 @@ enum GroupLayout {
 }
 
 impl GroupLayout {
+    fn create(self, gpu: &Gpu) -> Result<Arc<wgpu::BindGroupLayout>, CreateError> {
+        let entries = self.entries();
+        create(gpu, || Arc::new(gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("screen stage"), entries: &entries,
+        })))
+    }
+
     fn entries(self) -> Vec<wgpu::BindGroupLayoutEntry> {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
         let texture = |binding, sample_type| {
@@ -374,11 +381,7 @@ impl ScreenStages {
         if let Some(made) = self.layouts.get(&layout) {
             return Ok(Arc::clone(made));
         }
-        let entries = layout.entries();
-        let made = create(gpu, || {
-            gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("screen stage"), entries: &entries })
-        })?;
-        let made = Arc::new(made);
+        let made = layout.create(gpu)?;
         self.layouts.insert(layout, Arc::clone(&made));
         Ok(made)
     }
@@ -623,6 +626,36 @@ fn stencil_copy_state(bit: u32) -> PassState {
 
 /// The triangle every full-screen stage draws.
 static SCREEN_VERTEX: LazyLock<Arc<ShaderStage>> = LazyLock::new(|| ShaderStage::wgsl("full screen", SCREEN_TRIANGLE_WGSL, "vs_screen"));
+
+/// Supply the stages shared across pictures to the previous run's pipeline list.
+pub(crate) fn request_screen_stages(sink: &crate::main::load_pool::RequestSink, level: bool) {
+    sink.stage(&SCREEN_VERTEX);
+    if level {
+        sink.stage(&COPY_SHADERS.vertex);
+        sink.stage(&COPY_SHADERS.depth);
+        sink.stage(&COPY_SHADERS.stencil);
+    }
+}
+
+/// Reconstruct only layouts produced by the live screen and copy paths.
+pub(crate) fn replay_layout(gpu: &Gpu, key: &PipelineKey) -> Option<Arc<wgpu::BindGroupLayout>> {
+    let fragment = key.fragment?;
+    let layout = match key.bind_layout {
+        PipelineLayoutKey::FullScreen { inputs, constants } if key.vertex == SCREEN_VERTEX.id()
+            && inputs <= gpu.limits.max_sampled_textures_per_shader_stage as usize => GroupLayout::FullScreen { inputs, constants },
+        PipelineLayoutKey::DepthCopy if key.vertex == COPY_SHADERS.vertex.id() => {
+            if fragment == COPY_SHADERS.depth.id() {
+                GroupLayout::CopiedDepth
+            } else if fragment == COPY_SHADERS.stencil.id() {
+                GroupLayout::CopiedStencil
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    layout.create(gpu).ok()
+}
 
 /// The triangle of a depth copy; its instance index is the stencil bit that a
 /// draw copies.

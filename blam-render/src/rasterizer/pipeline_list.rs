@@ -1,4 +1,4 @@
-//! The mesh pipelines earlier runs drew with, on disk.
+//! Mesh, fullscreen and depth-copy pipelines earlier runs drew with, on disk.
 //!
 //! A cold pipeline costs about 124 ms, and a draw asks for its own only when
 //! its level is there. With this list a load starts them as soon as their
@@ -6,8 +6,8 @@
 //! picture. A line that fits nothing any more costs nothing: it goes by the
 //! hash of its stages' text, and a stage that never comes starts nothing.
 //!
-//! The list never says how a pipeline binds, only the number of its layout.
-//! That is worked out again from the stages; where it comes out different (a
+//! The list records the mesh layout ID or the shape of a screen pass.
+//! A mesh layout is worked out again from the stages; where it comes out different (a
 //! pass that reads a texture the device cannot filter) the draw that needs the
 //! pipeline asks for it as if there were no list.
 //!
@@ -137,7 +137,7 @@ struct Recorded {
     vertex: ShaderId,
     fragment: Option<ShaderId>,
     vertex_layout: u32,
-    layout: u64,
+    layout: RecordedLayout,
     targets: u32,
     state: RecordedState,
     buffers: Vec<RecordedBuffer>,
@@ -145,6 +145,19 @@ struct Recorded {
     colors: Vec<Option<u8>>,
     depth: Option<u8>,
     samples: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+enum RecordedLayout {
+    Standard(u64),
+    Screen { inputs: u8, constants: Option<ScreenConstants> },
+    DepthCopy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+enum ScreenConstants {
+    Uniform,
+    Storage,
 }
 
 /// A [`PassState`], as the numbers in it.
@@ -173,9 +186,22 @@ impl Recorded {
         std::iter::once(self.vertex).chain(self.fragment.filter(|&id| id != self.vertex))
     }
 
-    /// `None` for what is not a mesh pass, or has a format without a number.
+    /// Skip layouts we cannot reconstruct and formats without a number.
     fn new(key: &PipelineKey, desc: &PipelineDesc) -> Option<Self> {
-        let PipelineLayoutKey::Standard { id: StandardLayoutId(layout) } = key.bind_layout else { return None };
+        let layout = match key.bind_layout {
+            PipelineLayoutKey::Standard { id } => RecordedLayout::Standard(id.0),
+            PipelineLayoutKey::FullScreen { inputs, constants } => RecordedLayout::Screen {
+                inputs: u8::try_from(inputs).ok()?,
+                constants: match constants {
+                    None => None,
+                    Some(wgpu::BufferBindingType::Uniform) => Some(ScreenConstants::Uniform),
+                    Some(wgpu::BufferBindingType::Storage { read_only: true }) => Some(ScreenConstants::Storage),
+                    Some(wgpu::BufferBindingType::Storage { read_only: false }) => return None,
+                },
+            },
+            PipelineLayoutKey::DepthCopy => RecordedLayout::DepthCopy,
+            PipelineLayoutKey::Unspecified | PipelineLayoutKey::Hud { .. } => return None,
+        };
         let PassState { blend, depth_write, depth_compare, stencil, cull, bias, polygon, write_mask } = &key.state;
         let state = RecordedState {
             blend: blend.map(|blend| blend.0),
@@ -226,7 +252,17 @@ impl Recorded {
             vertex: self.vertex,
             fragment: self.fragment,
             layout: VertexLayoutId(self.vertex_layout),
-            bind_layout: PipelineLayoutKey::Standard { id: StandardLayoutId(self.layout) },
+            bind_layout: match self.layout {
+                RecordedLayout::Standard(layout) => PipelineLayoutKey::Standard { id: StandardLayoutId(layout) },
+                RecordedLayout::Screen { inputs, constants } => PipelineLayoutKey::FullScreen {
+                    inputs: usize::from(inputs),
+                    constants: constants.map(|kind| match kind {
+                        ScreenConstants::Uniform => wgpu::BufferBindingType::Uniform,
+                        ScreenConstants::Storage => wgpu::BufferBindingType::Storage { read_only: true },
+                    }),
+                },
+                RecordedLayout::DepthCopy => PipelineLayoutKey::DepthCopy,
+            },
             targets: TargetSetId(self.targets),
             state: PassState {
                 blend: blend.map(BlendKey),
@@ -433,15 +469,24 @@ impl PipelineList {
     /// on a worker.
     pub(crate) fn describe(&self, gpu: &Gpu, start: &Start) -> Option<PipelineDesc> {
         let desc = start.recorded.describe()?;
-        let vertex = self.reads(&start.vertex);
-        let fragment = start.fragment.as_ref().map(|stage| self.reads(stage));
-        let bindings = PassBindings::new(&vertex, fragment.as_deref(), None);
-        let layout = lock(&self.layouts).get(gpu, &bindings, |_| false).ok()?;
-        (layout.id == StandardLayoutId(start.recorded.layout)).then(|| PipelineDesc {
+        let bind_group_layouts = match start.recorded.layout {
+            RecordedLayout::Standard(id) => {
+                let vertex = self.reads(&start.vertex);
+                let fragment = start.fragment.as_ref().map(|stage| self.reads(stage));
+                let bindings = PassBindings::new(&vertex, fragment.as_deref(), None);
+                let layout = lock(&self.layouts).get(gpu, &bindings, |_| false).ok()?;
+                if layout.id != StandardLayoutId(id) { return None; }
+                layout.bind_group_layouts()
+            }
+            RecordedLayout::Screen { .. } | RecordedLayout::DepthCopy => {
+                vec![Some(crate::render::render_screen_stages::replay_layout(gpu, &start.key())?)]
+            }
+        };
+        Some(PipelineDesc {
             label: start.fragment.as_ref().unwrap_or(&start.vertex).label().to_owned(),
             vertex: Arc::clone(&start.vertex),
             fragment: start.fragment.clone(),
-            bind_group_layouts: layout.bind_group_layouts(),
+            bind_group_layouts,
             ..desc
         })
     }
@@ -608,14 +653,19 @@ mod tests {
         assert_eq!(folder.files(), [path], "no part of a file stays behind");
     }
 
-    /// Only a mesh pass has a layout that its stages alone give; a format
-    /// without a number is not guessed at.
+    /// Screen layout recipes preserve their distinct constant types.
     #[test]
     fn what_cannot_be_told_again_is_not_recorded() {
         let vertex = stage("a");
         let (key, desc) = pass(&vertex, None);
-        let screen = PipelineKey { bind_layout: PipelineLayoutKey::FullScreen { inputs: 1, constants: None }, ..key.clone() };
-        assert_eq!(Recorded::new(&screen, &desc), None);
+        for constants in [None, Some(wgpu::BufferBindingType::Uniform), Some(wgpu::BufferBindingType::Storage { read_only: true })] {
+            let screen = PipelineKey { bind_layout: PipelineLayoutKey::FullScreen { inputs: 1, constants }, ..key.clone() };
+            assert_eq!(Recorded::new(&screen, &desc).unwrap().key(), screen);
+        }
+        let copy = PipelineKey { bind_layout: PipelineLayoutKey::DepthCopy, ..key.clone() };
+        assert_eq!(Recorded::new(&copy, &desc).unwrap().key(), copy);
+        let unknown_layout = PipelineKey { bind_layout: PipelineLayoutKey::Unspecified, ..key.clone() };
+        assert_eq!(Recorded::new(&unknown_layout, &desc), None);
         let unknown = PipelineDesc { color_formats: vec![Some(wgpu::TextureFormat::Bc1RgbaUnorm)], ..PipelineDesc::default() };
         assert_eq!(Recorded::new(&key, &unknown), None);
         let mut other_build = Recorded::new(&key, &desc).expect("a mesh pass with known formats");
@@ -668,6 +718,42 @@ mod tests {
         entries.changed = true;
         assert!(entries.due(false).is_none(), "written a moment ago");
         assert!(entries.due(true).is_some());
+    }
+
+    #[test]
+    fn fullscreen_pipeline_replays_when_the_fragment_arrives() {
+        let Some(gpu) = crate::harness::device::gpu_for("fullscreen_pipeline_replays_when_the_fragment_arrives") else { return };
+        let folder = Folder::new("list-fullscreen");
+        let vertex = ShaderStage::wgsl("full screen", crate::rasterizer::rasterizer_wgsl::SCREEN_TRIANGLE_WGSL, "vs_screen");
+        let fragment = stage("
+            @group(0) @binding(0) var picture: texture_2d<f32>;
+            @group(0) @binding(1) var<uniform> tint: vec4<f32>;
+            @fragment fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+                return textureLoad(picture, vec2<i32>(uv), 0) * tint;
+            }");
+        let key = PipelineKey {
+            vertex: vertex.id(), fragment: Some(fragment.id()), layout: VertexLayoutId(0),
+            bind_layout: PipelineLayoutKey::FullScreen { inputs: 1, constants: Some(wgpu::BufferBindingType::Uniform) },
+            targets: TargetSetId(0), state: PassState::default(),
+        };
+        let layout = crate::render::render_screen_stages::replay_layout(gpu, &key).unwrap();
+        let desc = PipelineDesc {
+            vertex: Arc::clone(&vertex), fragment: Some(Arc::clone(&fragment)),
+            bind_group_layouts: vec![Some(layout)], color_formats: vec![Some(wgpu::TextureFormat::Rgba8Unorm)],
+            ..PipelineDesc::default()
+        };
+        let first = PipelineCache::new(gpu, 1);
+        first.keep_list_in(&folder.0);
+        let built = first.get_blocking(&key, move || desc);
+        assert!(matches!(built, PipelineState::Ready(_)), "{built:?}");
+        drop(first);
+        let second = PipelineCache::new(gpu, 1);
+        second.keep_list_in(&folder.0);
+        second.stage_arrived(&vertex);
+        assert!(second.peek(&key).is_none());
+        second.stage_arrived(&fragment);
+        second.wait_idle();
+        assert!(matches!(second.peek(&key), Some(PipelineState::Ready(_))));
     }
 
     /// Two runs on one device: what the first drew with, the second builds
