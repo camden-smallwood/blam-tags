@@ -21,24 +21,24 @@ use blam_tags_definitions::runtime::TagReference;
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
 use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
-use crate::rasterizer::rasterizer_states::BlendKey;
+use crate::rasterizer::rasterizer_states::{BlendKey, CullKey, PassState};
 use crate::rasterizer::rasterizer_stipple_halo3::{VOLUME_STENCIL, volume_stencil_state};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::Halo3Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, StepContext, ViewContext};
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_lights_reach::{carrier_shown, world_throttles};
-use crate::render::render_mesh::{MeshPart, PartKind};
+use crate::render::render_mesh::{MeshDesc, MeshPart, PartKind};
 use crate::render::render_object_layer::{is_gone, object_throttle};
 use crate::render::render_scene_patch::EditReport;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_shadow_pass::{
     BOX_ROWS, CasterRules, CasterSet, CasterShape, SHADOW_APPLY, ShadowBoxes, ShadowDraw, ShadowFilter, ShadowGenerate,
-    ShadowMode, ShadowPass, box_pass, box_rows, closer_wgsl, shadow_stages,
+    ShadowMode, ShadowPass, box_pass, box_rows, closer_wgsl, is_posed, shadow_stages, solid_caster_pass,
 };
 use crate::render::render_stages::{ClearValues, Read, StageDesc, StageKind, TargetDesc, TargetRef, TargetSet};
 use crate::render::render_view_features::Halo3ShadowsView;
-use crate::render::render_world::WorldKind;
+use crate::render::render_world::{WorldKind, WorldRef};
 use crate::render::shadow_rules::ShadowRules;
 use crate::render::views::game_views::{Halo3Game, Halo3View, Halo3ViewState};
 use crate::render_methods::render_method_submit::{MaterialEntry, MaterialTexture};
@@ -141,7 +141,7 @@ fn map_source() -> String {
     format!("@group(1) @binding(4) var shadow_map: texture_2d<f32>;\n{closest}\n{}", APPLY_WGSL.replace("TERMS", &terms))
 }
 
-fn apply_material(map: Option<TargetRef>) -> Result<Arc<ShaderPass>, String> {
+fn apply_pass(map: Option<TargetRef>) -> ShaderPass {
     let point = SamplerState::point_clamp();
     let (source, rows, kinds): (_, _, &'static [TextureKind]) = match map {
         Some(_) => (map_source(), APPLY_ROWS, &[TextureKind::D2, TextureKind::D2, TextureKind::D2]),
@@ -155,7 +155,17 @@ fn apply_material(map: Option<TargetRef>) -> Result<Arc<ShaderPass>, String> {
     if let Some(map) = map {
         pass = pass.texture("shadow_map", MaterialTexture::frame(map, point));
     }
-    pass.build()
+    pass
+}
+
+/// Material recipes for a studio caster and its screen-space apply volume.
+/// `layout` includes the vertex streams the caster needs for skinning. The
+/// apply reads the scene depth and normals from the box's position-only mesh.
+pub fn self_shadow_passes(two_sided: bool, layout: &MeshDesc) -> [ShaderPass; 2] {
+    let generate = solid_caster_pass(Some(GameId::Halo3), layout.layout_id(), is_posed(layout));
+    let caster = ShadowRules::HALO3.apply.caster;
+    let state = PassState { cull: if two_sided { CullKey::NONE } else { caster.cull }, write_mask: [0; 4], ..caster.state() };
+    [generate.state(state), apply_pass(Some(SELF_MAP))]
 }
 
 fn shadow_filter(pixels: f32, quality: f32) -> ShadowFilter {
@@ -223,7 +233,7 @@ impl CasterRules for Halo3Casters {
 /// caster index sees the final slots.
 pub struct Halo3Shadows {
     game: GameId,
-    casters: CasterSet,
+    casters: Arc<CasterSet>,
     boxes: ShadowBoxes,
     capsules: HashMap<TagReference, Vec<Capsule>>,
     throttles: LevelThrottles,
@@ -237,11 +247,11 @@ impl Halo3Shadows {
             return Ok(None);
         }
         let structure = !throttles.set.flags.disable_dynamic_lights && !throttles.set.flags.disable_dynamic_light_shadows;
-        let casters = CasterSet::load(cx, sink, &Halo3Casters, structure);
+        let casters = Arc::new(CasterSet::load(cx, sink, &Halo3Casters, structure));
         let material = |result: Result<Arc<ShaderPass>, String>| result.map_err(LoadError::Failed);
         let boxes = ShadowBoxes::load(sink, vec![
-            material(apply_material(Some(MAP)))?,
-            material(apply_material(None))?,
+            material(apply_pass(Some(MAP)).build())?,
+            material(apply_pass(None).build())?,
             material(box_pass("halo3 shadow stencil", None, APPLY_ROWS, &[]).entry(VOLUME_STENCIL).state(volume_stencil_state()).build())?,
         ]);
         let mut capsules = HashMap::new();
@@ -253,11 +263,15 @@ impl Halo3Shadows {
         }
         Ok(Some(Self { game: cx.known_game()?, casters, boxes, capsules, throttles, object_throttle: object_throttle(cx) }))
     }
+
+    pub(crate) fn caster_set(&self) -> Arc<CasterSet> {
+        Arc::clone(&self.casters)
+    }
 }
 
 impl LayerOutput for Halo3Shadows {
     fn rebase(&mut self, at: SceneBase) {
-        self.casters.rebase(at.instance);
+        Arc::make_mut(&mut self.casters).rebase(at.instance);
         self.boxes.rebase(at.instance);
     }
 }
@@ -442,7 +456,20 @@ impl FrameFeature<Halo3Game> for Halo3Shadows {
     }
 
     fn edited(&mut self, cx: &StepContext<'_>, edit: &EditReport) {
-        self.casters.edited(cx.world.instances, edit);
+        Arc::make_mut(&mut self.casters).edited(cx.world.instances, edit);
+    }
+}
+
+impl Halo3ShadowsView {
+    /// Apply the capture override after choosing sizes. Sapien selects Fancy
+    /// before testing either resolution threshold (Halo 3 `0x140829D34`,
+    /// ODST `0x1408B6DB4`).
+    pub(crate) fn for_snapshot(&mut self) {
+        for draw in &mut self.draws {
+            if matches!(draw.mode, ShadowMode::Compare(_)) {
+                draw.mode = ShadowMode::Compare(ShadowFilter::Fancy);
+            }
+        }
     }
 }
 
@@ -471,30 +498,44 @@ impl Halo3SelfShadow {
         if cx.kind != WorldKind::Object || world_throttles(cx).set.flags.disable_self_shadow {
             return Ok(None);
         }
-        let casters = CasterSet::load(cx, sink, &Halo3Casters, false);
-        let boxes = ShadowBoxes::load(sink, vec![apply_material(Some(SELF_MAP)).map_err(LoadError::Failed)?]);
+        let mut apply = None;
+        let casters = CasterSet::load_with_solids(cx, sink, &Halo3Casters, false, |layout| {
+            let [generate, apply_recipe] = self_shadow_passes(false, layout);
+            apply.get_or_insert(apply_recipe);
+            generate.build()
+        });
+        // A family made entirely of cutouts keeps its own generation passes.
+        let apply = apply.unwrap_or_else(|| apply_pass(Some(SELF_MAP)));
+        let boxes = ShadowBoxes::load(sink, vec![apply.build().map_err(LoadError::Failed)?]);
         Ok(Some(Self { casters, boxes }))
     }
 
-    fn push(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
-        let states = cx.world.objects;
-        let Some(rules) = ShadowRules::HALO3.object else { return };
+    fn draws(&self, world: WorldRef<'_>) -> Vec<ShadowDraw> {
+        let states = world.objects;
+        let mut draws = Vec::new();
+        let Some(rules) = ShadowRules::HALO3.object else { return draws };
         for (object, _) in states.objects().iter().filter(|(_, row)| row.parent.is_none()) {
             let state = states.row(object);
             let ObjectLight::Halo3(light) = &state.light else { continue };
             if !state.shown {
                 continue;
             }
+            // Sapien passes true for self reception when isolating the caster
+            // (Halo 3 0x140827935, ODST 0x1408B49C5). The model's PRT settings
+            // govern baked transfer, so the studio switch controls this map.
             let mut casters = Vec::new();
             self.casters.of_family(states, object, &mut casters);
+            if casters.is_empty() {
+                continue;
+            }
             let bounds = self.casters.family_box(states, object, shadow_direction(&state.light, &rules));
-            let draw = ShadowDraw {
+            draws.push(ShadowDraw {
                 object: Some(object), slot: 0, view: ShadowRules::HALO3.apply.caster.camera(bounds.camera(MAP_SIDE)),
                 side: MAP_SIDE, bounds, alpha: blam_sim::render::render_objects_static_lighting::gen3_shadow_alpha(light.sample.contrast),
                 mode: ShadowMode::Compare(ShadowFilter::Bilinear), casters,
-            };
-            map_stages(cx, &self.boxes, TargetId::SelfShadowMap, &[draw], out);
+            });
         }
+        draws
     }
 }
 
@@ -506,18 +547,24 @@ impl LayerOutput for Halo3SelfShadow {
 }
 
 impl FrameFeature<Halo3Game> for Halo3SelfShadow {
+    fn view(&self, cx: &ViewContext<'_>, _state: &mut Halo3ViewState, out: &mut Halo3View) {
+        if cx.input.studio.as_ref().is_some_and(|studio| studio.switches.self_shadow) {
+            out.shadows.draws = self.draws(cx.world);
+        }
+    }
+
     fn targets(&self, _cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
         out.push(TargetDesc::sized(TargetId::SelfShadowMap, SHADOW_MAP_FORMAT, [MAP_SIDE; 2]));
     }
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
-        if cx.input.studio.as_ref().is_some_and(|studio| studio.switches.self_shadow) {
-            self.push(cx, out);
+        if let Some(view) = cx.game.halo3() {
+            map_stages(cx, &self.boxes, TargetId::SelfShadowMap, &view.shadows.draws, out);
         }
     }
 
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
-        self.push(cx, out);
+        map_stages(cx, &self.boxes, TargetId::SelfShadowMap, &self.draws(cx.world), out);
     }
 
     fn edited(&mut self, cx: &StepContext<'_>, edit: &EditReport) {
@@ -571,5 +618,21 @@ mod tests {
         assert_eq!(shadow_filter(93.0, 1.0), ShadowFilter::Faster);
         assert_eq!(shadow_filter(512.0, 0.7), ShadowFilter::Faster);
         assert_eq!(shadow_filter(512.0, 1.0), ShadowFilter::Bilinear);
+    }
+
+    #[test]
+    fn snapshot_overrides_the_filter_without_changing_map_resolution_or_ambient_shadows() {
+        let bounds = blam_sim::render::render_lightmap_shadows::shadow_box([0.0; 3], [0.0, 0.0, -1.0], 1.0, 1.0);
+        let draw = |side, mode| ShadowDraw {
+            object: None, slot: 0, view: bounds.camera(side), side, bounds, alpha: 1.0, mode, casters: Vec::new(),
+        };
+        let mut view = Halo3ShadowsView {
+            draws: vec![draw(16, ShadowMode::Compare(ShadowFilter::Point)), draw(512, ShadowMode::Projected)],
+            capsules: Vec::new(),
+        };
+        view.for_snapshot();
+        assert_eq!(view.draws[0].mode, ShadowMode::Compare(ShadowFilter::Fancy));
+        assert_eq!(view.draws[0].side, 16);
+        assert_eq!(view.draws[1].mode, ShadowMode::Projected);
     }
 }

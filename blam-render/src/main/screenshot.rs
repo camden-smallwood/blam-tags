@@ -522,6 +522,9 @@ fn recipes(
         }
         still.last = None;
         let mut frame = Arc::try_unwrap(frame).map_err(|_| "the snapshot frame is shared")?;
+        if let GameView::Halo3(game) = &mut frame.game {
+            game.shadows.for_snapshot();
+        }
         if window_lens {
             let screen = match &mut frame.game {
                 GameView::Halo1(_) | GameView::Halo2(_) => None,

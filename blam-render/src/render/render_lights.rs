@@ -25,12 +25,14 @@ use crate::render::render_frame_ids::TargetId;
 use crate::render::render_frame_slots::Halo3Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, StepContext, ViewContext};
 use crate::render::render_layer_filter::Layer;
-use crate::render::render_light_patterns::{LightImage, LightPattern, RerenderLight, RerenderRules, light_camera, rerender_stages};
+use crate::render::render_light_patterns::{LightImage, LightPattern, RerenderLight, RerenderRules, light_camera, rerender_stages, rerender_with_casters};
 use crate::render::render_lights_reach::{carrier_shown, world_throttles};
 use crate::render::render_lights_screen::{InlineLights, LightVolume, light_bounds};
 use crate::render::render_mesh::PartKind;
 use crate::render::render_receivers::{DrawAgain, ReceiverKinds, ReceiverQuery, draw_again};
 use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_scene_patch::EditReport;
+use crate::render::render_shadow_pass::CasterSet;
 use crate::render::render_stages::TargetDesc;
 use crate::render::render_view_features::Halo3LightsView;
 use crate::render::render_world::SimWorld;
@@ -67,6 +69,7 @@ pub struct Halo3Lights {
     simple: usize,
     expensive: usize,
     shadows: bool,
+    casters: Option<Arc<CasterSet>>,
     without_places: FadeWithoutPlaces,
 }
 
@@ -136,10 +139,16 @@ impl Halo3Lights {
             simple: throttles.inline_lights.min(SIMPLE_LIGHTS),
             expensive: throttles.rerender_lights.min(EXPENSIVE_LIGHTS),
             shadows: !throttles.set.flags.disable_dynamic_light_shadows,
+            casters: None,
             without_places: if cx.game == Some(GameId::Halo3Odst) { FadeWithoutPlaces::FadeOut } else { FadeWithoutPlaces::Hold },
         };
         feature.list(&cx.effects.lights);
         Ok(Some(feature))
+    }
+
+    /// Called after merging the scene, when stand-ins have their final slots.
+    pub(crate) fn use_casters(&mut self, casters: Arc<CasterSet>) {
+        self.casters = Some(casters);
     }
 
     fn list(&mut self, world: &LightWorld) {
@@ -407,8 +416,19 @@ impl FrameFeature<Halo3Game> for Halo3Lights {
     }
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
-        if let Some(view) = cx.game.halo3() {
+        let Some(view) = cx.game.halo3() else { return };
+        if let Some(casters) = &self.casters {
+            rerender_with_casters(cx, &view.lights.rerender, &self.rules(), Halo3Slot::Lights, out, |light, view, slots| {
+                casters.of_redraw(cx.world, &view.frustum(), light.shadow == Some(1), slots);
+            });
+        } else {
             rerender_stages(cx, &view.lights.rerender, &self.rules(), Halo3Slot::Lights, out);
+        }
+    }
+
+    fn edited(&mut self, cx: &StepContext<'_>, edit: &EditReport) {
+        if let Some(casters) = &mut self.casters {
+            Arc::make_mut(casters).edited(cx.world.instances, edit);
         }
     }
 
@@ -427,7 +447,7 @@ impl FrameFeature<Halo3Game> for Halo3Lights {
             shadow: self.shadows.then_some(0),
             constants: [[0.0; 4]; 5],
         };
-        crate::render::render_light_patterns::rerender_with_casters(cx, &[light], &self.rules(), Halo3Slot::Lights, out, |_, _, slots| {
+        rerender_with_casters(cx, &[light], &self.rules(), Halo3Slot::Lights, out, |_, _, slots| {
             slots.extend(cx.world.instances.iter().filter_map(|(slot, row)| row.tags.intersects(crate::render::render_instance::DrawableTags::SHADOW_CASTER).then_some(slot)));
         });
     }

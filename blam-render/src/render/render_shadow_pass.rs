@@ -67,7 +67,7 @@ pub const SHADOW_VOLUME: DrawableTags = DrawableTags::SHADOW_VOLUME;
 ///
 /// A stand-in has its instance's vertices, bones and place. Its parts have the
 /// numbers of the instance's own, so a choice of parts means the same for both.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CasterSet {
     /// Slots by object, ascending.
     by_object: Vec<Vec<u32>>,
@@ -75,7 +75,7 @@ pub struct CasterSet {
     /// the objects there were at the load, for whom roots never change.
     families: Vec<Vec<ObjectIndex>>,
     /// Structure and instances by where they are.
-    cells: Vec<Cell>,
+    cells: Vec<Arc<Cell>>,
 }
 
 /// Which parts of an instance cast, and how.
@@ -132,6 +132,7 @@ fn source_of(row: &Instance, slot: u32) -> u32 {
 const CELL: f32 = 20.0;
 
 /// The casters whose middle is in one cube of the level.
+#[derive(Clone)]
 struct Cell {
     /// Round all of them.
     sphere: BoundingSphere,
@@ -145,11 +146,20 @@ impl CasterSet {
     ///
     /// A second call for the same world takes over the stand-ins of the first.
     pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink, rules: &dyn CasterRules, structure: bool) -> Self {
+        Self::load_with_solids(cx, sink, rules, structure, |desc| {
+            solid_caster_pass(cx.game, desc.layout_id(), is_posed(desc)).build()
+        })
+    }
+
+    pub(crate) fn load_with_solids(
+        cx: &LoadCx<'_>, sink: &mut SceneSink, rules: &dyn CasterRules, structure: bool,
+        mut solid: impl FnMut(&MeshDesc) -> Result<Arc<ShaderPass>, String>,
+    ) -> Self {
         let instances = &sink.scene.instances;
         let there: HashMap<u32, u32> =
             (0..).zip(instances).map(|(slot, row)| (source_of(row, slot), slot)).filter(|(source, slot)| source != slot).collect();
         let sources = instances.len() as u32;
-        let mut made = StandIns { game: cx.game, rules, meshes: HashMap::new(), solids: HashMap::new() };
+        let mut made = StandIns { rules, solid: &mut solid, meshes: HashMap::new(), solids: HashMap::new() };
         let mut set = Self { by_object: vec![Vec::new(); cx.states.len()], families: vec![Vec::new(); cx.states.len()], cells: Vec::new() };
         let mut grid: BTreeMap<[i32; 3], Vec<(u32, BoundingSphere)>> = BTreeMap::new();
         for source in 0..sources {
@@ -177,7 +187,7 @@ impl CasterSet {
                 family.push(object);
             }
         }
-        set.cells = grid.into_values().map(Cell::of).collect();
+        set.cells = grid.into_values().map(Cell::of).map(Arc::new).collect();
         set
     }
 
@@ -200,6 +210,24 @@ impl CasterSet {
             }
         }
         out[first..].sort_unstable();
+    }
+
+    /// The light's collection is independent of the camera's. Halo 3 builds
+    /// it from the light projections before marking the camera's receivers
+    /// (`0x14083E8E0`); an unlit item is still eligible to cast.
+    pub(crate) fn of_redraw(&self, world: WorldRef<'_>, planes: &[[f32; 4]], only_objects: bool, out: &mut Vec<u32>) {
+        if !only_objects {
+            self.of_structure(planes, out);
+        }
+        for slots in &self.by_object {
+            let Some(&first) = slots.first() else { continue };
+            if world.object_of(first).is_some_and(|object| object.shown)
+                && sphere_test(planes, &world.sphere(first)) != SphereTest::Outside
+            {
+                out.extend_from_slice(slots);
+            }
+        }
+        out.sort_unstable();
     }
 
     /// Slots of an object and of everything it carries, appended by slot. An
@@ -240,14 +268,22 @@ impl CasterSet {
             for slots in &mut self.by_object {
                 slots.retain(|&slot| !retired.contains(&slot) && !retired.contains(&source_of(table.get(slot), slot)));
             }
+            let keep = |slot| !retired.contains(&slot) && !retired.contains(&source_of(table.get(slot), slot));
             for cell in &mut self.cells {
-                cell.members.retain(|&(slot, _)| !retired.contains(&slot) && !retired.contains(&source_of(table.get(slot), slot)));
+                if cell.members.iter().any(|&(slot, _)| !keep(slot)) {
+                    Arc::make_mut(cell).members.retain(|&(slot, _)| keep(slot));
+                }
             }
+            self.cells.retain(|cell| !cell.members.is_empty());
         }
         let added = || edit.added.clone().map(|slot| (slot, table.get(slot)));
         let stood_for: BTreeSet<u32> = added().map(|(slot, row)| (slot, source_of(row, slot))).filter(|(slot, source)| slot != source).map(|(_, source)| source).collect();
         for (slot, row) in added() {
             let casts = row.tags.intersects(SHADOW_CASTER) || (row.tags.intersects(DrawableTags::OBJECT) && can_cast(row.tags));
+            if row.tags.intersects(SHADOW_CASTER) && row.tags.intersects(LEVEL) && row.object.is_none() {
+                self.cells.push(Arc::new(Cell::of(vec![(slot, table.sphere(slot))])));
+                continue;
+            }
             let Some(object) = row.object.filter(|_| casts && !stood_for.contains(&slot)) else { continue };
             if self.by_object.len() <= object.at() {
                 self.by_object.resize_with(object.at() + 1, Vec::new);
@@ -262,7 +298,11 @@ impl CasterSet {
     /// For the world's numbers that moved when it was put behind others.
     pub(crate) fn rebase(&mut self, instances: u32) {
         self.by_object.iter_mut().flatten().for_each(|slot| *slot += instances);
-        self.cells.iter_mut().flat_map(|cell| &mut cell.members).for_each(|(slot, _)| *slot += instances);
+        for cell in &mut self.cells {
+            for (slot, _) in &mut Arc::make_mut(cell).members {
+                *slot += instances;
+            }
+        }
     }
 }
 
@@ -281,8 +321,8 @@ impl Cell {
 
 /// What makes stand-ins during a load.
 struct StandIns<'a> {
-    game: Option<GameId>,
     rules: &'a dyn CasterRules,
+    solid: &'a mut dyn FnMut(&MeshDesc) -> Result<Arc<ShaderPass>, String>,
     /// By an instance's mesh and kind. `None`: no part of it casts.
     meshes: HashMap<(MeshId, DrawableTags), Option<MeshId>>,
     /// The pass of all solid casters, by the layout of their vertices and
@@ -352,7 +392,7 @@ impl StandIns<'_> {
         if let Some(known) = self.solids.get(&key) {
             return *known;
         }
-        let made = match solid_caster(self.game, layout, key.1) {
+        let made = match (self.solid)(desc) {
             Ok(passes) => Some(sink.material(MaterialEntry { passes, origin: None, wants_scope_camera: false })),
             Err(why) => {
                 cx.note(format!("solid shadow casters: {why}"));
@@ -365,7 +405,7 @@ impl StandIns<'_> {
 }
 
 /// Whether the vertices follow the nodes of a model.
-fn is_posed(desc: &MeshDesc) -> bool {
+pub(crate) fn is_posed(desc: &MeshDesc) -> bool {
     let bones = location("BLENDINDICES0");
     let mut layouts = std::iter::once(&desc.layout).chain(desc.streams.iter().map(|stream| &stream.layout));
     !desc.nodes.is_empty() && layouts.any(|layout| layout.attributes.iter().any(|attribute| attribute.location == bones))
@@ -485,19 +525,18 @@ fn posed(position: vec3<f32>, nodes: vec4<f32>, stored: vec4<f32>) -> vec3<f32> 
     text
 }
 
-fn solid_caster(game: Option<GameId>, layout: VertexLayoutId, posed: bool) -> Result<Arc<ShaderPass>, String> {
+pub(crate) fn solid_caster_pass(game: Option<GameId>, layout: VertexLayoutId, posed: bool) -> ShaderPass {
     let rule = posed.then(|| game.map_or(WeightRule::Normalized, WeightRule::of));
     let color = solid_color(game);
     let source: Arc<str> = solid_caster_wgsl(rule, color).into();
     let stage = |entry| ShaderStage::wgsl("solid shadow caster", Arc::clone(&source), entry);
     let state = PassState { write_mask: [if color.is_some() { wgpu::ColorWrites::ALL.bits() as u8 } else { 0 }, 0, 0, 0], ..PassState::depth_only() };
     let pass = ShaderPass::wgsl(stage("vs_caster"), color.map(|_| stage("fs_caster")), &[]).entry(SHADOW_GENERATE).layout(layout).state(state);
-    let pass = if posed {
+    if posed {
         pass.draw_values(&["caster_nodes"], Arc::new(|draw, slots| slots.set(0, UniformValue::Rows(&node_rows(draw)))))
     } else {
         pass
-    };
-    pass.build()
+    }
 }
 
 /// The pose of a draw's object in the order of its mesh's nodes.
@@ -555,7 +594,8 @@ pub enum ShadowFilter {
     Bilinear,
     /// 2x2.
     Faster,
-    /// 5x5: snapshots only.
+    /// Halo 3 / ODST's Fancy filter (4x4 point taps), or the game's own
+    /// equivalent. Captures in Halo 3 and ODST.
     Fancy,
 }
 
@@ -1125,7 +1165,8 @@ pub(crate) mod tests {
     #[test]
     fn a_cell_holds_its_members() {
         let ball = |x: f32, radius| BoundingSphere { center: [x, 0.0, 0.0], radius };
-        let set = CasterSet { cells: vec![Cell::of(vec![(9, ball(0.0, 1.0)), (4, ball(10.0, 2.0))]), Cell::of(vec![(6, ball(40.0, 1.0))])], ..CasterSet::default() };
+        let cells = [vec![(9, ball(0.0, 1.0)), (4, ball(10.0, 2.0))], vec![(6, ball(40.0, 1.0))]];
+        let set = CasterSet { cells: cells.into_iter().map(Cell::of).map(Arc::new).collect(), ..CasterSet::default() };
         // Everything with x of at most `d`.
         let below = |d: f32| {
             let mut out = vec![100];

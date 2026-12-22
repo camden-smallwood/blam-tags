@@ -288,7 +288,7 @@ impl Halo3Frame {
             effects,
             weather,
             flares,
-            lights,
+            mut lights,
         } = layers;
 
         // These name rows of other layers, so they come after the merge.
@@ -297,6 +297,9 @@ impl Halo3Frame {
             None => None,
         };
         let shadows = SceneSink::over(scene, |sink| Halo3Shadows::load(cx, sink))?;
+        if let (Some(lights), Some(shadows)) = (&mut lights, &shadows) {
+            lights.use_casters(shadows.caster_set());
+        }
         let self_shadow = SceneSink::over(scene, |sink| Halo3SelfShadow::load(cx, sink))?;
         let ssao = if odst { None } else { SceneSink::over(scene, |sink| Halo3Ssao::load(cx, sink))? };
         let visr = if odst { SceneSink::over(scene, |sink| Visr::load(cx, sink))? } else { None };
