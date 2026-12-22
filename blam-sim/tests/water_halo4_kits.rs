@@ -53,7 +53,7 @@ fn drawn_tag(tags: &Tags, level: &Level, bsp: &LoadedBsp) -> Option<(TagHandle, 
         let structure = level.scenario.bsps.get(usize::from(bsp.index))?.structure.as_ref()?;
         return Some((tags.raw(structure).ok()?, "render geometry"));
     }
-    let lightmap = tags.raw(level.scenario.lightmap.as_ref()?).ok()?;
+    let lightmap = tags.raw(level.scenario.settings.lightmap.as_ref()?).ok()?;
     let row = lightmap.root().elements("lightmap BSP references").get(usize::from(bsp.index)).copied()?;
     Some((tags.raw(row.reference("lightmap bsp data reference")?).ok()?, "imported geometry"))
 }

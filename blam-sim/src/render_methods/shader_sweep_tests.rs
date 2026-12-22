@@ -472,9 +472,11 @@ fn sweep_halo1(sweep: &mut Sweep, root: &Path, limit: usize) {
     sweep.run(&session, requests);
 }
 
+type Halo2Case = Box<[(Box<str>, i32)]>;
+
 /// The variants of a Halo 2 file, one for each `#case $name=value ..` line.
-fn halo2_cases(text: &str) -> Vec<Box<[(Box<str>, i32)]>> {
-    let case = |line: &str| -> Option<Box<[(Box<str>, i32)]>> {
+fn halo2_cases(text: &str) -> Vec<Halo2Case> {
+    let case = |line: &str| -> Option<Halo2Case> {
         let values = line.trim_start().strip_prefix("#case")?.split_whitespace().filter_map(|pair| {
             let (name, value) = pair.split_once('=')?;
             Some((Box::from(name.trim_start_matches('$')), value.parse().ok()?))

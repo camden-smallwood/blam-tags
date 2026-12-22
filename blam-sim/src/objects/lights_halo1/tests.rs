@@ -8,21 +8,12 @@ use crate::objects::lights_halo1::light::{CeLightDefinition, light_postprocess};
 use crate::objects::lights_halo1::point::point_light_rows;
 use crate::objects::object_functions::names::{FunctionValue, FunctionsAt};
 use crate::render::render_globals_dx9::CE_POINT_LIGHT_ROWS;
-use crate::render::render_view::ViewFrame;
 use crate::tag_files::tag_options_halo1::{PeriodicFunction, TransitionFunction};
 use blam_tags::math::color_math::RgbInterpolation;
 use blam_tags::math::{RealArgbColor, RealBounds};
 use blam_tags::{TagFieldData, TagFile};
 use blam_tags_definitions::runtime::TagReference;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, PI};
-
-/// A view from 10 units down -y, looking along +y.
-pub(crate) const VIEW: ViewFrame = ViewFrame {
-    eye: [0.0, -10.0, 0.0],
-    forward: [0.0, 1.0, 0.0],
-    right: [1.0, 0.0, 0.0],
-    up: [0.0, 0.0, 1.0],
-};
 
 /// The definition of a `light` with these fields set.
 fn made(fields: &[(&str, TagFieldData)]) -> CeLightDefinition {

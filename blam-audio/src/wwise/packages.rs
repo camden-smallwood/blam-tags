@@ -240,7 +240,7 @@ pub struct WwisePackages {
     /// The language folder opened, if any.
     pub language_dir: Option<PathBuf>,
     pcks: Vec<Pck>,
-    /// Per mounted package: localized (its row names `Language pack`).
+    /// Per mounted package: opened with the localized flag.
     localized: Vec<bool>,
     /// By bank id (first in lookup order wins).
     banks: HashMap<u32, BankPlace>,
@@ -333,12 +333,12 @@ impl WwisePackages {
     /// Mount one row: a localized one under the language folder first, then
     /// once without the language flag (h2amp-mount.md step 2).
     fn mount(&mut self, file: &str, language_pack: bool) {
-        let localized = self.language_dir.clone().filter(|_| language_pack);
+        let localized = self.language_dir.clone().filter(|_| language_pack).map(|dir| (dir, true));
         let mut why = Vec::new();
-        for folder in localized.into_iter().chain([self.dir.clone()]) {
+        for (folder, localized) in localized.into_iter().chain([(self.dir.clone(), false)]) {
             match file_ci(&folder, file) {
                 Some(path) => {
-                    if self.try_mount(path, language_pack, &mut why) {
+                    if self.try_mount(path, localized, &mut why) {
                         return;
                     }
                 }
@@ -365,7 +365,8 @@ impl WwisePackages {
         }
     }
 
-    /// Bank ids in lookup order (the last package opened first).
+    /// Bank ids in lookup order (localized packages first, newest first
+    /// within each group).
     pub fn bank_ids(&self) -> &[u32] {
         &self.bank_order
     }
@@ -412,13 +413,20 @@ impl WwisePackages {
         (ids, missing)
     }
 
-    /// The opened package files, for a diagnostic that names where a bank
-    /// was looked for (h2amp-mount.md #4).
+    /// The opened package files in lookup order, for a diagnostic that
+    /// names where a bank was looked for (h2amp-mount.md #4).
     pub fn describe_opened(&self) -> String {
         if self.opened.is_empty() {
             return "no package".to_owned();
         }
-        self.opened.iter().rev().map(|p| p.strip_prefix(&self.dir).unwrap_or(p).display().to_string()).collect::<Vec<_>>().join(", ")
+        lookup_order(&self.localized)
+            .into_iter()
+            .map(|index| {
+                let path = &self.opened[index];
+                path.strip_prefix(&self.dir).unwrap_or(path).display().to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// The expected package files this folder lacks, as a diagnostic tail
@@ -507,17 +515,16 @@ fn pck_files(dir: &Path) -> Vec<PathBuf> {
 /// The language folder: the named one if it exists, else
 /// [`PREFERRED_LANGUAGE`], else the first folder holding a package.
 fn pick_language_dir(base: &Path, language: Option<&str>) -> Option<PathBuf> {
-    if let Some(lang) = language.filter(|l| !l.is_empty()) {
-        let explicit = base.join(lang);
-        if explicit.is_dir() {
-            return Some(explicit);
-        }
-    }
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(base).into_iter().flatten().flatten()
         .map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
     dirs.sort();
+    // Use the spelling on disk even when a direct path would open with
+    // the requested spelling on a case-insensitive file system.
     let named = |name: &str| {
-        dirs.iter().find(|path| path.file_name().is_some_and(|part| part.eq_ignore_ascii_case(name))).cloned()
+        dirs.iter()
+            .find(|path| path.file_name().is_some_and(|part| part == name))
+            .or_else(|| dirs.iter().find(|path| path.file_name().is_some_and(|part| part.eq_ignore_ascii_case(name))))
+            .cloned()
     };
     if let Some(language) = language.filter(|name| !name.is_empty()) {
         let english_alias = if language.eq_ignore_ascii_case("english") {
@@ -530,10 +537,6 @@ fn pick_language_dir(base: &Path, language: Option<&str>) -> Option<PathBuf> {
         if let Some(path) = named(language).or(english_alias) {
             return Some(path);
         }
-    }
-    let preferred = base.join(PREFERRED_LANGUAGE);
-    if preferred.is_dir() {
-        return Some(preferred);
     }
     named(PREFERRED_LANGUAGE).or_else(|| dirs.iter().find(|path| !pck_files(path).is_empty()).cloned())
 }
@@ -715,7 +718,7 @@ mod tests {
         ];
         let packages = WwisePackages::open(&request(&dir, Some(&rows))).expect("opens");
         assert_eq!(packages.opened, vec![dir.join("sfxbank.pck"), lang.join("soundbank.pck"), dir.join("soundstream.pck")]);
-        assert!(packages.has_bank(7) && packages.has_bank(8) && packages.has_bank(9));
+        assert_eq!(packages.bank_ids(), &[8, 9, 7], "the top-level retry mounts as shared");
         assert!(!packages.has_bank(10), "a package the globals do not list is not mounted");
         assert!(packages.skipped.iter().any(|s| s.contains("sfxbank_dlc.pck")), "{:?}", packages.skipped);
         assert!(packages.notes.is_empty());

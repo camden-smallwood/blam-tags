@@ -2744,7 +2744,7 @@ impl ChangedBanks<'_> {
 /// on a file system without it); `None` when it lies elsewhere.
 fn path_below<'a>(path: &'a Path, folder: &Path) -> Option<&'a Path> {
     let mut rest = path.components();
-    folder.components().all(|part| rest.next().is_some_and(|own| own.as_os_str().eq_ignore_ascii_case(part.as_os_str()))).then(|| rest.as_path())
+    folder.components().all(|part| rest.next().is_some_and(|own| own.as_os_str().eq_ignore_ascii_case(part.as_os_str()))).then_some(rest.as_path())
 }
 
 /// A notice can name a bank, its sidecar, or the directory that contained it.

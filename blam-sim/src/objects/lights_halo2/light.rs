@@ -756,7 +756,13 @@ mod tests {
         let mut tag = TagFile::new(blam_tags::test_kits::definition("halo2_mcc/light.json")).expect("a definition");
         let animation_flags = tag.root().fields().find(|field| field.flag("synchronized").is_some())
             .map(|field| field.ordinal()).expect("the animation flags");
-        assert_eq!(tag.root_mut().set_flags(&format!("flags#{animation_flags}"), &["synchronized"], true), 1);
+        tag.root_mut()
+            .field_path_mut(&format!("flags#{animation_flags}"))
+            .expect("the second flags field")
+            .flag_mut("synchronized")
+            .expect("the animation flag")
+            .set(true)
+            .expect("write the animation flag");
         let synced = light_postprocess(TagReference::default(), tag.root(), None, None);
         assert_eq!(synced.animation_time(0.25, second), 0.25);
     }

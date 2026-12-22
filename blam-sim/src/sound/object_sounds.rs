@@ -229,13 +229,13 @@ mod tests {
         tag.root_mut().field_path_mut(field).expect(field).set(value).expect(field);
     }
 
-    fn reference(group: &[u8; 4], path: &str) -> TagFieldData {
-        TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*group), path.to_owned())) })
+    fn reference(group: [u8; 4], path: &str) -> TagFieldData {
+        TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(group), path.to_owned())) })
     }
 
     /// The form of `tag`, the only tag of its kit.
-    fn read(game: GameId, group: &[u8; 4], tag: TagFile) -> Arc<ObjectSounds> {
-        documents(game, vec![(group, "object", tag)]).tags().runtime::<ObjectSounds>((group, "object"), &()).expect("the definition reads")
+    fn read(game: GameId, group: [u8; 4], tag: TagFile) -> Arc<ObjectSounds> {
+        documents(game, vec![(&group, "object", tag)]).tags().runtime::<ObjectSounds>((&group, "object"), &()).expect("the definition reads")
     }
 
     /// Only a Reach vehicle engine's `load and cruise sound` rows switch an
@@ -248,7 +248,7 @@ mod tests {
                 let mut tag = new_tag(game, "vehicle");
                 for row in 0..3 {
                     add_element(&mut tag, "unit/object/attachments");
-                    set_field(&mut tag, &format!("unit/object/attachments[{row}]/type"), reference(b"lsnd", &format!("sound\\loop_{row}")));
+                    set_field(&mut tag, &format!("unit/object/attachments[{row}]/type"), reference(*b"lsnd", &format!("sound\\loop_{row}")));
                     set_field(&mut tag, &format!("unit/object/attachments[{row}]/secondary scale"), TagFieldData::StringId(StringIdData { string: "engine_ducker".to_owned() }));
                 }
                 add_element(&mut tag, "physics types/type-human_jeep");
@@ -263,7 +263,7 @@ mod tests {
                     set_field(&mut tag, &format!("{rows}[0]/load cruise function"), TagFieldData::StringId(StringIdData { string: "abs_throttle".to_owned() }));
                 }
                 set_field(&mut tag, "physics types/type-human_jeep[0]/engine/engine max angular velocity", TagFieldData::Real(speed));
-                read(game, b"vehi", tag)
+                read(game, *b"vehi", tag)
             };
             assert!(vehicle(0.0).alternates.is_empty(), "{game:?}: an engine with no angular velocity never updates");
             let expected: Vec<(u16, FunctionName)> = if game == GameId::HaloReach { vec![(2, FunctionName::of("abs_throttle")), (0, FunctionName::of("one"))] } else { Vec::new() };
@@ -298,12 +298,12 @@ mod tests {
     /// clear.
     #[test]
     fn the_unit_top_level_for_aoe_damage_flag_is_read_by_name() {
-        let units: [(GameId, &str, &[u8; 4]); 5] = [
-            (GameId::Halo4, "vehicle", b"vehi"),
-            (GameId::Halo2Amp, "biped", b"bipd"),
-            (GameId::Halo3, "vehicle", b"vehi"),
-            (GameId::Halo3Odst, "giant", b"gint"),
-            (GameId::HaloReach, "biped", b"bipd"),
+        let units = [
+            (GameId::Halo4, "vehicle", *b"vehi"),
+            (GameId::Halo2Amp, "biped", *b"bipd"),
+            (GameId::Halo3, "vehicle", *b"vehi"),
+            (GameId::Halo3Odst, "giant", *b"gint"),
+            (GameId::HaloReach, "biped", *b"bipd"),
         ];
         for (game, group, code) in units {
             assert!(!read(game, code, new_tag(game, group)).top_level_for_aoe_damage, "{game:?} {group}: clear in a new tag");
@@ -316,8 +316,8 @@ mod tests {
             }
             assert!(read(game, code, tag).top_level_for_aoe_damage, "{game:?} {group}: set");
         }
-        assert!(!read(GameId::Halo4, b"weap", new_tag(GameId::Halo4, "weapon")).top_level_for_aoe_damage, "a weapon is no unit");
-        assert!(!read(GameId::Halo2, b"vehi", new_tag(GameId::Halo2, "vehicle")).top_level_for_aoe_damage, "Halo 2 names no such option");
+        assert!(!read(GameId::Halo4, *b"weap", new_tag(GameId::Halo4, "weapon")).top_level_for_aoe_damage, "a weapon is no unit");
+        assert!(!read(GameId::Halo2, *b"vehi", new_tag(GameId::Halo2, "vehicle")).top_level_for_aoe_damage, "Halo 2 names no such option");
     }
 
     /// The footstep table, the graph and the model come from the struct the
@@ -325,18 +325,18 @@ mod tests {
     #[test]
     fn the_object_structs_references_are_read_through_the_parents() {
         let mut biped = new_tag(GameId::HaloCe, "biped");
-        set_field(&mut biped, "footsteps", reference(b"foot", "globals\\cyborg"));
-        set_field(&mut biped, "unit/object/animation graph", reference(b"antr", "characters\\cyborg\\cyborg"));
-        let sounds = read(GameId::HaloCe, b"bipd", biped);
+        set_field(&mut biped, "footsteps", reference(*b"foot", "globals\\cyborg"));
+        set_field(&mut biped, "unit/object/animation graph", reference(*b"antr", "characters\\cyborg\\cyborg"));
+        let sounds = read(GameId::HaloCe, *b"bipd", biped);
         assert_eq!(sounds.material_effects.as_ref().map(|r| r.path.as_str()), Some("globals\\cyborg"));
         assert_eq!(sounds.animation_graph.as_ref().map(|r| r.path.as_str()), Some("characters\\cyborg\\cyborg"));
         assert!(sounds.device.is_none() && sounds.door_occlusion.is_none() && sounds.notes.is_empty(), "{sounds:?}");
 
         let mut biped = new_tag(GameId::Halo3, "biped");
-        set_field(&mut biped, "unit/object/material effects", reference(b"foot", "fx\\elite"));
-        set_field(&mut biped, "unit/object/model", reference(b"hlmt", "objects\\elite\\elite"));
+        set_field(&mut biped, "unit/object/material effects", reference(*b"foot", "fx\\elite"));
+        set_field(&mut biped, "unit/object/model", reference(*b"hlmt", "objects\\elite\\elite"));
         let mut model = new_tag(GameId::Halo3, "model");
-        set_field(&mut model, "animation", reference(b"jmad", "objects\\elite\\elite"));
+        set_field(&mut model, "animation", reference(*b"jmad", "objects\\elite\\elite"));
         let kit = documents(GameId::Halo3, vec![(b"bipd", "object", biped), (b"hlmt", "objects\\elite\\elite", model)]);
         let sounds = kit.tags().runtime::<ObjectSounds>((b"bipd", "object"), &()).expect("the biped reads");
         assert_eq!(sounds.material_effects.as_ref().map(|r| r.path.as_str()), Some("fx\\elite"));
@@ -348,8 +348,8 @@ mod tests {
     #[test]
     fn a_missing_model_is_a_note() {
         let mut scenery = new_tag(GameId::Halo3, "scenery");
-        set_field(&mut scenery, "object/model", reference(b"hlmt", "objects\\gone"));
-        let sounds = read(GameId::Halo3, b"scen", scenery);
+        set_field(&mut scenery, "object/model", reference(*b"hlmt", "objects\\gone"));
+        let sounds = read(GameId::Halo3, *b"scen", scenery);
         assert!(sounds.animation_graph.is_none());
         assert_eq!(sounds.notes.len(), 1, "{:?}", sounds.notes);
         assert_eq!(crate::sound::sound_scene::note_reason(&sounds.notes[0]).map(|(reason, _)| reason), Some(SilenceReason::MissingTag));

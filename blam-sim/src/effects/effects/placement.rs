@@ -157,7 +157,7 @@ impl Wearer<'_> {
 
     /// The effect's own vector of that name: `build_gravity_effect_vectors`
     /// gives an attachment's effect `gravity`, straight down, and `up`,
-    /// straight up, at its marker or, in Halo 3, at the object's origin. A
+    /// straight up, at the object's origin in Halo 3 and later. A
     /// location takes one before any marker (Reach 360 0x82EADD50). The
     /// direction is the world's as the effect is made, then the node's.
     fn vector(&self, name: &str) -> Option<MarkerAt> {
@@ -258,17 +258,17 @@ mod tests {
         assert_eq!(transform_vector(&origin[0].local, [1.0, 0.0, 0.0]), [0.0, 0.0, 1.0]);
     }
 
-    /// `up` points up in the world however the node lies: at the object's
-    /// origin in Halo 3, at the attachment's marker in Reach.
+    /// `effect_new_looping` builds `up` at the object's origin in Halo 3,
+    /// Reach (X 0x82EA77B8), and Halo 4 (X 0x82F08FB0).
     #[test]
     fn an_attachments_up_is_the_worlds() {
         let model = model(&["fire"]);
-        for (rules, at) in [(&EffectRules::HALO3, 0.0), (&EffectRules::REACH, 1.0), (&EffectRules::HALO4, 1.0)] {
+        for rules in [&EffectRules::HALO3, &EffectRules::REACH, &EffectRules::HALO4] {
             let up = places(&model, rules, true, "up");
             let node = frame([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]], [0.0; 3], 1.0);
             let forward = transform_vector(&compose(&node, &up[0].local), [1.0, 0.0, 0.0]);
             assert!((forward[2] - 1.0).abs() < 1e-5, "{forward:?}");
-            assert_eq!(up[0].local[9], at);
+            assert_eq!(up[0].local[9], 0.0);
         }
         assert!(places(&model, &EffectRules::HALO2, true, "up").is_empty(), "Halo 2's effects have no vectors");
     }

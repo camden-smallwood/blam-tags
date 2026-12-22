@@ -164,11 +164,13 @@ mod tests {
     use super::*;
     use ParticleInput::{Age, Lod, Random, Rotation, Seed, SystemRandom, SystemSeed};
 
-    /// A rising line, so not a constant; `ranged` with a second one.
+    /// An unranged identity curve with distinct clamp endpoints.
     fn property(input: ParticleInput, range: ParticleInput, modifier: Option<ParticleInput>) -> EditableProperty<ParticleInput> {
-        use blam_tags::tag_function::FunctionType;
-        use crate::math::function_definitions::clamped_function;
-        let function = std::sync::Arc::new(clamped_function(FunctionType::Identity, 1.0).expect("an identity"));
+        use blam_tags::TagFunction;
+        use blam_tags::tag_function::{FunctionType, H2Function};
+        let mut function = H2Function::new(FunctionType::Identity);
+        function.set_clamp_range(0.0, 1.0).expect("a scalar function");
+        let function = std::sync::Arc::new(TagFunction::H2(function));
         EditableProperty { input, range, adds: modifier.map(|_| true), modifier: modifier.unwrap_or(ParticleInput::Other), function, ends: [[0.0; 3]; 2], scale: 1.0 }
     }
 

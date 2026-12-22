@@ -3167,15 +3167,17 @@ fn effect_loop_slots_follow_their_location() {
     let mut part = effect_part("fx\\a", u16::MAX, 0, "sound\\ac_loop", true);
     part.location = Some("muzzle".into());
     let mut o = bare_owner(0, [0.0; 3]);
+    // This slot follows a model marker whose frame can disappear at runtime.
+    o.model = Some(tag("objects\\radio"));
     let muzzle = marker(&mut o, "muzzle");
     let plan = effect_plan(GAME, vec![part], vec![o], Vec::new());
     let mut world = SoundWorld::new(world_id(), plan);
     let mut clock = WorldClock::new(60.0);
-    advance(&mut world, &mut clock, &[], &[]);
+    let with = |found: bool| OwnerPose { markers: found.then(|| (muzzle, translation(1.0, 0.0, 0.0))).into_iter().collect(), ..pose(0, [0.0; 3]) };
+    advance(&mut world, &mut clock, &[with(false)], &[]);
     let created = advance_events(&mut world, &mut clock, 6, &[], &[], vec![(0, StepEventKind::EffectStarted { effect: "fx\\a".to_owned(), event: 0, part: 0, instance: 0, scale: None, power: None, marker: None })]);
     assert!(start_ops(&created).is_empty(), "no location, no loop");
     assert!(recorded(&world, SilenceReason::MissingMarker).iter().any(|d| d.contains("muzzle")));
-    let with = |found: bool| OwnerPose { markers: found.then(|| (muzzle, translation(1.0, 0.0, 0.0))).into_iter().collect(), ..pose(0, [0.0; 3]) };
     let found = advance(&mut world, &mut clock, &[with(true)], &[]);
     let first = start_ops(&found);
     assert_eq!(first.len(), 1);

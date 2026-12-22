@@ -243,11 +243,11 @@ mod tests {
         assert!(list.get(&file.key).is_some_and(|version| version.same(&file.version)));
         assert!(list.stale(kit.store()).is_empty());
         assert!(list.stale(kit.saved_only().store()).is_empty());
-        assert_eq!(list.stale(kit.clone().with_kit_folder(None).store()), [file.key.clone()]);
+        assert_eq!(list.stale(kit.clone().with_kit_folder(None).store()).as_slice(), std::slice::from_ref(&file.key));
 
         std::fs::write(&shader, b"longer").unwrap();
         assert!(Arc::ptr_eq(&file.bytes, &tags.kit_file("Shaders\\Common.fx").unwrap().bytes), "pinned");
-        assert_eq!(list.stale(kit.store()), [file.key.clone()]);
+        assert_eq!(list.stale(kit.store()).as_slice(), std::slice::from_ref(&file.key));
 
         // Known by its version, and another file by the time it is read.
         let later = kit.tags();

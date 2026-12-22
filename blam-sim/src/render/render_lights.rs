@@ -145,8 +145,9 @@ impl LightFades {
     /// what those leave of the cap. Puts `(light, strength)` into `out`, highest
     /// priority first, strength above 0 and at most 1.
     ///
-    /// The highest 16 are ranked, an equal priority after; one that comes too
-    /// late goes out. Those above the first one without a place fade in by one a
+    /// The highest 16 are ranked, an equal priority after. A rejected light
+    /// goes out; a displaced one keeps its fade but is not drawn this frame.
+    /// Those above the first one without a place fade in by one a
     /// frame once their pause is over, the rest fade out by `max(36 − 2 x
     /// priority, 1)` and then wait 60 frames.
     ///
@@ -183,12 +184,9 @@ impl LightFades {
                 continue;
             }
             ranked.insert(at, (light, priority));
-            if ranked.len() > PRIORITY_SLOTS
-                && let Some((removed, _)) = ranked.pop()
-                && let Some(fade) = self.fades.get_mut(&removed)
-            {
-                fade.go_out();
-            }
+            // Sapien only resets a candidate that cannot enter the list
+            // (Halo 3 0x14083E9F0, ODST 0x1408C6C80).
+            ranked.truncate(PRIORITY_SLOTS);
         }
         let cutoff = ranked.get(places).map_or(0.0, |(_, priority)| priority + CUTOFF_STEP);
         for (light, priority) in ranked {
@@ -396,7 +394,8 @@ mod tests {
         assert!(state(&fresh, 0).0 < u8::MAX);
     }
 
-    /// Only 16 are ranked: a seventeenth of low priority goes out at once.
+    /// Only 16 are ranked. A rejected light goes out; an evicted light
+    /// keeps its fade for the next frame.
     #[test]
     fn a_light_past_the_ranks_goes_out() {
         let mut fades = LightFades::default();
@@ -409,6 +408,12 @@ mod tests {
         assert_eq!(state(&fades, 15), (u8::MAX, 0));
         more[16].1 = 6.0;
         frame::<1>(&mut fades, &more, 16, FadeWithoutPlaces::Hold);
-        assert_eq!(state(&fades, 15), (0, FADE_OUT_FRAMES), "a later light displaces the last rank");
+        assert_eq!(state(&fades, 16), (0, FADE_OUT_FRAMES), "6 counts as 4.8 while paused");
+        more[16].1 = 7.0;
+        let draws = frame::<17>(&mut fades, &more, 16, FadeWithoutPlaces::Hold);
+        assert_eq!(state(&fades, 16), (0, FADE_OUT_FRAMES - 1), "7 counts as 5.6 and displaces the last rank");
+        assert_eq!(draws[15], 0.0, "the displaced light is not drawn");
+        assert_eq!(state(&fades, 15), (u8::MAX, 0), "displacement preserves fade");
+        assert_eq!(frame::<17>(&mut fades, &more[..16], 16, FadeWithoutPlaces::Hold)[15], 1.0);
     }
 }

@@ -367,7 +367,9 @@ pub(super) fn named(at: TagReferenceAt<'_>) -> TagReference {
     TagReference { group: Some(at.group), path: at.name.to_owned() }
 }
 
-/// `mela` precedes these bounds by the same name in Reach and later.
+pub(super) const DURATION: &str = "real bounds:duration bounds";
+
+/// Use a typed path to skip the same-named `mela` field in Reach and later.
 pub(super) fn effect_bounds(holder: TagStruct<'_>, field: &str) -> [f32; 2] {
     match holder.field_path(field).and_then(|field| field.value()) {
         Some(TagFieldData::RealBounds(bounds)) => [bounds.lower, bounds.upper],
@@ -514,8 +516,8 @@ impl EffectEvent {
             Vec::new()
         };
         Self {
-            delay: effect_bounds(event, "real_bounds:delay bounds"),
-            duration: effect_bounds(event, "real_bounds:duration bounds"),
+            delay: effect_bounds(event, "real bounds:delay bounds"),
+            duration: effect_bounds(event, DURATION),
             skip_fraction: event.real("skip fraction"),
             parts,
             ce_particles,
@@ -567,10 +569,10 @@ impl EffectPart {
             bind_scale_to_event: false,
             type_specific: [scales_a, scales_b].map(|scales| scales.has(PartScales::TYPE_SPECIFIC)),
             count: [1.0; 2],
-            velocity: effect_bounds(part, "real_bounds:velocity bounds"),
+            velocity: effect_bounds(part, "real bounds:velocity bounds"),
             angular_velocity: part.bounds("angular velocity bounds"),
             cone_angle: part.real("velocity cone angle"),
-            radius: effect_bounds(part, "real_bounds:radius modifier bounds"),
+            radius: effect_bounds(part, "real bounds:radius modifier bounds"),
         })
     }
 

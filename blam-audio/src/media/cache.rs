@@ -45,13 +45,15 @@ pub(super) enum Origin {
     Foreign,
 }
 
+/// `(decoded, declared)` frames of a clip that came back short.
+pub(super) type ShortClipExtent = (u64, u64);
+
 /// A clip the cache holds.
 struct Entry {
     clip: Arc<Clip>,
     origin: Origin,
-    /// `(decoded, declared)` frames of a clip that came back short of its
-    /// declared length: it goes to one asker and is not kept.
-    short: Option<(u64, u64)>,
+    /// A short clip goes to one asker and is not kept.
+    short: Option<ShortClipExtent>,
     /// The cache's clock at the last use: smallest is evicted first.
     used: u64,
 }
@@ -86,7 +88,7 @@ impl ClipCache {
 
     /// The clip, marking it used, with its extent if it came back short: then
     /// this asker takes it out of the cache, and the next one reads again.
-    pub(super) fn get(&mut self, key: u64) -> Option<(Arc<Clip>, Option<(u64, u64)>)> {
+    pub(super) fn get(&mut self, key: u64) -> Option<(Arc<Clip>, Option<ShortClipExtent>)> {
         let used = self.tick();
         let entry = self.entries.get_mut(&key)?;
         entry.used = used;
@@ -108,7 +110,7 @@ impl ClipCache {
 
     /// Keep a decoded clip. Evicts others nobody holds past the budget (the
     /// new one stays even when it alone is over it: it was asked for now).
-    pub(super) fn insert(&mut self, key: u64, clip: Arc<Clip>, origin: Origin, short: Option<(u64, u64)>) {
+    pub(super) fn insert(&mut self, key: u64, clip: Arc<Clip>, origin: Origin, short: Option<ShortClipExtent>) {
         let used = self.tick();
         self.remove(key);
         self.bytes = self.bytes.saturating_add(clip.bytes());

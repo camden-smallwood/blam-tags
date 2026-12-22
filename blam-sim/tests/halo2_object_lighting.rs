@@ -60,7 +60,7 @@ impl Lit {
     fn of(kit: TagKit, scenario: &str, bsp: BspIndex) -> Self {
         let tags = kit.tags();
         let level = loaded_level(&tags, scenario, Some(BspSelection::SingleBsp(bsp)));
-        let mut states = ObjectStates::new(Arc::clone(&level.objects), ObjectClips::new(&tags));
+        let mut states = ObjectStates::new(Arc::clone(&level.objects), &ObjectClips::new(&tags));
         level.lighter.light_all(&mut states);
         Self { kit, level, states }
     }

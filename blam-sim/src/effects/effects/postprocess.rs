@@ -1,13 +1,11 @@
 //! The effect's load step. The resulting blocks are shared by picture and sound.
 
-use super::definition::{DISABLED, effect_bounds, is_set};
+use super::definition::{DISABLED, DURATION, effect_bounds, is_set};
 use crate::tag_files::load_steps::LoadStepContext;
 use blam_tags::game::GameId;
 use blam_tags::math::RealBounds;
 use blam_tags::{StringIdData, TagFieldData, TagFile, TagReferenceAt, TagReferenceData, TagStruct, TagStructMut};
 use std::collections::BTreeMap;
-
-const DURATION: &str = "real_bounds:duration bounds";
 
 pub(crate) fn effect_postprocess(tag: &mut TagFile, cx: &LoadStepContext<'_>) {
     finish(tag, cx.game(), |part| cx.raw(part).is_ok());

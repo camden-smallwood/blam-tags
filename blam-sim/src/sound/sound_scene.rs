@@ -1673,7 +1673,7 @@ mod tests {
         root.field_path_mut("object/attachments").expect("attachments").as_block_mut().expect("a block").add_element();
         let looping = TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"lsnd"), "sound\\hum".to_owned())) };
         root.field_path_mut("object/attachments[0]/type").expect("type").set(TagFieldData::TagReference(looping)).expect("a reference");
-        root.field_path_mut("object/attachments[0]/marker").expect("marker").set(TagFieldData::StringId(StringIdData { string: "speaker".to_owned() })).expect("a string id");
+        root.field_path_mut("object/attachments[0]/marker").expect("marker").set(TagFieldData::OldStringId(StringIdData { string: "speaker".to_owned() })).expect("an old string id");
         tag
     }
 

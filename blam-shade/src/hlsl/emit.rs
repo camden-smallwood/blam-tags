@@ -1283,12 +1283,14 @@ impl<'a> Emitter<'a> {
         }
         self.global_lines.push((index, format!("{};\n", declaration(ty, uniform))));
         let mut copy = String::new();
-        self.copy_from_std140(ty, uniform, &glsl, &mut copy)?;
         if place.turned {
-            // Each HLSL row is a column here, and clip y the second of each.
+            // Each HLSL row is a GLSL column. Write the whole column because
+            // naga's GLSL frontend cannot assign to a swizzle of a matrix column.
             for row in 0..4 {
-                let _ = writeln!(copy, "    {uniform}[{row}].y = -{uniform}[{row}].y;");
+                let _ = writeln!(copy, "    {uniform}[{row}] = {glsl}[{row}] * vec4(1.0, -1.0, 1.0, 1.0);");
             }
+        } else {
+            self.copy_from_std140(ty, uniform, &glsl, &mut copy)?;
         }
         self.global_inits.push((index, copy));
         Ok(())
@@ -4996,9 +4998,10 @@ float4 main_ps(float2 uv : TEXCOORD0) : SV_Target {
         assert!(native.source.contains("    mat4x4 View_Projection;\n"), "{}", native.source);
         let rows = with(source, "main_vs", Stage::Vertex, &TranslateOptions { screen: ScreenCoordinates::SourceRows, ..HALO3 }).unwrap();
         assert!(!rows.source.contains("gl_Position.y"), "{}", rows.source);
-        assert!(rows.source.contains("    View_Projection = hlsl_u_View_Projection;\n"), "{}", rows.source);
         for row in 0..4 {
-            assert!(rows.source.contains(&format!("    View_Projection[{row}].y = -View_Projection[{row}].y;\n")), "{}", rows.source);
+            assert!(rows.source.contains(&format!(
+                "    View_Projection[{row}] = hlsl_u_View_Projection[{row}] * vec4(1.0, -1.0, 1.0, 1.0);\n"
+            )), "{}", rows.source);
         }
         assert_eq!(rows.interface, native.interface);
 

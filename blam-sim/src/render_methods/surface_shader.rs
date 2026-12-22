@@ -415,8 +415,8 @@ mod tests {
     use super::*;
     use crate::tag_files::test_kits::kit;
 
-    fn at<'a>(group: &[u8; 4], name: &'a str) -> Option<TagReferenceAt<'a>> {
-        Some(TagReferenceAt { group: u32::from_be_bytes(*group), name })
+    fn at(group: [u8; 4], name: &str) -> Option<TagReferenceAt<'_>> {
+        Some(TagReferenceAt { group: u32::from_be_bytes(group), name })
     }
 
     /// ODST's city names `z_black.shader`, which its kit does not have, and
@@ -430,9 +430,9 @@ mod tests {
             SurfaceShader::Method(form) => form.method.class,
             other => panic!("{other:?}"),
         };
-        assert_eq!(class(at(b"rmsh", r"levels\atlas\shared\default\shaders\z_black")), RenderMethodClass::Black);
+        assert_eq!(class(at(*b"rmsh", r"levels\atlas\shared\default\shaders\z_black")), RenderMethodClass::Black);
         assert_eq!(class(None), RenderMethodClass::Black);
-        assert_eq!(class(at(b"rmsh", r"levels\atlas\shared\default\shaders\d_blank_screens")), RenderMethodClass::Shader);
+        assert_eq!(class(at(*b"rmsh", r"levels\atlas\shared\default\shaders\d_blank_screens")), RenderMethodClass::Shader);
         assert!(tags.report().notes().is_empty(), "{:?}", tags.report().notes());
     }
 
@@ -442,13 +442,13 @@ mod tests {
     fn halo_3_draws_its_invalid_shader_for_a_missing_one() {
         let Some(kit) = kit(GameId::Halo3) else { return };
         let tags = kit.tags();
-        let SurfaceShader::Method(invalid) = surface_shader(&tags, at(b"rmsh", r"shaders\invalid")) else { panic!("the kit has it") };
-        let SurfaceShader::Method(missing) = surface_shader(&tags, at(b"rmhg", r"no\such\shader")) else { panic!("it has a stand-in") };
+        let SurfaceShader::Method(invalid) = surface_shader(&tags, at(*b"rmsh", r"shaders\invalid")) else { panic!("the kit has it") };
+        let SurfaceShader::Method(missing) = surface_shader(&tags, at(*b"rmhg", r"no\such\shader")) else { panic!("it has a stand-in") };
         assert!(Arc::ptr_eq(&invalid, &missing));
         assert_eq!(tags.report().notes().len(), 1);
         assert!(matches!(surface_shader(&tags, None), SurfaceShader::Failed { shader: None, .. }));
         assert_eq!(tags.report().notes().len(), 1, "an empty slot is nothing to note");
-        let terrain = surface_shader(&tags, at(b"rmtr", r"no\such\terrain"));
+        let terrain = surface_shader(&tags, at(*b"rmtr", r"no\such\terrain"));
         assert!(matches!(&terrain, SurfaceShader::Failed { shader: Some(_), .. }));
         assert!(!terrain.sort().transparent && terrain.slots().error.is_some());
     }
@@ -459,7 +459,7 @@ mod tests {
         let tags = kit.tags();
         // The cyborg's armor: every map, its detail masked by the reflection
         // channel in Xbox order, tiled ten times, alpha tested on the base.
-        let armor = surface_shader(&tags, at(b"soso", r"characters\cyborg\shaders\armor"));
+        let armor = surface_shader(&tags, at(*b"soso", r"characters\cyborg\shaders\armor"));
         let slots = armor.slots();
         assert_eq!(slots.error, None);
         assert!(slots.get(TextureSlot::Base).is_some() && slots.get(TextureSlot::Multipurpose).is_some());
@@ -470,16 +470,16 @@ mod tests {
         assert!(!armor.sort().transparent);
 
         // `not alpha-tested`.
-        let metal = surface_shader(&tags, at(b"soso", r"scenery\c_metalwide\shaders\c_metal")).slots();
+        let metal = surface_shader(&tags, at(*b"soso", r"scenery\c_metalwide\shaders\c_metal")).slots();
         assert!(metal.get(TextureSlot::Base).is_some() && metal.get(TextureSlot::AlphaTest).is_none());
 
         // An environment shader tests its bump map's alpha.
-        let teleporter = surface_shader(&tags, at(b"senv", r"scenery\teleporter_base\shaders\teleporter_base")).slots();
+        let teleporter = surface_shader(&tags, at(*b"senv", r"scenery\teleporter_base\shaders\teleporter_base")).slots();
         assert!(teleporter.get(TextureSlot::Base).is_some() && teleporter.get(TextureSlot::AlphaTest).is_some());
         assert_eq!(teleporter.detail.mask, 0);
 
         // The kit's own name of the group `smet`, Halo 4's `structure_meta`.
-        let meter = surface_shader(&tags, at(b"smet", r"vehicles\warthog\shaders\meter engine"));
+        let meter = surface_shader(&tags, at(*b"smet", r"vehicles\warthog\shaders\meter engine"));
         assert!(matches!(&meter, SurfaceShader::Halo1(form) if matches!(&**form, Halo1Shader::Meter(_))), "{meter:?}");
         assert_eq!(meter.sort(), SurfaceSort { transparent: true, layer: 2, offset: 0.0 });
     }
@@ -489,7 +489,7 @@ mod tests {
     #[test]
     fn halo_2_slots_take_the_shaders_values_over_its_templates() {
         let Some(kit) = kit(GameId::Halo2) else { return };
-        let chief = surface_shader(&kit.tags(), at(b"shad", r"objects\characters\masterchief\shaders\masterchief"));
+        let chief = surface_shader(&kit.tags(), at(*b"shad", r"objects\characters\masterchief\shaders\masterchief"));
         let slots = chief.slots();
         assert_eq!(slots.get(TextureSlot::Detail).map(|map| map.scale), Some([9.0, 9.0]));
         assert_eq!(slots.get(TextureSlot::Base).map(|map| map.scale), Some([1.0, 1.0]));

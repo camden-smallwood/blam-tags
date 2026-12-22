@@ -79,7 +79,7 @@ fn a_stale_record_is_read_by_centroid() {
         let named = |index: BspIndex| set.scenario.bsps[usize::from(index)].structure.as_ref().is_some_and(|bsp| bsp.path.ends_with(bsp_name));
         let (index, bsp) = set.bsps.iter().find(|(index, _)| named(*index)).unwrap_or_else(|| panic!("{path}: no BSP {bsp_name}"));
         let record = cluster_data_source(&set.scenario, *index).unwrap_or_else(|| panic!("{path}: no record of BSP {index}"));
-        let palettes = &bsp.parts.palettes;
+        let palettes = bsp.parts.palettes.as_ref();
         let taken = cluster_palettes(&set.scenario, *index, palettes);
         assert!(taken.stale, "{path}");
         assert_eq!(taken.clusters.len(), clusters, "{path}");

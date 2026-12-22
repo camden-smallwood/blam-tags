@@ -886,7 +886,7 @@ pub struct RenderMeshPart {
 
 /// A mesh part's `flags` (`part flags`, by name: the bits move between
 /// games), as the level renderers read them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct MeshPartFlags {
     /// Halo CE gbxmodel's two signed part-link bytes.
     pub ce_links: CePartLinks,
@@ -914,6 +914,31 @@ pub struct MeshPartFlags {
     /// (`c_object_renderer::add_transparent_mesh_part`, X360 `0x83B211B0`,
     /// reads it as the part's flag word bit 10, `0x400`).
     pub transparent_should_output_depth_for_dof: bool,
+}
+
+// Baked models use the debug representation for reproducibility checks.
+// Preserve their field list when there is no classic link metadata.
+impl std::fmt::Debug for MeshPartFlags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut flags = f.debug_struct("MeshPartFlags");
+        if self.ce_links != CePartLinks::default() {
+            flags.field("ce_links", &self.ce_links);
+        }
+        flags
+            .field("is_water_surface", &self.is_water_surface)
+            .field("per_vertex_lightmap_part", &self.per_vertex_lightmap_part)
+            .field("transparent", &self.transparent)
+            .field("cannot_render_single_pass", &self.cannot_render_single_pass)
+            .field("cannot_render_two_pass", &self.cannot_render_two_pass)
+            .field("subparts_has_uberlights_info", &self.subparts_has_uberlights_info)
+            .field("has_transparent_sorting_plane", &self.has_transparent_sorting_plane)
+            .field("ignored_by_lightmapper", &self.ignored_by_lightmapper)
+            .field("override_triangle_list", &self.override_triangle_list)
+            .field("draw_cull_distance_medium", &self.draw_cull_distance_medium)
+            .field("draw_cull_distance_close", &self.draw_cull_distance_close)
+            .field("transparent_should_output_depth_for_dof", &self.transparent_should_output_depth_for_dof)
+            .finish()
+    }
 }
 
 impl MeshPartFlags {

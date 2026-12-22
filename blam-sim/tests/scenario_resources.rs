@@ -72,9 +72,9 @@ fn halo4_lighting_references_are_the_first_supplying_layers() {
                 reference(&mut root, &format!("child scenarios[{i}]/tag"), *b"scnr", child);
             }
             let documents = Documents::alone(game);
-            documents.open(b"scnr", "map", root);
-            documents.open(b"scnr", "first", first);
-            documents.open(b"scnr", "second", second);
+            documents.open(*b"scnr", "map", root);
+            documents.open(*b"scnr", "first", first);
+            documents.open(*b"scnr", "second", second);
             load(&documents).settings
         };
         for (named, expected) in [([None, Some("a"), Some("b")], "a"), ([None, None, Some("b")], "b"), ([Some("top"), Some("a"), None], "top")] {
@@ -111,9 +111,9 @@ fn fog_volumes_from_two_children_use_their_own_palette_and_finished_bounds() {
                 let position = RealPoint3d { x: x + dx, y: dy, z: 4.0 };
                 set(&mut layer, &format!("{points}[{i}]/position"), TagFieldData::RealPoint3d(position));
             }
-            documents.open(b"scnr", child, layer);
+            documents.open(*b"scnr", child, layer);
         }
-        documents.open(b"scnr", "map", root);
+        documents.open(*b"scnr", "map", root);
         let tags = documents.kit.tags();
         let level = level(&tags, "map", None);
         let atmosphere = halo4_atmosphere_load(&tags, &level);
@@ -174,8 +174,8 @@ fn load_scenery(game: GameId, bsps: &[&str], tag: TagFile) -> ScenarioModel {
         reference(&mut root, &format!("{SPLIT}[0]/scenery resource"), *b"*cen", "objects");
     }
     let documents = Documents::alone(game);
-    documents.open(b"scnr", "map", root);
-    documents.open(b"*cen", "objects", tag);
+    documents.open(*b"scnr", "map", root);
+    documents.open(*b"*cen", "objects", tag);
     let m = load(&documents);
     assert_eq!(m.placements.living_count(), 1);
     assert_eq!(m.placements[0].source, PlacementSource::Merged(0));
@@ -231,8 +231,8 @@ fn swapping_an_identical_primary_still_changes_the_edit_owner() {
         let mut named = |path: &str| {
             reference(&mut root, &slot, *b"*cen", path);
             let documents = Documents::alone(game);
-            documents.open(b"scnr", "map", root.clone());
-            documents.open(b"*cen", path, scenery(game, 73));
+            documents.open(*b"scnr", "map", root.clone());
+            documents.open(*b"*cen", path, scenery(game, 73));
             load(&documents)
         };
         let old = named("layers\\old");
@@ -260,17 +260,17 @@ fn layer_owner_selects_the_last_loaded_tag_per_bsp_before_index_remapping() {
                 reference(&mut root, &format!("{SPLIT}[0]/scenery resource"), *b"*cen", primary);
             }
             let documents = Documents::alone(game);
-            documents.open(b"*cen", "primary", scenery(game, 10));
+            documents.open(*b"*cen", "primary", scenery(game, 10));
             for (path, owner, id) in [("last", "map\\c", 11), ("old", "map\\a", 12), ("outside", "other\\b", 13), ("winner", "MAP\\A", 14)] {
                 layer(&mut root, "scenery", *b"*cen", path);
                 let mut tag = scenery(game, id);
                 reference(&mut tag, "layer identifier/bsp layer reference", *b"sbsp", owner);
                 bsp(&mut tag, "structure references", "map\\c");
                 bsp(&mut tag, "structure references", "map\\b");
-                documents.open(b"*cen", path, tag);
+                documents.open(*b"*cen", path, tag);
             }
             layer(&mut root, "scenery", *b"*cen", "missing-layer");
-            documents.open(b"scnr", "map", root);
+            documents.open(*b"scnr", "map", root);
             let what = format!("{game:?}, primary {primary:?}");
 
             let tags = documents.kit.tags();
@@ -295,9 +295,9 @@ fn layer_owner_selects_the_last_loaded_tag_per_bsp_before_index_remapping() {
             }
             assert_eq!(m.subjects.count(SubjectBlockId::Object(ObjectType::Scenery)), 3, "{what}");
 
-            let mut moved = documents.now(&documents.key(b"*cen", "winner"));
+            let mut moved = documents.now(&documents.key(*b"*cen", "winner"));
             reference(&mut moved, "layer identifier/bsp layer reference", *b"sbsp", "other\\a");
-            documents.open(b"*cen", "winner", moved);
+            documents.open(*b"*cen", "winner", moved);
             let next = load(&documents);
             assert_eq!(layers(&next)[before..], ["old", "last"], "{what}");
             assert_eq!(ids(&next), [first[0], 12, 11], "{what}");
@@ -321,10 +321,10 @@ fn a_wrong_group_in_a_scenery_slot_cannot_replace_or_append_bipeds() {
             reference(tag, "layer identifier/bsp layer reference", *b"sbsp", "map\\a");
         }
         let documents = Documents::alone(game);
-        documents.open(b"scnr", "map", root);
-        documents.open(b"*ipd", "wrong-primary", wrong.clone());
-        documents.open(b"*ipd", "wrong-layer", wrong);
-        documents.open(b"*cen", "valid", valid);
+        documents.open(*b"scnr", "map", root);
+        documents.open(*b"*ipd", "wrong-primary", wrong.clone());
+        documents.open(*b"*ipd", "wrong-layer", wrong);
+        documents.open(*b"*cen", "valid", valid);
         let tags = documents.kit.tags();
         let m = ScenarioModel::load(&tags, "map").unwrap();
         assert_eq!(layers(&m), ["valid"]);
@@ -377,23 +377,23 @@ fn decorator_layers_use_existing_sets_and_the_primary_or_inline_transform() {
         decorator(&mut tag, "INLINE", 11.0);
         decorator(&mut tag, "primary", 21.0);
         let documents = Documents::alone(game);
-        documents.open(b"dc*s", "layer", tag.clone());
-        documents.open(b"scnr", "map", root.clone());
+        documents.open(*b"dc*s", "layer", tag.clone());
+        documents.open(*b"scnr", "map", root.clone());
 
         let own = PlacementSource::Scenario;
         assert_eq!(sets(&load(&documents)), [("inline".to_owned(), 2, own, 0), ("both".to_owned(), 2, own, 1)], "{game:?}");
 
         // The layer's set of another name plants elsewhere at the next load.
         reference(&mut tag, "decorators[0]/sets[1]/decorator set", *b"dctr", "inline");
-        documents.open(b"dc*s", "layer", tag);
+        documents.open(*b"dc*s", "layer", tag);
         assert_eq!(sets(&load(&documents)), [("inline".to_owned(), 3, own, 0), ("both".to_owned(), 1, own, 1)], "{game:?}");
 
         reference(&mut root, &format!("{SPLIT}[0]/decorator resource"), *b"dc*s", "base");
-        documents.open(b"scnr", "map", root);
+        documents.open(*b"scnr", "map", root);
         let mut base = empty(game, DECORATORS);
         container(&mut base, 2.0);
         decorator(&mut base, "primary", 20.0);
-        documents.open(b"dc*s", "base", base);
+        documents.open(*b"dc*s", "base", base);
         let m = load(&documents);
         assert_eq!(sets(&m), [("primary".to_owned(), 2, PlacementSource::Merged(0), 0)], "{game:?}");
         assert_eq!(owner(&m, Category::Decorators), "base");
@@ -404,7 +404,7 @@ fn decorator_layers_use_existing_sets_and_the_primary_or_inline_transform() {
         // Nothing selects one plant among hundreds of thousands.
         assert_eq!(m.subjects.count(SubjectBlockId::DecoratorPlacement), 0);
 
-        documents.open(b"dc*s", "base", empty(game, DECORATORS));
+        documents.open(*b"dc*s", "base", empty(game, DECORATORS));
         assert!(load(&documents).decorators.is_empty(), "a loaded empty primary clears the inline sets");
     }
 }
@@ -521,7 +521,7 @@ fn cluster_rows_reserve_exact_matches_before_rebinding_spares() {
             }
         }
         let documents = Documents::alone(game);
-        documents.open(b"scnr", "map", root);
+        documents.open(*b"scnr", "map", root);
         let m = load(&documents);
         let rows = m.cluster_data.iter().map(|d| (d.bsp_checksum, d.centroids.len(), d.camera_fx.len())).collect::<Vec<_>>();
         assert_eq!(rows, [(31, 1, 1), (14, 0, 0), (32, 1, 1)], "{game:?}");
@@ -553,7 +553,7 @@ fn cluster_rows_handle_repeated_or_unset_references_and_grow_short_blocks() {
             add(&mut root, &format!("{row}/cluster centroids"));
         }
         let documents = Documents::alone(game);
-        documents.open(b"scnr", "map", root);
+        documents.open(*b"scnr", "map", root);
         let m = load(&documents);
         let rows = m.cluster_data.iter().map(|d| (d.bsp_checksum, d.centroids.len())).collect::<Vec<_>>();
         assert_eq!(rows, [(1, 1), (4, 0), (3, 1), (0, 0), (2, 1)], "{game:?}");
@@ -578,7 +578,7 @@ fn the_default_acoustic_palette_survives_a_rebind_and_reaches_the_listener() {
         reference(&mut root, "scenario cluster data[0]/bsp", *b"sbsp", "different");
         set(&mut root, "scenario cluster data[0]/default acoustic palette", TagFieldData::LongBlockIndex(1));
         add(&mut root, "scenario cluster data[0]/cluster centroids");
-        documents.open(b"scnr", "map", root);
+        documents.open(*b"scnr", "map", root);
         let tags = documents.kit.tags();
         let level = level(&tags, "map", None);
         let bsp = level.bsps.first().expect("the real BSP is loaded");

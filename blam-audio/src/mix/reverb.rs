@@ -209,7 +209,7 @@ pub fn h2_reflections_control(reflections_db: f32) -> f32 {
 
 /// The room's level stages: early and late output gains, the room-HF shelf
 /// gain and its coefficient.
-fn level_stages(room_db: f32, room_hf_db: f32, reflections_db: f32, reverb_db: f32, hf_reference_hz: f32, rules: &ReverbRules) -> (f32, f32, f32, f32) {
+fn level_stages(room_db: f32, room_hf_db: f32, reflections_db: f32, reverb_db: f32, hf_reference_hz: f32, rules: ReverbRules) -> (f32, f32, f32, f32) {
     let (early, late) = if rules.normalized {
         // Halo 2's backend takes the two normalized controls (backend
         // parameters, not sample gains: here applied as the room's linear
@@ -251,7 +251,7 @@ impl ReverbTuning {
         let late_s = if room.reverb_delay_s.is_finite() { room.reverb_delay_s.clamp(0.0, 0.1) } else { 0.0 };
         let reflections_frames = ((reflections_s * MIX_RATE as f32) as usize).min(MAX_PREDELAY_FRAMES - 1);
         let late_frames = (((reflections_s + late_s) * MIX_RATE as f32) as usize).min(MAX_PREDELAY_FRAMES - 1);
-        let (early_gain, late_gain, hf_gain, hf_coefficient) = level_stages(room.room_db, room.room_hf_db, room.reflections_db, room.reverb_db, room.hf_reference_hz, rules);
+        let (early_gain, late_gain, hf_gain, hf_coefficient) = level_stages(room.room_db, room.room_hf_db, room.reflections_db, room.reverb_db, room.hf_reference_hz, *rules);
         ReverbTuning { comb_feedback, damp, allpass_feedback: 0.3 + 0.4 * diffusion, delay_scale, reflections_frames, late_frames, early_gain, late_gain, hf_gain, hf_coefficient }
     }
 }
@@ -392,7 +392,7 @@ impl Reverb {
             let slew = Slew { now: moving.map_or(slew_values(previous), |s| s.now), target: slew_values(room), seconds: room.transition_ms / 1000.0 };
             if slew.now.iter().all(|v| v.is_finite()) && slew.now != slew.target {
                 let [hf, room_db, room_hf_db, reflections_db, reverb_db] = slew.now;
-                (tuning.early_gain, tuning.late_gain, tuning.hf_gain, tuning.hf_coefficient) = level_stages(room_db, room_hf_db, reflections_db, reverb_db, hf, self.rules);
+                (tuning.early_gain, tuning.late_gain, tuning.hf_gain, tuning.hf_coefficient) = level_stages(room_db, room_hf_db, reflections_db, reverb_db, hf, *self.rules);
                 self.slew = Some(slew);
             }
         }
@@ -551,7 +551,7 @@ impl Reverb {
             let done = slew.advance(frames);
             let [hf, room_db, room_hf_db, reflections_db, reverb_db] = slew.now;
             if let Some(t) = self.tuning.as_mut() {
-                (t.early_gain, t.late_gain, t.hf_gain, t.hf_coefficient) = level_stages(room_db, room_hf_db, reflections_db, reverb_db, hf, self.rules);
+                (t.early_gain, t.late_gain, t.hf_gain, t.hf_coefficient) = level_stages(room_db, room_hf_db, reflections_db, reverb_db, hf, *self.rules);
             }
             if done {
                 self.slew = None;

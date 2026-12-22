@@ -70,14 +70,14 @@ impl Documents {
 
     /// Opens `tag`, or puts it in the place of the one that is open under this
     /// name: each time a version no job has seen.
-    pub fn open(&self, group: &[u8; 4], name: &str, tag: TagFile) -> TagKey {
+    pub fn open(&self, group: [u8; 4], name: &str, tag: TagFile) -> TagKey {
         let key = self.key(group, name);
         self.put(&key, tag);
         key
     }
 
-    pub fn key(&self, group: &[u8; 4], name: &str) -> TagKey {
-        self.kit.tags().key((group, name)).unwrap_or_else(|error| panic!("{name}: {error}"))
+    pub fn key(&self, group: [u8; 4], name: &str) -> TagKey {
+        self.kit.tags().key((&group, name)).unwrap_or_else(|error| panic!("{name}: {error}"))
     }
 
     /// The tag as it is now, open or on disk.
@@ -99,7 +99,7 @@ impl Documents {
         let before = self.kit.tags().raw(key).unwrap_or_else(|error| panic!("{}: {error}", key.name.as_str()));
         let parts = ChangedParts::between(&before.tag, &tag, 256);
         let to = self.put(key, tag);
-        TagChange { tag: key.clone(), from: before.version.clone(), to, parts, cause, settled: true }
+        TagChange { tag: key.clone(), from: before.version, to, parts, cause, settled: true }
     }
 
     fn put(&self, key: &TagKey, tag: TagFile) -> TagVersion {

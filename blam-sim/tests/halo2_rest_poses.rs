@@ -31,8 +31,8 @@ fn halo2_tags() -> Option<Tags> {
     Some(TagKit::of_source(&source, &definitions_root()).tags())
 }
 
-fn animated(tags: &Tags, group: &[u8; 4], path: &str) -> (Arc<ObjectDefinition>, Arc<AnimationGraphChain>) {
-    let definition = tags.runtime::<ObjectDefinition>((group, path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+fn animated(tags: &Tags, group: [u8; 4], path: &str) -> (Arc<ObjectDefinition>, Arc<AnimationGraphChain>) {
+    let definition = tags.runtime::<ObjectDefinition>((&group, path), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
     let chain = ObjectClips::new(tags).chain(&definition).unwrap_or_else(|| panic!("{path} has no animation graph"));
     (definition, chain)
 }
@@ -40,7 +40,7 @@ fn animated(tags: &Tags, group: &[u8; 4], path: &str) -> (Arc<ObjectDefinition>,
 #[test]
 fn units_idle_and_the_dead_lie() {
     let Some(tags) = halo2_tags() else { return };
-    let (marine, chain) = animated(&tags, b"bipd", "objects\\characters\\marine\\marine");
+    let (marine, chain) = animated(&tags, *b"bipd", "objects\\characters\\marine\\marine");
     let idle = chain.find_action("combat", "unarmed", "any", "idle").expect("the marine's idle");
     assert_eq!(rest_animation(&marine, Some(&chain), ALIVE).base, RestBase::Idle(idle));
     let death = chain.find_action("combat", "unarmed", "any", "landing_dead").expect("the marine's death");
@@ -56,7 +56,7 @@ fn a_unit_idles_by_its_weapon() {
     let cannon = tags.runtime::<ObjectDefinition>((b"weap", cannon), &()).unwrap_or_else(|error| panic!("{cannon}: {error}"));
     let ObjectRole::Weapon(cannon) = &cannon.role else { panic!("the cannon is a weapon") };
     assert_eq!((cannon.class.as_str(), cannon.label.as_str()), ("unarmed", "hfr"));
-    let (hunter, chain) = animated(&tags, b"bipd", "objects\\characters\\hunter\\hunter");
+    let (hunter, chain) = animated(&tags, *b"bipd", "objects\\characters\\hunter\\hunter");
     let idle = chain.find_action("combat", "unarmed", "hfr", "idle").expect("the hunter's idle");
     assert_eq!(armed_rest_animation(&hunter, Some(&chain), ALIVE, Some(cannon)).base, RestBase::Idle(idle));
 }
@@ -64,7 +64,7 @@ fn a_unit_idles_by_its_weapon() {
 #[test]
 fn parked_vehicles_stand_open_on_their_suspension() {
     let Some(tags) = halo2_tags() else { return };
-    let (scorpion, chain) = animated(&tags, b"vehi", "objects\\vehicles\\scorpion\\scorpion");
+    let (scorpion, chain) = animated(&tags, *b"vehi", "objects\\vehicles\\scorpion\\scorpion");
     for (opening, action) in [(Opening::AsDefined, "opening"), (Opening::Closed, "closing")] {
         let clip = chain.find_action("combat", "unarmed", "any", action).unwrap_or_else(|| panic!("the scorpion's {action}"));
         let rest = rest_animation(&scorpion, Some(&chain), PlacedState { opening, ..ALIVE });
@@ -73,7 +73,7 @@ fn parked_vehicles_stand_open_on_their_suspension() {
         assert!(rest.overlays.iter().all(|overlay| overlay.drive == OverlayDrive::Fixed(0.0)), "{action}: {:?}", rest.overlays);
     }
 
-    let (warthog, chain) = animated(&tags, b"vehi", "objects\\vehicles\\warthog\\warthog");
+    let (warthog, chain) = animated(&tags, *b"vehi", "objects\\vehicles\\warthog\\warthog");
     let overlays = rest_animation(&warthog, Some(&chain), ALIVE).overlays;
     let names: Vec<&str> = overlays.iter().map(|overlay| chain.clip(overlay.clip).name.as_str()).collect();
     eprintln!("the warthog's overlays: {names:?}");

@@ -608,9 +608,9 @@ mod tests {
         let source = LightmapBsp {
             clusters: vec![record.clone()],
             instances: vec![record],
-            stored_probes: vec![probe.clone()],
-            airprobes: vec![AirProbe { probe: Some(probe.clone()), ..AirProbe::default() }],
-            scenery_probes: vec![ObjectProbe { probe: Some(probe.clone()), ..ObjectProbe::default() }],
+            stored_probes: vec![probe],
+            airprobes: vec![AirProbe { probe: Some(probe), ..AirProbe::default() }],
+            scenery_probes: vec![ObjectProbe { probe: Some(probe), ..ObjectProbe::default() }],
             machine_probes: vec![ObjectProbe { positioned: vec![(Default::default(), probe)], ..ObjectProbe::default() }],
             ..lightmap(Vec::new())
         };
@@ -620,7 +620,7 @@ mod tests {
         assert_eq!(source.clusters[0].analytical_light_index, lamp);
         assert_eq!(lightmap.clusters[0].analytical_light_index, mapped);
         assert_eq!(lightmap.instances[0].analytical_light_index, mapped);
-        assert_eq!(&lightmap.stored_probes, &[probe.clone()]);
+        assert_eq!(lightmap.stored_probes.as_slice(), std::slice::from_ref(&probe));
         assert_eq!(lightmap.airprobes[0].probe.as_ref(), Some(&probe));
         assert_eq!(lightmap.scenery_probes[0].probe.as_ref(), Some(&probe));
         assert_eq!(lightmap.machine_probes[0].positioned[0].1, probe);

@@ -71,7 +71,7 @@ impl WeaponDefinition {
             holder.elements("triggers").into_iter().map(|row| WeaponTrigger::read(row, tick_rate, halo4)).collect()
         } else {
             let barrels = holder.elements("barrels");
-            holder.elements("triggers").iter().filter_map(|trigger| {
+            holder.elements("new triggers").iter().filter_map(|trigger| {
                 let primary = usize::try_from(trigger.read_block_index("primary barrel")).ok().and_then(|index| barrels.get(index));
                 let secondary = usize::try_from(trigger.read_block_index("secondary barrel")).ok().and_then(|index| barrels.get(index));
                 Some(WeaponTrigger::read(*primary.or(secondary)?, tick_rate, halo4))
@@ -140,16 +140,16 @@ fn reference(holder: &TagStruct<'_>, field: &str) -> Option<TagReference> {
 
 impl WeaponTrigger {
     fn read(row: TagStruct<'_>, tick_rate: f32, halo4: bool) -> Self {
-        // H4/H2A barrels store the authored firing rates under `firing`.
-        // In H2A the barrel itself also has unrelated recoil times.
-        let firing = if halo4 { row.holder_of("rounds per second") } else { Some(row) };
-        let bounds = firing.map_or_else(Default::default, |firing| firing.read_real_bounds("rounds per second"));
+        // Gen3 barrels store firing rates under `firing`, apart from the
+        // barrel's own timings for recoil. CE and Halo 2 store them inline.
+        let firing = row.descend("firing").unwrap_or(row);
+        let bounds = firing.read_real_bounds("rounds per second");
         let rounds_per_second = [bounds.lower, bounds.upper].map(|bound| {
             // H4 0x1412EEB70, H2A 0x1412ED6F0: each bound defaults independently.
             if halo4 && bound <= MINIMUM_WEAPON_TIME { DEFAULT_BARREL_RATE } else { bound }
         });
         let bake = |seconds| rate_per_second(seconds, if halo4 { DEFAULT_BARREL_RATE } else { tick_rate });
-        let firing_rate = |name| bake(firing.map_or(0.0, |fields| fields.real(name)));
+        let firing_rate = |name| bake(firing.real(name));
         let recovery = |name| {
             let seconds = row.real(name);
             // H4 0x1412EE500, H2A 0x1412ED020 bake even a zero duration.
@@ -304,7 +304,7 @@ mod tests {
         for game in [GameId::Halo4, GameId::Halo2Amp] {
             let mut tag = TagFile::new(blam_tags::test_kits::definitions_root().join(game.as_str()).join("weapon.json"))
                 .expect("weapon definition");
-            for block in ["magazines", "magazines", "triggers", "barrels"] {
+            for block in ["magazines", "magazines", "new triggers", "barrels"] {
                 tag.root_mut().field_path_mut(block).expect(block).as_block_mut().expect(block).add_element();
             }
             for (field, value) in [
@@ -313,7 +313,7 @@ mod tests {
                 ("magazines[0]/rounds loaded maximum", TagFieldData::ShortInteger(30)),
                 ("magazines[1]/rounds total initial", TagFieldData::ShortInteger(15)),
                 ("magazines[1]/rounds loaded maximum", TagFieldData::ShortInteger(-1)),
-                ("triggers[0]/primary barrel", TagFieldData::ShortBlockIndex(0)),
+                ("new triggers[0]/primary barrel", TagFieldData::ShortBlockIndex(0)),
                 ("barrels[0]/firing/rounds per second", TagFieldData::RealBounds(RealBounds {
                     lower: MINIMUM_WEAPON_TIME,
                     upper: 40.0,

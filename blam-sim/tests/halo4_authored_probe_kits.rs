@@ -57,7 +57,7 @@ fn ascension_structure_uses_its_authored_shadow_minimum() {
     let lit = &assembly.bsp(0).expect("BSP lighting").lighting;
     assert_eq!(lit.scale_constants[1], 0.53, "Ascension's authored minimum reaches the structure shader");
 
-    let mut states = ObjectStates::new(Arc::clone(&loaded.objects), ObjectClips::new(&tags));
+    let mut states = ObjectStates::new(Arc::clone(&loaded.objects), &ObjectClips::new(&tags));
     loaded.lighter.light_all(&mut states);
     let placed = loaded.objects.iter().find(|(_, object)| matches!(object.origin, ObjectOrigin::Placed { .. }))
         .expect("Ascension has a placed object");

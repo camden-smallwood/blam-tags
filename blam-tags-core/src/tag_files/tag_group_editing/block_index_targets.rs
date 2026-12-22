@@ -930,13 +930,15 @@ mod tests {
 
         // A match in a nearer enclosing element wins over the root's, even
         // inside one of that element's inline structs.
+        // Use a separate schema path because TagFile::new caches layouts by path.
+        let local_fixture = Fixture::new();
         value["structs"]["mode"]["fields"]
             .as_array_mut()
             .unwrap()
             .push(json!({"type":"struct", "name":"local", "definition":"later"}));
-        fixture.write(&value);
-        let targets = IndexTargets::load(&fixture.0).unwrap();
-        let mut tag = graph_tag(&fixture);
+        local_fixture.write(&value);
+        let targets = IndexTargets::load(&local_fixture.0).unwrap();
+        let mut tag = graph_tag(&local_fixture);
         add(&mut tag, "content/modes[0]/local/ik sets", 4);
         for (holder_path, name) in GRAPH_INDICES {
             let path = format!("{holder_path}/{name}");

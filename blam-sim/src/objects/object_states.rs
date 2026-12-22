@@ -1418,11 +1418,11 @@ fn pose_now(
     index: ObjectIndex,
     object: &LevelObject,
     model: Option<&ObjectModel>,
-    moment: PoseMoment,
+    moment: &PoseMoment,
     device: Option<DeviceRest>,
     cache: &mut PoseCache,
 ) {
-    let PoseMoment { game, time, dt } = moment;
+    let PoseMoment { game, time, dt } = *moment;
     if let ObjectAnimation::AsPlaced = &row.animation {
         if let Some(sky) = &row.sky {
             row.pose = Some(sky.bones_at(time));
@@ -1754,7 +1754,7 @@ impl ObjectStates {
             let old_pose = row.pose.clone();
             let device = row.device;
             if row.clips_dirty || values_changed || old_device != row.device || (poses_with_time(row) && dt > 0.0) {
-                pose_now(row, index, object, model, PoseMoment { game, time, dt }, device, &mut pose_cache);
+                pose_now(row, index, object, model, &PoseMoment { game, time, dt }, device, &mut pose_cache);
                 row.clips_dirty = false;
             }
             let pose_changed = !same_handle(old_pose.as_ref(), row.pose.as_ref());
@@ -1810,7 +1810,7 @@ impl ObjectStates {
                 });
                 let time = if row.sky.is_some() { self.time } else { self.tick_time - f64::from((1.0 - fraction) * duration) };
                 let moment = PoseMoment { game: GameId::HaloCe, time, dt: 0.0 };
-                pose_now(row, index, object, model, moment, device, &mut pose_cache);
+                pose_now(row, index, object, model, &moment, device, &mut pose_cache);
             }
             if moved || !same_handle(old_pose.as_ref(), row.pose.as_ref()) {
                 let root = node_world(row, 0);

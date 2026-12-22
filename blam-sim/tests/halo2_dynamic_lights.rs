@@ -86,7 +86,7 @@ fn a_banshees_vent_shines_while_it_boosts() {
     let marker = hung.at.marker.and_then(|marker| model.markers.get(usize::from(marker))).expect("its marker");
     assert_eq!((hung.at.object, marker.group.as_str(), hung.scales.primary.as_str(), hung.change_color), (ObjectIndex(0), "driver_enter", "boost", None));
 
-    let mut states = ObjectStates::new(Arc::clone(&objects), ObjectClips::new(&tags));
+    let mut states = ObjectStates::new(Arc::clone(&objects), &ObjectClips::new(&tags));
     let mut world = EffectWorld::new(&objects, things, &[], Arc::new(GridSurroundings::default()), &tags);
     let (mut clock, mut heap) = (WorldClock::for_game(GameId::Halo2), ParticleHeap::default());
     let mut lit_at = |boost: f32| -> Option<H2LitLight> {

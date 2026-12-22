@@ -1152,7 +1152,7 @@ mod tests {
         } else {
             set(&mut model, "damage info/maximum vitality", TagFieldData::Real(50.0));
             add(&mut model, "damage info/damage sections");
-            set(&mut model, "damage info/damage sections[0]/vitality percentage", TagFieldData::Real(1.0));
+            set(&mut model, "damage info/damage sections[0]/vitality percentage", TagFieldData::RealFraction(1.0));
             let material = StringIdData { string: "energy_shield_thick".to_owned() };
             set(&mut model, "damage info/damage sections[0]/shield material name", TagFieldData::StringId(material));
         }

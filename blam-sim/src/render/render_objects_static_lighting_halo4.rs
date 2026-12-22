@@ -259,8 +259,9 @@ fn sample_toward(from: &Halo4Sample, to: &Halo4Sample, share: f32) -> Option<Hal
     let same_kind = lights.is_some() || (from.analytic.is_none() && to.analytic.is_none());
     let light_apart = lights.map_or(0.0, |(shown, new)| {
         let between = minus(shown.vector, new.vector);
-        let shown_color = scaled(shown.colour, from.vmf[1][3]);
-        let new_color = scaled(new.colour, to.vmf[1][3]);
+        // Compare visibility after matching the shown lobes to the new ones.
+        let shown_color = scaled(shown.colour, first[1][3]);
+        let new_color = scaled(new.colour, to_first[1][3]);
         dot(between, between) + colors_apart(shown_color, new_color)
     });
     let probe_apart = from.sh.iter().flatten().zip(to.sh.iter().flatten()).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();

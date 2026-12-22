@@ -28,8 +28,8 @@ fn globals(tags: &Tags) -> Arc<HudGlobals> {
     tags.runtime::<HudGlobals>((b"chgd", GLOBALS_PATH), &HudSkin::default()).expect("the kit's CHUD globals")
 }
 
-fn hud(tags: &Tags, group: &[u8; 4], path: &str, mode: ScreenMode) -> Arc<HudDefinition> {
-    tags.runtime::<HudDefinition>((group, path), &mode).unwrap_or_else(|error| panic!("{path}: {error}"))
+fn hud(tags: &Tags, group: [u8; 4], path: &str, mode: ScreenMode) -> Arc<HudDefinition> {
+    tags.runtime::<HudDefinition>((&group, path), &mode).unwrap_or_else(|error| panic!("{path}: {error}"))
 }
 
 /// Reach's assault rifle HUD reads its templates, and its widgets land on
@@ -39,7 +39,7 @@ fn hud(tags: &Tags, group: &[u8; 4], path: &str, mode: ScreenMode) -> Arc<HudDef
 fn the_assault_rifle_hud_reads_and_lays_out() {
     let Some(kit) = kit(GameId::HaloReach) else { return };
     let tags = kit.tags();
-    let hud = hud(&tags, b"chdt", r"ui\chud\assault_rifle", ScreenMode::FullscreenWide);
+    let hud = hud(&tags, *b"chdt", r"ui\chud\assault_rifle", ScreenMode::FullscreenWide);
     let globals = globals(&tags);
     assert!(!hud.collections.is_empty());
     assert_eq!(globals.shader_files.len(), 21, "{:?}", globals.shader_files);
@@ -85,7 +85,7 @@ fn the_assault_rifle_hud_reads_and_lays_out() {
 fn grenades_draw_once_per_grenade() {
     let Some(kit) = kit(GameId::HaloReach) else { return };
     let tags = kit.tags();
-    let mut hud = HudDefinition::clone(&hud(&tags, b"chdt", r"ui\chud\spartan", ScreenMode::FullscreenWide));
+    let mut hud = HudDefinition::clone(&hud(&tags, *b"chdt", r"ui\chud\spartan", ScreenMode::FullscreenWide));
     let grenades = grenade_names(&tags);
     assert_eq!(grenades, ["frag grenade", "plasma grenade"]);
     hud.repeat_grenades(&grenades);
@@ -136,7 +136,7 @@ fn objects_name_their_huds() {
 fn the_boot_up_plays_then_rests_hidden() {
     let Some(kit) = kit(GameId::HaloReach) else { return };
     let tags = kit.tags();
-    let hud = hud(&tags, b"chdt", r"ui\chud\spartan", ScreenMode::FullscreenWide);
+    let hud = hud(&tags, *b"chdt", r"ui\chud\spartan", ScreenMode::FullscreenWide);
     let curvature = globals(&tags).curvature(ScreenMode::FullscreenWide);
     assert!(boot_length(&hud) > 1000.0);
     let boot_alpha = |motion: Motion| {
@@ -165,7 +165,7 @@ fn the_boot_up_plays_then_rests_hidden() {
 fn halo_3s_spartan_hud_reads_and_lays_out() {
     let Some(kit) = kit(GameId::Halo3) else { return };
     let tags = kit.tags();
-    let hud = hud(&tags, b"chdt", r"ui\chud\spartan", ScreenMode::FullscreenWide);
+    let hud = hud(&tags, *b"chdt", r"ui\chud\spartan", ScreenMode::FullscreenWide);
     let tracker = hud.collections.iter().find(|collection| collection.base.name == "motion_tracker").unwrap();
     let placement = &tracker.base.placements[0];
     assert_eq!(placement.anchor, "bottom left");
@@ -240,7 +240,7 @@ fn h2_hud(tags: &Tags, name: &str, elsewhere: &str) -> Arc<HudDefinition> {
 fn halo_ces_unit_and_weapon_huds_read_their_elements() {
     let Some(kit) = kit(GameId::HaloCe) else { return };
     let tags = kit.tags();
-    let unit = hud(&tags, b"unhi", r"ui\hud\cyborg", ScreenMode::FullscreenWide);
+    let unit = hud(&tags, *b"unhi", r"ui\hud\cyborg", ScreenMode::FullscreenWide);
     let shield = unit
         .collections
         .iter()
@@ -258,7 +258,7 @@ fn halo_ces_unit_and_weapon_huds_read_their_elements() {
     assert_eq!(sensor.widgets[0].base.placements[0].offset.to_array(), [20.0, 20.0]);
     // The assault rifle's HUD and its child's: statics, overlays and its
     // aiming crosshair at the centre.
-    let weapon = hud(&tags, b"wphi", r"weapons\assault rifle\assault rifle", ScreenMode::FullscreenWide);
+    let weapon = hud(&tags, *b"wphi", r"weapons\assault rifle\assault rifle", ScreenMode::FullscreenWide);
     let names: Vec<&str> = weapon.collections.iter().map(|collection| collection.base.name.as_str()).collect();
     assert!(names.contains(&"weapon") && names.contains(&"crosshair"), "{names:?}");
     // Its total ammo, from the child HUD, starts a digit cell (24) left of
@@ -283,7 +283,7 @@ fn halo_ces_unit_and_weapon_huds_read_their_elements() {
     let width = |written: &str| text.image(0, written).expect("the digits").size[0];
     assert_eq!(width("1.1") - width("11"), 12.0);
     // Split screen shows its own numbers in place of the full screen's.
-    let split = hud(&tags, b"wphi", r"weapons\assault rifle\assault rifle", ScreenMode::Halfscreen);
+    let split = hud(&tags, *b"wphi", r"weapons\assault rifle\assault rifle", ScreenMode::Halfscreen);
     let offsets: Vec<_> = split
         .collections
         .iter()
@@ -315,7 +315,7 @@ fn ce_meter_fields_use_unsigned_bytes_and_its_placement_does_not_mirror() {
     set("translucency", TagFieldData::Real(0.75));
 
     let tags = documents(GameId::HaloCe, vec![(b"wphi", "meter", tag)]).tags();
-    let definition = hud(&tags, b"wphi", "meter", ScreenMode::FullscreenWide);
+    let definition = hud(&tags, *b"wphi", "meter", ScreenMode::FullscreenWide);
     let meter = &definition.collections[0].widgets[0].base;
     assert_eq!(meter.placements[0].scale, RealVector2d::ONE);
     let Some(CeLook::Meter { place, opacity, translucency, least_alpha, .. }) = &meter.ce else {
@@ -340,13 +340,13 @@ fn a_ce_hud_form_tracks_a_missing_child_that_appears() {
     let open = OpenTags::default();
     let kit = documents_in(GameId::HaloCe, &open);
     open_document(&kit, &open, *b"wphi", "parent", parent);
-    let first = hud(&kit.tags(), b"wphi", "parent", ScreenMode::FullscreenWide);
+    let first = hud(&kit.tags(), *b"wphi", "parent", ScreenMode::FullscreenWide);
     assert!(first.collections.is_empty());
 
     let mut child = TagFile::new(&schema).unwrap();
     child.root_mut().field_path_mut("number elements").unwrap().as_block_mut().unwrap().add_element();
     open_document(&kit, &open, *b"wphi", "child", child);
-    let second = hud(&kit.tags(), b"wphi", "parent", ScreenMode::FullscreenWide);
+    let second = hud(&kit.tags(), *b"wphi", "parent", ScreenMode::FullscreenWide);
     let fields = second.collections[0].widgets[0].base.fields_at.as_ref().unwrap();
     assert_eq!(fields.hud.as_deref(), Some("child"));
     assert!(first.collections.is_empty());
@@ -405,7 +405,7 @@ fn reach_hud_defaults_rendering_and_uses_the_last_row_for_a_screen() {
             .set(TagFieldData::RealPoint2d(RealPoint2d { x: 0.0, y: -1.0 })).unwrap();
     }
     let tags = documents(GameId::HaloReach, vec![(b"chdt", "defaults", tag)]).tags();
-    let definition = hud(&tags, b"chdt", "defaults", ScreenMode::FullscreenWide);
+    let definition = hud(&tags, *b"chdt", "defaults", ScreenMode::FullscreenWide);
     let base = &definition.collections[0].base;
     let wide = placement_for(&base.placements, ScreenMode::FullscreenWide).unwrap();
     let half = placement_for(&base.placements, ScreenMode::Halfscreen).unwrap();
@@ -467,7 +467,7 @@ fn halo_2s_split_screens_have_sprites_and_text_of_their_own() {
     set("text widgets[0]/halfscreen font index", TagFieldData::CharEnum { value: 1, name: None });
     let tags = documents(GameId::Halo2, vec![(b"nhdt", "widget_modes", tag)]).tags();
     let read = |mode: ScreenMode| {
-        let hud = hud(&tags, b"nhdt", "widget_modes", mode);
+        let hud = hud(&tags, *b"nhdt", "widget_modes", mode);
         let (mut sprite, mut text) = (None, None);
         for widget in hud.collections.iter().flat_map(|collection| &collection.widgets) {
             match &widget.kind {
@@ -546,7 +546,7 @@ fn halo_2_and_ce_widgets_name_the_fields_a_move_writes() {
     }
     if let Some(kit) = kit(GameId::HaloCe) {
         let tags = kit.tags();
-        let unit = hud(&tags, b"unhi", r"ui\hud\cyborg", ScreenMode::FullscreenWide);
+        let unit = hud(&tags, *b"unhi", r"ui\hud\cyborg", ScreenMode::FullscreenWide);
         // The shield meter, a fixed run of the unit HUD's fields: its
         // anchor offset counts inward from the right edge.
         let shield = find(&unit, "shield meter");
@@ -555,7 +555,7 @@ fn halo_2_and_ce_widgets_name_the_fields_a_move_writes() {
         assert!(shield.base.fields_at.as_deref().is_some_and(|at| at.steps.is_empty() && at.run.is_some()));
         // The rifle's ammo count is its child HUD's, a digit cell left of
         // its anchor offset of 58.
-        let weapon = hud(&tags, b"wphi", r"weapons\assault rifle\assault rifle", ScreenMode::FullscreenWide);
+        let weapon = hud(&tags, *b"wphi", r"weapons\assault rifle\assault rifle", ScreenMode::FullscreenWide);
         let count = find(&weapon, "number 0");
         let placement = &count.base.placements[0];
         assert_eq!(placement.write.as_deref().unwrap().stored(placement.offset).to_array(), [58.0, 6.0]);

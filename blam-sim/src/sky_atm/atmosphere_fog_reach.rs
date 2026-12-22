@@ -747,6 +747,8 @@ mod tests {
         // channel.
         let mut d = AtmosphereFogDefinition { flags: AtmosphereFlags { sky_fog: true, ground_fog: true, ..Default::default() }, ..Default::default() };
         d.sky = SoloFog { thickness: 1.0, color: [0.5, 0.2, 0.1], color_intensity: 2.0, ..SoloFog::default() };
+        // Sapien moves sky fog to the ground block if ground thickness is zero.
+        d.ground.thickness = 1.0;
         d.version = 2;
         atmosphere_fog_postprocess(&mut d);
         assert_eq!(d.sky.color, [1.0, 0.4, 0.2]);

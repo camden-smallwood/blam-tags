@@ -37,7 +37,7 @@ fn kit_per_vertex_scenery_read_their_buckets() {
         }
     }
 
-    let mut states = ObjectStates::new(Arc::clone(&level.objects), ObjectClips::new(&tags));
+    let mut states = ObjectStates::new(Arc::clone(&level.objects), &ObjectClips::new(&tags));
     level.lighter.light_all(&mut states);
     let mut doors = 0;
     for (index, object) in level.objects.iter().filter(|(_, object)| object.parent.is_none()) {

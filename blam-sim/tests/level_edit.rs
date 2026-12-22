@@ -217,7 +217,8 @@ fn check_prints(editing: &mut Editing, fresh: &LoadedLevel, key: &TagKey) {
             .unwrap_or_else(|error| panic!("{}: reopening {}: {error}", editing.path, key.name.as_str()));
         assert_eq!(after.update, LevelUpdate::Nothing);
         assert!(after.parts.is_empty() && after.placements.is_empty());
-        assert_eq!(after.level.scenario.layer_of(key).expect("the changed layer").version, change.to);
+        let version = &after.level.scenario.layer_of(key).expect("the changed layer").version;
+        assert!(version.same(&change.to), "expected version {:?}, got {version:?}", change.to);
         assert!(Arc::ptr_eq(&level.scenario.subjects, &after.level.scenario.subjects));
         assert!(Arc::ptr_eq(&level.level.objects, &after.level.level.objects));
         keeps_the_load(level, &after.level);

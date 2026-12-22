@@ -233,6 +233,7 @@ mod tests {
                 phase: 0.0,
                 brightness_scaled_by,
             },
+            tint_power: TINT_POWER,
             ..FlareReflection::bare()
         }
     }

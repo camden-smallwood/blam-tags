@@ -16,8 +16,9 @@ use super::packages::WwisePackages;
 /// The graph of the banks `scope` asks for out of the packages in `dir`, read
 /// here. A bank that cannot be read is named and left out.
 pub fn kit_graph(dir: &Path, language: Option<&str>, scope: BankScope) -> Arc<WwiseGraph> {
-    let packages = open_packages(dir, language, scope.clone());
-    let (ids, missing) = packages.requested(&scope);
+    let request = BankRequest { packages: Arc::from(dir), language: language.map(Arc::from), scope, packs: None };
+    let packages = open_packages(&request);
+    let (ids, missing) = packages.requested(&request.scope);
     for line in missing {
         eprintln!("{line}");
     }
@@ -26,12 +27,12 @@ pub fn kit_graph(dir: &Path, language: Option<&str>, scope: BankScope) -> Arc<Ww
 
 /// The same of one bank, known by its id alone, without Init.
 pub fn kit_bank(dir: &Path, id: u32) -> Arc<WwiseGraph> {
-    read_graph(&open_packages(dir, None, BankScope::All), &[id])
+    let request = BankRequest { packages: Arc::from(dir), language: None, scope: BankScope::All, packs: None };
+    read_graph(&open_packages(&request), &[id])
 }
 
-fn open_packages(dir: &Path, language: Option<&str>, scope: BankScope) -> WwisePackages {
-    let request = BankRequest { packages: Arc::from(dir), language: language.map(Arc::from), scope, packs: None };
-    WwisePackages::open(&request).unwrap_or_else(|(reason, detail)| panic!("{reason:?}: {detail}"))
+fn open_packages(request: &BankRequest) -> WwisePackages {
+    WwisePackages::open(request).unwrap_or_else(|(reason, detail)| panic!("{reason:?}: {detail}"))
 }
 
 fn read_graph(packages: &WwisePackages, ids: &[u32]) -> Arc<WwiseGraph> {

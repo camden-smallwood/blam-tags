@@ -384,7 +384,9 @@ impl ObjectColliders for ObjectCollision {
         NEAR.with_borrow_mut(|near| {
             self.bvh.segment(p, v, BOX_PADDING, near);
             let mut best: Option<ObjectHit> = None;
-            for placed in near.iter().filter_map(|&at| self.placed.get(at as usize)) {
+            // The BSP walk uses an exclusive limit. Visit the later object
+            // first so clipping subsequent casts to its hit preserves ties.
+            for placed in near.iter().rev().filter_map(|&at| self.placed.get(at as usize)) {
                 if kinds.contains(placed.kind) && Some(placed.object) != ignore {
                     best = placed.test_vector(p, v, best);
                 }
@@ -395,8 +397,7 @@ impl ObjectColliders for ObjectCollision {
 }
 
 impl PlacedObject {
-    /// The nearer of `best` and what the segment meets of this object; at
-    /// one distance this object's.
+    /// Replace `best` only with a nearer hit from this object.
     fn test_vector(&self, p: [f32; 3], v: [f32; 3], mut best: Option<ObjectHit>) -> Option<ObjectHit> {
         let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
         for placed in self.bsps.iter() {
@@ -416,7 +417,7 @@ impl PlacedObject {
                 reach,
                 flags,
             );
-            let Some(hit) = hit.filter(|hit| hit.t <= reach) else { continue };
+            let Some(hit) = hit.filter(|hit| hit.t < reach) else { continue };
             let normal = placed.bsp.hit_normal(&hit);
             best = Some(ObjectHit {
                 t: hit.t,

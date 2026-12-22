@@ -622,10 +622,24 @@ mod tests {
 
     #[test]
     fn halo3_swarm_meets_invisible_structure_and_instances_from_the_front() {
+        use blam_tags::math::RealPlane2d;
+
+        use crate::physics::bsp2d::{Bsp2dNode, NONE};
         use crate::physics::collision_instanced_geometry::InstanceCollision;
 
         let mut invisible = crate::physics::collision_bsp::tests::floor();
         invisible.surfaces[0].flags |= CollisionSurface::INVISIBLE;
+        // The usual fixture's direct surface reference covers the entire split
+        // plane for a front-face cast. Give this floor its square footprint so
+        // the structure and the translated instance do not overlap.
+        invisible.bsp2d_refs[0].node = 0;
+        let clip = |i, j, d, right| Bsp2dNode { plane: RealPlane2d { i, j, d }, left: NONE, right };
+        invisible.bsp2d_nodes = vec![
+            clip(1.0, 0.0, 0.0, 1),
+            clip(-1.0, 0.0, -1.0, 2),
+            clip(0.0, 1.0, 0.0, 3),
+            clip(0.0, -1.0, -1.0, i32::MIN),
+        ];
         let instances = InstancedGeometry {
             definitions: [Some(invisible.clone())].into(),
             instances: [InstanceCollision {

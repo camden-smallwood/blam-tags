@@ -20,15 +20,15 @@ const SHAPES_PER_PASS: usize = 16;
 const PACKED_VERTEX_BYTES: usize = 16;
 const PACKED_DECLARATION: i64 = 49;
 
-/// Resolve a render mesh's PCA row. Use a valid `pca mesh index` override in
-/// preference to the actual render mesh index (`0x140C7B240`).
+/// Resolve a render mesh's PCA row. A valid clone uses its source mesh
+/// (`0x140C7B240` reads the `clone index` at mesh +108); otherwise use its own.
 pub fn facial_mesh_row<'a>(
     pca: &TagStruct<'a>,
     mesh_index: usize,
-    pca_mesh_index: Option<usize>,
+    clone_index: Option<usize>,
     mesh_count: usize,
 ) -> Option<TagStruct<'a>> {
-    let index = pca_mesh_index.filter(|&index| index < mesh_count).unwrap_or(mesh_index);
+    let index = clone_index.filter(|&index| index < mesh_count).unwrap_or(mesh_index);
     if index >= mesh_count {
         return None;
     }
@@ -334,10 +334,12 @@ impl RuntimeTag for FacialModel {
         let mut source = HashMap::new();
         let mut meshes = BTreeMap::new();
         for (mesh_index, mesh) in render_meshes.iter().enumerate() {
-            let override_index = mesh.index("pca mesh index").filter(|&index| index < render_meshes.len());
-            let selected = override_index.unwrap_or(mesh_index);
+            // `pca mesh index` is a runtime ordinal into PCA Mesh Indices,
+            // rebuilt by 0x140969AA0. It is not a render-mesh index.
+            let clone_index = mesh.index("clone index").filter(|&index| index < render_meshes.len());
+            let selected = clone_index.unwrap_or(mesh_index);
             let row = source.entry(selected).or_insert_with(|| {
-                let row = facial_mesh_row(&root, mesh_index, override_index, render_meshes.len())?;
+                let row = facial_mesh_row(&root, mesh_index, clone_index, render_meshes.len())?;
                 let shapes = if generated {
                     let index = row.index("vertex buffer index")?;
                     FacialShapes::from_packed(&row, buffers.as_ref()?.vertices(index)?)?

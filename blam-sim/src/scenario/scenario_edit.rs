@@ -1695,8 +1695,8 @@ mod tests {
         put(tag, &format!("{block}[{at}]/{field}"), value);
     }
 
-    fn names(group: &[u8; 4], path: &str) -> TagFieldData {
-        TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*group), path.to_owned())) })
+    fn names(group: [u8; 4], path: &str) -> TagFieldData {
+        TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(group), path.to_owned())) })
     }
 
     fn number_at(tag: &TagFile, path: &str) -> i64 {
@@ -1898,7 +1898,7 @@ mod tests {
     fn level(game: GameId) -> ScenarioModel {
         let mut scenario = empty(game, "scenario");
         for bsp in ["b0", "b1"] {
-            add_with(&mut scenario, "structure bsps", "structure bsp", names(b"sbsp", bsp));
+            add_with(&mut scenario, "structure bsps", "structure bsp", names(*b"sbsp", bsp));
         }
         add(&mut scenario, "scenery");
         add(&mut scenario, "weapons");
@@ -1912,24 +1912,24 @@ mod tests {
             GameId::HaloCe => {}
             GameId::Halo2 => {
                 add(&mut scenario, "scenario resources");
-                add_with(&mut scenario, "scenario resources[0]/references", "reference", names(b"*cen", "a_scenery"));
+                add_with(&mut scenario, "scenario resources[0]/references", "reference", names(*b"*cen", "a_scenery"));
                 tags.push((b"*cen", "a_scenery", resource()));
             }
             GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => {
                 add(&mut scenario, "scenario resources");
-                add_with(&mut scenario, "scenario resources[0]/new split resources", "scenery resource", names(b"*cen", "a_scenery"));
+                add_with(&mut scenario, "scenario resources[0]/new split resources", "scenery resource", names(*b"*cen", "a_scenery"));
                 tags.push((b"*cen", "a_scenery", resource()));
                 if game != GameId::HaloReach {
                     let layers = "scenario resources[0]/new split resources[0]/scenery per-bsp resources";
-                    add_with(&mut scenario, layers, "reference", names(b"*cen", "b1_scenery"));
+                    add_with(&mut scenario, layers, "reference", names(*b"*cen", "b1_scenery"));
                     let mut layer = resource();
-                    put(&mut layer, "layer identifier/bsp layer reference", names(b"sbsp", "b1"));
-                    add_with(&mut layer, "structure references", "structure bsp", names(b"sbsp", "b1"));
+                    put(&mut layer, "layer identifier/bsp layer reference", names(*b"sbsp", "b1"));
+                    add_with(&mut layer, "structure references", "structure bsp", names(*b"sbsp", "b1"));
                     tags.push((b"*cen", "b1_scenery", layer));
                 }
             }
             GameId::Halo4 | GameId::Halo2Amp => {
-                add_with(&mut scenario, "child scenarios", "tag", names(b"scnr", "a_child"));
+                add_with(&mut scenario, "child scenarios", "tag", names(*b"scnr", "a_child"));
                 let mut child = empty(game, "scenario");
                 add(&mut child, "scenery");
                 tags.push((b"scnr", "a_child", child));
@@ -1949,7 +1949,7 @@ mod tests {
         let mut scenario = empty(game, "scenario");
         add(&mut scenario, "scenery");
         add(&mut scenario, "scenario resources");
-        add_with(&mut scenario, "scenario resources[0]/new split resources", "scenery resource", names(b"*cen", "missing"));
+        add_with(&mut scenario, "scenario resources[0]/new split resources", "scenery resource", names(*b"*cen", "missing"));
         let level = ScenarioModel::load(&documents(game, vec![(b"scnr", "a", scenario)]).tags(), "a").expect("scenario");
         let target = target_for_new(&level, Category::Scenery, None, PlacementSource::Scenario);
         assert_eq!(target.source, PlacementSource::Scenario);
@@ -1965,7 +1965,7 @@ mod tests {
                 let mut scenario = empty(game, "scenario");
                 add_with(&mut scenario, "player starting profile", "name", text(name));
                 for child in children {
-                    add_with(&mut scenario, "child scenarios", "tag", names(b"scnr", child));
+                    add_with(&mut scenario, "child scenarios", "tag", names(*b"scnr", child));
                 }
                 scenario
             };
@@ -2049,7 +2049,7 @@ mod tests {
     fn scenario_with_a_scenery() -> TagFile {
         let mut tag = empty(GameId::Halo3, "scenario");
         for bsp in ["b0", "b1"] {
-            add_with(&mut tag, "structure bsps", "structure bsp", names(b"sbsp", bsp));
+            add_with(&mut tag, "structure bsps", "structure bsp", names(*b"sbsp", bsp));
         }
         for name in ["rock", "tree"] {
             add_with(&mut tag, "object names", "name", text(name));
@@ -2057,7 +2057,7 @@ mod tests {
         folder(&mut tag, "props", -1);
         folder(&mut tag, "trees", 0);
         for path in ["objects\\x", "objects\\y"] {
-            add_with(&mut tag, "scenery palette", "name", names(b"scen", path));
+            add_with(&mut tag, "scenery palette", "name", names(*b"scen", path));
         }
         add_with(&mut tag, "scenery", "type", TagFieldData::ShortBlockIndex(1));
         put(&mut tag, "scenery[0]/name", TagFieldData::ShortBlockIndex(1));
@@ -2098,9 +2098,9 @@ mod tests {
         }
         folder(&mut resource, "props", -1);
         for path in ["objects\\z", "objects\\Y"] {
-            add_with(&mut resource, "scenery palette", "name", names(b"scen", path));
+            add_with(&mut resource, "scenery palette", "name", names(*b"scen", path));
         }
-        add_with(&mut resource, "structure references", "structure bsp", names(b"sbsp", "b1"));
+        add_with(&mut resource, "structure references", "structure bsp", names(*b"sbsp", "b1"));
 
         let joined = join_rows(&scenario, &resource, game, Category::Scenery, &[0]).expect("joined");
         assert_eq!(joined.names, [(0, 1), (1, 2)]);
@@ -2123,7 +2123,7 @@ mod tests {
 
         // And back: BSPs go by their reference, and what is there is found.
         let back = join_rows(&written, &scenario, game, Category::Scenery, &[0]).expect("joined");
-        let mut again = scenario.clone();
+        let mut again = scenario;
         write_joined(&mut again, &back);
         assert_eq!(numbers_of(&again, "scenery[1]"), [1, -1, 1, 0, 1, 0b10]);
         assert_eq!(back.added.len(), 1);
@@ -2144,7 +2144,7 @@ mod tests {
         assert_eq!(bsps_of(&resource, "scenerys[0]"), (1, 0b10));
         // A list without the BSP gets it.
         let mut resource = empty(game, SCENERY_RESOURCE);
-        add_with(&mut resource, "structure references", "structure bsp", names(b"sbsp", "b0"));
+        add_with(&mut resource, "structure references", "structure bsp", names(*b"sbsp", "b0"));
         let joined = join_rows(&scenario, &resource, game, Category::Scenery, &[0]).expect("joined");
         write_joined(&mut resource, &joined);
         assert_eq!(bsps_of(&resource, "scenerys[0]"), (1, 0b10));
@@ -2152,7 +2152,7 @@ mod tests {
         assert_eq!(listed.path, "b1");
         // A level that does not have the BSP cannot get it.
         let mut other = empty(game, "scenario");
-        add_with(&mut other, "structure bsps", "structure bsp", names(b"sbsp", "c0"));
+        add_with(&mut other, "structure bsps", "structure bsp", names(*b"sbsp", "c0"));
         let joined = join_rows(&scenario, &other, game, Category::Scenery, &[0]).expect("joined");
         write_joined(&mut other, &joined);
         assert_eq!(bsps_of(&other, "scenery[0]"), (-1, 0));

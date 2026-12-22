@@ -40,35 +40,6 @@ pub fn h2_controllers(movement: TagStruct<'_>) -> Vec<ParticleController> {
     .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use blam_tags::game::GameId;
-    use crate::effects::particles::ParticleState;
-    use crate::tag_files::test_kits::kit;
-
-    #[test]
-    fn sprite_postprocess_keeps_flash_point_visible() {
-        let Some(kit) = kit(GameId::Halo2) else { return };
-        let tags = kit.tags();
-        let look = tags.runtime::<ParticleLook>((b"prt3", r"effects\generic\sparks\flash_point"), &())
-            .expect("the flash point particle reads");
-        assert_eq!(look.alpha.scalar(&ParticleState::default()), 1.0);
-    }
-
-    #[test]
-    fn alder_leaves_are_a_cached_model_look() {
-        let Some(kit) = kit(GameId::Halo2) else { return };
-        let tags = kit.tags();
-        let address = (b"PRTM", r"effects\particle_models\leaves\alder_leaves");
-        let look = tags.runtime::<ParticleLook>(address, &()).expect("the alder leaf model reads");
-        assert!(look.model.as_deref().is_some_and(|meshes| meshes.iter().any(|mesh| mesh.len() >= 3)));
-        assert!(matches!(look.material(), SurfaceShader::Halo2(_)));
-        let again = tags.runtime::<ParticleLook>(address, &()).expect("the cached model reads");
-        assert!(Arc::ptr_eq(&look, &again));
-    }
-}
-
 /// Halo 2's `sequences`: the sprites of `first`, on a plate of its own shape.
 pub fn read_h2_frames(
     plate: &BitmapHeader,
@@ -443,5 +414,34 @@ fn read_h2_emitter(
         turbulence,
         global_force: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blam_tags::game::GameId;
+    use crate::effects::particles::ParticleState;
+    use crate::tag_files::test_kits::kit;
+
+    #[test]
+    fn sprite_postprocess_keeps_flash_point_visible() {
+        let Some(kit) = kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
+        let look = tags.runtime::<ParticleLook>((b"prt3", r"effects\generic\sparks\flash_point"), &())
+            .expect("the flash point particle reads");
+        assert_eq!(look.alpha.scalar(&ParticleState::default()), 1.0);
+    }
+
+    #[test]
+    fn alder_leaves_are_a_cached_model_look() {
+        let Some(kit) = kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
+        let address = (b"PRTM", r"effects\particle_models\leaves\alder_leaves");
+        let look = tags.runtime::<ParticleLook>(address, &()).expect("the alder leaf model reads");
+        assert!(look.model.as_deref().is_some_and(|meshes| meshes.iter().any(|mesh| mesh.len() >= 3)));
+        assert!(matches!(look.material(), SurfaceShader::Halo2(_)));
+        let again = tags.runtime::<ParticleLook>(address, &()).expect("the cached model reads");
+        assert!(Arc::ptr_eq(&look, &again));
+    }
 }
 
