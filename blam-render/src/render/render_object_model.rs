@@ -38,7 +38,7 @@ use blam_tags::math::real_math::{Aabb, basis_apply};
 use blam_tags::render_geometry::{
     GeometryMesh, GeometryMeshFlags, GeometryMeshes, GeometryParams, GeometryPiece, IndexFormat, LevelVertexLayout, MeshFault,
     MeshLighting, MeshPlan, MeshReader, MeshVertexType, MeshWriter, RenderGeometry, TexcoordRounding, Transfer, VertexIn,
-    VertexStream, build_render_geometry,
+    VertexRange, VertexStream, build_render_geometry,
 };
 use blam_tags::render_model::{GeometryPartType, MeshPartFlags, RenderMeshPart, RenderModel, RenderModelFlags};
 use blam_tags::{TagKey, TagLoadError, TagReferenceAt};
@@ -49,6 +49,7 @@ use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_mesh::{CePartLink, MeshDesc, MeshId, MeshPart, PartKind, SortPoint, StreamDesc};
+use crate::render::render_objects_halo2::SceneryBucket;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_surface_library::{SurfaceKey, SurfaceLibrary};
 use crate::render_methods::material_build::MaterialBuild;
@@ -365,6 +366,11 @@ pub trait ModelRules: Send + Sync + 'static {
     /// [`SurfaceKey::shader`] is `None`, the builder puts the shader's key in.
     fn requests(&self, part: &PartRequest<'_>) -> Vec<PartMaterial>;
 
+    /// Halo 2 scenery with a placed lightmap bucket.
+    fn scenery_lit_requests(&self, part: &PartRequest<'_>) -> Vec<PartMaterial> {
+        self.requests(part)
+    }
+
     /// Runs on a worker, in any order. A shader that cannot be made gives the
     /// game's own stand-in (`shaders\invalid`, the test grid), never silence.
     fn material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey) -> Option<MaterialEntry>;
@@ -441,8 +447,18 @@ pub struct OwnedModelChoice {
 pub struct ObjectModelBuilder<R: ModelRules> {
     pub rules: R,
     library: SurfaceLibrary<ModelSurfaceKey>,
-    models: HashMap<TagKey, BuiltModel>,
+    models: HashMap<ModelBuildKey, BuiltModel>,
 }
+
+/// A baked scenery copy shares its shader materials, but its vertices have an
+/// extra stream from a particular BSP and lightmap record.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ModelBuildKey {
+    tag: TagKey,
+    scenery: Option<(blam_sim::scenario::scenario_constants::BspIndex, u16)>,
+}
+
+pub(super) type PlacedModelRequest<'a> = (&'a Arc<ObjectModel>, &'a RegionOrder, WantedParts, Option<SceneryBucket<'a>>);
 
 impl<R: ModelRules> ObjectModelBuilder<R> {
     pub fn new(rules: R) -> Self {
@@ -466,6 +482,16 @@ impl<R: ModelRules> ObjectModelBuilder<R> {
         sink: &mut SceneSink,
         cx: &MaterialBuild<'_>,
         models: &[(&Arc<ObjectModel>, &RegionOrder, WantedParts)],
+    ) -> Result<Vec<Arc<ModelMeshes>>, TagLoadError> {
+        let requests: Vec<_> = models.iter().map(|(model, order, parts)| (*model, *order, parts.clone(), None)).collect();
+        self.placed_meshes(sink, cx, &requests)
+    }
+
+    pub(super) fn placed_meshes(
+        &mut self,
+        sink: &mut SceneSink,
+        cx: &MaterialBuild<'_>,
+        models: &[PlacedModelRequest<'_>],
     ) -> Result<Vec<Arc<ModelMeshes>>, TagLoadError> {
         let (jobs, asked) = Job::of_requests(cx.tags, models)?;
         let threads = worker_threads();
@@ -502,7 +528,7 @@ impl<R: ModelRules> ObjectModelBuilder<R> {
             let wanted = built.take(prepared);
             let orders = job.orders.iter().zip(&wanted);
             let of_job: Vec<Arc<ModelMeshes>> = orders
-                .map(|((order, _), wanted)| built.placed(&job.key, order, wanted, &self.library, sink, &|mesh| cx.sink.mesh(mesh)))
+                .map(|((order, _), wanted)| built.placed(&job.key.tag, order, wanted, &self.library, sink, &|mesh| cx.sink.mesh(mesh)))
                 .collect();
             answers.push(of_job);
         }
@@ -510,18 +536,20 @@ impl<R: ModelRules> ObjectModelBuilder<R> {
     }
 
     pub fn known(&self, model: &TagKey, order: &RegionOrder) -> Option<&Arc<ModelMeshes>> {
-        self.models.get(model)?.orders.iter().map(|built| &built.meshes).find(|meshes| meshes.order == *order)
+        let key = ModelBuildKey { tag: model.clone(), scenery: None };
+        self.models.get(&key)?.orders.iter().map(|built| &built.meshes).find(|meshes| meshes.order == *order)
     }
 
     /// A render model or a shader has changed: the next [`Self::meshes`] builds
     /// what was made of it again. True if anything was.
     pub fn forget(&mut self, tag: &TagKey) -> bool {
         let local_to = |key: &ModelSurfaceKey| key.scope.as_ref().is_some_and(|scope| &scope.model == tag || &scope.lightmap == tag);
-        let mut had = self.models.remove(tag).is_some();
-        self.models.retain(|_, model| {
+        let mut had = false;
+        self.models.retain(|key, model| {
             let uses_lightmap = model.list.source.lightmap.as_ref().is_some_and(|source| &source.key == tag);
-            had |= uses_lightmap;
-            !uses_lightmap
+            let forget = &key.tag == tag || uses_lightmap;
+            had |= forget;
+            !forget
         });
         had |= self.library.forget_where(|key| local_to(key) || key.surface.shader.as_ref() == Some(tag));
         for built in self.models.values_mut() {
@@ -531,11 +559,15 @@ impl<R: ModelRules> ObjectModelBuilder<R> {
     }
 
     /// After the driver has merged the layers.
-    pub fn rebase(&mut self, at: SceneBase) {
+    pub(super) fn rebase(&mut self, at: SceneBase) -> HashMap<*const ModelMeshes, Arc<ModelMeshes>> {
         self.library.rebase(at);
+        let mut moved = HashMap::new();
         for order in self.models.values_mut().flat_map(|built| &mut built.orders) {
+            let before = Arc::as_ptr(&order.meshes);
             Arc::make_mut(&mut order.meshes).rebase(at);
+            moved.insert(before, Arc::clone(&order.meshes));
         }
+        moved
     }
 }
 
@@ -567,8 +599,9 @@ fn usable<T>(tags: &Tags, answer: Result<T, TagLoadError>) -> Result<Option<T>, 
 
 /// Everything one call wants of one model: what one worker does.
 struct Job<'a> {
-    key: TagKey,
+    key: ModelBuildKey,
     model: &'a ObjectModel,
+    scenery: Option<SceneryBucket<'a>>,
     /// Each order of regions once, in the order they were asked for.
     orders: Vec<(&'a RegionOrder, Vec<&'a WantedParts>)>,
 }
@@ -581,15 +614,15 @@ impl<'a> Job<'a> {
     /// its order in there.
     fn of_requests(
         tags: &Tags,
-        models: &'a [(&'a Arc<ObjectModel>, &'a RegionOrder, WantedParts)],
+        models: &'a [PlacedModelRequest<'a>],
     ) -> Result<(Vec<Self>, Vec<RequestOrder>), TagLoadError> {
         let mut jobs: Vec<Self> = Vec::new();
         let mut places = HashMap::new();
         let mut asked = Vec::with_capacity(models.len());
-        for (model, order, wanted) in models {
-            let key = tags.key(&model.render_model)?;
+        for (model, order, wanted, scenery) in models {
+            let key = ModelBuildKey { tag: tags.key(&model.render_model)?, scenery: scenery.map(|bucket| (bucket.bsp, bucket.entry)) };
             let place = *places.entry(key.clone()).or_insert_with(|| {
-                jobs.push(Self { key, model, orders: Vec::new() });
+                jobs.push(Self { key, model, scenery: *scenery, orders: Vec::new() });
                 jobs.len() - 1
             });
             let orders = &mut jobs[place].orders;
@@ -745,6 +778,7 @@ struct PlannedMesh {
     piece: u16,
     parts: Vec<PlannedPart>,
     ao: Option<ModelAoPiece>,
+    scenery_light: Option<VertexRange>,
     bounds: Aabb,
     bytes: u64,
 }
@@ -804,12 +838,19 @@ impl PlannedMesh {
             return None;
         }
         let mut mesh = MeshDesc::of_piece(piece, self.bounds, drawn);
-        mesh.facial = piece.source_vertices.as_ref().map(|source| super::render_mesh::FacialGeometry {
-            mesh_index: self.mesh,
-            source: source.clone(),
-        });
+        if piece.layout == LevelVertexLayout::Halo4Skinned {
+            mesh.facial = piece.source_vertices.as_ref().map(|source| super::render_mesh::FacialGeometry {
+                mesh_index: self.mesh,
+                source: source.clone(),
+            });
+        }
         if let Some(uv) = self.ao.as_ref().and_then(|ao| ao.uv.clone()) {
             mesh.streams.push(StreamDesc::of(VertexStream::LightmapUv, Some(uv)));
+        }
+        if let Some(light) = &self.scenery_light {
+            // PRT and baked vertex lighting name the same vertex inputs.
+            mesh.streams.retain(|stream| !matches!(stream.kind, Some(VertexStream::Halo2Light | VertexStream::Halo2Prt)));
+            mesh.streams.insert(0, StreamDesc::of(VertexStream::Halo2Light, Some(light.clone())));
         }
         Some((mesh, parts))
     }
@@ -848,16 +889,16 @@ impl Prepared {
         let unread: BTreeSet<u32> = missing.iter().copied().filter(|number| held_geometry(number).is_none()).collect();
         let mut asked = job.orders.iter().flat_map(|(_, parts)| parts);
         let everything = held.is_none() && asked.any(|parts| matches!(parts, WantedParts::All));
-        let geometry = read_geometry(rules.spec(), cx, &job.key, &list, &unread, everything)?;
+        let geometry = read_geometry(rules.spec(), cx, &job.key.tag, &list, &unread, everything)?;
 
         let lightmap = if missing.is_empty() { None } else { list.source.lightmap(cx.tags)? };
-        let mut planner = Planner { rules, cx, model: job.model, list: &list, shaders: BTreeMap::new() };
+        let mut planner = Planner { rules, cx, model: job.model, list: &list, scenery: job.scenery, shaders: BTreeMap::new() };
         let planned: BTreeMap<u32, Vec<PlannedMesh>> = missing
             .into_iter()
             .map(|number| {
                 let of_mesh = geometry.get(&number).or_else(|| held_geometry(&number));
                 let Some(of_mesh) = of_mesh else { return Ok((number, Vec::new())) };
-                Ok((number, planner.mesh(number, of_mesh, &job.key, lightmap.as_ref())?))
+                Ok((number, planner.mesh(number, of_mesh, &job.key.tag, lightmap.as_ref())?))
             })
             .collect::<Result<_, TagLoadError>>()?;
         // A rule set may name a shader of its own beside the part's.
@@ -894,7 +935,7 @@ struct MeshUse {
 impl MeshList {
     /// A model whose tag cannot be read is noted and has no meshes.
     fn read(tags: &Tags, job: &Job<'_>) -> Result<Self, TagLoadError> {
-        let source = usable(tags, tags.runtime::<ModelSource>(&job.key, &()))?;
+        let source = usable(tags, tags.runtime::<ModelSource>(&job.key.tag, &()))?;
         Ok(source.map_or_else(Self::default, |source| Self::new(&job.model.regions, source)))
     }
 
@@ -1318,6 +1359,7 @@ struct Planner<'a, 'c, R> {
     cx: &'a MaterialBuild<'c>,
     model: &'a ObjectModel,
     list: &'a MeshList,
+    scenery: Option<SceneryBucket<'a>>,
     /// By material index.
     shaders: BTreeMap<u16, PartShader>,
 }
@@ -1358,6 +1400,7 @@ impl<R: ModelRules> Planner<'_, '_, R> {
         let mut planned = Vec::with_capacity(mesh.pieces.len());
         for (at, piece) in (0..=u16::MAX).zip(&mesh.pieces) {
             let ao = ao.get(usize::from(at)).and_then(Option::as_ref);
+            let scenery_light = self.scenery.and_then(|scenery| scenery.stream(number, piece));
             let scope = lightmap.filter(|_| ao.is_some()).map(|(key, _)| ModelSurfaceScope {
                 model: model.clone(), lightmap: key.clone(), mesh: number, piece: at,
             });
@@ -1365,7 +1408,7 @@ impl<R: ModelRules> Planner<'_, '_, R> {
             // Every permutation that draws the piece asks for the same.
             let materials: Vec<Vec<PartMaterial>> = piece.parts.iter().zip(&piece.part_numbers).map(|(part, orig)| {
                 let excluded = excluded.and_then(|flags| flags.get(usize::from(*orig))).copied().unwrap_or(true);
-                self.part(mesh, part, ao, excluded)
+                self.part(mesh, part, ao, excluded, scenery_light.is_some())
             }).collect();
             let mut parts = Vec::new();
             for place in &places {
@@ -1399,7 +1442,9 @@ impl<R: ModelRules> Planner<'_, '_, R> {
                     parts,
                     ao: ao.cloned(),
                     bounds: piece_bounds(mesh, piece),
-                    bytes: piece_bytes(piece) + ao.and_then(|ao| ao.uv.as_ref()).map_or(0, |uv| u64::from(uv.len)),
+                    bytes: piece_bytes(piece) + ao.and_then(|ao| ao.uv.as_ref()).map_or(0, |uv| u64::from(uv.len))
+                        + scenery_light.as_ref().map_or(0, |light| u64::from(light.len)),
+                    scenery_light,
                 });
             }
         }
@@ -1425,7 +1470,7 @@ impl<R: ModelRules> Planner<'_, '_, R> {
     }
 
     /// What the rules want for a part.
-    fn part(&mut self, mesh: &GeometryMesh, part: &RenderMeshPart, ao: Option<&ModelAoPiece>, excluded: bool) -> Vec<PartMaterial> {
+    fn part(&mut self, mesh: &GeometryMesh, part: &RenderMeshPart, ao: Option<&ModelAoPiece>, excluded: bool, scenery_lit: bool) -> Vec<PartMaterial> {
         let game = self.cx.game;
         let list = self.list;
         let listed = list.source.materials.get(usize::from(part.material_index));
@@ -1445,6 +1490,7 @@ impl<R: ModelRules> Planner<'_, '_, R> {
         };
         let mut materials = match ao {
             Some(ao) => self.rules.lightmapped_requests(&request, ao, excluded),
+            None if scenery_lit => self.rules.scenery_lit_requests(&request),
             None => self.rules.requests(&request),
         };
         for material in &mut materials {
@@ -1963,6 +2009,7 @@ mod tests {
                 piece: 0,
                 parts: vec![glass],
                 ao: None,
+                scenery_light: None,
                 bounds: Aabb { min: [0.0; 3], max: [f32::from(mesh) + 1.0; 3] },
                 bytes: 10,
             };

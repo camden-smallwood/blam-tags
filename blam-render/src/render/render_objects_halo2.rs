@@ -3,10 +3,16 @@
 use blam_sim::render::render_globals_dx9::{
     DEFAULT_AMBIENT, DEFAULT_DIRECT_COLOR, DEFAULT_DIRECT_VECTOR, DEFAULT_INDIRECT_COLOR, DEFAULT_INDIRECT_VECTOR,
 };
+use blam_sim::objects::object_lighting_flags::ObjectLightmapMode;
+use blam_sim::objects::object_placement::{ObjectIndex, ObjectOrigin};
+use blam_sim::objects::object_states::{ObjectLight, ObjectStates};
 use blam_sim::render::render_objects_static_lighting_halo2::Halo2RenderLighting;
 use blam_sim::render_methods::render_method_forms::MethodPlace;
 use blam_sim::render_methods::surface_shader::{SurfaceShader, surface_shader};
-use blam_tags::render_geometry::{GeometryMesh, VertexStream};
+use blam_sim::scenario::scenario_constants::BspIndex;
+use blam_sim::scenario::scenario_lightmap::PerVertexBlock;
+use blam_sim::scenario::scenario_zone_state::LoadedLevel;
+use blam_tags::render_geometry::{GeometryMesh, GeometryPiece, VertexRange, VertexStream};
 use blam_tags::TagReferenceAt;
 
 use crate::rasterizer::VertexLayoutId;
@@ -48,18 +54,15 @@ impl H2ModelRules {
     pub fn new(sky: bool) -> Self {
         Self { place: if sky { Dx9Place::Sky } else { Dx9Place::Object } }
     }
-}
 
-impl ModelRules for H2ModelRules {
-    fn spec(&self) -> &ModelSpec {
-        &SPEC
-    }
-
-    fn requests(&self, part: &PartRequest<'_>) -> Vec<PartMaterial> {
+    fn requests_with_lighting(&self, part: &PartRequest<'_>, vertex_lit: bool) -> Vec<PartMaterial> {
         let Some(reference) = part.shader else { return Vec::new() };
         let slot = reference.group.map(|group| TagReferenceAt { group, name: reference.path.as_str() });
         let shader = surface_shader(part.tags, slot);
-        let piece = ObjectMaterial::of(part.mesh);
+        let mut piece = ObjectMaterial::of(part.mesh);
+        if vertex_lit {
+            piece.layout = ObjectMaterial::VERTEX_LIGHT;
+        }
         let SurfaceShader::Halo2(h2) = &shader else { return Vec::new() };
         let request = |turn, transparent| PartMaterial {
             key: SurfaceKey { shader: None, at: MethodPlace::Tag, place: ObjectMaterial { turn, transparent, ..piece }.key() },
@@ -79,6 +82,20 @@ impl ModelRules for H2ModelRules {
         turns.dedup();
         turns.into_iter().map(|(transparent, turn)| request(turn, transparent)).collect()
     }
+}
+
+impl ModelRules for H2ModelRules {
+    fn spec(&self) -> &ModelSpec {
+        &SPEC
+    }
+
+    fn requests(&self, part: &PartRequest<'_>) -> Vec<PartMaterial> {
+        self.requests_with_lighting(part, false)
+    }
+
+    fn scenery_lit_requests(&self, part: &PartRequest<'_>) -> Vec<PartMaterial> {
+        self.requests_with_lighting(part, true)
+    }
 
     fn material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey) -> Option<MaterialEntry> {
         let slot = key.shader.as_ref().map(|shader| TagReferenceAt { group: shader.group, name: shader.name.as_str() });
@@ -89,6 +106,59 @@ impl ModelRules for H2ModelRules {
             return Some(material);
         }
         queue_material(material, piece.transparent)
+    }
+}
+
+/// An authored scenery lightmap is specific to a placed object. The bucket
+/// holds several objects and sections, each at its own vertex offset.
+#[derive(Clone, Copy)]
+pub(super) struct SceneryBucket<'a> {
+    pub bsp: BspIndex,
+    pub entry: u16,
+    block: &'a PerVertexBlock,
+    offsets: &'a [u16],
+}
+
+impl<'a> SceneryBucket<'a> {
+    pub(super) fn of(level: &'a LoadedLevel, states: &ObjectStates, object: ObjectIndex) -> Option<Self> {
+        let ObjectLight::Halo2(light) = &states.row(object).light else { return None };
+        let ObjectLightmapMode::PerVertex(entry) = light.mode else { return None };
+        let object = states.objects().get(object)?;
+        let ObjectOrigin::Placed { placement, .. } = object.origin else { return None };
+        let placement = level.scenario.placements.get(placement as usize)?;
+        level.bsps.iter().filter(|bsp| object.bsps.contains(bsp.index)).find_map(|bsp| {
+            let lightmap = bsp.lightmap.as_deref()?;
+            let record = lightmap.scenery_probes.get(usize::from(entry))?;
+            if record.unique_id as u32 != placement.unique_id || record.origin_bsp != placement.origin_bsp.map(u16::from) {
+                return None;
+            }
+            let (bucket, offsets) = record.bucket.as_ref()?;
+            let block = lightmap.per_vertex.get(usize::from(*bucket))?;
+            block.has_color.then_some(Self { bsp: bsp.index, entry, block, offsets })
+        })
+    }
+
+    pub(super) fn stream(self, section: u32, piece: &GeometryPiece) -> Option<VertexRange> {
+        let first = usize::from(*self.offsets.get(section as usize)?);
+        let stride = VertexStream::Halo2Light.table().stride as usize;
+        let mut bytes = Vec::with_capacity(piece.vertex_count as usize * stride);
+        for vertex in 0..piece.vertex_count as usize {
+            let original = match &piece.source_vertices {
+                Some(source) => source.original(vertex)?,
+                None => vertex,
+            };
+            let words = self.block.words::<12>(first + original)?;
+            let float = |at: usize| f32::from_bits(u32::from(words[at]) | (u32::from(words[at + 1]) << 16));
+            let mut incident = if self.block.has_incident_direction { [float(6), float(8), float(10)] } else { [0.0; 3] };
+            if incident == [0.0; 3] {
+                incident = [1e-5; 3];
+            }
+            let color = [float(0), float(2), float(4)].map(|color| (color * 255.0).floor().clamp(0.0, 255.0) / 255.0);
+            for component in [0.0, 0.0].into_iter().chain(incident).chain(color) {
+                bytes.extend_from_slice(&component.to_le_bytes());
+            }
+        }
+        Some(bytes.into())
     }
 }
 

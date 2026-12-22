@@ -2003,6 +2003,9 @@ impl MeshReader for Halo2Reader<'_> {
         if !block.is_read() {
             return Err(MeshFault::Broken("its vertices were passed over".to_owned()));
         }
+        // Baked scenery buckets address the render model's original section
+        // vertices, including when bone palette splitting duplicates them.
+        out.keep_source = section.skin.is_some() && self.layout.is_skinned();
         let rows = Rows::of(block);
         let vertices = halo2_vertex_rows(&rows);
         let skin = section.skin.as_ref().filter(|skin| self.layout.is_skinned() && skin.whole_node().is_none());

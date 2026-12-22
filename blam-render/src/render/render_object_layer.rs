@@ -41,6 +41,7 @@ use crate::render::render_object_imposters::EditedImposter;
 use crate::render::render_object_model::{
     ModelChoice, ModelMeshes, ModelPart, ModelRules, ObjectModelBuilder, OwnedModelChoice, PartRole, RegionOrder, WantedParts,
 };
+use crate::render::render_objects_halo2::SceneryBucket;
 use crate::render::render_scene_patch::EditReport;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_shields::ShieldDraw;
@@ -509,8 +510,12 @@ impl<R: ModelRules> ObjectLayer<R> {
         let mut sink = SceneSink::default();
         let mut models = ObjectModelBuilder::new(rules);
         let placings: Vec<Placing<'_>> = members.iter().map(|&object| Placing::of(game, objects, cx.states, object, layer)).collect();
-        let requests: Vec<_> = placings.iter().flat_map(Placing::requests).collect();
-        let built = models.meshes(&mut sink, materials, &requests)?;
+        let halo2 = cx.level.filter(|_| game == GameId::Halo2 && !sky);
+        let requests: Vec<_> = placings.iter().flat_map(|placing| {
+            let scenery = halo2.and_then(|level| SceneryBucket::of(level, cx.states, placing.object));
+            placing.requests().map(move |(model, order, parts)| (model, order, parts, scenery))
+        }).collect();
+        let built = models.placed_meshes(&mut sink, materials, &requests)?;
         let mut rows = vec![ObjectRow::default(); objects.objects.len()];
         let mut placer = Placer::new(game, objects, cx.states, layer);
         let mut next = built.iter().cloned();
@@ -601,20 +606,18 @@ impl<R: ModelRules> ObjectLayer<R> {
 
 impl<R: ModelRules> LayerOutput for ObjectLayer<R> {
     fn rebase(&mut self, at: SceneBase) {
-        let mut models = lock(&self.models);
-        models.rebase(at);
+        let moved = lock(&self.models).rebase(at);
         for row in &mut self.rows {
             let slots = &mut row.slots;
             for (slot, _) in slots.near.iter_mut().chain(&mut slots.far) {
                 *slot += at.instance;
             }
             for model in [&mut slots.model, &mut slots.far_model].into_iter().flatten() {
-                if let Some(moved) = models.known(&model.model, &model.order) {
-                    *model = Arc::clone(moved);
+                if let Some(rebased) = moved.get(&Arc::as_ptr(model)) {
+                    *model = Arc::clone(rebased);
                 }
             }
         }
-        drop(models);
         if let Some(cloth) = &mut self.cloth {
             cloth.rebase(at);
         }

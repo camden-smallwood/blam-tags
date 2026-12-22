@@ -621,15 +621,6 @@ pub(crate) fn descriptions(shader: &SurfaceShader, place: Dx9Place, part: &Dx9Pa
                 passes.retain(|draw| draw.template.as_ref().is_some_and(|pass| pass.place == 0 && pass.implementation == 0));
                 passes.truncate(1);
             } else {
-                if place == Dx9Place::Object && part.light == LightKind::PerVertex {
-                    for pass in &mut passes {
-                        if pass.layer == Dx9Layer::LightmapPerVertex {
-                            // Baked scenery draws lightmap implementation 1
-                            // in the object stage, using its bucket stream.
-                            pass.entry = crate::render::views::render_player_view_halo2::entries::OBJECT_LIGHTMAP;
-                        }
-                    }
-                }
                 add_h2_entry_variants(&mut passes, shader.flags, place);
             }
             (below..level.max_pixels, passes)
@@ -669,10 +660,13 @@ fn add_h2_entry_variants(passes: &mut Vec<Dx9DrawPass>, flags: u16, place: Dx9Pl
             pass.entry = entries::WATER;
         }
         if place == Dx9Place::Object {
+            if pass.layer == Dx9Layer::LightmapPerVertex {
+                // Baked scenery uses implementation 1 of the lightmap pass,
+                // submitted in the same stage as other objects.
+                pass.entry = entries::OBJECT_LIGHTMAP;
+            }
             let entry = match pass.layer {
-                Dx9Layer::ObjectLightmap | Dx9Layer::LightmapPerVertex if pass.entry == entries::OBJECT_LIGHTMAP => {
-                    Some(entries::LIGHTMAP_SHADOWED)
-                }
+                Dx9Layer::ObjectLightmap => Some(entries::LIGHTMAP_SHADOWED),
                 Dx9Layer::Prt => Some(entries::PRT_SHADOWED),
                 _ => None,
             };
