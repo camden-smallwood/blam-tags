@@ -219,4 +219,3 @@ pub enum FlareOwner {
     /// by an effect part of an object: one slot of its flights.
     Projectile { object: u32, part: u32, slot: u32 },
 }
-

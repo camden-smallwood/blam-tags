@@ -557,4 +557,3 @@ pub fn sprite_corners(
         [place[0], place[1], place[2], u, v]
     })
 }
-

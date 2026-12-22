@@ -573,4 +573,3 @@ mod tests {
         assert!(cloth_tick(10, 4, 4, Some(8)));
     }
 }
-

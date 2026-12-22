@@ -594,4 +594,3 @@ mod tests {
         assert!(draw(&[shelter]).is_empty());
     }
 }
-

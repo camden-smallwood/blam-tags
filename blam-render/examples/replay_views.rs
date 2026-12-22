@@ -163,8 +163,13 @@ fn main() -> Result<()> {
     fs::create_dir(out)?;
     let mut report = fs::File::create_new(out.join("results.jsonl"))?;
     let mut failed = 0;
+    let reference = input.parent().context("missing input directory")?;
     for row in rows {
-        let result = replay(&row, input.parent().context("missing input directory")?, out, defaults)
+        // The test harness panics on failed loads and readbacks. Keep the
+        // failure against its camera and try the remaining independent worlds.
+        let result = std::panic::catch_unwind(|| replay(&row, reference, out, defaults))
+            .map_err(|panic| anyhow::anyhow!("camera panic: {}", blam_render::main::load_pool::panic_detail(panic.as_ref())))
+            .and_then(std::convert::identity)
             .unwrap_or_else(|why| {
                 failed += 1;
                 serde_json::json!({"name":row.name,"error":format!("{why:#}")})

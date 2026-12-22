@@ -177,4 +177,3 @@ pub(super) fn scaled_sphere(
     let scale = [0, 4, 8].map(|axis| scaled_node[axis].powi(2)).into_iter().sum::<f32>().sqrt();
     BoundingSphere { center, radius: radius * scale }
 }
-

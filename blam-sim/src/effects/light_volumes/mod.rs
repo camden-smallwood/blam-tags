@@ -377,4 +377,3 @@ impl Gen3VolumeDefinition {
         }
     }
 }
-

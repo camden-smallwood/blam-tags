@@ -291,4 +291,3 @@ pub fn generate_state() -> PassState {
         ..PassState::default()
     }
 }
-

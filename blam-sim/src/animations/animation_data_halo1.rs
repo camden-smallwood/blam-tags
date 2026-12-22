@@ -73,4 +73,3 @@ pub(super) fn idle_beneath(chain: &AnimationGraphChain, name: &str) -> Option<Cl
     let idle = format!("{} {} idle", words.next()?, words.next()?);
     chain.find(&idle).or_else(|| chain.find(&format!("{idle}%0")))
 }
-

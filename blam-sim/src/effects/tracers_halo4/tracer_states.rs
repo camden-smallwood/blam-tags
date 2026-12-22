@@ -135,4 +135,3 @@ pub fn profile_count(length: f32, density: f32) -> usize {
         (wanted.max(2.0) as usize).min(MOST_PROFILES)
     }
 }
-

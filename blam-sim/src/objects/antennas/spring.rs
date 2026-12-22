@@ -83,4 +83,3 @@ mod tests {
         assert_eq!(jumps.place, [2.0, 0.0, 0.4]);
     }
 }
-

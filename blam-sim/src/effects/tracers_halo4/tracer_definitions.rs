@@ -284,4 +284,3 @@ impl TracerLod {
         self.start_value + t * (self.end_value - self.start_value)
     }
 }
-

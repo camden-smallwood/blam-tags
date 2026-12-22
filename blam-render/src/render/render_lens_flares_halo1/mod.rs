@@ -139,4 +139,3 @@ fn white(scale: f32) -> FlareInput {
 pub(crate) fn patches(definition: &LensFlareDefinition, input: &FlareInput, view: &View) -> [Option<FlarePatch>; 2] {
     flare_patches(definition, input, view).map(|patch| patch.map(|patch| patch.on_whole_pixels(view.size)))
 }
-

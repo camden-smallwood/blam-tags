@@ -1427,4 +1427,3 @@ mod tests {
         assert!((motion.stretch_dt - 0.1).abs() < 1.0e-6);
     }
 }
-

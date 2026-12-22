@@ -475,4 +475,3 @@ mod tests {
         assert_eq!(map.forward, [1.0, 0.0, 0.0]);
     }
 }
-

@@ -127,4 +127,3 @@ pub struct ObjectStateEdit {
     /// New placement data from the worker; resets the rest pose and functions.
     pub object: Option<Box<LevelObject>>,
 }
-
