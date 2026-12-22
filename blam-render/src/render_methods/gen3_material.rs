@@ -1008,6 +1008,7 @@ impl Builder<'_> {
         let screen_map = parameter.is_some_and(|parameter| self.extern_mode(&parameter.name) == Some(RenderMethodBitmapExternMode::Screen));
         let sampler = own_sampler.filter(|_| screen_map).or_else(|| role_sampler(role)).or(own_sampler).unwrap_or(SamplerState::wrap());
         let black = || TextureTable::constant(kind, [0, 0, 0, 255], sampler);
+        let null = || TextureTable::constant(kind, [0; 4], sampler);
         let (picture, view) = match role {
             ExternTexture::Normalization => return Slot::own(TextureTable::normalization(sampler), true),
             ExternTexture::Default(picture) => return Slot::own(self.default_picture(picture, kind, sampler), false),
@@ -1019,19 +1020,21 @@ impl Builder<'_> {
             ExternTexture::Depth | ExternTexture::FogTable => {
                 (self.empty_picture(kind, sampler), !state.depth_write && self.is_blended(spec))
             }
+            ExternTexture::LightmapDirection | ExternTexture::LightmapIntensity | ExternTexture::LightmapAnalytic
+                if matches!(self.surface, Surface::Material(_)) => (null(), false),
             ExternTexture::LightmapDirection
             | ExternTexture::LightmapIntensity
             | ExternTexture::LightmapDominant
             | ExternTexture::LightmapAnalytic
-            | ExternTexture::LightmapBump
-            | ExternTexture::LightmapRefinement
+            | ExternTexture::LightmapBump => (black(), false),
+            // Missing micro data must have zero alpha: vmf.fxh:711–775
+            // enables refinement only where the micro overlay's alpha is positive.
+            ExternTexture::LightmapRefinement
             | ExternTexture::LightmapOverlayMicro
             | ExternTexture::LightmapOverlayMacro
             | ExternTexture::VertexLight
-            | ExternTexture::VertexOcclusion => (black(), false),
-            ExternTexture::SharpenFalloff => {
-                (sharpen_falloff(self.cx).unwrap_or_else(black), false)
-            }
+            | ExternTexture::VertexOcclusion => (null(), false),
+            ExternTexture::SharpenFalloff => (sharpen_falloff(self.cx).unwrap_or_else(null), false),
             ExternTexture::DynamicCube0 | ExternTexture::DynamicCube1 => {
                 let empty = self.materials.empty.of(kind, self.cx.tags);
                 let cube = self.cx.textures.get(self.cx.tags, &empty, 0, kind, sampler);
@@ -1506,7 +1509,7 @@ fn owner_of<'a>(draw: &'a DrawContext<'a>, interpolators: FunctionsAt<'a>) -> An
     let instance = draw.world.instance(draw.instance);
     let sky = instance.tags.intersects(DrawableTags::SKY);
     if let Some(object) = instance.object.filter(|object| !sky && object.at() < draw.world.objects.len()) {
-        return AnimationOwner::Object { functions: draw.world.objects.functions(object), number: object.at() as f32 };
+        return AnimationOwner::Object { functions: draw.world.objects.functions(object), number: object.at() as f32, interpolators };
     }
     let part = index(draw.part as usize);
     let owner = match instance.cluster {

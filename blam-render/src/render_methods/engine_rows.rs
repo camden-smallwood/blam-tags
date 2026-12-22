@@ -246,7 +246,8 @@ pub fn write_view_row(family: ConstantFamily, variant: ViewVariant, view: &View,
 /// mesh with one node gets one matrix.
 ///
 /// It is a row for each view because the simple lights, the exposure in the
-/// light rows and the light that follows the camera are the view's.
+/// light rows and the light that follows the camera are the view's. Set
+/// `reach_inline` for Reach's blended surface entry.
 pub fn write_object_row(
     family: ConstantFamily,
     rows: ObjectRows,
@@ -254,6 +255,7 @@ pub fn write_object_row(
     nodes: &[u16],
     world: WorldRef<'_>,
     frame: &ViewFrame,
+    reach_inline: bool,
     out: &mut [u8],
 ) {
     let plan = &plan_of(family).object;
@@ -262,7 +264,7 @@ pub fn write_object_row(
         return;
     }
     let thing = Thing::at(slot, world);
-    let values = object_values(family, &thing, frame);
+    let values = object_values(family, &thing, frame, reach_inline);
     plan.write(&Sources { view: &ViewValues::NOTHING, object: &values, tree_timer: tree_timer(family, frame.time) }, out);
 
     let transform = thing.transform(frame);
@@ -277,7 +279,7 @@ pub fn write_object_row(
 /// row, its object's revision, its simple lights, the exposure where the
 /// family's light rows hold it, the studio's light, and the clock only for what
 /// moves with it.
-pub fn object_row_stamp(family: ConstantFamily, slot: u32, world: WorldRef<'_>, frame: &ViewFrame) -> u64 {
+pub fn object_row_stamp(family: ConstantFamily, slot: u32, world: WorldRef<'_>, frame: &ViewFrame, reach_inline: bool) -> u64 {
     let plan = plan_of(family);
     let mut stamp = Stamp(0);
     if plan.object.constants.is_empty() {
@@ -303,11 +305,11 @@ pub fn object_row_stamp(family: ConstantFamily, slot: u32, world: WorldRef<'_>, 
     match &frame.game {
         GameView::Halo1(_) | GameView::Halo2(_) => {}
         GameView::Halo3(view) => {
-            stamp.lights(simple_lights(slot, &view.lights.inline, &view.lights.simple));
+            stamp.lights(simple_lights(slot, Some(&view.lights.inline), &view.lights.simple));
             halo3_stamp(&mut stamp, &thing, frame, view);
         }
         GameView::Reach(view) => {
-            stamp.lights(simple_lights(slot, &view.lights.inline, &view.lights.simple));
+            stamp.lights(simple_lights(slot, reach_inline.then_some(&*view.lights.inline), &view.lights.simple));
             reach_stamp(&mut stamp, &thing, frame, view);
         }
         GameView::Halo4(_) => {
@@ -919,11 +921,11 @@ enum LitBy {
     Place,
 }
 
-fn object_values(family: ConstantFamily, thing: &Thing<'_>, frame: &ViewFrame) -> ObjectValues {
+fn object_values(family: ConstantFamily, thing: &Thing<'_>, frame: &ViewFrame, reach_inline: bool) -> ObjectValues {
     match family {
         ConstantFamily::Plain | ConstantFamily::Dx9 => ObjectValues::NOTHING,
         ConstantFamily::Halo3 => frame.game.halo3().map_or(ObjectValues::NOTHING, |view| halo3_object(thing, frame, view)),
-        ConstantFamily::Reach => frame.game.reach().map_or(ObjectValues::NOTHING, |view| reach_object(thing, frame, view)),
+        ConstantFamily::Reach => frame.game.reach().map_or(ObjectValues::NOTHING, |view| reach_object(thing, frame, view, reach_inline)),
         ConstantFamily::Halo4 => halo4_object(thing, frame),
     }
 }
@@ -934,14 +936,14 @@ fn byte(value: f32) -> f32 {
 }
 
 /// The lights an instance takes inline: its own, else the view's.
-fn simple_lights<'a>(slot: u32, inline: &'a InlineLights, of_the_view: &'a SimpleLightRows) -> &'a [[f32; 4]] {
-    let own = || {
+fn simple_lights<'a>(slot: u32, inline: Option<&'a InlineLights>, of_the_view: &'a SimpleLightRows) -> &'a [[f32; 4]] {
+    let own = inline.and_then(|inline| {
         let at = inline.by_slot.binary_search_by_key(&slot, |(known, _, _)| *known).ok()?;
         let (_, first, count) = *inline.by_slot.get(at)?;
         let first = first as usize;
         inline.rows.get(first..first + usize::from(count).min(SIMPLE_LIGHT_SLOTS))
-    };
-    match own() {
+    });
+    match own {
         Some(rows) => rows.as_flattened(),
         None => &of_the_view.rows[..(of_the_view.count as usize).min(SIMPLE_LIGHT_SLOTS) * 5],
     }
@@ -974,7 +976,7 @@ fn camouflage(thing: &Thing<'_>, none: [f32; 4]) -> [f32; 4] {
 
 fn halo3_object(thing: &Thing<'_>, frame: &ViewFrame, view: &Halo3View) -> ObjectValues {
     let light = halo3_light(thing, frame, view);
-    let (light_count, lights) = light_rows(simple_lights(thing.slot, &view.lights.inline, &view.lights.simple));
+    let (light_count, lights) = light_rows(simple_lights(thing.slot, Some(&view.lights.inline), &view.lights.simple));
     let sphere = thing.object.map_or(ObjectValues::NOTHING.sphere, |object| {
         let ([x, y, z], radius) = (object.sphere.center, object.sphere.radius);
         [x, y, z, radius]
@@ -1098,13 +1100,13 @@ impl ReachLit {
     }
 }
 
-fn reach_object(thing: &Thing<'_>, frame: &ViewFrame, view: &ReachView) -> ObjectValues {
+fn reach_object(thing: &Thing<'_>, frame: &ViewFrame, view: &ReachView, reach_inline: bool) -> ObjectValues {
     let light = reach_light(thing, frame, view);
     let mut lighting = [[0.0; 4]; 10];
     lighting[..4].copy_from_slice(&light.dual_vmf);
     // Without a cloud picture the shader multiplies by white, wherever it reads.
     let clouds = view.gel.as_deref().filter(|gel| light.gel_sky.is_some_and(|sky| gel.image(sky).is_some()));
-    let (light_count, lights) = light_rows(simple_lights(thing.slot, &view.lights.inline, &view.lights.simple));
+    let (light_count, lights) = light_rows(simple_lights(thing.slot, reach_inline.then_some(&*view.lights.inline), &view.lights.simple));
     let ([x, y, z], [r, g, b]) = (light.direction, light.intensity);
     ObjectValues {
         lighting,

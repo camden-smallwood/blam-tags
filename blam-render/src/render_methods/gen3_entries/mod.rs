@@ -614,6 +614,9 @@ fn is_scenario_decal(rule: StateRule) -> bool {
 }
 
 fn vertex_type(family: ConstantFamily, spec: &EntrySpec, form: &SurfaceShader) -> VertexType {
+    if family == ConstantFamily::Halo4 && spec.scope == PassScope::Screen {
+        return VertexType::Screen;
+    }
     if is_scenario_decal(spec.state) {
         // Only a decal that bends the light needs the tangent frame (Ares
         // `decals.cpp:3264`).

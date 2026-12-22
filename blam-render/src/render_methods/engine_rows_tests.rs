@@ -103,8 +103,12 @@ fn view_row(family: ConstantFamily, variant: u16, frame: &ViewFrame) -> Vec<u8> 
 }
 
 fn object_row(family: ConstantFamily, slot: u32, world: &RenderWorld, frame: &ViewFrame) -> Vec<u8> {
+    object_row_at(family, slot, world, frame, false)
+}
+
+fn object_row_at(family: ConstantFamily, slot: u32, world: &RenderWorld, frame: &ViewFrame, reach_inline: bool) -> Vec<u8> {
     let mut row = vec![0xAB; ConstantTable::of(family).object_size_with_nodes as usize];
-    write_object_row(family, ObjectRows::Skinned, slot, &[], parts(world), frame, &mut row);
+    write_object_row(family, ObjectRows::Skinned, slot, &[], parts(world), frame, reach_inline, &mut row);
     row
 }
 
@@ -263,6 +267,31 @@ fn a_halo_3_piece_takes_its_own_light_or_the_views() {
     assert_eq!(floats(ConstantFamily::Halo3, EngineConstant::DominantLightIntensity, &row), [[0.0, 0.0, 0.0, 1.0]], "the light is off");
 }
 
+#[test]
+fn reach_only_adds_inline_lights_to_blended_parts_of_the_same_instance() {
+    let family = ConstantFamily::Reach;
+    let world = world(GameId::HaloReach, WorldKind::Level, vec![piece(InstanceLighting::None)], PieceLights::default());
+    let lit = |near| {
+        let mut view = ReachView::default();
+        view.lights.simple = shared_lights(7.0);
+        view.lights.inline = Arc::new(InlineLights { rows: vec![lights_of(7.0), lights_of(near)], by_slot: vec![(0, 0, 2)] });
+        frame(&world, GameView::Reach(Box::new(view)))
+    };
+    let first = lit(2.0);
+    let next = lit(3.0);
+    let read = |inline| {
+        let row = object_row_at(family, 0, &world, &first, inline);
+        let count = bits(family, EngineConstant::SimpleLightCount, &row)[0][0];
+        let rows = floats(family, EngineConstant::SimpleLights, &row);
+        (count, rows[0], rows[5])
+    };
+    assert_eq!(read(false), (1, [7.0; 4], [0.0; 4]));
+    assert_eq!(read(true), (2, [7.0; 4], [2.0; 4]));
+    let stamp = |inline, frame| object_row_stamp(family, 0, parts(&world), frame, inline);
+    assert_eq!(stamp(false, &first), stamp(false, &next));
+    assert_ne!(stamp(true, &first), stamp(true, &next));
+}
+
 fn reach_light(gel_sky: Option<u8>) -> ReachPieceLight {
     let dual_vmf = std::array::from_fn(|row| [row as f32 + 1.0; 4]);
     ReachPieceLight { dual_vmf, direction: [0.0, 0.6, 0.8], color: [3.0, 2.0, 1.0], directional: gel_sky.is_some(), gel_sky }
@@ -305,7 +334,7 @@ fn rain_dims_a_reach_pieces_light() {
         let wetness = Wetness { dim_point_light, ..Wetness::default() };
         let frame = frame(&world, GameView::Reach(Box::new(ReachView { wetness, ..ReachView::default() })));
         let row = object_row(ConstantFamily::Reach, 0, &world, &frame);
-        (floats(ConstantFamily::Reach, EngineConstant::AnalyticalLightIntensity, &row), object_row_stamp(ConstantFamily::Reach, 0, parts(&world), &frame))
+        (floats(ConstantFamily::Reach, EngineConstant::AnalyticalLightIntensity, &row), object_row_stamp(ConstantFamily::Reach, 0, parts(&world), &frame, false))
     };
     let (dry, wet) = (under(1.0), under(0.5));
     assert_eq!((dry.0, wet.0), (vec![[3.0, 2.0, 1.0, 0.0]], vec![[1.5, 1.0, 0.5, 0.0]]));
@@ -355,11 +384,11 @@ fn an_object_alone_takes_the_studios_light() {
         let world = world(game, WorldKind::Object, vec![piece(InstanceLighting::None)], PieceLights::default());
         let mut frame = frame(&world, view);
         let at_rest = object_row(family, 0, &world, &frame);
-        let stamp = object_row_stamp(family, 0, parts(&world), &frame);
-        assert_eq!(stamp, object_row_stamp(family, 0, parts(&world), &frame), "{game:?}: nothing changed");
+        let stamp = object_row_stamp(family, 0, parts(&world), &frame, false);
+        assert_eq!(stamp, object_row_stamp(family, 0, parts(&world), &frame, false), "{game:?}: nothing changed");
         frame.studio_light = Some([-1.0, 0.2, 0.4]);
         assert_ne!(object_row(family, 0, &world, &frame), at_rest, "{game:?}: the light turned");
-        assert_ne!(object_row_stamp(family, 0, parts(&world), &frame), stamp, "{game:?}: the row is old");
+        assert_ne!(object_row_stamp(family, 0, parts(&world), &frame, false), stamp, "{game:?}: the row is old");
     }
 }
 
@@ -370,7 +399,7 @@ fn a_resting_row_is_kept() {
     let halo4 = world(GameId::Halo4, WorldKind::Level, vec![piece(InstanceLighting::None)], PieceLights::default());
     let at = |time: f32| {
         let frame = ViewFrame { time, clock: f64::from(time), ..frame(&halo4, GameView::Halo4(Box::default())) };
-        object_row_stamp(ConstantFamily::Halo4, 0, parts(&halo4), &frame)
+        object_row_stamp(ConstantFamily::Halo4, 0, parts(&halo4), &frame, false)
     };
     assert_eq!(at(1.0), at(2.0));
 
@@ -378,7 +407,7 @@ fn a_resting_row_is_kept() {
     let under = |light: f32| {
         let mut view = ReachView::default();
         view.lights.simple = shared_lights(light);
-        object_row_stamp(ConstantFamily::Reach, 0, parts(&reach), &frame(&reach, GameView::Reach(Box::new(view))))
+        object_row_stamp(ConstantFamily::Reach, 0, parts(&reach), &frame(&reach, GameView::Reach(Box::new(view))), false)
     };
     assert_eq!(under(1.0), under(1.0));
     assert_ne!(under(1.0), under(2.0));

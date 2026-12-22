@@ -31,6 +31,8 @@ pub enum AnimationOwner<'a> {
         /// The object's index: what keeps like objects out of step.
         /// [`Gen3Clock`] masks and scales it.
         number: f32,
+        /// Scenario interpolators still come from the level on objects.
+        interpolators: FunctionsAt<'a>,
     },
     /// A cluster part, an instance or a sky, which no object stands behind:
     /// [`MaterialRules::no_object`] says what a named input reads.
@@ -197,8 +199,11 @@ impl Gen3Animation {
         match owner {
             // `object_get_function_value`: no name at all reads 1, so an
             // input without a range runs on its function's upper curve.
-            AnimationOwner::Object { functions, number } => match phase(number) {
-                None if !self.unnamed() => (functions.get(self.input).value, functions.get(self.range).value),
+            AnimationOwner::Object { functions, number, interpolators } => match phase(number) {
+                None if !self.unnamed() => {
+                    let value = |name| if self.clock.interpolates(name) { interpolators.get(name).value } else { functions.get(name).value };
+                    (value(self.input), value(self.range))
+                }
                 phase => (self.clocked(rules.time.of(time), phase), 0.0),
             },
             AnimationOwner::Level { number, interpolators } => match phase(number) {
@@ -328,8 +333,7 @@ impl FunctionContext for MaterialContext<'_> {
 
     fn interpolator(&self, name: FunctionName) -> f32 {
         match self.owner {
-            AnimationOwner::Object { functions, .. } => functions.get(name).value,
-            AnimationOwner::Level { interpolators, .. } => interpolators.get(name).value,
+            AnimationOwner::Object { interpolators, .. } | AnimationOwner::Level { interpolators, .. } => interpolators.get(name).value,
         }
     }
 
@@ -641,7 +645,7 @@ mod tests {
         assert!(named.moves(true, rules) && !named.moves(false, rules));
 
         let list = [(FunctionName::of("illum_intensity"), 0.75)];
-        let object = AnimationOwner::Object { functions: FunctionsAt::fixed(&list), number: 3.0 };
+        let object = AnimationOwner::Object { functions: FunctionsAt::fixed(&list), number: 3.0, interpolators: FunctionsAt::EMPTY };
         assert_eq!(named.sample(2.25, object, rules), 0.75);
         assert_eq!(gen3("other", Gen3Clock::IndexShift).sample(2.25, object, rules), 0.0);
 
@@ -650,6 +654,23 @@ mod tests {
         let interpolated = gen3("scenario_interpolator1", Gen3Clock::IndexShift);
         assert_eq!(interpolated.sample(2.25, level, rules), 0.5);
         assert!(!interpolated.moves(true, rules));
+    }
+
+    #[test]
+    fn an_object_material_reads_its_scenario_interpolators_from_the_level() {
+        let name = FunctionName::of("scenario_interpolator1");
+        let outputs = [(name, 0.75)];
+        let settings = [(name, 0.25)];
+        let owner = AnimationOwner::Object {
+            functions: FunctionsAt::fixed(&outputs),
+            number: 3.0,
+            interpolators: FunctionsAt::fixed(&settings),
+        };
+        let context = MaterialContext::new(1.0, owner, &MaterialRules::HALO4);
+        assert_eq!(context.object_function(name), Some(0.75));
+        assert_eq!(context.interpolator(name), 0.25);
+        let reach = gen3("scenario_interpolator1", Gen3Clock::PeriodicIndexShift);
+        assert_eq!(reach.sample(1.0, owner, &MaterialRules::REACH), 0.25);
     }
 
     /// What `unique_id` does in each game: Halo 3 adds the number, ODST its
@@ -686,7 +707,7 @@ mod tests {
     #[test]
     fn halo_2_reads_nothing_where_no_object_is() {
         let list = [(FunctionName::of("shield"), 0.75)];
-        let object = AnimationOwner::Object { functions: FunctionsAt::fixed(&list), number: 0.0 };
+        let object = AnimationOwner::Object { functions: FunctionsAt::fixed(&list), number: 0.0, interpolators: FunctionsAt::EMPTY };
         let named = dx9(Some("shield"));
         assert_eq!((named.input(3.0, LEVEL), named.range(LEVEL)), (0.0, 0.0));
         assert_eq!((named.input(3.0, object), named.range(object)), (0.75, 1.0));

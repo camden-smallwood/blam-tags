@@ -30,7 +30,7 @@ use crate::render::render_patchy_fog::PatchyFog;
 use crate::render::render_planar_fog_reach::ReachPlanarFogs;
 use crate::render::render_scene::Scene;
 use crate::render::render_scene_sink::SceneSink;
-use crate::render::render_structure::StructureLayer;
+use crate::render::render_structure::{StructureLayer, structure_lod_modifier};
 use crate::render::render_structure_reach::reach_structure;
 use crate::render::render_water::WaterFeature;
 use crate::render::render_world::WorldKind;
@@ -179,7 +179,7 @@ fn imposter_rules(cx: &LoadCx<'_>) -> ImposterRules {
         per_piece: false,
         exposure_stops: true,
         wetness: true,
-        lod_modifier: cx.level.and_then(|level| level.throttles.set.instance_lod_scale).unwrap_or(1.0),
+        lod_modifier: cx.level.map_or(1.0, structure_lod_modifier),
     }
 }
 

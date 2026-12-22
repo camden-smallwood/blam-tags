@@ -113,6 +113,19 @@ fn a_row_of_one_light_is_a_light_pass_and_no_other() {
 }
 
 #[test]
+fn halo4_screen_techniques_keep_world_mesh_selection() {
+    let form = material(Look::default());
+    let surface = H4_STRUCTURE.iter().find(|row| row.vertex == VertexKind::World).expect("a world row");
+    let screen = EntrySpec { scope: PassScope::Screen, ..*surface };
+    let case = case(&form, LightKind::None, PrtKind::None, OPAQUE);
+    for (game, rules) in [(GameId::Halo4, &Gen3Rules::HALO4), (GameId::Halo2Amp, &Gen3Rules::H2A)] {
+        assert_eq!(EntryForm::of(game, rules, surface, &case).vertex, VertexType::World);
+        assert_eq!(EntryForm::of(game, rules, &screen, &case).vertex, VertexType::Screen);
+        assert_eq!(screen.vertex, VertexKind::World);
+    }
+}
+
+#[test]
 fn halo3_structure_draws_by_its_light() {
     let form = method(b"rmsh", None, &[]);
     for vertex in [VertexKind::World, VertexKind::Rigid] {

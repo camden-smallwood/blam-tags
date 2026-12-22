@@ -280,6 +280,9 @@ fn halo4_lightmap_externs_use_the_engine_samplers() {
     let point = SamplerState::point_clamp();
     let bilinear = SamplerState::bilinear_clamp();
     for (name, kind, role, sampler) in [
+        ("ps_bsp_lightprobe_hdr_color_texture", TextureKind::D2Array, ExternTexture::LightmapIntensity, bilinear),
+        ("ps_bsp_lightprobe_dir_and_bandwidth_texture", TextureKind::D2Array, ExternTexture::LightmapDirection, bilinear),
+        ("ps_bsp_lightprobe_analytic_texture", TextureKind::D2, ExternTexture::LightmapAnalytic, bilinear),
         ("ps_bsp_lightprobe_hybrid_refinement_texture", TextureKind::D2, ExternTexture::LightmapRefinement, bilinear),
         ("ps_lightmap_sharpen_falloff_texture", TextureKind::D2, ExternTexture::SharpenFalloff, bilinear),
         ("ps_bsp_lightprobe_hybrid_overlay_micro_texture", TextureKind::D2, ExternTexture::LightmapOverlayMicro, point),

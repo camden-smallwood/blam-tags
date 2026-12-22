@@ -610,7 +610,7 @@ mod tests {
     const RULES: &MaterialRules = &MaterialRules::HALO4;
 
     fn object<'a>(values: &'a [(FunctionName, f32)]) -> AnimationOwner<'a> {
-        AnimationOwner::Object { functions: FunctionsAt::fixed(values), number: 0.0 }
+        AnimationOwner::Object { functions: FunctionsAt::fixed(values), number: 0.0, interpolators: FunctionsAt::EMPTY }
     }
 
     fn material(kit: &TagKit, path: &str) -> Arc<FinishedMaterial> {

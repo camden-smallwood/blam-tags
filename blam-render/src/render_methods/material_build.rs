@@ -10,9 +10,11 @@ use blam_shade::interface::{BlockLifetime, MAX_SAMPLERS, TextureKind, WgpuInterf
 use blam_shade::shader_library::{PassRequest, PassResult, ShaderFault, ShaderFaultKind, ShaderFile, ShaderSession, TranslatedPass};
 use blam_shade::stage::ShaderId;
 use blam_sim::bitmaps::bitmap_images::{Sampler, mcc_sampler_filter};
-use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage};
+use blam_sim::render_methods::render_method_forms::BitmapUse;
 use blam_sim::scenario::scenario_lightmap_halo4::Halo4BspLighting;
 use blam_sim::tag_files::Tags;
+use blam_tags::TagKey;
+use blam_tags::bitmap::BitmapHeader;
 use blam_tags::game::GameId;
 use blam_tags::render_method::{BitmapAddressMode, BitmapFilterMode};
 
@@ -308,8 +310,14 @@ impl LightmapPages {
         use ExternTexture::*;
         use TextureKind::{D2, D2Array};
 
+        if !bsp.valid {
+            return Self { pages: vec![Vec::new()] };
+        }
+
         let bilinear = SamplerState::bilinear_clamp();
         let point = SamplerState::point_clamp();
+        const ANALYTIC_SLOT: usize = 2;
+        const FIRST_VERTEX_SLOT: usize = 6;
         let slots = [
             (LightmapIntensity, D2Array, bilinear),
             (LightmapDirection, D2Array, bilinear),
@@ -320,10 +328,20 @@ impl LightmapPages {
             (VertexLight, D2Array, point),
             (VertexOcclusion, D2Array, point),
         ];
-        let mut page = Vec::with_capacity(slots.len());
-        for (reference, (role, kind, sampler)) in bsp.textures.iter().zip(slots) {
-            if !reference.path.is_empty() {
-                let image = cx.textures.bitmap(cx.tags, Some(reference), DefaultImage::Black, kind, sampler);
+        // The pixel submit tests the analytic tag handle before looking up
+        // any pixel images. The vertex slots are submitted independently
+        // (MCC Sapien H4 0x140C282C0, H2A 0x140C274C0).
+        let analytic = bsp.textures.get(ANALYTIC_SLOT).filter(|tag| !tag.is_none());
+        let pixels = analytic
+            .and_then(|tag| cx.tags.noted(cx.tags.runtime::<BitmapHeader>(tag, &())))
+            .is_some();
+        let first = if pixels { 0 } else { FIRST_VERTEX_SLOT };
+        let mut page = Vec::with_capacity(slots.len() - first);
+        for (reference, (role, kind, sampler)) in bsp.textures.iter().zip(slots).skip(first) {
+            if !reference.is_none()
+                && let Some(key) = cx.tags.noted(cx.tags.key(reference))
+                && let Some(image) = lightmap_image(cx, key, kind, sampler)
+            {
                 page.push((role, image));
             }
         }
@@ -331,10 +349,17 @@ impl LightmapPages {
     }
 }
 
+/// A failed image lookup is a null binding. `TextureTable` can supply a
+/// generic opaque fallback for malformed bitmaps, which is not a lightmap.
+fn lightmap_image(cx: &MaterialBuild<'_>, key: TagKey, kind: TextureKind, sampler: SamplerState) -> Option<MaterialTexture> {
+    let image = cx.textures.get(cx.tags, &BitmapUse::Tag(key.clone()), 0, kind, sampler)?;
+    (image.key.tag() == Some(&key)).then_some(image)
+}
+
 pub(crate) fn sharpen_falloff(cx: &MaterialBuild<'_>) -> Option<MaterialTexture> {
     let globals = cx.tags.noted(cx.tags.tag((b"rasg", r"globals\rasterizer_globals")))?;
     let textures = globals.root().elements("material textures");
     let path = textures.first()?.reference("material textures")?;
     let key = cx.tags.noted(cx.tags.key(path))?;
-    cx.textures.get(cx.tags, &BitmapUse::Tag(key), 0, TextureKind::D2, SamplerState::bilinear_clamp())
+    lightmap_image(cx, key, TextureKind::D2, SamplerState::bilinear_clamp())
 }
