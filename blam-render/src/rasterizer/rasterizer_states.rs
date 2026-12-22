@@ -11,15 +11,21 @@
 //! that keeps OpenGL clip space (finding 7), and Direct3D's default front
 //! face (clockwise) for stages that write Direct3D clip space.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 
 use crate::rasterizer::rasterizer::Gpu;
 use crate::rasterizer::rasterizer_errors::with_error_scope;
 use crate::rasterizer::rasterizer_render_targets::DEPTH_COMPARE;
+use crate::render::render::frame_caches_off;
+
+#[path = "rasterizer_shader_modules.rs"]
+mod shader_modules;
+use shader_modules::ShaderModules;
 
 /// A translated shader stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -404,12 +410,29 @@ impl PassState {
     }
 }
 
+/// Identity of a standard layout interned by the shader cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StandardLayoutId(pub(crate) u64);
+
+/// The bind group layout used to build a cached pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PipelineLayoutKey {
+    /// A draw before resource resolution, or a synthetic pipeline keyed by its own IDs.
+    Unspecified,
+    Standard { id: StandardLayoutId, uniform_last: bool },
+    Hud { textures: StandardLayoutId, with_pass: bool },
+    FullScreen { inputs: usize, constants: Option<wgpu::BufferBindingType> },
+    /// Depth and stencil copies each have a fixed layout determined by their shader.
+    DepthCopy,
+}
+
 /// Everything a render pipeline is made from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PipelineKey {
     pub vertex: ShaderId,
     pub fragment: Option<ShaderId>,
     pub layout: VertexLayoutId,
+    pub bind_layout: PipelineLayoutKey,
     pub targets: TargetSetId,
     pub state: PassState,
 }
@@ -500,21 +523,28 @@ impl std::fmt::Debug for PipelineState {
 }
 
 fn make_module(gpu: &Gpu, label: &str, code: &ShaderCode, shaded_depth: bool) -> Arc<wgpu::ShaderModule> {
-    let source = match code {
-        ShaderCode::Module(module) => return module.clone(),
-        ShaderCode::Wgsl(source) => wgpu::ShaderSource::Wgsl(source.as_str().into()),
+    match code {
+        ShaderCode::Module(module) => module.clone(),
+        ShaderCode::Wgsl(source) => make_source_module(gpu, label, wgpu::ShaderSource::Wgsl(source.as_str().into())),
         ShaderCode::Glsl { source, stage, defines } => {
-            let mut defines: Vec<(&str, &str)> = defines.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-            if shaded_depth && *stage == wgpu::naga::ShaderStage::Fragment {
-                defines.push((blam_shade::hlsl::emit::SHADED_DEPTH, "1"));
-            }
-            let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Glsl { shader: source.as_str().into(), stage: *stage, defines: &defines },
-            });
-            return Arc::new(module);
+            make_glsl_module(gpu, label, source, *stage, defines, shaded_depth)
         }
-    };
+    }
+}
+
+fn shaded_depth_define(stage: wgpu::naga::ShaderStage, shaded_depth: bool) -> Option<(&'static str, &'static str)> {
+    (shaded_depth && stage == wgpu::naga::ShaderStage::Fragment).then_some((blam_shade::hlsl::emit::SHADED_DEPTH, "1"))
+}
+
+fn make_glsl_module(
+    gpu: &Gpu, label: &str, source: &str, stage: wgpu::naga::ShaderStage, defines: &[(String, String)], shaded_depth: bool,
+) -> Arc<wgpu::ShaderModule> {
+    let mut defines: Vec<_> = defines.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+    defines.extend(shaded_depth_define(stage, shaded_depth));
+    make_source_module(gpu, label, wgpu::ShaderSource::Glsl { shader: source.into(), stage, defines: &defines })
+}
+
+fn make_source_module(gpu: &Gpu, label: &str, source: wgpu::ShaderSource<'_>) -> Arc<wgpu::ShaderModule> {
     Arc::new(gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source }))
 }
 
@@ -549,68 +579,126 @@ pub fn create_pipeline(gpu: &Gpu, desc: &PipelineDesc) -> Result<wgpu::RenderPip
     with_error_scope(gpu, || {
         let vertex = make_module(gpu, &desc.label, &desc.vertex.code, false);
         let shaded_depth = shades_its_depth(gpu, desc);
-        let fragment = desc.fragment.as_ref().map(|stage| (make_module(gpu, &desc.label, &stage.code, shaded_depth), stage));
-        let groups: Vec<Option<&wgpu::BindGroupLayout>> =
-            desc.bind_group_layouts.iter().map(|layout| layout.as_deref()).collect();
-        let layout = (!groups.is_empty()).then(|| {
-            gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(desc.label.as_str()),
-                bind_group_layouts: &groups,
-                immediate_size: 0,
-            })
-        });
-        let buffers: Vec<Option<wgpu::VertexBufferLayout<'_>>> = desc
-            .buffers
-            .iter()
-            .map(|buffer| {
-                Some(wgpu::VertexBufferLayout {
-                    array_stride: buffer.stride,
-                    step_mode: buffer.step,
-                    attributes: &buffer.attributes,
-                })
-            })
-            .collect();
-        let targets: Vec<Option<wgpu::ColorTargetState>> = desc
-            .color_formats
-            .iter()
-            .enumerate()
-            .map(|(i, format)| format.map(|format| desc.state.color_target(i, format)))
-            .collect();
-        gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(desc.label.as_str()),
-            layout: layout.as_ref(),
-            vertex: wgpu::VertexState {
-                module: &vertex,
-                entry_point: Some(desc.vertex.entry.as_str()),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &buffers,
-            },
-            primitive: desc.state.primitive(),
-            depth_stencil: desc.depth_format.map(|format| desc.state.depth_stencil(format)),
-            multisample: wgpu::MultisampleState { count: desc.sample_count.max(1), mask: !0, alpha_to_coverage_enabled: false },
-            fragment: fragment.as_ref().map(|(module, stage)| wgpu::FragmentState {
-                module,
-                entry_point: Some(stage.entry.as_str()),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &targets,
-            }),
-            multiview_mask: None,
-            cache: None,
-        })
+        let fragment = desc.fragment.as_ref().map(|stage| make_module(gpu, &desc.label, &stage.code, shaded_depth));
+        link_pipeline(gpu, desc, &vertex, fragment.as_deref())
     })
     .map_err(|error| error.to_string())
 }
 
+fn link_pipeline(
+    gpu: &Gpu, desc: &PipelineDesc, vertex: &wgpu::ShaderModule, fragment: Option<&wgpu::ShaderModule>,
+) -> wgpu::RenderPipeline {
+    let groups: Vec<Option<&wgpu::BindGroupLayout>> =
+        desc.bind_group_layouts.iter().map(|layout| layout.as_deref()).collect();
+    let layout = (!groups.is_empty()).then(|| {
+        gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(desc.label.as_str()),
+            bind_group_layouts: &groups,
+            immediate_size: 0,
+        })
+    });
+    let buffers: Vec<Option<wgpu::VertexBufferLayout<'_>>> = desc
+        .buffers
+        .iter()
+        .map(|buffer| {
+            Some(wgpu::VertexBufferLayout {
+                array_stride: buffer.stride,
+                step_mode: buffer.step,
+                attributes: &buffer.attributes,
+            })
+        })
+        .collect();
+    let targets: Vec<Option<wgpu::ColorTargetState>> = desc
+        .color_formats
+        .iter()
+        .enumerate()
+        .map(|(i, format)| format.map(|format| desc.state.color_target(i, format)))
+        .collect();
+    gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(desc.label.as_str()),
+        layout: layout.as_ref(),
+        vertex: wgpu::VertexState {
+            module: vertex,
+            entry_point: Some(desc.vertex.entry.as_str()),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &buffers,
+        },
+        primitive: desc.state.primitive(),
+        depth_stencil: desc.depth_format.map(|format| desc.state.depth_stencil(format)),
+        multisample: wgpu::MultisampleState { count: desc.sample_count.max(1), mask: !0, alpha_to_coverage_enabled: false },
+        fragment: fragment.zip(desc.fragment.as_ref()).map(|(module, stage)| wgpu::FragmentState {
+            module,
+            entry_point: Some(stage.entry.as_str()),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &targets,
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 type Build = Box<dyn FnOnce() -> PipelineDesc + Send>;
+
+struct Job {
+    key: PipelineKey,
+    generation: usize,
+    build: Build,
+}
 
 /// A pipeline's state and the tabs that drew with it (`ResourceCaches::set_owner`).
 struct Entry {
     state: PipelineState,
     owners: crate::cache::cache_budget::Owners,
+    generation: usize,
+}
+
+/// Only ready entries already noted for this owner can bypass the shared
+/// map. Weak references leave the cache and its callers in charge of GPU
+/// lifetimes.
+struct RecentPipeline {
+    generation: usize,
+    owner: Option<u64>,
+    key: PipelineKey,
+    pipeline: Weak<wgpu::RenderPipeline>,
+}
+
+const RECENT_PIPELINE_BITS: u32 = 6;
+thread_local! {
+    static RECENT_PIPELINES: RefCell<[Option<RecentPipeline>; 1 << RECENT_PIPELINE_BITS]> =
+        const { RefCell::new([const { None }; 1 << RECENT_PIPELINE_BITS]) };
+}
+
+fn recent_pipeline_slot(key: &PipelineKey) -> usize {
+    // Use the IDs and stencil to select a slot cheaply; a hit still compares
+    // the full key, including the bind layout and all fixed-function state.
+    let layout_id = match key.bind_layout {
+        PipelineLayoutKey::Standard { id, .. } | PipelineLayoutKey::Hud { textures: id, .. } => id.0,
+        _ => 0,
+    };
+    let ids = key.vertex.0
+        ^ key.fragment.map_or(0, |id| id.0).rotate_left(17)
+        ^ (u64::from(key.layout.0) << 32 | u64::from(key.targets.0))
+        ^ layout_id
+        ^ key.state.stencil.0.rotate_left(41);
+    (ids.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - RECENT_PIPELINE_BITS)) as usize
+}
+
+fn next_generation() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let mut generation = NEXT.load(Ordering::Relaxed);
+    loop {
+        let next = generation.checked_add(1).expect("pipeline cache generations exhausted");
+        match NEXT.compare_exchange_weak(generation, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return generation,
+            Err(current) => generation = current,
+        }
+    }
 }
 
 struct Shared {
     states: Mutex<HashMap<PipelineKey, Entry>>,
+    /// Validated modules for this device, shared by all its pipeline workers.
+    modules: Option<ShaderModules>,
     /// Signalled whenever a request finishes.
     done: Condvar,
     pending: AtomicUsize,
@@ -627,15 +715,31 @@ impl Shared {
     fn states(&self) -> MutexGuard<'_, HashMap<PipelineKey, Entry>> {
         self.states.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn create_pipeline(&self, gpu: &Gpu, mut desc: PipelineDesc) -> Result<wgpu::RenderPipeline, String> {
+        let Some(modules) = &self.modules else { return create_pipeline(gpu, &desc) };
+        let shaded_depth = shades_its_depth(gpu, &desc);
+        let vertex = modules.make_module(gpu, &desc.label, std::mem::take(&mut desc.vertex.code), false)?;
+        let fragment = desc.fragment.as_mut()
+            .map(|stage| modules.make_module(gpu, &desc.label, std::mem::take(&mut stage.code), shaded_depth))
+            .transpose()?;
+        with_error_scope(gpu, || link_pipeline(gpu, &desc, &vertex, fragment.as_deref()))
+            .map_err(|error| error.to_string())
+    }
 }
 
-/// The requests waiting for a worker: those asked [`PipelineCache::get_or_request_first`]
-/// go before the rest, each queue in the order asked.
+/// Post processing has priority over geometry, FIFO within each queue.
 #[derive(Default)]
 struct Jobs {
-    first: VecDeque<(PipelineKey, Build)>,
-    rest: VecDeque<(PipelineKey, Build)>,
+    first: VecDeque<Job>,
+    rest: VecDeque<Job>,
     closed: bool,
+}
+
+impl Jobs {
+    fn len(&self) -> usize {
+        self.first.len() + self.rest.len()
+    }
 }
 
 #[derive(Default)]
@@ -653,7 +757,7 @@ impl Queue {
     /// The next job, waiting for one; `None` once closed: the cache is
     /// dropped, so each worker ends after its current job and what is still
     /// queued is never built.
-    fn next(&self) -> Option<(PipelineKey, Build)> {
+    fn next(&self) -> Option<Job> {
         let mut jobs = self.jobs();
         loop {
             if jobs.closed {
@@ -675,6 +779,9 @@ pub struct PipelineCache {
     workers: Vec<JoinHandle<()>>,
     /// The tab drawing now ([`Self::set_owner`]).
     owner: Option<u64>,
+    /// Unique across caches and changed on every release, including releases
+    /// that leave shared pipelines alive but remove one of their owners.
+    generation: usize,
 }
 
 impl PipelineCache {
@@ -682,7 +789,13 @@ impl PipelineCache {
     pub const DEFAULT_THREADS: usize = 8;
 
     pub fn new(gpu: &Gpu, threads: usize) -> Self {
-        let shared = Arc::new(Shared { states: Mutex::new(HashMap::new()), done: Condvar::new(), pending: AtomicUsize::new(0), on_done: Mutex::new(None) });
+        let shared = Arc::new(Shared {
+            states: Mutex::new(HashMap::new()),
+            modules: (!frame_caches_off("shader_modules")).then(ShaderModules::default),
+            done: Condvar::new(),
+            pending: AtomicUsize::new(0),
+            on_done: Mutex::new(None),
+        });
         let queue = Arc::new(Queue::default());
         let workers = (0..threads.max(1))
             .map(|n| {
@@ -693,7 +806,7 @@ impl PipelineCache {
                     .expect("a pipeline worker thread")
             })
             .collect();
-        Self { shared, queue, workers, owner: None }
+        Self { shared, queue, workers, owner: None, generation: next_generation() }
     }
 
     /// Note what is requested or found from now on as `owner`'s (a tab's
@@ -707,6 +820,7 @@ impl PipelineCache {
     /// built), and one a worker is building is dropped when it lands. How
     /// many went.
     pub fn release(&mut self, owner: u64) -> u64 {
+        self.generation = next_generation();
         let mut states = self.shared.states();
         let gone: std::collections::HashSet<PipelineKey> =
             states.iter_mut().filter_map(|(key, entry)| entry.owners.release(owner).then(|| key.clone())).collect();
@@ -716,10 +830,10 @@ impl PipelineCache {
         states.retain(|key, _| !gone.contains(key));
         let unqueued = {
             let mut jobs = self.queue.jobs();
-            let before = jobs.first.len() + jobs.rest.len();
-            jobs.first.retain(|(key, _)| !gone.contains(key));
-            jobs.rest.retain(|(key, _)| !gone.contains(key));
-            before - jobs.first.len() - jobs.rest.len()
+            let before = jobs.len();
+            jobs.first.retain(|job| !gone.contains(&job.key));
+            jobs.rest.retain(|job| !gone.contains(&job.key));
+            before - jobs.len()
         };
         self.shared.pending.fetch_sub(unqueued, Ordering::SeqCst);
         drop(states);
@@ -738,14 +852,13 @@ impl PipelineCache {
     /// Requests waiting for a worker, not yet started.
     #[cfg(any(test, feature = "test-support"))]
     pub fn queued(&self) -> usize {
-        let jobs = self.queue.jobs();
-        jobs.first.len() + jobs.rest.len()
+        self.queue.jobs().len()
     }
 
     /// The pipeline for `key`, or `Pending` while a worker builds it from
     /// `build`. `build` runs on the worker, never here.
     pub fn get_or_request(&self, key: &PipelineKey, build: impl FnOnce() -> PipelineDesc + Send + 'static) -> PipelineState {
-        self.request(key, Box::new(build), false)
+        self.request(key, build, false)
     }
 
     /// [`Self::get_or_request`], built before every request not asked this
@@ -753,10 +866,10 @@ impl PipelineCache {
     /// composite), so a view whose materials are still building shows what
     /// is built rather than the clear colour.
     pub fn get_or_request_first(&self, key: &PipelineKey, build: impl FnOnce() -> PipelineDesc + Send + 'static) -> PipelineState {
-        self.request(key, Box::new(build), true)
+        self.request(key, build, true)
     }
 
-    fn request(&self, key: &PipelineKey, build: Build, first: bool) -> PipelineState {
+    fn request(&self, key: &PipelineKey, build: impl FnOnce() -> PipelineDesc + Send + 'static, first: bool) -> PipelineState {
         let mut states = self.shared.states();
         if let Some(entry) = states.get_mut(key) {
             entry.owners.note(self.owner);
@@ -767,7 +880,8 @@ impl PipelineCache {
             if jobs.closed {
                 PipelineState::Failed("the pipeline workers have stopped".to_owned())
             } else {
-                if first { &mut jobs.first } else { &mut jobs.rest }.push_back((key.clone(), build));
+                let job = Job { key: key.clone(), generation: self.generation, build: Box::new(build) };
+                if first { &mut jobs.first } else { &mut jobs.rest }.push_back(job);
                 self.shared.pending.fetch_add(1, Ordering::SeqCst);
                 PipelineState::Pending
             }
@@ -775,7 +889,7 @@ impl PipelineCache {
         self.queue.work.notify_one();
         let mut owners = crate::cache::cache_budget::Owners::default();
         owners.note(self.owner);
-        states.insert(key.clone(), Entry { state: state.clone(), owners });
+        states.insert(key.clone(), Entry { state: state.clone(), owners, generation: self.generation });
         state
     }
 
@@ -800,9 +914,47 @@ impl PipelineCache {
         self.shared.pending.load(Ordering::SeqCst)
     }
 
+    /// The pipelines the tab drawing now uses ([`Self::set_owner`]), and how
+    /// many of them are not yet built: one tab's level never waits for
+    /// another tab's. With no tab drawing, the whole cache's.
+    pub fn held_and_pending(&self) -> (usize, usize) {
+        let Some(owner) = self.owner else { return (self.len(), self.pending()) };
+        self.shared.states().values().filter(|entry| entry.owners.has(owner)).fold((0, 0), |(held, pending), entry| {
+            (held + 1, pending + usize::from(matches!(entry.state, PipelineState::Pending)))
+        })
+    }
+
     /// `key`'s state now, without requesting it (noted as the drawing
     /// tab's, as a request is).
     pub fn peek(&self, key: &PipelineKey) -> Option<PipelineState> {
+        if frame_caches_off("campaign_pipelines") {
+            return self.peek_shared(key);
+        }
+        RECENT_PIPELINES.try_with(|recent| {
+            let mut recent = recent.borrow_mut();
+            let slot = &mut recent[recent_pipeline_slot(key)];
+            if let Some(entry) = slot
+                && entry.generation == self.generation
+                && entry.owner == self.owner
+                && entry.key == *key
+                && let Some(pipeline) = entry.pipeline.upgrade()
+            {
+                return Some(PipelineState::Ready(pipeline));
+            }
+            let state = self.peek_shared(key)?;
+            if let PipelineState::Ready(pipeline) = &state {
+                *slot = Some(RecentPipeline {
+                    generation: self.generation,
+                    owner: self.owner,
+                    key: key.clone(),
+                    pipeline: Arc::downgrade(pipeline),
+                });
+            }
+            Some(state)
+        }).unwrap_or_else(|_| self.peek_shared(key))
+    }
+
+    fn peek_shared(&self, key: &PipelineKey) -> Option<PipelineState> {
         let mut states = self.shared.states();
         let entry = states.get_mut(key)?;
         entry.owners.note(self.owner);
@@ -837,20 +989,22 @@ impl PipelineCache {
 
 fn worker(gpu: &Gpu, shared: &Shared, queue: &Queue) {
     loop {
-        let Some((key, build)) = queue.next() else { return };
-        let state = match std::panic::catch_unwind(AssertUnwindSafe(build)) {
-            Ok(mut desc) => {
-                desc.state = key.state.clone();
-                match create_pipeline(gpu, &desc) {
-                    Ok(pipeline) => PipelineState::Ready(Arc::new(pipeline)),
-                    Err(why) => PipelineState::Failed(why),
-                }
-            }
+        let Some(Job { key, generation, build }) = queue.next() else { return };
+        // A backend or translator panic must also retire its pending job,
+        // otherwise no later loading gate on this device could open.
+        let state = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut desc = build();
+            desc.state = key.state.clone();
+            shared.create_pipeline(gpu, desc)
+        })) {
+            Ok(Ok(pipeline)) => PipelineState::Ready(Arc::new(pipeline)),
+            Ok(Err(why)) => PipelineState::Failed(why),
             Err(_) => PipelineState::Failed("the pipeline's build closure panicked".to_owned()),
         };
         let mut states = shared.states();
-        // Gone: its tabs closed while it was built ([`PipelineCache::release`]).
-        if let Some(entry) = states.get_mut(&key) {
+        // Its tabs can close and the same key can be requested again before
+        // this build lands. Only publish to the entry that queued it.
+        if let Some(entry) = states.get_mut(&key).filter(|entry| entry.generation == generation) {
             entry.state = state;
         }
         shared.pending.fetch_sub(1, Ordering::SeqCst);
@@ -947,13 +1101,72 @@ mod tests {
     }
 
     fn test_key(id: u64) -> PipelineKey {
-        PipelineKey { vertex: ShaderId(id), fragment: None, layout: VertexLayoutId(id as u32), targets: TargetSetId(id as u32), state: PassState::opaque() }
+        PipelineKey {
+            vertex: ShaderId(id),
+            fragment: None,
+            layout: VertexLayoutId(id as u32),
+            bind_layout: PipelineLayoutKey::Unspecified,
+            targets: TargetSetId(id as u32),
+            state: PassState::opaque(),
+        }
+    }
+
+    #[test]
+    fn recent_pipeline_peeks_respect_key_owner_and_cache_lifetime() {
+        let Some(gpu) = crate::harness::device::gpu_for("recent_pipeline_peeks_respect_key_owner_and_cache_lifetime") else { return };
+        let mut cache = PipelineCache::new(gpu, 1);
+        let key = test_key(1);
+        cache.set_owner(Some(1));
+        let PipelineState::Ready(pipeline) = cache.get_blocking(&key, || PipelineDesc {
+            vertex: ShaderStageDesc::wgsl("@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }", "vs"),
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+            ..PipelineDesc::default()
+        }) else { panic!("the depth-only pipeline builds") };
+        let assert_ready = |cache: &PipelineCache| {
+            let Some(PipelineState::Ready(found)) = cache.peek(&key) else { panic!("the pipeline is cached") };
+            assert!(Arc::ptr_eq(&found, &pipeline));
+        };
+        assert_ready(&cache);
+        assert_ready(&cache);
+
+        let colliding_key = PipelineKey { state: PassState { cull: CullKey::NONE, ..key.state.clone() }, ..key.clone() };
+        assert_eq!(recent_pipeline_slot(&key), recent_pipeline_slot(&colliding_key));
+        assert!(cache.peek(&colliding_key).is_none());
+        let mut replacement = PipelineCache::new(gpu, 1);
+        replacement.set_owner(Some(1));
+        assert!(replacement.peek(&key).is_none(), "a new cache has no old pipelines");
+
+        cache.set_owner(Some(2));
+        assert_ready(&cache);
+        cache.set_owner(Some(1));
+        assert_ready(&cache);
+        assert_eq!(cache.release(1), 0, "a peek recorded tab 2");
+        assert_ready(&cache);
+        assert_eq!(cache.release(2), 0, "a peek after release recorded tab 1 again");
+        assert_ready(&cache);
+
+        std::thread::scope(|scope| {
+            let (to_main, from_reader) = std::sync::mpsc::channel();
+            let (to_reader, from_main) = std::sync::mpsc::channel::<PipelineCache>();
+            let reader_key = &key;
+            let reader = scope.spawn(move || {
+                assert_ready(&cache);
+                to_main.send(cache).unwrap_or_else(|_| panic!("return the cache"));
+                let cache = from_main.recv().expect("resume the reader");
+                assert!(cache.peek(reader_key).is_none(), "another thread's release invalidated this reader's hit");
+            });
+            let mut cache = from_reader.recv().expect("the reader filled its recent slot");
+            assert_eq!(cache.release(1), 1);
+            assert!(cache.peek(&key).is_none(), "a caller still holding the pipeline cannot revive it");
+            to_reader.send(cache).unwrap_or_else(|_| panic!("send the released cache back"));
+            reader.join().expect("the reader saw the release");
+        });
     }
 
     /// Releasing a closed tab drops its pipelines, built or not: a queued
-    /// request leaves the queue unbuilt, and one a worker is building is
-    /// not put back when it lands. Another tab's (the control) and one
-    /// requested with no tab stay, and nothing is left pending.
+    /// request leaves the queue unbuilt, and one a worker is building
+    /// cannot publish over a replacement. Another tab's and one requested
+    /// with no tab stay, and nothing is left pending.
     #[test]
     fn releasing_a_tab_drops_its_pipelines_and_unqueues_its_requests() {
         let Some(gpu) = crate::harness::device::gpu_for("releasing_a_tab_drops_its_pipelines_and_unqueues_its_requests") else { return };
@@ -976,16 +1189,35 @@ mod tests {
         cache.set_owner(None);
         let _ = cache.get_or_request(&test_key(5), PipelineDesc::default);
         assert_eq!((cache.len(), cache.queued(), cache.pending()), (5, 4, 5));
+        // What each tab waits for: its own and the shared one.
+        for (owner, waits) in [(Some(1), (3, 3)), (Some(2), (2, 2)), (Some(9), (0, 0)), (None, (5, 5))] {
+            cache.set_owner(owner);
+            assert_eq!(cache.held_and_pending(), waits, "{owner:?}");
+        }
         assert_eq!(cache.release(1), 2, "tab 1's own: the one building and the one queued");
         assert_eq!(cache.queued(), 3, "the shared request stays queued for tab 2");
         assert!(!cache.has(&test_key(2)) && !cache.has(&test_key(1)));
         assert_eq!(cache.pending(), 4, "the one building still counts until it lands");
+
+        cache.set_owner(Some(2));
+        let (release_replacement, replacement_held) = std::sync::mpsc::channel::<()>();
+        let (replacement_started, replacement_running) = std::sync::mpsc::channel::<()>();
+        let _ = cache.get_or_request_first(&test_key(1), move || {
+            let _ = replacement_started.send(());
+            let _ = replacement_held.recv();
+            PipelineDesc::default()
+        });
         release_worker.send(()).expect("the held build");
+        replacement_running.recv().expect("the worker takes the replacement request");
+        assert!(matches!(cache.peek(&test_key(1)), Some(PipelineState::Pending)), "the released build must not publish to the replacement");
+        assert_eq!(cache.pending(), 4);
+        release_replacement.send(()).expect("the held replacement");
         cache.wait_idle();
-        assert!(!cache.has(&test_key(1)), "landed after its tab closed: not put back");
-        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.len(), 4);
+        assert_eq!(cache.held_and_pending(), (3, 0), "built or failed for good, tab 2 waits for none");
+        assert!(matches!(cache.peek(&test_key(1)), Some(PipelineState::Failed(_))), "the replacement publishes its own result");
         assert!(cache.has(&test_key(3)) && cache.has(&test_key(4)) && cache.has(&test_key(5)));
-        assert_eq!(cache.release(2), 2);
+        assert_eq!(cache.release(2), 3);
         assert_eq!(cache.len(), 1, "requested with no tab: kept");
         assert_eq!(cache.pending(), 0);
     }

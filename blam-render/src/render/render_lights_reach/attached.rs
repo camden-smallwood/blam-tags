@@ -1,5 +1,5 @@
 //! The `light`s a Reach level's objects attach, as screen-space lights
-//! beside the `stli` ones ([`crate::render::render_lights_reach`]). Which shine at rest, where
+//! beside the `stli` ones ([`crate::render::render_lights_reach`]). Which shine, when, where
 //! and how bright are the engine's (`blam_sim::objects::object_lights_reach`:
 //! `attachments_new`, `attachments_update`, `light_update_state`,
 //! `light_update_active_status`, the started effects' `gldf` and `ligh`
@@ -10,15 +10,17 @@
 //! whose colour is exposed whole (`cheap_exposure_ratio`), an effect's
 //! fading out near the eye by its `closeup fading distance`.
 //!
-//! Not drawn: `Re-render` lights (no kit object at rest has one), the
-//! per-view priority throttle's fade (each draws at full while among the
-//! nearest `max screenspace dynamic lights`), and lights on a model
-//! variant's child whose definition attaches none of its own.
+//! Not drawn: `Re-render` lights (no kit object at rest has one), and lights
+//! on a model variant's child whose definition attaches none of its own.
 
+use crate::render::render_lights_reach::ReachLightNow;
+use crate::render::render_lights_reach::ReachLightPlace;
+use crate::render::render_lights_reach::ReachLightRank;
 use crate::render::render_lights_reach::ReachScreenLight;
 use crate::render::render_objects::Halo3LevelObjects;
 use blam_tags::math::real_math::cross;
 use blam_tags::math::real_math::unit_or_unchanged as normalize;
+use blam_sim::objects::object_functions::live::Shown;
 use blam_sim::objects::object_lights_reach::{AttachedLit, AttachedLightCounts, ReachLightMethod, ReachLitLight, cheap_exposure_ratio};
 use blam_tags::tag_file_backends::TagSource;
 
@@ -57,11 +59,21 @@ pub fn screen_light_of(lit: &ReachLitLight, up: [f32; 3]) -> Option<ReachScreenL
         attenuation: lit.attenuation,
         power: lit.falloff_power,
         frustum,
-        near_fading: 0.0,
+        near_fading: lit.near_fading,
+        owner: None,
+        place: Some(place_of(lit, forward)),
+        live: None,
     })
 }
 
-/// Every attached light of `objects` that shines at rest (the engine's
+/// What the clusters list `lit`, which shines along `forward`, by: a
+/// frustum's bounds stand on its apex, and it is looked for at the light.
+fn place_of(lit: &ReachLitLight, forward: [f32; 3]) -> ReachLightPlace {
+    let [end, _, cutoff, _] = lit.attenuation;
+    ReachLightPlace::new(lit.position, lit.origin, forward, lit.frustum.then(|| 2.0 * cutoff.clamp(-1.0, 1.0).acos()), end, ReachLightRank::Tag(lit.priority))
+}
+
+/// Every attached light of `objects` that shines as the level plays (the engine's
 /// `object_lights_reach::reach_attached_lights`), as the level's
 /// screen-space lights. The third list: the `Inline` lights of the objects'
 /// started effects (REACH-FX-AUDIT), for the level's inline
@@ -73,40 +85,52 @@ pub fn reach_attached_lights(host: &crate::host::Host, objects: &Halo3LevelObjec
     let (lights, counts) = blam_sim::objects::object_lights_reach::reach_attached_lights(objects, &reader, level);
     let mut out = Vec::new();
     let mut inline = Vec::new();
-    for light in lights {
-        match light {
-            AttachedLit::Cheap { lit, near_fading } => out.push(cheap_screen_light(&lit, near_fading)),
-            AttachedLit::EffectPart { lit, up } => match lit.method {
-                ReachLightMethod::Inline => inline.push(simple_light_of(&lit, up)),
-                _ => out.extend(screen_light_of(&lit, up)),
-            },
-            AttachedLit::Attached { lit, up } => out.extend(screen_light_of(&lit, up)),
-        }
+    for (object, light) in lights {
+        let owner = Some(object);
+        let made = match light {
+            AttachedLit::Cheap { lit, near_fading } => Some(following(cheap_screen_light(&lit.first, near_fading), lit)),
+            AttachedLit::EffectPart { lit, up } if lit.first.method == ReachLightMethod::Inline => {
+                let made = simple_light_of(&lit.first, up);
+                inline.push(crate::render::render_lights_reach::ReachSimpleLight { owner, live: lit.map(|lit| lit.color).live, ..made });
+                None
+            }
+            AttachedLit::EffectPart { lit, up } | AttachedLit::Attached { lit, up } => screen_light_of(&lit.first, up).map(|made| following(made, lit)),
+        };
+        out.extend(made.map(|light| ReachScreenLight { owner, ..light }));
     }
     (out, counts, inline)
+}
+
+/// `made` of `lit`'s first, changing as `lit` does.
+fn following(mut made: ReachScreenLight, lit: Shown<ReachLitLight>) -> ReachScreenLight {
+    let brighter = if lit.first.cheap { cheap_exposure_ratio() } else { 1.0 };
+    made.live = lit.map(move |lit| ReachLightNow { color: lit.color.map(|channel| channel * brighter), attenuation: lit.attenuation }).live;
+    made
 }
 
 /// An effect's `Inline` light as an entry of the level's inline list
 /// (`simple_lights`): its place, forward, up and colour, its cone, its
 /// `attenuation end`/`start` as the inline far bounds (`simple_light_rows`'
-/// reading of `ReachLitLight::range`). It joins the `stli` inline lights
-/// nearest first, unfaded: how `build_simple_light_draw_list` ranks dynamic
-/// lights against the level's is not traced.
+/// reading of `ReachLitLight::range`). It joins the `stli` inline lights by
+/// its tag's priority, unfaded.
 fn simple_light_of(lit: &ReachLitLight, up: [f32; 3]) -> crate::render::render_lights_reach::ReachSimpleLight {
     let [end, start] = lit.range;
     let [_, _, cutoff, ratio] = lit.attenuation;
+    let forward = normalize(lit.forward);
     crate::render::render_lights_reach::ReachSimpleLight {
         bsp: 0,
         instance: u32::MAX,
         position: lit.position,
-        forward: normalize(lit.forward),
+        forward,
         up: normalize(up),
         color: lit.color,
         cone: [cutoff, ratio, lit.falloff_power],
         far: [start, end],
         fade_out: f32::INFINITY,
-        fade_start: f32::INFINITY,
         spot: lit.frustum,
+        owner: None,
+        place: place_of(lit, forward),
+        live: None,
     }
 }
 
@@ -130,6 +154,9 @@ pub fn cheap_screen_light(lit: &ReachLitLight, near_fading: f32) -> ReachScreenL
         power: lit.falloff_power,
         frustum: None,
         near_fading,
+        owner: None,
+        place: None,
+        live: None,
     }
 }
 
@@ -162,7 +189,8 @@ pub mod tests {
             rotation: [row(up, cot / height), row(left, cot), forward],
             range: [5.0, 1.0],
             cheap: false,
-            near_fading: 0.0,
+            near_fading: 2.0,
+            priority: Some((1.0, 0.5)),
         };
         let made = screen_light_of(&lit, up).expect("screen space");
         let [tangent, aspect] = made.frustum.expect("a frustum");
@@ -171,8 +199,16 @@ pub mod tests {
         assert_eq!(made.attenuation, lit.attenuation);
         assert_eq!(made.color, lit.color);
         assert!(made.specular);
+        let place = made.place.expect("a light datum");
+        assert_eq!(place.point, lit.position, "looked for at the light, not its apex");
+        assert_eq!(place.rank, ReachLightRank::Tag(lit.priority));
+        assert_eq!(crate::render::render_lights_reach::light_fade(&made, [4.0, 0.0, 0.0]), Some(0.5), "near fading from there too: three away");
+        let rim = 2.5 / 0.9;
+        assert!((place.bounds.radius - rim).abs() < 1e-3 && (place.bounds.center[0] - rim).abs() < 1e-3, "the cone's, from the apex: {place:?}");
         let sphere = ReachLitLight { frustum: false, rotation: [up, left, forward], ..lit };
-        assert!(screen_light_of(&sphere, up).expect("a sphere").frustum.is_none());
+        let made = screen_light_of(&sphere, up).expect("a sphere");
+        assert!(made.frustum.is_none());
+        assert_eq!(made.place.map(|place| place.bounds.radius), Some(5.0));
         let inline = ReachLitLight { method: ReachLightMethod::Inline, ..lit };
         assert!(screen_light_of(&inline, up).is_none());
     }
@@ -282,10 +318,12 @@ pub mod tests {
             range: [2.0, 0.0],
             cheap: true,
             near_fading: 0.0,
+            priority: None,
         };
         let light = cheap_screen_light(&lit, 4.0);
         assert_eq!(light.color, [4.0, 2.0, 0.0]);
         assert_eq!(light.position, [10.0, 0.0, 0.0]);
+        assert!(light.place.is_none(), "no cluster lists it");
         assert_eq!(light_fade(&light, [8.0, 0.0, 0.0]), None, "within the closeup distance: not added");
         assert!((light_fade(&light, [4.0, 0.0, 0.0]).unwrap() - 0.5).abs() < 1e-6, "halfway: six from it");
         assert_eq!(light_fade(&light, [-10.0, 0.0, 0.0]), Some(1.0), "full past twice it");
@@ -316,7 +354,8 @@ pub mod tests {
         assert!(counts.effect_cheap >= 5, "the fires place cheap lights: {}", counts.effect_cheap);
         let cheap: Vec<_> = lights.iter().filter(|l| l.color.iter().any(|c| *c > 0.0) && l.frustum.is_none() && l.instance == u32::MAX && l.near_fading >= 0.0).collect();
         assert!(cheap.len() >= counts.effect_cheap);
-        assert_eq!(lights.len(), counts.lit_scales.len() + counts.cheap + counts.effect_cheap + counts.effect_lights - inline.len(), "control: tag lights counted apart");
+        let still = lights.iter().filter(|light| light.shines(0.0)).count() + inline.iter().filter(|light| light.at(0.0).is_some()).count();
+        assert_eq!(still, counts.lit_scales.len() + counts.cheap + counts.effect_cheap + counts.effect_lights, "control: tag lights counted apart");
         assert!(lights.iter().all(|l| l.attenuation[0] > 0.0));
 
         let Some((courtyard, source)) = kit_objects(blam_tags::game::GameId::HaloReach, "levels\\firefight\\ff20_courtyard\\ff20_courtyard") else { return };

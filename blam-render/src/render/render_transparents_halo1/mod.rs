@@ -840,6 +840,10 @@ impl CeFedSprites {
 }
 
 impl MaterialPasses for CeFedSprites {
+    fn corner_stride(&self, _: EntryName) -> Option<usize> {
+        Some(RECORD_FLOATS * 4)
+    }
+
     fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
         (entry == self.entry).then(|| PassRef {
             vertex: self.vertex.id(),
@@ -942,6 +946,10 @@ impl CeSpriteSlot {
 }
 
 impl MaterialPasses for CeSpriteSlot {
+    fn corner_stride(&self, _: EntryName) -> Option<usize> {
+        Some(RECORD_FLOATS * 4)
+    }
+
     /// None for a slot the frame deals no run.
     fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
         if entry != self.entry {

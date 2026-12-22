@@ -66,6 +66,7 @@ use crate::rasterizer::hlsl_constant_mapping_gen3::HALF_LENS;
 use crate::rasterizer::hlsl_constant_mapping_gen3::camera_to_world;
 use crate::rasterizer::hlsl_constant_mapping_gen3::plain_frame_values;
 use crate::rasterizer::hlsl_constant_mapping_gen3::view_projection;
+use crate::render::views::render_object_view::FrameUniforms;
 use blam_sim::objects::damage_reach::gen3_bound_sphere;
 use blam_sim::objects::damage_reach::gen3_shield_quantities;
 use blam_sim::objects::damage_reach::gen3_shield_showing;
@@ -94,8 +95,8 @@ use crate::render::render_mesh::MeshId;
 use crate::render::render_mesh::MeshPart;
 use crate::render::render_mesh::PartKind;
 use crate::render::render_instance::PickId;
-use crate::render::render_objects::RegionMask;
-use crate::render::render_scene::Scene;
+use crate::render::render_objects::{MeshSortNodes, RegionMask};
+use crate::render::render_scene::{ObjectSortPose, Scene};
 use crate::render::render_mesh::SortPoint;
 use crate::render::render_visibility::VisibleSet;
 use crate::render::views::object_view_reach::split_by_node_maps;
@@ -401,6 +402,8 @@ fn read_method(reader: &TagLoader, material: &RenderModelMaterial) -> Result<Ren
 /// An object preview's model as a scene of Halo 3 materials.
 pub struct Halo3ObjectScene {
     pub scene: Scene,
+    /// The pose the parts' sort points follow, given each bake.
+    sort_pose: Option<Arc<ObjectSortPose>>,
     /// Each scene material, with the preview material it draws.
     pub materials: Vec<(usize, Arc<Halo3Material>)>,
     /// What was left out, and why.
@@ -516,6 +519,8 @@ pub fn halo3_object_scene_with(
         }
     }
     let mut parts = Vec::new();
+    // The node each part's sort point follows.
+    let mut sort_nodes = Vec::new();
     let mut left_out = 0;
     // A PRT part's own material entry, by (material, slot), after the
     // materials' own (`Halo3PrtPart`).
@@ -555,8 +560,9 @@ pub fn halo3_object_scene_with(
             index_count: batch.index_count,
             material: drawn,
             kind: if blended { PartKind::Transparent } else { PartKind::Opaque },
-            sort: batch.sort_position.map(|place| SortPoint { position: place.point, farther: place.farther, plane: None }),
+            sort: batch.sort_position.map(|place| SortPoint::of_batch(place, None)),
         });
+        sort_nodes.push(batch.sort_position.map(|place| place.node));
     }
     if left_out > 0 {
         notes.push(format!("{left_out} visible batches have no Halo 3 material and are left out"));
@@ -609,7 +615,7 @@ pub fn halo3_object_scene_with(
     let prt_own = prt_entries.iter().map(|&(material, _, entry)| MaterialEntry {
         passes: Arc::new(Halo3PrtPart { material: Arc::clone(&materials[material.0 as usize].1), entry }),
     });
-    let scene = Scene {
+    let mut scene = Scene {
         meshes: vec![MeshEntry { desc: mesh }],
         instances: vec![Instance {
             mesh: MeshId(0),
@@ -627,7 +633,8 @@ pub fn halo3_object_scene_with(
         bounds,
         moving: Default::default(),
     };
-    Ok(Halo3ObjectScene { scene, materials, notes, node_slots: slots, prt_parts, camo_sorted, cloth })
+    let sort_pose = scene.pose_sort_points(0, sort_nodes, frame.bones.clone());
+    Ok(Halo3ObjectScene { scene, sort_pose, materials, notes, node_slots: slots, prt_parts, camo_sorted, cloth })
 }
 
 /// The PRT coefficients as the stream's bytes: nine little-endian floats a
@@ -707,6 +714,9 @@ impl Halo3ObjectScene {
     /// [`Self::bake_lit`] with `self_shadow` in place of the frame's own
     /// (the self shadow gate's bias measurement).
     pub fn bake_shadowed(&self, frame: &ModelGpuFrame, size: [u32; 2], lights: &Arc<[Halo3PassLight]>, self_shadow: Option<Halo3SelfShadow>) {
+        if let Some(pose) = &self.sort_pose {
+            pose.bake(frame.bones.clone());
+        }
         // Where the featured frame keeps what the object hides, when it
         // draws camo (`Halo3ObjectFeatures::of`'s rule).
         let shadowed = frame.self_shadow && self.materials.iter().any(|(_, material)| material.casts_self_shadow());
@@ -719,16 +729,21 @@ impl Halo3ObjectScene {
         let reach: [f32; 3] = std::array::from_fn(|axis| high[axis] - center[axis]);
         let radius = (reach[0] * reach[0] + reach[1] * reach[1] + reach[2] * reach[2]).sqrt();
         let pose = frame.bones.as_deref().cloned().unwrap_or_default();
+        let reuse = self.materials.len() > 1 && !crate::render::render::frame_caches_off("campaign_object_view");
+        let camera = || (view_projection(&frame.camera), view_matrix(frame), camera_to_world(frame));
+        let shared_camera = reuse.then(camera);
+        let mut frame_uniforms = FrameUniforms::new(reuse);
         for (index, material) in &self.materials {
             let globals = material
                 .uniform_names()
                 .into_iter()
-                .filter_map(|name| object_global(frame, name, size).map(|value| (name.to_owned(), value)))
+                .filter_map(|name| frame_uniforms.value(name, |name| object_global(frame, name, size)).map(|value| (name.to_owned(), value)))
                 .collect();
+            let (view_projection, view, camera_to_world) = shared_camera.unwrap_or_else(camera);
             let values = Halo3ObjectValues {
-                view_projection: view_projection(&frame.camera),
-                view: view_matrix(frame),
-                camera_to_world: camera_to_world(frame),
+                view_projection,
+                view,
+                camera_to_world,
                 pose: pose.clone(),
                 transform: None,
                 change_colors: frame.change_colors_of(*index),
@@ -825,6 +840,8 @@ pub const IDENTITY_FRAME: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1
 /// meshes.build(scene, model, regions))`.
 pub struct Halo3ObjectMeshes<'a> {
     source: &'a TagSource,
+    /// The level load's pinned tags and document overrides, when composing.
+    tag_provider: Option<&'a blam_sim::tag_files::BackendTags>,
     shaders: &'a mut Halo3Shaders,
     depth: DepthConvention,
     lights: Option<Arc<[Halo3ObjectLight]>>,
@@ -833,6 +850,8 @@ pub struct Halo3ObjectMeshes<'a> {
     /// The level view whose atmosphere and exposure the materials take
     /// ([`Self::with_level`]); none in the object view.
     level: Option<Arc<crate::render::views::render_player_view::Halo3LevelState>>,
+    /// Build the fade's `stipple` pre-pass ([`Self::with_fade`]).
+    stipple: bool,
     names: Option<std::rc::Rc<blam_tags::text::TagNameIndex>>,
     /// Each render model loaded, by path (once, whatever masks its
     /// placements draw), or `None` where it did not load.
@@ -854,6 +873,8 @@ pub struct Halo3ObjectMeshes<'a> {
     /// Each material built, for the tests to read its entries.
     #[cfg(any(test, feature = "test-support"))]
     built: Vec<(MaterialId, Arc<Halo3Material>)>,
+    /// The nodes the unposed meshes' parts sort by.
+    sort_nodes: MeshSortNodes,
 }
 
 /// A render model as the object preview loads it, and its vertices and
@@ -866,6 +887,33 @@ struct LoadedModel {
     /// The vertex colour stream ([`vertex_color_bytes`]) when a mesh is
     /// flagged `mesh has vertex color`.
     vertex_colors: Option<Arc<[u8]>>,
+}
+
+#[cfg(test)]
+#[test]
+fn halo3_object_meshes_read_the_level_snapshot() {
+    use blam_sim::tag_files::{BackendTags, TagLoadError};
+    use blam_tags::TagFile;
+    use blam_tags::game::GameId;
+
+    for (game, layout) in [(GameId::Halo3, "halo3_mcc"), (GameId::Halo3Odst, "halo3odst_mcc")] {
+        let definitions_root = blam_tags::test_kits::definitions_root();
+        let edited = Arc::new(TagFile::new(definitions_root.join(layout).join("render_model.json")).unwrap());
+        let error = TagLoadError::Unreadable("objects/broken.render_model".into(), "invalid tag header".to_owned());
+        let provider = BackendTags::documents_only(game)
+            .with_shared_document("render_model", r"objects\edited", Arc::clone(&edited))
+            .with_read_failure("render_model", r"objects\broken", error.clone());
+        let source = TagSource::LooseFolder { root: provider.tags().to_owned(), game: Some(game), definitions_root };
+        let host = crate::host::test_host();
+        let mut shaders = Halo3Shaders::new(&host, &source);
+        let meshes = Halo3ObjectMeshes::new(&host, &source, &mut shaders, DepthConvention::Direct, None).with_tag_provider(&provider);
+
+        let first = meshes.read_render_model(r"objects\edited").expect("the document needs no file");
+        let second = meshes.read_render_model("OBJECTS/EDITED").expect("the same snapshot entry");
+        assert!(Arc::ptr_eq(&first, &edited) && Arc::ptr_eq(&first, &second));
+        assert_eq!(meshes.read_render_model(r"objects\broken").err().unwrap(), error.to_string());
+        assert_eq!(provider.reads(), [r"render_model:objects\edited", "render_model:OBJECTS/EDITED", r"render_model:objects\broken"]);
+    }
 }
 
 /// The preview's vertex colours as the stream's bytes: three little-endian
@@ -937,11 +985,13 @@ impl<'a> Halo3ObjectMeshes<'a> {
     pub fn new(host: &crate::host::Host, source: &'a TagSource, shaders: &'a mut Halo3Shaders, depth: DepthConvention, lights: Option<Arc<[Halo3ObjectLight]>>) -> Self {
         Self {
             source,
+            tag_provider: None,
             shaders,
             depth,
             lights,
             objects: None,
             level: None,
+            stipple: false,
             names: None,
             models: HashMap::new(),
             materials: HashMap::new(),
@@ -951,7 +1001,20 @@ impl<'a> Halo3ObjectMeshes<'a> {
             resolve_caches: crate::host::resolve_caches(source),
             #[cfg(any(test, feature = "test-support"))]
             built: Vec::new(),
+            sort_nodes: MeshSortNodes::default(),
         }
+    }
+
+    /// The nodes the unposed meshes' parts sort by, for the level's turning
+    /// devices ([`crate::render::render_objects::sort_turning_devices`]).
+    pub(crate) fn sort_nodes(&self) -> &MeshSortNodes {
+        &self.sort_nodes
+    }
+
+    /// Read render model tags from the same snapshot as the placement metadata.
+    pub(crate) fn with_tag_provider(mut self, provider: &'a blam_sim::tag_files::BackendTags) -> Self {
+        self.tag_provider = Some(provider);
+        self
     }
 
     /// Every material built reads each level object's change colours,
@@ -965,6 +1028,13 @@ impl<'a> Halo3ObjectMeshes<'a> {
     /// method fogs) and exposure (`Halo3Material::set_level`).
     pub fn with_level(mut self, state: Arc<crate::render::views::render_player_view::Halo3LevelState>) -> Self {
         self.level = Some(state);
+        self
+    }
+
+    /// Every opaque material built has what `fade` draws its objects with
+    /// (ODST's `stipple` pre-pass; Halo 3's needs no pass of its own).
+    pub fn with_fade(mut self, fade: &crate::render::views::render_player_view::ObjectFadeStipple) -> Self {
+        self.stipple = matches!(fade, crate::render::views::render_player_view::ObjectFadeStipple::Prepass(Some(_)));
         self
     }
 
@@ -1018,7 +1088,7 @@ impl<'a> Halo3ObjectMeshes<'a> {
             self.names = Some(std::rc::Rc::new(names));
         }
         let names = self.names.clone().expect("loaded above");
-        let tag = blam_tags::TagFile::read(root.join(format!("{path}.render_model").replace('\\', "/"))).map_err(|error| error.to_string())?;
+        let tag = self.read_render_model(path)?;
         let key = format!("{path}.render_model");
         let entry = blam_tags::tag_file_backends::TagEntry {
             display_path: key.clone(),
@@ -1039,6 +1109,13 @@ impl<'a> Halo3ObjectMeshes<'a> {
             vertex_colors: vertex_color_bytes(&data.model),
             preview: Arc::clone(&data.model),
         }))
+    }
+
+    fn read_render_model(&self, path: &str) -> Result<Arc<blam_tags::TagFile>, String> {
+        match self.tag_provider {
+            Some(provider) => provider.read_tag_shared("render_model", path).map_err(|error| error.to_string()),
+            None => self.resolve_reader.load_once(path, "render_model", *b"mode").map_err(|error| error.to_string()),
+        }
     }
 
     /// The scene materials of `wanted` (preview material indices of `preview`)
@@ -1068,7 +1145,7 @@ impl<'a> Halo3ObjectMeshes<'a> {
             // A decal part draws: its pre-lighting pass in the level's
             // object albedo decals (`level_frame::OBJECT_ALBEDO_DECALS_STAGE`),
             // a post-lighting one as its lit pass.
-            let extras = Halo3MaterialExtras { vertex_color: colored, decals: true, ..Halo3MaterialExtras::default() };
+            let extras = Halo3MaterialExtras { vertex_color: colored, decals: true, stipple: self.stipple, ..Halo3MaterialExtras::default() };
             let made = resolved
                 .gen3
                 .clone()
@@ -1144,6 +1221,8 @@ impl<'a> Halo3ObjectMeshes<'a> {
         // own with the colour stream bound (a pass draws only a mesh of its
         // layout).
         let (mut parts, mut colored_parts) = (Vec::new(), Vec::new());
+        // The node each part's sort point follows.
+        let (mut nodes, mut colored_nodes) = (Vec::new(), Vec::new());
         for (batch, colored) in batches {
             let Some(material) = preview.materials.get(usize::from(batch.material_index)) else { continue };
             let Some(Some((id, blended))) = self.materials.get(&(material.shader_path.clone(), colored)).copied() else { continue };
@@ -1152,14 +1231,20 @@ impl<'a> Halo3ObjectMeshes<'a> {
                 index_count: batch.index_count,
                 material: id,
                 kind: if blended { PartKind::Transparent } else { PartKind::Opaque },
-                sort: batch.sort_position.map(|place| SortPoint { position: place.point, farther: place.farther, plane: None }),
+                sort: batch.sort_position.map(|place| SortPoint::of_batch(place, pose)),
             };
-            if colored { colored_parts.push(part) } else { parts.push(part) }
+            let (parts, nodes) = if colored { (&mut colored_parts, &mut colored_nodes) } else { (&mut parts, &mut nodes) };
+            parts.push(part);
+            nodes.push(batch.sort_position.map_or(0, |place| place.node));
         }
         let mut meshes = Vec::new();
-        for (parts, streams) in [(parts, Vec::new()), (colored_parts, loaded.vertex_colors.iter().map(|bytes| vertex_color_stream(Some(Arc::clone(bytes)))).collect())] {
+        for (parts, nodes, streams) in [(parts, nodes, Vec::new()), (colored_parts, colored_nodes, loaded.vertex_colors.iter().map(|bytes| vertex_color_stream(Some(Arc::clone(bytes)))).collect())] {
             if parts.is_empty() {
                 continue;
+            }
+            let mesh = MeshId(scene.meshes.len() as u32);
+            if pose.is_none() {
+                self.sort_nodes.record(mesh, &parts, nodes);
             }
             scene.meshes.push(MeshEntry {
                 desc: MeshDesc {
@@ -1171,7 +1256,7 @@ impl<'a> Halo3ObjectMeshes<'a> {
                     bounds,
                 },
             });
-            meshes.push((MeshId(scene.meshes.len() as u32 - 1), IDENTITY_FRAME));
+            meshes.push((mesh, IDENTITY_FRAME));
         }
         self.stats.meshes += started.elapsed();
         Ok(meshes)

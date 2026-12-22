@@ -30,7 +30,8 @@ pub fn depth_format(gpu: &Gpu) -> wgpu::TextureFormat {
 /// One frame's targets.
 pub struct SceneTargets {
     pub size: [u32; 2],
-    /// The scene's linear HDR accumulation, in the resolved format.
+    /// The scene's linear light accumulation, in the resolved format
+    /// ([`FrameDesc::hdr_format`]): Halo 3's and ODST's holds 0..1.
     pub hdr: GpuTexture,
     /// [`DEPTH_FORMAT`].
     pub depth: GpuTexture,
@@ -48,11 +49,13 @@ impl SceneTargets {
 
     /// Allocate the exact HDR format requested, without a fallback.
     ///
-    /// Panics for anything other than `Rgba16Float` or device-capable
-    /// `Rg11b10Ufloat`. Use [`Self::for_frame`] to resolve the frame's preference.
+    /// Panics for anything other than `Rgba16Float`, Halo 3's and ODST's
+    /// `Rgba8UnormSrgb` (which every device draws into and blends) or
+    /// device-capable `Rg11b10Ufloat`. Use [`Self::for_frame`] to resolve the
+    /// frame's preference.
     pub fn new_with_hdr(gpu: &Gpu, size: [u32; 2], hdr: wgpu::TextureFormat) -> Self {
         match hdr {
-            HDR_FORMAT => {}
+            HDR_FORMAT | wgpu::TextureFormat::Rgba8UnormSrgb => {}
             wgpu::TextureFormat::Rg11b10Ufloat => {
                 assert!(gpu.packed_hdr_targets(), "this device does not support Rg11b10Ufloat HDR targets");
             }

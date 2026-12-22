@@ -6,12 +6,12 @@
 //!
 //! | # | Stage | Here |
 //! |---|---|---|
-//! | 1 | clear depth, albedo, normal | the albedo stage's clear, and the single-pass stage's (which runs first) |
+//! | 1 | clear depth, albedo, normal | surfaces 16 and 17 clear before either lighting path |
 //! | 2 | z prepass (`shadow_generate`, opaque) | [`Z_PREPASS`], depth only: the structure's shader, terrain and mux parts (objects not yet) |
-//! | 4 | single-pass lighting: decorators, imposters, objects, sky 0, far instances | [`SINGLE_PASS`] into the accumulation and normal, laying depth |
+//! | 4 | single-pass lighting: decorators, imposters, objects, sky 0, far instances | into the shared albedo and normal surfaces, laying depth |
 //! | 5 | albedo: structure, objects, sky 1, decals | [`ALBEDO`] into albedo and normal |
-//! | 7 | shadow mask | the mask target cleared white; per-caster stages at [`ReachSlot::ShadowMask`] |
-//! | 8 | mask onto single-pass output | [`ReachSlot::MaskApply`] (explicit 144) |
+//! | 7 | shadow mask | clear to neutral R/A; per-caster and SSAO stages at [`ReachSlot::ShadowMask`] |
+//! | 8 | mask onto single-pass output | explicit 144 reads mask and albedo, overwrites accumulation |
 //! | 9 | static lighting: objects, structure, sky 2, decals | [`STATIC_LIGHTING`], depth tested, not written |
 //! | 10 | dynamic lights | [`ReachSlot::Lights`] |
 //! | 11 | water | [`ReachSlot::Water`] |
@@ -27,11 +27,10 @@
 //! on them (digest section 1a); the distance rule is the scene builder's
 //! (which entry it hands an instance), not this table's.
 //!
-//! Formats: albedo `RGBA8`, normal `R10G10B10A2` (3-reach-carryover.md
-//! section 5.1), the shadow mask `RGBA8`, the scene copy `RGBA16F`, the fog
-//! table `RGBA16F` at 256². The accumulation is the executor's HDR target
-//! (`RGBA16F`), where the game's is `R11G11B10F`: wider, and nothing reads
-//! its alpha in the game (the composite reads it only where nothing drew).
+//! Sapien promotes both views of surface 16 to sRGB
+//! (`0x1423D2BF0`, `0x140B82960` → `0x140B82490` → `0x140BBE570`).
+//! Normal is `RGB10A2`, shadow mask `RGBA8`, and surface 15 defaults
+//! to `R11G11B10_FLOAT`, with `RGBA16F` on devices without packed HDR.
 
 #[cfg(test)]
 use std::sync::Arc;
@@ -43,7 +42,9 @@ use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_states::StencilKey;
+use crate::rasterizer::rasterizer_stipple_reach::{SINGLE_PASS_BITS, WHOLE_LEVEL};
 use crate::render::render_instance::DrawableTags;
+use crate::render::render_lightmap_shadows_reach::{single_pass_mask_apply_shader, single_pass_mask_apply_stage};
 use crate::render_methods::render_method_submit::EntryName;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::ClearValues;
@@ -78,13 +79,14 @@ pub const STATIC_LIGHTING: EntryName = EntryName("reach_static_lighting");
 /// "Transparent structure parts draw `static_*` as pass 2").
 pub const TRANSPARENT: EntryName = EntryName("reach_transparent");
 
-/// The albedo target (frame target 0, as Halo 3's level frame keeps it).
+/// Surface 16: forward colour and the two-pass albedo, with sRGB RTV and SRV.
 pub const ALBEDO_TARGET: TargetRef = TargetRef::Frame(0);
-/// The normal target (1).
+/// Surface 17: encoded normal and its two-bit material alpha.
 pub const NORMAL_TARGET: TargetRef = TargetRef::Frame(1);
 /// The screen shadow mask (2).
 pub const SHADOW_MASK_TARGET: TargetRef = TargetRef::Frame(2);
-/// The scene copy water and refraction read (`accum_resolve_camo`) (3).
+/// The alternate accumulation water and refraction read (frame target 3).
+/// Its direct copies take the selected surface-15 format.
 pub const SCENE_COPY_TARGET: TargetRef = TargetRef::Frame(3);
 /// The fog table (4).
 pub const FOG_TABLE_TARGET: TargetRef = TargetRef::Frame(4);
@@ -134,7 +136,7 @@ pub const BLOOM_MINI_SIZE: [u32; 2] = [18, 11];
 pub fn frame_targets() -> Vec<TargetDesc> {
     let bloom = |name, size| TargetDesc { name, format: wgpu::TextureFormat::Rgba16Float, size: Some(size) };
     vec![
-        TargetDesc { name: "albedo", format: wgpu::TextureFormat::Rgba8Unorm, size: None },
+        TargetDesc { name: "albedo", format: wgpu::TextureFormat::Rgba8UnormSrgb, size: None },
         TargetDesc { name: "normal", format: wgpu::TextureFormat::Rgb10a2Unorm, size: None },
         TargetDesc { name: "shadow_mask", format: wgpu::TextureFormat::Rgba8Unorm, size: None },
         TargetDesc { name: "scene_copy", format: wgpu::TextureFormat::Rgba16Float, size: None },
@@ -155,14 +157,12 @@ pub fn frame_targets() -> Vec<TargetDesc> {
 /// number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ReachSlot {
-    /// After single-pass lighting (4): decorators, imposters.
+    /// Start of single-pass lighting (4): decorators, then imposters.
     SinglePass,
     /// After albedo (5): decals into albedo and normal.
     Albedo,
     /// Stage 7: per casting root object into the mask, SSAO.
     ShadowMask,
-    /// Stage 8: the mask onto the single-pass output.
-    MaskApply,
     /// After static lighting (9): lit decals.
     StaticLighting,
     /// Stage 10.
@@ -183,14 +183,14 @@ pub enum ReachSlot {
 
 /// The stencil modes Reach's frame draws with, as MCC's
 /// `g_stencil_mode_settings` (M `0x142030680`, 3-reach-carryover appendix A)
-/// holds them, both faces alike; the reference is the stage's
-/// (`StageDesc::stencil_reference`, `set_stencil_mode_with_value`'s value).
+/// holds them, both faces alike; the stage supplies the reference unless
+/// the material overrides it (structure draws among objects).
 /// Mode 0 and any mode not listed: no stencil.
 ///
 /// - 9 (decorators, instance imposters): always, pass replace, write 0xA0.
 /// - 10 (`c_decal_system` render, `sub_14019A950`): not equal, read 0x20:
 ///   decals stay off what set bit 5 (objects).
-/// - 16 (an object's render model, `sub_14089C690` from
+/// - 16 (structure and objects, `sub_14089C690` from
 ///   `c_object_renderer::setup_per_object_render_state` M `0x140885320`):
 ///   greater on the fade bits (read 0x07), pass replace, write 0xF8.
 /// - 20 (the inverted stipple, `rasterizer_stipple_set_fade_byte` X
@@ -219,7 +219,7 @@ pub fn reach_stencil_mode(mode: u8) -> StencilKey {
 /// 0x20 (`setup_per_object_render_state` passes 32; 0xA0 only in pass 6)
 /// and the fade bits of a whole object, `(255·3 + 253) / 254 & 7` = 4
 /// (`sub_14089C690`).
-pub const OBJECT_STENCIL_REFERENCE: u32 = 0x20 | 4;
+pub const OBJECT_STENCIL_REFERENCE: u32 = 0x20 | WHOLE_LEVEL;
 
 /// The reference object albedo decals test mode 31 against.
 pub const OBJECT_DECAL_STENCIL_REFERENCE: u32 = 0x80;
@@ -261,7 +261,15 @@ pub const SORTED_TRANSPARENTS_SELECT: DrawableTags = DrawableTags(TRANSPARENTS_S
 pub const REACH_SKY_TRANSPARENTS_STAGE: &str = "sky transparents";
 
 pub(crate) fn draw(name: &'static str, targets: TargetSet, pass: PassFilter, entry: EntryName) -> StageDesc {
-    StageDesc { name, kind: StageKind::Draw, targets, select: Select { tags: LEVEL_TAGS, pass }, entry, ..StageDesc::default() }
+    // MCC 0x18025379C, 0x180253704, 0x180253818: forward draws stamp
+    // 0xA0. Albedo and static lighting mark objects with 0x20 and clear
+    // it on structure (StructureMaterial::stencil_reference).
+    let stencil_reference = match entry {
+        SINGLE_PASS | SINGLE_PASS_FAR => SINGLE_PASS_BITS | WHOLE_LEVEL,
+        ALBEDO | STATIC_LIGHTING => OBJECT_STENCIL_REFERENCE,
+        _ => 0,
+    };
+    StageDesc { name, kind: StageKind::Draw, targets, select: Select { tags: LEVEL_TAGS, pass }, entry, stencil_reference, ..StageDesc::default() }
 }
 
 /// Reach's level frame (see the module doc), compositing with `composite`
@@ -285,55 +293,74 @@ pub fn reach_level_frame_with_bloom(composite: ShaderId, layers: Vec<(ReachSlot,
 fn level_frame(composite: ShaderId, mut layers: Vec<(ReachSlot, StageDesc)>, bloom: Option<&ReachBloomChain>) -> FrameDesc {
     let depth = Some(TargetRef::Depth);
     let set = |color: Vec<TargetRef>, inputs: Vec<TargetRef>| TargetSet { color, depth, inputs };
+    let gbuffer = || set(vec![ALBEDO_TARGET, NORMAL_TARGET], Vec::new());
+    let clear_color = |name, target, color| StageDesc {
+        name,
+        kind: StageKind::Clear,
+        targets: TargetSet { color: vec![target], ..TargetSet::default() },
+        clear: Some(ClearValues { color: Some(color), depth: None, stencil: None }),
+        ..StageDesc::default()
+    };
     let mut take = |slot: ReachSlot| -> Vec<StageDesc> {
         let (here, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut layers).into_iter().partition(|(at, _)| *at == slot);
         layers = rest;
         here.into_iter().map(|(_, stage)| stage).collect()
     };
+    const HALF_BYTE: f64 = 128.0 / 255.0;
+    // Initial targets in Sapien 0x140B40B60: the albedo to its global
+    // 0x145574310, which starts at ARGB 0 and nothing writes; the normal to
+    // the literal ARGB FF8080FF, whose alpha is a material input.
     let mut stages = vec![
+        clear_color("clear albedo first", ALBEDO_TARGET, [0.0; 4]),
+        clear_color("clear normal first", NORMAL_TARGET, [HALF_BYTE, HALF_BYTE, 1.0, 1.0]),
         StageDesc {
             clear: Some(ClearValues { color: None, depth: Some(DEPTH_CLEAR), stencil: Some(0) }),
             order: DrawOrder::FrontToBack,
             ..draw("z prepass", set(Vec::new(), Vec::new()), PassFilter::Opaque, Z_PREPASS)
         },
+    ];
+    stages.extend(take(ReachSlot::SinglePass));
+    // MCC 0x1408371C0: decorators and imposters, forward objects, sky
+    // mode 0, then structure. Mandatory and distance-selected structure
+    // passes select disjoint parts within that last phase.
+    stages.extend([
         StageDesc {
-            clear: Some(ClearValues { color: Some([0.0; 4]), depth: None, stencil: None }),
-            ..draw("single pass", set(vec![TargetRef::Hdr, NORMAL_TARGET], Vec::new()), PassFilter::Opaque, SINGLE_PASS)
+            select: Select { tags: DrawableTags::OBJECT, pass: PassFilter::Opaque },
+            ..draw("single pass objects", gbuffer(), PassFilter::Opaque, SINGLE_PASS)
+        },
+        StageDesc {
+            select: Select { tags: DrawableTags::SKY, pass: PassFilter::Opaque },
+            ..draw("single pass sky", gbuffer(), PassFilter::Opaque, SINGLE_PASS)
+        },
+        StageDesc {
+            select: Select { tags: DrawableTags::STRUCTURE.union(DrawableTags::INSTANCE), pass: PassFilter::Opaque },
+            ..draw("single pass", gbuffer(), PassFilter::Opaque, SINGLE_PASS)
         },
         // The far instances' parts (the single-pass iterator draws them
         // with the structure, reach_tag_test 0x140809DC0); nothing selected
         // until a view hands it its set.
         StageDesc {
             select: Select { tags: DrawableTags(0), pass: PassFilter::Opaque },
-            ..draw("single pass far", set(vec![TargetRef::Hdr, NORMAL_TARGET], Vec::new()), PassFilter::Opaque, SINGLE_PASS_FAR)
+            ..draw("single pass far", gbuffer(), PassFilter::Opaque, SINGLE_PASS_FAR)
         },
-    ];
-    stages.extend(take(ReachSlot::SinglePass));
-    stages.push(StageDesc {
-        name: "clear albedo first",
-        kind: StageKind::Clear,
-        targets: TargetSet { color: vec![ALBEDO_TARGET], depth: None, inputs: Vec::new() },
-        clear: Some(ClearValues { color: Some([0.0; 4]), depth: None, stencil: None }),
-        ..StageDesc::default()
-    });
-    // No clear: the normal target keeps what the single-pass stage wrote.
-    // Objects stamp their stencil bit here (mode 16 at the object value).
-    stages.push(StageDesc { stencil_reference: OBJECT_STENCIL_REFERENCE, ..draw("albedo", set(vec![ALBEDO_TARGET, NORMAL_TARGET], Vec::new()), PassFilter::Opaque, ALBEDO) });
+    ]);
+    // Albedo and decals use the same surfaces without clearing the
+    // surviving forward pixels (Sapien 0x140B72E20).
+    stages.push(draw("albedo", gbuffer(), PassFilter::Opaque, ALBEDO));
     stages.extend(take(ReachSlot::Albedo));
-    stages.push(StageDesc {
-        name: "shadow mask",
-        kind: StageKind::Clear,
-        targets: TargetSet { color: vec![SHADOW_MASK_TARGET], depth: None, inputs: Vec::new() },
-        clear: Some(ClearValues { color: Some([1.0; 4]), depth: None, stencil: None }),
-        ..StageDesc::default()
-    });
+    // The default MCC rain path sets up this mask even on a dry map with
+    // no casters or SSAO (Sapien 0x140B73B90 → 0x140B411A0). R/A are
+    // neutral, so 144 still transfers surface 16 to surface 15.
+    stages.push(clear_color("shadow mask", SHADOW_MASK_TARGET, [1.0, HALF_BYTE, HALF_BYTE, 1.0]));
     stages.extend(take(ReachSlot::ShadowMask));
-    stages.extend(take(ReachSlot::MaskApply));
+    let resolve = single_pass_mask_apply_shader();
+    stages.push(single_pass_mask_apply_stage(SHADOW_MASK_TARGET, resolve.id()));
     // The game's order (`DrawOrder::ClusterTwoPass`): an alpha-tested card's
     // lit pass shades its whole quad, and the surface behind, drawn after it,
     // takes those pixels back.
     stages.push(StageDesc {
-        depth_read_only: true,
+        // Z mode 1: the material disables depth writes. Keep the stencil
+        // attachment writable for the post-lighting decal test.
         order: DrawOrder::ClusterTwoPass,
         ..draw("static lighting", set(vec![TargetRef::Hdr], Vec::new()), PassFilter::Opaque, STATIC_LIGHTING)
     });
@@ -367,7 +394,7 @@ fn level_frame(composite: ShaderId, mut layers: Vec<(ReachSlot, StageDesc)>, blo
         state_override: Some(crate::render::views::object_view::composite_state()),
         ..StageDesc::default()
     });
-    FrameDesc { targets: frame_targets(), stages, shaders: Vec::new() }
+    FrameDesc { targets: frame_targets(), stages, shaders: vec![resolve] }
 }
 
 #[cfg(test)]
@@ -378,6 +405,27 @@ mod tests {
 
     fn names(frame: &FrameDesc) -> Vec<&'static str> {
         frame.stages.iter().map(|stage| stage.name).collect()
+    }
+
+    #[test]
+    fn only_pending_mesh_draws_can_be_cancelled_by_late_occlusion() {
+        use crate::effects::decals::{DECAL_ALBEDO_ENTRY, DECAL_BUMP_ENTRY, DECAL_LIT_ENTRY};
+        use crate::rasterizer::rasterizer_stipple_reach::FADED_PASSES;
+        use crate::render::render_visibility_reach::occlusion::History;
+        use crate::structures::structure_instance_imposters_reach::imposter_stage;
+        let frame = reach_level_frame(ShaderId(1), Vec::new());
+        for (name, base, faded, _) in FADED_PASSES {
+            let stage = frame.stages.iter().find(|s| s.name == name && s.entry == base).unwrap();
+            assert_eq!(History::mesh_stage(stage.entry), Some(base == Z_PREPASS));
+            assert_eq!(History::mesh_stage(faded), Some(base == Z_PREPASS));
+        }
+        let imposter = imposter_stage(&Default::default(), Vec::new());
+        assert_eq!(History::mesh_stage(imposter.entry), None);
+        let transparent = frame.stages.iter().find(|s| s.entry == TRANSPARENT).unwrap();
+        assert_eq!(History::mesh_stage(transparent.entry), Some(false));
+        for entry in [DECAL_ALBEDO_ENTRY, DECAL_BUMP_ENTRY, DECAL_LIT_ENTRY] {
+            assert_eq!(History::mesh_stage(entry), None, "{entry:?} completes the wall's appearance");
+        }
     }
 
     /// CAVE-SUN: Reach's exposure surface weights the lower screen as MCC's
@@ -431,21 +479,38 @@ mod tests {
         assert_ne!(green, crate::render::screen_postprocess::EXPOSURE_WEIGHTS.to_vec(), "control: Halo 3's weights differ");
     }
 
-    /// The game's order: prepass, single pass before albedo (4 before 5),
-    /// the mask cleared before static lighting, transparents far to near,
-    /// the composite last reading the accumulation and depth.
+    /// MCC's end-to-end surface route even on a dry frame without casters:
+    /// initial clears, shared forward/albedo MRT, 144 into accumulation,
+    /// then static lighting, transparents and composite.
     #[test]
     fn the_table_follows_the_games_order() {
         let frame = reach_level_frame(ShaderId(3), Vec::new());
         assert_eq!(
             names(&frame),
-            ["z prepass", "single pass", "single pass far", "clear albedo first", "albedo", "shadow mask", "static lighting", REACH_SKY_TRANSPARENTS_STAGE, "transparents", "composite"]
+            [
+                "clear albedo first", "clear normal first", "z prepass", "single pass objects", "single pass sky",
+                "single pass", "single pass far", "albedo", "shadow mask", "reach mask onto single pass",
+                "static lighting", REACH_SKY_TRANSPARENTS_STAGE, "transparents", "composite",
+            ]
         );
         let stage = |name: &str| frame.stages.iter().find(|stage| stage.name == name).unwrap();
         assert_eq!(stage("single pass").entry, SINGLE_PASS);
-        assert_eq!(stage("albedo").targets.color, [ALBEDO_TARGET, NORMAL_TARGET]);
-        assert!(stage("albedo").clear.is_none(), "the normal target keeps the single-pass stage's");
-        assert!(stage("static lighting").depth_read_only && stage("transparents").depth_read_only);
+        assert_eq!(stage("single pass objects").select.tags, DrawableTags::OBJECT);
+        assert_eq!(stage("single pass sky").select.tags, DrawableTags::SKY);
+        assert_eq!(stage("single pass").select.tags, DrawableTags::STRUCTURE.union(DrawableTags::INSTANCE));
+        for name in ["single pass objects", "single pass sky", "single pass", "single pass far", "albedo"] {
+            assert_eq!(stage(name).targets.color, [ALBEDO_TARGET, NORMAL_TARGET]);
+            assert!(stage(name).clear.is_none(), "{name} preserves earlier pixels of both surfaces");
+        }
+        assert_eq!(stage("clear albedo first").clear.and_then(|clear| clear.color), Some([0.0; 4]), "transparent black: a pixel nothing covers transfers no light");
+        assert_eq!(stage("clear normal first").clear.and_then(|clear| clear.color), Some([128.0 / 255.0, 128.0 / 255.0, 1.0, 1.0]));
+        assert_eq!(stage("shadow mask").clear.and_then(|clear| clear.color), Some([1.0, 128.0 / 255.0, 128.0 / 255.0, 1.0]));
+        let resolve = stage("reach mask onto single pass");
+        assert_eq!(resolve.targets.inputs, [SHADOW_MASK_TARGET, ALBEDO_TARGET]);
+        assert_eq!(resolve.targets.color, [TargetRef::Hdr]);
+        assert!(frame.shaders.iter().any(|shader| Some(shader.id()) == resolve.kind.full_screen_shader()));
+        assert!(!stage("static lighting").depth_read_only, "static lighting writes stencil");
+        assert!(stage("transparents").depth_read_only);
         assert!(!stage("albedo").depth_read_only, "albedo lays depth");
         assert_eq!(stage("transparents").order, DrawOrder::BackToFront);
         assert_eq!(stage("composite").targets.inputs, [TargetRef::Hdr, TargetRef::Depth]);
@@ -484,23 +549,68 @@ mod tests {
             vec![(ReachSlot::Water, layer("water")), (ReachSlot::Albedo, layer("decals")), (ReachSlot::Albedo, layer("decals 2")), (ReachSlot::SinglePass, layer("decorators"))],
         );
         let at = |name| names(&frame).iter().position(|known| *known == name).unwrap();
-        assert!(at("single pass") < at("decorators") && at("decorators") < at("albedo"));
+        assert!(at("z prepass") < at("decorators") && at("decorators") < at("single pass objects"));
+        assert!(at("single pass objects") < at("single pass sky") && at("single pass sky") < at("single pass far") && at("single pass far") < at("albedo"));
         assert!(at("albedo") < at("decals") && at("decals") < at("decals 2") && at("decals 2") < at("shadow mask"));
         assert!(at("static lighting") < at("water") && at("water") < at("transparents"));
     }
 
-    /// The targets' formats are the game's (albedo RGBA8, normal
+    /// The targets' formats are the game's (albedo sRGB, normal
     /// R10G10B10A2), each its own texture, the fog table its own size.
     #[test]
     fn targets_are_the_games_formats() {
         let frame = reach_level_frame(ShaderId(3), Vec::new());
         let formats = TargetFormats::scene(&frame);
-        assert_eq!(formats.of(ALBEDO_TARGET), Some(wgpu::TextureFormat::Rgba8Unorm));
+        assert_eq!(formats.of(ALBEDO_TARGET), Some(wgpu::TextureFormat::Rgba8UnormSrgb));
         assert_eq!(formats.of(NORMAL_TARGET), Some(wgpu::TextureFormat::Rgb10a2Unorm));
+        assert_eq!(formats.of(SHADOW_MASK_TARGET), Some(wgpu::TextureFormat::Rgba8Unorm));
         assert_eq!(frame.target_size(4, [800, 600]), Some([FOG_TABLE_SIDE; 2]));
         assert_eq!(frame.target_size(0, [800, 600]), Some([800, 600]));
-        let ordinals = frame.target_ordinals([800, 600]);
-        assert_ne!(ordinals[0], ordinals[2], "albedo and the mask share a format but not a texture");
+        assert_ne!(formats.of(ALBEDO_TARGET), formats.of(SHADOW_MASK_TARGET), "only albedo decodes sRGB");
+    }
+
+    #[test]
+    fn reach_resolve_overwrites_accumulation_with_the_two_input_transfer() {
+        use crate::cache::{ResourceCaches, cache_budget::Budget};
+        use crate::rasterizer::{SceneTargets, read_back_hdr};
+        use crate::render::{render::draw_until_ready, render_scene::Scene, render_visibility::VisibleSet};
+        use blam_sim::render::render_view::View;
+        use wgpu::TextureFormat;
+
+        let Some(gpu) = crate::harness::device::gpu_for("reach_resolve_overwrites_accumulation_with_the_two_input_transfer") else { return };
+        let view = View { size: [4, 4], ..View::default() };
+        let mut frame = reach_level_frame(ShaderId(1), Vec::new());
+        let resolve = frame.stages.iter().find(|stage| stage.name == "reach mask onto single pass").expect("explicit 144").clone();
+        let clear = |target, color| StageDesc {
+            kind: StageKind::Clear,
+            targets: TargetSet { color: vec![target], ..TargetSet::default() },
+            clear: Some(ClearValues { color: Some(color), depth: None, stencil: None }),
+            ..StageDesc::default()
+        };
+        let mut caches = ResourceCaches::new(gpu, Budget { limit_bytes: u64::MAX });
+        let mut formats = vec![TextureFormat::Rgba16Float];
+        if gpu.packed_hdr_targets() {
+            formats.push(TextureFormat::Rg11b10Ufloat);
+        }
+        for format in formats {
+            let targets = SceneTargets::new_with_hdr(gpu, view.size, format);
+            let alpha = if format == TextureFormat::Rg11b10Ufloat { 0x3c00 } else { 0x1c00 }; // 1 or 1/256
+            for (mask, red) in [([1.0, 0.5, 0.5, 1.0], 0x3c00), ([0.0, 0.0, 0.0, 1.0], 0x3800)] {
+                frame.stages = vec![
+                    clear(ALBEDO_TARGET, [1.0, 0.0, 0.0, 1.0]),
+                    clear(SHADOW_MASK_TARGET, mask),
+                    // A different prior HDR value distinguishes overwrite
+                    // from either omission or the old multiplying blend.
+                    clear(TargetRef::Hdr, [0.0, 1.0, 0.0, 1.0]),
+                    resolve.clone(),
+                ];
+                let stats = draw_until_ready(gpu, &frame, &Scene::default(), &VisibleSet::default(), &mut caches, &view, &targets);
+                assert!(stats.errors.is_empty() && stats.draws_waiting == 0, "{format:?} {mask:?}: {stats:?}");
+                let pixels = read_back_hdr(gpu, &targets.hdr);
+                assert_eq!(pixels.len(), 4 * 4 * 4);
+                assert!(pixels.as_chunks::<4>().0.iter().all(|pixel| *pixel == [red, 0, 0, alpha]), "{format:?} {mask:?}: {pixels:?}");
+            }
+        }
     }
 
     /// The stencil as Reach runs it, simulated with the modes' states: an
@@ -543,7 +653,19 @@ mod tests {
         assert!(passes(decals, 0x20, write(StencilKey::NONE, OBJECT_STENCIL_REFERENCE, 0)), "control: no stamp, the decal lands");
         assert!(passes(reach_stencil_mode(31), OBJECT_DECAL_STENCIL_REFERENCE, stamped), "object decals land on the object");
         let frame = reach_level_frame(ShaderId(3), Vec::new());
-        assert_eq!(frame.stages.iter().find(|s| s.name == "albedo").map(|s| s.stencil_reference), Some(OBJECT_STENCIL_REFERENCE));
+        for stage in &frame.stages {
+            match stage.entry {
+                ALBEDO | STATIC_LIGHTING => assert_eq!(stage.stencil_reference, 0x24),
+                SINGLE_PASS | SINGLE_PASS_FAR => assert_eq!(stage.stencil_reference, 0xA4),
+                _ => {}
+            }
+        }
+        for pattern in 0..4 {
+            let covered = write(object, SINGLE_PASS_BITS | WHOLE_LEVEL, pattern);
+            assert!(!passes(decals, 0x20, covered));
+            assert!(passes(object, WHOLE_LEVEL, covered));
+            assert_eq!(write(object, WHOLE_LEVEL, covered), pattern, "a nearer wall replaces only the surface bits");
+        }
     }
 
     /// The chain in the game's order (`ReachBloom::build`): each pass's

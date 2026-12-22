@@ -1,12 +1,12 @@
 //! A flare's parameters for a frame: its view, occlusion and reflections.
 
 use crate::effects::lens_flares_halo4::{
-    H4FlareAt, H4FlareDraw, H4FlareView, H4OcclusionPatch, H4OcclusionRule, H4Reflection,
-    H4ReflectionColor, H4ReflectionDraw, OCCLUSION_PIXELS, SMALLEST,
+    H4FlareAt, H4FlareDraw, H4FlareView, H4LensFlare, H4OcclusionPatch, H4OcclusionRule, H4Reflection,
+    H4ReflectionColor, H4ReflectionDraw, OCCLUSION_PIXELS,
 };
 #[cfg(any(test, feature = "test-support"))]
-use crate::effects::lens_flares_halo4::{FEWEST_SAMPLES, MINIMUM_VISIBLE};
-use crate::effects::lens_flares::corona_rotation;
+use crate::effects::lens_flares_halo4::{FEWEST_SAMPLES, MINIMUM_VISIBLE, SMALLEST};
+use crate::effects::lens_flares::{FlareColorCurve, FlareQuad, corona_rotation, screen_angle};
 use crate::objects::object_functions::{FunctionValues, object_value};
 use crate::effects::lens_flares::OcclusionOffset;
 use blam_tags::math::real_math::{dot, unit_unless_under_micro};
@@ -16,13 +16,12 @@ use blam_tags::math::periodic_functions::transition_function_evaluate;
 use std::f32::consts::PI;
 use std::sync::Arc;
 use crate::game::game_rules::SimRules;
-use crate::objects::lights::Halo3Lights;
-use crate::objects::object_placement::LevelObjects;
-use crate::render::render_lens_flares::{FlareOwner, FlareSource, Halo3FlareTag, Halo3Flares, halo3_flare_sources};
-use crate::render::render_lens_flares_reach::{FlareRide, push_object_light_flares, reach_flare_tag_at};
+use crate::render::render_lens_flares::{FlareOwner, FlareSource, Halo3Flares};
 use crate::scenario::scenario_level_assembly_halo4::{Halo4AttachedAtFlag, cone_forward};
-use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::BackendTags;
+
+mod level;
+pub use level::{EffectVisibility, H4LevelFlareSource, H4LevelFlareSources, h4_level_flare_sources};
 
 /// `LensFlareEvaluateParameters`' result (`s_lens_flare_render_parameters`).
 #[derive(Debug, Clone, PartialEq)]
@@ -46,64 +45,93 @@ struct FlarePlaced {
     center: [f32; 2],
 }
 
-impl H4FlareAt {
-    pub fn inputs(&self) -> impl Iterator<Item = &str> {
-        let flare = &self.flare;
-        let curves = [&flare.time_color, &flare.age_color]
-            .into_iter()
-            .flatten()
-            .map(|curve| curve.input.as_str());
-        [self.scale_by.as_str(), self.secondary_by.as_str()]
-            .into_iter()
-            .chain(curves)
-    }
+/// One live emitter, before projection. `time` is the flare's clock; `age`
+/// is the separate input to its age curves.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct H4FlareInput {
+    pub position: [f32; 3],
+    pub forward: [f32; 3],
+    pub scale: f32,
+    pub tint: [f32; 3],
+    pub time: f32,
+    pub age: f32,
+    /// Only an object's direct `lens` attachment can name object functions
+    /// in its colour curves. A light or effect on the same object cannot.
+    pub object_attached: bool,
+    /// `Some` identifies an effect emitter and says whether it autofades.
+    pub effect_autofades: Option<bool>,
+}
 
-    pub fn animates(&self) -> bool {
-        let flare = &self.flare;
-        let moving = |function: &Option<Arc<TagFunction>>| {
-            function
-                .as_ref()
-                .is_some_and(|function| function.as_constant().is_none())
-        };
-        moving(&flare.time_brightness)
-            || moving(&flare.time_rotation)
-            || flare
-                .time_color
-                .as_ref()
-                .is_some_and(|curve| curve.runs_on_the_clock(true))
-    }
-
-    /// `render_object_attachments`' `lens` and `lens_flares_create_internal`
-    /// (X360 0x83AE7FC8): the scale both attachment functions give it, and
-    /// the tint, brought down to at most 1 with the excess taken into the
-    /// scale. None while the scale is off.
-    fn created(
-        &self,
-        values: Option<&FunctionValues>,
-        change_colors: &[[f32; 3]; 4],
-    ) -> Option<(f32, [f32; 3])> {
-        let mut scale =
-            object_value(values, &self.scale_by) * object_value(values, &self.secondary_by);
-        if scale <= 0.0 {
+impl H4FlareInput {
+    fn project(self, view: &H4FlareView<'_>) -> Option<FlarePlaced> {
+        if self.scale <= 0.0 {
             return None;
         }
-        let mut tint = self
-            .change_color
-            .and_then(|channel| change_colors.get(channel))
-            .copied()
-            .unwrap_or([1.0; 3]);
+        let (center, _) = (view.project)(self.position)?;
+        let mut tint = self.tint;
+        let mut scale = self.scale;
         let most = tint.iter().copied().fold(0.0, f32::max);
         if most > 1.0 {
             tint = tint.map(|channel| channel / most);
             scale *= most;
         }
-        // `pixel32`: the tint is stored as bytes.
-        Some((
+        // H4 Sapien 0x140C2CC30, H2AMP 0x140C2BDC0: age attenuates an
+        // effect's external tint, not its radius or the reflection's own hot
+        // centre term. Every flare's tint is then packed into bytes that
+        // drop the fraction (0x1404FB5E0, H2AMP 0x1404F9770).
+        let fade = if self.effect_autofades == Some(true) { 1.0 - self.age } else { 1.0 };
+        let tint = tint.map(|channel| ((channel * fade).clamp(0.0, 1.0) * 255.0).trunc() / 255.0);
+        Some(FlarePlaced {
             scale,
-            tint.map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() / 255.0),
-        ))
+            tint,
+            position: self.position,
+            forward: self.forward,
+            center,
+        })
+    }
+}
+
+impl H4FlareAt {
+    pub fn inputs(&self) -> impl Iterator<Item = &str> {
+        [self.scale_by.as_str(), self.secondary_by.as_str()]
+            .into_iter()
+            .chain(self.flare.color_inputs())
     }
 
+    pub fn animates(&self) -> bool {
+        self.flare.animates(true, false)
+    }
+
+    /// `render_object_attachments`' `lens` and `lens_flares_create_internal`
+    /// (X360 0x83AE7FC8): both attachment functions scale the flare. The
+    /// standalone preview has a clock but no effect-event age.
+    pub fn input(
+        &self,
+        values: Option<&FunctionValues>,
+        change_colors: &[[f32; 3]; 4],
+        bones: Option<&[[f32; 4]]>,
+        time: f32,
+    ) -> H4FlareInput {
+        let (position, forward) = posed_on(self.node, self.position, self.forward, bones);
+        let tint = self
+            .change_color
+            .and_then(|channel| change_colors.get(channel))
+            .copied()
+            .unwrap_or([1.0; 3]);
+        H4FlareInput {
+            position,
+            forward: unit_unless_under_micro(forward),
+            scale: object_value(values, &self.scale_by) * object_value(values, &self.secondary_by),
+            tint,
+            time,
+            age: 0.0,
+            object_attached: true,
+            effect_autofades: None,
+        }
+    }
+}
+
+impl H4LensFlare {
     /// `LensFlareEvaluateParameters` (X360 0x83AE9730) for `reflection`, at
     /// visibility `opacity`, the flare's centre at `placed.center` on screen.
     fn parameters(
@@ -113,7 +141,7 @@ impl H4FlareAt {
         opacity: f32,
         values: Option<&FunctionValues>,
         view: &H4FlareView<'_>,
-        time: f32,
+        input: H4FlareInput,
     ) -> Option<H4FlareParameters> {
         let FlarePlaced {
             scale,
@@ -122,7 +150,8 @@ impl H4FlareAt {
             forward,
             center,
         } = placed;
-        let flare = &*self.flare;
+        let flare = self;
+        let H4FlareInput { time: clock, age, object_attached, .. } = input;
         let to_flare: [f32; 3] = std::array::from_fn(|axis| position[axis] - view.eye[axis]);
         let depth = dot(view.forward, to_flare);
         let to_center: [f32; 3] =
@@ -137,20 +166,9 @@ impl H4FlareAt {
         if begin != end && depth < end {
             brightness *= ((depth - begin) / (end - begin)).clamp(0.0, 1.0);
         }
-        if flare.cutoff > SMALLEST {
-            let angle = dot(forward, to_eye).clamp(-1.0, 1.0).acos();
-            if angle > flare.cutoff {
-                brightness = 0.0;
-            } else if flare.cutoff > flare.falloff {
-                brightness *= 1.0
-                    - ((angle - flare.falloff) / (flare.cutoff - flare.falloff)).clamp(0.0, 1.0);
-            }
-        }
+        let angle = dot(forward, to_eye).clamp(-1.0, 1.0).acos();
+        brightness *= flare.rules.cone.share(flare.falloff, flare.cutoff, angle);
         brightness *= opacity;
-        // `CurrentDissolveAmount`: game time. An unsynchronized flare's own
-        // offset (a checksum of its slot) is not reproduced.
-        let clock = time;
-        let age = 0.0;
         if let Some(function) = &flare.time_brightness {
             brightness *= function.evaluate(clock, 0.0);
         }
@@ -160,22 +178,19 @@ impl H4FlareAt {
         if brightness <= 0.0 {
             return None;
         }
+        let frame = view.frame();
         let mut corona = corona_rotation(
             flare.rotation_function,
             flare.rotation_scale,
             position,
             forward,
-            &view.frame(),
+            &frame,
         );
-        let left = view.right.map(|axis| -axis);
-        // [inferred, as Halo 3's: the projection's +56, +68 and +80 are its
-        // forward, left and up.]
-        let screen_angle = dot(to_flare, view.forward).atan2(dot(to_flare, left));
         let mut tint3 = [1.0; 3];
         for (curve, input) in [(&flare.time_color, clock), (&flare.age_color, age)] {
             if let Some(curve) = curve {
-                // Every Halo 4 flare is an object's attachment.
-                let color = curve.at(input, true, values);
+                // Named inputs, when the emitter has an owner, override the clock.
+                let color = curve.at(input, object_attached, values);
                 tint3 = std::array::from_fn(|channel| tint3[channel] * color[channel]);
             }
         }
@@ -214,10 +229,10 @@ impl H4FlareAt {
             color = std::array::from_fn(|channel| color[channel] * tint[channel]);
         }
         if reflection.flags.rotate_from_center {
-            rotation += screen_angle;
+            rotation += screen_angle(to_flare, &frame);
         }
         if reflection.flags.radius_by_occlusion {
-            radius *= (opacity * 0.5 + 0.5).clamp(0.0, 1.0);
+            radius *= flare.rules.occluded_radius(opacity);
         }
         if reflection.flags.radius_by_distance {
             radius *= depth;
@@ -234,30 +249,22 @@ impl H4FlareAt {
         })
     }
 
-    fn placed(&self, bones: Option<&[[f32; 4]]>) -> ([f32; 3], [f32; 3]) {
-        let (position, forward) = posed_on(self.node, self.position, self.forward, bones);
-        (position, unit_unless_under_micro(forward))
-    }
-
     /// `lens_flare_render_occlusion` (X360 0x83AE82E0): the occlusion
     /// reflection's quad facing the eye, sized by the inner share, pushed
     /// along the offset direction; none for a flare that tests nothing or
     /// shows nothing to test.
     pub fn occlusion_patch(
         &self,
+        input: H4FlareInput,
         values: Option<&FunctionValues>,
-        change_colors: &[[f32; 3]; 4],
-        bones: Option<&[[f32; 4]]>,
         view: &H4FlareView<'_>,
-        time: f32,
     ) -> Option<H4OcclusionPatch> {
-        let flare = &*self.flare;
+        let flare = self;
         if flare.flags.no_occlusion_test || flare.flags.first_person_only {
             return None;
         }
-        let (scale, tint) = self.created(values, change_colors)?;
-        let (position, forward) = self.placed(bones);
-        let (center, _) = (view.project)(position)?;
+        let placed = input.project(view)?;
+        let FlarePlaced { position, forward, .. } = placed;
         let depth = dot(
             view.forward,
             std::array::from_fn(|axis| position[axis] - view.eye[axis]),
@@ -268,22 +275,17 @@ impl H4FlareAt {
             .occlusion_reflection
             .and_then(|at| flare.reflections.get(at))
             .or(flare.reflections.last())?;
-        let placed = FlarePlaced {
-            scale,
-            tint,
-            position,
-            forward,
-            center,
-        };
-        let parameters = self.parameters(reflection, placed, opacity, values, view, time)?;
+        let parameters = self.parameters(reflection, placed, opacity, values, view, input)?;
+        let rule = flare.rules.occlusion_box;
+        let stretch = if rule.keeps_aspect { reflection.aspect } else { [1.0; 2] };
         // `LensFlareProjectBillboard` at radius 1: the half size in pixels,
         // before the projection's own scale.
         let half = [
-            0.5 * view.viewport[0] / depth,
-            0.5 * view.viewport[1] / depth,
+            0.5 * view.viewport[0] * stretch[0] / depth,
+            0.5 * view.viewport[1] * stretch[1] / depth,
         ];
         let across = ((2.0 * half[0] + 2.0 * half[1]) / OCCLUSION_PIXELS).clamp(0.0, 1.0);
-        let share = if flare.flags.simple_occlusion_box {
+        let share = if rule.always_simple || flare.flags.simple_occlusion_box {
             flare.inner_scale
         } else {
             flare.inner_scale + (1.0 - flare.inner_scale) * (1.0 - across)
@@ -295,13 +297,13 @@ impl H4FlareAt {
         ];
         let expected = (2.5 * 2.0 * half[0] * 2.0 * half[1]).max(1.0);
         // The quad's own frame: facing the eye, upright on the screen, turned
-        // by the flare's rotation when it asks.
-        let (sine, cosine) = if flare.flags.rotate_occlusion_box {
+        // counterclockwise by the flare's rotation when it asks (H3 Sapien
+        // 0x140838810, H4 Sapien 0x140C2AC80).
+        let (sine, cosine) = if rule.always_turned || flare.flags.rotate_occlusion_box {
             parameters.rotation.sin_cos()
         } else {
             (0.0, 1.0)
         };
-        let left = view.right.map(|axis| -axis);
         let toward_viewer =
             unit_unless_under_micro(std::array::from_fn(|axis| view.eye[axis] - position[axis]));
         let offset = match flare.offset_direction {
@@ -311,16 +313,29 @@ impl H4FlareAt {
         };
         let corners =
             [[-1.0, -1.0], [-1.0, 1.0], [1.0, 1.0], [1.0, -1.0]].map(|[x, y]: [f32; 2]| {
-                let (x, y) = (x * radius, y * radius);
+                let (x, y) = (x * radius * stretch[0], y * radius * stretch[1]);
                 let (x, y) = (x * cosine - y * sine, x * sine + y * cosine);
                 std::array::from_fn(|axis| {
                     position[axis]
-                        + left[axis] * x
+                        + view.right[axis] * x
                         + view.up[axis] * y
                         + offset[axis] * flare.occlusion_offset
                 })
             });
         Some(H4OcclusionPatch { corners, expected })
+    }
+}
+
+impl H4FlareAt {
+    pub fn occlusion_patch(
+        &self,
+        values: Option<&FunctionValues>,
+        change_colors: &[[f32; 3]; 4],
+        bones: Option<&[[f32; 4]]>,
+        view: &H4FlareView<'_>,
+        time: f32,
+    ) -> Option<H4OcclusionPatch> {
+        self.flare.occlusion_patch(self.input(values, change_colors, bones, time), values, view)
     }
 
     /// `lens_flares_render`' share of the patch seen, from the samples that
@@ -357,90 +372,26 @@ impl H4FlareAt {
         if visibility <= MINIMUM_VISIBLE || flare.flags.first_person_only {
             return Vec::new();
         }
-        let Some((scale, tint)) = self.created(values, change_colors) else {
-            return Vec::new();
-        };
-        let (position, forward) = self.placed(bones);
-        let mut draws = Vec::new();
-        let mut opacity = visibility;
-        for reflection in &flare.reflections {
-            // Each reflection eases the last one's opacity, unless the flare
-            // turns that feedback off.
-            let from = if flare.flags.no_opacity_feedback {
-                visibility
-            } else {
-                opacity
-            };
-            opacity = transition_function_evaluate(flare.falloff_function, from);
-            if opacity <= SMALLEST {
-                continue;
-            }
-            let Some((center, _)) = (view.project)(position) else {
-                continue;
-            };
-            let placed = FlarePlaced {
-                scale,
-                tint,
-                position,
-                forward,
-                center,
-            };
-            let Some(parameters) = self.parameters(reflection, placed, opacity, values, view, time)
-            else {
-                continue;
-            };
-            let Some((at, focal)) = (view.project)(parameters.position) else {
-                continue;
-            };
-            let depth = dot(
-                view.forward,
-                std::array::from_fn(|axis| parameters.position[axis] - view.eye[axis]),
-            );
-            let size = [
-                reflection.aspect[0] * parameters.scale[0] * parameters.radius / depth,
-                reflection.aspect[1] * parameters.scale[1] * parameters.radius / depth,
-            ];
-            let x = if reflection.flags.lock_x {
-                center[0]
-            } else {
-                at[0]
-            };
-            let y = if reflection.flags.lock_y {
-                center[1]
-            } else {
-                at[1]
-            };
-            let [lower, upper] = reflection.offset_bounds;
-            let [r, g, b] = parameters.color;
-            draws.push(H4FlareDraw {
-                image: reflection.image,
-                center_rotation: [x, y, parameters.rotation, 0.0],
-                scale: [size[0], size[1], focal[0], focal[1]],
-                origin_bounds: [center[0], center[1], lower, upper],
-                // World-space axes (flag 0x800) are not read.
-                axes: [1.0, 0.0, 0.0, 1.0],
-                mirror: reflection.flags.mirror,
-                modulation: [
-                    1.0 - reflection.modulation,
-                    reflection.tint_power,
-                    parameters.brightness,
-                    1.0 - reflection.modulation,
-                ],
-                tint: [r, g, b, 1.0],
-                flip: [reflection.flags.flip_u, reflection.flags.flip_v],
-            });
-        }
-        draws
+        let input = self.input(values, change_colors, bones, time);
+        let rule = flare.occlusion_rule();
+        flare
+            .reflections
+            .iter()
+            .enumerate()
+            .filter_map(|(at, reflection)| {
+                let opacity = (0..rule.steps(at))
+                    .fold(visibility, |opacity, _| transition_function_evaluate(rule.falloff_function, opacity));
+                if opacity <= SMALLEST {
+                    return None;
+                }
+                flare.draw(reflection, opacity, input, values, view)
+            })
+            .collect()
     }
 
     /// The rule OF-H4's GPU resolve follows for this flare.
     pub fn occlusion_rule(&self) -> H4OcclusionRule {
-        let flags = self.flare.flags;
-        H4OcclusionRule {
-            falloff_function: self.flare.falloff_function,
-            feedback: !flags.no_opacity_feedback,
-            tests: !flags.no_occlusion_test,
-        }
+        self.flare.occlusion_rule()
     }
 
     pub fn reflection_count(&self) -> usize {
@@ -449,10 +400,7 @@ impl H4FlareAt {
 
     /// Reflection `reflection`'s image, by `images` place.
     pub fn reflection_image(&self, reflection: usize) -> Option<usize> {
-        self.flare
-            .reflections
-            .get(reflection)
-            .map(|reflection| reflection.image)
+        self.flare.reflection_image(reflection)
     }
 
     /// `lens_flare_render_internal`'s reflections at opacity 1, each by its
@@ -466,195 +414,137 @@ impl H4FlareAt {
         view: &H4FlareView<'_>,
         time: f32,
     ) -> Vec<H4ReflectionDraw> {
-        let flare = &*self.flare;
-        if flare.flags.first_person_only {
-            return Vec::new();
+        self.flare.reflection_draws(self.input(values, change_colors, bones, time), values, view)
+    }
+}
+
+impl H4LensFlare {
+    /// The object functions its color curves name, empty for a curve that
+    /// names none.
+    pub fn color_inputs(&self) -> impl Iterator<Item = &str> {
+        [&self.time_color, &self.age_color].into_iter().flatten().map(|curve| curve.input.as_str())
+    }
+
+    /// Whether its own curves change what it draws with time alone:
+    /// `object_attached` lets an object function run its colors instead
+    /// ([`H4FlareInput::object_attached`]), and `ages` that its age runs with
+    /// the clock, as a light's flare's does.
+    pub fn animates(&self, object_attached: bool, ages: bool) -> bool {
+        let moving = |function: &Option<Arc<TagFunction>>| function.as_ref().is_some_and(|function| function.as_constant().is_none());
+        let tinting = |curve: &Option<FlareColorCurve>| curve.as_ref().is_some_and(|curve| curve.runs_on_the_clock(object_attached));
+        moving(&self.time_brightness)
+            || moving(&self.time_rotation)
+            || tinting(&self.time_color)
+            || ages && (moving(&self.age_brightness) || moving(&self.age_rotation) || tinting(&self.age_color))
+    }
+
+    pub fn occlusion_rule(&self) -> H4OcclusionRule {
+        H4OcclusionRule {
+            falloff_function: self.falloff_function,
+            feedback: !self.flags.no_opacity_feedback,
+            transitions: self.rules.transitions,
+            tests: !self.flags.no_occlusion_test,
         }
-        let Some((scale, tint)) = self.created(values, change_colors) else {
-            return Vec::new();
-        };
-        let (position, forward) = self.placed(bones);
-        let Some((center, _)) = (view.project)(position) else {
-            return Vec::new();
-        };
-        let placed = FlarePlaced {
+    }
+
+    pub fn reflection_image(&self, reflection: usize) -> Option<usize> {
+        self.reflections.get(reflection).map(|reflection| reflection.image)
+    }
+
+    /// The draws at opacity 1. The resolve applies occlusion to each reflection.
+    pub fn reflection_draws(
+        &self,
+        input: H4FlareInput,
+        values: Option<&FunctionValues>,
+        view: &H4FlareView<'_>,
+    ) -> Vec<H4ReflectionDraw> {
+        (0..self.reflections.len()).filter_map(|at| self.reflection_draw(at, input, values, view)).collect()
+    }
+
+    /// Reflection `at`'s draw at opacity 1, one of [`Self::reflection_draws`];
+    /// none when it has nothing to draw from this view.
+    pub fn reflection_draw(
+        &self,
+        at: usize,
+        input: H4FlareInput,
+        values: Option<&FunctionValues>,
+        view: &H4FlareView<'_>,
+    ) -> Option<H4ReflectionDraw> {
+        let reflection = self.reflections.get(at).filter(|_| !self.flags.first_person_only)?;
+        Some(H4ReflectionDraw {
+            reflection: at,
+            radius_scalings: if reflection.flags.radius_by_occlusion { self.rules.radius_scalings } else { 0 },
+            draw: self.draw(reflection, 1.0, input, values, view)?,
+        })
+    }
+
+    /// `lens_flare_render_internal`'s constants for `reflection` at `opacity`.
+    fn draw(
+        &self,
+        reflection: &H4Reflection,
+        opacity: f32,
+        input: H4FlareInput,
+        values: Option<&FunctionValues>,
+        view: &H4FlareView<'_>,
+    ) -> Option<H4FlareDraw> {
+        let placed = input.project(view)?;
+        let center = placed.center;
+        let parameters = self.parameters(reflection, placed, opacity, values, view, input)?;
+        let (spot, focal) = (view.project)(parameters.position)?;
+        let depth = dot(
+            view.forward,
+            std::array::from_fn(|axis| parameters.position[axis] - view.eye[axis]),
+        );
+        let size: [f32; 2] = std::array::from_fn(|axis| {
+            reflection.aspect[axis] * parameters.scale[axis] * parameters.radius / depth
+        });
+        let (rotation, scale) = turned_quad(self.rules.quad, size, focal, parameters.rotation);
+        let x = if reflection.flags.lock_x { center[0] } else { spot[0] };
+        let y = if reflection.flags.lock_y { center[1] } else { spot[1] };
+        let [lower, upper] = reflection.offset_bounds;
+        let [r, g, b] = parameters.color;
+        Some(H4FlareDraw {
+            image: reflection.image,
+            pass: reflection.pass,
+            center_rotation: [x, y, rotation, 0.0],
             scale,
-            tint,
-            position,
-            forward,
-            center,
-        };
-        flare
-            .reflections
-            .iter()
-            .enumerate()
-            .filter_map(|(at, reflection)| {
-                let parameters = self.parameters(reflection, placed, 1.0, values, view, time)?;
-                let (spot, focal) = (view.project)(parameters.position)?;
-                let depth = dot(
-                    view.forward,
-                    std::array::from_fn(|axis| parameters.position[axis] - view.eye[axis]),
-                );
-                let size = [
-                    reflection.aspect[0] * parameters.scale[0] * parameters.radius / depth,
-                    reflection.aspect[1] * parameters.scale[1] * parameters.radius / depth,
-                ];
-                let x = if reflection.flags.lock_x {
-                    center[0]
-                } else {
-                    spot[0]
-                };
-                let y = if reflection.flags.lock_y {
-                    center[1]
-                } else {
-                    spot[1]
-                };
-                let [lower, upper] = reflection.offset_bounds;
-                let [r, g, b] = parameters.color;
-                Some(H4ReflectionDraw {
-                    reflection: at,
-                    radius_by_occlusion: reflection.flags.radius_by_occlusion,
-                    draw: H4FlareDraw {
-                        image: reflection.image,
-                        center_rotation: [x, y, parameters.rotation, 0.0],
-                        scale: [size[0], size[1], focal[0], focal[1]],
-                        origin_bounds: [center[0], center[1], lower, upper],
-                        axes: [1.0, 0.0, 0.0, 1.0],
-                        mirror: reflection.flags.mirror,
-                        modulation: [
-                            1.0 - reflection.modulation,
-                            reflection.tint_power,
-                            parameters.brightness,
-                            1.0 - reflection.modulation,
-                        ],
-                        tint: [r, g, b, 1.0],
-                        flip: [reflection.flags.flip_u, reflection.flags.flip_v],
-                    },
-                })
-            })
-            .collect()
+            origin_bounds: [center[0], center[1], lower, upper],
+            // World-space axes (flag 0x800) are not read.
+            axes: [1.0, 0.0, 0.0, 1.0],
+            mirror: reflection.flags.mirror,
+            modulation: [
+                1.0 - reflection.modulation,
+                reflection.tint_power,
+                parameters.brightness,
+                1.0 - reflection.modulation,
+            ],
+            tint: [r, g, b, 1.0],
+            flip: [reflection.flags.flip_u, reflection.flags.flip_v],
+        })
+    }
+}
+
+/// `centerRotation.z` and `flareScale` for a quad of half size `size` at a
+/// depth of 1 under the projection's `focal` scale. The pass sizes a corner
+/// by the first two, turns it clockwise, then scales it by the last two: a
+/// game that turns before it sizes puts the size with the focal scale.
+fn turned_quad(quad: FlareQuad, size: [f32; 2], focal: [f32; 2], rotation: f32) -> (f32, [f32; 4]) {
+    let on_screen = [size[0] * focal[0], size[1] * focal[1]];
+    match quad {
+        FlareQuad::SizedThenTurned => (rotation, [size[0], size[1], focal[0], focal[1]]),
+        FlareQuad::TurnedThenSized => (-rotation, [1.0, 1.0, on_screen[0], on_screen[1]]),
+        FlareQuad::TurnedBackThenSized => (rotation, [1.0, 1.0, on_screen[0], on_screen[1]]),
     }
 }
 
 // ---------------------------------------------------------------------------
-// A level's flares (from Baboon's Halo 4 level flares, which draw them):
-// Halo 4's lens flares in a level (stage 17, [`H4Slot::Flares`]), through
-// Halo 3's flare layer as Reach draws it (`reach::flares::ReachFlares`: the
-// occlusion resolve, a texel per flare, and reflection 0's draw).
-//
-// The sources:
-//
-// - the `structure_meta` `attached lens flares` at their cutscene flags
-//   (`CopyMarkers`, M `0x140162460`; H4-A's
-//   `Halo4LevelAssembly::lens_flares`), facing the flag's forward
-//   ([`super::light_cones::cone_forward`]);
-// - objects' and the sky's `lens_flare` attachments and the `lens_flare`
-//   parts of the effects objects' attachments start (G-FL), as Halo 3's
-//   `halo3_flare_sources` finds them `[inferred for Halo 4]`.
-//
-// The tag is read as Reach's ([`reach_flare_tag`](crate::render::render_lens_flares_reach::reach_flare_tag)): Halo 4's reflections
-// keep Reach's `radius curve` and `brightness curve` (taken at scale 1), and
-// its occlusion box grows from the real `occlusion inner radius scale`
-// toward the whole flare as the flare shrinks on screen unless `use simple
-// occlusion box test` (`lens_flare_render_internal`, MCC `0x1408CF390`, as
-// the GL preview's `h4::flares` reads it: `inner + (1 − inner)(1 −
-// saturate((w + h) / 600))`, the same rule). Halo 4 names the reflection's
-// own map `bitmap override` where Halo 3 says `bitmapOverride`.
-//
-// The draw adds `brightness × exposure` into the lit target, its exposure
-// the executor's header (`scene.constants.view.exposure`), which the compose
-// sets to the level's `E/8` at the starting camera fx (the scene's
-// constants are fixed for a load: a camera moving between camera fx keeps
-// that exposure on its flares) `[deviation, named]`.
-//
-// Not drawn here (the GL preview's `h4::flares` has them for objects):
-// reflections past the first, explicit shader 46's own pixel rule, the
-// near/far fades and the falloff/cutoff cone, the time and age functions.
+// The flares of what a level's `structure_meta` places at its cutscene flags
+// (`h4_level_flare_sources` finds the level's others).
 
 /// The owner a `structure_meta` flag's flare carries: Halo 3's owners name
 /// lights, objects and skies; a flag is none of them, so it is a "sky"
 /// numbered past every sky, `attachment` its place in H4-A's list.
 pub const FLAG_OWNER_SKY: u32 = u32::MAX;
-
-/// A `lens_flare` tag as Halo 3's flare layer draws it, Halo 4's fields in
-/// place of Halo 3's (module doc).
-pub fn halo4_flare_tag(path: &str, root: &blam_tags::TagStruct<'_>) -> Halo3FlareTag {
-    halo4_flare_tag_at(path, root, 1.0)
-}
-
-/// [`halo4_flare_tag`] with the curves taken at `scale`.
-pub fn halo4_flare_tag_at(path: &str, root: &blam_tags::TagStruct<'_>, scale: f32) -> Halo3FlareTag {
-    let mut tag = reach_flare_tag_at(path, root, scale);
-    let reflection = root.field("reflections").and_then(|f| f.as_block()).and_then(|b| b.iter().next());
-    if let Some(own) = reflection.and_then(|r| r.read_tag_ref_path("bitmap override")).filter(|p| !p.is_empty()) {
-        tag.bitmap = Some(own);
-    }
-    tag
-}
-
-/// The source for one flag's flare (tag `tag` in the table).
-pub fn flag_source(flag: &Halo4AttachedAtFlag, place: u32, tag: u32) -> FlareSource {
-    FlareSource {
-        owner: FlareOwner::Sky { sky: FLAG_OWNER_SKY, attachment: place },
-        tag,
-        position: flag.position,
-        forward: cone_forward(flag.facing),
-        tint: [1.0; 3],
-        scale: 1.0,
-    }
-}
-
-/// The level's flares: objects' and the sky's attachments (re-read as Halo
-/// 4's), each `structure_meta` flag's, then the `light`s objects attach
-/// ([`h4_object_light_flares`]); and per source what it rides (`None` but
-/// for an object's light); `sim` the kit's simulation rules.
-///
-/// [`h4_object_light_flares`]: crate::objects::object_lights_halo4::h4_object_light_flares
-pub fn halo4_flare_sources(
-    level: &Level,
-    objects: &LevelObjects,
-    flags: &[Halo4AttachedAtFlag],
-    p: &BackendTags,
-    reader: &crate::tag_files::tag_loader::TagLoader,
-    sim: &SimRules,
-) -> (Halo3Flares, Vec<Option<FlareRide>>) {
-    let mut flares = halo3_flare_sources(level, objects, &Halo3Lights::default(), 0.0, p, sim);
-    for tag in &mut flares.tags {
-        if let Ok(read) = p.read_tag("lens_flare", &tag.path) {
-            *tag = halo4_flare_tag(&tag.path, &read.root());
-        }
-    }
-    for (place, flag) in flags.iter().enumerate() {
-        if flag.tag.group != Some(u32::from_be_bytes(*b"lens")) {
-            continue;
-        }
-        let known = flares.tags.iter().position(|t| t.path.eq_ignore_ascii_case(&flag.tag.path));
-        let tag = match known {
-            Some(known) => known as u32,
-            None => match p.read_tag("lens_flare", &flag.tag.path) {
-                Ok(read) => {
-                    let flare = halo4_flare_tag(&flag.tag.path, &read.root());
-                    if flare.first_person_only {
-                        continue;
-                    }
-                    flares.tags.push(flare);
-                    (flares.tags.len() - 1) as u32
-                }
-                Err(error) => {
-                    flares.warnings.push(format!("lens_flare {}: {error}", flag.tag.path));
-                    continue;
-                }
-            },
-        };
-        if flares.tags.get(tag as usize).is_some_and(|t| t.first_person_only) {
-            continue;
-        }
-        flares.sources.push(flag_source(flag, place as u32, tag));
-    }
-    let mut riding = Vec::new();
-    push_object_light_flares(&mut flares, &mut riding, crate::objects::object_lights_halo4::h4_object_light_flares(objects, reader), p, halo4_flare_tag_at);
-    (flares, riding)
-}
 
 /// The owner's object for a flare of an effect at a `structure_meta` flag:
 /// no object.
@@ -674,32 +564,15 @@ pub fn halo4_effect_flag_flares(flares: &mut Halo3Flares, effects: &[Halo4Attach
             continue;
         }
         let parts = match p.read_tag("effect", &flag.tag.path) {
-            Ok(file) => read_effect_flare_parts(&file.root()),
+            Ok(file) => read_effect_flare_parts(&file.root(), SimRules::of_game(Some(p.game()))),
             Err(error) => {
                 flares.warnings.push(format!("effect {}: {error}", flag.tag.path));
                 continue;
             }
         };
         for (part_index, part) in parts.iter().enumerate() {
-            let known = flares.tags.iter().position(|t| t.path.eq_ignore_ascii_case(&part.flare.path));
-            let tag = match known {
-                Some(known) => known as u32,
-                None => match p.read_tag("lens_flare", &part.flare.path) {
-                    Ok(read) => {
-                        flares.tags.push(halo4_flare_tag(&part.flare.path, &read.root()));
-                        (flares.tags.len() - 1) as u32
-                    }
-                    Err(error) => {
-                        flares.warnings.push(format!("lens_flare {}: {error}", part.flare.path));
-                        continue;
-                    }
-                },
-            };
-            let Some(flare) = flares.tags.get(tag as usize) else { continue };
-            if flare.first_person_only {
-                continue;
-            }
-            let scale = effect_flare_scale(flare.falloff, part.lasts);
+            let Some(tag) = flares.tag(p, &part.flare.path) else { continue };
+            let scale = effect_flare_scale(flares.tags[tag as usize].falloff, part.lasts);
             if scale <= 0.0 {
                 continue;
             }
@@ -710,8 +583,80 @@ pub fn halo4_effect_flag_flares(flares: &mut Halo3Flares, effects: &[Halo4Attach
                 forward: cone_forward(flag.facing),
                 tint: [1.0; 3],
                 scale,
+                sky_follow: None,
+                live: None,
+                functions: None,
             });
         }
+    }
+}
+
+/// For tests: a tested Halo 4 flare with no reflections, fades or curves.
+#[cfg(any(test, feature = "test-support"))]
+pub fn bare_flare() -> H4LensFlare {
+    use crate::effects::lens_flares::{CoronaRotation, FlareRules};
+    H4LensFlare {
+        rules: &FlareRules::HALO4,
+        flags: crate::effects::lens_flares_halo4::H4FlareFlags {
+            rotate_occlusion_box: false,
+            no_occlusion_test: false,
+            first_person_only: false,
+            simple_occlusion_box: false,
+            no_opacity_feedback: false,
+            autofades: true,
+        },
+        falloff: 0.0,
+        cutoff: 0.0,
+        near_fade: [0.0; 2],
+        far_fade: [0.0; 2],
+        occlusion_reflection: None,
+        occlusion_offset: 0.0,
+        offset_direction: OcclusionOffset::None,
+        inner_scale: 0.0,
+        falloff_function: 0,
+        rotation_function: CoronaRotation::None,
+        rotation_scale: 0.0,
+        time_brightness: None,
+        age_brightness: None,
+        time_rotation: None,
+        age_rotation: None,
+        time_color: None,
+        age_color: None,
+        reflections: Vec::new(),
+        images: Vec::new(),
+    }
+}
+
+/// For tests: a white reflection of a flare's first map, a unit in radius
+/// and at full brightness, that shows its map twice over (no modulation).
+#[cfg(any(test, feature = "test-support"))]
+pub fn bare_reflection() -> H4Reflection {
+    use crate::effects::lens_flares::{FlareCurve, FlarePass};
+    H4Reflection {
+        flags: crate::effects::lens_flares_halo4::H4ReflectionFlags {
+            rotate_from_center: false,
+            radius_by_distance: false,
+            radius_by_occlusion: false,
+            ignore_external_color: false,
+            lock_x: false,
+            lock_y: false,
+            proximity_input: false,
+            mirror: false,
+            flip_u: false,
+            flip_v: false,
+        },
+        pass: FlarePass::Upright,
+        image: 0,
+        aspect: [1.0; 2],
+        rotation_offset: 0.0,
+        axis_offset: 0.0,
+        offset_bounds: [0.0; 2],
+        radius: FlareCurve::Bounds([1.0; 2]),
+        scale: [FlareCurve::Bounds([1.0; 2]), FlareCurve::Bounds([1.0; 2])],
+        brightness: FlareCurve::Fraction([1.0; 2]),
+        color: H4ReflectionColor::Constant([1.0; 3]),
+        modulation: 0.0,
+        tint_power: 4.0,
     }
 }
 
@@ -719,57 +664,37 @@ pub fn halo4_effect_flag_flares(flares: &mut Halo3Flares, effects: &[Halo4Attach
 mod tests {
     use super::*;
 
-    /// A flag's flare sits at the flag facing its forward, at scale 1, as
-    /// no light and no object (the control: a turned flag faces elsewhere).
     #[test]
-    fn a_flags_flare_faces_the_flag() {
-        let flag = Halo4AttachedAtFlag {
-            bsp: 0,
-            position: [1.0, 2.0, 3.0],
-            facing: [std::f32::consts::FRAC_PI_2, 0.0, 0.0],
-            tag: blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"lens")), path: "fx\\lens".to_owned() },
+    fn effect_age_fades_only_the_packed_external_tint() {
+        let forward = [1.0, 0.0, 0.0];
+        let view = H4FlareView {
+            eye: [0.0; 3], forward, right: [0.0, -1.0, 0.0], up: [0.0, 0.0, 1.0],
+            viewport: [128.0, 128.0], project: &|_| Some(([0.0; 2], [1.0; 2])),
         };
-        let source = flag_source(&flag, 4, 7);
-        assert_eq!((source.position, source.tag, source.scale), ([1.0, 2.0, 3.0], 7, 1.0));
-        assert!(source.forward[0].abs() < 1e-6 && (source.forward[1] - 1.0).abs() < 1e-6, "yaw 90° faces +y: {:?}", source.forward);
-        assert_eq!(source.owner, FlareOwner::Sky { sky: FLAG_OWNER_SKY, attachment: 4 });
-        let turned = flag_source(&Halo4AttachedAtFlag { facing: [0.0; 3], ..flag }, 4, 7);
-        assert!((turned.forward[0] - 1.0).abs() < 1e-6);
+        let input = H4FlareInput {
+            position: [10.0, 0.0, 0.0], forward, scale: 1.0, tint: [1.0, 0.5, 0.25],
+            time: 12.0, age: 0.5, object_attached: false, effect_autofades: Some(true),
+        };
+        let faded = input.project(&view).unwrap();
+        let fixed = H4FlareInput { effect_autofades: Some(false), ..input }.project(&view).unwrap();
+        assert_eq!(faded.tint, [127.0, 63.0, 31.0].map(|byte| byte / 255.0));
+        assert_eq!(fixed.tint, [255.0, 127.0, 63.0].map(|byte| byte / 255.0));
+        assert_eq!((faded.position, faded.scale), (fixed.position, fixed.scale));
+        // A light's or an attachment's flare: the same bytes, the fraction
+        // dropped (0.5 is 127, not 128), and no fade for its age.
+        for object_attached in [false, true] {
+            let other = H4FlareInput { effect_autofades: None, object_attached, ..input }.project(&view).unwrap();
+            assert_eq!(other.tint, fixed.tint);
+        }
+        // A colour past 1 is divided by its brightest channel, the scale
+        // taking the rest, before the bytes.
+        let bright = H4FlareInput { effect_autofades: None, tint: [2.0, 1.0, 0.0], ..input }.project(&view).unwrap();
+        assert_eq!((bright.tint, bright.scale), ([255.0, 127.0, 0.0].map(|byte| byte / 255.0), 2.0));
     }
-
-    use crate::effects::lens_flares_halo4::{H4FlareFlags, H4LensFlare};
 
     /// A flare with nothing to draw, at the origin: enough for the arithmetic
     /// that reads only its flags.
-    fn bare_flare_at() -> H4FlareAt {
-        let flare = H4LensFlare {
-            flags: H4FlareFlags {
-                rotate_occlusion_box: false,
-                no_occlusion_test: false,
-                first_person_only: false,
-                simple_occlusion_box: false,
-                no_opacity_feedback: false,
-            },
-            falloff: 0.0,
-            cutoff: 0.0,
-            near_fade: [0.0; 2],
-            far_fade: [0.0; 2],
-            occlusion_reflection: None,
-            occlusion_offset: 0.0,
-            offset_direction: OcclusionOffset::None,
-            inner_scale: 0.0,
-            falloff_function: 0,
-            rotation_function: crate::effects::lens_flares::CoronaRotation::None,
-            rotation_scale: 0.0,
-            time_brightness: None,
-            age_brightness: None,
-            time_rotation: None,
-            age_rotation: None,
-            time_color: None,
-            age_color: None,
-            reflections: Vec::new(),
-            images: Vec::new(),
-        };
+    pub(super) fn bare_flare_at() -> H4FlareAt {
         H4FlareAt {
             object: 0,
             node: 0,
@@ -779,7 +704,7 @@ mod tests {
             scale_by: String::new(),
             secondary_by: String::new(),
             change_color: None,
-            flare: Arc::new(flare),
+            flare: Arc::new(bare_flare()),
         }
     }
 

@@ -22,7 +22,7 @@
 //! (`s_object_imposter_vertex`), cull 2. With `b` the imposter byte
 //! (`(int)(alpha · 255)`), `sub_18029A73C`:
 //! - `b = 255`: the single-pass lighting pass (6), right after the instance
-//!   imposters: entry `default`, colour write 15 (the accumulation and the
+//!   imposters: entry `default`, colour write 15 (shared surface 16 and the
 //!   normal), depth tested and written ([`object_imposter_state`]).
 //! - `0 < b < 255`: the static-lighting pass (2): entry `albedo`, colour
 //!   write rgb, alpha blend mode 15 (`src·1 + dst·srcα`): the shader writes
@@ -57,9 +57,8 @@
 //!   MCC's DX11 shaders never sample it: `templated\analytical_mask.fx`'s
 //!   `get_analytical_mask` returns 1 outside `SCOPE_LIGHTING`, so the
 //!   translated passes declare no such texture and it changes no pixel.
-//! - The model, imposter and instance alphas take the object's root's begin
-//!   and disappear (its existing fade) with its own model's imposter policy
-//!   and distances.
+//! - The model, imposter and instance alphas all take the object's own
+//!   model's distances and imposter policy, over its own sphere.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -73,6 +72,7 @@ use blam_sim::render::render_objects_reach::{ReachImposterSwap, reach_lod_byte};
 use blam_sim::render::render_objects_static_lighting_reach::ReachObjectLighting;
 use blam_sim::render::render_view::{DepthConvention, View};
 use blam_sim::render_methods::render_method_types::Gen3Value;
+use blam_sim::visibility::hidden_objects::HiddenObjects;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use blam_tags::math::real_math::{BoundingSphere, SphereTest, sphere_test};
 use blam_tags::tag_file_backends::TagSource;
@@ -89,7 +89,7 @@ use crate::render::render_scene::Scene;
 use crate::render::render_stages::{PassFilter, Select, StageDesc, StageKind, StageView, TargetRef, TargetSet};
 use crate::render::render_visibility::VisibleSet;
 use crate::render::views::render_player_view::{BitmapSource, constant_texture};
-use crate::render::views::render_player_view_reach::{NORMAL_TARGET, ReachSlot, SHADOW_MASK_TARGET, reach_stencil_mode};
+use crate::render::views::render_player_view_reach::{ALBEDO_TARGET, NORMAL_TARGET, ReachSlot, SHADOW_MASK_TARGET, reach_stencil_mode};
 use crate::render_methods::render_method_submit::{DrawContext, EntryName, MaterialEntry, MaterialId, MaterialPasses, MaterialTexture, MemberValue, PassRef, VertexKind, node_rows, patch_stage, write_member};
 use crate::render_methods::render_method_submit_reach::{reach_level_global, reach_object_light_drawn};
 use crate::structures::structure_instance_imposters_reach::{IMPOSTER_SELECT, IMPOSTER_TAGS, imposter_wetness};
@@ -110,7 +110,7 @@ pub fn object_imposter_reference() -> u32 {
 
 /// Pass 6's state (module doc): back faces culled, depth tested and
 /// written, mode 16 (which the fade byte 255 passes everywhere), the
-/// accumulation and the normal written.
+/// shared surface 16 and the normal written.
 pub fn object_imposter_state() -> PassState {
     PassState {
         depth_write: true,
@@ -204,6 +204,8 @@ pub struct ReachObjectImposters {
     /// The cloud texture every imposter material binds
     /// ([`Self::set_gel`]); white until it is set.
     pub cloud: Arc<std::sync::Mutex<Option<MaterialTexture>>>,
+    /// The level's hidden objects, whose imposters do not draw.
+    pub hidden: HiddenObjects,
 }
 
 /// What [`ReachObjectImposters::load`] and [`ReachObjectImposters::place`] did.
@@ -225,7 +227,7 @@ impl ReachObjectImposters {
     pub fn load(host: &crate::host::Host, source: &TagSource, objects: &mut Halo3LevelObjects, notes: &mut Vec<String>) -> (Self, ReachObjectImpostersBuilt) {
         use blam_sim::render::render_objects::ObjectFade;
         use blam_sim::render::render_objects_reach::REACH_OBJECT_FADE_MODIFIER;
-        let mut out = Self::default();
+        let mut out = Self { hidden: objects.hidden.clone(), ..Self::default() };
         let mut built = ReachObjectImpostersBuilt::default();
         let reader = crate::host::loader(host, source);
         let packing = ObjectImposterPacking::Halo4;
@@ -394,11 +396,13 @@ impl ReachObjectImposters {
 
     /// The imposters `view` draws by entry (module doc): in the frustum,
     /// in a cluster its walk reached (`clusters`; `None` every cluster),
-    /// their byte above 0.
+    /// their byte above 0, their object not hidden.
     pub fn drawn(&self, view: &View, clusters: Option<&[(u8, u16)]>) -> Vec<(EntryName, u32)> {
         let frustum = view.frustum();
+        let hidden = self.hidden.current();
         self.entries
             .iter()
+            .filter(|entry| !hidden.contains(&entry.object))
             .filter(|entry| crate::structures::structure_instance_imposters_reach::imposter_reached(clusters, entry.cluster))
             .filter(|entry| sphere_test(&frustum, &entry.sphere) != SphereTest::Outside)
             .filter_map(|entry| {
@@ -429,11 +433,11 @@ impl ReachObjectImposters {
 }
 
 /// One stage of object imposters from `view` over `visible`, drawing
-/// `entry`: pass 6's into the accumulation and the normal, pass 2's into
+/// `entry`: pass 6's into shared surface 16 and the normal, pass 2's into
 /// the accumulation with the shadow mask an input.
 pub fn object_imposter_stage(view: &View, visible: Vec<(u32, f32)>, entry: EntryName, name: &'static str) -> StageDesc {
     let targets = if entry == OBJECT_IMPOSTER {
-        TargetSet { color: vec![TargetRef::Hdr, NORMAL_TARGET], depth: Some(TargetRef::Depth), inputs: Vec::new() }
+        TargetSet { color: vec![ALBEDO_TARGET, NORMAL_TARGET], depth: Some(TargetRef::Depth), inputs: Vec::new() }
     } else {
         TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: vec![SHADOW_MASK_TARGET] }
     };
@@ -615,8 +619,9 @@ impl MaterialPasses for ReachObjectImposterMaterial {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::render::render_visibility_publish::HidingProbe;
     use blam_sim::render::render_objects::ObjectFade;
     use blam_sim::render::render_objects_reach::{ReachFadeThrottle, ReachLodView, reach_compute_lod_and_alpha};
     use blam_sim::visibility::visibility_collection::collection_lod_scale;
@@ -627,6 +632,14 @@ mod tests {
         let camera = |x: f32| blam_sim::camera::flying_camera::FlyingCamera { position: blam_tags::math::RealPoint3d { x, y: center[1], z: center[2] }, yaw: 0.0, pitch: 0.0, fov_y: 1.2, speed: 1.0 }.view([640, 360]);
         let k = collection_lod_scale(&camera(0.0));
         camera(center[0] - radius - lod / k)
+    }
+
+    /// Objects 0's and 1's imposters, both ahead of the view.
+    pub(crate) fn hiding_probe(hidden: &HiddenObjects) -> HidingProbe {
+        let sphere = BoundingSphere { center: [20.0, 0.0, 0.0], radius: 1.0 };
+        let entry = |object| ReachObjectImposterEntry { object, scene: object, fade: FadeRange::default(), model: FadeRange::default(), sphere, cluster: None };
+        let imposters = ReachObjectImposters { entries: vec![entry(0), entry(1)], hidden: hidden.clone(), ..ReachObjectImposters::default() };
+        HidingProbe::new("imposters", move |_| imposters.drawn(&view_at(sphere.center, sphere.radius, 10.0), None).iter().map(|&(_, scene)| scene).collect())
     }
 
     /// The pass a byte pair picks (`sub_18029A73C`): none at 0, pass 6 whole,

@@ -13,9 +13,9 @@
 //! (`0x1806CD620`) groups the layer's plane elements before its point
 //! elements (`group_plane_and_point_of_sublist`, `0x1806CDEE0`) and
 //! `sort_plane_and_point` (`0x1806CE070`) orders them about the most
-//! important plane, recursively. Only Halo 3's and ODST's structure parts
-//! carry planes here (patchy fog's sheet, which the engine also queues with
-//! a plane, sorts as a point); a list with no planes keeps the point order.
+//! important plane, recursively. Halo 3 and ODST supply structure planes,
+//! and materials can queue a view-dependent plane for fog. A list with no
+//! planes keeps the point order.
 
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::mat_row;
@@ -131,6 +131,19 @@ fn plane_ahead(current: &PlaneElement, splitter: &PlaneElement) -> bool {
     if sum != 0 { sum > 0 } else { current_to_splitter > 0 }
 }
 
+fn most_important_plane<'a>(planes: impl Iterator<Item = &'a PlaneElement>) -> Option<usize> {
+    let mut best = -1000.0;
+    let mut split = None;
+    for (at, plane) in planes.enumerate() {
+        if plane.importance > best {
+            best = plane.importance;
+            split = Some(at);
+        }
+    }
+    // The engine asserts a splitter is found (importances are at least 0).
+    split
+}
+
 /// `sort_plane_and_point` over `order`, whose first `plane_count` entries
 /// are plane elements and the rest points: the most important plane splits
 /// the rest into what lies behind it (drawn first: planes, then points), it,
@@ -140,16 +153,7 @@ fn sort_plane_and_point(order: &mut [usize], plane_count: usize, planes: &[Optio
         return;
     }
     let element = |index: usize| planes[index].as_ref().expect("the list's first entries are plane elements");
-    let mut best = -1000.0;
-    let mut split = None;
-    for (at, &index) in order[..plane_count].iter().enumerate() {
-        if element(index).importance > best {
-            best = element(index).importance;
-            split = Some(at);
-        }
-    }
-    // The engine asserts a splitter is found (importances are at least 0).
-    let Some(split) = split else { return };
+    let Some(split) = most_important_plane(order[..plane_count].iter().copied().map(element)) else { return };
     let splitter = order[split];
     let (mut left_planes, mut left_points, mut right_planes, mut right_points) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (at, &index) in order[..plane_count].iter().enumerate() {
@@ -177,6 +181,59 @@ fn sort_plane_and_point(order: &mut [usize], plane_count: usize, planes: &[Optio
     sort_plane_and_point(&mut right[1..], right_plane_count, planes, centroids);
 }
 
+/// The same stable partition, using one buffer for all splits. Write the
+/// near side backwards and reverse it before visiting either child.
+fn sort_plane_and_point_with_scratch<'a>(
+    mut order: &mut [usize],
+    mut plane_count: usize,
+    element: impl Fn(usize) -> &'a PlaneElement + Copy,
+    centroids: &[[f32; 3]],
+    scratch: &mut [usize],
+) {
+    while order.len() > 1 && plane_count != 0 {
+        let Some(split) = most_important_plane(order[..plane_count].iter().copied().map(element)) else { return };
+        let splitter = element(order[split]);
+        let partition = &mut scratch[..order.len()];
+        let mut left = 0;
+        let mut right = order.len();
+        let mut write = |left: &mut usize, right: &mut usize, index, ahead| {
+            if ahead {
+                *right -= 1;
+                partition[*right] = index;
+            } else {
+                partition[*left] = index;
+                *left += 1;
+            }
+        };
+        for (at, &index) in order[..plane_count].iter().enumerate() {
+            if at != split {
+                write(&mut left, &mut right, index, plane_ahead(element(index), splitter));
+            }
+        }
+        let (left_plane_count, right_plane_count) = (left, order.len() - right);
+        for &index in &order[plane_count..] {
+            write(&mut left, &mut right, index, plane_distance(&splitter.plane, centroids[index]) >= 0.0);
+        }
+        // Every entry except the splitter was written, leaving one slot.
+        partition[left] = order[split];
+        partition[right..].reverse();
+        order.copy_from_slice(partition);
+
+        // The two sides are independent. Recurse into the smaller one and
+        // walk the larger one here, bounding the stack even for a long chain
+        // of splitters with everything on one side.
+        let (behind, ahead) = order.split_at_mut(left);
+        let ahead = &mut ahead[1..];
+        if behind.len() < ahead.len() {
+            sort_plane_and_point_with_scratch(behind, left_plane_count, element, centroids, scratch);
+            (order, plane_count) = (ahead, right_plane_count);
+        } else {
+            sort_plane_and_point_with_scratch(ahead, right_plane_count, element, centroids, scratch);
+            (order, plane_count) = (behind, left_plane_count);
+        }
+    }
+}
+
 /// The order to draw `keys` in as the engine's default method does:
 /// [`back_to_front`], then each sort layer of two or more elements split by
 /// its elements' planes (`planes`: each element's world-space sorting
@@ -184,6 +241,68 @@ fn sort_plane_and_point(order: &mut [usize], plane_count: usize, planes: &[Optio
 /// `keys` were made at). With no plane element it is [`back_to_front`]'s
 /// order.
 pub fn back_to_front_split(view: &View, keys: &[SortKey], centroids: &[[f32; 3]], planes: &[Option<SortPlane>]) -> Vec<usize> {
+    // Keep the original handling of unequal slices as well as the A/B path.
+    if crate::render::render::frame_caches_off("campaign_sort") || keys.len() != centroids.len() || keys.len() != planes.len() {
+        back_to_front_split_dense(view, keys, centroids, planes)
+    } else {
+        back_to_front_split_compact(view, keys, centroids, planes)
+    }
+}
+
+fn back_to_front_split_compact(view: &View, keys: &[SortKey], centroids: &[[f32; 3]], planes: &[Option<SortPlane>]) -> Vec<usize> {
+    let mut order = back_to_front(keys);
+    if order.len() < 2 || planes.iter().all(Option::is_none) {
+        return order;
+    }
+    let mut elements = Vec::new();
+    let mut slots = Vec::new();
+    let mut scratch = Vec::new();
+    const POINT: usize = usize::MAX;
+    let mut start = 0;
+    while start < order.len() {
+        let layer = keys[order[start]].layer;
+        let end = start + order[start..].iter().take_while(|&&i| keys[i].layer == layer).count();
+        let list = &mut order[start..end];
+        if list.len() >= 2 {
+            // Build anchors only for valid planes in layers we can split.
+            // Keep at most one layer's anchors live; a point-only stage
+            // never allocates a slot table or scratch space.
+            elements.clear();
+            for &index in list.iter() {
+                if let Some(plane) = planes[index].as_ref().and_then(|plane| PlaneElement::new(view, centroids[index], plane)) {
+                    if slots.is_empty() {
+                        slots.resize(keys.len(), POINT);
+                    }
+                    slots[index] = elements.len();
+                    elements.push(plane);
+                }
+            }
+            let plane_count = elements.len();
+            if plane_count != 0 {
+                if scratch.len() < list.len() {
+                    scratch.resize(list.len(), 0);
+                }
+                let scratch = &mut scratch[..list.len()];
+                if plane_count < list.len() {
+                    // Group planes before points without changing either
+                    // group's order from the depth sort.
+                    let (plane_slots, point_slots) = scratch.split_at_mut(plane_count);
+                    let (mut plane_slots, mut point_slots) = (plane_slots.iter_mut(), point_slots.iter_mut());
+                    for &index in list.iter() {
+                        let group = if slots[index] == POINT { &mut point_slots } else { &mut plane_slots };
+                        *group.next().expect("the plane and point counts match the layer") = index;
+                    }
+                    list.copy_from_slice(scratch);
+                }
+                sort_plane_and_point_with_scratch(list, plane_count, |index| &elements[slots[index]], centroids, scratch);
+            }
+        }
+        start = end;
+    }
+    order
+}
+
+fn back_to_front_split_dense(view: &View, keys: &[SortKey], centroids: &[[f32; 3]], planes: &[Option<SortPlane>]) -> Vec<usize> {
     let mut order = back_to_front(keys);
     let elements: Vec<Option<PlaneElement>> = planes.iter().zip(centroids).map(|(plane, &centroid)| plane.as_ref().and_then(|plane| PlaneElement::new(view, centroid, plane))).collect();
     if elements.iter().all(Option::is_none) {
@@ -283,6 +402,61 @@ mod tests {
         let keys = [SortKey::new(&view, SortLayer::NORMAL, centroids[0], 0.0), SortKey::new(&view, SortLayer::NORMAL, centroids[1], 20.0)];
         assert_eq!(back_to_front(&keys), vec![1, 0], "the control: the bias puts the floor first");
         assert_eq!(back_to_front_split(&view, &keys, &centroids, &planes), vec![0, 1]);
+    }
+
+    #[test]
+    fn compact_split_matches_dense_across_layers_and_mixed_planes() {
+        let view = FlyingCamera { fov_y: 1.2, speed: 1.0, ..FlyingCamera::default() }.view([100, 100]);
+        let mut keys = Vec::new();
+        let mut centroids = Vec::new();
+        let mut planes = Vec::new();
+        for i in 0..96 {
+            let x = (i % 13) as f32 - 6.0;
+            let y = (i % 7) as f32 - 3.0;
+            let layer = [SortLayer::PRE, SortLayer::NORMAL, SortLayer::POST][i % 3];
+            let z_sort = [-4.0, -4.0, -0.0, 0.0, f32::INFINITY, f32::NAN][i / 3 % 6];
+            let plane = match (i % 3, i / 3 % 6) {
+                (1, 0) => Some(SortPlane { plane: [-1.0, 0.0, 0.0, -x], radius: 4.0 }),
+                (1 | 2, 1) => Some(SortPlane { plane: [0.0, 1.0, 0.0, y], radius: 2.0 }),
+                (1, 2) => Some(SortPlane { plane: [1.0, 0.0, 0.0, x], radius: REAL_EPSILON }),
+                (2, 3) => Some(SortPlane { plane: [0.25, 0.0, 0.0, x * 0.25], radius: 3.0 }),
+                _ => None,
+            };
+            keys.push(SortKey { layer, z_sort });
+            centroids.push([x, y, 0.0]);
+            planes.push(plane);
+        }
+        assert_eq!(
+            back_to_front_split_compact(&view, &keys, &centroids, &planes),
+            back_to_front_split_dense(&view, &keys, &centroids, &planes),
+        );
+        planes.fill(None);
+        assert_eq!(back_to_front_split_compact(&view, &keys, &centroids, &planes), back_to_front(&keys));
+    }
+
+    #[test]
+    fn a_one_sided_chain_of_equal_planes_keeps_submission_ties() {
+        let view = FlyingCamera { fov_y: 1.2, speed: 1.0, ..FlyingCamera::default() }.view([100, 100]);
+        let centroid = [8.0, 0.0, 0.0];
+        let plane = SortPlane { plane: [-1.0, 0.0, 0.0, -8.0], radius: 2.0 };
+        let keys = vec![SortKey::new(&view, SortLayer::NORMAL, centroid, 0.0); 256];
+        let centroids = vec![centroid; keys.len()];
+        let planes: Vec<_> = (0..keys.len()).map(|i| (i % 2 == 0).then_some(plane)).collect();
+        let expected: Vec<_> = (0..keys.len()).step_by(2).chain((1..keys.len()).step_by(2)).collect();
+        assert_eq!(back_to_front_split_compact(&view, &keys, &centroids, &planes), expected);
+        assert_eq!(back_to_front_split_dense(&view, &keys, &centroids, &planes), expected);
+    }
+
+    #[test]
+    fn a_plane_without_an_orderable_importance_still_groups_before_points() {
+        let view = FlyingCamera { fov_y: 1.2, speed: 1.0, ..FlyingCamera::default() }.view([100, 100]);
+        let keys = [SortKey { layer: SortLayer::NORMAL, z_sort: 0.0 }; 2];
+        let centroids = [view.position; 2];
+        let planes = [None, Some(SortPlane { plane: [0.0, 1.0, 0.0, 0.0], radius: 1.0 })];
+        // With the plane centered at the eye, importance is NaN. There is
+        // no splitter, but grouping still puts the plane first.
+        assert_eq!(back_to_front_split_compact(&view, &keys, &centroids, &planes), vec![1, 0]);
+        assert_eq!(back_to_front_split_dense(&view, &keys, &centroids, &planes), vec![1, 0]);
     }
 
     #[test]

@@ -13,12 +13,13 @@ pub mod shield;
 pub use shield::*;
 pub mod evaluate;
 pub mod halo3;
+pub mod live;
 pub mod rest;
 pub mod object_functions_halo1;
 pub use halo3::{DeviceRestValues, halo3_rest_inputs, read_gen3_object_functions};
-pub use rest::{DEEPEST_REST_PARENT, ObjectRestDefinition, RestStep, read_object_rest_definition, rest_step, rest_variant};
+pub use rest::{DEEPEST_REST_PARENT, ObjectRestDefinition, RestStep, read_object_rest_definition, rest_step, rest_value, rest_variant};
 #[cfg(any(test, feature = "test-support"))]
-pub use halo3::halo3_test_functions;
+pub use halo3::{blink_test_function, halo3_test_functions};
 
 #[cfg(test)]
 mod object_functions_halo1_tests;

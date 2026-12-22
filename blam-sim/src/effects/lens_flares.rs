@@ -9,6 +9,7 @@ use crate::tag_files::tag_fields::elements;
 use crate::math::function_definitions::tag_function_at;
 use crate::objects::object_functions::FunctionValues;
 use crate::objects::object_functions::object_value;
+use blam_tags::game::GameId;
 use blam_tags::{TagFunction, TagStruct};
 use std::sync::Arc;
 
@@ -128,11 +129,11 @@ impl OcclusionOffset {
     }
 }
 
-/// A gen3 `lens_flare`'s fades by distance and its cone, read by field name
-/// (all 0, which fades nothing, where a field is missing):
-/// `lens_flare_evaluate_parameters` (Ares `render_lens_flares.cpp` 831-866;
-/// halo3.dll 0x1806B09F0; Reach reach_tag_test 0x14085B000, the 360's
-/// 0x826A9978) dims a flare's brightness by them before its curves.
+/// A gen3 `lens_flare`'s fades by distance and its cone (all 0 fades
+/// nothing): `lens_flare_evaluate_parameters`
+/// (Ares `render_lens_flares.cpp` 831-866; halo3.dll 0x1806B09F0; Reach
+/// reach_tag_test 0x14085B000, the 360's 0x826A9978) dims a flare's
+/// brightness by them before its curves.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FlareFade {
     /// `falloff angle` and `cutoff angle` (radians) off the flare's forward.
@@ -144,15 +145,6 @@ pub struct FlareFade {
 }
 
 impl FlareFade {
-    pub fn read(root: TagStruct<'_>) -> Self {
-        let real = |name: &str| root.read_real(name).unwrap_or(0.0);
-        Self {
-            cones: [real("falloff angle"), real("cutoff angle")],
-            near_fade: [real("near fade begin distance"), real("near fade end distance")],
-            far_fade: [real("near fade distance"), real("far fade distance")],
-        }
-    }
-
     /// The share of its brightness a flare keeps at `distance` along the
     /// view's forward, `angle` (radians) between its forward and the line to
     /// the eye. The game's order and tests (reach_tag_test 0x14085B27A-
@@ -177,25 +169,219 @@ impl FlareFade {
         }
         share
     }
-
-    /// The same as WGSL, `fade_at(fade, cones, distance, angle)`, `fade`
-    /// holding (near fade begin, near fade end, near fade distance, far fade
-    /// distance) and `cones` (falloff, cutoff): [`Self::at`] for the GPU.
-    pub const WGSL: &'static str = r"
-fn fade_at(fade: vec4<f32>, cones: vec2<f32>, distance: f32, angle: f32) -> f32 {
-    var share = 1.0;
-    if (fade.z != fade.w) {
-        share = clamp((distance - fade.w) / (fade.z - fade.w), 0.0, 1.0);
-    }
-    if (fade.x != fade.y && distance < fade.y) {
-        share = share * clamp((distance - fade.x) / (fade.y - fade.x), 0.0, 1.0);
-    }
-    if (cones.x != cones.y && angle > cones.x) {
-        share = share * (1.0 - clamp((angle - cones.x) / (cones.y - cones.x), 0.0, 1.0));
-    }
-    return share;
 }
-";
+
+/// What a reflection's radius, stretch or brightness follows as its input
+/// (the flare's scale) grows.
+#[derive(Debug, Clone)]
+pub enum FlareCurve {
+    Function(Arc<TagFunction>),
+    /// The line from the lower bound at 0 to the upper at 1, past both ends.
+    Bounds([f32; 2]),
+    /// The same line, its value kept within 0 to 1.
+    Fraction([f32; 2]),
+}
+
+impl FlareCurve {
+    /// The curve at `input`, `range` the function's second input.
+    pub fn evaluate(&self, input: f32, range: f32) -> f32 {
+        let line = |[lower, upper]: [f32; 2]| (upper - lower) * input + lower;
+        match self {
+            Self::Function(function) => function.evaluate(input, range),
+            Self::Bounds(bounds) => line(*bounds),
+            Self::Fraction(bounds) => line(*bounds).clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// Where a reflection's radius and brightness come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlareBounds {
+    /// The curves alone; Reach keeps the two bounds fields and reads neither.
+    Unread,
+    /// Halo 3 (H3 Sapien 0x1405C7D10): a reflection with any bound set draws
+    /// by the bounds in place of its curves, through the legacy pass and
+    /// unstretched. The rest draw by their curves.
+    BeforeCurves,
+    /// ODST has no curves.
+    Only,
+}
+
+/// The angles a flare's cone dims it between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlareCone {
+    /// Halo 4: none past the cutoff, dimmed from the falloff to it.
+    Cutoff,
+    /// Halo 3 (H3 Sapien 0x1408357D0): only a falloff over 1e-4 with a wider
+    /// cutoff dims anything.
+    WiderCutoff,
+    /// ODST and Reach: any two angles that differ ([`FlareFade::at`]).
+    Unequal,
+}
+
+/// When a quad takes its size: the order its corners are turned in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlareQuad {
+    /// Sized, then turned against its rotation, so it keeps its shape.
+    SizedThenTurned,
+    /// ODST: the unit square turned by its rotation, then sized.
+    TurnedThenSized,
+    /// Reach: the unit square turned against its rotation, then sized.
+    TurnedBackThenSized,
+}
+
+/// How a reflection's pass reads its map and makes its hot center.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlarePass {
+    /// The map upright, its green to the tint power.
+    Upright,
+    /// Halo 3's legacy system and ODST: the map on its side, each channel to
+    /// the tint power times itself.
+    Legacy,
+    /// Reach: the map on its side, its green (at least 1e-5) to the power.
+    SidewaysGreen,
+}
+
+/// How a flare's occlusion box is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlareBox {
+    /// It covers its inner share however small the flare is on screen, as
+    /// `use simple occlusion box test` has it elsewhere.
+    pub always_simple: bool,
+    /// It is stretched as the bitmap is.
+    pub keeps_aspect: bool,
+    /// It turns with the flare without being asked to.
+    pub always_turned: bool,
+}
+
+/// What a game's lens flares do their own way; the rest is shared.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlareRules {
+    /// The reflection's field for a map of its own.
+    pub bitmap_override: Option<&'static str>,
+    pub bounds: FlareBounds,
+    /// Curves also stretch a reflection's width and height.
+    pub stretch_curves: bool,
+    /// Every reflection draws, or only the first.
+    pub every_reflection: bool,
+    /// Reflections flagged `disabled for debugging` are dropped on load.
+    pub drops_disabled: bool,
+    /// Times the falloff function runs between one reflection's opacity and
+    /// the next's.
+    pub transitions: u32,
+    /// Times a radius `scaled by occlusion factor` is scaled by it: as the
+    /// parameters are worked out, and again in the draw.
+    pub radius_scalings: u32,
+    pub cone: FlareCone,
+    /// The power that stands in for one of at most 1e-4.
+    pub default_tint_power: Option<f32>,
+    pub quad: FlareQuad,
+    pub pass: FlarePass,
+    pub occlusion_box: FlareBox,
+}
+
+impl FlareRules {
+    /// H3 Sapien: the upgrade of old tags 0x1405C7D10 and 0x1405C8070, the
+    /// parameters 0x1408357D0, the draw 0x140836330.
+    pub const HALO3: Self = Self {
+        bitmap_override: Some("bitmapOverride"),
+        bounds: FlareBounds::BeforeCurves,
+        stretch_curves: true,
+        every_reflection: true,
+        drops_disabled: true,
+        transitions: 2,
+        radius_scalings: 1,
+        cone: FlareCone::WiderCutoff,
+        default_tint_power: Some(4.0),
+        quad: FlareQuad::SizedThenTurned,
+        pass: FlarePass::Upright,
+        occlusion_box: FlareBox { always_simple: false, keeps_aspect: false, always_turned: false },
+    };
+
+    /// ODST Sapien: the parameters 0x1408C31B0, the draw 0x1408C3900.
+    pub const ODST: Self = Self {
+        bitmap_override: None,
+        bounds: FlareBounds::Only,
+        stretch_curves: false,
+        every_reflection: false,
+        drops_disabled: false,
+        transitions: 1,
+        radius_scalings: 2,
+        cone: FlareCone::Unequal,
+        default_tint_power: Some(4.0),
+        quad: FlareQuad::TurnedThenSized,
+        pass: FlarePass::Legacy,
+        occlusion_box: FlareBox { always_simple: true, keeps_aspect: true, always_turned: true },
+    };
+
+    /// Reach Sapien: the parameters 0x140B92DE0, the draw 0x140B93860.
+    pub const REACH: Self = Self {
+        bitmap_override: None,
+        bounds: FlareBounds::Unread,
+        stretch_curves: false,
+        every_reflection: true,
+        drops_disabled: false,
+        transitions: 1,
+        radius_scalings: 2,
+        cone: FlareCone::Unequal,
+        default_tint_power: None,
+        quad: FlareQuad::TurnedBackThenSized,
+        pass: FlarePass::SidewaysGreen,
+        occlusion_box: FlareBox { always_simple: false, keeps_aspect: true, always_turned: false },
+    };
+
+    /// Halo 4 and Halo 2 Anniversary's multiplayer.
+    pub const HALO4: Self = Self {
+        bitmap_override: Some("bitmap override"),
+        bounds: FlareBounds::Unread,
+        stretch_curves: true,
+        every_reflection: true,
+        drops_disabled: false,
+        transitions: 1,
+        radius_scalings: 1,
+        cone: FlareCone::Cutoff,
+        default_tint_power: None,
+        quad: FlareQuad::SizedThenTurned,
+        pass: FlarePass::Upright,
+        occlusion_box: FlareBox { always_simple: false, keeps_aspect: false, always_turned: false },
+    };
+
+    /// `game`'s rules; Halo 4's for a game with no such flares.
+    pub fn of_game(game: Option<GameId>) -> &'static Self {
+        match game {
+            Some(GameId::Halo3) => &Self::HALO3,
+            Some(GameId::Halo3Odst) => &Self::ODST,
+            Some(GameId::HaloReach) => &Self::REACH,
+            _ => &Self::HALO4,
+        }
+    }
+
+    /// What `radius scaled by occlusion factor` leaves of a radius at
+    /// `opacity`: half of it at none, and all of that again by the opacity
+    /// where the draw scales it once more.
+    pub fn occluded_radius(&self, opacity: f32) -> f32 {
+        let share = (opacity * 0.5 + 0.5).clamp(0.0, 1.0);
+        if self.radius_scalings > 1 { share * opacity } else { share }
+    }
+}
+
+impl FlareCone {
+    /// The share of its brightness a flare keeps seen `angle` off its
+    /// forward, its `falloff` and `cutoff` angles as the tag has them (all in
+    /// radians).
+    pub fn share(self, falloff: f32, cutoff: f32, angle: f32) -> f32 {
+        const SMALLEST: f32 = 1e-4;
+        let dimmed = || 1.0 - ((angle - falloff) / (cutoff - falloff)).clamp(0.0, 1.0);
+        match self {
+            Self::Cutoff if cutoff <= SMALLEST => 1.0,
+            Self::Cutoff if angle > cutoff => 0.0,
+            Self::Cutoff | Self::WiderCutoff if cutoff <= falloff => 1.0,
+            Self::Cutoff => dimmed(),
+            Self::WiderCutoff if falloff > SMALLEST => dimmed(),
+            Self::WiderCutoff => 1.0,
+            Self::Unequal => FlareFade { cones: [falloff, cutoff], ..FlareFade::default() }.at(0.0, angle),
+        }
+    }
 }
 
 /// One quad, ready to place.
@@ -243,10 +429,19 @@ impl CoronaRotation {
     }
 }
 
-/// `lens_flares_evaluate_corona_rotation_function` (Halo 3's, and Halo 4's
-/// X360 0x83AEA388, which agree): a corona's turn for how the flare at
-/// `position`, facing `forward`, sits against the view, in units of
-/// `atan2 * scale / pi`; none for `none`. Halo 2's and Halo CE's are their own.
+/// `rotate from center of screen`: the angle about the view axis of the line
+/// from the middle of the screen to a flare `to_flare` from the eye, 0
+/// straight up and growing to the right (ODST Sapien 0x1408C3602, Halo 4
+/// Sapien 0x140C2B1C0: `atan2` of its right by its up).
+pub fn screen_angle(to_flare: [f32; 3], view: &ViewFrame) -> f32 {
+    dot(to_flare, view.right).atan2(dot(to_flare, view.up))
+}
+
+/// `lens_flares_evaluate_corona_rotation_function` (H3 Sapien 0x140837E30,
+/// ODST 0x1408C48C0, Halo 4 0x140C2D170, which agree): a corona's turn for
+/// how the flare at `position`, facing `forward`, sits against the view, in
+/// units of `atan2 * scale / pi`; none for `none`. It weighs the camera's
+/// right against its forward. Halo 2's and Halo CE's are their own.
 pub fn corona_rotation(
     function: CoronaRotation,
     scale: f32,
@@ -254,14 +449,14 @@ pub fn corona_rotation(
     forward: [f32; 3],
     view: &ViewFrame,
 ) -> f32 {
-    let across = cross(cross(forward, view.forward), forward);
+    let across = cross(cross(forward, view.right), forward);
     let to_flare: [f32; 3] = std::array::from_fn(|axis| position[axis] - view.eye[axis]);
     let back = forward.map(|axis| -axis);
     let (x, y) = match function {
-        CoronaRotation::RotationA => (dot(view.forward, across), -dot(view.forward, forward)),
-        CoronaRotation::RotationB => (dot(back, view.forward), -dot(back, view.up)),
-        CoronaRotation::RotationTranslation => (dot(to_flare, across), -dot(to_flare, forward)),
-        CoronaRotation::Translation => (dot(to_flare, view.forward), -dot(to_flare, view.up)),
+        CoronaRotation::RotationA => (dot(view.forward, across), dot(view.forward, back)),
+        CoronaRotation::RotationB => (dot(back, view.right), dot(back, view.forward)),
+        CoronaRotation::RotationTranslation => (dot(to_flare, across), dot(to_flare, back)),
+        CoronaRotation::Translation => (dot(to_flare, view.right), dot(to_flare, view.forward)),
         CoronaRotation::None => return 0.0,
     };
     if x == 0.0 {
@@ -271,15 +466,21 @@ pub fn corona_rotation(
     }
 }
 
-/// `lens_flare_get_bitmap_aspect_ratio`: a gen3 flare's quad stretched along
-/// its bitmap's longer side by the whole times it outruns the shorter; square
-/// for anything but a flat image.
-pub fn bitmap_aspect(image: &Image) -> [f32; 2] {
-    let (width, height) = match image {
-        Image::Flat(image) => (image.width as f32, image.height as f32),
-        _ => (1.0, 1.0),
-    };
-    if width > height {
+/// [`bitmap_aspect`] of a decoded image; square for anything but a flat one.
+pub fn image_aspect(image: &Image) -> [f32; 2] {
+    match image {
+        Image::Flat(image) => bitmap_aspect(image.width as f32, image.height as f32),
+        _ => [1.0; 2],
+    }
+}
+
+/// `lens_flare_get_bitmap_aspect_ratio` (H3 Sapien 0x140836020): a gen3
+/// flare's quad stretched along its bitmap's shorter side by the whole times
+/// the longer outruns it; square for a bitmap with no size.
+pub fn bitmap_aspect(width: f32, height: f32) -> [f32; 2] {
+    if width <= 0.0 || height <= 0.0 {
+        [1.0, 1.0]
+    } else if width > height {
         [1.0, (width / height).floor()]
     } else if height > width {
         [(height / width).floor(), 1.0]
@@ -335,14 +536,79 @@ mod tests {
             corona_rotation(CoronaRotation::None, 1.0, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], &view),
             0.0
         );
-        let turned = corona_rotation(
-            CoronaRotation::Translation,
-            std::f32::consts::PI,
-            [1.0, 0.0, 1.0],
-            [0.0, 1.0, 0.0],
-            &view,
-        );
-        assert!((turned - (1.0f32).atan2(-1.0)).abs() < 1e-5, "{turned}");
+        // At a scale of pi the turn is the angle itself. The flare is ahead
+        // of the eye and as far to its right; its height does not matter.
+        let turn = |function, position, forward| corona_rotation(function, std::f32::consts::PI, position, forward, &view);
+        let quarter = std::f32::consts::FRAC_PI_4;
+        let beside = [1.0, -1.0, 5.0];
+        let turned = turn(CoronaRotation::Translation, beside, [0.0, 1.0, 0.0]);
+        assert!((turned - quarter).abs() < 1e-5, "{turned}");
+        // Facing back at the eye and off to its left.
+        let facing = [-1.0f32, 1.0, 0.0].map(|axis| axis / std::f32::consts::SQRT_2);
+        let turned = turn(CoronaRotation::RotationB, beside, facing);
+        assert!((turned - quarter).abs() < 1e-5, "{turned}");
+        // The camera's right with its part along that forward taken out is
+        // (-1/2, -1/2, 0).
+        let expected = (-0.5f32).atan2(std::f32::consts::FRAC_1_SQRT_2);
+        let turned = turn(CoronaRotation::RotationA, beside, facing);
+        assert!((turned - expected).abs() < 1e-5, "{turned}");
+        let turned = turn(CoronaRotation::RotationTranslation, [1.0, 0.0, 0.0], facing);
+        assert!((turned - expected).abs() < 1e-5, "{turned}");
+        assert_eq!(turn(CoronaRotation::Translation, [1.0, 0.0, 5.0], facing), 0.0, "straight ahead");
+    }
+
+    /// The angle from the middle of the screen is 0 straight up, a quarter
+    /// turn to the right, wherever the camera looks.
+    #[test]
+    fn the_screen_angle_runs_from_straight_up() {
+        let view = ViewFrame { eye: [0.0; 3], forward: [1.0, 0.0, 0.0], right: [0.0, -1.0, 0.0], up: [0.0, 0.0, 1.0] };
+        let quarter = std::f32::consts::FRAC_PI_2;
+        for (to_flare, angle) in [([10.0, 0.0, 2.0], 0.0), ([10.0, -2.0, 0.0], quarter), ([10.0, 2.0, 0.0], -quarter), ([3.0, -2.0, 2.0], quarter / 2.0)] {
+            assert!((screen_angle(to_flare, &view) - angle).abs() < 1e-6, "{to_flare:?}");
+        }
+    }
+
+    /// Each game's cone: which angles dim a flare, and from where.
+    #[test]
+    fn each_games_cone_dims_between_its_own_angles() {
+        use GameId::{Halo2Amp, Halo3, Halo3Odst, Halo4, HaloReach};
+        let share = |game, falloff, cutoff, angle| FlareRules::of_game(Some(game)).cone.share(falloff, cutoff, angle);
+        for game in [Halo3, Halo3Odst, HaloReach, Halo4, Halo2Amp] {
+            assert!((share(game, 0.5, 1.0, 0.75) - 0.5).abs() < 1e-6, "{game:?}: halfway between");
+            assert_eq!(share(game, 0.5, 1.0, 0.25), 1.0, "{game:?}");
+            assert_eq!(share(game, 0.5, 1.0, 1.5), 0.0, "{game:?}");
+            assert_eq!(share(game, 0.0, 0.0, 1.5), 1.0, "{game:?}: no cone");
+        }
+        // Equal angles put a flare out past them in Halo 4 alone.
+        for (game, past) in [(Halo3, 1.0), (Halo3Odst, 1.0), (HaloReach, 1.0), (Halo4, 0.0), (Halo2Amp, 0.0)] {
+            assert_eq!(share(game, 0.5, 0.5, 0.75), past, "{game:?}");
+        }
+        // Halo 3 leaves a cone with no falloff angle alone.
+        for (game, halfway) in [(Halo3, 1.0), (Halo3Odst, 0.5), (HaloReach, 0.5), (Halo4, 0.5), (Halo2Amp, 0.5)] {
+            assert_eq!(share(game, 0.0, 1.0, 0.5), halfway, "{game:?}");
+        }
+    }
+
+    /// Bounds are a line along the input that runs past its ends; a
+    /// fraction's stays within 0 to 1.
+    #[test]
+    fn bounds_run_along_the_scale() {
+        let radius = FlareCurve::Bounds([1.0, 3.0]);
+        assert_eq!([0.0, 0.5, 1.0, 2.0].map(|scale| radius.evaluate(scale, 0.0)), [1.0, 2.0, 3.0, 5.0]);
+        let brightness = FlareCurve::Fraction([0.5, 1.0]);
+        assert_eq!([0.0, 0.5, 1.0, 2.0].map(|scale| brightness.evaluate(scale, 0.0)), [0.5, 0.75, 1.0, 1.0]);
+    }
+
+    /// `radius scaled by occlusion factor`: once in Halo 3 and Halo 4, and
+    /// again by the opacity in ODST and Reach.
+    #[test]
+    fn an_occluded_radius_shrinks_once_or_twice() {
+        use GameId::{Halo2Amp, Halo3, Halo3Odst, Halo4, HaloReach};
+        for (game, half) in [(Halo3, 0.75), (Halo3Odst, 0.375), (HaloReach, 0.375), (Halo4, 0.75), (Halo2Amp, 0.75)] {
+            let rules = FlareRules::of_game(Some(game));
+            assert_eq!(rules.occluded_radius(0.5), half, "{game:?}");
+            assert_eq!(rules.occluded_radius(1.0), 1.0, "{game:?}");
+        }
     }
 
     /// WP17a-S2-06: an object attachment's curve that names an input reads

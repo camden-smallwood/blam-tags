@@ -71,6 +71,7 @@ use crate::sound::sound_classes::SoundClass;
 use crate::sound::sound_definitions::SoundDefinition;
 use crate::sound::sound_ids::RequestId;
 use crate::sound::sound_obstruction::{H2ClusterDistances, ObstructionWorld};
+use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::tag_files::BackendTags;
 
 /// Whether these rules are `game`'s: Halo 3 (Ares) and ODST (traced,
@@ -149,11 +150,10 @@ impl ClusterPath {
     }
 }
 
-/// [`ClusterPath`] between the listener at `listener` and a source whose
-/// object location is `source`.
+/// [`ClusterPath`] between the listener's location and the source's.
 ///
-/// - Either point outside every cluster: [`ClusterPath::Closed`] (Ares
-///   `occluded = true` unless both `bsp_index` are valid).
+/// - Either in no cluster: [`ClusterPath::Closed`] (Ares `occluded = true`
+///   unless both `bsp_index` are valid).
 /// - One cluster: [`ClusterPath::Open`].
 /// - Otherwise `game_sound_get_cluster_distance` (`game_sound.cpp:3003`):
 ///   **zero across BSPs**, else `structure_get_cluster_distance`
@@ -173,12 +173,12 @@ impl ClusterPath {
 /// which the game reads through `c_game_audibility` for obstruction only.
 ///
 /// [`ClusterPath::Open`] when the world has no BSPs (a standalone object):
-/// nothing to place either point in.
-pub fn cluster_path(world: &ObstructionWorld, listener: [f32; 3], source: [f32; 3]) -> ClusterPath {
+/// nothing to place either in.
+pub fn cluster_path(world: &ObstructionWorld, listener: Option<ClusterReference>, source: Option<ClusterReference>) -> ClusterPath {
     if world.bsps.is_empty() {
         return ClusterPath::Open;
     }
-    let (Some(l), Some(s)) = (world.locate(listener), world.locate(source)) else { return ClusterPath::Closed };
+    let (Some(l), Some(s)) = (listener, source) else { return ClusterPath::Closed };
     if l == s {
         return ClusterPath::Open;
     }
@@ -517,7 +517,7 @@ pub enum TrackerMiss {
     /// (`_sound_stop_tracking_bit`, so `refresh_sound` never calls the
     /// tracker again, `:3339`, and its source keeps the last copy the
     /// tracker made: it no longer follows the loop, [`SoundWorld`]'s
-    /// `untracked_position`) and goes on to `refresh_sounds`' inaudible
+    /// `LiveRequest::untracked`) and goes on to `refresh_sounds`' inaudible
     /// test: the 2 s linear fade (`:3404–3423`).
     ///
     /// [`SoundWorld`]: crate::sound::sound_world::SoundWorld
@@ -898,7 +898,14 @@ mod tests {
 
     #[test]
     fn a_world_without_structure_places_nothing_and_tests_nothing() {
-        assert_eq!(cluster_path(&ObstructionWorld::empty(), [0.0; 3], [100.0, 0.0, 0.0]), ClusterPath::Open);
+        assert_eq!(cluster_path(&ObstructionWorld::empty(), None, None), ClusterPath::Open);
+        // With structure, both ends need a location.
+        let world = crate::sound::sound_obstruction::tests::world(-0.1, 0.1, 100.0);
+        let at = |cluster| Some(ClusterReference { bsp: 0, cluster });
+        assert_eq!(cluster_path(&world, at(0), None), ClusterPath::Closed);
+        assert_eq!(cluster_path(&world, None, at(1)), ClusterPath::Closed);
+        assert_eq!(cluster_path(&world, at(1), at(1)), ClusterPath::Open);
+        assert_eq!(cluster_path(&world, at(0), at(1)), ClusterPath::Path(0.0));
     }
 
     #[test]

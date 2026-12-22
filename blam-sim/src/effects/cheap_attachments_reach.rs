@@ -27,10 +27,11 @@
 //!   clamped to 0..255; with the camo's flag 0 (`also apply to object
 //!   children`) the object's children take them too ([`level_camo`]).
 //!
-//! An effect starts while its attachment's primary scale is unset or on,
+//! An effect runs while its attachment's primary scale is unset or on,
 //! and an event effect waits on its event, which a level at rest never
-//! sends (`object_lights_reach::effect_cheap_lights`' rules); the event's age
-//! is read at the level's still moment (`OBJECT_FUNCTION_TIME`).
+//! sends (`object_lights_reach::effect_cheap_lights`' rules). The camo parts,
+//! which no level frame draws, are read at the level's still moment
+//! (`OBJECT_FUNCTION_TIME`).
 //!
 //! Their `cpem` (cheap particle emitter) parts (RH-FX): the level's hosts
 //! of cheap emitters and each host's field.
@@ -40,19 +41,21 @@
 //! world (`object_lights_reach::effect_markers`, Reach's marker rule), and
 //! run by the object view's own `CheapField` (`submission`'s event, scale
 //! and distance gates, `update_particles`, `spawn_particles`) on the
-//! object's functions at rest, to the still's moment from the first view's
+//! object's functions, to the still's moment from the first view's
 //! eye; the renderer draws each view's quads (`each_vertex`, facing that
 //! view).
 
 use std::sync::Arc;
 
-use crate::effects::cheap_particles_reach::{CheapEmitterAt, CheapField, read_reach_cheap_emitters};
+use crate::effects::cheap_particles_reach::{CheapEmitterAt, CheapField, SparseCheapField, read_reach_cheap_emitters};
 use crate::objects::object_types::object_type_from_group_tag;
 use crate::effects::effects::EffectOnsets;
 use crate::effects::particles::SimFrame;
+use crate::game::game_time::STILL_TIME;
 use crate::math::function_definitions::NamedFunction;
 use crate::objects::lights::OBJECT_FUNCTION_TIME;
 use crate::objects::object_functions::FunctionValues;
+use crate::objects::object_functions::live::{EffectRuns, NamedFunctions, Shown};
 use crate::objects::object_lights_reach::{effect_markers, world_frame};
 use crate::objects::object_placement::LevelObjects;
 use crate::tag_files::tag_loader::TagLoader;
@@ -69,28 +72,28 @@ pub struct EffectShieldPart {
     pub object: usize,
     /// The `shield_impact` tag.
     pub path: String,
-    /// The event's age over its duration.
-    pub age: f32,
+    /// The event's age over its duration; none while it does not run.
+    pub age: Shown<f32>,
     /// The part's location's first instance, in the world.
     pub point: [f32; 3],
 }
 
-/// The `shit` parts object `index`'s started effects submit at rest
-/// (module doc): each with its event's age and the first instance of its
-/// location (`effect_location_get_next_instance` once), placed as the
-/// part places it.
+/// The `shit` parts object `index`'s effects submit (module doc): each with
+/// its event's age and the first instance of its location
+/// (`effect_location_get_next_instance` once), placed as the part places it.
 pub fn effect_shield_parts(objects: &LevelObjects, index: usize, tag: &blam_tags::TagFile, reader: &TagLoader) -> Vec<EffectShieldPart> {
     use crate::effects::effects::part_frame;
     use crate::effects::effects::read_part_placement;
-    use crate::objects::object_functions::object_value;
     use crate::objects::object_lights_reach::{effect_markers, world_frame};
     let markers = effect_markers(objects, index, tag, reader);
     let mut out = Vec::new();
     crate::effects::effects::for_each_attached_part(reader, tag, |part| {
-        if part.group != SHIELD_GROUP || part.effect.once || !started(objects, index, &part.effect.scale_by, object_value) {
+        if part.group != SHIELD_GROUP || part.effect.once {
             return;
         }
-        let Some(age) = part.times.age(part.event, OBJECT_FUNCTION_TIME) else { return };
+        let Some(runs) = EffectRuns::of(objects, index, &part.effect.scale_by) else { return };
+        let (times, event) = (Arc::clone(&part.times), part.event);
+        let Some(age) = Shown::of(NamedFunctions::default(), true, move |_, time| runs.event_age(&times, event, time)) else { return };
         let Some(marker) = part.effect.locations(&markers, &part.marker, &world_frame).into_iter().next() else { return };
         let (place, node) = world_frame(&marker);
         let (place, _, _) = part.placed(place, node);
@@ -264,14 +267,14 @@ pub struct CheapHost {
     pub object: Option<usize>,
 }
 
-/// One host's cheap emitters and what runs them: its object's functions at
-/// rest, its own field (the object view's `CheapField`: `submission`'s
+/// One host's cheap emitters and what runs them: its object's functions,
+/// its own field (the object view's `CheapField`: `submission`'s
 /// event, scale and distance gates, `update_particles`,
 /// `spawn_particles`), its effects' onsets and the load key it runs for.
-pub struct ObjectCheap {
+pub struct ObjectCheap<Field = CheapField> {
     pub emitters: Vec<CheapEmitterAt>,
-    pub values: FunctionValues,
-    pub field: CheapField,
+    pub functions: NamedFunctions,
+    pub field: Field,
     pub onsets: EffectOnsets,
     pub load: u64,
 }
@@ -279,9 +282,9 @@ pub struct ObjectCheap {
 impl ObjectCheap {
     /// Host `host`, the `at`th, read: its started effects' emitters at its
     /// markers in the world, each at its effect lightprobe's intensity and
-    /// objectless for a flag's effect, with its object's functions at rest
-    /// at `time` (none for a flag's); none when it emits nothing.
-    pub fn read(objects: &LevelObjects, host: &CheapHost, at: usize, reader: &TagLoader, time: f32) -> Option<Self> {
+    /// objectless for a flag's effect, with its object's functions (none for
+    /// a flag's); none when it emits nothing.
+    pub fn read(objects: &LevelObjects, host: &CheapHost, at: usize, reader: &TagLoader) -> Option<Self> {
         let mut emitters = read_reach_cheap_emitters(reader, &host.tag, 0, &host.markers, world_frame);
         if let Some(intensity) = host.intensity {
             emitters.iter_mut().for_each(|at| at.intensity = intensity);
@@ -290,24 +293,47 @@ impl ObjectCheap {
             emitters.iter_mut().for_each(|at| at.objectless = true);
         }
         emitters.first()?;
-        let values = match host.object {
-            Some(index) => {
-                let wanted: Vec<String> = emitters.iter().flat_map(|at| at.scale_names()).filter(|name| !name.is_empty()).map(str::to_owned).collect();
-                objects.function_values_at_rest(index, &wanted, time)
-            }
-            None => FunctionValues::default(),
-        };
-        Some(Self { emitters, values, field: CheapField::default(), onsets: EffectOnsets::default(), load: LOAD_BASE + host.object.map_or(FLAG_LOADS + at as u64, |index| index as u64) })
+        let functions = host.object.map(|index| NamedFunctions::of(objects, index, emitters.iter().flat_map(|at| at.scale_names()))).unwrap_or_default();
+        Some(Self { emitters, functions, field: CheapField::default(), onsets: EffectOnsets::default(), load: LOAD_BASE + host.object.map_or(FLAG_LOADS + at as u64, |index| index as u64) })
     }
 
-    /// Its field run to `time` from `eye`; none when it has no emitters.
+    /// Its field run to `time` ([`STILL_TIME`] and the level's clock) from
+    /// `eye`; none when it has no emitters.
     pub fn advance(&mut self, eye: [f32; 3], time: f32) {
+        self.advance_with(eye, time, |field, emitters, values, onsets, frame| {
+            field.advance(emitters, &[], |_| Some(values), onsets, frame);
+        });
+    }
+
+    /// Keep the same host and sim state, with sparse slot iteration.
+    pub fn into_sparse(self) -> ObjectCheap<SparseCheapField> {
+        let Self { emitters, functions, field, onsets, load } = self;
+        ObjectCheap { emitters, functions, field: field.into_sparse(), onsets, load }
+    }
+}
+
+impl ObjectCheap<SparseCheapField> {
+    /// As [`ObjectCheap::advance`].
+    pub fn advance(&mut self, eye: [f32; 3], time: f32) {
+        self.advance_with(eye, time, |field, emitters, values, onsets, frame| {
+            field.advance(emitters, &[], |_| Some(values), onsets, frame);
+        });
+    }
+}
+
+impl<Field> ObjectCheap<Field> {
+    fn advance_with(
+        &mut self,
+        eye: [f32; 3],
+        time: f32,
+        advance: impl FnOnce(&mut Field, &[CheapEmitterAt], &FunctionValues, &mut EffectOnsets, SimFrame<'_>),
+    ) {
         if self.emitters.is_empty() {
             return;
         }
-        let shown = vec![true; self.emitters.len()];
-        let values = &self.values;
-        self.field.advance(&self.emitters, &shown, |_| Some(values), &mut self.onsets, SimFrame { bones: None, eye, time, load: self.load });
+        let frame = SimFrame { bones: None, eye, time, load: self.load };
+        let values = self.functions.at(time - STILL_TIME);
+        advance(&mut self.field, &self.emitters, &values, &mut self.onsets, frame);
     }
 }
 

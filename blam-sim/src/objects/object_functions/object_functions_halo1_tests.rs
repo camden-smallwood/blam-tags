@@ -8,6 +8,7 @@ use crate::tag_files::tag_options_halo1::TransitionFunction;
 
 use crate::objects::object_functions::object_functions_halo1::*;
 
+use ce_test_function as function;
 use PeriodicFunction::{One, Slide, Spark};
 
 /// Values with the object's inputs at `inputs` and no outputs yet.
@@ -15,32 +16,6 @@ fn inputs(inputs: [f32; 4]) -> SourceValues {
     SourceValues {
         inputs,
         outputs: [0.0; 4],
-    }
-}
-
-fn function(function: PeriodicFunction) -> CeFunction {
-    CeFunction {
-        invert: false,
-        additive: false,
-        rate: 1.0,
-        scale_period_by: Source::None,
-        function,
-        scale_function_by: Source::None,
-        wobble_function: One,
-        wobble_rate: 0.0,
-        wobble_magnitude: 0.0,
-        square_threshold: 0.0,
-        steps: 0,
-        sawtooth: 0,
-        add: Source::None,
-        scale_result_by: Source::None,
-        map_to: TransitionFunction::Linear,
-        bounds_mode: BoundsMode::Clip,
-        bounds: [0.0, 1.0],
-        scale_by: 0.0,
-        usage: String::new(),
-        always_active: false,
-        turn_off_with: None,
     }
 }
 
@@ -94,6 +69,8 @@ fn a_function_goes_off_at_its_lower_bound_or_with_the_one_it_names() {
     assert_eq!(rested, [false, true, false, false]);
     let (_, raised) = objects.outputs_active(&[0.5, 0.0, 0.0, 0.0], 0.0);
     assert_eq!(raised, [true, true, true, false]);
+    assert_eq!(objects.inputs_reaching([false, false, true, false]), [true, false, false, false],
+        "the follower's activity depends on the input even though its magnitude is constant");
 }
 
 #[test]

@@ -257,12 +257,14 @@ impl PyTagFile {
         TagFile::read_dependency_references(path).map_err(|e| TagReadError::new_err(e.to_string()))
     }
 
-    /// Serialize to `path`.
+    /// Serialize to `path` via a temporary file and a rename. A symbolic link
+    /// is followed to the tag it points to; a read-only tag is refused.
     fn write(&self, path: std::path::PathBuf) -> PyResult<()> {
         self.0.write(path).map_err(Into::into)
     }
 
-    /// Serialize to `path` via a temporary file and a rename.
+    /// `write`, with the temporary file read back before it replaces `path`
+    /// and the live-reload checksum written to the header.
     fn write_atomic(&self, path: std::path::PathBuf) -> PyResult<()> {
         self.0.write_atomic(path).map_err(Into::into)
     }

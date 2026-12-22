@@ -246,6 +246,26 @@ impl H4Submit {
         self.baked.flags & postprocess_flags::DISABLE_ATMOSPHERE_FOG != 0
     }
 
+    /// `GetIsSinglePass` (Halo 4 Sapien 0x140BF9E70, H2AMP Sapien
+    /// 0x140BF87B0): the bake's `FORCE_SINGLE_PASS`.
+    pub fn is_single_pass(&self) -> bool {
+        self.baked.flags & postprocess_flags::FORCE_SINGLE_PASS != 0
+    }
+
+    /// Whether the material's parts are opaque and draw in the albedo pass
+    /// alone: `part_is_renderable_for_pass` (Halo 4 Sapien 0x140C28C40, H2AMP
+    /// Sapien 0x140C27DD0) refuses a single-pass material in every other
+    /// pass, the shadow pass among them, for clusters, instances and objects
+    /// alike. One that disables the fog goes to the transparency list instead
+    /// ([`Self::draws_opaque_among_transparents`]), a hologram to its own
+    /// passes.
+    pub fn draws_albedo_only(&self) -> bool {
+        matches!(self.alpha_blend_mode, AlphaBlendMode::Opaque | AlphaBlendMode::OpaqueAlphaBlend)
+            && self.is_single_pass()
+            && !self.disables_atmosphere_fog()
+            && !self.is_hologram()
+    }
+
     /// Whether the material's draws take the view's atmosphere fog:
     /// `material_submit_volatile_per_shader` (X360 0x83B08008) calls
     /// `enable_atmosphere(0, blended && !no fog)`, a blend mode other than
@@ -849,6 +869,27 @@ mod tests {
         assert!(!submit(AlphaBlendMode::Opaque, 0).draws_opaque_among_transparents(), "the control: an opaque material keeps its deferred passes");
         assert!(!submit(AlphaBlendMode::AlphaBlend, no_fog).draws_opaque_among_transparents(), "a blended one is among them already");
         assert_eq!(submit(AlphaBlendMode::Opaque, 0).with_sort_offset(10.0).sort_offset(), 10.0);
+    }
+
+    /// A single-pass material's opaque parts draw in the albedo pass alone.
+    /// The controls: no flag, a blended material, one that disables the fog
+    /// (the transparency list's), a hologram (its own passes').
+    #[test]
+    fn single_pass_opaque_parts_draw_in_the_albedo_alone() {
+        let single = postprocess_flags::FORCE_SINGLE_PASS;
+        let no_fog = postprocess_flags::DISABLE_ATMOSPHERE_FOG;
+        for (mode, flags, hologram, albedo_only) in [
+            (AlphaBlendMode::Opaque, single, None, true),
+            (AlphaBlendMode::OpaqueAlphaBlend, single, None, true),
+            (AlphaBlendMode::Opaque, 0, None, false),
+            (AlphaBlendMode::AlphaBlend, single, None, false),
+            (AlphaBlendMode::Opaque, single | no_fog, None, false),
+            (AlphaBlendMode::Opaque, single, Some(HologramKind::Plain), false),
+        ] {
+            let submit = H4Submit::new(BakedMaterial { alpha_blend_mode: mode, flags, ..Default::default() }, 1, 23, hologram);
+            assert_eq!(submit.is_single_pass(), flags & single != 0);
+            assert_eq!(submit.draws_albedo_only(), albedo_only, "{mode:?} {flags:#x}");
+        }
     }
 
     #[test]

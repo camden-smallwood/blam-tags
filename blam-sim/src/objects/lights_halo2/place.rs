@@ -25,6 +25,7 @@ use crate::objects::lights_halo2::for_each_attached_part;
 use crate::objects::lights_halo2::object_input;
 use crate::objects::lights_halo2::part_markers;
 use crate::objects::lights_halo2::tag_function_at;
+use crate::objects::object_edits::ObjectMove;
 use blam_tags::{TagFile, TagFunction, TagStruct};
 use std::sync::Arc;
 
@@ -142,7 +143,6 @@ pub fn place_h2_light(
             light: light.clone(),
             effect: at.effect.clone(),
             only_under: at.only_under.clone(),
-            path: path.to_owned(),
         });
     }
     // A preview is a third person view.
@@ -164,8 +164,8 @@ pub fn place_h2_light(
     });
 }
 
-/// `render_submit_object_attachments`' `lens_flare`s, at up to eight markers
-/// of their names, and `light_submit_lens_flares`' lights, which take the
+/// `render_submit_object_attachments`' `lens_flare`s, at each marker of their
+/// names (up to [`LENS_FLARE_MARKERS`]), and `light_submit_lens_flares`' lights, which take the
 /// first; no name is the object's origin (`h2_markers`). Then
 /// the lights its effects' events make, `effect_generate_part`'s only light,
 /// and their `lens_flare` parts, which `sub_515280` submits at every marker
@@ -319,6 +319,8 @@ pub struct H2DynamicLight {
     pub value: f32,
     pub shine: crate::objects::object_attachments_halo2::Halo2LightShine,
     pub cluster: (crate::scenario::scenario_constants::BspIndex, u16),
+    /// How a view collects it, and fades it by its distance.
+    pub collected: crate::objects::object_attachments_halo2::Halo2FlareLight,
     /// An effect's light (H2-FX-AUDIT): lit on the level's clock by its
     /// effect's events ([`H2LevelEffectLight`]); its `shine` then holds only
     /// the largest radius it reaches, for what it is drawn on.
@@ -367,27 +369,32 @@ impl H2LevelEffectLight {
 }
 
 impl H2DynamicLight {
-    /// Its sphere: the position and the shine's radius.
-    pub fn sphere(&self) -> blam_tags::math::real_math::BoundingSphere {
-        blam_tags::math::real_math::BoundingSphere { center: self.position, radius: self.shine.radius }
-    }
-
     /// What its passes read (`rasterizer_light_begin`).
     pub fn draw_light(&self) -> H2DrawLight {
         H2DrawLight { position: self.position, radius: self.shine.radius, diffuse: self.shine.diffuse, specular: self.shine.specular }
     }
 
-    /// Whether it leaves object `object` unlit (`ignore parent object`:
-    /// "don't illuminate or shadow the single object we are attached to").
+    /// Whether its passes draw here: a sphere's do, but for one only a
+    /// dynamic environment map is to show (MCC Sapien `0xAA68D0`). The rest
+    /// still count among the lights a view chooses from.
+    pub fn is_drawn(&self) -> bool {
+        use crate::objects::object_attachments_halo2::{Halo2LightType, light_flags};
+        self.definition.kind == Halo2LightType::Sphere && !self.definition.has(light_flags::ONLY_DYNAMIC_ENVMAP)
+    }
+
+    /// Whether it leaves object `object` unlit: the one it hangs on, with
+    /// both `ignore parent object` and `ignore all parents` (MCC Sapien
+    /// `0x814DC0`).
     pub fn ignores_object(&self, object: usize) -> bool {
         use crate::objects::object_attachments_halo2::light_flags;
-        let parent = match self.source {
-            crate::objects::object_attachments_halo2::Halo2LightSource::Object { object: own, .. } => own == object,
-            // An unattached effect light has no parent object.
-            crate::objects::object_attachments_halo2::Halo2LightSource::Effect { object: own, attached, .. } => attached && own == object,
-            crate::objects::object_attachments_halo2::Halo2LightSource::Scenario(_) => false,
-        };
-        parent && self.definition.has(light_flags::IGNORE_PARENT_OBJECT)
+        self.source.parent() == Some(object) && self.definition.has(light_flags::IGNORE_PARENT_OBJECT) && self.definition.has(light_flags::IGNORE_ALL_PARENTS)
+    }
+
+    /// The light after its object's move, its cluster still the old one's.
+    /// Its reach is its tag's, whatever the object's scale.
+    pub fn moved(&self, by: &ObjectMove) -> Self {
+        let effect = self.effect.as_ref().map(|effect| Arc::new(H2LevelEffectLight { transform: by.transform(&effect.transform), ..(**effect).clone() }));
+        Self { position: by.point(self.position), forward: by.direction(self.forward), collected: self.collected.moved(by), effect, ..self.clone() }
     }
 }
 
@@ -426,6 +433,7 @@ pub fn light_reaches(center: [f32; 3], radius: f32, bounds: &blam_tags::math::re
 #[cfg(test)]
 mod level_light_tests {
     use super::*;
+    use crate::objects::object_attachments_halo2::{Halo2LightDefinition, Halo2LightSource, Halo2LightType, light_flags};
 
     /// A sphere meets a box it touches; the control: past its reach it does
     /// not; the box is placed by the transform first.
@@ -438,6 +446,65 @@ mod level_light_tests {
         let moved = blam_tags::math::matrix_math::translation([10.0, 0.0, 0.0]);
         assert!(light_reaches([11.0, 0.5, 0.5], 0.1, &unit, &moved));
         assert!(!light_reaches([11.0, 0.5, 0.5], 0.1, &unit, &identity));
+    }
+
+    fn light(source: Halo2LightSource, kind: Halo2LightType, flags: u32) -> H2DynamicLight {
+        let definition = Halo2LightDefinition { kind, flags, size: [1.0; 2], radius: 4.0, specular_radius: 4.0, diffuse: [[1.0; 3]; 2], brightness: [0.5; 2], ..Halo2LightDefinition::default() };
+        H2DynamicLight {
+            source,
+            position: [0.0; 3],
+            forward: [1.0, 0.0, 0.0],
+            value: 1.0,
+            shine: definition.shine(1.0).expect("lit"),
+            cluster: (0, 0),
+            collected: definition.flare_light([0.0; 3], [1.0, 0.0, 0.0], None, None).expect("collected"),
+            effect: None,
+            definition: Arc::new(definition),
+        }
+    }
+
+    /// A light leaves the object it hangs on unlit only with both of its
+    /// parent flags: Halo 2's `monitor_dynamic` has the first alone and
+    /// lights the monitor. An effect's light hangs on nothing.
+    #[test]
+    fn a_light_ignores_its_object_with_both_flags() {
+        let both = light_flags::IGNORE_PARENT_OBJECT | light_flags::IGNORE_ALL_PARENTS;
+        let hung = || Halo2LightSource::Object { object: 3, attachment: 0 };
+        for (source, flags, ignores) in [
+            (hung(), both, true),
+            (hung(), light_flags::IGNORE_PARENT_OBJECT, false),
+            (hung(), light_flags::IGNORE_ALL_PARENTS, false),
+            (Halo2LightSource::Effect { object: 3, light: 0 }, both, false),
+            (Halo2LightSource::Scenario(3), both, false),
+        ] {
+            let light = light(source, Halo2LightType::Sphere, flags);
+            assert_eq!(light.ignores_object(3), ignores, "{:?} {flags:#x}", light.source);
+            assert!(!light.ignores_object(4), "another object");
+        }
+    }
+
+    /// A light turns and moves with its object, what collects it too, at its
+    /// tag's own reach.
+    #[test]
+    fn a_light_goes_with_its_object() {
+        let still = H2DynamicLight { position: [1.0, 0.0, 0.0], ..light(Halo2LightSource::Object { object: 3, attachment: 0 }, Halo2LightType::Sphere, 0) };
+        // A quarter turn about +z, twice the size, then 10 along +x.
+        let by = ObjectMove([0.0, 2.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 10.0, 0.0, 0.0]);
+        let moved = still.moved(&by);
+        assert_eq!((moved.position, moved.forward), ([10.0, 2.0, 0.0], [0.0, 1.0, 0.0]));
+        assert_eq!((moved.shine.radius, &moved.source), (still.shine.radius, &still.source));
+        assert_eq!(moved.collected, still.collected.moved(&by));
+        assert_ne!(moved.collected, still.collected);
+    }
+
+    /// Only a sphere's passes draw, and not one kept for a dynamic
+    /// environment map.
+    #[test]
+    fn a_frustum_or_envmap_light_draws_nothing() {
+        let drawn = |kind, flags| light(Halo2LightSource::Scenario(0), kind, flags).is_drawn();
+        assert!(drawn(Halo2LightType::Sphere, light_flags::NO_SHADOW));
+        assert!(!drawn(Halo2LightType::Projective, 0));
+        assert!(!drawn(Halo2LightType::Sphere, light_flags::ONLY_DYNAMIC_ENVMAP));
     }
 
     /// The first marker of the name, letter case aside; the origin for none;

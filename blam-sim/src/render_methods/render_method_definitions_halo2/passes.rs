@@ -7,7 +7,7 @@ use crate::render::pass_animation_dx9::Dx9AnimationKind;
 use crate::render::render_blend_dx9::Dx9Blend;
 use crate::render::render_blend_dx9::Dx9BlendEquation;
 use crate::render::render_blend_dx9::Dx9BlendFactor;
-use crate::render_methods::render_state_dx9::{Dx9Compare, Dx9Cull, Dx9Depth};
+use crate::render_methods::render_state_dx9::{Dx9Compare, Dx9Cull, Dx9Depth, Dx9DepthBias};
 use crate::render::pass_animation_dx9::animation_function;
 use super::{
     ChannelMask, ComponentMask, Dx9ParameterValue, Dx9Pass, Dx9PassTexture, Dx9VertexConstant,
@@ -417,6 +417,30 @@ fn read_depth(implementation: TagStruct<'_>) -> Dx9Depth {
     }
 }
 
+/// The bias a pass implementation compiles in: its `depth state`'s, which only
+/// a `custom` depth reads (halo2_tag_test 0x6DB880).
+pub fn read_depth_bias(implementation: TagStruct<'_>) -> Dx9DepthBias {
+    if implementation.read_enum_option("depth").as_deref() != Some("custom") {
+        return Dx9DepthBias::default();
+    }
+    implementation
+        .descend("depth state[0]")
+        .map(|state| Dx9DepthBias {
+            offset: state.read_real("depth bias").unwrap_or(0.0),
+            slope_scale: state.read_real("depth bias slope scale").unwrap_or(0.0),
+        })
+        .unwrap_or_default()
+}
+
+/// What a shader adds to the bias of every pass it draws, whichever layer the
+/// pass is of (Halo 2 MCC Sapien 0xA7D860).
+pub fn shader_depth_bias(shader: TagStruct<'_>) -> Dx9DepthBias {
+    Dx9DepthBias {
+        offset: shader.read_real("Added depth bias offset").unwrap_or(0.0),
+        slope_scale: shader.read_real("Added depth bias slope scale").unwrap_or(0.0),
+    }
+}
+
 /// A pass's `cull state` `mode` (`None` for an empty block) as the faces it
 /// draws. MCC's shader compiler (`sub_6DB880`, `halo2_tag_test.exe`) sets
 /// D3DRS_CULLMODE from table 0xE9DBC8 (`none` 1, `CW` 2, `CCW` 3) and, for an
@@ -533,6 +557,7 @@ pub fn read_pass(
             .unwrap_or_default(),
         blend: read_blend(implementation),
         depth: read_depth(implementation),
+        depth_bias: read_depth_bias(implementation),
         cull: read_cull(implementation),
         channels: ChannelMask::named(
             &implementation
@@ -594,7 +619,8 @@ pub fn change_color_channel(source: &str) -> Option<usize> {
     }
 }
 
-/// The passes of one layer of `shader`, in template order. `load` reads a tag
+/// The passes of one layer of `shader`, in template order, each with the
+/// shader's depth bias ([`shader_depth_bias`]) added to its own. `load` reads a tag
 /// by path, extension and group; a shader with no template has no passes.
 pub fn resolve_h2_layer_passes<T: std::borrow::Borrow<TagFile>>(
     shader: &TagFile,
@@ -614,6 +640,7 @@ pub fn resolve_h2_layer_passes<T: std::borrow::Borrow<TagFile>>(
     let template_root = template.borrow().root();
     let shader_levels = template_applied(shader_parameters(root), template_root);
     let template_levels = template_parameters(template_root);
+    let added_bias = shader_depth_bias(root);
 
     let mut passes = Vec::new();
     for entry in path_elements(template_root, "LODs[0]/pass") {
@@ -623,13 +650,15 @@ pub fn resolve_h2_layer_passes<T: std::borrow::Borrow<TagFile>>(
         let path = entry.read_tag_ref_path("pass").unwrap_or_default();
         let pass =
             load(&path, "shader_pass", b"spas").ok_or_else(|| format!("Cannot read {path}"))?;
-        passes.push(read_pass(
+        let mut pass = read_pass(
             &path,
             pass.borrow().root(),
             implementation,
             &shader_levels,
             &template_levels,
-        )?);
+        )?;
+        pass.depth_bias = pass.depth_bias + added_bias;
+        passes.push(pass);
     }
     Ok(passes)
 }
@@ -687,8 +716,69 @@ pub fn extern_value(name: &str, specular_brightness: f32) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::cull_from_mode;
-    use crate::render_methods::render_state_dx9::Dx9Cull;
+    use super::{cull_from_mode, resolve_h2_layer_passes};
+    use crate::render_methods::render_state_dx9::{Dx9Cull, Dx9DepthBias};
+    use blam_tags::{TagFieldData, TagFile, TagReferenceData};
+
+    fn set(tag: &mut TagFile, path: &str, value: TagFieldData) {
+        let mut root = tag.root_mut();
+        root.field_path_mut(path).unwrap_or_else(|| panic!("no {path}")).set(value).unwrap();
+    }
+
+    fn set_option(tag: &mut TagFile, path: &str, option: &str) {
+        let index = tag.root().field_path(path).and_then(|field| field.option_index(option));
+        let value = index.unwrap_or_else(|| panic!("no {option} in {path}")) as i16;
+        set(tag, path, TagFieldData::ShortEnum { value, name: None });
+    }
+
+    fn add(tag: &mut TagFile, path: &str) {
+        let mut root = tag.root_mut();
+        root.field_path_mut(path).unwrap_or_else(|| panic!("no {path}")).as_block_mut().unwrap().add_element();
+    }
+
+    fn reference(group: [u8; 4], path: &str) -> TagFieldData {
+        TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(group), path.to_owned())) })
+    }
+
+    /// Every pass draws at its own bias and its shader's, added; a pass whose
+    /// depth is not `custom` has none of its own, whatever its state holds.
+    #[test]
+    fn a_shaders_depth_bias_adds_to_each_passes_own() {
+        let new = |group: &str| TagFile::new(blam_tags::test_kits::definitions_root().join("halo2_mcc").join(format!("{group}.json"))).unwrap();
+        let pass = |depth: &str| {
+            let mut tag = new("shader_pass");
+            add(&mut tag, "implementations");
+            add(&mut tag, "implementations[0]/depth state");
+            set_option(&mut tag, "implementations[0]/depth", depth);
+            set(&mut tag, "implementations[0]/depth state[0]/depth bias", TagFieldData::Real(-0.5));
+            set(&mut tag, "implementations[0]/depth state[0]/depth bias slope scale", TagFieldData::Real(2.0));
+            tag
+        };
+        let (custom, opaque) = (pass("custom"), pass("default opaque"));
+        let mut template = new("shader_template");
+        add(&mut template, "LODs");
+        for (at, path) in ["custom", "opaque"].into_iter().enumerate() {
+            add(&mut template, "LODs[0]/pass");
+            set_option(&mut template, &format!("LODs[0]/pass[{at}]/layer"), "overlay");
+            set(&mut template, &format!("LODs[0]/pass[{at}]/pass"), reference(*b"spas", path));
+        }
+        let mut shader = new("shader");
+        set(&mut shader, "template", reference(*b"stem", "template"));
+        let biases = |shader: &TagFile| -> Vec<Dx9DepthBias> {
+            let load = |path: &str, _: &str, _: &[u8; 4]| match path {
+                "template" => Some(&template),
+                "custom" => Some(&custom),
+                "opaque" => Some(&opaque),
+                _ => None,
+            };
+            resolve_h2_layer_passes(shader, load, "overlay", 0).unwrap().iter().map(|pass| pass.depth_bias).collect()
+        };
+        let bias = |offset, slope_scale| Dx9DepthBias { offset, slope_scale };
+        assert_eq!(biases(&shader), [bias(-0.5, 2.0), bias(0.0, 0.0)]);
+        set(&mut shader, "Added depth bias offset", TagFieldData::Real(0.25));
+        set(&mut shader, "Added depth bias slope scale", TagFieldData::Real(-10.0));
+        assert_eq!(biases(&shader), [bias(-0.25, -8.0), bias(0.25, -10.0)]);
+    }
 
     /// The old rule culled every pass as the frame does; `none` draws both
     /// sides and `CCW` the side `CW` culls (the control: the old rule is

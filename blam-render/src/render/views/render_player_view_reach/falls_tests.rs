@@ -668,6 +668,7 @@ mod tests {
         assert!(!reached.is_empty(), "the walk reaches cluster 4's instances");
         assert_eq!(reached, expected, "cluster 4's instances in the collector's order");
         assert_eq!(&listed[..reached.len()], &reached[..], "the reached instances first");
+        assert_eq!(listed, reached, "no generic-only BSP instances restored after the walk");
     }
 
     /// REACH-LM, the user's f15 shot 455 (camera (17.69, 18.07, 9.38),

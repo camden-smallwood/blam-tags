@@ -144,6 +144,8 @@ fn lit_pixels(gpu: &Gpu, scene: &HudScene) -> usize {
     }
     let notes = renderer.take_notes();
     assert!(notes.is_empty(), "{notes:#?}");
+    let report = renderer.report(0, 2).expect("the frame was prepared");
+    assert!(report.ready(), "{report:#?}");
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

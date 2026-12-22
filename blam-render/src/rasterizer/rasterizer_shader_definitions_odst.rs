@@ -2,8 +2,8 @@
 //! [`Halo3Shaders`] (ODST's render methods compile as Halo 3's: one source
 //! folder, one dialect), and the one entry Halo 3 lacks, `stipple` (index
 //! 18 of ODST's `entry_point_enum`, 1-odst-level.md section 2.2), which S-2
-//! refuses ("Halo 3 has none") and this file translates through the same
-//! gen3 translator.
+//! refuses ("Halo 3 has none") unless it is asked for by name
+//! ([`Halo3Shaders::stipple_pass`]).
 //!
 //! `stipple` is the instance fade's pre-pass (1-odst section 4.2;
 //! `render_instance_mesh_part`, ODST `0x1409403D0`): colour writes off,
@@ -18,64 +18,25 @@
 //! compared per part (`rasterizer_stipple_set_fade_byte`); that difference
 //! is ODST's binary over Ares, read in ODST's `render_instance_mesh_part`.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use crate::rasterizer::rasterizer_stipple_odst::OdstStencilMode;
 use crate::rasterizer::rasterizer_stipple_odst::stencil_mode;
-use crate::rasterizer::rasterizer_shader_definitions_gen3::Gen3Sources;
 use blam_tags::render_method::RenderMethodDefinition;
 use crate::rasterizer::rasterizer_shader_definitions::Halo3Shaders;
 use crate::rasterizer::rasterizer_shader_definitions::Halo3Stage;
 use crate::rasterizer::rasterizer_shader_definitions::Halo3Vertex;
-use crate::rasterizer::rasterizer_shader_definitions::halo3_layout;
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::render_methods::render_method_submit::PassRef;
-use blam_shade::hlsl::emit::{Backend, Stage, link};
-use blam_shade::interface::WgpuInterface;
 use blam_tags::tag_file_backends::TagSource;
 
 /// ODST's fade pre-pass entry (1-odst section 2.2: `entry_point_enum` 18).
 pub const STIPPLE_ENTRY: &str = "stipple";
 
-/// The vertex types `VERTEX_TYPES` numbers (`gen3::shaders`), as
-/// [`Halo3Vertex`] does.
-fn vertex_index(vertex: Halo3Vertex) -> usize {
-    match vertex {
-        Halo3Vertex::World => 0,
-        Halo3Vertex::Rigid => 1,
-        Halo3Vertex::Skinned => 2,
-        Halo3Vertex::FlatWorld => 3,
-        Halo3Vertex::FlatRigid => 4,
-    }
-}
-
-/// What a stipple pass is translated from.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct StippleKey {
-    definition: String,
-    options: Vec<usize>,
-    vertex: Halo3Vertex,
-}
-
-/// FNV-1a over `text`, the stage kind first (S-2's identity of a stage, so
-/// one stage translated by either half has one id).
-fn shader_id(text: &str, stage: Stage) -> ShaderId {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let kind = [u8::from(stage == Stage::Pixel)];
-    for byte in kind.iter().chain(text.as_bytes()) {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    ShaderId(hash)
-}
-
-/// The stipple pre-pass's state (mode 21): no colour, depth tested (the
-/// renderer's reversed test) and not written, nothing culled (the level's
-/// passes cull nothing: `Halo3MaterialBuilder::pass`), stencil bit 0
+/// The stipple pre-pass's state (mode 21): no colour, stencil bit 0
 /// replaced by the stage's reference 1 where the pixel survives the clip.
+/// Its depth and cull state are the draw's it precedes, which the executor
+/// lays over these (`render::odst_stipple_batch`).
 pub fn stipple_state() -> PassState {
     PassState {
         depth_write: false,
@@ -89,14 +50,11 @@ pub fn stipple_state() -> PassState {
 /// A kit's ODST passes: Halo 3's through [`Halo3Shaders`], and `stipple`.
 pub struct OdstShaders {
     halo3: Halo3Shaders,
-    sources: Gen3Sources,
-    stages: HashMap<ShaderId, Halo3Stage>,
-    passes: HashMap<StippleKey, Result<PassRef, Arc<str>>>,
 }
 
 impl OdstShaders {
     pub fn new(host: &crate::host::Host, source: &TagSource) -> Self {
-        Self { halo3: Halo3Shaders::new(host, source), sources: Gen3Sources::new(host, source), stages: HashMap::new(), passes: HashMap::new() }
+        Self { halo3: Halo3Shaders::new(host, source) }
     }
 
     /// Every entry but `stipple`: Halo 3's translation, unchanged.
@@ -107,13 +65,13 @@ impl OdstShaders {
 
     /// The render method definition at `path`, read once.
     #[cfg(test)]
-    pub fn definition(&mut self, path: &str) -> Option<Arc<RenderMethodDefinition>> {
+    pub fn definition(&mut self, path: &str) -> Option<std::sync::Arc<RenderMethodDefinition>> {
         self.halo3.definition(path)
     }
 
-    /// A stage either half kept.
+    /// A stage a pass names.
     pub fn stage(&self, id: ShaderId) -> Option<&Halo3Stage> {
-        self.stages.get(&id).or_else(|| self.halo3.stage(id))
+        self.halo3.stage(id)
     }
 
     /// `definition`'s `stipple` pass on `vertex` with `options`: its two
@@ -127,36 +85,14 @@ impl OdstShaders {
         if !definition.entry_points.iter().any(|known| known == STIPPLE_ENTRY) {
             return Err(format!("{} has no stipple entry point (an ODST definition lists it as entry 18)", definition.path));
         }
-        let key = StippleKey { definition: definition.path.clone(), options: options.to_vec(), vertex };
-        if let Some(known) = self.passes.get(&key) {
-            return known.clone().map_err(|error| error.to_string());
-        }
-        let made = self
-            .sources
-            .translate_entry_for(Backend::Wgpu450, &[], definition, options, STIPPLE_ENTRY, vertex_index(vertex), false)
-            .and_then(|(vertex_stage, pixel_stage)| link(&vertex_stage, &pixel_stage, &[]))
-            .map(|linked| {
-                let vertex_id = shader_id(&linked.vertex, Stage::Vertex);
-                let pixel_id = shader_id(&linked.pixel, Stage::Pixel);
-                self.stages.entry(vertex_id).or_insert_with(|| Halo3Stage { source: Arc::from(linked.vertex), stage: Stage::Vertex });
-                self.stages.entry(pixel_id).or_insert_with(|| Halo3Stage { source: Arc::from(linked.pixel), stage: Stage::Pixel });
-                PassRef {
-                    vertex: vertex_id,
-                    fragment: Some(pixel_id),
-                    layout: halo3_layout(vertex),
-                    interface: Some(Arc::<WgpuInterface>::new(linked.interface)),
-                    state: stipple_state(),
-                }
-            })
-            .map_err(|error| Arc::<str>::from(format!("{} stipple: {error}", definition.path)));
-        self.passes.insert(key, made.clone());
-        made.map_err(|error| error.to_string())
+        self.halo3.stipple_pass(definition, options, vertex, &[])
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rasterizer::rasterizer_shader_definitions::halo3_layout;
     use blam_sim::tag_files::test_kits::kit_root;
     use blam_sim::tag_files::test_kits::kit_source_at;
     use blam_sim::tag_files::tag_loader::TagLoader;
@@ -207,8 +143,9 @@ mod tests {
     }
 
     /// The gate on one ODST level: every structure render method, each
-    /// level entry it has on world and rigid, and `stipple` wherever the
-    /// definition lists it, translated, linked and validated in naga.
+    /// level entry it has on world and rigid, and `stipple` (on the objects'
+    /// skinned vertex too) wherever the definition lists it, translated,
+    /// linked and validated in naga.
     /// Prints counts; fails on any refusal. The control: Halo 3's
     /// translator refuses the same stipple entry (S-2), so the pass here is
     /// ODST's own work.
@@ -233,8 +170,11 @@ mod tests {
                 continue;
             }
             let opaque = blam_sim::render::render_blend::RenderMethodDefinitionBlend::blend(&*definition, options) == blam_tags::render_method::AlphaBlendMode::Opaque;
-            for vertex in [Halo3Vertex::World, Halo3Vertex::Rigid] {
-                for entry in LEVEL_ENTRIES.iter().filter(|e| definition.entry_points.iter().any(|k| k == *e)) {
+            for vertex in [Halo3Vertex::World, Halo3Vertex::Rigid, Halo3Vertex::Skinned] {
+                // Objects (skinned) light through entries of their own, but
+                // fade through the same pre-pass.
+                let entries = if vertex == Halo3Vertex::Skinned { &[][..] } else { &LEVEL_ENTRIES[..] };
+                for entry in entries.iter().filter(|e| definition.entry_points.iter().any(|k| k == *e)) {
                     match shaders.halo3().method_pass(&definition, options, entry, vertex, &[]) {
                         Ok(pass) => match validate(&shaders, &pass) {
                             Ok(()) => {

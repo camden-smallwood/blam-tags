@@ -6,12 +6,13 @@ use crate::math::random_math::{high16_over_65535, lcg_step};
 use blam_tags::{TagFile, TagFunction, TagStruct};
 use std::collections::HashMap;
 use std::sync::Arc;
+use crate::units::vehicle_type_human_jeep::JeepExports;
 
 /// What the panel has set, by object geometry and then input name: a lookup
 /// by name borrows it rather than building a key, which every slider, every
-/// frame, would otherwise do.
+/// frame, would otherwise do. Beside it, each geometry's live jeep sample.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct FunctionInputs(HashMap<u64, HashMap<String, f32>>);
+pub struct FunctionInputs(HashMap<u64, HashMap<String, f32>>, HashMap<u64, JeepExports>);
 
 impl FunctionInputs {
     pub fn new() -> Self {
@@ -20,7 +21,47 @@ impl FunctionInputs {
 
     /// What is set of `name` for the object of `geometry_id`.
     pub fn get(&self, geometry_id: u64, name: &str) -> Option<f32> {
+        self.manual(geometry_id, name).or_else(|| self.jeep(geometry_id)?.value(name))
+    }
+
+    pub(super) fn manual(&self, geometry_id: u64, name: &str) -> Option<f32> {
         self.0.get(&geometry_id)?.get(name).copied()
+    }
+
+    /// Live root exports sit underneath the panel's manual overrides, one
+    /// sample per geometry: while a reload settles, the page before it still
+    /// draws from its own. [`Self::carry`] leaves them, since the new load's
+    /// engine has to be sampled again.
+    pub fn set_jeep(&mut self, geometry_id: u64, sample: Option<JeepExports>) {
+        match sample {
+            Some(sample) => {
+                self.1.insert(geometry_id, sample);
+            }
+            None => {
+                self.1.remove(&geometry_id);
+            }
+        }
+    }
+
+    /// The direct Wwise `fake_audio_speed` row reads the previous value
+    /// (tag_test: H4 0x140F2105A, H2AMP 0x140F1FF6C), before the speed update.
+    /// Authored curves were already evaluated on the current sample.
+    pub fn sound_value(&self, geometry_id: u64, name: &str, value: f32, active: bool) -> f32 {
+        if name == JeepExports::AUDIO_SPEED && !self.contains(geometry_id, name)
+            && let Some(jeep) = self.jeep(geometry_id).filter(|j| j.audio_speed.is_some())
+        {
+            return jeep.rtpc_audio_speed;
+        }
+        if active { value } else { f32::NAN }
+    }
+
+    fn jeep(&self, geometry_id: u64) -> Option<JeepExports> {
+        self.1.get(&geometry_id).copied()
+    }
+
+    pub(super) fn forced_export(&self, geometry_id: u64) -> Option<&'static str> {
+        let sample = self.jeep(geometry_id)?;
+        (sample.force_active && !self.contains(geometry_id, JeepExports::POWER)).then_some(JeepExports::POWER)
     }
 
     pub fn get_mut(&mut self, geometry_id: u64, name: &str) -> Option<&mut f32> {
@@ -28,7 +69,7 @@ impl FunctionInputs {
     }
 
     pub fn contains(&self, geometry_id: u64, name: &str) -> bool {
-        self.get(geometry_id, name).is_some()
+        self.0.get(&geometry_id).is_some_and(|set| set.contains_key(name))
     }
 
     pub fn insert(&mut self, geometry_id: u64, name: impl Into<String>, value: f32) {
@@ -71,6 +112,7 @@ impl FunctionInputs {
     /// again once its page is gone.
     pub fn retain_objects(&mut self, live: &[u64]) {
         self.0.retain(|geometry_id, _| live.contains(geometry_id));
+        self.1.retain(|geometry_id, _| live.contains(geometry_id));
     }
 
     /// Sets for the object of `to` what is set for `from`, by name, over
@@ -97,6 +139,25 @@ impl FromIterator<((u64, String), f32)> for FunctionInputs {
 
 /// Every name an object answers to this frame.
 pub type FunctionValues = HashMap<String, f32>;
+
+/// `object_get_function_value` of the object a model variant's child was
+/// created with, for a name the child does not answer: the value and
+/// whether it is on.
+pub type ParentValue<'a> = &'a dyn Fn(&str) -> (f32, bool);
+
+/// Extra state read by recursive function evaluation. A live type export
+/// may remain active at zero; it still passes through the tag's curve.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Evaluation<'a> {
+    pub cached: Option<&'a FunctionValues>,
+    pub forced: Option<&'a str>,
+    /// Who answers a name nothing on this object does. The evaluator reads
+    /// a function's import, range, `scale by` and `turn off with` through
+    /// the same get, so those ask up too (Halo 3 Sapien `0x14094B980`,
+    /// ODST `0x1409E6DD0`, Reach `0x14107FAD0`, Halo 4 `0x14120DE40`,
+    /// H2A `0x1411CA350`; Halo 2 tag_test `0x86ECD0` its `scale by` alone).
+    pub parent: Option<ParentValue<'a>>,
+}
 
 // How many function-value maps were copied out of a frame, per thread, under `cfg(test)`
 // only. The preview's steps read them by reference now (the audit's WP13a-03), so the answer
@@ -260,13 +321,25 @@ impl FunctionSwitch {
         clock: Clock,
         depth: usize,
     ) -> (f32, bool) {
-        let (switch, _) = owner.value(&self.switch, inputs, scripted, clock, depth + 1);
+        self.evaluate_cached(owner, inputs, scripted, clock, depth, Evaluation::default())
+    }
+
+    pub(crate) fn evaluate_cached(
+        &self,
+        owner: &ObjectFunctions,
+        inputs: &FunctionValues,
+        scripted: &FunctionValues,
+        clock: Clock,
+        depth: usize,
+        cached: Evaluation<'_>,
+    ) -> (f32, bool) {
+        let (switch, _) = owner.value_cached(&self.switch, inputs, scripted, clock, depth + 1, cached);
         let picked = self
             .cases
             .iter()
             .find(|([lower, upper], _)| *lower <= switch && switch <= *upper);
         match picked {
-            Some((_, function)) => owner.value(function, inputs, scripted, clock, depth + 1),
+            Some((_, function)) => owner.value_cached(function, inputs, scripted, clock, depth + 1, cached),
             None => (0.0, false),
         }
     }

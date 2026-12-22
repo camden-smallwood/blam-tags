@@ -70,13 +70,17 @@
 //! The map reads the game's depth (0 near, 1 far) in its own target, so its
 //! generate pass compares less-equal, unlike the frame's reversed depth.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use blam_sim::objects::object_edits::ObjectEdits;
 use blam_sim::structures::structure_lighting_info_halo4::{Halo4DynamicLight, Halo4LightType, draws_forward};
 use blam_sim::render::render_lights_halo4::{H4ShadowFrame, lookup_rows};
 
+use crate::render::render_lights_halo4::H4LightListing;
 use crate::render::render_lights_halo4::screen::H4ScreenLight;
+use crate::render::render::frame_caches_off;
 
 use crate::render::render_lights_halo4::screen::LIGHT;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
@@ -94,7 +98,9 @@ use blam_tags::math::real_math::BoundingSphere;
 use blam_tags::math::real_math::Plane;
 use blam_tags::math::real_math::SphereTest;
 use blam_tags::math::real_math::sphere_test;
+use crate::render::render_picking::Picked;
 use crate::render::render_visibility::instance_sphere;
+use crate::render::render_visibility_publish::ObjectStandIns;
 use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
 use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render::render_instance::DrawableTags;
@@ -109,7 +115,7 @@ use crate::render::render_mesh::MeshDesc;
 use crate::render::render_mesh::MeshEntry;
 use crate::render::render_mesh::MeshId;
 use crate::render::render_mesh::MeshPart;
-use crate::render::render_mesh::PartKind;
+use crate::render::render_lightmap_shadows_halo4::part_casts;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render::render_scene::Scene;
 use crate::render_methods::render_method_submit::VertexKind;
@@ -273,6 +279,7 @@ pub fn generate_state() -> PassState {
 pub struct H4LightShadowGenerate {
     layout: VertexLayoutId,
     vertex: ShaderStage,
+    cached_pass: Option<PassRef>,
 }
 
 impl H4LightShadowGenerate {
@@ -281,18 +288,37 @@ impl H4LightShadowGenerate {
         let position = layout.attributes.iter().find(|a| a.location == 0)?;
         let source = generate_source(position.format)?;
         let vertex = ShaderStage { label: "halo4 light shadow generate", source: StageSource::Wgsl(Arc::from(source)), entry: "vs_light_shadow".to_owned() };
-        Some(Self { layout: layout.id(), vertex })
+        let mut generate = Self { layout: layout.id(), vertex, cached_pass: None };
+        if !frame_caches_off("campaign_h4_lights") {
+            generate.cached_pass = Some(generate.make_pass());
+        }
+        Some(generate)
+    }
+
+    fn cached_pass(&self) -> Option<&PassRef> {
+        self.cached_pass.as_ref().filter(|_| !frame_caches_off("campaign_h4_lights"))
+    }
+
+    fn make_pass(&self) -> PassRef {
+        PassRef {
+            vertex: self.vertex.id(),
+            fragment: None,
+            layout: self.layout,
+            interface: None,
+            state: generate_state(),
+        }
     }
 }
 
 impl MaterialPasses for H4LightShadowGenerate {
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
-        (entry == LIGHT_SHADOW_GENERATE).then(|| PassRef { vertex: self.vertex.id(), fragment: None, layout: self.layout, interface: None, state: generate_state() })
+        (entry == LIGHT_SHADOW_GENERATE).then(|| self.cached_pass().cloned().unwrap_or_else(|| self.make_pass()))
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        (id == self.vertex.id()).then(|| self.vertex.clone())
+        let vertex = self.cached_pass().map_or_else(|| self.vertex.id(), |pass| pass.vertex);
+        (id == vertex).then(|| self.vertex.clone())
     }
 }
 
@@ -309,12 +335,21 @@ pub struct H4ShadowedLight {
     pub mirrors: Vec<u32>,
     pub position: [f32; 3],
     pub forward: [f32; 3],
+    /// What reaches into its map, and whether objects stay out of it.
+    frustum: Vec<Plane>,
+    ignore_objects: bool,
+    /// Its place in the clusters' lists ([`H4ScreenLight::listing`]).
+    listing: H4LightListing,
 }
 
 /// The level's shadowed screen-space spots.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct H4LightShadows {
     pub lights: Vec<H4ShadowedLight>,
+    /// Each light's view and mirror list as built by the layer.
+    generate_views: Vec<Arc<StageView>>,
+    /// Each object's mirror by that object: a hidden one leaves every map.
+    pub stand_ins: ObjectStandIns,
     /// The map's frame target (shared by every light's shadow).
     base: Arc<AtomicU32>,
     /// On by default; off, each generate stage draws no caster (the map stays
@@ -324,9 +359,47 @@ pub struct H4LightShadows {
     /// points from unturned rows (`super::lights`' module doc, H4-LSHAPE):
     /// the valhalla gate's control.
     pub unturned: Arc<AtomicBool>,
+    /// The mirrors' meshes, for an edit to add to.
+    meshes: MirrorMeshes,
 }
 
 impl H4LightShadows {
+    /// These shadows after an edit of the level's objects, already in
+    /// `scene`: an edited object is in the maps of the lights that reach it
+    /// now. The lights are the level's own and stay.
+    pub fn edited(&self, scene: &mut Scene, edits: &ObjectEdits) -> Self {
+        let mut out = self.clone();
+        for light in &mut out.lights {
+            self.stand_ins.drop_edited(edits, &mut light.mirrors);
+        }
+        for index in 0..scene.instances.len() as u32 {
+            let instance = &scene.instances[index as usize];
+            if !instance.tags.intersects(CASTS) || instance.tags.intersects(DrawableTags::RIG.union(DrawableTags::SKY)) {
+                continue;
+            }
+            if !matches!(instance.pick.decode(), Picked::Object(object) if edits.of(Some(object)).is_some()) {
+                continue;
+            }
+            let original = instance.clone();
+            let Some(sphere) = instance_sphere(scene, index) else { continue };
+            let reached = |light: &H4ShadowedLight| !light.ignore_objects && sphere_test(&light.frustum, &sphere) != SphereTest::Outside;
+            if !out.lights.iter().any(reached) || !casting_mesh(scene, original.mesh) {
+                continue;
+            }
+            let Some(mesh) = out.meshes.mirror(scene, original.mesh) else { continue };
+            let mirror = scene.instances.len() as u32;
+            for light in out.lights.iter_mut().filter(|light| reached(light)) {
+                light.mirrors.push(mirror);
+            }
+            out.stand_ins.stand_in(mirror, original.pick);
+            scene.instances.push(mirror_instance(&original, mesh));
+        }
+        if !out.generate_views.is_empty() {
+            out.generate_views = out.lights.iter().map(H4ShadowedLight::every_mirror).collect();
+        }
+        out
+    }
+
     /// The one map, every light's in turn (`RenderShadow` renders each just
     /// before its light into the same surface).
     pub fn targets() -> Vec<TargetDesc> {
@@ -338,41 +411,107 @@ impl H4LightShadows {
         self.base.store(base, Ordering::Relaxed);
     }
 
-    /// The lights `view` sees (their reach meets its frustum), in order.
+    /// The lights `view` sees (`H4ShadowedLight::seen`), in order.
     pub fn visible(&self, view: &View) -> Vec<&H4ShadowedLight> {
         let frustum = view.frustum();
-        self.lights.iter().filter(|l| sphere_test(&frustum, &l.sphere) != SphereTest::Outside).collect()
+        self.lights.iter().filter(|light| light.seen(&frustum)).collect()
     }
 
     /// `view`'s stages: per light its map, then the light reading it.
     pub fn stages(&self, view: &View) -> Vec<StageDesc> {
         let target = TargetRef::Frame(self.base.load(Ordering::Relaxed));
         let shown = self.casters_shown.load(Ordering::Relaxed);
+        // The prepared lists hold every mirror.
+        let cached = !frame_caches_off("campaign_h4_lights") && !self.stand_ins.hides_any();
+        let frustum = view.frustum();
         let mut out = Vec::new();
-        for light in self.visible(view) {
-            let mirrors = if shown { light.mirrors.iter().map(|&i| (i, 1.0)).collect() } else { Vec::new() };
-            out.push(StageDesc {
-                name: "halo4 light shadow generate",
-                kind: StageKind::Draw,
-                targets: TargetSet { color: Vec::new(), depth: Some(target), inputs: Vec::new() },
-                clear: Some(ClearValues { color: None, depth: Some(1.0), stencil: None }),
-                select: Select { tags: LIGHT_SHADOW_SELECT, pass: PassFilter::Opaque },
-                entry: LIGHT_SHADOW_GENERATE,
-                order: DrawOrder::StateSorted,
-                view: Some(Arc::new(StageView { view: light.view, visible: Some(VisibleSet { instances: mirrors, objects: Vec::new() }), viewport: Some([0, 0, SHADOW_RESOLUTION, SHADOW_RESOLUTION]) })),
-                ..StageDesc::default()
-            });
-            out.push(StageDesc {
-                name: "halo4 shadowed light",
-                kind: StageKind::Draw,
-                targets: TargetSet { color: vec![TargetRef::Hdr], depth: None, inputs: Vec::new() },
-                select: Select { tags: DrawableTags::SCREEN, pass: PassFilter::All },
-                entry: LIGHT,
-                view: Some(Arc::new(StageView { view: *view, visible: Some(VisibleSet { instances: vec![(light.quad, 1.0)], objects: Vec::new() }), viewport: None })),
-                ..StageDesc::default()
-            });
+        for (index, light) in self.lights.iter().enumerate() {
+            if !light.seen(&frustum) {
+                continue;
+            }
+            let prepared = if cached && shown {
+                self.generate_views.get(index).filter(|prepared| {
+                    // `lights` is also used by diagnostics and can be edited.
+                    // Reuse only when the original list and camera still match.
+                    super::same_view(&prepared.view, &light.view)
+                        && prepared.visible.as_ref().is_some_and(|v| v.instances.iter().map(|&(i, _)| i).eq(light.mirrors.iter().copied()))
+                }).cloned()
+            } else {
+                None
+            };
+            let mirrors = || if shown { self.stand_ins.shown(&light.mirrors) } else { Vec::new() };
+            out.push(generate_stage(target, prepared.unwrap_or_else(|| light.generate_stage_view(mirrors()))));
+            out.push(shadowed_light_stage(*view, vec![(light.quad, 1.0)]));
         }
         out
+    }
+
+    /// Preload the light-specific materials and caster layouts without the
+    /// main camera's frustum test. All lights share the same depth target
+    /// and caster pipeline states, so visit each caster mirror once.
+    pub(crate) fn preload_stages(&self, view: &View) -> Vec<StageDesc> {
+        if self.lights.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mirrors = self.lights.iter().flat_map(|light| &light.mirrors)
+            .filter(|&&id| seen.insert(id)).map(|&id| (id, 1.0)).collect();
+        let target = TargetRef::Frame(self.base.load(Ordering::Relaxed));
+        let casters = Arc::new(StageView {
+            view: *view,
+            visible: Some(VisibleSet { instances: mirrors, objects: Vec::new() }),
+            viewport: Some([0, 0, SHADOW_RESOLUTION, SHADOW_RESOLUTION]),
+        });
+        let quads = self.lights.iter().map(|light| (light.quad, 1.0)).collect();
+        vec![generate_stage(target, casters), shadowed_light_stage(*view, quads)]
+    }
+}
+
+fn generate_stage(target: TargetRef, view: Arc<StageView>) -> StageDesc {
+    StageDesc {
+        name: "halo4 light shadow generate",
+        kind: StageKind::Draw,
+        targets: TargetSet { color: Vec::new(), depth: Some(target), inputs: Vec::new() },
+        clear: Some(ClearValues { color: None, depth: Some(1.0), stencil: None }),
+        select: Select { tags: LIGHT_SHADOW_SELECT, pass: PassFilter::Opaque },
+        entry: LIGHT_SHADOW_GENERATE,
+        order: DrawOrder::StateSorted,
+        view: Some(view),
+        ..StageDesc::default()
+    }
+}
+
+fn shadowed_light_stage(view: View, instances: Vec<(u32, f32)>) -> StageDesc {
+    StageDesc {
+        name: "halo4 shadowed light",
+        kind: StageKind::Draw,
+        targets: TargetSet { color: vec![TargetRef::Hdr], depth: None, inputs: Vec::new() },
+        select: Select { tags: DrawableTags::SCREEN, pass: PassFilter::All },
+        entry: LIGHT,
+        view: Some(Arc::new(StageView { view, visible: Some(VisibleSet { instances, objects: Vec::new() }), viewport: None })),
+        ..StageDesc::default()
+    }
+}
+
+impl H4ShadowedLight {
+    /// Whether the view of `frustum` draws it: its reach meets the frustum,
+    /// and the view collects it.
+    fn seen(&self, frustum: &[Plane]) -> bool {
+        sphere_test(frustum, &self.sphere) != SphereTest::Outside && self.listing.draws()
+    }
+
+    /// Its map drawn from every mirror of its list.
+    fn every_mirror(&self) -> Arc<StageView> {
+        self.generate_stage_view(self.mirrors.iter().map(|&mirror| (mirror, 1.0)).collect())
+    }
+
+    /// Its map drawn from `instances` of its mirrors.
+    fn generate_stage_view(&self, instances: Vec<(u32, f32)>) -> Arc<StageView> {
+        Arc::new(StageView {
+            view: self.view,
+            visible: Some(VisibleSet { instances, objects: Vec::new() }),
+            viewport: Some([0, 0, SHADOW_RESOLUTION, SHADOW_RESOLUTION]),
+        })
     }
 }
 
@@ -387,106 +526,158 @@ pub struct H4LightShadowsBuilt {
     pub drawn: usize,
 }
 
+/// The mirrors' meshes: one depth material per vertex layout, one mesh per
+/// caster mesh.
+#[derive(Debug, Clone, Default)]
+struct MirrorMeshes {
+    /// `None` for a layout with no float position.
+    by_layout: HashMap<VertexLayoutId, Option<MaterialId>>,
+    by_mesh: HashMap<MeshId, MeshId>,
+}
+
+impl MirrorMeshes {
+    /// `mesh`'s casting parts on the depth material, added to `scene` the
+    /// first time; `None` where its layout has no float position.
+    fn mirror(&mut self, scene: &mut Scene, mesh: MeshId) -> Option<MeshId> {
+        if let Some(&mirror) = self.by_mesh.get(&mesh) {
+            return Some(mirror);
+        }
+        let desc = &scene.meshes.get(mesh.0 as usize)?.desc;
+        let material = (*self.by_layout.entry(desc.layout.id()).or_insert_with(|| {
+            H4LightShadowGenerate::new(&desc.layout).map(|m| {
+                scene.materials.push(MaterialEntry { passes: Arc::new(m) });
+                MaterialId(scene.materials.len() as u32 - 1)
+            })
+        }))?;
+        let copy = MeshDesc {
+            layout: desc.layout.clone(),
+            vertices: desc.vertices.clone(),
+            indices: desc.indices.clone(),
+            parts: desc.parts.iter().filter(|p| part_casts(&scene.materials, p)).map(|p| MeshPart { material, sort: None, ..p.clone() }).collect(),
+            streams: Vec::new(),
+            bounds: desc.bounds,
+        };
+        scene.meshes.push(MeshEntry { desc: copy });
+        let mirror = MeshId(scene.meshes.len() as u32 - 1);
+        self.by_mesh.insert(mesh, mirror);
+        Some(mirror)
+    }
+}
+
+/// Whether any part of `mesh` casts.
+fn casting_mesh(scene: &Scene, mesh: MeshId) -> bool {
+    scene.meshes.get(mesh.0 as usize).is_some_and(|mesh| mesh.desc.parts.iter().any(|p| part_casts(&scene.materials, p)))
+}
+
+/// `original`'s mirror, drawing `mesh`.
+fn mirror_instance(original: &Instance, mesh: MeshId) -> Instance {
+    Instance {
+        mesh,
+        transform: original.transform,
+        lighting: InstanceLighting::None,
+        cubemap: None,
+        fade: FadeRange::default(),
+        cluster: original.cluster,
+        tags: LIGHT_SHADOW_TAGS,
+        pick: original.pick,
+    }
+}
+
 /// Each light of `lights` (each with a shadow) on its own screen quad, and
 /// depth mirrors of every opaque structure, instance and object part some
 /// light's frustum meets, appended to `scene` (the caller names them).
 pub fn h4_light_shadows_layer(scene: &mut Scene, lights: Vec<H4ScreenLight>) -> (H4LightShadows, H4LightShadowsBuilt) {
     let mut built = H4LightShadowsBuilt::default();
+    let cached = !frame_caches_off("campaign_h4_lights");
     let base = Arc::new(AtomicU32::new(0));
-    let mut kept: Vec<(H4LightShadow, H4ScreenLight)> = Vec::new();
+    let mut kept = Vec::new();
     for mut light in lights {
         let Some(shadow) = light.shadow_mut() else { continue };
         shadow.base = base.clone();
-        let shadow = shadow.clone();
-        kept.push((shadow, light));
+        kept.push((shadow.frame, shadow.bias, shadow.ignore_objects, light));
     }
-    let frusta: Vec<Vec<Plane>> = kept.iter().map(|(shadow, _)| shadow.frame.frustum()).collect();
+    let frusta: Vec<Vec<Plane>> = kept.iter().map(|(frame, _, _, _)| frame.frustum()).collect();
+    let mut per_light = vec![Vec::new(); if cached { kept.len() } else { 0 }];
     // Mirrors of every caster some light reaches: one depth material per
     // layout, one mirror mesh per caster mesh.
-    let mut layout_materials: std::collections::HashMap<VertexLayoutId, Option<MaterialId>> = std::collections::HashMap::new();
-    let mut mirror_meshes: std::collections::HashMap<u32, MeshId> = std::collections::HashMap::new();
+    let mut meshes = MirrorMeshes::default();
     let mut mirrors: Vec<(u32, BoundingSphere, bool)> = Vec::new();
-    let originals = scene.instances.len() as u32;
+    let mut stand_ins = ObjectStandIns::default();
+    let originals = if cached && kept.is_empty() { 0 } else { scene.instances.len() as u32 };
     for index in 0..originals {
         let instance = &scene.instances[index as usize];
         if !instance.tags.intersects(CASTS) || instance.tags.intersects(DrawableTags::RIG.union(DrawableTags::SKY)) {
             continue;
         }
         let Some(sphere) = instance_sphere(scene, index) else { continue };
-        if !frusta.iter().any(|planes| sphere_test(planes, &sphere) != SphereTest::Outside) {
-            continue;
-        }
+        let Some(first) = frusta.iter().position(|planes| sphere_test(planes, &sphere) != SphereTest::Outside) else { continue };
         let object = instance.tags.intersects(DrawableTags::OBJECT);
         let original = instance.clone();
-        let Some(mesh) = scene.meshes.get(original.mesh.0 as usize) else { continue };
-        if !mesh.desc.parts.iter().any(|p| p.kind == PartKind::Opaque) {
+        if !casting_mesh(scene, original.mesh) {
             continue;
         }
-        let layout = mesh.desc.layout.clone();
-        let material = *layout_materials.entry(layout.id()).or_insert_with(|| {
-            H4LightShadowGenerate::new(&layout).map(|m| {
-                scene.materials.push(MaterialEntry { passes: Arc::new(m) });
-                MaterialId(scene.materials.len() as u32 - 1)
-            })
-        });
-        let Some(material) = material else {
+        let Some(mirror_mesh) = meshes.mirror(scene, original.mesh) else {
             built.unmirrored += 1;
             continue;
         };
-        let mirror_mesh = *mirror_meshes.entry(original.mesh.0).or_insert_with(|| {
-            let desc = &scene.meshes[original.mesh.0 as usize].desc;
-            let copy = MeshDesc {
-                layout: desc.layout.clone(),
-                vertices: desc.vertices.clone(),
-                indices: desc.indices.clone(),
-                parts: desc.parts.iter().filter(|p| p.kind == PartKind::Opaque).map(|p| MeshPart { material, sort: None, ..p.clone() }).collect(),
-                streams: Vec::new(),
-                bounds: desc.bounds,
-            };
-            scene.meshes.push(MeshEntry { desc: copy });
-            MeshId(scene.meshes.len() as u32 - 1)
-        });
-        mirrors.push((scene.instances.len() as u32, sphere, object));
-        scene.instances.push(Instance {
-            mesh: mirror_mesh,
-            transform: original.transform,
-            lighting: InstanceLighting::None,
-            cubemap: None,
-            fade: FadeRange::default(),
-            cluster: original.cluster,
-            tags: LIGHT_SHADOW_TAGS,
-            pick: original.pick,
-        });
+        let mirror = scene.instances.len() as u32;
+        if cached {
+            // Earlier frusta already rejected the sphere. The first hit
+            // admits the mirror even if that light ignores dynamic objects.
+            for (index, ((drawn, planes), (_, _, ignore_objects, _))) in per_light.iter_mut().zip(&frusta).zip(&kept).enumerate().skip(first) {
+                if !(object && *ignore_objects) && (index == first || sphere_test(planes, &sphere) != SphereTest::Outside) {
+                    drawn.push(mirror);
+                }
+            }
+        } else {
+            mirrors.push((mirror, sphere, object));
+        }
+        built.mirrors += 1;
+        stand_ins.stand_in(mirror, original.pick);
+        scene.instances.push(mirror_instance(&original, mirror_mesh));
     }
-    built.mirrors = mirrors.len();
-    let mut out = H4LightShadows { lights: Vec::new(), base, casters_shown: Arc::new(AtomicBool::new(true)), unturned: Arc::default() };
-    for ((shadow, light), planes) in kept.into_iter().zip(&frusta) {
-        let drawn: Vec<u32> = mirrors.iter().filter(|(_, sphere, object)| !(*object && shadow.ignore_objects) && sphere_test(planes, sphere) != SphereTest::Outside).map(|(i, _, _)| *i).collect();
+    let mut out = H4LightShadows { lights: Vec::new(), generate_views: Vec::new(), stand_ins, base, casters_shown: Arc::new(AtomicBool::new(true)), unturned: Arc::default(), meshes };
+    for (index, (frame, bias, ignore_objects, light)) in kept.into_iter().enumerate() {
+        let drawn = if cached {
+            std::mem::take(&mut per_light[index])
+        } else {
+            mirrors.iter().filter(|(_, sphere, object)| !(*object && ignore_objects) && sphere_test(&frusta[index], sphere) != SphereTest::Outside).map(|(i, _, _)| *i).collect()
+        };
         built.drawn += drawn.len();
-        let (position, forward) = (light.light.position, light.light.forward);
+        let (position, forward, listing) = (light.light.position, light.light.forward, light.listing().clone());
         let light = light.with_unturned_switch(out.unturned.clone());
         scene.materials.push(MaterialEntry { passes: Arc::new(light) });
         let material = MaterialId(scene.materials.len() as u32 - 1);
         scene.meshes.push(MeshEntry { desc: screen_quad(&[material]) });
         let quad = scene.instances.len() as u32;
         scene.instances.push(screen_instance(MeshId(scene.meshes.len() as u32 - 1)));
-        out.lights.push(H4ShadowedLight {
+        let shadowed = H4ShadowedLight {
             quad,
-            view: shadow.frame.generate_view(SHADOW_BIAS + shadow.bias),
-            sphere: BoundingSphere { center: shadow.frame.eye, radius: shadow.frame.far },
+            view: frame.generate_view(SHADOW_BIAS + bias),
+            sphere: BoundingSphere { center: frame.eye, radius: frame.far },
             mirrors: drawn,
             position,
             forward,
-        });
+            frustum: frusta[index].clone(),
+            ignore_objects,
+            listing,
+        };
+        if cached {
+            out.generate_views.push(shadowed.every_mirror());
+        }
+        out.lights.push(shadowed);
     }
     built.lights = out.lights.len();
     (out, built)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::render::render_instance::PickId;
+    use crate::render::render_visibility_publish::HidingProbe;
     use blam_sim::structures::structure_lighting_info_halo4::Halo4LightDefinition;
+    use blam_sim::visibility::hidden_objects::HiddenObjects;
 
     fn spot(shadows: bool) -> Halo4DynamicLight {
         Halo4DynamicLight {
@@ -541,12 +732,13 @@ mod tests {
     }
 
 
-    /// The layer mirrors a caster in a light's cone and not one above it
-    /// (the control), skips objects for a light that ignores them, and puts
-    /// each light on its own quad after its map, in the map's target.
-    #[test]
-    fn the_layer_mirrors_what_the_lights_reach() {
-        use crate::render::render_instance::PickId;
+    fn at(x: f32, y: f32, z: f32) -> [f32; 12] {
+        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, x, y, z]
+    }
+
+    /// A unit mesh standing at each place.
+    fn scene_of(instances: &[([f32; 12], DrawableTags, PickId)]) -> Scene {
+        use crate::render::render_mesh::PartKind;
         use blam_tags::math::real_math::Aabb;
         use crate::rasterizer::rasterizer_vertex_definitions::VertexAttribute;
         let layout = VertexLayout { stride: 16, attributes: vec![VertexAttribute { location: 0, format: VertexFormat::Float32x4, offset: 0 }] };
@@ -555,15 +747,64 @@ mod tests {
         scene.meshes.push(MeshEntry {
             desc: MeshDesc { layout, vertices: Arc::from(vec![0u8; 48]), indices: Arc::from(vec![0u32, 1, 2]), parts: vec![part], streams: Vec::new(), bounds: Aabb { min: [-0.5; 3], max: [0.5; 3] } },
         });
-        let at = |x: f32, y: f32, z: f32| [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, x, y, z];
-        for (transform, tags) in [(at(10.0, 0.0, 0.0), DrawableTags::STRUCTURE), (at(10.0, 0.0, 9.0), DrawableTags::STRUCTURE), (at(10.5, 0.0, 1.0), DrawableTags::OBJECT)] {
-            scene.instances.push(Instance { mesh: MeshId(0), transform, lighting: InstanceLighting::None, cubemap: None, fade: FadeRange::default(), cluster: None, tags, pick: PickId::NONE });
+        for &(transform, tags, pick) in instances {
+            scene.instances.push(Instance { mesh: MeshId(0), transform, lighting: InstanceLighting::None, cubemap: None, fade: FadeRange::default(), cluster: None, tags, pick });
         }
+        scene
+    }
+
+    fn screen(light: &Halo4DynamicLight) -> H4ScreenLight {
+        H4ScreenLight::for_tests(blam_sim::objects::object_lights_halo4::dynamic_lit_light(light).unwrap()).with_shadow(H4LightShadow::of(light, 1.0))
+    }
+
+    /// Objects 0 and 1 below one shadowed spot: its map's casters.
+    pub(crate) fn hiding_probe(hidden: &HiddenObjects) -> HidingProbe {
+        let mut scene = scene_of(&[0, 1].map(|object| (at(10.0 + object as f32, 0.0, 1.0), DrawableTags::OBJECT, PickId::object(object))));
+        let (mut made, _) = h4_light_shadows_layer(&mut scene, vec![screen(&spot(true))]);
+        made.stand_ins.follow(hidden);
+        HidingProbe::new("shadow maps of lights", move |_| {
+            let stages = made.stages(&made.lights[0].view);
+            let map = stages[0].view.as_ref().and_then(|view| view.visible.as_ref()).expect("the light's map");
+            map.instances.iter().filter_map(|&(mirror, _)| match scene.instances[mirror as usize].pick.decode() {
+                Picked::Object(object) => Some(object),
+                _ => None,
+            }).collect()
+        })
+    }
+
+    /// Of two spots in the view, one the walk does not collect draws neither
+    /// its map nor itself. Control: both do with every cluster shown.
+    #[test]
+    fn a_spot_the_view_does_not_collect_draws_no_map() {
+        let mut scene = scene_of(&[(at(10.0, 0.0, 0.0), DrawableTags::STRUCTURE, PickId::NONE)]);
+        let lists = crate::render::render_lights_halo4::lists_for_tests(2);
+        let lights = [0, 1].map(|index| screen(&spot(true)).listed(None, H4LightListing::new(&lists, index)));
+        let (made, _) = h4_light_shadows_layer(&mut scene, lights.into());
+        let view = made.lights[0].view;
+        let quads = || made.visible(&view).iter().map(|light| light.quad).collect::<Vec<_>>();
+        assert_eq!((quads().len(), made.stages(&view).len()), (2, 4));
+        lists.collect(Some(&[(0, 1)]), &|_, _| true);
+        assert_eq!((quads(), made.stages(&view).len()), (vec![made.lights[1].quad], 2));
+        lists.collect(None, &|_, _| true);
+        assert_eq!(made.stages(&view).len(), 4, "every cluster shown");
+    }
+
+    /// The layer mirrors a caster in a light's cone and not one above it
+    /// (the control), skips objects for a light that ignores them, and puts
+    /// each light on its own quad after its map, in the map's target.
+    #[test]
+    fn the_layer_mirrors_what_the_lights_reach() {
+        let mut scene = scene_of(&[
+            (at(10.0, 0.0, 0.0), DrawableTags::STRUCTURE, PickId::NONE),
+            (at(10.0, 0.0, 9.0), DrawableTags::STRUCTURE, PickId::NONE),
+            (at(10.5, 0.0, 1.0), DrawableTags::OBJECT, PickId::object(4)),
+        ]);
         let light = spot(true);
         let mut ignoring = light.clone();
         ignoring.definition.ignore_dynamic_objects = true;
-        let screen = |light: &Halo4DynamicLight| H4ScreenLight::for_tests(blam_sim::objects::object_lights_halo4::dynamic_lit_light(light).unwrap()).with_shadow(H4LightShadow::of(light, 1.0));
-        let (made, built) = h4_light_shadows_layer(&mut scene, vec![screen(&light), screen(&ignoring)]);
+        let (mut made, built) = h4_light_shadows_layer(&mut scene, vec![screen(&light), screen(&ignoring)]);
+        let hidden = HiddenObjects::default();
+        made.stand_ins.follow(&hidden);
         assert_eq!((built.lights, built.mirrors), (2, 2), "{built:?}");
         assert_eq!(made.lights[0].mirrors.len(), 2, "below the light: the floor and the object");
         assert_eq!(made.lights[1].mirrors.len(), 1, "ignore dynamic objects drops the object");
@@ -575,8 +816,44 @@ mod tests {
             assert_eq!((pair[0].name, pair[1].name), ("halo4 light shadow generate", "halo4 shadowed light"));
             assert_eq!(pair[0].targets.depth, Some(TargetRef::Frame(7)));
         }
+        let drawn = |stage: &StageDesc| stage.view.as_ref().and_then(|v| v.visible.as_ref()).map_or(0, |v| v.instances.len());
+        assert_eq!(drawn(&stages[0]), 2);
+        hidden.set(std::collections::HashSet::from([4]));
+        let without = made.stages(&made.lights[0].view);
+        assert_eq!((drawn(&without[0]), drawn(&without[2])), (1, 1), "the hidden object leaves the map, the floor stays");
+        hidden.set(std::collections::HashSet::new());
         made.casters_shown.store(false, Ordering::Relaxed);
         let bare = made.stages(&made.lights[0].view);
         assert!(bare[0].view.as_ref().and_then(|v| v.visible.as_ref()).is_some_and(|v| v.instances.is_empty()), "casters off: the map stays clear");
+        let preload = made.preload_stages(&View::default());
+        assert_eq!(preload[0].targets.depth, Some(TargetRef::Frame(7)));
+        let instances = |stage: &StageDesc| stage.view.as_ref().unwrap().visible.as_ref().unwrap()
+            .instances.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(instances(&preload[0]), made.lights[0].mirrors, "shared mirrors are requested once");
+        assert_eq!(instances(&preload[1]), vec![made.lights[0].quad, made.lights[1].quad]);
+        assert!(!made.casters_shown.load(Ordering::Relaxed), "the private plan leaves the live toggle alone");
+
+        // An edit moves the object out of the lights' reach, the next brings
+        // it back, a third takes it away; the floor stays in the map.
+        use crate::render::render::scene_at;
+        use blam_sim::objects::object_edits::{ObjectEdit, ObjectMove};
+        let edits = |edit| {
+            let mut edits = ObjectEdits::default();
+            edits.insert(4, edit);
+            edits
+        };
+        let mut away = scene_at(&scene, 0.0);
+        away.instances[2].transform = at(100.0, 0.0, 1.0);
+        let left = made.edited(&mut away, &edits(ObjectEdit::Moved(ObjectMove(at(89.5, 0.0, 0.0)))));
+        assert_eq!(left.lights[0].mirrors, made.lights[0].mirrors[..1].to_vec(), "out of reach");
+        let mut back = scene_at(&away, 0.0);
+        back.instances[2].transform = at(9.5, 0.0, 1.0);
+        let returned = left.edited(&mut back, &edits(ObjectEdit::Moved(ObjectMove(at(-90.5, 0.0, 0.0)))));
+        assert_eq!((returned.lights[0].mirrors.len(), returned.lights[1].mirrors.len()), (2, 1), "back in the light that takes objects");
+        let mirror = &back.instances[returned.lights[0].mirrors[1] as usize];
+        assert_eq!((mirror.transform, mirror.pick), (at(9.5, 0.0, 1.0), PickId::object(4)));
+        back.instances[2].tags = DrawableTags(0);
+        assert_eq!(returned.edited(&mut back, &edits(ObjectEdit::Gone)).lights[0].mirrors.len(), 1, "gone");
+        assert_eq!(made.lights[0].mirrors.len(), 2, "the loaded lists stay");
     }
 }

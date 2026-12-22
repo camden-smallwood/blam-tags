@@ -83,13 +83,13 @@
 //!
 //! # Visibility (`DecalManager::RenderDecals` X `0x82A46458`)
 //!
-//! The game draws every decal system of its two tables, with no cluster or
-//! frustum test (`DecalSystem::Render` X `0x82ACCE48`). The renderer here
-//! culls by cluster, so a mesh carries the cluster it is seen from: the one
-//! holding a point 5 cm off the hit along its normal ([`decal_hit_cluster`]).
-//! The hit itself lies on the surface, where the point test may answer the
-//! cluster behind the wall or none (a mesh with no cluster is never drawn
-//! by a cluster walk).
+//! The game draws every decal system of its two tables, with no cluster,
+//! volume or frustum test (`DecalSystem::Render` X `0x82ACCE48`; Halo 4
+//! Sapien 0x14050BEC0, H2AMP Sapien 0x14050A050), and so does the renderer.
+//! A mesh still names the cluster it lies in, for what lists the level by
+//! cluster: the one holding a point 5 cm off the hit along its normal
+//! ([`decal_hit_cluster`]). The hit itself lies on the surface, where the
+//! point test may answer the cluster behind the wall or none.
 //!
 //! **Deviations** (named):
 //! - The triangles are the level's render geometry (clusters and every
@@ -773,7 +773,7 @@ pub fn decal_radius(lower: f32, span: f32, rand: u32) -> f32 {
     lower + span * (rand % 100) as f32 * 0.01
 }
 
-/// The cluster a decal is drawn with (module doc, *Visibility*): the one
+/// The cluster a decal lies in (module doc, *Visibility*): the one
 /// holding a point [`HIT_CLUSTER_OFFSET`] off the hit along its normal, on
 /// the side the decal faces; the hit's own, then the far side's, when that
 /// point is in none.

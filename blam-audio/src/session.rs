@@ -369,6 +369,56 @@ struct Scheduled {
     op: SoundOp,
 }
 
+/// A listener update can submit thousands of spatial changes between future
+/// starts. Keep one FIFO per mix frame so inserting an earlier batch never
+/// shifts all the later `SoundOp` payloads. Cancellation and retirement must
+/// still visit commands in (frame, submission order) order.
+#[derive(Default)]
+struct Schedule(BTreeMap<i64, VecDeque<Scheduled>>);
+
+impl Schedule {
+    fn insert(&mut self, item: Scheduled) {
+        let queue = self.0.entry(item.frame).or_default();
+        if queue.back().is_none_or(|last| last.order <= item.order) {
+            queue.push_back(item);
+        } else {
+            let index = queue.partition_point(|s| s.order <= item.order);
+            queue.insert(index, item);
+        }
+    }
+
+    fn front(&self) -> Option<&Scheduled> {
+        self.0.first_key_value()?.1.front()
+    }
+
+    fn pop_due(&mut self, through: i64) -> Option<Scheduled> {
+        let mut first = self.0.first_entry()?;
+        if *first.key() > through {
+            return None;
+        }
+        let item = first.get_mut().pop_front();
+        if first.get().is_empty() {
+            first.remove();
+        }
+        item
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&Scheduled) -> bool) {
+        self.0.retain(|_, queue| {
+            queue.retain(&mut keep);
+            !queue.is_empty()
+        });
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Scheduled> {
+        self.0.values().flatten()
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = Scheduled> + use<> {
+        std::mem::take(&mut self.0).into_values().flatten()
+    }
+}
+
 /// Where the feedback, media and log go while a world is worked on.
 struct Cx<'a> {
     media: &'a mut MediaService,
@@ -471,9 +521,12 @@ struct Request {
     starved_since: Option<u64>,
     /// The seam the last piece left: the next voice continues from it.
     carry: Option<Carry>,
-    halo2_body_fades: bool,
-    /// Halo 2's linked body keeps its fade across permutation boundaries.
-    /// While a piece plays, the envelope lives on its voice.
+    /// The title of a persistent request whose body keeps its fade across
+    /// queued permutations: CE promotes the next buffer on the same
+    /// channel, and Halo 2 also keeps its fade across linked permutations.
+    body_fade_game: Option<GameId>,
+    /// The saved body envelope between pieces. While a piece plays, the
+    /// envelope lives on its voice.
     body_fade_at_seam: Option<(PieceKind, Envelope)>,
     /// An explicit low-pass cutoff for every voice (`Some(None)`: bypass).
     lowpass_hz: Option<Option<f32>>,
@@ -576,7 +629,7 @@ impl Request {
             pending_since: None,
             starved_since: None,
             carry: None,
-            halo2_body_fades: false,
+            body_fade_game: None,
             body_fade_at_seam: None,
             lowpass_hz: None,
             lowpass_control: None,
@@ -600,8 +653,26 @@ impl Request {
         }
     }
 
+    /// CE's pitch transition replaces the channel fade in progress. Keep
+    /// rendering the outgoing queue through a wrap until the fade expires.
+    fn crossfade_ce_body(&mut self, incoming: bool, frames: u64) {
+        let envelope = if let Some(voice) = &mut self.current {
+            &mut voice.envelope
+        } else if let Some((_, envelope)) = &mut self.body_fade_at_seam {
+            envelope
+        } else if let Some(head) = self.queue.front() {
+            &mut self.body_fade_at_seam.insert((head.piece.kind, Envelope::new(1.0))).1
+        } else {
+            return;
+        };
+        if incoming {
+            *envelope = Envelope::new(0.0);
+        }
+        envelope.set_span(if incoming { 1.0 } else { 0.0 }, frames, FadeCurve::HaloCePitch);
+    }
+
     fn restart_halo2_body_fade(&mut self, fade_ms: f32) {
-        if !self.halo2_body_fades || self.ended || self.releasing || self.end_reason.is_some() {
+        if self.body_fade_game != Some(GameId::Halo2) || self.ended || self.releasing || self.end_reason.is_some() {
             return;
         }
         // 0x432530 stores (int)(seconds * 1000), before the endpoint's
@@ -866,6 +937,7 @@ impl Request {
             report_unplayed(cx, self.id, pieces.iter().map(|p| (generation, p.seq)));
             return;
         }
+        let keeps_head = mode == QueueMode::Append && generation == self.generation && !self.queue.is_empty();
         if generation > self.generation {
             let (older, keep): (Vec<QueuedPiece>, Vec<QueuedPiece>) = self.queue.drain(..).partition(|q| q.generation < generation);
             report_unplayed(cx, self.id, older.iter().map(|q| (q.generation, q.piece.seq)));
@@ -874,11 +946,14 @@ impl Request {
             self.body_fade_at_seam = None;
         }
         Self::prefetch(cx, &pieces);
-        // The queue's head may change: a seam is set up again from the new
-        // head on the next render.
-        self.carry = None;
-        if let Some(v) = self.current.as_mut() {
-            v.clear_continuation();
+        // Appending behind the same head leaves both prepared and already
+        // rendered seams valid. A changed queue head needs a new seam.
+        if !keeps_head {
+            self.carry = None;
+            self.continuation_head = None;
+            if let Some(v) = self.current.as_mut() {
+                v.clear_continuation();
+            }
         }
         match mode {
             QueueMode::Append => {}
@@ -995,10 +1070,10 @@ impl Request {
                         continue;
                     }
                     cx.media.pin(media);
+                    let body_fade = self.body_fade_at_seam.take();
                     if let Some(n) = self.overlap_in.take() {
                         voice.fade_in(n);
-                    }
-                    if let Some((kind, envelope)) = self.body_fade_at_seam.take()
+                    } else if let Some((kind, envelope)) = body_fade
                         && voice.kind == kind
                         && q.piece.fade_in_ms <= 0.0
                     {
@@ -1257,7 +1332,7 @@ impl Request {
             off += p.frames;
             if p.finished {
                 if let Some(v) = self.current.take() {
-                    if self.halo2_body_fades && matches!(v.kind, PieceKind::Loop | PieceKind::AltLoop) && !v.is_stopping() {
+                    if self.body_fade_game.is_some() && matches!(v.kind, PieceKind::Loop | PieceKind::AltLoop) && !v.is_stopping() {
                         self.body_fade_at_seam = Some((v.kind, v.envelope));
                     }
                     self.carry = match v.continuation() {
@@ -1312,7 +1387,7 @@ impl Request {
 /// One world's playback state.
 struct World {
     map: TimeMap,
-    scheduled: VecDeque<Scheduled>,
+    scheduled: Schedule,
     requests: BTreeMap<u64, Request>,
     /// Requests that reported `Ended` (serials are never reused within a
     /// world generation).
@@ -1421,7 +1496,7 @@ impl World {
     fn new() -> Self {
         World {
             map: TimeMap::new(),
-            scheduled: VecDeque::new(),
+            scheduled: Schedule::default(),
             requests: BTreeMap::new(),
             ended: HashMap::new(),
             listener: ListenerState::default(),
@@ -1517,8 +1592,26 @@ impl World {
     }
 
     fn schedule(&mut self, frame: i64, order: u64, op: SoundOp) {
-        let at = self.scheduled.partition_point(|s| (s.frame, s.order) <= (frame, order));
-        self.scheduled.insert(at, Scheduled { frame, order, op });
+        self.scheduled.insert(Scheduled { frame, order, op });
+    }
+
+    /// The frame of the start or post a request still waits for, when `item`
+    /// is a queue, gain or release change of it: there is nothing to change
+    /// before it begins (a travel or effect delay, Halo CE's sound scan), so
+    /// the change waits with it. Spatial updates refresh the waiting start
+    /// directly, while cancellation still has to run before it.
+    fn pending_start_frame(&self, item: &Scheduled) -> Option<i64> {
+        let request = match &item.op {
+            SoundOp::Queue { request, .. } | SoundOp::SetGain { request, .. } | SoundOp::Release { request, .. }
+            | SoundOp::CrossfadeHaloCePitch { request, .. } => request,
+            _ => return None,
+        };
+        if self.requests.contains_key(&request.serial) || self.wwise.posts.contains_key(&request.serial) || self.ended.contains_key(&request.serial) {
+            return None;
+        }
+        self.scheduled.iter().find_map(|pending| {
+            (pending.order < item.order && matches!(&pending.op, SoundOp::Start { request: id, .. } | SoundOp::PostEvent { request: id, .. } if id == request)).then_some(pending.frame)
+        })
     }
 
     /// Move ended requests out of the live set.
@@ -1640,7 +1733,7 @@ impl World {
                 let mut r = Request::new(request, role, voice, generation, pieces, at);
                 r.set_output(self.voice_output(false));
                 r.transmission = self.transmission;
-                r.halo2_body_fades = r.params.persistent && self.game == Some(GameId::Halo2);
+                r.body_fade_game = self.game.filter(|&game| r.params.persistent && matches!(game, GameId::HaloCe | GameId::Halo2));
                 if self.game == Some(GameId::Halo3) {
                     r.stop_ramp_ms = H3_STOP_RAMP_MS;
                 }
@@ -1669,6 +1762,19 @@ impl World {
                     // (h2amp-motion-impulses.md #2, `0x141419d30`; max
                     // error 6.47e−7 against a scalar per-frame ramp).
                     p.params.spatial = spatial;
+                } else if !self.ended.contains_key(&request.serial) {
+                    // It waits for its travel or effect delay, or for Halo
+                    // CE's scan. It begins where it and the listener are
+                    // then, including a move out of earshot.
+                    for pending in self.scheduled.0.values_mut().flatten() {
+                        if pending.order < order
+                            && let SoundOp::Start { request: id, voice, .. } | SoundOp::PostEvent { request: id, voice, .. } = &mut pending.op
+                            && *id == request
+                        {
+                            voice.spatial = spatial;
+                            break;
+                        }
+                    }
                 }
             }
             SoundOp::SetGain { request, gain_db, ramp_ms, curve } => {
@@ -1687,6 +1793,21 @@ impl World {
                     r.control.set_span(db_to_linear(gain_db), ms_to_frames(ramp_ms), curve.unwrap_or(r.params.fade_curve));
                 } else if let Some(p) = self.wwise.posts.get_mut(&request.serial) {
                     p.control.set(db_to_linear(gain_db), ms_to_frames(ramp_ms));
+                }
+            }
+            SoundOp::CrossfadeHaloCePitch { request, outgoing } => {
+                if self.game != Some(GameId::HaloCe) || request == outgoing || request.world != cx.world || outgoing.world != cx.world {
+                    return;
+                }
+                // 0x8871E7: fade both channels on the *same* scan. A
+                // subsequent pitch change has its own independent endpoint.
+                let frames = ms_to_frames(500.0);
+                if let Some(next) = self.requests.get_mut(&request.serial) {
+                    next.crossfade_ce_body(true, frames);
+                }
+                if let Some(previous) = self.requests.get_mut(&outgoing.serial) {
+                    previous.crossfade_ce_body(false, frames);
+                    self.schedule(at.saturating_add(frames) as i64, order, SoundOp::Cancel { request: outgoing, fade_ms: 0.0 });
                 }
             }
             SoundOp::RestartHalo2BodyFade { request, fade_ms, .. } => {
@@ -1878,7 +1999,7 @@ impl World {
 
     /// End every request `Retired` (and every start still scheduled).
     fn retire_all(&mut self, cx: &mut Cx<'_>, frame: u64) {
-        for s in std::mem::take(&mut self.scheduled) {
+        for s in self.scheduled.drain() {
             match s.op {
                 SoundOp::Start { request, generation, pieces, .. } if !self.ended.contains_key(&request.serial) && !self.requests.contains_key(&request.serial) => {
                     report_unplayed(cx, request, pieces.iter().map(|p| (generation, p.seq)));
@@ -3537,8 +3658,7 @@ impl AudioSession {
         let mut cx = Cx { media, feedback, log, world, now_ms: *now_ms };
         cx.note(*frame, None, "world retiring", Some(SilenceReason::Retired));
         // Starts not yet due never begin.
-        let scheduled = std::mem::take(&mut w.scheduled);
-        for s in scheduled {
+        for s in w.scheduled.drain() {
             match s.op {
                 SoundOp::Start { request, generation, pieces, .. } => {
                     if !w.ended.contains_key(&request.serial) && !w.requests.contains_key(&request.serial) {
@@ -3632,6 +3752,7 @@ impl AudioSession {
                     | SoundOp::Queue { request, .. }
                     | SoundOp::SetSpatial { request, .. }
                     | SoundOp::SetGain { request, .. }
+                    | SoundOp::CrossfadeHaloCePitch { request, .. }
                     | SoundOp::RestartHalo2BodyFade { request, .. }
                     | SoundOp::Release { request, .. }
                     | SoundOp::Cancel { request, .. }
@@ -3694,25 +3815,37 @@ impl AudioSession {
                     w.apply_wwise(&mut cx, outs, *frame);
                 }
                 op => {
-                    if let SoundOp::Start { at, .. } | SoundOp::Release { at, .. } | SoundOp::PostEvent { at, .. } = &op {
-                        cursor = w.map.map(*at);
-                    }
+                    // An op with its own time also dates the undated ones
+                    // after it, unless it lies past this step (a one-shot's
+                    // travel or effect delay, which can be seconds): that is
+                    // its time alone, and must not hold back the step's
+                    // listener moves, fades and stops.
+                    let own = match &op {
+                        SoundOp::Start { at, .. } | SoundOp::Release { at, .. } | SoundOp::PostEvent { at, .. } => {
+                            let frame = w.map.map(*at);
+                            if *at <= TickTime::at(batch.to) {
+                                cursor = frame;
+                            }
+                            frame
+                        }
+                        _ => cursor,
+                    };
                     if let SoundOp::SetPaused { paused: false, .. } = &op {
                         // A resume restarts Halo CE's scan clock (resumed at
                         // 500 ms, the next scan was 533).
                         w.scan_anchor = Some(u64::try_from(cursor.max(0)).unwrap_or(0));
                     }
                     *order += 1;
-                    // Halo CE takes starts in at its sound update's scans;
-                    // the ops after keep the batch's own times.
+                    // Halo CE takes starts in at its sound update's scans.
+                    // Keep the batch's own times for the other ops.
                     let at = match (&op, w.game, w.scan_anchor) {
-                        (SoundOp::Start { .. }, Some(GameId::HaloCe), Some(anchor)) => ce_scan_frame(anchor, cursor),
+                        (SoundOp::Start { .. }, Some(GameId::HaloCe), Some(anchor)) => ce_scan_frame(anchor, own),
                         (SoundOp::RestartHalo2BodyFade { at, .. }, _, _) => w.map.map(*at),
                         (SoundOp::ExpireWwiseRetry { at, .. }, _, _) => w.map.map(*at),
                         // Invalidate pending starts at the next render
                         // boundary, before the preview's scheduling latency.
                         (SoundOp::CancelUnstarted { .. }, _, _) => i64::try_from(*frame).unwrap_or(i64::MAX),
-                        _ => cursor,
+                        _ => own,
                     };
                     w.schedule(at, *order, op);
                 }
@@ -3727,8 +3860,11 @@ impl AudioSession {
         let config = &*config;
         for (id, w) in worlds.iter_mut() {
             let mut cx = Cx { media: &mut *media, feedback: &mut *feedback, log: &mut *log, world: *id, now_ms: *now_ms };
-            while w.scheduled.front().is_some_and(|s| s.frame <= t as i64) {
-                let Some(s) = w.scheduled.pop_front() else { break };
+            while let Some(s) = w.scheduled.pop_due(t as i64) {
+                if let Some(start_frame) = w.pending_start_frame(&s) {
+                    w.schedule(start_frame, s.order, s.op);
+                    continue;
+                }
                 let lateness = (t as i64).saturating_sub(s.frame).max(0) as u64;
                 if lateness > 0 {
                     stats.late_ops += 1;
@@ -4314,6 +4450,35 @@ mod tests {
     use crate::MIX_CHANNELS;
 
     const W1: WorldId = WorldId { slot: 1, generation: 0 };
+
+    #[test]
+    fn interleaved_batches_keep_frame_and_submission_order_through_cancellation() {
+        let mut pending = Schedule::default();
+        let mut expected = Vec::new();
+        for n in 0..16_384 {
+            let frame = [8000, -5, 1600, 3200, 4800, 0, 3200, 1600][n % 8];
+            let order = n as u64;
+            pending.insert(Scheduled { frame, order, op: SoundOp::CancelUnstarted { request: rid(W1, order) } });
+            expected.push((frame, order));
+        }
+        expected.sort_unstable();
+        let mut visited = Vec::new();
+        pending.retain(|s| {
+            visited.push((s.frame, s.order));
+            s.frame != 3200 && s.order % 3 != 0
+        });
+        assert_eq!(visited, expected);
+        expected.retain(|&(frame, order)| frame != 3200 && order % 3 != 0);
+        assert!(pending.pop_due(-6).is_none());
+        let mut actual = Vec::new();
+        while let Some(s) = pending.pop_due(3200) {
+            actual.push((s.frame, s.order));
+        }
+        assert_eq!(pending.front().unwrap().frame, 4800);
+        actual.extend(pending.drain().map(|s| (s.frame, s.order)));
+        assert_eq!(actual, expected);
+        assert!(pending.front().is_none());
+    }
 
     fn owner(world: WorldId, slot: u32) -> OwnerId {
         OwnerId { world, slot, generation: 0 }
@@ -5769,6 +5934,39 @@ mod tests {
         assert_eq!(consumed(&fb, a, 1), Some(first + 2176));
     }
 
+    #[test]
+    fn appending_behind_a_ready_head_keeps_the_saved_seam() {
+        let m = Arc::new(MediaRef::synthetic("append44", 1000, 1, 44_100, 440.0));
+        let a = rid(W1, 1);
+        let first = 2048;
+        let seam = first + 1089;
+        for mode in [QueueMode::Append, QueueMode::AfterCurrent] {
+            let mut s = session();
+            let ops = vec![
+                SoundOp::RegisterMedia(m.clone()),
+                start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop), piece(1, m.id, PieceKind::Loop)], true),
+            ];
+            s.submit(batch(W1, 1, 0, 1, ops)).unwrap();
+            s.service(0);
+            s.render_into(&mut vec![0.0; seam * MIX_CHANNELS]);
+            assert_eq!(s.worlds[&W1].requests[&a.serial].carry.as_ref().unwrap().seq, 1);
+
+            let op = SoundOp::Queue { request: a, generation: QueueGeneration(0), mode, pieces: vec![piece(2, m.id, PieceKind::Loop)] };
+            let order = s.order + 1;
+            s.worlds.get_mut(&W1).unwrap().schedule(seam as i64, order, op);
+            let mut fb = Vec::new();
+            render(&mut s, 2, &mut fb);
+            if mode == QueueMode::Append {
+                assert_eq!(started(&fb, a, 1), Some(seam as u64));
+                assert_eq!(consumed(&fb, a, 1), Some(first as u64 + 2176));
+            } else {
+                assert_eq!(started(&fb, a, 1), None);
+                assert_eq!(started(&fb, a, 2), Some(seam as u64));
+                assert_eq!(consumed(&fb, a, 2), Some(seam as u64 + 1088));
+            }
+        }
+    }
+
     /// Reach's fades end at `T + D + 1`: a 100 ms release lasts 4,848
     /// frames.
     #[test]
@@ -5883,6 +6081,144 @@ mod tests {
         let mut fb = Vec::new();
         render(&mut s, 4, &mut fb);
         assert_eq!(started(&fb, a, 0), Some(2048));
+    }
+
+    #[test]
+    fn halo_ce_pitch_crossfade_captures_the_previous_level_on_the_incoming_scan() {
+        let mut s = session();
+        s.set_world_game(W1, GameId::HaloCe);
+        let (a, b) = (rid(W1, 1), rid(W1, 2));
+        let recording = media("engine", 96_000);
+        let mut entering = piece(0, recording.id, PieceKind::Loop);
+        entering.fade_in_ms = 1000.0;
+        let ops = vec![
+            SoundOp::RegisterMedia(recording.clone()),
+            start(a, role(W1, 1), 0, vec![entering], true),
+            start(b, role(W1, 1), 15, vec![piece(0, recording.id, PieceKind::Loop)], true),
+            SoundOp::CrossfadeHaloCePitch { request: b, outgoing: a },
+        ];
+        s.submit(batch(W1, 1, 0, 16, ops)).unwrap();
+        let mut fb = Vec::new();
+        render(&mut s, 20, &mut fb);
+        let first = started(&fb, a, 0).unwrap();
+        let switch = started(&fb, b, 0).unwrap();
+        let captured = (switch - first) as f32 / MIX_RATE as f32;
+        let span = u64::from(MIX_RATE) / 2;
+        let t = (s.frame() - switch) as f32 / span as f32;
+        assert!(t > 0.0 && t < 1.0);
+        let gain = |id: RequestId| s.worlds[&W1].requests[&id.serial].current.as_ref().unwrap().envelope();
+        assert!((gain(a) - captured * (1.0 - t).powf(0.4)).abs() < 1e-5);
+        assert!((gain(b) - t.powf(0.4)).abs() < 1e-5);
+        render(&mut s, 24, &mut fb);
+        assert!(fb.iter().any(|event| matches!(event, PlaybackFeedback::Ended { request, frame, .. } if *request == a && *frame == switch + span)));
+        assert!(ends(&fb, b).is_empty());
+    }
+
+    #[test]
+    fn halo_ce_controls_follow_their_pending_scanned_start() {
+        let m = media("intro", 1000);
+        let mut s = session();
+        s.set_world_game(W1, GameId::HaloCe);
+        let (intro, cancelled) = (rid(W1, 1), rid(W1, 2));
+        let first = vec![
+            SoundOp::RegisterMedia(m.clone()),
+            start(intro, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::In)], true),
+            SoundOp::SetGain { request: intro, gain_db: -6.0, ramp_ms: 0.0, curve: None },
+            SoundOp::Release { request: intro, at: TickTime::at(Tick(0)), fade_ms: 0.0 },
+            start(cancelled, role(W1, 2), 0, vec![piece(0, m.id, PieceKind::In)], true),
+            SoundOp::Cancel { request: cancelled, fade_ms: 0.0 },
+        ];
+        s.submit(batch(W1, 1, 0, 1, first)).unwrap();
+        let mut fb = Vec::new();
+        render(&mut s, 2, &mut fb);
+        assert_eq!(started(&fb, intro, 0), None);
+        assert_eq!(ends(&fb, cancelled), vec![SilenceReason::Cancelled]);
+
+        let next = vec![
+            SoundOp::Queue { request: intro, generation: QueueGeneration(0), mode: QueueMode::Append, pieces: vec![piece(1, m.id, PieceKind::In)] },
+            SoundOp::SetGain { request: intro, gain_db: -12.0, ramp_ms: 0.0, curve: None },
+        ];
+        s.submit(batch(W1, 2, 1, 2, next)).unwrap();
+        render(&mut s, 2, &mut fb);
+        let scan = 2048 + CE_SCAN_FRAMES;
+        assert_eq!(started(&fb, intro, 0), Some(scan));
+        assert_eq!(started(&fb, cancelled, 0), None);
+        let gain = s.worlds[&W1].requests[&intro.serial].control.value_after(0);
+        assert!((gain - db_to_linear(-12.0)).abs() < 1e-6);
+        render(&mut s, 2, &mut fb);
+        assert_eq!(started(&fb, intro, 1), Some(scan + 1000));
+        assert_eq!(ends(&fb, intro), vec![SilenceReason::NaturalEnd]);
+        assert!(!fb.iter().any(|event| matches!(event, PlaybackFeedback::Starved { request, .. } if *request == intro)));
+    }
+
+    /// Every title's sound update moves, fades and stops what plays,
+    /// whatever a one-shot still on its way to the listener waits for: the
+    /// arrival dates only itself, and the one-shot begins at the placement
+    /// and gain it was last given.
+    #[test]
+    fn a_delayed_one_shot_does_not_delay_a_listener_move_or_a_stop() {
+        use blam_sim::sound::sound_media::WemLocation;
+        use crate::wwise::test_graph::{event_object, play, sound_object};
+
+        let packages = PathBuf::from("/nonexistent/blam-audio-test/delayed-one-shot/sound/pc");
+        let mut graph = WwiseGraph::new(packages.clone(), None);
+        for object in [sound_object(100, 5, 0, &[]), play(50, 100, 0, 0), event_object(1, &[50])] {
+            graph.insert(9, object);
+        }
+        graph.add_streamed(5);
+        let graph = Arc::new(graph);
+        let id = wwise::wem_media(&packages, None, 5, None, WemLocation::Streamed, false).id;
+        let recording = Arc::new(MediaRef { id, ..MediaRef::synthetic("engine", 96_000, 1, MIX_RATE, 220.0) });
+        let moved = VoiceSpatial { distance: 528.0, gain: 0.25, ..VoiceSpatial::default() };
+        for game in [GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
+            let posts = matches!(game, GameId::Halo4 | GameId::Halo2Amp);
+            let begin = |request: RequestId, tick: u64, persistent: bool| {
+                let role = role(W1, u32::try_from(request.serial).unwrap());
+                if posts {
+                    SoundOp::PostEvent { request, role, at: TickTime::at(Tick(tick)), event_id: 1, event_name: String::new(), voice: VoiceParams { persistent, ..VoiceParams::default() }, external: None }
+                } else {
+                    start(request, role, tick, vec![piece(0, recording.id, PieceKind::Impulse)], persistent)
+                }
+            };
+            let mut s = session();
+            s.set_world_game(W1, game);
+            let (engine, distant) = (rid(W1, 1), rid(W1, 2));
+            let mut first = vec![SoundOp::RegisterMedia(Arc::clone(&recording))];
+            if posts {
+                s.install_wwise_graph(packages.clone(), None, Arc::clone(&graph));
+                first.push(SoundOp::LoadBanks { packages: packages.clone(), language: None, scenario: None, sounds: Vec::new(), zone_set: None });
+            }
+            first.push(begin(engine, 0, true));
+            assert!(s.submit(batch(W1, 1, 0, 4, first)).is_ok());
+            let mut feedback = Vec::new();
+            render(&mut s, 4, &mut feedback);
+            assert!(admitted(&feedback, engine), "{game:?}");
+
+            // One second of travel, then the rest of the same update.
+            let later = vec![
+                begin(distant, 64, false),
+                SoundOp::SetSpatial { request: distant, spatial: moved },
+                SoundOp::SetGain { request: distant, gain_db: -6.0, ramp_ms: 0.0, curve: None },
+                SoundOp::Cancel { request: engine, fade_ms: 0.0 },
+            ];
+            assert!(s.submit(batch(W1, 2, 4, 5, later)).is_ok());
+            render(&mut s, 5, &mut feedback);
+            assert_eq!(ends(&feedback, engine), vec![SilenceReason::Cancelled], "{game:?}: stopped in its own update");
+            assert!(!admitted(&feedback, distant), "{game:?}: still travelling");
+
+            render(&mut s, 50, &mut feedback);
+            assert!(admitted(&feedback, distant), "{game:?}: it arrives");
+            let w = &s.worlds[&W1];
+            let (spatial, gain) = if posts {
+                let p = &w.wwise.posts[&distant.serial];
+                (p.params.spatial, p.control.value())
+            } else {
+                let r = &w.requests[&distant.serial];
+                (r.spatial_to, r.control.value_after(0))
+            };
+            assert_eq!(spatial, moved, "{game:?}: where the listener last was");
+            assert!((gain - db_to_linear(-6.0)).abs() < 1e-6, "{game:?}: {gain}");
+        }
     }
 
     /// The world's aux-send op reaches the Wwise runtime's aux buses; a bus
@@ -6119,6 +6455,29 @@ mod tests {
         // A linear request keeps its linear ramp.
         let linear = gain_at_500(FadeCurve::Linear);
         assert!((linear - (1.0 - 500.0 / 1001.0)).abs() < 1e-3, "{linear}");
+    }
+
+    #[test]
+    fn halo_ce_carries_the_body_fade_into_the_next_permutation() {
+        let mut s = AudioSession::new(SessionConfig { latency_frames: 0, ..SessionConfig::default() }, MediaService::deterministic());
+        s.set_world_game(W1, GameId::HaloCe);
+        let m = media("short body", 1000);
+        let a = rid(W1, 1);
+        let entry = Piece { fade_in_ms: 100.0, ..piece(0, m.id, PieceKind::Loop) };
+        let ops = vec![
+            SoundOp::RegisterMedia(m.clone()),
+            start(a, role(W1, 1), 0, vec![entry, piece(1, m.id, PieceKind::Loop)], true),
+            SoundOp::RestartHalo2BodyFade { request: a, at: TickTime::at(Tick(3)), fade_ms: 0.0 },
+        ];
+        s.submit(batch(W1, 1, 0, 4, ops)).unwrap();
+        s.service(0);
+        let seam = CE_SCAN_FRAMES + 1000;
+        s.render_into(&mut vec![0.0; seam as usize * MIX_CHANNELS]);
+        s.render_into(&mut [0.0; MIX_CHANNELS]);
+        let voice = s.worlds[&W1].requests[&a.serial].current.as_ref().unwrap();
+        assert_eq!(voice.seq, 1);
+        assert_eq!(voice.first_frame, Some(seam));
+        assert!((voice.envelope() - 1001.0 / ms_to_frames(100.0) as f32).abs() < 1e-6);
     }
 
     #[test]

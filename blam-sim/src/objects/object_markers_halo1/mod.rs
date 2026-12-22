@@ -119,7 +119,27 @@ impl CeObjectMarkers {
         picks: &HashMap<String, ModelRegionSelection>,
         origin: CeMarker,
     ) -> Self {
-        let rank = |only: &Option<(String, String)>| {
+        Self::of_shown(markers, regions, |only| marker_active(only, picks), origin)
+    }
+
+    /// [`Self::of_markers`] with every permutation's markers counted, as
+    /// `model_get_marker_by_name` finds them when it is given no regions
+    /// (tag_test 0x7DB890): how `render_sky` asks for its model's.
+    pub fn of_every_permutation(
+        markers: &[RenderModelPreviewMarker],
+        regions: &[RenderModelPreviewRegion],
+        origin: CeMarker,
+    ) -> Self {
+        Self::of_shown(markers, regions, |_| true, origin)
+    }
+
+    fn of_shown(
+        markers: &[RenderModelPreviewMarker],
+        regions: &[RenderModelPreviewRegion],
+        shows: impl Fn(&(String, String)) -> bool,
+        origin: CeMarker,
+    ) -> Self {
+        let rank =|only: &Option<(String, String)>| {
             only.as_ref().map_or((0, 0), |(region, permutation)| {
                 let at = regions.iter().position(|each| each.name == *region);
                 let within = at.and_then(|at| {
@@ -133,12 +153,7 @@ impl CeObjectMarkers {
         };
         let mut shown: Vec<_> = markers
             .iter()
-            .filter(|marker| {
-                marker
-                    .only_under
-                    .as_ref()
-                    .is_none_or(|only| marker_active(only, picks))
-            })
+            .filter(|marker| marker.only_under.as_ref().is_none_or(&shows))
             .map(|marker| {
                 let (region, permutation) = rank(&marker.only_under);
                 (

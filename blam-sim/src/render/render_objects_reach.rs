@@ -54,8 +54,9 @@ pub const REACH_OBJECT_FADE_MODIFIER: f32 = 3.0;
 /// 0 in the tags), alpha = `clamp((d − D) / w, 0, 1)` with `w = B − D` when
 /// below −1e-4, else −1e-4 (a cut at `D`); `d` the object's LOD distance,
 /// `max(0, |centre − eye| − radius)` times the collection's LOD
-/// (`sub_18024B2F4` → `sub_18014E9E0`), `sphere` the root object's. This
-/// matches the game (`ida_q_reach.md` §4).
+/// (`sub_18024B2F4` → `sub_18014E9E0`), `sphere` the object's own, a carried
+/// one's too ([`object_fades_from_itself`](super::render_objects::object_fades_from_itself)).
+/// This matches the game (`ida_q_reach.md` §4).
 ///
 /// Its other outputs are [`reach_compute_lod_and_alpha`]'s; the drawn
 /// coverage, the model's alpha or its imposter's where an imposter stands in,

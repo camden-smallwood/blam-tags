@@ -1,55 +1,65 @@
-//! Structure triangles drawn again by a pass of their own: the game's
-//! `structure_visibility_build_surfaces` → `structure_render_build_dynamic_
-//! triangles` → `structure_render_pass` (MCC `0x894360` for an object's
-//! shadow, `0x893AF0` for a dynamic light's diffuse pass), which gathers the
-//! surfaces in a box or a sphere (at most 4096) and redraws them with the
-//! pass's own state, depth EQUAL against the lightmap pass.
-//!
-//! Here the gathered triangles of each opaque structure part become a mesh
-//! of their own that shares the cluster mesh's vertex bytes (so the
-//! translated vertex stages give the same depths) with a new index list, one
-//! part per source part, each drawn through the material the caller makes
-//! for it, placed once as an instance with the caller's tag in the source's
-//! cluster. A triangle is taken when its bounds meet the region (the game
-//! tests surfaces; which test it applies was not read: `[inferred]`).
+//! Draw slots for CE's receiver passes. The scene supplies stable instance
+//! and material handles, while each rendered view supplies their indices.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
-use crate::render::render_structure_halo1::STRUCTURE_STRIDE;
-use crate::render::render_structure_halo1::structure_layout;
-use blam_tags::math::real_math::Aabb;
-use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
-use crate::render::render_instance::DrawableTags;
 use blam_sim::visibility::visibility_collection::FadeRange;
-use crate::render::render_instance::Instance;
-use crate::render::render_instance::InstanceLighting;
-use crate::render_methods::render_method_submit::MaterialId;
-use crate::render::render_mesh::MeshDesc;
-use crate::render::render_mesh::MeshEntry;
-use crate::render::render_mesh::MeshId;
-use crate::render::render_mesh::MeshPart;
-use crate::render::render_mesh::PartKind;
-use crate::render::render_instance::PickId;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+
+use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PickId};
+use crate::render::render_mesh::{MeshEntry, MeshId, MeshPart, PartKind};
 use crate::render::render_scene::Scene;
+use crate::render_methods::render_method_submit::MaterialId;
 
-/// The game's cap on gathered surfaces (`structure_visibility_build_surfaces`'
-/// 4096-entry buffer).
-pub const MAX_SURFACES: usize = 4096;
+use super::STRUCTURE_STRIDE;
+use super::surfaces::SurfaceGeometry;
 
-/// One opaque structure part's triangles that meet a region.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GatheredPart {
-    /// The structure instance (and so the cluster mesh) they come from.
-    pub instance: u32,
-    /// The structure material that draws them.
-    pub material: MaterialId,
-    /// Their indices, three a triangle, into the cluster mesh's vertices.
-    pub indices: Vec<u32>,
+#[derive(Debug, Clone)]
+pub(crate) struct ReceiverMesh {
+    pub(crate) instance: u32,
+    /// BSP/lightmap/material order, with omissions for materials which do
+    /// not issue this pass. Indices are supplied after the native gather.
+    materials: Vec<MaterialId>,
 }
 
-/// A structure record's position (the first three floats of a
-/// [`structure_layout`] vertex).
+impl ReceiverMesh {
+    pub(crate) fn part(&self, source: MaterialId) -> Option<u32> {
+        self.materials.binary_search_by_key(&source.0, |id| id.0).ok().map(|part| part as u32)
+    }
+}
+
+/// One slot for each applicable opaque material, in structure tag order.
+pub(crate) fn place(
+    scene: &mut Scene,
+    geometry: &SurfaceGeometry,
+    materials: impl IntoIterator<Item = (MaterialId, MaterialId)>,
+    tags: DrawableTags,
+    pick_kind: u8,
+) -> Option<ReceiverMesh> {
+    let mut desc = geometry.opaque_vertices()?.clone();
+    let (sources, parts): (Vec<_>, Vec<_>) = materials.into_iter().map(|(source, material)| {
+        (source, MeshPart { index_start: 0, index_count: 0, material, kind: PartKind::Opaque, sort: None })
+    }).unzip();
+    if parts.is_empty() {
+        return None;
+    }
+    debug_assert!(sources.is_sorted_by_key(|source| source.0));
+    desc.parts = parts;
+    let mesh = MeshId(scene.meshes.len() as u32);
+    scene.meshes.push(MeshEntry { desc });
+    let instance = scene.instances.len() as u32;
+    scene.instances.push(Instance {
+        mesh,
+        transform: IDENTITY_TRANSFORM,
+        lighting: InstanceLighting::None,
+        cubemap: None,
+        fade: FadeRange::default(),
+        cluster: None,
+        tags,
+        pick: PickId::new(pick_kind, instance),
+    });
+    Some(ReceiverMesh { instance, materials: sources })
+}
+
+/// A structure record's position (the first three floats of a vertex).
 pub fn record_position(vertices: &[u8], index: u32) -> Option<[f32; 3]> {
     let at = index as usize * STRUCTURE_STRIDE as usize;
     let bytes = vertices.get(at..at + 12)?;
@@ -57,88 +67,9 @@ pub fn record_position(vertices: &[u8], index: u32) -> Option<[f32; 3]> {
     Some([f(0), f(4), f(8)])
 }
 
-/// The opaque structure triangles of `scene`'s first `structure_instances`
-/// instances whose corners `meets` accepts, by part, at most
-/// [`MAX_SURFACES`] triangles in all.
-pub fn gather(scene: &Scene, structure_instances: u32, meets: impl Fn(&[[f32; 3]; 3]) -> bool) -> Vec<GatheredPart> {
-    let layout = structure_layout().id();
-    let mut out = Vec::new();
-    let mut taken = 0usize;
-    for index in 0..structure_instances.min(scene.instances.len() as u32) {
-        let instance = &scene.instances[index as usize];
-        let Some(entry) = scene.meshes.get(instance.mesh.0 as usize) else { continue };
-        let desc = &entry.desc;
-        if desc.layout.id() != layout {
-            continue;
-        }
-        for part in desc.parts.iter().filter(|part| part.kind == PartKind::Opaque) {
-            let end = (part.index_start + part.index_count) as usize;
-            let Some(range) = desc.indices.get(part.index_start as usize..end) else { continue };
-            let mut indices = Vec::new();
-            for triangle in range.as_chunks::<3>().0 {
-                if taken >= MAX_SURFACES {
-                    break;
-                }
-                let corners = [triangle[0], triangle[1], triangle[2]].map(|i| record_position(&desc.vertices, i));
-                let [Some(a), Some(b), Some(c)] = corners else { continue };
-                if meets(&[a, b, c]) {
-                    indices.extend_from_slice(triangle);
-                    taken += 1;
-                }
-            }
-            if !indices.is_empty() {
-                out.push(GatheredPart { instance: index, material: part.material, indices });
-            }
-        }
-    }
-    out
-}
-
-/// `parts` placed in `scene`: per source instance one mesh (the cluster
-/// mesh's vertices, the gathered indices, one opaque part per entry drawn by
-/// its material), placed at the identity in the source's cluster with
-/// `tags`, picked as `pick_kind`. Returns the new instances.
-pub fn place(scene: &mut Scene, parts: Vec<(GatheredPart, MaterialId)>, tags: DrawableTags, pick_kind: u8) -> Vec<u32> {
-    let mut by_instance: BTreeMap<u32, Vec<(GatheredPart, MaterialId)>> = BTreeMap::new();
-    for (part, material) in parts {
-        by_instance.entry(part.instance).or_default().push((part, material));
-    }
-    let mut placed = Vec::new();
-    for (source, list) in by_instance {
-        let source_instance = &scene.instances[source as usize];
-        let cluster = source_instance.cluster;
-        let source_mesh = &scene.meshes[source_instance.mesh.0 as usize].desc;
-        let vertices = Arc::clone(&source_mesh.vertices);
-        let mut indices = Vec::new();
-        let mut mesh_parts = Vec::new();
-        let mut points = Vec::new();
-        for (part, material) in list {
-            mesh_parts.push(MeshPart { index_start: indices.len() as u32, index_count: part.indices.len() as u32, material, kind: PartKind::Opaque, sort: None });
-            points.extend(part.indices.iter().filter_map(|&i| record_position(&vertices, i)));
-            indices.extend(part.indices);
-        }
-        let bounds = Aabb::from_points(points);
-        let mesh = MeshId(scene.meshes.len() as u32);
-        scene.meshes.push(MeshEntry { desc: MeshDesc { layout: structure_layout(), vertices, indices: Arc::from(indices), parts: mesh_parts, streams: Vec::new(), bounds } });
-        let index = scene.instances.len() as u32;
-        scene.instances.push(Instance {
-            mesh,
-            transform: IDENTITY_TRANSFORM,
-            lighting: InstanceLighting::None,
-            cubemap: None,
-            fade: FadeRange::default(),
-            cluster,
-            tags,
-            pick: PickId::new(pick_kind, index),
-        });
-        placed.push(index);
-    }
-    placed
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::render::render_structure_halo1::receivers::*;
+    use super::*;
 
     #[test]
     fn records_give_their_position() {

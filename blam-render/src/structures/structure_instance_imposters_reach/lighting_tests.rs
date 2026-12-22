@@ -8,7 +8,7 @@ use crate::rasterizer::rasterizer_readback::read_back_depth;
 use crate::render::render::{PlannedBatch, draw_until_ready, plan_frame};
 use crate::render::render_mesh::PartKind;
 use crate::render::render_scene::Scene;
-use crate::render::render_stages::{FrameDesc, StageDesc, StageKind, TargetFormats, TargetRef};
+use crate::render::render_stages::{ClearValues, FrameDesc, StageDesc, StageKind, TargetFormats, TargetRef, TargetSet};
 use crate::render::render_structure::LevelScene;
 use crate::render::render_structure_reach::ReachBitmap;
 use crate::render::render_visibility::{VisibleSet, visible_level};
@@ -38,6 +38,8 @@ use blam_tags::math::floating_point_tools::half_to_f32;
 use std::sync::Arc;
 
 mod diffuse;
+#[path = "hdr_tests.rs"]
+mod hdr_tests;
 
 const SCENARIO: &str = "levels\\multi\\20_sword_slayer\\20_sword_slayer";
 const SIZE: [u32; 2] = [384, 216];
@@ -80,24 +82,28 @@ fn compare(kind: InstanceImposterKind, placement: u16, camera: FlyingCamera) {
     assert_eq!(mesh.kind, kind);
     let entry = placed.selection.entries.iter().find(|entry| entry.bsp == bsp.bsp && entry.imposter.instance == placement && entry.instance.is_some()).expect("linked stand-in");
     let original = super::placed_instances(&scene.origins)[&(entry.bsp, placement)];
-    let targets = SceneTargets::new(gpu, SIZE);
+    // The original shaders' diagnostic taps read signed values and alpha.
+    let targets = SceneTargets::new_with_hdr(gpu, SIZE, wgpu::TextureFormat::Rgba16Float);
     let mut caches = ResourceCaches::new(gpu, Budget { limit_bytes: u64::MAX });
     let walked = visible_level(&level, &scene, &camera, SIZE, false, &mut CameraClusterState::default());
     assert!(walked.start.is_some() && walked.visible.instances.iter().any(|&(id, _)| id == original), "fixture is not reached by the camera's walk");
     let view = camera.view(SIZE);
+    part.set_frame_view(view);
+    part.set_frame_cluster(walked.start);
+    part.set_frame_clusters(Some(walked.clusters.iter().map(|cluster| (cluster.bsp, cluster.cluster)).collect()));
     part.view_camera_fx();
     let stops = part.applied_stops.lock().expect("exposure").expect("applied exposure");
     assert_eq!(stops, 0.0, "the recorded camera's fixed exposure");
     let frames = [Endpoint::Neither, Endpoint::Original, Endpoint::Imposter].map(|mode| {
         endpoint(&scene, &walked.visible, &view, entry, original, mode)
     });
-    let mut draw = |frame: &FrameDesc, visible: &VisibleSet| {
-        let stats = draw_until_ready(gpu, frame, &scene.scene, visible, &mut caches, &view, &targets);
+    let draw = |caches: &mut ResourceCaches, frame: &FrameDesc, visible: &VisibleSet| {
+        let stats = draw_until_ready(gpu, frame, &scene.scene, visible, caches, &view, &targets);
         assert_eq!(stats.draws_waiting, 0, "the shot did not settle");
         assert!(stats.errors.is_empty(), "{:?}", stats.errors);
     };
     let lit = frames.each_ref().map(|(frame, visible)| {
-        draw(&through_static(frame), visible);
+        draw(&mut caches, &through_static(frame), visible);
         Sample::read(gpu, &targets)
     });
     let pixels = shared_interior(&lit);
@@ -208,11 +214,11 @@ fn compare(kind: InstanceImposterKind, placement: u16, camera: FlyingCamera) {
         }
     }
 
-    // Sample immediately after entry 117, before later passes can write it.
+    // Replay 117 into half-float to preserve the independent bake math and
+    // its original tolerance, without introducing surface 16's quantization.
     let (frame, visible) = &frames[2];
-    let mut bake_frame = frame.clone();
-    bake_frame.stages.truncate(stage_at(frame, "clear albedo first"));
-    draw(&bake_frame, visible);
+    let bake_frame = direct_bake_frame(frame, imposter_draw_at(frame, entry.scene));
+    draw(&mut caches, &bake_frame, visible);
     let bake = Sample::read(gpu, &targets);
     let atlas = (kind == InstanceImposterKind::Card).then(|| {
         let reference = bsp.atlas.as_ref().expect("the selected card has an atlas");
@@ -224,19 +230,15 @@ fn compare(kind: InstanceImposterKind, placement: u16, camera: FlyingCamera) {
         (mip0, bsp.atlas_tile_scale, srgb)
     });
     let (frame, visible) = &frames[1];
-    let mut albedo_frame = through_static(frame);
-    albedo_frame.stages.push(StageDesc {
-        name: "probe albedo readback",
-        kind: StageKind::Copy { from: ALBEDO_TARGET.index(), to: TargetRef::Ldr.index() },
-        ..StageDesc::default()
-    });
-    draw(&albedo_frame, visible);
-    let albedo = read_back_rgba8(gpu, &targets.ldr);
+    let albedo_frame = through_static(frame);
+    draw(&mut caches, &albedo_frame, visible);
+    let albedo_target = frame_texture(gpu, &mut caches, &albedo_frame, &targets, ALBEDO_TARGET, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let albedo = read_back_rgba8(gpu, &albedo_target);
     let final_rgb = frames.each_ref().map(|(frame, visible)| {
-        draw(frame, visible);
+        draw(&mut caches, frame, visible);
         (read_back_rgba8(gpu, &targets.ldr), read_back_rgba16f(gpu, &targets.hdr))
     });
-    draw(frame, visible);
+    draw(&mut caches, frame, visible);
     let repeat = read_back_rgba8(gpu, &targets.ldr);
     let repeat_hdr = read_back_rgba16f(gpu, &targets.hdr);
     let repeat_changes = pixels.iter().filter(|&&p| {
@@ -250,10 +252,10 @@ fn compare(kind: InstanceImposterKind, placement: u16, camera: FlyingCamera) {
         use crate::render_methods::render_method_submit_reach::LEGACY_STRUCTURE_PROBE;
         let prefix = through_static(frame);
         let previous = LEGACY_STRUCTURE_PROBE.replace(Some((original, legacy)));
-        draw(&prefix, visible);
+        draw(&mut caches, &prefix, visible);
         LEGACY_STRUCTURE_PROBE.set(previous);
         let legacy = Sample::read(gpu, &targets);
-        draw(&prefix, visible);
+        draw(&mut caches, &prefix, visible);
         assert_legacy_change(&pixels, &lit[1], &legacy, &Sample::read(gpu, &targets));
     }
     report_bake(mesh, &view, &bake, &pixels, stops, atlas.as_ref());
@@ -386,7 +388,7 @@ fn endpoint(scene: &LevelScene, common: &VisibleSet, view: &View, selected: &Imp
     }
     if matches!(mode, Endpoint::Imposter) {
         use crate::render::render_objects_reach::imposters::OBJECT_IMPOSTER;
-        let at = frame.stages.iter().position(|stage| stage.entry == OBJECT_IMPOSTER).unwrap_or_else(|| stage_at(&frame, "clear albedo first"));
+        let at = frame.stages.iter().position(|stage| stage.entry == OBJECT_IMPOSTER).unwrap_or_else(|| stage_at(&frame, "single pass objects"));
         frame.stages.insert(at, imposter_stage(view, vec![(selected.scene, 1.0)]));
     }
     (frame, visible)
@@ -396,13 +398,50 @@ fn stage_at(frame: &FrameDesc, name: &str) -> usize {
     frame.stages.iter().position(|stage| stage.name == name).unwrap_or_else(|| panic!("no Reach stage {name}"))
 }
 
+fn imposter_draw_at(frame: &FrameDesc, instance: u32) -> usize {
+    frame.stages.iter().position(|stage| {
+        stage.entry == IMPOSTER && stage.view.as_ref().and_then(|view| view.visible.as_ref())
+            .is_some_and(|visible| visible.instances.iter().any(|&(id, _)| id == instance))
+    }).expect("forced explicit 117 draw")
+}
+
+fn prefix(frame: &FrameDesc, count: usize) -> FrameDesc {
+    let mut out = frame.clone();
+    out.stages.truncate(count);
+    out
+}
+
+fn direct_bake_frame(frame: &FrameDesc, draw: usize) -> FrameDesc {
+    let mut out = prefix(frame, draw + 1);
+    out.stages[draw].targets.color[0] = TargetRef::Hdr;
+    out.stages.insert(draw, clear_target(TargetRef::Hdr, [0.0; 4]));
+    out
+}
+
+fn clear_target(target: TargetRef, color: [f64; 4]) -> StageDesc {
+    StageDesc {
+        name: "test clear",
+        kind: StageKind::Clear,
+        targets: TargetSet { color: vec![target], ..TargetSet::default() },
+        clear: Some(ClearValues { color: Some(color), depth: None, stencil: None }),
+        ..StageDesc::default()
+    }
+}
+
+fn frame_texture(
+    gpu: &Gpu, caches: &mut ResourceCaches, frame: &FrameDesc, targets: &SceneTargets, target: TargetRef, expected: wgpu::TextureFormat,
+) -> Arc<crate::rasterizer::GpuTexture> {
+    let TargetRef::Frame(index) = target else { unreachable!("expected a frame target") };
+    let (format, size, ordinal) = frame.targets_for_output(gpu, targets)[index as usize];
+    assert_eq!((format, size), (expected, SIZE));
+    caches.meshes.frame.target_nth(gpu, format, size, ordinal)
+}
+
 fn through_static(frame: &FrameDesc) -> FrameDesc {
     let static_at = frame.stages.iter().rposition(|stage| {
         crate::rasterizer::rasterizer_stipple_reach::unfade(stage.entry).0 == crate::render::views::render_player_view_reach::STATIC_LIGHTING
     }).expect("static lighting stage");
-    let mut prefix = frame.clone();
-    prefix.stages.truncate(static_at + 1);
-    prefix
+    prefix(frame, static_at + 1)
 }
 
 struct Sample {

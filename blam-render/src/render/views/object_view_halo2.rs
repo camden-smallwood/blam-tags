@@ -141,7 +141,6 @@ use blam_sim::models::model_features::paths;
 use blam_sim::render::render_view::camera_view_frame;
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::models::render_models::VertexStreamKind;
-use blam_sim::render::render_transparents_dx9::posed_sort_point;
 use blam_sim::render::render_transparents_dx9::sort_points;
 use blam_sim::render::render_lights_dx9::DEFAULT_LIGHTS;
 use blam_sim::render::render_layers_dx9::Dx9Layer;
@@ -178,7 +177,7 @@ use crate::render::render_mesh::MeshId;
 use crate::render::render_mesh::MeshPart;
 use crate::render::render_mesh::PartKind;
 use crate::render::render_instance::PickId;
-use crate::render::render_scene::Scene;
+use crate::render::render_scene::{ObjectSortPose, Scene};
 use crate::render::render_mesh::SortPoint;
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_stages::TargetRef;
@@ -455,6 +454,12 @@ fn object_stage(entry: EntryName, target: TargetRef, filter: PassFilter) -> Stag
     }
 }
 
+/// The transparent layer's stage, in the game's own order.
+fn transparent_stage() -> StageDesc {
+    let entry = layer_entry(Dx9Layer::Transparent, None).expect("the transparent layer has an entry");
+    StageDesc { order: DrawOrder::Halo2Transparents, ..object_stage(entry, TargetRef::Ldr, PassFilter::Transparent) }
+}
+
 /// `draw_dx9_shadow`'s two stages: the casters into the cleared map from
 /// the light, then the model in view marking the stencil with 1.
 fn shadow_stages() -> [StageDesc; 2] {
@@ -505,10 +510,13 @@ pub fn h2_object_frame_with(background: [f32; 3], options: H2FrameOptions, featu
         // `draw_dx9_passes` with camo on: the camo layer alone, then the
         // transparents.
         stages.push(object_stage(ACTIVE_CAMO, TargetRef::Ldr, PassFilter::Opaque));
-        let transparent = layer_entry(Dx9Layer::Transparent, None).expect("the transparent layer has an entry");
-        stages.push(object_stage(transparent, TargetRef::Ldr, PassFilter::Transparent));
+        stages.push(transparent_stage());
     } else {
         for (layer, light) in h2_object_layers(options) {
+            if layer == Dx9Layer::Transparent {
+                stages.push(transparent_stage());
+                continue;
+            }
             let Some(entry) = layer_entry(layer, light) else { continue };
             if layer == Dx9Layer::Environment && options.self_shadow && !options.default_lights {
                 // The self shadow after the lightmap and PRT layers, then
@@ -555,10 +563,9 @@ pub fn h2_object_frame_with(background: [f32; 3], options: H2FrameOptions, featu
                 }
             }
             let texaccum = matches!(layer, Dx9Layer::Texaccum | Dx9Layer::LightAlbedo);
-            let filter = if layer == Dx9Layer::Transparent { PassFilter::Transparent } else { PassFilter::Opaque };
             stages.push(StageDesc {
                 clear: (layer == Dx9Layer::Texaccum).then_some(ClearValues { color: Some([0.0, 0.0, 0.0, 1.0]), depth: None, stencil: None }),
-                ..object_stage(entry, if texaccum { TEXACCUM_TARGET } else { TargetRef::Ldr }, filter)
+                ..object_stage(entry, if texaccum { TEXACCUM_TARGET } else { TargetRef::Ldr }, PassFilter::Opaque)
             });
         }
     }
@@ -596,6 +603,7 @@ pub fn h2_object_frame_with(background: [f32; 3], options: H2FrameOptions, featu
 /// An object preview's model as a scene of Halo 2 pass materials.
 pub struct H2ObjectScene {
     pub scene: Scene,
+    sort_pose: Option<Arc<ObjectSortPose>>,
     /// Each scene material, with the preview material it draws a pass of
     /// (the screen quad's materials follow them in the scene).
     pub materials: Vec<(usize, Arc<H2PassMaterial>)>,
@@ -613,8 +621,8 @@ pub struct H2ObjectScene {
     pub bloom: Option<H2ObjectBloom>,
     /// Whether any part draws the bloom layer, and the hologram bloom layer.
     pub bloom_parts: (bool, bool),
-    /// Why the last bake could not give the bloom its values, if it could not.
-    bloom_error: Mutex<Option<String>>,
+    /// Inputs of the last successful bloom bake, or an update error.
+    bloom_state: Mutex<BloomState>,
     /// When each light's function last came on (`attachments_update`), as
     /// the GL preview's slot keeps them.
     onsets: Mutex<EffectOnsets>,
@@ -902,6 +910,10 @@ pub fn h2_object_scene_with(frame: &ModelGpuFrame, source: Option<&TagSource>) -
                             _ => {}
                         }
                         let built = if at.stencil == StencilKey::NONE { built } else { built.with_stencil(at.stencil) };
+                        let built = match material.h2_sort_layer {
+                            Some(sort_layer) => built.with_sort_layer(sort_layer),
+                            None => built,
+                        };
                         ids.push(MaterialId(materials.len() as u32));
                         materials.push((index, Arc::new(built)));
                     }
@@ -932,8 +944,8 @@ pub fn h2_object_scene_with(frame: &ModelGpuFrame, source: Option<&TagSource>) -
                     || (textures[material].get(TextureSlot::Base).is_none() && is_ready(material, Dx9Layer::SelfIllumination))))
     };
     let points = sort_points(&frame.preview);
-    let bones = frame.bones.as_ref().map(|bones| bones.as_slice());
     let mut parts = Vec::new();
+    let mut sort_nodes = Vec::new();
     let mut slot_batches = Vec::new();
     let mut bloom_parts = (false, false);
     for &batch_index in &frame.visible_batches {
@@ -952,7 +964,15 @@ pub fn h2_object_scene_with(frame: &ModelGpuFrame, source: Option<&TagSource>) -
         if material >= textures.len() {
             continue;
         }
-        let point = points.get(batch_index).map_or([0.0; 3], |&point| posed_sort_point(point, bones));
+        // The game's own place, or for geometry no render model part gave,
+        // the measured one.
+        let (sort, node) = match h2.sort_position(batch, frame.h2.variant) {
+            Some(place) => (SortPoint::of_batch(place, None), Some(place.node)),
+            None => {
+                let (position, node) = points.get(batch_index).copied().unwrap_or(([0.0; 3], None));
+                (SortPoint { position, ..SortPoint::default() }, node)
+            }
+        };
         for (at, layer) in drawn.iter().enumerate() {
             if layer.kind != LayerKind::Transparent && !replaced {
                 continue;
@@ -974,8 +994,9 @@ pub fn h2_object_scene_with(frame: &ModelGpuFrame, source: Option<&TagSource>) -
                     index_count: batch.index_count,
                     material: *id,
                     kind: if sorted { PartKind::Transparent } else { PartKind::Opaque },
-                    sort: Some(SortPoint { position: if sorted { point } else { [0.0; 3] }, farther: 0.0, plane: None }),
+                    sort: Some(if sorted { sort } else { SortPoint::default() }),
                 });
+                sort_nodes.push(if sorted { node } else { None });
             }
         }
     }
@@ -1025,6 +1046,7 @@ pub fn h2_object_scene_with(frame: &ModelGpuFrame, source: Option<&TagSource>) -
         screen = Some(1);
     }
     let mut scene = Scene { meshes, instances, objects: Vec::new(), materials: scene_materials, constants: Default::default(), bounds, moving: Default::default() };
+    let sort_pose = scene.pose_sort_points(0, sort_nodes, frame.bones.clone());
     // The sprites' slots after the model and the screen quad.
     let sprites = has_object_sprites(frame).then(|| add_h2_sprite_slots(&mut scene));
     // The particle systems after them (SW-H2CE), sorted from the frame's
@@ -1044,6 +1066,7 @@ pub fn h2_object_scene_with(frame: &ModelGpuFrame, source: Option<&TagSource>) -
     let slots = if slot_batches.is_empty() { None } else { add_h2_slot_batches(&mut scene, frame, slot_batches, &mut notes) };
     Ok(H2ObjectScene {
         scene,
+        sort_pose,
         materials,
         options,
         notes,
@@ -1053,7 +1076,7 @@ pub fn h2_object_scene_with(frame: &ModelGpuFrame, source: Option<&TagSource>) -
         screen,
         bloom,
         bloom_parts,
-        bloom_error: Mutex::new(None),
+        bloom_state: Mutex::new(BloomState::default()),
         onsets: Mutex::new(EffectOnsets::default()),
         sprites,
         particles,
@@ -1110,6 +1133,28 @@ fn h2_object_particles(frame: &ModelGpuFrame, taken: &[bool]) -> Option<Particle
 /// A shown gel light: the light, its gel's projection, its gel slot and
 /// whether it has a specular colour.
 type LitGelLight = (Dx9Light, [[f32; 4]; 4], usize, bool);
+
+/// The screen materials own their CPU-side blocks, which depend only on
+/// the exact output size and the self-illumination flag.
+#[derive(Default)]
+struct BloomState {
+    updated: Option<([u32; 2], bool)>,
+    error: Option<String>,
+}
+
+impl BloomState {
+    fn update(&mut self, size: [u32; 2], selfibloomination: bool, reuse: bool, write: impl FnOnce() -> Result<(), String>) {
+        let inputs = (size, selfibloomination);
+        if reuse && self.updated == Some(inputs) {
+            return;
+        }
+        // On failure some passes may already have changed. Refresh them all
+        // on the next bake, even when it returns to an earlier size.
+        self.updated = None;
+        self.error = write().err();
+        self.updated = self.error.is_none().then_some(inputs);
+    }
+}
 
 impl H2ObjectScene {
     /// The model, and the sprites' slots when the scene has them (the
@@ -1210,6 +1255,9 @@ impl H2ObjectScene {
     /// materials first moved to where it shines; the bloom's values; the
     /// sprites' quads for the frame.
     pub fn bake(&self, frame: &ModelGpuFrame, size: [u32; 2]) {
+        if let Some(pose) = &self.sort_pose {
+            pose.bake(frame.bones.clone());
+        }
         if let Some(sprites) = &self.sprites {
             sprites.feed.bake(frame);
         }
@@ -1264,7 +1312,11 @@ impl H2ObjectScene {
         if let Some(bloom) = &self.bloom {
             // `F`: a bloom layer began this scene.
             let selfibloomination = self.bloom_parts.0 || (self.bloom_parts.1 && Self::hologram_on(frame));
-            *self.bloom_error.lock().unwrap_or_else(PoisonError::into_inner) = bloom.update(size, selfibloomination).err();
+            let reuse = !crate::render::render::frame_caches_off("campaign_object_view");
+            self.bloom_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .update(size, selfibloomination, reuse, || bloom.update(size, selfibloomination));
         }
     }
 
@@ -1273,7 +1325,7 @@ impl H2ObjectScene {
     #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
     pub fn bloom_error(&self) -> Option<String> {
-        self.bloom_error.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.bloom_state.lock().unwrap_or_else(PoisonError::into_inner).error.clone()
     }
 
     /// The frame this scene draws `frame` in, with no bloom (it needs the
@@ -1293,6 +1345,31 @@ impl H2ObjectScene {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn bloom_blocks_follow_size_and_self_illumination_and_retry_failed_writes() {
+        let mut state = BloomState::default();
+        let size = [640, 480];
+        let tile = [320, 240];
+        let writes = std::cell::Cell::new(0);
+        let write = || {
+            writes.set(writes.get() + 1);
+            Ok(())
+        };
+
+        state.update(size, false, true, write);
+        state.update(size, false, true, || panic!("rebuilt unchanged bloom blocks"));
+        state.update(size, true, true, write);
+        state.update(tile, true, true, write);
+        assert_eq!(writes.get(), 3);
+
+        state.update(size, true, true, || Err("partial write".into()));
+        assert_eq!(state.error.as_deref(), Some("partial write"));
+        state.update(tile, true, true, write);
+        assert_eq!(state.error, None);
+        state.update(tile, true, false, write);
+        assert_eq!(writes.get(), 5);
+    }
 
     /// The layers in `draw_dx9_passes`' order: texaccum first, the object
     /// path's lightmap without the default lights, both lights' diffuse
@@ -1327,7 +1404,8 @@ pub(crate) mod tests {
 
     /// The frame clears, copies what is behind the model, fills the texaccum
     /// target (cleared opaque black, colour only), then draws the lit layers
-    /// onto the picture and the transparents last, each back to front.
+    /// onto the picture, each back to front, and the transparents last, in
+    /// the game's own order.
     #[test]
     fn the_frame_fills_texaccum_before_the_lit_layers() {
         let frame = h2_object_frame([0.1, 0.2, 0.3], H2FrameOptions { default_lights: false, prt: false, self_shadow: false });
@@ -1342,8 +1420,9 @@ pub(crate) mod tests {
         assert!(matches!(frame.stages[1].kind, StageKind::Copy { from: 1, to } if to == FRAME_COPY_TARGET.index()));
         let lit = &frame.stages[4];
         assert_eq!((lit.targets.color.as_slice(), lit.entry), (&[TargetRef::Ldr][..], EntryName("h2 object lightmap")));
-        assert!(frame.stages[2..].iter().all(|stage| stage.order == DrawOrder::BackToFront));
-        assert_eq!(frame.stages.last().unwrap().select.pass, PassFilter::Transparent);
+        let (transparent, lit) = frame.stages[2..].split_last().unwrap();
+        assert!(lit.iter().all(|stage| stage.order == DrawOrder::BackToFront));
+        assert_eq!((transparent.order, transparent.select.pass), (DrawOrder::Halo2Transparents, PassFilter::Transparent));
         assert_eq!(frame.targets.len(), 2);
         assert_eq!(frame.target_named("frame copy"), Some(FRAME_COPY_TARGET));
     }

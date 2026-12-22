@@ -16,7 +16,7 @@ use crate::render::render_objects_reach::shield_impact::ReachShieldMaterial;
 use crate::render::render_objects_reach::shield_impact::shield_mesh;
 use crate::render::render_objects_reach::ReachObjectMeshes;
 use blam_sim::effects::cheap_attachments_reach::{EffectShieldPart, always_shield, effect_shield_parts};
-use blam_sim::objects::lights::OBJECT_FUNCTION_TIME;
+use blam_sim::objects::object_functions::live::{NamedFunctions, Shown};
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::objects::object_types::object_type_from_group_tag;
 use crate::render::render_objects::Halo3LevelObjects;
@@ -84,7 +84,7 @@ pub fn place_level_shields(
             }
         }
         if let Some((shield, path)) = always_shield(&reader, &tag) {
-            shields.push((shield, path, 0.0, object.sphere.center, true));
+            shields.push((shield, path, Shown::always(0.0), object.sphere.center, true));
         }
         jobs.extend(shields.into_iter().map(|(shield, path, age, point, own)| (index, shield, path, age, point, own)));
     }
@@ -116,8 +116,8 @@ pub fn place_level_shields(
                     continue;
                 }
             };
-            let values = objects.function_values_at_rest(index, &[], OBJECT_FUNCTION_TIME);
-            let effect = EffectShieldSource { age: part.age, point: part.point, values, stops: Arc::clone(&stops), own };
+            let at_rest = part.age.first;
+            let effect = EffectShieldSource { age: part.age, point: part.point, functions: NamedFunctions::every(objects, index), stops: Arc::clone(&stops), own };
             let (shaders, depth) = builder.shaders();
             let material = match ReachShieldMaterial::level_effect(shield, shaders, depth, entry, effect) {
                 Ok(material) => material,
@@ -163,7 +163,7 @@ pub fn place_level_shields(
                 pick: PickId::NONE,
             });
             let what = if own { "own, render always" } else { "effect" };
-            out.notes.push(format!("{} ({what}) on object {index} ({}): age {:.3}, at {:?}", part.path, model.render_model, part.age, part.point));
+            out.notes.push(format!("{} ({what}) on object {index} ({}): age {at_rest:.3}, at {:?}", part.path, model.render_model, part.point));
             out.materials.push(material);
         }
     }
@@ -298,7 +298,7 @@ pub mod tests {
             let definition = objects.definition_of(part.object).expect("a definition");
             assert!(definition.tag.path.ends_with("m52_club_hologram"), "{}", definition.tag.path);
             assert!(part.path.ends_with("m52_club_holo_shield1"), "{}", part.path);
-            assert!((0.0..=1.0).contains(&part.age), "{}", part.age);
+            assert!(part.age.at(0.0).is_some_and(|age| (0.0..=1.0).contains(&age)), "{:?}", part.age);
             let object = &objects.objects[part.object];
             let origin = [object.transform[9], object.transform[10], object.transform[11]];
             let away = (0..3).map(|k| (part.point[k] - origin[k]).powi(2)).sum::<f32>().sqrt();
@@ -322,7 +322,7 @@ pub mod tests {
         let shield_parts = scene.meshes[shield.mesh.0 as usize].desc.parts.len();
         let drawn = builder.build(&mut scene, model, &region_mask(object));
         let all_parts: usize = drawn.iter().map(|(mesh, _)| scene.meshes[mesh.0 as usize].desc.parts.len()).sum();
-        eprintln!("NOTE the club hologram: {shield_parts} shield parts of {all_parts}; glows at rest {}", shields.materials[0].level_effect_glows(OBJECT_FUNCTION_TIME));
+        eprintln!("NOTE the club hologram: {shield_parts} shield parts of {all_parts}; glows at rest {}", shields.materials[0].level_effect_glows(0.0));
         assert!(shield_parts > 0 && shield_parts < all_parts, "control: {shield_parts} of {all_parts}");
     }
 

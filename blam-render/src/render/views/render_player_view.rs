@@ -25,10 +25,13 @@
 //!   game does; that is how the post-albedo decals reach the picture. Only
 //!   blended methods compute their own albedo (`maybe_calc_albedo` with
 //!   `actually_calc_albedo` = 1).
-//! - The HDR target is `Rgba16Float`: it holds the lit pass's RT0 (`E·L`)
-//!   unclamped, so the composite clamps it for "LDR" and the threshold reads
-//!   it for "HDR"; RT1 (`E·L/128`) still has a target so the pass's second
-//!   output is bound.
+//! - Light has two targets, as in the games. The main one (`accum_LDR`,
+//!   [`TargetRef::Hdr`]) is 8-bit sRGB in both (halo3_sapien `0x140810950`,
+//!   ODST Sapien `0x14089AC90`) and holds the lit pass's RT0 (`E·L`) clamped
+//!   at 1 on every write, blends included; the picture is made from it. The
+//!   dark one (`accum_HDR`, [`DARK_TARGET`]) holds RT1 (`E·L/128`), so what
+//!   is brighter than 1 reaches the bloom and the exposure through it.
+//!   Every pass that adds light writes and blends both.
 //! - Each frame target has its own format ([`frame_targets`]): B-2 shares a
 //!   frame's targets by format.
 //! - Vertices are decompressed floats ([`base_layout`]): the passes see
@@ -57,6 +60,7 @@ use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::scenario::scenario_level_assembly::Halo3LevelAssembly;
 use blam_tags_definitions::runtime::TagReference;
 use blam_tags::bitmap::{BitmapCurve, BitmapType, SubresourceOrder};
+use blam_tags::game::GameId;
 use blam_tags::math::RealPoint2d;
 use blam_tags::render_method::{
     BitmapAddressMode, BitmapFilterMode, GlobalRenderMethodFlags, GlobalSortLayer, ParameterSource,
@@ -96,6 +100,8 @@ use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_states::StencilKey;
+use crate::rasterizer::rasterizer_stipple_halo3::object_rendering_stencil;
+use crate::rasterizer::rasterizer_stipple_odst::{self, ALBEDO_FADED, STATIC_LIGHTING_FADED, STIPPLE};
 use crate::rasterizer::rasterizer_textures::TextureKind;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
@@ -179,7 +185,8 @@ pub const TRANSPARENTS_SELECT: DrawableTags = SCENE_DRAWABLES.union(DrawableTags
 /// The frame's own targets.
 pub const ALBEDO_TARGET: TargetRef = TargetRef::Frame(0);
 pub const NORMAL_TARGET: TargetRef = TargetRef::Frame(1);
-/// The lit pass's RT1, `E·L/128`.
+/// The lit pass's RT1, `E·L/128` (`accum_HDR`), in each game's own format
+/// (`frame_targets`; ODST's [`super::render_player_view_odst::odst_frame`]).
 pub const DARK_TARGET: TargetRef = TargetRef::Frame(2);
 pub const BLOOM_SOURCE: TargetRef = TargetRef::Frame(3);
 pub const BLOOM_A: TargetRef = TargetRef::Frame(4);
@@ -355,21 +362,26 @@ pub fn layer_targets() -> crate::render::render::LayerTargets {
 // ---------------------------------------------------------------------------
 // The frame
 
-/// The frame's own targets: albedo `Rgba8Unorm` and normal `Rgb10a2Unorm`
-/// (MCC's, 1-h3 C.1.1), dark `Bgra8Unorm` (MCC's is 8-bit too), the bloom
+/// The frame's own targets: albedo `Rgba8UnormSrgb` (surface 21 of the table
+/// at halo3_sapien `0x141610F20`, 17 at ODST Sapien `0x1416F7790`; the
+/// surface is made sRGB, `0x1408104E0`, so its shaders write and read
+/// linear values and its blends mix them) and normal `Rgb10a2Unorm`
+/// (1-h3 C.1.1), dark `Rgba8UnormSrgb` (surface 16 of the same table; ODST's
+/// is `Rgb10a2Unorm`), the bloom
 /// source `Rgba32Float` (HDR range), bloom a and b `Rgba16Float` (the bloom
 /// levels hold HDR values, which an 8-bit target would clamp at 1; they are
 /// also the SSAO's and the lightshafts' scratch, where float is fine), the
-/// scene copy the HDR target's `Rgba16Float` (a copy needs equal formats).
+/// scene copy `Rgba16Float` here and the main target's format once a stage
+/// copies it (a copy needs equal formats: `FrameDesc::targets_for_output`).
 /// Targets of one format and size are kept apart by their ordinal
 /// (`FrameDesc::target_ordinals`).
 fn frame_targets() -> Vec<TargetDesc> {
     use wgpu::TextureFormat as F;
     let target = |name, format| TargetDesc { name, format, size: None };
     vec![
-        target("halo3 albedo", F::Rgba8Unorm),
+        target("halo3 albedo", F::Rgba8UnormSrgb),
         target("halo3 normal", F::Rgb10a2Unorm),
-        target("halo3 dark", F::Bgra8Unorm),
+        target("halo3 dark", F::Rgba8UnormSrgb),
         target("halo3 bloom source", F::Rgba32Float),
         target("halo3 bloom a", F::Rgba16Float),
         target("halo3 bloom b", F::Rgba16Float),
@@ -519,7 +531,13 @@ pub fn halo3_frame(post: &PostChain, layers: &[(Halo3Slot, StageDesc)], layer_sh
     // target ([`albedo_copy_shader`]), after the SSAO's multiply.
     let copy = albedo_copy_shader();
     stages.push(full_screen(ALBEDO_COPY, copy.id(), TargetRef::Hdr, vec![ALBEDO_TARGET]));
-    stages.push(draw_stage("halo3 static lighting", lit.clone(), PassFilter::Opaque, STATIC_LIGHTING, DrawOrder::StateSorted));
+    // MCC renders structure with z-mode 1 (read) at 0x18027FFC4.
+    // Objects and sky also use read mode when sampling the albedo target,
+    // as they do here. Keep the depth/stencil laid down by albedo.
+    stages.push(StageDesc {
+        depth_read_only: true,
+        ..draw_stage("halo3 static lighting", lit.clone(), PassFilter::Opaque, STATIC_LIGHTING, DrawOrder::StateSorted)
+    });
     stages.extend(at(Halo3Slot::StaticLighting));
     stages.extend(at(Halo3Slot::Shadows));
     stages.extend(at(Halo3Slot::Lights));
@@ -549,8 +567,11 @@ pub fn halo3_frame(post: &PostChain, layers: &[(Halo3Slot, StageDesc)], layer_sh
     } else {
         [BLOOM_SOURCE, SCENE_COPY, BLOOM_B, BLOOM_A, BLOOM_B, BLOOM_A, SCENE_COPY]
     };
+    // The dark target's threshold, free until the small level is drawn.
+    let dark_small = if b.small { AUX_SMALL } else { BLOOM_A };
     stages.extend([
-        post_screen("halo3 bloom threshold", &post.threshold, source, vec![TargetRef::Hdr]),
+        post_screen("halo3 bloom threshold", &post.threshold, dark_small, vec![DARK_TARGET]),
+        post_screen("halo3 bloom threshold LDR", &post.threshold_ldr, source, vec![dark_small, TargetRef::Hdr]),
         post_screen("halo3 bloom tiny", &b.tiny, tiny, vec![source]),
         post_screen("halo3 bloom mini", &b.mini, mini, vec![tiny]),
         // The exposure surface from the unblurred mini level
@@ -631,24 +652,27 @@ fn put(bytes: &mut [u8], at: usize, value: [u8; 4]) {
 }
 
 fn write_member(bytes: &mut [u8], member: &UniformMember, value: &BlockValue) {
+    match value {
+        BlockValue::Floats(rows) => write_rows(bytes, member, rows),
+        BlockValue::Int(v) => {
+            let (_, _, int) = shape(member.ty);
+            let bits = if int { v.to_le_bytes() } else { (*v as f32).to_le_bytes() };
+            put(bytes, member.offset as usize, bits);
+        }
+    }
+}
+
+fn write_rows(bytes: &mut [u8], member: &UniformMember, rows: &[[f32; 4]]) {
     let (columns, components, int) = shape(member.ty);
     let stride = member.stride as usize;
     let encode = |x: f32| if int { (x as i32).to_le_bytes() } else { x.to_le_bytes() };
-    match value {
-        BlockValue::Floats(rows) => {
-            for element in 0..member.count.max(1) as usize {
-                for column in 0..columns {
-                    let Some(row) = rows.get(element * columns + column) else { return };
-                    let at = member.offset as usize + element * stride + column * 16;
-                    for (k, x) in row.iter().take(components).enumerate() {
-                        put(bytes, at + k * 4, encode(*x));
-                    }
-                }
+    for element in 0..member.count.max(1) as usize {
+        for column in 0..columns {
+            let Some(row) = rows.get(element * columns + column) else { return };
+            let at = member.offset as usize + element * stride + column * 16;
+            for (k, x) in row.iter().take(components).enumerate() {
+                put(bytes, at + k * 4, encode(*x));
             }
-        }
-        BlockValue::Int(v) => {
-            let bits = if int { v.to_le_bytes() } else { (*v as f32).to_le_bytes() };
-            put(bytes, member.offset as usize, bits);
         }
     }
 }
@@ -734,8 +758,8 @@ pub fn halo3_global(name: &str, view: &View, globals: &Halo3ViewGlobals) -> Opti
     let up = [view.view[0][1], view.view[1][1], view.view[2][1]];
     let f = view.forward;
     let [w, h] = view.size.map(|s| s.max(1) as f32);
-    if let Some(n) = name.strip_prefix("v_atmosphere_constant_") {
-        let index = if n == "extra" { 6 } else { n.parse::<usize>().ok()? };
+    if let Some(suffix) = name.strip_prefix("v_atmosphere_constant_") {
+        let index = atmosphere_index(suffix)?;
         return globals.atmosphere.get(index).copied().and_then(v4);
     }
     match name {
@@ -798,15 +822,23 @@ pub fn halo3_global(name: &str, view: &View, globals: &Halo3ViewGlobals) -> Opti
     }
 }
 
+fn atmosphere_index(suffix: &str) -> Option<usize> {
+    if suffix == "extra" { Some(6) } else { suffix.parse().ok() }
+}
+
 /// A probe's constants by uniform name (`p_`/`v_lighting_constant_N`,
 /// `k_ps_dominant_light_*`).
 pub fn probe_value(name: &str, lighting: &ProbeLighting) -> Option<BlockValue> {
+    probe_row(name, lighting).copied().map(BlockValue::vec4)
+}
+
+fn probe_row<'a>(name: &str, lighting: &'a ProbeLighting) -> Option<&'a [f32; 4]> {
     if let Some(n) = name.strip_prefix("p_lighting_constant_").or_else(|| name.strip_prefix("v_lighting_constant_")) {
-        return lighting.constants.get(n.parse::<usize>().ok()?).copied().map(BlockValue::vec4);
+        return lighting.constants.get(n.parse::<usize>().ok()?);
     }
     match name {
-        "k_ps_dominant_light_direction" => Some(BlockValue::vec4(lighting.dominant_direction)),
-        "k_ps_dominant_light_intensity" => Some(BlockValue::vec4(lighting.dominant_intensity)),
+        "k_ps_dominant_light_direction" => Some(&lighting.dominant_direction),
+        "k_ps_dominant_light_intensity" => Some(&lighting.dominant_intensity),
         _ => None,
     }
 }
@@ -1255,6 +1287,11 @@ fn report_kind_mismatch(path: &str, stored: TextureKind, bound: InterfaceTexture
 /// such an environment map glow.
 pub const MISMATCH_RGBA: [u8; 4] = [0; 4];
 
+pub(crate) fn mismatched_bitmap(path: &str, stored: TextureKind, bound: InterfaceTextureKind) -> Result<OwnedTexture, String> {
+    report_kind_mismatch(path, stored, bound);
+    ConstantTexture { kind: texture_kind(bound), rgba: MISMATCH_RGBA }.load()
+}
+
 /// The [`BitmapSource`] kind mismatches seen so far: (path, the image's
 /// kind, the binding's kind).
 #[cfg(test)]
@@ -1370,10 +1407,12 @@ impl TextureSource for BitmapSource {
                 | (InterfaceTextureKind::D3, TextureKind::D3(_))
         );
         if !wanted {
-            report_kind_mismatch(&self.path, kind, self.kind);
             // The H4 AO test's control keeps the old white answer.
-            let rgba = if bitmap_control::white_2d_as_array() { [255; 4] } else { MISMATCH_RGBA };
-            return ConstantTexture { kind: texture_kind(self.kind), rgba }.load();
+            if bitmap_control::white_2d_as_array() {
+                report_kind_mismatch(&self.path, kind, self.kind);
+                return ConstantTexture { kind: texture_kind(self.kind), rgba: [255; 4] }.load();
+            }
+            return mismatched_bitmap(&self.path, kind, self.kind);
         }
         let srgb = curve_reads_srgb(curve, stored.format);
         Ok(OwnedTexture::Bitmap {
@@ -1578,12 +1617,123 @@ impl Fog {
 struct MaterialPass {
     pass: PassRef,
     textures: Vec<MaterialTexture>,
+    block: LevelBlock,
     /// The positions in `textures` of the dynamic cubemaps, which each draw
     /// takes from its instance ([`Halo3LevelState::dynamic_cubemap`]).
     dynamic: Vec<usize>,
     /// The textures the method's image choices pick per draw.
     framed: Vec<FramedBinding>,
+    fade_depth: Vec<usize>,
     stages: Vec<ShaderStage>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LevelUniform {
+    Material,
+    Nodes,
+    Probe,
+    Fog(usize),
+    Global,
+}
+
+/// The method's fixed constants in the linked pass's layout. The native
+/// submit separates method setup from volatile per-shader and per-node
+/// constants (`render_method_submit.cpp:1818–1834` for fog,
+/// `render_mesh_submit_rigid_matrix` for Nodes). Copy the baked bytes and
+/// write only the slots that still need the draw's inputs.
+#[derive(Debug, Clone, Default)]
+struct LevelBlock {
+    baked: Vec<u8>,
+    live: Vec<(usize, LevelUniform)>,
+}
+
+impl LevelBlock {
+    fn new(interface: &WgpuInterface, method: &Method, lightmap: Option<&PerPixelLightmap>) -> Self {
+        let Some(block) = &interface.block else { return Self::default() };
+        let mut plan = Self { baked: vec![0; block.size.max(16) as usize], live: Vec::new() };
+        for (index, member) in block.members.iter().enumerate() {
+            let name = member.name.as_str();
+            #[cfg(test)]
+            if let Some(value) = param_override(name) {
+                write_member(&mut plan.baked, member, &value);
+                continue;
+            }
+            let input = if name.ends_with(LOD_BIAS_SUFFIX)
+                || name == crate::render_methods::render_method_submit_reach::TREE_ANIMATION_COEFF
+                || method.animations.iter().any(|a| a.uniform == name)
+            {
+                LevelUniform::Material
+            } else if let Some(value) = method.params.get(name) {
+                write_member(&mut plan.baked, member, value);
+                continue;
+            } else if let Some(suffix) = name.strip_prefix("p_lightmap_compress_constant_") {
+                if let Some(value) = lightmap_compression(suffix, lightmap) {
+                    write_member(&mut plan.baked, member, &value);
+                }
+                continue;
+            } else if name == "Nodes" {
+                LevelUniform::Nodes
+            } else if name.contains("lighting_constant_") || name.starts_with("k_ps_dominant_light") {
+                LevelUniform::Probe
+            } else if let Some(suffix) = name.strip_prefix("v_atmosphere_constant_") {
+                let Some(index) = atmosphere_index(suffix) else { continue };
+                LevelUniform::Fog(index)
+            } else {
+                LevelUniform::Global
+            };
+            plan.live.push((index, input));
+        }
+        plan
+    }
+
+    fn write(&self, interface: &WgpuInterface, values: &MethodValues<'_>, draw: &DrawContext<'_>, globals: &Halo3ViewGlobals) -> Vec<u8> {
+        let mut bytes = self.baked.clone();
+        let Some(block) = &interface.block else { return bytes };
+        let placement = std::cell::OnceCell::new();
+        let instance = || placement.get_or_init(|| draw.scene.instance_now(draw.instance)).as_deref();
+        let probe = std::cell::OnceCell::new();
+        let atmosphere = std::cell::OnceCell::new();
+        for &(index, input) in &self.live {
+            let member = &block.members[index];
+            let value = match input {
+                LevelUniform::Material => values.value(&member.name, None, draw.view, globals),
+                LevelUniform::Nodes => {
+                    let transform = instance().map_or(&blam_tags::math::matrix_math::IDENTITY_TRANSFORM, |i| &i.transform);
+                    write_rows(&mut bytes, member, &node_rows(transform));
+                    continue;
+                }
+                LevelUniform::Probe => {
+                    let lighting = *probe.get_or_init(|| values.probe(instance(), globals));
+                    if let Some(row) = probe_row(&member.name, lighting) {
+                        write_rows(&mut bytes, member, std::slice::from_ref(row));
+                    }
+                    continue;
+                }
+                LevelUniform::Fog(index) => {
+                    let fog = atmosphere.get_or_init(|| values.state.fog_constants(values.fog, globals));
+                    if let Some(row) = fog.get(index) {
+                        write_rows(&mut bytes, member, std::slice::from_ref(row));
+                    }
+                    continue;
+                }
+                LevelUniform::Global => match member.name.as_str() {
+                    "View_Projection" => {
+                        write_rows(&mut bytes, member, &halo3_view_projection(draw.view));
+                        continue;
+                    }
+                    "simple_lights" | "v_simple_lights" => {
+                        write_rows(&mut bytes, member, &globals.simple_lights.rows);
+                        continue;
+                    }
+                    name => halo3_global(name, draw.view, globals),
+                },
+            };
+            if let Some(value) = value {
+                write_member(&mut bytes, member, &value);
+            }
+        }
+        bytes
+    }
 }
 
 /// `textures` with each dynamic cubemap (positions `dynamic`) replaced by
@@ -1606,6 +1756,7 @@ pub struct Halo3LevelMaterial {
     pub lighting: Halo3Lighting,
     pub bsp: u8,
     pub transparent: bool,
+    vertex: VertexKind,
     passes: HashMap<(&'static str, VertexKind), MaterialPass>,
     params: Arc<HashMap<String, BlockValue>>,
     /// The method's parameters that run on the clock (`Method::animations`).
@@ -1645,17 +1796,15 @@ impl Halo3LevelMaterial {
         entry.0.starts_with("plain_")
     }
 
-    /// A uniform's value for one draw.
-    fn value(&self, name: &str, draw: &DrawContext<'_>, globals: &Halo3ViewGlobals) -> Option<BlockValue> {
-        let values = MethodValues {
+    fn values(&self, time: f32) -> MethodValues<'_> {
+        MethodValues {
             params: &self.params,
             animations: &self.animations,
-            time: draw.scene.constants.view.time,
+            time,
             fog: self.fog,
             bsp: Some(self.bsp),
             state: &self.state,
-        };
-        values.value(name, draw.scene.instance_now(draw.instance).as_deref(), draw.view, globals)
+        }
     }
 }
 
@@ -1689,6 +1838,13 @@ struct MethodValues<'a> {
 }
 
 impl MethodValues<'_> {
+    fn probe<'a>(&'a self, instance: Option<&Instance>, globals: &'a Halo3ViewGlobals) -> &'a ProbeLighting {
+        match instance.map(|i| i.lighting) {
+            Some(InstanceLighting::Probe(k)) => self.state.probes.get(k as usize).unwrap_or(&globals.default_lighting),
+            _ => &globals.default_lighting,
+        }
+    }
+
     fn value(&self, name: &str, instance: Option<&Instance>, view: &View, globals: &Halo3ViewGlobals) -> Option<BlockValue> {
         #[cfg(test)]
         if let Some(found) = param_override(name) {
@@ -1720,20 +1876,11 @@ impl MethodValues<'_> {
             return Some(BlockValue::Floats(rows.to_vec()));
         }
         if name.contains("lighting_constant_") || name.starts_with("k_ps_dominant_light") {
-            let lighting = match instance.map(|i| i.lighting) {
-                Some(InstanceLighting::Probe(k)) => self.state.probes.get(k as usize).copied().unwrap_or(globals.default_lighting),
-                _ => globals.default_lighting,
-            };
-            return probe_value(name, &lighting);
+            return probe_value(name, self.probe(instance, globals));
         }
         if let Some(n) = name.strip_prefix("p_lightmap_compress_constant_") {
             let bsp = self.bsp.or_else(|| instance.and_then(|i| i.cluster).map(|(b, _)| b));
-            let lightmap = bsp.and_then(|b| self.state.lightmap(b));
-            if n == "using_dxt" {
-                return Some(BlockValue::Int(i32::from(lightmap.is_none_or(|l| l.using_dxt))));
-            }
-            let c = lightmap.map_or([[0.0; 4]; 3], |l| l.compress);
-            return c.get(n.parse::<usize>().ok()?).copied().map(BlockValue::vec4);
+            return lightmap_compression(n, bsp.and_then(|b| self.state.lightmap(b)));
         }
         if name.starts_with("v_atmosphere_constant_") {
             let fogged = Halo3ViewGlobals { atmosphere: self.state.fog_constants(self.fog, globals), ..*globals };
@@ -1741,6 +1888,14 @@ impl MethodValues<'_> {
         }
         halo3_global(name, view, globals)
     }
+}
+
+fn lightmap_compression(suffix: &str, lightmap: Option<&PerPixelLightmap>) -> Option<BlockValue> {
+    if suffix == "using_dxt" {
+        return Some(BlockValue::Int(i32::from(lightmap.is_none_or(|l| l.using_dxt))));
+    }
+    let rows = lightmap.map_or([[0.0; 4]; 3], |l| l.compress);
+    rows.get(suffix.parse::<usize>().ok()?).copied().map(BlockValue::vec4)
 }
 
 /// A test-only probe: `BABOON_H3_PARAMS=<uniform>=<float>,...` sets those
@@ -1780,6 +1935,12 @@ fn animated(base: Option<&BlockValue>, animations: &[Gen3Animation], name: &str,
 }
 
 impl MaterialPasses for Halo3LevelMaterial {
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, InterfaceTextureKind)) {
+        for pass in self.passes.values() {
+            visit_framed(pass.pass.interface.as_deref(), &pass.framed, visit);
+        }
+    }
+
     fn lod_biases(&self) -> Vec<(String, blam_sim::bitmaps::bitmap_images::LodBias)> {
         params_lod_biases(&self.params)
     }
@@ -1808,6 +1969,14 @@ impl MaterialPasses for Halo3LevelMaterial {
         if Self::is_plain(entry) { self.plain.uniforms(entry) } else { Vec::new() }
     }
 
+    fn shares_stage_bindings(&self, entry: EntryName) -> bool {
+        // The pipeline is fixed by the material's entry and vertex kind.
+        // The image choice's time and the soft fade's view/depth are fixed
+        // within a stage; only a dynamic cubemap can vary by instance.
+        !crate::render::render::frame_caches_off("campaign_level_h3")
+            && self.game_pass(entry, self.vertex).is_some_and(|pass| pass.dynamic.is_empty())
+    }
+
     fn draw_block(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<Vec<u8>> {
         if Self::is_plain(entry) {
             return None;
@@ -1826,12 +1995,44 @@ impl MaterialPasses for Halo3LevelMaterial {
                 });
             }
         }
-        Some(write_block(interface, |name| self.value(name, draw, &globals)))
+        let values = self.values(draw.scene.constants.view.time);
+        if !crate::render::render::frame_caches_off("campaign_level_h3")
+            && let Some(pass) = self.game_pass(entry, self.vertex)
+            && pass.pass.interface.as_deref().is_some_and(|linked| std::ptr::eq(linked, interface))
+        {
+            return Some(pass.block.write(interface, &values, draw, &globals));
+        }
+        // A wrapper may supply its own interface; its offsets take precedence.
+        Some(write_block(interface, |name| values.value(name, draw.scene.instance_now(draw.instance).as_deref(), draw.view, &globals)))
     }
 
     fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
         if Self::is_plain(entry) {
             return self.plain.textures(entry);
+        }
+        if !crate::render::render::frame_caches_off("campaign_level_h3") {
+            let Some(pass) = self.game_pass(entry, self.vertex) else { return Vec::new() };
+            let mut textures = pass.textures.clone();
+            if !pass.dynamic.is_empty()
+                && let Some(instance) = draw.scene.instances.get(draw.instance as usize)
+            {
+                // Both dynamic environment map slots select the same cube
+                // on this path (`render_method_submit_dynamic_cubemap`).
+                let cubemap = self.state.dynamic_cubemap(instance);
+                for &slot in &pass.dynamic {
+                    textures[slot].clone_from(&cubemap);
+                }
+            }
+            draw_frames(&mut textures, &pass.framed, &self.frames, draw.scene.constants.view.time);
+            if !pass.fade_depth.is_empty()
+                && crate::render_methods::render_method_submit::soft_fade_reads_depth(draw.stage, draw.view)
+            {
+                let depth = MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp());
+                for &slot in &pass.fade_depth {
+                    textures[slot].clone_from(&depth);
+                }
+            }
+            return textures;
         }
         let vertex = [VertexKind::World, VertexKind::Rigid, VertexKind::Skinned].into_iter().find_map(|v| self.game_pass(entry, v));
         vertex
@@ -1884,61 +2085,55 @@ struct MaterialKey {
 /// (alpha 1) over the front one. Without the
 /// cull, a back face lying on another instance's front face (cyberdyne's
 /// `modpiece_nobraces_01` against `modpiece_cables_corner01`) fights it.
-fn structure_pass_state(entry: &str, blend: Option<BlendKey>) -> PassState {
+fn structure_pass_state(game: Option<GameId>, entry: &str, blend: Option<BlendKey>) -> PassState {
     // Tests' before/after shots: `BABOON_STRUCTURE_CULL_OFF=1` draws both
     // faces as before the fix.
     #[cfg(test)]
     if std::env::var_os("BABOON_STRUCTURE_CULL_OFF").is_some_and(|v| v == "1") {
-        let mut state = structure_pass_state_game(entry, blend);
+        let mut state = structure_pass_state_game(game, entry, blend);
         state.cull = CullKey::NONE;
         return state;
     }
-    structure_pass_state_game(entry, blend)
+    structure_pass_state_game(game, entry, blend)
 }
 
-/// The structure's albedo state: opaque, back faces culled, and the stencil
-/// the game draws every cluster and instance part under.
-/// `c_structure_renderer::render_cluster_parts` (MCC halo3.dll
-/// `0x1802801F8`) and `render_instance_mesh_part` (`0x180280A4A`) call
-/// `set_stencil_mode_with_value` (`0x1802782FC`) with mode 16
-/// `_stencil_mode_object_rendering` and the value `0x1F` (a cluster) or
-/// `alpha_byte >> 3` (an instance, 31 unfaded). Mode 16 is
-/// `0x38188B81888FF040`: a `GREATER_EQUAL` test over read mask `0x1F`
-/// (the fade against `rasterizer_stipple_initialize`'s dither), and a
-/// `REPLACE` on pass, with `KEEP` on fail and depth fail, over write mask
-/// `0xE0`. So where the structure passes depth, it rewrites bits 5–7 with
-/// its value's, which are 0. That clears the decorators' bit 32
-/// (`_stencil_mode_decorators`, drawn first in `render_albedo`) wherever
-/// the floor covers a decorator, and the decals' `NOT_EQUAL 32` test
-/// passes there again. Objects write `0x20 + (alpha >> 3)` to keep decals
-/// off themselves; their albedo states do not model that.
+/// The structure's albedo state in Halo 3: opaque, back faces culled, under
+/// the stencil `structure_stencil` gives.
 pub fn structure_albedo_state() -> PassState {
-    PassState { cull: CullKey::BACK, stencil: structure_albedo_stencil(), ..PassState::opaque() }
+    structure_pass_state_game(Some(GameId::Halo3), "albedo", None)
 }
 
-/// Mode 16 with the structure's value ([`structure_albedo_state`]), as a
-/// stencil state that does not depend on the reference. Halo 3 has no
-/// stipple dither in the stencil here, so bits 0–4 are 0 when the albedo
-/// stage draws. An unfaded part's 31 passes `GREATER_EQUAL` over them, so
-/// the test is `Always`. The replace writes the value's bits 5–7, which
-/// are 0, so it is `Zero` over the write mask `0xE0`. Neither reads the
-/// reference.
-pub fn structure_albedo_stencil() -> StencilKey {
-    let face = wgpu::StencilFaceState {
-        compare: wgpu::CompareFunction::Always,
-        fail_op: wgpu::StencilOperation::Keep,
-        depth_fail_op: wgpu::StencilOperation::Keep,
-        pass_op: wgpu::StencilOperation::Zero,
-    };
-    StencilKey::new(&wgpu::StencilState { front: face, back: face, read_mask: 0x1F, write_mask: 0xE0 })
-}
-
-fn structure_pass_state_game(entry: &str, blend: Option<BlendKey>) -> PassState {
-    match blend {
-        _ if entry == "albedo" => structure_albedo_state(),
-        Some(blend) => PassState { cull: CullKey::BACK, ..PassState::blended(blend) },
-        None => PassState { cull: CullKey::BACK, depth_write: false, ..PassState::opaque() },
+/// The stencil `game` draws every cluster and instance part under, in each
+/// of its passes.
+///
+/// Halo 3's `c_structure_renderer::render_cluster_parts` (MCC halo3.dll
+/// `0x1802801F8`) and `render_instance_mesh_part` (`0x180280A4A`) set mode
+/// 16 with the value `0x1F` (a cluster) or `alpha_byte >> 3` (an instance),
+/// the fade against the view's dither. Where the structure passes depth it
+/// rewrites bits 5–7 with its value's, which are 0. That clears the
+/// decorators' bit 32 (`_stencil_mode_decorators`, drawn first in
+/// `render_albedo`) wherever the floor covers a decorator, and the decals'
+/// `NOT_EQUAL 32` test passes there again. Objects write 32 to keep decals
+/// off themselves ([`ObjectEntries`]).
+///
+/// ODST lays no dither: a part draws in mode 23, which tests nothing and
+/// writes the same bits, and its faded opaque parts go through
+/// `rasterizer_stipple_odst`.
+fn structure_stencil(game: Option<GameId>) -> StencilKey {
+    use crate::rasterizer::rasterizer_stipple_odst::{OdstStencilMode, stencil_mode};
+    match game {
+        Some(GameId::Halo3Odst) => stencil_mode(OdstStencilMode::ObjectNoStipple),
+        _ => object_rendering_stencil(),
     }
+}
+
+fn structure_pass_state_game(game: Option<GameId>, entry: &str, blend: Option<BlendKey>) -> PassState {
+    let state = match blend {
+        _ if entry == "albedo" => PassState::opaque(),
+        Some(blend) => PassState::blended(blend),
+        None => PassState { depth_write: false, ..PassState::opaque() },
+    };
+    PassState { cull: CullKey::BACK, stencil: structure_stencil(game), ..state }
 }
 
 /// The render-method entry a caster's shadow map draws (entry 10).
@@ -2039,6 +2234,16 @@ fn draw_frames(textures: &mut [MaterialTexture], framed: &[FramedBinding], frame
         let image = frame.animation.frame(binding.images.len(), time, 0, None);
         if let (Some(slot), Some(texture)) = (textures.get_mut(binding.position), binding.images.get(image)) {
             slot.clone_from(texture);
+        }
+    }
+}
+
+/// [`MaterialPasses::animated_images`] of a pass's `framed` bindings.
+fn visit_framed(interface: Option<&WgpuInterface>, framed: &[FramedBinding], visit: &mut dyn FnMut(MaterialTexture, InterfaceTextureKind)) {
+    for binding in framed {
+        let Some(texture) = interface.and_then(|interface| interface.textures.get(binding.position)) else { continue };
+        for image in &binding.images {
+            visit(image.clone(), texture.kind);
         }
     }
 }
@@ -2225,19 +2430,25 @@ impl Halo3MaterialBuilder {
         let vertex_id = register(made.vertex)?;
         let fragment_id = made.fragment.map(&mut register).transpose()?;
         let textures = interface.textures.iter().map(|t| self.texture(method, request, &t.name, t.kind)).collect();
+        let block = LevelBlock::new(&interface, method, self.state.lightmap(request.key.bsp));
         let dynamic = dynamic_positions(&interface, &method.dynamic);
         let framed = framed_bindings(&interface, method, &self.source);
+        let fade_depth = interface.textures.iter().enumerate().filter_map(|(slot, binding)| {
+            (binding.name == blam_shade::shader_compiler::shader_include_gen3::SOFT_FADE_DEPTH && binding.kind == InterfaceTextureKind::D2).then_some(slot)
+        }).collect();
         let transparent = method.definition.blend(&method.options) != AlphaBlendMode::Opaque;
         let state = if entry == SHADOW_GENERATE_ENTRY {
             crate::render::render_lightmap_shadows::shadow_generate_state()
         } else {
-            structure_pass_state(entry, transparent.then(|| blend_key(method.definition.blend(&method.options))))
+            structure_pass_state(self.source.game(), entry, transparent.then(|| blend_key(method.definition.blend(&method.options))))
         };
         Ok(MaterialPass {
             pass: PassRef { vertex: vertex_id, fragment: fragment_id, layout: layout.id(), interface: Some(interface), state },
             textures,
+            block,
             dynamic,
             framed,
+            fade_depth,
             stages,
         })
     }
@@ -2329,6 +2540,7 @@ impl Halo3MaterialBuilder {
                     lighting: request.key.lighting,
                     bsp: request.key.bsp,
                     transparent,
+                    vertex: request.key.vertex,
                     passes,
                     params: Arc::new(params),
                     animations,
@@ -2366,27 +2578,67 @@ pub fn level_sampler_groups(method: &RenderMethod, resolved: &ResolvedRenderMeth
     method_sampler_groups(&method_parameters(method, resolved, game).1)
 }
 
-/// `method` resolved (`what` names it in errors): its definition's shader
-/// source, options, parameters as uniforms and textures, fog and sort layer.
 /// `bitmaps`' textures named with a sampler state id, equal states one id
 /// (names sorted, so a method's pass key is stable).
 fn method_sampler_groups(bitmaps: &MethodBitmaps) -> Vec<(String, u32)> {
-    let mut names: Vec<&String> = bitmaps.keys().collect();
-    names.sort();
+    exact_sampler_groups(bitmaps.iter().map(|(name, (_, _, sampler))| (name.clone(), *sampler)))
+}
+
+fn exact_sampler_groups(bindings: impl Iterator<Item = (String, SamplerState)>) -> Vec<(String, u32)> {
+    let mut bindings: Vec<_> = bindings.collect();
+    bindings.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     let mut states: Vec<SamplerState> = Vec::new();
-    names
+    bindings
         .into_iter()
-        .map(|name| {
-            let state = bitmaps[name].2;
+        .map(|(name, state)| {
             let id = states.iter().position(|known| *known == state).unwrap_or_else(|| {
                 states.push(state);
                 states.len() - 1
             });
-            (name.clone(), id as u32)
+            (name, id as u32)
         })
         .collect()
 }
 
+const REACH_WATER_BILINEAR_INPUTS: [&str; 4] = [
+    "scene_ldr_texture",
+    "tex_ripple_buffer_slope_height",
+    "ps_tex_ripple_buffer_slope_height",
+    "vs_tex_ripple_buffer_slope_height",
+];
+
+/// A linked water pass declares both stages' inputs. Its scene copy and
+/// ripple-slope reads are filterable frame textures with the same bilinear
+/// clamp state. Keep depth and other engine bindings in their own slots.
+fn reach_water_sampler_groups(reader: &TagLoader, method: &Method) -> Vec<(String, u32)> {
+    let mut filterable = HashMap::new();
+    let bitmaps = method.bitmaps.iter().filter_map(|(name, (path, _, sampler))| {
+        if method.dynamic.contains(name) || !*filterable.entry(path).or_insert_with(|| water_bitmap_filters(reader, path)) {
+            return None;
+        }
+        // The translator applies Reach's mip bias per texture sample, so it
+        // stays independent even when two textures use the same sampler.
+        Some((name.clone(), *sampler))
+    });
+    let frame = REACH_WATER_BILINEAR_INPUTS.into_iter().flat_map(|name| {
+        [name.to_owned(), format!("GlobalTexture_{name}")].map(|name| (name, SamplerState::bilinear_clamp()))
+    });
+    exact_sampler_groups(bitmaps.chain(frame))
+}
+
+fn water_bitmap_filters(reader: &TagLoader, path: &str) -> bool {
+    use blam_tags::bitmap::{Bitmap, BitmapFormat};
+    let Ok(tag) = reader.load_once(path, "bitmap", *b"bitm") else { return false };
+    let Ok(bitmap) = Bitmap::new(&tag) else { return false };
+    // The bitmap upload's RGBA32F path can be unfilterable. Consider all
+    // images because the texture can change image with its animation.
+    bitmap.image(0).is_some() && (0..).map_while(|i| bitmap.image(i)).all(|image| {
+        image.format().is_ok_and(|format| format != BitmapFormat::Abgrfp32)
+    })
+}
+
+/// `method` resolved (`what` names it in errors): its definition's shader
+/// source, options, parameters as uniforms and textures, fog and sort layer.
 fn resolve_method(reader: &TagLoader, shaders: &mut Halo3Shaders, what: &str, method: &RenderMethod) -> Result<Method, String> {
     let rmdf = reader
         .render_method_definition(&method.definition_path)
@@ -2395,7 +2647,12 @@ fn resolve_method(reader: &TagLoader, shaders: &mut Halo3Shaders, what: &str, me
         .definition(&method.definition_path)
         .ok_or_else(|| format!("{what}: {} has no shader source", method.definition_path))?;
     let resolved = ResolvedRenderMethod::resolve(method, &rmdf, |path| reader.render_method_option(path).map(|o| (*o).clone()));
-    let (mut params, bitmaps, dynamic) = method_parameters(method, &resolved, reader.source().game());
+    let (mut params, mut bitmaps, dynamic) = method_parameters(method, &resolved, reader.source().game());
+    for (uniform, (path, image, _)) in &mut bitmaps {
+        if let Some(selected) = crate::render_methods::render_method_submit::constant_frame_index(reader, method, uniform, path) {
+            *image = selected;
+        }
+    }
     // Reach's samplers' LOD bias for each parameter's own bitmap, as
     // `(mode, by height)`: `MethodValues::value` takes it at the view's height.
     if reader.render_rules().sim.render_method_dialect == blam_tags::render_method::dialect::RenderMethodDialect::Reach {
@@ -2531,6 +2788,10 @@ impl Halo3LayerMethodMaterial {
 }
 
 impl MaterialPasses for Halo3LayerMethodMaterial {
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, InterfaceTextureKind)) {
+        visit_framed(self.pass.interface.as_deref(), &self.framed, visit);
+    }
+
     fn lod_biases(&self) -> Vec<(String, blam_sim::bitmaps::bitmap_images::LodBias)> {
         params_lod_biases(&self.params)
     }
@@ -2614,6 +2875,10 @@ impl Halo3LayerMaterials {
         match *method {
             MethodRef::Tag { group, path } => {
                 let tag_group = self.names.group_tag_for(group).ok_or_else(|| format!("{path}: unknown group {group}"))?;
+                if group == "shader_water" && self.source.game() == Some(blam_tags::game::GameId::HaloReach) {
+                    let found = blam_sim::tag_files::tag_loader::reach_read_method(&self.reader, path, group, tag_group)?;
+                    return Ok((path.to_owned(), found));
+                }
                 let tag = self.reader.load(path, group, tag_group.to_be_bytes()).map_err(|e| format!("{path}: {e}"))?;
                 let found = RenderMethod::from_tag(&tag).map_err(|e| format!("{path}: {e}"))?;
                 Ok((path.to_owned(), found))
@@ -2637,11 +2902,14 @@ impl Halo3LayerMaterials {
 
     fn make(&mut self, method: &crate::render::render::MethodRef<'_>, vertex: Halo3Vertex, entry: &str) -> Result<Halo3LayerMethodMaterial, String> {
         let (what, method) = self.read(method)?;
-        let resolved = resolve_method(&self.reader, &mut self.shaders, &what, &method)?;
-        // The method's bitmaps share sampler slots by equal state (as
-        // `materials::sampler_groups`), so a pass of many maps (Reach's
-        // water: 17 textures) stays within a stage's 16 samplers.
-        let groups = method_sampler_groups(&resolved.bitmaps);
+        let mut resolved = resolve_method(&self.reader, &mut self.shaders, &what, &method)?;
+        let reach_water = resolved.definition.name == "water" && resolved.definition.dialect == blam_tags::render_method::dialect::RenderMethodDialect::Reach;
+        if reach_water {
+            for (name, value) in crate::render::render_water_reach::reach_water_category_values(&resolved.definition, &resolved.options) {
+                resolved.params.insert(name.to_owned(), value);
+            }
+        }
+        let groups = if reach_water { reach_water_sampler_groups(&self.reader, &resolved) } else { method_sampler_groups(&resolved.bitmaps) };
         let states: Vec<(&str, u32)> = groups.iter().map(|(name, id)| (name.as_str(), *id)).collect();
         let made = self.shaders.method_pass(&resolved.definition, &resolved.options, entry, vertex, &states)?;
         let interface = made.interface.clone().ok_or_else(|| format!("{what} {entry}: a pass without an interface"))?;
@@ -2659,7 +2927,16 @@ impl Halo3LayerMaterials {
         };
         let vertex_id = stage_of(made.vertex, &self.shaders)?;
         let fragment_id = made.fragment.map(|id| stage_of(id, &self.shaders)).transpose()?;
-        let textures = interface.textures.iter().map(|t| self.texture(&resolved, &t.name, t.kind)).collect();
+        let textures = interface.textures.iter().map(|t| {
+            use blam_shade::interface::{TextureOrigin, texture_binding_name};
+            let mut texture = self.texture(&resolved, &t.name, t.kind);
+            let (origin, bare) = texture_binding_name(&t.name);
+            if reach_water && matches!(origin, TextureOrigin::Bare | TextureOrigin::Global) && REACH_WATER_BILINEAR_INPUTS.contains(&bare) {
+                // Also cover the ripple stand-in when no slope target exists.
+                texture.sampler = SamplerState::bilinear_clamp();
+            }
+            texture
+        }).collect();
         let dynamic = dynamic_positions(&interface, &resolved.dynamic);
         let framed = framed_bindings(&interface, &resolved, &self.source);
         Ok(Halo3LayerMethodMaterial {
@@ -2899,6 +3176,15 @@ impl LevelSource {
 /// the cluster data); the skies' light read through `source`. What does not
 /// read leaves a warning and its engine fallback.
 pub fn halo3_level_state(level: &Level, assembly: &Halo3LevelAssembly, source: &LevelSource, warnings: &mut Vec<String>) -> Halo3LevelState {
+    halo3_level_state_through(level, assembly, &source.tags(), warnings)
+}
+
+pub(crate) fn halo3_level_state_through(
+    level: &Level,
+    assembly: &Halo3LevelAssembly,
+    provider: &blam_sim::tag_files::BackendTags,
+    warnings: &mut Vec<String>,
+) -> Halo3LevelState {
     let mut state = Halo3LevelState::default();
     for bsp in &level.bsps {
         let Some(lightmap) = &bsp.lightmap else { continue };
@@ -2929,10 +3215,9 @@ pub fn halo3_level_state(level: &Level, assembly: &Halo3LevelAssembly, source: &
             (overrides, layer(entry.settings))
         })
         .collect();
-    let provider = blam_sim::tag_files::BackendTags::kit_folder(source.game, &source.tags_root, &source.definitions_root);
     // `game_is_multiplayer() && atmosphere_palette.count <= 1` (Ares
     // `atmosphere.cpp:540`): the preview plays a scenario as its `type`.
-    let multiplayer = match provider.read_tag("scenario", &level.scenario.path) {
+    let multiplayer = match provider.read_tag_shared("scenario", &level.scenario.path) {
         Ok(tag) => tag.root().read_enum_name("type").is_some_and(|t| t.eq_ignore_ascii_case("multiplayer")),
         Err(error) => {
             warnings.push(format!("{}: the scenario's type: {error:?}", level.scenario.path));
@@ -2940,7 +3225,7 @@ pub fn halo3_level_state(level: &Level, assembly: &Halo3LevelAssembly, source: &
         }
     };
     state.single_cluster_atmosphere = multiplayer && assembly.atmosphere_palette.len() <= 1;
-    state.skies = sky_lights(level, &provider, warnings);
+    state.skies = sky_lights(level, provider, warnings);
     if let Some(atmosphere) = &state.atmosphere {
         // A custom setting's sun is the camera BSP's sky's; the first BSP's
         // stands in (the custom sets are made once).
@@ -2953,6 +3238,43 @@ pub fn halo3_level_state(level: &Level, assembly: &Halo3LevelAssembly, source: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reach_m10_050_river_links_with_exact_sampler_groups() {
+        use blam_shade::interface::{MAX_SAMPLERS, texture_binding_name};
+        use blam_sim::tag_files::test_kits::kit_source;
+
+        let Some(source) = kit_source(blam_tags::game::GameId::HaloReach) else { return };
+        let host = crate::host::test_host();
+        let definitions = blam_tags::test_kits::definitions_root();
+        let mut materials = Halo3LayerMaterials::new(&host, &source, &definitions, Arc::default());
+        let method = crate::render::render::MethodRef::Tag {
+            group: "shader_water",
+            path: r"levels\solo\m10\shaders\water\m10_050_river_fast",
+        };
+        let material = materials.make(&method, Halo3Vertex::World, "single_pass_per_pixel").expect("the river's linked water pass fits the sampler limit");
+        let interface = material.pass.interface.as_deref().expect("linked interface");
+        assert!(interface.samplers.len() as u32 <= MAX_SAMPLERS);
+        assert!(interface.samplers.len() < interface.textures.len(), "the linked pass shares sampler slots");
+
+        let binding = |name| interface.textures.iter().position(|texture| texture_binding_name(&texture.name).1 == name).expect("water texture");
+        let scene = binding("scene_ldr_texture");
+        let slope = binding("ps_tex_ripple_buffer_slope_height");
+        let depth = binding("depth_buffer");
+        assert_eq!(interface.textures[scene].sampler_slot, interface.textures[slope].sampler_slot);
+        assert_eq!(material.textures[scene].sampler, SamplerState::bilinear_clamp());
+        assert_eq!(material.textures[slope].sampler, SamplerState::bilinear_clamp());
+        assert_eq!(material.textures[depth].sampler, SamplerState::point_clamp());
+        let depth_slot = interface.textures[depth].sampler_slot;
+        assert_eq!(interface.textures.iter().filter(|binding| binding.sampler_slot == depth_slot).count(), 1);
+
+        let mut states = HashMap::new();
+        for (binding, texture) in interface.textures.iter().zip(&material.textures) {
+            if let Some(previous) = states.insert(binding.sampler_slot, texture.sampler) {
+                assert_eq!(previous, texture.sampler, "{} shares an incompatible sampler", binding.name);
+            }
+        }
+    }
 
     /// With the ODST kit: `hub_panels` (h100, sc100-sc150, l300; the
     /// `env_map_per_pixel` template `_0_2_0_1_7_1_0_0_0_0`) gives its
@@ -3045,13 +3367,24 @@ mod tests {
     /// them too (`c_transparency_renderer::render`, MCC `0x1802A92EC`).
     #[test]
     fn structure_passes_and_transparents_cull_back_faces() {
-        let albedo = structure_pass_state("albedo", None);
-        assert_eq!((albedo.cull, albedo.depth_write), (CullKey::BACK, true));
-        let lit = structure_pass_state("static_per_pixel", None);
-        assert_eq!((lit.cull, lit.depth_write), (CullKey::BACK, false));
-        let blend = blend_key(AlphaBlendMode::AlphaBlend);
-        let blended = structure_pass_state("static_per_pixel", Some(blend));
-        assert_eq!((blended.cull, blended.depth_write, blended.blend[0]), (CullKey::BACK, false, blend));
+        use crate::rasterizer::rasterizer_stipple_halo3::tests_fade;
+        for (game, dithers) in [(GameId::Halo3, true), (GameId::Halo3Odst, false)] {
+            let state = |entry, blend| structure_pass_state(Some(game), entry, blend);
+            let albedo = state("albedo", None);
+            assert_eq!((albedo.cull, albedo.depth_write), (CullKey::BACK, true));
+            let lit = state("static_per_pixel", None);
+            assert_eq!((lit.cull, lit.depth_write), (CullKey::BACK, false));
+            let blend = blend_key(AlphaBlendMode::AlphaBlend);
+            let blended = state("static_per_pixel", Some(blend));
+            assert_eq!((blended.cull, blended.depth_write, blended.blend[0]), (CullKey::BACK, false, blend));
+            // Every pass of a Halo 3 part tests its fade byte, blended ones
+            // too; ODST's plain passes test nothing. Both write bits 5-7.
+            for pass in [albedo, lit, blended] {
+                assert_eq!(tests_fade(pass.stencil), dithers, "{game:?}");
+                assert_eq!(pass.stencil.state().write_mask, 0xE0);
+            }
+        }
+        assert_eq!(structure_albedo_state(), structure_pass_state(Some(GameId::Halo3), "albedo", None));
     }
 
     /// Halo 3's foliage draws from behind with back faces culled: the game
@@ -3185,6 +3518,81 @@ mod tests {
         assert_eq!([unbaked[0], unbaked[1], unbaked[3]], [0.0, 0.0, 0.0]);
     }
 
+    #[test]
+    fn level_block_patches_current_draw_values_over_baked_constants() {
+        use blam_shade::interface::UniformBlock;
+        use crate::render::render_mesh::MeshId;
+        use crate::render::render_scene::InstanceMotion;
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Default)]
+        struct Moving(AtomicUsize);
+        impl InstanceMotion for Moving {
+            fn transform_at(&self, time: f32) -> Option<[f32; 12]> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                (time > 0.0).then(|| blam_tags::math::matrix_math::scale_translation(1.0, [time, 2.0, 3.0]))
+            }
+        }
+
+        let member = |name: &str, offset, count| UniformMember { name: name.into(), ty: ValueType::Vec4, offset, stride: 16, count };
+        let interface = Arc::new(WgpuInterface {
+            block: Some(UniformBlock {
+                size: 144,
+                members: vec![
+                    member("Nodes", 0, 3),
+                    member("p_lighting_constant_0", 48, 1),
+                    member("p_lightmap_compress_constant_1", 64, 1),
+                    member("v_atmosphere_constant_extra", 80, 1),
+                    member("Camera_Position", 96, 1),
+                    member("ps_global_viewport_res", 112, 1),
+                    member(crate::render_methods::render_method_submit_reach::TREE_ANIMATION_COEFF, 128, 1),
+                ],
+            }),
+            ..Default::default()
+        });
+        let method = Method {
+            definition: Arc::default(), options: Vec::new(),
+            params: [("Camera_Position".to_owned(), BlockValue::vec4([42.0; 4]))].into(),
+            animations: Arc::from([]), frames: Arc::from([]), bitmaps: HashMap::new(),
+            dynamic: Vec::new(), fog: Fog::View, sort_layer: SortLayer::NORMAL,
+        };
+        let mut state = Halo3LevelState::default();
+        state.probes.push(ProbeLighting { constants: [[6.0; 4]; 10], ..ProbeLighting::engine_default() });
+        state.lightmaps.push((1, PerPixelLightmap {
+            lightprobe: String::new(), intensity: String::new(), compress: [[12.0; 4]; 3], using_dxt: false,
+        }));
+        let plan = LevelBlock::new(&interface, &method, state.lightmap(1));
+        assert_eq!(&plan.baked[64..68], &12.0f32.to_le_bytes());
+        assert_eq!(&plan.baked[96..100], &42.0f32.to_le_bytes());
+        let motion = Arc::new(Moving::default());
+        let mut scene = crate::render::render_scene::Scene::default();
+        scene.instances.push(Instance {
+            mesh: MeshId(0), transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
+            lighting: InstanceLighting::Probe(0), cubemap: None, fade: Default::default(),
+            cluster: Some((0, 0)), tags: DrawableTags::INSTANCE, pick: crate::render::render_instance::PickId(0),
+        });
+        scene.moving.insert(0, motion.clone());
+        let pass = PassRef { vertex: ShaderId(0), fragment: None, layout: base_layout().id(), interface: Some(interface.clone()), state: PassState::opaque() };
+        let mut check = |time: f32, width: u32| {
+            scene.constants.view.time = time;
+            let view = View { size: [width, 180], ..View::default() };
+            let draw = DrawContext { stage: "test", view: &view, scene: &scene, instance: 0, instances: &[0], mesh: MeshId(0), part: 0, pass: &pass };
+            let values = MethodValues { params: &method.params, animations: &method.animations, time, fog: method.fog, bsp: Some(1), state: &state };
+            let globals = Halo3ViewGlobals { atmosphere: [[time; 4]; 7], ..Halo3ViewGlobals::default() };
+            let before = motion.0.load(Ordering::Relaxed);
+            let actual = plan.write(&interface, &values, &draw, &globals);
+            assert_eq!(motion.0.load(Ordering::Relaxed), before + 1, "Nodes and probe share the current instance lookup");
+            let instance = scene.instance_now(0);
+            assert_eq!(actual, write_block(&interface, |name| values.value(name, instance.as_deref(), &view, &globals)));
+            actual
+        };
+        let absent = check(0.0, 320);
+        let present = check(2.0, 640);
+        assert_ne!(&absent[..64], &present[..64], "current placement and probe");
+        assert_ne!(&absent[80..96], &present[80..96], "current fog");
+        assert_ne!(&absent[112..144], &present[112..144], "current viewport and tree timer");
+    }
+
     /// A level method's image choice binds the image its frame animation
     /// picks at the draw's time (`render_method_submit_volatile_per_node`):
     /// identity over [0, 4] on a 4 s period among 4 images is image ⌊t⌋ mod 4,
@@ -3226,6 +3634,72 @@ mod tests {
         let mut textures = vec![still.clone(), images[0].clone()];
         draw_frames(&mut textures, &[FramedBinding { position: 1, frame: 3, images: images.clone() }], &frames, 1.0);
         assert_eq!(textures[1].key, at(0.0)[1].key, "a choice it does not have");
+    }
+
+    #[test]
+    fn halo3_level_warmup_visits_every_linked_frame_index_image() {
+        use blam_shade::interface::TextureBinding;
+
+        let image = |kind, index| constant_texture(kind, [index, 0, 0, 255]);
+        let make_pass = |kind, first| {
+            let interface = WgpuInterface {
+                textures: vec![
+                    TextureBinding { name: "stationary".into(), kind: InterfaceTextureKind::D2, binding: 0, sampler_slot: 0 },
+                    TextureBinding { name: "animated".into(), kind, binding: 1, sampler_slot: 1 },
+                ],
+                ..Default::default()
+            };
+            MaterialPass {
+                pass: PassRef { vertex: ShaderId(0), fragment: None, layout: base_layout().id(), interface: Some(Arc::new(interface)), state: PassState::opaque() },
+                textures: vec![image(InterfaceTextureKind::D2, 255), image(kind, first)],
+                block: LevelBlock::default(),
+                dynamic: Vec::new(),
+                framed: vec![FramedBinding { position: 1, frame: 0, images: vec![image(kind, first), image(kind, first + 1)] }],
+                fade_depth: Vec::new(),
+                stages: Vec::new(),
+            }
+        };
+        let material = Halo3LevelMaterial {
+            lighting: Halo3Lighting::Probe, bsp: 0, transparent: false, vertex: VertexKind::World,
+            passes: [
+                (("albedo", VertexKind::World), make_pass(InterfaceTextureKind::D2, 0)),
+                (("static_sh", VertexKind::World), make_pass(InterfaceTextureKind::Cube, 2)),
+            ].into(),
+            params: Arc::default(), animations: Arc::from([]), frames: Arc::from([]),
+            fog: Fog::View, sort_layer: SortLayer::NORMAL, state: Arc::default(),
+            plain: PlainMaterial::new([0.0; 4]), layout: base_layout().id(),
+        };
+        let mut visited = 0;
+        material.animated_images(&mut |texture, kind| {
+            let (first, end) = match kind {
+                InterfaceTextureKind::D2 => (0, 2),
+                InterfaceTextureKind::Cube => (2, 4),
+                _ => panic!("unexpected linked texture kind"),
+            };
+            let index = (first..end).find(|&i| texture.key == image(kind, i).key).expect("a linked animation image");
+            assert_eq!(visited & (1 << index), 0);
+            visited |= 1 << index;
+        });
+        assert_eq!(visited, 0b1111);
+    }
+
+    #[test]
+    fn halo3_bunkerworld_monitor_shaders_select_their_authored_images() {
+        let Some(source) = blam_sim::tag_files::test_kits::kit_source(blam_tags::game::GameId::Halo3) else { return };
+        let host = crate::host::test_host();
+        let reader = crate::host::loader(&host, &source);
+        let mut shaders = Halo3Shaders::new(&host, &source);
+        for (image, suffix) in ['a', 'b', 'c', 'd', 'e', 'f'].into_iter().enumerate() {
+            let path = format!(r"levels\dlc\bunkerworld\shaders\bunker_tech_screen_{suffix}");
+            let tag = reader.load(&path, "shader", *b"rmsh").expect("stock bunkerworld monitor shader");
+            let method = RenderMethod::from_tag(&tag).unwrap();
+            let resolved = resolve_method(&reader, &mut shaders, &path, &method).unwrap();
+            let name = "UserParameterTexture_base_map";
+            let (bitmap, selected, _) = resolved.bitmaps.get(name).expect("the monitor's base map");
+            assert_eq!(bitmap, r"objects\levels\solo\020_base\bitmaps\monitor_screens");
+            assert_eq!(*selected, image as i16, "{path}");
+            assert!(!resolved.frames.iter().any(|frame| frame.animation.uniform == name), "constant choices do not need per-draw swaps");
+        }
     }
 
     fn member(name: &str, ty: ValueType, offset: u32, stride: u32, count: u32) -> UniformMember {
@@ -3454,9 +3928,9 @@ mod tests {
         let transparents = names.iter().position(|n| *n == "halo3 transparents").unwrap();
         assert!(lit < water && water < transparents, "{names:?}");
         assert_eq!(frame.stages.last().unwrap().targets.color, vec![TargetRef::Ldr], "the composite writes LDR");
-        // The post chain's thirteen (the threshold, the bloom's ten, the
+        // The post chain's fourteen (the threshold's two, the bloom's ten, the
         // exposure surface's meter and the composite) and the albedo copy.
-        assert_eq!(frame.shaders.len(), 14);
+        assert_eq!(frame.shaders.len(), 15);
         // `copy_albedo_pc`: the albedo copy into the lit target opens the
         // static lighting, after the albedo stage and every layer of it
         // (the decorators); the control, the layer's water, comes after.
@@ -3471,7 +3945,8 @@ mod tests {
         assert_eq!(frame.stages[copy].targets.color, vec![TargetRef::Hdr]);
         assert_eq!(frame.stages[copy].targets.inputs, vec![ALBEDO_TARGET]);
         // No two targets share a name; targets of one format and size are
-        // told apart by ordinal: the bloom source is f32, bloom a, bloom b
+        // told apart by ordinal: the dark target is 8-bit sRGB as the albedo
+        // is (ordinals 0 and 1), the bloom source is f32, bloom a, bloom b
         // and the scene copy are 16F (ordinals 0, 1, 2); then the 1 × 1
         // exposure surface and the game's own-size levels (Ares
         // `rasterizer_render_targets.cpp`): `aux_small`/`aux_small2` 16F at a
@@ -3479,7 +3954,7 @@ mod tests {
         // `aux_tiny`/`aux_tiny2` (0, 1), `aux_mini`/`aux_mini2` (0, 1).
         let names_of: std::collections::HashSet<_> = frame.targets.iter().map(|t| t.name).collect();
         assert_eq!(names_of.len(), frame.targets.len(), "two frame targets of one name");
-        assert_eq!(frame.target_ordinals([1280, 720]), vec![0, 0, 0, 0, 0, 1, 2, 0, 0, 1, 0, 0, 1, 0, 1]);
+        assert_eq!(frame.target_ordinals([1280, 720]), vec![0, 0, 1, 0, 0, 1, 2, 0, 0, 1, 0, 0, 1, 0, 1]);
         // Every full-screen stage's shader is in the frame's list.
         for stage in &frame.stages {
             if let Some(id) = stage.kind.full_screen_shader() {
@@ -3515,12 +3990,11 @@ mod tests {
         assert!(albedo_stage_texture("albedo_texture", InterfaceTextureKind::Cube).is_none());
     }
 
-    /// Only the transparents stages (the sky's sort and the scene's) are
-    /// read-only depth (patchy fog samples it there); the opaque stages
-    /// write it. The sky's sort draws first, before the slot's effects and
-    /// the scene's sort, with the sky's own entry.
+    /// Albedo writes camera depth. Static lighting and both transparency
+    /// sorts consume that depth without writing it again. The sky's
+    /// transparency sort draws first, with the sky's own entry.
     #[test]
-    fn only_the_transparents_stage_reads_depth_only() {
+    fn halo3_static_lighting_and_transparents_keep_albedo_depth() {
         let frame = halo3_frame(&CameraFxValues::default().post_chain(), &[], &[]);
         let stage = |name: &str| frame.stages.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name}"));
         assert!(stage("halo3 transparents").depth_read_only);
@@ -3529,7 +4003,50 @@ mod tests {
         let at = |name: &str| frame.stages.iter().position(|s| s.name == name).unwrap();
         assert!(at(SKY_TRANSPARENTS_STAGE) < at("halo3 transparents"), "the sky's sort draws before the scene's");
         assert!(!stage("halo3 albedo").depth_read_only, "the albedo stage lays depth");
-        assert!(!stage("halo3 static lighting").depth_read_only);
+        assert!(stage("halo3 static lighting").depth_read_only);
+        assert!(at("halo3 albedo") < at("halo3 static lighting"));
+    }
+
+    /// Both games' albedo surface is sRGB, and only Halo 3 lays its fades'
+    /// dither in the stencil, before anything of the view draws.
+    #[test]
+    fn halo3_and_odst_frames_have_their_albedo_format_and_fade_dither() {
+        use crate::rasterizer::rasterizer_stipple_halo3::{PATTERN_STAGE, insert_pattern};
+        use crate::render::views::render_player_view_odst::{OdstFrameExtras, odst_frame};
+
+        let post = CameraFxValues::default().post_chain();
+        let mut halo3 = halo3_frame(&post, &[], &[]);
+        insert_pattern(&mut halo3);
+        let odst = odst_frame(&post, &[], &[], &OdstFrameExtras::default()).0;
+        for (game, frame, passes) in [("Halo 3", &halo3, 6), ("ODST", &odst, 0)] {
+            let TargetRef::Frame(albedo) = ALBEDO_TARGET else { panic!("a frame target") };
+            assert_eq!(frame.targets[albedo as usize].format, wgpu::TextureFormat::Rgba8UnormSrgb, "{game}");
+            let pattern: Vec<usize> = (0..frame.stages.len()).filter(|&at| frame.stages[at].name == PATTERN_STAGE).collect();
+            assert_eq!(pattern, (1..=passes).collect::<Vec<_>>(), "{game}: right after the clear");
+            assert!(frame.stages[0].clear.is_some(), "{game}");
+        }
+    }
+
+    /// Both games light two targets, the main and the dark one, and their
+    /// bloom and exposure start from both (`postprocess_player_view`): the
+    /// dark one's threshold, then the main one's with it.
+    #[test]
+    fn halo3_and_odst_light_and_meter_both_targets() {
+        use crate::render::views::render_player_view_odst::{OdstFrameExtras, odst_frame};
+
+        let post = CameraFxValues::default().post_chain();
+        let frames = [("Halo 3", halo3_frame(&post, &[], &[])), ("ODST", odst_frame(&post, &[], &[], &OdstFrameExtras::default()).0)];
+        for (game, frame) in &frames {
+            let targets = |name: &str| &frame.stages.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{game}: {name}")).targets;
+            for lit in ["halo3 static lighting", SKY_TRANSPARENTS_STAGE, TRANSPARENTS_STAGE] {
+                assert_eq!(targets(lit).color, layer_targets().lit, "{game}: {lit}");
+            }
+            let (dark, main) = (targets("halo3 bloom threshold"), targets("halo3 bloom threshold LDR"));
+            assert_eq!(dark.inputs, [DARK_TARGET], "{game}");
+            assert_eq!(main.inputs, [dark.color[0], TargetRef::Hdr], "{game}");
+            assert_eq!(targets("halo3 bloom tiny").inputs, main.color, "{game}: the levels follow both");
+            assert_eq!(targets("halo3 exposure").inputs, targets("halo3 bloom mini").color, "{game}: and the meter the levels");
+        }
     }
 
     /// An instance's dynamic cubemap is its index of its cluster's BSP's
@@ -3706,8 +4223,7 @@ use blam_sim::structures::structure_runtime_decals::runtime_decal_inputs_load;
 use crate::decorators::decorators::decorator_models_load;
 use crate::decorators::decorators::decorator_sun;
 use crate::decorators::decorators::halo3_decorators_layer;
-use crate::effects::decals::halo3_decals_layer;
-use crate::effects::decals::place_decal_clusters;
+use crate::effects::decals::level_decals_layer;
 
 use crate::render_methods::render_method_submit::Halo3LevelObjectState;
 use crate::render_methods::render_method_submit::LIT;
@@ -3722,8 +4238,11 @@ use blam_sim::render::render_lens_flares::Halo3Flares;
 use blam_sim::render::render_lights::LightCaps;
 use blam_sim::objects::lights::{Halo3Lights, halo3_level_lights, structure_marker_light_palettes_load};
 use crate::render::render_objects::Halo3LevelObjects;
-use crate::render::render_lightmap_shadows::Halo3LightingRig;
+use crate::render::render_lightmap_shadows::{BuiltObjects, CasterListing, Halo3LightingRig};
+use blam_sim::objects::light_locations::level_object_clusters;
+use blam_sim::objects::object_edits::ObjectEdits;
 use crate::render::render_lightmap_shadows::RigFrame;
+use crate::render::render_scene_followers::EditSlot;
 use crate::render::render_lightmap_shadows::RigTargets;
 use blam_sim::render::render_lightmap_shadows::ShadowSettings;
 use crate::render::render_sky;
@@ -3745,6 +4264,8 @@ use crate::render::render_objects::RegionMask;
 use crate::render::render_scene::Scene;
 use crate::render::render_mesh::MeshId;
 use crate::render::render_visibility::VisibleSet;
+use crate::render::render_visibility_publish::ObjectStandIns;
+use blam_sim::visibility::hidden_objects::HiddenObjects;
 use crate::effects::effects::EffectsLayer;
 use crate::effects::effects::LayerCounts as EffectCounts;
 use crate::effects::effects::SetFeed;
@@ -3815,15 +4336,52 @@ impl LayerCounts {
     }
 }
 
+/// How a level's game stipples its objects' fades.
+#[derive(Clone)]
+pub enum ObjectFadeStipple {
+    /// Halo 3: every draw tests the object's byte against the dither the
+    /// view laid in the stencil (`rasterizer_stipple_halo3`).
+    Dither,
+    /// ODST: a faded object's opaque parts follow the `stipple` pre-pass
+    /// (`rasterizer_stipple_odst`), which reads this dither. A kit that has
+    /// none draws them whole.
+    Prepass(Option<MaterialTexture>),
+}
+
+impl ObjectFadeStipple {
+    /// What `source`'s game draws its objects' fades with.
+    pub(crate) fn of(source: &LevelSource) -> Self {
+        if source.game == blam_tags::game::GameId::Halo3Odst {
+            // The structure's wrap (`odst_wrap`) reports a kit without one.
+            Self::Prepass(rasterizer_stipple_odst::level_dither(source).ok())
+        } else {
+            Self::Dither
+        }
+    }
+
+    /// The stencil an object's `entry` draws in: Halo 3's mode 16
+    /// (halo3_sapien `0x14085DD90`, transparents `0x14085E7A0`), ODST's 22
+    /// after a pre-pass and 23 otherwise (ODST Sapien `0x1408E4CB0`). `None`
+    /// for the entries that draw elsewhere (shadow maps).
+    fn stencil(&self, entry: EntryName) -> Option<StencilKey> {
+        use crate::rasterizer::rasterizer_stipple_odst::{OdstStencilMode, stencil_mode};
+        use crate::render_methods::render_method_submit::DECAL;
+        match (self, entry) {
+            (Self::Dither, ALBEDO | DECAL | STATIC_LIGHTING | TRANSPARENT | SKY_TRANSPARENT) => Some(object_rendering_stencil()),
+            (Self::Prepass(_), ALBEDO_FADED | STATIC_LIGHTING_FADED) => Some(stencil_mode(OdstStencilMode::ObjectStipple)),
+            (Self::Prepass(_), ALBEDO | DECAL | STATIC_LIGHTING | TRANSPARENT | SKY_TRANSPARENT) => Some(stencil_mode(OdstStencilMode::ObjectNoStipple)),
+            _ => None,
+        }
+    }
+}
+
 /// B-5's object materials as the level frame asks for them: its lit entry
 /// ([`LIT`]) answers the frame's [`STATIC_LIGHTING`] (opaque parts) and
 /// [`TRANSPARENT`] (blended parts, in the shared sort); every per-draw
-/// answer is the inner material's.
+/// answer is the inner material's, under the game's fade stencil.
 pub struct ObjectEntries {
     pub inner: Arc<dyn MaterialPasses>,
-    /// Added to the inner material's sort offset: the sky's
-    /// [`crate::render::render_sky::SKY_SORT_OFFSET`], else 0.
-    pub sort_bias: f32,
+    pub fade: ObjectFadeStipple,
     /// A sky object's material: its blended parts answer [`SKY_TRANSPARENT`]
     /// (the sky's own sort, first in the transparents), not [`TRANSPARENT`].
     pub sky: bool,
@@ -3835,7 +4393,9 @@ const NO_ENTRY: EntryName = EntryName("");
 impl ObjectEntries {
     fn map_for(sky: bool, entry: EntryName) -> EntryName {
         let transparent = if sky { SKY_TRANSPARENT } else { TRANSPARENT };
-        if entry == STATIC_LIGHTING || entry == transparent {
+        if entry == ALBEDO_FADED {
+            ALBEDO
+        } else if entry == STATIC_LIGHTING || entry == STATIC_LIGHTING_FADED || entry == transparent {
             LIT
         } else if entry == TRANSPARENT || entry == SKY_TRANSPARENT {
             NO_ENTRY
@@ -3850,12 +4410,23 @@ impl ObjectEntries {
 }
 
 impl MaterialPasses for ObjectEntries {
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, InterfaceTextureKind)) {
+        self.inner.animated_images(visit);
+    }
+
     fn lod_biases(&self) -> Vec<(String, blam_sim::bitmaps::bitmap_images::LodBias)> {
         self.inner.lod_biases()
     }
 
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
-        self.inner.pass(self.map(entry), vertex)
+        if entry == STIPPLE && !matches!(self.fade, ObjectFadeStipple::Prepass(Some(_))) {
+            return None;
+        }
+        let pass = self.inner.pass(self.map(entry), vertex)?;
+        Some(match self.fade.stencil(entry) {
+            Some(stencil) => PassRef { state: PassState { stencil, ..pass.state }, ..pass },
+            None => pass,
+        })
     }
 
     fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
@@ -3879,7 +4450,21 @@ impl MaterialPasses for ObjectEntries {
     }
 
     fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
-        self.inner.draw_textures(self.map(entry), draw)
+        let mut textures = self.inner.draw_textures(self.map(entry), draw);
+        if entry == STIPPLE
+            && let ObjectFadeStipple::Prepass(Some(dither)) = &self.fade
+            && let Some(interface) = draw.pass.interface.as_deref()
+        {
+            // The inner material lists its textures in binding order.
+            let mut bindings: Vec<_> = interface.textures.iter().collect();
+            bindings.sort_by_key(|binding| binding.binding);
+            for (texture, binding) in textures.iter_mut().zip(bindings) {
+                if rasterizer_stipple_odst::is_dither(&binding.name) {
+                    *texture = dither.clone();
+                }
+            }
+        }
+        textures
     }
 
     fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
@@ -3891,16 +4476,30 @@ impl MaterialPasses for ObjectEntries {
     }
 
     fn sort_offset(&self) -> f32 {
-        self.inner.sort_offset() + self.sort_bias
+        self.inner.sort_offset()
     }
 
     fn blend_constant(&self, entry: EntryName) -> Option<[f64; 4]> {
         self.inner.blend_constant(self.map(entry))
     }
 
-    /// The object's albedo stencil value (`materials::object_albedo_stencil`).
+    /// The object's stencil value
+    /// ([`OBJECT_ALBEDO_STENCIL_VALUE`](crate::render_methods::render_method_submit::OBJECT_ALBEDO_STENCIL_VALUE)):
+    /// Halo 3's keeps the low bits for the fade, which the executor fills in
+    /// from each draw's; ODST's modes take the flags alone (ODST Sapien
+    /// `0x1408E4CB0`), bit 0 being the pre-pass's.
     fn stencil_reference(&self, entry: EntryName) -> Option<u32> {
-        self.inner.stencil_reference(self.map(entry))
+        use crate::rasterizer::rasterizer_stipple_halo3::FLAG_BITS;
+        use crate::render_methods::render_method_submit::OBJECT_ALBEDO_STENCIL_VALUE;
+        let own = self.inner.stencil_reference(self.map(entry));
+        if self.fade.stencil(entry).is_none() {
+            return own;
+        }
+        let value = own.unwrap_or(OBJECT_ALBEDO_STENCIL_VALUE);
+        Some(match self.fade {
+            ObjectFadeStipple::Dither => value,
+            ObjectFadeStipple::Prepass(_) => value & FLAG_BITS,
+        })
     }
 }
 
@@ -3946,10 +4545,11 @@ fn view_sorted_fog(layer: &mut Layer, distance: f32, built: &View) -> Arc<ViewSo
 /// Put the materials of `scene`'s particle instances from `first` on
 /// (the effects just composed) into the shared transparent sort
 /// ([`crate::render::render_transparents`]): they answer
-/// [`TRANSPARENT`] with their particle pass, writing the lit pass's first
-/// target alone (`fs_particle` has one output), as their own stage did.
+/// [`TRANSPARENT`] with their particle pass, which writes both of the lit
+/// pass's targets, as the games' do (`convert_to_render_target`).
 fn sort_effects_with_the_scene(scene: &mut Scene, first: u32) {
-    sort_effects(scene, first, SortedEntry { sorted: TRANSPARENT, own: PARTICLE_ENTRY }, 1, |_, tags| tags.intersects(DrawableTags::PARTICLES));
+    let lit = layer_targets().lit.len();
+    sort_effects(scene, first, SortedEntry { sorted: TRANSPARENT, own: PARTICLE_ENTRY }, lit, |_, tags| tags.intersects(DrawableTags::PARTICLES));
 }
 
 /// What a Halo 3 level updates each frame (the decorators and every
@@ -3995,9 +4595,33 @@ pub struct Halo3Effects {
     /// The started attachments' area screen effects (H3-SCREENFX: `sefc`
     /// parts), sampled each view into its camera fx.
     pub screen: Option<blam_sim::effects::screen_effect::Halo3LevelScreen>,
+    /// Each instance by its object, for [`Self::shown`].
+    stand_ins: ObjectStandIns,
 }
 
 impl Halo3Effects {
+    /// Leave the effects of the objects `hidden` holds out of
+    /// [`Self::shown`] and of the screen effects, as it stands when they are
+    /// read. `scene` holds the instances.
+    fn follow(&mut self, hidden: &HiddenObjects, scene: &Scene) {
+        if let Some(screen) = &mut self.screen {
+            screen.follow(hidden);
+        }
+        let mut stand_ins = ObjectStandIns::default();
+        stand_ins.follow(hidden);
+        for instance in self.instances() {
+            stand_ins.stand_in(instance, scene.instances[instance as usize].pick);
+        }
+        self.stand_ins = stand_ins;
+    }
+
+    /// [`Self::drawn`] without the hidden objects' effects, for a stage with
+    /// a visible set of its own (the frame's loses them as it is published).
+    fn shown(&self, setting: Option<u16>) -> Vec<(u32, f32)> {
+        let drawn: Vec<u32> = self.drawn(setting).into_iter().map(|(instance, _)| instance).collect();
+        self.stand_ins.shown(&drawn)
+    }
+
     /// The instances drawn while the camera's cluster has skya setting
     /// `setting`: every effect scenery set's, and the weather of that setting.
     pub fn drawn(&self, setting: Option<u16>) -> Vec<(u32, f32)> {
@@ -4005,6 +4629,14 @@ impl Halo3Effects {
         let weather = self.weather.iter().filter(|(at, _)| Some(*at) == setting).flat_map(|(_, list)| list.iter());
         let volumes = self.volumes.iter().flat_map(|volumes| volumes.instances.iter());
         scenery.chain(weather).chain(volumes).map(|&instance| (instance, 1.0)).collect()
+    }
+
+    /// Every instance [`Self::drawn`] lists under some setting.
+    pub(crate) fn instances(&self) -> impl Iterator<Item = u32> + '_ {
+        let scenery = self.scenery.iter().flat_map(|(_, list)| list);
+        let weather = self.weather.iter().flat_map(|(_, list)| list);
+        let volumes = self.volumes.iter().flat_map(|volumes| &volumes.instances);
+        scenery.chain(weather).chain(volumes).copied()
     }
 }
 
@@ -4024,10 +4656,66 @@ pub struct LevelRig {
     /// The scene index of the rig layer's first instance.
     pub base: u32,
     /// The level clock the lights' fades last ticked at (`None`: a still).
-    pub ticked: std::sync::Mutex<Option<f32>>,
+    /// An edit's copy shares it, as it does the fades.
+    pub ticked: Arc<Mutex<Option<f32>>>,
+    /// Where an edit put each caster it moved or built again: the object's
+    /// attached sphere and the clusters that list it. The walk's own lists
+    /// hold the loaded places.
+    pub casters: HashMap<u32, CasterListing>,
+    /// The rig as an edit leaves it, while the view shows one.
+    pub shown: EditSlot<LevelRig>,
+}
+
+/// The objects an edit built again in a Halo 3 level, and what each brings.
+pub struct RigRebuild {
+    /// The level's objects with the families built again in them.
+    pub objects: Halo3LevelObjects,
+    /// Every object of those families, by its index in the table.
+    pub families: Vec<u32>,
+    /// Their lights and flares alone (a light's flare by its place in
+    /// `lights`).
+    pub lights: Halo3Lights,
+    pub flares: Halo3Flares,
+    /// Their instances in the edited scene, a run per build.
+    pub instances: Vec<std::ops::Range<u32>>,
+    /// The turning devices among them, by object index.
+    pub devices: Vec<Option<Arc<blam_sim::devices::devices::DeviceAnimation>>>,
+    /// Reads the flares' bitmaps.
+    pub source: TagSource,
 }
 
 impl LevelRig {
+    /// This rig after an edit of `level`'s objects: every table with
+    /// `edits` in it, and with the objects `built` again in place of the
+    /// loaded ones (gone, in `edits`). What `scene`, the edited scene, holds
+    /// of the rig is set to match; new parts go at its end.
+    pub fn edited(&self, level: &Level, scene: &mut Scene, edits: &ObjectEdits, built: Option<&RigRebuild>) -> LevelRig {
+        let mut objects = self.objects.clone();
+        objects.follow(edits);
+        let (mut lights, mut changed) = self.lights.edited(edits);
+        let mut flares = self.flares.edited(edits, &self.lights);
+        let (first_light, first_flare) = (lights.lights.len(), flares.sources.len());
+        if let Some(built) = built {
+            objects.take_family(&built.objects, &built.families);
+            changed.extend(lights.append(&built.lights));
+            flares.append(&built.flares, first_light as u32);
+        }
+        lights.reconnect(level, &objects, &changed);
+        let mut rig = self.rig.edited(scene, self.base, edits, &objects, &lights, &flares);
+        if let Some(built) = built {
+            let devices = crate::render::render_objects::DeviceAnimations::from(built.devices.clone());
+            let built = BuiltObjects { objects: &built.families, instances: &built.instances, devices: &devices, first_light, first_flare, source: &built.source };
+            rig.add_built(scene, self.base, &built, &objects, &lights, &flares);
+        }
+        let mut casters = self.casters.clone();
+        for root in objects.edited_roots(edits) {
+            if let Some(owner) = objects.light_owner(root as usize) {
+                casters.insert(root, (owner.sphere, level_object_clusters(level, &owner)));
+            }
+        }
+        LevelRig { rig, objects, lights, flares, base: self.base, ticked: Arc::clone(&self.ticked), casters, shown: EditSlot::default() }
+    }
+
     /// The lights' fades for the view's moment: a still (time 0) draws
     /// every pick at full fade; a moving clock ticks
     /// `fade_and_process_highest_priority_visible_lights` once per frame
@@ -4068,7 +4756,7 @@ impl LevelRig {
         {
             self.rig.flare_exposure.set(alt[1]);
         }
-        let frame = RigFrame { objects: &self.objects, lights: &self.lights, view, shadows: &shadows, caps: &caps, flares: true };
+        let frame = RigFrame { objects: &self.objects, lights: &self.lights, view, shadows: &shadows, caps: &caps, flares: true, sky: globals.sky };
         self.rig.frame_stages(self.base, &frame)
     }
 }
@@ -4105,6 +4793,17 @@ impl Halo3Frame {
         let drawn = effects.drawn(camera_setting(state));
         let known: std::collections::HashSet<u32> = visible.instances.iter().map(|&(i, _)| i).collect();
         visible.instances.extend(drawn.into_iter().filter(|(i, _)| !known.contains(i)));
+    }
+
+    /// The area screen effects `view` stands in, into the view's camera fx
+    /// (`screen_effect_sample`, then `setup_camera_fx_parameters`' boost and
+    /// `postprocess_player_view`'s colouring), on the level's clock. The
+    /// last step of the visible set runs it, once the hidden objects are
+    /// known; running it again replaces what it gave.
+    pub(crate) fn sample_screen_effects(&self, state: &Halo3LevelState, view: &View) {
+        let Some(screen) = self.effects.as_ref().and_then(|effects| effects.screen.as_ref()) else { return };
+        let fx = state.view().camera_fx;
+        state.set_camera_fx(screen.apply(fx, view, STILL_TIME + state.frame_time()));
     }
 
     /// This frame's values for `view` (the level view's camera at its
@@ -4239,28 +4938,38 @@ pub fn compose_halo3_layers(
     state: &Arc<Halo3LevelState>,
     scene: &mut Halo3Scene,
 ) -> Halo3Composed {
+    compose_halo3_layers_through(level, assembly, source, state, scene, &source.tags())
+}
+
+pub(crate) fn compose_halo3_layers_through(
+    level: &Level,
+    assembly: &Halo3LevelAssembly,
+    source: &LevelSource,
+    state: &Arc<Halo3LevelState>,
+    scene: &mut Halo3Scene,
+    provider: &blam_sim::tag_files::BackendTags,
+) -> Halo3Composed {
     let mut out = Halo3Composed::default();
     let mut timings = crate::render::render_structure::Timings::start();
-    let mut provider = blam_sim::tag_files::BackendTags::kit_folder(source.game, &source.tags_root, &source.definitions_root);
     let tag_source = source.tag_source();
 
     // 1. Objects (B-7 placed, B-5 meshed and shaded).
     let lighting: Vec<Sh9Light> = assembly.object_lights.iter().map(|l| l.light).collect();
     let cubemaps: Vec<Option<ClusterCubemaps>> = assembly.bsps.iter().map(|b| b.cubemaps.clone()).collect();
-    let mut objects = halo3_level_objects(level, &Halo3ObjectInputs { lighting: &lighting, cubemaps: &cubemaps }, &provider);
+    let mut objects = halo3_level_objects(level, &Halo3ObjectInputs { lighting: &lighting, cubemaps: &cubemaps }, provider);
     out.notes.extend(objects.warnings.iter().cloned());
     // A placed-dead biped with no stored pose freezes in its idle frame 0
     // (`objects::halo3_dead_rest_clip`).
     crate::render::render_objects::halo3_dead_rest_poses(&source.host, &tag_source, source.game, &level.scenario, &mut objects, &mut out.notes);
     // The flocks' settled boids, creatures beside the placed objects
     // (`effects::flocks`), so they mesh, light, cast and fade as objects do.
-    match provider.read_tag("scenario", &level.scenario.path) {
+    match provider.read_tag_shared("scenario", &level.scenario.path) {
         Ok(tag) => {
             let instances = blam_sim::ai::ai_flocks::flock_instances_read(&tag.root());
             drop(tag);
             let mut warnings = Vec::new();
-            let creatures = level_flock_creatures(level, &instances, &provider, FLOCK_SEED, &mut warnings);
-            let mut placed = append_flock_creatures(&mut objects, &creatures, level, &cubemaps, &provider);
+            let creatures = level_flock_creatures(level, &instances, provider, FLOCK_SEED, &mut warnings);
+            let mut placed = append_flock_creatures(&mut objects, &creatures, level, &cubemaps, provider);
             placed.warnings.extend(warnings);
             out.notes.extend(placed.warnings.iter().cloned());
             out.frame.flocks = Some(placed);
@@ -4274,22 +4983,26 @@ pub fn compose_halo3_layers(
     let mut shaders = Halo3Shaders::new(&source.host, &tag_source);
     // Devices at their position (built into their meshes), and the gear
     // machines turning on the clock (the cyberdyne jump fans).
-    let device_animations = crate::render::render_objects::halo3_device_poses(&source.host, &tag_source, &provider, &mut objects, &mut out.notes);
+    let device_animations = crate::render::render_objects::halo3_device_poses(&source.host, &tag_source, provider, &mut objects, &mut out.notes);
+    let fade = ObjectFadeStipple::of(source);
     {
         // Each object's change colours, sphere, device values and turning
         // pose reach its draws through its instance's pick id (B-5's shared
         // materials).
         let mut meshes = Halo3ObjectMeshes::new(&source.host, &tag_source, &mut shaders, DepthConvention::Direct, Some(Arc::from(objects.lights.clone())))
+            .with_tag_provider(provider)
             .with_objects(Halo3LevelObjectState::of_animated(&objects, &device_animations))
             // Placed objects fog and expose as the level's view does, as the
             // sky does (every render method's fog, `render_method_submit`).
-            .with_level(Arc::clone(state));
+            .with_level(Arc::clone(state))
+            .with_fade(&fade);
         let mut build = |s: &mut Scene, m: &Halo3ObjectModel, r: &RegionMask, pose: Option<&[[f32; 4]]>| -> Vec<(MeshId, [f32; 12])> { meshes.build_posed(s, m, r, pose) };
         out.placed = halo3_place_object_meshes_except(&mut scene.scene, &objects, &sky_children.iter().map(|&(o, _)| o).collect::<Vec<_>>(), &mut build);
+        crate::render::render_objects::sort_turning_devices(&mut scene.scene, out.placed.instances.clone(), &device_animations, meshes.sort_nodes());
         out.notes.extend(meshes.notes.iter().cloned());
     }
     for entry in &mut scene.scene.materials[first_material..] {
-        entry.passes = Arc::new(ObjectEntries { inner: Arc::clone(&entry.passes), sort_bias: 0.0, sky: false });
+        entry.passes = Arc::new(ObjectEntries { inner: Arc::clone(&entry.passes), fade: fade.clone(), sky: false });
     }
     scene.record_span("halo3 objects", first_instance, first_mesh);
     timings.step("objects (placed, meshed, shaded)");
@@ -4298,7 +5011,7 @@ pub fn compose_halo3_layers(
     // the placed objects, meshed apart so their materials are their own and
     // their transparents take the sky's sort offset.
     let mut sky_warnings = Vec::new();
-    let skies = render_sky::append_sky_objects(&mut objects, level, &state.skies, &provider, &mut sky_warnings);
+    let skies = render_sky::append_sky_objects(&mut objects, level, &state.skies, provider, &mut sky_warnings);
     out.notes.extend(sky_warnings);
     let first_material = scene.scene.materials.len();
     let (first_instance, first_mesh) = (scene.scene.instances.len() as u32, scene.scene.meshes.len() as u32);
@@ -4309,6 +5022,7 @@ pub fn compose_halo3_layers(
         // riverworld's dome takes `haze_skydome` (setting 1), its blue
         // (F10-SKYATM).
         let mut meshes = Halo3ObjectMeshes::new(&source.host, &tag_source, &mut shaders, DepthConvention::Direct, Some(Arc::from(objects.lights.clone())))
+            .with_tag_provider(provider)
             .with_objects(Halo3LevelObjectState::of(&objects))
             .with_level(Arc::clone(state));
         let mut build = |s: &mut Scene, m: &Halo3ObjectModel, r: &RegionMask, pose: Option<&[[f32; 4]]>| -> Vec<(MeshId, [f32; 12])> { meshes.build_posed(s, m, r, pose) };
@@ -4316,7 +5030,7 @@ pub fn compose_halo3_layers(
         out.notes.extend(meshes.notes.iter().map(|n| format!("sky: {n}")));
     }
     for entry in &mut scene.scene.materials[first_material..] {
-        entry.passes = Arc::new(ObjectEntries { inner: Arc::clone(&entry.passes), sort_bias: render_sky::SKY_SORT_OFFSET, sky: true });
+        entry.passes = Arc::new(ObjectEntries { inner: Arc::clone(&entry.passes), fade: fade.clone(), sky: true });
     }
     scene.record_span("halo3 sky", first_instance, first_mesh);
     timings.step("sky objects");
@@ -4325,9 +5039,9 @@ pub fn compose_halo3_layers(
     let targets = layer_targets();
     let mut materials = Halo3LayerMaterials::new(&source.host, &tag_source, &source.definitions_root, Arc::clone(state));
     let mut explicit = Halo3Shaders::new(&source.host, &tag_source);
-    let water = water_inputs_load(&provider, level);
+    let water = water_inputs_load(provider, level);
     // W5: the tessellated patch, under-water fog and the cull flip.
-    let mut water_setup = WaterSetup { volumes: water_volumes_load(&provider, level), state: Some(Arc::clone(state)), ..WaterSetup::default() };
+    let mut water_setup = WaterSetup { volumes: water_volumes_load(provider, level), state: Some(Arc::clone(state)), ..WaterSetup::default() };
     // H3-RIPPLE: the started attachments' `rwrd` parts over the water feed
     // the ripple ring; its two surfaces follow W3's distortion target.
     // FX-AUDIT G.2: colliders that `collide with media` meet this water.
@@ -4345,31 +5059,32 @@ pub fn compose_halo3_layers(
         };
     let mut effect_loader = EffectSceneryLoader::new(&source.host, &tag_source, source.game)
         .with_objects(HALO3_EFFECT_OBJECTS)
+        .with_live(&objects.live)
         .with_water(Arc::new(water_setup.volumes.clone()))
         .with_object_collision(placed_objects);
     let ripple_parts = effect_loader.ripple_parts(level, STILL_TIME);
     if source.game == blam_tags::game::GameId::Halo3Odst {
-        out.frame.placement_frame_effects.extend(ripple_parts.iter().filter_map(|(index, _, _)| level.objects.get(*index).map(|object| object.placement)));
+        out.frame.placement_frame_effects.extend(ripple_parts.iter().filter_map(|(index, ..)| level.objects.get(*index).map(|object| object.placement)));
     }
-    let ripples = Halo3Ripples::load_with(ripple_parts, &provider, &water_setup.volumes, &mut out.notes, blam_sim::effects::ripples::RippleRules::Halo3);
-    if let Some(ripples) = &ripples {
+    let mut ripples = Halo3Ripples::load_with(ripple_parts, provider, &water_setup.volumes, &mut out.notes, blam_sim::effects::ripples::RippleRules::Halo3);
+    if let Some(ripples) = &mut ripples {
+        ripples.follow(&objects.hidden);
         let first = RigTargets::halo3().base + RigTargets::descs().len() as u32 + 1;
-        crate::render::render_water::wire_ripples(ripples, &mut water_setup, &provider, &tag_source, TargetRef::Frame(first), TargetRef::Frame(first + 1));
+        crate::render::render_water::wire_ripples(ripples, &mut water_setup, provider, &tag_source, TargetRef::Frame(first), TargetRef::Frame(first + 1));
     }
     out.frame.ripples = ripples.map(Arc::new);
     add(scene, halo3_water_layer_with(level, &water, &mut materials, &targets, water_setup, Some(&mut explicit)), &mut out.notes);
     timings.step("water");
-    let systems = runtime_decal_inputs_load(&provider, level);
-    add(scene, halo3_decals_layer(&assembly.decals, &systems, &mut materials, &targets), &mut out.notes);
-    // Each decal system in every cluster its collision point's sphere
-    // reaches, drawn when any is visible (`decals::place_decal_clusters`).
-    if let Some(span) = scene.spans.last().map(|span| span.instances.clone()) {
-        out.whole = place_decal_clusters(level, &assembly.decals, &systems, &mut scene.scene, span);
-    }
+    let systems = runtime_decal_inputs_load(provider, level);
+    let base = scene.scene.instances.len() as u32;
+    let decals = level_decals_layer(&level.portals, &assembly.decals, &systems, &mut materials, &targets, |local, _, clusters| {
+        out.whole.extend(clusters.iter().map(|&cluster| (cluster, base + local)));
+    });
+    add(scene, decals, &mut out.notes);
     timings.step("decals");
-    let decorator_inputs = decorator_draw_inputs_load(&provider, level);
+    let decorator_inputs = decorator_draw_inputs_load(provider, level);
     out.notes.extend(decorator_inputs.warnings.iter().cloned());
-    let models = decorator_models_load(&provider, &decorator_inputs);
+    let models = decorator_models_load(provider, &decorator_inputs);
     out.notes.extend(models.warnings.iter().cloned());
     // ODST-PURPLE: each cluster's decorators take the sun of the cluster's
     // zone-set visible sky as `(direction, colour)` (`decorator_sun`, as
@@ -4395,7 +5110,7 @@ pub fn compose_halo3_layers(
         use crate::render::render::LayerMaterials as _;
         let bilinear = SamplerState { filter: Filter::Bilinear, ..SamplerState::wrap() };
         let mut texture = |path: &str| materials.bitmap(path, bilinear);
-        Arc::new(H4DecoratorWind::read_gen3(&provider, &level.scenario.path, WindRule::Halo3, &mut texture))
+        Arc::new(H4DecoratorWind::read_gen3(provider, &level.scenario.path, WindRule::Halo3, &mut texture))
     };
     let layer = halo3_decorators_layer(
         &assembly.decorators,
@@ -4411,8 +5126,12 @@ pub fn compose_halo3_layers(
     );
     add(scene, layer, &mut out.notes);
     timings.step("decorators");
-    if let Some(skya) = &assembly.atmosphere {
-        match provider.read_reference(&skya.tag) {
+    // ODST's level throttle can turn patchy fog off (`disable patchy fog`,
+    // ODST Sapien 0x1408746C0); Halo 3's has no such flag.
+    if let Some(skya) = &assembly.atmosphere
+        && blam_sim::render::rasterizer_performance_throttles::level_patchy_fog_enabled(&crate::host::loader(&source.host, &tag_source), &level.scenario.path)
+    {
+        match provider.read_reference_shared(&skya.tag) {
             Ok(tag) => {
                 let root = tag.root();
                 let globals = PatchyFogGlobals::read(&root);
@@ -4436,12 +5155,13 @@ pub fn compose_halo3_layers(
 
     // 4. FX's particles (before the rig, which takes no particle as a caster).
     let first_fx = (scene.scene.instances.len() as u32, scene.scene.meshes.len() as u32);
-    let effects = compose_effects(level, assembly, source, &mut provider, &mut scene.scene, &mut out.notes, (&mut effect_loader, &mut out.frame.placement_frame_effects));
+    let effects = compose_effects(level, assembly, source, provider, &mut scene.scene, &mut out.notes, (&mut effect_loader, &mut out.frame.placement_frame_effects));
     scene.record_span("effects", first_fx.0, first_fx.1);
     sort_effects_with_the_scene(&mut scene.scene, first_fx.0);
     // W3's distortion target sits after the rig's targets.
     let distortion = TargetRef::Frame(RigTargets::halo3().base + RigTargets::descs().len() as u32);
-    if let Some(effects) = effects {
+    if let Some(mut effects) = effects {
+        effects.follow(&objects.hidden, &scene.scene);
         let effects = Arc::new(effects);
         let bends = effects.counts.distortions > 0;
         if bends {
@@ -4449,7 +5169,7 @@ pub fn compose_halo3_layers(
         }
         let (lit, fx_state, made) = (targets.lit[0], Arc::clone(state), Arc::clone(&effects));
         out.frame.per_view.push(Box::new(move |view: &View| {
-            let instances = made.drawn(camera_setting(&fx_state));
+            let instances = made.shown(camera_setting(&fx_state));
             if instances.is_empty() {
                 return Vec::new();
             }
@@ -4487,17 +5207,17 @@ pub fn compose_halo3_layers(
     timings.step("effects (scenery and weather particles)");
 
     // 3. B-7's lighting rig, over every caster above.
-    let (palettes, palette_warnings) = structure_marker_light_palettes_load(level, &provider);
+    let (palettes, palette_warnings) = structure_marker_light_palettes_load(level, provider);
     out.notes.extend(palette_warnings);
-    let lights = halo3_level_lights(level, &palettes, Some(&objects), &provider);
+    let lights = halo3_level_lights(level, &palettes, Some(&objects), provider);
     out.notes.extend(lights.warnings.iter().cloned());
-    let mut flares = halo3_flare_sources(level, &objects, &lights, 0.0, &provider);
+    let mut flares = halo3_flare_sources(level, &objects, &lights, 0.0, provider);
     // PROJ: the flares of projectiles' own effects, which ride their flights.
     let projectile_flares = effect_loader.projectile_flares(level, blam_sim::game::game_time::STILL_TIME);
     if source.game == blam_tags::game::GameId::Halo3Odst {
         out.frame.placement_frame_effects.extend(projectile_flares.iter().filter_map(|flare| level.objects.get(flare.object as usize).map(|object| object.placement)));
     }
-    let moving_flares = crate::render::render_lens_flares::add_projectile_flares(&mut flares, &projectile_flares, &provider);
+    let moving_flares = crate::render::render_lens_flares::add_projectile_flares(&mut flares, &projectile_flares, provider);
     out.notes.extend(flares.warnings.iter().cloned());
     let targets = RigTargets::halo3();
     let base_targets = targets.base;
@@ -4508,7 +5228,7 @@ pub fn compose_halo3_layers(
     let base = scene.scene.instances.len() as u32;
     scene.add_layer(rig.take_layer());
     hang_moving_flares(&mut scene.scene, base, moving_flares);
-    let rig = Arc::new(LevelRig { rig, objects, lights, flares, base, ticked: std::sync::Mutex::new(None) });
+    let rig = Arc::new(LevelRig { rig, objects, lights, flares, base, ticked: Arc::default(), casters: HashMap::new(), shown: EditSlot::default() });
     let mut descs = RigTargets::descs();
     descs.push(distortion_target());
     if out.frame.ripples.is_some() {
@@ -4517,7 +5237,7 @@ pub fn compose_halo3_layers(
     }
     out.frame.targets = Some((base_targets, descs));
     let (made, state) = (Arc::clone(&rig), Arc::clone(state));
-    out.frame.per_view.push(Box::new(move |view: &View| made.stages(view, &state)));
+    out.frame.per_view.push(Box::new(move |view: &View| made.shown.or(&made).stages(view, &state)));
     out.rig = Some(rig);
     timings.step("lights, flares and the lighting rig");
     out.timings = timings.done();
@@ -4555,7 +5275,7 @@ fn compose_effects(
     level: &Level,
     assembly: &Halo3LevelAssembly,
     source: &LevelSource,
-    provider: &mut blam_sim::tag_files::BackendTags,
+    provider: &blam_sim::tag_files::BackendTags,
     scene: &mut Scene,
     notes: &mut Vec<String>,
     (loader, frame_effects): (&mut EffectSceneryLoader<'_>, &mut std::collections::HashSet<u32>),
@@ -4584,7 +5304,7 @@ fn compose_effects(
     let built = crate::render::render_structure::starting_camera(scene).view([1280, 720]);
     let mut weather_settings = Vec::new();
     if let Some(skya) = &assembly.atmosphere {
-        match provider.read_reference(&skya.tag) {
+        match provider.read_reference_shared(&skya.tag) {
             Ok(tag) => {
                 let effects = skya_weather_effects(&tag.root());
                 // Every cluster's setting: which draws is picked per view.
@@ -4626,7 +5346,7 @@ fn compose_effects(
     use crate::gpu_particle::light_volume_gpu::Halo3LevelVolumes;
     use crate::gpu_particle::light_volume_gpu::LevelPart;
     let notes_read = loader.notes.len();
-    let parts: Vec<LevelPart> = loader
+    let parts: Vec<(usize, LevelPart)> = loader
         .effect_parts(level, STILL_TIME)
         .into_iter()
         .map(|(object, mut part)| {
@@ -4636,7 +5356,7 @@ fn compose_effects(
             if let (LevelPart::Beam(beam), Some(light)) = (&mut part, assembly.object_lights.get(object)) {
                 beam.lighting = ravi_constants(&light.light, 1.0);
             }
-            part
+            (object, part)
         })
         .collect();
     // H3-SCREENFX: and their area screen effects.
@@ -4670,7 +5390,7 @@ fn compose_effects(
     if let Some(volumes) = &volumes {
         notes.extend(volumes.notes.iter().cloned());
     }
-    Some(Halo3Effects { scenery, placement_particles, weather, feeds: layer.feeds.clone(), counts: layer.counts, volumes, screen })
+    Some(Halo3Effects { scenery, placement_particles, weather, feeds: layer.feeds.clone(), counts: layer.counts, volumes, screen, stand_ins: ObjectStandIns::default() })
 }
 
 #[cfg(test)]
@@ -4747,6 +5467,54 @@ mod tests_halo3_compose {
         assert_eq!(ObjectEntries::map_for(true, SKY_TRANSPARENT), LIT);
         assert_ne!(ObjectEntries::map_for(true, TRANSPARENT), LIT);
         assert_eq!((ObjectEntries::map_for(true, STATIC_LIGHTING), ObjectEntries::map_for(true, albedo)), (LIT, albedo));
+        // ODST's faded draws are the same passes.
+        assert_eq!((ObjectEntries::map_for(false, ALBEDO_FADED), ObjectEntries::map_for(false, STATIC_LIGHTING_FADED)), (albedo, LIT));
+        assert_eq!(ObjectEntries::map_for(false, STIPPLE), STIPPLE);
+    }
+
+    /// Each game's fade on the entries drawn into the view: Halo 3 tests the
+    /// view's dither under the object's value; ODST draws whole parts in
+    /// mode 23 and faded ones in 22, after a pre-pass, with the flags alone.
+    /// A shadow map's entry keeps the material's own state.
+    #[test]
+    fn object_entries_draw_in_their_games_fade_stencil() {
+        use crate::rasterizer::rasterizer_stipple_odst::{OdstStencilMode, stencil_mode};
+        use crate::render::render_lightmap_shadows::SHADOW_GENERATE;
+        use crate::render_methods::render_method_submit::{DECAL, OBJECT_ALBEDO_STENCIL_VALUE};
+
+        /// Answers every entry with the plain pass.
+        struct Every;
+        impl MaterialPasses for Every {
+            fn pass(&self, _: EntryName, vertex: VertexKind) -> Option<PassRef> {
+                PlainMaterial::new([1.0; 4]).pass(crate::render::render_plain::MATERIAL, vertex)
+            }
+        }
+
+        let own = Every.pass(ALBEDO, VertexKind::Skinned).unwrap().state.stencil;
+        let dither = constant_texture(InterfaceTextureKind::D2, [0; 4]);
+        let (mode_16, whole) = (object_rendering_stencil(), stencil_mode(OdstStencilMode::ObjectNoStipple));
+        for (fade, main, reference, prepass) in [
+            (ObjectFadeStipple::Dither, mode_16, OBJECT_ALBEDO_STENCIL_VALUE, false),
+            (ObjectFadeStipple::Prepass(Some(dither)), whole, 0x20, true),
+            (ObjectFadeStipple::Prepass(None), whole, 0x20, false),
+        ] {
+            let odst = matches!(fade, ObjectFadeStipple::Prepass(_));
+            let entries = ObjectEntries { inner: Arc::new(Every), fade, sky: false };
+            let stencil = |entry| entries.pass(entry, VertexKind::Skinned).map(|pass| pass.state.stencil);
+            for entry in [ALBEDO, DECAL, STATIC_LIGHTING, TRANSPARENT] {
+                assert_eq!(stencil(entry), Some(main), "{entry:?}");
+                assert_eq!(entries.stencil_reference(entry), Some(reference), "{entry:?}");
+            }
+            if odst {
+                for entry in [ALBEDO_FADED, STATIC_LIGHTING_FADED] {
+                    assert_eq!(stencil(entry), Some(stencil_mode(OdstStencilMode::ObjectStipple)), "{entry:?}");
+                    assert_eq!(entries.stencil_reference(entry), Some(0x20), "mode 22 passes where bit 0 is set: the reference leaves it clear");
+                }
+            }
+            assert_eq!(stencil(STIPPLE).is_some(), prepass, "only a kit with a dither draws the pre-pass");
+            assert_eq!(stencil(SHADOW_GENERATE), Some(own));
+            assert_eq!(entries.stencil_reference(SHADOW_GENERATE), None);
+        }
     }
 
     /// Counts follow the tags, and a list counts only what it names.
@@ -4782,7 +5550,7 @@ mod tests_halo3_compose {
     /// them: from the user's guardian camera, a particle 150 units ahead
     /// draws before the fog (sorted 100 ahead) and the man cannon's beam,
     /// 45 ahead, after it, all in the shared sort, and a particle writes
-    /// the lit pass's first target alone. The control, the old frame (a
+    /// both of the lit pass's targets. The control, the old frame (a
     /// particle stage of its own before the sort), draws both particles
     /// first and the fog over the beam.
     #[test]
@@ -4834,8 +5602,8 @@ mod tests_halo3_compose {
         assert_eq!(drawn(&frame, &scene), vec![2, 0, 1], "far particle, fog, beam");
         let pass = scene.materials[1].passes.pass(TRANSPARENT, VertexKind::World).expect("the particle answers the sort");
         let own = particle.pass(PARTICLE_ENTRY, VertexKind::World).expect("its own pass");
-        assert_eq!(pass.state.write_mask[0], own.state.write_mask[0]);
-        assert!(pass.state.write_mask[1..].iter().all(|&m| m == 0), "{:?}", pass.state.write_mask);
+        assert_eq!(pass.state.write_mask[..2], own.state.write_mask[..2]);
+        assert!(pass.state.write_mask[1] != 0 && pass.state.write_mask[2..].iter().all(|&m| m == 0), "{:?}", pass.state.write_mask);
         assert!(scene.materials[0].passes.pass(PARTICLE_ENTRY, VertexKind::World).is_none(), "the fog is not wrapped");
     }
 
@@ -5094,7 +5862,7 @@ mod tests_halo3_compose {
                 2 => sort.select.tags = SCENE_DRAWABLES,
                 _ => {}
             }
-            let targets = SceneTargets::new(gpu, SIZE);
+            let targets = SceneTargets::for_frame(gpu, SIZE, &frame);
             let view = camera.view(SIZE);
             let mut last = Vec::new();
             for _ in 0..12 {
@@ -5215,7 +5983,7 @@ mod tests_halo3_compose {
             };
             let mut set = visible.visible;
             set.instances.retain(|(i, _)| keep(*i));
-            let targets = SceneTargets::new(gpu, SIZE);
+            let targets = SceneTargets::for_frame(gpu, SIZE, &frame);
             let mut last = (Vec::new(), Default::default());
             for _ in 0..12 {
                 let shot = shoot_into(gpu, &targets, |encoder| run_frame(gpu, &frame, &loaded.scene.scene, &set, caches, &view, encoder, &targets));
@@ -5535,6 +6303,11 @@ mod tests_halo3_compose {
                 stages.extend(made(view));
             }
             let mut frame = halo3_frame(post, &stages, &halo3.shaders);
+            if halo3.odst.is_none() {
+                use crate::rasterizer::rasterizer_stipple_halo3::{clear_under_shadow_volumes, insert_pattern};
+                insert_pattern(&mut frame);
+                clear_under_shadow_volumes(&mut frame);
+            }
             if let Some((base, targets)) = &halo3.frame.targets
                 && frame.targets.len() == *base as usize
             {
@@ -6869,7 +7642,7 @@ pub fn append_flock_creatures(
             light,
             casts_shadow: casts_lightmap_shadow(ObjectType::Creature, def.lightmap_shadow_mode, def.does_not_cast_shadow),
             cubemap: None,
-            fade: ObjectFade::Halo3 { begin: def.fade.0, disappear: def.fade.1 },
+            fade: ObjectFade::Halo3 { root: sphere, begin: def.fade.0, disappear: def.fade.1 },
             pose: None,
         };
         if let Some((bsp, cluster)) = cluster_at(level, sphere.center) {

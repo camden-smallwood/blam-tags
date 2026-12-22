@@ -62,6 +62,7 @@ use crate::rasterizer::hlsl_constant_mapping_gen3::view_projection;
 use blam_sim::render_methods::render_method_types::{Gen3Texture, Gen3Value};
 use blam_sim::models::models::RenderModelVertex;
 use blam_sim::objects::object_functions::FunctionValues;
+use blam_sim::objects::object_functions::live::{NamedFunctions, Shown};
 use blam_sim::render::render_exposure::stops_alt_exposure;
 use blam_sim::render::render_exposure::stops_exposure;
 use blam_sim::render::render_shield_reach::{OSCILLATION, PLASMA, ShieldSettings, shield_glows};
@@ -243,13 +244,14 @@ struct ShieldFrame {
 /// the view.
 #[derive(Debug)]
 pub struct EffectShieldSource {
-    /// The event's age over its duration (the effect object's `age`).
-    pub age: f32,
+    /// The event's age over its duration (the effect object's `age`); none
+    /// while it does not run.
+    pub age: Shown<f32>,
     /// The part's location in the world (the effect object's point).
     pub point: [f32; 3],
-    /// The object's functions at rest, which the shield's functions read by
-    /// name (`eval_string_id`'s fallback).
-    pub values: FunctionValues,
+    /// The object's functions, which the shield's functions read by name
+    /// (`eval_string_id`'s fallback).
+    pub functions: NamedFunctions,
     /// The level's exposure in stops (`f32` bits), which the view sets.
     pub stops: Arc<AtomicU32>,
     /// The object's own shield, not an effect's: `render always`, which
@@ -261,9 +263,10 @@ pub struct EffectShieldSource {
 }
 
 impl EffectShieldSource {
-    /// The state its draw decompresses at `time`.
-    fn state<'a>(&'a self, settings: &ShieldSettings, time: f32) -> blam_sim::render::render_shield_reach::ShieldState<'a> {
-        if self.own { settings.state(0.0, time, Some(&self.values)) } else { settings.effect_state(self.age, time, Some(&self.values)) }
+    /// The state its draw decompresses at `time`, by the event's `age` and
+    /// the object's functions `values` then.
+    fn state<'a>(&self, settings: &ShieldSettings, age: f32, time: f32, values: &'a FunctionValues) -> blam_sim::render::render_shield_reach::ShieldState<'a> {
+        if self.own { settings.state(0.0, time, Some(values)) } else { settings.effect_state(age, time, Some(values)) }
     }
 }
 
@@ -383,12 +386,16 @@ impl ReachShieldMaterial {
                 value.map(|value| (name.to_owned(), value))
             })
             .collect();
-        let state = effect.state(self.settings(), draw.scene.constants.view.time);
+        let time = draw.scene.constants.view.time;
+        let (running, functions) = (effect.age.at(time), effect.functions.at(time));
+        let age = running.unwrap_or(0.0);
+        let state = effect.state(self.settings(), age, time, &functions);
         let own = self.settings().values(&state, effect.point);
-        // Below the gate the game sets nothing up and draws nothing; here
-        // the draw stays and adds nothing: every colour it sums is zero.
-        let glows = shield_glows(&own);
-        let impact = (!effect.own).then(|| self.settings().effect_impact(&state, effect.age, effect.point));
+        // Below the gate, or with its event stopped, the game sets nothing
+        // up and draws nothing; here the draw stays and adds nothing: every
+        // colour it sums is zero.
+        let glows = running.is_some() && shield_glows(&own);
+        let impact = (!effect.own).then(|| self.settings().effect_impact(&state, age, effect.point));
         for (name, mut value) in own.into_iter().chain(impact.into_iter().flatten()) {
             if !glows && matches!(name, "edge_glow" | "plasma_color" | "plasma_edge_color" | "impact0_color") {
                 value = [0.0; 4];
@@ -410,7 +417,9 @@ impl ReachShieldMaterial {
     #[cfg(test)]
     pub fn level_effect_glows(&self, time: f32) -> bool {
         let Some(effect) = self.effect.as_ref() else { return false };
-        let state = effect.state(self.settings(), time);
+        let Some(age) = effect.age.at(time) else { return false };
+        let functions = effect.functions.at(time);
+        let state = effect.state(self.settings(), age, time, &functions);
         shield_glows(&self.settings().values(&state, effect.point))
     }
 

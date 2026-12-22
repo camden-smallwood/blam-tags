@@ -9,18 +9,26 @@
 //!   pitch × π/254)`, the cluster of its position, and a runtime decal 0.1 wu
 //!   back along the direction; the list is sorted by cluster and each cluster
 //!   records its range (2-h2 §5).
-//! - The decal (`decal_new` M `0x573250`, 3-h2 §8.1–8.3): a ray from
+//! - The decal (`decal_new`, MCC Sapien `0x5DFC10`): a ray from
 //!   `position − 0.01·dir` along `dir`, 1 wu; on structure the decal is built
 //!   on the structure collision BSP, on an instance on its definition's (in
-//!   its space); the chain (`next decal in chain`) repeats the placement for
-//!   each tag; the overlap test against the last 24 decals of the same tag;
-//!   rotation random in [0, 2π) about the normal unless `no random rotation`
-//!   (then the direction projected on the surface); radius `lerp(radius.lower,
-//!   radius.upper, random)` (0 → 0.125); colour `lerp(lower, upper, random)`;
-//!   the quad's half-size `r × (r·aspect)` with `preserve aspect`.
-//! - The mesh: a flood over adjacent collision surfaces from the hit surface
-//!   (at most 1,024), each clipped to the decal's rectangle; positions pushed
-//!   1/256 wu along the normal when the patch is under 0.5 wu on every axis.
+//!   its space); then each tag of the chain (`next decal in chain`, Sapien
+//!   `0x5E16F0`) is placed there (`decal_chain_on`): the overlap test among
+//!   24 decals of the same tag; rotation random in [0, 2π) about the normal
+//!   unless `no random rotation` (then the direction projected on the
+//!   surface); a sequence of the bitmap, a radius and a colour at random; the
+//!   quad the picked sprite's, or the whole bitmap's when it is no sprite
+//!   sheet. The chain ends at the first tag the overlap test turns away or
+//!   that lies on no surface.
+//! - The mesh is Halo CE's (`decal_geometry`, Sapien `0x5E0910`): the flood
+//!   over the collision surfaces from the one hit, then for every type but
+//!   the painted sign the quad folded over their edges. Halo 2 also leaves a
+//!   surface to the folding when it lies too far off the decal's plane.
+//! - The clusters it is drawn with (Sapien `0x5E14B0`): those a sphere about
+//!   the hit point, reaching the mesh's farthest vertex, touches from the
+//!   cluster hit. An instance's decal is measured in the instance's own
+//!   space, as the game does.
+//! - Its life (`decals_update`, Sapien `0x5E5080`): see [`Halo2DecalLife`].
 //!
 //! - Effect decals (H2-FX-AUDIT, [`halo2_effect_decal_new`]): an effect's
 //!   `decal` part through the same `decal_new` (MCC halo2_mcc_tool
@@ -31,33 +39,35 @@
 //!   take its `radius` upper bound × `radius overlap rejection`
 //!   (`sub_7D7220`).
 //!
-//! Not the game's (`[inferred]`): the random generator (seeded as the game
-//! seeds it, from the position's bits XOR `0xDEADC0DE`, but a different
-//! sequence); the surface clip (M `0x571E70`, not reduced) is a convex clip
-//! of each surface polygon against the rectangle's four side planes, and a
-//! neighbour is joined when its normal lies within the type's first angle
-//! (scratch, splatter, burn 40°; painted sign 10°) of the hit normal.
+//! Not done, for want of a shipped tag that shows it: `SAPIEN- snap to axis`
+//! and `SAPIEN- incremental counter`.
 
 // Coordinates are indexed as the engine's loops index them.
 #![allow(clippy::needless_range_loop)]
 
 use std::collections::{HashMap, VecDeque};
+use std::f32::consts::TAU;
 
 use blam_tags::TagFile;
+use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo2};
 use blam_tags::math::{RealMatrix4x3, RealPoint3d, RealVector3d};
 
-use crate::physics::collision_bsp::{CollisionBspModel, CollisionTestFlags};
-use crate::physics::collision_instanced_geometry::{to_local, to_world};
-use crate::physics::collisions::LeafLocator;
+use crate::physics::collision_bsp::{BspHit, CollisionBspModel, CollisionSurface, CollisionTestFlags};
+use crate::physics::collision_instanced_geometry::{InstanceHit, to_local, to_world};
+use crate::physics::collisions::{BspCollision, LeafLocator, NO_CLUSTER};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
+use crate::structures::cluster_partitions::{engine_point, structure_clusters_in_sphere};
+use crate::structures::structure_bsp_constants::ClusterReference;
+use crate::structures::structure_runtime_decals_halo1::{DecalBasis, DecalClip, DecalRandom, DecalSheet, decal_geometry, halo1_decal_polygon_fan, postprocess_decal_bounds, surface_plane};
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::BackendTags;
+use crate::visibility::visibility_collection::PortalGraph;
 use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::cross;
 use blam_tags::math::real_math::dot;
 use blam_tags::math::real_math::minus as sub;
-use blam_tags::math::real_math::unit_above_or_unchanged;
+use blam_tags::math::real_math::{perpendicular, plus};
 
 /// One baked runtime decal (16 bytes in the sbsp).
 #[derive(Debug, Clone, PartialEq)]
@@ -94,71 +104,99 @@ pub fn structure_bsp_build_runtime_decals_halo2(level: &Level, bsp: BspIndex) ->
     out
 }
 
-/// A `decal` tag as the build reads it.
+/// A `decal` tag after its postprocess, with what the build reads of its
+/// bitmap.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Halo2DecalDefinition {
     pub tag: TagReference,
+    /// `geometry inherited by next decal in chain`: the next tag takes this
+    /// one's random rolls for its own.
+    pub geometry_inherited_by_next: bool,
     /// `type`: 0 scratch, 1 splatter, 2 burn, 3 painted sign.
     pub kind: u8,
     /// `layer` 0–6 (lit alpha-blend prelight … error).
     pub layer: u8,
-    pub max_overlapping: i16,
+    /// `max overlapping count`; 0 sets no limit.
+    pub max_overlapping: u16,
     pub next: Option<TagReference>,
-    /// `radius`, 0 → 0.125.
     pub radius: (f32, f32),
     pub radius_overlap_rejection: f32,
     pub color: ([f32; 3], [f32; 3]),
+    /// `interpolate color in hsv`, `...more colors`.
+    pub color_interpolation: RgbInterpolation,
     pub no_random_rotation: bool,
     pub preserve_aspect: bool,
     pub bitmap: Option<TagReference>,
-    /// The bitmap's first image's height over width (1 when unread).
-    pub aspect: f32,
-    /// `lifetime` (seconds): its upper bound is how long the decal counts
-    /// against the overlap rejection (`sub_7D7220`, `+64`); 0 is for ever.
-    /// MCC reads nothing else of it, nor `decay time`, after the decal is
-    /// made (they are stored at `+40`, `+44` of the datum by `sub_7D8580`
-    /// and no reader of the datum takes them): a decal does not fade.
+    /// What the bitmap holds.
+    pub sheet: DecalSheet,
+    /// `lifetime` and `decay time`, seconds ([`Halo2DecalLife`]). The
+    /// lifetime's upper bound is also how long the decal counts against the
+    /// overlap rejection.
     pub lifetime: (f32, f32),
+    pub decay_time: (f32, f32),
 }
 
 impl Halo2DecalDefinition {
     pub fn read(r: &TagReference, tag: &TagFile, bitmap: Option<&TagFile>) -> Self {
         let root = tag.root();
         let flags: Vec<String> = root.read_flag_names("flags").unwrap_or_default().into_iter().map(|(_, n)| n.to_ascii_lowercase()).collect();
-        let b = root.read_real_bounds("radius");
-        let fix = |v: f32| if v == 0.0 { 0.125 } else { v };
-        let lo = root.read_rgb("color lower bounds");
-        let hi = root.read_rgb("color upper bounds");
-        let aspect = bitmap
-            .and_then(|t| {
-                let img = t.root().field("bitmaps").and_then(|f| f.as_block()).and_then(|x| x.element(0))?;
-                let (w, h) = (img.read_int_any("width")?, img.read_int_any("height")?);
-                (w > 0).then(|| h as f32 / w as f32)
-            })
-            .unwrap_or(1.0);
+        let has = |name: &str| flags.iter().any(|n| n == name);
+        let bounds = |name: &str| {
+            let b = root.read_real_bounds(name);
+            (b.lower, b.upper)
+        };
+        let rgb = |name: &str| {
+            let c = root.read_rgb(name);
+            [c.red, c.green, c.blue]
+        };
         Halo2DecalDefinition {
             tag: r.clone(),
+            geometry_inherited_by_next: has("geometry inherited by next decal in chain"),
             kind: root.read_int_any("type").unwrap_or(0) as u8,
             layer: root.read_int_any("layer").unwrap_or(0) as u8,
-            max_overlapping: root.read_int_any("max overlapping count").unwrap_or(0) as i16,
+            max_overlapping: root.read_int_any("max overlapping count").unwrap_or(0) as u16,
             next: tag_ref_field(&root, "next decal in chain"),
-            radius: (fix(b.lower), fix(b.upper)),
+            radius: bounds("radius"),
             radius_overlap_rejection: root.read_real("radius overlap rejection").unwrap_or(0.0),
-            color: ([lo.red, lo.green, lo.blue], [hi.red, hi.green, hi.blue]),
-            no_random_rotation: flags.iter().any(|n| n == "no random rotation"),
-            preserve_aspect: flags.iter().any(|n| n == "preserve aspect"),
+            color: (rgb("color lower bounds"), rgb("color upper bounds")),
+            color_interpolation: RgbInterpolation { hsv: has("interpolate color in hsv"), long_way: has("...more colors") },
+            no_random_rotation: has("no random rotation"),
+            preserve_aspect: has("preserve aspect"),
             bitmap: tag_ref_field(&root, "bitmap"),
-            aspect,
-            lifetime: {
-                let l = root.read_real_bounds("lifetime");
-                (l.lower, l.upper)
-            },
+            sheet: bitmap.map(DecalSheet::read).unwrap_or_default(),
+            lifetime: bounds("lifetime"),
+            decay_time: bounds("decay time"),
         }
+        .postprocessed()
     }
 
-    /// The first clamp angle of the decal's type, radians (M `0xC64DF8`).
-    pub fn merge_angle(&self) -> f32 {
-        if self.kind == 3 { 10f32.to_radians() } else { 40f32.to_radians() }
+    /// The tag as its postprocess leaves it (MCC Sapien `0x6CC360`).
+    fn postprocessed(mut self) -> Self {
+        postprocess_decal_bounds(&mut self.lifetime, &mut self.radius, (&mut self.color.0, &mut self.color.1));
+        self
+    }
+
+    /// The decal's radius for the overlap rejection.
+    fn rejection_radius(&self) -> f32 {
+        self.radius.1 * if self.radius_overlap_rejection == 0.0 { 1.0 } else { self.radius_overlap_rejection }
+    }
+}
+
+/// How long a decal an effect made stands and how long it fades, seconds
+/// (`decals_update`, MCC Sapien `0x5E5080`, `0x5E4230`). A lifetime of 0
+/// stands for good; a scenario's decal is permanent and never ages.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Halo2DecalLife {
+    pub lifetime: f32,
+    pub decay: f32,
+}
+
+impl Halo2DecalLife {
+    /// The alpha byte of the decal's color at `age`: the decal fades over the
+    /// last `decay` seconds of its lifetime.
+    pub fn alpha(self, age: f32) -> u8 {
+        let left = self.lifetime - age;
+        if self.lifetime > 0.0 && self.decay > 0.0 && self.decay > left { (left / self.decay * 256.0).clamp(0.0, 255.0) as u8 } else { 255 }
     }
 }
 
@@ -183,7 +221,7 @@ pub fn halo2_decal_definitions_add(p: &BackendTags, out: &mut HashMap<String, Ha
             Ok(t) => t,
             Err(e) => {
                 warnings.push(format!("decal {}: {e}", r.path));
-                out.insert(key, Halo2DecalDefinition { tag: r.clone(), radius: (0.125, 0.125), aspect: 1.0, ..Halo2DecalDefinition::default() });
+                out.insert(key, Halo2DecalDefinition { tag: r.clone(), ..Halo2DecalDefinition::default() }.postprocessed());
                 continue;
             }
         };
@@ -193,29 +231,6 @@ pub fn halo2_decal_definitions_add(p: &BackendTags, out: &mut HashMap<String, Ha
             todo.push(n.clone());
         }
         out.insert(key, def);
-    }
-}
-
-/// The deterministic generator, seeded from the position's bits XOR
-/// `0xDEADC0DE` (the seed is the game's; the sequence is not).
-#[derive(Debug, Clone, Copy)]
-pub struct DecalRandom(u32);
-
-impl DecalRandom {
-    /// A stream from `seed` (an effect decal's stand-in for the game's
-    /// global stream).
-    pub fn from_seed(seed: u32) -> Self {
-        DecalRandom(seed)
-    }
-
-    pub fn seeded(p: RealPoint3d) -> Self {
-        DecalRandom(p.x.to_bits() ^ p.y.to_bits() ^ p.z.to_bits() ^ 0xDEAD_C0DE)
-    }
-
-    /// A real in [0, 1).
-    pub fn real(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (self.0 >> 8) as f32 / (1u32 << 24) as f32
     }
 }
 
@@ -232,165 +247,128 @@ pub struct Halo2DecalMesh {
     pub scenario_decal: u32,
     pub definition: TagReference,
     pub layer: u8,
+    /// The image of the bitmap it draws.
+    pub bitmap_index: usize,
     pub color: [f32; 3],
+    /// How it ages, for one an effect made; a scenario's stands for good.
+    pub life: Halo2DecalLife,
     pub bsp: BspIndex,
+    /// The cluster it was cast into ([`NO_CLUSTER`] for none).
     pub cluster: u16,
+    /// Every cluster it is drawn with, its own included.
+    pub clusters: Vec<ClusterReference>,
     pub center: [f32; 3],
     pub radius: f32,
     pub vertices: Vec<Halo2DecalVertex>,
     pub triangles: Vec<[u16; 3]>,
-    /// Collision surfaces the flood clipped.
-    pub surfaces: usize,
-}
-
-/// A point's texture coordinate on a decal: `d` from the decal's centre,
-/// `u` its first axis, `w` = normal × `u`, `half` its half-size. The
-/// image's top (texture v = 0) lies toward `+w` (module docs: the clip's
-/// negated second coordinate, `0x571E70`).
-fn decal_texcoord(d: [f32; 3], u: [f32; 3], w: [f32; 3], half: (f32, f32)) -> [f32; 2] {
-    [0.5 + dot(d, u) / (2.0 * half.0), 0.5 - dot(d, w) / (2.0 * half.1)]
 }
 
 fn xyz(p: RealPoint3d) -> [f32; 3] {
     [p.x, p.y, p.z]
 }
 
-/// The convex clip of `poly` against `dot(p − c, axis) ≤ half` (one side of
-/// the rectangle).
-fn clip(poly: &[[f32; 3]], c: [f32; 3], axis: [f32; 3], half: f32) -> Vec<[f32; 3]> {
-    let mut out = Vec::with_capacity(poly.len() + 2);
-    let n = poly.len();
-    for i in 0..n {
-        let (a, b) = (poly[i], poly[(i + 1) % n]);
-        let (da, db) = (dot(sub(a, c), axis) - half, dot(sub(b, c), axis) - half);
-        if da <= 0.0 {
-            out.push(a);
-        }
-        if (da < 0.0) != (db < 0.0) && (da - db).abs() > 1e-12 {
-            let t = da / (da - db);
-            out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]);
-        }
-    }
-    out
-}
+/// Halo 2's clip to the collision surfaces (MCC Sapien `0x5DE830`,
+/// `0x5E37B0`).
+const CLIP: DecalClip = DecalClip {
+    plane_reach: Some(0.05),
+    refused: CollisionSurface::TWO_SIDED | CollisionSurface::INVISIBLE | CollisionSurface::BREAKABLE | CollisionSurface::CONVEYOR,
+    least_side: Some(0.0001),
+};
 
-/// The surfaces sharing an edge with surface `s`.
-fn neighbours(bsp: &CollisionBspModel, s: u32) -> Vec<u32> {
-    let mut out = Vec::new();
-    let Some(surface) = bsp.surfaces.get(s as usize) else { return out };
-    let first = surface.first_edge;
-    let mut e = first;
-    for _ in 0..1024 {
-        let Some(edge) = bsp.edges.get(e as usize) else { break };
-        let right = edge.right_surface == s as i32;
-        let other = if right { edge.left_surface } else { edge.right_surface };
-        if let Ok(o) = u32::try_from(other) {
-            out.push(o);
-        }
-        e = if right { edge.reverse_edge } else { edge.forward_edge };
-        if e == first {
-            break;
-        }
-    }
-    out
-}
+/// The most clusters a decal is filed under (Sapien `0x5E14B0`).
+const MOST_DECAL_CLUSTERS: usize = 0x200;
 
-fn surface_normal(bsp: &CollisionBspModel, s: u32) -> Option<[f32; 3]> {
-    let surface = bsp.surfaces.get(s as usize)?;
-    let p = bsp.planes.get(surface.plane_index() as usize)?;
-    let n = [p.i, p.j, p.k];
-    Some(if surface.faces_back() { n.map(|c| -c) } else { n })
-}
-
-/// A decal's rectangle on its surface, in its BSP's space.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DecalRectangle {
-    pub center: [f32; 3],
-    pub normal: [f32; 3],
-    pub u: [f32; 3],
-    pub v: [f32; 3],
-    /// Half-sizes along `u` and `v`.
-    pub half: (f32, f32),
-}
-
-/// The flood and clip (module doc) from the hit surface `surface`: each
-/// surface's clipped polygon, and how many surfaces were visited.
-pub fn decal_clip_to_surfaces(bsp: &CollisionBspModel, surface: u32, rect: &DecalRectangle, merge_angle: f32) -> (Vec<Vec<[f32; 3]>>, usize) {
-    let DecalRectangle { center, normal, u, v, half } = *rect;
-    let mut polygons = Vec::new();
-    let mut seen = vec![false; bsp.surfaces.len()];
-    let mut queue = VecDeque::new();
-    let cos = merge_angle.cos();
-    if (surface as usize) < seen.len() {
-        seen[surface as usize] = true;
-        queue.push_back(surface);
-    }
-    let mut visited = 0;
-    while let Some(s) = queue.pop_front() {
-        if visited >= 1024 {
-            break;
-        }
-        visited += 1;
-        let poly: Vec<[f32; 3]> = bsp.surface_polygon(s).into_iter().map(xyz).collect();
-        if poly.len() < 3 {
-            continue;
-        }
-        let mut p = poly;
-        for (axis, h) in [(u, half.0), (u.map(|c| -c), half.0), (v, half.1), (v.map(|c| -c), half.1)] {
-            p = clip(&p, center, axis, h);
-            if p.is_empty() {
-                break;
-            }
-        }
-        if p.len() < 3 {
-            continue;
-        }
-        polygons.push(p);
-        for o in neighbours(bsp, s) {
-            let Some(flag) = seen.get_mut(o as usize) else { continue };
-            if *flag {
-                continue;
-            }
-            *flag = true;
-            if surface_normal(bsp, o).is_some_and(|n| dot(n, normal) >= cos) {
-                queue.push_back(o);
-            }
-        }
-    }
-    (polygons, visited)
-}
-
-/// A recently built decal, for the overlap rejection (`decal globals`' 24
-/// entries, `sub_7D7220` MCC tool `0x7D7220`).
+/// A decal the overlap rejection counts (`decal globals`' 24 entries, MCC
+/// Sapien `0x5E1970`).
 #[derive(Debug, Clone)]
 struct Recent {
     tag: String,
     center: [f32; 3],
     radius: f32,
+    made: f32,
     /// When the entry stops counting: made + the decal's `lifetime` upper
     /// bound, or never for a lifetime of 0.
     expires: f32,
 }
 
-/// The decals built so far, as the overlap rejection reads them (module
-/// doc): the last 24, each counting until its lifetime is over.
+impl Recent {
+    fn overlaps(&self, center: [f32; 3], radius: f32) -> bool {
+        let d = sub(self.center, center);
+        self.radius > 0.0 && dot(d, d).sqrt() < radius + self.radius
+    }
+}
+
+/// The decals the overlap rejection counts (module doc): those of tags with
+/// a `max overlapping count`, each until its lifetime is over.
 #[derive(Debug, Clone, Default)]
-pub struct Halo2DecalRecent(VecDeque<Recent>);
+pub struct Halo2DecalRecent(Vec<Recent>);
+
+impl Halo2DecalRecent {
+    const ENTRIES: usize = 24;
+
+    /// Whether a decal of `definition` may be made about `center` at `now`,
+    /// too few of its tag's overlapping it; one that may is counted, in the
+    /// place of the oldest when every entry is taken (the last of several as
+    /// old).
+    fn admit(&mut self, definition: &Halo2DecalDefinition, center: [f32; 3], now: f32) -> bool {
+        if definition.max_overlapping == 0 {
+            return true;
+        }
+        let tag = definition.tag.path.to_ascii_lowercase();
+        let radius = definition.rejection_radius();
+        let near = self.0.iter().filter(|x| x.expires > now && x.tag == tag && x.overlaps(center, radius)).count();
+        if near >= usize::from(definition.max_overlapping) {
+            return false;
+        }
+        let expires = if definition.lifetime.1 > 0.0 { now + definition.lifetime.1 } else { f32::INFINITY };
+        let entry = Recent { tag, center, radius, made: now, expires };
+        let over = self.0.iter().position(|x| x.expires < now);
+        let oldest = || self.0.iter().enumerate().rev().min_by(|a, b| a.1.made.total_cmp(&b.1.made)).map(|(at, _)| at);
+        match over.or_else(|| if self.0.len() < Self::ENTRIES { None } else { oldest() }) {
+            Some(at) => self.0[at] = entry,
+            None => self.0.push(entry),
+        }
+        true
+    }
+}
 
 /// Where a decal's chain is built: the model the cast met, the surface, the
-/// hit in the model's space, and the instance's transform (none on
-/// structure).
+/// hit in the model's space and in the world, the instance's transform (none
+/// on structure), and the hit's cluster.
 struct DecalSurface<'a> {
     model: &'a CollisionBspModel,
     surface: u32,
     point: [f32; 3],
+    world: [f32; 3],
     transform: Option<RealMatrix4x3>,
+    cluster: Option<u16>,
+}
+
+impl<'a> DecalSurface<'a> {
+    fn on_structure(collision: &'a BspCollision, hit: &BspHit) -> Self {
+        let point = xyz(hit.point);
+        DecalSurface { model: &collision.structure, surface: hit.surface, point, world: point, transform: None, cluster: collision.cluster_of_leaf(hit.leaf) }
+    }
+
+    fn on_instance(collision: &'a BspCollision, hit: &InstanceHit) -> Option<Self> {
+        let instance = collision.instances.instances.iter().find(|x| x.instance == hit.instance)?;
+        let model = collision.instances.definitions.get(usize::from(instance.definition))?.as_ref()?;
+        Some(DecalSurface {
+            model,
+            surface: hit.local.surface,
+            point: xyz(hit.local.point),
+            world: xyz(hit.point),
+            transform: Some(instance.transform),
+            cluster: collision.structure.bsp3d_test_point(hit.point).and_then(|leaf| collision.cluster_of_leaf(leaf)),
+        })
+    }
 }
 
 /// What one chain is built from beside its surface.
 struct DecalChain<'a> {
     head: &'a TagReference,
-    /// The cast's direction in the world, for the aligned rotation.
+    portals: &'a PortalGraph,
+    /// The cast in the world, for the aligned rotation.
     direction: [f32; 3],
     /// The decal radius's factor (`decal_new`'s `a4`, 0 → 1).
     radius_scale: f32,
@@ -398,12 +376,30 @@ struct DecalChain<'a> {
     now: f32,
     scenario_decal: u32,
     bsp: BspIndex,
+    /// The cluster of a decal whose hit is in none.
     cluster: u16,
 }
 
-/// `sub_7D6FA0` (MCC tool `0x7D6FA0`): each decal of the chain from
-/// `chain.head` on `on`, rejected by overlap, rotated, sized and coloured
-/// (module doc).
+/// The random draws a decal is made from, which `geometry inherited by next
+/// decal in chain` hands to the next tag: the draws, not what this tag's
+/// bounds made of them (MCC Sapien `0x5E1970`, `0x5E2CD0`).
+#[derive(Debug, Clone, Copy, Default)]
+struct DecalRolls {
+    angle: f32,
+    sequence: i32,
+    radius: f32,
+    lifetime: f32,
+    decay: f32,
+    color: f32,
+}
+
+/// `bounds` at `roll` of the way.
+fn along(bounds: (f32, f32), roll: f32) -> f32 {
+    (bounds.1 - bounds.0) * roll + bounds.0
+}
+
+/// MCC Sapien `0x5E16F0`: each decal of the chain from `chain.head` on `on`
+/// (module doc), in the order the game draws its randoms.
 fn decal_chain_on(
     on: &DecalSurface<'_>,
     chain: &DecalChain<'_>,
@@ -412,132 +408,113 @@ fn decal_chain_on(
     recent: &mut Halo2DecalRecent,
 ) -> Vec<Halo2DecalMesh> {
     let mut out = Vec::new();
-    let Some(normal) = surface_normal(on.model, on.surface) else { return out };
-    let dir = chain.direction;
-    // The direction in the model's space, for the aligned rotation.
-    let local_dir = match &on.transform {
+    let Some((normal, _)) = surface_plane(on.model, on.surface as usize) else { return out };
+    // The cast in the model's space, for the aligned rotation.
+    let direction = match &on.transform {
         Some(m) => {
-            let (_, d) = to_local(m, on.point, dir);
+            let (_, d) = to_local(m, on.world, chain.direction);
             [d.i, d.j, d.k]
         }
-        None => dir,
+        None => chain.direction,
     };
-    let center = on.point;
-    let world_center = match &on.transform {
-        Some(m) => to_world(m, center),
-        None => center,
-    };
-    let mut tag = Some(chain.head.clone());
-    let mut guard = 0;
-    while let Some(r) = tag.take() {
-        guard += 1;
-        if guard > 16 {
+    let cluster = on.cluster.unwrap_or(chain.cluster);
+    let mut rolls = DecalRolls::default();
+    let mut inherited = false;
+    let mut next = Some(chain.head);
+    for _ in 0..16 {
+        let Some(tag) = next else { break };
+        let Some(def) = definitions.get(&tag.path.to_ascii_lowercase()) else { break };
+        if !recent.admit(def, on.world, chain.now) {
             break;
         }
-        let key = r.path.to_ascii_lowercase();
-        let Some(def) = definitions.get(&key) else { break };
-        tag.clone_from(&def.next);
-        // Overlap rejection among the last 24 still counting.
-        if def.max_overlapping != 0 {
-            let reject = if def.radius_overlap_rejection == 0.0 { 1.0 } else { def.radius_overlap_rejection };
-            let count = recent
-                .0
-                .iter()
-                .filter(|x| x.expires > chain.now && x.tag == key && dot(sub(x.center, world_center), sub(x.center, world_center)).sqrt() < def.radius.1 * reject + x.radius)
-                .count();
-            if count >= def.max_overlapping.max(0) as usize {
-                continue;
-            }
-        }
-        // Rotation about the normal.
-        let projected = sub(local_dir, normal.map(|c| c * dot(local_dir, normal)));
-        let aligned = def.no_random_rotation && dot(local_dir, normal) < 0.0 && dot(projected, projected) > 1e-8;
-        let reference = if normal[2].abs() < 0.99 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
-        let base_u = unit_above_or_unchanged(cross(reference, normal), 1e-6);
-        let base_v = cross(normal, base_u);
-        let (u, w) = if aligned {
-            let u = unit_above_or_unchanged(projected, 1e-6);
-            (u, cross(normal, u))
+        let basis = if def.no_random_rotation && dot(direction, normal) < -0.0001 {
+            DecalBasis::turned(cross(normal, direction), 0.0, -1.0, normal, on.point)
         } else {
-            let a = rng.real() * std::f32::consts::TAU;
-            let (s, c) = a.sin_cos();
-            let u = [0, 1, 2].map(|k| base_u[k] * c + base_v[k] * s);
-            (u, cross(normal, u))
-        };
-        let radius = (def.radius.0 + (def.radius.1 - def.radius.0) * rng.real()) * chain.radius_scale;
-        let t = rng.real();
-        let color = [0, 1, 2].map(|k| def.color.0[k] + (def.color.1[k] - def.color.0[k]) * t);
-        let half = (radius, if def.preserve_aspect { radius * def.aspect } else { radius });
-        let rect = DecalRectangle { center, normal, u, v: w, half };
-        let (polygons, surfaces) = decal_clip_to_surfaces(on.model, on.surface, &rect, def.merge_angle());
-        if polygons.is_empty() {
-            continue;
-        }
-        // Push a small patch off the surface.
-        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for p in polygons.iter().flatten() {
-            for k in 0..3 {
-                lo[k] = lo[k].min(p[k]);
-                hi[k] = hi[k].max(p[k]);
+            if !inherited {
+                rolls.angle = rng.real(0.0, TAU);
             }
+            let angle = f64::from(rolls.angle);
+            DecalBasis::turned(perpendicular(normal), angle.sin() as f32, angle.cos() as f32, normal, on.point)
+        };
+        // The game's range stops short of the last sequence.
+        let last = def.sheet.sequences.len() as i16 - 1;
+        if last >= 0 && !inherited {
+            rolls.sequence = rng.range(last);
         }
-        let push = if (0..3).all(|k| hi[k] - lo[k] < 0.5) { 1.0 / 256.0 } else { 0.0 };
-        let mut mesh = Halo2DecalMesh {
+        if !inherited {
+            rolls.radius = rng.real(0.0, 1.0);
+        }
+        let radius = along(def.radius, rolls.radius) * chain.radius_scale;
+        let ([u0, u1, v0, v1], extent, bitmap_index) = def.sheet.extent(def.preserve_aspect, rolls.sequence.min(i32::from(last)).max(0), radius);
+        let geometry = decal_geometry(on.model, on.surface as usize, basis, extent, radius, def.kind, CLIP);
+        if geometry.polygons.is_empty() {
+            break;
+        }
+        if !inherited {
+            rolls.lifetime = rng.real(0.0, 1.0);
+            rolls.decay = rng.real(0.0, 1.0);
+            rolls.color = rng.real(0.0, 1.0);
+        }
+        // Its farthest vertex from the hit, squared.
+        let mut reach = 0.0f32;
+        let vertices = geometry
+            .vertices
+            .iter()
+            .map(|&(p, t)| {
+                let p = plus(p, geometry.lift);
+                let d = sub(p, on.point);
+                reach = reach.max(dot(d, d));
+                Halo2DecalVertex {
+                    position: on.transform.as_ref().map_or(p, |m| to_world(m, p)),
+                    texcoord: [((u1 - u0) * t[0] + u0).clamp(0.0, 1.0), ((v1 - v0) * t[1] + v0).clamp(0.0, 1.0)],
+                }
+            })
+            .collect();
+        let mut triangles: Vec<[u16; 3]> = Vec::new();
+        for &(first, count, facing, _) in &geometry.polygons {
+            let corners: Vec<[f32; 3]> = geometry.vertices[first..first + count].iter().map(|v| v.0).collect();
+            let (fan, _) = halo1_decal_polygon_fan(&corners, facing);
+            // Halo CE's fan of an even polygon ends on an empty triangle.
+            triangles.extend(fan.as_chunks::<3>().0.iter().filter(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]).map(|t| t.map(|i| (first as u32 + i) as u16)));
+        }
+        let color = rgb_colors_interpolate_halo2(def.color_interpolation, def.color.0, def.color.1, rolls.color);
+        let clusters = if cluster == NO_CLUSTER {
+            Vec::new()
+        } else {
+            structure_clusters_in_sphere(chain.portals, ClusterReference { bsp: chain.bsp, cluster }, engine_point(on.point), reach.sqrt(), MOST_DECAL_CLUSTERS)
+        };
+        out.push(Halo2DecalMesh {
             scenario_decal: chain.scenario_decal,
-            definition: r,
+            definition: tag.clone(),
             layer: def.layer,
-            color,
+            bitmap_index,
+            // As the game's color bytes hold it (Sapien `0x5C7E40`).
+            color: color.map(|c| (c * 255.0).trunc() / 255.0),
+            life: Halo2DecalLife { lifetime: along(def.lifetime, rolls.lifetime), decay: along(def.decay_time, rolls.decay) },
             bsp: chain.bsp,
-            cluster: chain.cluster,
-            center: world_center,
+            cluster,
+            clusters,
+            center: on.world,
             radius,
-            surfaces,
-            ..Halo2DecalMesh::default()
-        };
-        for poly in &polygons {
-            let base = mesh.vertices.len() as u16;
-            for p in poly {
-                let q = [p[0] + normal[0] * push, p[1] + normal[1] * push, p[2] + normal[2] * push];
-                let d = sub(q, center);
-                // The second coordinate runs against `w` (normal × u): the
-                // clip negates it (`0x571E70`: `s = (m132·x − m128·y)·k`,
-                // `t = −(m124·x − m120·y)·k`), so a sign reads upright —
-                // without it every decal was mirrored top to bottom.
-                let texcoord = decal_texcoord(d, u, w, half);
-                let position = match &on.transform {
-                    Some(m) => to_world(m, q),
-                    None => q,
-                };
-                mesh.vertices.push(Halo2DecalVertex { position, texcoord });
-            }
-            for k in 1..poly.len() as u16 - 1 {
-                mesh.triangles.push([base, base + k, base + k + 1]);
-            }
-        }
-        let expires = if def.lifetime.1 > 0.0 { chain.now + def.lifetime.1 } else { f32::INFINITY };
-        recent.0.push_back(Recent { tag: key, center: mesh.center, radius: def.radius.1 * if def.radius_overlap_rejection == 0.0 { 1.0 } else { def.radius_overlap_rejection }, expires });
-        if recent.0.len() > 24 {
-            recent.0.pop_front();
-        }
-        out.push(mesh);
+            vertices,
+            triangles,
+        });
+        inherited = def.geometry_inherited_by_next;
+        next = def.next.as_ref();
     }
     out
 }
 
 /// What a cast from `start` along `v` (its length the reach) meets in
 /// `collision`: the nearer of the structure and an instance, as the surface
-/// a chain is built on, the world hit point, and the instance met.
-fn decal_cast(collision: &crate::physics::collisions::BspCollision, start: RealPoint3d, v: RealVector3d) -> Option<(DecalSurface<'_>, [f32; 3], Option<u16>)> {
+/// a chain is built on, and the instance met.
+fn decal_cast(collision: &BspCollision, start: RealPoint3d, v: RealVector3d) -> Option<(DecalSurface<'_>, Option<u16>)> {
     let flags = CollisionTestFlags::front_facing();
     let structure_hit = collision.structure.test_vector(start, v, 1.0, flags);
     let instance_hit = collision.instances.test_vector(start, v, structure_hit.map_or(1.0, |h| h.t), flags);
     match (structure_hit, instance_hit) {
-        (_, Some(ih)) => {
-            let inst = collision.instances.instances.iter().find(|x| x.instance == ih.instance)?;
-            let Some(Some(model)) = collision.instances.definitions.get(usize::from(inst.definition)) else { return None };
-            Some((DecalSurface { model, surface: ih.local.surface, point: xyz(ih.local.point), transform: Some(inst.transform) }, xyz(ih.point), Some(ih.instance)))
-        }
-        (Some(h), None) => Some((DecalSurface { model: &collision.structure, surface: h.surface, point: xyz(h.point), transform: None }, xyz(h.point), None)),
+        (_, Some(hit)) => Some((DecalSurface::on_instance(collision, &hit)?, Some(hit.instance))),
+        (Some(hit), None) => Some((DecalSurface::on_structure(collision, &hit), None)),
         (None, None) => None,
     }
 }
@@ -552,10 +529,11 @@ pub fn halo2_runtime_decals(level: &Level, definitions: &HashMap<String, Halo2De
             let dir = rd.direction;
             let start = RealPoint3d { x: rd.position.x - 0.01 * dir[0], y: rd.position.y - 0.01 * dir[1], z: rd.position.z - 0.01 * dir[2] };
             let v = RealVector3d { i: dir[0], j: dir[1], k: dir[2] };
-            let Some((on, _, _)) = decal_cast(collision, start, v) else { continue };
-            let mut rng = DecalRandom::seeded(rd.position);
-            let chain = DecalChain { head: &rd.definition, direction: dir, radius_scale: 1.0, now: 0.0, scenario_decal: rd.scenario_decal, bsp: b.index, cluster: rd.cluster };
-            out.extend(decal_chain_on(&on, &chain, definitions, &mut rng, &mut recent));
+            let Some((on, _)) = decal_cast(collision, start, v) else { continue };
+            let mut rng = DecalRandom::seeded(xyz(rd.position));
+            let chain = DecalChain { head: &rd.definition, portals: &level.portals, direction: dir, radius_scale: 1.0, now: 0.0, scenario_decal: rd.scenario_decal, bsp: b.index, cluster: rd.cluster };
+            // A scenario's decal is permanent.
+            out.extend(decal_chain_on(&on, &chain, definitions, &mut rng, &mut recent).into_iter().map(|mesh| Halo2DecalMesh { life: Halo2DecalLife::default(), ..mesh }));
         }
     }
     out
@@ -614,15 +592,14 @@ pub fn halo2_effect_decal_new(
     let start = [0, 1, 2].map(|k| origin[k] - unit[k] * 0.01);
     let point = |p: [f32; 3]| RealPoint3d { x: p[0], y: p[1], z: p[2] };
     let vector = |v: [f32; 3]| RealVector3d { i: v[0], j: v[1], k: v[2] };
-    let Some((bsp, _)) = level.collision.leaf_at(level.active, point(start)) else { return out };
+    let Some((bsp, leaf)) = level.collision.leaf_at(level.active, point(start)) else { return out };
     let Some(collision) = level.collision.bsp(bsp) else { return out };
-    let cluster_of = |p: [f32; 3]| {
-        level.collision.leaf_at(level.active, point(p)).and_then(|(b, leaf)| level.collision.bsp(b)?.cluster_of_leaf(leaf)).unwrap_or(u16::MAX)
-    };
+    let cluster = collision.cluster_of_leaf(leaf).unwrap_or(NO_CLUSTER);
     let radius_scale = if request.radius_modifier == 0.0 { 1.0 } else { request.radius_modifier };
-    let chain = |direction: [f32; 3], at: [f32; 3]| DecalChain { head: &request.definition, direction, radius_scale, now: request.time, scenario_decal: u32::MAX, bsp, cluster: cluster_of(at) };
-    let Some((on, hit, met)) = decal_cast(collision, point(start), vector(velocity)) else { return out };
-    out.extend(decal_chain_on(&on, &chain(unit, hit), definitions, rng, recent));
+    let chain = |direction: [f32; 3]| DecalChain { head: &request.definition, portals: &level.portals, direction, radius_scale, now: request.time, scenario_decal: u32::MAX, bsp, cluster };
+    let Some((on, met)) = decal_cast(collision, point(start), vector(velocity)) else { return out };
+    let hit = on.world;
+    out.extend(decal_chain_on(&on, &chain(velocity), definitions, rng, recent));
     if head.radius.1 * 2.0 <= 0.2 {
         return out;
     }
@@ -654,17 +631,15 @@ pub fn halo2_effect_decal_new(
         if ih.instance != inst.instance {
             continue;
         }
-        let Some(Some(model)) = collision.instances.definitions.get(usize::from(inst.definition)) else { continue };
-        let on = DecalSurface { model, surface: ih.local.surface, point: xyz(ih.local.point), transform: Some(inst.transform) };
-        out.extend(decal_chain_on(&on, &chain(toward, xyz(ih.point)), definitions, rng, recent));
+        let Some(on) = DecalSurface::on_instance(collision, &ih) else { continue };
+        out.extend(decal_chain_on(&on, &chain(toward), definitions, rng, recent));
     }
     if met.is_some() {
         for axis in NEARBY_STRUCTURE_AXES {
             let from = [0, 1, 2].map(|k| hit[k] + axis[k] * 0.01);
             let toward = axis.map(|c| c * 2.0 * reach);
             let Some(h) = collision.structure.test_vector(point(from), vector(toward), 1.0, flags) else { continue };
-            let on = DecalSurface { model: &collision.structure, surface: h.surface, point: xyz(h.point), transform: None };
-            let made = decal_chain_on(&on, &chain(toward, xyz(h.point)), definitions, rng, recent);
+            let made = decal_chain_on(&DecalSurface::on_structure(collision, &h), &chain(toward), definitions, rng, recent);
             if !made.is_empty() {
                 out.extend(made);
                 break;
@@ -677,11 +652,11 @@ pub fn halo2_effect_decal_new(
 // Effects' decals in a level (from Baboon's next/games/halo2/effect_decals,
 // H2-FX-AUDIT): the decals the started effects' `decal` parts make on the
 // level clock (`effect_generate_part` MCC halo2_mcc_tool `0x7CEB90` →
-// `decal_new` `0x7D54C0`), placed by [`halo2_effect_decal_new`]. MCC does not
-// fade or age a decal (`sub_7D8580` stores the `lifetime` and `decay time`
-// rolls and no reader takes them); `[deviation]` here a decal stands until
-// [`MOST_DECALS`] newer ones have been made, and passes are made for the
-// first [`EFFECT_DECAL_HORIZON`] seconds of the level clock.
+// `decal_new` `0x7D54C0`), placed by [`halo2_effect_decal_new`]. Each stands
+// for its lifetime ([`Halo2DecalLife`]); `[deviation]` when [`MOST_DECALS`]
+// stand the oldest gives way to a new one, and passes are made for the first
+// [`EFFECT_DECAL_HORIZON`] seconds of the level clock, a part's first
+// [`MOST_DECALS`] at most.
 
 /// The decal array's datums (`decals_initialize` `0x7DA090`: `0x400`).
 pub const MOST_DECALS: usize = 0x400;
@@ -696,9 +671,11 @@ const DECAL_STREAM_SEED: u32 = 0x0DEC_A15E;
 #[derive(Debug, Clone)]
 pub struct H2LevelEffectDecal {
     pub mesh: Halo2DecalMesh,
-    /// Level clock seconds it is made at, and gives way at (infinite: never).
+    /// Level clock seconds it is made at, and is gone at (infinite: never).
     pub born: f32,
     pub dies: f32,
+    /// Which of the parts given made it.
+    pub part: usize,
 }
 
 /// One object's decal part as the level places it.
@@ -711,10 +688,22 @@ pub struct H2DecalPartAt<'a> {
     pub scale: [f32; 2],
 }
 
-/// When each of `borns` (sorted) gives way: when the [`MOST_DECALS`]th
-/// newer one is made.
-pub fn effect_decal_windows(borns: &[f32]) -> Vec<f32> {
-    (0..borns.len()).map(|i| borns.get(i + MOST_DECALS).copied().unwrap_or(f32::INFINITY)).collect()
+/// When each of `made` (its birth and its lifetime, 0 for good; in the order
+/// made) is gone: at the end of its lifetime, or before it when one more is
+/// made with [`MOST_DECALS`] standing and it is the oldest of them.
+pub fn effect_decal_windows(made: &[(f32, f32)]) -> Vec<f32> {
+    let mut dies: Vec<f32> = made.iter().map(|&(born, lifetime)| if lifetime > 0.0 { born + lifetime } else { f32::INFINITY }).collect();
+    let mut standing: VecDeque<usize> = VecDeque::new();
+    for (at, &(born, _)) in made.iter().enumerate() {
+        standing.retain(|&i| dies[i] > born);
+        if standing.len() == MOST_DECALS
+            && let Some(oldest) = standing.pop_front()
+        {
+            dies[oldest] = born;
+        }
+        standing.push_back(at);
+    }
+    dies
 }
 
 /// Every decal `parts` make over the horizon (module doc), with the decal
@@ -728,9 +717,9 @@ pub fn place_effect_decals(level: &Level, definitions: &HashMap<String, Halo2Dec
         }
     }
     passes.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    let mut random = DecalRandom::from_seed(DECAL_STREAM_SEED);
+    let mut random = DecalRandom(DECAL_STREAM_SEED);
     let mut recent = Halo2DecalRecent::default();
-    let mut made: Vec<(f32, Halo2DecalMesh)> = Vec::new();
+    let mut made: Vec<(f32, usize, Halo2DecalMesh)> = Vec::new();
     for (born, at, pass) in passes {
         let H2DecalPartAt { part, transform, rows, scale } = &parts[at];
         let (position, forward) = crate::render::render_view::posed_on(part.node, part.position, part.forward, *rows);
@@ -744,10 +733,10 @@ pub fn place_effect_decals(level: &Level, definitions: &HashMap<String, Halo2Dec
             radius_modifier: roll.radius_modifier,
             time: born,
         };
-        made.extend(halo2_effect_decal_new(level, definitions, &request, &mut random, &mut recent).into_iter().map(|mesh| (born, mesh)));
+        made.extend(halo2_effect_decal_new(level, definitions, &request, &mut random, &mut recent).into_iter().map(|mesh| (born, at, mesh)));
     }
-    let borns: Vec<f32> = made.iter().map(|(born, _)| *born).collect();
-    made.into_iter().zip(effect_decal_windows(&borns)).map(|((born, mesh), dies)| H2LevelEffectDecal { mesh, born, dies }).collect()
+    let lives: Vec<(f32, f32)> = made.iter().map(|(born, _, mesh)| (*born, mesh.life.lifetime)).collect();
+    made.into_iter().zip(effect_decal_windows(&lives)).map(|((born, part, mesh), dies)| H2LevelEffectDecal { mesh, born, dies, part }).collect()
 }
 
 #[cfg(test)]
@@ -764,53 +753,198 @@ mod tests {
         assert!((e[0] + 1.0).abs() < 1e-5 && e[2] == 0.0);
     }
 
-    #[test]
-    fn a_decal_reads_upright_and_left_to_right() {
-        // On a wall facing +y, u = +x (right) and w = normal × u = +z (up):
-        // the image's top row (v = 0) is at the top, its left column (u = 0)
-        // at the left.
-        let (u, w) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
-        assert_eq!(decal_texcoord([0.0, 0.0, 1.0], u, w, (1.0, 1.0)), [0.5, 0.0], "top edge → v 0");
-        assert_eq!(decal_texcoord([0.0, 0.0, -1.0], u, w, (1.0, 1.0)), [0.5, 1.0], "bottom edge → v 1");
-        assert_eq!(decal_texcoord([-1.0, 0.0, 0.0], u, w, (1.0, 1.0)), [0.0, 0.5], "left edge → u 0");
+    /// A postprocessed `decal` tag at `path`, a quarter of a unit in radius.
+    fn definition(path: &str) -> Halo2DecalDefinition {
+        Halo2DecalDefinition { tag: TagReference { group: None, path: path.to_owned() }, radius: (0.25, 0.25), ..Halo2DecalDefinition::default() }.postprocessed()
     }
 
+    /// `definitions` chained in order.
+    fn chained(definitions: &[Halo2DecalDefinition]) -> Vec<Halo2DecalDefinition> {
+        let next = definitions.iter().skip(1).map(|d| Some(d.tag.clone())).chain([None]);
+        definitions.iter().zip(next).map(|(d, next)| Halo2DecalDefinition { next, ..d.clone() }).collect()
+    }
+
+    /// The first of `definitions` cast along `direction` onto the middle of
+    /// the unit floor, in cluster 0 of `portals`.
+    fn place(definitions: &[Halo2DecalDefinition], direction: [f32; 3], portals: &PortalGraph, recent: &mut Halo2DecalRecent) -> Vec<Halo2DecalMesh> {
+        let model = crate::physics::collision_bsp::tests::floor();
+        let middle = [0.5, 0.5, 0.0];
+        let on = DecalSurface { model: &model, surface: 0, point: middle, world: middle, transform: None, cluster: Some(0) };
+        let chain = DecalChain { head: &definitions[0].tag, portals, direction, radius_scale: 1.0, now: 0.0, scenario_decal: 7, bsp: 0, cluster: NO_CLUSTER };
+        let by_path: HashMap<String, Halo2DecalDefinition> = definitions.iter().map(|d| (d.tag.path.clone(), d.clone())).collect();
+        decal_chain_on(&on, &chain, &by_path, &mut DecalRandom(1), recent)
+    }
+
+    fn place_alone(definitions: &[Halo2DecalDefinition], direction: [f32; 3]) -> Vec<Halo2DecalMesh> {
+        place(definitions, direction, &PortalGraph::default(), &mut Halo2DecalRecent::default())
+    }
+
+    const DOWN: [f32; 3] = [0.0, 0.0, -1.0];
+
+    /// A decal without a random rotation runs left to right along its cast
+    /// over the surface and reads upright from in front of it; it faces off
+    /// the surface and stands clear of it.
     #[test]
-    fn clip_keeps_the_inside() {
-        let square = vec![[-2.0, -2.0, 0.0], [2.0, -2.0, 0.0], [2.0, 2.0, 0.0], [-2.0, 2.0, 0.0]];
-        let mut p = square;
-        for (axis, h) in [([1.0, 0.0, 0.0], 1.0), ([-1.0, 0.0, 0.0], 1.0), ([0.0, 1.0, 0.0], 0.5), ([0.0, -1.0, 0.0], 0.5)] {
-            p = clip(&p, [0.0; 3], axis, h);
+    fn a_decal_reads_upright_along_its_cast() {
+        let sign = Halo2DecalDefinition { no_random_rotation: true, kind: 3, ..definition("sign") };
+        let made = place_alone(&[sign], [0.6, 0.0, -0.8]);
+        assert_eq!((made.len(), made[0].vertices.len(), made[0].triangles.len()), (1, 4, 2));
+        for v in &made[0].vertices {
+            let [x, y, z] = v.position;
+            assert!((v.texcoord[0] - (x - 0.25) * 2.0).abs() < 1e-5, "left to right along the cast: {v:?}");
+            assert!((v.texcoord[1] - (0.75 - y) * 2.0).abs() < 1e-5, "its top to the left of the cast: {v:?}");
+            assert!((z - 2.0 / 256.0).abs() < 1e-6, "off its surface, and the whole decal again: {v:?}");
         }
-        assert_eq!(p.len(), 4);
-        for q in &p {
-            assert!(q[0].abs() <= 1.0 + 1e-6 && q[1].abs() <= 0.5 + 1e-6);
+        for t in &made[0].triangles {
+            let [a, b, c] = t.map(|i| made[0].vertices[usize::from(i)].position);
+            assert!(cross(sub(b, a), sub(c, a))[2] > 0.0, "facing up");
         }
-        // A polygon wholly outside clips to nothing.
-        let far = vec![[5.0, 5.0, 0.0], [6.0, 5.0, 0.0], [6.0, 6.0, 0.0]];
-        assert!(clip(&far, [0.0; 3], [1.0, 0.0, 0.0], 1.0).is_empty());
+        assert_eq!(made[0].color, [1.0; 3], "a tag with no color set is white");
     }
 
+    /// The randoms are the game's, drawn in its order: the rotation, the
+    /// sequence (never the last), the radius, and once the decal is clipped
+    /// its lifetime, decay and color.
     #[test]
-    fn generator_is_deterministic_per_position() {
-        let p = RealPoint3d { x: 1.0, y: 2.0, z: 3.0 };
-        let (mut a, mut b) = (DecalRandom::seeded(p), DecalRandom::seeded(p));
-        assert_eq!(a.real(), b.real());
-        let mut c = DecalRandom::seeded(RealPoint3d { x: 1.5, y: 2.0, z: 3.0 });
-        assert_ne!(DecalRandom::seeded(p).real(), c.real());
-        let r = a.real();
-        assert!((0.0..1.0).contains(&r));
+    fn a_decal_draws_its_randoms_in_the_games_order() {
+        let sheet = DecalSheet { sequences: vec![Vec::new(); 3], ..DecalSheet::default() };
+        let tag = Halo2DecalDefinition { radius: (0.1, 0.2), lifetime: (2.0, 4.0), decay_time: (1.0, 3.0), color: ([0.0; 3], [1.0, 0.5, 0.25]), sheet, ..definition("glow") };
+        let made = place_alone(&[tag], DOWN);
+        let mut random = DecalRandom(1);
+        random.real(0.0, TAU);
+        random.range(2);
+        assert_eq!(made[0].radius, along((0.1, 0.2), random.real(0.0, 1.0)));
+        assert_eq!(made[0].life.lifetime, along((2.0, 4.0), random.real(0.0, 1.0)));
+        assert_eq!(made[0].life.decay, along((1.0, 3.0), random.real(0.0, 1.0)));
+        assert!((made[0].color[0] - random.real(0.0, 1.0)).abs() <= 1.0 / 255.0);
+        assert_eq!(random.range(1), 0, "of two sequences, always the first");
     }
 
-    /// A decal gives way when the 1,024th newer one is made; fewer than that
-    /// leave every one standing (the control).
+    /// `geometry inherited by next decal in chain` hands the rolls on, so the
+    /// next tag's bounds give its own radius at the same place along them; a
+    /// chain without it rolls again (the control).
     #[test]
-    fn halo2_effect_decals_give_way_to_the_newest_thousand() {
-        let borns: Vec<f32> = (0..MOST_DECALS + 3).map(|i| i as f32).collect();
-        let dies = effect_decal_windows(&borns);
+    fn a_chained_decal_takes_the_rolls_it_inherits() {
+        let glow = Halo2DecalDefinition { radius: (0.1, 0.2), ..definition("glow") };
+        let scorch = Halo2DecalDefinition { radius: (0.2, 0.4), ..definition("scorch") };
+        let ratio = |inherited: bool| {
+            let head = Halo2DecalDefinition { geometry_inherited_by_next: inherited, ..glow.clone() };
+            let made = place_alone(&chained(&[head, scorch.clone()]), DOWN);
+            assert_eq!(made.len(), 2);
+            made[1].radius / made[0].radius
+        };
+        assert!((ratio(true) - 2.0).abs() < 1e-5);
+        assert!((ratio(false) - 2.0).abs() > 1e-3);
+    }
+
+    /// The overlap rejection ends the chain at the tag it turns away: the
+    /// tags after it are not made either.
+    #[test]
+    fn a_rejected_decal_ends_its_chain() {
+        let crowded = Halo2DecalDefinition { max_overlapping: 1, ..definition("crowded") };
+        let chain = chained(&[definition("first"), crowded, definition("last")]);
+        let mut recent = Halo2DecalRecent::default();
+        let portals = PortalGraph::default();
+        assert_eq!(place(&chain, DOWN, &portals, &mut recent).len(), 3);
+        let again = place(&chain, DOWN, &portals, &mut recent);
+        assert_eq!(again.iter().map(|d| d.definition.path.as_str()).collect::<Vec<_>>(), ["first"]);
+    }
+
+    /// The rejection counts 24 decals: one whose lifetime is over leaves its
+    /// place, else the oldest gives way, the last of those made together.
+    #[test]
+    fn the_overlap_rejection_counts_the_games_two_dozen() {
+        let sign = Halo2DecalDefinition { max_overlapping: 1, ..definition("sign") };
+        let at = |i: usize| [i as f32 * 10.0, 0.0, 0.0];
+        let mut recent = Halo2DecalRecent::default();
+        for i in 0..24 {
+            assert!(recent.admit(&sign, at(i), 0.0));
+        }
+        assert!(!recent.admit(&sign, at(23), 0.0));
+        assert!(recent.admit(&sign, at(24), 0.0));
+        assert!(!recent.admit(&sign, at(0), 0.0), "the first still counts");
+        assert!(recent.admit(&sign, at(23), 0.0), "the last gave way");
+        let brief = Halo2DecalDefinition { lifetime: (1.0, 1.0), ..sign };
+        let mut recent = Halo2DecalRecent::default();
+        assert!(recent.admit(&brief, at(0), 0.0));
+        assert!(!recent.admit(&brief, at(0), 0.5));
+        assert!(recent.admit(&brief, at(0), 2.0));
+        assert_eq!(recent.0.len(), 1, "in the place of the one that is over");
+    }
+
+    /// A decal is drawn with every cluster its mesh's farthest vertex reaches
+    /// from the hit, a small one with its own only (the control).
+    #[test]
+    fn a_decal_is_drawn_with_the_clusters_it_reaches() {
+        use crate::visibility::visibility_collection::{BspPortals, ClusterPortals, Portal, PortalFlags};
+        let corner = |y: f32, z: f32| RealPoint3d { x: 0.8, y, z };
+        let portal = Portal {
+            back: 0,
+            front: 1,
+            plane: blam_tags::math::RealPlane3d { i: 1.0, j: 0.0, k: 0.0, d: 0.8 },
+            vertices: vec![corner(0.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(0.0, 1.0)],
+            flags: PortalFlags::default(),
+            centroid: corner(0.5, 0.0),
+            radius: 1.2,
+        };
+        let cluster = || ClusterPortals { portals: vec![0], ..ClusterPortals::default() };
+        let portals = PortalGraph { bsps: vec![BspPortals { portals: vec![portal], clusters: vec![cluster(), cluster()], ..BspPortals::default() }], ..PortalGraph::default() };
+        let clusters = |radius: f32| {
+            let tag = Halo2DecalDefinition { radius: (radius, radius), ..definition("scorch") };
+            let made = place(&[tag], DOWN, &portals, &mut Halo2DecalRecent::default());
+            made[0].clusters.iter().map(|c| c.cluster).collect::<Vec<_>>()
+        };
+        // Its corner is a third of a unit away, past the portal.
+        assert_eq!(clusters(0.25), [0, 1]);
+        assert_eq!(clusters(0.1), [0]);
+    }
+
+    /// A surface that faces as the decal does but lies off its plane by more
+    /// than a twentieth of its radius is neither decaled straight nor folded
+    /// onto; Halo CE, which has no such test, decals it (the control). A
+    /// conveyor takes no decal.
+    #[test]
+    fn halo_2_leaves_a_surface_off_the_decals_plane() {
+        use crate::structures::structure_runtime_decals_halo1::tests::{decal_by_the_step, step};
+        let mut bsp = step(0.1);
+        let burn = decal_by_the_step(&bsp, 2, CLIP);
+        assert_eq!((burn.polygons.len(), burn.primary), (2, 1), "the floor and the wall");
+        let angle_only = decal_by_the_step(&bsp, 2, DecalClip { plane_reach: None, ..CLIP });
+        assert_eq!((angle_only.polygons.len(), angle_only.primary), (3, 2));
+        let level = step(0.01);
+        assert_eq!(decal_by_the_step(&level, 2, CLIP).primary, 2, "a ledge near enough is decaled straight");
+        bsp.surfaces[0].flags = CollisionSurface::CONVEYOR;
+        assert_eq!(decal_by_the_step(&bsp, 2, CLIP).primary, 0);
+    }
+
+    /// `decals_update`: a decal keeps its color until the last `decay`
+    /// seconds of its lifetime and fades to nothing at the end of it; one
+    /// with no lifetime, or no decay, keeps it (the control).
+    #[test]
+    fn a_decal_fades_over_the_end_of_its_lifetime() {
+        let life = Halo2DecalLife { lifetime: 10.0, decay: 4.0 };
+        assert_eq!([5.0, 6.0, 8.0, 9.0, 10.0].map(|age| life.alpha(age)), [255, 255, 128, 64, 0]);
+        assert_eq!(Halo2DecalLife { decay: 0.0, ..life }.alpha(9.9), 255);
+        assert_eq!(Halo2DecalLife { lifetime: 0.0, ..life }.alpha(1000.0), 255);
+    }
+
+    /// A decal is gone at the end of its lifetime, and before it when one
+    /// more is made with 1,024 standing; fewer than that leave every one
+    /// standing (the control).
+    #[test]
+    fn halo2_effect_decals_go_with_their_lifetime_or_to_the_newest_thousand() {
+        let lasting: Vec<(f32, f32)> = (0..MOST_DECALS + 3).map(|i| (i as f32, 0.0)).collect();
+        let dies = effect_decal_windows(&lasting);
         assert_eq!(dies[0], MOST_DECALS as f32);
         assert_eq!(dies[2], (MOST_DECALS + 2) as f32);
         assert!(dies[3].is_infinite());
-        assert!(effect_decal_windows(&borns[..10]).iter().all(|d| d.is_infinite()));
+        assert!(effect_decal_windows(&lasting[..10]).iter().all(|d| d.is_infinite()));
+        // One in the way for a second only makes room for another in its turn.
+        let mut mixed = lasting;
+        mixed[1].1 = 1.0;
+        let dies = effect_decal_windows(&mixed);
+        assert_eq!(dies[1], 2.0);
+        assert_eq!((dies[0], dies[2]), ((MOST_DECALS + 1) as f32, (MOST_DECALS + 2) as f32));
+        assert!(dies[3].is_infinite());
     }
 }

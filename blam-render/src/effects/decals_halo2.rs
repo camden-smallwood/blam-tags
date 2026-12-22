@@ -18,12 +18,13 @@
 //!
 //! - **Vertex side** (global vertex shader 3, `decal.vertex_shader`): the
 //!   world position through the view, the decal UV in `TEXCOORD0`, the
-//!   decal's colour (c202, rgba) in `COLOR0`; the depth bias −1e-4 (window
-//!   depth, GL's sign; reversed depth moves it up). Written here in WGSL
+//!   decal's colour (c202, rgba; its alpha fades an effect's decal at the
+//!   end of its life, [`Halo2DecalLife`]) in `COLOR0`. Written here in WGSL
 //!   (the tag's HLSL reads the engine's constant bank, not reduced): the
 //!   outputs are the table's.
 //! - **State**: the bitmap linear with mips, clamped; colour writes RGB only;
-//!   depth `LESSEQUAL` (reversed: `GreaterEqual`), no depth write; `cull
+//!   depth `LESSEQUAL` (reversed: `GreaterEqual`), no depth write, the depth
+//!   bias [`DECAL_DEPTH_BIAS`]; `cull
 //!   CCW`, the structure's own culling (`CullKey::BACK`, as the object and
 //!   structure passes map D3D's CCW cull). The level gate checks that H2-E's
 //!   fans are wound as the structure's triangles are (`winding`).
@@ -34,14 +35,16 @@ use crate::rasterizer::rasterizer_vertex_definitions::position_texcoord_layout;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use blam_sim::structures::structure_runtime_decals_halo2::Halo2DecalMesh;
+use blam_sim::structures::structure_runtime_decals_halo2::{Halo2DecalLife, Halo2DecalMesh};
 
 use crate::render::views::render_player_view_halo2::entries;
 use crate::render::screen_postprocess_halo2::H2ScreenStage;
 use crate::render::screen_postprocess_halo2::screen_stage;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
+use crate::render_methods::render_method_submit_halo2::h2_depth_bias;
 use blam_sim::render::render_view::View;
+use blam_sim::render_methods::render_state_dx9::Dx9DepthBias;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CompareKey;
 use crate::rasterizer::rasterizer_states::CullKey;
@@ -99,17 +102,19 @@ pub fn decal_state(layer: u8) -> PassState {
         depth_write: false,
         depth_compare: CompareKey::new(compare),
         cull: CullKey::BACK,
+        bias: h2_depth_bias(DECAL_DEPTH_BIAS),
         write_mask: [rgb, 0, 0, 0],
         ..PassState::default()
     }
 }
 
-/// The decal's window depth bias (GL's sign), as the vertex stage applies
-/// it: reversed depth moves the other way.
-pub const DECAL_DEPTH_BIAS: f32 = -1e-4;
+/// What the game draws its decals and its decorators at, whatever a
+/// decorator's shader adds (Halo 2 MCC Sapien 0xA70B40, 0xAA8BE0).
+pub const DECAL_DEPTH_BIAS: Dx9DepthBias = Dx9DepthBias { offset: -1e-4, slope_scale: 0.0 };
 
 /// The vertex stage for a pixel shader of `rows` `cb0` rows: its block is
-/// those rows, then the view-projection, the colour and `misc.x` the bias.
+/// those rows, then the view-projection, the colour and `window`: when the
+/// decal is born and dies, and the clock.
 pub fn decal_vertex_stage(rows: u32) -> ShaderStage {
     let pad = if rows > 0 { format!("    pixel_rows: array<vec4<f32>, {rows}>,\n") } else { String::new() };
     let mut outputs = String::new();
@@ -122,7 +127,7 @@ pub fn decal_vertex_stage(rows: u32) -> ShaderStage {
         r#"struct DecalBlock {{
 {pad}    view_projection: mat4x4<f32>,
     color: vec4<f32>,
-    misc: vec4<f32>,
+    window: vec4<f32>,
 }}
 @group(0) @binding(0) var<uniform> decal: DecalBlock;
 
@@ -142,10 +147,9 @@ struct VsOut {{
 fn vs_h2_decal(v: VsIn) -> VsOut {{
     var out: VsOut;
     var clip = decal.view_projection * vec4<f32>(v.position, 1.0);
-    clip.z = clip.z - decal.misc.x * clip.w;
     clip.y = -clip.y;
-    // An effect's decal stands from misc.y to misc.z of the clock (misc.w).
-    if (decal.misc.w < decal.misc.y || decal.misc.w >= decal.misc.z) {{
+    // An effect's decal stands from window.x to window.y of the clock (window.z).
+    if (decal.window.z < decal.window.x || decal.window.z >= decal.window.y) {{
         clip = vec4<f32>(0.0, 0.0, -2.0, 1.0);
     }}
     out.position = clip;
@@ -172,10 +176,17 @@ pub struct H2DecalMaterial {
     /// When it stands, level clock seconds (an effect's decal, H2-FX-AUDIT;
     /// a scenario decal always does).
     window: [f32; 2],
+    /// How it fades before its window ends.
+    life: Halo2DecalLife,
 }
 
 /// A decal that always stands.
 pub const ALWAYS: [f32; 2] = [-1.0e30, 1.0e30];
+
+/// `color` as a decal of `life` is drawn in it at `age`.
+fn color_at([r, g, b, a]: [f32; 4], life: Halo2DecalLife, age: f32) -> [f32; 4] {
+    [r, g, b, a * (f32::from(life.alpha(age)) / 255.0)]
+}
 
 impl H2DecalMaterial {
     /// `layer`'s pass from `library` sampling `bitmap`, in `color`.
@@ -203,20 +214,21 @@ impl H2DecalMaterial {
             state: decal_state(layer),
         };
         let textures = stage.texture_slots.iter().map(|_| bitmap.clone()).collect();
-        Ok(Self { entry, stage, vertex, pass_ref, textures, constants, color, window: ALWAYS })
+        Ok(Self { entry, stage, vertex, pass_ref, textures, constants, color, window: ALWAYS, life: Halo2DecalLife::default() })
     }
 
-    /// It stands from `born` to `dies` on the level clock (an effect's
-    /// decal, `games::halo2::effect_decals`).
-    pub fn with_window(self, born: f32, dies: f32) -> Self {
-        Self { window: [born, dies.min(ALWAYS[1])], ..self }
+    /// It stands from `born` to `dies` on the level clock, aging by `life`
+    /// (an effect's decal, `games::halo2::effect_decals`).
+    pub fn with_window(self, born: f32, dies: f32, life: Halo2DecalLife) -> Self {
+        Self { window: [born, dies.min(ALWAYS[1])], life, ..self }
     }
 
     /// The whole block for a draw from `view` at the clock's `time`.
     pub fn block_for(&self, view: &View, time: f32) -> Vec<u8> {
         let mut bytes = self.constants.clone();
         let [born, dies] = self.window;
-        for value in view.view_projection().iter().flatten().chain(&self.color).chain(&[DECAL_DEPTH_BIAS, born, dies, time]) {
+        let color = color_at(self.color, self.life, time - born);
+        for value in view.view_projection().iter().flatten().chain(&color).chain(&[born, dies, time, 0.0]) {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes
@@ -306,6 +318,10 @@ mod tests {
         assert!(!decal_state(0).depth_write && decal_state(0).write_mask[0] == 0x7, "RGB only, no depth write");
         assert!(decal_state(6).blend[0].state().is_none());
         assert_eq!(decal_state(0).cull, CullKey::BACK, "the table's cull CCW, as the structure's");
+        for layer in 0..=6 {
+            let bias = decal_state(layer).bias.state();
+            assert_eq!((bias.constant, bias.slope_scale), (1677, 0.0), "nearer, by steps of a float depth, not by a part of the window's");
+        }
     }
 
     /// The vertex stage validates in naga with and without pixel rows, and
@@ -315,10 +331,21 @@ mod tests {
         for rows in [0, 1] {
             let StageSource::Wgsl(text) = decal_vertex_stage(rows).source else { panic!("WGSL") };
             assert!(text.contains("@location(10) tc7") && text.contains("out.color0 = decal.color;"));
-            assert!(text.contains("decal.misc.w < decal.misc.y"), "an effect decal's window");
+            assert!(text.contains("decal.window.z < decal.window.x"), "an effect decal's window");
             let module = naga::front::wgsl::parse_str(&text).unwrap();
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
         }
+    }
+
+    /// An effect's decal fades by its color's alpha alone; a scenario's, which
+    /// has no life, keeps its color whatever the clock (the control).
+    #[test]
+    fn a_decal_fades_by_its_alpha() {
+        let color = [0.5, 0.25, 1.0, 1.0];
+        let life = Halo2DecalLife { lifetime: 8.0, decay: 4.0 };
+        assert_eq!(color_at(color, life, 3.0), color);
+        assert_eq!(color_at(color, life, 6.0), [0.5, 0.25, 1.0, 128.0 / 255.0]);
+        assert_eq!(color_at(color, Halo2DecalLife::default(), 1000.0 - ALWAYS[0]), color);
     }
 
     /// A decal's mesh keeps its triangles and UVs; its normal faces out of

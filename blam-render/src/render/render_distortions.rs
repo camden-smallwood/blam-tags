@@ -211,6 +211,67 @@ pub fn apply_stages(targets: &DistortionTargets, resolution: DistortionResolutio
     ]
 }
 
+/// A clear-only distortion chain whose two intermediate writes have no
+/// other declared users. Material texture reads are checked during preparation.
+pub(crate) struct EmptyDistortion {
+    pub accumulate: usize,
+    pub copy: usize,
+    pub apply: usize,
+    pub targets: DistortionTargets,
+}
+
+impl EmptyDistortion {
+    /// Only reads after these writes can see the contents left by the chain.
+    pub fn affects(&self, stage: usize, target: TargetRef) -> bool {
+        (stage > self.accumulate && target == self.targets.distortion)
+            || (stage > self.copy && target == self.targets.copy)
+    }
+}
+
+pub(crate) fn empty_distortion(stages: &[StageDesc], no_batches: impl FnOnce(usize) -> bool) -> Option<EmptyDistortion> {
+    let mut accumulates = stages.iter().enumerate().filter(|(_, stage)| stage.entry == DISTORTION_ENTRY);
+    let (accumulate, draw) = accumulates.next()?;
+    if !no_batches(accumulate) || accumulates.next().is_some() || !matches!(draw.kind, StageKind::Draw) {
+        return None;
+    }
+    let [distortion @ TargetRef::Frame(_)] = draw.targets.color.as_slice() else { return None };
+    let rest = f64::from(DISTORTION_REST);
+    if draw.clear != Some(ClearValues { color: Some([rest, rest, 0.0, 0.0]), depth: None, stencil: None })
+        || draw.targets.depth.is_some() || !draw.targets.inputs.is_empty()
+    {
+        return None;
+    }
+    let apply = stages.iter().position(|stage| stage.entry == EntryName("fx_distortion_apply"))?;
+    let resolve = &stages[apply];
+    let copy = apply.checked_sub(1)?;
+    let [color] = resolve.targets.color.as_slice() else { return None };
+    let [map, snapshot @ TargetRef::Frame(_)] = resolve.targets.inputs.as_slice() else { return None };
+    let StageKind::FullScreen(shader) = resolve.kind else { return None };
+    if copy <= accumulate || map != distortion || snapshot == distortion || color == snapshot || color == distortion
+        || resolve.targets.depth.is_some() || resolve.clear.is_some() || resolve.state_override.is_some()
+        || resolve.view.is_some() || resolve.scissor.is_some()
+        || !matches!(stages[copy].kind, StageKind::Copy { from, to } if from == color.index() && to == snapshot.index())
+        || ![DistortionResolution::Full, DistortionResolution::Half].into_iter().any(|r| apply_shader(r).id() == shader)
+    {
+        return None;
+    }
+    let chain = EmptyDistortion { accumulate, copy, apply, targets: DistortionTargets { color: *color, copy: *snapshot, distortion: *distortion } };
+    for (index, stage) in stages.iter().enumerate().skip(accumulate + 1) {
+        if index == apply {
+            continue;
+        }
+        // A later attachment may load or blend with the old contents.
+        // A copy into the map before apply can introduce a displacement of its own.
+        if stage.targets.inputs.iter().chain(&stage.targets.color).chain(&stage.targets.depth).any(|&target| chain.affects(index, target))
+            || matches!(stage.kind, StageKind::Copy { from, to }
+                if chain.affects(index, TargetRef::from_index(from)) || (index < apply && to == distortion.index()))
+        {
+            return None;
+        }
+    }
+    Some(chain)
+}
+
 /// Halo 2's copy of the frame before its particles (`GLOBAL particle
 /// distortion`): `from` into `to`, a target of its format and size.
 pub fn frame_copy_stage(from: TargetRef, to: TargetRef) -> StageDesc {
@@ -377,6 +438,24 @@ mod tests {
         assert_eq!(state.blend[0].state().map(|b| (b.color.src_factor, b.color.dst_factor)), Some((wgpu::BlendFactor::One, wgpu::BlendFactor::One)));
     }
 
+    #[test]
+    fn a_copy_into_the_distortion_map_before_apply_keeps_the_chain() {
+        let targets = DistortionTargets { color: TargetRef::Hdr, copy: TargetRef::Frame(1), distortion: TargetRef::Frame(2) };
+        let accumulate = distortion_stage(targets.distortion);
+        let [snapshot, apply] = apply_stages(&targets, DistortionResolution::Full);
+        let write_map = frame_copy_stage(TargetRef::Frame(3), targets.distortion);
+        let stages = [accumulate.clone(), snapshot.clone(), apply.clone()];
+        assert!(empty_distortion(&stages, |index| index == 0).is_some());
+
+        let stages = [accumulate.clone(), write_map.clone(), snapshot.clone(), apply.clone()];
+        assert!(empty_distortion(&stages, |index| index == 0).is_none());
+
+        let stages = [write_map.clone(), accumulate.clone(), snapshot.clone(), apply.clone()];
+        assert!(empty_distortion(&stages, |index| index == 1).is_some(), "the clear overwrites an earlier copy");
+        let stages = [accumulate, snapshot, apply, write_map];
+        assert!(empty_distortion(&stages, |index| index == 0).is_some(), "a later copy cannot affect apply");
+    }
+
     /// A fixed list of corners for every part and view.
     struct Fixed(Vec<u8>);
 
@@ -472,7 +551,7 @@ mod tests {
         use crate::rasterizer::rasterizer_render_targets::SceneTargets;
         use crate::harness::device;
         use crate::harness::shot::shoot_into;
-        use crate::render::render::run_frame;
+        use crate::render::render::{FRAME_PART_OFF, frame_caches_off, run_frame};
         const SIZE: [u32; 2] = [320, 240];
         const DISTANCE: f32 = 4.0;
         const SCALE: f32 = 4.0;
@@ -512,26 +591,24 @@ mod tests {
         let mut caches = ResourceCaches::new(gpu, Budget { limit_bytes: u64::MAX });
         let vis = VisibleSet { instances: vec![(0, 1.0)], objects: Vec::new() };
         let corners = facing_square(&view, DISTANCE);
-        let mut draw = |scene: &Scene, desc: &FrameDesc| -> Vec<u16> {
+        let mut draw = |scene: &Scene, desc: &FrameDesc| -> (Vec<u16>, u32) {
             let out = SceneTargets::new(gpu, SIZE);
-            let mut last = Vec::new();
             for _ in 0..8 {
                 let shot = shoot_into(gpu, &out, |encoder| run_frame(gpu, desc, scene, &vis, &mut caches, &view, encoder, &out));
                 assert!(shot.stats.errors.is_empty(), "{:?}", shot.stats.errors);
-                let settled = shot.stats.draws_waiting == 0 && caches.pipelines.pending() == 0;
-                last = shot.hdr;
-                if settled {
-                    break;
+                if shot.stats.draws_waiting == 0 && caches.pipelines.pending() == 0 {
+                    return (shot.hdr, shot.stats.stages);
                 }
                 caches.pipelines.wait_idle();
             }
-            last
+            panic!("the distortion frame did not settle");
         };
         let at = |hdr: &[u16], x: usize, y: usize, channel: usize| half_to_f32(hdr[(y * SIZE[0] as usize + x) * 4 + channel]);
         let bending = one_part(look(Some(SCALE)), &corners);
         let still = one_part(look(Some(0.0)), &corners);
         let black = one_part(look_of(Some(SCALE), [0, 0]), &corners);
-        let base = draw(&bending, &frame(None));
+        let no_distortion = one_part(look(None), &corners);
+        let (base, base_stages) = draw(&bending, &frame(None));
         let (cx, cy) = (SIZE[0] as usize / 2, SIZE[1] as usize / 2);
         assert!((at(&base, cx, cy, 0) - (cx as f32 + 0.5)).abs() < 0.2, "the ramp holds each pixel's place");
         // The square spans ±(0.5 / 4) × screen_constants.z ≈ ±27 px.
@@ -540,7 +617,9 @@ mod tests {
         let reach = (0.5 / DISTANCE * pixels).ceil() as usize + 3;
         println!("expected move {expected:.3} px; the square reaches {reach} px from the centre");
         for resolution in [DistortionResolution::Full, DistortionResolution::Half] {
-            let bent = draw(&bending, &frame(Some(resolution)));
+            let desc = frame(Some(resolution));
+            let (bent, active_stages) = draw(&bending, &desc);
+            assert_eq!(active_stages, base_stages + 3, "a distortion batch keeps the whole chain");
             let mut moves = Vec::new();
             for (dx, dy) in [(0i32, 0i32), (-6, 3), (5, -4)] {
                 let (x, y) = ((cx as i32 + dx) as usize, (cy as i32 + dy) as usize);
@@ -561,11 +640,34 @@ mod tests {
             }
             println!("{resolution:?}: moves {moves:?}; {outside} pixels changed outside the square");
             assert_eq!(outside, 0, "{resolution:?}: nothing away from the square changes");
+            // A frame with no distortion batches must match the old path
+            // bit for bit, even when the same map just held an active effect.
+            let (optimized, empty_stages) = draw(&no_distortion, &desc);
+            let previous = FRAME_PART_OFF.replace(Some("campaign_gpu"));
+            let (reference, reference_stages) = draw(&no_distortion, &desc);
+            FRAME_PART_OFF.set(previous);
+            assert_eq!(optimized, reference);
+            assert_eq!(reference, base);
+            assert_eq!(reference_stages, base_stages + 3);
+            if !frame_caches_off("campaign_gpu") {
+                assert_eq!(empty_stages, base_stages);
+            }
+
+            let mut consumed = desc.clone();
+            consumed.stages.push(StageDesc {
+                name: "read the distortion snapshot",
+                kind: StageKind::Copy { from: copy.index(), to: TargetRef::Hdr.index() },
+                ..StageDesc::default()
+            });
+            let (copied, protected_stages) = draw(&no_distortion, &consumed);
+            assert_eq!(copied, reference);
+            assert_eq!(protected_stages, reference_stages + 1, "another reader keeps the copy and its chain");
+
             // The control: the same square at scale 0 moves nothing.
-            let unmoved = draw(&still, &frame(Some(resolution)));
+            let (unmoved, _) = draw(&still, &desc);
             let changed = base.iter().zip(&unmoved).filter(|(a, b)| a != b).count();
             assert_eq!(changed, 0, "{resolution:?}: distortion scale 0 changes nothing ({changed} channels)");
-            let unpushed = draw(&black, &frame(Some(resolution)));
+            let (unpushed, _) = draw(&black, &desc);
             let changed = base.iter().zip(&unpushed).filter(|(a, b)| a != b).count();
             assert_eq!(changed, 0, "{resolution:?}: an unsigned map of 0 pushes nothing ({changed} channels)");
         }

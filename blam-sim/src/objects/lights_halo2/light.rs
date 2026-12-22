@@ -24,6 +24,7 @@ use crate::objects::lights_halo2::has_flag;
 use crate::objects::lights_halo2::posed_on;
 use crate::objects::lights_halo2::rgb_colors_interpolate_halo2;
 use crate::objects::lights_halo2::RgbInterpolation;
+use crate::objects::object_attachments_halo2::halo2_light_visible;
 use blam_tags::{TagFunction, TagStruct};
 use std::sync::Arc;
 
@@ -45,6 +46,8 @@ pub struct H2Light {
     pub effect_duration: f32,
     /// The second `falloff function`: how it dims over that duration.
     pub effect_falloff: u8,
+    /// Its tag's path.
+    pub path: String,
 }
 
 /// A sphere light at the marker an object attaches it to, lighting the model.
@@ -60,8 +63,6 @@ pub struct H2PointLight {
     pub effect: Option<H2EffectLight>,
     /// The region and permutation its marker belongs to, if only one.
     pub only_under: Option<(String, String)>,
-    /// The `light` tag's path.
-    pub path: String,
 }
 
 /// A frustum's shape.
@@ -194,6 +195,7 @@ pub fn read_h2_light(
         effect_falloff: second_field_int(root, "falloff function")
             .and_then(|index| u8::try_from(index).ok())
             .unwrap_or(0),
+        path: path.to_owned(),
     };
     // `sub_6BA660` leaves the object unlit only with both.
     let lit = !(flag("ignore parent object") && flag("ignore all parents"));
@@ -294,11 +296,14 @@ impl H2Light {
 
     /// What `sub_947870` takes from the light at `value`: its diffuse and
     /// specular colors scaled by its brightness, and its size. None while
-    /// the light is out.
+    /// the light is out or too dim to draw ([`halo2_light_visible`]).
     pub fn shine(&self, value: f32, time: f32) -> Option<Shine> {
         let diffuse = self.diffuse_at(value, time)?;
         let specular =
             rgb_colors_interpolate_halo2(self.interpolation, self.specular[0], self.specular[1], value);
+        if !halo2_light_visible(diffuse, specular.map(|channel| channel.clamp(0.0, 1.0))) {
+            return None;
+        }
         let brightness = self.shining(value, time);
         let size = (1.0 - value) * self.size[0] + value * self.size[1];
         Some(Shine {
@@ -306,6 +311,14 @@ impl H2Light {
             specular: specular.map(|channel| (channel * brightness).min(BRIGHTEST)),
             size,
         })
+    }
+
+    /// The color its lens flare takes at `value`, its brightness left out.
+    /// None while the light is out or too dim: `light_submit_lens_flares`
+    /// runs over the view's visible lights (MCC Sapien `0x9F9790`), and the
+    /// collection leaves a dim one out (`0x673F70` asks `0x9F7580`).
+    pub fn flare_color(&self, value: f32, time: f32) -> Option<[f32; 3]> {
+        self.shine(value, time).and_then(|_| self.diffuse_at(value, time))
     }
 
     /// Whether a light of this, made by `effect` if an effect made it,
@@ -333,7 +346,7 @@ impl H2PointLight {
 
     /// The `light` tag's path.
     pub fn path(&self) -> &str {
-        &self.path
+        &self.light.path
     }
 
     /// Whether it rides a node of its object (`sub_A861F0` with an object:

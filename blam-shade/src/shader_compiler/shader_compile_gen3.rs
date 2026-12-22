@@ -9,6 +9,7 @@ use super::shader_define_gen3::{base_defines, option_defines};
 use super::shader_include_gen3::ShaderIncludes;
 use super::shader_sources::ShaderSources;
 use crate::hlsl::emit::{Backend, Stage, TranslateOptions, Translated};
+use crate::hlsl::program_memo::PrewarmTranslations;
 use blam_tags::render_method::RenderMethodDefinition;
 use blam_tags::render_method::dialect::RenderMethodDialect;
 use std::collections::HashMap;
@@ -63,6 +64,10 @@ pub struct Gen3Compiler<S> {
 impl<S: ShaderSources> Gen3Compiler<S> {
     pub fn new(sources: S, dialect: RenderMethodDialect) -> Self {
         Self { includes: ShaderIncludes::new(sources, dialect), definitions: HashMap::new() }
+    }
+
+    pub(super) fn use_prewarm(&mut self, batch: Arc<PrewarmTranslations>) {
+        self.includes.use_prewarm(batch);
     }
 
     pub fn dialect(&self) -> RenderMethodDialect {

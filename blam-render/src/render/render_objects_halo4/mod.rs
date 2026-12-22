@@ -85,7 +85,7 @@ use crate::render::render_mesh::MeshEntry;
 use crate::render::render_mesh::MeshId;
 use crate::render::render_mesh::MeshPart;
 use crate::render::render_mesh::PartKind;
-use crate::render::render_objects::RegionMask;
+use crate::render::render_objects::{MeshSortNodes, RegionMask};
 use crate::render::render_scene::Scene;
 use crate::render::render_mesh::SortPoint;
 use blam_tags::tag_file_backends::TagSource;
@@ -468,6 +468,8 @@ pub struct H4ObjectMeshes<'a> {
     /// Whether each material (by shader path) takes a shield
     /// (`gen3::shield::draws_shield`), for [`Self::shield_source`].
     takes_shield: HashMap<String, bool>,
+    /// The nodes the unposed meshes' parts sort by.
+    sort_nodes: MeshSortNodes,
 }
 
 impl<'a> H4ObjectMeshes<'a> {
@@ -485,7 +487,14 @@ impl<'a> H4ObjectMeshes<'a> {
             resolve_reader: crate::host::loader_for(host, source, true),
             resolve_caches: crate::host::resolve_caches(source),
             takes_shield: HashMap::new(),
+            sort_nodes: MeshSortNodes::default(),
         }
+    }
+
+    /// The nodes the unposed meshes' parts sort by, for the level's turning
+    /// devices ([`crate::render::render_objects::sort_turning_devices`]).
+    pub(crate) fn sort_nodes(&self) -> &MeshSortNodes {
+        &self.sort_nodes
     }
 
     /// `model` under `regions` into `scene`: its mesh and any material not
@@ -565,7 +574,8 @@ impl<'a> H4ObjectMeshes<'a> {
             self.names = Some(Rc::new(names));
         }
         let names = self.names.clone().expect("loaded above");
-        let tag = crate::host::RenderLoader::host(&self.resolve_reader).read_tag(self.source, path, "render_model", *b"mode").map_err(|error| error.to_string())?;
+        // The load's one parse of it, as its other readers see it.
+        let tag = crate::host::RenderLoader::host(&self.resolve_reader).read_shared_tag(self.source, path, "render_model", *b"mode")?;
         let key = format!("{path}.render_model");
         let entry = blam_tags::tag_file_backends::TagEntry {
             display_path: key.clone(),
@@ -653,14 +663,22 @@ impl<'a> H4ObjectMeshes<'a> {
     fn build_material(&mut self, scene: &mut Scene, path: &str, gen3: &Arc<crate::render_methods::render_method_submit::Gen3Material>, shader: &str, policy: TransparentShadowPolicy) -> Option<Built> {
         let shaders = &mut *self.shaders;
         let among_transparents = gen3.h4().is_some_and(|submit| submit.draws_opaque_among_transparents());
-        let mut wanted = object_level_entries(gen3.blend, among_transparents, policy, &mut |technique| shaders.has_technique(shader, technique));
+        // A single-pass material's part draws in the albedo pass alone, and
+        // an object's is not stamped for the single-pass composite
+        // (`part_stencil_reference`): nothing lights it.
+        let albedo_only = gen3.draws_albedo_only();
+        let mut wanted = if albedo_only {
+            vec![(ALBEDO, "albedo")]
+        } else {
+            object_level_entries(gen3.blend, among_transparents, policy, &mut |technique| shaders.has_technique(shader, technique))
+        };
         let kind = match wanted.first().map(|&(entry, _)| entry) {
             Some(ALBEDO_AS_DECAL) => PartKind::TransparentAsDecal,
             Some(SHADOWED_TRANSPARENT) => PartKind::ShadowedTransparent,
             Some(TRANSPARENT) => PartKind::Transparent,
             _ => PartKind::Opaque,
         };
-        if self.spotlight && gen3.blend == AlphaBlendMode::Opaque && !among_transparents && shaders.has_technique(shader, "midnight_spotlight") {
+        if self.spotlight && gen3.blend == AlphaBlendMode::Opaque && !among_transparents && !albedo_only && shaders.has_technique(shader, "midnight_spotlight") {
             wanted.push((crate::render_methods::render_method_submit_halo4::SPOTLIGHT, "midnight_spotlight"));
         }
         let made = match wanted.as_slice() {
@@ -767,6 +785,8 @@ impl<'a> H4ObjectMeshes<'a> {
         let wanted: Vec<(usize, bool)> = batches.iter().map(|&(batch, dof)| (usize::from(batch.material_index), dof)).collect();
         self.build_materials(scene, &preview, &wanted);
         let mut parts = Vec::new();
+        // The node each part's sort point follows.
+        let mut nodes = Vec::new();
         let mut slots = DEFAULT_NODE_SLOTS;
         for (batch, dof) in batches {
             let Some(material) = preview.materials.get(usize::from(batch.material_index)) else { continue };
@@ -780,8 +800,9 @@ impl<'a> H4ObjectMeshes<'a> {
                 index_count: batch.index_count,
                 material: *id,
                 kind: *kind,
-                sort: batch.sort_position.map(|place| SortPoint { position: place.point, farther: 0.0, plane: None }),
+                sort: batch.sort_position.map(|place| SortPoint::of_batch(place, pose)),
             });
+            nodes.push(batch.sort_position.map_or(0, |place| place.node));
         }
         if parts.is_empty() {
             return Ok(Vec::new());
@@ -801,6 +822,9 @@ impl<'a> H4ObjectMeshes<'a> {
         } else {
             (h4_skinned_vertices_with(source_vertices, &|i| h4_vertex_extra(&preview, i), spare)?, preview.indices.clone(), parts)
         };
+        if pose.is_none() {
+            self.sort_nodes.record(mesh, &parts, nodes);
+        }
         scene.meshes.push(MeshEntry {
             desc: MeshDesc {
                 layout: h4_skinned_layout(),

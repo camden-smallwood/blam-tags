@@ -77,8 +77,8 @@
 //! game's cross-fade (`c_decorator_lod_renderer::render` →
 //! `rasterizer_stipple_set_fade_byte(fade·255, 160, inverted)`, drawn where
 //! the byte is above 0, or below 255 inverted). [`reach_lod_choice`],
-//! [`reach_lod_draws`]. Every level of a block is its own mesh; one the view
-//! does not draw collapses to the block's origin.
+//! [`reach_lod_draw`]. Every level of a block is its own mesh. Only levels
+//! selected by the frame's view submit draws.
 //!
 //! # The dissolve (`rasterizer_stipple_set_fade_byte`, X `0x827634C8`)
 //!
@@ -108,18 +108,13 @@ use crate::rasterizer::rasterizer_stipple_reach::MODE_FADE_INVERTED;
 use crate::rasterizer::rasterizer_stipple_reach::SINGLE_PASS_BITS;
 use crate::rasterizer::rasterizer_stipple_reach::fade_byte;
 use crate::rasterizer::rasterizer_stipple_reach::set_fade_byte;
-use blam_sim::render::render_exposure::stops_exposure;
-use blam_sim::render_methods::render_method_types::Gen3Value;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::DepthConvention;
 use crate::render::views::render_player_view::BitmapSource;
-use crate::render::views::render_player_view::constant_texture;
-use crate::render_methods::render_method_submit::MemberValue;
-use crate::render_methods::render_method_submit::camera_matrices;
+use crate::render::render::frame_caches_off;
 use crate::render_methods::render_method_submit::patch_stage;
-use crate::render_methods::render_method_submit::write_member;
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
 use crate::rasterizer::rasterizer_states::PassState;
@@ -159,8 +154,13 @@ use crate::render::render_stages::StageDesc;
 use crate::render::render_stages::StageKind;
 use crate::render::render_stages::TargetSet;
 use blam_shade::hlsl::emit::Stage;
-use blam_shade::interface::{TextureKind as InterfaceTextureKind, WgpuInterface};
+use blam_shade::interface::TextureKind as InterfaceTextureKind;
 use blam_tags::tag_file_backends::TagSource;
+
+mod bindings;
+use bindings::SetBindings;
+
+const CAMPAIGN_REACH_DECOR: &str = "campaign_reach_decor";
 
 /// The decorator stage's entry.
 pub const DECORATOR: EntryName = EntryName("reach_decorator");
@@ -362,23 +362,13 @@ pub fn decorator_stage() -> StageDesc {
 /// One block's material: the set's pass and texture, the block's
 /// compression, the set's constants, the sun.
 pub struct ReachDecoratorMaterial {
-    pass: PassRef,
-    interface: Arc<WgpuInterface>,
-    stages: Arc<[ShaderStage]>,
-    texture: Option<MaterialTexture>,
-    /// Constants by member name.
-    values: Vec<(String, [f32; 4])>,
+    set: Arc<SetMaterial>,
+    block: Arc<BlockDraw>,
     /// The view's exposure in stops (`f32` bits), shared by every block
     /// ([`ReachDecoratorsBuilt::stops`]).
     stops: Arc<AtomicU32>,
-    /// This draw's level (an index into `levels`), the set's levels, the
-    /// block's sphere.
+    /// This draw's level (an index into the set's `levels`).
     level: usize,
-    levels: Arc<[DecoratorLod]>,
-    centre: [f32; 3],
-    radius: f32,
-    /// The same pass in mode 20 (the inverted next level).
-    inverted: PassRef,
     /// The frame's view ([`ReachDecoratorsBuilt::view`]), for the per-draw
     /// stencil reference and mode.
     frame_view: Arc<Mutex<Option<View>>>,
@@ -388,6 +378,32 @@ pub struct ReachDecoratorMaterial {
     /// `T`: the level throttle's `decorator fade dist scale` after MCC's
     /// video setting ([`mcc_decorator_throttle`]); 0 draws none.
     throttle: f32,
+}
+
+struct SetMaterial {
+    pass: PassRef,
+    /// The same pass in mode 20 (the inverted next level).
+    inverted: PassRef,
+    stages: Arc<[ShaderStage]>,
+    levels: Arc<[DecoratorLod]>,
+    bindings: SetBindings,
+}
+
+type LodChoice = Option<(usize, f32, bool)>;
+
+#[derive(PartialEq, Eq)]
+struct LodEye {
+    position: [u32; 3],
+    fov: u32,
+}
+
+struct BlockDraw {
+    centre: [f32; 3],
+    radius: f32,
+    offset: [f32; 4],
+    scale: [f32; 4],
+    /// All types and levels of this block measure the same sphere.
+    lod: Mutex<Option<(LodEye, LodChoice)>>,
 }
 
 /// The tag throttle's `decorator fade dist scale`: the best throttle's
@@ -468,39 +484,34 @@ impl ReachDecoratorMaterial {
     /// How `view` draws this level of the block ([`reach_lod_draw`]); `None`
     /// hidden.
     pub fn draw_now(&self, view: &View) -> Option<FadeDraw> {
-        let [x, y, z] = self.centre;
-        let p = view.position;
-        let distance = ((x - p[0]).powi(2) + (y - p[1]).powi(2) + (z - p[2]).powi(2)).sqrt();
+        reach_lod_draw(self.level, self.lod_choice(view))
+    }
+
+    fn lod_choice(&self, view: &View) -> LodChoice {
         if self.throttle <= 0.0 {
             return None;
         }
         // The object preview's lens where the draws have one (an object
         // preview's view is no `1 / [1][1]` projection: `decorator_tan_half_fov`).
         let fov = blam_sim::decorators::decorator_draw_halo4::decorator_tan_half_fov(self.wind.lens, view).max(0.001);
-        let lod = reach_lod_distance(distance, self.radius, fov, self.throttle);
-        reach_lod_draw(self.level, reach_lod_choice(&self.levels, lod))
-    }
-
-    fn value(&self, name: &str, draw: &DrawContext<'_>) -> Option<MemberValue> {
-        let view = draw.view;
-        match name {
-            "View_Projection" => {
-                let vp = view.view_projection();
-                return Some(MemberValue::Matrix(std::array::from_fn(|i| vp[i / 4][i % 4])));
-            }
-            "View" | "Camera_To_World" => {
-                let row = |r: usize| [view.view[0][r], view.view[1][r], view.view[2][r]];
-                let (view_matrix, camera_to_world) = camera_matrices(view.forward, row(1), view.position);
-                return Some(MemberValue::Matrix(if name == "View" { view_matrix } else { camera_to_world }));
-            }
-            "Camera_Position" | "Camera_Position_PS" => {
-                let [x, y, z] = view.position;
-                return Some(MemberValue::Value(Gen3Value::Floats([x, y, z, 0.0])));
-            }
-            "g_exposure" => return Some(MemberValue::Value(Gen3Value::Floats(stops_exposure(f32::from_bits(self.stops.load(Ordering::Relaxed)))))),
-            _ => {}
+        let compute = || {
+            let [x, y, z] = self.block.centre;
+            let p = view.position;
+            let distance = ((x - p[0]).powi(2) + (y - p[1]).powi(2) + (z - p[2]).powi(2)).sqrt();
+            let lod = reach_lod_distance(distance, self.block.radius, fov, self.throttle);
+            reach_lod_choice(&self.set.levels, lod)
+        };
+        if frame_caches_off(CAMPAIGN_REACH_DECOR) {
+            return compute();
         }
-        self.values.iter().find(|(known, _)| known == name).map(|(_, v)| MemberValue::Value(Gen3Value::Floats(*v)))
+        let eye = LodEye { position: view.position.map(f32::to_bits), fov: fov.to_bits() };
+        let mut cached = self.block.lod.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((last, choice)) = cached.as_ref() && *last == eye {
+            return *choice;
+        }
+        let choice = compute();
+        *cached = Some((eye, choice));
+        choice
     }
 }
 
@@ -527,8 +538,21 @@ impl MaterialPasses for ReachDecoratorMaterial {
     /// inverted next.
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
-        let inverted = self.frame_draw().is_some_and(|draw| draw.mode == MODE_FADE_INVERTED);
-        (entry == DECORATOR).then(|| if inverted { self.inverted.clone() } else { self.pass.clone() })
+        if entry != DECORATOR {
+            return None;
+        }
+        // Before the first frame, layout discovery still needs a pass.
+        // Once the view is known, avoid uploading and drawing a whole
+        // instance stream just to collapse every triangle in the shader.
+        let view = *self.frame_view.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(view) = view {
+            match self.draw_now(&view) {
+                None if !frame_caches_off("decorators") => return None,
+                Some(draw) if draw.mode == MODE_FADE_INVERTED => return Some(self.set.inverted.clone()),
+                _ => {}
+            }
+        }
+        Some(self.set.pass.clone())
     }
 
     fn merges_instances(&self, entry: EntryName) -> bool {
@@ -540,45 +564,23 @@ impl MaterialPasses for ReachDecoratorMaterial {
     /// without one); white for anything else (the cloud gel: no clouds).
     fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
         let _ = (entry, draw);
-        let mut bindings: Vec<_> = self.interface.textures.iter().collect();
-        bindings.sort_by_key(|binding| binding.binding);
-        bindings
-            .iter()
-            .map(|binding| {
-                if binding.name.contains("diffuse_texture") {
-                    self.texture.clone().unwrap_or_else(|| constant_texture(binding.kind, [255; 4]))
-                } else if binding.name.contains("wind") {
-                    self.wind.texture_at(self.wind_bsp()).unwrap_or_else(|| constant_texture(binding.kind, [0, 0, 0, 255]))
-                } else {
-                    constant_texture(binding.kind, [255; 4])
-                }
-            })
-            .collect()
+        self.set.bindings.textures(|| self.wind.texture_at(self.wind_bsp()))
     }
 
     fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
         let _ = entry;
-        let Some(block) = self.interface.block.as_ref() else { return Vec::new() };
-        let mut bytes = vec![0u8; block.size as usize];
-        let drawn = self.draw_now(draw.view).is_some();
-        let [wind_data, wind_data2] = self.wind.constants_at(self.wind_bsp(), draw.scene.constants.view.time);
-        for member in &block.members {
-            let value = match member.name.as_str() {
-                // A level the view leaves out collapses to the block's origin.
-                "Position_Compression_Scale" | "instance_compression_scale" if !drawn => Some(MemberValue::Value(Gen3Value::Floats([0.0; 4]))),
-                "wind_data" => Some(MemberValue::Value(Gen3Value::Floats(wind_data))),
-                "wind_data2" => Some(MemberValue::Value(Gen3Value::Floats(wind_data2))),
-                name => self.value(name, draw),
-            };
-            if let Some(value) = value {
-                write_member(&mut bytes, member, &value);
-            }
+        if self.set.bindings.interface.block.is_none() {
+            return Vec::new();
         }
-        bytes
+        let drawn = self.draw_now(draw.view).is_some();
+        // Sample the real clock on every draw: other views and BSPs share its
+        // history. Only reuse the serialization of the returned values.
+        let wind = self.wind.constants_at(self.wind_bsp(), draw.scene.constants.view.time);
+        self.set.bindings.uniforms(draw.view, self.stops.load(Ordering::Relaxed), wind, &self.block, drawn)
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        self.stages.iter().find(|stage| stage.id() == id).cloned()
+        self.set.stages.iter().find(|stage| stage.id() == id).cloned()
     }
 }
 
@@ -608,19 +610,18 @@ struct SetDraw {
     /// ([`subpart_vertices`], with their `0..n` indices); `None` where the
     /// model lacks one or it is empty.
     subparts: Vec<Vec<Option<(Arc<[u8]>, Arc<[u32]>)>>>,
-    levels: Arc<[DecoratorLod]>,
-    inverted: PassRef,
-    pass: PassRef,
-    interface: Arc<WgpuInterface>,
-    stages: Arc<[ShaderStage]>,
-    texture: Option<MaterialTexture>,
-    values: Vec<(String, [f32; 4])>,
+    material: Arc<SetMaterial>,
 }
 
 /// What [`reach_decorators_layer`] added.
 #[derive(Debug, Clone, Default)]
 pub struct ReachDecoratorsBuilt {
     pub blocks: usize,
+    /// One real placement per set and possible stencil mode. Its pass can
+    /// be requested before the loading camera reaches that level of detail.
+    pub(crate) warm_passes: Vec<(u32, PassRef)>,
+    /// The baked cluster block's sphere, indexed by DECORATOR_PICK_KIND.
+    pub spheres: Vec<blam_tags::math::real_math::BoundingSphere>,
     pub instances: usize,
     /// Bytes of the per-instance streams.
     pub bytes: u64,
@@ -693,7 +694,9 @@ fn set_draw(p: &BackendTags, source: &TagSource, shaders: &mut ReachShaders, def
     let sampler = SamplerState { filter: Filter::Trilinear, ..SamplerState::wrap() };
     let texture = definition.texture.as_ref().map(|t| BitmapSource { source: source.clone(), path: t.path.clone(), image: 0, kind: InterfaceTextureKind::D2 }.texture(sampler));
     let values = set_values(definition, sun);
-    Ok(SetDraw { subparts, levels, pass, inverted, interface, stages: Arc::from(stages), texture, values })
+    let bindings = SetBindings::new(interface, texture, values);
+    let material = Arc::new(SetMaterial { pass, inverted, stages: Arc::from(stages), levels, bindings });
+    Ok(SetDraw { subparts, material })
 }
 
 /// Every active BSP's decorator blocks into `scene`: a mesh and material per
@@ -713,6 +716,7 @@ pub fn reach_decorators_layer(
 ) -> ReachDecoratorsBuilt {
     let mut out = ReachDecoratorsBuilt { stops: Arc::new(AtomicU32::new(stops.to_bits())), ..ReachDecoratorsBuilt::default() };
     let mut sets: Vec<Option<Option<SetDraw>>> = (0..decorators.definitions.len()).map(|_| None).collect();
+    let mut represented = vec![false; sets.len()];
     let layout = match try_decorator_layout() {
         Ok(_) => decorator_mesh_layout(),
         Err(why) => {
@@ -729,7 +733,7 @@ pub fn reach_decorators_layer(
                 if slot.is_none() {
                     *slot = Some(match set_draw(p, source, shaders, definition, sun) {
                         Ok(made) => {
-                            out.stages.extend(made.stages.iter().cloned());
+                            out.stages.extend(made.material.stages.iter().cloned());
                             Some(made)
                         }
                         Err(why) => {
@@ -755,29 +759,26 @@ pub fn reach_decorators_layer(
                 let [x, y, z] = block.bounds_min;
                 let [sx, sy, sz] = block.bounds_size;
                 let bounds = Aabb { min: [x - 2.0, y - 2.0, z - 2.0], max: [x + sx + 2.0, y + sy + 2.0, z + sz + 2.0] };
+                let block_draw = Arc::new(BlockDraw {
+                    centre: block.center,
+                    radius: block.radius,
+                    offset: [x, y, z, 1.0],
+                    scale: [sx, sy, sz, 1.0],
+                    lod: Mutex::default(),
+                });
                 let mut placed = false;
                 for (level, subparts) in draw.subparts.iter().enumerate() {
                     if streams.iter().any(|(kind, _)| *kind >= subparts.len()) {
                         out.notes.push(format!("BSP {} cluster {cluster} level {level}: a block names a subpart its model lacks", bsp.bsp));
                         continue;
                     }
-                    let mut values = draw.values.clone();
-                    values.push(("instance_compression_offset".to_owned(), [x, y, z, 1.0]));
-                    values.push(("instance_compression_scale".to_owned(), [sx, sy, sz, 1.0]));
                     let material = MaterialId(scene.materials.len() as u32);
                     scene.materials.push(MaterialEntry {
                         passes: Arc::new(ReachDecoratorMaterial {
-                            pass: draw.pass.clone(),
-                            interface: Arc::clone(&draw.interface),
-                            stages: Arc::clone(&draw.stages),
-                            texture: draw.texture.clone(),
-                            values,
+                            set: Arc::clone(&draw.material),
+                            block: Arc::clone(&block_draw),
                             stops: Arc::clone(&out.stops),
                             level,
-                            levels: Arc::clone(&draw.levels),
-                            centre: block.center,
-                            radius: block.radius,
-                            inverted: draw.inverted.clone(),
                             frame_view: Arc::clone(&out.view),
                             wind: Arc::clone(wind),
                             throttle,
@@ -800,6 +801,14 @@ pub fn reach_decorators_layer(
                         });
                         // Which level shows is the material's per view
                         // (module doc): the instance itself never fades.
+                        if throttle > 0.0 && !represented[scenario_set] {
+                            represented[scenario_set] = true;
+                            let id = scene.instances.len() as u32;
+                            out.warm_passes.push((id, draw.material.pass.clone()));
+                            if draw.material.levels.len() > 1 {
+                                out.warm_passes.push((id, draw.material.inverted.clone()));
+                            }
+                        }
                         scene.instances.push(Instance {
                             mesh: MeshId(scene.meshes.len() as u32 - 1),
                             transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
@@ -816,6 +825,7 @@ pub fn reach_decorators_layer(
                 if !placed {
                     continue;
                 }
+                out.spheres.push(blam_tags::math::real_math::BoundingSphere { center: block.center, radius: block.radius });
                 out.blocks += 1;
                 out.instances += usize::from(block.count);
             }
@@ -952,6 +962,79 @@ mod tests {
         assert_eq!(shown(5.0 + 20.0, 2.0 * unit), (false, false), "a wider fov halves every distance");
         assert_eq!(shown(5.0 + 10.0, 2.0 * unit), (false, true));
         assert!(reach_lod_choice(&[], 0.0).is_none());
+    }
+
+    #[test]
+    fn shared_block_lod_follows_each_camera_without_changing_the_pass_or_stencil() {
+        use crate::render::render::FRAME_PART_OFF;
+        use blam_shade::interface::WgpuInterface;
+
+        let interface = Arc::new(WgpuInterface::default());
+        let pass = PassRef {
+            vertex: ShaderId(1),
+            fragment: None,
+            layout: decorator_instanced_layout_id(),
+            interface: Some(Arc::clone(&interface)),
+            state: decorator_state(false),
+        };
+        let mut inverted = pass.clone();
+        inverted.state.stencil = reach_stencil_mode(MODE_FADE_INVERTED);
+        let set = Arc::new(SetMaterial {
+            pass,
+            inverted,
+            stages: Arc::from([]),
+            levels: Arc::from([
+                DecoratorLod { scale: -1.0, offset: 3.0, ..Default::default() },
+                DecoratorLod { scale: -0.5, offset: 10.0, ..Default::default() },
+            ]),
+            bindings: SetBindings::new(interface, None, Vec::new()),
+        });
+        let block = Arc::new(BlockDraw { centre: [0.0; 3], radius: 1.0, offset: [0.0; 4], scale: [1.0; 4], lod: Mutex::default() });
+        let built = ReachDecoratorsBuilt::default();
+        let wind = Arc::new(H4DecoratorWind::default());
+        let materials = [0, 1].map(|level| ReachDecoratorMaterial {
+            set: Arc::clone(&set),
+            block: Arc::clone(&block),
+            level,
+            stops: Arc::clone(&built.stops),
+            frame_view: Arc::clone(&built.view),
+            wind: Arc::clone(&wind),
+            throttle: 1.0,
+        });
+        for material in &materials {
+            let initial = material.pass(DECORATOR, VertexKind::World).expect("layout discovery before the first view");
+            assert_eq!(initial.state.stencil, reach_stencil_mode(MODE_FADE));
+        }
+        let mut frame = View { position: [3.5, 0.0, 0.0], ..Default::default() };
+        frame.projection[1][1] = DECORATOR_FOV_FACTOR;
+        built.set_view(&frame);
+        let mut alternate = frame;
+        alternate.projection[1][1] *= 2.0;
+        let mut far = frame;
+        far.position[0] = 100.0;
+        let draw = |view| materials.each_ref().map(|material| {
+            material.draw_now(view).map(|fade| (fade.mode, fade.reference))
+        });
+        assert_eq!(draw(&frame), [Some((MODE_FADE, 0xA2)), Some((MODE_FADE_INVERTED, 0xA2))]);
+        assert_eq!(draw(&alternate), [Some((MODE_FADE, DECORATOR_STENCIL_REFERENCE)), None]);
+        assert_eq!(draw(&far), [None, None]);
+        for material in &materials {
+            let planned = || (
+                material.pass(DECORATOR, VertexKind::World).map(|pass| pass.state.stencil),
+                material.stencil_reference(DECORATOR),
+                draw(&alternate),
+            );
+            let cached = planned();
+            let baseline = FRAME_PART_OFF.with(|off| {
+                let previous = off.replace(Some(CAMPAIGN_REACH_DECOR));
+                let baseline = planned();
+                off.set(previous);
+                baseline
+            });
+            assert_eq!(cached, baseline);
+            let mode = if material.level == 0 { MODE_FADE } else { MODE_FADE_INVERTED };
+            assert_eq!((cached.0, cached.1), (Some(reach_stencil_mode(mode)), Some(0xA2)));
+        }
     }
 
     /// The dissolve through the frame's stencil: at fade 1 a level draws
@@ -1291,9 +1374,35 @@ mod tests {
             let drawn: u32 = streams.values().sum();
             println!("forge_halo: {blocks} blocks, {instances} instances in blocks ({placed} placed by the bake); scene: {} blocks, {drawn} instances; expanded {} MiB", picks.len(), expanded >> 20);
             assert_eq!(picks.len(), blocks, "every block placed");
+            let reach = loaded.scene.reach.as_ref().expect("Reach view");
+            let baked = decorators.bsps.iter().flat_map(|b| b.clusters.iter().flatten());
+            assert_eq!(reach.decorator_spheres.len(), blocks);
+            for (sphere, block) in reach.decorator_spheres.iter().zip(baked) {
+                assert_eq!((sphere.center, sphere.radius), (block.center, block.radius));
+            }
             assert_eq!(drawn as usize, instances, "every instance of every block in a stream, once");
             assert!(instances > 130_000, "forge_halo's 134,543 decorators");
             assert!(expanded > 768 << 20, "control: the expanded draw passes the old cap ({} MiB)", expanded >> 20);
+
+            // Warming a dormant level should request representative passes
+            // per set, without expanding any of these blocks into draws.
+            use crate::render::render_debug_structure::DebugColour;
+            use crate::render::render_stages::TargetFormats;
+            use crate::render::render_visibility::VisibleSet;
+            let frame = loaded.scene.frame(DebugColour::Game);
+            let formats = TargetFormats::scene(&frame);
+            let representative = scene.instances.iter().position(|i| i.tags == DrawableTags::DECORATOR).unwrap() as u32;
+            let visible = VisibleSet { instances: vec![(representative, 1.0)], objects: Vec::new() };
+            let mut requests = 0;
+            reach.warm_variants(scene, &visible, &frame, &formats, |stage, batch| {
+                assert_eq!(stage.entry, DECORATOR);
+                let mesh = &scene.meshes[batch.mesh.0 as usize].desc;
+                assert_eq!(batch.pass.layout, mesh.layout_id());
+                assert_eq!(batch.material, mesh.parts[0].material);
+                requests += 1;
+            });
+            assert!(requests > 0 && requests <= decorators.definitions.len() * 2);
+            reach.warm_variants(scene, &VisibleSet::default(), &frame, &formats, |_, _| panic!("hidden layer"));
         }
 
         /// The pine set's brown deciduous types (`dissiduous_a`,

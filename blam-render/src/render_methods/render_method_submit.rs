@@ -177,9 +177,21 @@ pub struct DrawContext<'a> {
 
 /// What a material draws for each entry point and vertex type.
 pub trait MaterialPasses: Send + Sync {
+    /// Alternative images a frame-index animation may switch to while a
+    /// level is visible. Used only for the initial private loading targets.
+    fn animated_images(&self, _visit: &mut dyn FnMut(MaterialTexture, InterfaceTextureKind)) {}
+
     /// The pass for `entry` on `vertex`, or `None` where the material has
     /// none.
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef>;
+
+    /// The passes [`Self::pass`] answers `entry` with in other frames, where
+    /// it follows the view (which side of the water the camera is on). Only
+    /// a loading card asks, so that the change draws at once. None from a
+    /// material that promises one pipeline ([`Self::shares_stage_bindings`]).
+    fn other_passes(&self, _entry: EntryName, _vertex: VertexKind) -> Vec<PassRef> {
+        Vec::new()
+    }
 
     /// The sampler LOD bias of each of its own textures, by the uniform its
     /// passes bind it as (`<uniform>_lod_bias`, `TranslateOptions::lod_bias`):
@@ -211,6 +223,34 @@ pub trait MaterialPasses: Send + Sync {
     fn merges_instances(&self, entry: EntryName) -> bool {
         let _ = entry;
         true
+    }
+
+    /// Within one stage, every streamless draw of this material uses the
+    /// same pipeline, textures, storage, stencil reference and blend constant.
+    /// Uniforms and mesh ranges are still resolved per draw.
+    fn shares_stage_bindings(&self, _entry: EntryName) -> bool {
+        false
+    }
+
+    /// The imposter's geometry is already in world space. Joining runs
+    /// retains only the first instance record, so the shader and all its
+    /// inputs must be independent of the instance, part, and fade.
+    fn shares_imposter_parameters(&self, _entry: EntryName) -> bool {
+        false
+    }
+
+    /// Bytes per vertex when the shader indexes binding 0 directly by
+    /// vertex index and collapses all out-of-bounds vertices to one point.
+    /// Only for triangle-list placeholders; the default draws the full mesh.
+    fn corner_stride(&self, _entry: EntryName) -> Option<usize> {
+        None
+    }
+
+    /// A screen effect may restrict rasterization to pixels it can affect.
+    /// The executor intersects this with the stage bounds; the shader still
+    /// receives the original full-size viewport and pixel coordinates.
+    fn screen_scissor(&self, _draw: &DrawContext<'_>, _uniforms: &[u8]) -> Option<[u32; 4]> {
+        None
     }
 
     /// The pass's whole uniform block for one draw, in place of the
@@ -318,6 +358,12 @@ impl std::fmt::Debug for StorageData {
 }
 
 impl StorageData {
+    /// Identity shared by clones of this storage allocation. Only a key
+    /// while the source is retained and for the current render device.
+    pub(crate) fn allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.gpu) as usize
+    }
+
     pub fn new(bytes: Arc<[u8]>) -> Self {
         Self { bytes, gpu: Arc::default() }
     }
@@ -326,9 +372,10 @@ impl StorageData {
     /// made on `gpu`'s device the first time that device asks.
     pub fn buffer(&self, gpu: &Gpu) -> Arc<wgpu::Buffer> {
         self.gpu.get_or_make(gpu, || {
-            let mut padded = self.bytes.to_vec();
-            padded.resize(padded.len().max(4).next_multiple_of(4), 0);
-            gpu.buffer_with_contents("material storage", &padded, wgpu::BufferUsages::STORAGE)
+            // buffer_with_contents already pads partial words. Only the
+            // zero-length case needs extra bytes to make a valid binding.
+            let bytes = if self.bytes.is_empty() { &[0u8; 4][..] } else { &self.bytes };
+            gpu.buffer_with_contents("material storage", bytes, wgpu::BufferUsages::STORAGE)
         })
     }
 }
@@ -444,6 +491,9 @@ pub struct ResolvedMaterial {
     /// among its materials: what sharing them again starts from when one
     /// material is resolved anew (`resolve_model_materials`).
     pub own_dx9_layers: [Vec<Dx9DrawPass>; DX9_LAYER_COUNT],
+    /// Where a Halo 2 shader's flags sort it among the transparents
+    /// ([`shader_sort_layer`](blam_sim::render::render_primitive_halo2::shader_sort_layer)).
+    pub h2_sort_layer: Option<u8>,
     /// A gen3 game's own shader, translated from the kit's source.
     pub gen3: Option<Arc<Gen3Material>>,
 }
@@ -575,7 +625,9 @@ use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::rasterizer_states::DepthBiasKey;
 use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
-use crate::rasterizer::rasterizer_states::StencilKey;
+use crate::rasterizer::rasterizer_shader_definitions_odst::{STIPPLE_ENTRY, stipple_state};
+use crate::rasterizer::rasterizer_stipple_halo3::object_rendering_stencil;
+use crate::rasterizer::rasterizer_stipple_odst::STIPPLE;
 use crate::rasterizer::rasterizer_textures::TextureKind;
 
 use crate::rasterizer::rasterizer_vertex_definitions::VertexAttribute;
@@ -713,12 +765,17 @@ pub struct Halo3MaterialExtras {
     /// for such a mesh (Ares `render/render_objects.cpp:1045, 1247`,
     /// `render/render_mesh.cpp:534-538`).
     pub vertex_color: bool,
+    /// The fade's pre-pass
+    /// ([`STIPPLE`])
+    /// of an opaque method whose definition lists `stipple`, which only
+    /// ODST's do: a level's objects fade with distance.
+    pub stipple: bool,
 }
 
 impl Halo3MaterialExtras {
     /// Everything the featured object frame draws (the object view's
     /// materials; the scene turns `prt` off where the frame shows none).
-    pub const FEATURED: Self = Self { decals: true, dynamic_light: true, self_shadow: true, prt: true, camo: true, shield: true, vertex_color: false };
+    pub const FEATURED: Self = Self { decals: true, dynamic_light: true, self_shadow: true, prt: true, camo: true, shield: true, vertex_color: false, stipple: false };
 }
 
 /// The vertex colour stream beside the skinned vertex: `float3 vert_color :
@@ -795,7 +852,7 @@ const HEADER_MEMBERS: &str = "    mat4 baboon_draw_view_projection;\n    vec4 ba
 const _: () = assert!(HEADER_BYTES == 64 + 16 + 16, "HEADER_MEMBERS must cover the executor's header exactly");
 
 /// The line that opens a translated block (`core::hlsl::wgpu`, `declare`).
-const BLOCK_OPENING: &str = "layout(std140, set = 0, binding = 0) uniform hlsl_Params {";
+pub(crate) const BLOCK_OPENING: &str = "layout(std140, set = 0, binding = 0) uniform hlsl_Params {";
 
 /// `stage` (a linked wgpu stage's GLSL) as the renderer draws it: the header
 /// members first in its block, and in a vertex stage each write of
@@ -991,28 +1048,12 @@ pub fn pass_state(entry: EntryName, blend: AlphaBlendMode, two_sided: bool) -> P
 /// `set_stencil_mode_with_value` (`0x1802782FC`) with mode 16
 /// `_stencil_mode_object_rendering` and the value `0x20 + (alpha >> 3)`. The
 /// 0x20 keeps decals off the object (the decals' mode 10 is `NOT_EQUAL 32`
-/// over bit 32), and an unfaded object's alpha is 255, which gives 31.
+/// over bit 32), and an unfaded object's alpha is 255, which gives 31. A
+/// faded draw's own byte takes the 31's place
+/// (`rasterizer_stipple_halo3::fade_value`).
 /// The game adds 0x80 for a first-person object and 0x40 for one site's
 /// flag. A level object has neither, so neither is modelled.
 pub const OBJECT_ALBEDO_STENCIL_VALUE: u32 = 0x20 + (255 >> 3);
-
-/// Mode 16 (`0x38188B81888FF040`), the stencil the objects' albedo pass draws
-/// under, with [`OBJECT_ALBEDO_STENCIL_VALUE`] as its reference
-/// ([`Halo3Material`]'s `stencil_reference`). The test is `GREATER_EQUAL`
-/// over read mask `0x1F`: the fade against the stipple dither, which
-/// Halo 3 here has none of, so 31 always passes. On pass it replaces over
-/// write mask `0xE0`; on fail and on depth fail it keeps. So where the
-/// object passes depth, bits 5–7 become 001. The structure writes 000
-/// there (`level_frame::structure_albedo_stencil`).
-pub fn object_albedo_stencil() -> StencilKey {
-    let face = wgpu::StencilFaceState {
-        compare: wgpu::CompareFunction::GreaterEqual,
-        fail_op: wgpu::StencilOperation::Keep,
-        depth_fail_op: wgpu::StencilOperation::Keep,
-        pass_op: wgpu::StencilOperation::Replace,
-    };
-    StencilKey::new(&wgpu::StencilState { front: face, back: face, read_mask: 0x1F, write_mask: 0xE0 })
-}
 
 /// `_z_buffer_mode_decals`' pull toward the eye on the renderer's reversed
 /// float depth (the level decals' constant, `decals::DECAL_FLOAT_BIAS`;
@@ -1335,6 +1376,10 @@ impl TextureSource for ImageSource {
 pub struct StoredBlocksSource {
     blocks: blam_sim::bitmaps::bitmap_stored::StoredBlocks,
     _keyed: Arc<blam_sim::bitmaps::bitmap_stored::StoredBlocks>,
+    /// Bound to a cube sampler, a flat image reads zero.
+    empty_cube: bool,
+    /// Bound to a flat sampler, a cube reads its first face.
+    first_face: bool,
 }
 
 /// `image`'s stored blocks as a texture read as `texels` mean it: its key
@@ -1342,14 +1387,37 @@ pub struct StoredBlocksSource {
 /// or volume where `cube` allows), the image's texels never decoded on the
 /// CPU.
 pub fn stored_blocks_texture(image: &Image, texels: ImageTexels, cube: bool) -> Option<(TextureKey, Arc<dyn TextureSource>)> {
+    stored_blocks_for_binding(image, texels, cube, None)
+}
+
+/// [`stored_blocks_texture`] for a sampler that declares `binding`. The games
+/// bind the bitmap's own view, whatever the shader declares (halo3.dll
+/// 0x18028827C; Reach Sapien 0x140B5B160; Halo 4 Sapien 0x140C762B0; H2AMP
+/// Sapien 0x140C74930). What the two shapes named here then read is
+/// `BitmapSource`'s rule for the BSP materials; any other pair is the texture
+/// cache's (`get_or_upload_noting`).
+fn stored_blocks_for_binding(image: &Image, texels: ImageTexels, cube: bool, binding: Option<InterfaceTextureKind>) -> Option<(TextureKey, Arc<dyn TextureSource>)> {
     let registered = blam_sim::bitmaps::bitmap_stored::stored_blocks(image).filter(|blocks| cube || (!blocks.cube && blocks.depth.is_none()))?;
-    let key = TextureKey::new(&format!("<blocks {:x}>\\{texels:?}", Arc::as_ptr(&registered) as usize), 0);
-    let source = StoredBlocksSource { blocks: registered.viewed_as(texels), _keyed: registered };
+    // A 2D use of the same image (ODST hub_panels' detail_map) must keep its
+    // stored blocks and key.
+    let empty_cube = binding == Some(InterfaceTextureKind::Cube) && !registered.cube && registered.depth.is_none() && registered.array.is_none();
+    let first_face = binding == Some(InterfaceTextureKind::D2) && registered.cube;
+    let suffix = if empty_cube { ":empty-cube" } else if first_face { ":face0" } else { "" };
+    let key = TextureKey::new(&format!("<blocks {:x}>\\{texels:?}{suffix}", Arc::as_ptr(&registered) as usize), 0);
+    let source = StoredBlocksSource { blocks: registered.viewed_as(texels), _keyed: registered, empty_cube, first_face };
     Some((key, Arc::new(source)))
 }
 
 impl TextureSource for StoredBlocksSource {
     fn load(&self) -> Result<OwnedTexture, String> {
+        if self.empty_cube {
+            return crate::render::views::render_player_view::mismatched_bitmap(&self.blocks.path, TextureKind::D2, InterfaceTextureKind::Cube);
+        }
+        if self.first_face {
+            // ODST sc150's skyscraper_glass binds a cube to the flat, fisheye
+            // sampler. Like the BSP path, upload only its +X mip chain.
+            return crate::rasterizer::rasterizer_textures::flat_cube_face(&self.blocks);
+        }
         self.blocks.load()
     }
 
@@ -1402,8 +1470,9 @@ pub type BoundTexture = (TextureKey, Arc<dyn TextureSource>, SamplerState);
 
 /// The texture a pass's sampler `name` reads, the GL preview's way
 /// (`draw_pass`'s texture loop): the albedo pass's targets, the material's
-/// own map (the image an animation picks, as `uploaded_key` does), or the
-/// fallback for its kind.
+/// own map (the image an animation picks, as `uploaded_key` does) as a
+/// sampler of `kind` reads it (`gen3_texture_for_binding`), or the fallback
+/// for its kind.
 pub fn material_texture(gen3: &Gen3Material, name: &str, kind: InterfaceTextureKind, frame: Option<usize>) -> BoundTexture {
     let target = match name {
         "albedo_texture" | "ps_view_albedo" => Some(ALBEDO_TARGET),
@@ -1415,11 +1484,39 @@ pub fn material_texture(gen3: &Gen3Material, name: &str, kind: InterfaceTextureK
         return (texture.key, texture.source, texture.sampler);
     }
     if let Some(texture) = gen3.textures.iter().find(|texture| texture.uniform == name) {
-        return gen3_texture(texture, frame);
+        return gen3_texture_for_binding(texture, frame, Some(kind));
     }
     let key = TextureKey::new(&format!("<halo3 solid {kind:?}>"), 0);
     let sampler = SamplerState { address: [wgpu::AddressMode::ClampToEdge; 3], filter: Filter::Point, anisotropy: 1, border: None, lod: [None; 2] };
     (key, Arc::new(SolidSource { kind }), sampler)
+}
+
+/// [`material_texture`] for Reach's and Halo 4's materials, whose array
+/// parameters are bound apart: any other array binding reads the black array
+/// (`TextureKind::FlatArray => black_array`).
+pub(crate) fn bound_texture(gen3: &Gen3Material, name: &str, kind: InterfaceTextureKind, frame: Option<usize>) -> BoundTexture {
+    // No uniform and no frame target is named "": the fallback of `kind`.
+    material_texture(gen3, if kind == InterfaceTextureKind::D2Array { "" } else { name }, kind, frame)
+}
+
+/// [`MaterialPasses::animated_images`] of `gen3`: every image of each
+/// texture a `FrameIndex` function animates (no other holds frames), as
+/// `bound` binds it wherever one of its passes' `interfaces` reads it.
+pub(crate) fn visit_frame_images<'a>(
+    gen3: &Gen3Material,
+    interfaces: impl Iterator<Item = &'a WgpuInterface>,
+    bound: impl Fn(&TextureBinding, usize) -> MaterialTexture,
+    visit: &mut dyn FnMut(MaterialTexture, InterfaceTextureKind),
+) {
+    let mut seen = std::collections::HashSet::new();
+    for binding in interfaces.flat_map(|interface| &interface.textures) {
+        let Some(texture) = gen3.textures.iter().find(|texture| texture.uniform == binding.name) else { continue };
+        if !texture.frames.is_empty() && seen.insert((&binding.name, binding.kind)) {
+            for image in 0..texture.frames.len() {
+                visit(bound(binding, image), binding.kind);
+            }
+        }
+    }
 }
 
 /// The level stages whose draws may sample the scene depth: the two
@@ -1479,6 +1576,13 @@ pub fn bind_soft_fade_depth<'a>(bindings: impl IntoIterator<Item = &'a TextureBi
 /// `texture` as a pass binds it, at image `frame` of its frames (an
 /// animation's pick; `None` the image itself, with its stored levels).
 pub fn gen3_texture(texture: &Gen3Texture, frame: Option<usize>) -> BoundTexture {
+    gen3_texture_for_binding(texture, frame, None)
+}
+
+/// [`gen3_texture`] for a sampler that declares `binding`, where the pass is
+/// known: a bitmap of another shape binds its own view all the same, and
+/// reads what [`stored_blocks_for_binding`] says.
+pub(crate) fn gen3_texture_for_binding(texture: &Gen3Texture, frame: Option<usize>, binding: Option<InterfaceTextureKind>) -> BoundTexture {
     let index = frame.filter(|at| *at < texture.frames.len());
     let image = index.map_or_else(|| texture.image.clone(), |at| texture.frames[at].clone());
     // A chosen image has no stored levels of its own here.
@@ -1486,7 +1590,7 @@ pub fn gen3_texture(texture: &Gen3Texture, frame: Option<usize>) -> BoundTexture
     // A game bitmap goes up as its stored blocks, at full size with every
     // level, as the engines upload it (H4-WARTHOG); the decode is for what
     // has none.
-    if let Some((key, source)) = stored_blocks_texture(&image, texture.texels, true) {
+    if let Some((key, source)) = stored_blocks_for_binding(&image, texture.texels, true, binding) {
         return (key, source, sampler_state(texture));
     }
     let key = TextureKey::new(
@@ -1570,6 +1674,11 @@ pub fn write_member(bytes: &mut [u8], member: &UniformMember, value: &MemberValu
     let float = |bytes: &mut [u8], at: usize, value: f32| put(bytes, at, value.to_le_bytes());
     match (member.ty, value) {
         (ValueType::Mat4, MemberValue::Matrix(m)) => {
+            #[cfg(target_endian = "little")]
+            if let Some(dst) = bytes.get_mut(at..at + 64) {
+                dst.copy_from_slice(bytemuck::bytes_of(m));
+                return;
+            }
             for (i, v) in m.iter().enumerate() {
                 float(bytes, at + i * 4, *v);
             }
@@ -1583,6 +1692,14 @@ pub fn write_member(bytes: &mut [u8], member: &UniformMember, value: &MemberValu
                 _ => return,
             };
             let stride = member.stride.max(16) as usize;
+            #[cfg(target_endian = "little")]
+            if width == 4 && stride == 16 {
+                let data = bytemuck::cast_slice::<_, u8>(&rows[..rows.len().min(member.count as usize)]);
+                if let Some(dst) = bytes.get_mut(at..at + data.len()) {
+                    dst.copy_from_slice(data);
+                    return;
+                }
+            }
             for (i, row) in rows.iter().take(member.count as usize).enumerate() {
                 for (c, v) in row.iter().take(width).enumerate() {
                     float(bytes, at + i * stride + c * 4, *v);
@@ -1621,7 +1738,10 @@ pub fn node_rows(count: usize, pose: &[[f32; 4]], transform: Option<&[f32; 12]>)
     if let Some(t) = transform {
         // A row of the node's 3×4 matrix maps local to its parent; world =
         // T · node, rows of T from its columns.
-        for node in rows.chunks_mut(3) {
+        // All unused nodes have identical input. Compute one transformed
+        // identity (including the spare), then repeat its exact bytes.
+        let unique = (length.div_ceil(3) + 1).min(nodes);
+        for node in rows[..unique * 3].chunks_mut(3) {
             let original = [node[0], node[1], node[2]];
             for (r, out) in node.iter_mut().enumerate() {
                 let tr = [t[r], t[3 + r], t[6 + r], t[9 + r]];
@@ -1630,6 +1750,11 @@ pub fn node_rows(count: usize, pose: &[[f32; 4]], transform: Option<&[f32; 12]>)
                     *value = tr[0] * original[0][c] + tr[1] * original[1][c] + tr[2] * original[2][c] + translation;
                 }
             }
+        }
+        if unique < nodes {
+            let first = (unique - 1) * 3;
+            let identity = [rows[first], rows[first + 1], rows[first + 2]];
+            rows[unique * 3..].as_chunks_mut::<3>().0.fill(identity);
         }
     }
     rows
@@ -1707,9 +1832,9 @@ pub struct Halo3LevelObjectState {
     /// A turning gear machine's pose on the scene clock
     /// (`device_animation`); none draws the default pose.
     pub animation: Option<Arc<blam_sim::devices::devices::DeviceAnimation>>,
-    /// A turning gear's function makings, for its values at its position
-    /// on the scene clock ([`Self::functions_at`]).
-    pub device: Option<Arc<blam_sim::devices::devices::DeviceFunctions>>,
+    /// Its functions on the scene clock, when they move
+    /// ([`Self::functions_at`]).
+    pub live: Option<Arc<blam_sim::objects::object_functions::live::LiveObject>>,
 }
 
 impl Halo3LevelObjectState {
@@ -1727,19 +1852,19 @@ impl Halo3LevelObjectState {
             .enumerate()
             .map(|(index, o)| {
                 let c = o.sphere.center;
-                let own = objects.definition_of(index).is_some_and(|d| d.functions.is_some());
+                let definition = objects.definition_of(index);
+                let own = definition.is_some_and(|d| d.functions.is_some());
                 let device = blam_sim::devices::devices::DeviceFunctions::of(objects, index);
                 let functions = match (&device, o.device) {
                     (Some(device), Some(d)) => Some(device.values_at(d.position, blam_sim::objects::lights::OBJECT_FUNCTION_TIME)),
                     _ => own.then(|| objects.function_values_at_rest(index, &[], blam_sim::objects::lights::OBJECT_FUNCTION_TIME)),
                 };
-                let animation = animations.get(index).cloned().flatten();
                 Self {
                     change_colors: o.change_colors,
                     bound_sphere: [c[0], c[1], c[2], o.sphere.radius],
                     functions,
-                    device: device.filter(|_| animation.is_some()).map(Arc::new),
-                    animation,
+                    live: objects.live.get(index).cloned(),
+                    animation: animations.get(index).cloned().flatten(),
                 }
             })
             .collect()
@@ -1747,13 +1872,13 @@ impl Halo3LevelObjectState {
 }
 
 impl Halo3LevelObjectState {
-    /// The object's function values at scene time `time`: a turning gear's
-    /// at its position then ([`blam_sim::devices::devices::DeviceFunctions`]),
+    /// The object's function values at scene time `time`: those that move
+    /// then (a turning gear's, loose equipment's, a periodic function's),
     /// else the rest values.
     pub fn functions_at(&self, time: f32) -> Option<FunctionValues> {
-        match (&self.device, &self.animation) {
-            (Some(device), Some(animation)) => Some(device.values_at(animation.position_at(time), blam_sim::objects::lights::OBJECT_FUNCTION_TIME)),
-            _ => self.functions.clone(),
+        match &self.live {
+            Some(live) => Some(FunctionValues::clone(&live.values_at(time))),
+            None => self.functions.clone(),
         }
     }
 
@@ -1779,7 +1904,7 @@ impl Default for Halo3LevelObjectState {
     /// White change colours, a unit sphere at the origin, no functions
     /// (what a draw with no object takes).
     fn default() -> Self {
-        Self { change_colors: [[1.0; 3]; 4], bound_sphere: [0.0, 0.0, 0.0, 1.0], functions: None, animation: None, device: None }
+        Self { change_colors: [[1.0; 3]; 4], bound_sphere: [0.0, 0.0, 0.0, 1.0], functions: None, animation: None, live: None }
     }
 }
 
@@ -1872,11 +1997,63 @@ pub fn level_view_value(name: &str, globals: &Halo3ViewGlobals, atmosphere: &Atm
 }
 
 /// One entry's pass and what it reads.
-#[derive(Debug, Clone)]
 struct EntryPass {
     entry: EntryName,
     pass: PassRef,
     interface: Arc<WgpuInterface>,
+    fixed_textures: Option<Halo3FixedTextures>,
+}
+
+struct Halo3FixedTextures {
+    bindings: Vec<usize>,
+    textures: Mutex<Option<(u64, Vec<MaterialTexture>)>>,
+    reads_behind: bool,
+    reads_gel: bool,
+    soft_fade_slots: Vec<usize>,
+}
+
+impl Halo3FixedTextures {
+    fn new(gen3: &Gen3Material, interface: &WgpuInterface) -> Option<Self> {
+        use blam_shade::shader_compiler::shader_include_gen3::SOFT_FADE_DEPTH;
+
+        let mut bindings: Vec<_> = (0..interface.textures.len()).collect();
+        bindings.sort_by_key(|&index| interface.textures[index].binding);
+        let mut reads_behind = false;
+        let mut reads_gel = false;
+        let mut soft_fade_slots = Vec::new();
+        let owns_depth = gen3.textures.iter().any(|texture| texture.uniform == SOFT_FADE_DEPTH);
+        for (slot, &index) in bindings.iter().enumerate() {
+            let binding = &interface.textures[index];
+            let name = &binding.name;
+            let has_frames = gen3.textures.iter().find(|texture| texture.uniform == *name).is_some_and(|texture| !texture.frames.is_empty());
+            if has_frames && gen3.animations.iter().any(|animation| animation.writes == Gen3Animated::Frame && animation.uniform == *name) {
+                return None;
+            }
+            reads_behind |= name == SCENE_LDR_TEXTURE || gen3.screen_maps.iter().any(|map| name.ends_with(map.as_str()));
+            reads_gel |= name == GEL_TEXTURE;
+            if !owns_depth && name == SOFT_FADE_DEPTH && binding.kind == InterfaceTextureKind::D2 {
+                soft_fade_slots.push(slot);
+            }
+        }
+        Some(Self { bindings, textures: Mutex::new(None), reads_behind, reads_gel, soft_fade_slots })
+    }
+
+    fn resolve(&self, gen3: &Gen3Material, interface: &WgpuInterface) -> Vec<MaterialTexture> {
+        let mut cached = self.textures.lock().unwrap_or_else(PoisonError::into_inner);
+        // The plans are fixed, but the bitmap registry (and its test control)
+        // can change which key and source the same image resolves to.
+        let generation = blam_sim::bitmaps::bitmap_stored::stored_blocks_generation();
+        if let Some((_, textures)) = cached.as_ref().filter(|(known, _)| *known == generation) {
+            return textures.clone();
+        }
+        let textures: Vec<_> = self.bindings.iter().map(|&index| {
+            let binding = &interface.textures[index];
+            let (key, source, sampler) = material_texture(gen3, &binding.name, binding.kind, None);
+            MaterialTexture { key, source, sampler }
+        }).collect();
+        *cached = Some((generation, textures.clone()));
+        textures
+    }
 }
 
 
@@ -1913,6 +2090,8 @@ pub struct Halo3Material {
     /// The level whose view's per-view values (atmosphere, exposure) its
     /// draws take ([`Self::set_level`]); `None` outside a level.
     level: Mutex<Option<Arc<Halo3LevelState>>>,
+    /// The level-object global names are the union of the translated passes.
+    level_uniform_names: Vec<String>,
 }
 
 /// Each part's node map, by (mesh, part): slot `k` is model node `map[k]`.
@@ -1992,7 +2171,7 @@ impl Halo3Material {
         let has = |entry: &str| definition.entry_points.iter().any(|known| known == entry);
         let mut wanted: Vec<(EntryName, &str, PassState)> = Vec::new();
         if opaque && has("albedo") {
-            let state = PassState { stencil: object_albedo_stencil(), ..pass_state(ALBEDO, gen3.blend, two_sided) };
+            let state = PassState { stencil: object_rendering_stencil(), ..pass_state(ALBEDO, gen3.blend, two_sided) };
             wanted.push((ALBEDO, "albedo", state));
         }
         if decal && !blam_sim::render_methods::render_method_definitions::RenderMethodOptions::new(&definition, &options).after_lighting() {
@@ -2034,6 +2213,9 @@ impl Halo3Material {
         if opaque && !decal && has("shadow_generate") && crate::render::render_lightmap_shadows::alpha_tested(&definition, &options) {
             wanted.push((crate::render::render_lightmap_shadows::SHADOW_GENERATE, "shadow_generate", crate::render::render_lightmap_shadows::shadow_generate_state()));
         }
+        if extras.stipple && opaque && !decal && has(STIPPLE_ENTRY) {
+            wanted.push((STIPPLE, STIPPLE_ENTRY, stipple_state()));
+        }
         let groups = sampler_groups(&gen3);
         let states: Vec<(&str, u32)> = groups.iter().map(|(name, id)| (name.as_str(), *id)).collect();
         let layout = if extras.vertex_color {
@@ -2051,7 +2233,11 @@ impl Halo3Material {
             let prt = PRT_ENTRIES.contains(&entry);
             let mut own_stages = Vec::new();
             let build = || -> Result<EntryPass, String> {
-                let translated = shaders.method_pass(&definition, &options, name, Halo3Vertex::Skinned, &states)?;
+                let translated = if entry == STIPPLE {
+                    shaders.stipple_pass(&definition, &options, Halo3Vertex::Skinned, &states)
+                } else {
+                    shaders.method_pass(&definition, &options, name, Halo3Vertex::Skinned, &states)
+                }?;
                 let interface = translated.interface.clone().ok_or_else(|| format!("{name}: a pass without an interface"))?;
                 attributes_fed_with(&interface, extras.prt, extras.vertex_color).map_err(|why| format!("{} {name}: {why}", definition.path))?;
                 let mut stage_of = |id, kind: Stage| -> Result<_, String> {
@@ -2075,7 +2261,8 @@ impl Halo3Material {
                 let vertex = stage_of(translated.vertex, Stage::Vertex)?;
                 let fragment = translated.fragment.map(|id| stage_of(id, Stage::Pixel)).transpose()?;
                 let pass = PassRef { vertex, fragment, layout, interface: Some(interface.clone()), state };
-                Ok(EntryPass { entry, pass, interface })
+                let fixed_textures = Halo3FixedTextures::new(&gen3, &interface);
+                Ok(EntryPass { entry, pass, interface, fixed_textures })
             };
             match build() {
                 Ok(pass) => {
@@ -2086,7 +2273,7 @@ impl Halo3Material {
                 // The PRT and camo passes are SW-H3c's additions: one that
                 // does not translate leaves the part to its lit pass (and the
                 // camo undrawn), noted, rather than the whole material out.
-                Err(why) if prt || entry == ACTIVE_CAMO || entry == crate::render::render_lightmap_shadows::SHADOW_GENERATE => skipped.push(why),
+                Err(why) if prt || entry == ACTIVE_CAMO || entry == STIPPLE || entry == crate::render::render_lightmap_shadows::SHADOW_GENERATE => skipped.push(why),
                 Err(why) => return Err(why),
             }
         }
@@ -2115,7 +2302,7 @@ impl Halo3Material {
                     let vertex = stage_of(translated.vertex, Stage::Vertex)?;
                     let fragment = translated.fragment.map(|id| stage_of(id, Stage::Pixel)).transpose()?;
                     let pass = PassRef { vertex, fragment, layout, interface: Some(interface.clone()), state: shield_pass_state(two_sided) };
-                    Ok(EntryPass { entry, pass, interface })
+                    Ok(EntryPass { entry, pass, interface, fixed_textures: None })
                 };
                 match build() {
                     Ok(pass) => {
@@ -2159,7 +2346,8 @@ impl Halo3Material {
                     interface: Some(interface.clone()),
                     state: crate::render::render_lightmap_shadows::self_shadow_generate_state(two_sided),
                 };
-                Ok((EntryPass { entry: crate::render::render_lightmap_shadows::SELF_SHADOW_GENERATE, pass, interface }, vec![vertex, fragment]))
+                let fixed_textures = Halo3FixedTextures::new(&gen3, &interface);
+                Ok((EntryPass { entry: crate::render::render_lightmap_shadows::SELF_SHADOW_GENERATE, pass, interface, fixed_textures }, vec![vertex, fragment]))
             };
             match build() {
                 Ok((pass, own_stages)) => {
@@ -2169,7 +2357,7 @@ impl Halo3Material {
                 Err(why) => skipped.push(format!("{} self shadow shadow_generate: {why}", definition.path)),
             }
         }
-        Ok(Self {
+        let mut material = Self {
             gen3,
             passes,
             stages,
@@ -2183,7 +2371,10 @@ impl Halo3Material {
             node_maps: Mutex::new(None),
             fog: Fog::of(method),
             level: Mutex::new(None),
-        })
+            level_uniform_names: Vec::new(),
+        };
+        material.level_uniform_names = material.uniform_names().into_iter().map(str::to_owned).collect();
+        Ok(material)
     }
 
     /// Whether it draws as a pre-lighting decal ([`DECAL`]).
@@ -2281,6 +2472,9 @@ impl Halo3Material {
     /// Every uniform its passes read, by name: what
     /// [`Halo3ObjectValues::globals`] should answer.
     pub fn uniform_names(&self) -> Vec<&str> {
+        if !self.level_uniform_names.is_empty() && !crate::render::render::frame_caches_off("campaign_names") {
+            return self.level_uniform_names.iter().map(String::as_str).collect();
+        }
         let mut names: Vec<&str> = self
             .passes
             .iter()
@@ -2457,14 +2651,15 @@ impl Halo3Material {
             _ => None,
         };
         let light = mountain_light.as_ref().or(light);
-        let globals = self
-            .uniform_names()
-            .into_iter()
-            .filter_map(|name| {
-                let value = fogged.as_ref().and_then(|(globals, atmosphere)| level_view_value(name, globals, atmosphere));
-                value.or_else(|| level_global(name, view, light)).map(|value| (name.to_owned(), value))
-            })
-            .collect();
+        let global = |name: &str| {
+            let value = fogged.as_ref().and_then(|(globals, atmosphere)| level_view_value(name, globals, atmosphere));
+            value.or_else(|| level_global(name, view, light)).map(|value| (name.to_owned(), value))
+        };
+        let globals = if crate::render::render::frame_caches_off("campaign_h3") {
+            self.uniform_names().into_iter().filter_map(global).collect()
+        } else {
+            self.level_uniform_names.iter().map(String::as_str).filter_map(global).collect()
+        };
         let objects = self.objects.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let own = Halo3LevelObjectState::for_pick(objects.as_deref().unwrap_or(&[]), instance.map(|i| i.pick));
         // A turning gear's pose at the view's time; else the default pose.
@@ -2563,9 +2758,46 @@ impl Halo3Material {
     fn entry_light(entry: EntryName, values: &Halo3ObjectValues) -> Option<Halo3PassLight> {
         kept_entry(entry).1.and_then(|light| values.lights.get(light).cloned())
     }
+
+    /// `None` where this draw has a value-dependent override that the
+    /// regular texture resolver must still apply.
+    fn fixed_draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<Vec<MaterialTexture>> {
+        if crate::render::render::frame_caches_off("campaign_h3") {
+            return None;
+        }
+        let own_shadow = entry == crate::render::render_lightmap_shadows::SELF_SHADOW_GENERATE;
+        let pass = if own_shadow { self.self_shadow_own.as_ref() } else { self.entry_pass(entry) }?;
+        let fixed = pass.fixed_textures.as_ref()?;
+        // The own shadow's path never substitutes a light gel or depth.
+        let (_, light) = kept_entry(entry);
+        let reads_gel = fixed.reads_gel && !own_shadow && light.is_some();
+        let reads_depth = !own_shadow && !fixed.soft_fade_slots.is_empty() && soft_fade_reads_depth(draw.stage, draw.view);
+        let object = if reads_gel || reads_depth || fixed.reads_behind { self.object_values() } else { None };
+        let has_behind = fixed.reads_behind && object.as_ref().is_some_and(|object| object.behind.is_some());
+        let has_gel = reads_gel && light.and_then(|i| object.as_ref()?.lights.get(i)).is_some_and(|light| light.gel.is_some());
+        if has_behind || has_gel {
+            return None;
+        }
+        let mut textures = fixed.resolve(&self.gen3, &pass.interface);
+        if reads_depth && object.is_none() {
+            let depth = MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp());
+            for &slot in &fixed.soft_fade_slots {
+                textures[slot].clone_from(&depth);
+            }
+        }
+        Some(textures)
+    }
 }
 
 impl MaterialPasses for Halo3Material {
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, InterfaceTextureKind)) {
+        let bound = |binding: &TextureBinding, image: usize| {
+            let (key, source, sampler) = material_texture(&self.gen3, &binding.name, binding.kind, Some(image));
+            MaterialTexture { key, sampler, source }
+        };
+        visit_frame_images(&self.gen3, self.passes.iter().map(|pass| &*pass.interface), bound, visit);
+    }
+
     /// The entry's pass on the skinned vertex, whatever `vertex` the
     /// executor names: an object's mesh is the skinned vertex.
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
@@ -2591,7 +2823,24 @@ impl MaterialPasses for Halo3Material {
         false
     }
 
+    fn shares_stage_bindings(&self, entry: EntryName) -> bool {
+        if crate::render::render::frame_caches_off("campaign_h3")
+            || !(matches!(entry, ALBEDO | LIT | DECAL) || PRT_ENTRIES.contains(&entry))
+        {
+            return false;
+        }
+        // The skinned pass and stencil reference are fixed for this entry.
+        // Node maps, transforms and probes affect only the block, which
+        // the executor still writes for each draw.
+        self.entry_pass(entry).and_then(|pass| pass.fixed_textures.as_ref()).is_some_and(|fixed| {
+            !fixed.reads_behind && !fixed.reads_gel && fixed.soft_fade_slots.is_empty()
+        })
+    }
+
     fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
+        if let Some(textures) = self.fixed_draw_textures(entry, draw) {
+            return textures;
+        }
         if entry == crate::render::render_lightmap_shadows::SELF_SHADOW_GENERATE
             && let Some(own) = &self.self_shadow_own
         {
@@ -2653,7 +2902,7 @@ impl MaterialPasses for Halo3Material {
     }
 
     /// The albedo pass writes [`OBJECT_ALBEDO_STENCIL_VALUE`]
-    /// ([`object_albedo_stencil`]).
+    /// (mode 16, [`object_rendering_stencil`]).
     fn stencil_reference(&self, entry: EntryName) -> Option<u32> {
         (entry == ALBEDO).then_some(OBJECT_ALBEDO_STENCIL_VALUE)
     }
@@ -2686,12 +2935,20 @@ impl Halo3PrtPart {
 }
 
 impl MaterialPasses for Halo3PrtPart {
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, InterfaceTextureKind)) {
+        self.material.animated_images(visit);
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         self.material.pass(self.mapped(entry), vertex)
     }
 
     fn merges_instances(&self, entry: EntryName) -> bool {
         self.material.merges_instances(self.mapped(entry))
+    }
+
+    fn shares_stage_bindings(&self, entry: EntryName) -> bool {
+        self.material.shares_stage_bindings(self.mapped(entry))
     }
 
     fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
@@ -2758,6 +3015,10 @@ pub fn camo_sorted_entry(entry: EntryName, behind: bool) -> Option<EntryName> {
 }
 
 impl MaterialPasses for Halo3CamoSortedPart {
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, InterfaceTextureKind)) {
+        self.material.animated_images(visit);
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         self.mapped(entry).and_then(|entry| self.material.pass(entry, vertex))
     }
@@ -3529,8 +3790,13 @@ pub fn parameter_pass(reader: &TagLoader, values: &Values<'_>) -> Gen3Pass {
 /// The shape of the bitmap a user texture `uniform` binds: a cube map, a
 /// volume, else flat.
 pub fn bitmap_shape(reader: &TagLoader, values: &Values<'_>, uniform: &str) -> ParsedTextureKind {
-    let Some((path, index, _)) = parameter_bitmap(values, uniform) else { return ParsedTextureKind::Flat };
-    let Ok(tag) = reader.load(&path, "bitmap", *b"bitm") else { return ParsedTextureKind::Flat };
+    parameter_bitmap(values, uniform).map_or(ParsedTextureKind::Flat, |(path, index, _)| stored_shape(reader, &path, index))
+}
+
+/// The shape of image `index` of the bitmap at `path`, as [`bitmap_shape`]
+/// tells them apart.
+fn stored_shape(reader: &TagLoader, path: &str, index: i16) -> ParsedTextureKind {
+    let Ok(tag) = reader.load(path, "bitmap", *b"bitm") else { return ParsedTextureKind::Flat };
     let images = elements(tag.root(), "bitmaps*");
     let Some(image) = images.get((index.max(0) as usize).min(images.len().saturating_sub(1))) else { return ParsedTextureKind::Flat };
     match image.field("type") {
@@ -3711,14 +3977,10 @@ pub fn parameter_texture(
     animated: bool,
 ) -> Option<Gen3Texture> {
     let (path, index, sampler) = parameter_bitmap(values, uniform)?;
+    let index = constant_frame_index(reader, values.method, uniform, &path).unwrap_or(index);
     // The stored filter mode as this game's renderer samples it.
     let sampler = sampler.map(|sampler| sampler.sampled_by(reader.source().game()));
-    let kind = match kind {
-        ParsedTextureKind::Cube => SamplerKind::Cube,
-        ParsedTextureKind::Volume => SamplerKind::Volume,
-        _ => SamplerKind::Texture2D,
-    };
-    let (image, texels, mips) = read_gen3_bitmap(reader, &path, index, kind)?;
+    let (kind, (image, texels, mips)) = read_bound_bitmap(reader, &path, index, kind)?;
     let frames = if animated {
         let tag = reader.load(&path, "bitmap", *b"bitm").ok();
         let count = tag
@@ -3740,6 +4002,62 @@ pub fn parameter_texture(
         frames,
         lod_bias: blam_sim::bitmaps::bitmap_images::LodBias::NONE,
     })
+}
+
+/// The shape a sampler of `kind` reads its bitmap in: a cube or volume as
+/// one, everything else as a 2D image.
+fn sampler_kind(kind: ParsedTextureKind) -> SamplerKind {
+    match kind {
+        ParsedTextureKind::Cube => SamplerKind::Cube,
+        ParsedTextureKind::Volume => SamplerKind::Volume,
+        _ => SamplerKind::Texture2D,
+    }
+}
+
+/// Image `index` of the bitmap at `path` for a sampler that declares `kind`,
+/// and the kind it was read as. A bitmap that does not read as `kind` (a flat
+/// map named for a cube sampler) is read in its own shape, for
+/// [`gen3_texture_for_binding`] to bind as the games do. So is a volume for a
+/// 2D sampler, though its first slice would read: the games bind the volume
+/// itself. `None` only for a bitmap that does not read at all.
+pub(crate) fn read_bound_bitmap(reader: &TagLoader, path: &str, index: i16, kind: ParsedTextureKind) -> Option<(SamplerKind, blam_sim::bitmaps::bitmap_images::Gen3Bitmap)> {
+    let read = |kind| {
+        let kind = sampler_kind(kind);
+        Some((kind, read_gen3_bitmap(reader, path, index, kind)?))
+    };
+    let stored = stored_shape(reader, path, index);
+    if stored == ParsedTextureKind::Volume {
+        return read(stored);
+    }
+    read(kind).or_else(|| read(stored))
+}
+
+/// The image a constant `FrameIndex` function picks of `uniform`'s bitmap at
+/// `path`. The per-node submit (Halo 3's
+/// `render_method_submit_volatile_per_node`; Reach Sapien 0x140B5B160)
+/// evaluates every such function against the bitmap's image count, a constant
+/// one too. Loose shaders can author this choice without a baked texture
+/// table. Halo 4's materials pick theirs when they are resolved.
+pub(crate) fn constant_frame_index(reader: &TagLoader, method: &RenderMethod, uniform: &str, path: &str) -> Option<i16> {
+    use blam_tags::game::GameId;
+
+    if !matches!(reader.source().game(), Some(GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach)) {
+        return None;
+    }
+    let name = uniform.strip_prefix("UserParameterTexture_")?;
+    let parameter = method.parameters.iter().find(|parameter| parameter.parameter_name == name)?;
+    let frame = parameter.animated_parameters.iter().find(|animated| {
+        animated.parameter_type.is_some_and(|kind| kind.get() == RenderMethodAnimatedParameterType::FrameIndex)
+            && animated.function.is_some()
+    })?;
+    let value = frame.function.as_ref()?.as_constant()?;
+    let tag = reader.load(path, "bitmap", *b"bitm").ok()?;
+    let count = elements(tag.root(), "bitmaps*").len();
+    if count == 0 {
+        return None;
+    }
+    let selected = ((value % count as f32).floor() as usize).min(count - 1);
+    Some(i16::try_from(selected).unwrap_or(i16::MAX))
 }
 
 /// Reach's LOD bias mode for parameter `name`'s texture bound to `bitmap`:
@@ -3886,6 +4204,40 @@ pub fn parameter_textures(
 #[cfg(test)]
 mod tests_prepare {
     use super::*;
+
+    /// A constant frame-index function picks its bitmap's image in each game
+    /// that submits render methods: the assault rifle's cinematic digit and
+    /// Reach's armed detonation charge. The control: image 0, which the
+    /// parameter's own index names.
+    #[test]
+    fn a_constant_frame_index_picks_the_bitmaps_image() {
+        use blam_tags::game::GameId;
+
+        const DIGIT: (&str, &str) = (r"objects\weapons\rifle\assault_rifle\shaders\ones_cinematic", r"objects\weapons\rifle\battle_rifle\bitmaps\numbers_plate");
+        const CHARGE: (&str, &str) = (
+            r"objects\props\human\unsc\detonation_charges\shaders\detonation_charge_lcd_activated",
+            r"objects\props\human\unsc\detonation_charges\bitmaps\detonation_charge_lcd",
+        );
+        for (game, (path, bitmap), map, selected) in [
+            (GameId::Halo3, DIGIT, "self_illum_map", 1),
+            (GameId::Halo3Odst, DIGIT, "self_illum_map", 2),
+            // Its options draw no `base_map`, though it still names one.
+            (GameId::HaloReach, CHARGE, "self_illum_map", 1),
+        ] {
+            let Some(source) = blam_sim::tag_files::test_kits::kit_source(game) else { continue };
+            let reader = crate::host::loader(&crate::host::test_host(), &source);
+            let tag = reader.load(path, "shader", *b"rmsh").unwrap();
+            let method = RenderMethod::from_tag(&tag).unwrap();
+            let resolved = resolved_method(&reader, &method).unwrap();
+            let values = Values { resolved: Some(&resolved), method: &method, sort_layer: blam_sim::render::render_quads::GlobalSortLayer::Normal };
+            let uniform = format!("UserParameterTexture_{map}");
+            let texture = parameter_texture(&reader, &values, &uniform, ParsedTextureKind::Flat, false).unwrap();
+            let image = |index| read_gen3_bitmap(&reader, bitmap, index, SamplerKind::Texture2D).unwrap().0;
+            assert!(Arc::ptr_eq(&texture.image, &image(selected)), "{game:?} {map}: image {selected}");
+            assert!(!Arc::ptr_eq(&texture.image, &image(0)), "{game:?} {map}: control, image 0");
+            assert!(texture.frames.is_empty(), "{game:?} {map}: a constant image choice needs no animation frames");
+        }
+    }
 
     /// WP16-a-S3-03: Halo 3 gives the shield impact to a transparent part
     /// as well as an opaque one, never to a decal; the other games keep it
@@ -4102,11 +4454,20 @@ impl Gen3Material {
 
 #[cfg(test)]
 mod scene_tests {
-    use super::Gen3Material;
+    use super::{
+        Gen3Material, InterfaceTextureKind, OwnedTexture, RenderMethod, TextureKind as UploadKind, Values, bind_pass_textures,
+        material_texture, parameter_pass, resolved_method,
+    };
     use blam_tags::render_method::AlphaBlendMode;
     use blam_shade::shader_compiler::shader_compiler_gen3::Gen3Pass;
     use blam_shade::hlsl::parse::TextureKind;
     use blam_sim::render_methods::render_method_types::{Gen3MaterialDialect, SCENE_LDR_TEXTURE};
+    use blam_tags::TagFile;
+    use blam_tags::game::GameId;
+    use blam_tags::tag_files::tag_fields::TagFieldData;
+    use blam_tags::tag_files::tag_files_sync::TagFileStamp;
+    use blam_tags::tag_files::{TagFileName, TagFilesBackend, TagFilesError};
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     fn material(textures: &[&str], screen_maps: &[&str]) -> Gen3Material {
@@ -4144,6 +4505,39 @@ mod scene_tests {
         }
     }
 
+    /// Every image an index can pick is listed, once for each kind of
+    /// binding that reads it. A still texture lists none.
+    #[test]
+    fn a_frame_index_lists_every_image_it_can_pick() {
+        use super::{MaterialTexture, visit_frame_images};
+        use blam_shade::interface::{TextureBinding, WgpuInterface};
+        use blam_sim::bitmaps::bitmap_images::{Image, ImageTexels};
+        use blam_sim::render_methods::render_method_types::Gen3Texture;
+
+        let image = || Arc::new(Image::volume_of(1, 1, 1, vec![0; 4]));
+        let texture = |name: &str| Gen3Texture::sampled(name, image(), ImageTexels::Linear, None, None);
+        let mut framed = texture("framed");
+        framed.frames = vec![image(), image(), image()];
+        let gen3 = Gen3Material { textures: vec![texture("still"), framed], ..material(&[], &[]) };
+        let interface = |kind| WgpuInterface {
+            textures: ["still", "framed", "unbound"].into_iter().zip(0..)
+                .map(|(name, binding)| TextureBinding { name: name.to_owned(), kind, binding, sampler_slot: binding })
+                .collect(),
+            ..Default::default()
+        };
+        let passes = [InterfaceTextureKind::D2, InterfaceTextureKind::D2, InterfaceTextureKind::Cube].map(interface);
+        let bound = |binding: &TextureBinding, image: usize| {
+            let (key, source, sampler) = material_texture(&gen3, &binding.name, binding.kind, Some(image));
+            MaterialTexture { key, sampler, source }
+        };
+        let mut listed = Vec::new();
+        visit_frame_images(&gen3, passes.iter(), bound, &mut |texture, kind| listed.push((kind, texture.key.image)));
+        let expected: Vec<_> = [InterfaceTextureKind::D2, InterfaceTextureKind::Cube].into_iter()
+            .flat_map(|kind| (0..3).map(move |image| (kind, image)))
+            .collect();
+        assert_eq!(listed, expected);
+    }
+
     #[test]
     fn a_material_reading_the_scene_ldr_texture_or_a_screen_map_wants_the_scene_copied() {
         assert!(material(&[SCENE_LDR_TEXTURE], &[]).samples_scene_behind());
@@ -4152,5 +4546,358 @@ mod scene_tests {
             !material(&["base_map", "albedo_texture"], &[]).samples_scene_behind(),
             "a material reading only its own maps needs no copy"
         );
+    }
+
+    #[test]
+    fn halo3_prepared_object_textures_match_legacy_binding_order_and_overrides() {
+        use super::{
+            ALBEDO, ALBEDO_TARGET, DrawContext, EntryPass, Halo3FixedTextures, Halo3Material,
+            Halo3ObjectValues, LIT, MaterialPasses, PassRef, PassState, ShaderId, TargetRef,
+            VertexLayoutId, WgpuInterface,
+        };
+        use blam_shade::interface::TextureBinding;
+        use crate::render::{render::FRAME_PART_OFF, render_mesh::MeshId, render_scene::Scene};
+
+        let mut gen3 = material(&[], &[]);
+        gen3.dialect = Gen3MaterialDialect::Halo3;
+        let pass = |entry, first: &str| {
+            let binding = |name: &str, binding| TextureBinding {
+                name: name.to_owned(), kind: InterfaceTextureKind::D2, binding, sampler_slot: 0,
+            };
+            let interface = Arc::new(WgpuInterface {
+                textures: vec![binding("albedo_texture", 3), binding(first, 1)],
+                ..Default::default()
+            });
+            let fixed_textures = Halo3FixedTextures::new(&gen3, &interface);
+            let pass = PassRef {
+                vertex: ShaderId(0), fragment: None, layout: VertexLayoutId(0), state: PassState::opaque(),
+                interface: Some(interface.clone()),
+            };
+            EntryPass { entry, pass, interface, fixed_textures }
+        };
+        let passes = vec![pass(ALBEDO, "missing_bitmap"), pass(LIT, SCENE_LDR_TEXTURE)];
+        let object = Halo3Material {
+            gen3: Arc::new(gen3), passes, stages: Vec::new(), object: Default::default(),
+            lights: Default::default(), objects: Default::default(), entries: Vec::new(),
+            self_shadow: None, self_shadow_own: None, skipped: Vec::new(), node_maps: Default::default(),
+            fog: Default::default(), level: Default::default(), level_uniform_names: Vec::new(),
+        };
+        let view = Default::default();
+        let scene = Scene::default();
+        let check = |entry| {
+            let draw = DrawContext {
+                stage: "test", view: &view, scene: &scene, instance: 0, instances: &[0],
+                mesh: MeshId(0), part: 0, pass: &object.entry_pass(entry).unwrap().pass,
+            };
+            let before = FRAME_PART_OFF.replace(Some("campaign_h3"));
+            let legacy = object.draw_textures(entry, &draw);
+            assert!(!object.shares_stage_bindings(entry));
+            FRAME_PART_OFF.set(before);
+            let prepared = object.draw_textures(entry, &draw);
+            assert_eq!(legacy.len(), prepared.len());
+            for (a, b) in legacy.iter().zip(&prepared) {
+                assert_eq!((&a.key, a.sampler, a.frame_target()), (&b.key, b.sampler, b.frame_target()));
+            }
+            assert_eq!(prepared[1].frame_target(), Some(ALBEDO_TARGET));
+            prepared[0].frame_target()
+        };
+        assert_eq!(check(LIT), None);
+        object.set_object(Halo3ObjectValues { behind: Some(TargetRef::Frame(7)), ..Default::default() });
+        assert_eq!(check(LIT), Some(TargetRef::Frame(7)));
+        assert_eq!(check(ALBEDO), None);
+        assert!(!object.shares_stage_bindings(LIT));
+    }
+
+    /// A game's tags where every name is one bitmap.
+    struct BitmapBackend(GameId, Arc<TagFile>);
+
+    impl TagFilesBackend for BitmapBackend {
+        fn game(&self) -> Option<GameId> { Some(self.0) }
+        fn root_directory_path(&self) -> &Path { Path::new("") }
+        fn load_from_backend(&self, _: &TagFileName) -> Result<Arc<TagFile>, TagFilesError> { Ok(self.1.clone()) }
+        fn tag_file_exists(&self, _: &TagFileName) -> bool { true }
+        fn tag_file_read_only(&self, _: &TagFileName) -> bool { true }
+        fn tag_file_stamp(&self, _: &TagFileName) -> Option<TagFileStamp> { None }
+        fn tag_file_path(&self, _: &TagFileName) -> Option<PathBuf> { None }
+        fn tag_file_name_from_path(&self, _: &Path) -> Option<TagFileName> { None }
+    }
+
+    /// Bitmap format options, at the same place in every later game's list.
+    const A8: i16 = 0;
+    const A8R8G8B8: i16 = 11;
+
+    impl BitmapBackend {
+        /// One 1×1 image of `format`: a 3D texture of `slices`, or a 2D
+        /// texture with none.
+        fn new(game: GameId, format: i16, slices: Option<i8>, pixels: Vec<u8>) -> Self {
+            let mut tag = TagFile::new(blam_tags::test_kits::definition(&format!("{}/bitmap.json", game.as_str()))).unwrap();
+            {
+                let mut root = tag.root_mut();
+                root.field_mut("processed pixel data").unwrap().set(TagFieldData::Data(pixels)).unwrap();
+                let mut field = root.field_mut("bitmaps").unwrap();
+                let mut block = field.as_block_mut().unwrap();
+                let index = block.add_element();
+                let mut bitmap = block.element_mut(index).unwrap();
+                let shape = i8::from(slices.is_some());
+                // Reach made the enum a byte.
+                let shape = if matches!(game, GameId::Halo3 | GameId::Halo3Odst) {
+                    TagFieldData::ShortEnum { value: shape.into(), name: None }
+                } else {
+                    TagFieldData::CharEnum { value: shape, name: None }
+                };
+                for (name, value) in [
+                    ("type", shape),
+                    ("width", TagFieldData::ShortInteger(1)),
+                    ("height", TagFieldData::ShortInteger(1)),
+                    ("depth", TagFieldData::CharInteger(slices.unwrap_or(1))),
+                    ("format", TagFieldData::ShortEnum { value: format, name: None }),
+                    ("pixels offset", TagFieldData::LongInteger(0)),
+                    ("mipmap count", TagFieldData::CharInteger(0)),
+                ] {
+                    bitmap.field_mut(name).unwrap().set(value).unwrap();
+                }
+            }
+            Self(game, Arc::new(tag))
+        }
+    }
+
+    /// A volume named for a 2D sampler is bound whole in every game: its
+    /// stored texels, or its decode where the format is recolored (a8). No
+    /// 2D view fits it, so the sampler reads zero (`TextureCache`), not the
+    /// first slice. The control: a flat bitmap of the format goes up flat.
+    #[test]
+    fn a_volume_named_for_a_flat_sampler_stays_a_volume() {
+        use super::{SamplerKind, gen3_texture_for_binding, read_bound_bitmap};
+        use blam_sim::game::game_rules::SimRules;
+        use blam_sim::render_methods::render_method_types::Gen3Texture;
+        use blam_sim::tag_files::tag_loader::TagLoader;
+
+        for game in [GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
+            for (format, size) in [(A8, 1), (A8R8G8B8, 4)] {
+                for (slices, read_as, uploaded_as) in [(Some(2), SamplerKind::Volume, UploadKind::D3(2)), (None, SamplerKind::Texture2D, UploadKind::D2)] {
+                    let backend = BitmapBackend::new(game, format, slices, vec![9; if slices.is_some() { 2 * size } else { size }]);
+                    let reader = TagLoader::new(Arc::new(backend), "", SimRules::of_game(Some(game)), true);
+                    let (kind, (image, texels, mips)) = read_bound_bitmap(&reader, "map", 0, TextureKind::Flat).expect("the bitmap reads");
+                    let texture = Gen3Texture::sampled("map", image, texels, mips, None);
+                    let (_, source, _) = gen3_texture_for_binding(&texture, None, Some(InterfaceTextureKind::D2));
+                    let uploaded = match source.load().expect("the bitmap loads") {
+                        OwnedTexture::Raw { kind, .. } | OwnedTexture::Bitmap { kind, .. } => kind,
+                    };
+                    assert_eq!((kind, uploaded), (read_as, uploaded_as), "{game:?}, format {format}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn halo3_fixed_textures_follow_stored_block_replacements() {
+        use super::Halo3FixedTextures;
+        use blam_shade::interface::{TextureBinding, WgpuInterface};
+        use blam_sim::bitmaps::bitmap_images::Image;
+        use blam_sim::bitmaps::bitmap_stored::{BLOCKS_OFF, BlocksView, StoredBlocks, forget_stored_blocks, register_stored_blocks};
+        use blam_sim::bitmaps::bitmap_texels::TextureImage;
+        use blam_sim::render_methods::render_method_types::Gen3Texture;
+        use blam_sim::tag_files::tag_loader::TagReread;
+        use blam_tags::bitmap::{BitmapFormat, SubresourceOrder};
+
+        let image = Arc::new(Image::Flat(TextureImage {
+            rgba: Arc::new(vec![3; 4].into()),
+            width: 1,
+            height: 1,
+            repeat_x: true,
+            repeat_y: true,
+            scale: [1.0, 1.0],
+        }));
+        let register = |pixel| {
+            let backend = BitmapBackend::new(GameId::Halo3, A8R8G8B8, None, vec![pixel; 4]);
+            register_stored_blocks(&image, Arc::new(StoredBlocks {
+                reread: TagReread::new(Arc::new(backend), None),
+                path: "test_bitmap".to_owned(),
+                index: 0,
+                format: BitmapFormat::A8r8g8b8,
+                cube: false,
+                depth: None,
+                array: None,
+                width: 1,
+                height: 1,
+                mips: 1,
+                order: SubresourceOrder::ChainMajor,
+                view: BlocksView::Native { srgb: false },
+            }));
+        };
+        let mut gen3 = material(&[], &[]);
+        gen3.dialect = Gen3MaterialDialect::Halo3;
+        gen3.textures.push(Gen3Texture::plain("base_map", image.clone()));
+        let interface = WgpuInterface {
+            textures: vec![TextureBinding {
+                name: "base_map".to_owned(), kind: InterfaceTextureKind::D2, binding: 0, sampler_slot: 0,
+            }],
+            ..Default::default()
+        };
+        let fixed = Halo3FixedTextures::new(&gen3, &interface).unwrap();
+        let check = |pixel| {
+            let textures = fixed.resolve(&gen3, &interface);
+            let (key, _, sampler) = material_texture(&gen3, "base_map", InterfaceTextureKind::D2, None);
+            assert_eq!(textures[0].key, key);
+            assert_eq!(textures[0].sampler, sampler);
+            let bytes = match textures[0].source.load().unwrap() {
+                OwnedTexture::Raw { bytes, .. } | OwnedTexture::Bitmap { bytes, .. } => bytes,
+            };
+            assert_eq!(bytes, vec![pixel; 4]);
+            key
+        };
+        let decode = check(3);
+        register(7);
+        let first = check(7);
+        assert_ne!(first, decode);
+        register(13);
+        let second = check(13);
+        assert_ne!(second, first);
+        let previous = BLOCKS_OFF.replace(true);
+        let disabled = check(3);
+        BLOCKS_OFF.set(previous);
+        assert_eq!(disabled, decode);
+        assert_eq!(check(13), second);
+        forget_stored_blocks(&image);
+        assert_eq!(check(3), decode);
+    }
+
+    /// Every game binds a bitmap's own view, whatever shape the shader
+    /// declares: a flat map reads zero as a cube, and a cube its first face
+    /// as a flat map. The controls: a sampler of the map's own shape takes
+    /// its stored blocks whole, and a name with no map the solid.
+    #[test]
+    fn a_map_of_another_shape_binds_its_own_view_in_every_dialect() {
+        use super::bound_texture;
+        use blam_sim::bitmaps::bitmap_images::Image;
+        use blam_sim::bitmaps::bitmap_stored::{BlocksView, StoredBlocks, register_stored_blocks};
+        use blam_sim::bitmaps::bitmap_texels::{Texels, TextureImage};
+        use blam_sim::render_methods::material_submit_halo4::H4Submit;
+        use blam_sim::render_methods::render_method_types::Gen3Texture;
+
+        let texels = || Arc::new(Texels::from(vec![3; 4]));
+        let map = |name: &str, image: Image| {
+            let cube = matches!(image, Image::Cube { .. });
+            let image = Arc::new(image);
+            register_stored_blocks(&image, Arc::new(StoredBlocks {
+                reread: blam_sim::tag_files::tag_loader::TagReread::new(Arc::new(blam_tags::tag_file_backends::TagSource::SingleFile { path: std::path::PathBuf::from("t") }), None),
+                path: name.to_owned(),
+                index: 0,
+                format: blam_tags::bitmap::BitmapFormat::A8r8g8b8,
+                cube,
+                depth: None,
+                array: None,
+                width: 1,
+                height: 1,
+                mips: 1,
+                order: blam_tags::bitmap::SubresourceOrder::ChainMajor,
+                view: BlocksView::Native { srgb: false },
+            }));
+            Gen3Texture::plain(name, image)
+        };
+        let halo4 = H4Submit::new(blam_tags::material::BakedMaterial::default(), 0, 0, None);
+        for dialect in [Gen3MaterialDialect::Halo3, Gen3MaterialDialect::Reach, Gen3MaterialDialect::Halo4(Arc::new(halo4))] {
+            let game = match dialect {
+                Gen3MaterialDialect::Halo3 => "Halo 3",
+                Gen3MaterialDialect::Reach => "Reach",
+                Gen3MaterialDialect::Halo4(_) => "Halo 4",
+            };
+            let flat = Image::Flat(TextureImage { rgba: texels(), width: 1, height: 1, repeat_x: true, repeat_y: true, scale: [1.0, 1.0] });
+            let cube = Image::Cube { size: 1, faces: std::array::from_fn(|_| texels()) };
+            let gen3 = Gen3Material { dialect, textures: vec![map("flat", flat), map("cube", cube)], ..material(&[], &[]) };
+            let tag = |name: &str, kind| bound_texture(&gen3, name, kind, None).0.tag;
+            let (zero_key, zero, _) = bound_texture(&gen3, "flat", InterfaceTextureKind::Cube, None);
+            assert!(zero_key.tag.ends_with(":empty-cube"), "{game}: {zero_key:?}");
+            let OwnedTexture::Raw { kind, bytes, .. } = zero.load().expect("the zero cube") else { panic!("{game}: a zero cube") };
+            assert_eq!((kind, bytes), (UploadKind::Cube, vec![0; 24]), "{game}");
+            let face = tag("cube", InterfaceTextureKind::D2);
+            assert!(face.starts_with("<blocks") && face.ends_with(":face0"), "{game}: {face}");
+            for (name, kind) in [("flat", InterfaceTextureKind::D2), ("cube", InterfaceTextureKind::Cube)] {
+                let own = tag(name, kind);
+                assert!(own.starts_with("<blocks") && !own.contains(':'), "{game}: control, {name} on its own sampler: {own}");
+            }
+            for (name, kind) in [("none", InterfaceTextureKind::Cube), ("flat", InterfaceTextureKind::D2Array)] {
+                let solid = tag(name, kind);
+                assert!(solid.starts_with("<halo3 solid"), "{game}: control, {name} as {kind:?}: {solid}");
+            }
+        }
+    }
+
+    #[test]
+    fn odst_sc150_flat_environment_reads_only_the_positive_x_mip_chain() {
+        let Some(source) = blam_sim::tag_files::test_kits::kit_source(blam_tags::game::GameId::Halo3Odst) else { return };
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
+        let tag = reader.load(r"levels\atlas\sc150\sky\shaders\skyscraper_glass", "shader", *b"rmsh").unwrap();
+        let method = RenderMethod::from_tag(&tag).unwrap();
+        let resolved = resolved_method(&reader, &method).unwrap();
+        let values = Values { resolved: Some(&resolved), method: &method, sort_layer: blam_sim::render::render_quads::GlobalSortLayer::Normal };
+        let mut material = material(&[], &[]);
+        material.dialect = Gen3MaterialDialect::Halo3;
+        bind_pass_textures(&reader, &values, &parameter_pass(&reader, &values), &mut material);
+        let name = "UserParameterTexture_flat_environment_map";
+        let (flat_key, flat, sampler) = material_texture(&material, name, InterfaceTextureKind::D2, None);
+        let (cube_key, cube, cube_sampler) = material_texture(&material, name, InterfaceTextureKind::Cube, None);
+        assert_ne!(flat_key, cube_key);
+        assert_eq!(sampler, cube_sampler);
+        let data = |texture: OwnedTexture, expected_kind| match texture {
+            OwnedTexture::Bitmap { format, kind, width, height, mips, srgb, order, bytes } => {
+                assert_eq!((kind, width, height, mips), (expected_kind, 256, 256, 5));
+                (format, srgb, order, bytes)
+            }
+            _ => panic!("expected native blocks"),
+        };
+        let (format, srgb, order, face) = data(flat.load().unwrap(), UploadKind::D2);
+        let (cube_format, cube_srgb, cube_order, all) = data(cube.load().unwrap(), UploadKind::Cube);
+        assert_eq!((format, srgb, order), (cube_format, cube_srgb, blam_tags::bitmap::SubresourceOrder::ChainMajor));
+        let mut expected = Vec::new();
+        for mip in 0..5 {
+            let at = blam_tags::bitmap::subresource_offset(format, 256, 256, 5, 6, cube_order, 0, mip) as usize;
+            let size = format.level_bytes(256 >> mip, 256 >> mip) as usize;
+            expected.extend_from_slice(&all[at..at + size]);
+        }
+        assert!(face == expected);
+    }
+
+    #[test]
+    fn odst_hub_panels_object_material_binds_zero_cube_and_keeps_detail_map() {
+        use crate::render::views::render_player_view::kind_mismatches;
+
+        let Some(source) = blam_sim::tag_files::test_kits::kit_source(blam_tags::game::GameId::Halo3Odst) else { return };
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
+        let tag = reader.load(r"levels\atlas\shared\shaders\metals\hub_panels", "shader", *b"rmsh").expect("the stock hub_panels shader reads");
+        let method = RenderMethod::from_tag(&tag).expect("a render method");
+        let resolved = resolved_method(&reader, &method).expect("the shader's options resolve");
+        let values = Values { resolved: Some(&resolved), method: &method, sort_layer: blam_sim::render::render_quads::GlobalSortLayer::Normal };
+
+        // Scenario objects collect the authored maps during the reflection-only
+        // load. The later lit shader declares the environment sampler as Cube.
+        let mut material = material(&[], &[]);
+        material.dialect = Gen3MaterialDialect::Halo3;
+        let reflection = parameter_pass(&reader, &values);
+        bind_pass_textures(&reader, &values, &reflection, &mut material);
+        let path = r"levels\atlas\shared\default\bitmaps\d_metal_hub_detail";
+        let environment = "UserParameterTexture_environment_map";
+        assert!(reflection.textures.iter().any(|(name, kind)| name == environment && *kind == TextureKind::Flat));
+
+        let (cube_key, cube, sampler) = material_texture(&material, environment, InterfaceTextureKind::Cube, None);
+        let (flat_key, flat, flat_sampler) = material_texture(&material, environment, InterfaceTextureKind::D2, None);
+        assert_eq!(sampler, flat_sampler, "binding the zero cube preserves the shader's sampler");
+        assert_ne!(cube_key, flat_key, "uploading the cube cannot fill the 2D texture's cache entry");
+        let description = format!("{path} #0");
+        assert_eq!(flat.describe().as_deref(), Some(description.as_str()));
+        assert_eq!(cube.describe().as_deref(), Some(description.as_str()));
+        let OwnedTexture::Raw { kind, width, height, bytes, .. } = cube.load().expect("the cube binding loads") else {
+            panic!("the environment sampler must get a zero cube");
+        };
+        assert_eq!((kind, width, height, bytes), (UploadKind::Cube, 1, 1, vec![0; 24]));
+        assert!(kind_mismatches().iter().any(|(p, stored, bound)| p == path && stored == "D2" && bound == "Cube"));
+
+        let (_, detail, _) = material_texture(&material, "UserParameterTexture_detail_map", InterfaceTextureKind::D2, None);
+        assert_eq!(detail.describe().as_deref(), Some(description.as_str()));
+        let OwnedTexture::Bitmap { kind, width, height, .. } = detail.load().expect("the same bitmap loads as a detail map") else {
+            panic!("the detail sampler must keep the stored 2D image");
+        };
+        assert_eq!(kind, UploadKind::D2);
+        assert!(width > 1 && height > 1);
     }
 }

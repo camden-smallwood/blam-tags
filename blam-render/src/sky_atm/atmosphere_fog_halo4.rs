@@ -110,7 +110,7 @@ fn test_near_fog_depth(bias: f32) -> bool {
     bias < 0.0
 }
 
-/// H2AMP Sapien 0x140C2F2D0, tag test 0x140888990; H4 0x140890280.
+/// H2AMP Sapien 0x140C2F2D0, tag_test 0x140888990; H4 tag_test 0x140890280.
 /// Project the point |bias| along the upper corner ray. The quad has this
 /// constant depth across the entire screen. `projection_bounds.x1/y1`
 /// (+0x6C/+0x74) follow from the projection scale and offset, as in Ares
@@ -141,6 +141,28 @@ pub(crate) fn fog_stages(view: View, quad: u32, table: EntryName, apply: EntryNa
         ..StageDesc::default()
     };
     vec![stage("fog table", table, FOG_TABLE_TARGET, false), stage("screen fog", apply, TargetRef::Hdr, test_near_fog_depth(distance_bias))]
+}
+
+/// Every table and apply [`fog_entries`] can pick, the apply on each
+/// attachment the settings' `distance_biases` give it. For the loading pass:
+/// a view whose cluster blends no fog draws none of them.
+pub(crate) fn fog_preload_stages(view: View, quad: u32, distance_biases: impl IntoIterator<Item = f32>) -> Vec<StageDesc> {
+    let mut stages: Vec<StageDesc> = Vec::new();
+    for bias in distance_biases {
+        for (table, apply) in [
+            (FOG_TABLE_MIXED, FOG_APPLY),
+            (FOG_TABLE_SEPARATE, FOG_APPLY_LIT),
+            (FOG_TABLE_MIXED_FUNCTIONS, FOG_APPLY),
+            (FOG_TABLE_SEPARATE_FUNCTIONS, FOG_APPLY_LIT),
+        ] {
+            for stage in fog_stages(view, quad, table, apply, bias) {
+                if !stages.iter().any(|known| known.entry == stage.entry && known.targets == stage.targets) {
+                    stages.push(stage);
+                }
+            }
+        }
+    }
+    stages
 }
 
 /// `s_atmosphere_constant_0..9` for a pass of `table` (generation) or the
@@ -237,6 +259,43 @@ pub fn view_inverse(view_projection: &[[f32; 4]; 4]) -> Option<[f32; 16]> {
     Some(std::array::from_fn(|i| m[i / 4][i % 4]))
 }
 
+// Both MCC builds set clamp and filter selector 2 for PS slots 1 and 3
+// (tag_test: H2AMP 0x140888990, filter table 0x141B88CB0; H4 0x140890280,
+// 0x141B87890). Selector 2 is D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT.
+// Wgpu binds the depth aspect as an unfilterable float view; reconstruct
+// the filter with mip-zero loads, keeping the shader's normalized UV.
+const SCREEN_DEPTH_BILINEAR: &str = r"
+vec4 hlsl_screen_fog_depth(in texture2D image_texture, vec2 uv) {
+    ivec2 size = textureSize(image_texture, 0);
+    vec2 texel = clamp(uv * vec2(size) - 0.5, vec2(0.0), vec2(size - 1));
+    vec2 center = round(texel);
+    // A full-size quad samples the stored texel center. Undo interpolation
+    // roundoff within half of D3D11's minimum subtexel precision step.
+    if (all(lessThanEqual(abs(texel - center), vec2(1.0 / 512.0)))) {
+        return texelFetch(image_texture, ivec2(center), 0);
+    }
+    ivec2 lo = ivec2(floor(texel));
+    ivec2 hi = min(lo + 1, size - 1);
+    vec2 weight = texel - vec2(lo);
+    vec4 top = mix(texelFetch(image_texture, lo, 0),
+                   texelFetch(image_texture, ivec2(hi.x, lo.y), 0), weight.x);
+    vec4 bottom = mix(texelFetch(image_texture, ivec2(lo.x, hi.y), 0),
+                      texelFetch(image_texture, hi, 0), weight.x);
+    return mix(top, bottom, weight.y);
+}
+";
+
+fn linearize_screen_depth(source: &str, depth: &str) -> Result<Arc<str>, String> {
+    let fetch = format!("texture(sampler2D({depth}, hlsl_s_{depth}), ");
+    if source.matches(&fetch).count() != 1 {
+        return Err(format!("screen fog apply: expected one DX11 depth sample of {depth}"));
+    }
+    let source = source.replace(&fetch, &format!("hlsl_screen_fog_depth({depth}, "));
+    let directives: usize = source.split_inclusive('\n').take_while(|line| line.starts_with('#')).map(str::len).sum();
+    let (header, body) = source.split_at(directives);
+    Ok(Arc::from(format!("{header}{SCREEN_DEPTH_BILINEAR}{body}")))
+}
+
 /// One of the fog's passes as a material on the fog quad.
 pub struct H4FogPass {
     entry: EntryName,
@@ -261,7 +320,7 @@ impl H4FogPass {
     /// `screen_atmospheric_fog`) for `entry`.
     pub fn new(shaders: &mut H4Shaders, source: &blam_tags::tag_file_backends::TagSource, index: usize, entry: EntryName, technique: usize) -> Result<Self, String> {
         let table = technique < 4;
-        // Textures share sampler slots: the depth (point), the table
+        // Textures share sampler slots: the depth (unfilterable), the table
         // (bilinear, clamped), and the rest, which bind white.
         let group = |name: &str| -> u32 {
             if name.starts_with("ps_depth_sampler") {
@@ -288,22 +347,24 @@ impl H4FogPass {
         // The table is a lookup, not the picture: its rows stay where the
         // source writes them (the quad's D3D convention, M 0x140890280).
         let mut stages = Vec::new();
-        let mut keep = |id: ShaderId| -> Option<ShaderId> {
-            let stage = made.iter().find(|stage| stage.id() == id)?.clone();
-            let unturned: Option<Arc<str>> = match &stage.source {
-                StageSource::Glsl { source, fragment: false } if table => Some(Arc::from(source.replace("    gl_Position.y = -gl_Position.y;\n", ""))),
-                _ => None,
-            };
-            let stage = match unturned {
-                Some(text) => ShaderStage { source: StageSource::Glsl { source: text, fragment: false }, ..stage },
-                None => stage,
-            };
+        let mut keep = |id: ShaderId| -> Result<ShaderId, String> {
+            let mut stage = made.iter().find(|stage| stage.id() == id).ok_or("a fog stage not kept")?.clone();
+            match &mut stage.source {
+                StageSource::Glsl { source, fragment: false } if table => {
+                    *source = Arc::from(source.replace("    gl_Position.y = -gl_Position.y;\n", ""));
+                }
+                StageSource::Glsl { source, fragment: true } if !table => {
+                    let depth = interface.textures.iter().find(|binding| binding.name.starts_with("ps_depth_sampler")).ok_or("screen fog apply: missing depth binding")?;
+                    *source = linearize_screen_depth(source, &depth.name)?;
+                }
+                _ => {}
+            }
             let id = stage.id();
             stages.push(stage);
-            Some(id)
+            Ok(id)
         };
-        let vertex = keep(vertex).ok_or("a fog stage not kept")?;
-        let fragment = Some(keep(fragment).ok_or("a fog stage not kept")?);
+        let vertex = keep(vertex)?;
+        let fragment = Some(keep(fragment)?);
         let state = if table {
             PassState { depth_write: false, cull: CullKey::NONE, write_mask: [wgpu::ColorWrites::ALL.bits() as u8; 4], ..PassState::default() }
         } else {
@@ -421,8 +482,9 @@ impl MaterialPasses for H4FogPass {
         (entry == self.entry).then(|| self.pass.clone())
     }
 
-    /// The apply's table (bilinear, clamped) and depth (point); white for
-    /// the rest (the colour copy and mask, which the apply does not need).
+    /// The apply's table uses a bilinear clamp sampler. The depth slot's
+    /// point sampler is a binding placeholder: the shader filters mip-zero
+    /// loads itself. The unused colour copy and mask bind white.
     fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
         let _ = draw;
         if entry != self.entry {
@@ -512,6 +574,25 @@ mod tests {
                 assert_eq!(screen.depth_read_only, bias < 0.0);
             }
         }
+    }
+
+    /// The loading pass asks for whatever a later view's fog draws, once
+    /// each.
+    #[test]
+    fn the_loading_pass_asks_for_every_fog_a_view_can_draw() {
+        let view = blam_sim::camera::flying_camera::FlyingCamera::default().view([1230, 784]);
+        for (biases, applies) in [(vec![0.0, 0.5], 2), (vec![-15.0], 2), (vec![0.0, -15.0, -2.0], 4)] {
+            let preload = fog_preload_stages(view, 7, biases.iter().copied());
+            assert_eq!(preload.len(), 4 + applies, "{biases:?}");
+            for (fog_type, functions, &bias) in biases.iter().flat_map(|bias| (0..8).flat_map(move |kind| [(kind, false, bias), (kind, true, bias)])) {
+                let (table, apply) = fog_entries(&constants(fog_type, false), functions).expect("a fog");
+                for drawn in fog_stages(view, 7, table, apply, bias) {
+                    let asked = preload.iter().find(|asked| asked.entry == drawn.entry && asked.targets == drawn.targets).expect("asked for");
+                    assert_eq!((asked.depth_read_only, asked.select, &asked.state_override), (drawn.depth_read_only, drawn.select, &drawn.state_override));
+                }
+            }
+        }
+        assert!(fog_preload_stages(view, 7, []).is_empty(), "a level without fog asks for none");
     }
 
     /// The table reads the LUT and the three layers in 4–9; the apply the

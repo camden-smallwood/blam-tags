@@ -407,7 +407,7 @@ pub fn halo4_screen_fog_constants(b: &Halo4FogBlend, camera_z: f32) -> Halo4Scre
     let (mut max_dist, mut z_ceil, mut z_floor) = (0.0f32, f32::MIN, f32::MAX);
     for l in &active {
         let t = actual_thickness(l.thickness);
-        // H2AMP 0x14090C230 uses -logf(0.001) / logf(2), then divides by thickness′.
+        // H2AMP tag_test 0x14090C230 uses -logf(0.001) / logf(2), then divides by thickness′.
         let big_d = if t <= 1e-6 { 100.0 } else { -(0.001_f32.ln() / 2.0_f32.ln()) / t };
         let d = big_d.min(l.falloff_end.max(100.0));
         let r = if b.ceiling_on { big_d.min(l.falloff_end) } else { d };
@@ -423,15 +423,20 @@ pub fn halo4_screen_fog_constants(b: &Halo4FogBlend, camera_z: f32) -> Halo4Scre
     if mixed && b.ground_on && b.sky_on {
         z_mid = z_mid.min((b.ground.base_height + b.ground.fog_height).min(b.sky.base_height + b.sky.fog_height));
     }
-    let a = (z_ceil - z_floor).log2();
-    let bb = (z_mid - z_floor).log2() - a;
+    // H2AMP tag_test 0x14090CF28–0x14090D05C computes each logarithm by
+    // change of base. The rounded reciprocal also feeds the offsets.
+    let log_base_two = |x: f32| x.ln() / 2.0f32.ln();
+    let a = log_base_two(z_ceil - z_floor);
+    let bb = log_base_two(z_mid - z_floor) - a;
     let coeff_b = -bb;
     let y = -a / bb;
+    let upper = 1.0 / (z_ceil - z_mid);
+    let lower = 1.0 / (z_mid - z_floor);
     out.lut = [
         [max_dist, 1.0 / max_dist, z_floor, z_ceil],
         [2f32.powf(y), coeff_b, camera_z.clamp(z_floor, z_ceil), z_mid],
-        [1.0 / coeff_b, y, 2f32.powf(-y), (1.0 / coeff_b).log2()],
-        [1.0 / (z_ceil - z_mid), -z_mid / (z_ceil - z_mid), 1.0 / (z_mid - z_floor), -z_floor / (z_mid - z_floor)],
+        [1.0 / coeff_b, y, 2f32.powf(-y), log_base_two(1.0 / coeff_b)],
+        [upper, -z_mid * upper, lower, -z_floor * lower],
     ];
     for (slot, l) in [&b.sky, &b.ground, &b.ceiling].into_iter().enumerate() {
         out.layers[slot] = [[l.color[0], l.color[1], l.color[2], actual_thickness(l.thickness)], [l.fog_height, l.base_height, l.falloff_end, b.distance_bias]];
@@ -476,8 +481,8 @@ pub struct Halo4FogFunctionTables {
 /// `d = min(t · blended falloff end, the setting's falloff end) · k`, `k` =
 /// the setting's `thickness′` (`1 / its falloff end` when the layer has a
 /// function); the table adds `(1 − f(d))·w` with the function, else
-/// `exp(−d)·w`. Then every entry × `1 / max(Σw, 1e-4)` (the normalise's
-/// scale, M `s_atmosphere_parameters::normalize`). H2AMP `0x14090C690 →
+/// `(1 − (1 − exp(−d)))·w`. Then every entry × `1 / max(Σw, 1e-4)` (the normalise's
+/// scale, M `s_atmosphere_parameters::normalize`). H2AMP tag_test `0x14090C690 →
 /// 0x1403C5A80` uses the normalized function value before output-range mapping.
 /// The function is evaluated at `(d, 0)` `[inferred: the range argument]`.
 pub fn halo4_fog_function_tables(settings: &[(&Halo4AtmosphereFog, f32)], blend: &Halo4FogBlend) -> Option<Halo4FogFunctionTables> {
@@ -486,6 +491,9 @@ pub fn halo4_fog_function_tables(settings: &[(&Halo4AtmosphereFog, f32)], blend:
     }
     let total: f32 = settings.iter().map(|(_, w)| w).sum();
     let scale = 1.0 / total.max(0.0001);
+    // H2AMP Sapien 0x140C9B15A and 0x140C9B1B7, Tag Test 0x14090C690:
+    // both subss instructions round before the weighting multiply.
+    let exponential = |d: f32| 1.0 - (1.0 - (-d).exp());
     let mut out = Halo4FogFunctionTables { sky: [0.0; 256], ground: [0.0; 256] };
     for (d, w) in settings {
         let sky_f = d.sky_function.as_ref().and_then(|b| blam_tags::TagFunction::parse(b).ok());
@@ -498,11 +506,11 @@ pub fn halo4_fog_function_tables(settings: &[(&Halo4AtmosphereFog, f32)], blend:
             let dg = (t * blend.ground.falloff_end).min(d.ground.falloff_end) * k_ground;
             out.sky[n] += match &sky_f {
                 Some(f) => (1.0 - f.evaluate_legacy(ds, 0.0)) * w,
-                None => (-ds).exp() * w,
+                None => exponential(ds) * w,
             };
             out.ground[n] += match &ground_f {
                 Some(f) => (1.0 - f.evaluate_legacy(dg, 0.0)) * w,
-                None => (-dg).exp() * w,
+                None => exponential(dg) * w,
             };
         }
     }
@@ -727,6 +735,13 @@ mod tests {
         assert!((t.ground[0] - 1.0).abs() < 1e-6);
         assert!((t.ground[255] - (-200.0 * k).exp()).abs() < 1e-5);
         assert!(t.ground[255] < t.ground[0]);
+        let mut rounded = false;
+        for (i, &actual) in t.ground.iter().enumerate() {
+            let transmission = (-(i as f32 / 255.0) * 200.0 * k).exp();
+            assert_eq!(actual, 1.0 - (1.0 - transmission));
+            rounded |= actual != transmission;
+        }
+        assert!(rounded, "the fixture must distinguish the two subtractions from exp alone");
         // Control: without the normalise's 1/Σw the first entry would be 2.
         assert!((t.ground[0] - 2.0).abs() > 0.5);
     }
@@ -892,6 +907,11 @@ mod tests {
         assert_eq!(screen.fog_type, 2);
         assert_eq!(screen.fog_light, None);
         assert_eq!(screen.lut[0][0], 250.0);
+        let [_, _, floor, ceiling] = screen.lut[0];
+        let mid = screen.lut[1][3];
+        assert_eq!(screen.lut[2][3], screen.lut[2][0].ln() / 2.0f32.ln());
+        let (upper, lower) = ((ceiling - mid).recip(), (mid - floor).recip());
+        assert_eq!(screen.lut[3], [upper, -mid * upper, lower, -floor * lower]);
 
         let tables = halo4_fog_function_tables(&settings, &blend).expect("Ascension sky curve");
         // At tap 51 the authored compact uses slope -2 and intercept 0.6308920383.

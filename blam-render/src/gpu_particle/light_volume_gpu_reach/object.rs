@@ -379,6 +379,10 @@ impl QuadPart {
 }
 
 impl MaterialPasses for QuadPart {
+    fn corner_stride(&self, _: EntryName) -> Option<usize> {
+        Some(QUAD_RECORD_FLOATS * 4)
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
         (entry == self.entry).then(|| PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: placeholder_layout().id(), interface: None, state: self.state.clone() })

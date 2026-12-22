@@ -751,6 +751,7 @@ pub fn instance_fade_by_distance(distance: f32, transition_distance: f32, scale:
 
 // ---- Instance fades as the renderer applies them (from Baboon's next/scene/instance.rs) ----
 
+use blam_tags::math::matrix_math::transform_point;
 use blam_tags::math::real_math::{length, minus as sub, BoundingSphere};
 use crate::render::render_view::View;
 
@@ -769,10 +770,13 @@ pub enum DistanceFade {
     /// (`fade(d, D, 0.15, 3, s)` = clamp((D·s − d)/(min(0.15·D·s, 3) + 1e-4))).
     /// `None` takes `s` = 1 (the rule without a view's LOD).
     Transition { complete: f32, lod: Option<f32> },
-    /// Halo 3 objects: full at `begin`, nothing from `disappear`
-    /// (`visibility_render_objects_compute_lod_transparency`, Ares
-    /// `visibility/visibility_render_objects.cpp:299`, 2-h3-placed §11).
+    /// Full at `begin`, nothing from `disappear`, by world distance.
     Linear { begin: f32, disappear: f32 },
+    /// Halo 3 and ODST objects: the [`Self::Linear`] rule over
+    /// [`center_lod_distance`]
+    /// (`visibility_render_objects_compute_lod_transparency`, Ares
+    /// `visibility/visibility_render_objects.cpp:299`).
+    CenterLod { begin: f32, disappear: f32 },
     /// The [`Self::Linear`] rule over the distance from `center` rather than
     /// from the drawn sphere's centre: Halo 3's decal systems, measured from
     /// the system's centre, its primary collision's point
@@ -789,8 +793,8 @@ pub enum DistanceFade {
     /// Reach objects: the `Linear` rule over the object's LOD distance
     /// `max(0, |centre − eye| − radius) · collection_lod_scale(view)`
     /// (`sub_18014E9E0` M haloreach.dll, the camera collection's LOD at
-    /// +12; [`collection_lod_scale`]), the centre and radius the root
-    /// object's bounding sphere, whatever part is drawn.
+    /// +12; [`collection_lod_scale`]), the centre and radius the object's
+    /// own bounding sphere, whatever part is drawn.
     /// `imposter`: the hand-over to the object's imposter, which takes the
     /// model to 0 past it ([`ReachImposterSwap::model`](crate::render::render_objects_reach::ReachImposterSwap::model)).
     ObjectLod { center: [f32; 3], radius: f32, begin: f32, disappear: f32, imposter: crate::render::render_objects_reach::ReachImposterSwap },
@@ -833,6 +837,10 @@ pub struct FadeRange {
     /// rule does (`static_cast<long>`); the object size rule does not.
     pub whole_pixels: bool,
     pub distance: Option<DistanceFade>,
+    /// The sphere both rules measure in place of the drawn one: a Halo 3
+    /// object's root object's, so an object and all it carries fade as one; a
+    /// Halo 4 object's own, so its meshes do.
+    pub root: Option<BoundingSphere>,
 }
 
 impl FadeRange {
@@ -844,7 +852,7 @@ impl FadeRange {
     /// else the engine defaults.
     pub fn halo3_instance(instance: (i16, i16), bsp: (i16, i16)) -> FadeRange {
         let (start, end) = instance_fade_pixels(bsp, instance);
-        FadeRange { start_px: f32::from(start), end_px: f32::from(end), whole_pixels: true, distance: None }
+        FadeRange { start_px: f32::from(start), end_px: f32::from(end), whole_pixels: true, ..FadeRange::default() }
     }
 
     /// A Reach or Halo 4 instance's fade over its transition distance,
@@ -861,14 +869,15 @@ impl FadeRange {
     }
 
     /// A Halo 3 object's fade from its model's `begin fade distance` and
-    /// `disappear distance`: linear between them when
+    /// `disappear distance`: linear between them
+    /// ([`DistanceFade::CenterLod`]) when
     /// `disappear > 0 && disappear − begin > 0.0001`, else by size,
     /// `clamp((pixels − 30) / 6)` (2-h3-placed §11).
     pub fn halo3_object(begin: f32, disappear: f32) -> FadeRange {
         if disappear > 0.0 && disappear - begin > 0.0001 {
-            FadeRange { distance: Some(DistanceFade::Linear { begin, disappear }), ..FadeRange::default() }
+            FadeRange { distance: Some(DistanceFade::CenterLod { begin, disappear }), ..FadeRange::default() }
         } else {
-            FadeRange { start_px: 36.0, end_px: 30.0, whole_pixels: false, distance: None }
+            FadeRange { start_px: 36.0, end_px: 30.0, ..FadeRange::default() }
         }
     }
 
@@ -880,7 +889,7 @@ impl FadeRange {
         use crate::render::render_objects::ObjectFade;
         match fade {
             ObjectFade::None => FadeRange::default(),
-            ObjectFade::Halo3 { begin, disappear } => FadeRange::halo3_object(begin, disappear),
+            ObjectFade::Halo3 { root, begin, disappear } => FadeRange { root: Some(root), ..FadeRange::halo3_object(begin, disappear) },
             ObjectFade::Reach { center, radius, begin, disappear, imposter, .. } => {
                 FadeRange { distance: Some(DistanceFade::ObjectLod { center, radius, begin, disappear, imposter }), ..FadeRange::default() }
             }
@@ -922,6 +931,33 @@ impl FadeRange {
         }
     }
 
+    /// This fade once `delta` moves what it is measured from.
+    pub fn moved(mut self, delta: &[f32; 12]) -> FadeRange {
+        self.root = self.root.map(|root| root.transformed(delta));
+        match &mut self.distance {
+            Some(DistanceFade::LinearFrom { center, .. }) => *center = transform_point(delta, *center),
+            Some(
+                DistanceFade::ObjectLod { center, radius, .. }
+                | DistanceFade::ObjectDetail { center, radius, .. }
+                | DistanceFade::ObjectImposter { center, radius, .. }
+                | DistanceFade::ObjectInstances { center, radius, .. },
+            ) => {
+                let root = BoundingSphere { center: *center, radius: *radius }.transformed(delta);
+                *center = root.center;
+                *radius = root.radius;
+            }
+            None
+            | Some(
+                DistanceFade::Transition { .. }
+                | DistanceFade::Linear { .. }
+                | DistanceFade::CenterLod { .. }
+                | DistanceFade::Halo3Decorator { .. }
+                | DistanceFade::SphereLod { .. },
+            ) => {}
+        }
+        self
+    }
+
     /// How much of a draw of something bounded by `sphere` covers from
     /// `view`, by [`Self::alpha`]: a Reach object's model, instance groups
     /// and detail-culled parts are gated, drawn whole or not at all
@@ -939,6 +975,7 @@ impl FadeRange {
     /// `view`: 0 is not drawn, 1 whole. For a Reach object it is the
     /// alpha the game stores; [`Self::drawn`] is what its draw covers.
     pub fn alpha(&self, view: &View, sphere: &BoundingSphere) -> f32 {
+        let sphere = self.root.as_ref().unwrap_or(sphere);
         let mut alpha = 1.0;
         if self.start_px > 0.0 && self.start_px >= self.end_px {
             let mut pixels = view.sphere_pixels(sphere);
@@ -965,6 +1002,7 @@ impl FadeRange {
                     if d > cull { 0.0 } else { 1.0 }
                 }
                 DistanceFade::Linear { begin, disappear } => linear_fade(d, begin, disappear),
+                DistanceFade::CenterLod { begin, disappear } => linear_fade(center_lod_distance(view, sphere.center), begin, disappear),
                 DistanceFade::LinearFrom { center, begin, disappear } => linear_fade(length(sub(center, view.position)), begin, disappear),
                 DistanceFade::SphereLod { begin, disappear } => {
                     let lod = (d - sphere.radius).max(0.0) * collection_lod_scale(view);
@@ -994,6 +1032,18 @@ impl FadeRange {
         }
         alpha
     }
+}
+
+/// A Halo 3 or ODST object's LOD distance from `view`, which its model's and
+/// its shadow's fades read: from the eye to its sphere's centre times the
+/// camera's `field_of_view_scale` (Halo 3 Sapien 0x140815A10, ODST Sapien
+/// 0x1408B19F0, atlas_tag_test 0x140930960). ODST's observer divides the
+/// field of view by 80 degrees, not 70 (ODST Sapien 0x1404F0790), and its
+/// render camera multiplies by 80/70 more (0x140867E20), so both games' scale
+/// is `0.785 · horizontal field of view / 70°`,
+/// [`camera_fov_scale`](crate::decorators::decorator_draw::camera_fov_scale).
+pub fn center_lod_distance(view: &View, center: [f32; 3]) -> f32 {
+    length(sub(center, view.position)) * crate::decorators::decorator_draw::camera_fov_scale(view)
 }
 
 /// A Reach object's LOD distance from `view`: `max(0, |centre − eye| −
@@ -1057,6 +1107,61 @@ mod tests {
         // The instance's own wins.
         assert_eq!(instance_fade(100.0, (30, 15), (200, 150)), 0.0);
         assert_eq!(instance_fade(300.0, (30, 15), (200, 150)), 1.0);
+    }
+
+    /// An object's fade is measured from its root's sphere wherever a move
+    /// puts it, kept as the object's numbers or as an instance's range.
+    #[test]
+    fn a_moved_object_fades_as_one_placed_there() {
+        use crate::render::render_objects::{ObjectFade, mcc_object_fade};
+        use crate::render::render_objects_reach::reach_object_fade;
+
+        // Twice the size, then 40 along y.
+        let delta = [2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 40.0, 0.0];
+        let was = BoundingSphere { center: [10.0, 1.0, 0.0], radius: 1.5 };
+        let now = BoundingSphere { center: [20.0, 42.0, 0.0], radius: 3.0 };
+        let fades: [fn(&BoundingSphere) -> ObjectFade; 4] = [
+            |_| ObjectFade::None,
+            |root| mcc_object_fade(120.0, 130.0, 1.0, root),
+            |root| mcc_object_fade(0.0, 0.0, 1.0, root),
+            |root| reach_object_fade(120.0, 130.0, 1.0, root),
+        ];
+        for fade in fades {
+            assert_eq!(fade(&was).moved(&delta), fade(&now));
+            assert_eq!(FadeRange::of_object(fade(&was)).moved(&delta), FadeRange::of_object(fade(&now)));
+        }
+    }
+
+    /// Halo 3's and ODST's objects fade by the distance times
+    /// `0.785 · field of view / 70°`: at the default 70 degrees a 100 to 200
+    /// fade is half at 150 / 0.785, and a wider view brings it nearer. An
+    /// object with no fade distances goes by its size alone. Reach's rule
+    /// has a scale of its own (the control).
+    #[test]
+    fn halo3_and_odst_objects_fade_by_the_cameras_field_of_view() {
+        use crate::camera::flying_camera::FlyingCamera;
+        use crate::render::render_cameras::game_vertical_fov;
+        use crate::render::render_objects::{object_fade, object_fade_modifier};
+        use blam_tags::game::GameId;
+
+        let at = |d: f32| BoundingSphere { center: [d, 0.0, 0.0], radius: 1.0 };
+        for degrees in [55.0f32, 70.0, 90.0] {
+            let scale = 0.785 * degrees / 70.0;
+            for game in [GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach] {
+                let fov_y = game_vertical_fov(game, degrees, 16.0 / 9.0);
+                let view = FlyingCamera { fov_y, ..FlyingCamera::default() }.view([1280, 720]);
+                let reach = game == GameId::HaloReach;
+                let alpha = |fade: (f32, f32), d: f32| FadeRange::of_object(object_fade(fade, reach, game, &at(d))).alpha(&view, &at(d));
+                let half = 150.0 * object_fade_modifier(game) / scale;
+                let fades_there = (alpha((100.0, 200.0), half) - 0.5).abs() < 1e-3;
+                assert_eq!(fades_there, !reach, "{game:?} at {degrees} degrees");
+                // Around 36 to 30 pixels, which each view has at its own place.
+                for d in [40.0, 55.0, 70.0].into_iter().filter(|_| !reach) {
+                    let pixels = view.sphere_pixels(&at(d));
+                    assert_eq!(alpha((0.0, 0.0), d), ((pixels - 30.0) / 6.0).clamp(0.0, 1.0), "{game:?} by size at {d}");
+                }
+            }
+        }
     }
 
     #[test]

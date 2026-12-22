@@ -325,6 +325,14 @@ pub fn fog_screen_block(view: &View, frame: &FogScreenFrame) -> Vec<u8> {
 }
 
 impl MaterialPasses for CeFogScreen {
+    /// The layers step through their map's bitmaps, and another cluster's
+    /// fog has a map of its own.
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, blam_shade::interface::TextureKind)) {
+        for image in self.maps.iter().flatten() {
+            visit(image_texture(image), blam_shade::interface::TextureKind::D2);
+        }
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
         (entry == FOG_SCREEN).then(|| self.pass.clone())

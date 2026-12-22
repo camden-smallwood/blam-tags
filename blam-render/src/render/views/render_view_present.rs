@@ -10,29 +10,39 @@
 //! building), and its first picture is the one drawn with everything
 //! built.
 //!
-//! While a level waits, each frame also asks for what its every cluster
-//! draws ([`gated_level_frame`]'s `warm` set: the level walked with All
-//! clusters, drawn into small targets of its own), so turning or walking
-//! after it is shown reveals nothing that
-//! still has to build. A new level (another zone set or BSP is another
-//! load) waits again.
+//! Include the other headings, cluster materials and alternate distance
+//! passes in the load. Drain their pipeline and texture requests before
+//! presentation: a user can turn to face the level on the first frame.
 //!
 //! The loading card itself (what the host shows while the gate is shut) is the host's.
 
 use crate::cache::ResourceCaches;
+use crate::cache::texture_cache::Refusal;
+use crate::render_methods::render_method_submit::MaterialTexture;
+use blam_shade::interface::TextureKind;
 use blam_sim::render::render_view::View;
 use crate::rasterizer::rasterizer::Gpu;
 use crate::rasterizer::rasterizer_render_targets::SceneTargets;
 use crate::render::render_scene::Scene;
+use crate::render::render_instance::DrawableTags as Tags;
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_stages::FrameDesc;
 use crate::render::render::FrameStats;
 use crate::render::render::run_frame;
 
 
-/// The warm-up's target size: small (it is drawn over nothing anyone
-/// sees), its own so its frame targets are not the view's.
+/// The warm-up uses the view's formats with a small private target size.
 pub const WARM_SIZE: [u32; 2] = [256, 144];
+
+/// What a level is asked for behind its loading card
+/// ([`warm_level`](crate::render::render_layer_filter::warm_level)): every
+/// heading and cluster, and the frame that draws them, both with every layer
+/// shown whatever the view hides. A layer turned on later then draws at once.
+#[derive(Debug, Clone, Default)]
+pub struct WarmLevel {
+    pub visible: VisibleSet,
+    pub frame: FrameDesc,
+}
 
 /// How a gated view stands after its last frame: the panel's loading card
 /// reads it.
@@ -48,8 +58,8 @@ pub struct GateReport {
     pub pipelines: u32,
     pub screens: u32,
     pub textures: u32,
-    /// Pipeline requests not yet built, textures not yet decoded, over the
-    /// whole cache.
+    /// This tab's pipeline requests not yet built and textures not yet
+    /// decoded. Another tab's never keep it waiting.
     pub pipelines_pending: u32,
     pub textures_pending: u32,
     /// The shaders (pipelines) this level asked for, and how many of them
@@ -108,11 +118,14 @@ pub struct PresentGate {
     /// starts it again.
     level: usize,
     report: GateReport,
-    /// Whether a warm-up was drawn for this level: the first asks for
-    /// everything; another is drawn only once nothing is pending, to see
-    /// that it left nothing out.
+    /// Whether the wider walk has requested its resources for this level.
     warm_asked: bool,
-    /// The pipelines the cache held before this level's first frame: not
+    /// Compare with the cache when the last decode lands. A change of
+    /// filterability can require a new pipeline layout.
+    confirm_layouts: Option<u64>,
+    /// Upload placement geometry in small batches behind the loading card.
+    placements: Option<PlacementUploads>,
+    /// The pipelines the tab held before this level's first frame: not
     /// this level's to count.
     pipelines_before: Option<u32>,
 }
@@ -167,14 +180,14 @@ impl PresentGate {
     }
 
     /// Start counting `level`'s shaders from the `held` pipelines the
-    /// cache holds before its first frame (once a level; another level
+    /// tab holds before its first frame (once a level; another level
     /// starts the gate again).
     pub fn count_shaders_from(&mut self, level: usize, held: usize) {
         self.begin(level);
         self.pipelines_before.get_or_insert(held as u32);
     }
 
-    /// Count this level's shaders: the cache now holds `held` pipelines,
+    /// Count this level's shaders: the tab now holds `held` pipelines,
     /// `pending` of them not yet built. Held once shown.
     pub fn note_shaders(&mut self, held: usize, pending: usize) {
         if self.report.shown {
@@ -186,14 +199,164 @@ impl PresentGate {
     }
 }
 
-/// Draw a level's frame for a gated view: while the gate waits, first the
-/// `warm` set (every cluster's), which asks for everything the level draws
-/// into `warm_targets` (small, the view's formats: its own frame targets
-/// too, so a warm-up never touches what the view's frames keep from one to
-/// the next, such as Halo 3's exposure history); then the frame. `between` runs
-/// after the warm-up (the viewport submits it: each frame writes the shared
-/// uniform ring and instance records from offset 0, landing at the next
-/// submit). Notes both in `gate` and returns the frame's stats.
+/// The main frame has already clipped CE surfaces and partitioned Reach's
+/// geometry into per-stage lists. Passing a larger visible set alone cannot
+/// warm any of those draws. Rebuild just those lists for the private targets.
+fn warm_frame(
+    frame: &FrameDesc,
+    warm: &VisibleSet,
+    view: &View,
+    level_scene: Option<&crate::render::render_structure::LevelScene>,
+) -> Option<FrameDesc> {
+    use crate::render::render_stages::StageKind;
+    use crate::rasterizer::rasterizer_stipple_reach::{FADED_PASSES, StippleSets, insert_instance_stipple_stages, unfade};
+    // The current view's part masks would discard the neighboring headings.
+    let halo3 = level_scene.and_then(|s| s.halo3.as_ref());
+    let odst = halo3.is_some_and(|h| h.odst.is_some());
+    if halo3.is_some() || frame.stages.iter().any(|s| matches!(s.kind, StageKind::Halo3ClusterParts(_))) {
+        let mut copy = frame.clone();
+        for stage in &mut copy.stages {
+            if matches!(stage.kind, StageKind::Halo3ClusterParts(_)) {
+                stage.kind = StageKind::Draw;
+            }
+        }
+        if odst {
+            use crate::rasterizer::rasterizer_stipple_odst as fade;
+            copy.stages.retain(|stage| !matches!(stage.entry, fade::STIPPLE | fade::ALBEDO_FADED | fade::STATIC_LIGHTING_FADED));
+            for stage in &mut copy.stages {
+                if matches!(stage.name, "halo3 albedo" | "halo3 static lighting" | crate::render::views::render_player_view::OBJECT_ALBEDO_DECALS_STAGE) {
+                    stage.view = None;
+                }
+            }
+            let sets = fade::StippleSets::for_preload(&level_scene?.scene, warm);
+            fade::insert_stipple_stages(&mut copy, view, &sets);
+        }
+        if let Some(halo3) = halo3 {
+            halo3.preload_stages(&mut copy, &level_scene?.scene, view);
+        }
+        return Some(copy);
+    }
+    if let Some(scene) = level_scene && let Some(halo2) = &scene.halo2 {
+        return halo2.preload_frame(frame, &scene.scene, warm, view);
+    }
+    if let Some(scene) = level_scene && let Some(halo4) = &scene.halo4 {
+        return halo4.preload_frame(frame, &scene.scene, view);
+    }
+    if let Some(reach) = level_scene.and_then(|s| s.reach.as_ref()) {
+        // Flat/debug frames do not allocate the game lighting targets.
+        if !frame.stages.iter().any(|s| s.entry == crate::render::views::render_player_view_reach::STATIC_LIGHTING) {
+            return None;
+        }
+        let mut copy = frame.clone();
+        copy.stages.retain(|stage| !unfade(stage.entry).1);
+        for stage in &mut copy.stages {
+            if FADED_PASSES.iter().any(|&(name, entry, _, _)| stage.name == name && stage.entry == entry) {
+                stage.view = None;
+                if matches!(stage.kind, StageKind::ReachMixed { .. }) {
+                    stage.kind = StageKind::Draw;
+                }
+            }
+        }
+        insert_instance_stipple_stages(&mut copy, view, &StippleSets::split(warm));
+        if let Some(order) = &reach.instance_order {
+            order.split_single_pass(&mut copy, view, warm);
+        }
+        // These draws have independent per-view lists. Turning away from
+        // spawn can introduce every member of a new caster family at once.
+        let scene = &level_scene?.scene;
+        if let Some(imposters) = &reach.imposters {
+            let visible = imposters.selection.warm_materials(scene);
+            if !visible.is_empty() {
+                copy.stages.push(crate::structures::structure_instance_imposters_reach::imposter_stage(view, visible));
+            }
+        }
+        if let Some(objects) = &reach.object_imposters && !objects.entries.is_empty() {
+            use crate::render::render_objects_reach::imposters::{OBJECT_IMPOSTER, OBJECT_IMPOSTER_BLEND, OBJECT_IMPOSTER_BLEND_Z, object_imposter_stage};
+            for entry in [OBJECT_IMPOSTER, OBJECT_IMPOSTER_BLEND, OBJECT_IMPOSTER_BLEND_Z] {
+                let visible = objects.entries.iter().map(|e| (e.scene, 1.0)).collect();
+                copy.stages.push(object_imposter_stage(view, visible, entry, "object imposters"));
+            }
+        }
+        if let Some(lighting) = &reach.lighting {
+            use crate::render::render_lights_reach::{DYNAMIC_LIGHT_ENTRIES, lights_stage, rerender_light_stage, rerender_shadow_stage, rerender_shadow_view};
+            copy.stages.extend(lighting.shadows.warm_stages(scene, view));
+            copy.stages.extend(lighting.flares.warm_stages(view).into_iter().map(|(_, s)| s));
+            if let Some(&id) = lighting.lights.instances.first() {
+                copy.stages.push(lights_stage(view, vec![(id, 1.0)]));
+            }
+            let redraw = &lighting.rerender;
+            if redraw.cap > 0 && !redraw.lights.is_empty() {
+                copy.stages.push(rerender_light_stage(DYNAMIC_LIGHT_ENTRIES[0]));
+                if redraw.shadows && let Some(shadow) = redraw.lights.iter().find_map(rerender_shadow_view) {
+                    copy.stages.push(rerender_shadow_stage(crate::render::views::render_player_view_reach::rerender_map_target(), shadow));
+                }
+            }
+        }
+        reach.preload_view_stages(&mut copy, view);
+        return Some(copy);
+    }
+    if let Some(level) = level_scene && let Some(ce) = &level.ce {
+        return ce.preload_frame(frame, &level.scene, warm, view);
+    }
+    let source = frame.stages.iter().find_map(|stage| match &stage.kind {
+        StageKind::CeStructure(surface) if stage.view.is_none() => Some(surface),
+        _ => None,
+    })?;
+    let mut copy = frame.clone();
+    let all = std::sync::Arc::new(crate::render::render_structure_halo1::surfaces::SurfaceView {
+        geometry: source.geometry.clone(), flags: None,
+    });
+    for stage in &mut copy.stages {
+        if matches!(&stage.kind, StageKind::CeStructure(surface) if std::sync::Arc::ptr_eq(source, surface)) {
+            stage.kind = StageKind::CeStructure(all.clone());
+        }
+    }
+    Some(copy)
+}
+
+/// A material representative prepares its shaders and bitmaps, but its
+/// other placements may have independent vertex buffers. Upload those
+/// once, with the remaining budget, after the requested images have landed.
+/// This matters for tilted views of the grass and decals around m10 spawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlacementUploads {
+    eligible: Tags,
+    next: usize,
+}
+
+impl PlacementUploads {
+    fn new(scene: &Scene, warm: &VisibleSet) -> Self {
+        let kinds = warm.instances.iter().filter_map(|&(id, _)| scene.instances.get(id as usize))
+            .fold(Tags::default(), |tags, instance| tags.union(instance.tags));
+        let placed = Tags::INSTANCE.union(Tags::OBJECT).union(Tags::DECORATOR)
+            .union(Tags::DECAL).union(Tags::DECAL_BUMP).union(Tags::DECAL_LIT).union(Tags::WATER);
+        Self { eligible: Tags(kinds.0 & placed.0), next: 0 }
+    }
+
+    /// m10 has tens of thousands of placement streams. Do the work while
+    /// pipelines compile and bound each visit, including the last one.
+    fn advance(&mut self, gpu: &Gpu, scene: &Scene, caches: &mut ResourceCaches) -> bool {
+        let limit = caches.budget.limit_bytes.saturating_sub(caches.textures.store.bytes());
+        let start = std::time::Instant::now();
+        while let Some(instance) = scene.instances.get(self.next) {
+            self.next += 1;
+            if instance.tags.intersects(self.eligible) && !instance.tags.intersects(Tags::RIG)
+                && let Some(mesh) = scene.meshes.get(instance.mesh.0 as usize)
+                && !mesh.desc.parts.is_empty()
+            {
+                caches.meshes.preload(gpu, &mesh.desc, limit);
+            }
+            if self.next.is_multiple_of(32) && start.elapsed() >= std::time::Duration::from_millis(9) {
+                return self.next >= scene.instances.len();
+            }
+        }
+        true
+    }
+}
+
+/// [`gated_warm_frame`] whose warm-up draws `frame` itself, for tests that
+/// hide no layer.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments, reason = "run_frame's inputs and the gate")]
 pub fn gated_level_frame(
     gpu: &Gpu,
@@ -201,6 +364,7 @@ pub fn gated_level_frame(
     scene: &Scene,
     visible: &VisibleSet,
     warm: Option<&VisibleSet>,
+    level_scene: Option<&crate::render::render_structure::LevelScene>,
     caches: &mut ResourceCaches,
     view: &View,
     encoder: &mut wgpu::CommandEncoder,
@@ -210,28 +374,116 @@ pub fn gated_level_frame(
     gate: &mut PresentGate,
     between: impl FnOnce(&Gpu, &mut wgpu::CommandEncoder),
 ) -> FrameStats {
-    gate.count_shaders_from(level, caches.pipelines.len());
-    // The first warm-up asks for everything every cluster draws; later
-    // frames draw the view alone (a warm-up of a big level costs as much
-    // as the rest of the frame) until nothing is pending, then one more
-    // warm-up sees whether it left anything out.
-    let idle = caches.pipelines.pending() == 0 && caches.textures.pending() == 0;
-    let warm_now = warm.filter(|_| !gate.shown() && (!gate.warm_asked || idle));
-    let warm_stats = warm_now.map(|warm| {
-        let stats = run_frame(gpu, frame, scene, warm, caches, view, encoder, warm_targets);
-        between(gpu, encoder);
-        stats
-    });
-    if warm_stats.is_some() {
-        gate.warm_asked = true;
+    let warm = warm.map(|visible| WarmLevel { visible: visible.clone(), frame: frame.clone() });
+    gated_warm_frame(gpu, frame, scene, visible, warm.as_ref(), level_scene, caches, view, encoder, targets, warm_targets, level, gate, between)
+}
+
+/// Request resources for the camera and the wider walk before opening the
+/// gate. The latter needs target formats but records no passes. While the
+/// workers are busy, advance texture uploads without rebuilding the entire
+/// frame at the loading card's repaint rate.
+///
+/// Only what this tab asked for keeps it waiting (the caches' owner): two
+/// levels opened together each show when their own is ready.
+#[allow(clippy::too_many_arguments, reason = "run_frame's inputs and the gate")]
+pub fn gated_warm_frame(
+    gpu: &Gpu,
+    frame: &FrameDesc,
+    scene: &Scene,
+    visible: &VisibleSet,
+    warm: Option<&WarmLevel>,
+    level_scene: Option<&crate::render::render_structure::LevelScene>,
+    caches: &mut ResourceCaches,
+    view: &View,
+    encoder: &mut wgpu::CommandEncoder,
+    targets: &SceneTargets,
+    warm_targets: &SceneTargets,
+    level: usize,
+    gate: &mut PresentGate,
+    between: impl FnOnce(&Gpu, &mut wgpu::CommandEncoder),
+) -> FrameStats {
+    if !gate.is_for(level) || gate.pipelines_before.is_none() {
+        gate.count_shaders_from(level, caches.pipelines.held_and_pending().0);
+    }
+    let mut confirm = false;
+    if !gate.shown() && gate.warm_asked {
+        if caches.textures.pending_here() != 0 {
+            // Hundreds of small textures can take much longer to submit
+            // than one large image. Keep the loading card responsive.
+            caches.textures.upload_decoded(gpu, 16 << 20);
+        }
+        let textures = caches.textures.pending_here();
+        if textures == 0 && let Some(placements) = &mut gate.placements && placements.advance(gpu, scene, caches) {
+            gate.placements = None;
+        }
+        let (held, pending) = caches.pipelines.held_and_pending();
+        if pending != 0 || textures != 0 || gate.placements.is_some() {
+            let stats = FrameStats { picture_held: true, pipelines_pending: pending as u32, ..Default::default() };
+            gate.note_shaders(held, pending);
+            gate.note(level, &stats, None, false, pending, textures);
+            return stats;
+        }
+        confirm = gate.confirm_layouts.take().is_some_and(|before| before != caches.textures.unfilterable_uploads);
     }
     let stats = run_frame(gpu, frame, scene, visible, caches, view, encoder, targets);
-    let warm_whole = warm.is_none() || warm_stats.as_ref().is_some_and(|w| !w.picture_held && w.draws_waiting == 0);
-    // `note` freezes the count on the first complete draw. Include the
-    // shaders that landed on that draw, even while the meter is settling.
-    let pending = caches.pipelines.pending();
-    gate.note_shaders(caches.pipelines.len(), pending);
-    gate.note(level, &stats, warm_stats.as_ref(), warm_whole, pending, caches.textures.pending());
+    let warm_now = warm.filter(|_| !gate.shown() && (!gate.warm_asked || confirm));
+    let warm_stats = warm_now.map(|warm| {
+        use crate::render::render::{ReachFrame, run_frame_with_reach};
+        if !stats.picture_held {
+            between(gpu, encoder);
+        }
+        let expanded = warm_frame(&warm.frame, &warm.visible, view, level_scene);
+        let variants = Some(ReachFrame::Warm(level_scene.and_then(|s| s.reach.as_ref())));
+        let mut stats = run_frame_with_reach(gpu, expanded.as_ref().unwrap_or(&warm.frame), scene, &warm.visible, caches, view, encoder, warm_targets, variants);
+        if !gate.warm_asked {
+            // Images no draw above binds, each asked for once. One that
+            // cannot load is not waited for.
+            let mut seen = std::collections::HashSet::new();
+            let mut request = |texture: MaterialTexture, kind: TextureKind| {
+                if seen.insert(texture.key.clone()) && matches!(caches.textures.get_or_upload_noting(gpu, &texture, kind), Err(Refusal::Pending)) {
+                    stats.waiting_textures += 1;
+                    stats.draws_waiting += 1;
+                }
+            };
+            // Different placements of the same Reach material can select
+            // different images of a BSP's environment map, and in Reach and
+            // Halo 4 another cluster can bring its own wind or grading volume.
+            // Queue each used image once with the initial load, including
+            // adjacent clusters.
+            if let Some(reach) = level_scene.and_then(|s| s.reach.as_ref()) {
+                reach.preload_images(&warm.frame, scene, &warm.visible, &mut request);
+            }
+            if let Some(halo4) = level_scene.and_then(|s| s.halo4.as_ref()) {
+                halo4.preload_images(&warm.frame, &mut request);
+            }
+            // A moving FrameIndex can expose another image even with the
+            // same camera and material, in every game. The shader's clock
+            // and currently selected frame stay untouched.
+            for material in &scene.materials {
+                material.passes.animated_images(&mut request);
+            }
+        }
+        stats
+    });
+    if let Some(warmed) = &warm_stats && !gate.warm_asked {
+        gate.warm_asked = true;
+        if warmed.waiting_textures > 0 {
+            gate.confirm_layouts = Some(caches.textures.unfilterable_uploads);
+        }
+        if let Some(warm) = warm_now && level_scene.is_some() {
+            let mut placements = PlacementUploads::new(scene, &warm.visible);
+            if caches.textures.pending_here() > 0 || !placements.advance(gpu, scene, caches) {
+                gate.placements = Some(placements);
+            }
+        }
+    }
+    if !gate.shown() {
+        let (held, pending) = caches.pipelines.held_and_pending();
+        let textures = caches.textures.pending_here();
+        let ready = !gate.warm_asked || (gate.placements.is_none() && pending == 0 && textures == 0);
+        gate.note_shaders(held, pending);
+        gate.note(level, &stats, warm_stats.as_ref(), ready, pending, textures);
+    }
     stats
 }
 
@@ -405,11 +657,10 @@ mod pop_in_tests {
     /// The start camera's walk and the every-cluster walk (the gate's warm set).
     fn walks(loaded: &LoadedLevel, size: [u32; 2]) -> (VisibleSet, Arc<VisibleSet>) {
         let camera = loaded.start_camera();
+        let warm = crate::render::render_layer_filter::warm_level_visible(&loaded.level, &loaded.scene, &camera, size, LevelLayers::ALL_ON);
         let mut walk = CameraClusterState::default();
         let visible = visible_level_layered(&loaded.level, &loaded.scene, &camera, size, false, &mut walk, LevelLayers::ALL_ON);
-        let mut all = CameraClusterState::default();
-        let warm = visible_level_layered(&loaded.level, &loaded.scene, &camera, size, true, &mut all, LevelLayers::ALL_ON);
-        (visible.visible, Arc::new(warm.visible))
+        (visible.visible, Arc::new(warm))
     }
 
     /// `BABOON_POPIN=<game>:<scenario>[@<bsp>]` (riverworld with `1`): the
@@ -477,11 +728,11 @@ mod pop_in_tests {
             }
             let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pop-in") });
             let stats = if gated {
-                gated_level_frame(gpu, &frame, &timed, &visible, Some(&warm), &mut caches, &view, &mut encoder, &targets, &warm_targets, 1, &mut gate, submit_through)
+                gated_level_frame(gpu, &frame, &timed, &visible, Some(&warm), Some(&loaded.scene), &mut caches, &view, &mut encoder, &targets, &warm_targets, 1, &mut gate, submit_through)
             } else {
                 run_frame(gpu, &frame, &timed, &visible, &mut caches, &view, &mut encoder, &targets)
             };
-            if halo3.is_some()
+            if !stats.picture_held && halo3.is_some()
                 && let Some(texture) = exposure_texture(gpu, &mut caches, &frame, &targets)
             {
                 exposure.copy(gpu, &mut encoder, &texture);
@@ -556,7 +807,7 @@ mod pop_in_tests {
             OLD_TEXTURE_WAIT.set(true);
             let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("old first") });
             let mut gate = PresentGate::default();
-            gated_level_frame(gpu, &frame, &timed, &visible, Some(&warm), &mut caches, &view, &mut encoder, &targets, &warm_targets, 1, &mut gate, submit_through);
+            gated_level_frame(gpu, &frame, &timed, &visible, Some(&warm), Some(&loaded.scene), &mut caches, &view, &mut encoder, &targets, &warm_targets, 1, &mut gate, submit_through);
             OLD_TEXTURE_WAIT.set(false);
             gpu.queue.submit([encoder.finish()]);
             // A frame drawn before anything was built: the control picture.
@@ -573,7 +824,7 @@ mod pop_in_tests {
         let mut frames = 0;
         while started.elapsed() < Duration::from_secs(300) {
             let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gated") });
-            let stats = gated_level_frame(gpu, &frame, &timed, &visible, Some(&warm), &mut caches, &view, &mut encoder, &targets, &warm_targets, 1, &mut gate, submit_through);
+            let stats = gated_level_frame(gpu, &frame, &timed, &visible, Some(&warm), Some(&loaded.scene), &mut caches, &view, &mut encoder, &targets, &warm_targets, 1, &mut gate, submit_through);
             gpu.queue.submit([encoder.finish()]);
             caches.end_frame();
             frames += 1;
@@ -605,7 +856,8 @@ mod pop_in_tests {
         assert!(built_stats.draws > 0, "the view draws");
         assert_eq!(stale, 0, "the first shown frame is the built frame");
         assert_eq!(first_asked, asked, "the first frame asked for every pipeline the view uses");
-        assert_eq!(report.shaders.total as usize, asked);
+        assert_eq!(report.shaders.total as usize, asked, "the card includes every heading");
+        assert_eq!((report.pipelines_pending, report.textures_pending), (0, 0));
         assert_eq!(report.shaders.done, report.shaders.total.saturating_sub(report.pipelines_pending), "the last progress report includes the final builds");
         // Controls: a frame drawn before anything was built (fresh caches,
         // every pipeline and texture pending) differs from the built one, so

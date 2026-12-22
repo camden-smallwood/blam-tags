@@ -28,6 +28,7 @@ use crate::bitmaps::bitmap_images::{Gen3Bitmap, Image};
 use blam_tags::bitmap::SamplerKind;
 use crate::effects::particles::SpriteShader;
 use crate::game::game_rules::SimRules;
+use crate::tag_files::load_documents::LoadDocuments;
 
 /// A tag as one load asked for it: the reference exactly as given, its
 /// extension and its group.
@@ -86,6 +87,8 @@ pub struct TagLoader {
     /// read pins in: asked at each read, as a host's scope follows its thread
     /// and a loader may outlive the load that made it.
     instances: Option<(TagInstances, CurrentScope)>,
+    /// The host's copies the load reads in place of their files.
+    documents: Option<LoadDocuments>,
     /// What the game's simulation does differently.
     rules: &'static SimRules,
     /// Whether the load reads for game shaders (see [`Self::game_shaders`]).
@@ -120,6 +123,7 @@ impl TagLoader {
             backend,
             definitions_root: definitions.into(),
             instances: None,
+            documents: None,
             rules,
             game_shaders,
             host_state: None,
@@ -138,6 +142,14 @@ impl TagLoader {
     /// table reads, is one parse.
     pub fn with_instances(mut self, instances: TagInstances, scope: CurrentScope) -> Self {
         self.instances = Some((instances, scope));
+        self
+    }
+
+    /// Read the copies `documents` holds in place of the store: the load's
+    /// other readers read the same ones. [`Self::reread`]'s later reads do
+    /// not, as they outlive the load.
+    pub fn with_load_documents(mut self, documents: LoadDocuments) -> Self {
+        self.documents = Some(documents);
         self
     }
 
@@ -248,10 +260,14 @@ impl TagLoader {
         self.read.borrow().len()
     }
 
-    /// `reference`'s tag, read afresh through the store (and its instance
-    /// table, whose loaders answer first: a host's open documents). An
-    /// error is its message: for a file, `failed to load <file>: <why>`.
+    /// `reference`'s tag: the load's copy ([`Self::with_load_documents`]),
+    /// else read afresh through the store (and its instance table, whose
+    /// loaders answer first: a host's open documents). An error is its
+    /// message: for a file, `failed to load <file>: <why>`.
     fn read_tag(&self, reference: &str, extension: &str, group: [u8; 4]) -> Result<Arc<TagFile>, String> {
+        if let Some(read) = self.documents.as_ref().and_then(|documents| documents.read(extension, reference)) {
+            return read.map_err(|error| error.to_string());
+        }
         let name = TagFileName::new(u32::from_be_bytes(group), extension, reference.replace('/', "\\"));
         let read = match &self.instances {
             Some((instances, scope)) => instances.tag_load(&*self.backend, &name, LoadTagFlags::NONE, scope().as_ref()),

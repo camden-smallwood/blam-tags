@@ -62,19 +62,19 @@ use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::DepthConvention;
 use crate::render_methods::render_method_submit::ALBEDO;
-use crate::render_methods::render_method_submit::BoundTexture;
 use crate::render_methods::render_method_submit::Halo3LevelObjectState;
 use crate::render_methods::render_method_submit::MemberValue;
+use crate::render_methods::render_method_submit::bound_texture;
 use crate::render_methods::render_method_submit::camera_matrices;
 use crate::render_methods::render_method_submit::clamp_prt_ravi;
 use crate::render_methods::render_method_submit::direct_depth_decode;
 use crate::render_methods::render_method_submit::level_global;
-use crate::render_methods::render_method_submit::material_texture;
 use crate::render_methods::render_method_submit::node_rows;
 use crate::render_methods::render_method_submit::pass_state;
 use crate::render_methods::render_method_submit::patch_stage;
 use crate::render_methods::render_method_submit::prt_stream;
 use crate::render_methods::render_method_submit::sampler_groups;
+use crate::render_methods::render_method_submit::visit_frame_images;
 use crate::render_methods::render_method_submit::write_member;
 use crate::rasterizer::rasterizer_shader_definitions::Halo3Vertex;
 use crate::rasterizer::rasterizer_states::BlendKey;
@@ -94,9 +94,10 @@ use crate::render_methods::render_method_submit::MaterialPasses;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render_methods::render_method_submit::VertexKind;
 use blam_sim::render::render_objects_static_lighting_reach::{ReachObjectLighting, reach_default_object_lighting};
+use crate::render::render::frame_caches_off;
+use crate::render::render_instance::Instance;
 use blam_shade::hlsl::emit::Stage;
-use blam_sim::bitmaps::bitmap_images::Image;
-use blam_shade::interface::{TextureKind as InterfaceTextureKind, TextureOrigin, UniformBlock, ValueType, WgpuInterface, texture_binding_name};
+use blam_shade::interface::{TextureBinding, TextureKind as InterfaceTextureKind, TextureOrigin, UniformBlock, UniformMember, ValueType, WgpuInterface, texture_binding_name};
 
 /// The material's lit pass (see the module doc): opaque parts into the
 /// accumulation after the albedo pass, blended parts among the transparents.
@@ -263,6 +264,12 @@ pub struct SimpleLightBindings {
 /// shadow constants, every other draw the view's inline lights; `None` for
 /// a name that is not theirs, or with no lights set.
 pub fn simple_light_global(name: &str, entry: EntryName, lights: &SimpleLightBindings) -> Option<Gen3Value> {
+    // Resolving a re-render light clones its constants, and resolving the
+    // inline table takes its view lock. Most members read neither.
+    let simple_rows = is_simple_lights(name);
+    if !simple_rows && !matches!(name, "simple_light_count" | "Shadow_Projection" | "p_vmf_lighting_constant_1" | "dynamic_light_shadowing") {
+        return None;
+    }
     let dynamic = lights.rerender.as_ref().and_then(|r| r.constants(entry));
     if let Some(d) = &dynamic {
         match name {
@@ -274,14 +281,20 @@ pub fn simple_light_global(name: &str, entry: EntryName, lights: &SimpleLightBin
             _ => {}
         }
     }
-    let inline = lights.inline.as_ref().map(|i| i.constants());
-    let simple = dynamic.as_ref().map(|d| &d.simple).or(inline.as_deref())?;
+    if !simple_rows && name != "simple_light_count" {
+        return None;
+    }
+    let inline;
+    let simple = if let Some(d) = &dynamic {
+        &d.simple
+    } else {
+        inline = lights.inline.as_ref()?.constants();
+        &*inline
+    };
     if name == "simple_light_count" {
         Some(Gen3Value::Integer(simple.count as i32))
-    } else if is_simple_lights(name) {
-        Some(Gen3Value::FloatArray(simple.rows.clone()))
     } else {
-        None
+        Some(Gen3Value::FloatArray(simple.rows.clone()))
     }
 }
 
@@ -522,10 +535,18 @@ pub fn bind_depth_buffer(interface: &WgpuInterface, textures: &mut [MaterialText
     let mut bindings: Vec<_> = interface.textures.iter().collect();
     bindings.sort_by_key(|binding| binding.binding);
     for (binding, texture) in bindings.iter().zip(textures.iter_mut()) {
-        if engine_name(&binding.name) == "depth_buffer" && binding.kind == InterfaceTextureKind::D2 {
-            *texture = MaterialTexture::frame(crate::render::render_stages::TargetRef::Depth, crate::rasterizer::rasterizer_sampler_state_cache::SamplerState::point_clamp());
+        if reads_depth_buffer(binding) {
+            *texture = depth_texture();
         }
     }
+}
+
+fn reads_depth_buffer(binding: &TextureBinding) -> bool {
+    binding.kind == InterfaceTextureKind::D2 && engine_name(&binding.name) == "depth_buffer"
+}
+
+fn depth_texture() -> MaterialTexture {
+    MaterialTexture::frame(crate::render::render_stages::TargetRef::Depth, crate::rasterizer::rasterizer_sampler_state_cache::SamplerState::point_clamp())
 }
 
 /// FALLS-3: the vertex fog of a pass drawn among the transparents. Reach's
@@ -539,7 +560,7 @@ pub fn bind_depth_buffer(interface: &WgpuInterface, textures: &mut [MaterialText
 /// ([`crate::sky_atm::atmosphere_fog_reach::fog_member`]), and the fog table stage 12 makes.
 pub fn is_transparent_fog_constant(name: &str) -> bool {
     name == "k_vs_boolean_enable_atm_fog"
-        || (name.starts_with("k_vs_") && ["atmosphere_lut_constants", "LUT_constants", "atmosphere_fog_constants", "fog_constants"].iter().any(|block| name.contains(&format!("{block}."))))
+        || (name.starts_with("k_vs_") && ["atmosphere_lut_constants.", "LUT_constants.", "atmosphere_fog_constants.", "fog_constants."].iter().any(|block| name.contains(block)))
 }
 
 /// Whether `method`'s transparent draws take the view's fog: its `shader
@@ -565,14 +586,21 @@ pub fn reach_transparent_fog(name: &str, fog: Option<&crate::sky_atm::atmosphere
 /// `textures` with the vertex stage's fog table (`k_vs_sampler_atm_fog_table`,
 /// bilinear, clamped: `tfetch2D … MagFilter=linear`) on the frame's fog table.
 pub fn bind_fog_table(interface: &WgpuInterface, textures: &mut [MaterialTexture]) {
-    use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
     let mut bindings: Vec<_> = interface.textures.iter().collect();
     bindings.sort_by_key(|binding| binding.binding);
     for (binding, texture) in bindings.iter().zip(textures.iter_mut()) {
-        if engine_name(&binding.name).ends_with("atm_fog_table") && binding.kind == InterfaceTextureKind::D2 {
-            *texture = MaterialTexture::frame(crate::render::views::render_player_view_reach::FOG_TABLE_TARGET, SamplerState::bilinear_clamp());
+        if reads_fog_table(binding) {
+            *texture = fog_table_texture();
         }
     }
+}
+
+fn reads_fog_table(binding: &TextureBinding) -> bool {
+    binding.kind == InterfaceTextureKind::D2 && engine_name(&binding.name).ends_with("atm_fog_table")
+}
+
+fn fog_table_texture() -> MaterialTexture {
+    MaterialTexture::frame(crate::render::views::render_player_view_reach::FOG_TABLE_TARGET, crate::rasterizer::rasterizer_sampler_state_cache::SamplerState::bilinear_clamp())
 }
 
 /// A level object's light as its draw sets it, where it has a chocolate
@@ -601,8 +629,12 @@ pub fn reach_object_light_drawn(light: &ReachObjectLighting, instance: Option<&c
 /// but never Halo 3's lighting constants past the four vMF.
 pub fn reach_level_global(name: &str, view: &View, light: Option<&ReachObjectLighting>) -> Option<Gen3Value> {
     let floats = |value: [f32; 4]| Some(Gen3Value::Floats(value));
-    let fallback = reach_default_object_lighting(0.0);
-    let light = light.unwrap_or(&fallback);
+    // This is the fixed, zero-angle fallback. Building the analytical
+    // light involves two rotations and a lobe fit; do it once, and only
+    // when a draw actually needs the fallback.
+    static DEFAULT_LIGHT: std::sync::LazyLock<ReachObjectLighting> =
+        std::sync::LazyLock::new(|| reach_default_object_lighting(0.0));
+    let light = light.unwrap_or_else(|| &*DEFAULT_LIGHT);
     if let Some(index) = name
         .strip_prefix("p_lighting_constant_")
         .or_else(|| name.strip_prefix("v_lighting_constant_"))
@@ -641,23 +673,6 @@ pub fn reach_level_global(name: &str, view: &View, light: Option<&ReachObjectLig
     }
 }
 
-/// The texture binding `name` of `kind` reads, the GL preview's way
-/// (`draw_pass`'s texture loop): a 2D-array binding always reads the black
-/// array (`TextureKind::FlatArray => black_array`: the kit's arrays are the
-/// game's own, never authored), and a material map whose image is of
-/// another kind than the binding reads the binding kind's fallback, as GL's
-/// unit of that target does; anything else is B-5's `material_texture`.
-fn bound_texture(gen3: &Gen3Material, name: &str, kind: InterfaceTextureKind, frame: Option<usize>) -> BoundTexture {
-    let image_kind = gen3.textures.iter().find(|texture| texture.uniform == name).map(|texture| match &*texture.image {
-        Image::Flat(_) => InterfaceTextureKind::D2,
-        Image::Cube { .. } => InterfaceTextureKind::Cube,
-        Image::Volume { .. } => InterfaceTextureKind::D3,
-    });
-    let fallback = kind == InterfaceTextureKind::D2Array || image_kind.is_some_and(|image| image != kind);
-    // No uniform and no frame target is named "": the fallback of `kind`.
-    material_texture(gen3, if fallback { "" } else { name }, kind, frame)
-}
-
 /// Tests: whether a bound key is [`bound_texture`]'s stand-in (B-5's
 /// `material_texture` solid), what a binding nothing resolves takes.
 #[cfg(test)]
@@ -678,18 +693,6 @@ fn parse_texture_kind(kind: InterfaceTextureKind) -> blam_shade::hlsl::parse::Te
     }
 }
 
-/// Whether a parameter texture's image is of the shape its binding declares
-/// (else [`bound_texture`]'s fallback of that kind binds, as for the
-/// material's own).
-fn parameter_kind_fits(texture: &blam_sim::render_methods::render_method_types::Gen3Texture, kind: InterfaceTextureKind) -> bool {
-    let image = match &*texture.image {
-        Image::Flat(_) => InterfaceTextureKind::D2,
-        Image::Cube { .. } => InterfaceTextureKind::Cube,
-        Image::Volume { .. } => InterfaceTextureKind::D3,
-    };
-    image == kind
-}
-
 /// Each part's node map, by (mesh index, part index): slot `k` of the part's
 /// `Nodes` holds the model's node `map[k]`. The game skins a mesh through its
 /// own node map (`Nodes[70]` holds one map at a time), so no draw needs more
@@ -702,6 +705,29 @@ pub type NodeMaps = HashMap<(u32, u32), Arc<[usize]>>;
 pub fn mapped_pose(pose: &[[f32; 4]], map: &[usize]) -> Vec<[f32; 4]> {
     let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
     map.iter().flat_map(|&node| std::array::from_fn::<_, 3, _>(|row| pose.get(node * 3 + row).copied().unwrap_or(identity[row]))).collect()
+}
+
+/// An unmapped bind pose (including the spare node) repeats one placed
+/// identity matrix. Fill the reflected block without building a full Nodes array.
+fn write_bind_pose(bytes: &mut [u8], member: &UniformMember, transform: Option<&[f32; 12]>) -> bool {
+    if member.ty != ValueType::Vec4 || member.stride > 16 {
+        return false;
+    }
+    let start = member.offset as usize;
+    let count = member.count as usize / 3;
+    let Some(dst) = bytes.get_mut(start..start + count * 48) else { return false };
+    if !dst.is_empty() {
+        // Reuse node_rows' floating-point evaluation even for a placed
+        // identity: copying the transform's components would change signed
+        // zeros and non-finite values.
+        let rows = node_rows(3, &[], transform);
+        let mut node = [0; 48];
+        for (word, value) in node.as_chunks_mut::<4>().0.iter_mut().zip(rows.iter().flatten()) {
+            *word = value.to_le_bytes();
+        }
+        dst.as_chunks_mut::<48>().0.fill(node);
+    }
+    true
 }
 
 /// `name` with `GlobalTexture_` (the translator's prefix for an engine
@@ -773,11 +799,12 @@ pub struct InstanceLights {
 }
 
 /// Sky instances whose model sets `If sky attaches to camera`: scene
-/// instance → (the sky's root node position, its `Sky parallax percent`).
+/// instance → (the sky's root node position, its parallax as the game draws
+/// it, [`drawn_sky_parallax`](blam_sim::render::render_sky_reach::drawn_sky_parallax)).
 /// `adjust_sky_object_position` (MCC Reach Sapien `0x140BAE970`, the 360's
-/// `c_object_renderer::adjust_sky_object_position`; Halo 4's the same)
-/// moves every node of the frame's sky by `(camera − root) × (1 − parallax)`
-/// each frame: 0 keeps the sky on the camera, 1 leaves it in the world.
+/// `c_object_renderer::adjust_sky_object_position`; Halo 4's `0x140C7BB20`)
+/// moves every node of the frame's sky by `(camera − root) × (1 − parallax)`:
+/// 0 keeps the sky on the camera, 1 leaves it in the world.
 pub type SkyFollow = HashMap<u32, ([f32; 3], f32)>;
 
 /// `transform` moved as [`SkyFollow`] moves a camera-attached sky instance
@@ -795,7 +822,8 @@ pub fn sky_follow_transform(mut transform: [f32; 12], root: [f32; 3], parallax: 
 /// hdr scale (no vMF), `mask0` the shadow mask off.
 #[cfg(test)]
 fn diagnostic_value(name: &str, lighting: InstanceLighting, value: Option<Gen3Value>) -> Option<Gen3Value> {
-    let Ok(modes) = std::env::var("BABOON_REACH_DIAG") else { return value };
+    static MODES: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| std::env::var("BABOON_REACH_DIAG").ok());
+    let Some(modes) = MODES.as_deref() else { return value };
     if !matches!(lighting, InstanceLighting::PerVertex { .. }) {
         return value;
     }
@@ -845,11 +873,78 @@ pub struct ReachObjectValues {
     pub gel: Option<MaterialTexture>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct EntryPass {
     entry: EntryName,
     pass: PassRef,
     interface: Arc<WgpuInterface>,
+    texture_order: Vec<usize>,
+    reads_nodes: bool,
+    reads_simple_lights: bool,
+    reads_probe: bool,
+    reads_gel_transform: bool,
+    reads_camera_matrices: bool,
+    textures: Mutex<Option<Arc<PassTextures>>>,
+    constants: std::sync::OnceLock<MaterialConstants>,
+}
+
+/// The fixed portion of a translated shader block. Keep the remaining
+/// member indices in reflection order and evaluate height biases at draw time.
+#[derive(Debug)]
+struct MaterialConstants {
+    bytes: Vec<u8>,
+    live: Vec<usize>,
+    biases: Vec<(usize, blam_sim::bitmaps::bitmap_images::LodBias)>,
+}
+
+impl EntryPass {
+    fn new(entry: EntryName, pass: PassRef, interface: Arc<WgpuInterface>) -> Self {
+        let mut texture_order: Vec<_> = (0..interface.textures.len()).collect();
+        texture_order.sort_by_key(|&index| interface.textures[index].binding);
+        let members = || interface.block.iter().flat_map(|block| &block.members);
+        let reads_nodes = members().any(|m| m.name == "Nodes");
+        let reads_simple_lights = members().any(|m| is_simple_lights(&m.name)
+            || matches!(m.name.as_str(), "simple_light_count" | "Shadow_Projection" | "p_vmf_lighting_constant_1" | "dynamic_light_shadowing"));
+        // reach_object_draw_light changes only the vMF and bounce terms.
+        let reads_probe = members().any(|m| m.name.starts_with("p_lighting_constant_") || m.name.starts_with("v_lighting_constant_")
+            || matches!(m.name.as_str(), "k_ps_bounce_light_direction" | "k_ps_bounce_light_intensity"));
+        let reads_gel_transform = members().any(|m| m.name == "p_analytical_gel_xform");
+        let reads_camera_matrices = members().any(|m| matches!(m.name.as_str(), "View" | "Camera_To_World"));
+        Self { entry, pass, interface, texture_order, reads_nodes, reads_simple_lights, reads_probe, reads_gel_transform,
+            reads_camera_matrices, textures: Mutex::new(None), constants: std::sync::OnceLock::new() }
+    }
+}
+
+#[derive(Debug)]
+struct PassTextures {
+    generation: u64,
+    slots: Vec<PassTexture>,
+    reads_cubemap: bool,
+    reads_animation: bool,
+    reads_gel: bool,
+    depth_slots: Vec<usize>,
+    fog_slots: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct PassTexture {
+    base: MaterialTexture,
+    live_override: bool,
+    animated: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TextureDrawValues<'a> {
+    time: f32,
+    owner: u16,
+    functions: Option<&'a FunctionValues>,
+    gel: Option<&'a MaterialTexture>,
+}
+
+impl<'a> From<&'a ReachObjectValues> for TextureDrawValues<'a> {
+    fn from(values: &'a ReachObjectValues) -> Self {
+        Self { time: values.time, owner: values.owner, functions: values.functions.as_ref(), gel: values.gel.as_ref() }
+    }
 }
 
 /// What a level structure part's passes read beyond the material's own
@@ -896,6 +991,9 @@ impl ReachVertexSpec {
 /// material (values, maps, change colours, animations); or on a level's
 /// structure, with its [`ReachLevelBindings`].
 pub struct ReachMaterial {
+    // A bake asks for all the names every frame. The shader interfaces
+    // change only when the builder adds another pass.
+    names: std::sync::OnceLock<Vec<String>>,
     gen3: Arc<Gen3Material>,
     /// The method's parameter textures its passes read that `gen3`'s own
     /// passes do not (`bind_parameter_textures`).
@@ -1022,18 +1120,15 @@ impl ReachMaterial {
         // view`'s generate, reach_tag_test 0x140867F60): its alpha-tested pass
         // where [`Self::add_shadow_generate`] built one, else the depth of the
         // albedo (or lit) pass's vertex stage.
-        let own = self.entry_pass(crate::render::render_lightmap_shadows::SHADOW_GENERATE).filter(|pass| pass.pass.fragment.is_some()).cloned();
-        let depth_only = || {
-            self.entry_pass(ALBEDO).or_else(|| self.entry_pass(LIT)).cloned().map(|mut source| {
-                source.pass.fragment = None;
-                source
-            })
-        };
-        let Some(source) = own.or_else(depth_only) else {
+        let own = self.entry_pass(crate::render::render_lightmap_shadows::SHADOW_GENERATE).filter(|pass| pass.pass.fragment.is_some());
+        let Some(source) = own.or_else(|| self.entry_pass(ALBEDO).or_else(|| self.entry_pass(LIT))) else {
             return false;
         };
-        let pass = PassRef { vertex: source.pass.vertex, fragment: source.pass.fragment, layout: source.pass.layout, interface: source.pass.interface, state };
-        self.passes.push(EntryPass { entry: OBJECT_SHADOW_GENERATE, pass, interface: source.interface });
+        let fragment = own.and_then(|pass| pass.pass.fragment);
+        let pass = PassRef { vertex: source.pass.vertex, fragment, layout: source.pass.layout, interface: source.pass.interface.clone(), state };
+        let pass = EntryPass::new(OBJECT_SHADOW_GENERATE, pass, source.interface.clone());
+        self.names.take();
+        self.passes.push(pass);
         self.entries.push((OBJECT_SHADOW_GENERATE, "shadow_generate".to_owned()));
         true
     }
@@ -1077,7 +1172,8 @@ impl ReachMaterial {
         let two_sided = show_backfaces || method.group_tag == FOLIAGE_GROUP;
         let pass = PassRef { vertex, fragment: Some(fragment), layout: spec.layout.id(), interface: Some(interface.clone()), state: camo_state(opaque, two_sided) };
         self.stages.extend(stages);
-        self.passes.push(EntryPass { entry: CAMO, pass, interface });
+        self.names.take();
+        self.passes.push(EntryPass::new(CAMO, pass, interface));
         self.entries.push((CAMO, "active_camo".to_owned()));
         Ok(true)
     }
@@ -1116,7 +1212,8 @@ impl ReachMaterial {
         let two_sided = show_backfaces || method.group_tag == FOLIAGE_GROUP;
         let pass = PassRef { vertex, fragment, layout: reach_prt_layout_id(), interface: Some(interface.clone()), state: pass_state(LIT, self.gen3.blend, two_sided) };
         self.stages.extend(stages);
-        self.passes.push(EntryPass { entry: PRT_AMBIENT, pass, interface });
+        self.names.take();
+        self.passes.push(EntryPass::new(PRT_AMBIENT, pass, interface));
         self.entries.push((PRT_AMBIENT, name.to_owned()));
         Ok(true)
     }
@@ -1149,7 +1246,8 @@ impl ReachMaterial {
         let state = pass_state(LIT, AlphaBlendMode::Additive, two_sided);
         let pass = PassRef { vertex, fragment, layout: spec.layout.id(), interface: Some(interface.clone()), state };
         self.stages.extend(stages);
-        self.passes.push(EntryPass { entry: DYNAMIC_LIGHT, pass, interface });
+        self.names.take();
+        self.passes.push(EntryPass::new(DYNAMIC_LIGHT, pass, interface));
         self.entries.push((DYNAMIC_LIGHT, name.to_owned()));
         self.bind_parameter_textures(shaders, method);
         Ok(())
@@ -1200,10 +1298,9 @@ impl ReachMaterial {
     /// `c_structure_renderer::render_z_prepass` reach_tag_test `0x14080CBA0`:
     /// z test and write, colour writes off; `sub_14080BF10` draws each part
     /// through entry 10, `select_mesh_entry_point_for_pass`'s
-    /// `shadow_generate`), built as [`Self::add_shadow_generate`] builds its
-    /// pass: an alpha-tested method's own pass (its pixel stage clips),
-    /// else the depth the albedo (else lit, else single-pass) pass's vertex
-    /// stage lays. Faces culled as the part's other passes cull them. The
+    /// `shadow_generate`). Alpha-tested parts are excluded. Solid parts
+    /// lay the depth of the albedo (else lit, else single-pass) vertex
+    /// stage. Faces culled as the part's other passes cull them. The
     /// decorators and the single-pass stage test against it, so what the
     /// structure hides they neither draw nor stamp in the stencil. Whether
     /// added.
@@ -1211,12 +1308,20 @@ impl ReachMaterial {
     /// [`Z_PREPASS`]: crate::render::views::render_player_view_reach::Z_PREPASS
     pub fn add_z_prepass(&mut self, shaders: &mut ReachShaders, definition: &blam_tags::render_method::RenderMethodDefinition, method: &RenderMethod, spec: &ReachVertexSpec, depth: DepthConvention, two_sided: bool) -> bool {
         use crate::render::views::render_player_view_reach::{SINGLE_PASS, Z_PREPASS};
+        // Tag Test 0x14080BF10 skips the runtime alpha-test flag. Loose
+        // tags can have zero at +0x70: 0x1407F17C0 rebuilds it from the
+        // selected option after reference inheritance and normalization.
+        // shadow_generate uses the original UV, while the colour passes
+        // can shift the cutout with parallax (m10's metal ramp).
+        if z_prepass_alpha_tested(definition, method) {
+            return false;
+        }
         let state = PassState { depth_write: true, cull: if two_sided { CullKey::NONE } else { CullKey::BACK }, ..PassState::default() };
         self.add_generate_pass(shaders, definition, method, spec, depth, Z_PREPASS, state, &[ALBEDO, LIT, SINGLE_PASS])
     }
 
     /// `entry`'s `shadow_generate` pass under `state`: the method's own
-    /// where it alpha-tests and translates, else the vertex stage of the
+    /// for alpha-tested shadow casters, else the vertex stage of the
     /// first of `depth_from` the material has, with no pixel stage. Only an
     /// opaque, non-decal method with the rmdf entry takes one; once.
     #[allow(clippy::too_many_arguments)]
@@ -1226,22 +1331,25 @@ impl ReachMaterial {
         if self.gen3.blend != AlphaBlendMode::Opaque || self.gen3.decal || self.albedo_decal || !definition.entry_points.iter().any(|e| e == "shadow_generate") || self.entry_pass(entry).is_some() {
             return false;
         }
-        if alpha_tested(definition, &options) {
+        if entry == crate::render::render_lightmap_shadows::SHADOW_GENERATE && alpha_tested(definition, &options) {
             let groups = sampler_groups(&self.gen3);
             let states: Vec<(&str, u32)> = groups.iter().map(|(name, id)| (name.as_str(), *id)).collect();
             if let Ok((vertex, fragment @ Some(_), interface, made)) = translate_entry(shaders, definition, &options, "shadow_generate", spec, depth, &states) {
                 self.stages.extend(made);
                 let pass = PassRef { vertex, fragment, layout: spec.layout.id(), interface: Some(interface.clone()), state };
-                self.passes.push(EntryPass { entry, pass, interface });
+                self.names.take();
+                self.passes.push(EntryPass::new(entry, pass, interface));
                 self.entries.push((entry, "shadow_generate".to_owned()));
                 return true;
             }
         }
-        let Some(source) = depth_from.iter().find_map(|&from| self.entry_pass(from)).cloned() else {
+        let Some(source) = depth_from.iter().find_map(|&from| self.entry_pass(from)) else {
             return false;
         };
-        let pass = PassRef { vertex: source.pass.vertex, fragment: None, layout: source.pass.layout, interface: source.pass.interface, state };
-        self.passes.push(EntryPass { entry, pass, interface: source.interface });
+        let pass = PassRef { vertex: source.pass.vertex, fragment: None, layout: source.pass.layout, interface: source.pass.interface.clone(), state };
+        let pass = EntryPass::new(entry, pass, source.interface.clone());
+        self.names.take();
+        self.passes.push(pass);
         self.entries.push((entry, "shadow_generate (depth only)".to_owned()));
         true
     }
@@ -1277,23 +1385,28 @@ impl ReachMaterial {
                 // `pass_state` keys the albedo pass by Halo 3's ALBEDO, which is ours too.
                 (false, _) => pass_state(entry, gen3.blend, two_sided),
             };
-            // An object's render model stamps its stencil bit as it lays
-            // albedo (mode 16; `setup_per_object_render_state`), which keeps
-            // the decal system off it; its albedo decals test mode 31.
+            // Whole draws still replace the high stencil bits. In particular
+            // a wall covering a decorator must clear the decorator's 0x20
+            // before the wall's decals test it (MCC 0x180253704).
+            use crate::render::views::render_player_view_reach::{SINGLE_PASS, SINGLE_PASS_FAR};
             let mut state = state;
-            if entry == ALBEDO && spec.vertex == Halo3Vertex::Skinned {
+            if matches!(entry, ALBEDO | SINGLE_PASS | SINGLE_PASS_FAR) {
                 state.stencil = crate::render::views::render_player_view_reach::reach_stencil_mode(16);
             } else if entry == DECAL {
                 state.stencil = crate::render::views::render_player_view_reach::reach_stencil_mode(31);
             }
             let pass = PassRef { vertex, fragment, layout, interface: Some(interface.clone()), state };
-            passes.push(EntryPass { entry, pass, interface });
+            passes.push(EntryPass::new(entry, pass, interface));
             entries.push((entry, name.to_owned()));
         }
         let albedo_decal = decal && !gen3.after_lighting;
-        let mut made = Self { gen3, parameter_textures: Vec::new(), array_parameters: Vec::new(), passes, stages, object: Mutex::new(None), node_maps: Mutex::new(None), lights: Mutex::new(None), gel: Mutex::new(None), instance_lights: Mutex::new(None), sky_follow: Mutex::new(None), devices: Mutex::new(None), level_objects: Mutex::new(None), entries, level, albedo_decal, stops: AtomicU32::new(0), dynamic: Vec::new(), cubemaps: Mutex::new(None), shadow_mask: Mutex::new(None), simple_lights: Mutex::new(SimpleLightBindings::default()), scene_behind: Mutex::new(None), fog: Mutex::new(None), fogged: takes_transparent_fog(method) };
+        let mut made = Self::from_translated(gen3, passes, stages, entries, level, albedo_decal, takes_transparent_fog(method));
         made.bind_parameter_textures(shaders, method);
         Ok(made)
+    }
+
+    fn from_translated(gen3: Arc<Gen3Material>, passes: Vec<EntryPass>, stages: Vec<ShaderStage>, entries: Vec<(EntryName, String)>, level: Option<Arc<ReachLevelBindings>>, albedo_decal: bool, fogged: bool) -> Self {
+        Self { names: Default::default(), gen3, parameter_textures: Vec::new(), array_parameters: Vec::new(), passes, stages, object: Mutex::new(None), node_maps: Mutex::new(None), lights: Mutex::new(None), gel: Mutex::new(None), instance_lights: Mutex::new(None), sky_follow: Mutex::new(None), devices: Mutex::new(None), level_objects: Mutex::new(None), entries, level, albedo_decal, stops: AtomicU32::new(0), dynamic: Vec::new(), cubemaps: Mutex::new(None), shadow_mask: Mutex::new(None), simple_lights: Mutex::new(SimpleLightBindings::default()), scene_behind: Mutex::new(None), fog: Mutex::new(None), fogged }
     }
 
     /// Bind the method parameter textures (`UserParameterTexture_<name>`)
@@ -1354,6 +1467,7 @@ impl ReachMaterial {
             let texture = crate::render::views::render_player_view::BitmapSource { source: reader.source().clone(), path, image: index, kind: InterfaceTextureKind::D2Array }.texture(state);
             self.array_parameters.push((uniform, texture));
         }
+        self.clear_pass_textures();
     }
 
     pub fn register(&self, cache: &mut ShaderCache) {
@@ -1381,6 +1495,12 @@ impl ReachMaterial {
 
     /// Every uniform its passes read, by name.
     pub fn uniform_names(&self) -> Vec<&str> {
+        if frame_caches_off("campaign_names") { return self.collect_names(); }
+        self.names.get_or_init(|| self.collect_names().into_iter().map(str::to_owned).collect())
+            .iter().map(String::as_str).collect()
+    }
+
+    fn collect_names(&self) -> Vec<&str> {
         let mut names: Vec<&str> = self
             .passes
             .iter()
@@ -1405,7 +1525,7 @@ impl ReachMaterial {
     /// `name`'s value in `draw_pass`'s order: matrices, then the change
     /// colour, the engine's globals, the material's own value, and its
     /// animations over whichever won.
-    fn value(&self, name: &str, values: &ReachObjectValues) -> Option<MemberValue> {
+    fn value(&self, name: &str, values: &ReachObjectValues, global: Option<Gen3Value>) -> Option<MemberValue> {
         match name {
             "View_Projection" => return Some(MemberValue::Matrix(values.view_projection)),
             "View" => return Some(MemberValue::Matrix(values.view)),
@@ -1428,7 +1548,7 @@ impl ReachMaterial {
         let tree = (name == TREE_ANIMATION_COEFF).then(|| Gen3Value::Floats([blam_sim::render::parameter_animation_gen3::reach_tree_animation_timer(values.time), 0.0, 0.0, 0.0]));
         let mut value = change_color
             .or(tree)
-            .or_else(|| values.globals.get(name).cloned())
+            .or(global)
             .or_else(|| self.gen3.values.get(name).cloned())
             .or_else(|| blam_sim::render_methods::render_method_query::unbound_xform(name));
         for animation in self.gen3.animations.iter().filter(|animation| animation.uniform == name) {
@@ -1442,10 +1562,54 @@ impl ReachMaterial {
         value.map(MemberValue::Value)
     }
 
-    fn block_bytes(&self, block: &UniformBlock, values: &ReachObjectValues, map: Option<&[usize]>) -> Vec<u8> {
-        let mut bytes = vec![0u8; block.size as usize];
-        for member in &block.members {
+    fn material_constants(&self, block: &UniformBlock) -> MaterialConstants {
+        use blam_sim::render_methods::render_method_types::{LOD_BIAS_SUFFIX, kept_lod_bias};
+        let mut bytes = vec![0; block.size as usize];
+        let mut live = Vec::new();
+        let mut biases = Vec::new();
+        for (index, member) in block.members.iter().enumerate() {
+            let name = member.name.as_str();
+            if name.ends_with(LOD_BIAS_SUFFIX) {
+                if let Some(bias) = kept_lod_bias(&self.gen3.values, name) {
+                    biases.push((index, bias));
+                }
+            } else if name.starts_with("UserParameter_")
+                && !matches!(name, REACH_DEPTH_CONSTANTS | REACH_CAMERA_FORWARD | TREE_ANIMATION_COEFF)
+                && !is_simple_lights(name)
+                && !self.gen3.animations.iter().any(|a| a.uniform == name)
+                && !self.gen3.change_colors.iter().any(|(n, _)| n == name)
+            {
+                if let Some(value) = self.gen3.values.get(name).cloned()
+                    .or_else(|| blam_sim::render_methods::render_method_query::unbound_xform(name))
+                {
+                    write_member(&mut bytes, member, &MemberValue::Value(value));
+                }
+            } else {
+                live.push(index);
+            }
+        }
+        MaterialConstants { bytes, live, biases }
+    }
+
+    fn block_bytes(&self, pass: &EntryPass, block: &UniformBlock, values: &ReachObjectValues, map: Option<&[usize]>, global: &dyn Fn(&str) -> Option<Gen3Value>) -> Vec<u8> {
+        // The object preview may supply arbitrary globals overriding user
+        // parameters. Its full evaluator is also the pixel-comparison control.
+        let fixed = (values.globals.is_empty() && !crate::render::render::frame_caches_off("constants"))
+            .then(|| pass.constants.get_or_init(|| self.material_constants(block)));
+        let mut bytes = fixed.map_or_else(|| vec![0; block.size as usize], |fixed| fixed.bytes.clone());
+        let repeat_bind_pose = !frame_caches_off("campaign_reach_submit") && map.is_none() && values.pose.is_empty();
+        if let Some(fixed) = fixed {
+            for &(i, bias) in &fixed.biases {
+                let value = Gen3Value::Floats([bias.at(values.view_height), 0.0, 0.0, 0.0]);
+                write_member(&mut bytes, &block.members[i], &MemberValue::Value(value));
+            }
+        }
+        for i in 0..fixed.map_or(block.members.len(), |fixed| fixed.live.len()) {
+            let member = &block.members[fixed.map_or(i, |fixed| fixed.live[i])];
             if member.name == "Nodes" {
+                if repeat_bind_pose && write_bind_pose(&mut bytes, member, values.transform.as_ref()) {
+                    continue;
+                }
                 let local;
                 let pose = match map {
                     Some(map) => {
@@ -1458,15 +1622,21 @@ impl ReachMaterial {
                 write_member(&mut bytes, member, &MemberValue::Value(Gen3Value::FloatArray(rows)));
                 continue;
             }
+            // These matrices and scalars are supplied by the draw. A
+            // matrix in the caller's globals can override the former.
+            let value = match member.name.as_str() {
+                "View_Projection" | "Camera_To_World" | "View" | "bound_sphere" if values.globals.is_empty() => None,
+                _ => global(&member.name),
+            };
             // A matrix the globals carry as its four columns (`Shadow_Projection`).
             if member.ty == ValueType::Mat4
-                && let Some(Gen3Value::FloatArray(columns)) = values.globals.get(&member.name)
+                && let Some(Gen3Value::FloatArray(columns)) = &value
                 && columns.len() == 4
             {
                 write_member(&mut bytes, member, &MemberValue::Matrix(std::array::from_fn(|i| columns[i / 4][i % 4])));
                 continue;
             }
-            if let Some(value) = self.value(&member.name, values) {
+            if let Some(value) = self.value(&member.name, values, value) {
                 write_member(&mut bytes, member, &value);
             }
         }
@@ -1488,7 +1658,14 @@ impl ReachMaterial {
     #[must_use]
     pub fn with_dynamic_cubemaps(mut self, uniforms: Vec<String>) -> Self {
         self.dynamic = uniforms;
+        self.clear_pass_textures();
         self
+    }
+
+    fn clear_pass_textures(&mut self) {
+        for pass in &mut self.passes {
+            pass.textures = Mutex::new(None);
+        }
     }
 
     /// Whether any of its passes samples a dynamic environment map.
@@ -1571,25 +1748,68 @@ impl ReachMaterial {
         *self.sky_follow.lock().unwrap_or_else(PoisonError::into_inner) = Some(follow);
     }
 
-    /// What one draw reads: the object view's values if set, else the
-    /// level's, its globals looked up for `names` alone, the members the
-    /// caller reads (FRAME-PERF: every pass's names were looked up and
-    /// sorted per draw, twice, for the one block read).
-    fn draw_values(&self, draw: &DrawContext<'_>, entry: EntryName, names: &[&str]) -> Arc<ReachObjectValues> {
-        if let Some(object) = self.object.lock().unwrap_or_else(PoisonError::into_inner).clone() {
-            return object;
+    fn instance_light<'a>(&self, id: u32, lighting: InstanceLighting, lights: Option<&'a [ReachObjectLighting]>, instance_lights: Option<&InstanceLights>) -> (Option<&'a ReachObjectLighting>, bool) {
+        let own = instance_lights.and_then(|map| map.by_instance.get(&id).copied());
+        let omni = own.is_some_and(|index| instance_lights.is_some_and(|map| map.omni.contains(&index)));
+        let index = match lighting {
+            InstanceLighting::Probe(index) => Some(index),
+            _ => own.or_else(|| self.level.as_ref().and_then(|level| level.sky_light)),
+        };
+        (index.and_then(|index| lights.and_then(|lights| lights.get(index as usize))), omni)
+    }
+
+    fn instance_functions(&self, instance: Option<&Instance>, time: f32) -> Option<FunctionValues> {
+        let objects = self.level_objects.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        Halo3LevelObjectState::functions_for(objects.as_deref(), instance.map(|i| i.pick), time)
+    }
+
+    fn animation_owner(instance_lights: Option<&InstanceLights>, id: u32) -> u16 {
+        instance_lights.and_then(|map| map.unique_ids.get(&id)).map_or(0, |index| index & 0xFFF)
+    }
+
+    /// Textures only need the animation clock/context and the light's gel
+    /// image. In particular, a gel's transform is a uniform, and the
+    /// distance-adjusted probe leaves gel_sky unchanged.
+    fn with_texture_values<T>(&self, draw: &DrawContext<'_>, reads_animation: bool, reads_gel: bool, submit: impl FnOnce(TextureDrawValues<'_>) -> T) -> T {
+        let object = self.object.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(object) = object {
+            return submit(TextureDrawValues::from(object.as_ref()));
+        }
+        let instance = draw.scene.instances.get(draw.instance as usize);
+        let instance_lights = self.instance_lights.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let time = draw.scene.constants.view.time;
+        let gel_sky = if reads_gel {
+            let lights = self.lights.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let lighting = instance.map_or(InstanceLighting::None, |instance| instance.lighting);
+            let (light, _) = self.instance_light(draw.instance, lighting, lights.as_deref(), instance_lights.as_deref());
+            #[cfg(test)]
+            let legacy = LEGACY_STRUCTURE_PROBE.with(|held| held.get().filter(|(id, _)| *id == draw.instance).map(|(_, light)| light));
+            #[cfg(test)]
+            let light = legacy.as_ref().or(light);
+            light.and_then(|light| light.gel_sky)
+        } else { None };
+        let gel = gel_sky.and_then(|sky| self.gel.lock().unwrap_or_else(PoisonError::into_inner).clone().map(|gel| (sky, gel)));
+        let functions = if reads_animation { self.instance_functions(instance, time) } else { None };
+        submit(TextureDrawValues {
+            time,
+            owner: Self::animation_owner(instance_lights.as_deref(), draw.instance),
+            functions: functions.as_ref(),
+            gel: gel.as_ref().and_then(|(sky, gel)| gel.texture(*sky)),
+        })
+    }
+
+    /// Object draws use the supplied globals; level draws resolve them
+    /// directly while writing the requested pass.
+    fn with_draw_values<T>(&self, draw: &DrawContext<'_>, entry: EntryName, uniforms: Option<&EntryPass>, submit: impl FnOnce(&ReachObjectValues, &dyn Fn(&str) -> Option<Gen3Value>) -> T) -> T {
+        let object = self.object.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(object) = object {
+            return submit(&object, &|name| object.globals.get(name).cloned());
         }
         let lights = self.lights.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let instance = draw.scene.instances.get(draw.instance as usize);
         let lighting = instance.map_or(InstanceLighting::None, |instance| instance.lighting);
         let instance_lights = self.instance_lights.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let own = instance_lights.as_ref().and_then(|map| map.by_instance.get(&draw.instance).copied());
-        let omni = own.is_some_and(|index| instance_lights.as_ref().is_some_and(|map| map.omni.contains(&index)));
-        let index = match lighting {
-            InstanceLighting::Probe(index) => Some(index),
-            _ => own.or_else(|| self.level.as_ref().and_then(|level| level.sky_light)),
-        };
-        let light = index.and_then(|index| lights.as_deref().and_then(|lights| lights.get(index as usize)));
+        let (light, omni) = self.instance_light(draw.instance, lighting, lights.as_deref(), instance_lights.as_deref());
         #[cfg(test)]
         let legacy = LEGACY_STRUCTURE_PROBE.with(|held| held.get().filter(|(id, _)| *id == draw.instance).map(|(_, light)| light));
         #[cfg(test)]
@@ -1600,20 +1820,29 @@ impl ReachMaterial {
         // mountain at the view's render exposure and the object's LOD
         // distance (its fade's; 0 without one, as the game's other callers
         // pass), then the bounce constants.
-        let drawn = light.and_then(|l| reach_object_light_drawn(l, instance, view, stops));
+        let full = crate::render::render::frame_caches_off("globals") || crate::render::render::frame_caches_off("pass_inputs");
+        let drawn = if full || uniforms.is_some_and(|pass| pass.reads_probe) {
+            light.and_then(|l| reach_object_light_drawn(l, instance, view, stops))
+        } else { None };
         let light = drawn.as_ref().or(light);
         // The sky light's cloud gel: its texture and transform, only where
         // the sky has one (MCC sets the transform only with a gel bound).
-        let level_gel = self.gel.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let gel = light.and_then(|l| Some((l, l.gel_sky?))).and_then(|(l, sky)| {
-            let g = level_gel.as_deref()?;
-            let texture = g.texture(sky)?.clone();
-            Some((texture, blam_sim::render::lighting_interface_reach::gel_xform(g.scale, g.speed, g.direction, l.direction, draw.scene.constants.view.time)))
+        let gel = light.and_then(|l| {
+            let sky = l.gel_sky?;
+            let transform = full || uniforms.is_some_and(|pass| pass.reads_gel_transform);
+            if uniforms.is_some() && !transform { return None; }
+            let g = self.gel.lock().unwrap_or_else(PoisonError::into_inner).clone()?;
+            let texture = g.texture(sky)?;
+            let rows = transform.then(|| blam_sim::render::lighting_interface_reach::gel_xform(g.scale, g.speed, g.direction, l.direction, draw.scene.constants.view.time));
+            let texture = (uniforms.is_none() || frame_caches_off("campaign_reach_submit")).then(|| texture.clone());
+            Some((texture, rows))
         });
         let vp = view.view_projection();
         let view_projection: [f32; 16] = std::array::from_fn(|i| vp[i / 4][i % 4]);
         let row = |r: usize| [view.view[0][r], view.view[1][r], view.view[2][r]];
-        let (view_matrix, camera_to_world) = camera_matrices(view.forward, row(1), view.position);
+        let (view_matrix, camera_to_world) = if full || uniforms.is_some_and(|pass| pass.reads_camera_matrices) {
+            camera_matrices(view.forward, row(1), view.position)
+        } else { Default::default() };
         let level = self.level.as_deref();
         // The transparents' vertex fog, for their stage alone (the fog table
         // is made at stage 12, before it).
@@ -1637,55 +1866,48 @@ impl ReachMaterial {
         #[cfg(test)]
         let fog = fog.filter(|_| !std::env::var("BABOON_REACH_DIAG").is_ok_and(|modes| modes.split(',').any(|m| m == "nofog")));
         let shadow_mask = *self.shadow_mask.lock().unwrap_or_else(PoisonError::into_inner);
-        let simple_lights = self.simple_lights.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let every;
-        let names = if crate::render::render::frame_caches_off("globals") {
-            every = self.uniform_names();
-            &every[..]
-        } else {
-            names
+        let simple_lights = if full || uniforms.is_some_and(|pass| pass.reads_simple_lights) {
+            self.simple_lights.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        } else { SimpleLightBindings::default() };
+        // A level pass consumes each global as it writes its member. Avoid
+        // building a String-keyed map and looking it up again for every draw.
+        let gel_rows = gel.as_ref().and_then(|(_, rows)| *rows);
+        let global = |name: &str| {
+            let value = match name {
+                _ if is_transparent_fog_constant(name) => reach_transparent_fog(name, fog.as_ref()),
+                "g_exposure" => Some(Gen3Value::Floats(stops_exposure(stops))),
+                "p_analytical_gel_xform" if gel_rows.is_some() => gel_rows.map(|rows| Gen3Value::FloatArray(rows.to_vec())),
+                "g_alt_exposure" => Some(Gen3Value::Floats(stops_alt_exposure(stops))),
+                // An omni uber light binds its position.
+                "k_ps_bool_is_uber_light_directional" if omni => Some(Gen3Value::Integer(0)),
+                // Single-pass draws precede stage 7's mask. They would sample
+                // last frame's mask and take stage 8's multiply a second time.
+                "shadow_mask_enabled" if shadow_mask.is_some()
+                    && canonical(entry) != crate::render::views::render_player_view_reach::SINGLE_PASS
+                    && canonical(entry) != crate::render::views::render_player_view_reach::SINGLE_PASS_FAR => Some(Gen3Value::Integer(1)),
+                // Ahead of `reach_level_global`, which answers `simple_light_count` 0.
+                _ => simple_light_global(name, entry, &simple_lights)
+                    .or_else(|| level.and_then(|level| level_uniform(name, level, lighting)))
+                    .or_else(|| reach_level_global(name, view, light)),
+            };
+            #[cfg(test)]
+            let value = diagnostic_value(name, lighting, value);
+            value
         };
-        let globals = names
-            .iter()
-            .copied()
-            .filter_map(|name| {
-                let value = match name {
-                    _ if is_transparent_fog_constant(name) => reach_transparent_fog(name, fog.as_ref()),
-                    "g_exposure" => Some(Gen3Value::Floats(stops_exposure(stops))),
-                    "p_analytical_gel_xform" if gel.is_some() => gel.as_ref().map(|(_, rows)| Gen3Value::FloatArray(rows.to_vec())),
-                    "g_alt_exposure" => Some(Gen3Value::Floats(stops_alt_exposure(stops))),
-                    // The single-pass stage (4) draws before the mask is made
-                    // (stage 7); stage 8 multiplies the mask onto its output
-                    // instead (explicit 144). A single-pass draw reading the
-                    // mask would read the one the last frame left in the
-                    // target (the executor keeps targets between frames) and
-                    // then take stage 8's on top: off for it.
-                    // An omni uber light (`set_lightmap_analytical_light_constants`
-                    // binds its position; the shader's omni branch).
-                    "k_ps_bool_is_uber_light_directional" if omni => Some(Gen3Value::Integer(0)),
-                    "shadow_mask_enabled" if shadow_mask.is_some() && canonical(entry) != crate::render::views::render_player_view_reach::SINGLE_PASS && canonical(entry) != crate::render::views::render_player_view_reach::SINGLE_PASS_FAR => Some(Gen3Value::Integer(1)),
-                    // Ahead of `reach_level_global`, which answers
-                    // `simple_light_count` 0.
-                    _ => simple_light_global(name, entry, &simple_lights)
-                        .or_else(|| level.and_then(|level| level_uniform(name, level, lighting)))
-                        .or_else(|| reach_level_global(name, view, light)),
-                };
-                #[cfg(test)]
-                let value = diagnostic_value(name, lighting, value);
-                value.map(|value| (name.to_owned(), value))
-            })
-            .collect();
         // A turning device's pose at the view's time; else the default.
-        let devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let pose = crate::render::render_objects::device_pose_for(devices.as_deref(), instance.map(|i| i.pick), draw.scene.constants.view.time);
-        let objects = self.level_objects.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let functions = Halo3LevelObjectState::functions_for(objects.as_deref(), instance.map(|i| i.pick), draw.scene.constants.view.time);
-        Arc::new(ReachObjectValues {
+        let nodes = full || uniforms.is_some_and(|pass| pass.reads_nodes);
+        let pose = if nodes {
+            let devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            crate::render::render_objects::device_pose_for(devices.as_deref(), instance.map(|i| i.pick), draw.scene.constants.view.time)
+        } else { Vec::new() };
+        let time = draw.scene.constants.view.time;
+        let functions = if full || !self.gen3.animations.is_empty() { self.instance_functions(instance, time) } else { None };
+        let values = ReachObjectValues {
             view_projection,
             view: view_matrix,
             camera_to_world,
             pose,
-            transform: instance.map(|instance| {
+            transform: instance.filter(|_| nodes).map(|instance| {
                 let follow = self.sky_follow.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 match follow.as_ref().and_then(|follow| follow.get(&draw.instance)) {
                     Some(&(root, parallax)) => sky_follow_transform(instance.transform, root, parallax, view.position),
@@ -1693,79 +1915,138 @@ impl ReachMaterial {
                 }
             }),
             change_colors: [[1.0; 3]; 4],
-            globals,
+            globals: HashMap::new(),
             bound_sphere: [0.0, 0.0, 0.0, 1.0],
-            time: draw.scene.constants.view.time,
-            owner: instance_lights.as_ref().and_then(|map| map.unique_ids.get(&draw.instance)).map_or(0, |index| index & 0xFFF),
+            time,
+            owner: Self::animation_owner(instance_lights.as_deref(), draw.instance),
             functions,
             shadow_view_projection: None,
             camo_factor: None,
             view_height: view.size[1],
-            gel: gel.map(|(texture, _)| texture),
-        })
+            gel: gel.and_then(|(texture, _)| texture),
+        };
+        if crate::render::render::frame_caches_off("globals") {
+            let globals: HashMap<_, _> = self.uniform_names().into_iter().filter_map(|name| global(name).map(|v| (name, v))).collect();
+            return submit(&values, &|name| globals.get(name).cloned());
+        }
+        submit(&values, &global)
     }
 
-    /// `interface`'s textures in binding order, each with the sampler of the
-    /// slot its position names (B-5's rule).
-    fn pass_textures(&self, interface: &WgpuInterface, values: &ReachObjectValues, cubemap: Option<&MaterialTexture>, dynamic_light: bool) -> Vec<MaterialTexture> {
-        let rerender_map = if dynamic_light { self.simple_lights.lock().unwrap_or_else(PoisonError::into_inner).map } else { None };
+    /// A binding's material or BSP texture, before any per-draw override.
+    fn base_texture(&self, binding: &TextureBinding, frame: impl FnOnce() -> Option<usize>) -> MaterialTexture {
+        if let Some(texture) = self.level.as_deref().and_then(|level| level_texture(&binding.name, level)) {
+            return texture;
+        }
+        if let Some((_, array)) = self.array_parameters.iter().find(|(name, _)| *name == binding.name) {
+            return array.clone();
+        }
+        let frame = frame();
+        let (key, source, sampler) = match self.parameter_textures.iter().find(|texture| texture.uniform == binding.name) {
+            // An array binding takes none of them (`bound_texture`).
+            Some(texture) if binding.kind != InterfaceTextureKind::D2Array => crate::render_methods::render_method_submit::gen3_texture_for_binding(texture, frame, Some(binding.kind)),
+            _ => bound_texture(&self.gen3, &binding.name, binding.kind, frame),
+        };
+        MaterialTexture { key, sampler, source }
+    }
+
+    fn texture_override(&self, binding: &TextureBinding, values: TextureDrawValues<'_>, cubemap: Option<&MaterialTexture>, dynamic_light: bool, rerender_map: Option<crate::render::render_stages::TargetRef>) -> Option<MaterialTexture> {
+        use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
+        if let Some(cube) = cubemap.filter(|_| self.is_dynamic(&binding.name)) {
+            return Some(cube.clone());
+        }
+        let name = engine_name(&binding.name);
+        match name {
+            "shadow_mask_texture" => self.shadow_mask.lock().unwrap_or_else(PoisonError::into_inner)
+                .map(|target| MaterialTexture::frame(target, SamplerState::point_clamp())),
+            // Camo reads the bilinear, clamped view of what the object hides.
+            "scene_ldr_texture" => self.scene_behind.lock().unwrap_or_else(PoisonError::into_inner)
+                .map(|target| MaterialTexture::frame(target, SamplerState::bilinear_clamp())),
+            _ if dynamic_light && name.ends_with("shadow_depth_map_1") => {
+                rerender_map.map(|target| MaterialTexture::frame(target, SamplerState::point_clamp()))
+            }
+            _ if dynamic_light && binding.name.ends_with("dynamic_light_gel_texture") => {
+                Some(crate::render::views::render_player_view::constant_texture(binding.kind, [255; 4]))
+            }
+            "analytical_gel" => values.gel.cloned(),
+            _ => None,
+        }
+    }
+
+    /// The uncached comparison: sort the reflected bindings and resolve
+    /// every slot from the material and draw.
+    fn pass_textures(&self, interface: &WgpuInterface, values: TextureDrawValues<'_>, cubemap: Option<&MaterialTexture>, dynamic_light: bool) -> Vec<MaterialTexture> {
+        let rerender_map = dynamic_light.then(|| self.simple_lights.lock().unwrap_or_else(PoisonError::into_inner).map).flatten();
         let mut bindings: Vec<_> = interface.textures.iter().collect();
         bindings.sort_by_key(|binding| binding.binding);
-        let resolved: Vec<_> = bindings
-            .iter()
-            .map(|binding| {
-                let dynamic = cubemap.filter(|_| self.is_dynamic(&binding.name)).cloned();
-                let mask = (engine_name(&binding.name) == "shadow_mask_texture")
-                    .then(|| *self.shadow_mask.lock().unwrap_or_else(PoisonError::into_inner))
-                    .flatten()
-                    .map(|target| MaterialTexture::frame(target, crate::rasterizer::rasterizer_sampler_state_cache::SamplerState::point_clamp()));
-                // The camo's view of what the object hides (`draw_pass`:
-                // `SCENE_LDR_TEXTURE` reads `behind`), clamped and bilinear as
-                // the game binds that extern (`submit_extern_texture`).
-                let mask = mask.or_else(|| {
-                    (engine_name(&binding.name) == "scene_ldr_texture")
-                        .then(|| *self.scene_behind.lock().unwrap_or_else(PoisonError::into_inner))
-                        .flatten()
-                        .map(|target| MaterialTexture::frame(target, crate::rasterizer::rasterizer_sampler_state_cache::SamplerState::bilinear_clamp()))
-                });
-                // A re-render light's draw: its map (point, clamped) and a
-                // white gel.
-                let light = if !dynamic_light {
-                    None
-                } else if engine_name(&binding.name).ends_with("shadow_depth_map_1") {
-                    rerender_map.map(|target| MaterialTexture::frame(target, crate::rasterizer::rasterizer_sampler_state_cache::SamplerState::point_clamp()))
-                } else if binding.name.ends_with("dynamic_light_gel_texture") {
-                    Some(crate::render::views::render_player_view::constant_texture(binding.kind, [255; 4]))
-                } else {
-                    None
-                };
-                let gel = (engine_name(&binding.name) == "analytical_gel").then(|| values.gel.clone()).flatten();
-                let lightmap = dynamic.or(mask).or(light).or(gel).or_else(|| self.level.as_deref().and_then(|level| level_texture(&binding.name, level)));
-                let bound = match lightmap {
-                    Some(texture) => (texture.key, texture.source, texture.sampler),
-                    None => match (self.array_parameters.iter().find(|(name, _)| *name == binding.name), self.parameter_textures.iter().find(|texture| texture.uniform == binding.name)) {
-                        (Some((_, array)), _) => (array.key.clone(), array.source.clone(), array.sampler),
-                        (None, Some(texture)) if parameter_kind_fits(texture, binding.kind) => {
-                            crate::render_methods::render_method_submit::gen3_texture(texture, self.animated_frame(&binding.name, values))
-                        }
-                        _ => bound_texture(&self.gen3, &binding.name, binding.kind, self.animated_frame(&binding.name, values)),
-                    },
-                };
-                (bound, binding.sampler_slot)
-            })
-            .collect();
-        resolved
-            .iter()
-            
-            .map(|((key, source, own), _)| {
-                // Each texture its own state: the executor binds a slot with
-                // its first member's, and a slot groups only equal states.
-                MaterialTexture { key: key.clone(), sampler: *own, source: source.clone() }
-            })
-            .collect()
+        bindings.into_iter().map(|binding| {
+            self.texture_override(binding, values, cubemap, dynamic_light, rerender_map)
+                .unwrap_or_else(|| self.base_texture(binding, || self.animated_frame(&binding.name, values)))
+        }).collect()
     }
 
-    fn animated_frame(&self, uniform: &str, values: &ReachObjectValues) -> Option<usize> {
+    fn cached_pass_textures(&self, pass: &EntryPass) -> Arc<PassTextures> {
+        // A bitmap's decoded image may acquire stored blocks after its
+        // first binding. Re-resolve the base textures when that changes.
+        let generation = blam_sim::bitmaps::bitmap_stored::stored_blocks_generation();
+        let mut cached = pass.textures.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(textures) = cached.as_ref()
+            && textures.generation == generation
+        {
+            return Arc::clone(textures);
+        }
+        let mut textures = PassTextures {
+            generation,
+            slots: Vec::with_capacity(pass.texture_order.len()),
+            reads_cubemap: false,
+            reads_animation: false,
+            reads_gel: false,
+            depth_slots: Vec::new(),
+            fog_slots: Vec::new(),
+        };
+        for (slot, &index) in pass.texture_order.iter().enumerate() {
+            let binding = &pass.interface.textures[index];
+            let name = engine_name(&binding.name);
+            let cubemap = self.is_dynamic(&binding.name);
+            let live_override = cubemap || matches!(name, "shadow_mask_texture" | "scene_ldr_texture" | "analytical_gel")
+                || (pass.entry == DYNAMIC_LIGHT && (name.ends_with("shadow_depth_map_1") || binding.name.ends_with("dynamic_light_gel_texture")));
+            let animated = self.gen3.animations.iter().any(|animation| animation.writes == Gen3Animated::Frame && animation.uniform == binding.name)
+                && self.gen3.textures.iter().find(|texture| texture.uniform == binding.name).is_some_and(|texture| !texture.frames.is_empty());
+            textures.reads_cubemap |= cubemap;
+            textures.reads_animation |= animated;
+            textures.reads_gel |= name == "analytical_gel";
+            if reads_depth_buffer(binding) {
+                textures.depth_slots.push(slot);
+            }
+            if reads_fog_table(binding) {
+                textures.fog_slots.push(slot);
+            }
+            textures.slots.push(PassTexture { base: self.base_texture(binding, || None), live_override, animated });
+        }
+        let textures = Arc::new(textures);
+        *cached = Some(Arc::clone(&textures));
+        textures
+    }
+
+    fn resolve_pass_textures(&self, pass: &EntryPass, textures: &PassTextures, values: TextureDrawValues<'_>, cubemap: Option<&MaterialTexture>) -> Vec<MaterialTexture> {
+        let dynamic_light = pass.entry == DYNAMIC_LIGHT;
+        let rerender_map = dynamic_light.then(|| self.simple_lights.lock().unwrap_or_else(PoisonError::into_inner).map).flatten();
+        textures.slots.iter().zip(&pass.texture_order).map(|(slot, &index)| {
+            let binding = &pass.interface.textures[index];
+            if slot.live_override
+                && let Some(texture) = self.texture_override(binding, values, cubemap, dynamic_light, rerender_map)
+            {
+                return texture;
+            }
+            if slot.animated
+                && let Some(frame) = self.animated_frame(&binding.name, values)
+            {
+                return self.base_texture(binding, || Some(frame));
+            }
+            slot.base.clone()
+        }).collect()
+    }
+
+    fn animated_frame(&self, uniform: &str, values: TextureDrawValues<'_>) -> Option<usize> {
         let count = self.gen3.textures.iter().find(|texture| texture.uniform == uniform).map_or(0, |texture| texture.frames.len());
         if count == 0 {
             return None;
@@ -1774,7 +2055,7 @@ impl ReachMaterial {
             .animations
             .iter()
             .find(|animation| animation.writes == Gen3Animated::Frame && animation.uniform == uniform)
-            .map(|animation| animation.frame(count, values.time, values.owner, values.functions.as_ref()))
+            .map(|animation| animation.frame(count, values.time, values.owner, values.functions))
     }
 
     fn entry_pass(&self, entry: EntryName) -> Option<&EntryPass> {
@@ -1788,7 +2069,7 @@ impl ReachMaterial {
         let Some(pass) = self.entry_pass(entry) else { return Vec::new() };
         let mut names: Vec<_> = pass.interface.textures.iter().map(|b| (b.binding, b.name.clone())).collect();
         names.sort_by_key(|(binding, _)| *binding);
-        let textures = self.pass_textures(&pass.interface, &ReachObjectValues::default(), None, false);
+        let textures = self.pass_textures(&pass.interface, TextureDrawValues::default(), None, false);
         names.into_iter().map(|(_, name)| name).zip(textures.into_iter().map(|t| t.key)).collect()
     }
 
@@ -1805,7 +2086,7 @@ impl ReachMaterial {
     pub fn key_for_binding(&self, name: &str, kind: InterfaceTextureKind) -> crate::cache::texture_cache::TextureKey {
         let binding = blam_shade::interface::TextureBinding { name: name.to_owned(), kind, binding: 0, sampler_slot: 0 };
         let interface = WgpuInterface { textures: vec![binding], ..Default::default() };
-        self.pass_textures(&interface, &ReachObjectValues::default(), None, false).remove(0).key
+        self.pass_textures(&interface, TextureDrawValues::default(), None, false).remove(0).key
     }
 
     /// Tests: whether a binding is filled at draw time rather than from the
@@ -1822,17 +2103,37 @@ impl ReachMaterial {
     }
 }
 
+fn z_prepass_alpha_tested(definition: &blam_tags::render_method::RenderMethodDefinition, method: &RenderMethod) -> bool {
+    use blam_sim::render_methods::render_method_definitions::RenderMethodCategory;
+    definition.categories.iter().enumerate()
+        .find(|(_, category)| category.category_name == RenderMethodCategory::AlphaTest.name())
+        .is_some_and(|(index, category)| method.resolved_option(index, category.options.len(), None) != 0)
+}
+
 impl MaterialPasses for ReachMaterial {
     fn lod_biases(&self) -> Vec<(String, blam_sim::bitmaps::bitmap_images::LodBias)> {
         blam_sim::render_methods::render_method_types::kept_lod_biases(&self.gen3.values)
     }
 
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, InterfaceTextureKind)) {
+        let bound = |binding: &TextureBinding, image: usize| self.base_texture(binding, || Some(image));
+        visit_frame_images(&self.gen3, self.passes.iter().map(|pass| &*pass.interface), bound, visit);
+    }
 
     /// The entry's pass on the skinned vertex, whatever `vertex` the executor
     /// names: an object's mesh is the skinned vertex.
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
-        self.entry_pass(canonical(entry)).map(|pass| pass.pass.clone())
+        let mut pass = self.entry_pass(canonical(entry))?.pass.clone();
+        // The same LIT shader can also serve a transparent or model-preview
+        // draw. Only the level's static pass uses z mode 1 with stencil 16.
+        if entry == crate::render::views::render_player_view_reach::STATIC_LIGHTING {
+            pass.state.depth_write = false;
+            if !self.gen3.decal {
+                pass.state.stencil = crate::render::views::render_player_view_reach::reach_stencil_mode(16);
+            }
+        }
+        Some(pass)
     }
 
     /// Never: every draw's block holds its own instance's nodes and light.
@@ -1841,16 +2142,76 @@ impl MaterialPasses for ReachMaterial {
         false
     }
 
+    fn shares_stage_bindings(&self, entry: EntryName) -> bool {
+        let Some(pass) = self.entry_pass(canonical(entry)) else { return false };
+        if pass.texture_order.is_empty() {
+            return true;
+        }
+        // Cubemaps can vary by placement; analytical gels and animation
+        // frames depend on the current light, pose or object functions.
+        let bindings = self.cached_pass_textures(pass);
+        !bindings.reads_cubemap && !bindings.reads_animation && !bindings.reads_gel
+    }
+
     fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
         let Some(pass) = self.entry_pass(canonical(entry)) else { return Vec::new() };
         // The textures read no global (`pass_textures`): none looked up.
-        let mut textures = self.pass_textures(&pass.interface, &self.draw_values(draw, entry, &[]), self.draw_cubemap(draw).as_ref(), canonical(entry) == DYNAMIC_LIGHT);
-        let level = self.object.lock().unwrap_or_else(PoisonError::into_inner).is_none();
-        if level && reads_transparent_globals(draw.stage) && reach_depth_constants(draw.view).is_some() {
-            bind_depth_buffer(&pass.interface, &mut textures);
+        if pass.interface.textures.is_empty() {
+            return Vec::new();
         }
-        if reads_transparent_globals(draw.stage) && self.fogged && self.fog.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
-            bind_fog_table(&pass.interface, &mut textures);
+        let cached = (!crate::render::render::frame_caches_off("bound")).then(|| self.cached_pass_textures(pass));
+        let (reads_animation, reads_gel) = cached.as_ref().map_or_else(
+            || (
+                self.gen3.animations.iter().any(|a| a.writes == Gen3Animated::Frame),
+                pass.interface.textures.iter().any(|t| engine_name(&t.name) == "analytical_gel"),
+            ),
+            |textures| (textures.reads_animation, textures.reads_gel),
+        );
+        let bind = |values: TextureDrawValues<'_>| {
+            let cube = if cached.as_ref().is_none_or(|textures| textures.reads_cubemap) { self.draw_cubemap(draw) } else { None };
+            match &cached {
+                Some(textures) => self.resolve_pass_textures(pass, textures, values, cube.as_ref()),
+                None => self.pass_textures(&pass.interface, values, cube.as_ref(), pass.entry == DYNAMIC_LIGHT),
+            }
+        };
+        // Only a cloud gel or frame animation needs the draw's lighting or
+        // function state. Static textures do not need a second pose evaluation.
+        let uses_draw_values = reads_animation || reads_gel;
+        let mut textures = if frame_caches_off("globals") || (uses_draw_values
+            && (frame_caches_off("campaign_reach_submit") || frame_caches_off("pass_inputs")))
+        {
+            self.with_draw_values(draw, entry, None, |values, _| bind(values.into()))
+        } else if uses_draw_values {
+            self.with_texture_values(draw, reads_animation, reads_gel, bind)
+        } else {
+            bind(TextureDrawValues::default())
+        };
+        if reads_transparent_globals(draw.stage) {
+            if cached.as_ref().is_none_or(|bindings| !bindings.depth_slots.is_empty())
+                && self.object.lock().unwrap_or_else(PoisonError::into_inner).is_none()
+                && reach_depth_constants(draw.view).is_some()
+            {
+                match &cached {
+                    Some(bindings) => {
+                        for &slot in &bindings.depth_slots {
+                            textures[slot] = depth_texture();
+                        }
+                    }
+                    None => bind_depth_buffer(&pass.interface, &mut textures),
+                }
+            }
+            if self.fogged && cached.as_ref().is_none_or(|bindings| !bindings.fog_slots.is_empty())
+                && self.fog.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+            {
+                match &cached {
+                    Some(bindings) => {
+                        for &slot in &bindings.fog_slots {
+                            textures[slot] = fog_table_texture();
+                        }
+                    }
+                    None => bind_fog_table(&pass.interface, &mut textures),
+                }
+            }
         }
         textures
     }
@@ -1867,29 +2228,28 @@ impl MaterialPasses for ReachMaterial {
     }
 
     fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
-        let Some(block) = self.entry_pass(canonical(entry)).and_then(|pass| pass.interface.block.as_ref()) else { return Vec::new() };
-        let maps = self.node_maps.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let Some(pass) = self.entry_pass(canonical(entry)) else { return Vec::new() };
+        let Some(block) = pass.interface.block.as_ref() else { return Vec::new() };
+        let maps = if pass.reads_nodes { self.node_maps.lock().unwrap_or_else(PoisonError::into_inner).clone() } else { None };
         let map = maps.as_deref().and_then(|maps| maps.get(&(draw.mesh.0, draw.part)));
-        let names: Vec<&str> = block.members.iter().map(|member| member.name.as_str()).collect();
-        let mut values = self.draw_values(draw, entry, &names);
-        // The shadow map is drawn from the light (`generate_shadow_depth`
-        // sets `shadow_view_projection` over the camera's for its draws).
-        if canonical(entry) == OBJECT_SHADOW_GENERATE
-            && let Some(view_projection) = values.shadow_view_projection
-        {
-            values = Arc::new(ReachObjectValues { view_projection, ..(*values).clone() });
-        }
-        // `ReachGame::camo`'s pass values, for the camo's own draw alone.
-        if canonical(entry) == CAMO
-            && let Some(factor) = values.camo_factor
-        {
-            let mut globals = values.globals.clone();
-            for name in ["k_vs_active_camo_factor", "p_lighting_constant_9"] {
-                globals.insert(name.to_owned(), Gen3Value::Floats(factor));
+        self.with_draw_values(draw, entry, Some(pass), |values, global| {
+            let map = map.map(|map| &map[..]);
+            // Shadow draws use the light's projection instead of the camera's.
+            if canonical(entry) == OBJECT_SHADOW_GENERATE
+                && let Some(view_projection) = values.shadow_view_projection
+            {
+                return self.block_bytes(pass, block, &ReachObjectValues { view_projection, ..values.clone() }, map, global);
             }
-            values = Arc::new(ReachObjectValues { globals, ..(*values).clone() });
-        }
-        self.block_bytes(block, &values, map.map(|map| &map[..]))
+            if canonical(entry) == CAMO
+                && let Some(factor) = values.camo_factor
+            {
+                return self.block_bytes(pass, block, values, map, &|name| match name {
+                    "k_vs_active_camo_factor" | "p_lighting_constant_9" => Some(Gen3Value::Floats(factor)),
+                    _ => global(name),
+                });
+            }
+            self.block_bytes(pass, block, values, map, global)
+        })
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
@@ -1904,6 +2264,39 @@ impl MaterialPasses for ReachMaterial {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_prepass_uses_the_resolved_alpha_test_category() {
+        use blam_tags::render_method::{RenderMethodDefinition, RenderMethodDefinitionCategory};
+        let mut definition = RenderMethodDefinition::default();
+        let mut method = RenderMethod { options: vec![1, 0], ..Default::default() };
+        assert!(!z_prepass_alpha_tested(&definition, &method));
+        definition.categories = vec![
+            RenderMethodDefinitionCategory { category_name: "bump_mapping".to_owned(), ..Default::default() },
+            RenderMethodDefinitionCategory { category_name: "alpha_test".to_owned(), options: vec![Default::default(); 3], ..Default::default() },
+        ];
+        for (option, tested) in [(-1, false), (0, false), (1, true), (2, true), (3, false)] {
+            method.options[1] = option;
+            assert_eq!(z_prepass_alpha_tested(&definition, &method), tested, "alpha_test option {option}");
+        }
+    }
+
+    #[test]
+    fn repeated_bind_pose_matches_node_upload_byte_for_byte() {
+        let placed = [1.0, -0.0, 3.0, -4.0, 5.0, 6.0, 0.0, 8.0, -9.0, 10.0, 11.0, -0.0];
+        let nonfinite = [f32::INFINITY, f32::from_bits(0x7fc0_0001), 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.0, 0.0, 1.0];
+        for transform in [None, Some(&placed), Some(&nonfinite)] {
+            for count in [1, 3, 7, 210] {
+                let member = UniformMember { name: "Nodes".to_owned(), ty: ValueType::Vec4, offset: 16, stride: 16, count };
+                let mut expected = vec![0xa5; 32 + count as usize * 16];
+                let mut actual = expected.clone();
+                let rows = node_rows(count as usize, &[], transform);
+                write_member(&mut expected, &member, &MemberValue::Value(Gen3Value::FloatArray(rows)));
+                assert!(write_bind_pose(&mut actual, &member, transform));
+                assert_eq!(actual, expected, "Nodes[{count}]");
+            }
+        }
+    }
 
     /// A binormal on `N × T`'s side keeps scale +1 (w = 1); a mirrored one
     /// gets −1 (w = 0), and the shader's `w * 2 - 1` gives the GL patch's
@@ -2108,8 +2501,10 @@ mod tests {
             cone: crate::render::render_lights_reach::inline_cone(Some((0.5f32.cos(), 4.0)), 2.0),
             far: [1.0, 5.0],
             fade_out: 100.0,
-            fade_start: 50.0,
             spot: true,
+            owner: None,
+            place: crate::render::render_lights_reach::ReachLightPlace::new(position, position, [0.0, 0.0, -1.0], Some(1.0), 5.0, crate::render::render_lights_reach::ReachLightRank::Preplaced),
+            live: None,
         }
     }
 
@@ -2126,7 +2521,7 @@ mod tests {
         use crate::render::views::render_player_view_reach::STATIC_LIGHTING;
         let view = View { size: [800, 600], position: [0.0, 0.0, 0.0], ..View::default() };
         assert_eq!(simple_light_global("simple_light_count", STATIC_LIGHTING, &SimpleLightBindings::default()), None, "control: no lights set");
-        let inline = Arc::new(ReachInlineLights::new(vec![simple_light([0.0, 0.0, 3.0]), simple_light([0.0, 1.0, 3.0])], 8));
+        let inline = Arc::new(ReachInlineLights::new(vec![simple_light([0.0, 0.0, 3.0]), simple_light([0.0, 1.0, 3.0])], 8, Default::default()));
         inline.set_view(&view);
         let rerender = Arc::new(ReachRerenderLights::new(vec![simple_light([5.0, 0.0, 3.0])], 8, false));
         let _ = rerender.stages(&view, crate::render::render_stages::TargetRef::Frame(30));
@@ -2202,6 +2597,134 @@ mod tests {
         let mut textures = vec![solid(), solid(), solid()];
         bind_depth_buffer(&interface, &mut textures);
         assert_eq!(textures.iter().map(|t| t.frame_target()).collect::<Vec<_>>(), [None, None, Some(TargetRef::Depth)]);
+    }
+
+    #[test]
+    fn cached_texture_bindings_follow_draw_overrides_and_animation() {
+        use crate::render::render::FRAME_PART_OFF;
+        use crate::render::render_mesh::MeshId;
+        use crate::render::render_stages::TargetRef;
+        use crate::render_methods::render_method_submit::ALBEDO_TARGET;
+        use blam_shade::shader_compiler::shader_compiler_gen3::Gen3Pass;
+        use blam_sim::bitmaps::bitmap_images::{Image, ImageTexels};
+        use blam_sim::render::parameter_animation_gen3::{Gen3Animation, Gen3Clock};
+        use blam_sim::render_methods::render_method_types::{Gen3MaterialDialect, Gen3Texture};
+        use blam_tags::tag_function::{FunctionEncoding, FunctionType, H2Function};
+
+        let image = || Arc::new(Image::volume_of(1, 1, 1, vec![0; 4]));
+        let mut animated = Gen3Texture::sampled("animated", image(), ImageTexels::Linear, None, None);
+        animated.frames = vec![image(), image()];
+        let mut function = H2Function::new(FunctionType::Identity);
+        function.set_clamp_range(0.0, 1.0).unwrap();
+        let gen3 = Arc::new(Gen3Material {
+            dialect: Gen3MaterialDialect::Reach,
+            lit: Arc::new(Gen3Pass { fullscreen: false, vertex: String::new(), pixel: String::new(), uniforms: Vec::new(), textures: Vec::new() }),
+            textures: vec![animated],
+            animations: vec![Gen3Animation {
+                uniform: "animated".to_owned(),
+                writes: Gen3Animated::Frame,
+                function: blam_tags::TagFunction::parse_encoded(FunctionEncoding::H2, &function.to_bytes()).unwrap(),
+                input: "index".to_owned(),
+                range: String::new(),
+                period: 1.0,
+                clock: Gen3Clock::PeriodicIndexShift,
+            }],
+            albedo: None,
+            fringe: None,
+            screen_maps: Vec::new(),
+            decal: false,
+            decal_modulates_specular: false,
+            after_lighting: false,
+            sort_layer: blam_sim::render::render_quads::GlobalSortLayer::Normal,
+            prt: [None, None, None],
+            camo: None,
+            shadow_generate: None,
+            dynamic_light: None,
+            blend: AlphaBlendMode::AlphaBlend,
+            values: Default::default(),
+            change_colors: Vec::new(),
+            shield: None,
+            decorator: false,
+        });
+        let binding = |name: &str, kind, binding| TextureBinding { name: name.to_owned(), kind, binding, sampler_slot: binding };
+        let interface = Arc::new(WgpuInterface {
+            textures: vec![
+                binding("GlobalTexture_depth_buffer", InterfaceTextureKind::D2, 3),
+                binding("GlobalTexture_scene_ldr_texture", InterfaceTextureKind::D2, 1),
+                binding("albedo_texture", InterfaceTextureKind::D2, 0),
+                binding("animated", InterfaceTextureKind::D3, 2),
+                binding("GlobalTexture_analytical_gel", InterfaceTextureKind::D2, 4),
+            ],
+            ..Default::default()
+        });
+        let pass = PassRef { vertex: ShaderId(0), fragment: None, layout: reach_skinned_layout().id(), interface: Some(interface.clone()), state: PassState::default() };
+        let material = ReachMaterial::from_translated(
+            gen3, vec![EntryPass::new(LIT, pass.clone(), interface)], Vec::new(), Vec::new(),
+            Some(Arc::new(ReachLevelBindings { sky_light: Some(0), ..Default::default() })), false, false,
+        );
+        let gel = crate::render::views::render_player_view::constant_texture(InterfaceTextureKind::D2, [128; 4]);
+        material.set_gel(Arc::new(crate::render::lighting_interface_reach::ReachGel {
+            textures: vec![Some(gel.clone())], ..Default::default()
+        }));
+        material.set_lights(Arc::new([ReachObjectLighting { gel_sky: Some(0), ..reach_default_object_lighting(0.0) }]));
+        let mut scene = crate::render::render_scene::Scene::default();
+        scene.instances.push(Instance {
+            mesh: MeshId(0),
+            transform: [0.0; 12],
+            lighting: InstanceLighting::None,
+            cubemap: None,
+            fade: Default::default(),
+            cluster: None,
+            tags: Default::default(),
+            pick: crate::render::render_instance::PickId::object(0),
+        });
+        let view = blam_sim::camera::flying_camera::FlyingCamera::default().view([64, 32]);
+        let draw = DrawContext { stage: REACH_DEPTH_READ_STAGE, view: &view, scene: &scene, instance: 0, instances: &[], mesh: MeshId(0), part: 0, pass: &pass };
+        let compare = || {
+            let cached = material.draw_textures(LIT, &draw);
+            let keys = |textures: &[MaterialTexture]| textures.iter().map(|texture| (texture.key.clone(), texture.sampler)).collect::<Vec<_>>();
+            for part in ["bound", "campaign_reach_submit"] {
+                let previous = FRAME_PART_OFF.replace(Some(part));
+                let uncached = material.draw_textures(LIT, &draw);
+                FRAME_PART_OFF.set(previous);
+                assert_eq!(keys(&cached), keys(&uncached), "{part}");
+            }
+            cached
+        };
+
+        material.set_scene_behind(Some(TargetRef::Hdr));
+        let first = compare();
+        assert_eq!(first[0].frame_target(), Some(ALBEDO_TARGET));
+        assert_eq!(first[1].frame_target(), Some(TargetRef::Hdr));
+        assert_eq!(first[2].key.image, 0);
+        assert_eq!(first[3].frame_target(), Some(TargetRef::Depth));
+        assert_eq!(first[4].key, gel.key);
+
+        material.set_scene_behind(None);
+        material.set_level_objects(Arc::new([Halo3LevelObjectState {
+            functions: Some(HashMap::from([("index".to_owned(), 1.0)])),
+            ..Default::default()
+        }]));
+        let animated_level = compare();
+        assert_eq!(animated_level[2].key.image, 1);
+        assert_eq!(animated_level[4].key, gel.key);
+
+        material.set_object(ReachObjectValues {
+            functions: Some(HashMap::from([("index".to_owned(), 1.0)])),
+            ..Default::default()
+        });
+        let next = compare();
+        assert_eq!(next[0].key, first[0].key);
+        assert!(next[1].frame_target().is_none());
+        assert_eq!(next[2].key.image, 1);
+        assert!(next[3].frame_target().is_none());
+        assert_ne!(next[4].key, gel.key);
+
+        let mut images = Vec::new();
+        material.animated_images(&mut |texture, kind| images.push((texture.key, kind)));
+        let keys: Vec<_> = images.iter().map(|(key, _)| key.clone()).collect();
+        assert_eq!(keys, [first[2].key.clone(), next[2].key.clone()], "each image the index can pick");
+        assert!(images.iter().all(|&(_, kind)| kind == InterfaceTextureKind::D3));
     }
 
     /// The kit binds the two names to the externs they are answered as

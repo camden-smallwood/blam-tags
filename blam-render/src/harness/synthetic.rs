@@ -71,6 +71,7 @@ use crate::rasterizer::TextureUpload;
 #[cfg(test)]
 use crate::rasterizer::UploadError;
 use crate::rasterizer::VertexLayoutId;
+use crate::rasterizer::rasterizer_states::PipelineLayoutKey;
 use crate::rasterizer::upload_texture;
 #[cfg(test)]
 use crate::rasterizer::with_error_scope;
@@ -114,6 +115,7 @@ fn key(id: u64, state: PassState) -> PipelineKey {
         vertex: ShaderId(id),
         fragment: Some(ShaderId(id + 1)),
         layout: VertexLayoutId(id as u32),
+        bind_layout: PipelineLayoutKey::Unspecified,
         targets: TargetSetId(id as u32),
         state,
     }

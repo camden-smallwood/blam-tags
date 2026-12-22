@@ -43,6 +43,80 @@ pub(crate) fn skip_missing_kit_file(game: &str, path: &Path) {
     }
 }
 
+/// What an object's effects draw (particles, light volumes, strips) goes
+/// with the object: with every object type hidden, none is left in the
+/// level's visible set or in a stage's own, and all are back once shown.
+#[cfg(test)]
+mod hidden_object_effects {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::main::main_game::{LevelRequest, load_level};
+    use crate::render::render_picking::Picked;
+    use crate::render::render_visibility_publish::{SceneEdits, ShownScene, publish_visible};
+    use blam_sim::objects::object_placement::ObjectType;
+
+    const SIZE: [u32; 2] = [640, 360];
+
+    /// Per game, a level whose objects start effects: a30's waterfall
+    /// spray, elongation's fire and steam scenery, guardian's man cannons,
+    /// sc130's ground smoke, 35_island's heat vents, ca_blood_crash's grav
+    /// lift. None is known in Halo 2 Anniversary's.
+    const LEVELS: [(GameId, &str); 7] = [
+        (GameId::HaloCe, r"levels\a30\a30"),
+        (GameId::Halo2, r"scenarios\multi\elongation\elongation"),
+        (GameId::Halo3, r"levels\multi\guardian\guardian"),
+        (GameId::Halo3Odst, r"levels\atlas\sc130\sc130"),
+        (GameId::HaloReach, r"levels\multi\35_island\35_island"),
+        (GameId::Halo4, r"levels\multi\ca_blood_crash\ca_blood_crash"),
+        (GameId::Halo2Amp, r"levels\sway\ca_zanzibar\ca_zanzibar"),
+    ];
+
+    #[test]
+    fn an_objects_effects_hide_with_it_in_every_game() {
+        for (game, scenario) in LEVELS {
+            let tags = super::kit_tags(game);
+            let file = tags.join(format!("{}.scenario", scenario.replace('\\', "/")));
+            if !file.exists() {
+                super::skip_missing_kit_file(game.as_str(), &file);
+                continue;
+            }
+            let loaded = load_level(LevelRequest {
+                host: crate::host::test_host(),
+                tags_root: tags,
+                kit_root: None,
+                game,
+                definitions_root: blam_tags::test_kits::definitions_root(),
+                scenario: scenario.to_owned(),
+                document: None,
+                selection: None,
+            })
+            .expect("the level loads");
+            let scene = &loaded.scene.scene;
+            let of_effect = |index: u32| matches!(scene.instances[index as usize].pick.decode(), Picked::Effect(_));
+            let all: BTreeSet<u32> = (0..scene.instances.len() as u32).filter(|&index| of_effect(index)).collect();
+            println!("{scenario}: {} draws of objects' effects", all.len());
+            assert!(!all.is_empty() || game == GameId::Halo2Amp, "{scenario}'s objects start effects");
+
+            let camera = loaded.start_camera();
+            let walked = visible_level(&loaded.level, &loaded.scene, &camera, SIZE, true, &mut CameraClusterState::default());
+            let edits = SceneEdits::default();
+            let drawn = |hidden: &[ObjectType]| {
+                // Every effect, wherever the camera looks. Halo CE's draw in
+                // a stage with a set of its own.
+                let mut visible = walked.clone();
+                visible.visible.instances.retain(|&(index, _)| !of_effect(index));
+                visible.visible.instances.extend(all.iter().map(|&index| (index, 1.0)));
+                publish_visible(&loaded.level, &loaded.scene, ShownScene { scene, edits: &edits, hidden }, &mut visible, camera.view(SIZE), true);
+                let frame = loaded.scene.frame(DebugColour::Game);
+                let own = frame.stages.iter().filter_map(|stage| stage.view.as_ref()?.visible.as_ref());
+                own.chain([&visible.visible]).flat_map(|set| &set.instances).map(|&(index, _)| index).filter(|&index| of_effect(index)).collect::<BTreeSet<u32>>()
+            };
+            assert_eq!(drawn(&ObjectType::creation_order(game)), BTreeSet::new(), "{scenario} with its objects hidden");
+            assert_eq!(drawn(&[]), all, "{scenario} with them shown");
+        }
+    }
+}
 
 /// The live view's time reaches the level's picture (the user's case:
 /// riverworld's water held still in the app): drawn through the app's path
@@ -874,6 +948,28 @@ mod halo4_imposter_walk {
             let visible = visible_level(&loaded.level, &loaded.scene, &camera, SIZE, false, &mut walk);
             let reached: Vec<(u8, u16)> = visible.clusters.iter().map(|c| (c.bsp, c.cluster)).collect();
             let framed = stage_instances(&halo4.frame_now(), "instance imposters");
+            let region = crate::render::render_visibility::walk_region(&loaded.level, &loaded.scene, &camera, SIZE, visible.start.expect("seed"));
+            assert!(!region.overflowed);
+            let view = camera.view(SIZE);
+            let actual: std::collections::HashSet<_> = framed.iter().copied().collect();
+            assert_eq!(actual.len(), framed.len(), "a repeated cluster cannot draw a card twice");
+            // Exercise the previous own-cluster rule separately as the
+            // fallback when there is no usable group query.
+            halo4.collect_instance_visibility(&view, None);
+            let fallback = stage_instances(&halo4.frame_now(), "instance imposters");
+            let mut checked = 0;
+            let mut expected = std::collections::HashSet::new();
+            for entry in entries {
+                let shown = halo4.expected_card(&region, &view, entry).inspect(|_| checked += 1)
+                    .unwrap_or_else(|| fallback.contains(&entry.scene));
+                if shown { expected.insert(entry.scene); }
+            }
+            println!("{name}: {checked} cards checked against group listings and all box corners, {} drawn", framed.len());
+            assert_eq!(actual, expected, "{name}: exact card coverage through every reached group");
+            assert_eq!(checked, entries.len(), "{name}: both kit levels use the group collector");
+            if game == GameId::Halo2Amp && name == "above" {
+                assert!(framed.iter().any(|&s| !imposter_reached(Some(&reached), cluster_of(s))), "a neighboring cluster also lists a visible group");
+            }
             // The control: the old rule, every cluster.
             let old = imposters.selection.drawn_in(&camera.view(SIZE), None);
             let unreached = old.iter().filter(|&&(s, _, _)| !imposter_reached(Some(&reached), cluster_of(s))).count();
@@ -887,11 +983,11 @@ mod halo4_imposter_walk {
                 old.len(),
                 framed.len()
             );
-            for &s in &framed {
+            for &s in &fallback {
                 assert!(imposter_reached(Some(&reached), cluster_of(s)), "{name}: imposter {s} framed from unreached cluster {:?}", cluster_of(s));
                 assert!(old.iter().any(|d| d.0 == s), "{name}: the walk only takes imposters away");
             }
-            assert_eq!(framed.len(), old.len() - unreached, "{name}: every reached imposter the old rule drew is framed");
+            assert_eq!(fallback.len(), old.len() - unreached, "{name}: every reached imposter the old rule drew is framed in fallback");
             out.push((name, unreached));
         }
         Some(out)
@@ -1085,10 +1181,11 @@ mod zz_docks_probe {
             for entry in [TRANSPARENT, STATIC_LIGHTING] {
                 if let Some(pass) = passes.pass(entry, v)
                     && let Some(stage) = pass.fragment.and_then(|id| passes.stage(id))
-                        && let StageSource::Glsl { source, .. } = &stage.source {
-                            let out = format!("/private/tmp/claude-501/s/356252300144/scratchpad/docks/hit_{i}_{pi}_{}.glsl", entry.0);
+                        && let StageSource::Glsl { source, .. } = &stage.source
+                        && let Some(dir) = std::env::var_os("ZZ_DOCKS_GLSL_DIR") {
+                            let out = std::path::PathBuf::from(dir).join(format!("hit_{i}_{pi}_{}.glsl", entry.0));
                             std::fs::write(&out, source.as_bytes()).unwrap();
-                            println!("  wrote {out}");
+                            println!("  wrote {}", out.display());
                         }
             }
         }
@@ -1803,6 +1900,66 @@ mod frame_perf {
                 })
                 .collect();
         }
+        if let Ok(count) = std::env::var("BABOON_PERF_LOCATIONS") {
+            use blam_sim::physics::collisions::LeafLocator;
+            // Sample actual occupied leaves, including BSPs far from the
+            // scenario's initial player spawn. Face back through the portal.
+            let count: usize = count.parse().expect("locations per BSP");
+            let mut result = Vec::new();
+            let level = &loaded.level;
+            for bsp in &level.portals.bsps {
+                let mut seen = std::collections::HashSet::new();
+                let mut locations = Vec::new();
+                let mut add = |camera: FlyingCamera| {
+                    if let Some(hit) = level.collision.cluster_at(level.active, camera.position)
+                        && hit.bsp == bsp.index && seen.insert(hit.cluster)
+                    {
+                        locations.push((hit.cluster, camera));
+                    }
+                };
+                add(start);
+                for p in &bsp.portals {
+                    if p.flags.no_way { continue; }
+                    for sign in [1.0, -1.0] {
+                        let mut camera = start;
+                        camera.position = p.centroid;
+                        camera.position.x += sign * p.plane.i * 0.8;
+                        camera.position.y += sign * p.plane.j * 0.8;
+                        camera.position.z += sign * p.plane.k * 0.8;
+                        camera.yaw = (-sign * p.plane.j).atan2(-sign * p.plane.i);
+                        camera.pitch = -0.08;
+                        add(camera);
+                    }
+                }
+                for c in &bsp.clusters {
+                    if let Some(bounds) = c.bounds {
+                        let mut camera = start;
+                        [camera.position.x, camera.position.y, camera.position.z] = bounds.map(|b| (b.lower + b.upper) * 0.5);
+                        add(camera);
+                        // A portal-free cluster's box can describe the solid
+                        // set piece, with the camera leaf around it (Halo 2
+                        // Delta Approach, bsp_x05). Try its sides as well.
+                        if bsp.portals.is_empty() {
+                            camera.pitch = 0.0;
+                            for (x, yaw) in [(bounds[0].lower - 1.0, 0.0), (bounds[0].upper + 1.0, std::f32::consts::PI)] {
+                                camera.position.x = x;
+                                camera.yaw = yaw;
+                                add(camera);
+                            }
+                        }
+                    }
+                }
+                let n = locations.len().min(count);
+                for k in 0..n {
+                    let (cluster, camera) = locations[k * locations.len() / n];
+                    let p = camera.position;
+                    println!("location bsp={} cluster={cluster} pose={},{},{},{},{}", bsp.index, p.x, p.y, p.z, camera.yaw, camera.pitch);
+                    result.push((format!("b{}c{cluster}", bsp.index), camera));
+                }
+            }
+            assert!(!result.is_empty(), "no occupied camera leaf in selection");
+            return result;
+        }
         vec![("overview".to_owned(), starting_camera(&loaded.scene.scene)), ("start".to_owned(), start)]
     }
 
@@ -1858,12 +2015,23 @@ mod frame_perf {
         format!("{name} {:.2}/{:.2}", percentile(values, 0.5), percentile(values, 0.95))
     }
 
-    /// `BABOON_PERF=<game>:<scenario>[@<bsp>]`: the level drawn from each
-    /// camera for `BABOON_PERF_FRAMES` (120) frames once built, the clock
+    /// `BABOON_PERF=<game>:<scenario>[@<bsp>|@z<zone>]`: the level drawn from each
+    /// camera (`BABOON_PERF_LOCATIONS=N` samples N distinct leaves per BSP)
+    /// for `BABOON_PERF_FRAMES` (120) frames once built, the clock
     /// stepping 1/60 s a frame. `BABOON_PERF_MOVE=1`: the camera turns a
     /// little each frame, so the walk runs every frame (a flying camera);
     /// else it runs once (a still camera, as the panel keys it).
     /// `BABOON_PERF_SIZE=<w>x<h>` (2460x1568, the user's view).
+    /// `BABOON_PERF_NATIVE=1` uses the viewport's HDR target selection.
+    /// `BABOON_PERF_GAME_FOV=1` uses the game's default horizontal FOV.
+    /// `BABOON_PERF_TURN` sweeps this many radians to either side.
+    /// `BABOON_PERF_HASH=1` fingerprints the warm and final LDR pictures
+    /// outside the sample interval for comparisons using the same toolchain.
+    /// `BABOON_PERF_COMPARE=campaign` replays the same steps on two independent
+    /// levels, alternating which goes first, and checks visibility and pixels.
+    /// `BABOON_PERF_BUFFERS=1` also compares raw HDR, depth and stencil.
+    /// `BABOON_PERF_TRAVEL=2` moves two world units forward and back during
+    /// the paired turn, crossing the portal for the near-portal cameras.
     /// Prints, per camera, the median/p95 milliseconds of each stage and
     /// the frame's counts.
     #[test]
@@ -1874,6 +2042,7 @@ mod frame_perf {
         };
         let (game, scenario) = wanted.split_once(':').expect("<game id>:<scenario path>");
         let (scenario, selection) = match scenario.split_once('@') {
+            Some((s, zone)) if zone.starts_with('z') => (s, Some(blam_sim::scenario::scenario_zone_sets::BspSelection::ZoneSet(zone[1..].parse().expect("a zone index")))),
             Some((s, bsp)) => (s, Some(blam_sim::scenario::scenario_zone_sets::BspSelection::SingleBsp(bsp.parse().expect("a BSP index")))),
             None => (scenario, None),
         };
@@ -1887,18 +2056,177 @@ mod frame_perf {
         let Some(gpu) = crate::harness::device::gpu_for("level_frame_perf") else { return };
         let timed_gpu = gpu.has(wgpu::Features::TIMESTAMP_QUERY);
         let loaded = load(game, scenario, selection);
+        println!("selection {:?} active {:?} loaded {:?} available {} BSPs, zones {:?}", loaded.level.selection, loaded.level.active,
+            loaded.level.bsps.iter().map(|b| b.index).collect::<Vec<_>>(), loaded.level.scenario.bsps.len(),
+            loaded.level.scenario.zone_sets.iter().map(|z| (&z.name, z.bsps.0)).collect::<Vec<_>>());
+        if let Some(expected) = selection {
+            assert_eq!(loaded.level.selection, expected);
+            assert!(!loaded.level.active.is_empty());
+        }
         println!("perf {wanted}: loaded in {:.2} s; {} instances, {} meshes, {} materials; size {size:?}, moving {moving}, GPU timestamps {timed_gpu}", loaded.elapsed.as_secs_f64(), loaded.scene.scene.instances.len(), loaded.scene.scene.meshes.len(), loaded.scene.scene.materials.len());
+        use crate::render::render::FRAME_PART_OFF;
+        // A second load keeps view-dependent material, particle, fog, and
+        // portal state independent. A second target alone would share all
+        // those, and one ResourceCaches would also share frame textures.
+        static COMPARE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let comparison = std::env::var("BABOON_PERF_COMPARE").ok().map(|mode| {
+            let off = COMPARE.get_or_init(|| mode).as_str();
+            let off = if off.starts_with("campaign_") { off } else { "campaign" };
+            FRAME_PART_OFF.set(Some(off));
+            let control = load(game, scenario, selection);
+            FRAME_PART_OFF.set(None);
+            (off, control)
+        });
         let mut caches = ResourceCaches::new(gpu, Budget::default());
-        let targets = SceneTargets::new(gpu, size);
+        let mut control_caches = comparison.as_ref().map(|_| ResourceCaches::new(gpu, Budget::default()));
         let layers = LevelLayers::ALL_ON;
         let mut time = 0.0f32;
-        for (name, base) in cameras(&loaded) {
-            // Built first: every pipeline and texture this view draws.
+        let turn = std::env::var("BABOON_PERF_TURN").ok().and_then(|s| s.parse::<f32>().ok());
+        for (name, mut base) in cameras(&loaded) {
+            if std::env::var("BABOON_PERF_GAME_FOV").is_ok_and(|v| v == "1") {
+                use blam_sim::render::render_cameras::{default_horizontal_fov_degrees, game_vertical_fov};
+                base.fov_y = game_vertical_fov(game, default_horizontal_fov_degrees(game), size[0] as f32 / size[1].max(1) as f32);
+            }
+            let make_targets = |frame: &_| if std::env::var("BABOON_PERF_NATIVE").is_ok_and(|v| v == "1") {
+                SceneTargets::for_frame(gpu, size, frame)
+            } else { SceneTargets::new(gpu, size) };
+            if let Some((control, old)) = &comparison {
+                // Same simulation tick, same selected BSPs, both orders.
+                // Settle newly encountered resources outside the timed pair.
+                // This measures CPU construction, not queued frame throughput.
+                let mut costs = [Samples::default(), Samples::default()];
+                let mut saved_draws = 0i64;
+                let mut counts = [[0u64; 7]; 2];
+                let buffers = std::env::var_os("BABOON_PERF_BUFFERS").is_some();
+                let travel = std::env::var("BABOON_PERF_TRAVEL").map_or(0.0, |v| v.parse::<f32>().expect("travel distance"));
+                let mut last_start = None;
+                let mut crossings = 0;
+                let mut lanes = [(Some(*control), old, control_caches.as_mut().unwrap()), (None, &loaded, &mut caches)]
+                    .map(|(off, loaded, caches)| {
+                        FRAME_PART_OFF.set(off);
+                        let mut state = CameraClusterState::default();
+                        let visible = visible_level_layered(&loaded.level, &loaded.scene, &base, size, false, &mut state, layers);
+                        advance_level(&loaded.scene, &base, size, LevelMoment::still(time));
+                        let timed = scene_at(&loaded.scene.scene, time);
+                        let frame = layered_frame(&loaded.scene, DebugColour::Game, layers);
+                        let targets = make_targets(&frame);
+                        let scratch = make_targets(&frame);
+                        draw_until_ready(gpu, &frame, &timed, &visible.visible, caches, &base.view(size), &scratch);
+                        FRAME_PART_OFF.set(None);
+                        (off, loaded, caches, state, timed, targets, scratch, Vec::new())
+                    });
+                for k in 0..frames {
+                    let mut camera = base;
+                    let phase = std::f32::consts::TAU * k as f32 / frames as f32;
+                    camera.yaw += turn.unwrap_or(0.3) * phase.sin();
+                    if travel != 0.0 {
+                        let distance = travel * (1.0 - phase.cos()) * 0.5;
+                        let [x, y, z] = base.forward();
+                        camera.position.x += distance * x;
+                        camera.position.y += distance * y;
+                        camera.position.z += distance * z;
+                    }
+                    let view = camera.view(size);
+                    time += 1.0 / 60.0;
+                    let mut reference = None;
+                    for side in [k % 2, 1 - k % 2] {
+                        let (off, loaded, caches, state, timed, targets, scratch, scratch_extra) = &mut lanes[side];
+                        FRAME_PART_OFF.set(*off);
+                        let started = Instant::now();
+                        let visible = visible_level_layered(&loaded.level, &loaded.scene, &camera, size, false, state, layers);
+                        let walk = started.elapsed();
+                        advance_level(&loaded.scene, &camera, size, LevelMoment { time, dt: 1.0 / 60.0 });
+                        timed.constants.view.time = time;
+                        let frame = layered_frame(&loaded.scene, DebugColour::Game, layers);
+                        let logic = started.elapsed();
+                        std::mem::swap(&mut caches.meshes.frame.targets, scratch_extra);
+                        let ready = draw_until_ready(gpu, &frame, timed, &visible.visible, caches, &view, scratch);
+                        std::mem::swap(&mut caches.meshes.frame.targets, scratch_extra);
+                        assert!(ready.errors.is_empty() && ready.draws_waiting == 0 && !ready.picture_held, "{name} {k} {off:?} {ready:?}");
+                        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                        let rendering = Instant::now();
+                        let stats = run_frame(gpu, &frame, timed, &visible.visible, caches, &view, &mut encoder, targets);
+                        let command = encoder.finish();
+                        let cpu = logic + rendering.elapsed();
+                        FRAME_PART_OFF.set(None);
+                        gpu.queue.submit([command]);
+                        caches.end_frame();
+                        assert!(stats.errors.is_empty() && stats.draws > 0 && stats.draws_waiting == 0 && !stats.picture_held, "{name} {k} {off:?} {stats:?}");
+                        let pixels = read_back_rgba8(gpu, &targets.ldr);
+                        if side == 1 && let Some(current) = visible.start
+                            && last_start.replace(current).is_some_and(|old| old != current)
+                        {
+                            crossings += 1;
+                        }
+                        let mut extra = Vec::new();
+                        if buffers {
+                            use crate::rasterizer::rasterizer_readback::read_back;
+                            use wgpu::TextureAspect::{All, DepthOnly, StencilOnly};
+                            extra.push(("hdr", read_back(gpu, &targets.hdr.texture, All, 0, 0).unwrap()));
+                            extra.push(("depth", read_back(gpu, &targets.depth.texture, DepthOnly, 0, 0).unwrap()));
+                            if targets.depth.format.has_stencil_aspect() {
+                                extra.push(("stencil", read_back(gpu, &targets.depth.texture, StencilOnly, 0, 0).unwrap()));
+                            }
+                        }
+                        if let Some((clusters, instances, other, previous)) = reference.take() {
+                            assert_eq!(visible.clusters, clusters);
+                            assert_eq!(visible.visible.instances, instances);
+                            let other: Vec<u8> = other;
+                            assert_eq!(differing(&pixels, &other), 0, "{wanted} {name} step {k} max delta {}", largest_difference(&pixels, &other));
+                            let previous: Vec<_> = previous;
+                            assert_eq!(extra.len(), previous.len());
+                            for ((label, bytes), (_, other)) in extra.iter().zip(&previous) {
+                                assert!(bytes == other, "{wanted} {name} step {k}: {label} mismatch");
+                            }
+                        } else {
+                            reference = Some((visible.clusters, visible.visible.instances, pixels, extra));
+                        }
+                        saved_draws += if side == 0 { i64::from(stats.draws) } else { -i64::from(stats.draws) };
+                        for (sum, value) in counts[side].iter_mut().zip([u64::from(stats.stages), u64::from(stats.draws), stats.triangles,
+                            stats.uniform_bytes, u64::from(stats.bind_groups_made), u64::from(stats.uniform_last_draws), u64::from(stats.passes_joined)]) {
+                            *sum += value;
+                        }
+                        costs[side].walk.push(walk.as_secs_f64() * 1e3);
+                        costs[side].cpu.push(cpu.as_secs_f64() * 1e3);
+                        costs[side].prepare.push(f64::from(stats.prepare_us) / 1e3);
+                    }
+                }
+                for (side, s) in costs.iter().enumerate() {
+                    println!("work {wanted} {name} side={side} control={control} travel={travel} crossings={crossings} hdr_depth_stencil={buffers} stages/draws/triangles/bytes/groups/uniform_last/joined={:?}", counts[side]);
+                    println!("paired {wanted} {name} side={side} frames={frames} differing_pixels=0 cpu{} walk{} prepare{} saved_draws={saved_draws}",
+                        line("", &s.cpu), line("", &s.walk), line("", &s.prepare));
+                }
+                continue;
+            }
+            // A Reach turn must start with the same neighboring material
+            // requests as the live panel. Build them before the camera walk
+            // restores the active frame's sky, fog, and instance lists.
+            let reserve = (moving && frames > 1 && loaded.scene.reach.is_some()).then(|| {
+                crate::render::render_layer_filter::warm_level_visible(&loaded.level, &loaded.scene, &base, size, layers)
+            });
             let mut state = CameraClusterState::default();
             let visible = visible_level_layered(&loaded.level, &loaded.scene, &base, size, false, &mut state, layers);
             advance_level(&loaded.scene, &base, size, LevelMoment::still(time));
             let frame = layered_frame(&loaded.scene, DebugColour::Game, layers);
-            let warm = draw_until_ready(gpu, &frame, &scene_at(&loaded.scene.scene, time), &visible.visible, &mut caches, &base.view(size), &targets);
+            let targets = make_targets(&frame);
+            let warm = if let Some(reserve) = reserve {
+                draw_until_presented(gpu, &loaded, &frame, &scene_at(&loaded.scene.scene, time), &visible.visible, &reserve, &mut caches, &base.view(size), &targets)
+            } else {
+                draw_until_ready(gpu, &frame, &scene_at(&loaded.scene.scene, time), &visible.visible, &mut caches, &base.view(size), &targets)
+            };
+            let fingerprint = |when: &str| {
+                if std::env::var("BABOON_PERF_HASH").is_ok_and(|v| v == "1") {
+                    use std::hash::{DefaultHasher, Hash, Hasher};
+                    let mut hash = DefaultHasher::new();
+                    let pixels = read_back_rgba8(gpu, &targets.ldr);
+                    pixels.hash(&mut hash);
+                    if let Ok(dir) = std::env::var("BABOON_PERF_RGBA_DIR") {
+                        std::fs::write(std::path::Path::new(&dir).join(format!("{name}-{when}.rgba")), pixels).unwrap();
+                    }
+                    println!("perf {wanted} [{name}] {:?} {when} RGBA8: {:016x}", targets.hdr.format, hash.finish());
+                }
+            };
+            fingerprint("warm");
             println!("perf {wanted} [{name}] built: {} draws, {} waiting, {} clusters, {} instances in view", warm.draws, warm.draws_waiting, visible.clusters.len(), visible.visible.instances.len());
             let mut samples = Samples::default();
             let mut walked = visible;
@@ -1906,7 +2234,10 @@ mod frame_perf {
             for k in 0..frames {
                 let mut camera = base;
                 if moving {
-                    camera.yaw += 0.01 * ((k % 2) as f32 * 2.0 - 1.0);
+                    camera.yaw += match turn {
+                        Some(angle) => angle * (std::f32::consts::TAU * k as f32 / frames as f32).sin(),
+                        None => 0.01 * ((k % 2) as f32 * 2.0 - 1.0),
+                    };
                 }
                 time += 1.0 / 60.0;
                 let started = Instant::now();
@@ -1949,6 +2280,13 @@ mod frame_perf {
                 };
                 samples.gpu_wait.push(t.elapsed().as_secs_f64() * 1e3);
                 caches.end_frame();
+                if std::env::var_os("BABOON_PERF_LOCATIONS").is_some() {
+                    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+                    assert!(stats.draws > 0, "{name} step {k}: {stats:?}");
+                    if k == frames / 4 || k == 3 * frames / 4 {
+                        fingerprint(&format!("turn{k}"));
+                    }
+                }
                 let mut per_frame: HashMap<&'static str, f64> = HashMap::new();
                 for (pass, us) in &passes {
                     *per_frame.entry(pass).or_default() += us / 1e3;
@@ -1960,6 +2298,7 @@ mod frame_perf {
                 }
                 last = stats;
             }
+            fingerprint("final");
             println!(
                 "perf {wanted} [{name}] ms median/p95: cpu {} = walk {} + advance {} + frame {} + run_frame {} (plan {}, prepare {}, record {}); gpu span {} (passes summed {}); submit+wait {}",
                 line("", &samples.cpu),
@@ -2039,6 +2378,238 @@ mod frame_perf {
     #[test]
     fn settlement_draws_the_same_picture_with_the_frame_caches() {
         same_picture_with_the_frame_caches(GameId::HaloReach, "BLAM_TEST_HREK", "levels\\multi\\30_settlement\\30_settlement", None, "albedo", &[]);
+    }
+
+    #[test]
+    fn m10_farm_draws_the_same_picture_with_the_frame_caches() {
+        same_picture_with_the_frame_caches(GameId::HaloReach, "BLAM_TEST_HREK", "levels\\solo\\m10\\m10", Some((149.05, 56.43, 2.63, 2.424, 0.156)), "albedo", &[]);
+    }
+
+    /// Use the editor's loading gate before timing a turn or issuing the
+    /// first visibility queries. Warming just the current heading can leave
+    /// a replacement card, another LOD or a newly admitted decal unprepared.
+    /// A held picture is never counted as a fast, zero-draw timing sample.
+    #[allow(clippy::too_many_arguments, reason = "the editor's gated frame inputs")]
+    fn draw_until_presented(
+        gpu: &Gpu, loaded: &LoadedLevel, frame: &crate::render::render_stages::FrameDesc,
+        scene: &crate::render::render_scene::Scene, visible: &crate::render::render_visibility::VisibleSet,
+        warm: &crate::render::render_visibility::VisibleSet, caches: &mut ResourceCaches,
+        view: &blam_sim::render::render_view::View, targets: &SceneTargets,
+    ) -> FrameStats {
+        use crate::render::views::render_object_view::submit_through;
+        use crate::render::views::render_view_present::{PresentGate, WARM_SIZE, gated_level_frame};
+        let scratch = if targets.hdr.format == wgpu::TextureFormat::Rgba16Float {
+            SceneTargets::new(gpu, WARM_SIZE)
+        } else {
+            SceneTargets::for_frame(gpu, WARM_SIZE, frame)
+        };
+        let mut gate = PresentGate::default();
+        // A visit uploads at least 32 placement streams, m10's near 27,000
+        // over many of them.
+        for _ in 0..1000 {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let stats = gated_level_frame(gpu, frame, scene, visible, Some(warm), Some(&loaded.scene),
+                caches, view, &mut encoder, targets, &scratch, 1, &mut gate, submit_through);
+            gpu.queue.submit([encoder.finish()]);
+            caches.end_frame();
+            assert!(stats.errors.is_empty(), "{stats:?}");
+            if gate.shown() {
+                assert!(stats.draws > 0 && !stats.picture_held && stats.draws_waiting == 0, "{stats:?}");
+                return stats;
+            }
+            caches.pipelines.wait_idle();
+        }
+        panic!("loading gate did not settle: {:?}", gate.report());
+    }
+
+    #[test]
+    fn m10_rolling_instance_queries_retest_hidden_geometry() {
+        use crate::render::render_visibility_reach::{MAX_QUERIES, occlusion::History};
+        let tags = super::kit_tags(GameId::HaloReach);
+        let file = tags.join("levels/solo/m10/m10.scenario");
+        if !file.exists() {
+            blam_tags::test_kits::skip_missing("BLAM_TEST_HREK", &file);
+            return;
+        }
+        let Some(gpu) = crate::harness::device::gpu_for("m10_rolling_instance_queries") else { return };
+        let loaded = load(GameId::HaloReach, "levels\\solo\\m10\\m10", None);
+        let mut camera = loaded.start_camera();
+        (camera.position.x, camera.position.y, camera.position.z, camera.yaw, camera.pitch) = (149.05, 56.43, 2.63, 2.424, 0.156);
+        let size = [640, 400];
+        let view = camera.view(size);
+        let warm = crate::render::render_layer_filter::warm_level_visible(&loaded.level, &loaded.scene, &camera, size, LevelLayers::ALL_ON);
+        let walked = visible_level_layered(&loaded.level, &loaded.scene, &camera, size, false, &mut CameraClusterState::default(), LevelLayers::ALL_ON);
+        let order = loaded.scene.reach.as_ref().unwrap().instance_order.as_deref().unwrap();
+        let scene = scene_at(&loaded.scene.scene, 0.0);
+        advance_level(&loaded.scene, &camera, size, LevelMoment::still(0.0));
+        let frame = layered_frame(&loaded.scene, DebugColour::Game, LevelLayers::ALL_ON);
+        let targets = SceneTargets::for_frame(gpu, size, &frame);
+        let mut caches = ResourceCaches::new(gpu, Budget::default());
+        draw_until_presented(gpu, &loaded, &frame, &scene, &walked.visible, &warm, &mut caches, &view, &targets);
+        let mut history = History::default();
+        let mut first = None;
+        let mut settled = None;
+        for n in 0..6 {
+            // Force the same GPU results through the late poll too. It
+            // must not tick age twice or omit an imposter/mesh transition.
+            history.delay_poll = n == 3 || n == 4;
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let mut filtered = frame.clone();
+            let mut visible = walked.visible.clone();
+            assert!(history.prepare(gpu, &targets, order, &view, &visible, MAX_QUERIES));
+            if history.delay_poll { assert!(history.deferred()); }
+            history.filter(&mut filtered, &mut visible, order, &view);
+            use crate::render::render::{ReachFrame, run_frame_with_reach};
+            let stats = run_frame_with_reach(gpu, &filtered, &scene, &visible, &mut caches, &view, &mut encoder, &targets, Some(ReachFrame::Queries(&mut history, order)));
+            gpu.queue.submit([encoder.finish()]);
+            caches.end_frame();
+            let pixels = read_back_rgba8(gpu, &targets.ldr);
+            let changes = first.as_ref().map_or(0, |old: &Vec<u8>| differing(old, &pixels));
+            println!("m10 query {n}: issued {}, returned {}, rejected {}, {} draws, {changes} pixels changed from initial", stats.occlusion_issued, stats.occlusion_returned, stats.occlusion_rejected, stats.draws);
+            assert!(stats.errors.is_empty() && !stats.picture_held, "{stats:?}");
+            assert!(stats.occlusion_issued > 0);
+            if n == 0 {
+                assert_eq!(stats.occlusion_rejected, 0);
+                first = Some(pixels);
+            } else {
+                assert!(stats.occlusion_returned > 0 && stats.occlusion_rejected > 0);
+                if n == 2 {
+                    settled = Some(pixels.clone());
+                } else if let Some(settled) = &settled {
+                    assert_eq!(differing(settled, &pixels), 0, "the same occluded geometry stays hidden");
+                }
+                if n == 5 {
+                    history.keep_all_meshes();
+                    let mut control = frame.clone();
+                    let mut original = walked.visible.clone();
+                    history.filter(&mut control, &mut original, order, &view);
+                    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                    let unculled = run_frame(gpu, &control, &scene, &original, &mut caches, &view, &mut encoder, &targets);
+                    gpu.queue.submit([encoder.finish()]);
+                    let control_pixels = read_back_rgba8(gpu, &targets.ldr);
+                    println!("m10: same depth gate, without mesh rejection {} draws; {} differing pixels", unculled.draws, differing(&pixels, &control_pixels));
+                    assert!(unculled.draws > stats.draws);
+                    // Distinguish a lost visible mesh from a newly selected
+                    // imposter protruding beyond the occluded geometry.
+                    let entry = crate::structures::structure_instance_imposters_reach::IMPOSTER;
+                    let start = filtered.stages.iter().position(|s| s.entry == entry).unwrap();
+                    filtered.stages.retain(|s| s.entry != entry);
+                    filtered.stages.splice(start..start, frame.stages.iter().filter(|s| s.entry == entry).cloned());
+                    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                    run_frame(gpu, &filtered, &scene, &visible, &mut caches, &view, &mut encoder, &targets);
+                    gpu.queue.submit([encoder.finish()]);
+                    let meshes_only = read_back_rgba8(gpu, &targets.ldr);
+                    println!("m10: same stand-ins, mesh rejection alone changed {} pixels; replacement alone changed {}",
+                        differing(&meshes_only, &control_pixels), differing(&meshes_only, &pixels));
+                    assert_eq!(differing(&meshes_only, &control_pixels), 0, "a rejected mesh cannot remove visible pixels");
+                }
+            }
+        }
+        history.clear();
+        assert_eq!(history.len(), 0);
+    }
+
+    /// The custom Monaco BSP has coincident front/back water faces and
+    /// thousands of small environment ranges in a handful of clusters.
+    #[test]
+    #[ignore = "requires the custom Monaco scenario and a GPU"]
+    fn monaco_water_and_opaque_visibility() {
+        let gpu = crate::harness::device::gpu_for("monaco_water_and_opaque_visibility").expect("GPU");
+        let loaded = load(GameId::HaloCe, "levels\\monaco\\monaco", None);
+        let size = [2460, 1568];
+        let layers = LevelLayers::ALL_ON;
+        let mut caches = ResourceCaches::new(gpu, Budget::default());
+        let mut camera = loaded.start_camera();
+        camera.fov_y = blam_sim::render::render_cameras::game_vertical_fov(GameId::HaloCe, 70.0, size[0] as f32 / size[1] as f32);
+        let mut shoot = |at: [f32; 5], compare: bool| {
+            [camera.position.x, camera.position.y, camera.position.z, camera.yaw, camera.pitch] = at;
+            let visible = visible_level_layered(&loaded.level, &loaded.scene, &camera, size, false, &mut CameraClusterState::default(), layers);
+            advance_level(&loaded.scene, &camera, size, LevelMoment::still(0.0));
+            let view = camera.view(size);
+            let frame = layered_frame(&loaded.scene, DebugColour::Game, layers);
+            let scene = scene_at(&loaded.scene.scene, 0.0);
+            let targets = SceneTargets::for_frame(gpu, size, &frame);
+            let formats = crate::render::render_stages::TargetFormats::for_output(gpu, &frame, &targets);
+            let plan = crate::render::render::plan_frame(&frame, &scene, &visible.visible, &view, &formats);
+            let stage = |name: &str| &plan.stages[frame.stages.iter().position(|s| s.name == name).unwrap()].batches;
+            let lightmaps = stage("structure lightmaps");
+            assert!(!lightmaps.is_empty() && lightmaps.len() <= 983);
+            assert!(lightmaps.windows(2).all(|pair| pair[0].material.0 < pair[1].material.0));
+            let ranges: HashMap<_, _> = lightmaps.iter().map(|b| (b.material.0, b.frame_indices.clone().unwrap())).collect();
+            let ce = loaded.scene.ce.as_ref().expect("CE scene");
+            let data = &ce.view.assembly.bsps[0].surface_visibility;
+            assert_eq!(data.surface_count, 19_259);
+            let lightmap_index = frame.stages.iter().position(|s| s.name == "structure lightmaps").unwrap();
+            let crate::render::render_stages::StageKind::CeStructure(surface) = &frame.stages[lightmap_index].kind else {
+                panic!("the main view needs the dynamic triangle list");
+            };
+            let flags = &surface.flags.as_ref().expect("walked view")[0];
+            // The last two tag materials are the ocean and the elevated
+            // water patch. Every other visible BSP surface is opaque.
+            assert_eq!(ranges.values().map(|r| r.len() / 3).sum::<usize>(), flags[..19_219].iter().filter(|&&shown| shown).count());
+            if !compare {
+                assert!(flags[19_233] && flags[19_234], "both faces of the lighthouse water must be submitted");
+            }
+            for entry in ["structure diffuse texture", "fog", "reflections", "reflection mask"] {
+                for batch in stage(entry) {
+                    assert_eq!(batch.frame_indices.as_ref(), ranges.get(&batch.material.0));
+                }
+            }
+            println!("Monaco {at:?}: {} lightmap runs, {} opaque surfaces", ranges.len(), ranges.values().map(|r| r.len() / 3).sum::<usize>());
+            let mut draw = |off| {
+                crate::render::render::FRAME_PART_OFF.set(off);
+                let stats = draw_until_ready(gpu, &frame, &scene, &visible.visible, &mut caches, &view, &targets);
+                crate::render::render::FRAME_PART_OFF.set(None);
+                assert_eq!(stats.draws_waiting, 0);
+                assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+                (stats.draws, read_back_rgba8(gpu, &targets.ldr))
+            };
+            let (draws, pixels) = draw(None);
+            if compare {
+                // The unbatched preview submitted one draw per cluster
+                // range. Count those separately: its pipeline sort is not
+                // the native material order and can change depth ties.
+                let mut cluster_frame = frame.clone();
+                use crate::render::render_stages::StageKind;
+                for stage in &mut cluster_frame.stages {
+                    if matches!(stage.kind, StageKind::CeStructure(_) | StageKind::CeReceivers(_)) {
+                        stage.kind = StageKind::Draw;
+                    }
+                }
+                crate::render::render::FRAME_PART_OFF.set(Some("ce_parts"));
+                let clusters = crate::render::render::plan_frame(&cluster_frame, &scene, &visible.visible, &view, &formats);
+                let reference = crate::render::render::plan_frame(&frame, &scene, &visible.visible, &view, &formats);
+                crate::render::render::FRAME_PART_OFF.set(None);
+                let all = clusters.stages.iter().map(|s| s.batches.len() as u32).sum::<u32>();
+                let (_, control) = draw(Some("ce_parts"));
+                for (i, stage) in frame.stages.iter().enumerate() {
+                    if matches!(stage.kind, StageKind::CeStructure(_)) {
+                        let list = |plan: &crate::render::render::FramePlan| plan.stages[i].batches.iter().filter_map(|b| {
+                            let range = b.frame_indices.as_ref()?;
+                            Some((b.material, plan.frame_indices[range.start as usize..range.end as usize].to_vec()))
+                        }).collect::<Vec<_>>();
+                        assert_eq!(list(&plan), list(&reference));
+                    }
+                }
+                println!("Monaco {at:?}: {draws} vs {all} draws");
+                assert!(draws < all);
+                assert_eq!(differing(&pixels, &control), 0);
+            }
+            pixels
+        };
+        for at in [[-129.87, 96.13, 3.79, 5.50, -0.10], [114.71, -119.80, 4.98, 1.3744, 0.10], [125.45, -99.55, 11.52, 1.90, -0.12]] {
+            shoot(at, true);
+        }
+        // An open-water rectangle clear of the dock. A 0.01-radian turn
+        // used to halve the reflected light without advancing the clock.
+        let means = [-2.98, -2.99, -3.00].map(|yaw| {
+            let pixels = shoot([7.53, 11.05, 2.15, yaw, -0.11], false);
+            let sum: u64 = pixels.as_chunks::<{ 2460 * 4 }>().0.iter().skip(368).take(240)
+                .flat_map(|row| row.as_chunks::<4>().0.iter().skip(800).take(900)).map(|p| u64::from(p[2])).sum();
+            sum as f32 / (240.0 * 900.0)
+        });
+        println!("Monaco sea blue: {means:?}");
+        assert!(means.iter().all(|&v| v > 40.0) && means.windows(2).all(|w| (w[0] - w[1]).abs() < 5.0), "{means:?}");
     }
 
     /// The largest channel difference between `a` and `b` (RGBA8).
@@ -2123,14 +2694,44 @@ mod frame_perf {
             let (count, largest) = (differing(&pixels, &on_pixels), largest_difference(&pixels, &on_pixels));
             let allowed = expected.iter().find(|(p, _)| *p == part).map_or(0, |(_, level)| *level);
             println!("frame caches {name}: {part} off: {} draws, {count} px differ (max {largest}, allowed {allowed})", stats.draws);
+            if name == "m10" && matches!(part, "constants" | "stage_bindings") {
+                assert_eq!((on.draws, on.triangles, on.instances), (stats.draws, stats.triangles, stats.instances));
+                assert_eq!(stats.draws_waiting, 0);
+                if part == "stage_bindings" {
+                    println!("m10: {} repeated bindings reused, {} with sharing disabled", on.reused_bindings, stats.reused_bindings);
+                    assert!(on.reused_bindings > 0);
+                    assert_eq!(stats.reused_bindings, 0);
+                }
+            }
+            if part == "decorators" && name == "m10" {
+                assert!(on.draws < stats.draws, "hidden decorator levels must leave the draw list");
+            }
+            if part == "imposter_runs" && name == "m10" {
+                assert_eq!(on.triangles, stats.triangles, "the same visible triangles");
+                assert!(on.draws < stats.draws, "packed imposters share draws");
+            }
+            if part == "buffer_groups" && name == "m10" {
+                println!("m10: bind groups made {} cached, {} rebuilt", on.bind_groups_made, stats.bind_groups_made);
+                assert!(on.bind_groups_made < stats.bind_groups_made);
+                assert_eq!((on.draws, on.triangles), (stats.draws, stats.triangles));
+            }
+            if part == "particle_corners" && name == "m10" {
+                assert!(on.draws < stats.draws && on.triangles < stats.triangles, "empty particle placeholders and unused corners were removed");
+            }
+            if part == "uniform_last" && name == "m10" && gpu.info.backend == wgpu::Backend::Metal {
+                println!("m10: {} draws use the Metal parameter layout", on.uniform_last_draws);
+                assert!(on.uniform_last_draws > 0);
+                assert_eq!(stats.uniform_last_draws, 0);
+                assert_eq!((stats.draws, stats.triangles), (on.draws, on.triangles));
+            }
             // Where the screen lights' rectangles left a differing pixel.
             if part == "lights"
                 && let Some(lighting) = loaded.scene.reach.as_ref().and_then(|reach| reach.lighting.as_ref())
             {
                 use crate::render::render_lights_reach::light_rect;
-                use crate::render::render_lights_reach::lights_for_view;
-                let eye = [camera.position.x, camera.position.y, camera.position.z];
-                let rects: Vec<[f32; 4]> = lights_for_view(&lighting.lights.lights, eye, lighting.lights.max)
+                let rects: Vec<[f32; 4]> = lighting
+                    .lights
+                    .for_view(&view)
                     .into_iter()
                     .map(|(i, _)| {
                         let l = &lighting.lights.lights[i];
@@ -2168,6 +2769,22 @@ mod frame_perf {
         assert!(dark.stages.len() < frame.stages.len(), "control: the frame has a {control} stage");
         let (_, without) = draw(&mut caches, &dark);
         assert!(differing(&without, &on_pixels) > 1000, "control: a frame without its {control} stage differs");
+        if name == "m10" {
+            // Unlike the submission caches, the sphere test acts during the
+            // portal walk. Run the control with its own list and stages.
+            FRAME_PART_OFF.set(Some("block_spheres"));
+            let old = visible_level_layered(&loaded.level, &loaded.scene, &camera, SIZE, false, &mut state, layers);
+            FRAME_PART_OFF.set(None);
+            let before = layered_frame(&loaded.scene, DebugColour::Game, layers);
+            draw_until_ready(gpu, &before, &timed, &old.visible, &mut caches, &view, &targets);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let stats = run_frame(gpu, &before, &timed, &old.visible, &mut caches, &view, &mut encoder, &targets);
+            gpu.queue.submit([encoder.finish()]);
+            let pixels = read_back_rgba8(gpu, &targets.ldr);
+            println!("m10: baked spheres {} draws, padded boxes {} draws, {} pixels differ", on.draws, stats.draws, differing(&pixels, &on_pixels));
+            assert_eq!(stats.draws_waiting, 0);
+            assert_eq!(differing(&pixels, &on_pixels), 0);
+        }
     }
 }
 
@@ -2175,18 +2792,9 @@ mod frame_perf {
 /// the stone floor showed bright cut-outs of the decorators under and
 /// behind the floor. Reach's decorators draw in the single-pass stage,
 /// before the structure's albedo, and stamp the object bit 0x20 that keeps
-/// the decal system off them (stencil mode 10); with nothing in the depth
-/// buffer yet, every decorator in the frustum stamped it, and the floor
-/// drawn over them later kept the stamp, so the decal skipped their
-/// shapes. The game lays the structure's depth first (stage 2,
-/// `c_structure_renderer::render_z_prepass`), so what the floor hides
-/// neither draws nor stamps.
-///
-/// From the user's camera: with the decorators, the frame with its z
-/// prepass differs from the same frame with the prepass selecting nothing
-/// (the control: the frame as it was); without the decorators the two are
-/// the same picture (the prepass lays the depth the albedo pass lays
-/// again, so it hides nothing of the structure).
+/// the decal system off them (stencil mode 10). Early depth can stop the
+/// stamp, but a receiver that missed the prepass must also replace the
+/// stamp in albedo. The control omits both protections.
 #[cfg(test)]
 mod reach_z_prepass {
     use super::*;
@@ -2250,22 +2858,27 @@ mod reach_z_prepass {
         .expect("m10 loads");
         let frame = loaded.scene.frame(DebugColour::Game);
         let prepass = frame.stages.iter().position(|s| s.name == "z prepass").expect("Reach's frame has its z prepass");
-        let mut control = frame.clone();
-        control.stages[prepass].select.tags = DrawableTags(0);
+        let mut late = frame.clone();
+        late.stages[prepass].select.tags = DrawableTags(0);
+        let mut control = late.clone();
+        let albedo = control.stages.iter_mut().find(|s| s.name == "albedo").unwrap();
+        albedo.state_override = Some(crate::rasterizer::rasterizer_states::PassState::opaque());
         let mut caches = ResourceCaches::new(gpu, Budget { limit_bytes: u64::MAX });
         // The user's three cameras over the scorch mark, looking down -x.
         let cameras = [([70.18, 43.31, -6.19], 3.23, -0.6), ([70.29, 42.97, -6.19], 3.0, -0.7), ([70.54, 43.23, -6.02], 3.2, -0.75)];
         for (position, yaw, pitch) in cameras {
             let camera = FlyingCamera { position: engine_point(position), yaw, pitch, fov_y: FLYING_CAMERA_FOV_Y, speed: 1.0 };
             let fixed = shoot(&loaded, &frame, gpu, &mut caches, &camera, true);
+            let late_only = shoot(&loaded, &late, gpu, &mut caches, &camera, true);
             let leaking = shoot(&loaded, &control, gpu, &mut caches, &camera, true);
             let fixed_bare = shoot(&loaded, &frame, gpu, &mut caches, &camera, false);
             let control_bare = shoot(&loaded, &control, gpu, &mut caches, &camera, false);
             let again = shoot(&loaded, &frame, gpu, &mut caches, &camera, true);
             let (leak, bare, twice) = (differing(&fixed, &leaking), differing(&fixed_bare, &control_bare), differing(&fixed, &again));
-            println!("m10 camera {position:?}: the prepass changes {leak} px with the decorators, {bare} px without; the same frame twice {twice} px");
+            println!("m10 camera {position:?}: stale stencil changes {leak} px with the decorators, {bare} px without; the same frame twice {twice} px");
             assert!(leak >= 500, "the decorators the floor hides must not cut the decal from {position:?} ({leak} px)");
-            assert!(bare * 20 <= leak, "the prepass alone must hide nothing of the structure from {position:?} ({bare} px against {leak})");
+            assert!(bare * 20 <= leak, "the control must isolate the decorators at {position:?} ({bare} px against {leak})");
+            assert_eq!(differing(&fixed, &late_only), 0, "the floor clears stamps even without early depth at {position:?}");
             assert_eq!(twice, 0, "control: one frame drawn twice is the same picture");
         }
     }

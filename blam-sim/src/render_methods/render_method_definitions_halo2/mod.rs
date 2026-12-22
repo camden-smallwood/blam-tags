@@ -8,7 +8,7 @@ use crate::decorators::decorators_halo2::DecoratorSlot;
 use crate::render::pass_animation_dx9::Dx9Animation;
 use crate::render::render_blend_dx9::Dx9Blend;
 use crate::render::render_layers_dx9::Dx9Layer;
-use crate::render_methods::render_state_dx9::{Dx9Cull, Dx9Depth};
+use crate::render_methods::render_state_dx9::{Dx9Cull, Dx9Depth, Dx9DepthBias};
 use blam_tags::render_method::AlphaTest;
 
 pub mod externs;
@@ -193,6 +193,9 @@ pub struct Dx9Pass {
     /// `None` draws without blending.
     pub blend: Option<Dx9Blend>,
     pub depth: Dx9Depth,
+    /// Its own bias and its shader's, added
+    /// ([`resolve_h2_layer_passes`](passes::resolve_h2_layer_passes)).
+    pub depth_bias: Dx9DepthBias,
     /// The faces it draws: its `cull state` (`passes::cull_from_mode`).
     pub cull: Dx9Cull,
     pub channels: ChannelMask,

@@ -12,7 +12,7 @@ use blam_tags::game::GameId;
 
 use crate::geometry::geometry_sampling::object_struct;
 use crate::objects::object_definitions::{Halo3ObjectDefinition, VariantObject, elements, tag_ref};
-use crate::objects::object_functions::{FunctionValues, ObjectFunctions, read_gen3_object_functions, read_object_functions};
+use crate::objects::object_functions::{FunctionValues, ObjectFunctions, ParentValue, read_gen3_object_functions, read_object_functions};
 use crate::tag_files::BackendTags;
 
 /// How many parents up a rest walk asks at most: a child of a child asks
@@ -36,27 +36,37 @@ pub enum RestStep {
 /// a function or a switch) is its own (`ObjectFunctions::at_rest`, with
 /// `inputs` and the handle `object`); with no functions read, `""` and
 /// `one` read 1 and on; any other name its parent's when it has one
-/// (`has_parent`: a model variant's child, `_object_created_with_parent_bit`,
+/// (`parent`: a model variant's child, `_object_created_with_parent_bit`,
 /// Ares `objects.cpp:4076`; Halo 2 object flags `+4` mask `0x4000000`, a
 /// bit only `object_create_children` `0x86D8A0` sets), except `zero`; else
-/// 0 and off.
+/// 0 and off. What the object's own functions read that it does not answer
+/// asks `parent` in turn.
 ///
 /// `inputs` is asked only when the object answers (a caller that builds
 /// them, the level's table, pays for that only then).
-pub fn rest_step<I: std::borrow::Borrow<FunctionValues>>(functions: Option<&ObjectFunctions>, name: &str, inputs: impl FnOnce() -> I, time: f32, object: u32, has_parent: bool) -> RestStep {
+pub fn rest_step<I: std::borrow::Borrow<FunctionValues>>(functions: Option<&ObjectFunctions>, name: &str, inputs: impl FnOnce() -> I, time: f32, object: u32, parent: Option<ParentValue<'_>>) -> RestStep {
     if let Some(functions) = functions
         && functions.answers(name)
     {
-        let (value, on) = functions.at_rest(name, inputs().borrow(), time, object);
+        let (value, on) = functions.at_rest_under(name, inputs().borrow(), time, object, parent);
         return RestStep::Value(value, on);
     }
     if name.is_empty() || name == "one" {
         return RestStep::Value(1.0, true);
     }
-    if has_parent && name != "zero" {
+    if parent.is_some() && name != "zero" {
         return RestStep::AskParent;
     }
     RestStep::Value(0.0, false)
+}
+
+/// [`rest_step`]'s value, the parent's where the object asks it.
+pub fn rest_value<I: std::borrow::Borrow<FunctionValues>>(functions: Option<&ObjectFunctions>, name: &str, inputs: impl FnOnce() -> I, time: f32, object: u32, parent: Option<ParentValue<'_>>) -> (f32, bool) {
+    match (rest_step(functions, name, inputs, time, object, parent), parent) {
+        (RestStep::Value(value, on), _) => (value, on),
+        (RestStep::AskParent, Some(parent)) => parent(name),
+        (RestStep::AskParent, None) => (0.0, false),
+    }
 }
 
 /// The model variant an object made as `variant` is, as its rest inputs'
@@ -151,7 +161,7 @@ pub fn read_object_rest_definition(tags: &BackendTags, tag: &TagFile, game: Game
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::objects::object_functions::halo3_test_functions;
+    use crate::objects::object_functions::{FunctionRules, halo3_test_functions};
 
     /// The one step: a name the object answers is its own; the constants
     /// answer with no functions read; a child asks its parent for any
@@ -160,14 +170,50 @@ mod tests {
     fn a_rest_step_answers_asks_or_reads_the_constants() {
         let functions = halo3_test_functions(*b"scen", 0, &[("", "engine", 0.5)]);
         let inputs = FunctionValues::new();
-        assert_eq!(rest_step(Some(&functions), "engine", || &inputs, 0.0, 0, true), RestStep::Value(0.5, true));
-        assert_eq!(rest_step(Some(&functions), "idle", || &inputs, 0.0, 0, true), RestStep::AskParent);
-        assert_eq!(rest_step(Some(&functions), "idle", || &inputs, 0.0, 0, false), RestStep::Value(0.0, false));
-        assert_eq!(rest_step(None, "", || &inputs, 0.0, 0, true), RestStep::Value(1.0, true));
-        assert_eq!(rest_step(None, "one", || &inputs, 0.0, 0, false), RestStep::Value(1.0, true));
-        assert_eq!(rest_step(None, "zero", || &inputs, 0.0, 0, true), RestStep::Value(0.0, false));
-        assert_eq!(rest_step(None, "idle", || &inputs, 0.0, 0, true), RestStep::AskParent);
-        assert_eq!(rest_step(None, "idle", || &inputs, 0.0, 0, false), RestStep::Value(0.0, false));
+        let step = |functions: Option<&ObjectFunctions>, name: &str, child: bool| {
+            let answer = |name: &str| if name == "idle" { (0.25, true) } else { (0.0, false) };
+            let parent: Option<ParentValue<'_>> = if child { Some(&answer) } else { None };
+            let value = rest_value(functions, name, || &inputs, 0.0, 0, parent);
+            (rest_step(functions, name, || &inputs, 0.0, 0, parent), value)
+        };
+        let own = |value: f32, on: bool| (RestStep::Value(value, on), (value, on));
+        assert_eq!(step(Some(&functions), "engine", true), own(0.5, true));
+        assert_eq!(step(Some(&functions), "idle", true), (RestStep::AskParent, (0.25, true)));
+        assert_eq!(step(Some(&functions), "idle", false), own(0.0, false));
+        assert_eq!(step(None, "", true), own(1.0, true));
+        assert_eq!(step(None, "one", false), own(1.0, true));
+        assert_eq!(step(None, "zero", true), own(0.0, false));
+        assert_eq!(step(None, "idle", true), (RestStep::AskParent, (0.25, true)));
+        assert_eq!(step(None, "idle", false), own(0.0, false));
+    }
+
+    /// A child's own function reads its import, range, `scale by` and `turn
+    /// off with` through the same get, so each asks the parent for a name
+    /// the child does not answer. Halo 2 reads its import and `turn off
+    /// with` from the type's exports, which never ask one. Control: no
+    /// parent, and every such name reads 0 and off.
+    #[test]
+    fn what_a_childs_function_reads_asks_its_parent_too() {
+        let inputs = FunctionValues::new();
+        let parent = |name: &str| if name == "engine" { (0.5, true) } else { (0.0, false) };
+        for (rules, imported, gated) in [
+            (FunctionRules::FirstOfNameAnswers, (1.0, true), true),
+            (FunctionRules::LastOfNameStands, (0.0, false), false),
+        ] {
+            let mut functions = halo3_test_functions(*b"scen", 0, &[("engine", "imported", 1.0), ("one", "scaled", 1.0), ("one", "gated", 1.0)]);
+            functions.rules = rules;
+            // On as its import is, whatever its curve gives.
+            functions.functions[0].flags.mapping_does_not_control_active = true;
+            functions.functions[1].scale_by = "engine".to_owned();
+            functions.functions[2].turn_off_with = "engine".to_owned();
+            let value = |name: &str, parent: Option<ParentValue<'_>>| rest_value(Some(&functions), name, || &inputs, 0.0, 0, parent);
+            assert_eq!(value("imported", Some(&parent)), imported, "{rules:?}");
+            assert_eq!(value("scaled", Some(&parent)), (0.5, true), "{rules:?}");
+            assert_eq!(value("gated", Some(&parent)).1, gated, "{rules:?}");
+            for name in ["imported", "scaled", "gated"] {
+                assert!(!value(name, None).1, "{rules:?}: {name} with no parent");
+            }
+        }
     }
 
     /// The rest `variant` counts the model's variants whichever list the

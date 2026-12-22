@@ -14,8 +14,9 @@
 //! variant's children (Halo 2 on, four levels, `create_variant_children`'s
 //! rules). Each object definition's `attachments` block (Halo CE at the
 //! root, later games under `object`) gives `lsnd` attachments with their
-//! original row ordinal, marker and primary/secondary scale function names,
-//! and `effe` attachments whose effects make sound; `snd!` rows are not
+//! original row ordinal, marker, primary scale function name and the function
+//! that switches them to their alternate loop (Reach's `load and cruise
+//! sound`), and `effe` attachments whose effects make sound; `snd!` rows are not
 //! autoplayed (spec §5.2; native.md §2). Sound scenery's volume and
 //! override bounds come from its scenario element
 //! ([`crate::sound::sound_scenery`]). Every `sound_looping` and every
@@ -33,7 +34,7 @@
 //! References: `composed-owners.md`, `preview-owners.md`, `host-owners.md`,
 //! `producer-inventory.md`, `family-lifetimes.md`, `child-lifetime.md`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use blam_tags::TagFile;
@@ -44,15 +45,16 @@ use blam_tags_definitions::runtime::TagReference;
 use crate::geometry::geometry_sampling::object_struct;
 use crate::objects::object_attachments_halo1::halo1_device_power;
 use crate::objects::object_definitions::{Halo3ObjectDefinition, tag_ref};
+use crate::objects::object_definitions_reach::object_postprocess_bounding_sphere;
 use crate::objects::object_functions::object_functions_halo1::{CeObjectFunctions, OUTPUTS, read_ce_object_functions};
-use crate::objects::object_functions::{DeviceRestValues, FunctionRules, FunctionValues, ObjectFunction, ObjectFunctions, RestStep, halo3_rest_inputs, read_object_rest_definition, rest_step, rest_variant};
+use crate::objects::object_functions::{DeviceRestValues, FunctionRules, FunctionValues, ObjectFunction, ObjectFunctions, ParentValue, RestStep, halo3_rest_inputs, read_object_rest_definition, rest_step, rest_variant};
 use crate::objects::object_marker_table::DefinitionMarkers;
 use crate::objects::object_placement::{ObjectType, placement_transform};
 use crate::objects::object_types::{object_group_tag, object_type_from_group_tag, object_type_of_group};
 use crate::scenario::scenario::{Placement, PlacementSource};
 use crate::scenario::scenario_edit::{EditTag, edit_tag_of, placement_paths, role_of};
 use crate::scenario::scenario_lights::{element_in, elements_of};
-use crate::scenario::scenario_zone_state::Level;
+use crate::scenario::scenario_zone_state::{Level, halo3_model_object_bounds};
 use crate::sound::game_sound::{AnimationSounds, DeviceSounds, EffectSound, FootstepOutcome, FootstepPart, footstep_parts, read_animation_sounds, read_device_sounds, read_effect_sounds};
 use crate::sound::looping_sound_definitions::{LoopingSoundDefinition, read_looping_sound};
 use crate::sound::looping_sound_manager::SoundLookup;
@@ -101,9 +103,14 @@ pub struct PlannedAttachment {
     pub ordinal: u16,
     pub looping: String,
     pub marker: Option<String>,
-    /// The object function names that scale it and switch its alternate.
+    /// The object function that scales it.
     pub primary_scale: Option<String>,
-    pub secondary_scale: Option<String>,
+    /// The object function that switches it to its alternate loop
+    /// (`load_and_cruise_functions`). Never the attachment's `secondary
+    /// scale`: every title makes a sound attachment's record from the
+    /// primary scale alone (Halo 2 tag_test `0x866D20`, Ares
+    /// `objects.cpp:10503`, Reach Sapien `0x141070910`).
+    pub alternate_function: Option<String>,
     /// The authored rest value of `primary_scale`: the owner's object
     /// functions evaluated at rest (no driver, no script, the placement's
     /// variant, device position and power; `object_get_function_value`),
@@ -114,14 +121,18 @@ pub struct PlannedAttachment {
     /// (producer-state.md, vehicle-inputs.md "Keep idle vehicles at the
     /// authored rest result").
     pub primary_rest: Option<f32>,
-    /// The same for `secondary_scale`.
-    pub secondary_rest: Option<f32>,
+    /// The same for `alternate_function`.
+    pub alternate_rest: Option<f32>,
     /// The function whose activity gates `primary_scale`: the scale
     /// function's own `turn off with` (Halo CE: the output it names, `A
     /// out`…), else the first found down its import / `scale by` chain.
     /// The Warthog engine's `driver_seat_occupied` is an enabling condition,
-    /// not "off when someone sits down" (producer-state.md); a host that
-    /// supplies seat or controller state answers it.
+    /// not "off when someone sits down" (producer-state.md).
+    ///
+    /// For reports only: the scale function's own evaluation asks its gate,
+    /// so `primary_rest` and a host's supplied value already carry it, and
+    /// no title's sound code reads it beside the scale
+    /// (`SoundWorld::activity_unavailable`).
     pub turn_off_with: Option<String>,
 }
 
@@ -270,6 +281,9 @@ impl HeldHand {
 /// **[traced, not followed: a crate whose physics sets object `+192 &
 /// 0x40` takes its Havok body's sphere (`0x59CF10`); the preview runs no
 /// physics]**.
+///
+/// Halo CE and Halo 3 to Reach plan theirs the same way, each from its own
+/// postprocessed sphere (`halo1_definition_sphere`, `gen3_definition_sphere`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Halo2RootSphere {
     /// The root's world transform at preparation (its placement's).
@@ -314,6 +328,18 @@ impl Halo2RootSphere {
 /// model variant child, by contrast, asks its parent ([`OwnerRest`]).
 fn held_weapon_parent_rest() -> Option<Arc<OwnerRest>> {
     None
+}
+
+/// The exports of its unit that a held weapon's type gives as its own, for
+/// a host that evaluates it live: `active_camouflage` (Halo 2
+/// `halo2_tag_test` `0x8A0000`: the inventory unit's `+764`; Halo 3 Ares
+/// `weapons.cpp:1827`). The later titles' exporters were not followed for
+/// it, so there it stays at rest.
+pub fn held_weapon_unit_exports(game: GameId) -> &'static [&'static str] {
+    match game {
+        GameId::Halo2 | GameId::Halo3 => &["active_camouflage"],
+        _ => &[],
+    }
 }
 
 /// The child slot a held weapon has under its unit: past any model variant
@@ -504,11 +530,10 @@ pub struct SoundPlan {
     /// `custom references[1]`, `halo2_tag_test` `0x4D1A50`); `None`
     /// elsewhere.
     pub halo2_legacy_exempt: Option<String>,
-    /// Halo 2 and Halo CE levels: each placed root object's bounding sphere
+    /// Halo CE to Reach levels: each placed root object's bounding sphere
     /// ([`Halo2RootSphere`]), by its locator, the sphere its sound sources'
-    /// cluster is found from (`SoundWorld`'s root location; Halo CE's
-    /// object impulse tracker). Empty for a standalone object and the
-    /// other titles.
+    /// cluster is found from (`SoundWorld`'s root location). Empty for a
+    /// standalone object and the Wwise titles.
     pub halo2_root_spheres: HashMap<OwnerLocator, Halo2RootSphere>,
     /// Halo 3, ODST, Reach levels: the active BSPs' water volumes, for the
     /// listener's medium when the host supplies none (Ares
@@ -534,7 +559,7 @@ pub struct SoundPlan {
     /// the one whose definition answers, whether or not it is an owner: a
     /// silent intermediate variant child is named by its locator, and a
     /// host supplies its values with
-    /// `SoundWorld::set_ancestor_functions` ([`Self::answering_ancestors`]).
+    /// `SoundWorld::set_object_functions` ([`Self::nested_functions`]).
     /// An owner that answers everything it reads, a held weapon and every
     /// Halo CE owner have no entry.
     pub function_sources: HashMap<OwnerLocator, Vec<(String, OwnerLocator)>>,
@@ -593,10 +618,55 @@ impl SoundPlan {
         out
     }
 
+    /// The function names a host evaluates on `owner` itself for its own
+    /// sound: every one it reads (`owner_function_names`) but those an
+    /// ancestor answers ([`Self::function_sources`]).
+    pub fn functions_read_by(&self, owner: &PlannedOwner) -> Vec<String> {
+        let mut names = owner_function_names(owner, self.object_rtpcs.get(&owner.locator).map(|rows| rows.as_slice()), self.object_sweeteners.get(&owner.locator).map(|rows| rows.as_slice()));
+        if let Some(answered) = self.function_sources.get(&owner.locator) {
+            names.retain(|name| !answered.iter().any(|(known, _)| known == name));
+        }
+        names
+    }
+
+    /// The names a host evaluates on each object it has no pose of its own
+    /// for, by locator (`SoundWorld::set_object_functions`), lowercase, each
+    /// once: a model variant child's or a held weapon's own
+    /// ([`Self::functions_read_by`]), and those any other object than a
+    /// planned root answers for its children, owner or not
+    /// ([`Self::functions_answered_for_children`]).
+    pub fn nested_functions(&self) -> Vec<(OwnerLocator, Vec<String>)> {
+        let mut out: Vec<(OwnerLocator, Vec<String>)> = Vec::new();
+        let mut rows: HashMap<&OwnerLocator, usize> = HashMap::new();
+        let mut roots: HashSet<&OwnerLocator> = HashSet::new();
+        for owner in &self.owners {
+            if matches!(owner.locator, OwnerLocator::Child { .. }) {
+                rows.insert(&owner.locator, out.len());
+                out.push((owner.locator.clone(), self.functions_read_by(owner)));
+            } else {
+                roots.insert(&owner.locator);
+            }
+        }
+        for owner in &self.owners {
+            for (name, source) in self.function_sources.get(&owner.locator).map_or(&[][..], Vec::as_slice) {
+                if roots.contains(source) {
+                    continue;
+                }
+                let row = *rows.entry(source).or_insert_with(|| {
+                    out.push((source.clone(), Vec::new()));
+                    out.len() - 1
+                });
+                if !out[row].1.contains(name) {
+                    out[row].1.push(name.clone());
+                }
+            }
+        }
+        out.retain(|(_, names)| !names.is_empty());
+        out
+    }
+
     /// Every ancestor [`Self::function_sources`] names, each once, in plan
-    /// order: the locators a host supplies function values for (a root's
-    /// with its pose, any other's by locator with
-    /// `SoundWorld::set_ancestor_functions`, owner or not), each asked for
+    /// order, owner or not, each asked for
     /// [`Self::functions_answered_for_children`].
     pub fn answering_ancestors(&self) -> Vec<OwnerLocator> {
         let mut out: Vec<OwnerLocator> = Vec::new();
@@ -922,9 +992,9 @@ struct OwnerDefinition {
     /// A unit's `unit` struct `flags` has `top level for AOE damage`
     /// ([`PlannedOwner::top_level_for_aoe_damage`]).
     top_level_for_aoe_damage: bool,
-    /// Halo 2 and Halo CE: its bounding sphere as the game connects it to
-    /// the map ([`Halo2RootSphere`], placed by `add_owner`); `None` for the
-    /// other titles.
+    /// Halo CE to Reach: its bounding sphere as the game connects it to the
+    /// map ([`Halo2RootSphere`], placed by `add_owner`); `None` for the
+    /// Wwise titles.
     halo2_sphere: Option<Halo2RootSphere>,
 }
 
@@ -1033,10 +1103,12 @@ impl OwnerRest {
     /// when it has one; `None` with neither functions nor a parent
     /// (nothing here can answer).
     fn step(&self, name: &str) -> Option<RestStep> {
+        let ask = |name: &str| self.parent.as_ref().and_then(|parent| parent.value(name)).unwrap_or((0.0, false));
+        let parent: Option<ParentValue<'_>> = if self.parent.is_some() { Some(&ask) } else { None };
         match &self.own {
-            Some(RestFunctions::Named { functions, inputs, object }) => Some(rest_step(Some(functions), name, || inputs, 0.0, *object, self.parent.is_some())),
+            Some(RestFunctions::Named { functions, inputs, object }) => Some(rest_step(Some(functions), name, || inputs, 0.0, *object, parent)),
             Some(RestFunctions::Ce { .. }) => None,
-            None => self.parent.is_some().then(|| rest_step(None, name, FunctionValues::new, 0.0, 0, true)),
+            None => parent.is_some().then(|| rest_step(None, name, FunctionValues::new, 0.0, 0, parent)),
         }
     }
 
@@ -1074,7 +1146,7 @@ impl OwnerRest {
                 let slot = OUTPUTS.iter().position(|o| o.eq_ignore_ascii_case(name.trim()))?;
                 turn_off_with[slot].map(|other| OUTPUTS[other].to_owned())
             }
-            Some(RestFunctions::Named { functions, inputs, object }) => match rest_step(Some(functions), name, || inputs, 0.0, *object, self.parent.is_some()) {
+            Some(RestFunctions::Named { functions, .. }) => match self.step(name)? {
                 RestStep::Value(..) => function_gate(functions, name, 0),
                 RestStep::AskParent => self.parent.as_ref()?.gate(name),
             },
@@ -1109,12 +1181,13 @@ fn function_gate(functions: &ObjectFunctions, name: &str, depth: usize) -> Optio
 }
 
 /// The object function names `owner`'s sound reads, lowercase, each once:
-/// its attachments' `primary` and `secondary scale` and `turn off with`,
-/// its `Sound RTPCs` and its `Sound Sweeteners` rows' functions (Halo 4 /
-/// H2AMP). Empty names are left out (`""` is the constant one).
+/// its attachments' `primary scale` (whose value carries its `turn off
+/// with`) and alternate function, its `Sound RTPCs` and its `Sound
+/// Sweeteners` rows' functions (Halo 4 / H2AMP). Empty names are left out
+/// (`""` is the constant one).
 fn owner_function_names(owner: &PlannedOwner, rtpcs: Option<&[ObjectRtpc]>, sweeteners: Option<&[ObjectSweetener]>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let attachments = owner.attachments.iter().flat_map(|a| [a.primary_scale.as_deref(), a.secondary_scale.as_deref(), a.turn_off_with.as_deref()]).flatten();
+    let attachments = owner.attachments.iter().flat_map(|a| [a.primary_scale.as_deref(), a.alternate_function.as_deref()]).flatten();
     let rows = rtpcs.unwrap_or_default().iter().map(|r| r.function.as_str()).chain(sweeteners.unwrap_or_default().iter().map(|r| r.function.as_str()));
     for name in attachments.chain(rows) {
         let name = name.trim().to_ascii_lowercase();
@@ -1676,8 +1749,8 @@ impl<'t> Preparation<'t> {
         // the drawing take).
         let model = def.and_then(|d| d.model.clone());
         let variant = chosen_variant_name(def, &seed.variant);
-        // Halo 2 and Halo CE: a placed root's bounding sphere, whether or
-        // not it makes sound itself (its children's sound sources take its
+        // Halo CE to Reach: a placed root's bounding sphere, whether or not
+        // it makes sound itself (its children's sound sources take its
         // location).
         if depth == 0
             && matches!(seed.locator, OwnerLocator::Placement { .. })
@@ -2140,6 +2213,42 @@ pub fn held_weapons_apply(game: GameId, kind: Option<ObjectType>) -> bool {
     }
 }
 
+/// The function that switches each attachment's loop to its alternate, by
+/// attachment row: a Reach vehicle engine's `load and cruise sound` rows,
+/// whose loop plays its alternate ("loaded") while the function is above 0.5
+/// and its normal loop ("cruise") otherwise. Every vehicle type with an
+/// `engine` runs the same update (Reach Sapien `0x1411A1320`), which sets
+/// the rows in order, so the last row of an attachment stands, and does
+/// nothing while `engine max angular velocity` is 0.001 or less. A row that
+/// names no function reads the constant one.
+///
+/// Reach alone: Halo 3, ODST and the classic titles have no such block.
+/// Halo 4 and H2AMP keep it and still set the record's flag (H4 Sapien
+/// `0x14134E820`, H2AMP Sapien `0x14134AEA0`), but the update of their Wwise
+/// loops never reads that flag (`0x14062BF60`, `0x140629E90`).
+fn load_and_cruise_functions(root: &blam_tags::TagStruct<'_>, game: GameId) -> HashMap<u16, String> {
+    /// The engine's update returns early at or below this.
+    const LEAST_ANGULAR_VELOCITY: f32 = 0.001;
+    let mut out = HashMap::new();
+    if game != GameId::HaloReach {
+        return out;
+    }
+    let Some(types) = root.descend("physics types") else { return out };
+    for vehicle in types.fields().filter_map(|f| f.as_block()).filter_map(|block| block.element(0)) {
+        // A revenant's engine is its tank's.
+        let Some(engine) = vehicle.descend("engine").or_else(|| vehicle.descend("tank block/engine")) else { continue };
+        if engine.read_real("engine max angular velocity").is_none_or(|v| v.is_nan() || v <= LEAST_ANGULAR_VELOCITY) {
+            continue;
+        }
+        for row in elements_of(&engine, "load and cruise sound") {
+            if let Ok(attachment) = u16::try_from(row.read_block_index("attachment index")) {
+                out.insert(attachment, row.read_string_id("load cruise function").unwrap_or_else(|| "one".to_owned()));
+            }
+        }
+    }
+    out
+}
+
 /// Read what the sound plan needs of an object definition: its
 /// `attachments` (Halo CE at the root, later games under `object`), every
 /// row's ordinal kept, `lsnd` rows as attachments and `effe` rows as
@@ -2169,6 +2278,7 @@ fn read_owner_definition(tags: &BackendTags, tag: &TagFile, game: GameId, diagno
     let mut out = OwnerDefinition::default();
     let root = tag.root();
     let object = object_struct(root, 0).unwrap_or(root);
+    let mut alternates = load_and_cruise_functions(&root, game);
     for (ordinal, e) in elements_of(&object, "attachments").iter().enumerate() {
         let Some((group, path)) = e.read_tag_ref_with_group("type") else { continue };
         if path.trim().is_empty() {
@@ -2181,11 +2291,11 @@ fn read_owner_definition(tags: &BackendTags, tag: &TagFile, game: GameId, diagno
                 looping: strip_tag_extension(&path, &["sound_looping"]),
                 marker: e.read_string_id("marker").or_else(|| e.read_string("marker")).map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()),
                 primary_scale: scale_function_name(e.read_string_id("primary scale").or_else(|| e.read_enum_option("primary scale"))),
-                secondary_scale: scale_function_name(e.read_string_id("secondary scale").or_else(|| e.read_enum_option("secondary scale"))),
+                alternate_function: alternates.remove(&ordinal),
                 // Per owner (its placement's variant and device state):
                 // `add_owner`'s `with_rest`.
                 primary_rest: None,
-                secondary_rest: None,
+                alternate_rest: None,
                 turn_off_with: None,
             }),
             b"effe" => {
@@ -2238,9 +2348,36 @@ fn read_owner_definition(tags: &BackendTags, tag: &TagFile, game: GameId, diagno
     out.halo2_sphere = match game {
         GameId::Halo2 => Some(halo2_definition_sphere(object, rest.model.as_deref(), true)),
         GameId::HaloCe => Some(halo1_definition_sphere(object)),
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => Some(gen3_definition_sphere(tags, object, game)),
         _ => None,
     };
     out
+}
+
+/// Halo 3, ODST and Reach: an object definition's sphere as
+/// [`Halo2RootSphere`] describes it (Ares `object_compute_bounding_sphere`):
+/// the bounding sphere its postprocess leaves, or, with `attach to clusters
+/// by dynamic sphere` (Halo 3 and ODST; Reach's layout has no such flag),
+/// the dynamic light sphere beside it.
+fn gen3_definition_sphere(tags: &BackendTags, object: blam_tags::TagStruct<'_>, game: GameId) -> Halo2RootSphere {
+    let plain = |offset: blam_tags::math::RealPoint3d, radius: f32| Halo2RootSphere {
+        transform: IDENTITY_TRANSFORM,
+        node_zero: None,
+        offset: offset.to_array(),
+        shift: [0.0; 3],
+        radius: radius.max(0.0),
+    };
+    if game == GameId::HaloReach {
+        let (offset, radius) = object_postprocess_bounding_sphere(tags, &object);
+        return plain(offset, radius);
+    }
+    let stored = (object.read_point3d("bounding offset"), object.read_real("bounding radius").unwrap_or(0.0));
+    let (offset, radius) = if stored.1 <= 0.0 { halo3_model_object_bounds(tags, &object).unwrap_or(stored) } else { stored };
+    let dynamic_radius = object.read_real("dynamic light sphere radius").unwrap_or(0.0);
+    if dynamic_radius > 0.0 && crate::tag_files::tag_fields::has_flag(object, "flags", "attach to clusters by dynamic sphere") {
+        return Halo2RootSphere { shift: object.read_point3d("dynamic light sphere offset").to_array(), ..plain(offset, dynamic_radius) };
+    }
+    plain(offset, radius)
 }
 
 /// Halo CE: an object definition's sphere as [`Halo2RootSphere`] describes
@@ -2309,7 +2446,7 @@ fn with_rest(attachment: &PlannedAttachment, rest: &OwnerRest) -> PlannedAttachm
     let on = |name: &Option<String>| name.as_deref().and_then(|n| rest.value(n)).and_then(|(value, active)| active.then_some(value.clamp(0.0, 1.0)));
     PlannedAttachment {
         primary_rest: on(&attachment.primary_scale),
-        secondary_rest: on(&attachment.secondary_scale),
+        alternate_rest: on(&attachment.alternate_function),
         turn_off_with: attachment.primary_scale.as_deref().and_then(|n| rest.gate(n)),
         ..attachment.clone()
     }
@@ -2350,6 +2487,108 @@ mod tests {
         // (halo2_tag_test 0x8DDEA0 leaves the byte alone).
         for game in [GameId::HaloCe, GameId::Halo2] {
             assert!(!default_sweetener_is_medium(game), "{game:?}");
+        }
+    }
+
+    /// Halo 3 to Reach plan a root sphere from the definition's bounding
+    /// sphere; with `attach to clusters by dynamic sphere`, which Reach's
+    /// layout lacks, from the dynamic light sphere beside it.
+    #[test]
+    fn a_gen3_root_sphere_is_the_one_the_object_attaches_by() {
+        use blam_tags::TagFieldData;
+        use blam_tags::math::RealPoint3d;
+        for game in [GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach] {
+            let mut tag = TagFile::new(blam_tags::test_kits::definitions_root().join(game.as_str()).join("scenery.json")).expect("scenery definitions");
+            let point = |x: f32, y: f32, z: f32| TagFieldData::RealPoint3d(RealPoint3d { x, y, z });
+            for (field, value) in [
+                ("object/bounding radius", TagFieldData::Real(2.0)),
+                ("object/bounding offset", point(0.0, 0.0, 1.0)),
+                ("object/dynamic light sphere radius", TagFieldData::Real(5.0)),
+                ("object/dynamic light sphere offset", point(3.0, 0.0, 0.0)),
+            ] {
+                tag.root_mut().field_path_mut(field).unwrap_or_else(|| panic!("{game:?}: {field}")).set(value).expect(field);
+            }
+            let tags = BackendTags::documents_only(game);
+            let sphere = |tag: &TagFile| {
+                let sphere = gen3_definition_sphere(&tags, object_struct(tag.root(), 0).expect("an object struct"), game);
+                (sphere.offset, sphere.shift, sphere.radius)
+            };
+            assert_eq!(sphere(&tag), ([0.0, 0.0, 1.0], [0.0; 3], 2.0), "{game:?}");
+            let written = {
+                let mut root = tag.root_mut();
+                let mut field = root.field_mut("object").expect("the object struct");
+                field.as_struct_mut().expect("a struct").set_flags("flags", &["attach to clusters by dynamic sphere"], true)
+            };
+            if game == GameId::HaloReach {
+                assert_eq!(written, 0, "Reach has no such flag");
+            } else {
+                assert_eq!(written, 1);
+                assert_eq!(sphere(&tag), ([0.0, 0.0, 1.0], [3.0, 0.0, 0.0], 5.0), "{game:?}");
+            }
+        }
+    }
+
+    fn add_element(tag: &mut TagFile, block: &str) {
+        tag.root_mut().field_path_mut(block).expect(block).as_block_mut().expect(block).add_element();
+    }
+
+    fn set_field(tag: &mut TagFile, field: &str, value: blam_tags::TagFieldData) {
+        tag.root_mut().field_path_mut(field).expect(field).set(value).expect(field);
+    }
+
+    /// Only a Reach vehicle engine's `load and cruise sound` rows switch an
+    /// attachment's loop (Sapien `0x1411A1320`), and only while the engine
+    /// updates at all. No title reads the attachment's `secondary scale`
+    /// for it.
+    #[test]
+    fn only_a_reach_engine_names_a_loops_alternate_function() {
+        use blam_tags::{StringIdData, TagFieldData, TagReferenceData};
+        for game in [GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
+            let mut tag = TagFile::new(blam_tags::test_kits::definitions_root().join(game.as_str()).join("vehicle.json")).expect("vehicle definitions");
+            for row in 0..3 {
+                add_element(&mut tag, "unit/object/attachments");
+                let looping = TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"lsnd"), format!("sound\\loop_{row}"))) };
+                set_field(&mut tag, &format!("unit/object/attachments[{row}]/type"), TagFieldData::TagReference(looping));
+                set_field(&mut tag, &format!("unit/object/attachments[{row}]/secondary scale"), TagFieldData::StringId(StringIdData { string: "engine_ducker".to_owned() }));
+            }
+            add_element(&mut tag, "physics types/type-human_jeep");
+            // Halo 3 and ODST have no such block.
+            if !matches!(game, GameId::Halo3 | GameId::Halo3Odst) {
+                let rows = "physics types/type-human_jeep[0]/engine/load and cruise sound";
+                for (row, attachment) in [2, 0].into_iter().enumerate() {
+                    add_element(&mut tag, rows);
+                    set_field(&mut tag, &format!("{rows}[{row}]/attachment index"), TagFieldData::LongBlockIndex(attachment));
+                }
+                // The second row names no function: the constant one.
+                set_field(&mut tag, &format!("{rows}[0]/load cruise function"), TagFieldData::StringId(StringIdData { string: "abs_throttle".to_owned() }));
+            }
+            let planned = |tag: &TagFile| -> Vec<Option<String>> {
+                let definition = read_owner_definition(&BackendTags::documents_only(game), tag, game, &mut Vec::new());
+                definition.attachments.iter().map(|a| a.alternate_function.clone()).collect()
+            };
+            assert_eq!(planned(&tag), vec![None; 3], "{game:?}: an engine with no angular velocity never updates");
+            set_field(&mut tag, "physics types/type-human_jeep[0]/engine/engine max angular velocity", TagFieldData::Real(9.5));
+            let expected = if game == GameId::HaloReach { vec![Some("one".to_owned()), None, Some("abs_throttle".to_owned())] } else { vec![None; 3] };
+            assert_eq!(planned(&tag), expected, "{game:?}");
+        }
+    }
+
+    /// Every Reach vehicle type with an engine runs that update, a revenant
+    /// with its tank's.
+    #[test]
+    fn every_reach_engine_reads_its_load_and_cruise_rows() {
+        use blam_tags::TagFieldData;
+        for (kind, engine) in [("human_tank", "engine"), ("human_jeep", "engine"), ("wolverine", "engine"), ("chopper", "engine"), ("boat", "engine"), ("revenant", "tank block/engine")] {
+            let mut tag = TagFile::new(blam_tags::test_kits::definitions_root().join(GameId::HaloReach.as_str()).join("vehicle.json")).expect("vehicle definitions");
+            add_element(&mut tag, &format!("physics types/type-{kind}"));
+            let engine = format!("physics types/type-{kind}[0]/{engine}");
+            add_element(&mut tag, &format!("{engine}/load and cruise sound"));
+            set_field(&mut tag, &format!("{engine}/load and cruise sound[0]/attachment index"), TagFieldData::LongBlockIndex(4));
+            for (speed, read) in [(0.001, false), (0.002, true)] {
+                set_field(&mut tag, &format!("{engine}/engine max angular velocity"), TagFieldData::Real(speed));
+                let functions = load_and_cruise_functions(&tag.root(), GameId::HaloReach);
+                assert_eq!(functions.contains_key(&4), read, "{kind} at {speed}");
+            }
         }
     }
 
@@ -2508,9 +2747,9 @@ mod tests {
             looping: "sound\\engine".into(),
             marker: None,
             primary_scale: Some("engine".into()),
-            secondary_scale: Some("idle".into()),
+            alternate_function: Some("idle".into()),
             primary_rest: None,
-            secondary_rest: None,
+            alternate_rest: None,
             turn_off_with: None,
         }
     }
@@ -2528,7 +2767,7 @@ mod tests {
         let rest = named_rest(functions, None);
         let a = with_rest(&engine_attachment(), &rest);
         assert_eq!(a.primary_rest, Some(0.5));
-        assert_eq!(a.secondary_rest, None);
+        assert_eq!(a.alternate_rest, None);
         assert_eq!(a.turn_off_with, None);
         // Everything else is kept.
         assert_eq!(PlannedAttachment { primary_rest: None, ..a }, engine_attachment());
@@ -2536,7 +2775,7 @@ mod tests {
 
     /// `turn off with` is an enabling condition: with the gate's function
     /// off at rest the scale is inactive (no rest value) and the gate is
-    /// named for the host; with it on, the scale runs at its value.
+    /// named for the report; with it on, the scale runs at its value.
     #[test]
     fn the_scale_function_gate_is_named_and_applied_at_rest() {
         let mut gated = crate::objects::object_functions::halo3_test_functions(*b"vehi", 1, &[("", "engine", 0.5)]);
@@ -2650,14 +2889,41 @@ mod tests {
         assert_eq!(plan.answering_ancestors(), vec![turret, root]);
     }
 
-    /// What an owner's sound reads: its attachments' scales and gates and
-    /// its RTPC and sweetener rows' functions, lowercase, each once.
+    /// What a host evaluates on each object itself: a child's or a held
+    /// weapon's own names, those a silent child or a silent root answers,
+    /// and never a planned root's (its pose carries them) nor one an
+    /// ancestor answers. Control: a child that reads nothing is not asked.
+    #[test]
+    fn nested_objects_are_asked_for_their_own_names_and_their_childrens() {
+        let root = OwnerLocator::Standalone { path: "objects\\warthog".into() };
+        let child = |parent: &OwnerLocator, slot: u16| OwnerLocator::Child { parent: Box::new(parent.clone()), slot };
+        let (turret, light, quiet, weapon) = (child(&root, 0), child(&child(&root, 0), 1), child(&root, 3), child(&root, held_weapon_slot(HeldHand::Primary)));
+        let scaled = |name: &str| PlannedAttachment { primary_scale: Some(name.to_owned()), alternate_function: None, ..engine_attachment() };
+        let owner = |locator: &OwnerLocator, names: &[&str]| PlannedOwner { locator: locator.clone(), attachments: names.iter().map(|name| scaled(name)).collect(), ..planned_owner_for_test() };
+        let answered = |name: &str, by: &OwnerLocator| (name.to_owned(), by.clone());
+        let mut plan = SoundPlan::empty(GameId::Halo3);
+        plan.owners = vec![owner(&light, &["Glow", "spin", "engine"]), owner(&quiet, &[]), owner(&weapon, &["heat"])];
+        plan.function_sources.insert(light.clone(), vec![answered("spin", &turret), answered("engine", &root)]);
+        let asked = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+        let nested = vec![(light, asked(&["glow"])), (weapon, asked(&["heat"])), (turret, asked(&["spin"]))];
+        let mut silent_root = nested.clone();
+        silent_root.push((root.clone(), asked(&["engine"])));
+        assert_eq!(plan.nested_functions(), silent_root);
+        plan.owners.insert(0, owner(&root, &["engine"]));
+        assert_eq!(plan.nested_functions(), nested, "a planned root's go with its pose");
+        assert_eq!(plan.functions_read_by(&plan.owners[1]), asked(&["glow"]));
+    }
+
+    /// What an owner's sound reads: its attachments' scales (never their
+    /// gate, which the scale's own evaluation asks) and its RTPC and
+    /// sweetener rows' functions, lowercase, each once.
     #[test]
     fn owner_function_names_cover_every_reader() {
-        let a = PlannedAttachment { primary_scale: Some("Engine".into()), secondary_scale: Some("engine".into()), turn_off_with: Some("driver_seat_occupied".into()), ..engine_attachment() };
-        let owner = PlannedOwner { attachments: vec![a], ..planned_owner_for_test() };
+        let a = PlannedAttachment { primary_scale: Some("Engine".into()), alternate_function: Some("engine".into()), turn_off_with: Some("driver_seat_occupied".into()), ..engine_attachment() };
+        let loaded = PlannedAttachment { primary_scale: Some("engine".into()), alternate_function: Some("Abs_Throttle".into()), ..engine_attachment() };
+        let owner = PlannedOwner { attachments: vec![a, loaded], ..planned_owner_for_test() };
         let names = owner_function_names(&owner, None, None);
-        assert_eq!(names, vec!["engine".to_owned(), "driver_seat_occupied".to_owned()]);
+        assert_eq!(names, vec!["engine".to_owned(), "abs_throttle".to_owned()]);
     }
 
     fn planned_owner_for_test() -> PlannedOwner {
@@ -2698,9 +2964,9 @@ mod tests {
         assert_eq!(rest.gate("C out").as_deref(), Some("A out"));
         assert_eq!(rest.gate("B out"), None);
         assert_eq!(rest.value("engine"), None);
-        let a = PlannedAttachment { primary_scale: Some("C out".into()), secondary_scale: Some("A out".into()), ..engine_attachment() };
+        let a = PlannedAttachment { primary_scale: Some("C out".into()), alternate_function: None, ..engine_attachment() };
         let a = with_rest(&a, &rest);
-        assert_eq!((a.primary_rest, a.secondary_rest, a.turn_off_with.as_deref()), (Some(0.5), None, Some("A out")));
+        assert_eq!((a.primary_rest, a.alternate_rest, a.turn_off_with.as_deref()), (Some(0.5), None, Some("A out")));
     }
 
     /// Halo 3 `bunkerworld`'s variant children (composed-owners.md: two

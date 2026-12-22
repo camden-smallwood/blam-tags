@@ -17,6 +17,7 @@ use anyhow::{Context, Result, anyhow};
 use walkdir::WalkDir;
 
 use super::single_tag_file_backend::probe_tag_group;
+use crate::io::atomic::{is_sharing_violation, is_temp_file_name};
 
 /// How far a scan has got: files probed, files found, tags among them.
 /// Counts are advisory, for progress display; they never define what the
@@ -50,20 +51,17 @@ pub fn skippable_file_error(error: &anyhow::Error) -> bool {
 /// an editing-kit tool saving it. A sharing or lock violation has no
 /// `ErrorKind` of its own, so it is matched by code.
 pub fn skippable_io_error(error: &std::io::Error) -> bool {
-    /// `ERROR_SHARING_VIOLATION` and `ERROR_LOCK_VIOLATION`.
-    #[cfg(windows)]
-    const HELD_BY_ANOTHER_PROGRAM: [i32; 2] = [32, 33];
-    #[cfg(windows)]
-    if error
-        .raw_os_error()
-        .is_some_and(|code| HELD_BY_ANOTHER_PROGRAM.contains(&code))
-    {
-        return true;
-    }
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-    )
+    is_sharing_violation(error)
+        || matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+        )
+}
+
+/// Whether a walk's item is a file to probe: not a folder or a link, and not
+/// a save's temp file, which holds a whole tag under a name nothing refers to.
+pub fn is_probed_file(item: &walkdir::DirEntry) -> bool {
+    item.file_type().is_file() && !is_temp_file_name(item.file_name())
 }
 
 /// A folder below the walk's start whose name starts with `.`: a repository
@@ -150,7 +148,7 @@ where
         let Some(item) = walk_item(item)? else {
             continue;
         };
-        if !item.file_type().is_file() {
+        if !is_probed_file(&item) {
             continue;
         }
         paths.push(item.into_path());
@@ -220,7 +218,7 @@ pub fn find_tag_files_in_folder(folder: &Path, halo5_definitions_root: &Path) ->
             Err(error) => return Err(error.into()),
         };
         match item.file_type() {
-            Ok(kind) if kind.is_file() => {}
+            Ok(kind) if kind.is_file() && !is_temp_file_name(&item.file_name()) => {}
             Ok(_) => continue,
             Err(error) if skippable_io_error(&error) => continue,
             Err(error) => return Err(error.into()),
@@ -338,6 +336,27 @@ mod tests {
         write_fake_tag(&root.join(".git/objects/ab/cdef"), *b"bipd");
         let found = find_tag_files(&root, &root, |_| Ok(())).unwrap();
         assert_eq!(found, [(root.join("objects").join("a.biped"), u32::from_be_bytes(*b"bipd"))]);
+    }
+
+    /// A save's temp file holds a whole tag, so its header would list it. It is
+    /// passed over by both listings; a tag with a dotted name is not.
+    #[test]
+    fn a_save_in_progress_is_not_listed_as_a_tag() {
+        let root = crate::test_kits::TempDir::new("scan_temp_files");
+        let model = root.join("crate.model");
+        let dotted = root.join(".crate.model");
+        write_fake_tag(&model, *b"hlmt");
+        write_fake_tag(&dotted, *b"hlmt");
+        let (temp, _) = crate::io::atomic::create_temp_sibling(&model).unwrap();
+        write_fake_tag(&temp, *b"hlmt");
+        let group = u32::from_be_bytes(*b"hlmt");
+        for mut found in [
+            find_tag_files(&root, &root, |_| Ok(())).unwrap(),
+            find_tag_files_in_folder(&root, &root).unwrap(),
+        ] {
+            found.sort();
+            assert_eq!(found, [(dotted.clone(), group), (model.clone(), group)]);
+        }
     }
 
     /// Each chunk's result comes back in path order whatever thread ends first,

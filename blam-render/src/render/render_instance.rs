@@ -8,6 +8,8 @@ use blam_tags::math::real_math::BoundingSphere;
 use blam_tags::math::real_math::minus as sub;
 use crate::render::render_mesh::MeshId;
 #[cfg(any(test, feature = "test-support"))]
+use blam_sim::decorators::decorator_draw::camera_fov_scale;
+#[cfg(any(test, feature = "test-support"))]
 use blam_sim::render::render_view::View;
 use blam_sim::visibility::visibility_collection::FadeRange;
 #[cfg(any(test, feature = "test-support"))]
@@ -36,12 +38,23 @@ impl PickId {
         Self::new(2, index)
     }
 
+    /// The kind of [`Self::effect`]: no drawable of any game's takes it.
+    const EFFECT_KIND: u8 = 8;
+
+    /// An effect of the object `created`, its `Level::objects` index. It
+    /// selects nothing, but stops drawing with its object.
+    pub const fn effect(created: u32) -> PickId {
+        Self::new(Self::EFFECT_KIND, created)
+    }
+
     pub fn decode(self) -> Picked {
+        const EFFECT: u32 = PickId::EFFECT_KIND as u32;
         let index = self.0 & Self::INDEX_MASK;
         match self.0 >> Self::INDEX_BITS {
             0 => Picked::Nothing,
             1 => Picked::Instance(index),
             2 => Picked::Object(index),
+            EFFECT => Picked::Effect(index),
             kind => Picked::Other(kind as u8, index),
         }
     }
@@ -235,6 +248,7 @@ pub fn fade_band(fade: &FadeRange, view: &View) -> Option<f32> {
     match fade.distance? {
         DistanceFade::Transition { complete, lod: m } => Some((0.15 * complete * m.map_or(1.0, |m| instance_lod_scale(view, m))).min(3.0)),
         DistanceFade::Linear { begin, disappear } | DistanceFade::LinearFrom { begin, disappear, .. } => Some(disappear - begin),
+        DistanceFade::CenterLod { begin, disappear } => Some((disappear - begin) / camera_fov_scale(view)),
         DistanceFade::ObjectLod { begin, disappear, .. } | DistanceFade::ObjectDetail { begin, disappear, .. } | DistanceFade::ObjectImposter { begin, disappear, .. } | DistanceFade::ObjectInstances { begin, disappear, .. } | DistanceFade::SphereLod { begin, disappear } => Some((disappear - begin) / lod),
         DistanceFade::Halo3Decorator { .. } => Some(0.0),
     }
@@ -358,6 +372,7 @@ mod tests {
         assert_eq!(PickId::instance(12345).decode(), Picked::Instance(12345));
         assert_eq!(PickId::object(7).decode(), Picked::Object(7));
         assert_eq!(PickId::NONE.decode(), Picked::Nothing);
+        assert_eq!(PickId::effect(7).decode(), Picked::Effect(7));
         assert_eq!(PickId::new(9, 3).decode(), Picked::Other(9, 3));
     }
 
@@ -420,11 +435,13 @@ mod tests {
         // A 1.0 modifier at a narrower view (60°) reaches farther: LOD below 1.
         let narrow = FlyingCamera { position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }, yaw: 0.0, pitch: 0.0, fov_y: std::f32::consts::FRAC_PI_3, speed: 1.0 }.view([1280, 720]);
         assert!((collection_lod_scale(&narrow) - std::f32::consts::FRAC_PI_3 / 0.86).abs() < 1e-4);
-        // Halo 3 object: warthog 120 / 130.
+        // Halo 3 object: warthog 120 / 130, by the camera's field of view.
         let warthog = FadeRange::halo3_object(120.0, 130.0);
-        assert_eq!(warthog.alpha(&view, &at(110.0)), 1.0);
-        assert!((warthog.alpha(&view, &at(125.0)) - 0.5).abs() < 1e-4);
-        assert_eq!(warthog.alpha(&view, &at(130.0)), 0.0);
+        let lod = |d: f32| at(d / camera_fov_scale(&view));
+        assert_eq!(warthog.alpha(&view, &lod(110.0)), 1.0);
+        assert!((warthog.alpha(&view, &lod(125.0)) - 0.5).abs() < 1e-4);
+        assert_eq!(warthog.alpha(&view, &lod(130.01)), 0.0);
+        assert!((fade_band(&warthog, &view).unwrap() - 10.0 / camera_fov_scale(&view)).abs() < 1e-4);
         // A crate with 0 / 0 fades by size instead.
         let crate_fade = FadeRange::halo3_object(0.0, 0.0);
         assert_eq!(crate_fade.distance, None);

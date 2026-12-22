@@ -84,7 +84,6 @@ use blam_tags::bitmap::BitmapType;
 use crate::render_methods::render_method_submit_halo2::h2_pass_state;
 use crate::render_methods::render_method_submit_halo2::pass_textures;
 use crate::render_methods::render_method_submit_halo2::write_member;
-use crate::rasterizer::rasterizer_shader_definitions_halo2::DEPTH_BIAS_MEMBER;
 use crate::rasterizer::rasterizer_shader_definitions_halo2::H2Stages;
 use crate::rasterizer::rasterizer_shader_definitions_halo2::PIN_FAR_MEMBER;
 use crate::rasterizer::rasterizer_shader_definitions_halo2::level_pass_stages;
@@ -112,15 +111,19 @@ use crate::render_methods::render_method_submit::MaterialPasses;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render::HEADER_BYTES;
+use crate::render::render::frame_caches_off;
+use crate::render::render_light_suppression_halo2::H2LightLevel;
+use blam_shade::interface::UniformBlock;
 use blam_tags::tag_file_backends::TagSource;
 use std::fmt::Write as _;
 use blam_tags::{TagFile, TagStruct};
 use blam_sim::render_methods::render_method_definitions_halo2::Dx9ParameterValue;
 use blam_sim::render_methods::render_method_definitions_halo2::Dx9Pass;
 use blam_sim::render_methods::render_method_definitions_halo2::h2_stored_mips;
+use blam_sim::render_methods::render_state_dx9::Dx9DepthBias;
 use crate::render_methods::render_method_submit_halo2::H2Map;
 use crate::render_methods::render_method_submit_halo2::prepare_draw_pass_stored;
-use blam_sim::render_methods::render_method_definitions_halo2::passes::resolve_h2_layer_passes;
+use blam_sim::render_methods::render_method_definitions_halo2::passes::{resolve_h2_layer_passes, shader_depth_bias};
 use blam_sim::render::render_layers_dx9::Dx9Layer;
 use crate::render_methods::render_method_submit_dx9::PASS_GLSL_VERSION;
 use crate::rasterizer::dx9::compile_vertex_shaders::vertex_stage::Dx9VertexStage;
@@ -129,7 +132,7 @@ use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::bitmaps::bitmap_images::decode_image;
 use blam_tags::bitmap::SamplerKind;
 use blam_shade::translate::translate_halo2::{PixelShaderOptions, translate};
-use blam_sim::render::render_primitive_halo2::{BitmapScales, H2LevelUse, H2LightmapMode, H2ShadowLayers, world_lightmap_kind};
+use blam_sim::render::render_primitive_halo2::{BitmapScales, H2LevelUse, H2LightmapMode, H2ShadowLayers, shader_sort_layer, world_lightmap_kind};
 use blam_sim::scenario::scenario_fog_halo2::fog_rows;
 use blam_sim::render_methods::render_method_definitions_halo2::externs::{fog_extern_value, object_extern_value};
 
@@ -376,6 +379,18 @@ pub fn stage_addresses(level_pass: &H2LevelPass) -> Vec<(u32, [wgpu::AddressMode
 /// decorator's own `c203..c207` (its placement rows, not composed yet).
 pub fn engine_bank(view: &View, bones: &[[f32; 4]; 3], rows: &[[f32; 4]; blam_sim::render::render_globals_dx9::DX9_TEXTURE_ROWS], back: [f32; 3]) -> Vec<[f32; 4]> {
     let mut bank = vec![[0.0f32; 4]; 208];
+    let (right, up, _) = view_axes(view);
+    fill_engine_bank(&mut bank, view, bones, rows, (right, up, back));
+    bank
+}
+
+fn fill_engine_bank(
+    bank: &mut [[f32; 4]],
+    view: &View,
+    bones: &[[f32; 4]; 3],
+    rows: &[[f32; 4]; blam_sim::render::render_globals_dx9::DX9_TEXTURE_ROWS],
+    (right, up, back): ([f32; 3], [f32; 3], [f32; 3]),
+) {
     let vp = view.view_projection();
     for (r, slot) in bank.iter_mut().take(4).enumerate() {
         *slot = [vp[0][r], vp[1][r], vp[2][r], vp[3][r]];
@@ -383,7 +398,6 @@ pub fn engine_bank(view: &View, bones: &[[f32; 4]; 3], rows: &[[f32; 4]; blam_si
     // `sub_9108A0` (M 0x9108A0), the window's constants: c4..c6 the
     // view-to-world axes (`render_cameras.cpp` M 0x6A63B0: right, up and
     // −forward) with w 1, ½ and 2; c7 the eye with w 768 (F16 H2-MAT).
-    let (right, up, _) = view_axes(view);
     bank[4] = [right[0], right[1], right[2], 1.0];
     bank[5] = [up[0], up[1], up[2], 0.5];
     bank[6] = [back[0], back[1], back[2], DX9_REFLECTION_SCALE];
@@ -394,7 +408,6 @@ pub fn engine_bank(view: &View, bones: &[[f32; 4]; 3], rows: &[[f32; 4]; blam_si
     bank[50..53].copy_from_slice(bones);
     bank[170] = [1.0, 1.0, 1.0, 0.0];
     bank[172] = [1.0, 1.0, 0.0, 0.0];
-    bank
 }
 
 /// A lightmap page: one image of the lightmap tag's bitmap group, as
@@ -492,12 +505,56 @@ pub struct H2InstanceData {
     /// An effect light's receiver (H2-FX-AUDIT): the light, worked out per
     /// draw at the level's clock in place of [`Self::light`].
     pub effect_light: Option<Arc<H2LevelEffectLight>>,
+    /// How much of a receiver's light its view draws; all of it for none.
+    pub light_level: Option<Arc<H2LightLevel>>,
     /// A PRT model's lighting (F16 H2-MAT): `None` for anything else.
     pub prt: Option<Arc<H2PrtLighting>>,
+    /// The instance's mesh has a prepared render layer 17 pass.
+    pub selfibloomination: bool,
+    /// The instance supplies the water edge pass (render layer 6).
+    pub water_edge: bool,
+}
+
+impl H2InstanceData {
+    /// A receiver's light at `time`: an effect's as it is then, else the
+    /// placed one, its diffuse color as far as the view draws it
+    /// (`rasterizer_light_begin`, MCC Sapien `0xAA5B40`).
+    fn drawn_light(&self, time: f32) -> Option<H2DrawLight> {
+        let light = match &self.effect_light {
+            Some(effect) => effect.draw_light_or_out(time),
+            None => self.light?,
+        };
+        let level = self.light_level.as_ref().map_or(1.0, |level| level.get());
+        Some(H2DrawLight { diffuse: light.diffuse.map(|c| c * level), ..light })
+    }
 }
 
 /// Every instance's data, set once the scene is built.
 pub type H2Instances = Arc<std::sync::RwLock<Arc<HashMap<u32, H2InstanceData>>>>;
+
+fn pixel_register(name: &str, named: &[(String, u32)]) -> Option<u32> {
+    name.strip_prefix('c').and_then(|r| r.parse().ok())
+        .or_else(|| named.iter().find(|(known, _)| known == name).map(|(_, register)| *register))
+}
+
+#[derive(Clone, Copy)]
+struct PixelConstant {
+    pass_slot: Option<usize>,
+    water_register: Option<usize>,
+}
+
+impl PixelConstant {
+    fn bindings(block: &UniformBlock, level_pass: &H2LevelPass) -> Vec<Option<Self>> {
+        block.members.iter().map(|member| {
+            let register = pixel_register(&member.name, &level_pass.named)?;
+            Some(Self {
+                // Duplicate registers in the reference map keep the last pass value.
+                pass_slot: level_pass.pass.constants.iter().rposition(|&(known, _)| known == register),
+                water_register: level_pass.carried_bumpenv.contains(&register).then_some(register as usize),
+            })
+        }).collect()
+    }
+}
 
 /// One resolved level pass as a material (module doc).
 pub struct H2LevelPassMaterial {
@@ -513,6 +570,8 @@ pub struct H2LevelPassMaterial {
     /// Constants the pixel stage names by their own name (F16 H2-MAT,
     /// `H2LevelPass::named`), filled from their register.
     named: Vec<(String, u32)>,
+    /// Pixel register sources in uniform block member order.
+    pixel_constants: Vec<Option<PixelConstant>>,
     specular_brightness: f32,
     placement: H2Placement,
     /// The shader's transparent sort layer (`H2LevelShader::sort_layer`).
@@ -616,6 +675,8 @@ impl H2LevelPassMaterial {
             let name = format!("s{slot}");
             stages.interface.textures.iter().position(|binding| binding.name == name)
         });
+        let pixel_constants = stages.interface.block.as_ref()
+            .map_or_else(Vec::new, |block| PixelConstant::bindings(block, level_pass));
         Ok(Self {
             entry,
             pass: pass.clone(),
@@ -626,6 +687,7 @@ impl H2LevelPassMaterial {
             blend_constant,
             object_externs: level_pass.object_externs.clone(),
             named: level_pass.named.clone(),
+            pixel_constants,
             specular_brightness,
             placement,
             sort_layer,
@@ -667,6 +729,10 @@ impl H2LevelPassMaterial {
 
     /// The block past the header for one draw (module doc).
     pub fn block_for(&self, view: &View, transform: &[f32; 12], time: f32, data: Option<&H2InstanceData>) -> Vec<u8> {
+        self.block_for_with_control(view, transform, time, data, frame_caches_off("campaign_h2_structure"))
+    }
+
+    fn block_for_with_control(&self, view: &View, transform: &[f32; 12], time: f32, data: Option<&H2InstanceData>, caches_off: bool) -> Vec<u8> {
         let Some(block) = self.stages.interface.block.as_ref() else { return Vec::new() };
         let object = data.and_then(|d| d.object.as_deref());
         let wanted: Vec<&str> = if object.is_some() { self.pass.function_inputs().collect() } else { Vec::new() };
@@ -674,11 +740,7 @@ impl H2LevelPassMaterial {
         let change_colors = object.map_or([[1.0; 3]; 4], |o| o.change_colors(values.as_deref()));
         let clock = Dx9Clock { time, values: values.as_deref() };
         let lighting = data.and_then(|d| d.lighting.as_ref());
-        // A receiver's light: an effect's at `time`, else the placed one.
-        let light: Option<H2DrawLight> = match data.and_then(|d| d.effect_light.as_ref()) {
-            Some(effect) => Some(effect.draw_light_or_out(time)),
-            None => data.and_then(|d| d.light),
-        };
+        let light = data.and_then(|d| d.drawn_light(time));
         let rows = self.pass.texture_rows_at(clock, &self.outputs);
         let (facing, glancing) = self.pass.tints_at(clock);
         let (right, up, back) = view_axes(view);
@@ -690,103 +752,137 @@ impl H2LevelPassMaterial {
             _ => (self.pass.light_direct, self.pass.light_indirect),
         };
         let fog = self.fog.as_ref().map(|shared| shared.lock().unwrap_or_else(PoisonError::into_inner).clone());
-        let mut constants: HashMap<u32, [f32; 4]> = HashMap::with_capacity(self.pass.constants.len());
-        if let Some(water) = &self.carried_water {
-            let turns = crate::render::render_water_halo2::water_pixel_constants(water, view.forward);
-            for &register in &self.carried_bumpenv {
-                if let Some(row) = turns.get(register as usize) {
-                    constants.insert(register, *row);
-                }
-            }
-        }
-        for (register, value) in &self.pass.constants {
-            if self.carried_water.is_some() && self.carried_bumpenv.contains(register) {
-                continue;
-            }
-            let mut value = *value;
-            self.pass.animate_constant(*register, &mut value, clock);
+        let turns = self.carried_water.as_ref()
+            .map(|water| crate::render::render_water_halo2::water_pixel_constants(water, view.forward));
+        let light_color = light.as_ref().map(|light| if self.specular_light { light.specular } else { light.diffuse });
+        let update_constant = |register, mut value: [f32; 4]| {
+            self.pass.animate_constant(register, &mut value, clock);
             if let Some(animation) = &self.pass.own_animation {
-                animation.constant(*register, &mut value, time, &change_colors, &self.outputs);
+                animation.constant(register, &mut value, time, &change_colors, &self.outputs);
             }
             // `OBJECT change color …` (`rasterizer_get_color_extern`): the
             // object's colours as the GL preview's `PassValues` fill them.
             for (changed, component, channel) in &self.pass.change_colors {
-                if changed == register {
+                if *changed == register {
                     value[*component] = change_colors[*channel][*component];
                 }
             }
             // A receiver's light (W9d): `LIGHT diffuse color` / `LIGHT
             // specular color` (the pass reader's `light_colors`, as the GL
             // preview's `PassValues` fill them from its `Dx9Light`).
-            if let Some(light) = light.as_ref() {
-                let color = if self.specular_light { light.specular } else { light.diffuse };
+            if let Some(color) = light_color {
                 for (changed, component) in &self.pass.light_colors {
-                    if changed == register {
+                    if *changed == register {
                         value[*component] = color[*component];
                     }
                 }
             }
             for (changed, component, name) in &self.object_externs {
+                if !caches_off && *changed != register {
+                    continue;
+                }
                 let filled = match &fog {
                     Some(view) if name.starts_with("FOG ") => fog_extern_value(name, &view.fog),
                     _ => object_extern_value(name, lighting, self.specular_brightness),
                 };
-                if changed == register
+                if *changed == register
                     && let Some(filled) = filled
                 {
                     value[*component] = filled[*component];
                 }
             }
-            constants.insert(*register, value);
-        }
+            value
+        };
+        let carried = |register: u32| turns.is_some() && self.carried_bumpenv.contains(&register);
+        let legacy_constants = caches_off.then(|| {
+            let mut constants = HashMap::with_capacity(self.pass.constants.len());
+            if let Some(turns) = &turns {
+                for &register in &self.carried_bumpenv {
+                    if let Some(row) = turns.get(register as usize) {
+                        constants.insert(register, *row);
+                    }
+                }
+            }
+            for &(register, value) in &self.pass.constants {
+                if !carried(register) {
+                    constants.insert(register, update_constant(register, value));
+                }
+            }
+            constants
+        });
+        let has_updates = !self.pass.animated_constants.is_empty()
+            || self.pass.own_animation.is_some()
+            || !self.pass.change_colors.is_empty()
+            || (light_color.is_some() && !self.pass.light_colors.is_empty())
+            || !self.object_externs.is_empty();
+        let updates = (!caches_off && has_updates).then(|| {
+            // Keep pass order and update each row once, even if several members read it.
+            self.pass.constants.iter().map(|&(register, value)| {
+                if carried(register) { value } else { update_constant(register, value) }
+            }).collect::<Vec<_>>()
+        });
         let pin = if matches!(self.placement, H2Placement::Sky { .. }) { 1.0 } else { 0.0 };
-        let value = |name: &str| -> Option<Vec<f32>> {
+        let view_size = view.size.map(|size| size as f32);
+        let falloff = light.as_ref().map(|light| 0.5 / light.radius);
+        let prt = data.and_then(|d| d.prt.as_deref());
+        let value = |at: usize, name: &str| -> Option<&[f32]> {
             Some(match name {
-                "u_animated" => vec![1.0],
-                "u_bones" => bones.as_flattened().to_vec(),
-                "u_eye" => view.position.to_vec(),
-                "u_view_size" => vec![view.size[0] as f32, view.size[1] as f32],
-                "u_view_right" => right.to_vec(),
-                "u_view_up" => up.to_vec(),
-                "u_view_back" => back.to_vec(),
-                "u_texture_rows" => rows.as_flattened().to_vec(),
-                "u_tint_facing" => facing.to_vec(),
-                "u_tint_glancing" => glancing.to_vec(),
-                "u_reflection_scale" => vec![DX9_REFLECTION_SCALE],
-                "u_light_direct" => direct.to_vec(),
-                "u_light_indirect" => indirect.to_vec(),
-                "zwriteout" => vec![1.0; 4],
-                "u_fog_rows" => fog.as_ref()?.rows.as_flattened().to_vec(),
-                "u_h2_fog" => vertex_fog(fog.as_ref()?),
-                "u_light_position" => light?.position.to_vec(),
-                "u_light_falloff" => vec![0.5 / light?.radius],
+                "u_animated" => &[1.0],
+                "u_bones" => bones.as_flattened(),
+                "u_eye" => &view.position,
+                "u_view_size" => &view_size,
+                "u_view_right" => &right,
+                "u_view_up" => &up,
+                "u_view_back" => &back,
+                "u_texture_rows" => rows.as_flattened(),
+                "u_tint_facing" => &facing,
+                "u_tint_glancing" => &glancing,
+                "u_reflection_scale" => &[DX9_REFLECTION_SCALE],
+                "u_light_direct" => &direct,
+                "u_light_indirect" => &indirect,
+                "zwriteout" => &[1.0; 4],
+                "u_fog_rows" => fog.as_ref()?.rows.as_flattened(),
+                "u_h2_fog" => fog.as_ref()?.vertex.as_flattened(),
+                "u_light_position" => &light.as_ref()?.position,
+                "u_light_falloff" => std::slice::from_ref(falloff.as_ref()?),
                 // F16 H2-MAT: a PRT object's clusters lit at its probe and
                 // the probe's bump direction (`prt_setup_draw` M `0x6CC030`:
                 // c70.. and c68).
-                "u_prt" => data?.prt.as_ref()?.clusters.as_flattened().to_vec(),
-                "u_prt_light" => data?.prt.as_ref()?.light.to_vec(),
-                "c" => {
-                    let mut bank = engine_bank(view, &bones, &rows, back);
-                    if crate::rasterizer::rasterizer_shader_definitions_halo2::level_bank_is_turned(&self.pass) {
-                        crate::rasterizer::rasterizer_shader_definitions_halo2::turn_bank_clip(&mut bank);
-                    }
-                    bank.as_flattened().to_vec()
-                }
-                _ if name == DEPTH_BIAS_MEMBER => vec![self.pass.depth_bias],
-                _ if name == PIN_FAR_MEMBER => vec![pin],
+                "u_prt" => prt?.clusters.as_flattened(),
+                "u_prt_light" => &prt?.light,
+                PIN_FAR_MEMBER => std::slice::from_ref(&pin),
                 _ => {
-                    let register = match name.strip_prefix('c').and_then(|r| r.parse::<u32>().ok()) {
-                        Some(register) => register,
-                        None => self.named.iter().find(|(known, _)| known == name)?.1,
-                    };
-                    constants.get(&register)?.to_vec()
+                    if let Some(constants) = &legacy_constants {
+                        constants.get(&pixel_register(name, &self.named)?)?
+                    } else {
+                        let binding = self.pixel_constants[at]?;
+                        if let (Some(turns), Some(register)) = (&turns, binding.water_register) {
+                            turns.get(register)?
+                        } else {
+                            let slot = binding.pass_slot?;
+                            updates.as_ref().map_or(&self.pass.constants[slot].1, |values| &values[slot])
+                        }
+                    }
                 }
             })
         };
         let mut bytes = vec![0u8; (block.size as usize).saturating_sub(HEADER_BYTES)];
-        for member in &block.members {
-            if let Some(found) = value(&member.name) {
-                write_member(&mut bytes, member, &found);
+        for (at, member) in block.members.iter().enumerate() {
+            if member.name == "c" {
+                use crate::rasterizer::rasterizer_shader_definitions_halo2::{level_bank_is_turned, turn_bank_clip};
+                let turned = level_bank_is_turned(&self.pass);
+                if caches_off {
+                    let mut bank = engine_bank(view, &bones, &rows, back);
+                    if turned { turn_bank_clip(&mut bank); }
+                    write_member(&mut bytes, member, bank.as_flattened());
+                } else {
+                    let mut bank = [[0.0; 4]; 208];
+                    fill_engine_bank(&mut bank, view, &bones, &rows, (right, up, back));
+                    if turned { turn_bank_clip(&mut bank); }
+                    write_member(&mut bytes, member, bank.as_flattened());
+                }
+            } else if let Some(found) = value(at, &member.name) {
+                write_member(&mut bytes, member, found);
             }
         }
         bytes
@@ -794,6 +890,15 @@ impl H2LevelPassMaterial {
 }
 
 impl MaterialPasses for H2LevelPassMaterial {
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, blam_shade::interface::TextureKind)) {
+        for (at, frames, _) in &self.flipbooks {
+            let kind = self.stages.interface.textures[*at].kind;
+            for frame in frames {
+                visit(frame.clone(), kind);
+            }
+        }
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
         (entry == self.entry).then(|| self.pass_ref.clone())
@@ -849,6 +954,9 @@ impl MaterialPasses for H2LevelPassMaterial {
         SortLayer(self.sort_layer)
     }
 }
+
+#[cfg(test)]
+mod block_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1221,6 +1329,12 @@ impl H2LevelResolver {
         layers
     }
 
+    /// What `path` (a `shader` tag) adds to the depth its passes draw at; for
+    /// what draws a part through a pass of its own.
+    pub fn depth_bias(&self, path: &str) -> Dx9DepthBias {
+        self.reader.load(path, "shader", *b"shad").map(|tag| shader_depth_bias(tag.root())).unwrap_or_default()
+    }
+
     fn read_shadow_layers(&self, path: &str) -> Option<H2ShadowLayers> {
         let shader = self.reader.load(path, "shader", *b"shad").ok()?;
         let template_path = shader.root().read_tag_ref_path("template").filter(|p| !p.is_empty())?;
@@ -1260,11 +1374,13 @@ impl H2LevelResolver {
     }
 
     /// The planar fog pass's `implementation` (0 atmospheric and planar, 1
-    /// atmospheric only, 2 planar only) with its world stage.
-    pub fn fog_planar(&mut self, implementation: usize) -> Result<H2LevelPass, String> {
+    /// atmospheric only, 2 planar only) with its world stage, over parts whose
+    /// shader adds `bias`.
+    pub fn fog_planar(&mut self, implementation: usize, bias: Dx9DepthBias) -> Result<H2LevelPass, String> {
         let tag = self.reader.load(FOG_PLANAR_PASS, "shader_pass", *b"spas").map_err(|error| format!("{FOG_PLANAR_PASS}: {error}"))?;
         let none = blam_sim::render_methods::render_method_definitions_halo2::passes::Parameters::new();
-        let pass = blam_sim::render_methods::render_method_definitions_halo2::passes::read_pass(FOG_PLANAR_PASS, tag.root(), implementation, &none, &none)?;
+        let mut pass = blam_sim::render_methods::render_method_definitions_halo2::passes::read_pass(FOG_PLANAR_PASS, tag.root(), implementation, &none, &none)?;
+        pass.depth_bias = pass.depth_bias + bias;
         let kit = self.reader.source().loose_root().map(std::path::Path::to_path_buf).ok_or("not a loose kit: no pixel shader sources")?;
         let directory = kit.join("rasterizer").join("pixel_shaders_dx9");
         let scales = BitmapScales { authored: HashMap::new(), defaults: HashMap::new() };
@@ -1276,16 +1392,7 @@ impl H2LevelResolver {
         let root = shader.root();
         let mut out = H2LevelShader {
             specular_brightness: root.read_real("lightmap specular brightness").unwrap_or(1.0),
-            sort_layer: {
-                let flags: Vec<String> = root.read_flag_names("flags").unwrap_or_default().into_iter().map(|(_, n)| n.to_ascii_lowercase()).collect();
-                let has = |name: &str| flags.iter().any(|n| n == name);
-                match (has("water"), has("sort first")) {
-                    (true, true) => 0,
-                    (true, false) => 1,
-                    (false, true) => 2,
-                    (false, false) => 3,
-                }
-            },
+            sort_layer: shader_sort_layer(root),
             ..H2LevelShader::default()
         };
         let Some(kit) = self.reader.source().loose_root().map(std::path::Path::to_path_buf) else {

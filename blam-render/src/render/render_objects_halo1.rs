@@ -36,14 +36,15 @@
 //! (`dynamic_lights`) and the two that reach it light it (c15–c20); a
 //! shadow caster gets a mirror mesh for its shadow map (`shadows`). G-CE3:
 //! its lights with a `lens flare` (dynamic or not) submit a flare at every
-//! instance of their marker (`level_flare::ce_object_light_flares`).
+//! instance of their marker (`dynamic_light::ce_object_lights`).
 //!
 //! P3-F1: each object is built by [`ce_build_level_object`], alone or in
 //! the level's loop (the same call), from a placement and its creation
 //! passed in, so an edit rebuilds one object from the document's
 //! placement; [`CeObjectLighting`](blam_sim::render::render_objects_static_lighting_halo1::CeObjectLighting) resamples one object's lighting with
-//! the engine's per-object rule, and [`ce_apply_object_build`] patches the
-//! level's object tables.
+//! the engine's per-object rule, and
+//! [`CeFollowers`](crate::render::views::render_player_view_halo1::followers::CeFollowers)
+//! puts the build in the level's tables.
 //!
 //! Not here (noted): the bind pose for objects (no animation), a pass's
 //! `numeric` show test at the object's outputs (taken at
@@ -56,11 +57,12 @@ use std::sync::Arc;
 use blam_sim::objects::object_placement::CreatedObject;
 use blam_sim::scenario::scenario::Placement;
 use blam_sim::objects::object_attachments_halo1::Halo1ShadowMatrix;
-use blam_sim::scenario::scenario_level_assembly_halo1::{Halo1LevelAssembly, halo1_camera_cluster};
+use blam_sim::scenario::scenario_level_assembly_halo1::{Halo1LevelAssembly, Halo1Sky, halo1_camera_cluster};
 use blam_sim::scenario::scenario_zone_state::Level;
 
 use blam_sim::objects::lights_halo1::dynamic_light::{CeDynamicLight, CeLightLooks, ce_object_lights, ce_object_point_lights};
-use blam_sim::objects::lights_halo1::level_flare::{CeLightFlare, ce_object_light_flares};
+use blam_sim::objects::lights_halo1::level_flare::{CeLightFlare, CeSkyMarker};
+use blam_sim::visibility::hidden_objects::HiddenObjects;
 use blam_sim::objects::object_definitions_halo1::{DefinitionFacts, ce_region_permutation, change_colors, definition_facts, function_state};
 use blam_sim::render::render_objects_static_lighting_halo1::{Halo1LightingBsp, Halo1ObjectLight, halo1_definition_flags_read, halo1_object_light_at};
 use blam_sim::render::render_sky_halo1::{CeSkyAnimation, SkyAnimationRead, animation_weights, scenery_draw, scenery_permutation};
@@ -87,6 +89,7 @@ use crate::render::views::object_view_halo1::object_vertices;
 use crate::render_methods::render_method_submit_halo1::plain_fallback::CePlainFallback;
 use crate::render_methods::render_method_submit_halo1::plain_fallback::DRAWN_PLAINLY;
 use crate::render_methods::render_method_submit_halo1::plain_fallback::fallback_map;
+use crate::render_methods::render_method_submit_halo1::special::draw_water_in_sky;
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::render_methods::material_resolve::slots::TextureSlot;
 use blam_sim::models::models::LoadedRenderModel;
@@ -115,7 +118,8 @@ use crate::render::render_mesh::MeshId;
 use crate::render::render_mesh::MeshPart;
 use crate::render::render_mesh::PartKind;
 use crate::render::render_instance::PickId;
-use crate::render::render_scene::Scene;
+use crate::render::render_objects::MeshSortNodes;
+use crate::render::render_scene::{InstanceMotion, Scene};
 use crate::render::render_mesh::SortPoint;
 use blam_tags::tag_file_backends::TagSource;
 
@@ -153,10 +157,10 @@ pub struct CeLevelObjects {
     pub skies: Vec<(u16, Vec<u32>)>,
     /// The skies whose `animations` the game applies: index and overlays.
     pub sky_animations: Vec<(u16, Arc<CeSkyAnimation>)>,
-    /// The placed objects' dynamic lights, in the world.
+    /// The placed objects' light datums, including flare-only lights.
     pub lights: Vec<Arc<CeDynamicLight>>,
     /// The lens flares the placed objects' lights submit, one per marker
-    /// instance (`level_flare::ce_object_light_flares`; G-CE3), which
+    /// instance (`dynamic_light::ce_object_lights`; G-CE3), which
     /// `flares::ce_place_flares` takes.
     pub light_flares: Vec<CeLightFlare>,
     /// The shadow casters' inputs (`shadows::ce_place_shadows` places them).
@@ -166,7 +170,19 @@ pub struct CeLevelObjects {
     /// Per level object: its bounding sphere `(centre, radius)`
     /// (`halo1_object_sphere`), which the lights and the shadows read.
     pub spheres: Vec<([f32; 3], f32)>,
+    /// The objects kept out of the view, whose lights reach no other object.
+    pub hidden: HiddenObjects,
     pub notes: Vec<String>,
+}
+
+impl CeLevelObjects {
+    /// The marker `name` of `sky`'s model (the scenario's sky `index`),
+    /// moved by the sky's animations; `None` when the model has none.
+    pub fn sky_marker(&self, builder: &mut CeObjectBuilder<'_>, index: usize, sky: &Halo1Sky, name: &str) -> Option<CeSkyMarker> {
+        let marker = builder.sky_marker(&sky.model.as_ref()?.path, name)?;
+        let animation = self.sky_animations.iter().find(|(animated, _)| usize::from(*animated) == index).map(|(_, animation)| Arc::clone(animation));
+        Some(CeSkyMarker { position: marker.position, node: marker.node, animation })
+    }
 }
 
 /// Loads, resolves and meshes the level's models once each.
@@ -179,6 +195,8 @@ pub struct CeObjectBuilder<'a> {
     /// (model, sky, variant, modifier shader) → its mesh, or nothing when no
     /// part built.
     meshes: HashMap<MeshKey, Option<MeshId>>,
+    /// The nodes the meshes' parts sort by.
+    sort_nodes: MeshSortNodes,
     /// (model, variant) → its shadow mirror (`shader_model` parts' map pass).
     shadow_meshes: HashMap<(String, Option<i32>), Option<MeshId>>,
     /// The mirrors' map passes by material, for an animated caster's posed
@@ -220,6 +238,7 @@ impl<'a> CeObjectBuilder<'a> {
             caches: crate::host::resolve_caches(source),
             models: HashMap::new(),
             meshes: HashMap::new(),
+            sort_nodes: MeshSortNodes::default(),
             shadow_meshes: HashMap::new(),
             shadow_materials: HashMap::new(),
             shadow_source: None,
@@ -253,7 +272,8 @@ impl<'a> CeObjectBuilder<'a> {
             self.names = Some(Rc::new(names));
         }
         let names = self.names.clone().expect("loaded above");
-        let tag = crate::host::RenderLoader::host(&self.reader).read_tag(self.source, path, "gbxmodel", *b"mod2").map_err(|error| error.to_string())?;
+        // The load's one parse of it, as its other readers see it.
+        let tag = crate::host::RenderLoader::host(&self.reader).read_shared_tag(self.source, path, "gbxmodel", *b"mod2")?;
         let key = format!("{path}.gbxmodel");
         let entry = blam_tags::tag_file_backends::TagEntry {
             display_path: key.clone(),
@@ -273,7 +293,7 @@ impl<'a> CeObjectBuilder<'a> {
     /// each pass of the opaque layer (`Dx9Layer::Lightmap`: the object path
     /// with the engine's lighting; blended passes as decals) and of the
     /// transparent layer. A sky's every pass draws in the sky stage, its
-    /// depth test off.
+    /// depth test off, and its water unblended ([`draw_water_in_sky`]).
     fn build_materials(&mut self, scene: &mut Scene, preview: &LoadedRenderModel, wanted: &[usize], sky: bool, modifier: Option<&RenderModelMaterial>) -> BuiltMaterials {
         let indices: Vec<usize> = wanted.iter().copied().filter(|&index| index < preview.materials.len()).collect();
         let mut subset: Vec<_> = indices.iter().map(|&index| preview.materials[index].clone()).collect();
@@ -307,6 +327,9 @@ impl<'a> CeObjectBuilder<'a> {
                     && let Some(text) = complex_fog(&pass.fragment)
                 {
                     pass.fragment = Dx9Fragment::from(text);
+                }
+                if sky && material.shader_group.to_be_bytes() == *b"swat" {
+                    draw_water_in_sky(&mut pass);
                 }
                 match CePassMaterial::new(pass, entry, layout, false) {
                     Ok(material) => {
@@ -419,6 +442,15 @@ impl<'a> CeObjectBuilder<'a> {
         let preview = &*loaded.preview;
         let picks = blam_sim::models::models::selection_of(preview, None);
         Some(CeObjectMarkers::of_markers(&preview.markers, &preview.regions, &picks, CeMarker::ORIGIN))
+    }
+
+    /// The first marker `name` of the sky model `path`, of any permutation;
+    /// `None` when it has none.
+    fn sky_marker(&mut self, path: &str, name: &str) -> Option<CeMarker> {
+        let loaded = self.model(path)?;
+        let preview = &*loaded.preview;
+        let markers = CeObjectMarkers::of_every_permutation(&preview.markers, &preview.regions, CeMarker::ORIGIN);
+        markers.get(name, 1).found().first().copied()
     }
 
     /// `path`'s shadow mirror (once per model and variant): its drawn
@@ -535,13 +567,16 @@ impl<'a> CeObjectBuilder<'a> {
         let built = self.build_materials(scene, preview, &wanted, sky, modifier);
         let points = sort_points(preview);
         let mut parts = Vec::new();
+        // The node each part's sort point follows.
+        let mut nodes = Vec::new();
         for (batch_index, batch) in batches {
             let Some(materials) = built.get(&usize::from(batch.material_index)) else { continue };
-            let point = match batch.sort_position {
-                Some(sort) => sort.point,
-                None => points.get(batch_index).map_or([0.0; 3], |(point, _)| *point),
+            let (point, node) = match batch.sort_position {
+                Some(sort) => (sort.point, sort.node),
+                None => points.get(batch_index).map_or(([0.0; 3], 0), |(point, node)| (*point, node.unwrap_or(0))),
             };
             for &(material, kind) in materials {
+                nodes.push(node);
                 parts.push(MeshPart {
                     index_start: batch.index_start,
                     index_count: batch.index_count,
@@ -555,6 +590,7 @@ impl<'a> CeObjectBuilder<'a> {
             return None;
         }
         let id = MeshId(scene.meshes.len() as u32);
+        self.sort_nodes.record(id, &parts, nodes);
         scene.meshes.push(MeshEntry {
             desc: MeshDesc {
                 layout: skinned_layout(),
@@ -662,14 +698,17 @@ pub struct CeObjectBuild {
     /// Its instance; `None` when nothing draws (no definition, no model,
     /// or no part built). Its value counts either way.
     pub instance: Option<Instance>,
-    /// What its draws read. `points` (the two dynamic lights reaching it)
-    /// are left empty: they depend on every object's lights
+    /// How its transparent parts' sort points move with its animation, for
+    /// [`Scene::moving`]; `None` for one that stands still or sorts nothing.
+    pub motion: Option<Arc<dyn InstanceMotion>>,
+    /// What its draws read. `level_points` (the dynamic lights reaching it)
+    /// are left out: they depend on every object's lights
     /// ([`ce_object_point_lights`] over the level's).
     pub value: CeObjectValues,
     /// Its bounding sphere as CE-E read it (`halo1_object_sphere`).
     pub sphere: ([f32; 3], f32),
-    /// Its dynamic lights, at its markers.
-    pub lights: Vec<CeDynamicLight>,
+    /// Its light datums, at their first marker or at its origin.
+    pub lights: Vec<Arc<CeDynamicLight>>,
     /// Its lights' lens flares, one per marker instance.
     pub light_flares: Vec<CeLightFlare>,
     /// Its shadow caster (its mirror mesh already in the scene).
@@ -728,6 +767,7 @@ pub fn ce_build_level_object(
     let mut out = CeObjectBuild {
         index,
         instance: None,
+        motion: None,
         value: CeObjectValues { lighting, change_colors: change, object_functions: functions.clone(), ..CeObjectValues::default() },
         sphere,
         lights: Vec::new(),
@@ -736,6 +776,15 @@ pub fn ce_build_level_object(
         modified: false,
     };
     let (Some(placement), Some(facts)) = (placement, facts) else { return out };
+    let transform = placement_transform(placement);
+    // An attachment exists as soon as its object does, even if the object
+    // has no render mesh. Script-created objects have no attachments yet.
+    if facts.attachments.iter().any(|a| a.tag.group == Some(u32::from_be_bytes(*b"ligh")))
+        && blam_sim::effects::effect_scenery::runs_at_rest(blam_tags::game::GameId::HaloCe, placement)
+    {
+        let markers = facts.model.as_deref().and_then(|model| builder.markers(model)).unwrap_or_default();
+        (out.lights, out.light_flares) = ce_object_lights(index, &facts.attachments, assembly, &markers, &transform, change, functions.as_ref(), &builder.reader, &mut caches.looks);
+    }
     let Some(model) = facts.model.clone() else { return out };
     let variant = placement.variant.as_deref().and_then(|v| v.trim().parse::<i32>().ok());
     let Some(mesh) = builder.mesh_of_variant(scene, &model, false, variant, facts.modifier.as_ref()) else { return out };
@@ -749,6 +798,10 @@ pub fn ce_build_level_object(
         && let Some(graph) = facts.animation_graph.as_ref()
         && let Some(animation) = scenery_animation(builder, caches, &model, graph, index, notes)
     {
+        // The game sorts a part by its node's matrix, the one its vertices
+        // are skinned by.
+        let posing = Arc::clone(&animation);
+        out.motion = builder.sort_nodes.motion(mesh, move |time| posing.bones_at(time));
         mesh = posed_mesh(scene, caches, mesh, graph, &animation);
         // The bounding centre follows node 0 (`object_compute_node_matrices`);
         // the static lighting is sampled once, when the object first takes a
@@ -772,7 +825,6 @@ pub fn ce_build_level_object(
     }
     let light = posed_light.as_ref().or(light);
     let sphere = out.sphere;
-    let transform = placement_transform(placement);
     let origin = [transform[9], transform[10], transform[11]];
     let cluster = halo1_camera_cluster(level, origin).map(|c| (c.bsp, c.cluster));
     out.instance = Some(Instance {
@@ -785,16 +837,6 @@ pub fn ce_build_level_object(
         tags: DrawableTags::OBJECT,
         pick: PickId::object(index as u32),
     });
-    // Its dynamic lights, at its markers, and its lights' lens flares; none
-    // for a placement the game creates only by script (`runs_at_rest`:
-    // its attachments start when `object_create` makes it).
-    if facts.attachments.iter().any(|a| a.tag.group == Some(u32::from_be_bytes(*b"ligh")))
-        && blam_sim::effects::effect_scenery::runs_at_rest(blam_tags::game::GameId::HaloCe, placement)
-        && let Some(markers) = builder.markers(&model)
-    {
-        out.lights = ce_object_lights(index, &facts.attachments, assembly, &markers, &transform, change, functions.as_ref(), &builder.reader, &mut caches.looks);
-        out.light_flares = ce_object_light_flares(index, &facts.attachments, assembly, &markers, &transform, change, functions.as_ref(), &builder.reader, &mut caches.looks);
-    }
     // A shadow caster's mirror for its map. A placed object has no parent,
     // and is hidden only when its definition has no model (`object_new`).
     if let Some(light) = light.filter(|l| object_may_cast_shadow(l.casts_shadow, facts.model.is_none(), false))
@@ -815,72 +857,6 @@ pub fn ce_build_level_object(
     out
 }
 
-/// What a patch of one object hands back beyond its own instance
-/// ([`ce_apply_object_build`]). The level build moves its casters and
-/// light flares out of [`CeLevelObjects`] into the shadow and flare layers
-/// (`ce_compose`), so the rebuilt object's are returned here for the
-/// caller to swap into those layers (by `object` / `light.object` ==
-/// the index).
-pub struct CeObjectChanges {
-    /// Its dynamic lights changed (position, axes or definition, or their
-    /// count): every object's `points` were re-worked, and the light and
-    /// specular receivers need re-placing.
-    pub lights: bool,
-    /// Its shadow caster now (its mirror mesh in the scene); `None` when it
-    /// casts none.
-    pub caster: Option<CasterInput>,
-    /// Its lights' lens flares now.
-    pub light_flares: Vec<CeLightFlare>,
-}
-
-/// The level's object tables after one object was rebuilt alone
-/// (`build`, from [`ce_build_level_object`]): its value and sphere
-/// replaced, its dynamic lights swapped in [`CeLevelObjects::lights`];
-/// its own `points` worked over the level's lights, and every other
-/// object's re-worked when its lights changed; `new_materials` (the patch
-/// builder's) added; the new value table handed to every object material.
-/// The caller replaces the instance and re-places what the returned
-/// changes name. The old materials see the new table only once it is
-/// swappable (notes-p3-f1.md, lead line 3).
-pub fn ce_apply_object_build(objects: &mut CeLevelObjects, build: CeObjectBuild, new_materials: &[Arc<CePassMaterial>]) -> CeObjectChanges {
-    let index = build.index;
-    let old: Vec<&Arc<CeDynamicLight>> = objects.lights.iter().filter(|l| l.object == index).collect();
-    let same = old.len() == build.lights.len()
-        && old.iter().zip(&build.lights).all(|(a, b)| a.position == b.position && a.forward == b.forward && a.up == b.up && a.definition == b.definition);
-    if !same {
-        objects.lights.retain(|l| l.object != index);
-        objects.lights.extend(build.lights.into_iter().map(Arc::new));
-    }
-    if let Some(sphere) = objects.spheres.get_mut(index) {
-        *sphere = build.sphere;
-    }
-    let lights: Vec<CeDynamicLight> = objects.lights.iter().map(|l| (**l).clone()).collect();
-    let mut values: Vec<Arc<CeObjectValues>> = objects.values.iter().cloned().collect();
-    for (other, slot) in values.iter_mut().enumerate() {
-        if other != index && same {
-            continue;
-        }
-        let (center, reach) = objects.spheres.get(other).copied().unwrap_or(([0.0; 3], 0.0));
-        let points = ce_object_point_lights(&lights, other, center, reach, 0.0);
-        if other == index {
-            let mut value = build.value.clone();
-            value.points = points;
-            *slot = Arc::new(value);
-        } else if points != slot.points {
-            let mut value = (**slot).clone();
-            value.points = points;
-            *slot = Arc::new(value);
-        }
-    }
-    objects.materials.extend(new_materials.iter().cloned());
-    let values = Arc::new(values);
-    for material in &objects.materials {
-        material.set_objects(Arc::clone(&values));
-    }
-    objects.values = values;
-    CeObjectChanges { lights: !same, caster: build.caster, light_flares: build.light_flares }
-}
-
 /// `level`'s objects and skies into `scene` (module doc): each object
 /// through [`ce_build_level_object`] with its assembly lighting, its
 /// instance pushed, its values in the returned table (which every built
@@ -899,21 +875,23 @@ pub fn ce_place_level_objects(
     let first = scene.instances.len() as u32;
     let mut values = Vec::with_capacity(level.objects.len());
     let mut caches = CeObjectCaches::default();
-    let mut lights: Vec<CeDynamicLight> = Vec::new();
     let mut spheres: Vec<([f32; 3], f32)> = Vec::with_capacity(level.objects.len());
     for (index, object) in level.objects.iter().enumerate() {
         let placement = level.scenario.placements.get(object.placement as usize);
         let built = ce_build_level_object(level, assembly, index, placement, object, assembly.object_lights.get(index), builder, provider, &mut caches, scene, &mut out.notes);
         spheres.push(built.sphere);
         values.push(built.value);
+        out.lights.extend(built.lights);
+        out.light_flares.extend(built.light_flares);
         let Some(instance) = built.instance else { continue };
         out.modified += usize::from(built.modified);
         let bounds = scene.meshes[instance.mesh.0 as usize].desc.bounds;
         scene.bounds = scene.bounds.union(bounds.transformed(&instance.transform));
+        if let Some(motion) = built.motion {
+            scene.moving.insert(scene.instances.len() as u32, motion);
+        }
         scene.instances.push(instance);
         out.placed += 1;
-        lights.extend(built.lights);
-        out.light_flares.extend(built.light_flares);
         out.casters.extend(built.caster);
     }
     out.instances = first..scene.instances.len() as u32;
@@ -921,9 +899,8 @@ pub fn ce_place_level_objects(
     // objects stand still, so the game's choice holds.
     for (index, value) in values.iter_mut().enumerate() {
         let (center, reach) = spheres[index];
-        value.points = ce_object_point_lights(&lights, index, center, reach, 0.0);
+        value.level_points = Some(ce_object_point_lights(&out.lights, index, center, reach, 0.0, &out.hidden));
     }
-    out.lights = lights.into_iter().map(Arc::new).collect();
     out.spheres = spheres;
     let values = Arc::new(values.into_iter().map(Arc::new).collect::<Vec<_>>());
     for material in &builder.materials {

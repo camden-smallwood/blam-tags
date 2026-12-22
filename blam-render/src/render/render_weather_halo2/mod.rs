@@ -306,7 +306,13 @@ impl MaterialPasses for H2WeatherMaterial {
         if entry != WEATHER_ENTRY {
             return Vec::new();
         }
-        vec![StorageData::new(Arc::from(self.corners(draw.view, draw.scene.constants.view.time)))]
+        // An entry no cluster in view names is only loaded ahead: its field
+        // is placed around the camera that first draws it.
+        let corners = match self.shared.weight(self.palette) {
+            Some(_) => self.corners(draw.view, draw.scene.constants.view.time),
+            None => corner_bytes(&[], self.capacity() as usize),
+        };
+        vec![StorageData::new(Arc::from(corners))]
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {

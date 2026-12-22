@@ -73,9 +73,8 @@
 //!   `dstalpha inverse`, `dstalpha`) then shows the water where alpha is 0.
 //!   `halo2_compose` draws layer 6 itself ([`water_edge_blend_passes`] over
 //!   the structure parts whose template has the layer,
-//!   [`template_has_water_edge_blend`]) and draws the clear only when the
-//!   level has none of it `[inferred: per view the game clears whenever no
-//!   such part is visible; the frame does not know the walk's set]`.
+//!   [`template_has_water_edge_blend`]) and draws the clear when the camera
+//!   collection has no such parts.
 //!
 //! The `+ c[18 + n]` rows the vertex shader reads besides (c20, c23's
 //! neighbours) are the pass's texture rows, written before the water's own

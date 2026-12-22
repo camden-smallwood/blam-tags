@@ -122,9 +122,11 @@ pub fn level_geometry_read(sbsp: &TagFile, lbsp: Option<&TagFile>, game: GameId)
 ///
 /// The lightmap tag's `imported geometry` is drawn when the lightmap is
 /// valid (`scenario_structure_bsp_get_render_geometry`, MCC `0x18024E880` /
-/// Reach M `0x14016D710` / Halo 4 M `0x14018EDF0`): the same meshes, parts
-/// and indices as the structure's, with vertices split along chart seams and
-/// the lightmap UVs filled. Otherwise the structure's own `render geometry`.
+/// Reach M `0x14016D710` / Halo 4 M `0x14018EDF0`): the same meshes and
+/// triangles as the structure's, with vertices split along chart seams and
+/// the lightmap UVs filled. Its parts can be merged by shader and in another
+/// order (Reach `m10_050` mesh 676: four, not six), which settles depth ties.
+/// Otherwise the structure's own `render geometry`.
 /// Meshes stay in mesh-index order, so `cluster.mesh` and
 /// `definition.mesh` index [`LevelGeometry::meshes`].
 pub fn level_geometry_read_with(sbsp: &TagFile, model: &StructureBspModel, lbsp: Option<&TagFile>) -> Result<LevelGeometry, StructureError> {

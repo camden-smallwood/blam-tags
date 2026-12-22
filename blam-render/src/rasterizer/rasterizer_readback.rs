@@ -120,11 +120,20 @@ pub fn unpack_rg11b10(word: u32) -> [u16; 4] {
     ]
 }
 
-/// An HDR accumulation texture as RGBA half bits, rows unpadded.
+/// An `Rgba8UnormSrgb` pixel as linear RGBA half bits, as a shader reads it.
+#[cfg(any(test, feature = "test-support"))]
+pub fn unpack_rgba8_srgb([r, g, b, a]: [u8; 4]) -> [u16; 4] {
+    use blam_tags::math::color_math::srgb_to_linear;
+    let unit = |byte: u8| f32::from(byte) / 255.0;
+    [srgb_to_linear(unit(r)), srgb_to_linear(unit(g)), srgb_to_linear(unit(b)), unit(a)].map(blam_tags::math::floating_point_tools::f32_to_half)
+}
+
+/// A scene accumulation texture as linear RGBA half bits, rows unpadded.
 #[cfg(any(test, feature = "test-support"))]
 pub fn read_back_hdr(gpu: &Gpu, tex: &GpuTexture) -> Vec<u16> {
     match tex.format {
         wgpu::TextureFormat::Rgba16Float => read_back_rgba16f(gpu, tex),
+        wgpu::TextureFormat::Rgba8UnormSrgb => read_back_rgba8(gpu, tex).as_chunks::<4>().0.iter().flat_map(|&pixel| unpack_rgba8_srgb(pixel)).collect(),
         wgpu::TextureFormat::Rg11b10Ufloat => {
             let bytes = read_back(gpu, &tex.texture, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
             bytes.as_chunks::<4>().0.iter().flat_map(|&word| unpack_rg11b10(u32::from_le_bytes(word))).collect()
@@ -153,6 +162,15 @@ mod tests {
         assert_eq!(unpack_rg11b10(pack(1, 0x3f, 1)), [0x0010, 0x03f0, 0x0020, 0x3c00]);
         assert_eq!(unpack_rg11b10(pack(0x7bf, 0x7bf, 0x3df)), [0x7bf0, 0x7bf0, 0x7be0, 0x3c00]);
         assert_eq!(unpack_rg11b10(pack(0x7c0, 0x7c1, 0x3e1)), [0x7c00, 0x7c10, 0x7c20, 0x3c00]);
+    }
+
+    /// An 8-bit sRGB pixel reads back as the light it holds: the ends exact,
+    /// the middle code (188) half the light, and the alpha linear.
+    #[test]
+    fn unpack_rgba8_srgb_decodes_light_and_keeps_alpha() {
+        assert_eq!(unpack_rgba8_srgb([0, 255, 0, 255]), [0, 0x3c00, 0, 0x3c00]);
+        let [half, _, _, alpha] = unpack_rgba8_srgb([188, 0, 0, 51]).map(blam_tags::math::floating_point_tools::half_to_f32);
+        assert!((half - 0.503).abs() < 1e-3 && (alpha - 0.2).abs() < 1e-3, "{half}, {alpha}");
     }
 
     const HDR_PROBE_SHADER: &str = r"

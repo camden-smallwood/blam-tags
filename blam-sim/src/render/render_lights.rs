@@ -9,13 +9,21 @@
 //! shadow camera; the renderer draws it).
 //!
 //! A still view takes every light at fade 100 under the caps, as §7.3
-//! allows. Cluster visibility is not tested (a light is listed when its
-//! sphere meets the view frustum). The lights themselves are
+//! allows. The lights considered are those the view's region walk collected
+//! from its visible clusters ([`LightPartition::collect`]); with no walk
+//! (every cluster shown, or lights made without a level) those whose sphere
+//! meets the view frustum. The lights themselves are
 //! [`objects::lights`](crate::objects::lights).
 
-use blam_tags::math::real_math::{BoundingSphere, SphereTest, dot, length, unit_or_unchanged as normalize, sphere_test};
-use crate::objects::lights::{Halo3Light, Halo3LightTag, Halo3Lights, OBJECT_FUNCTION_TIME};
+use blam_tags::math::real_math::{BoundingSphere, SphereTest, cross, dot, length, plus_scaled, unit_or_unchanged as normalize, sphere_test};
+use crate::objects::light_locations::{LightPartition, LightSearch, light_find_valid_point};
+use crate::objects::lights::{Halo3Light, Halo3LightTag, Halo3Lights, LightSource};
+use crate::objects::object_placement::LevelObjects;
+use crate::physics::collisions::LeafLocator;
 use crate::render::render_view::{DepthConvention, Mat4, View, look_along};
+use crate::scenario::scenario_zone_state::Level;
+use crate::structures::cluster_partitions::engine_point;
+use crate::structures::structure_bsp_constants::ClusterReference;
 
 /// `k_light_priority_near` (Ares `lights.cpp:305`, `0x180F2C820`), by `near
 /// priority` option.
@@ -30,6 +38,13 @@ const FALLBACK_DISTANCE: f32 = 5.0;
 const FALLBACK_CONE: f32 = 0.5;
 /// The simple-light slots the shaders have (640 bytes: 8 × 5 `float4`).
 pub const SIMPLE_LIGHT_SLOTS: usize = 8;
+/// The most lights a view collects (Ares `visibility_collection.h:122`;
+/// Halo 3 Sapien `0x1407748A0`, ODST Sapien `0x1407FDD80`). Only lights that
+/// give light and are seen through a visible cluster take a place.
+pub const MAXIMUM_VISIBLE_LIGHTS: usize = 50;
+/// A light none of whose colours is over this gives none
+/// (`light_theoretically_produces_light`).
+const LEAST_LIGHT_COLOR: f32 = 0.08;
 
 /// `s_nondeterministic_light_data::window[]`'s `fade` and
 /// `fade_out_pause_frames` per light, and what the last frame drew:
@@ -52,6 +67,11 @@ pub(crate) const ONE_TICK_HALF: f32 = 0.5 / 60.0;
 
 /// `g_fade_out_frames`.
 pub const FADE_OUT_FRAMES: u8 = 60;
+/// What `light_prepare_for_window` scales the priority of a light by while
+/// its fade-out is paused, after its distance fade is taken (Halo 3 Sapien
+/// `0x140969980`, ODST Sapien `0x140A06650`): a light that just went out
+/// must beat the others by that much to come back.
+const PAUSED_PRIORITY_SCALE: f32 = 0.8;
 /// `g_fade_in_rate`.
 pub const FADE_IN_RATE: u8 = 1;
 /// The most lights `insert_light_priority` keeps (`light_priorities[16]`).
@@ -78,7 +98,8 @@ impl LightFades {
     /// out: fade 0, paused); those at or above the cutoff (the priority
     /// past the `desired` count, plus 0.01) fade in by 1 a frame after any
     /// pause, the rest fade out by `max(36 − 2·priority, 1)` and pause 60
-    /// frames once under 100. Every one left with a fade draws.
+    /// frames once under 100. A paused light's priority counts at
+    /// [`PAUSED_PRIORITY_SCALE`]. Every one left with a fade draws.
     fn frame(&mut self, candidates: &[(u32, f32, bool)], desired: usize) {
         let mut desired = desired as i64;
         let mut kept: Vec<(u32, f32)> = Vec::new();
@@ -88,6 +109,8 @@ impl LightFades {
                 desired -= 1;
                 continue;
             }
+            let paused = self.state(index).1 > 0;
+            let priority = if paused { priority * PAUSED_PRIORITY_SCALE } else { priority };
             // `insert_light_priority`: in order, an equal priority after.
             let at = kept.iter().position(|&(_, p)| priority > p).unwrap_or(kept.len());
             if at >= PRIORITY_SLOTS {
@@ -301,50 +324,118 @@ pub fn reversed_perspective(fov: f32, aspect: f32, near: f32, far: f32) -> Mat4 
     [[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, a * far, 0.0]]
 }
 
+impl Halo3Light {
+    /// Its colour at `time` on the level's clock, `tag` its light tag.
+    pub fn color(&self, tag: &Halo3LightTag, time: f32) -> [f32; 3] {
+        let (age, scale) = match (&self.effect, &self.scale) {
+            (Some(clock), gate) => (clock.age_under(gate.as_ref(), time, tag.destroy_after), 1.0),
+            (None, scale) => (Some(time), scale.as_ref().map_or(1.0, |scale| scale.while_on(time))),
+        };
+        let Some(age) = age else { return [0.0; 3] };
+        let c = tag.color_at(age);
+        let tint = self.tint.unwrap_or([1.0; 3]);
+        std::array::from_fn(|i| c[i] * tint[i] * scale)
+    }
+
+    /// Its bounding sphere about `point`, `offset` along the way to its
+    /// target (`light_update_bounding_sphere`, Ares `lights.cpp:2247`): a
+    /// sphere's own radius and the offset, or for a frustum the distance to
+    /// the far corner its skew leans to.
+    pub fn bounds_at(&self, point: [f32; 3], offset: f32) -> BoundingSphere {
+        /// The field of view's bounds, just inside 0 and π.
+        const FIELD_OF_VIEW: [f32; 2] = [0.005_555_555_7, 3.136_037];
+        const LEAST_WIDTH: f32 = 1e-4;
+        let g = &self.geometry;
+        if !g.frustum {
+            return BoundingSphere { center: point, radius: offset + g.radius };
+        }
+        let delta: [f32; 3] = std::array::from_fn(|i| self.target[i] - self.position[i]);
+        let along = dot(delta, self.forward);
+        let skew = if along > LEAST_WIDTH { delta.map(|v| v / along) } else { self.forward };
+        let right = cross(self.forward, self.up);
+        let width = g.near_width.max(LEAST_WIDTH) + (g.field_of_view.clamp(FIELD_OF_VIEW[0], FIELD_OF_VIEW[1]) * 0.5).tan() * 2.0 * g.cutoff;
+        let height = g.height_scale * width;
+        let sideways = if dot(right, skew) >= 0.0 { width } else { -width };
+        let upward = if dot(self.up, skew) < 0.0 { -height } else { height };
+        let corner = plus_scaled(plus_scaled(normalize(skew).map(|v| v * g.cutoff), right, sideways * 0.5), self.up, upward * 0.5);
+        BoundingSphere { center: point, radius: length(corner) }
+    }
+
+    /// Where it is looked for (`light_reconnect_to_map`, Ares
+    /// `lights.cpp:1390`, Halo 3 Sapien `0x1409672D0`): a scenario light
+    /// from the first point inside the world on the way to its target,
+    /// any other from its position. A light that casts shadows does not
+    /// fall back on its owner's location.
+    pub fn search(&self, tag: &Halo3LightTag, locate: &dyn Fn([f32; 3]) -> Option<ClusterReference>, objects: Option<&LevelObjects>) -> LightSearch {
+        let marched = matches!(self.source, LightSource::Scenario(_)).then(|| light_find_valid_point(locate, self.position, self.target)).flatten();
+        let (point, offset) = marched.unwrap_or((self.position, 0.0));
+        LightSearch {
+            point,
+            bounds: self.bounds_at(point, offset),
+            falls_back: !tag.shadow_casting,
+            owner: self.source.owner_object().and_then(|object| objects?.light_owner(object as usize)),
+            end: None,
+        }
+    }
+}
+
 impl Halo3Lights {
+    /// List each light in `level`'s clusters, from where it and the objects
+    /// it hangs on now are (`light_reconnect_to_map`). What an earlier walk
+    /// collected is forgotten.
+    pub fn connect(&mut self, level: &Level, objects: Option<&LevelObjects>) {
+        let locate = |p: [f32; 3]| level.collision.cluster_at(level.active, engine_point(p));
+        self.partition = LightPartition::of_level(level, self.lights.iter().map(|light| Some(light.search(&self.tags[light.tag as usize], &locate, objects))));
+    }
+
+    /// List the lights `changed` again from where they now are, as
+    /// [`Self::connect`] lists every light; one whose object is gone
+    /// ([`Self::edited`]) in no cluster.
+    pub fn reconnect(&mut self, level: &Level, objects: &LevelObjects, changed: &[u32]) {
+        let locate = |p: [f32; 3]| level.collision.cluster_at(level.active, engine_point(p));
+        let searches = changed.iter().filter_map(|&index| {
+            let light = self.lights.get(index as usize)?;
+            let there = light.tint != Some([0.0; 3]);
+            Some((index, there.then(|| light.search(&self.tags[light.tag as usize], &locate, Some(objects)))))
+        });
+        let partition = self.partition.relisted_in(level, searches);
+        self.partition = partition;
+    }
+
     /// The light's colour this frame, its tint applied.
     pub fn color(&self, light: &Halo3Light, time: f32) -> [f32; 3] {
-        let tag = &self.tags[light.tag as usize];
-        // An effect's light runs on its effect's clock, which the level's
-        // particle sets share: the still's moment plus the level's time
-        // (`debug_frame::advance_level` runs them to `STILL_TIME + time`).
-        let age = match &light.effect {
-            Some(clock) => match clock.age(OBJECT_FUNCTION_TIME + time, tag.destroy_after) {
-                Some(age) => age,
-                None => return [0.0; 3],
-            },
-            None => time,
-        };
-        let c = tag.color_at(age);
-        let tint = light.tint.unwrap_or([1.0; 3]);
-        std::array::from_fn(|i| c[i] * tint[i])
+        light.color(&self.tags[light.tag as usize], time)
     }
 
     /// The view's lights that could draw this frame: `(index, priority,
-    /// distance fade, colour)`, at most 50 (Ares `visibility_collection.h:122`).
+    /// distance fade, colour)`, at most [`MAXIMUM_VISIBLE_LIGHTS`]. They are
+    /// taken in the walk's order from the lights it collected, so a light
+    /// behind a wall takes no place from one in sight; a light that gives no
+    /// light (`light_theoretically_produces_light`, Halo 3 Sapien
+    /// `0x140968210`) takes none either.
     fn candidates(&self, view: &View, caps: &LightCaps) -> Vec<(u32, f32, f32, [f32; 3])> {
-        let planes = view.frustum();
-        let mut visible = Vec::new();
-        for (index, light) in self.lights.iter().enumerate() {
+        let hidden = self.hidden.current();
+        let produces_light = |index: u32| {
+            let light = self.lights.get(index as usize)?;
             let tag = &self.tags[light.tag as usize];
-            if light.cinematic_only || tag.first_person_only {
-                continue;
-            }
-            let sphere = light.sphere();
-            if sphere_test(&planes, &sphere) == SphereTest::Outside {
-                continue;
+            if light.cinematic_only || tag.first_person_only || light.source.owner_object().is_some_and(|object| hidden.contains(&object)) {
+                return None;
             }
             let color = self.color(light, caps.time);
-            let (priority, fade) = light_priority(tag, &sphere, view.position, caps.fov_scale);
-            if color.iter().all(|&c| c <= 0.08) || fade <= 0.0 {
-                continue;
-            }
-            visible.push((index as u32, priority, fade, color));
-            if visible.len() >= 50 {
-                break;
+            let (priority, fade) = light_priority(tag, &light.sphere(), view.position, caps.fov_scale);
+            (fade > 0.0 && color.iter().any(|&c| c > LEAST_LIGHT_COLOR)).then_some((index, priority, fade, color))
+        };
+        match self.partition.collected() {
+            Some(collected) => collected.iter().filter_map(|&index| produces_light(index)).take(MAXIMUM_VISIBLE_LIGHTS).collect(),
+            None => {
+                let planes = view.frustum();
+                (0..self.lights.len() as u32)
+                    .filter(|&index| self.partition.is_located(index) && sphere_test(&planes, &self.lights[index as usize].sphere()) != SphereTest::Outside)
+                    .filter_map(produces_light)
+                    .take(MAXIMUM_VISIBLE_LIGHTS)
+                    .collect()
             }
         }
-        visible
     }
 
     /// One frame of the per-light fades from `view`: the expensive kind
@@ -376,12 +467,12 @@ impl Halo3Lights {
         *self.fades.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = LightFades::default();
     }
 
-    /// The lights `view` draws: those whose sphere meets the view, that are
-    /// active (a colour channel > 0.08), not cinematic-only and not faded by
-    /// distance, at most 50 (Ares `visibility_collection.h:122`); then
-    /// `never priority cull` lights, then the rest by priority, simple and
-    /// expensive each under its cap. Scale = intensity scale × distance
-    /// fade² (fade 100).
+    /// The lights `view` draws: those its walk collected (or whose sphere
+    /// meets the view), that are active (a colour channel > 0.08), not
+    /// cinematic-only and not faded by distance, at most
+    /// [`MAXIMUM_VISIBLE_LIGHTS`]; then `never priority cull` lights, then
+    /// the rest by priority, simple and expensive each under its cap. Scale
+    /// = intensity scale × distance fade² (fade 100).
     pub fn for_view(&self, view: &View, caps: &LightCaps) -> ViewLights {
         let mut visible = self.candidates(view, caps);
         let count = visible.len();
@@ -524,6 +615,38 @@ mod tests {
         assert!(once.age(7.0, 0.0).is_some(), "no destroy time: it stays");
     }
 
+    /// A light whose scale function moves shines by it frame by frame, one
+    /// that is off at the still too; an effect's makes its light again each
+    /// time its attachment's scale comes on, and what it made outlives the
+    /// scale going off.
+    #[test]
+    fn a_light_follows_a_scale_that_moves() {
+        let objects = crate::objects::object_functions::live::blinking_test_level();
+        let blink = objects.live.function(0, "blink");
+        assert!(blink.is_some());
+        let lights = |destroy_after: f32| Halo3Lights { tags: vec![Halo3LightTag { destroy_after, ..tag(false) }], ..Default::default() };
+        let shines = |lights: &Halo3Lights, light: &Halo3Light, time: f32| lights.color(light, time)[0];
+        let attached = Halo3Light { tint: Some([0.5; 3]), scale: blink, ..small_light(0, 0.0) };
+        let steady = Halo3Light { scale: None, ..attached.clone() };
+        let lasting = lights(0.0);
+        for (time, scale) in [(0.0, 0.0), (0.25, 0.0), (0.75, 0.75), (1.25, 0.0)] {
+            assert!((shines(&lasting, &attached, time) - 0.5 * scale).abs() < 1e-2, "at {time}");
+            assert_eq!(shines(&lasting, &steady, time), 0.5, "control: at {time}");
+        }
+        // The scale is on from 0.5 to 1 and from 1.5: the light it makes
+        // lasts 0.75 of a second.
+        let times = std::sync::Arc::new(crate::effects::effects::EffectTimes::of_events(&[([0.0, 0.0], [0.5, 3.5])], false));
+        let clock = EffectLightClock { times, event: 0, first_only: true };
+        let flash = Halo3Light { effect: Some(clock), ..attached };
+        let brief = lights(0.75);
+        for (time, on) in [(0.4, false), (0.6, true), (1.2, true), (1.3, false), (1.6, true)] {
+            assert_eq!(shines(&brief, &flash, time) > 0.0, on, "at {time}");
+        }
+        let times = std::sync::Arc::new(crate::effects::effects::EffectTimes::of_events(&[([0.2, 0.2], [0.5, 3.5])], false));
+        let later = EffectLightClock { times, event: 0, first_only: true };
+        assert_eq!([0.1, 0.3].map(|stopped| later.age_in_run(1.0, Some(stopped), 0.0).is_some()), [false, true], "stopped before and after its event began");
+    }
+
     /// A looping rolled effect's light (s3d_turf's `sparks_large`: one
     /// parallel event of 0.5 to 3.5 s) answers its age at once at any time:
     /// its first onset rolls only to the first pass. Asking the passes up to
@@ -664,6 +787,7 @@ mod tests {
                     cinematic_only: false,
                     tint: None,
                     effect: None,
+                    scale: None,
                 }
             })
             .collect();
@@ -701,6 +825,117 @@ mod tests {
         assert_eq!(lights.for_view(&view, &caps).simple.len(), 6, "back to a still: full fades, the cap");
     }
 
+    /// A light whose fade-out is paused counts at 0.8 of its priority: one
+    /// place, held by a light of priority 5. The other went out at 4.5, and
+    /// at 6 (4.8 paused) it still loses the place, its pause starting over;
+    /// at 7 (5.6) it wins it, and the pause runs down. Control: at 6 a light
+    /// that never went out wins at once.
+    #[test]
+    fn a_paused_light_counts_at_less_than_its_priority() {
+        let frame = |fades: &mut LightFades, other: f32| fades.frame(&[(0, 5.0, false), (1, other, false)], 1);
+        let mut fades = LightFades::default();
+        while fades.of(1).1 == 0 {
+            frame(&mut fades, 4.5);
+        }
+        assert!(fades.of(1).0 < 100);
+        for _ in 0..3 {
+            frame(&mut fades, 6.0);
+            assert_eq!((fades.of(0), fades.of(1).1), ((u8::MAX, 0), FADE_OUT_FRAMES), "the place stays with the first");
+        }
+        frame(&mut fades, 7.0);
+        assert_eq!(fades.of(1).1, FADE_OUT_FRAMES - 1, "it has the place, and waits its pause out");
+        assert!(fades.of(0).0 < u8::MAX, "the first goes out");
+
+        let mut fresh = LightFades::default();
+        frame(&mut fresh, 6.0);
+        assert_eq!(fresh.of(1), (u8::MAX, 0), "control: not paused, 6 beats 5");
+        assert!(fresh.of(0).0 < u8::MAX);
+    }
+
+    /// A small sphere light at `x` down the test view's axis.
+    fn small_light(index: u32, x: f32) -> Halo3Light {
+        let mut small = tag(false);
+        small.maximum_distance = 1.0;
+        Halo3Light {
+            source: LightSource::Scenario(index),
+            tag: 0,
+            position: [x, 0.0, 0.0],
+            forward: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            target: [x + 1.0, 0.0, 0.0],
+            geometry: tag_geometry(&small),
+            cinematic_only: false,
+            tint: None,
+            effect: None,
+            scale: None,
+        }
+    }
+
+    /// The places a view has go to the lights of the clusters its walk
+    /// reached, whatever stands before them in the list. Sixty lights are
+    /// in the frustum, the last the nearest; all but the last five are in a
+    /// cluster behind a wall. Control: with no walk the first fifty of the
+    /// list fill the places, the hidden ones' among them, and the nearest is
+    /// not drawn.
+    #[test]
+    fn a_light_in_a_hidden_cluster_takes_no_place() {
+        const HIDDEN: ClusterReference = ClusterReference { bsp: 0, cluster: 7 };
+        const SEEN: ClusterReference = ClusterReference { bsp: 0, cluster: 1 };
+        let camera = FlyingCamera { position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }, yaw: 0.0, pitch: 0.0, fov_y: 1.2, speed: 1.0 };
+        let view = camera.view([640, 360]);
+        let caps = LightCaps::default();
+        let mut lights = Halo3Lights { tags: vec![tag(false)], ..Default::default() };
+        lights.lights = (0..60).map(|i| small_light(i, 5.0 - i as f32 * 0.05)).collect();
+        let drawn = |lights: &Halo3Lights| -> Vec<u32> { lights.for_view(&view, &caps).simple.iter().map(|light| light.light).collect() };
+        let unlisted = lights.for_view(&view, &caps);
+        assert_eq!(unlisted.visible, MAXIMUM_VISIBLE_LIGHTS, "control: the places are full");
+        assert!(drawn(&lights).iter().all(|&light| light < 50), "control: the nearest is past them");
+        let places = lights.lights.iter().map(|light| {
+            let at = if matches!(light.source, LightSource::Scenario(index) if index >= 55) { SEEN } else { HIDDEN };
+            Some((at, light.bounds_at(light.position, 0.0)))
+        });
+        lights.partition = LightPartition::new(places.collect(), &|start, _| vec![start]);
+        lights.partition.collect(Some(&[(SEEN.bsp, SEEN.cluster)]), &|_, _| true);
+        assert_eq!(drawn(&lights), [59, 58, 57, 56, 55], "nearest first");
+        // A light that gives no light leaves its place to the others.
+        lights.lights[59].tint = Some([0.0; 3]);
+        assert_eq!(drawn(&lights), [58, 57, 56, 55]);
+        // Both clusters: the places fill in the walk's order, then each
+        // cluster's newest light first.
+        lights.partition.collect(Some(&[(SEEN.bsp, SEEN.cluster), (HIDDEN.bsp, HIDDEN.cluster)]), &|_, _| true);
+        let collected: Vec<u32> = lights.candidates(&view, &caps).iter().map(|&(index, ..)| index).collect();
+        assert_eq!(collected, (9..59).rev().collect::<Vec<u32>>());
+        // The fades tick over the same lights.
+        lights.partition.collect(Some(&[(SEEN.bsp, SEEN.cluster)]), &|_, _| true);
+        lights.tick_fades(&view, &caps);
+        assert_eq!(drawn(&lights), [58, 57, 56, 55]);
+    }
+
+    /// Where a light is looked for: a scenario light from the first point
+    /// inside the world on its way to its target, its sphere reaching as
+    /// much farther as that is; any other light from its own position; and
+    /// one that casts shadows not at its owner's. A frustum's sphere reaches
+    /// its far corner.
+    #[test]
+    fn a_light_is_looked_for_from_inside_the_world() {
+        let above_floor = |p: [f32; 3]| (p[2] > 0.0).then_some(ClusterReference { bsp: 0, cluster: 0 });
+        let plain = tag(false);
+        let casting = Halo3LightTag { shadow_casting: true, ..tag(false) };
+        let buried = Halo3Light { position: [0.0, 0.0, -0.05], target: [0.0, 0.0, 1.0], ..small_light(0, 0.0) };
+        let found = buried.search(&plain, &above_floor, None);
+        assert!(found.point[2] > 0.0 && found.point[2] < 0.1, "{found:?}");
+        assert_eq!(found.bounds.center, found.point);
+        assert!((found.bounds.radius - (1.0 + found.point[2] + 0.05)).abs() < 1e-5, "{found:?}");
+        assert!(found.falls_back && !buried.search(&casting, &above_floor, None).falls_back);
+        let marker = Halo3Light { source: LightSource::Marker { bsp: 0, marker: 0 }, ..buried };
+        assert_eq!(marker.search(&plain, &above_floor, None).point, marker.position, "control: only a scenario light marches");
+        // A cutoff of 3 whose far end is 8 wide and 8 high: the corner is
+        // 3 out, 4 across and 4 up.
+        let frustum = LightGeometry { frustum: true, radius: 3.0, near_width: 2.0, height_scale: 1.0, field_of_view: std::f32::consts::FRAC_PI_2, falloff: 3.0, cutoff: 3.0 };
+        let spot = Halo3Light { position: [0.0; 3], target: [3.0, 0.0, 0.0], geometry: frustum, ..small_light(0, 0.0) };
+        assert!((spot.bounds_at(spot.position, 0.0).radius - 41f32.sqrt()).abs() < 1e-4);
+    }
+
     #[test]
     fn a_view_splits_simple_and_expensive_lights_under_the_caps() {
         let camera = FlyingCamera { position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }, yaw: 0.0, pitch: 0.0, fov_y: 1.2, speed: 1.0 };
@@ -723,6 +958,7 @@ mod tests {
             cinematic_only: false,
             tint: None,
             effect: None,
+            scale: None,
         };
         fn lights_tag(t: u32) -> Halo3LightTag {
             let mut x = tag(t == 1);

@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use blam_tags::math::real_math::{BoundingSphere, SphereTest, cross, dot, length, unit_or_unchanged as normalize, sphere_test};
+use crate::decorators::decorator_draw::camera_fov_scale;
 use crate::objects::object_placement::LevelObjects;
 use crate::render::render_objects_static_lighting::LightmapShadowMode;
 use crate::render::render_view::{DepthConvention, Mat4, View, look_along};
@@ -50,8 +51,6 @@ pub struct ShadowSettings {
     pub quality_lod: f32,
     /// A cinematic or screenshot: the 4×4 apply.
     pub cinematic: bool,
-    /// The camera's `field_of_view_scale`.
-    pub fov_scale: f32,
     /// The root objects the camera's visibility collection keeps
     /// (`blam_render::render::render_lightmap_shadows::halo3_shadow_collection`), sorted; `None` (every cluster shown,
     /// or no walk) keeps every caster whose 3× sphere is in the frustum.
@@ -60,7 +59,7 @@ pub struct ShadowSettings {
 
 impl Default for ShadowSettings {
     fn default() -> Self {
-        Self { max_casters: 5, quality_lod: 0.7, cinematic: false, fov_scale: 1.0, collected: None }
+        Self { max_casters: 5, quality_lod: 0.7, cinematic: false, collected: None }
     }
 }
 
@@ -286,12 +285,14 @@ pub fn halo3_shadow_casters(objects: &LevelObjects, view: &View, settings: &Shad
         return ShadowFrame { casters: Vec::new(), fade_scale: 1.0 };
     }
     let planes = view.frustum();
+    let hidden = objects.hidden.current();
     // Candidates: visible root casters.
     let candidates: Vec<usize> = objects
         .objects
         .iter()
         .enumerate()
         .filter(|(_, o)| o.casts_shadow && o.parent.is_none() && o.model.is_some())
+        .filter(|&(i, _)| !hidden.contains(&(i as u32)))
         .filter(|&(i, _)| faded_in(i))
         .filter(|&(i, o)| match &settings.collected {
             Some(collected) => collected.binary_search(&(i as u32)).is_ok(),
@@ -303,10 +304,13 @@ pub fn halo3_shadow_casters(objects: &LevelObjects, view: &View, settings: &Shad
         })
         .map(|(i, _)| i)
         .collect();
+    // `center_lod_distance`, its scale taken once: the fade scale below asks
+    // for every caster's alpha up to a thousand times.
+    let fov_scale = camera_fov_scale(view);
     let alpha_of = |index: usize, scale: f32| -> u8 {
         let o = &objects.objects[index];
         let reduce = objects.definition_of(index).map_or(0.0, |d| d.reduce_to_l1);
-        let distance = length(std::array::from_fn(|i| o.sphere.center[i] - view.position[i])) * settings.fov_scale;
+        let distance = length(std::array::from_fn(|i| o.sphere.center[i] - view.position[i])) * fov_scale;
         let contrast = objects.lights.get(o.light as usize).map_or(0.0, |l| l.sample.contrast);
         shadow_alpha(distance, scale, reduce, o.sphere.radius, contrast)
     };

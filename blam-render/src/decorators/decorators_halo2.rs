@@ -65,7 +65,7 @@
 //!   self shadow; the decorators are tagged as the object.
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use blam_sim::decorators::decorators_halo2::{Halo2Decorators, RawPlacement, decode_placement};
 use blam_sim::decorators::decorators_halo2::placement::{
     CELL, lighting_terms, model_light_row, model_transform, placement_colour, placement_record, root_corner,
@@ -74,10 +74,11 @@ use blam_sim::render::render_water_halo2::Halo2Water;
 use crate::render::render_structure_halo2::bone_rows;
 use crate::render::render_structure_halo2::engine_bank;
 use crate::render::render_structure_halo2::view_axes;
+use crate::effects::decals_halo2::DECAL_DEPTH_BIAS;
+use crate::render_methods::render_method_submit_halo2::h2_depth_bias;
 use crate::render_methods::render_method_submit_halo2::h2_pass_state;
 use crate::render_methods::render_method_submit_halo2::pass_textures;
 use crate::render_methods::render_method_submit_halo2::write_member;
-use crate::rasterizer::rasterizer_shader_definitions_halo2::DEPTH_BIAS_MEMBER;
 use crate::rasterizer::rasterizer_shader_definitions_halo2::H2Stages;
 use crate::rasterizer::rasterizer_shader_definitions_halo2::PIN_FAR_MEMBER;
 use blam_shade::link_dx9::link_translated;
@@ -111,7 +112,9 @@ use crate::render::render_mesh::PartKind;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render::render_mesh::SortPoint;
 use crate::render_methods::render_method_submit::VertexKind;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use crate::render::render::HEADER_BYTES;
+use crate::render::render::frame_caches_off;
 use crate::render::views::object_view_halo2::H2FrameFeatures;
 use crate::render::views::object_view_halo2::H2FrameOptions;
 use crate::render::views::object_view_halo2::h2_object_frame_with;
@@ -141,6 +144,9 @@ pub const DECORATOR_STRIDE: u32 = 136;
 pub const FADE_RATES: [f32; 3] = [0.375, 0.1875, 0.125];
 /// `0xE979D0`: the fade's offset, 3 for each.
 pub const FADE_OFFSET: f32 = 3.0;
+
+const DEFAULT_MODEL_ROWS: [[f32; 4]; 2] = [[0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+const CAMPAIGN_DECORATORS: &str = "campaign_h2_decorators";
 
 /// The vertex a translated decorator (or water) stage reads, every input
 /// `shaders::TRANSLATED_FED` feeds at its semantic's location:
@@ -243,7 +249,7 @@ pub fn decorator_bank(view: &View, transform: &[f32; 12], rigid: bool, rows: &[[
     bank[7] = c7;
     bank[53] = fade;
     if rigid {
-        let own = own.copied().unwrap_or([[0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+        let own = own.unwrap_or(&DEFAULT_MODEL_ROWS);
         bank[203] = own[0];
         bank[204..207].copy_from_slice(&bones);
         bank[207] = own[1];
@@ -274,6 +280,41 @@ pub enum TranslatedUse {
     },
 }
 
+/// The last bank this level material wrote at an exact camera and clock.
+/// Quads in different cells share their octree root transform. Rigid
+/// placements share everything but the node and placement rows.
+struct LevelDecoratorBlock {
+    view: View,
+    time: u32,
+    transform: [f32; 12],
+    bytes: Vec<u8>,
+}
+
+impl LevelDecoratorBlock {
+    fn matches(&self, view: &View, time: f32, transform: &[f32; 12]) -> bool {
+        use bytemuck::bytes_of;
+        // Compare only the view inputs the bank reads, including signed zero.
+        self.time == time.to_bits()
+            && bytes_of(&self.view.position) == bytes_of(&view.position)
+            && bytes_of(&self.view.forward) == bytes_of(&view.forward)
+            && bytes_of(&self.view.view) == bytes_of(&view.view)
+            && bytes_of(&self.view.projection) == bytes_of(&view.projection)
+            && bytes_of(&self.transform) == bytes_of(transform)
+    }
+}
+
+fn write_bank_rows(bytes: &mut [u8], bank: usize, first: usize, rows: &[[f32; 4]]) {
+    let start = bank + first * 16;
+    let target = &mut bytes[start..start + rows.len() * 16];
+    if cfg!(target_endian = "little") {
+        target.copy_from_slice(bytemuck::cast_slice(rows));
+    } else {
+        for (slot, value) in target.as_chunks_mut::<4>().0.iter_mut().zip(rows.as_flattened()) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
 /// One pass drawn through a translated vertex stage (a decorator class's,
 /// the water's) as a material.
 pub struct H2TranslatedMaterial {
@@ -285,6 +326,9 @@ pub struct H2TranslatedMaterial {
     blend_constant: Option<[f64; 4]>,
     sort_layer: u8,
     usage: TranslatedUse,
+    /// Offset past the draw header of the standard 208-row decorator bank.
+    level_bank: Option<usize>,
+    level_block: Mutex<Option<LevelDecoratorBlock>>,
 }
 
 impl H2TranslatedMaterial {
@@ -300,9 +344,13 @@ impl H2TranslatedMaterial {
             TranslatedUse::Decorator { .. } => link_translated(source, pass.fragment.glsl()).map(H2Stages::from)?,
         };
         let (mut state, blend_constant) = h2_pass_state(pass, false);
-        // The pass's own `cull state` where read (the water's is `none`).
-        if let TranslatedUse::Water { cull: Some(cull), .. } = &usage {
-            state.cull = *cull;
+        match &usage {
+            // The pass's own `cull state` where read (the water's is `none`).
+            TranslatedUse::Water { cull: Some(cull), .. } => state.cull = *cull,
+            TranslatedUse::Water { cull: None, .. } => {}
+            // The game sets the decals' bias over the shader's and the pass's
+            // (Halo 2 MCC Sapien 0xAA8BE0).
+            TranslatedUse::Decorator { .. } => state.bias = h2_depth_bias(DECAL_DEPTH_BIAS),
         }
         let pass_ref = PassRef { vertex: stages.vertex.id(), fragment: Some(stages.fragment.id()), layout: decorator_layout().id(), interface: Some(stages.interface.clone()), state };
         let mut textures = pass_textures(pass, &stages.interface);
@@ -312,7 +360,22 @@ impl H2TranslatedMaterial {
                 textures[at] = texture.clone();
             }
         }
-        Ok(Self { entry, pass: pass.clone(), stages, pass_ref, textures, blend_constant, sort_layer, usage })
+        Ok(Self { entry, pass: pass.clone(), stages, pass_ref, textures, blend_constant, sort_layer, usage, level_bank: None, level_block: Mutex::new(None) })
+    }
+
+    /// Only level placements opt in; preview and water materials also use
+    /// this type. Unrecognized bank layouts keep the regular writer.
+    fn with_level_reuse(mut self) -> Self {
+        use blam_shade::interface::ValueType;
+        if self.pass.own_animation.is_none()
+            && let Some(block) = &self.stages.interface.block
+            && let Some(bank) = block.members.iter().find(|member| member.name == "c")
+            && bank.ty == ValueType::Vec4 && bank.count == 208 && bank.stride == 16
+            && (bank.offset as usize) >= HEADER_BYTES && bank.offset + 208 * 16 <= block.size
+        {
+            self.level_bank = Some(bank.offset as usize - HEADER_BYTES);
+        }
+        self
     }
 
     /// `textures` with the flipbook's stage bound to its image at `time`.
@@ -362,7 +425,6 @@ impl H2TranslatedMaterial {
         let value = |name: &str| -> Option<Vec<f32>> {
             Some(match name {
                 "c" => bank.as_flattened().to_vec(),
-                _ if name == DEPTH_BIAS_MEMBER => vec![self.pass.depth_bias],
                 _ if name == PIN_FAR_MEMBER => vec![0.0],
                 _ => {
                     // A constant the pixel shader names (`bumpenv1 :
@@ -387,9 +449,48 @@ impl H2TranslatedMaterial {
         }
         bytes
     }
+
+    fn draw_block_for(&self, view: &View, transform: &[f32; 12], time: f32, instance: u32) -> Vec<u8> {
+        let (Some(bank), TranslatedUse::Decorator { rigid, rows, .. }) = (self.level_bank, &self.usage) else {
+            return self.block_for(view, transform, time, instance);
+        };
+        if frame_caches_off(CAMPAIGN_DECORATORS) {
+            return self.block_for(view, transform, time, instance);
+        }
+
+        let template_transform = if *rigid { &IDENTITY_TRANSFORM } else { transform };
+        let mut bytes = {
+            let mut cached = self.level_block.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(block) = cached.as_ref().filter(|block| block.matches(view, time, template_transform)) {
+                block.bytes.clone()
+            } else {
+                let bytes = self.block_for(view, transform, time, instance);
+                *cached = Some(LevelDecoratorBlock { view: *view, time: time.to_bits(), transform: *template_transform, bytes: bytes.clone() });
+                return bytes;
+            }
+        };
+        if *rigid {
+            // Every hit replaces both copies of the node matrix and the
+            // light/tint rows, even if the scene published them after a miss.
+            let [light, color] = rows.get().and_then(|all| all.get(&instance)).unwrap_or(&DEFAULT_MODEL_ROWS);
+            let bones = bone_rows(transform);
+            write_bank_rows(&mut bytes, bank, 50, &bones);
+            write_bank_rows(&mut bytes, bank, 203, &[*light, bones[0], bones[1], bones[2], *color]);
+        }
+        bytes
+    }
 }
 
 impl MaterialPasses for H2TranslatedMaterial {
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, blam_shade::interface::TextureKind)) {
+        let TranslatedUse::Water { flipbook: Some(flipbook), .. } = &self.usage else { return };
+        let name = format!("s{}", flipbook.slot);
+        let Some(binding) = self.stages.interface.textures.iter().find(|b| b.name == name) else { return };
+        for frame in &flipbook.frames {
+            visit(frame.clone(), binding.kind);
+        }
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
         (entry == self.entry).then(|| self.pass_ref.clone())
@@ -415,12 +516,17 @@ impl MaterialPasses for H2TranslatedMaterial {
         false
     }
 
+    fn shares_stage_bindings(&self, entry: EntryName) -> bool {
+        // Uniforms still go through draw_uniforms for every original draw.
+        entry == self.entry && self.level_bank.is_some() && !frame_caches_off(CAMPAIGN_DECORATORS)
+    }
+
     fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
         if entry != self.entry {
             return Vec::new();
         }
-        let transform = draw.scene.placed(draw.instance).unwrap_or(blam_tags::math::matrix_math::IDENTITY_TRANSFORM);
-        self.block_for(draw.view, &transform, draw.scene.constants.view.time, draw.instance)
+        let transform = draw.scene.placed(draw.instance).unwrap_or(IDENTITY_TRANSFORM);
+        self.draw_block_for(draw.view, &transform, draw.scene.constants.view.time, draw.instance)
     }
 
     fn uniforms(&self, entry: EntryName) -> Vec<u8> {
@@ -504,6 +610,7 @@ type LayerPasses = Arc<Vec<(Dx9Layer, Dx9DrawPass)>>;
 /// Builds the materials of each (shader, slot, fade), pass by pass.
 struct DecoratorMaterials<'a> {
     reader: &'a TagLoader,
+    level: bool,
     caches: crate::rasterizer::rasterizer_shader_definitions::ResolveCaches,
     rows: H2DecoratorRows,
     passes: HashMap<(String, DecoratorSlot), LayerPasses>,
@@ -554,6 +661,7 @@ impl DecoratorMaterials<'_> {
                     let usage = TranslatedUse::Decorator { rigid: slot == DecoratorSlot::Rigid, fade, rows: Arc::clone(&self.rows) };
                     let id = match H2TranslatedMaterial::new(pass, entry, sort_layer_of(self.reader, shader), usage, &[]) {
                         Ok(material) => {
+                            let material = if self.level { material.with_level_reuse() } else { material };
                             scene.push(MaterialEntry { passes: Arc::new(material) });
                             Some(MaterialId(scene.len() as u32 - 1))
                         }
@@ -768,7 +876,7 @@ pub fn set_preview_drawables(
     use blam_sim::decorators::decorators_halo2::geometry::PREVIEW_MODEL_LIGHT;
     use blam_sim::decorators::decorators_halo2::geometry::placement_color;
     let mut out = DecoratorDrawables::default();
-    let mut materials = DecoratorMaterials { reader, caches: Default::default(), rows: Arc::clone(rows), passes: HashMap::new(), built: HashMap::new(), failures: HashMap::new() };
+    let mut materials = DecoratorMaterials { reader, level: false, caches: Default::default(), rows: Arc::clone(rows), passes: HashMap::new(), built: HashMap::new(), failures: HashMap::new() };
     let mut model_meshes = HashMap::new();
     let first_material = scene.len();
     let mut entry = SetEntry { set: faded(set, fade), terms: lighting_terms(0.0, 0.0) };
@@ -800,7 +908,7 @@ pub fn decorator_drawables(decorators: &Halo2Decorators, reader: &TagLoader, sce
     let mut out = DecoratorDrawables::default();
     let root = root_corner(decorators);
     let mut sets: HashMap<u8, Option<SetEntry>> = HashMap::new();
-    let mut materials = DecoratorMaterials { reader, caches: Default::default(), rows: Arc::clone(rows), passes: HashMap::new(), built: HashMap::new(), failures: HashMap::new() };
+    let mut materials = DecoratorMaterials { reader, level: true, caches: Default::default(), rows: Arc::clone(rows), passes: HashMap::new(), built: HashMap::new(), failures: HashMap::new() };
     let mut model_meshes: HashMap<(u8, usize, usize), Option<usize>> = HashMap::new();
     let first_material = scene.len();
     for (cell, corner) in decorators.leaf_cells() {
@@ -968,6 +1076,76 @@ mod tests {
         assert_eq!((model[203], model[207], model[53]), (own[0], own[1], [0.125, 3.0, 0.0, 1.0]));
         assert_eq!(model[204][3], corner[0]);
         assert_eq!(bank[203], [0.0; 4], "a quad has no model rows");
+    }
+
+    #[test]
+    fn level_decorator_reuse_keeps_draw_constants_byte_exact() {
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        use blam_sim::render::pass_animation_dx9::{Dx9Animation, Dx9AnimationKind};
+        use blam_tags::tag_function::{FunctionEncoding, FunctionType, H2Function};
+        use blam_tags::TagFunction;
+        use crate::rasterizer::dx9::compile_vertex_shaders::vertex_stage::Dx9VertexStage;
+        use crate::render::render::FRAME_PART_OFF;
+        use crate::render_methods::render_method_submit_dx9::Dx9Depth;
+
+        let vertex = "#version 410 core\nuniform vec4 c[208];\nin vec4 a_POSITION0;\nvoid main() {\n    vec4 p = a_POSITION0;\n    gl_Position = vec4(dot(p, c[0]), dot(p, c[1]), dot(p, c[2]), dot(p, c[3]));\n}\n";
+        let pixel = "#version 330\nuniform vec4 c1;\nout vec4 out_color;\nvoid main() { out_color = c1; }\n";
+        let mut pass = Dx9DrawPass::new(Dx9VertexStage::Decorator(DecoratorSlot::Rigid), pixel.to_owned(), Dx9Depth::default());
+        pass.vertex_source = Some(Arc::from(vertex));
+        pass.depth_bias = 0.01;
+        pass.constants = vec![(1, [0.0, 0.1, 0.2, 0.3])];
+        let mut ramp = H2Function::new(FunctionType::Identity);
+        ramp.set_clamp_range(0.0, 1.0).unwrap();
+        let animation = Dx9Animation {
+            kind: Dx9AnimationKind::Value,
+            period: 1.0,
+            held_input: None,
+            range_input: None,
+            function: Arc::new(TagFunction::parse_encoded(FunctionEncoding::H2, &ramp.to_bytes()).unwrap()),
+            moves: Default::default(),
+        };
+        pass.animated_constants.push((1, 3, vec![animation.clone()]));
+        pass.animated_row_values.push((0, 2, vec![animation]));
+
+        let entry = EntryName("h2 transparent");
+        let view = FlyingCamera { yaw: 0.4, pitch: -0.1, ..FlyingCamera::default() }.view([64, 64]);
+        let second_view = FlyingCamera { yaw: -0.5, ..FlyingCamera::default() }.view([128, 64]);
+        let mut transform = IDENTITY_TRANSFORM;
+        transform[0] = 2.0;
+        transform[9..12].copy_from_slice(&[10.0, -5.0, 2.0]);
+        for rigid in [false, true] {
+            let rows: H2DecoratorRows = Arc::new(OnceLock::new());
+            let usage = TranslatedUse::Decorator { rigid, fade: fade_row(Some(0.1875)), rows: Arc::clone(&rows) };
+            let material = H2TranslatedMaterial::new(&pass, entry, 3, usage, &[]).unwrap().with_level_reuse();
+            assert!(material.level_bank.is_some());
+            // The decals' bias, not the pass's.
+            assert_eq!(material.pass_ref.state.bias, h2_depth_bias(DECAL_DEPTH_BIAS));
+            assert!(!material.merges_instances(entry));
+            assert_eq!(material.shares_stage_bindings(entry), !frame_caches_off(CAMPAIGN_DECORATORS));
+            assert!(!material.shares_stage_bindings(EntryName("other")));
+
+            let compare = |view: &View, transform: &[f32; 12], time, instance| {
+                let enabled = material.draw_block_for(view, transform, time, instance);
+                let (disabled, shares_bindings) = FRAME_PART_OFF.with(|control| {
+                    let previous = control.replace(Some(CAMPAIGN_DECORATORS));
+                    let result = (material.draw_block_for(view, transform, time, instance), material.shares_stage_bindings(entry));
+                    control.set(previous);
+                    result
+                });
+                assert!(!shares_bindings);
+                assert_eq!(enabled, disabled);
+                enabled
+            };
+            let before_rows = compare(&view, &transform, 0.25, 7);
+            rows.set(HashMap::from([(7, [[0.0, 0.0, -1.0, 0.3], [0.2, 0.5, 0.7, 1.0]])])).unwrap();
+            let same_view = compare(&view, &transform, 0.25, 7);
+            assert_eq!(before_rows != same_view, rigid);
+            assert_eq!(compare(&view, &transform, 0.25, 8), before_rows);
+            assert_ne!(compare(&view, &IDENTITY_TRANSFORM, 0.25, 7), same_view);
+            assert_ne!(compare(&second_view, &transform, 0.25, 7), same_view);
+            assert_ne!(compare(&view, &transform, 0.75, 7), same_view);
+            assert_eq!(compare(&view, &transform, 0.25, 7), same_view);
+        }
     }
 
     /// With `BLAM_TEST_H2EK`: Old Mombasa's decorators build meshes,

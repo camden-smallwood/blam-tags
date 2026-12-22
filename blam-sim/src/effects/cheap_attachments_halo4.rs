@@ -22,7 +22,6 @@ use std::sync::Arc;
 
 use crate::effects::cheap_attachments_reach::{CheapHost, object_hosts};
 use crate::models::render_model_markers::RenderModelPreviewMarker;
-use crate::objects::lights::OBJECT_FUNCTION_TIME;
 use crate::scenario::scenario_level_assembly_halo4::{Halo4AttachedAtFlag, Halo4LevelAssembly};
 use crate::objects::object_placement::LevelObjects;
 use crate::tag_files::tag_loader::TagLoader;
@@ -34,16 +33,13 @@ pub struct H4EffectShieldPart {
     /// Reach's walk's part: object, `shield_impact`, age over duration and
     /// the location's first instance.
     pub part: crate::effects::cheap_attachments_reach::EffectShieldPart,
-    /// The effect's scale A (its attachment's primary scale at rest, 1 when
-    /// it names none), which `render_object_internal` reads where Reach
-    /// reads vitality 1.
-    pub scale: f32,
+    /// The effect's scale A (its attachment's primary scale; none is 1),
+    /// which `render_object_internal` reads where Reach reads vitality 1.
+    pub scale_by: String,
 }
 
-/// The `shit` parts object `index`'s started effects submit at rest (module
-/// doc).
+/// The `shit` parts object `index`'s effects submit (module doc).
 pub fn h4_effect_shield_parts(objects: &LevelObjects, index: usize, tag: &blam_tags::TagFile, reader: &TagLoader) -> Vec<H4EffectShieldPart> {
-    use crate::objects::object_functions::object_value;
     let parts = crate::effects::cheap_attachments_reach::effect_shield_parts(objects, index, tag, reader);
     if parts.is_empty() {
         return Vec::new();
@@ -58,14 +54,8 @@ pub fn h4_effect_shield_parts(objects: &LevelObjects, index: usize, tag: &blam_t
     parts
         .into_iter()
         .map(|part| {
-            let name = scales.iter().find(|(path, _)| *path == part.path).map(|(_, name)| name.clone()).unwrap_or_default();
-            let scale = if name.is_empty() {
-                1.0
-            } else {
-                let values = objects.function_values_at_rest(index, std::slice::from_ref(&name), OBJECT_FUNCTION_TIME);
-                object_value(Some(&values), &name)
-            };
-            H4EffectShieldPart { part, scale }
+            let scale_by = scales.iter().find(|(path, _)| *path == part.path).map(|(_, name)| name.clone()).unwrap_or_default();
+            H4EffectShieldPart { part, scale_by }
         })
         .collect()
 }

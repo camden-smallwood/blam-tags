@@ -61,6 +61,7 @@ use std::sync::Arc;
 
 use blam_sim::decorators::decorator_bake::{BspDecorators, DecoratorBakeInputs, DecoratorGroup, DecoratorGroups, DecoratorSetInput};
 use blam_sim::tag_files::BackendTags;
+use blam_shade::interface::WgpuInterface;
 use blam_tags_definitions::runtime::TagReference;
 use blam_tags::render_model::{DecoratorSubpartGeometry, extract_decorator_subparts};
 
@@ -70,7 +71,7 @@ use crate::rasterizer::rasterizer_states::StencilKey;
 use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
-use blam_tags::math::real_math::Aabb;
+use blam_tags::math::real_math::{Aabb, BoundingSphere};
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_sim::visibility::visibility_collection::DistanceFade;
 use crate::render_methods::render_method_submit::SortLayer;
@@ -111,9 +112,23 @@ use crate::render::render::LayerTargets;
 use crate::rasterizer::rasterizer_vertex_definitions::attribute;
 use crate::render::render::pick_kind;
 use crate::render::render::push_f32s;
+use crate::render::render::frame_caches_off;
 
 /// The decorators' stage entry.
 pub const DECORATOR_ENTRY: EntryName = EntryName("halo3_decorator");
+
+const CAMPAIGN_DECORATORS: &str = "campaign_h3_decor";
+
+/// The group sphere used by `render_decorators` (Atlas `0x14093F690`).
+/// Its box is centred on the authored sphere, and the distance rule already
+/// keeps the authored radius. The box's circumsphere is too large for the
+/// portal-volume test.
+pub(crate) fn halo3_decorator_sphere(scene: &Scene, index: u32) -> Option<BoundingSphere> {
+    let instance = scene.instances.get(index as usize)?;
+    let DistanceFade::Halo3Decorator { radius, .. } = instance.fade.distance? else { return None };
+    let mesh = scene.meshes.get(instance.mesh.0 as usize)?;
+    Some(BoundingSphere { center: mesh.desc.bounds.center(), radius })
+}
 
 /// The most vertex bytes the expanded groups may take.
 pub const DECORATOR_BYTES_LIMIT: u64 = 768 << 20;
@@ -338,9 +353,105 @@ pub struct DecoratorLayer {
     pub templates: Vec<Arc<ExplicitMaterial>>,
 }
 
+/// A set's original pass and a writer for just its draw-dependent uniforms.
+/// The writer retains the original std140 offsets and block size.
+struct LevelDecoratorSet {
+    template: Arc<ExplicitMaterial>,
+    dynamic: WgpuInterface,
+    gust_slot: Option<usize>,
+}
+
+impl LevelDecoratorSet {
+    fn new(template: Arc<ExplicitMaterial>, authored: &[(&str, &[f32])]) -> Option<Self> {
+        let interface = template.pass.interface.as_deref()?;
+        let mut block = interface.block.clone();
+        if let Some(block) = &mut block {
+            block.members.retain(|member| !authored.iter().any(|(name, _)| *name == member.name));
+        }
+        let gust_slot = interface.textures.iter().position(|binding| binding.name.contains("wind_texture"));
+        Some(Self { template, dynamic: WgpuInterface { block, ..WgpuInterface::default() }, gust_slot })
+    }
+}
+
+struct LevelDecoratorGroup {
+    set: Arc<LevelDecoratorSet>,
+    original: ExplicitMaterial,
+    authored_words: Box<[(usize, [u8; 4])]>,
+}
+
+impl LevelDecoratorGroup {
+    fn new(set: Arc<LevelDecoratorSet>, original: ExplicitMaterial, authored: &[(&str, &[f32])]) -> Self {
+        // Use the same writer as the full block, including its padding and
+        // integer conversions. Static and dynamic members occupy disjoint
+        // std140 slots; omitted authored zero words are already zero.
+        let interface = set.template.pass.interface.as_deref().unwrap();
+        let bytes = write_block(interface, |name| {
+            let (_, value) = authored.iter().find(|(known, _)| *known == name)?;
+            Some(BlockValue::Floats(value.chunks(4).map(|row| std::array::from_fn(|i| row.get(i).copied().unwrap_or(0.0))).collect()))
+        });
+        let authored_words = bytes.as_chunks::<4>().0.iter().enumerate()
+            .filter(|&(_, word)| *word != [0; 4])
+            .map(|(index, &word)| (index, word))
+            .collect();
+        Self { set, original, authored_words }
+    }
+}
+
+impl MaterialPasses for LevelDecoratorGroup {
+    fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
+        self.original.pass(entry, vertex)
+    }
+
+    fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
+        self.original.textures(entry)
+    }
+
+    fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
+        if frame_caches_off(CAMPAIGN_DECORATORS) {
+            return self.original.draw_textures(entry, draw);
+        }
+        let mut textures = self.set.template.textures(entry);
+        if let Some(slot) = self.set.gust_slot.and_then(|slot| textures.get_mut(slot))
+            && let Some(wind) = &self.set.template.wind
+        {
+            let bsp = self.set.template.globals.as_ref().and_then(|state| state.view().cluster).map(|cluster| cluster.bsp);
+            if let Some(gust) = wind.texture_at(bsp) {
+                *slot = gust;
+            }
+        }
+        textures
+    }
+
+    fn draw_block(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<Vec<u8>> {
+        let template = &self.set.template;
+        if frame_caches_off(CAMPAIGN_DECORATORS) || !Arc::ptr_eq(draw.pass.interface.as_ref()?, template.pass.interface.as_ref()?) {
+            return self.original.draw_block(entry, draw);
+        }
+        if entry != template.entry {
+            return None;
+        }
+        let globals = template.globals.as_ref().map(|state| state.view()).unwrap_or_default();
+        let time = draw.scene.constants.view.time;
+        let mut bytes = write_block(&self.set.dynamic, |name| template.member(name, draw.view, time, &globals));
+        let words = bytes.as_chunks_mut::<4>().0;
+        for &(index, word) in self.authored_words.iter() {
+            words[index] = word;
+        }
+        Some(bytes)
+    }
+
+    fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
+        self.set.template.stage(id)
+    }
+
+    fn sort_layer(&self) -> SortLayer {
+        self.original.sort_layer()
+    }
+}
+
 /// [`halo3_decorators`] as a layer for the level frame. Every group's
-/// material writes its block per draw (the view's globals from `level`, its
-/// LOD constants at the draw's view size), so nothing is pushed per frame.
+/// material combines its packed group constants with the draw's view
+/// globals, LOD and wind, so nothing is pushed per frame.
 #[allow(clippy::too_many_arguments)]
 pub fn halo3_decorators_layer(
     groups: &DecoratorGroups,
@@ -408,8 +519,11 @@ pub fn halo3_decorators(
     let mut layer = DecoratorLayer { output: LayerOutput::default(), templates: Vec::new() };
     let layout = decorator_layout_for(odst);
     let layout_id = layout.id();
-    // Per scenario set: its template material (or why there is none).
-    let mut templates: Vec<Option<Option<Arc<ExplicitMaterial>>>> = vec![None; inputs.sets.len()];
+    // The view scale carries Halo 3's MCC throttle; ODST uses the tag throttle.
+    let fade_ratio = if odst { odst_fade_ratio() } else { 1.0 };
+    // Per scenario set: its template and optional level writer. An attempted
+    // set whose shader could not be made also has a cached entry.
+    let mut templates = vec![None; inputs.sets.len()];
     let (mut over_budget, mut bad_groups, mut no_model) = (0usize, 0usize, 0usize);
     for bsp in &groups.bsps {
         let BspDecorators { bsp: bsp_index, sets, buffers, clusters, .. } = bsp;
@@ -439,9 +553,10 @@ pub fn halo3_decorators(
                                 .collect();
                             material.globals.clone_from(level);
                             material.wind = wind.cloned();
+                            material.lod = Some((definition.start_fade * fade_ratio, definition.end_fade * fade_ratio));
                             let material = Arc::new(material);
                             layer.templates.push(material.clone());
-                            Some(material)
+                            Some((material, None))
                         }
                         Err(error) => {
                             layer.output.notes.push(format!("decorators: set {scenario_set}: {error}"));
@@ -449,7 +564,7 @@ pub fn halo3_decorators(
                         }
                     }
                 });
-                let Some(template) = template.clone() else { continue };
+                let Some((template, prepared)) = template else { continue };
                 let Some(bytes) = buffers.get(usize::from(group.buffer)).and_then(|buffer| expand_group(group, buffer, &model.geometry)) else {
                     bad_groups += 1;
                     continue;
@@ -458,19 +573,22 @@ pub fn halo3_decorators(
                     over_budget += 1;
                     continue;
                 }
-                let mut material = ExplicitMaterial::sharing(&template);
-                // ODST draws at the tag's throttle (atlas_tag_test never
-                // runs the video-settings scale), Halo 3 at MCC's 8: the
-                // view's scale `S` carries Halo 3's, so ODST's fades are
-                // taken in by the ratio ([`odst_fade_ratio`]).
-                let k = if odst { odst_fade_ratio() } else { 1.0 };
-                material.lod = Some((definition.start_fade * k, definition.end_fade * k));
-                let material = Arc::new(material);
+                let mut material = ExplicitMaterial::sharing(template);
+                material.lod = template.lod;
                 let n = model.geometry.subpart_indices.first().map_or(0, Vec::len) as f32;
                 let sun = sun(*bsp_index, cluster as u16).unwrap_or(FRAME_START_SUN);
                 let values = group_constants(group, n, model, sun);
                 let values: Vec<(&str, &[f32])> = values.iter().map(|(name, value)| (*name, value.as_slice())).collect();
                 material.set_values(&values);
+                let level_set = if level.is_some() {
+                    prepared.get_or_insert_with(|| LevelDecoratorSet::new(Arc::clone(template), &values).map(Arc::new)).clone()
+                } else {
+                    None
+                };
+                let material: Arc<dyn MaterialPasses> = match level_set {
+                    Some(set) => Arc::new(LevelDecoratorGroup::new(set, material, &values)),
+                    None => Arc::new(material),
+                };
                 let material_id = MaterialId(scene.materials.len() as u32);
                 scene.materials.push(MaterialEntry { passes: material });
                 let count = (bytes.len() / DECORATOR_VERTEX_BYTES as usize) as u32;
@@ -489,7 +607,7 @@ pub fn halo3_decorators(
                     },
                 });
                 // Culled past `(1 − early cull)(scaled end + radius)`, per view.
-                let cull = DistanceFade::Halo3Decorator { end: definition.end_fade * k, radius: r, early_cull: definition.early_cull };
+                let cull = DistanceFade::Halo3Decorator { end: definition.end_fade * fade_ratio, radius: r, early_cull: definition.early_cull };
                 scene.instances.push(Instance {
                     mesh,
                     transform: IDENTITY_TRANSFORM,
@@ -518,6 +636,127 @@ pub fn halo3_decorators(
         layer.output.stages.push(decorator_stage(targets));
     }
     layer
+}
+
+#[test]
+fn packed_level_decorator_keeps_the_original_uniform_bytes_and_gust_binding() {
+    use blam_shade::interface::{TextureBinding, UniformBlock, UniformMember, ValueType};
+    use blam_sim::camera::flying_camera::FlyingCamera;
+    use blam_sim::scenario::wind_halo4::H4Wind;
+    use crate::render::render::{FRAME_PART_OFF, missing_texture};
+
+    let members = [
+        ("View_Projection", ValueType::Mat4, 0, 0, 1),
+        ("instance_compression_offset", ValueType::Vec3, 64, 0, 1),
+        ("v_always_true", ValueType::Int, 76, 0, 1), // occupies the fourth word
+        ("instance_data", ValueType::UInt, 80, 0, 1),
+        ("LOD_constants", ValueType::Vec4, 96, 0, 1),
+        ("wind_data2", ValueType::Vec4, 112, 0, 1),
+        ("v_simple_lights", ValueType::Vec4, 128, 16, 40),
+    ].into_iter().map(|(name, ty, offset, stride, count)| UniformMember { name: name.into(), ty, offset, stride, count }).collect();
+    let textures = ["LocalTexture_diffuse_texture", "GlobalTexture_wind_texture"].into_iter().enumerate()
+        .map(|(i, name)| TextureBinding { name: name.into(), kind: InterfaceTextureKind::D2, binding: i as u32, sampler_slot: i as u32 })
+        .collect();
+    let pass = PassRef {
+        vertex: ShaderId(1),
+        fragment: None,
+        layout: decorator_layout_for(true).id(),
+        interface: Some(Arc::new(WgpuInterface { block: Some(UniformBlock { size: 768, members }), textures, ..WgpuInterface::default() })),
+        state: decorator_state(false),
+    };
+    let gust = missing_texture("gust fallback");
+    let mut template = ExplicitMaterial::new(pass.clone(), DECORATOR_ENTRY, vec![missing_texture("diffuse"), missing_texture("wind")], SortLayer::NORMAL);
+    template.lod = Some((12.0, 14.0));
+    template.wind = Some(Arc::new(H4DecoratorWind {
+        default: Some(Arc::new(H4Wind { gust_size: 2.0, ..H4Wind::default() })),
+        fallback: Some(gust.clone()),
+        rule: WindRule::Halo3,
+        ..H4DecoratorWind::default()
+    }));
+    let template = Arc::new(template);
+    let first: &[(&str, &[f32])] = &[("instance_compression_offset", &[-0.0, 2.0, 1.0]), ("instance_data", &[3.0])];
+    let second: &[(&str, &[f32])] = &[("instance_compression_offset", &[5.0, 0.0, 3.0]), ("instance_data", &[9.0])];
+    let set = Arc::new(LevelDecoratorSet::new(Arc::clone(&template), first).unwrap());
+    assert_eq!(set.dynamic.block.as_ref().unwrap().members.len(), 5);
+    assert_eq!(set.gust_slot, Some(1));
+
+    for values in [first, second] {
+        let mut original = ExplicitMaterial::sharing(&template);
+        original.lod = template.lod;
+        original.set_values(values);
+        let material = LevelDecoratorGroup::new(Arc::clone(&set), original, values);
+        let small = FlyingCamera::default().view([640, 360]);
+        let large = FlyingCamera { position: RealPoint3d { x: 4.0, y: 2.0, z: 0.0 }, ..FlyingCamera::default() }.view([1920, 1080]);
+        let mut scene = Scene::default();
+        for (view, time) in [(small, 1.0), (large, 7.5)] {
+            scene.constants.view.time = time;
+            let draw = DrawContext { stage: "test", view: &view, scene: &scene, instance: 0, instances: &[0], mesh: MeshId(0), part: 0, pass: &pass };
+            let original = material.original.draw_block(DECORATOR_ENTRY, &draw).unwrap();
+            assert_eq!(material.draw_block(DECORATOR_ENTRY, &draw).unwrap(), original);
+            let textures = material.draw_textures(DECORATOR_ENTRY, &draw);
+            assert_eq!(textures[0].key, template.textures[0].key);
+            assert_eq!(textures[1].key, gust.key);
+
+            let previous = FRAME_PART_OFF.replace(Some(CAMPAIGN_DECORATORS));
+            let fallback = material.draw_block(DECORATOR_ENTRY, &draw).unwrap();
+            let fallback_textures = material.draw_textures(DECORATOR_ENTRY, &draw);
+            FRAME_PART_OFF.set(previous);
+            assert_eq!(fallback, original);
+            assert_eq!(fallback_textures[1].key, textures[1].key);
+        }
+    }
+}
+
+#[test]
+fn halo3_decorator_groups_use_their_authored_radius_through_portals() {
+    use blam_sim::camera::flying_camera::FlyingCamera;
+    use crate::render::render_visibility::{ClusterVolume, RegionCluster, VisibilityRegionView, cull, cull_with};
+
+    {
+        let mut scene = Scene::default();
+        for center_y in [1.5, 3.5] {
+            let mesh = MeshId(scene.meshes.len() as u32);
+            scene.meshes.push(MeshEntry {
+                desc: MeshDesc {
+                    layout: VertexLayout::plain(),
+                    vertices: Arc::from([]),
+                    indices: Arc::from([]),
+                    parts: Vec::new(),
+                    streams: Vec::new(),
+                    bounds: Aabb { min: [9.0, center_y - 1.0, -1.0], max: [11.0, center_y + 1.0, 1.0] },
+                },
+            });
+            scene.instances.push(Instance {
+                mesh,
+                transform: IDENTITY_TRANSFORM,
+                lighting: InstanceLighting::None,
+                cubemap: None,
+                fade: FadeRange {
+                    distance: Some(DistanceFade::Halo3Decorator { end: 1000.0, radius: 1.0, early_cull: 0.0 }),
+                    ..FadeRange::default()
+                },
+                cluster: Some((0, 0)),
+                tags: DrawableTags::DECORATOR,
+                pick: PickId::NONE,
+            });
+        }
+        let view = FlyingCamera::default().view([1280, 720]);
+        let mut region = VisibilityRegionView {
+            clusters: vec![RegionCluster {
+                cluster: (0, 0),
+                volumes: vec![
+                    ClusterVolume { planes: vec![[0.0, 1.0, 0.0, 0.0]] },  // y <= 0
+                    ClusterVolume { planes: vec![[0.0, -1.0, 0.0, -3.0]] }, // y >= 3
+                ],
+                ..RegionCluster::default()
+            }],
+        };
+        assert_eq!(cull(&scene, &view, Some(&region)).instances, [(0, 1.0), (1, 1.0)], "the generic box sphere intersects both volumes for group 0");
+        let authored = |i| halo3_decorator_sphere(&scene, i);
+        assert_eq!(cull_with(&scene, &view, Some(&region), &authored).instances, [(1, 1.0)]);
+        region.clusters[0].volumes.pop();
+        assert!(cull_with(&scene, &view, Some(&region), &authored).instances.is_empty(), "group 1 enters through the second volume only");
+    }
 }
 
 // ---- from Baboon app/model_preview/next/games/halo3/object_decorators.rs
@@ -847,6 +1086,9 @@ impl MaterialPasses for ClockedDecorator {
         self.inner.lod_biases()
     }
 
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, blam_shade::interface::TextureKind)) {
+        self.inner.animated_images(visit);
+    }
 
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         self.inner.pass(entry, vertex)
@@ -1013,7 +1255,7 @@ pub fn decorator_set_frame(decorators: &[StageDesc], copy: ShaderId, composite: 
         ..full_screen("composite", composite, TargetRef::Ldr, vec![TargetRef::Hdr])
     });
     FrameDesc {
-        targets: vec![target("halo3 albedo", wgpu::TextureFormat::Rgba8Unorm), target("halo3 normal", wgpu::TextureFormat::Rgb10a2Unorm)],
+        targets: vec![target("halo3 albedo", wgpu::TextureFormat::Rgba8UnormSrgb), target("halo3 normal", wgpu::TextureFormat::Rgb10a2Unorm)],
         stages,
         shaders: Vec::new(),
     }

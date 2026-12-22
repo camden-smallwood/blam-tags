@@ -233,6 +233,8 @@ fn shape(curve: FadeCurve, from: f32, to: f32, p: f32) -> f32 {
     let rising = to > from;
     match curve {
         FadeCurve::Linear => from + (to - from) * p,
+        FadeCurve::HaloCePitch if rising => from + (to - from) * p.powf(0.4),
+        FadeCurve::HaloCePitch => to + (from - to) * (1.0 - p).powf(0.4),
         FadeCurve::ReachSqrt | FadeCurve::H2Sqrt if rising => {
             // Entry: floor + (peak − floor)·sqrt(t / (D + 1)), from the
             // current level when it is above the floor.
@@ -1029,7 +1031,18 @@ impl Voice {
     }
 
     fn step(&self, spatial_cents: f32) -> f64 {
-        source_step(self.clip.sample_rate, self.pitch.clamp(self.piece_cents + spatial_cents))
+        let cents = self.piece_cents + spatial_cents;
+        if self.output.law == pan::PanLaw::DirectSound && cents.is_finite() {
+            // CE 0x887142 multiplies by the range's stored reciprocal
+            // before 0x880D92–0x880DD0 truncates to whole Hz. Combining
+            // cents first can lose a Hz (1.5 / 1.75 at 22,050 Hz).
+            let relative = (spatial_cents / 1200.0).exp2() * (-self.piece_cents / 1200.0).exp2().recip();
+            if relative.is_finite() {
+                let hz = self.clip.sample_rate as f32 * relative;
+                return f64::from(hz.clamp(188.0, 191_983.0).trunc()) / f64::from(MIX_RATE);
+            }
+        }
+        source_step(self.clip.sample_rate, self.pitch.clamp(cents))
     }
 
     /// Output frames left at the given spatial pitch (fades included).
@@ -1194,16 +1207,19 @@ impl Voice {
         self.note_reach_resync(mix_frame);
         let [c0, c1] = controls;
         let channels = self.clip.channels.max(1);
-        let lanes = if channels == 1 { 1 } else { 2 };
         let step = self.step(c0.spatial.pitch_cents);
         let fixed = self.fixed_point;
-        let m0 = pan::matrix(lanes, &c0.spatial);
-        let m1 = pan::matrix(lanes, &c1.spatial);
         // The output layout: the stereo reference pans first (two panned
         // lanes); a surround layout keeps the source's channels as lanes and
         // routes them last.
+        let stereo = self.output.layout == OutputLayout::Stereo;
+        let (m0, m1) = if stereo {
+            (pan::stereo_matrix(self.output.law, channels, &c0.spatial), pan::stereo_matrix(self.output.law, channels, &c1.spatial))
+        } else {
+            ([0.0; 2], [0.0; 2])
+        };
         let speakers = self.output.layout.channels();
-        let routes = (self.output.layout != OutputLayout::Stereo).then(|| {
+        let routes = (!stereo).then(|| {
             let a = pan::route_with(self.output, channels, &c0.spatial, c0.rear_gain, &self.pan_from);
             let b = pan::route_with(self.output, channels, &c1.spatial, c1.rear_gain, &self.pan_to);
             let moving = a != b;
@@ -1612,6 +1628,46 @@ mod tests {
         let (dry, wet) = run(true);
         assert_eq!(dry, 0.0);
         assert!(wet > 0.5, "the send stands on its own: {wet}");
+    }
+
+    #[test]
+    fn halo_ce_medium_engine_ranges_use_their_own_directsound_frequencies() {
+        for (natural, expected) in [(1.75f32, 18_900.0), (1.63, 20_291.0)] {
+            let mut body = piece();
+            body.pitch_cents = -1200.0 * natural.log2();
+            let mut v = Voice::new(&body, QueueGeneration(0), clip(16, 22_050));
+            v.set_output(VoiceOutput { layout: OutputLayout::Stereo, law: pan::PanLaw::DirectSound });
+            assert_eq!(v.step(1200.0 * 1.5f32.log2()), expected / f64::from(MIX_RATE));
+        }
+    }
+
+    #[test]
+    fn halo_ce_stereo_renders_directsound_gains_and_fades_both_paths() {
+        use blam_sim::sound::game_sound_spatialization::dsound_amplitude;
+
+        let mut voice = Voice::new(&piece(), QueueGeneration(0), ramp_clip(8, MIX_RATE, 0.5));
+        voice.set_output(VoiceOutput { layout: OutputLayout::Stereo, law: pan::PanLaw::DirectSound });
+        let mut near = controls();
+        near.spatial.spatialized = true;
+        near.spatial.distance = 10.0;
+        let diagonal = std::f32::consts::FRAC_1_SQRT_2;
+        near.spatial.direction = [diagonal, -diagonal, 0.0];
+        near.spatial.wet = 0.5;
+        let mut silent = near;
+        silent.spatial.gain = 0.0;
+
+        let (mut dry, mut wet) = ([0.0; 8], [0.0; 8]);
+        voice.render(&mut dry[..4], &mut wet[..4], 2, [&near, &silent], true, 0);
+        voice.render(&mut dry[4..], &mut wet[4..], 2, [&silent, &silent], true, 2);
+        let gains = [dsound_amplitude(-533), dsound_amplitude(-150)];
+        for (side, gain) in gains.into_iter().enumerate() {
+            assert!((dry[side] - 0.5 * gain).abs() < 1e-5);
+            assert!((dry[2 + side] - 0.501 * 0.5 * gain).abs() < 1e-5);
+            assert_eq!(wet[side], 0.5 * dry[side]);
+            assert_eq!(wet[2 + side], 0.5 * dry[2 + side]);
+        }
+        assert_eq!(dry[4..], [0.0; 4]);
+        assert_eq!(wet[4..], [0.0; 4]);
     }
 
     #[test]

@@ -11,6 +11,8 @@
 //!   and whether they are a mirror (1-ce §2, §8; 3-ce §B, §C);
 //! - per cluster: its sky, planar fog, weather, lens flare marker range and
 //!   mirrors (1-ce §4–§5, §9);
+//! - subcluster bounds and render surface IDs, with the original mesh's
+//!   triangle-to-surface mapping (5-ce §A.3);
 //! - the BSP's fog planes, regions and palette, its weather palette and
 //!   polyhedra, lens flares and markers, and its baked detail objects
 //!   (2-ce §4);
@@ -58,6 +60,7 @@ use crate::scenario::scenario_zone_state::Level;
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_detail_objects_halo1::{DetailObjects, structure_detail_objects_read};
 use crate::structures::structure_runtime_decals_halo1::{Halo1Decals, halo1_decal_inputs_load, halo1_decals};
+use crate::structures::structures_halo1::{Halo1ReceiverBsp, Halo1SurfaceVisibility};
 use crate::tag_files::BackendTags;
 use blam_tags_definitions::runtime::TagReference;
 
@@ -243,6 +246,8 @@ pub struct Halo1BspAssembly {
     pub default_lighting: Option<RenderLighting>,
     pub materials: Vec<Halo1Material>,
     pub clusters: Vec<Halo1Cluster>,
+    pub surface_visibility: Halo1SurfaceVisibility,
+    pub receiver_bsp: Halo1ReceiverBsp,
     pub fog_planes: Vec<Halo1FogPlane>,
     pub fog_regions: Vec<Halo1FogRegion>,
     /// Per `fog palette` entry: a [`Halo1LevelAssembly::fogs`] index.
@@ -453,7 +458,9 @@ pub struct Halo1TransparentKey {
     pub first_person: bool,
     /// `−dot(forward, centroid − camera)`: ascending is farthest first.
     pub z_sort: f32,
-    pub submission: u32,
+    /// The object an effect on the group comes from (its active camouflage);
+    /// 0 for the structure and for an object without one.
+    pub effect_object: u32,
     /// The group carries the cortana-hack byte (with the scenario flag).
     pub cortana: bool,
 }
@@ -463,17 +470,35 @@ pub fn halo1_z_sort(camera: [f32; 3], forward: [f32; 3], centroid: [f32; 3]) -> 
     -(forward[0] * (centroid[0] - camera[0]) + forward[1] * (centroid[1] - camera[1]) + forward[2] * (centroid[2] - camera[2]))
 }
 
-/// The comparator of `rasterizer_transparent_geometry_draw` (MCC
-/// `0x83D720`): `draw before water` first, water next, first person last,
-/// then far to near, then submission order, then cortana-hack groups last.
+/// The comparator of `rasterizer_transparent_geometry_draw`
+/// (`transparent_geometry_group_sorted_indices_cmpfn`, tag_test `0x83D720`):
+/// cortana-hack groups last, then `draw before water` first, water next,
+/// first person last, then far to near.
+///
+/// Of two waters, or two `draw before water` groups, it says that whichever
+/// it is asked about first goes first. That is no order, so a list sorts as
+/// the game's only through the game's own sort,
+/// [`crt_qsort`](blam_tags::sort::crt_qsort).
 pub fn halo1_transparent_order(a: &Halo1TransparentKey, b: &Halo1TransparentKey) -> Ordering {
-    b.draw_before_water
-        .cmp(&a.draw_before_water)
-        .then(b.water.cmp(&a.water))
-        .then(a.first_person.cmp(&b.first_person))
+    if a.cortana != b.cortana {
+        return a.cortana.cmp(&b.cortana);
+    }
+    if a.draw_before_water {
+        return Ordering::Less;
+    }
+    if b.draw_before_water {
+        return Ordering::Greater;
+    }
+    if a.water {
+        return Ordering::Less;
+    }
+    if b.water {
+        return Ordering::Greater;
+    }
+    a.first_person
+        .cmp(&b.first_person)
         .then(a.z_sort.partial_cmp(&b.z_sort).unwrap_or(Ordering::Equal))
-        .then(a.submission.cmp(&b.submission))
-        .then(a.cortana.cmp(&b.cortana))
+        .then(a.effect_object.cmp(&b.effect_object))
 }
 
 impl Halo1LevelAssembly {
@@ -1084,6 +1109,11 @@ pub fn halo1_level_assembly_with(level: &Level, p: &BackendTags, options: &Halo1
         let root = tag.root();
         let materials = materials_read(&mut reader, &root);
         let clusters = clusters_read(&root);
+        let surface_visibility = Halo1SurfaceVisibility::read(&root).unwrap_or_else(|e| {
+            reader.warnings.push(format!("bsp {}: reading structure surface visibility: {e}", b.index));
+            Halo1SurfaceVisibility::default()
+        });
+        let receiver_bsp = level.collision.bsp(b.index).map_or_else(Halo1ReceiverBsp::default, |c| Halo1ReceiverBsp::read(&root, c));
         let (fog_planes, fog_regions, fog_palette) = fog_tables_read(&mut reader, &root);
         let (mut weather_palette, weather_polyhedra) = weather_palette_read(&root);
         // Each entry's `wind` tag (§D.1.6).
@@ -1104,6 +1134,8 @@ pub fn halo1_level_assembly_with(level: &Level, p: &BackendTags, options: &Halo1
             default_lighting: lighting.default_lighting,
             materials,
             clusters,
+            surface_visibility,
+            receiver_bsp,
             fog_planes,
             fog_regions,
             fog_palette,
@@ -1179,10 +1211,30 @@ mod tests {
 
     #[test]
     fn the_transparent_sort_puts_water_after_draw_before_water_and_far_first() {
-        let key = |draw_before_water, water, z_sort, submission| Halo1TransparentKey { draw_before_water, water, first_person: false, z_sort, submission, cortana: false };
-        let mut list = [key(false, false, 5.0, 0), key(false, true, 9.0, 1), key(true, false, 9.0, 2), key(false, false, -3.0, 3)];
-        list.sort_by(halo1_transparent_order);
-        assert_eq!(list.map(|k| k.submission), [2, 1, 3, 0]);
+        let key = |draw_before_water, water, z_sort| Halo1TransparentKey { draw_before_water, water, first_person: false, z_sort, effect_object: 0, cortana: false };
+        // The game sorts a list of indices.
+        let sorted = |keys: &[Halo1TransparentKey]| {
+            let mut order: Vec<usize> = (0..keys.len()).collect();
+            blam_tags::sort::crt_qsort(&mut order, |&a, &b| halo1_transparent_order(&keys[a], &keys[b]));
+            order
+        };
+        let list = [key(false, false, 5.0), key(false, true, 9.0), key(true, false, 9.0), key(false, false, -3.0)];
+        assert_eq!(sorted(&list), [2, 1, 3, 0]);
+        // Two waters are never ordered by depth: alone they change places,
+        // whichever is nearer.
+        let (near, far) = (key(false, true, 9.0), key(false, true, -9.0));
+        assert_eq!(sorted(&[near, far]), [1, 0]);
+        assert_eq!(sorted(&[far, near]), [1, 0]);
+        // What draws after them decides too: queued before them, it changes
+        // places with the last water first, and the waters keep their order.
+        let glass = key(false, false, 0.0);
+        assert_eq!(sorted(&[near, far, glass]), [1, 0, 2]);
+        assert_eq!(sorted(&[glass, near, far]), [1, 2, 0]);
+        // The cortana hack goes before every other rule, and the first
+        // person's groups after the world's.
+        let hacked = Halo1TransparentKey { cortana: true, ..key(true, false, -9.0) };
+        let hand = Halo1TransparentKey { first_person: true, ..key(false, false, -9.0) };
+        assert_eq!(sorted(&[hacked, hand, glass]), [2, 1, 0]);
         // Behind the camera sorts first: z_sort = −dot(forward, centroid − camera).
         assert_eq!(halo1_z_sort([0.0; 3], [1.0, 0.0, 0.0], [10.0, 0.0, 0.0]), -10.0);
     }

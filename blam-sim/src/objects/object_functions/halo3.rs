@@ -29,6 +29,7 @@
 //! in it or holding it, devices where their groups leave them, a few seconds
 //! of game time gone (an equipment's `age` has run out).
 
+use crate::items::equipment::{EquipmentCharge, mine_death, mine_timeout};
 use crate::objects::object_functions::read::{FunctionValues, TypeExporter};
 use crate::tag_files::tag_fields::{elements, object_block};
 use crate::math::random_math::{high16_over_65535, lcg_step};
@@ -396,8 +397,21 @@ const WEAPON_REST: &[(&str, f32)] = &[
 
 /// `equipment_compute_function_value` (Ares `items/equipment.cpp:460`):
 /// `age` is the seconds since creation over the birth period, run out at
-/// rest. `death` only a proximity mine claims, once used.
+/// rest. `death` only a proximity mine claims
+/// ([`Halo3TypeExports::mine_timeout`]).
 const EQUIPMENT_REST: &[(&str, f32)] = &[("age", 1.0)];
+
+/// What Reach's exporter adds (Sapien 0x14112B2A0): the equipment's own
+/// ([`Halo3TypeExports::charge`]).
+const REACH_EQUIPMENT_EXTRA: &[(&str, f32)] = &[("on", 0.0), ("energy", 0.0), ("energy_burned", 0.0)];
+
+/// Halo 4's and H2A's (H4 Sapien 0x141273670, H2A Sapien 0x1412529D0):
+/// Reach's and the height of a jet pack nobody wears.
+const HALO4_EQUIPMENT_EXTRA: &[(&str, f32)] = &[("on", 0.0), ("energy", 0.0), ("energy_burned", 0.0), ("jetpack_height", 0.0)];
+
+/// Halo 4's and H2A's item part (H4 Sapien 0x141280910, H2A Sapien
+/// 0x141281450): 1 while a unit's inventory holds it.
+const HALO4_ITEM_REST: &[(&str, f32)] = &[("in_inventory", 0.0)];
 
 /// `device_compute_function_value` (Ares `devices/devices.cpp:439`) for a
 /// device standing still at its groups' values: `position`, `power`,
@@ -437,20 +451,129 @@ pub struct Halo3TypeExports {
     /// (`weapon_new`: `min(rounds total initial, rounds loaded maximum)`)
     /// and the maximum.
     pub magazines: [Option<(i32, i32)>; 2],
+    /// An equipment's proximity mine: its `self destruct time`.
+    pub mine_timeout: Option<f32>,
+    /// From Reach on, an equipment's energy lying where it was placed.
+    pub charge: Option<EquipmentCharge>,
+}
+
+/// The damage state a gen3 game's object exporter reads. From Reach on, the
+/// primary shield and the last eligible active shield can be different
+/// sections.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct DamageExports {
+    pub(crate) body: bool,
+    pub(crate) shield: bool,
+    pub(crate) shield_capacity: bool,
+    pub(crate) active_shield: bool,
+    pub(crate) active_shield_after_death: bool,
+    pub(crate) cannot_die: bool,
+}
+
+impl DamageExports {
+    /// Halo 3 and ODST read `new damage info`; Reach, Halo 4 and H2A read the
+    /// inline `damage info` and leave the older block alone.
+    pub(crate) fn read(game: GameFamily, model: Option<&TagFile>) -> Self {
+        let Some(model) = model else {
+            return Self::default();
+        };
+        match game {
+            GameFamily::Reach | GameFamily::Halo4 => Self::of_sections(model),
+            GameFamily::Halo1 | GameFamily::Halo2 | GameFamily::Halo3 => Self::of_body_and_shield(model),
+        }
+    }
+
+    /// `object_initialize_vitality` (Ares `damage.cpp:636`): one maximum for
+    /// the body and one for the shield. Depletion takes both, and asks no
+    /// flag first (H3 Sapien 0x14099AE00, ODST Sapien 0x140A3A960).
+    fn of_body_and_shield(model: &TagFile) -> Self {
+        let damage = elements(model.root(), "new damage info").first().copied();
+        let has_vitality = |field: &str, holder: &str| {
+            damage
+                .and_then(|damage| damage.read_real(field).or_else(|| damage.descend(holder).and_then(|s| s.read_real(field))))
+                .is_some_and(|maximum| maximum > 0.0)
+        };
+        let shield = has_vitality("maximum shield vitality", "shield");
+        Self {
+            body: has_vitality("maximum vitality", "body"),
+            shield,
+            shield_capacity: shield,
+            active_shield: shield,
+            active_shield_after_death: false,
+            cannot_die: false,
+        }
+    }
+
+    /// Reach Sapien: the primary shield 0x1410F5CA0, the body 0x1410F5B70,
+    /// the shield 0x1410F5F70, the active shield 0x1410F58A0; death
+    /// 0x1410F56E0 → 0x141173BE0, refused by 0x1411750C0.
+    ///
+    /// H4 360 `object_get_damage_info` 0x82964588 uses the inline struct at
+    /// model +256. Its legacy block is read only by the separate `_old`
+    /// accessor (0x84BCA690). Creation (0x84B43360, 0x84B38F48) initializes
+    /// every section to one, disables `starts inactive` sections, then writes
+    /// the primary body and shield to one only for positive initial capacity.
+    fn of_sections(model: &TagFile) -> Self {
+        use crate::tag_files::tag_fields::has_flag;
+
+        let Some(info) = model.root().descend("damage info") else {
+            return Self::default();
+        };
+        let maximum = info.read_real("maximum vitality").unwrap_or(0.0);
+        if maximum.is_nan() || maximum <= 0.0 {
+            return Self::default();
+        }
+        let sections = elements(info, "damage sections");
+        let has_material = |section: blam_tags::TagStruct<'_>| {
+            section.read_string_id("shield material name").is_some_and(|name| !name.is_empty())
+        };
+        let has_capacity = |section: blam_tags::TagStruct<'_>| {
+            section.read_real("vitality percentage").unwrap_or(0.0) > 0.0
+        };
+        let enabled = |section| !has_flag(section, "flags", "starts inactive");
+        let primary = sections.iter().position(|&section| has_material(section));
+        let shield_capacity = primary.is_some_and(|i| has_capacity(sections[i]));
+        let is_active_shield = |section| has_material(section) && has_capacity(section) && enabled(section);
+        Self {
+            body: sections.first().copied().is_some_and(has_capacity),
+            shield: shield_capacity && primary.is_some_and(|i| enabled(sections[i])),
+            shield_capacity,
+            active_shield: sections.iter().copied().any(is_active_shield),
+            // Body depletion also clears the primary shield and the sections
+            // flagged to take full damage when the object dies (H4 360
+            // 0x84B259F0, Reach Sapien 0x141169B40).
+            active_shield_after_death: sections.iter().copied().enumerate().any(|(i, section)| {
+                i != 0 && Some(i) != primary && is_active_shield(section)
+                    && !has_flag(section, "flags", "takes full dmg when object dies")
+            }),
+            cannot_die: has_flag(info, "flags", "cannot die from damage"),
+        }
+    }
+
+    pub(crate) fn value(self, name: &str, alive: bool) -> Option<f32> {
+        let on = match name {
+            "alive" => alive,
+            "body_vitality" => alive && self.body,
+            "shield_vitality" => alive && self.shield,
+            "active_shield_vitality" if alive => self.active_shield,
+            "active_shield_vitality" => self.active_shield_after_death,
+            // H4 360 0x82BD95E0, string 0x2AF, and Reach Sapien 0x1410797D0:
+            // no capacity means no depletion.
+            "shield_depleted" => self.shield_capacity && !(alive && self.shield),
+            _ => return None,
+        };
+        Some(f32::from(u8::from(on)))
+    }
 }
 
 impl Halo3TypeExports {
     /// For `object` of `game` (its group decides the parts) and its `model`.
     pub fn of(game: GameFamily, object: &TagFile, model: Option<&TagFile>) -> Self {
+        Self::with_damage(game, object, model, DamageExports::read(game, model))
+    }
+
+    fn with_damage(game: GameFamily, object: &TagFile, model: Option<&TagFile>, damage: DamageExports) -> Self {
         let kind = Halo3Kind::of_group(object.header.group_tag);
-        let damage = model.and_then(|model| elements(model.root(), "new damage info").first().copied());
-        // Halo 3 holds the maximums in the damage info itself; Reach and
-        // Halo 4 in its `body` and `shield` structs.
-        let vitality = |field: &str, holder: &str| {
-            damage
-                .and_then(|damage| damage.read_real(field).or_else(|| damage.descend(holder).and_then(|s| s.read_real(field))))
-                .unwrap_or(0.0)
-        };
         let powered_seats = object_block(object, "powered seats").map_or(0, |holder| elements(holder, "powered seats").len());
         let magazines = object_block(object, "magazines").map(|holder| elements(holder, "magazines")).unwrap_or_default();
         let magazine = |index: usize| {
@@ -462,11 +585,13 @@ impl Halo3TypeExports {
         Self {
             game,
             kind,
-            has_body: vitality("maximum vitality", "body") > 0.0,
-            has_shield: vitality("maximum shield vitality", "shield") > 0.0,
+            has_body: damage.body,
+            has_shield: damage.shield,
             variants: model.map_or(0, |model| elements(model.root(), "variants").len()),
             powered_seats,
             magazines: [magazine(0), magazine(1)],
+            mine_timeout: (kind == Halo3Kind::Equipment).then(|| mine_timeout(object)).flatten(),
+            charge: (kind == Halo3Kind::Equipment).then(|| EquipmentCharge::of_loose(game, object, REST_SECONDS)).flatten(),
         }
     }
 
@@ -479,6 +604,9 @@ impl Halo3TypeExports {
         if self.kind.is_unit() {
             tables.push(UNIT_REST);
         }
+        if self.game == GameFamily::Halo4 && matches!(self.kind, Halo3Kind::Weapon | Halo3Kind::Equipment) {
+            tables.push(HALO4_ITEM_REST);
+        }
         match self.kind {
             Halo3Kind::Biped => {
                 tables.push(BIPED_REST);
@@ -488,7 +616,14 @@ impl Halo3TypeExports {
             }
             Halo3Kind::Vehicle => tables.push(VEHICLE_REST),
             Halo3Kind::Weapon => tables.push(WEAPON_REST),
-            Halo3Kind::Equipment => tables.push(EQUIPMENT_REST),
+            Halo3Kind::Equipment => {
+                tables.push(EQUIPMENT_REST);
+                match self.game {
+                    GameFamily::Reach => tables.push(REACH_EQUIPMENT_EXTRA),
+                    GameFamily::Halo4 => tables.push(HALO4_EQUIPMENT_EXTRA),
+                    GameFamily::Halo3 | GameFamily::Halo1 | GameFamily::Halo2 => {}
+                }
+            }
             Halo3Kind::Creature => tables.push(CREATURE_REST),
             _ => {}
         }
@@ -526,6 +661,9 @@ impl Halo3TypeExports {
             "secondary_ammunition" if self.kind == Halo3Kind::Weapon => ammunition(self.magazines[1]),
             "primary_ammunition_ones" if self.kind == Halo3Kind::Weapon => primary_rounds.map_or(0.0, |r| r.rem_euclid(10) as f32 * 0.1),
             "primary_ammunition_tens" if self.kind == Halo3Kind::Weapon => primary_rounds.map_or(0.0, |r| (r / 10).rem_euclid(10) as f32 * 0.1),
+            "on" => self.charge?.on,
+            "energy" => self.charge?.energy,
+            "energy_burned" => self.charge?.burned,
             _ => return None,
         })
     }
@@ -544,6 +682,11 @@ impl TypeExporter for Halo3TypeExports {
                 // unit powers.
                 return (seat < self.powered_seats).then_some(0.0);
             }
+        }
+        if name == "death"
+            && let Some(timeout) = self.mine_timeout
+        {
+            return Some(mine_death(timeout, REST_SECONDS));
         }
         let claimed = self.tables().into_iter().flat_map(|table| table.iter()).find(|(export, _)| *export == name)?;
         Some(self.own(name).unwrap_or(claimed.1).clamp(0.0, 1.0))
@@ -587,8 +730,47 @@ pub fn halo3_rest_inputs(object: u32, variant: Option<(usize, usize)>, device: O
 pub fn read_gen3_object_functions(game: GameFamily, object: &TagFile, model: Option<&TagFile>) -> Option<crate::objects::object_functions::ObjectFunctions> {
     let mut functions = crate::objects::object_functions::read_object_functions(object, model)?;
     functions.rules = crate::objects::object_functions::FunctionRules::FirstOfNameAnswers;
-    functions.exports = Some(std::sync::Arc::new(Halo3TypeExports::of(game, object, model)));
+    let damage = DamageExports::read(game, model);
+    functions.exports = Some(std::sync::Arc::new(Gen3TypeExports {
+        common: Halo3TypeExports::with_damage(game, object, model, damage),
+        damage,
+    }));
     Some(functions)
+}
+
+/// The damage state refines the common gen3 rest values, for the names the
+/// game claims. Standalone users can still construct the public common
+/// exporter as before.
+#[derive(Debug)]
+struct Gen3TypeExports {
+    common: Halo3TypeExports,
+    damage: DamageExports,
+}
+
+impl TypeExporter for Gen3TypeExports {
+    fn idle(&self, name: &str) -> Option<f32> {
+        let rest = self.common.idle(name)?;
+        Some(self.damage.value(name, true).unwrap_or(rest))
+    }
+}
+
+/// For tests: make function `at` of `functions` run up from 0 to 1 over each
+/// second of the clock (`slide`), on for the second's later half.
+/// The table's bytes keep it to within 0.004 of that, so it starts as far
+/// past its wrap: at a whole second it has always begun again.
+#[cfg(any(test, feature = "test-support"))]
+pub fn blink_test_function(functions: &mut crate::objects::object_functions::ObjectFunctions, at: usize) {
+    use blam_tags::tag_function::{FunctionEncoding, FunctionType, H2Function, h2::PERIODIC_FUNCTION_NAMES};
+    let slide = PERIODIC_FUNCTION_NAMES.iter().position(|name| *name == "slide").expect("a slide");
+    let mut function = H2Function::new(FunctionType::Periodic);
+    function.set_function_index(0, slide as u8).expect("a periodic function");
+    let (frequency, _) = function.periodic_frequency_phase(0).expect("a periodic function");
+    function.set_periodic_frequency_phase(0, frequency, 0.004).expect("a periodic function");
+    function.set_clamp_range(0.0, 1.0).expect("a scalar function");
+    let parsed = blam_tags::TagFunction::parse_encoded(FunctionEncoding::H2, &function.to_bytes()).expect("a slide parses");
+    let function = &mut functions.functions[at];
+    function.function = std::sync::Arc::new(parsed);
+    function.min_value = 0.5;
 }
 
 /// For tests outside this module: an object of group `group` (its powered
@@ -626,6 +808,8 @@ pub fn halo3_test_functions(group: [u8; 4], powered_seats: usize, functions: &[(
             variants: 1,
             powered_seats,
             magazines: [None, None],
+            mine_timeout: None,
+            charge: None,
         })),
     }
 }

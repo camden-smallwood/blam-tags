@@ -23,12 +23,14 @@
 //!   `AIL_calculate_3D_channel_levels`); the game then sets the LFE level
 //!   itself: 0.1, 0 for `bypass lfe`, the LFE alone for `send to lfe`
 //!   ([`PanLaw::Halo2Miles`]).
-//! - **Halo CE, ODST and anything unnamed:** equal-power pairwise panning
+//! - **Halo CE:** DirectSound's MultiPan3D panner, including on stereo
+//!   ([`PanLaw::DirectSound`]).
+//! - **ODST and anything unnamed:** equal-power pairwise panning
 //!   around the ring, no center, no LFE.
 //!
 //! The ring law where the native one lives outside the game's executable
-//! (Reach's X3DAudio, Halo 2's Miles `mss32.dll`, Halo CE's DirectSound
-//! `dsound.dll`) stays equal-power pairwise: labelled, not measured.
+//! and has not been traced (Reach's X3DAudio, Halo 2's Miles `mss32.dll`)
+//! stays equal-power pairwise.
 //!
 //! # Halo CE and Halo 2: where the speaker matrix is made
 //!
@@ -39,9 +41,8 @@
 //!   "CE"). DirectSound has no per-speaker gain call: a 3D buffer's speaker
 //!   gains are made inside `dsound.dll` from the listener and buffer
 //!   positions and the speaker configuration, and a 2D buffer has only
-//!   `SetPan` (stereo). So there is no game-side matrix to read; the law is
-//!   DirectSound's (no database of the Windows `dsound.dll` here), and the
-//!   preview keeps equal-power pairwise panning as the labelled reference.
+//!   `SetPan` (stereo). The preview uses the MultiPan3D gains traced in
+//!   `dsound.dll` ([`directsound_speaker_gains`]).
 //! - **Halo 2 (Miles).** Not entirely inside `mss32.dll`. `halo2_tag_test`
 //!   `0x5D1EF0` asks Miles for the eight levels of a positioned voice
 //!   (`AIL_calculate_3D_channel_levels`, the listener and voice positions;
@@ -178,9 +179,9 @@ pub fn matrix(source_channels: u16, spatial: &VoiceSpatial) -> [f32; 2] {
     }
 }
 
-/// How a title pans a mono spatial source over a layout with rear speakers
-/// (the stereo reference keeps [`matrix`]'s equal-power law for every
-/// title, Wwise voices reaching it through [`wwise_pan_direction`]).
+/// How a title pans a mono spatial source. The stereo reference uses
+/// [`matrix`] except for DirectSound; Wwise voices
+/// reach [`matrix`] through [`wwise_pan_direction`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PanLaw {
     /// Equal-power panning between the two ring speakers either side of
@@ -209,9 +210,9 @@ pub enum PanLaw {
     /// becomes whatever algorithm the game asks for (`dsound.dll`
     /// `Create3dObject` `0x180050E80`, "Replaced unsupported 3D algorithm
     /// … with MultiPan3D"; the game has no per-speaker call of its own,
-    /// `0x880BB0`). The azimuth only, elevation ignored; within 2.5 units
-    /// part of the power goes to the opposite side; pairwise by a tangent
-    /// law between the device's speaker angles; the LFE never picked
+    /// `0x880BB0`). The azimuth uses a tangent law between the device's
+    /// speaker angles; within 2.5 units horizontally part of the power goes
+    /// to the opposite side
     /// (blam-sim [`dsound_pan_gains`](blam_sim::sound::game_sound_spatialization::dsound_pan_gains)).
     DirectSound,
     /// Reach: X3DAudio's matrix (`0x1405BB790` fills the emitter and calls
@@ -639,7 +640,7 @@ pub fn speaker_gains_with(layout: OutputLayout, law: PanLaw, direction: [f32; 3]
 /// in the layout's channel order, which is the device's
 /// WAVEFORMATEXTENSIBLE order for the matching channel mask.
 pub fn directsound_speaker_gains(layout: OutputLayout, direction: [f32; 3], distance: f32) -> [f32; MAX_MIX_CHANNELS] {
-    use blam_sim::sound::game_sound_spatialization::dsound_pan_gains;
+    use blam_sim::sound::game_sound_spatialization::dsound_pan_gains_iter;
     let mask = match layout {
         OutputLayout::Stereo => 0x3,
         OutputLayout::Quad => 0x33,
@@ -650,10 +651,20 @@ pub fn directsound_speaker_gains(layout: OutputLayout, direction: [f32; 3], dist
     let d = if distance.is_finite() && distance >= 0.0 { distance } else { 1.0e6 };
     let local = [direction[0] * d, direction[1] * d, direction[2] * d];
     let mut gains = [0.0; MAX_MIX_CHANNELS];
-    for (slot, g) in gains.iter_mut().zip(dsound_pan_gains(local, mask)) {
+    for (slot, g) in gains.iter_mut().zip(dsound_pan_gains_iter(local, mask)) {
         *slot = g;
     }
     gains
+}
+
+/// The stereo reference's gains, including Halo CE's mono 3D buffers.
+pub(crate) fn stereo_matrix(law: PanLaw, channels: u16, spatial: &VoiceSpatial) -> [f32; 2] {
+    if law == PanLaw::DirectSound && channels == 1 && spatial.spatialized && speaker_levels(spatial).is_none() {
+        let [left, right, ..] = directsound_speaker_gains(OutputLayout::Stereo, spatial.direction, spatial.distance);
+        [left, right]
+    } else {
+        matrix(channels, spatial)
+    }
 }
 
 /// Halo 2's LFE rule on a mono voice's speaker gains (`0x5D3510`, its mode
@@ -894,7 +905,7 @@ pub fn route_with(output: VoiceOutput, source_channels: u16, spatial: &VoiceSpat
     let m = if channels == 1 && spatial.spatialized && output.law == PanLaw::Wwise {
         wwise_stereo_gains(spatial.direction)
     } else {
-        matrix(if channels == 1 { 1 } else { 2 }, spatial)
+        stereo_matrix(output.law, channels, spatial)
     };
     match channels {
         1 => {

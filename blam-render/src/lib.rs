@@ -3,6 +3,10 @@
 //! `render_methods`, `gpu_particle`, `effects`, `cubemaps`, `sky_atm`, `decorators`, `structures`, `interface`, `main`
 //! (screenshots) and `cache`; the shot harness is behind `test-support`.
 
+// Whether a draw is `Send` and `Sync` is asked through wgpu's whole device, which goes past the default of 128 with
+// the graphics features a host can turn on.
+#![recursion_limit = "256"]
+
 pub mod ai;
 pub mod cache;
 pub mod cubemaps;

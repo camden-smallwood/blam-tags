@@ -85,7 +85,7 @@ use crate::render::render_mesh::MeshId;
 use crate::render::render_mesh::MeshPart;
 use crate::render::render_mesh::PartKind;
 use crate::render::render_instance::PickId;
-use crate::render::render_scene::Scene;
+use crate::render::render_scene::{ObjectSortPose, Scene};
 use crate::render::render_mesh::SortPoint;
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_stages::ClearValues;
@@ -155,6 +155,7 @@ pub fn object_vertices(vertices: &[RenderModelVertex]) -> Result<Vec<u8>, String
 /// An object preview's model as a scene of CE pass materials.
 pub struct CeObjectScene {
     pub scene: Scene,
+    sort_pose: Option<Arc<ObjectSortPose>>,
     /// Each scene material, with the preview material it draws.
     pub materials: Vec<(usize, Arc<CePassMaterial>)>,
     pub notes: Vec<String>,
@@ -296,13 +297,16 @@ fn build_object_scene(frame: &ModelGpuFrame, features: Option<&CeSpriteSlots>) -
             materials.push((index, material));
             if is_transparent { built.1.push(id) } else { built.0.push(id) }
         }
-        if !built.0.is_empty() || !built.1.is_empty() {
+        // Passes that are all switched off (a shield the camo hides) still
+        // take the material's place: it draws nothing.
+        let has_passes = !(opaque_passes.is_empty() && resolved.dx9_layers[Dx9Layer::Transparent as usize].is_empty());
+        if has_passes {
             by_preview.insert(index, built);
         }
     }
     let points = sort_points(&frame.preview);
-    let bones = frame.bones.as_ref().map(|bones| bones.as_slice());
     let mut parts = Vec::new();
+    let mut sort_nodes = Vec::new();
     let mut left_out = 0;
     for &batch_index in &frame.visible_batches {
         let Some(batch) = frame.preview.batches.get(batch_index) else { continue };
@@ -318,13 +322,15 @@ fn build_object_scene(frame: &ModelGpuFrame, features: Option<&CeSpriteSlots>) -
             sort,
         };
         parts.extend(opaque.iter().map(|&material| part(material, PartKind::Opaque, None)));
+        sort_nodes.resize(parts.len(), None);
         if !transparent.is_empty() {
-            let point = match batch.sort_position {
-                Some(sort) => blam_sim::render::render_view::posed_on(sort.node, sort.point, [0.0; 3], bones).0,
-                None => points.get(batch_index).map_or(frame.camera.center, |(point, _)| *point),
+            let (point, node) = match batch.sort_position {
+                Some(sort) => (sort.point, Some(sort.node)),
+                None => (points.get(batch_index).map_or(frame.camera.center, |(point, _)| *point), None),
             };
             let sort = Some(SortPoint { position: point, farther: 0.0, plane: None });
             parts.extend(transparent.iter().map(|&material| part(material, PartKind::Transparent, sort)));
+            sort_nodes.resize(parts.len(), node);
         }
     }
     if parts.is_empty() && left_out > 0 {
@@ -356,7 +362,7 @@ fn build_object_scene(frame: &ModelGpuFrame, features: Option<&CeSpriteSlots>) -
     };
     let bounds = Aabb { min: frame.preview.bounds_min, max: frame.preview.bounds_max };
     let mesh = MeshDesc { layout, vertices: Arc::from(vertices), indices: Arc::from(frame.preview.indices.as_slice()), parts, streams: Vec::new(), bounds };
-    let scene = Scene {
+    let mut scene = Scene {
         meshes: vec![MeshEntry { desc: mesh }],
         instances: vec![Instance {
             mesh: MeshId(0),
@@ -374,7 +380,8 @@ fn build_object_scene(frame: &ModelGpuFrame, features: Option<&CeSpriteSlots>) -
         bounds,
         moving: Default::default(),
     };
-    Ok(CeObjectScene { scene, materials, notes, sprites: None, flares: None })
+    let sort_pose = scene.pose_sort_points(0, sort_nodes, frame.bones.clone());
+    Ok(CeObjectScene { scene, sort_pose, materials, notes, sprites: None, flares: None })
 }
 
 impl CeObjectScene {
@@ -429,7 +436,12 @@ impl CeObjectScene {
     /// [`Self::bake`] with `points` in place of the frame's point lights
     /// (`CePointBinds::now`: the effects' lights with the object's).
     fn bake_lit(&self, frame: &ModelGpuFrame, points: Option<&[[[f32; 4]; CE_POINT_LIGHT_ROWS]]>) {
+        if let Some(pose) = &self.sort_pose {
+            pose.bake(frame.bones.clone());
+        }
         let points = points.unwrap_or(frame.ce.points.as_slice());
+        let light_direct = || frame.light_follows_camera.then(|| frame.dx9_object_light().map(|value| -value));
+        let shared_light = (self.materials.len() > 1 && !crate::render::render::frame_caches_off("campaign_object_view")).then(light_direct);
         for (index, material) in &self.materials {
             let object = frame.preview.materials.get(*index).map_or(0, |known| known.object);
             material.set_object(CeObjectValues {
@@ -439,8 +451,9 @@ impl CeObjectScene {
                 functions: frame.function_values_of(*index).cloned(),
                 time: Some(frame.time),
                 active_camo: frame.active_camo,
-                light_direct: frame.light_follows_camera.then(|| frame.dx9_object_light().map(|value| -value)),
+                light_direct: shared_light.unwrap_or_else(light_direct),
                 points: points.get(usize::from(object)).copied().unwrap_or_default(),
+                level_points: None,
                 lighting: None,
                 sky: false,
                 object_functions: None,

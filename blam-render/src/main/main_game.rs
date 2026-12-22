@@ -23,7 +23,7 @@ use blam_sim::tag_files::BackendTags;
 use blam_tags::TagFile;
 use blam_tags::game::GameId;
 
-use crate::render::render_structure::{LevelScene, build_level_scene_with, build_odst_level_scene};
+use crate::render::render_structure::{LevelScene, build_halo3_level_scene_through, build_level_scene};
 use blam_sim::scenario::scenario_level_assembly_odst::{
     OdstLevelAssembly, odst_level_assembly_with,
 };
@@ -59,7 +59,8 @@ pub struct LoadedLevel {
     pub scene: Arc<LevelScene>,
     pub selection: Option<BspSelection>,
     pub elapsed: Duration,
-    /// Tags read, in order.
+    /// Tags read, as `group:path`: the level's in order, then each tag the
+    /// scene's own readers asked for.
     pub reads: Vec<String>,
     /// An ODST level's own: its vision mode and VISR classes (O-E).
     pub odst: Option<OdstLoaded>,
@@ -235,13 +236,17 @@ fn load_with_placements(
     // The game frame's assembly (every builder: object lighting, decals,
     // decorators), materials and layers are read and translated here, on
     // the worker.
-    let source = LevelSource { tags_root, game, definitions_root, kit_root, host: host.clone() };
+    // The scene's readers open the store for themselves: through this host
+    // they read the provider's copies too (the edited scenario above all), so
+    // the dressing is of the same tags as the level.
+    let documents = provider.share_documents();
+    let source = LevelSource { tags_root, game, definitions_root, kit_root, host: host.for_load(documents.clone()) };
     let (assembly, mut scene, odst) = if level.scenario.game == GameId::Halo3Odst {
         // ODST (O-E): ODST's assembly over what the scenario places.
         let warnings = Vec::new();
         let odst = odst_level_assembly_with(&level, &provider, &AssemblyOptions::default());
         timings.step("odst level assembly (engine)");
-        let scene = build_odst_level_scene(&level, &source, &odst);
+        let scene = build_halo3_level_scene_through(&level, &source, &odst.assembly, Some(&odst), &provider);
         timings.step("scene build and dressing");
         let OdstLevelAssembly { assembly, vision_mode, visr_classes } = odst;
         (Some(assembly), scene, Some(OdstLoaded { vision_mode, visr_classes, warnings }))
@@ -252,7 +257,9 @@ fn load_with_placements(
         timings.step("scene build and dressing");
         (None, scene, None)
     } else if matches!(level.scenario.game, GameId::Halo4 | GameId::Halo2Amp) {
-        let scene = crate::render::views::render_player_view_halo4::build_halo4_level_scene(&level, &source, &LevelH4Host(host));
+        let scene = crate::render::views::render_player_view_halo4::build_halo4_level_scene_through(
+            &level, &source, &LevelH4Host(source.host.clone()), &mut provider,
+        );
         timings.step("scene build and dressing");
         (None, scene, None)
     } else if level.scenario.game == GameId::Halo2 {
@@ -276,7 +283,10 @@ fn load_with_placements(
             halo3_level_assembly_with_objects(&level, &provider, &AssemblyOptions::default(), Some(Arc::new(objects)))
         });
         timings.step("halo3 level assembly (engine)");
-        let scene = build_level_scene_with(&level, assembly.as_ref().map(|a| (&source, a)));
+        let scene = match &assembly {
+            Some(assembly) => build_halo3_level_scene_through(&level, &source, assembly, None, &provider),
+            None => build_level_scene(&level),
+        };
         timings.step("scene build and dressing");
         (assembly, scene, None)
     };
@@ -302,6 +312,8 @@ fn load_with_placements(
     if let Some(ce) = &scene.ce {
         steps.extend_from_slice(&ce.timings);
     }
+    let mut reads = provider.take_reads();
+    reads.extend(documents.finish());
     Ok(Arc::new(LoadedLevel {
         id: NEXT_LEVEL_ID.fetch_add(1, Ordering::Relaxed),
         level,
@@ -309,13 +321,13 @@ fn load_with_placements(
         scene,
         selection,
         elapsed: started.elapsed(),
-        reads: provider.take_reads(),
+        reads,
         odst,
         steps,
         spawn,
         subjects,
         ai_shapes,
-        source,
+        source: LevelSource { host, ..source },
         memo: Default::default(),
     }))
 }

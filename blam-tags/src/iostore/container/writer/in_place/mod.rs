@@ -387,6 +387,8 @@ impl<'a> InPlaceTarget<'a> {
         failure: Option<DuplicateFailurePoint>,
         validate: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        // A `.utoc` that cannot be replaced is refused before the `.ucas` grows.
+        atomic::write_target(self.utoc_path)?;
         append_ucas_items(&self.ucas_path(), &plan.items)?;
         let inject = |point: DuplicateFailurePoint, what: &'static str| {
             if failure == Some(point) { Err(IoStoreError::Package(what)) } else { Ok(()) }

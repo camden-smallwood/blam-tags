@@ -204,17 +204,11 @@ pub fn run(ctx: &CliContext, request: ImportRequest<'_>) -> Result<()> {
     };
 
     let bytes = tag
-        .write_to_bytes()
+        .write_atomic_bytes()
         .map_err(|e| anyhow!("the built tag would not serialise: {e}"))?;
-    blam_tags::TagFile::read_from_bytes(&bytes)
-        .map_err(|e| anyhow!("the built tag would not parse back: {e}"))?;
-
-    if let Some(parent) = out.parent()
-        && !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
-    std::fs::write(&out, &bytes)
+    // The output is often a tag that is already there. This reads the new one
+    // back before it takes that one's place.
+    tag.write_atomic_from_bytes(&out, &bytes)
         .with_context(|| format!("failed to write {}", out.display()))?;
     println!("wrote {} ({} bytes)", out.display(), bytes.len());
     Ok(())

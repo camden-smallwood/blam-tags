@@ -41,7 +41,7 @@ use blam_tags_definitions::runtime::fold;
 
 use crate::geometry::geometry_sampling::read_tag;
 use crate::physics::bsp2d::{PROJECTION_AXES, projection_axis};
-use crate::physics::collision_bsp::{CollisionBspModel, CollisionTestFlags};
+use crate::physics::collision_bsp::{CollisionBspModel, CollisionSurface, CollisionTestFlags};
 use crate::physics::collisions::BspCollision;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
@@ -132,6 +132,86 @@ pub struct DecalSprite {
     pub registration: [f32; 2],
 }
 
+/// What a decal's size is worked out from: its bitmap's sprites and images.
+/// Halo 2 reads its decals' bitmaps the same way.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DecalSheet {
+    /// The bitmap's `type` is `sprites`.
+    pub is_sprites: bool,
+    /// Per sequence, its sprites.
+    pub sequences: Vec<Vec<DecalSprite>>,
+    /// Per image, `(width, height)`.
+    pub sizes: Vec<(u16, u16)>,
+    /// The postprocess's `maximum sprite extent` ([`maximum_sprite_extent`]).
+    pub maximum_sprite_extent: f32,
+}
+
+impl DecalSheet {
+    /// What `bitmap` holds.
+    pub fn read(bitmap: &TagFile) -> DecalSheet {
+        let definition = BitmapDefinition::from_tag(bitmap);
+        let sizes: Vec<(u16, u16)> = definition.images.iter().map(|i| (i.width, i.height)).collect();
+        let sequences: Vec<Vec<DecalSprite>> = definition
+            .sequences
+            .iter()
+            .map(|s| {
+                s.sprites
+                    .iter()
+                    .map(|sp| DecalSprite { bitmap_index: sp.bitmap_index, left: sp.left, right: sp.right, top: sp.top, bottom: sp.bottom, registration: sp.registration_point })
+                    .collect()
+            })
+            .collect();
+        let maximum_sprite_extent = maximum_sprite_extent(&sequences, &sizes);
+        let is_sprites = bitmap.root().read_enum_name("type").is_some_and(|t| fold(&t) == fold("sprites"));
+        DecalSheet { is_sprites, sequences, sizes, maximum_sprite_extent }
+    }
+
+    /// A decal of `radius` drawing `sequence`: `(uv rect (u0, u1, v0, v1),
+    /// extent (x0, x1, y0, y1), image)`. The sequence's first sprite about its
+    /// registration point on a sprite sheet, else the whole first image (3-ce
+    /// §E.4.3; Halo 2 MCC Sapien `0x5E3DA0`, `0x5E1970`).
+    pub fn extent(&self, preserve_aspect: bool, sequence: i32, radius: f32) -> ([f32; 4], [f32; 4], usize) {
+        let sprite = usize::try_from(sequence).ok().and_then(|s| self.sequences.get(s)).and_then(|s| s.first());
+        if self.is_sprites
+            && let Some(sp) = sprite
+        {
+            let image = usize::try_from(sp.bitmap_index).unwrap_or(0);
+            let (w, h) = self.sizes.get(image).map_or((0.0, 0.0), |&(w, h)| (f32::from(w), f32::from(h)));
+            let aspect = if preserve_aspect && w != 0.0 && sp.bottom != sp.top { ((sp.right - sp.left) / (sp.bottom - sp.top)) * (h / w) } else { 1.0 };
+            let k = if self.maximum_sprite_extent != 0.0 { radius / self.maximum_sprite_extent } else { 0.0 };
+            let sx = w * k;
+            let sy = (h * k) * aspect;
+            let [rx, ry] = sp.registration;
+            let extent = [-(sx * rx), ((sp.right - rx) - sp.left) * sx, -(ry * sy), ((sp.bottom - ry) - sp.top) * sy];
+            return ([sp.left, sp.right, sp.top, sp.bottom], extent, image);
+        }
+        let aspect = match self.sizes.first() {
+            Some(&(w, h)) if preserve_aspect && w != 0 => f32::from(h) / f32::from(w),
+            _ => 1.0,
+        };
+        ([0.0, 1.0, 0.0, 1.0], [-radius, radius, -radius * aspect, radius * aspect], 0)
+    }
+}
+
+/// What both games' decal postprocess makes of the bounds at load (Halo CE
+/// MCC `0x51F6E0`, Halo 2 MCC Sapien `0x6CC360`): a lifetime from nothing up
+/// starts at 1/32 of a second, no radius is an eighth of a unit, an upper
+/// bound is never under its lower, and two black colors are white.
+pub(crate) fn postprocess_decal_bounds(lifetime: &mut (f32, f32), radius: &mut (f32, f32), (lower, upper): (&mut [f32; 3], &mut [f32; 3])) {
+    if lifetime.0 == 0.0 && lifetime.1 > 0.0 {
+        lifetime.0 = 0.03125;
+    }
+    lifetime.1 = lifetime.1.max(lifetime.0);
+    if radius.0 == 0.0 {
+        radius.0 = 0.125;
+    }
+    radius.1 = radius.1.max(radius.0);
+    if *lower == [0.0; 3] && *upper == [0.0; 3] {
+        *lower = [1.0; 3];
+        *upper = [1.0; 3];
+    }
+}
+
 /// A `decal` tag after `decal_definition_postprocess` (MCC `0x51F6E0`,
 /// 3-ce §E.3), with what the geometry reads from its map.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -161,14 +241,8 @@ pub struct Halo1DecalDefinition {
     /// alpha-multiply add.
     pub blend_function: u8,
     pub map: Option<TagReference>,
-    /// The map's `type` is `sprites`.
-    pub map_is_sprites: bool,
-    /// Per sequence of the map, its sprites.
-    pub sequences: Vec<Vec<DecalSprite>>,
-    /// Per image of the map, `(width, height)`.
-    pub bitmap_sizes: Vec<(u16, u16)>,
-    /// Recomputed at load from the map's sprites (16 without a map).
-    pub maximum_sprite_extent: f32,
+    /// What the map holds.
+    pub sheet: DecalSheet,
 }
 
 fn option_index(name: Option<String>, options: &[&str]) -> u8 {
@@ -215,7 +289,6 @@ pub fn halo1_decal_definition_read(p: &BackendTags, tag: TagReference, file: &Ta
             &["alpha blend", "multiply", "double multiply", "add", "subtract", "component min", "component max", "alpha-multiply add"],
         ),
         map: tag_ref_field(&root, "map"),
-        maximum_sprite_extent: 16.0,
         tag,
         ..Halo1DecalDefinition::default()
     };
@@ -223,35 +296,11 @@ pub fn halo1_decal_definition_read(p: &BackendTags, tag: TagReference, file: &Ta
     if d.intensity == (0.0, 0.0) {
         d.intensity = (1.0, 1.0);
     }
-    if d.lifetime.0 == 0.0 && d.lifetime.1 > 0.0 {
-        d.lifetime.0 = 0.03125;
-    }
-    d.lifetime.1 = d.lifetime.1.max(d.lifetime.0);
-    if d.radius.0 == 0.0 {
-        d.radius.0 = 0.125;
-    }
-    d.radius.1 = d.radius.1.max(d.radius.0);
-    if d.color_lower == [0.0; 3] && d.color_upper == [0.0; 3] {
-        d.color_lower = [1.0; 3];
-        d.color_upper = [1.0; 3];
-    }
+    postprocess_decal_bounds(&mut d.lifetime, &mut d.radius, (&mut d.color_lower, &mut d.color_upper));
     if let Some(map) = d.map.clone()
         && let Some(bitmap) = read_tag(p, &map, warnings)
     {
-        let def = BitmapDefinition::from_tag(&bitmap);
-        d.map_is_sprites = bitmap.root().read_enum_name("type").is_some_and(|t| fold(&t) == fold("sprites"));
-        d.bitmap_sizes = def.images.iter().map(|i| (i.width, i.height)).collect();
-        d.sequences = def
-            .sequences
-            .iter()
-            .map(|s| {
-                s.sprites
-                    .iter()
-                    .map(|sp| DecalSprite { bitmap_index: sp.bitmap_index, left: sp.left, right: sp.right, top: sp.top, bottom: sp.bottom, registration: sp.registration_point })
-                    .collect()
-            })
-            .collect();
-        d.maximum_sprite_extent = maximum_sprite_extent(&d.sequences, &d.bitmap_sizes);
+        d.sheet = DecalSheet::read(&bitmap);
     }
     d
 }
@@ -367,6 +416,17 @@ pub struct DecalBasis {
     pub left: V3,
     pub up: V3,
     pub position: V3,
+}
+
+impl DecalBasis {
+    /// The basis at `position` on a surface facing `up`, turned from the axis
+    /// `p` along it by the angle whose sine and cosine are given (E.4.2; Halo
+    /// 2 MCC Sapien `0x5E1970`).
+    pub fn turned(p: V3, sine: f32, cosine: f32, up: V3, position: V3) -> DecalBasis {
+        let q = cross(up, p);
+        let (p, q) = (normalize3d(p).0, normalize3d(q).0);
+        DecalBasis { forward: minus(scaled(q, cosine), scaled(p, sine)), left: plus(scaled(q, sine), scaled(p, cosine)), up, position }
+    }
 }
 
 /// `decal_projection_create` (MCC `0x522E70`, 3-ce §E.4.4).
@@ -513,7 +573,7 @@ fn ring(bsp: &CollisionBspModel, s: usize) -> Vec<RingEdge> {
 
 /// Surface `s`'s plane, facing its front (negated when the designator says
 /// it faces the plane's back).
-fn surface_plane(bsp: &CollisionBspModel, s: usize) -> Option<(V3, f32)> {
+pub(crate) fn surface_plane(bsp: &CollisionBspModel, s: usize) -> Option<(V3, f32)> {
     let surface = bsp.surfaces.get(s)?;
     let p = bsp.planes.get(surface.plane_index() as usize)?;
     let k = if surface.faces_back() { -1.0 } else { 1.0 };
@@ -528,14 +588,53 @@ pub struct Halo1DecalVertex {
     pub texcoord: [f32; 2],
 }
 
-/// The geometry a decal is clipping into.
+/// What the two games' clips to the collision surfaces differ in; the rest
+/// of [`decal_geometry`] is the same code in both.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DecalClip {
+    /// Of the decal's radius: a surface none of whose corners comes this near
+    /// the decal's plane is left to the wrap pass, as one turned too far from
+    /// it is; and the wrap pass, which folds the plane, holds its surfaces to
+    /// both. `None` tests the angle only, before the wrap pass.
+    pub plane_reach: Option<f32>,
+    /// The `CollisionSurface` flags no decal is put on.
+    pub refused: u8,
+    /// A quad a side of which is no longer than this, squared, has no texture
+    /// coordinates (all zero).
+    pub least_side: Option<f32>,
+}
+
+/// Halo CE's clip (MCC `0x51F9C0`).
+const CLIP: DecalClip = DecalClip {
+    plane_reach: None,
+    refused: CollisionSurface::TWO_SIDED | CollisionSurface::INVISIBLE | CollisionSurface::BREAKABLE,
+    least_side: None,
+};
+
+impl DecalClip {
+    fn projection(&self, basis: DecalBasis, extent: [f32; 4]) -> DecalProjection {
+        let mut projection = DecalProjection::new(basis, extent);
+        let short = |side: [f32; 2]| self.least_side.is_some_and(|least| side[0] * side[0] + side[1] * side[1] <= least);
+        if short(projection.u_axis) || short(projection.v_axis) {
+            projection.texture_scale = 0.0;
+        }
+        projection
+    }
+}
+
+/// A decal's polygons on the collision surfaces.
 #[derive(Debug, Default)]
-struct Geometry {
+pub(crate) struct DecalGeometry {
     /// Per polygon, its first vertex, count, and the front-facing plane
     /// `(n, d)` of the collision surface it lies on.
-    polygons: Vec<(usize, usize, V3, f32)>,
+    pub polygons: Vec<(usize, usize, V3, f32)>,
     /// Position and `(u, v)` before the uv rect.
-    vertices: Vec<(V3, [f32; 2])>,
+    pub vertices: Vec<(V3, [f32; 2])>,
+    /// How many of the polygons came before the wrap pass's.
+    pub primary: usize,
+    /// What lifts every vertex: along the mean of the decal's normals, unless
+    /// it folds too far for one.
+    pub lift: V3,
 }
 
 /// The flood's state across the surfaces of one decal.
@@ -545,12 +644,22 @@ struct Flood<'a> {
     exclusion: f32,
     wrap_angle: f32,
     skip_angle: f32,
+    /// [`DecalClip::plane_reach`] of this decal's radius.
+    plane_reach: Option<f32>,
+    refused: u8,
     queue: Vec<usize>,
     deviant: Vec<usize>,
-    geometry: Geometry,
+    geometry: DecalGeometry,
 }
 
 impl Flood<'_> {
+    /// Whether surface `s`, facing `facing`, is turned or set too far from
+    /// the plane `(n, d)` for a decal lying on it.
+    fn deviates(&self, s: usize, facing: V3, (n, d): (V3, f32)) -> bool {
+        angle_between_normals(facing, n) > self.wrap_angle
+            || self.plane_reach.is_some_and(|reach| ring(self.bsp, s).iter().map(|e| (dot(e.a, n) - d).abs()).fold(f32::MAX, f32::min) >= reach)
+    }
+
     fn enqueue(&mut self, e: &RingEdge) {
         if self.queue.len() < MAXIMUM_QUEUE
             && fast_vector_intersects_sphere(e.a, minus(e.b, e.a), self.center, self.exclusion)
@@ -561,11 +670,15 @@ impl Flood<'_> {
         }
     }
 
-    /// `decal_clip_to_surface` (MCC `0x51F9C0`, 3-ce §E.4.5).
+    /// `decal_clip_to_surface` (MCC `0x51F9C0`, 3-ce §E.4.5; Halo 2 MCC
+    /// Sapien `0x5DE830`).
     fn clip_to_surface(&mut self, proj: &DecalProjection, s: usize, update_queue: bool) {
         let Some((n_s, d_s)) = surface_plane(self.bsp, s) else { return };
         let edges = ring(self.bsp, s);
-        if update_queue && angle_between_normals(n_s, proj.basis.up) > self.wrap_angle {
+        if (update_queue || self.plane_reach.is_some()) && self.deviates(s, n_s, (proj.basis.up, proj.plane_d)) {
+            if !update_queue {
+                return;
+            }
             for e in &edges {
                 self.enqueue(e);
             }
@@ -604,7 +717,7 @@ impl Flood<'_> {
             }
         }
         let surface_flags = self.bsp.surfaces.get(s).map_or(0, |x| x.flags);
-        if poly.len() < 3 || poly.len() > MAXIMUM_DECAL_VERTICES - self.geometry.vertices.len() || surface_flags & 0x0B != 0 {
+        if poly.len() < 3 || poly.len() > MAXIMUM_DECAL_VERTICES - self.geometry.vertices.len() || surface_flags & self.refused != 0 {
             return;
         }
         let (i, j) = PROJECTION_AXES[proj.axis][usize::from(proj.sign)];
@@ -625,6 +738,85 @@ impl Flood<'_> {
         }
         self.geometry.polygons.push((first_vertex, poly.len(), n_s, d_s));
     }
+}
+
+/// The geometry of a decal of `radius` and type `kind` cast onto `surface`,
+/// its quad `extent` over `basis` (3-ce §E.4.5–E.4.7; Halo 2 MCC Sapien
+/// `0x5E0910`, `0x5E2CD0`): the flood from the surface cast on, then for the
+/// types that wrap, the quad folded over the edges to the surfaces the flood
+/// left.
+pub(crate) fn decal_geometry(bsp: &CollisionBspModel, surface: usize, basis: DecalBasis, extent: [f32; 4], radius: f32, kind: u8, clip: DecalClip) -> DecalGeometry {
+    let (wrap_deg, skip_deg, exclusion, wraps) = decal_wrap_parameters(kind);
+    let p0 = clip.projection(basis, extent);
+    let mut flood = Flood {
+        bsp,
+        center: basis.position,
+        exclusion: exclusion * radius,
+        wrap_angle: wrap_deg * DEGREES,
+        skip_angle: skip_deg * DEGREES,
+        plane_reach: clip.plane_reach.map(|reach| reach * radius),
+        refused: clip.refused,
+        queue: vec![surface],
+        deviant: Vec::new(),
+        geometry: DecalGeometry::default(),
+    };
+    let mut read = 0;
+    while read < flood.queue.len() {
+        let s = flood.queue[read];
+        read += 1;
+        flood.clip_to_surface(&p0, s, true);
+    }
+    flood.geometry.primary = flood.geometry.polygons.len();
+    let (mut bbox_min, mut bbox_max) = (basis.up, basis.up);
+    if wraps {
+        let mut deviant = std::mem::take(&mut flood.deviant);
+        while !deviant.is_empty() {
+            let lead = deviant.remove(0);
+            let Some((lead_n, lead_d)) = surface_plane(bsp, lead) else { continue };
+            let mut bunch = vec![lead];
+            deviant.retain(|&x| {
+                let close = surface_plane(bsp, x).is_some_and(|(xn, xd)| !flood.deviates(x, xn, (lead_n, lead_d)) && !flood.deviates(lead, lead_n, (xn, xd)));
+                if close {
+                    bunch.push(x);
+                }
+                !close
+            });
+            let mut best: Option<(f32, f32, V3, V3, V3)> = None;
+            for &b in &bunch {
+                let Some((bn, _)) = surface_plane(bsp, b) else { continue };
+                for e in ring(bsp, b) {
+                    let da = (dot(e.a, p0.basis.up) - p0.plane_d).abs();
+                    let db = (dot(e.b, p0.basis.up) - p0.plane_d).abs();
+                    let (lo, hi) = (da.min(db), da.max(db));
+                    if best.is_none_or(|(blo, bhi, ..)| blo >= lo && bhi >= hi) {
+                        best = Some((lo, hi, bn, e.a, e.b));
+                    }
+                }
+            }
+            let Some((_, _, sn, a, b)) = best else { continue };
+            let (axis, len) = normalize3d(minus(b, a));
+            let p1 = if len <= 0.0 {
+                p0
+            } else {
+                let pn = p0.basis.up;
+                let sgn = if dot(cross(sn, pn), axis) < 0.0 { 1.0 } else { -1.0 };
+                let angle = sgn * angle_between_normals(sn, pn);
+                let (s, c) = (f64::from(angle).sin() as f32, f64::from(angle).cos() as f32);
+                let r = |v: V3| rotate_about_by_matrix(v, axis, s, c);
+                let folded = DecalBasis { forward: r(basis.forward), left: r(basis.left), up: r(basis.up), position: plus(r(minus(basis.position, a)), a) };
+                bbox_min = [0, 1, 2].map(|k| bbox_min[k].min(folded.up[k]));
+                bbox_max = [0, 1, 2].map(|k| bbox_max[k].max(folded.up[k]));
+                clip.projection(folded, extent)
+            };
+            for &b in &bunch {
+                flood.clip_to_surface(&p1, b, false);
+            }
+        }
+    }
+    let mut geometry = flood.geometry;
+    let span_ok = (0..3).all(|k| bbox_max[k] - bbox_min[k] <= 0.5);
+    geometry.lift = if span_ok { scaled(normalize3d(plus(bbox_min, bbox_max)).0, SURFACE_OFFSET) } else { [0.0; 3] };
+    geometry
 }
 
 /// The game's fan over one clipped polygon (E.4.7): `(b, b+k, b+k+1)` and
@@ -885,7 +1077,7 @@ fn decal_new_along(
             Some(i) => (i.basis, i.sequence, i.radius),
             None => {
                 let basis = decal_basis(rng, definition, dir, n, origin);
-                let count = definition.sequences.len() as i16;
+                let count = definition.sheet.sequences.len() as i16;
                 let mut sequence = rng.range(count);
                 if sequence >= i32::from(count) {
                     sequence = i32::from(count) - 1;
@@ -894,86 +1086,19 @@ fn decal_new_along(
                 (basis, sequence, radius)
             }
         };
-        let (uv_rect, extent, bitmap_index) = decal_extent(definition, sequence, radius);
-        let (wrap_deg, skip_deg, exclusion, wraps) = decal_wrap_parameters(definition.kind);
-        let p0 = DecalProjection::new(basis, extent);
-        let mut flood = Flood {
-            bsp,
-            center: origin,
-            exclusion: exclusion * radius,
-            wrap_angle: wrap_deg * DEGREES,
-            skip_angle: skip_deg * DEGREES,
-            queue: vec![hit.surface as usize],
-            deviant: Vec::new(),
-            geometry: Geometry::default(),
-        };
-        let mut read = 0;
-        while read < flood.queue.len() {
-            let s = flood.queue[read];
-            read += 1;
-            flood.clip_to_surface(&p0, s, true);
-        }
-        let primary_polygons = flood.geometry.polygons.len();
-        let (mut bbox_min, mut bbox_max) = (basis.up, basis.up);
-        if wraps {
-            let mut deviant = std::mem::take(&mut flood.deviant);
-            while !deviant.is_empty() {
-                let lead = deviant.remove(0);
-                let Some((lead_n, _)) = surface_plane(bsp, lead) else { continue };
-                let mut bunch = vec![lead];
-                deviant.retain(|&x| {
-                    let close = surface_plane(bsp, x).is_some_and(|(xn, _)| angle_between_normals(lead_n, xn) <= flood.wrap_angle);
-                    if close {
-                        bunch.push(x);
-                    }
-                    !close
-                });
-                let mut best: Option<(f32, f32, V3, V3, V3)> = None;
-                for &b in &bunch {
-                    let Some((bn, _)) = surface_plane(bsp, b) else { continue };
-                    for e in ring(bsp, b) {
-                        let da = (dot(e.a, p0.basis.up) - p0.plane_d).abs();
-                        let db = (dot(e.b, p0.basis.up) - p0.plane_d).abs();
-                        let (lo, hi) = (da.min(db), da.max(db));
-                        if best.is_none_or(|(blo, bhi, ..)| blo >= lo && bhi >= hi) {
-                            best = Some((lo, hi, bn, e.a, e.b));
-                        }
-                    }
-                }
-                let Some((_, _, sn, a, b)) = best else { continue };
-                let (axis, len) = normalize3d(minus(b, a));
-                let p1 = if len <= 0.0 {
-                    p0
-                } else {
-                    let pn = p0.basis.up;
-                    let sgn = if dot(cross(sn, pn), axis) < 0.0 { 1.0 } else { -1.0 };
-                    let angle = sgn * angle_between_normals(sn, pn);
-                    let (s, c) = (f64::from(angle).sin() as f32, f64::from(angle).cos() as f32);
-                    let r = |v: V3| rotate_about_by_matrix(v, axis, s, c);
-                    let folded = DecalBasis { forward: r(basis.forward), left: r(basis.left), up: r(basis.up), position: plus(r(minus(origin, a)), a) };
-                    bbox_min = [0, 1, 2].map(|k| bbox_min[k].min(folded.up[k]));
-                    bbox_max = [0, 1, 2].map(|k| bbox_max[k].max(folded.up[k]));
-                    DecalProjection::new(folded, extent)
-                };
-                for &b in &bunch {
-                    flood.clip_to_surface(&p1, b, false);
-                }
-            }
-        }
-        let geometry = flood.geometry;
+        let (uv_rect, extent, bitmap_index) = definition.sheet.extent(definition.preserve_aspect, sequence, radius);
+        let geometry = decal_geometry(bsp, hit.surface as usize, basis, extent, radius, definition.kind, CLIP);
         if geometry.polygons.is_empty() {
             return if out.is_empty() { Err(Halo1DecalMiss::NoPolygon) } else { Ok(out) };
         }
-        // E.4.7: the offset, uv packing and fans.
-        let span_ok = (0..3).all(|k| bbox_max[k] - bbox_min[k] <= 0.5);
-        let offset = if span_ok { scaled(normalize3d(plus(bbox_min, bbox_max)).0, SURFACE_OFFSET) } else { [0.0; 3] };
+        // E.4.7: the uv packing and fans.
         let [u0, u1, v0, v1] = uv_rect;
         let pack = |t: f32| ((t * 255.0).clamp(0.0, 254.0) + 0.5).floor() / 255.0;
         let vertices: Vec<Halo1DecalVertex> = geometry
             .vertices
             .iter()
             .map(|&(p, t)| Halo1DecalVertex {
-                position: plus(p, offset),
+                position: plus(p, geometry.lift),
                 texcoord: [pack((t[0] * (u1 - u0) + u0).clamp(0.0, 1.0)), pack((t[1] * (v1 - v0) + v0).clamp(0.0, 1.0))],
             })
             .collect();
@@ -1037,7 +1162,7 @@ fn decal_new_along(
             indices,
             triangle_planes,
             against_polygon,
-            wrapped_polygons: geometry.polygons.len() - primary_polygons,
+            wrapped_polygons: geometry.polygons.len() - geometry.primary,
             radius,
             intensity: a as u8,
             lifetime,
@@ -1057,54 +1182,27 @@ fn decal_new_along(
 
 /// The basis of E.4.2 (random call 1 on the random-rotation branch).
 fn decal_basis(rng: &mut DecalRandom, d: &Halo1DecalDefinition, dir: V3, n: V3, origin: V3) -> DecalBasis {
-    let (c, s, p, q) = if !d.no_random_rotation || dot(dir, n) >= -0.0001 {
+    let (c, s, p) = if !d.no_random_rotation || dot(dir, n) >= -0.0001 {
         let a = (rng.step() as f32 * 1.525_902_2e-5) * TAU;
-        let p = perpendicular(n);
-        (f64::from(a).cos() as f32, f64::from(a).sin() as f32, p, cross(n, p))
+        (f64::from(a).cos() as f32, f64::from(a).sin() as f32, perpendicular(n))
     } else if !d.snap_to_axis {
-        let p = cross(n, dir);
-        (-1.0, 0.0, p, cross(n, p))
+        (-1.0, 0.0, cross(n, dir))
     } else {
         let k = projection_axis(dir);
         let a = axis_vector(k, if dir[k] <= 0.0 { -1.0 } else { 1.0 });
         let a2 = normalize3d(if dot(n, dir) <= 0.0 { minus(a, n) } else { plus(a, n) }).0;
         let mut p = cross(n, a2);
-        let mut q = cross(n, p);
+        let q = cross(n, p);
         if dot(p, p) < 0.0001 || dot(q, q) < 0.0001 {
             let t = minus(dir, scaled(n, dot(n, dir)));
             let k = projection_axis(t);
             let a = axis_vector(k, if t[k] > 0.0 { 1.0 } else { -1.0 });
             let a2 = normalize3d(if dot(a, n) <= 0.0 { minus(a, n) } else { plus(a, n) }).0;
             p = cross(n, a2);
-            q = cross(n, p);
         }
-        (-1.0, 0.0, p, q)
+        (-1.0, 0.0, p)
     };
-    let (p, q) = (normalize3d(p).0, normalize3d(q).0);
-    DecalBasis { forward: minus(scaled(q, c), scaled(p, s)), left: plus(scaled(q, s), scaled(p, c)), up: n, position: origin }
-}
-
-/// E.4.3: `(uv rect (u0, u1, v0, v1), extent (x0, x1, y0, y1), image)`.
-fn decal_extent(d: &Halo1DecalDefinition, sequence: i32, radius: f32) -> ([f32; 4], [f32; 4], usize) {
-    let sprite = usize::try_from(sequence).ok().and_then(|s| d.sequences.get(s)).and_then(|s| s.first());
-    if d.map_is_sprites
-        && let Some(sp) = sprite
-    {
-        let image = usize::try_from(sp.bitmap_index).unwrap_or(0);
-        let (w, h) = d.bitmap_sizes.get(image).map_or((0.0, 0.0), |&(w, h)| (f32::from(w), f32::from(h)));
-        let aspect = if d.preserve_aspect && w != 0.0 && sp.bottom != sp.top { ((sp.right - sp.left) / (sp.bottom - sp.top)) * (h / w) } else { 1.0 };
-        let k = if d.maximum_sprite_extent != 0.0 { radius / d.maximum_sprite_extent } else { 0.0 };
-        let sx = w * k;
-        let sy = (h * k) * aspect;
-        let [rx, ry] = sp.registration;
-        let extent = [-(sx * rx), ((sp.right - rx) - sp.left) * sx, -(ry * sy), ((sp.bottom - ry) - sp.top) * sy];
-        return ([sp.left, sp.right, sp.top, sp.bottom], extent, image);
-    }
-    let aspect = match d.bitmap_sizes.first() {
-        Some(&(w, h)) if d.preserve_aspect && w != 0 => f32::from(h) / f32::from(w),
-        _ => 1.0,
-    };
-    ([0.0, 1.0, 0.0, 1.0], [-radius, radius, -radius * aspect, radius * aspect], 0)
+    DecalBasis::turned(p, s, c, n, origin)
 }
 
 /// Every runtime decal of every loaded BSP and its geometry.
@@ -1319,8 +1417,91 @@ impl Halo1DecalCache for &CeDecalCache {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::physics::collision_bsp::{Bsp3dNodes, CollisionEdge};
+    use blam_tags::math::RealPlane3d;
+
+    /// A unit floor facing up, a wall `height` high along its far side (x = 1)
+    /// facing back over it, and a ledge on top of the wall: surfaces 0, 1, 2.
+    pub(crate) fn step(height: f32) -> CollisionBspModel {
+        let plane = |i: f32, k: f32, d: f32| RealPlane3d { i, j: 0.0, k, d };
+        let edge = |[start_vertex, end_vertex, forward_edge, reverse_edge]: [u32; 4], left_surface: i32, right_surface: i32| CollisionEdge {
+            start_vertex,
+            end_vertex,
+            forward_edge,
+            reverse_edge,
+            left_surface,
+            right_surface,
+        };
+        let surface = |plane: i32, first_edge: u32| CollisionSurface { plane, first_edge, ..CollisionSurface::default() };
+        CollisionBspModel {
+            planes: vec![plane(0.0, 1.0, 0.0), plane(-1.0, 0.0, -1.0), plane(0.0, 1.0, height)],
+            nodes: Bsp3dNodes::Classic(Vec::new()),
+            supernodes: None,
+            leaves: Vec::new(),
+            bsp2d_refs: Vec::new(),
+            bsp2d_nodes: Vec::new(),
+            surfaces: vec![surface(0, 0), surface(1, 1), surface(2, 5)],
+            edges: vec![
+                edge([0, 1, 1, 0], 0, -1),
+                edge([1, 2, 2, 4], 0, 1),
+                edge([2, 3, 3, 0], 0, -1),
+                edge([3, 0, 0, 0], 0, -1),
+                edge([1, 4, 5, 0], 1, -1),
+                edge([4, 5, 6, 7], 1, 2),
+                edge([5, 2, 1, 0], 1, -1),
+                edge([4, 6, 8, 0], 2, -1),
+                edge([6, 7, 9, 0], 2, -1),
+                edge([7, 5, 5, 0], 2, -1),
+            ],
+            vertices: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, height], [1.0, 1.0, height], [2.0, 0.0, height], [2.0, 1.0, height]]
+                .map(|[x, y, z]| RealPoint3d { x, y, z })
+                .to_vec(),
+            facing_checked: false,
+        }
+    }
+
+    /// A decal of radius 0.25 on [`step`]'s floor, a tenth from the wall.
+    pub(crate) fn decal_by_the_step(bsp: &CollisionBspModel, kind: u8, clip: DecalClip) -> DecalGeometry {
+        let basis = DecalBasis { forward: [1.0, 0.0, 0.0], left: [0.0, -1.0, 0.0], up: [0.0, 0.0, 1.0], position: [0.9, 0.5, 0.0] };
+        decal_geometry(bsp, 0, basis, [-0.25, 0.25, -0.25, 0.25], 0.25, kind, clip)
+    }
+
+    /// A burn beside a low step: straight down onto the floor and the ledge,
+    /// and what passes the floor's edge folded up the wall. Its normals are a
+    /// right angle apart, so nothing lifts it as a whole. The control: a
+    /// painted sign folds onto nothing and is lifted.
+    #[test]
+    fn a_decal_folds_over_the_edge_of_the_surface_it_is_cast_on() {
+        let bsp = step(0.1);
+        let burn = decal_by_the_step(&bsp, 2, CLIP);
+        assert_eq!((burn.polygons.len(), burn.primary), (3, 2));
+        let (first, count, facing, _) = burn.polygons[2];
+        assert_eq!(facing, [-1.0, 0.0, 0.0]);
+        let top = burn.vertices[first..first + count].iter().map(|v| v.0[2]).fold(0.0f32, f32::max);
+        assert!((top - 0.1).abs() < 1e-5, "up to the wall's top: {top}");
+        assert_eq!(burn.lift, [0.0; 3]);
+        let sign = decal_by_the_step(&bsp, 3, CLIP);
+        assert_eq!((sign.polygons.len(), sign.primary), (2, 2));
+        assert_eq!(sign.lift, [0.0, 0.0, SURFACE_OFFSET]);
+    }
+
+    /// A sprite's decal is the sprite about its registration point, the
+    /// sheet's largest reach being the radius; a bitmap that is no sprite
+    /// sheet is drawn whole whatever its sequences (the control).
+    #[test]
+    fn a_sprite_decal_draws_its_sprite() {
+        let sprite = DecalSprite { bitmap_index: 1, left: 0.5, right: 1.0, top: 0.0, bottom: 0.5, registration: [0.25, 0.125] };
+        let sizes = vec![(32, 32), (64, 64)];
+        let sequences = vec![vec![sprite]];
+        let sheet = DecalSheet { is_sprites: true, maximum_sprite_extent: maximum_sprite_extent(&sequences, &sizes), sequences, sizes };
+        assert_eq!(sheet.maximum_sprite_extent, 24.0, "three eighths of 64 below the registration point");
+        let (uv, extent, image) = sheet.extent(false, 0, 24.0);
+        assert_eq!((uv, extent, image), ([0.5, 1.0, 0.0, 0.5], [-16.0, 16.0, -8.0, 24.0], 1));
+        let whole = DecalSheet { is_sprites: false, ..sheet };
+        assert_eq!(whole.extent(false, 0, 24.0), ([0.0, 1.0, 0.0, 1.0], [-24.0, 24.0, -24.0, 24.0], 0));
+    }
 
     /// CE-FX-AUDIT: the decal vertex cache, full, evicts the least recently
     /// drawn decal neither locked nor permanent (`lruv_cache`, locked test

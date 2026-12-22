@@ -129,18 +129,24 @@ impl OverrideContainerWriter {
         // way leaves whatever was at the destination (an installed copy of the
         // mod, say) whole rather than a new `.ucas` beside an old `.utoc`.
         let ucas_path = utoc_path.with_extension("ucas");
-        let (ucas_temp, ucas_file) = atomic::create_temp_sibling(&ucas_path)?;
+        let pak_path = utoc_path.with_extension("pak");
+        // All three are checked before any is replaced: a `.utoc` found to be
+        // read-only later would be left describing the old `.ucas`.
+        let ucas_target = atomic::write_target(&ucas_path)?;
+        atomic::write_target(utoc_path)?;
+        atomic::write_target(&pak_path)?;
+        let (ucas_temp, ucas_file) = atomic::create_temp_sibling(&ucas_target)?;
         let staged = self.write_staged(ucas_file, container_id, header_chunk.as_ref());
         match staged {
             Ok(toc) => {
                 let installed = (|| -> Result<()> {
-                    atomic::commit_temp(&ucas_temp, &ucas_path, Commit::Rename)?;
+                    atomic::commit_temp(&ucas_temp, &ucas_target, Commit::Rename)?;
                     atomic_replace_file(utoc_path, &toc)?;
                     // The stock-UE loader discovers containers by scanning
                     // `Paks/*.pak` and derives the `.utoc`/`.ucas` from that
                     // path, so without a `.pak` next to us the override is
                     // never mounted.
-                    atomic_replace_file(&utoc_path.with_extension("pak"), &empty_pak_stub())
+                    atomic_replace_file(&pak_path, &empty_pak_stub())
                 })();
                 if installed.is_err() {
                     let _ = std::fs::remove_file(&ucas_temp);

@@ -6,7 +6,10 @@
 //! The game (MCC `halo2_tag_test.exe`, M addresses):
 //!
 //! - **Which lights** (`sub_6BBFE0`): on (`sub_8ED2A0`: size above 0, a
-//!   colour not black), not first-person only, in a cluster.
+//!   colour not black), not first-person only, in a cluster; then of those
+//!   the view collects and its distance has not faded out, the three largest
+//!   on screen, one to an object
+//!   ([`H2LightSuppression`](crate::render::render_light_suppression_halo2::H2LightSuppression)).
 //! - **What they reach** (`render_lights` M `0x6BB660`): per light its own
 //!   visibility collection (1) of sections, structure clusters, instances
 //!   and objects, each also in the camera's collection. Here: the
@@ -14,12 +17,10 @@
 //!   each drawn again as a receiver instance. Receivers carry the rig's
 //!   `LIGHT_VOLUME` tag, which the frame's cull never keeps (`cull` skips
 //!   [`DrawableTags::RIG`]), so the light stage names its own per view
-//!   ([`receivers_in_view`]): those of lights whose sphere meets the view's
-//!   frustum, each itself in the frustum. `[deviation]` the camera's portal
-//!   walk does not reach the frame builder, so a receiver behind a closed
-//!   portal is drawn too; the pass's depth test (equal, against the
-//!   lightmap stage's depths over the same vertices) keeps it off every
-//!   pixel its source does not own.
+//!   (`receivers_in_camera`): those of the lights it draws whose source is
+//!   in the camera collection. The light's own
+//!   portal collection is approximated by its sphere. Without a complete
+//!   camera collection, use the receiver's frustum test.
 //! - **How** (`rasterizer_render_light` M `0x6B9840`): render layer 14
 //!   (`lightaccum albedo`, into the texaccum target), then 12 (`lightaccum
 //!   diffuse`, the template's `diffuse` layer of the light's `diffuse
@@ -29,7 +30,8 @@
 //!   0.01. The pass reads the light's position and radius (the stage's
 //!   `to_light × −0.5/radius + 0.5` into `LIGHT falloff`, texture extern 9:
 //!   `globals.rasterizer data.distance attenuation`, M `0x917510` case 9)
-//!   and `LIGHT diffuse color` (the colour × brightness).
+//!   and `LIGHT diffuse color` (the colour × brightness, × the light's fade
+//!   by distance × the strength the view's tracker gives it).
 //!
 //! Every light's albedo passes go in one `h2 light albedo (lights)` stage
 //! (layer 14, template layer `light albedo`, into the texaccum target; G-H2)
@@ -44,11 +46,10 @@
 //!   level's clock; a receiver is any surface its largest sphere meets.
 //!
 //! Not composed (labelled): frustum lights (their gel passes, layer 12
-//! implementation 3), the light shadows (layers 10 and 11), and the light's
-//! own projected-size cut (`render_lights` drops
-//! a light whose projected size is at most 0.07: not applied).
+//! implementation 3; they do take a place among the view's three) and the
+//! light shadows (layers 10 and 11).
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use crate::render_methods::render_method_submit_halo2::TEXACCUM_TARGET;
 use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
@@ -99,21 +100,28 @@ pub fn falloff_sampler() -> SamplerState {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct H2LightReceiver {
     pub instance: u32,
+    /// The camera collection holds the original drawable, not the light's copy.
+    pub source: u32,
     pub light: usize,
     pub sphere: BoundingSphere,
     pub fade: FadeRange,
 }
 
-/// The receivers `view` draws, with their fade: those whose light's sphere
-/// (`lights[receiver.light]`) meets the view's frustum and which are in it
-/// themselves, faded as the cull fades their source (module doc).
-pub fn receivers_in_view(lights: &[BoundingSphere], receivers: &[H2LightReceiver], view: &View) -> Vec<(u32, f32)> {
+/// Those of `receivers` (of the lights `view` draws) in its frustum, faded
+/// as the cull fades their source (module doc).
+pub fn receivers_in_view(receivers: &[H2LightReceiver], view: &View) -> Vec<(u32, f32)> {
+    receivers_in_camera(receivers, view, None)
+}
+
+/// Intersect light receivers with camera collection 0 (`render_lights`,
+/// MCC `0x6BB660`). The source was already tested against its cluster's
+/// volumes; a whole cluster section is admitted as a section.
+pub(crate) fn receivers_in_camera(receivers: &[H2LightReceiver], view: &View, camera: Option<&HashSet<u32>>) -> Vec<(u32, f32)> {
     let frustum = view.frustum();
     let seen = |sphere: &BoundingSphere| sphere_test(&frustum, sphere) != SphereTest::Outside;
-    let lit: Vec<bool> = lights.iter().map(seen).collect();
     receivers
         .iter()
-        .filter(|r| lit.get(r.light).copied().unwrap_or(false) && seen(&r.sphere))
+        .filter(|r| camera.map_or_else(|| seen(&r.sphere), |camera| camera.contains(&r.source)))
         .map(|r| (r.instance, r.fade.alpha(view, &r.sphere)))
         .filter(|(_, alpha)| *alpha > 0.0)
         .collect()
@@ -126,10 +134,10 @@ pub fn receivers_in_view(lights: &[BoundingSphere], receivers: &[H2LightReceiver
 /// light parts, opaque, back to front. The stages name their instances
 /// themselves, because the frame's culled set never holds a receiver
 /// (module doc). `false` when the frame has no self-illumination stage (no
-/// world) or the level has no receiver (`visible` `None`).
+/// world) or the view has no eligible receiver.
 pub fn light_stage_at(frame: &mut FrameDesc, view: View, visible: Option<Vec<(u32, f32)>>) -> bool {
     let Some(at) = frame.stages.iter().position(|stage| stage.name == "h2 self-illumination") else { return false };
-    let Some(instances) = visible else { return false };
+    let Some(instances) = visible.filter(|instances| !instances.is_empty()) else { return false };
     let own = Some(Arc::new(StageView { view, visible: Some(VisibleSet { instances, objects: Vec::new() }), viewport: None }));
     frame.stages.insert(at + 1, StageDesc {
         name: LIGHT_ALBEDO_STAGE,
@@ -206,19 +214,30 @@ mod tests {
         assert_eq!(named, Some(vec![(7, 1.0)]), "the stage names its receivers (the cull never keeps one)");
         let mut empty = h2_level_frame(&view, 0, [0.0; 3], options, z_target_stage(0.01, 1024.0, 0.01));
         assert!(!light_stage_at(&mut empty, view, None));
+        assert!(!light_stage_at(&mut empty, view, Some(Vec::new())));
         assert!(!empty.stages.iter().any(|s| s.name == LIGHT_STAGE || s.name == LIGHT_ALBEDO_STAGE));
     }
 
-    /// A receiver in view of a light in view is drawn; the controls: one
-    /// behind the camera, and one in view whose light is behind it, are not.
+    /// A receiver in view is drawn; the control: one behind the camera is
+    /// not. Which lights draw at all is `H2LightSuppression`'s.
     #[test]
-    fn receivers_in_view_need_their_light_in_view() {
+    fn receivers_behind_the_view_are_left_out() {
         // The default free camera looks along +x.
         let view = blam_sim::camera::flying_camera::FlyingCamera::default().view([64, 64]);
         let at = |x: f32| BoundingSphere { center: [x, 0.0, 0.0], radius: 1.0 };
-        let lights = [at(10.0), at(-10.0)];
-        let receiver = |instance, light, x| H2LightReceiver { instance, light, sphere: at(x), fade: FadeRange::default() };
-        let receivers = [receiver(1, 0, 10.0), receiver(2, 0, -10.0), receiver(3, 1, 10.0)];
-        assert_eq!(receivers_in_view(&lights, &receivers, &view), vec![(1, 1.0)]);
+        let receiver = |instance, x| H2LightReceiver { instance, source: instance + 10, light: 0, sphere: at(x), fade: FadeRange::default() };
+        assert_eq!(receivers_in_view(&[receiver(1, 10.0), receiver(2, -10.0)], &view), vec![(1, 1.0)]);
+    }
+
+    #[test]
+    fn light_receivers_intersect_the_camera_collection_by_source() {
+        let view = blam_sim::camera::flying_camera::FlyingCamera::default().view([64, 64]);
+        let sphere = BoundingSphere { center: [10.0, 0.0, 0.0], radius: 1.0 };
+        let receiver = |instance, source| H2LightReceiver { instance, source, light: 0, sphere, fade: FadeRange::default() };
+        let receivers = [receiver(20, 10), receiver(21, 11), receiver(22, 10)];
+        let camera = HashSet::from([10, 21]);
+        assert_eq!(receivers_in_camera(&receivers, &view, Some(&camera)), [(20, 1.0), (22, 1.0)]);
+        assert!(receivers_in_camera(&receivers, &view, Some(&HashSet::new())).is_empty());
+        assert_eq!(receivers_in_view(&receivers, &view), [(20, 1.0), (21, 1.0), (22, 1.0)]);
     }
 }

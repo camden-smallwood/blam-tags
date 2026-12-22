@@ -303,6 +303,14 @@ impl H2aUnderwater {
             .or_else(|| frame.stages.iter().position(|s| s.name == "composite"))
             .unwrap_or(frame.stages.len());
         frame.stages.retain(|s| !skipped_underwater(s.name));
+        let [copy, draw] = self.pass_stages(view);
+        frame.stages.insert(at, draw);
+        frame.stages.insert(at, copy);
+        true
+    }
+
+    /// The copy of the accumulation and the pass over it.
+    fn pass_stages(&self, view: &View) -> [StageDesc; 2] {
         let copy = StageDesc { name: UNDERWATER_COPY_STAGE, kind: StageKind::Copy { from: TargetRef::Hdr.index(), to: self.pass.copy().index() }, ..StageDesc::default() };
         let visible = VisibleSet { instances: vec![(self.quad, 1.0)], objects: Vec::new() };
         let draw = StageDesc {
@@ -314,9 +322,21 @@ impl H2aUnderwater {
             view: Some(Arc::new(StageView { view: *view, visible: Some(visible), viewport: None })),
             ..StageDesc::default()
         };
-        frame.stages.insert(at, draw);
-        frame.stages.insert(at, copy);
-        true
+        [copy, draw]
+    }
+
+    /// What `frame` draws from the other side of the surface, for the
+    /// loading pass: above water the underwater pass, under it the stages
+    /// of `level` (the frame before any view's) that [`Self::apply`] left
+    /// out.
+    pub(crate) fn preload_stages(&self, frame: &FrameDesc, level: &FrameDesc, view: &View) -> Vec<StageDesc> {
+        if frame.stages.iter().any(|s| s.name == UNDERWATER_STAGE) {
+            level.stages.iter().filter(|s| skipped_underwater(s.name)).cloned().collect()
+        } else if self.volumes.is_empty() {
+            Vec::new()
+        } else {
+            self.pass_stages(view).into()
+        }
     }
 }
 
@@ -432,5 +452,30 @@ mod tests {
         let stage_view = draw.view.as_ref().unwrap();
         assert_eq!(stage_view.view.position, camera.position);
         assert_eq!(stage_view.visible.as_ref().unwrap().instances, [(underwater.quad, 1.0)]);
+    }
+
+    /// From either side of the surface the loading pass adds what the other
+    /// side draws, so the two together hold every stage.
+    #[test]
+    fn the_loading_pass_asks_for_the_other_side_of_the_surface() {
+        let under_only = [UNDERWATER_COPY_STAGE, UNDERWATER_STAGE];
+        for height in [1.0, -1.0] {
+            let (underwater, level) = level_frame();
+            let mut camera = view([640, 480]);
+            camera.position[2] = height;
+            let mut frame = level.clone();
+            let under = underwater.apply(&mut frame, &camera);
+            assert_eq!(under, height < 0.0);
+            let added = underwater.preload_stages(&frame, &level, &camera);
+            let names: Vec<_> = added.iter().map(|s| s.name).collect();
+            assert_eq!(names.contains(&UNDERWATER_STAGE), !under);
+            assert_eq!(names.contains(&"transparents"), under);
+            for name in LEVEL_STAGES.iter().chain(&under_only) {
+                assert!(names.contains(name) || frame.stages.iter().any(|s| s.name == *name), "{name} from {height}");
+            }
+        }
+        let (mut dry, level) = level_frame();
+        dry.volumes = Arc::from([]);
+        assert!(dry.preload_stages(&level, &level, &view([640, 480])).is_empty(), "a level without water");
     }
 }

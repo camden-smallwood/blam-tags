@@ -571,6 +571,13 @@ pub fn water_state() -> PassState {
     PassState { depth_write: false, cull: CullKey::BACK, write_mask: [wgpu::ColorWrites::ALL.bits() as u8; 4], ..PassState::default() }
 }
 
+/// A water pass as the camera on the other side of the surface draws it
+/// (Halo 3's, ODST's and Reach's water turn their cull under water).
+pub(crate) fn from_the_other_side(mut pass: PassRef) -> PassRef {
+    pass.state.cull = if pass.state.cull == CullKey::FRONT { CullKey::BACK } else { CullKey::FRONT };
+    pass
+}
+
 /// The entry the underwater fog quad answers.
 pub const UNDERWATER_FOG_ENTRY: EntryName = EntryName("halo3_underwater_fog");
 
@@ -971,6 +978,9 @@ impl MaterialPasses for WaterMaterial {
         self.inner.lod_biases()
     }
 
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, blam_shade::interface::TextureKind)) {
+        self.inner.animated_images(visit);
+    }
 
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let mut pass = self.inner.pass(entry, vertex)?;
@@ -989,6 +999,13 @@ impl MaterialPasses for WaterMaterial {
             pass.state.cull = CullKey::FRONT;
         }
         Some(pass)
+    }
+
+    fn other_passes(&self, entry: EntryName, vertex: VertexKind) -> Vec<PassRef> {
+        if entry != WATER_ENTRY {
+            return Vec::new();
+        }
+        self.pass(entry, vertex).map(from_the_other_side).into_iter().collect()
     }
 
     fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
@@ -1097,6 +1114,13 @@ impl MaterialPasses for UnderwaterFogMaterial {
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         self.frame.camera_underwater()?;
         self.inner.pass(entry, vertex)
+    }
+
+    fn other_passes(&self, entry: EntryName, vertex: VertexKind) -> Vec<PassRef> {
+        if self.frame.camera_underwater().is_some() {
+            return Vec::new();
+        }
+        self.inner.pass(entry, vertex).into_iter().collect()
     }
 
     fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
@@ -2061,7 +2085,7 @@ mod tests {
         use crate::render::render_plain as plain;
         let inner: Arc<dyn MaterialPasses> =
             Arc::new(LayerMaterial::new(Arc::new(NamedTexture), VertexLayout::plain().id(), WATER_ENTRY, water_state(), plain::MATERIAL));
-        let cull_and_switch = |center: [f32; 3], with_state: bool| {
+        let culls_and_switch = |center: [f32; 3], with_state: bool| {
             let state = Arc::new(Halo3LevelState::default());
             state.set_frame_view(ahead());
             let setup = WaterSetup {
@@ -2070,14 +2094,17 @@ mod tests {
                 ..WaterSetup::default()
             };
             let material = WaterMaterial::new(Arc::clone(&inner), 0, false, Arc::new(WaterFrame::new(setup)));
-            let cull = material.pass(WATER_ENTRY, VertexKind::World).unwrap().state.cull;
+            let drawn = material.pass(WATER_ENTRY, VertexKind::World).unwrap().state.cull;
+            let other: Vec<CullKey> = material.other_passes(WATER_ENTRY, VertexKind::World).iter().map(|pass| pass.state.cull).collect();
+            assert!(material.other_passes(plain::MATERIAL, VertexKind::World).is_empty(), "the control: another entry has one side");
             let values = material.values(&ahead(), 0.0);
             let switch = values.iter().find(|(name, _)| *name == "k_is_camera_underwater").map(|(_, v)| v.clone());
-            (cull, switch)
+            (drawn, other, switch)
         };
-        assert_eq!(cull_and_switch([0.0; 3], true), (CullKey::FRONT, Some(BlockValue::Int(1))));
-        assert_eq!(cull_and_switch([0.0, 0.0, 100.0], true), (CullKey::BACK, Some(BlockValue::Int(0))));
-        assert_eq!(cull_and_switch([0.0; 3], false).0, CullKey::BACK, "no level view: the cull stays");
+        // Whichever side the camera loads on, the card asks for the other.
+        assert_eq!(culls_and_switch([0.0; 3], true), (CullKey::FRONT, vec![CullKey::BACK], Some(BlockValue::Int(1))));
+        assert_eq!(culls_and_switch([0.0, 0.0, 100.0], true), (CullKey::BACK, vec![CullKey::FRONT], Some(BlockValue::Int(0))));
+        assert_eq!(culls_and_switch([0.0; 3], false).0, CullKey::BACK, "no level view: the cull stays");
     }
 
     /// The ripple window leads the camera: level and looking down +y it

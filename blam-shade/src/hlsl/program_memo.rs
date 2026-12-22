@@ -17,7 +17,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::hlsl::emit::Translated;
 use crate::hlsl::parse::Program;
@@ -49,19 +49,73 @@ pub struct MemoStats {
     pub line_misses: u64,
 }
 
+type Translation = Result<Arc<Translated>, Arc<str>>;
+
+/// One Gen3 prewarm batch's results. Keep successes and failures available
+/// to all its workers, even if the load's bounded memo has evicted them.
+#[derive(Default)]
+pub(crate) struct PrewarmTranslations {
+    stages: Mutex<HashMap<String, Arc<OnceLock<Translation>>>>,
+}
+
+impl PrewarmTranslations {
+    pub(crate) fn translation(
+        &self,
+        key: Option<String>,
+        make: impl FnOnce() -> Result<Translated, String>,
+    ) -> Result<Translated, String> {
+        let (Some(key), Some(memo)) = (key, current()) else {
+            return make();
+        };
+        let stage = self.stages.lock().unwrap_or_else(PoisonError::into_inner)
+            .entry(key.clone()).or_default().clone();
+        // Neither the batch map nor the load memo is locked while this key
+        // translates or a worker waits for it.
+        let mut first = false;
+        let result = stage.get_or_init(|| {
+            first = true;
+            load_translation(&memo, &key, make)
+        });
+        if !first {
+            let mut held = memo.lock();
+            held.stats.translation_hits += 1;
+            held.keep_translation(&key, result);
+        }
+        copy_translation(result)
+    }
+}
+
 #[derive(Default)]
 struct Memo {
     programs: HashMap<String, Result<Arc<Program>, Arc<str>>>,
     /// Keys, least recently used first.
     order: VecDeque<String>,
     /// Translated stages by program key and options, the same window.
-    translations: HashMap<String, Result<Translated, Arc<str>>>,
+    translations: HashMap<String, Translation>,
     translation_order: VecDeque<String>,
     /// Whether materials bind untranslated ([`reflection_only`]).
     reflection_only: bool,
     /// Include files split into lines, by their text.
     lines: HashMap<Arc<str>, Arc<Lines>>,
     stats: MemoStats,
+}
+
+impl Memo {
+    fn keep_translation(&mut self, key: &str, result: &Translation) {
+        if self.translations.contains_key(key) {
+            let at = self.translation_order.iter().position(|known| known == key).expect("memoized key is in the order");
+            let key = self.translation_order.remove(at).expect("the position found");
+            self.translation_order.push_back(key);
+            return;
+        }
+        self.translations.insert(key.to_owned(), result.clone());
+        self.translation_order.push_back(key.to_owned());
+        if self.translation_order.len() > TRANSLATIONS_KEPT
+            && let Some(oldest) = self.translation_order.pop_front()
+        {
+            self.translations.remove(&oldest);
+        }
+    }
 }
 
 /// A load's memo, shareable with the threads it hands work to
@@ -192,30 +246,33 @@ pub fn memo_translation(
     let (Some(key), Some(memo)) = (key, current()) else {
         return make();
     };
+    copy_translation(&load_translation(&memo, &key, make))
+}
+
+fn copy_translation(result: &Translation) -> Result<Translated, String> {
+    result.as_ref().map(|stage| (**stage).clone()).map_err(|error| error.to_string())
+}
+
+fn load_translation(
+    memo: &LoadMemo,
+    key: &str,
+    make: impl FnOnce() -> Result<Translated, String>,
+) -> Translation {
     {
         let mut held = memo.lock();
-        if let Some(found) = held.translations.get(&key).cloned() {
+        if let Some(found) = held.translations.get(key).cloned() {
             held.stats.translation_hits += 1;
-            if let Some(at) = held.translation_order.iter().position(|k| *k == key) {
-                let k = held.translation_order.remove(at).expect("the position found");
-                held.translation_order.push_back(k);
-            }
-            return found.map_err(|error| error.to_string());
+            held.keep_translation(key, &found);
+            return found;
         }
     }
-    let made = make().map_err(Arc::<str>::from);
+    let made = make().map(Arc::new).map_err(Arc::<str>::from);
     let mut held = memo.lock();
     held.stats.translation_misses += 1;
-    if !held.translations.contains_key(&key) {
-        held.translation_order.push_back(key.clone());
-        held.translations.insert(key, made.clone());
-        while held.translation_order.len() > TRANSLATIONS_KEPT {
-            if let Some(oldest) = held.translation_order.pop_front() {
-                held.translations.remove(&oldest);
-            }
-        }
+    if !held.translations.contains_key(key) {
+        held.keep_translation(key, &made);
     }
-    made.map_err(|error| error.to_string())
+    made
 }
 
 /// `text` (an include file) split into lines: the memo's, else split now
@@ -294,6 +351,62 @@ mod tests {
             }
             let again = memo_program(Some("0".into()), || parsed("float f;")).unwrap();
             assert!(!Arc::ptr_eq(&oldest, &again), "the oldest left the window");
+        });
+    }
+
+    #[test]
+    fn prewarm_different_keys_can_translate_at_the_same_time() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let memo = LoadMemo::default();
+        let batch = PrewarmTranslations::default();
+        let (started_a, wait_a) = channel();
+        let (started_b, wait_b) = channel();
+        std::thread::scope(|scope| {
+            let (memo, batch) = (&memo, &batch);
+            let a = scope.spawn(move || install(Some(memo.clone()), || {
+                batch.translation(Some("a".into()), || {
+                    started_a.send(()).unwrap();
+                    wait_b.recv_timeout(Duration::from_secs(5)).expect("b can run while a is translating");
+                    Err("a".into())
+                })
+            }));
+            let b = scope.spawn(move || install(Some(memo.clone()), || {
+                batch.translation(Some("b".into()), || {
+                    started_b.send(()).unwrap();
+                    wait_a.recv_timeout(Duration::from_secs(5)).expect("a can run while b is translating");
+                    Err("b".into())
+                })
+            }));
+            assert_eq!(a.join().unwrap().unwrap_err(), "a");
+            assert_eq!(b.join().unwrap().unwrap_err(), "b");
+        });
+        assert_eq!(memo.stats().translation_misses, 2);
+    }
+
+    #[test]
+    fn prewarm_keeps_failed_keys_through_eviction_only_for_the_batch() {
+        let memo = LoadMemo::default();
+        install(Some(memo.clone()), || {
+            let batch = PrewarmTranslations::default();
+            let key = || Some("missing".to_owned());
+            assert_eq!(batch.translation(key(), || Err("original".into())).unwrap_err(), "original");
+            let evict = |round| {
+                for n in 0..TRANSLATIONS_KEPT {
+                    let _ = memo_translation(Some(format!("other {round} {n}")), || Err("other".into()));
+                }
+                assert!(!memo.lock().translations.contains_key("missing"));
+            };
+            evict(1);
+            let reused = batch.translation(key(), || panic!("the batch already tried this key"));
+            assert_eq!(reused.unwrap_err(), "original");
+            assert_eq!(memo_translation(key(), || panic!("the builder finds it again")).unwrap_err(), "original");
+
+            drop(batch);
+            evict(2);
+            let next = PrewarmTranslations::default().translation(key(), || Err("new batch".into()));
+            assert_eq!(next.unwrap_err(), "new batch");
         });
     }
 

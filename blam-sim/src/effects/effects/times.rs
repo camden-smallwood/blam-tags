@@ -573,6 +573,16 @@ impl EffectOnsets {
         }
         seen.1
     }
+
+    /// Take the effect `name` starts on `object` to run since `onset`, or to
+    /// be stopped, where that is known at any time asked, after a rewind too.
+    pub fn follow(&mut self, object: u8, name: &str, onset: Option<f32>) {
+        let seen = self.0.entry(object).or_default().entry(name.to_owned()).or_insert((false, 0.0));
+        seen.0 = onset.is_some();
+        if let Some(onset) = onset {
+            seen.1 = onset;
+        }
+    }
 }
 
 /// An effect's random seed as the game makes it: its `fixed random seed`

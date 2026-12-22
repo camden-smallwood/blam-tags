@@ -13,7 +13,8 @@
 //! | [`sound_commands`] | – | ops to the session, feedback from it |
 //! | [`sound_definitions`] (+ `_halo1`, `_halo2`) | `sound_definitions` | a `sound` tag as the engine uses it |
 //! | [`sound_classes`] | `sound_classes` | per-class defaults and limits |
-//! | [`sound_permutations`] | `sound_definitions.cpp` (selection) | pitch range and permutation choice |
+//! | [`sound_permutations`] | `sound_definitions.cpp` (selection) | permutation choice |
+//! | [`sound_pitch_ranges`] | `sound_definitions.cpp`, `sound_manager_internals.inl` | pitch ranges: the pick by pitch, overlaps, a loop's pitch limits |
 //! | [`looping_sound_definitions`] | `looping_sound_manager.h` | a `sound_looping` tag |
 //! | [`looping_sound_manager`] | `looping_sound_manager` | the classic loop controller and choice queues |
 //! | [`game_sound_spatialization`] | `game_sound_spatialization` | distance, cone, Doppler, direction |
@@ -54,6 +55,7 @@ pub mod sound_object_rtpcs;
 pub mod sound_object_sweeteners;
 pub mod sound_obstruction;
 pub mod sound_permutations;
+pub mod sound_pitch_ranges;
 pub mod sound_scene;
 pub mod sound_range_halo2;
 pub mod sound_scenery;

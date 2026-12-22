@@ -171,6 +171,10 @@ impl CheapPart {
 }
 
 impl MaterialPasses for CheapPart {
+    fn corner_stride(&self, _: EntryName) -> Option<usize> {
+        Some(super::CHEAP_RECORD_BYTES)
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
         (entry == CHEAP).then(|| PassRef {

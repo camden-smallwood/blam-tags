@@ -216,20 +216,21 @@ pub fn volume_draw(frame: &ModelGpuFrame, index: usize) -> Option<StripDraw> {
         return None;
     }
     let values = frame.function_values_of_object(at.object);
-    volume_strip_draw(at, values, bones_of(frame), &camera_view_frame(&frame.camera), frame.time)
+    volume_strip_draw(at, values, bones_of(frame), &camera_view_frame(&frame.camera), (frame.time, 0.0))
 }
 
-/// `at`'s draw seen from `view` at `time` (module doc), or none when it has
-/// no Halo 4 material or draws nothing; the object view's and a level's.
+/// `at`'s draw seen from `view` at `time`, its effect begun at `onset`
+/// (module doc), or none when it has no Halo 4 material or draws nothing;
+/// the object view's and a level's.
 pub fn volume_strip_draw(
     at: &blam_sim::effects::light_volumes::Gen3LightVolumeAt,
     values: Option<&blam_sim::objects::object_functions::FunctionValues>,
     bones: Option<&[[f32; 4]]>,
     view: &blam_sim::render::render_view::ViewFrame,
-    time: f32,
+    (time, onset): (f32, f32),
 ) -> Option<StripDraw> {
     at.h4_material()?;
-    let draw = at.h4_draw(values, bones, view, time, 0.0)?;
+    let draw = at.h4_draw(values, bones, view, time, onset)?;
     if draw.states.is_empty() {
         return None;
     }
@@ -265,22 +266,23 @@ pub fn tracer_draw(frame: &ModelGpuFrame, index: usize) -> Option<StripDraw> {
         return None;
     }
     let values = frame.function_values_of_object(at.object);
-    tracer_strip_draw(at, values, bones_of(frame), camera_view_frame(&frame.camera).eye, frame.time)
+    tracer_strip_draw(at, values, bones_of(frame), camera_view_frame(&frame.camera).eye, (frame.time, 0.0))
 }
 
-/// `at`'s draw seen from `eye` at `time` (module doc), or none while it
-/// trails or draws one profile or fewer; the object view's and a level's.
+/// `at`'s draw seen from `eye` at `time`, its effect begun at `onset`
+/// (module doc), or none while it trails or draws one profile or fewer; the
+/// object view's and a level's.
 pub fn tracer_strip_draw(
     at: &blam_sim::effects::tracers_halo4::H4TracerAt,
     values: Option<&blam_sim::objects::object_functions::FunctionValues>,
     bones: Option<&[[f32; 4]]>,
     eye: [f32; 3],
-    time: f32,
+    (time, onset): (f32, f32),
 ) -> Option<StripDraw> {
     if at.trails() {
         return None;
     }
-    let draw = at.draw(values, bones, eye, time, 0.0)?;
+    let draw = at.draw(values, bones, eye, time, onset)?;
     let count = draw.states.len();
     if count <= 1 || draw.strips == 0 {
         return None;

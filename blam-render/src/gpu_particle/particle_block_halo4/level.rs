@@ -55,6 +55,7 @@ use std::sync::Arc;
 use blam_sim::geometry::geometry_sampling::Sh9Light;
 use blam_sim::geometry::geometry_sampling_halo4::Halo4Sample;
 use blam_sim::geometry::lightprobe_definitions::Sh9Rgb;
+use blam_sim::objects::object_functions::live::LiveObjects;
 use blam_sim::render::render_objects_static_lighting::ravi_constants;
 use blam_sim::render::render_exposure::effect_lighting_constants;
 use blam_sim::scenario::structure_meta_halo4::{flag_markers, flag_transform, spawned_flag_effects};
@@ -194,7 +195,7 @@ impl<'a> FlagEffectReader<'a> {
         let volumes = blam_sim::effects::light_volumes::read_h3_light_volumes(&self.reader, &object, 0, &markers, frame);
         let resolve = crate::gpu_particle::tracer_gpu_halo4::h4_tracer_material(&self.reader);
         let tracers = blam_sim::effects::tracers_halo4::read_h4_tracers(&self.reader, &object, 0, &markers, frame, &resolve);
-        let place = |strip| H4PlacedStrip { strip, to_world, values: None, time: STILL_TIME };
+        let place = |strip| H4PlacedStrip { strip, object: None, to_world, values: None, time: STILL_TIME };
         Ok(volumes
             .into_iter()
             .filter(|at| at.h4_material().is_some())
@@ -286,12 +287,13 @@ impl H4Effects {
     }
 }
 
-/// The level's effect scenery and flagged effects (module doc) into
-/// `scene`, sized and sorted from `view` (the starting camera), their soft
-/// fade reading the level's depth (direct form), their draws reading
-/// `globals` (the level's) where given. `None` when nothing has particles.
+/// The level's effect scenery, following the functions of its `live`
+/// objects, and flagged effects (module doc) into `scene`, sized and sorted
+/// from `view` (the starting camera), their soft fade reading the level's
+/// depth (direct form), their draws reading `globals` (the level's) where
+/// given. `None` when nothing has particles.
 pub fn h4_effects_layer(
-    level: &Level,
+    (level, live): (&Level, &LiveObjects),
     assembly: &Halo4LevelAssembly,
     source: &LevelSource,
     scene: &mut Scene,
@@ -311,7 +313,7 @@ pub fn h4_effects_layer(
     let heap = Arc::new(blam_sim::effects::particles::collision_heap::CollisionHeap::default());
     let object_colliders: Arc<dyn blam_sim::physics::collisions::ObjectColliders> =
         Arc::new(blam_sim::physics::collision_models::ObjectCollision::build(level, &tag_source, source.game));
-    let mut loader = EffectSceneryLoader::new(&source.host, &tag_source, source.game).with_collision_heap(Arc::clone(&heap)).with_object_collision(object_colliders);
+    let mut loader = EffectSceneryLoader::new(&source.host, &tag_source, source.game).with_live(live).with_collision_heap(Arc::clone(&heap)).with_object_collision(object_colliders);
     for mut set in loader.sets(level, STILL_TIME, None) {
         let object = set.object.unwrap_or(u32::MAX);
         if let Some(light) = assembly.object_lights.get(object as usize) {
@@ -327,10 +329,10 @@ pub fn h4_effects_layer(
         use crate::effects::tracers_halo4::level_strips::H4LevelStrip;
         use crate::effects::tracers_halo4::level_strips::H4PlacedStrip;
         use crate::gpu_particle::light_volume_gpu::LevelPart;
-        for (_, part) in loader.effect_parts(level, STILL_TIME) {
+        for (object, part) in loader.effect_parts(level, STILL_TIME) {
             match part {
                 LevelPart::Volume(volume) if volume.at.h4_material().is_some() => {
-                    strips.push(H4PlacedStrip { strip: H4LevelStrip::Volume(volume.at), to_world: volume.to_world, values: volume.values, time: volume.time });
+                    strips.push(H4PlacedStrip { strip: H4LevelStrip::Volume(volume.at), object: Some(object as u32), to_world: volume.to_world, values: volume.values, time: volume.time });
                 }
                 LevelPart::Volume(_) => notes.push("light volume without a Halo 4 material: not drawn".to_owned()),
                 LevelPart::Beam(_) => notes.push("beam (Halo 4 draws tracers): not drawn".to_owned()),
@@ -338,8 +340,8 @@ pub fn h4_effects_layer(
                 LevelPart::Contrail(_) => {}
             }
         }
-        for (_, at, to_world, values) in loader.effect_tracers(level, STILL_TIME) {
-            strips.push(H4PlacedStrip { strip: H4LevelStrip::Tracer(at), to_world, values, time: STILL_TIME });
+        for (object, at, to_world, values) in loader.effect_tracers(level, STILL_TIME) {
+            strips.push(H4PlacedStrip { strip: H4LevelStrip::Tracer(at), object: Some(object as u32), to_world, values, time: STILL_TIME });
         }
     }
     notes.extend(loader.notes.iter().take(20).cloned());

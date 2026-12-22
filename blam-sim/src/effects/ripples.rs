@@ -123,8 +123,10 @@ use crate::effects::effects::ONE_TICK;
 use crate::game::game_time::STILL_TIME;
 use crate::math::random_math::Random;
 use crate::game::game_rules::MCC_TICK_RATE;
+use crate::objects::object_functions::live::EffectValues;
 use crate::physics::water_physics::{WaterVolumes, game_ticks};
 use crate::tag_files::BackendTags;
+use crate::visibility::hidden_objects::HiddenObjects;
 use blam_tags::math::real_math::length;
 
 /// `k_real_epsilon`.
@@ -568,16 +570,30 @@ pub struct RippleSource {
     pub surface: [f32; 3],
     pub water_velocity: [f32; 3],
     pub definition: RippleDefinition,
+    /// The object's function values, which start and stop its effect; none
+    /// for an effect that always runs.
+    pub values: Option<EffectValues>,
 }
+
+/// A ripple part of a placed object: the object's `Level::objects` index,
+/// the part, its origin in the world, and the object's function values.
+pub type PlacedRipple = (usize, Gen3RippleAt, [f32; 3], Option<EffectValues>);
 
 impl RippleSource {
     /// The part at `origin` (world) over `volumes`: none when the sphere
     /// 0.025 below it is in no water.
-    pub fn on_water(object: usize, part: Gen3RippleAt, origin: [f32; 3], definition: RippleDefinition, volumes: &WaterVolumes) -> Option<Self> {
+    pub fn on_water((object, part, origin, values): PlacedRipple, definition: RippleDefinition, volumes: &WaterVolumes) -> Option<Self> {
         let position = [origin[0], origin[1], origin[2] - WATER_SURFACE_EPSILON];
         let hit = volumes.test_sphere(position, WATER_PHYSICS_EPSILON)?;
         let surface = [position[0], position[1], position[2] + hit.surface_distance];
-        Some(Self { object, part, surface, water_velocity: hit.water_velocity, definition })
+        Some(Self { object, part, surface, water_velocity: hit.water_velocity, definition, values })
+    }
+
+    /// Whether its effect runs and makes the part in the step `(from, to]`
+    /// of the effects' clock.
+    fn made_within(&self, from: f32, to: f32) -> bool {
+        let onset = self.values.as_ref().map_or(Some(0.0), |values| values.onset(self.part.scale_name(), to));
+        onset.is_some_and(|onset| self.part.made_within(from - onset, to - onset))
     }
 
     /// `active_user_close_to_point_not_deterministic(surface, distance)`
@@ -600,6 +616,8 @@ struct Clock {
     /// The level time the ring stands at.
     time: f32,
     random: Random,
+    /// Which sources' objects the ring was run without.
+    left_out: Vec<bool>,
 }
 
 /// A level's ripple parts and the ring they feed (module doc).
@@ -611,6 +629,7 @@ pub struct Halo3Ripples {
     clock: Mutex<Option<Clock>>,
     /// Halo 3's ripple code or Reach's.
     rules: RippleRules,
+    hidden: HiddenObjects,
 }
 
 impl Halo3Ripples {
@@ -622,18 +641,29 @@ impl Halo3Ripples {
 
     /// Over `sources`, run by `rules`'s code; none without any.
     pub fn with_rules(sources: Vec<RippleSource>, rules: RippleRules) -> Option<Self> {
-        (!sources.is_empty()).then(|| Self { sources, state: Arc::new(Mutex::new(RippleState::with_rules(rules))), clock: Mutex::new(None), rules })
+        (!sources.is_empty()).then(|| Self { sources, state: Arc::new(Mutex::new(RippleState::with_rules(rules))), clock: Mutex::new(None), rules, hidden: HiddenObjects::default() })
     }
 
-    /// The ripple parts `parts` (each object's `Level::objects` index, the
-    /// part and its world origin: the level's started attachments' at the
-    /// still's moment) that stand over `volumes`, their definitions read
-    /// through `p`, run by `rules`'s code. Parts over no water, or whose
-    /// ripple does not read, are noted and left out.
-    pub fn load_with(parts: impl IntoIterator<Item = (usize, Gen3RippleAt, [f32; 3])>, p: &BackendTags, volumes: &WaterVolumes, notes: &mut Vec<String>, rules: RippleRules) -> Option<Self> {
+    /// Leave out the ripples of the objects `hidden` holds, as it stands at
+    /// each [`Self::advance_to`].
+    pub fn follow(&mut self, hidden: &HiddenObjects) {
+        self.hidden = hidden.clone();
+    }
+
+    /// Whether each source's object is hidden.
+    fn left_out(&self) -> Vec<bool> {
+        let hidden = self.hidden.current_created();
+        self.sources.iter().map(|source| u32::try_from(source.object).is_ok_and(|object| hidden.contains(&object))).collect()
+    }
+
+    /// The ripple parts `parts` (the level's started attachments') that
+    /// stand over `volumes`, their definitions read through `p`, run by
+    /// `rules`'s code. Parts over no water, or whose ripple does not read,
+    /// are noted and left out.
+    pub fn load_with(parts: impl IntoIterator<Item = PlacedRipple>, p: &BackendTags, volumes: &WaterVolumes, notes: &mut Vec<String>, rules: RippleRules) -> Option<Self> {
         let mut definitions: HashMap<String, Option<RippleDefinition>> = HashMap::new();
         let mut sources = Vec::new();
-        for (object, part, origin) in parts {
+        for (object, part, origin, values) in parts {
             let definition = definitions
                 .entry(part.path.clone())
                 .or_insert_with(|| match RippleDefinition::load(p, &part.path) {
@@ -647,7 +677,7 @@ impl Halo3Ripples {
                 .copied();
             let Some(definition) = definition else { continue };
             let path = part.path.clone();
-            match RippleSource::on_water(object, part, origin, definition, volumes) {
+            match RippleSource::on_water((object, part, origin, values), definition, volumes) {
                 Some(source) => sources.push(source),
                 None => notes.push(format!("ripples: {path} (object {object}) at {origin:?} is over no water")),
             }
@@ -656,31 +686,35 @@ impl Halo3Ripples {
     }
 
     /// The events made in the step `(from, to]` of the level clock, seen
-    /// from `eye`.
-    pub fn events_within(&self, from: f32, to: f32, eye: [f32; 3]) -> Vec<(RippleDefinition, InteractionEvent)> {
+    /// from `eye`, by the sources not `left_out`.
+    fn events_within(&self, left_out: &[bool], from: f32, to: f32, eye: [f32; 3]) -> Vec<(RippleDefinition, InteractionEvent)> {
         self.sources
             .iter()
-            .filter(|source| source.part.made_within(STILL_TIME + from, STILL_TIME + to) && source.close_to(eye))
-            .map(|source| source.event(self.rules))
+            .zip(left_out)
+            .filter(|(source, out)| !**out && source.made_within(STILL_TIME + from, STILL_TIME + to) && source.close_to(eye))
+            .map(|(source, _)| source.event(self.rules))
             .collect()
     }
 
     /// Run the ring to level time `time` seen from `eye` (module doc): on
     /// from where it stands, or over from [`PRE_ROLL`] before `time` when
-    /// asked for an earlier moment or one further on than that.
+    /// asked for an earlier moment or one further on than that, or once a
+    /// source's object hides or shows: its ripples go or come at once, also
+    /// while the clock stands.
     pub fn advance_to(&self, time: f32, eye: [f32; 3]) {
+        let left_out = self.left_out();
         let mut clock = self.clock.lock().unwrap_or_else(PoisonError::into_inner);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let restart = clock.as_ref().is_none_or(|c| time < c.time || time - c.time > PRE_ROLL);
+        let restart = clock.as_ref().is_none_or(|c| time < c.time || time - c.time > PRE_ROLL || c.left_out != left_out);
         if restart {
             *state = RippleState::with_rules(self.rules);
-            *clock = Some(Clock { time: time - PRE_ROLL, random: Random(RIPPLE_SEED) });
+            *clock = Some(Clock { time: time - PRE_ROLL, random: Random(RIPPLE_SEED), left_out });
         }
         let Some(clock) = clock.as_mut() else { return };
         while clock.time < time {
             let next = (clock.time + ONE_TICK).min(time);
             let dt = next - clock.time;
-            let events = self.events_within(clock.time, next, eye);
+            let events = self.events_within(&clock.left_out, clock.time, next, eye);
             let tick = game_ticks(next);
             let random = &mut clock.random;
             // `ripple_check_new` stamps the add, then while a ripple is
@@ -744,7 +778,7 @@ mod ripple_ring_tests {
     fn a_ripple_part_lands_on_the_water_surface_as_the_game_tests_it() {
         let volumes = pool();
         let times = EffectTimes::lasting();
-        let at = |z: f32| RippleSource::on_water(0, part(times.clone()), [1.0, 2.0, z], definition(), &volumes);
+        let at = |z: f32| RippleSource::on_water((0, part(times.clone()), [1.0, 2.0, z], None), definition(), &volumes);
         let on = at(0.0).expect("a part on the surface tests in the water");
         assert!((on.surface[2] - -WATER_PHYSICS_EPSILON).abs() < 1e-5, "surface: {:?}", on.surface);
         assert_eq!(on.water_velocity, [1.0, 0.0, 0.0]);
@@ -760,7 +794,7 @@ mod ripple_ring_tests {
     fn a_looping_ripple_part_feeds_the_ring_within_forty_units() {
         let volumes = pool();
         let times = EffectTimes::of_events(&[([0.0, 0.0], [0.35, 0.35])], false);
-        let source = RippleSource::on_water(0, part(times), [0.0; 3], definition(), &volumes).unwrap();
+        let source = RippleSource::on_water((0, part(times), [0.0; 3], None), definition(), &volumes).unwrap();
         let ripples = Halo3Ripples::new(vec![source]).unwrap();
         ripples.advance_to(1.0, [0.0, 0.0, 10.0]);
         let live = |r: &Halo3Ripples| r.state.lock().unwrap().particles.iter().filter(|p| p.life > 0.0 || p.duration > 0.0).count();
@@ -773,6 +807,58 @@ mod ripple_ring_tests {
         far.advance_to(1.0, [0.0, 41.0, 0.0]);
         assert_eq!(live(&far), 0, "control: 41 units off, no ripple");
         assert!(!far.state.lock().unwrap().is_active(game_ticks(1.0)));
+    }
+
+    /// A hidden object's ripples leave the water at once, also while the
+    /// clock stands, and another object's stay; shown again, they are back.
+    #[test]
+    fn a_hidden_objects_ripples_leave_the_ring() {
+        let volumes = pool();
+        let source = |object: usize, x: f32| {
+            let times = EffectTimes::of_events(&[([0.0, 0.0], [0.35, 0.35])], false);
+            RippleSource::on_water((object, part(times), [x, 0.0, 0.0], None), definition(), &volumes).unwrap()
+        };
+        let hidden = HiddenObjects::default();
+        let mut ripples = Halo3Ripples::new(vec![source(2, -5.0), source(6, 5.0)]).unwrap();
+        ripples.follow(&hidden);
+        // Which of the two the ring's particles stand at.
+        let seen = || {
+            ripples.advance_to(1.0, [0.0, 0.0, 10.0]);
+            let state = ripples.state.lock().unwrap();
+            let made = |side: f32| state.particles.iter().any(|p| p.duration > 0.0 && p.position[0] * side > 0.0);
+            [made(-1.0), made(1.0)]
+        };
+        assert_eq!(seen(), [true, true], "nothing hidden");
+        hidden.set_created(std::collections::HashSet::from([6]));
+        assert_eq!(seen(), [true, false], "object 6 hidden at the same moment");
+        hidden.set_created(std::collections::HashSet::new());
+        assert_eq!(seen(), [true, true], "shown again");
+    }
+
+    /// An effect a scale starts and stops makes its ripples only while the
+    /// scale is on, its events from where it came on: with `blink` on for
+    /// the later half of every second, one 0.1 s in lands 0.6 s in. One
+    /// whose scale holds off makes none, one whose holds on makes them from
+    /// the level's start.
+    #[test]
+    fn a_ripples_effect_follows_its_scale() {
+        use crate::objects::object_functions::live::blinking_test_level;
+        let object = Arc::clone(blinking_test_level().live.get(0).expect("it moves"));
+        let scales = ["blink", "steady", "missing"].map(str::to_owned);
+        let values = EffectValues::following(object, &scales).expect("two come on");
+        let made = |scale: &str, every_tick: bool, from: f32, to: f32| {
+            // A run of its event lasts longer than the scale is on.
+            let part = Gen3RippleAt { scale_by: scale.to_owned(), every_tick, ..part(EffectTimes::of_events(&[([0.1, 0.1], [9.0, 9.0])], false)) };
+            let source = RippleSource::on_water((0, part, [0.0; 3], Some(values.clone())), definition(), &pool()).unwrap();
+            source.made_within(STILL_TIME + from, STILL_TIME + to)
+        };
+        for second in [0.0, 1.0, 5.0] {
+            let within = |from: f32, to: f32| made("blink", false, second + from, second + to);
+            assert_eq!([within(0.05, 0.15), within(0.52, 0.55), within(0.55, 0.7), within(0.7, 0.9)], [false, false, true, false], "second {second}");
+            assert_eq!([0.3, 0.55, 0.8].map(|at| made("blink", true, second + at - 0.01, second + at)), [false, false, true], "every tick, second {second}");
+        }
+        assert!(made("steady", false, 0.05 - STILL_TIME, 0.15 - STILL_TIME) && !made("steady", false, 0.55, 0.7));
+        assert!(!made("missing", true, 0.0, 0.5) && !made("missing", true, 0.5, 1.0));
     }
 }
 

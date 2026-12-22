@@ -253,7 +253,7 @@ pub fn with_element<R>(owners: &mut OwnerTags, p: &BackendTags, table: &SubjectT
 /// `frustum near width`, `frustum height scale`, `frustum field of view`
 /// (degrees), `gel bitmap`, falloff = cutoff = maximum distance (Ares
 /// `lights.cpp:968–1039`, `games::halo3::lights::tag_geometry`).
-fn light_definition(family: GameFamily, root: &TagStruct<'_>) -> (LightShape, Option<String>) {
+pub(crate) fn light_definition(family: GameFamily, root: &TagStruct<'_>) -> (LightShape, Option<String>) {
     let real = |name: &str| root.read_real(name).unwrap_or(0.0);
     let kind = root.field("type");
     if matches!(family, GameFamily::Halo2) {
@@ -291,7 +291,7 @@ fn light_definition(family: GameFamily, root: &TagStruct<'_>) -> (LightShape, Op
 /// `height scale`, `field of view` (an angle: radians), `falloff distance`,
 /// `cutoff distance`; a sphere's radius is the cutoff
 /// (`games::halo3::lights`).
-fn custom_geometry(element: &TagStruct<'_>) -> Option<LightShape> {
+pub(crate) fn custom_geometry(element: &TagStruct<'_>) -> Option<LightShape> {
     let data = element.descend("light data")?;
     if !has_flag(&data, "flags", "custom geometry") {
         return None;

@@ -22,6 +22,20 @@ pub enum BspSelection {
     SingleBsp(BspIndex),
 }
 
+impl BspSelection {
+    /// The zone set's name or the BSP's tag basename. An unnamed entry
+    /// has an empty name; an index outside the scenario has no entry.
+    pub fn name(self, scenario: &ScenarioModel) -> Option<&str> {
+        match self {
+            Self::ZoneSet(i) => Some(&scenario.zone_sets.get(usize::from(i))?.name),
+            Self::SingleBsp(i) => {
+                let bsp = scenario.bsps.get(usize::from(i))?;
+                Some(bsp.structure.as_ref().and_then(|r| r.path.rsplit(['\\', '/']).next()).unwrap_or_default())
+            }
+        }
+    }
+}
+
 /// The zone-set postprocess for `mode`: a scenario with no valid set gets one
 /// set per BSP.
 ///

@@ -19,6 +19,9 @@ pub enum Picked {
     Nothing,
     Instance(u32),
     Object(u32),
+    /// Something an object's effect draws, by the object's `Level::objects`
+    /// index (not [`Self::Object`]'s from Halo 3 on).
+    Effect(u32),
     Other(u8, u32),
 }
 

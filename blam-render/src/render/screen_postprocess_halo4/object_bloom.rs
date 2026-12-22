@@ -3,7 +3,7 @@
 //! preview camera fx's), added by the composite
 //! ([`crate::render::views::object_view_halo4::H4Composite::with_bloom`]).
 //!
-//! The chain is the level's ([`crate::render::screen_postprocess_halo4::h4_bloom_chain`]: the same
+//! The chain is the level's ([`crate::render::screen_postprocess_halo4::H4BloomLayer::for_level`]: the same
 //! surfaces, passes and order) with two differences, both the object view's:
 //!
 //! - **Orientation.** The object frame's pictures lie in memory as the GL
@@ -20,12 +20,16 @@
 //!   `graded` branch). A full-screen stage binds only targets, so that pass
 //!   is a material on a screen quad ([`H4BloomCurve`]), drawn by a stage
 //!   ([`curve_stage`]) in the level curve's place. With no lookup the
-//!   level chain's curve stays: 159's `colorGradingCount` 0 technique, its
-//!   intensity the sample's alpha (`min(a, 1/32)`), not a luminance.
+//!   level chain's curve stays: 159's `colorGradingCount` 0 technique.
+//!   Either way it is the level's packed-light technique, whose
+//!   self-illumination is a luminance ramp and whose sample alpha is 0
+//!   (`FAKE_SELF_ILLUM`): the object frame's light keeps an alpha only for
+//!   the composite over the background.
 
 use std::sync::Arc;
 
-use crate::render::screen_postprocess_halo4::{BLOOM_DIVISORS, H4BloomChain, H4BloomSettings, h4_bloom_chain, pass_shader};
+use super::{FAKE_SELF_ILLUM, packed_light_bloom_chain};
+use crate::render::screen_postprocess_halo4::{BLOOM_DIVISORS, H4BloomChain, H4BloomSettings, pass_shader};
 use crate::render::views::object_view_halo4::composite_vertex_stage;
 use crate::rasterizer::rasterizer_shader_definitions::{ShaderCache, ShaderStage, StageSource};
 use crate::render::screen_postprocess_halo2::screen_instance;
@@ -106,7 +110,7 @@ pub fn object_down_shader(divisor: u32, scale: [f32; 4], scaled: bool) -> Shader
 /// (module doc) and, when `drawn_curve`, the curve stage replaced by
 /// [`curve_stage`].
 pub fn h4_object_bloom_chain(settings: &H4BloomSettings, base: u32, drawn_curve: bool) -> H4BloomChain {
-    let level = h4_bloom_chain(settings, base);
+    let level = packed_light_bloom_chain(settings, base);
     let mut chain = H4BloomChain { stages: Vec::with_capacity(level.stages.len()), shaders: Vec::new() };
     for mut stage in level.stages {
         let target = stage.targets.color.first().and_then(|target| match target {
@@ -164,10 +168,10 @@ pub fn curve_stage(base: u32) -> StageDesc {
 
 /// The graded curve's fragment stage (module doc): `temp` read bilinearly
 /// at the small surface's coordinate (its size by the chain's rule from the
-/// scene's), saturated × 8, the self-illumination alpha at most 1/32, the
-/// intensity the lookup's alpha at the colour (texel centres by
-/// `grading_scale`, `grading_offset`), `c · (highlight · I + self_illum · a
-/// + inherent)` with `I` in alpha.
+/// scene's), saturated × 8, the self-illumination `a` the packed light's
+/// ramp (`FAKE_SELF_ILLUM`), the intensity the lookup's alpha at the colour
+/// (texel centres by `grading_scale`, `grading_offset`), `c · (highlight · I
+/// + self_illum · a + inherent)` with `I` in alpha.
 pub fn curve_fragment_stage(settings: &H4BloomSettings, grading_scale: [f32; 3], grading_offset: [f32; 3]) -> ShaderStage {
     let v3 = |v: [f32; 3]| format!("vec3<f32>({}, {}, {})", wgsl_float(v[0]), wgsl_float(v[1]), wgsl_float(v[2]));
     let source = format!(
@@ -197,7 +201,7 @@ fn fs_h4_object_bloom_curve(@builtin(position) frag: vec4<f32>) -> @location(0) 
     let uv = frag.xy / target_size;
     let s = bilinear(source, uv);
     let c = clamp(s.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 8.0;
-    let a = min(s.a, 1.0 / 32.0);
+    let a = {FAKE_SELF_ILLUM};
     let intensity = textureSampleLevel(grading, grading_sampler, c * {scale} + {offset}, 0.0).a;
     let k = {highlight} * intensity + {self_illum} * a + {inherent};
     return vec4<f32>(c * k, intensity);
@@ -293,6 +297,7 @@ impl MaterialPasses for H4BloomCurve {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::screen_postprocess_halo4::h4_bloom_chain;
 
     fn wgsl_of(stage: &ShaderStage) -> &str {
         let StageSource::Wgsl(text) = &stage.source else { panic!("a WGSL stage") };
@@ -363,6 +368,23 @@ mod tests {
                 assert!(chain.shaders.iter().chain(plain.shaders.iter()).any(|s| s.id() == id), "{}", stage.name);
             }
         }
+    }
+
+    /// With and without a lookup the object's curve is the packed light's, as
+    /// a level's: a luminance ramp, never the frame's own alpha. The control:
+    /// the level's curve for an RGBA light is another shader.
+    #[test]
+    fn the_object_curve_is_the_packed_lights() {
+        use crate::render::screen_postprocess_halo4::{BloomIntensity, H4BloomLayer};
+        let level = H4BloomLayer::for_level(6, OBJECT_BLOOM, &[], &BloomIntensity::Alpha);
+        let curve = |chain: &H4BloomChain| chain.stages.iter().find(|s| s.name == CURVE_STAGE).expect("the curve").kind.clone();
+        let StageKind::FullScreenByHdr { rgba, packed, .. } = curve(level.chain(None)) else { panic!("a level picks its curve by the light's format") };
+        assert_ne!(rgba, packed);
+        let plain = h4_object_bloom_chain(&OBJECT_BLOOM, 6, false);
+        assert!(matches!(curve(&plain), StageKind::FullScreen(id) if id == packed));
+        let graded = curve_fragment_stage(&OBJECT_BLOOM, [15.0 / 16.0; 3], [1.0 / 32.0; 3]);
+        assert!(wgsl_of(&graded).contains(FAKE_SELF_ILLUM));
+        assert!(!wgsl_of(&graded).contains("s.a"), "{}", wgsl_of(&graded));
     }
 
     /// The graded curve reads the lookup's alpha at the colour × 8 and

@@ -143,7 +143,8 @@ fn constants_block(binding: u32, rows: usize) -> String {
     format!("\nstruct PostConstants {{\n    rows: array<vec4<f32>, {rows}>,\n}};\n@group(0) @binding({binding}) var<uniform> constants: PostConstants;\n")
 }
 
-/// The post chain's fragment shaders, in order: threshold, the bloom
+/// The post chain's fragment shaders, in order: the threshold over the dark
+/// target and then over the main one, the bloom
 /// ([`BloomChain`]: two gaussian reductions, each level blurred in its own
 /// texels, the coarser added bilinearly), the composite.
 ///
@@ -153,7 +154,10 @@ fn constants_block(binding: u32, rows: usize) -> String {
 /// after the albedo pass.
 #[derive(Debug, Clone)]
 pub struct PostChain {
+    /// Over the dark target ([`threshold_stage`]).
     pub threshold: PostShader,
+    /// Over the main target, with the first's ([`threshold_ldr_stage`]).
+    pub threshold_ldr: PostShader,
     pub bloom: BloomChain,
     /// The exposure surface, from the mini level ([`exposure_stage`]).
     pub exposure: PostShader,
@@ -520,61 +524,114 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
     .with_constants(vec![[sensitivity, 0.0, 0.0, 0.0]])
 }
 
-/// The bloom threshold (48 `downsample_4x4_block_bloom`) without its
-/// constants: Halo 3's, or with `odst` ODST's compiled shader's decode of
-/// the four taps' sum ([`ODST_THRESHOLD_DECODE`]).
+/// The curve both threshold passes end in, on `color` (never black: the kit's
+/// 1e-8 start keeps the divide finite): the bloom's color, and in alpha the
+/// intensity, which the exposure surface meters. The constants are the
+/// threshold, which moves with the metered exposure every frame, and the
+/// inherent share.
+const THRESHOLD_CURVE: &str = r#"
+fn threshold(color: vec3<f32>) -> vec4<f32> {
+    let i = dot(color, vec3<f32>(0.299, 0.587, 0.114));
+    let luma = max(i * constants.rows[0].y, i - constants.rows[0].x);
+    return vec4<f32>(color * (luma / i), i);
+}
+"#;
+
+/// The bloom threshold's first pass (48 `downsample_4x4_block_bloom`)
+/// without its constants: the dark target (`accum_HDR`), which holds what
+/// the lit passes wrote 128 times down, up to 128, as its 8 or 10 bits keep
+/// it. Halo 3's, or with `odst` ODST's compiled shader's decode of the four
+/// taps' sum (`ODST_THRESHOLD_DECODE`). [`threshold_ldr_stage`] follows it
+/// (`postprocess_player_view`, Halo 3 Sapien 0x1408449A0, ODST Sapien
+/// 0x1408CCA80).
 pub fn threshold_stage(odst: bool) -> PostShader {
     post_stage(
         "halo3 bloom threshold",
         &format!(
-            r#"{block}
-// One pixel as the game's threshold reads it: `accum_HDR` ("dark", MCC
-// R8G8B8A8_UNORM_SRGB) holds E·L/128, so × DARK_COLOR_MULTIPLIER (2^7) each
-// channel is 0..128, and the UNORM write turns a NaN into 0 and an
-// infinity into 1 (128). Unclamped, one non-finite pixel poisons its
-// block, and the blurs spread it over a mini-level rectangle (H3-RECT).
-fn dark_channel(x: f32) -> f32 {{
+            r#"{block}{THRESHOLD_CURVE}{odst_fn}
+@fragment
+fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
+    // The 4x4 block the pixel's quarter-resolution texel covers. The game's
+    // four bilinear taps average four pixels each: their sum is a quarter of
+    // the block's.
+    let base = {base};
+    var total = vec3<f32>(0.0);
+    for (var y = 0; y < 4; y++) {{
+        for (var x = 0; x < 4; x++) {{
+            total += load0(base + vec2<i32>(x, y)).rgb;
+        }}
+    }}
+    let sum = total * 0.25 + vec3<f32>(1e-8);
+    return threshold({color});
+}}
+"#,
+            block = constants_block(1, 1),
+            odst_fn = if odst { ODST_THRESHOLD_DECODE } else { "" },
+            color = if odst {
+                format!("vec3<f32>(odst_decode(sum.x), odst_decode(sum.y), odst_decode(sum.z)) * {}", lit(DARK_COLOR_MULTIPLIER))
+            } else {
+                format!("sum * {}", lit(DARK_COLOR_MULTIPLIER / 4.0))
+            },
+            // The texel: the target's own pixel (`aux_small`), else the
+            // pixel's 4×4 block in a full-size target.
+            base = if bloom_levels_own_size() { "vec2<i32>(frag.xy) * vec2<i32>(4)" } else { "(vec2<i32>(frag.xy) / vec2<i32>(4)) * vec2<i32>(4)" },
+        ),
+    )
+}
+
+/// The threshold's second pass (67 `downsample_4x4_block_bloom_LDR`, the same
+/// compiled shader in both games) without its constants, from the first's
+/// level (input 0) and the main target (input 1): the same curve over the
+/// main target, which holds light up to 1 finely, and of the two levels the
+/// brighter in each channel.
+///
+/// Both reads are the shader's own. Its `PIXEL_SIZE` is a texel of the level,
+/// not a pixel of the main target, so the four taps stand a whole level
+/// texel from the center; and it reads the level at `(SV_Position + 0.5) ·
+/// PIXEL_SIZE`, the corner between four texels. The targets hold the
+/// picture's bottom row first, so the corner's second row is the one below.
+pub fn threshold_ldr_stage() -> PostShader {
+    // The level's pixels a texel in the target holding it.
+    let s = if bloom_levels_own_size() { 1 } else { BLOOM_LEVELS[0] };
+    post_stage(
+        "halo3 bloom threshold LDR",
+        &format!(
+            r#"{SECOND_INPUT}{LEVEL0}{block}{THRESHOLD_CURVE}
+// A channel as the 8-bit main target stores it: a write clamps to 0..1 and
+// turns a NaN into 0. Only a float stand-in for that target holds more, and
+// one non-finite pixel there would spread over the blurs (H3-RECT).
+fn stored(x: f32) -> f32 {{
     if ((bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u) {{
         return 0.0;
     }}
-    return clamp(x, 0.0, {dark_max});
+    return clamp(x, 0.0, 1.0);
 }}
-{odst_fn}fn dark(p: vec2<i32>) -> vec3<f32> {{
-    let v = load0(p).rgb;
-    return vec3<f32>(dark_channel(v.x), dark_channel(v.y), dark_channel(v.z));
+fn main_texel(i: vec2<i32>) -> vec3<f32> {{
+    let v = load1(i).rgb;
+    return vec3<f32>(stored(v.x), stored(v.y), stored(v.z));
+}}
+// The main target read bilinearly at `q`, in its own pixels.
+fn main_at(q: vec2<f32>) -> vec3<f32> {{
+    let b = q - vec2<f32>(0.5);
+    let i = vec2<i32>(floor(b));
+    let f = b - floor(b);
+    let top = mix(main_texel(i), main_texel(i + vec2<i32>(1, 0)), f.x);
+    let bottom = mix(main_texel(i + vec2<i32>(0, 1)), main_texel(i + vec2<i32>(1, 1)), f.x);
+    return mix(top, bottom, f.y);
 }}
 
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
-    // The 4x4 block the pixel's quarter-resolution texel covers.
-    let base = {base};
-    var c = vec3<f32>(0.0);
-    for (var y = 0; y < 4; y++) {{
-        for (var x = 0; x < 4; x++) {{
-            c += dark(base + vec2<i32>(x, y));
-        }}
-    }}
-    c = c / 16.0;{decode}
-    let i = dot(c, vec3<f32>(0.299, 0.587, 0.114));
-    // Black: no bloom, and the alpha is still the intensity (the kit's
-    // shader returns `float4(bloom_color, intensity)` always, its 1e-8
-    // start keeping the divide finite), which the exposure surface meters.
-    if (i <= 0.0) {{
-        return vec4<f32>(0.0, 0.0, 0.0, max(i, 0.0));
-    }}
-    // The threshold and the inherent share: constants, the threshold moving
-    // with the metered exposure every frame.
-    let luma = max(i * constants.rows[0].y, i - constants.rows[0].x);
-    return vec4<f32>(c * luma / i, i);
+    let c = vec2<i32>(frag.xy) / {s};
+    let texels = (vec2<i32>(textureDimensions(input0)) + vec2<i32>({s} - 1)) / {s};
+    let pixel_size = vec2<f32>(textureDimensions(input1)) / vec2<f32>(texels);
+    let q = (vec2<f32>(c) + vec2<f32>(0.5)) * pixel_size;
+    let sum = vec3<f32>(1e-8) + main_at(q - pixel_size) + main_at(q + pixel_size)
+        + main_at(q + vec2<f32>(1.0, -1.0) * pixel_size) + main_at(q + vec2<f32>(-1.0, 1.0) * pixel_size);
+    return max(threshold(sum * 0.25), level0(vec2<f32>(f32(c.x) + 1.0, f32(c.y)), {s}));
 }}
 "#,
-            dark_max = lit(2f32.powf(HDR_TARGET_STOPS)),
-            block = constants_block(1, 1),
-            odst_fn = if odst { ODST_THRESHOLD_DECODE } else { "" },
-            decode = if odst { ODST_THRESHOLD_APPLY } else { "" },
-            // The texel: the target's own pixel (`aux_small`), else the
-            // pixel's 4×4 block in a full-size target.
-            base = if bloom_levels_own_size() { "vec2<i32>(frag.xy) * vec2<i32>(4)" } else { "(vec2<i32>(frag.xy) / vec2<i32>(4)) * vec2<i32>(4)" },
+            block = constants_block(2, 1),
         ),
     )
 }
@@ -590,7 +647,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
 /// `S · DARK_COLOR_MULTIPLIER / 4`. The dark target holds `E·L/128` in both
 /// (ODST's compiled `transparent` writes `color / DARK_COLOR_MULTIPLIER`,
 /// no gamma).
-const ODST_THRESHOLD_DECODE: &str = r#"fn odst_decode(s: f32) -> f32 {
+const ODST_THRESHOLD_DECODE: &str = r#"
+fn odst_decode(s: f32) -> f32 {
     var f = 0.12536764 * s + 0.5019608;
     if (s < 1.0009775) {
         f = 0.25073528 * s + 0.2509804;
@@ -604,12 +662,6 @@ const ODST_THRESHOLD_DECODE: &str = r#"fn odst_decode(s: f32) -> f32 {
     return f * f;
 }
 "#;
-
-/// Where [`threshold_stage`] applies ODST's decode: `c` (the 4×4 mean ×
-/// 128) back to the taps' stored sum `4·c/128`, decoded, × 128.
-const ODST_THRESHOLD_APPLY: &str = r#"
-    let sum = c * (4.0 / 128.0) + vec3<f32>(1e-8);
-    c = vec3<f32>(odst_decode(sum.x), odst_decode(sum.y), odst_decode(sum.z)) * 128.0;"#;
 
 /// ODST's threshold with `halo3`'s constants (the same threshold and
 /// inherent share): what `odst::frame::odst_frame` draws in Halo 3's place.
@@ -635,18 +687,19 @@ pub fn odst_threshold_decode(s: f32) -> f32 {
 impl PostChain {
     fn new(values: &CameraFxValues) -> Self {
         let threshold = threshold_stage(false).with_constants(vec![[values.bloom_threshold(), values.bloom_inherent, 0.0, 0.0]]);
+        let threshold_ldr = PostShader { constants: threshold.constants.clone(), ..threshold_ldr_stage() };
         let bloom = BloomChain::new(values);
         let exposure = exposure_stage(values.exposure_sensitivity);
         let shafts = values.view.as_ref().filter(|_| values.runs_lightshafts()).map(|v| LightshaftChain::new(&v.lightshafts));
         let ssao = values.view.as_ref().filter(|_| values.runs_ssao()).map(|v| SsaoChain::new(&v.ssao));
         let graded = values.grading.enabled.then(|| grading_lut(&values.grading));
         let composite = composite_stage(graded.as_deref(), shafts.is_none(), &values.screen);
-        Self { threshold, bloom, exposure, composite, ssao, lightshafts: shafts }
+        Self { threshold, threshold_ldr, bloom, exposure, composite, ssao, lightshafts: shafts }
     }
 
     /// Every stage, for the frame's shader list.
     pub fn stages(&self) -> Vec<ShaderStage> {
-        let mut out = vec![self.threshold.stage.clone()];
+        let mut out = vec![self.threshold.stage.clone(), self.threshold_ldr.stage.clone()];
         out.extend(self.bloom.shaders().into_iter().map(|b| b.stage.clone()));
         out.push(self.exposure.stage.clone());
         out.push(self.composite.stage.clone());
@@ -1210,59 +1263,42 @@ mod tests {
 
     use super::*;
 
-    /// H3-RECT (010_jungle): the threshold reads each pixel as the game's
-    /// dark target holds it, 0..128 with a NaN written as 0 and an infinity
-    /// as 128, so one non-finite HDR pixel no longer turns its block NaN
-    /// (which the blurs spread into a dim, block-edged rectangle the
-    /// composite drops). Four 4×4 blocks of 1.0, each with one odd pixel:
-    /// +inf, NaN, 200 (over the range: 128), and the control, 100 (in the
-    /// range: kept, the CPU twin's value as before).
-    #[test]
-    fn the_threshold_reads_pixels_in_the_dark_targets_range() {
-        use crate::rasterizer::rasterizer_readback::read_back;
-        let Some(gpu) = crate::harness::device::gpu_for("the_threshold_reads_pixels_in_the_dark_targets_range") else { return };
-        let values = CameraFxValues::default();
-        let chain = values.post_chain();
-        let StageSource::Wgsl(fs) = &chain.threshold.stage.source else { panic!("wgsl") };
-        let source = format!(
-            "{fs}\n@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{\n    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n    return vec4<f32>(p * 2.0 - 1.0, 0.5, 1.0);\n}}\n"
-        );
-        let (w, h) = (16u32, 4u32);
-        // Half floats: 1.0, +inf, NaN, 200, 100.
-        let (one, inf, nan, over, under) = (0x3c00u16, 0x7c00u16, 0x7e00u16, 0x5a40u16, 0x5640u16);
-        let odd = [inf, nan, over, under];
-        let mut texels = vec![one; (w * h * 4) as usize];
-        for (block, &v) in odd.iter().enumerate() {
-            let at = (w as usize + block * 4 + 1) * 4;
-            texels[at..at + 3].fill(v);
-        }
-        // The output: the quarter-size level (`aux_small`, one texel a block)
-        // where the levels take their own size, else full size with each
-        // block's first pixel its texel.
-        let own_size = bloom_levels_own_size();
-        let (out_w, out_h, stride) = if own_size { (w / 4, h / 4, 1) } else { (w, h, 4) };
-        let texture = |format, usage, width: u32, height: u32| {
-            gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("threshold test"),
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
-        };
-        let input = texture(wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, w, h);
-        let bytes: Vec<u8> = texels.iter().flat_map(|t| t.to_le_bytes()).collect();
+    /// A `size` texture the threshold tests draw into, read and fill.
+    fn threshold_texture(gpu: &crate::rasterizer::rasterizer::Gpu, format: wgpu::TextureFormat, [width, height]: [u32; 2]) -> wgpu::Texture {
+        gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("threshold test"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    }
+
+    /// A `size` float texture holding `value(x, y)` in all four channels.
+    fn filled_texture(gpu: &crate::rasterizer::rasterizer::Gpu, size: [u32; 2], value: impl Fn(u32, u32) -> f32) -> wgpu::Texture {
+        let [width, height] = size;
+        let texture = threshold_texture(gpu, wgpu::TextureFormat::Rgba32Float, size);
+        let bytes: Vec<u8> = (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).flat_map(|(x, y)| [value(x, y); 4]).flat_map(f32::to_le_bytes).collect();
         gpu.queue.write_texture(
-            input.as_image_copy(),
+            texture.as_image_copy(),
             &bytes,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 8), rows_per_image: None },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 16), rows_per_image: None },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
-        let output = texture(wgpu::TextureFormat::Rgba32Float, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, out_w, out_h);
+        texture
+    }
+
+    /// Draw `fragment` over all of `outputs`, its inputs from binding 0 and
+    /// then its constants, as the executor binds a full-screen stage.
+    fn draw_over(gpu: &crate::rasterizer::rasterizer::Gpu, fragment: &str, inputs: &[&wgpu::Texture], constants: Option<&[[f32; 4]]>, outputs: &[&wgpu::Texture]) {
+        let source = format!(
+            "{fragment}\n@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{\n    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n    return vec4<f32>(p * 2.0 - 1.0, 0.5, 1.0);\n}}\n"
+        );
         let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("threshold"), source: wgpu::ShaderSource::Wgsl(source.into()) });
+        let targets: Vec<_> = outputs.iter().map(|t| Some(wgpu::ColorTargetState { format: t.format(), blend: None, write_mask: wgpu::ColorWrites::ALL })).collect();
         let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("threshold"),
             layout: None,
@@ -1270,40 +1306,34 @@ mod tests {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba32Float, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_main"), compilation_options: Default::default(), targets: &targets }),
             multiview_mask: None,
             cache: None,
         });
-        let input_view = input.create_view(&wgpu::TextureViewDescriptor::default());
-        // The threshold's constants block after its input, as the executor
-        // binds it (`StageKind::FullScreenWith`).
-        let rows = chain.threshold.constants.clone().expect("the threshold takes its values as constants");
-        let block: Vec<u8> = rows.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
-        let constants = gpu.buffer_with_contents("threshold constants", &block, wgpu::BufferUsages::UNIFORM);
-        let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("threshold"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&input_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: constants.as_entire_binding() },
-            ],
-        });
-        let output_view = output.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = |texture: &wgpu::Texture| texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let views: Vec<_> = inputs.iter().map(|t| view(t)).collect();
+        let block: Vec<u8> = constants.unwrap_or(&[]).iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        let buffer = constants.map(|_| gpu.buffer_with_contents("threshold constants", &block, wgpu::BufferUsages::UNIFORM));
+        let resources = views.iter().map(wgpu::BindingResource::TextureView).chain(buffer.iter().map(|b| b.as_entire_binding()));
+        let entries: Vec<_> = resources.enumerate().map(|(at, resource)| wgpu::BindGroupEntry { binding: at as u32, resource }).collect();
+        let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("threshold"), layout: &pipeline.get_bind_group_layout(0), entries: &entries });
+        let drawn: Vec<_> = outputs.iter().map(|t| view(t)).collect();
+        let attachments: Vec<_> = drawn
+            .iter()
+            .map(|view| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })
+            })
+            .collect();
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("threshold") });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("threshold"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &output_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                })],
+                color_attachments: &attachments,
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
@@ -1314,20 +1344,116 @@ mod tests {
             pass.draw(0..3, 0..1);
         }
         gpu.queue.submit([encoder.finish()]);
-        let out = read_back(gpu, &output, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
-        let texel = |x: usize| -> [f32; 4] { std::array::from_fn(|k| f32::from_le_bytes(out[(x * 4 + k) * 4..(x * 4 + k) * 4 + 4].try_into().unwrap())) };
-        // The block's mean as the game reads it: fifteen 1.0s and the odd one.
-        let expect = |odd: f32| {
-            let c = (15.0 + odd) / 16.0;
-            (bloom_threshold([c; 3], values.bloom_threshold(), values.bloom_inherent)[0], c)
+    }
+
+    /// A float texture's texels, row by row.
+    fn float_texels(gpu: &crate::rasterizer::rasterizer::Gpu, texture: &wgpu::Texture) -> Vec<[f32; 4]> {
+        let bytes = crate::rasterizer::rasterizer_readback::read_back(gpu, texture, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
+        let floats: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        floats.as_chunks::<4>().0.to_vec()
+    }
+
+    fn wgsl(stage: &ShaderStage) -> String {
+        let StageSource::Wgsl(source) = &stage.source else { panic!("{}: wgsl", stage.label) };
+        source.to_string()
+    }
+
+    /// Each game's bloom and exposure of a light drawn into the frame's own
+    /// two lit targets and through its own two thresholds: up to 1 the 8-bit
+    /// main target's value, above it the dark target's 128 times as much, in
+    /// its steps. A light past the dark target's range is held at its end,
+    /// an infinity too, and a NaN is black (H3-RECT, 010_jungle: one
+    /// non-finite pixel turned its block NaN, which the blurs spread).
+    #[test]
+    fn both_games_meter_what_the_two_lit_targets_hold() {
+        use crate::render::views::render_player_view::{DARK_TARGET, halo3_frame};
+        use crate::render::views::render_player_view_odst::{OdstFrameExtras, odst_frame};
+        use blam_tags::math::color_math::{linear_to_srgb, srgb_to_linear};
+
+        const LIT_PASS: &str = r"
+@group(0) @binding(0) var light: texture_2d<f32>;
+struct Lit {
+    @location(0) color: vec4<f32>,
+    @location(1) dark_color: vec4<f32>,
+}
+@fragment fn fs_main(@builtin(position) frag: vec4<f32>) -> Lit {
+    let c = textureLoad(light, vec2<i32>(frag.xy), 0);
+    return Lit(c, c / 128.0);
+}
+";
+        let Some(gpu) = crate::harness::device::gpu_for("both_games_meter_what_the_two_lit_targets_hold") else { return };
+        let values = CameraFxValues::default();
+        let chain = values.post_chain();
+        // What each target gives back of a value it was written.
+        let srgb8 = |v: f32| srgb_to_linear((linear_to_srgb(v) * 255.0).round() / 255.0);
+        let unorm10 = |v: f32| (v.min(1.0) * 1023.0).round() / 1023.0;
+        // A GPU may give an sRGB texel back in 12-bit linear steps.
+        let step = 0.5 / 4096.0 * DARK_COLOR_MULTIPLIER;
+        let halo3_dark = |light: f32| srgb8(light / DARK_COLOR_MULTIPLIER) * DARK_COLOR_MULTIPLIER;
+        let odst_dark = |light: f32| odst_threshold_decode(4.0 * unorm10(light / DARK_COLOR_MULTIPLIER)) * DARK_COLOR_MULTIPLIER;
+        type Stored<'a> = &'a dyn Fn(f32) -> f32;
+        let games: [(&str, FrameDesc, Stored); 2] = [
+            ("Halo 3", halo3_frame(&chain, &[], &[]), &halo3_dark),
+            ("ODST", odst_frame(&chain, &[], &[], &OdstFrameExtras::default()).0, &odst_dark),
+        ];
+        let TargetRef::Frame(dark_target) = DARK_TARGET else { panic!("a frame target") };
+        let (scene, level) = ([16, 16], [4, 4]);
+        for (game, frame, dark) in games {
+            let lit = [frame.hdr_format(gpu), frame.targets[dark_target as usize].format];
+            let [first, second] = ["halo3 bloom threshold", "halo3 bloom threshold LDR"].map(|name| {
+                let stage = frame.stages.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{game}: {name}"));
+                let shader = frame.shaders.iter().find(|s| Some(s.id()) == stage.kind.full_screen_shader()).expect("the stage's shader");
+                (wgsl(shader), stage.kind.full_screen_constants().expect("the threshold's constants"))
+            });
+            for light in [0.25, 0.4, 1.0, 5.0, 100.0, 200.0, f32::INFINITY, f32::NAN] {
+                let source = filled_texture(gpu, scene, |_, _| light);
+                let [main, dark_texture] = lit.map(|format| threshold_texture(gpu, format, scene));
+                draw_over(gpu, LIT_PASS, &[&source], None, &[&main, &dark_texture]);
+                let [small, out] = [(); 2].map(|()| threshold_texture(gpu, wgpu::TextureFormat::Rgba32Float, level));
+                draw_over(gpu, &first.0, &[&dark_texture], Some(first.1), &[&small]);
+                draw_over(gpu, &second.0, &[&small, &main], Some(second.1), &[&out]);
+                let held = if light.is_nan() { 0.0 } else { light };
+                let intensity = srgb8(held).max(dark(held));
+                let bloom = bloom_threshold([intensity; 3], values.bloom_threshold(), values.bloom_inherent)[0];
+                for got in float_texels(gpu, &out) {
+                    assert!(got.iter().all(|v| v.is_finite()), "{game}, {light}: {got:?}");
+                    assert!((got[0] - bloom).abs() < 2e-3 * bloom.max(1.0) + step, "{game}, {light}: bloom {} vs {bloom}", got[0]);
+                    assert!((got[3] - intensity).abs() < 2e-3 * intensity.max(1.0) + step, "{game}, {light}: intensity {} vs {intensity}", got[3]);
+                    // An ordinary scene's light is metered as it is, but for
+                    // the targets' steps.
+                    assert!(light > 1.0 || light.is_nan() || (got[3] - light).abs() < 0.04, "{game}, {light}: {}", got[3]);
+                }
+            }
+        }
+    }
+
+    /// Where the second threshold reads, with the curve switched off (no
+    /// threshold, everything inherent): its taps stand a texel of the level
+    /// from the center each way, so a lit pixel in one texel's middle shows
+    /// in the four diagonal ones, and the first threshold's level is read at
+    /// a corner between four texels, the row below in the picture (the
+    /// targets' row before).
+    #[test]
+    fn the_second_threshold_reads_a_level_texel_apart_and_at_the_corner() {
+        let Some(gpu) = crate::harness::device::gpu_for("the_second_threshold_reads_a_level_texel_apart_and_at_the_corner") else { return };
+        let shader = wgsl(&threshold_ldr_stage().stage);
+        let (scene, level) = ([16, 16], [4, 4]);
+        let read = |main: &dyn Fn(u32, u32) -> f32, dark: &dyn Fn(u32, u32) -> f32| {
+            let out = threshold_texture(gpu, wgpu::TextureFormat::Rgba32Float, level);
+            draw_over(gpu, &shader, &[&filled_texture(gpu, level, dark), &filled_texture(gpu, scene, main)], Some(&[[0.0, 1.0, 0.0, 0.0]]), &[&out]);
+            float_texels(gpu, &out)
         };
-        for (block, (name, read_as)) in [("inf", 128.0), ("NaN", 0.0), ("200", 128.0), ("100 (control)", 100.0)].into_iter().enumerate() {
-            let got = texel(block * stride);
-            let (bloom, intensity) = expect(read_as);
-            println!("{name}: {got:?}, expected bloom {bloom} intensity {intensity}");
-            assert!(got.iter().all(|v| v.is_finite()), "{name}: the block stays finite: {got:?}");
-            assert!((got[0] - bloom).abs() < 1e-3 * bloom.max(1.0), "{name}: bloom {} vs {bloom}", got[0]);
-            assert!((got[3] - intensity).abs() < 1e-3 * intensity.max(1.0), "{name}: intensity {} vs {intensity}", got[3]);
+        let lit = |at: [u32; 2]| move |x: u32, y: u32| if [x, y] == at { 1.0 } else { 0.0 };
+        let black = |_: u32, _: u32| 0.0;
+        let main = read(&lit([6, 6]), &black);
+        let dark = read(&black, &lit([1, 1]));
+        for (at, (main, dark)) in main.iter().zip(&dark).enumerate() {
+            let (x, y) = (at % 4, at / 4);
+            // A quarter of the pixel in a tap, one of four taps.
+            let from_main = if [0, 2].contains(&x) && [0, 2].contains(&y) { 1.0 / 16.0 } else { 0.0 };
+            let from_dark = if [0, 1].contains(&x) && [1, 2].contains(&y) { 1.0 / 4.0 } else { 0.0 };
+            assert!((main[0] - from_main).abs() < 1e-5 && (main[3] - from_main).abs() < 1e-5, "main at {x}, {y}: {main:?}");
+            assert!((dark[0] - from_dark).abs() < 1e-5 && (dark[3] - from_dark).abs() < 1e-5, "dark at {x}, {y}: {dark:?}");
         }
     }
 
@@ -1394,8 +1520,9 @@ mod tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{}: {e:?}", stage.label));
         }
-        // Threshold, ten bloom passes, the exposure surface, the composite.
-        assert_eq!(a.stages().len(), 13);
+        // Two threshold passes, ten bloom passes, the exposure surface, the
+        // composite.
+        assert_eq!(a.stages().len(), 14);
     }
 
     /// F11-SUN: the coarse bloom levels are blurred in their own texels. A
@@ -1578,8 +1705,8 @@ mod tests {
         let ssao = tag.post_chain().ssao.expect("on");
         validate(&ssao.ssao.stage);
         validate(&ssao.blur.stage);
-        assert_eq!(with.stages().len(), 18);
-        assert_eq!(tag.post_chain().stages().len(), 15);
+        assert_eq!(with.stages().len(), 19);
+        assert_eq!(tag.post_chain().stages().len(), 16);
         validate(&chain.exposure.stage);
         validate(&chain.bloom.mini.stage);
     }
@@ -2104,6 +2231,7 @@ use std::collections::HashMap;
 use crate::render_methods::render_method_submit::LIT;
 use crate::render_methods::render_method_submit::MemberValue;
 use crate::render_methods::render_method_submit::material_texture;
+use crate::render_methods::render_method_submit::visit_frame_images;
 use crate::render_methods::render_method_submit::pass_state;
 use crate::render_methods::render_method_submit::patch_stage;
 use crate::render_methods::render_method_submit::sampler_groups;
@@ -2597,6 +2725,14 @@ impl ScreenShaderMaterial {
 }
 
 impl MaterialPasses for ScreenShaderMaterial {
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, blam_shade::interface::TextureKind)) {
+        let bound = |binding: &blam_shade::interface::TextureBinding, image: usize| {
+            let (key, source, sampler) = material_texture(&self.gen3, &binding.name, binding.kind, Some(image));
+            MaterialTexture { key, sampler, source }
+        };
+        visit_frame_images(&self.gen3, std::iter::once(&*self.interface), bound, visit);
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
         self.answers(entry).then(|| self.pass.clone())
@@ -2763,7 +2899,21 @@ impl ScreenShaders {
         for (material, _) in &self.materials {
             material.set_copy(targets.copy);
         }
-        insert_slot_stages(frame, at, self.slots, targets)
+        if self.slots == 0 {
+            return at;
+        }
+        let at = at.min(frame.stages.len());
+        let end = insert_slot_stages(frame, at, self.slots, targets);
+        if !crate::render::render::frame_caches_off("campaign_post") {
+            for (slot, stages) in frame.stages[at..end].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                if !self.materials.iter().any(|(material, _)| material.answers(SCREEN_SHADER_ENTRIES[slot])) {
+                    // Only the draw in this slot reads its copy. Keep preparing
+                    // the copy pipeline, and leave the LDR under/encode round trip.
+                    stages[0].scissor = Some([0; 4]);
+                }
+            }
+        }
+        end
     }
 }
 
@@ -2909,6 +3059,32 @@ mod tests_object_screen_shaders {
         assert_eq!(insert_slot_stages(&mut plain, 2, 0, targets), 2);
         assert_eq!(plain.stages.len(), 3);
         assert!(plain.shaders.is_empty());
+    }
+
+    #[test]
+    fn an_empty_screen_shader_slot_prepares_its_copy_without_drawing_it() {
+        use crate::render::render::FRAME_PART_OFF;
+
+        let targets = ScreenShaderTargets { copy: TargetRef::Frame(0), light: TargetRef::Frame(1) };
+        let shaders = ScreenShaders::with_slots(2);
+        let stages = || {
+            let mut frame = FrameDesc::default();
+            assert_eq!(shaders.insert_stages(&mut frame, 0, targets), 8);
+            assert_eq!(frame.shaders.len(), 3);
+            frame.stages
+        };
+        let actual = stages();
+        let previous = FRAME_PART_OFF.replace(Some("campaign_post"));
+        let baseline = stages();
+        FRAME_PART_OFF.set(previous);
+        for (slot, (actual, baseline)) in actual.as_chunks::<4>().0.iter().zip(baseline.as_chunks::<4>().0).enumerate() {
+            assert_eq!(actual[0].name, COPY_STAGES[slot]);
+            assert!(matches!(actual[0].kind, StageKind::FullScreen(_)));
+            assert_eq!(actual[0].targets.color, [targets.copy]);
+            assert_eq!(actual[0].scissor, Some([0; 4]));
+            assert!(baseline.iter().all(|stage| stage.scissor.is_none()));
+            assert!(actual[1..].iter().all(|stage| stage.scissor.is_none()));
+        }
     }
 
     /// The triangle covers the clip square, its texcoord 0 at the top

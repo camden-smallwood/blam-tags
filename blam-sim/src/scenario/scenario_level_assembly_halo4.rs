@@ -740,6 +740,8 @@ mod tests {
         assert_eq!(half[2][0], 0.5);
         let up = cone_forward([0.0, std::f32::consts::FRAC_PI_2, 0.0]);
         assert!(up[2] > 0.999, "pitch up looks up");
+        let turned = cone_forward([std::f32::consts::FRAC_PI_2, 0.0, 0.0]);
+        assert!(turned[0].abs() < 1e-6 && (turned[1] - 1.0).abs() < 1e-6, "yaw 90° faces +y: {turned:?}");
     }
 
     /// The far fade: whole inside `cutoff − range`, none past the cutoff

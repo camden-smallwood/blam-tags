@@ -48,6 +48,7 @@ use crate::gpu_particle::light_volume_gpu_reach::put_target;
 use blam_sim::render::render_view::camera_view_frame;
 use blam_sim::effects::effects::EffectOnsets;
 use crate::render::render::ModelGpuFrame;
+use crate::render::render::frame_caches_off;
 use blam_sim::effects::screen_effect::gen3_screen_settings;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
@@ -318,8 +319,8 @@ impl ReachObjectPost {
 
     /// The post stages into `frame` (module doc): the camo light after the
     /// camo, its source before the bloom (whose stages then read it), and
-    /// after the composite the screen shaders' slots, then the blur's copy
-    /// and draw.
+    /// after the composite the screen shaders' slots, then the active blur's
+    /// copy and the blur draw stage.
     pub fn insert_stages(&self, frame: &mut FrameDesc) {
         let first_bloom = frame.stages.iter().position(|stage| is_bloom_stage(stage.name));
         if self.camo_bloom
@@ -348,9 +349,17 @@ impl ReachObjectPost {
             if let Some(own) = &self.screen_shaders {
                 after = own.insert_stages(frame, after);
             }
-            if self.blur.is_some() {
+            if let Some((_, instance)) = &self.blur {
                 put_target(frame, POST_BEHIND, TargetDesc { name: "reach object blur behind", format: wgpu::TextureFormat::Rgba8Unorm, size: None });
-                frame.stages.splice(after..after, [blur_copy_stage(), blur_stage()]);
+                // The blur draw is the only reader. Keep its stage and target;
+                // the copy itself has no pipeline to warm.
+                if frame_caches_off("campaign_post")
+                    || self.visible.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|(visible, _)| visible == instance)
+                {
+                    frame.stages.insert(after, blur_copy_stage());
+                    after += 1;
+                }
+                frame.stages.insert(after, blur_stage());
             }
         }
     }
@@ -473,7 +482,7 @@ mod tests {
             }),
             camo_bloom,
             onsets: Mutex::new(EffectOnsets::default()),
-            visible: Mutex::new(Vec::new()),
+            visible: Mutex::new(if blur { vec![(0, 1.0)] } else { Vec::new() }),
             frame_end: Mutex::new(0),
             screen_shaders: None,
             notes: Vec::new(),
@@ -520,7 +529,7 @@ mod tests {
             blur: Some((Arc::new(ReachBlur { values: Mutex::new([0.0; 4]), layout: screen_triangle(MaterialId(0)).layout.id(), vertex: blur_stage_source("vs_blur"), fragment: blur_stage_source("fs_blur") }), 0)),
             camo_bloom: false,
             onsets: Mutex::new(EffectOnsets::default()),
-            visible: Mutex::new(Vec::new()),
+            visible: Mutex::new(vec![(0, 1.0)]),
             frame_end: Mutex::new(0),
             screen_shaders: shaders.then(|| ReachScreenShaders { shaders: ScreenShaders::with_slots(1) }),
             notes: Vec::new(),
@@ -540,6 +549,38 @@ mod tests {
         post(false).insert_stages(&mut plain);
         let names: Vec<_> = plain.stages.iter().map(|stage| stage.name).collect();
         assert_eq!(names, ["transparents", "composite", BLUR_COPY_STAGE, BLUR_STAGE]);
+    }
+
+    #[test]
+    fn the_blur_copies_only_when_its_instance_is_visible() {
+        use crate::render::render::FRAME_PART_OFF;
+
+        let post = ReachObjectPost {
+            blur: Some((Arc::new(ReachBlur { values: Mutex::new([0.0; 4]), layout: screen_triangle(MaterialId(0)).layout.id(), vertex: blur_stage_source("vs_blur"), fragment: blur_stage_source("fs_blur") }), 1)),
+            camo_bloom: false,
+            onsets: Mutex::new(EffectOnsets::default()),
+            visible: Mutex::new(vec![(0, 1.0)]),
+            frame_end: Mutex::new(0),
+            screen_shaders: None,
+            notes: Vec::new(),
+        };
+        let stages = || {
+            let mut frame = FrameDesc { stages: vec![StageDesc { name: "composite", ..StageDesc::default() }], ..FrameDesc::default() };
+            post.insert_stages(&mut frame);
+            let TargetRef::Frame(behind) = POST_BEHIND else { unreachable!() };
+            assert_eq!(frame.targets[behind as usize].format, wgpu::TextureFormat::Rgba8Unorm);
+            frame.stages.iter().map(|stage| stage.name).collect::<Vec<_>>()
+        };
+        assert_eq!(stages(), ["composite", BLUR_STAGE]);
+        post.visible.lock().unwrap().push((1, 1.0));
+        assert_eq!(stages(), ["composite", BLUR_COPY_STAGE, BLUR_STAGE]);
+        post.visible.lock().unwrap().clear();
+        assert_eq!(stages(), ["composite", BLUR_STAGE]);
+
+        let previous = FRAME_PART_OFF.replace(Some("campaign_post"));
+        let baseline = stages();
+        FRAME_PART_OFF.set(previous);
+        assert_eq!(baseline, ["composite", BLUR_COPY_STAGE, BLUR_STAGE]);
     }
 
     /// The blur adds over the picture's colour and keeps its alpha.

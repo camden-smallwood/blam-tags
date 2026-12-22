@@ -46,7 +46,7 @@ use blam_sim::objects::lights_halo2::AttachmentDraw;
 use blam_sim::effects::liquid_halo2::H2LiquidAt;
 use blam_sim::effects::liquid_halo2::LiquidScratch;
 use blam_sim::render::render_view::View;
-use crate::effects::effects::add_part;
+use crate::effects::effects::add_effect_part;
 use crate::effects::effects::placeholder_mesh;
 use crate::effects::particle_emitter_material::CornerFeed;
 use crate::effects::particle_emitter_material::MaterialFeed;
@@ -73,6 +73,8 @@ const CORNERS: u32 = 256 * 6;
 
 /// What a placed object's sprites are worked from.
 pub struct LevelSpriteSource {
+    /// The object, by its `Level::objects` index.
+    pub object: u32,
     /// The object's space to the world.
     pub to_world: [f32; 12],
     /// Its function values at rest (its flares' and lights'), if it has
@@ -265,18 +267,46 @@ impl Halo2LevelSprites {
         let volumes = kept.iter().filter(|part| matches!(part, LevelSprite::Volume { .. })).count();
         let antennas = kept.iter().filter(|part| matches!(part, LevelSprite::Antenna { .. })).count();
         let liquids = kept.len() - volumes - antennas;
-        #[allow(clippy::type_complexity, reason = "a one-off type, spelled where it is used")]
-        let places: Vec<([f32; 3], Option<(u8, u16)>)> = kept.iter().map(|part| (transform_point(&part.source().to_world, [0.0; 3]), part.source().cluster)).collect();
         let feed = Arc::new(LevelSpriteFeed { parts: kept, state: Mutex::new(FeedState::default()) });
         let mut instances = Vec::with_capacity(looks.len());
-        for (part, (look, (origin, cluster))) in looks.into_iter().zip(places).enumerate() {
+        for (part, (look, source)) in looks.into_iter().zip(feed.parts.iter().map(LevelSprite::source)).enumerate() {
             // No depth copy in Halo 2's frame: no soft fade.
             let material = ParticleMaterial::new(look, [[0.0; 4]; 10], 0.0, None, MaterialFeed { feed: feed.clone(), part, sort_offset: 0.0 });
             let id = MaterialId(scene.materials.len() as u32);
             scene.materials.push(MaterialEntry { passes: Arc::new(material) });
+            let origin = transform_point(&source.to_world, [0.0; 3]);
             let mesh = placeholder_mesh(CORNERS, id, origin, Aabb { min: [-REACH; 3], max: [REACH; 3] });
-            instances.push(add_part(scene, mesh, cluster));
+            instances.push(add_effect_part(scene, mesh, source.cluster, Some(source.object)));
         }
         Some(Self { feed, instances, volumes, liquids, antennas })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use blam_sim::bitmaps::bitmap_texels::TextureImage;
+    use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+
+    /// An antenna on each of objects 0 and 1, attached to `scene`: their
+    /// draws, in that order.
+    pub(crate) fn sprites_of_objects(scene: &mut Scene) -> Vec<u32> {
+        let image = TextureImage { rgba: Arc::new(vec![255; 4].into()), width: 1, height: 1, repeat_x: true, repeat_y: true, scale: [1.0; 2] };
+        let antenna = Antenna {
+            node: 0,
+            position: [0.0; 3],
+            forward: [0.0, 0.0, 1.0],
+            vertices: Vec::new(),
+            curve: None,
+            spring: None,
+            only_under: None,
+            gen3_bitmap: None,
+            image: Arc::new(Image::Flat(image)),
+        };
+        let source = |object| {
+            let source = LevelSpriteSource { object, to_world: IDENTITY_TRANSFORM, values: None, change_colors: [[1.0; 3]; 4], rows: None, time: 0.0, cluster: None };
+            (Arc::new(source), Vec::new(), Vec::new(), vec![antenna.clone()])
+        };
+        Halo2LevelSprites::attach(vec![source(0), source(1)], scene).expect("antennas with maps draw").instances
     }
 }

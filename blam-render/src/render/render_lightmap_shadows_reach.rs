@@ -86,6 +86,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use blam_sim::objects::object_definitions_reach::model_runtime_bounding_sphere;
+use blam_sim::objects::object_edits::{ObjectEdit, ObjectEdits};
 use blam_sim::render::render_objects_reach::{reach_model_shadow_fade_distance, reach_shadow_fade};
 use blam_sim::visibility::visibility_collection::collection_lod_scale;
 use blam_sim::scenario::scenario_level_assembly_reach::{AnalyticalLight, ReachLevelAssembly};
@@ -95,6 +96,7 @@ use blam_sim::tag_files::BackendTags;
 
 use crate::render::views::render_player_view_reach::ReachSlot;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
+use crate::rasterizer::rasterizer_vertex_definitions::position_layout;
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::{DepthConvention, MAT4_IDENTITY, Mat4};
 use crate::render::render_objects::Halo3LevelObjects;
@@ -298,8 +300,8 @@ pub struct ReachShadowSettings {
     pub channel_transform: [f32; 4],
     /// The same throttle's `max screenspace dynamic lights` (stage 10's cap).
     pub max_screen_lights: usize,
-    /// `max gpu dynamic lights`: the inlined (`simple_lights`) cap, itself
-    /// at most [`crate::render::render_lights_reach::MAX_SIMPLE_LIGHTS`].
+    /// `max gpu dynamic lights`: the inlined (`simple_lights`) cap. The
+    /// shaders hold [`crate::render::render_lights_reach::MAX_SIMPLE_LIGHTS`].
     pub max_gpu_lights: usize,
     /// `max cpu dynamic lights`: the re-render lights' cap.
     pub max_cpu_lights: usize,
@@ -543,29 +545,31 @@ pub fn reach_shadow_casters(objects: &Halo3LevelObjects, shadow: &[ReachShadowOb
         return ReachShadowFrame { casters: Vec::new(), fade_scale: 1.0 };
     }
     let planes = view.frustum();
-    let candidates: Vec<usize> = objects
+    let lod_scale = collection_lod_scale(view);
+    let hidden = objects.hidden.current();
+    let candidates: Vec<_> = objects
         .objects
         .iter()
+        .zip(shadow)
         .enumerate()
-        .filter(|(i, o)| {
-            shadow.get(*i).is_some_and(|s| {
-                let sphere = BoundingSphere { center: o.sphere.center, radius: s.radius };
-                s.casts && FadeRange::of_object(o.fade).alpha(view, &sphere) > 0.0 && sphere_test(&planes, &sphere) != SphereTest::Outside
+        .filter(|(index, _)| !hidden.contains(&(*index as u32)))
+        .filter_map(|(index, (object, shadow))| {
+            let sphere = BoundingSphere { center: object.sphere.center, radius: shadow.radius };
+            (shadow.casts && FadeRange::of_object(object.fade).alpha(view, &sphere) > 0.0 && sphere_test(&planes, &sphere) != SphereTest::Outside).then(|| {
+                // The LOD distance from the object's sphere (`sub_18014E9E0`)
+                // is fixed while the budget settles the fade scale.
+                let distance = (length(std::array::from_fn(|k| sphere.center[k] - view.position[k])) - sphere.radius).max(0.0) * lod_scale;
+                (index, distance, shadow.fade_distance)
             })
         })
-        .map(|(i, _)| i)
         .collect();
-    let alpha_of = |index: usize, scale: f32| -> u8 {
-        let o = &objects.objects[index];
-        // The LOD distance from the object's sphere (`sub_18014E9E0`).
-        let distance = (length(std::array::from_fn(|k| o.sphere.center[k] - view.position[k])) - shadow[index].radius).max(0.0) * collection_lod_scale(view);
-        shadow_alpha_byte(distance, shadow[index].fade_distance, scale, 0.0)
-    };
-    let fade_scale = settle_fade_scale(settings.max_casters, 2000, |s| candidates.iter().filter(|&&i| alpha_of(i, s) > ALPHA_BYTE_MIN).count());
+    let fade_scale = settle_fade_scale(settings.max_casters, 2000, |scale| {
+        candidates.iter().filter(|&&(_, distance, fade_distance)| shadow_alpha_byte(distance, fade_distance, scale, 0.0) > ALPHA_BYTE_MIN).count()
+    });
     let casters = candidates
-        .iter()
-        .filter_map(|&index| {
-            let alpha = alpha_of(index, fade_scale);
+        .into_iter()
+        .filter_map(|(index, distance, fade_distance)| {
+            let alpha = shadow_alpha_byte(distance, fade_distance, fade_scale, 0.0);
             (alpha > ALPHA_BYTE_MIN).then(|| {
                 let sphere = BoundingSphere { center: objects.objects[index].sphere.center, radius: shadow[index].radius };
                 let resolution = shadow_resolution(view.sphere_pixels(&sphere), settings.quality_lod);
@@ -619,6 +623,26 @@ pub enum ShadowProbe {
 
 /// `shadow_apply*.hlsl`'s `default_ps` in WGSL (see the module doc).
 pub fn shadow_apply_source() -> String {
+    shadow_apply_source_for(crate::render::render::frame_caches_off("campaign_shadow_taps"))
+}
+
+fn shadow_apply_source_for(control: bool) -> String {
+    let (fancy_addresses, fancy_sample) = if control {
+        (
+            "    var offsets = array<f32, 4>(-1.5, -0.5, 0.5, 1.5);",
+            "tap(p, vec2<f32>(offsets[column], offsets[row]), side)",
+        )
+    } else {
+        (
+            r"    // Round after adding each offset, as in tap.
+    let offsets = vec4<f32>(-1.5, -0.5, 0.5, 1.5);
+    let zero = vec4<f32>(0.0);
+    let last = vec4<f32>(side - 1.0);
+    let xs = vec4<i32>(clamp(floor(vec4<f32>(p.x) + offsets), zero, last));
+    let ys = vec4<i32>(clamp(floor(vec4<f32>(p.y) + offsets), zero, last));",
+            "textureLoad(shadow_map, vec2<i32>(xs[column], ys[row]), 0).r",
+        )
+    };
     format!(
         r"struct Draw {{
 {DRAW_HEADER_WGSL}    inverse_view_proj: mat4x4<f32>,
@@ -688,13 +712,13 @@ fn closer_bilinear(p: vec2<f32>, z: f32, side: f32) -> f32 {{
 fn closer_fancy(p: vec2<f32>, z: f32, side: f32) -> f32 {{
     let b = fract(p + vec2<f32>(0.5));
     let c = vec2<f32>(1.0) - b;
-    var offsets = array<f32, 4>(-1.5, -0.5, 0.5, 1.5);
+{fancy_addresses}
     var columns = array<f32, 4>(c.x, 1.0, 1.0, b.x);
     var rows = array<f32, 4>(c.y, 1.0, 1.0, b.y);
     var s = 0.0;
     for (var row = 0; row < 4; row = row + 1) {{
         for (var column = 0; column < 4; column = column + 1) {{
-            s = s + columns[column] * rows[row] * lit(tap(p, vec2<f32>(offsets[column], offsets[row]), side), z);
+            s = s + columns[column] * rows[row] * lit({fancy_sample}, z);
         }}
     }}
     return s / 9.0;
@@ -821,6 +845,26 @@ pub struct ShadowApplyMaterial {
     fragment: ShaderStage,
 }
 
+impl ShadowApplyMaterial {
+    /// The apply of the caster whose box is `bounds`, its WGSL `source`
+    /// ([`shadow_apply_source`]).
+    fn entry(bounds: &ShadowBox, channel: [f32; 4], probe: &Arc<AtomicU32>, targets: ShadowTargets, source: &Arc<str>) -> MaterialEntry {
+        MaterialEntry {
+            passes: Arc::new(ShadowApplyMaterial {
+                shadow_view_proj: shadow_view(bounds, MAP_SIDE).view_projection(),
+                toward_light: bounds.forward.map(|v| -v),
+                channel,
+                center: bounds.center,
+                probe: Arc::clone(probe),
+                targets,
+                layout: position_layout().id(),
+                vertex: wgsl_stage("reach shadow apply", source, "vs_apply"),
+                fragment: wgsl_stage("reach shadow apply", source, "fs_apply"),
+            }),
+        }
+    }
+}
+
 impl MaterialPasses for ShadowApplyMaterial {
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
@@ -864,22 +908,35 @@ pub struct ReachShadowStats {
 
 /// The level's shadows: mirrors and prisms in the scene, and what each
 /// view's stages are made from.
+#[derive(Clone)]
 pub struct ReachShadows {
     pub settings: ReachShadowSettings,
     pub objects: Halo3LevelObjects,
     pub shadow: Vec<ReachShadowObject>,
     pub targets: ShadowTargets,
-    /// Object index → its mirror instances (scene indices).
-    mirrors: HashMap<u32, Vec<u32>>,
+    /// Family root → mirror scene indices, in object order and then mirror
+    /// insertion order. Like the prisms, this is built with the level's rig.
+    mirrors_by_root: HashMap<u32, Vec<u32>>,
+    /// Mirror scene index → the object it is a part of.
+    mirror_objects: HashMap<u32, u32>,
     /// Object index → its prism instance and its box.
     prisms: HashMap<u32, (u32, ShadowBox)>,
     pub stats: ReachShadowStats,
-    #[cfg(test)]
     probe: Arc<AtomicU32>,
     /// Stage 7's SSAO ([`Self::with_ssao`]).
     pub ssao: Option<ReachSsao>,
-    /// Whether stage 8 is drawn ([`Self::with_single_pass_apply`]).
-    pub single_pass_apply: bool,
+}
+
+/// Group the mirrors by the objects' ultimate parents. Iterate the objects,
+/// not the mirror map: the generate stage's order follows the object list.
+fn index_family_mirrors(roots: impl IntoIterator<Item = u32>, mut mirrors: HashMap<u32, Vec<u32>>) -> HashMap<u32, Vec<u32>> {
+    let mut by_root: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (index, root) in roots.into_iter().enumerate() {
+        if let Some(mut object_mirrors) = mirrors.remove(&(index as u32)) {
+            by_root.entry(root).and_modify(|family| family.append(&mut object_mirrors)).or_insert(object_mirrors);
+        }
+    }
+    by_root
 }
 
 impl ReachShadows {
@@ -967,26 +1024,13 @@ impl ReachShadows {
         let probe = Arc::new(AtomicU32::new(ShadowProbe::Off as u32));
         let source: Arc<str> = Arc::from(shadow_apply_source());
         let prism = prism_mesh(MaterialId(0));
-        let layout = prism.layout.id();
         let mut prisms = HashMap::new();
         for (index, s) in shadow.iter().enumerate() {
             if !s.casts {
                 continue;
             }
             let bounds = reach_caster_box(&objects, index, s.direction, s.radius);
-            scene.materials.push(MaterialEntry {
-                passes: Arc::new(ShadowApplyMaterial {
-                    shadow_view_proj: shadow_view(&bounds, MAP_SIDE).view_projection(),
-                    toward_light: bounds.forward.map(|v| -v),
-                    channel: settings.channel_transform,
-                    center: bounds.center,
-                    probe: probe.clone(),
-                    targets,
-                    layout,
-                    vertex: wgsl_stage("reach shadow apply", &source, "vs_apply"),
-                    fragment: wgsl_stage("reach shadow apply", &source, "fs_apply"),
-                }),
-            });
+            scene.materials.push(ShadowApplyMaterial::entry(&bounds, settings.channel_transform, &probe, targets, &source));
             let mut desc = prism.clone();
             desc.parts[0].material = MaterialId((scene.materials.len() - 1) as u32);
             scene.bounds = scene.bounds.union(desc.bounds);
@@ -1004,32 +1048,59 @@ impl ReachShadows {
             prisms.insert(index as u32, ((scene.instances.len() - 1) as u32, bounds));
         }
         stats.casting_objects = prisms.len();
+        let mirror_objects = mirrors.iter().flat_map(|(&object, mirrors)| mirrors.iter().map(move |&mirror| (mirror, object))).collect();
+        let mirrors_by_root = index_family_mirrors(objects.objects.iter().map(|object| object.root), mirrors);
         Self {
             settings,
             objects,
             shadow,
             targets,
-            mirrors,
+            mirrors_by_root,
+            mirror_objects,
             prisms,
             stats,
-            #[cfg(test)]
             probe,
             ssao: None,
-            single_pass_apply: false,
         }
+    }
+
+    /// These shadows after an edit of the level's objects, each caster's
+    /// prism in `scene` set to match. The mirrors move with their objects'
+    /// own instances (they carry their picks). An object that is gone casts
+    /// nothing. Its light keeps its direction: no edit samples a Reach
+    /// object's lighting again.
+    pub fn edited(&self, scene: &mut Scene, edits: &ObjectEdits) -> Self {
+        let mut out = self.clone();
+        out.objects.follow(edits);
+        for index in edits.objects() {
+            let Some(shadow) = out.shadow.get_mut(index as usize) else { continue };
+            match edits.of(Some(index)) {
+                Some(ObjectEdit::Moved(by)) => shadow.radius *= by.scale(),
+                Some(ObjectEdit::Gone) => {
+                    shadow.casts = false;
+                    out.mirror_objects.retain(|_, object| *object != index);
+                }
+                None => {}
+            }
+        }
+        let kept = &out.mirror_objects;
+        for mirrors in out.mirrors_by_root.values_mut() {
+            mirrors.retain(|mirror| kept.contains_key(mirror));
+        }
+        let source: Arc<str> = Arc::from(shadow_apply_source());
+        for root in out.objects.edited_roots(edits) {
+            let (Some((prism, bounds)), Some(shadow)) = (out.prisms.get_mut(&root), out.shadow.get(root as usize)) else { continue };
+            *bounds = reach_caster_box(&out.objects, root as usize, shadow.direction, shadow.radius);
+            let material = ShadowApplyMaterial::entry(bounds, self.settings.channel_transform, &self.probe, self.targets, &source);
+            scene.set_volume(*prism, box_transform(bounds), material);
+        }
+        out
     }
 
     /// The SSAO passes after the casters at stage 7 (their targets must be in
     /// the frame: [`SsaoTargets::descs`]).
     pub fn with_ssao(mut self, ssao: Option<ReachSsao>) -> Self {
         self.ssao = ssao;
-        self
-    }
-
-    /// Stage 8 from the next frame on (the frame must register
-    /// [`single_pass_mask_apply_shader`]).
-    pub fn with_single_pass_apply(mut self) -> Self {
-        self.single_pass_apply = true;
         self
     }
 
@@ -1052,20 +1123,50 @@ impl ReachShadows {
 
     /// The mirrors of caster `object`'s family (scene indices).
     pub fn family_mirrors(&self, object: u32) -> Vec<u32> {
-        self.objects
-            .objects
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| o.root == object)
-            .flat_map(|(i, _)| self.mirrors.get(&(i as u32)).into_iter().flatten().copied())
-            .collect()
+        self.family_mirror_indices(object).to_vec()
+    }
+
+    fn family_mirror_indices(&self, object: u32) -> &[u32] {
+        self.mirrors_by_root.get(&object).map_or(&[], Vec::as_slice)
+    }
+
+    /// The shadow pass has its own caster list. A camera turn can expose a
+    /// previously unranked family even when all its regular materials were
+    /// loaded. Group the mirrors by their actual raster state, once per mesh.
+    pub(crate) fn warm_stages(&self, scene: &Scene, view: &View) -> Vec<StageDesc> {
+        if self.settings.max_casters == 0 { return Vec::new(); }
+        let mut groups: Vec<(PassState, Vec<(u32, f32)>)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut receiver = None;
+        for (i, caster) in self.shadow.iter().enumerate() {
+            if !caster.casts || caster.blur { continue; }
+            let Some(&(prism, _)) = self.prisms.get(&(i as u32)) else { continue };
+            receiver.get_or_insert(prism);
+            let state = shadow_generate_state(caster.depth_bias, caster.slope_bias);
+            for &id in self.family_mirror_indices(i as u32) {
+                let Some(instance) = scene.instances.get(id as usize) else { continue };
+                if !seen.insert((state.bias, instance.mesh.0)) { continue; }
+                if let Some((_, list)) = groups.iter_mut().find(|(s, _)| *s == state) {
+                    list.push((id, 1.0));
+                } else {
+                    groups.push((state.clone(), vec![(id, 1.0)]));
+                }
+            }
+        }
+        let mut stages: Vec<_> = groups.into_iter().map(|(state, ids)| generate_stage(self.targets.map, *view, ids, MAP_SIDE, state)).collect();
+        if let Some(id) = receiver {
+            stages.push(apply_stage(self.targets.mask, view, vec![(id, 1.0)]));
+        }
+        stages
     }
 
     /// This view's stages at stage 7: per caster its map, then its prism
-    /// into the mask; the SSAO's passes; stage 8 when enabled and anything
-    /// wrote the mask.
+    /// into the mask, followed by SSAO. The level frame schedules stage 8
+    /// even if there are no casters or SSAO.
     pub fn stages(&self, view: &View) -> Vec<(ReachSlot, StageDesc)> {
         let frame = self.casters(view);
+        let hidden = self.objects.hidden.current();
+        let shown = |mirror: &u32| self.mirror_objects.get(mirror).is_none_or(|object| !hidden.contains(object));
         let mut out = Vec::new();
         for caster in &frame.casters {
             // The blur path draws neither (its ambient apply is the module
@@ -1074,17 +1175,13 @@ impl ReachShadows {
                 continue;
             }
             let Some(&(prism, bounds)) = self.prisms.get(&caster.object) else { continue };
-            let family: Vec<(u32, f32)> = self.family_mirrors(caster.object).into_iter().map(|i| (i, 1.0)).collect();
+            let family = self.family_mirror_indices(caster.object).iter().copied().filter(shown).map(|i| (i, 1.0)).collect();
             let s = self.shadow[caster.object as usize];
             out.push((ReachSlot::ShadowMask, generate_stage(self.targets.map, shadow_view(&bounds, caster.side), family, caster.side, shadow_generate_state(s.depth_bias, s.slope_bias))));
             out.push((ReachSlot::ShadowMask, apply_stage(self.targets.mask, view, vec![(prism, pack_caster(caster))])));
         }
-        let written = !out.is_empty() || self.ssao.is_some();
         if let Some(ssao) = &self.ssao {
             out.extend(ssao.stages(view));
-        }
-        if self.single_pass_apply && written {
-            out.push((ReachSlot::MaskApply, single_pass_mask_apply_stage(self.targets.mask)));
         }
         out
     }
@@ -1198,10 +1295,10 @@ pub fn occlusion_darken(capsules: &[[[f32; 4]; 2]], world: [f32; 3], normal: [f3
 //    (0xA0) stamped pass, and each passing pixel's stencil is cleared but
 //    bit 3).
 //
-// Equivalences: the half-size targets are full-size frame targets drawn
-// through a viewport over their top-left part (a frame target's size is
-// fixed or the scene's); the HDAO's centre depth (`depth_sampler`, the full
-// depth, linearised by the same formula) is read from the block downsample's
+// Equivalences: the half- and quarter-size targets use a top-left viewport
+// and can use full-size backing for the legacy control. The HDAO's centre
+// depth (`depth_sampler`, the full depth, linearised by the same formula) is
+// read from the block downsample's
 // texel for the pixel, the same value bit for bit, so the pass can test the
 // stencil without sampling the depth it is attached to. Taps are MCC's
 // (DX11 integer offsets, `int2(±D − 0.5)` truncated) on the texel
@@ -1219,6 +1316,7 @@ pub const SSAO_LARGE_64_PREDICATED: u8 = 2;
 /// The SSAO passes' entry (each pass its own material, drawn by its stage's
 /// visible set).
 pub const SSAO: EntryName = EntryName("reach_ssao");
+const SSAO_COMPACT: EntryName = EntryName("reach_ssao_compact");
 /// The stencil reference of the stamp (mode 32) and the HDAO (mode 33).
 pub const SSAO_STAMP_REFERENCE: u32 = 0x80;
 pub const SSAO_TEST_REFERENCE: u32 = 0x10;
@@ -1403,7 +1501,7 @@ pub fn ssao_stencil_mode(mode: u8) -> StencilKey {
 pub struct SsaoTargets {
     pub depth: TargetRef,
     pub mask: TargetRef,
-    /// The downsampled depth (its top-left half used).
+    /// The downsampled depth (half).
     pub low: TargetRef,
     /// The mask generate's output (half).
     pub mask0: TargetRef,
@@ -1492,6 +1590,7 @@ fn vs_ssao(@location(0) position: vec3<f32>, @builtin(instance_index) i: u32) ->
 }
 
 fn half_last(dims: vec2<u32>) -> vec2<i32> {
+    if compact_ssao { return vec2<i32>(dims) - vec2<i32>(1); }
     return max(vec2<i32>(dims) / 2, vec2<i32>(1)) - vec2<i32>(1);
 }
 ";
@@ -1576,8 +1675,8 @@ fn at(p: vec2<i32>, last: vec2<i32>) -> f32 {
 // killed under 0.0012; what survives stamps the stencil (mode 32).
 @fragment
 fn fs_ssao(i: VsOut) {
-    let quarter = max(max(vec2<i32>(textureDimensions(mask1)) / 2, vec2<i32>(1)) / 2, vec2<i32>(1));
-    let last = quarter - vec2<i32>(1);
+    let dims = vec2<i32>(textureDimensions(mask1));
+    let last = select(max(dims / 4, vec2<i32>(1)), dims, compact_ssao) - vec2<i32>(1);
     let t = i.clip.xy / 4.0 - vec2<f32>(0.5);
     let f0 = floor(t);
     let f = t - f0;
@@ -1637,6 +1736,10 @@ fn fs_ssao(i: VsOut) -> @location(0) vec4<f32> {
 
 /// The WGSL of `pass` (vertex `vs_ssao`, fragment `fs_ssao`).
 pub fn ssao_source(pass: SsaoPass) -> String {
+    ssao_layout_source(pass, false)
+}
+
+fn ssao_layout_source(pass: SsaoPass, compact: bool) -> String {
     let body = match pass {
         SsaoPass::Downsample => SSAO_DOWNSAMPLE_WGSL,
         SsaoPass::MaskGenerate => SSAO_MASK_GENERATE_WGSL,
@@ -1644,7 +1747,7 @@ pub fn ssao_source(pass: SsaoPass) -> String {
         SsaoPass::Stamp => SSAO_STAMP_WGSL,
         SsaoPass::Hdao => SSAO_HDAO_WGSL,
     };
-    format!("struct Draw {{\n{DRAW_HEADER_WGSL}{SSAO_HEADER_WGSL}{RECORDS_WGSL}{SSAO_VERTEX_WGSL}{body}")
+    format!("const compact_ssao = {compact};\nstruct Draw {{\n{DRAW_HEADER_WGSL}{SSAO_HEADER_WGSL}{RECORDS_WGSL}{SSAO_VERTEX_WGSL}{body}")
 }
 
 /// One SSAO pass's material.
@@ -1656,6 +1759,7 @@ pub struct SsaoPassMaterial {
     layout: VertexLayoutId,
     vertex: ShaderStage,
     fragment: ShaderStage,
+    compact_fragment: ShaderStage,
 }
 
 impl SsaoPassMaterial {
@@ -1674,11 +1778,16 @@ impl SsaoPassMaterial {
 impl MaterialPasses for SsaoPassMaterial {
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
-        (entry == SSAO).then(|| PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: self.layout, interface: None, state: self.pass.state() })
+        let fragment = match entry {
+            SSAO => &self.fragment,
+            SSAO_COMPACT => &self.compact_fragment,
+            _ => return None,
+        };
+        Some(PassRef { vertex: self.vertex.id(), fragment: Some(fragment.id()), layout: self.layout, interface: None, state: self.pass.state() })
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        [&self.vertex, &self.fragment].into_iter().find(|s| s.id() == id).cloned()
+        [&self.vertex, &self.fragment, &self.compact_fragment].into_iter().find(|s| s.id() == id).cloned()
     }
 
     fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
@@ -1693,6 +1802,7 @@ impl MaterialPasses for SsaoPassMaterial {
 }
 
 /// The level's SSAO: a full-screen triangle and material per pass.
+#[derive(Clone)]
 pub struct ReachSsao {
     pub definition: ReachSsaoDefinition,
     pub targets: SsaoTargets,
@@ -1703,6 +1813,46 @@ pub struct ReachSsao {
 /// A size halved as the game's ½ surfaces are (at least 1).
 fn half(size: [u32; 2]) -> [u32; 2] {
     [(size[0] / 2).max(1), (size[1] / 2).max(1)]
+}
+
+/// Resolve the compact targets from the same stages that choose their shader
+/// entries. Keep the legacy layout for an incomplete chain, custom backing
+/// sizes, or a retained frame whose view no longer matches the output.
+pub(crate) fn compact_ssao_targets(frame: &crate::render::FrameDesc, size: [u32; 2]) -> Option<[(usize, [u32; 2]); 3]> {
+    let low = half(size);
+    let quarter = half(low);
+    let mut stages = frame.stages.iter().filter(|stage| stage.entry == SSAO_COMPACT);
+    let mut targets = [(0, [0; 2]); 3];
+    for ((target, pass), extent) in targets.iter_mut().zip(SsaoPass::ALL).zip([low, low, quarter]) {
+        let stage = stages.next()?;
+        let own = stage.view.as_ref()?;
+        let [TargetRef::Frame(index)] = stage.targets.color.as_slice() else { return None };
+        let index = *index as usize;
+        let viewport = (extent != size).then_some([0, 0, extent[0], extent[1]]);
+        if stage.name != pass.label() || own.view.size != extent || own.viewport != viewport || frame.targets.get(index)?.size.is_some() {
+            return None;
+        }
+        *target = (index, extent);
+    }
+    if stages.any(|stage| stage.view.as_ref().is_none_or(|own| own.view.size != size || own.viewport.is_some())) {
+        return None;
+    }
+    Some(targets)
+}
+
+/// Select the matching shader entries when the output cannot use compact
+/// backing. Leave the original description intact for another output.
+pub(crate) fn legacy_ssao_frame(frame: &crate::render::FrameDesc, size: [u32; 2]) -> Option<crate::render::FrameDesc> {
+    if !frame.stages.iter().any(|stage| stage.entry == SSAO_COMPACT) || compact_ssao_targets(frame, size).is_some() {
+        return None;
+    }
+    let mut legacy = frame.clone();
+    for stage in &mut legacy.stages {
+        if stage.entry == SSAO_COMPACT {
+            stage.entry = SSAO;
+        }
+    }
+    Some(legacy)
 }
 
 impl ReachSsao {
@@ -1723,6 +1873,7 @@ impl ReachSsao {
         let mut instances = [0u32; 5];
         for (k, pass) in SsaoPass::ALL.into_iter().enumerate() {
             let source: Arc<str> = Arc::from(ssao_source(pass));
+            let compact_source = if pass == SsaoPass::Downsample { Arc::clone(&source) } else { Arc::from(ssao_layout_source(pass, true)) };
             let input = match pass {
                 SsaoPass::Downsample => targets.depth,
                 SsaoPass::MaskGenerate | SsaoPass::Hdao => targets.low,
@@ -1739,6 +1890,7 @@ impl ReachSsao {
                     layout: mesh.layout.id(),
                     vertex: wgsl_stage(pass.label(), &source, "vs_ssao"),
                     fragment: wgsl_stage(pass.label(), &source, "fs_ssao"),
+                    compact_fragment: wgsl_stage(pass.label(), &compact_source, "fs_ssao"),
                 }),
             });
             scene.meshes.push(MeshEntry { desc: mesh });
@@ -1762,6 +1914,7 @@ impl ReachSsao {
         let low = half(view.size);
         let quarter = half(low);
         let t = self.targets;
+        let entry = if crate::render::render::frame_caches_off("campaign_ssao") { SSAO } else { SSAO_COMPACT };
         let stage = |k: usize, color: Vec<TargetRef>, depth: Option<TargetRef>, size: [u32; 2], reference: u32| {
             let mut own = *view;
             own.size = size;
@@ -1771,7 +1924,7 @@ impl ReachSsao {
                 kind: StageKind::Draw,
                 targets: TargetSet { color, depth, inputs: Vec::new() },
                 select: Select { tags: DrawableTags::LIGHT_VOLUME, pass: PassFilter::All },
-                entry: SSAO,
+                entry,
                 order: DrawOrder::StateSorted,
                 stencil_reference: reference,
                 view: Some(Arc::new(StageView { view: own, visible: Some(VisibleSet { instances: vec![(self.instances[k], 1.0)], objects: Vec::new() }), viewport })),
@@ -1792,20 +1945,11 @@ impl ReachSsao {
 const SSAO_PICK_KIND: u8 = 15;
 
 // ---------------------------------------------------------------------------
-// Stage 8: the mask onto the single-pass output
-// (`c_player_view::apply_lightmap_shadows_to_single_pass`, X `0x8272E018`).
-//
-// Explicit 144 (`shadows\shadow_single_pass_apply.hlsl`) over the screen,
-// skipped when nothing wrote the mask
-// (`g_use_white_texture_as_shadow_mask_for_this_frame`): alpha blend 0, z
-// off, stencil mode 26 (MCC: always, keep: no effect), colour writes 15, the
-// mask (surface 2) and a copy of the accumulation (surface 30) point
-// sampled: `image.rgb · dot(mask.ra, 0.5) · g_exposure.w`. At stage 8 the
-// accumulation holds only what the single-pass stage drew (the rest is
-// still black), so only single-pass output darkens. Here the copy is the
-// target itself under a multiplying blend (`dst · src`, the same product);
-// the alpha (`image.a / 256`) is not written: MCC's accumulation is
-// R11G11B10F (1-reach §1.1), which has none.
+// Stage 8: explicit 144 (`shadows\shadow_single_pass_apply.hlsl`).
+// Sapien 0x140B72318/0x140B7233F bind mask 2 and sRGB albedo 16, and
+// 0x140B412D0 binds accumulation 15. Both reads are integer loads. Blend
+// mode 0, depth off, stencil 26 (always/keep), RGBA writes. The same
+// shader writes alpha for the RGBA16F specialization; packed HDR drops it.
 
 /// The fragment entry of explicit 144's port.
 pub const SINGLE_PASS_APPLY_ENTRY: &str = "fs_single_pass_apply";
@@ -1816,12 +1960,15 @@ pub fn single_pass_mask_apply_source() -> String {
     let exposure_w = blam_sim::render::render_exposure::stops_exposure(0.0)[3];
     format!(
         r"@group(0) @binding(0) var shadow_mask: texture_2d<f32>;
+@group(0) @binding(1) var albedo: texture_2d<f32>;
 
 @fragment
 fn {SINGLE_PASS_APPLY_ENTRY}(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
-    let m = textureLoad(shadow_mask, vec2<i32>(frag.xy), 0);
+    let pixel = vec2<i32>(frag.xy);
+    let m = textureLoad(shadow_mask, pixel, 0);
+    let image = textureLoad(albedo, pixel, 0);
     let darkness = dot(m.xw, vec2<f32>(0.5)) * {exposure_w:?};
-    return vec4<f32>(darkness, darkness, darkness, 1.0);
+    return vec4<f32>(image.rgb * darkness, image.a / 256.0);
 }}
 "
     )
@@ -1833,21 +1980,18 @@ pub fn single_pass_mask_apply_shader() -> ShaderStage {
     wgsl_stage("reach shadow single pass apply", &source, SINGLE_PASS_APPLY_ENTRY)
 }
 
-/// `dst · src` on RGB, alpha kept and not written; no depth.
+/// Overwrite all four lanes; depth and stencil aren't attached.
 pub fn single_pass_mask_apply_state() -> PassState {
-    let multiply = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::Src, operation: wgpu::BlendOperation::Add };
-    let keep = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
-    let mut state = PassState { depth_write: false, cull: CullKey::NONE, ..PassState::blended(BlendKey::new(Some(wgpu::BlendState { color: multiply, alpha: keep }))) };
-    state.write_mask = [wgpu::ColorWrites::COLOR.bits() as u8, 0, 0, 0];
-    state
+    PassState { depth_write: false, cull: CullKey::NONE, ..PassState::opaque() }
 }
 
-/// Stage 8 reading `mask` into the accumulation.
-pub fn single_pass_mask_apply_stage(mask: TargetRef) -> StageDesc {
+/// Stage 8 reading the mask and albedo into the accumulation.
+pub fn single_pass_mask_apply_stage(mask: TargetRef, shader: ShaderId) -> StageDesc {
+    use crate::render::views::render_player_view_reach::ALBEDO_TARGET;
     StageDesc {
         name: "reach mask onto single pass",
-        kind: StageKind::FullScreen(single_pass_mask_apply_shader().id()),
-        targets: TargetSet { color: vec![TargetRef::Hdr], depth: None, inputs: vec![mask] },
+        kind: StageKind::FullScreen(shader),
+        targets: TargetSet { color: vec![TargetRef::Hdr], depth: None, inputs: vec![mask, ALBEDO_TARGET] },
         select: Select { tags: DrawableTags::ALL, pass: PassFilter::All },
         state_override: Some(single_pass_mask_apply_state()),
         ..StageDesc::default()
@@ -1856,14 +2000,65 @@ pub fn single_pass_mask_apply_stage(mask: TargetRef) -> StageDesc {
 
 /// One accumulation texel after stage 8 (the CPU reference).
 #[cfg(test)]
-pub fn single_pass_after(image: [f32; 3], mask: [f32; 4]) -> [f32; 3] {
+pub fn single_pass_after(image: [f32; 4], mask: [f32; 4]) -> [f32; 4] {
     let darkness = (mask[0] + mask[3]) * 0.5 * blam_sim::render::render_exposure::stops_exposure(0.0)[3];
-    image.map(|c| c * darkness)
+    let [r, g, b, a] = image;
+    [r * darkness, g * darkness, b * darkness, a / 256.0]
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::render::render_visibility_publish::HidingProbe;
+    use blam_sim::visibility::hidden_objects::HiddenObjects;
+
+    /// Objects 0 and 1, both casting ahead of the view.
+    pub(crate) fn hiding_probe(hidden: &HiddenObjects) -> HidingProbe {
+        use blam_sim::objects::object_placement::{LevelObjects, test_placed_object};
+
+        let view = blam_sim::camera::flying_camera::FlyingCamera::default().view([640, 360]);
+        let ahead = |root: u32| {
+            let mut transform = blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+            for (at, (position, forward)) in transform[9..].iter_mut().zip(view.position.iter().zip(view.forward)) {
+                *at = position + forward * (5.0 + root as f32);
+            }
+            let mut object = test_placed_object(0, "", transform);
+            object.root = root;
+            object
+        };
+        let list = LevelObjects { objects: vec![ahead(0), ahead(1)], hidden: hidden.clone(), ..LevelObjects::default() };
+        let casts = ReachShadowObject { casts: true, fade_distance: 100.0, depth_bias: 0.0, slope_bias: 0.0, direction: [0.0, 0.0, -1.0], radius: 1.0, blur: false };
+        let bounds = |root: usize| shadow_box(list.objects[root].sphere.center, casts.direction, 1.0, 1.0);
+        let shadows = ReachShadows {
+            settings: ReachShadowSettings::default(),
+            shadow: vec![casts; 2],
+            targets: ShadowTargets { depth: TargetRef::Depth, normal: TargetRef::Frame(0), mask: TargetRef::Frame(1), map: TargetRef::Frame(2) },
+            // Mirror 10 is object 0's, 11 object 1's.
+            mirrors_by_root: HashMap::from([(0, vec![10]), (1, vec![11])]),
+            mirror_objects: HashMap::from([(10, 0), (11, 1)]),
+            prisms: HashMap::from([(0, (20, bounds(0))), (1, (21, bounds(1)))]),
+            stats: ReachShadowStats::default(),
+            probe: Arc::default(),
+            ssao: None,
+            objects: Halo3LevelObjects { list, ..Default::default() },
+        };
+        HidingProbe::new("lightmap shadows", move |_| {
+            let stages = shadows.stages(&view);
+            let maps = stages.iter().filter(|(_, stage)| stage.entry == GENERATE).filter_map(|(_, stage)| stage.view.as_ref()?.visible.as_ref());
+            maps.flat_map(|visible| &visible.instances).map(|(mirror, _)| mirror - 10).collect()
+        })
+    }
+
+    #[test]
+    fn indexed_shadow_families_keep_object_and_mirror_order() {
+        // Roots 0 and 1, their interleaved attachments, then a mirrorless root.
+        let roots = [0, 1, 0, 1, 0, 5];
+        let mirrors = HashMap::from([(4, vec![10]), (2, vec![20, 21]), (1, vec![16]), (0, vec![14, 15]), (6, vec![30])]);
+        let families = index_family_mirrors(roots, mirrors);
+        assert_eq!(families[&0], [14, 15, 20, 21, 10]);
+        assert_eq!(families[&1], [16]);
+        assert_eq!(families.len(), 2, "objects without mirrors and mirrors without objects add no entries");
+    }
 
     /// Full inside the fade distance less its band, linear over
     /// `max(0.15·D, 1.5)`, gone past D; the camo term takes it out at 0.2;
@@ -2022,9 +2217,10 @@ mod tests {
     /// The apply's WGSL validates; its state blends by min into R and A.
     #[test]
     fn the_apply_validates_and_blends_by_min() {
-        let source = shadow_apply_source();
-        let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).expect("valid");
+        for source in [shadow_apply_source_for(false), shadow_apply_source_for(true)] {
+            let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).expect("valid");
+        }
         let state = shadow_apply_state();
         assert_eq!(state.write_mask[0], 9);
         assert!(!state.depth_write);
@@ -2159,22 +2355,29 @@ mod tests {
         };
         for pass in SsaoPass::ALL {
             validate(&ssao_source(pass));
+            validate(&ssao_layout_source(pass, true));
         }
         validate(&single_pass_mask_apply_source());
     }
 
-    /// Stage 8: the accumulation times `dot(mask.ra, 0.5)`, alpha untouched;
-    /// the control: an overwrite state is another state.
+    /// Stage 8: decoded surface 16 times `dot(mask.ra, 0.5)`, with
+    /// independent alpha, overwrites the accumulation.
     #[test]
     fn stage_eight_multiplies_the_single_pass_output() {
-        let after = single_pass_after([1.0, 0.5, 0.25], [0.2, 1.0, 1.0, 0.6]);
-        assert!(after.iter().zip([0.4, 0.2, 0.1]).all(|(a, b)| (a - b).abs() < 1e-6), "{after:?}");
-        assert_eq!(single_pass_after([1.0; 3], [1.0; 4]), [1.0; 3], "a white mask changes nothing");
+        use crate::render::views::render_player_view_reach::{ALBEDO_TARGET, SHADOW_MASK_TARGET};
+        let image = [1.0, 0.5, 0.25, 0.125];
+        let after = single_pass_after(image, [0.2, 1.0, 1.0, 0.6]);
+        assert!(after.iter().zip([0.4, 0.2, 0.1, 0.125 / 256.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{after:?}");
+        assert_eq!(after, single_pass_after(image, [0.2, 0.0, 0.0, 0.6]), "G/B never enter the transfer");
+        assert_eq!(single_pass_after(image, [1.0, 0.5, 0.5, 1.0]), [1.0, 0.5, 0.25, 0.125 / 256.0], "a neutral mask still copies the source");
         let state = single_pass_mask_apply_state();
-        assert_eq!(state.write_mask[0], 7);
-        assert_ne!(state, PassState { depth_write: false, cull: CullKey::NONE, ..PassState::opaque() });
-        let stage = single_pass_mask_apply_stage(TargetRef::Frame(2));
-        assert_eq!((stage.targets.color.as_slice(), stage.targets.inputs.as_slice()), ([TargetRef::Hdr].as_slice(), [TargetRef::Frame(2)].as_slice()));
+        assert_eq!(state.write_mask[0], 15);
+        assert_eq!(state.blend[0], BlendKey::default(), "the destination is not an input");
+        let shader = single_pass_mask_apply_shader();
+        let stage = single_pass_mask_apply_stage(SHADOW_MASK_TARGET, shader.id());
+        assert_eq!(stage.targets.color, [TargetRef::Hdr]);
+        assert_eq!(stage.targets.inputs, [SHADOW_MASK_TARGET, ALBEDO_TARGET]);
+        assert!(stage.targets.depth.is_none());
     }
 
     /// The SSAO needs a definition of the ported type, and the throttle's
@@ -2200,6 +2403,122 @@ mod tests {
         assert_eq!(viewport(4), None);
         assert_eq!(stages[4].1.targets.color, [TargetRef::Frame(2)]);
         assert_eq!(stages[4].1.stencil_reference, SSAO_TEST_REFERENCE);
+    }
+
+    #[test]
+    fn ssao_target_layout_keeps_legacy_backing_for_custom_viewports() {
+        use crate::render::FrameDesc;
+        use crate::render::render::FRAME_PART_OFF;
+
+        let ssao = ReachSsao {
+            definition: heavy(),
+            targets: SsaoTargets {
+                depth: TargetRef::Depth, mask: TargetRef::Hdr,
+                low: TargetRef::Frame(0), mask0: TargetRef::Frame(1), mask1: TargetRef::Frame(2),
+            },
+            instances: [0; 5],
+        };
+        for (size, low, quarter) in [([31, 23], [15, 11], [7, 5]), ([1, 7], [1, 3], [1, 1]), ([1, 1], [1, 1], [1, 1])] {
+            let view = View { size, ..View::default() };
+            let mut frame = FrameDesc { targets: SsaoTargets::descs(), ..FrameDesc::default() };
+            for legacy in [true, false] {
+                let previous = FRAME_PART_OFF.replace(legacy.then_some("campaign_ssao"));
+                frame.stages = ssao.stages(&view).into_iter().map(|(_, stage)| stage).collect();
+                FRAME_PART_OFF.set(previous);
+                let expected = if legacy { [size; 3] } else { [low, low, quarter] };
+                assert_eq!([0, 1, 2].map(|i| frame.target_size(i, size).unwrap()), expected);
+            }
+            Arc::make_mut(frame.stages[0].view.as_mut().unwrap()).viewport = Some([1, 0, low[0], low[1]]);
+            assert_eq!([0, 1, 2].map(|i| frame.target_size(i, size).unwrap()), [size; 3]);
+            assert!(legacy_ssao_frame(&frame, size).unwrap().stages.iter().all(|stage| stage.entry == SSAO));
+        }
+    }
+
+    #[test]
+    fn compact_ssao_preserves_texels_at_viewport_edges() {
+        use crate::cache::{ResourceCaches, cache_budget::Budget};
+        use crate::rasterizer::{SceneTargets, read_back_hdr, rasterizer_readback::read_back};
+        use crate::render::render::{FRAME_PART_OFF, draw_until_ready};
+        use crate::render::views::render_player_view_reach::{SHADOW_MASK_TARGET, frame_targets, reach_level_frame};
+        use blam_sim::render::render_view::reversed_infinite_projection;
+
+        let Some(gpu) = crate::harness::device::gpu_for("compact_ssao_preserves_texels_at_viewport_edges") else { return };
+        if !crate::rasterizer::rasterizer_render_targets::depth_format(gpu).has_stencil_aspect() {
+            println!("SKIPPED: the depth target has no stencil");
+            return;
+        }
+        let base = frame_targets().len() as u32;
+        let targets = SsaoTargets {
+            depth: TargetRef::Depth, mask: SHADOW_MASK_TARGET,
+            low: TargetRef::Frame(base), mask0: TargetRef::Frame(base + 1), mask1: TargetRef::Frame(base + 2),
+        };
+        let mut scene = Scene::default();
+        let settings = ReachShadowSettings { ssao: Some(heavy()), ..ReachShadowSettings::default() };
+        let ssao = ReachSsao::build(&mut scene, &settings, targets).expect("synthetic SSAO");
+        let depth = wgsl_stage("ssao test depth", &Arc::from(r"
+            @fragment fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
+                let recessed = p.x >= 13.0 && p.x < 18.0 && p.y >= 9.0 && p.y < 14.0;
+                return select(0.05 / 9.9, 0.05 / 10.0, recessed);
+            }
+        "), "fs");
+        let make_frame = |view: &View, legacy: bool| {
+            let previous = FRAME_PART_OFF.replace(legacy.then_some("campaign_ssao"));
+            let stages = ssao.stages(view);
+            FRAME_PART_OFF.set(previous);
+            let mut frame = reach_level_frame(ShaderId(0), stages);
+            frame.targets.extend(SsaoTargets::descs());
+            let resolve = frame.stages.iter().position(|stage| stage.name == "reach mask onto single pass").unwrap();
+            frame.stages.truncate(resolve + 1);
+            let prepass = frame.stages.iter_mut().find(|stage| stage.name == "z prepass").unwrap();
+            prepass.kind = StageKind::FullScreen(depth.id());
+            prepass.state_override = Some(PassState {
+                depth_compare: CompareKey::new(wgpu::CompareFunction::Always),
+                depth_write: true,
+                cull: CullKey::NONE,
+                ..PassState::default()
+            });
+            prepass.clear.as_mut().unwrap().stencil = Some(0x20);
+            frame.shaders.push(depth.clone());
+            frame
+        };
+        let mut caches = ResourceCaches::new(gpu, Budget { limit_bytes: u64::MAX });
+        for (view_size, size) in [
+            ([32, 24], [32, 24]), ([31, 23], [31, 23]),
+            ([1, 17], [1, 17]), ([17, 1], [17, 1]), ([1, 1], [1, 1]),
+            ([32, 24], [31, 23]), // the legacy top-left viewport still fits this output
+        ] {
+            let view = View { size: view_size, projection: reversed_infinite_projection(1.2, 1.0, 0.05), ..View::default() };
+            let out = SceneTargets::new(gpu, size);
+            let low = half(size);
+            let quarter = half(low);
+            let mask_index = SHADOW_MASK_TARGET.index() as usize - TargetRef::Frame(0).index() as usize;
+            let mut snapshots = Vec::new();
+            for legacy in [true, false] {
+                let frame = make_frame(&view, legacy);
+                let stats = draw_until_ready(gpu, &frame, &scene, &VisibleSet::default(), &mut caches, &view, &out);
+                assert!(stats.errors.is_empty() && stats.draws_waiting == 0, "{view_size:?} -> {size:?}: {stats:?}");
+                let layout = frame.targets_for_output(gpu, &out);
+                let mut pixels = Vec::new();
+                for (index, extent, stride) in [
+                    (base as usize, low, 16), (base as usize + 1, low, 4),
+                    (base as usize + 2, quarter, 4), (mask_index, size, 4),
+                ] {
+                    let (format, backing, nth) = layout[index];
+                    assert_eq!(backing, if legacy || view_size != size { size } else { extent });
+                    let texture = caches.meshes.frame.target_nth(gpu, format, backing, nth);
+                    let bytes = read_back(gpu, &texture.texture, wgpu::TextureAspect::All, 0, 0).unwrap();
+                    for row in bytes.chunks_exact(backing[0] as usize * stride).take(extent[1] as usize) {
+                        pixels.extend_from_slice(&row[..extent[0] as usize * stride]);
+                    }
+                    if index == mask_index && size == [31, 23] {
+                        assert!(bytes.as_chunks::<4>().0.iter().any(|rgba| rgba[0] < 255), "the test depth must exercise HDAO");
+                    }
+                }
+                let stencil = read_back(gpu, &out.depth.texture, wgpu::TextureAspect::StencilOnly, 0, 0).unwrap();
+                snapshots.push((pixels, stencil, read_back_hdr(gpu, &out.hdr)));
+            }
+            assert_eq!(snapshots[0], snapshots[1], "SSAO and HDR differ at {view_size:?} -> {size:?}");
+        }
     }
 
     /// Blur casters take no sharp shadow (control: `default` does); the
@@ -2290,11 +2609,10 @@ mod tests {
         let targets = ShadowTargets { depth: TargetRef::Depth, normal: TargetRef::Frame(0), mask: TargetRef::Frame(1), map: TargetRef::Frame(2) };
         let shadows = ReachShadows::build(&mut scene, Halo3LevelObjects::default(), None, Vec::new(), ReachShadowSettings::default(), targets);
         assert_eq!((shadows.stats.mirrored_instances, shadows.stats.own_shadow_parts), (2, 1), "two mirrored, one clipped");
-        // Each object's mirror parts as the generate stage gathers them.
+        // This mesh-only fixture has no object table; find its mirrors by pick.
         let cast = |object: u32| -> Vec<(bool, bool)> {
             let mut out = Vec::new();
-            for &i in &shadows.mirrors[&object] {
-                let instance = &scene.instances[i as usize];
+            for instance in scene.instances.iter().filter(|instance| instance.tags.intersects(REACH_SHADOW_CASTER) && instance.pick == PickId::object(object)) {
                 let mesh = &scene.meshes[instance.mesh.0 as usize].desc;
                 for part in &mesh.parts {
                     let vertex = crate::render::render::vertex_kind(instance.tags);

@@ -211,11 +211,13 @@ pub struct H2PatchyMaterial {
     pass_ref: PassRef,
     shared: Arc<H2PatchyShared>,
     source: TagSource,
+    /// Every image the level's patchy fogs can put in a layer.
+    noise: Arc<[MaterialTexture]>,
 }
 
 impl H2PatchyMaterial {
     /// `role`'s pass from `library`, drawn for `entry`.
-    pub fn new(library: &Library, role: Role, entry: EntryName, shared: Arc<H2PatchyShared>, source: TagSource) -> Result<Self, String> {
+    pub fn new(library: &Library, role: Role, entry: EntryName, shared: Arc<H2PatchyShared>, source: TagSource, noise: Arc<[MaterialTexture]>) -> Result<Self, String> {
         let stage = screen_stage(library, role)?;
         let pass = match role {
             Role::FogPatchyLayersUnion | Role::FogPatchyLayersSeparate => PatchyPass::Layers,
@@ -227,7 +229,7 @@ impl H2PatchyMaterial {
             PatchyPass::Composite => screen_state(fog_blend().0, wgpu::CompareFunction::Always),
         };
         let pass_ref = PassRef { vertex: stage.vertex.id(), fragment: Some(stage.fragment.id()), layout: screen_quad_layout().id(), interface: Some(stage.interface.clone()), state };
-        Ok(Self { entry, pass, stage, pass_ref, shared, source })
+        Ok(Self { entry, pass, stage, pass_ref, shared, source, noise })
     }
 
     /// The block for one draw: `cb0` then the vertex side.
@@ -298,6 +300,16 @@ pub fn composite_vertex(fog: &PatchyFog, z_far: f32, size: [u32; 2]) -> ScreenVe
 }
 
 impl MaterialPasses for H2PatchyMaterial {
+    /// A layer steps through its noise map's images, and another cluster's
+    /// fog has a map of its own.
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, blam_shade::interface::TextureKind)) {
+        if self.pass == PatchyPass::Layers {
+            for image in self.noise.iter() {
+                visit(image.clone(), blam_shade::interface::TextureKind::D2);
+            }
+        }
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
         (entry == self.entry).then(|| self.pass_ref.clone())
@@ -332,12 +344,24 @@ impl MaterialPasses for H2PatchyMaterial {
     }
 }
 
-/// Every patchy pass from `library` sharing `shared`; the roles the kit did
-/// not supply, with why.
-pub fn patchy_materials(library: &Library, shared: &Arc<H2PatchyShared>, source: &TagSource) -> (Vec<Arc<H2PatchyMaterial>>, Vec<String>) {
+/// Every image of `definition`'s noise map.
+fn noise_images<'a>(source: &'a TagSource, definition: &'a PatchyFogDefinition) -> impl Iterator<Item = MaterialTexture> + 'a {
+    let images = 0..definition.noise_images;
+    definition.noise_map.iter().flat_map(move |map| images.clone().map(move |image| bitmap_texture(source, &map.path, image, NOISE_SAMPLER)))
+}
+
+/// Every patchy pass from `library` sharing `shared`, for a level whose fog
+/// can name `definitions`; the roles the kit did not supply, with why.
+pub fn patchy_materials<'a>(
+    library: &Library,
+    shared: &Arc<H2PatchyShared>,
+    source: &TagSource,
+    definitions: impl IntoIterator<Item = &'a Arc<PatchyFogDefinition>>,
+) -> (Vec<Arc<H2PatchyMaterial>>, Vec<String>) {
+    let noise: Arc<[MaterialTexture]> = definitions.into_iter().flat_map(|definition| noise_images(source, definition)).collect();
     let (mut built, mut missing) = (Vec::new(), Vec::new());
     for (role, entry) in PATCHY_PASSES {
-        match H2PatchyMaterial::new(library, role, entry, Arc::clone(shared), source.clone()) {
+        match H2PatchyMaterial::new(library, role, entry, Arc::clone(shared), source.clone(), Arc::clone(&noise)) {
             Ok(material) => built.push(Arc::new(material)),
             Err(why) => missing.push(why),
         }
@@ -469,5 +493,18 @@ mod tests {
         assert_eq!(shared.layers(&view, 1.0).unwrap().1, first);
         let later = shared.layers(&view, 4.0).unwrap().1;
         assert_ne!(later.layers.map(|l| l.constant), first.layers.map(|l| l.constant));
+    }
+
+    /// Every image a layer can show is listed under the key a draw binds it
+    /// by; a tag with no noise map has none.
+    #[test]
+    fn the_noise_images_are_the_ones_the_layers_step_through() {
+        let source = TagSource::LooseFolder { root: Default::default(), game: None, definitions_root: Default::default() };
+        let map = blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: "fog\\noise".to_owned() };
+        let definition = PatchyFogDefinition { noise_map: Some(map), noise_images: 3, ..PatchyFogDefinition::default() };
+        let listed: Vec<_> = noise_images(&source, &definition).map(|image| image.key).collect();
+        let bound: Vec<_> = (0..3).map(|frame| bitmap_texture(&source, "fog\\noise", frame, NOISE_SAMPLER).key).collect();
+        assert_eq!(listed, bound);
+        assert_eq!(noise_images(&source, &PatchyFogDefinition { noise_images: 3, ..PatchyFogDefinition::default() }).count(), 0);
     }
 }

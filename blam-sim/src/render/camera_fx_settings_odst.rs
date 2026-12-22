@@ -60,6 +60,7 @@ pub fn odst_camera_fx_values(
     let color = |i: usize| choose(&levels, |l| l.bloom_colors[i]).map_or([1.0; 3], |p| p.value);
     CameraFxValues {
         exposure,
+        exposure_sensitivity: pick(|l| l.exposure_sensitivity),
         anti_bloom: pick(|l| l.anti_bloom),
         bloom_point: pick(|l| l.bloom_point),
         bloom_inherent: pick(|l| l.bloom_inherent),
@@ -118,6 +119,21 @@ mod tests {
         let off = odst_camera_fx_values(None, Some(&cluster), Some(&scenario), None, None);
         assert_eq!(off.exposure.stops, 2.0);
         assert_eq!(off, camera_fx_values(Some(&cluster), Some(&scenario), None, None).without_halo3_post());
+    }
+
+    #[test]
+    fn vision_overlay_uses_the_same_parameter_order_for_exposure_sensitivity() {
+        // Atlas 0x14091C830 chooses the sensitivity at tag offset 32,
+        // independently of the exposure block and its palette overrides.
+        let mut cluster = layer(2.0, 3.0);
+        cluster.exposure_sensitivity = Param::new(false, 0.6);
+        let mut overlay = layer(-1.0, 9.0);
+        overlay.exposure_sensitivity = Param::new(true, 0.2);
+        let with_overlay = |overlay: &CameraFxLayer| odst_camera_fx_values(Some(overlay), Some(&cluster), None, None, None).exposure_sensitivity;
+        assert_eq!(with_overlay(&overlay), 0.6, "use-default falls through to the cluster");
+        overlay.exposure_sensitivity.use_default = false;
+        assert_eq!(with_overlay(&overlay), 0.2, "an authored overlay value wins");
+        assert_eq!(odst_camera_fx_values(None, Some(&cluster), None, None, None).exposure_sensitivity, 0.6);
     }
 
     /// ODST never applies the palette's bloom override, Halo 3 does (the

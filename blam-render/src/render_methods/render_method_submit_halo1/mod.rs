@@ -30,5 +30,6 @@ pub mod special;
 pub use camo::*;
 pub mod materials;
 pub use materials::*;
+mod uniforms;
 pub mod plain_fallback;
 pub use plain_fallback::*;

@@ -41,6 +41,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use blam_sim::objects::object_functions::FunctionValues;
+use blam_sim::objects::object_functions::live::EffectValues;
 use blam_sim::effects::strips::Gen3StripAt;
 use blam_sim::effects::strips::Gen3StripField;
 use blam_sim::effects::strips::StripKind;
@@ -56,6 +57,7 @@ use blam_sim::effects::light_volumes::Gen3LightVolumeAt;
 use blam_sim::render::render_exposure::H3_RENDER_EXPOSURE;
 use blam_tags::render_method::AlphaBlendMode;
 use blam_sim::render::render_view::View;
+use crate::effects::effects::add_effect_part;
 use crate::effects::effects::add_part;
 use crate::effects::effects::placeholder_mesh;
 use crate::effects::particle_emitter_material::CornerFeed;
@@ -89,7 +91,7 @@ pub struct LevelVolume {
     pub to_world: [f32; 12],
     /// The object's function values (its own, owner 0), as its particle
     /// systems read them.
-    pub values: Option<Arc<FunctionValues>>,
+    pub values: Option<EffectValues>,
     /// The level's clock, which the volume's functions and event read.
     pub time: f32,
     /// On a projectile the object's effect fires: the volume is the
@@ -113,19 +115,26 @@ impl LevelVolume {
     /// where its `fog` is on (module doc).
     pub fn corners(&self, view: &View, atmosphere: Option<&AtmosphereConstants>, exposure: [f32; 2], time: f32) -> Vec<ParticleCorner> {
         let Some(flights) = &self.flights else {
-            return self.corners_on(&self.to_world, 0.0, view, atmosphere, exposure, time);
+            let Some((values, onset)) = self.run(time) else { return Vec::new() };
+            return self.corners_on(&self.to_world, (values.as_deref(), onset), view, atmosphere, exposure, time);
         };
         // Its effect is made with the projectile, so its events run from
         // the flight's start.
         let alive = flights.alive_at(time);
-        alive.iter().flat_map(|(fired, to_world)| self.corners_on(to_world, *fired, view, atmosphere, exposure, time)).collect()
+        alive.iter().flat_map(|(fired, to_world)| self.corners_on(to_world, (None, *fired), view, atmosphere, exposure, time)).collect()
     }
 
-    /// [`Self::corners`] placed by `to_world`, its effect begun at `onset`.
-    fn corners_on(&self, to_world: &[f32; 12], onset: f32, view: &View, atmosphere: Option<&AtmosphereConstants>, exposure: [f32; 2], time: f32) -> Vec<ParticleCorner> {
+    /// What its effect reads at `time` and when it began; none while it is
+    /// stopped ([`EffectValues::run`]).
+    pub fn run(&self, time: f32) -> Option<(Option<Arc<FunctionValues>>, f32)> {
+        EffectValues::run(self.values.as_ref(), self.at.scale_name(), time)
+    }
+
+    /// [`Self::corners`] placed by `to_world`, its effect begun at `onset`
+    /// and reading `values`.
+    fn corners_on(&self, to_world: &[f32; 12], (values, onset): (Option<&FunctionValues>, f32), view: &View, atmosphere: Option<&AtmosphereConstants>, exposure: [f32; 2], time: f32) -> Vec<ParticleCorner> {
         let world = view_frame_of(view);
         let local = local_frame(to_world, &world);
-        let values = self.values.as_deref();
         let quads = self.at.quads(values, None, &local, time, onset, 0.0);
         let rescale = volume_exposure_scale(self.at.blend(), exposure);
         let fog = atmosphere.filter(|_| self.at.definition.fog);
@@ -155,7 +164,7 @@ impl LevelVolume {
 pub struct LevelBeam {
     pub strip: Arc<Gen3StripAt>,
     pub to_world: [f32; 12],
-    pub values: Option<Arc<FunctionValues>>,
+    pub values: Option<EffectValues>,
     pub time: f32,
     /// Its object's lighting constants (`ravi_constants`), which a lit
     /// beam's look reads; none until the compose gives the object's probe.
@@ -168,13 +177,20 @@ impl LevelBeam {
         transform_point(&self.to_world, self.strip.origin(None))
     }
 
+    /// What its effect reads at `time` and when it began; none while it is
+    /// stopped ([`EffectValues::run`]).
+    pub fn run(&self, time: f32) -> Option<(Option<Arc<FunctionValues>>, f32)> {
+        EffectValues::run(self.values.as_ref(), self.strip.scale_name(), time)
+    }
+
     /// Its triangles seen from `view`, at `exposure` and fogged through
     /// `atmosphere` where its look's `fog` is on (module doc).
     #[allow(clippy::needless_range_loop, reason = "the index reads parallel arrays")]
     pub fn corners(&self, view: &View, atmosphere: Option<&AtmosphereConstants>, exposure: [f32; 2], time: f32) -> Vec<ParticleCorner> {
         let world = view_frame_of(view);
         let local = local_frame(&self.to_world, &world);
-        let draw = ParticleDraw { values: self.values.as_deref(), bones: None, view: &local, lighting: &self.lighting, time, onset: 0.0, stops: 0.0, diffuse: [0.0; 3] };
+        let Some((values, onset)) = self.run(time) else { return Vec::new() };
+        let draw = ParticleDraw { values: values.as_deref(), bones: None, view: &local, lighting: &self.lighting, time, onset, stops: 0.0, diffuse: [0.0; 3] };
         // A beam is worked out whole: the field keeps nothing for it.
         let mut corners = Gen3StripField::default().vertices(0, &self.strip, draw);
         let look = self.strip.shader();
@@ -411,26 +427,30 @@ pub struct Halo3LevelVolumes {
 }
 
 impl Halo3LevelVolumes {
-    /// Each of `parts` that draws as its own part of `scene`: a volume with
-    /// a map, a beam; its soft fade reading `depth` (a volume's look has no
-    /// depth fade); none when none draws.
-    pub fn attach(parts: Vec<LevelPart>, scene: &mut Scene, depth: Option<TargetRef>) -> Option<Self> {
+    /// Each of `parts` (with its object's `Level::objects` index) that draws
+    /// as its own part of `scene`: a volume with a map, a beam; its soft
+    /// fade reading `depth` (a volume's look has no depth fade); none when
+    /// none draws.
+    pub fn attach(parts: Vec<(usize, LevelPart)>, scene: &mut Scene, depth: Option<TargetRef>) -> Option<Self> {
         let mut notes = Vec::new();
         let mut kept = Vec::new();
+        let mut owners = Vec::new();
         let mut looks = Vec::new();
         let mut offsets = Vec::new();
-        for part in parts {
+        for (object, part) in parts {
             let volume = match part {
                 LevelPart::Beam(beam) => {
                     // `add_element` takes the look's sort bias off its view depth.
                     offsets.push(-beam.strip.sort_bias());
                     looks.push(Arc::clone(beam.strip.shader_shared()));
+                    owners.push(object as u32);
                     kept.push(LevelPart::Beam(beam));
                     continue;
                 }
                 LevelPart::Contrail(contrail) => {
                     offsets.push(-contrail.strip.sort_bias());
                     looks.push(Arc::clone(contrail.strip.shader_shared()));
+                    owners.push(object as u32);
                     kept.push(LevelPart::Contrail(contrail));
                     continue;
                 }
@@ -450,6 +470,7 @@ impl Halo3LevelVolumes {
             look.sort_layer = volume.at.sort_layer();
             looks.push(Arc::new(look));
             offsets.push(0.0);
+            owners.push(object as u32);
             kept.push(LevelPart::Volume(volume));
         }
         if kept.is_empty() {
@@ -473,7 +494,7 @@ impl Halo3LevelVolumes {
             let id = MaterialId(scene.materials.len() as u32);
             scene.materials.push(MaterialEntry { passes: Arc::new(material) });
             let mesh = placeholder_mesh(capacity, id, origin, Aabb { min: [-REACH; 3], max: [REACH; 3] });
-            instances.push(add_part(scene, mesh, None));
+            instances.push(add_effect_part(scene, mesh, None, owners.get(part).copied()));
         }
         Some(Self { feed, instances, notes })
     }

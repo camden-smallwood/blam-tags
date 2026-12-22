@@ -93,6 +93,24 @@ pub fn level_light_shafts_enabled(reader: &crate::tag_files::tag_loader::TagLoad
     level_throttles_tag(reader, scenario).is_none_or(|tag| !first_throttle_has_flag(&tag, "disable light shafts"))
 }
 
+/// Explicit 56 tests the current throttle after the fog density and bitmap
+/// gates (H2AMP Sapien `0x140C9D8B0 → 0x140C09070`, H4 tag_test `0x14090D980`).
+/// ODST tests it before it queues the fog (ODST Sapien `0x1408746C0`).
+/// Halo 3's layout has no such flag, so its fog is always on. Reach's has
+/// one its Sapien never reads (queue `0x140B718A0`, draw `0x140BD5620`), so
+/// Reach does not ask here.
+pub fn level_patchy_fog_enabled(reader: &crate::tag_files::tag_loader::TagLoader, scenario: &str) -> bool {
+    level_throttles_tag(reader, scenario).is_none_or(|tag| !first_throttle_has_flag(&tag, "disable patchy fog"))
+}
+
+/// Halo 4's `disable dynamic lights`: Sapien then collects no light
+/// (`0x140C5C520`) and its light renderer returns before drawing one,
+/// screen-space, shadowed or forward (`0x140C5E6A0`). H2AMP's layout has no
+/// such flag and its Sapien no such test, so its lights are always on.
+pub fn level_dynamic_lights_enabled(reader: &crate::tag_files::tag_loader::TagLoader, scenario: &str) -> bool {
+    level_throttles_tag(reader, scenario).is_none_or(|tag| !first_throttle_has_flag(&tag, "disable dynamic lights"))
+}
+
 fn first_throttle_has_flag(tag: &blam_tags::TagFile, flag: &str) -> bool {
     use crate::tag_files::tag_fields::{elements, has_flag};
     elements(tag.root(), "Performance Throttles").first()
@@ -105,16 +123,38 @@ mod tests {
 
     #[test]
     fn only_the_single_view_throttle_can_disable_level_fxaa() {
-        assert_only_first_throttle_controls("disable anti aliasing");
+        assert_only_first_throttle_controls("disable anti aliasing", &["halo4_mcc", "halo2amp_mcc"]);
     }
 
     #[test]
     fn only_the_single_view_throttle_can_disable_level_light_shafts() {
-        assert_only_first_throttle_controls("disable light shafts");
+        assert_only_first_throttle_controls("disable light shafts", &["halo4_mcc", "halo2amp_mcc"]);
     }
 
-    fn assert_only_first_throttle_controls(flag: &str) {
-        for game in ["halo4_mcc", "halo2amp_mcc"] {
+    #[test]
+    fn only_the_single_view_throttle_can_disable_level_patchy_fog() {
+        assert_only_first_throttle_controls("disable patchy fog", &["halo3odst_mcc", "halo4_mcc", "halo2amp_mcc"]);
+        assert_layout_lacks("disable patchy fog", "halo3_mcc");
+    }
+
+    #[test]
+    fn only_the_single_view_throttle_can_disable_level_dynamic_lights() {
+        assert_only_first_throttle_controls("disable dynamic lights", &["halo4_mcc"]);
+        assert_layout_lacks("disable dynamic lights", "halo2amp_mcc");
+    }
+
+    /// A game whose layout has no `flag` never disables what it names.
+    fn assert_layout_lacks(flag: &str, game: &str) {
+        let schema = blam_tags::test_kits::definitions_root().join(game).join("performance_throttles.json");
+        let mut tag = blam_tags::TagFile::new(schema).unwrap();
+        tag.root_mut().field_mut("Performance Throttles").unwrap().as_block_mut().unwrap().resize(1);
+        let row = tag.root().field_path("Performance Throttles[0]/flags").unwrap();
+        assert!(row.flag(flag).is_none(), "{game}");
+        assert!(!first_throttle_has_flag(&tag, flag), "{game}");
+    }
+
+    fn assert_only_first_throttle_controls(flag: &str, games: &[&str]) {
+        for game in games {
             let schema = blam_tags::test_kits::definitions_root().join(game).join("performance_throttles.json");
             let mut tag = blam_tags::TagFile::new(schema).unwrap();
             assert!(!first_throttle_has_flag(&tag, flag));

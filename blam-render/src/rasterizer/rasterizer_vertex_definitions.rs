@@ -147,6 +147,42 @@ pub fn attribute(semantic: &str, format: VertexFormat, offset: u32) -> VertexAtt
     VertexAttribute { location: location(semantic), format, offset }
 }
 
+/// Value seen by the shader after the PC world vertex writer stores a
+/// component of TEXCOORD0 as binary16 (Reach Sapien 0x140B9F560 →
+/// 0x1404FDC10). Halfway values round away from zero, including subnormals.
+/// Expand back to f32 to keep the renderer's shared world/rigid layout.
+pub(crate) fn world_texcoord(value: f32) -> f32 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 255) as i32 - 112;
+    let mantissa = bits & 0x7f_ffff;
+    let magnitude = match exponent {
+        ..=-11 => return 0.0,
+        -10..=0 => {
+            let denormal = (mantissa | 0x80_0000) >> (1 - exponent);
+            (denormal + 0x1000) >> 13
+        }
+        // Addition also carries a rounded significand into the exponent.
+        1..=30 => ((exponent as u32) << 10) + ((mantissa + 0x1000) >> 13),
+        143 if mantissa != 0 => 0x7c02 | (bits & 1),
+        _ => 0x7c00,
+    };
+    blam_tags::math::floating_point_tools::half_to_f32(sign | magnitude as u16)
+}
+
+#[test]
+fn world_uv_rounding_matches_the_mcc_vertex_writer() {
+    for sign in [1.0, -1.0] {
+        assert_eq!(world_texcoord(sign * (1.0 + 2f32.powi(-11))), sign * (1.0 + 2f32.powi(-10)));
+        assert_eq!(world_texcoord(sign * 2f32.powi(-25)), sign * 2f32.powi(-24));
+        assert_eq!(world_texcoord(sign * 65519.0), sign * 65504.0);
+        assert_eq!(world_texcoord(sign * 65520.0), sign * f32::INFINITY);
+    }
+    assert_eq!(world_texcoord(-0.0).to_bits(), 0);
+    assert_eq!(world_texcoord(-2f32.powi(-26)).to_bits(), 0);
+    assert!(world_texcoord(f32::NAN).is_nan());
+}
+
 /// A position-only vertex: three floats at `POSITION0` (location 0), 12
 /// bytes (shadow volumes and applies, light volumes, planar fog).
 pub fn position_layout() -> VertexLayout {

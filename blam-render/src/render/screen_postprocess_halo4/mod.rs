@@ -41,7 +41,9 @@
 //! Ordinary level bloom selects technique `colorGradingCount + 8` for
 //! packed HDR (DXGI 26): the input alpha is zeroed, so without a lookup
 //! the highlight intensity is zero, and self-illumination comes from a
-//! luminance ramp on the expanded RGB instead of the input alpha.
+//! luminance ramp on the expanded RGB instead of the input alpha. MCC's
+//! light is always packed, so an object frame's chain ([`object_bloom`])
+//! takes those techniques too, whatever format its own light has.
 
 
 // The object view's bloom chain and the exposure surface sit beside the
@@ -347,13 +349,18 @@ fn curve_shader(settings: &H4BloomSettings, intensity: &BloomIntensity, fake_sel
     )
 }
 
+/// The self-illumination of 159's `fakeSelfIllum` techniques (8 and up), a
+/// ramp on the luminance of the expanded colour `c`. MCC takes them whenever
+/// surface 12, the light, is packed HDR, and it always is: the surface has an
+/// RGBA16F twin, but nothing writes the selector (Halo 4 Sapien 0x14277DC64,
+/// H2AMP Sapien 0x1427820D4: 1). So no picture's curve reads the light's
+/// alpha, the hologram surface's included (Halo 4 Sapien 0x140C48FF0, H2AMP
+/// Sapien 0x140C47620).
+const FAKE_SELF_ILLUM: &str = "clamp((dot(c, vec3<f32>(0.3086, 0.6094, 0.0820)) - 1.8) * 10.0, 0.0, 1.0) / 32.0";
+
 fn curve_shader_with(fake_self_illum: bool, read: &str, highlight: &str, self_illum: &str, inherent: &str, extra: &str) -> ShaderStage {
     let (label, sample_alpha, self_illum_alpha) = if fake_self_illum {
-        (
-            "halo4 bloom curve packed HDR",
-            "0.0",
-            "clamp((dot(c, vec3<f32>(0.3086, 0.6094, 0.0820)) - 1.8) * 10.0, 0.0, 1.0) / 32.0",
-        )
+        ("halo4 bloom curve packed HDR", "0.0", FAKE_SELF_ILLUM)
     } else {
         (CURVE, "min(s.a, 1.0 / 32.0)", "a")
     };
@@ -481,6 +488,19 @@ pub fn h4_bloom_chain(settings: &H4BloomSettings, base: u32) -> H4BloomChain {
 /// [`BloomIntensity::Alpha`] or [`BloomIntensity::Graded`]).
 pub fn h4_bloom_chain_with(settings: &H4BloomSettings, base: u32, intensity: &BloomIntensity) -> H4BloomChain {
     build_chain(settings, base, intensity, false)
+}
+
+/// [`h4_bloom_chain`] with the packed light's curve ([`FAKE_SELF_ILLUM`])
+/// whatever the source's format: an object frame's light keeps an alpha for
+/// its composite, which the game's curve never sees.
+fn packed_light_bloom_chain(settings: &H4BloomSettings, base: u32) -> H4BloomChain {
+    let curve = BloomCurve {
+        rgba: curve_shader(settings, &BloomIntensity::Alpha, true),
+        packed: None,
+        binding: FullScreenBinding::Uniform,
+        constants: None,
+    };
+    build_chain_with_curve(settings, base, &curve)
 }
 
 fn build_chain(settings: &H4BloomSettings, base: u32, intensity: &BloomIntensity, select_curve_by_hdr: bool) -> H4BloomChain {
@@ -692,6 +712,32 @@ impl H4BloomLayer {
             }
         };
         stage.kind = curve.map_or_else(|| baseline.clone(), |curve| curve.kind());
+    }
+
+    /// What a view of any palette entry draws, for the loading pass: every
+    /// chain's stages, and the curve under each shader [`Self::set_curve`]
+    /// can select from `lookups` (none of them, one, or a transition's
+    /// two). That shader follows the volumes' sizes alone, so one lookup of
+    /// each size stands for the rest.
+    pub(crate) fn preload_stages<'a>(&self, lookups: impl IntoIterator<Item = &'a GradingLookup>) -> Vec<StageDesc> {
+        let mut out: Vec<StageDesc> = self.chains.iter().flat_map(|(_, chain)| chain.stages.iter().cloned()).collect();
+        if self.palette_intensities.is_none() {
+            return out;
+        }
+        let mut volumes: Vec<&BloomGrading> = Vec::new();
+        for GradingLookup { bloom, .. } in lookups {
+            if !volumes.iter().any(|known| known.rows() == bloom.rows()) {
+                volumes.push(bloom);
+            }
+        }
+        let (settings, chain) = &self.chains[0];
+        let mut curves = vec![palette_curve::ungraded(settings)];
+        for (i, &first) in volumes.iter().enumerate() {
+            curves.extend(palette_curve::make(settings, &[(first, 1.0)]));
+            curves.extend(volumes[i..].iter().filter_map(|&second| palette_curve::make(settings, &[(first, 0.5), (second, 0.5)])));
+        }
+        out.extend(curves.iter().map(|curve| StageDesc { kind: curve.kind(), ..chain.stages[1].clone() }));
+        out
     }
 
     /// Every chain's shaders, once each (the frame registers them all).

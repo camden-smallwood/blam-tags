@@ -47,6 +47,7 @@ use blam_tags::game::GameId;
 use crate::sound::sound_commands::{Piece, PieceChoice, PieceKind, SilenceReason};
 use crate::sound::sound_definitions::{PromotionRule, SoundDefinition, SoundPermutation, SoundPitchRange};
 use crate::sound::sound_ids::MediaId;
+use crate::sound::sound_pitch_ranges::choose_pitch_range;
 
 /// The selector's generator: the games' LCG, seeded per owning scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,11 +141,15 @@ pub enum DrawStage {
     /// An impulse (`0x42F9E0` → `0x42FBA0`).
     #[default]
     Impulse,
-    /// A looping track's sound start (`0x4F2010`): Halo 2 draws one pitch
-    /// pinned to the lower bound, then the permutation; no gain draw.
+    /// A looping track's sound start (`0x4F2010`): the random pitch first
+    /// (Halo 2, Halo 3 and ODST pin it to the lower bound but still spend
+    /// the draw), then the permutation; no gain draw. The range is picked at
+    /// [`SelectionRequest::pitch_cents`] plus that pitch.
     LoopStart,
     /// A later permutation of a playing track (`0x4F4E00`, call
-    /// `0x4f56b8`): Halo 2 draws the permutation only.
+    /// `0x4f56b8`), of the same component or the next: the permutation only.
+    /// [`SelectionRequest::pitch_cents`] is the random pitch the sound was
+    /// created with.
     LoopWrap,
 }
 
@@ -176,11 +181,12 @@ pub struct SelectionRequest {
     /// `0x18017AA04`; research wave 9 g0:319). The preview runs no scripts,
     /// dialogue or skulls, so nothing sets it.
     pub invert_skip: bool,
-    /// Which start this is ([`DrawStage`]); only Halo 2 reads it.
+    /// Which start this is ([`DrawStage`]).
     pub stage: DrawStage,
     /// A pitch range fixed by the caller in place of the pitch-based pick:
-    /// Reach's promotion rule's (`0x140263E90`, an invalid index reads as
-    /// 0; [`PromotionState`]). Out of range falls back to the pick.
+    /// a loop track's, or Reach's promotion rule (`0x140263E90`, an invalid
+    /// index reads as 0; [`PromotionState`]). Out of range falls back to the
+    /// pick.
     pub pitch_range: Option<u16>,
 }
 
@@ -207,16 +213,15 @@ fn tested_skip(permutations: &[SoundPermutation], index: usize, modifier: f32, i
 ///   `base + r·variance` (`0x42FBA0`, `0x4E2630` mode 0); the random pitch,
 ///   always drawn even with equal bounds (`sound_manager_internals.h:527`);
 ///   the pitch range for the requested plus drawn pitch (`0x4E7600`); then
-///   the permutation (`0x4E8520`). A loop start (`0x4F2010`): one pitch
-///   draw whose value is the lower bound (`0x497FE0(seed, lo, lo)`), then
-///   the permutation; no gain draw. A loop wrap (`0x4F4E00`): the
-///   permutation only. A pending permutation (pitch range `+7`) wins once
-///   as in Halo CE.
-/// - Reach draws the random pitch first (reach-rows.md, `0x140270d00` start
-///   path: one step even with equal bounds), then the permutation, then the
-///   gain variance.
-/// - Halo 3 and ODST draw the permutation (per title, below), then the gain
-///   variance (Ares `sound_definition_random_gain_db`, one real), then the
+///   the permutation (`0x4E8520`). A pending permutation (pitch range `+7`)
+///   wins once as in Halo CE.
+/// - A loop's start and its later permutations, in every title:
+///   [`DrawStage::LoopStart`], [`DrawStage::LoopWrap`].
+/// - A Reach impulse draws the random pitch first (reach-rows.md,
+///   `0x140270d00` start path: one step even with equal bounds), then the
+///   permutation, then the gain variance.
+/// - Halo 3 and ODST impulses draw the permutation (per title, below), then
+///   the gain variance (Ares `sound_definition_random_gain_db`, one real), then the
 ///   random pitch (Ares `sound_definition_random_pitch_deterministic`, one
 ///   real). **[research-pending for H3–ODST: the order of the gain and pitch
 ///   draws relative to the permutation's was not traced in those MCC
@@ -228,34 +233,46 @@ pub fn choose_permutation(sound: &SoundDefinition, request: &SelectionRequest, h
     let (low, high) = sound.playback.random_pitch_bounds;
     let playback = &sound.playback;
     let halo2 = request.game == GameId::Halo2;
+    let loop_stage = request.stage != DrawStage::Impulse;
     // The draws before the permutation's.
     let mut gain_draw = None;
-    let early_pitch = match (request.game, request.stage) {
-        (GameId::Halo2, DrawStage::Impulse) => {
+    let early_pitch = match (request.stage, request.game) {
+        // A playing track sound keeps the pitch it was created with, across
+        // its permutations and its components (Halo CE tag_test `0x886E60`,
+        // Halo 2 tag_test `0x4F38B0`, ODST tag_test `0x140572B30`, Reach
+        // Sapien `0x140754B10`); the caller gives it.
+        (DrawStage::LoopWrap, _) => Some(0.0),
+        // CE selects a new track sound's range using a random pitch
+        // multiplier times its live scale modifier (0x881A0C–0x881AF1).
+        (DrawStage::LoopStart, GameId::HaloCe) => {
+            let ratio = random.range((low / 1200.0).exp2(), (high / 1200.0).exp2());
+            Some(crate::sound::sound_definitions_halo1::ratio_to_cents(ratio))
+        }
+        // A draw spent on the lower bound (Halo 2 tag_test `0x4F2010`:
+        // `0x497FE0(seed, lo, lo)`; Ares `looping_sound_new_sound`; ODST
+        // tag_test `0x140571250`).
+        (DrawStage::LoopStart, GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst) => Some(random.range(low, low)),
+        // Reach: pitch → slots → one skip draw at a start, slots and skip
+        // at a wrap (reach-rows.md, reach-unequal.md: 108 + 121 selections
+        // matched).
+        (DrawStage::LoopStart, _) => Some(random.range(low, high)),
+        (DrawStage::Impulse, GameId::Halo2) => {
             // `0x42FBA0`: the gain variance first, one-sided.
             gain_draw = Some(random.real());
             Some(random.range(low, high))
         }
-        // `0x4F2010`: `0x497FE0(seed, lo, lo)`, a draw spent on the lower
-        // bound.
-        (GameId::Halo2, DrawStage::LoopStart) => Some(random.range(low, low)),
-        // A wrap keeps the track's pitch (drawn at its start) and draws none.
-        (GameId::Halo2, DrawStage::LoopWrap) => Some(low),
-        // Reach: an impulse or a loop's start draws its pitch first; a wrap
-        // draws only the slots and the skip test (reach-rows.md and
-        // reach-unequal.md: the native model, pitch → slots → one skip
-        // draw at a start, slots and skip at a wrap, matched 108 + 121
-        // selections). The wrap keeps the track's pitch.
-        (GameId::HaloReach, DrawStage::LoopWrap) => Some(low),
-        (GameId::HaloReach, _) => Some(random.range(low, high)),
-        _ => None,
+        (DrawStage::Impulse, GameId::HaloReach) => Some(random.range(low, high)),
+        (DrawStage::Impulse, _) => None,
     };
-    // Halo 2 picks the range for the requested plus drawn pitch (`0x4E7600`).
-    let range_pitch = if halo2 { request.pitch_cents + early_pitch.unwrap_or(0.0) } else { request.pitch_cents };
+    // Every title passes NONE for a new track sound, even if this definition
+    // played on a previous one (CE 0x881AF1). Its permutation history is
+    // separate.
+    let range_pitch = if halo2 || loop_stage { request.pitch_cents + early_pitch.unwrap_or(0.0) } else { request.pitch_cents };
+    let previous = if loop_stage { None } else { history.previous_range };
     let forced = request.pitch_range.map(usize::from).filter(|&r| sound.pitch_ranges.get(r).is_some_and(|range| !range.playable().is_empty()));
     let (range_index, how) = match forced {
-        Some(r) => (r, "promotion rule"),
-        None => choose_pitch_range(sound, range_pitch, history.previous_range).ok_or(SilenceReason::MissingMedia)?,
+        Some(r) => (r, if loop_stage { "the loop's" } else { "promotion rule" }),
+        None => choose_pitch_range(sound, range_pitch, previous).ok_or(SilenceReason::MissingMedia)?,
     };
     let range = sound.pitch_ranges.get(range_index).ok_or(SilenceReason::MissingMedia)?;
     let eligible = eligible(range);
@@ -298,11 +315,10 @@ pub fn choose_permutation(sound: &SoundDefinition, request: &SelectionRequest, h
         if let Some(r) = gain_draw {
             gain_db += r * playback.gain_variance_db;
         }
-    } else if request.game == GameId::HaloReach && matches!(request.stage, DrawStage::LoopStart | DrawStage::LoopWrap) {
-        // Reach loop pieces draw no gain variance (the same native model:
-        // no gain draw on a start or a wrap). Whether Reach impulses draw
-        // one was not traced; they keep the Ares rule below.
-    } else if request.game != GameId::HaloCe {
+    } else if !loop_stage && request.game != GameId::HaloCe {
+        // A track sound takes the track's gain and draws no variance (Ares
+        // `looping_sound_new_sound`, ODST tag_test `0x140571250`, Reach
+        // reach-rows.md). Whether Reach impulses draw one was not traced.
         // Ares `sound_validate_gain_bounds` + `sound_definition_random_gain_db`:
         // a gain in `[base − |variance|, base + |variance|]`, from the top.
         let variance = playback.gain_variance_db.abs();
@@ -505,6 +521,18 @@ impl PermutationHistory {
             }
         }
     }
+
+    /// Take pitch range `range`'s previous index and played mask from
+    /// `other`; every other range keeps its own.
+    pub(super) fn copy_range(&mut self, other: &PermutationHistory, range: usize) {
+        self.ensure(other.previous.len(), range, 0);
+        if let (Some(previous), Some(from)) = (self.previous.get_mut(range), other.previous.get(range)) {
+            *previous = *from;
+        }
+        if let (Some(mask), Some(from)) = (self.played.get_mut(range), other.played.get(range)) {
+            mask.clone_from(from);
+        }
+    }
 }
 
 fn is_played(mask: &[u64], index: usize) -> bool {
@@ -698,47 +726,6 @@ fn select_in_order(permutations: &[SoundPermutation], eligible: &[usize], mask: 
         trace.capped = true;
     }
     slot
-}
-
-/// A pitch range's runtime bend interval: `playback bend bounds` where the
-/// tool filled them (Halo 3 on), else the authored `bend bounds`.
-fn runtime_bend(range: &SoundPitchRange) -> (f32, f32) {
-    if range.playback_bend_bounds != (0.0, 0.0) { range.playback_bend_bounds } else { range.bend_bounds }
-}
-
-/// Ares `sound_definition_find_pitch_range_by_pitch` (`0x18034A380`): keep
-/// the prior range when usable and `pitch` is inside its inclusive runtime
-/// bend interval; else the first usable range enclosing it; else the usable
-/// range with the smallest error against its authored bend bounds.
-fn choose_pitch_range(sound: &SoundDefinition, pitch: f32, previous: Option<u16>) -> Option<(usize, &'static str)> {
-    // Usable: the range has playable permutations (its runtime usable count;
-    // a recording missing from this kit does not make a range unusable).
-    let usable = |range: &SoundPitchRange| !range.playable().is_empty();
-    let within = |(low, high): (f32, f32)| pitch >= low && pitch <= high;
-    if let Some(previous) = previous.map(usize::from)
-        && let Some(range) = sound.pitch_ranges.get(previous)
-        && usable(range)
-        && within(runtime_bend(range))
-    {
-        return Some((previous, "kept"));
-    }
-    let mut best: Option<usize> = None;
-    let mut best_error = f32::MAX;
-    for (index, range) in sound.pitch_ranges.iter().enumerate() {
-        if !usable(range) {
-            continue;
-        }
-        if within(runtime_bend(range)) {
-            return Some((index, "encloses the pitch"));
-        }
-        let (low, high) = range.bend_bounds;
-        let error = if high < pitch { pitch - high } else { low - pitch };
-        if error < best_error {
-            best = Some(index);
-            best_error = error;
-        }
-    }
-    best.map(|index| (index, "nearest bend"))
 }
 
 #[cfg(test)]
@@ -1019,17 +1006,39 @@ mod tests {
         assert!(chosen.windows(2).all(|w| (w[0] + 1) % 3 == w[1]), "{chosen:?}");
     }
 
+    /// Every classic loop, whatever the title: the start draws one pitch,
+    /// picks its range with it and then its permutation; a later
+    /// permutation keeps that pitch and range and draws the permutation
+    /// only. Neither draws the gain variance.
     #[test]
-    fn pitch_ranges_keep_enclose_or_come_nearest() {
-        let s = sound(
-            GameId::Halo3,
-            vec![range(vec![permutation(0, 0.0, true)], (-1200.0, -100.0)), range(vec![permutation(1, 0.0, true)], (-200.0, 600.0)), range(vec![permutation(2, 0.0, true)], (1000.0, 2000.0))],
-        );
-        let at = |pitch: f32, previous: Option<u16>| choose_pitch_range(&s, pitch, previous).map(|(i, _)| i);
-        assert_eq!(at(-150.0, None), Some(0), "first enclosing");
-        assert_eq!(at(-150.0, Some(1)), Some(1), "the prior range is kept while the pitch is inside it");
-        assert_eq!(at(800.0, None), Some(1), "nearest: 200 above range 1, 200 below range 2, the first wins");
-        assert_eq!(at(5000.0, None), Some(2));
+    fn a_loop_draws_its_pitch_once() {
+        for game in [GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach] {
+            let five = || (0..5).map(|i| permutation(i, 0.0, true)).collect::<Vec<_>>();
+            let mut s = sound(game, vec![range(five(), (-2400.0, 0.0)), range(five(), (0.0, 2400.0))]);
+            s.playback.gain_variance_db = 6.0;
+            s.playback.random_pitch_bounds = (-100.0, 100.0);
+            let start = SelectionRequest { stage: DrawStage::LoopStart, pitch_cents: 1200.0, ..request(game) };
+            // What this definition played before picks nothing.
+            let mut history = PermutationHistory { previous_range: Some(0), ..PermutationHistory::default() };
+            let mut random = SoundRandom(8);
+            let chosen = choose_permutation(&s, &start, &mut history, &mut random).unwrap_or_else(|e| panic!("{game:?}: {e:?}"));
+            let mut manual = SoundRandom(8);
+            let real = manual.real();
+            let drawn = match game {
+                GameId::HaloCe => 1200.0 * ((-100.0f32 / 1200.0).exp2() + ((100.0f32 / 1200.0).exp2() - (-100.0f32 / 1200.0).exp2()) * real).log2(),
+                GameId::HaloReach => -100.0 + 200.0 * real,
+                _ => -100.0,
+            };
+            assert_eq!(usize::from(chosen.permutation), manual.slot(5), "{game:?}: one pitch step, then the slot");
+            assert!((chosen.pitch_cents - (1200.0 + drawn)).abs() < 1e-2, "{game:?}: {}", chosen.pitch_cents);
+            assert_eq!((chosen.pitch_range, chosen.gain_db), (1, 0.0), "{game:?}");
+
+            let wrap = SelectionRequest { stage: DrawStage::LoopWrap, pitch_cents: drawn, pitch_range: Some(1), ..request(game) };
+            let mut random = SoundRandom(8);
+            let chosen = choose_permutation(&s, &wrap, &mut PermutationHistory::default(), &mut random).unwrap_or_else(|e| panic!("{game:?}: {e:?}"));
+            assert_eq!(usize::from(chosen.permutation), SoundRandom(8).slot(5), "{game:?}: the slot is the first draw");
+            assert_eq!((chosen.pitch_range, chosen.pitch_cents, chosen.gain_db), (1, drawn, 0.0), "{game:?}");
+        }
     }
 
     #[test]

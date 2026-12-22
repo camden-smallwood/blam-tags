@@ -103,6 +103,8 @@ fn read_playback(root: &TagStruct<'_>) -> SoundPlayback {
         gain_base_db: amplitude_to_db(gain),
         gain_variance_db: 0.0,
         random_pitch_bounds: (ratio_to_cents(one_if_unset(pitch_low)), ratio_to_cents(one_if_unset(pitch_high))),
+        // A ratio per second; one or less is no limit (`0x87C0CC`).
+        maximum_bend_per_second: number(root, "maximum bend per second").filter(|bend| *bend > 1.0 && bend.is_finite()).map_or(0.0, ratio_to_cents),
         inner_cone_angle: angle("inner cone angle"),
         outer_cone_angle: outer,
         // The cone's outside level goes to DirectSound as `2000·log10(g)`
@@ -214,9 +216,14 @@ fn ce_decoded_bytes_of(raw: &[u8], channels: u16) -> Option<u64> {
     (bytes > 0 && bytes % frame == 0).then_some(bytes)
 }
 
-/// A permutation's own samples, `None` when it has none.
-fn samples<'a>(permutation: &TagStruct<'a>) -> Option<&'a [u8]> {
-    named(permutation, "samples")?.as_data().filter(|data| !data.is_empty())
+/// Inline audio in CE and the older Halo 2 permutations. The H2 large
+/// permutation has three unnamed data fields; only the sample definition
+/// holds audio. Never substitute the mouth or lipsync data for an empty clip.
+pub fn inline_permutation_samples<'a>(permutation: &TagStruct<'a>) -> Option<&'a [u8]> {
+    named(permutation, "samples")
+        .or_else(|| permutation.fields_all().find(|field| field.data_definition_name() == Some("large_permutation_sound_samples")))?
+        .as_data()
+        .filter(|data| !data.is_empty())
 }
 
 /// The permutation chained after each of a range's permutations, and how
@@ -229,6 +236,12 @@ fn samples<'a>(permutation: &TagStruct<'a>) -> Option<&'a [u8]> {
 /// (Baboon chains nothing for a zero count; the game is followed here.)
 pub(crate) fn chain_layout(range: &TagStruct<'_>, permutations: &TagBlock<'_>, split: bool) -> (usize, Vec<Option<usize>>) {
     let count = permutations.len();
+    // Halo 2 Sapien 0x793FA0 / Tool 0x821DB0 upgrade each large
+    // permutation separately, even with the split flag set. The older
+    // v0 layout still follows CE's head/next rules (Sapien 0x7943A0).
+    if permutations.definition().name() == "large_sound_permutations_block" {
+        return (count, vec![None; count]);
+    }
     let stored = named(range, "actual permutation count").and_then(number_of).map_or(0, |value| value.max(0.0) as usize);
     if stored > 0 {
         let next = (0..count)
@@ -289,8 +302,16 @@ pub(crate) fn read_inline_pitch_ranges(
     for pr_index in 0..ranges.len() {
         let Some(range_struct) = ranges.element(pr_index) else { continue };
         let name = text(&range_struct, "name");
-        let bend = bounds(&range_struct, "bend bounds").unwrap_or((unit_pitch, unit_pitch));
+        let mut bend = bounds(&range_struct, "bend bounds").unwrap_or((unit_pitch, unit_pitch));
         let natural = number(&range_struct, "natural pitch").unwrap_or(unit_pitch);
+        if ce {
+            // CE postprocess (0x87C510) expands the interval to include
+            // the recording's natural pitch, even for a narrow bend range.
+            let centre = if natural > 0.0 { natural } else { 1.0 };
+            bend = (bend.0.min(centre), bend.1.max(centre));
+        } else {
+            bend = crate::sound::sound_definitions::sorted(bend);
+        }
         let mut range = SoundPitchRange {
             name: name.clone(),
             natural_pitch: pitch(natural),
@@ -327,7 +348,7 @@ pub(crate) fn read_inline_pitch_ranges(
             };
             // Past the actual count are the pieces the heads chain into.
             if perm_index < actual
-                && let Some(head) = samples(&perm_struct)
+                && let Some(head) = inline_permutation_samples(&perm_struct)
             {
                 let compression = enum_name(&perm_struct, "compression").or_else(|| tag_compression.clone()).unwrap_or_default();
                 match codec_for(&compression) {
@@ -342,7 +363,7 @@ pub(crate) fn read_inline_pitch_ranges(
                         for piece in chained_pieces(perm_index, &next) {
                             // A piece with no samples ends the chain there.
                             let Some(piece_struct) = permutations.element(piece) else { break };
-                            let Some(data) = samples(&piece_struct) else { break };
+                            let Some(data) = inline_permutation_samples(&piece_struct) else { break };
                             let start = bytes.len();
                             bytes.extend_from_slice(data);
                             pieces.push((start, bytes.len()));

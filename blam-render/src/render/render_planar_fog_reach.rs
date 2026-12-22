@@ -607,22 +607,40 @@ impl ReachPlanarFogs {
             return Vec::new();
         }
         let inside = self.camera_fog(view.position);
-        let stage = |name: &'static str, entry: EntryName, instances: Vec<(u32, f32)>| StageDesc {
-            name,
-            kind: StageKind::Draw,
-            targets: TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
-            select: Select { tags: PLANAR_FOG_TAGS, pass: PassFilter::All },
-            entry,
-            depth_read_only: true,
-            view: Some(Arc::new(StageView { view: *view, visible: Some(VisibleSet { instances, objects: Vec::new() }), viewport: None })),
-            ..StageDesc::default()
-        };
-        let volumes: Vec<(u32, f32)> = self.instances.iter().enumerate().filter(|(k, _)| Some(*k) != inside).map(|(_, (volume, _))| (*volume, 1.0)).collect();
-        let mut out = vec![stage("reach planar fog", PLANAR_FOG, volumes)];
+        let volumes = self.instances.iter().enumerate().filter(|(k, _)| Some(*k) != inside).map(|(_, (volume, _))| *volume);
+        let mut out = vec![planar_fog_stage(view, PLANAR_FOG, volumes)];
         if let Some(k) = inside {
-            out.push(stage("reach planar fog full screen", PLANAR_FOG_FULL, vec![(self.instances[k].1, 1.0)]));
+            out.push(planar_fog_stage(view, PLANAR_FOG_FULL, [self.instances[k].1]));
         }
         out
+    }
+
+    /// Both of [`Self::stages`]' draws over every fog, wherever the loading
+    /// camera is: walking into a fog swaps its triangles for its quad.
+    pub(crate) fn preload_stages(&self, view: &View) -> Vec<StageDesc> {
+        if self.fogs.is_empty() {
+            return Vec::new();
+        }
+        vec![
+            planar_fog_stage(view, PLANAR_FOG, self.instances.iter().map(|(volume, _)| *volume)),
+            planar_fog_stage(view, PLANAR_FOG_FULL, self.instances.iter().map(|(_, full)| *full)),
+        ]
+    }
+}
+
+/// The draw of `instances` with `entry` ([`PLANAR_FOG`]'s triangles or
+/// [`PLANAR_FOG_FULL`]'s quads) over the lit target.
+fn planar_fog_stage(view: &View, entry: EntryName, instances: impl IntoIterator<Item = u32>) -> StageDesc {
+    let visible = VisibleSet { instances: instances.into_iter().map(|id| (id, 1.0)).collect(), objects: Vec::new() };
+    StageDesc {
+        name: if entry == PLANAR_FOG_FULL { "reach planar fog full screen" } else { "reach planar fog" },
+        kind: StageKind::Draw,
+        targets: TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
+        select: Select { tags: PLANAR_FOG_TAGS, pass: PassFilter::All },
+        entry,
+        depth_read_only: true,
+        view: Some(Arc::new(StageView { view: *view, visible: Some(visible), viewport: None })),
+        ..StageDesc::default()
     }
 }
 
@@ -732,5 +750,16 @@ mod tests {
         assert_eq!(listed(&inside[0]), [5], "the camera's fog leaves the volume stage");
         assert_eq!((inside[1].entry, listed(&inside[1])), (PLANAR_FOG_FULL, vec![4]));
         assert!(ReachPlanarFogs::default().stages(&view_at([0.0; 3])).is_empty());
+        // The loading pass asks for both draws of both fogs from either
+        // place, in the live draws' targets and state.
+        for eye in [[5.0, 5.0, 0.0], [5.0, 5.0, -50.0]] {
+            let preload = fogs.preload_stages(&view_at(eye));
+            assert_eq!(preload.iter().map(|stage| (stage.entry, listed(stage))).collect::<Vec<_>>(), [(PLANAR_FOG, vec![3, 5]), (PLANAR_FOG_FULL, vec![4, 6])]);
+            for (asked, live) in preload.iter().zip(&inside) {
+                assert_eq!((asked.name, &asked.targets, asked.select, asked.depth_read_only), (live.name, &live.targets, live.select, live.depth_read_only));
+                assert!(asked.state_override.is_none() && live.state_override.is_none());
+            }
+        }
+        assert!(ReachPlanarFogs::default().preload_stages(&view_at([0.0; 3])).is_empty());
     }
 }

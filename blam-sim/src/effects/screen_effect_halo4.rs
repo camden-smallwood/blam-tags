@@ -67,10 +67,13 @@ use crate::effects::effects::ONE_TICK;
 use crate::effects::screen_effect::FALLOFF_RANGE;
 use crate::effects::screen_effect::Gen3ScreenSettings;
 use crate::effects::screen_effect::read_h4_screen_settings;
+use crate::objects::object_functions::{FunctionValues, object_value};
+use crate::objects::object_functions::live::{EffectRuns, NamedFunctions};
 use crate::tag_files::tag_loader::TagLoader;
 use crate::render::render_view::View;
 use crate::render::render_view::view_frame_of;
 use crate::render::camera_fx_settings::CameraFxValues;
+use crate::visibility::hidden_objects::HiddenObjects;
 
 /// `k_real_epsilon` in `evaluate_falloff` (M 0x1403BD2D0's `0.000099999997`).
 const REAL_EPSILON: f32 = 1.0e-4;
@@ -207,6 +210,32 @@ impl H4ScreenDefinition {
         }
     }
 
+    /// `settings` at full strength within 3 units, for as long as its event
+    /// runs.
+    #[cfg(any(test, feature = "test-support"))]
+    fn of(settings: Gen3ScreenSettings) -> Self {
+        Self {
+            settings,
+            grading: None,
+            radius: 3.0,
+            delay: 0.0,
+            lifetime: 0.0,
+            instant: false,
+            debug_disable: false,
+            outside_radius: false,
+            no_camera_falloffs: false,
+            unattached: false,
+            first_person: false,
+            third_person: false,
+            only_attached_object: false,
+            precisely_one: false,
+            distance_falloff: None,
+            time_falloff: None,
+            angle_falloff: None,
+            object_falloff: None,
+        }
+    }
+
     /// `accumulate_settings` (M 0x1403BCC70): an invalid lookup cannot win,
     /// and a valid one wins only at strictly greater strength.
     fn accumulate<'a>(
@@ -251,6 +280,13 @@ impl H4ScreenDefinition {
             return self.unattached;
         }
         self.third_person
+    }
+
+    /// What its object falloff names, by its object's `values`.
+    fn object_values(&self, values: &FunctionValues) -> H4ObjectFalloffValues {
+        let Some(falloff) = &self.object_falloff else { return H4ObjectFalloffValues::default() };
+        let named = |name: &str| (!name.is_empty()).then(|| object_value(Some(values), name));
+        H4ObjectFalloffValues { input: named(&falloff.input), range: named(&falloff.range) }
     }
 
     /// `evaluate_falloff` (M 0x1403BD2D0): the range is 0.5 unless the
@@ -349,8 +385,12 @@ pub struct H4PlacedScreen {
     pub position: [f32; 3],
     effect: Arc<H4AreaScreenEffect>,
     clock: H4ScreenClock,
-    /// On an object: each definition's named object falloff values.
-    object: Option<Vec<H4ObjectFalloffValues>>,
+    /// When the effect that makes it runs.
+    runs: EffectRuns,
+    /// On an object: the functions its definitions' object falloffs name.
+    object: Option<NamedFunctions>,
+    /// The object, by its index in the level's list.
+    owner: Option<u32>,
 }
 
 impl H4PlacedScreen {
@@ -371,7 +411,7 @@ impl H4PlacedScreen {
     /// once at time 0 and running on (tests).
     pub fn at_rest(effect: Arc<H4AreaScreenEffect>, position: [f32; 3]) -> Self {
         let clock = H4ScreenClock { times: Arc::new(EffectTimes::lasting()), event: 0, first_only: false };
-        Self { position, effect, clock, object: None }
+        Self { position, effect, clock, runs: EffectRuns::default(), object: None, owner: None }
     }
 }
 
@@ -381,12 +421,26 @@ pub struct H4LevelScreen {
     global_grading: Option<String>,
     placed: Vec<H4PlacedScreen>,
     time: f32,
+    /// The level's hidden objects, whose effects are left out.
+    hidden: HiddenObjects,
 }
 
 impl H4LevelScreen {
     /// None when nothing is placed and there is no global effect.
     pub fn new(placed: Vec<H4PlacedScreen>, global: Option<Gen3ScreenSettings>, time: f32) -> Option<Self> {
-        (!placed.is_empty() || global.is_some()).then_some(Self { global, global_grading: None, placed, time })
+        (!placed.is_empty() || global.is_some()).then_some(Self { global, global_grading: None, placed, time, hidden: HiddenObjects::default() })
+    }
+
+    /// Each of `effects` running at the world's origin on an object (its
+    /// index in the level's list), those of the objects `hidden` holds left
+    /// out.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn on_objects(effects: &[(u32, Gen3ScreenSettings)], hidden: &HiddenObjects) -> Self {
+        let placed = effects.iter().map(|&(object, settings)| {
+            let effect = H4AreaScreenEffect { path: String::new(), definitions: vec![H4ScreenDefinition::of(settings)] };
+            H4PlacedScreen { owner: Some(object), ..H4PlacedScreen::at_rest(Arc::new(effect), [0.0; 3]) }
+        });
+        Self { global: None, global_grading: None, placed: placed.collect(), time: 1.0, hidden: hidden.clone() }
     }
 
     pub fn len(&self) -> usize {
@@ -430,8 +484,12 @@ impl H4LevelScreen {
         let mut settings = self.global.unwrap_or_default();
         let mut grading = self.global_grading.as_deref().map(|path| (path, 1.0));
         let mut taken: Vec<(*const H4AreaScreenEffect, usize)> = Vec::new();
-        for placed in &self.placed {
-            let Some(age) = placed.clock.age(self.time + elapsed) else { continue };
+        let hidden = self.hidden.current();
+        for placed in self.placed.iter().filter(|placed| placed.owner.is_none_or(|owner| !hidden.contains(&owner))) {
+            // One whose scale comes and goes starts again each time.
+            let run = if placed.runs.gate().is_some() { placed.runs.elapsed(elapsed) } else { Some(self.time + elapsed) };
+            let Some(age) = run.and_then(|run| placed.clock.age(run)) else { continue };
+            let values = placed.object.as_ref().map(|functions| functions.at(elapsed));
             let toward: [f32; 3] = std::array::from_fn(|axis| placed.position[axis] - frame.eye[axis]);
             let distance = toward.iter().map(|axis| axis * axis).sum::<f32>().sqrt();
             let along: f32 = (0..3).map(|axis| toward[axis] * frame.forward[axis]).sum();
@@ -444,7 +502,7 @@ impl H4LevelScreen {
                 if definition.precisely_one && taken.contains(&key) {
                     continue;
                 }
-                let object = placed.object.as_ref().map(|values| values.get(index).copied().unwrap_or_default());
+                let object = values.as_deref().map(|values| definition.object_values(values));
                 let strength = definition.strength(distance, angle, age, object);
                 if strength > 0.0 {
                     definition.accumulate(&mut settings, &mut grading, strength, toward);
@@ -486,14 +544,12 @@ pub fn h4_level_screen(
     let group = u32::from_be_bytes(*b"sefc");
     let mut placed = Vec::new();
     let mut read: Vec<(String, Option<Arc<H4AreaScreenEffect>>)> = Vec::new();
-    crate::objects::object_lights_halo4::effect_hosts(objects, flags, reader, definitions, &mut |reader, tag, markers, scale_of, to_world| {
-        crate::effects::effects::for_each_attached_part(reader, tag, |part| {
+    crate::objects::object_lights_halo4::effect_hosts(objects, flags, reader, definitions, &mut |host| {
+        crate::effects::effects::for_each_attached_part(reader, host.tag, |part| {
             if part.group != group || part.effect.once {
                 return;
             }
-            if !part.effect.scale_by.is_empty() && scale_of(&part.effect.scale_by) <= 0.0 {
-                return;
-            }
+            let Some(runs) = host.runs(&part.effect.scale_by) else { return };
             let effect = match read.iter().find(|(path, _)| *path == part.path) {
                 Some((_, effect)) => effect.clone(),
                 None => {
@@ -505,27 +561,16 @@ pub fn h4_level_screen(
             let Some(effect) = effect else { return };
             let every_pass = has_flag(part.part, "flags", "create even when event loops back to self");
             let clock = H4ScreenClock { times: Arc::clone(&part.times), event: part.event, first_only: !every_pass && part.times.loops_back_to_itself(part.event) };
-            // On an object, each definition's object falloff variables at rest.
-            let object = to_world.is_none().then(|| {
-                effect
-                    .definitions
-                    .iter()
-                    .map(|definition| {
-                        let Some(falloff) = &definition.object_falloff else { return H4ObjectFalloffValues::default() };
-                        H4ObjectFalloffValues {
-                            input: (!falloff.input.is_empty()).then(|| scale_of(&falloff.input)),
-                            range: (!falloff.range.is_empty()).then(|| scale_of(&falloff.range)),
-                        }
-                    })
-                    .collect()
-            });
+            // On an object, its definitions' object falloff variables.
+            let falloffs = effect.definitions.iter().filter_map(|definition| definition.object_falloff.as_ref());
+            let object = host.object.is_some().then(|| host.functions(falloffs.flat_map(|falloff| [&falloff.input, &falloff.range])));
             let (offset, yaw, pitch) = read_part_placement(part.part);
-            for marker in part.effect.locations(markers, &part.marker, &world_frame) {
+            for marker in part.effect.locations(host.markers, &part.marker, &world_frame) {
                 let (place, node) = world_frame(&marker);
                 let (place, _, _) = part.placed(place, node);
                 let place = part_frame(&place, offset, yaw, pitch);
-                let position = to_world.map_or(place.position, |to_world| transform_point(to_world, place.position));
-                placed.push(H4PlacedScreen { position, effect: Arc::clone(&effect), clock: clock.clone(), object: object.clone() });
+                let position = host.to_world.map_or(place.position, |to_world| transform_point(to_world, place.position));
+                placed.push(H4PlacedScreen { position, effect: Arc::clone(&effect), clock: clock.clone(), runs: runs.clone(), object: object.clone(), owner: host.object });
             }
         });
     });
@@ -544,6 +589,7 @@ pub fn h4_level_screen(
     };
     let mut screen = H4LevelScreen::new(placed, global, time)?;
     screen.global_grading = global_grading;
+    screen.hidden = objects.hidden.clone();
     Some(screen)
 }
 
@@ -553,26 +599,7 @@ mod tests {
     use blam_tags::tag_function::{BlobFunction, FunctionFlags, FunctionType};
 
     fn definition() -> H4ScreenDefinition {
-        H4ScreenDefinition {
-            settings: Gen3ScreenSettings::default(),
-            grading: None,
-            radius: 3.0,
-            delay: 0.0,
-            lifetime: 0.0,
-            instant: false,
-            debug_disable: false,
-            outside_radius: false,
-            no_camera_falloffs: false,
-            unattached: false,
-            first_person: false,
-            third_person: false,
-            only_attached_object: false,
-            precisely_one: false,
-            distance_falloff: None,
-            time_falloff: None,
-            angle_falloff: None,
-            object_falloff: None,
-        }
+        H4ScreenDefinition::of(Gen3ScreenSettings::default())
     }
 
     fn graded(reference: (u32, &str), strength: f32) -> H4ScreenDefinition {
@@ -645,6 +672,34 @@ mod tests {
         assert_eq!(sample(0.75), active, "end is inclusive");
         assert_eq!(sample(0.76), (0.0, None));
         assert_eq!(sample(0.5), active, "seeking back reconstructs the same effect");
+    }
+
+    /// A datum of an effect whose scale comes and goes shows while it is on,
+    /// its age from when it came on, and its object falloff reads the
+    /// object's function then. The control: one that always runs.
+    #[test]
+    fn a_placed_screen_effect_follows_its_objects_functions() {
+        let objects = crate::objects::object_functions::live::blinking_test_level();
+        let mut boosted = definition();
+        boosted.settings.exposure_boost = 2.0;
+        let mut identity = BlobFunction::new(FunctionType::Identity);
+        identity.set_clamp_range(0.0, 1.0);
+        boosted.object_falloff = Some(H4ObjectFalloff { input: "blink".to_owned(), range: String::new(), mapping: TagFunction::Blob(identity) });
+        let still = Arc::new(H4AreaScreenEffect { path: String::new(), definitions: vec![boosted.clone()] });
+        let stops = |effect: Arc<H4AreaScreenEffect>, runs: EffectRuns, object: Option<NamedFunctions>, time: f32| {
+            let placed = H4PlacedScreen { runs, object, ..H4PlacedScreen::at_rest(effect, [1.0, 0.0, 0.0]) };
+            H4LevelScreen::new(vec![placed], None, crate::game::game_time::STILL_TIME).expect("one").sample_after(&View::default(), time).0.stops()
+        };
+        let blinks = || EffectRuns::of(&objects, 0, "blink").expect("it comes on");
+        let named = || Some(NamedFunctions::of(&objects, 0, ["blink"]));
+        assert_eq!(stops(Arc::clone(&still), EffectRuns::default(), None, 0.25), 2.0, "the control");
+        assert_eq!(stops(Arc::clone(&still), blinks(), None, 0.25), 0.0, "its scale is off");
+        assert_eq!(stops(Arc::clone(&still), blinks(), None, 0.75), 2.0);
+        assert!((stops(still, blinks(), named(), 0.75) - 1.5).abs() < 1e-2, "three quarters of the boost");
+        // Alive for a fifth of a second after it came on, at the half.
+        boosted.lifetime = 0.2;
+        let brief = Arc::new(H4AreaScreenEffect { path: String::new(), definitions: vec![boosted] });
+        assert_eq!([0.6, 0.9].map(|time| stops(Arc::clone(&brief), blinks(), None, time)), [2.0, 0.0]);
     }
 
     #[test]

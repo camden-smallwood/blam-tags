@@ -33,6 +33,144 @@ pub struct CheapField {
     /// than allocate their own; empty between steps and not part of the
     /// field's state.
     scratch: CheapScratch,
+    /// Present only while the field belongs to a [`SparseCheapField`].
+    sparse: Option<Box<SparseSlots>>,
+}
+
+/// A field that indexes live slots for updates and drawing. It owns the ring
+/// so the slot index cannot fall out of sync with edits.
+#[derive(Debug)]
+pub struct SparseCheapField(CheapField);
+
+impl std::ops::Deref for SparseCheapField {
+    type Target = CheapField;
+
+    fn deref(&self) -> &CheapField {
+        &self.0
+    }
+}
+
+impl SparseCheapField {
+    /// Compare with a dense field on the same running simulation. Rebuild
+    /// from current ages only when the benchmark changes paths.
+    #[cfg(feature = "test-support")]
+    pub fn use_dense_for_test(&mut self, dense: bool) {
+        if dense {
+            self.0.sparse = None;
+        } else if self.0.sparse.is_none() {
+            self.0.index_slots();
+        }
+    }
+
+    /// Return the field with direct mutable access to its particle vector.
+    pub fn into_dense(mut self) -> CheapField {
+        self.0.sparse = None;
+        self.0
+    }
+
+    /// [`CheapField::advance`] with sparse updates.
+    pub fn advance<'v>(
+        &mut self,
+        emitters: &[CheapEmitterAt],
+        shown: &[bool],
+        values: impl Fn(u8) -> Option<&'v FunctionValues>,
+        onsets: &mut EffectOnsets,
+        to: SimFrame<'_>,
+    ) {
+        self.0.advance(emitters, shown, values, onsets, to);
+    }
+}
+
+/// Draw includes both boundaries and NaN, none of which take an update.
+#[derive(Default)]
+struct SparseSlots {
+    update: SlotBits,
+    draw: SlotBits,
+}
+
+impl SparseSlots {
+    #[allow(clippy::neg_cmp_op_on_partial_ord, reason = "the draw rejects only greater ages, keeping NaN")]
+    fn write(&mut self, slot: usize, age: f32) {
+        let age = age.abs();
+        self.update.set(slot, age < 1.0);
+        // Keep NaN, just as the draw's `age > 1.0` rejection does.
+        self.draw.set(slot, !(age > 1.0));
+    }
+}
+
+const WORD_BITS: usize = u64::BITS as usize;
+const SLOT_WORDS: usize = MOST_PARTICLES.div_ceil(WORD_BITS);
+const OCCUPIED_WORDS: usize = SLOT_WORDS.div_ceil(WORD_BITS);
+
+/// Bits by original ring slot; a second level skips words with no live slots.
+struct SlotBits {
+    words: [u64; SLOT_WORDS],
+    occupied: [u64; OCCUPIED_WORDS],
+}
+
+impl Default for SlotBits {
+    fn default() -> Self {
+        Self { words: [0; SLOT_WORDS], occupied: [0; OCCUPIED_WORDS] }
+    }
+}
+
+impl SlotBits {
+    fn write_word(&mut self, index: usize, word: u64) {
+        let was_empty = self.words[index] == 0;
+        self.words[index] = word;
+        let is_empty = word == 0;
+        if is_empty != was_empty {
+            self.occupied[index / WORD_BITS] ^= 1 << (index % WORD_BITS);
+        }
+    }
+
+    fn set(&mut self, slot: usize, present: bool) {
+        let index = slot / WORD_BITS;
+        let bit = 1 << (slot % WORD_BITS);
+        let previous = self.words[index];
+        let word = if present { previous | bit } else { previous & !bit };
+        if word != previous {
+            self.write_word(index, word);
+        }
+    }
+
+    fn word_indices(occupied: [u64; OCCUPIED_WORDS]) -> impl Iterator<Item = usize> {
+        occupied.into_iter().enumerate().flat_map(|(group, word)| {
+            set_bits(word).map(move |bit| group * WORD_BITS + bit)
+        })
+    }
+
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        Self::word_indices(self.occupied).flat_map(|index| {
+            set_bits(self.words[index]).map(move |bit| index * WORD_BITS + bit)
+        })
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(usize) -> bool) {
+        for index in Self::word_indices(self.occupied) {
+            let previous = self.words[index];
+            let mut word = previous;
+            for bit in set_bits(previous) {
+                if !keep(index * WORD_BITS + bit) {
+                    word &= !(1 << bit);
+                }
+            }
+            if word != previous {
+                self.write_word(index, word);
+            }
+        }
+    }
+}
+
+fn set_bits(mut word: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if word == 0 {
+            return None;
+        }
+        let bit = word.trailing_zeros() as usize;
+        word &= word - 1;
+        Some(bit)
+    })
 }
 
 /// [`CheapField::advance`]'s and [`CheapField::update`]'s working lists.
@@ -86,7 +224,26 @@ impl CheapField {
                 .collect(),
             phases: Vec::new(),
             scratch: CheapScratch::default(),
+            sparse: None,
         }
+    }
+
+    /// Index this field's particles for sparse updates and draws. A vector
+    /// grown past the ring capacity is still visited in full, using dense
+    /// iteration until the next reset restores the ring.
+    pub fn into_sparse(mut self) -> SparseCheapField {
+        self.index_slots();
+        SparseCheapField(self)
+    }
+
+    fn index_slots(&mut self) {
+        let mut sparse = Box::<SparseSlots>::default();
+        if self.particles.len() <= MOST_PARTICLES {
+            for (slot, particle) in self.particles.iter().enumerate() {
+                sparse.write(slot, particle.age);
+            }
+        }
+        self.sparse = Some(sparse);
     }
 
     /// Run to `to.time` a frame at a time, as `c_player_view::render` (the 360's
@@ -106,7 +263,12 @@ impl CheapField {
     ) {
         let SimFrame { bones, eye, time, load } = to;
         if self.clock.needs_reset(time, load) {
+            let mut sparse = self.sparse.take();
+            if let Some(slots) = &mut sparse {
+                **slots = SparseSlots::default();
+            }
             *self = Self::fresh(emitters.len());
+            self.sparse = sparse;
             self.clock = SimClock::starting_at(time - PRE_ROLL, load);
         }
         let (Some(now), Some(first)) = (self.clock.last(), emitters.first()) else {
@@ -183,9 +345,26 @@ impl CheapField {
             },
         ));
         let dt = dt.min(MOST_SHADER_STEP);
-        for (index, particle) in self.particles.iter_mut().enumerate() {
-            if particle.age.abs() < 1.0 {
+        if self.particles.len() <= MOST_PARTICLES && let Some(slots) = &mut self.sparse {
+            let SparseSlots { update, draw } = &mut **slots;
+            let particles = &mut self.particles;
+            update.retain(|index| {
+                let particle = &mut particles[index];
                 update_particle(particle, index, library, transforms, dt);
+                let age = particle.age.abs();
+                if age < 1.0 {
+                    return true;
+                }
+                if age > 1.0 {
+                    draw.set(index, false);
+                }
+                false
+            });
+        } else {
+            for (index, particle) in self.particles.iter_mut().enumerate() {
+                if particle.age.abs() < 1.0 {
+                    update_particle(particle, index, library, transforms, dt);
+                }
             }
         }
     }
@@ -226,8 +405,12 @@ impl CheapField {
         let shader_dt = dt.min(MOST_SHADER_STEP);
         for _ in 0..count {
             let slot = self.cursor;
-            self.particles[slot] =
+            let particle =
                 definition.spawn_particle(submission, &transforms, lighting, slot, shader_dt);
+            self.particles[slot] = particle;
+            if let Some(sparse) = &mut self.sparse {
+                sparse.write(slot, particle.age);
+            }
             self.cursor = (slot + 1) % MOST_PARTICLES;
         }
     }
@@ -246,16 +429,13 @@ impl CheapField {
     /// builds its stream straight into a buffer it keeps between frames, as
     /// the field can hold tens of thousands of corners.
     pub fn each_vertex(&self, library: &CheapLibrary, view: &ViewFrame, mut emit: impl FnMut(CheapVertex)) {
-        for (index, particle) in self.particles.iter().enumerate() {
-            if particle.age.abs() > 1.0 {
-                continue;
-            }
+        self.each_draw_particle(|index, particle| {
             let [kind, lighting, dx, dy] = particle.parameters;
             let Some(found) = library
                 .type_index(i32::from(kind))
                 .and_then(|kind| library.types.get(kind))
             else {
-                continue;
+                return;
             };
             let [_, size, stretch_factor, y_scale] = found.rows[RENDER];
             // Halo 4's lies between `size`'s bounds, by a cheap hash of the
@@ -276,7 +456,7 @@ impl CheapField {
             let basis = if y_scale > 0.0 {
                 // Unguarded in the shader: at rest the quad is NaN.
                 if speed == 0.0 {
-                    continue;
+                    return;
                 }
                 let stretch = (stretch_factor * speed).max(1.0) / speed;
                 let along = velocity.map(|axis| axis * stretch);
@@ -312,6 +492,21 @@ impl CheapField {
             let corners = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]].map(corner);
             for at in [0, 1, 2, 2, 1, 3] {
                 emit(corners[at]);
+            }
+        });
+    }
+
+    fn each_draw_particle(&self, mut draw: impl FnMut(usize, &CheapParticle)) {
+        if self.particles.len() <= MOST_PARTICLES && let Some(slots) = &self.sparse {
+            for index in slots.draw.iter() {
+                draw(index, &self.particles[index]);
+            }
+        } else {
+            for (index, particle) in self.particles.iter().enumerate() {
+                if particle.age.abs() > 1.0 {
+                    continue;
+                }
+                draw(index, particle);
             }
         }
     }
@@ -362,3 +557,7 @@ pub fn update_particle(
     // there. The preview has no such buffers to read back and leaves it out
     // (cheap particle spec §4.1–4.2, open item 1).
 }
+
+#[cfg(test)]
+#[path = "sparse_tests.rs"]
+mod sparse_tests;

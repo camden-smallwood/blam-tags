@@ -28,10 +28,11 @@
 //!   (end − start))` over the system's `distance fade range` (0/0 → 10/15,
 //!   `end ≥ start + 0.0001` at cache build) is [`DistanceFade::LinearFrom`],
 //!   `d` measured from the system's collision point ([`decal_fade`]). A
-//!   decal faded to 0 is not drawn.
+//!   decal faded to 0 is not drawn. The positive fraction goes into the
+//!   translated pixel shader's `fade` constant, including the bump pass.
 //! - **Clusters.** A system is drawn when any of the clusters its
 //!   collision point's sphere reaches is visible ([`decal_system_clusters`],
-//!   [`place_decal_clusters`]).
+//!   `level_decals_layer`).
 //!
 //! - **Bump** (`c_decal::render`, Ares `decals.cpp:3244-3343`): a
 //!   bump-modulating post-albedo decal draws twice: first with the normal
@@ -43,27 +44,21 @@
 //!   target's alpha too, with the separate alpha blend `to_constant`
 //!   (`rasterizer_states.cpp:609`: `BLEND_FACTOR`, `INV_SRC_ALPHA`, add) and
 //!   the blend factor `real_alpha_to_pixel32(specular multiplier)`
-//!   ([`LayerMaterial::blend_constant`]; the executor sets no blend constant
-//!   yet, so wgpu's 0 is used until it does).
+//!   ([`LayerMaterial::blend_constant`]).
 //!
 //! Not drawn as the engine does: the
 //! constant depth bias (−0.000005 of the D3D9 range: no float-depth
-//! equivalent), the per-decal `fade` constant (the material's, 1) and a
-//! sprite chosen per decal (the material's is the definition's).
+//! equivalent) and a sprite chosen per decal (the material's is the definition's).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use blam_tags::math::matrix_math::quaternion_basis;
-use blam_sim::physics::collision_bsp::CollisionTestFlags;
-use blam_sim::physics::collisions::LeafLocator;
-use blam_sim::scenario::scenario_zone_state::Level;
+use blam_sim::visibility::visibility_collection::PortalGraph;
 use blam_sim::structures::cluster_partitions::structure_clusters_in_sphere;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::structures::structure_runtime_decals::{
-    DecalMesh, DecalPass, DecalSystemDefinition, RuntimeDecalInputs, runtime_decal_test_point,
+    DecalMesh, DecalPass, DecalSystemDefinition, RuntimeDecalInputs,
 };
-use blam_tags::math::{RealPoint3d, RealVector3d};
 
 use blam_tags::render_method::AlphaBlendMode;
 use crate::rasterizer::rasterizer_states::BlendKey;
@@ -74,7 +69,6 @@ use crate::rasterizer::rasterizer_states::PassState;
 use blam_tags::math::real_math::Aabb;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_sim::visibility::visibility_collection::DistanceFade;
-use crate::render::render_picking::Picked;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
 use blam_sim::visibility::visibility_collection::FadeRange;
@@ -118,6 +112,18 @@ use crate::render::render::push_f32s;
 pub const DECAL_ALBEDO_ENTRY: EntryName = EntryName("halo3_decal_post_albedo");
 pub const DECAL_BUMP_ENTRY: EntryName = EntryName("halo3_decal_bump");
 pub const DECAL_LIT_ENTRY: EntryName = EntryName("halo3_decal_post_lighting");
+
+/// The game uploads the unquantized distance fade, even for a multiply
+/// decal (Reach MCC 0x18015F6D4, 0x18022CF30). The kit's `fade_out` knows
+/// which channels to fade and whether the neutral colour is zero, white or
+/// grey. Leave the render-method parameters and any other instance alone.
+pub(crate) fn write_decal_fade(bytes: &mut [u8], interface: &blam_shade::interface::WgpuInterface, fade: f32) {
+    let Some(member) = interface.block.as_ref().and_then(|b| b.members.iter().find(|m| m.name == "fade")) else { return };
+    let offset = member.offset as usize;
+    if let Some(value) = bytes.get_mut(offset..offset + 4) {
+        value.copy_from_slice(&fade.to_le_bytes());
+    }
+}
 
 /// The render-method entry a decal draws (`decal_fx` `default_vs/ps`).
 pub const DECAL_METHOD_ENTRY: &str = "default";
@@ -257,11 +263,11 @@ pub fn decal_bump_state() -> PassState {
     decal_base([BlendKey::NONE, alpha, BlendKey::NONE, BlendKey::NONE], [0, wgpu::ColorWrites::ALL.bits() as u8, 0, 0])
 }
 
-/// `real_alpha_to_pixel32(multiplier)` as the blend constant: the
-/// multiplier through a byte.
+/// `real_alpha_to_pixel32(multiplier)` (halo3.dll 0x1803ED1F0) as the blend
+/// constant: the multiplier through a byte, truncated.
 pub fn specular_blend_constant(multiplier: f32) -> [f64; 4] {
-    let k = f64::from((multiplier.clamp(0.0, 1.0) * 255.0).round()) / 255.0;
-    [k; 4]
+    let byte = (multiplier.clamp(0.0, 1.0) * 255.0) as u8;
+    [f64::from(byte) / 255.0; 4]
 }
 
 /// A system's distance fade as a scene fade, measured from `center`, the
@@ -281,80 +287,28 @@ pub fn decal_fade(system: &DecalSystemDefinition, center: [f32; 3]) -> FadeRange
 /// (`0x1801C13DC`); the 360's (Ares `decals.h:56` `k_max_cluster_count`) 4.
 pub const DECAL_SYSTEM_MAX_CLUSTERS: usize = 6;
 
-/// The cluster of a decal system's primary collision, as
-/// `collision_test_vector` locates it: a structure hit at the last leaf the
-/// ray was in (Ares `collisions.cpp:930`), an instance hit at its point
-/// (`scenario_location_from_point`, `collisions.cpp:1136`). The ray is
-/// E-G's (`origin − 0.01·forward`, one unit along `forward = −M.up`).
-fn decal_hit_location(level: &Level, decal: &DecalMesh) -> Option<ClusterReference> {
-    if decal.instance.is_some() {
-        return level.collision.cluster_at(level.active, decal.hit_point);
-    }
-    let placed = level.scenario.decals.get(decal.scenario_decal as usize)?;
-    let rotation = placed.rotation?;
-    let origin = runtime_decal_test_point(placed.position, rotation);
-    let up = quaternion_basis(rotation)[2];
-    let length = (up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
-    let forward = if length > 0.0 { up.map(|v| -v / length) } else { [1.0, 0.0, 0.0] };
-    let start = RealPoint3d { x: origin.x - 0.01 * forward[0], y: origin.y - 0.01 * forward[1], z: origin.z - 0.01 * forward[2] };
-    let v = RealVector3d { i: forward[0], j: forward[1], k: forward[2] };
-    let flags = CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE);
-    let (bsp, hit) = level
-        .collision
-        .bsps
-        .iter()
-        .filter(|b| level.active.contains(b.index))
-        .filter_map(|b| b.structure.test_vector(start, v, 1.0, flags).map(|hit| (b, hit)))
-        .min_by(|a, b| a.1.t.total_cmp(&b.1.t))?;
-    let cluster = bsp.cluster_of_leaf(hit.leaf)?;
-    Some(ClusterReference { bsp: bsp.index, cluster })
+/// Reach's `c_decal_system::collide_decal` (X360 `0x82DC0600`) stores four
+/// references. MCC `0x18015E78C` tests those four before marking receivers.
+const REACH_DECAL_SYSTEM_MAX_CLUSTERS: usize = 4;
+
+fn primary_cluster(decal: &DecalMesh) -> ClusterReference {
+    decal.hit_cluster.unwrap_or(ClusterReference { bsp: decal.bsp, cluster: decal.cluster })
 }
 
 /// The clusters `decal`'s system is listed in (`c_decal_system::collide`,
 /// MCC `0x1801C13C6`–`0x1801C1442`): the primary collision's cluster, then
 /// every cluster the sphere at the collision point of radius
 /// `max(r, r/2)` reaches through the portals, `r` the system's `runtime max
-/// radius`, at most [`DECAL_SYSTEM_MAX_CLUSTERS`]. `c_decal_system::submit`
+/// radius`, up to six clusters in Halo 3 and four in Reach. `c_decal_system::submit`
 /// (MCC `0x1801C0DEC`, Ares `decals.cpp:2701`) draws the system's decals
 /// when any of them is visible, with no frustum test.
-pub fn decal_system_clusters(level: &Level, decal: &DecalMesh, radius: f32) -> Vec<(u8, u16)> {
-    let fallback = ClusterReference { bsp: decal.bsp, cluster: decal.hit_cluster.unwrap_or(decal.cluster) };
-    let start = decal_hit_location(level, decal).unwrap_or(fallback);
-    let reached = structure_clusters_in_sphere(&level.portals, start, decal.hit_point, radius.max(0.5 * radius), DECAL_SYSTEM_MAX_CLUSTERS);
+pub fn decal_system_clusters(portals: &PortalGraph, decal: &DecalMesh, radius: f32) -> Vec<(u8, u16)> {
+    let reach = portals.family == Some(blam_tags::game::GameFamily::Reach);
+    let limit = if reach { REACH_DECAL_SYSTEM_MAX_CLUSTERS } else { DECAL_SYSTEM_MAX_CLUSTERS };
+    let start = primary_cluster(decal);
+    let reached = structure_clusters_in_sphere(portals, start, decal.hit_point, radius.max(0.5 * radius), limit);
     let clusters: Vec<(u8, u16)> = reached.into_iter().map(|c| (c.bsp, c.cluster)).collect();
     if clusters.is_empty() { vec![(start.bsp, start.cluster)] } else { clusters }
-}
-
-/// Put the decal instances of `scene` in `span` (the decal layer's, as
-/// added) in their systems' clusters ([`decal_system_clusters`]): each
-/// instance's own cluster becomes the first, and every cluster is returned
-/// as a `(cluster, instance)` listing for the walk's `RegionCluster::whole`,
-/// so a decal is drawn when any of its clusters is visible, with no volume
-/// test, as `c_decal_system::submit` draws it.
-pub fn place_decal_clusters(
-    level: &Level,
-    decals: &[DecalMesh],
-    systems: &RuntimeDecalInputs,
-    scene: &mut Scene,
-    span: std::ops::Range<u32>,
-) -> Vec<((u8, u16), u32)> {
-    let mut by_decal: HashMap<u32, Vec<(u8, u16)>> = HashMap::new();
-    for decal in decals {
-        if by_decal.contains_key(&decal.scenario_decal) {
-            continue;
-        }
-        let Some(system) = systems.system(&decal.definition) else { continue };
-        by_decal.insert(decal.scenario_decal, decal_system_clusters(level, decal, system.runtime_max_radius));
-    }
-    let mut listings = Vec::new();
-    for index in span {
-        let Some(instance) = scene.instances.get_mut(index as usize) else { continue };
-        let Picked::Other(pick_kind::DECAL, scenario_decal) = instance.pick.decode() else { continue };
-        let Some(clusters) = by_decal.get(&scenario_decal).filter(|c| !c.is_empty()) else { continue };
-        instance.cluster = Some(clusters[0]);
-        listings.extend(clusters.iter().map(|&cluster| (cluster, index)));
-    }
-    listings
 }
 
 /// The decal stages: post-albedo decals into the albedo targets, the bump
@@ -396,11 +350,25 @@ pub fn decal_vertices(mesh: &DecalMesh) -> Vec<u8> {
     bytes
 }
 
-/// [`halo3_decals`] as a layer for the level frame (`decals`: E-H's
-/// `Halo3LevelAssembly::decals`; `systems`: the decal systems they name).
-pub fn halo3_decals_layer(decals: &[DecalMesh], systems: &RuntimeDecalInputs, materials: &mut dyn LayerMaterials, targets: &LayerTargets) -> Layer {
+/// Report each emitted drawable with its collision receiver and all its
+/// system's clusters. The ordinal in `decals` is not a scene ID: materials
+/// and empty strips can be skipped, and a system can emit several meshes.
+pub(crate) fn level_decals_layer(
+    portals: &PortalGraph,
+    decals: &[DecalMesh],
+    systems: &RuntimeDecalInputs,
+    materials: &mut dyn LayerMaterials,
+    targets: &LayerTargets,
+    mut placed: impl FnMut(u32, &DecalMesh, &[(u8, u16)]),
+) -> Layer {
     let mut scene = Scene::default();
-    let output = halo3_decals(&mut scene, decals, systems, materials, targets);
+    let mut by_system = HashMap::new();
+    let output = place_decals(&mut scene, decals, systems, materials, targets, |index, decal, system| {
+        let clusters = by_system.entry((decal.bsp, decal.scenario_decal))
+            .or_insert_with(|| decal_system_clusters(portals, decal, system.runtime_max_radius));
+        placed(index, decal, clusters);
+        clusters[0]
+    });
     Layer::from_output("halo3 decals", scene, output, Vec::new())
 }
 
@@ -412,6 +380,20 @@ pub fn halo3_decals(
     systems: &RuntimeDecalInputs,
     materials: &mut dyn LayerMaterials,
     targets: &LayerTargets,
+) -> LayerOutput {
+    place_decals(scene, decals, systems, materials, targets, |_, decal, _| {
+        let c = primary_cluster(decal);
+        (c.bsp, c.cluster)
+    })
+}
+
+fn place_decals(
+    scene: &mut Scene,
+    decals: &[DecalMesh],
+    systems: &RuntimeDecalInputs,
+    materials: &mut dyn LayerMaterials,
+    targets: &LayerTargets,
+    mut place: impl FnMut(u32, &DecalMesh, &DecalSystemDefinition) -> (u8, u16),
 ) -> LayerOutput {
     let mut out = LayerOutput::default();
     let layout = decal_layout();
@@ -483,13 +465,14 @@ pub fn halo3_decals(
             DecalPass::PostAlbedo => DrawableTags::DECAL,
             DecalPass::PostStaticLighting => DECAL_LIT,
         };
+        let cluster = place(scene.instances.len() as u32, decal, system);
         scene.instances.push(Instance {
             mesh,
             transform: IDENTITY_TRANSFORM,
             lighting: InstanceLighting::None,
             cubemap: None,
             fade: decal_fade(system, [decal.hit_point.x, decal.hit_point.y, decal.hit_point.z]),
-            cluster: Some((decal.bsp, decal.hit_cluster.unwrap_or(decal.cluster))),
+            cluster: Some(cluster),
             tags,
             pick: PickId::new(pick_kind::DECAL, decal.scenario_decal),
         });
@@ -510,4 +493,54 @@ pub fn halo3_decals(
         out.stages = decal_stages(targets);
     }
     out
+}
+
+#[test]
+fn only_emitted_decals_list_their_systems_clusters_and_receivers() {
+    use blam_sim::structures::structure_runtime_decals::{DecalDefinition, DecalVertex};
+    use blam_sim::structures::structure_seams::{SeamClusterMapping, SeamMapping};
+    use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
+    use crate::render_methods::render_method_submit::{MaterialPasses, MaterialTexture};
+
+    struct Materials;
+    impl LayerMaterials for Materials {
+        fn method(&mut self, _: &MethodRef<'_>, _: Halo3Vertex, _: &str) -> Option<(Arc<dyn MaterialPasses>, EntryName)> {
+            let answers = EntryName("test");
+            Some((Arc::new(crate::render::render::gpu_test::TwoTargets { color: [1.0; 4], answers }), answers))
+        }
+        fn bitmap(&mut self, _: &str, _: SamplerState) -> Option<MaterialTexture> { None }
+        fn frame_texture(&mut self, _: &str) -> Option<MaterialTexture> { None }
+    }
+
+    let mut graph = PortalGraph { family: Some(blam_tags::game::GameFamily::Reach), ..Default::default() };
+    graph.seams.cluster_seam_indices.insert(1, vec![vec![0]]);
+    graph.seams.seams.push(SeamMapping {
+        bsps: [Some(1), Some(2)],
+        clusters: (0..5).map(|cluster| SeamClusterMapping { clusters: [Some(0), Some(cluster)], ..Default::default() }).collect(),
+    });
+    let mut inputs = RuntimeDecalInputs::default();
+    inputs.systems.insert("paint".to_owned(), DecalSystemDefinition {
+        decals: vec![DecalDefinition::default()], ..Default::default()
+    });
+    let mut decal = DecalMesh {
+        bsp: 0, cluster: 6, hit_bsp: 2, instance: Some(9),
+        hit_cluster: Some(ClusterReference { bsp: 1, cluster: 0 }),
+        vertices: vec![DecalVertex::default(); 3], indices: vec![0, 1, 2],
+        ..Default::default()
+    };
+    decal.definition.path = "paint".to_owned();
+    let skipped = DecalMesh { indices: vec![], instance: Some(8), hit_cluster: None, ..decal.clone() };
+    let other = DecalMesh { bsp: 3, hit_cluster: None, instance: Some(10), ..decal.clone() };
+    let mut emitted = Vec::new();
+    let layer = level_decals_layer(&graph, &[skipped, decal.clone(), other], &inputs, &mut Materials,
+        &crate::render::views::render_player_view_reach::reach_layer_targets(), |index, mesh, clusters| {
+            emitted.push((index, mesh.hit_bsp, mesh.instance, clusters.to_vec()));
+        });
+    assert_eq!(emitted, [
+        (0, 2, Some(9), vec![(1, 0), (2, 0), (2, 1), (2, 2)]),
+        (1, 2, Some(10), vec![(3, 6)]),
+    ]);
+    assert_eq!(layer.scene.instances[0].cluster, Some((1, 0)));
+    graph.family = Some(blam_tags::game::GameFamily::Halo3);
+    assert_eq!(decal_system_clusters(&graph, &decal, 0.0).len(), 6);
 }

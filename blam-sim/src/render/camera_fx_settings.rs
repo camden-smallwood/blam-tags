@@ -279,6 +279,10 @@ pub const WHITE_POINT_SCALE: f32 = 1.0 / 1.493_801_6;
 /// light `2^7 = 128` times down.
 pub const HDR_TARGET_STOPS: f32 = 7.0;
 
+/// `DARK_COLOR_MULTIPLIER` (`g_exposure.y`): `2^HDR_TARGET_STOPS`, what a lit
+/// pass's dark output divides its light by.
+pub const DARK_COLOR_MULTIPLIER: f32 = (1u32 << (HDR_TARGET_STOPS as u32)) as f32;
+
 const AUTO: &str = "auto-adjust target";
 
 /// One parameter struct as a level states it.
@@ -749,7 +753,7 @@ impl CameraFxValues {
 
     /// `g_exposure` (and `v_exposure`).
     pub fn g_exposure(&self) -> [f32; 4] {
-        [self.render_exposure(), 2f32.powf(HDR_TARGET_STOPS), 1.0, 1.0]
+        [self.render_exposure(), DARK_COLOR_MULTIPLIER, 1.0, 1.0]
     }
 
     /// `g_alt_exposure` (and `v_alt_exposure`).

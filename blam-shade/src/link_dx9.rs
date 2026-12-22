@@ -23,10 +23,8 @@
 //!   [`BABOON_CLIP`]: under the object view's `GlFixup` (header `params.x`)
 //!   the GL preview's own projection with the reversed-depth fix-up
 //!   `z = (w - z) / 2`; under the level view's `Direct` depth the header's
-//!   view-projection. Then the pass's decal bias (`baboon_depth_bias`, the
-//!   GL `polygon_offset` of `depth_bias × DEPTH_UNITS`, which moves window
-//!   depth by `depth_bias`; reversed depth moves it the other way), then the
-//!   y turn every renderer stage makes (FrontFace `Cw`). The turn keeps the
+//!   view-projection. Then the y turn every renderer stage makes (FrontFace
+//!   `Cw`); a pass's depth bias is its pipeline's. The turn keeps the
 //!   targets in GL's rows, so a varying computed from `gl_Position` (the
 //!   texaccum and frame-copy reads) must read GL's clip: every pass, the
 //!   object path's (`pass_stages`, SW-H2CE) and the level path's
@@ -106,9 +104,6 @@ pub const H2_ATTRIBUTES: [(&str, &str); 12] = [
 pub const HEADER_MEMBERS: [(&str, ValueType); 3] =
     [("baboon_draw_view_projection", ValueType::Mat4), ("baboon_draw_eye", ValueType::Vec4), ("baboon_draw_params", ValueType::Vec4)];
 
-/// The member carrying the pass's decal bias (window depth, GL's sign).
-pub const DEPTH_BIAS_MEMBER: &str = "baboon_depth_bias";
-
 /// The member that, above 0.5, puts the vertex on the far plane (reversed
 /// depth 0): what the `*_sky` vertex shaders do for a sky (LV-2). Objects
 /// leave it 0.
@@ -128,7 +123,6 @@ vec4 baboon_clip(vec3 p) {
     } else {
         clip = baboon_draw_view_projection * vec4(p, 1.0);
     }
-    clip.z -= baboon_depth_bias * clip.w;
     if (baboon_pin_far > 0.5) {
         clip.z = 0.0;
     }
@@ -185,7 +179,6 @@ vec4 baboon_clip(vec3 p) {
     } else {
         clip = baboon_draw_view_projection * vec4(p, 1.0);
     }
-    clip.z -= baboon_depth_bias * clip.w;
     if (baboon_pin_far > 0.5) {
         clip.z = 0.0;
     }
@@ -418,10 +411,9 @@ pub const TRANSLATED_FED: [&str; 11] =
 /// What replaces a translated stage's `gl_Position = …`: the HLSL computes
 /// its clip position from the engine bank (`c[0..3]`, which the level
 /// material fills with the view's own reversed-depth view-projection rows),
-/// so only the decal bias, the far pin and the renderer's y turn follow.
+/// so only the far pin and the renderer's y turn follow.
 pub const BABOON_TRANSLATED_CLIP: &str = "\
 vec4 baboon_translated_clip(vec4 clip) {
-    clip.z -= baboon_depth_bias * clip.w;
     if (baboon_pin_far > 0.5) {
         clip.z = 0.0;
     }
@@ -457,7 +449,6 @@ pub fn link_translated(translated_vertex: &str, gl_pixel: &str) -> Result<Linked
 /// (`turn_bank_clip`).
 pub const BABOON_TRANSLATED_CLIP_TURNED_IN_BANK: &str = "\
 vec4 baboon_translated_clip(vec4 clip) {
-    clip.z -= baboon_depth_bias * clip.w;
     if (baboon_pin_far > 0.5) {
         clip.z = 0.0;
     }
@@ -544,7 +535,6 @@ fn translated_parts(text: &str, clip: &str) -> Result<VertexParts, String> {
 fn link_parts(vertex: VertexParts, gl_pixel: &str) -> Result<LinkedStages, String> {
     let (pixel, pixel_interface) = wgpu_pixel_stage(gl_pixel, &H2_VARYINGS)?;
     let mut members: Vec<(String, Layout)> = HEADER_MEMBERS.iter().map(|(name, ty)| ((*name).to_owned(), Layout::Value(*ty))).collect();
-    members.push((DEPTH_BIAS_MEMBER.to_owned(), Layout::Value(ValueType::Float)));
     members.push((PIN_FAR_MEMBER.to_owned(), Layout::Value(ValueType::Float)));
     for (name, layout) in vertex.members.into_iter().chain(pixel_members(&pixel_interface)) {
         match members.iter().find(|(known, _)| *known == name) {
@@ -575,7 +565,7 @@ mod tests {
 
     const PIXEL: &str = "#version 330\nin vec4 v_color0;\nin vec4 v_tc0;\nin float v_fog;\nout vec4 out_color;\nuniform vec4 c1;\nuniform sampler2D s0;\nvec4 pixel_main() {\n    return texture(s0, v_tc0.xy) * c1;\n}\nvoid main() { out_color = pixel_main(); }\n";
 
-    /// One block in both stages: the header first, then the bias, the
+    /// One block in both stages: the header first, then the far pin, the
     /// vertex stage's uniforms and the pixel stage's; inputs and outputs at
     /// their semantics' locations; the prelude's own output a private
     /// global; the clip write through `baboon_clip`, placed before `main`.
@@ -593,10 +583,10 @@ mod tests {
         let names: Vec<&str> = block.members.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(
             names,
-            ["baboon_draw_view_projection", "baboon_draw_eye", "baboon_draw_params", DEPTH_BIAS_MEMBER, PIN_FAR_MEMBER, "u_center", "u_bones", "u_texture_rows", "c1"]
+            ["baboon_draw_view_projection", "baboon_draw_eye", "baboon_draw_params", PIN_FAR_MEMBER, "u_center", "u_bones", "u_texture_rows", "c1"]
         );
-        assert_eq!(block.members[3].offset as usize, 64 + 16 + 16, "the bias right after the header");
-        let bones = &block.members[6];
+        assert_eq!(block.members[3].offset as usize, 64 + 16 + 16, "the far pin right after the header");
+        let bones = &block.members[5];
         assert_eq!((bones.count, bones.stride), (6, 16));
         assert!(vertex.contains("layout(location = 0) in vec3 a_position;"), "{vertex}");
         assert!(vertex.contains("layout(location = 2) in vec2 a_texcoord;"));
@@ -646,16 +636,14 @@ mod tests {
         assert!(link_translated(&none, PIXEL).is_err());
     }
 
-    /// The fix-up: under `GlFixup` near (z = -w) lands on 1 and far on 0; a
-    /// positive GL bias (farther) lowers reversed depth by the same amount.
+    /// The fix-up: under `GlFixup` near (z = -w) lands on 1 and far on 0.
     #[test]
-    fn the_clip_fixup_reverses_depth_and_biases_it_away() {
-        let fix = |z: f32, w: f32, bias: f32| ((w - z) * 0.5 - bias * w) / w;
-        assert_eq!(fix(-2.0, 2.0, 0.0), 1.0);
-        assert_eq!(fix(2.0, 2.0, 0.0), 0.0);
+    fn the_clip_fixup_reverses_depth() {
+        let fix = |z: f32, w: f32| (w - z) * 0.5 / w;
+        assert_eq!(fix(-2.0, 2.0), 1.0);
+        assert_eq!(fix(2.0, 2.0), 0.0);
         let gl_window = |z: f32, w: f32| (z / w + 1.0) * 0.5;
-        assert!((fix(0.5, 2.0, 0.0) - (1.0 - gl_window(0.5, 2.0))).abs() < 1e-6, "wgpu depth is one minus GL's");
-        assert!((fix(0.5, 2.0, 0.001) - (fix(0.5, 2.0, 0.0) - 0.001)).abs() < 1e-6);
+        assert!((fix(0.5, 2.0) - (1.0 - gl_window(0.5, 2.0))).abs() < 1e-6, "wgpu depth is one minus GL's");
         assert!(BABOON_CLIP.contains("clip.z = (clip.w - clip.z) * 0.5;") && BABOON_CLIP.contains("clip.y = -clip.y;"));
     }
 

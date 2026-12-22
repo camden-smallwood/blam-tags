@@ -1,9 +1,10 @@
-//! Halo CE's dynamic lights on a level's objects (`lights_preprocess_scene`,
+//! Halo CE's light datums on a level's objects (`lights_preprocess_scene`,
 //! MCC `0x7FB590`): each `light` attachment CE-E read, placed at its marker
 //! with its tag's look (colour interpolation, gel and the gel's turning
 //! functions), its value, colour, radius and point rows at a time, and the
 //! two each object takes (`lights_prepare_for_object_dynamic`).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -13,8 +14,10 @@ use blam_tags::math::matrix_math::{transform_point, transform_vector};
 use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo1};
 use crate::math::periodic_functions_halo1::periodic_evaluate;
 use crate::objects::lights_halo1::HeldLightColor;
+use crate::objects::lights_halo1::level_flare::CeLightFlare;
 use crate::objects::lights_halo1::light::light_color;
 use crate::objects::object_attachments_halo1::{Halo1Attachment, halo1_gel_basis};
+use crate::objects::object_edits::{ObjectEdit, ShownEdit};
 use crate::objects::object_functions::object_functions_halo1::CeObjectFunctionState;
 use crate::objects::object_markers_halo1::CeObjectMarkers;
 use crate::render::render_globals_dx9::CE_POINT_LIGHT_ROWS;
@@ -23,6 +26,7 @@ use crate::scenario::scenario_level_assembly_halo1::{Halo1LevelAssembly, Halo1Li
 use crate::tag_files::tag_fields::has_flag;
 use crate::tag_files::tag_loader::TagLoader;
 use crate::tag_files::tag_options_halo1::{CeOption as _, PeriodicFunction};
+use crate::visibility::hidden_objects::HiddenObjects;
 use blam_tags::bitmap::SamplerKind;
 
 /// What a `light` tag adds to CE-E's definition for drawing it: the colour
@@ -118,6 +122,17 @@ pub struct CeDynamicLight {
     pub live: Option<Arc<CeLiveLight>>,
     /// Its colour from frame to frame, as its datum keeps it.
     pub held: HeldLightColor,
+    /// What a live edit made of its object since it was placed
+    /// ([`Self::place`]).
+    pub edit: ShownEdit,
+}
+
+/// Where a light is and which way it faces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CeLightPlace {
+    pub position: [f32; 3],
+    pub forward: [f32; 3],
+    pub up: [f32; 3],
 }
 
 /// An effect light's place on the level clock (CE-FX-AUDIT): what the
@@ -137,9 +152,33 @@ impl CeLiveLight {
 }
 
 impl CeDynamicLight {
-    /// Whether it lights at all: a live light only while one is at its place.
+    /// Whether it lights at all: a live light only while one is at its place,
+    /// and none whose object an edit took away.
     pub fn present(&self) -> bool {
-        self.live.as_ref().is_none_or(|live| live.get().is_some())
+        self.edit.get() != Some(ObjectEdit::Gone) && self.live.as_ref().is_none_or(|live| live.get().is_some())
+    }
+
+    /// Where it is now: where it was placed, moved as its object was since
+    /// (the game places a light from its object each tick).
+    pub fn place(&self) -> CeLightPlace {
+        let placed = CeLightPlace { position: self.position, forward: self.forward, up: self.up };
+        match self.edit.get() {
+            Some(ObjectEdit::Moved(by)) => {
+                CeLightPlace { position: by.point(placed.position), forward: by.direction(placed.forward), up: by.direction(placed.up) }
+            }
+            Some(ObjectEdit::Gone) | None => placed,
+        }
+    }
+
+    /// It as `edit` leaves it, whatever edit the view shows meanwhile: for
+    /// a table worked out before the view shows it.
+    pub fn after(&self, edit: Option<ObjectEdit>) -> Cow<'_, Self> {
+        if self.edit.get() == edit {
+            return Cow::Borrowed(self);
+        }
+        let out = self.clone();
+        out.edit.set(edit);
+        Cow::Owned(out)
     }
 
     /// What `object_get_function_value` gives it at `time`: 1 with no
@@ -192,29 +231,35 @@ impl CeDynamicLight {
     /// The gel's frame at `time` (MCC `0x847FA0`).
     pub fn gel_basis(&self, time: f32) -> [[f32; 3]; 3] {
         let at = |(function, period): (PeriodicFunction, f32)| periodic_evaluate(function, time / period);
-        halo1_gel_basis(self.forward, self.up, at(self.look.yaw), at(self.look.pitch), at(self.look.roll))
+        let place = self.place();
+        halo1_gel_basis(place.forward, place.up, at(self.look.yaw), at(self.look.pitch), at(self.look.roll))
     }
 
     /// `rasterizer_set_model_lighting_point_light`'s three rows: position
     /// with `1/r²`, forward with spot A, colour with spot B; and the radius.
     /// `None` when it is black or has no radius.
     pub fn point_rows(&self, time: f32) -> Option<([[f32; 4]; 3], f32)> {
+        if !self.definition.dynamic {
+            return None;
+        }
         let color = self.color(time);
         let radius = self.radius(time);
         if color == [0.0; 3] || radius <= 0.0 {
             return None;
         }
         let (a, b) = self.definition.spot_terms();
-        let [x, y, z] = self.position;
-        let [i, j, k] = self.forward;
+        let place = self.place();
+        let [x, y, z] = place.position;
+        let [i, j, k] = place.forward;
         let [r, g, bl] = color;
         Some(([[x, y, z, 1.0 / (radius * radius)], [i, j, k, a], [r, g, bl, b]], radius))
     }
 }
 
-/// The dynamic lights `attachments` hang on object `object`, placed by its
-/// `transform` at its `markers`: each `light` attachment whose tag CE-E
-/// read and is `dynamic`.
+/// One datum per dynamic or flare-bearing light attachment, plus the
+/// marker instances at which that datum can submit flares. The first
+/// marker slot positions the datum even when no named marker matched;
+/// only actual matches submit flares (Sapien `0x500020`).
 #[allow(clippy::too_many_arguments)]
 pub fn ce_object_lights(
     object: usize,
@@ -226,15 +271,19 @@ pub fn ce_object_lights(
     functions: Option<&Arc<CeObjectFunctionState>>,
     reader: &TagLoader,
     looks: &mut CeLightLooks,
-) -> Vec<CeDynamicLight> {
-    let mut out = Vec::new();
+) -> (Vec<Arc<CeDynamicLight>>, Vec<CeLightFlare>) {
+    const MOST_FLARE_MARKERS: usize = 8;
+    let mut lights = Vec::new();
+    let mut flares = Vec::new();
     for attachment in attachments.iter().filter(|a| a.tag.group == Some(u32::from_be_bytes(*b"ligh"))) {
         let Some(definition) = assembly.lights.iter().find(|l| l.tag.path.eq_ignore_ascii_case(&attachment.tag.path)) else { continue };
-        if !definition.dynamic {
+        let has_flare = definition.lens_flare.as_ref().is_some_and(|flare| !flare.path.is_empty());
+        if !definition.dynamic && !has_flare {
             continue;
         }
-        let at = markers.get(&attachment.marker, 1).first();
-        out.push(CeDynamicLight {
+        let slots = markers.get(&attachment.marker, MOST_FLARE_MARKERS);
+        let at = slots.first();
+        let light = Arc::new(CeDynamicLight {
             object,
             definition: definition.clone(),
             look: looks.get(reader, &attachment.tag.path),
@@ -248,21 +297,83 @@ pub fn ce_object_lights(
             fixed: None,
             live: None,
             held: crate::objects::lights_halo1::HeldLightColor::default(),
+            edit: ShownEdit::default(),
         });
+        if has_flare {
+            for at in slots.found() {
+                flares.push(CeLightFlare {
+                    light: Arc::clone(&light),
+                    position: transform_point(transform, at.position),
+                    forward: unit_or_unchanged(transform_vector(transform, at.axes[0])),
+                    marker_scale: at.scale,
+                });
+            }
+        }
+        lights.push(light);
     }
-    out
+    (lights, flares)
+}
+
+/// The dynamic lights that reach one level object, from
+/// [`ce_object_point_lights`].
+#[derive(Debug, Clone, Default)]
+pub struct CeObjectPointLights {
+    /// Each light's object, point rows and score, in discovery order.
+    found: Vec<(usize, [[f32; 4]; 3], f32)>,
+    hidden: HiddenObjects,
+}
+
+impl CeObjectPointLights {
+    /// The two lights the object takes, as the model stages' six rows in
+    /// slot order; unused rows zero. They are kept as the game keeps them
+    /// (`find_point_lights_for_object_in_cluster` `0x7F94E0`,
+    /// [`point_light_rows`](crate::objects::lights_halo1::point::point_light_rows)'s
+    /// keep: found order, a later light replacing the lowest-scored slot
+    /// only when it scores higher; no sort). A hidden object's light takes
+    /// no slot.
+    pub fn rows(&self) -> [[f32; 4]; CE_POINT_LIGHT_ROWS] {
+        let mut out = [[0.0; 4]; CE_POINT_LIGHT_ROWS];
+        if self.found.is_empty() {
+            return out;
+        }
+        let mut kept: Vec<([[f32; 4]; 3], f32)> = Vec::with_capacity(2);
+        for &(object, rows, score) in &self.found {
+            if !self.hidden.hides_index(object) {
+                crate::objects::lights_halo1::point::keep_light(&mut kept, rows, score);
+            }
+        }
+        for (index, (rows, _)) in kept.iter().enumerate() {
+            out[index * 3..index * 3 + 3].copy_from_slice(rows);
+        }
+        out
+    }
+
+    /// Whether both hold the same lights, whatever is hidden.
+    pub fn same_lights(&self, other: &Self) -> bool {
+        self.found == other.found
+    }
+
+    /// Whether a light of `object` is among them.
+    pub fn lit_by(&self, object: usize) -> bool {
+        self.found.iter().any(|&(owner, _, _)| owner == object)
+    }
 }
 
 /// `lights_prepare_for_object_dynamic` for object `object` whose sphere is
-/// at `center` of `reach` (2-ce §2.7): two lights kept as the game keeps
-/// them (`find_point_lights_for_object_in_cluster` `0x7F94E0`,
-/// [`point_light_rows`](crate::objects::lights_halo1::point::point_light_rows)'s
-/// keep: found order, a later light replacing the lowest-scored slot only
-/// when it scores higher; no sort), as the model stages' six rows in slot
-/// order; unused rows zero. `lights` is in discovery order.
-pub fn ce_object_point_lights(lights: &[CeDynamicLight], object: usize, center: [f32; 3], reach: f32, time: f32) -> [[f32; 4]; CE_POINT_LIGHT_ROWS] {
-    let mut found: Vec<([[f32; 4]; 3], f32)> = Vec::with_capacity(2);
+/// at `center` of `reach` (2-ce §2.7): the lights reaching it, two of which
+/// its draws take ([`CeObjectPointLights::rows`]). `lights` is in discovery
+/// order; `hidden` is the level's hidden objects.
+pub fn ce_object_point_lights(
+    lights: &[impl std::borrow::Borrow<CeDynamicLight>],
+    object: usize,
+    center: [f32; 3],
+    reach: f32,
+    time: f32,
+    hidden: &HiddenObjects,
+) -> CeObjectPointLights {
+    let mut found = Vec::new();
     for light in lights {
+        let light = light.borrow();
         if light.definition.dont_light_own_object && light.object == object {
             continue;
         }
@@ -273,13 +384,9 @@ pub fn ce_object_point_lights(lights: &[CeDynamicLight], object: usize, center: 
             continue;
         }
         let score = rgb_brightness_halo1([rows[2][0], rows[2][1], rows[2][2]]) * (1.0 - distance * distance / (radius * radius));
-        crate::objects::lights_halo1::point::keep_light(&mut found, rows, score);
+        found.push((light.object, rows, score));
     }
-    let mut out = [[0.0; 4]; CE_POINT_LIGHT_ROWS];
-    for (index, (rows, _)) in found.iter().enumerate() {
-        out[index * 3..index * 3 + 3].copy_from_slice(rows);
-    }
-    out
+    CeObjectPointLights { found, hidden: hidden.clone() }
 }
 
 #[cfg(test)]
@@ -342,11 +449,36 @@ mod tests {
             fixed: None,
             live: None,
             held: crate::objects::lights_halo1::HeldLightColor::default(),
+            edit: ShownEdit::default(),
             primary: None,
             change_color: None,
             change_colors: [[1.0; 3]; 4],
             functions: None,
         }
+    }
+
+    /// An edit of its object carries a light and turns it, and takes a gone
+    /// object's away; the place it was loaded at comes back with the edit
+    /// dropped.
+    #[test]
+    fn a_light_follows_the_shown_edit_of_its_object() {
+        use crate::objects::object_edits::ObjectMove;
+        let mut lamp = light([1.0; 4], 4.0);
+        lamp.position = [1.0, 0.0, 0.0];
+        let placed = lamp.place();
+        // A quarter turn about +z round the origin, then 10 along +x.
+        let turned = ObjectEdit::Moved(ObjectMove([0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 10.0, 0.0, 0.0]));
+        lamp.edit.set(Some(turned));
+        assert_eq!(lamp.place(), CeLightPlace { position: [10.0, 1.0, 0.0], forward: [0.0, 1.0, 0.0], up: [0.0, 0.0, 1.0] });
+        let (rows, _) = lamp.point_rows(0.0).expect("lit");
+        assert_eq!(([rows[0][0], rows[0][1], rows[0][2]], [rows[1][0], rows[1][1], rows[1][2]]), ([10.0, 1.0, 0.0], [0.0, 1.0, 0.0]));
+        lamp.edit.set(Some(ObjectEdit::Gone));
+        assert!(!lamp.present() && lamp.point_rows(0.0).is_none() && lamp.radius(0.0) == 0.0);
+        lamp.edit.set(None);
+        assert_eq!(lamp.place(), placed);
+        let later = lamp.after(Some(turned));
+        assert_eq!((later.place().position, lamp.place()), ([10.0, 1.0, 0.0], placed), "the light shown stays");
+        assert!(matches!(lamp.after(None), Cow::Borrowed(_)));
     }
 
     /// The change colour tints by the bounds' alphas: none at alpha 0
@@ -374,25 +506,35 @@ mod tests {
         let mut own = light([0.0, 1.0, 1.0, 1.0], 10.0);
         own.object = 7;
         own.definition.dont_light_own_object = true;
-        let rows = ce_object_point_lights(&[dim.clone(), far, near.clone(), own.clone()], 7, [0.0; 3], 0.5, 0.0);
+        let shown = HiddenObjects::default();
+        let rows = ce_object_point_lights(&[dim.clone(), far, near.clone(), own.clone()], 7, [0.0; 3], 0.5, 0.0, &shown).rows();
         assert_eq!(rows[0][..3], [1.0, 0.0, 0.0], "the dim one, found first, keeps slot 0");
         assert_eq!(rows[3][..3], [2.0, 0.0, 0.0], "then the bright one");
         assert_eq!(rows[3][3], 0.01, "1 / r²");
         // The control: for another object its own light counts.
-        let other = ce_object_point_lights(&[dim.clone(), own.clone()], 3, [0.0; 3], 0.5, 0.0);
+        let other = ce_object_point_lights(&[dim.clone(), own.clone()], 3, [0.0; 3], 0.5, 0.0, &shown).rows();
         assert_eq!(other[0][..3], [1.0, 0.0, 0.0]);
         assert_eq!(other[3][..3], [0.0, 0.0, 0.0]);
         assert_eq!(other[3][3], 0.01);
         assert_eq!(other[5][..3], [1.0, 1.0, 1.0]);
         // A third light that scores higher replaces the lowest slot (dim's);
         // one scoring lower than both is dropped.
-        let third = ce_object_point_lights(&[dim.clone(), near.clone(), own], 3, [0.0; 3], 0.5, 0.0);
+        let hidden = HiddenObjects::default();
+        let lights = ce_object_point_lights(&[dim.clone(), near.clone(), own], 3, [0.0; 3], 0.5, 0.0, &hidden);
+        let third = lights.rows();
         assert_eq!(third[0][..3], [0.0, 0.0, 0.0], "own replaced dim in slot 0");
         assert_eq!(third[3][..3], [2.0, 0.0, 0.0]);
+        // With that light's object hidden, dim keeps its slot.
+        hidden.set(std::collections::HashSet::from([7]));
+        let without = lights.rows();
+        assert_eq!(without[0][..3], [1.0, 0.0, 0.0]);
+        assert_eq!(without[3][..3], [2.0, 0.0, 0.0]);
+        hidden.set(std::collections::HashSet::new());
+        assert_eq!(lights.rows(), third, "shown again");
         let mut dimmer = dim.clone();
         dimmer.definition.color_lower = [0.0, 0.1, 0.1, 0.1];
         dimmer.definition.color_upper = [0.0, 0.1, 0.1, 0.1];
-        let kept = ce_object_point_lights(&[near, dim, dimmer], 7, [0.0; 3], 0.5, 0.0);
+        let kept = ce_object_point_lights(&[near, dim, dimmer], 7, [0.0; 3], 0.5, 0.0, &shown).rows();
         assert_eq!(kept[0][..3], [2.0, 0.0, 0.0]);
         assert_eq!(kept[3][..3], [1.0, 0.0, 0.0], "the dimmer third is dropped");
     }

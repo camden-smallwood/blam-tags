@@ -66,6 +66,9 @@ pub struct InstanceExtra {
     /// 0.4, 2 and 3 budget 24, 4 and 5 budget 0, 5 also fixes the imposter
     /// distance (`structure_instance_groups_halo4`).
     pub imposter_policy: i8,
+    /// Authored transition distance after prefab overrides, before the
+    /// group builder fills in its runtime default on `InstanceInfo`.
+    pub authored_imposter_transition_distance: f32,
     /// `Light Channels` (+56).
     pub light_channels: u32,
     /// `lightmap resolution scale` (+140).
@@ -262,6 +265,7 @@ fn extra_of(s: &TagStruct<'_>) -> InstanceExtra {
         raw_flags: int(s, "flags") as u16,
         pathfinding_policy: int(s, "pathfinding policy") as i8,
         imposter_policy: int(s, "imposter policy") as i8,
+        authored_imposter_transition_distance: s.read_real("imposter transition complete distance").unwrap_or(0.0),
         light_channels: int(s, "Light Channels") as u32,
         lightmap_resolution_scale: s.read_real("lightmap resolution scale").unwrap_or(1.0),
         imposter_brightness: s.read_real("imposter brightness").unwrap_or(0.0),
@@ -612,7 +616,9 @@ impl Builder<'_> {
                 extra.lightmap_resolution_scale = r.read_real("override lightmap resolution scale").unwrap_or(0.0);
             }
             if policy_mask & 0x10 != 0 {
-                info.imposter_transition_distance = r.read_real("override imposter transition distance").unwrap_or(0.0);
+                let distance = r.read_real("override imposter transition distance").unwrap_or(0.0);
+                info.imposter_transition_distance = distance;
+                extra.authored_imposter_transition_distance = distance;
             }
             if policy_mask & 0x40 != 0 {
                 extra.imposter_brightness = r.read_real("override imposter brightness").unwrap_or(0.0);

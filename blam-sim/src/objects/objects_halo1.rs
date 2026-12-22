@@ -295,11 +295,14 @@ pub fn load_ce_object(
     let mut object = LoadedObject::new(format!("{reference}.gbxmodel"), preview, Vec::new());
     object.ce.picks = Some(picks);
     object.ce.marker_picks = Some(marker_picks);
-    // Game Shaders' alone (`TagLoader::game_shaders`).
+    // Standalone vehicle sound also consumes the root's function outputs,
+    // even in an unshaded view.
     if reader.game_shaders() {
         object.change_colors = feature(&mut notes, "its change colors", || {
             read_change_colors(model_tag)
         });
+    }
+    if reader.game_shaders() || model_tag.header.group_tag == u32::from_be_bytes(*b"vehi") {
         object.ce.functions = feature(&mut notes, "its functions", || {
             read_ce_object_functions(model_tag)
         });

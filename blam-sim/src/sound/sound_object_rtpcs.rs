@@ -195,18 +195,39 @@ pub struct ObjectRtpc {
     /// placement's variant and device state), whatever its activity; 0 when
     /// nothing answers it.
     pub rest: f32,
+    /// Its magnitude once the host says it is inactive: 0, unless it is
+    /// inactive at rest and still exports one (`rest`).
+    pub inactive: f32,
 }
 
 /// `object_get_function_value`'s constant names (H4 `0x140E43910`: the
 /// empty id and id 680 give 1 and report active; id 681 gives 0), checked
 /// before the object's own functions and the host's (also the
 /// sweeteners' source, [`crate::sound::sound_object_sweeteners`]).
-pub(crate) fn constant_value(function: &str) -> Option<f32> {
+fn constant_value(function: &str) -> Option<f32> {
     match function {
         "" | "one" => Some(1.0),
         "zero" => Some(0.0),
         _ => None,
     }
+}
+
+/// A row's planned magnitudes: its function at rest, and once inactive.
+/// The producer reads the magnitude whatever its activity, and an inactive
+/// function's is 0 unless its definition exports it all the same (Halo 4
+/// Sapien `0x14120DE40`, definition flag `0x10`), which a function that is
+/// inactive at rest shows by its rest magnitude.
+pub(crate) fn planned_values(function: &str, rest: impl Fn(&str) -> Option<(f32, bool)>) -> (f32, f32) {
+    let (value, active) = constant_value(function).map(|v| (v, true)).or_else(|| rest(function)).unwrap_or((0.0, false));
+    let value = if value.is_finite() { value } else { 0.0 };
+    (value, if active { 0.0 } else { value })
+}
+
+/// The magnitude of `function` this update: a constant name's constant,
+/// else the host's value, `inactive` when the host says it is inactive (a
+/// non-finite value), or `rest` when the host gives none.
+pub(crate) fn live_value(function: &str, rest: f32, inactive: f32, functions: &HashMap<String, f32>) -> f32 {
+    constant_value(function).unwrap_or_else(|| functions.get(function).map_or(rest, |v| if v.is_finite() { *v } else { inactive }))
 }
 
 /// The planned rows of an owner of type `kind` (`None`: not an object type
@@ -227,8 +248,8 @@ pub fn plan_object_rtpcs(rows: &ObjectRtpcRows, kind: Option<ObjectType>, rest: 
             } else {
                 return None;
             };
-            let value = constant_value(&r.function).or_else(|| rest(&r.function).map(|(v, _active)| v)).unwrap_or(0.0);
-            Some(ObjectRtpc { row: r.row, target, function: r.function.clone(), name: r.name.clone(), parameter: wwise_short_id(&r.name), rest: if value.is_finite() { value } else { 0.0 } })
+            let (rest, inactive) = planned_values(&r.function, &rest);
+            Some(ObjectRtpc { row: r.row, target, function: r.function.clone(), name: r.name.clone(), parameter: wwise_short_id(&r.name), rest, inactive })
         })
         .collect()
 }
@@ -256,12 +277,6 @@ pub struct ObjectRtpcState {
     sent: HashMap<(OwnerId, u16, u32), f32>,
 }
 
-/// A row's value this update: a constant name's constant, else the host's
-/// value for the function, else its rest value.
-fn row_value(row: &ObjectRtpc, functions: &HashMap<String, f32>) -> f32 {
-    constant_value(&row.function).or_else(|| functions.get(&row.function).copied().filter(|v| v.is_finite())).unwrap_or(row.rest)
-}
-
 /// One update of every present owner's rows: the `SetGameParameter` ops to
 /// send (0 ms ramp, H4 `0x14034B8B0`), each with the attachment it is aimed
 /// at. A row whose target is not live sends nothing and is forgotten, so it
@@ -280,7 +295,7 @@ pub fn object_rtpc_ops<'a>(state: &mut ObjectRtpcState, owners: impl IntoIterato
                 continue;
             }
             let key = (owner.id, row.row, row.parameter);
-            let value = row_value(row, owner.functions);
+            let value = live_value(&row.function, row.rest, row.inactive, owner.functions);
             seen.insert(key);
             if state.sent.get(&key).is_some_and(|v| v.to_bits() == value.to_bits()) {
                 continue;
@@ -429,12 +444,17 @@ mod tests {
         let again = object_rtpc_ops(&mut state, [RtpcOwner { id: a, rows: &planned, functions: &supplied, live_attachments: &[0, 9], has_emitter: true }, RtpcOwner { id: b, rows: &planned, functions: &none, live_attachments: &[0], has_emitter: true }]);
         assert!(again.is_empty());
         supplied.insert("body_vitality".to_owned(), 0.1);
-        // A withdrawn (NaN) value falls back to the rest value.
+        // Inactive (NaN), as it is at rest: the magnitude it has there.
         supplied.insert("engine_audio".to_owned(), f32::NAN);
         let changed = object_rtpc_ops(&mut state, [RtpcOwner { id: a, rows: &planned, functions: &supplied, live_attachments: &[0, 9], has_emitter: true }]);
         assert_eq!(changed.len(), 2);
         assert!(matches!(changed[0].1, SoundOp::SetGameParameter { value, .. } if value == 0.25));
         assert!(matches!(changed[1].1, SoundOp::SetGameParameter { value, .. } if value == 0.1));
+        // Inactive though it is active at rest: 0, not the rest value.
+        supplied.insert("body_vitality".to_owned(), f32::NAN);
+        let off = object_rtpc_ops(&mut state, [RtpcOwner { id: a, rows: &planned, functions: &supplied, live_attachments: &[0, 9], has_emitter: true }]);
+        assert_eq!(off.len(), 1);
+        assert!(matches!(off[0].1, SoundOp::SetGameParameter { value, .. } if value == 0.0));
     }
 
     #[test]

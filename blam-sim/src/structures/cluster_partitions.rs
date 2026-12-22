@@ -154,7 +154,8 @@ pub fn engine_point(p: [f32; 3]) -> RealPoint3d {
 /// `cluster_partition_reconnect`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectLocationRetry {
-    /// Halo 2: at the object's position (MCC halo2_tag_test `0x8733E0`:
+    /// Halo CE and Halo 2: at the object's position (MCC haloce_tag_test
+    /// `0x8059F0` and halo2_tag_test `0x8733E0`:
     /// `scenario_location_from_point(object->bounding_sphere_center)`, and
     /// on no cluster again from the position `object_set_position` stores).
     /// An elevator whose sphere centre sinks into the floor under it is
@@ -168,7 +169,18 @@ pub enum ObjectLocationRetry {
 impl ObjectLocationRetry {
     /// The rule `game`'s `object_reconnect_to_map` follows.
     pub fn for_game(game: GameId) -> Self {
-        if game == GameId::Halo2 { ObjectLocationRetry::Position } else { ObjectLocationRetry::SoftSurfaceSink }
+        match game {
+            GameId::HaloCe | GameId::Halo2 => ObjectLocationRetry::Position,
+            _ => ObjectLocationRetry::SoftSurfaceSink,
+        }
+    }
+
+    /// Whether the games with this rule also look for a new object where its
+    /// sphere touches the structure (`object_find_initial_location`: Halo 3
+    /// Sapien `0x14094B5E0`, ODST Sapien `0x1409E6A30`, Reach and Halo 4).
+    /// Halo CE and Halo 2 have no such step.
+    pub fn finds_by_contact(self) -> bool {
+        self == ObjectLocationRetry::SoftSurfaceSink
     }
 
     /// The cluster an object with this sphere `centre` and `position` is
@@ -179,6 +191,25 @@ impl ObjectLocationRetry {
             ObjectLocationRetry::SoftSurfaceSink => locate([centre[0], centre[1], centre[2] + SOFT_SURFACE_MAXIMUM_SINK]),
         })
     }
+}
+
+/// The cluster an object's stored location names: what `object_get_location`
+/// answers for it, and where its attached lights are looked for. By `retry`'s
+/// rule over the sphere's centre and the object's `position`; with `contact`
+/// (a sphere's contact cluster, `objects::objects::sphere_contact_cluster`)
+/// first as `object_find_initial_location` finds a new object: the centre,
+/// else where the sphere touches the structure, else the position.
+pub fn object_stored_location(
+    retry: ObjectLocationRetry,
+    contact: Option<&dyn Fn([f32; 3], f32) -> Option<ClusterReference>>,
+    locate: &dyn Fn([f32; 3]) -> Option<ClusterReference>,
+    sphere: &BoundingSphere,
+    position: [f32; 3],
+) -> Option<ClusterReference> {
+    let initial = contact.and_then(|contact| {
+        locate(sphere.center).or_else(|| contact(sphere.center, sphere.radius)).or_else(|| locate(position))
+    });
+    initial.or_else(|| retry.locate(locate, sphere.center, position))
 }
 
 /// Which clusters list each object's instances.
@@ -224,16 +255,10 @@ pub struct ObjectGroup {
 }
 
 /// Locate and list each of `groups` (`object_reconnect_to_map` →
-/// `cluster_partition_reconnect`): `locate` gives the cluster holding a
-/// point (retried as `retry` says), and `reach(start, centre, radius, max)`
+/// `cluster_partition_reconnect`): each starts from its
+/// [`object_stored_location`], and `reach(start, centre, radius, max)` gives
 /// the clusters the sphere reaches from there, at most
 /// [`MAXIMUM_CLUSTERS_PER_OBJECT`].
-///
-/// With `contact` (a sphere's contact cluster,
-/// `objects::objects::sphere_contact_cluster`), Halo 3's rule: a group is
-/// first located as `object_find_initial_location` (`0x14094B5E0`) does,
-/// before `retry`: the sphere's centre, else where the sphere touches the
-/// structure, else the position.
 pub fn partition_object_groups(
     groups: Vec<ObjectGroup>,
     retry: ObjectLocationRetry,
@@ -243,10 +268,7 @@ pub fn partition_object_groups(
 ) -> ObjectPartition {
     let mut out = ObjectPartition { objects: groups.len(), ..ObjectPartition::default() };
     for ObjectGroup { sphere, position, instances } in groups {
-        let initial = contact.and_then(|contact| {
-            locate(sphere.center).or_else(|| contact(sphere.center, sphere.radius)).or_else(|| locate(position))
-        });
-        let Some(start) = initial.or_else(|| retry.locate(locate, sphere.center, position)) else {
+        let Some(start) = object_stored_location(retry, contact, locate, &sphere, position) else {
             out.outside += 1;
             continue;
         };
@@ -300,5 +322,56 @@ mod tests {
         assert!(!sphere_intersects_cluster_portal(&p, at(5.0, 0.0, 3.5), 1.0));
         // Beside it by less than the circle.
         assert!(sphere_intersects_cluster_portal(&p, at(5.0, 0.0, 1.5), 1.0));
+    }
+
+    /// Where each game finds an object, best place first: each place is a
+    /// cluster of its own, and taking the first away leaves the next, until
+    /// the object is nowhere. A game that never looks at a place does not
+    /// find an object that is only there.
+    #[test]
+    fn each_game_finds_an_object_in_its_own_order() {
+        const CENTRE: u16 = 1;
+        const POSITION: u16 = 2;
+        const RAISED: u16 = 3;
+        const TOUCHED: u16 = 4;
+        let sphere = BoundingSphere { center: [0.0; 3], radius: 2.0 };
+        let position = [0.0, 0.0, 10.0];
+        let find = |game: GameId, holds: &[u16]| {
+            let at = |cluster: u16| holds.contains(&cluster).then_some(ClusterReference { bsp: 0, cluster });
+            let locate = |p: [f32; 3]| {
+                at(if p == sphere.center {
+                    CENTRE
+                } else if p == position {
+                    POSITION
+                } else {
+                    assert_eq!(p, [0.0, 0.0, SOFT_SURFACE_MAXIMUM_SINK], "{game:?}");
+                    RAISED
+                })
+            };
+            let contact = |centre: [f32; 3], radius: f32| {
+                assert_eq!((centre, radius), (sphere.center, sphere.radius), "{game:?}");
+                at(TOUCHED)
+            };
+            let retry = ObjectLocationRetry::for_game(game);
+            let contact = retry.finds_by_contact().then_some(&contact as &dyn Fn([f32; 3], f32) -> Option<ClusterReference>);
+            object_stored_location(retry, contact, &locate, &sphere, position).map(|found| found.cluster)
+        };
+        let gen3: &[u16] = &[CENTRE, TOUCHED, POSITION, RAISED];
+        for (game, order) in [
+            (GameId::HaloCe, &[CENTRE, POSITION][..]),
+            (GameId::Halo2, &[CENTRE, POSITION]),
+            (GameId::Halo3, gen3),
+            (GameId::Halo3Odst, gen3),
+            (GameId::HaloReach, gen3),
+            (GameId::Halo4, gen3),
+            (GameId::Halo2Amp, gen3),
+        ] {
+            let mut holds = vec![CENTRE, POSITION, RAISED, TOUCHED];
+            for &next in order {
+                assert_eq!(find(game, &holds), Some(next), "{game:?} with {holds:?}");
+                holds.retain(|&place| place != next);
+            }
+            assert_eq!(find(game, &holds), None, "{game:?} looks nowhere else");
+        }
     }
 }

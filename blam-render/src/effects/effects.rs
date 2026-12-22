@@ -157,6 +157,15 @@ pub fn add_part(scene: &mut Scene, mesh: MeshDesc, cluster: Option<(u8, u16)>) -
     scene.instances.len() as u32 - 1
 }
 
+/// [`add_part`] for an effect of the object `created` (its `Level::objects`
+/// index), so that it stops drawing with the object; `None`: no object
+/// started it (weather, a flag's effect, a preview's).
+pub fn add_effect_part(scene: &mut Scene, mesh: MeshDesc, cluster: Option<(u8, u16)>, created: Option<u32>) -> u32 {
+    let instance = add_part(scene, mesh, cluster);
+    scene.instances[instance as usize].pick = created.map_or(PickId::NONE, PickId::effect);
+    instance
+}
+
 /// Six views of `origin`, each from six units off along one axis, looking
 /// at it.
 fn probe_frames(origin: [f32; 3]) -> Vec<ViewFrame> {
@@ -187,13 +196,11 @@ struct FeedState {
     set: ParticleSet,
     view: Option<View>,
     parts: Vec<StorageData>,
-    /// Corners and triangles at the last view.
-    counts: (usize, usize),
 }
 
 impl SetFeed {
     pub fn new(set: ParticleSet) -> Self {
-        Self { state: Mutex::new(FeedState { set, view: None, parts: Vec::new(), counts: (0, 0) }) }
+        Self { state: Mutex::new(FeedState { set, view: None, parts: Vec::new() }) }
     }
 
     /// The set's quads for `view`, kept for the next ask from the same view.
@@ -205,9 +212,16 @@ impl SetFeed {
         if state.set.follows_camera {
             state.set.follow_camera(view);
         }
-        let quads = state.set.quads(&frame);
-        state.counts = (quads.len(), quads.iter().map(|q| q.corners.len() / 3).sum());
-        state.parts = quads.iter().map(|q| StorageData::new(Arc::from(pack_corners(&q.corners)))).collect();
+        let pack = |q: &SystemQuads| StorageData::new(Arc::from(pack_corners(&q.corners)));
+        if crate::render::render::frame_caches_off("campaign_effects") {
+            let quads = state.set.quads(&frame);
+            state.parts = quads.iter().map(pack).collect();
+        } else {
+            let FeedState { set, parts, .. } = state;
+            parts.clear();
+            parts.reserve(set.len());
+            set.each_quad(&frame, false, |quad| parts.push(pack(&quad)));
+        }
         state.view = Some(*view);
     }
 
@@ -257,6 +271,16 @@ impl SetFeed {
         }
     }
 
+    /// Reach's exposure stops for the view to come ([`ParticleSet::stops`]),
+    /// dropping the quads kept at others: their colours carry the exposure.
+    pub fn set_exposure_stops(&self, stops: f32) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.set.stops != stops {
+            state.set.stops = stops;
+            state.view = None;
+        }
+    }
+
     /// Reach's particle fog for the view to come
     /// ([`ParticleSet::reach_fog`]).
     pub fn set_reach_fog(&self, fog: Option<crate::effects::particle_emitter::ReachParticleFog>) {
@@ -280,6 +304,10 @@ impl CornerFeed for SetFeed {
 
     fn illum_exposure(&self) -> Option<f32> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).set.exposure.map(|[_, illum]| illum)
+    }
+
+    fn exposure_stops(&self) -> Option<f32> {
+        Some(self.state.lock().unwrap_or_else(PoisonError::into_inner).set.stops)
     }
 
     fn reach_fog(&self) -> Option<crate::effects::particle_emitter::ReachParticleFog> {
@@ -380,7 +408,7 @@ impl EffectsLayer {
             }).collect();
             let looks = set.looks();
             let places: Vec<([f32; 3], f32)> = (0..set.len()).map(|index| set.sort_place(index)).collect();
-            let (lighting, stops, origin) = (set.lighting, set.stops, set.origin());
+            let (lighting, stops, origin, object) = (set.lighting, set.stops, set.origin(), set.object);
             let feed = Arc::new(SetFeed::new(set));
             let mut own_instances = Vec::new();
             let mut own_systems = Vec::new();
@@ -414,7 +442,7 @@ impl EffectsLayer {
                 scene.materials.push(MaterialEntry { passes: Arc::new(material) });
                 let material = MaterialId(scene.materials.len() as u32 - 1);
                 let mesh = placeholder_mesh(capacity, material, place, reach_of(&quad.corners, origin));
-                let instance = add_part(scene, mesh, None);
+                let instance = add_effect_part(scene, mesh, None, object);
                 layer.instances.push(instance);
                 own_instances.push(instance);
                 own_systems.push(quad.system);
@@ -449,7 +477,7 @@ impl EffectsLayer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use blam_tags::render_method::AlphaBlendMode;
     use blam_sim::camera::flying_camera::FlyingCamera;
@@ -460,6 +488,17 @@ mod tests {
     use crate::render::render::plan_frame;
     use blam_sim::effects::particles::SpriteShader;
     use blam_tags::math::RealPoint3d;
+
+    /// Particles of objects 0 and 1 and of no object, attached to `scene`:
+    /// their draws, in that order.
+    pub(crate) fn particles_of_objects(scene: &mut Scene) -> Vec<u32> {
+        let sets = [Some(0), Some(1), None].map(|object| {
+            let mut set = ParticleSet::new("hiding".into(), vec![Arc::new(odst_burst(None))], IDENTITY_TRANSFORM);
+            set.object = object;
+            set
+        });
+        EffectsLayer::attach(sets.into(), scene, &burst_view(10.0), None).instances
+    }
 
     /// Room for twice the corners, in whole triangles; none for none.
     #[test]
@@ -539,7 +578,7 @@ mod tests {
             rotation_rate: fixed(0.0),
             size: fixed(1.0),
             scale: fixed(1.0),
-            tint: fixed(1.0),
+            tint: ParticleProperty::fixed_color(0xFFFF_FFFF).unwrap(),
             alpha: fixed(1.0),
             black_point: fixed(0.0),
             physics: None,
@@ -563,6 +602,7 @@ mod tests {
         let look = Arc::get_mut(&mut system.look).unwrap();
         look.corner = [-0.5, -0.5, 1.0, 1.0];
         look.frames.push([0.0, 0.0, 1.0, 1.0]);
+        look.color = ParticleProperty::fixed_color(0xFFFF_FFFF).unwrap();
         system
     }
 
@@ -618,6 +658,83 @@ mod tests {
         }
         assert!(layer.feeds[0].corners(0, &draw).bytes.is_empty());
         assert!(!layer.feeds[1].corners(0, &draw).bytes.is_empty(), "installing the throttle after pre-roll leaves the old particles");
+    }
+
+    #[test]
+    fn streamed_particle_storage_matches_collected_quads() {
+        let view = burst_view(10.0);
+        let mut set = ParticleSet::new(
+            "particle storage control".into(),
+            vec![Arc::new(odst_burst(None)), Arc::new(odst_burst(None))],
+            IDENTITY_TRANSFORM,
+        );
+        set.advance_to(2.0, view.position);
+        set.set_shown(&[true, false]);
+        let frame = view_frame_of(&view);
+        let expected: Vec<_> = set.quads(&frame).iter().map(|quad| pack_corners(&quad.corners)).collect();
+        assert!(!expected[0].is_empty());
+        assert!(expected[1].is_empty());
+        let mut streamed = Vec::new();
+        set.each_quad(&frame, false, |quad| streamed.push(pack_corners(&quad.corners)));
+        assert_eq!(streamed, expected);
+    }
+
+    /// Reach's particles stand at the view's exposure stops, not at those
+    /// the set was loaded with: a still view's quads are built again in the
+    /// new colour, and the light the material adds moves with them. The
+    /// control: Halo 3's look takes no stops.
+    #[test]
+    fn reach_particles_follow_the_views_exposure_stops() {
+        use blam_sim::render::render_exposure::{stops_alt_exposure, stops_exposure};
+        use crate::effects::particle_emitter::particle_block;
+        use crate::render::render_mesh::MeshId;
+        use crate::render_methods::render_method_submit::VertexKind;
+
+        const LOADED: f32 = 0.0;
+        const VIEWED: f32 = 3.0;
+        let view = burst_view(10.0);
+        let frame = view_frame_of(&view);
+        // The first corner's red, the corners the card reads and the
+        // material's block, at the loaded stops and then at the view's.
+        let drawn = |reach: bool, blend: AlphaBlendMode| {
+            let mut system = odst_burst(None);
+            let shader = Arc::new(SpriteShader { add: [1.0, 0.5, 0.25], add_at_illum: reach, ..SpriteShader::plain(blend) });
+            let look = Arc::get_mut(&mut system.look).unwrap();
+            look.exposed = true;
+            look.later_look = reach;
+            look.shader = Arc::clone(&shader);
+            let mut set = ParticleSet::new("exposure".into(), vec![Arc::new(system)], IDENTITY_TRANSFORM);
+            set.stops = LOADED;
+            set.advance_to(2.0, view.position);
+            let mut scene = Scene::default();
+            let layer = EffectsLayer::attach(vec![set], &mut scene, &view, None);
+            let feed = &layer.feeds[0];
+            let material = &scene.materials[0].passes;
+            let pass = material.pass(PARTICLE_ENTRY, VertexKind::World).expect("the sprite draws");
+            [LOADED, VIEWED].map(|stops| {
+                feed.set_exposure_stops(stops);
+                let context = crate::render_methods::render_method_submit::DrawContext {
+                    stage: "particles", view: &view, scene: &scene, instance: 0, instances: &[0], mesh: MeshId(0), part: 0, pass: &pass,
+                };
+                let block = material.draw_uniforms(PARTICLE_ENTRY, &context);
+                assert_eq!(block, particle_block(&shader, &[[0.0; 4]; 10], stops, false, &view), "Reach {reach}, {stops} stops: the added light");
+                let red = feed.with_set(|set| set.quads(&frame)[0].corners[0].color[0]);
+                (red, feed.corners(0, &view).bytes, block)
+            })
+        };
+        for (blend, exposure) in [
+            (AlphaBlendMode::AlphaBlend, [LOADED, VIEWED].map(|stops| stops_exposure(stops)[0])),
+            (AlphaBlendMode::Additive, [LOADED, VIEWED].map(|stops| stops_alt_exposure(stops)[1])),
+        ] {
+            let [loaded, viewed] = drawn(true, blend);
+            assert!(loaded.0 > 0.0, "{blend:?}: the sprite has a colour");
+            let (ratio, expected) = (viewed.0 / loaded.0, exposure[1] / exposure[0]);
+            assert!((ratio - expected).abs() < 1e-3 * expected, "{blend:?}: {ratio} against the exposure's {expected}");
+            assert_ne!(viewed.1, loaded.1, "{blend:?}: the still view's quads are built again");
+            assert_ne!(viewed.2, loaded.2, "{blend:?}: and the added light moves");
+            let [loaded, viewed] = drawn(false, blend);
+            assert_eq!(viewed, loaded, "{blend:?}: control, Halo 3's look");
+        }
     }
 
     struct Fixed;

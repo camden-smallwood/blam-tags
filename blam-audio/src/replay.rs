@@ -103,6 +103,11 @@ impl TraceOp {
                 t.request = Some(request.to_string());
                 t.detail = format!("{gain_db} dB over {ramp_ms} ms");
             }
+            SoundOp::CrossfadeHaloCePitch { request, outgoing } => {
+                t.kind = "CrossfadeHaloCePitch".into();
+                t.request = Some(request.to_string());
+                t.detail = format!("from {outgoing}");
+            }
             SoundOp::RestartHalo2BodyFade { request, at, fade_ms } => {
                 t.kind = "RestartHalo2BodyFade".into();
                 t.request = Some(request.to_string());

@@ -110,6 +110,8 @@ pub struct AttachedVariant {
     pub variant: Option<ModelVariant>,
     /// What that variant's instance group chooses of the placements.
     pub instances: u128,
+    /// Halo 2: how that variant orders its regions among the transparents.
+    pub region_sort_orders: crate::models::model_definitions_halo2::RegionSortOrders,
 }
 
 impl AttachedVariant {
@@ -134,9 +136,11 @@ impl AttachedVariant {
                     .copied()
             })
             .unwrap_or(0);
+        let sort_orders = crate::models::model_definitions_halo2::region_sort_orders(model);
         Self {
             variant: index.map(|index| variants[index].clone()),
             instances,
+            region_sort_orders: index.and_then(|index| sort_orders.get(index).cloned()).unwrap_or_default(),
         }
     }
 
@@ -242,12 +246,14 @@ pub fn merge_attached(
         }
         batch.index_start += index_base;
         batch.material_index = batch.material_index.saturating_add(material_base);
-        batch.region_name = label(&batch.region_name);
-        // Moved and bound as its vertices are.
+        // Moved and bound as its vertices are, and ordered by its own variant.
         if let Some(sort) = &mut batch.sort_position {
             sort.point = attach_point(&parent, &child, sort.point);
             sort.node = node;
+            let order = variant.and_then(|variant| variant.region_sort_orders.get(&batch.region_name));
+            sort.farther += order.copied().unwrap_or(0.0);
         }
+        batch.region_name = label(&batch.region_name);
         preview.batches.push(batch);
     }
     for mut region in other.regions {
@@ -258,7 +264,7 @@ pub fn merge_attached(
 
 #[cfg(test)]
 mod tests {
-    use crate::models::models::RenderModelMaterial;
+    use crate::models::models::{BatchSortPosition, RenderModelMaterial};
     use crate::models::render_model_markers::RenderModelPreviewRegion;
     use crate::models::models::RenderModelVertex;
     use super::*;
@@ -297,4 +303,22 @@ mod tests {
         assert_eq!(preview.vertices[3].node_weights, [1.0, 0.0, 0.0, 0.0]);
     }
 
+    /// An attached object's parts sort where its marker puts it, on the node
+    /// that carries it, in the order its own variant gives its regions.
+    #[test]
+    fn an_attached_parts_sort_point_moves_to_its_parent() {
+        let sort = |farther| Some(BatchSortPosition { point: [1.0, 0.0, 0.0], node: 7, farther });
+        let batch = |region: &str| RenderModelBatch { region_name: region.to_owned(), sort_position: sort(0.1), ..Default::default() };
+        let other = LoadedRenderModel { batches: vec![batch("body"), batch("glass")], ..Default::default() };
+        let chosen = AttachedVariant {
+            variant: None,
+            instances: 0,
+            region_sort_orders: [("glass".to_owned(), 0.5)].into(),
+        };
+        let mut preview = LoadedRenderModel::default();
+        merge_attached(&mut preview, other, MarkerFrame::TURNED_FOR_TEST, MarkerFrame::ORIGIN, 1, "gun", Some(&chosen));
+        let sorts: Vec<_> = preview.batches.iter().map(|batch| batch.sort_position).collect();
+        let at = |farther| Some(BatchSortPosition { point: [2.0, 1.0, 0.0], node: 3, farther });
+        assert_eq!(sorts, [at(0.1), at(0.1 + 0.5)]);
+    }
 }

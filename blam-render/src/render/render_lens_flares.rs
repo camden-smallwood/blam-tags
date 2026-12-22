@@ -10,15 +10,14 @@
 //! effects objects' attachments start (`effect_generate_lens_flares`, Ares
 //! `effects/effects.cpp:5882`), as Ares' three `lens_flares_create` callers
 //! submit them. An object attachment's flare takes its primary × secondary
-//! scale, each named one the object's function at rest (inactive: 0; Ares
+//! scale, each named one the object's function (inactive: 0; Ares
 //! `render_objects.cpp:1805-1835`), and is created only when that is above
 //! 0; an effect attachment starts when its primary scale is empty or active
 //! (`attachments_update`, Ares `objects.cpp:10606`), and its flares take the
 //! effect's scales where the part says so (`effect_generate_lens_flares`).
 //!
 //! Occlusion (E-6.2): the game draws a camera-facing quad at the flare
-//! (radius ÷ `2^occlusion inner radius scale`, pushed `occlusion offset
-//! distance` toward the viewer or along the marker's forward) against the
+//! (`H4LensFlare::occlusion_patch`, by the game's own rules) against the
 //! depth buffer and counts the pixels that pass; `visible = clamp(pixels /
 //! expected, 0, 1)`, drawn when above 0.05, through the flare's `falloff
 //! function`; `expected` is the patch's whole rectangle, not clipped to the
@@ -31,9 +30,9 @@
 //! the same frame's, unsmoothed. Depth here is reversed: a tap passes when
 //! the flare's depth is at least the scene's.
 //!
-//! Not done: drawing the reflections (explicit shader 46, the 156-byte
-//! reflection walk with opacity feedback), the flare's distance and angle
-//! fades on the patch, and `rotate occlusion testing box`.
+//! Every reflection the game draws is one quad of the pass the gen3 games
+//! share (`render_lens_flares_halo4`), from the one count of its flare
+//! (H3 Sapien 0x140836330, ODST 0x1408C3900, Reach 0x140B93860).
 //!
 //! Lens flare occlusion for a still view, shared by every game's flare
 //! layer (package G-FL).
@@ -72,10 +71,6 @@
 //! depth is at least the scene's (the games' `GREATEREQUAL` on their own
 //! reversed buffers, `LESSEQUAL` on a forward one).
 
-#[cfg(test)]
-use std::borrow::Cow;
-use crate::rasterizer::rasterizer_vertex_definitions::position_texcoord_layout;
-
 use blam_sim::scenario::scenario_zone_state::Level;
 use blam_sim::tag_files::BackendTags;
 use blam_tags::math::periodic_functions::transition_function_evaluate;
@@ -83,27 +78,27 @@ use blam_tags::math::periodic_functions::transition_function_evaluate;
 use crate::gpu_particle::light_volume_gpu::LevelFlights;
 use blam_sim::objects::lights::Halo3Lights;
 use crate::render::render_scene::InstanceMotion;
+use std::borrow::Cow;
 use std::sync::Arc;
 use crate::render::render_objects::Halo3LevelObjects;
-use blam_sim::render::render_lens_flares::{FlareOffset, FlareOwner, FlareSource, Halo3FlareTag, Halo3Flares, MAX_FLARES};
-use blam_sim::effects::lens_flares_gen3::MINIMUM_VISIBLE;
-use blam_tags::math::real_math::{dot, unit_or_unchanged};
+use blam_sim::effects::lens_flares_halo4::H4LensFlare;
+use blam_sim::objects::object_functions::FunctionValues;
+use blam_sim::objects::object_functions::live::NamedFunctions;
+use blam_sim::render::render_lens_flares::{FlareMap, FlareOwner, FlareSource, Halo3FlareTag, Halo3Flares, LiveFlare};
+use blam_sim::render::render_lens_flares_halo4::H4FlareInput;
+use blam_tags::math::real_math::{dot, length, unit_or_unchanged};
 use blam_sim::render::render_view::View;
 
-#[cfg(test)]
-use crate::rasterizer::rasterizer::Gpu;
-#[cfg(test)]
-use crate::rasterizer::rasterizer_textures::GpuTexture;
-#[cfg(test)]
-use crate::rasterizer::rasterizer_errors::with_error_scope;
-#[cfg(test)]
-use blam_tags::math::real_math::BoundingSphere;
+mod object;
+pub(crate) use object::Gen3ObjectFlares;
+pub use object::Halo3ObjectFlares;
 
-/// Taps a side: N×N per patch.
-pub const RESOLVE_TAPS: u32 = 16;
-/// The resolve target's format: a texel per flare (fraction, share of taps
-/// on screen, passed taps, 1).
-pub const RESOLVE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+/// The resolve target's format: a texel per flare (share, passed taps, all
+/// taps, 1), as `flare_counts_wgsl` reads it.
+pub const RESOLVE_FORMAT: wgpu::TextureFormat = crate::rasterizer::rasterizer_occlusion_queries::RESULT_FORMAT;
+/// The resolve target's texels: one for each of a level's flares, more than
+/// the 256 the game draws in a frame (`lens_flares_create`'s table).
+pub const LEVEL_FLARES: u32 = 2048;
 
 /// Every flare of the level (the engine's
 /// `render_lens_flares::halo3_flare_sources`, under the kit's game's
@@ -178,19 +173,7 @@ impl InstanceMotion for ProjectileFlareMotion {
 pub fn add_projectile_flares(flares: &mut Halo3Flares, parts: &[ProjectileFlare], p: &BackendTags) -> Vec<(u32, Arc<dyn InstanceMotion>)> {
     let mut moving = Vec::new();
     for flare in parts {
-        let tag = match flares.tags.iter().position(|tag| tag.path.eq_ignore_ascii_case(&flare.flare)) {
-            Some(known) => known as u32,
-            None => match p.read_tag("lens_flare", &flare.flare) {
-                Ok(file) => {
-                    flares.tags.push(Halo3FlareTag::read(&flare.flare, &file.root()));
-                    (flares.tags.len() - 1) as u32
-                }
-                Err(error) => {
-                    flares.warnings.push(format!("lens flare {}: {error:?}", flare.flare));
-                    continue;
-                }
-            },
-        };
+        let Some(tag) = flares.tag(p, &flare.flare) else { continue };
         let falloff = flares.tags[tag as usize].falloff;
         let slots = blam_sim::effects::effects::projectiles::SetFlight::slots_for(&flare.flights.part);
         for slot in 0..slots {
@@ -209,297 +192,53 @@ pub fn add_projectile_flares(flares: &mut Halo3Flares, parts: &[ProjectileFlare]
                 forward: [0.0, 0.0, 1.0],
                 tint: [1.0; 3],
                 scale: 1.0,
+                sky_follow: None,
+                live: None,
+                functions: None,
             });
         }
     }
     moving
 }
 
-/// One flare's occlusion patch on screen.
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg(test)]
-pub struct FlareProbe {
-    /// The source's index in [`Halo3Flares::sources`].
-    pub source: u32,
-    /// The patch centre, pixels from the target's top-left corner.
-    pub center: [f32; 2],
-    /// Half its width and height, pixels.
-    pub half: [f32; 2],
-    /// The patch's depth as the depth buffer holds it (reversed: 1 near).
-    pub depth: f32,
-}
-
-
-/// The patch of every flare that tests occlusion and is in front of the eye
-/// (`lens_flare_render_occlusion`): its centre pushed `occlusion offset
-/// distance` along its direction, its radius the drawn one (× distance
-/// where the reflection asks) × the inner share, as a square on screen.
-#[cfg(test)]
-pub fn flare_probes(flares: &Halo3Flares, view: &View) -> Vec<FlareProbe> {
-    let mut out = Vec::new();
-    for (index, source) in flares.sources.iter().enumerate().take(MAX_FLARES) {
-        let tag = &flares.tags[source.tag as usize];
-        if !tag.tests_occlusion {
-            continue;
-        }
-        let to_eye: [f32; 3] = std::array::from_fn(|i| view.position[i] - source.position[i]);
-        let offset = match tag.offset_direction {
-            FlareOffset::TowardViewer => unit_or_unchanged(to_eye),
-            FlareOffset::MarkerForward => source.forward,
-            FlareOffset::None => [0.0; 3],
-        };
-        let center: [f32; 3] = std::array::from_fn(|i| source.position[i] + offset[i] * tag.occlusion_offset);
-        let distance = dot(view.forward, std::array::from_fn(|i| center[i] - view.position[i]));
-        if distance <= 0.0 {
-            continue;
-        }
-        let mut radius = tag.radius_at(source.scale);
-        if tag.radius_by_distance {
-            radius *= distance;
-        }
-        radius *= tag.inner_share;
-        let Some((pixel, depth)) = project(view, center) else { continue };
-        let half = (view.sphere_pixels(&BoundingSphere { center, radius }) * 0.5).max(0.5);
-        out.push(FlareProbe { source: index as u32, center: pixel, half: [half; 2], depth });
-    }
-    out
-}
-
-/// What `lens_flares_render` makes of a resolved fraction: 0 at or under
-/// 0.05 when tested, else through the falloff transition; a flare that does
-/// not test is whole.
-#[cfg(test)]
-pub fn flare_visibility(tag: &Halo3FlareTag, fraction: Option<f32>) -> f32 {
-    if !tag.tests_occlusion {
-        return transition_function_evaluate(tag.falloff, 1.0);
-    }
-    let fraction = fraction.unwrap_or(0.0);
-    if fraction <= MINIMUM_VISIBLE {
-        return 0.0;
-    }
-    transition_function_evaluate(tag.falloff, fraction)
-}
-
-/// The standalone resolve's source: one fragment per probe over a
-/// `count` × 1 viewport, the shared taps ([`flare_taps_wgsl`]).
-#[cfg(test)]
-fn resolve_wgsl() -> String {
-    format!(
-        r"
-struct Params {{ header: vec4<u32>, flares: array<vec4<f32>, 512> }}
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var scene_depth: texture_depth_2d;
-
-@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
-    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
-}}
-
-@fragment fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {{
-    let index = u32(at.x);
-    if (index >= params.header.y) {{ return vec4<f32>(0.0, 0.0, 0.0, 0.0); }}
-    let rect = params.flares[index * 2u];
-    let depth = params.flares[index * 2u + 1u].x;
-    let taps = flare_occlusion_taps(rect.xy, rect.zw, depth, params.header.x);
-    return vec4<f32>(flare_occlusion_visible(taps), taps.y / taps.z, taps.x, 1.0);
-}}
-{taps}",
-        taps = flare_taps_wgsl("scene_depth", true)
-    )
-}
-
-/// The occlusion resolve: a pipeline and its target.
-#[cfg(test)]
-pub struct FlareResolve {
-    pipeline: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
-    params: wgpu::Buffer,
-    /// `MAX_FLARES` × 1, [`RESOLVE_FORMAT`].
-    pub target: GpuTexture,
-}
-
-/// Bytes of the resolve's uniform block: a header and two vectors a flare.
-#[cfg(test)]
-const PARAMS_BYTES: u64 = 16 + (MAX_FLARES as u64) * 32;
-
-#[cfg(test)]
-impl FlareResolve {
-    #[cfg(test)]
-    pub fn new(gpu: &Gpu) -> Result<Self, String> {
-        with_error_scope(gpu, || {
-            let device = &gpu.device;
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("flare occlusion resolve"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Owned(resolve_wgsl())),
-            });
-            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("flare occlusion resolve"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Depth,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("flare occlusion resolve"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("flare occlusion resolve"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: RESOLVE_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
-            let params = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("flare occlusion resolve"),
-                size: PARAMS_BYTES,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let size = wgpu::Extent3d { width: MAX_FLARES as u32, height: 1, depth_or_array_layers: 1 };
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("flare occlusion"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: RESOLVE_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let target = GpuTexture { texture, view, format: RESOLVE_FORMAT, size: [MAX_FLARES as u32, 1, 1], mips: 1 };
-            Self { pipeline, layout, params, target }
-        })
-        .map_err(|error| error.to_string())
-    }
-
-    /// A view of `depth`'s depth aspect, as the resolve binds it.
-    #[cfg(test)]
-    pub fn depth_view(depth: &wgpu::Texture) -> wgpu::TextureView {
-        depth.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() })
-    }
-
-    /// Record the resolve of `probes` (at most [`MAX_FLARES`]) against
-    /// `depth` into [`Self::target`]: texel `i` is probe `i`'s (fraction,
-    /// share of taps on screen, passed taps, 1). Run it after the opaque
-    /// depth is final; the flares' own pass then `textureLoad`s its texel
-    /// in the same frame.
-    #[cfg(test)]
-    pub fn encode(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, depth: &wgpu::TextureView, probes: &[FlareProbe]) {
-        let count = probes.len().min(MAX_FLARES);
-        let mut words: Vec<u32> = vec![0; (PARAMS_BYTES / 4) as usize];
-        words[0] = RESOLVE_TAPS;
-        words[1] = count as u32;
-        for (i, probe) in probes.iter().take(count).enumerate() {
-            let at = 4 + i * 8;
-            for (k, v) in [probe.center[0], probe.center[1], probe.half[0], probe.half[1], probe.depth].into_iter().enumerate() {
-                words[at + k] = v.to_bits();
-            }
-        }
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        gpu.queue.write_buffer(&self.params, 0, &bytes);
-        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("flare occlusion resolve"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
-            ],
-        });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("flare occlusion resolve"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.target.view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        if count > 0 {
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &group, &[]);
-            pass.set_viewport(0.0, 0.0, count as f32, 1.0, 0.0, 1.0);
-            pass.draw(0..3, 0..1);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // GPU: flares in the level frame (round 2)
 //
-// Two stages after the transparents, both drawing a quad per flare source
+// Two stages after the transparents, both drawing a mesh per flare source
 // ([`FLARE`]; the source's index in the pick id, its position, forward and
 // scale in the instance transform):
 //
-// 1. the resolve ([`FLARE_RESOLVE`]): each quad covers texel `index` of the
-//    256 × 1 occlusion target and writes (fraction, share on screen, passed
-//    taps, 1) from 16 × 16 taps of the scene depth over its patch: what
-//    [`FlareResolve`] does, inside the frame;
-// 2. the draw ([`FLARE_DRAW`]): reflection 0 as a camera-facing quad of the
-//    drawn radius at the flare, its visibility read back from that texel
-//    in the vertex stage (0 at or under 0.05 when tested, else through the
-//    falloff transition, sampled at 17 points), shaded by
-//    `lens_flare.hlsl`'s pixel rule (`pow(c, power)·c` legacy or
-//    `pow(c.g, power)`, × `1 − modulation`, plus `c·tint`; × brightness ×
-//    `ILLUM_EXPOSURE`), dimmed by the tag's fades by distance and its cone
-//    (`FlareFade`), added into the first lit target.
+// 1. the resolve ([`FLARE_RESOLVE`]): each source's first quad covers texel
+//    `index` of the occlusion target and writes what 16 × 16 taps of the
+//    scene depth find over its patch ([`TappedPatch`]);
+// 2. the draw ([`FLARE_DRAW`]): a quad per reflection, by the shared pass
+//    (`render_lens_flares_halo4`), all of a source's reading that one texel.
 //
-// Not done: reflections past the first, their screen-axis offsets and
-// rotation (`flare_scale`/`center_rotation` were not reduced); a Halo 3
-// light's colour tint (Reach's level flares fold their light's into the
-// tag's colour, `render_lens_flares_reach::reach_flare_sources`).
+// Each draw works its own block out from the frame's view and clock
+// ([`LevelLens::at`]), so a source needs nothing baked between frames.
 
+use crate::render::views::render_player_view::BitmapSource;
 use crate::render::views::render_player_view::Halo3Layer;
 use crate::render::views::render_player_view::Halo3Slot;
-use crate::render::views::render_player_view::constant_texture;
-use crate::render::render_lightmap_shadows::DRAW_HEADER_WGSL;
+use crate::render::render_lens_flares_halo4::{FlareBlock, FlareOcclusion, SharedFlarePass, TransitionRows, level_flare_view, project_level, quad_mesh, quad_part, reflection_block};
+use crate::render::render_lightmap_shadows::FlareQuad;
 use crate::render::render_lightmap_shadows::Halo3LightingRig;
-use crate::render::render_lightmap_shadows::RECORDS_WGSL;
 use crate::render::render_lightmap_shadows::RigTargets;
 use crate::render::render_lightmap_shadows::block;
+use crate::render::render_lightmap_shadows::quad_source;
 use crate::render::render_lightmap_shadows::wgsl_stage;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
+use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
+use crate::render_methods::render_method_submit::StorageData;
+use crate::render_methods::render_method_submit_reach::sky_follow_transform;
 use blam_tags::math::real_math::Aabb;
+use blam_tags::tag_file_backends::TagSource;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
 use blam_sim::visibility::visibility_collection::FadeRange;
@@ -508,7 +247,6 @@ use crate::render::render_instance::InstanceLighting;
 use crate::render_methods::render_method_submit::MaterialEntry;
 use crate::render_methods::render_method_submit::MaterialId;
 use crate::render_methods::render_method_submit::MaterialPasses;
-use crate::render::render_mesh::MeshDesc;
 use crate::render::render_mesh::MeshEntry;
 use crate::render::render_mesh::MeshId;
 use crate::render::render_mesh::MeshPart;
@@ -517,6 +255,7 @@ use crate::render_methods::render_method_submit::PassRef;
 use crate::render::render_instance::PickId;
 use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_stages::ClearValues;
+use crate::render::render_stages::PassFilter;
 use crate::render::render_stages::StageDesc;
 use crate::render::render_stages::TargetRef;
 
@@ -524,224 +263,195 @@ use crate::render::render_stages::TargetRef;
 pub const FLARE: DrawableTags = DrawableTags::FLARE;
 /// The occlusion resolve, into the occlusion target.
 pub const FLARE_RESOLVE: EntryName = EntryName("halo3_flare_resolve");
-/// Reflection 0, added into the lit target.
+/// The reflections, added into the lit target.
 pub const FLARE_DRAW: EntryName = EntryName("halo3_flare_draw");
 
-fn flare_block_wgsl() -> String {
-    format!(
-        r"struct Draw {{
-{DRAW_HEADER_WGSL}    // x, y: radius bounds; z: occlusion offset distance; w: inner share.
-    shape: vec4<f32>,
-    // x: offset (0 toward the viewer, 1 marker forward, 2 none); y: radius
-    // by distance; z: tests occlusion; w: legacy H3 flares.
-    modes: vec4<f32>,
-    // Reflection colour; w: brightness.
-    color: vec4<f32>,
-    // x: 1 − modulation factor; y: tint power; z, w: falloff and cutoff
-    // angles.
-    modulation: vec4<f32>,
-    // Near fade begin and end, near fade and far fade distances.
-    fade: vec4<f32>,
-    // The falloff transition at 0, 1/16, ..., 1.
-    falloff: array<vec4<f32>, 5>,
-    // x: the view's `ILLUM_EXPOSURE` (`FlareExposure`), negative while unset.
-    exposure: vec4<f32>,
-}};
-@group(0) @binding(0) var<uniform> draw: Draw;
-"
-    )
-}
-
-/// What every flare shader reads of its record.
-const FLARE_RECORD_WGSL: &str = r"
-fn flare_index(r: Record) -> u32 {
-    return r.ids.w & 0x0fffffffu;
-}
-
-fn flare_center(r: Record) -> vec3<f32> {
-    return vec3<f32>(r.row0.w, r.row1.w, r.row2.w);
-}
-
-fn flare_axis(r: Record) -> vec3<f32> {
-    return vec3<f32>(r.row0.x, r.row1.x, r.row2.x);
-}
-
-fn drawn_radius(scale: f32, w: f32) -> f32 {
-    var radius = (draw.shape.y - draw.shape.x) * scale + draw.shape.x;
-    if (draw.modes.y > 0.5) {
-        radius = radius * w;
-    }
-    return radius;
-}
-";
-
-/// The resolve's source.
+/// The resolve's source: the quad over the flare's texel, the taps of its
+/// patch (`TappedPatch::block`).
 pub fn flare_resolve_source() -> String {
     format!(
-        r"{block}@group(1) @binding(0) var zbuffer: texture_2d<f32>;
-{RECORDS_WGSL}{FLARE_RECORD_WGSL}
-struct VsOut {{
-    @builtin(position) clip: vec4<f32>,
-    @location(0) @interpolate(flat) center: vec3<f32>,
-    @location(1) @interpolate(flat) forward: vec3<f32>,
-    @location(2) @interpolate(flat) scale: f32,
+        r"
+struct Tested {{
+    // x, y: the patch's center, pixels; z: its depth; w: its texel, negative
+    // where there is no patch.
+    center: vec4<f32>,
+    // Its two half sides, pixels.
+    sides: vec4<f32>,
 }};
+@group(0) @binding(0) var<uniform> tested: Tested;
+@group(1) @binding(0) var zbuffer: texture_2d<f32>;
 
 @vertex
-fn vs_resolve(@location(0) position: vec3<f32>, @builtin(instance_index) i: u32) -> VsOut {{
-    let r = records[i];
-    let index = f32(flare_index(r));
-    let axis = flare_axis(r);
-    var out: VsOut;
-    out.clip = vec4<f32>((index + position.x * 0.5 + 0.5) / {count}.0 * 2.0 - 1.0, position.y, 0.0, 1.0);
-    out.center = flare_center(r);
-    out.scale = length(axis);
-    out.forward = axis / max(out.scale, 1e-6);
-    return out;
+fn vs_resolve(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {{
+    if (tested.center.w < 0.0) {{
+        return vec4<f32>(-2.0, -2.0, 0.0, 1.0);
+    }}
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+    );
+    let corner = corners[index % 6u];
+    return vec4<f32>((tested.center.w + corner.x) / {LEVEL_FLARES}.0 * 2.0 - 1.0, corner.y, 0.0, 1.0);
 }}
 
 @fragment
-fn fs_resolve(i: VsOut) -> @location(0) vec4<f32> {{
-    var dir = vec3<f32>(0.0);
-    if (draw.modes.x < 0.5) {{
-        dir = normalize(draw.eye.xyz - i.center);
-    }} else if (draw.modes.x < 1.5) {{
-        dir = i.forward;
-    }}
-    let c = i.center + dir * draw.shape.z;
-    let clip = draw.view_proj * vec4<f32>(c, 1.0);
-    if (clip.w <= 1e-6) {{
-        return vec4<f32>(0.0);
-    }}
-    // A negative share is Reach's occlusion box (`lens_flare_render_internal`,
-    // X 0x826A8CE0): from the inner share toward the whole flare as its
-    // on-screen width + height falls under 600 px.
-    var share = draw.shape.w;
-    let full = drawn_radius(i.scale, clip.w);
-    if (share < 0.0) {{
-        let row_x = vec3<f32>(draw.view_proj[0].x, draw.view_proj[1].x, draw.view_proj[2].x);
-        let row_y0 = vec3<f32>(draw.view_proj[0].y, draw.view_proj[1].y, draw.view_proj[2].y);
-        let pixels = full * (length(row_x) * draw.params.y + length(row_y0) * draw.params.z) / clip.w;
-        share = -share + (1.0 + share) * (1.0 - clamp(pixels / 600.0, 0.0, 1.0));
-    }}
-    let radius = full * share;
-    let row_y = vec3<f32>(draw.view_proj[0].y, draw.view_proj[1].y, draw.view_proj[2].y);
-    let extent = max(radius * length(row_y) * draw.params.z * 0.5 / clip.w, 0.5);
-    let ndc = clip.xyz / clip.w;
-    var depth = ndc.z;
-    if (draw.params.x > 0.5) {{
-        depth = ndc.z * 0.5 + 0.5;
-    }}
-    let center = vec2<f32>((ndc.x + 1.0) * 0.5 * draw.params.y, (ndc.y + 1.0) * 0.5 * draw.params.z);
+fn fs_resolve() -> @location(0) vec4<f32> {{
     // Ares' share: passed pixels over the whole area (`expected_pixel_count`
     // is the unclipped rectangle), so an off-screen tap counts as hidden.
-    let taps = flare_occlusion_taps(center, vec2<f32>(extent), depth, {taps}u);
-    return vec4<f32>(flare_occlusion_visible(taps), taps.y / taps.z, taps.x, 1.0);
+    let taps = flare_occlusion_patch_taps(tested.center.xy, tested.sides.xy, tested.sides.zw, tested.center.z, {TAPS}u);
+    return vec4<f32>(flare_occlusion_visible(taps), taps.x, taps.z, 1.0);
 }}
 {shared}",
-        block = flare_block_wgsl(),
-        count = MAX_FLARES,
-        taps = RESOLVE_TAPS,
         shared = flare_taps_wgsl("zbuffer", false),
     )
 }
 
-/// The draw's source.
-pub fn flare_draw_source() -> String {
-    format!(
-        r"{block}@group(1) @binding(0) var bitmap: texture_2d<f32>;
-@group(1) @binding(1) var bitmap_sampler: sampler;
-@group(1) @binding(2) var occlusion: texture_2d<f32>;
-{RECORDS_WGSL}{FLARE_RECORD_WGSL}{fade_at}
-fn falloff_at(k: u32) -> f32 {{
-    return draw.falloff[k / 4u][k % 4u];
-}}
-
-fn falloff(x: f32) -> f32 {{
-    let t = clamp(x, 0.0, 1.0) * 16.0;
-    let k = u32(floor(t));
-    return mix(falloff_at(k), falloff_at(min(k + 1u, 16u)), t - floor(t));
-}}
-
-struct VsOut {{
-    @builtin(position) clip: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) @interpolate(flat) visible: f32,
-}};
-
-@vertex
-fn vs_draw(@location(0) position: vec3<f32>, @location(2) uv: vec2<f32>, @builtin(instance_index) i: u32) -> VsOut {{
-    let r = records[i];
-    let index = flare_index(r);
-    let clip = draw.view_proj * vec4<f32>(flare_center(r), 1.0);
-    var out: VsOut;
-    out.uv = uv;
-    out.visible = 0.0;
-    out.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0);
-    if (clip.w <= 1e-6 || index >= {count}u) {{
-        return out;
-    }}
-    var fraction = 1.0;
-    if (draw.modes.z > 0.5) {{
-        fraction = textureLoad(occlusion, vec2<i32>(i32(index), 0), 0).r;
-    }}
-    if (draw.modes.z > 0.5 && fraction <= {minimum}) {{
-        return out;
-    }}
-    // `lens_flare_evaluate_parameters`' fades by the distance along the
-    // view (`clip.w`) and its cone off the flare's forward
-    // (`FlareFade::at`).
-    let axis = flare_axis(r);
-    let to_eye = normalize(draw.eye.xyz - flare_center(r));
-    let angle = acos(clamp(dot(axis / max(length(axis), 1e-6), to_eye), -1.0, 1.0));
-    out.visible = falloff(fraction) * fade_at(draw.fade, draw.modulation.zw, clip.w, angle);
-    if (out.visible <= 0.0) {{
-        out.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0);
-        return out;
-    }}
-    let radius = drawn_radius(length(axis), clip.w);
-    let row_x = vec3<f32>(draw.view_proj[0].x, draw.view_proj[1].x, draw.view_proj[2].x);
-    let row_y = vec3<f32>(draw.view_proj[0].y, draw.view_proj[1].y, draw.view_proj[2].y);
-    let extent = vec2<f32>(radius * length(row_x), radius * length(row_y)) / clip.w;
-    let ndc = clip.xy / clip.w + position.xy * extent;
-    out.clip = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
-    return out;
-}}
-
-@fragment
-fn fs_draw(i: VsOut) -> @location(0) vec4<f32> {{
-    let c = textureSampleLevel(bitmap, bitmap_sampler, i.uv, 0.0);
-    let power = vec4<f32>(draw.modulation.y);
-    var nth = pow(c.gggg, power);
-    if (draw.modes.w > 0.5) {{
-        nth = pow(c, power) * c;
-    }}
-    let tint = vec4<f32>(draw.color.rgb, 1.0);
-    let color = nth * draw.modulation.x + c * tint;
-    let exposure = select(draw.eye.w, draw.exposure.x, draw.exposure.x >= 0.0);
-    let brightness = draw.color.w * exposure * i.visible;
-    return vec4<f32>(color.rgb * brightness, 0.0);
-}}
-",
-        block = flare_block_wgsl(),
-        fade_at = blam_sim::effects::lens_flares::FlareFade::WGSL,
-        count = MAX_FLARES,
-        minimum = MINIMUM_VISIBLE,
-    )
+/// A flare's occlusion patch as the resolve taps it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TappedPatch {
+    /// Its center, pixels from the target's top-left corner.
+    pub center: [f32; 2],
+    /// Half of each of its sides, pixels.
+    pub sides: [[f32; 2]; 2],
+    /// Its depth as the depth buffer holds it.
+    pub depth: f32,
 }
 
-/// The quad: (±1, ±1, 0) with texture coordinates, position at location 0
-/// and the coordinates at location 2 (TEXCOORD0's).
-pub fn flare_quad(material: MaterialId) -> MeshDesc {
-    let corners = [([-1.0f32, -1.0], [0.0f32, 1.0]), ([1.0, -1.0], [1.0, 1.0]), ([1.0, 1.0], [1.0, 0.0]), ([-1.0, 1.0], [0.0, 0.0])];
-    let vertices: Vec<u8> = corners.iter().flat_map(|(p, uv)| [p[0], p[1], 0.0, uv[0], uv[1]]).flat_map(|v| v.to_le_bytes()).collect();
-    MeshDesc {
-        layout: position_texcoord_layout(),
-        vertices: std::sync::Arc::from(vertices),
-        indices: std::sync::Arc::from(vec![0u32, 1, 2, 0, 2, 3]),
-        parts: vec![MeshPart { index_start: 0, index_count: 6, material, kind: PartKind::Opaque, sort: None }],
-        streams: Vec::new(),
-        bounds: Aabb { min: [-1.0, -1.0, 0.0], max: [1.0, 1.0, 0.0] },
+impl TappedPatch {
+    /// The patch with `corners` in order around it
+    /// (`H4LensFlare::occlusion_patch`), a pixel a side at least; none behind
+    /// the eye.
+    pub fn of_corners(view: &View, corners: [[f32; 3]; 4]) -> Option<Self> {
+        let middle = std::array::from_fn(|axis| corners.iter().map(|corner| corner[axis]).sum::<f32>() * 0.25);
+        let (center, depth) = project(view, middle)?;
+        let (low, _) = project(view, corners[0])?;
+        let half_side = |end: [f32; 3], least: [f32; 2]| {
+            let (end, _) = project(view, end)?;
+            let half = [0, 1].map(|axis| (end[axis] - low[axis]) * 0.5);
+            let size = half[0].hypot(half[1]);
+            Some(if size >= 0.5 {
+                half
+            } else if size > 0.0 {
+                half.map(|axis| axis * 0.5 / size)
+            } else {
+                least
+            })
+        };
+        Some(Self { center, sides: [half_side(corners[3], [0.5, 0.0])?, half_side(corners[1], [0.0, 0.5])?], depth })
+    }
+
+    /// The resolve's block for `patch`, counted into `texel`.
+    fn block(patch: Option<Self>, texel: usize) -> Vec<u8> {
+        let Some(Self { center: [x, y], sides: [across, along], depth }) = patch else {
+            return block(&[0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0]);
+        };
+        block(&[x, y, depth, texel as f32, across[0], across[1], along[0], along[1]])
+    }
+}
+
+/// What a source's flare draws by, besides the place its quads stand at.
+struct LevelFlare {
+    /// Its light's color, or its attachment's change color.
+    tint: [f32; 3],
+    /// Its tint and scale where they move, in place of `tint` and its
+    /// quads' scale.
+    live: Option<LiveFlare>,
+    /// Its age is the clock: a light's flare counts from the light's
+    /// creation, which is the level's (H3 Sapien 0x140967F90, ODST
+    /// 0x140A04C50, Reach 0x1410A2B60). Any other's age is 0 at rest.
+    ages: bool,
+    /// It hangs on an object, whose functions its color curves may name.
+    object_attached: bool,
+    /// Those functions; none where no curve names one.
+    functions: Option<NamedFunctions>,
+    /// Whether it fades with its age; only an effect's asks.
+    effect_autofades: Option<bool>,
+    sky_follow: Option<([f32; 3], f32)>,
+}
+
+impl LevelFlare {
+    fn of(source: &FlareSource, tag: Option<&Halo3FlareTag>) -> Self {
+        let lens = tag.and_then(|tag| tag.lens.as_ref());
+        let by_effect = matches!(source.owner, FlareOwner::Effect { .. } | FlareOwner::Projectile { .. });
+        Self {
+            tint: source.tint,
+            live: source.live.clone(),
+            ages: matches!(source.owner, FlareOwner::Light(_) | FlareOwner::ObjectLight { .. }),
+            object_attached: matches!(source.owner, FlareOwner::Object { .. } | FlareOwner::Sky { .. }),
+            functions: source.functions.clone(),
+            effect_autofades: lens.filter(|_| by_effect).map(|lens| lens.flags.autofades),
+            sky_follow: source.sky_follow,
+        }
+    }
+
+    /// What its color curves read as `draw` draws.
+    fn values(&self, draw: &DrawContext<'_>) -> Option<Cow<'_, FunctionValues>> {
+        Some(self.functions.as_ref()?.at(draw.scene.constants.view.time))
+    }
+
+    /// The flare as created this frame, its quads placed at `place`
+    /// ([`flare_transform`]), `time` on the level's clock, for a camera at
+    /// `eye`; none while its scale is 0. A camera-following sky's flares move
+    /// as its parts do.
+    fn input(&self, place: [f32; 12], time: f32, eye: [f32; 3]) -> Option<H4FlareInput> {
+        // The effects, and what ages with them, ran before the clock started
+        // (`advance_level`).
+        let clock = blam_sim::game::game_time::STILL_TIME + time;
+        let place = match self.sky_follow {
+            Some((root, parallax)) => sky_follow_transform(place, root, parallax, eye),
+            None => place,
+        };
+        let forward = [place[0], place[1], place[2]];
+        let (tint, scale) = self.live.as_ref().map_or_else(|| (self.tint, length(forward)), |live| live.at(time));
+        (scale > 0.0).then(|| H4FlareInput {
+            position: [place[9], place[10], place[11]],
+            forward: unit_or_unchanged(forward),
+            scale,
+            tint,
+            time: clock,
+            age: if self.ages { clock } else { 0.0 },
+            object_attached: self.object_attached,
+            effect_autofades: self.effect_autofades,
+        })
+    }
+}
+
+/// A flare tag's lens and the sources that draw it.
+struct LevelLens {
+    lens: Arc<H4LensFlare>,
+    /// Every source of the level from the `first`th, whatever its tag.
+    flares: Arc<[LevelFlare]>,
+    first: usize,
+}
+
+impl LevelLens {
+    /// The source `draw` is of, its place in the level's, and what it draws
+    /// by this frame; none while it is nowhere.
+    fn at(&self, draw: &DrawContext<'_>) -> Option<(usize, &LevelFlare, H4FlareInput)> {
+        let index = quad_source(&draw.scene.instances, draw.instance)?;
+        let flare = self.flares.get(index.checked_sub(self.first)?)?;
+        Some((index, flare, flare.input(draw.scene.placed(draw.instance)?, draw.scene.constants.view.time, draw.view.position)?))
+    }
+
+    /// The resolve's block for `draw`.
+    fn patch_block(&self, draw: &DrawContext<'_>) -> Vec<u8> {
+        let projector = |position| project_level(draw.view, position);
+        let tapped = self.at(draw).and_then(|(index, flare, input)| {
+            let patch = self.lens.occlusion_patch(input, flare.values(draw).as_deref(), &level_flare_view(draw.view, &projector))?;
+            Some((index, TappedPatch::of_corners(draw.view, patch.corners)?))
+        });
+        let (index, patch) = tapped.unzip();
+        TappedPatch::block(patch, index.unwrap_or_default())
+    }
+
+    /// Reflection `reflection`'s block for `draw`; none when it draws nothing.
+    fn reflection_block(&self, reflection: usize, draw: &DrawContext<'_>, exposure: f32) -> Option<FlareBlock> {
+        let (index, flare, input) = self.at(draw)?;
+        let projector = |position| project_level(draw.view, position);
+        let made = self.lens.reflection_draw(reflection, input, flare.values(draw).as_deref(), &level_flare_view(draw.view, &projector))?;
+        let rule = self.lens.occlusion_rule();
+        let occlusion = if rule.tests { FlareOcclusion::Share { texel: index as u32 } } else { FlareOcclusion::Untested };
+        Some(reflection_block(&made, occlusion, rule, exposure))
     }
 }
 
@@ -774,123 +484,173 @@ impl FlareExposure {
     }
 }
 
-/// One flare tag's passes.
-pub struct FlareMaterial {
-    uniforms: Vec<u8>,
-    exposure: std::sync::Arc<FlareExposure>,
-    bitmap: MaterialTexture,
-    targets: RigTargets,
-    resolve: (ShaderStage, ShaderStage),
-    draw: (ShaderStage, ShaderStage),
+/// What counts the taps of a flare's patch.
+struct FlareResolveMaterial {
+    lens: Arc<LevelLens>,
+    vertex: ShaderStage,
+    fragment: ShaderStage,
+    /// The scene's depth.
+    depth: TargetRef,
 }
 
-impl FlareMaterial {
-    /// The block both passes read: shape, modes, colour, modulation and the
-    /// falloff transition at 17 points.
-    pub fn uniforms_of(tag: &Halo3FlareTag) -> Vec<u8> {
-        let mode = match tag.offset_direction {
-            FlareOffset::TowardViewer => 0.0,
-            FlareOffset::MarkerForward => 1.0,
-            FlareOffset::None => 2.0,
-        };
-        let flag = |b: bool| if b { 1.0 } else { 0.0 };
-        let brightness = tag.brightness[1].clamp(0.0, 1.0);
-        let mut values = vec![tag.radius[0], tag.radius[1], tag.occlusion_offset, tag.inner_share];
-        values.extend([mode, flag(tag.radius_by_distance), flag(tag.tests_occlusion), flag(tag.legacy)]);
-        values.extend([tag.color[0], tag.color[1], tag.color[2], brightness]);
-        values.extend([1.0 - tag.modulation, tag.tint_power, tag.fade.cones[0], tag.fade.cones[1]]);
-        values.extend([tag.fade.near_fade[0], tag.fade.near_fade[1], tag.fade.far_fade[0], tag.fade.far_fade[1]]);
-        values.extend((0..20).map(|k| if k <= 16 { transition_function_evaluate(tag.falloff, k as f32 / 16.0) } else { 0.0 }));
-        block(&values)
-    }
-}
-
-impl MaterialPasses for FlareMaterial {
-    fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
-        let _ = vertex;
-        let (stages, state) = if entry == FLARE_RESOLVE {
-            let mut state = PassState { depth_write: false, cull: CullKey::NONE, ..PassState::opaque() };
-            state.write_mask[1..].fill(0);
-            (&self.resolve, state)
-        } else if entry == FLARE_DRAW {
-            let mut state = PassState { depth_write: false, cull: CullKey::NONE, ..PassState::blended(BlendKey::additive()) };
-            state.write_mask[1..].fill(0);
-            (&self.draw, state)
-        } else {
-            return None;
-        };
-        Some(PassRef { vertex: stages.0.id(), fragment: Some(stages.1.id()), layout: position_texcoord_layout().id(), interface: None, state })
+impl MaterialPasses for FlareResolveMaterial {
+    fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
+        let mut state = PassState { depth_write: false, cull: CullKey::NONE, ..PassState::opaque() };
+        state.write_mask[1..].fill(0);
+        (entry == FLARE_RESOLVE).then(|| PassRef {
+            vertex: self.vertex.id(),
+            fragment: Some(self.fragment.id()),
+            layout: placeholder_layout().id(),
+            interface: None,
+            state,
+        })
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        [&self.resolve.0, &self.resolve.1, &self.draw.0, &self.draw.1].into_iter().find(|s| s.id() == id).cloned()
+        [&self.vertex, &self.fragment].into_iter().find(|stage| stage.id() == id).cloned()
     }
 
-    fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
-        let point = SamplerState::point_clamp();
-        if entry == FLARE_RESOLVE {
-            vec![MaterialTexture::frame(self.targets.depth, point)]
-        } else {
-            vec![self.bitmap.clone(), MaterialTexture::frame(self.targets.flare_occlusion(), point)]
-        }
+    fn textures(&self, _entry: EntryName) -> Vec<MaterialTexture> {
+        vec![MaterialTexture::frame(self.depth, SamplerState::point_clamp())]
     }
 
-    fn uniforms(&self, entry: EntryName) -> Vec<u8> {
-        let _ = entry;
-        let mut uniforms = self.uniforms.clone();
-        // `exposure.x`, after the falloff table: negative while unset.
-        let exposure = self.exposure.get().unwrap_or(-1.0);
-        uniforms.extend_from_slice(&[exposure, 0.0, 0.0, 0.0].map(f32::to_le_bytes).concat());
-        uniforms
+    /// Never: each draw's block holds its own flare.
+    fn merges_instances(&self, _entry: EntryName) -> bool {
+        false
+    }
+
+    fn draw_block(&self, _entry: EntryName, draw: &DrawContext<'_>) -> Option<Vec<u8>> {
+        Some(self.lens.patch_block(draw))
     }
 }
 
-/// Add a quad per flare source (at most [`MAX_FLARES`]) to the rig's layer,
-/// with a material per flare tag.
-pub fn add_flare_quads(rig: &mut Halo3LightingRig, layer: &mut Halo3Layer, flares: &Halo3Flares, source: &blam_tags::tag_file_backends::TagSource) {
-    let resolve: std::sync::Arc<str> = std::sync::Arc::from(flare_resolve_source());
-    let draw: std::sync::Arc<str> = std::sync::Arc::from(flare_draw_source());
-    let quad = flare_quad(MaterialId(0));
-    let clamp = SamplerState { address: [wgpu::AddressMode::ClampToEdge; 3], ..SamplerState::wrap() };
-    let mut meshes: Vec<Option<u32>> = vec![None; flares.tags.len()];
-    for (index, s) in flares.sources.iter().enumerate().take(MAX_FLARES) {
+/// One reflection of a flare tag.
+struct FlareReflectionMaterial {
+    lens: Arc<LevelLens>,
+    /// Its place among the tag's reflections.
+    reflection: usize,
+    shared: Arc<SharedFlarePass>,
+    map: MaterialTexture,
+    /// The target the resolve counts into.
+    occlusion: TargetRef,
+    transition: StorageData,
+    exposure: Arc<FlareExposure>,
+}
+
+impl MaterialPasses for FlareReflectionMaterial {
+    fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
+        (entry == FLARE_DRAW).then(|| self.shared.pass())
+    }
+
+    fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
+        self.shared.stage(id)
+    }
+
+    fn textures(&self, _entry: EntryName) -> Vec<MaterialTexture> {
+        vec![self.map.clone(), MaterialTexture::frame(self.occlusion, SamplerState::point_clamp())]
+    }
+
+    /// Never: each draw's block holds its own flare.
+    fn merges_instances(&self, _entry: EntryName) -> bool {
+        false
+    }
+
+    fn draw_block(&self, _entry: EntryName, draw: &DrawContext<'_>) -> Option<Vec<u8>> {
+        let exposure = self.exposure.get().unwrap_or(draw.scene.constants.view.exposure);
+        Some(self.lens.reflection_block(self.reflection, draw, exposure).unwrap_or_default().bytes())
+    }
+
+    fn draw_storage(&self, _entry: EntryName, _draw: &DrawContext<'_>) -> Vec<StorageData> {
+        vec![self.transition.clone()]
+    }
+}
+
+/// Where a source's quad stands: its forward and a side as the axes, scaled
+/// by the flare's own scale (1 where that moves), at its position.
+pub fn flare_transform(s: &FlareSource) -> [f32; 12] {
+    let k = if s.live.is_some() { 1.0 } else { s.scale.max(1e-6) };
+    let f = unit_or_unchanged(s.forward);
+    let f = if dot(f, f) > 0.5 { f } else { [1.0, 0.0, 0.0] };
+    let side = if f[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
+    let l = unit_or_unchanged(blam_tags::math::real_math::cross(side, f));
+    let u = blam_tags::math::real_math::cross(f, l);
+    let p = s.position;
+    [f[0] * k, f[1] * k, f[2] * k, l[0] * k, l[1] * k, l[2] * k, u[0] * k, u[1] * k, u[2] * k, p[0], p[1], p[2]]
+}
+
+/// Makes the meshes and materials of a level's flare tags.
+struct FlareMeshes<'a> {
+    flares: Arc<[LevelFlare]>,
+    first: usize,
+    resolve: [ShaderStage; 2],
+    shared: Arc<SharedFlarePass>,
+    transitions: TransitionRows,
+    targets: RigTargets,
+    exposure: Arc<FlareExposure>,
+    /// Reads the maps.
+    source: &'a TagSource,
+}
+
+impl FlareMeshes<'_> {
+    /// `tag`'s mesh in `layer`: the resolve's quad where `lens` tests
+    /// occlusion, then a quad for each reflection it draws.
+    fn mesh(&mut self, layer: &mut Halo3Layer, tag: &Halo3FlareTag, lens: &Arc<H4LensFlare>) -> MeshId {
+        let level = Arc::new(LevelLens { lens: Arc::clone(lens), flares: Arc::clone(&self.flares), first: self.first });
+        let mut material = |passes: Arc<dyn MaterialPasses>| {
+            layer.materials.push(MaterialEntry { passes });
+            MaterialId(layer.materials.len() as u32 - 1)
+        };
+        let mut parts = Vec::new();
+        if lens.occlusion_rule().tests {
+            let [vertex, fragment] = self.resolve.clone();
+            let resolve = material(Arc::new(FlareResolveMaterial { lens: Arc::clone(&level), vertex, fragment, depth: self.targets.depth }));
+            parts.push(MeshPart { index_start: 0, index_count: 6, material: resolve, kind: PartKind::Opaque, sort: None });
+        }
+        let transition = self.transitions.row(lens.falloff_function);
+        for reflection in 0..lens.reflections.len() {
+            let Some(map) = lens.reflection_image(reflection).and_then(|image| tag.maps.get(image)) else { continue };
+            parts.push(quad_part(material(Arc::new(FlareReflectionMaterial {
+                lens: Arc::clone(&level),
+                reflection,
+                shared: Arc::clone(&self.shared),
+                map: self.map(map),
+                occlusion: self.targets.flare_occlusion(),
+                transition: transition.clone(),
+                exposure: Arc::clone(&self.exposure),
+            }))));
+        }
+        layer.meshes.push(MeshEntry { desc: quad_mesh(parts, Aabb { min: [-1.0, -1.0, 0.0], max: [1.0, 1.0, 0.0] }) });
+        MeshId(layer.meshes.len() as u32 - 1)
+    }
+
+    fn map(&self, map: &FlareMap) -> MaterialTexture {
+        BitmapSource { source: self.source.clone(), path: map.bitmap.clone(), image: map.index, kind: blam_shade::interface::TextureKind::D2 }.texture(SamplerState::bilinear_clamp())
+    }
+}
+
+/// Add an instance per flare source from the `first`th (at most
+/// [`LEVEL_FLARES`] sources in all) to the rig's layer, its quads made once
+/// per flare tag.
+pub fn add_flare_quads(rig: &mut Halo3LightingRig, layer: &mut Halo3Layer, flares: &Halo3Flares, first: usize, lights: &Halo3Lights, source: &TagSource) {
+    let resolve: Arc<str> = Arc::from(flare_resolve_source());
+    let mut made = FlareMeshes {
+        flares: flares.sources.iter().skip(first).map(|source| LevelFlare::of(source, flares.tags.get(source.tag as usize))).collect(),
+        first,
+        resolve: ["vs_resolve", "fs_resolve"].map(|entry| wgsl_stage("halo3 flare resolve", &resolve, entry)),
+        shared: Arc::new(SharedFlarePass::new()),
+        transitions: TransitionRows::default(),
+        targets: rig.targets.clone(),
+        exposure: Arc::clone(&rig.flare_exposure),
+        source,
+    };
+    let mut meshes: Vec<Option<MeshId>> = vec![None; flares.tags.len()];
+    for (index, s) in flares.sources.iter().enumerate().take(LEVEL_FLARES as usize).skip(first) {
         let Some(tag) = flares.tags.get(s.tag as usize) else { continue };
-        let mesh = *meshes[s.tag as usize].get_or_insert_with(|| {
-            let bitmap = match &tag.bitmap {
-                Some(path) => crate::render::views::render_player_view::BitmapSource {
-                    source: source.clone(),
-                    path: path.clone(),
-                    image: tag.bitmap_index,
-                    kind: blam_shade::interface::TextureKind::D2,
-                }
-                .texture(clamp),
-                None => constant_texture(blam_shade::interface::TextureKind::D2, [255; 4]),
-            };
-            layer.materials.push(MaterialEntry {
-                passes: std::sync::Arc::new(FlareMaterial {
-                    uniforms: FlareMaterial::uniforms_of(tag),
-                    exposure: std::sync::Arc::clone(&rig.flare_exposure),
-                    bitmap,
-                    targets: rig.targets.clone(),
-                    resolve: (wgsl_stage("halo3 flare resolve", &resolve, "vs_resolve"), wgsl_stage("halo3 flare resolve", &resolve, "fs_resolve")),
-                    draw: (wgsl_stage("halo3 flare draw", &draw, "vs_draw"), wgsl_stage("halo3 flare draw", &draw, "fs_draw")),
-                }),
-            });
-            let mut desc = quad.clone();
-            desc.parts[0].material = MaterialId((layer.materials.len() - 1) as u32);
-            layer.meshes.push(MeshEntry { desc });
-            (layer.meshes.len() - 1) as u32
-        });
-        let k = s.scale.max(1e-6);
-        let f = unit_or_unchanged(s.forward);
-        let f = if dot(f, f) > 0.5 { f } else { [1.0, 0.0, 0.0] };
-        let side = if f[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
-        let l = unit_or_unchanged(blam_tags::math::real_math::cross(side, f));
-        let u = blam_tags::math::real_math::cross(f, l);
-        let p = s.position;
+        let Some(lens) = &tag.lens else { continue };
+        let mesh = *meshes[s.tag as usize].get_or_insert_with(|| made.mesh(layer, tag, lens));
         layer.instances.push(Instance {
-            mesh: MeshId(mesh),
-            transform: [f[0] * k, f[1] * k, f[2] * k, l[0] * k, l[1] * k, l[2] * k, u[0] * k, u[1] * k, u[2] * k, p[0], p[1], p[2]],
+            mesh,
+            transform: flare_transform(s),
             lighting: InstanceLighting::None,
             cubemap: None,
             fade: FadeRange::default(),
@@ -898,56 +658,105 @@ pub fn add_flare_quads(rig: &mut Halo3LightingRig, layer: &mut Halo3Layer, flare
             tags: FLARE,
             pick: PickId::new(10, index as u32),
         });
-        rig.flare_quads.push((layer.instances.len() - 1) as u32);
+        rig.flare_quads.push(FlareQuad {
+            instance: (layer.instances.len() - 1) as u32,
+            source: index as u32,
+            owner: s.owner,
+            object: s.owner.owner_object(lights),
+        });
     }
     rig.stats.flares = rig.flare_quads.len();
 }
 
-/// This frame's flare stages: the resolve into the occlusion target, then
-/// the draw.
-pub fn flare_stages(rig: &Halo3LightingRig, instance_base: u32, view: &View) -> Vec<(Halo3Slot, StageDesc)> {
-    if rig.flare_quads.is_empty() {
+/// This frame's flare stages for the flares `shown`: the resolve into the
+/// occlusion target, then the draw.
+pub fn flare_stages(rig: &Halo3LightingRig, instance_base: u32, view: &View, shown: impl Iterator<Item = FlareQuad>) -> Vec<(Halo3Slot, StageDesc)> {
+    let visible: Vec<(u32, f32)> = shown.map(|quad| (instance_base + quad.instance, 1.0)).collect();
+    if visible.is_empty() {
         return Vec::new();
     }
-    let visible: Vec<(u32, f32)> = rig.flare_quads.iter().map(|&local| (instance_base + local, 1.0)).collect();
     let mut resolve = rig.volume_stage("halo3 flare resolve", (FLARE, FLARE_RESOLVE), view, visible.clone(), vec![rig.targets.flare_occlusion()]);
+    resolve.select.pass = PassFilter::Opaque;
     resolve.clear = Some(ClearValues { color: Some([0.0; 4]), depth: None, stencil: None });
     let lit = rig.targets.lit.first().copied().unwrap_or(TargetRef::Hdr);
-    let draw = rig.volume_stage("halo3 flare draw", (FLARE, FLARE_DRAW), view, visible, vec![lit]);
+    let mut draw = rig.volume_stage("halo3 flare draw", (FLARE, FLARE_DRAW), view, visible, vec![lit]);
+    draw.select.pass = PassFilter::Transparent;
     vec![(Halo3Slot::AfterTransparents, resolve), (Halo3Slot::AfterTransparents, draw)]
+}
+
+/// [`flare_stages`] for the flares of every sky, whichever a view draws: what
+/// a loading card asks for beside a frame's own.
+pub(crate) fn sky_flare_stages(rig: &Halo3LightingRig, instance_base: u32, view: &View) -> Vec<(Halo3Slot, StageDesc)> {
+    let skies = rig.flare_quads.iter().copied().filter(|quad| matches!(quad.owner, FlareOwner::Sky { .. }));
+    flare_stages(rig, instance_base, view, skies)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use blam_sim::render::render_lens_flares::{FlareTable, attachment_scales, read_attachment_scales, flare_sources_with, sky_flare_sources};
-    use blam_sim::objects::object_definitions::elements;
     use blam_sim::objects::lights::OBJECT_FUNCTION_TIME;
+    use blam_sim::objects::object_definitions::{elements, halo3_object_definition};
+    use blam_sim::objects::object_functions::live::Live;
     use blam_sim::camera::flying_camera::FlyingCamera;
-    use crate::rasterizer::rasterizer_readback::read_back;
-    use crate::harness::device::gpu_for;
     use blam_tags::math::RealPoint3d;
 
-    fn tag() -> Halo3FlareTag {
-        Halo3FlareTag {
-            path: "f".into(),
-            tests_occlusion: true,
-            first_person_only: false,
-            falloff: 0,
-            occlusion_offset: 0.0,
-            offset_direction: FlareOffset::TowardViewer,
-            inner_share: 1.0,
-            radius: [1.0, 1.0],
-            radius_by_distance: false,
-            bitmap: None,
-            bitmap_index: 0,
-            color: [1.0; 3],
-            modulation: 0.0,
-            tint_power: 4.0,
-            brightness: [1.0; 2],
-            legacy: false,
-            fade: Default::default(),
-        }
+    /// A flare's patch reaches the resolve turned as its corners are, a pixel
+    /// a side at least, and only from in front of the eye.
+    #[test]
+    fn a_patch_keeps_its_turn_and_its_pixel() {
+        let camera = FlyingCamera { position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }, yaw: 0.0, pitch: 0.0, fov_y: std::f32::consts::FRAC_PI_2, speed: 1.0 };
+        let view = camera.view([200, 100]);
+        // Looking along x, 10 ahead: 5 pixels a unit.
+        let patch = |x: f32, across: [f32; 3], along: [f32; 3]| {
+            let corner = |a: f32, b: f32| std::array::from_fn(|axis| [x, 0.0, 0.0][axis] + a * across[axis] + b * along[axis]);
+            TappedPatch::of_corners(&view, [corner(-1.0, -1.0), corner(-1.0, 1.0), corner(1.0, 1.0), corner(1.0, -1.0)])
+        };
+        let near = |a: [f32; 2], b: [f32; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+        let turned = patch(10.0, [0.0, 2.0, 2.0], [0.0, -1.0, 1.0]).expect("ahead");
+        assert!(near(turned.center, [100.0, 50.0]), "{turned:?}");
+        let [across, along] = turned.sides;
+        let lengths = [across[0].hypot(across[1]), along[0].hypot(along[1])];
+        assert!(near(lengths, [200.0f32.sqrt(), 50.0f32.sqrt()]) && (across[0].abs() - across[1].abs()).abs() < 1e-3, "{turned:?}");
+        let speck = patch(10.0, [0.0, 0.01, 0.0], [0.0; 3]).expect("ahead");
+        assert!(near(speck.sides[0].map(f32::abs), [0.5, 0.0]) && near(speck.sides[1], [0.0, 0.5]), "{speck:?}");
+        assert!(patch(-10.0, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]).is_none(), "behind the eye");
+        assert_eq!(TappedPatch::block(None, 7)[12..16], (-1.0f32).to_le_bytes(), "no patch, no texel");
+        assert_eq!(TappedPatch::block(Some(turned), 7)[12..16], 7.0f32.to_le_bytes());
+    }
+
+    /// A camera-following sky's flare moves exactly as its parts do, and
+    /// takes its scale and forward from where its quads stand; a light's
+    /// ages by the level's clock.
+    #[test]
+    fn a_level_flare_draws_from_where_its_quads_stand() {
+        let source = FlareSource {
+            owner: FlareOwner::Sky { sky: 0, attachment: 0 },
+            tag: 0,
+            position: [100.0, 0.0, 50.0],
+            forward: [0.0, -1.0, 0.0],
+            tint: [0.5; 3],
+            scale: 2.0,
+            sky_follow: Some(([10.0, 0.0, 0.0], 0.25)),
+            live: None,
+            functions: None,
+        };
+        let (place, eye) = (flare_transform(&source), [18.0, 4.0, -8.0]);
+        let sky = LevelFlare::of(&source, None).input(place, 1.0, eye).expect("it has a scale");
+        let part = sky_follow_transform(place, [10.0, 0.0, 0.0], 0.25, eye);
+        assert_eq!(sky.position, part[9..12]);
+        assert_eq!(sky.position, [106.0, 3.0, 44.0]);
+        assert_eq!((sky.forward, sky.scale, sky.time, sky.age), ([0.0, -1.0, 0.0], 2.0, 3.0, 0.0));
+        let light = FlareSource { owner: FlareOwner::Light(0), sky_follow: None, ..source.clone() };
+        let made = LevelFlare::of(&light, None).input(place, 1.0, eye).expect("it has a scale");
+        assert_eq!((made.position, made.age), (source.position, 3.0));
+        assert!(sky.object_attached && !made.object_attached);
+        // One that moves is tinted and scaled for the frame, whatever its
+        // quads stand at, and is not made while its scale is 0.
+        let moving = FlareSource { live: Some(Live::new(|time| ([time; 3], time - 0.5))), ..light };
+        let place = flare_transform(&moving);
+        let at = |time: f32| LevelFlare::of(&moving, None).input(place, time, eye).map(|made| (made.tint, made.scale, made.forward));
+        assert_eq!([0.0, 0.5, 1.0].map(at), [None, None, Some(([1.0; 3], 0.5, [0.0, -1.0, 0.0]))]);
     }
 
     #[test]
@@ -961,114 +770,6 @@ mod tests {
         assert!(near_depth > depth, "reversed: nearer is deeper in the buffer");
         assert_eq!(nearer, pixel);
         assert!(project(&view, [-10.0, 0.0, 0.0]).is_none(), "behind the eye");
-        let flares = Halo3Flares {
-            tags: vec![tag(), Halo3FlareTag { inner_share: 0.25, ..tag() }, Halo3FlareTag { tests_occlusion: false, ..tag() }],
-            sources: (0..3)
-                .map(|t| FlareSource { owner: FlareOwner::Light(t), tag: t, position: [10.0, 0.0, 0.0], forward: [1.0, 0.0, 0.0], tint: [1.0; 3], scale: 1.0 })
-                .collect(),
-            warnings: Vec::new(),
-        };
-        let probes = flare_probes(&flares, &view);
-        assert_eq!(probes.len(), 2, "a flare with no occlusion test has no patch");
-        assert!((probes[0].half[0] - 4.0 * probes[1].half[0]).abs() < 1e-3, "the inner share shrinks the patch");
-        assert_eq!(flare_visibility(&flares.tags[2], None), 1.0);
-        assert_eq!(flare_visibility(&flares.tags[0], Some(0.05)), 0.0, "0.05 or less is not drawn");
-        assert!((flare_visibility(&flares.tags[0], Some(0.5)) - 0.5).abs() < 1e-6, "linear falloff");
-    }
-
-    const OCCLUDER_WGSL: &str = r"
-@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return vec4<f32>(p * 2.0 - 1.0, 0.5, 1.0);
-}
-";
-
-    /// The resolve measures what share of each patch the scene hides: an
-    /// occluder at depth 0.5 over the left half of a 256² target; patches
-    /// behind it (depth 0.25) read 0 over it, 1 clear of it, 0.5 straddling
-    /// its edge; a patch in front of it (0.75) reads 1; a patch half off the
-    /// screen counts its off-screen taps as hidden (Ares' expected count).
-    #[test]
-    fn the_resolve_counts_the_hidden_share_of_each_patch() {
-        let Some(gpu) = gpu_for("the_resolve_counts_the_hidden_share_of_each_patch") else { return };
-        let size = 256u32;
-        let format = wgpu::TextureFormat::Depth32Float;
-        let depth = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("flare test depth"),
-            size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("occluder"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(OCCLUDER_WGSL)),
-        });
-        let occluder = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("occluder"),
-            layout: None,
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: None,
-            multiview_mask: None,
-            cache: None,
-        });
-        let resolve = FlareResolve::new(gpu).expect("the resolve pipeline builds");
-        let depth_view = FlareResolve::depth_view(&depth);
-        let probe = |x: f32, y: f32, d: f32| FlareProbe { source: 0, center: [x, y], half: [8.0, 8.0], depth: d };
-        let probes = [
-            probe(64.0, 128.0, 0.25),  // behind the occluder: hidden
-            probe(192.0, 128.0, 0.25), // clear of it
-            probe(128.0, 128.0, 0.25), // across its edge
-            probe(64.0, 128.0, 0.75),  // in front of it
-            probe(250.0, 128.0, 0.25), // half off the screen, clear
-        ];
-        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("flare test") });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("occluder"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&occluder);
-            pass.set_scissor_rect(0, 0, size / 2, size);
-            pass.draw(0..3, 0..1);
-        }
-        resolve.encode(gpu, &mut encoder, &depth_view, &probes);
-        gpu.queue.submit([encoder.finish()]);
-        let bytes = read_back(gpu, &resolve.target.texture, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
-        let texel = |i: usize| -> [f32; 4] { std::array::from_fn(|k| f32::from_le_bytes(bytes[(i * 4 + k) * 4..(i * 4 + k) * 4 + 4].try_into().unwrap())) };
-        let fractions: Vec<f32> = (0..probes.len()).map(|i| texel(i)[0]).collect();
-        println!("flare fractions {fractions:?}, off-screen share {}", texel(4)[1]);
-        assert_eq!(fractions[0], 0.0, "hidden");
-        assert_eq!(fractions[1], 1.0, "clear");
-        assert_eq!(fractions[2], 0.5, "half across the edge");
-        assert_eq!(fractions[3], 1.0, "in front of the occluder");
-        // Ares divides by the whole rectangle (`expected_pixel_count`, not
-        // clipped): the off-screen columns count as hidden. The control: the
-        // on-screen share alone (the old rule) would read 1.
-        assert!((fractions[4] - 0.875).abs() < 1e-6, "off-screen taps count as hidden: {}", fractions[4]);
-        assert_ne!(fractions[4], 1.0);
-        assert!((texel(4)[1] - 0.875).abs() < 1e-6, "14 of 16 columns are on screen: {}", texel(4)[1]);
-        assert_eq!(texel(5), [0.0; 4], "texels past the count stay clear");
     }
 
     /// A kit level and its provider, or `None` (skip printed).
@@ -1091,9 +792,10 @@ mod tests {
     /// F11-SUN: riverworld's sun is no lens flare. Its sky scenery hangs no
     /// `lens_flare`, so the sky makes no flare source; the sun is the sky
     /// render model's own parts (`sundisk`, `sun_ring`, `sun_lines`,
-    /// `sun_halves`, drawn as transparents). The control: `s3d_powerhouse`'s
-    /// sky hangs `m30_settlement_sun_flare` on its `sun_flare` marker, and
-    /// the same walk finds it, owned by sky 0, away from the origin.
+    /// `sun_halves`, drawn as transparents). `s3d_powerhouse`'s sky hangs
+    /// `m30_settlement_sun_flare`, but on a `sun_flare` marker its model
+    /// lacks, and the game makes no flare without its marker (H3 Sapien
+    /// 0x14085F990).
     #[test]
     fn a_sky_makes_a_flare_only_when_it_hangs_one() {
         let Some((river, river_provider)) = kit_level("levels\\multi\\riverworld\\riverworld") else { return };
@@ -1112,19 +814,13 @@ mod tests {
         let mut table = FlareTable::default();
         let mut out = Halo3Flares::default();
         sky_flare_sources(&power, &mut table, &mut out, &power_provider);
-        println!(
-            "s3d_powerhouse: {} sky flares {:?} at {:?} ({:?})",
-            out.sources.len(),
-            table.tags.iter().map(|t| t.path.as_str()).collect::<Vec<_>>(),
-            out.sources.iter().map(|s| s.position).collect::<Vec<_>>(),
-            out.warnings
-        );
-        assert_eq!(out.sources.len(), 1, "the control: s3d_powerhouse's sky hangs its sun flare");
-        assert_eq!(out.sources[0].owner, FlareOwner::Sky { sky: 0, attachment: 0 });
-        assert!(table.tags[out.sources[0].tag as usize].path.ends_with("m30_settlement_sun_flare"));
-        // sky_settlement's render model has no `sun_flare` marker: the game
-        // falls back to the object's root node (`internal_object_get_markers_by_string_id`).
-        assert!(dot(out.sources[0].position, out.sources[0].position) < 1e-6, "at the sky object's root: its model has no sun_flare marker");
+        println!("s3d_powerhouse: sky flares at {:?} ({:?})", out.sources.iter().map(|s| s.position).collect::<Vec<_>>(), out.warnings);
+        let sky = power.scenario.skies[0].sky.as_ref().expect("s3d_powerhouse's sky");
+        let (definition, model) = halo3_object_definition(&power_provider, sky, &mut out.warnings).expect("the sky's definition");
+        let hung = definition.attachments.iter().find(|attachment| attachment.kind.path.ends_with("m30_settlement_sun_flare"));
+        assert_eq!(hung.expect("the control: the sky hangs its sun flare").marker, "sun_flare");
+        assert!(model.expect("the sky's model").markers.iter().all(|marker| !marker.group.eq_ignore_ascii_case("sun_flare")));
+        assert!(out.sources.is_empty(), "no marker, no flare: {:?}", out.sources);
     }
 
     /// F14-GLOW: no parked vehicle in riverworld makes a lens flare at rest.
@@ -1206,7 +902,7 @@ mod tests {
         assert!(lit.is_empty(), "no parked vehicle makes a flare at rest: {lit:?}");
 
         // Control: the same attachments with every function on draw.
-        let forced = flare_sources_with(&level, &objects, &Halo3Lights::default(), 0.0, &provider, crate::host::render_sim_rules(Some(provider.game())), true, &|_: usize, _: &str| (1.0, true));
+        let forced = flare_sources_with(&level, &objects, &Halo3Lights::default(), 0.0, &provider, crate::host::render_sim_rules(Some(provider.game())), &|_: usize, _: &str| (1.0, true));
         let lit = on_vehicles(&forced);
         println!("with every function on: {} flares on vehicles: {lit:?}", lit.len());
         for vehicle in ["objects\\vehicles\\warthog\\warthog", "objects\\vehicles\\mongoose\\mongoose", "objects\\vehicles\\banshee\\banshee"] {
@@ -1220,733 +916,6 @@ mod tests {
             lit.iter().any(|(path, owner, flare)| path.ends_with("banshee") && matches!(owner, FlareOwner::Object { .. }) && flare.ends_with("running_lights")),
             "control: the banshee's running lights"
         );
-    }
-}
-
-// ---- from Baboon app/model_preview/next/games/halo3/object_flares.rs
-
-// Halo 3's (and ODST's) object lens flares on the wgpu renderer (OF-H3):
-// the GL preview's `SpritePass::draw_flares` (`gen3/sprites.rs`), the last
-// of the object's sprites (`SpriteStage::Rest`: after the shield impact,
-// before the bloom), over FL-CORE's occlusion resolve
-// ([`crate::rasterizer::rasterizer_occlusion_queries`]).
-//
-// - **Which flares.** Each of `gen3.flares` the panel shows
-//   (`GEN3_FLARES`), its object's function values, change colours and
-//   pose, the onset of its scale from an [`EffectOnsets`] kept across
-//   bakes (the GL slot's `effect_onsets`), its event time; a light's own
-//   flare goes out with its light (`FlareLight::state` none).
-// - **Occlusion.** `occlusion_patch` (Halo 3's `lens_flare_render_occlusion`,
-//   halo3.dll 0x1806AFC60: the drawn radius at an opacity of 1, the inner
-//   share) gives the patch, or none for a flare that takes no test (its
-//   share is 1, as the GL's `None => Some(1.0)`). The GL counts the patch
-//   drawn as `sprite_quad` makes it with two samples-passed queries
-//   (`sprite_occlusion_late`); here each patch is FL-CORE's
-//   `FlarePatch::sprite` of it, counted by the resolve pass the frame
-//   encodes before the flares' stage ([`Halo3ObjectFlares::frame_pass`]),
-//   whose result texel the draw reads (`flare_share`: −1 with no sample on
-//   screen, which draws nothing, as the GL's `None` skips the flare).
-// - **The sprite from the share.** Halo 3's sprite is not linear in its
-//   share: `occlusion_fraction` runs it through the flare's falloff
-//   transition (none at or under the minimum visible), and with `radius
-//   scaled by occlusion` the radius takes the transitioned fraction twice
-//   (Ares `render/render_lens_flares.cpp` 441-446). So the GPU does not
-//   rework it: the GL preview's own `Gen3FlareAt::sprite` is run on the CPU
-//   at the share of 1 (the reference quad: centre, corners, colour, turn)
-//   and across the shares where it draws, from the cut (found by bisection:
-//   the largest share that draws nothing) to 1 in [`TABLE_STEPS`] steps,
-//   each step's alpha and radius against the reference's; the vertex stage
-//   reads the counted share, gives nothing at or under the cut, and
-//   otherwise interpolates the table and scales the reference quad about
-//   its centre. Nothing else of the sprite depends on the share (its
-//   centre, turn, colour and tint do not: `sprite`).
-// - **Quad.** `sprite_quad`'s: the corners in the view's plane about the
-//   centre, turned, each brought to the centre's clip depth and `w`
-//   (`corner_scale`, a corner's `w` held at the near fraction).
-// - **Fragment** (`flare.frag`'s tint branch, which Halo 3's sprite takes:
-//   `tint = (modulation, tint power)`): `lifted = map^power · map`,
-//   `rgb = (lifted · modulation + map · colour) · alpha`, alpha 1; a power
-//   of 0 takes the plain colour-times-map branch.
-// - **State** (`begin_flares`, `flares_state`): `SRC_ALPHA, ONE` into
-//   colour, no depth test (Halo 3's sprites are never depth tested), the
-//   shared quads' [`QuadLook::Flare`].
-
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, PoisonError};
-
-use blam_sim::camera::orbiting_camera::PERSPECTIVE_NEAR_FRACTION;
-use blam_sim::render::render_view::sprite_pixels;
-use blam_sim::models::model_features::paths::GEN3_FLARES;
-use blam_sim::effects::lens_flares::FlareSprite;
-use blam_sim::render::render_view::ViewFrame;
-use blam_sim::render::render_view::camera_view_frame;
-use blam_sim::effects::effects::EffectOnsets;
-use crate::render::render::ModelGpuFrame;
-use blam_sim::effects::lens_flares_gen3::Gen3FlareAt;
-use blam_sim::effects::lens_flares_gen3::Gen3FlareFrame;
-use crate::rasterizer::rasterizer_shader_definitions::StageSource;
-use crate::rasterizer::rasterizer_occlusion_queries::FlarePatch;
-use crate::rasterizer::rasterizer_occlusion_queries::FlareResolvePass;
-use crate::rasterizer::rasterizer_occlusion_queries::MAX_FLARES as MAX_FLARE_QUERIES;
-use crate::rasterizer::rasterizer_occlusion_queries::flare_counts_wgsl;
-use crate::rasterizer::rasterizer_occlusion_queries::result_target;
-use crate::effects::particle_emitter_material::map_texture;
-use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
-use crate::render::render_sprite_dx9::QuadLook;
-use crate::render::render_sprite_dx9::flare_corners;
-use crate::render::render_sprite_dx9::quad_state;
-use crate::render::views::render_object_view::FramePass;
-use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
-use crate::render_methods::render_method_submit::StorageData;
-use crate::render_methods::render_method_submit::DrawContext;
-use crate::render::render_scene::Scene;
-use crate::render::render_mesh::SortPoint;
-use crate::render::render_stages::DrawOrder;
-use crate::render::render_stages::PassFilter;
-use crate::render::render_stages::Select;
-use crate::render::render_stages::StageKind;
-use crate::render::render_stages::TargetSet;
-use crate::render::render_stages::FrameDesc;
-
-/// The flares' entry.
-pub const HALO3_OBJECT_FLARES: EntryName = EntryName("halo3 object flares");
-/// The flares' stage.
-pub const FLARE_STAGE: &str = "lens flares";
-/// Steps of a flare's table from its cut to a share of 1.
-pub const TABLE_STEPS: usize = 256;
-/// Bisection steps finding a flare's cut.
-const CUT_STEPS: usize = 24;
-/// Floats in a corner's record (five `vec4`s).
-pub const FLARE_RECORD_FLOATS: usize = 20;
-/// A quad's two triangles in strip order.
-const STRIP_TRIANGLES: [usize; 6] = [0, 1, 2, 2, 1, 3];
-
-/// How a flare's share comes to its draw.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum FlareShare {
-    /// No test: the share is 1 (`occlusion_patch` none).
-    Untested,
-    /// Patch `index` of the frame's resolve.
-    Counted(u32),
-}
-
-/// One flare's draw this bake: its reference sprite (at a share of 1) and
-/// its table.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FlareDraw {
-    pub reference: FlareSpriteParts,
-    pub share: FlareShare,
-    /// The largest share that draws nothing (0 for an untested flare).
-    pub cut: f32,
-    /// `TABLE_STEPS + 1` entries from the cut to 1: alpha, and the radius
-    /// over the reference's; empty for an untested flare.
-    pub table: Vec<[f32; 2]>,
-}
-
-/// What the draw needs of a `FlareSprite` (kept apart so the tests can make
-/// one).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FlareSpriteParts {
-    pub center: [f32; 3],
-    pub extent: [f32; 2],
-    pub rotation: f32,
-    pub color: [f32; 3],
-    pub alpha: f32,
-    /// `(modulation, tint power)`; a power of 0 draws colour times map.
-    pub tint: [f32; 2],
-}
-
-impl FlareSpriteParts {
-    pub fn of(sprite: &FlareSprite) -> Self {
-        Self { center: sprite.center, extent: sprite.extent, rotation: sprite.rotation, color: sprite.color, alpha: sprite.alpha, tint: sprite.tint.unwrap_or([0.0; 2]) }
-    }
-
-    fn sprite(&self) -> FlareSprite {
-        FlareSprite {
-            center: self.center,
-            extent: self.extent,
-            rotation: self.rotation,
-            color: self.color,
-            alpha: self.alpha,
-            image: 0,
-            highlight: None,
-            tint: Some(self.tint),
-            depth_tested: false,
-        }
-    }
-}
-
-/// A sprite's radius against `reference`'s (by the wider of its axes).
-fn radius_ratio(sprite: &FlareSprite, reference: &FlareSpriteParts) -> f32 {
-    let axis = usize::from(reference.extent[1].abs() > reference.extent[0].abs());
-    if reference.extent[axis] == 0.0 { 0.0 } else { sprite.extent[axis] / reference.extent[axis] }
-}
-
-/// The table of a flare whose sprite at share `s` is `sprite_at(s)`, given
-/// its reference at 1 (module doc): the cut (bisection between a share of 0,
-/// which never draws, and 1), then [`TABLE_STEPS`] + 1 steps from just above
-/// the cut to 1. None where the reference does not draw.
-pub fn flare_table(sprite_at: impl Fn(f32) -> Option<FlareSprite>) -> Option<(FlareSpriteParts, f32, Vec<[f32; 2]>)> {
-    let reference = FlareSpriteParts::of(&sprite_at(1.0)?);
-    let (mut lo, mut hi) = (0.0f32, 1.0f32);
-    for _ in 0..CUT_STEPS {
-        let middle = (lo + hi) * 0.5;
-        if sprite_at(middle).is_some() {
-            hi = middle;
-        } else {
-            lo = middle;
-        }
-    }
-    let table = (0..=TABLE_STEPS)
-        .map(|step| {
-            let share = if step == 0 { hi } else { lo + (1.0 - lo) * step as f32 / TABLE_STEPS as f32 };
-            sprite_at(share).map_or([0.0; 2], |sprite| [sprite.alpha, radius_ratio(&sprite, &reference)])
-        })
-        .collect();
-    Some((reference, lo, table))
-}
-
-/// The table read as the vertex stage reads it: none at or under the cut,
-/// else the entries either side interpolated (the shader's twin).
-#[cfg(test)]
-pub fn table_at(cut: f32, table: &[[f32; 2]], share: f32) -> Option<[f32; 2]> {
-    if share <= cut || table.len() < 2 {
-        return None;
-    }
-    let steps = (table.len() - 1) as f32;
-    let t = ((share - cut) / (1.0 - cut)).clamp(0.0, 1.0) * steps;
-    let k = (t.floor() as usize).min(table.len() - 2);
-    let f = t - k as f32;
-    let (a, b) = (table[k], table[k + 1]);
-    Some([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f])
-}
-
-/// A flare's six records (`FLARE_RECORD_FLOATS` each): corner and patch,
-/// map coordinates with its table's start and steps, colour and reference
-/// alpha, centre and cut, tint and a share fixed on the CPU (`fixed`: the
-/// gates' count of the drawn depth; none reads the resolve).
-pub fn flare_records(draw: &FlareDraw, view: &ViewFrame, table_start: u32, fixed: Option<Option<f32>>, out: &mut Vec<f32>) {
-    let sprite = draw.reference.sprite();
-    let corners = flare_corners(&sprite, view);
-    let patch = match draw.share {
-        FlareShare::Untested => -1.0,
-        FlareShare::Counted(index) => index as f32,
-    };
-    let steps = if draw.table.is_empty() { 0.0 } else { (draw.table.len() - 1) as f32 };
-    let (fixed_share, fixed_on) = match fixed {
-        Some(share) => (share.unwrap_or(-1.0), 1.0),
-        None => (-1.0, 0.0),
-    };
-    let [red, green, blue] = draw.reference.color;
-    let [x, y, z] = draw.reference.center;
-    for corner in STRIP_TRIANGLES {
-        let [cx, cy, cz, u, v] = corners[corner];
-        out.extend_from_slice(&[cx, cy, cz, patch]);
-        out.extend_from_slice(&[u, v, table_start as f32, steps]);
-        out.extend_from_slice(&[red, green, blue, draw.reference.alpha]);
-        out.extend_from_slice(&[x, y, z, draw.cut]);
-        out.extend_from_slice(&[draw.reference.tint[0], draw.reference.tint[1], fixed_share, fixed_on]);
-    }
-}
-
-/// The flare program (module doc).
-pub fn flare_wgsl() -> String {
-    let counts = flare_counts_wgsl("occlusion");
-    format!(
-        r#"
-struct Draw {{
-    view_proj: mat4x4<f32>,
-    eye: vec4<f32>,
-    // x: 1 when the matrix writes OpenGL depth (apply the fix-up).
-    params: vec4<f32>,
-}};
-@group(0) @binding(0) var<uniform> draw: Draw;
-@group(1) @binding(0) var map: texture_2d<f32>;
-@group(1) @binding(1) var map_sampler: sampler;
-@group(1) @binding(2) var occlusion: texture_2d<f32>;
-
-struct Record {{
-    // w: the patch (below 0: untested).
-    position: vec4<f32>,
-    // The map coordinates, the table's start and steps.
-    uv: vec4<f32>,
-    // The colour, and the reference alpha.
-    color: vec4<f32>,
-    // The centre; w: the cut.
-    center: vec4<f32>,
-    // The tint (modulation, power); a share fixed on the CPU (below 0:
-    // none on screen), used when w is 1.
-    tint: vec4<f32>,
-}};
-@group(2) @binding(0) var<storage, read> records: array<Record>;
-@group(2) @binding(1) var<storage, read> table: array<vec4<f32>>;
-{counts}
-const NEAR: f32 = {PERSPECTIVE_NEAR_FRACTION:?};
-
-struct VsOut {{
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) color: vec4<f32>,
-    @location(2) @interpolate(flat) tint: vec2<f32>,
-}};
-
-@vertex
-fn vs_flare(@location(0) unused: f32, @builtin(vertex_index) index: u32) -> VsOut {{
-    var out: VsOut;
-    out.position = vec4<f32>(0.0, 0.0, 0.0, 1.0) + vec4<f32>(unused * 0.0);
-    out.uv = vec2<f32>(0.0);
-    out.color = vec4<f32>(0.0);
-    out.tint = vec2<f32>(0.0);
-    if (index >= arrayLength(&records)) {{
-        return out;
-    }}
-    let r = records[index];
-    var alpha = r.color.a;
-    var ratio = 1.0;
-    if (r.position.w >= 0.0) {{
-        var share = flare_share(u32(r.position.w + 0.5));
-        if (r.tint.w > 0.5) {{
-            share = r.tint.z;
-        }}
-        let cut = r.center.w;
-        if (share < 0.0 || share <= cut) {{
-            return out;
-        }}
-        let steps = r.uv.w;
-        let t = clamp((share - cut) / (1.0 - cut), 0.0, 1.0) * steps;
-        let k = min(floor(t), steps - 1.0);
-        let f = t - k;
-        let start = u32(r.uv.z + 0.5) + u32(k);
-        let entry = mix(table[start], table[start + 1u], vec4<f32>(f));
-        alpha = entry.x;
-        ratio = entry.y;
-        if (alpha <= 0.0 || ratio <= 0.0) {{
-            return out;
-        }}
-    }}
-    let center = r.center.xyz;
-    let world = center + (r.position.xyz - center) * ratio;
-    // `sprite_quad`: the corner brought to the centre's w and depth.
-    let middle = draw.view_proj * vec4<f32>(center, 1.0);
-    let k = draw.view_proj * vec4<f32>(world, 1.0);
-    let scale = middle.w / max(k.w, NEAR);
-    var clip = vec4<f32>(k.xy * scale, middle.z, middle.w);
-    if (draw.params.x > 0.5) {{
-        clip.z = (clip.z + clip.w) * 0.5;
-    }}
-    clip.y = -clip.y;
-    out.position = clip;
-    out.uv = r.uv.xy;
-    out.color = vec4<f32>(r.color.rgb, alpha);
-    out.tint = r.tint.xy;
-    return out;
-}}
-
-// `flare.frag`'s tint branch, or colour times map with no power.
-@fragment
-fn fs_flare(i: VsOut) -> @location(0) vec4<f32> {{
-    let m = textureSample(map, map_sampler, i.uv);
-    let c = i.color;
-    if (i.tint.y > 0.0) {{
-        let lifted = pow(m, vec4<f32>(i.tint.y)) * m;
-        return vec4<f32>((lifted.rgb * i.tint.x + m.rgb * c.rgb) * c.a, 1.0);
-    }}
-    return vec4<f32>(c.rgb * m.rgb, c.a * m.a);
-}}
-"#
-    )
-}
-
-#[derive(Default)]
-struct FeedState {
-    /// Per flare, this bake's draw (none: nothing drawn).
-    draws: Vec<Option<FlareDraw>>,
-    /// The camera's frame the records were made from.
-    view: Option<ViewFrame>,
-    /// Per flare, its records and table (none: nothing drawn).
-    storage: Vec<Option<(StorageData, StorageData)>>,
-    patches: Vec<FlarePatch>,
-    /// Per patch, a share fixed on the CPU (the gates).
-    fixed: Option<Vec<Option<f32>>>,
-    onsets: EffectOnsets,
-}
-
-impl FeedState {
-    /// Each flare's storage from its draw.
-    fn restore(&mut self) {
-        let Some(view) = self.view else { return };
-        self.storage = self
-            .draws
-            .iter()
-            .map(|draw| {
-                let draw = draw.as_ref()?;
-                let fixed = match (draw.share, &self.fixed) {
-                    (FlareShare::Counted(index), Some(shares)) => Some(shares.get(index as usize).copied().flatten()),
-                    _ => None,
-                };
-                let mut records = Vec::with_capacity(6 * FLARE_RECORD_FLOATS);
-                flare_records(draw, &view, 0, fixed, &mut records);
-                // At least one entry: a storage array is never empty.
-                let mut table: Vec<f32> = draw.table.iter().flat_map(|&[alpha, ratio]| [alpha, ratio, 0.0, 0.0]).collect();
-                table.extend_from_slice(&[0.0; 4]);
-                let bytes = |floats: &[f32]| StorageData::new(Arc::from(floats.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>()));
-                Some((bytes(&records), bytes(&table)))
-            })
-            .collect();
-    }
-}
-
-struct FlareFeed {
-    state: Mutex<FeedState>,
-    /// The frame target the resolve writes, as the frame last placed it.
-    target: AtomicU32,
-}
-
-impl FlareFeed {
-    fn lock(&self) -> std::sync::MutexGuard<'_, FeedState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn storage(&self, index: usize) -> Option<(StorageData, StorageData)> {
-        self.lock().storage.get(index).cloned().flatten()
-    }
-}
-
-/// One flare's material: its map, this bake's records.
-pub struct Halo3FlareMaterial {
-    index: usize,
-    feed: Arc<FlareFeed>,
-    vertex: ShaderStage,
-    fragment: ShaderStage,
-    map: MaterialTexture,
-    state: PassState,
-}
-
-impl MaterialPasses for Halo3FlareMaterial {
-    fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
-        if entry != HALO3_OBJECT_FLARES {
-            return None;
-        }
-        self.feed.storage(self.index)?;
-        Some(PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: placeholder_layout().id(), interface: None, state: self.state.clone() })
-    }
-
-    /// Its map, and the resolve's result target.
-    fn draw_textures(&self, entry: EntryName, _draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
-        if entry != HALO3_OBJECT_FLARES {
-            return Vec::new();
-        }
-        let target = TargetRef::Frame(self.feed.target.load(Ordering::Relaxed));
-        vec![self.map.clone(), MaterialTexture::frame(target, SamplerState::point_clamp())]
-    }
-
-    fn draw_storage(&self, entry: EntryName, _draw: &DrawContext<'_>) -> Vec<StorageData> {
-        if entry != HALO3_OBJECT_FLARES {
-            return Vec::new();
-        }
-        match self.feed.storage(self.index) {
-            Some((records, table)) => vec![records, table],
-            None => vec![StorageData::new(Arc::from(Vec::new())), StorageData::new(Arc::from(vec![0u8; 16]))],
-        }
-    }
-
-    fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        [&self.vertex, &self.fragment].into_iter().find(|stage| stage.id() == id).cloned()
-    }
-}
-
-/// The object's lens flares in a scene (module doc).
-pub struct Halo3ObjectFlares {
-    feed: Arc<FlareFeed>,
-    /// The flares' scene instance.
-    pub instance: u32,
-    /// The resolve pass for the result target it writes (made again when
-    /// the frame moves the target).
-    pass: Mutex<Option<(TargetRef, Arc<FlareResolvePass>)>>,
-    pub notes: Vec<String>,
-}
-
-impl Halo3ObjectFlares {
-    /// `frame`'s flares as one mesh of a part each (six records' indices),
-    /// one instance tagged `OBJECT` at the identity; none without flares.
-    pub fn attach(frame: &ModelGpuFrame, scene: &mut Scene) -> Option<Self> {
-        let flares = &frame.preview.gen3.flares;
-        if flares.is_empty() {
-            return None;
-        }
-        let feed = Arc::new(FlareFeed { state: Mutex::new(FeedState::default()), target: AtomicU32::new(0) });
-        let source: Arc<str> = Arc::from(flare_wgsl());
-        let vertex = ShaderStage { label: "halo3 object flares", source: StageSource::Wgsl(Arc::clone(&source)), entry: "vs_flare".to_owned() };
-        let fragment = ShaderStage { label: "halo3 object flares", source: StageSource::Wgsl(source), entry: "fs_flare".to_owned() };
-        let mut parts = Vec::with_capacity(flares.len());
-        let mut indices = Vec::with_capacity(flares.len() * 6);
-        for (index, at) in flares.iter().enumerate() {
-            let material = Arc::new(Halo3FlareMaterial {
-                index,
-                feed: Arc::clone(&feed),
-                vertex: vertex.clone(),
-                fragment: fragment.clone(),
-                map: map_texture(Some(at.bitmap()), None),
-                state: quad_state(QuadLook::Flare { depth_tested: false }),
-            });
-            let id = MaterialId(scene.materials.len() as u32);
-            scene.materials.push(MaterialEntry { passes: material });
-            let start = indices.len() as u32;
-            indices.extend(0..6u32);
-            parts.push(MeshPart { index_start: start, index_count: 6, material: id, kind: PartKind::Transparent, sort: Some(SortPoint { position: [0.0; 3], farther: 0.0, plane: None }) });
-        }
-        let reach = 1.0e5;
-        scene.meshes.push(MeshEntry {
-            desc: MeshDesc { layout: placeholder_layout(), vertices: Arc::from(vec![0u8; 6 * 4]), indices: Arc::from(indices), parts, streams: Vec::new(), bounds: Aabb { min: [-reach; 3], max: [reach; 3] } },
-        });
-        scene.instances.push(Instance {
-            mesh: MeshId(scene.meshes.len() as u32 - 1),
-            transform: IDENTITY_TRANSFORM,
-            lighting: InstanceLighting::None,
-            cubemap: None,
-            fade: FadeRange::default(),
-            cluster: None,
-            tags: DrawableTags::OBJECT,
-            pick: PickId::NONE,
-        });
-        let mut notes = Vec::new();
-        if flares.len() > MAX_FLARES {
-            notes.push(format!("{} flares; the resolve counts the first {MAX_FLARE_QUERIES} patches", flares.len()));
-        }
-        Some(Self { feed, instance: scene.instances.len() as u32 - 1, pass: Mutex::new(None), notes })
-    }
-
-    /// The instance for the frame's visible set, drawn whole.
-    pub fn visible(&self) -> Vec<(u32, f32)> {
-        vec![(self.instance, 1.0)]
-    }
-
-    /// `frame` drawn at `size` (module doc): each flare's patch, reference
-    /// sprite and table.
-    pub fn bake(&self, frame: &ModelGpuFrame, size: [u32; 2]) {
-        let view = camera_view_frame(&frame.camera);
-        let gpu_view = View::of_orbit(&frame.camera, size);
-        let bones = frame.bones.as_ref().map(|bones| bones.as_slice());
-        let viewport = [size[0] as i32, size[1] as i32];
-        let pixels = |center: [f32; 3], half: [f32; 2]| sprite_pixels(&frame.camera, viewport, center, half);
-        let mut state = self.feed.lock();
-        let mut draws = Vec::with_capacity(frame.preview.gen3.flares.len());
-        let mut patches = Vec::new();
-        for (index, at) in frame.preview.gen3.flares.iter().enumerate() {
-            let draw = flare_draw(frame, index, at, &view, bones, &pixels, &mut state.onsets, |patch| {
-                if patches.len() >= MAX_FLARES {
-                    return None;
-                }
-                patches.push(FlarePatch::sprite(&gpu_view, &view, patch));
-                Some(patches.len() as u32 - 1)
-            });
-            draws.push(draw);
-        }
-        state.draws = draws;
-        state.patches = patches;
-        state.view = Some(view);
-        state.fixed = None;
-        state.restore();
-    }
-
-    /// The flares drawing this bake, and how many take a test.
-    #[cfg(any(test, feature = "test-support"))]
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
-    pub fn counts(&self) -> (usize, usize) {
-        let state = self.feed.lock();
-        (state.draws.iter().flatten().count(), state.patches.len())
-    }
-
-    /// This bake's patches, in resolve order.
-    pub fn patches(&self) -> Vec<FlarePatch> {
-        self.feed.lock().patches.clone()
-    }
-
-    /// Fix each patch's share on the CPU (the gates' count of the drawn
-    /// depth, FL-CORE's `count_patch`) in place of the resolve's.
-    #[cfg(any(test, feature = "test-support"))]
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
-    pub fn fix_shares(&self, shares: Vec<Option<f32>>) {
-        let mut state = self.feed.lock();
-        state.fixed = Some(shares);
-        state.restore();
-    }
-
-    /// The resolve's target and the flares' stage into `desc`: the target
-    /// after the frame's own, the stage after everything that lights the
-    /// scene and before the bloom (`SpriteStage::Rest`, then the bloom, in
-    /// `Gen3State::draw`). Call it after every other target is added.
-    pub fn add_flare_stage(&self, desc: &mut FrameDesc) {
-        let target = desc.targets.len() as u32;
-        desc.targets.push(result_target());
-        self.feed.target.store(target, Ordering::Relaxed);
-        let at = desc
-            .stages
-            .iter()
-            .position(|stage| stage.name == "camo bloom source" || crate::render::views::object_view::features::is_bloom_stage(stage.name) || stage.name == "composite")
-            .unwrap_or(desc.stages.len());
-        desc.stages.insert(at, flare_stage());
-    }
-
-    /// The resolve, encoded right before the flares' stage of `desc` (a
-    /// frame [`Self::add_flare_stage`] placed them in), with this bake's
-    /// patches; none without the stage or a patch.
-    pub fn frame_pass(&self, desc: &FrameDesc) -> Option<(usize, Arc<dyn FramePass>)> {
-        let stage = desc.stages.iter().position(|stage| stage.name == FLARE_STAGE)?;
-        let target = desc.target_named("flare occlusion")?;
-        let patches = self.patches();
-        if patches.is_empty() {
-            return None;
-        }
-        let mut held = self.pass.lock().unwrap_or_else(PoisonError::into_inner);
-        let pass = match &*held {
-            Some((known, pass)) if *known == target => Arc::clone(pass),
-            _ => {
-                let pass = Arc::new(FlareResolvePass::new(target, TargetRef::Depth));
-                *held = Some((target, Arc::clone(&pass)));
-                pass
-            }
-        };
-        pass.set_patches(patches);
-        Some((stage, pass as Arc<dyn FramePass>))
-    }
-}
-
-/// `draw_flares` for flare `index` (module doc): none when it draws nothing
-/// this frame; `count` takes its patch into the resolve and hands back its
-/// index (none past the resolve's room).
-#[allow(clippy::too_many_arguments)]
-fn flare_draw(
-    frame: &ModelGpuFrame,
-    index: usize,
-    at: &Gen3FlareAt,
-    view: &ViewFrame,
-    bones: Option<&[[f32; 4]]>,
-    pixels: &dyn Fn([f32; 3], [f32; 2]) -> f32,
-    onsets: &mut EffectOnsets,
-    count: impl FnOnce(&FlareSprite) -> Option<u32>,
-) -> Option<FlareDraw> {
-    if !frame.shown.is(GEN3_FLARES, index) {
-        return None;
-    }
-    let values = frame.function_values_of_object(at.object);
-    let onset = onsets.of(at.object, at.scale_name(), values, frame.time);
-    let event_time = at.event_time(frame.time, onset);
-    // A light's own flare goes out with its light.
-    let colors = frame.change_colors_of_object(at.object);
-    let light = match at.light().map(|light| light.state(values, &colors, frame.time, onset)) {
-        Some(None) => return None,
-        state => state.flatten(),
-    };
-    let flare_at = Gen3FlareFrame { light, values, bones, view, time: event_time };
-    match at.occlusion_patch(flare_at, pixels) {
-        None => {
-            let sprite = at.sprite(flare_at, 1.0, 0)?;
-            Some(FlareDraw { reference: FlareSpriteParts::of(&sprite), share: FlareShare::Untested, cut: 0.0, table: Vec::new() })
-        }
-        Some(patch) => {
-            let (reference, cut, table) = flare_table(|share| at.sprite(flare_at, share, 0))?;
-            let share = FlareShare::Counted(count(&patch)?);
-            Some(FlareDraw { reference, share, cut, table })
-        }
-    }
-}
-
-/// The flares' stage: their entry into the accumulation, the depth attached
-/// read only (no test: their state compares always).
-pub fn flare_stage() -> StageDesc {
-    StageDesc {
-        name: FLARE_STAGE,
-        kind: StageKind::Draw,
-        targets: TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
-        select: Select { tags: DrawableTags::OBJECT, pass: PassFilter::Transparent },
-        entry: HALO3_OBJECT_FLARES,
-        order: DrawOrder::StateSorted,
-        depth_read_only: true,
-        ..StageDesc::default()
-    }
-}
-
-#[cfg(test)]
-mod tests_object_flares {
-    use super::*;
-
-    fn sprite(alpha: f32, radius: f32) -> FlareSprite {
-        FlareSprite { center: [0.0, 10.0, 0.0], extent: [radius * 2.0, radius], rotation: 0.3, color: [1.0, 0.5, 0.25], alpha, image: 0, highlight: None, tint: Some([0.5, 2.0]), depth_tested: false }
-    }
-
-    /// Halo 3's shape (module doc): nothing at or under a minimum, the
-    /// fraction a smooth curve, the alpha by it and the radius by
-    /// `(1 + f) / 2 · f`.
-    fn halo3_like(share: f32) -> Option<FlareSprite> {
-        if share <= 0.05 {
-            return None;
-        }
-        let fraction = share * share * (3.0 - 2.0 * share);
-        Some(sprite(0.8 * fraction, ((1.0 + fraction) * 0.5).clamp(0.0, 1.0) * fraction))
-    }
-
-    /// The table finds the cut and reads back the sprite between its steps
-    /// within a byte of its alpha and a thousandth of its radius; at and
-    /// under the cut nothing. The control: a linear read of the share (the
-    /// shared quads' trick) misses Halo 3's sprite by far more.
-    #[test]
-    fn the_table_follows_a_sprite_not_linear_in_its_share() {
-        let (reference, cut, table) = flare_table(halo3_like).expect("draws at 1");
-        assert!((cut - 0.05).abs() < 1e-5, "{cut}");
-        assert_eq!(table.len(), TABLE_STEPS + 1);
-        assert_eq!(reference.alpha, 0.8);
-        assert_eq!(table_at(cut, &table, cut), None, "at the cut");
-        assert_eq!(table_at(cut, &table, 0.01), None);
-        assert!(table_at(cut, &table, 0.0501).is_some(), "just past it");
-        let mut linear_miss = 0.0f32;
-        for k in 1..200 {
-            let share = 0.051 + 0.949 * k as f32 / 200.0;
-            let want = halo3_like(share).unwrap();
-            let [alpha, ratio] = table_at(cut, &table, share).unwrap();
-            assert!((alpha - want.alpha).abs() < 0.5 / 255.0, "{share}: {alpha} against {}", want.alpha);
-            assert!((ratio - want.extent[1] / reference.extent[1]).abs() < 1e-3, "{share}");
-            linear_miss = linear_miss.max((reference.alpha * share - want.alpha).abs());
-        }
-        assert!(linear_miss > 10.0 / 255.0, "the control: {linear_miss}");
-    }
-
-    /// A flare whose reference does not draw has no table.
-    #[test]
-    fn a_flare_dark_at_one_has_no_table() {
-        assert!(flare_table(|_| None).is_none());
-    }
-
-    /// The records carry the corner, the patch, the table's place, the
-    /// reference colour and alpha, the centre and cut, the tint and the
-    /// fixed share; an untested flare names no patch.
-    #[test]
-    fn records_carry_the_draw() {
-        let view = ViewFrame { eye: [0.0; 3], forward: [0.0, 1.0, 0.0], right: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0] };
-        let draw = FlareDraw { reference: FlareSpriteParts::of(&sprite(0.8, 1.0)), share: FlareShare::Counted(3), cut: 0.05, table: vec![[0.0; 2]; TABLE_STEPS + 1] };
-        let mut out = Vec::new();
-        flare_records(&draw, &view, 0, Some(Some(0.5)), &mut out);
-        assert_eq!(out.len(), 6 * FLARE_RECORD_FLOATS);
-        assert_eq!(out[3], 3.0);
-        assert_eq!(out[7], TABLE_STEPS as f32);
-        assert_eq!(&out[8..12], &[1.0, 0.5, 0.25, 0.8]);
-        assert_eq!(&out[12..16], &[0.0, 10.0, 0.0, 0.05]);
-        assert_eq!(&out[16..20], &[0.5, 2.0, 0.5, 1.0]);
-        let untested = FlareDraw { share: FlareShare::Untested, table: Vec::new(), ..draw };
-        let mut plain = Vec::new();
-        flare_records(&untested, &view, 0, None, &mut plain);
-        assert_eq!((plain[3], plain[7], plain[19]), (-1.0, 0.0, 0.0));
-    }
-
-    /// The program validates; the stage adds into the accumulation.
-    #[test]
-    fn the_program_validates() {
-        let source = flare_wgsl();
-        let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}\n{source}", e.emit_to_string(&source)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("the flare WGSL validates");
-        let stage = flare_stage();
-        assert_eq!((stage.entry, stage.targets.color.clone()), (HALO3_OBJECT_FLARES, vec![TargetRef::Hdr]));
-        assert!(stage.depth_read_only);
     }
 }
 
@@ -2071,22 +1040,25 @@ pub fn flare_taps(depth_at: impl Fn([i32; 2]) -> f32, size: [u32; 2], patch: &Oc
 /// `texture_depth_2d` when `depth_texture`, else a `texture_2d<f32>` whose
 /// red channel is the depth): `flare_occlusion_taps(center, half,
 /// patch_depth, n)` returns (passed, on screen, total) as floats, the
-/// arguments as in [`OcclusionPatch`]. Callable from any stage.
+/// arguments as in [`OcclusionPatch`]; `flare_occlusion_patch_taps(center,
+/// across, along, patch_depth, n)` the same for a patch turned on screen
+/// ([`TappedPatch`]). Callable from any stage.
 pub fn flare_taps_wgsl(depth: &str, depth_texture: bool) -> String {
     let channel = if depth_texture { "" } else { ".r" };
     format!(
         r"
 // Lens flare occlusion taps (effects::flare_occlusion): n x n taps over the
-// area's rectangle; an off-screen tap is not on screen and does not pass;
-// reversed depth: a tap passes when the area is at least as near as the scene.
-fn flare_occlusion_taps(center: vec2<f32>, half: vec2<f32>, patch_depth: f32, n: u32) -> vec3<f32> {{
+// area, its half sides `across` and `along`; an off-screen tap is not on
+// screen and does not pass; reversed depth: a tap passes when the area is at
+// least as near as the scene.
+fn flare_occlusion_patch_taps(center: vec2<f32>, across: vec2<f32>, along: vec2<f32>, patch_depth: f32, n: u32) -> vec3<f32> {{
     let dims = vec2<i32>(textureDimensions({depth}));
     var passed = 0u;
     var on_screen = 0u;
     for (var y = 0u; y < n; y++) {{
         for (var x = 0u; x < n; x++) {{
             let t = (vec2<f32>(f32(x), f32(y)) + 0.5) / f32(n) * 2.0 - 1.0;
-            let texel = vec2<i32>(floor(center + t * half));
+            let texel = vec2<i32>(floor(center + t.x * across + t.y * along));
             if (all(texel >= vec2<i32>(0)) && all(texel < dims)) {{
                 on_screen++;
                 if (patch_depth >= textureLoad({depth}, texel, 0){channel}) {{
@@ -2096,6 +1068,11 @@ fn flare_occlusion_taps(center: vec2<f32>, half: vec2<f32>, patch_depth: f32, n:
         }}
     }}
     return vec3<f32>(f32(passed), f32(on_screen), f32(n * n));
+}}
+
+// The same over an upright rectangle.
+fn flare_occlusion_taps(center: vec2<f32>, half: vec2<f32>, patch_depth: f32, n: u32) -> vec3<f32> {{
+    return flare_occlusion_patch_taps(center, vec2<f32>(half.x, 0.0), vec2<f32>(0.0, half.y), patch_depth, n);
 }}
 
 // The games' share (passed over the whole area); 0 for no taps.
@@ -2215,9 +1192,9 @@ struct Params { count: vec4<u32>, patches: array<vec4<f32>, 16> }
 @fragment fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     let index = u32(at.x);
     if (index >= params.count.x) { return vec4<f32>(0.0); }
-    let rect = params.patches[index * 2u];
-    let depth = params.patches[index * 2u + 1u].x;
-    let taps = flare_occlusion_taps(rect.xy, rect.zw, depth, params.count.y);
+    let center = params.patches[index * 2u];
+    let sides = params.patches[index * 2u + 1u];
+    let taps = flare_occlusion_patch_taps(center.xy, sides.xy, sides.zw, center.z, params.count.y);
     return vec4<f32>(flare_occlusion_visible(taps), taps.y / taps.z, taps.x, 1.0);
 }
 ";
@@ -2248,7 +1225,9 @@ struct Params { count: vec4<u32>, patches: array<vec4<f32>, 16> }
     /// buffer. An area behind it reads 0 (the flare draws nothing); the same
     /// area moved clear of it reads 1 (it draws: the control that must
     /// disagree); across the edge 0.5; in front of the wall 1; half off the
-    /// screen 0.875 by the games' rule. Each matches the CPU twin.
+    /// screen 0.875 by the games' rule. Each matches the CPU twin. A strip
+    /// that reaches past the edge clears it by a quarter, and not at all
+    /// turned upright.
     #[test]
     fn a_wall_hides_the_area_and_the_open_screen_does_not() {
         use std::borrow::Cow;
@@ -2323,16 +1302,13 @@ struct Params { count: vec4<u32>, patches: array<vec4<f32>, 16> }
             cache: None,
         });
         let patches = [patch(64.0, 128.0, 0.25), patch(192.0, 128.0, 0.25), patch(128.0, 128.0, 0.25), patch(64.0, 128.0, 0.75), patch(250.0, 128.0, 0.25)];
-        let mut words = vec![0u32; 4 + 16 * 4];
-        words[0] = patches.len() as u32;
-        words[1] = TAPS;
-        for (i, p) in patches.iter().enumerate() {
-            let at = 4 + i * 8;
-            for (k, v) in [p.center[0], p.center[1], p.half[0], p.half[1], p.depth].into_iter().enumerate() {
-                words[at + k] = v.to_bits();
-            }
-        }
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let strip = |sides: [[f32; 2]; 2]| TappedPatch { center: [120.0, 128.0], sides, depth: 0.25 };
+        let upright = patches.map(|p| TappedPatch { center: p.center, sides: [[p.half[0], 0.0], [0.0, p.half[1]]], depth: p.depth });
+        let tapped: Vec<TappedPatch> = upright.into_iter().chain([strip([[16.0, 0.0], [0.0, 1.0]]), strip([[0.0, 16.0], [1.0, 0.0]])]).collect();
+        let mut bytes: Vec<u8> = [tapped.len() as u32, TAPS, 0, 0].iter().flat_map(|word| word.to_le_bytes()).collect();
+        bytes.extend(tapped.iter().flat_map(|&patch| TappedPatch::block(Some(patch), 0)));
+        // The shader's whole table.
+        bytes.resize(16 + 16 * 16, 0);
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("flare taps probe"),
             size: bytes.len() as u64,
@@ -2398,8 +1374,9 @@ struct Params { count: vec4<u32>, patches: array<vec4<f32>, 16> }
         gpu.queue.submit([encoder.finish()]);
         let read = crate::rasterizer::rasterizer_readback::read_back(gpu, &out, wgpu::TextureAspect::All, 0, 0).expect("the texture reads back");
         let texel = |i: usize| -> [f32; 4] { std::array::from_fn(|k| f32::from_le_bytes(read[(i * 4 + k) * 4..(i * 4 + k) * 4 + 4].try_into().unwrap())) };
-        let visible: Vec<f32> = (0..patches.len()).map(|i| texel(i)[0]).collect();
+        let visible: Vec<f32> = (0..tapped.len()).map(|i| texel(i)[0]).collect();
         println!("flare occlusion gate: visible {visible:?}, edge on-screen share {}", texel(4)[1]);
+        assert_eq!(visible[5..], [0.25, 0.0], "the strip across the edge, then turned");
         assert_eq!(visible[0], 0.0, "behind the wall: the flare draws nothing");
         assert_eq!(visible[1], 1.0, "clear of the wall: the flare draws (the control)");
         assert_eq!(visible[2], 0.5, "across the wall's edge");

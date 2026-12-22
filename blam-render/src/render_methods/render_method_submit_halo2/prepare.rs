@@ -12,6 +12,7 @@ use blam_sim::decorators::decorators_halo2::{DecoratorSlot, is_decorator_vertex_
 use blam_sim::render::pass_animation_dx9::{Dx9AnimatedRow, Dx9Animation, Dx9RowForm};
 use blam_sim::render::render_globals_dx9::{DEFAULT_DIRECT_VECTOR, DEFAULT_INDIRECT_VECTOR, DX9_TEXTURE_ROWS, fill_components};
 use blam_sim::render::render_layers_dx9::Dx9Layer;
+use blam_sim::render::render_primitive_halo2::shader_sort_layer;
 use blam_sim::render_methods::material_resolve::resolve_halo2::{H2ShaderDescription, H2ShaderTemplate, describe_h2_shader};
 use blam_sim::bitmaps::bitmap_images::decode_image;
 use blam_sim::render_methods::render_method_definitions_halo2::passes::{
@@ -134,7 +135,8 @@ pub fn prepare_draw_pass_stored(
         fragment: translated.glsl.into(),
         blend: pass.blend,
         depth: pass.depth,
-        depth_bias: 0.0,
+        depth_bias: pass.depth_bias.offset,
+        depth_slope_scale: pass.depth_bias.slope_scale,
         cull: pass.cull,
         hidden_by_camo: false,
         numeric: None,
@@ -520,6 +522,7 @@ pub fn resolve_h2_shader(
     let H2ShaderDescription { source: described, textures: slots, has_specular, active_camo, template_path } =
         describe_h2_shader(reader, shader.root(), &mut caches.description);
     let mut textures = ResolvedMaterial::from(slots);
+    textures.h2_sort_layer = Some(shader_sort_layer(shader.root()));
     for layer in Dx9Layer::ALL {
         if (layer == Dx9Layer::LightSpecular && !has_specular) || layer.tag_name().is_empty() {
             continue;

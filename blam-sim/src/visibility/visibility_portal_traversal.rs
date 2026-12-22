@@ -25,7 +25,8 @@
 //! The families differ in what the step-2 tests read (see
 //! [`visibility_build_region`]).
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, hash_map::Entry};
 
 use blam_tags::math::{RealPoint2d, RealPoint3d, RealRectangle2d};
 
@@ -131,7 +132,7 @@ pub fn visibility_trace_path(
     loop {
         let w = &walk.stack[i];
         if let Some((bsp, p)) = w.portal {
-            let facing = match walk.cache.get(&(bsp, p)).and_then(|t| t.as_ref()).map(|t| t.facing) {
+            let facing = match walk.cache.get(&(bsp, p)).map(|t| t.facing) {
                 Some(Facing::Above) => "above",
                 Some(Facing::Below) => "below",
                 Some(Facing::Degenerate) => "degenerate",
@@ -180,7 +181,7 @@ enum Facing {
 }
 
 /// `s_transformed_portal`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct TransformedPortal {
     facing: Facing,
     nearest_z: f32,
@@ -212,8 +213,7 @@ struct Walk<'a> {
     /// list with the newest first).
     by_cluster: HashMap<ClusterReference, Vec<usize>>,
     queue: std::collections::VecDeque<usize>,
-    cache: HashMap<(BspIndex, u16), Option<TransformedPortal>>,
-    cache_count: usize,
+    cache: HashMap<(BspIndex, u16), TransformedPortal>,
     cache_points: usize,
     overflowed: bool,
 }
@@ -230,7 +230,6 @@ impl<'a> Walk<'a> {
             by_cluster: HashMap::new(),
             queue: Default::default(),
             cache: HashMap::new(),
-            cache_count: 0,
             cache_points: 0,
             overflowed: false,
         }
@@ -299,23 +298,6 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// The portals a working portal's cluster leads through, as (BSP,
-    /// portal, the side it is on): its own, or for a root cluster every
-    /// member's.
-    fn portals_of(&self, cluster: ClusterReference) -> Vec<(BspIndex, u16, u16)> {
-        let members = match self.rules.seams {
-            SeamMode::RootCluster => self.g.seams.members(cluster),
-            SeamMode::CopyToMatched => vec![cluster],
-        };
-        let mut out = Vec::new();
-        for m in members {
-            let Some(b) = self.g.bsp(m.bsp) else { continue };
-            let Some(k) = b.clusters.get(m.cluster as usize) else { continue };
-            out.extend(k.portals.iter().map(|&p| (m.bsp, p, m.cluster)));
-        }
-        out
-    }
-
     /// `build_working_portal_stack_traverse_portals`.
     fn traverse(&mut self) {
         let g = self.g;
@@ -325,10 +307,20 @@ impl<'a> Walk<'a> {
                 continue;
             }
             let current = self.stack[wi].cluster;
-            for (bsp, p, side) in self.portals_of(current) {
-                let b = g.bsp(bsp).expect("a portal of a graph BSP");
+            let members = (rules.seams == SeamMode::RootCluster).then(|| g.seams.members(current));
+            let portals = members
+                .as_deref()
+                .unwrap_or(std::slice::from_ref(&current))
+                .iter()
+                .filter_map(|m| {
+                    let b = g.bsp(m.bsp)?;
+                    let k = b.clusters.get(m.cluster as usize)?;
+                    Some((b, k, m.cluster))
+                })
+                .flat_map(|(b, k, side)| k.portals.iter().map(move |&p| (b, p, side)));
+            for (b, p, this_cluster) in portals {
+                let bsp = b.index;
                 let portal = &b.portals[p as usize];
-                let this_cluster = side;
                 let other_cluster = if portal.back == this_cluster { portal.front } else { portal.back };
                 let other = ClusterReference { bsp, cluster: other_cluster };
                 match rules.family {
@@ -355,9 +347,23 @@ impl<'a> Walk<'a> {
                     }
                     GameFamily::Halo2 | GameFamily::Halo1 => {}
                 }
-                let Some(t) = self.transform(bsp, p, portal) else {
-                    self.overflowed = true;
-                    continue;
+                let limits = rules.limits;
+                // Consult the cap only on a miss: previously transformed
+                // portals still traverse after the cache reaches its limit.
+                let cache_count = self.cache.len();
+                let t = match self.cache.entry((bsp, p)) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        if cache_count >= limits.transformed_portals
+                            || limits.points.saturating_sub(self.cache_points) < limits.points_per_hull
+                        {
+                            self.overflowed = true;
+                            continue;
+                        }
+                        let t = transform_portal(self.basis, portal, limits.points_per_hull);
+                        self.cache_points += t.hull.len();
+                        entry.insert(t)
+                    }
                 };
                 let above = portal.front == this_cluster;
                 let f = portal.flags;
@@ -374,12 +380,11 @@ impl<'a> Walk<'a> {
                 };
                 if !pass
                     || !rectangles_intersect(&self.stack[wi].bounds, &t.bounds)
-                    || self.on_parent_chain(wi, (bsp, p))
+                    || Self::on_parent_chain(&self.stack, wi, (bsp, p))
                     || !self.act.portal_is_active(self.g, bsp, p)
                 {
                     continue;
                 }
-                let limits = rules.limits;
                 if self.stack.len() >= limits.working_portals || limits.points.saturating_sub(self.points_used) < limits.points_per_hull {
                     self.overflowed = true;
                     continue;
@@ -394,6 +399,8 @@ impl<'a> Walk<'a> {
                 };
                 self.points_used += hull.len();
                 let bounds = bounds_of(&hull);
+                let hull = hull.into_owned();
+                let nearest_z = t.nearest_z;
                 self.stack.push(WorkingPortal {
                     parent: Some(wi),
                     portal: Some((bsp, p)),
@@ -401,7 +408,7 @@ impl<'a> Walk<'a> {
                     do_not_traverse: false,
                     hull,
                     bounds,
-                    nearest_z: t.nearest_z,
+                    nearest_z,
                     killed: false,
                 });
                 let ni = self.stack.len() - 1;
@@ -431,9 +438,9 @@ impl<'a> Walk<'a> {
     }
 
     /// `search_working_portal_parents`.
-    fn on_parent_chain(&self, mut i: usize, portal: (BspIndex, u16)) -> bool {
+    fn on_parent_chain(stack: &[WorkingPortal], mut i: usize, portal: (BspIndex, u16)) -> bool {
         loop {
-            let w = &self.stack[i];
+            let w = &stack[i];
             if w.portal == Some(portal) {
                 return true;
             }
@@ -458,23 +465,6 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// `s_transformed_portal_cache::transform_portal`, cached per portal;
-    /// `None` when the cache is full.
-    fn transform(&mut self, bsp: BspIndex, p: u16, portal: &Portal) -> Option<TransformedPortal> {
-        if let Some(t) = self.cache.get(&(bsp, p)) {
-            return t.clone();
-        }
-        let limits = &self.rules.limits;
-        if self.cache_count >= limits.transformed_portals || limits.points.saturating_sub(self.cache_points) < limits.points_per_hull {
-            return None;
-        }
-        let t = transform_portal(self.basis, portal, limits.points_per_hull);
-        self.cache_count += 1;
-        self.cache_points += t.hull.len();
-        self.cache.insert((bsp, p), Some(t.clone()));
-        Some(t)
-    }
-
     /// `build_working_portal_stack_merge_working_portals`: each working portal
     /// merges into the first later one of its cluster (newest first) whose
     /// combined bounds are under 1.5 times their summed areas.
@@ -482,9 +472,9 @@ impl<'a> Walk<'a> {
         let mut clusters: Vec<ClusterReference> = self.by_cluster.keys().copied().collect();
         clusters.sort_by_key(|c| (c.bsp, c.cluster));
         for c in clusters {
-            let list: Vec<usize> = self.by_cluster[&c].iter().rev().copied().collect();
-            for (k, &wi) in list.iter().enumerate() {
-                for &oi in &list[k + 1..] {
+            let list = &self.by_cluster[&c];
+            for (k, &wi) in list.iter().enumerate().rev() {
+                for &oi in list[..k].iter().rev() {
                     let mut merged = self.stack[oi].bounds;
                     rectangle_enclose_rectangle(&mut merged, &self.stack[wi].bounds);
                     let summed = rectangle_area(&self.stack[wi].bounds) + rectangle_area(&self.stack[oi].bounds);
@@ -517,14 +507,15 @@ impl<'a> Walk<'a> {
         let mut index_of: HashMap<ClusterReference, usize> = HashMap::new();
         'walk: for (wi, w) in self.stack.iter().enumerate() {
             let list = &self.by_cluster[&w.cluster];
-            let members = match self.rules.seams {
-                SeamMode::RootCluster => self.g.seams.members(w.cluster),
-                SeamMode::CopyToMatched => vec![w.cluster],
-            };
+            let members = (self.rules.seams == SeamMode::RootCluster)
+                .then(|| self.g.seams.members(w.cluster))
+                .into_iter()
+                .flatten()
+                .filter(|&m| m != w.cluster);
             if list.last() != Some(&wi) {
                 // An older working portal of a root: its members join here
                 // (the first call creates them; later ones find them).
-                for m in members.into_iter().filter(|&m| m != w.cluster) {
+                for m in members {
                     if index_of.contains_key(&m) {
                         continue;
                     }
@@ -577,7 +568,7 @@ impl<'a> Walk<'a> {
             // through the root's volumes; one that joined at an older
             // working portal keeps its place.
             let seen = region.clusters[ri];
-            for m in members.into_iter().filter(|&m| m != w.cluster) {
+            for m in members {
                 if let Some(&mi) = index_of.get(&m) {
                     region.clusters[mi] = VisibleCluster { cluster: m, ..seen };
                     continue;
@@ -663,14 +654,22 @@ fn projection_origin_in_portal(origin: RealPoint3d, portal: &Portal, distance: f
 /// `plane3d_clip_polygon` with the plane `z = 0` (normal −z) clipping above
 /// by `epsilon`: keeps the part at `z ≤ −epsilon`.
 pub(crate) fn clip_polygon_to_z(points: &[RealPoint3d], epsilon: f32, max: usize) -> Vec<RealPoint3d> {
+    clip_polygon_to_plane(points, max, |p| -p.z - epsilon)
+}
+
+/// Keep the positive side of a plane given its signed distance function.
+pub(crate) fn clip_polygon_to_plane(
+    points: &[RealPoint3d],
+    max: usize,
+    distance: impl Fn(RealPoint3d) -> f32,
+) -> Vec<RealPoint3d> {
     let mut out = Vec::new();
     let Some(&last) = points.last() else { return out };
-    let distance = |p: &RealPoint3d| -p.z - epsilon;
     let mut last_point = last;
-    let mut last_distance = distance(&last);
+    let mut last_distance = distance(last);
     let mut last_above = last_distance >= 0.0;
     for &point in points {
-        let d = distance(&point);
+        let d = distance(point);
         let above = d >= 0.0;
         if above != last_above {
             if out.len() >= max {
@@ -698,31 +697,40 @@ pub(crate) fn clip_polygon_to_z(points: &[RealPoint3d], epsilon: f32, max: usize
 
 /// `portal_hulls_intersect`: the intersection of two convex hulls, or the
 /// first hull when the intersection fails.
-fn portal_hulls_intersect(a: &[RealPoint2d], b: &[RealPoint2d], max: usize) -> Vec<RealPoint2d> {
-    convex_hull2d_intersect(a, b, max, REAL_EPSILON, false).unwrap_or_else(|| a.to_vec())
+fn portal_hulls_intersect<'a>(a: &'a [RealPoint2d], b: &'a [RealPoint2d], max: usize) -> Cow<'a, [RealPoint2d]> {
+    convex_hull2d_intersect(a, Cow::Borrowed(b), max, REAL_EPSILON, false).unwrap_or(Cow::Borrowed(a))
 }
 
-/// `convex_hull2d_intersect_new` (H3 MCC `0x1804E0DC0`): `q` clipped by the
+/// `convex_hull2d_intersect_new` (H3 MCC `0x1804E0DC0`): `points` clipped by the
 /// line of every edge of `p` (Sutherland–Hodgman; `p` counter-clockwise).
 /// With `fail_on_overflow` (Halo CE's `convex_hull2d_intersect`, MCC
 /// `0x7ACD60`), an output past `max` points fails (`None`); otherwise the
-/// output is cut at `max`.
-pub(crate) fn convex_hull2d_intersect(
+/// output is cut at `max`. An unchanged input can stay borrowed, and owned
+/// input can be reused as scratch once it has been clipped.
+pub(crate) fn convex_hull2d_intersect<'a>(
     p: &[RealPoint2d],
-    q: &[RealPoint2d],
+    mut points: Cow<'a, [RealPoint2d]>,
     max: usize,
     epsilon: f32,
     fail_on_overflow: bool,
-) -> Option<Vec<RealPoint2d>> {
-    let mut points = q.to_vec();
+) -> Option<Cow<'a, [RealPoint2d]>> {
+    let mut clipped = Vec::new();
+    let mut samples = Vec::new();
     let n = p.len();
     for i in 0..n {
         if points.is_empty() {
             break;
         }
         let i1 = if i != 0 { i - 1 } else { n - 1 };
-        if let Some(plane) = plane2d_from_points(p[i], p[i1]) {
-            points = clip_polygon2d_to_plane(&points, plane, max, epsilon, fail_on_overflow)?;
+        if let Some(plane) = plane2d_from_points(p[i], p[i1])
+            && clip_polygon2d_to_plane(&points, plane, max, epsilon, fail_on_overflow, &mut samples, &mut clipped)?
+        {
+            // Only a plane that clips the hull needs a new output. After
+            // the first clip, alternate the two owned point buffers.
+            clipped = match std::mem::replace(&mut points, Cow::Owned(clipped)) {
+                Cow::Owned(previous) => previous,
+                Cow::Borrowed(_) => Vec::new(),
+            };
         }
     }
     Some(points)
@@ -740,43 +748,48 @@ fn plane2d_from_points(p0: RealPoint2d, p1: RealPoint2d) -> Option<([f32; 2], f3
     Some((n, n[0] * p0.x + n[1] * p0.y))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    In,
+    Out,
+    Boundary,
+}
+
 /// `convex_polygon2d_clip_to_plane_cpp` (H3 MCC `0x1804E4820`): keeps the
-/// part on the plane's positive side.
+/// part on the plane's positive side. `Some(false)` keeps the input as-is;
+/// `Some(true)` uses `out`; `None` signals a hard overflow.
 fn clip_polygon2d_to_plane(
     points: &[RealPoint2d],
     (n, d): ([f32; 2], f32),
     max: usize,
     epsilon: f32,
     fail_on_overflow: bool,
-) -> Option<Vec<RealPoint2d>> {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Side {
-        In,
-        Out,
-        Boundary,
+    samples: &mut Vec<(Side, f32)>,
+    out: &mut Vec<RealPoint2d>,
+) -> Option<bool> {
+    samples.clear();
+    samples.reserve(points.len());
+    let mut has_in = false;
+    let mut has_out = false;
+    for p in points {
+        let distance = n[0] * p.x + n[1] * p.y - d;
+        let side = if distance > epsilon {
+            has_in = true;
+            Side::In
+        } else if distance < -epsilon {
+            has_out = true;
+            Side::Out
+        } else {
+            Side::Boundary
+        };
+        samples.push((side, distance));
     }
-    let distance = |p: RealPoint2d| n[0] * p.x + n[1] * p.y - d;
-    let sides: Vec<Side> = points
-        .iter()
-        .map(|&p| {
-            let d = distance(p);
-            if d > epsilon {
-                Side::In
-            } else if d < -epsilon {
-                Side::Out
-            } else {
-                Side::Boundary
-            }
-        })
-        .collect();
-    let positive = sides.iter().filter(|&&s| s == Side::In).count();
-    let negative = sides.iter().filter(|&&s| s == Side::Out).count();
-    if negative == 0 {
-        return Some(points.to_vec());
+    if !has_out {
+        return Some(false);
     }
-    let mut out = Vec::new();
-    if positive == 0 {
-        return Some(out);
+    out.clear();
+    if !has_in {
+        return Some(true);
     }
     let push = |out: &mut Vec<RealPoint2d>, p: RealPoint2d| -> bool {
         if out.len() < max {
@@ -789,39 +802,40 @@ fn clip_polygon2d_to_plane(
     let count = points.len();
     let mut previous = count - 1;
     for index in 0..count {
-        let loc = sides[index];
+        let (loc, distance) = samples[index];
+        let (previous_loc, previous_distance) = samples[previous];
         if loc == Side::Out {
-            if sides[previous] == Side::In {
+            if previous_loc == Side::In {
                 let (v2, v1) = (points[previous], points[index]);
                 let dv = [v1.x - v2.x, v1.y - v2.y];
                 let dot = n[0] * dv[0] + n[1] * dv[1];
                 if !(-REAL_EPSILON..=REAL_EPSILON).contains(&dot) {
-                    let t = distance(v1) / dot;
-                    if !push(&mut out, RealPoint2d { x: v1.x - dv[0] * t, y: v1.y - dv[1] * t }) {
+                    let t = distance / dot;
+                    if !push(out, RealPoint2d { x: v1.x - dv[0] * t, y: v1.y - dv[1] * t }) {
                         return None;
                     }
                 }
             }
         } else {
             let v1 = points[index];
-            if loc == Side::In && sides[previous] == Side::Out {
+            if loc == Side::In && previous_loc == Side::Out {
                 let v2 = points[previous];
                 let dv = [v2.x - v1.x, v2.y - v1.y];
                 let dot = n[0] * dv[0] + n[1] * dv[1];
                 if !(-REAL_EPSILON..=REAL_EPSILON).contains(&dot) {
-                    let t = distance(v2) / dot;
-                    if !push(&mut out, RealPoint2d { x: v2.x - dv[0] * t, y: v2.y - dv[1] * t }) {
+                    let t = previous_distance / dot;
+                    if !push(out, RealPoint2d { x: v2.x - dv[0] * t, y: v2.y - dv[1] * t }) {
                         return None;
                     }
                 }
             }
-            if !push(&mut out, v1) {
+            if !push(out, v1) {
                 return None;
             }
         }
         previous = index;
     }
-    Some(out)
+    Some(true)
 }
 
 /// `convex_hull2d_test_point`: a point is outside when it lies right of an
@@ -852,13 +866,42 @@ mod tests {
     fn two_overlapping_squares_meet_in_their_shared_square_and_disjoint_ones_in_nothing() {
         let a = vec![pt(0.0, 0.0), pt(2.0, 0.0), pt(2.0, 2.0), pt(0.0, 2.0)];
         let b = vec![pt(1.0, 1.0), pt(3.0, 1.0), pt(3.0, 3.0), pt(1.0, 3.0)];
-        let r = convex_hull2d_intersect(&a, &b, 128, REAL_EPSILON, false).unwrap();
+        let r = convex_hull2d_intersect(&a, Cow::Borrowed(&b), 128, REAL_EPSILON, false).unwrap();
         let bounds = bounds_of(&r);
         assert_eq!(r.len(), 4);
         assert!((bounds.x0 - 1.0).abs() < 1e-5 && (bounds.x1 - 2.0).abs() < 1e-5);
         assert!((bounds.y0 - 1.0).abs() < 1e-5 && (bounds.y1 - 2.0).abs() < 1e-5);
         let far = vec![pt(5.0, 5.0), pt(6.0, 5.0), pt(6.0, 6.0), pt(5.0, 6.0)];
-        assert!(convex_hull2d_intersect(&a, &far, 128, REAL_EPSILON, false).unwrap().len() < 3);
+        assert!(convex_hull2d_intersect(&a, Cow::Borrowed(&far), 128, REAL_EPSILON, false).unwrap().len() < 3);
+    }
+
+    fn hull_bits(hull: &[RealPoint2d]) -> Vec<[u32; 2]> {
+        hull.iter().map(|p| [p.x.to_bits(), p.y.to_bits()]).collect()
+    }
+
+    #[test]
+    fn intersection_keeps_vertex_bits_and_order_across_multiple_planes() {
+        let screen = [pt(0.0, 0.0), pt(2.0, 0.0), pt(2.0, 2.0), pt(0.0, 2.0)];
+        let portal = [pt(-1.0, -1.0), pt(3.0, -1.0), pt(3.0, 3.0), pt(-1.0, 3.0)];
+        let clipped = convex_hull2d_intersect(&screen, Cow::Owned(portal.to_vec()), 4, REAL_EPSILON, true).unwrap();
+        assert_eq!(hull_bits(&clipped), hull_bits(&[pt(0.0, 2.0), pt(0.0, 0.0), pt(2.0, 0.0), pt(2.0, 2.0)]));
+    }
+
+    #[test]
+    fn intersection_caps_only_clipped_output_and_respects_hard_overflow() {
+        let screen = [pt(0.0, 0.0), pt(2.0, 0.0), pt(2.0, 2.0), pt(0.0, 2.0)];
+        let crossing = [pt(-1.0, 0.5), pt(1.0, 0.5), pt(1.0, 1.5), pt(-1.0, 1.5)];
+        assert!(convex_hull2d_intersect(&screen, Cow::Borrowed(&crossing), 3, REAL_EPSILON, true).is_none());
+        let clipped = convex_hull2d_intersect(&screen, Cow::Borrowed(&crossing), 3, REAL_EPSILON, false).unwrap();
+        assert_eq!(hull_bits(&clipped), hull_bits(&[pt(0.0, 0.5), pt(1.0, 0.5), pt(1.0, 1.5)]));
+
+        let inside = [pt(-0.0, 0.5), pt(1.0, 0.5), pt(1.0, 1.5), pt(-0.0, 1.5)];
+        let unclipped = convex_hull2d_intersect(&screen, Cow::Borrowed(&inside), 0, REAL_EPSILON, true).unwrap();
+        assert_eq!(hull_bits(&unclipped), hull_bits(&inside));
+
+        let boundary_only = [pt(-1.0, 0.5), pt(0.0, 0.5), pt(0.0, 1.5), pt(-1.0, 1.5)];
+        let empty = convex_hull2d_intersect(&screen, Cow::Borrowed(&boundary_only), 0, REAL_EPSILON, true).unwrap();
+        assert!(empty.is_empty());
     }
 
     /// The region order of a hand-built Reach walk whose working portals

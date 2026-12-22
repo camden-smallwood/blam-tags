@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use blam_sim::physics::collisions::LeafLocator as _;
 use blam_sim::scenario::scenario_zone_state::Level;
 use blam_tags::math::RealPoint3d;
-use crate::effects::effects::add_part;
+use crate::effects::effects::add_effect_part;
 use crate::effects::effects::corner_capacity;
 use crate::effects::effects::placeholder_mesh;
 use crate::effects::particle_emitter_material::CornerFeed;
@@ -335,6 +335,7 @@ pub fn ce_effect_lights(
                 fixed: None,
                 live: Some(Arc::clone(&live)),
                 held: blam_sim::objects::lights_halo1::HeldLightColor::default(),
+                edit: Default::default(),
             });
             out.slots.push(CeLightSlot { set: at, place, rank, live });
             }
@@ -631,16 +632,19 @@ pub struct CeSceneryFeed {
     pub(crate) state: Mutex<CeFeedState>,
 }
 
-#[allow(clippy::type_complexity, reason = "a one-off type, spelled where it is used")]
+type CeSortGroup = (usize, (u8, usize, usize, usize));
+
 pub(crate) struct CeFeedState {
     pub(crate) sets: Vec<CeScenerySet>,
     /// (set, key) → part index.
     pub(crate) parts: HashMap<(usize, CePartKey), usize>,
+    /// The set and sort group of each part, in part index order.
+    groups_by_part: Vec<CeSortGroup>,
     pub(crate) view: Option<View>,
     pub(crate) data: Vec<StorageData>,
     /// Per (set, group), the mean of its sprites' strip corners in `view`
     /// (`build_sprites_end`'s centroid), for every part of the group.
-    pub(crate) centroids: HashMap<(usize, (u8, usize, usize, usize)), [f32; 3]>,
+    pub(crate) centroids: HashMap<CeSortGroup, [f32; 3]>,
     /// The level's view fog, where the layer stands in a level.
     pub(crate) fog: Option<Arc<CeLevelView>>,
     /// The sets' effect lights on the level clock ([`ce_effect_lights`]).
@@ -714,8 +718,7 @@ impl CeSceneryFeed {
         }
         let fog = state.fog.as_ref().map(|level| level.fog(view).vertex_constants());
         let mut records: Vec<Vec<f32>> = (0..state.parts.len()).map(|_| Vec::new()).collect();
-        #[allow(clippy::type_complexity, reason = "a one-off type, spelled where it is used")]
-        let mut sums: HashMap<(usize, (u8, usize, usize, usize)), ([f64; 3], usize)> = HashMap::new();
+        let mut sums: HashMap<CeSortGroup, ([f64; 3], usize)> = HashMap::new();
         for (set, scenery) in state.sets.iter_mut().enumerate() {
             let mut quads = scenery.quads(view);
             ce_order_batches(&mut quads, view);
@@ -785,8 +788,8 @@ impl CornerFeed for CeSceneryFeed {
     fn sort_point(&self, part: usize, view: &View) -> Option<[f32; 3]> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         Self::refresh(&mut state, view);
-        let (set, key) = state.parts.iter().find(|(_, index)| **index == part).map(|(key, _)| *key)?;
-        state.centroids.get(&(set, key.group)).copied()
+        let group = state.groups_by_part.get(part)?;
+        state.centroids.get(group).copied()
     }
 
     fn corners(&self, part: usize, view: &View) -> StorageData {
@@ -857,6 +860,7 @@ impl CeSceneryLayer {
         let mut layer = Self { feed: None, instances: Vec::new(), set_instances: Vec::new(), notes: Vec::new(), counts: CeSceneryCounts::default() };
         let mut seen: Vec<Vec<PartSeen>> = Vec::with_capacity(sets.len());
         let origins: Vec<[f32; 3]> = sets.iter().map(CeScenerySet::origin).collect();
+        let owners: Vec<Option<u32>> = sets.iter().map(|set| set.object).collect();
         for (set, origin) in sets.iter_mut().zip(&origins) {
             let mut parts: Vec<PartSeen> = Vec::new();
             // The still, then fresh copies run on to later moments: a part
@@ -901,8 +905,21 @@ impl CeSceneryLayer {
             seen.push(parts);
         }
         layer.counts.sets = sets.len();
-        let feed = Arc::new(CeSceneryFeed { state: Mutex::new(CeFeedState { sets, parts: HashMap::new(), view: None, data: Vec::new(), centroids: HashMap::new(), fog, lights: Vec::new(), decals: None }) });
+        let feed = Arc::new(CeSceneryFeed {
+            state: Mutex::new(CeFeedState {
+                sets,
+                parts: HashMap::new(),
+                groups_by_part: Vec::new(),
+                view: None,
+                data: Vec::new(),
+                centroids: HashMap::new(),
+                fog,
+                lights: Vec::new(),
+                decals: None,
+            }),
+        });
         let mut keys: HashMap<(usize, CePartKey), usize> = HashMap::new();
+        let mut groups_by_part = Vec::new();
         for (set, parts) in seen.into_iter().enumerate() {
             let mut own = Vec::new();
             for part in parts {
@@ -913,13 +930,14 @@ impl CeSceneryLayer {
                 if capacity == 0 {
                     continue;
                 }
-                let index = keys.len();
+                let index = groups_by_part.len();
                 keys.insert((set, part.key), index);
+                groups_by_part.push((set, part.key.group));
                 let sort_offset = if part.key.sort_bias { -CE_SORT_BIAS } else { 0.0 };
                 let fed = Arc::clone(&feed) as Arc<dyn CornerFeed>;
                 scene.materials.push(MaterialEntry { passes: Arc::new(CeFedSprites::new(PARTICLE_ENTRY, part.look, part.image, part.second, fed, index, sort_offset)) });
                 let material = MaterialId(scene.materials.len() as u32 - 1);
-                let instance = add_part(scene, placeholder_mesh(capacity, material, origins[set], part.reach), None);
+                let instance = add_effect_part(scene, placeholder_mesh(capacity, material, origins[set], part.reach), None, owners[set]);
                 own.push(instance);
                 layer.instances.push(instance);
                 layer.counts.parts += 1;
@@ -931,6 +949,7 @@ impl CeSceneryLayer {
             let mut state = feed.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.data = (0..keys.len()).map(|_| StorageData::new(Arc::from(Vec::new()))).collect();
             state.parts = keys;
+            state.groups_by_part = groups_by_part;
         }
         layer.feed = Some(feed);
         layer
@@ -942,8 +961,47 @@ impl CeSceneryLayer {
         self.set_instances.get(set).map(Vec::as_slice).unwrap_or_default()
     }
 
-    /// The layer's instances, whole (fade 1), for a stage's visible set.
-    pub fn instances(&self) -> Vec<(u32, f32)> {
-        self.instances.iter().map(|&instance| (instance, 1.0)).collect()
+    /// The layer's instances, for a stage's visible set.
+    pub fn instances(&self) -> &[u32] {
+        &self.instances
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sort_points_share_a_group_within_a_set_but_not_across_sets() {
+        let view = FlyingCamera { fov_y: 1.2, ..Default::default() }.view([640, 360]);
+        let group = (GROUP_SYSTEM, 0, 0, 0);
+        let empty_group = (GROUP_PARTICLE, 0, 0, 0);
+        let key = CePartKey { image: 0, blend: 0, sort_bias: false, nonlinear: false, mode: 0, second: 0, group };
+        let first = [1.0, 2.0, 3.0];
+        let second = [4.0, 5.0, 6.0];
+        let feed = CeSceneryFeed {
+            state: Mutex::new(CeFeedState {
+                sets: Vec::new(),
+                parts: HashMap::from([
+                    ((0, key), 0),
+                    ((0, CePartKey { image: 1, ..key }), 1),
+                    ((1, key), 2),
+                    ((1, CePartKey { group: empty_group, ..key }), 3),
+                ]),
+                groups_by_part: vec![(0, group), (0, group), (1, group), (1, empty_group)],
+                view: Some(view),
+                data: Vec::new(),
+                centroids: HashMap::from([((0, group), first), ((1, group), second)]),
+                fog: None,
+                lights: Vec::new(),
+                decals: None,
+            }),
+        };
+
+        assert_eq!(feed.sort_point(0, &view), Some(first));
+        assert_eq!(feed.sort_point(1, &view), Some(first));
+        assert_eq!(feed.sort_point(2, &view), Some(second));
+        assert_eq!(feed.sort_point(3, &view), None, "the group has no sprites in this view");
+        assert_eq!(feed.sort_point(4, &view), None, "the part does not exist");
     }
 }

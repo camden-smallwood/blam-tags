@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::rasterizer::rasterizer::Gpu;
+use crate::render::render::frame_caches_off;
 
 /// A texture filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -137,20 +138,63 @@ fn border_color(rgba: [f32; 4]) -> wgpu::SamplerBorderColor {
     }
 }
 
+const COMMON_SAMPLERS: usize = 3 * 3 * 3 * 8;
+
+/// Dense index for unclamped LODs, three non-border address modes per axis,
+/// and the usual filter/anisotropy combinations. Border colour is immaterial
+/// here; the remaining states go through the full, device-normalized key.
+fn common_sampler_index(state: SamplerState) -> Option<usize> {
+    if state.lod != [None; 2] {
+        return None;
+    }
+    let axis = |mode| match mode {
+        wgpu::AddressMode::Repeat => Some(0),
+        wgpu::AddressMode::ClampToEdge => Some(1),
+        wgpu::AddressMode::MirrorRepeat => Some(2),
+        wgpu::AddressMode::ClampToBorder => None,
+    };
+    let [u, v, w] = state.address;
+    let address = axis(u)? * 9 + axis(v)? * 3 + axis(w)?;
+    let filter = match state.filter {
+        Filter::Point => 0,
+        Filter::Bilinear => 1,
+        Filter::Trilinear => 2,
+        Filter::TrilinearCrisp => 3,
+        Filter::Anisotropic if (1..=4).contains(&state.anisotropy) => 3 + usize::from(state.anisotropy),
+        Filter::Anisotropic => return None,
+    };
+    Some(address * 8 + filter)
+}
+
 /// Samplers by state.
 #[derive(Default)]
 pub struct SamplerCache {
+    // Hot hits skip key normalization and hashing. The map owns the canonical
+    // entry so bypassed states and the A/B control still share the same Arc.
+    common: Option<Box<[Option<Arc<wgpu::Sampler>>; COMMON_SAMPLERS]>>,
     samplers: HashMap<SamplerKey, Arc<wgpu::Sampler>>,
 }
 
 impl SamplerCache {
     /// The sampler for `state`, made on first use.
     pub fn get(&mut self, gpu: &Gpu, state: SamplerState) -> Arc<wgpu::Sampler> {
+        let index = if frame_caches_off("campaign_sampler") { None } else { common_sampler_index(state) };
+        if let Some(index) = index
+            && let Some(sampler) = self.common.as_ref().and_then(|common| common[index].as_ref())
+        {
+            return sampler.clone();
+        }
+
         let key = SamplerKey::new(gpu, state);
-        self.samplers
+        let sampler = self
+            .samplers
             .entry(key)
             .or_insert_with(|| Arc::new(gpu.device.create_sampler(&key.descriptor())))
-            .clone()
+            .clone();
+        if let Some(index) = index {
+            self.common.get_or_insert_with(|| Box::new([const { None }; COMMON_SAMPLERS]))[index] = Some(sampler.clone());
+        }
+        sampler
     }
 
     /// Distinct samplers made so far.
@@ -164,12 +208,81 @@ impl SamplerCache {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_sampler_indices_are_exact() {
+        use wgpu::AddressMode::{ClampToBorder, ClampToEdge, MirrorRepeat, Repeat};
+        let modes = [Repeat, ClampToEdge, MirrorRepeat];
+        let filters = [
+            (Filter::Point, 1),
+            (Filter::Bilinear, 1),
+            (Filter::Trilinear, 1),
+            (Filter::TrilinearCrisp, 1),
+            (Filter::Anisotropic, 1),
+            (Filter::Anisotropic, 2),
+            (Filter::Anisotropic, 3),
+            (Filter::Anisotropic, 4),
+        ];
+        let mut seen = [false; COMMON_SAMPLERS];
+        for u in modes {
+            for v in modes {
+                for w in modes {
+                    let state = SamplerState { address: [u, v, w], ..SamplerState::wrap() };
+                    for (filter, anisotropy) in filters {
+                        let state = SamplerState { filter, anisotropy, ..state };
+                        let index = common_sampler_index(state).unwrap();
+                        assert!(!std::mem::replace(&mut seen[index], true), "{state:?}");
+                    }
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|used| used));
+        let state = SamplerState::wrap();
+        assert_eq!(common_sampler_index(SamplerState { address: [Repeat, Repeat, ClampToBorder], ..state }), None);
+        assert_eq!(common_sampler_index(SamplerState { lod: [None, Some(32)], ..state }), None);
+        assert_eq!(common_sampler_index(SamplerState { filter: Filter::Anisotropic, anisotropy: 16, ..state }), None);
+    }
+
+    #[test]
+    fn common_sampler_hits_share_the_control_and_fallback_entries() {
+        use crate::render::render::FRAME_PART_OFF;
+        let Some(gpu) = crate::harness::device::gpu_for("common_sampler_hits_share_the_control_and_fallback_entries") else { return };
+        let mut cache = SamplerCache::default();
+        assert!(cache.is_empty());
+        let state = SamplerState::point_clamp();
+        let alias = SamplerState { anisotropy: 16, border: Some([f32::NAN; 4]), ..state };
+        let previous = FRAME_PART_OFF.replace(Some("campaign_sampler"));
+        let control = cache.get(gpu, alias);
+        FRAME_PART_OFF.set(previous);
+        assert!(cache.common.is_none());
+
+        let common = cache.get(gpu, state);
+        assert!(Arc::ptr_eq(&control, &common));
+        assert_eq!(cache.common.is_some(), !frame_caches_off("campaign_sampler"));
+        assert!(Arc::ptr_eq(&common, &cache.get(gpu, alias)));
+        let previous = FRAME_PART_OFF.replace(Some("campaign_sampler"));
+        let bypass = cache.get(gpu, state);
+        FRAME_PART_OFF.set(previous);
+        assert!(Arc::ptr_eq(&common, &bypass));
+        assert_eq!(cache.len(), 1);
+
+        let lod = SamplerState { lod: [None, Some(3)], ..state };
+        let clamped = cache.get(gpu, lod);
+        assert!(!Arc::ptr_eq(&common, &clamped));
+        assert!(Arc::ptr_eq(&clamped, &cache.get(gpu, lod)));
+        assert_eq!(cache.len(), 2);
+
+        let border = SamplerState { address: [wgpu::AddressMode::ClampToBorder; 3], ..state };
+        let bordered = cache.get(gpu, border);
+        let border_allowed = gpu.has(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER);
+        assert_eq!(Arc::ptr_eq(&common, &bordered), !border_allowed);
+        assert_eq!(cache.len(), 2 + usize::from(border_allowed));
+    }
 
     /// Mip clamps: none is wgpu's full range; either end alone; a maximum
     /// under the minimum meets it.

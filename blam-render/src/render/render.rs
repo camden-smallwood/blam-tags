@@ -87,6 +87,7 @@
 //! fixed moment (`LevelMoment::still`: no step), so they stay
 //! deterministic.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
@@ -99,21 +100,28 @@ use crate::render::render_stages::TargetFormats;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::TargetSet;
 use crate::render::render_plain as plain;
+use crate::render::render_sky::{SKY_SORT_OFFSET, SKY_TAGS};
 use crate::render::render_sort::SortKey;
 use crate::render::render_sort::back_to_front_split;
 use crate::cache::ResourceCaches;
 use crate::cache::texture_cache::Refusal;
 use crate::cache::geometry_cache::GpuMesh;
-use crate::cache::geometry_cache::TextureGroups;
 use crate::rasterizer::rasterizer_shader_definitions::{FullScreenBindings, FullScreenSlot};
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use crate::rasterizer::rasterizer_shader_definitions::StandardLayout;
+use blam_sim::render::render_primitive_halo2::{LAST_SORT_LAYER, TransparentNode, transparent_order};
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::DepthConvention;
+use blam_sim::scenario::scenario_level_assembly_halo1::{Halo1TransparentKey, halo1_transparent_order, halo1_z_sort};
+use crate::render::render_structure_halo1::{DRAW_BEFORE_WATER_LAYER, IMMEDIATE, TRANSPARENT_WATER, WATER_LAYER};
 use crate::rasterizer::rasterizer_states::CompareKey;
+use crate::rasterizer::rasterizer_states::PipelineLayoutKey;
 use crate::rasterizer::rasterizer_states::PolygonKey;
 use crate::rasterizer::rasterizer_states::StencilKey;
+use crate::rasterizer::rasterizer_stipple_halo3::{fade_value, tests_fade};
+use crate::rasterizer::rasterizer_stipple_odst::fade_byte;
+use crate::decorators::decorators_halo4::{h4_fade_value, h4_tests_fade};
 use crate::rasterizer::Filter;
 use crate::rasterizer::Gpu;
 use crate::rasterizer::GpuTexture;
@@ -126,11 +134,13 @@ use crate::rasterizer::SceneTargets;
 use crate::rasterizer::TargetSetId;
 use crate::rasterizer::VertexLayoutId;
 use crate::rasterizer::with_error_scope;
+use blam_tags::math::RealPlane3d;
 use blam_tags::math::real_math::dot;
 use blam_tags::math::real_math::length;
 use blam_tags::math::real_math::unit_or_unchanged as normalize;
 use blam_tags::math::matrix_math::transform_point;
 use blam_tags::math::matrix_math::transform_vector;
+use blam_tags::sort::crt_qsort;
 use crate::render::render_visibility::instance_sphere;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render::render_instance::DrawableTags;
@@ -142,7 +152,7 @@ use crate::render::render_mesh::SortPlane;
 use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_visibility::VisibleSet;
 use blam_shade::interface::{
-    INSTANCE_GROUP, STORAGE_GROUP, TEXTURE_GROUP, TextureKind as InterfaceTextureKind, UNIFORM_GROUP,
+    INSTANCE_GROUP, STORAGE_GROUP, TEXTURE_GROUP, TextureKind as InterfaceTextureKind, UNIFORM_GROUP, WgpuInterface,
 };
 
 /// Bytes of one instance record: the transform's three rows, the fade, and
@@ -170,12 +180,20 @@ thread_local! {
     pub static FRAME_CACHES_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// FRAME-PERF's control for one part alone ([`frame_caches_off`]'s names).
     pub static FRAME_PART_OFF: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// Opt-in traces restricted to the measured frames of the editor benchmark.
+    pub static TRACE_SUBMISSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 1: buffer stage measurements. 2: additionally isolate busy passes
+    /// into separate command buffers to time backend encoding at finish.
+    pub static PROFILE_STAGES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// Host-provided calling-thread CPU time in microseconds, for separating
+    /// scheduled work from elapsed time in the optional stage diagnostic.
+    pub static PROFILE_CPU_CLOCK: std::cell::Cell<Option<fn() -> u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// FRAME-PERF's optimisations, by the names [`frame_caches_off`] takes.
 #[cfg(any(test, feature = "test-support"))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
-pub const FRAME_PARTS: [&str; 6] = ["groups", "lights", "globals", "bound", "lightshafts", "bloom"];
+pub const FRAME_PARTS: [&str; 16] = ["groups", "lights", "globals", "bound", "lightshafts", "bloom", "decorators", "constants", "stage_bindings", "imposter_runs", "compatible_layouts", "buffer_groups", "particle_corners", "pass_inputs", "uniform_last", "campaign"];
 
 /// Whether FRAME-PERF's optimisation `part` is off: all of them under
 /// `FRAME_CACHES_OFF`, or those `BABOON_FRAME_OFF` lists (`groups`,
@@ -185,7 +203,11 @@ pub fn frame_caches_off(part: &str) -> bool {
     {
         static LISTED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
         let listed = LISTED.get_or_init(|| std::env::var("BABOON_FRAME_OFF").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_default());
-        FRAME_CACHES_OFF.get() || FRAME_PART_OFF.get() == Some(part) || listed.iter().any(|p| p == part)
+        FRAME_CACHES_OFF.get() || FRAME_PART_OFF.get() == Some(part)
+            || (FRAME_PART_OFF.get() == Some("campaign") && part.starts_with("campaign_"))
+            || (matches!(FRAME_PART_OFF.get(), Some("reach_stages" | "reach_draws")) && matches!(part, "buffer_groups" | "block_spheres" | "particle_corners" | "pass_inputs"))
+            || (FRAME_PART_OFF.get() == Some("reach_draws") && matches!(part, "constants" | "stage_bindings" | "imposter_runs" | "compatible_layouts"))
+            || listed.iter().any(|p| p == part || (p == "campaign" && part.starts_with("campaign_")))
     }
     #[cfg(not(any(test, feature = "test-support")))]
     {
@@ -216,13 +238,34 @@ impl StageTimer {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Default)]
+pub struct StageCost {
+    pub name: &'static str,
+    pub draws: usize,
+    pub groups: u32,
+    pub pipelines: u32,
+    pub prepare_us: u32,
+    pub finish_us: Option<u32>,
+    pub prepare_cpu_us: Option<u64>,
+    pub finish_cpu_us: Option<u64>,
+    /// Combined finish time for commands before this isolated render pass.
+    pub preceding_us: u32,
+    pub preceding_cpu_us: u64,
+    pub storage: u32,
+    pub empty_storage: u32,
+}
+
 /// What a frame did.
 #[derive(Debug, Clone, Default)]
 pub struct FrameStats {
     /// Stages recorded.
     pub stages: u32,
-    /// Stages the device cannot run (lines without `POLYGON_MODE_LINE`).
+    /// Unsupported or provably empty stages.
     pub stages_skipped: u32,
+    /// Adjacent stages that continued an open render pass.
+    #[cfg(any(test, feature = "test-support"))]
+    pub passes_joined: u32,
     /// Instanced draws recorded.
     pub draws: u32,
     /// Instances drawn, over all draws.
@@ -235,8 +278,9 @@ pub struct FrameStats {
     pub waiting_pipelines: u32,
     /// ... full-screen stages whose pipeline is being built ...
     pub waiting_screens: u32,
-    /// A full-screen stage needs a pipeline or a new texture. No frame
-    /// targets were written; keep the picture and skip this frame's reads.
+    /// A required pass is still loading. No frame targets were written;
+    /// keep the picture and skip this frame's reads. A pass that failed for
+    /// good never holds it: it is in `errors`, and the rest is drawn.
     pub picture_held: bool,
     /// ... and draws waiting on a texture being decoded.
     pub waiting_textures: u32,
@@ -275,6 +319,30 @@ pub struct FrameStats {
     pub plan_us: u32,
     pub prepare_us: u32,
     pub record_us: u32,
+    /// Reach player-view queries issued, available and consumed for culling.
+    pub occlusion_issued: u32,
+    pub occlusion_returned: u32,
+    pub occlusion_rejected: u32,
+    pub occlusion_clipped: u32,
+    /// Returned batches, elapsed µs to collection, GPU ns and age-one results.
+    #[cfg(any(test, feature = "test-support"))]
+    pub query_timing: [u64; 4],
+    #[cfg(any(test, feature = "test-support"))]
+    pub viewport_finish_us: u32,
+    #[cfg(any(test, feature = "test-support"))]
+    pub viewport_submit_us: u32,
+    /// Host prefix, through albedo and the viewport tail. Each holds wall
+    /// finish/submit and calling-thread CPU finish/submit in microseconds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub submissions: [[u32; 4]; 3],
+    #[cfg(any(test, feature = "test-support"))]
+    pub reused_bindings: u32,
+    #[cfg(any(test, feature = "test-support"))]
+    pub uniform_last_draws: u32,
+    #[cfg(any(test, feature = "test-support"))]
+    pub stage_costs: Vec<StageCost>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub storage_counts: [u32; 2],
     /// Distinct failures.
     pub errors: Vec<String>,
     /// Distinct departures from a pass's declarations that the game makes
@@ -318,12 +386,13 @@ pub fn stage_view<'a>(stage: &'a StageDesc, view: &'a View, vis: &'a VisibleSet)
 }
 
 /// The key of `pass` drawn into `targets`, with `state_override` (a stage's)
-/// replacing the pass's own state.
+/// replacing the pass's own state. The bind layout is filled in at draw preparation.
 pub fn pipeline_key(pass: &PassRef, targets: TargetSetId, state_override: Option<&PassState>) -> PipelineKey {
     PipelineKey {
         vertex: pass.vertex,
         fragment: pass.fragment,
         layout: pass.layout,
+        bind_layout: PipelineLayoutKey::Unspecified,
         targets,
         state: state_override.unwrap_or(&pass.state).clone(),
     }
@@ -332,6 +401,8 @@ pub fn pipeline_key(pass: &PassRef, targets: TargetSetId, state_override: Option
 /// One instanced draw.
 #[derive(Debug, Clone)]
 pub struct PlannedBatch {
+    /// Run in the frame index buffer (CE surfaces or packed imposters).
+    pub frame_indices: Option<Range<u32>>,
     pub key: PipelineKey,
     pub pass: PassRef,
     pub mesh: MeshId,
@@ -339,6 +410,12 @@ pub struct PlannedBatch {
     pub material: MaterialId,
     /// The scene instance the first record places.
     pub instance: u32,
+    /// The walk's unquantized alpha for that instance. A placed decal
+    /// consumes this in its own uniform block, outside the instance buffer.
+    pub fade: f32,
+    /// A Halo 4-family object's fade byte, whose high nibble its stencil
+    /// reference holds in the low bits.
+    pub object_byte: Option<u8>,
     /// The first record.
     pub first: u32,
     pub count: u32,
@@ -348,11 +425,20 @@ pub struct PlannedBatch {
 #[derive(Debug, Clone, Default)]
 pub struct PlannedStage {
     pub batches: Vec<PlannedBatch>,
+    /// Parallel to the colour batches, only for ODST's paired stage.
+    odst_stipple: Vec<PlannedStipple>,
+}
+
+#[derive(Debug, Clone)]
+struct PlannedStipple {
+    pass: PassRef,
+    fade: u8,
 }
 
 /// A frame's draws and records.
 #[derive(Debug, Clone, Default)]
 pub struct FramePlan {
+    pub frame_indices: Vec<u32>,
     /// [`RECORD_BYTES`] per record.
     pub records: Vec<u8>,
     /// Each record's scene instance (what [`DrawContext::instances`] holds).
@@ -361,6 +447,9 @@ pub struct FramePlan {
     pub stages: Vec<PlannedStage>,
     pub parts_without_pass: u32,
     pub layout_mismatches: u32,
+    /// Only asks for what its draws need (a loading card's), so it keeps
+    /// the instances that draw nothing at this moment.
+    pub(crate) warming: bool,
 }
 
 impl FramePlan {
@@ -394,19 +483,14 @@ fn push_record(records: &mut Vec<u8>, scene: &Scene, item: &Item) {
     // A moving instance's transform this frame (`Scene::moving`); `gather`
     // keeps none that is nowhere.
     let placed = scene.placed(item.instance).unwrap_or(instance.transform);
-    let t = &placed;
-    for r in 0..3 {
-        for value in [t[r], t[3 + r], t[6 + r], t[9 + r]] {
-            records.extend_from_slice(&value.to_le_bytes());
-        }
-    }
-    for value in [item.fade, 0.0, 0.0, 0.0] {
-        records.extend_from_slice(&value.to_le_bytes());
-    }
     let cluster = instance.cluster.map_or(u32::MAX, |(bsp, cluster)| u32::from(bsp) << 16 | u32::from(cluster));
-    for value in [item.material.0, cluster, item.instance, instance.pick.0] {
-        records.extend_from_slice(&value.to_le_bytes());
-    }
+    // Append one packed record, instead of twenty independent extensions.
+    let t = placed.map(f32::to_bits);
+    let words: [u32; RECORD_BYTES / 4] = [
+        t[0], t[3], t[6], t[9], t[1], t[4], t[7], t[10], t[2], t[5], t[8], t[11],
+        item.fade.to_bits(), 0, 0, 0, item.material.0, cluster, item.instance, instance.pick.0,
+    ];
+    records.extend_from_slice(bytemuck::cast_slice(&words.map(u32::to_le)));
 }
 
 /// The vertex type a material draws an instance with: instanced geometry
@@ -426,20 +510,89 @@ struct VisiblePart<'a> {
     material: MaterialId,
 }
 
-fn gather(stage: &StageDesc, scene: &Scene, vis: &VisibleSet, target: TargetSetId, layouts: &mut [Option<VertexLayoutId>], plan: &mut FramePlan) -> Vec<Item> {
-    let visible_parts = vis.instances.iter().filter_map(|&(index, fade)| {
-        let instance = scene.instances.get(index as usize)?;
+/// `part` drawn in `stage` with `pass`.
+fn stage_item(stage: &StageDesc, target: TargetSetId, part: &VisiblePart<'_>, pass: PassRef, per_instance: bool) -> Item {
+    let mut key = pipeline_key(&pass, target, stage.state_override.as_ref());
+    if stage.depth_read_only {
+        key.state = read_only_state(key.state);
+    }
+    Item { key, pass, per_instance, instance: part.instance, fade: part.fade, mesh: part.mesh, part: part.part, material: part.material }
+}
+
+/// The draws of `stage` that are not in the frame now but can be in another
+/// one ([`MaterialPasses::other_passes`]), which a loading card asks for too.
+fn other_items(stage: &StageDesc, scene: &Scene, vis: &VisibleSet, target: TargetSetId) -> Vec<Item> {
+    let mut items = Vec::new();
+    for &(index, fade) in &vis.instances {
+        let Some(instance) = scene.instances.get(index as usize).filter(|instance| instance.tags.intersects(stage.select.tags)) else { continue };
+        let Some(mesh) = scene.meshes.get(instance.mesh.0 as usize) else { continue };
+        for (p, part) in mesh.desc.parts.iter().enumerate().filter(|(_, part)| stage.select.pass.admits(part.kind)) {
+            let Some(material) = scene.materials.get(part.material.0 as usize) else { continue };
+            for pass in material.passes.other_passes(stage.entry, vertex_kind(instance.tags)) {
+                if pass.layout != mesh.desc.layout_id() {
+                    continue;
+                }
+                let part = VisiblePart {
+                    instance: index, fade, tags: instance.tags, mesh: instance.mesh,
+                    desc: &mesh.desc, part: p as u32, material: part.material,
+                };
+                items.push(stage_item(stage, target, &part, pass, true));
+            }
+        }
+    }
+    items
+}
+
+/// The parts in view that `stage` selects, whether or not their material has
+/// a pass for it: Halo CE's structure `runs`, then the visible instances'.
+fn visible_parts<'a>(
+    stage: &'a StageDesc, scene: &'a Scene, vis: &'a VisibleSet,
+    runs: Option<&'a [Option<crate::render::render_structure_halo1::surfaces::Run>]>, warming: bool,
+) -> impl Iterator<Item = VisiblePart<'a>> {
+    let structure = runs.into_iter().flatten().flatten().filter_map(move |run| {
+        let instance = scene.instances.get(run.instance as usize)?;
         if !instance.tags.intersects(stage.select.tags) {
             return None;
         }
-        // A moving instance that is nowhere this frame draws nothing.
-        if scene.moving.contains_key(&index) && scene.placed(index).is_none() {
+        let desc = &scene.meshes[instance.mesh.0 as usize].desc;
+        let part = desc.parts.get(run.part as usize)?;
+        stage.select.pass.admits(part.kind).then_some(VisiblePart {
+            instance: run.instance, fade: 1.0, tags: instance.tags, mesh: instance.mesh,
+            desc, part: run.part, material: part.material,
+        })
+    });
+    let instances = vis.instances.iter().filter_map(move |&(index, fade)| {
+        let instance = scene.instances.get(index as usize)?;
+        if runs.is_some() && instance.tags == DrawableTags::STRUCTURE {
+            return None;
+        }
+        if !instance.tags.intersects(stage.select.tags) {
+            return None;
+        }
+        // A moving instance that is nowhere this frame draws nothing. A
+        // loading card still asks for it: it can be somewhere the next.
+        if !warming && scene.moving.contains_key(&index) && scene.placed(index).is_none() {
             return None;
         }
         let mesh = scene.meshes.get(instance.mesh.0 as usize)?;
         Some((index, fade, instance, &mesh.desc))
-    }).flat_map(|(index, fade, instance, mesh)| {
-        mesh.parts.iter().enumerate().filter_map(move |(p, part)| {
+    }).flat_map(move |(index, fade, instance, mesh)| {
+        let receivers = if let StageKind::CeReceivers(receivers) = &stage.kind { Some(receivers) } else { None };
+        let selected = receivers.into_iter().flat_map(move |r| r.parts(index)).map(|p| p as usize);
+        let halo3_parts = match &stage.kind {
+            StageKind::Halo3ClusterParts(parts) => parts.get(&index),
+            _ => None,
+        };
+        let ordinary = 0..if receivers.is_some() || halo3_parts.is_some() { 0 } else { mesh.parts.len() };
+        let mixed = match &stage.kind {
+            StageKind::ReachMixed { two_pass, far } => two_pass.get(&index).map(|parts| (parts, *far)),
+            _ => None,
+        };
+        ordinary.chain(selected).chain(halo3_parts.into_iter().flatten().copied()).filter_map(move |p| {
+            if mixed.is_some_and(|(parts, far)| parts.contains(&p) == far) {
+                return None;
+            }
+            let part = mesh.parts.get(p)?;
             stage.select.pass.admits(part.kind).then_some(VisiblePart {
                 instance: index,
                 fade,
@@ -451,6 +604,15 @@ fn gather(stage: &StageDesc, scene: &Scene, vis: &VisibleSet, target: TargetSetI
             })
         })
     });
+    structure.chain(instances)
+}
+
+fn gather(
+    stage: &StageDesc, scene: &Scene, vis: &VisibleSet, target: TargetSetId,
+    layouts: &mut [Option<VertexLayoutId>], plan: &mut FramePlan,
+    runs: Option<&[Option<crate::render::render_structure_halo1::surfaces::Run>]>,
+) -> Vec<Item> {
+    let visible_parts = visible_parts(stage, scene, vis, runs, plan.warming);
     let shadow_policy_queue = matches!(stage.order, DrawOrder::ShadowedTransparents { .. });
     let item_of = |part: VisiblePart<'_>| {
         let material = scene.materials.get(part.material.0 as usize)?;
@@ -464,12 +626,8 @@ fn gather(stage: &StageDesc, scene: &Scene, vis: &VisibleSet, target: TargetSetI
             plan.layout_mismatches += 1;
             return None;
         }
-        let mut key = pipeline_key(&pass, target, stage.state_override.as_ref());
-        if stage.depth_read_only {
-            key.state = read_only_state(key.state);
-        }
-        let per_instance = shadow_policy_queue || !material.passes.merges_instances(stage.entry);
-        Some(Item { key, pass, per_instance, instance: part.instance, fade: part.fade, mesh: part.mesh, part: part.part, material: part.material })
+        let per_instance = shadow_policy_queue || matches!(stage.kind, StageKind::OdstStipplePairs) || !material.passes.merges_instances(stage.entry);
+        Some(stage_item(stage, target, &part, pass, per_instance))
     };
     let DrawOrder::ShadowedTransparents { capacity } = stage.order else {
         return visible_parts.filter_map(item_of).collect();
@@ -500,13 +658,17 @@ fn gather(stage: &StageDesc, scene: &Scene, vis: &VisibleSet, target: TargetSetI
 /// Where a transparent part sorts from: its sorting record placed by the
 /// instance, else the instance's origin (1-h3-level §2.2); a structure part
 /// with no record sorts from its mesh's centre.
-fn sort_centroid(scene: &Scene, item: &Item) -> [f32; 3] {
-    let instance = &scene.instances[item.instance as usize];
-    let mesh = &scene.meshes[item.mesh.0 as usize];
+fn sort_centroid(scene: &Scene, index: u32, part: u32) -> [f32; 3] {
+    let instance = &scene.instances[index as usize];
+    let mesh = &scene.meshes[instance.mesh.0 as usize];
     // A moving instance sorts from where it is this frame.
-    let t = scene.placed(item.instance).unwrap_or(instance.transform);
-    match mesh.desc.parts[item.part as usize].sort {
-        Some(sort) => transform_point(&t, sort.position),
+    let t = scene.placed(index).unwrap_or(instance.transform);
+    match mesh.desc.parts[part as usize].sort {
+        Some(sort) => {
+            let time = scene.constants.view.time;
+            let point = scene.moving.get(&index).map_or(sort.position, |motion| motion.pose_sort_point(part as usize, sort.position, time));
+            transform_point(&t, point)
+        }
         None if instance.tags.intersects(DrawableTags::STRUCTURE) => transform_point(&t, mesh.desc.bounds.center()),
         None => [t[9], t[10], t[11]],
     }
@@ -533,25 +695,35 @@ fn sort_plane(scene: &Scene, item: &Item) -> Option<SortPlane> {
 }
 
 fn order(stage: &StageDesc, items: Vec<Item>, scene: &Scene, view: &View) -> Vec<Item> {
+    if items.len() < 2 && stage.order != DrawOrder::BackToFront {
+        return items;
+    }
+    if matches!(stage.kind, StageKind::CeStructure(_) | StageKind::CeReceivers(_)) && stage.order == DrawOrder::StateSorted {
+        // The run table already follows lightmap and material tag order.
+        return items;
+    }
     if matches!(stage.order, DrawOrder::ShadowedTransparents { .. }) {
         return items;
     }
     // Pipelines rank by first appearance, so state sorting keeps the
     // pipeline order the visible set suggests. Keys are worked out once per
     // item, not per comparison.
-    let mut ranks: HashMap<&PipelineKey, u32> = HashMap::new();
-    let state: Vec<(u32, u32, u32, u32)> = items
-        .iter()
-        .map(|item| {
+    let state_keys = || {
+        let mut ranks: HashMap<&PipelineKey, u32> = HashMap::new();
+        items.iter().map(|item| {
             let next = ranks.len() as u32;
             let rank = *ranks.entry(&item.key).or_insert(next);
             (rank, item.material.0, item.mesh.0, item.part)
-        })
-        .collect();
+        }).collect::<Vec<_>>()
+    };
     let mut order: Vec<usize> = (0..items.len()).collect();
     match stage.order {
-        DrawOrder::StateSorted => order.sort_by_key(|&i| state[i]),
+        DrawOrder::StateSorted => {
+            let state = state_keys();
+            order.sort_by_key(|&i| state[i]);
+        }
         DrawOrder::FrontToBack => {
+            let state = state_keys();
             // Batches stay whole; they draw nearest first, and within each
             // the instances near to far.
             let depths: Vec<f32> = items
@@ -572,7 +744,7 @@ fn order(stage: &StageDesc, items: Vec<Item>, scene: &Scene, view: &View) -> Vec
             // An element the material queues per view (`view_sort`) sorts
             // from its own point and plane with offset 0.
             let queued: Vec<Option<([f32; 3], SortPlane)>> = items.iter().map(|item| scene.materials[item.material.0 as usize].passes.view_sort(view)).collect();
-            let centroids: Vec<[f32; 3]> = items.iter().zip(&queued).map(|(item, queued)| queued.map_or_else(|| sort_centroid(scene, item), |(point, _)| point)).collect();
+            let centroids: Vec<[f32; 3]> = items.iter().zip(&queued).map(|(item, queued)| queued.map_or_else(|| sort_centroid(scene, item.instance, item.part), |(point, _)| point)).collect();
             let keys: Vec<SortKey> = items
                 .iter()
                 .zip(&centroids)
@@ -580,13 +752,15 @@ fn order(stage: &StageDesc, items: Vec<Item>, scene: &Scene, view: &View) -> Vec
                 .map(|((item, &centroid), queued)| {
                     let material = &scene.materials[item.material.0 as usize].passes;
                     let farther = scene.meshes[item.mesh.0 as usize].desc.parts[item.part as usize].sort.map_or(0.0, |sort| sort.farther);
-                    let offset = if queued.is_some() { 0.0 } else { material.sort_offset() + farther };
+                    let sky = if scene.instances[item.instance as usize].tags == SKY_TAGS { SKY_SORT_OFFSET } else { 0.0 };
+                    let offset = if queued.is_some() { 0.0 } else { material.sort_offset() + farther + sky };
                     SortKey::new(view, material.sort_layer(), centroid, offset)
                 })
                 .collect();
             let planes: Vec<Option<SortPlane>> = items.iter().zip(&queued).map(|(item, queued)| queued.map_or_else(|| sort_plane(scene, item), |(_, plane)| Some(plane))).collect();
             order = back_to_front_split(view, &keys, &centroids, &planes);
         }
+        DrawOrder::Halo2Transparents => order = halo2_transparent_order(scene, &items, view),
         DrawOrder::ClusterTwoPass => {
             // Within a group the visible set's order, not the pipelines':
             // MCC Reach's `s_visible_structure_part_iterator_two_pass__iterate_all_parts`
@@ -604,7 +778,105 @@ fn order(stage: &StageDesc, items: Vec<Item>, scene: &Scene, view: &View) -> Vec
         }
         DrawOrder::ShadowedTransparents { .. } => unreachable!("already in queue order"),
     }
-    take_in_order(items, &order)
+    if frame_caches_off("campaign_order") {
+        let mut slots: Vec<Option<Item>> = items.into_iter().map(Some).collect();
+        return order.iter().filter_map(|&i| slots[i].take()).collect();
+    }
+    let mut items = items;
+    // Halo 2's list holds only so many nodes: the items past them go.
+    items.truncate(order.len());
+    permute(&mut items, &mut order);
+    items
+}
+
+/// [`DrawOrder::Halo2Transparents`]' order of `items`. A part's passes, one
+/// item each, are one node of the game's list, whose draw runs them all
+/// (MCC Sapien `0x81F630`). The items of nodes past the end of the list are
+/// left out.
+fn halo2_transparent_order(scene: &Scene, items: &[Item], view: &View) -> Vec<usize> {
+    let part = |item: &Item| &scene.meshes[item.mesh.0 as usize].desc.parts[item.part as usize];
+    let range = |item: &Item| (item.instance, part(item).index_start, part(item).index_count);
+    let mut nodes = Vec::new();
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for run in items.chunk_by(|a, b| range(a) == range(b)) {
+        let start = runs.last().map_or(0, |run| run.end);
+        runs.push(start..start + run.len());
+        let item = &run[0];
+        let passes = &scene.materials[item.material.0 as usize].passes;
+        // No shader's flags place an effect's node.
+        let effect = scene.instances[item.instance as usize].tags.intersects(DrawableTags::PARTICLES);
+        let layer = if effect { SortLayer(LAST_SORT_LAYER) } else { passes.sort_layer() };
+        let center = sort_centroid(scene, item.instance, item.part);
+        let farther = part(item).sort.map_or(0.0, |sort| sort.farther);
+        nodes.push(TransparentNode {
+            layer: layer.0,
+            z: SortKey::new(view, layer, center, passes.sort_offset() + farther).z_sort,
+            center,
+            plane: sort_plane(scene, item).map(|SortPlane { plane: [i, j, k, d], .. }| RealPlane3d { i, j, k, d }),
+        });
+    }
+    transparent_order(&nodes, view.position).into_iter().flat_map(|node| runs[node].clone()).collect()
+}
+
+/// The order `rasterizer_transparent_geometry_draw` (tag_test `0x83D980`)
+/// gives Halo CE's `draw before water` and water groups, `items`. It sorts
+/// every queued group in one list and draws the head of it before the detail
+/// objects. The comparator never orders two waters
+/// ([`halo1_transparent_order`]), so where the sort's swaps leave them
+/// depends on the whole list: `parts` is every transparent part in view, in
+/// the order `items` came from. A surface's passes, one part each, are one
+/// group.
+///
+/// Particles and other effects are queued too, last, but are not in `parts`.
+fn ce_water_order<'a>(scene: &Scene, items: &[Item], parts: impl Iterator<Item = VisiblePart<'a>>, view: &View) -> Vec<usize> {
+    struct Group {
+        key: Halo1TransparentKey,
+        structure: bool,
+        items: Range<usize>,
+    }
+    if items.len() < 2 {
+        return (0..items.len()).collect();
+    }
+    let parts: Vec<VisiblePart<'_>> = parts.collect();
+    let surfaces = |part: &VisiblePart<'_>| {
+        let range = &part.desc.parts[part.part as usize];
+        (part.instance, range.index_start, range.index_count)
+    };
+    let passes = |material: MaterialId| scene.materials.get(material.0 as usize).map(|entry| &entry.passes);
+    let mut groups = Vec::new();
+    let mut next = 0;
+    for run in parts.chunk_by(|a, b| surfaces(a) == surfaces(b)) {
+        let start = next;
+        for part in run {
+            if items.get(next).is_some_and(|item| (item.instance, item.part) == (part.instance, part.part)) {
+                next += 1;
+            }
+        }
+        // A decal draws when it is submitted and is never queued.
+        let at_once = |part: &VisiblePart<'_>| passes(part.material).is_some_and(|passes| passes.pass(IMMEDIATE, vertex_kind(part.tags)).is_some());
+        if start == next && run.iter().all(at_once) {
+            continue;
+        }
+        let layer = items[start..next].first().and_then(|item| passes(item.material)).map(|passes| passes.sort_layer());
+        let VisiblePart { instance, part, tags, .. } = run[0];
+        groups.push(Group {
+            key: Halo1TransparentKey {
+                draw_before_water: layer == Some(DRAW_BEFORE_WATER_LAYER),
+                water: layer == Some(WATER_LAYER),
+                first_person: false,
+                z_sort: halo1_z_sort(view.position, view.forward, sort_centroid(scene, instance, part)),
+                effect_object: 0,
+                cortana: false,
+            },
+            structure: !tags.intersects(DrawableTags::OBJECT),
+            items: start..next,
+        });
+    }
+    // The objects are submitted before the structure (`render_window`
+    // tag_test `0x827110`).
+    groups.sort_by_key(|group| group.structure);
+    crt_qsort(&mut groups, |a, b| halo1_transparent_order(&a.key, &b.key));
+    groups.into_iter().flat_map(|group| group.items).collect()
 }
 
 /// [`DrawOrder::ClusterTwoPass`]'s group of each item: (0 objects, 1
@@ -662,27 +934,186 @@ thread_local! {
     pub static OWN_CLUSTER_KEYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn take_in_order(items: Vec<Item>, order: &[usize]) -> Vec<Item> {
-    let mut slots: Vec<Option<Item>> = items.into_iter().map(Some).collect();
-    order.iter().filter_map(|&i| slots[i].take()).collect()
+/// `order[destination]` is the source. Walk each permutation cycle once,
+/// returning the indices to identity as we go. Already sorted runs do not
+/// move, and no second array of shader passes is allocated.
+fn permute<T>(items: &mut [T], order: &mut [usize]) {
+    assert_eq!(items.len(), order.len());
+    for start in 0..order.len() {
+        let mut at = start;
+        while order[at] != start {
+            let next = std::mem::replace(&mut order[at], at);
+            assert_ne!(at, next, "draw order is not a permutation");
+            items.swap(at, next);
+            at = next;
+        }
+        order[at] = at;
+    }
 }
 
 /// Plan `frame`'s draws of `vis` from `view` into targets of `formats`
 /// (a stage with its own view draws its own view and visible set).
 pub fn plan_frame(frame: &FrameDesc, scene: &Scene, vis: &VisibleSet, view: &View, formats: &TargetFormats) -> FramePlan {
-    let mut plan = FramePlan::default();
+    let prepared = crate::render::render_lens_flares_halo4::prepare_level_flare_stages(frame, scene, vis);
+    plan_prepared_frame(prepared.as_ref().unwrap_or(frame), scene, vis, view, formats, false, false)
+}
+
+fn plan_prepared_frame(frame: &FrameDesc, scene: &Scene, vis: &VisibleSet, view: &View, formats: &TargetFormats, defer_cards: bool, warming: bool) -> FramePlan {
+    use crate::effects::decals::{DECAL_ALBEDO_ENTRY, DECAL_BUMP_ENTRY, DECAL_LIT_ENTRY};
+    let mut plan = FramePlan { stages: Vec::with_capacity(frame.stages.len()), warming, ..Default::default() };
     let mut layouts: Vec<Option<VertexLayoutId>> = vec![None; scene.meshes.len()];
+    let mut ce_parts = crate::render::render_structure_halo1::clip::PartClip::default();
+    let mut lists = HashMap::new();
     for stage in &frame.stages {
         let mut planned = PlannedStage::default();
+        if defer_cards && stage.entry == crate::structures::structure_instance_imposters_reach::IMPOSTER {
+            plan.stages.push(planned);
+            continue;
+        }
         if stage.kind.is_draw() {
             let (view, vis) = stage_view(stage, view, vis);
-            let items = gather(stage, scene, vis, stage.targets.id(formats), &mut layouts, &mut plan);
-            for item in order(stage, items, scene, view) {
-                let first = plan.record_count();
-                push_record(&mut plan.records, scene, &item);
+            let runs = if let StageKind::CeStructure(surface) = &stage.kind {
+                let key = (Arc::as_ptr(surface), std::ptr::from_ref(vis));
+                let runs = lists.entry(key).or_insert_with(|| surface.collect(scene, vis, &mut plan.frame_indices));
+                Some(runs.as_slice())
+            } else { None };
+            let items = gather(stage, scene, vis, stage.targets.id(formats), &mut layouts, &mut plan, runs);
+            // Reach marks receivers for the entire visible decal system.
+            // Only the final draw can be dropped for a clipped world-space
+            // projector. Keep the marks, sorting ranks and loading requests.
+            let decal_clip = if !warming && matches!(stage.entry, DECAL_ALBEDO_ENTRY | DECAL_BUMP_ENTRY | DECAL_LIT_ENTRY)
+                && frame.stages.iter().any(|s| s.entry == crate::render::views::render_player_view_reach::SINGLE_PASS_FAR)
+                && !frame_caches_off("campaign_reach_decals")
+            {
+                crate::render::render_visibility::WorldClipVolume::new(view)
+            } else { None };
+            let mut clip = if !warming && runs.is_none() && !matches!(stage.kind, StageKind::CeReceivers(_)) {
+                ce_parts.for_stage(stage.entry, view, scene)
+            } else { None };
+            let imposter_runs = stage.entry == crate::structures::structure_instance_imposters_reach::IMPOSTER
+                && !frame_caches_off("imposter_runs");
+            let h4_runs = crate::structures::structure_instance_imposters_halo4::h4_imposter_runs(stage);
+            // The preload walk records nothing. Sorting, packing dynamic
+            // index runs and writing GPU records would all be thrown away.
+            let items = if warming {
+                let mut items = items;
+                items.extend(other_items(stage, scene, vis, stage.targets.id(formats)));
+                items
+            } else if matches!(stage.kind, StageKind::CeStructure(_)) && stage.entry == TRANSPARENT_WATER {
+                let mut order = ce_water_order(scene, &items, visible_parts(stage, scene, vis, runs, warming), view);
+                let mut items = items;
+                permute(&mut items, &mut order);
+                items
+            } else {
+                order(stage, items, scene, view)
+            };
+            for mut item in items {
+                // Cull after ordering so first-appearance pipeline ranks
+                // remain identical for coplanar surfaces.
+                if clip.as_mut().is_some_and(|c| c.excludes(scene, item.instance, item.mesh, item.part)) {
+                    continue;
+                }
+                if let Some(clip) = &decal_clip
+                    && !scene.moving.contains_key(&item.instance)
+                    && scene.instances[item.instance as usize].transform == blam_tags::math::matrix_math::IDENTITY_TRANSFORM
+                    && clip.excludes(&scene.meshes[item.mesh.0 as usize].desc.bounds)
+                {
+                    continue;
+                }
+                // Keep the original sort keys. The captured stencil state
+                // affects the draw and its run boundaries, not its order.
+                let stipple = stage.h4_stipple_byte(item.instance);
+                if let Some((byte, inverted)) = stipple {
+                    if !warming && !inverted && byte == 0 {
+                        continue;
+                    }
+                    item.key.state.stencil = crate::decorators::decorators_halo4::h4_stencil_mode(if inverted { 20 } else { 16 });
+                    if stage.depth_read_only {
+                        item.key.state = read_only_state(item.key.state);
+                    }
+                }
+                // Halo 3 calls no draw for a fade byte of zero (halo3_sapien
+                // 0x1407F4F00), whose level would still pass two pixels in 64.
+                let dithered = tests_fade(item.key.state.stencil);
+                if !warming && dithered && fade_byte(item.fade) == 0 {
+                    continue;
+                }
+                let object_byte = if stipple.is_none() { h4_object_byte(scene, &item) } else { None };
+                if !warming && object_byte == Some(0) {
+                    continue;
+                }
+                let same_reference = |last: &PlannedBatch| {
+                    let level = |fade: Option<(u8, bool)>| fade.map(|(byte, _)| byte >> 4);
+                    level(stipple) == level(stage.h4_stipple_byte(last.instance))
+                        && object_byte.map(|byte| byte >> 4) == last.object_byte.map(|byte| byte >> 4)
+                        && (!dithered || fade_value(fade_byte(item.fade), 0) == fade_value(fade_byte(last.fade), 0))
+                };
+                let frame_indices = match &stage.kind {
+                    StageKind::CeReceivers(source) => source.collect(item.instance, item.part, scene, &mut plan.frame_indices),
+                    // Explicit 117 reads world-space vertices, the BSP atlas
+                    // and the view. Append only consecutive parts with the
+                    // same stencil reference in the existing order.
+                    StageKind::Draw | StageKind::H4InstanceStipple { .. } if !warming && (imposter_runs || h4_runs) => {
+                        let desc = &scene.meshes[item.mesh.0 as usize].desc;
+                        let part = &desc.parts[item.part as usize];
+                        let indices = if h4_runs {
+                            if item.key.state.polygon.topology() == wgpu::PrimitiveTopology::TriangleList
+                                && scene.materials[item.material.0 as usize].passes.shares_imposter_parameters(stage.entry)
+                            {
+                                crate::structures::structure_instance_imposters_halo4::h4_imposter_run_indices(desc, item.part)
+                            } else {
+                                None
+                            }
+                        } else {
+                            let from = part.index_start as usize;
+                            Some(&desc.indices[from..from + part.index_count as usize])
+                        };
+                        if let Some(indices) = indices {
+                            let start = plan.frame_indices.len() as u32;
+                            plan.frame_indices.extend_from_slice(indices);
+                            let end = plan.frame_indices.len() as u32;
+                            if let Some(last) = planned.batches.last_mut()
+                                && last.material == item.material && last.key == item.key
+                                && same_reference(last)
+                                && Arc::ptr_eq(&scene.meshes[last.mesh.0 as usize].desc.vertices, &desc.vertices)
+                                && let Some(range) = &mut last.frame_indices
+                            {
+                                range.end = end;
+                                continue;
+                            }
+                            Some(start..end)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => runs.and_then(|runs| runs.get(item.material.0 as usize)?.as_ref().map(|r| r.indices.clone())),
+                };
+                if frame_indices.as_ref().is_some_and(Range::is_empty) {
+                    continue;
+                }
+                if matches!(stage.kind, StageKind::OdstStipplePairs) {
+                    use crate::rasterizer::rasterizer_stipple_odst::STIPPLE;
+
+                    let material = &scene.materials[item.material.0 as usize].passes;
+                    let vertex = vertex_kind(scene.instances[item.instance as usize].tags);
+                    let Some(pass) = material.pass(STIPPLE, vertex) else {
+                        plan.parts_without_pass += 1;
+                        continue;
+                    };
+                    if pass.layout != item.pass.layout {
+                        plan.layout_mismatches += 1;
+                        continue;
+                    }
+                    planned.odst_stipple.push(PlannedStipple { pass, fade: fade_byte(item.fade) });
+                }
+                let first = plan.record_instances.len() as u32;
+                if !warming {
+                    push_record(&mut plan.records, scene, &item);
+                }
                 plan.record_instances.push(item.instance);
                 let merged = !item.per_instance && planned.batches.last_mut().is_some_and(|last| {
-                    let same = last.key == item.key && last.mesh == item.mesh && last.part == item.part && last.material == item.material;
+                    let same = last.key == item.key && last.mesh == item.mesh && last.part == item.part && last.material == item.material
+                        && same_reference(last);
                     if same && last.first + last.count == first {
                         last.count += 1;
                         true
@@ -692,12 +1123,15 @@ pub fn plan_frame(frame: &FrameDesc, scene: &Scene, vis: &VisibleSet, view: &Vie
                 });
                 if !merged {
                     planned.batches.push(PlannedBatch {
+                        frame_indices,
                         key: item.key,
                         pass: item.pass,
                         mesh: item.mesh,
                         part: item.part,
                         material: item.material,
                         instance: item.instance,
+                        fade: item.fade,
+                        object_byte,
                         first,
                         count: 1,
                     });
@@ -707,6 +1141,17 @@ pub fn plan_frame(frame: &FrameDesc, scene: &Scene, vis: &VisibleSet, view: &Vie
         plan.stages.push(planned);
     }
     plan
+}
+
+/// The fade byte a Halo 4-family object draws under. The object's setter
+/// gives every pass that draws it in stencil mode 16 its own byte, the
+/// albedo, the lighting, the spots and the transparent queues alike (Halo 4
+/// Sapien 0x140C7E960, H2AMP Sapien 0x140C7CFD0), and a byte of zero draws
+/// nothing (0x140C7C6A0, 0x140C7AD10). What else draws in that mode has a
+/// byte of its own.
+fn h4_object_byte(scene: &Scene, item: &Item) -> Option<u8> {
+    let object = h4_tests_fade(item.key.state.stencil) && scene.instances[item.instance as usize].tags.intersects(DrawableTags::OBJECT);
+    object.then(|| fade_byte(item.fade))
 }
 
 /// The per-draw header.
@@ -728,7 +1173,11 @@ fn header(view: &View, scene: &Scene) -> Vec<u8> {
 }
 
 /// A draw ready to record.
+#[derive(Clone)]
 struct Prepared {
+    uniform_last: bool,
+    scissor: Option<[u32; 4]>,
+    frame_indices: bool,
     pipeline: Arc<wgpu::RenderPipeline>,
     layout: Arc<StandardLayout>,
     mesh: Arc<GpuMesh>,
@@ -768,6 +1217,9 @@ struct Context<'a> {
     /// Per [`TargetRef::index`]: a depth-only view of a target with a
     /// stencil aspect, what sampling it binds.
     depth_views: &'a [Option<wgpu::TextureView>],
+    empty_distortion: Option<crate::render::render_distortions::EmptyDistortion>,
+    preparing_stage: Cell<usize>,
+    distortion_sampled: Cell<bool>,
 }
 
 impl Context<'_> {
@@ -778,6 +1230,29 @@ impl Context<'_> {
             TargetRef::Depth => Some(&self.out.depth),
             TargetRef::Frame(i) => self.extra.get(i as usize).map(|t| &**t),
         }
+    }
+
+    fn distortion_to_skip(&self) -> Option<&crate::render::render_distortions::EmptyDistortion> {
+        let chain = self.empty_distortion.as_ref()?;
+        if self.distortion_sampled.get() {
+            return None;
+        }
+        let color = self.target(chain.targets.color)?;
+        let copy = self.target(chain.targets.copy)?;
+        let map = self.target(chain.targets.distortion)?;
+        if color.format.has_depth_aspect() || color.format != copy.format || color.size != copy.size
+            || map.format != crate::render::render_distortions::DISTORTION_FORMAT
+        {
+            return None;
+        }
+        let viewport = self.frame.stages[chain.accumulate].view.as_ref().and_then(|view| view.viewport);
+        if let Some([x, y, w, h]) = viewport
+            && (w == 0 || h == 0 || u64::from(x) + u64::from(w) > u64::from(map.size[0])
+                || u64::from(y) + u64::from(h) > u64::from(map.size[1]))
+        {
+            return None;
+        }
+        Some(chain)
     }
 
     /// Whether copying `from` to `to` is a depth copy: both targets exist
@@ -800,7 +1275,7 @@ impl Context<'_> {
     /// `kind`: whether it can be filtered, or why it cannot be bound.
     fn frame_texture(&self, stage: &StageDesc, target: TargetRef, kind: InterfaceTextureKind) -> Result<bool, String> {
         let name = stage.name;
-        let texture = self.target(target).ok_or_else(|| format!("stage {name} samples frame target {target:?}, which the frame does not have"))?;
+        let format = self.formats.of(target).ok_or_else(|| format!("stage {name} samples frame target {target:?}, which the frame does not have"))?;
         if !matches!(kind, InterfaceTextureKind::D2) {
             return Err(format!("stage {name} samples frame target {target:?} as a {kind:?} texture; frame targets are 2D"));
         }
@@ -810,23 +1285,25 @@ impl Context<'_> {
         if stage.targets.depth == Some(target) && !stage.depth_read_only {
             return Err(format!("stage {name} samples its depth target {target:?} without depth_read_only"));
         }
-        let aspect = texture.format.is_depth_stencil_format().then_some(wgpu::TextureAspect::DepthOnly);
+        let aspect = format.is_depth_stencil_format().then_some(wgpu::TextureAspect::DepthOnly);
         let features = if self.gpu.has(wgpu::Features::FLOAT32_FILTERABLE) { wgpu::Features::FLOAT32_FILTERABLE } else { wgpu::Features::empty() };
-        match texture.format.sample_type(aspect, Some(features)) {
+        match format.sample_type(aspect, Some(features)) {
             Some(wgpu::TextureSampleType::Float { filterable }) => Ok(filterable),
             Some(wgpu::TextureSampleType::Depth) => Ok(false),
-            _ => Err(format!("stage {name} samples frame target {target:?} of format {:?}, which a float texture cannot read", texture.format)),
+            _ => Err(format!("stage {name} samples frame target {target:?} of format {format:?}, which a float texture cannot read")),
         }
     }
 }
 
 /// What one draw is drawn with, from its stage.
+#[derive(Clone, Copy)]
 struct DrawInputs<'a> {
     view: &'a View,
     /// The per-draw header of the stage's view.
     header: &'a [u8],
     /// The draw's scene instances, in record order.
     instances: &'a [u32],
+    odst_fade: Option<u8>,
 }
 
 /// What a texture slot binds.
@@ -835,15 +1312,17 @@ enum Slot {
     Target(TargetRef),
 }
 
-/// A key told apart from its pass's other layouts: the same pass binding
-/// unfilterable textures is another pipeline (its layout differs).
-fn key_with_layout(key: &PipelineKey, unfilterable: u64) -> PipelineKey {
-    if unfilterable == 0 {
-        return key.clone();
+fn use_uniform_last(shaders: &crate::rasterizer::rasterizer_shader_definitions::ShaderCache, key: &mut PipelineKey) -> bool {
+    let Some((vertex, stage)) = shaders.uniform_last(key.vertex) else { return false };
+    if frame_caches_off("campaign_metal") && !matches!(stage.label, "reach object" | "reach decorator") {
+        return false;
     }
-    let mut hasher = std::hash::DefaultHasher::new();
-    std::hash::Hash::hash(&(key.targets, unfilterable), &mut hasher);
-    PipelineKey { targets: TargetSetId(std::hash::Hasher::finish(&hasher) as u32), ..key.clone() }
+    if let Some(id) = key.fragment {
+        let Some(&(fragment, _)) = shaders.uniform_last(id) else { return false };
+        key.fragment = Some(fragment);
+    }
+    key.vertex = *vertex;
+    true
 }
 
 /// The pipeline for `key`, requesting it with `build` if it is unknown.
@@ -881,11 +1360,82 @@ fn pipeline_state(state: PipelineState, stats: &mut FrameStats) -> Option<Arc<wg
     }
 }
 
+use crate::cache::geometry_cache::StorageGroups;
+
+/// Layouts already resolved during this frame's draw preparation. A
+/// translated pass's immutable interface defines its texture kinds and
+/// sampler slots. WGSL passes without an interface use one 2D texture and
+/// sampler per slot. The actual filterability and storage count still key
+/// each layout, since draws of the same pass can bind different resources.
+type DrawLayoutKey = (Option<*const WgpuInterface>, usize, u64, u32);
+type DrawLayouts = HashMap<DrawLayoutKey, (Option<Arc<WgpuInterface>>, Arc<StandardLayout>)>;
+
+struct DrawResources {
+    layouts: Option<DrawLayouts>,
+    storage: StorageGroups,
+    /// Loading-card requests for alternate distance and stencil variants.
+    /// These only need the textures and final, device-specific pipeline.
+    preload: bool,
+}
+
+fn draw_layout(
+    cx: &Context<'_>,
+    caches: &mut ResourceCaches,
+    layouts: &mut Option<DrawLayouts>,
+    interface: Option<&Arc<WgpuInterface>>,
+    texture_count: usize,
+    unfilterable: u64,
+    storage: u32,
+) -> Arc<StandardLayout> {
+    let mut make = || {
+        let (kinds, sampler_slots): (Vec<_>, Vec<_>) = match interface {
+            Some(interface) => (
+                interface.textures.iter().map(|t| t.kind).collect(),
+                interface.textures.iter().map(|t| t.sampler_slot).collect(),
+            ),
+            None => (vec![InterfaceTextureKind::D2; texture_count], (0..texture_count as u32).collect()),
+        };
+        caches.shaders.standard_layout_slotted(cx.gpu, &kinds, &sampler_slots, unfilterable, storage)
+    };
+    let Some(layouts) = layouts else { return make() };
+    let key = (interface.map(Arc::as_ptr), texture_count, unfilterable, storage);
+    // Keep the interface alive for the address key, even for temporary passes.
+    layouts.entry(key).or_insert_with(|| (interface.cloned(), make())).1.clone()
+}
+
+impl PlannedBatch {
+    fn block<'a>(&self, stage: &StageDesc, material: &dyn MaterialPasses, draw: &DrawContext<'_>, header: &'a [u8]) -> (&'a [u8], Vec<u8>) {
+        use crate::effects::decals::{DECAL_ALBEDO_ENTRY, DECAL_BUMP_ENTRY, DECAL_LIT_ENTRY, write_decal_fade};
+        let (prefix, mut block) = stage.draw_block_parts(material, draw, header);
+        if matches!(stage.entry, DECAL_ALBEDO_ENTRY | DECAL_BUMP_ENTRY | DECAL_LIT_ENTRY)
+            && let Some(interface) = self.pass.interface.as_deref()
+        {
+            write_decal_fade(&mut block, interface, self.fade);
+        }
+        (prefix, block)
+    }
+
+    /// The draw's own stencil reference; `None` takes the stage's. A draw
+    /// that tests its fade (Halo 3) holds it in the low bits, over its
+    /// flags; Halo 4's objects and instance stipple likewise.
+    fn stencil_reference(&self, stage: &StageDesc, material: &dyn MaterialPasses) -> Option<u32> {
+        let reference = material.stencil_reference(stage.entry);
+        if tests_fade(self.key.state.stencil) {
+            return Some(fade_value(fade_byte(self.fade), reference.unwrap_or(stage.stencil_reference)));
+        }
+        if let Some(byte) = self.object_byte {
+            return Some(h4_fade_value(byte, reference.unwrap_or(stage.stencil_reference)));
+        }
+        stage.h4_stipple_reference(self.instance, reference).or(reference)
+    }
+}
+
 fn prepare_batch(
     cx: &Context<'_>,
     stage: &StageDesc,
     batch: &PlannedBatch,
     inputs: &DrawInputs<'_>,
+    resources: &mut DrawResources,
     caches: &mut ResourceCaches,
     stats: &mut FrameStats,
 ) -> Option<Prepared> {
@@ -937,26 +1487,19 @@ fn prepare_batch(
         };
         *slot = texture.clone();
     }
-    let kinds: Vec<InterfaceTextureKind> = match &batch.pass.interface {
-        Some(interface) => interface.textures.iter().map(|t| t.kind).collect(),
-        None => vec![InterfaceTextureKind::D2; textures.len()],
-    };
-    // The sampler slot each texture samples through: a translated pass
-    // groups textures that share a state (WGSL passes keep one a texture).
-    let sampler_slots: Vec<u32> = match &batch.pass.interface {
-        Some(interface) => interface.textures.iter().map(|t| t.sampler_slot).collect(),
-        None => (0..kinds.len() as u32).collect(),
-    };
+    let interface = batch.pass.interface.as_deref();
+    let texture_count = interface.map_or(textures.len(), |interface| interface.textures.len());
     // What each slot binds: a cached texture, a frame target, or white
     // where one cannot be made, may not be sampled, or the pass declares
     // more than the material gives.
-    let mut slots: Vec<(Slot, SamplerState)> = Vec::with_capacity(kinds.len());
+    let mut slots: Vec<(Slot, SamplerState)> = Vec::with_capacity(texture_count);
     let mut unfilterable = 0u64;
     let mut textures_pending = false;
-    for (i, kind) in kinds.iter().enumerate() {
+    for i in 0..texture_count {
+        let kind = interface.map_or(InterfaceTextureKind::D2, |interface| interface.textures[i].kind);
         let resolved = match textures.get(i) {
             Some(texture) => match texture.frame_target() {
-                Some(target) => match cx.frame_texture(stage, target, *kind) {
+                Some(target) => match cx.frame_texture(stage, target, kind) {
                     Ok(true) => Some((Slot::Target(target), texture.sampler)),
                     Ok(false) if i < 64 => {
                         unfilterable |= 1 << i;
@@ -975,7 +1518,7 @@ fn prepare_batch(
                 // A texture of the binding's shape and a float sample type,
                 // else the stand-in: anything else makes the bind group
                 // invalid, and recording it fails the frame's command buffer.
-                None => match caches.textures.get_or_upload_noting(gpu, texture, *kind).map(|(cached, filterable, note)| {
+                None => match caches.textures.get_or_upload_noting(gpu, texture, kind).map(|(cached, filterable, note)| {
                     // An array or cube on a 2D binding: its layer 0 is
                     // bound, and the mismatch still reported, with the
                     // binding it went to: a note where the game binds the
@@ -1013,6 +1556,11 @@ fn prepare_batch(
                     // after another, a frame's round trip each.
                     Err(Refusal::Pending) => {
                         #[cfg(any(test, feature = "test-support"))]
+                        if TRACE_SUBMISSION.get() && !textures_pending {
+                            let binding = batch.pass.interface.as_ref().and_then(|v| v.textures.get(i)).map(|b| b.name.as_str());
+                            eprintln!("texture-miss {} material={} {}#{} binding={binding:?} source={:?} instance={}", stage.name, batch.material.0, texture.key.tag, texture.key.image, texture.source.describe(), batch.instance);
+                        }
+                        #[cfg(any(test, feature = "test-support"))]
                         if OLD_TEXTURE_WAIT.get() {
                             stats.draws_waiting += 1;
                             stats.waiting_textures += 1;
@@ -1027,8 +1575,13 @@ fn prepare_batch(
         };
         let resolved = match resolved {
             Some(found) => {
-                if matches!(found.0, Slot::Target(_)) {
+                if let Slot::Target(target) = found.0 {
                     stats.frame_textures += 1;
+                    if let Some(chain) = &cx.empty_distortion
+                        && chain.affects(cx.preparing_stage.get(), target)
+                    {
+                        cx.distortion_sampled.set(true);
+                    }
                 }
                 found
             }
@@ -1042,7 +1595,7 @@ fn prepare_batch(
                 };
                 // A stand-in of the binding's kind: a 2D one on a cube,
                 // array or volume binding fails validation.
-                (Slot::Cached(caches.textures.white_of(gpu, *kind)?), sampler)
+                (Slot::Cached(caches.textures.white_of(gpu, kind)?), sampler)
             }
         };
         slots.push(resolved);
@@ -1050,23 +1603,33 @@ fn prepare_batch(
     // The storage buffers the pass reads: its interface's, or as many as a
     // WGSL pass's material gives.
     let storage = material.draw_storage(stage.entry, &draw);
-    let wanted = batch.pass.interface.as_ref().map_or(storage.len(), |interface| interface.buffers.len());
+    let wanted = interface.map_or(storage.len(), |interface| interface.buffers.len());
     if storage.len() < wanted {
         stats.error(format!("stage {}: a pass reads {wanted} storage buffers, its material gives {}", stage.name, storage.len()));
         return None;
     }
-    let layout = caches.shaders.standard_layout_slotted(gpu, &kinds, &sampler_slots, unfilterable, wanted as u32);
-    let key = key_with_layout(&batch.key, unfilterable);
-    let pipeline = if caches.pipelines.peek(&key).is_some() {
-        pipeline(caches, &key, stats, PipelineDesc::default)
+    let layout = draw_layout(cx, caches, &mut resources.layouts, batch.pass.interface.as_ref(), texture_count, unfilterable, wanted as u32);
+    let mut key = batch.key.clone();
+    // wgpu-core replays every group starting at the first changed slot.
+    // Move the dynamic offset last only if both generated stages agree.
+    let uniform_last = gpu.info.backend == wgpu::Backend::Metal && !frame_caches_off("uniform_last")
+        && use_uniform_last(&caches.shaders, &mut key);
+    key.bind_layout = layout.pipeline_key(uniform_last);
+    let pipeline = if let Some(known) = caches.pipelines.peek(&key) {
+        pipeline_state(known, stats)
     } else {
-        let Some(vertex) = caches.shaders.stage(batch.pass.vertex).cloned() else {
+        let lookup = |id| if uniform_last {
+            caches.shaders.uniform_last(id).map(|(_, shader)| shader.clone())
+        } else {
+            caches.shaders.stage(id).cloned()
+        };
+        let Some(vertex) = lookup(batch.pass.vertex) else {
             stats.pipelines_failed += 1;
             stats.error(format!("vertex stage {:?} is not registered", batch.pass.vertex));
             return None;
         };
         let fragment = match batch.pass.fragment {
-            Some(id) => match caches.shaders.stage(id).cloned() {
+            Some(id) => match lookup(id) {
                 Some(stage) => Some(stage),
                 None => {
                     stats.pipelines_failed += 1;
@@ -1078,9 +1641,10 @@ fn prepare_batch(
         };
         let (color_formats, depth_format) = stage.targets.formats(cx.formats);
         let buffers = mesh_entry.desc.buffer_descs();
-        let groups = layout.groups.clone();
+        let mut groups = layout.groups.clone();
+        if uniform_last { groups.swap(UNIFORM_GROUP as usize, INSTANCE_GROUP as usize); }
         let label = format!("{}: {}", stage.name, vertex.label);
-        pipeline(caches, &key, stats, move || PipelineDesc {
+        let build = move || PipelineDesc {
             label,
             vertex: vertex.desc(),
             fragment: fragment.map(|f| f.desc()),
@@ -1090,65 +1654,91 @@ fn prepare_batch(
             depth_format,
             state: PassState::default(),
             sample_count: 1,
-        })
+        };
+        pipeline_state(caches.pipelines.get_or_request(&key, build), stats)
     };
-    // The mesh is uploaded even while the draw waits, so it is ready with
-    // the rest (POP-IN).
-    let mesh = caches.meshes.get_or_upload(gpu, &mesh_entry.desc);
     if textures_pending {
         // Counted once: a pending pipeline counted the draw already.
-        if pipeline.is_some() {
-            stats.draws_waiting += 1;
-        }
+        stats.draws_waiting += u32::from(pipeline.is_some());
         stats.waiting_textures += 1;
+    }
+    // The mesh is uploaded even while the draw waits, so it is ready with
+    // the rest (POP-IN).
+    let vertices = match (&stage.kind, &batch.frame_indices) {
+        (StageKind::CeStructure(surface), Some(_)) => surface.vertices(part.kind)?,
+        _ => &mesh_entry.desc,
+    };
+    let mesh = caches.meshes.get_or_upload(gpu, vertices);
+    if resources.preload || textures_pending {
         return None;
     }
     let pipeline = pipeline?;
+    // Placeholder vertices after the last corner collapse to one point in
+    // the vertex shader. Leave partial triangles and custom indices alone.
+    // Still request pipelines, meshes and textures for an empty emitter so
+    // a later particle can appear without a first-use stall.
+    let mut indices = batch.frame_indices.clone().unwrap_or(part.index_start..part.index_start + part.index_count);
+    if wanted > 0 && part.index_start == 0 && batch.frame_indices.is_none()
+        && batch.key.state.polygon == PolygonKey::FILL
+        && let Some(stride) = material.corner_stride(stage.entry)
+        && mesh.sequential_indices()
+    {
+        let reach_sprites = stage.entry == crate::render::views::render_player_view_reach::TRANSPARENT
+            && batch.pass.vertex == crate::effects::particle_emitter::stage_ids().0;
+        if !frame_caches_off(if reach_sprites { "particle_corners" } else { "campaign_corners" })
+            && let Some(corners) = storage[0].bytes.len().checked_div(stride)
+            && corners.is_multiple_of(3) && corners < indices.end as usize
+        {
+            if corners == 0 { return None; }
+            indices.end = corners as u32;
+        }
+    }
     // A sampler a slot: a member's state; an unfilterable slot its
     // unfilterable member's (point) one.
-    let filtering = crate::rasterizer::rasterizer_shader_definitions::slot_filtering(&sampler_slots, unfilterable);
-    let samplers: Vec<Arc<wgpu::Sampler>> = filtering
+    let samplers: Vec<Arc<wgpu::Sampler>> = layout.sampler_sources
         .iter()
-        .enumerate()
-        .map(|(slot, filters)| {
-            let mut members = sampler_slots.iter().enumerate().filter(|(_, s)| **s as usize == slot).map(|(i, _)| i);
-            let pick = if *filters { members.next() } else { members.find(|i| *i < 64 && (unfilterable >> i) & 1 == 1) };
+        .map(|&pick| {
             caches.samplers.get(gpu, pick.and_then(|i| slots.get(i)).map_or_else(SamplerState::wrap, |s| s.1))
         })
         .collect();
     // FRAME-PERF: the group is kept, and taken again by any later draw
     // binding the same views (cached textures and frame targets) and
     // samplers through the same layout.
-    let views: Option<Vec<wgpu::TextureView>> = slots
-        .iter()
-        .map(|(slot, _)| match slot {
-            Slot::Cached(texture) => Some(texture.view.clone()),
-            Slot::Target(target) => cx.sample_view(*target).cloned(),
-        })
-        .collect();
-    let group_key = views.filter(|_| !frame_caches_off("groups")).map(|views| TextureGroups::key(&layout.groups[1], views, &samplers));
-    let kept = group_key.as_ref().and_then(|key| caches.meshes.frame.texture_groups.get(key));
-    let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::with_capacity(slots.len() + samplers.len());
-    for (i, (slot, _)) in slots.iter().enumerate() {
-        let view = match slot {
-            Slot::Cached(texture) => &texture.view,
-            Slot::Target(target) => cx.sample_view(*target)?,
-        };
-        entries.push(wgpu::BindGroupEntry {
-            binding: blam_shade::interface::texture_binding(i as u32),
-            resource: wgpu::BindingResource::TextureView(view),
-        });
+    let views = slots.iter().map(|(slot, _)| match slot {
+        Slot::Cached(texture) => Some(&texture.view),
+        Slot::Target(target) => cx.sample_view(*target),
+    });
+    let cache_groups = !frame_caches_off("groups");
+    let kept = if cache_groups {
+        caches.meshes.frame.texture_groups.get(&layout.groups[1], &views, &samplers)
+    } else { None };
+    let mut entries = Vec::new();
+    if kept.is_none() {
+        entries.reserve(slots.len() + samplers.len());
+        for (i, (slot, _)) in slots.iter().enumerate() {
+            let view = match slot {
+                Slot::Cached(texture) => &texture.view,
+                Slot::Target(target) => cx.sample_view(*target)?,
+            };
+            entries.push(wgpu::BindGroupEntry {
+                binding: blam_shade::interface::texture_binding(i as u32),
+                resource: wgpu::BindingResource::TextureView(view),
+            });
+        }
+        for (slot, sampler) in samplers.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: blam_shade::interface::sampler_binding(slot as u32),
+                resource: wgpu::BindingResource::Sampler(sampler),
+            });
+        }
     }
-    for (slot, sampler) in samplers.iter().enumerate() {
-        entries.push(wgpu::BindGroupEntry {
-            binding: blam_shade::interface::sampler_binding(slot as u32),
-            resource: wgpu::BindingResource::Sampler(sampler),
-        });
-    }
+    let storage_key = (wanted == 1 && !frame_caches_off("groups"))
+        .then(|| (Arc::as_ptr(&layout.groups[2]) as usize, storage[0].allocation_id()));
+    let kept_storage = storage_key.and_then(|key| resources.storage.get(&key));
     // The draw's bind groups in their own error scope: one wgpu refuses
     // drops this draw (an invalid group recorded fails the whole command
     // buffer, which panics the app when egui submits it).
-    let made = with_error_scope(gpu, || {
+    let bind = || {
         let texture_group = match &kept {
             Some(group) => group.clone(),
             None => gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1157,7 +1747,7 @@ fn prepare_batch(
                 entries: &entries,
             }),
         };
-        let storage = (wanted > 0).then(|| {
+        let bound_storage = kept_storage.clone().or_else(|| (wanted > 0).then(|| {
             let buffers: Vec<Arc<wgpu::Buffer>> = storage[..wanted].iter().map(|data| data.buffer(gpu)).collect();
             let entries: Vec<wgpu::BindGroupEntry<'_>> = buffers
                 .iter()
@@ -1165,16 +1755,24 @@ fn prepare_batch(
                 .map(|(i, buffer)| wgpu::BindGroupEntry { binding: i as u32, resource: buffer.as_entire_binding() })
                 .collect();
             gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("pass storage"), layout: &layout.groups[2], entries: &entries })
-        });
-        (texture_group, storage)
-    });
-    stats.bind_groups_made += u32::from(kept.is_none()) + u32::from(wanted > 0);
+        }));
+        (texture_group, bound_storage)
+    };
+    let creates_storage = wanted > 0 && kept_storage.is_none();
+    #[cfg(any(test, feature = "test-support"))]
+    if creates_storage && PROFILE_STAGES.get() != 0 {
+        stats.storage_counts[0] += 1;
+        stats.storage_counts[1] += u32::from(storage[..wanted].iter().all(|s| s.bytes.is_empty()));
+    }
+    let made = if kept.is_some() && !creates_storage { Ok(bind()) } else { with_error_scope(gpu, bind) };
+    stats.bind_groups_made += u32::from(kept.is_none()) + u32::from(creates_storage);
     let (texture_group, storage) = match made {
         Ok(groups) => {
-            if kept.is_none()
-                && let Some(key) = group_key
-            {
-                caches.meshes.frame.texture_groups.insert(key, groups.0.clone(), Arc::clone(&layout.groups[1]), samplers.clone());
+            if creates_storage && let (Some(key), Some(group)) = (storage_key, &groups.1) {
+                resources.storage.insert(key, storage[0].clone(), Arc::clone(&layout.groups[2]), group.clone());
+            }
+            if kept.is_none() && cache_groups {
+                caches.meshes.frame.texture_groups.insert(&layout.groups[1], views, &samplers, groups.0.clone());
             }
             groups
         }
@@ -1186,24 +1784,64 @@ fn prepare_batch(
             return None;
         }
     };
-    let block = stage.draw_block(material.as_ref(), &draw, inputs.header);
-    let offset = caches.meshes.frame.uniforms.push(&block);
+    let (prefix, mut block) = batch.block(stage, material.as_ref(), &draw, inputs.header);
+    if let Some(fade) = inputs.odst_fade {
+        crate::rasterizer::rasterizer_stipple_odst::write_collected_threshold(&mut block, batch.pass.interface.as_deref(), fade);
+    }
+    let scissor = draw_scissor(stage, material.as_ref(), &draw, &block, cx.out.size);
+    if scissor.is_some_and(|[_, _, w, h]| w == 0 || h == 0) {
+        return None;
+    }
+    let offset = caches.meshes.frame.uniforms.push_parts(prefix, &block);
     stats.draws += 1;
     stats.instances += u64::from(batch.count);
-    stats.triangles += u64::from(part.index_count / 3) * u64::from(instances.end - instances.start);
+    stats.triangles += u64::from((indices.end - indices.start) / 3) * u64::from(instances.end - instances.start);
     Some(Prepared {
+        uniform_last,
+        scissor,
+        frame_indices: batch.frame_indices.is_some(),
         pipeline,
         layout,
         mesh,
         textures: texture_group,
         offset,
-        indices: part.index_start..part.index_start + part.index_count,
+        indices,
         instances,
         streams,
         blend_constant: material.blend_constant(stage.entry),
-        stencil_reference: material.stencil_reference(stage.entry),
+        stencil_reference: inputs.odst_fade.map(|_| crate::rasterizer::rasterizer_stipple_odst::STIPPLE_REFERENCE)
+            .or_else(|| batch.stencil_reference(stage, material.as_ref())),
         storage,
     })
+}
+
+fn draw_scissor(stage: &StageDesc, material: &dyn MaterialPasses, draw: &DrawContext<'_>, block: &[u8], size: [u32; 2]) -> Option<[u32; 4]> {
+    if stage.select.tags == DrawableTags::SCREEN && matches!(stage.kind, StageKind::Draw)
+        && stage.scissor.is_none() && stage.view.as_ref().is_none_or(|v| v.viewport.is_none())
+        && stage.state_override.is_none() && stage.targets.color.as_slice() == [TargetRef::Hdr]
+        && stage.targets.depth.is_none() && draw.view.size == size
+    {
+        material.screen_scissor(draw, block).and_then(|rect| stage_scissor(Some(rect), None, size))
+    } else {
+        None
+    }
+}
+
+fn odst_stipple_batch(batch: &PlannedBatch, stipple: &PlannedStipple) -> PlannedBatch {
+    let mut state = stipple.pass.state.clone();
+    let colour = &batch.key.state;
+    // The pair must agree on geometry coverage and which fragments pass
+    // depth, and writes it alike: the game turns only the colour writes off
+    // for the pre-pass (ODST Sapien 0x1408E4B20). The render pass has colour
+    // attachments all the same.
+    state.cull = colour.cull;
+    state.depth_compare = colour.depth_compare;
+    state.bias = colour.bias;
+    state.polygon = colour.polygon;
+    state.depth_write = colour.depth_write;
+    state.write_mask = [0; 4];
+    let key = pipeline_key(&stipple.pass, batch.key.targets, Some(&state));
+    PlannedBatch { key, pass: stipple.pass.clone(), ..batch.clone() }
 }
 
 /// A full-screen stage's pipeline and bind group: its inputs at bindings
@@ -1214,6 +1852,7 @@ fn prepare_full_screen(
     stage: &StageDesc,
     caches: &mut ResourceCaches,
     stats: &mut FrameStats,
+    preload: bool,
 ) -> Option<PreparedFullScreen> {
     let gpu = cx.gpu;
     let (fragment, constants_type) = stage.kind.full_screen_program(cx.out.hdr.format, gpu.limits.max_uniform_buffer_binding_size)?;
@@ -1246,13 +1885,12 @@ fn prepare_full_screen(
             return None;
         }
     }
-    let mut layout_key = std::hash::DefaultHasher::new();
-    std::hash::Hash::hash(&(stage.targets.id(cx.formats), inputs, constants_type), &mut layout_key);
     let key = PipelineKey {
         vertex,
         fragment: Some(fragment),
         layout: VertexLayoutId(0),
-        targets: TargetSetId(std::hash::Hasher::finish(&layout_key) as u32),
+        bind_layout: PipelineLayoutKey::FullScreen { inputs, constants: constants_type },
+        targets: stage.targets.id(cx.formats),
         state: if stage.depth_read_only { read_only_state(state) } else { state },
     };
     let layout = match caches.shaders.full_screen_layout_for_constants(gpu, inputs, constants_type) {
@@ -1277,6 +1915,15 @@ fn prepare_full_screen(
         state: PassState::default(),
         sample_count: 1,
     };
+    if preload {
+        // A neighboring view can add a screen pass (e.g. a CE shadow).
+        // Request its pipeline without touching live or fallback inputs.
+        if matches!(request_first(caches, &key, build), PipelineState::Pending) {
+            stats.draws_waiting += 1;
+            stats.waiting_screens += 1;
+        }
+        return None;
+    }
     let views: Vec<&wgpu::TextureView> = stage.targets.inputs.iter().filter_map(|t| cx.sample_view(*t)).collect();
     if views.len() != inputs {
         stats.error(format!("full-screen stage {} reads a target the frame does not have", stage.name));
@@ -1495,7 +2142,14 @@ fn prepare_depth_copy(cx: &Context<'_>, stage: &StageDesc, from: TargetRef, to: 
     let targets = TargetSet { color: Vec::new(), depth: Some(to), inputs: Vec::new() }.id(cx.formats);
     let depth_format = Some(dest.format);
     let request = |vertex: &ShaderStage, fragment: &ShaderStage, state: PassState, group: &Arc<wgpu::BindGroupLayout>, stats: &mut FrameStats| {
-        let key = PipelineKey { vertex: vertex.id(), fragment: Some(fragment.id()), layout: VertexLayoutId(0), targets, state };
+        let key = PipelineKey {
+            vertex: vertex.id(),
+            fragment: Some(fragment.id()),
+            layout: VertexLayoutId(0),
+            bind_layout: PipelineLayoutKey::DepthCopy,
+            targets,
+            state,
+        };
         let (vertex, fragment, group, label) = (vertex.clone(), fragment.clone(), group.clone(), name.to_owned());
         pipeline(caches, &key, stats, move || PipelineDesc {
             label,
@@ -1649,8 +2303,8 @@ fn resolve_level_grading(gpu: &Gpu, frame: &FrameDesc, caches: &mut ResourceCach
 }
 
 /// Record `frame` of `scene`'s visible set into `enc`, rendering to `out`.
-/// If a full-screen pass has no usable pipeline, leave the outputs alone
-/// and return [`FrameStats::picture_held`].
+/// If a required pass is still loading, leave the outputs alone and
+/// return [`FrameStats::picture_held`].
 #[allow(clippy::too_many_arguments, reason = "the frozen P0 signature: each is a separate owner's input")]
 pub fn run_frame(
     gpu: &Gpu,
@@ -1662,11 +2316,35 @@ pub fn run_frame(
     enc: &mut wgpu::CommandEncoder,
     out: &SceneTargets,
 ) -> FrameStats {
-    caches.begin_frame();
-    caches.meshes.frame.texture_groups.next_frame();
-    // What the texture workers decoded since the last frame, under the
-    // frame's upload budget (LOAD-PERF H; nothing without workers).
-    caches.textures.upload_decoded(gpu, crate::cache::texture_cache::UPLOAD_BYTES_PER_FRAME);
+    run_frame_with_reach(gpu, frame, scene, vis, caches, view, enc, out, None)
+}
+
+/// Prefetching never issues queries or consumes the interactive view's
+/// answers. Reach also requests alternate distance and stencil variants.
+pub(crate) enum ReachFrame<'a> {
+    Queries(&'a mut crate::render::render_visibility_reach::occlusion::History, &'a crate::render::render_visibility_reach::ReachInstanceOrder),
+    Warm(Option<&'a crate::render::views::render_player_view_reach::ReachPart>),
+}
+
+#[allow(clippy::too_many_arguments, reason = "the normal frame inputs plus one viewport's optional Reach state")]
+pub(crate) fn run_frame_with_reach(
+    gpu: &Gpu, frame: &FrameDesc, scene: &Scene, vis: &VisibleSet, caches: &mut ResourceCaches, view: &View,
+    enc: &mut wgpu::CommandEncoder, out: &SceneTargets,
+    reach: Option<ReachFrame<'_>>,
+) -> FrameStats {
+    let preload = matches!(reach, Some(ReachFrame::Warm(_)));
+    let (mut queries, warm) = match reach {
+        Some(ReachFrame::Queries(history, order)) => (Some((history, order)), None),
+        Some(ReachFrame::Warm(reach)) => (None, reach),
+        None => (None, None),
+    };
+    if !preload {
+        // The walk that follows a visible frame shares its upload budget
+        // and LRU epoch. It must not evict the resources just displayed.
+        caches.begin_frame();
+        caches.meshes.frame.texture_groups.next_frame();
+        caches.textures.upload_decoded(gpu, crate::cache::texture_cache::UPLOAD_BYTES_PER_FRAME);
+    }
     // Caches made without `ResourceCaches::new` lack the built-in stages.
     if caches.shaders.stage(plain::full_screen_vertex()).is_none() {
         plain::register(&mut caches.shaders);
@@ -1678,6 +2356,10 @@ pub fn run_frame(
     let uploads_before = (caches.textures.uploads, caches.meshes.uploads);
     let resolved = resolve_level_grading(gpu, frame, caches, &mut stats);
     let frame = resolved.as_ref().unwrap_or(frame);
+    let flare_frame = crate::render::render_lens_flares_halo4::prepare_level_flare_stages(frame, scene, vis);
+    let frame = flare_frame.as_ref().unwrap_or(frame);
+    let legacy_ssao = crate::render::render_lightmap_shadows_reach::legacy_ssao_frame(frame, out.size);
+    let frame = legacy_ssao.as_ref().unwrap_or(frame);
     let target_layout = frame.targets_for_output(gpu, out);
     let formats = TargetFormats {
         hdr: out.hdr.format,
@@ -1686,14 +2368,30 @@ pub fn run_frame(
         frame: target_layout.iter().map(|&(format, _, _)| format).collect(),
     };
     let planning = std::time::Instant::now();
-    let plan = plan_frame(frame, scene, vis, view, &formats);
+    let defer_cards = queries.as_ref().is_some_and(|(history, _)| history.deferred());
+    let mut plan = plan_prepared_frame(frame, scene, vis, view, &formats, defer_cards, preload);
+    // Keep the BSP, picks and CPU plan in tag order. Only Metal needs the
+    // coincident-face depth workaround, after shared runs have been joined.
+    if gpu.info.backend == wgpu::Backend::Metal && !plan.frame_indices.is_empty() && !frame_caches_off("ce_water_order") {
+        for (stage, planned) in frame.stages.iter().zip(&plan.stages) {
+            if let StageKind::CeStructure(surface) = &stage.kind && stage.select.pass.is_transparent() {
+                for batch in &planned.batches {
+                    if let Some(range) = &batch.frame_indices {
+                        surface.metal_water(batch.material.0, &mut plan.frame_indices[range.start as usize..range.end as usize]);
+                    }
+                }
+            }
+        }
+    }
     stats.plan_us = planning.elapsed().as_micros() as u32;
     let preparing = std::time::Instant::now();
     stats.parts_without_pass = plan.parts_without_pass;
     stats.layout_mismatches = plan.layout_mismatches;
     // Each frame target is its own texture: two of one format and size
     // are told apart by their ordinal.
-    let extra = caches.meshes.frame.frame_targets(gpu, &target_layout);
+    // Prefetch needs formats for layout resolution, never the actual
+    // attachments. In particular, leave this frame's exposure surface live.
+    let extra = if preload { Vec::new() } else { caches.meshes.frame.frame_targets(gpu, &target_layout) };
     let depth_views: Vec<Option<wgpu::TextureView>> = [&out.hdr, &out.ldr, &out.depth]
         .into_iter()
         .chain(extra.iter().map(|t| &**t))
@@ -1701,56 +2399,293 @@ pub fn run_frame(
         .collect();
     // Each stage's header, from its own view where it has one.
     let headers: Vec<Vec<u8>> = frame.stages.iter().map(|stage| header(stage_view(stage, view, vis).0, scene)).collect();
-    let cx = Context { gpu, scene, frame, formats: &formats, out, extra: &extra, depth_views: &depth_views };
+    let empty_distortion = if frame_caches_off("campaign_gpu") {
+        None
+    } else {
+        crate::render::render_distortions::empty_distortion(&frame.stages, |i| plan.stages[i].batches.is_empty())
+    };
+    let cx = Context {
+        gpu, scene, frame, formats: &formats, out, extra: &extra, depth_views: &depth_views,
+        empty_distortion, preparing_stage: Cell::new(0), distortion_sampled: Cell::new(false),
+    };
 
     let mut draws: Vec<Vec<Prepared>> = Vec::with_capacity(frame.stages.len());
+    let keep_buffers = !frame_caches_off("buffer_groups") && !frame_caches_off("groups");
+    let mut resources = DrawResources {
+        layouts: (!frame_caches_off("campaign_draw")).then(DrawLayouts::new),
+        storage: if keep_buffers { std::mem::take(&mut caches.meshes.frame.storage_groups) } else { StorageGroups::default() },
+        preload,
+    };
+    let mut pending_meshes = Vec::new();
     let mut full_screen: Vec<Option<PreparedFullScreen>> = Vec::with_capacity(frame.stages.len());
     let mut depth_copies: Vec<Option<PreparedDepthCopy>> = Vec::with_capacity(frame.stages.len());
-    for ((stage, planned), header) in frame.stages.iter().zip(&plan.stages).zip(&headers) {
+    #[cfg(any(test, feature = "test-support"))]
+    let profile = PROFILE_STAGES.get();
+    #[cfg(any(test, feature = "test-support"))]
+    let clock = PROFILE_CPU_CLOCK.get();
+    for (index, ((stage, planned), header)) in frame.stages.iter().zip(&plan.stages).zip(&headers).enumerate() {
+        cx.preparing_stage.set(index);
+        if stage.entry == crate::render::views::render_player_view_reach::STATIC_LIGHTING
+            && let Some((history, order)) = queries.as_mut()
+            && history.ready(gpu)
+        {
+            history.finish_selection(gpu, order, view);
+        }
+        let late_filter = queries.as_ref().filter(|(history, _)| defer_cards && !history.deferred())
+            .filter(|_| stage.view.as_ref().is_none_or(|own| own.view == *view))
+            .and_then(|(history, _)| crate::render::render_visibility_reach::occlusion::History::mesh_stage(stage.entry)
+                .map(|depth| (&**history, depth)));
+        #[cfg(any(test, feature = "test-support"))]
+        let trace = (profile != 0 || TRACE_SUBMISSION.get()).then(|| (std::time::Instant::now(), stats.draws_waiting, caches.meshes.uploads, stats.bind_groups_made));
+        #[cfg(any(test, feature = "test-support"))]
+        let (cpu, counts) = (clock.map(|read| read()), stats.storage_counts);
         let own_view = stage_view(stage, view, vis).0;
         let lines = stage.state_override.as_ref().is_some_and(|s| s.polygon == PolygonKey::LINE);
         if lines && !gpu.has(wgpu::Features::POLYGON_MODE_LINE) {
             stats.stages_skipped += 1;
         }
-        let mut prepared = Vec::new();
+        let mut prepared = Vec::with_capacity(planned.batches.len());
         let mut screen = None;
         let mut depth_copy = None;
         match &stage.kind {
-            StageKind::Draw | StageKind::DrawWith { .. } | StageKind::LevelComposite(_) => {
-                for batch in &planned.batches {
+            StageKind::Draw | StageKind::H4InstanceStipple { .. } | StageKind::Halo3ClusterParts(_) | StageKind::OdstStipplePairs | StageKind::ReachMixed { .. } | StageKind::CeStructure(_) | StageKind::CeReceivers(_) | StageKind::DrawWith { .. } | StageKind::LevelComposite(_) | StageKind::H4LevelFlares(_) => {
+                // CE's opaque world passes read only view, time and material.
+                // Shared surfaces split a material across multiple cluster
+                // meshes. Reuse its bindings within this stage, retaining
+                // each mesh's own buffers, index range and instance records.
+                let share = crate::render::render_structure_halo1::clip::opaque(stage.entry)
+                    && !frame_caches_off("ce_parts") && matches!(stage.kind, StageKind::Draw);
+                let pre_stage = matches!(stage.kind, StageKind::OdstStipplePairs).then(|| StageDesc {
+                    entry: crate::rasterizer::rasterizer_stipple_odst::STIPPLE,
+                    kind: StageKind::Draw,
+                    ..stage.clone()
+                });
+                let mut previous = None;
+                // Prepared draws include the stencil reference and pipeline.
+                // The per-material shortcut does not distinguish either.
+                let reuse = matches!(stage.kind, StageKind::Draw | StageKind::ReachMixed { .. })
+                    && !frame_caches_off("stage_bindings") && !frame_caches_off("bound") && !frame_caches_off("groups");
+                let mut bindings = HashMap::<MaterialId, usize>::new();
+                for (index, batch) in planned.batches.iter().enumerate() {
+                    if batch.count == 1 && late_filter.is_some_and(|(history, depth)| !history.keep(batch.instance, depth)) {
+                        continue;
+                    }
+                    if share && previous == Some(batch.material)
+                        && let Some(last) = prepared.last()
+                    {
+                        let previous_draw: &Prepared = last;
+                        let desc = &scene.meshes[batch.mesh.0 as usize].desc;
+                        if desc.streams.is_empty() && previous_draw.streams.is_empty() && previous_draw.storage.is_none() {
+                            let part = &desc.parts[batch.part as usize];
+                            let mesh = caches.meshes.get_or_upload(gpu, desc);
+                            let indices = part.index_start..part.index_start + part.index_count;
+                            let instances = batch.first..batch.first + batch.count;
+                            stats.draws += 1;
+                            stats.instances += u64::from(batch.count);
+                            stats.triangles += u64::from(part.index_count / 3) * u64::from(batch.count);
+                            let next = Prepared { mesh, indices, instances, ..previous_draw.clone() };
+                            prepared.push(next);
+                            continue;
+                        }
+                    }
+                    previous = None;
                     let range = batch.first as usize..(batch.first + batch.count) as usize;
-                    let inputs = DrawInputs { view: own_view, header, instances: &plan.record_instances[range] };
-                    if let Some(draw) = prepare_batch(&cx, stage, batch, &inputs, caches, &mut stats) {
+                    let inputs = DrawInputs { view: own_view, header, instances: &plan.record_instances[range], odst_fade: None };
+                    let desc = &scene.meshes[batch.mesh.0 as usize].desc;
+                    if preload && reuse && desc.streams.is_empty()
+                        && scene.materials[batch.material.0 as usize].passes.shares_stage_bindings(stage.entry)
+                    {
+                        // The material promises identical bindings for all
+                        // streamless placements. Each mesh still needs its
+                        // own buffers for an immediate turn.
+                        if bindings.insert(batch.material, 0).is_some() {
+                            caches.meshes.get_or_upload(gpu, desc);
+                            continue;
+                        }
+                    } else if !preload && desc.streams.is_empty() && let Some(&first) = bindings.get(&batch.material) {
+                        let material = &scene.materials[batch.material.0 as usize].passes;
+                        let draw = DrawContext {
+                            stage: stage.name, view: own_view, scene, instance: batch.instance,
+                            instances: inputs.instances, mesh: batch.mesh, part: batch.part, pass: &batch.pass,
+                        };
+                        let (prefix, block) = batch.block(stage, material.as_ref(), &draw, header);
+                        let scissor = draw_scissor(stage, material.as_ref(), &draw, &block, cx.out.size);
+                        if scissor.is_some_and(|[_, _, w, h]| w == 0 || h == 0) {
+                            continue;
+                        }
+                        let offset = caches.meshes.frame.uniforms.push_parts(prefix, &block);
+                        let mesh = caches.meshes.get_or_upload(gpu, desc);
+                        let part = &desc.parts[batch.part as usize];
+                        let indices = batch.frame_indices.clone().unwrap_or(part.index_start..part.index_start + part.index_count);
+                        let frame_indices = batch.frame_indices.is_some();
+                        let instances = batch.first..batch.first + batch.count;
+                        stats.draws += 1;
+                        stats.instances += u64::from(batch.count);
+                        stats.triangles += (indices.len() / 3) as u64 * u64::from(batch.count);
+                        #[cfg(any(test, feature = "test-support"))]
+                        { stats.reused_bindings += 1; }
+                        let stencil_reference = batch.stencil_reference(stage, material.as_ref());
+                        prepared.push(Prepared { mesh, offset, indices, frame_indices, instances, scissor, stencil_reference, ..prepared[first].clone() });
+                        continue;
+                    }
+                    if let Some(pre_stage) = &pre_stage {
+                        let stipple = &planned.odst_stipple[index];
+                        let pre_batch = odst_stipple_batch(batch, stipple);
+                        let pre_inputs = DrawInputs { odst_fade: Some(stipple.fade), ..inputs };
+                        let before = (stats.draws, stats.instances, stats.triangles);
+                        let waiting = stats.draws_waiting;
+                        // Ask for both pipelines and texture sets even when one
+                        // is pending, but never record half a stencil pair.
+                        let pre = prepare_batch(&cx, pre_stage, &pre_batch, &pre_inputs, &mut resources, caches, &mut stats);
+                        let colour = prepare_batch(&cx, stage, batch, &inputs, &mut resources, caches, &mut stats);
+                        if let (Some(pre), Some(colour)) = (pre, colour) {
+                            prepared.extend([pre, colour]);
+                        } else {
+                            (stats.draws, stats.instances, stats.triangles) = before;
+                            stats.picture_held |= stats.draws_waiting != waiting;
+                        }
+                        continue;
+                    }
+                    let before = stats.draws_waiting;
+                    if let Some(draw) = prepare_batch(&cx, stage, batch, &inputs, &mut resources, caches, &mut stats) {
+                        if reuse && desc.streams.is_empty() && scene.materials[batch.material.0 as usize].passes.shares_stage_bindings(stage.entry) {
+                            bindings.insert(batch.material, prepared.len());
+                        }
+                        previous = Some(batch.material);
                         prepared.push(draw);
-                    } else if stage.select.tags == DrawableTags::SCREEN && matches!(stage.kind, StageKind::DrawWith { .. } | StageKind::LevelComposite(_)) {
-                        // The composite is a material on a screen quad. A
-                        // palette transition can ask for a new volume after
-                        // presentation has opened. Do not resolve the clear
-                        // color while its texture is still being decoded.
-                        stats.picture_held = true;
+                    } else if stats.draws_waiting != before {
+                        // A pass missing after a turn or a layer change can
+                        // expose bare albedo, a depth clear or an old mask
+                        // even after the initial loading card is gone. Only
+                        // a late visibility decision can remove this draw.
+                        if defer_cards && batch.count == 1 && desc.streams.is_empty() && own_view == view
+                            && let Some(depth) = crate::render::render_visibility_reach::occlusion::History::mesh_stage(stage.entry)
+                        {
+                            pending_meshes.push((batch.instance, depth));
+                        } else {
+                            stats.picture_held = true;
+                        }
                     }
                 }
             }
             StageKind::FullScreen(_) | StageKind::FullScreenWith { .. } | StageKind::FullScreenByHdr { .. } => {
-                screen = prepare_full_screen(&cx, stage, caches, &mut stats);
-                stats.picture_held |= screen.is_none();
+                let before = stats.draws_waiting;
+                screen = prepare_full_screen(&cx, stage, caches, &mut stats, preload);
+                // Hold only for a pass that will still arrive. One that can
+                // never draw is reported and left out, like any other draw:
+                // holding for it would keep the old picture up for good.
+                stats.picture_held |= screen.is_none() && stats.draws_waiting != before;
             }
             StageKind::Copy { from, to } => {
                 let (from, to) = (TargetRef::from_index(*from), TargetRef::from_index(*to));
-                if cx.depth_copy(from, to) {
+                if !preload && cx.depth_copy(from, to) {
+                    let before = stats.draws_waiting;
                     depth_copy = prepare_depth_copy(&cx, stage, from, to, caches, &mut stats);
+                    // The next pass can sample this copy. Its old contents
+                    // may even belong to another view sharing the cache.
+                    stats.picture_held |= stats.draws_waiting != before;
                 }
             }
-            StageKind::Clear => {}
+            StageKind::Clear | StageKind::OdstStipplePrepass => {}
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some((start, waiting, uploads, groups)) = trace {
+            let micros = start.elapsed().as_micros();
+            if profile != 0 {
+                stats.stage_costs.push(StageCost { name: stage.name, draws: prepared.len(), groups: stats.bind_groups_made - groups,
+                    prepare_cpu_us: cpu.zip(clock).map(|(start, read)| read().saturating_sub(start)),
+                    storage: stats.storage_counts[0] - counts[0], empty_storage: stats.storage_counts[1] - counts[1],
+                    prepare_us: micros as u32, ..StageCost::default() });
+            }
+            if TRACE_SUBMISSION.get() && (micros >= 100 || waiting != stats.draws_waiting || uploads != caches.meshes.uploads) {
+                eprintln!("stage {:?} us={micros} draws={} waiting={} uploads={} groups={}", stage.name, prepared.len(),
+                    stats.draws_waiting - waiting, caches.meshes.uploads - uploads, stats.bind_groups_made - groups);
+            }
         }
         draws.push(prepared);
         full_screen.push(screen);
         depth_copies.push(depth_copy);
     }
 
+    if defer_cards && let Some((history, order)) = queries.as_mut() {
+        use crate::render::render_visibility_reach::occlusion::History;
+        use crate::structures::structure_instance_imposters_reach::IMPOSTER;
+        if history.deferred() {
+            history.finish_selection(gpu, order, view);
+        }
+        stats.picture_held |= pending_meshes.iter().any(|&(id, depth)| history.keep(id, depth));
+        // Reach structure draws use one instance record each. Leave other
+        // views and instanced streams (decorators etc.) alone.
+        for (stage, list) in frame.stages.iter().zip(&mut draws) {
+            let Some(depth) = History::mesh_stage(stage.entry) else { continue };
+            if stage.view.as_ref().is_some_and(|v| v.view != *view) { continue; }
+            list.retain(|draw| {
+                if !draw.streams.is_empty() || draw.instances.len() != 1
+                    || history.keep(plan.record_instances[draw.instances.start as usize], depth) {
+                    return true;
+                }
+                stats.draws -= 1;
+                stats.instances -= 1;
+                stats.triangles -= (draw.indices.len() / 3) as u64;
+                false
+            });
+        }
+        // Resolve replacements only once, after the late poll. Keep their
+        // original stage indices, stencil references and target layouts.
+        let mut cards = FrameDesc {
+            stages: frame.stages.iter().filter(|s| s.entry == IMPOSTER).cloned().collect(),
+            ..Default::default()
+        };
+        history.select_cards(&mut cards, order, view);
+        let card_plan = plan_prepared_frame(&cards, scene, vis, view, &formats, false, false);
+        let first = plan.record_count();
+        let index_base = plan.frame_indices.len() as u32;
+        plan.records.extend(card_plan.records);
+        plan.record_instances.extend(card_plan.record_instances);
+        plan.frame_indices.extend(card_plan.frame_indices);
+        stats.parts_without_pass += card_plan.parts_without_pass;
+        stats.layout_mismatches += card_plan.layout_mismatches;
+        let positions = frame.stages.iter().enumerate().filter_map(|(i, stage)| (stage.entry == IMPOSTER).then_some(i));
+        let before = stats.draws_waiting;
+        for ((i, stage), planned) in positions.zip(&cards.stages).zip(card_plan.stages) {
+            cx.preparing_stage.set(i);
+            for mut batch in planned.batches {
+                batch.first += first;
+                if let Some(range) = &mut batch.frame_indices {
+                    range.start += index_base;
+                    range.end += index_base;
+                }
+                let range = batch.first as usize..(batch.first + batch.count) as usize;
+                let inputs = DrawInputs { view, header: &headers[i], instances: &plan.record_instances[range], odst_fade: None };
+                if let Some(draw) = prepare_batch(&cx, stage, &batch, &inputs, &mut resources, caches, &mut stats) {
+                    draws[i].push(draw);
+                }
+            }
+        }
+        // Rejected meshes may have just lost their hold. Their selected
+        // replacement cards now supply the colour for this frame.
+        stats.picture_held |= stats.draws_waiting != before;
+    }
+    if let Some(reach) = warm {
+        reach.warm_variants(scene, vis, frame, &formats, |stage, batch| {
+            let inputs = DrawInputs { view, header: &[], instances: std::slice::from_ref(&batch.instance), odst_fade: None };
+            prepare_batch(&cx, stage, batch, &inputs, &mut resources, caches, &mut stats);
+        });
+    }
+    if keep_buffers {
+        if !preload { resources.storage.next_frame(); }
+        caches.meshes.frame.storage_groups = resources.storage;
+    }
+    if preload {
+        // Only immutable resources are needed for the other headings.
+        // Keep all per-frame buffers, commands and render targets untouched.
+        stats.prepare_us = preparing.elapsed().as_micros() as u32;
+        return finish_frame_stats(caches, uploads_before, stats);
+    }
     if stats.picture_held {
         // Preparation still requests every pipeline and texture, but no
         // pass (even an earlier clear) may touch the previous picture.
+        caches.meshes.frame.uniforms.discard();
         stats.draws = 0;
         stats.instances = 0;
         stats.triangles = 0;
@@ -1762,24 +2697,46 @@ pub fn run_frame(
     stats.record_bytes = plan.records.len() as u64;
     caches.meshes.frame.uniforms.flush(gpu);
     let records = caches.meshes.frame.write_records(gpu, &plan.records).clone();
+    let frame_indices = (!plan.frame_indices.is_empty()).then(|| {
+        gpu.buffer_with_contents("visible index runs", bytemuck::cast_slice(&plan.frame_indices), wgpu::BufferUsages::INDEX)
+    });
     let uniforms = caches.meshes.frame.uniforms.buffer().cloned();
     let binding_size = caches.meshes.frame.uniforms.binding_size();
-    let mut shared: HashMap<usize, (wgpu::BindGroup, Option<wgpu::BindGroup>, wgpu::BindGroup)> = HashMap::new();
+    let mut temporary = crate::cache::geometry_cache::SharedGroups::default();
+    let shared = if keep_buffers { &mut caches.meshes.frame.shared_groups } else { &mut temporary };
     if let Some(uniforms) = &uniforms {
+        shared.bind(uniforms, binding_size, &records);
         for draw in draws.iter().flatten() {
-            shared
+            shared.layouts
                 .entry(Arc::as_ptr(&draw.layout) as usize)
                 .or_insert_with(|| {
                     stats.bind_groups_made += 2 + u32::from(draw.storage.is_none());
-                    shared_groups(gpu, &draw.layout, uniforms, binding_size, &records, draw.storage.is_none())
+                    (draw.layout.clone(), shared_groups(gpu, &draw.layout, uniforms, binding_size, &records, draw.storage.is_none()))
                 });
         }
     }
     stats.bind_groups_made += full_screen.iter().flatten().count() as u32;
     stats.prepare_us = preparing.elapsed().as_micros() as u32;
     let recording = std::time::Instant::now();
+    // Keep preparation (including pipeline warm-up and waiting statistics) as
+    // before. The empty map makes the apply discard every pixel.
+    let skip_distortion = cx.distortion_to_skip();
+    let skip_empty = !frame_caches_off("campaign_empty");
+    #[cfg(any(test, feature = "test-support"))]
+    let mut isolated = Vec::new();
 
-    for (s, stage) in frame.stages.iter().enumerate() {
+    let join = gpu.info.backend == wgpu::Backend::Metal && !frame_caches_off("campaign_passes");
+    #[cfg(any(test, feature = "test-support"))]
+    let join = join && profile != 2 && STAGE_TIMER.with_borrow(Option::is_none);
+    let mut stages = frame.stages.iter().enumerate().peekable();
+    while let Some((mut s, stage)) = stages.next() {
+        if skip_distortion.is_some_and(|chain| s == chain.accumulate || s == chain.copy || s == chain.apply) {
+            stats.stages_skipped += 1;
+            continue;
+        }
+        if matches!(stage.kind, StageKind::OdstStipplePrepass) {
+            continue;
+        }
         if let StageKind::Copy { from, to } = stage.kind {
             let (from, to) = (TargetRef::from_index(from), TargetRef::from_index(to));
             if cx.depth_copy(from, to) {
@@ -1805,6 +2762,22 @@ pub fn run_frame(
             }
             continue;
         }
+        // Resolve against this view's final depth immediately before its
+        // reflections draw. Never consume visibility left by an older view.
+        if let StageKind::H4LevelFlares(flares) = &stage.kind {
+            if draws[s].is_empty() {
+                continue;
+            }
+            let Some(result) = cx.target(flares.result()) else {
+                stats.error(format!("{} has no occlusion result target", stage.name));
+                continue;
+            };
+            let convention = stage_view(stage, view, vis).0.depth;
+            if let Err(why) = flares.encode_occlusion(gpu, enc, &out.depth.texture, &result.texture, convention) {
+                stats.error(format!("{}: {why}", stage.name));
+                continue;
+            }
+        }
         // A stage's attachments are one size, and its viewport lies inside.
         let sizes: Vec<[u32; 3]> = stage.targets.color.iter().chain(&stage.targets.depth).filter_map(|t| cx.target(*t)).map(|t| t.size).collect();
         if sizes.windows(2).any(|pair| pair[0] != pair[1]) {
@@ -1819,10 +2792,25 @@ pub fn run_frame(
                 continue;
             }
         }
-        let clear = stage.clear.unwrap_or_default();
+        let mut clear = stage.clear.unwrap_or_default();
+        if full_screen[s].is_none() && clears_lost_screen(&frame.stages, s) {
+            clear.color.get_or_insert([0.0; 4]);
+        }
         let read_only = stage.depth_read_only;
         if read_only && stage.targets.depth.is_some() && (clear.depth.is_some() || clear.stencil.is_some()) {
             stats.error(format!("stage {} clears a read-only depth target; the clear is not made", stage.name));
+        }
+        // Loading and storing identical attachments costs a render pass on
+        // tile GPUs. Keep clears, full-screen work, and the point where Reach
+        // issues queries even when no ordinary geometry reached the stage.
+        if skip_empty && stage.kind.is_draw() && stage.clear.is_none()
+            && draws[s].is_empty() && plan.stages[s].batches.is_empty()
+            && queries.as_ref().is_none_or(|(history, _)| !history.records_after(s))
+        {
+            if !stage.state_override.as_ref().is_some_and(|state| state.polygon == PolygonKey::LINE && !gpu.has(wgpu::Features::POLYGON_MODE_LINE)) {
+                stats.stages_skipped += 1;
+            }
+            continue;
         }
         let color_attachments: Vec<Option<wgpu::RenderPassColorAttachment<'_>>> = stage
             .targets
@@ -1857,6 +2845,18 @@ pub fn run_frame(
             beginning_of_pass_write_index: Some(*at),
             end_of_pass_write_index: Some(at + 1),
         });
+        #[cfg(any(test, feature = "test-support"))]
+        let split = profile == 2 && draws[s].len() >= 32 && isolated.len() < 24;
+        #[cfg(any(test, feature = "test-support"))]
+        if split {
+            let next = gpu.device.create_command_encoder(&Default::default());
+            let prior = std::mem::replace(enc, next);
+            let cpu = clock.map(|read| read());
+            let start = std::time::Instant::now();
+            isolated.push(prior.finish());
+            stats.stage_costs[s].preceding_us = start.elapsed().as_micros() as u32;
+            stats.stage_costs[s].preceding_cpu_us = cpu.zip(clock).map_or(0, |(t, read)| read().saturating_sub(t));
+        }
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(stage.name),
             color_attachments: &color_attachments,
@@ -1865,16 +2865,6 @@ pub fn run_frame(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_stencil_reference(stage.stencil_reference);
-        let mut reference = stage.stencil_reference;
-        // The stage's blend constant, and each material's own where it has
-        // one. Always set at the start of the pass: wgpu refuses a draw whose
-        // pipeline blends with the constant unless the pass has set one, even
-        // to its default 0.
-        let stage_constant = stage.blend_constant.unwrap_or([0.0; 4]);
-        let colour = |c: [f64; 4]| wgpu::Color { r: c[0], g: c[1], b: c[2], a: c[3] };
-        pass.set_blend_constant(colour(stage_constant));
-        let mut constant = stage_constant;
         if let Some([x, y, w, h]) = viewport {
             pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
         }
@@ -1885,16 +2875,143 @@ pub fn run_frame(
         if let (Some([x, y, w, h]), false) = (scissor, empty) {
             pass.set_scissor_rect(x, y, w, h);
         }
-        let stage_draws: &[Prepared] = if empty { &[] } else { &draws[s] };
+        // Preserve the logical sequence, but keep attachments on the tile
+        // between adjacent draws. A copy, clear or query is a hard boundary.
+        let mut recorder = StageRecorder { shared, frame_indices: frame_indices.as_ref(), shaders: &mut caches.shaders, size: out.size };
+        loop {
+            let stage_draws: &[Prepared] = if empty { &[] } else { &draws[s] };
+            #[cfg(any(test, feature = "test-support"))]
+            let switches = stats.pipeline_switches;
+            let screen = full_screen[s].as_mut().filter(|_| !empty);
+            recorder.record(&mut pass, &frame.stages[s], stage_draws, screen, &mut stats);
+            stats.stages += 1;
+            #[cfg(any(test, feature = "test-support"))]
+            if profile != 0 {
+                stats.stage_costs[s].draws = stage_draws.len();
+                stats.stage_costs[s].pipelines = stats.pipeline_switches - switches;
+            }
+            if !join || queries.as_ref().is_some_and(|(history, _)| history.records_after(s)) {
+                break;
+            }
+            let Some(&(next, candidate)) = stages.peek() else { break };
+            if !can_share_render_pass(stage, candidate)
+                || (draws[next].is_empty() && full_screen[next].is_none())
+                || skip_distortion.is_some_and(|chain| next == chain.apply)
+            {
+                break;
+            }
+            s = next;
+            stages.next();
+            #[cfg(any(test, feature = "test-support"))]
+            { stats.passes_joined += 1; }
+        }
+        drop(pass);
+        #[cfg(any(test, feature = "test-support"))]
+        if split {
+            let next = gpu.device.create_command_encoder(&Default::default());
+            let stage_encoder = std::mem::replace(enc, next);
+            let cpu = clock.map(|read| read());
+            let start = std::time::Instant::now();
+            isolated.push(stage_encoder.finish());
+            stats.stage_costs[s].finish_us = Some(start.elapsed().as_micros() as u32);
+            stats.stage_costs[s].finish_cpu_us = cpu.zip(clock).map(|(start, read)| read().saturating_sub(start));
+        }
+        if let Some((queries, _)) = queries.as_mut() {
+            let before = stats.occlusion_issued;
+            queries.record(s, gpu, enc, out, &mut stats);
+            if stats.occlusion_issued > before && !frame_caches_off("query_latency") {
+                // The map can complete while the GPU works through lighting
+                // and post, in time for the next frame's second poll.
+                #[cfg(any(test, feature = "test-support"))]
+                if !isolated.is_empty() {
+                    gpu.queue.submit(isolated.drain(..));
+                }
+                let _submission = crate::render::views::render_object_view::submit_measured(gpu, enc);
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    stats.submissions[1] = _submission;
+                    stats.viewport_finish_us += _submission[0];
+                    stats.viewport_submit_us += _submission[1];
+                }
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    if !isolated.is_empty() {
+        gpu.queue.submit(isolated);
+    }
+    stats.record_us = recording.elapsed().as_micros() as u32;
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        stats.record_us = stats.record_us.saturating_sub(stats.viewport_finish_us + stats.viewport_submit_us);
+    }
+    finish_frame_stats(caches, uploads_before, stats)
+}
+
+/// Whether full-screen stage `s`, which failed for good and draws nothing,
+/// clears its targets instead. The frame targets are shared by every view:
+/// one that no earlier stage of this frame wrote still holds another view's
+/// picture, which the stages after `s` would read. A target already written
+/// this frame (a pass over the scene's own color) keeps what it has.
+fn clears_lost_screen(stages: &[StageDesc], s: usize) -> bool {
+    let stage = &stages[s];
+    let written = |target: &TargetRef| stages[..s].iter().any(|earlier| match earlier.kind {
+        StageKind::Copy { to, .. } => to == target.index(),
+        _ => earlier.targets.color.contains(target),
+    });
+    stage.kind.full_screen_shader().is_some()
+        && stage.targets.color.iter().all(|target| matches!(target, TargetRef::Frame(_)) && !written(target))
+}
+
+/// Keep color passes separate: a tile store/load can round the color
+/// before later blends. Only combine stencil writes without texture inputs.
+fn can_share_render_pass(first: &StageDesc, next: &StageDesc) -> bool {
+    let stencil_only = |stage: &StageDesc| {
+        matches!(stage.kind, StageKind::FullScreen(_)) && stage.targets.color.is_empty()
+            && stage.targets.depth == Some(TargetRef::Depth) && stage.targets.inputs.is_empty()
+            && stage.state_override.as_ref().is_some_and(|state| !state.depth_write && state.stencil.state().write_mask != 0)
+    };
+    let viewport = |stage: &StageDesc| stage.view.as_ref().and_then(|v| v.viewport);
+    stencil_only(first) && stencil_only(next) && next.clear.is_none()
+        && first.targets == next.targets && first.depth_read_only == next.depth_read_only
+        && first.scissor == next.scissor && viewport(first) == viewport(next)
+}
+
+struct StageRecorder<'a> {
+    size: [u32; 2],
+    shared: &'a crate::cache::geometry_cache::SharedGroups,
+    frame_indices: Option<&'a wgpu::Buffer>,
+    shaders: &'a mut crate::rasterizer::rasterizer_shader_definitions::ShaderCache,
+}
+
+impl StageRecorder<'_> {
+    fn record(&mut self, pass: &mut wgpu::RenderPass<'_>, stage: &StageDesc, stage_draws: &[Prepared],
+        screen: Option<&mut PreparedFullScreen>, stats: &mut FrameStats) {
+        // Reset the dynamic state and bindings at every logical stage.
+        pass.set_stencil_reference(stage.stencil_reference);
+        let mut reference = stage.stencil_reference;
+        let stage_constant = stage.blend_constant.unwrap_or([0.0; 4]);
+        let colour = |c: [f64; 4]| wgpu::Color { r: c[0], g: c[1], b: c[2], a: c[3] };
+        pass.set_blend_constant(colour(stage_constant));
+        let mut constant = stage_constant;
         let mut last_pipeline: Option<&wgpu::RenderPipeline> = None;
+        let mut last_bindings: Option<&Prepared> = None;
+        let keep_compatible = !frame_caches_off("compatible_layouts");
+        let mut scissor = None;
         for draw in stage_draws {
-            let Some(groups) = shared.get(&(Arc::as_ptr(&draw.layout) as usize)) else {
+            let Some((_, groups)) = self.shared.layouts.get(&(Arc::as_ptr(&draw.layout) as usize)) else {
                 // No uniform buffer was made (no draw pushed a block): the
                 // draw cannot bind its groups, so it is reported, not counted
                 // as drawn silently.
                 stats.error(format!("stage {}: a draw has no uniform group (its block is empty) and is skipped", stage.name));
                 continue;
             };
+            if draw.scissor != scissor {
+                scissor = draw.scissor;
+                let [x, y, w, h] = scissor.unwrap_or([0, 0, self.size[0], self.size[1]]);
+                pass.set_scissor_rect(x, y, w, h);
+            }
             let wanted = draw.blend_constant.unwrap_or(stage_constant);
             if wanted != constant {
                 pass.set_blend_constant(colour(wanted));
@@ -1905,42 +3022,76 @@ pub fn run_frame(
                 pass.set_stencil_reference(wanted);
                 reference = wanted;
             }
-            if last_pipeline.is_none_or(|last| *last != *draw.pipeline) {
-                stats.pipeline_switches += 1;
-                last_pipeline = Some(&draw.pipeline);
-            }
-            pass.set_pipeline(&draw.pipeline);
             let Some(storage) = draw.storage.as_ref().or(groups.1.as_ref()) else {
                 stats.error(format!("stage {}: a draw has no storage group and is skipped", stage.name));
                 continue;
             };
-            pass.set_bind_group(UNIFORM_GROUP, &groups.0, &[draw.offset]);
-            pass.set_bind_group(TEXTURE_GROUP, &draw.textures, &[]);
-            pass.set_bind_group(STORAGE_GROUP, storage, &[]);
-            pass.set_bind_group(INSTANCE_GROUP, &groups.2, &[]);
-            pass.set_vertex_buffer(0, draw.mesh.vertices.slice(..));
-            for (slot, &stream) in draw.streams.iter().enumerate() {
-                if let Some(Some(buffer)) = draw.mesh.streams.get(stream) {
-                    pass.set_vertex_buffer(slot as u32 + 1, buffer.slice(..));
+            if last_pipeline.is_none_or(|last| *last != *draw.pipeline) {
+                stats.pipeline_switches += 1;
+                last_pipeline = Some(&draw.pipeline);
+                pass.set_pipeline(&draw.pipeline);
+                // Pipeline changes preserve vertex/index bindings. The
+                // checks below also require the exact same StandardLayout
+                // before keeping any bind group from the previous draw.
+                if !keep_compatible {
+                    last_bindings = None;
                 }
             }
-            pass.set_index_buffer(draw.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            let same_layout = last_bindings.filter(|last| last.uniform_last == draw.uniform_last && Arc::ptr_eq(&last.layout, &draw.layout));
+            let (uniform_slot, instance_slot) = if draw.uniform_last {
+                #[cfg(any(test, feature = "test-support"))]
+                { stats.uniform_last_draws += 1; }
+                (INSTANCE_GROUP, UNIFORM_GROUP)
+            } else {
+                (UNIFORM_GROUP, INSTANCE_GROUP)
+            };
+            if same_layout.is_none_or(|last| last.offset != draw.offset) {
+                pass.set_bind_group(uniform_slot, &groups.0, &[draw.offset]);
+            }
+            if same_layout.is_none_or(|last| last.textures != draw.textures) {
+                pass.set_bind_group(TEXTURE_GROUP, &draw.textures, &[]);
+            }
+            if same_layout.is_none_or(|last| last.storage != draw.storage) {
+                pass.set_bind_group(STORAGE_GROUP, storage, &[]);
+            }
+            if same_layout.is_none() {
+                pass.set_bind_group(instance_slot, &groups.2, &[]);
+            }
+            if last_bindings.is_none_or(|last| !Arc::ptr_eq(&last.mesh, &draw.mesh) || last.streams != draw.streams) {
+                pass.set_vertex_buffer(0, draw.mesh.vertices.slice(..));
+                for (slot, &stream) in draw.streams.iter().enumerate() {
+                    if let Some(Some(buffer)) = draw.mesh.streams.get(stream) {
+                        pass.set_vertex_buffer(slot as u32 + 1, buffer.slice(..));
+                    }
+                }
+            }
+            if last_bindings.is_none_or(|last| last.frame_indices != draw.frame_indices || (!draw.frame_indices && !Arc::ptr_eq(&last.mesh, &draw.mesh))) {
+                let indices = if draw.frame_indices { self.frame_indices.expect("frame index run") } else { &draw.mesh.indices };
+                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+            }
+            last_bindings = Some(draw);
+            #[cfg(any(test, feature = "test-support"))]
+            if draw.frame_indices && matches!(stage.kind, StageKind::CeStructure(_) | StageKind::CeReceivers(_)) && frame_caches_off("ce_split_triangles") {
+                // Diagnostic only. Splitting a native material run into
+                // separate draws can change tile depth interpolation.
+                for i in draw.indices.clone().step_by(3) {
+                    pass.draw_indexed(i..i + 3, 0, draw.instances.clone());
+                }
+                stats.draws += (draw.indices.len() / 3).saturating_sub(1) as u32;
+                continue;
+            }
             pass.draw_indexed(draw.indices.clone(), 0, draw.instances.clone());
         }
-        if let (Some(screen), false) = (&mut full_screen[s], empty) {
+        if let Some(screen) = screen {
             stats.pipeline_switches += 1;
             pass.set_pipeline(&screen.pipeline);
             pass.set_bind_group(0, &screen.inputs, &[]);
             pass.draw(0..3, 0..1);
             if let Some((slot, bindings)) = screen.remember.take() {
-                caches.shaders.drew_full_screen(slot, bindings, Arc::clone(&screen.pipeline));
+                self.shaders.drew_full_screen(slot, bindings, Arc::clone(&screen.pipeline));
             }
         }
-        stats.stages += 1;
     }
-
-    stats.record_us = recording.elapsed().as_micros() as u32;
-    finish_frame_stats(caches, uploads_before, stats)
 }
 
 fn finish_frame_stats(caches: &mut ResourceCaches, uploads_before: (u64, u64), mut stats: FrameStats) -> FrameStats {
@@ -2059,6 +3210,20 @@ pub struct ModelGpuFrame {
 }
 
 impl ModelGpuFrame {
+    /// This frame seen and posed as `live` is, at its time: what draws built
+    /// for this frame's features show while those for `live`'s are built.
+    /// Both are of one model.
+    pub fn moved_to(&self, live: &Self) -> Self {
+        let mut frame = self.clone();
+        frame.camera = live.camera;
+        frame.bones.clone_from(&live.bones);
+        frame.time = live.time;
+        // What the games work out from the camera and the pose.
+        crate::render::render_halo2::prepare(&mut frame);
+        crate::render::render_halo1::prepare(&mut frame);
+        frame
+    }
+
     /// Whether the picture culls the back faces of batch `batch`: not with
     /// Render Backfaces on, not for collision and physics (drawn both sides
     /// over the model), and not where the material's own passes draw both
@@ -2394,6 +3559,33 @@ pub mod tests {
         }
     }
 
+    /// A lost full-screen pass clears only scratch no earlier stage of the
+    /// frame wrote. Controls: a pass over the scene's color, over scratch a
+    /// draw or a copy wrote, and a draw stage.
+    #[test]
+    fn a_lost_screen_pass_clears_only_the_scratch_nobody_wrote() {
+        let screen = |color: TargetRef| StageDesc {
+            kind: StageKind::FullScreen(ShaderId(1)),
+            targets: TargetSet { color: vec![color], ..TargetSet::default() },
+            ..StageDesc::default()
+        };
+        let draw = |color: TargetRef| StageDesc { kind: StageKind::Draw, ..screen(color) };
+        let (own, other) = (TargetRef::Frame(0), TargetRef::Frame(1));
+        let copy = StageDesc { kind: StageKind::Copy { from: TargetRef::Hdr.index(), to: own.index() }, ..StageDesc::default() };
+        for (what, before, lost, clears) in [
+            ("untouched scratch", vec![draw(other)], screen(own), true),
+            ("the scene's color", vec![draw(other)], screen(TargetRef::Hdr), false),
+            ("the picture", vec![draw(other)], screen(TargetRef::Ldr), false),
+            ("scratch a stage wrote", vec![draw(own)], screen(own), false),
+            ("scratch a copy wrote", vec![copy], screen(own), false),
+            ("a draw", vec![draw(other)], draw(own), false),
+        ] {
+            let mut stages = before;
+            stages.push(lost);
+            assert_eq!(clears_lost_screen(&stages, stages.len() - 1), clears, "{what}");
+        }
+    }
+
     #[test]
     fn pipeline_keys_are_equal_exactly_when_their_inputs_are() {
         let material = PlainMaterial::new([1.0; 4]);
@@ -2514,6 +3706,54 @@ pub mod tests {
         let second = plan.record_instance(prepass[0].first + 1);
         assert!((first, second) == (0, 3), "near to far within the batch: {first}, {second}");
         assert_eq!(plan.record_count(), 20_000);
+    }
+
+    #[test]
+    fn h4_instance_stipple_preserves_mesh_order_and_other_pass_state() {
+        use crate::decorators::decorators_halo4::h4_stencil_mode;
+
+        let scene = Scene {
+            materials: vec![material([1.0; 4])],
+            meshes: vec![cube(MaterialId(0), PartKind::Opaque, 1.0)],
+            instances: (0..4).map(|i| place(0, scale_translation(1.0, [10.0, 0.0, 0.0]), i)).collect(),
+            ..Scene::default()
+        };
+        let vis = all_visible(&scene);
+        let mut stage = plain_frame(PlainColour::Material, false).stages.remove(1);
+        let plan = |stage: &StageDesc| {
+            let frame = FrameDesc { stages: vec![stage.clone()], ..Default::default() };
+            plan_frame(&frame, &scene, &vis, &view_down_x(0.0), &formats())
+        };
+        let baseline = plan(&stage);
+        assert_eq!(baseline.record_instances, [0, 1, 2, 3]);
+        let bytes = Arc::new(HashMap::from([(0, 0), (1, 15), (2, 16)]));
+        stage.kind = StageKind::H4InstanceStipple { bytes: bytes.clone(), inverted: false };
+        stage.stencil_reference = 0x0F;
+        let faded = plan(&stage);
+        assert_eq!(faded.record_instances, [1, 2, 3], "byte zero is omitted; the other submissions keep their order");
+        let batches = &faded.stages[0].batches;
+        assert_eq!(batches.len(), 3, "different references and unpaired geometry cannot merge");
+        let mut expected = baseline.stages[0].batches[0].key.state.clone();
+        expected.stencil = h4_stencil_mode(16);
+        assert_eq!(batches[0].key.state, expected);
+        assert_eq!(batches[1].key.state, expected, "both levels use the same pipeline state");
+        assert_eq!(batches[2].key.state, baseline.stages[0].batches[0].key.state);
+        assert_eq!(stage.h4_stipple_reference(1, None), Some(0));
+        assert_eq!(stage.h4_stipple_reference(2, Some(0xAF)), Some(0xA1));
+        assert_eq!(stage.h4_stipple_reference(3, None), None);
+
+        stage.depth_read_only = true;
+        let lit = plan(&stage);
+        assert_eq!(lit.stages[0].batches[0].key.state, read_only_state(expected));
+
+        stage.kind = StageKind::H4InstanceStipple { bytes, inverted: true };
+        assert_eq!(stage.h4_stipple_reference(0, None), Some(0xA0));
+        assert_eq!(stage.h4_stipple_reference(2, None), Some(0xA1));
+        let mesh = h4_stencil_mode(16).state();
+        let card = h4_stencil_mode(20).state();
+        assert_eq!(mesh.front.compare, wgpu::CompareFunction::GreaterEqual);
+        assert_eq!(card.front.compare, wgpu::CompareFunction::LessEqual);
+        assert_eq!((mesh.read_mask, card.read_mask, mesh.write_mask, card.write_mask), (0x0F, 0x0F, 0xF0, 0xF0));
     }
 
     #[test]
@@ -2644,6 +3884,26 @@ pub mod tests {
         assert!(plan.stages[0].batches.iter().all(|b| b.key.state.blend[0] == BlendKey::alpha()));
     }
 
+    /// A sky object's part sorts behind every other, however near it is.
+    /// The controls: a placed object's, and another drawable of the sky
+    /// (patchy fog), sort where they are.
+    #[test]
+    fn a_sky_objects_parts_sort_behind_the_rest() {
+        let drawn = |tags| {
+            let mut scene = Scene { materials: vec![material([1.0, 1.0, 1.0, 0.5])], ..Scene::default() };
+            scene.meshes = vec![cube(MaterialId(0), PartKind::Transparent, 1.0)];
+            scene.instances = Vec::from([10.0, 50.0].map(|x| place(0, scale_translation(1.0, [x, 0.0, 0.0]), 0)));
+            scene.instances[0].tags = tags;
+            let frame = FrameDesc { stages: vec![transparent_stage()], ..FrameDesc::default() };
+            let plan = plan_frame(&frame, &scene, &all_visible(&scene), &view_down_x(0.0), &formats());
+            (0..plan.record_count()).map(|r| plan.record_instance(r)).collect::<Vec<u32>>()
+        };
+        assert_eq!(drawn(SKY_TAGS), [0, 1]);
+        for tags in [DrawableTags::OBJECT, PATCHY_FOG.union(DrawableTags::SKY)] {
+            assert_eq!(drawn(tags), [1, 0], "{tags:?}");
+        }
+    }
+
     /// H3-SPLASH (010_jungle's waterfall pool and its splash): a sheet
     /// below the eye in two structure parts, each with its record's plane,
     /// and an emitter (a point) above the sheet whose distance lies between
@@ -2750,6 +4010,213 @@ pub mod tests {
     }
 
     #[test]
+    fn rigid_transparent_parts_reorder_after_their_bones_cross() {
+        use crate::render::render_scene::ObjectSortPose;
+
+        let mut mesh = cube(MaterialId(0), PartKind::Transparent, 1.0);
+        let part = |index_start, depth| MeshPart {
+            index_start,
+            index_count: 18,
+            sort: Some(SortPoint { position: [depth, 0.0, 0.0], farther: 0.0, plane: None }),
+            ..mesh.desc.parts[0].clone()
+        };
+        mesh.desc.parts = vec![part(0, 5.0), part(18, 9.0)];
+        let bones = |a, b| Arc::new(vec![
+            [1.0, 0.0, 0.0, a], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, b], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0],
+        ]);
+        let pose = ObjectSortPose::new(vec![Some(0), Some(1)], Some(bones(0.0, 0.0))).unwrap();
+        let mut scene = Scene {
+            materials: vec![material([1.0, 1.0, 1.0, 0.5])],
+            meshes: vec![mesh],
+            instances: vec![place(0, scale_translation(1.0, [0.0; 3]), 0)],
+            ..Scene::default()
+        };
+        scene.moving.insert(0, pose.clone());
+        let frame = FrameDesc { stages: vec![transparent_stage()], ..FrameDesc::default() };
+        let vis = all_visible(&scene);
+        let order = || {
+            let plan = plan_frame(&frame, &scene, &vis, &view_down_x(0.0), &formats());
+            plan.stages[0].batches.iter().map(|batch| batch.part).collect::<Vec<_>>()
+        };
+
+        assert_eq!(order(), [1, 0]);
+        pose.bake(Some(bones(8.0, -2.0)));
+        assert_eq!(order(), [0, 1], "the same mesh sorts by the newly baked pose");
+        pose.bake(None);
+        assert_eq!(order(), [1, 0], "removing the pose returns both points to rest");
+    }
+
+    /// A level object whose nodes run with the clock stays where it is
+    /// placed, and its parts sort from their nodes at the scene's time.
+    #[test]
+    fn a_clock_posed_objects_parts_reorder_as_its_nodes_move() {
+        use crate::render::render_scene::ClockSortPose;
+
+        let mut mesh = cube(MaterialId(0), PartKind::Transparent, 1.0);
+        let part = |index_start, depth| MeshPart {
+            index_start,
+            index_count: 18,
+            sort: Some(SortPoint { position: [depth, 0.0, 0.0], farther: 0.0, plane: None }),
+            ..mesh.desc.parts[0].clone()
+        };
+        mesh.desc.parts = vec![part(0, 1.0), part(18, 2.0)];
+        let place_at = scale_translation(1.0, [5.0, 0.0, 0.0]);
+        let mut scene = Scene {
+            materials: vec![material([1.0, 1.0, 1.0, 0.5])],
+            meshes: vec![mesh],
+            instances: vec![place(0, place_at, 0)],
+            ..Scene::default()
+        };
+        // Node 1 slides away from the camera, a unit a second.
+        let rows = |time: f32| Arc::new(vec![
+            [1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, time], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0],
+        ]);
+        scene.moving.insert(0, Arc::new(ClockSortPose::new(Arc::from([1, 0]), rows)));
+        assert_eq!(scene.placed(0), Some(place_at), "a sort pose does not move the instance");
+        let frame = FrameDesc { stages: vec![transparent_stage()], ..FrameDesc::default() };
+        let mut order = |time: f32| {
+            scene.constants.view.time = time;
+            let plan = plan_frame(&frame, &scene, &all_visible(&scene), &view_down_x(0.0), &formats());
+            plan.stages[0].batches.iter().map(|batch| batch.part).collect::<Vec<_>>()
+        };
+        assert_eq!(order(0.0), [1, 0]);
+        assert_eq!(order(3.0), [0, 1], "part 0 is on the node that slid away");
+    }
+
+    /// Halo 2's transparent list: a part's passes stay together, a part with
+    /// a plane draws after what lies across it from the camera though its
+    /// center is farther, and an effect, which no shader's flags place,
+    /// takes the last layer. The control: the common order does none of it.
+    #[test]
+    fn halo_2s_transparents_sort_a_part_at_a_time_by_its_plane() {
+        use blam_sim::render::render_primitive_halo2::TRANSPARENT_NODES;
+
+        /// A level shader with neither sort flag.
+        struct LevelPass;
+        impl MaterialPasses for LevelPass {
+            fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
+                PlainMaterial::new([1.0, 1.0, 1.0, 0.5]).pass(entry, vertex)
+            }
+
+            fn sort_layer(&self) -> SortLayer {
+                SortLayer(LAST_SORT_LAYER)
+            }
+        }
+
+        let level_pass = || MaterialEntry { passes: Arc::new(LevelPass) };
+        let mut paned = cube(MaterialId(0), PartKind::Transparent, 1.0);
+        paned.desc.parts[0].sort = Some(SortPoint {
+            position: [5.0, 0.0, 0.0],
+            farther: 0.0,
+            plane: Some(SortPlane { plane: [1.0, 0.0, 0.0, 0.0], radius: 0.0 }),
+        });
+        paned.desc.parts.push(MeshPart { material: MaterialId(1), ..paned.desc.parts[0].clone() });
+        let mut scene = Scene {
+            materials: vec![level_pass(), level_pass(), level_pass(), material([1.0, 1.0, 1.0, 0.5])],
+            meshes: vec![paned, cube(MaterialId(2), PartKind::Transparent, 1.0), cube(MaterialId(3), PartKind::Transparent, 1.0)],
+            // The pane's plane stands at 10, its center at 15.
+            instances: [(0, 10.0), (1, 12.0), (2, 1.0)]
+                .into_iter()
+                .zip(0..)
+                .map(|((mesh, x), index)| place(mesh, scale_translation(1.0, [x, 0.0, 0.0]), index))
+                .collect(),
+            ..Scene::default()
+        };
+        scene.instances[2].tags = DrawableTags::PARTICLES;
+        let plan = |scene: &Scene, order: DrawOrder| {
+            let frame = FrameDesc { stages: vec![StageDesc { order, ..transparent_stage() }], ..FrameDesc::default() };
+            plan_frame(&frame, scene, &all_visible(scene), &view_down_x(0.0), &formats())
+        };
+        let drawn = |order: DrawOrder| plan(&scene, order).stages[0].batches.iter().map(|batch| (batch.instance, batch.part)).collect::<Vec<_>>();
+        assert_eq!(drawn(DrawOrder::Halo2Transparents), [(1, 0), (0, 0), (0, 1), (2, 0)]);
+        assert_eq!(drawn(DrawOrder::BackToFront), [(2, 0), (0, 0), (0, 1), (1, 0)], "control: the common order");
+
+        // The list holds so many nodes: what is queued after them is lost.
+        scene.instances = (0..=TRANSPARENT_NODES as u32).map(|i| place(1, scale_translation(1.0, [1.0 + i as f32, 0.0, 0.0]), i)).collect();
+        let full = plan(&scene, DrawOrder::Halo2Transparents);
+        assert_eq!(full.record_count() as usize, TRANSPARENT_NODES);
+        assert_eq!(full.record_instance(0) as usize, TRANSPARENT_NODES - 1, "the farthest of those kept");
+    }
+
+    /// Halo CE's waters draw in the order the game's own sort leaves them,
+    /// whatever their depths: the glass sorted in the same list changes it,
+    /// and so does whether the structure or an object brings that glass. A
+    /// surface's passes stay together.
+    #[test]
+    fn halo_ces_waters_sort_in_one_list_with_what_draws_after_them() {
+        use crate::render::render_structure_halo1::CeLevelPart;
+        use crate::render::render_structure_halo1::surfaces::{SurfaceGeometry, SurfaceView};
+        use crate::render_methods::render_method_submit_halo1::materials::TRANSPARENT;
+
+        /// A pass that draws at one place in the frame.
+        struct Slot(EntryName, SortLayer);
+        impl MaterialPasses for Slot {
+            fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
+                if entry != self.0 {
+                    return None;
+                }
+                PlainMaterial::new([1.0, 1.0, 1.0, 0.5]).pass(plain::MATERIAL, vertex)
+            }
+
+            fn sort_layer(&self) -> SortLayer {
+                self.1
+            }
+        }
+
+        const WATER: u32 = 0;
+        const GLASS: u32 = 1;
+        const DECAL: u32 = 2;
+        const BEFORE_WATER: u32 = 3;
+        // A structure instance outside the BSP's surface runs, which this
+        // empty level has none of.
+        let structure = DrawableTags::STRUCTURE.union(DrawableTags::WATER);
+        let geometry = SurfaceGeometry::build(&CeLevelPart::new(), |_, _, _| None).expect("an empty level");
+        let stage = StageDesc {
+            kind: StageKind::CeStructure(Arc::new(SurfaceView { geometry: Arc::new(geometry), flags: None })),
+            select: Select { tags: DrawableTags::STRUCTURE.union(DrawableTags::OBJECT), pass: PassFilter::Transparent },
+            entry: TRANSPARENT_WATER,
+            ..transparent_stage()
+        };
+        let frame = FrameDesc { stages: vec![stage], ..FrameDesc::default() };
+        let drawn = |placed: &[(u32, DrawableTags, f32)]| {
+            let slot = |entry, layer| MaterialEntry { passes: Arc::new(Slot(entry, layer)) };
+            let mut water = cube(MaterialId(0), PartKind::Transparent, 1.0);
+            water.desc.parts.push(MeshPart { material: MaterialId(1), ..water.desc.parts[0].clone() });
+            let single = |material| cube(MaterialId(material), PartKind::Transparent, 1.0);
+            let scene = Scene {
+                materials: vec![
+                    slot(TRANSPARENT_WATER, WATER_LAYER),
+                    slot(TRANSPARENT_WATER, WATER_LAYER),
+                    slot(TRANSPARENT, SortLayer::NORMAL),
+                    slot(IMMEDIATE, SortLayer::NORMAL),
+                    slot(TRANSPARENT_WATER, DRAW_BEFORE_WATER_LAYER),
+                ],
+                meshes: vec![water, single(2), single(3), single(4)],
+                instances: placed
+                    .iter()
+                    .zip(0..)
+                    .map(|(&(mesh, tags, x), index)| Instance { tags, ..place(mesh, scale_translation(1.0, [x, 0.0, 0.0]), index) })
+                    .collect(),
+                ..Scene::default()
+            };
+            let plan = plan_frame(&frame, &scene, &all_visible(&scene), &view_down_x(0.0), &formats());
+            plan.stages[0].batches.iter().map(|batch| (batch.instance, batch.part)).collect::<Vec<_>>()
+        };
+        let swapped = [(1, 0), (1, 1), (0, 0), (0, 1)];
+        for (first, second) in [(10.0, 20.0), (20.0, 10.0)] {
+            let waters = [(WATER, structure, first), (WATER, structure, second)];
+            assert_eq!(drawn(&waters), swapped, "two waters alone change places");
+            let with = |mesh, tags| drawn(&[waters[0], waters[1], (mesh, tags, 5.0)]);
+            assert_eq!(with(GLASS, structure), swapped, "glass the structure brings is last already");
+            assert_eq!(with(GLASS, DrawableTags::OBJECT), [(0, 0), (0, 1), (1, 0), (1, 1)], "an object's comes first and changes places too");
+            assert_eq!(with(DECAL, DrawableTags::OBJECT), swapped, "a decal is never in the list");
+            assert_eq!(with(BEFORE_WATER, structure), [(2, 0), (1, 0), (1, 1), (0, 0), (0, 1)]);
+        }
+    }
+
+    #[test]
     fn a_stage_with_its_own_view_orders_and_selects_by_it() {
         let mut scene = Scene { materials: vec![material([1.0, 1.0, 1.0, 0.5])], ..Scene::default() };
         scene.meshes = vec![cube(MaterialId(0), PartKind::Transparent, 1.0)];
@@ -2802,14 +4269,170 @@ pub mod tests {
         assert_ne!(read_only_state(tested.clone()), tested);
     }
 
+    /// A plain material drawn in `state`, over `flags` in the stencil.
+    struct Fading {
+        state: PassState,
+        flags: Option<u32>,
+    }
+
+    impl MaterialPasses for Fading {
+        fn pass(&self, _: EntryName, vertex: VertexKind) -> Option<PassRef> {
+            Some(PassRef { state: self.state.clone(), ..PlainMaterial::new([1.0; 4]).pass(plain::MATERIAL, vertex)? })
+        }
+
+        fn stencil_reference(&self, _: EntryName) -> Option<u32> {
+            self.flags
+        }
+    }
+
     #[test]
-    fn unfilterable_bindings_make_another_pipeline() {
+    fn a_draw_that_tests_its_fade_takes_its_level_and_skips_byte_zero() {
+        use crate::rasterizer::rasterizer_stipple_halo3::object_rendering_stencil;
+
+        let (below_one, byte_one) = (0.5 / 255.0, 1.5 / 255.0);
+        let vis = VisibleSet { instances: vec![(0, 1.0), (1, below_one), (2, 0.5), (3, 0.5), (4, byte_one)], objects: Vec::new() };
+        let mut stage = StageDesc {
+            name: "fading",
+            kind: StageKind::Draw,
+            targets: TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
+            select: Select { tags: DrawableTags::INSTANCE, pass: PassFilter::Opaque },
+            entry: plain::MATERIAL,
+            stencil_reference: 0x20,
+            ..StageDesc::default()
+        };
+        let mut draws = |stencil, flags, read_only| {
+            let passes = Arc::new(Fading { state: PassState { stencil, ..PassState::opaque() }, flags });
+            let scene = Scene {
+                meshes: vec![cube(MaterialId(0), PartKind::Opaque, 1.0)],
+                materials: vec![MaterialEntry { passes: passes.clone() }],
+                instances: (0..5).map(|i| place(0, scale_translation(1.0, [4.0, 0.0, 0.0]), i)).collect(),
+                ..Scene::default()
+            };
+            stage.depth_read_only = read_only;
+            let plan = plan_frame(&FrameDesc { stages: vec![stage.clone()], ..FrameDesc::default() }, &scene, &vis, &view_down_x(0.0), &formats());
+            plan.stages[0].batches.iter().map(|batch| (batch.instance, batch.count, batch.stencil_reference(&stage, &*passes))).collect::<Vec<_>>()
+        };
+        for read_only in [false, true] {
+            assert_eq!(draws(object_rendering_stencil(), None, read_only), [(0, 1, Some(0x3F)), (2, 2, Some(0x2F)), (4, 1, Some(0x20))], "over the stage's flags");
+            assert_eq!(draws(object_rendering_stencil(), Some(0xA0), read_only), [(0, 1, Some(0xBF)), (2, 2, Some(0xAF)), (4, 1, Some(0xA0))], "over the material's");
+        }
+        assert_eq!(draws(StencilKey::NONE, None, false), [(0, 5, None)], "no other draw is split or dropped by its fade");
+    }
+
+    /// A Halo 4 or H2AMP object dissolves in every pass that draws it in
+    /// mode 16, over the bits the pass gives it; a placed instance beside it
+    /// draws whole unless the view lists its byte.
+    #[test]
+    fn a_halo4_object_draws_under_its_own_fade_byte() {
+        use crate::decorators::decorators_halo4::h4_stencil_mode;
+
+        let (below_one, byte_one) = (0.5 / 255.0, 1.5 / 255.0);
+        let vis = VisibleSet { instances: vec![(0, 1.0), (1, below_one), (2, 0.5), (3, 0.5), (4, byte_one), (5, 0.5)], objects: Vec::new() };
+        let listed = Arc::new(HashMap::from([(5, 0x30)]));
+        let draws = |stencil, flags, read_only, kind: StageKind| {
+            let stage = StageDesc {
+                name: "dissolving",
+                kind,
+                targets: TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
+                select: Select { tags: DrawableTags::INSTANCE.union(DrawableTags::OBJECT), pass: PassFilter::Opaque },
+                entry: plain::MATERIAL,
+                stencil_reference: 0x0F,
+                depth_read_only: read_only,
+                ..StageDesc::default()
+            };
+            let passes = Arc::new(Fading { state: PassState { stencil, ..PassState::opaque() }, flags });
+            let tags = |i| if i < 5 { DrawableTags::OBJECT } else { DrawableTags::INSTANCE };
+            let scene = Scene {
+                meshes: vec![cube(MaterialId(0), PartKind::Opaque, 1.0)],
+                materials: vec![MaterialEntry { passes: passes.clone() }],
+                instances: (0..6).map(|i| Instance { tags: tags(i), ..place(0, scale_translation(1.0, [4.0, 0.0, 0.0]), i) }).collect(),
+                ..Scene::default()
+            };
+            let plan = plan_frame(&FrameDesc { stages: vec![stage.clone()], ..FrameDesc::default() }, &scene, &vis, &view_down_x(0.0), &formats());
+            plan.stages[0].batches.iter().map(|batch| (batch.instance, batch.count, batch.stencil_reference(&stage, &*passes))).collect::<Vec<_>>()
+        };
+        let mode = h4_stencil_mode(16);
+        for read_only in [false, true] {
+            assert_eq!(
+                draws(mode, None, read_only, StageKind::Draw),
+                [(0, 1, Some(0x0F)), (2, 2, Some(0x07)), (4, 1, Some(0x00)), (5, 1, None)],
+                "over the stage's bits"
+            );
+            assert_eq!(
+                draws(mode, Some(0x2F), read_only, StageKind::Draw),
+                [(0, 1, Some(0x2F)), (2, 2, Some(0x27)), (4, 1, Some(0x20)), (5, 1, Some(0x2F))],
+                "a queued part keeps its 0x20"
+            );
+            let listing = StageKind::H4InstanceStipple { bytes: listed.clone(), inverted: false };
+            assert_eq!(
+                draws(mode, None, read_only, listing),
+                [(0, 1, Some(0x0F)), (2, 2, Some(0x07)), (4, 1, Some(0x00)), (5, 1, Some(0x03))],
+                "beside a fading instance"
+            );
+        }
+        assert_eq!(draws(StencilKey::NONE, None, false, StageKind::Draw), [(0, 6, None)], "a pass with no fade byte draws every object whole");
+    }
+
+    /// The pre-pass writes depth where its draw does, so a faded part hides
+    /// what is behind the pixels it keeps.
+    #[test]
+    fn an_odst_stipple_pre_pass_turns_only_the_colour_writes_off() {
+        use crate::rasterizer::rasterizer_shader_definitions_odst::stipple_state;
+
+        let pass = PlainMaterial::new([1.0; 4]).pass(plain::MATERIAL, VertexKind::World).expect("pass");
+        let targets = TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() }.id(&formats());
+        let stipple = PlannedStipple { pass: PassRef { state: stipple_state(), ..pass.clone() }, fade: 128 };
+        for depth_write in [true, false] {
+            let colour = PassState { depth_write, ..PassState::opaque() };
+            let batch = PlannedBatch {
+                frame_indices: None,
+                key: pipeline_key(&pass, targets, Some(&colour)),
+                pass: pass.clone(),
+                mesh: MeshId(0),
+                part: 0,
+                material: MaterialId(0),
+                instance: 0,
+                fade: 0.5,
+                object_byte: None,
+                first: 0,
+                count: 1,
+            };
+            let state = odst_stipple_batch(&batch, &stipple).key.state;
+            assert_eq!((state.depth_write, state.depth_compare, state.cull), (depth_write, colour.depth_compare, colour.cull));
+            assert_eq!((state.write_mask, state.stencil), ([0; 4], stipple_state().stencil));
+        }
+    }
+
+    #[test]
+    fn resolved_material_layouts_distinguish_pipeline_keys() {
+        let Some(gpu) = crate::harness::device::gpu_for("material pipeline layouts") else { return };
         let pass = PlainMaterial::new([1.0; 4]).pass(plain::MATERIAL, VertexKind::World).expect("pass");
         let key = pipeline_key(&pass, TargetSet { color: vec![TargetRef::Hdr], depth: None, inputs: Vec::new() }.id(&formats()), None);
-        assert_eq!(key_with_layout(&key, 0), key, "all filterable: the pass's own key");
-        assert_ne!(key_with_layout(&key, 1), key, "an unfilterable texture is another layout");
-        assert_ne!(key_with_layout(&key, 1), key_with_layout(&key, 2));
-        assert_eq!(key_with_layout(&key, 2), key_with_layout(&key, 2));
+        let mut shaders = crate::cache::ShaderCache::default();
+        let mut resolve = |kinds: &[InterfaceTextureKind], slots: &[u32], unfilterable, storage, uniform_last| {
+            let layout = shaders.standard_layout_slotted(gpu, kinds, slots, unfilterable, storage);
+            PipelineKey { bind_layout: layout.pipeline_key(uniform_last), ..key.clone() }
+        };
+        use InterfaceTextureKind::{Cube, D2};
+        let original = resolve(&[D2, D2], &[0, 1], 0, 0, false);
+        let mut seen = std::collections::HashSet::from([original]);
+        assert!(!seen.insert(resolve(&[D2, D2], &[0, 1], 0, 0, false)), "exact layouts reuse the key");
+        assert!(seen.insert(resolve(&[D2, Cube], &[0, 1], 0, 0, false)), "texture kind");
+        assert!(seen.insert(resolve(&[D2, D2], &[0, 0], 0, 0, false)), "sampler slots");
+        assert!(seen.insert(resolve(&[D2, D2], &[0, 1], 1, 0, false)), "filterability");
+        assert!(seen.insert(resolve(&[D2, D2], &[0, 1], 0, 1, false)), "storage count");
+        assert!(seen.insert(resolve(&[D2, D2], &[0, 1], 0, 0, true)), "uniform group order");
+    }
+
+    #[test]
+    fn draw_permutations_preserve_state_sort_ties_and_cycles() {
+        for mut order in [vec![], vec![0], vec![0, 1, 2], vec![2, 0, 1], vec![1, 0, 4, 2, 3, 5], vec![3, 2, 1, 0]] {
+            let expected = order.clone();
+            let mut items: Vec<_> = (0..order.len()).collect();
+            permute(&mut items, &mut order);
+            assert_eq!(items, expected);
+            assert!(order.into_iter().eq(0..items.len()));
+        }
     }
 
     #[test]
@@ -3095,6 +4718,103 @@ mod gpu_gates {
         scene
     }
 
+    #[test]
+    fn reach_mixed_far_parts_draw_once_each() {
+        let mut mesh = cube(MaterialId(0), PartKind::Opaque, 1.0);
+        let mut second = mesh.desc.parts[0].clone();
+        mesh.desc.parts[0].index_count = 18;
+        second.index_start = 18;
+        second.index_count = 18;
+        mesh.desc.parts.push(second);
+        let scene = Scene {
+            meshes: vec![mesh],
+            materials: vec![material([1.0; 4])],
+            instances: vec![place(0, scale_translation(1.0, [0.0; 3]), 0)],
+            ..Scene::default()
+        };
+        let visible = VisibleSet { instances: vec![(0, 1.0)], objects: Vec::new() };
+        for (far, expected) in [(true, 0), (false, 1)] {
+            let mut stage = colour_stage("mixed", DrawableTags::INSTANCE, false);
+            stage.kind = StageKind::ReachMixed { two_pass: Arc::new([(0, Arc::from([1usize]))].into()), far };
+            let items = gather(&stage, &scene, &visible, TargetSetId(0), &mut [None], &mut FramePlan::default(), None);
+            assert_eq!(items.iter().map(|item| item.part).collect::<Vec<_>>(), [expected]);
+        }
+    }
+
+    #[test]
+    fn halo3_cluster_parts_filter_before_draw_preparation() {
+        let mut mesh = cube(MaterialId(0), PartKind::Opaque, 1.0);
+        mesh.desc.parts.push(mesh.desc.parts[0].clone());
+        let scene = Scene {
+            meshes: vec![mesh],
+            materials: vec![material([1.0; 4])],
+            instances: (0..3).map(|i| place(0, scale_translation(1.0, [0.0; 3]), i)).collect(),
+            ..Scene::default()
+        };
+        let visible = VisibleSet { instances: vec![(0, 1.0), (1, 1.0), (2, 1.0)], objects: Vec::new() };
+        let mut stage = colour_stage("masked", DrawableTags::INSTANCE, false);
+        stage.kind = StageKind::Halo3ClusterParts(Arc::new([(0, Box::<[usize]>::from([1])), (2, Box::<[usize]>::from([]))].into()));
+        let items = gather(&stage, &scene, &visible, TargetSetId(0), &mut [None], &mut FramePlan::default(), None);
+        assert_eq!(items.iter().map(|item| (item.instance, item.part)).collect::<Vec<_>>(), [(0, 1), (1, 0), (1, 1)]);
+    }
+
+    /// A loading card's plan also asks for what a later frame can draw: a
+    /// material's other passes and a moving instance that is nowhere now.
+    /// The control is the frame's own plan, which has neither.
+    #[test]
+    fn a_loading_plan_asks_for_what_later_frames_draw() {
+        struct TwoSided;
+        impl MaterialPasses for TwoSided {
+            fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
+                PlainMaterial::new([1.0; 4]).pass(entry, vertex)
+            }
+
+            fn other_passes(&self, entry: EntryName, vertex: VertexKind) -> Vec<PassRef> {
+                let other = |mut pass: PassRef| {
+                    pass.state.cull = CullKey::FRONT;
+                    pass
+                };
+                self.pass(entry, vertex).map(other).into_iter().collect()
+            }
+        }
+        struct Nowhere;
+        impl crate::render::render_scene::InstanceMotion for Nowhere {
+            fn transform_at(&self, _time: f32) -> Option<[f32; 12]> {
+                None
+            }
+        }
+        let mut scene = Scene {
+            meshes: vec![cube(MaterialId(0), PartKind::Opaque, 1.0), cube(MaterialId(1), PartKind::Opaque, 1.0)],
+            materials: vec![MaterialEntry { passes: Arc::new(TwoSided) }, material([1.0; 4])],
+            instances: (0..2).map(|i| place(i, scale_translation(1.0, [0.0; 3]), i)).collect(),
+            ..Scene::default()
+        };
+        scene.moving.insert(1, Arc::new(Nowhere));
+        let visible = VisibleSet { instances: vec![(0, 1.0), (1, 1.0)], objects: Vec::new() };
+        let mut stage = colour_stage("colour", DrawableTags::INSTANCE, false);
+        stage.depth_read_only = true;
+        let frame = FrameDesc { stages: vec![stage], ..FrameDesc::default() };
+        let asked = |warming: bool| {
+            let plan = plan_prepared_frame(&frame, &scene, &visible, &grid_view(), &TargetFormats::scene(&frame), false, warming);
+            let asks = |batch: &PlannedBatch| {
+                assert!(!batch.key.state.depth_write, "each keeps the stage's read-only depth");
+                (batch.material.0, batch.key.state.cull)
+            };
+            plan.stages[0].batches.iter().map(asks).collect::<Vec<_>>()
+        };
+        assert_eq!(asked(false), [(0, CullKey::NONE)]);
+        assert_eq!(asked(true), [(0, CullKey::NONE), (1, CullKey::NONE), (0, CullKey::FRONT)]);
+        // A part faded out draws nothing, and is asked for all the same.
+        let mut faded = frame.clone();
+        faded.stages[0].state_override =
+            Some(PassState { stencil: crate::rasterizer::rasterizer_stipple_halo3::object_rendering_stencil(), ..PassState::opaque() });
+        let gone = VisibleSet { instances: vec![(0, 0.0)], objects: Vec::new() };
+        let batches = |warming: bool| {
+            plan_prepared_frame(&faded, &scene, &gone, &grid_view(), &TargetFormats::scene(&faded), false, warming).stages[0].batches.len()
+        };
+        assert_eq!((batches(false), batches(true)), (0, 2));
+    }
+
     fn grid_view() -> View {
         FlyingCamera { position: RealPoint3d { x: -30.0, y: 0.0, z: 12.0 }, yaw: 0.0, pitch: -0.3, fov_y: 1.1, speed: 1.0 }.view(SIZE)
     }
@@ -3202,6 +4922,49 @@ mod gpu_gates {
             scene.instances.push(place(i, scale_translation(1.0, [side * (20.0 + (k % 4.0) * 2.0), (k / 4.0).floor() * 2.0 - 7.0, 0.0]), i));
         }
         scene
+    }
+
+    #[test]
+    fn a_pending_warm_texture_evicted_during_loading_cannot_block_presentation() {
+        use crate::render::views::render_object_view::submit_through;
+        use crate::render::views::render_view_present::{PresentGate, WARM_SIZE, gated_level_frame};
+        let Some(gpu) = gpu() else { return };
+        let out = targets(&gpu);
+        let scratch = SceneTargets::new(&gpu, WARM_SIZE);
+        let scene = textured_scene();
+        let frame = plain_frame(PlainColour::Material, false);
+        let view = ahead();
+        let visible = cull(&scene, &view, None);
+        let mut warm = visible.clone();
+        warm.instances.push((32, 1.0)); // one more texture behind the eye
+        let mut caches = ResourceCaches::new(&gpu, Budget::UNLIMITED);
+        let ready = frame_once(&gpu, &mut caches, &scene, &frame, &view, &visible, &out);
+        assert!(ready.errors.is_empty() && ready.draws > 0);
+        let expected = read_back_rgba8(&gpu, &out.ldr);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hook: crate::rasterizer::rasterizer_states::DoneHook = Arc::new(move || { let _ = tx.send(()); });
+        caches.textures.decode_on_workers(1, Some(&hook));
+        let mut gate = PresentGate::default();
+        for round in 0..3 {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let stats = gated_level_frame(&gpu, &frame, &scene, &visible, Some(&warm), None, &mut caches,
+                &view, &mut encoder, &out, &scratch, 1, &mut gate, submit_through);
+            gpu.queue.submit([encoder.finish()]);
+            assert!(stats.errors.is_empty(), "{stats:?}");
+            if gate.shown() {
+                assert!(round > 0 && stats.draws_waiting == 0 && !stats.picture_held);
+                break;
+            }
+            caches.pipelines.wait_idle();
+            while caches.textures.pending() != 0 {
+                rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the extra texture decoded");
+                caches.textures.upload_decoded(&gpu, u64::MAX);
+            }
+            // Simulate budget pressure between the warm-up and its check.
+            assert!(caches.textures.store.evict(&TextureKey::new("test\\solid", 32)));
+        }
+        assert!(gate.shown(), "the visible textures stayed resident: {:?}", gate.report());
+        assert!(expected == read_back_rgba8(&gpu, &out.ldr));
     }
 
     #[test]
@@ -3361,9 +5124,170 @@ mod gpu_gates {
         FlyingCamera { fov_y: 1.2, speed: 1.0, ..FlyingCamera::default() }.view(SIZE)
     }
 
+    #[test]
+    fn a_visible_camera_waits_for_the_first_turn_before_opening() {
+        use crate::render::views::render_object_view::submit_through;
+        use crate::render::views::render_view_present::{PresentGate, WARM_SIZE, gated_level_frame};
+        let Some(gpu) = gpu() else { return };
+        let out = targets(&gpu);
+        let scratch = SceneTargets::new(&gpu, WARM_SIZE);
+        let mut caches = ResourceCaches::new(&gpu, Budget::UNLIMITED);
+        let scene = Scene {
+            materials: vec![material([1.0, 0.0, 0.0, 1.0])],
+            meshes: vec![cube(MaterialId(0), PartKind::Opaque, 2.0)],
+            instances: vec![place(0, scale_translation(1.0, [5.0, 0.0, 0.0]), 0)],
+            ..Scene::default()
+        };
+        let view = ahead();
+        let warm = cull(&scene, &view, None);
+        let mut stage = colour_stage("next cluster", DrawableTags::ALL, true);
+        stage.targets.color = vec![TargetRef::Ldr];
+        stage.clear.as_mut().unwrap().color = Some([0.0, 1.0, 0.0, 1.0]);
+        let frame = FrameDesc { stages: vec![stage], ..Default::default() };
+        let mut gate = PresentGate::default();
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let stats = gated_level_frame(&gpu, &frame, &scene, &VisibleSet::default(), Some(&warm), None, &mut caches,
+            &view, &mut encoder, &out, &scratch, 1, &mut gate, submit_through);
+        gpu.queue.submit([encoder.finish()]);
+        assert!(!gate.shown() && stats.draws_waiting == 0, "a ready camera alone cannot open the gate: {:?}", gate.report());
+        assert_eq!(gate.report().shaders.total, 1);
+        assert_eq!(caches.pipelines.len(), 1, "the adjacent pipeline was requested");
+        assert_eq!(dominant(&read_back_rgba8(&gpu, &out.ldr), 1), (SIZE[0] * SIZE[1]) as usize);
+        caches.pipelines.wait_idle();
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        gated_level_frame(&gpu, &frame, &scene, &VisibleSet::default(), Some(&warm), None, &mut caches,
+            &view, &mut encoder, &out, &scratch, 1, &mut gate, submit_through);
+        gpu.queue.submit([encoder.finish()]);
+        assert!(gate.shown());
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let stats = run_frame(&gpu, &frame, &scene, &warm, &mut caches, &view, &mut encoder, &out);
+        gpu.queue.submit([encoder.finish()]);
+        assert!(!stats.picture_held && stats.draws_waiting == 0);
+        assert_eq!(stats.draws, 1);
+        assert_eq!(caches.pipelines.len(), 1, "the turn reused the prefetched pipeline");
+        assert!(dominant(&read_back_rgba8(&gpu, &out.ldr), 0) > 100);
+    }
+
+    #[test]
+    fn a_late_surface_and_a_late_depth_copy_each_preserve_the_complete_picture() {
+        let Some(gpu) = gpu() else { return };
+        let out = targets(&gpu);
+        let mut caches = ResourceCaches::new(&gpu, Budget::UNLIMITED);
+        let scene = Scene {
+            materials: vec![material([1.0, 0.0, 0.0, 1.0])],
+            meshes: vec![cube(MaterialId(0), PartKind::Opaque, 2.0)],
+            instances: vec![place(0, scale_translation(1.0, [5.0, 0.0, 0.0]), 0)],
+            ..Scene::default()
+        };
+        let view = ahead();
+        let visible = cull(&scene, &view, None);
+        let mut frame = FrameDesc {
+            stages: vec![colour_stage("world", DrawableTags::ALL, true), encode_stage()],
+            ..Default::default()
+        };
+        frame_once(&gpu, &mut caches, &scene, &frame, &view, &VisibleSet::default(), &out);
+        let late = |frame: &FrameDesc, caches: &mut ResourceCaches| {
+            let prior = read_back_rgba8(&gpu, &out.ldr);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let waiting = run_frame(&gpu, frame, &scene, &visible, caches, &view, &mut encoder, &out);
+            gpu.queue.submit([encoder.finish()]);
+            assert!(waiting.picture_held && waiting.waiting_pipelines > 0 && waiting.waiting_screens == 0, "{waiting:?}");
+            assert_eq!(waiting.stages, 0);
+            assert!(prior == read_back_rgba8(&gpu, &out.ldr));
+            let ready = frame_once(&gpu, caches, &scene, frame, &view, &visible, &out);
+            assert!(!ready.picture_held && ready.errors.is_empty(), "{ready:?}");
+            assert!(prior != read_back_rgba8(&gpu, &out.ldr), "the new clear or surface shows once complete");
+        };
+        late(&frame, &mut caches);
+        frame.stages[0].clear.as_mut().unwrap().color = Some([0.0, 1.0, 0.0, 1.0]);
+        frame.targets.push(TargetDesc { name: "depth for water", format: wgpu::TextureFormat::Depth32Float, size: None });
+        frame.stages.insert(1, StageDesc {
+            kind: StageKind::Copy { from: TargetRef::Depth.index(), to: TargetRef::Frame(0).index() },
+            ..Default::default()
+        });
+        late(&frame, &mut caches);
+    }
+
     fn sampling(target: TargetRef) -> MaterialEntry {
         let texture = MaterialTexture::frame(target, crate::rasterizer::SamplerState::point_clamp());
         MaterialEntry { passes: Arc::new(PlainMaterial { color: [1.0; 4], texture: Some(texture) }) }
+    }
+
+    #[test]
+    fn render_pass_continuation_keeps_attachment_and_state_boundaries() {
+        let pattern = crate::rasterizer::rasterizer_stipple_reach::pattern_stages("pattern");
+        let first = &pattern[0];
+        let next = &pattern[1];
+        assert!(pattern.windows(2).all(|pair| can_share_render_pass(&pair[0], &pair[1])));
+        let changes = [
+            StageDesc { clear: Some(ClearValues::default()), ..next.clone() },
+            StageDesc { depth_read_only: true, ..next.clone() },
+            StageDesc { scissor: Some([0, 0, 32, 32]), ..next.clone() },
+            StageDesc { targets: TargetSet { color: vec![TargetRef::Ldr], ..next.targets.clone() }, ..next.clone() },
+            StageDesc { kind: StageKind::Copy { from: 0, to: 1 }, ..next.clone() },
+            StageDesc { kind: StageKind::Clear, ..next.clone() },
+        ];
+        for change in changes {
+            assert!(!can_share_render_pass(first, &change));
+        }
+        let color = colour_stage("color", DrawableTags::OBJECT, false);
+        assert!(!can_share_render_pass(&color, &color));
+    }
+
+    #[test]
+    fn joined_stencil_pass_keeps_each_pattern_bit_and_depth() {
+        use crate::rasterizer::rasterizer_stipple_reach::{pattern_shaders, pattern_stages};
+        use crate::rasterizer::rasterizer_readback::read_back;
+        let Some(gpu) = gpu() else { return };
+        let out = SceneTargets::new(&gpu, SIZE);
+        if !out.depth.format.has_stencil_aspect() {
+            println!("SKIPPED: the depth target has no stencil ({:?})", out.depth.format);
+            return;
+        }
+        let mut caches = ResourceCaches::new(&gpu, Budget::UNLIMITED);
+        let mut frame = FrameDesc {
+            shaders: pattern_shaders(),
+            stages: vec![colour_stage("background", DrawableTags::STRUCTURE, true)],
+            ..Default::default()
+        };
+        frame.stages.extend(pattern_stages("pattern"));
+        let mut draw = |off| {
+            let before = FRAME_PART_OFF.replace(off);
+            let stats = frame_once(&gpu, &mut caches, &Scene::default(), &frame, &ahead(), &VisibleSet::default(), &out);
+            FRAME_PART_OFF.set(before);
+            assert!(stats.errors.is_empty() && !stats.picture_held);
+            let read = |aspect| read_back(&gpu, &out.depth.texture, aspect, 0, 0).unwrap();
+            (stats.passes_joined, read(wgpu::TextureAspect::StencilOnly), read(wgpu::TextureAspect::DepthOnly))
+        };
+        let (count, stencil, depth) = draw(None);
+        let (baseline, control, reference) = draw(Some("campaign_passes"));
+        assert_eq!(baseline, 0);
+        if gpu.info.backend == wgpu::Backend::Metal && !frame_caches_off("campaign_passes") {
+            assert_eq!(count, 2);
+        }
+        assert!((0..4).all(|bit| stencil.contains(&bit)));
+        assert!(stencil == control && depth == reference);
+    }
+
+    #[test]
+    fn an_empty_draw_preserves_the_clear_and_skips_only_the_load_store() {
+        let Some(gpu) = gpu() else { return };
+        let out = targets(&gpu);
+        let mut caches = ResourceCaches::new(&gpu, Budget::UNLIMITED);
+        let frame = FrameDesc {
+            stages: vec![
+                colour_stage("background", DrawableTags::STRUCTURE, true),
+                colour_stage("empty layer", DrawableTags::OBJECT, false),
+            ],
+            ..Default::default()
+        };
+        for (control, expected) in [(true, (2, 0)), (false, (1, 1))] {
+            FRAME_PART_OFF.set(control.then_some("campaign_empty"));
+            let stats = frame_once(&gpu, &mut caches, &Scene::default(), &frame, &ahead(), &VisibleSet::default(), &out);
+            FRAME_PART_OFF.set(None);
+            assert!(stats.errors.is_empty(), "{stats:?}");
+            assert_eq!((stats.stages, stats.stages_skipped), expected);
+        }
     }
 
     #[test]
@@ -3548,6 +5472,120 @@ mod gpu_gates {
         assert_eq!(red_zero, 0, "reference 0 writes 0: the equal-32 test never passes");
         assert!(red_set * 10 >= blue * 9, "reference 32: red fills the first box ({red_set} of {blue})");
         assert!(red_set <= blue + blue / 20, "and only the first box ({red_set} > {blue})");
+    }
+
+    #[test]
+    fn odst_stipple_pairs_overlapping_parts_in_one_render_pass() {
+        use crate::rasterizer::rasterizer_stipple_odst::{ALBEDO_FADED, OdstStencilMode, STIPPLE, StippleSets, insert_stipple_stages, stencil_mode};
+        use crate::render::views::render_player_view::ALBEDO;
+        use blam_shade::interface::{UniformBlock, UniformMember, ValueType, WgpuInterface};
+
+        struct FadedTriangle {
+            colour: [f32; 4],
+            vertex: ShaderId,
+            stipple: ShaderId,
+            fragment: ShaderId,
+        }
+
+        impl MaterialPasses for FadedTriangle {
+            fn pass(&self, entry: EntryName, _: VertexKind) -> Option<PassRef> {
+                let (fragment, stencil, block) = match entry {
+                    STIPPLE => (self.stipple, OdstStencilMode::StipplePrePass, "stipple_threshold"),
+                    ALBEDO_FADED => (self.fragment, OdstStencilMode::ObjectStipple, "colour"),
+                    ALBEDO => (self.fragment, OdstStencilMode::ObjectNoStipple, "colour"),
+                    _ => return None,
+                };
+                let interface = WgpuInterface {
+                    block: Some(UniformBlock {
+                        size: 16,
+                        members: vec![UniformMember { name: block.to_owned(), ty: ValueType::Vec4, offset: 0, stride: 16, count: 1 }],
+                    }),
+                    textures: Vec::new(),
+                    samplers: Vec::new(),
+                    buffers: Vec::new(),
+                    attributes: Vec::new(),
+                    varyings: Vec::new(),
+                };
+                Some(PassRef {
+                    vertex: self.vertex,
+                    fragment: Some(fragment),
+                    layout: VertexLayout::plain().id(),
+                    interface: Some(Arc::new(interface)),
+                    state: PassState {
+                        cull: CullKey::NONE,
+                        stencil: stencil_mode(stencil),
+                        depth_write: false,
+                        ..PassState::opaque()
+                    },
+                })
+            }
+
+            fn draw_block(&self, entry: EntryName, _: &DrawContext<'_>) -> Option<Vec<u8>> {
+                let value = if entry == STIPPLE { [0.0f32; 4] } else { self.colour };
+                Some(bytemuck::bytes_of(&value).to_vec())
+            }
+        }
+
+        let Some(gpu) = gpu() else { return };
+        let out = targets(&gpu);
+        if !out.depth.format.has_stencil_aspect() {
+            println!("SKIPPED: the depth target has no stencil ({:?})", out.depth.format);
+            return;
+        }
+        let source: Arc<str> = Arc::from("
+            @group(0) @binding(0) var<uniform> value: vec4<f32>;
+            @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                let points = array(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+                return vec4(points[i], 0.5, 1.0);
+            }
+            @fragment fn stipple() {
+                if (value.x < 0.06) { discard; }
+            }
+            @fragment fn colour() -> @location(0) vec4<f32> { return value; }
+        ");
+        let shader = |entry: &str| ShaderStage { label: "ODST stipple test", source: StageSource::Wgsl(source.clone()), entry: entry.into() };
+        let (vertex, pre, fragment) = (shader("vs"), shader("stipple"), shader("colour"));
+        let material = |colour| MaterialEntry {
+            passes: Arc::new(FadedTriangle { colour, vertex: vertex.id(), stipple: pre.id(), fragment: fragment.id() }),
+        };
+        let triangle = |id| {
+            let mut mesh = cube(MaterialId(id), PartKind::Opaque, 1.0);
+            mesh.desc.indices = Arc::from([0, 1, 2]);
+            mesh.desc.parts[0].index_count = 3;
+            mesh
+        };
+        let scene = Scene {
+            meshes: vec![triangle(0), triangle(1)],
+            materials: vec![material([1.0, 0.0, 0.0, 1.0]), material([0.0, 1.0, 0.0, 1.0])],
+            instances: (0..2).map(|i| place(i, scale_translation(1.0, [4.0, 0.0, 0.0]), i)).collect(),
+            ..Scene::default()
+        };
+        let view = ahead();
+        let visible = VisibleSet { instances: vec![(0, 0.25), (1, 0.75)], objects: Vec::new() };
+        let mut frame = FrameDesc {
+            stages: vec![StageDesc {
+                name: "halo3 albedo",
+                entry: ALBEDO,
+                targets: TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
+                ..colour_stage("halo3 albedo", DrawableTags::INSTANCE, true)
+            }],
+            shaders: vec![vertex, pre, fragment],
+            ..FrameDesc::default()
+        };
+        assert_eq!(insert_stipple_stages(&mut frame, &view, &StippleSets::split(&visible)), 2);
+        let plan = plan_frame(&frame, &scene, &visible, &view, &TargetFormats::scene(&frame));
+        assert!(plan.stages[0].batches.is_empty(), "the logical prepass has no independent draws");
+        let paired = &plan.stages[2];
+        assert_eq!(paired.batches.iter().map(|b| b.instance).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(paired.odst_stipple.iter().map(|s| s.fade).collect::<Vec<_>>(), [63, 191]);
+        let mut caches = ResourceCaches::new(&gpu, Budget::UNLIMITED);
+        let stats = frame_once(&gpu, &mut caches, &scene, &frame, &view, &visible, &out);
+        assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+        assert_eq!((stats.stages, stats.draws), (2, 4), "whole stage and a single paired render pass");
+        // Both parts overlap exactly. The red part's lower threshold marks
+        // nothing. With the old shared prepass it steals the green part's
+        // stencil bit and draws red instead.
+        assert_eq!(pixel(&read_back_rgba8(&gpu, &out.ldr), SIZE[0] / 2, SIZE[1] / 2), [0, 255, 0, 255]);
     }
 
     /// A draw's stage, view position and instances.
@@ -4245,6 +6283,56 @@ struct Out { @builtin(position) clip: vec4<f32>, @location(0) colour: vec4<f32> 
         assert_eq!(pixel(&read_back_rgba8(&gpu, &out_b.ldr), 0, 0), [0, 0, 255, 255]);
     }
 
+    /// A screen pass that can never draw is reported and left out, and the
+    /// rest of the frame shows. Holding for it would keep the old picture,
+    /// or the loading card, up for good. Control: while the shader that
+    /// will fail is still being built, the picture is held.
+    #[test]
+    fn a_screen_pass_that_failed_for_good_does_not_hold_the_picture() {
+        struct Lost;
+        impl MaterialPasses for Lost {
+            fn pass(&self, _entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
+                let known = PlainMaterial::new([1.0; 4]).pass(plain::MATERIAL, vertex)?;
+                Some(PassRef { vertex: crate::rasterizer::ShaderId(u64::MAX), ..known })
+            }
+        }
+
+        let Some(gpu) = gpu() else { return };
+        let unregistered = fallback_test_shader("@fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }");
+        let broken = fallback_test_shader("@fragment fn fs() -> @location(0) vec4f { return not_declared; }");
+        let mut quad = place(0, scale_translation(1.0, [5.0, 0.0, 0.0]), 0);
+        quad.tags = DrawableTags::SCREEN;
+        let scene = Scene {
+            materials: vec![MaterialEntry { passes: Arc::new(Lost) }],
+            meshes: vec![cube(MaterialId(0), PartKind::Opaque, 2.0)],
+            instances: vec![quad],
+            ..Scene::default()
+        };
+        let visible = VisibleSet { instances: vec![(0, 1.0)], objects: Vec::new() };
+        for (what, kind, shaders, builds) in [
+            ("a shader nobody registered", StageKind::FullScreen(unregistered.id()), vec![], false),
+            ("a shader that does not compile", StageKind::FullScreen(broken.id()), vec![broken], true),
+            ("a screen material", StageKind::DrawWith { constants: Arc::default(), textures: Arc::default() }, vec![], false),
+        ] {
+            let out = SceneTargets::new(&gpu, SIZE);
+            let mut caches = ResourceCaches::new(&gpu, Budget::UNLIMITED);
+            let mut frame = fallback_test_frame(kind, vec![], shaders, [0.0, 1.0, 0.0, 1.0]);
+            // Its result is not copied over the picture here.
+            frame.stages.pop();
+            let lost = frame.stages.last_mut().expect("the pass under test");
+            lost.entry = plain::MATERIAL;
+            lost.select = Select { tags: DrawableTags::SCREEN, pass: PassFilter::All };
+            if builds {
+                let first = first_fallback_attempt(&gpu, &mut caches, &frame, &out);
+                assert!(first.picture_held && first.waiting_screens == 1, "{what}: {first:?}");
+            }
+            let stats = draw_until_ready(&gpu, &frame, &scene, &visible, &mut caches, &ahead(), &out);
+            assert!(!stats.picture_held && stats.draws_waiting == 0, "{what}: {stats:?}");
+            assert_eq!((stats.pipelines_failed, stats.errors.len()), (1, 1), "{what}: {stats:?}");
+            assert_eq!(pixel(&read_back_rgba8(&gpu, &out.ldr), 0, 0), [0, 255, 0, 255], "{what}");
+        }
+    }
+
     /// A box filling the view, drawn by a stage with a scissor: red exactly
     /// inside the rectangle and the clear colour outside (the clear is not
     /// scissored). The control, no scissor, is red outside too. A rectangle
@@ -4626,9 +6714,7 @@ pub struct LayerMaterial {
     pub inner_entry: EntryName,
     pub frame_textures: Vec<(String, MaterialTexture)>,
     /// The blend factor of a specular-modulating decal's albedo draw
-    /// (`set_blend_factor(real_alpha_to_pixel32(multiplier))`). The executor
-    /// sets no blend constant yet (notes-b8-h3-layers.md): until it does,
-    /// wgpu's default (0) is used.
+    /// (`set_blend_factor(real_alpha_to_pixel32(multiplier))`).
     pub blend_constant: Option<[f64; 4]>,
 }
 
@@ -4649,6 +6735,10 @@ impl MaterialPasses for LayerMaterial {
         self.inner.lod_biases()
     }
 
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, blam_shade::interface::TextureKind)) {
+        self.inner.animated_images(visit);
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let state = self.state(entry)?.clone();
         let pass = self.inner.pass(self.inner_entry, vertex)?;
@@ -4665,6 +6755,10 @@ impl MaterialPasses for LayerMaterial {
 
     fn merges_instances(&self, entry: EntryName) -> bool {
         self.inner.merges_instances(self.inner_entry) || self.state(entry).is_none()
+    }
+
+    fn blend_constant(&self, entry: EntryName) -> Option<[f64; 4]> {
+        if entry == crate::effects::decals::DECAL_ALBEDO_ENTRY { self.blend_constant } else { None }
     }
 
     fn draw_block(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<Vec<u8>> {
@@ -5760,10 +7854,17 @@ pub fn advance_level(scene: &LevelScene, camera: &FlyingCamera, size: [u32; 2], 
         if let Some(sprites) = &halo2.sprites {
             sprites.feed.advance_to(blam_sim::render::render_lens_flares_halo2::OBJECT_FLARE_TIME + moment.time);
         }
-        // The lightmap shadow tracker steps on the same clock (a still settles).
+        // The lightmap shadows' and the lights' trackers step on the same
+        // clock (a still settles).
         halo2.shadows.set_moment(moment.time, moment.dt);
+        halo2.light_suppression.set_moment(moment.time, moment.dt);
     }
     if let Some(reach) = &scene.reach {
+        // An edit's copy of the lights shares their time.
+        if let Some(lighting) = &reach.lighting {
+            lighting.lights.set_frame_time(moment.time);
+            lighting.inline.set_frame_time(moment.time);
+        }
         // Reach's patchy fog drifts with the wind by the live view's step
         // (its turn and movement come with the frame's view).
         if moment.dt > 0.0
@@ -5803,6 +7904,7 @@ pub fn advance_level(scene: &LevelScene, camera: &FlyingCamera, size: [u32; 2], 
     // Halo CE's effect scenery on the same clock (its own simulations), and
     // its weather (from its still at time 0: §D.1.5 motion and wind).
     if let Some(ce) = &scene.ce {
+        ce.light_time.store(moment.time.to_bits(), std::sync::atomic::Ordering::Relaxed);
         if let Some(feed) = &ce.effect_scenery_feed {
             feed.advance_to(particles);
         }

@@ -26,8 +26,9 @@
 //!   crop (`GetHologramScreenBounds`; S4-EXEC's scissor).
 //! - **Bloom**: the hologram camera fx's chain ([`HOLOGRAM_BLOOM`] with
 //!   `GetHologramBloomIntensityScale`), GenerateBloomSource's entry 4 ("no
-//!   color grading, no self-illum, with alpha preservation"), the object
-//!   chain's passes at the GL preview's offsets
+//!   color grading, no self-illum, with alpha preservation"; as the packed
+//!   light's technique it hands on an alpha of 0), the object chain's passes
+//!   at the GL preview's offsets
 //!   (`crate::render::screen_postprocess_halo4::object_bloom::h4_object_bloom_chain`) on the hologram surface,
 //!   read before its last `kernel_5` (the GL preview's `small`). The curve's
 //!   two scaled constants change with the distance every frame, so the curve
@@ -293,13 +294,15 @@ fn curve_vertex_stage() -> ShaderStage {
     ShaderStage { label: "halo4 hologram curve vertex", source: StageSource::Wgsl(Arc::from(source)), entry: "vs_h4_hologram_curve".to_owned() }
 }
 
-/// `downsample_block_bloom_2x2`'s entry 4 as the GL preview's pass 1 runs it
-/// with `keeps_alpha`: `temp` read bilinearly at the small surface's
-/// coordinate (its size by the chain's rule from the scene's), saturated × 8
-/// (`DARK_COLOR_MULTIPLIER`), alpha at most 1/32 (`default_ps` under DX11),
-/// the luminance (no grading), `c · (scale.x · I + scale.z · a + scale.y)`
-/// with that alpha kept (`outputIntensityInAlpha` false). The scale is the
-/// block's: per frame, not in the text.
+/// `downsample_block_bloom_2x2`'s entry 4 in its packed-light form, 12
+/// (`4 + 8`: Halo 4 Sapien 0x140C48FF0, H2AMP Sapien 0x140C47620, which ask
+/// the light's format and not the hologram surface's): `temp` read
+/// bilinearly at the small surface's coordinate (its size by the chain's
+/// rule from the scene's), saturated × 8 (`DARK_COLOR_MULTIPLIER`), the
+/// luminance (no grading), `c · (scale.x · I + scale.y)`. The entry has no
+/// self-illumination, and the alpha it hands on
+/// (`outputIntensityInAlpha` false) is the 0 `fakeSelfIllum` puts in the
+/// sample's. The scale is the block's: per frame, not in the text.
 fn curve_fragment_stage() -> ShaderStage {
     let source = format!(
         r#"{CURVE_BLOCK_WGSL}
@@ -326,10 +329,9 @@ fn fs_h4_hologram_curve(@builtin(position) frag: vec4<f32>) -> @location(0) vec4
     let uv = frag.xy / target_size;
     let s = bilinear(source, uv);
     let c = clamp(s.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 8.0;
-    let a = min(s.a, 1.0 / 32.0);
     let intensity = dot(c, vec3<f32>(0.3086, 0.6094, 0.0820));
-    let k = block.scale.x * intensity + block.scale.z * a + block.scale.y;
-    return vec4<f32>(c * k, a);
+    let k = block.scale.x * intensity + block.scale.y;
+    return vec4<f32>(c * k, 0.0);
 }}
 "#,
         temp = texture_binding(0),
@@ -875,8 +877,8 @@ mod tests_screen {
 
     /// The curve's per-frame scale lives in its block: two distances give
     /// two blocks (the control) and one pipeline (the same stages and
-    /// pass); the stages validate and read the block's scale and keep the
-    /// source's alpha.
+    /// pass); the stages validate and read the block's scale, and hand on no
+    /// alpha.
     #[test]
     fn the_hologram_curve_takes_its_scale_from_the_block() {
         let curve = H4HologramCurve::new(3);
@@ -895,7 +897,8 @@ mod tests_screen {
         validates(&curve.vertex);
         validates(&curve.fragment);
         let text = wgsl_of(&curve.fragment);
-        assert!(text.contains("block.scale.x * intensity") && text.contains("vec4<f32>(c * k, a)"), "{text}");
+        assert!(text.contains("block.scale.x * intensity") && text.contains("vec4<f32>(c * k, 0.0)"), "{text}");
+        assert!(!text.contains("s.a"), "the light is packed: {text}");
         assert_eq!(curve.textures[0].frame_target(), Some(TargetRef::Frame(3)));
     }
 

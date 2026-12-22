@@ -28,6 +28,7 @@ use blam_sim::game::game_rules_gen3::Gen3Rules;
 use blam_sim::models::models::{RenderModelMaterial, RenderModelVertex};
 use blam_sim::objects::object_rest_pose_halo2::{GroundRay, Halo2RestPose};
 use blam_sim::tag_files::BackendTags;
+use blam_sim::tag_files::load_documents::LoadDocuments;
 use blam_sim::tag_files::object_load::{HostObject, ObjectHost, ObjectLoadSettings};
 use blam_sim::tag_files::tag_reads::TagReads;
 use blam_sim::tag_files::tag_loader::TagLoader;
@@ -269,6 +270,148 @@ impl Host {
     pub fn engine() -> Self {
         Self::new(EngineHost)
     }
+
+    /// This host for one load: what the load reads through it comes from the
+    /// copies `documents` holds first, as the load's own [`BackendTags`]
+    /// reads them.
+    pub fn for_load(&self, documents: LoadDocuments) -> Self {
+        Self::new(LoadHost { host: self.clone(), documents })
+    }
+}
+
+/// A host for one load ([`Host::for_load`]). Every reader it makes, and
+/// every tag it reads itself, takes the load's copies in place of the store,
+/// so the scene is built from the same tags as the level. An object the host
+/// loads its own way ([`RenderHost::load_object`]) reads as that host does.
+struct LoadHost {
+    host: Host,
+    documents: LoadDocuments,
+}
+
+impl TagReads for LoadHost {
+    fn read_tag(&self, source: &TagSource, reference: &str, extension: &str, group: [u8; 4]) -> anyhow::Result<TagFile> {
+        match self.documents.read(extension, reference) {
+            Some(read) => read.map(Arc::unwrap_or_clone).map_err(anyhow::Error::msg),
+            None => self.host.read_tag(source, reference, extension, group),
+        }
+    }
+
+    fn definitions_root(&self) -> PathBuf {
+        self.host.definitions_root()
+    }
+}
+
+impl RenderHost for LoadHost {
+    fn loader(&self, source: &TagSource, game_shaders: bool) -> TagLoader {
+        self.host.loader(source, game_shaders).with_load_documents(self.documents.clone())
+    }
+
+    fn gen3_rules(&self, game: Option<GameId>) -> Gen3Rules {
+        self.host.gen3_rules(game)
+    }
+
+    fn loose_tags(&self, tags: &Path, game: GameId, definitions: &Path) -> BackendTags {
+        self.host.loose_tags(tags, game, definitions).with_load_documents(self.documents.clone())
+    }
+
+    fn source_tags(&self, source: TagSource, game: GameId, definitions: &Path) -> BackendTags {
+        self.host.source_tags(source, game, definitions).with_load_documents(self.documents.clone())
+    }
+
+    fn load_object(
+        &self,
+        tag: &TagFile,
+        entry: &TagEntry,
+        names: &TagNameIndex,
+        source: &TagSource,
+        settings: &ObjectLoadSettings,
+    ) -> Result<Arc<dyn HostObject>, String> {
+        self.host.load_object(tag, entry, names, source, settings)
+    }
+
+    fn read_shared_tag(&self, source: &TagSource, reference: &str, extension: &str, group: [u8; 4]) -> Result<Arc<TagFile>, String> {
+        match self.documents.read(extension, reference) {
+            Some(read) => read.map_err(|error| error.to_string()),
+            None => self.host.read_shared_tag(source, reference, extension, group),
+        }
+    }
+
+    fn resolve_model_textures(&self, reader: &TagLoader, caches: &mut ResolveCaches, materials: &[RenderModelMaterial]) -> Vec<ResolvedMaterial> {
+        self.host.resolve_model_textures(reader, caches, materials)
+    }
+
+    fn rest_skinning(
+        &self,
+        source: &TagSource,
+        entry: &TagEntry,
+        tag: &TagFile,
+        object: &dyn HostObject,
+        variant: Option<usize>,
+        rest: &Halo2RestPose,
+    ) -> Result<RestSkinning, String> {
+        self.host.rest_skinning(source, entry, tag, object, variant, rest)
+    }
+
+    fn vehicle_rest_skinning(
+        &self,
+        source: &TagSource,
+        entry: &TagEntry,
+        tag: &TagFile,
+        object: &dyn HostObject,
+        variant: Option<usize>,
+        rest: &Halo2RestPose,
+        transform: &[f32; 12],
+        ground: &mut dyn FnMut([f32; 3], [f32; 3]) -> GroundRay,
+    ) -> Result<RestSkinning, String> {
+        self.host.vehicle_rest_skinning(source, entry, tag, object, variant, rest, transform, ground)
+    }
+
+    fn list_model_animations(&self, source: &TagSource, entry: &TagEntry) -> Result<Vec<blam_sim::animations::animation_playback::PreviewAnimationEntry>, String> {
+        self.host.list_model_animations(source, entry)
+    }
+
+    fn decode_held_animation(
+        &self,
+        source: &TagSource,
+        entry: &TagEntry,
+        index: usize,
+        layers: &[blam_sim::units::unit_animation::PoseLayer],
+    ) -> Result<blam_sim::animations::animation_pose::DecodedAnimationPose, String> {
+        self.host.decode_held_animation(source, entry, index, layers)
+    }
+
+    fn decode_overlays_at_rest(
+        &self,
+        source: &TagSource,
+        entry: &TagEntry,
+        overlays: &[(usize, f32)],
+    ) -> Result<blam_sim::animations::animation_pose::DecodedAnimationPose, String> {
+        self.host.decode_overlays_at_rest(source, entry, overlays)
+    }
+
+    fn lay_overlay_frame(
+        &self,
+        source: &TagSource,
+        entry: &TagEntry,
+        index: usize,
+        frame: usize,
+        skeleton_names: &[String],
+        frames: &mut [Vec<blam_sim::animations::animation_pose::PreviewNodeTransform>],
+    ) -> Result<(), String> {
+        self.host.lay_overlay_frame(source, entry, index, frame, skeleton_names, frames)
+    }
+
+    fn next_geometry_id(&self) -> u64 {
+        self.host.next_geometry_id()
+    }
+
+    fn visible_batches(&self, object: &dyn HostObject, variant: Option<usize>) -> Vec<usize> {
+        self.host.visible_batches(object, variant)
+    }
+
+    fn skin_vertices(&self, vertices: &[RenderModelVertex], rows: &[[f32; 4]]) -> (Vec<RenderModelVertex>, [f32; 3], [f32; 3]) {
+        self.host.skin_vertices(vertices, rows)
+    }
 }
 
 impl std::ops::Deref for Host {
@@ -484,5 +627,46 @@ pub fn resolve_caches(source: &TagSource) -> ResolveCaches {
     ResolveCaches {
         description: blam_sim::render_methods::material_resolve::resolve::DescriptionCaches::for_source(source),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::views::render_player_view::LevelSource;
+
+    /// Every way a scene reads its level's tags answers with the edited
+    /// scenario the load was given, in every game, and notes the read; once
+    /// the load ends, the store answers again (here a kit with no files).
+    #[test]
+    fn a_loads_scene_reads_the_edited_scenario_in_every_game() {
+        const SCENARIO: &str = r"levels\edited";
+        let definitions_root = blam_tags::test_kits::definitions_root();
+        for game in GameId::ALL.into_iter().filter(|game| *game != GameId::CampaignEvolved) {
+            let edited = Arc::new(TagFile::new(definitions_root.join(game.as_str()).join("scenario.json")).unwrap());
+            let provider = BackendTags::documents_only(game).with_shared_document("scenario", SCENARIO, Arc::clone(&edited));
+            let documents = provider.share_documents();
+            let source = LevelSource {
+                tags_root: "/no such kit/tags".into(),
+                game,
+                definitions_root: definitions_root.clone(),
+                kit_root: None,
+                host: Host::engine().for_load(documents.clone()),
+            };
+            let tag_source = source.tag_source();
+            let reader = source.reader();
+            // A reader made again from another reader's host, as the object
+            // builders make theirs.
+            let nested = loader(reader.host(), &tag_source);
+            let read = |loader: &TagLoader| loader.load(SCENARIO, "scenario", *b"scnr").is_ok_and(|tag| Arc::ptr_eq(&tag, &edited));
+            assert!(read(&reader) && read(&nested), "{game:?}: a loader");
+            assert!(Arc::ptr_eq(&source.tags().read_tag_shared("scenario", SCENARIO).unwrap(), &edited), "{game:?}: the level readers");
+            assert!(Arc::ptr_eq(&source.host.read_shared_tag(&tag_source, SCENARIO, "scenario", *b"scnr").unwrap(), &edited), "{game:?}: a shared read");
+            assert!(source.host.read_tag(&tag_source, SCENARIO, "scenario", *b"scnr").is_ok(), "{game:?}: the host's own read");
+            assert!(source.tags().read_tag("bitmap", SCENARIO).is_err(), "{game:?}: only the tags the load was given");
+
+            assert_eq!(documents.finish(), [r"bitmap:levels\edited", r"scenario:levels\edited"], "{game:?}");
+            assert!(source.tags().read_tag("scenario", SCENARIO).is_err(), "{game:?}: a finished load keeps no copy");
+        }
     }
 }

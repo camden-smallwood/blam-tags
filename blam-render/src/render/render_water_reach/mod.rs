@@ -78,9 +78,9 @@
 //! passes ([`ReachWaterSetup::ripples`]), the layer draws `ripple_apply`
 //! and `ripple_slope` ahead of the copy, and while a ripple is active the
 //! parts read the slope at `tex_ripple_buffer_slope_height`.
-//! Left out: the inline `simple_lights` (water reads 0). MCC writes
-//! depth (z mode 0); here the depth is attached read-only, since the water
-//! samples it.
+//! Left out: the inline `simple_lights` (water reads 0). With the frame's
+//! depth copy the draw samples that copy and writes the live depth (z mode
+//! 0). Without the copy the attached depth is read-only.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -91,7 +91,8 @@ pub(crate) use crate::render::render_water::bilinear_clamp;
 use blam_sim::geometry::water_reach::barycentric_interpolate;
 use blam_sim::scenario::scenario_level_assembly_reach::ReachLevelAssembly;
 use blam_sim::scenario::scenario_zone_state::Level;
-use blam_sim::tag_files::BackendTags;
+use blam_sim::tag_files::tag_loader::{TagLoader, reach_read_method};
+use blam_tags::render_method::RenderMethodDefinition;
 use blam_tags_definitions::runtime::TagReference;
 
 use crate::render::render_structure_reach::ReachPartLighting;
@@ -126,6 +127,7 @@ use crate::render::render_water::CORNER_BC;
 use crate::render::render_water::UNDERWATER_FOG_ENTRY;
 use crate::render::render_water::WaterFrame;
 use crate::render::render_water::WaterPatchMesh;
+use crate::render::render_water::from_the_other_side;
 use crate::render::render_water::overlay_block;
 use crate::render::render_water::push_underwater_fog;
 use crate::render::render_water::ripple_buffer_center;
@@ -530,6 +532,18 @@ pub fn tessellates(switch: bool, refraction: bool, waveshape: i64, lighting: Rea
     switch && refraction && waveshape == 0 && !matches!(lighting, ReachPartLighting::PerVertex { .. })
 }
 
+/// The shared water vertex shader reads these as parameters when the
+/// definition does not specialize the vertex stage by category. In
+/// `water_shading.hlsl` the paint option scales displacement and choppiness
+/// by the red and green channels of the material's shape texture.
+pub(crate) fn reach_water_category_values(definition: &RenderMethodDefinition, options: &[usize]) -> [(&'static str, BlockValue); 2] {
+    let option = |name| {
+        let index = definition.categories.iter().position(|category| category.category_name == name);
+        BlockValue::Int(index.and_then(|index| options.get(index).copied()).unwrap_or(0) as i32)
+    };
+    [("UserParameter_category_global_shape", option("global_shape")), ("UserParameter_category_waveshape", option("waveshape"))]
+}
+
 /// A water part's material: B-8's [`LayerMaterial`] over the method's flat
 /// entry, the water renderer's constants written over its block, its
 /// cluster's lightmap and cubemap, the scene copy and the depth bound by
@@ -595,6 +609,10 @@ impl MaterialPasses for ReachWaterMaterial {
         self.inner.lod_biases()
     }
 
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, blam_shade::interface::TextureKind)) {
+        self.inner.animated_images(visit);
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let mut pass = self.inner.pass(entry, vertex)?;
         if self.frame.camera_underwater().is_some() {
@@ -602,6 +620,10 @@ impl MaterialPasses for ReachWaterMaterial {
             pass.state.cull = CullKey::FRONT;
         }
         Some(pass)
+    }
+
+    fn other_passes(&self, entry: EntryName, vertex: VertexKind) -> Vec<PassRef> {
+        self.pass(entry, vertex).map(from_the_other_side).into_iter().collect()
     }
 
     fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
@@ -725,13 +747,13 @@ pub struct ReachWaterStats {
     pub over_budget: usize,
 }
 
-/// The `waveshape` option (the method's first) of the render method `method`.
-fn waveshape_option(p: &BackendTags, method: &TagReference) -> i64 {
-    let Ok(tag) = p.read_reference(method) else { return 0 };
-    let root = tag.root();
-    let options = root.field_path("render_method/options").and_then(|f| f.as_block());
-    let first = options.and_then(|b| b.element(0)).and_then(|e| e.read_int_any("short")).map(|v| v as i64);
-    first.unwrap_or(0)
+/// The effective first option, after the same reference merge as the pass.
+fn waveshape_option(reader: &TagLoader, method: &TagReference) -> i64 {
+    let Some(group) = method.group else { return 0 };
+    reach_read_method(reader, &method.path, blam_sim::tag_files::reference_group_name(method), group)
+        .ok()
+        .and_then(|method| method.options.first().copied())
+        .map_or(0, i64::from)
 }
 
 /// `reach_water_layer`, and with `fog` ([`reach_underwater_fog`]) and any
@@ -739,7 +761,7 @@ fn waveshape_option(p: &BackendTags, method: &TagReference) -> i64 {
 pub fn reach_water_layer_with(
     level: &Level,
     assembly: &ReachLevelAssembly,
-    p: &BackendTags,
+    reader: &TagLoader,
     materials: &mut dyn LayerMaterials,
     targets: &LayerTargets,
     setup: &ReachWaterSetup,
@@ -778,7 +800,7 @@ pub fn reach_water_layer_with(
                 continue;
             };
             let key = format!("{}.{}", method.path, blam_sim::tag_files::reference_group_name(method)).to_ascii_lowercase();
-            let waveshape = *waveshapes.entry(key).or_insert_with(|| waveshape_option(p, method));
+            let waveshape = *waveshapes.entry(key).or_insert_with(|| waveshape_option(reader, method));
             let tessellated = tessellates(switch, refraction, waveshape, lighting);
             if tessellated {
                 tessellated_triangles += water.triangles.len() as u64;
@@ -1099,6 +1121,51 @@ mod tests {
         assert!(!copied[2].stage.depth_read_only && copied[2].stage.select.tags == DrawableTags::WATER);
     }
 
+    /// m10_040 paints the shape and combines automatic and painted foam.
+    /// m10_050 leaves its options unset and inherits those choices from
+    /// m10_040. Check the layer's single-pass route and the shared VS value
+    /// without loading the level's geometry or drawing a frame.
+    #[test]
+    fn m10_river_materials_take_painted_shape_and_inherited_foam() {
+        use blam_tags::game::GameId;
+        use crate::render::views::render_player_view::{Halo3LayerMaterials, Halo3LevelState, LevelSource};
+
+        let Some(tags_root) = blam_tags::test_kits::game_kit_tags(GameId::HaloReach) else { return };
+        let source = LevelSource {
+            host: crate::host::test_host(),
+            tags_root,
+            game: GameId::HaloReach,
+            definitions_root: blam_tags::test_kits::definitions_root(),
+            kit_root: None,
+        };
+        let tag_source = source.tag_source();
+        let reader = crate::host::loader(&source.host, &tag_source);
+        let mut materials = Halo3LayerMaterials::new(&source.host, &tag_source, &source.definitions_root, Arc::new(Halo3LevelState::default()));
+        let view = view();
+        let scene = Scene::default();
+        for name in ["m10_040_river_fast", "m10_050_river_fast"] {
+            let path = format!("levels\\solo\\m10\\shaders\\water\\{name}");
+            let group = "shader_water";
+            let method = reach_read_method(&reader, &path, group, u32::from_be_bytes(*b"rmw ")).expect("river material reads");
+            assert_eq!(method.options, [0, 0, 1, 1, 2, 0, 1, 3, 1], "{name}: default waves, painted shape and both kinds of foam");
+
+            let (material, entry) = materials
+                .method(&MethodRef::Tag { group, path: &path }, Halo3Vertex::World, WaterEntry::SinglePassPerPixel.name())
+                .unwrap_or_else(|| panic!("{name}: {:?}", materials.failures));
+            let pass = material.pass(entry, VertexKind::World).expect("river has its single-pass shader");
+            let interface = pass.interface.as_ref().expect("a water interface");
+            for name in ["UserParameterTexture_global_shape_texture", "UserParameterTexture_foam_texture", "UserParameterTexture_foam_texture_detail"] {
+                assert!(interface.textures.iter().any(|texture| texture.name == name), "river pass is missing {name}");
+            }
+            let block = interface.block.as_ref().expect("a water uniform block");
+            let shape = block.members.iter().find(|member| member.name == "UserParameter_category_global_shape").expect("the shared vertex stage reads the shape option");
+            let draw = DrawContext { stage: "water", view: &view, scene: &scene, instance: 0, instances: &[], mesh: MeshId(0), part: 0, pass: &pass };
+            let bytes = material.draw_block(entry, &draw).expect("a river draw block");
+            let offset = shape.offset as usize;
+            assert_eq!(f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()), 1.0, "{name}: the draw selects painted shape");
+        }
+    }
+
     /// The per-instance stream is the expansion's triangle data: each
     /// 192-byte element is the first 192 bytes of each expanded vertex of its
     /// triangle (the last 12 are `bc`), its layout the expansion's without
@@ -1316,10 +1383,10 @@ mod tests {
         save_pool(&unset, "forge_halo-water-no-camera.png");
         let (control, after) = (pale(&unset), pale(&fixed));
         println!("  pale share of the open water: {after:.4} with the camera, {control:.4} without");
-        // Calibrated on the 17:25 build (REACH-LM's sun mask and sky sun):
-        // 0.063 with the camera, 0.299 without.
+        // The foam and the shallows are in the share too: 0.127 with the
+        // camera, 0.335 without.
         assert!(control > 0.2, "control: without the camera the lake shows its pale patches ({control:.4})");
-        assert!(after < 0.12, "the lake shows pale patches ({after:.4})");
+        assert!(after < control * 0.5, "the lake shows pale patches ({after:.4})");
     }
 
     /// F15 (the pale wedge below forge_halo's waterfall), from the user's

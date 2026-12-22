@@ -8,7 +8,7 @@
 //!
 //! | Title | Curve | Evidence |
 //! |---|---|---|
-//! | Halo CE | DirectSound's software 3D: `min / (min + r·(min(d, max) − min))` past `min` (rolloff factor `r` = 1); the level holds past `max` (no mute flag), the engine culls there | `dsound.dll` `CSw3dObject::UpdatePositionAttenuation` `0x180018120`; `haloce_mcc_tag_test` `0x880BB0` sets min/max on the 3D buffer; Sapien `0x50F2F0` `SetRolloffFactor(1)` (ce-listener-velocity.md) |
+//! | Halo CE | 3D buffers: `min / d` past `min` (rolloff 1, device maximum `FLT_MAX`). Positioned stereo: linear from 1 at `min` to 0 at `max`. | `dsound.dll` `CSw3dObject::UpdatePositionAttenuation` `0x180018120`; `haloce_mcc_tag_test` `0x886E60`, `0x886C50`, `0x8875E0`; Sapien `0x50F2F0` `SetRolloffFactor(1)` |
 //! | Halo 2 | `S(max(min, 0.001), max, d)` with `min / max(min, d)` | `halo2_tag_test` `0x4EB650`, callers `0x431CA0`/`0x431D10` (spatial.md, h2-cue-distance.md) |
 //! | Halo 3, ODST | `S` with the epsilon rolloff `max(min,e) / max(min,d,e)` | `halo3.dll` `0x180181E34`, `atlas_tag_test` `0x14056F7F0`; Ares `sound_math.cpp` `calculate_simple_distance_attenuation` |
 //! | Reach and later | the distance envelope (points ≤ 0 dropped, `gR + (gL-gR)·L·(R-d)/(d·(R-L))`) | `reach_tag_test` `0x14026E320`, `0x1400CFFC0` (spatial.md, reach-moving-loop.md) |
@@ -263,7 +263,7 @@ pub struct SpatialInputs {
 /// [`SpatialInputs`]: the pitch range it plays and its `3d` playback bit
 /// ([`spatialize_selected`]). The default is "the sound's own rule": no
 /// pitch range, the impulse rule for the `3d` bit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct VoiceSelection {
     /// The pitch range the voice plays (an index into
     /// [`SoundDefinition::pitch_ranges`]): Reach's distance parameters
@@ -282,6 +282,23 @@ pub struct VoiceSelection {
     /// detail sound has it only when its encoding is mono
     /// (`looping_sound_manager.cpp:2223`).
     pub playback_3d: Option<bool>,
+    /// What the loop controller knows of a loop's track voice
+    /// ([`TrackVoice`]); `None`: any other voice.
+    pub track: Option<TrackVoice>,
+}
+
+/// The pitch and level a loop's track gives one of its voices at an update
+/// ([`crate::sound::looping_sound_manager::LoopingSoundController::track_voice`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackVoice {
+    /// The scale's pitch in cents, in place of [`scale_modifiers`]' own: it
+    /// follows the scale no faster than the sound's `maximum bend per
+    /// second` and is held to its pitch range's playback bounds.
+    pub pitch_cents: f32,
+    /// The level the track's pitch maps the voice's range to, where ranges
+    /// overlap; 0 otherwise. Not part of the voice's audibility, which is
+    /// its source's.
+    pub gain_db: f32,
 }
 
 /// A one-shot's `3d` playback bit (Ares `game_sound.cpp:4019–4030`): set
@@ -574,8 +591,9 @@ fn loop_summary_bounds(game: GameId, looping: &LoopingSoundDefinition, sound: &d
 
 /// Linear gain at `distance` for `bounds` in `game` (the table in the
 /// module docs). `1` at or inside the minimum; Halo 2 through Reach reach
-/// `0` at the maximum; Halo CE holds `min / max` past it (DirectSound stops
-/// attenuating at the maximum distance; the engine's audibility culls).
+/// `0` at the maximum. For Halo CE these are the DirectSound device
+/// bounds. [`spatialize_selected`] passes `FLT_MAX` to the 3D device and
+/// uses the authored maximum separately to decide audibility.
 ///
 /// Halo CE hands its bounds to DirectSound unguarded (`haloce_mcc_tag_test`
 /// `0x880BB0`), which refuses a minimum or maximum `≤ 0`
@@ -954,16 +972,21 @@ pub fn spatialize_selected(game: GameId, sound: &SoundDefinition, class: Option<
     // is the same code [traced: 2026-12-18]).
     let distance = if matches!(game, GameId::Halo4 | GameId::Halo2Amp) { crate::sound::sound_commands::listener_ray_distance(distance, listener.scale) } else { distance };
     let class_nonspatial = class.is_some_and(|c| c.nonspatial);
-    let three_d = selection.playback_3d.unwrap_or_else(|| playback_3d(sound));
+    // CE allocates stereo to the 2D channels even for an absolute source
+    // (tag test 0x882FA0, 0x8875E0). It still tests the source's distance.
+    let ce = game == GameId::HaloCe;
+    let three_d = selection.playback_3d.unwrap_or_else(|| playback_3d(sound)) && !(ce && sound.encoding == Some(1));
     let spatialized = !inputs.nonspatial && !inputs.first_person && !class_nonspatial && three_d;
     // A stereo bed placed away from the listener, or a voice without the
     // `3d` bit, still attenuates.
-    let attenuated = spatialized || ((inputs.nonspatial || !three_d) && !inputs.first_person && !class_nonspatial && distance > 0.0);
+    let attenuated = spatialized || ((inputs.nonspatial || !three_d) && !inputs.first_person && !class_nonspatial && (distance > 0.0 || (ce && !inputs.nonspatial)));
 
     let (scale_gain_db, scale_pitch_cents) = match inputs.scale {
         Some(scale) => scale_modifiers(sound, scale),
         None => (0.0, 0.0),
     };
+    // A loop's track bends to its scale at its own rate.
+    let scale_pitch_cents = selection.track.map_or(scale_pitch_cents, |track| track.pitch_cents);
     let class_gain_db = class.map(|c| finite_or_zero(c.gain_db)).unwrap_or(0.0);
     // Halo 2 to Halo 4 interpolate the class's `gain bounds` with the
     // sound's scale gain modifiers ([`scaled_class_gain_db`]).
@@ -989,11 +1012,22 @@ pub fn spatialize_selected(game: GameId, sound: &SoundDefinition, class: Option<
         } else {
             sound_distance_bounds(game, sound, class, inputs.placement.and_then(|p| p.distance_bounds()))
         };
-        let distance_factor = distance_gain_with(game, distance, &bounds, &playback.envelope, inputs.invert_rolloff && is_reach_family(game));
+        let distance_factor = if ce && spatialized {
+            // The CE manager's maximum is an audibility gate. Both track
+            // and impulse 3D buffers receive FLT_MAX (0x886E60, 0x886C50).
+            let device_bounds = DistanceBounds { maximum: f32::MAX, ..bounds };
+            distance_gain(game, distance, &device_bounds)
+        } else if ce {
+            // An absolute source on a 2D channel gets this linear scalar
+            // in 0x8875E0. The recording keeps its original stereo image.
+            distance_shape(bounds.minimum.min(bounds.maximum), bounds.maximum, distance)
+        } else {
+            distance_gain_with(game, distance, &bounds, &playback.envelope, inputs.invert_rolloff && is_reach_family(game))
+        };
         let cone = if spatialized { cone_gain(game, &playback, emitter, listener.position) } else { 1.0 };
         let audible = match game {
             // An unresolved maximum attenuates nothing there (see `distance_gain`).
-            GameId::HaloCe | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 if bounds.maximum <= 0.0 => true,
+            GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 if bounds.maximum <= 0.0 => true,
             _ => distance <= bounds.maximum,
         };
         // The `3d` bit gates Doppler (Ares `sound_manager.cpp:3779–3791`).
@@ -1030,6 +1064,9 @@ pub fn spatialize_selected(game: GameId, sound: &SoundDefinition, class: Option<
     };
     // The pre-allocation gate (H2 / H3 / ODST): −64 dB or less never starts.
     let audible = audible && !(matches!(game, GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst) && gain_to_decibels_unclamped(gain) <= MINIMUM_GAIN_DB);
+    // An overlapping range's level is the sound's own gain, not its
+    // source's, which the gate above tests.
+    let gain = selection.track.map_or(gain, |track| gain * decibels_to_gain(track.gain_db));
     // Room send (acoustic-dsp.md #17, #24): the class's reverb gain plus
     // the global room gain through `real_gain_to_decibels` (pinned to
     // [−64, 0], zero → −64), the sum not pinned again (Ares
@@ -1389,28 +1426,39 @@ fn dsound_distribute(power: f64, azimuth: f64, speakers: &[f64], weights: &mut [
 /// −10000 for none. One channel or fewer: 0 mB (`Commit3dChanges`
 /// `0x180018540`).
 pub fn dsound_pan_millibels(listener_local: [f32; 3], channel_mask: u32) -> Vec<i32> {
+    dsound_pan_levels(listener_local, channel_mask).collect()
+}
+
+fn dsound_pan_levels(listener_local: [f32; 3], channel_mask: u32) -> impl Iterator<Item = i32> {
     let channels = dsound_mask_channels(channel_mask);
-    let Some(speakers) = dsound_speaker_azimuths(channel_mask).filter(|_| channels > 1) else {
-        return vec![0; channels];
-    };
+    // All DirectSound layouts have at most eight channels. Pan twice per
+    // voice per mix block without allocating temporary weights or levels.
+    let mut weights = [0.0_f64; 8];
+    if let Some(speakers) = dsound_speaker_azimuths(channel_mask) {
+        dsound_pan_weights(listener_local, speakers, &mut weights[..channels]);
+    } else if channels == 1 {
+        weights[0] = 1.0;
+    }
+    weights.into_iter().take(channels).map(|w| if w == 0.0 { DSOUND_VOLUME_MINIMUM_MB } else { (w.ln() * 434.294_488) as i32 })
+}
+
+fn dsound_pan_weights(listener_local: [f32; 3], speakers: &[f64], weights: &mut [f64]) {
     let local = finite3(listener_local);
     let (right, forward) = (-local[1], local[0]);
     let azimuth = f64::from(right).atan2(f64::from(forward));
     let (x, z) = (right.abs(), forward.abs());
-    let mut weights = vec![0.0_f64; channels];
     if x < 0.000_01 && z < 0.000_01 {
-        weights.iter_mut().for_each(|w| *w = 1.0 / channels as f64);
+        weights.fill(1.0 / speakers.len() as f64);
     } else {
         let radius = f64::from(z * z + x * x).sqrt();
         if x >= 2.5 || z >= 2.5 || radius >= 2.5 {
-            dsound_distribute(1.0, azimuth, speakers, &mut weights);
+            dsound_distribute(1.0, azimuth, speakers, weights);
         } else {
             let near = radius / 5.0 + 0.5;
-            dsound_distribute(near, azimuth, speakers, &mut weights);
-            dsound_distribute(1.0 - near, azimuth + std::f32::consts::PI as f64, speakers, &mut weights);
+            dsound_distribute(near, azimuth, speakers, weights);
+            dsound_distribute(1.0 - near, azimuth + std::f32::consts::PI as f64, speakers, weights);
         }
     }
-    weights.iter().map(|&w| if w == 0.0 { DSOUND_VOLUME_MINIMUM_MB } else { (w.ln() * 434.294_488) as i32 }).collect()
 }
 
 /// [`dsound_pan_millibels`] as DirectSound's per-channel amplitudes
@@ -1418,7 +1466,12 @@ pub fn dsound_pan_millibels(listener_local: [f32; 3], channel_mask: u32) -> Vec<
 /// multiplied by the voice's level (`dsound_amplitude(buffer volume +
 /// dsound_3d_volume_mb(distance · cone))`).
 pub fn dsound_pan_gains(listener_local: [f32; 3], channel_mask: u32) -> Vec<f32> {
-    dsound_pan_millibels(listener_local, channel_mask).into_iter().map(dsound_amplitude).collect()
+    dsound_pan_gains_iter(listener_local, channel_mask).collect()
+}
+
+/// Allocation-free [`dsound_pan_gains`] for the mixer.
+pub fn dsound_pan_gains_iter(listener_local: [f32; 3], channel_mask: u32) -> impl Iterator<Item = f32> {
+    dsound_pan_levels(listener_local, channel_mask).map(dsound_amplitude)
 }
 
 /// Listener-space direction of `position`: x forward, y left, z up.
@@ -1614,6 +1667,7 @@ fn normalized(a: [f32; 3]) -> Option<[f32; 3]> {
 mod tests {
     use super::*;
     use crate::sound::looping_sound_definitions::{LoopDetail, LoopFlags, LoopTrack};
+    use crate::sound::sound_definitions::SoundScale;
     use std::sync::Arc;
 
     fn close(a: f32, b: f32, tolerance: f32) -> bool {
@@ -1639,6 +1693,22 @@ mod tests {
         let zero = SoundClass::unlimited(31, "z", 0.0, 0.0);
         let b = sound_distance_bounds(GameId::HaloCe, &sound(GameId::HaloCe, None, None), Some(&zero), None);
         assert_eq!((b.minimum, b.maximum, b.minimum_source), (0.0, 0.0, "class"));
+    }
+
+    #[test]
+    fn ce_stereo_reaches_zero_at_the_upper_bound_even_if_the_bounds_coincide() {
+        let game = GameId::HaloCe;
+        for minimum in [5.0, 10.0] {
+            let mut definition = sound(game, Some(minimum), Some(5.0));
+            definition.encoding = Some(1);
+            for (distance, expected) in [(4.0, 1.0), (5.0, 0.0), (6.0, 0.0)] {
+                let listener = ListenerState { position: [distance, 0.0, 0.0], ..ListenerState::default() };
+                let (voice, audible) = spatialize(game, &definition, None, &Emitter::default(), &listener, &SpatialInputs::default());
+                assert_eq!(voice.gain, expected);
+                assert_eq!(audible, distance <= 5.0);
+                assert!(!voice.spatialized);
+            }
+        }
     }
 
     #[test]
@@ -2318,6 +2388,25 @@ mod tests {
         let (v, _, _) = spatialize_selected(GameId::Halo3, &sound(GameId::Halo3, Some(1.0), Some(10.0)), None, &approaching, &listener, &inputs, &loop_fake);
         assert_eq!(v.pitch_cents, 0.0);
         assert!(!v.spatialized && v.gain > 0.0);
+    }
+
+    /// A loop track's pitch takes the place of the scale's and leaves
+    /// Doppler alone. Its range's level is on top of the gain, and never
+    /// makes the voice inaudible.
+    #[test]
+    fn a_track_voice_bends_and_fades_apart_from_its_source() {
+        for game in [GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach] {
+            let mut s = sound(game, Some(2.0), Some(8.0));
+            s.scale = SoundScale { pitch_modifier_cents: (0, 1200), present: true, ..SoundScale::default() };
+            let emitter = Emitter { position: [4.0, 0.0, 0.0], velocity: [-2.0, 0.0, 0.0], ..Emitter::default() };
+            let (listener, inputs) = (ListenerState::default(), SpatialInputs { scale: Some(0.5), ..SpatialInputs::default() });
+            let (plain, plain_audible, _) = spatialize_traced(game, &s, None, &emitter, &listener, &inputs);
+            let selection = VoiceSelection { track: Some(TrackVoice { pitch_cents: 100.0, gain_db: -60.0 }), ..VoiceSelection::default() };
+            let (v, audible, _) = spatialize_selected(game, &s, None, &emitter, &listener, &inputs, &selection);
+            assert!(close(plain.pitch_cents - v.pitch_cents, 500.0, 1e-2), "{game:?}: {} and {}", plain.pitch_cents, v.pitch_cents);
+            assert!(plain.gain > 0.0 && close(v.gain, plain.gain * 0.001, 1e-6), "{game:?}: {} and {}", plain.gain, v.gain);
+            assert!(plain_audible && audible, "{game:?}");
+        }
     }
 
     #[test]

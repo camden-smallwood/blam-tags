@@ -32,6 +32,7 @@ pub enum RenderMethodCategory {
     FrameBlend,
     Lighting,
     RenderPass,
+    RenderTargets,
     SelfIllumination,
     SpecializedRendering,
     Specular,
@@ -52,6 +53,7 @@ impl RenderMethodCategory {
             Self::FrameBlend => "frame_blend",
             Self::Lighting => "lighting",
             Self::RenderPass => "render_pass",
+            Self::RenderTargets => "render_targets",
             Self::SelfIllumination => "self_illumination",
             Self::SpecializedRendering => "specialized_rendering",
             Self::Specular => "specular",
@@ -163,6 +165,15 @@ render_method_options! {
         PerPixelSmooth = "per_pixel_smooth",
         PerVertexAmbient = "per_vertex_ambient",
         SmokeLighting = "smoke_lighting",
+    }
+}
+
+render_method_options! {
+    /// A Halo 3 or ODST particle's `render_targets`: whether its shader has
+    /// the dark target's output beside the main one's.
+    pub enum RenderTargetsOption {
+        LdrAndHdr = "ldr_and_hdr",
+        LdrOnly = "ldr_only",
     }
 }
 
@@ -340,6 +351,19 @@ mod tests {
         assert_eq!(options.name(RenderMethodCategory::Albedo), Some("constant"));
         assert_eq!(options.get(RenderMethodCategory::BlendMode), Some(BlendModeOption::Additive));
         assert_eq!(options.get::<OnOff>(RenderMethodCategory::Fog), None, "no such category");
+    }
+
+    /// A particle draws to the main target alone only where its definition
+    /// has `render_targets` and it chose `ldr_only`.
+    #[test]
+    fn only_ldr_only_leaves_the_dark_target_out() {
+        let mut particle = definition();
+        particle.categories.push(category("render_targets", &["ldr_and_hdr", "ldr_only"]));
+        for (definition, choice, wanted) in [(&particle, 0, false), (&particle, 1, true), (&definition(), 1, false)] {
+            let options = [0, 1, choice];
+            let options = RenderMethodOptions::new(definition, &options);
+            assert_eq!(options.is(RenderMethodCategory::RenderTargets, RenderTargetsOption::LdrOnly), wanted, "option {choice}");
+        }
     }
 
     /// Only `none` and `off` keep a material from clipping; an alpha test

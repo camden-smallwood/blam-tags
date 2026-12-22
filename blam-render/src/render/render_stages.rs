@@ -228,6 +228,22 @@ pub enum FullScreenBinding {
 pub enum StageKind {
     /// Draw the selected parts with their materials' passes for the entry.
     Draw,
+    /// Halo 4-family BSP transitions. Both draws use the captured mesh byte;
+    /// only the imposter inverts the stencil comparison. An object needs no
+    /// entry: it draws under its own fade in any stage.
+    H4InstanceStipple { bytes: Arc<std::collections::HashMap<u32, u8>>, inverted: bool },
+    /// Main-view Halo 3 / ODST cluster parts, indexed by scene instance.
+    /// A missing instance key uses its ordinary complete part list.
+    Halo3ClusterParts(Arc<std::collections::HashMap<u32, Box<[usize]>>>),
+    /// Logical prepass descriptor. Draws record in `OdstStipplePairs`.
+    OdstStipplePrepass,
+    /// Each faded part's stencil draw followed by its colour draw.
+    OdstStipplePairs,
+    /// Far Reach instances with both two-pass and single-pass opaque parts.
+    ReachMixed { two_pass: Arc<std::collections::HashMap<u32, Arc<[usize]>>>, far: bool },
+    /// CE environment passes share the view's visible triangle list.
+    CeStructure(Arc<crate::render::render_structure_halo1::surfaces::SurfaceView>),
+    CeReceivers(Arc<crate::render::render_structure_halo1::surfaces::ReceiverView>),
     /// Draw with shader constants and texture slots captured when the stage was built.
     /// A material can be shared by multiple views; preparing another view
     /// must not change the bindings in an already queued frame.
@@ -237,6 +253,8 @@ pub enum StageKind {
     },
     /// Halo 4-family level composite with LUTs shared by the bloom curve.
     LevelComposite(Arc<crate::render::color_grading_halo4::LevelCompositeBindings>),
+    /// The view's shared emitter queries and per-reflection constants.
+    H4LevelFlares(Arc<crate::render::render_lens_flares_halo4::H4LevelFlareFrame>),
     /// One full-screen triangle with this fragment shader, reading the
     /// target set's inputs.
     FullScreen(ShaderId),
@@ -275,7 +293,7 @@ pub enum StageKind {
 
 impl StageKind {
     pub fn is_draw(&self) -> bool {
-        matches!(self, Self::Draw | Self::DrawWith { .. } | Self::LevelComposite(_))
+        matches!(self, Self::Draw | Self::H4InstanceStipple { .. } | Self::Halo3ClusterParts(_) | Self::OdstStipplePairs | Self::ReachMixed { .. } | Self::CeStructure(_) | Self::CeReceivers(_) | Self::DrawWith { .. } | Self::LevelComposite(_) | Self::H4LevelFlares(_))
     }
 
     pub(crate) fn draw_constants(&self) -> &[(&'static str, MemberValue)] {
@@ -346,6 +364,11 @@ pub enum DrawOrder {
     StateSorted,
     /// Sort layer, then far to near (`stages/sort.rs`).
     BackToFront,
+    /// Halo 2's transparent list
+    /// ([`transparent_order`](blam_sim::render::render_primitive_halo2::transparent_order)):
+    /// a part's passes stay together, and a cluster or instance part with
+    /// a plane sorts by the side of it things lie on.
+    Halo2Transparents,
     /// Near to far, for a depth prepass.
     FrontToBack,
     /// Halo 4-family shadowed transparency: collect structure instances,
@@ -427,25 +450,43 @@ pub struct StageDesc {
 }
 
 impl StageDesc {
+    pub(crate) fn h4_stipple_byte(&self, instance: u32) -> Option<(u8, bool)> {
+        let StageKind::H4InstanceStipple { bytes, inverted } = &self.kind else { return None };
+        bytes.get(&instance).map(|&byte| (byte, *inverted))
+    }
+
+    pub(crate) fn h4_stipple_reference(&self, instance: u32, material_reference: Option<u32>) -> Option<u32> {
+        let (byte, inverted) = self.h4_stipple_byte(instance)?;
+        let bits = if inverted { 0xA0 } else { material_reference.unwrap_or(self.stencil_reference) };
+        Some(crate::decorators::decorators_halo4::h4_fade_value(byte, bits))
+    }
+
     /// The exact bytes submitted for a draw. Interface offsets are relative
     /// to the material block, whether or not the pass uses the common header.
+    #[cfg(test)]
     pub(crate) fn draw_block(&self, material: &dyn MaterialPasses, draw: &DrawContext<'_>, header: &[u8]) -> Vec<u8> {
-        let (mut bytes, start) = match material.draw_block(self.entry, draw) {
-            Some(block) => (block, 0),
-            None => {
-                let mut block = header.to_vec();
-                block.extend_from_slice(&material.draw_uniforms(self.entry, draw));
-                (block, header.len())
-            }
+        let (prefix, bytes) = self.draw_block_parts(material, draw, header);
+        [prefix, &bytes].concat()
+    }
+
+    pub(crate) fn draw_block_parts<'a>(&self, material: &dyn MaterialPasses, draw: &DrawContext<'_>, header: &'a [u8]) -> (&'a [u8], Vec<u8>) {
+        if let StageKind::H4LevelFlares(flares) = &self.kind
+            && let Some(block) = flares.block(draw.instance)
+        {
+            return (&[], block);
+        }
+        let (prefix, mut bytes) = match material.draw_block(self.entry, draw) {
+            Some(block) => (&[][..], block),
+            None => (header, material.draw_uniforms(self.entry, draw)),
         };
         if let Some(layout) = draw.pass.interface.as_ref().and_then(|interface| interface.block.as_ref()) {
             for (name, value) in self.kind.draw_constants() {
                 if let Some(member) = layout.members.iter().find(|member| member.name == *name) {
-                    write_member(&mut bytes[start..], member, value);
+                    write_member(&mut bytes, member, value);
                 }
             }
         }
-        bytes
+        (prefix, bytes)
     }
 }
 
@@ -481,18 +522,41 @@ pub struct FrameDesc {
 }
 
 impl FrameDesc {
-    /// MCC H4 and H2AMP levels bind surface 12 at static lighting and
-    /// keep drawing into it through transparents and post. Sapien selects
-    /// R11G11B10_FLOAT by default (H4 `0x14277DC64`, H2AMP `0x1427820D4`).
+    /// MCC levels keep the packed accumulation through static lighting,
+    /// transparents and post: surface 12 in H4/H2AMP, and surface 15 in
+    /// Reach (Sapien `0x140B83390`, default `0x1423C6104 = 1`). Halo 3's and
+    /// ODST's surface 15 is 8-bit sRGB (Halo 3 Sapien table `0x141610F20`,
+    /// ODST Sapien `0x1416F7790`): it holds light up to 1, and the dark
+    /// target beside it holds the rest.
     /// Debug and standalone object frames keep their own RGBA target.
     pub fn hdr_format(&self, gpu: &crate::rasterizer::Gpu) -> wgpu::TextureFormat {
-        use crate::render::views::render_player_view_halo4::STATIC_LIGHTING;
-        if gpu.packed_hdr_targets() && self.stages.iter().any(|s| {
-            s.entry == STATIC_LIGHTING && s.targets.color.contains(&TargetRef::Hdr)
-        }) {
+        self.hdr_format_for_device(gpu.packed_hdr_targets())
+    }
+
+    fn hdr_format_for_device(&self, packed_hdr_targets: bool) -> wgpu::TextureFormat {
+        use crate::render::views::render_player_view::STATIC_LIGHTING as H3_STATIC_LIGHTING;
+        use crate::render::views::render_player_view_halo4::STATIC_LIGHTING as H4_STATIC_LIGHTING;
+        use crate::render::views::render_player_view_reach::STATIC_LIGHTING as REACH_STATIC_LIGHTING;
+        let lights_with = |entries: &[EntryName]| self.stages.iter().any(|s| entries.contains(&s.entry) && s.targets.color.contains(&TargetRef::Hdr));
+        if lights_with(&[H3_STATIC_LIGHTING]) {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else if packed_hdr_targets && lights_with(&[H4_STATIC_LIGHTING, REACH_STATIC_LIGHTING]) {
             wgpu::TextureFormat::Rg11b10Ufloat
         } else {
             wgpu::TextureFormat::Rgba16Float
+        }
+    }
+
+    /// Add full-screen `stage`, whose shader the frame already registers,
+    /// unless a stage here asks for the same pipeline (a loading pass's
+    /// variants, many of them alike).
+    pub(crate) fn add_full_screen_variant(&mut self, stage: StageDesc) {
+        let shader = stage.kind.full_screen_shader();
+        if !self.stages.iter().any(|known| {
+            known.kind.full_screen_shader() == shader && known.targets == stage.targets
+                && known.state_override == stage.state_override && known.depth_read_only == stage.depth_read_only
+        }) {
+            self.stages.push(stage);
         }
     }
 
@@ -504,7 +568,7 @@ impl FrameDesc {
     /// Frame target `index`'s size at scene size `scene`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn target_size(&self, index: u32, scene: [u32; 2]) -> Option<[u32; 2]> {
-        self.targets.get(index as usize).map(|t| t.size_at(scene))
+        self.target_layout(scene, true).get(index as usize).map(|&(_, size, _)| size)
     }
 
     /// For each frame target, how many earlier ones share its format and
@@ -535,7 +599,7 @@ impl FrameDesc {
         // Only direct, full-resolution copies follow the backing format.
         // Downsamples, bloom, fog, and unblended RGBA probes retain alpha.
         let mut copies = Vec::new();
-        if hdr == wgpu::TextureFormat::Rg11b10Ufloat {
+        if hdr != wgpu::TextureFormat::Rgba16Float {
             for stage in &self.stages {
                 if let StageKind::Copy { from, to } = stage.kind {
                     match (TargetRef::from_index(from), TargetRef::from_index(to)) {
@@ -546,11 +610,13 @@ impl FrameDesc {
             }
         }
         let mut counts = std::collections::HashMap::new();
+        let compact_ssao = super::render_lightmap_shadows_reach::compact_ssao_targets(self, scene);
         self.targets
             .iter()
             .enumerate()
             .map(|(index, target)| {
-                let size = target.size_at(scene);
+                let size = compact_ssao.iter().flatten().find(|&&(at, _)| at == index)
+                    .map_or_else(|| target.size_at(scene), |&(_, size)| size);
                 let format = if target.format == wgpu::TextureFormat::Rgba16Float && size == scene && copies.contains(&index) {
                     hdr
                 } else {
@@ -568,6 +634,70 @@ impl FrameDesc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reach_world_accumulation_and_its_copy_follow_the_device() {
+        use crate::render::views::render_player_view_reach::{ALBEDO_TARGET, BLOOM_SMALL, NORMAL_TARGET, SCENE_COPY_TARGET, reach_level_frame};
+        use wgpu::TextureFormat::{Rg11b10Ufloat, Rgb10a2Unorm, Rgba8UnormSrgb, Rgba16Float};
+
+        let size = [800, 600];
+        let mut frame = reach_level_frame(ShaderId(1), Vec::new());
+        frame.stages.push(StageDesc {
+            kind: StageKind::Copy { from: TargetRef::Hdr.index(), to: SCENE_COPY_TARGET.index() },
+            ..StageDesc::default()
+        });
+        for (capable, expected) in [(true, Rg11b10Ufloat), (false, Rgba16Float)] {
+            let hdr = frame.hdr_format_for_device(capable);
+            assert_eq!(hdr, expected);
+            let layout = frame.resolved_layout(size, true, hdr);
+            let format = |target: TargetRef| match target {
+                TargetRef::Frame(i) => layout[i as usize].0,
+                _ => unreachable!(),
+            };
+            assert_eq!(format(SCENE_COPY_TARGET), expected, "surface 15 and its alternate specialization agree");
+            assert_eq!(format(ALBEDO_TARGET), Rgba8UnormSrgb);
+            assert_eq!(format(NORMAL_TARGET), Rgb10a2Unorm);
+            assert_eq!(format(BLOOM_SMALL), Rgba16Float, "bloom keeps its intensity alpha");
+        }
+        assert_eq!(FrameDesc::default().hdr_format_for_device(true), Rgba16Float, "no level lighting stage");
+    }
+
+    /// Halo 3's and ODST's lit targets are the games' own on every device:
+    /// surface 15 and the copy the water and the distortion read are 8-bit
+    /// sRGB; surface 16, the dark target, is 8-bit sRGB in Halo 3 (Sapien
+    /// table `0x141610F20`) and linear `R10G10B10A2` in ODST (Sapien table
+    /// `0x1416F7790`). The control is the float stand-in a test draws into,
+    /// whose copy stays float.
+    #[test]
+    fn halo3_and_odst_levels_light_the_games_own_targets() {
+        use crate::render::screen_postprocess::PostChainOf as _;
+        use crate::render::views::render_player_view::{DARK_TARGET, SCENE_COPY, halo3_frame};
+        use crate::render::views::render_player_view_odst::{OdstFrameExtras, odst_frame};
+        use blam_sim::render::camera_fx_settings::CameraFxValues;
+        use wgpu::TextureFormat::{Rgb10a2Unorm, Rgba8UnormSrgb, Rgba16Float};
+
+        let post = CameraFxValues::default().post_chain();
+        let frames = [
+            ("Halo 3", halo3_frame(&post, &[], &[]), Rgba8UnormSrgb),
+            ("ODST", odst_frame(&post, &[], &[], &OdstFrameExtras::default()).0, Rgb10a2Unorm),
+        ];
+        for (game, mut frame, dark) in frames {
+            frame.stages.push(StageDesc {
+                kind: StageKind::Copy { from: TargetRef::Hdr.index(), to: SCENE_COPY.index() },
+                ..StageDesc::default()
+            });
+            let format = |hdr, target: TargetRef| match target {
+                TargetRef::Frame(i) => frame.resolved_layout([800, 600], true, hdr)[i as usize].0,
+                _ => unreachable!(),
+            };
+            for packed in [true, false] {
+                assert_eq!(frame.hdr_format_for_device(packed), Rgba8UnormSrgb, "{game}'s main target");
+            }
+            assert_eq!(format(Rgba8UnormSrgb, SCENE_COPY), Rgba8UnormSrgb, "{game}'s scene copy");
+            assert_eq!(format(Rgba8UnormSrgb, DARK_TARGET), dark, "{game}'s dark target");
+            assert_eq!(format(Rgba16Float, SCENE_COPY), Rgba16Float, "{game}, control");
+        }
+    }
 
     #[test]
     fn only_direct_scene_copies_take_the_packed_format() {

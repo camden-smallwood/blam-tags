@@ -7,8 +7,10 @@
 //! What `encoder` holds is submitted after each segment and each draw: every `run_frame` writes the uniform
 //! ring and records from offset 0.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use blam_sim::render_methods::render_method_types::Gen3Value;
 use crate::render::render::ModelGpuFrame;
 use crate::cache::ResourceCaches;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
@@ -21,6 +23,24 @@ use crate::render::render_stages::FrameDesc;
 use crate::render::render::FrameStats;
 use crate::render::render_stages::TargetRef;
 use crate::render::render::run_frame;
+
+/// The engine globals shared by materials in one bake. The resolver's frame,
+/// size and lighting settings must be fixed for the lifetime of this map;
+/// material-specific overrides are applied by the caller.
+pub(super) struct FrameUniforms<'a>(Option<HashMap<&'a str, Option<Gen3Value>>>);
+
+impl<'a> FrameUniforms<'a> {
+    pub(super) fn new(reuse: bool) -> Self {
+        Self(reuse.then(HashMap::new))
+    }
+
+    pub(super) fn value(&mut self, name: &'a str, resolve: impl FnOnce(&str) -> Option<Gen3Value>) -> Option<Gen3Value> {
+        match &mut self.0 {
+            Some(values) => values.entry(name).or_insert_with(|| resolve(name)).clone(),
+            None => resolve(name),
+        }
+    }
+}
 
 /// One thing the object view draws: a scene, the frame it draws in, and
 /// how its materials take each frame's values. A view draws its draws in
@@ -49,6 +69,11 @@ pub trait ObjectDraw: Send + Sync {
     fn frame_passes(&self, frame: &ModelGpuFrame, size: [u32; 2]) -> Vec<(usize, Arc<dyn FramePass>)> {
         let _ = (frame, size);
         Vec::new()
+    }
+    /// Locate additional passes in the exact stage sequence we will run.
+    /// Implementations that do not inspect the frame keep their usual path.
+    fn passes_for_frame(&self, frame: &ModelGpuFrame, size: [u32; 2], _desc: &FrameDesc) -> Vec<(usize, Arc<dyn FramePass>)> {
+        self.frame_passes(frame, size)
     }
     /// Its frame's bloom chains, which a snapshot builds once and holds
     /// (`effects::held_bloom`). None by default.
@@ -88,6 +113,7 @@ pub struct FramePassCx<'a> {
     pub frame: &'a ModelGpuFrame,
     desc: &'a FrameDesc,
     caches: &'a mut ResourceCaches,
+    total: &'a mut FrameStats,
 }
 
 impl FramePassCx<'_> {
@@ -117,6 +143,13 @@ impl FramePassCx<'_> {
     pub fn run_scene(&mut self, desc: &FrameDesc, scene: &Scene, visible: &VisibleSet) -> FrameStats {
         let stats = run_frame(self.gpu, desc, scene, visible, self.caches, self.view, self.encoder, self.targets);
         submit_through(self.gpu, self.encoder);
+        // An underlay belongs to the same presented image, even when the
+        // surrounding material and post passes are already built.
+        self.total.picture_held |= stats.picture_held;
+        self.total.draws_waiting += stats.draws_waiting;
+        self.total.waiting_pipelines += stats.waiting_pipelines;
+        self.total.waiting_textures += stats.waiting_textures;
+        self.total.waiting_screens += stats.waiting_screens;
         stats
     }
 }
@@ -178,7 +211,11 @@ pub fn run_draws(
     submit_through(gpu, encoder);
     for draw in draws {
         let mut desc = draw.frame_desc(frame, targets.size);
-        let mut passes = draw.frame_passes(frame, targets.size);
+        let mut passes = if crate::render::render::frame_caches_off("campaign_object_plan") {
+            draw.frame_passes(frame, targets.size)
+        } else {
+            draw.passes_for_frame(frame, targets.size, &desc)
+        };
         // A snapshot's held bloom, when one is drawing.
         crate::main::screenshot_bloom::apply(draw.bloom_sites(), &mut desc, &mut passes, targets.size);
         let stats = run_draw_frame(gpu, &**draw, &desc, &passes, frame, view, caches, encoder, targets);
@@ -191,9 +228,34 @@ pub fn run_draws(
 /// What `encoder` has recorded submitted, and a fresh encoder in its place
 /// for what follows (the caller's own commands, egui's pass).
 pub fn submit_through(gpu: &Gpu, encoder: &mut wgpu::CommandEncoder) {
+    submit_measured(gpu, encoder);
+}
+
+/// The viewport submits its own commands inside the host callback, before
+/// the application submits the UI. Keep those timings separate in tests.
+pub(crate) fn submit_measured(gpu: &Gpu, encoder: &mut wgpu::CommandEncoder) -> [u32; 4] {
     let fresh = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("object view") });
     let recorded = std::mem::replace(encoder, fresh);
-    gpu.queue.submit([recorded.finish()]);
+    #[cfg(any(test, feature = "test-support"))]
+    let clock = crate::render::render::PROFILE_CPU_CLOCK.get();
+    #[cfg(any(test, feature = "test-support"))]
+    let cpu_start = clock.map(|read| read());
+    #[cfg(any(test, feature = "test-support"))]
+    let start = std::time::Instant::now();
+    let command = recorded.finish();
+    #[cfg(any(test, feature = "test-support"))]
+    let finished = std::time::Instant::now();
+    #[cfg(any(test, feature = "test-support"))]
+    let cpu_finished = clock.map(|read| read());
+    gpu.queue.submit([command]);
+    #[cfg(any(test, feature = "test-support"))]
+    return [
+        (finished - start).as_micros() as u32, finished.elapsed().as_micros() as u32,
+        cpu_finished.zip(cpu_start).map_or(0, |(finish, start)| finish.saturating_sub(start) as u32),
+        cpu_finished.zip(clock).map_or(0, |(finish, read)| read().saturating_sub(finish) as u32),
+    ];
+    #[cfg(not(any(test, feature = "test-support")))]
+    [0; 4]
 }
 
 /// `desc`'s stages cut before each of `at` (clamped to the stage count,
@@ -253,7 +315,7 @@ fn run_draw_frame(
     let mut total = FrameStats::default();
     let encode_at = |k: usize, caches: &mut ResourceCaches, encoder: &mut wgpu::CommandEncoder, total: &mut FrameStats| {
         for (_, pass) in passes.iter().filter(|(at, _)| *at == k) {
-            let mut cx = FramePassCx { gpu, encoder: &mut *encoder, targets, view, frame, desc, caches: &mut *caches };
+            let mut cx = FramePassCx { gpu, encoder: &mut *encoder, targets, view, frame, desc, caches: &mut *caches, total };
             if let Err(why) = pass.encode(&mut cx) {
                 let why = format!("{}: {why}", draw.name());
                 if !total.errors.contains(&why) {
@@ -354,6 +416,8 @@ pub fn draw_object(
 pub fn add_stats(total: &mut FrameStats, stats: FrameStats) {
     total.stages += stats.stages;
     total.stages_skipped += stats.stages_skipped;
+    #[cfg(any(test, feature = "test-support"))]
+    { total.passes_joined += stats.passes_joined; }
     total.draws += stats.draws;
     total.instances += stats.instances;
     total.triangles += stats.triangles;
@@ -382,6 +446,22 @@ pub fn add_stats(total: &mut FrameStats, stats: FrameStats) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_uniforms_are_shared_only_within_one_bake() {
+        let mut first = FrameUniforms::new(true);
+        assert_eq!(first.value("light", |_| Some(Gen3Value::Integer(1))), Some(Gen3Value::Integer(1)));
+        assert_eq!(first.value("light", |_| panic!("resolved twice")), Some(Gen3Value::Integer(1)));
+        assert_eq!(first.value("unset", |_| None), None);
+        assert_eq!(first.value("unset", |_| panic!("resolved twice")), None);
+
+        let mut next = FrameUniforms::new(true);
+        assert_eq!(next.value("light", |_| Some(Gen3Value::Integer(2))), Some(Gen3Value::Integer(2)));
+
+        let mut uncached = FrameUniforms::new(false);
+        assert_eq!(uncached.value("light", |_| Some(Gen3Value::Integer(1))), Some(Gen3Value::Integer(1)));
+        assert_eq!(uncached.value("light", |_| Some(Gen3Value::Integer(2))), Some(Gen3Value::Integer(2)));
+    }
 
     /// Two draws' stats sum; an error both met is listed once; the pending
     /// pipelines are the last draw's (each frame's count is after it).

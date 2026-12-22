@@ -117,6 +117,10 @@ pub struct SoundPlayback {
     pub gain_variance_db: f32,
     /// `random pitch bounds` cents.
     pub random_pitch_bounds: (f32, f32),
+    /// `maximum bend per second`: how fast a playing loop's pitch may move,
+    /// cents per second; zero for no limit. Halo CE stores a ratio per
+    /// second, converted by its reader.
+    pub maximum_bend_per_second: f32,
     /// Cone: inner and outer angles (radians), outer gain dB.
     pub inner_cone_angle: f32,
     pub outer_cone_angle: f32,
@@ -210,6 +214,7 @@ impl Default for SoundPlayback {
             gain_base_db: 0.0,
             gain_variance_db: 0.0,
             random_pitch_bounds: (0.0, 0.0),
+            maximum_bend_per_second: 0.0,
             inner_cone_angle: 0.0,
             outer_cone_angle: 0.0,
             outer_cone_gain_db: 0.0,
@@ -275,12 +280,16 @@ pub struct SoundPitchRange {
     pub name: String,
     /// `natural pitch` cents.
     pub natural_pitch: f32,
-    /// `bend bounds` cents: the pitch window this range serves.
+    /// `bend bounds` cents, lower first: the pitch window this range serves.
     pub bend_bounds: (f32, f32),
-    /// `max gain pitch bounds` cents (Halo CE / Halo 2).
+    /// `max gain pitch bounds` (`full volume bounds`) cents, as stored. The
+    /// games overwrite it when the sound loads, from the neighboring
+    /// ranges ([`crate::sound::sound_pitch_ranges::runtime_bend`]).
     pub max_gain_pitch_bounds: (f32, f32),
-    /// `playback bend bounds` (Halo 3 on, tool-computed; zero in loose
-    /// tags, then derived from `bend_bounds`).
+    /// `playback bend bounds` (Halo 3 on) cents, as stored: what a loop's
+    /// played pitch is held to
+    /// ([`crate::sound::sound_pitch_ranges::played_pitch`]). Both zero: no
+    /// limit.
     pub playback_bend_bounds: (f32, f32),
     /// Halo CE `actual permutation count` (the rest are chained pieces);
     /// for later games the number of permutations.
@@ -1074,6 +1083,7 @@ pub(crate) fn read_playback(playback: &TagStruct<'_>) -> SoundPlayback {
         gain_base_db: number(playback, "gain base").unwrap_or(0.0),
         gain_variance_db: number(playback, "gain variance").unwrap_or(0.0),
         random_pitch_bounds: bounds(playback, "random pitch bounds").unwrap_or((0.0, 0.0)),
+        maximum_bend_per_second: number(playback, "maximum bend per second").filter(|v| v.is_finite()).unwrap_or(0.0),
         inner_cone_angle: inner,
         outer_cone_angle: outer,
         outer_cone_gain_db: number(playback, "outer cone gain").unwrap_or(0.0),
@@ -1111,6 +1121,13 @@ pub(crate) fn cents_i16(cents: f32) -> i16 {
     if cents.is_finite() { cents.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16 } else { 0 }
 }
 
+/// A pair with its lower value first. The pitch range postprocess sorts the
+/// bend bounds this way (Halo 2 tag_test `0x4E44D0`, Halo 3 Sapien
+/// `0x1404CE520`, ODST tag_test `0x14055FD20`, Reach Sapien `0x14054CA50`).
+pub(crate) fn sorted((a, b): (f32, f32)) -> (f32, f32) {
+    (a.min(b), a.max(b))
+}
+
 /// One pitch range's fields every game from Halo 2 on names alike: name,
 /// natural pitch, bend bounds, playback bend bounds and full-volume bounds
 /// (cents). Permutations are left to the caller.
@@ -1118,7 +1135,7 @@ pub(crate) fn pitch_range_header(range: &TagStruct<'_>) -> SoundPitchRange {
     SoundPitchRange {
         name: text(range, "name"),
         natural_pitch: number(range, "natural pitch").unwrap_or(0.0),
-        bend_bounds: bounds(range, "bend bounds").unwrap_or((0.0, 0.0)),
+        bend_bounds: sorted(bounds(range, "bend bounds").unwrap_or((0.0, 0.0))),
         max_gain_pitch_bounds: bounds(range, "full volume bounds").or_else(|| bounds(range, "max gain pitch bounds")).unwrap_or((0.0, 0.0)),
         playback_bend_bounds: bounds(range, "playback bend bounds").unwrap_or((0.0, 0.0)),
         actual_permutation_count: 0,

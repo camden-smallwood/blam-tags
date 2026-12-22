@@ -48,16 +48,14 @@ use crate::render::render_mesh::PartKind;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render::render_scene::Scene;
 use crate::render_methods::render_method_submit::VertexKind;
-#[cfg(test)]
-use crate::render::render_stages::StageDesc;
+use crate::render::render_stages::{FrameDesc, Select, StageDesc, StageView};
 #[cfg(test)]
 use crate::render::render_stages::DrawOrder;
 #[cfg(test)]
 use crate::render::render_stages::PassFilter;
 #[cfg(test)]
-use crate::render::render_stages::Select;
-#[cfg(test)]
 use crate::render::render_stages::StageKind;
+use crate::render::render_visibility::VisibleSet;
 
 // ---------------------------------------------------------------- tags
 
@@ -160,8 +158,8 @@ impl SortedEntry {
 
 /// An effect's material in a sorted transparent list ([module doc](self)).
 /// The list's stage may draw into more targets than the effect's own stage
-/// did: the pass writes the first `written` alone (`fs_particle` has one
-/// output), leaving the rest as they were.
+/// did: the pass writes the first `written` alone (as many as its game's
+/// effects do), leaving the rest as they were.
 pub struct SortedEffect {
     pub inner: Arc<dyn MaterialPasses>,
     pub entry: SortedEntry,
@@ -169,10 +167,17 @@ pub struct SortedEffect {
 }
 
 impl MaterialPasses for SortedEffect {
+    fn corner_stride(&self, entry: EntryName) -> Option<usize> {
+        self.inner.corner_stride(self.entry.map(entry)?)
+    }
+
     fn lod_biases(&self) -> Vec<(String, blam_sim::bitmaps::bitmap_images::LodBias)> {
         self.inner.lod_biases()
     }
 
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, blam_shade::interface::TextureKind)) {
+        self.inner.animated_images(visit);
+    }
 
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let mut pass = self.inner.pass(self.entry.map(entry)?, vertex)?;
@@ -290,8 +295,8 @@ impl ViewSorted {
     }
 
     /// Whether the view queues the element (Reach's patchy fog draws only
-    /// where `render_patchy_fog`'s checks pass): while not, no entry is
-    /// answered.
+    /// where `render_patchy_fog`'s checks pass): while not, the sorted
+    /// list's entry is not answered, nor any without [`Self::entry`].
     pub fn set_shown(&self, shown: bool) {
         self.shown.store(shown, Ordering::Relaxed);
     }
@@ -310,21 +315,49 @@ impl ViewSorted {
     }
 
     fn map(&self, entry: EntryName) -> Option<EntryName> {
-        if !self.shown.load(Ordering::Relaxed) {
+        let shown = self.shown.load(Ordering::Relaxed);
+        let Some(mapping) = self.entry else { return shown.then_some(entry) };
+        if entry == SORTED_PRELOAD {
+            return Some(mapping.own);
+        }
+        if entry == mapping.sorted && !shown {
             return None;
         }
-        match self.entry {
-            Some(mapping) => mapping.map(entry),
-            None => Some(entry),
-        }
+        mapping.map(entry)
     }
 }
 
+/// The loading pass's entry for the sorted list: a [`ViewSorted`] element
+/// answers it with its own pass whether or not the view queues it.
+pub(crate) const SORTED_PRELOAD: EntryName = EntryName("sorted_transparents_preload");
+
+/// `frame`'s sorted list (Reach's, Halo 4's) asking `elements`, scene
+/// instances of [`ViewSorted`] materials, for the passes a later view can
+/// queue: the list's own targets and state, so the same pipelines.
+pub(crate) fn sorted_preload_stage(frame: &FrameDesc, view: &View, elements: impl IntoIterator<Item = u32>) -> Option<StageDesc> {
+    let list = frame.stages.iter().find(|stage| stage.name == "transparents")?;
+    let instances: Vec<(u32, f32)> = elements.into_iter().map(|id| (id, 1.0)).collect();
+    (!instances.is_empty()).then(|| StageDesc {
+        // A hidden Fog layer takes these out of the list's own selection.
+        select: Select { tags: DrawableTags::PATCHY_FOG.union(DrawableTags::LIGHT_VOLUME), ..list.select },
+        entry: SORTED_PRELOAD,
+        view: Some(Arc::new(StageView { view: *view, visible: Some(VisibleSet { instances, objects: Vec::new() }), viewport: None })),
+        ..list.clone()
+    })
+}
+
 impl MaterialPasses for ViewSorted {
+    fn corner_stride(&self, entry: EntryName) -> Option<usize> {
+        self.inner.corner_stride(self.map(entry)?)
+    }
+
     fn lod_biases(&self) -> Vec<(String, blam_sim::bitmaps::bitmap_images::LodBias)> {
         self.inner.lod_biases()
     }
 
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, blam_shade::interface::TextureKind)) {
+        self.inner.animated_images(visit);
+    }
 
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         self.inner.pass(self.map(entry)?, vertex)
@@ -425,6 +458,93 @@ mod tests {
         assert!(sorted.pass(OWN, VertexKind::World).is_none(), "not twice");
     }
 
+    /// A material made from another lists that one's animated images, or
+    /// loading would miss the ones not yet shown.
+    #[test]
+    fn a_wrapped_material_still_lists_its_animated_images() {
+        use blam_shade::interface::TextureKind;
+        use crate::decorators::decorators::{ClockedDecorator, DecoratorClock};
+        use crate::render::render::LayerMaterial;
+        use crate::render::views::render_player_view::constant_texture;
+        struct Animated;
+        impl MaterialPasses for Animated {
+            fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
+                visit(constant_texture(TextureKind::D2, [1; 4]), TextureKind::D2);
+            }
+            fn pass(&self, _entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
+                None
+            }
+        }
+        let inner = || Arc::new(Animated) as Arc<dyn MaterialPasses>;
+        let plain = PlainMaterial::new([1.0; 4]).pass(MATERIAL, VertexKind::World).expect("the plain pass");
+        let wrapped: [(&str, Box<dyn MaterialPasses>); 4] = [
+            ("sorted effect", Box::new(SortedEffect { inner: inner(), entry: SortedEntry { sorted: SORTED, own: OWN }, written: 1 })),
+            ("view sorted", Box::new(ViewSorted::new(inner(), [0.0; 3], 0.0))),
+            ("layer", Box::new(LayerMaterial::new(inner(), plain.layout, SORTED, plain.state, OWN))),
+            ("decorator", Box::new(ClockedDecorator { inner: inner(), clock: Arc::new(DecoratorClock::new(None, false)) })),
+        ];
+        for (name, material) in wrapped {
+            let mut listed = Vec::new();
+            material.animated_images(&mut |texture, _| listed.push(texture.key));
+            assert_eq!(listed, [constant_texture(TextureKind::D2, [1; 4]).key], "{name}");
+        }
+    }
+
+    /// An element the view does not queue leaves the sorted list, yet the
+    /// loading pass still asks for the pipeline and textures it draws with
+    /// once queued, with its layer shown or hidden.
+    #[test]
+    fn an_element_not_queued_still_answers_the_loading_pass() {
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+        use crate::render::render::plan_frame;
+        use crate::render::render::tests::{cube, place};
+        use crate::render::render_stages::{TargetFormats, TargetRef, TargetSet};
+        use crate::render_methods::render_method_submit::{MaterialEntry, MaterialId};
+        let view = FlyingCamera { fov_y: 1.2, speed: 1.0, ..FlyingCamera::default() }.view([256, 144]);
+        let mut fog = ViewSorted::new(Arc::new(PlainMaterial::new([1.0; 4])), [0.0; 3], 0.0);
+        fog.entry = Some(SortedEntry { sorted: SORTED, own: MATERIAL });
+        let fog = Arc::new(fog);
+        let mut instance = place(0, IDENTITY_TRANSFORM, 0);
+        instance.tags = DrawableTags::PATCHY_FOG;
+        let scene = Scene {
+            materials: vec![MaterialEntry { passes: fog.clone() }],
+            meshes: vec![cube(MaterialId(0), PartKind::Transparent, 1.0)],
+            instances: vec![instance],
+            ..Default::default()
+        };
+        let visible = VisibleSet { instances: vec![(0, 1.0)], objects: Vec::new() };
+        let list = |tags| FrameDesc {
+            stages: vec![StageDesc {
+                name: "transparents",
+                kind: StageKind::Draw,
+                targets: TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
+                select: Select { tags, pass: PassFilter::Transparent },
+                entry: SORTED,
+                order: DrawOrder::BackToFront,
+                depth_read_only: true,
+                ..StageDesc::default()
+            }],
+            ..FrameDesc::default()
+        };
+        let keys = |frame: &FrameDesc| -> Vec<_> {
+            let plan = plan_frame(frame, &scene, &visible, &view, &TargetFormats::scene(frame));
+            plan.stages[0].batches.iter().map(|batch| batch.key.clone()).collect()
+        };
+        let shown = list(DrawableTags::PATCHY_FOG);
+        let queued = keys(&shown);
+        assert_eq!(queued.len(), 1);
+        fog.set_shown(false);
+        assert!(keys(&shown).is_empty(), "the view queues nothing");
+        for (layer, frame) in [("shown", shown), ("hidden", list(DrawableTags::PARTICLES))] {
+            let stage = sorted_preload_stage(&frame, &view, [0]).expect("the list's stage");
+            assert_eq!(fog.textures(stage.entry).len(), 1, "{layer}");
+            assert_eq!(keys(&FrameDesc { stages: vec![stage], ..FrameDesc::default() }), queued, "{layer}");
+        }
+        assert!(sorted_preload_stage(&FrameDesc::default(), &view, [0]).is_none(), "no list");
+        assert!(sorted_preload_stage(&list(DrawableTags::PATCHY_FOG), &view, []).is_none(), "nothing to queue");
+    }
+
     /// A transparent sort bias of −30 at 120 ahead, nearer than patchy
     /// fog's 100 by key (`z_sort` −90 against −100), still lies behind the
     /// plane the engine queues the fog with (`queue_patchy_fog`'s
@@ -444,6 +564,7 @@ mod tests {
         use crate::render::render_stages::StageKind;
         use crate::render::render_stages::TargetFormats;
         use crate::render::render_stages::TargetSet;
+        use crate::render::render::FRAME_PART_OFF;
         use crate::render::render::plan_frame;
         use crate::render::render::tests::cube;
         use crate::render::render::tests::place;
@@ -487,8 +608,13 @@ mod tests {
             let plan = plan_frame(&frame, &scene, &visible, &view, &TargetFormats::scene(&FrameDesc::default()));
             (0..plan.record_count()).map(|r| plan.record_instance(r)).collect()
         };
-        assert_eq!(order(true), vec![1, 0], "behind the fog's plane, the biased element draws first");
-        assert_eq!(order(false), vec![0, 1], "the control: as a point the fog sorts by key alone");
+        for off in [None, Some("campaign_sort")] {
+            let previous = FRAME_PART_OFF.replace(off);
+            let (as_plane, as_point) = (order(true), order(false));
+            FRAME_PART_OFF.set(previous);
+            assert_eq!(as_plane, vec![1, 0], "behind the fog's plane, the biased element draws first");
+            assert_eq!(as_point, vec![0, 1], "the control: as a point the fog sorts by key alone");
+        }
     }
 
     /// The queued plane sits at the distance the element was last queued

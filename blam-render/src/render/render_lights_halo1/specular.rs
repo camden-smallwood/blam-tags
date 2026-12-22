@@ -7,8 +7,9 @@
 //! - **Which lights** (`lights_render_specular` `0x7FC880`): every dynamic
 //!   light the scene kept (not black, a radius above 0) whose tag is not
 //!   `no specular`, gathering the structure surfaces in its sphere
-//!   ([`halo1_light_bounding_sphere`]) at its radius times the run-time
-//!   scale 2 ([`HALO1_SPECULAR_RADIUS_SCALE`], light +36), redrawn through
+//!   ([`halo1_light_bounding_sphere`](blam_sim::objects::object_attachments_halo1::halo1_light_bounding_sphere))
+//!   at its radius times the [runtime scale](blam_sim::objects::object_attachments_halo1::HALO1_SPECULAR_RADIUS_SCALE)
+//!   of 2 (light +36), redrawn through
 //!   `sub_894470` (`render_structure_specular_lights`).
 //! - **Per light** (`0x84D320`): its form. With no cone (`cos falloff` −1)
 //!   or no cube map, the point form: vertex stage
@@ -35,31 +36,29 @@
 //!   test above 0 (in the shader: `AlphaTest_Greater00`), depth EQUAL and not
 //!   written, culled CCW.
 //!
-//! As the diffuse pass (`dynamic_lights`), every light reaches every surface
-//! in its sphere (the game's `sub_7F9760` limits it to the clusters the
-//! sphere touches); lights made by effects are not here.
+//! As in the diffuse pass, each rendered view gathers the receivers using
+//! the current sphere and the light's partition (`sub_7F9760`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use blam_sim::objects::object_attachments_halo1::{
-    HALO1_SPECULAR_RADIUS_SCALE, halo1_light_bounding_sphere, halo1_specular_is_point, halo1_specular_light_constants, halo1_specular_spot_light_constants,
+    halo1_specular_is_point, halo1_specular_light_constants, halo1_specular_spot_light_constants,
 };
 use blam_tags::math::color_math::rgb_brightness_halo1;
 
 use crate::render::render_lights_halo1::LIGHT_PICK_KIND;
 use crate::render::render_lights_halo1::LIGHT_RECEIVER;
 use crate::render::render_lights_halo1::rasterizer_data_map;
+use super::light_is_active;
 use blam_sim::objects::lights_halo1::dynamic_light::CeDynamicLight;
 use crate::render_methods::render_method_submit_halo1::materials::clamp_bilinear;
 use crate::render_methods::render_method_submit_halo1::materials::image_texture;
 use crate::render_methods::render_method_submit_halo1::materials::put;
 use crate::render_methods::render_method_submit_halo1::materials::put_register;
 use crate::render_methods::render_method_submit_halo1::materials::solid;
-use crate::render::render_structure_halo1::receivers::GatheredPart;
-use crate::render::render_structure_halo1::receivers::gather;
-use crate::render::render_structure_halo1::receivers::place;
-use blam_sim::structures::structures_halo1::meets_sphere;
+use crate::render::render_structure_halo1::receivers::{ReceiverMesh, place};
+use crate::render::render_structure_halo1::surfaces::SurfaceGeometry;
 use crate::render::render_structure_halo1::CeEnvironmentLook;
 use crate::render::render_structure_halo1::CeLinkedPass;
 use crate::render::render_structure_halo1::CeStructureBuilder;
@@ -125,7 +124,7 @@ pub fn specular_multiplier(overbright: bool) -> f32 {
 /// light the scene drops (black, or no radius), which the pass's alpha test
 /// then drops pixel by pixel.
 pub fn specular_brightness(color: [f32; 3], radius: f32, surface: f32) -> f32 {
-    if radius <= 0.0 || color == [0.0; 3] { 0.0 } else { rgb_brightness_halo1(color) * surface }
+    if light_is_active(color, radius) { rgb_brightness_halo1(color) * surface } else { 0.0 }
 }
 
 /// The pass's state (`0x84D940`): DESTALPHA, ONE on RGB, depth EQUAL and not
@@ -214,10 +213,11 @@ impl CeSpecularReceiverMaterial {
         let radius = light.radius(time);
         let level = specular_brightness(light.color(time), radius, self.surface);
         let radius = radius.max(1e-4);
+        let place = light.place();
         let constants = if self.spot {
-            halo1_specular_spot_light_constants(light.position, light.forward, light.up, radius)
+            halo1_specular_spot_light_constants(place.position, place.forward, place.up, radius)
         } else {
-            halo1_specular_light_constants(light.position, radius)
+            halo1_specular_light_constants(place.position, radius)
         };
         for (k, row) in constants.iter().enumerate() {
             put(&mut bytes, block, "c", LIGHT_REGISTERS + k as u32, row);
@@ -248,41 +248,52 @@ impl MaterialPasses for CeSpecularReceiverMaterial {
 }
 
 /// The lights' specular receivers, placed.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CeSpecularReceivers {
     /// The receiver instances, drawn by the specular stage.
     pub instances: Vec<u32>,
-    /// Per light (of the ones given, `no specular` ones included): how many
-    /// structure triangles it redraws.
-    pub triangles: Vec<usize>,
     /// Per light: its receiver instances.
     pub per_light: Vec<Vec<u32>>,
+    /// Per light: the slots to fill with surfaces gathered for the view.
+    pub(crate) receiver_meshes: Vec<Option<ReceiverMesh>>,
     /// Lights in the spot form.
     pub spots: usize,
     pub notes: Vec<String>,
 }
 
-/// Every light's specular receivers into `scene` (module doc): per light
-/// that is not `no specular`, the opaque structure triangles in its sphere
-/// at twice its largest radius whose environment has a specular brightness,
-/// one receiver material per (light, environment).
-pub fn ce_place_specular_receivers(
+impl CeSpecularReceivers {
+    /// Add the receivers of the lights past the first `lights`, placed by
+    /// themselves.
+    pub(crate) fn append(&mut self, lights: usize, added: Self) {
+        self.instances.extend(added.instances);
+        self.per_light.resize_with(lights, Vec::new);
+        self.per_light.extend(added.per_light);
+        self.receiver_meshes.resize_with(lights, || None);
+        self.receiver_meshes.extend(added.receiver_meshes);
+        self.spots += added.spots;
+        self.notes.extend(added.notes);
+    }
+}
+
+/// Register receiver materials for specular lights and environments.
+pub(crate) fn ce_place_specular_receivers(
     builder: &mut CeStructureBuilder,
     part_scene: &mut Scene,
     structure_ids: &HashMap<u32, usize>,
     structure: &[Arc<CeStructureMaterial>],
-    structure_instances: u32,
+    geometry: Option<&SurfaceGeometry>,
     lights: &[Arc<CeDynamicLight>],
 ) -> CeSpecularReceivers {
     let mut out = CeSpecularReceivers::default();
+    let Some(geometry) = geometry else { return out };
     if lights.is_empty() {
         return out;
     }
     let mut attenuation: Option<Option<Arc<Image>>> = None;
     for light in lights {
-        if light.definition.no_specular {
-            out.triangles.push(0);
+        if !light.definition.dynamic || light.definition.no_specular {
             out.per_light.push(Vec::new());
+            out.receiver_meshes.push(None);
             continue;
         }
         let spot = !halo1_specular_is_point(&light.definition);
@@ -301,15 +312,11 @@ pub fn ce_place_specular_receivers(
                 .clone()
         };
         out.spots += usize::from(spot);
-        let (center, radius) = halo1_light_bounding_sphere(light.position, light.forward, HALO1_SPECULAR_RADIUS_SCALE * light.reach(), &light.definition);
-        let gathered = gather(part_scene, structure_instances, |corners| meets_sphere(corners, center, radius));
-        let mut placed: Vec<(GatheredPart, MaterialId)> = Vec::new();
-        let mut triangles = 0;
-        for g in gathered {
-            let Some(look) = structure_ids.get(&g.material.0).and_then(|&index| structure.get(index)).map(|m| &m.look) else { continue };
+        let materials: Vec<_> = geometry.opaque_materials().filter_map(|source| {
+            let look = &structure.get(*structure_ids.get(&source.0)?)?.look;
             // `0x84D510`: an environment with no specular brightness draws nothing.
             if look.specular.brightness <= 0.0 {
-                continue;
+                return None;
             }
             let (vertex, pixel, entry) = specular_files(spot, look.specular.mask);
             let linked = match builder.shaders.pass_entry(vertex, pixel, entry) {
@@ -319,19 +326,20 @@ pub fn ce_place_specular_receivers(
                     if !out.notes.contains(&note) {
                         out.notes.push(note);
                     }
-                    continue;
+                    return None;
                 }
             };
             let material = Arc::new(CeSpecularReceiverMaterial::new(linked, look, Arc::clone(light), spot, light_map.as_ref()));
             let id = MaterialId(part_scene.materials.len() as u32);
             part_scene.materials.push(MaterialEntry { passes: material });
-            triangles += g.indices.len() / 3;
-            placed.push((g, id));
+            Some((source, id))
+        }).collect();
+        let receiver = place(part_scene, geometry, materials, LIGHT_RECEIVER, LIGHT_PICK_KIND);
+        if let Some(mesh) = &receiver {
+            out.instances.push(mesh.instance);
         }
-        out.triangles.push(triangles);
-        let instances = place(part_scene, placed, LIGHT_RECEIVER, LIGHT_PICK_KIND);
-        out.instances.extend_from_slice(&instances);
-        out.per_light.push(instances);
+        out.per_light.push(receiver.iter().map(|mesh| mesh.instance).collect());
+        out.receiver_meshes.push(receiver);
     }
     out
 }

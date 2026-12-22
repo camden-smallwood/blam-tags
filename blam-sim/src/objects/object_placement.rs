@@ -124,18 +124,20 @@ use std::sync::Arc;
 use blam_tags::math::RealPoint3d;
 
 use crate::cubemaps::cubemap::{ClusterCubemaps, ObjectCubemap, cluster_at, nearest_cluster_cubemap};
-use crate::devices::devices::{DeviceRest, device_rest};
+use crate::devices::devices::{DeviceAnimation, DeviceRest, device_rest};
+use crate::game::game_time::STILL_TIME;
 use crate::geometry::geometry_sampling::Sh9Light;
 use blam_tags::math::real_math::BoundingSphere;
 use blam_tags::math::matrix_math::{IDENTITY_TRANSFORM, compose, affine_inverse, frame, transform_point};
 use crate::models::render_model_markers::skin_rows;
+use crate::objects::light_locations::LightOwner;
 use crate::objects::object_change_colors::{definition_change_colors, object_change_colors};
 use crate::objects::object_definitions::{Halo3ObjectDefinition, Halo3ObjectModel, ObjectTables, VariantChild, VariantObject};
 use crate::objects::object_types::{object_type_definitions, object_type_from_group_tag};
 use blam_tags::game::GameId;
-use crate::objects::object_functions::{DeviceRestValues, FunctionValues, halo3_rest_inputs};
+use crate::objects::object_functions::{DeviceRestValues, FunctionValues, halo3_rest_inputs, live::LiveObjects};
 use crate::objects::object_rest_pose::stored_poses;
-use crate::render::render_objects::{ObjectFade, object_fade};
+use crate::render::render_objects::{ObjectFade, object_fade, object_fades_from_itself};
 use crate::render::render_objects_static_lighting::{Halo3ObjectLight, casts_lightmap_shadow};
 use blam_tags::math::matrix_math::euler_basis;
 use crate::scenario::scenario_zone_state::Level;
@@ -144,6 +146,7 @@ use crate::tag_files::BackendTags;
 use crate::physics::collisions::BspPointQuery;
 use crate::scenario::scenario::{BspPolicy, ObjectIdSource, Placement, ScenarioModel, Symmetry};
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
+use crate::visibility::hidden_objects::HiddenObjects;
 use blam_tags::game::GameFamily;
 
 /// A placement's object type.
@@ -847,9 +850,9 @@ impl ObjectKinds {
 // - its dynamic cubemap: the nearest entry of the list of the cluster that
 //   holds its bounding-sphere centre (Ares `cubemaps/cubemap_sample.cpp:68`,
 //   G `sub_1802B6BC8`), blend 1 for a still view;
-// - its fade as numbers ([`ObjectFade`]), by its ultimate parent's model
-//   (`visibility_render_objects_compute_lod_transparency`, Ares
-//   `visibility_render_objects.cpp:299`);
+// - its fade as numbers ([`ObjectFade`]), by its ultimate parent's sphere
+//   and model (`visibility_render_objects_compute_lod_transparency`, Ares
+//   `visibility_render_objects.cpp:299`), from Reach on by its own;
 // - its stored pose, where the game keeps it (`object_rest_pose`).
 //
 // Sound scenery draws nothing and gets no record (2-h3-placed §1.6). After
@@ -906,7 +909,8 @@ pub struct LevelObject {
     /// Whether it casts a lightmap shadow (a root object only).
     pub casts_shadow: bool,
     pub cubemap: Option<ObjectCubemap>,
-    /// By its ultimate parent's model.
+    /// By its ultimate parent's sphere and model, or its own
+    /// ([`object_fades_from_itself`]).
     pub fade: ObjectFade,
     /// The pose stored with its placement, where the game keeps it
     /// ([`stored_pose_block`](crate::objects::object_rest_pose::stored_pose_block)): its
@@ -937,6 +941,14 @@ pub struct LevelObjects {
     /// The objects model variants created, after the placed ones.
     pub variant_children: Vec<VariantChild>,
     pub warnings: Vec<String>,
+    /// The objects the level's view leaves out, by index in
+    /// [`Self::objects`]; a clone of the list shares them.
+    pub hidden: HiddenObjects,
+    /// Those whose functions move as the level plays.
+    pub live: LiveObjects,
+    /// Whether each fades from its own sphere, not its root object's
+    /// ([`object_fades_from_itself`]).
+    pub own_fades: bool,
 }
 
 /// Bytes of one light in [`LevelObjects::lighting_buffer`].
@@ -968,6 +980,37 @@ impl LevelObjects {
         self.definitions.get(d as usize)
     }
 
+    /// The `Level::objects` index of the placed object that object `index`
+    /// came with: its own, or for one no placement made (a model variant's
+    /// child) that of the object it was made with, up the chain of parents;
+    /// `None` for a sky or a boid.
+    pub fn created_with(&self, mut index: usize) -> Option<u32> {
+        // Bounded, in case the parents form a loop.
+        for _ in 0..self.objects.len() {
+            let object = self.objects.get(index)?;
+            if object.created != u32::MAX {
+                return Some(object.created);
+            }
+            index = object.parent? as usize;
+        }
+        None
+    }
+
+    /// What a light attached to object `index` is located by where its own
+    /// point is in no cluster: the object's ultimate parent's
+    /// [`object_attached_sphere`](crate::objects::objects::object_attached_sphere)
+    /// and position.
+    pub fn light_owner(&self, index: usize) -> Option<LightOwner> {
+        let root_index = self.objects.get(index)?.root;
+        let root = self.objects.get(root_index as usize)?;
+        let descendants = self.objects.iter().enumerate().filter(|&(at, object)| object.root == root_index && at != root_index as usize);
+        let t = &root.transform;
+        Some(LightOwner {
+            sphere: crate::objects::objects::object_attached_sphere(&root.sphere, descendants.map(|(_, object)| object.sphere)),
+            position: [t[9], t[10], t[11]],
+        })
+    }
+
     /// The render model instance placements object `index`'s variant's
     /// instance group chooses ([`Halo3ObjectDefinition::variant_instances`]),
     /// as `model_select_initial_instances` sets the object's bitfield at its
@@ -997,36 +1040,87 @@ impl LevelObjects {
     /// `sub_1803463B0`): `""` and `one` 1 and on, `zero` 0, else its
     /// definition's functions with Halo 3's exporters
     /// ([`ObjectFunctions::at_rest`](crate::objects::object_functions::ObjectFunctions::at_rest)); a model variant's child (created with
-    /// its parent) asks the parent for a name it does not answer itself; an
-    /// object whose definition has no function block reads only the
-    /// constants. The value and whether it is on.
+    /// its parent) asks the parent for a name it does not answer itself, one
+    /// its own functions read too; an object whose definition has no
+    /// function block reads only the constants. What moves on its own
+    /// ([`Self::live`]: a periodic function, a turning gear, loose
+    /// equipment) reads as it is at `time`. The value and whether it is on.
     pub fn function_at_rest(&self, index: usize, name: &str, time: f32) -> (f32, bool) {
-        use crate::objects::object_functions::{DEEPEST_REST_PARENT, RestStep, rest_step};
-        let mut index = index;
-        // A child of a child asks on up (the shared step,
-        // `object_functions::rest_step`); the chain is capped as the
-        // children are.
-        for _ in 0..DEEPEST_REST_PARENT {
-            let functions = self.definition_of(index).and_then(|d| d.functions.as_deref());
-            let parent = self.variant_children.iter().find(|c| c.object as usize == index).map(|c| c.parent as usize);
-            match rest_step(functions, name, || self.rest_inputs(index), time, index as u32, parent.is_some()) {
-                RestStep::Value(value, on) => return (value, on),
-                RestStep::AskParent => index = parent.unwrap_or(index),
-            }
+        self.function_up(index, name, time, 0)
+    }
+
+    /// [`Self::function_at_rest`] as the level plays, `clock` seconds on its
+    /// clock: 0 is a still view's moment.
+    pub fn function_at(&self, index: usize, name: &str, clock: f32) -> (f32, bool) {
+        match self.live.get(index) {
+            Some(live) => live.value_at(name, clock),
+            None => self.function_at_rest(index, name, STILL_TIME),
         }
-        (0.0, false)
+    }
+
+    /// [`Self::function_values_at_rest`] as the level plays, `clock` seconds
+    /// on its clock.
+    pub fn function_values_at(&self, index: usize, extra: &[String], clock: f32) -> FunctionValues {
+        match self.live.get(index) {
+            Some(live) => live.values_with(extra, clock),
+            None => self.function_values_at_rest(index, extra, STILL_TIME),
+        }
+    }
+
+    /// The table with its [`Self::live`] functions found, no gear turning
+    /// yet.
+    fn with_live(mut self) -> Self {
+        self.find_live(&[]);
+        self
+    }
+
+    /// Find [`Self::live`] again, the gears turning as `turning` has them
+    /// (by object index).
+    pub fn find_live(&mut self, turning: &[Option<Arc<DeviceAnimation>>]) {
+        self.live = LiveObjects::of(self, turning);
+    }
+
+    /// The object whose model variant made object `index`, for a variant's
+    /// child: what it asks for a function it does not answer.
+    pub fn variant_parent(&self, index: usize) -> Option<usize> {
+        self.variant_children.iter().find(|c| c.object as usize == index).map(|c| c.parent as usize)
+    }
+
+    /// [`Self::function_at_rest`], `depth` parents up from the object first
+    /// asked: a child of a child asks on up (the shared
+    /// [`rest_value`](crate::objects::object_functions::rest_value)), capped
+    /// as the children are.
+    fn function_up(&self, index: usize, name: &str, time: f32, depth: usize) -> (f32, bool) {
+        use crate::objects::object_functions::{DEEPEST_REST_PARENT, ParentValue, rest_value};
+        if depth >= DEEPEST_REST_PARENT {
+            return (0.0, false);
+        }
+        if let Some(live) = self.live.get(index) {
+            return live.value_at(name, time - STILL_TIME);
+        }
+        let functions = self.definition_of(index).and_then(|d| d.functions.as_deref());
+        let parent = self.variant_parent(index);
+        let ask = |name: &str| parent.map_or((0.0, false), |parent| self.function_up(parent, name, time, depth + 1));
+        let parent_value: Option<ParentValue<'_>> = if parent.is_some() { Some(&ask) } else { None };
+        rest_value(functions, name, || self.rest_inputs(index), time, index as u32, parent_value)
     }
 
     /// Every name object `index`'s functions make or read, and `extra`, at
     /// rest, as its attachments' systems read them by name; a model
-    /// variant's child takes its parent's for `extra` names it does not
-    /// answer.
+    /// variant's child takes its parent's for the names it does not answer.
     pub fn function_values_at_rest(&self, index: usize, extra: &[String], time: f32) -> FunctionValues {
-        let mut values = self
-            .definition_of(index)
-            .and_then(|d| d.functions.as_deref())
-            .map(|f| f.values_at_rest(&self.rest_inputs(index), &[], time, index as u32))
-            .unwrap_or_default();
+        use crate::objects::object_functions::ParentValue;
+        let mut values = if let Some(live) = self.live.get(index) {
+            FunctionValues::clone(&live.values_at(time - STILL_TIME))
+        } else {
+            let parent = self.variant_parent(index);
+            let ask = |name: &str| parent.map_or((0.0, false), |parent| self.function_at_rest(parent, name, time));
+            let parent_value: Option<ParentValue<'_>> = if parent.is_some() { Some(&ask) } else { None };
+            self.definition_of(index)
+                .and_then(|d| d.functions.as_deref())
+                .map(|f| f.values_at_rest_under(&self.rest_inputs(index), &[], time, index as u32, parent_value))
+                .unwrap_or_default()
+        };
         for name in extra {
             values.insert(name.clone(), self.function_at_rest(index, name, time).0);
         }
@@ -1039,15 +1133,15 @@ impl LevelObjects {
         marker_world(&self.objects, &self.models, index, name)
     }
 
-    /// Object `index`'s space to the world's.
-    pub fn transform(&self, index: usize) -> Option<[f32; 12]> {
-        self.objects.get(index).map(|object| object.transform)
-    }
-
     /// Marker `name` of object `index` in the object's own space, as
     /// [`Self::marker_frame`] finds it.
     pub fn marker_local(&self, index: usize, name: &str) -> Option<[f32; 12]> {
         marker_local(&self.objects, &self.models, index, name)
+    }
+
+    /// Object `index`'s space to the world's.
+    pub fn transform(&self, index: usize) -> Option<[f32; 12]> {
+        self.objects.get(index).map(|object| object.transform)
     }
 }
 
@@ -1260,7 +1354,7 @@ fn build_objects(edited: ObjectsLevel<'_>, inputs: &Halo3ObjectInputs<'_>, p: &B
         object.casts_shadow =
             object.parent.is_none() && def.is_some_and(|d| casts_lightmap_shadow(object.kind, d.lightmap_shadow_mode, d.does_not_cast_shadow));
         let root_def = root_definition.and_then(|d| tables.definitions.get(d as usize));
-        object.fade = root_def.map_or(ObjectFade::Halo3 { begin: 0.0, disappear: 0.0 }, |d| object_fade(d.fade, d.reach_fade, m.game, &root_spheres[index]));
+        object.fade = placed_object_fade(m.game, (&object.sphere, def), (&root_spheres[index], root_def));
         // Its own model's detail distances cull its own parts (Reach).
         object.fade = crate::render::render_objects_reach::with_reach_details(object.fade, def.and_then(|d| d.reach_lod.as_ref()));
         let center = object.sphere.center;
@@ -1280,7 +1374,17 @@ fn build_objects(edited: ObjectsLevel<'_>, inputs: &Halo3ObjectInputs<'_>, p: &B
         lights,
         variant_children,
         warnings: tables.warnings,
+        own_fades: object_fades_from_itself(m.game),
+        ..LevelObjects::default()
     }
+    .with_live()
+}
+
+/// An object's fade, from the sphere and definition `game` measures it by
+/// ([`object_fades_from_itself`]): its `own`, or its `root` object's.
+fn placed_object_fade(game: GameId, own: (&BoundingSphere, Option<&Halo3ObjectDefinition>), root: (&BoundingSphere, Option<&Halo3ObjectDefinition>)) -> ObjectFade {
+    let (sphere, definition) = if object_fades_from_itself(game) { own } else { root };
+    definition.map_or(ObjectFade::Halo3 { root: *sphere, begin: 0.0, disappear: 0.0 }, |d| object_fade(d.fade, d.reach_fade, game, sphere))
 }
 
 /// A 3×4 row-major matrix as a column-major affine one.
@@ -1599,6 +1703,7 @@ impl LevelObjects {
                 *entry = *child;
             }
         }
+        self.live.splice(&single.live, family);
     }
 }
 
@@ -1668,6 +1773,7 @@ pub fn single_object(
             definitions: seed.definitions.clone(),
             models: seed.models.clone(),
             lights: seed.lights.clone(),
+            own_fades: seed.own_fades,
             ..LevelObjects::default()
         };
         return Ok(SingleObject { objects, object: None, family: Vec::new() });
@@ -1769,7 +1875,7 @@ pub fn single_object(
     let family = order.iter().map(|&(full, _)| full).collect();
     let LevelObjects { definitions, models, warnings, .. } = built;
     Ok(SingleObject {
-        objects: LevelObjects { objects, definitions, models, lights, variant_children, warnings },
+        objects: LevelObjects { objects, definitions, models, lights, variant_children, warnings, own_fades: seed.own_fades, ..LevelObjects::default() }.with_live(),
         object: Some(target as u32),
         family,
     })
@@ -1884,6 +1990,10 @@ mod tests {
             structure_seams: None,
             lightmap: None,
             global_lighting: None,
+            performance_throttles: None,
+            atmosphere_globals: None,
+            camera_effects: None,
+            level_digest: Default::default(),
             editor_folders: Vec::new(),
             merges: Default::default(),
             structure_meta: None,
@@ -2264,6 +2374,10 @@ mod tests {
             structure_seams: None,
             lightmap: None,
             global_lighting: None,
+            performance_throttles: None,
+            atmosphere_globals: None,
+            camera_effects: None,
+            level_digest: Default::default(),
             editor_folders: Vec::new(),
             merges: Default::default(),
             structure_meta: None,
@@ -2457,6 +2571,26 @@ mod level_object_tests {
         let word = |i: usize| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
         assert_eq!(word(0), DEFAULT_LIGHTPROBE[0][0], "constant 0 is (r0, g0, b0, 0)");
         assert_eq!((word(10 * 4 + 1), word(10 * 4 + 3)), (0.6, 1.0), "then (dominant direction, 1)");
+    }
+
+    /// Halo 3 and ODST fade all a root object carries by the root's sphere
+    /// and model; from Reach on a carried object goes by its own.
+    #[test]
+    fn a_carried_object_fades_by_what_its_game_measures() {
+        let at = |x: f32, radius: f32| BoundingSphere { center: [x, 0.0, 0.0], radius };
+        let (carrier, carried) = (at(0.0, 4.0), at(3.0, 0.5));
+        for (game, own) in [(GameId::Halo3, false), (GameId::Halo3Odst, false), (GameId::HaloReach, true), (GameId::Halo4, true), (GameId::Halo2Amp, true)] {
+            let reach_fade = game == GameId::HaloReach;
+            let definition = |fade: (f32, f32)| Halo3ObjectDefinition { fade, reach_fade, ..Default::default() };
+            let (hull, gun) = (definition((100.0, 120.0)), definition((20.0, 30.0)));
+            let made = |object: Option<&Halo3ObjectDefinition>| placed_object_fade(game, (&carried, object), (&carrier, Some(&hull)));
+            let by_root = object_fade((100.0, 120.0), reach_fade, game, &carrier);
+            let by_itself = object_fade((20.0, 30.0), reach_fade, game, &carried);
+            assert_ne!(by_root, by_itself, "{game:?}");
+            assert_eq!(made(Some(&gun)), if own { by_itself } else { by_root }, "{game:?}");
+            let unread = ObjectFade::Halo3 { root: carried, begin: 0.0, disappear: 0.0 };
+            assert_eq!(made(None), if own { unread } else { by_root }, "{game:?}: with no definition of its own");
+        }
     }
 
     #[test]
@@ -2680,5 +2814,12 @@ mod level_object_tests {
         assert_eq!(objects.function_at_rest(1, "can_blink", 2.0), (1.0, true), "its own unit part answers first");
         let values = objects.function_values_at_rest(1, &["lamp".to_owned()], 2.0);
         assert!((values["lamp"] - 0.7).abs() < 1e-6);
+        // What the child's own function is made from asks up too.
+        let mut own = halo3_test_functions(*b"vehi", 0, &[("one", "glow", 1.0)]);
+        own.functions[0].scale_by = "lamp".to_owned();
+        objects.definitions[1].functions = Some(std::sync::Arc::new(own));
+        assert!(near(objects.function_at_rest(1, "glow", 2.0), 0.7), "scaled by its parent's lamp");
+        assert!((objects.function_values_at_rest(1, &[], 2.0)["glow"] - 0.7).abs() < 1e-6);
+        assert_eq!(objects.function_at_rest(2, "glow", 2.0), (0.0, false), "control: a placed child has no lamp");
     }
 }

@@ -45,15 +45,16 @@ use std::sync::Arc;
 
 use blam_sim::objects::object_attachments_halo1::{HALO1_SHADOW_MAP_SIZE, Halo1ShadowMatrix, halo1_level_of_detail_pixels, halo1_shadow_color_sent};
 use blam_sim::render::render_objects_static_lighting_halo1::halo1_shadow_fade;
+use blam_tags::math::real_math::{Aabb, BoundingSphere};
 
 use crate::render_methods::render_method_submit_halo1::materials::clamp_bilinear;
 use crate::render_methods::render_method_submit_halo1::materials::image_texture;
 use crate::render_methods::render_method_submit_halo1::materials::put;
 use crate::render_methods::render_method_submit_halo1::materials::put_register;
 use crate::render_methods::render_method_submit_halo1::materials::solid;
-use crate::render::render_structure_halo1::receivers::gather;
-use crate::render::render_structure_halo1::receivers::place;
-use blam_sim::structures::structures_halo1::meets_box;
+use crate::render::render_structure_halo1::receiver_surfaces::ReceiverVolume;
+use crate::render::render_structure_halo1::receivers::{ReceiverMesh, place};
+use crate::render::render_structure_halo1::surfaces::SurfaceGeometry;
 use blam_sim::render::render_objects_static_lighting_halo1::dark_enough;
 use blam_sim::render::render_sky_halo1::CeSkyAnimation;
 use crate::render::render_structure_halo1::CeLinkedPass;
@@ -65,6 +66,7 @@ use crate::render::render_structure_halo1::by_slot;
 use crate::render::render_structure_halo1::put_view;
 use crate::render::render_structure_halo1::structure_layout;
 use blam_sim::bitmaps::bitmap_images::Image;
+use blam_sim::objects::object_edits::{ObjectEdit, ObjectEdits, ObjectMove};
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
@@ -388,10 +390,7 @@ impl CeShadowReceiverMaterial {
             },
         ];
         let textures = by_slot(&linked.interface, &units);
-        let mut block = vec![0u8; linked.block.size as usize];
-        for (k, row) in matrix.receiver_constants().iter().enumerate() {
-            put(&mut block, &linked.block, "c", SHADOW_REGISTERS + k as u32, row);
-        }
+        let block = Self::matrix_block(&linked, &matrix);
         let pass = PassRef {
             vertex: linked.vertex.id(),
             fragment: Some(linked.pixel.id()),
@@ -400,6 +399,27 @@ impl CeShadowReceiverMaterial {
             state: shadow_receive_state(),
         };
         Self { linked, pass, textures, block, matrix, shadow_color }
+    }
+
+    /// The pass's block with the caster's projection (c13 to c17).
+    fn matrix_block(linked: &CeLinkedPass, matrix: &Halo1ShadowMatrix) -> Vec<u8> {
+        let mut block = vec![0u8; linked.block.size as usize];
+        for (k, row) in matrix.receiver_constants().iter().enumerate() {
+            put(&mut block, &linked.block, "c", SHADOW_REGISTERS + k as u32, row);
+        }
+        block
+    }
+
+    /// The same shadow cast through `matrix`.
+    fn with_matrix(&self, matrix: Halo1ShadowMatrix) -> Self {
+        Self {
+            linked: Arc::clone(&self.linked),
+            pass: self.pass.clone(),
+            textures: self.textures.clone(),
+            block: Self::matrix_block(&self.linked, &matrix),
+            matrix,
+            shadow_color: self.shadow_color,
+        }
     }
 
     /// The caster's fade seen from `view` (0: no shadow this frame).
@@ -456,27 +476,122 @@ pub struct CasterInput {
 }
 
 /// One placed caster.
+#[derive(Clone)]
 pub struct CeShadowCaster {
     pub object: usize,
+    /// Its object's placement.
+    placement: [f32; 12],
     /// Its mirror instance (the map's only draw).
     pub mirror: u32,
     /// Its structure triangles' instances.
     pub receivers: Vec<u32>,
+    pub(crate) receiver: ReceiverMesh,
     pub material: Arc<CeShadowReceiverMaterial>,
-    pub triangles: usize,
+}
+
+impl CeShadowCaster {
+    pub(crate) fn volume(&self) -> ReceiverVolume {
+        shadow_volume(&self.material.matrix)
+    }
+
+    /// This caster after its object's move, its mirror and its material in
+    /// `scene` set to match. The shadow keeps falling along the light the
+    /// object has, which its own draws keep too.
+    fn moved(&self, scene: &mut Scene, by: &ObjectMove) -> Self {
+        let matrix = moved_matrix(&self.material.matrix, by);
+        let placement = by.transform(&self.placement);
+        let material = Arc::new(self.material.with_matrix(matrix));
+        // Every part of the receiver mesh draws the caster's one material.
+        let receiver = scene.instances.get(self.receiver.instance as usize).and_then(|instance| scene.meshes.get(instance.mesh.0 as usize));
+        let id = receiver.and_then(|mesh| mesh.desc.parts.first()).map(|part| part.material);
+        if let Some(entry) = id.and_then(|id| scene.materials.get_mut(id.0 as usize)) {
+            entry.passes = material.clone();
+        }
+        if let Some(mirror) = scene.instances.get_mut(self.mirror as usize) {
+            mirror.transform = shadow_projection(&matrix, &placement);
+        }
+        Self { placement, material, ..self.clone() }
+    }
+}
+
+/// The shadow camera `matrix` round the moved object: along the same light,
+/// as wide as the object is now.
+fn moved_matrix(matrix: &Halo1ShadowMatrix, by: &ObjectMove) -> Halo1ShadowMatrix {
+    let sphere = by.sphere(&BoundingSphere { center: matrix.position, radius: matrix.radius });
+    Halo1ShadowMatrix { position: sphere.center, radius: sphere.radius, ..*matrix }
+}
+
+fn shadow_volume(matrix: &Halo1ShadowMatrix) -> ReceiverVolume {
+    // Tag Test 0x830720 → 0x894360: the sphere for BSP splits and
+    // cluster discovery is independent of the oriented receiver box.
+    let axes = [matrix.up, matrix.forward, matrix.left];
+    let r = matrix.radius;
+    let lateral = |k: usize| matrix.forward[k].abs() + matrix.left[k].abs();
+    let low = |k: usize| -0.5 * matrix.up[k];
+    let high = |k: usize| 4.0 * matrix.up[k];
+    let planes = std::array::from_fn(|index| {
+        let axis = index / 2;
+        // Negate native's inward planes for the outward-plane test.
+        let n = axes[axis].map(|value| if index % 2 == 0 { -value } else { value });
+        let offset = [0.5, 4.0, 1.0, 1.0, 1.0, 1.0][index] * r;
+        let d = (0..3).map(|k| n[k] * matrix.position[k]).sum::<f32>() + offset;
+        [n[0], n[1], n[2], d]
+    });
+    ReceiverVolume {
+        sphere: BoundingSphere { center: matrix.position, radius: 4.0 * r },
+        bounds: Aabb {
+            min: std::array::from_fn(|k| {
+                let along = if k == 2 { high(k) } else { low(k).min(high(k)) };
+                matrix.position[k] + r * (along - lateral(k))
+            }),
+            max: std::array::from_fn(|k| {
+                let along = if k == 2 { low(k) } else { low(k).max(high(k)) };
+                matrix.position[k] + r * (along + lateral(k))
+            }),
+        },
+        planes: Some(planes),
+    }
 }
 
 /// Every caster's shadow, placed.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CeShadows {
     pub casters: Vec<CeShadowCaster>,
     pub blur: Option<ShaderStage>,
     pub notes: Vec<String>,
 }
 
+impl CeShadows {
+    /// These casters after `edits`, `scene` set to match; a gone object
+    /// casts none.
+    pub(crate) fn edited(&self, scene: &mut Scene, edits: &ObjectEdits) -> Self {
+        let casters = self
+            .casters
+            .iter()
+            .filter_map(|caster| match edits.of(u32::try_from(caster.object).ok()) {
+                Some(ObjectEdit::Moved(by)) => Some(caster.moved(scene, &by)),
+                Some(ObjectEdit::Gone) => None,
+                None => Some(caster.clone()),
+            })
+            .collect();
+        Self { casters, blur: self.blur.clone(), notes: self.notes.clone() }
+    }
+
+    /// Add the casters of objects an edit built, placed by themselves.
+    pub(crate) fn append(&mut self, added: Self) {
+        self.casters.extend(added.casters);
+        self.blur = self.blur.take().or(added.blur);
+        self.notes.extend(added.notes);
+    }
+}
+
 /// The casters' mirrors and receivers into `scene` (module doc).
-pub fn ce_place_shadows(builder: &mut CeStructureBuilder, scene: &mut Scene, structure_instances: u32, casters: Vec<CasterInput>) -> CeShadows {
+pub(crate) fn ce_place_shadows(builder: &mut CeStructureBuilder, scene: &mut Scene, geometry: Option<&SurfaceGeometry>, casters: Vec<CasterInput>) -> CeShadows {
     let mut out = CeShadows::default();
+    let Some(geometry) = geometry else { return out };
+    if geometry.opaque_materials().next().is_none() {
+        return out;
+    }
     let casters: Vec<CasterInput> = casters.into_iter().filter(|c| c.matrix.radius > 0.0 && dark_enough(c.shadow_color)).collect();
     if casters.is_empty() {
         return out;
@@ -498,17 +613,10 @@ pub fn ce_place_shadows(builder: &mut CeStructureBuilder, scene: &mut Scene, str
     out.blur = Some(shadow_blur_stage());
     for caster in casters {
         let m = caster.matrix;
-        let axes = [m.forward, m.left, m.up];
-        let (r, lower, upper) = (m.radius, [-m.radius, -m.radius, -0.5 * m.radius], [m.radius, m.radius, 4.0 * m.radius]);
-        let gathered = gather(scene, structure_instances, |corners| meets_box(corners, m.position, &axes, lower, upper));
-        let triangles: usize = gathered.iter().map(|g| g.indices.len() / 3).sum();
-        if r <= 0.0 || gathered.is_empty() {
-            continue;
-        }
         let material = Arc::new(CeShadowReceiverMaterial::new(Arc::clone(&linked), m, caster.shadow_color, corner_fade.as_ref()));
         let id = MaterialId(scene.materials.len() as u32);
         scene.materials.push(MaterialEntry { passes: material.clone() });
-        let receivers = place(scene, gathered.into_iter().map(|g| (g, id)).collect(), SHADOW_RECEIVER, SHADOW_PICK_KIND);
+        let Some(receiver) = place(scene, geometry, geometry.opaque_materials().map(|source| (source, id)), SHADOW_RECEIVER, SHADOW_PICK_KIND) else { continue };
         let mirror = scene.instances.len() as u32;
         scene.instances.push(crate::render::render_instance::Instance {
             mesh: caster.mirror_mesh,
@@ -520,7 +628,7 @@ pub fn ce_place_shadows(builder: &mut CeStructureBuilder, scene: &mut Scene, str
             tags: SHADOW_MIRROR,
             pick: crate::render::render_instance::PickId::new(SHADOW_PICK_KIND, mirror),
         });
-        out.casters.push(CeShadowCaster { object: caster.object, mirror, receivers, material, triangles });
+        out.casters.push(CeShadowCaster { object: caster.object, placement: caster.placement, mirror, receivers: vec![receiver.instance], receiver, material });
     }
     out
 }
@@ -605,6 +713,22 @@ mod tests {
         assert!((world[0] - mapped[0]).abs() > 1.0);
     }
 
+    /// A moved object's shadow camera goes with it along the same light, and
+    /// its mirror then lands in the map where it did before the move.
+    #[test]
+    fn a_moved_casters_map_holds_it_as_before() {
+        use blam_tags::math::matrix_math::{IDENTITY_TRANSFORM, transform_point, translation};
+        let m = Halo1ShadowMatrix::new([1.0, 0.0, 0.0], 0.5, [0.0, 0.6, -0.8]);
+        let by = ObjectMove(translation([7.0, -2.0, 3.0]));
+        let moved = moved_matrix(&m, &by);
+        assert_eq!((moved.position, moved.radius, moved.up), ([8.0, -2.0, 3.0], 0.5, m.up));
+        let local = [1.2, -0.1, 0.3];
+        let before = transform_point(&shadow_projection(&m, &IDENTITY_TRANSFORM), local);
+        let after = transform_point(&shadow_projection(&moved, &by.transform(&IDENTITY_TRANSFORM)), local);
+        assert!((0..2).all(|k| (before[k] - after[k]).abs() < 1e-5), "{before:?} vs {after:?}");
+        assert_eq!(shadow_volume(&moved).sphere.center, moved.position);
+    }
+
     /// The env pass multiplies the destination by one minus the source, on
     /// the lightmap pass's depth.
     #[test]
@@ -615,6 +739,26 @@ mod tests {
         assert_eq!(s.cull, STRUCTURE_CULL);
         let b = s.blend[0].state().expect("blended");
         assert_eq!((b.color.src_factor, b.color.dst_factor), (wgpu::BlendFactor::Zero, wgpu::BlendFactor::OneMinusSrc));
+    }
+
+    #[test]
+    fn receiver_volume_tests_the_shadow_box_in_world_space() {
+        let m = Halo1ShadowMatrix::new([2.0, 1.0, 3.0], 0.5, [0.6, 0.0, -0.8]);
+        let volume = shadow_volume(&m);
+        assert_eq!(volume.sphere.center, m.position);
+        assert_eq!(volume.sphere.radius, 2.0);
+        let point = |along: f32| std::array::from_fn(|k| m.position[k] + m.up[k] * along);
+        assert!(volume.meets_box(&Aabb::from_points([point(-0.24), point(1.99)])));
+        assert!(!volume.meets_box(&Aabb::from_points([point(-0.26)])));
+        assert!(!volume.meets_box(&Aabb::from_points([point(2.01)])));
+        for across in [-m.radius, m.radius] {
+            for along in [-0.5 * m.radius, 4.0 * m.radius] {
+                let corner: [f32; 3] = std::array::from_fn(|k| point(along)[k] + across * (m.forward[k] + m.left[k]));
+                for (k, coordinate) in corner.into_iter().enumerate() {
+                    assert!(coordinate >= volume.bounds.min[k] - 1e-6 && coordinate <= volume.bounds.max[k] + 1e-6);
+                }
+            }
+        }
     }
 
     /// The map and blur sources parse in naga.

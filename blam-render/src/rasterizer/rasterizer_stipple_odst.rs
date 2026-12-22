@@ -1,9 +1,10 @@
-//! ODST's instance fade: the `stipple` pre-pass and the stencil modes
-//! around it (1-odst-level.md section 4.2, read in ODST's
+//! ODST's instance and object fade: the `stipple` pre-pass and the stencil
+//! modes around it (1-odst-level.md section 4.2, read in ODST's
 //! `atlas_tag_test.exe`).
 //!
 //! Per faded instance part (`render_instance_mesh_part`, `0x1409403D0`):
-//! if `alpha_byte != 255` and the fade pass is on (from the start of the
+//! a zero `alpha_byte` skips the part. Otherwise, if `alpha_byte != 255`
+//! and the fade pass is on (from the start of the
 //! view to the end of static lighting, `rasterizer_stipple_set_fade_pass_enabled`
 //! `0x140999F10`), colour writes off, `stipple_threshold = (alpha >> 3) /
 //! 255`, stencil mode 21, draw entry 18 `stipple`; then the real pass in
@@ -12,19 +13,24 @@
 //! threshold` (the dither is `rasterizer_globals` default bitmap 9, bound at
 //! slot 19 by `rasterizer_stipple_initialize` `0x140999F70`).
 //!
+//! An object's context does the same with the object's alpha (ODST Sapien
+//! `0x1408D2880`), every part through the pre-pass and then every part
+//! through the draw. The pre-pass writes depth as the draw does (only the
+//! colour writes and the stencil change, `0x1408E4B20`), so pairing part by
+//! part keeps the same pixels. Its albedo decals find bit 0 consumed by that
+//! draw and no `stipple` entry of their own (`0x1408D26C0`), so a faded
+//! object shows none.
+//!
 //! Halo 3 MCC differs (Ares `rasterizer/rasterizer_stipple.cpp`): six
 //! full-screen passes write an 8×8 dither into stencil bits 0–5 once per
 //! frame, and each part tests `stencil_mode_object_rendering` with
 //! `flags + (alpha >> 3)`. ODST's binary replaced that with the pre-pass.
 //!
-//! The renderer draws a stage's parts in batches, not part by part, so the
-//! level frame here draws the pre-pass of every faded instance, then their
-//! real passes ([`insert_stipple_stages`]): exact while faded instances do
-//! not overlap on screen (an overlap lets one's pre-pass open the other's
-//! holes) [inferred: the engine interleaves per part; faded instances are
-//! the few in the 30–36 pixel band].
+//! Each faded part's prepass and colour draw are adjacent in one render
+//! pass. Otherwise overlapping parts can borrow or consume each other's
+//! stencil bit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::rasterizer::rasterizer_shader_definitions_odst::OdstShaders;
@@ -36,6 +42,8 @@ use crate::render::views::render_player_view::ALBEDO;
 use crate::render::views::render_player_view::BlockValue;
 use crate::render::views::render_player_view::BitmapSource;
 use crate::render::views::render_player_view::Halo3LevelState;
+use crate::render::views::render_player_view::LevelSource;
+use crate::render::views::render_player_view::OBJECT_ALBEDO_DECALS_STAGE;
 use crate::render::views::render_player_view::STATIC_LIGHTING;
 use crate::render::views::render_player_view::constant_texture;
 use crate::render::views::render_player_view::halo3_global;
@@ -47,7 +55,6 @@ use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_states::StencilKey;
 use crate::rasterizer::rasterizer_states::VertexLayoutId;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
-use crate::render::render_visibility::instance_sphere;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render_methods::render_method_submit::SortLayer;
@@ -57,6 +64,8 @@ use crate::render_methods::render_method_submit::MaterialPasses;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_visibility::VisibleSet;
+use crate::render::render_mesh::PartKind;
+use crate::render::render_scene::Scene;
 use crate::render::render_stages::DrawOrder;
 use crate::render::render_stages::FrameDesc;
 use crate::render::render_stages::StageDesc;
@@ -109,7 +118,7 @@ pub fn stencil_mode(mode: OdstStencilMode) -> StencilKey {
     StencilKey::new(&wgpu::StencilState { front: face, back: face, read_mask: read, write_mask: write })
 }
 
-/// The reference the pre-pass stage sets (mode 21 writes 1).
+/// The reference the stencil draw sets (mode 21 writes 1).
 pub const STIPPLE_REFERENCE: u32 = 1;
 
 /// `alpha_byte = alpha × 255` (`compute_instance_alpha`, Ares
@@ -118,14 +127,25 @@ pub fn fade_byte(alpha: f32) -> u8 {
     (alpha.clamp(0.0, 1.0) * 255.0) as u8
 }
 
-/// Whether a part of fade byte `byte` takes the pre-pass (`alpha != 255`).
+/// Whether a visible part of fade byte `byte` takes the pre-pass.
 pub fn is_faded(byte: u8) -> bool {
-    byte != 255
+    byte != 0 && byte != 255
 }
 
 /// `stipple_threshold = (alpha >> 3) / 255`.
 pub fn stipple_threshold(byte: u8) -> f32 {
     f32::from(byte >> 3) / 255.0
+}
+
+/// Supply the collected fade after relaying the material's albedo values.
+pub(crate) fn write_collected_threshold(bytes: &mut [u8], interface: Option<&WgpuInterface>, fade: u8) {
+    use blam_sim::render_methods::render_method_types::Gen3Value;
+    use crate::render_methods::render_method_submit::{MemberValue, write_member};
+
+    if let Some(member) = interface.and_then(|i| i.block.as_ref()).and_then(|b| b.members.iter().find(|m| m.name == "stipple_threshold")) {
+        let value = MemberValue::Value(Gen3Value::Floats([stipple_threshold(fade), 0.0, 0.0, 0.0]));
+        write_member(bytes, member, &value);
+    }
 }
 
 /// `stipple_test`: the pixel survives where the dither texel is at most
@@ -135,18 +155,23 @@ pub fn stipple_keeps(dither: f32, threshold: f32) -> bool {
     threshold - dither >= 0.0
 }
 
-/// The fade of a draw's instance as the visibility pass computed it:
-/// the instance's own rule from the draw's view.
-pub fn draw_alpha(draw: &DrawContext<'_>) -> f32 {
-    let Some(instance) = draw.scene.instances.get(draw.instance as usize) else { return 1.0 };
-    instance_sphere(draw.scene, draw.instance).map_or(1.0, |sphere| instance.fade.alpha(draw.view, &sphere))
-}
-
 /// The dither bitmap: `rasterizer_globals` `default bitmaps[9]`
 /// (`dither_pattern2` in the kit).
 pub fn dither_bitmap_path(root: blam_tags::TagStruct<'_>) -> Option<String> {
     let block = root.field("default bitmaps")?.as_block()?;
     block.element(9)?.read_tag_ref_path("default bitmaps")
+}
+
+/// `source`'s dither, or why it has none: its faded parts then draw whole.
+pub(crate) fn level_dither(source: &LevelSource) -> Result<MaterialTexture, String> {
+    let globals = source.tags().read_tag("rasterizer_globals", "globals\\rasterizer_globals").map_err(|error| format!("rasterizer_globals: {error:?}"))?;
+    let path = dither_bitmap_path(globals.root()).ok_or("no dither bitmap (default bitmaps[9]); faded instances and objects draw whole")?;
+    Ok(dither_texture(&source.tag_source(), &path))
+}
+
+/// Whether a pass's texture `name` is the dither.
+pub(crate) fn is_dither(name: &str) -> bool {
+    name.trim_start_matches("GlobalTexture_") == "stipple_texture"
 }
 
 /// The dither as the pre-pass binds it (read with `Load`, so the sampler
@@ -244,7 +269,7 @@ pub fn relay_block(to: &mut [u8], to_interface: &WgpuInterface, from: &[u8], fro
 /// the `stipple` pre-pass beside them.
 ///
 /// - [`STIPPLE`]: the pre-pass, its block the inner albedo block's values
-///   by name plus `stipple_threshold` from the draw's fade, its textures
+///   by name (the executor supplies `stipple_threshold`), its textures
 ///   the inner albedo's by name plus the dither at `stipple_texture`.
 /// - [`ALBEDO`] / [`STATIC_LIGHTING`]: the inner passes in mode 23.
 /// - [`ALBEDO_FADED`] / [`STATIC_LIGHTING_FADED`]: the same passes in mode 22.
@@ -283,6 +308,10 @@ impl OdstEntries {
 }
 
 impl MaterialPasses for OdstEntries {
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, blam_shade::interface::TextureKind)) {
+        self.inner.animated_images(visit);
+    }
+
     fn lod_biases(&self) -> Vec<(String, blam_sim::bitmaps::bitmap_images::LodBias)> {
         self.inner.lod_biases()
     }
@@ -318,10 +347,8 @@ impl MaterialPasses for OdstEntries {
             return self.inner.draw_block(Self::base(entry), draw);
         }
         let interface = draw.pass.interface.as_deref()?;
-        let threshold = stipple_threshold(fade_byte(draw_alpha(draw)));
         let globals = self.state.view();
         let mut bytes = write_block(interface, |name| match name {
-            "stipple_threshold" => Some(BlockValue::vec4([threshold, 0.0, 0.0, 0.0])),
             "Nodes" => Some(BlockValue::Floats(node_rows(&draw.scene.placed(draw.instance).unwrap_or(IDENTITY_TRANSFORM)).to_vec())),
             _ => halo3_global(name, draw.view, &globals),
         });
@@ -349,7 +376,7 @@ impl MaterialPasses for OdstEntries {
             .textures
             .iter()
             .map(|texture| {
-                if texture.name.trim_start_matches("GlobalTexture_") == "stipple_texture" {
+                if is_dither(&texture.name) {
                     return self.dither.clone();
                 }
                 inner_names
@@ -382,20 +409,82 @@ impl MaterialPasses for OdstEntries {
     }
 }
 
+/// The drawables that fade through the pre-pass.
+const FADING: DrawableTags = DrawableTags::INSTANCE.union(DrawableTags::OBJECT);
+
 /// A frame's visible set split by the fade rule: instances whose fade byte
-/// is 255 (and every object) draw whole; the rest take the pre-pass.
+/// is 255 draw whole; bytes 1–254 take the pre-pass.
 #[derive(Debug, Clone, Default)]
 pub struct StippleSets {
     pub whole: VisibleSet,
     pub faded: VisibleSet,
+    omitted_zero: bool,
 }
 
 impl StippleSets {
     pub fn split(visible: &VisibleSet) -> Self {
-        let (faded, whole): (Vec<_>, Vec<_>) = visible.instances.iter().copied().partition(|(_, alpha)| is_faded(fade_byte(*alpha)));
+        let mut sets = Self::default();
+        sets.whole.objects.clone_from(&visible.objects);
+        for &(id, alpha) in &visible.instances {
+            match fade_byte(alpha) {
+                // Atlas `render_instance_mesh_part` (0x1409403D0) rejects
+                // byte 0 before either draw, even if the float was positive.
+                0 => sets.omitted_zero = true,
+                255 => sets.whole.instances.push((id, alpha)),
+                _ => sets.faded.instances.push((id, alpha)),
+            }
+        }
+        sets
+    }
+
+    /// The loading card submits the normal opaque passes for every candidate.
+    /// Also ask for the faded pair on each covered BSP and object mesh: the
+    /// first heading that found a placement cannot predict which variant the
+    /// next turn uses.
+    pub fn for_preload(scene: &Scene, visible: &VisibleSet) -> Self {
+        let mut meshes = HashSet::new();
+        let faded = visible.instances.iter().filter_map(|&(id, _)| {
+            let instance = scene.instances.get(id as usize)?;
+            if !instance.tags.intersects(FADING) || !meshes.insert(instance.mesh) {
+                return None;
+            }
+            let mesh = scene.meshes.get(instance.mesh.0 as usize)?;
+            mesh.desc.parts.iter().any(|part| part.kind == PartKind::Opaque).then_some((id, 0.5))
+        }).collect();
         Self {
-            whole: VisibleSet { instances: whole, objects: visible.objects.clone() },
+            whole: visible.clone(),
             faded: VisibleSet { instances: faded, objects: Vec::new() },
+            omitted_zero: false,
+        }
+    }
+}
+
+/// A portal turn can reveal an opaque material outside every sampled
+/// frustum. Add representatives for bindings the heading union did not
+/// cover. `shown` must use the loading card's layer filter.
+pub fn extend_warm_opaque(scene: &Scene, visible: &mut VisibleSet, mut shown: impl FnMut(u32) -> bool) {
+    let eligible = DrawableTags::STRUCTURE.union(DrawableTags::INSTANCE).union(DrawableTags::OBJECT);
+    let mut seen = HashSet::new();
+    let mut adds_opaque = |id: u32| {
+        let instance = &scene.instances[id as usize];
+        if !instance.tags.intersects(eligible) || instance.tags.intersects(DrawableTags::RIG) {
+            return false;
+        }
+        let Some(mesh) = scene.meshes.get(instance.mesh.0 as usize) else { return false };
+        let layout = mesh.desc.layout_id();
+        let cube = instance.cluster.map(|(bsp, _)| (bsp, instance.cubemap));
+        let mut added = false;
+        for part in mesh.desc.parts.iter().filter(|part| part.kind == PartKind::Opaque) {
+            added |= seen.insert((instance.tags.0, layout, part.material, cube));
+        }
+        added
+    };
+    for &(id, _) in &visible.instances {
+        adds_opaque(id);
+    }
+    for id in 0..scene.instances.len() as u32 {
+        if shown(id) && adds_opaque(id) {
+            visible.instances.push((id, 1.0));
         }
     }
 }
@@ -404,28 +493,36 @@ impl StippleSets {
 const ALBEDO_STAGE: &str = "halo3 albedo";
 const STATIC_LIGHTING_STAGE: &str = "halo3 static lighting";
 
-/// The fade put into `frame` (a Halo 3 level frame) for `view`: the albedo
-/// and static lighting stages draw `sets.whole`; each is preceded by a
-/// pre-pass stage over `sets.faded` ([`STIPPLE`], depth only, reference 1)
-/// and followed by the faded instances' own pass ([`ALBEDO_FADED`],
-/// [`STATIC_LIGHTING_FADED`]). With nothing faded the frame is unchanged.
-/// Returns how many stages were added.
+/// The albedo and static lighting stages draw `sets.whole`, and so do the
+/// objects' albedo decals: a faded object's have no pre-pass of their own.
+/// Each faded stage records an adjacent stencil/colour pair for each part
+/// in one render pass. Its preceding prepass descriptor is logical only.
+/// Returns how many descriptors were added.
 pub fn insert_stipple_stages(frame: &mut FrameDesc, view: &View, sets: &StippleSets) -> usize {
-    if sets.faded.instances.is_empty() {
+    let has_faded = !sets.faded.instances.is_empty();
+    if !has_faded && !sets.omitted_zero {
         return 0;
     }
     let own = |visible: &VisibleSet| Some(Arc::new(StageView { view: *view, visible: Some(visible.clone()), viewport: None }));
+    if let Some(decals) = frame.stages.iter_mut().find(|stage| stage.name == OBJECT_ALBEDO_DECALS_STAGE) {
+        decals.view = own(&sets.whole);
+    }
     let mut added = 0;
     for (name, faded_entry, pre_name, faded_name) in [
         (ALBEDO_STAGE, ALBEDO_FADED, "odst stipple (albedo)", "odst albedo (faded)"),
         (STATIC_LIGHTING_STAGE, STATIC_LIGHTING_FADED, "odst stipple (static lighting)", "odst static lighting (faded)"),
     ] {
         let Some(at) = frame.stages.iter().position(|s| s.name == name) else { continue };
-        let main = frame.stages[at].clone();
         frame.stages[at].view = own(&sets.whole);
-        let faded_select = crate::render::render_stages::Select { tags: DrawableTags::INSTANCE, ..main.select };
+        if !has_faded {
+            continue;
+        }
+        let main = frame.stages[at].clone();
+        let faded_select = crate::render::render_stages::Select { tags: FADING, ..main.select };
         let pre = StageDesc {
             name: pre_name,
+            kind: crate::render::render_stages::StageKind::OdstStipplePrepass,
+            depth_read_only: false,
             targets: TargetSet { color: Vec::new(), depth: main.targets.depth, inputs: Vec::new() },
             clear: None,
             select: faded_select,
@@ -434,10 +531,15 @@ pub fn insert_stipple_stages(frame: &mut FrameDesc, view: &View, sets: &StippleS
             state_override: None,
             stencil_reference: STIPPLE_REFERENCE,
             view: own(&sets.faded),
-            ..main.clone()
+            ..main
         };
         let faded = StageDesc {
             name: faded_name,
+            kind: crate::render::render_stages::StageKind::OdstStipplePairs,
+            // Static lighting keeps the albedo depth (its pipeline has
+            // depth writes off), but each Atlas pair still has to write
+            // and consume bit 0. A read-only attachment locks both aspects.
+            depth_read_only: false,
             clear: None,
             select: faded_select,
             entry: faded_entry,
@@ -495,10 +597,27 @@ mod tests {
         assert_eq!(stipple_threshold(7), 0.0);
         assert!(stipple_keeps(15.0 / 255.0, stipple_threshold(127)));
         assert!(!stipple_keeps(16.0 / 255.0, stipple_threshold(127)));
-        // A dither of 0..63/255 over an 8×8 tile (any permutation): half
-        // faded keeps 16 of 64 texels with values 0..15.
-        let kept = (0..64).filter(|v| stipple_keeps(*v as f32 / 255.0, stipple_threshold(127))).count();
-        assert_eq!(kept, 16);
+        assert!(!is_faded(0) && is_faded(1));
+    }
+
+    #[test]
+    fn kit_odst_stipple_zero_threshold_still_keeps_two_pixels() {
+        use blam_sim::tag_files::test_kits::{kit_root, kit_source_at};
+        use blam_tags::game::GameId;
+
+        let Some(root) = kit_root(GameId::Halo3Odst) else { return };
+        let source = kit_source_at(&root, GameId::Halo3Odst);
+        let reader = crate::host::loader(&crate::host::test_host(), &source);
+        let globals = reader.load(r"globals\rasterizer_globals", "rasterizer_globals", *b"rasg").unwrap();
+        let path = dither_bitmap_path(globals.root()).unwrap();
+        let bitmap = reader.load(&path, "bitmap", *b"bitm").unwrap();
+        let pixels = bitmap.root().field("processed pixel data").unwrap().as_data().unwrap();
+        assert_eq!(pixels.len(), 8 * 8 * 4);
+        // The kit's linear A8R8G8B8 tile has values 0–31 twice each.
+        let kept = |fade| pixels.as_chunks::<4>().0.iter().filter(|p| stipple_keeps(f32::from(p[2]) / 255.0, stipple_threshold(fade))).count();
+        assert_eq!(kept(0), 2, "zero must be skipped by the draw, not left to the shader");
+        assert_eq!(kept(1), 2, "a byte of one still legitimately draws two pixels");
+        assert_eq!(kept(127), 32);
     }
 
     fn member(name: &str, ty: ValueType, offset: u32, stride: u32, count: u32) -> UniformMember {
@@ -542,6 +661,17 @@ mod tests {
         assert_eq!(&to[80..88], &[0; 8], "another shape is not copied");
     }
 
+    #[test]
+    fn collected_fade_writes_stipple_threshold_without_changing_other_uniforms() {
+        let interface = interface(vec![member("stipple_threshold", ValueType::Vec4, 16, 1, 1)], 48);
+        let mut bytes = [0x5a; 48];
+        write_collected_threshold(&mut bytes, Some(&interface), fade_byte(0.75));
+        assert_eq!(&bytes[16..20], &(23.0f32 / 255.0).to_le_bytes());
+        assert_eq!(&bytes[20..32], &[0; 12]);
+        assert_eq!(&bytes[..16], &[0x5a; 16]);
+        assert_eq!(&bytes[32..], &[0x5a; 16]);
+    }
+
     fn view() -> View {
         let position = [0.0, 0.0, 0.0];
         let forward = [1.0, 0.0, 0.0];
@@ -566,10 +696,9 @@ mod tests {
         }
     }
 
-    /// The split keeps byte-255 instances and every object whole; the
-    /// frame gains a pre-pass before and a faded pass after each of the two
-    /// stages, each drawing its own set; with nothing faded it is unchanged
-    /// (the control).
+    /// The split keeps byte-255 instances whole; the frame gains a pre-pass
+    /// before and a faded pass after each of the two stages, each drawing
+    /// its own set; with nothing faded it is unchanged (the control).
     #[test]
     fn faded_instances_get_their_own_stages() {
         let visible = VisibleSet { instances: vec![(0, 1.0), (1, 0.5), (2, 0.9999)], objects: vec![7] };
@@ -577,7 +706,10 @@ mod tests {
         assert_eq!(sets.whole.instances, vec![(0, 1.0)]);
         assert_eq!(sets.faded.instances.iter().map(|i| i.0).collect::<Vec<_>>(), vec![1, 2]);
         assert_eq!(sets.whole.objects, vec![7]);
-        let mut frame = FrameDesc { stages: vec![stage("halo3 clear"), stage(ALBEDO_STAGE), stage(STATIC_LIGHTING_STAGE), stage("halo3 transparents")], ..FrameDesc::default() };
+        let mut frame = FrameDesc {
+            stages: vec![stage("halo3 clear"), stage(ALBEDO_STAGE), stage(OBJECT_ALBEDO_DECALS_STAGE), stage(STATIC_LIGHTING_STAGE), stage("halo3 transparents")],
+            ..FrameDesc::default()
+        };
         let unchanged = frame.clone();
         assert_eq!(insert_stipple_stages(&mut frame.clone(), &view(), &StippleSets::split(&VisibleSet { instances: vec![(0, 1.0)], objects: vec![] })), 0);
         assert_eq!(insert_stipple_stages(&mut frame, &view(), &sets), 4);
@@ -589,6 +721,7 @@ mod tests {
                 "odst stipple (albedo)",
                 ALBEDO_STAGE,
                 "odst albedo (faded)",
+                OBJECT_ALBEDO_DECALS_STAGE,
                 "odst stipple (static lighting)",
                 STATIC_LIGHTING_STAGE,
                 "odst static lighting (faded)",
@@ -601,7 +734,101 @@ mod tests {
         assert_eq!(pre.view.as_ref().unwrap().visible.as_ref().unwrap().instances.len(), 2);
         assert_eq!(frame.stages[2].view.as_ref().unwrap().visible.as_ref().unwrap().instances, vec![(0, 1.0)]);
         assert_eq!(frame.stages[3].entry, ALBEDO_FADED);
-        assert_eq!(frame.stages[6].entry, STATIC_LIGHTING_FADED);
+        assert_eq!(frame.stages[4].view.as_ref().unwrap().visible.as_ref().unwrap().instances, vec![(0, 1.0)], "a faded object shows no albedo decal");
+        assert_eq!(frame.stages[7].entry, STATIC_LIGHTING_FADED);
+        for faded in [1, 3, 5, 7] {
+            let tags = frame.stages[faded].select.tags;
+            assert!(tags.intersects(DrawableTags::OBJECT) && tags.intersects(DrawableTags::INSTANCE), "objects dissolve as placed instances do");
+            assert!(!tags.intersects(DrawableTags::STRUCTURE), "a cluster never fades");
+        }
+        assert!(frame.stages[8].view.is_none(), "the transparents draw the whole visible set");
         assert!(unchanged.stages[1].view.is_none());
+    }
+
+    #[test]
+    fn zero_quantized_instances_leave_both_opaque_stages() {
+        let below_one = 0.5 / 255.0;
+        let first_faded = 1.5 / 255.0;
+        let visible = VisibleSet { instances: vec![(0, 1.0), (1, below_one), (2, 0.0), (3, first_faded)], objects: vec![7] };
+        let sets = StippleSets::split(&visible);
+        assert_eq!(sets.whole.instances, [(0, 1.0)]);
+        assert_eq!(sets.faded.instances, [(3, first_faded)]);
+
+        // A view of only whole and invisible parts still needs the narrowed
+        // stage lists, even though it adds no stencil pairs.
+        let visible = VisibleSet { instances: visible.instances[..3].to_vec(), objects: visible.objects };
+        let mut frame = FrameDesc { stages: vec![stage(ALBEDO_STAGE), stage(STATIC_LIGHTING_STAGE)], ..FrameDesc::default() };
+        assert_eq!(insert_stipple_stages(&mut frame, &view(), &StippleSets::split(&visible)), 0);
+        for stage in &frame.stages {
+            let selected = stage.view.as_ref().unwrap().visible.as_ref().unwrap();
+            assert_eq!(selected.instances, [(0, 1.0)]);
+            assert_eq!(selected.objects, [7]);
+        }
+    }
+
+    #[test]
+    fn odst_preload_keeps_opaque_candidates_and_requests_both_stipple_variants() {
+        use blam_tags::math::real_math::Aabb;
+        use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
+        use crate::render::render_instance::{Instance, InstanceLighting, PickId};
+        use crate::render::render_mesh::{MeshDesc, MeshEntry, MeshId, MeshPart};
+        use crate::render_methods::render_method_submit::MaterialId;
+
+        let mesh = |material, kind| MeshEntry { desc: MeshDesc {
+            layout: VertexLayout::plain(),
+            vertices: Arc::from([]),
+            indices: Arc::from([]),
+            parts: vec![MeshPart { material: MaterialId(material), kind, index_start: 0, index_count: 3, sort: None }],
+            streams: Vec::new(),
+            bounds: Aabb::EMPTY,
+        } };
+        let instance = |mesh, tags| Instance {
+            mesh: MeshId(mesh), tags, transform: IDENTITY_TRANSFORM, lighting: InstanceLighting::None,
+            cubemap: None, fade: Default::default(), cluster: Some((0, 0)), pick: PickId::NONE,
+        };
+        let scene = Scene {
+            meshes: vec![
+                mesh(0, PartKind::Opaque),
+                mesh(1, PartKind::Transparent),
+                mesh(1, PartKind::Opaque),
+                mesh(2, PartKind::Opaque),
+                mesh(3, PartKind::Opaque),
+                mesh(4, PartKind::Opaque),
+            ],
+            instances: vec![
+                instance(0, DrawableTags::INSTANCE),
+                instance(0, DrawableTags::INSTANCE),
+                instance(1, DrawableTags::OBJECT),
+                instance(2, DrawableTags::OBJECT),
+                instance(3, DrawableTags::OBJECT),
+                instance(4, DrawableTags::INSTANCE),
+                instance(5, DrawableTags::OBJECT),
+            ],
+            ..Scene::default()
+        };
+        let mut warm = VisibleSet { instances: vec![(0, 0.5), (1, 1.0), (2, 0.5), (5, 1.0), (6, 0.25)], objects: vec![] };
+        extend_warm_opaque(&scene, &mut warm, |id| id != 4);
+        // The transparent candidate cannot stand in for the same material
+        // on a later opaque draw. The disabled layer stays absent.
+        assert_eq!(warm.instances, [(0, 0.5), (1, 1.0), (2, 0.5), (5, 1.0), (6, 0.25), (3, 1.0)]);
+
+        let sets = StippleSets::for_preload(&scene, &warm);
+        assert_eq!(sets.whole.instances, warm.instances);
+        // Both kinds that fade, one per mesh; the transparent mesh has none.
+        let faded = [(0, 0.5), (5, 0.5), (6, 0.5), (3, 0.5)];
+        assert_eq!(sets.faded.instances, faded);
+        let live = StippleSets::split(&warm);
+        assert!(!live.whole.instances.contains(&(6, 0.25)), "the live split would omit the object's opaque passes from warm-up");
+        assert!(!live.faded.instances.iter().any(|&(id, _)| id == 5), "a whole-only sample needs the faded variant too");
+        let mut frame = FrameDesc { stages: vec![stage(ALBEDO_STAGE), stage(STATIC_LIGHTING_STAGE)], ..FrameDesc::default() };
+        insert_stipple_stages(&mut frame, &view(), &sets);
+        for stage in &frame.stages {
+            let selected = stage.view.as_ref().unwrap().visible.as_ref().unwrap();
+            if matches!(stage.entry, STIPPLE | ALBEDO_FADED | STATIC_LIGHTING_FADED) {
+                assert_eq!(selected.instances, faded);
+            } else {
+                assert_eq!(selected.instances, warm.instances);
+            }
+        }
     }
 }

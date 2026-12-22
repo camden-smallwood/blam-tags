@@ -69,17 +69,22 @@
 //! constants for such a draw and hands every other name, and every other
 //! draw, to the level's globals.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use blam_sim::objects::object_edits::ObjectEdits;
 use blam_sim::structures::structure_lighting_info_halo4::{H4ForwardSpot, Halo4GoboTile};
 #[cfg(test)]
 use blam_sim::structures::structure_lighting_info_halo4::{Halo4DynamicLight, Halo4LightType};
 
 use crate::render_methods::render_method_submit_halo4::H4LevelGlobals;
+use crate::render::render::frame_caches_off;
 
+use crate::render::render_lights_halo4::H4LightListing;
 use crate::render_methods::render_method_submit_halo4::SPOTLIGHT;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_sim::render::render_view::View;
+use blam_sim::visibility::visibility_collection::FadeRange;
 use blam_tags::math::real_math::BoundingSphere;
 use blam_tags::math::real_math::SphereTest;
 use blam_tags::math::real_math::sphere_test;
@@ -88,9 +93,11 @@ use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_instance::Instance;
 use crate::render::render_instance::PickId;
+use crate::render::render_mesh::MeshDesc;
 use crate::render::render_scene::Scene;
 use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_visibility::VisibleSet;
+use crate::render::render_visibility_publish::ObjectStandIns;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::PassFilter;
 use crate::render::render_stages::Select;
@@ -126,6 +133,17 @@ pub struct H4ForwardLights {
     pub spots: Arc<[H4ForwardSpot]>,
     /// Per spot, its duplicates' scene indices.
     pub reached: Vec<Vec<u32>>,
+    /// Each duplicate of an object's instance by that object: a duplicate's
+    /// own pick is its spot.
+    pub stand_ins: ObjectStandIns,
+    /// The fade and the sphere of each duplicate of an object's instance.
+    /// The forward pass stipples an object by its own byte (Halo 4 Sapien
+    /// 0x140C7E960, H2AMP Sapien 0x140C7CFD0) and a structure instance
+    /// whole (Halo 4 Sapien 0x140C31BA0).
+    fades: HashMap<u32, (FadeRange, BoundingSphere)>,
+    /// Per spot, its place in the clusters' lists; empty where no level
+    /// listed them.
+    pub listings: Vec<H4LightListing>,
 }
 
 impl H4ForwardLights {
@@ -134,18 +152,67 @@ impl H4ForwardLights {
         self.reached.iter().map(Vec::len).sum()
     }
 
-    /// `view`'s forward stage: the duplicates of every spot whose reach is
-    /// in view and whose camera fade lets light through; `None` when no
-    /// spot shows.
+    /// Place a duplicate of each of `candidates` for each spot that reaches
+    /// it.
+    fn place(&mut self, scene: &mut Scene, candidates: &[(u32, BoundingSphere)]) {
+        for (k, (spot, reached)) in self.spots.iter().zip(&mut self.reached).enumerate() {
+            for (index, sphere) in candidates {
+                let original = &scene.instances[*index as usize];
+                if spot.ignore_objects && original.tags.intersects(DrawableTags::OBJECT) {
+                    continue;
+                }
+                if !spot.reaches(sphere) {
+                    continue;
+                }
+                let duplicate = Instance { tags: original.tags.union(FORWARD_TAGS), pick: PickId::new(FORWARD_PICK_KIND, k as u32), ..original.clone() };
+                let placed = scene.instances.len() as u32;
+                reached.push(placed);
+                self.stand_ins.stand_in(placed, original.pick);
+                if original.tags.intersects(DrawableTags::OBJECT) {
+                    self.fades.insert(placed, (original.fade, *sphere));
+                }
+                scene.instances.push(duplicate);
+            }
+        }
+    }
+
+    /// These spots after an edit of the level's objects, already in `scene`:
+    /// an edited object is lit by the spots that reach it now. The spots are
+    /// the level's own and stay.
+    pub fn edited(&self, scene: &mut Scene, edits: &ObjectEdits) -> Self {
+        let mut out = self.clone();
+        for reached in &mut out.reached {
+            self.stand_ins.drop_edited(edits, reached);
+        }
+        let edited = candidates(scene, true, |instance| matches!(instance.pick.decode(), Picked::Object(object) if edits.of(Some(object)).is_some()));
+        out.place(scene, &edited);
+        out
+    }
+
+    /// `view`'s forward stage: the shown objects' and structure's duplicates
+    /// of every spot the view collects whose reach is in view and whose
+    /// camera fade lets light through; `None` when no spot shows.
     pub fn stage(&self, view: View) -> Option<StageDesc> {
         let frustum = view.frustum();
         let mut instances = Vec::new();
-        for (spot, reached) in self.spots.iter().zip(&self.reached) {
-            if reached.is_empty() || spot.camera_fade(view.position) <= 0.0 || sphere_test(&frustum, &spot.sphere()) == SphereTest::Outside {
+        for (k, (spot, reached)) in self.spots.iter().zip(&self.reached).enumerate() {
+            let collected = self.listings.get(k).is_none_or(H4LightListing::draws);
+            if !collected || reached.is_empty() || spot.camera_fade(view.position) <= 0.0 || sphere_test(&frustum, &spot.sphere()) == SphereTest::Outside {
                 continue;
             }
-            instances.extend(reached.iter().map(|&i| (i, 1.0)));
+            instances.extend(self.stand_ins.shown(reached).into_iter().map(|(index, whole)| {
+                let alpha = self.fades.get(&index).map_or(whole, |(fade, sphere)| fade.drawn(&view, sphere));
+                (index, alpha)
+            }));
         }
+        (!instances.is_empty()).then(|| forward_stage(view, instances))
+    }
+
+    /// Request every built receiver, including spots outside the first
+    /// camera's frustum or fade range. Keep each spot's own receiver indices
+    /// so the material resolves that spot's gobo.
+    pub(crate) fn preload_stage(&self, view: View) -> Option<StageDesc> {
+        let instances: Vec<_> = self.reached.iter().flatten().map(|&i| (i, 1.0)).collect();
         (!instances.is_empty()).then(|| forward_stage(view, instances))
     }
 }
@@ -166,18 +233,9 @@ pub fn forward_stage(view: View, instances: Vec<(u32, f32)>) -> StageDesc {
 }
 
 
-/// What a scene instance is to the forward pass: a candidate when it is
-/// structure, instanced geometry or (unless the spot ignores them) an
-/// object, with an opaque part whose material has the spotlight pass.
-fn candidate(scene: &Scene, instance: &Instance) -> bool {
-    if instance.tags.intersects(DrawableTags::RIG.union(DrawableTags::SKY).union(FORWARD_SELECT)) {
-        return false;
-    }
-    if !instance.tags.intersects(DrawableTags::STRUCTURE.union(DrawableTags::INSTANCE).union(DrawableTags::OBJECT)) {
-        return false;
-    }
-    let Some(mesh) = scene.meshes.get(instance.mesh.0 as usize) else { return false };
-    mesh.desc.parts.iter().any(|part| {
+/// Whether the mesh contributes an opaque part to the forward pass.
+fn candidate_mesh(scene: &Scene, mesh: &MeshDesc) -> bool {
+    mesh.parts.iter().any(|part| {
         part.kind == crate::render::render_mesh::PartKind::Opaque
             && scene.materials.get(part.material.0 as usize).is_some_and(|m| m.passes.pass(SPOTLIGHT, VertexKind::World).is_some())
     })
@@ -186,33 +244,44 @@ fn candidate(scene: &Scene, instance: &Instance) -> bool {
 /// Every instance of `scene` each spot reaches, placed again for it (module
 /// doc). The duplicates are appended; the caller names them.
 pub fn h4_forward_layer(scene: &mut Scene, spots: &[H4ForwardSpot]) -> H4ForwardLights {
-    let candidates: Vec<(u32, BoundingSphere)> = scene
+    let cached = !frame_caches_off("campaign_h4_lights");
+    if cached && spots.is_empty() {
+        return H4ForwardLights::default();
+    }
+    let mut lights = H4ForwardLights { spots: Arc::from(spots), reached: vec![Vec::new(); spots.len()], ..H4ForwardLights::default() };
+    let every = candidates(scene, cached, |_| true);
+    lights.place(scene, &every);
+    lights
+}
+
+/// The instances of `scene` that `takes` and a spot can light, with their
+/// spheres.
+fn candidates(scene: &Scene, cached: bool, takes: impl Fn(&Instance) -> bool) -> Vec<(u32, BoundingSphere)> {
+    let mut eligible = if cached { vec![None; scene.meshes.len()] } else { Vec::new() };
+    scene
         .instances
         .iter()
         .enumerate()
-        .filter(|(_, instance)| candidate(scene, instance))
         .filter_map(|(i, instance)| {
-            let mesh = scene.meshes.get(instance.mesh.0 as usize)?;
+            if instance.tags.intersects(DrawableTags::RIG.union(DrawableTags::SKY).union(FORWARD_SELECT))
+                || !instance.tags.intersects(DrawableTags::STRUCTURE.union(DrawableTags::INSTANCE).union(DrawableTags::OBJECT))
+                || !takes(instance)
+            {
+                return None;
+            }
+            let mesh_index = instance.mesh.0 as usize;
+            let mesh = scene.meshes.get(mesh_index)?;
+            let qualifies = if cached {
+                *eligible[mesh_index].get_or_insert_with(|| candidate_mesh(scene, &mesh.desc))
+            } else {
+                candidate_mesh(scene, &mesh.desc)
+            };
+            if !qualifies {
+                return None;
+            }
             Some((i as u32, mesh.desc.bounds.transformed(&instance.transform).sphere()))
         })
-        .collect();
-    let mut reached = Vec::with_capacity(spots.len());
-    for (k, spot) in spots.iter().enumerate() {
-        let mut mine = Vec::new();
-        for (index, sphere) in &candidates {
-            let original = scene.instances[*index as usize].clone();
-            if spot.ignore_objects && original.tags.intersects(DrawableTags::OBJECT) {
-                continue;
-            }
-            if !spot.reaches(sphere) {
-                continue;
-            }
-            mine.push(scene.instances.len() as u32);
-            scene.instances.push(Instance { tags: original.tags.union(FORWARD_TAGS), pick: PickId::new(FORWARD_PICK_KIND, k as u32), ..original });
-        }
-        reached.push(mine);
-    }
-    H4ForwardLights { spots: Arc::from(spots), reached }
+        .collect()
 }
 
 /// The spot a draw's instance stands for, if it is a duplicate.
@@ -320,9 +389,16 @@ impl H4LevelGlobals for H4ForwardGlobals {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::rasterizer::rasterizer_states::{PassState, ShaderId, VertexLayoutId};
+    use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
+    use crate::render::render_mesh::{MeshEntry, MeshPart, PartKind};
+    use crate::render::render_visibility_publish::HidingProbe;
+    use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialId, MaterialPasses, PassRef};
+    use blam_tags::math::real_math::Aabb;
     use blam_sim::structures::structure_lighting_info_halo4::Halo4LightDefinition;
+    use blam_sim::visibility::hidden_objects::HiddenObjects;
 
     fn light(light_type: Halo4LightType, screenspace: bool, artistic: bool) -> Halo4DynamicLight {
         Halo4DynamicLight {
@@ -413,5 +489,149 @@ mod tests {
         assert_eq!(spot_of(Some(&original)), None);
         assert!(FORWARD_TAGS.intersects(DrawableTags::RIG), "duplicates are never culled into the frame's set");
         assert_eq!(DrawableTags::NAMED.iter().filter(|t| t.intersects(FORWARD_SELECT)).count(), 1, "the forward bit is its own");
+    }
+
+    /// Objects 0 and 1, both lit by one spot in view.
+    pub(crate) fn hiding_probe(hidden: &HiddenObjects) -> HidingProbe {
+        let spot = H4ForwardSpot::of(&light(Halo4LightType::Spot, false, true)).expect("a forward spot");
+        let [x, y, z] = spot.position;
+        let view = blam_sim::camera::flying_camera::FlyingCamera { position: blam_tags::math::RealPoint3d { x: x - 5.0, y, z }, yaw: 0.0, pitch: 0.0, fov_y: 1.2, speed: 1.0 }.view([640, 360]);
+        let mut lights = H4ForwardLights { spots: Arc::from([spot]), reached: vec![vec![0, 1]], ..H4ForwardLights::default() };
+        lights.stand_ins.follow(hidden);
+        for object in 0..2 {
+            lights.stand_ins.stand_in(object, PickId::object(object));
+        }
+        HidingProbe::new("forward lights", move |_| {
+            let drawn = lights.stage(view).and_then(|stage| stage.view?.visible.clone());
+            drawn.iter().flat_map(|visible| &visible.instances).map(|&(instance, _)| instance).collect()
+        })
+    }
+
+    /// A spot the walk does not collect re-draws nothing. Control: it does
+    /// with every cluster shown.
+    #[test]
+    fn a_forward_spot_the_view_does_not_collect_draws_nothing() {
+        let spot = H4ForwardSpot::of(&light(Halo4LightType::Spot, false, true)).expect("a forward spot");
+        let [x, y, z] = spot.position;
+        let view = blam_sim::camera::flying_camera::FlyingCamera { position: blam_tags::math::RealPoint3d { x: x - 5.0, y, z }, yaw: 0.0, pitch: 0.0, fov_y: 1.2, speed: 1.0 }.view([640, 360]);
+        let lists = crate::render::render_lights_halo4::lists_for_tests(2);
+        let listings = (0..2).map(|index| H4LightListing::new(&lists, index)).collect();
+        let lights = H4ForwardLights { spots: Arc::from([spot.clone(), spot]), reached: vec![vec![31], vec![32]], listings, ..H4ForwardLights::default() };
+        let drawn = || lights.stage(view).map(|stage| stage.view.unwrap().visible.as_ref().unwrap().instances.clone());
+        assert_eq!(drawn(), Some(vec![(31, 1.0), (32, 1.0)]));
+        lists.collect(Some(&[(0, 1)]), &|_, _| true);
+        assert_eq!(drawn(), Some(vec![(32, 1.0)]));
+        lists.collect(Some(&[]), &|_, _| true);
+        assert_eq!(drawn(), None);
+    }
+
+    /// A spot lights what is left of a fading object: its duplicate draws at
+    /// the object's own fade. A structure instance is lit whole.
+    #[test]
+    fn a_forward_spot_lights_an_object_under_its_fade() {
+        use blam_sim::visibility::visibility_collection::DistanceFade;
+
+        let spot = H4ForwardSpot::of(&light(Halo4LightType::Spot, false, true)).expect("a forward spot");
+        let [x, y, z] = spot.position;
+        let view = blam_sim::camera::flying_camera::FlyingCamera { position: blam_tags::math::RealPoint3d { x: x - 5.0, y, z }, yaw: 0.0, pitch: 0.0, fov_y: 1.2, speed: 1.0 }.view([640, 360]);
+        let sphere = BoundingSphere { center: spot.position, radius: 1.0 };
+        let fade = FadeRange { distance: Some(DistanceFade::Linear { begin: 4.0, disappear: 6.0 }), root: Some(sphere), ..FadeRange::default() };
+        let original = |tags, pick| Instance {
+            mesh: crate::render::render_mesh::MeshId(0),
+            transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
+            lighting: crate::render::render_instance::InstanceLighting::None,
+            cubemap: None,
+            fade,
+            cluster: None,
+            tags,
+            pick,
+        };
+        let mut scene = Scene { instances: vec![original(DrawableTags::OBJECT, PickId::object(0)), original(DrawableTags::INSTANCE, PickId::instance(0))], ..Scene::default() };
+        let mut lights = H4ForwardLights { spots: Arc::from([spot]), reached: vec![Vec::new()], ..H4ForwardLights::default() };
+        lights.place(&mut scene, &[(0, sphere), (1, sphere)]);
+        let lit = lights.stage(view).and_then(|stage| stage.view?.visible.clone()).expect("the spot is in view").instances;
+        assert_eq!(lit.iter().map(|&(index, _)| index).collect::<Vec<_>>(), [2, 3]);
+        assert!((lit[0].1 - 0.5).abs() < 1e-3, "{lit:?}");
+        assert_eq!(lit[1].1, 1.0);
+    }
+
+    /// Draws in the forward pass alone.
+    struct Lit;
+
+    impl MaterialPasses for Lit {
+        fn pass(&self, entry: EntryName, _: VertexKind) -> Option<PassRef> {
+            (entry == SPOTLIGHT).then(|| PassRef { vertex: ShaderId(0), fragment: None, layout: VertexLayoutId(0), interface: None, state: PassState::default() })
+        }
+    }
+
+    /// A spot lights an object brought under it, and no longer one that left
+    /// or is gone; what no edit touched keeps its duplicate.
+    #[test]
+    fn a_forward_spot_lights_what_an_edit_brings_under_it() {
+        use blam_sim::objects::object_edits::{ObjectEdit, ObjectMove};
+        use blam_tags::math::matrix_math::translation;
+
+        let spot = H4ForwardSpot::of(&light(Halo4LightType::Spot, false, true)).expect("a forward spot");
+        let [x, y, z] = spot.position;
+        let (under, away) = (translation([x, y, z - 4.0]), translation([x + 100.0, y, z]));
+        let at = |transform, tags, pick| Instance {
+            mesh: crate::render::render_mesh::MeshId(0),
+            transform,
+            lighting: crate::render::render_instance::InstanceLighting::None,
+            cubemap: None,
+            fade: FadeRange::default(),
+            cluster: None,
+            tags,
+            pick,
+        };
+        let part = MeshPart { index_start: 0, index_count: 3, material: MaterialId(0), kind: PartKind::Opaque, sort: None };
+        let desc = MeshDesc {
+            layout: placeholder_layout(),
+            vertices: Arc::from(Vec::<u8>::new()),
+            indices: Arc::from(vec![0, 1, 2]),
+            parts: vec![part],
+            streams: Vec::new(),
+            bounds: Aabb { min: [-0.5; 3], max: [0.5; 3] },
+        };
+        let mut scene = Scene {
+            meshes: vec![MeshEntry { desc }],
+            materials: vec![MaterialEntry { passes: Arc::new(Lit) }],
+            instances: vec![
+                at(under, DrawableTags::OBJECT, PickId::object(0)),
+                at(under, DrawableTags::OBJECT, PickId::object(1)),
+                at(away, DrawableTags::OBJECT, PickId::object(2)),
+                at(under, DrawableTags::INSTANCE, PickId::instance(0)),
+            ],
+            ..Scene::default()
+        };
+        let loaded = h4_forward_layer(&mut scene, &[spot]);
+        assert_eq!(loaded.reached, [vec![4, 5, 6]]);
+
+        // Object 0 leaves, 1 is gone and 2 comes.
+        let mut edits = ObjectEdits::default();
+        edits.insert(0, ObjectEdit::Moved(ObjectMove(translation([100.0, 0.0, 4.0]))));
+        edits.insert(1, ObjectEdit::Gone);
+        edits.insert(2, ObjectEdit::Moved(ObjectMove(translation([-100.0, 0.0, -4.0]))));
+        scene.instances[0].transform = away;
+        scene.instances[1].tags = DrawableTags(0);
+        scene.instances[2].transform = under;
+        let edited = loaded.edited(&mut scene, &edits);
+        assert_eq!(edited.reached, [vec![6, 7]]);
+        assert_eq!((scene.instances.len(), scene.instances[7].transform), (8, under));
+        assert_eq!(loaded.reached, [vec![4, 5, 6]], "the loaded table is what an undo shows");
+    }
+
+    #[test]
+    fn preload_keeps_forward_receivers_beyond_camera_fade() {
+        let mut lit = light(Halo4LightType::Spot, false, true);
+        lit.position = [0.0, 0.0, 1000.0];
+        lit.definition.camera_fade = (1.0, 2.0);
+        let spot = H4ForwardSpot::of(&lit).expect("a forward spot");
+        let lights = H4ForwardLights { spots: Arc::from([spot]), reached: vec![vec![31, 32]], ..H4ForwardLights::default() };
+        let view = View::default();
+        assert!(lights.stage(view).is_none());
+        let stage = lights.preload_stage(view).expect("the hidden forward pass");
+        assert_eq!(stage.entry, SPOTLIGHT);
+        assert_eq!(stage.view.unwrap().visible.as_ref().unwrap().instances, [(31, 1.0), (32, 1.0)]);
     }
 }

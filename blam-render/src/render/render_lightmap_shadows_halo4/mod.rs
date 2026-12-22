@@ -71,10 +71,12 @@
 
 use crate::render::render_lightmap_shadows::wgsl_stage;
 use crate::rasterizer::rasterizer_vertex_definitions::position_layout;
+use crate::render::render::frame_caches_off;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use blam_sim::objects::object_placement::ObjectType;
+use blam_sim::objects::object_edits::ObjectEdits;
+use blam_sim::objects::object_placement::{LevelObjects, ObjectType};
 use blam_sim::render::render_objects_static_lighting_halo4::{Halo4ObjectLight, ShadowType, halo4_shadow_type};
 use blam_sim::render::render_lightmap_shadows_halo4::{FADE, SHADOW_SIDE, VSM, caster_view, knockout, shadow_direction, shadow_reach};
 use blam_tags::math::real_math::unit_above;
@@ -126,6 +128,8 @@ use crate::render::render_instance::PickId;
 use crate::render::render_scene::Scene;
 use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_visibility::VisibleSet;
+use crate::render::render_visibility_publish::ObjectStandIns;
+use blam_sim::visibility::hidden_objects::HiddenObjects;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::ClearValues;
 use crate::render::render_stages::PassFilter;
@@ -203,7 +207,7 @@ pub struct H4Caster {
 }
 
 /// The level's object shadows, made per view.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct H4ObjectShadows {
     pub casters: Vec<H4Caster>,
     /// The first of the three frame targets ([`Self::targets`]), set when
@@ -214,6 +218,10 @@ pub struct H4ObjectShadows {
     /// The applies' diagnostic probe ([`Self::set_probe`]).
     #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code, reason = "set only through the test-support probe; each apply material reads its own clone"))]
     probe: Arc<AtomicU32>,
+    /// The level's hidden objects: they cast nothing.
+    hidden: HiddenObjects,
+    /// Each mirror by the family member it stands for.
+    stand_ins: ObjectStandIns,
 }
 
 impl H4ObjectShadows {
@@ -250,33 +258,72 @@ impl H4ObjectShadows {
         self.probe.store(probe as u32, Ordering::Relaxed);
     }
 
-    /// The casters `view` draws: those whose box it sees, nearest first, at
-    /// most [`MAX_CASTERS`].
+    /// These shadows after an edit of the level's objects, already in
+    /// `objects` and `scene`: each edited caster's box goes round its family
+    /// where that is now, and an object that is gone casts nothing. The
+    /// mirrors move with their objects' own instances (they carry their
+    /// picks). The light keeps its direction: no edit samples a Halo 4
+    /// object's lighting again.
+    pub fn edited(&self, scene: &mut Scene, edits: &ObjectEdits, objects: &LevelObjects) -> Self {
+        let mut out = self.clone();
+        out.casters.retain(|caster| !edits.gone(Some(caster.object)));
+        let source: Arc<str> = Arc::from(apply_source());
+        for root in objects.edited_roots(edits) {
+            let Some(caster) = out.casters.iter_mut().find(|caster| caster.object == root) else { continue };
+            let family = (0..objects.objects.len()).filter(|&i| objects.objects[i].root == root && !edits.gone(Some(i as u32)));
+            caster.sphere = family_sphere(objects, root as usize, family);
+            let BoundingSphere { center, radius } = caster.sphere;
+            let reach = shadow_reach(objects.objects[root as usize].kind == ObjectType::Biped, caster.direction, radius);
+            (caster.view, caster.bounds) = caster_view(caster.direction, center, radius, reach);
+            let apply = H4ShadowApplyMaterial::new(caster, &source, &self.base, &self.probe);
+            scene.set_volume(caster.volume, box_transform(&caster.bounds), MaterialEntry { passes: Arc::new(apply) });
+        }
+        out
+    }
+
+    /// The casters `view` draws: those shown whose box it sees, nearest
+    /// first, at most [`MAX_CASTERS`].
     pub fn visible(&self, view: &View) -> Vec<&H4Caster> {
         let frustum = view.frustum();
-        let mut seen: Vec<(f32, &H4Caster)> = self
+        let hidden = self.hidden.current();
+        let mut seen: Vec<_> = self
             .casters
             .iter()
-            .filter(|c| {
+            .enumerate()
+            .filter(|(_, c)| !hidden.contains(&c.object))
+            .filter(|(_, c)| {
                 let b = &c.bounds;
                 let radius = (b.extents[0] * b.extents[0] + b.extents[1] * b.extents[1] + b.extents[2] * b.extents[2]).sqrt();
                 sphere_test(&frustum, &BoundingSphere { center: b.center, radius }) != SphereTest::Outside
             })
-            .map(|c| ((0..3).map(|k| (c.sphere.center[k] - view.position[k]).powi(2)).sum::<f32>(), c))
+            .map(|(index, c)| ((0..3).map(|k| (c.sphere.center[k] - view.position[k]).powi(2)).sum::<f32>(), index, c))
             .collect();
-        seen.sort_by(|a, b| a.0.total_cmp(&b.0));
-        seen.into_iter().take(MAX_CASTERS).map(|(_, c)| c).collect()
+        if frame_caches_off("campaign_h4_lights") {
+            seen.sort_by(|a, b| a.0.total_cmp(&b.0));
+        } else {
+            // The original stable sort uses input order on equal distances.
+            let compare = |a: &(f32, usize, &H4Caster), b: &(f32, usize, &H4Caster)| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1));
+            if seen.len() > MAX_CASTERS {
+                seen.select_nth_unstable_by(MAX_CASTERS, compare);
+                seen.truncate(MAX_CASTERS);
+            }
+            seen.sort_unstable_by(compare);
+        }
+        seen.into_iter().take(MAX_CASTERS).map(|(_, _, c)| c).collect()
     }
 
     /// `view`'s stages: per caster its generate, its two blurs, its apply.
     pub fn stages(&self, view: &View) -> Vec<StageDesc> {
         let (Some(across), Some(down)) = (self.shaders.first(), self.shaders.get(1)) else { return Vec::new() };
-        let mut out = Vec::new();
-        for caster in self.visible(view) {
-            if caster.mirrors.is_empty() {
+        let visible = self.visible(view);
+        let cached = !frame_caches_off("campaign_h4_lights");
+        let mut out = if cached { Vec::with_capacity(visible.len() * 4) } else { Vec::new() };
+        let blur_ids = std::cell::OnceCell::new();
+        for caster in visible {
+            let mirrors = self.stand_ins.shown(&caster.mirrors);
+            if mirrors.is_empty() {
                 continue;
             }
-            let mirrors = caster.mirrors.iter().map(|&i| (i, 1.0)).collect();
             out.push(StageDesc {
                 name: "halo4 shadow generate",
                 kind: StageKind::Draw,
@@ -287,10 +334,15 @@ impl H4ObjectShadows {
                 view: Some(Arc::new(StageView { view: caster.view, visible: Some(VisibleSet { instances: mirrors, objects: Vec::new() }), viewport: Some([0, 0, SHADOW_SIDE, SHADOW_SIDE]) })),
                 ..StageDesc::default()
             });
-            for (name, shader, from, to) in [("halo4 shadow variance across", across, 0, 1), ("halo4 shadow variance down", down, 1, 2)] {
+            let [across_id, down_id] = if cached {
+                *blur_ids.get_or_init(|| [across.id(), down.id()])
+            } else {
+                [across.id(), down.id()]
+            };
+            for (name, shader, from, to) in [("halo4 shadow variance across", across_id, 0, 1), ("halo4 shadow variance down", down_id, 1, 2)] {
                 out.push(StageDesc {
                     name,
-                    kind: StageKind::FullScreen(shader.id()),
+                    kind: StageKind::FullScreen(shader),
                     targets: TargetSet { color: vec![self.target(to)], depth: None, inputs: vec![self.target(from)] },
                     select: Select { tags: DrawableTags(0), pass: PassFilter::All },
                     ..StageDesc::default()
@@ -380,26 +432,53 @@ fn fs_across(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
 /// The vertical blur: four bilinear reads at −1.5, −0.5, 0.5, 1.5 texels,
 /// each the mean of the two rows it falls between.
 pub fn down_source() -> String {
+    down_source_for(frame_caches_off("campaign_shadow_taps"))
+}
+
+fn down_source_for(control: bool) -> String {
+    let (row, taps) = if control {
+        (
+            r"fn row(p: vec2<i32>) -> vec2<f32> {
+    return textureLoad(across, clamp(p, vec2<i32>(0), vec2<i32>(last)), 0).xy;
+}",
+            r"    let t0 = 0.5 * (row(at + vec2<i32>(0, -2)) + row(at + vec2<i32>(0, -1)));
+    let t1 = 0.5 * (row(at + vec2<i32>(0, -1)) + row(at));
+    let t2 = 0.5 * (row(at) + row(at + vec2<i32>(0, 1)));
+    let t3 = 0.5 * (row(at + vec2<i32>(0, 1)) + row(at + vec2<i32>(0, 2)));",
+        )
+    } else {
+        (
+            r"fn row(x: i32, y: i32) -> vec2<f32> {
+    return textureLoad(across, vec2<i32>(x, clamp(y, 0, last)), 0).xy;
+}",
+            r"    // Adjacent bilinear pairs share a row.
+    let x = clamp(at.x, 0, last);
+    let r0 = row(x, at.y - 2);
+    let r1 = row(x, at.y - 1);
+    let r2 = row(x, at.y);
+    let r3 = row(x, at.y + 1);
+    let r4 = row(x, at.y + 2);
+    let t0 = 0.5 * (r0 + r1);
+    let t1 = 0.5 * (r1 + r2);
+    let t2 = 0.5 * (r2 + r3);
+    let t3 = 0.5 * (r3 + r4);",
+        )
+    };
     format!(
         r"@group(0) @binding(0) var across: texture_2d<f32>;
+const last = {last}i;
 
-fn row(p: vec2<i32>) -> vec2<f32> {{
-    let side = {side};
-    return textureLoad(across, clamp(p, vec2<i32>(0), vec2<i32>(side - 1)), 0).xy;
-}}
+{row}
 
 @fragment
 fn fs_down(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
     let at = vec2<i32>(frag.xy);
-    let t0 = 0.5 * (row(at + vec2<i32>(0, -2)) + row(at + vec2<i32>(0, -1)));
-    let t1 = 0.5 * (row(at + vec2<i32>(0, -1)) + row(at));
-    let t2 = 0.5 * (row(at) + row(at + vec2<i32>(0, 1)));
-    let t3 = 0.5 * (row(at + vec2<i32>(0, 1)) + row(at + vec2<i32>(0, 2)));
+{taps}
     let m = (2.0 * t0 + 6.0 * t1 + 6.0 * t2 + 2.0 * t3) / 16.0;
     return vec4<f32>(m, 0.0, 0.0);
 }}
 ",
-        side = SHADOW_SIDE as i32
+        last = SHADOW_SIDE - 1
     )
 }
 
@@ -554,12 +633,90 @@ pub struct H4ShadowApplyMaterial {
     normal_test: bool,
     /// The layer's diagnostic probe ([`H4ObjectShadows::set_probe`]).
     probe: Arc<AtomicU32>,
+    program: Arc<ApplyProgram>,
+}
+
+struct ApplyProgram {
     vertex: ShaderStage,
     fragment: ShaderStage,
+    pass: Option<PassRef>,
+}
+
+impl ApplyProgram {
+    fn new(source: &Arc<str>, cached: bool) -> Self {
+        let mut program = Self {
+            vertex: wgsl_stage("halo4 shadow apply", source, "vs_apply"),
+            fragment: wgsl_stage("halo4 shadow apply", source, "fs_apply"),
+            pass: None,
+        };
+        if cached {
+            program.pass = Some(program.make_pass());
+        }
+        program
+    }
+
+    fn cached_pass(&self) -> Option<&PassRef> {
+        self.pass.as_ref().filter(|_| !frame_caches_off("campaign_h4_lights"))
+    }
+
+    fn make_pass(&self) -> PassRef {
+        PassRef {
+            vertex: self.vertex.id(),
+            fragment: Some(self.fragment.id()),
+            layout: position_layout().id(),
+            interface: None,
+            state: apply_state(),
+        }
+    }
+}
+
+fn shadow_normal_axis(view: &View) -> [f32; 9] {
+    let up = [view.view[0][1], view.view[1][1], view.view[2][1]];
+    let (_, camera_to_world) = camera_matrices(view.forward, up, view.position);
+    normal_axis(&camera_to_world)
+}
+
+#[derive(Clone, Copy)]
+struct ApplyView {
+    inverse: Mat4,
+    axis: [f32; 9],
+}
+
+impl ApplyView {
+    fn new(view: &View) -> Self {
+        Self {
+            inverse: invert4(&view.view_projection()).unwrap_or(MAT4_IDENTITY),
+            axis: shadow_normal_axis(view),
+        }
+    }
+
+    fn for_draw(view: &View) -> Self {
+        if frame_caches_off("campaign_h4_lights") {
+            return Self::new(view);
+        }
+        thread_local! {
+            static LAST_VIEW: std::cell::Cell<Option<(View, ApplyView)>> = const { std::cell::Cell::new(None) };
+        }
+        LAST_VIEW.with(|last| {
+            if let Some((previous, prepared)) = last.get()
+                && super::render_lights_halo4::same_view(view, &previous)
+            {
+                return prepared;
+            }
+            let prepared = Self::new(view);
+            last.set(Some((*view, prepared)));
+            prepared
+        })
+    }
 }
 
 impl H4ShadowApplyMaterial {
     pub fn new(caster: &H4Caster, source: &Arc<str>, base: &Arc<AtomicU32>, probe: &Arc<AtomicU32>) -> Self {
+        let program = Arc::new(ApplyProgram::new(source, !frame_caches_off("campaign_h4_lights")));
+        Self::with_program(caster, program, base, probe)
+    }
+
+    fn with_program(caster: &H4Caster, program: Arc<ApplyProgram>, base: &Arc<AtomicU32>, probe: &Arc<AtomicU32>) -> Self {
         Self {
             base: Arc::clone(base),
             probe: Arc::clone(probe),
@@ -567,17 +724,17 @@ impl H4ShadowApplyMaterial {
             direction: caster.direction,
             knockout: caster.knockout,
             normal_test: !caster.blob,
-            vertex: wgsl_stage("halo4 shadow apply", source, "vs_apply"),
-            fragment: wgsl_stage("halo4 shadow apply", source, "fs_apply"),
+            program,
         }
     }
 
     /// The light's way back in the normal buffer's space (the GL preview's
     /// `direction_in`) for `view`.
     pub fn direction_in(&self, view: &View) -> [f32; 3] {
-        let row = |r: usize| [view.view[0][r], view.view[1][r], view.view[2][r]];
-        let (_, camera_to_world) = camera_matrices(view.forward, row(1), view.position);
-        let axis = normal_axis(&camera_to_world);
+        self.direction_with_axis(&shadow_normal_axis(view))
+    }
+
+    fn direction_with_axis(&self, axis: &[f32; 9]) -> [f32; 3] {
         let back = self.direction.map(|c| -c);
         std::array::from_fn(|column| (0..3).map(|row| back[row] * axis[row * 3 + column]).sum())
     }
@@ -586,11 +743,19 @@ impl H4ShadowApplyMaterial {
 impl MaterialPasses for H4ShadowApplyMaterial {
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
-        (entry == H4_SHADOW_APPLY).then(|| PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: position_layout().id(), interface: None, state: apply_state() })
+        (entry == H4_SHADOW_APPLY).then(|| self.program.cached_pass().cloned().unwrap_or_else(|| self.program.make_pass()))
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        [&self.vertex, &self.fragment].into_iter().find(|s| s.id() == id).cloned()
+        let program = &self.program;
+        if let Some(pass) = program.cached_pass() {
+            return if id == pass.vertex {
+                Some(program.vertex.clone())
+            } else {
+                (Some(id) == pass.fragment).then(|| program.fragment.clone())
+            };
+        }
+        [&program.vertex, &program.fragment].into_iter().find(|s| s.id() == id).cloned()
     }
 
     /// The scene depth, the normal buffer, the blurred moments (all read by
@@ -603,14 +768,14 @@ impl MaterialPasses for H4ShadowApplyMaterial {
 
     fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
         let _ = entry;
-        let inverse = invert4(&draw.view.view_projection()).unwrap_or(MAT4_IDENTITY);
-        let d = self.direction_in(draw.view);
-        let mut values: Vec<f32> = inverse.iter().flatten().chain(self.shadow_view_proj.iter().flatten()).copied().collect();
-        values.extend([d[0], d[1], d[2], self.knockout]);
-        values.extend([if self.normal_test { 1.0 } else { 0.0 }, 1.0, FADE[0], FADE[1]]);
-        values.extend([VSM[0], VSM[1], VSM[2], 0.0]);
-        values.extend([self.probe.load(Ordering::Relaxed) as f32, 0.0, 0.0, 0.0]);
-        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        let prepared = ApplyView::for_draw(draw.view);
+        let [x, y, z] = self.direction_with_axis(&prepared.axis);
+        prepared.inverse.into_iter().chain(self.shadow_view_proj).chain([
+            [x, y, z, self.knockout],
+            [if self.normal_test { 1.0 } else { 0.0 }, 1.0, FADE[0], FADE[1]],
+            [VSM[0], VSM[1], VSM[2], 0.0],
+            [self.probe.load(Ordering::Relaxed) as f32, 0.0, 0.0, 0.0],
+        ]).flatten().flat_map(f32::to_le_bytes).collect()
     }
 }
 
@@ -631,9 +796,31 @@ pub struct H4ShadowsBuilt {
     pub notes: Vec<String>,
 }
 
+/// Whether a level `part` casts into a shadow map: opaque, and not of a
+/// material that draws in the albedo pass alone
+/// (`H4Submit::draws_albedo_only`: the shadow pass refuses it), which is one
+/// with an albedo pass and no lit one.
+pub(crate) fn part_casts(materials: &[MaterialEntry], part: &MeshPart) -> bool {
+    use crate::render::views::render_player_view_halo4::{ALBEDO, STATIC_LIGHTING};
+    let has = |entry| materials.get(part.material.0 as usize).is_some_and(|m| m.passes.pass(entry, VertexKind::Skinned).is_some());
+    part.kind == PartKind::Opaque && (has(STATIC_LIGHTING) || !has(ALBEDO))
+}
+
 /// Whether `part`'s material casts through its own `shadow_generate`.
 fn own_material(materials: &[MaterialEntry], part: &MeshPart) -> bool {
     materials.get(part.material.0 as usize).is_some_and(|m| m.passes.pass(SHADOW_GENERATE, VertexKind::Skinned).is_some())
+}
+
+/// The sphere at root object `root`'s centre holding all of its `family`.
+fn family_sphere(objects: &LevelObjects, root: usize, family: impl Iterator<Item = usize>) -> BoundingSphere {
+    let BoundingSphere { center, radius } = objects.objects[root].sphere;
+    let radius = family
+        .map(|i| {
+            let s = objects.objects[i].sphere;
+            ((0..3).map(|k| (s.center[k] - center[k]).powi(2)).sum::<f32>()).sqrt() + s.radius
+        })
+        .fold(radius, f32::max);
+    BoundingSphere { center, radius }
 }
 
 /// Every casting root object of `objects` (module doc) with its mirrors and
@@ -649,6 +836,7 @@ pub fn h4_object_shadows_layer(
     lights: &[Halo4ObjectLight],
 ) -> (H4ObjectShadows, H4ShadowsBuilt) {
     let mut built = H4ShadowsBuilt::default();
+    let cached = !frame_caches_off("campaign_h4_lights");
     let source: Arc<str> = Arc::from(apply_source());
     let across: Arc<str> = Arc::from(across_source());
     let down: Arc<str> = Arc::from(down_source());
@@ -665,8 +853,20 @@ pub fn h4_object_shadows_layer(
             by_object.entry(object).or_default().push(i as u32);
         }
     }
+    // Each root's family in the same original object order as the scan.
+    let families = cached.then(|| {
+        let mut families = vec![Vec::new(); objects.objects.len()];
+        for (index, object) in objects.objects.iter().enumerate() {
+            if let Some(family) = families.get_mut(object.root as usize) {
+                family.push(index);
+            }
+        }
+        families
+    });
     let mut caster_materials = CasterMaterials::new(devices);
     let mut mirror_meshes: std::collections::HashMap<(u32, bool), MeshId> = std::collections::HashMap::new();
+    let apply_program = std::cell::OnceCell::new();
+    let apply_cube = std::cell::OnceCell::new();
     let mut casters = Vec::new();
     for (index, object) in objects.objects.iter().enumerate() {
         if object.parent.is_some() {
@@ -678,32 +878,35 @@ pub fn h4_object_shadows_layer(
             continue;
         }
         built.casters += 1;
-        let family: Vec<usize> = objects.objects.iter().enumerate().filter(|(_, o)| o.root as usize == index).map(|(i, _)| i).collect();
-        let center = object.sphere.center;
-        let radius = family
-            .iter()
-            .map(|&i| {
-                let s = objects.objects[i].sphere;
-                ((0..3).map(|k| (s.center[k] - center[k]).powi(2)).sum::<f32>()).sqrt() + s.radius
-            })
-            .fold(object.sphere.radius, f32::max);
+        let scanned;
+        let family = if let Some(families) = &families {
+            &families[index]
+        } else {
+            scanned = objects.objects.iter().enumerate().filter(|(_, o)| o.root as usize == index).map(|(i, _)| i).collect();
+            &scanned
+        };
+        let BoundingSphere { center, radius } = family_sphere(objects, index, family.iter().copied());
         let light = lights.get(object.created as usize);
         let direction = light.map_or([0.0, 0.0, -1.0], shadow_direction);
         let reach = shadow_reach(object.kind == ObjectType::Biped, direction, radius);
         let (view, bounds) = caster_view(direction, center, radius, reach);
         let mut mirrors = Vec::new();
-        for &member in &family {
+        for &member in family {
             for &source_index in by_object.get(&(member as u32)).into_iter().flatten() {
                 let original = scene.instances[source_index as usize].clone();
                 let Some(mesh) = scene.meshes.get(original.mesh.0 as usize) else { continue };
-                let layout = mesh.desc.layout.clone();
                 // Parts whose material casts through its own alpha-tested
                 // `shadow_generate` ([`H4Material::with_shadow_generate`]):
                 // the original mesh draws them in the generate stage (its
                 // node maps key by that mesh), the rest through the shared
                 // depth-only material.
-                let own_parts = mesh.desc.parts.iter().filter(|p| p.kind == PartKind::Opaque && own_material(&scene.materials, p)).count();
-                let shared_parts = mesh.desc.parts.iter().filter(|p| p.kind == PartKind::Opaque && !own_material(&scene.materials, p)).count();
+                let opaque = mesh.desc.parts.iter().filter(|p| part_casts(&scene.materials, p));
+                let own_parts = opaque.clone().filter(|p| own_material(&scene.materials, p)).count();
+                let shared_parts = if cached {
+                    opaque.count() - own_parts
+                } else {
+                    opaque.filter(|p| !own_material(&scene.materials, p)).count()
+                };
                 if own_parts > 0 {
                     built.own_shadow_parts += own_parts;
                     mirrors.push(scene.instances.len() as u32);
@@ -723,20 +926,26 @@ pub fn h4_object_shadows_layer(
                     continue;
                 }
                 let posed = caster_materials.posed(original.pick);
-                let Some(material) = caster_materials.material(&mut scene.materials, &layout, posed).map(MaterialId) else { continue };
-                let mirror_mesh = *mirror_meshes.entry((original.mesh.0, posed)).or_insert_with(|| {
-                    let desc = &scene.meshes[original.mesh.0 as usize].desc;
-                    let copy = MeshDesc {
-                        layout: desc.layout.clone(),
-                        vertices: desc.vertices.clone(),
-                        indices: desc.indices.clone(),
-                        parts: desc.parts.iter().filter(|p| p.kind == PartKind::Opaque && !own_material(&scene.materials, p)).map(|p| MeshPart { material, sort: None, ..p.clone() }).collect(),
-                        streams: Vec::new(),
-                        bounds: desc.bounds,
-                    };
-                    scene.meshes.push(MeshEntry { desc: copy });
-                    MeshId(scene.meshes.len() as u32 - 1)
-                });
+                let key = (original.mesh.0, posed);
+                let mirror_mesh = if cached && let Some(&mirror) = mirror_meshes.get(&key) {
+                    mirror
+                } else {
+                    let layout = &scene.meshes[original.mesh.0 as usize].desc.layout;
+                    let Some(material) = caster_materials.material(&mut scene.materials, layout, posed).map(MaterialId) else { continue };
+                    *mirror_meshes.entry(key).or_insert_with(|| {
+                        let desc = &scene.meshes[original.mesh.0 as usize].desc;
+                        let copy = MeshDesc {
+                            layout: desc.layout.clone(),
+                            vertices: desc.vertices.clone(),
+                            indices: desc.indices.clone(),
+                            parts: desc.parts.iter().filter(|p| part_casts(&scene.materials, p) && !own_material(&scene.materials, p)).map(|p| MeshPart { material, sort: None, ..p.clone() }).collect(),
+                            streams: Vec::new(),
+                            bounds: desc.bounds,
+                        };
+                        scene.meshes.push(MeshEntry { desc: copy });
+                        MeshId(scene.meshes.len() as u32 - 1)
+                    })
+                };
                 mirrors.push(scene.instances.len() as u32);
                 scene.instances.push(Instance {
                     mesh: mirror_mesh,
@@ -769,9 +978,22 @@ pub fn h4_object_shadows_layer(
             mirrors,
             volume: 0,
         };
-        scene.materials.push(MaterialEntry { passes: Arc::new(H4ShadowApplyMaterial::new(&caster, &source, &base, &probe)) });
+        let apply = if cached {
+            let program = apply_program.get_or_init(|| Arc::new(ApplyProgram::new(&source, true)));
+            H4ShadowApplyMaterial::with_program(&caster, program.clone(), &base, &probe)
+        } else {
+            H4ShadowApplyMaterial::new(&caster, &source, &base, &probe)
+        };
+        scene.materials.push(MaterialEntry { passes: Arc::new(apply) });
         let material = MaterialId(scene.materials.len() as u32 - 1);
-        scene.meshes.push(MeshEntry { desc: cube_mesh(material) });
+        let desc = if cached {
+            let mut desc = apply_cube.get_or_init(|| cube_mesh(material)).clone();
+            desc.parts[0].material = material;
+            desc
+        } else {
+            cube_mesh(material)
+        };
+        scene.meshes.push(MeshEntry { desc });
         caster.volume = scene.instances.len() as u32;
         scene.instances.push(Instance {
             mesh: MeshId(scene.meshes.len() as u32 - 1),
@@ -788,12 +1010,18 @@ pub fn h4_object_shadows_layer(
     if built.drawn < built.casters {
         built.notes.push(format!("object shadows: {} of {} casters have no drawn mesh", built.casters - built.drawn, built.casters));
     }
-    (H4ObjectShadows { casters, base, shaders, probe }, built)
+    let mut stand_ins = ObjectStandIns::default();
+    stand_ins.follow(&objects.hidden);
+    for &mirror in casters.iter().flat_map(|caster| &caster.mirrors) {
+        stand_ins.stand_in(mirror, scene.instances[mirror as usize].pick);
+    }
+    (H4ObjectShadows { casters, base, shaders, probe, hidden: objects.hidden.clone(), stand_ins }, built)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::render::render_visibility_publish::HidingProbe;
     use blam_sim::render::render_objects_static_lighting::LightmapShadowMode;
 
     fn validate(label: &str, source: &str) {
@@ -807,7 +1035,8 @@ mod tests {
     #[test]
     fn the_shadow_shaders_validate() {
         validate("across", &across_source());
-        validate("down", &down_source());
+        validate("down (reused taps)", &down_source_for(false));
+        validate("down (control)", &down_source_for(true));
         validate("apply", &apply_source());
         let cube = cube_mesh(MaterialId(0));
         assert_eq!(cube.indices.len(), 36);
@@ -815,17 +1044,42 @@ mod tests {
         assert_eq!(state.write_mask[0], (wgpu::ColorWrites::GREEN | wgpu::ColorWrites::BLUE).bits() as u8, "R, the floating sun's, untouched");
     }
 
-    /// A caster per casting root with a drawn instance: its mirrors on the
-    /// mirror bit, its box on the volume bit; the stages per view come in
-    /// fours, nearest first. The control: an object that does not cast gets
-    /// nothing.
+    /// A single-pass material's part (albedo, nothing lit) casts nothing. The
+    /// controls: a deferred part, one lit in a single pass, and a transparent
+    /// one, which never casts.
     #[test]
-    fn casters_take_mirrors_and_a_box() {
-        use blam_sim::objects::object_placement::LevelObject;
+    fn albedo_only_parts_cast_no_shadow() {
+        use crate::render::views::render_player_view_halo4::{ALBEDO, STATIC_LIGHTING, TRANSPARENT};
+        struct Entries(&'static [EntryName]);
+        impl MaterialPasses for Entries {
+            fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
+                self.0.contains(&entry).then(|| PassRef {
+                    vertex: ShaderId(1),
+                    fragment: None,
+                    layout: position_layout().id(),
+                    interface: None,
+                    state: PassState::opaque(),
+                })
+            }
+        }
+        for (entries, kind, casts) in [
+            (&[ALBEDO][..], PartKind::Opaque, false),
+            (&[ALBEDO, STATIC_LIGHTING][..], PartKind::Opaque, true),
+            (&[STATIC_LIGHTING][..], PartKind::Opaque, true),
+            (&[TRANSPARENT][..], PartKind::Transparent, false),
+        ] {
+            let materials = [MaterialEntry { passes: Arc::new(Entries(entries)) }];
+            let part = MeshPart { index_start: 0, index_count: 3, material: MaterialId(0), kind, sort: None };
+            assert_eq!(part_casts(&materials, &part), casts, "{entries:?}");
+        }
+    }
+
+    /// Two crates 10 apart with an instance each, of the shadow modes given.
+    fn crates(modes: [LightmapShadowMode; 2]) -> (Halo3LevelObjects, Scene) {
         use blam_sim::objects::object_definitions::Halo3ObjectDefinition;
-        let mut objects = Halo3LevelObjects::default();
-        let definition = |mode| Halo3ObjectDefinition { lightmap_shadow_mode: mode, ..Halo3ObjectDefinition::default() };
-        objects.definitions = vec![definition(LightmapShadowMode::Default), definition(LightmapShadowMode::Never)];
+        use blam_sim::objects::object_placement::{LevelObject, LevelObjects};
+        let definitions = modes.map(|mode| Halo3ObjectDefinition { lightmap_shadow_mode: mode, ..Halo3ObjectDefinition::default() }).to_vec();
+        let mut objects = Halo3LevelObjects { list: LevelObjects { definitions, ..LevelObjects::default() }, ..Halo3LevelObjects::default() };
         let object = |kind, definition: u32, at: f32, root: u32| LevelObject {
             created: root,
             placement: root,
@@ -864,6 +1118,30 @@ mod tests {
                 pick: PickId::object(k),
             });
         }
+        (objects, scene)
+    }
+
+    /// Crates 0 and 1, both casting in view.
+    pub(crate) fn hiding_probe(hidden: &HiddenObjects) -> HidingProbe {
+        let (mut objects, mut scene) = crates([LightmapShadowMode::Default; 2]);
+        objects.hidden = hidden.clone();
+        let (shadows, _) = h4_object_shadows_layer(&mut scene, &objects, None, &[]);
+        let eye = blam_sim::camera::flying_camera::FlyingCamera { position: blam_tags::math::RealPoint3d { x: -6.0, y: 0.0, z: 2.0 }, yaw: 0.0, pitch: -0.2, fov_y: 1.2, speed: 1.0 }.view([640, 360]);
+        HidingProbe::new("lightmap shadows", move |_| {
+            let stages = shadows.stages(&eye);
+            let maps = stages.iter().filter(|stage| stage.entry == SHADOW_GENERATE).filter_map(|stage| stage.view.as_ref()?.visible.as_ref());
+            let casters = maps.flat_map(|visible| &visible.instances).filter_map(|(mirror, _)| shadows.casters.iter().find(|caster| caster.mirrors.contains(mirror)));
+            casters.map(|caster| caster.object).collect()
+        })
+    }
+
+    /// A caster per casting root with a drawn instance: its mirrors on the
+    /// mirror bit, its box on the volume bit; the stages per view come in
+    /// fours, nearest first. The control: an object that does not cast gets
+    /// nothing.
+    #[test]
+    fn casters_take_mirrors_and_a_box() {
+        let (objects, mut scene) = crates([LightmapShadowMode::Default, LightmapShadowMode::Never]);
         let (shadows, built) = h4_object_shadows_layer(&mut scene, &objects, None, &[]);
         assert_eq!((built.casters, built.drawn, built.blob, built.mirrors), (1, 1, 1, 1), "{built:?}");
         let caster = &shadows.casters[0];
@@ -883,6 +1161,12 @@ mod tests {
         let names: Vec<&str> = shadows.stages(&eye).iter().map(|s| s.name).collect();
         assert_eq!(names, ["halo4 shadow generate", "halo4 shadow variance across", "halo4 shadow variance down", "halo4 shadow apply"]);
         assert_eq!(shadows.target(2), TargetRef::Frame(6));
+        // Hidden after the layer was built, the crate casts nothing; shown
+        // again, it does.
+        objects.hidden.set(std::collections::HashSet::from([0]));
+        assert!(shadows.stages(&eye).is_empty(), "a hidden crate casts no shadow");
+        objects.hidden.set(std::collections::HashSet::new());
+        assert_eq!(shadows.stages(&eye).len(), 4);
         let away = blam_sim::camera::flying_camera::FlyingCamera {
             position: blam_tags::math::RealPoint3d { x: -6.0, y: 0.0, z: 2.0 },
             yaw: std::f32::consts::PI,
@@ -892,6 +1176,25 @@ mod tests {
         }
         .view([640, 360]);
         assert!(shadows.stages(&away).is_empty(), "the control: a box behind the camera draws nothing");
+
+        // An edit moves the crate behind the camera: its box and light view
+        // go with it. A crate that is gone casts nothing.
+        use blam_sim::objects::object_edits::{ObjectEdit, ObjectMove};
+        let mut edits = ObjectEdits::default();
+        let by = ObjectMove([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, -20.0, 0.0, 0.0]);
+        edits.insert(0, ObjectEdit::Moved(by));
+        let mut followed = objects.list.clone();
+        followed.follow(&edits);
+        let mut patched = crate::render::render::scene_at(&scene, 0.0);
+        let moved = shadows.edited(&mut patched, &edits, &followed);
+        assert_eq!(moved.casters[0].sphere, BoundingSphere { center: [-20.0, 0.0, 0.0], radius: 1.0 });
+        assert_eq!(moved.casters[0].view.position, by.point(caster.view.position));
+        let volume = caster.volume as usize;
+        assert_eq!(patched.instances[volume].transform[9], scene.instances[volume].transform[9] - 20.0);
+        assert!(moved.stages(&eye).is_empty() && moved.stages(&away).len() == 4);
+        assert_eq!(shadows.stages(&eye).len(), 4, "the loaded shadows stay");
+        edits.insert(0, ObjectEdit::Gone);
+        assert!(moved.edited(&mut patched, &edits, &followed).casters.is_empty());
     }
 
 }

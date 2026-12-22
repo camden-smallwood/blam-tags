@@ -53,8 +53,21 @@ pub fn append_collision_jms(
         let key = (material_index, triangle.region.max(0));
         let index = *cell_of.entry(key).or_insert_with(|| {
             let material = material_index.and_then(|index| jms.materials.get(index));
-            let label = material.map(|material| MaterialLabel::parse(&material.material_name));
-            let (region_name, permutation_name) = if let Some(label) = label
+            // CE emits "{permutation} {region}" verbatim, with a separate
+            // region table. Both names can contain spaces. Only use the
+            // table if it matches the complete suffix; ordinary JMS labels
+            // may carry a slot or LOD and override the triangle's region.
+            let cell = material.and_then(|m| {
+                let region = jms.regions.get(usize::try_from(triangle.region).ok()?)?;
+                let permutation = m.material_name.strip_suffix(region)?.strip_suffix(' ')?;
+                let parsed = MaterialLabel::parse(&m.material_name);
+                (!region.is_empty() && !permutation.is_empty() && parsed.slot.is_none() && parsed.lod.is_none())
+                    .then(|| (region.clone(), permutation.to_owned()))
+            });
+            let label = material.filter(|_| cell.is_none()).map(|material| MaterialLabel::parse(&material.material_name));
+            let (region_name, permutation_name) = if let Some(cell) = cell {
+                cell
+            } else if let Some(label) = label
                 .as_ref()
                 .filter(|label| label.region != "default" || label.permutation != "default")
             {

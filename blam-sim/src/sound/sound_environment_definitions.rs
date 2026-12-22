@@ -44,9 +44,10 @@
 //! `0x1401F4070` calling `0x14015CAC0`, `0x14015CA40`, `0x14015C460`;
 //! grind.md `0x14017f090`). Three outcomes are kept apart: an unresolved
 //! lookup (no lookup ran: keep the last state), outside every active BSP (a
-//! real result: nothing selected, so ambience and rooms fade out;
-//! reach-ambience-reentry.md, reach-reverb-device.md) and a real all-`NONE`
-//! result.
+//! real result: nothing selected) and a real all-`NONE` result. The world
+//! asks with the observer's held cluster ([`ListenerCluster::observe`]), so
+//! a camera that leaves the map stays in the cluster it left; outside comes
+//! up only until the first cluster is found after the structures changed.
 //!
 //! Each selection carries up to two ambience and two reverb palettes with
 //! their distances and the disc (portal or transition face) the secondary is
@@ -85,6 +86,7 @@ use crate::scenario::scenario_resources::resource_references;
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
 use crate::sound::sound_commands::{ListenerState, RoomParams};
 use crate::sound::sound_media::wwise_short_id;
+use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_cluster_palettes::{
     ClusterBounds, ClusterDataSource, ClusterPaletteKind, ClusterPaletteRow, ClusterPaletteTable, halo2_cluster_palettes_build, read_cluster_bounds, read_sbsp_palettes,
 };
@@ -360,6 +362,29 @@ pub struct ListenerCluster {
     /// every active BSP*, a real result that selects nothing (sectors and
     /// transitions are still tested for Reach on).
     pub resolved: bool,
+}
+
+impl ListenerCluster {
+    /// Take this update's lookup the way every title's observer does: a
+    /// location in a cluster replaces the last one, a location in none does
+    /// not, so a camera that leaves the map keeps the cluster it left
+    /// (CE MCC `0x506240`; H2 `tag_test` `0x4433E0`; Ares `observer.cpp`;
+    /// ODST `atlas_tag_test` `0x140536430`; Reach Sapien `0x140561B30`;
+    /// H4 Sapien `0x140601000`; H2A Sapien `0x1405BFE70`). Start again from
+    /// the default when the active structures change: the engine then writes
+    /// the location even when it is invalid (CE MCC `0x506560`; Ares
+    /// `observer_initialize_for_new_structure_bsp`).
+    pub fn observe(&mut self, found: ListenerCluster) {
+        if found.bsp_cluster.is_some() || self.bsp_cluster.is_none() {
+            *self = found;
+        }
+    }
+
+    /// The cluster as a [`ClusterReference`]; `None` without one.
+    pub fn reference(self) -> Option<ClusterReference> {
+        let (bsp, cluster) = self.bsp_cluster?;
+        Some(ClusterReference { bsp: u8::try_from(bsp).ok()?, cluster })
+    }
 }
 
 /// A disc a secondary room or ambience is heard through: a portal (its

@@ -129,8 +129,8 @@ pub struct ObjectInstance {
     pub pick: PickId,
     /// The object's bounding sphere, world space.
     pub sphere: BoundingSphere,
-    /// Its model's fade. An attachment fades by its ultimate parent's
-    /// (2-h3-placed §11).
+    /// Its model's fade. In Halo 3 and ODST an attachment has its ultimate
+    /// parent's (2-h3-placed §11, `object_fades_from_itself`).
     pub fade: FadeRange,
 }
 
@@ -162,6 +162,45 @@ pub fn device_pose_for(animations: Option<&[Option<Arc<DeviceAnimation>>]>, pick
     }
 }
 
+/// The node that carries each part's sort point, by scene mesh: the object
+/// meshes left at their default pose that have a transparent part to sort,
+/// which a turning device or a looping scenery poses at each draw.
+#[derive(Debug, Clone, Default)]
+pub struct MeshSortNodes(HashMap<u32, Arc<[usize]>>);
+
+impl MeshSortNodes {
+    /// `mesh`'s `parts` follow `nodes`, one a part.
+    pub(crate) fn record(&mut self, mesh: MeshId, parts: &[MeshPart], nodes: Vec<usize>) {
+        if parts.iter().any(|part| part.kind == PartKind::Transparent && part.sort.is_some()) {
+            self.0.insert(mesh.0, nodes.into());
+        }
+    }
+
+    /// How an instance of `mesh` moves its parts' sort points while
+    /// `rows_at` (the skinning rows at a scene time) poses it; none where
+    /// nothing of it sorts.
+    pub(crate) fn motion(&self, mesh: MeshId, rows_at: impl Fn(f32) -> Arc<Vec<[f32; 4]>> + Send + Sync + 'static) -> Option<Arc<dyn InstanceMotion>> {
+        let nodes = self.0.get(&mesh.0)?;
+        Some(Arc::new(ClockSortPose::new(Arc::clone(nodes), rows_at)))
+    }
+}
+
+/// Have the transparent parts of the turning devices (`animations`, by
+/// object) among `instances` of `scene` sort where their nodes are at each
+/// draw, as the games place a part's sort point by its skinning matrix (H3
+/// Sapien `0x14085B620`, Reach Sapien `0x140BAE790`, Halo 4 Sapien
+/// `0x140C7B7B0`). A device at rest has its pose in its mesh already.
+pub(crate) fn sort_turning_devices(scene: &mut Scene, instances: std::ops::Range<u32>, animations: &[Option<Arc<DeviceAnimation>>], nodes: &MeshSortNodes) {
+    use crate::render::render_picking::Picked;
+    for index in instances {
+        let Some(instance) = scene.instances.get(index as usize) else { continue };
+        let Picked::Object(object) = instance.pick.decode() else { continue };
+        let Some(animation) = animations.get(object as usize).cloned().flatten() else { continue };
+        let Some(motion) = nodes.motion(instance.mesh, move |time| animation.rows_at(time)) else { continue };
+        scene.moving.insert(index, motion);
+    }
+}
+
 /// A single-node gear whose rest pose is built into its vertices (Halo 2's
 /// level objects, `halo2_compose`), turned by moving its instance
 /// (`Scene::moving`): `placement ∘ S(t) ∘ S(rest)⁻¹`, `S` the node's
@@ -189,7 +228,7 @@ impl BakedGearMotion {
     }
 }
 
-impl crate::render::render_scene::InstanceMotion for BakedGearMotion {
+impl InstanceMotion for BakedGearMotion {
     fn transform_at(&self, time: f32) -> Option<[f32; 12]> {
         use blam_tags::math::matrix_math::compose;
         let turned = node0_columns(&self.animation.rows_at(time));
@@ -367,6 +406,7 @@ pub fn halo3_device_poses(host: &crate::host::Host, source: &blam_tags::tag_file
         let rows = rest.rows_at(0.0);
         objects.objects[index].pose = Some(Arc::from(rows.as_slice()));
     }
+    objects.find_live(&out);
     out
 }
 
@@ -375,6 +415,7 @@ mod tests {
     use super::*;
     use blam_sim::devices::devices::DeviceFunctions;
     use blam_sim::models::render_model_markers::RenderModelPreviewNode;
+    use blam_sim::objects::object_functions::live::LiveObject;
 
     /// With `BLAM_TEST_H3EK`: cyberdyne's two jump fans turn (gear machines
     /// at 5/3 a second, their `device:position` decoded), and their rows
@@ -489,7 +530,6 @@ mod tests {
     /// velocity 0, never moves.
     #[test]
     fn a_baked_gear_moves_its_instance() {
-        use crate::render::render_scene::InstanceMotion;
         use blam_tags::math::RealQuaternion;
         let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
         let nodes = vec![RenderModelPreviewNode { name: "wheel".to_owned(), parent: -1, bind_rotation: [0.0, 0.0, 0.0, 1.0], bind_translation: [0.0; 3], inverse_bind: identity }];
@@ -509,6 +549,59 @@ mod tests {
         assert_eq!(&turned[9..], &placement[9..], "it turns in place");
         let still = BakedGearMotion::new(placement, &rest, DeviceAnimation::new(&nodes, &names, &frames, 0.0, 0.0));
         assert_eq!(still.transform_at(0.25), still.transform_at(0.0), "control: no velocity");
+    }
+
+    /// A level object's transparent parts sort where their nodes are: with a
+    /// stored pose the point is posed as the mesh's vertices are, and a
+    /// turning gear's follows the clock while its instance stays put. The
+    /// controls: a still object on the same mesh, and a mesh with nothing
+    /// transparent, get no motion.
+    #[test]
+    fn level_object_sort_points_follow_their_nodes() {
+        use crate::render::render_mesh::SortPoint;
+        use crate::render_methods::render_method_submit::MaterialId;
+        use blam_sim::models::models::BatchSortPosition;
+        use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let node = |name: &str, parent: i16| RenderModelPreviewNode { name: name.to_owned(), parent, bind_rotation: [0.0, 0.0, 0.0, 1.0], bind_translation: [0.0; 3], inverse_bind: identity };
+        let nodes = [node("cage", -1), node("wheel", 0)];
+        // The wheel slides along x, four units in the clip.
+        let frames: Vec<Vec<PreviewNodeTransform>> = (0..5).map(|f| vec![PreviewNodeTransform { rotation: [0.0, 0.0, 0.0, 1.0], translation: [f as f32, 0.0, 0.0], scale: 1.0 }]).collect();
+        let turning = Arc::new(DeviceAnimation::new(&nodes, &["wheel".to_owned()], &frames, 0.0, 1.0));
+        let place = BatchSortPosition { point: [0.0, 2.0, 0.0], node: 1, farther: 0.1 };
+
+        let stored = turning.rows_at(0.5);
+        let vertex = RenderModelVertex { position: place.point, node_indices: [1.0, 0.0, 0.0, 0.0], node_weights: [1.0, 0.0, 0.0, 0.0], ..RenderModelVertex::default() };
+        let posed = SortPoint::of_batch(place, Some(&stored));
+        assert_eq!(posed.position, pose_preview_vertices(&[vertex], &stored)[0].position);
+        assert_ne!(posed.position, place.point, "the pose moves it");
+        assert_eq!(posed.farther, 0.1);
+
+        let part = |kind: PartKind, sort: Option<SortPoint>| MeshPart { index_start: 0, index_count: 3, material: MaterialId(0), kind, sort };
+        let glass = [part(PartKind::Opaque, None), part(PartKind::Transparent, Some(SortPoint::of_batch(place, None)))];
+        let mut sort_nodes = MeshSortNodes::default();
+        sort_nodes.record(MeshId(0), &glass, vec![0, place.node]);
+        sort_nodes.record(MeshId(1), &glass[..1], vec![0]);
+        let placed = |mesh: u32, object: u32| Instance {
+            mesh: MeshId(mesh),
+            transform: IDENTITY_TRANSFORM,
+            lighting: InstanceLighting::None,
+            cubemap: None,
+            fade: FadeRange::default(),
+            cluster: None,
+            tags: DrawableTags::OBJECT,
+            pick: PickId::object(object),
+        };
+        let mut scene = Scene { instances: vec![placed(0, 0), placed(0, 1), placed(1, 0)], ..Scene::default() };
+        sort_turning_devices(&mut scene, 0..3, &[Some(Arc::clone(&turning)), None], &sort_nodes);
+        assert_eq!(scene.moving.keys().copied().collect::<Vec<_>>(), [0]);
+        assert_eq!(scene.placed(0), Some(IDENTITY_TRANSFORM), "the instance stays put");
+        for time in [0.0, 0.25, 0.5] {
+            let at = scene.moving[&0].pose_sort_point(1, place.point, time);
+            assert_eq!(at, SortPoint::of_batch(place, Some(&turning.rows_at(time))).position, "at {time}");
+        }
+        assert_ne!(scene.moving[&0].pose_sort_point(1, place.point, 0.0), scene.moving[&0].pose_sort_point(1, place.point, 0.5));
     }
 
     /// With `BLAM_TEST_H2EK`: zanzibar's big wheel is a gear at 30 s a turn
@@ -556,11 +649,12 @@ mod tests {
         let nodes = vec![RenderModelPreviewNode { name: "wheel".to_owned(), parent: -1, bind_rotation: [0.0, 0.0, 0.0, 1.0], bind_translation: [0.0; 3], inverse_bind: identity }];
         let rest = PreviewNodeTransform { rotation: [0.0, 0.0, 0.0, 1.0], translation: [0.0; 3], scale: 1.0 };
         let frames = vec![vec![rest]; 5];
-        let device = Arc::new(DeviceFunctions::new(None, Default::default(), 1.0, 0));
+        let device = DeviceFunctions::new(None, Default::default(), 1.0, 0);
+        let animation = Arc::new(DeviceAnimation::new(&nodes, &["wheel".to_owned()], &frames, 0.0, 0.5));
         let turning = Halo3LevelObjectState {
             functions: Some(device.values_at(0.0, 0.0)),
-            animation: Some(Arc::new(DeviceAnimation::new(&nodes, &["wheel".to_owned()], &frames, 0.0, 0.5))),
-            device: Some(Arc::clone(&device)),
+            live: Some(Arc::new(LiveObject::turning_device(device.clone(), Arc::clone(&animation)))),
+            animation: Some(animation),
             ..Default::default()
         };
         let at = |state: &Halo3LevelObjectState, time: f32| state.functions_at(time).expect("values")["position"];
@@ -613,11 +707,12 @@ mod tests {
         use crate::render::render_instance::PickId;
         let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
         let nodes = vec![RenderModelPreviewNode { name: "wheel".to_owned(), parent: -1, bind_rotation: [0.0, 0.0, 0.0, 1.0], bind_translation: [0.0; 3], inverse_bind: identity }];
-        let device = Arc::new(DeviceFunctions::new(None, Default::default(), 1.0, 1));
+        let device = DeviceFunctions::new(None, Default::default(), 1.0, 1);
+        let animation = Arc::new(DeviceAnimation::new(&nodes, &[], &[Vec::new()], 0.0, 0.25));
         let turning = Halo3LevelObjectState {
             functions: Some(device.values_at(0.0, 0.0)),
-            animation: Some(Arc::new(DeviceAnimation::new(&nodes, &[], &[Vec::new()], 0.0, 0.25))),
-            device: Some(device),
+            live: Some(Arc::new(LiveObject::turning_device(device, Arc::clone(&animation)))),
+            animation: Some(animation),
             ..Default::default()
         };
         let table = vec![Halo3LevelObjectState::default(), turning];
@@ -758,9 +853,9 @@ use blam_tags::math::real_math::unit_or_unchanged;
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_instance::Instance;
 use crate::render::render_instance::InstanceLighting;
-use crate::render::render_mesh::MeshId;
+use crate::render::render_mesh::{MeshId, MeshPart, PartKind};
 
-use crate::render::render_scene::Scene;
+use crate::render::render_scene::{ClockSortPose, InstanceMotion, Scene};
 #[cfg(test)]
 use blam_sim::geometry::geometry_sampling::Sh9Light;
 
@@ -835,6 +930,34 @@ impl Halo3LevelObjects {
             }
         }
         Self { list, instance_of, instances }
+    }
+
+    /// Move the edited objects ([`LevelObjects::follow`]) and their drawn
+    /// records.
+    pub fn follow(&mut self, edits: &blam_sim::objects::object_edits::ObjectEdits) {
+        self.list.follow(edits);
+        for index in edits.objects() {
+            let slot = self.instance(index as usize);
+            if let (Some(object), Some(instance)) = (self.list.objects.get(index as usize), slot.and_then(|slot| self.instances.get_mut(slot as usize))) {
+                instance.transform = object.transform;
+                instance.sphere = object.sphere;
+                if let Some(root) = self.list.fade_move(index, edits) {
+                    instance.fade = instance.fade.moved(&root.0);
+                }
+            }
+        }
+    }
+
+    /// Take the objects `family` as `built` has them, a table of the same
+    /// objects in which an edit built them again.
+    pub fn take_family(&mut self, built: &Self, family: &[u32]) {
+        self.list.splice(&built.list, family);
+        for &index in family {
+            let slot = self.instance(index as usize).map(|slot| slot as usize);
+            if let Some((from, to)) = slot.and_then(|slot| built.instances.get(slot).zip(self.instances.get_mut(slot))) {
+                to.clone_from(from);
+            }
+        }
     }
 
     /// Object `index`'s slot in [`Self::instances`], if it is drawn.
@@ -1337,7 +1460,7 @@ mod tests_objects {
     }
 
     /// Where a lens flare part of an effect attached at marker `fx` lands
-    /// (`EffectFlarePart::world_place`), on an object turned to (−y, −x, −z)
+    /// (`PartPlace::level_frames`), on an object turned to (−y, −x, −z)
     /// at (10, 20, 30), the part pitched 65° on its location:
     /// - at `up` in Halo 3: the frame `effect_marker_list_get_marker`
     ///   (halo3.dll 0x18014FE30) builds in the object's space, up its −y,
@@ -1347,34 +1470,46 @@ mod tests_objects {
     ///   +y: forward (0, 0.91, 0.42);
     /// - world-oriented at `fx`: the marker's place, the world's axes:
     ///   forward (0.42, 0, 0.91);
-    /// - `replace` is the attachment's marker.
+    /// - `replace` is the attachment's marker;
+    /// - each marker of its location's name makes one, 16 at most; a name no
+    ///   marker has makes none, but for `root`.
     ///
     /// Control: at `fx` it turns with the object: forward (−0.42, 0, −0.91),
     /// at the marker's world place (8, 19, 27).
     #[test]
     fn effect_flare_parts_land_where_the_game_makes_them() {
-        use blam_sim::render::render_lens_flares::EffectFlarePart;
+        use blam_sim::effects::effects::PartPlace;
         use blam_tags::game::GameId;
         let to_world = [0.0, -1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 10.0, 20.0, 30.0];
         // Forward along the object's +y, up its +z, at (1, 2, 3).
-        let marker = ModelMarker { group: "fx".into(), region: None, permutation: None, frame: [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 3.0] };
+        let marker = |group: &str, x: f32| ModelMarker { group: group.into(), region: None, permutation: None, frame: [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, x, 2.0, 3.0] };
+        let mut markers = vec![marker("fx", 1.0)];
+        markers.extend((0..20).map(|x| marker("strip", x as f32)));
         let objects = Halo3LevelObjects::from_list(LevelObjects {
             objects: vec![test_placed_object(0, "", to_world)],
-            models: vec![Halo3ObjectModel { markers: vec![marker], ..Default::default() }],
+            models: vec![Halo3ObjectModel { markers, ..Default::default() }],
             ..Default::default()
         });
         let pitch = 65f32.to_radians();
         let (s, c) = pitch.sin_cos();
-        let part = |marker: &str, world_oriented: bool| EffectFlarePart {
-            flare: blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"lens")), path: "f".into() },
-            marker: marker.into(),
-            lasts: false,
-            scales: [false; 2],
-            placement: ([0.0; 3], 0.0, pitch),
-            world_oriented,
-        };
         let sim = |game| crate::host::render_sim_rules(Some(game));
-        let place = |marker: &str, world_oriented: bool, game| part(marker, world_oriented).world_place(&objects, 0, "fx", sim(game)).expect("placed");
+        let places = |marker: &str, world_oriented: bool, game| {
+            let part = PartPlace { marker: marker.into(), placement: ([0.0; 3], 0.0, pitch), world_oriented };
+            part.level_frames(&objects, 0, "fx", sim(game)).iter().map(|place| (place.position, place.axes[0])).collect::<Vec<_>>()
+        };
+        for game in [GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
+            assert_eq!(places("strip", false, game).len(), 16, "{game:?}: one for each marker of the name, 16 at most");
+            assert!(places("lost", false, game).is_empty(), "{game:?}: no marker answers, the attachment's own neither");
+            assert!(places("", false, game).is_empty(), "{game:?}: a location with no name");
+            let root = places("root", false, game);
+            assert_eq!(root.len(), 1, "{game:?}: the object's own origin");
+            assert!(close(root[0].0, [10.0, 20.0, 30.0]), "{game:?}: {root:?}");
+        }
+        let place = |marker: &str, world_oriented: bool, game| {
+            let found = places(marker, world_oriented, game);
+            assert_eq!(found.len(), 1, "{marker} in {game:?}");
+            found[0]
+        };
         let (at, forward) = place("up", false, GameId::Halo3);
         assert!(close(at, [10.0, 20.0, 30.0]) && close(forward, [s, 0.0, c]), "{at:?} {forward:?}");
         let (at, forward) = place("up", false, GameId::Halo4);
@@ -2124,7 +2259,8 @@ mod mcc_fade_tests {
     use blam_tags::math::RealPoint3d;
 
     /// The default video setting makes the tag's 1 a 3, and a warthog's
-    /// 120/130 fade 360/390: whole at 200, half at 375, gone at 390. The
+    /// 120/130 fade 360/390: whole at 200, half at 375, gone past 390, by
+    /// the distance the camera's field of view scales. The
     /// control: the tag's fade alone (modifier 1) has it gone at 200. A
     /// model with no fade distances keeps the size rule whatever the
     /// modifier.
@@ -2135,12 +2271,20 @@ mod mcc_fade_tests {
         let camera = FlyingCamera { position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }, yaw: 0.0, pitch: 0.0, fov_y: std::f32::consts::FRAC_PI_2, speed: 1.0 };
         let view = camera.view([1280, 720]);
         let at = |d: f32| BoundingSphere { center: [d, 0.0, 0.0], radius: 1.0 };
-        let warthog = FadeRange::of_object(mcc_object_fade(120.0, 130.0, OBJECT_FADE_MODIFIER));
-        assert_eq!(warthog.alpha(&view, &at(200.0)), 1.0);
-        assert!((warthog.alpha(&view, &at(375.0)) - 0.5).abs() < 1e-3);
-        assert_eq!(warthog.alpha(&view, &at(390.0)), 0.0);
-        assert_eq!(FadeRange::of_object(mcc_object_fade(120.0, 130.0, 1.0)).alpha(&view, &at(200.0)), 0.0, "control: the tag's fade alone");
-        assert_eq!(FadeRange::of_object(mcc_object_fade(0.0, 0.0, OBJECT_FADE_MODIFIER)).distance, None);
+        // A part of the object, whose own size and place do not count.
+        let part = BoundingSphere { center: [0.0; 3], radius: 0.01 };
+        let scale = blam_sim::decorators::decorator_draw::camera_fov_scale(&view);
+        let warthog = |m: f32, lod: f32| FadeRange::of_object(mcc_object_fade(120.0, 130.0, m, &at(lod / scale))).alpha(&view, &part);
+        assert_eq!(warthog(OBJECT_FADE_MODIFIER, 200.0), 1.0);
+        assert!((warthog(OBJECT_FADE_MODIFIER, 375.0) - 0.5).abs() < 1e-3);
+        assert_eq!(warthog(OBJECT_FADE_MODIFIER, 390.1), 0.0);
+        assert_eq!(warthog(1.0, 200.0), 0.0, "control: the tag's fade alone");
+        // 720 lines at 90° make a radius-1 sphere 720 / d pixels: 33, half
+        // of 36 to 30, at 21.8.
+        let by_size = |d: f32| FadeRange::of_object(mcc_object_fade(0.0, 0.0, OBJECT_FADE_MODIFIER, &at(d)));
+        assert_eq!(by_size(10.0).distance, None);
+        assert_eq!((by_size(10.0).alpha(&view, &part), by_size(40.0).alpha(&view, &part)), (1.0, 0.0));
+        assert!((by_size(720.0 / 33.0).alpha(&view, &part) - 0.5).abs() < 0.02, "the root's pixels, not the part's");
         assert_eq!(object_fade_modifier(blam_tags::game::GameId::Halo3Odst), 1.0, "ODST: the tag's");
         assert_eq!(object_fade_modifier(blam_tags::game::GameId::Halo3), 3.0, "control: Halo 3 MCC's");
     }
@@ -2181,7 +2325,7 @@ mod mcc_fade_tests {
         // A cut where begin meets disappear.
         assert_eq!((fade_at(60.0, 60.0, 1.0, 59.9), fade_at(60.0, 60.0, 1.0, 60.1)), (1.0, 0.0));
         // Controls.
-        assert_eq!(FadeRange::of_object(mcc_object_fade(0.0, 0.0, OBJECT_FADE_MODIFIER)).distance, None, "Halo 3's rule fades a 0/0 model by size");
+        assert_eq!(FadeRange::of_object(mcc_object_fade(0.0, 0.0, OBJECT_FADE_MODIFIER, &probe)).distance, None, "Halo 3's rule fades a 0/0 model by size");
         assert_eq!(fade_at(b, d, 1.0, 200.0), 0.0, "the tag's modifier alone");
         // The centre distance alone (no radius, no LOD scale) would keep the
         // object at x = 200 whole; the game's LOD distance, 199·s ≈ 363, is past 300.
@@ -2190,31 +2334,26 @@ mod mcc_fade_tests {
 }
 
 
-use blam_sim::objects::objects::OBJECT_BOUNDING_SPHERE_MOTION_DISTANCE;
+use blam_sim::objects::objects::object_attached_sphere;
 
 use crate::render::render_visibility::ultimate_parents;
 
 /// A scene object's attached sphere, which the game lists and locates it
-/// by (`object_compute_bounding_sphere`, Ares `objects.cpp:9586`, and
-/// `object_compute_bounding_sphere_recursive` `:9663`): its bounding sphere
-/// (`ObjectInstance::sphere`) grown to hold each descendant's bounding
-/// sphere about the same centre, then wider by
-/// [`OBJECT_BOUNDING_SPHERE_MOTION_DISTANCE`].
+/// by: [`object_attached_sphere`] of its bounding sphere
+/// (`ObjectInstance::sphere`) and its descendants'.
 pub fn attached_sphere(scene: &Scene, object: u32) -> Option<BoundingSphere> {
     let root = scene.objects.get(object as usize)?;
-    let centre = root.sphere.center;
-    let mut radius = root.sphere.radius;
+    let mut descendants = Vec::new();
     let mut pending: Vec<u32> = root.attachments.iter().map(|a| a.0).collect();
     // Bounded, in case attachments form a loop.
     let mut left = scene.objects.len();
     while let Some(child) = pending.pop() {
         let Some(child) = scene.objects.get(child as usize).filter(|_| left > 0) else { continue };
         left -= 1;
-        let d: f32 = (0..3).map(|k| (child.sphere.center[k] - centre[k]).powi(2)).sum::<f32>().sqrt();
-        radius = radius.max(d + child.sphere.radius);
+        descendants.push(child.sphere);
         pending.extend(child.attachments.iter().map(|a| a.0));
     }
-    Some(BoundingSphere { center: centre, radius: radius + OBJECT_BOUNDING_SPHERE_MOTION_DISTANCE })
+    Some(object_attached_sphere(&root.sphere, descendants))
 }
 
 /// Where each of a scene's objects is located from: the ultimate parent
@@ -2411,17 +2550,17 @@ mod object_location_tests {
         }
     }
 
-    /// Reach 45_aftship: the four small hall doors (`machine@7[0]` to `[3]`,
+    /// Reach 45_aftship: the four small hall doors (device resource machines 0–3,
     /// `m45_hall_door_small01`) sit in the hull's doorways with their
     /// attached sphere's centre just outside the hull, in no cluster (a ray
-    /// from `machine@7[0]`'s centre meets BSP 1's hull 0.0003 away and its
+    /// from machine 0's centre meets BSP 1's hull 0.0003 away and its
     /// floor 0.77 below, within the 1.555 radius). Reach's `object_new`
     /// (360 X 0x82B3F830) calls `object_find_initial_location` (X
     /// 0x82B660D0, MCC `reach_tag_test` 0x140D45E40), whose
     /// `object_placement_find_initial_location` (X 0x82BD9B18, M
     /// 0x140D32630) finds a door from the surface its sphere touches: each
     /// door the sphere test finds is located there and listed there, and
-    /// `machine@7[0]` is one. Control: the reconnect's retry alone (the old
+    /// machine 0 is one. Control: the reconnect's retry alone (the old
     /// rule, which Reach used) leaves every door outside.
     #[test]
     fn aftship_hall_doors_outside_the_hull_join_the_cluster_their_spheres_touch() {
@@ -2460,8 +2599,15 @@ mod object_location_tests {
         let bounds = AttachedBounds::of(scene);
         let index = crate::render::render_picking_placements::PlacementIndex::build(level, &loaded.scene);
         let mut found = Vec::new();
+        // Merge ordinals depend on which resource layers were selected.
+        // Identify the four rows by the actual tag that owns them.
+        let owners: Vec<_> = level.scenario.merges.sources.iter().enumerate().filter_map(|(i, source)| {
+            (source.group == "scenario_devices_resource"
+                && source.path == r"levels\multi\45_aftship\resources\45_aftship").then_some(i)
+        }).collect();
+        let [owner] = owners[..] else { panic!("expected a unique Aftship device resource: {owners:?}") };
         for door in 0..4 {
-            let subject = SubjectRef::parse(&format!("machine@7[{door}]")).expect("a subject");
+            let subject = SubjectRef::parse(&format!("machine@{owner}[{door}]")).expect("a subject");
             let definition = index.placement_of(&subject).and_then(|p| level.scenario.placements.get(p as usize)).and_then(|p| p.definition.as_ref()).map(|d| d.path.clone());
             assert!(definition.as_deref().is_some_and(|d| d.ends_with("m45_hall_door_small01")), "{subject:?} is a hall door: {definition:?}");
             // The instances the partition takes (`partition_objects`).
@@ -2498,7 +2644,7 @@ mod object_location_tests {
                 }
             }
         }
-        assert!(found.contains(&0), "machine@7[0]'s sphere touches the hull: doors found {found:?}");
+        assert!(found.contains(&0), "machine 0's sphere touches the hull: doors found {found:?}");
     }
 
     fn object(at: [f32; 3], radius: f32, attachments: Vec<u32>, pick: u32) -> ObjectInstance {

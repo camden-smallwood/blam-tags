@@ -6,7 +6,9 @@
 //!   table, [`pass_state`]), depth tested and not written (written only when
 //!   alpha tested, `depth_mask(look.alpha_test)`), both faces, and alpha
 //!   written only by what covers the background (alpha blend and
-//!   premultiplied: `color_mask(.., covers)`).
+//!   premultiplied: `color_mask(.., covers)`). Every lit target takes the
+//!   same blend, as the games set it (`set_blend_state`, Halo 3 Sapien
+//!   0x14080A180); an `ldr_only` look writes the main target alone.
 //! - **Maps** (`sprite_maps`, `upload_image_linear`): base, alpha, palette
 //!   and second map in binding order, each with its baked sampler (else
 //!   wrapping as its image says, trilinear); an unmapped stage samples black
@@ -99,6 +101,12 @@ pub trait CornerFeed: Send + Sync {
         None
     }
 
+    /// Reach's exposure stops for the view, which the feed's corners stand
+    /// at; none leaves the material at the stops it was made with.
+    fn exposure_stops(&self) -> Option<f32> {
+        None
+    }
+
     /// Reach's particle fog for the view the feed was last asked for, where
     /// a level gives one ([`ReachParticleFog`](crate::effects::particle_emitter::ReachParticleFog)).
     fn reach_fog(&self) -> Option<crate::effects::particle_emitter::ReachParticleFog> {
@@ -118,7 +126,8 @@ pub struct ParticleMaterial {
     /// The ten lighting constants a lit look reads (`gen3_lighting_constants`;
     /// in a level, the placement's probe through `ravi_constants`).
     lighting: [[f32; 4]; 10],
-    /// Reach's area screen effects' exposure stops.
+    /// Reach's exposure stops where the feed gives none
+    /// ([`CornerFeed::exposure_stops`]).
     stops: f32,
     /// The frame target the soft fade reads, `None` where the game keeps no
     /// depth copy (Halo 2, whose particles have no fade).
@@ -196,6 +205,9 @@ pub fn particle_state(look: &SpriteShader) -> PassState {
     let covers = matches!(look.blend, AlphaBlendMode::AlphaBlend | AlphaBlendMode::PreMultipliedAlpha);
     let mask = if covers { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::COLOR };
     state.write_mask = [mask.bits() as u8; 4];
+    if look.ldr_only {
+        state.write_mask[1..].fill(0);
+    }
     state.depth_write = look.alpha_test;
     state.cull = CullKey::NONE;
     state
@@ -211,6 +223,10 @@ fn sort_layer_of(layer: GlobalSortLayer) -> SortLayer {
 }
 
 impl MaterialPasses for ParticleMaterial {
+    fn corner_stride(&self, _: EntryName) -> Option<usize> {
+        Some(crate::effects::particle_emitter::CORNER_BYTES)
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
         let state = if entry == PARTICLE_ENTRY && !distorts(&self.look) && left_out(&self.look, self.frame_copy.is_some()).is_none() {
@@ -230,7 +246,8 @@ impl MaterialPasses for ParticleMaterial {
     fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
         let _ = entry;
         let fog = if self.fog_table { self.feed.reach_fog() } else { None };
-        crate::effects::particle_emitter::particle_block_with_fog(&self.look, &self.lighting, (self.stops, self.feed.illum_exposure()), self.depth.is_some(), draw.view, fog, self.feed.h2_fog())
+        let stops = self.feed.exposure_stops().unwrap_or(self.stops);
+        crate::effects::particle_emitter::particle_block_with_fog(&self.look, &self.lighting, (stops, self.feed.illum_exposure()), self.depth.is_some(), draw.view, fog, self.feed.h2_fog())
     }
 
     fn draw_storage(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<StorageData> {
@@ -463,6 +480,19 @@ mod tests {
         tested.alpha_test = true;
         assert!(particle_state(&tested).depth_write);
         assert_ne!(particle_state(&SpriteShader::plain(AlphaBlendMode::Additive)).blend, alpha.blend, "the blend follows the look");
+    }
+
+    /// The dark target takes the main one's blend and mask, whatever the
+    /// blend; an `ldr_only` look leaves it alone and nothing else changes.
+    #[test]
+    fn both_lit_targets_blend_alike_unless_a_look_is_ldr_only() {
+        for blend in [AlphaBlendMode::Opaque, AlphaBlendMode::Additive, AlphaBlendMode::Multiply, AlphaBlendMode::AlphaBlend, AlphaBlendMode::DoubleMultiply, AlphaBlendMode::PreMultipliedAlpha] {
+            let both = particle_state(&SpriteShader::plain(blend));
+            assert_eq!((both.blend[1], both.write_mask[1]), (both.blend[0], both.write_mask[0]), "{blend:?}");
+            let main = particle_state(&SpriteShader { ldr_only: true, ..SpriteShader::plain(blend) });
+            assert_eq!(main.write_mask, [both.write_mask[0], 0, 0, 0], "{blend:?}, ldr_only");
+            assert_eq!(main.blend, both.blend, "{blend:?}, ldr_only");
+        }
     }
 
     /// Five textures: four maps (black where unmapped) and the depth, or

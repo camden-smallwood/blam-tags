@@ -353,7 +353,8 @@ pub const PARTICLE_OBJECT_PERMUTATION: &str = "default";
 /// selection. JMS is export-only — never used for rendering.
 ///
 /// `game` is the kit's game, where known: the tag alone does not tell Reach
-/// from Halo 4, which sort their transparent parts differently ([`PartSort`]).
+/// from Halo 4, and only Reach maps its instance placements' nodes
+/// ([`reach_instance_placement_node`]).
 pub fn render_model_geometry(
     render_tag: &TagFile,
     game: Option<GameId>,
@@ -385,7 +386,7 @@ pub fn render_model_geometry_at(
         &render_model,
         &render_meshes,
         PartRule::of_tag(render_tag),
-        &PartSort::of_tag(render_tag, &render_meshes, game),
+        &PartSort::of_tag(render_tag, &render_meshes),
     );
     preview.detail_levels = detail_levels;
     finish_render_model(generation, render_tag, &mut preview);
@@ -530,43 +531,57 @@ impl PartRule {
 /// Where a render model's parts sort among the transparents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PartSort {
-    /// Nowhere of their own: the sort measures each batch where it is posed.
-    /// Halo 4's, H2A's and Halo 2's, whose rules are not carried (Halo 4's
-    /// `add_transparent_mesh_part`, X360 0x83b211b0, also adds its
-    /// material's transparent sort offset), and a Reach-format tag whose
-    /// kit's game is not known.
-    Unsorted,
     /// At the engine's sorting position, on its first node: Halo CE's part
     /// centroid, and whatever the Campaign Evolved reconstruction carries.
     Authored,
-    /// Halo 3's and ODST's (`c_object_renderer::submit_object_mesh_parts`
-    /// and `add_transparent_mesh_part`, Ares `render/render_objects.cpp`
-    /// 541-551 and 661-700): the part's positioning point, or the origin when
-    /// it has none or its mesh sorts by region index, through its region's
-    /// first skinning matrix, taken `region_index * 0.1` farther. ODST's
-    /// (atlas_tag_test 0x140976760 and its caller 0x14097a460) is the same,
-    /// and so is Reach's (`add_transparent_mesh_part` X360 0x82742f80, its
-    /// caller's origin choice and `render_model_build_skinning` 0x83046d20
-    /// match Ares). By mesh, the node that matrix poses
-    /// ([`region_first_node`]).
+    /// Halo 2's (Sapien 0x82C500): every part of a section at the origin of
+    /// one of the object's skinning matrices. By section, the node that
+    /// matrix poses (`halo2_section_node`).
+    Node(Vec<usize>),
+    /// Halo 3's and every later game's
+    /// (`c_object_renderer::submit_object_mesh_parts` and
+    /// `add_transparent_mesh_part`, Ares `render/render_objects.cpp` 541-551
+    /// and 661-700): the part's positioning point, or the origin when it has
+    /// none or its mesh sorts by region index, through its region's first
+    /// skinning matrix, taken `region_index * 0.1` farther. The function is
+    /// the same in every Sapien: Halo 3 0x14085B620, ODST 0x1408D1D80, Reach
+    /// 0x140BAE790, Halo 4 0x140C7B7B0, Halo 2 Anniversary 0x140C79E20. By
+    /// mesh, the node that matrix poses (`region_first_node`).
     Region(Vec<usize>),
 }
 
 impl PartSort {
     /// How `render_tag`'s game sorts its parts; `meshes` are its derived
-    /// meshes, in the tag's order, and `game` the kit's game where known
-    /// (only Reach needs it: its tags are Halo 4's shape).
-    pub fn of_tag(
-        render_tag: &TagFile,
-        meshes: &[RenderMesh],
-        game: Option<GameId>,
-    ) -> Self {
-        if blam_tags::game::Game::of(render_tag) == blam_tags::game::Game::Halo1 {
-            return Self::Authored;
+    /// meshes, in the tag's order.
+    pub fn of_tag(render_tag: &TagFile, meshes: &[RenderMesh]) -> Self {
+        match blam_tags::game::Game::of(render_tag) {
+            blam_tags::game::Game::Halo1 => Self::Authored,
+            blam_tags::game::Game::Halo2 => Self::of_sections(render_tag, meshes),
+            blam_tags::game::Game::Halo3 => Self::of_regions(render_tag, meshes),
         }
-        if !is_halo3_or_odst(render_tag) && game != Some(GameId::HaloReach) {
-            return Self::Unsorted;
-        }
+    }
+
+    /// [`Self::Node`], from a Halo 2 render model's sections.
+    fn of_sections(render_tag: &TagFile, meshes: &[RenderMesh]) -> Self {
+        let root = render_tag.root();
+        let force_node_maps = crate::tag_files::tag_fields::has_flag(root, "flags", "force node maps");
+        let sections = root.field("sections").and_then(|field| field.as_block());
+        let first_mapped = |section: usize| -> Option<u8> {
+            let section = sections.as_ref()?.element(section)?;
+            let nodes = section.field_path("section data[0]/node map")?.as_block()?;
+            nodes.element(0)?.read_int_any("node index").map(|node| node as u8)
+        };
+        Self::Node(
+            meshes
+                .iter()
+                .enumerate()
+                .map(|(index, mesh)| halo2_section_node(force_node_maps, first_mapped(index), mesh.rigid_node_index))
+                .collect(),
+        )
+    }
+
+    /// [`Self::Region`], from a gen3 render model's node maps.
+    fn of_regions(render_tag: &TagFile, meshes: &[RenderMesh]) -> Self {
         let node_maps = render_tag
             .root()
             .field("render geometry")
@@ -594,8 +609,8 @@ impl PartSort {
     /// How the parts of mesh `mesh_index`, in region `region_index`, sort.
     fn of_mesh(&self, region_index: usize, mesh_index: usize) -> MeshSort {
         match self {
-            Self::Unsorted => MeshSort::Unsorted,
             Self::Authored => MeshSort::Authored,
+            Self::Node(nodes) => MeshSort::Node(nodes.get(mesh_index).copied().unwrap_or(0)),
             Self::Region(nodes) => MeshSort::Region {
                 region_index,
                 node: nodes.get(mesh_index).copied().unwrap_or(0),
@@ -606,7 +621,8 @@ impl PartSort {
 
 /// The node whose skinning matrix comes first in a mesh's region, as Halo
 /// 3's `render_model_build_skinning` lays them out (Ares
-/// `models/model_skinning.cpp:196-237`): the mesh's first node-map entry when
+/// `models/model_skinning.cpp:196-237`; Halo 4 Sapien 0x1405130D0 and Halo 2
+/// Anniversary Sapien 0x140511260 do the same): the mesh's first node-map entry when
 /// the geometry has node maps at all, else its rigid node, else node 0 (the
 /// skeleton's own matrices, from the first). A mesh with an empty map in
 /// geometry that has them takes node 0.
@@ -617,11 +633,25 @@ fn region_first_node(has_node_maps: bool, first_mapped: Option<u8>, rigid: Optio
     rigid.and_then(|node| usize::try_from(node).ok()).unwrap_or(0)
 }
 
+/// The node whose skinning matrix a Halo 2 section's parts sort from (Sapien
+/// 0x82C500): a section on one node takes that node, or its first node-map
+/// entry when the render model forces node maps; a skinned section takes node
+/// 0, as does one whose forced map is empty.
+fn halo2_section_node(force_node_maps: bool, first_mapped: Option<u8>, rigid: Option<i16>) -> usize {
+    let Some(rigid) = rigid else {
+        return 0;
+    };
+    if force_node_maps {
+        return first_mapped.map_or(0, usize::from);
+    }
+    usize::try_from(rigid).unwrap_or(0)
+}
+
 /// [`PartSort`] for one mesh.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum MeshSort {
-    Unsorted,
     Authored,
+    Node(usize),
     Region { region_index: usize, node: usize },
 }
 
@@ -629,12 +659,12 @@ impl MeshSort {
     /// Where `part`, of `mesh`, sorts.
     fn part(self, mesh: &RenderMesh, part: &blam_tags::render_model::RenderMeshPart) -> Option<BatchSortPosition> {
         match self {
-            Self::Unsorted => None,
             Self::Authored => part.sort_position.map(|at| BatchSortPosition {
                 point: point3_to_array(at.position),
                 node: usize::from(at.node_indices[0]),
                 farther: 0.0,
             }),
+            Self::Node(node) => Some(BatchSortPosition { point: [0.0; 3], node, farther: 0.0 }),
             Self::Region { region_index, node } => Some(BatchSortPosition {
                 point: part
                     .sort_position
@@ -685,7 +715,7 @@ pub fn render_model_to_loaded(
                 surface: String::new(),
             })
             .collect(),
-        nodes: skeleton_nodes(&model.nodes),
+        nodes: skeleton_nodes_from_world(&model.nodes, &node_world),
         ..empty_preview()
     };
 
@@ -992,9 +1022,19 @@ pub fn skeleton_nodes(
     nodes: &[Node],
 ) -> Vec<RenderModelPreviewNode> {
     let world = node_world_transforms(nodes);
+    skeleton_nodes_from_world(nodes, &world)
+}
+
+/// Build the preview skeleton from the bind world transforms already
+/// computed for these same nodes, in node order.
+pub(crate) fn skeleton_nodes_from_world(
+    nodes: &[Node],
+    world: &[(RealQuaternion, RealPoint3d)],
+) -> Vec<RenderModelPreviewNode> {
+    debug_assert_eq!(nodes.len(), world.len());
     nodes
         .iter()
-        .zip(&world)
+        .zip(world)
         .map(|(node, (world_rot, world_trans))| {
             let bind_world =
                 blam_tags::math::matrix_math::Matrix4::from_loc_rot_scale(*world_trans, *world_rot, 1.0);
@@ -1316,6 +1356,84 @@ mod geometry_tests {
     use blam_tags::render_model::{GeometryPartType, RenderMeshPart, RenderVertex};
 
     #[test]
+    fn shared_bind_world_preserves_preview_skeleton_and_marker_bits() {
+        let turn = RealQuaternion::from_yaw(0.47);
+        let node = |name: &str, parent_node, x| Node {
+            name: name.to_owned(),
+            parent_node,
+            first_child_node: -1,
+            next_sibling_node: -1,
+            default_translation: RealPoint3d { x, y: -0.0, z: -0.3 },
+            default_rotation: turn,
+            inverse_forward: RealVector3d::ZERO,
+            inverse_left: RealVector3d::ZERO,
+            inverse_up: RealVector3d::ZERO,
+            inverse_position: RealPoint3d::ZERO,
+            inverse_scale: 1.0,
+            distance_from_parent: 0.0,
+        };
+        let markers = [2, 3, -1, 42].map(|node_index| Marker {
+            region_index: -1,
+            permutation_index: -1,
+            node_index,
+            translation: RealPoint3d { x: 0.2, y: -0.0, z: 0.45 },
+            rotation: RealQuaternion::from_yaw(-0.2),
+            scale: 0.75,
+        });
+        let model = RenderModel {
+            nodes: vec![
+                node("root", -1, 0.1),
+                node("arm", 0, 0.85),
+                node("hand", 1, 0.3),
+                node("forward-parent", 4, -0.0),
+                node("other-root", -1, 0.7),
+            ],
+            marker_groups: vec![blam_tags::render_model::MarkerGroup {
+                name: "attachment".to_owned(),
+                markers: markers.to_vec(),
+            }],
+            ..Default::default()
+        };
+
+        // Before sharing, construction derived these two inputs separately.
+        let world = node_world_transforms(&model.nodes);
+        let skeleton = skeleton_nodes(&model.nodes);
+        let preview = render_model_to_loaded(&model, &[], PartRule::Every, &PartSort::Authored);
+        assert_eq!(preview.nodes.len(), skeleton.len());
+        for (actual, expected) in preview.nodes.iter().zip(&skeleton) {
+            assert_eq!(actual.name, expected.name);
+            assert_eq!(actual.parent, expected.parent);
+            assert_eq!(
+                actual.bind_rotation.map(f32::to_bits),
+                expected.bind_rotation.map(f32::to_bits),
+            );
+            assert_eq!(
+                actual.bind_translation.map(f32::to_bits),
+                expected.bind_translation.map(f32::to_bits),
+            );
+            assert_eq!(
+                actual.inverse_bind.map(|row| row.map(f32::to_bits)),
+                expected.inverse_bind.map(|row| row.map(f32::to_bits)),
+            );
+        }
+        assert_eq!(preview.markers.len(), markers.len());
+        for (actual, marker) in preview.markers.iter().zip(&markers) {
+            assert_eq!(actual.name, "attachment");
+            assert_eq!(actual.node_index, marker.node_index);
+            assert_eq!(
+                actual.position.map(f32::to_bits),
+                transform_marker_position(marker, &world).map(f32::to_bits),
+            );
+            assert_eq!(
+                actual.axes.map(|axis| axis.map(f32::to_bits)),
+                transform_marker_axes(marker, &world).map(|axis| axis.map(f32::to_bits)),
+            );
+            assert_eq!(actual.scale.to_bits(), marker.scale.to_bits());
+            assert_eq!(actual.only_under, None);
+        }
+    }
+
+    #[test]
     fn indexed_preview_keeps_shared_vertices_and_part_batches() {
         let vertex = |x, y| RenderVertex {
             position: RealPoint3d { x, y, z: 0.0 },
@@ -1358,7 +1476,7 @@ mod geometry_tests {
         };
         let mut preview = empty_preview();
 
-        append_render_mesh_to_model(&mut preview, &mesh, "body", "default", PartRule::Every, MeshSort::Unsorted);
+        append_render_mesh_to_model(&mut preview, &mesh, "body", "default", PartRule::Every, MeshSort::Authored);
 
         assert_eq!(preview.vertices.len(), 4);
         assert_eq!(preview.indices, vec![0, 1, 2, 0, 2, 3]);
@@ -1444,11 +1562,82 @@ mod geometry_tests {
             [at([1.0, 2.0, 3.0], 7, 0.0), None],
             "Halo CE keeps its centroid on its own node"
         );
-        assert_eq!(sorts(&mesh(false), MeshSort::Unsorted), [None, None]);
+        assert_eq!(
+            sorts(&mesh(false), MeshSort::Node(4)),
+            [at([0.0; 3], 4, 0.0), at([0.0; 3], 4, 0.0)],
+            "a Halo 2 section sorts whole, from its node's matrix"
+        );
         assert_eq!(
             PartSort::Region(vec![4, 9]).of_mesh(3, 1),
             MeshSort::Region { region_index: 3, node: 9 }
         );
+        assert_eq!(PartSort::Node(vec![4, 9]).of_mesh(3, 1), MeshSort::Node(9));
+    }
+
+    /// Every game past Halo 2 takes the region rule, from its own tag: the
+    /// mesh's rigid node, or its first mapped node once the tag has node maps.
+    #[test]
+    fn every_later_games_render_model_sorts_by_region() {
+        use blam_tags::TagFieldData;
+        let mesh = || RenderMesh::new(Vec::new(), Vec::new(), Vec::new(), Some(3));
+        for game in ["halo3_mcc", "halo3odst_mcc", "haloreach_mcc", "halo4_mcc", "halo2amp_mcc"] {
+            let schema = blam_tags::test_kits::definition(&format!("{game}/render_model.json"));
+            let mut tag = TagFile::new(schema).unwrap();
+            assert_eq!(PartSort::of_tag(&tag, &[mesh()]), PartSort::Region(vec![3]), "{game}: its rigid node");
+            {
+                let mut root = tag.root_mut();
+                let mut maps = root.field_path_mut("render geometry/per mesh node map").unwrap();
+                let mut maps = maps.as_block_mut().unwrap();
+                let map = maps.add_element();
+                let mut map = maps.element_mut(map).unwrap();
+                let mut nodes = map.field_mut("node map").unwrap();
+                let mut nodes = nodes.as_block_mut().unwrap();
+                let first = nodes.add_element();
+                let mut first = nodes.element_mut(first).unwrap();
+                let mut node = first.field_mut("node index").unwrap();
+                // Signed in the earlier games' tags, unsigned in the later ones'.
+                if node.set(TagFieldData::CharInteger(7)).is_err() {
+                    node.set(TagFieldData::ByteInteger(7)).unwrap();
+                }
+            }
+            assert_eq!(
+                PartSort::of_tag(&tag, &[mesh(), mesh()]),
+                PartSort::Region(vec![7, 0]),
+                "{game}: its first mapped node, and node 0 for a mesh with no map"
+            );
+        }
+    }
+
+    /// Halo 2's section node (Sapien 0x82C500), read from the tag.
+    #[test]
+    fn a_halo_2_section_sorts_from_its_node_or_its_first_mapped_node() {
+        use blam_tags::TagFieldData;
+        let schema = blam_tags::test_kits::definition("halo2_mcc/render_model.json");
+        let mut tag = TagFile::new(schema).unwrap();
+        {
+            let mut root = tag.root_mut();
+            let mut sections = root.field_mut("sections").unwrap();
+            let mut sections = sections.as_block_mut().unwrap();
+            for _ in 0..3 {
+                sections.add_element();
+            }
+            for section in [0, 2] {
+                let mut section = sections.element_mut(section).unwrap();
+                let mut data = section.field_mut("section data").unwrap();
+                let mut data = data.as_block_mut().unwrap();
+                let added = data.add_element();
+                let mut data = data.element_mut(added).unwrap();
+                let mut nodes = data.field_mut("node map").unwrap();
+                let mut nodes = nodes.as_block_mut().unwrap();
+                let first = nodes.add_element();
+                nodes.element_mut(first).unwrap().field_mut("node index").unwrap().set(TagFieldData::CharInteger(7)).unwrap();
+            }
+        }
+        // Two sections on node 3, the second with no node map, then a skinned one.
+        let meshes = [Some(3), Some(3), None].map(|rigid| RenderMesh::new(Vec::new(), Vec::new(), Vec::new(), rigid));
+        assert_eq!(PartSort::of_sections(&tag, &meshes), PartSort::Node(vec![3, 3, 0]));
+        tag.root_mut().field_mut("flags").unwrap().flag_mut("force node maps").unwrap().set(true).unwrap();
+        assert_eq!(PartSort::of_sections(&tag, &meshes), PartSort::Node(vec![7, 0, 0]));
     }
 
     /// The node a Halo 3 region's first skinning matrix poses: the mesh's

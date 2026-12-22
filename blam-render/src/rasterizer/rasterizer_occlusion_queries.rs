@@ -10,18 +10,13 @@
 //! depth final ([`FlareResolvePass`], given through `ObjectDraw::frame_passes`),
 //! into a texel per flare that the flare draw reads in its vertex stage.
 //!
-//! What the GL path counts, and what this copies:
+//! The patch is four world corners, each projected on its own
+//! (`H4LensFlare::occlusion_patch`, every game's). What each game reads:
 //!
-//! - **Halo 3, ODST, Reach** (`gen3/sprites.rs` `draw_flares` →
-//!   `common/sprite_gl.rs` `sprite_occlusion_late`): the patch is the flare's
-//!   sprite quad (`sprite_quad`: turned by its rotation along the view's
-//!   right and up, every corner at the centre's clip depth), drawn under two
-//!   `SAMPLES_PASSED` queries, depth `LEQUAL` (passed) and `ALWAYS` (total:
-//!   the samples on screen). The share is passed over total; with no sample
-//!   on screen there is none and the flare is not drawn.
-//! - **Halo 4** (`h4/flares/pass.rs` `draw_flares`): the patch's four world
-//!   corners, each projected on its own, under one query (passed); the
-//!   visibility divides it by the patch's `expected` count, made on the CPU.
+//! - **Halo 3, ODST, Reach**: the samples passed over those on screen; with
+//!   no sample on screen there is no share and the flare is not drawn.
+//! - **Halo 4** (`h4/flares/pass.rs` `draw_flares`): the samples passed over
+//!   the patch's `expected` count, made on the CPU.
 //!
 //! One rasterisation of each patch counts both numbers with atomics (a
 //! fragment per covered pixel centre, as the GL queries count samples of a
@@ -38,9 +33,6 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use blam_sim::camera::orbiting_camera::PERSPECTIVE_NEAR_FRACTION;
-use blam_sim::effects::lens_flares::FlareSprite;
-use blam_sim::render::render_view::ViewFrame;
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::DepthConvention;
 use crate::rasterizer::rasterizer::{DeviceBound, Gpu};
@@ -75,31 +67,10 @@ pub struct FlarePatch {
 }
 
 impl FlarePatch {
-    /// Halo 4's patch: each world corner projected on its own
+    /// Each world corner projected on its own
     /// (`h4/flares/pass.rs`, `clip_position` of each `patch.corners`).
     pub fn from_world(view: &View, corners: [[f32; 3]; 4]) -> Self {
         Self { corners: corners.map(|corner| view.clip(corner)) }
-    }
-
-    /// The gen3 games' patch: `sprite`'s quad as `sprite_quad` makes it.
-    /// Each corner lies `extent` along the view's right and up from the
-    /// centre, turned by `rotation`; it keeps the centre's clip depth and w,
-    /// its x and y brought to the centre's w (`corner_scale`: a corner at or
-    /// behind the eye held at the near limit). `frame` is the camera's
-    /// (`blam_sim::render::render_view::camera_view_frame`).
-    pub fn sprite(view: &View, frame: &ViewFrame, sprite: &FlareSprite) -> Self {
-        let (sine, cosine) = sprite.rotation.sin_cos();
-        let center = view.clip(sprite.center);
-        let corners = [[-1.0f32, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]].map(|[x, y]| {
-            let across = x * sprite.extent[0];
-            let upward = y * sprite.extent[1];
-            let (right, up) = (across * cosine - upward * sine, across * sine + upward * cosine);
-            let corner: [f32; 3] = std::array::from_fn(|axis| sprite.center[axis] + frame.right[axis] * right + frame.up[axis] * up);
-            let clip = view.clip(corner);
-            let scale = center[3] / clip[3].max(PERSPECTIVE_NEAR_FRACTION);
-            [clip[0] * scale, clip[1] * scale, center[2], center[3]]
-        });
-        Self { corners }
     }
 
     /// The 16 floats the GPU reads: the corners in order.
@@ -464,11 +435,15 @@ impl FlareResolver {
     ) {
         let count = patches.len().min(MAX_FLARES as usize);
         let fixup = u32::from(convention == DepthConvention::GlFixup);
-        let header: Vec<u8> = [count as u32, fixup, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
-        gpu.queue.write_buffer(&self.params, 0, &header);
+        // Queue writes to the same resolver precede *all* commands in a
+        // submission. Record the snapshot with its own count pass instead:
+        // two views may encode different patches before either is submitted.
+        let mut bytes: Vec<u8> = [count as u32, fixup, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+        bytes.extend(patches[..count].iter().flat_map(FlarePatch::words).flat_map(f32::to_le_bytes));
+        let upload = gpu.buffer_with_contents("flare query inputs", &bytes, wgpu::BufferUsages::COPY_SRC);
+        encoder.copy_buffer_to_buffer(&upload, 0, &self.params, 0, 16);
         if count > 0 {
-            let words: Vec<u8> = patches[..count].iter().flat_map(FlarePatch::words).flat_map(f32::to_le_bytes).collect();
-            gpu.queue.write_buffer(&self.patches, 0, &words);
+            encoder.copy_buffer_to_buffer(&upload, 16, &self.patches, 0, count as u64 * PATCH_BYTES);
         }
         encoder.clear_buffer(&self.counts, 0, None);
         let sampled = depth.create_view(&wgpu::TextureViewDescriptor { label: Some("flare resolve depth"), aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
@@ -530,7 +505,7 @@ impl FlareResolver {
 /// this frame's patches, set at each bake, counted against the frame's depth
 /// into its result target.
 pub struct FlareResolvePass {
-    target: TargetRef,
+    target: RwLock<TargetRef>,
     depth: TargetRef,
     patches: RwLock<Arc<[FlarePatch]>>,
     /// Made on the first encode, on the device that draws, and made again
@@ -543,7 +518,18 @@ impl FlareResolvePass {
     /// A pass writing `target` (the frame's [`result_target`] entry) from
     /// the depth of `depth` (normally `TargetRef::Depth`).
     pub fn new(target: TargetRef, depth: TargetRef) -> Self {
-        Self { target, depth, patches: RwLock::new(Arc::from(Vec::new())), resolver: DeviceBound::default() }
+        Self { target: RwLock::new(target), depth, patches: RwLock::new(Arc::from(Vec::new())), resolver: DeviceBound::default() }
+    }
+
+    /// The frame target it writes.
+    pub fn target(&self) -> TargetRef {
+        *self.target.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Write `target` from here on, for a frame that lays its targets out
+    /// anew.
+    pub fn set_target(&self, target: TargetRef) {
+        *self.target.write().unwrap_or_else(PoisonError::into_inner) = target;
     }
 
     /// The resolve on `gpu`'s device, made the first time that device asks.
@@ -559,25 +545,30 @@ impl FlareResolvePass {
     pub fn patches(&self) -> Arc<[FlarePatch]> {
         Arc::clone(&self.patches.read().unwrap_or_else(PoisonError::into_inner))
     }
-}
 
-impl FramePass for FlareResolvePass {
-    fn encode(&self, cx: &mut FramePassCx<'_>) -> Result<(), String> {
-        let resolver = self.resolver(cx.gpu);
+    pub(crate) fn encode_patches(
+        &self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, depth: &wgpu::Texture, out: &wgpu::Texture,
+        convention: DepthConvention, patches: &[FlarePatch],
+    ) -> Result<(), String> {
+        let resolver = self.resolver(gpu);
         let resolver = resolver.as_ref().as_ref().map_err(|why| format!("the flare resolve did not build: {why}"))?;
-        let depth = cx.texture(self.depth).ok_or("the flare resolve's depth target is missing")?;
         if !depth.format().has_depth_aspect() {
             return Err(format!("the flare resolve's depth target is {:?}, not a depth format", depth.format()));
         }
-        let out = cx.texture(self.target).ok_or("the flare resolve's result target is missing")?;
         if out.format() != RESULT_FORMAT || out.width() < MAX_FLARES {
             return Err(format!("the flare resolve's result target is {:?} {} wide, not result_target()", out.format(), out.width()));
         }
         let out_view = out.create_view(&wgpu::TextureViewDescriptor::default());
-        let patches = self.patches();
-        let convention = cx.view.depth;
-        resolver.encode(cx.gpu, cx.encoder, &depth, convention, &patches, &out_view);
+        resolver.encode(gpu, encoder, depth, convention, patches, &out_view);
         Ok(())
+    }
+}
+
+impl FramePass for FlareResolvePass {
+    fn encode(&self, cx: &mut FramePassCx<'_>) -> Result<(), String> {
+        let depth = cx.texture(self.depth).ok_or("the flare resolve's depth target is missing")?;
+        let out = cx.texture(self.target()).ok_or("the flare resolve's result target is missing")?;
+        self.encode_patches(cx.gpu, cx.encoder, &depth, &out, cx.view.depth, &self.patches())
     }
 }
 
@@ -637,39 +628,18 @@ mod tests {
         assert_eq!(at(-0.5).passed, 0);
     }
 
-    /// A gen3 sprite patch keeps the centre's clip depth and w on every
-    /// corner (`sprite_quad`), and a quarter turn of a wide sprite makes it
-    /// tall. Halo 4's corners are each their own projection.
+    /// A patch's corners are each their own projection: one farther from the
+    /// eye keeps its own depth.
     #[test]
-    fn sprite_patches_follow_sprite_quad() {
+    fn a_patchs_corners_are_each_projected() {
         use blam_sim::camera::flying_camera::FlyingCamera;
         use blam_tags::math::RealPoint3d;
         let camera = FlyingCamera { position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }, yaw: 0.0, pitch: 0.0, fov_y: std::f32::consts::FRAC_PI_2, speed: 1.0 };
         let view = camera.view([200, 100]);
-        let frame = ViewFrame { eye: [0.0; 3], forward: [1.0, 0.0, 0.0], right: camera.right(), up: camera.up() };
-        let sprite = FlareSprite {
-            center: [10.0, 0.0, 0.0],
-            extent: [2.0, 1.0],
-            rotation: 0.0,
-            color: [1.0; 3],
-            alpha: 1.0,
-            image: 0,
-            highlight: None,
-            tint: None,
-            depth_tested: false,
-        };
-        let center = view.clip(sprite.center);
-        let flat = FlarePatch::sprite(&view, &frame, &sprite);
-        for corner in flat.corners {
-            assert_eq!([corner[2], corner[3]], [center[2], center[3]], "every corner at the centre's depth");
-        }
-        let width = |p: &FlarePatch| (p.corners[1][0] - p.corners[0][0]).abs().max((p.corners[3][0] - p.corners[0][0]).abs());
-        let turned = FlarePatch::sprite(&view, &frame, &FlareSprite { rotation: std::f32::consts::FRAC_PI_2, ..sprite });
-        assert!((width(&flat) - 2.0 * width(&turned)).abs() < 1e-3 * width(&flat), "{flat:?} {turned:?}");
         let world = [[10.0, -1.0, -1.0], [10.0, 1.0, -1.0], [10.0, 1.0, 1.0], [12.0, -1.0, 1.0]];
-        let h4 = FlarePatch::from_world(&view, world);
-        assert_eq!(h4.corners[3], view.clip(world[3]), "Halo 4's corners are their own");
-        assert_ne!(h4.corners[3][3], h4.corners[0][3]);
+        let patch = FlarePatch::from_world(&view, world);
+        assert_eq!(patch.corners[3], view.clip(world[3]));
+        assert_ne!(patch.corners[3][3], patch.corners[0][3]);
     }
 
     fn validate(source: &str) {
@@ -859,5 +829,42 @@ mod tests {
             }
             assert!(texels[patches.len()..].iter().all(|t| t[0] == -1.0 && t[2] == 0.0), "{format:?}: no patch past the last");
         }
+    }
+
+    #[test]
+    fn two_flare_views_keep_their_own_inputs_in_one_submission() {
+        let Some(gpu) = crate::harness::device::gpu_for("two_flare_views_keep_their_own_inputs_in_one_submission") else { return };
+        let depth = depth_with_wall(gpu, wgpu::TextureFormat::Depth32Float);
+        let first = result_texture(gpu);
+        let second = result_texture(gpu);
+        let pass = FlareResolvePass::new(TargetRef::Frame(0), TargetRef::Depth);
+        let shared = pass.resolver(gpu);
+
+        pass.set_patches(vec![
+            rect(128.0, 128.0, 8.0, 0.25), // Half behind the reversed-depth wall.
+            rect(64.0, 128.0, 4.0, 0.75),  // In front of the wall.
+        ]);
+        let first_patches = pass.patches();
+        pass.set_patches(vec![
+            rect(192.0, 128.0, 6.0, -0.5), // In the open, but clipped without GL fixup.
+        ]);
+        let second_patches = pass.patches();
+
+        // No submit or readback between the two resolves. Queue writes to
+        // shared buffers would give the first resolve the second view's
+        // patch data, count, and depth convention.
+        with_error_scope(gpu, || {
+            let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("two flare views") });
+            pass.encode_patches(gpu, &mut encoder, &depth, &first, DepthConvention::Direct, &first_patches).expect("first view");
+            pass.encode_patches(gpu, &mut encoder, &depth, &second, DepthConvention::GlFixup, &second_patches).expect("second view");
+            gpu.queue.submit([encoder.finish()]);
+        }).expect("both views resolve in one submission");
+        assert!(Arc::ptr_eq(&shared, &pass.resolver(gpu)), "both views use the same resolver");
+
+        let first = read_results(gpu, &first);
+        let second = read_results(gpu, &second);
+        assert_eq!(first[..2], [[0.5, 128.0, 256.0, 1.0], [1.0, 64.0, 64.0, 1.0]], "direct reversed depth, two patches");
+        assert_eq!(second[0], [1.0, 144.0, 144.0, 1.0], "GL clip depth, one patch");
+        assert!(first[2..].iter().chain(&second[1..]).all(|t| *t == [-1.0, 0.0, 0.0, 1.0]), "unused texels have no counts in either view");
     }
 }

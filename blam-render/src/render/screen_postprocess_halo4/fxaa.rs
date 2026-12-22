@@ -13,6 +13,10 @@ pub(crate) const STAGE: &str = "halo4 fxaa";
 
 /// Resolve the level's composite through a separate, full-size UNORM surface.
 pub(crate) fn append(frame: &mut FrameDesc) {
+    append_resolve(frame, !crate::render::render::frame_caches_off("campaign_fxaa"));
+}
+
+fn append_resolve(frame: &mut FrameDesc, reuse_corner_loads: bool) {
     let Some(output) = frame
         .stages
         .iter_mut()
@@ -25,7 +29,7 @@ pub(crate) fn append(frame: &mut FrameDesc) {
     let input = TargetRef::Frame(frame.targets.len() as u32);
     *output = input;
     frame.targets.push(TargetDesc { name: INPUT, format: wgpu::TextureFormat::Rgba8Unorm, size: None });
-    let shader = resolve_shader();
+    let shader = resolve_shader(reuse_corner_loads);
     frame.stages.push(StageDesc {
         name: STAGE,
         kind: StageKind::FullScreen(shader.id()),
@@ -35,15 +39,16 @@ pub(crate) fn append(frame: &mut FrameDesc) {
     frame.shaders.push(shader);
 }
 
-fn resolve_shader() -> ShaderStage {
+fn resolve_shader(reuse_corner_loads: bool) -> ShaderStage {
     let source = format!(
-        "@group(0) @binding(0) var scene: texture_2d<f32>;\n{}{RESOLVE}",
+        "@group(0) @binding(0) var scene: texture_2d<f32>;\n{}{RESOLVE_BEGIN}{corners}{RESOLVE_END}",
         super::HEADER,
+        corners = if reuse_corner_loads { REUSE_CORNERS } else { "" },
     );
     ShaderStage { label: STAGE, source: StageSource::Wgsl(source.into()), entry: "fs_main".to_owned() }
 }
 
-const RESOLVE: &str = r#"
+const RESOLVE_BEGIN: &str = r#"
 // Offsets are in physical screen texels, with positive Y pointing down.
 // Scene storage is bottom-up, so only the relative offset changes sign.
 fn screen_tap(uv: vec2<f32>, step: vec2<f32>, offset: vec2<f32>) -> vec4<f32> {
@@ -62,14 +67,65 @@ fn outer_offset(direction: vec2<f32>) -> vec2<f32> {
     return clamp(2.0 * direction / scale, vec2<f32>(-4.0), vec2<f32>(4.0));
 }
 
-fn filtered_rgb(uv: vec2<f32>, step: vec2<f32>, center: vec4<f32>) -> vec3<f32> {
+fn corner_alpha(uv: vec2<f32>, step: vec2<f32>, at: vec2<i32>, center: vec4<f32>) -> vec4<f32> {
+"#;
+
+const REUSE_CORNERS: &str = r#"
+    let size = vec2<i32>(textureDimensions(scene));
+    // SW and NE supply the low and high coordinates in storage order.
+    // The other two corners use the same components in opposite pairings.
+    let lo_uv = uv + vec2<f32>(-0.5, 0.5) * step * vec2<f32>(1.0, -1.0);
+    let hi_uv = uv + vec2<f32>(0.5, -0.5) * step * vec2<f32>(1.0, -1.0);
+    let lo_p = lo_uv * vec2<f32>(size) - vec2<f32>(0.5);
+    let hi_p = hi_uv * vec2<f32>(size) - vec2<f32>(0.5);
+    let lo_base = floor(lo_p);
+    let hi_base = floor(hi_p);
+    // Only share if the original bilinear bases really give this 3x3 footprint.
+    if all(vec2<i32>(lo_base) == at - vec2<i32>(1)) && all(vec2<i32>(hi_base) == at) {
+        let lo = max(at - vec2<i32>(1), vec2<i32>(0));
+        let hi = min(at + vec2<i32>(1), size - vec2<i32>(1));
+        let lo_f = lo_p - lo_base;
+        let hi_f = hi_p - hi_base;
+        let top_left = textureLoad(scene, lo, 0);
+        let top_center = textureLoad(scene, vec2<i32>(at.x, lo.y), 0);
+        let top_right = textureLoad(scene, vec2<i32>(hi.x, lo.y), 0);
+        let mid_left = textureLoad(scene, vec2<i32>(lo.x, at.y), 0);
+        let mid_right = textureLoad(scene, vec2<i32>(hi.x, at.y), 0);
+        let bottom_left = textureLoad(scene, vec2<i32>(lo.x, hi.y), 0);
+        let bottom_center = textureLoad(scene, vec2<i32>(at.x, hi.y), 0);
+        let bottom_right = textureLoad(scene, hi, 0);
+        let top_lo = mix(top_left, top_center, lo_f.x);
+        let top_hi = mix(top_center, top_right, hi_f.x);
+        let mid_lo = mix(mid_left, center, lo_f.x);
+        let mid_hi = mix(center, mid_right, hi_f.x);
+        let bottom_lo = mix(bottom_left, bottom_center, lo_f.x);
+        let bottom_hi = mix(bottom_center, bottom_right, hi_f.x);
+        return vec4<f32>(
+            mix(top_hi, mid_hi, lo_f.y).a,
+            mix(top_lo, mid_lo, lo_f.y).a,
+            mix(mid_hi, bottom_hi, hi_f.y).a,
+            mix(mid_lo, bottom_lo, hi_f.y).a,
+        );
+    }
+"#;
+
+const RESOLVE_END: &str = r#"
     // The uploaded corner pairs are (+0.5,+0.5), (-0.5,-0.5).
-    // With the game's top-left UV origin, the four swizzles read SE, SW,
-    // NE, NW. The shader biases lane two (physical SW).
-    let se = screen_tap(uv, step, vec2<f32>(0.5, 0.5)).a;
-    let sw = screen_tap(uv, step, vec2<f32>(-0.5, 0.5)).a + 1.0 / 384.0;
-    let ne = screen_tap(uv, step, vec2<f32>(0.5, -0.5)).a;
-    let nw = screen_tap(uv, step, vec2<f32>(-0.5, -0.5)).a;
+    // With the game's top-left UV origin, the four swizzles read SE, SW, NE, NW.
+    return vec4<f32>(
+        screen_tap(uv, step, vec2<f32>(0.5, 0.5)).a,
+        screen_tap(uv, step, vec2<f32>(-0.5, 0.5)).a,
+        screen_tap(uv, step, vec2<f32>(0.5, -0.5)).a,
+        screen_tap(uv, step, vec2<f32>(-0.5, -0.5)).a,
+    );
+}
+
+fn filtered_rgb(uv: vec2<f32>, step: vec2<f32>, at: vec2<i32>, center: vec4<f32>) -> vec3<f32> {
+    let corners = corner_alpha(uv, step, at, center);
+    let se = corners.x;
+    let sw = corners.y + 1.0 / 384.0;
+    let ne = corners.z;
+    let nw = corners.w;
     let low = min(min(nw, ne), min(sw, se));
     let high = max(max(nw, ne), max(sw, se));
     let contrast = max(center.a, high) - min(center.a, low);
@@ -93,8 +149,9 @@ fn filtered_rgb(uv: vec2<f32>, step: vec2<f32>, center: vec4<f32>) -> vec3<f32> 
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let step = texel(scene);
     // The full-size game quad spans the texture without a half-texel shift.
-    let center = textureLoad(scene, vec2<i32>(frag.xy), 0);
-    return vec4<f32>(filtered_rgb(frag.xy * step, step, center), 1.0);
+    let at = vec2<i32>(frag.xy);
+    let center = textureLoad(scene, at, 0);
+    return vec4<f32>(filtered_rgb(frag.xy * step, step, at, center), 1.0);
 }
 "#;
 
@@ -201,7 +258,17 @@ pub(crate) mod tests {
     }
 
     fn render_fixture(gpu: &Gpu, caches: &mut ResourceCaches, image: &[[u8; 4]]) -> Vec<[u8; 4]> {
-        let [width, height] = SIZE;
+        render_fixture_with(gpu, caches, image, SIZE, append)
+    }
+
+    fn render_fixture_with(
+        gpu: &Gpu,
+        caches: &mut ResourceCaches,
+        image: &[[u8; 4]],
+        size: [u32; 2],
+        append_fxaa: impl FnOnce(&mut FrameDesc),
+    ) -> Vec<[u8; 4]> {
+        let [width, height] = size;
         let source = format!(
             "struct Seed {{ pixels: array<vec4<f32>, {}> }};\n\
              @group(0) @binding(0) var<uniform> seed: Seed;\n\
@@ -229,7 +296,7 @@ pub(crate) mod tests {
             }],
             shaders: vec![seed],
         };
-        append(&mut frame);
+        append_fxaa(&mut frame);
         assert_eq!(frame.target_named(INPUT), Some(TargetRef::Frame(1)));
         assert_eq!(frame.stages[0].targets.color, [TargetRef::Frame(1)]);
         assert_eq!(frame.stages[1].name, STAGE);
@@ -237,16 +304,16 @@ pub(crate) mod tests {
         assert_eq!(frame.stages[1].targets.color, [TargetRef::Ldr]);
         assert!(matches!(frame.stages[1].kind, StageKind::FullScreen(_)));
 
-        let targets = SceneTargets::new(gpu, SIZE);
+        let targets = SceneTargets::new(gpu, size);
         let stats = draw_until_ready(
             gpu, &frame, &Scene::default(), &VisibleSet::default(), caches,
-            &FlyingCamera::default().view(SIZE), &targets,
+            &FlyingCamera::default().view(size), &targets,
         );
         assert_eq!((stats.stages, stats.pipeline_switches, stats.draws_waiting), (2, 2, 0), "{stats:?}");
         assert!(stats.errors.is_empty(), "{stats:?}");
 
         let (format, size, ordinal) = frame.targets_for_output(gpu, &targets)[1];
-        assert_eq!((format, size), (wgpu::TextureFormat::Rgba8Unorm, SIZE));
+        assert_eq!((format, size), (wgpu::TextureFormat::Rgba8Unorm, [width, height]));
         assert_eq!(ordinal, 1);
         let input = caches.meshes.frame.target_nth(gpu, format, size, ordinal);
         let bytes = read_back_rgba8(gpu, &input);
@@ -307,5 +374,21 @@ pub(crate) mod tests {
         let result = render_fixture(gpu, &mut caches, &impulse);
         assert_eq!(at(&result, CENTER), expected);
         assert_eq!(at(&result, INTERIOR), opaque(BASE));
+    }
+
+    #[test]
+    fn fxaa_gpu_shared_corners_match_original_resolve_byte_for_byte() {
+        let Some(gpu) = crate::harness::device::gpu_for("fxaa_gpu_shared_corners_match_original_resolve_byte_for_byte") else { return };
+        let mut caches = ResourceCaches::new(gpu, Budget::UNLIMITED);
+        // Odd dimensions exercise non-exact reciprocals. The image has borders,
+        // low-contrast areas, and high-contrast edges with independent RGB.
+        let [width, height] = [37, 23];
+        let image: Vec<_> = (0..height).flat_map(|y| (0..width).map(move |x| {
+            let luma = if x < 11 { 80 + (x + y) % 3 } else { (17 * x + 31 * y) % 256 };
+            [(13 * x + 3 * y) as u8, (7 * x + 19 * y) as u8, (5 * x + 29 * y) as u8, luma as u8]
+        })).collect();
+        let original = render_fixture_with(gpu, &mut caches, &image, [width, height], |frame| append_resolve(frame, false));
+        let shared = render_fixture_with(gpu, &mut caches, &image, [width, height], |frame| append_resolve(frame, true));
+        assert_eq!(shared, original);
     }
 }

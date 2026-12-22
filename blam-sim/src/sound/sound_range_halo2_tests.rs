@@ -58,7 +58,7 @@ fn placement(block_index: u32) -> OwnerLocator {
 }
 
 fn attachment() -> PlannedAttachment {
-    PlannedAttachment { ordinal: 0, looping: "sound\\ac_loop".to_owned(), marker: None, primary_scale: None, secondary_scale: None, primary_rest: None, secondary_rest: None, turn_off_with: None }
+    PlannedAttachment { ordinal: 0, looping: "sound\\ac_loop".to_owned(), marker: None, primary_scale: None, alternate_function: None, primary_rest: None, alternate_rest: None, turn_off_with: None }
 }
 
 fn owner(locator: OwnerLocator, at: [f32; 3]) -> PlannedOwner {
@@ -536,6 +536,17 @@ fn halo_ce_stops_a_running_loop_whose_record_goes_inactive_and_restarts_it_with_
     let back = first_pieces(&ce_step(&mut w, &mut clock, Some(1.0), false));
     assert_eq!(back, vec![PieceKind::In], "active again and walked: a start, `start` played");
     assert!(!w.owners[0].activity_stopped.contains(&0));
+}
+
+#[test]
+fn halo_ce_inactive_output_overrides_an_active_rest_value_until_reactivated() {
+    let (mut world, mut clock) = powered_world_for(GameId::HaloCe);
+    Arc::make_mut(&mut world.plan).owners[0].attachments[0].primary_rest = Some(0.0);
+    assert_eq!(first_pieces(&ce_step(&mut world, &mut clock, None, false)).len(), 1);
+    ce_step(&mut world, &mut clock, Some(f32::NAN), false);
+    assert!(!attachment_slots(&world).0);
+    assert!(first_pieces(&ce_step(&mut world, &mut clock, None, false)).is_empty());
+    assert_eq!(first_pieces(&ce_step(&mut world, &mut clock, Some(0.0), false)).len(), 1);
 }
 
 /// Halo CE: a record the walk skipped is not refreshed (its `+16` stamp

@@ -94,6 +94,11 @@ impl H4Shaders {
         crate::host::RenderLoader::host(&self.reader)
     }
 
+    /// Which of the engine's two games the kit is.
+    pub fn game(&self) -> blam_tags::game::GameId {
+        blam_sim::game::game_rules::halo4_engine_game(self.reader.game())
+    }
+
     /// The `material_shader` at `path`, parsed with Halo 4's defines, once.
     pub fn program(&mut self, path: &str) -> Result<Arc<Program>, String> {
         if let Some(known) = self.programs.get(path) {

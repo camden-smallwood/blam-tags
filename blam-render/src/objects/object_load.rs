@@ -53,6 +53,15 @@ pub fn load_host_object(
     Ok(Arc::new(EngineObject { object, geometry_id: host.next_geometry_id() }))
 }
 
+/// A Halo 2 object of a level that draws no model: what hangs on it alone
+/// ([`blam_sim::objects::objects_halo2::h2_object_without_model`]), with a
+/// fresh load identity from `host`'s counter. It is the same for every host.
+pub fn h2_host_object_without_model(host: &crate::host::Host, tag: &TagFile, source: &TagSource) -> Arc<dyn HostObject> {
+    let reader = blam_sim::tag_files::object_load::ObjectLoader(crate::host::loader(host, source));
+    let object = blam_sim::objects::objects_halo2::h2_object_without_model(&reader, tag);
+    Arc::new(EngineObject { object, geometry_id: host.next_geometry_id() })
+}
+
 /// `tag` (listed as `entry`) loaded from `source` as `settings` say, through
 /// a loader the renderer made, reading what it names through the host.
 pub fn load_object(

@@ -2,6 +2,7 @@
 //! blocks through the kit's linear-SH and Lambert diffuse (before the BSDF).
 
 use super::*;
+mod cliff;
 use blam_sim::render::render_view::View;
 use blam_sim::scenario::scenario_lightmap::LightmapKind;
 use blam_tags::bitmap::{Bitmap, BitmapCurve};
@@ -161,12 +162,13 @@ fn ascension_a_terrain_lobes_and_diffuse_match_kit() {
     assert_eq!(uniform("ps_floating_shadow_light_intensity"), [intensity[0], intensity[1], intensity[2], 0.0]);
 
     let original = inner.stage(batch.pass.fragment.unwrap()).expect("static lighting fragment");
+    assert!(matches!(&original.source, StageSource::Glsl { source, .. } if source.contains("_static_per_pixel_floating_shadow_default_ps(")));
     let mut instrumented = scene_at(&scene, 0.0);
     assert_eq!(scene.instances.iter().filter(|instance| instance.mesh == batch.mesh).count(), 1, "unique terrain mesh");
     let material = MaterialId(instrumented.materials.len() as u32);
     instrumented.meshes[batch.mesh.0 as usize].desc.parts[batch.part as usize].material = material;
     instrumented.materials.push(MaterialEntry {
-        passes: Arc::new(TerrainTaps { inner, stages: TAPS.each_ref().map(|tap| instrument(&original, tap)) }),
+        passes: Arc::new(TerrainTaps { inner, stages: TAPS.iter().map(|tap| (tap.entry, instrument(&original, tap))).collect(), vertex: None }),
     });
 
     let mut caches = ResourceCaches::new(gpu, Budget { limit_bytes: u64::MAX });
@@ -458,36 +460,41 @@ fn bc3(block: &[u8], texel: usize) -> [f32; 4] {
 
 struct TerrainTaps {
     inner: Arc<dyn MaterialPasses>,
-    stages: [ShaderStage; TAPS.len()],
+    stages: Vec<(EntryName, ShaderStage)>,
+    vertex: Option<(EntryName, ShaderStage)>,
 }
 
-fn original_entry(entry: EntryName) -> EntryName {
-    if TAPS.iter().any(|tap| tap.entry == entry) { STATIC_LIGHTING } else { entry }
+impl TerrainTaps {
+    fn original_entry(&self, entry: EntryName) -> EntryName {
+        if self.stages.iter().any(|(name, _)| *name == entry) { STATIC_LIGHTING } else { entry }
+    }
 }
 
 impl MaterialPasses for TerrainTaps {
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
-        let mut pass = self.inner.pass(original_entry(entry), vertex)?;
-        if let Some(i) = TAPS.iter().position(|tap| tap.entry == entry) {
-            pass.fragment = Some(self.stages[i].id());
+        let mut pass = self.inner.pass(self.original_entry(entry), vertex)?;
+        if let Some((_, stage)) = self.stages.iter().find(|(name, _)| *name == entry) {
+            pass.fragment = Some(stage.id());
+        }
+        if let Some((name, stage)) = &self.vertex && *name == entry {
+            pass.vertex = stage.id();
         }
         Some(pass)
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        self.stages.iter().find(|stage| stage.id() == id).cloned().or_else(|| self.inner.stage(id))
+        self.stages.iter().chain(&self.vertex).find(|(_, stage)| stage.id() == id).map(|(_, stage)| stage.clone()).or_else(|| self.inner.stage(id))
     }
 
-    fn merges_instances(&self, entry: EntryName) -> bool { self.inner.merges_instances(original_entry(entry)) }
-    fn draw_block(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<Vec<u8>> { self.inner.draw_block(original_entry(entry), draw) }
-    fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> { self.inner.draw_textures(original_entry(entry), draw) }
-    fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> { self.inner.draw_uniforms(original_entry(entry), draw) }
-    fn draw_storage(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<StorageData> { self.inner.draw_storage(original_entry(entry), draw) }
+    fn merges_instances(&self, entry: EntryName) -> bool { self.inner.merges_instances(self.original_entry(entry)) }
+    fn draw_block(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<Vec<u8>> { self.inner.draw_block(self.original_entry(entry), draw) }
+    fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> { self.inner.draw_textures(self.original_entry(entry), draw) }
+    fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> { self.inner.draw_uniforms(self.original_entry(entry), draw) }
+    fn draw_storage(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<StorageData> { self.inner.draw_storage(self.original_entry(entry), draw) }
 }
 
 fn instrument(stage: &ShaderStage, tap: &Tap) -> ShaderStage {
     let StageSource::Glsl { source, fragment: true } = &stage.source else { panic!("translated terrain fragment") };
-    assert!(source.contains("_static_per_pixel_floating_shadow_default_ps("));
     let function = format!("_{}(", tap.function);
     let header = source.lines().find(|line| line.contains(&function) && line.ends_with(") {")).expect("translated kit function");
     let start = source.find(header).unwrap();

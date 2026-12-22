@@ -6,6 +6,7 @@ pub mod object_types;
 mod object_placement_riverworld_tests;
 pub mod object_definitions;
 pub mod object_change_colors;
+pub mod object_edits;
 pub mod object_rest_pose;
 #[allow(clippy::module_inception)]
 pub mod objects;
@@ -26,6 +27,7 @@ pub mod object_attachments_halo4;
 pub mod object_functions;
 pub mod function_exports_halo2;
 pub mod light_definitions;
+pub mod light_locations;
 pub mod lights;
 pub mod object_lights_reach;
 pub mod object_lights_halo4;

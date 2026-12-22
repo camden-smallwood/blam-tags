@@ -22,10 +22,8 @@
 //!   [`BABOON_CLIP`]: under the object view's `GlFixup` (header `params.x`)
 //!   the GL preview's own projection with the reversed-depth fix-up
 //!   `z = (w - z) / 2`; under the level view's `Direct` depth the header's
-//!   view-projection. Then the pass's decal bias (`baboon_depth_bias`, the
-//!   GL `polygon_offset` of `depth_bias × DEPTH_UNITS`, which moves window
-//!   depth by `depth_bias`; reversed depth moves it the other way), then the
-//!   y turn every renderer stage makes (FrontFace `Cw`). The turn keeps the
+//!   view-projection. Then the y turn every renderer stage makes (FrontFace
+//!   `Cw`); a pass's depth bias is its pipeline's (`h2_pass_state`). The turn keeps the
 //!   targets in GL's rows, so a varying computed from `gl_Position` (the
 //!   texaccum and frame-copy reads) must read GL's clip: every pass, the
 //!   object path's ([`pass_stages`], SW-H2CE) and the level path's
@@ -65,7 +63,7 @@ use blam_shade::link_dx9::{LinkedStages, link, link_translated, link_translated_
 // stay reachable here.
 pub use blam_shade::link_dx9::{
     BABOON_CLIP, BABOON_CLIP_HELD, BABOON_SHADOW_CLIP, BABOON_SHADOW_CLIP_HELD, BABOON_TRANSLATED_CLIP, BABOON_TRANSLATED_CLIP_TURNED_IN_BANK,
-    ClipTurn, DEPTH_BIAS_MEMBER, H2_ATTRIBUTES, H2_VARYINGS, HEADER_MEMBERS, PIN_FAR_MEMBER, TRANSLATED_FED, TURN_AFTER_MAIN,
+    ClipTurn, H2_ATTRIBUTES, H2_VARYINGS, HEADER_MEMBERS, PIN_FAR_MEMBER, TRANSLATED_FED, TURN_AFTER_MAIN,
 };
 
 const _: () = assert!(HEADER_BYTES == 64 + 16 + 16, "HEADER_MEMBERS must cover the executor's header exactly");

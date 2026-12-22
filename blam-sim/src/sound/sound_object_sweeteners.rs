@@ -120,7 +120,7 @@ use blam_tags::game::GameId;
 use crate::objects::object_placement::ObjectType;
 use crate::scenario::scenario_lights::elements_of;
 use crate::sound::sound_ids::OwnerId;
-use crate::sound::sound_object_rtpcs::constant_value;
+use crate::sound::sound_object_rtpcs::{live_value, planned_values};
 
 /// The ordinal base of the sweetener roles (`ProducerKind::Unit`): row `r`
 /// posts as ordinal `SWEETENER_ROLE_BASE + r`, apart from the unit's other
@@ -258,6 +258,9 @@ pub struct ObjectSweetener {
     /// The function's magnitude at rest, whatever its activity; 0 when
     /// nothing answers it.
     pub rest: f32,
+    /// Its magnitude once the host says it is inactive
+    /// ([`crate::sound::sound_object_rtpcs::ObjectRtpc::inactive`]).
+    pub inactive: f32,
     /// Whether a post on the object's own emitter plays: false for a
     /// combiner row (the emitter post reads a combiner as a sound
     /// definition, [`crate::sound::sound_combiners`]).
@@ -281,7 +284,7 @@ pub fn plan_object_sweeteners(rows: &[ObjectSweetenerRow], kind: Option<ObjectTy
     rows.iter()
         .filter_map(|r| {
             let sound = r.sound.posted_sound()?;
-            let value = constant_value(&r.function).or_else(|| rest(&r.function).map(|(v, _active)| v)).unwrap_or(0.0);
+            let (rest, inactive) = planned_values(&r.function, &rest);
             let (emitter_post_plays, world_origin, combiner) = match &r.sound {
                 SweetenerSound::Combined { world_origin, .. } => (false, *world_origin, true),
                 _ => (true, false, false),
@@ -293,7 +296,8 @@ pub fn plan_object_sweeteners(rows: &[ObjectSweetenerRow], kind: Option<ObjectTy
                 switch_point: r.switch_point,
                 mode: r.mode,
                 emitter,
-                rest: if value.is_finite() { value } else { 0.0 },
+                rest,
+                inactive,
                 emitter_post_plays,
                 world_origin,
                 combiner,
@@ -352,16 +356,10 @@ pub fn post_path(row: &ObjectSweetener, has_emitter: bool) -> SweetenerEmitter {
     }
 }
 
-/// A row's value this update: a constant name's constant, else the host's
-/// value for the function, else its rest value (the RTPC rows' source).
-fn row_value(row: &ObjectSweetener, functions: &HashMap<String, f32>) -> f32 {
-    constant_value(&row.function).or_else(|| functions.get(&row.function).copied().filter(|v| v.is_finite())).unwrap_or(row.rest)
-}
-
 /// One row against the previous word: whether it posts, and the bit it
 /// sets in the new word (H4 `0x140F02710` / `0x140F20900`; `wrapping_shl`
 /// masks the count as the x86 shift does — the block's 16 rows fill the
-/// word exactly). `value` is finite ([`row_value`]).
+/// word exactly). `value` is finite ([`live_value`]).
 fn row_edge(row: &ObjectSweetener, value: f32, previous: u32) -> (bool, u32) {
     let i = 2 * u32::from(row.row);
     let at_or_above = 1u32.wrapping_shl(i);
@@ -388,7 +386,8 @@ pub fn object_sweetener_posts<'a>(state: &mut ObjectSweetenerState, owners: impl
         let previous = state.history.get(&owner.id).copied().unwrap_or(0);
         let mut next = 0u32;
         for row in owner.rows {
-            let (fires, bit) = row_edge(row, row_value(row, owner.functions), previous);
+            let value = live_value(&row.function, row.rest, row.inactive, owner.functions);
+            let (fires, bit) = row_edge(row, value, previous);
             next |= bit;
             if fires {
                 // The producer posts whatever the row names; on the emitter
@@ -478,6 +477,18 @@ mod tests {
                 assert!(step(&mut state, &rows, id, None).is_empty(), "rest {rest}");
             }
         }
+    }
+
+    /// An inactive function (NaN) falls through a switch point it was above,
+    /// though the same function is active, and above it, at rest.
+    #[test]
+    fn a_function_going_inactive_is_a_fall() {
+        let rows = plan_object_sweeteners(&sprint_rows()[..1], Some(ObjectType::Biped), |_| Some((1.0, true)));
+        let id = owner_id(8);
+        let mut state = ObjectSweetenerState::default();
+        assert!(step(&mut state, &rows, id, None).is_empty());
+        assert_eq!(step(&mut state, &rows, id, Some(f32::NAN)), vec![0]);
+        assert!(step(&mut state, &rows, id, Some(f32::NAN)).is_empty());
     }
 
     #[test]

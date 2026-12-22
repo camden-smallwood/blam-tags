@@ -13,14 +13,15 @@
 //!   `scenario_light_lens_flares`), fixed in the world. Objects' flares
 //!   (attachments, their lights', their effects' parts) come from
 //!   `games::halo2::objects` at the rest pose's markers (G-H2d), as light
-//!   sources.
+//!   sources. A view draws those whose light or object it collected
+//!   ([`collection`]).
 //! - **One material per reflection**: the pixel shader reads its colour and
 //!   alpha (`color0`, `c16`) and the tint (`tint_factor.w`, `c17`) as
 //!   constants set per sprite (`lens_flare_draw_callback` M `0x92C920`:
 //!   `sub_6A0620(…, 16, …, 2)`), so each (flare, reflection) is its own
-//!   material and placeholder instance; one draw works the submission and
-//!   its sprites from the view and keeps its own. A sprite that does not
-//!   draw this view writes transparent corners.
+//!   material and placeholder instance. Each draw selects its reflection
+//!   from the submission's shared view calculation. A sprite that does
+//!   not draw this view uses shared transparent corners.
 //! - **Pixel side** (`lens_flare.flare`): `rgb = t·c + (1 − c)·tint·t⁶`,
 //!   `a = c.a`, `t` the flare bitmap's image `bitmap index` (`sub_9373A0`;
 //!   a reflection naming no image draws nothing, as the bind fails), its
@@ -54,9 +55,12 @@
 //!   distance `[deviation: the projection has no far plane]`. The sky flare
 //!   fade (`dword_11EDCD8`) is 0.
 
-use std::fmt::Write as _;
-use std::sync::Arc;
+pub mod collection;
 
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use blam_sim::objects::object_edits::{ObjectEdit, ShownEdit};
 use blam_sim::render::render_lens_flares_halo2::{
     FlareCamera, LensFlareDefinition, LensFlareSprite, LensFlareSubmit, SPRITE_TRIANGLES, SkyLensFlare, lens_flare_occlusion_patches, lens_flare_sprite_corners,
     reflection_flags, sky_lens_flares, submit_view_sprites,
@@ -197,7 +201,12 @@ fn patch_row(patch: Option<&OcclusionPatch>) -> [f32; 4] {
 /// draws).
 pub fn occlusion_rows(definition: &LensFlareDefinition, submit: Option<&LensFlareSubmit>, reflection: usize, sprite: Option<&LensFlareSprite>, view: &View) -> [[f32; 4]; 5] {
     let camera = flare_camera(view);
-    let squares = submit.and_then(|s| lens_flare_occlusion_patches(definition, s, &camera));
+    let window_rows = occlusion_window_rows(definition, submit, &camera, view);
+    occlusion_reflection_rows(window_rows, definition, reflection, sprite)
+}
+
+fn occlusion_window_rows(definition: &LensFlareDefinition, submit: Option<&LensFlareSubmit>, camera: &FlareCamera, view: &View) -> [[f32; 4]; 4] {
+    let squares = submit.and_then(|s| lens_flare_occlusion_patches(definition, s, camera));
     let on_screen = |p: &blam_sim::render::render_lens_flares_halo2::LensFlareOcclusionPatch| {
         camera_facing_patch(view, p.center, p.radius).map(|mut q| {
             // A sun's square is tested on the far plane (reversed: 0).
@@ -209,23 +218,104 @@ pub fn occlusion_rows(definition: &LensFlareDefinition, submit: Option<&LensFlar
     };
     let outer = squares.as_ref().and_then(|(o, _)| on_screen(o));
     let inner = squares.as_ref().and_then(|(_, i)| i.as_ref()).and_then(on_screen);
-    let flags = definition.reflections.get(reflection).map_or(0, |r| r.flags);
     let flag = |b: bool| if b { 1.0 } else { 0.0 };
     let tested = squares.is_some();
     let has_inner = squares.as_ref().is_some_and(|(_, i)| i.is_some());
-    let centre = sprite.map_or([0.0; 4], |s| [s.position[0], s.position[1], s.position[2], 1.0]);
     [
         patch_row(outer.as_ref()),
         patch_row(inner.as_ref()),
         [outer.map_or(0.0, |p| p.depth), inner.map_or(0.0, |p| p.depth), TAPS as f32, 0.0],
+        [flag(tested), flag(has_inner), 0.0, 0.0],
+    ]
+}
+
+fn occlusion_reflection_rows([outer, inner, depths, patch_flags]: [[f32; 4]; 4], definition: &LensFlareDefinition, reflection: usize, sprite: Option<&LensFlareSprite>) -> [[f32; 4]; 5] {
+    let flags = definition.reflections.get(reflection).map_or(0, |r| r.flags);
+    let flag = |b: bool| if b { 1.0 } else { 0.0 };
+    let centre = sprite.map_or([0.0; 4], |s| [s.position[0], s.position[1], s.position[2], 1.0]);
+    [
+        outer,
+        inner,
+        depths,
         [
-            flag(tested),
-            flag(has_inner),
+            patch_flags[0],
+            patch_flags[1],
             flag(flags & reflection_flags::NOT_AFFECTED_BY_INNER_OCCLUSION != 0),
             flag(flags & reflection_flags::RADIUS_SCALED_BY_OCCLUSION != 0),
         ],
         centre,
     ]
+}
+
+struct FlareViewData {
+    camera: FlareCamera,
+    submit: Option<LensFlareSubmit>,
+    sprites: Vec<LensFlareSprite>,
+    occlusion: OnceLock<[[f32; 4]; 4]>,
+}
+
+impl FlareViewData {
+    fn sprite(&self, reflection: usize) -> Option<&LensFlareSprite> {
+        self.sprites.iter().find(|sprite| sprite.reflection == reflection)
+    }
+}
+
+/// One native flare submission (1-h2-level §1.3, steps 18 and 26). Share
+/// its view calculation across reflections and between their uniform and
+/// corner builders. The GPU still samples the current frame's depth.
+pub(crate) struct H2FlareSubmission {
+    source: H2FlareSource,
+    definition: Arc<LensFlareDefinition>,
+    /// Where an edit took the object the flare is on.
+    edit: ShownEdit,
+    last_view: Mutex<Option<(View, Arc<FlareViewData>)>>,
+    empty_corners: StorageData,
+}
+
+impl H2FlareSubmission {
+    pub(crate) fn new(source: H2FlareSource, definition: Arc<LensFlareDefinition>) -> Arc<Self> {
+        let empty_corners = StorageData::new(Arc::from([0; SPRITE_CORNERS * CORNER_FLOATS * 4]));
+        Arc::new(Self { source, definition, edit: ShownEdit::default(), last_view: Mutex::new(None), empty_corners })
+    }
+
+    /// Submit the flare as `edit` leaves its object, or as placed.
+    pub(crate) fn set_edit(&self, edit: Option<ObjectEdit>) {
+        let mut last = self.last_view.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.edit.get() != edit {
+            self.edit.set(edit);
+            *last = None;
+        }
+    }
+
+    /// This view's submission, none for a flare whose object is gone.
+    fn submit(&self, camera: &FlareCamera) -> Option<LensFlareSubmit> {
+        let submit = self.source.submit(camera)?;
+        match self.edit.get() {
+            Some(ObjectEdit::Moved(by)) => Some(submit.moved(&by)),
+            Some(ObjectEdit::Gone) => None,
+            None => Some(submit),
+        }
+    }
+
+    fn for_view(&self, view: &View) -> Arc<FlareViewData> {
+        let mut last = self.last_view.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((old, data)) = last.as_ref().filter(|(old, _)| old.size == view.size && old.depth == view.depth) {
+            // Signed zero and NaN payloads can affect the sprite's angle or
+            // packed float bits. Match the inputs exactly.
+            fn floats(v: &View) -> impl Iterator<Item = u32> + '_ {
+                v.view.as_flattened().iter().chain(v.projection.as_flattened()).chain(&v.position).chain(&v.forward).copied().map(f32::to_bits)
+            }
+            if floats(old).eq(floats(view)) {
+                return Arc::clone(data);
+            }
+        }
+        let camera = flare_camera(view);
+        let submit = self.submit(&camera);
+        let sprites = submit.as_ref().map_or_else(Vec::new, |submit| submit_view_sprites(&self.definition, submit, &camera, (1.0, 1.0)));
+        let data = Arc::new(FlareViewData { camera, submit, sprites, occlusion: OnceLock::new() });
+        *last = Some((*view, Arc::clone(&data)));
+        data
+    }
 }
 
 /// The flare's vertex stage for a pixel shader of `rows` `cb0` rows: the
@@ -346,8 +436,7 @@ pub fn occluded_fragment_source(translated: &str) -> Result<String, String> {
 
 /// One reflection of one flare as a material.
 pub struct H2LensFlareMaterial {
-    source: H2FlareSource,
-    definition: Arc<LensFlareDefinition>,
+    submission: Arc<H2FlareSubmission>,
     reflection: usize,
     stage: H2ScreenStage,
     vertex: ShaderStage,
@@ -378,6 +467,11 @@ impl H2LensFlareMaterial {
 
     /// [`Self::new`] for any source.
     pub fn with_source(library: &Library, tags: &TagSource, source: H2FlareSource, definition: Arc<LensFlareDefinition>, reflection: usize) -> Result<Self, String> {
+        Self::with_submission(library, tags, H2FlareSubmission::new(source, definition), reflection)
+    }
+
+    pub(crate) fn with_submission(library: &Library, tags: &TagSource, submission: Arc<H2FlareSubmission>, reflection: usize) -> Result<Self, String> {
+        let definition = &submission.definition;
         let r = definition.reflections.get(reflection).ok_or_else(|| format!("{}: no reflection {reflection}", definition.tag.path))?;
         let bitmap = definition.bitmap.as_ref().filter(|b| !b.path.is_empty()).ok_or_else(|| format!("{}: no bitmap", definition.tag.path))?;
         let image = usize::try_from(r.bitmap_index).ok().filter(|&i| i < definition.bitmap_images).ok_or_else(|| {
@@ -410,7 +504,7 @@ impl H2LensFlareMaterial {
         let texture = bitmap_texture(tags, &bitmap.path, image, FLARE_SAMPLER);
         let mut textures: Vec<MaterialTexture> = stage.texture_slots.iter().map(|_| texture.clone()).collect();
         textures.push(MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp()));
-        let material = Self { source, definition, reflection, stage, vertex, fragment, pass_ref, textures };
+        let material = Self { submission, reflection, stage, vertex, fragment, pass_ref, textures };
         material.pixel_constants(None)?;
         Ok(material)
     }
@@ -418,9 +512,12 @@ impl H2LensFlareMaterial {
     /// This reflection's sprite from `view` with both occlusion results 1
     /// (the GPU applies the measured ones: module doc), when it draws.
     pub fn sprite(&self, view: &View) -> Option<LensFlareSprite> {
+        if !crate::render::render::frame_caches_off("campaign_h2") {
+            return self.submission.for_view(view).sprite(self.reflection).copied();
+        }
         let camera = flare_camera(view);
-        let submit = self.source.submit(&camera)?;
-        submit_view_sprites(&self.definition, &submit, &camera, (1.0, 1.0)).into_iter().find(|s| s.reflection == self.reflection)
+        let submit = self.submission.submit(&camera)?;
+        submit_view_sprites(&self.submission.definition, &submit, &camera, (1.0, 1.0)).into_iter().find(|s| s.reflection == self.reflection)
     }
 
     /// `cb0` for `sprite` (`color0` = colour and alpha, `tint_factor.w` =
@@ -437,14 +534,22 @@ impl H2LensFlareMaterial {
     /// The block for one draw: `cb0`, the view-projection, then the
     /// occlusion rows.
     pub fn block_for(&self, view: &View) -> Vec<u8> {
-        let camera = flare_camera(view);
-        let submit = self.source.submit(&camera);
-        let sprite = self.sprite(view);
+        let definition = &self.submission.definition;
+        let (sprite, occlusion) = if crate::render::render::frame_caches_off("campaign_h2") {
+            let submit = self.submission.submit(&flare_camera(view));
+            let sprite = self.sprite(view);
+            (sprite, occlusion_rows(definition, submit.as_ref(), self.reflection, sprite.as_ref(), view))
+        } else {
+            let data = self.submission.for_view(view);
+            let sprite = data.sprite(self.reflection).copied();
+            let window_rows = *data.occlusion.get_or_init(|| occlusion_window_rows(definition, data.submit.as_ref(), &data.camera, view));
+            (sprite, occlusion_reflection_rows(window_rows, definition, self.reflection, sprite.as_ref()))
+        };
         let mut bytes = self.pixel_constants(sprite.as_ref()).unwrap_or_else(|_| vec![0; self.stage.rows as usize * 16]);
         for value in view.view_projection().iter().flatten() {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
-        for value in occlusion_rows(&self.definition, submit.as_ref(), self.reflection, sprite.as_ref(), view).iter().flatten() {
+        for value in occlusion.iter().flatten() {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes
@@ -474,7 +579,17 @@ impl MaterialPasses for H2LensFlareMaterial {
         if entry != LENS_FLARE_ENTRY {
             return Vec::new();
         }
-        vec![StorageData::new(Arc::from(self.corners(draw.view)))]
+        if crate::render::render::frame_caches_off("campaign_h2") {
+            return vec![StorageData::new(Arc::from(self.corners(draw.view)))];
+        }
+        let data = self.submission.for_view(draw.view);
+        // Reflections without a sprite already draw degenerate geometry.
+        // Reuse those exact bytes while retaining their place in the stage.
+        let storage = match data.sprite(self.reflection) {
+            Some(sprite) => StorageData::new(Arc::from(sprite_corner_bytes(Some(sprite), &data.camera))),
+            None => self.submission.empty_corners.clone(),
+        };
+        vec![storage]
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
@@ -655,6 +770,61 @@ mod tests {
             0.0,
             1.0,
         )
+    }
+
+    #[test]
+    fn reflections_share_view_work_without_reusing_it_after_movement() {
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        let view = FlyingCamera::default().view([200, 100]);
+        let def = Arc::new(definition(0, 2));
+        let source = H2FlareSource::Light(light_ahead());
+        let submission = H2FlareSubmission::new(source.clone(), Arc::clone(&def));
+        let first = submission.for_view(&view);
+        assert!(Arc::ptr_eq(&first, &submission.for_view(&view)));
+        assert_eq!(first.sprites.len(), 2);
+        assert_eq!(&*submission.empty_corners.bytes, sprite_corner_bytes(None, &first.camera));
+
+        let mut resized = view;
+        resized.size = [400, 150];
+        let mut moved = view;
+        moved.position[1] += 1.0;
+        for view in [resized, moved, view] {
+            let data = submission.for_view(&view);
+            assert!(!Arc::ptr_eq(&first, &data));
+            let camera = flare_camera(&view);
+            let submit = source.submit(&camera).unwrap();
+            let expected = submit_view_sprites(&def, &submit, &camera, (1.0, 1.0));
+            let window = *data.occlusion.get_or_init(|| occlusion_window_rows(&def, data.submit.as_ref(), &data.camera, &view));
+            assert_eq!(data.sprites, expected);
+            for sprite in &expected {
+                let actual = data.sprite(sprite.reflection);
+                assert_eq!(sprite_corner_bytes(actual, &data.camera), sprite_corner_bytes(Some(sprite), &camera));
+                let rows = occlusion_reflection_rows(window, &def, sprite.reflection, actual);
+                assert_eq!(
+                    rows.map(|row| row.map(f32::to_bits)),
+                    occlusion_rows(&def, Some(&submit), sprite.reflection, Some(sprite), &view).map(|row| row.map(f32::to_bits)),
+                );
+            }
+        }
+    }
+
+    /// An edit of the flare's object is drawn from the next view on, the same
+    /// view again too, and dropping it shows the flare where it was placed.
+    #[test]
+    fn a_submission_follows_the_edit_of_its_object() {
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        use blam_sim::objects::object_edits::ObjectMove;
+        use blam_tags::math::matrix_math::translation;
+        let view = FlyingCamera::default().view([200, 100]);
+        let submission = H2FlareSubmission::new(H2FlareSource::Light(light_ahead()), Arc::new(definition(0, 1)));
+        let position = || submission.for_view(&view).submit.as_ref().map(|submit| submit.position);
+        assert_eq!(position(), Some([10.0, 0.0, 0.0]));
+        submission.set_edit(Some(ObjectEdit::Moved(ObjectMove(translation([0.0, 3.0, 0.0])))));
+        assert_eq!(position(), Some([10.0, 3.0, 0.0]));
+        submission.set_edit(Some(ObjectEdit::Gone));
+        assert_eq!((position(), submission.for_view(&view).sprites.len()), (None, 0));
+        submission.set_edit(None);
+        assert_eq!(position(), Some([10.0, 0.0, 0.0]));
     }
 
     /// The occlusion rows of a light's flare ahead: the outer square at the

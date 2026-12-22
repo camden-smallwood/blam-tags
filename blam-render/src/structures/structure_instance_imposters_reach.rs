@@ -27,8 +27,8 @@
 //! kit's compiled pixel shaders (`rasterizer\shaders\render_instance_imposter`,
 //! both entries) are `o0.rgb = colour · cb0[5].y` and nothing else: no
 //! `g_exposure`, no fog, no lighting of their own; the colour is the tool's
-//! bake. Z test and write, colour writes on the accumulation and the
-//! normal (`set_color_write_enable(0 | 1, 15)`), stencil mode 9 set
+//! bake. Z test and write, colour writes to shared sRGB surface 16 and
+//! normal 17 (`set_color_write_enable(0 | 1, 15)`), stencil mode 9 set
 //! (stamps 0xA0) then mode 20 per imposter (the cross-fade, below), back
 //! faces culled: `render_instances` sets no cull mode, but its caller
 //! `c_imposter_renderer::render` (X `0x8278D1B0`, M `0x1408137D0`) sets
@@ -115,10 +115,8 @@
 //! scene rule ([`ImposterSelection::link_instances`]), so both sides read
 //! one alpha; the stage splits by level (`ReachImposters::stages`).
 //!
-//! Deviations named: the game reaches imposters through the visible clusters' MOPP
-//! queries; here every imposter is tested against the frustum (the depth
-//! the z prepass lays still hides those behind structure). The LOD scale
-//! is 1.
+//! Reach uses the mesh collector's group and instance hits in the player
+//! view. Without that walk the editor falls back to cluster and sphere tests.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -130,7 +128,7 @@ use blam_sim::structures::structure_instance_imposters_reach::{
     ImposterRules, ImposterVertex, InstanceImposter, InstanceImposterKind, LevelInstanceImposters, POLICY_NEVER_OR_RAINBOW, imposter_alpha,
 };
 
-use crate::render::views::render_player_view_reach::NORMAL_TARGET;
+use crate::render::views::render_player_view_reach::{ALBEDO_TARGET, NORMAL_TARGET};
 use crate::render::views::render_player_view_reach::ReachSlot;
 use crate::render::views::render_player_view_reach::reach_stencil_mode;
 use crate::rasterizer::rasterizer_shader_definitions_reach::ReachExplicit;
@@ -285,9 +283,8 @@ pub fn imposter_state() -> PassState {
 }
 
 /// The imposter stage from `view` over `visible` (scene instance, fade):
-/// onto the accumulation and the normal with the depth, at the reference
+/// onto shared surface 16 and the normal with the depth, at the reference
 /// of an instance faded out (level 0: drawn everywhere).
-#[cfg(test)]
 pub fn imposter_stage(view: &View, visible: Vec<(u32, f32)>) -> StageDesc {
     imposter_stage_at(view, visible, IMPOSTER_STENCIL_REFERENCE)
 }
@@ -297,7 +294,7 @@ pub fn imposter_stage_at(view: &View, visible: Vec<(u32, f32)>, reference: u32) 
     StageDesc {
         name: "instance imposters",
         kind: StageKind::Draw,
-        targets: TargetSet { color: vec![TargetRef::Hdr, NORMAL_TARGET], depth: Some(TargetRef::Depth), inputs: Vec::new() },
+        targets: TargetSet { color: vec![ALBEDO_TARGET, NORMAL_TARGET], depth: Some(TargetRef::Depth), inputs: Vec::new() },
         select: Select { tags: IMPOSTER_SELECT, pass: PassFilter::All },
         entry: IMPOSTER,
         stencil_reference: reference,
@@ -348,6 +345,17 @@ pub struct ImposterSelection {
 }
 
 impl ImposterSelection {
+    /// Private loading targets: one representative per BSP/material also
+    /// uploads the shared geometry of the cards outside the current frustum.
+    pub(crate) fn warm_materials(&self, scene: &Scene) -> Vec<(u32, f32)> {
+        let mut seen = std::collections::HashSet::new();
+        self.entries.iter().filter_map(|e| {
+            let instance = scene.instances.get(e.scene as usize)?;
+            let part = scene.meshes.get(instance.mesh.0 as usize)?.desc.parts.first()?;
+            seen.insert((e.bsp, part.material.0)).then_some((e.scene, 1.0))
+        }).collect()
+    }
+
     /// The imposters `view` draws, with their fades: fade above 0, sphere
     /// not outside the frustum.
     pub fn visible(&self, view: &View) -> Vec<(u32, f32)> {
@@ -366,22 +374,36 @@ impl ImposterSelection {
     /// the walk did not reach is left out, as its instance is (the game finds
     /// imposters through the visible clusters' queries).
     pub fn drawn_in(&self, view: &View, clusters: Option<&[(u8, u16)]>) -> Vec<(u32, f32, u8)> {
+        self.drawn_collected(view, clusters, None)
+    }
+
+    fn drawn_collected(&self, view: &View, clusters: Option<&[(u8, u16)]>, collected: Option<&crate::render::render_visibility_reach::CollectedImposters>) -> Vec<(u32, f32, u8)> {
         let frustum = view.frustum();
         let scale = self.lod.map_or(1.0, |lod| blam_sim::visibility::visibility_collection::instance_lod_scale(view, lod));
         let group_scale = if self.group_unscaled_by_view { self.lod.unwrap_or(1.0) } else { scale };
         self.entries
             .iter()
-            .filter(|e| imposter_reached(clusters, e.cluster))
             .filter_map(|e| {
-                let group = self.groups.iter().find(|(b, _)| *b == e.bsp).and_then(|(_, g)| g.get(usize::from(e.imposter.group)));
-                let whole = group.is_some_and(|g| blam_sim::structures::structure_instance_imposters_reach::group_draws_as_imposter(g, view.position, group_scale));
+                let hit = collected.and_then(|set| set.reached(e.bsp, e.imposter.group, e.imposter.instance));
+                use crate::render::render_visibility_reach::ImposterHit;
+                let whole = match hit {
+                    Some(ImposterHit::Culled) => return None,
+                    Some(ImposterHit::Group) => true,
+                    Some(ImposterHit::Member) => false,
+                    None => {
+                        if !imposter_reached(clusters, e.cluster) || sphere_test(&frustum, &e.sphere) == SphereTest::Outside { return None; }
+                        let group = self.groups.iter().find(|(b, _)| *b == e.bsp).and_then(|(_, g)| g.get(usize::from(e.imposter.group)));
+                        group.is_some_and(|g| blam_sim::structures::structure_instance_imposters_reach::group_draws_as_imposter(g, view.position, group_scale))
+                    }
+                };
                 let alpha = match &e.instance {
                     _ if whole => 1.0,
+                    Some((fade, _)) if hit.is_some() => 1.0 - fade.alpha(view, &BoundingSphere { center: e.imposter.world_center, radius: e.imposter.world_radius }),
                     Some((fade, sphere)) => 1.0 - fade.alpha(view, sphere),
                     None => imposter_alpha(&e.imposter, None, view.position, scale),
                 };
                 let byte = crate::rasterizer::rasterizer_stipple_reach::fade_byte(1.0 - alpha);
-                (alpha > 0.0 && byte < 255 && sphere_test(&frustum, &e.sphere) != SphereTest::Outside).then_some((e.scene, alpha, byte))
+                (alpha > 0.0 && byte < 255).then_some((e.scene, alpha, byte))
             })
             .collect()
     }
@@ -468,6 +490,11 @@ pub fn place_imposters(
     let mut failed: HashMap<String, usize> = HashMap::new();
     for bsp in &found.bsps {
         selection.groups.push((bsp.bsp, bsp.build.groups.clone()));
+        // Keep each card's bounds, material, ordering and instance fade.
+        // The immutable buffers can be uploaded once for the entire BSP.
+        let mut packed_vertices = Vec::new();
+        let mut packed_indices = Vec::new();
+        let mut packed_meshes = Vec::new();
         for imposter in &bsp.build.imposters {
             if !group_reached_by_a_cluster(&bsp.build.groups, imposter.group) {
                 placed.unreached += 1;
@@ -481,15 +508,20 @@ pub fn place_imposters(
                 }
             };
             let vertices = imposter_vertices(&imposter.vertices);
-            let indices: Vec<u32> = imposter.triangles.iter().flatten().copied().collect();
+            let base = (packed_vertices.len() / IMPOSTER_STRIDE as usize) as u32;
+            let index_start = packed_indices.len() as u32;
+            packed_vertices.extend_from_slice(&vertices);
+            packed_indices.extend(imposter.triangles.iter().flatten().map(|&i| base + i));
+            let index_count = packed_indices.len() as u32 - index_start;
             let bounds = Aabb::from_points(imposter.vertices.iter().map(|v| v.position));
             placed.bytes += vertices.len() as u64;
+            packed_meshes.push(scene.meshes.len());
             scene.meshes.push(MeshEntry {
                 desc: MeshDesc {
                     layout: layout.clone(),
-                    vertices: Arc::from(vertices),
-                    parts: vec![MeshPart { index_start: 0, index_count: indices.len() as u32, material, kind: PartKind::Opaque, sort: None }],
-                    indices: Arc::from(indices),
+                    vertices: Arc::default(),
+                    parts: vec![MeshPart { index_start, index_count, material, kind: PartKind::Opaque, sort: None }],
+                    indices: Arc::default(),
                     streams: Vec::new(),
                     bounds,
                 },
@@ -519,6 +551,12 @@ pub fn place_imposters(
                 instance: None,
                 cluster: None,
             });
+        }
+        let vertices: Arc<[u8]> = packed_vertices.into();
+        let indices: Arc<[u32]> = packed_indices.into();
+        for mesh in packed_meshes {
+            scene.meshes[mesh].desc.vertices = vertices.clone();
+            scene.meshes[mesh].desc.indices = indices.clone();
         }
     }
     let mut failed: Vec<_> = failed.into_iter().collect();
@@ -766,8 +804,12 @@ impl ReachImposters {
     /// `Self::stages` for a view whose walk reached `clusters`
     /// ([`ImposterSelection::drawn_in`]).
     pub fn stages_in(&self, view: &View, clusters: Option<&[(u8, u16)]>) -> Vec<(ReachSlot, StageDesc)> {
+        self.stages_collected(view, clusters, None)
+    }
+
+    pub(crate) fn stages_collected(&self, view: &View, clusters: Option<&[(u8, u16)]>, collected: Option<&crate::render::render_visibility_reach::CollectedImposters>) -> Vec<(ReachSlot, StageDesc)> {
         let mut levels: Vec<(u32, Vec<(u32, f32)>)> = Vec::new();
-        for (scene, alpha, byte) in self.selection.drawn_in(view, clusters) {
+        for (scene, alpha, byte) in self.selection.drawn_collected(view, clusters, collected) {
             let level = crate::rasterizer::rasterizer_stipple_reach::fade_level(byte);
             match levels.iter_mut().find(|(l, _)| *l == level) {
                 Some((_, set)) => set.push((scene, alpha)),
@@ -944,7 +986,7 @@ mod tests {
         let view = View::default();
         let stage = imposter_stage(&view, vec![(4, 0.5)]);
         assert_eq!(stage.stencil_reference, IMPOSTER_STENCIL_REFERENCE);
-        assert_eq!(stage.targets.color, vec![TargetRef::Hdr, NORMAL_TARGET]);
+        assert_eq!(stage.targets.color, vec![ALBEDO_TARGET, NORMAL_TARGET]);
         assert_eq!(stage.view.as_ref().and_then(|v| v.visible.as_ref()).map(|v| v.instances.clone()), Some(vec![(4, 0.5)]));
     }
 
@@ -1111,28 +1153,25 @@ mod tests {
         assert_eq!(gone[0].1.stencil_reference, 0xA0, "the instance gone: level 0, drawn everywhere");
     }
 
-    /// With `BLAM_TEST_HREK` and a GPU, `20_sword_slayer` from outside, past
-    /// every instance's transition distance: picture A draws every instance whole without imposters (what
-    /// the imposters stand for), B the game's way (instances faded out,
-    /// imposters in), C the instances faded out and no imposters. The
-    /// imposters change the picture (B ≠ C), some of their pixels lie on the
-    /// geometry's (A ≠ C), and on those pixels B is nearer A than C is: they
-    /// stand where the geometry stood (the control: misplaced or empty
-    /// imposters leave B no nearer A than C there).
-    ///
-    /// The compose builds the layer and the fades (`dress_reach` step 5b) and
-    /// `ReachPart::frame` adds the stage: B is that frame, A and C the same
-    /// frame with its imposter stages taken out (one layer, drawn once).
+    /// The original exterior camera exercises automatic distance selection.
+    /// Removing only 117 must change depth before the mask and final RGB.
+    /// Its 1,557 imposters win depth at only a couple of pixels from that
+    /// far, so it can't judge where they stand or their colour.
+    /// The recorded interior camera exercises Sapien's forced endpoints:
+    /// the stand-in must be far nearer its own geometry than the hole. Its
+    /// colour is held to the bake in `hdr_tests` and `lighting_tests`.
     #[test]
     fn sword_slayer_imposters_stand_in_for_far_instances() {
         use crate::cache::cache_budget::Budget;
         use crate::cache::ResourceCaches;
         use crate::render::views::render_player_view::LevelSource;
-        use crate::rasterizer::Gpu;
-        use crate::rasterizer::rasterizer_render_targets::SceneTargets;
-        use crate::harness::shot::shoot_into;
-        use crate::render::views::render_player_view_reach::build_reach_level_scene;
-        use crate::render::render::run_frame;
+        use crate::rasterizer::{Gpu, SceneTargets, read_back_hdr, read_back_rgba8};
+        use crate::rasterizer::rasterizer_readback::read_back_depth;
+        use crate::render::render::draw_until_ready;
+        use crate::render::render_stages::FrameDesc;
+        use crate::render::render_visibility::{VisibleSet, visible_level};
+        use crate::render::views::render_player_view_reach::{STATIC_LIGHTING, build_reach_level_scene};
+        use blam_sim::visibility::visibility_collection::CameraClusterState;
         use blam_sim::objects::object_placement::CreationOptions;
         use blam_sim::scenario::scenario_level_assembly_reach::reach_level_assembly;
         use blam_sim::scenario::scenario_zone_state::level_load;
@@ -1149,13 +1188,27 @@ mod tests {
         let provider = blam_sim::tag_files::BackendTags::kit_folder(source.game, &source.tags_root, &source.definitions_root);
         let level = level_load(&provider, scenario, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{scenario}: {e:?}"));
         let assembly = reach_level_assembly(&level, &provider);
-        let mut scene = build_reach_level_scene(&level, &source, &assembly);
+        let scene = build_reach_level_scene(&level, &source, &assembly);
         let part = scene.reach.as_ref().expect("a Reach part");
         let imposter_notes: Vec<&String> = part.notes.iter().filter(|n| n.contains("imposter")).collect();
         println!("sword_slayer imposters: {imposter_notes:?}");
         let imposters = Arc::clone(part.imposters.as_ref().unwrap_or_else(|| panic!("sword_slayer composes no imposters: {imposter_notes:?}")));
         let placed = imposters.selection.entries.len();
         assert!(placed > 100, "{placed} imposters placed");
+        let mut buffers = HashMap::new();
+        for entry in &imposters.selection.entries {
+            let instance = &scene.scene.instances[entry.scene as usize];
+            let desc = &scene.scene.meshes[instance.mesh.0 as usize].desc;
+            let key = crate::cache::geometry_cache::MeshKey::of(desc);
+            let (shared, next) = buffers.entry(entry.bsp).or_insert_with(|| (key.clone(), 0));
+            assert_eq!(*shared, key, "one upload per BSP");
+            let part = &desc.parts[0];
+            assert_eq!(*next, part.index_start);
+            *next += part.index_count;
+            for &i in &desc.indices[part.index_start as usize..*next as usize] {
+                assert!((i as usize) < desc.vertices.len() / IMPOSTER_STRIDE as usize);
+            }
+        }
         let Ok(gpu) = Gpu::windowless() else {
             eprintln!("{scenario}: skip the frame: no wgpu adapter");
             return;
@@ -1176,14 +1229,6 @@ mod tests {
         };
         let view = camera.view(SIZE);
         part.set_frame_view(view);
-        let imposter_stage_names: Vec<&'static str> = imposters.stages(&view).iter().map(|(_, stage)| stage.name).collect();
-        assert!(!imposter_stage_names.is_empty(), "the far view draws no imposter stage");
-        let with_imposters = part.frame();
-        let mut without_imposters = part.frame();
-        without_imposters.stages.retain(|stage| !imposter_stage_names.contains(&stage.name));
-        let removed = with_imposters.stages.len() - without_imposters.stages.len();
-        println!("sword_slayer: {removed} imposter stages in the frame");
-        assert_eq!(removed, imposter_stage_names.len(), "the frame holds the imposter stages once");
         let mut caches = ResourceCaches::new(&gpu, Budget { limit_bytes: u64::MAX });
         // The instances of a group no cluster lists are drawn in no picture:
         // the game reaches a group's instances and its imposters alike only
@@ -1199,69 +1244,113 @@ mod tests {
             .collect();
         let dropped: Vec<bool> = scene.origins.iter().map(|o| matches!(o, InstanceOrigin::Instance { bsp, index } if unreached.contains(&(*bsp, *index)))).collect();
         println!("sword_slayer: {} instances in groups no cluster lists, left out of every picture", dropped.iter().filter(|d| **d).count());
-        let mut draw = |scene: &Scene, frame: &crate::render::render_stages::FrameDesc| -> Vec<u8> {
-            let mut visible = crate::render::render_visibility::cull(scene, &view, None);
-            visible.instances.retain(|&(i, _)| !dropped.get(i as usize).copied().unwrap_or(false));
-            let targets = SceneTargets::new(&gpu, SIZE);
-            let mut last = Vec::new();
-            for _ in 0..40 {
-                let shot = shoot_into(&gpu, &targets, |encoder| run_frame(&gpu, frame, scene, &visible, &mut caches, &view, encoder, &targets));
-                let settled = shot.stats.draws_waiting == 0 && caches.pipelines.pending() == 0;
-                last = shot.ldr;
-                if settled {
-                    break;
-                }
-                caches.pipelines.wait_idle();
-            }
-            last
+        let mut visible = crate::render::render_visibility::cull(&scene.scene, &view, None);
+        visible.instances.retain(|&(i, _)| !dropped.get(i as usize).copied().unwrap_or(false));
+        part.set_frame_visible(&visible);
+        let with_imposters = part.frame();
+        let mut without_imposters = with_imposters.clone();
+        without_imposters.stages.retain(|stage| stage.entry != IMPOSTER);
+        let removed = with_imposters.stages.len() - without_imposters.stages.len();
+        assert!(removed > 0, "the far view draws no imposter stage");
+        assert_eq!(removed, imposters.stages(&view).len(), "the frame holds the imposter stages once");
+        assert!(with_imposters.stages.iter().filter(|stage| stage.entry == IMPOSTER).all(|stage| {
+            stage.targets.color == [ALBEDO_TARGET, NORMAL_TARGET] && stage.targets.depth == Some(TargetRef::Depth)
+        }), "117 writes shared surfaces 16/17 and depth");
+        let mut draw = |frame: &FrameDesc, visible: &VisibleSet, view: &View, targets: &SceneTargets| {
+            let stats = draw_until_ready(&gpu, frame, &scene.scene, visible, &mut caches, view, targets);
+            assert!(stats.errors.is_empty() && stats.draws_waiting == 0, "{stats:?}");
         };
-        let differing = |a: &[u8], b: &[u8]| a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(x, y)| x[..3] != y[..3]).count();
+        let targets = SceneTargets::new(&gpu, SIZE);
         let shown = imposters.selection.visible(&view).len();
-        let game = draw(&scene.scene, &with_imposters);
-        let holes = draw(&scene.scene, &without_imposters);
-        let faded: Vec<FadeRange> = scene.scene.instances.iter().map(|i| i.fade).collect();
-        let fading = faded.iter().zip(&scene.origins).filter(|(f, o)| matches!(o, InstanceOrigin::Instance { .. }) && **f != FadeRange::default()).count();
-        for (instance, origin) in scene.scene.instances.iter_mut().zip(&scene.origins) {
-            if matches!(origin, InstanceOrigin::Instance { .. }) {
-                instance.fade = FadeRange::default();
+        assert!(shown > 100, "the far view shows {shown} imposters");
+        let [game, holes] = [&with_imposters, &without_imposters].map(|frame| {
+            draw(frame, &visible, &view, &targets);
+            read_back_rgba8(&gpu, &targets.ldr)
+        });
+        let differences = game.as_chunks::<4>().0.iter().zip(holes.as_chunks::<4>().0).filter(|(b, c)| b[..3] != c[..3]).count();
+        assert!(differences > 0, "the imposters changed nothing");
+        let [game_depth, hole_depth] = [with_imposters, without_imposters].map(|mut frame| {
+            let end = frame.stages.iter().position(|stage| stage.name == "single pass objects").expect("end of imposter draws");
+            frame.stages.truncate(end);
+            draw(&frame, &visible, &view, &targets);
+            read_back_depth(&gpu, &targets.depth)
+        });
+        let owned = game_depth.iter().zip(&hole_depth).filter(|(b, c)| b > c).count();
+        println!("sword_slayer exterior: {shown} selected, {owned} pixels owned before 144, {differences} changed final RGB");
+        assert!(owned > 0, "117 did not win depth at any pixel of the unchanged exterior camera");
+
+        // The established roof-panel view, with the game walk. Sapien
+        // 0x140A553A0 -> 0x140A55770 reaches the group first; the
+        // never/always branches at 0x140A561F9 and 0x140A56679 then choose
+        // the visible placement's endpoint.
+        let camera = FlyingCamera {
+            position: RealPoint3d { x: -128.52466, y: 45.030823, z: 23.738752 },
+            yaw: 0.0,
+            pitch: std::f32::consts::FRAC_PI_2.next_down(),
+            fov_y: 0.9,
+            speed: 1.0,
+        };
+        let size = [384, 216];
+        let view = camera.view(size);
+        let walk = visible_level(&level, &scene, &camera, size, false, &mut CameraClusterState::default());
+        let original = placed_instances(&scene.origins)[&(0, 1631)];
+        let entry = imposters.selection.entries.iter().find(|entry| entry.bsp == 0 && entry.imposter.instance == 1631).expect("authored roof-panel imposter");
+        assert!(entry.instance.is_some());
+        assert_eq!(entry.imposter.kind, InstanceImposterKind::Polygon);
+        assert!(walk.start.is_some_and(|start| start.bsp == 0 && start.cluster == 13));
+        assert!(walk.visible.instances.contains(&(original, 1.0)), "the walk must reach the whole original");
+        let targets = SceneTargets::new(&gpu, size);
+        let [hole, whole, game] = [None, Some(original), Some(entry.scene)].map(|selected| {
+            let mut visible = walk.visible.clone();
+            visible.instances.retain(|&(id, _)| id != original);
+            if selected == Some(original) {
+                visible.instances.push((original, 1.0));
+            }
+            part.set_frame_visible(&visible);
+            let mut frame = part.frame();
+            for stage in frame.stages.iter_mut().filter(|stage| stage.entry == IMPOSTER) {
+                Arc::make_mut(stage.view.as_mut().expect("117 view")).visible.as_mut().expect("117 instances").instances.retain(|&(id, _)| id != entry.scene);
+            }
+            if selected == Some(entry.scene) {
+                use crate::render::render_objects_reach::imposters::OBJECT_IMPOSTER;
+                let at = frame.stages.iter().position(|stage| stage.entry == OBJECT_IMPOSTER)
+                    .or_else(|| frame.stages.iter().position(|stage| stage.name == "single pass objects"))
+                    .expect("end of imposter phase");
+                frame.stages.insert(at, imposter_stage(&view, vec![(entry.scene, 1.0)]));
+            }
+            let last = frame.stages.iter().rposition(|stage| crate::rasterizer::rasterizer_stipple_reach::unfade(stage.entry).0 == STATIC_LIGHTING).expect("static lighting");
+            frame.stages.truncate(last + 1);
+            draw(&frame, &visible, &view, &targets);
+            (read_back_depth(&gpu, &targets.depth), read_back_hdr(&gpu, &targets.hdr))
+        });
+        // Colour verifies a surviving draw, not just a z prepass. Its
+        // distance from the original is not a location test: 117/0 uses
+        // the bake (Sapien 0x140B688E0), while the original shades live.
+        let owns = |shot: &(Vec<f32>, Vec<u16>), p: usize| {
+            shot.0[p] > hole.0[p] && shot.1[4*p..4*p+3] != hole.1[4*p..4*p+3]
+        };
+        let [width, height] = size.map(|axis| axis as usize);
+        let mut covered = 0;
+        let mut on_b = 0.0;
+        let mut on_c = 0.0;
+        for y in 2..height - 2 {
+            for x in 2..width - 2 {
+                if !(y - 2..=y + 2).all(|row| (x - 2..=x + 2).all(|col| owns(&whole, row * width + col))) {
+                    continue;
+                }
+                let p = y * width + x;
+                let replaced = owns(&game, p);
+                covered += usize::from(replaced);
+                let depth = if replaced { game.0[p] } else { hole.0[p] };
+                on_b += f64::from((whole.0[p] - depth).abs());
+                on_c += f64::from(whole.0[p] - hole.0[p]);
             }
         }
-        let whole = draw(&scene.scene, &without_imposters);
-        for (instance, fade) in scene.scene.instances.iter_mut().zip(faded) {
-            instance.fade = fade;
-        }
-        // "Nearer" by colour, not by count: an imposter pixel close to the
-        // geometry's colour but not equal counts as differing just as a hole
-        // does (the last run: 43 vs 28 px), so the gate sums the channel
-        // distances: an imposter that stands in for its instance must bring
-        // the picture closer to the whole level than the holes leave it.
-        let distance = |a: &[u8], b: &[u8]| -> u64 {
-            a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).map(|(x, y)| (0..3).map(|c| u64::from(x[c].abs_diff(y[c]))).sum::<u64>()).sum()
-        };
-        let (b_c, a_b, a_c) = (differing(&game, &holes), differing(&whole, &game), differing(&whole, &holes));
-        let (d_b, d_c) = (distance(&whole, &game), distance(&whole, &holes));
-        // Where the geometry stood: the pixels the whole instances changed
-        // (A ≠ C). The last run's counts (B ≠ C 26 px, A ≠ C 28, A ≠ B 43)
-        // put at least 15 of the 26 imposter pixels where A shows no
-        // instance (A ≠ B ≤ (A ≠ C) + imposter pixels off the geometry): an
-        // imposter's hull is coarser than its instance, and a pixel it adds
-        // beside the instance is no evidence of where it stands. On the
-        // geometry's own pixels the imposters must bring the picture nearer
-        // A than the holes leave it (the controls: a misplaced imposter
-        // covers none of them, an empty one changes none, and either leaves
-        // the two distances equal).
-        let (pa, pb, pc) = (whole.as_chunks::<4>().0, game.as_chunks::<4>().0, holes.as_chunks::<4>().0);
-        let colour = |x: &[u8; 4], y: &[u8; 4]| (0..3).map(|c| u64::from(x[c].abs_diff(y[c]))).sum::<u64>();
-        let on: Vec<usize> = (0..pa.len()).filter(|&k| pa[k][..3] != pc[k][..3]).collect();
-        let (on_b, on_c) = (on.iter().map(|&k| colour(&pa[k], &pb[k])).sum::<u64>(), on.iter().map(|&k| colour(&pa[k], &pc[k])).sum::<u64>());
-        let covered = on.iter().filter(|&&k| pb[k][..3] != pc[k][..3]).count();
-        let beside = (0..pa.len()).filter(|&k| pa[k][..3] == pc[k][..3] && pb[k][..3] != pc[k][..3]).count();
-        println!("sword_slayer from outside: {shown} imposters shown, {fading} instances fade; imposters change {b_c} px; whole vs imposters {a_b} px (distance {d_b}), whole vs holes {a_c} px (distance {d_c})");
-        println!("  on the {} geometry px: imposters cover {covered}, colour distance to the whole {on_b} vs the holes' {on_c}; {beside} imposter px beside the geometry", on.len());
-        assert!(shown > 100, "the far view shows {shown} imposters");
-        assert!(b_c > 0, "the imposters changed nothing");
-        assert!(covered > 0, "no imposter pixel lies on its geometry's pixels ({beside} beside them)");
-        assert!(on_b < on_c, "on the geometry's pixels the imposters stand no nearer the whole picture than holes do (colour distance {on_b} vs {on_c}; {covered} of {} px covered)", on.len());
+        println!("sword_slayer 1631: {covered} original interior pixels covered, depth distances {on_b} vs {on_c}");
+        assert!(covered >= 16_384, "the known interior fixture lost its depth and colour overlap: {covered}");
+        // The pixels the stand-in leaves open count at the hole's distance, so
+        // a misplaced or shrunken one can't pass on a few close pixels.
+        assert!(on_b * 3.0 < on_c, "the stand-in must be at least three times nearer the original depth than the hole: {on_b} vs {on_c}");
     }
 
     /// Reach fades every instance over its build distance; Halo 4 only in a

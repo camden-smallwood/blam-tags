@@ -476,6 +476,63 @@ fn rewriting_a_container_replaces_the_triplet_through_staging_files() {
     assert_eq!(leftovers, 0, "no staging file survives a successful write");
 }
 
+/// Whichever file of a container is read-only, a rewrite of the container is
+/// refused with all three as they were, and so is an in-place edit when it is
+/// one of the two that edit changes.
+#[test]
+fn a_container_with_a_read_only_file_is_refused_whole() {
+    let utoc = two_chunk_container("read-only");
+    let files = ["ucas", "utoc", "pak"].map(|extension| utoc.with_extension(extension));
+    let contents = || files.each_ref().map(|file| std::fs::read(file).unwrap());
+    let before = contents();
+    for locked in &files {
+        let writable = std::fs::metadata(locked).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(locked, read_only).unwrap();
+
+        let mut writer = OverrideContainerWriter::new();
+        writer.add_chunk(two_chunk_bulk(), vec![0x77; 300]);
+        let rewrite = writer.write(&utoc);
+        let after_rewrite = contents();
+        let in_place = (*locked != files[2])
+            .then(|| overwrite_chunks_in_place(&utoc, &[(two_chunk_bulk(), vec![0xCC; 300])]));
+        let after_edit = contents();
+        // Windows can't remove the file while it is read-only.
+        std::fs::set_permissions(locked, writable).unwrap();
+
+        let what = locked.display();
+        assert!(rewrite.is_err(), "{what}: the rewrite went through");
+        assert!(after_rewrite == before, "{what}: the refused rewrite changed a file");
+        assert!(in_place.is_none_or(|edit| edit.is_err()), "{what}: the edit went through");
+        assert!(after_edit == before, "{what}: the refused edit changed a file");
+    }
+    overwrite_chunks_in_place(&utoc, &[(two_chunk_bulk(), vec![0xCC; 300])]).expect("nothing is read-only now");
+}
+
+/// A mod folder that links to its container keeps the links: the files they
+/// point to are the ones rewritten.
+#[cfg(unix)]
+#[test]
+fn a_container_rewritten_through_links_keeps_them() {
+    let real = two_chunk_container("link-real");
+    let link = TempContainer::new("inplace_link", ".utoc");
+    let extensions = ["ucas", "utoc", "pak"];
+    for extension in extensions {
+        let _ = std::fs::remove_file(link.with_extension(extension));
+        std::os::unix::fs::symlink(real.with_extension(extension), link.with_extension(extension)).unwrap();
+    }
+    let mut writer = OverrideContainerWriter::new();
+    writer.add_chunk(two_chunk_bulk(), vec![0x77; 300]);
+    writer.write(&link).expect("rewrite through the links");
+    overwrite_chunks_in_place(&link, &[(two_chunk_bulk(), vec![0xCC; 8])]).expect("edit through the links");
+    for extension in extensions {
+        let link = link.with_extension(extension);
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink(), "{extension} is no longer a link");
+    }
+    assert_eq!(IoStoreArchive::open(&real).unwrap().read_chunk(0).unwrap(), vec![0xCC; 8]);
+}
+
 /// Every injected failure in a chunk overwrite puts the original `.utoc` back:
 /// the overwrite runs the same commit ladder as duplicate, delete and rename,
 /// and used to have no rollback at all.

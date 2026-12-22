@@ -4,6 +4,7 @@
 //!
 //! Halo CE's walk sits beside the generic one with a game suffix.
 
+pub mod hidden_objects;
 pub mod visibility_collection;
 pub mod visibility_doors_level;
 pub mod visibility_portal_activation;

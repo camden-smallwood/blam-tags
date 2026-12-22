@@ -1052,21 +1052,25 @@ pub fn add_screen_shader_materials(preview: &mut crate::models::models::LoadedRe
 
 use std::sync::{Mutex, PoisonError};
 
+use crate::objects::object_functions::live::EffectValues;
 use crate::render::camera_fx_settings::{CameraFxValues, ScreenFx};
 use crate::render::render_view::View;
 use crate::render::render_view::view_frame_of;
+use crate::visibility::hidden_objects::HiddenObjects;
 
 /// One placed object's screen effects, in the world.
 pub struct LevelScreenPlacement {
     pub effects: Vec<Gen3ScreenEffectAt>,
     /// The object's function values (its own, owner 0).
-    pub values: Option<Arc<FunctionValues>>,
+    pub values: Option<EffectValues>,
+    /// The object, by `Level::objects` index.
+    pub object: Option<u32>,
 }
 
 impl LevelScreenPlacement {
     /// `effects` of an object `to_world` places, read in its space.
-    pub fn new(effects: &[Gen3ScreenEffectAt], to_world: &[f32; 12], values: Option<Arc<FunctionValues>>) -> Self {
-        Self { effects: effects.iter().map(|effect| effect.placed_in_world(to_world)).collect(), values }
+    pub fn new(effects: &[Gen3ScreenEffectAt], to_world: &[f32; 12], values: Option<EffectValues>) -> Self {
+        Self { effects: effects.iter().map(|effect| effect.placed_in_world(to_world)).collect(), values, object: None }
     }
 }
 
@@ -1077,6 +1081,7 @@ pub struct Halo3LevelScreen {
     pub placements: Vec<LevelScreenPlacement>,
     /// Each placement's onsets, kept across views.
     onsets: Mutex<Vec<EffectOnsets>>,
+    hidden: HiddenObjects,
 }
 
 impl Halo3LevelScreen {
@@ -1087,7 +1092,13 @@ impl Halo3LevelScreen {
             return None;
         }
         let onsets = Mutex::new(vec![EffectOnsets::default(); placements.len()]);
-        Some(Self { global, placements, onsets })
+        Some(Self { global, placements, onsets, hidden: HiddenObjects::default() })
+    }
+
+    /// Leave out the effects of the objects `hidden` holds, as it stands at
+    /// each sample.
+    pub fn follow(&mut self, hidden: &HiddenObjects) {
+        self.hidden = hidden.clone();
     }
 
     /// `placements` with the global screen effect of the scenario at
@@ -1115,10 +1126,16 @@ impl Halo3LevelScreen {
         let world = view_frame_of(view);
         let mut onsets = self.onsets.lock().unwrap_or_else(PoisonError::into_inner);
         let mut settings = self.global.unwrap_or_default();
+        let hidden = self.hidden.current_created();
         for (placement, onsets) in self.placements.iter().zip(onsets.iter_mut()) {
-            let values = |object: u8| placement.values.as_deref().filter(|_| object == 0);
+            let current = placement.values.as_ref().map(|values| values.follow(onsets, time));
+            let values = |object: u8| current.as_deref().filter(|_| object == 0);
+            // A hidden object's onsets still run, so its effects are of the
+            // right age when it shows again.
             let (sampled, _) = gen3_screen_settings(&placement.effects, values, onsets, None, &world, time);
-            settings.merge(&sampled);
+            if placement.object.is_none_or(|object| !hidden.contains(&object)) {
+                settings.merge(&sampled);
+            }
         }
         settings
     }
@@ -1126,5 +1143,54 @@ impl Halo3LevelScreen {
     /// `values` with what `view` sees of them at `time` ([`ScreenFx`]).
     pub fn apply(&self, values: CameraFxValues, view: &View, time: f32) -> CameraFxValues {
         CameraFxValues { screen: ScreenFx::from_settings(&self.sample(view, time)), ..values }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::object_functions::live::blinking_test_level;
+    use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+
+    /// A placed object's screen effect is made each time the scale that
+    /// starts it comes on, and ages from there: one that lives a fifth of a
+    /// second shows for as long after each start, in any order asked.
+    #[test]
+    fn a_level_screen_effect_follows_its_scale() {
+        let definition = Gen3ScreenDefinition {
+            settings: Gen3ScreenSettings { exposure_boost: 1.0, ..Default::default() },
+            radius: 1.0,
+            delay: 0.0,
+            strict_delay: false,
+            lifetime: 0.2,
+            outside_radius: false,
+            no_camera_falloffs: false,
+            distance_falloff: None,
+            time_falloff: None,
+            angle_falloff: None,
+            object_falloff: None,
+            predates_object_falloff: false,
+            shader: None,
+        };
+        let effect = Gen3ScreenEffectAt {
+            object: 0,
+            node: 0,
+            position: [0.0; 3],
+            follow: PartFollow::Turned,
+            scale_by: "blink".to_owned(),
+            times: Arc::new(EffectTimes::lasting()),
+            event: 0,
+            remade: false,
+            definitions: Arc::new(vec![definition]),
+        };
+        let objects = blinking_test_level();
+        let object = Arc::clone(objects.live.get(0).expect("its functions move"));
+        let values = EffectValues::following(object, &["blink".to_owned()]).expect("it comes on");
+        let placed = LevelScreenPlacement::new(&[effect], &IDENTITY_TRANSFORM, Some(values));
+        let screen = Halo3LevelScreen::new(vec![placed], None).expect("one is placed");
+        // The scale is on for the later half of every second.
+        for (time, boost) in [(2.25, 0.0), (2.6, 1.0), (2.9, 0.0), (3.25, 0.0), (3.6, 1.0), (2.6, 1.0)] {
+            assert_eq!(screen.sample(&View::default(), time).exposure_boost, boost, "at {time}");
+        }
     }
 }

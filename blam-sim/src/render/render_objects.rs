@@ -16,11 +16,13 @@ pub enum ObjectFade {
     #[default]
     None,
     /// Halo 3's: full at `begin`, nothing from `disappear` measured from the
-    /// drawn sphere; an empty range (`disappear <= 0` or `disappear − begin
-    /// <= 1e-4`) falls back to the projected-size rule.
-    Halo3 { begin: f32, disappear: f32 },
-    /// Reach's: the linear rule over the object's LOD distance from its root
-    /// object's sphere ([`render_objects_reach::reach_object_fade`](super::render_objects_reach::reach_object_fade)).
+    /// centre of the root object's sphere, `root`, by the camera's field of
+    /// view ([`center_lod_distance`](crate::visibility::visibility_collection::center_lod_distance)); an empty range
+    /// (`disappear <= 0` or `disappear − begin <= 1e-4`) falls back to the
+    /// projected size of that sphere.
+    Halo3 { root: BoundingSphere, begin: f32, disappear: f32 },
+    /// Reach's: the linear rule over the object's LOD distance from its own
+    /// sphere ([`render_objects_reach::reach_object_fade`](super::render_objects_reach::reach_object_fade)).
     /// `midrange` and `close`: the object's own model's midrange and close
     /// detail disappear distances (postprocessed), which cull the parts
     /// flagged for them ([`render_objects_reach::reach_detail_part_draws`](super::render_objects_reach::reach_detail_part_draws));
@@ -30,6 +32,22 @@ pub enum ObjectFade {
     /// (postprocessed), which fades its instance placements; infinite where
     /// unknown.
     Reach { center: [f32; 3], radius: f32, begin: f32, disappear: f32, midrange: f32, close: f32, imposter: super::render_objects_reach::ReachImposterSwap, instance: f32 },
+}
+
+impl ObjectFade {
+    /// The fade of an object once `delta` moves what it is measured from.
+    pub fn moved(mut self, delta: &[f32; 12]) -> ObjectFade {
+        match &mut self {
+            ObjectFade::None => {}
+            ObjectFade::Halo3 { root, .. } => *root = root.transformed(delta),
+            ObjectFade::Reach { center, radius, .. } => {
+                let root = BoundingSphere { center: *center, radius: *radius }.transformed(delta);
+                *center = root.center;
+                *radius = root.radius;
+            }
+        }
+        self
+    }
 }
 
 /// MCC's `object fade modifier`: the throttle's (1 in
@@ -63,16 +81,30 @@ pub fn object_fade_modifier(game: blam_tags::game::GameId) -> f32 {
 /// A Halo 3 object's fade with MCC's object fade modifier `m`:
 /// `compute_lod_transparency` multiplies the model's `begin fade distance`
 /// and `disappear distance` by `m` before choosing the distance rule; the
-/// size rule is unchanged.
-pub fn mcc_object_fade(begin: f32, disappear: f32, m: f32) -> ObjectFade {
-    ObjectFade::Halo3 { begin: begin * m, disappear: disappear * m }
+/// size rule is unchanged. `root` is the root object's sphere: the game takes
+/// one alpha a root object and draws all it carries with it (Ares
+/// `c_visibility_collection::add_root_object`).
+pub fn mcc_object_fade(begin: f32, disappear: f32, m: f32, root: &BoundingSphere) -> ObjectFade {
+    ObjectFade::Halo3 { root: *root, begin: begin * m, disappear: disappear * m }
 }
 
-/// The fade of an object whose root object has `sphere` and whose root's
-/// definition gives `fade` (`begin fade distance`, `disappear distance`),
-/// by its rule: Reach's ([`super::render_objects_reach::reach_object_fade`])
-/// when `reach`, else Halo 3's at `game`'s modifier.
+/// Whether each of `game`'s drawn objects fades from its own sphere, by its
+/// own model's distances, rather than its root object's. From Reach on the
+/// collector hands every child it walks to a LOD distance of -1, which has
+/// each object measure its own sphere (Reach Sapien 0x140A541B0, 0x140A53C30
+/// and 0x140AE7450, Halo 4 Sapien 0x140B46CA0 and 0x140ADF560, H2AMP Sapien
+/// 0x140B4B3A0 and 0x140ADDC90).
+pub fn object_fades_from_itself(game: blam_tags::game::GameId) -> bool {
+    use blam_tags::game::GameId;
+    matches!(game, GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp)
+}
+
+/// The fade of an object measured from `sphere` by a definition's `fade`
+/// (`begin fade distance`, `disappear distance`), its own or its root
+/// object's ([`object_fades_from_itself`]), by its rule: Reach's
+/// ([`super::render_objects_reach::reach_object_fade`]) when `reach`, else
+/// Halo 3's at `game`'s modifier.
 pub fn object_fade(fade: (f32, f32), reach: bool, game: blam_tags::game::GameId, sphere: &BoundingSphere) -> ObjectFade {
     use super::render_objects_reach::{REACH_OBJECT_FADE_MODIFIER, reach_object_fade};
-    if reach { reach_object_fade(fade.0, fade.1, REACH_OBJECT_FADE_MODIFIER, sphere) } else { mcc_object_fade(fade.0, fade.1, object_fade_modifier(game)) }
+    if reach { reach_object_fade(fade.0, fade.1, REACH_OBJECT_FADE_MODIFIER, sphere) } else { mcc_object_fade(fade.0, fade.1, object_fade_modifier(game), sphere) }
 }

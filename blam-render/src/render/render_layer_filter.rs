@@ -19,6 +19,9 @@
 //!   pass) has its Draw stages emptied (`select.tags` 0). This is done only
 //!   for stages that blend onto the picture, so nothing later reads a target
 //!   the stage would have written.
+//! - **By pass and tags** (`without_transparent_geometry`): the geometry
+//!   toggle narrows transparent selections so fog and particles can still
+//!   draw in their original sort.
 //! - **By a per-game setter**: Halo 3 and ODST's atmosphere
 //!   (`Halo3LevelState::set_fog_disabled`) and bloom and camera fx (the
 //!   view's camera fx without bloom, SSAO, grading or lightshafts); Halo
@@ -40,8 +43,10 @@ use crate::render::render_light_cones_halo4::LIGHT_CONE_PICK_KIND;
 use crate::render::render_debug_structure::DebugColour;
 use crate::render::render_visibility::VisibleLevel;
 use crate::render::render_visibility::visible_level;
+use crate::render::views::render_player_view::TRANSPARENTS_STAGE;
 use crate::render::views::render_player_view_halo2::H2FrameToggles;
-use crate::render::render_structure::LevelScene;
+use crate::render::views::render_view_present::WarmLevel;
+use crate::render::render_structure::{InstanceOrigin, LevelScene};
 use crate::render::render_picking::Picked;
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_instance::PickId;
@@ -50,9 +55,7 @@ use crate::render::render_visibility::VisibleSet;
 use crate::render::render_stages::FrameDesc;
 #[cfg(test)]
 use crate::render::render_stages::PassFilter;
-use crate::render::render_stages::StageDesc;
-#[cfg(test)]
-use crate::render::render_stages::StageKind;
+use crate::render::render_stages::{StageDesc, StageKind};
 
 /// The pick kind of Halo 3's patchy fog sheet and Reach's patchy fog quad
 /// (`games::halo3::transparents::pick_kind::PATCHY_FOG`, which
@@ -410,6 +413,22 @@ pub fn neutered_stages(game: LevelGame, layer: Layer) -> &'static [&'static str]
     }
 }
 
+/// The tags to retain in a transparent pass when its geometry is hidden.
+fn without_transparent_geometry(game: LevelGame, stage: &StageDesc) -> DrawableTags {
+    type T = DrawableTags;
+    let tags = stage.select.tags;
+    let mut retained = DrawableTags(tags.0 & T::PARTICLES.union(T::PATCHY_FOG).0);
+    if matches!(game, LevelGame::Halo3 | LevelGame::Odst)
+        && stage.name == TRANSPARENTS_STAGE
+        && tags.intersects(T::SKY)
+    {
+        // These sheets originally enter the shared sort via SKY. Select
+        // them by their own tag so ordinary sky geometry stays hidden.
+        retained = retained.union(T::PATCHY_FOG);
+    }
+    retained
+}
+
 /// The weather's instances: Halo 3's weather effects, Reach's rain, Halo
 /// 2's weather particles and plates, Halo CE's weather layers.
 pub fn weather_instances(scene: &LevelScene) -> HashSet<u32> {
@@ -476,9 +495,8 @@ impl LayerFilter {
     }
 
     /// Hide the layers in `frame`: each per-view stage's own visible set
-    /// loses the hidden instances, the hidden layers' named stages
-    /// ([`neutered_stages`]) and, with transparent geometry hidden, the
-    /// transparent-pass stages draw nothing (their clears stay).
+    /// loses the hidden instances, named stages are emptied, and transparent
+    /// passes skip geometry when hidden. The stage order and clears stay.
     pub fn filter_frame(&self, scene: &Scene, frame: &mut FrameDesc) {
         if self.layers.all_shown() {
             return;
@@ -489,10 +507,20 @@ impl LayerFilter {
             .flat_map(|layer| neutered_stages(self.game, layer).iter().copied())
             .collect();
         let transparents = !self.layers.shown(Layer::Transparents);
+        let paired_imposters = self.layers.shown(Layer::Instances) && self.layers.shown(Layer::Imposters);
         for stage in &mut frame.stages {
-            if stage.kind.is_draw() && (named.contains(&stage.name) || (transparents && stage.select.pass.is_transparent())) {
-                neuter(stage);
-                continue;
+            // A soloed representation keeps its previous whole coverage.
+            if !paired_imposters && matches!(stage.kind, StageKind::H4InstanceStipple { .. }) {
+                stage.kind = StageKind::Draw;
+            }
+            if stage.kind.is_draw() {
+                if named.contains(&stage.name) {
+                    neuter(stage);
+                    continue;
+                }
+                if transparents && stage.select.pass.is_transparent() {
+                    stage.select.tags = without_transparent_geometry(self.game, stage);
+                }
             }
             self.filter_stage_view(scene, stage);
         }
@@ -539,7 +567,9 @@ pub fn halo2_toggles(layers: LevelLayers) -> H2FrameToggles {
 
 /// The level's frame in `colour` with `layers`: `LevelScene::frame` when
 /// every layer is shown; else Halo 2's toggled frame or the scene's, then
-/// filtered ([`LayerFilter::filter_frame`]).
+/// filtered ([`LayerFilter::filter_frame`]). After a layer change, call
+/// [`visible_level_layered`] first with those layers: Reach chooses each
+/// receiver's lighting route using the decals in that walk.
 pub fn layered_frame(scene: &LevelScene, colour: DebugColour, layers: LevelLayers) -> FrameDesc {
     if layers.all_shown() {
         return scene.frame(colour);
@@ -593,6 +623,107 @@ fn apply_after_walk(scene: &LevelScene, layers: LevelLayers) {
     }
 }
 
+/// Candidate draws for the loading card. All Clusters still clips to the
+/// frustum. Include a full turn at the original FOV, retaining the actual
+/// view's fade and LOD choices. Call [`visible_level_layered`] afterwards to
+/// restore camera-dependent state (sky, fog, material inputs and visibility).
+pub fn warm_level_visible(
+    level: &Level,
+    scene: &LevelScene,
+    camera: &FlyingCamera,
+    size: [u32; 2],
+    layers: LevelLayers,
+) -> VisibleSet {
+    let mut state = CameraClusterState::default();
+    let mut all = visible_level_layered(level, scene, camera, size, true, &mut state, layers).visible;
+    let half = camera.view(size).projection[0][0].abs().recip().atan();
+    let mut listed = vec![false; scene.scene.instances.len()];
+    for &(i, _) in &all.instances {
+        listed[i as usize] = true;
+    }
+    let headings = (std::f32::consts::PI / half).ceil().clamp(3.0, 12.0) as usize;
+    let mut objects: HashSet<_> = all.objects.iter().copied().collect();
+    for i in 1..headings {
+        let delta = std::f32::consts::TAU * (i as f32 / headings as f32);
+        let adjacent = FlyingCamera { yaw: camera.yaw + delta, ..*camera };
+        let extra = visible_level_layered(level, scene, &adjacent, size, true, &mut state, layers);
+        all.instances.extend(extra.visible.instances.into_iter().filter(|&(i, _)| !std::mem::replace(&mut listed[i as usize], true)));
+        all.objects.extend(extra.visible.objects.into_iter().filter(|&id| objects.insert(id)));
+    }
+    // CE shares meshes and materials across placements.
+    if let Some(ce) = &scene.ce && layers.shown(Layer::Objects) {
+        let mesh = |i: u32| scene.scene.instances[i as usize].mesh.0;
+        let mut seen: HashSet<_> = all.instances.iter().map(|&(i, _)| mesh(i)).collect();
+        all.instances.extend(ce.objects.instances.clone().filter(|&i| seen.insert(mesh(i))).map(|i| (i, 1.0)));
+    }
+    let filter = LayerFilter::new(scene, layers);
+    let shown = |id: u32| !filter.hides(&scene.scene, id);
+    // A portal can admit entire cluster meshes outside those headings, and
+    // looking straight up can miss every placed mesh even after a full turn.
+    // Reach requests the alternative instance passes separately. Its
+    // projected decals are submitted by cluster system, even off-screen.
+    if scene.halo2.is_some() || scene.halo3.is_some() || scene.halo4.is_some() || scene.reach.is_some() {
+        // From Halo 3 on a placement draws with its own cubemap. Reach's are
+        // requested apart, from its materials' own lists.
+        let own_cubes = scene.halo3.is_some() || scene.halo4.is_some();
+        extend_warm_materials(&scene.scene, &scene.origins, &mut all, own_cubes, shown);
+    }
+    if scene.halo3.as_ref().is_some_and(|h| h.odst.is_some()) {
+        crate::rasterizer::rasterizer_stipple_odst::extend_warm_opaque(&scene.scene, &mut all, shown);
+    }
+    all
+}
+
+/// Add to `visible` the first placement `shown` keeps of everything it
+/// lacks: each part's material on each vertex layout and drawable kind, and
+/// with `own_cubes` on each cubemap a placement picks. The index is into the
+/// bitmap of a BSP: the structure's own (`origins`, by instance), which it
+/// has with no cluster too, and for anything else its cluster's.
+fn extend_warm_materials(scene: &Scene, origins: &[InstanceOrigin], visible: &mut VisibleSet, own_cubes: bool, shown: impl Fn(u32) -> bool) {
+    let cube = |index: u32| own_cubes.then(|| {
+        let instance = &scene.instances[index as usize];
+        let bsp = match origins.get(index as usize) {
+            Some(&(InstanceOrigin::Cluster { bsp, .. } | InstanceOrigin::Instance { bsp, .. })) => Some(bsp),
+            _ => instance.cluster.map(|(bsp, _)| bsp),
+        };
+        (bsp, instance.cubemap)
+    });
+    extend_warm_placements(scene, visible, cube, shown);
+}
+
+/// [`extend_warm_materials`] with `own` what a placement picks for itself
+/// ([`Scene::one_per_material`]).
+pub(crate) fn extend_warm_placements<K: Eq + std::hash::Hash + Clone>(scene: &Scene, visible: &mut VisibleSet, own: impl Fn(u32) -> K, shown: impl Fn(u32) -> bool) {
+    let eligible = DrawableTags::STRUCTURE.union(DrawableTags::OBJECT).union(DrawableTags::INSTANCE)
+        .union(DrawableTags::DECAL).union(DrawableTags::DECAL_BUMP).union(DrawableTags::DECAL_LIT)
+        .union(DrawableTags::DECORATOR).union(DrawableTags::WATER).union(DrawableTags::SKY)
+        .union(DrawableTags::PARTICLES).union(DrawableTags::PATCHY_FOG);
+    let mut present = vec![false; scene.instances.len()];
+    for &(index, _) in &visible.instances {
+        present[index as usize] = true;
+    }
+    let others = (0..present.len() as u32).filter(|&index| !present[index as usize] && shown(index));
+    let placed = visible.instances.iter().map(|&(index, _)| index).chain(others).filter(|&index| {
+        let tags = scene.instances[index as usize].tags;
+        tags.intersects(eligible) && !tags.intersects(DrawableTags::RIG)
+    });
+    let picked = scene.one_per_material(placed, own);
+    visible.instances.extend(picked.into_iter().filter(|&index| !present[index as usize]).map(|index| (index, 1.0)));
+}
+
+/// What a level asks for behind its loading card: [`warm_level_visible`]
+/// from `camera` and `colour`'s frame, every layer shown whatever the view
+/// hides. A layer that starts hidden is requested with the rest, so showing
+/// it later holds nothing. The view's own walk must follow, as it must after
+/// [`warm_level_visible`].
+pub fn warm_level(level: &Level, scene: &LevelScene, colour: DebugColour, camera: &FlyingCamera, size: [u32; 2]) -> WarmLevel {
+    let layers = LevelLayers::ALL_ON;
+    let visible = warm_level_visible(level, scene, camera, size, layers);
+    // The frame follows the last walk, which turned away from the camera.
+    visible_level_layered(level, scene, camera, size, false, &mut CameraClusterState::default(), layers);
+    WarmLevel { visible, frame: layered_frame(scene, colour, layers) }
+}
+
 /// [`visible_level`] with `layers`: the per-game switches set, the walk,
 /// then the hidden instances dropped.
 pub fn visible_level_layered(
@@ -604,13 +735,46 @@ pub fn visible_level_layered(
     state: &mut CameraClusterState,
     layers: LevelLayers,
 ) -> VisibleLevel {
-    apply_before_walk(scene, layers);
-    let mut visible = visible_level(level, scene, camera, size, all_clusters, state);
-    apply_after_walk(scene, layers);
-    if !layers.all_shown() {
-        LayerFilter::new(scene, layers).filter_visible(&scene.scene, &mut visible.visible);
-    }
+    let mut visible = walk_level_layered(level, scene, camera, size, all_clusters, state, layers);
+    filter_visible_layers(scene, &scene.scene, &mut visible.visible, layers);
     visible
+}
+
+/// The walk of [`visible_level_layered`] alone, nothing dropped yet: an
+/// editor corrects and publishes the set for its edits and hidden objects
+/// ([`publish_visible`](crate::render::render_visibility_publish::publish_visible))
+/// before [`filter_visible_layers`].
+pub fn walk_level_layered(
+    level: &Level,
+    scene: &LevelScene,
+    camera: &FlyingCamera,
+    size: [u32; 2],
+    all_clusters: bool,
+    state: &mut CameraClusterState,
+    layers: LevelLayers,
+) -> VisibleLevel {
+    apply_before_walk(scene, layers);
+    let visible = visible_level(level, scene, camera, size, all_clusters, state);
+    apply_after_walk(scene, layers);
+    visible
+}
+
+/// Drop the hidden layers' instances of `drawn` (`loaded`'s scene, or a
+/// live edit's copy of it) from `visible`.
+pub fn filter_visible_layers(loaded: &LevelScene, drawn: &Scene, visible: &mut VisibleSet, layers: LevelLayers) {
+    if layers.all_shown() {
+        return;
+    }
+    LayerFilter::new(loaded, layers).filter_visible(drawn, visible);
+    // Reach decides which distant meshes need two-pass lighting from
+    // the decal drawables still present in the editor's view.
+    if !layers.shown(Layer::Decals) && let Some(reach) = &loaded.reach {
+        reach.set_frame_visible(visible);
+    }
+    // ODST's fade stages draw lists of their own, split from this set.
+    if let Some(odst) = loaded.halo3.as_ref().and_then(|halo3| halo3.odst.as_ref()) {
+        odst.set_frame_visible(visible);
+    }
 }
 
 /// The layers a level has, for the menu.
@@ -643,7 +807,7 @@ pub fn available_layers(scene: &LevelScene) -> AvailableLayers {
     }
     let frame = scene.frame(DebugColour::Game);
     for stage in frame.stages.iter().filter(|s| s.kind.is_draw()) {
-        if stage.select.pass.is_transparent() {
+        if stage.select.pass.is_transparent() && stage.select.tags != without_transparent_geometry(game, stage) {
             mask |= Layer::Transparents.bit();
         }
         for layer in Layer::ALL {
@@ -657,7 +821,7 @@ pub fn available_layers(scene: &LevelScene) -> AvailableLayers {
         LevelGame::Halo2 => {
             mask |= Layer::Fog.bit() | Layer::Post.bit();
             if let Some(halo2) = &scene.halo2 {
-                if !halo2.lights.is_empty() {
+                if halo2.lights.iter().any(|light| light.is_drawn()) {
                     mask |= Layer::Lights.bit();
                 }
                 if !halo2.lens_flares.is_empty() || !halo2.light_flares.is_empty() || !halo2.object_flares.is_empty() {
@@ -772,7 +936,12 @@ pub mod fixtures {
 mod tests {
     use super::*;
     use super::fixtures::*;
+    use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
+    use crate::render::render_instance::Instance;
+    use crate::render::render_mesh::{MeshDesc, MeshEntry, MeshId, MeshPart, PartKind};
     use crate::render::render_visibility::LevelWalk;
+    use crate::render_methods::render_method_submit::MaterialId;
+    use blam_tags::math::real_math::Aabb;
     use crate::render::render_stages::ClearValues;
     use crate::render::render_stages::Select;
     use crate::render::render_stages::StageView;
@@ -824,6 +993,95 @@ mod tests {
         assert_eq!(kept, vec![11, 23, 24]);
     }
 
+    /// `scene` with a mesh and a material for each instance, so that no
+    /// placement stands in for another.
+    fn with_own_materials(mut scene: Scene) -> Scene {
+        for (k, instance) in scene.instances.iter_mut().enumerate() {
+            instance.mesh = MeshId(k as u32);
+        }
+        scene.meshes = (0..scene.instances.len() as u32)
+            .map(|k| MeshEntry {
+                desc: MeshDesc {
+                    layout: VertexLayout::plain(),
+                    vertices: Arc::from([]),
+                    indices: Arc::from([]),
+                    parts: vec![MeshPart { index_start: 0, index_count: 3, material: MaterialId(k), kind: PartKind::Opaque, sort: None }],
+                    streams: Vec::new(),
+                    bounds: Aabb::EMPTY,
+                },
+            })
+            .collect();
+        scene
+    }
+
+    /// What no heading reached still gets a placement to ask for its
+    /// materials, whichever layer is hidden: hiding one leaves out that
+    /// layer's own and nothing else's.
+    #[test]
+    fn the_warm_set_loses_only_a_hidden_layers_own_materials() {
+        let scene = with_own_materials(scene());
+        let warm = |layers: LevelLayers| {
+            let hidden = filter(layers);
+            let mut visible = VisibleSet { instances: vec![(0, 0.5)], objects: Vec::new() };
+            extend_warm_materials(&scene, &[], &mut visible, true, |id| !hidden.hides(&scene, id));
+            assert_eq!(visible.instances[0], (0, 0.5), "what a heading found keeps its fade");
+            visible.instances.iter().map(|&(id, _)| id).collect::<HashSet<u32>>()
+        };
+        let all = warm(LevelLayers::ALL_ON);
+        assert_eq!(all, HashSet::from([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 20, WEATHER, 24]), "the rig's own instances have lists of their own");
+        for layer in Layer::ALL {
+            let layers = LevelLayers::ALL_ON.without(layer);
+            let hidden = filter(layers);
+            let expected: HashSet<u32> = all.iter().copied().filter(|&id| id == 0 || !hidden.hides(&scene, id)).collect();
+            assert_eq!(warm(layers), expected, "{layer:?} hidden");
+        }
+    }
+
+    /// Placements of one material each bring the cubemap they draw with,
+    /// where the game gives a placement its own. Control: where it does
+    /// not, one placement asks for the material.
+    #[test]
+    fn the_warm_set_reaches_each_placements_cubemap() {
+        let placed = |cluster, cubemap| Instance { cluster, cubemap, ..instance(DrawableTags::INSTANCE, PickId::NONE) };
+        let mut scene = with_own_materials(Scene { instances: vec![instance(DrawableTags::INSTANCE, PickId::NONE)], ..Scene::default() });
+        scene.instances = vec![
+            placed(Some((0, 1)), Some(0)),
+            placed(Some((0, 2)), Some(0)),
+            placed(Some((0, 2)), Some(3)),
+            placed(Some((1, 0)), Some(3)),
+            placed(Some((1, 0)), None),
+        ];
+        for (own_cubes, expected) in [(true, vec![0, 2, 3, 4]), (false, vec![0])] {
+            let mut visible = VisibleSet::default();
+            extend_warm_materials(&scene, &[], &mut visible, own_cubes, |_| true);
+            assert_eq!(visible.instances.iter().map(|&(id, _)| id).collect::<Vec<_>>(), expected, "own cubemaps {own_cubes}");
+        }
+    }
+
+    /// Structure in no cluster still draws with its own BSP's cubemaps, so
+    /// the same image index of two BSPs is two cubemaps. Control: a layer's
+    /// drawable in no cluster has none, and one stands for them all.
+    #[test]
+    fn the_warm_set_tells_apart_the_cubemaps_of_two_bsps() {
+        let placed = || Instance { cluster: None, cubemap: Some(3), ..instance(DrawableTags::INSTANCE, PickId::NONE) };
+        let mut scene = with_own_materials(Scene { instances: vec![placed()], ..Scene::default() });
+        scene.instances = (0..5).map(|_| placed()).collect();
+        let warm = |origins: [InstanceOrigin; 5]| {
+            let mut visible = VisibleSet::default();
+            extend_warm_materials(&scene, &origins, &mut visible, true, |_| true);
+            visible.instances.iter().map(|&(id, _)| id).collect::<Vec<_>>()
+        };
+        let structure = [
+            InstanceOrigin::Instance { bsp: 0, index: 0 },
+            InstanceOrigin::Instance { bsp: 0, index: 1 },
+            InstanceOrigin::Instance { bsp: 1, index: 0 },
+            InstanceOrigin::Cluster { bsp: 1, cluster: 4 },
+            InstanceOrigin::Cluster { bsp: 2, cluster: 0 },
+        ];
+        assert_eq!(warm(structure), [0, 2, 4]);
+        assert_eq!(warm([InstanceOrigin::Layer { layer: 0, pick: PickId::NONE }; 5]), [0]);
+    }
+
     fn stage(name: &'static str, kind: StageKind, tags: DrawableTags, pass: PassFilter, own: Option<Vec<u32>>) -> StageDesc {
         StageDesc {
             name,
@@ -851,7 +1109,7 @@ mod tests {
                 stage("transparents", StageKind::Draw, T::STRUCTURE.union(T::OBJECT), PassFilter::Transparent, None),
                 stage("screen fog", StageKind::Draw, T::SCREEN, PassFilter::All, Some(vec![24])),
                 stage("fog", StageKind::Draw, T::STRUCTURE, PassFilter::Opaque, None),
-                stage("particles", StageKind::Draw, T::PARTICLES, PassFilter::All, Some(vec![20, 21])),
+                stage("particles", StageKind::Draw, T::PARTICLES, PassFilter::Transparent, Some(vec![20, 21])),
             ],
             ..FrameDesc::default()
         }
@@ -871,8 +1129,8 @@ mod tests {
 
     /// Every layer shown leaves the frame as it was; a hidden layer empties
     /// its instances from the per-view stages' own sets, and only its own
-    /// game's named stages; transparent geometry hidden empties the
-    /// transparent-pass stages. Clears always stay.
+    /// game's named stages; transparent geometry hidden empties pure
+    /// geometry stages and leaves dedicated particle stages. Clears always stay.
     #[test]
     fn each_toggle_changes_only_its_stages() {
         let scene = scene();
@@ -903,6 +1161,120 @@ mod tests {
         let mut f = FrameDesc { stages: vec![stage("screen fog", StageKind::Clear, DrawableTags::SCREEN, PassFilter::All, None)], ..FrameDesc::default() };
         LayerFilter::with(LevelGame::Reach, LevelLayers::ALL_ON.without(Layer::Fog), HashSet::new()).filter_frame(&scene, &mut f);
         assert_eq!(f.stages[0].select.tags, DrawableTags::SCREEN);
+    }
+
+    #[test]
+    fn halo4_stipple_requires_both_visible_layers() {
+        let bytes = Arc::new(std::collections::HashMap::from([(1, 128), (2, 128)]));
+        let frame = FrameDesc {
+            stages: [false, true].into_iter().map(|inverted| StageDesc {
+                kind: StageKind::H4InstanceStipple { bytes: bytes.clone(), inverted },
+                ..Default::default()
+            }).collect(),
+            ..Default::default()
+        };
+        for (layer, paired) in [(Layer::Instances, false), (Layer::Imposters, false), (Layer::Lights, true)] {
+            let mut filtered = frame.clone();
+            LayerFilter::with(LevelGame::Halo4, LevelLayers::ALL_ON.without(layer), HashSet::new())
+                .filter_frame(&Scene::default(), &mut filtered);
+            assert!(filtered.stages.iter().all(|s| matches!(s.kind, StageKind::H4InstanceStipple { .. }) == paired));
+        }
+    }
+
+    #[test]
+    fn transparent_geometry_keeps_effects_in_each_titles_stage_order() {
+        use blam_sim::render::camera_fx_settings::CameraFxValues;
+        use crate::rasterizer::rasterizer_states::ShaderId;
+        use crate::render::render_structure_halo1::{ce_level_frame, ce_mirror_glass_stage};
+        use crate::render::screen_postprocess::PostChainOf as _;
+        use crate::render::views::{
+            render_player_view as h3, render_player_view_halo2 as h2, render_player_view_halo4 as h4,
+            render_player_view_odst as odst, render_player_view_reach as reach,
+        };
+        use blam_tags::game::GameId;
+        type T = DrawableTags;
+
+        let scene = scene();
+        let post = CameraFxValues::default().post_chain();
+        let mut ce = ce_level_frame([0.0; 3]);
+        ce.stages.push(ce_mirror_glass_stage());
+        let h2 = h2::h2_level_frame(
+            &Default::default(), 23, [0.0; 3],
+            h2::H2LevelOptions { particles: true, holograms: true, ..Default::default() },
+            h2::z_target_stage(0.05, 100.0, 0.05),
+        );
+        let h4 = |game| h4::with_engine_clears(h4::h4_level_frame(23, [0.0; 4], Vec::new()), game);
+        let cases = [
+            ("CE", LevelGame::HaloCe, ce, "transparents", DrawableTags(0)),
+            ("Halo 2", LevelGame::Halo2, h2, "h2 transparent", T::PARTICLES),
+            ("Halo 3", LevelGame::Halo3, h3::halo3_frame(&post, &[], &[]), TRANSPARENTS_STAGE, T::PARTICLES.union(T::PATCHY_FOG)),
+            ("ODST", LevelGame::Odst, odst::odst_frame(&post, &[], &[], &Default::default()).0, TRANSPARENTS_STAGE, T::PARTICLES.union(T::PATCHY_FOG)),
+            ("Reach", LevelGame::Reach, reach::reach_level_frame(ShaderId(1), Vec::new()), "transparents", T::PARTICLES.union(T::PATCHY_FOG)),
+            ("Halo 4", LevelGame::Halo4, h4(GameId::Halo4), "transparents", T::PARTICLES.union(T::PATCHY_FOG)),
+            ("H2A", LevelGame::Halo4, h4(GameId::Halo2Amp), "transparents", T::PARTICLES.union(T::PATCHY_FOG)),
+        ];
+        for (title, game, original, sorted, retained) in cases {
+            let mut filtered = original.clone();
+            LayerFilter::with(game, LevelLayers::ALL_ON.without(Layer::Transparents), HashSet::new())
+                .filter_frame(&scene, &mut filtered);
+            assert!(original.stages.iter().any(|s| s.name == sorted), "{title}");
+            assert_eq!(original.stages.len(), filtered.stages.len(), "{title}");
+            for (before, after) in original.stages.iter().zip(&filtered.stages) {
+                let expected = if before.name == sorted {
+                    retained
+                } else if before.kind.is_draw() && before.select.pass.is_transparent() {
+                    DrawableTags(0)
+                } else {
+                    before.select.tags
+                };
+                assert_eq!(after.select.tags, expected, "{title}: {}", before.name);
+                assert_eq!(after.name, before.name, "{title}");
+                assert_eq!(after.select.pass, before.select.pass, "{title}: {}", before.name);
+                assert_eq!(after.entry, before.entry, "{title}: {}", before.name);
+                assert_eq!(after.order, before.order, "{title}: {}", before.name);
+                assert_eq!(after.clear, before.clear, "{title}: {}", before.name);
+                assert_eq!(after.targets, before.targets, "{title}: {}", before.name);
+                assert_eq!(after.depth_read_only, before.depth_read_only, "{title}: {}", before.name);
+            }
+        }
+    }
+
+    #[test]
+    fn fog_particles_and_weather_can_be_hidden_independently_in_the_shared_sort() {
+        use crate::render::views::{render_player_view as h3, render_player_view_reach as reach};
+        type T = DrawableTags;
+        let mut scene = scene();
+        // Reach fog uses both LIGHT_VOLUME and PATCHY_FOG.
+        scene.instances[10].tags = scene.instances[10].tags.union(T::PATCHY_FOG);
+        for (game, name, tags, fog) in [
+            (LevelGame::Halo3, TRANSPARENTS_STAGE, h3::TRANSPARENTS_SELECT, 9),
+            (LevelGame::Reach, "transparents", reach::SORTED_TRANSPARENTS_SELECT, 10),
+        ] {
+            for (hidden, expected) in [
+                (None, vec![20, fog, WEATHER]),
+                (Some(Layer::Fog), vec![20, WEATHER]),
+                (Some(Layer::Particles), vec![fog, WEATHER]),
+                (Some(Layer::Weather), vec![20, fog]),
+            ] {
+                let mut layers = LevelLayers::ALL_ON.without(Layer::Transparents);
+                if let Some(layer) = hidden {
+                    layers.set(layer, false);
+                }
+                // Geometry and effects share this visible set; stage admission
+                // still checks the tags after filtering its own view.
+                let mut frame = FrameDesc {
+                    stages: vec![stage(name, StageKind::Draw, tags, PassFilter::Transparent, Some(vec![0, 20, 3, fog, WEATHER, 4]))],
+                    ..FrameDesc::default()
+                };
+                LayerFilter::with(game, layers, HashSet::from([WEATHER])).filter_frame(&scene, &mut frame);
+                let stage = &frame.stages[0];
+                let visible = stage.view.as_ref().unwrap().visible.as_ref().unwrap();
+                let drawn: Vec<u32> = visible.instances.iter().map(|&(i, _)| i)
+                    .filter(|&i| scene.instances[i as usize].tags.intersects(stage.select.tags))
+                    .collect();
+                assert_eq!(drawn, expected, "{game:?}: {hidden:?}");
+            }
+        }
     }
 
     /// A level with no game frame: every layer shown is today's frame, and

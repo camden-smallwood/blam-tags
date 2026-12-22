@@ -39,9 +39,21 @@
 //! maximum, so the picture is the same; a frustum is kept to its pyramid in
 //! the shader (from the light's origin, the aspect on `up` as the GL
 //! preview's rotation rows carry it `[inferred: light_build_intermediate_
-//! geometry not read]`). The throttle's priority fade is not ported: the
-//! nearest lights up to `max screenspace dynamic lights` draw. Gels and the
-//! rebuilt `shader reference` (combo +4, +8) are not drawn.
+//! geometry not read]`). Gels and the rebuilt `shader reference` (combo +4,
+//! +8) are not drawn.
+//!
+//! **Which a view takes**: the game picks from the lights in its visible
+//! clusters (reach_tag_test `0x140470F10`, `0x140471220`), so a light behind
+//! a wall takes no place from one in sight ([`ReachLightPlace`]). Of those
+//! (Reach Sapien `0x140B96C10` and `0x140B96250`):
+//! - with a `max screenspace dynamic lights` of 0 no screen-space light
+//!   draws at all;
+//! - a cheap light is no light datum: no cluster lists it, and it draws from
+//!   a list of its own, at most [`MOST_CHEAP_LIGHTS`], outside the cap;
+//! - an `stli` light always draws, outside the cap;
+//! - an object's or effect's `light` takes one of the cap's places by its
+//!   tag's priority (`throttle`). It is there or not: Reach fades none in or
+//!   out.
 //!
 //! **Inlined lights** (type 2, [`ReachInlineLights`]) and **re-render
 //! lights** (type 4, [`ReachRerenderLights`]) are in the second half of
@@ -49,7 +61,9 @@
 //! `levels\**\*.scenario_structure_lighting_info`: 0 of each), so both are
 //! gated by synthetic tests only.
 
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use blam_sim::scenario::scenario_level_assembly_reach::ReachLevelAssembly;
@@ -73,11 +87,20 @@ use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::rasterizer::rasterizer_states::VertexLayoutId;
 use blam_tags::math::real_math::Aabb;
+use blam_tags::math::real_math::BoundingSphere;
 use blam_tags::math::real_math::unit_above_or_unchanged;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
+use blam_sim::objects::light_locations::{LightPartition, LightSearch};
+use blam_sim::objects::object_edits::{ObjectEdit, ObjectEdits, ObjectMove};
+use blam_sim::objects::object_functions::live::Live;
+use blam_sim::objects::object_placement::LevelObjects;
+use blam_sim::decorators::decorator_draw::camera_fov_scale;
+use blam_sim::render::render_lens_flares_reach::{ListedLight, cone_bounds};
+use blam_sim::scenario::scenario_zone_state::Level;
+use blam_sim::visibility::hidden_objects::HiddenObjects;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use crate::render::render_instance::Instance;
 use crate::render::render_instance::InstanceLighting;
@@ -115,6 +138,101 @@ const LIGHT_PICK_KIND: u8 = 12;
 /// The lights a view draws when the throttle names no cap `[inferred]`.
 pub const DEFAULT_MAX_LIGHTS: usize = 32;
 
+/// What the game lists a light in the level's clusters by
+/// (`light_reconnect_to_map`, MCC Reach `0x1410A0680`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReachLightPlace {
+    /// Where it is looked for: the light itself, or for a lighting info's
+    /// spot its near attenuation's start (`0x14109E140`).
+    pub point: [f32; 3],
+    pub bounds: BoundingSphere,
+    pub rank: ReachLightRank,
+}
+
+/// What a listed light's priority comes from (Reach Sapien `0x1410A0500`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ReachLightRank {
+    /// An `stli` light's is the largest there is.
+    Preplaced,
+    /// A `light` tag's `(near, far)`; none for `never priority cull`.
+    Tag(Option<(f32, f32)>),
+}
+
+impl ReachLightPlace {
+    /// A light looked for at `point` that reaches `end` from `origin`: a
+    /// sphere, or along `forward` a cone of full angle `cone`.
+    pub fn new(point: [f32; 3], origin: [f32; 3], forward: [f32; 3], cone: Option<f32>, end: f32, rank: ReachLightRank) -> Self {
+        let bounds = match cone {
+            Some(angle) => cone_bounds(origin, forward, angle, end, 0.0),
+            None => BoundingSphere { center: origin, radius: end },
+        };
+        Self { point, bounds, rank }
+    }
+
+    /// This place after its object's move. The radius is its tag's.
+    fn moved(&self, by: &ObjectMove) -> Self {
+        Self { point: by.point(self.point), bounds: BoundingSphere { center: by.point(self.bounds.center), ..self.bounds }, ..*self }
+    }
+
+    /// How the throttle takes this light as `view` lists it; none where its
+    /// priority keeps it off the list ([`ListedLight`]).
+    fn throttled(&self, view: &View) -> Option<Throttled> {
+        let ReachLightRank::Tag(priority) = self.rank else { return Some(Throttled::By(f32::MAX)) };
+        let listed = ListedLight { sphere: self.bounds, priority };
+        let fov_scale = camera_fov_scale(view);
+        (listed.priority_weight(view.position, fov_scale) > 0.0).then(|| listed.priority_from(view.position, fov_scale).map_or(Throttled::Always, Throttled::By))
+    }
+}
+
+/// How the throttle takes a light a view lists.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Throttled {
+    /// `never priority cull`: it draws, and takes a place.
+    Always,
+    /// By its priority.
+    By(f32),
+}
+
+/// The lights the throttle's priority list holds.
+const MOST_THROTTLED: usize = 256;
+
+/// Which of the `listed` lights of one kind a pass draws, given `most`
+/// places (`fade_and_process_highest_priority_visible_lights`, Reach Sapien
+/// `0x140B96250`): those never culled, then those whose priority is above
+/// that of the first light with no place left. So lights that tie with that
+/// one all go, places or not. Highest first; of equals, the one listed first.
+fn throttle(listed: impl IntoIterator<Item = (usize, Throttled)>, most: usize) -> Vec<usize> {
+    let mut drawn = Vec::new();
+    let mut ranked: Vec<(usize, f32)> = Vec::new();
+    for (light, taken) in listed {
+        match taken {
+            Throttled::Always => drawn.push(light),
+            Throttled::By(priority) => ranked.push((light, priority)),
+        }
+    }
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.truncate(MOST_THROTTLED);
+    let bar = ranked.get(most.saturating_sub(drawn.len())).map_or(0.0, |&(_, priority)| priority);
+    drawn.extend(ranked.into_iter().filter(|&(_, priority)| priority > bar).map(|(light, _)| light));
+    drawn
+}
+
+/// List `lights` (each its place and its object) in `level`'s clusters.
+fn list_lights(level: &Level, objects: &LevelObjects, lights: impl Iterator<Item = (Option<ReachLightPlace>, Option<u32>)>) -> LightPartition {
+    LightPartition::of_level(
+        level,
+        lights.map(|(place, owner)| {
+            place.map(|place| LightSearch {
+                point: place.point,
+                bounds: place.bounds,
+                falls_back: true,
+                owner: owner.and_then(|object| objects.light_owner(object as usize)),
+                end: None,
+            })
+        }),
+    )
+}
+
 /// One screen-space `stli` light as stage 10 draws it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReachScreenLight {
@@ -135,9 +253,50 @@ pub struct ReachScreenLight {
     pub power: f32,
     /// A spot's frustum: `tan` of the half angle and the aspect on `up`.
     pub frustum: Option<[f32; 2]>,
-    /// A cheap light's `closeup fading distance` (RH-FX; 0: none): out
-    /// within it of the eye, full past twice it.
+    /// A cheap light's `closeup fading distance` (RH-FX), or a `light` tag's
+    /// `near fading distance`; 0: none. Out within it of the eye, full past
+    /// twice it.
     pub near_fading: f32,
+    /// The object it is attached to (`LevelObjects::objects` index); a
+    /// structure's light has none.
+    pub owner: Option<u32>,
+    /// None for a cheap light, which no cluster lists.
+    pub place: Option<ReachLightPlace>,
+    /// What changes of it as the level plays; none while it does not shine.
+    pub live: Option<Live<Option<ReachLightNow>>>,
+}
+
+/// A changing [`ReachScreenLight`]'s `color` and `attenuation` at one time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReachLightNow {
+    pub color: [f32; 3],
+    pub attenuation: [f32; 4],
+}
+
+impl ReachScreenLight {
+    /// Whether it shines at `time` on the level's clock.
+    pub fn shines(&self, time: f32) -> bool {
+        self.live.as_ref().is_none_or(|live| live.at(time).is_some())
+    }
+
+    /// This light as it is at `time`, of no colour while it does not shine.
+    pub fn at(&self, time: f32) -> Cow<'_, Self> {
+        let Some(live) = &self.live else { return Cow::Borrowed(self) };
+        let ReachLightNow { color, attenuation } = live.at(time).unwrap_or(ReachLightNow { color: [0.0; 3], attenuation: self.attenuation });
+        Cow::Owned(Self { color, attenuation, ..self.clone() })
+    }
+
+    /// This light after its object's move. Its reach and cone are its tag's.
+    pub fn moved(&self, by: &ObjectMove) -> Self {
+        Self {
+            position: by.point(self.position),
+            forward: by.direction(self.forward),
+            left: by.direction(self.left),
+            up: by.direction(self.up),
+            place: self.place.map(|place| place.moved(by)),
+            ..self.clone()
+        }
+    }
 }
 
 /// What the level's `stli` lights were, by what they do.
@@ -177,21 +336,27 @@ pub fn light_fade(light: &ReachScreenLight, eye: [f32; 3]) -> Option<f32> {
         return Some(fade);
     }
     // The effects' cheap lights (reach_tag_test 0x140372B60, its `gldf`
-    // branch): `max(distance / closeup − 1, 0)` held to 1, and a light at
-    // 1e-4 or less is not added.
-    let d = (0..3).map(|i| (light.position[i] - eye[i]).powi(2)).sum::<f32>().sqrt();
+    // branch) and a `light` tag's (Reach Sapien 0x140B98720): `max(distance
+    // / closeup − 1, 0)` held to 1, and a light at 1e-4 or less is not
+    // drawn. A tag's is from the light itself, not a frustum's apex.
+    let from = light.place.map_or(light.position, |place| place.point);
+    let d = (0..3).map(|i| (from[i] - eye[i]).powi(2)).sum::<f32>().sqrt();
     let near = (d / light.near_fading - 1.0).clamp(0.0, 1.0);
     (near > 0.000_1).then_some(fade * near)
 }
 
-/// An `stli` instance's fade by its `fade start` / `fade out` distances
-/// (`render_screenspace_light` X `0x826A1270`; a max light is dropped past
-/// its fade out distance for every kind, X `0x82B75BB0`).
-pub fn instance_fade(position: [f32; 3], eye: [f32; 3], fade_out: f32, fade_start: f32) -> Option<f32> {
+/// How far `eye` is from an `stli` instance, none from its `fade out
+/// distance` on: a max light of any kind is dropped there (X `0x82B75BB0`,
+/// Reach Sapien `0x1410A2F80`).
+fn instance_distance(position: [f32; 3], eye: [f32; 3], fade_out: f32) -> Option<f32> {
     let d = (0..3).map(|i| (position[i] - eye[i]).powi(2)).sum::<f32>().sqrt();
-    if d >= fade_out {
-        return None;
-    }
+    (d < fade_out).then_some(d)
+}
+
+/// A screen-space `stli` instance's fade by its `fade start` / `fade out`
+/// distances (`render_screenspace_light` X `0x826A1270`).
+pub fn instance_fade(position: [f32; 3], eye: [f32; 3], fade_out: f32, fade_start: f32) -> Option<f32> {
+    let d = instance_distance(position, eye, fade_out)?;
     let span = fade_out - fade_start;
     Some(if span > 0.0 { ((fade_out - d) / span).min(1.0) } else { 1.0 })
 }
@@ -235,10 +400,12 @@ fn screen_light(light: &MaxLight, info: &blam_sim::structures::structure_lightin
     let far = definition.far_attenuation_bounds;
     let [cutoff, ratio, power] = light_cone(definition.light_type, definition.shape, definition.hotspot_size, definition.hotspot_cutoff_size, definition.hotspot_falloff_speed);
     let span = far.upper - far.lower;
+    let position = light.origin.to_array();
+    let frustum = (definition.light_type == GenericLightType::Spot).then(|| light_frustum(definition.shape, instance.bungie_light_type, definition.aspect, definition.hotspot_cutoff_size));
     Some(ReachScreenLight {
         bsp: light.bsp,
         instance: light.instance,
-        position: [light.origin.x, light.origin.y, light.origin.z],
+        position,
         forward,
         left,
         up,
@@ -248,21 +415,49 @@ fn screen_light(light: &MaxLight, info: &blam_sim::structures::structure_lightin
         fade_start: light.fade_start_distance,
         attenuation: [far.upper, if span > 0.0 { 1.0 / span } else { 1.0e4 }, cutoff, ratio],
         power,
-        frustum: (definition.light_type == GenericLightType::Spot).then(|| light_frustum(definition.shape, instance.bungie_light_type, definition.aspect, definition.hotspot_cutoff_size)),
+        frustum,
         near_fading: 0.0,
+        owner: None,
+        place: Some(ReachLightPlace::new(light.lens_flare_position.to_array(), position, forward, frustum.map(|[tangent, _]| 2.0 * tangent.atan()), far.upper, ReachLightRank::Preplaced)),
+        live: None,
     })
 }
 
-/// The lights a view draws: those in range, nearest first, at most `max`,
-/// each with its fade.
-pub fn lights_for_view(lights: &[ReachScreenLight], eye: [f32; 3], max: usize) -> Vec<(usize, f32)> {
-    let mut near: Vec<(usize, f32, f32)> = lights
-        .iter()
-        .enumerate()
-        .filter_map(|(i, l)| light_fade(l, eye).map(|fade| (i, fade, (0..3).map(|k| (l.position[k] - eye[k]).powi(2)).sum::<f32>())))
-        .collect();
-    near.sort_by(|a, b| a.2.total_cmp(&b.2));
-    near.into_iter().take(max).map(|(i, fade, _)| (i, fade)).collect()
+/// Whether a light stays with the objects in `hidden` left out.
+fn owner_shown(owner: Option<u32>, hidden: &HashSet<u32>) -> bool {
+    owner.is_none_or(|object| !hidden.contains(&object))
+}
+
+/// The cheap lights a view's own list for them holds (Reach Sapien
+/// `0x140B95CB0`).
+pub const MOST_CHEAP_LIGHTS: usize = 120;
+
+/// The lights `view` draws at `time` on the level's clock, each with its
+/// fade: of those that shine then and are `considered` (by place in
+/// `lights`; a cheap light always is), the ones in range that the module
+/// doc's rules take at a cap of `max`; none of an object in `hidden`. A
+/// light the throttle took keeps its place where its near fade then drops
+/// it.
+pub fn lights_for_view(lights: &[ReachScreenLight], view: &View, time: f32, max: usize, hidden: &HashSet<u32>, considered: &dyn Fn(usize) -> bool) -> Vec<(usize, f32)> {
+    if max == 0 {
+        return Vec::new();
+    }
+    let faded = |i: usize| light_fade(&lights[i], view.position).map(|fade| (i, fade));
+    let (mut drawn, mut preplaced, mut throttled) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, light) in lights.iter().enumerate().filter(|(_, light)| owner_shown(light.owner, hidden) && light.shines(time)) {
+        match light.place {
+            None => drawn.extend(faded(i)),
+            Some(_) if !considered(i) => {}
+            Some(place) => match place.rank {
+                ReachLightRank::Preplaced => preplaced.extend(faded(i)),
+                ReachLightRank::Tag(_) => throttled.extend(place.throttled(view).map(|taken| (i, taken))),
+            },
+        }
+    }
+    drawn.truncate(MOST_CHEAP_LIGHTS);
+    drawn.extend(preplaced);
+    drawn.extend(throttle(throttled, max).into_iter().filter_map(faded));
+    drawn
 }
 
 /// `light_apply_base.hlsl`'s `default_ps` in WGSL (module doc).
@@ -435,17 +630,20 @@ pub fn light_rect(view: &View, position: [f32; 3], end: f32) -> [f32; 4] {
     [x0, y0, (hi[0] + pad[0]).min(1.0).max(x0), (hi[1] + pad[1]).min(1.0).max(y0)]
 }
 
-/// The full-screen triangle every light draws.
+const SCREEN_CORNERS: [[f32; 3]; 3] = [[-1.0, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 3.0, 0.0]];
+
+/// The full-screen triangle every light draws. They share its buffers, so
+/// one light's upload serves those a turn of the camera brings in.
 pub fn screen_triangle(material: MaterialId) -> MeshDesc {
-    let corners = [[-1.0f32, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 3.0, 0.0]];
-    let vertices: Vec<u8> = corners.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+    static VERTICES: LazyLock<Arc<[u8]>> = LazyLock::new(|| SCREEN_CORNERS.iter().flatten().flat_map(|v| v.to_le_bytes()).collect());
+    static INDICES: LazyLock<Arc<[u32]>> = LazyLock::new(|| Arc::from([0, 1, 2]));
     MeshDesc {
         layout: position_layout(),
-        vertices: Arc::from(vertices),
-        indices: Arc::from(vec![0u32, 1, 2]),
+        vertices: Arc::clone(&VERTICES),
+        indices: Arc::clone(&INDICES),
         parts: vec![MeshPart { index_start: 0, index_count: 3, material, kind: PartKind::Opaque, sort: None }],
         streams: Vec::new(),
-        bounds: Aabb::from_points(corners.iter().copied()),
+        bounds: Aabb::from_points(SCREEN_CORNERS),
     }
 }
 
@@ -470,10 +668,23 @@ pub struct ReachLightMaterial {
 }
 
 impl ReachLightMaterial {
-    /// The block after the header for a view whose view-projection inverts
-    /// to `inverse` from `eye`.
-    pub fn values(&self, inverse: &blam_sim::render::render_view::Mat4, eye: [f32; 3]) -> Vec<f32> {
-        let l = &self.light;
+    /// The pass of `light`, its WGSL `source` ([`light_apply_source`]).
+    fn entry(light: ReachScreenLight, exposure: &Arc<AtomicU32>, targets: LightTargets, source: &Arc<str>) -> MaterialEntry {
+        MaterialEntry {
+            passes: Arc::new(ReachLightMaterial {
+                light,
+                exposure: Arc::clone(exposure),
+                targets,
+                layout: position_layout().id(),
+                vertex: wgsl_stage("reach screen light", source, "vs_light"),
+                fragment: wgsl_stage("reach screen light", source, "fs_light"),
+            }),
+        }
+    }
+
+    /// The block after the header of `l`, this pass's light as the frame has
+    /// it, for a view whose view-projection inverts to `inverse` from `eye`.
+    pub fn values(&self, l: &ReachScreenLight, inverse: &blam_sim::render::render_view::Mat4, eye: [f32; 3]) -> Vec<f32> {
         let mut values: Vec<f32> = mat4_floats(inverse).collect();
         let v4 = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
         let exposure = f32::from_bits(self.exposure.load(Ordering::Relaxed));
@@ -513,11 +724,12 @@ impl MaterialPasses for ReachLightMaterial {
     fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
         let _ = entry;
         let inverse = invert4(&draw.view.view_projection()).unwrap_or(MAT4_IDENTITY);
-        let mut values = self.values(&inverse, draw.view.position);
+        let light = self.light.at(draw.scene.constants.view.time);
+        let mut values = self.values(&light, &inverse, draw.view.position);
         let rect = if crate::render::render::frame_caches_off("lights") {
             FULL_SCREEN_RECT
         } else {
-            light_rect(draw.view, self.light.position, self.light.attenuation[0])
+            light_rect(draw.view, light.position, light.attenuation[0])
         };
         values.extend(rect);
         block(&values)
@@ -530,9 +742,17 @@ pub struct ReachLights {
     pub counts: ReachLightCounts,
     /// Per light, its scene instance.
     pub instances: Vec<u32>,
+    /// `max screenspace dynamic lights`.
     pub max: usize,
     /// Every light's colour exposure (`g_exposure.r`, `f32` bits).
     pub exposure: Arc<AtomicU32>,
+    /// The frame's time on the level's clock (`f32` bits).
+    time: Arc<AtomicU32>,
+    targets: LightTargets,
+    /// The level's hidden objects, whose lights do not draw.
+    pub hidden: HiddenObjects,
+    /// The clusters that list each light ([`Self::connect`]).
+    pub partition: LightPartition,
 }
 
 impl ReachLights {
@@ -542,24 +762,19 @@ impl ReachLights {
         self.exposure.store(exposure.to_bits(), Ordering::Relaxed);
     }
 
+    /// The next frame's time on the level's clock.
+    pub fn set_frame_time(&self, time: f32) {
+        self.time.store(time.to_bits(), Ordering::Relaxed);
+    }
+
     /// A triangle and material per light in `scene`, the colour exposed at
     /// `exposure`.
     pub fn build(scene: &mut Scene, lights: Vec<ReachScreenLight>, counts: ReachLightCounts, targets: LightTargets, exposure: f32, max: usize) -> Self {
         let source: Arc<str> = Arc::from(light_apply_source());
-        let layout = position_layout().id();
         let mut instances = Vec::with_capacity(lights.len());
         let exposure = Arc::new(AtomicU32::new(exposure.to_bits()));
         for (index, light) in lights.iter().enumerate() {
-            scene.materials.push(MaterialEntry {
-                passes: Arc::new(ReachLightMaterial {
-                    light: light.clone(),
-                    exposure: Arc::clone(&exposure),
-                    targets,
-                    layout,
-                    vertex: wgsl_stage("reach screen light", &source, "vs_light"),
-                    fragment: wgsl_stage("reach screen light", &source, "fs_light"),
-                }),
-            });
+            scene.materials.push(ReachLightMaterial::entry(light.clone(), &exposure, targets, &source));
             scene.meshes.push(MeshEntry { desc: screen_triangle(MaterialId((scene.materials.len() - 1) as u32)) });
             scene.instances.push(Instance {
                 mesh: MeshId((scene.meshes.len() - 1) as u32),
@@ -573,12 +788,60 @@ impl ReachLights {
             });
             instances.push((scene.instances.len() - 1) as u32);
         }
-        Self { lights, counts, instances, max, exposure }
+        Self { lights, counts, instances, max, exposure, time: Arc::default(), targets, hidden: HiddenObjects::default(), partition: LightPartition::default() }
+    }
+
+    /// List each light in `level`'s clusters, from where it and the one of
+    /// `objects` it hangs on now are.
+    pub fn connect(&mut self, level: &Level, objects: &LevelObjects) {
+        self.partition = list_lights(level, objects, self.lights.iter().map(|light| (light.place, light.owner)));
+    }
+
+    /// These lights after an edit of the level's objects, each light's pass
+    /// in `scene` set to match: a moved object's follow it, one that is
+    /// gone takes its lights with it. The exposure is shared. `level` lists
+    /// them again, by the edited `objects`, where the edit had any of them.
+    pub fn edited(&self, level: Option<&Level>, objects: &LevelObjects, scene: &mut Scene, edits: &ObjectEdits) -> Self {
+        let mut out = Self {
+            lights: Vec::with_capacity(self.lights.len()),
+            counts: self.counts,
+            instances: Vec::with_capacity(self.lights.len()),
+            max: self.max,
+            exposure: Arc::clone(&self.exposure),
+            time: Arc::clone(&self.time),
+            targets: self.targets,
+            hidden: self.hidden.clone(),
+            partition: self.partition.clone(),
+        };
+        let source: Arc<str> = Arc::from(light_apply_source());
+        for (light, &instance) in self.lights.iter().zip(&self.instances) {
+            let light = match edits.of(light.owner) {
+                Some(ObjectEdit::Gone) => continue,
+                Some(ObjectEdit::Moved(by)) => {
+                    let moved = light.moved(&by);
+                    let material = ReachLightMaterial::entry(moved.clone(), &self.exposure, self.targets, &source);
+                    scene.set_volume(instance, blam_tags::math::matrix_math::IDENTITY_TRANSFORM, material);
+                    moved
+                }
+                None => light.clone(),
+            };
+            out.lights.push(light);
+            out.instances.push(instance);
+        }
+        if let Some(level) = level.filter(|_| self.lights.iter().any(|light| edits.of(light.owner).is_some())) {
+            out.connect(level, objects);
+        }
+        out
+    }
+
+    /// The lights `view` draws, each with its fade.
+    pub fn for_view(&self, view: &View) -> Vec<(usize, f32)> {
+        lights_for_view(&self.lights, view, f32::from_bits(self.time.load(Ordering::Relaxed)), self.max, &self.hidden.current(), &self.partition.considered(view))
     }
 
     /// This view's lights stage (stage 10), or none with no light in range.
     pub fn stages(&self, view: &View) -> Vec<(ReachSlot, StageDesc)> {
-        let drawn: Vec<(u32, f32)> = lights_for_view(&self.lights, view.position, self.max).into_iter().map(|(i, fade)| (self.instances[i], fade)).collect();
+        let drawn: Vec<(u32, f32)> = self.for_view(view).into_iter().map(|(i, fade)| (self.instances[i], fade)).collect();
         if drawn.is_empty() {
             return Vec::new();
         }
@@ -614,17 +877,20 @@ pub fn lights_stage(view: &View, visible: Vec<(u32, f32)>) -> StageDesc {
 // |---|---|---|
 // | 0 | position | 0 |
 // | 1 | −forward (the shader dots it with fragment→light) | 0 (`sphere`, unused) |
-// | 2 | colour × the light's fade | 0 (`smooth`, unused) |
+// | 2 | colour | 0 (`smooth`, unused) |
 // | 3 | cosine cutoff, angle falloff ratio, angle falloff power | 0 |
 // | 4 | far end², far end, 1 / max(end − start, 1e-4) | 0 |
 //
 // The colour is the max light's (definition colour × intensity) with no
 // exposure: the static shaders apply `g_exposure` to everything they sum.
-// Not the game's: `fade_and_process_highest_priority_visible_lights`'
-// priority fade is not ported (the nearest lights in range, up to the
-// throttle's `max gpu dynamic lights` and 8, as the screen-space lights);
-// the light's own visibility collection is not run (a light outside the
-// view adds nothing a fragment in view can see past its far bound).
+// Nor does an `stli` light's own distance fade reach it (Reach Sapien
+// `0x140B956D0`, and `0x140B97710` for a re-render light): only the range
+// gate does.
+//
+// Which: of the lights the walk collected and in range, those `throttle`
+// takes at the throttle's `max gpu dynamic lights` (Reach Sapien
+// `0x140B95FB0`), of which the first 8 are kept. An `stli` light's priority
+// is the largest there is, so more of them than places leaves none.
 
 /// `k_max_inline_lights`.
 pub const MAX_SIMPLE_LIGHTS: usize = 8;
@@ -649,9 +915,30 @@ pub struct ReachSimpleLight {
     /// `far attenuation bounds` (lower, upper).
     pub far: [f32; 2],
     pub fade_out: f32,
-    pub fade_start: f32,
     /// Whether the definition is a spot (it has a cone).
     pub spot: bool,
+    /// As [`ReachScreenLight::owner`].
+    pub owner: Option<u32>,
+    pub place: ReachLightPlace,
+    /// Its color as the level plays, where it changes; none while it does
+    /// not shine.
+    pub live: Option<Live<Option<[f32; 3]>>>,
+}
+
+impl ReachSimpleLight {
+    /// This light as it is at `time` on the level's clock; none while it
+    /// does not shine.
+    pub fn at(&self, time: f32) -> Option<Cow<'_, Self>> {
+        match &self.live {
+            Some(live) => live.at(time).map(|color| Cow::Owned(Self { color, ..self.clone() })),
+            None => Some(Cow::Borrowed(self)),
+        }
+    }
+
+    /// This light after its object's move.
+    pub fn moved(&self, by: &ObjectMove) -> Self {
+        Self { position: by.point(self.position), forward: by.direction(self.forward), up: by.direction(self.up), place: self.place.moved(by), ..self.clone() }
+    }
 }
 
 /// The cone the callback writes: R-E's inline parameters (non-omni:
@@ -676,29 +963,34 @@ pub fn reach_simple_lights(assembly: &ReachLevelAssembly, kind: MaxLightKind) ->
         .filter_map(|light| {
             let inline = light.inline?;
             let color = [light.color.red, light.color.green, light.color.blue];
+            let position = light.origin.to_array();
+            let forward = unit_above_or_unchanged([light.forward.i, light.forward.j, light.forward.k], 1e-6);
+            let angle = inline.cone.map(|(cutoff, _)| 2.0 * cutoff.clamp(-1.0, 1.0).acos());
             (color.iter().map(|c| c.abs()).sum::<f32>() > 1e-4).then(|| ReachSimpleLight {
                 bsp: light.bsp,
                 instance: light.instance,
-                position: [light.origin.x, light.origin.y, light.origin.z],
-                forward: unit_above_or_unchanged([light.forward.i, light.forward.j, light.forward.k], 1e-6),
+                position,
+                forward,
                 up: unit_above_or_unchanged([light.up.i, light.up.j, light.up.k], 1e-6),
                 color,
                 cone: inline_cone(inline.cone, inline.falloff),
                 far: [inline.range.lower, inline.range.upper],
                 fade_out: light.fade_out_distance,
-                fade_start: light.fade_start_distance,
                 spot: inline.cone.is_some(),
+                owner: None,
+                place: ReachLightPlace::new(light.lens_flare_position.to_array(), position, forward, angle, inline.range.upper, ReachLightRank::Preplaced),
+                live: None,
             })
         })
         .collect()
 }
 
-/// `initialize_simple_light`'s record for `light` at `fade` (table above).
-pub fn simple_light_rows(light: &ReachSimpleLight, fade: f32) -> [[f32; 4]; SIMPLE_LIGHT_ROWS] {
+/// `initialize_simple_light`'s record for `light` (table above).
+pub fn simple_light_rows(light: &ReachSimpleLight) -> [[f32; 4]; SIMPLE_LIGHT_ROWS] {
     let end = if light.far[1] > 0.0 { light.far[1] } else { DEFAULT_SIMPLE_LIGHT_RANGE };
     let p = light.position;
     let f = light.forward;
-    let c = light.color.map(|v| v * fade);
+    let c = light.color;
     [
         [p[0], p[1], p[2], 0.0],
         [-f[0], -f[1], -f[2], 0.0],
@@ -742,46 +1034,100 @@ impl SimpleLightConstants {
         Self { count: 0, rows: vec![[0.0; 4]; MAX_SIMPLE_LIGHTS * SIMPLE_LIGHT_ROWS] }
     }
 
-    /// `lights` at their fades, in order, at most 8.
-    pub fn of(lights: &[(&ReachSimpleLight, f32)]) -> Self {
+    /// `lights`, in order, at most 8.
+    pub fn of(lights: &[&ReachSimpleLight]) -> Self {
         let mut out = Self::none();
-        for (k, (light, fade)) in lights.iter().take(MAX_SIMPLE_LIGHTS).enumerate() {
-            out.rows[k * SIMPLE_LIGHT_ROWS..(k + 1) * SIMPLE_LIGHT_ROWS].copy_from_slice(&simple_light_rows(light, *fade));
+        for (k, light) in lights.iter().take(MAX_SIMPLE_LIGHTS).enumerate() {
+            out.rows[k * SIMPLE_LIGHT_ROWS..(k + 1) * SIMPLE_LIGHT_ROWS].copy_from_slice(&simple_light_rows(light));
             out.count = k as u32 + 1;
         }
         out
     }
 }
 
-/// The lights a view takes: in range of their fade, nearest first, at most
-/// `cap` (itself at most 8).
-pub fn simple_lights_for_view(lights: &[ReachSimpleLight], eye: [f32; 3], cap: usize) -> Vec<(usize, f32)> {
-    let mut near: Vec<(usize, f32, f32)> = lights
+/// The lights `view` takes, in the order the throttle has them: of those
+/// `considered` (by place in `lights`) and in range, the ones `throttle`
+/// keeps at `cap` places; none of an object in `hidden`.
+pub fn simple_lights_for_view(lights: &[ReachSimpleLight], view: &View, cap: usize, hidden: &HashSet<u32>, considered: &dyn Fn(usize) -> bool) -> Vec<usize> {
+    let listed = lights
         .iter()
         .enumerate()
-        .filter_map(|(i, l)| instance_fade(l.position, eye, l.fade_out, l.fade_start).map(|fade| (i, fade, (0..3).map(|k| (l.position[k] - eye[k]).powi(2)).sum::<f32>())))
-        .collect();
-    near.sort_by(|a, b| a.2.total_cmp(&b.2));
-    near.into_iter().take(cap.min(MAX_SIMPLE_LIGHTS)).map(|(i, fade, _)| (i, fade)).collect()
+        .filter(|(i, light)| owner_shown(light.owner, hidden) && considered(*i) && instance_distance(light.position, view.position, light.fade_out).is_some())
+        .filter_map(|(i, light)| Some((i, light.place.throttled(view)?)));
+    throttle(listed, cap)
 }
 
 /// The level's inlined lights and the constants of the last view.
 pub struct ReachInlineLights {
     pub lights: Vec<ReachSimpleLight>,
-    /// `min(max gpu dynamic lights, 8)`.
+    /// `max gpu dynamic lights`. The shaders hold 8 whatever it is.
     pub cap: usize,
-    current: std::sync::Mutex<Arc<SimpleLightConstants>>,
+    /// The level's hidden objects, whose lights are not listed.
+    pub hidden: HiddenObjects,
+    /// The clusters that list each light ([`Self::connect`]).
+    pub partition: LightPartition,
+    /// As [`ReachLights`]'.
+    time: Arc<AtomicU32>,
+    /// An edit's copy shares it: the materials read the loaded lights'.
+    current: Arc<std::sync::Mutex<Arc<SimpleLightConstants>>>,
 }
 
 impl ReachInlineLights {
-    pub fn new(lights: Vec<ReachSimpleLight>, max_gpu_lights: usize) -> Self {
-        Self { lights, cap: max_gpu_lights.min(MAX_SIMPLE_LIGHTS), current: std::sync::Mutex::new(Arc::new(SimpleLightConstants::none())) }
+    pub fn new(lights: Vec<ReachSimpleLight>, max_gpu_lights: usize, hidden: HiddenObjects) -> Self {
+        Self {
+            lights,
+            cap: max_gpu_lights,
+            hidden,
+            partition: LightPartition::default(),
+            time: Arc::default(),
+            current: Arc::new(std::sync::Mutex::new(Arc::new(SimpleLightConstants::none()))),
+        }
+    }
+
+    /// As [`ReachLights::set_frame_time`].
+    pub fn set_frame_time(&self, time: f32) {
+        self.time.store(time.to_bits(), Ordering::Relaxed);
+    }
+
+    /// As [`ReachLights::connect`].
+    pub fn connect(&mut self, level: &Level, objects: &LevelObjects) {
+        self.partition = list_lights(level, objects, self.lights.iter().map(|light| (Some(light.place), light.owner)));
+    }
+
+    /// These lights after an edit of the level's objects: a moved object's
+    /// follow it, one that is gone takes its lights with it. The view's
+    /// constants are shared, so every material reads the copy's. `level` and
+    /// `objects` as [`ReachLights::edited`] takes them.
+    pub fn edited(&self, level: Option<&Level>, objects: &LevelObjects, edits: &ObjectEdits) -> Self {
+        let lights = self.lights.iter().filter_map(|light| match edits.of(light.owner) {
+            Some(ObjectEdit::Gone) => None,
+            Some(ObjectEdit::Moved(by)) => Some(light.moved(&by)),
+            None => Some(light.clone()),
+        });
+        let mut out = Self {
+            lights: lights.collect(),
+            cap: self.cap,
+            hidden: self.hidden.clone(),
+            partition: self.partition.clone(),
+            time: Arc::clone(&self.time),
+            current: Arc::clone(&self.current),
+        };
+        if let Some(level) = level.filter(|_| self.lights.iter().any(|light| edits.of(light.owner).is_some())) {
+            out.connect(level, objects);
+        }
+        out
     }
 
     /// The constants for `view` (`build_simple_light_draw_list` once per
     /// view), kept for [`Self::constants`].
     pub fn set_view(&self, view: &View) -> Arc<SimpleLightConstants> {
-        let chosen: Vec<(&ReachSimpleLight, f32)> = simple_lights_for_view(&self.lights, view.position, self.cap).into_iter().map(|(i, fade)| (&self.lights[i], fade)).collect();
+        let time = f32::from_bits(self.time.load(Ordering::Relaxed));
+        let now: Vec<Option<Cow<'_, ReachSimpleLight>>> = self.lights.iter().map(|light| light.at(time)).collect();
+        let considered = self.partition.considered(view);
+        let chosen: Vec<&ReachSimpleLight> = simple_lights_for_view(&self.lights, view, self.cap, &self.hidden.current(), &|i| now[i].is_some() && considered(i))
+            .into_iter()
+            .filter_map(|i| now[i].as_deref())
+            .collect();
         let made = Arc::new(SimpleLightConstants::of(&chosen));
         *self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&made);
         made
@@ -813,9 +1159,11 @@ impl ReachInlineLights {
 // `[inferred]`: a spot's own frustum (its cutoff angle, aspect 1) from 0.05
 // wu to its far end into a 512² depth map, standard (not reversed) depth so
 // the kit's `step(z, stored)` compare reads it as the game's; omni lights
-// draw unshadowed. The light's own visibility collection is not run: each
-// light draws over the frame's visible set (its attenuation is zero past its
-// far end). The cap is `max cpu dynamic lights` (nearest first).
+// draw unshadowed. What the light itself sees is not collected: each light
+// draws over the frame's visible set (its attenuation is zero past its far
+// end). The cap is `max cpu dynamic lights`, with 0 none (Reach Sapien
+// `0x140B96C10`), over the lights the view's walk collected; which, as the
+// inlined ones.
 
 /// Re-render lights a view can draw (one entry per light slot).
 pub const MAX_RERENDER_LIGHTS: usize = 8;
@@ -890,11 +1238,11 @@ pub fn shadow_projection(view: &View) -> blam_sim::render::render_view::Mat4 {
 }
 
 /// One light's constants.
-pub fn rerender_constants(light: &ReachSimpleLight, fade: f32, shadows_allowed: bool) -> RerenderLightConstants {
+pub fn rerender_constants(light: &ReachSimpleLight, shadows_allowed: bool) -> RerenderLightConstants {
     let shadow = rerender_shadow_view(light).filter(|_| shadows_allowed);
     let f = light.forward;
     RerenderLightConstants {
-        simple: SimpleLightConstants::of(&[(light, fade)]),
+        simple: SimpleLightConstants::of(&[light]),
         shadow_projection: shadow.as_ref().map_or(MAT4_IDENTITY, shadow_projection),
         shadow_forward: [f[0], f[1], f[2], 0.5 / RERENDER_SHADOW_SIDE as f32],
         shadowing: shadow.is_some(),
@@ -904,16 +1252,23 @@ pub fn rerender_constants(light: &ReachSimpleLight, fade: f32, shadows_allowed: 
 /// The level's re-render lights and the last view's slots.
 pub struct ReachRerenderLights {
     pub lights: Vec<ReachSimpleLight>,
-    /// `min(max cpu dynamic lights, 8)`.
+    /// `max cpu dynamic lights`. There are slots for 8 whatever it is.
     pub cap: usize,
     /// Throttle `disable dynamic lights shadow` clear.
     pub shadows: bool,
+    /// The clusters that list each light ([`Self::connect`]).
+    pub partition: LightPartition,
     current: std::sync::Mutex<Vec<RerenderLightConstants>>,
 }
 
 impl ReachRerenderLights {
     pub fn new(lights: Vec<ReachSimpleLight>, max_cpu_lights: usize, disable_shadows: bool) -> Self {
-        Self { lights, cap: max_cpu_lights.min(MAX_RERENDER_LIGHTS), shadows: !disable_shadows, current: std::sync::Mutex::new(Vec::new()) }
+        Self { lights, cap: max_cpu_lights, shadows: !disable_shadows, partition: LightPartition::default(), current: std::sync::Mutex::new(Vec::new()) }
+    }
+
+    /// As [`ReachLights::connect`].
+    pub fn connect(&mut self, level: &Level, objects: &LevelObjects) {
+        self.partition = list_lights(level, objects, self.lights.iter().map(|light| (Some(light.place), light.owner)));
     }
 
     /// The constants a material's draw for `entry` reads (the last view's).
@@ -927,14 +1282,15 @@ impl ReachRerenderLights {
         crate::render::render_stages::TargetDesc { name: "reach rerender light shadow", format: wgpu::TextureFormat::Depth32Float, size: Some([RERENDER_SHADOW_SIDE; 2]) }
     }
 
-    /// `view`'s stage-10 stages: per light in range (nearest first, at the
-    /// cap), its map (spots, shadows allowed: [`rerender_shadow_stage`]),
-    /// then its draw.
+    /// `view`'s stage-10 stages: per light it takes, its map (spots, shadows
+    /// allowed: [`rerender_shadow_stage`]), then its draw.
     pub fn stages(&self, view: &View, map: TargetRef) -> Vec<(ReachSlot, StageDesc)> {
-        let chosen = simple_lights_for_view(&self.lights, view.position, self.cap);
-        let constants: Vec<RerenderLightConstants> = chosen.iter().map(|&(i, fade)| rerender_constants(&self.lights[i], fade, self.shadows)).collect();
+        // Only `stli` lights re-render: no object owns one.
+        let mut chosen = simple_lights_for_view(&self.lights, view, self.cap, &HashSet::new(), &self.partition.considered(view));
+        chosen.truncate(MAX_RERENDER_LIGHTS);
+        let constants: Vec<RerenderLightConstants> = chosen.iter().map(|&i| rerender_constants(&self.lights[i], self.shadows)).collect();
         let mut out = Vec::new();
-        for (slot, &(i, _)) in chosen.iter().enumerate() {
+        for (slot, &i) in chosen.iter().enumerate() {
             if let Some(shadow) = rerender_shadow_view(&self.lights[i]).filter(|_| self.shadows) {
                 out.push((ReachSlot::Lights, rerender_shadow_stage(map, shadow)));
             }
@@ -983,8 +1339,12 @@ pub fn rerender_light_stage(entry: EntryName) -> StageDesc {
 }
 
 #[cfg(test)]
+pub(crate) use tests::hiding_probes as light_hiding_probes;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::render_visibility_publish::HidingProbe;
 
     fn light() -> ReachScreenLight {
         ReachScreenLight {
@@ -1002,7 +1362,31 @@ mod tests {
             power: 1.0,
             frustum: None,
             near_fading: 0.0,
+            owner: None,
+            place: Some(ReachLightPlace::new([0.0; 3], [0.0; 3], [0.0, 0.0, -1.0], None, 10.0, ReachLightRank::Preplaced)),
+            live: None,
         }
+    }
+
+    /// `place` for a `light` tag's light of `priority` at any distance.
+    fn tagged(place: ReachLightPlace, priority: f32) -> ReachLightPlace {
+        ReachLightPlace { rank: ReachLightRank::Tag(Some((priority, priority))), ..place }
+    }
+
+    /// [`light`] as a `light` tag's, and [`simple`] as one.
+    fn tag_light(priority: f32) -> ReachScreenLight {
+        let light = light();
+        ReachScreenLight { place: light.place.map(|place| tagged(place, priority)), ..light }
+    }
+
+    fn tag_simple(position: [f32; 3], priority: f32) -> ReachSimpleLight {
+        let light = simple(position);
+        ReachSimpleLight { place: tagged(light.place, priority), ..light }
+    }
+
+    /// Which `lights` a view from the origin draws at a cap of `max`.
+    fn drawn_at(lights: &[ReachScreenLight], max: usize, hidden: &HashSet<u32>) -> Vec<usize> {
+        lights_for_view(lights, &View::default(), 0.0, max, hidden, &|_| true).iter().map(|&(light, _)| light).collect()
     }
 
     /// Full to the fade start, linear to the fade out, absent from it.
@@ -1015,8 +1399,199 @@ mod tests {
         let mut near = vec![light(), light(), light()];
         near[0].position = [50.0, 0.0, 0.0];
         near[2].position = [300.0, 0.0, 0.0];
-        assert_eq!(lights_for_view(&near, [0.0; 3], 8).iter().map(|(i, _)| *i).collect::<Vec<_>>(), [1, 0], "nearest first; out of range left out");
-        assert_eq!(lights_for_view(&near, [0.0; 3], 1).len(), 1, "the cap");
+        assert_eq!(drawn_at(&near, 8, &HashSet::new()), [0, 1], "out of range left out");
+    }
+
+    /// A pass draws the lights above the first one with no place left. So
+    /// lights that tie with it go too, and as many `stli` lights as one more
+    /// than the places leave none. A light never culled draws, and takes a
+    /// place. The control: with room for all, all draw, highest first.
+    #[test]
+    fn the_throttle_draws_what_is_above_the_first_light_left_out() {
+        use Throttled::{Always, By};
+        let taken = |listed: &[Throttled], most: usize| throttle(listed.iter().copied().enumerate(), most);
+        assert_eq!(taken(&[By(0.5), By(0.9), By(0.7)], 3), [1, 2, 0], "control");
+        assert_eq!(taken(&[By(0.5), By(0.9), By(0.7)], 2), [1, 2]);
+        assert_eq!(taken(&[By(0.5), By(0.9), By(0.5)], 2), [1], "a tie at the last place");
+        assert_eq!(taken(&[By(f32::MAX); 3], 3), [0, 1, 2]);
+        assert_eq!(taken(&[By(f32::MAX); 3], 2), [0usize; 0], "`stli` lights all tie");
+        assert_eq!(taken(&[By(0.9), Always, By(0.7)], 2), [1, 0]);
+        assert_eq!(taken(&[By(0.9), Always, Always], 1), [1, 2], "past the places");
+    }
+
+    /// Only a `light` tag's screen-space lights take the cap's places. Cheap
+    /// lights have a list of their own, and `stli` lights all draw; with a
+    /// cap of 0 neither does.
+    #[test]
+    fn the_screen_cap_counts_tag_lights_only() {
+        let mut lights = vec![ReachScreenLight { place: None, ..light() }; MOST_CHEAP_LIGHTS + 1];
+        let first = lights.len();
+        lights.extend([light(), light(), tag_light(0.7), tag_light(0.9), tag_light(0.2)]);
+        let own: Vec<usize> = (0..MOST_CHEAP_LIGHTS).chain([first, first + 1]).collect();
+        let none = HashSet::new();
+        assert_eq!(drawn_at(&lights, 1, &none), [own.as_slice(), &[first + 3]].concat());
+        assert_eq!(drawn_at(&lights, 8, &none), [own.as_slice(), &[first + 3, first + 2]].concat(), "a priority of 0.2 is not listed");
+        assert!(drawn_at(&lights, 0, &none).is_empty());
+        lights[first + 4].place = light().place.map(|place| ReachLightPlace { rank: ReachLightRank::Tag(None), ..place });
+        assert_eq!(drawn_at(&lights, 1, &none), [own.as_slice(), &[first + 4]].concat(), "never culled, it takes the one place");
+    }
+
+    /// A light near enough to fade out still holds the place it took. The
+    /// control: with no near fading distance it draws.
+    #[test]
+    fn a_light_faded_out_near_the_eye_keeps_its_place() {
+        let mut lights = [tag_light(0.9), tag_light(0.7)];
+        assert_eq!(drawn_at(&lights, 1, &HashSet::new()), [0], "control");
+        lights[0].near_fading = 2.0;
+        assert_eq!(drawn_at(&lights, 1, &HashSet::new()), [0usize; 0]);
+        assert_eq!(drawn_at(&lights, 2, &HashSet::new()), [1]);
+    }
+
+    /// With room for one light of each kind, the higher of two takes no
+    /// place while its cluster is not walked. Controls: it draws once its
+    /// cluster is, where no level listed the lights, and as a cheap light,
+    /// which no cluster lists.
+    #[test]
+    fn a_light_in_no_walked_cluster_takes_no_place() {
+        use blam_sim::structures::structure_bsp_constants::ClusterReference;
+        const SEEN: ClusterReference = ClusterReference { bsp: 0, cluster: 0 };
+        const HIDDEN: ClusterReference = ClusterReference { bsp: 0, cluster: 1 };
+        let places = [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+        let targets = LightTargets { depth: TargetRef::Depth, albedo: TargetRef::Hdr, normal: TargetRef::Hdr };
+        let view = View::default();
+        let on_screen = vec![ReachScreenLight { position: places[0], ..tag_light(0.9) }, ReachScreenLight { position: places[1], ..tag_light(0.7) }];
+        let simples = vec![tag_simple(places[0], 0.9), tag_simple(places[1], 0.7)];
+        let mut screen = ReachLights::build(&mut Scene::default(), on_screen, ReachLightCounts::default(), targets, 1.0, 1);
+        let mut inline = ReachInlineLights::new(simples.clone(), 1, HiddenObjects::default());
+        let mut rerender = ReachRerenderLights::new(simples, 1, true);
+        // How far along +x each kind's one light is.
+        let drawn = |screen: &ReachLights, inline: &ReachInlineLights, rerender: &ReachRerenderLights| {
+            let _ = rerender.stages(&view, TargetRef::Frame(20));
+            let rerendered = rerender.constants(DYNAMIC_LIGHT_ENTRIES[0]).expect("a light");
+            [screen.lights[screen.for_view(&view)[0].0].position[0], inline.set_view(&view).rows[0][0], rerendered.simple.rows[0][0]]
+        };
+        assert_eq!(drawn(&screen, &inline, &rerender), [1.0; 3], "control: no level listed them");
+        let bounds = places.map(|center| BoundingSphere { center, radius: 5.0 });
+        let partition = LightPartition::new(vec![Some((HIDDEN, bounds[0])), Some((SEEN, bounds[1]))], &|start, _| vec![start]);
+        screen.partition = partition.clone();
+        inline.partition = partition.clone();
+        rerender.partition = partition.clone();
+        partition.collect(Some(&[(SEEN.bsp, SEEN.cluster)]), &|_, _| true);
+        assert_eq!(drawn(&screen, &inline, &rerender), [2.0; 3]);
+        screen.lights[0].place = None;
+        assert_eq!(drawn(&screen, &inline, &rerender), [1.0, 2.0, 2.0], "control: a cheap light");
+        screen.lights[0].place = tag_light(0.9).place;
+        partition.collect(Some(&[(SEEN.bsp, SEEN.cluster), (HIDDEN.bsp, HIDDEN.cluster)]), &|_, _| true);
+        assert_eq!(drawn(&screen, &inline, &rerender), [1.0; 3], "control: both walked");
+    }
+
+    /// Objects 0's and 1's screen-space and inlined lights.
+    pub(crate) fn hiding_probes(hidden: &HiddenObjects) -> Vec<HidingProbe> {
+        let targets = LightTargets { depth: TargetRef::Depth, albedo: TargetRef::Hdr, normal: TargetRef::Hdr };
+        let on_screen = |object: u32| ReachScreenLight { owner: Some(object), ..light() };
+        let mut screen = ReachLights::build(&mut Scene::default(), vec![on_screen(0), on_screen(1)], ReachLightCounts::default(), targets, 1.0, 8);
+        screen.hidden = hidden.clone();
+        // Object 0's is 1 along +x, object 1's 2: the rows hold the place.
+        let inlined = |object: u32| ReachSimpleLight { owner: Some(object), ..simple([object as f32 + 1.0, 0.0, 0.0]) };
+        let inline = ReachInlineLights::new(vec![inlined(0), inlined(1)], 8, hidden.clone());
+        vec![
+            HidingProbe::new("screen-space lights", move |_| screen.for_view(&View::default()).iter().map(|&(light, _)| light as u32).collect()),
+            HidingProbe::new("inlined lights", move |_| {
+                let made = inline.set_view(&View::default());
+                made.rows.chunks(SIMPLE_LIGHT_ROWS).take(made.count as usize).map(|rows| rows[0][0] as u32 - 1).collect()
+            }),
+        ]
+    }
+
+    /// A hidden object's light leaves its place under the cap to the next.
+    /// The structure's own light (no object) stays.
+    #[test]
+    fn a_hidden_objects_lights_free_their_places() {
+        let hidden = HashSet::from([7]);
+        let mut screen = vec![tag_light(0.9), tag_light(0.8), tag_light(0.7), light()];
+        screen[0].owner = Some(7);
+        screen[1].owner = Some(8);
+        assert_eq!(drawn_at(&screen, 2, &HashSet::new()), [3, 0, 1], "control");
+        assert_eq!(drawn_at(&screen, 2, &hidden), [3, 1, 2]);
+        let mut inline = vec![tag_simple([0.0; 3], 0.9), tag_simple([0.0; 3], 0.7)];
+        inline[0].owner = Some(7);
+        let level = HiddenObjects::default();
+        let lights = ReachInlineLights::new(inline, 1, level.clone());
+        let listed = || {
+            let made = lights.set_view(&View::default());
+            (made.count, simple_lights_for_view(&lights.lights, &View::default(), 1, &level.current(), &|_| true)[0])
+        };
+        assert_eq!(listed(), (1, 0), "control");
+        level.set(hidden);
+        assert_eq!(listed(), (1, 1));
+    }
+
+    /// A light that changes as the level plays is as the frame's time has it,
+    /// and takes no place while it does not shine. An edit's lights keep the
+    /// frame's time. Control: the ones beside it hold.
+    #[test]
+    fn a_changing_light_takes_a_place_only_while_it_shines() {
+        let targets = LightTargets { depth: TargetRef::Depth, albedo: TargetRef::Hdr, normal: TargetRef::Hdr };
+        // On from a second in, as bright as the time.
+        let on = |time: f32| (time >= 1.0).then_some([time; 3]);
+        let mut on_screen = vec![tag_light(0.9), tag_light(0.7)];
+        on_screen[0].live = Some(Live::new(move |time| on(time).map(|color| ReachLightNow { color, attenuation: [time, 0.0, 0.0, 0.0] })));
+        let mut inlined = vec![tag_simple([1.0, 0.0, 0.0], 0.9), tag_simple([2.0, 0.0, 0.0], 0.7)];
+        inlined[0].live = Some(Live::new(on));
+        let mut scene = Scene::default();
+        let screen = ReachLights::build(&mut scene, on_screen, ReachLightCounts::default(), targets, 1.0, 1);
+        let inline = ReachInlineLights::new(inlined, 1, HiddenObjects::default());
+        let (none, objects) = (ObjectEdits::default(), LevelObjects::default());
+        let edited = (screen.edited(None, &objects, &mut scene, &none), inline.edited(None, &objects, &none));
+        for (time, taken, color) in [(0.0, 1usize, [2.0, 1.0, 0.5]), (2.0, 0, [2.0; 3]), (0.5, 1, [2.0, 1.0, 0.5])] {
+            screen.set_frame_time(time);
+            inline.set_frame_time(time);
+            for (screen, inline) in [(&screen, &inline), (&edited.0, &edited.1)] {
+                assert_eq!(screen.for_view(&View::default()).iter().map(|&(light, _)| light).collect::<Vec<_>>(), [taken], "at {time}");
+                let made = inline.set_view(&View::default());
+                assert_eq!((made.rows[0][0], &made.rows[2][..3]), (taken as f32 + 1.0, &color[..]), "at {time}");
+            }
+        }
+        let now = |light: usize, time: f32| {
+            let light = screen.lights[light].at(time);
+            (light.color, light.attenuation[0])
+        };
+        assert_eq!((now(0, 0.0), now(0, 2.0)), (([0.0; 3], 10.0), ([2.0; 3], 2.0)));
+        assert_eq!((now(1, 0.0), now(1, 2.0)), (([1.0; 3], 10.0), ([1.0; 3], 10.0)), "control");
+    }
+
+    /// An edited object's lights go where it went, or away with it, and
+    /// each light's pass still draws that light. The structure's light and
+    /// the loaded lists stay (the control).
+    #[test]
+    fn an_edited_objects_lights_follow_it() {
+        let mut screen = vec![light(), light(), light()];
+        screen[0].owner = Some(7);
+        screen[1].owner = Some(8);
+        let targets = LightTargets { depth: TargetRef::Depth, albedo: TargetRef::Hdr, normal: TargetRef::Hdr };
+        let mut scene = Scene::default();
+        let loaded = ReachLights::build(&mut scene, screen, ReachLightCounts::default(), targets, 1.0, 8);
+        // A quarter turn about +z, then 10 along +x.
+        let turned = ObjectMove([0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 10.0, 0.0, 0.0]);
+        let mut edits = ObjectEdits::default();
+        edits.insert(7, ObjectEdit::Gone);
+        edits.insert(8, ObjectEdit::Moved(turned));
+        let objects = LevelObjects::default();
+        let edited = loaded.edited(None, &objects, &mut scene, &edits);
+        assert_eq!(edited.instances, loaded.instances[1..], "a light keeps its pass");
+        assert_eq!(edited.lights[0].position, [10.0, 0.0, 0.0]);
+        assert_eq!(edited.lights[0].up, [0.0, 1.0, 0.0]);
+        assert_eq!(edited.lights[0].place, Some(ReachLightPlace::new([10.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, -1.0], None, 10.0, ReachLightRank::Preplaced)));
+        assert_eq!(edited.lights[1], loaded.lights[2], "control");
+        let mut inline = vec![simple([1.0, 0.0, 0.0]), simple([1.0, 0.0, 0.0]), simple([1.0, 0.0, 0.0])];
+        inline[0].owner = Some(7);
+        inline[1].owner = Some(8);
+        let loaded = ReachInlineLights::new(inline, 8, HiddenObjects::default());
+        let edited = loaded.edited(None, &objects, &edits);
+        assert_eq!(edited.lights.iter().map(|l| l.position).collect::<Vec<_>>(), [[10.0, 1.0, 0.0], [1.0, 0.0, 0.0]]);
+        assert_eq!(edited.lights.iter().map(|l| l.place.point).collect::<Vec<_>>(), [[10.0, 1.0, 0.0], [1.0, 0.0, 0.0]]);
+        edited.set_view(&View::default());
+        assert_eq!(loaded.constants().count, 2, "the materials read the edited lights");
     }
 
     /// Only a circular spot has a cone (the control: a rectangular spot of
@@ -1096,7 +1671,7 @@ mod tests {
             vertex: wgsl_stage("t", &source, "vs_light"),
             fragment: wgsl_stage("t", &source, "fs_light"),
         };
-        let v = material.values(&MAT4_IDENTITY, [1.0, 2.0, 3.0]);
+        let v = material.values(&material.light, &MAT4_IDENTITY, [1.0, 2.0, 3.0]);
         assert_eq!(v.len(), 16 + 7 * 4);
         assert_eq!(&v[16..20], &[0.0, 0.0, 0.0, 10.0], "position, end");
         assert_eq!(v[23], 0.1, "ratio");
@@ -1104,7 +1679,7 @@ mod tests {
         // Per view: the shared exposure moves every light's colour (the
         // control: the value read before the change).
         material.exposure.store(0.5f32.to_bits(), Ordering::Relaxed);
-        assert_eq!(&material.values(&MAT4_IDENTITY, [1.0, 2.0, 3.0])[32..36], &[0.5, 0.5, 0.5, 1.0], "the view's exposure");
+        assert_eq!(&material.values(&material.light, &MAT4_IDENTITY, [1.0, 2.0, 3.0])[32..36], &[0.5, 0.5, 0.5, 1.0], "the view's exposure");
         assert_eq!(&v[36..40], &[0.5, 2.0, 1.0, 1.0], "frustum and specular");
         assert_eq!(&v[40..43], &[1.0, 2.0, 3.0]);
         assert_eq!(light_state().write_mask[0], 7, "RGB only");
@@ -1121,8 +1696,10 @@ mod tests {
             cone: inline_cone(Some((0.5f32.cos(), 4.0)), 2.0),
             far: [1.0, 5.0],
             fade_out: 100.0,
-            fade_start: 50.0,
             spot: true,
+            owner: None,
+            place: ReachLightPlace::new(position, position, [0.0, 0.0, -1.0], Some(1.0), 5.0, ReachLightRank::Preplaced),
+            live: None,
         }
     }
 
@@ -1133,9 +1710,9 @@ mod tests {
     #[test]
     fn a_simple_light_record_lights_its_beam() {
         let light = simple([0.0, 0.0, 3.0]);
-        let rows = simple_light_rows(&light, 0.5);
+        let rows = simple_light_rows(&light);
         assert_eq!(rows[1], [0.0, 0.0, 1.0, 0.0], "−forward");
-        assert_eq!(rows[2], [1.0, 0.5, 0.25, 0.0], "colour × fade");
+        assert_eq!(rows[2], [2.0, 1.0, 0.5, 0.0], "colour");
         assert_eq!(rows[4], [25.0, 5.0, 0.25, 0.0], "end², end, 1/(end − start)");
         let (lit, to_light) = simple_light_radiance(&rows, [0.0, 0.0, 0.0]).expect("in range");
         assert!(lit[0] > 0.0 && (to_light[2] - 1.0).abs() < 1e-6, "{lit:?}");
@@ -1147,7 +1724,7 @@ mod tests {
         assert_eq!(simple_light_radiance(&flipped, [0.0, 0.0, 0.0]).map(|r| r.0), Some([0.0; 3]), "un-negated forward: the control");
         let mut unset = light;
         unset.far = [0.0, 0.0];
-        assert_eq!(simple_light_rows(&unset, 1.0)[4][1], DEFAULT_SIMPLE_LIGHT_RANGE);
+        assert_eq!(simple_light_rows(&unset)[4][1], DEFAULT_SIMPLE_LIGHT_RANGE);
     }
 
     /// The inline cone ignores the shape (the control: the screen-space rule
@@ -1159,20 +1736,25 @@ mod tests {
         assert_eq!(light_cone(GenericLightType::Spot, GenericLightShape::Rectangle, 1.0, 2.0, 2.0), [-2.0, 1.0, 1.0], "screen-space rule: the control");
     }
 
-    /// At most `min(cap, 8)` lights, nearest first, zero rows after them;
-    /// the view's constants are kept (control: before a view, none).
+    /// The lights of highest priority, up to the cap, of which the shaders
+    /// hold 8, zero rows after them; the view's constants are kept (control:
+    /// before a view, none). Here the farthest light ranks highest. An
+    /// `stli` light past its fade out distance is not listed.
     #[test]
-    fn a_view_takes_the_nearest_eight_or_the_cap() {
-        let lights: Vec<ReachSimpleLight> = (0..12).map(|i| simple([i as f32 * 3.0, 0.0, 0.0])).collect();
-        assert_eq!(simple_lights_for_view(&lights, [0.0; 3], 20).len(), MAX_SIMPLE_LIGHTS);
-        assert_eq!(simple_lights_for_view(&lights, [0.0; 3], 6).iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
-        let inline = ReachInlineLights::new(lights, 6);
+    fn a_view_takes_the_eight_of_highest_priority_or_the_cap() {
+        let mut lights: Vec<ReachSimpleLight> = (0..12).map(|i| tag_simple([i as f32 * 3.0, 0.0, 0.0], 0.6 + i as f32 * 0.03)).collect();
+        lights.push(simple([200.0, 0.0, 0.0]));
+        let view = View::default();
+        let none = HashSet::new();
+        assert_eq!(simple_lights_for_view(&lights, &view, 20, &none, &|_| true).len(), 12);
+        assert_eq!(simple_lights_for_view(&lights, &view, 6, &none, &|_| true), [11, 10, 9, 8, 7, 6]);
+        assert_eq!(ReachInlineLights::new(lights.clone(), 20, HiddenObjects::default()).set_view(&view).count, 8);
+        let inline = ReachInlineLights::new(lights, 6, HiddenObjects::default());
         assert_eq!(inline.constants().count, 0, "no view yet: the control");
-        let view = View { position: [33.0, 0.0, 0.0], ..View::default() };
         let made = inline.set_view(&view);
         assert_eq!(made.count, 6);
         assert_eq!(made.rows.len(), MAX_SIMPLE_LIGHTS * SIMPLE_LIGHT_ROWS);
-        assert_eq!(made.rows[0][0], 33.0, "the nearest first");
+        assert_eq!(made.rows[0][0], 33.0, "the highest first");
         assert_eq!(made.rows[6 * SIMPLE_LIGHT_ROWS], [0.0; 4], "unused lights are zero");
         assert_eq!(*inline.constants(), *made);
     }
@@ -1183,16 +1765,16 @@ mod tests {
     #[test]
     fn a_rerender_light_projects_into_its_map() {
         let light = simple([0.0, 0.0, 3.0]);
-        let c = rerender_constants(&light, 1.0, true);
+        let c = rerender_constants(&light, true);
         assert!(c.shadowing && c.simple.count == 1);
         let p = blam_sim::render::render_view::mat_vec(&c.shadow_projection, [0.0, 0.0, 1.0, 1.0]);
         let (u, v, z) = (p[0] / p[3], p[1] / p[3], p[2] / p[3]);
         assert!((u - 0.5).abs() < 1e-4 && (v - 0.5).abs() < 1e-4 && z > 0.0 && z < 1.0, "{u} {v} {z}");
         let near = blam_sim::render::render_view::mat_vec(&c.shadow_projection, [0.0, 0.0, 2.0, 1.0]);
         assert!(near[2] / near[3] < z, "standard depth grows away from the light");
-        let omni = ReachSimpleLight { spot: false, cone: inline_cone(None, 1.0), ..light };
-        assert!(!rerender_constants(&omni, 1.0, true).shadowing, "omni: the control");
-        assert!(!rerender_constants(&light, 1.0, false).shadowing);
+        let omni = ReachSimpleLight { spot: false, cone: inline_cone(None, 1.0), ..light.clone() };
+        assert!(!rerender_constants(&omni, true).shadowing, "omni: the control");
+        assert!(!rerender_constants(&light, false).shadowing);
         let lights = ReachRerenderLights::new(vec![light, omni], 2, false);
         let stages = lights.stages(&View::default(), TargetRef::Frame(20));
         assert_eq!(stages.iter().map(|(_, s)| s.name).collect::<Vec<_>>(), ["reach rerender light shadow", "reach rerender light", "reach rerender light"]);

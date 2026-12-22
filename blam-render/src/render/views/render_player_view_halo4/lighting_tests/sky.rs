@@ -17,10 +17,11 @@ const SKY_MODEL: &str = r"levels\sway\ca_ascension\ca_sway_acension_sky\ca_sway_
 const BACKDROP: &str = r"levels\sway\ca_ascension\materials\skybox\ca_ascension_skybox_backdrop";
 const CAMERA_FX: &str = r"levels\sway\ca_ascension\post_fx\ca_ascension_camera";
 
-fn backdrop_albedo(
+pub(super) fn backdrop_albedo<T>(
     loaded: &LoadedLevel, scene: &Scene, opaque_sky: &[&PlannedBatch], albedo_draws: &[PlannedBatch],
     view: &View, ray: ([f32; 3], [f32; 3]),
-) -> (f32, [f32; 3], f32) {
+    hit: impl FnOnce(&PlannedBatch, [f32; 3]) -> T,
+) -> (f32, [f32; 3], f32, T) {
     let tags = loaded.source.tags();
     let model = tags.read_tag("render_model", SKY_MODEL).expect("scenario sky render model");
     let source = render_model_geometry(&model, Some(GameId::Halo2Amp)).expect("kit sky geometry");
@@ -102,7 +103,7 @@ fn backdrop_albedo(
     // Kit srf_ca_skybox_gradient.fx: pre-lighting ramp, then multiply by SI.
     let factor = (v.powf(falloff) + offset).clamp(0.0, 1.0);
     let (top, bottom) = (color("top_color"), color("bottom_color"));
-    (v, std::array::from_fn(|i| top[i] + (bottom[i] - top[i]) * factor), intensity)
+    (v, std::array::from_fn(|i| top[i] + (bottom[i] - top[i]) * factor), intensity, hit(draw, point))
 }
 
 /// DX11 normalized, clamp-to-edge sampling: coordinates are measured from
@@ -172,7 +173,9 @@ fn ascension_sky_stack_read_only_diagnostic() {
     eprintln!("Ascension A: sorted sky parts {:?}, ring instances {ring:?}",
         sky_transparents.iter().map(|b| (b.instance, b.part)).collect::<Vec<_>>());
     let ndc = [(SKY[0] as f32 + 0.5) * 2.0 / SIZE[0] as f32 - 1.0, 1.0 - (SKY[1] as f32 + 0.5) * 2.0 / SIZE[1] as f32];
-    let (sky_v, albedo, intensity) = backdrop_albedo(&loaded, &scene, &opaque_sky, batches(ALBEDO.0), &view, camera_ray(&camera, SIZE, ndc));
+    let (sky_v, albedo, intensity, ()) = backdrop_albedo(
+        &loaded, &scene, &opaque_sky, batches(ALBEDO.0), &view, camera_ray(&camera, SIZE, ndc), |_, _| (),
+    );
 
     let tags = loaded.source.tags();
     let camera_fx = tags.read_tag("camera_fx_settings", CAMERA_FX).expect("Ascension camera FX");
@@ -188,10 +191,15 @@ fn ascension_sky_stack_read_only_diagnostic() {
     let lut = StoredTexels::from_tag(&grading, 0).expect("grading volume");
     assert_eq!([lut.width, lut.height, lut.layers], [16; 3]);
 
-    // Keep the same four allocations across the independent producer and
+    // Keep the same allocations across the independent producer and
     // consumer checks, and repeat the screen-fog output as a common control.
     let frame_with_copies = |albedo_at: (&str, bool), hdr_at: [(&str, bool); 3]| {
         let mut frame = frame.clone();
+        // The level's own target count varies with the available passes.
+        // Keep enough simultaneous fog snapshots to cross the retention
+        // limit even on a frame with no light-shaft intermediates.
+        let budget = crate::cache::geometry_cache::FrameBuffers::KEPT_TARGETS;
+        let extra = (budget + 1).saturating_sub(frame.targets.len() + 4);
         let mut copy = |(name, after): (&str, bool), from: TargetRef, format| {
             let stage = frame.stages.iter().position(|s| s.name == name).expect("checkpoint stage");
             let target = TargetRef::Frame(frame.targets.len() as u32);
@@ -205,18 +213,19 @@ fn ascension_sky_stack_read_only_diagnostic() {
         };
         let albedo = copy(albedo_at, ALBEDO_TARGET, wgpu::TextureFormat::Rgba8UnormSrgb);
         let hdr = hdr_at.map(|at| copy(at, TargetRef::Hdr, wgpu::TextureFormat::Rgba16Float));
-        (frame, albedo, hdr)
+        let snapshots: Vec<_> = (0..extra).map(|_| copy(("screen fog", true), TargetRef::Hdr, wgpu::TextureFormat::Rgba16Float)).collect();
+        (frame, albedo, hdr, snapshots)
     };
-    let (early, albedo_input, [static_copy, pre_fog, post_fog]) =
+    let (early, albedo_input, [static_copy, pre_fog, post_fog], snapshots) =
         frame_with_copies((STATIC, false), [(STATIC, true), ("screen fog", false), ("screen fog", true)]);
-    let (late, albedo_output, [fog_repeat, post_sky, post_world]) =
+    let (late, albedo_output, [fog_repeat, post_sky, post_world], repeated) =
         frame_with_copies(("albedo", true), [("screen fog", true), (REACH_SKY_TRANSPARENTS_STAGE, true), ("transparents", true)]);
     let mut caches = ResourceCaches::new(gpu, Budget { limit_bytes: u64::MAX });
     let targets = SceneTargets::new(gpu, SIZE);
     let draw = |frame: &FrameDesc, visible: &VisibleSet, caches: &mut ResourceCaches| {
         let stats = draw_until_ready(gpu, frame, &scene, visible, caches, &view, &targets);
         assert!(stats.draws > 0 && stats.draws_waiting == 0 && stats.pipelines_failed == 0 && stats.missing_textures == 0 && stats.errors.is_empty(), "{stats:?}");
-        // FXAA plus the four checkpoint targets exceed the between-frame
+        // FXAA plus the checkpoint targets exceed the between-frame
         // cache budget. Check every live attachment before any readback
         // can allocate a missing entry and conceal an eviction.
         let layout = frame.targets_for_output(gpu, &targets);
@@ -247,7 +256,11 @@ fn ascension_sky_stack_read_only_diagnostic() {
     let static_alpha = half_to_f32(static_pixels[4 * pixel(SKY) + 3]);
     let expected_hdr = measured_albedo.map(|c| srgb_to_linear(f32::from(c) / 255.0) * intensity * stops.exp2() / (1.4938016 * 8.0));
     let before_fog = hdr_rgb(&hdr_at(&mut caches, pre_fog), SKY);
-    let after_fog = hdr_rgb(&hdr_at(&mut caches, post_fog), SKY);
+    let fog_pixels = hdr_at(&mut caches, post_fog);
+    let after_fog = hdr_rgb(&fog_pixels, SKY);
+    for snapshot in snapshots {
+        assert!(hdr_at(&mut caches, snapshot) == fog_pixels, "evicted or overwritten screen fog snapshot");
+    }
     let hdr = read_back_rgba16f(gpu, &targets.hdr);
     let ldr = read_back_rgba8(gpu, &targets.ldr);
     use crate::render::screen_postprocess_halo4::fxaa;
@@ -273,6 +286,9 @@ fn ascension_sky_stack_read_only_diagnostic() {
     let bloom_pixels = read_back_rgba16f(gpu, &bloom);
 
     draw(&late, &visible.visible, &mut caches);
+    for snapshot in repeated {
+        assert!(hdr_at(&mut caches, snapshot) == fog_pixels, "screen fog snapshot changed on repeat");
+    }
     let produced_albedo = albedo_at(&mut caches, albedo_output);
     eprintln!("  {SKY:?} kit V={sky_v:.6}: albedo expected {expected_albedo:?}, produced {produced_albedo:?}, consumed {measured_albedo:?}");
     eprintln!("  {SKY:?} after static: expected {expected_hdr:?}, actual {static_rgb:?}, self-illumination alpha {static_alpha}");
@@ -297,7 +313,7 @@ fn ascension_sky_stack_read_only_diagnostic() {
     eprintln!("  {SKY:?} pre-composite HDR with/without sky transparents: {:?} / {no_sky_hdr:?}", hdr_rgb(&hdr, SKY));
 
     let remove_ring = |visible: &mut VisibleSet| visible.instances.retain(|(i, _)| !ring.contains(i));
-    // Keep the same four checkpoints on the omission control, too.
+    // Keep the same checkpoints on the omission control, too.
     let mut no_ring = early;
     for stage in &mut no_ring.stages {
         if let Some(own) = stage.view.as_mut().and_then(|v| Arc::make_mut(v).visible.as_mut()) {

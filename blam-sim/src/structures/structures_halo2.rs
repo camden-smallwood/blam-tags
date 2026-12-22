@@ -243,8 +243,8 @@ pub fn structure_bsp_read_halo2_with_stats(
         .collect();
     // The runtime world sphere (the skipped `sizeof(real_point3d)` and
     // `sizeof(real)` at +60 and +72 that the cluster walk tests,
-    // `0x671BE0`): the definition's sphere through the instance's transform
-    // `[inferred: the writer was not read]`.
+    // `0x671BE0`): the definition's sphere through the instance's transform,
+    // as the tag's postprocess fills it in (MCC Sapien `0x5D2570`).
     let mut instances = instances;
     for instance in &mut instances {
         let Some(d) = instance.definition.and_then(|d| definitions.get(usize::from(d))) else { continue };

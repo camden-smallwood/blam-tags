@@ -101,6 +101,7 @@ use crate::rasterizer::hlsl_constant_mapping_gen3::HALF_LENS;
 use crate::rasterizer::hlsl_constant_mapping_gen3::camera_to_world;
 use crate::rasterizer::hlsl_constant_mapping_gen3::view_projection;
 use blam_sim::render_methods::render_method_types::Gen3Value;
+use blam_sim::render::render_active_camo_halo4::H4Camo;
 use crate::render::color_grading_halo4::h4_grading_scale_offset;
 use blam_sim::render::camera_fx_settings_halo4::H4_DARK_MULTIPLIER;
 use blam_sim::render::camera_fx_settings_halo4::H4_FILMIC_CURVE;
@@ -124,6 +125,7 @@ use crate::render::views::object_view::halo3_object_frame;
 use crate::render_methods::render_method_submit_reach::NodeMaps;
 use crate::render::views::object_view_reach::split_by_node_maps;
 use crate::render::views::render_object_view::FramePass;
+use crate::render::views::render_object_view::FrameUniforms;
 use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
@@ -146,7 +148,7 @@ use crate::render::render_mesh::MeshPart;
 use crate::render::render_mesh::PartKind;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render::render_instance::PickId;
-use crate::render::render_scene::Scene;
+use crate::render::render_scene::{ObjectSortPose, Scene};
 use crate::render::render_mesh::SortPoint;
 use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_visibility::VisibleSet;
@@ -720,6 +722,8 @@ pub struct H4ObjectBloom {
 /// quad and its composite, then what the features draw.
 pub struct H4ObjectScene {
     pub scene: Scene,
+    /// The pose the parts' sort points follow, given each bake.
+    sort_pose: Option<Arc<ObjectSortPose>>,
     /// Each object material, with the preview material it draws.
     pub materials: Vec<(usize, Arc<H4Material>)>,
     pub composite: Arc<H4Composite>,
@@ -777,8 +781,9 @@ pub fn h4_object_scene_with(
     let mut notes = Vec::new();
     let mut materials: Vec<(usize, Arc<H4Material>)> = Vec::new();
     let mut by_preview: HashMap<usize, MaterialId> = HashMap::new();
-    // The camo at full (`H4Game::split`'s `camo.draw(1.0, time)`).
-    let camo_draw = if features.camo { frame.preview.h4.camo.as_ref().map(|camo| camo.draw(1.0, frame.time)) } else { None };
+    // The full camo's lit-base split is fixed when building the scene.
+    // Its distortion texture scroll is baked from each frame's time.
+    let camo_draw = if features.camo { frame.preview.h4.camo.as_ref().map(|camo| camo.draw(1.0, 0.0)) } else { None };
     let mut camo_notes = Vec::new();
     // The preview materials built as holograms.
     let mut hologram_materials = Vec::new();
@@ -817,6 +822,8 @@ pub fn h4_object_scene_with(
         }
     }
     let mut parts = Vec::new();
+    // The node each part's sort point follows.
+    let mut sort_nodes = Vec::new();
     let mut left_out = 0;
     for &batch in &frame.visible_batches {
         let Some(batch) = frame.preview.batches.get(batch) else { continue };
@@ -825,15 +832,17 @@ pub fn h4_object_scene_with(
             continue;
         };
         let (blended, hologram) = (materials[material.0 as usize].1.blended(), materials[material.0 as usize].1.is_hologram());
+        // A hologram part draws in the holograms' passes in its order
+        // (`object_holograms::hologram_stages`).
+        let place = batch.sort_position.filter(|_| !hologram);
         parts.push(MeshPart {
             index_start: batch.index_start,
             index_count: batch.index_count,
             material,
             kind: if blended { PartKind::Transparent } else { PartKind::Opaque },
-            // A hologram part draws in the holograms' passes in its order
-            // (`object_holograms::hologram_stages`).
-            sort: if hologram { None } else { batch.sort_position.map(|place| SortPoint { position: place.point, farther: 0.0, plane: None }) },
+            sort: place.map(|place| SortPoint::of_batch(place, None)),
         });
+        sort_nodes.push(place.map(|place| place.node));
     }
     if left_out > 0 {
         notes.push(format!("{left_out} visible batches have no Halo 4 material and are left out"));
@@ -978,6 +987,7 @@ pub fn h4_object_scene_with(
     });
 
     let mut scene = Scene { meshes, instances, objects: Vec::new(), materials: scene_materials, constants: Default::default(), bounds, moving: Default::default() };
+    let sort_pose = scene.pose_sort_points(0, sort_nodes, frame.bones.clone());
 
     // The shield: its own mesh of the parts that take it.
     let shield = if features.shield { H4ObjectShield::new(&crate::host::loader(shaders.host(), source), frame, shaders, depth, MaterialId(scene.materials.len() as u32), &mut notes) } else { None };
@@ -1033,7 +1043,7 @@ pub fn h4_object_scene_with(
         notes.push(format!("holograms: none drawn ({} hologram materials built)", hologram_materials.len()));
     }
 
-    Ok(H4ObjectScene { scene, materials, composite, notes, features, lights, shadow, bloom, shield, particles, strips, trails, flares, holograms, camo, hides_object, extra, cloth })
+    Ok(H4ObjectScene { scene, sort_pose, materials, composite, notes, features, lights, shadow, bloom, shield, particles, strips, trails, flares, holograms, camo, hides_object, extra, cloth })
 }
 
 /// `new` inserted into `stages` right after the stage named `after` (at the
@@ -1169,8 +1179,12 @@ impl H4ObjectScene {
     /// The flares' resolve, encoded just before their stage (FL-CORE's
     /// `ObjectDraw::frame_passes`).
     pub fn frame_passes(&self, background: [f32; 3]) -> Vec<(usize, Arc<dyn FramePass>)> {
+        if self.flares.is_none() { return Vec::new(); }
+        self.passes_for_frame(&self.frame_desc(background))
+    }
+
+    pub(super) fn passes_for_frame(&self, desc: &FrameDesc) -> Vec<(usize, Arc<dyn FramePass>)> {
         let Some(flares) = &self.flares else { return Vec::new() };
-        let desc = self.frame_desc(background);
         let at = desc.stages.iter().position(|stage| stage.name == FLARE_STAGE).unwrap_or(desc.stages.len());
         vec![(at, flares.resolve_pass())]
     }
@@ -1183,14 +1197,32 @@ impl H4ObjectScene {
     /// shadow's pose and camera, the shield's values, the particles run to
     /// the frame's time, the light volumes' and tracers' draws.
     pub fn bake(&self, frame: &ModelGpuFrame, size: [u32; 2]) {
+        if let Some(pose) = &self.sort_pose {
+            pose.bake(frame.bones.clone());
+        }
         let pixels = size;
         let size = size.map(|side| side as i32);
         let pose = frame.bones.as_deref().cloned().unwrap_or_default();
         let node = h4_hologram_node(frame);
-        let camo = self.camo.as_ref().map(|camo| camo_globals(&camo.draw, pixels));
+        let camo = self.camo.as_ref().and(frame.preview.h4.camo.as_deref())
+            .map(|camo| object_camo_globals(camo, frame.time, pixels));
+        let reuse = self.materials.len() > 1 && !crate::render::render::frame_caches_off("campaign_object_view");
+        let camera = || (view_projection(&frame.camera), camera_to_world(frame));
+        let shared_camera = reuse.then(camera);
+        let mut frame_uniforms = FrameUniforms::new(reuse && frame.light_follows_camera);
         for (index, material) in &self.materials {
-            let mut globals: HashMap<String, Gen3Value> =
-                material.uniform_names().into_iter().filter_map(|name| h4_frame_values(frame, name, size, 0.0).map(|value| (name.to_owned(), value))).collect();
+            let mut globals: HashMap<String, Gen3Value> = material
+                .uniform_names()
+                .into_iter()
+                .filter_map(|name| {
+                    let resolve = |name: &str| h4_frame_values(frame, name, size, 0.0);
+                    let value = match name {
+                        "ps_lighting_constants" => frame_uniforms.value(name, resolve),
+                        _ => resolve(name),
+                    };
+                    value.map(|value| (name.to_owned(), value))
+                })
+                .collect();
             // `lit_values` sets the shadowed floor after the self shadow,
             // which the holograms draw before.
             if self.shadow.is_some() && !material.is_hologram() {
@@ -1200,9 +1232,10 @@ impl H4ObjectScene {
             for (name, value) in camo.iter().flatten() {
                 globals.insert((*name).to_owned(), value.clone());
             }
+            let (view_projection, camera_to_world) = shared_camera.unwrap_or_else(camera);
             material.set_object(H4ObjectValues {
-                view_projection: view_projection(&frame.camera),
-                camera_to_world: camera_to_world(frame),
+                view_projection,
+                camera_to_world,
                 pose: pose.clone(),
                 transform: None,
                 globals,
@@ -1241,9 +1274,32 @@ impl H4ObjectScene {
     }
 }
 
+fn object_camo_globals(camo: &H4Camo, time: f32, size: [u32; 2]) -> [(&'static str, Gen3Value); 4] {
+    camo_globals(&camo.draw(1.0, time), size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_camo_globals_scroll_with_the_current_frame_time() {
+        use blam_sim::tag_files::test_kits::{kit_loader, kit_source};
+        use blam_tags::game::GameId;
+
+        let Some(source) = kit_source(GameId::Halo4) else { return };
+        let camo = H4Camo::read(&kit_loader(&source)).expect("globals' active camo");
+        let size = [640, 480];
+        let first = object_camo_globals(&camo, 0.0, size);
+        let later = object_camo_globals(&camo, 100.0, size);
+        let (name, Gen3Value::Floats(initial_transform)) = &first[1] else { panic!("camo texture transform") };
+        let (_, Gen3Value::Floats(later_transform)) = &later[1] else { panic!("camo texture transform") };
+        assert_eq!(*name, "ps_distortionTextureTransform");
+        assert_eq!(&initial_transform[2..], &[0.0, 0.0]);
+        assert!((later_transform[2] - 1.0).abs() < 1e-5, "{later_transform:?}");
+        assert_eq!(initial_transform[..2], later_transform[..2]);
+        assert_eq!((&first[..1], &first[2..]), (&later[..1], &later[2..]));
+    }
 
     /// Halo 3's order with Halo 4's entries, the albedo decals right after
     /// the albedo (`render_albedo` ends with them), the fringe after the

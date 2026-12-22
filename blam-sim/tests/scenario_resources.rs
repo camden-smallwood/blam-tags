@@ -37,6 +37,30 @@ fn reference(tag: &mut TagFile, path: &str, group: [u8; 4], name: &str) {
     set(tag, path, TagFieldData::TagReference(value));
 }
 
+#[test]
+fn halo4_lighting_reference_changes_follow_the_first_supplying_layer() {
+    for game in [GameId::Halo4, GameId::Halo2Amp] {
+        for (field, group) in [("atmosphere globals", *b"atgf"), ("camera effects", *b"cfxs")] {
+            let load = |parent: Option<&str>, child: &str| {
+                let mut root = empty(game, "scenario");
+                if let Some(name) = parent {
+                    reference(&mut root, field, group, name);
+                }
+                add(&mut root, "child scenarios");
+                reference(&mut root, "child scenarios[0]/tag", *b"scnr", "layer");
+                let mut layer = empty(game, "scenario");
+                reference(&mut layer, field, group, child);
+                let provider = BackendTags::documents_only(game)
+                    .with_document("scenario", "root", root)
+                    .with_document("scenario", "layer", layer);
+                scenario_load(&provider, "root").unwrap()
+            };
+            assert_eq!(level_data_change(&load(None, "first"), &load(None, "second")), Some(field));
+            assert_eq!(level_data_change(&load(Some("top"), "first"), &load(Some("top"), "second")), None);
+        }
+    }
+}
+
 fn bsp(tag: &mut TagFile, block: &str, name: &str) {
     let i = add(tag, block);
     reference(tag, &format!("{block}[{i}]/structure bsp"), *b"sbsp", name);

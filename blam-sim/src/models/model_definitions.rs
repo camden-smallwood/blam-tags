@@ -228,6 +228,7 @@ pub fn model_object(
     model.lod_model = append_lod_model(model_tag, loader, &mut model);
     model.imposter = crate::models::imposter_models_reach::append_imposter(model_tag, loader, &mut model);
     crate::models::model_definitions_halo2::add_overlay_shaders(model_tag, &mut model);
+    model.h2.region_sort_orders = crate::models::model_definitions_halo2::region_sort_orders(model_tag);
     model.instances.variants = read_variant_instances(model_tag, &model.instances.names, rules.none_instance_takes_all);
     Ok(crate::models::models::LoadedObject::new(render_path.to_owned(), model, read_model_variants(model_tag)))
 }

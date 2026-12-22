@@ -25,7 +25,10 @@ use crate::objects::object_attachments::ObjectAttachment;
 use crate::objects::object_attachments::Placement;
 use crate::objects::object_attachments::read_attached_lights;
 use crate::objects::object_markers::MarkerFrame;
+use crate::objects::light_locations::{LightOwner, LightSearch};
+use blam_tags::math::real_math::BoundingSphere;
 use blam_tags::math::real_math::cross;
+use blam_tags::math::real_math::plus_scaled;
 use blam_tags::math::real_math::unit_unless_under_micro;
 
 pub const SMALLEST: f32 = 1e-4;
@@ -122,6 +125,7 @@ pub struct H4LightTag {
     /// `Lens Flare` (definition `+416`, `light_submit_lens_flares`).
     pub lens_flare: Option<String>,
     pub never_priority_cull: bool,
+    pub shadow_casting: bool,
 }
 
 pub fn read_rgb(holder: TagStruct<'_>, name: &str) -> [f32; 3] {
@@ -164,6 +168,7 @@ pub fn read_light_tag(reader: &TagLoader, path: &str) -> Option<H4LightTag> {
         always_on_for_weapon: flagged("always on for weapon"),
         lens_flare: root.read_tag_ref_path("Lens Flare").filter(|path| !path.is_empty()),
         never_priority_cull: flagged("never priority cull"),
+        shadow_casting: flagged("shadow casting"),
     })
 }
 
@@ -438,28 +443,52 @@ impl H4Light {
     /// `Distance Attenuation End`; a spot's cone of its `Inner Cone Angle`
     /// (the angle that code reads, definition `+120`), as long as the end
     /// plus the `Distance Attenuation Start` (its apex that far behind, which
-    /// the centre does not step back by): under 180° the sphere through the
-    /// far rim, from 90° on `sin(a/2)·length` about `cos(a/2)·length` along.
-    pub fn bounds(&self, time: f32) -> blam_tags::math::real_math::BoundingSphere {
-        use blam_tags::math::real_math::BoundingSphere;
+    /// the centre does not step back by; `cone_sphere`).
+    pub fn bounds(&self, time: f32) -> BoundingSphere {
         let tag = &*self.tag;
-        let end = tag.end.evaluate(time, ATTACHED_CREATION_TICK, 1.0);
-        let forward = unit_unless_under_micro(self.forward);
+        let end = self.end(time);
         if tag.kind != H4LightKind::Spot {
             return BoundingSphere { center: self.position, radius: end };
         }
         let angle = 2.0 * (tag.inner.to_radians() * 0.5).tan().atan();
-        let length = end + tag.start;
-        let (radius, along) = if angle >= PI {
-            (length, 0.0)
-        } else if angle >= PI * 0.5 {
-            ((angle * 0.5).sin() * length, (angle * 0.5).cos() * length)
-        } else {
-            let rim = length / (2.0 * (angle * 0.5).cos());
-            (rim, rim)
-        };
-        BoundingSphere { center: std::array::from_fn(|k| self.position[k] + forward[k] * along), radius }
+        cone_sphere(self.position, unit_unless_under_micro(self.forward), angle, end + tag.start)
     }
+
+    /// Its `Distance Attenuation End` at game seconds `time`.
+    fn end(&self, time: f32) -> f32 {
+        self.tag.end.evaluate(time, ATTACHED_CREATION_TICK, 1.0)
+    }
+
+    /// Where the light is looked for at game seconds `time` (Sapien
+    /// `0x1412FB0C0`): at its position, else, casting no shadow, where its
+    /// object `owner` is, else its attenuation end past its bounds' centre.
+    pub fn search(&self, time: f32, owner: Option<LightOwner>) -> LightSearch {
+        let bounds = self.bounds(time);
+        LightSearch {
+            point: self.position,
+            bounds,
+            falls_back: !self.tag.shadow_casting,
+            owner,
+            end: Some(plus_scaled(bounds.center, unit_unless_under_micro(self.forward), self.end(time))),
+        }
+    }
+}
+
+/// The bounding sphere of a cone of full angle `angle`, `length` long from
+/// `position` along the unit `forward` (Halo 4 Sapien `0x1412FC250`): under
+/// 90° the sphere through the far rim and the apex, under 180° the one round
+/// the far rim, else a sphere of the length about the apex.
+pub(crate) fn cone_sphere(position: [f32; 3], forward: [f32; 3], angle: f32, length: f32) -> BoundingSphere {
+    let (sine, cosine) = (angle * 0.5).sin_cos();
+    let (radius, along) = if angle >= PI {
+        (length, 0.0)
+    } else if angle >= PI * 0.5 {
+        (sine * length, cosine * length)
+    } else {
+        let rim = length / (2.0 * cosine);
+        (rim, rim)
+    };
+    BoundingSphere { center: plus_scaled(position, forward, along), radius }
 }
 
 /// `MidnightLightFromDefinition` (X360 0x83AE3488, MCC 0x1408DD5A0) and
@@ -817,7 +846,7 @@ attached!(H4Light, H4CheapLight);
 // What a Halo 4 level's objects light at rest: from Baboon's
 // next/games/halo4/{attached_lights, lights} (engine halves).
 
-use crate::devices::devices::{DeviceAnimation, DeviceFunctions};
+use crate::objects::object_functions::live::{EffectRuns, Live, NamedFunctions, Shown};
 use crate::objects::object_types::object_type_from_group_tag;
 use crate::objects::lights::OBJECT_FUNCTION_TIME;
 use crate::objects::object_lights_reach::{AttachedLightCounts, attachment_markers, world_frame};
@@ -897,35 +926,30 @@ pub fn gobo_rows(light: &Halo4DynamicLight) -> [[f32; 4]; 3] {
     [row(up, x, gobo.offset[0]), row(left, y, gobo.offset[1]), [forward[0], forward[1], forward[2], 0.0]]
 }
 
-/// How a turning gear's attached light shines at a scene time (none: dark
-/// then).
-pub type H4Relight = std::sync::Arc<dyn Fn(f32) -> Option<H4LitLight> + Send + Sync>;
+/// How a light shines at a time on the level's clock (none: dark then).
+pub type H4Relight = Live<Option<H4LitLight>>;
 
-/// An attached light of a turning gear ([`h4_attached_lights`]): the light
-/// at its scale's full value (what its pass is built from: whether it adds
-/// or takes away) and how it shines on the clock.
-pub struct H4TurningLight {
-    pub built: H4LitLight,
-    pub relight: H4Relight,
+/// A light an object attaches ([`h4_attached_lights`]).
+#[derive(Debug, Clone)]
+pub struct H4AttachedLight {
+    /// The object it goes with (its index in [`LevelObjects::objects`]).
+    pub object: u32,
+    pub light: Shown<H4LitLight>,
+    /// Where the level looks for it. None for a cheap light: its object
+    /// submits it and no cluster lists it.
+    pub search: Option<LightSearch>,
 }
 
-/// Every attached light of `objects` that shines at rest (module doc), and
-/// apart from them every attached light of a turning gear (`turning`, by
-/// object index: Baboon's `halo3_device_poses`), lit per
-/// frame from the gear's function values at its position then: the game
+/// Every attached light of `objects` that ever shines (module doc). The game
 /// updates its objects' attachments each tick (`attachments_update`, and
 /// `light_update_state` scales the intensity by the scale's value each
-/// update), so a light whose scale follows the gear's `position` shines
-/// and dims as it turns. Its place stays the marker's at rest
-/// `[not followed: the marker riding the turning node]`.
-pub fn h4_attached_lights(
-    objects: &LevelObjects,
-    reader: &TagLoader,
-    turning: &[Option<std::sync::Arc<DeviceAnimation>>],
-) -> (Vec<H4LitLight>, Vec<H4TurningLight>, AttachedLightCounts) {
+/// update), so a light whose scale follows a gear's `position` shines and
+/// dims as it turns. Its place stays the marker's at rest
+/// `[not followed: the marker riding the turning node]`. The counts are the
+/// still's.
+pub fn h4_attached_lights(objects: &LevelObjects, reader: &TagLoader) -> (Vec<H4AttachedLight>, AttachedLightCounts) {
     let mut counts = AttachedLightCounts::default();
     let mut out = Vec::new();
-    let mut turning_out = Vec::new();
     for (index, object) in objects.objects.iter().enumerate() {
         let Some(definition) = objects.definition_of(index) else { continue };
         let Some(group) = definition.tag.group.map(u32::to_be_bytes).filter(|&tag| object_type_from_group_tag(blam_tags::game::GameId::Halo4, tag).is_some()) else { continue };
@@ -934,54 +958,32 @@ pub fn h4_attached_lights(
         let markers = attachment_markers(objects, index, &tag);
         let loose_weapon = object.kind == ObjectType::Weapon && object.parent.is_none();
         let (lights, cheap) = read_h4_lights(reader, &tag, 0, &markers, world_frame, loose_weapon);
-        let gear = turning.get(index).cloned().flatten().zip(DeviceFunctions::of(objects, index));
-        for light in lights {
+        let mut add = |scale: &str, light: Option<Shown<H4LitLight>>, search: Option<LightSearch>| {
             counts.placed += 1;
-            if let Some((animation, device)) = &gear {
-                if let Some(turning) = turning_light(&light, object.change_colors, std::sync::Arc::clone(animation), device.clone()) {
-                    turning_out.push(turning);
-                }
-                continue;
+            if light.as_ref().is_some_and(Shown::in_a_still) {
+                counts.shine(scale);
+            } else {
+                counts.darken(scale);
             }
-            let wanted: Vec<String> = light.inputs().filter(|n| !n.is_empty()).map(str::to_owned).collect();
-            let values = objects.function_values_at_rest(index, &wanted, OBJECT_FUNCTION_TIME);
-            // Lit from its own place, so no camera fade (module doc): the
-            // marker the light sits on is the one whose place `lit` gives
-            // back as the light's.
-            let at_own_place = markers.iter().find_map(|marker| {
-                light
-                    .lit(Some(&values), &object.change_colors, None, OBJECT_FUNCTION_TIME, marker.position)
-                    .filter(|lit| (0..3).all(|k| (lit.position[k] - marker.position[k]).abs() < 1e-4))
-            });
-            let scale = light.inputs().next().unwrap_or_default().to_owned();
-            match at_own_place {
-                Some(lit) => {
-                    counts.shine(&scale);
-                    out.push(lit);
-                }
-                None => counts.darken(&scale),
-            }
+            out.extend(light.map(|light| H4AttachedLight { object: index as u32, light, search }));
+        };
+        for light in lights {
+            let functions = NamedFunctions::of(objects, index, light.inputs());
+            add(&light.scale_by, light_shown(&light, object.change_colors, functions), Some(light.search(OBJECT_FUNCTION_TIME, objects.light_owner(index))));
         }
         // `render_object_attachments`' cheap lights (X360 0x82AD1AE8): drawn
-        // while the scale (times the secondary) is on, at the still's time.
+        // while the scale (times the secondary) is on.
         for light in cheap {
-            counts.placed += 1;
-            let wanted: Vec<String> = light.inputs().filter(|n| !n.is_empty()).map(str::to_owned).collect();
-            let values = objects.function_values_at_rest(index, &wanted, OBJECT_FUNCTION_TIME);
-            let scale = light.inputs().next().unwrap_or_default().to_owned();
-            match light.lit(Some(&values), &object.change_colors, None, OBJECT_FUNCTION_TIME) {
-                Some(lit) => {
-                    counts.shine(&scale);
-                    out.push(lit);
-                }
-                None => counts.darken(&scale),
-            }
+            let functions = NamedFunctions::of(objects, index, light.inputs());
+            let (scale, change_colors) = (light.scale_by.clone(), object.change_colors);
+            let shown = Shown::of(functions, light.animates(), move |values, time| light.lit(Some(values), &change_colors, None, OBJECT_FUNCTION_TIME + time));
+            add(&scale, shown, None);
         }
     }
-    (out, turning_out, counts)
+    (out, counts)
 }
 
-/// The flares of the `light`s `objects` attach, at rest, as Halo 4's
+/// The flares of the `light`s `objects` attach, as Halo 4's
 /// `light_submit_lens_flares` (halo4_tag_test 0x140E607A0, per light of the
 /// view's visible-light list, `c_lights_view::submit_attachments`
 /// 0x1408B0100) submits them: Reach's rule
@@ -998,6 +1000,7 @@ pub fn h4_attached_lights(
 /// and Halo 4's fixed priority (near 5, far 0; 0x140E5EC90).
 pub fn h4_object_light_flares(objects: &LevelObjects, reader: &TagLoader) -> Vec<crate::objects::object_lights_reach::ObjectLightFlare> {
     use crate::objects::object_lights_reach::{ObjectLightFlare, attachment_scale};
+    use crate::render::render_lens_flares::FLARE_OFF;
     use crate::render::render_lens_flares_reach::{HALO4_PRIORITY, ListedLight};
     let mut out = Vec::new();
     for (index, object) in objects.objects.iter().enumerate() {
@@ -1009,12 +1012,12 @@ pub fn h4_object_light_flares(objects: &LevelObjects, reader: &TagLoader) -> Vec
         let (lights, _) = read_h4_lights(reader, &tag, 0, &markers, world_frame, loose_weapon);
         for (light_index, light) in lights.iter().enumerate() {
             let Some(lens_flare) = &light.tag.lens_flare else { continue };
-            let wanted: Vec<String> = light.inputs().filter(|n| !n.is_empty()).map(str::to_owned).collect();
-            let values = objects.function_values_at_rest(index, &wanted, OBJECT_FUNCTION_TIME);
-            let Some(color) = light.datum_color(Some(&values), &object.change_colors, OBJECT_FUNCTION_TIME) else { continue };
-            if color.iter().map(|c| c.abs()).sum::<f32>() <= SMALLEST {
-                continue;
-            }
+            let (shining, change_colors) = (light.clone(), object.change_colors);
+            let shown = Shown::of(NamedFunctions::of(objects, index, light.inputs()), light.animates(), move |values, time| {
+                let color = shining.datum_color(Some(values), &change_colors, OBJECT_FUNCTION_TIME + time).filter(|&color| !too_dark(color))?;
+                Some((color, attachment_scale(Some(values), &shining.scale_by)))
+            });
+            let Some(((color, scale), live)) = shown.map(|shown| shown.or_off(FLARE_OFF)) else { continue };
             let Some(first) = crate::objects::object_attachments::placed_at_markers(&markers, &light.marker, &world_frame).into_iter().next() else { continue };
             let sphere = light.bounds(OBJECT_FUNCTION_TIME);
             if sphere.radius <= SMALLEST {
@@ -1027,36 +1030,25 @@ pub fn h4_object_light_flares(objects: &LevelObjects, reader: &TagLoader) -> Vec
                 position: first.place.position,
                 forward: unit_unless_under_micro(first.place.axes[0]),
                 color,
-                scale: attachment_scale(Some(&values), &light.scale_by),
+                scale,
+                live,
                 listed: ListedLight { sphere, priority: (!light.tag.never_priority_cull).then_some(HALO4_PRIORITY) },
+                search: Some(light.search(OBJECT_FUNCTION_TIME, objects.light_owner(index))),
             });
         }
     }
     out
 }
 
-/// `light` of a turning gear lit on the clock: at scene time `t` from the
-/// gear's values at its position then ([`DeviceFunctions::values_at`],
-/// `H4Light::lit` at its own place), built from its light at its scale's
-/// full value; none for a light that is dark even then.
-pub fn turning_light(light: &H4Light, change_colors: [[f32; 3]; 4], animation: std::sync::Arc<DeviceAnimation>, device: DeviceFunctions) -> Option<H4TurningLight> {
-    let eye = light.position;
-    let scale = light.inputs().next().unwrap_or_default().to_owned();
-    let mut full = device.values_at(0.0, OBJECT_FUNCTION_TIME);
-    if !scale.is_empty() {
-        full.insert(scale, 1.0);
-    }
-    let built = light.lit(Some(&full), &change_colors, None, OBJECT_FUNCTION_TIME, eye)?;
+/// `light` as it shines by its object's `functions`, lit from its own place,
+/// so with no camera fade (module doc).
+pub fn light_shown(light: &H4Light, change_colors: [[f32; 3]; 4], functions: NamedFunctions) -> Option<Shown<H4LitLight>> {
     let light = light.clone();
-    let relight: H4Relight = std::sync::Arc::new(move |time: f32| {
-        let values = device.values_at(animation.position_at(time), OBJECT_FUNCTION_TIME);
-        light.lit(Some(&values), &change_colors, None, OBJECT_FUNCTION_TIME, eye)
-    });
-    Some(H4TurningLight { built, relight })
+    Shown::of(functions, light.animates(), move |values, time| light.lit(Some(values), &change_colors, None, OBJECT_FUNCTION_TIME + time, light.position))
 }
 
 /// The cheap lights (`gldf` parts) every started effect of a Halo 4 level
-/// draws at rest, each with its camera fades: `EffectsSubmitCheapParts` (X360
+/// draws, each with its camera fades: `EffectsSubmitCheapParts` (X360
 /// 0x82F0B0D8) walks every live effect each frame and, for each event whose
 /// part is a `ligh`, `gldf` or `cpem`, calls `EffectsSubmitCheapAttachment`
 /// (0x82F0A568); the `gldf` case, while the event lasts (`*(event + 0x18) >
@@ -1070,86 +1062,113 @@ pub fn turning_light(light: &H4Light, change_colors: [[f32; 3]; 4], animation: s
 /// spawn's stand-in object at the flag, its scales A and B 1 as
 /// `effect_creation_data_initialize` sets them). Not ported: the effect's
 /// runtime flag 29, which skips its cheap lights and is not set at rest
-/// `[inferred]`.
+/// `[inferred]`. Each light comes with its host's object ([`effect_hosts`]).
 pub fn h4_effect_cheap_lights(
     objects: &LevelObjects,
     flags: &[&crate::scenario::scenario_level_assembly_halo4::Halo4AttachedAtFlag],
     reader: &TagLoader,
     definitions: &std::path::Path,
-) -> Vec<(H4LitLight, [f32; 3])> {
+) -> Vec<(Option<u32>, Shown<H4LitLight>, [f32; 3])> {
     let mut out = Vec::new();
-    effect_hosts(objects, flags, reader, definitions, &mut |reader, tag, markers, scale_of, to_world| {
-        effect_cheap_parts(reader, tag, markers, scale_of, &mut |mut light, fades| {
-            if let Some(to_world) = to_world {
-                light.position = blam_tags::math::matrix_math::transform_point(to_world, light.position);
-            }
-            out.push((light, fades));
+    effect_hosts(objects, flags, reader, definitions, &mut |host| {
+        effect_parts_lasting(host, reader, *b"gldf", &mut |part, runs, place| {
+            let Some(light) = read_cheap_light(reader, &part.path) else { return };
+            let position = host.to_world.map_or(place.position, |to_world| blam_tags::math::matrix_math::transform_point(to_world, place.position));
+            let (fades, runs, times, event, scale_by) = (light.fades, runs.clone(), Arc::clone(&part.times), part.event, part.effect.scale_by.clone());
+            // `function input`: the age, else the effect's scale A or B (an
+            // attachment's primary and secondary scale; 1 at a flag).
+            let shown = Shown::of(host.functions([&part.effect.scale_by]), true, move |values, time| {
+                let age = runs.event_age(&times, event, time)?;
+                light.lit_at(if light.reads_age() { age } else { object_value(Some(values), &scale_by) }, position)
+            });
+            out.extend(shown.map(|shown| (host.object, shown, fades)));
         });
     });
     out
 }
 
 /// The marker lights (`ligh` parts) every started effect of a Halo 4 level
-/// draws at rest: `EffectsSubmitCheapAttachment`'s `ligh` case (X360
+/// draws: `EffectsSubmitCheapAttachment`'s `ligh` case (X360
 /// 0x82F0A568, MCC 0x14036B960), unless the effect's runtime flag 29 is set
 /// (not set at rest `[inferred]`, as the cheap lights), while the event
 /// lasts, one per location instance of the part at its part-to-world frame
-/// ([`H4MarkerLight::lit_at`] at the
-/// still's game time). The effects are [`h4_effect_cheap_lights`]'.
+/// ([`H4MarkerLight::lit_at`] at the game's time). The effects, and the
+/// objects the lights come with, are [`h4_effect_cheap_lights`]'.
 pub fn h4_effect_marker_lights(
     objects: &LevelObjects,
     flags: &[&crate::scenario::scenario_level_assembly_halo4::Halo4AttachedAtFlag],
     reader: &TagLoader,
     definitions: &std::path::Path,
-) -> Vec<H4LitLight> {
+) -> Vec<(Option<u32>, Shown<H4LitLight>)> {
     use blam_tags::math::matrix_math::transform_point;
     use blam_tags::math::matrix_math::transform_vector;
     let mut out = Vec::new();
-    effect_hosts(objects, flags, reader, definitions, &mut |reader, tag, markers, scale_of, to_world| {
-        effect_parts_lasting(reader, tag, markers, scale_of, *b"ligh", &mut |part, _, place| {
-            let Some(light) = crate::objects::object_lights_halo4::read_marker_light(reader, &part.path) else { return };
+    effect_hosts(objects, flags, reader, definitions, &mut |host| {
+        effect_parts_lasting(host, reader, *b"ligh", &mut |part, runs, place| {
+            let Some(light) = read_marker_light(reader, &part.path) else { return };
             let (mut position, mut forward, mut up) = (place.position, place.axes[0], place.axes[2]);
-            if let Some(to_world) = to_world {
+            if let Some(to_world) = host.to_world {
                 position = transform_point(to_world, position);
                 forward = transform_vector(to_world, forward);
                 up = transform_vector(to_world, up);
             }
-            out.extend(light.lit_at(OBJECT_FUNCTION_TIME, position, forward, up));
+            let (runs, times, event) = (runs.clone(), Arc::clone(&part.times), part.event);
+            let shown = Shown::of(NamedFunctions::default(), true, move |_, time| {
+                runs.event_age(&times, event, time)?;
+                light.lit_at(OBJECT_FUNCTION_TIME + time, position, forward, up)
+            });
+            out.extend(shown.map(|shown| (host.object, shown)));
         });
     });
     out
 }
 
-/// The hosts of a level's started effects at rest: each object's started
-/// attachments (`attachments_update`: while the primary scale is unset or
-/// on), and each `structure_meta` flag's effect on its spawn's stand-in
-/// object at the flag. `visit` takes the host's tag, its effect markers,
-/// its function values at rest (an attachment's scales; the flag effect's
-/// scales A and B, 1 as `effect_creation_data_initialize` sets them), and
-/// a flag's frame (objects' markers are in the world already).
-#[allow(clippy::type_complexity)]
+/// What a level's effects start on ([`effect_hosts`]).
+pub struct EffectHost<'a> {
+    objects: &'a LevelObjects,
+    /// Its index in [`LevelObjects::objects`]; none for a `structure_meta`
+    /// flag, whose effect is on its spawn's stand-in object.
+    pub object: Option<u32>,
+    pub tag: &'a TagFile,
+    /// Its effects' markers: an object's in the world already, a flag's in
+    /// its frame [`Self::to_world`].
+    pub markers: &'a [RenderModelPreviewMarker],
+    pub to_world: Option<&'a [f32; 12]>,
+}
+
+impl EffectHost<'_> {
+    /// When it runs the effect whose primary scale is `scale`; none where it
+    /// never does. A flag's always runs.
+    pub fn runs(&self, scale: &str) -> Option<EffectRuns> {
+        self.object.map_or_else(|| Some(EffectRuns::default()), |object| EffectRuns::of(self.objects, object as usize, scale))
+    }
+
+    /// Its functions `names`: a flag effect's scales A and B are 1, as
+    /// `effect_creation_data_initialize` sets them.
+    pub fn functions(&self, names: impl IntoIterator<Item = impl AsRef<str>>) -> NamedFunctions {
+        match self.object {
+            Some(object) => NamedFunctions::of(self.objects, object as usize, names),
+            None => NamedFunctions::holding(names, 1.0),
+        }
+    }
+}
+
+/// The hosts of a level's effects: each object, and each `structure_meta`
+/// flag's stand-in object at the flag.
 pub fn effect_hosts(
     objects: &LevelObjects,
     flags: &[&crate::scenario::scenario_level_assembly_halo4::Halo4AttachedAtFlag],
     reader: &TagLoader,
     definitions: &std::path::Path,
-    visit: &mut dyn FnMut(&TagLoader, &blam_tags::TagFile, &[crate::models::render_model_markers::RenderModelPreviewMarker], &dyn Fn(&str) -> f32, Option<&[f32; 12]>),
+    visit: &mut dyn FnMut(&EffectHost<'_>),
 ) {
-    use crate::objects::object_functions::object_value;
     use crate::objects::object_lights_reach::effect_markers;
     for index in 0..objects.objects.len() {
         let Some(definition) = objects.definition_of(index) else { continue };
         let Some(group) = definition.tag.group.map(u32::to_be_bytes).filter(|&tag| object_type_from_group_tag(blam_tags::game::GameId::Halo4, tag).is_some()) else { continue };
         let Ok(tag) = reader.load(&definition.tag.path, crate::tag_files::reference_group_name(&definition.tag), group) else { continue };
         let markers = effect_markers(objects, index, &tag, reader);
-        let scale_of = |name: &str| {
-            if name.is_empty() {
-                return 1.0;
-            }
-            let values = objects.function_values_at_rest(index, &[name.to_owned()], OBJECT_FUNCTION_TIME);
-            object_value(Some(&values), name)
-        };
-        visit(reader, &tag, &markers, &scale_of, None);
+        visit(&EffectHost { objects, object: Some(index as u32), tag: &tag, markers: &markers, to_world: None });
     }
     for flag in flags {
         let path = flag.tag.path.as_str();
@@ -1160,67 +1179,38 @@ pub fn effect_hosts(
             .collect();
         let markers = crate::scenario::structure_meta_halo4::flag_markers(&names);
         let to_world = crate::scenario::structure_meta_halo4::flag_transform(flag.position, flag.facing);
-        let scale_of = |_: &str| 1.0;
-        visit(reader, &object, &markers, &scale_of, Some(&to_world));
+        visit(&EffectHost { objects, object: None, tag: &object, markers: &markers, to_world: Some(&to_world) });
     }
 }
 
-/// [`h4_effect_cheap_lights`] for one object (or a flag's stand-in) `tag`
-/// whose effect locations are among `markers`, `scale_of` its function
-/// values at rest (an attachment's primary scale; the effect's scales A and
-/// B): `found` takes each lit light (placed among `markers`) and its fades.
-fn effect_cheap_parts(
-    reader: &TagLoader,
-    tag: &blam_tags::TagFile,
-    markers: &[crate::models::render_model_markers::RenderModelPreviewMarker],
-    scale_of: &dyn Fn(&str) -> f32,
-    found: &mut dyn FnMut(H4LitLight, [f32; 3]),
-) {
-    effect_parts_lasting(reader, tag, markers, scale_of, *b"gldf", &mut |part, age, place| {
-        let Some(light) = crate::objects::object_lights_halo4::read_cheap_light(reader, &part.path) else { return };
-        // `function input`: the age, else the effect's scale A or B (an
-        // attachment's primary and secondary scale; 1 at a flag).
-        let input = if light.reads_age() { age } else { scale_of(&part.effect.scale_by) };
-        if let Some(lit) = light.lit_at(input, place.position) {
-            found(lit, light.fades);
-        }
-    });
-}
-
-/// `EffectsSubmitCheapAttachment`'s walk for parts of `group`: each started
-/// effect's part (not a one-shot) whose scale is on, while its event runs at
-/// the still (its `*(event + 0x18) > 0` always holds once baked), at every location
-/// instance (`effect_get_part_to_world`): `found` takes the part, its
-/// event's age and its frame (placed among `markers`).
+/// `EffectsSubmitCheapAttachment`'s walk for `host`'s parts of `group`: each
+/// part (not a one-shot) of an effect that ever starts, at every location
+/// instance (`effect_get_part_to_world`): `found` takes the part, when its
+/// effect runs and its frame (placed among the host's markers). A part
+/// shows while its event runs ([`EffectRuns::event_age`]). The event's
+/// duration (`event + 0x18`) is past 0: the effect postprocess (MCC
+/// 0x1403AF650) bakes an event of no duration to a tick
+/// (`bakes_event_durations`), which `age` sees at 0.
 pub fn effect_parts_lasting(
+    host: &EffectHost<'_>,
     reader: &TagLoader,
-    tag: &blam_tags::TagFile,
-    markers: &[crate::models::render_model_markers::RenderModelPreviewMarker],
-    scale_of: &dyn Fn(&str) -> f32,
     group: [u8; 4],
-    found: &mut dyn FnMut(&crate::effects::effects::EffectPart<'_>, f32, &crate::objects::object_markers::MarkerFrame),
+    found: &mut dyn FnMut(&crate::effects::effects::EffectPart<'_>, &EffectRuns, &MarkerFrame),
 ) {
     use crate::effects::effects::part_frame;
     use crate::effects::effects::read_part_placement;
-    use crate::objects::object_lights_reach::world_frame;
     let wanted = u32::from_be_bytes(group);
-    crate::effects::effects::for_each_attached_part(reader, tag, |part| {
+    crate::effects::effects::for_each_attached_part(reader, host.tag, |part| {
         if part.group != wanted || part.effect.once {
             return;
         }
-        if !part.effect.scale_by.is_empty() && scale_of(&part.effect.scale_by) <= 0.0 {
-            return;
-        }
-        // The event runs at the still. Its duration (`event + 0x18`) is past
-        // 0: the effect postprocess (MCC 0x1403AF650) bakes an event of no
-        // duration to a tick (`bakes_event_durations`), which `age` sees at 0.
-        let Some(age) = part.times.age(part.event, OBJECT_FUNCTION_TIME) else { return };
+        let Some(runs) = host.runs(&part.effect.scale_by) else { return };
         let (offset, yaw, pitch) = read_part_placement(part.part);
-        for marker in part.effect.locations(markers, &part.marker, &world_frame) {
+        for marker in part.effect.locations(host.markers, &part.marker, &world_frame) {
             let (place, node) = world_frame(&marker);
             let (place, _, _) = part.placed(place, node);
             let place = part_frame(&place, offset, yaw, pitch);
-            found(&part, age, &place);
+            found(&part, &runs, &place);
         }
     });
 }

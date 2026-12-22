@@ -4,3 +4,4 @@ pub mod unit_animation;
 pub mod units;
 pub mod units_halo1;
 pub mod units_halo4;
+pub mod vehicle_type_human_jeep;

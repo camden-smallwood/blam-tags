@@ -691,6 +691,39 @@ impl StoredBlocksTexture for StoredBlocks {
     }
 }
 
+/// Match the BSP reader's interpretation of a cube on the flat environment
+/// sampler. Select storage slot zero **at every mip**. Clearing the cube flag
+/// alone would pick the wrong offsets for level-major storage.
+pub(crate) fn flat_cube_face(blocks: &StoredBlocks) -> Result<crate::cache::texture_cache::OwnedTexture, String> {
+    use crate::cache::texture_cache::OwnedTexture;
+    use blam_tags::bitmap::SubresourceOrder;
+    let mut texture = blocks.load()?;
+    match &mut texture {
+        OwnedTexture::Bitmap { format, kind: kind @ TextureKind::Cube, width, height, mips, bytes, order, .. } => {
+            let mut length = 0;
+            for level in 0..*mips {
+                let at = blam_tags::bitmap::subresource_offset(*format, *width, *height, *mips, 6, *order, 0, level) as usize;
+                let size = format.level_bytes(blam_tags::bitmap::format::mip_extent(*width, level), blam_tags::bitmap::format::mip_extent(*height, level)) as usize;
+                if at.checked_add(size).is_none_or(|end| end > bytes.len()) {
+                    return Err(format!("{}: cube face 0 level {level} past the data", blocks.path));
+                }
+                bytes.copy_within(at..at + size, length);
+                length += size;
+            }
+            bytes.truncate(length);
+            *kind = TextureKind::D2;
+            *order = SubresourceOrder::ChainMajor;
+        }
+        OwnedTexture::Raw { kind: kind @ TextureKind::Cube, bytes, order: SubresourceOrder::ChainMajor, .. } => {
+            // The CPU decoder above emits six complete equal-length chains.
+            bytes.truncate(bytes.len() / 6);
+            *kind = TextureKind::D2;
+        }
+        _ => return Err(format!("{}: expected a stored cube", blocks.path)),
+    }
+    Ok(texture)
+}
+
 #[cfg(test)]
 mod tests_halo3 {
     use super::*;

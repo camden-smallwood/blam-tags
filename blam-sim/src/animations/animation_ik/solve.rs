@@ -2,6 +2,7 @@
 //! two-bone solve that brings an effector to one, and the solvers a clip
 //! carries, which pose after its sampled frames.
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use blam_tags::TagFile;
@@ -217,9 +218,23 @@ pub fn two_bone_ik(
     nodes: &[RenderModelPreviewNode],
     worlds: &mut [Matrix4],
     effector: usize,
+    desired: Matrix4,
+    weight: f32,
+    pole: Option<[f32; 3]>,
+) {
+    two_bone_ik_with_children(nodes, worlds, effector, desired, weight, pole, &OnceCell::new());
+}
+
+/// Solve against the same node hierarchy throughout a batch. Populate the
+/// child lists only when the first target reaches the child fixup.
+pub(crate) fn two_bone_ik_with_children(
+    nodes: &[RenderModelPreviewNode],
+    worlds: &mut [Matrix4],
+    effector: usize,
     mut desired: Matrix4,
     weight: f32,
     pole: Option<[f32; 3]>,
+    children: &OnceCell<Vec<Vec<usize>>>,
 ) {
     let parent = |node: usize| usize::try_from(nodes.get(node)?.parent).ok();
     let Some(joint) = parent(effector) else {
@@ -318,8 +333,8 @@ pub fn two_bone_ik(
     worlds[joint] = j;
     worlds[effector] = e;
     // `model_adjust_node_matrices_children_recursive`, then the child fixup.
-    let children = children_of(nodes);
-    for node in below(&children, effector) {
+    let children = children.get_or_init(|| children_of(nodes));
+    for node in below(children, effector) {
         worlds[node] = d_e * worlds[node];
     }
     let others = |of: usize, skip: usize| -> Vec<usize> {
@@ -327,7 +342,7 @@ pub fn two_bone_ik(
         for &index in children.get(of).map_or(&[][..], Vec::as_slice) {
             if index != skip {
                 out.push(index);
-                out.extend(below(&children, index));
+                out.extend(below(children, index));
             }
         }
         out
@@ -409,6 +424,45 @@ mod tests {
             at([2.5, 0.0, 0.0]),
         ];
         (nodes, worlds)
+    }
+
+    #[test]
+    fn reused_ik_children_preserve_sequential_world_matrix_bits() {
+        let (mut nodes, mut worlds) = arm();
+        nodes.extend([
+            node("joint side", 2),
+            node("base side", 1),
+            node("other arm", 1),
+            node("other hand", 7),
+            node("other finger", 8),
+        ]);
+        worlds.extend([
+            at([1.0, 0.5, -0.0]),
+            at([0.0, -0.0, 1.0]),
+            at([0.0, 1.0, -0.0]),
+            at([0.0, 2.0, -0.0]),
+            at([0.0, 2.5, -0.0]),
+        ]);
+        let mut rebuilt = worlds.clone();
+        let children = OnceCell::new();
+        two_bone_ik_with_children(&nodes, &mut worlds, 0, at([0.0; 3]), 1.0, None, &children);
+        assert!(children.get().is_none(), "an invalid target never builds the child lists");
+        for (effector, finger, desired, weight, pole) in [
+            (3, 4, at([1.18, 0.65, -0.21]), 1.0, Some([0.3, -0.4, 1.0])),
+            (8, 9, at([0.64, 1.33, 0.43]), 0.6, None),
+        ] {
+            let before = worlds[finger];
+            two_bone_ik(&nodes, &mut rebuilt, effector, desired, weight, pole);
+            two_bone_ik_with_children(&nodes, &mut worlds, effector, desired, weight, pole, &children);
+            assert_ne!(worlds[finger], before, "the solve moves descendants");
+            for (index, (actual, expected)) in worlds.iter().zip(&rebuilt).enumerate() {
+                assert_eq!(
+                    actual.m.map(|row| row.map(f32::to_bits)),
+                    expected.m.map(|row| row.map(f32::to_bits)),
+                    "effector {effector}, node {index}",
+                );
+            }
+        }
     }
 
     #[test]

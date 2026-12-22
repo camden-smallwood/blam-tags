@@ -142,10 +142,9 @@ pub struct RenderModelBatch {
     pub layer: RenderModelLayer,
     /// How the collision and physics pass outlines it; see [`BatchOutline`].
     pub outline: BatchOutline,
-    /// Where its part sorts among the transparents, as its game says: Halo
-    /// CE's part centroid, read by the CE sort, and Halo 3's and ODST's
-    /// positioning point, read by the gen3 sort. `None` where the game's own
-    /// rule is not carried, and the sort measures the batch itself.
+    /// Where its part sorts among the transparents, as its game says
+    /// ([`crate::models::render_models::PartSort`]). `None` for geometry no
+    /// render model part gave, which the sort measures itself.
     pub sort_position: Option<BatchSortPosition>,
 }
 
@@ -157,10 +156,21 @@ pub struct BatchSortPosition {
     /// The node whose pose carries it.
     pub node: usize,
     /// How much farther than the point the part is taken to lie: Halo 3's
-    /// `region_index * 0.1` (`c_object_renderer::add_transparent_mesh_part`,
-    /// Ares `render/render_objects.cpp:695`), which keeps one object's
-    /// regions in a fixed order where their points meet. 0 for Halo CE.
+    /// and later games' `region_index * 0.1`
+    /// (`c_object_renderer::add_transparent_mesh_part`, Ares
+    /// `render/render_objects.cpp:695`), which keeps one object's regions in
+    /// a fixed order where their points meet. 0 for Halo CE, and for Halo 2
+    /// until its variant is known
+    /// ([`region_sort_orders`](crate::models::model_definitions_halo2::region_sort_orders)).
     pub farther: f32,
+}
+
+impl BatchSortPosition {
+    /// The point where `bones` (skinning rows, three a node) pose it; as it
+    /// rests with none.
+    pub fn posed(&self, bones: Option<&[[f32; 4]]>) -> [f32; 3] {
+        crate::render::render_view::posed_on(self.node, self.point, [0.0; 3], bones).0
+    }
 }
 
 /// How a collision or physics batch is outlined, over its see-through faces.

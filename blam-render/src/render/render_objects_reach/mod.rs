@@ -39,7 +39,7 @@ use crate::render::render_mesh::MeshEntry;
 use crate::render::render_mesh::MeshId;
 use crate::render::render_mesh::MeshPart;
 use crate::render::render_mesh::PartKind;
-use crate::render::render_objects::RegionMask;
+use crate::render::render_objects::{MeshSortNodes, RegionMask};
 use crate::render::render_scene::Scene;
 use crate::render::render_mesh::SortPoint;
 use blam_tags::tag_file_backends::TagSource;
@@ -79,6 +79,8 @@ pub struct ReachObjectMeshes<'a> {
     /// The meshes built of instance placements, by scene mesh:
     /// [`apply_detail_culls`] fades their instances by the instance alpha.
     instance_meshes: std::collections::HashSet<u32>,
+    /// The nodes the unposed meshes' parts sort by.
+    sort_nodes: MeshSortNodes,
     pub notes: Vec<String>,
     resolve_reader: TagLoader,
     resolve_caches: crate::rasterizer::rasterizer_shader_definitions::ResolveCaches,
@@ -97,6 +99,7 @@ impl<'a> ReachObjectMeshes<'a> {
             takes_shield: HashMap::new(),
             culls: HashMap::new(),
             instance_meshes: std::collections::HashSet::new(),
+            sort_nodes: MeshSortNodes::default(),
             notes: Vec::new(),
             resolve_reader: crate::host::loader_for(host, source, true),
             resolve_caches: crate::host::resolve_caches(source),
@@ -164,7 +167,8 @@ impl<'a> ReachObjectMeshes<'a> {
             self.names = Some(Rc::new(names));
         }
         let names = self.names.clone().expect("loaded above");
-        let tag = crate::host::RenderLoader::host(&self.resolve_reader).read_tag(self.source, path, "render_model", *b"mode").map_err(|error| error.to_string())?;
+        // The load's one parse of it, as its other readers see it.
+        let tag = crate::host::RenderLoader::host(&self.resolve_reader).read_shared_tag(self.source, path, "render_model", *b"mode")?;
         let key = format!("{path}.render_model");
         let entry = blam_tags::tag_file_backends::TagEntry {
             display_path: key.clone(),
@@ -314,7 +318,8 @@ impl<'a> ReachObjectMeshes<'a> {
         // The parts, grouped by the detail alphas that cull them (none
         // first), the instance placements apart: each group a mesh of its
         // own, so its instance fades by its own rule ([`apply_detail_culls`]).
-        let mut groups: Vec<(PartFade, Vec<MeshPart>)> = vec![(PartFade::Model(None), Vec::new())];
+        // Each part goes with the node its sort point follows.
+        let mut groups: Vec<(PartFade, Vec<(MeshPart, usize)>)> = vec![(PartFade::Model(None), Vec::new())];
         let mut slots = DEFAULT_NODE_SLOTS;
         for (index, batch) in batches {
             let Some(material) = preview.materials.get(usize::from(batch.material_index)) else { continue };
@@ -327,12 +332,13 @@ impl<'a> ReachObjectMeshes<'a> {
                 index_count: batch.index_count,
                 material: *id,
                 kind: if *blended { PartKind::Transparent } else { PartKind::Opaque },
-                sort: batch.sort_position.map(|place| SortPoint { position: place.point, farther: 0.0, plane: None }),
+                sort: batch.sort_position.map(|place| SortPoint::of_batch(place, pose)),
             };
+            let node = batch.sort_position.map_or(0, |place| place.node);
             let fade = if placement_of(index).is_some() { PartFade::Instances } else { PartFade::Model(preview.detail_culls.get(&index).copied()) };
             match groups.iter_mut().find(|(c, _)| *c == fade) {
-                Some((_, parts)) => parts.push(part),
-                None => groups.push((fade, vec![part])),
+                Some((_, parts)) => parts.push((part, node)),
+                None => groups.push((fade, vec![(part, node)])),
             }
         }
         let mut out = Vec::new();
@@ -340,7 +346,11 @@ impl<'a> ReachObjectMeshes<'a> {
             if parts.is_empty() {
                 continue;
             }
+            let (parts, nodes): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
             let mesh = self.push_mesh(scene, source_vertices, &preview.indices, parts, slots, (bounds_min, bounds_max))?;
+            if pose.is_none() {
+                self.sort_nodes.record(mesh, &scene.meshes[mesh.0 as usize].desc.parts, nodes);
+            }
             match fade {
                 PartFade::Model(Some(cull)) => {
                     self.culls.insert(mesh.0, cull);
@@ -390,6 +400,12 @@ impl<'a> ReachObjectMeshes<'a> {
     /// The meshes of instance placements built so far, by scene mesh.
     pub fn instance_meshes(&self) -> &std::collections::HashSet<u32> {
         &self.instance_meshes
+    }
+
+    /// The nodes the unposed meshes' parts sort by, for the level's turning
+    /// devices ([`crate::render::render_objects::sort_turning_devices`]).
+    pub(crate) fn sort_nodes(&self) -> &MeshSortNodes {
+        &self.sort_nodes
     }
 }
 

@@ -239,7 +239,7 @@ impl SoundWorld {
     /// Give owner `index`'s running loop `slot` its remastered peer slot if
     /// it needs one and has none (remastered mode only, `0x455790`), and
     /// start it: a copy of the instance's record (marker, scale functions,
-    /// rests, `turn off with`, effect slot and scale: `0x455790` copies
+    /// rests, effect slot and scale: `0x455790` copies
     /// record bytes 2–31) over the peer's definition, its own generator.
     /// The peer's start joins the peer definition's shared loop when that
     /// definition combines ([`Self::join_combined`]), else it is the
@@ -325,10 +325,9 @@ impl SoundWorld {
             controller,
             marker: l.marker.clone(),
             primary_scale: l.primary_scale.clone(),
-            secondary_scale: l.secondary_scale.clone(),
+            alternate_function: l.alternate_function.clone(),
             primary_rest: l.primary_rest,
-            secondary_rest: l.secondary_rest,
-            turn_off_with: l.turn_off_with.clone(),
+            alternate_rest: l.alternate_rest,
             effect: l.effect,
             fixed_scale: l.fixed_scale,
             stopping: false,
@@ -1302,10 +1301,9 @@ impl SoundWorld {
             controller,
             marker: a.marker.clone(),
             primary_scale: a.primary_scale.clone(),
-            secondary_scale: a.secondary_scale.clone(),
+            alternate_function: a.alternate_function.clone(),
             primary_rest: a.primary_rest,
-            secondary_rest: a.secondary_rest,
-            turn_off_with: a.turn_off_with.clone(),
+            alternate_rest: a.alternate_rest,
             effect: None,
             fixed_scale: None,
             stopping: false,
@@ -1531,9 +1529,8 @@ impl SoundWorld {
     /// What the walk reads for owner `index`'s attachment record `key`
     /// (attachment `a`, on definition `looping`): the gate
     /// ([`Self::h2_attachment_gate`]), the record's activity this update
-    /// (the preview's activity gate, [`Self::activity_unavailable`]: an
-    /// unsupplied scale function without a rest result, or an unsupplied
-    /// `turn off with`), the force-continue test (never in the preview,
+    /// (its scale function's active bit, [`Self::activity_unavailable`]),
+    /// the force-continue test (never in the preview,
     /// `sound_range_halo2::PREVIEW_CINEMATIC_IN_PROGRESS`) and whether the
     /// record's loop lives for the stop refresh's return
     /// ([`Self::h2_record_loop_live`]). `None` off Halo 2 or when the
@@ -1545,7 +1542,7 @@ impl SoundWorld {
         }
         let gate = self.h2_attachment_gate(index, a, looping);
         let owner = self.owners.get(index)?;
-        let active = Self::activity_unavailable(owner, a.primary_scale.as_ref(), a.primary_rest, a.turn_off_with.as_ref()).is_none();
+        let active = Self::activity_unavailable(owner, a.primary_scale.as_ref(), a.primary_rest).is_none();
         // `0x457FB0`: `0x4D3B00()` (cinematic in progress), record type 1
         // and object type 1 (vehicle).
         let vehicle = owner.planned.kind == Some(ObjectTypeKey::from(ObjectType::Vehicle));
@@ -1792,7 +1789,7 @@ impl SoundWorld {
     ///
     /// So each such overlap voice is taken from the controller (a stop no
     /// longer cuts it, the loop no longer waits for it) and left playing
-    /// untracked ([`LiveRequest::untracked_position`]); the caller then
+    /// untracked ([`LiveRequest::untracked`]); the caller then
     /// stops the loop. The running inaudible test still applies to it.
     pub(super) fn h2_detach_track_impulses(&mut self, index: usize, slot: usize) {
         use crate::sound::sound_loops_halo3::class_stops_when_attached_to_object;
@@ -1803,7 +1800,7 @@ impl SoundWorld {
         let mut ids: Vec<RequestId> = self
             .live
             .iter()
-            .filter(|(_, r)| r.track_impulse && !r.retired && r.untracked_position.is_none() && matches!(r.kind, RequestKind::Loop { owner, slot: s } if owner == index && s == slot))
+            .filter(|(_, r)| r.track_impulse && !r.retired && r.untracked.is_none() && matches!(r.kind, RequestKind::Loop { owner, slot: s } if owner == index && s == slot))
             .map(|(id, _)| *id)
             .collect();
         ids.sort();
@@ -1817,9 +1814,9 @@ impl SoundWorld {
             if !forgotten {
                 continue;
             }
-            let position = self.request_position(&kind, marker.as_deref(), offset);
+            let fixed = self.fixed_source(&kind, self.request_position(&kind, marker.as_deref(), offset));
             if let Some(r) = self.live.get_mut(&id) {
-                r.untracked_position = Some(position);
+                r.untracked = Some(fixed);
             }
             self.record(
                 Some(role),
@@ -2070,7 +2067,7 @@ mod tests {
             name: None,
             level_object: Some(block_index),
             transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, at[0], at[1], at[2]],
-            attachments: vec![PlannedAttachment { ordinal: 0, looping: CLASSIC_LOOP.to_owned(), marker: None, primary_scale: None, secondary_scale: None, primary_rest: None, secondary_rest: None, turn_off_with: None }],
+            attachments: vec![PlannedAttachment { ordinal: 0, looping: CLASSIC_LOOP.to_owned(), marker: None, primary_scale: None, alternate_function: None, primary_rest: None, alternate_rest: None, turn_off_with: None }],
             sound_scenery: None,
             animation_graph: None,
             effects: Vec::new(),

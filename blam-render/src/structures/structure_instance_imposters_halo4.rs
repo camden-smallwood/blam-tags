@@ -19,15 +19,14 @@
 //!
 //! The vertex is Reach's ([`crate::structures::structure_instance_imposters_reach`]: four floats of world
 //! position, the ARGB dword as D3DCOLOR's bytes), the mesh compression the
-//! identity (`vs_mesh_position_compression_scale` 1, `_offset` 0). Which
-//! imposters a view draws is Reach's per-view selection
-//! ([`ImposterSelection`]): each whose fade, the inverse of its instance's,
-//! is above 0, within the frustum, whose instance's cluster the walk reached
-//! (below).
+//! identity (`vs_mesh_position_compression_scale` 1, `_offset` 0). The
+//! player view's group collector selects imposters together with BSP
+//! geometry. [`ImposterSelection`] supplies the standalone frustum and
+//! cluster selection for unsupported BSPs and All Clusters.
 //!
-//! Deviations named: the stipple cross-fade (mode 20 at
-//! `0xA0 | (255 − fade) >> 4`) needs the executor's per-draw reference (the decorators' note,
-//! Lead): an imposter inside its instance's band draws whole beside it.
+//! An individual paired transition uses mode 20 at `0xA0 | (mesh_byte >> 4)`
+//! (tag_test: H4 `0x1408A2AD0`, H2AMP `0x14089F9D0`). Both draws pass at stencil
+//! equality; groups and the unpaired fallback stamp mode 9.
 //! A group no cluster lists (`cluster count` 0) is left out at placing, as
 //! the game's collector never reaches it (`AddInstanceGroupsToVisibilityViaFrusta`, X
 //! `0x82AA1450`, M `0x14077D4F0`, A `0x140774680`;
@@ -55,12 +54,10 @@
 //! `AddAllInstanceGroupsToVisibility` (X `0x8385C220`, every group of the
 //! BSP), the collection's debug branch, still taken per visible cluster. So
 //! no imposter draws unless the walk reached a cluster that lists its group.
-//! Here each imposter takes its instance's cluster
-//! ([`ImposterSelection::link_clusters`], Reach's rule and helpers), and
-//! [`H4Imposters::stages_in`] leaves out those the walk missed; the frustum
-//! stands in for the volumes' MOPP query. Deviation named: the game reaches
-//! a group through any cluster that lists it, here through the cluster of
-//! each member's own instance (the cluster its scene instance is drawn by).
+//! The player view uses the assembled group memberships and conservative
+//! bounds through those six-plane volumes. The fallback
+//! [`H4Imposters::stages_in`] uses each member's own cluster and the full
+//! frustum when that group data or a complete region is unavailable.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -103,6 +100,7 @@ use crate::render_methods::render_method_submit::MaterialEntry;
 use crate::render_methods::render_method_submit::MaterialId;
 use crate::render_methods::render_method_submit::MaterialPasses;
 use crate::render_methods::render_method_submit::PassRef;
+use crate::render::render_mesh::{MeshDesc, PartKind};
 use crate::render::render_scene::Scene;
 use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_visibility::VisibleSet;
@@ -151,6 +149,31 @@ pub fn h4_imposter_stage(view: &View, visible: Vec<(u32, f32)>) -> StageDesc {
     }
 }
 
+/// Whether the planner can concatenate the already ordered imposter draws
+/// for this stage. Explicit 117 reads the world-space vertices and the
+/// view/material bindings. A run is bounded by its stencil state and
+/// dynamic reference.
+pub(crate) fn h4_imposter_runs(stage: &StageDesc) -> bool {
+    stage.entry == H4_IMPOSTER
+        && matches!(stage.kind, StageKind::Draw | StageKind::H4InstanceStipple { .. })
+        && stage.state_override.as_ref().is_none_or(|state| state.polygon.topology() == wgpu::PrimitiveTopology::TriangleList)
+        && !crate::render::render::frame_caches_off("campaign_cards")
+}
+
+/// The exact triangle-list indices of a placed imposter part. These are
+/// already relative to the BSP's shared vertex buffer. The planner appends
+/// them in submission order and extends only the immediately preceding
+/// run with the same pipeline, material (including brightness and atlas)
+/// and vertex allocation. A gap in the BSP buffer is not part of the run.
+pub(crate) fn h4_imposter_run_indices(mesh: &MeshDesc, part: u32) -> Option<&[u32]> {
+    let part = mesh.parts.get(part as usize)?;
+    if !mesh.streams.is_empty() || part.kind != PartKind::Opaque || !part.index_count.is_multiple_of(3) {
+        return None;
+    }
+    let end = part.index_start.checked_add(part.index_count)?;
+    mesh.indices.get(part.index_start as usize..end as usize)
+}
+
 /// The sampler groups of an imposter pass: the atlas apart, one for the
 /// rest (constant textures).
 pub fn imposter_sampler_group(name: &str) -> u32 {
@@ -196,6 +219,10 @@ impl H4ImposterMaterial {
 }
 
 impl MaterialPasses for H4ImposterMaterial {
+    fn shares_imposter_parameters(&self, entry: EntryName) -> bool {
+        entry == H4_IMPOSTER
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
         (entry == H4_IMPOSTER).then(|| self.pass.clone())
@@ -284,7 +311,8 @@ pub struct H4ImpostersBuilt {
 type MadePass = Result<(PassRef, Arc<WgpuInterface>, Arc<[ShaderStage]>), String>;
 
 /// Every Halo 4 BSP's imposters into `scene` (module doc): one material per
-/// BSP, technique and brightness, a mesh and instance each.
+/// BSP, technique and brightness, individual bounds and visibility, and
+/// shared BSP vertex and index buffers for the planner's visible runs.
 pub fn h4_imposters_layer(scene: &mut Scene, found: &LevelInstanceImposters, source: &TagSource, shaders: &mut H4Shaders) -> (H4Imposters, H4ImpostersBuilt) {
     let mut built = H4ImpostersBuilt::default();
     if let Err(why) = try_imposter_layout() {
@@ -366,6 +394,104 @@ mod tests {
         assert!(framed(Some(&[(0, 1), (1, 3)])).is_empty(), "the walk misses (0, 3)");
         assert_eq!(framed(Some(&[(0, 3)])), [7], "control: the cluster reached");
         assert_eq!(framed(None), [7], "control: every cluster");
+    }
+
+    #[test]
+    fn h4_imposter_runs_keep_visible_indices_in_submission_order() {
+        use blam_sim::structures::structure_instance_imposters_reach::{BspInstanceImposters, ImposterBuild, ImposterVertex};
+        use crate::render::render::{FRAME_PART_OFF, FramePlan, frame_caches_off, plan_frame};
+        use crate::render::render_stages::{FrameDesc, TargetDesc, TargetFormats};
+
+        let card = |index: u16| InstanceImposter {
+            kind: InstanceImposterKind::Card,
+            instance: index,
+            vertices: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]].map(|[x, y]| ImposterVertex {
+                position: [x, y, f32::from(index)],
+                color: u32::from(index),
+            }).to_vec(),
+            triangles: vec![[2, 0, 1]],
+            ..InstanceImposter::default()
+        };
+        let bsp = |bsp, imposters| BspInstanceImposters {
+            bsp,
+            build: ImposterBuild { imposters, ..ImposterBuild::default() },
+            ..BspInstanceImposters::default()
+        };
+        let found = LevelInstanceImposters {
+            bsps: vec![bsp(0, (0..6).map(card).collect()), bsp(1, (6..8).map(card).collect())],
+            ..LevelInstanceImposters::default()
+        };
+        let mut scene = Scene::default();
+        let interface = Arc::new(WgpuInterface::default());
+        let pass = PassRef {
+            vertex: ShaderId(1),
+            fragment: Some(ShaderId(2)),
+            layout: imposter_layout().id(),
+            interface: Some(interface.clone()),
+            state: h4_imposter_state(),
+        };
+        for brightness in [1.0, 2.0] {
+            scene.materials.push(MaterialEntry {
+                passes: Arc::new(H4ImposterMaterial {
+                    pass: pass.clone(), interface: interface.clone(), stages: Arc::default(),
+                    atlas: None, atlas_scale: [0.0; 2], brightness,
+                }),
+            });
+        }
+        // Same pipeline, different brightness on card 3. Keep the same
+        // material on BSP 1 to exercise the independent vertex-buffer boundary.
+        place_imposters(&mut scene, &found, &mut |_, _, imposter| Ok(MaterialId(u32::from(imposter.instance == 3))));
+        let view = View::default();
+        let frame = FrameDesc {
+            targets: vec![TargetDesc::default(); 2],
+            stages: vec![h4_imposter_stage(&view, vec![(7, 1.0), (5, 1.0), (4, 1.0), (3, 1.0), (2, 0.5), (0, 1.0)])],
+            ..FrameDesc::default()
+        };
+        let plan = |frame: &FrameDesc| plan_frame(frame, &scene, &VisibleSet::default(), &view, &TargetFormats::scene(frame));
+        let control = FRAME_PART_OFF.with(|off| {
+            let previous = off.replace(Some("campaign_cards"));
+            let control = plan(&frame);
+            off.set(previous);
+            control
+        });
+        let batches = |plan: &FramePlan| plan.stages[0].batches.iter().map(|batch| batch.instance).collect::<Vec<_>>();
+        assert_eq!(batches(&control), [0, 2, 4, 5, 7, 3]);
+        assert!(control.frame_indices.is_empty());
+        let optimized = plan(&frame);
+        if frame_caches_off("campaign_cards") {
+            assert_eq!(batches(&optimized), batches(&control));
+            return;
+        }
+        assert_eq!(batches(&optimized), [0, 7, 3]);
+        let triangles = |plan: &FramePlan| {
+            plan.stages[0].batches.iter().flat_map(|batch| {
+                let mesh = &scene.meshes[batch.mesh.0 as usize].desc;
+                let part = &mesh.parts[batch.part as usize];
+                let indices = match &batch.frame_indices {
+                    Some(run) => &plan.frame_indices[run.start as usize..run.end as usize],
+                    None => &mesh.indices[part.index_start as usize..(part.index_start + part.index_count) as usize],
+                };
+                indices.iter().map(move |&index| (mesh.vertices.as_ptr(), index, batch.material))
+            }).collect::<Vec<_>>()
+        };
+        assert_eq!(triangles(&optimized), triangles(&control));
+
+        let mut faded = frame;
+        faded.stages[0].kind = StageKind::H4InstanceStipple {
+            bytes: Arc::new([(0, 112), (2, 127), (4, 128), (5, 0), (7, 0)].into()),
+            inverted: true,
+        };
+        let combined = plan(&faded);
+        assert_eq!(batches(&combined), [0, 4, 5, 7, 3]);
+        assert_eq!(triangles(&combined), triangles(&control), "reference changes preserve triangle order");
+        let references: Vec<_> = combined.stages[0].batches.iter()
+            .map(|batch| (faded.stages[0].h4_stipple_reference(batch.instance, None), batch.key.state.stencil))
+            .collect();
+        let inverted = h4_stencil_mode(20);
+        assert_eq!(references, [
+            (Some(0xA7), inverted), (Some(0xA8), inverted), (Some(0xA0), inverted),
+            (Some(0xA0), inverted), (None, h4_stencil_mode(9)),
+        ]);
     }
 
 }

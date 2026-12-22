@@ -78,7 +78,7 @@ use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::render::render_view::View;
 use crate::render::views::render_player_view::{BitmapSource, constant_texture};
-use crate::render_methods::render_method_submit::{MemberValue, camera_matrices, material_texture, sampler_groups, write_member};
+use crate::render_methods::render_method_submit::{MemberValue, camera_matrices, material_texture, sampler_groups, visit_frame_images, write_member};
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::{PassState, SamplerState, ShaderId};
 use blam_tags::math::real_math::Aabb;
@@ -105,7 +105,7 @@ use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_stages::TargetRef;
 use crate::render::{PassFilter, Select, StageDesc, StageKind, TargetDesc, TargetSet};
 use blam_shade::hlsl::parse::TextureKind as ParseTextureKind;
-use blam_shade::interface::{TextureKind as InterfaceTextureKind, WgpuInterface};
+use blam_shade::interface::{TextureBinding, TextureKind as InterfaceTextureKind, WgpuInterface};
 use blam_tags::tag_file_backends::TagSource;
 
 /// The colour draw's entry and the depth draw's.
@@ -314,6 +314,13 @@ impl MaterialPasses for H4WaterMaterial {
         self.gen3.textures.iter().map(|texture| (texture.uniform.clone(), texture.lod_bias)).collect()
     }
 
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, InterfaceTextureKind)) {
+        let bound = |binding: &TextureBinding, image: usize| {
+            let (key, source, sampler) = material_texture(&self.gen3, &binding.name, binding.kind, Some(image));
+            MaterialTexture { key, sampler, source }
+        };
+        visit_frame_images(&self.gen3, std::iter::once(&*self.interface), bound, visit);
+    }
 
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;

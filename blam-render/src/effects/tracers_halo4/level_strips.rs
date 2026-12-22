@@ -54,7 +54,9 @@ use crate::effects::tracers_halo4::object_strips::tracer_strip_draw;
 use crate::effects::tracers_halo4::object_strips::volume_strip_draw;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
 use blam_sim::render::render_view::ViewFrame;
+use blam_sim::game::game_time::STILL_TIME;
 use blam_sim::objects::object_functions::FunctionValues;
+use blam_sim::objects::object_functions::live::{EffectValues, first_two_minutes};
 use blam_sim::effects::light_volumes::Gen3LightVolumeAt;
 use crate::render_methods::render_method_submit_halo4::H4EffectMaterial;
 use blam_sim::render_methods::material_submit_halo4::DrawnObject;
@@ -68,7 +70,7 @@ use crate::gpu_particle::particle_emitter_gpu_halo4::billboard_indices;
 use crate::gpu_particle::particle_emitter_gpu_halo4::level_effect_value;
 use crate::gpu_particle::particle_emitter_gpu_halo4::model_indices;
 use crate::gpu_particle::particle_emitter_gpu_halo4::object_effect_value;
-use crate::effects::effects::add_part;
+use crate::effects::effects::add_effect_part;
 use crate::effects::effect_scenery_halo1::local_frame;
 use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use blam_sim::render::render_view::view_frame_of;
@@ -99,9 +101,11 @@ pub enum H4LevelStrip {
 /// One placed part (module doc).
 pub struct H4PlacedStrip {
     pub strip: H4LevelStrip,
+    /// Its object's `Level::objects` index; a flag's effect has none.
+    pub object: Option<u32>,
     /// Its object's (or flag's) space to the world.
     pub to_world: [f32; 12],
-    pub values: Option<Arc<FunctionValues>>,
+    pub values: Option<EffectValues>,
     /// The still's moment.
     pub time: f32,
 }
@@ -124,12 +128,24 @@ impl H4PlacedStrip {
     /// Its draw seen from `view` (world) at `time`, in the world.
     pub fn draw(&self, view: &ViewFrame, time: f32) -> Option<StripDraw> {
         let local = local_frame(&self.to_world, view);
-        let values = self.values.as_deref();
+        let scale = match &self.strip {
+            H4LevelStrip::Volume(at) => at.scale_name(),
+            H4LevelStrip::Tracer(at) => at.scale_name(),
+        };
+        let (values, onset) = EffectValues::run(self.values.as_ref(), scale, time)?;
         let draw = match &self.strip {
-            H4LevelStrip::Volume(at) => volume_strip_draw(at, values, None, &local, time),
-            H4LevelStrip::Tracer(at) => tracer_strip_draw(at, values, None, local.eye, time),
+            H4LevelStrip::Volume(at) => volume_strip_draw(at, values.as_deref(), None, &local, (time, onset)),
+            H4LevelStrip::Tracer(at) => tracer_strip_draw(at, values.as_deref(), None, local.eye, (time, onset)),
         }?;
         Some(placed_strip(draw, &self.to_world))
+    }
+
+    /// [`Self::draw`] at its still's moment, which sizes its mesh, or when
+    /// its object's functions first start its effect.
+    fn first_draw(&self, view: &ViewFrame) -> Option<StripDraw> {
+        let starts_later = matches!(self.values, Some(EffectValues::Live(..)));
+        self.draw(view, self.time)
+            .or_else(|| first_two_minutes().take_while(|_| starts_later).find_map(|time| self.draw(view, STILL_TIME + time)))
     }
 
     fn sort(&self) -> (SortLayer, f32) {
@@ -196,7 +212,7 @@ impl H4LevelStripMaterial {
             camera_to_world,
             time,
             owner: 0,
-            functions: self.part.values.as_deref().cloned(),
+            functions: self.part.values.as_ref().map(|values| FunctionValues::clone(&values.at(time))),
             ..H4ObjectValues::default()
         }
     }
@@ -289,9 +305,7 @@ impl H4LevelStrips {
         for (index, part) in parts.into_iter().enumerate() {
             let kind = part.kind();
             let Some(material) = part.material() else { continue };
-            // A part drawing nothing from the starting view (its event not
-            // yet running) is sized from its definition's most at the clock.
-            let Some(draw) = part.draw(&frame, part.time) else {
+            let Some(draw) = part.first_draw(&frame) else {
                 strips.notes.push("a light volume or tracer draws nothing at the still's moment".to_owned());
                 continue;
             };
@@ -320,6 +334,7 @@ impl H4LevelStrips {
             }
             let mesh_bounds = reach_of(&draw);
             let origin = draw.origin;
+            let object = part.object;
             let made = Arc::new(H4LevelStripMaterial {
                 part,
                 shared,
@@ -333,7 +348,7 @@ impl H4LevelStrips {
             scene.materials.push(MaterialEntry { passes: made.clone() });
             let id = MaterialId(scene.materials.len() as u32 - 1);
             let mesh = strip_mesh(list, (instances * draw.vertices) as usize, id, origin, grown(mesh_bounds));
-            strips.instances.push(add_part(scene, mesh, None));
+            strips.instances.push(add_effect_part(scene, mesh, None, object));
             strips.sources.push(index);
             strips.materials.push(made);
         }

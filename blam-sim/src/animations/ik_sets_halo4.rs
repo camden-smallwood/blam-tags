@@ -5,6 +5,7 @@
 //! This is how a Spartan's left hand holds a rifle. See
 //! `docs/h4-preview-research/objects.md` §3.6.
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use blam_tags::animation::AnimationGroup;
@@ -15,7 +16,7 @@ use crate::models::render_model_markers::RenderModelPreviewNode;
 use crate::animations::animation_ik::solve::IkHolder;
 use crate::animations::animation_ik::solve::IkMarker;
 use crate::animations::animation_ik::solve::PoseSolver;
-use crate::animations::animation_ik::solve::two_bone_ik;
+use crate::animations::animation_ik::solve::two_bone_ik_with_children;
 use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::has_flag;
 use crate::tag_files::tag_fields::holder_of;
@@ -145,6 +146,7 @@ pub fn apply_h4_ik_set(
             .iter()
             .find(|marker| marker.holder == holder && marker.name.eq_ignore_ascii_case(name))
     };
+    let children = OnceCell::new();
     for point in points {
         let (Some(source), Some(destination)) = (
             find(IkHolder::Unit, &point.source),
@@ -165,7 +167,7 @@ pub fn apply_h4_ik_set(
         // Where the source marker sits on its node.
         let on_node = *source_inverse * source.bind;
         let desired = target * rigid_inverse(&on_node);
-        two_bone_ik(nodes, worlds, source.node, desired, 1.0, point.pole);
+        two_bone_ik_with_children(nodes, worlds, source.node, desired, 1.0, point.pole, &children);
     }
 }
 

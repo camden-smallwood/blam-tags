@@ -115,10 +115,12 @@ use std::sync::{Arc, Mutex};
 
 use blam_tags::TagStruct;
 use blam_tags::game::GameId;
+use blam_tags::math::real_math::BoundingSphere;
 use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags_definitions::runtime::TagReference;
 
 use crate::objects::object_placement::{ObjectKinds, ObjectType};
+use crate::objects::objects::structure_contact_cluster;
 use crate::physics::bsp3d::{self, KdSupernode, SuperNodeChild, plane3d_distance};
 use crate::physics::collision_bsp::{Bsp3dNodes, CollisionBspModel, CollisionTestFlags};
 use crate::physics::collision_instanced_geometry::{InstanceCollision, InstancedGeometry, to_local};
@@ -129,6 +131,7 @@ use crate::scenario::scenario_zone_sets::BspSelection;
 use crate::scenario::scenario_zone_state::Level;
 use crate::sound::sound_environment_definitions::SoundPortal;
 use crate::sound::sound_world::RowEdit;
+use crate::structures::cluster_partitions::{ObjectLocationRetry, object_stored_location};
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_seams::SeamMap;
 use crate::structures::structures::StructureClusterInfo;
@@ -212,11 +215,19 @@ pub struct ObstructionQuery {
     /// [`Self::source_cluster`], not the point's. Halo 2, Halo 3 and ODST
     /// read it.
     pub ignore_position: bool,
-    /// The source's cluster when [`Self::ignore_position`] is set (the
-    /// sound's game location); `None` there is an invalid cluster. Classic
-    /// H2 large sources also use the tracker's cluster, including the
-    /// listener-side cluster of a door.
+    /// The source's own location, where its producer gives one: the root
+    /// object's for an object's sound, the listener side of a door, the
+    /// listener's for a background detail. It decides the clusters and the
+    /// rooms while the ray still ends at the sound's point. `None` finds the
+    /// cluster at the point, or is an invalid cluster when
+    /// [`Self::ignore_position`] is set.
     pub source_cluster: Option<ClusterReference>,
+    /// The observer's location, which keeps the last valid cluster when the
+    /// camera leaves the map
+    /// ([`crate::sound::sound_environment_definitions::ListenerCluster::observe`]).
+    /// The ray and distance still use the current position. `None` finds the
+    /// cluster at the listener's point.
+    pub listener_cluster: Option<ClusterReference>,
 }
 
 /// Whether a source takes the large-source branch ([`ObstructionQuery::huge_transmission`]):
@@ -1762,10 +1773,12 @@ pub struct DoorOccluder {
     /// The listener rooms that list the door as a candidate (`room door
     /// portal encoded pas`); empty: every room on either side.
     pub candidates: Vec<ClusterReference>,
-    /// ODST and Reach's detour gate: the rooms next to the door on side 0
-    /// and side 1, when known (the gate takes `A` on the listener's side and
-    /// `B` on the source's).
-    pub near_rooms: Option<[ClusterReference; 2]>,
+    /// The clusters next to the door on side 0 and side 1 (its physical
+    /// portal's back and front clusters), when known. ODST and Reach's
+    /// detour gate takes their rooms (`A` on the listener's side and `B` on
+    /// the source's); a door machine's impulse plays from the one on the
+    /// listener's side (`ObstructionWorld::door_source_cluster`).
+    pub near_clusters: Option<[ClusterReference; 2]>,
 }
 
 /// Room-to-room distances for the ODST / Reach door detour gate.
@@ -1789,6 +1802,7 @@ struct CacheKey {
     huge_transmission: bool,
     ignore_position: bool,
     source_cluster: Option<ClusterReference>,
+    listener_cluster: Option<ClusterReference>,
     objects_generation: u64,
     membership_generation: u64,
 }
@@ -1883,7 +1897,7 @@ pub struct ObstructionWorld {
     pub devices: Vec<DoorDevice>,
     h2_doors: H2DoorState,
     h2_door_machines: HashMap<u32, H2DoorMachine>,
-    pub(super) h2_active_structures: Vec<(BspIndex, Option<TagReference>)>,
+    pub(super) classic_active_structures: Vec<(BspIndex, Option<TagReference>)>,
     /// Per BSP, its `game portal to portal map` length: Reach's game portals
     /// at or past it are occluding portals with no door slot, which read
     /// fully occluded (`reach_tag_test` `0x1401EFBB0` → `0x1401F1C90`
@@ -1909,7 +1923,7 @@ impl ObstructionWorld {
             devices: Vec::new(),
             h2_doors: H2DoorState::default(),
             h2_door_machines: HashMap::new(),
-            h2_active_structures: Vec::new(),
+            classic_active_structures: Vec::new(),
             game_portal_counts: HashMap::new(),
             objects: None,
             notes: Vec::new(),
@@ -2086,6 +2100,12 @@ impl ObstructionWorld {
     pub fn read(level: &Level, tags: &BackendTags) -> Self {
         let mut world = ObstructionWorld::new(level);
         let game = level.scenario.game;
+        if matches!(game, GameId::HaloCe | GameId::Halo2) {
+            world.classic_active_structures = level.active.iter().map(|index| {
+                let reference = level.scenario.bsps.get(usize::from(index)).and_then(|bsp| bsp.structure.clone());
+                (index, reference)
+            }).collect();
+        }
         if game == GameId::HaloCe {
             world.read_classic_pas(level, tags);
             for (created, object) in level.objects.iter().enumerate() {
@@ -2209,10 +2229,6 @@ impl ObstructionWorld {
     /// `sound PAS data`). A BSP with neither, or with fewer stored pairs
     /// than its clusters need, gets a note.
     fn read_h2_audibility(&mut self, level: &Level, tags: &BackendTags) {
-        self.h2_active_structures = level.active.iter().map(|index| {
-            let reference = level.scenario.bsps.get(usize::from(index)).and_then(|bsp| bsp.structure.clone());
-            (index, reference)
-        }).collect();
         for b in &mut self.bsps {
             let Some(reference) = level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.structure.as_ref()) else { continue };
             let Ok(tag) = tags.read_reference(reference) else {
@@ -2280,6 +2296,22 @@ impl ObstructionWorld {
 
     pub(super) fn h2_door_source_cluster(&self, object: u32, listener: ClusterReference) -> Option<ClusterReference> {
         self.h2_doors.source_cluster(self, object, listener)
+    }
+
+    /// Halo 3 on: where a door machine's own impulse plays from, in place of
+    /// its root's location: the cluster next to its first portal on the
+    /// listener's side (Ares `track_object_impulse_sound`; ODST
+    /// `atlas_tag_test` `0x1404B0E90`; Reach Sapien `0x1405A14A0`). `None`
+    /// for an object that drives no door, and for a listener in a room that
+    /// neither side of the door reaches. The last association naming a
+    /// machine is its own (`portal_activation_door_portal_search_for_doors`
+    /// writes each it finds over the one before).
+    pub(super) fn door_source_cluster(&self, object: u32, listener: ClusterReference) -> Option<ClusterReference> {
+        let device = self.devices.iter().rev().find(|d| d.created == Some(object))?;
+        let door = self.doors.iter().find(|d| d.bsp == device.bsp && d.game_portal == device.game_portals.start)?;
+        let room = self.room(listener);
+        let side = door.sides.iter().position(|side| side.contains(&room))?;
+        Some(door.near_clusters?[side])
     }
 
     /// Halo 3 on: the active zone set's door machines and, when its saved
@@ -2451,16 +2483,16 @@ impl ObstructionWorld {
                 // No listener room visits it.
                 continue;
             }
-            let near_rooms = portal_maps
+            let near_clusters = portal_maps
                 .get(&bsp)
                 .and_then(|m| m.get(usize::from(game_portal)))
                 .and_then(|&p| usize::try_from(p).ok())
                 .and_then(|p| self.bsp(bsp)?.portals.get(p))
                 .and_then(|portal| {
-                    let room = |c: u16| room_of.get(&ClusterReference { bsp, cluster: c }).and_then(|&r| roots[r]);
-                    Some([room(portal.back)?, room(portal.front)?])
+                    let clusters = [portal.back, portal.front].map(|cluster| ClusterReference { bsp, cluster });
+                    clusters.iter().all(|c| room_of.contains_key(c)).then_some(clusters)
                 });
-            doors.push(DoorOccluder { bsp, game_portal, sides: [side(0), side(1)], candidates, near_rooms });
+            doors.push(DoorOccluder { bsp, game_portal, sides: [side(0), side(1)], candidates, near_clusters });
         }
         self.rooms = rooms;
         self.doors = doors;
@@ -2564,7 +2596,8 @@ impl ObstructionWorld {
                     ignore: query.ignore_object,
                     huge_transmission: query.huge_transmission,
                     ignore_position: query.ignore_position,
-                    source_cluster: (query.ignore_position || (game == GameId::Halo2 && query.huge_transmission)).then_some(query.source_cluster).flatten(),
+                    source_cluster: query.source_cluster,
+                    listener_cluster: query.listener_cluster,
                     objects_generation: live.objects_generation,
                     membership_generation: live.membership_generation,
                 };
@@ -2604,7 +2637,7 @@ impl ObstructionWorld {
             return out;
         }
         if game == GameId::HaloCe {
-            out.detail = self.classic_ce(listener, source, snap);
+            out.detail = self.classic_ce(listener, source, query, snap);
             return out;
         }
         if classic_obstruction_applies(game) {
@@ -2619,7 +2652,7 @@ impl ObstructionWorld {
                 return out;
             }
             if query.huge_transmission
-                && let Some(path) = self.h2_cluster_path_obstruction_at(listener, source, query.source_cluster)
+                && let Some(path) = self.h2_cluster_path_obstruction_at(listener, source, query.listener_cluster, query.source_cluster)
             {
                 out.detail.obstruction = path;
                 return out;
@@ -2635,10 +2668,12 @@ impl ObstructionWorld {
         let ignore_position = large_engine && query.ignore_position;
         let large = large_engine && (query.huge_transmission || ignore_position);
         // Rooms locate on the structure alone: the object query is not
-        // room routing. An entry that ignores its position carries the
-        // sound's cluster (+0x48) instead.
-        let at_listener = self.locate(listener);
-        let at_source = if ignore_position { query.source_cluster } else { self.locate(source) };
+        // room routing. Both ends are the game's locations where the caller
+        // has them (the listener's `+0x10`, the entry's `+0x48`), else the
+        // clusters at the two points; an entry that ignores its position has
+        // no point to look up.
+        let at_listener = query.listener_cluster.or_else(|| self.locate(listener));
+        let at_source = if ignore_position { query.source_cluster } else { query.source_cluster.or_else(|| self.locate(source)) };
         // `locations_equal`: one cluster (or both outside every BSP) runs
         // nothing — in Halo 3 (`0x18017D140` compares `[listener+0x10]` with
         // `[entry+0x48]`) and, as before, the later titles. ODST
@@ -2863,7 +2898,7 @@ impl ObstructionWorld {
     /// [`ObstructionDetail::losses`] gives `direct = 1 − (1 − occlusion)(1 −
     /// obstruction)`, `room = occlusion`. Without PAS bytes (not read, or
     /// another size) it reports zero, and refuses nothing.
-    fn classic_ce(&self, listener: [f32; 3], source: [f32; 3], snap: &Snapshot) -> ObstructionDetail {
+    fn classic_ce(&self, listener: [f32; 3], source: [f32; 3], query: &ObstructionQuery, snap: &Snapshot) -> ObstructionDetail {
         if self.bsps.iter().all(|b| b.sound_pas.is_none()) {
             return ObstructionDetail::default();
         }
@@ -2871,7 +2906,9 @@ impl ObstructionWorld {
         let mut obstruction = CE_DEFAULT_OBSTRUCTION;
         // Both locations valid (`listener +16`, `source +52` not NONE), in
         // the one active BSP.
-        if let (Some(l), Some(s)) = (self.locate(listener), self.locate(source))
+        let listener_cluster = query.listener_cluster.or_else(|| self.locate(listener));
+        let source_cluster = query.source_cluster.or_else(|| self.locate(source));
+        if let (Some(l), Some(s)) = (listener_cluster, source_cluster)
             && l.bsp == s.bsp
             && let Some(b) = self.bsp(l.bsp)
         {
@@ -2964,15 +3001,17 @@ impl ObstructionWorld {
     /// definition flags are the caller's inputs); where it gives `None` the
     /// ray stands.
     pub fn h2_cluster_path_obstruction(&self, listener: [f32; 3], source: [f32; 3]) -> Option<f32> {
-        self.h2_cluster_path_obstruction_at(listener, source, None)
+        self.h2_cluster_path_obstruction_at(listener, source, None, None)
     }
 
-    fn h2_cluster_path_obstruction_at(&self, listener: [f32; 3], source: [f32; 3], tracked: Option<ClusterReference>) -> Option<f32> {
+    /// [`Self::h2_cluster_path_obstruction`] with the locations the game
+    /// holds for the two ends; `None` for one finds it at its point.
+    fn h2_cluster_path_obstruction_at(&self, listener: [f32; 3], source: [f32; 3], at_listener: Option<ClusterReference>, at_source: Option<ClusterReference>) -> Option<f32> {
         if !finite(listener) || !finite(source) {
             return None;
         }
-        let l = self.locate(listener)?;
-        let s = tracked.or_else(|| self.locate(source))?;
+        let l = at_listener.or_else(|| self.locate(listener))?;
+        let s = at_source.or_else(|| self.locate(source))?;
         if l == s {
             return Some(0.0);
         }
@@ -3021,6 +3060,18 @@ impl ObstructionWorld {
             return Some(ClusterReference { bsp: b.index, cluster });
         }
         self.locate(origin)
+    }
+
+    /// The cluster a placed root object of `game` is located in, by its
+    /// title's rule ([`object_stored_location`]; Halo 2 has its own,
+    /// [`Self::h2_object_location`]). An object being created is also looked
+    /// for where its sphere touches the structure, in the titles that do so
+    /// ([`ObjectLocationRetry::finds_by_contact`]).
+    pub(super) fn object_location(&self, game: GameId, sphere: &BoundingSphere, position: [f32; 3], creating: bool) -> Option<ClusterReference> {
+        let retry = ObjectLocationRetry::for_game(game);
+        let contact = |centre: [f32; 3], radius: f32| structure_contact_cluster(self.bsps.iter().map(|b| (b.index, &b.structure, b.leaf_clusters.as_slice())), centre, radius);
+        let contact: Option<&dyn Fn([f32; 3], f32) -> Option<ClusterReference>> = if creating && retry.finds_by_contact() { Some(&contact) } else { None };
+        object_stored_location(retry, contact, &|p| self.locate(p), sphere, position)
     }
 
     /// Halo 2's cluster distance between `a` and `b` (`halo2_tag_test`
@@ -3104,9 +3155,9 @@ impl ObstructionWorld {
                 continue;
             }
             if matches!(game, GameId::Halo3Odst | GameId::HaloReach)
-                && let (Some([a, b]), Some(distances)) = (door.near_rooms, self.room_distances.as_ref())
+                && let (Some([a, b]), Some(distances)) = (door.near_clusters, self.room_distances.as_ref())
             {
-                let (a, b) = if side == 1 { (a, b) } else { (b, a) };
+                let (a, b) = if side == 1 { (self.room(a), self.room(b)) } else { (self.room(b), self.room(a)) };
                 if let (Some(ls), Some(la), Some(bs)) = (distances.distance(listener_room, source_room), distances.distance(listener_room, a), distances.distance(b, source_room))
                     && 2.0 * ls < la + bs
                 {
@@ -3405,7 +3456,7 @@ pub(crate) mod tests {
 
         let mut w = world(-0.1, 0.1, 100.0);
         w.bsps[0].h2_cluster_distances = Some(H2ClusterDistances::LegacyPas { cluster_count: 2, bytes: vec![0x7F] });
-        w.h2_active_structures = vec![(0, Some(TagReference { group: Some(u32::from_be_bytes(*b"sbsp")), path: "bsp".to_owned() }))];
+        w.classic_active_structures = vec![(0, Some(TagReference { group: Some(u32::from_be_bytes(*b"sbsp")), path: "bsp".to_owned() }))];
         let mut locations = H2DoorLocations::new(2, vec![0b10, 0b01], vec![0]);
         locations.set_candidates(vec![(0, machines.iter().enumerate().map(|(i, &(object, _, _))| {
             h2_doors::DoorCandidate { datum: i as u32, object, distance: i as f32 * 0.25, side: 0 }
@@ -3541,7 +3592,7 @@ pub(crate) mod tests {
     fn a_bound_door_occludes_the_far_side_and_the_maximum_wins() {
         let mut w = world(-0.001, 0.001, 1.0);
         let (above, below) = (ClusterReference { bsp: 0, cluster: 0 }, ClusterReference { bsp: 0, cluster: 1 });
-        let door = |portal: u16| DoorOccluder { bsp: 0, game_portal: portal, sides: [vec![above], vec![below]], candidates: Vec::new(), near_rooms: None };
+        let door = |portal: u16| DoorOccluder { bsp: 0, game_portal: portal, sides: [vec![above], vec![below]], candidates: Vec::new(), near_clusters: None };
         w.doors = vec![door(0), door(1)];
         w.set_door_occlusion(0, 0, 0.375);
         w.set_door_occlusion(0, 1, 0.6);
@@ -3550,7 +3601,7 @@ pub(crate) mod tests {
         // Either direction.
         near(w.obstruct_detail(GameId::Halo3, [0.0, 0.0, -2.0], [0.0, 0.0, 2.0], 0.0).door_occlusion, 0.6);
         // A door with no binding to the listener's room adds nothing.
-        w.doors = vec![DoorOccluder { bsp: 0, game_portal: 0, sides: [vec![above], Vec::new()], candidates: Vec::new(), near_rooms: None }];
+        w.doors = vec![DoorOccluder { bsp: 0, game_portal: 0, sides: [vec![above], Vec::new()], candidates: Vec::new(), near_clusters: None }];
         w.invalidate();
         assert_eq!(w.obstruct_detail(GameId::Halo3, [0.0, 0.0, 2.0], [0.0, 0.0, -2.0], 0.0).door_occlusion, 0.0);
     }
@@ -3639,6 +3690,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ce_attachment_uses_the_root_cluster_but_casts_to_the_marker() {
+        let world = ce_world(127, true);
+        let listener = [0.0, 0.0, 2.0];
+        let marker = [0.0, 0.0, -2.0];
+        let game = GameId::HaloCe;
+        assert!(classic_refuses(game, &world.obstruct_detail(game, listener, marker, 0.0)));
+        let query = ObstructionQuery { source_cluster: Some(cref(0)), ..Default::default() };
+        let tracked = world.obstruct_query(game, listener, marker, &query).detail;
+        assert!(!classic_refuses(game, &tracked));
+        near(tracked.door_occlusion, CE_VISIBLE_OCCLUSION);
+        near(tracked.obstruction, 0.0);
+        assert!(classic_refuses(game, &world.obstruct_detail(game, listener, marker, 0.0)));
+    }
+
+    #[test]
     fn ce_far_pas_or_an_invalid_location_refuses_the_sound() {
         // Encoded 127 reaches the 256 cutoff: the defaults stand.
         for byte in [127, 255] {
@@ -3687,7 +3753,7 @@ pub(crate) mod tests {
     #[test]
     fn a_machine_position_drives_its_game_portals() {
         let mut w = world(-0.001, 0.001, 1.0);
-        w.doors = vec![DoorOccluder { bsp: 0, game_portal: 0, sides: [vec![cref(0)], vec![cref(1)]], candidates: Vec::new(), near_rooms: None }];
+        w.doors = vec![DoorOccluder { bsp: 0, game_portal: 0, sides: [vec![cref(0)], vec![cref(1)]], candidates: Vec::new(), near_clusters: None }];
         w.devices = vec![DoorDevice { unique_id: 9, created: Some(7), bsp: 0, game_portals: 0..1, occlusion_bounds: (0.0, 0.6) }];
         let door = |w: &ObstructionWorld| w.obstruct_detail(GameId::Halo3, [0.0, 0.0, 2.0], [0.0, 0.0, -2.0], 0.0).door_occlusion;
         assert_eq!(door(&w), 0.0, "an unwritten slot is open");
@@ -3705,7 +3771,7 @@ pub(crate) mod tests {
     #[test]
     fn reach_occluding_portals_without_a_slot_read_closed() {
         let mut w = world(-0.001, 0.001, 1.0);
-        w.doors = vec![DoorOccluder { bsp: 0, game_portal: 0, sides: [vec![cref(0)], vec![cref(1)]], candidates: Vec::new(), near_rooms: None }];
+        w.doors = vec![DoorOccluder { bsp: 0, game_portal: 0, sides: [vec![cref(0)], vec![cref(1)]], candidates: Vec::new(), near_clusters: None }];
         w.game_portal_counts.insert(0, 0);
         let door = |w: &ObstructionWorld, game| w.obstruct_detail(game, [0.0, 0.0, 2.0], [0.0, 0.0, -2.0], 0.0).door_occlusion;
         assert_eq!(door(&w, GameId::HaloReach), 1.0);
@@ -3726,7 +3792,7 @@ pub(crate) mod tests {
         assert_eq!(door.sides, [vec![cref(0)], vec![cref(1)]]);
         assert_eq!(door.candidates, vec![cref(0), cref(1)]);
         // Portal 0: back cluster 1, front cluster 0.
-        assert_eq!(door.near_rooms, Some([cref(1), cref(0)]));
+        assert_eq!(door.near_clusters, Some([cref(1), cref(0)]));
         assert_eq!(w.room_distances.as_ref().and_then(|d| d.distance(cref(0), cref(1))), Some(0.0));
         w.set_door_occlusion(0, 0, 0.5);
         near(w.obstruct_detail(GameId::Halo3, [0.0, 0.0, 2.0], [0.0, 0.0, -2.0], 0.0).door_occlusion, 0.5);
@@ -4459,7 +4525,7 @@ pub(crate) mod tests {
     fn an_unspatialized_cluster_source_ignores_its_position() {
         let mut w = world(-0.001, 0.001, 1.0);
         let (above, below) = (cref(0), cref(1));
-        w.doors = vec![DoorOccluder { bsp: 0, game_portal: 0, sides: [vec![above], vec![below]], candidates: Vec::new(), near_rooms: None }];
+        w.doors = vec![DoorOccluder { bsp: 0, game_portal: 0, sides: [vec![above], vec![below]], candidates: Vec::new(), near_clusters: None }];
         w.set_door_occlusion(0, 0, 0.6);
         w.room_distances = Some(Box::new(FixedRoomDistance(256.0)));
         let query = |cluster: Option<ClusterReference>| ObstructionQuery { ignore_position: true, source_cluster: cluster, ..ObstructionQuery::default() };
@@ -4713,5 +4779,76 @@ pub(crate) mod tests {
         assert_eq!(w.h2_object_location([0.0; 3], 0.5, above, false), Some(cref(0)), "a reconnect skips the sphere");
         assert_eq!(w.h2_object_location([0.0; 3], 0.05, above, true), Some(cref(0)), "a sphere inside the slab reaches no leaf");
         assert_eq!(w.h2_object_location([0.0; 3], 0.05, [0.0; 3], true), None);
+    }
+
+    /// The other titles' root object location: the sphere's centre first,
+    /// then what each looks for next, for a new object and a moved one.
+    #[test]
+    fn object_location_follows_each_titles_rule() {
+        let w = world(-0.1, 0.1, 100.0);
+        let sphere = |z: f32, radius: f32| BoundingSphere { center: [0.0, 0.0, z], radius };
+        let (inside, below) = ([0.0; 3], [0.0, 0.0, -5.0]);
+        for game in [GameId::HaloCe, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach] {
+            for creating in [true, false] {
+                assert_eq!(w.object_location(game, &sphere(3.0, 0.5), below, creating), Some(cref(0)), "{game:?}: the centre wins over the origin");
+            }
+        }
+        for creating in [true, false] {
+            assert_eq!(w.object_location(GameId::HaloCe, &sphere(0.0, 0.5), below, creating), Some(cref(1)), "the origin");
+            assert_eq!(w.object_location(GameId::HaloCe, &sphere(0.0, 0.5), inside, creating), None);
+        }
+        for game in [GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach] {
+            assert!(w.object_location(game, &sphere(0.0, 0.5), inside, true).is_some(), "{game:?}: a new object is found where its sphere touches");
+            assert_eq!(w.object_location(game, &sphere(0.0, 0.05), below, true), Some(cref(1)), "{game:?}: a sphere touching nothing leaves the origin");
+            assert_eq!(w.object_location(game, &sphere(0.0, 0.5), below, false), Some(cref(0)), "{game:?}: a moved object is looked for a little higher, not at its origin");
+        }
+    }
+
+    /// The listener's and the source's own locations decide the clusters and
+    /// rooms; the ray still runs between the two points.
+    #[test]
+    fn given_locations_replace_the_clusters_at_the_points() {
+        let (above, below, solid) = ([0.0, 0.0, 2.0], [0.0, 0.0, -2.0], [0.0; 3]);
+        let source = |cluster| ObstructionQuery { source_cluster: Some(cref(cluster)), ..ObstructionQuery::default() };
+        let listener = |cluster| ObstructionQuery { listener_cluster: Some(cref(cluster)), ..ObstructionQuery::default() };
+        for game in [GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach] {
+            let w = world(-0.1, 0.1, 100.0);
+            assert!(w.obstruct_query(game, above, below, &ObstructionQuery::default()).detail.exclusion > 0.0, "{game:?}: two rooms");
+            for (what, query) in [("source", source(0)), ("listener", listener(1))] {
+                let d = w.obstruct_query(game, above, below, &query).detail;
+                assert_eq!((d.exclusion, d.door_occlusion), (0.0, 0.0), "{game:?}: the {what}'s location shares the other's room");
+                // Only ODST still casts the ray inside one cluster.
+                near(d.obstruction, if game == GameId::Halo3Odst { 0.05 } else { 0.0 });
+            }
+            // A listener outside every cluster has no room of its own; the
+            // cluster it was last in has.
+            assert_eq!(w.obstruct_query(game, solid, below, &ObstructionQuery::default()).detail.exclusion, 0.0, "{game:?}");
+            assert!(w.obstruct_query(game, solid, below, &listener(0)).detail.exclusion > 0.0, "{game:?}: the held cluster");
+        }
+        // Halo 2's large sources: the path between the two locations.
+        let mut w = world(-0.1, 0.1, 100.0);
+        w.bsps[0].h2_cluster_distances = Some(H2ClusterDistances::LegacyPas { cluster_count: 2, bytes: vec![0x7F] });
+        let path = |from: [f32; 3], query: ObstructionQuery| w.obstruct_query(GameId::Halo2, from, below, &ObstructionQuery { huge_transmission: true, ..query }).detail.obstruction;
+        near(path(above, ObstructionQuery::default()), 1.0 - 4.0 / 260.0);
+        near(path(above, source(0)), 0.0);
+        near(path(above, listener(1)), 0.0);
+        near(path(solid, listener(0)), 1.0 - 2.0 / 258.0);
+    }
+
+    /// Halo 3 on: a door machine's impulse plays from the cluster beside its
+    /// first portal, on the side the listener's room is on.
+    #[test]
+    fn a_door_machine_sounds_from_the_listeners_side_of_its_portal() {
+        let mut w = world(-0.001, 0.001, 1.0);
+        w.doors = vec![DoorOccluder { bsp: 0, game_portal: 3, sides: [vec![cref(0)], vec![cref(1)]], candidates: Vec::new(), near_clusters: Some([cref(5), cref(6)]) }];
+        let device = |created: u32, game_portals: Range<u16>| DoorDevice { unique_id: created, created: Some(created), bsp: 0, game_portals, occlusion_bounds: (0.0, 0.6) };
+        w.devices = vec![device(7, 3..5), device(8, 4..5)];
+        w.rooms = HashMap::from([(cref(2), cref(1))]);
+        assert_eq!(w.door_source_cluster(7, cref(0)), Some(cref(5)));
+        assert_eq!(w.door_source_cluster(7, cref(1)), Some(cref(6)));
+        assert_eq!(w.door_source_cluster(7, cref(2)), Some(cref(6)), "the listener's room decides, not its cluster");
+        assert_eq!(w.door_source_cluster(7, cref(3)), None, "a room neither side reaches");
+        assert_eq!(w.door_source_cluster(8, cref(0)), None, "a portal with no door occluder");
+        assert_eq!(w.door_source_cluster(9, cref(0)), None, "a machine that drives no door");
     }
 }

@@ -37,6 +37,7 @@ use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CompareKey;
 use crate::rasterizer::rasterizer_states::DepthBiasKey;
+use crate::rasterizer::rasterizer_states::StencilKey;
 use crate::rasterizer::Filter;
 use crate::rasterizer::PassState;
 use crate::rasterizer::SamplerState;
@@ -81,6 +82,9 @@ pub const DECAL_PIXEL: &str = "decal_shader.psh";
 
 /// The decal layer `alpha-tested`.
 const ALPHA_TESTED_LAYER: u8 = 3;
+
+/// MCC stencil mode 4 replaces bit 1 after the layer-3 alpha test passes.
+pub(crate) const ALPHA_TESTED_DECAL_STENCIL: u32 = 0x02;
 
 /// `rasterizer_dx9_set_decal_zbias`'s 0.000055 as MCC's D3D11 state layer
 /// hands it over: `trunc(value × (2²⁴ − 1))` (3-ce §E.5).
@@ -196,6 +200,27 @@ pub fn decal_state(function: u8) -> PassState {
     }
 }
 
+fn equal_stencil(read_mask: u32, write_mask: u32, pass_op: wgpu::StencilOperation) -> StencilKey {
+    let face = wgpu::StencilFaceState { compare: wgpu::CompareFunction::Equal, pass_op, ..wgpu::StencilFaceState::IGNORE };
+    crate::rasterizer::rasterizer_states::StencilKey::new(&wgpu::StencilState { front: face, back: face, read_mask, write_mask })
+}
+
+fn decal_layer_state(function: u8, layer: u8) -> PassState {
+    let mut state = decal_state(function);
+    if layer == ALPHA_TESTED_LAYER {
+        // Mode 4 compares bit 0 to zero (ref 2, read mask 1), then
+        // replaces bit 1. Keep stencil on both test failures.
+        state.stencil = equal_stencil(0x01, ALPHA_TESTED_DECAL_STENCIL, wgpu::StencilOperation::Replace);
+    }
+    state
+}
+
+/// MCC mode 5: the diffuse texture multiply skips the first-person mask
+/// (bit 0) and the pixels covered by alpha-tested decals (bit 1).
+pub(crate) fn structure_diffuse_stencil() -> StencilKey {
+    equal_stencil(0x01 | ALPHA_TESTED_DECAL_STENCIL, 0, wgpu::StencilOperation::Keep)
+}
+
 /// One decal batch's material: the blend function, layer and image every
 /// decal of the batch shares.
 pub struct CeDecalMaterial {
@@ -274,7 +299,7 @@ impl CeStructureBuilder {
                 fragment: Some(linked.pixel.id()),
                 layout: decal_layout().id(),
                 interface: Some(linked.interface.clone()),
-                state: decal_state(mesh.blend_function),
+                state: decal_layer_state(mesh.blend_function, mesh.layer),
             },
             linked,
             textures,
@@ -380,5 +405,46 @@ pub fn ce_place_decals(
     }
     out.instances = first..scene.instances.len() as u32;
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::render_structure_halo1::{DIFFUSE, ce_level_frame};
+    use wgpu::{CompareFunction, StencilOperation};
+
+    #[test]
+    fn ce_alpha_tested_decals_mask_the_following_structure_diffuse_multiply() {
+        let state = decal_layer_state(1, ALPHA_TESTED_LAYER);
+        assert_eq!(state.depth_compare, CompareKey::new(CompareFunction::GreaterEqual));
+        assert!(!state.depth_write);
+        let writer = state.stencil.state();
+        let reader = structure_diffuse_stencil().state();
+        assert_eq!((writer.read_mask, writer.write_mask), (0x01, 0x02));
+        assert_eq!((reader.read_mask, reader.write_mask), (0x03, 0x00));
+        for face in [writer.front, writer.back] {
+            assert_eq!(face.compare, CompareFunction::Equal);
+            assert_eq!(face.pass_op, StencilOperation::Replace);
+            assert_eq!(face.fail_op, StencilOperation::Keep);
+            assert_eq!(face.depth_fail_op, StencilOperation::Keep);
+        }
+        for face in [reader.front, reader.back] {
+            assert_eq!(face.compare, CompareFunction::Equal);
+            assert_eq!(face.pass_op, StencilOperation::Keep);
+        }
+        for layer in [0, 1, 2, 4] {
+            assert_eq!(decal_layer_state(1, layer).stencil, StencilKey::NONE);
+        }
+        assert!(decal_alpha_reference(ALPHA_TESTED_LAYER, 0.0) > 127.0 / 255.0);
+
+        let frame = ce_level_frame([0.0; 3]);
+        let early = frame.stages.iter().position(|s| s.entry == DECAL_EARLY).unwrap();
+        let diffuse = frame.stages.iter().position(|s| s.entry == DIFFUSE).unwrap();
+        assert!(early < diffuse);
+        assert_eq!(frame.stages[early].stencil_reference, 0x02);
+        assert_eq!(frame.stages[diffuse].stencil_reference, 0);
+        assert_eq!(frame.stages[early].targets.depth, frame.stages[diffuse].targets.depth);
+        assert!(!frame.stages[early].depth_read_only);
+    }
 }
 

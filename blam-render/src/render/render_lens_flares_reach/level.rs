@@ -1,10 +1,8 @@
 //! Reach's lens flares on the wgpu renderer (stage 16), through Halo 3's
 //! flare layer (`halo3::flares`: the occlusion resolve, a texel per flare,
-//! and reflection 0's draw), which B-7's `Halo3LightingRig` carries. Where
-//! they are and what each is are the engine's
+//! and every reflection's draw), which B-7's `Halo3LightingRig` carries.
+//! Where they are and what each is are the engine's
 //! (`blam_sim::render::render_lens_flares_reach`).
-
-use std::sync::Arc;
 
 use blam_sim::render::render_lens_flares_reach::{FlareRide, flare_drawn};
 
@@ -12,21 +10,17 @@ use crate::render::views::render_player_view_reach::ALBEDO_TARGET;
 use crate::render::views::render_player_view_reach::NORMAL_TARGET;
 use crate::render::views::render_player_view_reach::ReachSlot;
 use blam_sim::render::render_view::View;
-use crate::render::render_lens_flares::FLARE;
-use blam_sim::render::render_lens_flares::{Halo3Flares, MAX_FLARES};
+use blam_sim::render::render_lens_flares::Halo3Flares;
 use crate::render::views::render_player_view::Halo3Layer;
 use crate::render::views::render_player_view::Halo3Slot;
-use blam_sim::render::render_lights::LightCaps;
 use blam_sim::objects::lights::Halo3Lights;
+use blam_sim::objects::object_edits::ObjectEdits;
+use blam_sim::visibility::hidden_objects::HiddenObjects;
 use crate::render::render_objects::Halo3LevelObjects;
 use crate::render::render_lightmap_shadows::Halo3LightingRig;
-use crate::render::render_lightmap_shadows::RigFrame;
 use crate::render::render_lightmap_shadows::RigTargets;
-use blam_sim::render::render_lightmap_shadows::ShadowSettings;
 use crate::render::render_scene::Scene;
-use crate::render::render_visibility::VisibleSet;
 use crate::render::render_stages::StageDesc;
-use crate::render::render_stages::StageView;
 use crate::render::render_stages::TargetDesc;
 use crate::render::render_stages::TargetRef;
 
@@ -57,13 +51,30 @@ pub struct ReachFlares {
 
 impl ReachFlares {
     /// The rig over no casters, no lights and only these flares (its layer
-    /// then holds the flare quads alone, source `k` its instance `k`); the
-    /// layer to add to the scene at `base`.
-    pub fn new(flares: Halo3Flares, riding: Vec<Option<FlareRide>>, source: &blam_tags::tag_file_backends::TagSource, frame_targets: u32, base: u32) -> (Self, Halo3Layer) {
-        let (objects, lights) = (Halo3LevelObjects::default(), Halo3Lights::default());
+    /// then holds the flare quads alone); the layer to add to the scene at
+    /// `base`. `hidden`: the level's hidden objects, whose flares do not
+    /// draw.
+    pub fn new(flares: Halo3Flares, riding: Vec<Option<FlareRide>>, source: &blam_tags::tag_file_backends::TagSource, frame_targets: u32, base: u32, hidden: HiddenObjects) -> (Self, Halo3Layer) {
+        let (mut objects, lights) = (Halo3LevelObjects::default(), Halo3Lights::default());
+        objects.hidden = hidden;
         let mut rig = Halo3LightingRig::new(&Scene::default(), &objects, &lights, &flares, source, reach_rig_targets(frame_targets));
         let layer = rig.take_layer();
         (Self { flares, riding, rig, base, objects, lights }, layer)
+    }
+
+    /// These flares after an edit of the level's objects, their quads in
+    /// `scene` set to match: a moved object's follow it (the sphere its
+    /// light is listed by too), and the rig draws none of one that is gone.
+    pub fn edited(&self, scene: &mut Scene, edits: &ObjectEdits) -> Self {
+        let flares = self.flares.edited(edits, &self.lights);
+        let mut riding = self.riding.clone();
+        for (ride, source) in riding.iter_mut().zip(&flares.sources) {
+            if let (Some(ride), Some(by)) = (ride, edits.moved(source.owner.owner_object(&self.lights))) {
+                *ride = ride.moved(&by);
+            }
+        }
+        let rig = self.rig.edited(scene, self.base, edits, &self.objects, &self.lights, &flares);
+        Self { flares, riding, rig, base: self.base, objects: self.objects.clone(), lights: self.lights.clone() }
     }
 
     /// The view's `ILLUM_EXPOSURE` the flares draw by: Reach's
@@ -78,42 +89,27 @@ impl ReachFlares {
         self.rig.stats.flares
     }
 
+    /// [`Self::stages`] for every flare, whatever a view draws: what a
+    /// loading card prepares.
+    pub(crate) fn warm_stages(&self, view: &View) -> Vec<(Halo3Slot, StageDesc)> {
+        crate::render::render_lens_flares::flare_stages(&self.rig, self.base, view, self.rig.flare_quads.iter().copied())
+    }
+
     /// The rig's three targets, after the frame's own.
     pub fn targets() -> Vec<TargetDesc> {
         RigTargets::descs()
     }
 
-    /// The scene instances of the flares `view` draws.
-    pub fn drawn(&self, view: &View) -> Vec<u32> {
-        (0..self.flares.sources.len().min(MAX_FLARES).min(self.quads()))
-            .filter(|&k| flare_drawn(self.riding.get(k).and_then(Option::as_ref), view))
-            .map(|k| self.base + k as u32)
-            .collect()
-    }
-
-    /// This view's resolve and draw (stage 16), the `stli` lights' flares
-    /// past their fade out distance and the object lights' the view does not
-    /// list left out.
-    pub fn stages(&self, view: &View) -> Vec<(ReachSlot, StageDesc)> {
-        let drawn = self.drawn(view);
-        if drawn.is_empty() {
-            return Vec::new();
-        }
-        let shadows = ShadowSettings::default();
-        let caps = LightCaps::default();
-        let frame = RigFrame { objects: &self.objects, lights: &self.lights, view, shadows: &shadows, caps: &caps, flares: true };
-        self.rig
-            .frame_stages(self.base, &frame)
-            .into_iter()
-            .filter(|(_, stage)| stage.select.tags.intersects(FLARE))
-            .map(|(slot, mut stage)| {
-                if let Some(own) = stage.view.clone() {
-                    let instances: Vec<(u32, f32)> = own.visible.as_ref().map_or(Vec::new(), |v| v.instances.iter().copied().filter(|(i, _)| drawn.contains(i)).collect());
-                    stage.view = Some(Arc::new(StageView { view: own.view, visible: Some(VisibleSet { instances, objects: Vec::new() }), viewport: own.viewport }));
-                }
-                (reach_rig_slot(slot), stage)
-            })
-            .collect()
+    /// This view's resolve and draw (stage 16) for the flares it draws
+    /// ([`flare_drawn`]), `sky` the sky it draws.
+    pub fn stages(&self, view: &View, sky: Option<u16>) -> Vec<(ReachSlot, StageDesc)> {
+        let hidden = self.objects.hidden.current();
+        let drawn = self.rig.shown_flare_quads(&hidden, sky).filter(|quad| {
+            let riding = self.riding.get(quad.source as usize).and_then(Option::as_ref);
+            flare_drawn(quad.owner, riding, view, sky)
+        });
+        let stages = crate::render::render_lens_flares::flare_stages(&self.rig, self.base, view, drawn);
+        stages.into_iter().map(|(slot, stage)| (reach_rig_slot(slot), stage)).collect()
     }
 }
 

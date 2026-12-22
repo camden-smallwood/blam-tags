@@ -137,8 +137,13 @@ pub struct Dx9DrawPass {
     pub fragment: Dx9Fragment,
     pub blend: Option<Dx9Blend>,
     pub depth: Dx9Depth,
-    /// Added to its window depth: what `rasterizer_dx9_set_decal_zbias` sets.
+    /// Added to its window depth, below 0 nearer: what Halo CE's
+    /// `rasterizer_dx9_set_decal_zbias` sets, and Halo 2's shader and pass
+    /// biases (`Dx9Pass::depth_bias`).
     pub depth_bias: f32,
+    /// The bias per unit of the surface's depth slope, of the same sign
+    /// (Halo 2's; Halo CE sets none).
+    pub depth_slope_scale: f32,
     pub cull: Dx9Cull,
     /// Faded out entirely on a fully camouflaged object.
     pub hidden_by_camo: bool,
@@ -189,6 +194,7 @@ impl Dx9DrawPass {
             blend: None,
             depth,
             depth_bias: 0.0,
+            depth_slope_scale: 0.0,
             cull: Dx9Cull::Frame,
             hidden_by_camo: false,
             numeric: None,
@@ -421,8 +427,23 @@ pub fn finish_dx9_layers(
             .flat_map(|layer| &texture.dx9_layers[*layer as usize])
             .any(|pass| pass.stage != Dx9VertexStage::CeModel);
         if lit || texture.gen3.is_some() {
+            let written = texture
+                .dx9_layers
+                .iter()
+                .flatten()
+                .find(|pass| pass.depth.write)
+                .map(|pass| (pass.depth_bias, pass.depth_slope_scale));
             for (layer, pass) in shadow_passes {
-                texture.dx9_layers[*layer as usize] = vec![pass.clone()];
+                let mut pass = pass.clone();
+                // An equal depth test only meets what the material wrote at
+                // the bias it wrote it.
+                if let (Some(Dx9Compare::Equal), Some((bias, slope_scale))) =
+                    (pass.depth.compare, written)
+                {
+                    pass.depth_bias += bias;
+                    pass.depth_slope_scale += slope_scale;
+                }
+                texture.dx9_layers[*layer as usize] = vec![pass];
             }
         }
     }
@@ -490,6 +511,38 @@ fn share_with_object(
 #[cfg(test)]
 mod resolved_tests {
     use super::*;
+
+    /// The shadow and gel masks test for the depth the material wrote, so
+    /// they take its bias; the caster, drawn into a map of its own, does not.
+    #[test]
+    fn the_equal_depth_masks_take_their_materials_bias() {
+        let mut lit = Dx9DrawPass::new(
+            Dx9VertexStage::Default,
+            String::new(),
+            Dx9Depth {
+                compare: Some(Dx9Compare::LessOrEqual),
+                write: true,
+            },
+        );
+        (lit.depth_bias, lit.depth_slope_scale) = (-0.001, 2.0);
+        let materials = [RenderModelMaterial::default(), RenderModelMaterial::default()];
+        let mut textures = [ResolvedMaterial::default(), ResolvedMaterial::default()];
+        textures[0].dx9_layers[Dx9Layer::Lightmap as usize] = vec![lit.clone()];
+        (lit.depth_bias, lit.depth_slope_scale) = (0.0, 0.0);
+        textures[1].dx9_layers[Dx9Layer::Lightmap as usize] = vec![lit];
+        let mut passes = crate::render::render_lightmap_shadows_dx9::dx9_shadow_passes().to_vec();
+        passes.push(crate::render::render_lights_halo2::gel_mask_pass());
+        finish_dx9_layers(&materials, &mut textures, &passes);
+        let bias = |material: usize, layer: Dx9Layer| {
+            let pass = &textures[material].dx9_layers[layer as usize][0];
+            (pass.depth_bias, pass.depth_slope_scale)
+        };
+        for mask in [Dx9Layer::ShadowMask, Dx9Layer::GelMask] {
+            assert_eq!(bias(0, mask), (-0.001, 2.0));
+            assert_eq!(bias(1, mask), (0.0, 0.0));
+        }
+        assert_eq!(bias(0, Dx9Layer::ShadowCaster), (0.0, 0.0));
+    }
 
     /// The model's hologram and damage passes go to its own materials, never
     /// to a held weapon's.

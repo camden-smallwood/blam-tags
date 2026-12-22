@@ -25,8 +25,9 @@ use crate::host::RenderLoader as _;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::rasterizer::rasterizer_states::ShaderCode;
+use crate::rasterizer::rasterizer_states::{PipelineLayoutKey, ShaderCode, StandardLayoutId};
 use crate::rasterizer::rasterizer_states::ShaderStageDesc;
 use crate::rasterizer::Gpu;
 use crate::rasterizer::PipelineKey;
@@ -80,6 +81,26 @@ pub struct ShaderStage {
 }
 
 impl ShaderStage {
+    /// These translated stages emit a single parameter block and do not
+    /// read the renderer's instance records. On Metal, put the frequently
+    /// changing dynamic offset after the stable textures and probe bindings.
+    /// Leave any unfamiliar declaration on the ordinary layout.
+    fn uniform_last(&self) -> Option<Self> {
+        use crate::render_methods::render_method_submit::BLOCK_OPENING;
+        let StageSource::Glsl { source, fragment } = &self.source else { return None };
+        if !matches!(self.label, "reach object" | "reach decorator" | "halo3 object" | "halo3 pass"
+            | "halo3 layer pass" | "halo4 material" | "ce structure vertex" | "ce structure pixel"
+            | "ce object vertex" | "ce object pixel")
+            || !source.contains(BLOCK_OPENING) || source.matches("set = 0").count() != 1
+            || source.contains("set = 3") || source.contains("set=3")
+        {
+            return None;
+        }
+        let opening = BLOCK_OPENING.replace("set = 0", "set = 3");
+        let text = source.replacen(BLOCK_OPENING, &opening, 1);
+        Some(Self { source: StageSource::Glsl { source: Arc::from(text), fragment: *fragment }, ..self.clone() })
+    }
+
     /// The stage's id: a stable hash of its source and entry, so the same
     /// stage registered twice is one stage.
     pub fn id(&self) -> ShaderId {
@@ -103,9 +124,18 @@ impl ShaderStage {
 
 /// The bind group layouts of a pass under the binding convention.
 pub struct StandardLayout {
+    pub(crate) id: StandardLayoutId,
     /// Groups 0 (uniform block, dynamic offset), 1 (textures and
     /// samplers), 2 (storage buffers, when the pass reads any) and 3 (instance records).
     pub groups: [Arc<wgpu::BindGroupLayout>; 4],
+    /// The texture supplying each sampler state is fixed by the layout.
+    pub(crate) sampler_sources: Vec<Option<usize>>,
+}
+
+impl StandardLayout {
+    pub(crate) fn pipeline_key(&self, uniform_last: bool) -> PipelineLayoutKey {
+        PipelineLayoutKey::Standard { id: self.id, uniform_last }
+    }
 }
 
 /// A [`StandardLayout`]'s key: the texture kinds, their sampler slots, the
@@ -116,6 +146,7 @@ type LayoutKey = (Vec<TextureKind>, Vec<u32>, u64, u32);
 #[derive(Default)]
 pub struct ShaderCache {
     stages: HashMap<ShaderId, ShaderStage>,
+    uniform_last: HashMap<ShaderId, (ShaderId, ShaderStage)>,
     layouts: HashMap<LayoutKey, Arc<StandardLayout>>,
     full_screen: HashMap<(usize, Option<wgpu::BufferBindingType>), Arc<wgpu::BindGroupLayout>>,
     /// The pipeline each full-screen stage last drew with
@@ -165,7 +196,12 @@ impl ShaderCache {
     /// Register `stage`; its id.
     pub fn register(&mut self, stage: ShaderStage) -> ShaderId {
         let id = stage.id();
-        self.stages.entry(id).or_insert(stage);
+        self.stages.entry(id).or_insert_with(|| {
+            if cfg!(target_os = "macos") && let Some(alternate) = stage.uniform_last() {
+                self.uniform_last.insert(id, (alternate.id(), alternate));
+            }
+            stage
+        });
         self.stage_owners.entry(id).or_default().note(self.owner);
         id
     }
@@ -204,6 +240,7 @@ impl ShaderCache {
         let stages: Vec<ShaderId> = self.stage_owners.iter_mut().filter_map(|(id, owners)| owners.release(owner).then_some(*id)).collect();
         for id in &stages {
             self.stages.remove(id);
+            self.uniform_last.remove(id);
             self.stage_owners.remove(id);
         }
         let slots: Vec<FullScreenSlot> = self.slot_owners.iter_mut().filter_map(|(slot, owners)| owners.release(owner).then(|| slot.clone())).collect();
@@ -223,6 +260,10 @@ impl ShaderCache {
 
     pub fn stage(&self, id: ShaderId) -> Option<&ShaderStage> {
         self.stages.get(&id)
+    }
+
+    pub(crate) fn uniform_last(&self, id: ShaderId) -> Option<&(ShaderId, ShaderStage)> {
+        self.uniform_last.get(&id)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -280,7 +321,9 @@ impl ShaderCache {
                 }
             })
             .collect();
-        texture_entries.extend(slot_filtering(slots, unfilterable).into_iter().enumerate().map(|(slot, filtering)| wgpu::BindGroupLayoutEntry {
+        let filtering = slot_filtering(slots, unfilterable);
+        let sampler_sources = sampler_sources(slots, unfilterable, &filtering);
+        texture_entries.extend(filtering.into_iter().enumerate().map(|(slot, filtering)| wgpu::BindGroupLayoutEntry {
             binding: sampler_binding(slot as u32),
             visibility,
             ty: wgpu::BindingType::Sampler(if filtering { wgpu::SamplerBindingType::Filtering } else { wgpu::SamplerBindingType::NonFiltering }),
@@ -309,7 +352,12 @@ impl ShaderCache {
                 count: None,
             }],
         );
-        let layout = Arc::new(StandardLayout { groups: [uniforms, texture_group, storage, records] });
+        // Give each interned shape an identity independent of addresses and
+        // of the lifetime of this shader cache.
+        static NEXT_LAYOUT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_LAYOUT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("standard layout IDs exhausted");
+        let layout = Arc::new(StandardLayout { id: StandardLayoutId(id), groups: [uniforms, texture_group, storage, records], sampler_sources });
         self.layouts.insert(key, layout.clone());
         layout
     }
@@ -437,6 +485,19 @@ pub fn slot_filtering(slots: &[u32], unfilterable: u64) -> Vec<bool> {
     filtering
 }
 
+/// Filtering slots take their first texture, point slots their first
+/// unfilterable texture. A hole in the slot numbering uses the default.
+fn sampler_sources(slots: &[u32], unfilterable: u64, filtering: &[bool]) -> Vec<Option<usize>> {
+    let mut sources = vec![None; filtering.len()];
+    for (i, &slot) in slots.iter().enumerate() {
+        let slot = slot as usize;
+        if filtering[slot] || (i < 64 && unfilterable & (1 << i) != 0) {
+            sources[slot].get_or_insert(i);
+        }
+    }
+    sources
+}
+
 #[cfg(test)]
 mod slot_tests {
     use crate::rasterizer::rasterizer_shader_definitions::slot_filtering;
@@ -457,6 +518,10 @@ mod slot_tests {
         assert_eq!(slot_filtering(&ungrouped, 0).len(), 18);
         assert!(slot_filtering(&ungrouped, 0).len() as u32 > MAX_SAMPLERS);
         assert_eq!(slot_filtering(&grouped, 1 << 4), vec![true, false, true]);
+        let slots = [2, 0, 0, 2, 0];
+        assert_eq!(super::sampler_sources(&slots, 0, &slot_filtering(&slots, 0)), [Some(1), None, Some(0)]);
+        let mask = (1 << 2) | (1 << 4);
+        assert_eq!(super::sampler_sources(&slots, mask, &slot_filtering(&slots, mask)), [Some(2), None, Some(0)]);
     }
 }
 
@@ -496,7 +561,14 @@ mod view_slot_tests {
             multiview_mask: None,
             cache: None,
         }));
-        let key = PipelineKey { vertex: ShaderId(1), fragment: Some(ShaderId(2)), layout: VertexLayoutId(0), targets: TargetSetId(0), state: PassState::default() };
+        let key = PipelineKey {
+            vertex: ShaderId(1),
+            fragment: Some(ShaderId(2)),
+            layout: VertexLayoutId(0),
+            bind_layout: PipelineLayoutKey::FullScreen { inputs: 0, constants: None },
+            targets: TargetSetId(0),
+            state: PassState::default(),
+        };
         let slot = FullScreenSlot::new("final", &key);
         let bindings = || FullScreenBindings {
             targets: TargetSet::default(),
@@ -509,6 +581,13 @@ mod view_slot_tests {
         cache.set_view(Some(10));
         cache.drew_full_screen(slot.clone(), bindings(), Arc::clone(&pipeline));
         assert!(cache.last_full_screen(&slot, &bindings()).is_some(), "control: the view finds its own last pipeline");
+        let alternate_fragment = FullScreenSlot::new("final", &PipelineKey { fragment: Some(ShaderId(3)), ..key.clone() });
+        assert!(cache.last_full_screen(&alternate_fragment, &bindings()).is_some(), "a compatible pending variant can reuse it");
+        let alternate_layout = FullScreenSlot::new("final", &PipelineKey {
+            bind_layout: PipelineLayoutKey::FullScreen { inputs: 1, constants: None },
+            ..key
+        });
+        assert!(cache.last_full_screen(&alternate_layout, &bindings()).is_none(), "a different layout cannot reuse it");
         cache.set_view(Some(20));
         assert!(cache.last_full_screen(&slot, &bindings()).is_none(), "another view never draws view 10's pipeline");
         cache.set_view(None);
@@ -529,6 +608,7 @@ use blam_sim::render::render_lightmap_shadows::ShadowApplyQuality;
 use blam_tags::render_method::AlphaBlendMode;
 use blam_tags::render_method::RenderMethodDefinition;
 use crate::rasterizer::rasterizer_shader_definitions_gen3::Gen3Sources;
+use crate::rasterizer::rasterizer_shader_definitions_odst::{STIPPLE_ENTRY, stipple_state};
 use blam_shade::shader_compiler::shader_define_gen3::base_defines;
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_states::VertexLayoutId;
@@ -775,7 +855,7 @@ impl Halo3Shaders {
     /// `vertex` with `states`, for a prewarm (LOAD-PERF F); `None` where it
     /// translates nothing.
     pub fn prewarm_pass(definition: &Arc<RenderMethodDefinition>, options: &[usize], entry: &str, vertex: Halo3Vertex, states: &[(&str, u32)]) -> Option<blam_shade::shader_compiler::shader_prewarm_gen3::PrewarmPass> {
-        if entry == "stipple" || !definition.entry_points.iter().any(|known| known == entry) {
+        if entry == STIPPLE_ENTRY || !definition.entry_points.iter().any(|known| known == entry) {
             return None;
         }
         let vertex = if definition.name == "water" { Halo3Vertex::World } else { vertex };
@@ -798,9 +878,29 @@ impl Halo3Shaders {
         vertex: Halo3Vertex,
         states: &[(&str, u32)],
     ) -> Result<PassRef, String> {
-        if entry == "stipple" {
+        if entry == STIPPLE_ENTRY {
             return Err("stipple is ODST's fade pre-pass (1-odst section 2.2); Halo 3 has none".to_owned());
         }
+        self.translated_pass(definition, options, entry, vertex, states)
+    }
+
+    /// ODST's fade pre-pass, `definition`'s `stipple` entry on `vertex`, in
+    /// [`stipple_state`]. A definition that lists none (every Halo 3 one) is
+    /// refused.
+    pub fn stipple_pass(&mut self, definition: &RenderMethodDefinition, options: &[usize], vertex: Halo3Vertex, states: &[(&str, u32)]) -> Result<PassRef, String> {
+        let pass = self.translated_pass(definition, options, STIPPLE_ENTRY, vertex, states)?;
+        Ok(PassRef { state: stipple_state(), ..pass })
+    }
+
+    /// `definition`'s pass for `entry`, whichever entry it is.
+    fn translated_pass(
+        &mut self,
+        definition: &RenderMethodDefinition,
+        options: &[usize],
+        entry: &str,
+        vertex: Halo3Vertex,
+        states: &[(&str, u32)],
+    ) -> Result<PassRef, String> {
         if !definition.entry_points.iter().any(|known| known == entry) {
             return Err(format!("{} has no entry point {entry}", definition.path));
         }
@@ -821,7 +921,18 @@ impl Halo3Shaders {
         let made = self
             .sources
             .translate_entry_for(Backend::Wgpu450, states, definition, options, entry, vertex.index(), own_albedo)
-            .and_then(|(vertex_stage, pixel_stage)| link(&vertex_stage, &pixel_stage, states))
+            .and_then(|(vertex_stage, pixel_stage)| {
+                // These passes always supply an explicit pipeline layout.
+                // The vertex uniforms form its prefix; declarations used
+                // only by the pixel shader must not split a shared VS.
+                use blam_shade::hlsl::emit::{LinkedVertexBindings, link_with_vertex_bindings};
+                let bindings = if crate::render::render::frame_caches_off("vertex_bindings") {
+                    LinkedVertexBindings::Pass
+                } else {
+                    LinkedVertexBindings::VertexOnly
+                };
+                link_with_vertex_bindings(&vertex_stage, &pixel_stage, states, bindings)
+            })
             .map(|linked| self.keep(linked, layout, entry_state(entry)))
             .map_err(|error| Arc::<str>::from(format!("{} {entry}: {error}", definition.path)));
         self.passes.insert(key, made.clone());

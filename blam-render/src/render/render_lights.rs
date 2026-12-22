@@ -4,6 +4,7 @@
 //! `render::render_lights`. Owned by B-7.
 
 use blam_sim::objects::lights::Halo3Lights;
+use blam_sim::render::camera_fx_settings::DARK_COLOR_MULTIPLIER;
 
 // ---------------------------------------------------------------------------
 // GPU: expensive lights (round 2)
@@ -12,7 +13,10 @@ use blam_sim::objects::lights::Halo3Lights;
 // `c_lights_view::render` orders it: if it casts, its shadow map from its
 // shadow camera (every caster mirror whose sphere meets the light's
 // frustum, objects and structure alike; G `0x18039EC5C`'s camera, 512²),
-// then its light added into the first lit target. The engine re-draws the
+// then its light added into both lit targets, the dark one's share divided
+// by `DARK_COLOR_MULTIPLIER` (`default_dynamic_light_ps` ends in
+// `convert_to_render_target`; Halo 3 Sapien 0x14083F110 passes surfaces 15
+// and 16 on, ODST Sapien 0x1408C7390 the same). The engine re-draws the
 // lit geometry with each material's `dynamic_light` entry; here a volume
 // round the light (its bounding sphere's cube, back faces) lights each
 // pixel from the frame's own targets instead: world position from the
@@ -20,8 +24,7 @@ use blam_sim::objects::lights::Halo3Lights;
 // 1`, as `shadow_apply.hlsl` reads the normal buffer), the light's
 // `s_simple_light` rows (`simple_lights_fx`'s falloff) and its shadow map
 // (bias 0.0008, one tap). `[inferred]`: no specular and no gel (each
-// material's own), and the dark target is not written. The per-frame
-// scale rides in the instance record's fade.
+// material's own). The per-frame scale rides in the instance record's fade.
 
 use std::sync::Arc;
 
@@ -59,7 +62,6 @@ use crate::render::render_instance::PickId;
 use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::views::render_player_view::Halo3Layer;
 use crate::render::views::render_player_view::Halo3Slot;
-use crate::render::render_stages::TargetRef;
 
 /// Expensive lights' volumes, drawn only by light-apply stages.
 pub const LIGHT_VOLUME: DrawableTags = DrawableTags::LIGHT_VOLUME;
@@ -100,8 +102,15 @@ fn vs_light(@location(0) position: vec3<f32>, @builtin(instance_index) i: u32) -
     return out;
 }}
 
+// `accum_pixel` (`render_target.fx`): the main lit target's light and the
+// dark target's.
+struct FsOut {{
+    @location(0) color: vec4<f32>,
+    @location(1) dark_color: vec4<f32>,
+}};
+
 @fragment
-fn fs_light(i: VsOut) -> @location(0) vec4<f32> {{
+fn fs_light(i: VsOut) -> FsOut {{
     let pix = vec2<i32>(i.clip.xy);
     let d = textureLoad(zbuffer, pix, 0).r;
     if (d <= 0.0) {{
@@ -141,20 +150,17 @@ fn fs_light(i: VsOut) -> @location(0) vec4<f32> {{
         albedo = textureLoad(albedo_buffer, pix, 0).rgb;
     }}
     let rgb = draw.rows[2].rgb * i.scale * falloff * max(dot(n, l), 0.0) * shadow * albedo * draw.eye.w;
-    return vec4<f32>(rgb, 0.0);
+    return FsOut(vec4<f32>(rgb, 0.0), vec4<f32>(rgb / {dark:?}, 0.0));
 }}
 ",
         bias = LIGHT_SHADOW_BIAS,
+        dark = DARK_COLOR_MULTIPLIER,
     )
 }
 
-/// Back faces, no depth, added into the first lit target.
+/// Back faces, no depth, added into both lit targets.
 pub fn light_apply_state() -> PassState {
-    let mut state = PassState { depth_write: false, cull: CullKey::FRONT, ..PassState::blended(BlendKey::additive()) };
-    for mask in state.write_mask.iter_mut().skip(1) {
-        *mask = 0;
-    }
-    state
+    PassState { depth_write: false, cull: CullKey::FRONT, ..PassState::blended(BlendKey::additive()) }
 }
 
 /// One expensive light's pass: its rows at rest (scale 1) and its shadow
@@ -215,31 +221,38 @@ pub fn cube_mesh(material: MaterialId) -> crate::render::render_mesh::MeshDesc {
     volume_mesh(&positions, &triangles, material)
 }
 
-/// Add a volume per drawing expensive light to the rig's layer.
-pub fn add_light_volumes(rig: &mut Halo3LightingRig, layer: &mut Halo3Layer, lights: &Halo3Lights) {
+/// Light `index`'s pass and where its volume stands (its sphere); none for
+/// a light that is not the drawing expensive kind.
+pub fn light_volume(lights: &Halo3Lights, index: usize, targets: &RigTargets, source: &Arc<str>) -> Option<(MaterialEntry, [f32; 12])> {
+    let at_rest = lights.expensive_at_rest(index, 0.0)?;
+    let sphere = lights.lights[index].sphere();
+    let passes = Arc::new(LightApplyMaterial {
+        rows: at_rest.rows,
+        shadow_view_proj: at_rest.shadow_view.view_projection(),
+        shadow_casting: at_rest.shadow_casting,
+        targets: targets.clone(),
+        vertex: wgsl_stage("halo3 light apply", source, "vs_light"),
+        fragment: wgsl_stage("halo3 light apply", source, "fs_light"),
+    });
+    let r = sphere.radius.max(1e-3);
+    let c = sphere.center;
+    Some((MaterialEntry { passes }, [r, 0.0, 0.0, 0.0, r, 0.0, 0.0, 0.0, r, c[0], c[1], c[2]]))
+}
+
+/// Add a volume per drawing expensive light from the `first`th to the rig's
+/// layer.
+pub fn add_light_volumes(rig: &mut Halo3LightingRig, layer: &mut Halo3Layer, lights: &Halo3Lights, first: usize) {
     let source: Arc<str> = Arc::from(light_apply_source());
     let cube = cube_mesh(MaterialId(0));
-    for (index, light) in lights.lights.iter().enumerate() {
-        let Some(at_rest) = lights.expensive_at_rest(index, 0.0) else { continue };
-        let sphere = light.sphere();
-        layer.materials.push(MaterialEntry {
-            passes: Arc::new(LightApplyMaterial {
-                rows: at_rest.rows,
-                shadow_view_proj: at_rest.shadow_view.view_projection(),
-                shadow_casting: at_rest.shadow_casting,
-                targets: rig.targets.clone(),
-                vertex: wgsl_stage("halo3 light apply", &source, "vs_light"),
-                fragment: wgsl_stage("halo3 light apply", &source, "fs_light"),
-            }),
-        });
+    for index in first..lights.lights.len() {
+        let Some((material, transform)) = light_volume(lights, index, &rig.targets, &source) else { continue };
+        layer.materials.push(material);
         let mut desc = cube.clone();
         desc.parts[0].material = MaterialId((layer.materials.len() - 1) as u32);
         layer.meshes.push(MeshEntry { desc });
-        let r = sphere.radius.max(1e-3);
-        let c = sphere.center;
         layer.instances.push(Instance {
             mesh: MeshId((layer.meshes.len() - 1) as u32),
-            transform: [r, 0.0, 0.0, 0.0, r, 0.0, 0.0, 0.0, r, c[0], c[1], c[2]],
+            transform,
             lighting: InstanceLighting::None,
             cubemap: None,
             fade: FadeRange::default(),
@@ -257,15 +270,15 @@ pub fn add_light_volumes(rig: &mut Halo3LightingRig, layer: &mut Halo3Layer, lig
 pub fn light_stages(rig: &Halo3LightingRig, instance_base: u32, frame: &RigFrame<'_>) -> Vec<(Halo3Slot, crate::render::render_stages::StageDesc)> {
     let mut out = Vec::new();
     let lights = frame.lights.for_view(frame.view, frame.caps);
+    let hidden = frame.objects.hidden.current();
     for e in &lights.expensive {
         let Some(&volume) = rig.light_volumes.get(&e.light) else { continue };
         if e.shadow_casting {
             let planes = e.shadow_view.frustum();
-            let casters: Vec<(u32, f32)> = rig.mirrors_in(&planes).into_iter().map(|local| (instance_base + local, 1.0)).collect();
+            let casters: Vec<(u32, f32)> = rig.mirrors_in(&planes, &hidden).into_iter().map(|local| (instance_base + local, 1.0)).collect();
             out.push((Halo3Slot::Lights, rig.generate_stage("halo3 light shadow", rig.targets.light_shadow(), e.shadow_view, casters, blam_sim::render::render_lightmap_shadows::SHADOW_RESOLUTION)));
         }
-        let color = vec![rig.targets.lit.first().copied().unwrap_or(TargetRef::Hdr)];
-        out.push((Halo3Slot::Lights, rig.volume_stage("halo3 light apply", (LIGHT_VOLUME, LIGHT_APPLY), frame.view, vec![(instance_base + volume, e.scale)], color)));
+        out.push((Halo3Slot::Lights, rig.volume_stage("halo3 light apply", (LIGHT_VOLUME, LIGHT_APPLY), frame.view, vec![(instance_base + volume, e.scale)], rig.targets.lit.clone())));
     }
     out
 }

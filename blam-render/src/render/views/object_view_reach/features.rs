@@ -44,8 +44,8 @@
 //!   set through the effects layer ([`ObjectParticles`], the stage
 //!   `next::effects::layer::particle_stage`).
 //! - **Bloom** (`ReachGame::bloom`, `reach::bloom::ReachBloom`), after the
-//!   transparents: the level frame's chain at the frame's size
-//!   ([`reach_bloom_chain_at`], the GL preview's defaults): above 720 lines
+//!   transparents: the level's bloom without the level exposure meter
+//!   (the GL preview's defaults): above 720 lines
 //!   (landscape) or 1152 columns (portrait) the fixed levels (288×180,
 //!   72×45, 18×11); below, the GL preview's low path (the frame halved into
 //!   `accum_LDR_temp`, the curve straight into `aux_small`, the levels the
@@ -85,7 +85,7 @@ use crate::render::screen_postprocess_reach::BLOOM_RESULT;
 use crate::render::screen_postprocess_reach::ReachBloomChain;
 use crate::render::screen_postprocess_reach::ReachBloomSettings;
 use crate::render::screen_postprocess_reach::bloom_targets_at;
-use crate::render::screen_postprocess_reach::reach_bloom_chain_at;
+use crate::render::screen_postprocess_reach::object_bloom_chain_at;
 use crate::render::render_lights_reach::LIGHT;
 use crate::render::render_lights_reach::REACH_LIGHT;
 use crate::render::render_lights_reach::ReachScreenLight;
@@ -573,7 +573,9 @@ fn light_values(light: &ReachScreenLight, camera: &LightCamera) -> Vec<f32> {
         v4(light.color, light.power),
         [tan, aspect, frustum, if light.specular { 1.0 } else { 0.0 }],
         v4(camera.eye, 1.0),
-        // The object view's lights keep the whole screen.
+        // `light_rect` projects a world-space box forward. `world_at` can round
+        // a pixel outside that projection back into the light, even with the
+        // helper's one-pixel pad and the oversized triangle's extra coverage.
         crate::render::render_lights_reach::FULL_SCREEN_RECT,
     ] {
         values.extend(row);
@@ -640,6 +642,10 @@ pub fn object_screen_light(light: &ReachLitLight, exposure: f32) -> ReachScreenL
         power: light.falloff_power,
         frustum,
         near_fading: 0.0,
+        owner: None,
+        // The preview has no clusters.
+        place: None,
+        live: None,
     }
 }
 
@@ -811,9 +817,9 @@ pub struct ObjectBloom {
 }
 
 impl ObjectBloom {
-    /// The bloom of a frame of `size` ([`reach_bloom_chain_at`]).
+    /// The bloom of an object frame of `size`.
     pub fn at(settings: &ReachBloomSettings, size: [u32; 2]) -> Self {
-        Self { chain: reach_bloom_chain_at(settings, size, BLOOM_TEMP), targets: bloom_targets_at(size) }
+        Self { chain: object_bloom_chain_at(settings, size, BLOOM_TEMP), targets: bloom_targets_at(size) }
     }
 }
 
@@ -857,7 +863,7 @@ pub struct ObjectFrameLayout {
 /// The frame's targets: Halo 3's albedo and normal, the shadow's mask and
 /// map (1×1 stand-ins without the shadow), a stand-in at `Frame(4)`, and the
 /// bloom levels at the level frame's indices (`Frame(5)` to `Frame(10)`,
-/// which [`reach_bloom_chain_at`]'s stages name) and the low path's temp
+/// which the bloom stages name) and the low path's temp
 /// ([`BLOOM_TEMP`]) with the bloom.
 pub fn object_frame_targets(base: &[TargetDesc], layout: &ObjectFrameLayout) -> Vec<TargetDesc> {
     let stand_in = |name| TargetDesc { name, format: wgpu::TextureFormat::Rgba8Unorm, size: Some([1, 1]) };
@@ -1282,6 +1288,24 @@ mod tests {
         frame.stages.iter().map(|stage| stage.name).collect()
     }
 
+    #[test]
+    fn object_bloom_preserves_every_bloom_tap_without_the_level_meter() {
+        use crate::render::views::render_player_view_reach::EXPOSURE_TARGET;
+        use crate::render::screen_postprocess_reach::reach_bloom_chain_at;
+        let settings = ReachBloomSettings::default();
+        for size in [[1000, 700], [2460, 1568]] {
+            let level = reach_bloom_chain_at(&settings, size, BLOOM_TEMP);
+            let object = ObjectBloom::at(&settings, size);
+            let operations = |chain: &ReachBloomChain| chain.stages.iter()
+                .filter(|stage| stage.name != "reach exposure")
+                .map(|stage| (stage.name, stage.targets.clone(), stage.kind.full_screen_shader()))
+                .collect::<Vec<_>>();
+            assert_eq!(operations(&object.chain), operations(&level));
+            assert!(object.chain.stages.iter().all(|stage| !stage.targets.color.contains(&EXPOSURE_TARGET)));
+            assert_eq!(level.stages.iter().any(|stage| stage.targets.color.contains(&EXPOSURE_TARGET)), size[1] > 720);
+        }
+    }
+
     /// With every feature the stages sit in the GL order: the shadow's map,
     /// clear and apply between the albedo decals and the static lighting,
     /// the screen lights after it, the particles right after the
@@ -1393,6 +1417,7 @@ mod tests {
             range: [5.0, 1.0],
             cheap: false,
             near_fading: 0.0,
+            priority: None,
         }
     }
 
@@ -1438,6 +1463,59 @@ mod tests {
         for axis in 0..3 {
             assert!((back[axis] / back[3] - world[axis]).abs() < 1e-4, "{back:?}");
         }
+    }
+
+    #[test]
+    fn a_projected_box_can_miss_a_reconstructed_lit_pixel() {
+        use blam_sim::camera::orbiting_camera::{OrbitProjection, depth_map_coefficients};
+        use blam_sim::render::render_view::mat_vec;
+        use crate::render::render_lights_reach::light_rect;
+
+        let orbit = OrbitProjection {
+            center: [16_777_216.0, 0.0, 0.0],
+            scale: 1.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            clip_scale: [1.0; 2],
+            clip_offset: [0.0; 2],
+            depth_scale: 1.0,
+            depth_map: depth_map_coefficients(None),
+            perspective: 0.0,
+        };
+        let size = [63, 63];
+        let camera = light_camera(&view_projection(&orbit), eye_position(&orbit)).expect("inverts");
+        let mut light = lit(false);
+        light.origin = orbit.center;
+        light.forward = [0.0, 1.0, 0.0];
+        light.attenuation[0] = 0.125;
+        let light = object_screen_light(&light, 1.0);
+
+        let frag = [47.5, 31.5];
+        let ndc: [f32; 2] = std::array::from_fn(|axis| frag[axis] / size[axis] as f32 * 2.0 - 1.0);
+        let [x0, _, x1, _] = light_rect(&View::of_orbit(&orbit, size), light.position, light.attenuation[0]);
+        // The furthest vertex is at t = 2, beyond even the padded rectangle.
+        assert!(ndc[0] > 2.0 * x1 - x0);
+
+        let depth = 0.49609375;
+        let back = mat_vec(&camera.inverse, [ndc[0], ndc[1], depth * 2.0 - 1.0, 1.0]);
+        let world: [f32; 3] = std::array::from_fn(|axis| back[axis] / back[3]);
+        // world_at rounds X back to the eye's and light's X; both the ray and
+        // the direction to the light are on the Y axis.
+        assert_eq!(world, [light.position[0], 0.0625, 0.0]);
+        assert_eq!(camera.eye, [light.position[0], -100_000.0, 0.0]);
+        let distance = world[1] - light.position[1];
+        assert!(distance > 0.0 && distance < light.attenuation[0]);
+        assert!(1.0 > light.attenuation[2], "the forward ray is within the angular cutoff");
+    }
+
+    #[test]
+    fn object_screen_lights_keep_full_coverage() {
+        use crate::render::render_lights_reach::FULL_SCREEN_RECT;
+
+        let light = object_screen_light(&lit(true), 1.0);
+        let camera = LightCamera::default();
+        let normal = light_values(&light, &camera);
+        assert!(normal.ends_with(&FULL_SCREEN_RECT));
     }
 
     /// The apply validates in naga; its block is the header's 96 bytes

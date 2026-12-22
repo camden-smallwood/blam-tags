@@ -53,15 +53,15 @@
 //!
 //! What then targets the loop's game object: its start (`in` / `loop`) and
 //! stop (`out`) posts, its `looping_scale`, `looping_sound_speed` (H4
-//! `0x140212350` case 4) and `looping_alternate` (handler case `0x1E`)
-//! parameters, and its owner's `Sound RTPCs` rows aimed at the attachment
-//! (message 33, handler case `0x21`: `SetRTPCValue` on the record's `+28`,
-//! skipped while it is `NONE`; wwise-producers.md: attachment 7's
-//! `npc_storm_player_sprint` on emitter 714, the object's
-//! `player_sprint_charge` on 712). The aux-send refresh (H4 `0x14034A050`,
-//! H2AMP `0x1403471F0`) and the obstruction both run per emitter over the
-//! whole emitter pool, so the loop's emitter gets the shared send list and
-//! its own obstruction like any other.
+//! `0x140212350` case 4) and, for an impact's loop alone,
+//! `looping_alternate` (handler case `0x1E`) parameters, and its owner's
+//! `Sound RTPCs` rows aimed at the attachment (message 33, handler case
+//! `0x21`: `SetRTPCValue` on the record's `+28`, skipped while it is
+//! `NONE`; wwise-producers.md: attachment 7's `npc_storm_player_sprint` on
+//! emitter 714, the object's `player_sprint_charge` on 712). The aux-send
+//! refresh (H4 `0x14034A050`, H2AMP `0x1403471F0`) and the obstruction both
+//! run per emitter over the whole emitter pool, so the loop's emitter gets
+//! the shared send list and its own obstruction like any other.
 //!
 //! **Loop parameters** (H4 `0x140212350` case 4, every update while the
 //! emitter plays; H2AMP `0x14020E020` the same):
@@ -511,7 +511,7 @@ impl LoopEmitters {
     }
 
     /// The emitter a loop's own game parameters go to (`looping_scale`,
-    /// `looping_sound_speed`, `looping_alternate`: the record's `+28`).
+    /// `looping_sound_speed`: the record's `+28`).
     pub fn route(&self, owner: OwnerId, producer: ProducerKind, ordinal: u32, run: u32) -> OwnerId {
         self.emitter_for(owner, producer, ordinal, Some(run))
     }
@@ -849,7 +849,7 @@ mod tests {
     }
 
     fn attachment(ordinal: u16, looping: &str) -> PlannedAttachment {
-        PlannedAttachment { ordinal, looping: looping.to_owned(), marker: None, primary_scale: None, secondary_scale: None, primary_rest: None, secondary_rest: None, turn_off_with: None }
+        PlannedAttachment { ordinal, looping: looping.to_owned(), marker: None, primary_scale: None, alternate_function: None, primary_rest: None, alternate_rest: None, turn_off_with: None }
     }
 
     fn vehicle() -> PlannedOwner {
@@ -896,7 +896,7 @@ mod tests {
             plan.insert_looping(Arc::new(l));
         }
         let owner = vehicle();
-        let rows = vec![ObjectRtpc { row: 0, target: RtpcTarget::Attachment(1), function: "body_vitality".to_owned(), name: "veh_scorpion_health".to_owned(), parameter: wwise_short_id("veh_scorpion_health"), rest: 1.0 }];
+        let rows = vec![ObjectRtpc { row: 0, target: RtpcTarget::Attachment(1), function: "body_vitality".to_owned(), name: "veh_scorpion_health".to_owned(), parameter: wwise_short_id("veh_scorpion_health"), rest: 1.0, inactive: 0.0 }];
         plan.object_rtpcs.insert(owner.locator.clone(), Arc::new(rows));
         plan.owners = vec![owner];
         plan

@@ -131,7 +131,8 @@ use blam_shade::hlsl::parse::Program;
 use blam_shade::interface::{TextureKind as InterfaceTextureKind, UniformBlock, ValueType, WgpuInterface};
 use crate::render::render_objects_halo4::H4ObjectMeshes;
 use blam_sim::objects::object_types::object_type_from_group_tag;
-use blam_sim::objects::lights::OBJECT_FUNCTION_TIME;
+use blam_sim::objects::object_functions::live::{NamedFunctions, Shown};
+use blam_sim::objects::object_functions::object_value;
 use crate::render::render_objects::Halo3LevelObjects;
 use crate::render::render_objects::region_mask;
 use blam_sim::effects::cheap_attachments_halo4::{h4_always_shield, h4_effect_shield_parts};
@@ -264,17 +265,17 @@ struct ShieldFrame {
 pub struct H4LevelShieldSource {
     /// The object's own shield (no damage, no hit), not an effect's.
     pub own: bool,
-    /// An effect's event age over its duration (`event_time`).
-    pub age: f32,
+    /// An effect's event age over its duration (`event_time`); none while
+    /// it does not run.
+    pub age: Shown<f32>,
     /// An effect's scale A, which `render_object_internal` (M 0x1408EE840)
     /// reads where Reach reads vitality 1.
-    pub scale: f32,
+    pub scale_by: String,
     /// The hit's point (an effect's location) or, for the object's own, its
     /// bounding sphere's centre, in the world.
     pub point: [f32; 3],
-    /// The object's functions at rest, which the shield's functions read by
-    /// name.
-    pub values: blam_sim::objects::object_functions::FunctionValues,
+    /// The object's functions, which the shield's functions read by name.
+    pub functions: NamedFunctions,
 }
 
 /// The shield on the object's parts (module doc).
@@ -428,15 +429,23 @@ impl H4ShieldMaterial {
         };
         let time = draw.scene.constants.view.time;
         let settings = &self.shield.settings;
+        let functions = source.functions.at(time);
         if source.own {
-            for (name, value) in self.shield.values(0.0, time, Some(&source.values), source.point) {
+            for (name, value) in self.shield.values(0.0, time, Some(&functions), source.point) {
                 values.insert(name.to_owned(), Gen3Value::Floats(value));
             }
         } else {
-            let state = settings.effect_state(source.age, time, Some(&source.values)).with_vitality(source.scale);
+            let running = source.age.at(time);
+            let age = running.unwrap_or(0.0);
+            let state = settings.effect_state(age, time, Some(&functions)).with_vitality(object_value(Some(&functions), &source.scale_by));
             let own = settings.values(&state, source.point);
-            let impact = settings.effect_impact(&state, source.age, source.point);
-            for (name, value) in own.into_iter().chain(impact) {
+            let impact = settings.effect_impact(&state, age, source.point);
+            for (name, mut value) in own.into_iter().chain(impact) {
+                // The game submits nothing while the event does not run;
+                // here the draw stays and adds nothing.
+                if running.is_none() && matches!(name, "edge_glow" | "plasma_color" | "plasma_edge_color" | "impact0_color") {
+                    value = [0.0; 4];
+                }
                 values.insert(name.to_owned(), Gen3Value::Floats(value));
             }
         }
@@ -689,13 +698,13 @@ pub fn place_h4_level_shields(
         let Some(definition) = objects.definition_of(index) else { continue };
         let Some(group) = definition.tag.group.map(u32::to_be_bytes).filter(|&tag| object_type_from_group_tag(blam_tags::game::GameId::Halo4, tag).is_some()) else { continue };
         let Ok(tag) = reader.load(&definition.tag.path, blam_sim::tag_files::reference_group_name(&definition.tag), group) else { continue };
-        let values = || objects.function_values_at_rest(index, &[], OBJECT_FUNCTION_TIME);
+        let functions = || NamedFunctions::every(objects, index);
         for part in h4_effect_shield_parts(objects, index, &tag, reader) {
-            let source = H4LevelShieldSource { own: false, age: part.part.age, scale: part.scale, point: part.part.point, values: values() };
+            let source = H4LevelShieldSource { own: false, age: part.part.age, scale_by: part.scale_by, point: part.part.point, functions: functions() };
             jobs.push((index, part.part.path, source));
         }
         if let Some((_, path)) = h4_always_shield(reader, &tag) {
-            let source = H4LevelShieldSource { own: true, age: 0.0, scale: 1.0, point: object.sphere.center, values: values() };
+            let source = H4LevelShieldSource { own: true, age: Shown::always(0.0), scale_by: String::new(), point: object.sphere.center, functions: functions() };
             owns.push((index, path, source));
         }
     }
@@ -728,7 +737,7 @@ pub fn place_h4_level_shields(
                 continue;
             }
         };
-        let (own, age, scale) = (shield_source.own, shield_source.age, shield_source.scale);
+        let (own, age, scale_by) = (shield_source.own, shield_source.age.first, shield_source.scale_by.clone());
         let material = match H4ShieldMaterial::level_shield(shield, builder.shaders(), reader, DepthConvention::Direct, entry, shield_source) {
             Ok(material) => material,
             Err(why) => {
@@ -761,7 +770,7 @@ pub fn place_h4_level_shields(
             pick: PickId::NONE,
         });
         let what = if own { "own, render always" } else { "effect" };
-        out.notes.push(format!("{path} ({what}) on object {index} ({}): age {age:.3}, scale {scale:.3}", model.render_model));
+        out.notes.push(format!("{path} ({what}) on object {index} ({}): age {age:.3}, scale {scale_by:?}", model.render_model));
         out.materials.push(material);
     }
     out.instances = first..scene.instances.len() as u32;

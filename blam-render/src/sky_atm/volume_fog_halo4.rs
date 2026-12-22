@@ -585,76 +585,106 @@ impl H4VolumeFog {
         let nearest = seen.iter().map(|p| part_distances(view.position, &p.sphere)[0]).fold(f32::MAX, f32::min);
         let tested = nearest > 0.0;
         self.apply.set(ApplyConstants { fog, nearest_depth: if tested { near / nearest } else { 0.0 }, inverse_near: 1.0 / near });
-        let surface = TargetRef::Frame(self.base());
-        let one = |instance: u32| Some(Arc::new(StageView { view: *view, visible: Some(VisibleSet { instances: vec![(instance, 1.0)], objects: Vec::new() }), viewport: None }));
-        let on_surface = TargetSet { color: vec![surface], depth: Some(TargetRef::Depth), inputs: Vec::new() };
-        let clear_bit = |name: &'static str, clear: Option<ClearValues>| StageDesc {
-            name,
-            kind: StageKind::Draw,
-            targets: on_surface.clone(),
-            clear,
-            select: Select { tags: DrawableTags::SCREEN, pass: PassFilter::All },
-            entry: VOLUME_FOG_APPLY_UNTESTED,
-            state_override: Some(clear_bit_state()),
-            view: one(self.apply_quad),
-            ..StageDesc::default()
+        let drawn: Vec<VolumeDraw> = seen
+            .iter()
+            .map(|p| VolumeDraw { instances: vec![p.instance], fix_quads: vec![p.fix_quad], inside: camera_inside(view.position, near, &p.sphere, &p.bounds) })
+            .collect();
+        let mut out = VolumeFogStages {
+            parts: drawn.len(),
+            inside: drawn.iter().filter(|draw| draw.inside).count(),
+            volumes: volume_stages(view, self.base(), self.apply_quad, &drawn),
+            apply: None,
         };
-        let mut out = VolumeFogStages { parts: seen.len(), ..VolumeFogStages::default() };
-        out.volumes.push(clear_bit("volume fog clear", Some(ClearValues { color: Some([0.0; 4]), depth: None, stencil: None })));
-        let instance_select = Select { tags: DrawableTags::INSTANCE, pass: PassFilter::All };
-        for part in seen {
-            if camera_inside(view.position, near, &part.sphere, &part.bounds) {
-                out.inside += 1;
-                out.volumes.push(StageDesc {
-                    name: "volume fog stencil",
-                    kind: StageKind::Draw,
-                    targets: on_surface.clone(),
-                    select: instance_select,
-                    entry: VOLUME_FOG_STENCIL,
-                    stencil_reference: VOLUME_FOG_BIT,
-                    view: one(part.instance),
-                    ..StageDesc::default()
-                });
-            }
-            out.volumes.push(StageDesc {
-                name: "volume fog depth",
-                kind: StageKind::Draw,
-                targets: on_surface.clone(),
-                select: instance_select,
-                entry: VOLUME_FOG_DEPTH,
-                stencil_reference: VOLUME_FOG_BIT,
-                view: one(part.instance),
-                ..StageDesc::default()
-            });
-            out.volumes.push(StageDesc {
-                name: "volume fog overlap fix",
-                kind: StageKind::Draw,
-                targets: on_surface.clone(),
-                select: Select { tags: DrawableTags::SCREEN, pass: PassFilter::All },
-                entry: VOLUME_FOG_FIX,
-                stencil_reference: VOLUME_FOG_BIT,
-                depth_read_only: true,
-                view: one(part.fix_quad),
-                ..StageDesc::default()
-            });
-            out.volumes.push(clear_bit("volume fog stencil zero", None));
-        }
-        out.volumes.extend(post_stages(self.base()));
         if let Some(sorted) = &self.sorted {
             sorted.show(view, Some(nearest));
             return out;
         }
-        out.apply = Some(StageDesc {
-            name: "volume fog apply",
-            kind: StageKind::Draw,
-            targets: TargetSet { color: vec![TargetRef::Hdr], depth: tested.then_some(TargetRef::Depth), inputs: Vec::new() },
-            select: Select { tags: DrawableTags::SCREEN, pass: PassFilter::All },
-            entry: if tested { VOLUME_FOG_APPLY } else { VOLUME_FOG_APPLY_UNTESTED },
-            depth_read_only: tested,
-            view: one(self.apply_quad),
-            ..StageDesc::default()
-        });
+        out.apply = Some(apply_stage(view, self.apply_quad, tested));
         out
+    }
+
+    /// Every pass of every part from inside and outside it, the apply z
+    /// tested and not where it is its own stage: for the loading pass, whose
+    /// camera may see no part, or stand where the blended fog is 0.
+    pub(crate) fn preload_stages(&self, view: &View) -> Vec<StageDesc> {
+        if self.parts.is_empty() {
+            return Vec::new();
+        }
+        let every = VolumeDraw {
+            instances: self.parts.iter().map(|part| part.instance).collect(),
+            fix_quads: self.parts.iter().map(|part| part.fix_quad).collect(),
+            inside: true,
+        };
+        let mut stages = volume_stages(view, self.base(), self.apply_quad, &[every]);
+        if self.sorted.is_none() {
+            stages.extend([true, false].map(|tested| apply_stage(view, self.apply_quad, tested)));
+        }
+        stages
+    }
+}
+
+/// Parts drawn together: one a view's draw, every one a loading pass's.
+struct VolumeDraw {
+    instances: Vec<u32>,
+    fix_quads: Vec<u32>,
+    /// The camera is inside: the stencil pass draws first.
+    inside: bool,
+}
+
+fn view_of(view: &View, instances: &[u32]) -> Option<Arc<StageView>> {
+    let visible = VisibleSet { instances: instances.iter().map(|&instance| (instance, 1.0)).collect(), objects: Vec::new() };
+    Some(Arc::new(StageView { view: *view, visible: Some(visible), viewport: None }))
+}
+
+/// Stage 10 for `draws` on the surfaces from frame target `base`: the clear,
+/// each one's passes, the downsample and blur.
+fn volume_stages(view: &View, base: u32, apply_quad: u32, draws: &[VolumeDraw]) -> Vec<StageDesc> {
+    let on_surface = TargetSet { color: vec![TargetRef::Frame(base)], depth: Some(TargetRef::Depth), inputs: Vec::new() };
+    let clear_bit = |name: &'static str, clear: Option<ClearValues>| StageDesc {
+        name,
+        kind: StageKind::Draw,
+        targets: on_surface.clone(),
+        clear,
+        select: Select { tags: DrawableTags::SCREEN, pass: PassFilter::All },
+        entry: VOLUME_FOG_APPLY_UNTESTED,
+        state_override: Some(clear_bit_state()),
+        view: view_of(view, &[apply_quad]),
+        ..StageDesc::default()
+    };
+    let part_pass = |name: &'static str, entry: EntryName, tags: DrawableTags, instances: &[u32]| StageDesc {
+        name,
+        kind: StageKind::Draw,
+        targets: on_surface.clone(),
+        select: Select { tags, pass: PassFilter::All },
+        entry,
+        stencil_reference: VOLUME_FOG_BIT,
+        view: view_of(view, instances),
+        ..StageDesc::default()
+    };
+    let mut out = vec![clear_bit("volume fog clear", Some(ClearValues { color: Some([0.0; 4]), depth: None, stencil: None }))];
+    for draw in draws {
+        if draw.inside {
+            out.push(part_pass("volume fog stencil", VOLUME_FOG_STENCIL, DrawableTags::INSTANCE, &draw.instances));
+        }
+        out.push(part_pass("volume fog depth", VOLUME_FOG_DEPTH, DrawableTags::INSTANCE, &draw.instances));
+        out.push(StageDesc { depth_read_only: true, ..part_pass("volume fog overlap fix", VOLUME_FOG_FIX, DrawableTags::SCREEN, &draw.fix_quads) });
+        out.push(clear_bit("volume fog stencil zero", None));
+    }
+    out.extend(post_stages(base));
+    out
+}
+
+/// The apply as its own stage (without [`VolumeFogSorted`]).
+fn apply_stage(view: &View, quad: u32, tested: bool) -> StageDesc {
+    StageDesc {
+        name: "volume fog apply",
+        kind: StageKind::Draw,
+        targets: TargetSet { color: vec![TargetRef::Hdr], depth: tested.then_some(TargetRef::Depth), inputs: Vec::new() },
+        select: Select { tags: DrawableTags::SCREEN, pass: PassFilter::All },
+        entry: if tested { VOLUME_FOG_APPLY } else { VOLUME_FOG_APPLY_UNTESTED },
+        depth_read_only: tested,
+        view: view_of(view, &[quad]),
+        ..StageDesc::default()
     }
 }
 
@@ -708,6 +738,40 @@ mod tests {
         assert_ne!(apply_state(true).blend, depth_pass_state().blend);
         assert_ne!(apply_state(true).depth_compare, apply_state(false).depth_compare);
         assert_ne!(clear_bit_state().stencil, invert_stencil());
+    }
+
+    /// The loading pass asks for every part from inside it, in the targets
+    /// and states of a view's own draws.
+    #[test]
+    fn the_loading_pass_asks_for_every_part_and_pass() {
+        let view = level_view();
+        let draw = |ids: &[u32], inside| VolumeDraw { instances: ids.to_vec(), fix_quads: ids.iter().map(|id| id + 100).collect(), inside };
+        let live = volume_stages(&view, 10, 7, &[draw(&[1], false), draw(&[2], true)]);
+        assert_eq!(live.iter().map(|stage| stage.name).collect::<Vec<_>>(), [
+            "volume fog clear",
+            "volume fog depth", "volume fog overlap fix", "volume fog stencil zero",
+            "volume fog stencil", "volume fog depth", "volume fog overlap fix", "volume fog stencil zero",
+            "volume fog downsample", "volume fog blur across", "volume fog blur down",
+        ]);
+        let preload = volume_stages(&view, 10, 7, &[draw(&[1, 2], true)]);
+        let listed = |stage: &StageDesc| -> Vec<u32> {
+            let own = stage.view.as_ref().and_then(|own| own.visible.as_ref());
+            own.into_iter().flat_map(|visible| &visible.instances).map(|&(id, _)| id).collect()
+        };
+        for stage in &live {
+            let asked = preload.iter().find(|asked| asked.name == stage.name).unwrap_or_else(|| panic!("{} is not asked for", stage.name));
+            assert_eq!(
+                (asked.entry, &asked.targets, &asked.state_override, asked.depth_read_only, asked.select),
+                (stage.entry, &stage.targets, &stage.state_override, stage.depth_read_only, stage.select),
+                "{}", stage.name
+            );
+            let all = listed(asked);
+            assert!(listed(stage).iter().all(|id| all.contains(id)), "{}", stage.name);
+        }
+        for (tested, entry) in [(true, VOLUME_FOG_APPLY), (false, VOLUME_FOG_APPLY_UNTESTED)] {
+            let apply = apply_stage(&view, 7, tested);
+            assert_eq!((apply.entry, apply.targets.depth.is_some(), apply.depth_read_only), (entry, tested, tested));
+        }
     }
 
     /// The post stages read 57 into 58, blur through 59 and end in 58.

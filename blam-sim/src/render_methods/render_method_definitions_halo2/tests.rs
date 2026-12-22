@@ -145,6 +145,7 @@ fn the_source_file_follows_the_pass_path() {
             compare: None,
             write: false,
         },
+        depth_bias: Default::default(),
         cull: Default::default(),
         channels: ChannelMask::All,
         custom_channels: None,

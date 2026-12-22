@@ -18,6 +18,7 @@ use std::sync::Arc;
 use blam_sim::objects::object_placement::ObjectType;
 #[cfg(test)]
 use blam_sim::physics::collisions::LeafLocator as _;
+use blam_sim::objects::object_functions::live::{EffectValues, LiveObjects};
 use blam_sim::scenario::scenario::Placement;
 use blam_sim::scenario::scenario_zone_state::Level;
 #[cfg(test)]
@@ -35,7 +36,6 @@ use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::render::render_view::PlacementTurn;
 use blam_sim::effects::strips::Gen3StripAt;
-use blam_sim::effects::effects::projectiles::ProjectilePartAt;
 #[cfg(test)]
 use {blam_sim::camera::flying_camera::FlyingCamera, blam_sim::render::render_view::View};
 #[cfg(test)]
@@ -214,6 +214,13 @@ impl<'a> EffectSceneryLoader<'a> {
         self
     }
 
+    /// The same loader, its effects following the functions of `live`, the
+    /// level's objects that move ([`EffectScenery::live`]).
+    pub fn with_live(mut self, live: &LiveObjects) -> Self {
+        self.scenery.live = live.clone();
+        self
+    }
+
     /// The same loader reading `objects` instead.
     pub fn with_objects(mut self, objects: SceneryObjects) -> Self {
         self.scenery.objects = objects;
@@ -266,13 +273,15 @@ impl<'a> EffectSceneryLoader<'a> {
     ) -> Vec<ParticleSet> {
         let game = self.scenery.game();
         let mut sets = Vec::new();
-        for PlacedScenery { index, placement, path, loaded, values } in self.placed(level, time, None) {
-            let to_world = placement_transform_of(game, placement);
+        for scenery in self.placed(level, time, None) {
+            let to_world = placement_transform_of(game, scenery.placement);
             let turn = PlacementTurn::of(&to_world);
             // PROJ: each projectile part's own effect's systems, a set per
             // slot of its flights ([`SetFlight`]), on the object's space.
+            let firing = scenery.firing(&turn, time);
+            let PlacedScenery { index, path, loaded, values, .. } = scenery;
             let mut made = Vec::new();
-            for part in &placed_by(&loaded.projectiles, &turn, ProjectilePartAt::placed_by) {
+            for part in &firing {
                 let projectile = self.projectile(&part.path);
                 if projectile.systems.is_empty() {
                     continue;
@@ -296,8 +305,7 @@ impl<'a> EffectSceneryLoader<'a> {
                 set.surface = self.set_surface(level, set.transform, index);
                 set.load = index as u64 ^ ((number as u64) << 32);
                 if let Some(values) = values {
-                    // The object's own systems are owner 0.
-                    set.values.insert(0, values);
+                    set.follow(values);
                 }
                 if self.heap.is_some() {
                     // Run together by the caller.
@@ -359,11 +367,12 @@ impl<'a> EffectSceneryLoader<'a> {
         use crate::gpu_particle::light_volume_gpu::LevelVolume;
         let game = self.scenery.game();
         let mut out = Vec::new();
-        for PlacedScenery { index, placement, loaded, values, .. } in self.placed(level, time, None) {
-            let to_world = placement_transform_of(game, placement);
-            let values = values.map(Arc::new);
-            let own = |object: u8| values.clone().filter(|_| object == 0);
+        for scenery in self.placed(level, time, None) {
+            let to_world = placement_transform_of(game, scenery.placement);
             let turn = PlacementTurn::of(&to_world);
+            let firing = scenery.firing(&turn, time);
+            let PlacedScenery { index, loaded, values, .. } = scenery;
+            let own = |object: u8| values.clone().filter(|_| object == 0);
             for at in &loaded.volumes {
                 let at = at.placed_by(&turn).unwrap_or_else(|| at.clone());
                 let values = own(at.object);
@@ -374,7 +383,7 @@ impl<'a> EffectSceneryLoader<'a> {
             }
             // PROJ: each projectile part's own effect's volumes and
             // contrails, drawn on its flights.
-            for part in &placed_by(&loaded.projectiles, &turn, ProjectilePartAt::placed_by) {
+            for part in &firing {
                 let projectile = self.projectile(&part.path);
                 let flights = Arc::new(LevelFlights { part: Arc::clone(part), to_world });
                 for at in &projectile.volumes {
@@ -396,9 +405,10 @@ impl<'a> EffectSceneryLoader<'a> {
         use crate::gpu_particle::light_volume_gpu::LevelFlights;
         let game = self.scenery.game();
         let mut out = Vec::new();
-        for PlacedScenery { index, placement, loaded, .. } in self.placed(level, time, None) {
-            let to_world = placement_transform_of(game, placement);
-            let parts = placed_by(&loaded.projectiles, &PlacementTurn::of(&to_world), ProjectilePartAt::placed_by);
+        for scenery in self.placed(level, time, None) {
+            let to_world = placement_transform_of(game, scenery.placement);
+            let parts = scenery.firing(&PlacementTurn::of(&to_world), time);
+            let index = scenery.index;
             for (number, part) in parts.iter().enumerate() {
                 let projectile = self.projectile(&part.path);
                 let flights = Arc::new(LevelFlights { part: Arc::clone(part), to_world });
@@ -415,14 +425,15 @@ impl<'a> EffectSceneryLoader<'a> {
     /// `time`, each with its `Level::objects` index, its placement and the
     /// object's own function values.
     #[allow(clippy::type_complexity, reason = "a one-off type, spelled where it is used")]
-    pub fn effect_tracers(&mut self, level: &Level, time: f32) -> Vec<(usize, blam_sim::effects::tracers_halo4::H4TracerAt, [f32; 12], Option<Arc<blam_sim::objects::object_functions::FunctionValues>>)> {
+    pub fn effect_tracers(&mut self, level: &Level, time: f32) -> Vec<(usize, blam_sim::effects::tracers_halo4::H4TracerAt, [f32; 12], Option<EffectValues>)> {
         self.scenery.effect_tracers(&RenderObjects(&self.host), level, time)
     }
 
     /// The water ripple parts (`rwrd`) of every read object of `level` that
     /// starts any (Halo 3, ODST: `next::games::halo3::ripples`), at `time`,
-    /// each with its `Level::objects` index and its origin in the world.
-    pub fn ripple_parts(&mut self, level: &Level, time: f32) -> Vec<(usize, blam_sim::effects::ripples::Gen3RippleAt, [f32; 3])> {
+    /// each with its `Level::objects` index, its origin in the world and the
+    /// object's function values.
+    pub fn ripple_parts(&mut self, level: &Level, time: f32) -> Vec<blam_sim::effects::ripples::PlacedRipple> {
         self.scenery.ripple_parts(&RenderObjects(&self.host), level, time)
     }
 
@@ -458,7 +469,7 @@ impl<'a> EffectSceneryLoader<'a> {
         let has_parts = !loaded.systems.is_empty() || !loaded.beams.is_empty() || !loaded.volumes.is_empty()
             || !loaded.screens.is_empty() || !loaded.ripples.is_empty() || !loaded.projectiles.is_empty();
         Some(has_parts && loaded.functions.as_ref().zip(object).is_none_or(|(functions, object)| {
-            functions.values_if_started(level, object, placement, STILL_TIME).is_some()
+            functions.may_move() || functions.values_if_started(level, object, placement, STILL_TIME).is_some()
         }))
     }
 
@@ -1706,7 +1717,8 @@ mod tests {
         let direction = |volume: &LevelVolume| {
             let view = behind(volume.origin()).view([640, 360]);
             let local = local_frame(&volume.to_world, &view_frame_of(&view));
-            let layout = volume.at.layout(volume.values.as_deref(), None, &local, STILL_TIME, 0.0).expect("the volume draws");
+            let (values, onset) = volume.run(STILL_TIME).expect("its effect runs");
+            let layout = volume.at.layout(values.as_deref(), None, &local, STILL_TIME, onset).expect("the volume draws");
             normalize(transform_vector(&volume.to_world, layout.direction))
         };
         use blam_tags::math::real_math::dot;
@@ -1980,7 +1992,7 @@ mod tests {
         for volume in volumes {
             let origin = volume.origin();
             let frame = view_frame_of(&behind(origin).view([640, 360]));
-            let placed = H4PlacedStrip { strip: H4LevelStrip::Volume(volume.at.clone()), to_world: volume.to_world, values: volume.values.clone(), time: STILL_TIME };
+            let placed = H4PlacedStrip { strip: H4LevelStrip::Volume(volume.at.clone()), object: None, to_world: volume.to_world, values: volume.values.clone(), time: STILL_TIME };
             let Some(draw) = placed.draw(&frame, STILL_TIME) else { continue };
             drawn += 1;
             let first = [0, 1, 2].map(|at| f32::from_bits(draw.states[0][at]));

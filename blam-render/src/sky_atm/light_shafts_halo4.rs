@@ -385,6 +385,12 @@ impl H4ShaftPass {
 }
 
 impl MaterialPasses for H4ShaftPass {
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, InterfaceTextureKind)) {
+        for image in self.material.iter().flat_map(|material| &material.mask_map) {
+            visit(image.clone(), InterfaceTextureKind::D2);
+        }
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
         (entry == self.entry).then(|| self.pass.clone())

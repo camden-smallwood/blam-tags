@@ -117,7 +117,24 @@ pub fn texture_bytes(texture: &GpuTexture) -> u64 {
 pub struct CachedTexture {
     pub texture: Arc<GpuTexture>,
     pub kind: TextureKind,
+    sample_types: SampleTypes,
     _source: Arc<dyn TextureSource>,
+}
+
+/// The only feature that affects how these bindings sample a format is
+/// FLOAT32_FILTERABLE. Keep both answers so the lookup uses the caller's
+/// feature set, even when it differs from the one used at upload.
+type SampleTypes = [Option<wgpu::TextureSampleType>; 2];
+type ShapedTexture = (Arc<GpuTexture>, TextureKind, SampleTypes);
+
+fn sample_types(format: wgpu::TextureFormat) -> SampleTypes {
+    [wgpu::Features::empty(), wgpu::Features::FLOAT32_FILTERABLE].map(|features| format.sample_type(None, Some(features)))
+}
+
+impl CachedTexture {
+    fn shaped(&self) -> ShapedTexture {
+        (self.texture.clone(), self.kind, self.sample_types)
+    }
 }
 
 /// Why `TextureCache::get_or_upload_as` gives no texture.
@@ -134,7 +151,18 @@ pub enum Refusal {
 }
 
 /// A decode asked for and not yet uploaded.
-type Decoded = (TextureKey, Arc<dyn TextureSource>, Result<OwnedTexture, String>);
+struct DecodeJob {
+    key: TextureKey,
+    generation: u64,
+    source: Arc<dyn TextureSource>,
+}
+
+type Decoded = (DecodeJob, Result<OwnedTexture, String>);
+
+struct PendingDecode {
+    generation: u64,
+    owners: Owners,
+}
 
 /// Decodes textures on worker threads (LOAD-PERF H): a level's first frame
 /// and every view that reveals new surfaces decoded each texture on the UI
@@ -146,12 +174,13 @@ struct Decoder {
     #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code, reason = "read only by the test-support `burst_tag_reads`; the workers hold their own clones"))]
     burst: Arc<crate::cache::texture_cache_burst_tags::BurstTags>,
     done: Arc<std::sync::Mutex<Vec<Decoded>>>,
+    repaint: Option<crate::rasterizer::rasterizer_states::DoneHook>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 #[derive(Default)]
 struct DecodeJobs {
-    queue: std::collections::VecDeque<(TextureKey, Arc<dyn TextureSource>)>,
+    queue: std::collections::VecDeque<DecodeJob>,
     closed: bool,
     /// Workers decoding now.
     busy: usize,
@@ -188,10 +217,9 @@ impl Decoder {
                                     held = work.wait(held).unwrap_or_else(std::sync::PoisonError::into_inner);
                                 }
                             };
-                            let (key, source) = job;
-                            let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::cache::texture_cache_burst_tags::within(&burst, || source.load())))
+                            let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::cache::texture_cache_burst_tags::within(&burst, || job.source.load())))
                                 .unwrap_or_else(|_| Err("the texture's decode panicked".to_owned()));
-                            done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, source, loaded));
+                            done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((job, loaded));
                             jobs.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).busy -= 1;
                             if let Some(hook) = &hook {
                                 hook();
@@ -201,12 +229,12 @@ impl Decoder {
                     .expect("a texture decoder thread")
             })
             .collect();
-        Self { jobs, burst, done, workers }
+        Self { jobs, burst, done, repaint: hook.cloned(), workers }
     }
 
-    fn ask(&self, key: TextureKey, source: Arc<dyn TextureSource>) {
+    fn ask(&self, job: DecodeJob) {
         let (lock, work) = &*self.jobs;
-        lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).queue.push_back((key, source));
+        lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).queue.push_back(job);
         work.notify_one();
     }
 
@@ -215,8 +243,8 @@ impl Decoder {
     /// and [`TextureCache::upload_decoded`] drops it.
     fn cancel(&self, keys: &std::collections::HashSet<TextureKey>) {
         let (lock, _) = &*self.jobs;
-        lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).queue.retain(|(key, _)| !keys.contains(key));
-        self.done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(key, _, _)| !keys.contains(key));
+        lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).queue.retain(|job| !keys.contains(&job.key));
+        self.done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(job, _)| !keys.contains(&job.key));
     }
 
 }
@@ -270,6 +298,9 @@ pub struct TextureCache {
     owner: Option<u64>,
     /// Uploads made, re-uploads after an eviction included.
     pub uploads: u64,
+    /// Pending images provisionally request a filterable pipeline. Only a
+    /// non-filterable upload can require a second layout for that draw.
+    pub(crate) unfilterable_uploads: u64,
     white: Option<Arc<GpuTexture>>,
     /// 1×1 white stand-ins of the other kinds: array, cube, volume.
     whites: HashMap<blam_shade::interface::TextureKind, Arc<GpuTexture>>,
@@ -281,7 +312,9 @@ pub struct TextureCache {
     decoder: Option<Decoder>,
     /// Textures asked of the decoder and not yet uploaded, and the tabs
     /// that asked: a decode only closed tabs asked for is cancelled.
-    pending: HashMap<TextureKey, Owners>,
+    pending: HashMap<TextureKey, PendingDecode>,
+    /// Distinguishes a cancelled decode from a later request for the same key.
+    decode_generation: u64,
     /// Decoded textures waiting for a frame's upload budget.
     decoded: std::collections::VecDeque<Decoded>,
     /// With no decoder, the bitmap tags this frame's loads have read
@@ -294,7 +327,8 @@ pub struct TextureCache {
 
 impl TextureCache {
     /// Decode textures on `threads` workers from now on, `hook` called as
-    /// each finishes (the app asks egui for a repaint): a texture not yet
+    /// each finishes and when decoded uploads spill into the next frame
+    /// (the app asks egui for a repaint): a texture not yet
     /// decoded is [`Refusal::Pending`], and its draw waits. Decoded
     /// textures upload at the start of a frame ([`Self::upload_decoded`]).
     pub fn decode_on_workers(&mut self, threads: usize, hook: Option<&crate::rasterizer::rasterizer_states::DoneHook>) {
@@ -313,6 +347,13 @@ impl TextureCache {
     /// Textures being decoded or waiting for their upload.
     pub fn pending(&self) -> usize {
         self.pending.len()
+    }
+
+    /// [`Self::pending`], of what the tab drawing now asked for
+    /// ([`Self::set_owner`]); every tab's when none is drawing.
+    pub fn pending_here(&self) -> usize {
+        let Some(owner) = self.owner else { return self.pending() };
+        self.pending.values().filter(|request| request.owners.has(owner)).count()
     }
 
     /// Bitmap tags read for texture loads through this cache's bursts
@@ -341,10 +382,10 @@ impl TextureCache {
             self.failed_owners.remove(key);
         }
         let cancelled: std::collections::HashSet<TextureKey> =
-            self.pending.iter_mut().filter_map(|(key, owners)| owners.release(owner).then(|| key.clone())).collect();
+            self.pending.iter_mut().filter_map(|(key, request)| request.owners.release(owner).then(|| key.clone())).collect();
         if !cancelled.is_empty() {
             self.pending.retain(|key, _| !cancelled.contains(key));
-            self.decoded.retain(|(key, _, _)| !cancelled.contains(key));
+            self.decoded.retain(|(job, _)| !cancelled.contains(&job.key));
             if let Some(decoder) = &self.decoder {
                 decoder.cancel(&cancelled);
             }
@@ -364,35 +405,60 @@ impl TextureCache {
         self.decoded.extend(decoder.done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drain(..));
         let mut sent = 0u64;
         while sent < budget.max(1) {
-            let Some((key, source, loaded)) = self.decoded.pop_front() else { break };
-            // Not pending: its tab closed while a worker decoded it.
-            let Some(owners) = self.pending.remove(&key) else { continue };
+            let Some(((job, loaded), owners)) = self.next_decoded() else { break };
             sent += loaded.as_ref().map_or(0, |owned| match owned {
                 OwnedTexture::Bitmap { bytes, .. } | OwnedTexture::Raw { bytes, .. } => bytes.len() as u64,
             });
             // Kept, or its failure kept: the next ask answers either way;
             // either is the asking tabs'.
-            let _ = self.keep(gpu, key, source, loaded, owners);
+            let _ = self.keep(gpu, job.key, job.source, loaded, owners);
+        }
+        // A paused viewport may have consumed the last worker notification
+        // while still holding the previous picture. Continue only while
+        // decoded textures are ready to upload.
+        if !self.decoded.is_empty() && let Some(repaint) = self.decoder.as_ref().and_then(|d| d.repaint.as_ref()) {
+            repaint();
         }
     }
 
-    /// [`Self::get_or_upload`] with the texture's shape.
-    fn get_or_upload_shaped(&mut self, gpu: &Gpu, texture: &MaterialTexture) -> Result<(Arc<GpuTexture>, TextureKind), Refusal> {
-        if let Some(found) = self.store.get(&texture.key) {
-            return Ok((found.texture.clone(), found.kind));
+    fn next_decoded(&mut self) -> Option<(Decoded, Owners)> {
+        while let Some(decoded) = self.decoded.pop_front() {
+            let job = &decoded.0;
+            // Its tab may have closed and the same key been requested again
+            // while the worker was decoding. Only consume its own request.
+            if let std::collections::hash_map::Entry::Occupied(request) = self.pending.entry(job.key.clone())
+                && request.get().generation == job.generation
+            {
+                return Some((decoded, request.remove().owners));
+            }
         }
+        None
+    }
+
+    /// Get the resident texture or upload it, with the metadata needed for binding.
+    fn get_or_upload_shaped(&mut self, gpu: &Gpu, texture: &MaterialTexture) -> Result<ShapedTexture, Refusal> {
+        if let Some(found) = self.store.get(&texture.key) {
+            return Ok(found.shaped());
+        }
+        self.upload_missing(gpu, texture)
+    }
+
+    #[cold]
+    fn upload_missing(&mut self, gpu: &Gpu, texture: &MaterialTexture) -> Result<ShapedTexture, Refusal> {
         if self.failed.contains_key(&texture.key) {
             self.failed_owners.entry(texture.key.clone()).or_default().note(self.owner);
             return Err(Refusal::Failed);
         }
         if let Some(decoder) = &self.decoder {
             match self.pending.get_mut(&texture.key) {
-                Some(owners) => owners.note(self.owner),
+                Some(request) => request.owners.note(self.owner),
                 None => {
+                    self.decode_generation = self.decode_generation.checked_add(1).expect("texture decode generations exhausted");
+                    let generation = self.decode_generation;
                     let mut owners = Owners::default();
                     owners.note(self.owner);
-                    self.pending.insert(texture.key.clone(), owners);
-                    decoder.ask(texture.key.clone(), texture.source.clone());
+                    self.pending.insert(texture.key.clone(), PendingDecode { generation, owners });
+                    decoder.ask(DecodeJob { key: texture.key.clone(), generation, source: texture.source.clone() });
                 }
             }
             return Err(Refusal::Pending);
@@ -400,13 +466,13 @@ impl TextureCache {
         let loaded = crate::cache::texture_cache_burst_tags::within(&self.burst, || texture.source.load());
         let mut owners = Owners::default();
         owners.note(self.owner);
-        self.keep(gpu, texture.key.clone(), texture.source.clone(), loaded, owners)
+        self.keep(gpu, texture.key.clone(), texture.source.clone(), loaded, owners).map(CachedTexture::shaped)
     }
 
     /// `loaded` (`key`'s pixels from `source`) uploaded and kept, or its
     /// failure kept, either as `owners`' (the tabs that asked for it, not
     /// the tab drawing when a worker's decode lands).
-    fn keep(&mut self, gpu: &Gpu, key: TextureKey, source: Arc<dyn TextureSource>, loaded: Result<OwnedTexture, String>, owners: Owners) -> Result<(Arc<GpuTexture>, TextureKind), Refusal> {
+    fn keep(&mut self, gpu: &Gpu, key: TextureKey, source: Arc<dyn TextureSource>, loaded: Result<OwnedTexture, String>, owners: Owners) -> Result<&CachedTexture, Refusal> {
         let made = loaded.and_then(|owned| {
             let kind = match &owned {
                 OwnedTexture::Bitmap { kind, .. } | OwnedTexture::Raw { kind, .. } => *kind,
@@ -417,8 +483,14 @@ impl TextureCache {
             Ok((made, kind)) => {
                 self.uploads += 1;
                 let bytes = texture_bytes(&made);
-                let cached = CachedTexture { texture: Arc::new(made), kind, _source: source };
-                Ok((self.store.insert_owned(key, cached, bytes, owners).texture.clone(), kind))
+                let sample_types = sample_types(made.format);
+                if sample_types[usize::from(gpu.has(wgpu::Features::FLOAT32_FILTERABLE))]
+                    == Some(wgpu::TextureSampleType::Float { filterable: false })
+                {
+                    self.unfilterable_uploads += 1;
+                }
+                let cached = CachedTexture { texture: Arc::new(made), kind, sample_types, _source: source };
+                Ok(self.store.insert_owned(key, cached, bytes, owners))
             }
             Err(why) => {
                 self.failed.insert(key.clone(), why);
@@ -483,26 +555,33 @@ impl TextureCache {
         texture: &MaterialTexture,
         declared: blam_shade::interface::TextureKind,
     ) -> Result<(Arc<GpuTexture>, bool, Option<BindNote>), Refusal> {
-        let (made, kind) = self.get_or_upload_shaped(gpu, texture)?;
+        let (made, kind, sample_types) = self.get_or_upload_shaped(gpu, texture)?;
         let name = || match texture.source.describe() {
             Some(what) => format!("texture {what} ({} #{})", texture.key.tag, texture.key.image),
             None => format!("texture {} #{}", texture.key.tag, texture.key.image),
         };
-        let (made, note) = if fits(kind, declared) {
-            (made, None)
+        let (made, note, samples) = if fits(kind, declared) {
+            (made, None, Some(sample_types))
         } else if declared == blam_shade::interface::TextureKind::D2 && matches!(kind, TextureKind::D2Array(_) | TextureKind::Cube) {
             let view = self.layer_view(&texture.key, &made);
             let text = format!("{} is a {kind:?} texture; its binding samples a D2: its layer 0 is bound as a 2D view", name());
-            (view, Some(BindNote { text, as_the_game: matches!(kind, TextureKind::D2Array(_)) }))
+            (view, Some(BindNote { text, as_the_game: matches!(kind, TextureKind::D2Array(_)) }), Some(sample_types))
         } else {
             let why = format!("{} is a {kind:?} texture; its binding samples a {declared:?}", name());
             match self.zero_of(gpu, declared) {
-                Some(zero) => (zero, Some(BindNote { text: format!("{why}: it reads zero"), as_the_game: false })),
+                Some(zero) => (zero, Some(BindNote { text: format!("{why}: it reads zero"), as_the_game: false }), None),
                 None => return Err(Refusal::Mismatch(why)),
             }
         };
-        let features = if gpu.has(wgpu::Features::FLOAT32_FILTERABLE) { wgpu::Features::FLOAT32_FILTERABLE } else { wgpu::Features::empty() };
-        match made.format.sample_type(None, Some(features)) {
+        let float32_filterable = gpu.has(wgpu::Features::FLOAT32_FILTERABLE);
+        let sample_type = match samples {
+            Some(samples) if !crate::render::render::frame_caches_off("campaign_texture") => samples[usize::from(float32_filterable)],
+            _ => {
+                let features = if float32_filterable { wgpu::Features::FLOAT32_FILTERABLE } else { wgpu::Features::empty() };
+                made.format.sample_type(None, Some(features))
+            }
+        };
+        match sample_type {
             Some(wgpu::TextureSampleType::Float { filterable }) => Ok((made, filterable, note)),
             other => Err(Refusal::Mismatch(format!("{} is {:?} (samples as {other:?}); its binding samples floats", name(), made.format))),
         }
@@ -664,6 +743,60 @@ mod tests {
         cache.store.begin_frame();
         assert_eq!(cache.store.trim(0), 1, "unused this frame: evicted");
         assert!(weak.upgrade().is_none(), "evicted: the pixels are freed");
+    }
+
+    #[test]
+    fn cached_float32_sample_types_keep_both_feature_cases() {
+        use wgpu::TextureSampleType::Float;
+        assert_eq!(sample_types(wgpu::TextureFormat::R32Float), [Some(Float { filterable: false }), Some(Float { filterable: true })]);
+        assert_eq!(sample_types(wgpu::TextureFormat::Rgba8Unorm), [Some(Float { filterable: true }); 2]);
+        assert_eq!(sample_types(wgpu::TextureFormat::Rgba8Uint), [Some(wgpu::TextureSampleType::Uint); 2]);
+        assert_eq!(sample_types(wgpu::TextureFormat::Depth24PlusStencil8), [None; 2]);
+    }
+
+    #[test]
+    fn cached_bindings_keep_texture_identity_and_lru_accounting() {
+        use crate::render::render::FRAME_PART_OFF;
+
+        let Ok(gpu) = Gpu::windowless() else {
+            println!("SKIPPED: no windowless adapter");
+            return;
+        };
+        let mut cache = TextureCache::default();
+        let tags = std::path::Path::new("kit-a");
+        let texture = |root, image| MaterialTexture {
+            key: TextureKey::in_source(root, "shaders\\test", image),
+            sampler: SamplerState::wrap(),
+            source: Arc::new(Shared { pixels: Arc::new(vec![255; 4 * 4 * 4]), kind: TextureKind::D2 }),
+        };
+        let original = texture(tags, 0);
+        let same = texture(tags, 0);
+        let another_image = texture(tags, 1);
+        let another_kit = texture(std::path::Path::new("kit-b"), 0);
+
+        cache.set_owner(Some(10));
+        let (view, _) = cache.get_or_upload_as(&gpu, &original, Declared::D2).unwrap();
+        for other in [&another_image, &another_kit] {
+            let (other_view, _) = cache.get_or_upload_as(&gpu, other, Declared::D2).unwrap();
+            assert!(!Arc::ptr_eq(&view, &other_view));
+        }
+
+        cache.store.begin_frame();
+        cache.set_owner(Some(20));
+        let (fast, fast_filterable, fast_note) = cache.get_or_upload_noting(&gpu, &same, Declared::D2).unwrap();
+        assert_eq!(cache.store.trim(0), 2, "the cached binding marks the original used this frame");
+
+        cache.store.begin_frame();
+        let before = FRAME_PART_OFF.replace(Some("campaign_texture"));
+        let slow = cache.get_or_upload_noting(&gpu, &same, Declared::D2);
+        FRAME_PART_OFF.set(before);
+        let (slow, slow_filterable, slow_note) = slow.unwrap();
+        assert!(Arc::ptr_eq(&view, &fast) && Arc::ptr_eq(&fast, &slow));
+        assert_eq!((fast_filterable, fast_note), (slow_filterable, slow_note));
+        assert_eq!((cache.store.stats.hits, cache.store.stats.misses, cache.uploads), (2, 3, 3));
+        assert_eq!(cache.store.trim(0), 0, "the control also marks the original used this frame");
+        assert_eq!(cache.release(10), 0, "the other owner keeps it");
+        assert_eq!(cache.release(20), 1);
     }
 
     /// A texture of another shape than its binding never makes an invalid
@@ -872,6 +1005,60 @@ mod tests {
         println!("12 lightmap pages: on the spot {on_the_spot:?} (11 pages), on 3 workers {on_workers:?}");
     }
 
+    #[test]
+    fn a_cancelled_decode_cannot_complete_a_replacement_request() {
+        let key = TextureKey::new("test\\reopened_bitmap", 0);
+        let mut cache = TextureCache::default();
+        let owners = |owner| {
+            let mut owners = Owners::default();
+            owners.note(Some(owner));
+            owners
+        };
+        let source = |pixel| -> Arc<dyn TextureSource> {
+            Arc::new(Shared { pixels: Arc::new(vec![pixel; 4 * 4 * 4]), kind: TextureKind::D2 })
+        };
+        let job = |generation, source| DecodeJob { key: key.clone(), generation, source };
+
+        cache.pending.insert(key.clone(), PendingDecode { generation: 1, owners: owners(10) });
+        let old = job(1, source(7));
+        cache.release(10);
+        assert_eq!(cache.pending(), 0);
+        cache.pending.insert(key.clone(), PendingDecode { generation: 2, owners: owners(20) });
+
+        // The worker publishes the old result after the new request is queued.
+        let loaded = old.source.load();
+        cache.decoded.push_back((old, loaded));
+        assert!(cache.next_decoded().is_none());
+        assert_eq!(cache.pending(), 1, "the replacement is still waiting for its own pixels");
+
+        let replacement = job(2, source(13));
+        let loaded = replacement.source.load();
+        cache.decoded.push_back((replacement, loaded));
+        let ((finished, loaded), owners) = cache.next_decoded().expect("the new request completes");
+        assert_eq!(finished.key, key);
+        assert!(matches!(loaded, Ok(OwnedTexture::Raw { bytes, .. }) if bytes == vec![13; 4 * 4 * 4]));
+        assert!(owners.has(20) && !owners.has(10));
+        assert_eq!(cache.pending(), 0);
+    }
+
+    /// A tab waits only for the textures it asked for, a shared one
+    /// included. The control: with no tab drawing, for all of them.
+    #[test]
+    fn a_tab_waits_only_for_its_own_textures() {
+        let mut cache = TextureCache::default();
+        for (image, tabs) in [(0, vec![1]), (1, vec![1, 2]), (2, vec![2]), (3, vec![2])] {
+            let mut owners = Owners::default();
+            for tab in tabs {
+                owners.note(Some(tab));
+            }
+            cache.pending.insert(TextureKey::new("test\\shared_bitmap", image), PendingDecode { generation: 1, owners });
+        }
+        for (owner, waits) in [(Some(1), 2), (Some(2), 3), (Some(9), 0), (None, 4)] {
+            cache.set_owner(owner);
+            assert_eq!(cache.pending_here(), waits, "{owner:?}");
+        }
+    }
+
     /// LOAD-PERF H: with decode workers, a texture's first ask is pending
     /// (asked of the decoder once however often it is asked), the hook
     /// fires when it is decoded, and the next frame's upload makes the
@@ -904,8 +1091,10 @@ mod tests {
         // A one-byte budget uploads one texture this frame, the rest after.
         workers.upload_decoded(&gpu, 1);
         assert_eq!((workers.uploads, workers.pending()), (1, 2), "control: the budget holds the rest back");
+        heard.try_recv().expect("request a frame for the remaining uploads even when animation is paused");
         workers.upload_decoded(&gpu, u64::MAX);
         assert_eq!((workers.uploads, workers.pending()), (3, 0));
+        assert!(heard.try_recv().is_err(), "no repaint once the upload queue is empty");
         for texture in &textures {
             let (a, _) = workers.get_or_upload_as(&gpu, texture, Declared::D2).expect("uploaded");
             let (b, _) = plain.get_or_upload_as(&gpu, texture, Declared::D2).expect("decoded on the spot");

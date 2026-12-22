@@ -3,6 +3,7 @@
 //! marker, mostly the held weapon's, at the offset and weight its animation
 //! carries for it.
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use blam_tags::animation::{AnimationGroup, ExtendedChannel, decode_extended_block};
@@ -12,7 +13,7 @@ use crate::animations::animation_ik::solve::IkHolder;
 use crate::animations::animation_ik::solve::IkMarker;
 use crate::animations::animation_ik::solve::PoseSolver;
 use crate::animations::animation_ik::solve::transform_point;
-use crate::animations::animation_ik::solve::two_bone_ik;
+use crate::animations::animation_ik::solve::two_bone_ik_with_children;
 use crate::animations::animation_ik::solve::unscaled;
 use crate::tag_files::tag_fields::elements;
 use crate::tag_files::tag_fields::has_flag;
@@ -253,6 +254,7 @@ pub fn apply_reach_ik(
     (a, b, blend): (usize, usize, f32),
 ) {
     let mut solved: Vec<usize> = Vec::new();
+    let children = OnceCell::new();
     for track in tracks {
         let Some((first, second)) = sampled(&track.weights, a, b) else {
             continue;
@@ -299,7 +301,7 @@ pub fn apply_reach_ik(
                 let root = worlds.first()?;
                 Some(transform_point(root, local))
             });
-        two_bone_ik(nodes, worlds, effector, desired, weight, pole);
+        two_bone_ik_with_children(nodes, worlds, effector, desired, weight, pole, &children);
     }
 }
 

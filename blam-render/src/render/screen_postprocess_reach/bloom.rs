@@ -343,12 +343,15 @@ fn weight_at(uv: vec2<f32>) -> f32 {{
 /// `small` × the small colour × `tiny2` + `tiny2` (10); `small2` blurred
 /// through `small`. The composite adds `small2` ([`BLOOM_RESULT`]).
 pub fn reach_bloom_chain(settings: &ReachBloomSettings) -> ReachBloomChain {
+    high_resolution_chain(settings, true)
+}
+
+fn high_resolution_chain(settings: &ReachBloomSettings, meter_level: bool) -> ReachBloomChain {
     let ones = [1.0; 4];
-    let passes: Vec<(&'static str, ShaderStage, TargetRef, Vec<TargetRef>)> = vec![
+    let mut passes: Vec<(&'static str, ShaderStage, TargetRef, Vec<TargetRef>)> = vec![
         ("reach bloom curve", curve_shader(settings), BLOOM_SMALL, vec![TargetRef::Hdr]),
         ("reach bloom tiny", gaussian_shader(BLOOM_TINY_SIZE), BLOOM_TINY, vec![BLOOM_SMALL]),
         ("reach bloom mini", gaussian_shader(BLOOM_MINI_SIZE), BLOOM_MINI, vec![BLOOM_TINY]),
-        ("reach exposure", exposure_shader(settings.exposure_sensitivity), EXPOSURE_TARGET, vec![BLOOM_MINI]),
         ("reach bloom large across", horizontal_shader(BLOOM_MINI_SIZE), BLOOM_MINI2, vec![BLOOM_MINI]),
         ("reach bloom large down", kernel5_shader(BLOOM_MINI_SIZE, settings.scaled(0)), BLOOM_MINI, vec![BLOOM_MINI2]),
         ("reach bloom medium add", add_alpha1_shader(BLOOM_TINY_SIZE, settings.scaled(1)), BLOOM_TINY2, vec![BLOOM_TINY, BLOOM_MINI]),
@@ -358,6 +361,9 @@ pub fn reach_bloom_chain(settings: &ReachBloomSettings) -> ReachBloomChain {
         ("reach bloom small across", horizontal_shader(BLOOM_SMALL_SIZE), BLOOM_SMALL, vec![BLOOM_SMALL2]),
         ("reach bloom small down", kernel5_shader(BLOOM_SMALL_SIZE, ones), BLOOM_SMALL2, vec![BLOOM_SMALL]),
     ];
+    if meter_level {
+        passes.insert(3, ("reach exposure", exposure_shader(settings.exposure_sensitivity), EXPOSURE_TARGET, vec![BLOOM_MINI]));
+    }
     let mut chain = ReachBloomChain { stages: Vec::with_capacity(passes.len()), shaders: Vec::new() };
     for (name, shader, color, inputs) in passes {
         chain.stages.push(StageDesc {
@@ -483,6 +489,18 @@ pub fn reach_bloom_chain_at(settings: &ReachBloomSettings, frame: [u32; 2], temp
         }
     }
     chain
+}
+
+/// Only a level owns the 1×1 exposure meter. The object uses fixed or
+/// effect-driven exposure, and slot 13 can be its full-size blur copy.
+/// Running the meter there shaded the entire surface with a 32-tap shader
+/// before the real copy overwrote it. All bloom levels remain unchanged.
+pub(crate) fn object_bloom_chain_at(settings: &ReachBloomSettings, frame: [u32; 2], temp: TargetRef) -> ReachBloomChain {
+    if bloom_high_resolution(frame) && !crate::render::render::frame_caches_off("campaign_object_meter") {
+        high_resolution_chain(settings, false)
+    } else {
+        reach_bloom_chain_at(settings, frame, temp)
+    }
 }
 
 /// The names of the bloom chain's stages (a gate's probe removes them).

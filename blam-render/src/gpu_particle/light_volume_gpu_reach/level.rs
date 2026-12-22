@@ -54,7 +54,7 @@ use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
 use crate::effects::particle_emitter::PARTICLE_ENTRY;
-use crate::effects::effects::add_part;
+use crate::effects::effects::add_effect_part;
 use crate::effects::effects::placeholder_mesh;
 use crate::effects::particle_emitter_material::CornerFeed;
 use crate::effects::particle_emitter_material::MaterialFeed;
@@ -374,6 +374,10 @@ impl CornerFeed for ReachPartFeed {
         state.parts.get(part).cloned().unwrap_or_else(empty)
     }
 
+    fn exposure_stops(&self) -> Option<f32> {
+        Some(self.lock().stops)
+    }
+
     fn reach_fog(&self) -> Option<ReachParticleFog> {
         self.lock().fog
     }
@@ -383,7 +387,7 @@ impl CornerFeed for ReachPartFeed {
 /// degenerate quad when it has none, so its binding holds a whole record.
 fn volume_floats(volume: &LevelVolume, view: &View, stops: f32, time: f32) -> Vec<f32> {
     let local = local_frame(&volume.to_world, &view_frame_of(view));
-    let quads = volume.at.quads(volume.values.as_deref(), None, &local, time, 0.0, stops);
+    let quads = volume.run(time).map_or_else(Vec::new, |(values, onset)| volume.at.quads(values.as_deref(), None, &local, time, onset, stops));
     let mut floats = Vec::with_capacity(quads.len() * 6 * VOLUME_RECORD_FLOATS);
     for quad in quads.iter().take(VOLUME_CORNERS as usize / 6) {
         volume_records(&quad.corners, quad.color, &volume.to_world, &mut floats);
@@ -397,7 +401,8 @@ fn volume_floats(volume: &LevelVolume, view: &View, stops: f32, time: f32) -> Ve
 /// A beam's triangles seen from `view` at `stops`, in the world (module doc).
 fn beam_corners(beam: &LevelBeam, view: &View, stops: f32, time: f32) -> Vec<blam_sim::effects::particles::ParticleCorner> {
     let local = local_frame(&beam.to_world, &view_frame_of(view));
-    let draw = ParticleDraw { values: beam.values.as_deref(), bones: None, view: &local, lighting: &beam.lighting, time, onset: 0.0, stops, diffuse: [0.0; 3] };
+    let Some((values, onset)) = beam.run(time) else { return Vec::new() };
+    let draw = ParticleDraw { values: values.as_deref(), bones: None, view: &local, lighting: &beam.lighting, time, onset, stops, diffuse: [0.0; 3] };
     // A beam is worked out whole: the field keeps nothing for it.
     let mut corners = Gen3StripField::default().vertices(0, &beam.strip, draw);
     corners.truncate(STRIP_CORNERS as usize);
@@ -426,6 +431,10 @@ pub struct ReachVolumeMaterial {
 }
 
 impl MaterialPasses for ReachVolumeMaterial {
+    fn corner_stride(&self, _: EntryName) -> Option<usize> {
+        Some(VOLUME_RECORD_FLOATS * 4)
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
         (entry == PARTICLE_ENTRY).then(|| PassRef { vertex: self.vertex.id(), fragment: Some(self.fragment.id()), layout: placeholder_layout().id(), interface: None, state: self.state.clone() })
@@ -556,11 +565,11 @@ impl ReachLevelParts {
             }
         }
         let mut instances = Vec::with_capacity(made.len());
-        for (material, capacity, origin) in made {
+        for ((material, capacity, origin), &object) in made.into_iter().zip(&objects) {
             let id = MaterialId(scene.materials.len() as u32);
             scene.materials.push(MaterialEntry { passes: material });
             let mesh = placeholder_mesh(capacity, id, origin, Aabb { min: [-REACH; 3], max: [REACH; 3] });
-            instances.push(add_part(scene, mesh, None));
+            instances.push(add_effect_part(scene, mesh, None, Some(object as u32)));
         }
         notes.push(format!("light volumes and beams: {volumes} volumes, {beams} beams"));
         Some(Self { feed, instances, objects, volumes, beams, notes })

@@ -59,7 +59,10 @@ use blam_tags_definitions::structures::structure_bsp_definitions::{
 
 use crate::objects::object_placement::{GameEngine, ObjectType};
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
+use crate::scenario::scenario_zone_sets::{BspSelection, ZoneSetMode, sapien_initial_selection, scenario_postprocess_zone_sets};
 use blam_tags::game::GameFamily;
+use crate::scenario::scenario_level_digest::LevelDigest;
+use crate::scenario::scenario_lights::{LightShape, custom_geometry};
 use crate::scenario::scenario_sky::ScenarioSky;
 use crate::tag_files::{TagLoadError, BackendTags, decode_block};
 
@@ -103,6 +106,15 @@ pub struct ScenarioModel {
     pub lightmap: Option<TagReference>,
     /// Halo 2's `global lighting`.
     pub global_lighting: Option<TagReference>,
+    /// A change to either reference rebuilds the level's atmosphere passes.
+    pub performance_throttles: Option<TagReference>,
+    /// `atmosphere globals` and `camera effects`: the scenario's own from
+    /// Halo 3 to Reach, the first a child scenario gives in Halo 4, as the
+    /// atmosphere and camera FX assembly reads them.
+    pub atmosphere_globals: Option<TagReference>,
+    pub camera_effects: Option<TagReference>,
+    /// What the level reads of the scenario beside this model's fields.
+    pub level_digest: LevelDigest,
     /// `editor folders`, merged as the object names are.
     pub editor_folders: Vec<EditorFolder>,
     /// What came from which resource or child scenario.
@@ -425,6 +437,10 @@ pub struct LightPlacement {
     /// +64 with 3 and creates no light for it outside game modes 4 and 5
     /// (`sub_8EDE70`) unless the tag names a `lens flare`.
     pub lightmaps_only: bool,
+    /// The placement's `light data.target point`, which its light aims at.
+    pub target_point: Option<RealPoint3d>,
+    /// The shape its `custom geometry` gives in place of the tag's.
+    pub custom_geometry: Option<LightShape>,
 }
 
 /// A cubemap sample point (Halo 3 on).
@@ -553,6 +569,18 @@ pub fn scenario_load(p: &BackendTags, path: &str) -> Result<ScenarioModel, Scena
     scenario_load_with(p, path, false)
 }
 
+/// The starting selection and its name, available before a level load.
+/// Only the open document's two small selection tables are needed. Run
+/// the same editor postprocess as level_load, including generated sets.
+pub fn editor_initial_selection(document: &blam_tags::TagFile, game: GameId) -> Option<(BspSelection, String)> {
+    let mut builder = Builder::new(game, game.family()?, "");
+    builder.read_selection_tables(document.root());
+    let mut scenario = builder.model;
+    scenario_postprocess_zone_sets(&mut scenario, ZoneSetMode::Editor);
+    let selection = sapien_initial_selection(&scenario);
+    Some((selection, selection.name(&scenario)?.to_owned()))
+}
+
 /// [`scenario_load`], with Halo CE's child scenarios appended when
 /// `merge_halo1_children` (the game's and tag build's level, 2-ce §1.8).
 fn scenario_load_with(p: &BackendTags, path: &str, merge_halo1_children: bool) -> Result<ScenarioModel, ScenarioError> {
@@ -578,11 +606,13 @@ fn scenario_load_with(p: &BackendTags, path: &str, merge_halo1_children: bool) -
             let mut layers = vec![Layer::root(root, Category::ALL)];
             layers.extend(children.iter().map(|(child, source)| Layer::child(child.root(), *source, family)));
             b.read_layers(&mut layers);
+            b.model.level_digest = LevelDigest::read(p, root, &layers, &b.model);
         }
         GameFamily::Halo2 | GameFamily::Halo3 | GameFamily::Reach => {
             let resources = crate::scenario::scenario_resources::load_resources(p, root, &mut b.model.merges);
             let mut layers = crate::scenario::scenario_resources::layers(root, &resources, &b.model.bsps, game);
             b.read_layers(&mut layers);
+            b.model.level_digest = LevelDigest::read(p, root, &layers, &b.model);
         }
     }
     b.finish();
@@ -700,8 +730,38 @@ impl<'a> Layer<'a> {
         Layer { root, source, categories, names, match_names, bsp_map, name_map: IndexMap::Append(0), folder_map: IndexMap::Append(0) }
     }
 
-    fn has(&self, c: Category) -> bool {
+    pub(crate) fn has(&self, c: Category) -> bool {
         self.categories.contains(&c)
+    }
+
+    /// The struct the layer's blocks are read from.
+    pub(crate) fn tag_root(&self) -> TagStruct<'a> {
+        self.root
+    }
+
+    /// The blocks of placed objects this layer gives, by the names its tag
+    /// has for them.
+    pub(crate) fn object_blocks(&self) -> impl Iterator<Item = (ObjectType, &'static str)> + '_ {
+        let n = &self.names;
+        [
+            (Category::Scenery, ObjectType::Scenery, n.scenery.0),
+            (Category::Crates, ObjectType::Crate, n.crates.0),
+            (Category::Bipeds, ObjectType::Biped, n.bipeds.0),
+            (Category::Vehicles, ObjectType::Vehicle, n.vehicles.0),
+            (Category::Equipment, ObjectType::Equipment, n.equipment.0),
+            (Category::Weapons, ObjectType::Weapon, n.weapons.0),
+            (Category::SoundScenery, ObjectType::SoundScenery, n.sound_scenery.0),
+            (Category::Devices, ObjectType::Machine, n.machines.0),
+            (Category::Devices, ObjectType::Terminal, n.terminals.0),
+            (Category::Devices, ObjectType::ArgDevice, n.arg_devices.0),
+            (Category::Devices, ObjectType::Control, n.controls.0),
+            (Category::EffectScenery, ObjectType::EffectScenery, n.effect_scenery.0),
+            (Category::Creatures, ObjectType::Creature, n.creatures.0),
+            (Category::Unowned, ObjectType::Giant, "giants"),
+        ]
+        .into_iter()
+        .filter(move |(category, ..)| self.has(*category))
+        .map(|(_, kind, block)| (kind, block))
     }
 
     fn name(&self, i: Option<u32>) -> Option<u16> {
@@ -872,6 +932,10 @@ impl Builder {
                 structure_seams: None,
                 lightmap: None,
                 global_lighting: None,
+                performance_throttles: None,
+                atmosphere_globals: None,
+                camera_effects: None,
+                level_digest: LevelDigest::default(),
                 editor_folders: Vec::new(),
                 merges: MergeLog::default(),
                 structure_meta: None,
@@ -882,9 +946,7 @@ impl Builder {
         }
     }
 
-    /// The root-only tables: BSPs, zone sets and their PVS, the scenario-wide
-    /// references.
-    fn read_root_tables(&mut self, root: TagStruct<'_>) {
+    fn read_selection_tables(&mut self, root: TagStruct<'_>) {
         let game = self.game;
         let (bsps, _) = decode_block::<ScenarioStructureBspReference>(root, "structure bsps", game);
         for b in &bsps {
@@ -909,6 +971,13 @@ impl Builder {
 
         let (zone_sets, _) = decode_block::<GenZoneSet>(root, "zone sets", game);
         self.model.zone_sets = zone_sets.iter().map(zone_set).collect();
+    }
+
+    /// The root-only tables: BSPs, zone sets and their PVS, the scenario-wide
+    /// references.
+    fn read_root_tables(&mut self, root: TagStruct<'_>) {
+        self.read_selection_tables(root);
+        let game = self.game;
         let (pvs, _) = decode_block::<GenZoneSetPvs>(root, "zone set pvs", game);
         self.model.zone_set_pvs = pvs.iter().map(zone_set_pvs).collect();
 
@@ -926,6 +995,12 @@ impl Builder {
         self.model.structure_seams = read_ref("structure seams");
         self.model.lightmap = read_ref("new lightmaps");
         self.model.global_lighting = read_ref("global lighting");
+        self.model.performance_throttles = read_ref("performance throttles");
+        // Halo 4 takes these from any layer (`read_layer`).
+        if matches!(self.model.family, GameFamily::Halo3 | GameFamily::Reach) {
+            self.model.atmosphere_globals = read_ref("atmosphere globals");
+            self.model.camera_effects = read_ref("camera effects");
+        }
     }
 
     fn read_layers(&mut self, layers: &mut [Layer<'_>]) {
@@ -993,6 +1068,15 @@ impl Builder {
 
     fn read_layer(&mut self, layer: &Layer<'_>) {
         let game = self.game;
+        if self.model.family == GameFamily::Halo4 {
+            use crate::structures::structures::tag_ref_field;
+            if self.model.atmosphere_globals.is_none() {
+                self.model.atmosphere_globals = tag_ref_field(&layer.root, "atmosphere globals");
+            }
+            if self.model.camera_effects.is_none() {
+                self.model.camera_effects = tag_ref_field(&layer.root, "camera effects");
+            }
+        }
         let n = layer.names;
         let mut taken: Vec<(String, usize)> = Vec::new();
         let device_group_base = self.model.device_groups.len() as u16;
@@ -1153,9 +1237,9 @@ impl Builder {
         let stored = layer.root.field_path(block).and_then(|f| f.as_block());
         for (i, e) in elements.iter().enumerate() {
             let raw = e.raw(self.game);
-            let lightmaps_only = stored
+            let element = stored.as_ref().and_then(|b| b.element(i));
+            let lightmaps_only = element
                 .as_ref()
-                .and_then(|b| b.element(i))
                 .and_then(|el| el.field_path("light data/lightmap type"))
                 .and_then(|f| f.enum_option().map(|o| blam_tags::option_display_name(o).eq_ignore_ascii_case("lightmaps only")))
                 .unwrap_or(false);
@@ -1166,6 +1250,8 @@ impl Builder {
                 rotation: raw.rotation,
                 flags: raw.flags,
                 lightmaps_only,
+                target_point: element.as_ref().and_then(|el| el.descend("light data")).map(|data| data.read_point3d("target point")),
+                custom_geometry: element.as_ref().and_then(custom_geometry),
             });
         }
         elements.len()

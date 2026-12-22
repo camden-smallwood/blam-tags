@@ -25,6 +25,7 @@ use blam_sim::render::render_water_halo1::with_ripples;
 use blam_sim::render::render_globals_dx9::DX9_TEXTURE_ROWS;
 use blam_sim::render::render_blend_dx9::Dx9BlendFactor;
 use crate::render_methods::render_method_submit_halo1::Dx9Compare;
+use crate::render_methods::render_method_submit_halo1::Dx9Cull;
 use crate::render_methods::render_method_submit_halo1::Dx9Depth;
 use crate::render_methods::render_method_submit_halo1::Dx9DrawPass;
 use crate::render_methods::render_method_submit_halo1::Dx9DrawTexture;
@@ -120,13 +121,19 @@ pub fn water_passes(
     let opacity = source.translate(WATER_OPACITY_FILE, &[])?;
     let constants = vec![(0, [perpendicular; 4]), (1, [parallel; 4]), (2, [0.0; 4])];
     let mut passes = Vec::new();
+    // One depth-write state for all three passes (tag_test `0x8615B0`). The
+    // opacity draw establishes the same depth as the destination-alpha mask
+    // before the reflection reads it. `draw before fog` water must leave the
+    // depth of the ground under it for the fog pass, which tests EQUAL; its
+    // own comes later ([`water_depth_pass`]).
+    let write_surface_depth = !has("draw before fog");
     let surface = |call: &str, blend, channels, textures, constants| {
         SimplePass {
             stage: Dx9VertexStage::CeWaterOpacity,
             fragment: opacity.entry(call),
             blend,
             two_sided: true,
-            write_depth: false,
+            write_depth: write_surface_depth,
             channels,
             textures,
             constants,
@@ -135,13 +142,15 @@ pub fn water_passes(
         .build()
     };
     if modulates_reflection {
-        passes.push(surface(
+        let mut mask = surface(
             "main_T0_P0(i)",
             plain_blend(Dx9BlendFactor::One, Dx9BlendFactor::Zero),
             [false, false, false, true],
             vec![clamped(base.clone()), normalization(1)],
             constants.clone(),
-        ));
+        );
+        mask.blend = None;
+        passes.push(mask);
     }
     if has("base map color modulates background") {
         passes.push(surface(
@@ -184,7 +193,7 @@ pub fn water_passes(
         fragment,
         blend: plain_blend(source, Dx9BlendFactor::One),
         two_sided: true,
-        write_depth: true,
+        write_depth: write_surface_depth,
         channels: [true, true, true, false],
         textures: vec![bump, texture(3, SamplerKind::Cube, reflection)],
         constants,
@@ -202,6 +211,32 @@ pub fn water_passes(
     }
     passes.push(pass);
     Ok(passes)
+}
+
+/// The second draw of `draw before fog` water (tag_test `0x8615B0`): once
+/// the fog is down, the queued group lays the surface's depth and no color,
+/// through the opacity passes' vertex shader. The game binds no pixel
+/// shader; this one's color is masked off.
+pub fn water_depth_pass() -> Dx9DrawPass {
+    let fragment = format!("{PASS_GLSL_VERSION}out vec4 out_color;\nvoid main() {{ out_color = vec4(0.0); }}\n");
+    let depth = Dx9Depth {
+        compare: Some(Dx9Compare::LessOrEqual),
+        write: true,
+    };
+    let mut pass = Dx9DrawPass::new(Dx9VertexStage::CeWaterOpacity, fragment, depth);
+    pass.cull = Dx9Cull::None;
+    pass.channels = [false; 4];
+    pass
+}
+
+/// Changes `pass`, one of a water shader's ([`water_passes`]), to how a sky
+/// model draws it: the reflection replaces what is behind it, since the game
+/// turns blending off for it there (group flag 0x10, tag_test `0x8615B0`).
+/// The background pass still multiplies.
+pub fn draw_water_in_sky(pass: &mut Dx9DrawPass) {
+    if pass.stage == Dx9VertexStage::Bumped {
+        pass.blend = None;
+    }
 }
 
 /// `rasterizer_plasma_energy_draw`. All the kit's are shield hits, unseen until
@@ -276,4 +311,79 @@ pub fn unseen_pass() -> Dx9DrawPass {
     let mut pass = Dx9DrawPass::new(Dx9VertexStage::CeMeter, fragment, depth);
     pass.channels = [false; 4];
     pass
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey, VertexLayoutId};
+    use crate::render_methods::render_method_submit_halo1::base::CeTranslated;
+    use crate::render_methods::render_method_submit_halo1::materials::{CePassMaterial, TRANSPARENT, pass_state};
+    use blam_shade::translate::translate_halo1::translate_fx;
+    use blam_tags::TagFile;
+    use blam_tags::tag_files::tag_files_dx9::ClassicEngine;
+
+    /// Stands in for the kit's two water shaders, whose code sets no state.
+    const PIXEL: &str = "struct PS_INPUT {\n   float4 Pos : SV_POSITION;\n};\n\
+        half4 main(PS_INPUT i) : SV_TARGET\n{\nreturn half4(1, 1, 1, 1);\n};\n";
+
+    /// The passes of a water shader with `flags` set and no maps.
+    fn passes_with(flags: &[&str]) -> Vec<Dx9DrawPass> {
+        let schema = blam_tags::test_kits::definition("haloce_mcc/shader_transparent_water.json");
+        let mut tag = TagFile::new_classic(schema, ClassicEngine::HaloCe).unwrap();
+        let mut set = 0;
+        tag.root_mut().for_each_field_mut(|mut field| {
+            for name in flags {
+                if let Some(mut flag) = field.flag_mut(name) {
+                    flag.set(true).unwrap();
+                    set += 1;
+                }
+            }
+        });
+        assert_eq!(set, flags.len());
+        let shader = Arc::new(translate_fx("water.psh", PASS_GLSL_VERSION, &[], |_| Ok(PIXEL.to_owned())).unwrap());
+        let mut translated = CeTranslated::new();
+        for file in [WATER_OPACITY_FILE, WATER_REFLECTION_FILE] {
+            translated.insert((file, Vec::new()), Ok(Arc::clone(&shader)));
+        }
+        let mut source = CeShaderSource { directory: std::path::Path::new(""), translated: &mut translated };
+        let mut no_maps = |_: &str, _: SamplerKind| -> Option<Arc<Image>> { None };
+        water_passes(&mut source, tag.root(), &ShaderFlags::of(tag.root()), &mut no_maps).unwrap()
+    }
+
+    const MASK_AND_BACKGROUND: [&str; 2] = ["base map alpha modulates reflection", "base map color modulates background"];
+
+    #[test]
+    fn a_water_shaders_passes_share_one_depth_write() {
+        for (extra, writes) in [(None, true), (Some("draw before fog"), false)] {
+            let flags: Vec<&str> = MASK_AND_BACKGROUND.into_iter().chain(extra).collect();
+            let passes = passes_with(&flags);
+            assert_eq!(passes.len(), 3);
+            for pass in &passes {
+                assert_eq!(pass.depth, Dx9Depth { compare: Some(Dx9Compare::LessOrEqual), write: writes }, "{extra:?} {:?}", pass.stage);
+            }
+        }
+    }
+
+    #[test]
+    fn the_late_water_draw_lays_depth_and_no_color() {
+        let state = pass_state(&water_depth_pass(), false);
+        assert!(state.depth_write);
+        assert_eq!(state.depth_compare, CompareKey::new(wgpu::CompareFunction::GreaterEqual));
+        assert_eq!((state.cull, state.write_mask), (CullKey::NONE, [0; 4]));
+        assert_eq!(state.blend, [BlendKey::NONE; 4]);
+        // Its shader links with the opacity passes' vertex stage.
+        CePassMaterial::new(water_depth_pass(), TRANSPARENT, VertexLayoutId(0), false).unwrap();
+    }
+
+    #[test]
+    fn a_skys_water_reflection_replaces_what_is_behind_it() {
+        let mut passes = passes_with(&MASK_AND_BACKGROUND);
+        let [mask, background, reflection] = [0, 1, 2].map(|at| passes[at].blend);
+        assert!(background.is_some() && reflection.is_some());
+        for pass in &mut passes {
+            draw_water_in_sky(pass);
+        }
+        assert_eq!([0, 1, 2].map(|at| passes[at].blend), [mask, background, None]);
+    }
 }

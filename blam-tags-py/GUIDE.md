@@ -93,8 +93,8 @@ tag = bt.TagFile.read_from_bytes(some_bytes)
 `read` and `write` accept a `str` or any `os.PathLike` (e.g. `pathlib.Path`).
 
 ```python
-tag.write("out.biped")            # serialize to a path
-tag.write_atomic("out.biped")     # serialize via temp file + rename
+tag.write("out.biped")            # serialize via temp file + rename
+tag.write_atomic("out.biped")     # the same, read back before it replaces the file
 data = tag.write_to_bytes()       # serialize to a bytes object
 
 tag.group_tag                     # the four-char group, e.g. "bipd"

@@ -52,15 +52,16 @@
 //! # Here
 //!
 //! - The model's alpha becomes each model instance's [`FadeRange`]
-//!   ([`model_fade`]), the culled set's weight: 0 is not drawn. The model is
-//!   drawn whole where it shows `[deviation, named]`: its stipple (mode 16
-//!   at the object's own reference) needs a reference per object on
-//!   materials its objects share. The imposter takes its own reference per
-//!   view (one material each), so its half of the dissolve is the game's.
-//! - Policy `never` is drawn as no imposter (the model through the band it
-//!   would stipple out alone); LOD scale `S` and the throttle are 1 (as the
-//!   instance imposters'); the distance is to the model instance's sphere
-//!   (mesh bounds), not the object's.
+//!   ([`model_fade`]), the culled set's weight: 0 is not drawn, and the rest
+//!   stipples the model (`render::render::h4_object_byte`). The imposter
+//!   takes the complement, its own reference per view (one material each).
+//! - Both measure the object's own bounding sphere. A carried object
+//!   measures its own too, not its root's: the collector hands every object
+//!   of a hierarchy a distance of −1, for which it computes one (Halo 4
+//!   Sapien 0x140ADF560 under 0x140B47310, H2AMP Sapien 0x140ADDC90 under
+//!   0x140B4BA10).
+//! - Policy `never` is drawn as no imposter: the model whole to its begin
+//!   fade distance.
 //! - The object's pose is its bind pose (as the model's): every node is the
 //!   object's transform, so skinned and rigid imposters draw alike.
 //!
@@ -132,6 +133,7 @@ use blam_sim::structures::cluster_partitions::ObjectPartition;
 use crate::rasterizer::rasterizer_states::CullKey;
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_states::ShaderId;
+use crate::rasterizer::rasterizer_stipple_reach::fade_byte;
 use blam_tags::math::real_math::Aabb;
 use blam_tags::math::real_math::BoundingSphere;
 use blam_tags::math::real_math::SphereTest;
@@ -143,6 +145,7 @@ use crate::rasterizer::rasterizer_vertex_definitions::VertexAttribute;
 use crate::rasterizer::rasterizer_vertex_definitions::VertexFormat;
 use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render_methods::render_method_submit::EntryName;
+use blam_sim::visibility::hidden_objects::HiddenObjects;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use crate::render::render_instance::Instance;
 use crate::render::render_instance::InstanceLighting;
@@ -342,8 +345,7 @@ pub fn object_imposter_vertices_for(vertices: &[ObjectImposterVertex], packing: 
 /// low nibble is at most its stipple value: a whole imposter (byte 255)
 /// passes everywhere.
 pub fn imposter_reference(alpha: f32) -> u32 {
-    let byte = (alpha.clamp(0.0, 1.0) * 255.0) as u32;
-    IMPOSTER_STENCIL_REFERENCE | ((255 - byte) >> 4)
+    IMPOSTER_STENCIL_REFERENCE | (u32::from(255 - fade_byte(alpha)) >> 4)
 }
 
 /// The state the object imposters draw in: back faces culled, depth
@@ -360,18 +362,20 @@ pub fn object_imposter_state() -> PassState {
     }
 }
 
-/// A model instance's fade (its alpha the model's of `compute_lod_and_alpha`
-/// at the throttle's `object fade modifier` `s`, over the LOD distance of
-/// the instance's sphere: `max(0, d − radius)` times the view's collection
-/// LOD, [`DistanceFade::SphereLod`]): past the imposter render distance when
-/// `imposter` (the imposter is drawn), else from begin to disappear; never
-/// for policy `always` with an imposter.
-pub fn model_fade(lod: &Halo4ModelLod, imposter: bool, s: f32) -> FadeRange {
+/// The fade of every model instance of the object bounded by `object` (its
+/// alpha the model's of `compute_lod_and_alpha` at the throttle's `object
+/// fade modifier` `s`, over the LOD distance of that sphere: `max(0, d −
+/// radius)` times the view's collection LOD, [`DistanceFade::SphereLod`]):
+/// past the imposter render distance when `imposter` (the imposter is
+/// drawn), else from begin to disappear; never for policy `always` with an
+/// imposter.
+pub fn model_fade(lod: &Halo4ModelLod, object: BoundingSphere, imposter: bool, s: f32) -> FadeRange {
     let swaps = imposter && lod.has_imposter && lod.policy != Halo4ImposterPolicy::Never;
-    let linear = |begin: f32, disappear: f32| FadeRange { distance: Some(DistanceFade::SphereLod { begin, disappear }), ..FadeRange::default() };
+    let fade = |distance: DistanceFade| FadeRange { distance: Some(distance), root: Some(object), ..FadeRange::default() };
+    let linear = |begin: f32, disappear: f32| fade(DistanceFade::SphereLod { begin, disappear });
     if swaps && lod.policy == Halo4ImposterPolicy::Always {
         // `d ≥ disappear` everywhere: the model is never drawn.
-        return FadeRange { distance: Some(DistanceFade::Linear { begin: -1.0, disappear: 0.0 }), ..FadeRange::default() };
+        return fade(DistanceFade::Linear { begin: -1.0, disappear: 0.0 });
     }
     if swaps {
         // fade(dd, imposter render, 1, 2, s): end = D·s, w = min(end, 2) + ε,
@@ -608,7 +612,7 @@ pub struct H4ObjectImposterEntry {
     pub scene: u32,
     /// The model's scene instances.
     pub model_instances: Vec<u32>,
-    /// The model's first instance's sphere (the LOD distance's).
+    /// The object's own bounding sphere (the LOD distance's).
     pub sphere: BoundingSphere,
     pub lod: Halo4ModelLod,
     /// The throttle's `object fade modifier` (`compute_lod_and_alpha`'s `s`).
@@ -642,6 +646,8 @@ pub struct H4ObjectImposters {
     /// Per entry, the clusters whose object partition lists its model (its
     /// own cluster first), set at the first walk ([`Self::link_partition`]).
     pub listed: OnceLock<Vec<Vec<(u8, u16)>>>,
+    /// The level's hidden objects, whose imposters do not draw.
+    pub hidden: HiddenObjects,
 }
 
 impl H4ObjectImposters {
@@ -685,23 +691,30 @@ impl H4ObjectImposters {
         }
     }
 
-    /// The imposters `view` draws whatever the walk (imposter alpha above
-    /// 0, in the frustum), each with its alpha; their references set for the
-    /// frame.
+    /// The imposters `view` draws whatever the walk (nonzero imposter byte,
+    /// in the frustum), each with its alpha; their references set for the frame.
     pub fn visible(&self, view: &View) -> Vec<(u32, f32)> {
         self.visible_in(view, None)
     }
 
     /// [`Self::visible`] for a view whose portal walk reached `clusters`
     /// (`None`: every cluster): an object the walk does not reach draws
-    /// neither its model nor its imposter (module doc).
+    /// neither its model nor its imposter (module doc), nor does a hidden
+    /// one.
     pub fn visible_in(&self, view: &View, clusters: Option<&[(u8, u16)]>) -> Vec<(u32, f32)> {
         let frustum = view.frustum();
+        let hidden = self.hidden.current();
         let mut out = Vec::new();
         for (index, entry) in self.entries.iter().enumerate() {
+            if hidden.contains(&entry.object) {
+                continue;
+            }
             let (_, imposter) = entry.alphas(view);
             entry.reference.store(imposter_reference(imposter), Ordering::Relaxed);
-            if imposter > 0.0 && self.reached(index, clusters) && sphere_test(&frustum, &entry.sphere) != SphereTest::Outside {
+            // H2AMP Tag Test 0x1408F0AE0 gates the player-view draw on the
+            // packed byte (+279 in render info). Mode 20 would otherwise
+            // still pass pattern level 15 at a byte of zero.
+            if fade_byte(imposter) != 0 && self.reached(index, clusters) && sphere_test(&frustum, &entry.sphere) != SphereTest::Outside {
                 out.push((entry.scene, imposter));
             }
         }
@@ -714,6 +727,13 @@ impl H4ObjectImposters {
     pub fn stage_in(&self, view: &View, clusters: Option<&[(u8, u16)]>) -> Option<StageDesc> {
         let visible = self.visible_in(view, clusters);
         (!visible.is_empty()).then(|| object_imposter_stage(view, visible.into_iter().map(|(i, _)| (i, 1.0)).collect()))
+    }
+
+    /// Built imposters on the private preload frame. A stencil reference
+    /// is draw data, not a pipeline variant: do not write the live refs.
+    pub(crate) fn preload_stage(&self, view: &View) -> Option<StageDesc> {
+        let visible: Vec<_> = self.entries.iter().map(|entry| (entry.scene, 1.0)).collect();
+        (!visible.is_empty()).then(|| object_imposter_stage(view, visible))
     }
 }
 
@@ -748,6 +768,8 @@ pub struct H4ObjectImpostersBuilt {
 pub struct H4ObjectToImpose {
     /// `Halo3LevelObjects::objects` index.
     pub object: u32,
+    /// Its own bounding sphere, which its model and its imposter fade by.
+    pub sphere: BoundingSphere,
     /// Its object definition (group name, path) and render model path.
     pub definition: Option<(String, String)>,
     pub render_model: String,
@@ -879,8 +901,7 @@ pub fn h4_object_imposters_layer(
                             tags: IMPOSTER_TAGS,
                             pick: object.pick,
                         });
-                        let sphere = crate::render::render_visibility::instance_sphere(scene, instances[0]).unwrap_or(BoundingSphere { center: [0.0; 3], radius: 0.0 });
-                        out.entries.push(H4ObjectImposterEntry { object: object.object, scene: at, model_instances: instances.clone(), sphere, lod, object_fade, cluster: first.cluster, reference });
+                        out.entries.push(H4ObjectImposterEntry { object: object.object, scene: at, model_instances: instances.clone(), sphere: object.sphere, lod, object_fade, cluster: first.cluster, reference });
                         drawn = true;
                         built.drawn += 1;
                     }
@@ -894,11 +915,8 @@ pub fn h4_object_imposters_layer(
             }
         }
         for &i in instances {
-            if crate::render::render_visibility::instance_sphere(scene, i).is_none() {
-                continue;
-            }
             if let Some(instance) = scene.instances.get_mut(i as usize) {
-                instance.fade = model_fade(&lod, drawn, object_fade);
+                instance.fade = model_fade(&lod, object.sphere, drawn, object_fade);
                 built.faded += 1;
             }
         }
@@ -907,8 +925,9 @@ pub fn h4_object_imposters_layer(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::render::render_visibility_publish::HidingProbe;
 
     fn lod(imposter: bool, policy: Halo4ImposterPolicy) -> Halo4ModelLod {
         // R 0.5: begin 40, disappear 50, imposter render 12.5.
@@ -1035,9 +1054,11 @@ mod tests {
     /// render distance; without: begin to disappear), under the throttle's
     /// object fade modifier (1 and the DLC throttle's 1.1), the LOD distance
     /// being the distance less the radius times the view's collection LOD
-    /// (1.2/0.86 at this 1.2-radian view). The controls: the Halo 3 rule
-    /// from the same distances disagrees with the imposter case, and the
-    /// world distance alone (no LOD scale) puts the hand-over elsewhere.
+    /// (1.2/0.86 at this 1.2-radian view). The sphere is the object's, so a
+    /// model of several instances keeps one byte, which its imposter
+    /// complements. The controls: the Halo 3 rule from the same distances
+    /// disagrees with the imposter case, and the world distance alone (no
+    /// LOD scale) puts the hand-over elsewhere.
     #[test]
     fn model_fades_follow_the_alphas() {
         let radius = 0.7;
@@ -1045,27 +1066,57 @@ mod tests {
         let scale = blam_sim::visibility::visibility_collection::collection_lod_scale(&view);
         assert!((scale - 1.2 / 0.86).abs() < 1e-4);
         let sphere_at = |dd: f32| BoundingSphere { center: [dd / scale + radius + 10.0, 0.0, 0.0], radius };
+        // Two meshes of the object, at either end of it.
+        let meshes = [-6.0, 6.0].map(|x| BoundingSphere { center: [x, 0.0, 0.0], radius: 0.1 });
+        let alpha = |l: &Halo4ModelLod, object: BoundingSphere, imposter: bool, object_fade: f32| {
+            let fade = model_fade(l, object, imposter, object_fade);
+            let [first, second] = meshes.map(|mesh| fade.alpha(&view, &mesh));
+            assert_eq!(first, second, "every mesh measures the object");
+            first
+        };
+        let policies = [
+            (true, Halo4ImposterPolicy::Default),
+            (false, Halo4ImposterPolicy::Default),
+            (true, Halo4ImposterPolicy::Always),
+            (true, Halo4ImposterPolicy::Never),
+        ];
         for object_fade in [1.0, 1.1] {
-            for (imposter, policy) in [(true, Halo4ImposterPolicy::Default), (false, Halo4ImposterPolicy::Default), (true, Halo4ImposterPolicy::Always)] {
+            for (imposter, policy) in policies {
                 let l = lod(imposter, policy);
-                let fade = model_fade(&l, true, object_fade);
                 for k in 0..120 {
                     let dd = k as f32 * 0.5;
                     let want = l.alphas(dd, object_fade).0;
-                    let got = fade.alpha(&view, &sphere_at(dd));
+                    let got = alpha(&l, sphere_at(dd), true, object_fade);
                     assert!((want - got).abs() < 2e-3, "{imposter} {policy:?} ×{object_fade} at {dd}: {want} vs {got}");
                 }
             }
         }
         // An imposter that does not draw leaves the model to its far fade.
         let l = lod(true, Halo4ImposterPolicy::Default);
-        assert_eq!(model_fade(&l, false, 1.0).alpha(&view, &sphere_at(20.0)), 1.0);
+        assert_eq!(alpha(&l, sphere_at(20.0), false, 1.0), 1.0);
         let h3 = FadeRange::halo3_object(l.begin_fade, l.disappear);
-        assert_ne!(h3.alpha(&view, &sphere_at(20.0)), model_fade(&l, true, 1.0).alpha(&view, &sphere_at(20.0)), "the control: the Halo 3 rule keeps the model");
+        assert_ne!(h3.alpha(&view, &sphere_at(20.0)), alpha(&l, sphere_at(20.0), true, 1.0), "the control: the Halo 3 rule keeps the model");
         // The control: just short of the imposter distance in world units
         // the LOD distance is past it, so the model is gone.
         let world = BoundingSphere { center: [l.imposter_render - 0.1 + radius + 10.0, 0.0, 0.0], radius };
-        assert_eq!(model_fade(&l, true, 1.0).alpha(&view, &world), 0.0, "the control: world distance alone would keep the model");
+        assert_eq!(alpha(&l, world, true, 1.0), 0.0, "the control: world distance alone would keep the model");
+    }
+
+    /// Objects 0's and 1's imposters, both far enough to draw.
+    pub(crate) fn hiding_probe(hidden: &HiddenObjects) -> HidingProbe {
+        let sphere = BoundingSphere { center: [0.0; 3], radius: 0.5 };
+        let entries = [0, 1].map(|object| H4ObjectImposterEntry {
+            object,
+            scene: object,
+            model_instances: Vec::new(),
+            sphere,
+            lod: lod(true, Halo4ImposterPolicy::Default),
+            object_fade: 1.0,
+            cluster: None,
+            reference: Arc::new(AtomicU32::new(0)),
+        });
+        let imposters = H4ObjectImposters { entries: entries.to_vec(), hidden: hidden.clone(), ..H4ObjectImposters::default() };
+        HidingProbe::new("imposters", move |_| imposters.visible(&view_at([-20.0, 0.0, 0.0])).iter().map(|&(scene, _)| scene).collect())
     }
 
     /// The selection draws an imposter past the imposter render distance,
@@ -1082,14 +1133,33 @@ mod tests {
         let scale = 1.2 / blam_sim::visibility::visibility_collection::COLLECTION_FOV_DIVISOR;
         let at = |dd: f32| view_at([-(dd / scale + 0.5), 0.0, 0.0]);
         assert!(imposters.visible(&at(5.0)).is_empty(), "near: the model");
+        let band_start = l.imposter_render - (2.0 + EPSILON);
+        let before_first_byte = at(band_start + 0.5 * (2.0 + EPSILON) / 255.0);
+        assert!(imposters.entries[0].alphas(&before_first_byte).1 > 0.0);
+        assert!(imposters.stage_in(&before_first_byte, None).is_none(), "a positive alpha below one byte must not draw");
+        let first_byte = at(band_start + 1.5 * (2.0 + EPSILON) / 255.0);
+        assert_eq!(imposters.visible(&first_byte).len(), 1);
+        assert_eq!(imposters.entries[0].reference(), 0xAF, "byte one can draw the top stipple level");
         assert_eq!(imposters.visible(&at(20.0)), vec![(7, 1.0)]);
         assert_eq!(imposters.entries[0].reference(), 0xA0);
+        imposters.hidden.set(std::collections::HashSet::from([0]));
+        assert!(imposters.visible(&at(20.0)).is_empty(), "a hidden object has no imposter");
+        imposters.hidden.set(std::collections::HashSet::new());
         let band = imposters.visible(&at(11.6));
         assert!(band.len() == 1 && band[0].1 > 0.0 && band[0].1 < 1.0, "{band:?}");
         assert!(imposters.entries[0].reference() > 0xA0 && imposters.entries[0].reference() < 0xAF);
         assert!(imposters.visible(&at(55.0)).is_empty(), "past disappear");
+        let last_band_width = l.disappear - l.begin_fade + EPSILON;
+        let after_last_byte = at(l.disappear - 0.5 * last_band_width / 255.0);
+        assert!(imposters.entries[0].alphas(&after_last_byte).1 > 0.0);
+        assert!(imposters.visible(&after_last_byte).is_empty(), "quantized out before disappear");
         let behind = view_at([20.0 / scale + 0.5, 0.0, 0.0]);
         assert!(imposters.visible(&behind).is_empty(), "the control: out of the frustum");
+        assert!(imposters.stage_in(&at(5.0), None).is_none());
+        let reference = imposters.entries[0].reference();
+        let preload = imposters.preload_stage(&at(5.0)).expect("preload includes the far representation");
+        assert_eq!(preload.view.unwrap().visible.as_ref().unwrap().instances, [(7, 1.0)]);
+        assert_eq!(imposters.entries[0].reference(), reference, "preload must not update the live stencil reference");
         assert!(imposters.stage_in(&at(20.0), None).is_some_and(|s| s.name == OBJECT_IMPOSTER_STAGE && s.targets.color == vec![ALBEDO_TARGET, NORMAL_TARGET]));
     }
 

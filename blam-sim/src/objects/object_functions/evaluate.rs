@@ -1,8 +1,8 @@
 //! Evaluating an object's functions for a frame.
 
 use crate::objects::object_functions::read::{
-    Clock, DEEPEST_CHAIN, FunctionInputs, FunctionRules, FunctionValues, ObjectFunction,
-    ObjectFunctions, object_input,
+    Clock, DEEPEST_CHAIN, Evaluation, FunctionInputs, FunctionRules, FunctionValues, ObjectFunction,
+    ObjectFunctions, ParentValue, object_input,
 };
 use blam_tags::tag_function::FunctionType;
 
@@ -19,6 +19,7 @@ impl ObjectFunction {
         scripted: &FunctionValues,
         clock: Clock,
         depth: usize,
+        evaluation: Evaluation<'_>,
     ) -> (f32, bool) {
         // A script's value for the import is the function's, unmapped.
         if let Some(value) = scripted.get(&self.import) {
@@ -30,14 +31,14 @@ impl ObjectFunction {
         // empty import reads 1 and another function's export feeds it.
         let (input, mut active) = match owner.rules {
             FunctionRules::LastOfNameStands => owner.exported(&self.import, inputs),
-            FunctionRules::FirstOfNameAnswers => owner.value(&self.import, inputs, scripted, clock, depth + 1),
+            FunctionRules::FirstOfNameAnswers => owner.value_cached(&self.import, inputs, scripted, clock, depth + 1, evaluation),
         };
         // No name reads full, which is what an object with no such field gets.
         let range = if self.range.is_empty() {
             1.0
         } else {
             owner
-                .value(&self.range, inputs, scripted, clock, depth + 1)
+                .value_cached(&self.range, inputs, scripted, clock, depth + 1, evaluation)
                 .0
         };
         let mapping_passes = self.flags.mapping_does_not_control_active;
@@ -63,7 +64,7 @@ impl ObjectFunction {
             }
         }
         if !self.scale_by.is_empty() {
-            let (scale, scaled) = owner.value(&self.scale_by, inputs, scripted, clock, depth + 1);
+            let (scale, scaled) = owner.value_cached(&self.scale_by, inputs, scripted, clock, depth + 1, evaluation);
             value *= scale;
             active = active && scaled;
         }
@@ -78,7 +79,7 @@ impl ObjectFunction {
                 FunctionRules::LastOfNameStands => owner.exported(&self.turn_off_with, inputs).1,
                 FunctionRules::FirstOfNameAnswers => {
                     let (magnitude, on) =
-                        owner.value(&self.turn_off_with, inputs, scripted, clock, depth + 1);
+                        owner.value_cached(&self.turn_off_with, inputs, scripted, clock, depth + 1, evaluation);
                     on && (!self.flags.turn_off_with_uses_magnitude || magnitude != 0.0)
                 }
             };
@@ -187,6 +188,18 @@ impl ObjectFunctions {
         clock: Clock,
         depth: usize,
     ) -> (f32, bool) {
+        self.value_cached(name, inputs, scripted, clock, depth, Evaluation::default())
+    }
+
+    pub(crate) fn value_cached(
+        &self,
+        name: &str,
+        inputs: &FunctionValues,
+        scripted: &FunctionValues,
+        clock: Clock,
+        depth: usize,
+        evaluation: Evaluation<'_>,
+    ) -> (f32, bool) {
         #[cfg(any(test, feature = "test-support"))]
         crate::game::game_counters::bump(&crate::game::game_counters::FUNCTION_VALUE_EVALS);
         if let Some(value) = scripted.get(name) {
@@ -198,8 +211,14 @@ impl ObjectFunctions {
         if name == "zero" || depth > DEEPEST_CHAIN {
             return (0.0, false);
         }
+        if evaluation.forced == Some(name) {
+            return (self.exported(name, inputs).0, true);
+        }
         if self.type_exports(name) {
             return self.exported(name, inputs);
+        }
+        if let Some(&value) = evaluation.cached.and_then(|values| values.get(name)) {
+            return (value, value > 0.0);
         }
         let named = |function: &&ObjectFunction| function.export == name;
         let answers = match self.rules {
@@ -207,7 +226,7 @@ impl ObjectFunctions {
             FunctionRules::FirstOfNameAnswers => self.functions.iter().find(named),
         };
         if let Some(function) = answers {
-            return function.evaluate(self, inputs, scripted, clock, depth);
+            return function.evaluate(self, inputs, scripted, clock, depth, evaluation);
         }
         match self
             .switches
@@ -215,8 +234,11 @@ impl ObjectFunctions {
             .rev()
             .find(|switch| switch.export == name)
         {
-            Some(switch) => switch.evaluate(self, inputs, scripted, clock, depth),
-            None => self.exported(name, inputs),
+            Some(switch) => switch.evaluate_cached(self, inputs, scripted, clock, depth, evaluation),
+            None => match evaluation.parent {
+                Some(parent) => parent(name),
+                None => self.exported(name, inputs),
+            },
         }
     }
 
@@ -237,7 +259,14 @@ impl ObjectFunctions {
     /// stands in for the handle a `random time offset` hashes. The value
     /// and whether it is on.
     pub fn at_rest(&self, name: &str, inputs: &FunctionValues, time: f32, object: u32) -> (f32, bool) {
-        self.value(name, inputs, &FunctionValues::new(), Clock::of_object(time, object), 0)
+        self.at_rest_under(name, inputs, time, object, None)
+    }
+
+    /// [`Self::at_rest`] of a model variant's child, whose `parent` answers
+    /// what it does not, however deep the name is read.
+    pub fn at_rest_under(&self, name: &str, inputs: &FunctionValues, time: f32, object: u32, parent: Option<ParentValue<'_>>) -> (f32, bool) {
+        let evaluation = Evaluation { parent, ..Evaluation::default() };
+        self.value_cached(name, inputs, &FunctionValues::new(), Clock::of_object(time, object), 0, evaluation)
     }
 
     /// Whether anything `read` depends on, down through the functions
@@ -246,17 +275,39 @@ impl ObjectFunctions {
         self.reaching(read).iter().any(|reached| names.contains(&reached.as_str()))
     }
 
+    /// Whether a periodic function is among those `reached`
+    /// ([`Self::reaching`]): it moves with nothing touching the object.
+    pub(crate) fn clock_moves(&self, reached: &[String]) -> bool {
+        self.functions.iter().any(|function| function.is_periodic() && reached.contains(&function.export))
+    }
+
+    /// Whether any function here is periodic.
+    pub(crate) fn has_periodic(&self) -> bool {
+        self.functions.iter().any(ObjectFunction::is_periodic)
+    }
+
     /// [`Self::at_rest`]'s value of every name this object makes or reads,
     /// and of `extra`, for what reads them by name (an attachment's
     /// systems).
     pub fn values_at_rest(&self, inputs: &FunctionValues, extra: &[String], time: f32, object: u32) -> FunctionValues {
+        self.values_at_rest_under(inputs, extra, time, object, None)
+    }
+
+    /// [`Self::values_at_rest`] of a model variant's child, whose `parent`
+    /// answers what it does not.
+    pub fn values_at_rest_under(&self, inputs: &FunctionValues, extra: &[String], time: f32, object: u32, parent: Option<ParentValue<'_>>) -> FunctionValues {
+        self.values_cached(inputs, extra, Clock::of_object(time, object), Evaluation { parent, ..Evaluation::default() })
+    }
+
+    pub(crate) fn values_cached(&self, inputs: &FunctionValues, extra: &[String], clock: Clock, evaluation: Evaluation<'_>) -> FunctionValues {
         let mut names: Vec<String> = self.imports().into_iter().map(str::to_owned).collect();
         names.extend(self.exports_named().filter(|name| !name.is_empty()).map(str::to_owned));
         names.extend(extra.iter().cloned());
         let mut values = FunctionValues::new();
+        let scripted = FunctionValues::new();
         for name in names {
             if let std::collections::hash_map::Entry::Vacant(slot) = values.entry(name) {
-                let (value, _) = self.at_rest(slot.key(), inputs, time, object);
+                let (value, _) = self.value_cached(slot.key(), inputs, &scripted, clock, 0, evaluation);
                 slot.insert(value);
             }
         }
@@ -326,13 +377,14 @@ impl ObjectFunctions {
         let scripted: FunctionValues = self
             .exports_named()
             .filter_map(|export| {
-                let value = inputs.get(geometry_id, export)?;
+                let value = inputs.manual(geometry_id, export)?;
                 Some((export.to_owned(), value))
             })
             .collect();
         let mut values = set.clone();
+        let evaluation = Evaluation { forced: inputs.forced_export(geometry_id), ..Evaluation::default() };
         for export in self.exports_named() {
-            let (value, _) = self.value(export, &set, &scripted, clock, 0);
+            let (value, _) = self.value_cached(export, &set, &scripted, clock, 0, evaluation);
             values.insert(export.to_owned(), value);
         }
         values
@@ -342,8 +394,8 @@ impl ObjectFunctions {
     /// `object_get_function_value` returns them (the active bit is what a
     /// looping sound attachment's gate reads: Ares `game_sound.cpp:4158`):
     /// a function here gives its own; an input or built-in is active only
-    /// above 0 (`object_compute_function_value`'s `*active = magnitude >
-    /// 0`). A name nothing answers is inactive at 0.
+    /// above 0 unless its producer sets `force_active` (a powered jeep at
+    /// idle). A name nothing answers is inactive at 0.
     pub fn values_with_activity(
         &self,
         inputs: &FunctionInputs,
@@ -362,16 +414,20 @@ impl ObjectFunctions {
         let scripted: FunctionValues = self
             .exports_named()
             .filter_map(|export| {
-                let value = inputs.get(geometry_id, export)?;
+                let value = inputs.manual(geometry_id, export)?;
                 Some((export.to_owned(), value))
             })
             .collect();
+        let evaluation = Evaluation { forced: inputs.forced_export(geometry_id), ..Evaluation::default() };
         wanted
             .iter()
             .map(|name| {
                 let (value, active) = match self.exports_named().find(|export| export.eq_ignore_ascii_case(name)) {
-                    Some(export) => self.value(export, &set, &scripted, clock, 0),
-                    None => self.exported(name, &set),
+                    Some(export) => self.value_cached(export, &set, &scripted, clock, 0, evaluation),
+                    None => {
+                        let (value, active) = self.exported(name, &set);
+                        (value, active || evaluation.forced == Some(name.as_str()))
+                    }
                 };
                 (name.clone(), value, active)
             })

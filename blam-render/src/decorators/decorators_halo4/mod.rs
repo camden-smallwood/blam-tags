@@ -79,8 +79,8 @@
 //! `n` with `S·end n` > that distance (`end 0` = 0 on LOD 0: LOD 0 whole),
 //! faded by `1 − clamp((d − S·start n)/(S·end n − S·start n))`, with LOD
 //! `n + 1` also drawn (inverted) past `S·start n` ([`decorator_lod`]); each
-//! LOD draws its own model (`Base`, `Lod2..4`). A draw the view leaves out
-//! collapses (its compressions 0).
+//! LOD draws its own model (`Base`, `Lod2..4`). Unselected levels have no
+//! draw pass once the frame's view is set.
 //!
 //! # Wind (read: `sub_1403C2830` update, `sub_1416B39D0` setup)
 //!
@@ -154,7 +154,7 @@ use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::render_methods::render_method_submit::DrawContext;
 use crate::render_methods::render_method_submit::MaterialTexture;
-use blam_tags::math::real_math::Aabb;
+use blam_tags::math::real_math::{Aabb, BoundingSphere};
 use crate::render::render_instance::DrawableTags;
 use crate::render_methods::render_method_submit::EntryName;
 use blam_sim::visibility::visibility_collection::FadeRange;
@@ -185,6 +185,10 @@ use blam_tags::tag_file_backends::TagSource;
 
 /// The decorator stage's entry.
 pub const DECORATOR: EntryName = EntryName("halo4_decorator");
+/// The loading pass's entries ([`decorator_preload_stages`]): a set's whole
+/// pass and its inverted next LOD's, at any distance from the view.
+const DECORATOR_PRELOAD: EntryName = EntryName("halo4_decorator_preload");
+const DECORATOR_PRELOAD_INVERTED: EntryName = EntryName("halo4_decorator_preload_inverted");
 /// Stage 12's entry.
 pub const SINGLE_PASS_COMPOSITE: EntryName = EntryName("halo4_single_pass_composite");
 
@@ -236,6 +240,20 @@ pub fn albedo_stencil() -> StencilKey {
     h4_stencil_mode(16)
 }
 
+/// Whether a draw under `stencil` tests its fade byte against the pattern:
+/// mode 16, also where a read-only attachment turned its writes off.
+pub(crate) fn h4_tests_fade(stencil: StencilKey) -> bool {
+    let state = stencil.state();
+    state.front.compare == wgpu::CompareFunction::GreaterEqual && state.read_mask == 0x0F
+}
+
+/// The reference `set_fade_byte(byte, bits, 0)` draws with (Halo 4 Sapien
+/// 0x140C96220, H2AMP Sapien 0x140C9A8B0): the byte's high nibble under
+/// `bits`' own.
+pub(crate) const fn h4_fade_value(byte: u8, bits: u32) -> u32 {
+    (bits & 0xF0) | (byte >> 4) as u32
+}
+
 /// The decorators' state: depth tested and written, stencil mode 16, back
 /// faces culled unless two sided, target 0 alone written, opaque (the
 /// shader clips at its 0.5 alpha test).
@@ -273,6 +291,23 @@ pub fn decorator_stage() -> StageDesc {
         stencil_reference: DECORATOR_STENCIL_REFERENCE,
         ..StageDesc::default()
     }
+}
+
+/// `live`, the frame's decorator draw, over one block of each set in `sets`
+/// ([`H4DecoratorsBuilt::preload`]): the pass of a whole block, and of an
+/// inverted one where the set has another LOD, whichever the view reaches.
+pub(crate) fn decorator_preload_stages(live: &StageDesc, view: &View, sets: &[(u32, bool)]) -> Vec<StageDesc> {
+    let stage = |entry: EntryName, instances: Vec<(u32, f32)>| {
+        let visible = crate::render::render_visibility::VisibleSet { instances, objects: Vec::new() };
+        (!visible.instances.is_empty()).then(|| StageDesc {
+            entry,
+            view: Some(Arc::new(StageView { view: *view, visible: Some(visible), viewport: None })),
+            ..live.clone()
+        })
+    };
+    let whole = sets.iter().map(|&(id, _)| (id, 1.0)).collect();
+    let inverted = sets.iter().filter(|(_, lods)| *lods).map(|&(id, _)| (id, 1.0)).collect();
+    [stage(DECORATOR_PRELOAD, whole), stage(DECORATOR_PRELOAD_INVERTED, inverted)].into_iter().flatten().collect()
 }
 
 /// Stage 12 on scene instance `quad`: onto the accumulation, the depth
@@ -485,6 +520,11 @@ impl H4DecoratorWind {
         let clock = &mut clocks[index];
         clock.advance_by(wind, time, self.rule);
         clock.constants(wind)
+    }
+
+    /// Every gust texture a camera can bind, for the loading pass.
+    pub(crate) fn images(&self) -> impl Iterator<Item = &MaterialTexture> {
+        self.textures.iter().map(|(_, texture)| texture).chain(&self.fallback)
     }
 
     fn texture(&self) -> Option<MaterialTexture> {
@@ -785,11 +825,20 @@ impl MaterialPasses for H4DecoratorMaterial {
     }
 
     /// Mode 16, or mode 20 where the frame's view draws this LOD as the
-    /// inverted next.
+    /// inverted next. The loading pass asks for either at any distance.
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
-        let inverted = self.frame_view().and_then(|view| self.draw_now(&view)).is_some_and(|(inverted, _)| inverted);
-        (entry == DECORATOR).then(|| if inverted { self.inverted.clone() } else { self.pass.clone() })
+        let inverted = match entry {
+            // Without a frame view the pass is still available for layout discovery.
+            DECORATOR => match self.frame_view() {
+                Some(view) => self.draw_now(&view)?.0,
+                None => false,
+            },
+            DECORATOR_PRELOAD => false,
+            DECORATOR_PRELOAD_INVERTED => true,
+            _ => return None,
+        };
+        Some(if inverted { self.inverted.clone() } else { self.pass.clone() })
     }
 
     fn merges_instances(&self, entry: EntryName) -> bool {
@@ -826,7 +875,7 @@ impl MaterialPasses for H4DecoratorMaterial {
         let [wind_data, wind_data2] = self.wind.constants(draw.scene.constants.view.time);
         for member in &block.members {
             let value = match member.name.as_str() {
-                // A draw the view leaves out collapses to its instances' origin.
+                // Keep the collapse for callers preparing a draw without setting the frame view.
                 "vs_mesh_position_compression_scale" | "instance_compression_scale" if !drawn => Some(MemberValue::Value(Gen3Value::Floats([0.0; 4]))),
                 "wind_data" => Some(MemberValue::Value(Gen3Value::Floats(wind_data))),
                 "wind_data2" => Some(MemberValue::Value(Gen3Value::Floats(wind_data2))),
@@ -923,10 +972,18 @@ struct SetDraw {
 #[derive(Debug, Clone, Default)]
 pub struct H4DecoratorsBuilt {
     pub blocks: usize,
+    /// Each block's baked sphere, by its [`DECORATOR_PICK_KIND`] index:
+    /// `render_decorators` tests it against the block's own cluster's
+    /// volumes (Halo 4 Sapien 0x140BED7A0).
+    pub spheres: Vec<BoundingSphere>,
     pub instances: usize,
     pub bytes: u64,
     pub left_out: usize,
     pub notes: Vec<String>,
+    /// One block's scene instance per set that can draw, and whether the
+    /// set has an LOD past its first (drawn inverted between two): what
+    /// [`decorator_preload_stages`] asks for.
+    pub(crate) preload: Vec<(u32, bool)>,
 }
 
 /// The decorator set's own constants (module doc), by offset +100, +116,
@@ -999,6 +1056,8 @@ pub fn h4_decorators_layer(
 ) -> H4DecoratorsBuilt {
     let mut out = H4DecoratorsBuilt::default();
     let mut sets: Vec<Option<Option<SetDraw>>> = (0..definitions.len()).map(|_| None).collect();
+    // A throttle of 0 draws no decorator from anywhere.
+    let mut represented = vec![throttle == 0.0; definitions.len()];
     let layout = decorator_layout();
     for bsp in bsps {
         let (direction, intensity) = decorator_sun(sun_of(bsp.bsp));
@@ -1081,11 +1140,16 @@ pub fn h4_decorators_layer(
                         tags: DrawableTags::DECORATOR,
                         pick: PickId::new(DECORATOR_PICK_KIND, out.blocks as u32),
                     });
+                    if !std::mem::replace(&mut represented[input], true) {
+                        let another_lod = draw.geometries[1..].iter().any(Option::is_some);
+                        out.preload.push((scene.instances.len() as u32 - 1, another_lod));
+                    }
                     placed = true;
                 }
                 if !placed {
                     continue;
                 }
+                out.spheres.push(BoundingSphere { center: block.center, radius: block.radius });
                 out.blocks += 1;
                 out.instances += usize::from(block.count);
             }
@@ -1152,6 +1216,100 @@ mod tests {
         assert_eq!(decorator_state(false).write_mask[1], 0, "only the albedo is written");
         assert_eq!(composite_state().depth_compare.function(), wgpu::CompareFunction::Always, "z mode 2: no depth test");
         assert_eq!(h4_stencil_mode(10), StencilKey::NONE);
+    }
+
+    #[test]
+    fn decorator_plan_submits_only_the_current_and_transition_lods() {
+        use crate::render::render::{pipeline_key, plan_frame};
+        use crate::render::render_stages::{FrameDesc, TargetFormats};
+        use crate::render::render_visibility::VisibleSet;
+        use crate::render::views::render_player_view_halo4::{H4Exposure, frame_targets};
+
+        let wind = Arc::new(H4DecoratorWind::default().with_lens(0.5));
+        let interface = Arc::new(WgpuInterface::default());
+        let exposure = Arc::new(H4Exposure::default());
+        let lods = DecoratorLods { starts: [10.0, 30.0, 60.0, 90.0], ends: [20.0, 50.0, 80.0, 100.0], early_cull: 0.0 };
+        let layout = decorator_layout();
+        let pass = PassRef { vertex: ShaderId(1), fragment: Some(ShaderId(2)), layout: layout.id(), interface: None, state: decorator_state(false) };
+        let inverted = PassRef { state: PassState { stencil: h4_stencil_mode(20), ..pass.state.clone() }, ..pass.clone() };
+        let mut scene = Scene::default();
+        for index in 0..4u32 {
+            scene.materials.push(MaterialEntry {
+                passes: Arc::new(H4DecoratorMaterial {
+                    pass: pass.clone(),
+                    inverted: inverted.clone(),
+                    interface: Arc::clone(&interface),
+                    stages: Arc::from([]),
+                    texture: None,
+                    values: Vec::new(),
+                    level: index as usize,
+                    lods,
+                    centre: [0.0; 3],
+                    radius: 1.0,
+                    throttle: 1.718_672_9 * 0.5,
+                    wind: Arc::clone(&wind),
+                    exposure: Arc::clone(&exposure),
+                }),
+            });
+            scene.meshes.push(MeshEntry {
+                desc: MeshDesc {
+                    layout: layout.clone(),
+                    vertices: Arc::from([0; DECORATOR_STRIDE as usize * 3]),
+                    indices: Arc::from([0, 1, 2]),
+                    parts: vec![MeshPart { index_start: 0, index_count: 3, material: MaterialId(index), kind: PartKind::Opaque, sort: None }],
+                    streams: Vec::new(),
+                    bounds: Aabb { min: [-1.0; 3], max: [1.0; 3] },
+                },
+            });
+            scene.instances.push(Instance {
+                mesh: MeshId(index),
+                transform: blam_tags::math::matrix_math::IDENTITY_TRANSFORM,
+                lighting: InstanceLighting::None,
+                cubemap: None,
+                fade: FadeRange::default(),
+                cluster: Some((0, 0)),
+                tags: DrawableTags::DECORATOR,
+                pick: PickId::new(DECORATOR_PICK_KIND, 0),
+            });
+        }
+        let frame = FrameDesc { stages: vec![decorator_stage()], targets: frame_targets(), ..FrameDesc::default() };
+        let formats = TargetFormats::scene(&frame);
+        let visible = VisibleSet { instances: (0..4).map(|index| (index, 1.0)).collect(), objects: Vec::new() };
+        let submitted = |distance: Option<f32>| {
+            let view = View { position: [distance.unwrap_or_default(), 0.0, 0.0], ..View::default() };
+            *wind.view.lock().unwrap() = distance.map(|_| view);
+            let plan = plan_frame(&frame, &scene, &visible, &view, &formats);
+            assert_eq!(plan.layout_mismatches, 0);
+            let mut draws: Vec<_> = plan.stages[0].batches.iter().map(|batch| {
+                let material = &scene.materials[batch.material.0 as usize].passes;
+                (batch.instance, batch.key.state.stencil == h4_stencil_mode(20), material.stencil_reference(DECORATOR).unwrap())
+            }).collect();
+            assert_eq!(plan.record_count() as usize, draws.len());
+            draws.sort_by_key(|draw| draw.0);
+            draws
+        };
+        assert_eq!(submitted(None).len(), 4, "passes are discoverable before the first view");
+        assert_eq!(submitted(Some(5.0)), [(0, false, 0xAF)]);
+        assert_eq!(submitted(Some(15.0)), [(0, false, 0xA7), (1, true, 0xA7)]);
+        assert_eq!(submitted(Some(20.0)), [(1, false, 0xAF)], "the first LOD's end is exclusive");
+        assert!(submitted(Some(100.0)).is_empty(), "the last LOD has ended");
+        assert!(submitted(Some(200.0)).is_empty(), "the block is culled");
+        assert_eq!(submitted(Some(5.0)), [(0, false, 0xAF)], "moving back restores the pass");
+
+        // The loading pass asks for a set's whole and inverted pipelines
+        // from a view that draws none of its levels.
+        let view = View { position: [200.0, 0.0, 0.0], ..View::default() };
+        *wind.view.lock().unwrap() = Some(view);
+        let asked = |sets: &[(u32, bool)]| -> Vec<_> {
+            let preload = FrameDesc { stages: decorator_preload_stages(&frame.stages[0], &view, sets), ..frame.clone() };
+            let plan = plan_frame(&preload, &scene, &VisibleSet::default(), &view, &formats);
+            plan.stages.iter().flat_map(|stage| &stage.batches).map(|batch| (batch.instance, batch.key.clone())).collect()
+        };
+        let key = |pass: &PassRef| pipeline_key(pass, frame.stages[0].targets.id(&formats), None);
+        assert_ne!(key(&pass), key(&inverted));
+        assert_eq!(asked(&[(2, true)]), [(2, key(&pass)), (2, key(&inverted))]);
+        assert_eq!(asked(&[(2, false)]), [(2, key(&pass))], "a set of one LOD never draws inverted");
+        assert!(asked(&[]).is_empty());
     }
 
     /// The explicit table is the game's seven, in `render shader` order.

@@ -462,21 +462,21 @@ impl TagFile {
     /// `assd` streams in that fixed order.
     ///
     /// The whole file is encoded first, then written to a temp file beside
-    /// `path`, flushed and synced, and only then committed over `path`
-    /// ([`crate::io::atomic::replace_file`], copying over as the tag save
-    /// always has: see [`Commit::CopyOver`]). An encode that fails (a
-    /// big-endian tag, a value that will not serialize) or a write that fails
-    /// (a full disk) leaves what was there alone. Unlike
-    /// [`Self::write_atomic`], the temp file is not read back first, and the
-    /// header checksum is written as it is held.
+    /// `path`, flushed and synced, and only then renamed over `path`
+    /// ([`Commit::Rename`]). A failed encode, write, or rename leaves what
+    /// was there alone. Every save here goes through a link to the tag it
+    /// points to, and refuses a read-only tag
+    /// ([`crate::io::atomic::write_target`]). Unlike [`Self::write_atomic`],
+    /// the temp file is not read back first, and the header checksum is
+    /// written as it is held.
     pub fn write<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
         let bytes = self.write_to_bytes()?;
-        replace_file_with_bytes(path.as_ref(), &bytes, Commit::CopyOver)
+        replace_file_with_bytes(path.as_ref(), &bytes, Commit::Rename)
     }
 
-    /// Write to a temporary file, verify it can be parsed again, then replace
-    /// `path` only once verification succeeds. Leaves the original untouched on
-    /// any failure (a bad encode never clobbers the tag already on disk).
+    /// Write to a temporary file, verify it can be parsed again, then rename
+    /// it over `path`. A failed verification or rename leaves the original
+    /// untouched.
     ///
     /// Unlike [`Self::write`] and [`Self::write_to_bytes`], an MCC tag saved
     /// here gets the live-reload checksum at header offset 56: a CRC over the
@@ -503,7 +503,7 @@ impl TagFile {
         // original: a bad encode must never clobber the user's tag on disk.
         replace_file(
             path.as_ref(),
-            Commit::CopyOver,
+            Commit::Rename,
             |writer| writer.write_all(bytes),
             |temp_path| self.verify_saved(temp_path),
         )
@@ -1060,6 +1060,99 @@ mod big_endian_write {
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
                 .collect();
             assert_eq!(entries, ["collision.model"], "{name} left something behind");
+        }
+    }
+
+    #[test]
+    fn halo2_saves_replace_the_path_without_overwriting_the_old_file() {
+        use crate::tag_files::tag_files_dx9::ClassicEngine;
+
+        let tag = TagFile::new_classic(
+            crate::test_kits::definition("halo2_mcc/biped.json"),
+            ClassicEngine::Halo2V4,
+        )
+        .expect("a new Halo 2 biped");
+        let dir = crate::test_kits::TempDir::new("blam-tags-halo2-replace");
+        let bytes = tag.write_atomic_bytes().expect("encode the new biped");
+        type Save = fn(&TagFile, &std::path::Path, &[u8]) -> std::io::Result<()>;
+        let saves: [(&str, Save); 3] = [
+            ("write", |tag, path, _| tag.write(path)),
+            ("write-atomic", |tag, path, _| tag.write_atomic(path)),
+            ("write-from-bytes", |tag, path, bytes| tag.write_atomic_from_bytes(path, bytes)),
+        ];
+        for (name, save) in saves {
+            let path = dir.join(format!("{name}.biped"));
+            let alias = dir.join(format!("{name}-original.biped"));
+            std::fs::write(&path, b"original").expect("seed the destination");
+            std::fs::hard_link(&path, &alias).expect("link to the original file");
+
+            save(&tag, &path, &bytes).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{name}");
+            assert_eq!(std::fs::read(&alias).unwrap(), b"original", "{name}");
+        }
+    }
+
+    /// Every save of every container form keeps a link a link, writes the tag
+    /// it points to, and refuses a read-only tag, linked or not.
+    #[test]
+    fn saves_follow_links_and_refuse_read_only_tags() {
+        use crate::tag_files::tag_files_dx9::ClassicEngine;
+
+        type Save = fn(&TagFile, &std::path::Path) -> std::io::Result<()>;
+        let saves: [(&str, Save); 3] = [
+            ("write", |tag, path| tag.write(path)),
+            ("write_atomic", |tag, path| tag.write_atomic(path)),
+            ("write_atomic_from_bytes", |tag, path| tag.write_atomic_from_bytes(path, &tag.write_atomic_bytes()?)),
+        ];
+        let games = [
+            ("haloce_mcc", Some(ClassicEngine::HaloCe)),
+            ("halo2_mcc", Some(ClassicEngine::Halo2V4)),
+            ("halo3_mcc", None),
+            ("halo3odst_mcc", None),
+            ("haloreach_mcc", None),
+            ("halo4_mcc", None),
+            ("halo2amp_mcc", None),
+            ("haloce_evolved", None),
+        ];
+        for (game, classic) in games {
+            let schema = crate::test_kits::definition(&format!("{game}/biped.json"));
+            let tag = match classic {
+                Some(engine) => TagFile::new_classic(schema, engine).unwrap_or_else(|error| panic!("{game}: {error}")),
+                None => TagFile::new(schema).unwrap_or_else(|error| panic!("{game}: {error}")),
+            };
+            for (name, save) in saves {
+                let dir = crate::test_kits::TempDir::new("blam-tags-save-guard");
+                let path = dir.join("real.biped");
+                std::fs::write(&path, b"original").unwrap();
+                let writable = std::fs::metadata(&path).unwrap().permissions();
+                let mut locked = writable.clone();
+                locked.set_readonly(true);
+                #[cfg_attr(not(unix), allow(unused_mut))]
+                let mut names = vec![path.clone()];
+                #[cfg(unix)]
+                {
+                    let link = dir.join("link.biped");
+                    std::os::unix::fs::symlink(&path, &link).unwrap();
+                    names.push(link);
+                }
+
+                std::fs::set_permissions(&path, locked).unwrap();
+                for target in &names {
+                    let error = save(&tag, target).expect_err("a read-only tag is not replaced");
+                    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{game} {name}");
+                    assert_eq!(std::fs::read(&path).unwrap(), b"original", "{game} {name}");
+                }
+                std::fs::set_permissions(&path, writable).unwrap();
+
+                for target in &names {
+                    std::fs::write(&path, b"original").unwrap();
+                    let was_link = std::fs::symlink_metadata(target).unwrap().is_symlink();
+                    save(&tag, target).unwrap_or_else(|error| panic!("{game} {name}: {error}"));
+                    assert_eq!(std::fs::symlink_metadata(target).unwrap().is_symlink(), was_link, "{game} {name}");
+                    assert_ne!(std::fs::read(&path).unwrap(), b"original", "{game} {name}: the tag stayed old");
+                }
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), names.len(), "{game} {name} left a temp file");
+            }
         }
     }
 

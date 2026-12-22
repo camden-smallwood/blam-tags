@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::hlsl::emit::{Stage, TranslateOptions, Translated, reflect, translate};
 use crate::hlsl::parse::{Program, parse};
 use crate::hlsl::pre::{Lines, Preprocessor};
+use crate::hlsl::program_memo::{PrewarmTranslations, memo_translation};
 use crate::shader_compiler::shader_sources::ShaderSources;
 use blam_tags::render_method::dialect::RenderMethodDialect;
 
@@ -90,11 +91,16 @@ pub struct ShaderIncludes<S> {
     dialect: RenderMethodDialect,
     /// Each `hlsl_include` read, split into lines once for every compile.
     files: HashMap<String, Option<Arc<Lines>>>,
+    prewarm: Option<Arc<PrewarmTranslations>>,
 }
 
 impl<S: ShaderSources> ShaderIncludes<S> {
     pub fn new(sources: S, dialect: RenderMethodDialect) -> Self {
-        Self { sources, dialect, files: HashMap::new() }
+        Self { sources, dialect, files: HashMap::new(), prewarm: None }
+    }
+
+    pub(super) fn use_prewarm(&mut self, batch: Arc<PrewarmTranslations>) {
+        self.prewarm = Some(batch);
     }
 
     /// What the includes are read through.
@@ -154,12 +160,18 @@ impl<S: ShaderSources> ShaderIncludes<S> {
         // Kept on disk between runs too (TAG-LOAD step 3).
         let kit = self.sources.loose_root();
         let disk_key = key.clone();
-        crate::hlsl::program_memo::memo_translation(key, || {
+        let prewarm = self.prewarm.clone();
+        let make = || {
             crate::translate::translation_cache::get_or_make(disk_key.as_deref(), kit.as_deref(), || {
                 let program = self.program(defines, main)?;
                 if reflecting { reflect(&program, entry, stage, &options) } else { translate(&program, entry, stage, &options) }
             })
-        })
+        };
+        if let Some(batch) = prewarm {
+            batch.translation(key, make)
+        } else {
+            memo_translation(key, make)
+        }
     }
 
     /// `main` preprocessed with `defines` and its includes, and parsed:

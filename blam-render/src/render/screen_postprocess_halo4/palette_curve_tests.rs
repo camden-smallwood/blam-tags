@@ -97,6 +97,35 @@ fn palette_bloom_deduplicates_grading_and_packs_large_pairs_intact() {
     assert_eq!(frame.stages[1].kind.full_screen_constants(), Some(baseline.as_slice()));
 }
 
+/// The loading pass asks for every chain's stages and for each curve
+/// shader the level's volumes can select, alone or in a transition.
+#[test]
+fn the_loading_pass_asks_for_every_chain_and_curve() {
+    use std::collections::HashSet;
+    let [small, other] = ramps();
+    let large = lookup(BloomGrading { size: [32; 3], alpha: Arc::from(vec![0u8; 32usize.pow(3)]), scale: [0.0; 3], offset: [1.0; 3] });
+    let layer = H4BloomLayer::for_palette(0, LOAD, &[ENTRY, H4BloomSettings { intensity: 2.0, colors: [[1.0; 3]; 3], ..LOAD }], &[]);
+    let [authored, uniform, storage] = <[_; 3]>::try_from(palette_curve::shaders().step_by(2).map(ShaderStage::id).collect::<Vec<_>>()).expect("three curves");
+    for (lookups, curves) in [
+        (vec![], vec![authored]),
+        (vec![&small, &other], vec![authored]),
+        (vec![&large], vec![authored, uniform, storage]),
+        (vec![&other, &large], vec![authored, uniform, storage]),
+    ] {
+        let stages = layer.preload_stages(lookups);
+        let asked: HashSet<_> = stages.iter().filter(|stage| stage.name == CURVE).filter_map(|stage| stage.kind.full_screen_shader()).collect();
+        assert_eq!(asked, HashSet::from_iter(curves));
+        for stage in [None, Some(0), Some(1)].into_iter().flat_map(|entry| &layer.chain(entry).stages) {
+            assert!(
+                stages.iter().any(|asked| asked.targets == stage.targets && asked.kind.full_screen_shader() == stage.kind.full_screen_shader()),
+                "{} of another palette entry", stage.name
+            );
+        }
+        let registered = layer.shaders();
+        assert!(stages.iter().filter_map(|stage| stage.kind.full_screen_shader()).all(|id| registered.iter().any(|shader| shader.id() == id)));
+    }
+}
+
 #[test]
 fn palette_bloom_blends_two_lut_alphas_in_actual_hdr_variants_on_gpu() {
     let Some(gpu) = crate::harness::device::gpu_for("palette_bloom_blends_two_lut_alphas_in_actual_hdr_variants_on_gpu") else { return };
@@ -258,23 +287,27 @@ fn palette_bloom_projects_both_32_cubed_storage_volumes_on_gpu() {
     assert_eq!(bytes, 87_504);
     let outputs = SceneTargets::new(gpu, size);
     // Simulate a tighter host device contract without allocating an
-    // oversized buffer. Refusal must hold the entire preceding picture.
+    // oversized buffer. A refusal is final, so it must not hold the picture:
+    // the pass is reported and left out, and the stages around it draw.
+    let left_out = |refused: &crate::render::render::FrameStats| {
+        !refused.picture_held && refused.draws_waiting == 0 && (refused.stages, refused.pipeline_switches) == (3, 2)
+    };
     let mut restricted = gpu.clone();
     restricted.limits.max_storage_buffers_per_shader_stage = 1;
     restricted.limits.max_buffer_size = bytes as u64;
     restricted.limits.max_storage_buffer_binding_size = bytes as u64 - 16;
     let refused = draw_until_ready(&restricted, &frame, &scene, &visible, &mut caches, &view, &outputs);
-    assert!(refused.picture_held && refused.stages == 0, "{refused:?}");
+    assert!(left_out(&refused), "{refused:?}");
     assert_eq!(refused.bind_groups_refused, 1);
     assert!(refused.errors.iter().any(|error| error.contains("87504 bytes of read-only storage constants") && error.contains("87488 bytes")), "{refused:?}");
     restricted.limits.max_storage_buffer_binding_size = bytes as u64;
     restricted.limits.max_buffer_size = bytes as u64 - 16;
     let refused = draw_until_ready(&restricted, &frame, &scene, &visible, &mut caches, &view, &outputs);
-    assert!(refused.picture_held && refused.stages == 0, "{refused:?}");
+    assert!(left_out(&refused), "{refused:?}");
     assert!(refused.errors.iter().any(|error| error.contains("87488 bytes")), "{refused:?}");
     restricted.limits.max_storage_buffers_per_shader_stage = 0;
     let refused = draw_until_ready(&restricted, &frame, &scene, &visible, &mut caches, &view, &outputs);
-    assert!(refused.picture_held && refused.stages == 0, "{refused:?}");
+    assert!(left_out(&refused), "{refused:?}");
     assert!(refused.errors.iter().any(|error| error.contains("allows no storage buffers")), "{refused:?}");
     if gpu.limits.max_storage_buffers_per_shader_stage == 0
         || (bytes as u64) > gpu.limits.max_storage_buffer_binding_size.min(gpu.limits.max_buffer_size)

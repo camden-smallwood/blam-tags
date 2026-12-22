@@ -27,6 +27,10 @@
 //!   own clip z and w along its forward axis ([`depth_terms`]), so it holds
 //!   for the level's direct depth and for the object view's GL form alike.
 //!
+//! - The fragment stage has Halo 3's and ODST's two outputs (`accum_pixel`):
+//!   the main target's color and the dark target's, which bloom and the
+//!   exposure meter read. The other games' stages have one target.
+//!
 //! Distortion (package W3, [`crate::render::render_distortions`]):
 //! - A gen3 distortion particle (`specialized_rendering` other than `none`)
 //!   writes its displacement instead of colour (`default_ps`'s
@@ -46,6 +50,7 @@
 
 use std::sync::{Arc, LazyLock};
 
+use blam_sim::render::camera_fx_settings::DARK_COLOR_MULTIPLIER;
 use blam_sim::render::render_exposure::probe_of_lighting;
 use blam_tags::render_method::AlphaBlendMode;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
@@ -284,7 +289,7 @@ pub fn particle_block_with_fog(
     let with = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
     let vectors: [[f32; 4]; 16] = [
         [look.albedo as i32 as f32, flag(look.black_point), flag(look.blend == AlphaBlendMode::Multiply), flag(look.lit_pixels)],
-        [flag(look.blend == AlphaBlendMode::PreMultipliedAlpha), flag(look.alpha_test), 0.0, flag(contrast.is_some())],
+        [flag(look.blend == AlphaBlendMode::PreMultipliedAlpha), flag(look.alpha_test), dark_scale(look.blend), flag(contrast.is_some())],
         [tint_r, tint_g, tint_b, look.distortion.unwrap_or(0.0)],
         [constants.modulation, constants.alpha_modulation, fade, look.sphere_warp.unwrap_or(0.0)],
         [add_r, add_g, add_b, look.palette_shift.unwrap_or(0.0)],
@@ -313,6 +318,17 @@ pub fn particle_block_with_fog(
     bytes
 }
 
+/// What a particle's color is multiplied by for the dark target
+/// (`CONVERT_TO_RENDER_TARGET_FOR_BLEND`, Halo 3's and ODST's `blend.fx`):
+/// light is divided by `DARK_COLOR_MULTIPLIER`, but a multiply's factor goes
+/// to both targets as it is (`convert_to_render_target_multiplicative`).
+fn dark_scale(blend: AlphaBlendMode) -> f32 {
+    match blend {
+        AlphaBlendMode::Multiply | AlphaBlendMode::DoubleMultiply => 1.0,
+        _ => DARK_COLOR_MULTIPLIER.recip(),
+    }
+}
+
 /// The program, with each albedo option's number written in.
 const PARTICLE_WGSL: &str = r#"
 struct Draw {
@@ -322,7 +338,7 @@ struct Draw {
     params: vec4<f32>,
     // albedo, black point, multiply, lit
     mode0: vec4<f32>,
-    // premultiplied, alpha test, (unused), per-pixel smooth
+    // premultiplied, alpha test, the dark output's scale, per-pixel smooth
     mode1: vec4<f32>,
     // tint, distortion scale
     tint: vec4<f32>,
@@ -557,8 +573,16 @@ fn albedo_at(sprite: vec2<f32>, other: vec2<f32>, billboard: vec2<f32>, row: f32
     return tone;
 }
 
+// `accum_pixel` (Halo 3's and ODST's `render_target.fx`): the main lit
+// target's color and the dark target's. A stage with one target takes
+// `color` alone.
+struct FsOut {
+    @location(0) color: vec4<f32>,
+    @location(1) dark_color: vec4<f32>,
+};
+
 @fragment
-fn fs_particle(i: VsOut) -> @location(0) vec4<f32> {
+fn fs_particle(i: VsOut) -> FsOut {
     let albedo = i32(draw.mode0.x + 0.5);
     let distorts = draw.distortion[3].x > 0.5;
     if (albedo == ALBEDO_H2_DISTORTION) {
@@ -577,7 +601,7 @@ fn fs_particle(i: VsOut) -> @location(0) vec4<f32> {
         if (i.color.a <= 0.0) {
             discard;
         }
-        return vec4<f32>(behind * i.color.rgb, i.color.a);
+        return FsOut(vec4<f32>(behind * i.color.rgb, i.color.a), vec4<f32>(0.0));
     }
     var depth_fade = 1.0;
     if (draw.shape.z > 0.0) {
@@ -627,7 +651,7 @@ fn fs_particle(i: VsOut) -> @location(0) vec4<f32> {
             discard;
         }
         let distortion = draw.tint.w * frame * draw.distortion[3].y;
-        return vec4<f32>(distortion * vec2<f32>(draw.distortion[1].w, draw.distortion[2].w), 0.0, 1.0);
+        return FsOut(vec4<f32>(distortion * vec2<f32>(draw.distortion[1].w, draw.distortion[2].w), 0.0, 1.0), vec4<f32>(0.0));
     }
     color.a = color.a * depth_fade;
     if (draw.mode0.y > 0.5) {
@@ -677,7 +701,7 @@ fn fs_particle(i: VsOut) -> @location(0) vec4<f32> {
     if (draw.mode1.x > 0.5 && albedo != ALBEDO_H2_MULTIPLY_ADD) {
         color = vec4<f32>(color.rgb * color.a, color.a);
     }
-    return color;
+    return FsOut(color, vec4<f32>(color.rgb * draw.mode1.z, color.a));
 }
 "#;
 
@@ -843,6 +867,24 @@ mod tests {
         bends.albedo = ParticleAlbedo::FrameDistortion;
         let h2 = particle_block(&bends, &lighting, 0.0, true, &view);
         assert_eq!(f32::from_le_bytes(h2[at + 48..at + 52].try_into().expect("four bytes")), 0.0);
+    }
+
+    /// `blend.fx`'s dark output: light goes in 128 times down, a multiply's
+    /// factor as it is, in the block's `mode1.z`.
+    #[test]
+    fn the_dark_output_scales_light_but_not_a_multiply() {
+        let view = FlyingCamera { position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }, yaw: 0.0, pitch: 0.0, fov_y: 1.0, speed: 1.0 }.view([64, 64]);
+        for (blend, wanted) in [
+            (AlphaBlendMode::Opaque, 1.0 / 128.0),
+            (AlphaBlendMode::Additive, 1.0 / 128.0),
+            (AlphaBlendMode::AlphaBlend, 1.0 / 128.0),
+            (AlphaBlendMode::PreMultipliedAlpha, 1.0 / 128.0),
+            (AlphaBlendMode::Multiply, 1.0),
+            (AlphaBlendMode::DoubleMultiply, 1.0),
+        ] {
+            let block = particle_block(&SpriteShader::plain(blend), &[[0.0; 4]; 10], 0.0, false, &view);
+            assert_eq!(f32::from_le_bytes(block[24..28].try_into().expect("four bytes")), wanted, "{blend:?}");
+        }
     }
 
     /// Reach's particle fog rides the block between the distortion's

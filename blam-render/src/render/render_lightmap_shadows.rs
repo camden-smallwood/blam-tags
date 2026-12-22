@@ -518,8 +518,10 @@ mod tests {
 // (`shadow_apply.hlsl`, read from the kit's `shaders\shadow_apply_hlsl`).
 // [`Halo3LightingRig`] draws both through `StageDesc::view` (B-9).
 
+use blam_sim::objects::object_edits::{ObjectEdit, ObjectEdits};
 use blam_sim::sky_atm::atmosphere::AtmosphereConstants;
 use crate::render::render_objects::Halo3LevelObjects;
+use crate::render::render_structure::{SceneParts, replace_instances};
 use blam_sim::render::render_lightmap_shadows::{OCTAGON_QUADS, SHADOW_RESOLUTION, ShadowBox, ShadowFrame, ShadowSettings, caster_box, shadow_view};
 use blam_tags::math::real_math::{cross, dot, length};
 use blam_sim::render::render_view::View;
@@ -576,9 +578,11 @@ pub fn halo3_shadow_collection(
 
 /// The casters `view` draws this frame (the engine's
 /// `render_lightmap_shadows::halo3_shadow_casters`), each object's fade
-/// judged by the renderer's rule ([`FadeRange::of_object`]).
+/// judged by the renderer's rule ([`FadeRange::of_object`]). The game
+/// collects an object only while its alpha's byte is above zero.
 pub fn halo3_shadow_casters(objects: &Halo3LevelObjects, view: &View, settings: &ShadowSettings) -> ShadowFrame {
-    let faded_in = |i: usize| objects.objects.get(i).is_some_and(|o| FadeRange::of_object(o.fade).alpha(view, &o.sphere) > 0.0);
+    use crate::rasterizer::rasterizer_stipple_odst::fade_byte;
+    let faded_in = |i: usize| objects.objects.get(i).is_some_and(|o| fade_byte(FadeRange::of_object(o.fade).alpha(view, &o.sphere)) != 0);
     blam_sim::render::render_lightmap_shadows::halo3_shadow_casters(objects, view, settings, &faded_in)
 }
 
@@ -606,7 +610,8 @@ pub fn halo3_shadow_casters(objects: &Halo3LevelObjects, view: &View, settings: 
 //   and darkens by `shadow_apply.hlsl`'s rule (`darken = saturate(1.01 −
 //   darkness + pc·darkness)²`, blended `dst·darken`). The prism's per-frame
 //   values ride in the instance record's fade: `side·256 + alpha`.
-//   Not the engine's stencil-64 prism (the depth reconstruction replaces it),
+//   Not the engine's stencil-64 prism (the depth reconstruction replaces it;
+//   Halo 3's boxes draw it for the fade's dither alone, `VOLUME_STENCIL`),
 //   no inscatter (`inscatter·(1 − darken)` is left out), first-person bit not
 //   tested.
 //
@@ -614,11 +619,12 @@ pub fn halo3_shadow_casters(objects: &Halo3LevelObjects, view: &View, settings: 
 // gives the [`Halo3Layer`] to add once at load, [`Halo3LightingRig::append_targets`]
 // and [`Halo3LightingRig::frame_stages`] what each frame adds.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::render::views::render_player_view::Halo3Layer;
 use crate::render::views::render_player_view::Halo3Slot;
 use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
+use crate::rasterizer::rasterizer_stipple_halo3::{VOLUME_STENCIL, volume_stencil_state};
 use blam_tags::math::real_math::Aabb;
 use crate::render::render_visibility::instance_sphere;
 use crate::render_methods::render_method_submit::DrawContext;
@@ -1294,13 +1300,13 @@ impl ShadowApplyMaterial {
 impl MaterialPasses for ShadowApplyMaterial {
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
-        (entry == SHADOW_APPLY).then(|| PassRef {
-            vertex: self.vertex.id(),
-            fragment: Some(self.fragment.id()),
-            layout: position_layout().id(),
-            interface: None,
-            state: shadow_apply_state(self.targets.lit.len()),
-        })
+        // The stencil draw has no pixel shader (halo3_sapien 0x140829CB0).
+        let (fragment, state) = match entry {
+            SHADOW_APPLY => (Some(self.fragment.id()), shadow_apply_state(self.targets.lit.len())),
+            VOLUME_STENCIL => (None, volume_stencil_state()),
+            _ => return None,
+        };
+        Some(PassRef { vertex: self.vertex.id(), fragment, layout: position_layout().id(), interface: None, state })
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
@@ -1308,7 +1314,9 @@ impl MaterialPasses for ShadowApplyMaterial {
     }
 
     fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
-        let _ = entry;
+        if entry != SHADOW_APPLY {
+            return Vec::new();
+        }
         let point = SamplerState::point_clamp();
         let normal = self.targets.normal.unwrap_or(self.targets.depth);
         vec![
@@ -1352,8 +1360,8 @@ pub struct RigTargets {
     /// white albedo and the light's own direction as the normal.
     pub albedo: Option<TargetRef>,
     pub normal: Option<TargetRef>,
-    /// The lit targets shadows darken (HDR, then the dark target); lights
-    /// and flares add into the first.
+    /// The lit targets shadows darken and lights add into (the main one,
+    /// then the dark target); flares add into the first.
     pub lit: Vec<TargetRef>,
 }
 
@@ -1392,7 +1400,7 @@ impl RigTargets {
         vec![
             TargetDesc { name: "halo3 object shadow", format: SHADOW_MAP_FORMAT, size: Some(map) },
             TargetDesc { name: "halo3 light shadow", format: SHADOW_MAP_FORMAT, size: Some(map) },
-            TargetDesc { name: "halo3 flare occlusion", format: crate::render::render_lens_flares::RESOLVE_FORMAT, size: Some([blam_sim::render::render_lens_flares::MAX_FLARES as u32, 1]) },
+            TargetDesc { name: "halo3 flare occlusion", format: crate::render::render_lens_flares::RESOLVE_FORMAT, size: Some([crate::render::render_lens_flares::LEVEL_FLARES, 1]) },
         ]
     }
 }
@@ -1420,6 +1428,20 @@ pub struct RigFrame<'a> {
     pub shadows: &'a ShadowSettings,
     pub caps: &'a blam_sim::render::render_lights::LightCaps,
     pub flares: bool,
+    /// The sky the view draws, whose flares draw with it.
+    pub sky: Option<u16>,
+}
+
+/// One flare source's quads in a rig's layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlareQuad {
+    /// Its instance (layer-local).
+    pub instance: u32,
+    /// Its place in the level's flare sources.
+    pub source: u32,
+    pub owner: blam_sim::render::render_lens_flares::FlareOwner,
+    /// The object it goes with.
+    pub object: Option<u32>,
 }
 
 /// Every GPU part of placements and lighting: caster mirrors, shadow
@@ -1429,19 +1451,43 @@ pub struct Halo3LightingRig {
     layer: Option<Halo3Layer>,
     /// Object index → its mirror instances (layer-local).
     object_mirrors: HashMap<u32, Vec<u32>>,
-    /// Every mirror instance (layer-local) and the original's sphere.
-    mirrors: Vec<(u32, BoundingSphere)>,
+    /// Every mirror instance (layer-local), the original's sphere, and the
+    /// object it is a part of.
+    mirrors: Vec<(u32, BoundingSphere, Option<u32>)>,
     /// Object index → its box instance (layer-local).
     boxes: HashMap<u32, u32>,
     /// Light index → its volume instance (layer-local).
     pub light_volumes: HashMap<u32, u32>,
-    /// Flare quad instances (layer-local), by source index.
-    pub flare_quads: Vec<u32>,
+    /// The flares' quads, by source index.
+    pub flare_quads: Vec<FlareQuad>,
     /// The view's fog every shadow apply reads.
     apply_fog: Arc<ShadowApplyFog>,
     /// The view's `ILLUM_EXPOSURE` every flare draw reads.
     pub flare_exposure: Arc<crate::render::render_lens_flares::FlareExposure>,
     pub stats: RigStats,
+}
+
+/// What an edit built again, for [`Halo3LightingRig::add_built`].
+pub struct BuiltObjects<'a> {
+    /// The objects, by their index in the level's table.
+    pub objects: &'a [u32],
+    /// Their new instances, a run per build.
+    pub instances: &'a [std::ops::Range<u32>],
+    /// The turning devices among them, by object index.
+    pub devices: &'a crate::render::render_objects::DeviceAnimations,
+    /// Where their lights and flares start in the tables.
+    pub first_light: usize,
+    pub first_flare: usize,
+    /// Reads the flares' bitmaps.
+    pub source: &'a blam_tags::tag_file_backends::TagSource,
+}
+
+/// The flare source a quad's pick names (`add_flare_quads`).
+pub(crate) fn quad_source(instances: &[Instance], quad: u32) -> Option<usize> {
+    match instances.get(quad as usize)?.pick.decode() {
+        crate::render::render_picking::Picked::Other(_, source) => Some(source as usize),
+        _ => None,
+    }
 }
 
 /// The scene instances that cast: structure, instanced geometry, objects.
@@ -1476,7 +1522,44 @@ impl Halo3LightingRig {
         targets: RigTargets,
     ) -> Self {
         let mut layer = Halo3Layer { name: "halo3 placements lighting", ..Halo3Layer::default() };
-        let mut stats = RigStats::default();
+        let mut rig = Self::empty(targets, Arc::default(), Arc::default());
+        rig.add_mirrors(&mut layer, scene, 0..scene.instances.len() as u32, devices);
+        // `BABOON_SHADOWGEN_LIST=1`: the expensive lights that cast, and where.
+        #[cfg(test)]
+        if std::env::var_os("BABOON_SHADOWGEN_LIST").is_some() {
+            for light in &lights.lights {
+                if let Some(tag) = lights.tags.get(light.tag as usize).filter(|tag| tag.expensive() && tag.shadow_casting) {
+                    let p = light.position;
+                    println!("shadowgen light: {} at ({:.2}, {:.2}, {:.2}) forward {:?}", tag.path, p[0], p[1], p[2], light.forward);
+                }
+            }
+        }
+        rig.add_boxes(&mut layer, objects, 0..objects.objects.len() as u32);
+        crate::render::render_lights::add_light_volumes(&mut rig, &mut layer, lights, 0);
+        crate::render::render_lens_flares::add_flare_quads(&mut rig, &mut layer, flares, 0, lights, source);
+        rig.layer = Some(layer);
+        rig
+    }
+
+    /// A rig of nothing yet, whose shadow applies read `apply_fog` and whose
+    /// flares `flare_exposure`.
+    fn empty(targets: RigTargets, apply_fog: Arc<ShadowApplyFog>, flare_exposure: Arc<crate::render::render_lens_flares::FlareExposure>) -> Self {
+        Self {
+            targets,
+            layer: None,
+            object_mirrors: HashMap::new(),
+            mirrors: Vec::new(),
+            boxes: HashMap::new(),
+            light_volumes: HashMap::new(),
+            flare_quads: Vec::new(),
+            apply_fog,
+            flare_exposure,
+            stats: RigStats::default(),
+        }
+    }
+
+    /// The caster mirrors of `scene`'s `instances`, into `layer`.
+    fn add_mirrors(&mut self, layer: &mut Halo3Layer, scene: &Scene, instances: std::ops::Range<u32>, devices: Option<&crate::render::render_objects::DeviceAnimations>) {
         // Caster mirrors: one depth material per layout, one mirror mesh
         // per caster mesh. A part whose material alpha-tests casts through
         // that material's own `shadow_generate` instead (entry 10, as
@@ -1488,10 +1571,8 @@ impl Halo3LightingRig {
         let mut own_materials: HashMap<(u32, VertexKind), u32> = HashMap::new();
         let mut casters = CasterMaterials::new(devices.cloned());
         let mut mirror_meshes: HashMap<(u32, VertexKind, bool), [Option<u32>; 2]> = HashMap::new();
-        let mut object_mirrors: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut mirrors = Vec::new();
-        let mut mirrored_instances = 0;
-        for (index, instance) in scene.instances.iter().enumerate() {
+        for index in instances {
+            let Some(instance) = scene.instances.get(index as usize) else { continue };
             if !instance.tags.intersects(CASTS) || instance.tags.intersects(DrawableTags::SKY) {
                 continue;
             }
@@ -1548,7 +1629,7 @@ impl Halo3LightingRig {
                             MeshPart { material: MaterialId(material), sort: None, ..(*p).clone() }
                         })
                         .collect::<Vec<_>>();
-                    stats.own_shadow_parts += parts.len();
+                    self.stats.own_shadow_parts += parts.len();
                     layer.meshes.push(MeshEntry {
                         desc: MeshDesc {
                             layout: desc.layout.clone(),
@@ -1566,12 +1647,16 @@ impl Halo3LightingRig {
             if meshes.iter().all(Option::is_none) {
                 // No opaque part, or none the layout's position can draw.
                 if casters.refused(&mesh.desc.layout) {
-                    stats.unmirrored += 1;
+                    self.stats.unmirrored += 1;
                 }
                 continue;
             }
-            mirrored_instances += 1;
-            let sphere = instance_sphere(scene, index as u32).unwrap_or_default();
+            self.stats.mirrored_instances += 1;
+            let sphere = instance_sphere(scene, index).unwrap_or_default();
+            let object = match instance.pick.decode() {
+                crate::render::render_picking::Picked::Object(object) if instance.tags.intersects(DrawableTags::OBJECT) => Some(object),
+                _ => None,
+            };
             for local_mesh in meshes.into_iter().flatten() {
                 let local = layer.instances.len() as u32;
                 layer.instances.push(Instance {
@@ -1584,42 +1669,30 @@ impl Halo3LightingRig {
                     tags: SHADOW_CASTER,
                     pick: instance.pick,
                 });
-                mirrors.push((local, sphere));
-                if let Some(motion) = scene.moving.get(&(index as u32)) {
+                self.mirrors.push((local, sphere, object));
+                if let Some(motion) = scene.moving.get(&index) {
                     layer.moving.insert(local, Arc::clone(motion));
                 }
-                if instance.tags.intersects(DrawableTags::OBJECT)
-                    && let crate::render::render_picking::Picked::Object(object) = instance.pick.decode()
-                {
-                    object_mirrors.entry(object).or_default().push(local);
+                if let Some(object) = object {
+                    self.object_mirrors.entry(object).or_default().push(local);
                 }
             }
         }
-        stats.mirrored_instances = mirrored_instances;
-        // `BABOON_SHADOWGEN_LIST=1`: the expensive lights that cast, and where.
-        #[cfg(test)]
-        if std::env::var_os("BABOON_SHADOWGEN_LIST").is_some() {
-            for light in &lights.lights {
-                if let Some(tag) = lights.tags.get(light.tag as usize).filter(|tag| tag.expensive() && tag.shadow_casting) {
-                    let p = light.position;
-                    println!("shadowgen light: {} at ({:.2}, {:.2}, {:.2}) forward {:?}", tag.path, p[0], p[1], p[2], light.forward);
-                }
-            }
-        }
-        stats.mirrored_meshes = mirror_meshes.len();
+        self.stats.mirrored_meshes = mirror_meshes.len();
+    }
 
-        // Shadow boxes: one per object that may cast (its box is fixed: its
-        // lighting does not move).
-        let apply_source: Arc<str> = Arc::from(shadow_apply_source(targets.lit.len()));
-        let apply_fog = Arc::new(ShadowApplyFog::default());
+    /// A shadow box per object of `indices` that may cast, into `layer` (its
+    /// box is fixed until an edit moves it: its lighting does not move).
+    fn add_boxes(&mut self, layer: &mut Halo3Layer, objects: &Halo3LevelObjects, indices: impl IntoIterator<Item = u32>) {
+        let apply_source: Arc<str> = Arc::from(shadow_apply_source(self.targets.lit.len()));
         let prism = prism_mesh(MaterialId(0));
-        let mut boxes = HashMap::new();
-        for (index, object) in objects.objects.iter().enumerate() {
+        for index in indices {
+            let Some(object) = objects.objects.get(index as usize) else { continue };
             if !object.casts_shadow || object.parent.is_some() || object.model.is_none() {
                 continue;
             }
-            let bounds = caster_box(objects, index);
-            layer.materials.push(MaterialEntry { passes: Arc::new(ShadowApplyMaterial::new(bounds, &apply_source, &targets, &apply_fog)) });
+            let bounds = caster_box(objects, index as usize);
+            layer.materials.push(self.box_material(bounds, &apply_source));
             let material = MaterialId((layer.materials.len() - 1) as u32);
             let mut desc = prism.clone();
             desc.parts[0].material = material;
@@ -1633,17 +1706,115 @@ impl Halo3LightingRig {
                 fade: FadeRange::default(),
                 cluster: object.cluster,
                 tags: SHADOW_VOLUME,
-                pick: PickId::new(11, index as u32),
+                pick: PickId::new(11, index),
             });
-            boxes.insert(index as u32, local);
+            self.boxes.insert(index, local);
         }
-        stats.shadow_boxes = boxes.len();
+        self.stats.shadow_boxes = self.boxes.len();
+    }
 
-        let mut rig = Self { targets, layer: None, object_mirrors, mirrors, boxes, light_volumes: HashMap::new(), flare_quads: Vec::new(), apply_fog, flare_exposure: Arc::default(), stats };
-        crate::render::render_lights::add_light_volumes(&mut rig, &mut layer, lights);
-        crate::render::render_lens_flares::add_flare_quads(&mut rig, &mut layer, flares, source);
-        rig.layer = Some(layer);
+    /// The apply of a caster's box `bounds`.
+    fn box_material(&self, bounds: ShadowBox, apply_source: &Arc<str>) -> MaterialEntry {
+        MaterialEntry { passes: Arc::new(ShadowApplyMaterial::new(bounds, apply_source, &self.targets, &self.apply_fog)) }
+    }
+
+    /// This rig after an edit of the level's objects: `objects`, `lights`
+    /// and `flares` are the level's tables with `edits` in them, and what
+    /// `scene` (the edited scene, this rig's layer from `base`) holds for the
+    /// edited objects is set to them. A caster's mirrors move with the
+    /// object's own instances (they carry its pick); their spheres, the
+    /// object's shadow box, its lights' volumes and its flares' quads move
+    /// here. What an object that is gone had draws no more.
+    pub fn edited(
+        &self,
+        scene: &mut Scene,
+        base: u32,
+        edits: &ObjectEdits,
+        objects: &Halo3LevelObjects,
+        lights: &blam_sim::objects::lights::Halo3Lights,
+        flares: &blam_sim::render::render_lens_flares::Halo3Flares,
+    ) -> Self {
+        let mut rig = Self {
+            object_mirrors: self.object_mirrors.clone(),
+            mirrors: self.mirrors.clone(),
+            boxes: self.boxes.clone(),
+            light_volumes: self.light_volumes.clone(),
+            stats: self.stats.clone(),
+            ..Self::empty(self.targets.clone(), Arc::clone(&self.apply_fog), Arc::clone(&self.flare_exposure))
+        };
+        rig.mirrors.retain_mut(|(_, sphere, object)| match edits.of(*object) {
+            Some(ObjectEdit::Moved(by)) => {
+                *sphere = by.sphere(sphere);
+                true
+            }
+            Some(ObjectEdit::Gone) => false,
+            None => true,
+        });
+        rig.object_mirrors.retain(|&object, _| !edits.gone(Some(object)));
+        rig.place_boxes(scene, base, objects, objects.edited_roots(edits).into_iter());
+        let light_source: Arc<str> = Arc::from(crate::render::render_lights::light_apply_source());
+        for (&light, &local) in &self.light_volumes {
+            let owner = lights.lights.get(light as usize).and_then(|light| light.source.owner_object());
+            if edits.moved(owner).is_some()
+                && let Some((material, transform)) = crate::render::render_lights::light_volume(lights, light as usize, &self.targets, &light_source)
+            {
+                scene.set_volume(base + local, transform, material);
+            }
+        }
+        for &quad in &self.flare_quads {
+            match edits.of(quad.object) {
+                Some(ObjectEdit::Gone) => continue,
+                Some(ObjectEdit::Moved(by)) => {
+                    let instance = base + quad.instance;
+                    if let (Some(source), Some(instance)) = (flares.sources.get(quad.source as usize), scene.instances.get_mut(instance as usize)) {
+                        instance.transform = crate::render::render_lens_flares::flare_transform(source);
+                    }
+                    // A projectile's flare rides its flight.
+                    scene.carry_motion(instance, &by.0);
+                }
+                None => {}
+            }
+            rig.flare_quads.push(quad);
+        }
         rig
+    }
+
+    /// Set the boxes of the casters `indices` to where `objects` has them.
+    fn place_boxes(&self, scene: &mut Scene, base: u32, objects: &Halo3LevelObjects, indices: impl Iterator<Item = u32>) {
+        let source: Arc<str> = Arc::from(shadow_apply_source(self.targets.lit.len()));
+        for index in indices {
+            let Some(&local) = self.boxes.get(&index) else { continue };
+            let bounds = caster_box(objects, index as usize);
+            scene.set_volume(base + local, box_transform(&bounds), self.box_material(bounds, &source));
+        }
+    }
+
+    /// Add what the objects an edit built again (`built`) hang from the
+    /// rig: their new instances' caster mirrors, their shadow boxes, and the
+    /// lights and flares `lights` and `flares` list past the loaded ones.
+    /// It goes at the end of `scene`.
+    pub fn add_built(&mut self, scene: &mut Scene, base: u32, built: &BuiltObjects<'_>, objects: &Halo3LevelObjects, lights: &blam_sim::objects::lights::Halo3Lights, flares: &blam_sim::render::render_lens_flares::Halo3Flares) {
+        let mut layer = Halo3Layer::default();
+        let mut added = Self::empty(self.targets.clone(), Arc::clone(&self.apply_fog), Arc::clone(&self.flare_exposure));
+        for instances in built.instances {
+            added.add_mirrors(&mut layer, scene, instances.clone(), Some(built.devices));
+        }
+        // An object the rig has a box for keeps it, at its new place.
+        let (kept, new): (Vec<u32>, Vec<u32>) = built.objects.iter().copied().partition(|object| self.boxes.contains_key(object));
+        self.place_boxes(scene, base, objects, kept.into_iter());
+        added.add_boxes(&mut layer, objects, new);
+        crate::render::render_lights::add_light_volumes(&mut added, &mut layer, lights, built.first_light);
+        crate::render::render_lens_flares::add_flare_quads(&mut added, &mut layer, flares, built.first_flare, lights, built.source);
+        let start = scene.instances.len() as u32;
+        replace_instances(scene, &[], SceneParts { meshes: layer.meshes, materials: layer.materials, instances: layer.instances, moving: layer.moving });
+        let at = |local: u32| start - base + local;
+        for (object, mirrors) in added.object_mirrors {
+            self.object_mirrors.insert(object, mirrors.into_iter().map(at).collect());
+        }
+        self.mirrors.extend(added.mirrors.into_iter().map(|(local, sphere, object)| (at(local), sphere, object)));
+        self.boxes.extend(added.boxes.into_iter().map(|(object, local)| (object, at(local))));
+        self.light_volumes.extend(added.light_volumes.into_iter().map(|(light, local)| (light, at(local))));
+        self.flare_quads.extend(added.flare_quads.into_iter().map(|quad| FlareQuad { instance: at(quad.instance), ..quad }));
     }
 
     /// The view's atmosphere constants and `g_exposure`, which every shadow
@@ -1680,6 +1851,7 @@ impl Halo3LightingRig {
     pub fn frame_stages(&self, instance_base: u32, frame: &RigFrame<'_>) -> Vec<(Halo3Slot, StageDesc)> {
         let mut out = Vec::new();
         let shadow = halo3_shadow_casters(frame.objects, frame.view, frame.shadows);
+        let hidden = frame.objects.hidden.current();
         for caster in &shadow.casters {
             let Some(&box_instance) = self.boxes.get(&caster.object) else { continue };
             let family: Vec<(u32, f32)> = frame
@@ -1687,7 +1859,7 @@ impl Halo3LightingRig {
                 .objects
                 .iter()
                 .enumerate()
-                .filter(|(_, o)| o.root == caster.object)
+                .filter(|&(i, o)| o.root == caster.object && !hidden.contains(&(i as u32)))
                 .flat_map(|(i, _)| self.object_mirrors.get(&(i as u32)).into_iter().flatten())
                 .map(|&local| (instance_base + local, 1.0))
                 .collect();
@@ -1697,9 +1869,15 @@ impl Halo3LightingRig {
         }
         out.extend(crate::render::render_lights::light_stages(self, instance_base, frame));
         if frame.flares {
-            out.extend(crate::render::render_lens_flares::flare_stages(self, instance_base, frame.view));
+            out.extend(crate::render::render_lens_flares::flare_stages(self, instance_base, frame.view, self.shown_flare_quads(&hidden, frame.sky)));
         }
         out
+    }
+
+    /// The flares whose object is not in `hidden`, a sky's only when it is
+    /// `sky`, the view's.
+    pub fn shown_flare_quads<'a>(&'a self, hidden: &'a HashSet<u32>, sky: Option<u16>) -> impl Iterator<Item = FlareQuad> + 'a {
+        self.flare_quads.iter().copied().filter(move |quad| quad.object.is_none_or(|object| !hidden.contains(&object)) && quad.owner.shown_under(sky))
     }
 
     /// A depth-only stage into `target`, from `view`, drawing `visible`
@@ -1735,9 +1913,37 @@ impl Halo3LightingRig {
         }
     }
 
-    /// Every mirror whose original's sphere meets `planes`, layer-local.
-    pub fn mirrors_in(&self, planes: &[blam_tags::math::real_math::Plane]) -> Vec<u32> {
-        self.mirrors.iter().filter(|(_, s)| sphere_test(planes, s) != SphereTest::Outside).map(|(local, _)| *local).collect()
+    /// The shadow and light stages a level's loading card asks for, wherever
+    /// its casters and lights are: every caster material in each map, then
+    /// one box and one light volume (all boxes draw with one shader, and so
+    /// do all volumes); and the flares of every sky, since the frame's own
+    /// stages list only those of the sky its view draws.
+    pub(crate) fn warm_stages(&self, scene: &Scene, instance_base: u32, view: &View) -> Vec<StageDesc> {
+        use crate::render::render_lights::{LIGHT_APPLY, LIGHT_VOLUME};
+        let mirrors = self.mirrors.iter().map(|&(local, ..)| instance_base + local);
+        let casters: Vec<(u32, f32)> = scene.one_per_material(mirrors, |_| ()).into_iter().map(|index| (index, 1.0)).collect();
+        let first = |instances: &HashMap<u32, u32>| instances.values().min().map(|&local| vec![(instance_base + local, 1.0)]);
+        let mut stages = Vec::new();
+        if let Some(shadow_box) = first(&self.boxes) {
+            stages.push(self.generate_stage("halo3 shadow generate", self.targets.object_shadow(), *view, casters.clone(), SHADOW_RESOLUTION));
+            stages.push(self.volume_stage("halo3 shadow apply", (SHADOW_VOLUME, SHADOW_APPLY), view, shadow_box, self.targets.lit.clone()));
+        }
+        if let Some(volume) = first(&self.light_volumes) {
+            stages.push(self.generate_stage("halo3 light shadow", self.targets.light_shadow(), *view, casters, SHADOW_RESOLUTION));
+            stages.push(self.volume_stage("halo3 light apply", (LIGHT_VOLUME, LIGHT_APPLY), view, volume, self.targets.lit.clone()));
+        }
+        stages.extend(crate::render::render_lens_flares::sky_flare_stages(self, instance_base, view).into_iter().map(|(_, stage)| stage));
+        stages
+    }
+
+    /// Every mirror whose original's sphere meets `planes` and whose object
+    /// is not in `hidden`, layer-local.
+    pub fn mirrors_in(&self, planes: &[blam_tags::math::real_math::Plane], hidden: &HashSet<u32>) -> Vec<u32> {
+        self.mirrors
+            .iter()
+            .filter(|(_, sphere, object)| object.is_none_or(|object| !hidden.contains(&object)) && sphere_test(planes, sphere) != SphereTest::Outside)
+            .map(|&(local, ..)| local)
+            .collect()
     }
 }
 
@@ -1750,9 +1956,11 @@ pub fn box_transform(b: &ShadowBox) -> [f32; 12] {
 }
 
 #[cfg(test)]
-mod tests_shadows {
+pub(crate) mod tests_shadows {
     use super::*;
+    use crate::render::render_visibility_publish::HidingProbe;
     use blam_sim::render::render_lightmap_shadows::shadow_box;
+    use blam_sim::visibility::hidden_objects::HiddenObjects;
 
     /// The apply's inscatter (`submit_visibility_and_render`): a line in
     /// view depth from `compute_scattering` at the box's near distance to
@@ -1808,6 +2016,34 @@ mod tests_shadows {
         assert!(halo3_shadow_casters(&objects, &view, &none).casters.is_empty(), "not collected, no caster");
     }
 
+    /// An object whose fade byte is zero is not drawn, so it casts nothing,
+    /// however little its alpha is above zero.
+    #[test]
+    fn a_caster_goes_with_its_objects_fade_byte() {
+        use blam_sim::render::render_objects::mcc_object_fade;
+        use blam_sim::visibility::visibility_collection::center_lod_distance;
+
+        let mut objects = cube_object(10.0);
+        let view = gate_view();
+        let sphere = objects.objects[0].sphere;
+        let distance = center_lod_distance(&view, sphere.center);
+        for (byte, casters) in [(0.5, 0), (1.5, 1), (128.0, 1)] {
+            // Fades from the eye, so as to have this alpha where it stands.
+            objects.objects[0].fade = mcc_object_fade(0.0, distance / (1.0 - byte / 255.0), 1.0, &sphere);
+            assert_eq!(halo3_shadow_casters(&objects, &view, &ShadowSettings::default()).casters.len(), casters, "alpha {byte}/255");
+        }
+    }
+
+    /// A shadow fades by the distance the camera's field of view scales, as
+    /// its object does: one that shows from where the camera stands is gone
+    /// from the same place in a wider view.
+    #[test]
+    fn a_wider_view_fades_a_shadow_sooner() {
+        let objects = cube_object(0.0);
+        let casters = |fov_y: f32| halo3_shadow_casters(&objects, &gate_view_tall(fov_y), &ShadowSettings::default()).casters.len();
+        assert_eq!((casters(1.0), casters(1.5)), (1, 0));
+    }
+
     // ------------------------------------------------------------------
     // Round 2: the rig's shaders and stages
 
@@ -1829,7 +2065,6 @@ mod tests_shadows {
         validate("apply, two targets", &shadow_apply_source(2));
         validate("light", &crate::render::render_lights::light_apply_source());
         validate("flare resolve", &crate::render::render_lens_flares::flare_resolve_source());
-        validate("flare draw", &crate::render::render_lens_flares::flare_draw_source());
     }
 
     /// GEARPOSE: a two-node fan whose blade (node 1) turns a quarter turn a
@@ -2128,11 +2363,16 @@ mod tests_shadows {
 
     /// Looking at the cube from (0, −4, 3).
     fn gate_view() -> View {
+        gate_view_tall(1.0)
+    }
+
+    /// [`gate_view`] with a vertical field of view of `fov_y`.
+    fn gate_view_tall(fov_y: f32) -> View {
         let camera = blam_sim::camera::flying_camera::FlyingCamera {
             position: blam_tags::math::RealPoint3d { x: 0.0, y: -4.0, z: 3.0 },
             yaw: std::f32::consts::FRAC_PI_2,
             pitch: -0.6435,
-            fov_y: 1.0,
+            fov_y,
             speed: 1.0,
         };
         camera.view([256, 256])
@@ -2217,7 +2457,7 @@ mod tests_shadows {
         let view = gate_view();
         let settings = ShadowSettings::default();
         let caps = blam_sim::render::render_lights::LightCaps::default();
-        let frame_in = RigFrame { objects: &objects, lights: &Default::default(), view: &view, shadows: &settings, caps: &caps, flares: false };
+        let frame_in = RigFrame { objects: &objects, lights: &Default::default(), view: &view, shadows: &settings, caps: &caps, flares: false, sky: None };
         let stages: Vec<StageDesc> = g.rig.frame_stages(g.base, &frame_in).into_iter().map(|(_, s)| s).collect();
         assert_eq!(stages.len(), 2, "one caster: generate and apply");
         let under = [0.0, -0.3, 0.0];
@@ -2254,54 +2494,208 @@ mod tests_shadows {
         assert!(g.rig.frame_stages(g.base, &frame_far).is_empty(), "12 units off, past 7 radii, no shadow");
     }
 
+    /// Halo 3's shadow box takes the fades' dither off where it falls on the
+    /// screen and nowhere else: over a stencil of the dither's highest
+    /// level, a draw of the lowest fade then shows under the cube. The
+    /// control is the frame without the box's stencil draw.
+    #[test]
+    fn a_shadow_box_takes_the_dither_off_under_it_and_only_there() {
+        use crate::rasterizer::rasterizer_stipple_halo3::{clear_under_shadow_volumes, object_rendering_stencil};
+        let Some(_gpu) = crate::harness::device::gpu_for("a_shadow_box_takes_the_dither_off_under_it_and_only_there") else { return };
+        let objects = cube_object(100.0);
+        let g = gate(&objects, &Default::default(), &Default::default());
+        let (view, shadows, caps) = (gate_view(), ShadowSettings::default(), blam_sim::render::render_lights::LightCaps::default());
+        let frame_in = RigFrame { objects: &objects, lights: &Default::default(), view: &view, shadows: &shadows, caps: &caps, flares: false, sky: None };
+        let targets = |color: Vec<TargetRef>| TargetSet { color, depth: Some(TargetRef::Depth), inputs: Vec::new() };
+        let dither = StageDesc {
+            name: "dither",
+            targets: targets(Vec::new()),
+            clear: Some(ClearValues { color: None, depth: None, stencil: Some(0x1F) }),
+            ..StageDesc::default()
+        };
+        let source: Arc<str> = Arc::from("@fragment fn mark() -> @location(0) vec4<f32> { return vec4<f32>(4.0); }");
+        let mark = wgsl_stage("faded draw", &source, "mark");
+        let faded = StageDesc {
+            name: "faded draw",
+            kind: StageKind::FullScreen(mark.id()),
+            targets: targets(vec![TargetRef::Hdr]),
+            state_override: Some(PassState {
+                depth_write: false,
+                depth_compare: CompareKey::new(wgpu::CompareFunction::Always),
+                stencil: object_rendering_stencil(),
+                cull: CullKey::NONE,
+                ..PassState::opaque()
+            }),
+            ..StageDesc::default()
+        };
+        let shadow = g.rig.frame_stages(g.base, &frame_in).into_iter().map(|(_, stage)| stage);
+        let mut frame = gate_frame(&g.rig, std::iter::once(dither).chain(shadow).chain([faded]).collect());
+        frame.shaders.push(mark);
+        let marked = |frame: &FrameDesc| {
+            let shot = shoot(&g.scene, frame, &view);
+            assert!(shot.stats.errors.is_empty(), "{:?}", shot.stats.errors);
+            [[0.0, -0.3, 0.0], [1.5, -0.3, 0.0]].map(|at| red_at(&shot, &view, at) == 4.0)
+        };
+        assert_eq!(marked(&frame), [false, false], "the control");
+        clear_under_shadow_volumes(&mut frame);
+        assert_eq!(marked(&frame), [true, false]);
+    }
+
+    /// One expensive light three units over the ground, pointing down.
+    fn lights_with(casting: bool) -> blam_sim::objects::lights::Halo3Lights {
+        use blam_sim::objects::lights::{Halo3Light, Halo3LightTag, Halo3Lights, LightGeometry, LightSource};
+        let tag = Halo3LightTag {
+            path: "t".into(),
+            allow_shadows_and_gels: true,
+            shadow_casting: casting,
+            first_person_only: false,
+            never_priority_cull: true,
+            frustum: true,
+            maximum_distance: 10.0,
+            near_width: 0.2,
+            height_scale: 1.0,
+            field_of_view: 1.6,
+            color: None,
+            intensity: None,
+            gel: None,
+            diffusion: 1.0,
+            smoothness: 1.0,
+            spherical: 0.0,
+            destroy_after: 0.0,
+            priority: (0, 0, 0),
+            lens_flare: None,
+        };
+        let geometry = LightGeometry { frustum: true, radius: 10.0, near_width: 0.2, height_scale: 1.0, field_of_view: 1.6, falloff: 10.0, cutoff: 10.0 };
+        Halo3Lights {
+            tags: vec![tag],
+            lights: vec![Halo3Light {
+                source: LightSource::Scenario(0),
+                tag: 0,
+                position: [0.0, 0.0, 3.0],
+                forward: [0.0, 0.0, -1.0],
+                up: [1.0, 0.0, 0.0],
+                target: [0.0, 0.0, -7.0],
+                geometry,
+                cinematic_only: false,
+                tint: None,
+                effect: None,
+                scale: None,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Cubes 0 and 1, each with a light and a flare of its own, both under
+    /// one more light that casts.
+    pub(crate) fn hiding_probes(hidden: &HiddenObjects) -> Vec<HidingProbe> {
+        use blam_sim::objects::lights::{Halo3Light, Halo3LightTag, LightSource};
+        use blam_sim::render::render_lens_flares::FlareOwner;
+        use blam_sim::render::render_lights::LightCaps;
+        use std::rc::Rc;
+
+        let mut list = cube_object(100.0).list;
+        list.hidden = hidden.clone();
+        let mut beside = list.objects[0].clone();
+        beside.root = 1;
+        beside.transform[9] = 1.5;
+        beside.sphere.center[0] = 1.5;
+        let mut scene = scenes::ground_and_cube();
+        let cube = Instance { pick: PickId::object(1), transform: beside.transform, ..scene.instances[1].clone() };
+        scene.instances.push(cube);
+        list.objects.push(beside);
+        let objects = Halo3LevelObjects::from_list(list);
+
+        let mut lights = lights_with(true);
+        lights.hidden = hidden.clone();
+        let simple = Halo3LightTag { allow_shadows_and_gels: false, ..lights.tags[0].clone() };
+        lights.tags.push(simple);
+        for object in 0..2 {
+            let own = Halo3Light { source: LightSource::Object { object, attachment: 0 }, tag: 1, ..lights.lights[0].clone() };
+            lights.lights.push(own);
+        }
+
+        let mut rig = Halo3LightingRig::new(&scene, &objects, &lights, &Default::default(), &missing_source(), gate_targets());
+        rig.flare_quads = (0..2)
+            .map(|object| FlareQuad { instance: 100 + object, source: object, owner: FlareOwner::Object { object, attachment: 0 }, object: Some(object) })
+            .collect();
+        let owners: HashMap<u32, u32> = rig.mirrors.iter().filter_map(|&(mirror, _, object)| Some((mirror, object?))).chain([(100, 0), (101, 1)]).collect();
+        let rig = Rc::new((rig, objects, lights));
+        let drawn_by = |name: &'static str| {
+            let (rig, owners) = (Rc::clone(&rig), owners.clone());
+            move |_: &VisibleSet| -> Vec<u32> {
+                let (rig, objects, lights) = &*rig;
+                let (view, shadows, caps) = (gate_view(), ShadowSettings::default(), LightCaps::default());
+                let frame = RigFrame { objects, lights, view: &view, shadows: &shadows, caps: &caps, flares: true, sky: None };
+                let stages = rig.frame_stages(0, &frame);
+                let drawn = stages.iter().filter(|(_, stage)| stage.name == name).filter_map(|(_, stage)| stage.view.as_ref()?.visible.as_ref());
+                drawn.flat_map(|visible| &visible.instances).filter_map(|(instance, _)| owners.get(instance).copied()).collect()
+            }
+        };
+        vec![
+            HidingProbe::new("lightmap shadows", drawn_by("halo3 shadow generate")),
+            HidingProbe::new("shadows of a light", drawn_by("halo3 light shadow")),
+            HidingProbe::new("lens flares", drawn_by("halo3 flare draw")),
+            HidingProbe::new("dynamic lights", move |_| {
+                let (_, _, lights) = &*rig;
+                lights.for_view(&gate_view(), &LightCaps::default()).simple.iter().map(|light| light.light - 1).collect()
+            }),
+        ]
+    }
+
+    /// A level's loading card asks for the shadow and light passes whether
+    /// or not a caster or a light is in the view, each caster material once.
+    /// The control is a rig with neither.
+    #[test]
+    fn a_loading_card_asks_for_every_shadow_and_light_pass() {
+        let g = gate(&cube_object(0.0), &lights_with(true), &Default::default());
+        assert_eq!(g.rig.stats.mirrored_instances, 2, "the ground and the cube, which share a caster material");
+        let stages = g.rig.warm_stages(&g.scene, g.base, &gate_view());
+        let drawn = |stage: &StageDesc| {
+            let own = stage.view.as_ref().expect("its own view");
+            own.visible.as_ref().expect("its own list").instances.iter().map(|&(index, _)| g.scene.instances[index as usize].tags).collect::<Vec<_>>()
+        };
+        let asked: Vec<_> = stages.iter().map(|stage| (stage.name, drawn(stage))).collect();
+        assert_eq!(asked, [
+            ("halo3 shadow generate", vec![SHADOW_CASTER]),
+            ("halo3 shadow apply", vec![SHADOW_VOLUME]),
+            ("halo3 light shadow", vec![SHADOW_CASTER]),
+            ("halo3 light apply", vec![crate::render::render_lights::LIGHT_VOLUME]),
+        ]);
+        let empty = gate(&Halo3LevelObjects::default(), &Default::default(), &Default::default());
+        assert!(empty.rig.warm_stages(&empty.scene, empty.base, &gate_view()).is_empty());
+    }
+
+    /// Shadows darken and lights light both lit targets, blended alike (Halo
+    /// 3 Sapien 0x14080BDB0 and 0x14080BD70, ODST Sapien 0x140895450 and
+    /// 0x140895400), in a frame and on the loading card, whose pipelines the
+    /// frame's must find made.
+    #[test]
+    fn shadows_and_lights_draw_into_both_lit_targets() {
+        use crate::render::render_lights::{LIGHT_APPLY, light_apply_state};
+        use crate::render::views::render_player_view::DARK_TARGET;
+        let (objects, lights, view) = (cube_object(100.0), lights_with(true), gate_view());
+        let mut g = gate(&objects, &lights, &Default::default());
+        g.rig.targets.lit.push(DARK_TARGET);
+        let (shadows, caps) = (ShadowSettings::default(), blam_sim::render::render_lights::LightCaps { intensity_scale: 20.0, ..Default::default() });
+        let frame = RigFrame { objects: &objects, lights: &lights, view: &view, shadows: &shadows, caps: &caps, flares: false, sky: None };
+        let drawn: Vec<StageDesc> = g.rig.frame_stages(g.base, &frame).into_iter().map(|(_, stage)| stage).collect();
+        for (label, stages) in [("frame", drawn), ("loading card", g.rig.warm_stages(&g.scene, g.base, &view))] {
+            for entry in [SHADOW_APPLY, LIGHT_APPLY] {
+                let targets: Vec<_> = stages.iter().filter(|stage| stage.entry == entry).map(|stage| stage.targets.color.as_slice()).collect();
+                assert_eq!(targets, [[TargetRef::Hdr, DARK_TARGET].as_slice()], "{label}, {entry:?}");
+            }
+        }
+        let state = light_apply_state();
+        assert_eq!((state.blend[1], state.write_mask[1]), (state.blend[0], state.write_mask[0]));
+    }
+
     /// An expensive shadow-casting light over the ground adds light round
     /// the cube and none under it. Control: the same light not casting
     /// lights under the cube too.
     #[test]
     fn an_expensive_light_lights_the_ground_and_its_shadow_map_keeps_the_cube_s_shadow() {
         use blam_sim::render::render_lights::LightCaps;
-        use blam_sim::objects::lights::{Halo3Light, Halo3LightTag, Halo3Lights, LightGeometry, LightSource};
         let Some(_gpu) = crate::harness::device::gpu_for("an_expensive_light_lights_the_ground_and_its_shadow_map_keeps_the_cube_s_shadow") else { return };
-        let lights_with = |casting: bool| {
-            let tag = Halo3LightTag {
-                path: "t".into(),
-                allow_shadows_and_gels: true,
-                shadow_casting: casting,
-                first_person_only: false,
-                never_priority_cull: true,
-                frustum: true,
-                maximum_distance: 10.0,
-                near_width: 0.2,
-                height_scale: 1.0,
-                field_of_view: 1.6,
-                color: None,
-                intensity: None,
-                gel: None,
-                diffusion: 1.0,
-                smoothness: 1.0,
-                spherical: 0.0,
-                destroy_after: 0.0,
-                priority: (0, 0, 0),
-                lens_flare: None,
-            };
-            let geometry = LightGeometry { frustum: true, radius: 10.0, near_width: 0.2, height_scale: 1.0, field_of_view: 1.6, falloff: 10.0, cutoff: 10.0 };
-            Halo3Lights {
-                tags: vec![tag],
-                lights: vec![Halo3Light {
-                    source: LightSource::Scenario(0),
-                    tag: 0,
-                    position: [0.0, 0.0, 3.0],
-                    forward: [0.0, 0.0, -1.0],
-                    up: [1.0, 0.0, 0.0],
-                    target: [0.0, 0.0, -7.0],
-                    geometry,
-                    cinematic_only: false,
-                    tint: None,
-                    effect: None,
-                }],
-                ..Default::default()
-            }
-        };
         let objects = Halo3LevelObjects::default();
         let view = gate_view();
         let settings = ShadowSettings::default();
@@ -2313,7 +2707,7 @@ mod tests_shadows {
             let lights = lights_with(casting);
             let g = gate(&objects, &lights, &Default::default());
             assert_eq!(g.rig.stats.light_volumes, 1);
-            let frame_in = RigFrame { objects: &objects, lights: &lights, view: &view, shadows: &settings, caps: &caps, flares: false };
+            let frame_in = RigFrame { objects: &objects, lights: &lights, view: &view, shadows: &settings, caps: &caps, flares: false, sky: None };
             let stages: Vec<StageDesc> = g.rig.frame_stages(g.base, &frame_in).into_iter().map(|(_, s)| s).collect();
             assert_eq!(stages.len(), if casting { 2 } else { 1 });
             let base = shoot(&g.scene, &gate_frame(&g.rig, Vec::new()), &view);
@@ -2328,54 +2722,153 @@ mod tests_shadows {
         assert!(added[1].0 > 0.5 * added[1].1, "control: not casting, the light reaches under the cube");
     }
 
+    /// A Halo 3 flare tag with one reflection 0.3 in radius for each of
+    /// `axis_offsets`, `brightness` bright, whose map does not load and draws
+    /// white.
+    fn flare_tag(brightness: f32, fade: blam_sim::effects::lens_flares::FlareFade, axis_offsets: &[f32]) -> blam_sim::render::render_lens_flares::Halo3FlareTag {
+        use blam_sim::effects::lens_flares::{FlareCurve, FlareRules};
+        use blam_sim::effects::lens_flares_halo4::{H4LensFlare, H4Reflection};
+        use blam_sim::render::render_lens_flares::{FlareMap, Halo3FlareTag};
+        use blam_sim::render::render_lens_flares_halo4::{bare_flare, bare_reflection};
+        let reflection = |&axis_offset: &f32| H4Reflection {
+            axis_offset,
+            radius: FlareCurve::Bounds([0.3; 2]),
+            brightness: FlareCurve::Fraction([brightness; 2]),
+            ..bare_reflection()
+        };
+        let [falloff, cutoff] = fade.cones;
+        let lens = H4LensFlare {
+            rules: &FlareRules::HALO3,
+            falloff,
+            cutoff,
+            near_fade: fade.near_fade,
+            far_fade: fade.far_fade,
+            reflections: axis_offsets.iter().map(reflection).collect(),
+            ..bare_flare()
+        };
+        Halo3FlareTag { path: "f".into(), first_person_only: false, falloff: 0, lens: Some(Arc::new(lens)), maps: vec![FlareMap { bitmap: "f".into(), index: 0 }] }
+    }
+
+    /// Every reflection of a flare has a quad of its own and all read the one
+    /// count of its patch, by each game's rules, a curve as good as a bound; a
+    /// light's color past 1 goes into the scale, and what is left of it drops
+    /// to whole 255ths.
+    #[test]
+    fn a_flares_reflections_share_its_count_and_take_its_lights_color() {
+        use crate::render::render_lens_flares::{FLARE_DRAW, FLARE_RESOLVE};
+        use blam_sim::effects::lens_flares::{FlareCurve, FlareRules};
+        use blam_sim::render::render_lens_flares::{FlareOwner, FlareSource, Halo3Flares};
+        let curve = |value: f32| FlareCurve::Function(Arc::new(blam_tags::TagFunction::from(blam_tags::BlobFunction::new_constant(value))));
+        for rules in [&FlareRules::HALO3, &FlareRules::ODST, &FlareRules::REACH] {
+            let mut tag = flare_tag(1.0, Default::default(), &[0.0, 0.5, 1.0]);
+            let lens = tag.lens.as_mut().and_then(Arc::get_mut).expect("a lens of its own");
+            lens.rules = rules;
+            for reflection in &mut lens.reflections {
+                (reflection.radius, reflection.brightness) = (curve(0.3), curve(0.5));
+            }
+            let source = |light: u32, tint: [f32; 3]| FlareSource {
+                owner: FlareOwner::Light(light),
+                tag: 0,
+                position: [1.2, -1.0, 1.0],
+                forward: [1.0, 0.0, 0.0],
+                tint,
+                scale: 0.5,
+                sky_follow: None,
+                live: None,
+                functions: None,
+            };
+            let flares = Halo3Flares { tags: vec![tag], sources: vec![source(0, [1.0; 3]), source(1, [2.0, 1.0, 0.0])], warnings: Vec::new() };
+            let g = gate(&Halo3LevelObjects::default(), &Default::default(), &flares);
+            let instance = g.base + g.rig.flare_quads[1].instance;
+            let mesh = g.scene.instances[instance as usize].mesh;
+            let parts = &g.scene.meshes[mesh.0 as usize].desc.parts;
+            assert_eq!(parts.len(), 4, "the count's quad and three reflections'");
+            let view = gate_view();
+            let block = |part: usize, entry: EntryName| -> Vec<f32> {
+                let passes = &g.scene.materials[parts[part].material.0 as usize].passes;
+                let pass = passes.pass(entry, VertexKind::World).expect("the part draws in its stage");
+                let draw = DrawContext { stage: "flare test", view: &view, scene: &g.scene, instance, instances: &[instance], mesh, part: part as u32, pass: &pass };
+                let bytes = passes.draw_block(entry, &draw).expect("its own block");
+                bytes.as_chunks::<4>().0.iter().map(|value| f32::from_le_bytes(*value)).collect()
+            };
+            assert_eq!(block(0, FLARE_RESOLVE)[3], 1.0, "the second source counts into its own texel");
+            for part in 1..4 {
+                // `FlareBlock`'s rows, four floats each.
+                let made = block(part, FLARE_DRAW);
+                let (brightness, tint, texel, draws) = (made[18], &made[20..23], made[28], made[34]);
+                assert_eq!((texel, draws), (1.0, 1.0), "{rules:?}: reflection {part} draws by the flare's count");
+                assert_eq!(tint, [1.0, 127.0 / 255.0, 0.0], "{rules:?}: the light's color");
+                assert!((brightness - 0.5).abs() < 1e-3, "{rules:?}: its curve's brightness: {brightness}");
+            }
+        }
+    }
+
+    /// A view draws the flares of the sky it draws and no other's; a loading
+    /// card asks for every sky's.
+    #[test]
+    fn a_skys_flare_draws_with_its_sky_and_warms_without_it() {
+        use blam_sim::render::render_lens_flares::{FlareOwner, FlareSource, Halo3Flares};
+        let source = |sky: u32| FlareSource {
+            owner: FlareOwner::Sky { sky, attachment: 0 },
+            tag: 0,
+            position: [1.2, -1.0, 1.0],
+            forward: [1.0, 0.0, 0.0],
+            tint: [1.0; 3],
+            scale: 1.0,
+            sky_follow: None,
+            live: None,
+            functions: None,
+        };
+        let flares = Halo3Flares { tags: vec![flare_tag(1.0, Default::default(), &[0.0])], sources: vec![source(0), source(1)], warnings: Vec::new() };
+        let objects = Halo3LevelObjects::default();
+        let g = gate(&objects, &Default::default(), &flares);
+        let (view, shadows, caps) = (gate_view(), ShadowSettings::default(), blam_sim::render::render_lights::LightCaps::default());
+        let sources = |stages: Vec<StageDesc>| -> Vec<usize> {
+            let drawn = stages.iter().filter(|stage| stage.name == "halo3 flare draw").filter_map(|stage| stage.view.as_ref()?.visible.as_ref());
+            drawn.flat_map(|visible| &visible.instances).filter_map(|&(instance, _)| quad_source(&g.scene.instances, instance)).collect()
+        };
+        let drawn = |sky: Option<u16>| {
+            let frame = RigFrame { objects: &objects, lights: &Default::default(), view: &view, shadows: &shadows, caps: &caps, flares: true, sky };
+            sources(g.rig.frame_stages(g.base, &frame).into_iter().map(|(_, stage)| stage).collect())
+        };
+        assert_eq!([None, Some(0), Some(1)].map(drawn), [vec![], vec![0], vec![1]]);
+        assert_eq!(sources(g.rig.warm_stages(&g.scene, g.base, &view)), [0, 1]);
+    }
+
     /// Flares: one in the open adds light at its pixel, one inside the cube
     /// (its patch behind the cube's face) adds none — the resolve's
-    /// fraction reaching the draw in the same frame.
+    /// fraction reaching the draw in the same frame. The open one's second
+    /// reflection, across the middle of the screen, draws from the same count.
     #[test]
     fn a_flare_draws_where_its_patch_is_seen_and_not_where_it_is_hidden() {
-        use blam_sim::render::render_lens_flares::{FlareOffset, FlareOwner, FlareSource, Halo3FlareTag, Halo3Flares};
+        use blam_sim::render::render_lens_flares::{FlareOwner, FlareSource, Halo3Flares};
         let Some(_gpu) = crate::harness::device::gpu_for("a_flare_draws_where_its_patch_is_seen_and_not_where_it_is_hidden") else { return };
-        let tag = Halo3FlareTag {
-            path: "f".into(),
-            tests_occlusion: true,
-            first_person_only: false,
-            falloff: 0,
-            occlusion_offset: 0.0,
-            offset_direction: FlareOffset::TowardViewer,
-            inner_share: 1.0,
-            radius: [0.3, 0.3],
-            radius_by_distance: false,
-            bitmap: None,
-            bitmap_index: 0,
-            color: [1.0; 3],
-            modulation: 0.0,
-            tint_power: 4.0,
-            brightness: [1.0; 2],
-            legacy: false,
-            fade: Default::default(),
-        };
         // On screen with its whole quad (x ≈ 206 of 256, half size ≈ 19
         // pixels); (2, −1, 1) sat on the right edge.
         let open = [1.2, -1.0, 1.0];
         let hidden = [0.0, 0.0, 1.0];
-        let source = |p: [f32; 3], i: u32| FlareSource { owner: FlareOwner::Light(i), tag: 0, position: p, forward: [1.0, 0.0, 0.0], tint: [1.0; 3], scale: 1.0 };
-        let flares = Halo3Flares { tags: vec![tag], sources: vec![source(open, 0), source(hidden, 1)], warnings: Vec::new() };
+        let source = |p: [f32; 3], i: u32| FlareSource { owner: FlareOwner::Light(i), tag: i, position: p, forward: [1.0, 0.0, 0.0], tint: [1.0; 3], scale: 1.0, sky_follow: None, live: None, functions: None };
+        let tags = vec![flare_tag(1.0, Default::default(), &[0.0, 1.0]), flare_tag(1.0, Default::default(), &[0.0])];
+        let flares = Halo3Flares { tags, sources: vec![source(open, 0), source(hidden, 1)], warnings: Vec::new() };
         let objects = Halo3LevelObjects::default();
         let g = gate(&objects, &Default::default(), &flares);
         assert_eq!(g.rig.stats.flares, 2);
         let view = gate_view();
         let settings = ShadowSettings::default();
         let caps = blam_sim::render::render_lights::LightCaps::default();
-        let frame_in = RigFrame { objects: &objects, lights: &Default::default(), view: &view, shadows: &settings, caps: &caps, flares: true };
+        let frame_in = RigFrame { objects: &objects, lights: &Default::default(), view: &view, shadows: &settings, caps: &caps, flares: true, sky: None };
         let stages: Vec<StageDesc> = g.rig.frame_stages(g.base, &frame_in).into_iter().map(|(_, s)| s).collect();
         assert_eq!(stages.len(), 2, "resolve and draw");
         let base = shoot(&g.scene, &gate_frame(&g.rig, Vec::new()), &view);
         let shot = shoot(&g.scene, &gate_frame(&g.rig, stages), &view);
         assert!(shot.stats.errors.is_empty(), "{:?}", shot.stats.errors);
         let diff = |p| red_at(&shot, &view, p) - red_at(&base, &view, p);
-        let (seen, behind) = (diff(open), diff(hidden));
-        println!("flare gate: added at the open flare {seen}, at the hidden one {behind}");
+        let depth = view.depth_of(open);
+        let across = std::array::from_fn(|k| open[k] + 2.0 * (view.position[k] + view.forward[k] * depth - open[k]));
+        let (seen, second, behind) = (diff(open), diff(across), diff(hidden));
+        println!("flare gate: added at the open flare {seen}, across the screen from it {second}, at the hidden one {behind}");
         assert!(seen > 0.5, "the open flare draws (white bitmap: 2 × brightness)");
+        assert!((second / seen - 1.0).abs() < 0.05, "its second reflection draws as bright");
         assert!(behind.abs() < 1e-3, "the hidden flare draws nothing");
     }
 
@@ -2385,48 +2878,29 @@ mod tests_shadows {
     /// view: whole with no fade (the control), half with its far fade
     /// running from 4.6 (whole) to 6.6 (gone), none with the far fade past
     /// at 5, none seen from past its cutoff angle; and half as bright at an
-    /// `ILLUM_EXPOSURE` of half the header's exposure.
+    /// `ILLUM_EXPOSURE` of half the scene's exposure.
     #[test]
     fn a_flare_takes_its_fades_and_the_views_illum_exposure() {
         use blam_sim::effects::lens_flares::FlareFade;
-        use blam_sim::render::render_lens_flares::{FlareOffset, FlareOwner, FlareSource, Halo3FlareTag, Halo3Flares};
+        use blam_sim::render::render_lens_flares::{FlareOwner, FlareSource, Halo3Flares};
         let Some(_gpu) = crate::harness::device::gpu_for("a_flare_takes_its_fades_and_the_views_illum_exposure") else { return };
         let open = [1.2, -1.0, 1.0];
         let view = gate_view();
         let depth: f32 = (0..3).map(|k| view.forward[k] * (open[k] - view.position[k])).sum();
         let to_eye: [f32; 3] = std::array::from_fn(|k| view.position[k] - open[k]);
         let added = |fade: FlareFade, forward: [f32; 3], exposure: Option<f32>| {
-            let tag = Halo3FlareTag {
-                path: "f".into(),
-                tests_occlusion: true,
-                first_person_only: false,
-                falloff: 0,
-                occlusion_offset: 0.0,
-                offset_direction: FlareOffset::TowardViewer,
-                inner_share: 1.0,
-                radius: [0.3, 0.3],
-                radius_by_distance: false,
-                bitmap: None,
-                bitmap_index: 0,
-                color: [1.0; 3],
-                modulation: 0.0,
-                tint_power: 4.0,
-                brightness: [0.25; 2],
-                legacy: false,
-                fade,
-            };
-            let source = FlareSource { owner: FlareOwner::Light(0), tag: 0, position: open, forward, tint: [1.0; 3], scale: 1.0 };
-            let flares = Halo3Flares { tags: vec![tag], sources: vec![source], warnings: Vec::new() };
+            let source = FlareSource { owner: FlareOwner::Light(0), tag: 0, position: open, forward, tint: [1.0; 3], scale: 1.0, sky_follow: None, live: None, functions: None };
+            let flares = Halo3Flares { tags: vec![flare_tag(0.25, fade, &[0.0])], sources: vec![source], warnings: Vec::new() };
             let objects = Halo3LevelObjects::default();
             let g = gate(&objects, &Default::default(), &flares);
-            // A share of the header's exposure (`eye.w`), which the draw
-            // takes while the view's is unset.
+            // A share of the scene's exposure, which the draw takes while
+            // the view's is unset.
             if let Some(share) = exposure {
                 g.rig.flare_exposure.set(share * g.scene.constants.view.exposure);
             }
             let settings = ShadowSettings::default();
             let caps = blam_sim::render::render_lights::LightCaps::default();
-            let frame_in = RigFrame { objects: &objects, lights: &Default::default(), view: &view, shadows: &settings, caps: &caps, flares: true };
+            let frame_in = RigFrame { objects: &objects, lights: &Default::default(), view: &view, shadows: &settings, caps: &caps, flares: true, sky: None };
             let stages: Vec<StageDesc> = g.rig.frame_stages(g.base, &frame_in).into_iter().map(|(_, s)| s).collect();
             let base = shoot(&g.scene, &gate_frame(&g.rig, Vec::new()), &view);
             let shot = shoot(&g.scene, &gate_frame(&g.rig, stages), &view);
@@ -2605,7 +3079,7 @@ mod tests_shadows {
         let view = gate_view();
         let settings = ShadowSettings::default();
         let caps = blam_sim::render::render_lights::LightCaps::default();
-        let frame = RigFrame { objects: &objects, lights: &Default::default(), view: &view, shadows: &settings, caps: &caps, flares: false };
+        let frame = RigFrame { objects: &objects, lights: &Default::default(), view: &view, shadows: &settings, caps: &caps, flares: false, sky: None };
         let stages: Vec<StageDesc> = rig.frame_stages(base, &frame).into_iter().map(|(_, s)| s).collect();
         assert_eq!(stages.len(), 2, "one caster: generate and apply");
         let shot = shoot(&level.scene, &gate_frame(&rig, stages), &view);

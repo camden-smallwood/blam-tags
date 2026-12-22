@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use crate::objects::object_placement::{CreatedObject, CreationOptions, object_placement_attach, objects_create_from_scenario};
 use crate::scenario::scenario::{Placement, ScenarioModel, scenario_load};
 use crate::scenario::scenario_constants::BspIndex;
+use crate::scenario::scenario_resources::same_reference;
 use blam_tags::game::{GameFamily, GameId};
 use crate::scenario::scenario_subjects::SubjectRef;
 use crate::scenario::scenario_zone_sets::{ZoneSetMode, scenario_postprocess_zone_sets};
@@ -129,9 +130,19 @@ pub fn scale_patches_as_a_transform(family: GameFamily) -> bool {
     matches!(family, GameFamily::Halo3 | GameFamily::Reach | GameFamily::Halo4)
 }
 
-/// The first level field outside the placements that differs between two
-/// models of the same scenario, by name.
+/// The first thing a level load reads outside the placements that differs
+/// between two models of the same scenario, by name: a field of the models,
+/// or what [`crate::scenario::scenario_level_digest`] hashes of the tags.
 pub fn level_data_change(loaded: &ScenarioModel, document: &ScenarioModel) -> Option<&'static str> {
+    let references = [
+        ("performance throttles", &loaded.performance_throttles, &document.performance_throttles),
+        ("atmosphere globals", &loaded.atmosphere_globals, &document.atmosphere_globals),
+        ("camera effects", &loaded.camera_effects, &document.camera_effects),
+    ];
+    let reference = references.iter().find(|(_, a, b)| !same_reference(a.as_ref(), b.as_ref())).map(|(name, ..)| *name);
+    if reference.is_some() {
+        return reference;
+    }
     // Two layers can have identical counts and source-local indices. When
     // projection changes the owner, the old mesh and edit routes are stale.
     if matches!(loaded.family, GameFamily::Halo2 | GameFamily::Halo3 | GameFamily::Reach) {
@@ -163,7 +174,8 @@ pub fn level_data_change(loaded: &ScenarioModel, document: &ScenarioModel) -> Op
         ("global lighting", |m| format!("{:?}", m.global_lighting)),
         ("structure metadata", |m| format!("{:?}", m.structure_meta)),
     ];
-    fields.iter().find(|(_, read)| read(loaded) != read(document)).map(|(name, _)| *name)
+    let field = fields.iter().find(|(_, read)| read(loaded) != read(document)).map(|(name, _)| *name);
+    field.or_else(|| loaded.level_digest.change(&document.level_digest))
 }
 
 /// What a document asks of the loaded level.

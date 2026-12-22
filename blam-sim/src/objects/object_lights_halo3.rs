@@ -25,10 +25,10 @@ use crate::math::function_definitions::NamedFunction;
 use crate::effects::lens_flares_gen3::FlareLight;
 use crate::effects::lens_flares_gen3::FlareLightAt;
 use crate::effects::lens_flares_gen3::Gen3EffectScale;
-use crate::effects::lens_flares_gen3::Gen3Flare;
 use crate::effects::lens_flares_gen3::Gen3FlareAt;
 use crate::effects::lens_flares_gen3::light_flare;
 use crate::effects::lens_flares_gen3::read_h3_flare;
+use crate::effects::lens_flares_halo4::H4LensFlare;
 use crate::objects::light_definitions::SHADOWS_AND_GELS;
 use crate::models::render_model_markers::RenderModelPreviewMarker;
 use crate::tag_files::tag_loader::TagLoader;
@@ -120,7 +120,7 @@ pub struct H3Light {
     intensity: H3Channel,
     pub gel: Option<Arc<Image>>,
     /// Its `Lens Flare`, which `light_submit_lens_flares` draws at it.
-    pub flare: Option<Arc<Gen3Flare>>,
+    pub flare: Option<Arc<H4LensFlare>>,
 }
 
 /// What a frame's pass reads of a light.
@@ -222,6 +222,15 @@ impl H3Light {
         &self.scale_by
     }
 
+    /// Its age, which its functions run on, or none while it is out: an
+    /// effect's light from its event's start, so its curve starts over each
+    /// time the event does; an attachment's on the preview's clock, as it
+    /// lives as long.
+    fn seconds_alive(&self, time: f32, onset: f32) -> Option<f32> {
+        let Some((times, event)) = &self.event else { return Some(time) };
+        times.elapsed(*event, time - onset).filter(|elapsed| self.destroy_after <= 0.0 || *elapsed < self.destroy_after)
+    }
+
     /// `light_update`'s `state.color` and `state.current_scale` this frame,
     /// or none while the light is out.
     pub fn light_state(
@@ -231,19 +240,7 @@ impl H3Light {
         time: f32,
         onset: f32,
     ) -> Option<([f32; 3], f32)> {
-        // Its functions run on its age: an effect's light from its event's
-        // start, so its curve starts over each time the event does; an
-        // attachment's on the preview's clock, as it lives as long.
-        let age = match &self.event {
-            Some((times, event)) => {
-                let elapsed = times.elapsed(*event, time - onset)?;
-                if self.destroy_after > 0.0 && elapsed >= self.destroy_after {
-                    return None;
-                }
-                elapsed
-            }
-            None => time,
-        };
+        let age = self.seconds_alive(time, onset)?;
         let (input, range) = self.color.sample(values, age);
         let color = self.color.function.evaluate_color(input, range);
         let (input, range) = self.intensity.sample(values, age);
@@ -397,7 +394,7 @@ struct H3LightTag {
     color: H3Channel,
     intensity: H3Channel,
     gel: Option<Arc<Image>>,
-    flare: Option<Arc<Gen3Flare>>,
+    flare: Option<Arc<H4LensFlare>>,
 }
 
 /// Where and by what a marker places an [`H3LightTag`].
@@ -564,6 +561,10 @@ impl FlareLight for H3Light {
         onset: f32,
     ) -> Option<([f32; 3], f32)> {
         self.light_state(values, change_colors, time, onset)
+    }
+
+    fn age(&self, time: f32, onset: f32) -> f32 {
+        self.seconds_alive(time, onset).unwrap_or(0.0)
     }
 
     fn moves(&self) -> bool {

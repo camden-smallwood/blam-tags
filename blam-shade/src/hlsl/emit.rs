@@ -75,12 +75,14 @@ pub struct Translated {
     pub bindings: Option<WgpuBindings>,
 }
 
-/// The helpers GLSL lacks. Unused ones cost nothing.
-const HELPERS: &str = "float hlsl_fmod(float a, float b) { return a - b * trunc(a / b); }
+/// Keep each family's overloads together: some call other overloads.
+const FMOD_HELPERS: &str = "float hlsl_fmod(float a, float b) { return a - b * trunc(a / b); }
 vec2 hlsl_fmod(vec2 a, vec2 b) { return a - b * trunc(a / b); }
 vec3 hlsl_fmod(vec3 a, vec3 b) { return a - b * trunc(a / b); }
 vec4 hlsl_fmod(vec4 a, vec4 b) { return a - b * trunc(a / b); }
-float hlsl_f16tof32(uint h) {
+";
+
+const F16TOF32_HELPERS: &str = "float hlsl_f16tof32(uint h) {
     uint e = (h >> 10) & 31u;
     uint m = h & 1023u;
     float v = e == 0u ? float(m) * exp2(-24.0)
@@ -96,7 +98,7 @@ vec4 hlsl_f16tof32(uvec4 h) { return vec4(hlsl_f16tof32(h.xy), hlsl_f16tof32(h.z
 /// What only the wgpu back end needs. naga's GLSL front end truncates a 2D
 /// array's layer where OpenGL and Direct3D round it to the nearest
 /// (3-wgpu-proof.md section 1.3, b4).
-const WGPU_HELPERS: &str = "vec3 hlsl_layer(vec3 c) { return vec3(c.xy, max(floor(c.z + 0.5), 0.0)); }\n";
+const LAYER_HELPER: &str = "vec3 hlsl_layer(vec3 c) { return vec3(c.xy, max(floor(c.z + 0.5), 0.0)); }\n";
 
 /// The define under which a wgpu pixel stage writes its rasterized depth
 /// back unchanged (`gl_FragDepth = gl_FragCoord.z`): the same depth, tested
@@ -107,11 +109,34 @@ const WGPU_HELPERS: &str = "vec3 hlsl_layer(vec3 c) { return vec3(c.xy, max(floo
 pub const SHADED_DEPTH: &str = "HLSL_SHADED_DEPTH";
 
 /// Helpers that `discard`, which only a pixel stage may.
-const PIXEL_HELPERS: &str = "void hlsl_clip(float x) { if (x < 0.0) discard; }
+const CLIP_HELPERS: &str = "void hlsl_clip(float x) { if (x < 0.0) discard; }
 void hlsl_clip(vec2 x) { if (any(lessThan(x, vec2(0.0)))) discard; }
 void hlsl_clip(vec3 x) { if (any(lessThan(x, vec3(0.0)))) discard; }
 void hlsl_clip(vec4 x) { if (any(lessThan(x, vec4(0.0)))) discard; }
 ";
+
+const FLIPPED_SCREEN_FETCH_HELPER: &str = r#"
+vec4 hlsl_flipped_screen_fetch(in texture2D image_texture, ivec2 texel, int level) {
+    ivec2 dims = textureSize(image_texture, level);
+    if (any(lessThan(texel, ivec2(0))) || any(greaterThanEqual(texel, dims))) {
+        return vec4(0.0);
+    }
+    return texelFetch(image_texture, ivec2(texel.x, dims.y - 1 - texel.y), level);
+}
+"#;
+
+const DX11_SCREEN_ATAN2_HELPER: &str = r#"
+float hlsl_dx11_screen_atan2(float x, float storage_y) {
+    return atan(x, -storage_y);
+}
+"#;
+
+/// A call in the emitted stage, excluding longer names such as `f0_hlsl_fmod`.
+fn calls_helper(body: &str, call: &str) -> bool {
+    body.match_indices(call).any(|(at, _)| {
+        at == 0 || !matches!(body.as_bytes()[at - 1], b'_' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z')
+    })
+}
 
 /// HLSL names that GLSL reserves or defines as a built-in, which a struct
 /// field, uniform or texture of that name would break or shadow.
@@ -454,30 +479,7 @@ pub fn translate_with_screen_coordinates(
         // (3-wgpu-proof.md section 3i).
         source.push_str("invariant gl_Position;\n");
     }
-    source.push_str(HELPERS);
-    if wgpu {
-        source.push_str(WGPU_HELPERS);
-    }
-    if stage == Stage::Pixel {
-        source.push_str(PIXEL_HELPERS);
-    }
-    match screen_coordinates {
-        ScreenCoordinates::Native => {}
-        ScreenCoordinates::FlippedHalfResolution { .. } => source.push_str(r#"
-vec4 hlsl_flipped_screen_fetch(in texture2D image_texture, ivec2 texel, int level) {
-    ivec2 dims = textureSize(image_texture, level);
-    if (any(lessThan(texel, ivec2(0))) || any(greaterThanEqual(texel, dims))) {
-        return vec4(0.0);
-    }
-    return texelFetch(image_texture, ivec2(texel.x, dims.y - 1 - texel.y), level);
-}
-"#),
-        ScreenCoordinates::FlippedAtan2Y => source.push_str(r#"
-float hlsl_dx11_screen_atan2(float x, float storage_y) {
-    return atan(x, -storage_y);
-}
-"#),
-    }
+    let helpers_at = source.len();
     for text in &emitter.struct_text {
         source.push_str(text);
     }
@@ -499,6 +501,22 @@ float hlsl_dx11_screen_atan2(float x, float storage_y) {
     }
     source.push_str("}\n");
     source.push_str(&main);
+    // Check what survived emission, including global initializers and the
+    // entry wrapper. Naga carries unused GLSL functions into its Metal output.
+    let mut helpers = String::new();
+    for (enabled, call, definitions) in [
+        (true, "hlsl_fmod(", FMOD_HELPERS),
+        (true, "hlsl_f16tof32(", F16TOF32_HELPERS),
+        (wgpu, "hlsl_layer(", LAYER_HELPER),
+        (stage == Stage::Pixel, "hlsl_clip(", CLIP_HELPERS),
+        (matches!(screen_coordinates, ScreenCoordinates::FlippedHalfResolution { .. }), "hlsl_flipped_screen_fetch(", FLIPPED_SCREEN_FETCH_HELPER),
+        (screen_coordinates == ScreenCoordinates::FlippedAtan2Y, "hlsl_dx11_screen_atan2(", DX11_SCREEN_ATAN2_HELPER),
+    ] {
+        if enabled && (!wgpu || calls_helper(&source[helpers_at..], call)) {
+            helpers.push_str(definitions);
+        }
+    }
+    source.insert_str(helpers_at, &helpers);
     let interface = interface.map(|mut interface| {
         interface.attributes = std::mem::take(&mut emitter.wgpu.attributes);
         interface.varyings = std::mem::take(&mut emitter.wgpu.varyings);
@@ -567,8 +585,7 @@ fn emitter_for<'a>(
     Ok((emitter, index))
 }
 
-/// A pass's two wgpu stages, each declaring the bindings of both, so the
-/// two agree on every uniform, texture, sampler and buffer binding.
+/// A pass's two wgpu stages with a shared binding layout.
 // The scenario preview's pass assembly (`next::games`) and the wgpu sweeps link pairs.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -580,38 +597,62 @@ pub struct LinkedPass {
     pub interface: WgpuInterface,
 }
 
-/// `vertex` and `pixel`, both translated with [`Backend::Wgpu450`], as one
-/// pass: each stage declares the union of both stages' bindings (the vertex
-/// stage's first), so a uniform both read sits at one offset and a texture
-/// both sample at one binding; `states` share sampler slots across the two
-/// ([`TranslateOptions::sampler_states`]). The interface's attributes are
-/// the vertex stage's and its varyings the pixel stage's inputs.
+/// Link two [`Backend::Wgpu450`] stages, declaring both stages' bindings
+/// in each. See [`link_with_vertex_bindings`] for the explicit-layout option.
 // The scenario preview's pass assembly (`next::games`) and the wgpu sweeps link pairs.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn link(vertex: &Translated, pixel: &Translated, states: &[(&str, u32)]) -> Result<LinkedPass, String> {
+    link_with_vertex_bindings(vertex, pixel, states, LinkedVertexBindings::Pass)
+}
+
+/// Which bindings a linked vertex shader declares in its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkedVertexBindings {
+    /// Declare the full pass layout, like the pixel shader.
+    Pass,
+    /// Declare only the vertex stage's bindings. Use an explicit pipeline
+    /// layout: the two stages may declare different uniform block sizes.
+    /// If only the pixel stage has a uniform block, keep the full vertex
+    /// declarations for callers that rewrite the block in both stages.
+    VertexOnly,
+}
+
+/// Link two [`Backend::Wgpu450`] stages. The pixel source and pass interface
+/// always use the full layout, vertex bindings first; `states` assign the
+/// sampler slots ([`TranslateOptions::sampler_states`]). Attributes and
+/// varyings come from the vertex and pixel stages, respectively.
+pub fn link_with_vertex_bindings(
+    vertex: &Translated,
+    pixel: &Translated,
+    states: &[(&str, u32)],
+    vertex_declarations: LinkedVertexBindings,
+) -> Result<LinkedPass, String> {
     let (Some(vertex_bindings), Some(pixel_bindings)) = (&vertex.bindings, &pixel.bindings) else {
         return Err("only wgpu stages link".to_owned());
     };
     let union = vertex_bindings.union(pixel_bindings)?;
-    let mut sources = Vec::with_capacity(2);
-    let mut interface = WgpuInterface::default();
+    // Union appends pixel-only resources and members. The vertex prefix
+    // gives the same std140 offsets and explicit bindings, including sampler
+    // slots: the same states are visited in the same texture order.
+    let vertex_bindings = match vertex_declarations {
+        LinkedVertexBindings::VertexOnly if !vertex_bindings.block.is_empty() || pixel_bindings.block.is_empty() => vertex_bindings,
+        _ => &union,
+    };
     let widened_vertex = widen_vertex_outputs(vertex, pixel);
     let (fed_pixel, unwritten) = zero_unwritten_inputs(vertex, pixel);
-    for stage_source in [&widened_vertex, &fed_pixel] {
-        // Structs the stage defines outside its old bindings stay; the rest come with the new ones.
-        let bare = replace_bindings(stage_source, "")?;
-        let (text, declared) = union.declare(states, &bare)?;
-        sources.push(replace_bindings(stage_source, &text)?);
-        interface = declared;
-    }
+    // Structs defined outside the old bindings stay; declare supplies the rest.
+    let bare_vertex = replace_bindings(&widened_vertex, "")?;
+    let (vertex_text, _) = vertex_bindings.declare(states, &bare_vertex)?;
+    let vertex_source = replace_bindings(&widened_vertex, &vertex_text)?;
+    let bare_pixel = replace_bindings(&fed_pixel, "")?;
+    let (pixel_text, mut interface) = union.declare(states, &bare_pixel)?;
+    let pixel_source = replace_bindings(&fed_pixel, &pixel_text)?;
     interface.attributes = vertex.interface.as_ref().map(|interface| interface.attributes.clone()).unwrap_or_default();
     interface.varyings = pixel
         .interface
         .as_ref()
         .map(|interface| interface.varyings.iter().filter(|input| !unwritten.contains(&input.semantic)).cloned().collect())
         .unwrap_or_default();
-    let pixel_source = sources.pop().unwrap_or_default();
-    let vertex_source = sources.pop().unwrap_or_default();
     Ok(LinkedPass { vertex: vertex_source, pixel: pixel_source, interface })
 }
 

@@ -1,7 +1,7 @@
 //! A Halo 4 material resolved for draw, with the screen and hologram materials.
 
 use blam_sim::bitmaps::bitmap_images::read_gen3_bitmap;
-use crate::render_methods::render_method_submit::ResolvedMaterial;
+use crate::render_methods::render_method_submit::{ResolvedMaterial, read_bound_bitmap};
 use crate::rasterizer::rasterizer_shader_definitions::ResolveCaches;
 use blam_sim::bitmaps::bitmap_texels::TextureImage;
 use blam_sim::render_methods::material_resolve::slots::TextureSlot;
@@ -164,16 +164,6 @@ pub(crate) fn texture_uniform<'a>(
         .map(|(name, kind)| (name.as_str(), kind))
 }
 
-/// The shape a sampler of `kind` reads its bitmap in: a cube or volume as
-/// one, everything else as a 2D image.
-pub(crate) fn sampler_kind(kind: TextureKind) -> SamplerKind {
-    match kind {
-        TextureKind::Cube => SamplerKind::Cube,
-        TextureKind::Volume => SamplerKind::Volume,
-        _ => SamplerKind::Texture2D,
-    }
-}
-
 /// What a baked texture's sampler holds besides its first image.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Frames {
@@ -203,8 +193,8 @@ pub(crate) fn baked_texture(
     if known.iter().any(|known| known.uniform == uniform) {
         return None;
     }
-    let (image, texels, mips) =
-        read_gen3_bitmap(reader, &texture.bitmap, 0, sampler_kind(*kind))?;
+    let (read_as, (image, texels, mips)) =
+        read_bound_bitmap(reader, &texture.bitmap, 0, *kind)?;
     let image_count = || {
         let tag = reader.load(&texture.bitmap, "bitmap", *b"bitm").ok();
         tag.as_ref()
@@ -220,7 +210,7 @@ pub(crate) fn baked_texture(
         }
         Frames::Indexed if texture.frame_index_function.is_some() => {
             let count = image_count();
-            let images = bitmap_frames(reader, &texture.bitmap, count, sampler_kind(*kind), &image);
+            let images = bitmap_frames(reader, &texture.bitmap, count, read_as, &image);
             (images, count)
         }
         _ => (Vec::new(), 0),
@@ -263,7 +253,17 @@ pub fn resolve_h4_material(
     caches: &mut ResolveCaches,
 ) -> ResolvedMaterial {
     let material = Material::from_tag(tag);
-    resolve_material(reader, tag, &material, caches, None)
+    resolve_h4_read_material(reader, tag, &material, caches)
+}
+
+/// [`resolve_h4_material`] for a material the caller has read already.
+pub(crate) fn resolve_h4_read_material(
+    reader: &TagLoader,
+    tag: &TagFile,
+    material: &Material,
+    caches: &mut ResolveCaches,
+) -> ResolvedMaterial {
+    resolve_material(reader, tag, material, caches, MaterialRoute::Ordinary)
 }
 
 /// Used only by level policy queues when the ordinary material resolve
@@ -279,7 +279,7 @@ pub(crate) fn resolve_h4_shadow_policy_material(
     if material.transparent_shadow_policy == TransparentShadowPolicy::None || !reader.game_shaders() {
         return ResolvedMaterial::default();
     }
-    resolve_material(reader, tag, material, caches, Some(include_opaque_no_fog))
+    resolve_material(reader, tag, material, caches, MaterialRoute::ShadowPolicy { include_opaque_no_fog })
 }
 
 /// Reflect only the policy entries. Entries 24 and 31–33 share render
@@ -294,12 +294,21 @@ fn shadow_policy_pass(shader: &mut H4Shader, policy: TransparentShadowPolicy) ->
     (Arc::new(Gen3Pass { fullscreen: false, vertex: String::new(), pixel: String::new(), uniforms: Vec::new(), textures }), entry)
 }
 
+/// Which of the material's passes the resolve looks for.
+#[derive(Clone, Copy)]
+enum MaterialRoute {
+    /// Those its cluster, instance and object parts draw with.
+    Ordinary,
+    /// The shadowed transparents' ([`resolve_h4_shadow_policy_material`]).
+    ShadowPolicy { include_opaque_no_fog: bool },
+}
+
 fn resolve_material(
     reader: &TagLoader,
     tag: &TagFile,
     material: &Material,
     caches: &mut ResolveCaches,
-    shadow_policy: Option<bool>,
+    route: MaterialRoute,
 ) -> ResolvedMaterial {
     if material.shader.is_empty() {
         return ResolvedMaterial::failed("the material names no material shader");
@@ -347,10 +356,18 @@ fn resolve_material(
             .pass("single_pass_single_probe")
             .map(|pass| (pass, ENTRY_SINGLE_PASS_SINGLE_PROBE))
     };
-    let (albedo, lit) = if let Some(include_opaque_no_fog) = shadow_policy {
+    let shadow_policy = matches!(route, MaterialRoute::ShadowPolicy { .. });
+    // Its `albedo` entry already lights the surface and writes packed RGBk,
+    // and no other pass takes the part (`Gen3Material::draws_albedo_only`).
+    let packed_albedo = !shadow_policy
+        && opaque && !no_fog && !decal && !hologram && !blended_hologram
+        && description.baked.flags & blam_tags::material::postprocess_flags::FORCE_SINGLE_PASS != 0;
+    let (albedo, lit) = if let MaterialRoute::ShadowPolicy { include_opaque_no_fog } = route {
         let opaque_no_fog = no_fog && matches!(description.baked.alpha_blend_mode, AlphaBlendMode::Opaque | AlphaBlendMode::OpaqueAlphaBlend);
         let queued = !opaque || (include_opaque_no_fog && opaque_no_fog);
         (None, queued.then(|| shadow_policy_pass(&mut shader, material.transparent_shadow_policy)))
+    } else if packed_albedo {
+        (None, shader.pass("albedo").map(|pass| (pass, ENTRY_ALBEDO)))
     } else if hologram || blended_hologram {
         (None, single_pass(&mut shader))
     } else if decal {
@@ -409,8 +426,8 @@ fn resolve_material(
                 after_lighting: description.after_lighting,
                 sort_layer: description.baked.sort_layer,
                 prt: [None, None, None],
-                camo: shadow_policy.is_none().then(|| shader.pass("active_camo")).flatten(),
-                shadow_generate: shadow_policy.is_none().then(|| shader.pass("shadow_generate").filter(|_| opaque)).flatten(),
+                camo: (!shadow_policy && !packed_albedo).then(|| shader.pass("active_camo")).flatten(),
+                shadow_generate: (!shadow_policy && !packed_albedo).then(|| shader.pass("shadow_generate").filter(|_| opaque)).flatten(),
                 dynamic_light: None,
                 blend,
                 values,
@@ -481,7 +498,7 @@ fn resolve_material(
         None => Err("no object pass compiled".to_owned()),
     };
     // The plain shaded preview still shows the colour map.
-    if shadow_policy.is_none() {
+    if !shadow_policy {
         textures.set(TextureSlot::Base, color_map(reader, &description.baked, caches));
     }
     match result {
@@ -566,10 +583,57 @@ pub fn resolve_h4_water_material(
 mod tests {
     use super::*;
     use crate::rasterizer::rasterizer_shader_definitions_halo4::{H4Shaders, H4Vertex};
-    use crate::render::views::render_player_view_halo4::{TRANSPARENT, build_shadow_policy_material, shadow_policy_entry};
+    use crate::render::views::render_player_view_halo4::{STATIC_LIGHTING, TRANSPARENT, build_shadow_policy_material, shadow_policy_entry};
     use crate::render_methods::render_method_submit::{MaterialPasses, VertexKind};
+    use crate::render_methods::render_method_submit_halo4::{ALBEDO, H4Material, SPOTLIGHT, h4_entries};
     use blam_sim::scenario::scenario_lightmap_halo4::Halo4Entry;
     use blam_tags::game::GameId;
+
+    #[test]
+    fn rescue_vertex_lit_foliage_feeds_the_packed_albedo_composite() {
+        let Some(source) = blam_sim::tag_files::test_kits::kit_source(GameId::Halo4) else {
+            eprintln!("no Halo 4 kit, skipped");
+            return;
+        };
+        let host = crate::host::test_host();
+        let reader = crate::host::loader_for(&host, &source, true);
+        let mut caches = crate::host::resolve_caches(&source);
+        let mut shaders = H4Shaders::new(&host, &source);
+        // jungle_tree_whispfern_b_move_000 uses this material and is a
+        // prefab reference in Rescue's 00_peak_a and 01_trail_b/c BSPs.
+        let path = r"environments\shared\materials\jungle\jungle_plant_whispfern_wind";
+        let tag = reader.load(path, "material", *b"mat ").expect("Rescue's foliage");
+        let authored = Material::from_tag(&tag);
+        assert!(authored.shader.ends_with("srf_foliage_vertex"));
+        assert!(!shaders.has_technique(&authored.shader, "static_per_vertex"));
+        assert!(!shaders.has_technique(&authored.shader, "single_pass_per_vertex"));
+        let gen3 = resolve_h4_read_material(&reader, &tag, &authored, &mut caches).gen3.expect("albedo-only foliage resolves");
+        assert!(gen3.draws_albedo_only(), "the material bake requests packed albedo");
+        assert!(gen3.textures.iter().any(|map| map.uniform == "color_mapTexture"));
+        assert!(gen3.shadow_generate.is_none(), "the shadow pass refuses it");
+        // A cluster's or an object's part draws the same pass, uncomposited.
+        for (vertex, kind) in [(H4Vertex::World, VertexKind::World), (H4Vertex::Skinned, VertexKind::Skinned)] {
+            let material = H4Material::packed_albedo(&mut shaders, &authored.shader, gen3.clone(), vertex).expect("the packed albedo pass translates");
+            assert!(material.pass(ALBEDO, kind).is_some_and(|pass| pass.state.depth_write));
+            assert_eq!(material.stencil_reference(ALBEDO), None, "{vertex:?}: the albedo stage's own");
+        }
+        assert_eq!(h4_entries(&gen3, &mut |_| true), Ok(vec![(ALBEDO, "albedo")]), "the object view's entries");
+        let material = H4Material::packed_albedo(&mut shaders, &authored.shader, gen3, H4Vertex::Rigid)
+            .expect("the packed albedo pass translates on instances");
+        let pass = material.pass(ALBEDO, VertexKind::Rigid).expect("packed albedo pass");
+        assert!(pass.state.depth_write);
+        let stencil = pass.state.stencil.state();
+        assert_eq!(stencil.write_mask, 0xF0);
+        assert_eq!(material.stencil_reference(ALBEDO), Some(0xAF));
+        assert!(pass.interface.unwrap().textures.iter().any(|map| map.name.starts_with("vs_bsp_lightprobe_data")));
+        assert!(material.pass(STATIC_LIGHTING, VertexKind::Rigid).is_none());
+        assert!(material.pass(SPOTLIGHT, VertexKind::Rigid).is_none());
+
+        let tag = reader.load(r"levels\multi\z11_valhalla\materials\tree_valhalla_leaves", "material", *b"mat ").expect("Valhalla's foliage");
+        let ordinary = resolve_h4_material(&reader, &tag, &mut caches).gen3.expect("Valhalla foliage resolves");
+        assert!(!ordinary.draws_albedo_only());
+        assert!(ordinary.albedo.is_some(), "ordinary alpha-tested foliage keeps its deferred route");
+    }
 
     #[test]
     fn shadow_policy_resolution_keeps_a_material_with_no_preview_or_policy_pass() {
@@ -598,7 +662,7 @@ mod tests {
         );
         for policy in [TransparentShadowPolicy::RenderAsDecal, TransparentShadowPolicy::RenderWithMaterial] {
             material.transparent_shadow_policy = policy;
-            let ordinary = resolve_material(&reader, &tag, &material, &mut caches, None);
+            let ordinary = resolve_h4_read_material(&reader, &tag, &material, &mut caches);
             assert!(ordinary.gen3.is_none());
             assert!(ordinary.error.as_deref().is_some_and(|error| error.contains("no object pass compiled")));
             let (entry, technique, _) = shadow_policy_entry(policy, Halo4Entry::StaticProbe).expect("policy entry");

@@ -61,15 +61,23 @@
 //! yet: attachments other than lights (effects and particle systems come
 //! through W11's effect scenery).
 
+pub mod followers;
 pub mod level_view;
+mod mirror;
+#[cfg(test)]
+pub(crate) use mirror::tests::hiding_probe as mirror_hiding_probe;
+mod preload;
+mod receiver_window;
+use followers::{CeFollowers, CeTables};
 pub use level_view::*;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use blam_sim::scenario::scenario_level_assembly_halo1::Halo1LevelAssembly;
+use blam_sim::scenario::scenario_level_assembly_halo1::{Halo1LevelAssembly, Halo1Sky};
 use blam_sim::scenario::scenario_zone_state::Level;
 
+use crate::render::render_scene_followers::EditSlot;
 use crate::render::render_structure::InstanceOrigin;
 use crate::render::render_structure::LevelScene;
 use crate::render::render_structure::MeshOrigin;
@@ -109,7 +117,6 @@ use crate::render_methods::render_method_submit::EntryName;
 use crate::render_methods::render_method_submit::MaterialPasses;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render::render_instance::PickId;
-use crate::render::render_scene::Scene;
 use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_stages::FrameDesc;
 use crate::render::render_plain::PlainMaterial;
@@ -120,8 +127,6 @@ use crate::render::render_stages::StageDesc;
 use blam_sim::render::render_view::{Mat4, look_along};
 use blam_tags::math::real_math::unit_or_unchanged as normalize;
 use crate::render::render_structure_halo1::CeStructureMaterial;
-use crate::render::render_structure_halo1::MIRROR_COLOR;
-use crate::render::render_structure_halo1::MIRROR_DEPTH;
 use crate::render::render_structure_halo1::ce_mirror_glass_stage;
 use crate::render::render_structure_halo1::ce_mirror_reflection_stage;
 use crate::render::render_structure_halo1::mirror_targets;
@@ -134,13 +139,16 @@ use crate::structures::structure_detail_objects_halo1::level::ce_place_detail_ob
 use crate::render::render_lens_flares_halo1::CeFlares;
 use crate::render::render_lens_flares_halo1::ce_flare_stage;
 use crate::render::render_lens_flares_halo1::ce_place_flares;
-use blam_sim::visibility::visibility_portal_traversal_halo1::visible_mirror;
 use crate::render::render_fog_halo1::PlacedFogScreen;
 use crate::render::render_fog_halo1::ce_fog_screen_stage;
 use crate::render::render_fog_halo1::ce_place_fog_screen;
 use crate::render::render_lights_halo1::CeLightReceivers;
 use crate::render::render_lights_halo1::LIGHT_DIFFUSE;
 use crate::render::render_lights_halo1::LIGHT_RECEIVER;
+use crate::render::render_lights_halo1::CeLightAdmission;
+use crate::render::render_instance::DrawableTags;
+use crate::render::render_structure_halo1::surfaces::{ReceiverView, SurfaceGeometry, SurfaceView};
+use crate::render::render_visibility::CeVisibility;
 use crate::render::render_lights_halo1::ce_place_light_receivers;
 use crate::render::render_lightmap_shadows_halo1::CeShadows;
 use crate::render::render_lightmap_shadows_halo1::casts_in;
@@ -153,11 +161,12 @@ use crate::render::render_sun_glow_halo1::CeSunGlow;
 use crate::render::render_sun_glow_halo1::ce_place_sun_glow;
 use crate::render::render_sun_glow_halo1::ce_sun_glow_stages;
 use crate::render::render_visibility::VisibleSet;
+use crate::render::render_visibility_publish::ObjectStandIns;
 use blam_sim::tag_files::tag_loader::TagLoader;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 
 /// The pick kind of a decal batch's instances.
-pub const DECAL_PICK_KIND: u8 = 8;
+pub const DECAL_PICK_KIND: u8 = crate::render::render::pick_kind::DECAL;
 
 /// Layer names, by `InstanceOrigin::Layer::layer`.
 pub const CE_LAYERS: [&str; 10] =
@@ -165,6 +174,18 @@ pub const CE_LAYERS: [&str; 10] =
 
 /// What the Halo CE frame adds to a level's scene.
 pub struct CePart {
+    surfaces: Option<Arc<SurfaceGeometry>>,
+    receiver_portals: blam_sim::visibility::visibility_collection::PortalGraph,
+    visibility: std::sync::RwLock<Option<Arc<WindowVisibility>>>,
+    reflection: std::sync::RwLock<Option<Arc<mirror::Reflection>>>,
+    light_admission: CeLightAdmission,
+    pub(crate) light_time: std::sync::atomic::AtomicU32,
+    /// The lights, flares and shadows of an edit, shown in place of this
+    /// part's own.
+    edited: EditSlot<CeFollowers>,
+    /// The structure's opaque materials by their scene ids, for the
+    /// receivers of a light an edit adds.
+    structure_ids: HashMap<u32, usize>,
     /// The per-view state every fogged material and the frame read.
     pub view: Arc<CeLevelView>,
     /// Built environments (each with lightmap, diffuse and fog passes).
@@ -180,7 +201,9 @@ pub struct CePart {
     /// system, each with its own population (FX's `CeWeatherLayer`).
     pub weather: Vec<CeWeatherLayer>,
     /// Effect scenery's particle parts (W11), drawn by their own stage.
-    pub effect_scenery: Vec<(u32, f32)>,
+    pub effect_scenery: Vec<u32>,
+    /// Each of them by its object: a hidden object's stop drawing.
+    effect_owners: ObjectStandIns,
     /// Their sets, run on the level clock (`debug_frame::advance_level`).
     pub effect_scenery_feed: Option<Arc<crate::effects::effect_scenery_halo1::CeSceneryFeed>>,
     /// The fog screen's material and quad (pass 22); `None` without a kit.
@@ -195,8 +218,9 @@ pub struct CePart {
     pub lights: CeLightReceivers,
     /// The dynamic lights' specular receivers (pass 12).
     pub specular: CeSpecularReceivers,
-    /// The scene's instance count (a mirror view draws every one).
+    /// The scene's instance count, including instances without mirror cull bounds.
     pub instance_count: u32,
+    mirror_structure: mirror::MirrorStructure,
     /// The opaque environments as built (the mirror gate's probes read
     /// their passes).
     pub structure_materials: Vec<Arc<CeStructureMaterial>>,
@@ -206,6 +230,18 @@ pub struct CePart {
     pub timings: Vec<(&'static str, std::time::Duration)>,
 }
 
+struct WindowVisibility {
+    region: CeVisibility,
+    flags: Arc<Vec<Vec<bool>>>,
+}
+
+impl WindowVisibility {
+    fn new(view: &CeLevelView, region: CeVisibility) -> Self {
+        let flags = crate::render::render_structure_halo1::surfaces::surface_flags(&view.assembly, &region);
+        Self { region, flags: Arc::new(flags) }
+    }
+}
+
 impl CePart {
     /// The level frame of the last view: cleared to its atmospheric fog
     /// colour, with the sky stage when the camera's cluster sees a sky that
@@ -213,6 +249,8 @@ impl CePart {
     pub fn frame(&self) -> FrameDesc {
         let mut frame = ce_level_frame(self.view.clear_color());
         let Some(values) = self.view.values() else { return frame };
+        let edited = self.edited.get();
+        let tables = self.tables(edited.as_deref());
         if let Some(sky) = self.view.visible_sky()
             && let Some((_, instances)) = self.objects.skies.iter().find(|(index, _)| *index == sky)
         {
@@ -241,10 +279,11 @@ impl CePart {
         // 21), drawn as a stage of their own right after them, as the
         // weather is; its own visible set (the weather's parts carry the
         // particle tag too).
-        if !self.effect_scenery.is_empty() {
+        let effects = self.effect_owners.shown(&self.effect_scenery);
+        if !effects.is_empty() {
             let mut stage = particle_stage(TargetRef::Ldr, TargetRef::Depth);
             stage.name = "effect scenery";
-            stage.view = Some(Arc::new(StageView { view: values.view, visible: Some(VisibleSet { instances: self.effect_scenery.clone(), objects: Vec::new() }), viewport: None }));
+            stage.view = Some(Arc::new(StageView { view: values.view, visible: Some(VisibleSet { instances: effects, objects: Vec::new() }), viewport: None }));
             let at = frame.stages.iter().position(|s| s.name == "transparents").map_or(frame.stages.len(), |t| t + 1);
             frame.stages.insert(at, stage);
         }
@@ -252,17 +291,17 @@ impl CePart {
         // the structure's lightmaps: per caster seen this frame its map, the
         // blur and its receivers; then every light's receivers, added.
         let mut lit = Vec::new();
-        if let Some(blur) = &self.shadows.blur {
+        if let Some(blur) = &tables.shadows.blur {
             let rendered = self.view.rendered_objects();
-            for caster in self.shadows.casters.iter().filter(|caster| casts_in(caster, &values.view, rendered.as_deref())) {
+            for caster in tables.shadows.casters.iter().filter(|caster| casts_in(caster, &values.view, rendered.as_deref())) {
                 lit.extend(ce_shadow_stages(caster, &values.view, blur));
             }
             if !lit.is_empty() {
                 frame.shaders.push(blur.clone());
             }
         }
-        if !self.lights.instances.is_empty() {
-            lit.push(ce_light_stage(values.view, &self.lights.instances));
+        if !tables.lights.instances.is_empty() {
+            lit.push(light_stage("dynamic lights", LIGHT_DIFFUSE));
         }
         if !lit.is_empty() {
             let at = frame.stages.iter().position(|s| s.name == "structure lightmaps").map_or(frame.stages.len(), |t| t + 1);
@@ -273,49 +312,58 @@ impl CePart {
         // The dynamic lights' specular pass (12): after the diffuse texture
         // (10) and decal layers primary and secondary (11), whose alpha it
         // blends by, before the reflections (13) and their mask.
-        if !self.specular.instances.is_empty() {
+        if !tables.specular.instances.is_empty() {
             let at = frame.stages.iter().position(|s| s.name == "reflection mask").unwrap_or(frame.stages.len());
-            frame.stages.insert(at, ce_specular_stage(values.view, &self.specular.instances));
+            frame.stages.insert(at, light_stage("specular lights", LIGHT_SPECULAR));
         }
         // A mirror in view (`render_player_frame` MCC `0x826C30`, 3-ce
         // §D.5): the whole frame first from the mirrored camera into the
         // mirror target pair (no weather, no frame copy, no mirror pass of
         // its own), then the reflection pass in the main view after decal
         // layers primary and secondary.
-        if let Some(plane) = visible_mirror(&self.view.assembly, &values.view) {
-            let mirrored = mirror_view(&values.view, plane);
-            let all = VisibleSet { instances: (0..self.instance_count).map(|i| (i, 1.0)).collect(), objects: Vec::new() };
-            let mirror_stages: Vec<StageDesc> = frame
-                .stages
-                .iter()
-                .filter(|stage| !matches!(stage.kind, StageKind::Copy { .. }) && stage.name != "weather")
-                .map(|stage| {
-                    let mut copy = stage.clone();
-                    copy.name = "mirror view";
-                    // A stage drawing only into targets of its own (the
-                    // shadow map and its blur) keeps its view and targets:
-                    // the mirrored camera's receivers read that map.
-                    let main_view = copy.targets.color.contains(&TargetRef::Ldr) || copy.targets.depth == Some(TargetRef::Depth);
-                    if !main_view {
-                        return copy;
+        // Bind each light stage only after copying the stage layout so
+        // neither view's receiver list limits the other one.
+        let mut mirror_stages = Vec::new();
+        let time = f32::from_bits(self.light_time.load(std::sync::atomic::Ordering::Relaxed));
+        let reflection = self.reflection.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if self.mirror_structure.may_reflect() && let Some(reflection) = reflection {
+            let mirrored = reflection.view;
+            let mut visible = self.mirror_structure.visible(&mirrored, self.instance_count, self.surfaces.is_some() && !reflection.visibility.flags.is_empty());
+            let rendered = self.mirror_structure.retain_window_instances(&mut visible, &reflection.visibility.region);
+            let mut reflected = frame.stages.clone();
+            reflected.retain(|stage| !matches!(stage.name, "shadow map" | "shadow blur" | "shadows"));
+            if let Some(blur) = &tables.shadows.blur {
+                let shadows: Vec<_> = tables.shadows.casters.iter()
+                    .filter(|caster| casts_in(caster, &mirrored, Some(&rendered)))
+                    .flat_map(|caster| ce_shadow_stages(caster, &mirrored, blur))
+                    .collect();
+                if !shadows.is_empty() {
+                    let at = reflected.iter().position(|s| s.name == "structure lightmaps").map_or(reflected.len(), |i| i + 1);
+                    reflected.splice(at..at, shadows);
+                    if !frame.shaders.iter().any(|shader| shader.id() == blur.id()) {
+                        frame.shaders.push(blur.clone());
                     }
-                    copy.targets.color = copy.targets.color.iter().map(|&t| if t == TargetRef::Ldr { MIRROR_COLOR } else { t }).collect();
-                    if copy.targets.depth == Some(TargetRef::Depth) {
-                        copy.targets.depth = Some(MIRROR_DEPTH);
-                    }
-                    let visible = stage.view.as_ref().and_then(|v| v.visible.clone()).unwrap_or_else(|| all.clone());
-                    copy.view = Some(Arc::new(StageView { view: mirrored, visible: Some(visible), viewport: None }));
-                    copy
-                })
-                .collect();
+                }
+            }
+            mirror_stages = mirror::stages(&reflected, mirrored, visible);
+            let mirror_lights = tables.admission.select(Some(&reflection.visibility.region), time);
+            self.set_receivers(&tables, &mut mirror_stages, mirrored, Some(&reflection.visibility), &mirror_lights, time);
+            self.set_surface_visibility(&mut mirror_stages, Some(&reflection.visibility));
             frame.targets.extend(mirror_targets());
             // Pass 13: the mirror reflection before the cube-map one.
             let at = frame.stages.iter().position(|s| s.name == "reflections").unwrap_or(frame.stages.len());
             frame.stages.insert(at, ce_mirror_reflection_stage());
             let at = frame.stages.iter().position(|s| s.name == "transparents").unwrap_or(frame.stages.len());
             frame.stages.insert(at, ce_mirror_glass_stage());
-            let main = std::mem::take(&mut frame.stages);
-            frame.stages = mirror_stages.into_iter().chain(main).collect();
+        }
+        let visibility = self.visibility.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let region = visibility.as_ref().map(|window| &window.region);
+        let lights = tables.admission.select(region, time);
+        self.set_receivers(&tables, &mut frame.stages, values.view, visibility.as_deref(), &lights, time);
+        self.set_surface_visibility(&mut frame.stages, visibility.as_deref());
+        if !mirror_stages.is_empty() {
+            mirror_stages.append(&mut frame.stages);
+            frame.stages = mirror_stages;
         }
         // The fog screen (22) and the lens flares (23), last, in the main
         // view only (`render_target == 1`).
@@ -324,17 +372,32 @@ impl CePart {
         {
             frame.stages.push(ce_fog_screen_stage(values.view, fog_screen.instance));
         }
-        let flares = self.flares.visible(&values.view, self.view.visible_sky());
+        let mut flares = self.flares.visible(&values.view, self.view.visible_sky(), region, &lights, time);
+        if let Some(added) = tables.added_flares {
+            flares.extend(added.visible(&values.view, None, region, &lights, time));
+        }
         if !flares.is_empty() {
             // The sun glows, last (`rasterizer_lens_flares_draw` draws them
             // after every flare), one chain a sun drawn.
-            let suns = self.sun_glow.visible(&values.view, &flares);
+            let suns = self.sun_glow.visible(&values.view, &flares, time);
             frame.stages.push(ce_flare_stage(values.view, flares));
             for sun in &suns {
                 frame.stages.extend(ce_sun_glow_stages(sun, &values.view));
             }
         }
         frame
+    }
+
+    fn set_surface_visibility(&self, stages: &mut [StageDesc], visibility: Option<&WindowVisibility>) {
+        let flags = visibility.map(|window| Arc::clone(&window.flags));
+        let surface = self.surfaces.as_ref().map(|geometry| Arc::new(SurfaceView { geometry: Arc::clone(geometry), flags }));
+        for stage in stages {
+            if let Some(surface) = &surface
+                && stage.select.tags.intersects(DrawableTags::STRUCTURE) && matches!(stage.kind, StageKind::Draw)
+            {
+                stage.kind = StageKind::CeStructure(Arc::clone(surface));
+            }
+        }
     }
 
     /// The weather layer of the camera's cluster and place: the palette
@@ -350,43 +413,68 @@ impl CePart {
     /// The camera of this frame (the level view calls it each frame).
     pub fn update(&self, level: &Level, view: &View) {
         self.view.update(level, view);
+        self.mirror_structure.set_main_view(None);
+        self.set_visibility(None);
+        let reflection = self.view.values().and_then(|values| mirror::Reflection::find(&self.view, &level.portals, values));
+        *self.reflection.write().unwrap_or_else(std::sync::PoisonError::into_inner) = reflection.map(Arc::new);
     }
+
+    pub(crate) fn set_visibility(&self, visibility: Option<CeVisibility>) {
+        let window = visibility.map(|region| Arc::new(WindowVisibility::new(&self.view, region)));
+        *self.visibility.write().unwrap_or_else(std::sync::PoisonError::into_inner) = window;
+    }
+
+    /// The set the view is left with (`publish_visible`), over `scene` as
+    /// it is drawn: the objects rendered, which alone cast shadows
+    /// ([`CeLevelView::set_rendered_objects`]), whether a surface that can
+    /// reflect is among it, and the edited objects the mirror sees.
+    pub(crate) fn set_shown(&self, scene: &crate::render::render_scene::Scene, edits: &crate::render::render_visibility_publish::SceneEdits, visible: &VisibleSet) {
+        self.view.set_rendered_objects(Some(Arc::new(rendered_objects(scene, visible))));
+        self.mirror_structure.set_main_view(Some(visible));
+        self.mirror_structure.set_edits(scene, edits);
+    }
+}
+
+/// The objects with an instance of `scene` in `visible`.
+pub(crate) fn rendered_objects(scene: &crate::render::render_scene::Scene, visible: &VisibleSet) -> std::collections::HashSet<u32> {
+    use crate::render::render_picking::Picked;
+    let object = |&(index, _): &(u32, f32)| match scene.instances.get(index as usize)?.pick.decode() {
+        Picked::Object(object) => Some(object),
+        _ => None,
+    };
+    visible.instances.iter().filter_map(object).collect()
 }
 
 /// The dynamic lights' diffuse stage (pass 8): every light's receivers from
 /// `view`, each through its (light, environment) material, added.
 pub fn ce_light_stage(view: View, instances: &[u32]) -> StageDesc {
-    use crate::render::render_stages::DrawOrder;
-    use crate::render::render_stages::PassFilter;
-    use crate::render::render_stages::Select;
-    use crate::render::render_stages::TargetSet;
     StageDesc {
-        name: "dynamic lights",
-        kind: StageKind::Draw,
-        targets: TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
-        select: Select { tags: LIGHT_RECEIVER, pass: PassFilter::All },
-        entry: LIGHT_DIFFUSE,
-        order: DrawOrder::StateSorted,
         view: Some(Arc::new(StageView { view, visible: Some(VisibleSet { instances: instances.iter().map(|&i| (i, 1.0)).collect(), objects: Vec::new() }), viewport: None })),
-        ..StageDesc::default()
+        ..light_stage("dynamic lights", LIGHT_DIFFUSE)
     }
 }
 
 /// The dynamic lights' specular stage (pass 12): every light's specular
 /// receivers from `view`, each through its (light, environment) material.
 pub fn ce_specular_stage(view: View, instances: &[u32]) -> StageDesc {
+    StageDesc {
+        view: Some(Arc::new(StageView { view, visible: Some(VisibleSet { instances: instances.iter().map(|&i| (i, 1.0)).collect(), objects: Vec::new() }), viewport: None })),
+        ..light_stage("specular lights", LIGHT_SPECULAR)
+    }
+}
+
+fn light_stage(name: &'static str, entry: EntryName) -> StageDesc {
     use crate::render::render_stages::DrawOrder;
     use crate::render::render_stages::PassFilter;
     use crate::render::render_stages::Select;
     use crate::render::render_stages::TargetSet;
     StageDesc {
-        name: "specular lights",
+        name,
         kind: StageKind::Draw,
         targets: TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
         select: Select { tags: LIGHT_RECEIVER, pass: PassFilter::All },
-        entry: LIGHT_SPECULAR,
+        entry,
         order: DrawOrder::StateSorted,
-        view: Some(Arc::new(StageView { view, visible: Some(VisibleSet { instances: instances.iter().map(|&i| (i, 1.0)).collect(), objects: Vec::new() }), viewport: None })),
         ..StageDesc::default()
     }
 }
@@ -417,6 +505,10 @@ fn is_plain(entry: EntryName) -> bool {
 }
 
 impl MaterialPasses for CeDebugEntries {
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, blam_shade::interface::TextureKind)) {
+        self.inner.animated_images(visit);
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         if is_plain(entry) {
             return self.plain.pass(entry, vertex).map(|pass| PassRef { layout: self.layout, ..pass });
@@ -482,12 +574,16 @@ pub fn mirror_view(view: &View, plane: [f32; 4]) -> View {
     let m = view.view;
     let up = [m[0][1], m[1][1], m[2][1]];
     let mirror = halo1_render_camera_mirror(view.position, view.forward, up, plane);
+    let keep = mirror_clip_plane(view, plane);
+    let looked = look_along(mirror.position, mirror.forward, mirror.up);
+    View { position: mirror.position, view: looked, projection: oblique(&view.projection, &looked, keep), size: view.size, forward: normalize(mirror.forward), depth: view.depth }
+}
+
+fn mirror_clip_plane(view: &View, plane: [f32; 4]) -> [f32; 4] {
     // Keep the side the real camera is on.
     let n = [plane[0], plane[1], plane[2]];
     let side = if n[0] * view.position[0] + n[1] * view.position[1] + n[2] * view.position[2] - plane[3] >= 0.0 { 1.0 } else { -1.0 };
-    let keep = plane.map(|c| c * side);
-    let looked = look_along(mirror.position, mirror.forward, mirror.up);
-    View { position: mirror.position, view: looked, projection: oblique(&view.projection, &looked, keep), size: view.size, forward: normalize(mirror.forward), depth: view.depth }
+    plane.map(|c| c * side)
 }
 
 /// `projection` with its depth row replaced so that, under reversed depth
@@ -584,7 +680,8 @@ pub fn build_halo1_level_scene_with(level: &Level, source: &LevelSource, assembl
     let mut weather: Vec<CeWeatherLayer> = Vec::new();
     let mut weather_instances = 0u32..0;
     let mut fog_screen = None;
-    let mut effect_scenery: Vec<(u32, f32)> = Vec::new();
+    let mut effect_scenery: Vec<u32> = Vec::new();
+    let mut effect_owners = ObjectStandIns::default();
     let mut effect_scenery_feed = None;
     let mut effect_instances = 0u32..0;
     let mut fog_screen_instances = 0u32..0;
@@ -597,6 +694,7 @@ pub fn build_halo1_level_scene_with(level: &Level, source: &LevelSource, assembl
     let mut shadow_instances = 0u32..0;
     let mut light_instances = 0u32..0;
     let mut structure_instances = 0;
+    let mut surfaces = None;
     match CeStructureBuilder::with_reader(source.reader()) {
         None => notes.push("the structure's passes read the kit's shader source, and this source has no kit".to_owned()),
         Some(builder) => {
@@ -606,6 +704,13 @@ pub fn build_halo1_level_scene_with(level: &Level, source: &LevelSource, assembl
                 ce_bsp_structure(&mut builder, bsp.index, &bsp.structure, &bsp.geometry, bsp.lightmap.as_ref(), materials, &mut part);
             }
             structure_instances = part.scene.instances.len() as u32;
+            surfaces = SurfaceGeometry::build(&part, |bsp, mesh, triangle| {
+                let data = &assembly.bsp(bsp)?.surface_visibility;
+                Some(data.mesh_triangles.get(usize::from(mesh))?.get(triangle)?.surface_id)
+            }).map(Arc::new);
+            if surfaces.is_none() {
+                notes.push("CE: surface IDs unavailable, using cluster geometry".to_owned());
+            }
             timings.step("ce structure (lightmap, diffuse, fog, transparents)");
             let mut provider = source.tags();
             let mut object_builder = CeObjectBuilder::in_kit(&source.host, &tag_source, source.kit_root.clone());
@@ -633,13 +738,13 @@ pub fn build_halo1_level_scene_with(level: &Level, source: &LevelSource, assembl
             // Object shadows' mirrors and receivers, then the dynamic lights'
             // receivers (W10b).
             let first_shadow = part.scene.instances.len() as u32;
-            shadows = ce_place_shadows(&mut builder, &mut part.scene, structure_instances, std::mem::take(&mut objects.casters));
+            shadows = ce_place_shadows(&mut builder, &mut part.scene, surfaces.as_deref(), std::mem::take(&mut objects.casters));
             shadow_instances = first_shadow..part.scene.instances.len() as u32;
             let first_light = part.scene.instances.len() as u32;
-            lights = ce_place_light_receivers(&mut builder, &mut part.scene, &part.structure_ids, &part.structure, structure_instances, &objects.lights);
+            lights = ce_place_light_receivers(&mut builder, &mut part.scene, &part.structure_ids, &part.structure, surfaces.as_deref(), &objects.lights);
             light_instances = first_light..part.scene.instances.len() as u32;
             let first_specular = part.scene.instances.len() as u32;
-            specular = ce_place_specular_receivers(&mut builder, &mut part.scene, &part.structure_ids, &part.structure, structure_instances, &objects.lights);
+            specular = ce_place_specular_receivers(&mut builder, &mut part.scene, &part.structure_ids, &part.structure, surfaces.as_deref(), &objects.lights);
             specular_instances = first_specular..part.scene.instances.len() as u32;
             timings.step("ce object shadows and dynamic lights");
             // The effects' own decals stand on the level clock (the effect
@@ -663,7 +768,11 @@ pub fn build_halo1_level_scene_with(level: &Level, source: &LevelSource, assembl
             let layer = crate::effects::effect_scenery_halo1::CeSceneryLayer::attach(sets, &mut part.scene, &start, Some(Arc::clone(&view)));
             notes.extend(layer.notes.iter().map(|n| format!("effect scenery: {n}")));
             notes.push(format!("effect scenery: {:?}", layer.counts));
-            effect_scenery = layer.instances();
+            effect_scenery = layer.instances().to_vec();
+            effect_owners.follow(&objects.hidden);
+            for &instance in &effect_scenery {
+                effect_owners.stand_in(instance, part.scene.instances[instance as usize].pick);
+            }
             if let Some(feed) = &layer.feed {
                 feed.set_light_slots(effect_light_slots);
                 // Their decals, made as they run: a storage-fed batch per key.
@@ -671,7 +780,9 @@ pub fn build_halo1_level_scene_with(level: &Level, source: &LevelSource, assembl
                     use crate::effects::decals_halo1::live::CeLiveDecals;
                     use crate::effects::decals_halo1::live::ce_place_live_decals;
                     use crate::effects::decals_halo1::live::live_decal_keys;
-                    let live = Arc::new(CeLiveDecals::new(live_decal_keys(inputs), std::mem::take(&mut decal_cells), Arc::clone(cache)));
+                    let mut live = CeLiveDecals::new(live_decal_keys(inputs), std::mem::take(&mut decal_cells), Arc::clone(cache));
+                    live.follow(&objects.hidden);
+                    let live = Arc::new(live);
                     let bounds = part.scene.bounds;
                     let placed = ce_place_live_decals(&mut builder, &live, &mut part.scene, bounds, |_| PickId::NONE);
                     feed.set_decals(Arc::clone(&live));
@@ -686,7 +797,9 @@ pub fn build_halo1_level_scene_with(level: &Level, source: &LevelSource, assembl
             let placed = ce_place_fog_screen(&reader, Arc::clone(&view), &mut part.scene, &mut notes);
             fog_screen_instances = placed.instance..placed.instance + 1;
             fog_screen = Some(placed);
-            flares = ce_place_flares(&reader, &assembly, std::mem::take(&mut objects.light_flares), &mut part.scene);
+            let light_flares = std::mem::take(&mut objects.light_flares);
+            let mut sky_marker = |index: usize, sky: &Halo1Sky, name: &str| objects.sky_marker(&mut object_builder, index, sky, name);
+            flares = ce_place_flares(&reader, &assembly, light_flares, &objects.lights, &mut sky_marker, &mut part.scene);
             if let Some(table) = &flares.table {
                 sun_glow = ce_place_sun_glow(&reader, table, &mut part.scene);
             }
@@ -706,21 +819,18 @@ pub fn build_halo1_level_scene_with(level: &Level, source: &LevelSource, assembl
     notes.extend(lights.notes.iter().cloned());
     notes.extend(specular.notes.iter().cloned());
     notes.push(format!(
-        "specular lights: {} of {} lights reach a specular environment ({} spot), {} triangles",
+        "specular lights: {} of {} lights have a receiver pass ({} spot)",
         specular.per_light.iter().filter(|instances| !instances.is_empty()).count(),
         specular.per_light.len(),
         specular.spots,
-        specular.triangles.iter().sum::<usize>()
     ));
     notes.push(format!(
-        "objects: {} with functions, {} under a modifier shader, {} dynamic lights ({} reach structure, {} triangles), {} shadow casters (object, triangles: {:?})",
+        "objects: {} with functions, {} under a modifier shader, {} dynamic lights ({} with receiver passes), {} shadow casters",
         objects.values.iter().filter(|v| v.object_functions.is_some()).count(),
         objects.modified,
         objects.lights.len(),
         lights.per_light.iter().filter(|instances| !instances.is_empty()).count(),
-        lights.triangles.iter().sum::<usize>(),
         shadows.casters.len(),
-        shadows.casters.iter().take(8).map(|c| (c.object, c.triangles)).collect::<Vec<_>>()
     ));
     if assembly.color_correction {
         notes.push("scenario flag `color correction (ntsc->srgb)` is set: the colour-correction blit is not composed".to_owned());
@@ -799,7 +909,21 @@ pub fn build_halo1_level_scene_with(level: &Level, source: &LevelSource, assembl
         }
     }
     timings.step("ce scene origins");
+    let mirror_structure = if assembly.bsps.iter().flat_map(|bsp| &bsp.clusters).any(|cluster| !cluster.mirrors.is_empty()) {
+        mirror::MirrorStructure::new(&part.scene, structure_instances).with_objects(level, &part.scene, &objects)
+    } else {
+        mirror::MirrorStructure::default()
+    };
+    let buckets = shared_surface_buckets(&part.also_listed);
     let ce = CePart {
+        receiver_portals: level.portals.clone(),
+        surfaces,
+        visibility: Default::default(),
+        reflection: Default::default(),
+        light_admission: CeLightAdmission::new(level, &objects.lights, &objects.spheres, &source.reader(), &objects.hidden),
+        light_time: Default::default(),
+        edited: EditSlot::default(),
+        structure_ids: part.structure_ids,
         view,
         environments,
         transparent_passes,
@@ -809,6 +933,7 @@ pub fn build_halo1_level_scene_with(level: &Level, source: &LevelSource, assembl
         details,
         weather,
         effect_scenery,
+        effect_owners,
         effect_scenery_feed,
         fog_screen,
         flares,
@@ -817,11 +942,11 @@ pub fn build_halo1_level_scene_with(level: &Level, source: &LevelSource, assembl
         lights,
         specular,
         instance_count: part.scene.instances.len() as u32,
+        mirror_structure,
         structure_materials: part.structure.clone(),
         notes,
         timings: timings.done(),
     };
-    let buckets = shared_surface_buckets(&part.scene, structure_instances, &part.also_listed);
     // `build_level_scene`'s cluster counts stay; its plain scene is
     // replaced (Halo CE has no instanced geometry: its buckets list the
     // structure's shared surfaces).
@@ -837,25 +962,13 @@ pub fn build_halo1_level_scene_with(level: &Level, source: &LevelSource, assembl
 
 /// The walk's per-cluster lists for the structure's shared surfaces: each
 /// instance of `also_listed` (a structure instance holding surfaces several
-/// clusters name) under each of its other clusters, and with it every later
-/// instance drawn from its vertex bytes (its light and shadow receivers,
-/// `receivers::place`), so a visible cluster that names the surfaces draws
-/// them, and the cull's mark draws them once.
-fn shared_surface_buckets(scene: &Scene, structure_instances: u32, also_listed: &[(u32, Vec<(u8, u16)>)]) -> HashMap<(u8, u16), Vec<u32>> {
-    let bytes = |instance: u32| scene.instances.get(instance as usize).map(|i| Arc::as_ptr(&scene.meshes[i.mesh.0 as usize].desc.vertices) as *const u8);
-    let by_bytes: HashMap<*const u8, &[(u8, u16)]> = also_listed.iter().filter_map(|(i, others)| Some((bytes(*i)?, others.as_slice()))).collect();
+/// clusters name) under each of its other clusters. The receivers now
+/// consume the window's surface flags directly.
+fn shared_surface_buckets(also_listed: &[(u32, Vec<(u8, u16)>)]) -> HashMap<(u8, u16), Vec<u32>> {
     let mut out: HashMap<(u8, u16), Vec<u32>> = HashMap::new();
-    let mut list = |instance: u32, others: &[(u8, u16)]| {
-        for &cluster in others {
-            out.entry(cluster).or_default().push(instance);
-        }
-    };
     for (instance, others) in also_listed {
-        list(*instance, others);
-    }
-    for instance in structure_instances..scene.instances.len() as u32 {
-        if let Some(others) = bytes(instance).and_then(|b| by_bytes.get(&b)) {
-            list(instance, others);
+        for &cluster in others {
+            out.entry(cluster).or_default().push(*instance);
         }
     }
     out

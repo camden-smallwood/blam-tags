@@ -33,7 +33,7 @@ features!(Gen3Features {
     skip prt, ik_markers, ripples
 });
 
-attached_feature!(sprite crate::effects::lens_flares_gen3::Gen3FlareAt, moves: |at| at.animates(), inputs: |at| at.scale_names().into_iter().collect());
+attached_feature!(sprite crate::effects::lens_flares_gen3::Gen3FlareAt, moves: |at| at.animates(), inputs: |at| at.inputs().collect());
 
 attached_feature!(sprite crate::effects::light_volumes::Gen3LightVolumeAt, moves: |at| at.animates(), inputs: |at| at.scale_names().into_iter().collect());
 

@@ -24,6 +24,7 @@ pub mod rasterizer_shader_definitions_odst;
 pub mod rasterizer_shader_definitions_reach;
 pub mod rasterizer_shader_include;
 pub mod rasterizer_states;
+pub mod rasterizer_stipple_halo3;
 pub mod rasterizer_stipple_odst;
 pub mod rasterizer_stipple_reach;
 pub mod rasterizer_textures;

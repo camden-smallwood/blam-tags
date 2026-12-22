@@ -409,7 +409,7 @@ impl H2FlareAt {
         };
         let external = match &self.light {
             Some(light) => {
-                let Some(diffuse) = light.diffuse_at(value, time) else {
+                let Some(diffuse) = light.flare_color(value, time) else {
                     return;
                 };
                 if scaled_by_marker { [1.0; 3] } else { diffuse }
@@ -535,11 +535,35 @@ pub struct H2FlareSubmitParts {
     pub value: f32,
     pub color: [f32; 3],
     pub radius_scale: f32,
-    /// A `lens_flare` attachment's (no light's, no effect's).
-    pub attachment: bool,
+    pub submitter: H2FlareSubmitter,
+}
+
+/// What the game submits an object's flare with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum H2FlareSubmitter {
+    /// The object, for its `lens_flare` attachment (MCC Sapien `0x8208A0`).
+    Object,
+    /// The light of this tag path, its own or one an effect makes
+    /// (`0x9F7E00`).
+    Light(String),
+    /// An effect, for its `lens_flare` part (`0x6FCDD0`).
+    Effect,
 }
 
 impl H2FlareAt {
+    pub fn submitter(&self) -> H2FlareSubmitter {
+        match (&self.light, &self.effect) {
+            (Some(light), _) => H2FlareSubmitter::Light(light.path.clone()),
+            (None, Some(_)) => H2FlareSubmitter::Effect,
+            (None, None) => H2FlareSubmitter::Object,
+        }
+    }
+
+    /// Whether it rides a node of its object ([`H2PointLight::attached`](crate::objects::lights_halo2::light::H2PointLight::attached)).
+    pub fn attached(&self) -> bool {
+        self.node != crate::effects::effects::NO_NODE
+    }
+
     /// The submit [`Self::sprites`] works from: posed, its value, its colour
     /// (a light's diffuse, else its change colour; white under `scale by
     /// marker`), its radius scale; brightness 1 (`render_submit.cpp` S
@@ -561,7 +585,7 @@ impl H2FlareAt {
         };
         let color = match &self.light {
             Some(light) => {
-                let diffuse = light.diffuse_at(value, time)?;
+                let diffuse = light.flare_color(value, time)?;
                 if scaled_by_marker { [1.0; 3] } else { diffuse }
             }
             None => attached,
@@ -574,7 +598,7 @@ impl H2FlareAt {
             value,
             color,
             radius_scale: self.marker_scaled(),
-            attachment: self.light.is_none() && self.effect.is_none(),
+            submitter: self.submitter(),
         })
     }
 }

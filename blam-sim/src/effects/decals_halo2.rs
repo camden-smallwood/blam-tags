@@ -35,7 +35,7 @@
 use blam_tags::math::real_math::rotate_about_scaled_last;
 use std::sync::Arc;
 
-use crate::structures::structure_runtime_decals_halo2::DecalRandom;
+use crate::structures::structure_runtime_decals_halo1::DecalRandom;
 
 use crate::tag_files::tag_fields::has_flag;
 use crate::objects::object_markers::MarkerFrame;
@@ -201,26 +201,27 @@ impl H2EffectDecal {
     /// location's forward in the world `forward` (the part's own when not
     /// face down): none when it is not made (the 0.25 roll).
     pub fn roll(&self, pass: u32, scale: [f32; 2], forward: [f32; 3]) -> Option<H2DecalRoll> {
-        let mut random = DecalRandom::from_seed(self.seed ^ pass.wrapping_mul(0x85EB_CA6B).rotate_left(13));
-        if !self.always && random.real() >= DECAL_CHANCE {
+        let mut stream = DecalRandom(self.seed ^ pass.wrapping_mul(0x85EB_CA6B).rotate_left(13));
+        let mut random = || stream.real(0.0, 1.0);
+        if !self.always && random() >= DECAL_CHANCE {
             return None;
         }
         let by = |bit: u32| (0..2).filter(|&k| self.scales[k] & bit != 0).map(|k| scale[k]).product::<f32>();
         let lower = self.velocity[0] * by(SCALES_VELOCITY);
         let spread = (self.velocity[1] - self.velocity[0]) * by(SCALES_VELOCITY_DELTA);
-        let speed = lower + spread * random.real();
-        let cone = self.cone * by(SCALES_CONE) * random.real();
+        let speed = lower + spread * random();
+        let cone = self.cone * by(SCALES_CONE) * random();
         let forward = if self.face_down { [0.0, 0.0, -1.0] } else { forward };
         let direction = if cone != 0.0 {
-            let z = 2.0 * random.real() - 1.0;
-            let phi = std::f32::consts::TAU * random.real();
+            let z = 2.0 * random() - 1.0;
+            let phi = std::f32::consts::TAU * random();
             let r = (1.0 - z * z).max(0.0).sqrt();
             let (sine, cosine) = cone.sin_cos();
             rotate_about_scaled_last(forward, [r * phi.cos(), r * phi.sin(), z], sine, cosine)
         } else {
             forward
         };
-        let radius_modifier = self.radius_modifier[0] + (self.radius_modifier[1] - self.radius_modifier[0]) * random.real();
+        let radius_modifier = self.radius_modifier[0] + (self.radius_modifier[1] - self.radius_modifier[0]) * random();
         Some(H2DecalRoll { velocity: direction.map(|c| c * speed), radius_modifier })
     }
 }

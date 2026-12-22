@@ -320,11 +320,8 @@ impl LoadedTag {
             anyhow::bail!("cannot save this tag: {reason}");
         }
         let target = dest.map(Path::to_path_buf).unwrap_or_else(|| self.path.clone());
-        // `TagFile::write` truncates the destination first: a save that fails
-        // partway through the encode — a value the writer refuses, an I/O error,
-        // a full disk — leaves a 0-byte tag where the user's file was. The atomic
-        // path writes a temp, reads it back to be sure it parses, and only then
-        // replaces, so a bad save costs nothing.
+        // Unlike `TagFile::write`, this reads the temp file back before it
+        // replaces the tag, and stamps the checksum the running game compares.
         self.tag
             .write_atomic(&target)
             .map_err(|e| anyhow::anyhow!("failed to save tag file: {e}"))?;
@@ -565,6 +562,46 @@ mod save_refusal_tests {
         assert!(error.to_string().contains("big-endian"), "{error}");
         assert!(!written, "a refused save still wrote the file");
         assert!(loaded.dirty, "a refused save cleared the dirty flag");
+    }
+
+    /// A read-only tag is refused with the edit still pending, and a save
+    /// through a link writes the tag it points to and keeps the link.
+    #[test]
+    fn a_save_refuses_a_read_only_tag_and_follows_a_link() {
+        let dir = std::env::temp_dir().join(format!("blam-shell-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.collision_model");
+        std::fs::write(&real, b"original").unwrap();
+        #[cfg(unix)]
+        let path = {
+            let link = dir.join("link.collision_model");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let path = real.clone();
+        let tag = TagFile::new("../definitions/halo3_mcc/collision_model.json").expect("a new tag");
+        let mut loaded = LoadedTag { path: path.clone(), tag, dirty: true, defer: false };
+
+        let writable = std::fs::metadata(&real).unwrap().permissions();
+        let mut locked = writable.clone();
+        locked.set_readonly(true);
+        std::fs::set_permissions(&real, locked).unwrap();
+        let refused = loaded.save(None);
+        std::fs::set_permissions(&real, writable).unwrap();
+        let error = refused.expect_err("a read-only tag must be refused");
+        assert!(error.to_string().contains("read-only"), "{error}");
+        assert_eq!(std::fs::read(&real).unwrap(), b"original");
+        assert!(loaded.dirty, "a refused save cleared the dirty flag");
+
+        loaded.save(None).expect("the tag is writable again");
+        let is_link = std::fs::symlink_metadata(&path).unwrap().is_symlink();
+        let saved = TagFile::read(&real);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(is_link, cfg!(unix), "the link was replaced by a file");
+        assert!(saved.is_ok(), "the tag the link points to was not written");
+        assert!(!loaded.dirty);
     }
 }
 

@@ -62,6 +62,7 @@ use blam_sim::effects::screen_effect::Gen3ScreenSettings;
 use crate::rasterizer::hlsl_constant_mapping_gen3::HALF_LENS;
 use crate::rasterizer::hlsl_constant_mapping_gen3::camera_to_world;
 use crate::rasterizer::hlsl_constant_mapping_gen3::view_projection;
+use crate::render::views::render_object_view::FrameUniforms;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderCache;
@@ -90,7 +91,7 @@ use crate::render::render_mesh::MeshPart;
 use crate::render::render_mesh::PartKind;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render::render_instance::PickId;
-use crate::render::render_scene::Scene;
+use crate::render::render_scene::{ObjectSortPose, Scene};
 use crate::render::render_mesh::SortPoint;
 use crate::render_methods::render_method_submit::StorageData;
 use crate::render_methods::render_method_submit::VertexKind;
@@ -455,6 +456,8 @@ pub struct ObjectFrameGlobals {
 /// An object preview's model as a scene of Reach materials.
 pub struct ReachObjectScene {
     pub scene: Scene,
+    /// The pose the parts' sort points follow, given each bake.
+    sort_pose: Option<Arc<ObjectSortPose>>,
     /// Each scene material, with the preview material it draws. With the
     /// PRT stream bound the scene's own entries are [`ReachPrtPart`]s over
     /// these (the same index), the PRT parts' entries after them.
@@ -488,6 +491,10 @@ impl ReachPrtPart {
 }
 
 impl MaterialPasses for ReachPrtPart {
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, blam_shade::interface::TextureKind)) {
+        self.material.animated_images(visit);
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         self.material.pass(self.mapped(entry), vertex).map(|pass| PassRef { layout: reach_prt_layout_id(), ..pass })
     }
@@ -591,6 +598,8 @@ pub fn reach_object_scene(source: &TagSource, frame: &ModelGpuFrame, shaders: &m
         }
     }
     let mut parts = Vec::new();
+    // The node each part's sort point follows.
+    let mut sort_nodes = Vec::new();
     let mut left_out = 0;
     // Each PRT part's own scene material, by its material, after the
     // materials' own entries.
@@ -621,8 +630,9 @@ pub fn reach_object_scene(source: &TagSource, frame: &ModelGpuFrame, shaders: &m
             index_count: batch.index_count,
             material: drawn,
             kind: if blended { PartKind::Transparent } else { PartKind::Opaque },
-            sort: batch.sort_position.map(|place| SortPoint { position: place.point, farther: 0.0, plane: None }),
+            sort: batch.sort_position.map(|place| SortPoint::of_batch(place, None)),
         });
+        sort_nodes.push(batch.sort_position.map(|place| place.node));
     }
     if left_out > 0 {
         notes.push(format!("{left_out} visible batches have no Reach material and are left out"));
@@ -688,7 +698,8 @@ pub fn reach_object_scene(source: &TagSource, frame: &ModelGpuFrame, shaders: &m
         moving: Default::default(),
     };
     let shield = if shows_reach_shield(frame) { ObjectShield::build(frame, shaders, depth, &mut scene, &mut notes) } else { None };
-    Ok(ReachObjectScene { scene, materials, notes, prt_parts, shield, cloth })
+    let sort_pose = scene.pose_sort_points(0, sort_nodes, frame.bones.clone());
+    Ok(ReachObjectScene { scene, sort_pose, materials, notes, prt_parts, shield, cloth })
 }
 
 impl ReachObjectScene {
@@ -720,6 +731,9 @@ impl ReachObjectScene {
     /// pre-lighting decal, which the GL preview draws before the mask is
     /// made), and the shadow map's camera for the casters' depth.
     pub fn bake_with(&self, frame: &ModelGpuFrame, size: [u32; 2], screen: &Gen3ScreenSettings, extra: &ObjectFrameGlobals) {
+        if let Some(pose) = &self.sort_pose {
+            pose.bake(frame.bones.clone());
+        }
         let size = size.map(|side| side as i32);
         let stops = screen.stops();
         let (low, high) = (frame.preview.bounds_min, frame.preview.bounds_max);
@@ -727,6 +741,10 @@ impl ReachObjectScene {
         let extent: [f32; 3] = std::array::from_fn(|axis| high[axis] - center[axis]);
         let radius = (extent[0] * extent[0] + extent[1] * extent[1] + extent[2] * extent[2]).sqrt();
         let pose = frame.bones.as_deref().cloned().unwrap_or_default();
+        let reuse = self.materials.len() > 1 && !crate::render::render::frame_caches_off("campaign_object_view");
+        let camera = || (view_projection(&frame.camera), view_matrix(frame), camera_to_world(frame));
+        let shared_camera = reuse.then(camera);
+        let mut frame_uniforms = FrameUniforms::new(reuse);
         for (index, material) in &self.materials {
             let globals = material
                 .uniform_names()
@@ -739,15 +757,16 @@ impl ReachObjectScene {
                     } else if name == "shadow_mask_enabled" && extra.shadow_mask && !material.albedo_decal() {
                         Some(Gen3Value::Integer(1))
                     } else {
-                        reach_frame_values(frame, name, size, stops)
+                        frame_uniforms.value(name, |name| reach_frame_values(frame, name, size, stops))
                     };
                     value.map(|value| (name.to_owned(), value))
                 })
                 .collect();
+            let (view_projection, view, camera_to_world) = shared_camera.unwrap_or_else(camera);
             material.set_object(ReachObjectValues {
-                view_projection: view_projection(&frame.camera),
-                view: view_matrix(frame),
-                camera_to_world: camera_to_world(frame),
+                view_projection,
+                view,
+                camera_to_world,
                 pose: pose.clone(),
                 transform: None,
                 change_colors: frame.change_colors_of(*index),

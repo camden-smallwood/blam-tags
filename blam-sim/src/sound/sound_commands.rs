@@ -244,11 +244,13 @@ impl Default for VoiceParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FadeCurve {
     /// A straight line in linear amplitude from the current level to the
-    /// target over `D` (from and to silence, no floor). Halo CE, Halo 3 and
-    /// ODST: their envelope shapes are not measured, so this is the
-    /// preview's approximation.
+    /// target over `D` (from and to silence, no floor). CE mode 0, and
+    /// the preview's approximation for Halo 3 and ODST.
     #[default]
     Linear,
+    /// Halo CE mode 1 (0x882F08): a pitch-range transition raises the
+    /// elapsed fraction on entry or the remaining fraction on exit to 0.4.
+    HaloCePitch,
     /// Reach (`reach-refresh.md`, `0x1400cf660` arms, `0x1400c8d30`
     /// evaluates): `u = sqrt(t / (D + 1))`; entry `floor + (peak − floor)·u`,
     /// exit `floor + (peak − floor)·(1 − u)`; the endpoints are `T` and
@@ -418,6 +420,9 @@ pub enum SoundOp {
     /// over `ramp_ms`, from wherever it is now, along `curve` when given,
     /// else the request's own [`VoiceParams::fade_curve`].
     SetGain { request: RequestId, gain_db: f32, ramp_ms: f32, curve: Option<FadeCurve> },
+    /// CE `0x8871F7`: crossfade a new body from the previous pitch range
+    /// on the sound scan that starts `request`. Retire only `outgoing`.
+    CrossfadeHaloCePitch { request: RequestId, outgoing: RequestId },
     /// Halo 2 start refresh: restart a playing loop body's fade-in at `at`.
     /// Its running fade supplies the starting level; otherwise use −64 dB
     /// relative to full level. `fade_ms` is the authored duration, before

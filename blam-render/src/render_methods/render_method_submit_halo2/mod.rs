@@ -23,8 +23,8 @@
 //!   and `zwriteout` = 1;
 //! - its blend (a constant-alpha factor becomes the constant colour with
 //!   alpha in every channel: wgpu has no constant-alpha factor), depth test
-//!   (reversed: `Less` is `Greater`), depth write, decal bias (in the vertex
-//!   stage, [`DEPTH_BIAS_MEMBER`]), channels and culling (`Frame` is the
+//!   (reversed: `Less` is `Greater`), depth write, the depth bias of the pass
+//!   and its shader ([`h2_depth_bias`]), channels and culling (`Frame` is the
 //!   view's: back faces unless Render Backfaces);
 //! - its textures: the material's decoded maps (the levels the bitmap
 //!   stores, else one CPU-generated chain, trilinear, repeating per the
@@ -55,7 +55,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use blam_tags::bitmap::SubresourceOrder;
 
-use crate::rasterizer::rasterizer_shader_definitions_halo2::DEPTH_BIAS_MEMBER;
 use crate::rasterizer::rasterizer_shader_definitions_halo2::H2_ATTRIBUTES;
 use crate::rasterizer::rasterizer_shader_definitions_halo2::H2Stages;
 use crate::rasterizer::rasterizer_shader_definitions_halo2::pass_stages;
@@ -69,6 +68,7 @@ use blam_sim::render::render_blend_dx9::Dx9BlendFactor;
 use blam_sim::render::pass_animation_dx9::Dx9Clock;
 use blam_sim::render_methods::render_state_dx9::Dx9Compare;
 use blam_sim::render_methods::render_state_dx9::Dx9Cull;
+use blam_sim::render_methods::render_state_dx9::Dx9DepthBias;
 use crate::render_methods::render_method_submit_dx9::Dx9DrawPass;
 use blam_sim::render::render_lights_dx9::Dx9Light;
 use crate::render_methods::render_method_submit_dx9::Dx9TextureSource;
@@ -77,7 +77,7 @@ use crate::render::render_lightmap_shadows_dx9::dx9_shadow_toward;
 use crate::render::render_lightmap_shadows_dx9::shadow_matrix;
 #[cfg(test)]
 use crate::rasterizer::dx9::compile_vertex_shaders::vertex_stage::Dx9VertexStage;
-use crate::render::render::ModelGpuFrame;
+use crate::render::render::{ModelGpuFrame, frame_caches_off};
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::cache::texture_cache::OwnedTexture;
 use crate::cache::texture_cache::TextureKey;
@@ -88,6 +88,7 @@ use crate::rasterizer::rasterizer_vertex_definitions::skinned_layout;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CompareKey;
 use crate::rasterizer::rasterizer_states::CullKey;
+use crate::rasterizer::rasterizer_states::DepthBiasKey;
 use crate::rasterizer::rasterizer_states::StencilKey;
 use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
 use crate::rasterizer::rasterizer_states::PassState;
@@ -105,7 +106,9 @@ use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
 use crate::render_methods::render_method_submit::EntryName;
 use crate::render_methods::render_method_submit::MaterialPasses;
 use crate::render_methods::render_method_submit::PassRef;
+use crate::render_methods::render_method_submit::SortLayer;
 use crate::render_methods::render_method_submit::VertexKind;
+use blam_sim::render::render_primitive_halo2::LAST_SORT_LAYER;
 use crate::render::render_stages::TargetRef;
 use crate::render::render::HEADER_BYTES;
 use blam_shade::hlsl::wgpu_layout::attribute_location;
@@ -259,6 +262,17 @@ pub fn reversed_compare(compare: Dx9Compare) -> wgpu::CompareFunction {
     }
 }
 
+/// `bias` as MCC's Halo 2 sets it: turned over with the depth it reverses
+/// (Halo 2 MCC Sapien 0xA8EE20), the offset cut to whole steps of a 24-bit
+/// depth and the slope scale as it is (0xA8E580). MCC's depth is a reversed
+/// `D32_FLOAT` (0xA6F510) as this renderer's is, so one of its steps is one
+/// here.
+pub fn h2_depth_bias(bias: Dx9DepthBias) -> DepthBiasKey {
+    const STEP: f32 = 1.0 / 16_777_215.0;
+    // From 0, not negated: no slope scale is not -0, another pipeline key.
+    DepthBiasKey::new((-bias.offset / STEP) as i32, 0.0 - bias.slope_scale)
+}
+
 /// `pass`'s own state, as `dx9_pass_state` sets it: GL writes no depth
 /// with its test off, so neither does this.
 pub fn h2_pass_state(pass: &Dx9DrawPass, show_backfaces: bool) -> (PassState, Option<[f64; 4]>) {
@@ -279,7 +293,8 @@ pub fn h2_pass_state(pass: &Dx9DrawPass, show_backfaces: bool) -> (PassState, Op
         Dx9Cull::Front => CullKey::FRONT,
         Dx9Cull::None => CullKey::NONE,
     };
-    let state = PassState { blend: [blend; 4], depth_write, depth_compare, cull, write_mask: [mask, 0, 0, 0], ..PassState::default() };
+    let bias = h2_depth_bias(Dx9DepthBias { offset: pass.depth_bias, slope_scale: pass.depth_slope_scale });
+    let state = PassState { blend: [blend; 4], depth_write, depth_compare, cull, bias, write_mask: [mask, 0, 0, 0], ..PassState::default() };
     (state, constant)
 }
 
@@ -683,6 +698,10 @@ pub fn unit_address(unit: &crate::render_methods::render_method_submit_dx9::Dx9D
 /// `values` written at `member`'s place in `bytes` (the block past the
 /// header): a value's components, or an array's elements on its stride.
 pub fn write_member(bytes: &mut [u8], member: &UniformMember, values: &[f32]) {
+    write_member_with_control(bytes, member, values, frame_caches_off("campaign_h2_submit"));
+}
+
+fn write_member_with_control(bytes: &mut [u8], member: &UniformMember, values: &[f32], caches_off: bool) {
     let Some(base) = (member.offset as usize).checked_sub(HEADER_BYTES) else { return };
     let width = match member.ty {
         ValueType::Float => 1,
@@ -693,7 +712,18 @@ pub fn write_member(bytes: &mut [u8], member: &UniformMember, values: &[f32]) {
         _ => return,
     };
     let stride = if member.count > 1 { member.stride.max(16) as usize } else { 0 };
-    for (element, chunk) in values.chunks(width).take(member.count.max(1) as usize).enumerate() {
+    let count = member.count.max(1) as usize;
+    // The large register, bone, and PRT banks have tightly packed rows.
+    // Preserve a short destination's last complete float, but leave any
+    // partial float untouched as the component writer does.
+    if cfg!(target_endian = "little") && !caches_off && (stride == 0 || stride == width * 4) {
+        let floats = values.len().min(count.saturating_mul(width)).min(bytes.len().saturating_sub(base) / 4);
+        if floats != 0 {
+            bytes[base..base + floats * 4].copy_from_slice(bytemuck::cast_slice(&values[..floats]));
+        }
+        return;
+    }
+    for (element, chunk) in values.chunks(width).take(count).enumerate() {
         for (component, value) in chunk.iter().enumerate() {
             let at = base + element * stride + component * 4;
             if let Some(slot) = bytes.get_mut(at..at + 4) {
@@ -701,6 +731,10 @@ pub fn write_member(bytes: &mut [u8], member: &UniformMember, values: &[f32]) {
             }
         }
     }
+}
+
+fn constant_register(name: &str) -> Option<u32> {
+    name.strip_prefix('c')?.parse().ok()
 }
 
 /// One resolved dx9 pass as a material (see the module doc).
@@ -722,8 +756,12 @@ pub struct H2PassMaterial {
     pass_ref: PassRef,
     textures: Vec<MaterialTexture>,
     blend_constant: Option<[f64; 4]>,
+    /// Each member's index in `pass.constants`, where it reads a pixel register.
+    constant_slots: Vec<Option<usize>>,
     /// The block past the header, as [`Self::bake`] last wrote it.
     block: Mutex<Vec<u8>>,
+    /// Where its shader's flags sort it among the transparents.
+    sort_layer: SortLayer,
 }
 
 impl H2PassMaterial {
@@ -757,7 +795,17 @@ impl H2PassMaterial {
         let (state, blend_constant) = h2_pass_state(pass, show_backfaces);
         let pass_ref = PassRef { vertex: stages.vertex.id(), fragment: Some(stages.fragment.id()), layout, interface: Some(stages.interface.clone()), state };
         let textures = pass_textures_with(pass, &stages.interface, MipTies::Up, gel);
-        let size = stages.interface.block.as_ref().map_or(0, |block| (block.size as usize).saturating_sub(HEADER_BYTES));
+        let (size, constant_slots) = stages.interface.block.as_ref().map_or_else(
+            || (0, Vec::new()),
+            |block| {
+                let slots = block.members.iter().map(|member| {
+                    let register = constant_register(&member.name)?;
+                    // Match the last value the original register map inserts.
+                    pass.constants.iter().rposition(|&(known, _)| known == register)
+                }).collect();
+                ((block.size as usize).saturating_sub(HEADER_BYTES), slots)
+            },
+        );
         Ok(Self {
             entry,
             pass: pass.clone(),
@@ -769,8 +817,16 @@ impl H2PassMaterial {
             pass_ref,
             textures,
             blend_constant,
+            constant_slots,
             block: Mutex::new(vec![0; size]),
+            sort_layer: SortLayer(LAST_SORT_LAYER),
         })
+    }
+
+    /// This pass sorted in its shader's `layer` (`shader_sort_layer`).
+    pub fn with_sort_layer(mut self, layer: u8) -> Self {
+        self.sort_layer = SortLayer(layer);
+        self
     }
 
     /// The light its next [`Self::bake`] draws under (an object light's
@@ -830,23 +886,54 @@ impl H2PassMaterial {
             pass_ref: self.pass_ref.clone(),
             textures: pass_textures_with(&self.pass, &self.stages.interface, ties, self.gel.as_ref()),
             blend_constant: self.blend_constant,
+            constant_slots: self.constant_slots.clone(),
             block: Mutex::new(self.block_bytes()),
+            sort_layer: self.sort_layer,
         }
     }
 
     /// The block's values for `frame` drawn at `size` (see the module doc).
     pub fn bake(&self, frame: &ModelGpuFrame, size: [u32; 2]) {
+        self.bake_with_control(frame, size, frame_caches_off("campaign_h2_submit"));
+    }
+
+    fn bake_with_control(&self, frame: &ModelGpuFrame, size: [u32; 2], caches_off: bool) {
         let Some(block) = self.stages.interface.block.as_ref() else { return };
         let light = self.light();
         let mut values = PassValues::of(&self.pass, self.material, light.as_ref(), frame, size);
         values.gel_rows = self.gel_rows();
-        let mut bytes = vec![0u8; (block.size as usize).saturating_sub(HEADER_BYTES)];
-        for member in &block.members {
-            if let Some(found) = values.value(&member.name) {
-                write_member(&mut bytes, member, &found);
+        if caches_off {
+            let mut constants = HashMap::new();
+            for &(register, value) in &self.pass.constants {
+                constants.insert(register, values.constant(register, value));
+            }
+            let mut bytes = vec![0u8; (block.size as usize).saturating_sub(HEADER_BYTES)];
+            for member in &block.members {
+                let mut write = |found: &[f32]| {
+                    let owned = found.to_vec();
+                    write_member_with_control(&mut bytes, member, &owned, true);
+                };
+                if let Some(found) = constant_register(&member.name).and_then(|register| constants.get(&register)) {
+                    write(found);
+                } else {
+                    let _ = values.with_value(&member.name, write);
+                }
+            }
+            *self.block.lock().unwrap_or_else(PoisonError::into_inner) = bytes;
+            return;
+        }
+
+        let mut bytes = self.block.lock().unwrap_or_else(PoisonError::into_inner);
+        bytes.fill(0);
+        for (member, slot) in block.members.iter().zip(&self.constant_slots) {
+            let mut write = |found: &[f32]| write_member_with_control(&mut bytes, member, found, false);
+            if let Some(index) = *slot {
+                let (register, value) = self.pass.constants[index];
+                write(&values.constant(register, value));
+            } else {
+                let _ = values.with_value(&member.name, write);
             }
         }
-        *self.block.lock().unwrap_or_else(PoisonError::into_inner) = bytes;
     }
 
     /// The pass in a line, for a gate's breakdown: its vertex stage, pixel
@@ -873,7 +960,9 @@ struct PassValues<'a> {
     rows: [[f32; 4]; blam_sim::render::render_globals_dx9::DX9_TEXTURE_ROWS],
     tints: ([f32; 4], [f32; 4]),
     direct: [f32; 3],
-    constants: HashMap<u32, [f32; 4]>,
+    clock: Dx9Clock<'a>,
+    outputs: [f32; 4],
+    change_colors: [[f32; 3]; 4],
     /// A gel light's rows, else none (`gel_now` unset: never written).
     gel_rows: Option<[[f32; 4]; 4]>,
 }
@@ -884,36 +973,6 @@ impl<'a> PassValues<'a> {
         let clock = Dx9Clock { time: frame.time, values: frame.function_values_of(material) };
         // `light_follows_camera` is Halo 2's default (no override).
         let direct = if frame.default_lights || !pass.stage.is_lightmap() { pass.light_direct } else { frame.dx9_object_light().map(|value| -value) };
-        let mut constants = HashMap::new();
-        for (register, value) in &pass.constants {
-            let mut value = *value;
-            pass.animate_constant(*register, &mut value, clock);
-            if let Some(animation) = &pass.own_animation {
-                animation.constant(*register, &mut value, frame.time, &change_colors, &outputs);
-                if animation.eye_register() == Some(*register) {
-                    let [x, y, z] = unrotate_view_vector(frame.camera.yaw, frame.camera.pitch, [0.0, -1.0, 0.0]);
-                    value = [x, y, z, 1.0];
-                }
-            }
-            for (changed, component, channel) in &pass.change_colors {
-                if changed == register {
-                    value[*component] = change_colors[*channel][*component];
-                }
-            }
-            for (changed, component) in &pass.camo_amounts {
-                if changed == register {
-                    value[*component] = if frame.active_camo { 1.0 } else { 0.0 };
-                }
-            }
-            if let Some(light) = light {
-                for (changed, component) in &pass.light_colors {
-                    if changed == register {
-                        value[*component] = light.color[*component];
-                    }
-                }
-            }
-            constants.insert(*register, value);
-        }
         Self {
             pass,
             frame,
@@ -923,39 +982,71 @@ impl<'a> PassValues<'a> {
             rows: pass.texture_rows_at(clock, &outputs),
             tints: pass.tints_at(clock),
             direct,
-            constants,
+            clock,
+            outputs,
+            change_colors,
             gel_rows: None,
         }
     }
 
-    /// Member `name`'s floats; `None` leaves it zero, as an unset GL uniform.
-    fn value(&self, name: &str) -> Option<Vec<f32>> {
+    fn constant(&self, register: u32, mut value: [f32; 4]) -> [f32; 4] {
+        self.pass.animate_constant(register, &mut value, self.clock);
+        if let Some(animation) = &self.pass.own_animation {
+            animation.constant(register, &mut value, self.frame.time, &self.change_colors, &self.outputs);
+            if animation.eye_register() == Some(register) {
+                let [x, y, z] = unrotate_view_vector(self.frame.camera.yaw, self.frame.camera.pitch, [0.0, -1.0, 0.0]);
+                value = [x, y, z, 1.0];
+            }
+        }
+        for &(changed, component, channel) in &self.pass.change_colors {
+            if changed == register {
+                value[component] = self.change_colors[channel][component];
+            }
+        }
+        for &(changed, component) in &self.pass.camo_amounts {
+            if changed == register {
+                value[component] = if self.frame.active_camo { 1.0 } else { 0.0 };
+            }
+        }
+        if let Some(light) = self.light {
+            for &(changed, component) in &self.pass.light_colors {
+                if changed == register {
+                    value[component] = light.color[component];
+                }
+            }
+        }
+        value
+    }
+
+    /// Pass a member's floats directly to the writer, borrowing large banks.
+    /// Missing values leave the block zero, as for an unset GL uniform.
+    fn with_value(&self, name: &str, write: impl FnOnce(&[f32])) -> Option<()> {
         let camera = &self.frame.camera;
-        let axis = |axis: [f32; 3]| unrotate_view_vector(camera.yaw, camera.pitch, axis).to_vec();
-        Some(match name {
-            "u_center" => camera.center.to_vec(),
-            "u_scale" => vec![camera.scale],
-            "u_angles" => vec![camera.yaw, camera.pitch],
-            "u_clip_scale" => camera.clip_scale.to_vec(),
-            "u_clip_offset" => camera.clip_offset.to_vec(),
-            "u_depth_scale" => vec![camera.depth_scale],
-            "u_depth_map" => camera.depth_map.to_vec(),
-            "u_perspective" => vec![camera.perspective],
-            "u_animated" => vec![if self.frame.bones.is_some() { 1.0 } else { 0.0 }],
-            "u_bones" => self.frame.bones.as_ref()?.as_flattened().to_vec(),
-            "u_eye" => self.eye.to_vec(),
-            "u_view_size" => vec![self.size[0] as f32, self.size[1] as f32],
-            "u_view_right" => axis([1.0, 0.0, 0.0]),
-            "u_view_up" => axis([0.0, 0.0, 1.0]),
-            "u_view_back" => axis([0.0, -1.0, 0.0]),
-            "u_texture_rows" => self.rows.as_flattened().to_vec(),
-            "u_tint_facing" => self.tints.0.to_vec(),
-            "u_tint_glancing" => self.tints.1.to_vec(),
-            "u_reflection_scale" => vec![DX9_REFLECTION_SCALE],
-            "u_light_direct" => self.direct.to_vec(),
-            "u_light_indirect" => self.pass.light_indirect.to_vec(),
-            "u_light_position" => self.light?.position.to_vec(),
-            "u_light_falloff" => vec![0.5 / self.light?.radius],
+        let axis = |axis: [f32; 3]| unrotate_view_vector(camera.yaw, camera.pitch, axis);
+        match name {
+            "u_center" => write(&camera.center),
+            "u_scale" => write(&[camera.scale]),
+            "u_angles" => write(&[camera.yaw, camera.pitch]),
+            "u_clip_scale" => write(&camera.clip_scale),
+            "u_clip_offset" => write(&camera.clip_offset),
+            "u_depth_scale" => write(&[camera.depth_scale]),
+            "u_depth_map" => write(&camera.depth_map),
+            "u_perspective" => write(&[camera.perspective]),
+            "u_animated" => write(&[if self.frame.bones.is_some() { 1.0 } else { 0.0 }]),
+            "u_bones" => write(self.frame.bones.as_ref()?.as_flattened()),
+            "u_eye" => write(&self.eye),
+            "u_view_size" => write(&[self.size[0] as f32, self.size[1] as f32]),
+            "u_view_right" => write(&axis([1.0, 0.0, 0.0])),
+            "u_view_up" => write(&axis([0.0, 0.0, 1.0])),
+            "u_view_back" => write(&axis([0.0, -1.0, 0.0])),
+            "u_texture_rows" => write(self.rows.as_flattened()),
+            "u_tint_facing" => write(&self.tints.0),
+            "u_tint_glancing" => write(&self.tints.1),
+            "u_reflection_scale" => write(&[DX9_REFLECTION_SCALE]),
+            "u_light_direct" => write(&self.direct),
+            "u_light_indirect" => write(&self.pass.light_indirect),
+            "u_light_position" => write(&self.light?.position),
+            "u_light_falloff" => write(&[0.5 / self.light?.radius]),
             // `H2Binds::bind_own_vertex_lighting`: the object's clusters
             // lit by the object path's light (shadowed under a light, as
             // the self shadow's second draw), else the model's own; its
@@ -972,24 +1063,22 @@ impl<'a> PassValues<'a> {
                     }
                     None => &prt.clusters,
                 };
-                clusters.as_flattened().to_vec()
+                write(clusters.as_flattened());
             }
             "u_prt_light" => {
                 let prt = self.frame.preview.h2.prt.as_ref()?;
-                if self.frame.h2.prt_clusters.is_some() { self.frame.dx9_object_light().to_vec() } else { prt.light.to_vec() }
+                let direction = if self.frame.h2.prt_clusters.is_some() { self.frame.dx9_object_light() } else { prt.light };
+                write(&direction);
             }
             // `bind_dx9_uniforms`: the self shadow's light matrix, toward
             // `ShadowStyle::dx9`'s light (the key light under the default
             // lights, else the object path's).
-            "u_shadow_matrix" => shadow_matrix(&self.frame.preview, dx9_shadow_toward(self.frame)).to_vec(),
-            "u_gel_rows" => self.gel_rows?.as_flattened().to_vec(),
-            "zwriteout" => vec![1.0; 4],
-            _ if name == DEPTH_BIAS_MEMBER => vec![self.pass.depth_bias],
-            _ => {
-                let register = name.strip_prefix('c')?.parse::<u32>().ok()?;
-                self.constants.get(&register)?.to_vec()
-            }
-        })
+            "u_shadow_matrix" => write(&shadow_matrix(&self.frame.preview, dx9_shadow_toward(self.frame))),
+            "u_gel_rows" => write(self.gel_rows.as_ref()?.as_flattened()),
+            "zwriteout" => write(&[1.0; 4]),
+            _ => return None,
+        }
+        Some(())
     }
 }
 
@@ -1005,6 +1094,12 @@ impl MaterialPasses for H2PassMaterial {
         if entry == self.entry { self.textures.clone() } else { Vec::new() }
     }
 
+    fn shares_stage_bindings(&self, entry: EntryName) -> bool {
+        // All parts of this material bind the same samplers and targets
+        // within a stage; the executor still resolves the block and range.
+        entry == self.entry && !frame_caches_off("campaign_h2_submit")
+    }
+
     fn uniforms(&self, entry: EntryName) -> Vec<u8> {
         if entry == self.entry { self.block_bytes() } else { Vec::new() }
     }
@@ -1015,6 +1110,10 @@ impl MaterialPasses for H2PassMaterial {
 
     fn blend_constant(&self, entry: EntryName) -> Option<[f64; 4]> {
         if entry == self.entry { self.blend_constant } else { None }
+    }
+
+    fn sort_layer(&self) -> SortLayer {
+        self.sort_layer
     }
 }
 
@@ -1069,6 +1168,28 @@ mod tests {
         assert!(!off.depth_write, "no depth test, no depth write");
         // The control: the unreversed function is not what is set.
         assert_ne!(reversed_compare(Dx9Compare::Less), wgpu::CompareFunction::Less);
+    }
+
+    /// A bias is whole steps of a 24-bit depth, cut toward 0, and turned over
+    /// with the depth: nearer (below 0) raises it. A pass with none keeps the
+    /// pipelines of an unbiased one.
+    #[test]
+    fn a_depth_bias_becomes_steps_of_reversed_depth() {
+        let bias = |offset, slope_scale| {
+            let state = h2_depth_bias(Dx9DepthBias { offset, slope_scale }).state();
+            (state.constant, state.slope_scale)
+        };
+        // The game's decals, the kit's biased overlay passes and three shaders.
+        assert_eq!(bias(-0.0001, 0.0), (1677, 0.0));
+        assert_eq!(bias(-0.00001, 0.0), (167, 0.0));
+        assert_eq!(bias(-0.001, 0.0), (16777, 0.0));
+        assert_eq!(bias(0.008, 0.0), (-134_217, 0.0));
+        assert_eq!(bias(0.0, -10.0), (0, 10.0));
+        assert_eq!(h2_depth_bias(Dx9DepthBias::default()), DepthBiasKey::NONE);
+        let mut biased = pass();
+        assert_eq!(h2_pass_state(&biased, false).0.bias, DepthBiasKey::NONE);
+        (biased.depth_bias, biased.depth_slope_scale) = (-0.0001, 1.0);
+        assert_eq!(h2_pass_state(&biased, false).0.bias, DepthBiasKey::new(1677, -1.0));
     }
 
     /// A constant-colour blend reads the stored ARGB as RGBA; a
@@ -1253,8 +1374,102 @@ mod tests {
         assert_eq!(bytes, before, "header members are the executor's");
     }
 
+    #[test]
+    fn member_copy_preserves_bits_padding_and_partial_banks() {
+        let values = [0.0, -0.0, f32::from_bits(0x7fc0_0123), f32::INFINITY, 5.0]
+            .into_iter().cycle().take(260 * 4 + 3).collect::<Vec<_>>();
+        for (ty, stride, count) in [(ValueType::Vec4, 16, 260), (ValueType::Vec3, 16, 260), (ValueType::Mat4, 64, 65), (ValueType::Float, 0, 0)] {
+            let member = UniformMember {
+                name: "bank".into(), ty, offset: HEADER_BYTES as u32 + 3, stride, count,
+            };
+            for len in [2, 10, 4098, 5000] {
+                let mut original = vec![0x5a; len];
+                let mut packed = original.clone();
+                write_member_with_control(&mut original, &member, &values, true);
+                write_member_with_control(&mut packed, &member, &values, false);
+                assert_eq!(packed, original, "{member:?}, {len} bytes");
+            }
+        }
+    }
+
     /// A translated pixel stage of `shader_translate::h2`'s shape.
     const PIXEL: &str = "#version 330\nin vec4 v_color0;\nin vec4 v_tc0;\nin float v_fog;\nout vec4 out_color;\nuniform vec4 c1;\nuniform sampler2D s0;\nvec4 pixel_main() {\n    return texture(s0, v_tc0.xy) * v_color0 * c1;\n}\nvoid main() { out_color = pixel_main(); }\n";
+
+    #[test]
+    fn object_bake_matches_control_as_pose_camera_and_clock_change() {
+        use blam_sim::camera::orbiting_camera::OrbitProjection;
+        use blam_sim::render::pass_animation_dx9::{Dx9Animation, Dx9AnimationKind};
+        use blam_tags::tag_function::{FunctionEncoding, FunctionType, H2Function};
+        use crate::render::render::RenderMode;
+
+        let camera = OrbitProjection {
+            center: [1.0, 2.0, 3.0], scale: 2.0, yaw: 0.25, pitch: -0.5,
+            clip_scale: [1.0, 1.25], clip_offset: [0.1, -0.2],
+            depth_scale: 1.0, depth_map: [0.5, 0.5], perspective: 0.1,
+        };
+        let mut frame = ModelGpuFrame {
+            preview: Default::default(), passes: Default::default(),
+            geometry_id: 0, mesh_id: 0, textures_id: 0,
+            visible_batches: Vec::new(), overlay_batches: Vec::new(), shield_batches: Vec::new(),
+            highlight: Vec::new(), camera, render_mode: RenderMode::Textured,
+            show_backfaces: false, background: [0.0; 3], show_grid: false, textures: None,
+            bones: Some(Arc::new(vec![[1.25, 2.25, 3.25, 4.25]; 120])),
+            change_colors: [[0.125; 3]; 4], ce: Default::default(), object_moves: true,
+            function_values: None, attached_values: Vec::new(), attached_colors: Vec::new(),
+            shown: Default::default(), game_shaders: true, default_lights: true, active_camo: true,
+            bloom: false, self_shadow: false, prt: false, visr: false, light_follows_camera: false,
+            time: 0.25, h2: Default::default(),
+        };
+        let mut identity = H2Function::new(FunctionType::Identity);
+        identity.set_clamp_range(0.0, 1.0).unwrap();
+        let mut pass = Dx9DrawPass::new(Dx9VertexStage::Default, PIXEL.to_owned(), Dx9Depth::default());
+        pass.constants = vec![(1, [9.0; 4]), (1, [7.0; 4])];
+        pass.animated_constants.push((1, 2, vec![Dx9Animation {
+            kind: Dx9AnimationKind::Value,
+            period: 1.0,
+            held_input: None,
+            range_input: None,
+            function: Arc::new(blam_tags::TagFunction::parse_encoded(FunctionEncoding::H2, &identity.to_bytes()).unwrap()),
+            moves: Default::default(),
+        }]));
+        pass.change_colors.push((1, 0, 0));
+        pass.camo_amounts.push((1, 1));
+        pass.light_colors.push((1, 1));
+        let light = Dx9Light { position: [1.0, 2.0, 3.0], color: [0.5; 3], specular: [0.25; 3], radius: 4.0 };
+        let entry = EntryName("object");
+        let material = H2PassMaterial::new(&pass, 0, entry, Some(light), false).unwrap();
+        let offset = |name: &str| material.stages.interface.block.as_ref().unwrap().members.iter()
+            .find(|member| member.name == name).unwrap().offset as usize - HEADER_BYTES;
+        let constant_offset = offset("c1");
+        let bones_offset = offset("u_bones");
+        let angles_offset = offset("u_angles");
+        let compare = |frame: &ModelGpuFrame, size| {
+            material.bake_with_control(frame, size, false);
+            let actual = material.uniforms(entry);
+            material.bake_with_control(frame, size, true);
+            assert_eq!(actual, material.uniforms(entry));
+            actual
+        };
+        let constant = |bytes: &[u8]| -> [f32; 4] {
+            std::array::from_fn(|i| {
+                let at = constant_offset + i * 4;
+                f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+            })
+        };
+        let posed = compare(&frame, [640, 480]);
+        assert_eq!(constant(&posed), [0.125, 0.5, 0.25, 7.0]);
+        assert_ne!(&posed[bones_offset..bones_offset + 16], &[0; 16]);
+
+        frame.camera.yaw = 1.0;
+        frame.time = 0.75;
+        frame.bones = None;
+        frame.change_colors[0][0] = 0.625;
+        material.set_light(Dx9Light { color: [0.875; 3], ..light });
+        let neutral = compare(&frame, [1920, 1080]);
+        assert_eq!(constant(&neutral), [0.625, 0.875, 0.75, 7.0]);
+        assert_eq!(&neutral[bones_offset..bones_offset + 16], &[0; 16]);
+        assert_eq!(&neutral[angles_offset..angles_offset + 4], &1.0f32.to_le_bytes());
+    }
 
     /// A PRT stage links (SW-H2, through `H2_ATTRIBUTES` since SW-H2b): its
     /// cluster and weights inputs sit at the locations the PRT stream's

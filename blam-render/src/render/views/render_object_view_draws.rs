@@ -167,6 +167,8 @@ pub struct ObjectSceneKey {
     /// What the game's builder decides to build of its features from the
     /// frame ([`feature_key`]), where that is decided at build.
     pub features: Option<FeatureKey>,
+    /// Halo 2's shown variant, whose `sort order`s its parts are built with.
+    pub h2_variant: Option<usize>,
 }
 
 /// The features a game's object scene is built with, as its builder decides
@@ -237,6 +239,8 @@ pub fn scene_key(frame: &ModelGpuFrame, has_source: bool) -> ObjectSceneKey {
         shown_passes,
         every_frame: rebuilds_every_frame(frame).then(|| frame.time.to_bits()),
         features: feature_key(frame),
+        // Only a model that has them builds by them.
+        h2_variant: frame.h2.variant.filter(|&variant| frame.preview.h2.region_sort_orders.get(variant).is_some_and(|orders| !orders.is_empty())),
     }
 }
 
@@ -253,8 +257,8 @@ pub type ObjectDraws = (Vec<Arc<dyn ObjectDraw>>, Vec<String>);
 
 /// The draws for `frame`, in order, and the notes of what was left out: the
 /// game's object frame then SW-2's helpers over it, or the plain look (a
-/// game frame that does not build, or builds no part, falls back to the
-/// plain look and says why). `source` is the tab's kit; without it the
+/// game frame that does not build, or cannot draw the requested geometry,
+/// falls back to the plain look and says why). `source` is the tab's kit; without it the
 /// games that read render methods from the kit (Halo 3, ODST, Reach, Halo
 /// 4) draw plainly. `previous` are the draws built before for the same
 /// view, whose simulations a Halo CE scene carries on.
@@ -266,7 +270,7 @@ pub fn build_object_draws(
 ) -> Result<ObjectDraws, String> {
     let mut notes = Vec::new();
     let game = match game_draw(host, source, frame, previous) {
-        Some(Ok(draw)) if draw.scene().meshes.first().is_some_and(|mesh| !mesh.desc.parts.is_empty()) => Some(draw),
+        Some(Ok(draw)) if keeps_game_draw(&*draw, frame) => Some(draw),
         Some(Ok(draw)) => {
             notes.extend(draw.notes().iter().cloned());
             notes.push(format!("the {} frame drew no part of this model: drawn plainly", draw.name()));
@@ -300,6 +304,29 @@ pub fn build_object_draws(
         notes.extend(draw.notes().iter().cloned());
     }
     Ok((draws, notes))
+}
+
+fn keeps_game_draw(draw: &dyn ObjectDraw, frame: &ModelGpuFrame) -> bool {
+    // A hidden base mesh does not hide the independently drawn effects.
+    if frame.visible_batches.is_empty() || draw.scene().meshes.first().is_some_and(|mesh| !mesh.desc.parts.is_empty()) {
+        return true;
+    }
+    // Halo CE's scene does not build when a visible batch has no passes at
+    // all, so without a part its passes are all switched off. From Halo 3 on
+    // every batch with a built material keeps its part.
+    if draw.as_any().is::<CeDraw>() {
+        return true;
+    }
+    // Halo 2 can draw all its geometry through slots after the first mesh.
+    // If there are no slots either, a material built for a visible batch
+    // can have all its passes switched off. A plain draw would put it back.
+    draw.as_any().downcast_ref::<H2Draw>().is_some_and(|draw| {
+        draw.built.slots.is_some() || frame.visible_batches.iter().any(|&batch| {
+            frame.preview.batches.get(batch).is_some_and(|batch| {
+                draw.built.materials.iter().any(|(index, _)| *index == usize::from(batch.material_index))
+            })
+        })
+    })
 }
 
 /// The game's object frame for `frame`, or `None` where the GL preview would
@@ -536,9 +563,11 @@ impl ObjectDraw for Halo3Draw {
         desc
     }
     fn frame_passes(&self, frame: &ModelGpuFrame, size: [u32; 2]) -> Vec<(usize, Arc<dyn FramePass>)> {
-        let desc = self.frame_desc(frame, size);
-        let flares = self.flares.as_ref().and_then(|flares| flares.frame_pass(&desc));
-        flares.into_iter().chain(picture_mask_pass(&desc, &self.picture.plan())).collect()
+        self.passes_for_frame(frame, size, &self.frame_desc(frame, size))
+    }
+    fn passes_for_frame(&self, _: &ModelGpuFrame, _: [u32; 2], desc: &FrameDesc) -> Vec<(usize, Arc<dyn FramePass>)> {
+        let flares = self.flares.as_ref().and_then(|flares| flares.frame_pass(desc));
+        flares.into_iter().chain(picture_mask_pass(desc, &self.picture.plan())).collect()
     }
     fn bloom_sites(&self) -> &'static [BloomSite] {
         HALO3_BLOOM
@@ -589,6 +618,9 @@ impl ObjectDraw for ReachDraw {
     fn frame_passes(&self, frame: &ModelGpuFrame, size: [u32; 2]) -> Vec<(usize, Arc<dyn FramePass>)> {
         self.features.frame_passes(&self.frame_desc(frame, size))
     }
+    fn passes_for_frame(&self, _: &ModelGpuFrame, _: [u32; 2], desc: &FrameDesc) -> Vec<(usize, Arc<dyn FramePass>)> {
+        self.features.frame_passes(desc)
+    }
     fn bloom_sites(&self) -> &'static [BloomSite] {
         REACH_BLOOM
     }
@@ -632,6 +664,9 @@ impl ObjectDraw for H4Draw {
     }
     fn frame_passes(&self, frame: &ModelGpuFrame, _size: [u32; 2]) -> Vec<(usize, Arc<dyn FramePass>)> {
         self.built.frame_passes(frame.background)
+    }
+    fn passes_for_frame(&self, _: &ModelGpuFrame, _: [u32; 2], desc: &FrameDesc) -> Vec<(usize, Arc<dyn FramePass>)> {
+        self.built.passes_for_frame(desc)
     }
     fn bloom_sites(&self) -> &'static [BloomSite] {
         H4_BLOOM
@@ -813,6 +848,16 @@ impl FramePass for GridPass {
     }
 }
 
+impl GridUnder {
+    fn with_grid(&self, mut passes: Vec<(usize, Arc<dyn FramePass>)>) -> Vec<(usize, Arc<dyn FramePass>)> {
+        // After the game's own passes at the same place (a stable sort).
+        if let Some((at, clear)) = *self.place.lock().unwrap_or_else(PoisonError::into_inner) {
+            passes.push((at, Arc::new(GridPass { plain: Arc::clone(&self.plain), clear })));
+        }
+        passes
+    }
+}
+
 impl ObjectDraw for GridUnder {
     fn name(&self) -> &'static str {
         self.game.name()
@@ -847,12 +892,10 @@ impl ObjectDraw for GridUnder {
         desc
     }
     fn frame_passes(&self, frame: &ModelGpuFrame, size: [u32; 2]) -> Vec<(usize, Arc<dyn FramePass>)> {
-        let mut passes = self.game.frame_passes(frame, size);
-        // After the game's own passes at the same place (a stable sort).
-        if let Some((at, clear)) = *self.place.lock().unwrap_or_else(PoisonError::into_inner) {
-            passes.push((at, Arc::new(GridPass { plain: Arc::clone(&self.plain), clear })));
-        }
-        passes
+        self.with_grid(self.game.frame_passes(frame, size))
+    }
+    fn passes_for_frame(&self, frame: &ModelGpuFrame, size: [u32; 2], desc: &FrameDesc) -> Vec<(usize, Arc<dyn FramePass>)> {
+        self.with_grid(self.game.passes_for_frame(frame, size, desc))
     }
     fn bloom_sites(&self) -> &'static [BloomSite] {
         self.game.bloom_sites()

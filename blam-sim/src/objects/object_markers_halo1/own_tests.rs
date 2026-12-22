@@ -76,6 +76,10 @@ fn a_name_finds_the_shown_permutations_markers_in_the_tools_order() {
     assert_eq!(at("base", 8), [1.0, 2.0, 4.0]);
     assert_eq!(at("damaged", 8), [3.0, 4.0]);
     assert_eq!(at("base", 1), [1.0], "asked for one, the first");
+    // Given no regions, every permutation's.
+    let every = CeObjectMarkers::of_every_permutation(&markers, &regions(), CeMarker::ORIGIN);
+    let every: Vec<_> = every.get("light", 8).found().iter().map(|marker| marker.position[0]).collect();
+    assert_eq!(every, [1.0, 2.0, 3.0, 4.0]);
 }
 
 /// `object_get_marker_by_name`: no name is the origin, found; a missing

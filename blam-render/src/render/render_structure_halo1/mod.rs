@@ -49,9 +49,15 @@
 //! purpose), the colour-correction blit (no kit scenario sets it).
 
 pub mod receivers;
+pub(crate) mod clip;
+pub mod surfaces;
+pub(crate) mod receiver_surfaces;
+mod bindings;
 pub use receivers::*;
 
+use self::bindings::{DrawBlock, DrawLayout, LayerSlots};
 use crate::host::RenderLoader;
+use crate::render::render::frame_caches_off;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,6 +73,7 @@ use blam_sim::structures::structures::StructureBspModel;
 use crate::effects::decals_halo1::DECAL_EARLY;
 use crate::effects::decals_halo1::DECAL_LATE;
 use crate::effects::decals_halo1::DECAL_WATER;
+use crate::effects::decals_halo1::{ALPHA_TESTED_DECAL_STENCIL, structure_diffuse_stencil};
 use crate::render::views::render_player_view_halo1::level_view::CeLevelView;
 use crate::render_methods::render_method_submit_halo1::materials::CeLighting;
 use crate::render_methods::render_method_submit_halo1::materials::CeObjectValues;
@@ -84,6 +91,8 @@ use crate::render_methods::render_method_submit_halo1::plain_fallback::CePlainFa
 use crate::render_methods::render_method_submit_halo1::plain_fallback::DRAWN_PLAINLY;
 use crate::render_methods::render_method_submit_halo1::plain_fallback::SHADER_GROUPS;
 use crate::render_methods::render_method_submit_halo1::plain_fallback::fallback_map;
+use crate::render_methods::render_method_submit_halo1::special::water_depth_pass;
+use crate::render_methods::render_method_submit_dx9::Dx9DrawPass;
 use crate::rasterizer::rasterizer_shader_definitions_halo1::Halo1LinkedStages;
 use crate::rasterizer::rasterizer_shader_definitions_halo1::kit_vertex_stage;
 use crate::rasterizer::rasterizer_shader_definitions_halo1::link_halo1;
@@ -190,10 +199,12 @@ pub const MIRROR_GLASS: EntryName = EntryName("ce mirror glass");
 /// Opaque structure's fog pass (pass 15).
 pub const FOG: EntryName = EntryName("ce structure fog");
 /// Transparent structure drawn at submission (pass 14): `decal`-flagged
-/// shaders, and water with `draw before fog` (1-ce §8.1, 3-ce §B.1.2).
+/// shaders, and the color of water with `draw before fog` (1-ce §8.1, 3-ce
+/// §B.1.2).
 pub const IMMEDIATE: EntryName = EntryName("ce structure immediate");
 /// The sorted groups `rasterizer_transparent_geometry_draw(1)` draws (pass
-/// 18): `draw before water` shaders, then water.
+/// 18): `draw before water` shaders, then water (of `draw before fog` water,
+/// only the depth).
 pub const TRANSPARENT_WATER: EntryName = EntryName("ce transparent water");
 
 /// Sort layers of the transparent sort's first two rules
@@ -214,8 +225,6 @@ const ALPHA_REFERENCE: f32 = 127.0 / 255.0 + 0.001;
 
 /// The register map of `vsh/rasterizer_dx9_vsh_constants.h`.
 const VIEWPROJ: u32 = 0;
-const EYE_POSITION: u32 = 4;
-const EYE_FORWARD: u32 = 5;
 /// `FOG_OFFSET`: c6 atmospheric gradient, c7/c8 planar gradients, c9 the
 /// densities.
 const FOG_REGISTERS: u32 = 6;
@@ -285,6 +294,7 @@ pub struct CeLinkedPass {
     pub block: UniformBlock,
     pub interface: Arc<WgpuInterface>,
     pub pixel_shader: Arc<TranslatedFxShader>,
+    draw_layout: DrawLayout,
 }
 
 /// The kit's structure shaders, each file translated and each pair linked
@@ -370,6 +380,7 @@ impl CeStructureShaders {
         Ok(Arc::new(CeLinkedPass {
             vertex: ShaderStage { label: "ce structure vertex", source: StageSource::Glsl { source: Arc::from(vertex_text), fragment: false }, entry: "main".to_owned() },
             pixel: ShaderStage { label: "ce structure pixel", source: StageSource::Glsl { source: Arc::from(pixel_text), fragment: true }, entry: "main".to_owned() },
+            draw_layout: DrawLayout::new(&block, |name| shader.register(name)),
             block,
             interface: Arc::new(interface),
             pixel_shader: shader,
@@ -451,68 +462,65 @@ struct MirrorLook {
     parallel: [f32; 4],
 }
 
+fn view_rows(view: &View) -> [[f32; 4]; 6] {
+    let vp = view.view_projection();
+    // c4.w is `C_TWO` and c5.w `C_ONE_HALF` (`rasterizer_dx9_vertex_shaders_defs2.h`).
+    let [x, y, z] = view.position;
+    let [i, j, k] = view.forward;
+    [mat_row(&vp, 0), mat_row(&vp, 1), mat_row(&vp, 2), mat_row(&vp, 3), [x, y, z, 2.0], [i, j, k, 0.5]]
+}
+
 /// The register array's view rows: c0–c3 the view-projection, c4 the eye,
 /// c5 its forward (`rasterizer_dx9_vsh_constants.h`).
 pub fn put_view(bytes: &mut [u8], block: &UniformBlock, view: &View) {
-    let vp = view.view_projection();
-    for row in 0..4 {
-        put(bytes, block, "c", VIEWPROJ + row as u32, &mat_row(&vp, row));
-    }
-    // c4.w is `C_TWO` and c5.w `C_ONE_HALF` (`rasterizer_dx9_vertex_shaders_defs2.h`).
-    let [x, y, z] = view.position;
-    put(bytes, block, "c", EYE_POSITION, &[x, y, z, 2.0]);
-    let [x, y, z] = view.forward;
-    put(bytes, block, "c", EYE_FORWARD, &[x, y, z, 0.5]);
+    put_vertex_rows(bytes, block, VIEWPROJ, &view_rows(view));
+}
+
+fn fog_rows(fog: &Halo1ViewFog) -> [[f32; 4]; 4] {
+    let constants = fog.vertex_constants();
+    [constants.c6, constants.c7, constants.c8, constants.c9]
 }
 
 /// c6–c9 of `fog` (`_rasterizer_window_set_fog` MCC `0x83F4D0`).
 pub fn put_fog(bytes: &mut [u8], block: &UniformBlock, fog: &Halo1ViewFog) {
-    let constants = fog.vertex_constants();
-    for (k, row) in [constants.c6, constants.c7, constants.c8, constants.c9].iter().enumerate() {
-        put(bytes, block, "c", FOG_REGISTERS + k as u32, row);
+    put_vertex_rows(bytes, block, FOG_REGISTERS, &fog_rows(fog));
+}
+
+fn put_vertex_rows(bytes: &mut [u8], block: &UniformBlock, first: u32, rows: &[[f32; 4]]) {
+    for (index, row) in rows.iter().enumerate() {
+        put(bytes, block, "c", first + index as u32, row);
     }
 }
 
 impl StructurePass {
     fn block_for(&self, draw: &DrawContext<'_>) -> Vec<u8> {
         let mut bytes = self.block.clone();
-        let block = &self.linked.block;
-        put_view(&mut bytes, block, draw.view);
+        let register = |name: &str| self.linked.pixel_shader.register(name);
+        let layout = (!frame_caches_off("campaign_ce_layers")).then_some(&self.linked.draw_layout);
+        let mut block = DrawBlock::new(&mut bytes, &self.linked.block, layout, &register);
+        block.view(draw.view);
         if let Some(source) = &self.fog {
             // `_rasterizer_environment_fog_draw` (MCC `0x849330`): c6–c9 for
             // the vertex stage, pixel c0–c3 (1-ce §5.4).
             let fog = source.fog(draw.view);
-            put_fog(&mut bytes, block, &fog);
-            for (register, value) in fog.structure_fog_pass_constants().into_iter().enumerate() {
-                put_register(&mut bytes, block, register as u32, value);
-            }
+            block.fog(&fog);
+            block.fog_pixels(fog.structure_fog_pass_constants());
             return bytes;
         }
         if let Some(source) = &self.vertex_fog {
-            put_fog(&mut bytes, block, &source.fog(draw.view));
+            block.fog(&source.fog(draw.view));
         }
-        if let Some(no_bump) = self.no_bump
-            && let Some(register) = self.linked.pixel_shader.register("c_eye_forward")
-        {
+        if let Some(no_bump) = self.no_bump {
             let [x, y, z] = draw.view.forward;
-            put_register(&mut bytes, block, register, [-x, -y, -z, no_bump]);
+            block.eye_forward([-x, -y, -z, no_bump]);
         }
         let time = draw.scene.constants.view.time;
         let [u, v] = self.animation.map(|animation| animation.offset(time));
         // c11.w and c12.w: the base map rows' offsets.
-        put_component(&mut bytes, block, TEXSCALE + 1, 3, u);
-        put_component(&mut bytes, block, TEXSCALE + 2, 3, v);
+        block.uv([u, v]);
         if let Some(glow) = &self.glow {
-            let shader = &self.linked.pixel_shader;
             let p = glow.plasma.value(time);
-            let mut constant = |name: &str, value: [f32; 4]| {
-                if let Some(register) = shader.register(name) {
-                    put_register(&mut bytes, block, register, value);
-                }
-            };
-            constant("c_plasma_animation", [p, p, p, 0.5 - p]);
-            constant("c_primary_color", glow.primary.color(time));
-            constant("c_secondary_color", glow.secondary.color(time));
+            block.glow([[p, p, p, 0.5 - p], glow.primary.color(time), glow.secondary.color(time)]);
         }
         bytes
     }
@@ -564,11 +572,17 @@ pub struct CeSpecularLook {
 /// passes.
 pub struct CeStructureMaterial {
     passes: Vec<StructurePass>,
+    layers: LayerSlots,
     pub shader: String,
     pub look: CeEnvironmentLook,
 }
 
 impl CeStructureMaterial {
+    fn new(passes: Vec<StructurePass>, shader: String, look: CeEnvironmentLook) -> Self {
+        let layers = LayerSlots::new(passes.iter().map(|pass| pass.entry));
+        Self { passes, layers, shader, look }
+    }
+
     /// Each pass's entry and linked stages (a test's look).
     #[cfg(any(test, feature = "test-support"))]
     pub fn pass_links(&self) -> impl Iterator<Item = (EntryName, &CeLinkedPass)> {
@@ -584,7 +598,11 @@ impl CeStructureMaterial {
     }
 
     fn of(&self, entry: EntryName) -> Option<&StructurePass> {
-        self.passes.iter().find(|pass| pass.entry == entry)
+        if frame_caches_off("campaign_ce_layers") {
+            self.passes.iter().find(|pass| pass.entry == entry)
+        } else {
+            self.layers.index(entry).map(|index| &self.passes[index])
+        }
     }
 
     /// The pass of `entry`: its uniform layout, the block it writes for
@@ -610,6 +628,12 @@ impl MaterialPasses for CeStructureMaterial {
 
     fn draw_block(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<Vec<u8>> {
         self.of(entry).map(|pass| pass.block_for(draw))
+    }
+
+    fn shares_stage_bindings(&self, entry: EntryName) -> bool {
+        // The executor retains each mesh, range and instance record. Only
+        // the pipeline and texture bindings are shared within the stage.
+        !frame_caches_off("campaign_ce_layers") && clip::opaque(entry) && self.layers.index(entry).is_some()
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
@@ -757,9 +781,10 @@ pub fn mirror_targets() -> [TargetDesc; 2] {
 
 /// Where a transparent structure material draws, from its shader's facts
 /// (1-ce §8.1–§8.2): `decal`-flagged shaders and water with `draw before
-/// fog` at submission (pass 14), `draw before water` and water in pass 18
-/// (in that order), the rest in pass 21. Without the assembly's facts
-/// everything sorts in pass 21.
+/// fog` at submission (pass 14; that water's depth follows in pass 18,
+/// `late_water_depth`), `draw before water` and water in pass 18 (in that
+/// order), the rest in pass 21. Without the assembly's facts everything
+/// sorts in pass 21.
 pub fn transparent_slot(facts: Option<&Halo1ShaderFacts>) -> (EntryName, SortLayer) {
     let Some(facts) = facts else { return (TRANSPARENT, SortLayer::NORMAL) };
     let water = facts.shader_type == Halo1ShaderType::TransparentWater;
@@ -772,6 +797,15 @@ pub fn transparent_slot(facts: Option<&Halo1ShaderFacts>) -> (EntryName, SortLay
     } else {
         (TRANSPARENT, SortLayer::NORMAL)
     }
+}
+
+/// The second draw of `draw before fog` water, for a shader with that flag:
+/// the submission draw leaves its group in the queue
+/// (`_rasterizer_environment_transparent_geometry_submit` tag_test
+/// `0x84E4C0`), so it comes round again with the other waters, after the
+/// fog, and lays only its depth ([`water_depth_pass`]).
+fn late_water_depth(facts: Option<&Halo1ShaderFacts>) -> Option<(Dx9DrawPass, EntryName, SortLayer)> {
+    facts.is_some_and(|facts| facts.water_draw_before_fog).then(|| (water_depth_pass(), TRANSPARENT_WATER, WATER_LAYER))
 }
 
 /// The tag group of a structure shader's group name, if the structure draws it.
@@ -993,6 +1027,7 @@ impl CeStructureBuilder {
             blend: [BlendKey::new(Some(wgpu::BlendState { color: multiply, alpha: multiply })); 4],
             depth_write: false,
             depth_compare: CompareKey::new(wgpu::CompareFunction::Equal),
+            stencil: structure_diffuse_stencil(),
             cull: STRUCTURE_CULL,
             ..PassState::opaque()
         };
@@ -1066,7 +1101,7 @@ impl CeStructureBuilder {
             map: if brightness > 0.0 { ref_path(root, "bump map").filter(|path| !path.is_empty()).and_then(|path| self.image(&path, SamplerKind::Texture2D, 0)) } else { None },
         };
         let look = CeEnvironmentLook { bump, bump_scale: one("bump map scale"), material_color, animation, specular };
-        Ok(CeStructureMaterial { passes, shader: shader.to_owned(), look })
+        Ok(CeStructureMaterial::new(passes, shader.to_owned(), look))
     }
 
     /// The reflection lightmap mask (pass 13, first; `_rasterizer_environment_reflection_lightmap_masks_begin`
@@ -1272,10 +1307,12 @@ impl CeStructureBuilder {
             });
         passes
             .iter()
-            .map(|pass| {
+            .map(|pass| (pass.clone(), entry, layer))
+            .chain(late_water_depth(material.map(|m| &m.shader_facts)))
+            .map(|(pass, entry, layer)| {
                 // The pass's Direct3D cull on the BSP's index order (models,
                 // built from the preview's own winding, keep theirs).
-                let made = CePassMaterial::new(pass.clone(), entry, layout, false)?
+                let made = CePassMaterial::new(pass, entry, layout, false)?
                     .with_state(|state| state.cull = turned_cull(state.cull))
                     .with_sort_layer(layer)
                     .with_water_fog(water_fog)
@@ -1379,7 +1416,7 @@ impl CeStructureBuilder {
         // The glass's own bump; no material colour or animation of its own
         // (the receivers' passes read these).
         let look = CeEnvironmentLook { bump, bump_scale: scale, material_color: [1.0; 3], animation: [still; 2], specular: CeSpecularLook::default() };
-        Ok(Some(CeStructureMaterial { passes: vec![pass], shader: shader.to_owned(), look }))
+        Ok(Some(CeStructureMaterial::new(vec![pass], shader.to_owned(), look)))
     }
 }
 
@@ -1411,6 +1448,10 @@ pub struct CeLevelPart {
     /// each listed under every cluster but its own, so it draws, once, when
     /// any of them is visible.
     pub also_listed: Vec<(u32, Vec<(u8, u16)>)>,
+    /// First triangle of each part in its original cluster mesh, before
+    /// the shared runs were compacted. Indexed by structure instance.
+    pub source_triangles: Vec<Vec<usize>>,
+    water_materials: std::collections::HashSet<u32>,
     pub notes: Vec<String>,
 }
 
@@ -1427,6 +1468,8 @@ impl CeLevelPart {
             mirror_glass: Vec::new(),
             structure_ids: HashMap::new(),
             also_listed: Vec::new(),
+            source_triangles: Vec::new(),
+            water_materials: Default::default(),
             notes: Vec::new(),
         }
     }
@@ -1489,7 +1532,10 @@ pub fn ce_level_frame(clear: [f32; 3]) -> FrameDesc {
             draw("objects", DrawableTags::OBJECT, PassFilter::Opaque, crate::render_methods::render_method_submit_halo1::materials::OPAQUE, DrawOrder::StateSorted),
             draw("object decals", DrawableTags::OBJECT, PassFilter::Opaque, crate::render_methods::render_method_submit_halo1::materials::DECAL, DrawOrder::StateSorted),
             draw("structure lightmaps", DrawableTags::STRUCTURE, PassFilter::Opaque, LIGHTMAP, DrawOrder::StateSorted),
-            draw("decals light, alpha-tested", DrawableTags::DECAL, PassFilter::All, DECAL_EARLY, DrawOrder::StateSorted),
+            StageDesc {
+                stencil_reference: ALPHA_TESTED_DECAL_STENCIL,
+                ..draw("decals light, alpha-tested", DrawableTags::DECAL, PassFilter::All, DECAL_EARLY, DrawOrder::StateSorted)
+            },
             draw("structure diffuse texture", DrawableTags::STRUCTURE, PassFilter::Opaque, DIFFUSE, DrawOrder::StateSorted),
             draw("decals primary, secondary", DrawableTags::DECAL, PassFilter::All, DECAL_LATE, DrawOrder::StateSorted),
             draw("reflection mask", DrawableTags::STRUCTURE, PassFilter::Opaque, REFLECTION_MASK, DrawOrder::StateSorted),
@@ -1698,6 +1744,9 @@ pub fn ce_bsp_structure(
                         Err(why) => builder.notes.push(format!("{}: mirror reflection: {why}", shader.path)),
                     }
                 }
+                if assembled.is_some_and(|m| m.shader_facts.shader_type == Halo1ShaderType::TransparentWater) {
+                    part.water_materials.extend(ids.iter().map(|id| id.0));
+                }
                 built.push(Built::Transparent(ids));
             }
             Err(why) => {
@@ -1727,6 +1776,22 @@ pub fn ce_bsp_structure(
             let compacted = shared.map(|_| compact_parts(mesh, level_parts));
             let (group_mesh, group_parts) = compacted.as_ref().map_or((mesh, level_parts), |m| (m, m.parts.as_slice()));
             ce_cluster_group(builder, bsp, mesh_index, group_mesh, cluster, group_parts, &built, materials, part);
+            for instance in &part.scene.instances[first as usize..] {
+                let desc = &part.scene.meshes[instance.mesh.0 as usize].desc;
+                let mut starts = Vec::with_capacity(desc.parts.len());
+                for source in level_parts {
+                    let start = source.index_start as usize / 3;
+                    match built.get(usize::from(source.material_index)) {
+                        Some(Built::Opaque(_)) if desc.layout.stride == STRUCTURE_STRIDE => starts.push(start),
+                        Some(Built::Transparent(passes)) if desc.layout.stride != STRUCTURE_STRIDE => {
+                            starts.extend(std::iter::repeat_n(start, passes.len()));
+                        }
+                        _ => {}
+                    }
+                }
+                debug_assert_eq!(starts.len(), desc.parts.len());
+                part.source_triangles.push(starts);
+            }
             if let Some(clusters) = shared {
                 let others: Vec<(u8, u16)> = clusters.iter().filter(|&&c| c != cluster).map(|&c| (bsp, c)).collect();
                 for instance in first..part.scene.instances.len() as u32 {
@@ -1856,4 +1921,46 @@ fn ce_cluster_group(
             Err(why) => builder.notes.push(format!("cluster {cluster}'s transparents: {why}")),
         }
     }
+}
+
+/// Two-sided water can be compiled as coincident front and back triangles.
+/// Metal may round their depth planes differently when the vertex order
+/// differs, causing the second additive pass to fail GE on some tiles.
+/// Keep both contributions and their own UVs and normals. Water disables
+/// face culling, so match the first triangle's position order exactly.
+fn align_water_triangles(indices: &mut [u32], position: impl Fn(u32) -> Option<[f32; 3]>) {
+    let mut orders = HashMap::new();
+    for triangle in indices.as_chunks_mut::<3>().0 {
+        let [Some(a), Some(b), Some(c)] = triangle.map(&position) else { continue };
+        let keys = [a, b, c].map(|p| p.map(f32::to_bits));
+        let mut sorted = keys;
+        sorted.sort_unstable();
+        if sorted[0] == sorted[1] || sorted[1] == sorted[2] {
+            continue;
+        }
+        let order = orders.entry(sorted).or_insert(keys);
+        *triangle = order.map(|point| triangle[keys.iter().position(|k| *k == point).expect("same three positions")]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn coincident_water_keeps_both_faces_and_their_vertex_attributes() {
+    let mut indices = [0, 1, 2, 3, 4, 5, 0, 1, 6];
+    let x = [0.0, 1.0, 2.0, 2.0, 1.0, 0.0, 2.0001];
+    align_water_triangles(&mut indices, |i| Some([x[i as usize], 0.0, 0.0]));
+    assert_eq!(indices, [0, 1, 2, 5, 4, 3, 0, 1, 6]);
+}
+
+#[cfg(test)]
+#[test]
+fn water_before_the_fog_comes_round_again_with_the_other_waters() {
+    let after_fog = Halo1ShaderFacts { shader_type: Halo1ShaderType::TransparentWater, ..Default::default() };
+    let before_fog = Halo1ShaderFacts { water_draw_before_fog: true, ..after_fog };
+    assert_eq!(transparent_slot(Some(&before_fog)), (IMMEDIATE, SortLayer::NORMAL));
+    let (pass, entry, layer) = late_water_depth(Some(&before_fog)).unwrap();
+    assert!(pass.depth.write);
+    assert_eq!((entry, layer), transparent_slot(Some(&after_fog)));
+    // Other shaders draw once.
+    assert!(late_water_depth(Some(&after_fog)).is_none() && late_water_depth(None).is_none());
 }

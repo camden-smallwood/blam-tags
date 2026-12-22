@@ -3,18 +3,19 @@
 //!
 //! With a visibility region the rules are the engine's (5-h3-visibility-sapien
 //! §A4, `c_visibility_collection`, MCC `0x180250E14`):
-//! - A visible cluster draws its whole mesh: its structure instances pass
-//!   without a volume test (MCC's per-part MOPP query only narrows what is
-//!   drawn, not the pixels).
-//! - An instance is reached through a visible cluster's instance buckets,
-//!   once a frame however many clusters list it; its world bounding sphere
-//!   is tested against **that cluster's** volumes, then faded; alpha 0 is
-//!   not drawn.
+//! - Reaching a cluster admits its structure mesh. The Halo 3/ODST game
+//!   frame uses the cluster's part MOPP to narrow its main-view passes.
+//! - In Halo 2 and Halo 3 a placed BSP instance is reached only through a
+//!   visible cluster's list. Its stored world bounding sphere is tested
+//!   against **that cluster's** volumes, then faded; alpha 0 is not drawn.
+//!   A successful instance is drawn once however many clusters list it.
 //! - An object is reached through a visible cluster's partition, sphere
-//!   against that cluster's volumes, then faded by its (ultimate parent's)
-//!   model fade. An object in no visible cluster is not drawn.
-//! - An instance a visible cluster lists `whole` (Halo 3's decal systems)
-//!   is drawn with no volume test, then faded.
+//!   against that cluster's volumes, then faded by its model fade (its
+//!   ultimate parent's in Halo 3 and ODST, `object_fades_from_itself`). An
+//!   object in no visible cluster is not drawn.
+//! - An instance a visible cluster lists `whole` (Halo 2, Halo 3 and Reach
+//!   decals), or a decal that belongs to that cluster (Halo CE's), is drawn
+//!   with no volume test, then faded. Halo 4 and H2AMP draw every decal.
 //! - The sky draws when any cluster is visible (the engine collects it
 //!   through the clusters' attached sky; the region given here is already
 //!   the active BSPs').
@@ -55,12 +56,13 @@
 use std::collections::HashMap;
 
 use crate::render::render_scene::Scene;
+use blam_tags::math::real_math::Aabb;
 use blam_tags::math::real_math::BoundingSphere;
 use blam_tags::math::real_math::Plane;
 use blam_tags::math::real_math::SphereTest;
 use blam_tags::math::real_math::sphere_test;
 use crate::render::render_instance::DrawableTags;
-use blam_sim::render::render_view::View;
+use blam_sim::render::render_view::{DepthConvention, View};
 
 /// One volume of a visible cluster: a convex pyramid from the eye through a
 /// portal, its planes facing out.
@@ -82,8 +84,9 @@ pub struct RegionCluster {
     /// The scene objects in its partition.
     pub objects: Vec<u32>,
     /// Scene instances drawn whenever the cluster is visible, with no
-    /// volume test: Halo 3's decal systems (`c_decal_system::submit`, MCC
-    /// halo3.dll `0x1801C0DEC`: any of the system's clusters visible).
+    /// volume test: Halo 3 and Reach decal systems (`c_decal_system::submit`, MCC
+    /// halo3.dll `0x1801C0DEC`: any of the system's clusters visible), and
+    /// Halo 2's decals (MCC Sapien `0x5E14B0` files one under each).
     pub whole: Vec<u32>,
 }
 
@@ -102,6 +105,45 @@ pub struct VisibleSet {
     pub objects: Vec<u32>,
 }
 
+struct ClipPlane {
+    outward: [f64; 4],
+    error: [f64; 4],
+}
+
+/// Homogeneous clipping for world-space geometry projected directly by the
+/// view matrix. In particular, this includes CE's oblique mirror plane.
+pub(crate) struct WorldClipVolume([ClipPlane; 6]);
+
+impl WorldClipVolume {
+    pub(crate) fn new(view: &View) -> Option<Self> {
+        let matrix = view.view_projection();
+        if view.depth != DepthConvention::Direct || !matrix.iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        let [x, y, z, w] = [0, 1, 2, 3].map(|row| matrix.map(|column| f64::from(column[row])));
+        Some(Self([(x, w), (x.map(|v| -v), w), (y, w), (y.map(|v| -v), w), (z, w), (z.map(|v| -v), [0.0; 4])].map(|(a, b)| {
+            let outward = std::array::from_fn(|i| a[i] - b[i]);
+            // Allow for f32 vertex dot products, including cancellation between clip rows.
+            let error = std::array::from_fn(|i| (a[i].abs() + b[i].abs()) * f64::from(32.0 * f32::EPSILON));
+            ClipPlane { outward, error }
+        })))
+    }
+
+    /// A box is definitely clipped only when its nearest point is outside
+    /// one plane, with room for rounding error.
+    pub(crate) fn excludes(&self, bounds: &Aabb) -> bool {
+        self.0.iter().any(|plane| {
+            let nearest = (0..3).map(|axis| {
+                let edge = if plane.outward[axis] < 0.0 { bounds.max[axis] } else { bounds.min[axis] };
+                plane.outward[axis] * f64::from(edge)
+            });
+            let distance = plane.outward[3] + nearest.sum::<f64>();
+            let margin = plane.error[3] + (0..3).map(|axis| plane.error[axis] * f64::from(bounds.min[axis].abs().max(bounds.max[axis].abs()))).sum::<f64>();
+            distance > margin
+        })
+    }
+}
+
 /// An instance's world bounding sphere: its mesh's sphere placed by its
 /// transform.
 pub fn instance_sphere(scene: &Scene, index: u32) -> Option<BoundingSphere> {
@@ -110,7 +152,7 @@ pub fn instance_sphere(scene: &Scene, index: u32) -> Option<BoundingSphere> {
     Some(mesh.local_sphere().transformed(&scene.placed(index)?))
 }
 
-fn seen_through(volumes: &[ClusterVolume], sphere: &BoundingSphere) -> bool {
+pub(crate) fn seen_through(volumes: &[ClusterVolume], sphere: &BoundingSphere) -> bool {
     volumes.is_empty() || volumes.iter().any(|volume| sphere_test(&volume.planes, sphere) != SphereTest::Outside)
 }
 
@@ -150,13 +192,53 @@ pub fn cull(scene: &Scene, view: &View, region: Option<&VisibilityRegionView>) -
 /// to frame while its mesh's bounds stay put (Halo 2's particle locations,
 /// [`Halo2Part::effect_sphere`](crate::render::views::render_player_view_halo2::Halo2Part::effect_sphere)).
 pub fn cull_with(scene: &Scene, view: &View, region: Option<&VisibilityRegionView>, live: &dyn Fn(u32) -> Option<BoundingSphere>) -> VisibleSet {
+    cull_with_buckets(scene, view, region, live, None, None)
+}
+
+/// Static membership lives as long as the loaded level's object partition.
+/// The ordered lists contain no view, transform, fade or visibility state.
+#[derive(Debug, Default)]
+struct WalkIndex {
+    by_cluster: HashMap<(u8, u16), Vec<u32>>,
+    sky: Vec<u32>,
+}
+
+impl WalkIndex {
+    fn build(scene: &Scene, bucket_only_origins: &[InstanceOrigin]) -> Self {
+        let mut out = Self::default();
+        for (index, instance) in scene.instances.iter().enumerate() {
+            if instance.tags.intersects(DrawableTags::RIG) {
+                continue;
+            }
+            if let Some(cluster) = instance.cluster {
+                // Halo 3 admits placed BSP meshes only through explicit buckets.
+                if !matches!(bucket_only_origins.get(index), Some(InstanceOrigin::Instance { .. })) {
+                    out.by_cluster.entry(cluster).or_default().push(index as u32);
+                }
+            } else if instance.tags.intersects(DrawableTags::SKY) {
+                out.sky.push(index as u32);
+            }
+        }
+        out
+    }
+}
+
+/// Decal draws, whichever pass draws them.
+const DECALS: DrawableTags = DrawableTags::DECAL.union(DrawableTags::DECAL_LIT).union(DrawableTags::DECAL_BUMP);
+
+fn cull_with_buckets(
+    scene: &Scene,
+    view: &View,
+    region: Option<&VisibilityRegionView>,
+    live: &dyn Fn(u32) -> Option<BoundingSphere>,
+    index: Option<&WalkIndex>,
+    membership: Option<&LevelMembership<'_>>,
+) -> VisibleSet {
     let sphere_of = |index: u32| live(index).or_else(|| instance_sphere(scene, index));
     let mut visible = VisibleSet::default();
-    let parents = ultimate_parents(scene);
     let object_alpha = |index: u32| {
         let object = &scene.objects[index as usize];
-        let fade = &scene.objects[parents[index as usize] as usize].fade;
-        fade.drawn(view, &object.sphere)
+        object.fade.drawn(view, &object.sphere)
     };
     let Some(region) = region else {
         let frustum = view.frustum();
@@ -183,15 +265,14 @@ pub fn cull_with(scene: &Scene, view: &View, region: Option<&VisibilityRegionVie
 
     // Instances that belong to a cluster: structure draws with it, others
     // are tested against its volumes.
-    let mut by_cluster: HashMap<(u8, u16), Vec<u32>> = HashMap::new();
-    for (index, instance) in scene.instances.iter().enumerate() {
-        if instance.tags.intersects(DrawableTags::RIG) {
-            continue;
+    let temporary;
+    let index = match index {
+        Some(index) => index,
+        None => {
+            temporary = WalkIndex::build(scene, &[]);
+            &temporary
         }
-        if let Some(cluster) = instance.cluster {
-            by_cluster.entry(cluster).or_default().push(index as u32);
-        }
-    }
+    };
     let mut marked = vec![false; scene.instances.len()];
     let mut object_marked = vec![false; scene.objects.len()];
     let mut add = |visible: &mut VisibleSet, index: u32, volumes: &[ClusterVolume]| {
@@ -214,13 +295,22 @@ pub fn cull_with(scene: &Scene, view: &View, region: Option<&VisibilityRegionVie
         }
     };
     for cluster in &region.clusters {
-        for &index in by_cluster.get(&cluster.cluster).into_iter().flatten() {
+        for &index in index.by_cluster.get(&cluster.cluster).into_iter().flatten() {
+            // Every decal of a rendered cluster draws, with no sphere test
+            // (Halo CE `rasterizer_decals_draw`, haloce_mcc tag_test
+            // `0x842B50`; Halo 2 MCC Sapien `0xA711E0`). Halo 4 and H2AMP
+            // draw those of every cluster (`draw_every_decal`).
+            let decal = scene.instances[index as usize].tags.intersects(DECALS);
+            add(&mut visible, index, if decal { &[][..] } else { cluster.volumes.as_slice() });
+        }
+        let (buckets, object_instances, whole) = membership.map_or_else(
+            || (cluster.instances.as_slice(), &[][..], cluster.whole.as_slice()),
+            |membership| membership.lists(cluster.cluster),
+        );
+        for &index in buckets.iter().chain(object_instances) {
             add(&mut visible, index, &cluster.volumes);
         }
-        for &index in &cluster.instances {
-            add(&mut visible, index, &cluster.volumes);
-        }
-        for &index in &cluster.whole {
+        for &index in whole {
             add(&mut visible, index, &[]);
         }
         for &index in &cluster.objects {
@@ -237,10 +327,8 @@ pub fn cull_with(scene: &Scene, view: &View, region: Option<&VisibilityRegionVie
         }
     }
     if !region.clusters.is_empty() {
-        for (index, instance) in scene.instances.iter().enumerate() {
-            if instance.tags.intersects(DrawableTags::SKY) && instance.cluster.is_none() {
-                add(&mut visible, index as u32, &[]);
-            }
+        for &sky in &index.sky {
+            add(&mut visible, sky, &[]);
         }
     }
     visible
@@ -340,6 +428,108 @@ mod tests {
         assert!(visible.instances.iter().all(|(_, a)| *a == 1.0));
     }
 
+    #[test]
+    fn halo2_and_halo3_walks_admit_placed_instances_only_through_their_buckets() {
+        let tags = DrawableTags::INSTANCE;
+        let mut scene = Scene {
+            meshes: vec![unit_mesh()],
+            instances: vec![
+                instance([10.0, 0.0, 0.0], tags, Some((0, 0))),
+                instance([10.0, 0.0, 0.0], tags, Some((0, 0))),
+                instance([10.0, 0.0, 0.0], tags, Some((0, 0))),
+                instance([10.0, 0.0, 0.0], tags, Some((0, 0))),
+                instance([10.0, 0.0, 0.0], tags, Some((0, 0))),
+            ],
+            ..Scene::default()
+        };
+        scene.instances[1].fade = FadeRange::halo3_instance((95, 45), (0, 0));
+        let origins = [
+            InstanceOrigin::Instance { bsp: 0, index: 0 },
+            InstanceOrigin::Instance { bsp: 0, index: 1 },
+            InstanceOrigin::Instance { bsp: 0, index: 2 },
+            InstanceOrigin::Instance { bsp: 0, index: 3 },
+            InstanceOrigin::Layer { layer: 0, pick: PickId::NONE },
+        ];
+        let positive_y = ClusterVolume { planes: vec![[0.0, -1.0, 0.0, 0.0]] };
+        let negative_y = ClusterVolume { planes: vec![[0.0, 1.0, 0.0, 0.0]] };
+        let region = VisibilityRegionView {
+            clusters: vec![
+                RegionCluster { cluster: (0, 0), volumes: vec![negative_y], instances: vec![2, 3], ..RegionCluster::default() },
+                RegionCluster { cluster: (0, 1), volumes: vec![positive_y.clone()], instances: vec![3, 1], ..RegionCluster::default() },
+                RegionCluster { cluster: (0, 2), volumes: vec![positive_y], instances: vec![1, 3], ..RegionCluster::default() },
+            ],
+        };
+        let stored_sphere = |index| {
+            assert_ne!(index, 0, "the unlisted placement never needs a sphere test");
+            (index < 4).then_some(BoundingSphere { center: [10.0, 10.0, 0.0], radius: 1.0 })
+        };
+        let view = view();
+        for family in [GameFamily::Halo2, GameFamily::Halo3] {
+            let index = WalkIndex::build(&scene, listed_only_origins(family, &origins));
+            let visible = cull_with_buckets(&scene, &view, Some(&region), &stored_sphere, Some(&index), None);
+            // 0 is unlisted; 2 only sees a volume outside its stored sphere.
+            // 3 fails in cluster 0 but is accepted in 1; neither 3 nor 1 repeats in 2.
+            // 4 is a layer, despite having the same drawable tag as the placements.
+            assert_eq!(ids(&visible), [4, 3, 1], "{family:?}");
+            assert!((0.5..0.6).contains(&visible.instances[2].1), "fade uses the ~72-pixel stored sphere");
+        }
+        // The control: the other games collect theirs elsewhere, so here an
+        // unlisted one is found by its own cluster.
+        for family in [GameFamily::Halo1, GameFamily::Reach, GameFamily::Halo4] {
+            let index = WalkIndex::build(&scene, listed_only_origins(family, &origins));
+            assert_eq!(index.by_cluster[&(0, 0)], [0, 1, 2, 3, 4], "{family:?}");
+        }
+        let all = cull(&scene, &view, None);
+        assert_eq!(ids(&all), [0, 1, 2, 3, 4], "all-clusters view uses the frustum");
+        assert_eq!(all.instances[1].1, 1.0, "the larger mesh sphere would be opaque");
+    }
+
+    #[test]
+    fn a_zero_fade_byte_drops_placed_instances_and_objects() {
+        let layer = InstanceOrigin::Layer { layer: 0, pick: PickId::NONE };
+        let origins = [
+            InstanceOrigin::Instance { bsp: 0, index: 0 },
+            InstanceOrigin::Instance { bsp: 0, index: 1 },
+            InstanceOrigin::Instance { bsp: 0, index: 2 },
+            layer,
+            InstanceOrigin::Cluster { bsp: 0, cluster: 0 },
+            layer,
+            layer,
+        ];
+        let at = |tags| instance([10.0, 0.0, 0.0], tags, None);
+        let scene = Scene {
+            // 3 is a decal; 5 and 6 are objects, and 7 one a live edit added
+            // after the level's own instances.
+            instances: vec![
+                at(DrawableTags::INSTANCE),
+                at(DrawableTags::INSTANCE),
+                at(DrawableTags::INSTANCE),
+                at(DrawableTags::DECAL),
+                at(DrawableTags::STRUCTURE),
+                at(DrawableTags::OBJECT),
+                at(DrawableTags::OBJECT),
+                at(DrawableTags::OBJECT),
+            ],
+            ..Scene::default()
+        };
+        let below_one = 0.5 / 255.0;
+        let byte_one = 1.5 / 255.0;
+        let walked = VisibleSet {
+            instances: vec![(0, below_one), (1, byte_one), (2, 0.0), (3, below_one), (4, 1.0), (5, below_one), (6, byte_one), (7, below_one)],
+            objects: vec![7],
+        };
+        for game in GameId::ALL {
+            let mut visible = walked.clone();
+            drop_zero_fades(game, &scene, &origins, &mut visible);
+            if matches!(game, GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp) {
+                assert_eq!(visible.instances, [(1, byte_one), (3, below_one), (4, 1.0), (6, byte_one)], "{game:?}");
+            } else {
+                assert_eq!(visible.instances, walked.instances, "{game:?} has rules of its own");
+            }
+            assert_eq!(visible.objects, [7]);
+        }
+    }
+
     /// The rig's instances are left to their own stages, with or without a
     /// region; the same instance tagged as an object is culled in (control).
     #[test]
@@ -360,27 +550,31 @@ mod tests {
     }
 
     #[test]
-    fn fades_drop_instances_and_attachments_fade_by_their_parent() {
+    fn fades_drop_instances_and_attachments_fade_by_what_their_fade_measures() {
         let mut scene = Scene { meshes: vec![unit_mesh()], ..Scene::default() };
         let mut faded = instance([500.0, 0.0, 0.0], DrawableTags::INSTANCE, None);
         faded.fade = FadeRange::transition(100.0);
         let mut half = instance([98.5, 0.0, 0.0], DrawableTags::INSTANCE, None);
         half.fade = FadeRange::transition(100.0);
         scene.instances = vec![faded, half];
-        // A parent with a 120/130 fade at 125 (alpha 0.5) and its child at
-        // 140, which its own fade would keep but its parent's drops.
+        // A parent with a 120/130 fade gone at 140, and what it carries at
+        // 80 (a LOD distance of 115 in this 90 degree view): one that fades by
+        // the parent's sphere (Halo 3), one by its own (Reach on).
+        let gone = [140.0, 0.0, 0.0];
+        let fade = FadeRange::halo3_object(120.0, 130.0);
+        let by_root = FadeRange { root: Some(BoundingSphere { center: gone, radius: 1.0 }), ..fade };
         scene.objects = vec![
-            object([125.0, 0.0, 0.0], FadeRange::halo3_object(120.0, 130.0), vec![ObjectId(1)]),
-            object([140.0, 0.0, 0.0], FadeRange::default(), Vec::new()),
-            object([140.0, 0.0, 0.0], FadeRange::default(), Vec::new()),
+            object(gone, fade, vec![ObjectId(1), ObjectId(2)]),
+            object([80.0, 0.0, 0.0], by_root, Vec::new()),
+            object([80.0, 0.0, 0.0], fade, Vec::new()),
         ];
         let visible = cull(&scene, &view(), None);
         assert_eq!(ids(&visible), vec![1]);
         assert!((visible.instances[0].1 - 0.5).abs() < 1e-3);
-        assert_eq!(visible.objects, vec![0, 2], "the attachment fades with its parent; the loose object stays");
+        assert_eq!(visible.objects, vec![2], "one goes with its parent; the other keeps its own");
     }
 
-    /// Halo 3's decal systems draw when a cluster lists them, whatever the
+    /// A decal system draws when a cluster lists it, whatever the
     /// cluster's volumes (`c_decal_system::submit`); the same instance in
     /// the cluster's buckets is held to the volume (the control).
     #[test]
@@ -399,6 +593,49 @@ mod tests {
         };
         assert_eq!(ids(&cull(&scene, &view(), Some(&listed(true)))), vec![0]);
         assert!(ids(&cull(&scene, &view(), Some(&listed(false)))).is_empty(), "the control: a bucket instance outside the volume");
+    }
+
+    /// A decal draws with the cluster it belongs to, wherever that cluster's
+    /// volumes are; anything else of the cluster's is held to them.
+    #[test]
+    fn a_clusters_own_decals_skip_the_volume_test() {
+        let narrow = ClusterVolume { planes: vec![[0.0, 1.0, 0.0, 2.0], [0.0, -1.0, 0.0, 2.0]] };
+        let region = VisibilityRegionView {
+            clusters: vec![RegionCluster { cluster: (0, 0), volumes: vec![narrow], ..RegionCluster::default() }],
+        };
+        for (tags, cluster, drawn) in [
+            (DrawableTags::DECAL, 0, true),
+            (DrawableTags::DECAL_LIT, 0, true),
+            (DrawableTags::DECAL_BUMP, 0, true),
+            (DrawableTags::DECAL, 1, false),
+            (DrawableTags::OBJECT, 0, false),
+        ] {
+            let instances = vec![instance([10.0, 8.0, 0.0], tags, Some((0, cluster)))];
+            let scene = Scene { meshes: vec![unit_mesh()], instances, ..Scene::default() };
+            assert_eq!(!ids(&cull(&scene, &view(), Some(&region))).is_empty(), drawn, "{tags:?} of cluster {cluster}");
+        }
+    }
+
+    /// A decorator block is tested by its baked sphere, not the box of its
+    /// expanded mesh; what is no block keeps its own (the control).
+    #[test]
+    fn decorator_blocks_are_tested_by_their_baked_sphere() {
+        use crate::decorators::{decorators_halo4, decorators_reach};
+        let narrow = ClusterVolume { planes: vec![[0.0, 1.0, 0.0, 2.0], [0.0, -1.0, 0.0, 2.0]] };
+        let region = VisibilityRegionView {
+            clusters: vec![RegionCluster { cluster: (0, 0), volumes: vec![narrow], ..RegionCluster::default() }],
+        };
+        // Blocks 0 and 1 stand outside the volume with their meshes' boxes
+        // reaching in; only block 1's sphere does.
+        let spheres = [BoundingSphere { center: [10.0, 3.5, 0.0], radius: 0.5 }, BoundingSphere { center: [10.0, 3.5, 0.0], radius: 2.0 }];
+        for kind in [decorators_reach::DECORATOR_PICK_KIND, decorators_halo4::DECORATOR_PICK_KIND] {
+            let block = |k: u32| Instance { pick: PickId::new(kind, k), ..instance([10.0, 3.5, 0.0], DrawableTags::DECORATOR, Some((0, 0))) };
+            let other = instance([10.0, 3.5, 0.0], DrawableTags::OBJECT, Some((0, 0)));
+            let scene = Scene { meshes: vec![unit_mesh()], instances: vec![block(0), block(1), other], ..Scene::default() };
+            assert_eq!(ids(&cull(&scene, &view(), Some(&region))), [0, 1, 2], "by the meshes' boxes");
+            let by_block = cull_with(&scene, &view(), Some(&region), &|i| decorator_block_sphere(&scene, &spheres, i));
+            assert_eq!(ids(&by_block), [1, 2]);
+        }
     }
 
     #[test]
@@ -430,6 +667,12 @@ mod tests {
         let visible = cull(&scene, &view(), Some(&region));
         assert_eq!(ids(&visible), vec![0, 2, 4, 6], "instance 2 once, 4 through cluster 2, 3 and 5 not, the sky");
         assert_eq!(visible.objects, vec![0], "object 1 is outside the volume, object 2 in no partition");
+        let index = WalkIndex::build(&scene, &[]);
+        let cached = cull_with_buckets(&scene, &view(), Some(&region), &|_| None, Some(&index), None);
+        assert_eq!(cached.instances, visible.instances);
+        assert_eq!(cached.objects, visible.objects);
+        let moved = cull_with_buckets(&scene, &view(), Some(&region), &|i| (i == 3).then_some(BoundingSphere { center: [10.0, 0.0, 0.0], radius: 1.0 }), Some(&index), None);
+        assert_eq!(ids(&moved), vec![0, 2, 3, 4, 6], "the index never caches dynamic sphere tests");
         // No visible cluster: nothing, not even the sky.
         let empty = cull(&scene, &view(), Some(&VisibilityRegionView::default()));
         assert!(empty.instances.is_empty() && empty.objects.is_empty());
@@ -441,8 +684,9 @@ use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 use blam_sim::camera::flying_camera::{FLYING_CAMERA_FOV_Y, FLYING_CAMERA_NEAR, FlyingCamera};
-use blam_sim::game::game_time::STILL_TIME;
+use blam_sim::objects::light_locations::LightPartition;
 use blam_sim::physics::collisions::LeafLocator;
+use blam_sim::scenario::scenario_constants::BspIndex;
 use blam_sim::scenario::scenario_zone_state::Level;
 use blam_sim::structures::cluster_partitions::{
     ObjectGroup, ObjectLocationRetry, ObjectPartition, engine_point, merge_spheres,
@@ -453,12 +697,14 @@ use blam_sim::visibility::visibility_collection::{CameraClusterState, PortalGrap
 use blam_sim::visibility::visibility_doors_level::LevelDoors;
 use blam_sim::visibility::visibility_portal_activation::PortalActivity;
 use blam_sim::visibility::visibility_portal_traversal::visibility_build_region;
+pub use blam_sim::visibility::visibility_portal_traversal_halo1::{CeClusterHit, CeVisibility};
 use blam_sim::visibility::visibility_projections_and_volumes::VisibilityProjection;
-use blam_tags::game::GameId;
+use blam_tags::game::{GameFamily, GameId};
 use blam_tags::math::RealVector3d;
 
 use crate::render::render_picking::Picked as PickedKind;
-use crate::render::render_structure::LevelScene;
+use crate::render::render_structure::{InstanceOrigin, LevelScene};
+use crate::render::render_visibility_publish::{SceneEdits, ShownScene, publish_visible};
 
 /// The camera's vertical field of view (B-2's default when unset).
 pub fn fov_y(camera: &FlyingCamera) -> f32 {
@@ -531,14 +777,14 @@ pub fn visible_level(
     all_clusters: bool,
     state: &mut CameraClusterState,
 ) -> VisibleLevel {
-    let mut visible = walk_level(level, scene, camera, size, all_clusters, state);
+    let (mut visible, ce_visibility) = walk_level(level, scene, camera, size, all_clusters, state);
+    drop_zero_fades(level.scenario.game, &scene.scene, &scene.origins, &mut visible.visible);
     // Reach's rain follows the camera: its drops join every visible set.
     if let Some(reach) = &scene.reach {
         visible.visible.instances.retain(|(i, _)| !reach.rain.iter().any(|(r, _)| r == i));
         visible.visible.instances.extend(reach.rain.iter().copied());
     }
     if let Some(halo2) = &scene.halo2 {
-        halo2.set_frame_view(camera.view(size), visible.start, all_clusters);
         // H2-FX-AUDIT: `expensive visibility` systems are drawn wherever the
         // view sees them, not by cluster: `particle_system::submit` (H2 MCC
         // tool `sub_815E80`) tests the location's bounding sphere against the
@@ -550,18 +796,10 @@ pub fn visible_level(
                 visible.visible.instances.push((instance, 1.0));
             }
         }
-        // The lightmap shadows collect what the walk keeps
-        // (`visibility_collection_collect_objects_and_lights`).
-        halo2.shadows.set_visible(Some(visible.visible.instances.iter().map(|&(i, _)| i).collect()));
     }
     if let Some(ce) = &scene.ce {
         ce.update(level, &camera.view(size));
-        // The objects rendered, which alone cast shadows (`CeLevelView::set_rendered_objects`).
-        let rendered = visible.visible.instances.iter().filter_map(|&(i, _)| match scene.scene.instances[i as usize].pick.decode() {
-            PickedKind::Object(object) => Some(object),
-            _ => None,
-        });
-        ce.view.set_rendered_objects(Some(Arc::new(rendered.collect())));
+        ce.set_visibility(ce_visibility);
     }
     if let Some(reach) = &scene.reach {
         reach.set_frame_view(camera.view(size));
@@ -574,7 +812,6 @@ pub fn visible_level(
         reach.add_frame_drawables(&mut visible.visible);
         // Only the view's `skies[0]` draws (`expand_sky_object_into_real_object`).
         reach.keep_visible_sky(level, &mut visible.visible, &visible.clusters);
-        reach.set_frame_visible(&visible.visible);
         reach.set_frame_clusters((!all_clusters).then(|| visible.clusters.iter().map(|c| (c.bsp, c.cluster)).collect()));
     }
     if let Some(halo4) = &scene.halo4 {
@@ -603,27 +840,44 @@ pub fn visible_level(
         halo3.frame.add_effects(&mut visible.visible, &halo3.state);
         if let Some(odst) = &halo3.odst {
             // ODST's camera fx (the vision overlay first while VISR shows,
-            // no palette bloom override), and the culled set the fade
-            // stages split.
+            // no palette bloom override).
             use crate::render::views::render_player_view_odst::odst_view_camera_fx;
             let overlay = odst.overlay.as_ref().filter(|_| odst.visr_shown() && odst.visr.as_ref().is_some_and(|v| v.overlays_camera_fx()));
             halo3.state.set_camera_fx(odst_view_camera_fx(&halo3.state, visible.start, overlay));
-            if let Ok(mut held) = odst.visible.write() {
-                *held = Some(visible.visible.clone());
-            }
         }
         let view = camera.view(size);
-        // H3-SCREENFX: the area screen effects the view stands in, into its
-        // camera fx (`screen_effect_sample`, then `setup_camera_fx_parameters`'
-        // boost and `postprocess_player_view`'s colouring), on the level's clock.
-        if let Some(screen) = halo3.frame.effects.as_ref().and_then(|effects| effects.screen.as_ref()) {
-            let fx = halo3.state.view().camera_fx;
-            halo3.state.set_camera_fx(screen.apply(fx, &view, STILL_TIME + halo3.state.frame_time()));
-        }
         halo3.state.set_frame_view(view);
         halo3.frame.update(&halo3.state, &view);
     }
+    // The level as it loaded, nothing hidden: an editor publishes its own
+    // corrections over this.
+    let loaded = ShownScene { scene: &scene.scene, edits: &SceneEdits::default(), hidden: &[] };
+    publish_visible(level, scene, loaded, &mut visible, camera.view(size), all_clusters);
     visible
+}
+
+/// Leave out the placed instances and objects of a Halo 3, ODST, Halo 4 or
+/// H2AMP level whose fade byte is zero, which the float alpha can miss by up
+/// to 1/255. The lowest dither level would still draw a pixel of them here
+/// and there.
+///
+/// An instance part returns before any draw (halo3_sapien `0x1407F4F00`,
+/// ODST atlas_tag_test `0x1409403D0`), its sorted transparents by the same
+/// function (`0x1407F59F0`, `0x140940CD0`). An object is collected only with
+/// a model alpha byte above zero. Halo 4 and H2AMP skip the instance (Halo 4
+/// Sapien `0x140C30D50`, H2AMP Sapien `0x140C39A50`) and the object
+/// (`0x140C7C6A0`, `0x140C7AD10`) before their parts. Call it again on
+/// instances put back into the set after the walk.
+pub fn drop_zero_fades(game: GameId, scene: &Scene, origins: &[InstanceOrigin], visible: &mut VisibleSet) {
+    use crate::rasterizer::rasterizer_stipple_odst::fade_byte;
+    if !matches!(game, GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp) {
+        return;
+    }
+    let fades = |id: usize| {
+        matches!(origins.get(id), Some(InstanceOrigin::Instance { .. }))
+            || scene.instances.get(id).is_some_and(|instance| instance.tags.intersects(DrawableTags::OBJECT))
+    };
+    visible.instances.retain(|&(id, alpha)| fade_byte(alpha) != 0 || !fades(id as usize));
 }
 
 fn walk_level(
@@ -633,16 +887,25 @@ fn walk_level(
     size: [u32; 2],
     all_clusters: bool,
     state: &mut CameraClusterState,
-) -> VisibleLevel {
+) -> (VisibleLevel, Option<CeVisibility>) {
     let view = camera.view(size);
     let start = starting_cluster(&level.collision, &level.portals, level.active, camera.position, state);
+    if let Some(reach) = &scene.reach {
+        *reach.frame_imposters.lock().unwrap() = None;
+    }
+    if let Some(halo4) = &scene.halo4 && (all_clusters || start.is_none()) {
+        halo4.collect_instance_visibility(&view, None);
+    }
+    if let Some(halo3) = &scene.halo3 && (all_clusters || start.is_none()) {
+        halo3.cluster_parts.update(None);
+    }
     if all_clusters {
         let clusters = scene
             .cluster_counts
             .iter()
             .flat_map(|&(bsp, count)| (0..count).map(move |cluster| ClusterReference { bsp, cluster }))
             .collect();
-        let mut visible = cull_with(&scene.scene, &view, None, &|index| live_sphere(scene, index));
+        let mut visible = cull_with(&scene.scene, &view, None, &|index| live_sphere(level, scene, index));
         // Reach: each cluster's instances (by their own cluster), then its
         // structure, as `DrawOrder::ClusterTwoPass` reads the list.
         if scene.reach.as_ref().is_some_and(|reach| reach.instance_order.is_some()) {
@@ -651,39 +914,163 @@ fn walk_level(
             crate::render::render_visibility_reach::ReachInstanceOrder::arrange(&scene.scene, &mut visible, &own, &order);
         }
         halo3_shadow_collection_of(level, scene, None);
-        return VisibleLevel { visible, clusters, start, overflowed: false };
+        light_collection_of(scene, None);
+        flare_region_of(level, scene, &view, start, None);
+        return (VisibleLevel { visible, clusters, start, overflowed: false }, None);
     }
     let Some(start) = start else {
         halo3_shadow_collection_of(level, scene, Some(&VisibilityRegionView::default()));
-        return VisibleLevel::default();
+        light_collection_of(scene, Some(&VisibilityRegionView::default()));
+        flare_region_of(level, scene, &view, None, Some(&VisibilityRegionView::default()));
+        return (VisibleLevel::default(), scene.ce.as_ref().map(|_| CeVisibility::default()));
     };
-    let region = walk_region(level, scene, camera, size, start);
-    let region_view = region_view(&region, scene, scene.walk.objects(level, &scene.scene));
+    let (projection, ce_far) = level_walk_projection(scene, camera, &view, start);
+    let region = walk_region_projected(level, scene, &projection, start);
+    let ce_visibility = ce_far.map(|z_far| CeVisibility::from_region(&region, &projection, z_far));
+    let objects = scene.walk.objects(level, &scene.scene);
+    // The shadow and cluster-part collectors read only keys and volumes.
+    // For culling, borrow the existing lists instead of copying them into
+    // the per-frame region, in bucket, object, then whole-instance order.
+    let membership = LevelMembership { scene, objects };
+    let copy_membership = crate::render::render::frame_caches_off("campaign_plan");
+    let region_view = build_region_view(&region, copy_membership.then_some(&membership));
+    let borrowed = (!copy_membership).then_some(&membership);
     halo3_shadow_collection_of(level, scene, Some(&region_view));
-    let mut visible = cull_with(&scene.scene, &view, Some(&region_view), &|index| live_sphere(scene, index));
+    light_collection_of(scene, Some(&region_view));
+    flare_region_of(level, scene, &view, Some(start), Some(&region_view));
+    let halo3 = level.scenario.family == GameFamily::Halo3;
+    let index = scene.walk.index.get_or_init(|| WalkIndex::build(&scene.scene, listed_only_origins(level.scenario.family, &scene.origins)));
+    let mut visible = if halo3 {
+        if let Some(halo3) = &scene.halo3 {
+            halo3.cluster_parts.update(Some(&region_view));
+        }
+        cull_with_buckets(&scene.scene, &view, Some(&region_view), &|index| halo3_placement_sphere(level, scene, index), Some(index), borrowed)
+    } else if let Some(spheres) = decorator_block_spheres(scene) && !crate::render::render::frame_caches_off("block_spheres") {
+        // render_decorators tests the baked block against the cluster's
+        // portal volumes (Halo 4 Sapien 0x140BED7A0). The padded mesh box is
+        // for editing/All Clusters.
+        cull_with_buckets(&scene.scene, &view, Some(&region_view), &|i| decorator_block_sphere(&scene.scene, spheres, i), Some(index), borrowed)
+    } else {
+        cull_with_buckets(&scene.scene, &view, Some(&region_view), &|index| live_sphere(level, scene, index), Some(index), borrowed)
+    };
+    if let Some(halo4) = &scene.halo4 {
+        halo4.collect_instance_visibility(&view, Some((&region, &mut visible)));
+    }
     // Reach: instanced geometry in the order the game collects it (the
     // static lighting's `ClusterTwoPass` keeps it; `games::reach::instance_order`).
     #[cfg(test)]
     let arranged = !crate::render::render::OWN_CLUSTER_KEYS.with(std::cell::Cell::get);
     #[cfg(not(test))]
     let arranged = true;
-    if arranged && let Some(order) = scene.reach.as_ref().and_then(|reach| reach.instance_order.as_deref()) {
-        let collected = order.collect_by_cluster(&region, &view);
+    if arranged && let Some(reach) = &scene.reach && let Some(order) = reach.instance_order.as_deref() {
+        let mut imposters = crate::render::render_visibility_reach::CollectedImposters::default();
+        let collected = order.collect_meshes(&region, &view, Some((&scene.scene, &mut visible, &mut imposters)));
+        *reach.frame_imposters.lock().unwrap() = Some((view, imposters));
         let clusters: Vec<(u8, u16)> = region.clusters.iter().map(|c| (c.cluster.bsp, c.cluster.cluster)).collect();
         crate::render::render_visibility_reach::ReachInstanceOrder::arrange(&scene.scene, &mut visible, &collected, &clusters);
     }
-    VisibleLevel {
+    let visible = VisibleLevel {
         visible,
         clusters: region.clusters.iter().map(|c| c.cluster).collect(),
         start: Some(start),
         overflowed: region.overflowed,
+    };
+    (visible, ce_visibility)
+}
+
+/// The baked decorator blocks' spheres of a Reach or Halo 4 level. H2AMP
+/// draws no placed decorators, so its list is empty.
+fn decorator_block_spheres(scene: &LevelScene) -> Option<&[BoundingSphere]> {
+    let reach = scene.reach.as_ref().map(|reach| reach.decorator_spheres.as_slice());
+    reach.or_else(|| scene.halo4.as_ref().map(|halo4| halo4.decorator_spheres.as_slice()))
+}
+
+/// The sphere of the decorator block instance `index` draws; `None` for what
+/// is no block.
+fn decorator_block_sphere(scene: &Scene, spheres: &[BoundingSphere], index: u32) -> Option<BoundingSphere> {
+    use crate::decorators::decorators_reach::DECORATOR_PICK_KIND;
+    let instance = scene.instances.get(index as usize)?;
+    match instance.pick.decode() {
+        PickedKind::Other(DECORATOR_PICK_KIND, block) if instance.tags == DrawableTags::DECORATOR => spheres.get(block as usize).copied(),
+        _ => None,
     }
 }
 
-/// An instance's sphere this frame where it moves while its mesh's bounds
-/// stay put: Halo 2's particle locations ([`Halo2Part::effect_sphere`](crate::render::views::render_player_view_halo2::Halo2Part::effect_sphere)).
-fn live_sphere(scene: &LevelScene, index: u32) -> Option<BoundingSphere> {
-    scene.halo2.as_ref()?.effect_sphere(index)
+/// The origins of the placed structure instances that draw only from the list
+/// of a cluster the walk reached, so one no cluster lists never draws: Halo
+/// 2's (MCC Sapien `0x671BE0`, `cluster+172`) and Halo 3's. The games after
+/// them collect their own.
+fn listed_only_origins(family: GameFamily, origins: &[InstanceOrigin]) -> &[InstanceOrigin] {
+    if matches!(family, GameFamily::Halo2 | GameFamily::Halo3) { origins } else { &[] }
+}
+
+/// The sphere Halo 2 tests in place of an instance's mesh box: a particle
+/// location's where it is this frame ([`Halo2Part::effect_sphere`](crate::render::views::render_player_view_halo2::Halo2Part::effect_sphere)),
+/// and a placed structure instance's own, against the cluster's volumes (MCC
+/// Sapien `0x671BE0`, its `+60` and `+72`).
+fn live_sphere(level: &Level, scene: &LevelScene, index: u32) -> Option<BoundingSphere> {
+    let halo2 = scene.halo2.as_ref()?;
+    halo2.effect_sphere(index).or_else(|| match scene.origins.get(index as usize) {
+        Some(&InstanceOrigin::Instance { bsp, index: placement }) => placed_sphere(level, bsp, placement),
+        _ => None,
+    })
+}
+
+/// Halo 3 MCC `0x180250E14` uses the world sphere from the placement for
+/// both the bucket's volume test and projected instance fade. Decorator
+/// groups use their own sphere for the cluster volume test.
+fn halo3_placement_sphere(level: &Level, scene: &LevelScene, index: u32) -> Option<BoundingSphere> {
+    match scene.origins.get(index as usize) {
+        Some(&InstanceOrigin::Instance { bsp, index: placement }) => placed_sphere(level, bsp, placement),
+        _ => crate::decorators::decorators::halo3_decorator_sphere(&scene.scene, index),
+    }
+}
+
+/// The world sphere kept with a BSP's placed structure instance.
+fn placed_sphere(level: &Level, bsp: BspIndex, placement: u16) -> Option<BoundingSphere> {
+    let bsp = level.bsps.iter().find(|entry| entry.index == bsp)?;
+    let placement = bsp.structure.instances.get(usize::from(placement))?;
+    Some(BoundingSphere { center: [placement.world_sphere_center.x, placement.world_sphere_center.y, placement.world_sphere_center.z], radius: placement.world_sphere_radius })
+}
+
+/// Halo 2, Halo 4 and H2AMP: hand the level's flares the clusters `view`'s
+/// walk reached (`None`: every cluster shown), which collect the objects and
+/// lights whose flares it submits; and Halo 2's dynamic lights, collected by
+/// the same walk. `camera` is the camera's cluster, whose PVS shows Halo 4's
+/// and H2AMP's effects.
+fn flare_region_of(level: &Level, scene: &LevelScene, view: &View, camera: Option<ClusterReference>, region: Option<&VisibilityRegionView>) {
+    if let Some(halo2) = &scene.halo2 {
+        halo2.collect(region);
+    }
+    if let Some(flares) = scene.halo4.as_ref().and_then(|halo4| halo4.flares.as_ref()) {
+        flares.set_region(level, view, camera, region);
+    }
+}
+
+/// Collect the level's lights from the clusters the walk reached (`None`:
+/// every cluster shown): the lights a view picks its nearest or most
+/// important from (`visibility_collection_collect_objects_and_lights`).
+fn light_collection_of(scene: &LevelScene, region: Option<&VisibilityRegionView>) {
+    if let Some(rig) = scene.halo3.as_ref().and_then(|halo3| halo3.rig.as_ref()) {
+        collect_lights(&rig.shown.or(rig).lights.partition, region);
+    }
+    if let Some(lighting) = scene.reach.as_ref().and_then(|reach| reach.lighting.as_ref()) {
+        lighting.shown.or(lighting).light_partitions().into_iter().for_each(|lights| collect_lights(lights, region));
+    }
+    if let Some(halo4) = &scene.halo4 {
+        collect_lights(&halo4.light_lists, region);
+        // An edited object's lights are in lists of their own.
+        if let Some(edited) = halo4.edited.get() {
+            collect_lights(&edited.moved_lists, region);
+        }
+    }
+}
+
+/// Collect `lights` from `region`'s clusters (`None`: every cluster shown),
+/// each light by the volumes of a cluster that lists it.
+pub fn collect_lights(lights: &LightPartition, region: Option<&VisibilityRegionView>) {
+    let clusters: Option<Vec<(u8, u16)>> = region.map(|region| region.clusters.iter().map(|cluster| cluster.cluster).collect());
+    lights.collect(clusters.as_deref(), &|at, sphere| region.is_some_and(|region| seen_through(&region.clusters[at].volumes, sphere)));
 }
 
 /// Halo 3 and ODST: hand the level state the root casters the camera's
@@ -696,10 +1083,15 @@ fn halo3_shadow_collection_of(level: &Level, scene: &LevelScene, region: Option<
     use crate::render::render_instance::PickId;
     let Some(halo3) = &scene.halo3 else { return };
     let Some(rig) = &halo3.rig else { return };
+    // An edited caster is found where the edit put it.
+    let rig = rig.shown.or(rig);
     let collected = region.map(|region| {
         let mut by_object: HashMap<u32, Vec<(u8, u16)>> = HashMap::new();
-        for (&key, instances) in &scene.walk.objects(level, &scene.scene).clusters {
-            for &i in instances {
+        let partition = scene.walk.objects(level, &scene.scene);
+        // MCC 0x180252100 traverses only the walked cluster partitions.
+        for cluster in &region.clusters {
+            let key = cluster.cluster;
+            for &i in partition.clusters.get(&key).into_iter().flatten() {
                 if let PickedKind::Object(object) = scene.scene.instances[i as usize].pick.decode() {
                     let clusters = by_object.entry(object).or_default();
                     if !clusters.contains(&key) {
@@ -708,10 +1100,17 @@ fn halo3_shadow_collection_of(level: &Level, scene: &LevelScene, region: Option<
                 }
             }
         }
+        if by_object.is_empty() && rig.casters.is_empty() {
+            return Arc::from([]);
+        }
         let bounds = crate::render::render_objects::AttachedBounds::of(&scene.scene);
         let listed = |object: u32| {
+            if let Some(edited) = rig.casters.get(&object) {
+                return Some(edited.clone());
+            }
+            let clusters = by_object.get(&object)?;
             let (_, sphere, _) = bounds.root_of(&scene.scene, PickId::object(object))?;
-            Some((sphere, by_object.get(&object).cloned().unwrap_or_default()))
+            Some((sphere, clusters.clone()))
         };
         Arc::from(halo3_shadow_collection(&rig.objects, &region.clusters, &listed))
     });
@@ -721,9 +1120,29 @@ fn halo3_shadow_collection_of(level: &Level, scene: &LevelScene, region: Option<
 /// The portal walk's region from `camera` in a `size` pixel view, starting
 /// in `start`, across the portals the level's doors leave open.
 pub fn walk_region(level: &Level, scene: &LevelScene, camera: &FlyingCamera, size: [u32; 2], start: ClusterReference) -> VisibilityRegion {
+    let (projection, _) = level_walk_projection(scene, camera, &camera.view(size), start);
+    walk_region_projected(level, scene, &projection, start)
+}
+
+fn walk_region_projected(level: &Level, scene: &LevelScene, projection: &VisibilityProjection, start: ClusterReference) -> VisibilityRegion {
     let rules = VisibilityRules::for_family(level.scenario.family);
     let activity = scene.walk.activity(&level.portals);
-    visibility_build_region(&level.portals, &rules, &walk_projection(camera, size), start, &activity)
+    visibility_build_region(&level.portals, &rules, projection, start, &activity)
+}
+
+fn level_walk_projection(scene: &LevelScene, camera: &FlyingCamera, view: &View, start: ClusterReference) -> (VisibilityProjection, Option<f32>) {
+    use crate::render::views::render_player_view_halo1::CE_Z_FAR;
+
+    let mut projection = walk_projection(camera, view.size);
+    let Some(ce) = &scene.ce else { return (projection, None) };
+    let assembly = &ce.view.assembly;
+    let z_far = assembly.view_fog(Some(start), view.position, view.forward, projection.z_near, CE_Z_FAR).z_far;
+    // `traverse_cluster` (MCC 0x896530) skips the portal far test only
+    // when the starting cluster's sky has a model.
+    if !assembly.visible_sky(start).is_some_and(|sky| sky.model.is_some()) {
+        projection.z_far = Some(z_far);
+    }
+    (projection, Some(z_far))
 }
 
 /// The walk's region as B-2's `cull` reads it: each reached cluster with
@@ -731,16 +1150,40 @@ pub fn walk_region(level: &Level, scene: &LevelScene, camera: &FlyingCamera, siz
 /// `visibility_volume_test_sphere`'s), the placed instances its buckets
 /// list, and the object instances its partition holds.
 pub fn region_view(region: &VisibilityRegion, scene: &LevelScene, objects: &ObjectPartition) -> VisibilityRegionView {
+    build_region_view(region, Some(&LevelMembership { scene, objects }))
+}
+
+struct LevelMembership<'a> {
+    scene: &'a LevelScene,
+    objects: &'a ObjectPartition,
+}
+
+impl LevelMembership<'_> {
+    fn lists(&self, key: (u8, u16)) -> (&[u32], &[u32], &[u32]) {
+        let buckets = self.scene.bucket_instances.get(&key).map_or(&[][..], Vec::as_slice);
+        let objects = self.objects.clusters.get(&key).map_or(&[][..], Vec::as_slice);
+        // Decal systems are submitted when any listing cluster is visible.
+        let whole = self.scene.halo3.as_ref().and_then(|h| h.whole_instances.get(&key))
+            .or_else(|| self.scene.reach.as_ref()?.instance_order.as_ref()?.decal_clusters.get(&key))
+            .or_else(|| self.scene.halo2.as_ref()?.decal_clusters.get(&key))
+            .map_or(&[][..], Vec::as_slice);
+        (buckets, objects, whole)
+    }
+}
+
+fn build_region_view(region: &VisibilityRegion, membership: Option<&LevelMembership<'_>>) -> VisibilityRegionView {
     VisibilityRegionView {
         clusters: region
             .clusters
             .iter()
             .map(|reached| {
                 let key = (reached.cluster.bsp, reached.cluster.cluster);
-                let mut instances = scene.bucket_instances.get(&key).cloned().unwrap_or_default();
-                if let Some(listed) = objects.clusters.get(&key) {
-                    instances.extend_from_slice(listed);
-                }
+                let (instances, whole) = membership.map_or_else(Default::default, |membership| {
+                    let (buckets, objects, whole) = membership.lists(key);
+                    let mut instances = buckets.to_vec();
+                    instances.extend_from_slice(objects);
+                    (instances, whole.to_vec())
+                });
                 RegionCluster {
                     cluster: key,
                     volumes: region
@@ -752,9 +1195,7 @@ pub fn region_view(region: &VisibilityRegion, scene: &LevelScene, objects: &Obje
                     // The scene's own object list is unused: objects are
                     // drawn as instances tagged `OBJECT` (above).
                     objects: Vec::new(),
-                    // Halo 3's decal systems, drawn whole when any of their
-                    // clusters is visible (`games::halo3::decals`).
-                    whole: scene.halo3.as_ref().and_then(|h| h.whole_instances.get(&key).cloned()).unwrap_or_default(),
+                    whole,
                 }
             })
             .collect(),
@@ -770,18 +1211,19 @@ pub struct LevelWalk {
     /// The object partition, built at the first walk (the scene's objects
     /// do not move in the still view).
     objects: OnceLock<ObjectPartition>,
+    index: OnceLock<WalkIndex>,
 }
 
 impl LevelWalk {
     /// A walk with the level's door state.
     pub fn with_doors(doors: LevelDoors) -> Self {
-        LevelWalk { doors: Some(doors), objects: OnceLock::new() }
+        LevelWalk { doors: Some(doors), ..Self::default() }
     }
 
     /// A walk with its object partition already built.
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_objects(doors: Option<LevelDoors>, objects: ObjectPartition) -> Self {
-        LevelWalk { doors, objects: OnceLock::from(objects) }
+        LevelWalk { doors, objects: OnceLock::from(objects), ..Self::default() }
     }
 
     /// The portals the walk may cross.
@@ -809,9 +1251,10 @@ pub fn level_object_partition(level: &Level, scene: &Scene) -> ObjectPartition {
     let contact = |centre: [f32; 3], radius: f32| {
         blam_sim::objects::objects::sphere_contact_cluster(&level.collision, level.active, centre, radius)
     };
+    let retry = ObjectLocationRetry::for_game(level.scenario.game);
     partition_objects(
         scene,
-        ObjectLocationRetry::for_game(level.scenario.game),
+        retry,
         // Halo 3's `object_new` (MCC Sapien `0x14094F080`) looks for the
         // first location before the reconnect's retry. Halo 4 and H2AMP do
         // the same: `object_new` (360 `midnight_tag_debug` X 0x84A2C430,
@@ -837,8 +1280,11 @@ pub fn level_object_partition(level: &Level, scene: &Scene) -> ObjectPartition {
         // `surface_leaf_indices[0]`), then the position (+68). So
         // 45_aftship's hall doors, centred just outside the hull, are found
         // from the hull their spheres touch.
-        matches!(level.scenario.game, GameId::Halo3 | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp)
-            .then_some(&contact as &dyn Fn([f32; 3], f32) -> Option<ClusterReference>),
+        // ODST the same: `object_new` (MCC Sapien 0x1409EA890) calls
+        // `object_find_initial_location` (0x1409E6A30: the centre +44, then
+        // `object_placement_find_initial_location` 0x1409FB400, then the
+        // position +80).
+        retry.finds_by_contact().then_some(&contact as &dyn Fn([f32; 3], f32) -> Option<ClusterReference>),
         &|p| level.collision.cluster_at(level.active, engine_point(p)),
         &|start, centre, radius, max| structure_clusters_in_sphere(&level.portals, start, engine_point(centre), radius, max),
     )
@@ -1065,13 +1511,13 @@ mod tests_level {
         assert_eq!(listed(&q, 0), vec![0]);
     }
 
-    /// Halo 2 locates an object whose sphere centre is in no cluster from
-    /// its position (cyclotron's elevator: the model's sphere centre sits
-    /// under the shaft's floor, its origin in the shaft); the control, the
-    /// soft-surface retry 0.2 up the centre, still finds nothing and lists
-    /// the object nowhere.
+    /// Halo CE and Halo 2 locate an object whose sphere centre is in no
+    /// cluster from its position (cyclotron's elevator: the model's sphere
+    /// centre sits under the shaft's floor, its origin in the shaft); the
+    /// control, the soft-surface retry 0.2 up the centre, still finds
+    /// nothing and lists the object nowhere.
     #[test]
-    fn halo2_locates_an_object_from_its_position_when_its_centre_is_outside() {
+    fn an_object_is_located_from_its_position_when_its_centre_is_outside() {
         use blam_tags::math::real_math::Aabb;
         use crate::render::render_mesh::MeshDesc;
         use crate::render::render_mesh::MeshEntry;
@@ -1099,8 +1545,6 @@ mod tests_level {
         let control = partition_objects(&scene, ObjectLocationRetry::SoftSurfaceSink, None, &strip_locate, &strip_reach);
         assert_eq!((control.objects, control.outside), (1, 1));
         assert!(control.clusters.is_empty());
-        assert_eq!(ObjectLocationRetry::for_game(GameId::Halo2), ObjectLocationRetry::Position);
-        assert_eq!(ObjectLocationRetry::for_game(GameId::Halo3), ObjectLocationRetry::SoftSurfaceSink);
     }
 
     #[test]

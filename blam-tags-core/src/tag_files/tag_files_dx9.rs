@@ -508,6 +508,55 @@ fn classic_struct_size(layout: &TagLayout, struct_index: u32, engine: ClassicEng
     size
 }
 
+/// Some LAMB sound roots (including the Warthog's in/out sounds) stamp
+/// `snpl` version 1 on both 44- and 60-byte playback parameters. Use the
+/// compact variant only when the root and first inline header agree. Fix
+/// the tag's private layout before computing offsets so reads, edits and
+/// saves all put pitch ranges at the same address. Preserve both headers.
+///
+/// The root sizes that hold the compact struct, as the sum of its fields:
+///
+/// - version 1, 136: 12 of flags and enums, 44 of playback, 24 of scale, 4 of
+///   encoding and compression, 28 of promotion, 12 of padding and 12 of pitch
+///   ranges. The platform parameters had not been added.
+/// - version 2, 148: the same, and 12 of platform parameters.
+/// - version 2 or 3, 156: the same, with the 36-byte promotion struct.
+///
+/// The 28-byte promotion struct has no `snpr` header, which is how the decoder
+/// knows it, and [`TagStructData::field_offset`] places what follows by the
+/// size it was decoded at. Only the playback struct's header is ambiguous.
+fn resolve_compact_sound_playback(layout: &mut std::sync::Arc<TagLayout>, body: &[u8]) {
+    let engine = ClassicEngine::Halo2V2;
+    let mut cursor = Cursor::new(body);
+    let Ok((root, 1, root_size)) = read_h2_block_header(&mut cursor, engine) else { return };
+    let version = header_version(&root, engine);
+    if !matches!((version, root_size), (1, 136) | (2, 148) | (2 | 3, 156))
+        || cursor.take(root_size, "sound root").is_err()
+    {
+        return;
+    }
+    let base = layout.block_layouts[layout.header.tag_group_block_index as usize].struct_index;
+    let si = resolve_version_variant(layout, base, version);
+    let first = layout.struct_layouts[si as usize].first_field_index as usize;
+    let Some((index, field)) = layout.fields.iter().enumerate().skip(first)
+        .take_while(|(_, f)| f.field_type != TagFieldType::Terminator)
+        .find(|(_, f)| f.field_type == TagFieldType::Struct) else { return };
+    let playback = field.definition;
+    if layout.struct_tags.get(playback as usize) != Some(&u32::from_be_bytes(*b"snpl")) {
+        return;
+    }
+    let Ok(Some(header)) = read_h2_struct_header(layout, playback, &mut cursor, engine) else { return };
+    let compact = resolve_version_variant(layout, playback, 0);
+    if header_version(&header, engine) == 1
+        && header[8..12] == 1u32.to_le_bytes()
+        && header[12..16] == 44u32.to_le_bytes()
+        && classic_struct_size(layout, compact, engine) == 44
+        && classic_struct_size(layout, playback, engine) == 60
+    {
+        std::sync::Arc::make_mut(layout).fields[index].definition = compact;
+    }
+}
+
 /// Rewrite a layout's precomputed field offsets, struct sizes, and
 /// `old_string_id` width to the ones `engine` actually uses on disk.
 ///
@@ -598,10 +647,13 @@ pub fn read_classic_tag_file<L: Into<std::sync::Arc<TagLayout>>>(
 ) -> Result<TagFile, ClassicError> {
     let mut layout = layout.into();
     let (header, engine) = ClassicHeader::parse(bytes).ok_or(ClassicError::NotClassic)?;
+    let (header_bytes, body) = bytes.split_at_checked(64).ok_or(ClassicError::ShortHeader)?;
+    if engine == ClassicEngine::Halo2V2 && header.group_tag == *b"snd!" {
+        resolve_compact_sound_playback(&mut layout, body);
+    }
     // Point the layout at the widths this engine actually uses before anything
     // reads a field through it.
     adjust_layout_for_engine(&mut layout, engine);
-    let (header_bytes, body) = bytes.split_at_checked(64).ok_or(ClassicError::ShortHeader)?;
     let root = read_classic_body(body, &layout, engine)?;
     // `TagFile::root()` hands out the first root element.
     if root.elements.is_empty() {
@@ -1650,6 +1702,138 @@ mod tests {
         assert_eq!((kind(&read, "color"), kind(&read, "alpha")), (color, 3));
         let body = written[64..].iter().zip(&bytes[64..]);
         assert_eq!(body.filter(|(a, b)| a != b).count(), 1, "one byte, in its place");
+    }
+
+    /// Each `LAMB` sound root size the kit holds, built field by field: what
+    /// lies in the playback struct, between it and the promotion struct, and
+    /// after both is read from its own place, and the tag writes back byte for
+    /// byte.
+    #[test]
+    fn a_lamb_sound_is_read_past_either_playback_and_promotion_struct() {
+        let (layout, _) = crate::TagLayout::from_json_shared(crate::test_kits::definition("halo2_mcc/sound.json")).unwrap();
+        let header = |signature: &[u8; 4], version: u32, size: usize| {
+            [*signature, version.to_le_bytes(), 1u32.to_le_bytes(), (size as u32).to_le_bytes()].concat()
+        };
+        // Root version and size, playback size, promotion size.
+        for (version, size, playback, promotion) in
+            [(1, 136, 44, 28), (2, 148, 44, 28), (2, 156, 44, 36), (3, 156, 44, 36), (3, 172, 60, 36)]
+        {
+            let old_promotion = promotion == 28;
+            let mut root = 3u32.to_le_bytes().to_vec(); // flags
+            for word in [0u16, 1, 0, 2] {
+                root.extend_from_slice(&word.to_le_bytes()); // class to import type
+            }
+            for index in 1..=playback / 4 + 6 {
+                root.extend_from_slice(&(index as f32).to_le_bytes()); // playback, then scale
+            }
+            for word in [1u16, 1] {
+                root.extend_from_slice(&word.to_le_bytes()); // stereo, xbox adpcm
+            }
+            if old_promotion {
+                root.extend_from_slice(b"!dns");
+                root.extend_from_slice(&[0u8; 4]);
+                root.extend_from_slice(&3u32.to_le_bytes()); // path length
+                root.extend_from_slice(&[0xFFu8; 4]);
+                root.extend_from_slice(&7u16.to_le_bytes()); // promotion count
+                root.extend_from_slice(&[0u8; 10]);
+            } else {
+                root.extend_from_slice(&[0u8; 36]);
+            }
+            root.extend_from_slice(&[0u8; 12]);
+            root.extend_from_slice(&1u32.to_le_bytes()); // pitch ranges
+            root.extend_from_slice(&[0u8; 8]);
+            if version > 1 {
+                root.extend_from_slice(&[0u8; 12]); // platform parameters
+            }
+            assert_eq!(root.len(), size, "the root this test builds");
+
+            let mut bytes = vec![0u8; 64];
+            bytes[36..40].copy_from_slice(b"!dns"); // `snd!`, stored reversed
+            bytes[40..44].copy_from_slice(&[0xFF; 4]); // no checksum, and it stays that way
+            bytes[60..64].copy_from_slice(b"BMAL");
+            bytes.extend(header(b"dfbt", version, size));
+            bytes.extend(root);
+            bytes.extend(header(b"lpns", 1, playback));
+            bytes.extend(header(b"csns", 0, 24));
+            if old_promotion {
+                bytes.extend_from_slice(b"x\\y\0");
+            } else {
+                bytes.extend(header(b"rpns", 1, promotion));
+            }
+            bytes.extend(header(b"dfbt", 0, 80));
+            let mut range = [0u8; 80];
+            range[3] = 4; // the name's length
+            range[4..8].copy_from_slice(&1.5f32.to_le_bytes());
+            bytes.extend_from_slice(&range);
+            bytes.extend_from_slice(b"only");
+            bytes.extend(header(b"PPAM", 0, 32));
+
+            let what = format!("version {version}, {size} bytes");
+            let tag = super::read_classic_tag_file(&bytes, layout.clone()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let root = tag.root();
+            let inline = |name: &str| root.field(name).and_then(|field| field.as_struct()).unwrap();
+            assert_eq!(inline("playback").size(), playback, "{what}");
+            assert_eq!(inline("playback").read_real("outer cone gain"), Some(11.0), "{what}");
+            let gain = inline("scale").read_real_bounds("gain modifier");
+            assert_eq!(gain.lower, (playback / 4 + 1) as f32, "{what}");
+            assert_eq!(root.read_enum_name("encoding").as_deref(), Some("stereo"), "{what}");
+            assert_eq!(root.read_enum_name("compression").as_deref(), Some("xbox adpcm"), "{what}");
+            assert_eq!(inline("promotion").size(), promotion, "{what}");
+            if old_promotion {
+                assert_eq!(inline("promotion").read_int_any("promotion count"), Some(7), "{what}");
+                assert_eq!(inline("promotion").read_tag_ref_path("promotion sound").as_deref(), Some("x\\y"), "{what}");
+            }
+            let ranges = root.block_containing("pitch range").unwrap_or_else(|| panic!("{what}: no pitch ranges"));
+            assert_eq!(ranges.len(), 1, "{what}");
+            let range = ranges.element(0).unwrap();
+            assert_eq!(range.read_string_id("name").as_deref(), Some("only"), "{what}");
+            assert_eq!(range.read_real("natural pitch"), Some(1.5), "{what}");
+            assert!(tag.write_to_bytes().unwrap() == bytes, "{what}: the tag changed on the way through");
+
+            // The layout a read tag holds is settled: reading a save of it
+            // through that layout, as a save's check does, changes nothing.
+            let again = super::read_classic_tag_file(&bytes, tag.tag_stream.layout.clone()).unwrap();
+            assert!(again.write_to_bytes().unwrap() == bytes, "{what}: the second read differs");
+        }
+    }
+
+    /// The kit's sounds with either playback struct, and the three that hold
+    /// the older promotion struct as well.
+    #[test]
+    #[ignore = "read-only Halo 2 sound tags; set BLAM_TEST_H2EK"]
+    fn lamb_sounds_keep_both_playback_widths_and_roundtrip() {
+        let Some(tags) = crate::test_kits::kit_tags("BLAM_TEST_H2EK") else { return };
+        let (layout, _) = crate::TagLayout::from_json_shared(crate::test_kits::definition("halo2_mcc/sound.json")).unwrap();
+        // Path, playback width, pitch ranges, permutations and samples of the first.
+        for (path, width, count, permutations, first_bytes) in [
+            ("vehicles/warthog/new_warthog_left/track1/in", 44, 1, 1, 58932),
+            ("vehicles/warthog/new_warthog_left/track1/loop", 60, 4, 1, 127404),
+            ("vehicles/warthog/new_warthog_left/track1/out", 44, 1, 1, 46368),
+            ("vehicles/warthog/new_warthog_right/track1/in", 44, 1, 1, 58932),
+            ("vehicles/warthog/new_warthog_right/track1/loop", 60, 4, 1, 127404),
+            ("vehicles/warthog/new_warthog_right/track1/out", 44, 1, 1, 46368),
+            ("ambience/alphamoon/alphamoon_canyon/front_speakers/loop", 44, 1, 6, 365616),
+            ("ambience/alphamoon/alphamoon_canyon/rear_speakers/loop", 44, 1, 6, 365616),
+            ("ambience/alphamoon/alphamoon_canyon/details/alphamoon_canyon", 44, 1, 9, 168516),
+        ] {
+            let bytes = std::fs::read(tags.join(format!("sound/{path}.sound"))).unwrap();
+            let tag = super::read_classic_tag_file(&bytes, layout.clone()).unwrap();
+            let root = tag.root();
+            let params = root.field("playback").unwrap().as_struct().unwrap();
+            assert_eq!(params.size(), width, "{path}");
+            assert_eq!(root.read_enum_name("compression").as_deref(), Some("xbox adpcm"), "{path}");
+            let ranges = root.block_containing("pitch range").unwrap();
+            assert_eq!(ranges.len(), count, "{path}");
+            let perms = ranges.element(0).unwrap().block_containing("permutation").unwrap();
+            assert_eq!(perms.len(), permutations, "{path}");
+            let perm = perms.element(0).unwrap();
+            let data = perm.fields_all().find(|f| f.data_definition_name() == Some("large_permutation_sound_samples")).unwrap();
+            assert_eq!(data.as_data().unwrap().len(), first_bytes, "{path}");
+            let written = tag.write_to_bytes().unwrap();
+            assert!(written[64..] == bytes[64..], "{path}: body changed");
+            assert_eq!(written[..64], bytes[..64], "{path}: header changed");
+            eprintln!("{path}: playback {width}, {count} ranges, first payload {first_bytes}, body identical");
+        }
     }
 
     #[test]

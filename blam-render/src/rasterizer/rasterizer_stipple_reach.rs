@@ -52,8 +52,8 @@
 //! faded entry ([`FADED_PASSES`]): the structure material
 //! (`level::StructureMaterial`) answers it with the pass's own pass, mode
 //! 16 laid over its state ([`with_fade_stencil`]), and the stage sets
-//! reference `bits | L`. Whole instances (`L` 4) pass mode 16 everywhere, so they
-//! keep drawing in the pass's stage without a stencil test. Transparent
+//! reference `bits | L`. Whole instances and clusters (`L` 4) pass mode 16
+//! everywhere, but still replace bits 3–7 on a successful draw. Transparent
 //! instance parts draw whole [deviation: the game's transparent instance
 //! part also sets the byte, bits not read].
 
@@ -85,6 +85,8 @@ pub const FADE_WRITE_BITS: u32 = 0xF8;
 /// The bits the single-pass structure, the imposters and the decorators
 /// pass (`160`).
 pub const SINGLE_PASS_BITS: u32 = 0xA0;
+/// Fade byte 255, greater than every value in the 4×4 stipple pattern.
+pub(crate) const WHOLE_LEVEL: u32 = fade_level(u8::MAX);
 /// Mode 16: the fade.
 pub const MODE_FADE: u8 = 16;
 /// Mode 20: the inverted fade.
@@ -104,8 +106,8 @@ pub fn fade_byte(alpha: f32) -> u8 {
 }
 
 /// The stipple level of `byte`: `((3·byte + 253) / 254) & 7`, 0–4.
-pub fn fade_level(byte: u8) -> u32 {
-    (3 * u32::from(byte)).div_ceil(254) & 7
+pub const fn fade_level(byte: u8) -> u32 {
+    (3 * byte as u32).div_ceil(254) & 7
 }
 
 /// The stencil value `set_fade_byte` sets: `bits & 0xF8 | level`.
@@ -275,15 +277,18 @@ pub struct StippleSets {
     pub whole: VisibleSet,
     /// `(level, instances)`, levels ascending, none empty.
     pub faded: Vec<(u32, VisibleSet)>,
+    /// A positive floating-point fade can still truncate to byte zero.
+    /// The unfiltered input is then unsafe even without intermediate levels.
+    dropped_zero: bool,
 }
 
 impl StippleSets {
     pub fn split(visible: &VisibleSet) -> Self {
-        let mut out = StippleSets { whole: VisibleSet { instances: Vec::new(), objects: visible.objects.clone() }, faded: Vec::new() };
+        let mut out = StippleSets { whole: VisibleSet { instances: Vec::new(), objects: visible.objects.clone() }, ..Default::default() };
         for &(index, alpha) in &visible.instances {
             match fade_level(fade_byte(alpha)) {
                 4.. => out.whole.instances.push((index, alpha)),
-                0 => {}
+                0 => out.dropped_zero = true,
                 level => match out.faded.iter_mut().find(|(l, _)| *l == level) {
                     Some((_, set)) => set.instances.push((index, alpha)),
                     None => out.faded.push((level, VisibleSet { instances: vec![(index, alpha)], objects: Vec::new() })),
@@ -298,7 +303,7 @@ impl StippleSets {
 /// The level frame's instance passes: the stage, its entry, the faded
 /// entry its faded instances' stages ask for, and the bits the pass sets
 /// the fade with.
-pub const FADED_PASSES: [(&str, EntryName, EntryName, u32); 5] = {
+pub const FADED_PASSES: [(&str, EntryName, EntryName, u32); 7] = {
     use crate::render::views::render_player_view_reach::ALBEDO;
     use crate::render::views::render_player_view_reach::SINGLE_PASS;
     use crate::render::views::render_player_view_reach::SINGLE_PASS_FAR;
@@ -306,6 +311,8 @@ pub const FADED_PASSES: [(&str, EntryName, EntryName, u32); 5] = {
     use crate::render::views::render_player_view_reach::Z_PREPASS;
     [
         ("z prepass", Z_PREPASS, EntryName("reach_stipple_z_prepass"), 0),
+        ("single pass objects", SINGLE_PASS, EntryName("reach_stipple_single_pass"), SINGLE_PASS_BITS),
+        ("single pass sky", SINGLE_PASS, EntryName("reach_stipple_single_pass"), SINGLE_PASS_BITS),
         ("single pass", SINGLE_PASS, EntryName("reach_stipple_single_pass"), SINGLE_PASS_BITS),
         // Far instances' single-pass draws (IGORDER): the same pass, bits 160.
         ("single pass far", SINGLE_PASS_FAR, EntryName("reach_stipple_single_pass_far"), SINGLE_PASS_BITS),
@@ -359,7 +366,7 @@ pub fn insert_stipple_stages(frame: &mut FrameDesc, view: &View, sets: &StippleS
 
 /// The faded instances' stages alone (see [`insert_stipple_stages`]).
 pub fn insert_instance_stipple_stages(frame: &mut FrameDesc, view: &View, sets: &StippleSets) {
-    if sets.faded.is_empty() {
+    if sets.faded.is_empty() && !sets.dropped_zero {
         return;
     }
     let own = |visible: &VisibleSet| Some(Arc::new(StageView { view: *view, visible: Some(visible.clone()), viewport: None }));
@@ -452,6 +459,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_lone_zero_byte_fade_does_not_reappear_at_full_coverage() {
+        use crate::render::views::render_player_view_reach::reach_level_frame;
+        let visible = VisibleSet { instances: vec![(0, 1.0), (1, 0.0001)], objects: vec![9] };
+        let sets = StippleSets::split(&visible);
+        assert!(sets.faded.is_empty());
+        let mut frame = reach_level_frame(ShaderId(1), Vec::new());
+        assert_eq!(insert_stipple_stages(&mut frame, &view(), &sets), 6);
+        for (name, _, _, _) in FADED_PASSES {
+            let stage = frame.stages.iter().find(|s| s.name == name).unwrap();
+            let drawn = stage.view.as_ref().and_then(|v| v.visible.as_ref()).unwrap_or(&visible);
+            assert_eq!(drawn.instances, [(0, 1.0)], "{name}");
+            assert_eq!(drawn.objects, [9]);
+        }
+    }
+
     /// The faded instances draw after each instance pass, one stage per
     /// level at `bits | L` under mode 16, the pass's stage keeping the
     /// whole ones; the pattern follows the z prepass and precedes the
@@ -459,9 +482,6 @@ mod tests {
     #[test]
     fn stages_follow_the_games_order() {
         use crate::render::views::render_player_view_reach::reach_level_frame;
-        use crate::render::render_lightmap_shadows_reach::single_pass_mask_apply_stage;
-        use crate::render::views::render_player_view_reach::ReachSlot;
-        use crate::render::views::render_player_view_reach::SHADOW_MASK_TARGET;
         let visible = VisibleSet { instances: vec![(0, 1.0), (1, 0.2), (2, 0.5), (3, 0.0001), (4, 0.25)], objects: vec![9] };
         let sets = StippleSets::split(&visible);
         assert_eq!(sets.whole.instances, vec![(0, 1.0)]);
@@ -469,8 +489,7 @@ mod tests {
         let levels: Vec<(u32, Vec<u32>)> = sets.faded.iter().map(|(l, s)| (*l, s.instances.iter().map(|i| i.0).collect())).collect();
         assert_eq!(levels, vec![(1, vec![1, 4]), (2, vec![2])], "byte 0 draws nowhere");
 
-        let layers = vec![(ReachSlot::MaskApply, single_pass_mask_apply_stage(SHADOW_MASK_TARGET))];
-        let mut frame = reach_level_frame(ShaderId(1), layers.clone());
+        let mut frame = reach_level_frame(ShaderId(1), Vec::new());
         let control = frame.stages.len();
         let added = insert_stipple_stages(&mut frame, &view(), &sets);
         assert_eq!(added, 6 + FADED_PASSES.len() * 2);
@@ -497,9 +516,9 @@ mod tests {
                 assert_eq!(faded.view.as_ref().and_then(|v| v.visible.clone()).map(|v| v.instances), Some(set.instances.clone()));
             }
         }
-        assert_eq!(frame.shaders.len(), 3);
+        assert_eq!(frame.shaders.len(), 4, "the three stipple shaders and the level's explicit 144");
 
-        let mut plain = reach_level_frame(ShaderId(1), layers);
+        let mut plain = reach_level_frame(ShaderId(1), Vec::new());
         assert_eq!(insert_stipple_stages(&mut plain, &view(), &StippleSets::split(&VisibleSet { instances: vec![(0, 1.0)], objects: vec![] })), 6);
         assert_eq!(plain.stages.len(), control + 6);
     }

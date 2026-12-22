@@ -129,6 +129,11 @@ impl Halo4ModelLod {
     /// `compute_lod_and_alpha`'s model and imposter alphas (0..1) at the
     /// LOD distance `dd` (already × the death scale for bipeds, vehicles
     /// and giants) under the throttle's `object fade modifier` `s`.
+    ///
+    /// Policy `never` keeps the model whole wherever the hand-over leaves
+    /// any of it, or the imposter would stand whole, and fades it only with
+    /// the imposter's far fade (Halo 4 Sapien 0x140ADE5F0, H2AMP Sapien
+    /// 0x140ADCCB0).
     pub fn alphas(&self, dd: f32, s: f32) -> (f32, f32) {
         let (begin, disappear) = (self.begin_fade, self.disappear);
         let far_fade = || halo4_fade(dd, disappear, (disappear - begin) / disappear, disappear - begin, s);
@@ -146,7 +151,7 @@ impl Halo4ModelLod {
         };
         match self.policy {
             Halo4ImposterPolicy::Default => (model, imposter),
-            Halo4ImposterPolicy::Never => (if model == 0.0 { imposter } else { model }, 0.0),
+            Halo4ImposterPolicy::Never => (if model > 0.0 { 1.0 } else { imposter }, 0.0),
             Halo4ImposterPolicy::Always => (0.0, if model > 0.0 { 1.0 } else { imposter }),
         }
     }
@@ -291,7 +296,10 @@ mod tests {
         assert_eq!(plain.alphas(20.0, 1.0), (1.0, 0.0), "no imposter: the model to begin");
         assert!(plain.alphas(45.0, 1.0).0 > 0.0 && plain.alphas(45.0, 1.0).1 == 0.0);
         let never = Halo4ModelLod { policy: Halo4ImposterPolicy::Never, ..lod };
-        assert_eq!(never.alphas(20.0, 1.0), (1.0, 0.0));
+        for dd in [5.0, 11.5, 20.0, 40.0] {
+            assert_eq!(never.alphas(dd, 1.0), (1.0, 0.0), "whole through the hand-over band at {dd}");
+        }
+        assert_eq!(never.alphas(45.0, 1.0), (lod.alphas(45.0, 1.0).1, 0.0), "it fades out where the imposter would");
         let always = Halo4ModelLod { policy: Halo4ImposterPolicy::Always, ..lod };
         assert_eq!(always.alphas(5.0, 1.0), (0.0, 1.0));
         assert_eq!(halo4_stipple_level(1.0), 15);

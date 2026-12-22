@@ -11,21 +11,21 @@
 use std::sync::Arc;
 
 use crate::bitmaps::bitmap_images::{Image, decode_image};
-use blam_tags::math::matrix_math::{transform_point, transform_vector};
 use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo1};
 use crate::math::periodic_functions_halo1::periodic_evaluate;
 use blam_tags::math::real_math::{cross, dot, lerp, minus as sub};
-use crate::objects::lights_halo1::dynamic_light::{CeDynamicLight, CeLightLooks};
-use crate::objects::object_attachments_halo1::Halo1Attachment;
-use crate::objects::object_functions::object_functions_halo1::CeObjectFunctionState;
-use crate::objects::object_markers_halo1::CeObjectMarkers;
+use crate::objects::lights_halo1::dynamic_light::CeDynamicLight;
+use crate::objects::object_edits::ObjectEdit;
+use crate::render::render_sky_halo1::CeSkyAnimation;
 use crate::render::render_view::View;
-use crate::scenario::scenario_level_assembly_halo1::{Halo1LevelAssembly, SKY_LIGHT_FLARE_DISTANCE};
+use crate::scenario::scenario_level_assembly_halo1::{Halo1Sky, SKY_LIGHT_FLARE_DISTANCE};
 use crate::tag_files::tag_fields::{argb, elements, has_flag, has_flag_in_any};
 use crate::tag_files::tag_loader::TagLoader;
 use crate::tag_files::tag_options_halo1::{CeOption as _, PeriodicFunction};
 use blam_tags::bitmap::SamplerKind;
+use blam_tags::math::matrix_math::rows_transform_point;
 use blam_tags::math::real_math::unit_unless_tiny;
+use blam_tags_definitions::runtime::TagReference;
 
 /// The view's right, up and back axes (the frustum's view-to-world axes,
 /// back the negated forward).
@@ -210,6 +210,12 @@ pub fn read_ce_flare(reader: &TagLoader, path: &str) -> Result<CeFlareTag, Strin
 pub enum FlarePlace {
     /// At `eye + direction × 1023.875`, facing the eye.
     Sky { direction: [f32; 3] },
+    /// A sky light that names a marker of the sky's model, `position` in the
+    /// model's space: `FlareTable::sky_markers` index `marker` gives it at
+    /// the draw's time. The sky is drawn 1/1024 of its size about the eye,
+    /// so the marker is seen from where the eye really is, and the flare
+    /// sits as far off as [`Self::Sky`]'s along the way to it.
+    SkyMarker { position: [f32; 3], marker: u32 },
     /// A structure marker.
     Marker { position: [f32; 3], forward: [f32; 3] },
     /// An object's light at one instance of its marker: `FlareTable::lights`
@@ -236,8 +242,12 @@ pub struct FlareSource {
 impl FlareSource {
     /// Position and forward from `eye`.
     pub fn at(&self, eye: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        let toward = |direction: [f32; 3]| -> ([f32; 3], [f32; 3]) {
+            ([0, 1, 2].map(|k| eye[k] + direction[k] * SKY_LIGHT_FLARE_DISTANCE), direction.map(|c| -c))
+        };
         match self.place {
-            FlarePlace::Sky { direction } => (std::array::from_fn(|k| eye[k] + direction[k] * SKY_LIGHT_FLARE_DISTANCE), direction.map(|c| -c)),
+            FlarePlace::Sky { direction } => toward(direction),
+            FlarePlace::SkyMarker { position, .. } => toward(unit_unless_tiny(sub(position, eye))),
             FlarePlace::Marker { position, forward } | FlarePlace::Light { position, forward, .. } => (position, forward),
         }
     }
@@ -463,27 +473,91 @@ pub struct FlareTable {
     pub first_instance: u32,
     /// The object lights `FlarePlace::Light` sources read.
     pub lights: Vec<CeLightFlare>,
+    /// The markers `FlarePlace::SkyMarker` sources stand at.
+    pub sky_markers: Vec<CeSkyMarker>,
 }
 
 impl FlareTable {
     /// `sources[index]` as submitted at scene time `time`: a light's colour,
-    /// value and scale read now (`CeLightFlare::submit`); the others as
-    /// placed.
+    /// value, scale and place read now (`CeLightFlare::submit`; its marker
+    /// goes with its object, and a gone object's is black), a sky's marker
+    /// where its model's pose has it; the others as placed.
     pub fn source_at(&self, index: usize, time: f32) -> Option<FlareSource> {
         let source = *self.sources.get(index)?;
-        let FlarePlace::Light { light, .. } = source.place else { return Some(source) };
-        let light = self.lights.get(light as usize)?;
-        let (color, value, scale) = light.submit(self.tags.get(source.tag)?, time);
-        Some(FlareSource { color, value, scale, ..source })
+        match source.place {
+            FlarePlace::Light { position, forward, light: index } => {
+                let light = self.lights.get(index as usize)?;
+                let (color, value, scale) = light.submit(self.tags.get(source.tag)?, time);
+                let place = match light.light.edit.get() {
+                    Some(ObjectEdit::Moved(by)) => FlarePlace::Light { position: by.point(position), forward: by.direction(forward), light: index },
+                    Some(ObjectEdit::Gone) | None => source.place,
+                };
+                Some(FlareSource { place, color, value, scale, ..source })
+            }
+            FlarePlace::SkyMarker { marker, .. } => {
+                let position = self.sky_markers.get(marker as usize)?.position_at(time);
+                Some(FlareSource { place: FlarePlace::SkyMarker { position, marker }, ..source })
+            }
+            FlarePlace::Sky { .. } | FlarePlace::Marker { .. } => Some(source),
+        }
     }
 }
 
-/// One instance of an object light's marker that submits a lens flare
-/// (`lights_preprocess_scene`, module doc): the light (its position and
-/// forward the marker's) and the marker's scale.
+/// A marker of a sky's model that a light's flare is seen at.
+#[derive(Debug, Clone)]
+pub struct CeSkyMarker {
+    /// At the model's rest pose, in its own space.
+    pub position: [f32; 3],
+    pub node: usize,
+    /// The sky's `animations`, which move its nodes.
+    pub animation: Option<Arc<CeSkyAnimation>>,
+}
+
+impl CeSkyMarker {
+    pub fn position_at(&self, time: f32) -> [f32; 3] {
+        let Some(animation) = &self.animation else { return self.position };
+        let first = self.node * 3;
+        animation.bones_at(time).get(first..first + 3).map_or(self.position, |rows| rows_transform_point(rows, self.position))
+    }
+}
+
+/// The most flares the visible sky's lights queue
+/// (`lights_queue_lens_flare`).
+const MAX_QUEUED_SKY_FLARES: usize = 8;
+
+/// The flares `render_sky` queues for `sky`'s `lights` (tag_test 0x831FC0),
+/// each with its `lens_flare`. A light that names a marker is seen at that
+/// marker of the sky's model (`find_marker`), and queues nothing when the
+/// model has none of the name; its own direction places only a light that
+/// names no marker. The markers found are added to `markers`.
+pub fn sky_light_flares<'a>(
+    sky: &'a Halo1Sky,
+    mut find_marker: impl FnMut(&str) -> Option<CeSkyMarker>,
+    markers: &mut Vec<CeSkyMarker>,
+) -> Vec<(&'a TagReference, FlarePlace)> {
+    sky.lights
+        .iter()
+        .filter_map(|light| {
+            let flare = light.lens_flare.as_ref()?;
+            if light.lens_flare_marker_name.is_empty() {
+                return Some((flare, FlarePlace::Sky { direction: light.direction }));
+            }
+            let found = find_marker(&light.lens_flare_marker_name)?;
+            let place = FlarePlace::SkyMarker { position: found.position, marker: markers.len() as u32 };
+            markers.push(found);
+            Some((flare, place))
+        })
+        .take(MAX_QUEUED_SKY_FLARES)
+        .collect()
+}
+
+/// One flare position and direction submitted by a light datum
+/// (`lights_preprocess_scene`), with the marker's scale (1 for a free light).
 #[derive(Debug, Clone)]
 pub struct CeLightFlare {
-    pub light: CeDynamicLight,
+    pub light: Arc<CeDynamicLight>,
+    pub position: [f32; 3],
+    pub forward: [f32; 3],
     pub marker_scale: f32,
 }
 
@@ -504,62 +578,13 @@ impl CeLightFlare {
     }
 }
 
-/// The lens flares the `light` attachments of object `object` submit,
-/// placed by its `transform` at its `markers` (`lights_preprocess_scene`,
-/// module doc): each attachment whose light CE-E read and has a `lens
-/// flare`, at every instance of its marker found (up to 8).
-#[allow(clippy::too_many_arguments)]
-pub fn ce_object_light_flares(
-    object: usize,
-    attachments: &[Halo1Attachment],
-    assembly: &Halo1LevelAssembly,
-    markers: &CeObjectMarkers,
-    transform: &[f32; 12],
-    change_colors: [[f32; 3]; 4],
-    functions: Option<&Arc<CeObjectFunctionState>>,
-    reader: &TagLoader,
-    looks: &mut CeLightLooks,
-) -> Vec<CeLightFlare> {
-    /// `object_get_marker_by_name`'s array in `lights_preprocess_scene`.
-    const MOST_MARKERS: usize = 8;
-    let mut out = Vec::new();
-    for attachment in attachments.iter().filter(|a| a.tag.group == Some(u32::from_be_bytes(*b"ligh"))) {
-        let Some(definition) = assembly.lights.iter().find(|l| l.tag.path.eq_ignore_ascii_case(&attachment.tag.path)) else { continue };
-        if definition.lens_flare.as_ref().is_none_or(|flare| flare.path.is_empty()) {
-            continue;
-        }
-        for at in markers.get(&attachment.marker, MOST_MARKERS).found() {
-            out.push(CeLightFlare {
-                light: CeDynamicLight {
-                    object,
-                    definition: definition.clone(),
-                    look: looks.get(reader, &attachment.tag.path),
-                    position: transform_point(transform, at.position),
-                    forward: unit_unless_tiny(transform_vector(transform, at.axes[0])),
-                    up: unit_unless_tiny(transform_vector(transform, at.axes[2])),
-                    primary: attachment.primary_scale,
-                    change_color: attachment.change_color,
-                    change_colors,
-                    functions: functions.cloned(),
-                    fixed: None,
-                    live: None,
-                    held: crate::objects::lights_halo1::HeldLightColor::default(),
-                },
-                // A placed object has no scale of its own in Halo CE: the
-                // marker's world scale is its own.
-                marker_scale: at.scale,
-            });
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::render::render_view::{DepthConvention, look_along, reversed_infinite_projection};
     use crate::objects::lights_halo1::dynamic_light::CeLightLook;
-    use crate::scenario::scenario_level_assembly_halo1::Halo1LightDefinition;
+    use crate::render::render_fog_halo1::AtmosphericFog;
+    use crate::scenario::scenario_level_assembly_halo1::{Halo1LightDefinition, Halo1SkyLight};
 
     fn view(forward: [f32; 3]) -> View {
         View {
@@ -619,7 +644,7 @@ mod tests {
     /// functions an output reads 0).
     fn light_flare(primary: Option<u8>, marker_scale: f32) -> CeLightFlare {
         CeLightFlare {
-            light: CeDynamicLight {
+            light: Arc::new(CeDynamicLight {
                 object: 0,
                 definition: Halo1LightDefinition { color_lower: [0.0; 4], color_upper: [0.0, 1.0, 0.5, 0.25], ..Halo1LightDefinition::default() },
                 look: Arc::new(CeLightLook::default()),
@@ -633,14 +658,88 @@ mod tests {
                 fixed: None,
                 live: None,
                 held: crate::objects::lights_halo1::HeldLightColor::default(),
-            },
+                edit: Default::default(),
+            }),
+            position: [10.0, 0.0, 0.0],
+            forward: [-1.0, 0.0, 0.0],
             marker_scale,
         }
     }
 
     fn light_table(light: CeLightFlare, t: CeFlareTag) -> FlareTable {
-        let source = FlareSource { place: FlarePlace::Light { position: light.light.position, forward: light.light.forward, light: 0 }, tag: 0, color: [1.0; 4], value: 0.0, scale: 1.0, sky: None };
-        FlareTable { tags: vec![t], sources: vec![source], first_instance: 0, lights: vec![light] }
+        let source = FlareSource { place: FlarePlace::Light { position: light.position, forward: light.forward, light: 0 }, tag: 0, color: [1.0; 4], value: 0.0, scale: 1.0, sky: None };
+        FlareTable { tags: vec![t], sources: vec![source], first_instance: 0, lights: vec![light], sky_markers: Vec::new() }
+    }
+
+    /// A light's flare goes with its object's edit at its own marker, and a
+    /// gone object's light submits nothing.
+    #[test]
+    fn a_lights_flare_follows_its_object() {
+        use crate::objects::object_edits::ObjectMove;
+        let mut flare = light_flare(None, 1.0);
+        flare.position = [11.0, 0.0, 0.0];
+        let light = Arc::clone(&flare.light);
+        let table = light_table(flare, tag(vec![reflection(0.0, [1.0, 1.0], 0)]));
+        let placed = table.source_at(0, 0.0).unwrap();
+        assert_eq!((placed.at([0.0; 3]).0, placed.color[3]), ([11.0, 0.0, 0.0], 1.0));
+        // A quarter turn about +z round the origin.
+        light.edit.set(Some(ObjectEdit::Moved(ObjectMove([0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]))));
+        assert_eq!(table.source_at(0, 0.0).unwrap().at([0.0; 3]), ([0.0, 11.0, 0.0], [0.0, -1.0, 0.0]));
+        light.edit.set(Some(ObjectEdit::Gone));
+        assert_eq!(table.source_at(0, 0.0).unwrap().color[3], 0.0);
+        light.edit.set(None);
+        assert_eq!(table.source_at(0, 0.0), Some(placed));
+    }
+
+    /// `render_sky` (tag_test 0x831FC0): a light naming a marker is seen at
+    /// the marker from where the eye is, not along its own direction; one
+    /// whose marker the model lacks queues nothing and takes no place of the
+    /// eight; one naming none keeps its direction.
+    #[test]
+    fn a_sky_light_naming_a_marker_is_seen_at_the_marker_or_not_at_all() {
+        let light = |marker: &str, flare: &str| Halo1SkyLight {
+            lens_flare: (!flare.is_empty()).then(|| TagReference { group: None, path: flare.to_owned() }),
+            lens_flare_marker_name: marker.to_owned(),
+            direction: [0.0, 0.0, 1.0],
+            color: [1.0; 3],
+            power: 1.0,
+        };
+        let sky = |lights: Vec<Halo1SkyLight>| Halo1Sky {
+            tag: TagReference::default(),
+            model: None,
+            animation_graph: None,
+            outdoor_fog: AtmosphericFog::default(),
+            indoor_fog: AtmosphericFog::default(),
+            indoor_fog_screen: None,
+            animations: Vec::new(),
+            lights,
+        };
+        let find = |name: &str| (name == "sun").then(|| CeSkyMarker { position: [30.0, 40.0, 0.0], node: 0, animation: None });
+
+        let lights = sky(vec![light("sun", "a"), light("gone", "b"), light("", "c"), light("sun", "")]);
+        let mut markers = Vec::new();
+        let placed = sky_light_flares(&lights, find, &mut markers);
+        let at_marker = FlarePlace::SkyMarker { position: [30.0, 40.0, 0.0], marker: 0 };
+        let placed: Vec<_> = placed.into_iter().map(|(flare, place)| (flare.path.as_str(), place)).collect();
+        assert_eq!(placed, [("a", at_marker), ("c", FlarePlace::Sky { direction: [0.0, 0.0, 1.0] })]);
+        assert_eq!(markers.len(), 1);
+
+        // From the model's origin, then from beside the marker.
+        let source = FlareSource { place: at_marker, tag: 0, color: [1.0; 4], value: 1.0, scale: 1.0, sky: Some(0) };
+        let table = FlareTable { tags: vec![tag(Vec::new())], sources: vec![source], first_instance: 0, lights: Vec::new(), sky_markers: markers };
+        let source = table.source_at(0, 0.0).expect("a source");
+        for (eye, toward) in [([0.0; 3], [0.6, 0.8, 0.0]), ([30.0, 0.0, 0.0], [0.0, 1.0, 0.0])] {
+            let (position, forward) = source.at(eye);
+            for k in 0..3 {
+                assert!((position[k] - (eye[k] + toward[k] * SKY_LIGHT_FLARE_DISTANCE)).abs() < 1e-3, "{position:?} from {eye:?}");
+                assert!((forward[k] + toward[k]).abs() < 1e-6, "{forward:?} from {eye:?}");
+            }
+        }
+
+        // Nine whose marker is missing leave the eight places free.
+        let mut many = vec![light("gone", "b"); 9];
+        many.extend(vec![light("", "c"); 9]);
+        assert_eq!(sky_light_flares(&sky(many), find, &mut Vec::new()).len(), 8);
     }
 
     /// `lights_preprocess_scene`: a light with no `primary scale` submits

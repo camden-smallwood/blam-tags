@@ -78,19 +78,33 @@ fn vec4(v: [f32; 4]) -> String {
     format!("vec4<f32>({}, {}, {}, {})", lit(v[0]), lit(v[1]), lit(v[2]), lit(v[3]))
 }
 
-/// The composite for `view` (its projection must be the level camera's
-/// reversed infinite one, [`DepthConvention::Direct`]) as WGSL, constants
-/// written in. `None` for another projection.
-pub fn visr_shader(constants: &VisrConstants, view: &View) -> Option<ShaderStage> {
+/// What the composite reads of `view`: its size and projection scales, then
+/// its near plane. Constants, so that resizing the view or changing its
+/// field of view needs no new shader. `None` unless the projection is the
+/// level camera's reversed infinite one ([`DepthConvention::Direct`]).
+pub fn visr_view_constants(view: &View) -> Option<[[f32; 4]; 2]> {
     let p = &view.projection;
     let reversed_infinite = view.depth == DepthConvention::Direct && p[2][2] == 0.0 && p[2][3] == -1.0 && p[3][2] > 0.0;
     if !reversed_infinite || p[0][0] == 0.0 || p[1][1] == 0.0 {
         return None;
     }
+    let [w, h] = view.size.map(|side| side.max(1) as f32);
+    Some([[w, h, p[0][0], p[1][1]], [p[3][2], 0.0, 0.0, 0.0]])
+}
+
+/// The composite as WGSL, the vision mode's constants written in; the
+/// view's are a block after its input ([`visr_view_constants`]).
+pub fn visr_shader(constants: &VisrConstants) -> ShaderStage {
     let [c0, c1] = constants.colors[WORLD_CLASS];
     let source = format!(
         r#"
+struct VisrView {{
+    size: vec2<f32>,
+    scale: vec2<f32>,
+    near: vec4<f32>,
+}};
 @group(0) @binding(0) var depth: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> seen: VisrView;
 fn z(p: vec2<i32>) -> f32 {{
     let size = vec2<i32>(textureDimensions(depth));
     return textureLoad(depth, clamp(p, vec2<i32>(0), size - vec2<i32>(1)), 0).r;
@@ -114,9 +128,9 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
     if (lx + ly > 0.0) {{
         g = g * c1.a;
     }}
-    let d_view = {near} / o;
-    let ndc = vec2<f32>(frag.x / {w} * 2.0 - 1.0, 1.0 - frag.y / {h} * 2.0);
-    let v = vec3<f32>(ndc.x * d_view / {fx}, ndc.y * d_view / {fy}, d_view);
+    let d_view = seen.near.x / o;
+    let ndc = vec2<f32>(frag.x / seen.size.x * 2.0 - 1.0, 1.0 - frag.y / seen.size.y * 2.0);
+    let v = vec3<f32>(ndc.x * d_view / seen.scale.x, ndc.y * d_view / seen.scale.y, d_view);
     let d = length(v);
     let q = d * {falloff};
     let q2 = q * q;
@@ -130,17 +144,12 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
 "#,
         c0 = vec4(c0),
         c1 = vec4(c1),
-        near = lit(p[3][2]),
-        w = lit(view.size[0].max(1) as f32),
-        h = lit(view.size[1].max(1) as f32),
-        fx = lit(p[0][0]),
-        fy = lit(p[1][1]),
         falloff = lit(constants.falloff[0]),
         ping_x = lit(constants.ping[0]),
         ping_y = lit(constants.ping[1]),
         ping_z = lit(constants.ping[2]),
     );
-    Some(ShaderStage { label: "odst visr", source: StageSource::Wgsl(Arc::from(source)), entry: "fs_main".to_owned() })
+    ShaderStage { label: "odst visr", source: StageSource::Wgsl(Arc::from(source)), entry: "fs_main".to_owned() }
 }
 
 /// VISR over a level: the settings, the camera's ping block, the phase and
@@ -187,10 +196,10 @@ pub fn visr_blend() -> BlendKey {
 
 /// The composite's stage: full screen over the LDR picture, reading scene
 /// depth, blended as the game blends it ([`visr_blend`]).
-pub fn visr_stage(shader: &ShaderStage) -> StageDesc {
+pub fn visr_stage(shader: &ShaderStage, view: [[f32; 4]; 2]) -> StageDesc {
     StageDesc {
         name: "odst visr",
-        kind: StageKind::FullScreen(shader.id()),
+        kind: StageKind::FullScreenWith { fragment: shader.id(), constants: Arc::from(view) },
         targets: TargetSet { color: vec![TargetRef::Ldr], depth: None, inputs: vec![TargetRef::Depth] },
         select: Select { tags: DrawableTags(0), pass: PassFilter::All },
         entry: EntryName("odst_visr"),
@@ -204,8 +213,9 @@ pub fn visr_stage(shader: &ShaderStage) -> StageDesc {
 /// False (the frame unchanged) when the view's projection is not the
 /// level camera's.
 pub fn insert_visr(frame: &mut FrameDesc, view: &View, overlay: &VisrOverlay) -> bool {
-    let Some(shader) = visr_shader(&overlay.constants(), view) else { return false };
-    frame.stages.push(visr_stage(&shader));
+    let Some(constants) = visr_view_constants(view) else { return false };
+    let shader = visr_shader(&overlay.constants());
+    frame.stages.push(visr_stage(&shader, constants));
     frame.shaders.push(shader);
     true
 }
@@ -280,21 +290,21 @@ mod tests {
         }
     }
 
-    /// The composite is valid WGSL, bakes its constants (other settings,
-    /// another shader) and goes last over the LDR target; a GL-form view
-    /// is refused (the control).
+    /// The composite is valid WGSL, bakes its settings (other settings,
+    /// another shader) but not its view, and goes last over the LDR target;
+    /// a GL-form view is refused (the control).
     #[test]
     fn the_composite_is_valid_wgsl_and_goes_last() {
         let overlay = VisrOverlay::still(settings(40.0, 5.0, 10.0, 2.0));
         let view = level_view();
-        let shader = visr_shader(&overlay.constants(), &view).expect("the level camera's projection");
+        let shader = visr_shader(&overlay.constants());
         let StageSource::Wgsl(source) = &shader.source else { panic!("wgsl") };
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
             .validate(&module)
             .unwrap_or_else(|e| panic!("{e:?}"));
         let other = VisrOverlay::still(settings(80.0, 5.0, 10.0, 2.0));
-        assert_ne!(visr_shader(&other.constants(), &view).unwrap().id(), shader.id());
+        assert_ne!(visr_shader(&other.constants()).id(), shader.id());
         let mut frame = FrameDesc { stages: vec![StageDesc { name: "halo3 composite", ..StageDesc::default() }], ..FrameDesc::default() };
         assert!(insert_visr(&mut frame, &view, &overlay));
         let last = frame.stages.last().unwrap();
@@ -307,8 +317,13 @@ mod tests {
         assert_ne!(BlendKey::alpha().state().unwrap().color.src_factor, wgpu::BlendFactor::One);
         assert_eq!(last.targets.inputs, vec![TargetRef::Depth]);
         assert_eq!(frame.shaders.len(), 1);
+        let mut resized = FrameDesc::default();
+        assert!(insert_visr(&mut resized, &View { size: [640, 200], ..view }, &overlay));
+        assert_eq!(resized.shaders[0].id(), shader.id(), "a resize draws with the same shader");
+        assert_ne!(resized.stages[0].kind.full_screen_constants(), last.kind.full_screen_constants(), "and with its own size");
         let gl = View { depth: DepthConvention::GlFixup, ..view };
-        assert!(visr_shader(&overlay.constants(), &gl).is_none());
+        assert!(visr_view_constants(&gl).is_none());
+        assert!(!insert_visr(&mut FrameDesc::default(), &gl, &overlay));
     }
 
     /// The kit's default vision mode (h100 and sc100 have no override,

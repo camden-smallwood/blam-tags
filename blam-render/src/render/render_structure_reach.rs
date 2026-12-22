@@ -44,6 +44,9 @@ use blam_tags::render_method::RenderMethod;
 use crate::render::views::render_player_view_reach::ALBEDO;
 use crate::render::views::render_player_view_reach::SINGLE_PASS;
 use crate::render::views::render_player_view_reach::SINGLE_PASS_FAR;
+use crate::render::views::render_player_view_reach::STATIC_LIGHTING;
+use crate::render::render::frame_caches_off;
+use crate::rasterizer::rasterizer_stipple_reach::{unfade, with_fade_stencil};
 use blam_sim::render::lighting_interface_reach::{LightingPolicy, ReachLighting, per_pixel_compress_constant, single_pass_entry, static_entry};
 use crate::render_methods::render_method_submit_reach::FedSemantics;
 use crate::render_methods::render_method_submit_reach::LIT;
@@ -79,6 +82,13 @@ use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_plain::PlainMaterial;
 use blam_shade::interface::{TextureKind as InterfaceTextureKind, ValueType};
 use blam_tags::tag_file_backends::TagSource;
+
+mod passes;
+mod coplanar;
+pub(crate) use coplanar::separate as separate_coplanar_parts;
+use passes::StructurePasses;
+
+const CAMPAIGN_STRUCTURE: &str = "campaign_reach_structure";
 
 /// Bytes of a [`reach_level_layout`] vertex.
 pub const LEVEL_STRIDE: usize = 56;
@@ -118,11 +128,17 @@ pub fn level_spec(vertex: Halo3Vertex) -> ReachVertexSpec {
 /// `mesh`'s vertices as [`reach_level_layout`] records, the lightmap
 /// texcoords from `uvs` where given (a per-pixel instance's own set).
 pub fn reach_level_vertices(mesh: &LevelMesh, uvs: Option<&[RealPoint2d]>) -> Vec<u8> {
+    use crate::rasterizer::rasterizer_vertex_definitions::world_texcoord;
+    let world = mesh.vertex_type == blam_tags::render_model::MeshVertexType::World;
     let mut bytes = Vec::with_capacity(mesh.vertices.len() * LEVEL_STRIDE);
     for (i, v) in mesh.vertices.iter().enumerate() {
         let uv = uvs.and_then(|u| u.get(i)).copied().unwrap_or(v.lightmap_texcoord);
         let (n, t, b) = ([v.normal.i, v.normal.j, v.normal.k], [v.tangent.i, v.tangent.j, v.tangent.k], [v.binormal.i, v.binormal.j, v.binormal.k]);
-        for x in [v.position.x, v.position.y, v.position.z, handedness_w(n, t, b), n[0], n[1], n[2], v.texcoord.x, v.texcoord.y, t[0], t[1], t[2], uv.x, uv.y] {
+        // Sapien declarations 0x1423D0EB0 / 0x1423D0F30: only the world
+        // stream uses half UVs. The rigid stream has its own UV bounds.
+        let base = [v.texcoord.x, v.texcoord.y];
+        let base = if world { base.map(world_texcoord) } else { base };
+        for x in [v.position.x, v.position.y, v.position.z, handedness_w(n, t, b), n[0], n[1], n[2], base[0], base[1], t[0], t[1], t[2], uv.x, uv.y] {
             bytes.extend_from_slice(&x.to_le_bytes());
         }
     }
@@ -221,10 +237,9 @@ pub fn part_entries(entry_points: &[String], transparent: bool, cannot_two_pass:
 /// `rmtr`, `rmmx`); a visible instance's part whose method is `rmsh`,
 /// `rmtr` or `rmmm` (the game's own list: no Reach group is `rmmm`, so an
 /// instanced mux part lays none), under 4000 indices and not `is water
-/// surface`. Both skip a method transparent for rendering (its `blend
-/// mode`, which the material checks) and one whose postprocess
-/// `why_am_i_here_pad` is 1 (`sub_1407F11B0`; 0 in every kit tag). Foliage,
-/// decals, water and the rest lay no depth before the decorators.
+/// surface`. The material also checks the resolved blend mode and alpha
+/// test: both are runtime postprocess values. Foliage, decals, water and
+/// the rest lay no depth before the decorators.
 pub fn z_prepass_draws(group: Option<u32>, instance: bool, part: &RenderMeshPart) -> bool {
     let groups: [&[u8; 4]; 3] = if instance { [b"rmsh", b"rmtr", b"rmmm"] } else { [b"rmsh", b"rmtr", b"rmmx"] };
     let Some(group) = group else { return false };
@@ -271,6 +286,8 @@ thread_local! {
 pub struct StructureMaterial {
     pub game: Option<Arc<ReachMaterial>>,
     plain: PlainMaterial,
+    // Populated when the material is moved into a scene's immutable entry.
+    passes: Option<StructurePasses>,
 }
 
 impl StructureMaterial {
@@ -291,14 +308,25 @@ impl MaterialPasses for StructureMaterial {
         self.game.as_ref().map_or_else(Vec::new, |game| game.lod_biases())
     }
 
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, blam_shade::interface::TextureKind)) {
+        if let Some(game) = &self.game {
+            game.animated_images(visit);
+        }
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         if Self::is_plain(entry) {
             let layout = reach_level_layout().id();
             return self.plain.pass(entry, vertex).map(|pass| PassRef { layout, ..pass });
         }
-        let (entry, faded) = crate::rasterizer::rasterizer_stipple_reach::unfade(entry);
+        if !frame_caches_off(CAMPAIGN_STRUCTURE)
+            && let Some(pass) = self.passes.as_ref().and_then(|passes| passes.pass(entry))
+        {
+            return pass;
+        }
+        let (entry, faded) = unfade(entry);
         let pass = self.game.as_ref()?.pass(entry, vertex)?;
-        Some(if faded { crate::rasterizer::rasterizer_stipple_reach::with_fade_stencil(pass) } else { pass })
+        Some(if faded { with_fade_stencil(pass) } else { pass })
     }
 
     fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
@@ -312,12 +340,34 @@ impl MaterialPasses for StructureMaterial {
     }
 
     fn merges_instances(&self, entry: EntryName) -> bool {
-        let entry = crate::rasterizer::rasterizer_stipple_reach::unfade(entry).0;
+        if !frame_caches_off(CAMPAIGN_STRUCTURE) {
+            // ReachMaterial puts per-instance values in every game block.
+            return self.game(entry).is_none();
+        }
+        let entry = unfade(entry).0;
         self.game(entry).is_none_or(|game| game.merges_instances(entry))
     }
 
+    fn stencil_reference(&self, entry: EntryName) -> Option<u32> {
+        // Objects and structure share these stages. Whole structure clears
+        // the object bit; faded draws use the stage's own stipple level.
+        matches!(entry, ALBEDO | STATIC_LIGHTING).then_some(crate::rasterizer::rasterizer_stipple_reach::WHOLE_LEVEL)
+    }
+
+    fn shares_stage_bindings(&self, entry: EntryName) -> bool {
+        let cached = !frame_caches_off(CAMPAIGN_STRUCTURE);
+        let (entry, _) = if cached { passes::base_entry(entry) } else { unfade(entry) };
+        let Some(game) = self.game(entry) else { return false };
+        if cached
+            && let Some(shared) = self.passes.as_ref().and_then(|passes| passes.shares_stage_bindings(entry, game))
+        {
+            return shared;
+        }
+        game.shares_stage_bindings(entry)
+    }
+
     fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
-        let entry = crate::rasterizer::rasterizer_stipple_reach::unfade(entry).0;
+        let entry = if frame_caches_off(CAMPAIGN_STRUCTURE) { unfade(entry) } else { passes::base_entry(entry) }.0;
         match self.game(entry) {
             Some(game) => game.draw_textures(entry, draw),
             None => self.textures(entry),
@@ -325,7 +375,7 @@ impl MaterialPasses for StructureMaterial {
     }
 
     fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
-        let entry = crate::rasterizer::rasterizer_stipple_reach::unfade(entry).0;
+        let entry = if frame_caches_off(CAMPAIGN_STRUCTURE) { unfade(entry) } else { passes::base_entry(entry) }.0;
         match self.game(entry) {
             Some(game) => game.draw_uniforms(entry, draw),
             None => self.uniforms(entry),
@@ -333,7 +383,11 @@ impl MaterialPasses for StructureMaterial {
     }
 
     fn draw_storage(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<StorageData> {
-        let entry = crate::rasterizer::rasterizer_stipple_reach::unfade(entry).0;
+        let cached = !frame_caches_off(CAMPAIGN_STRUCTURE);
+        let entry = if cached { passes::base_entry(entry) } else { unfade(entry) }.0;
+        if cached && self.passes.as_ref().is_some_and(|passes| passes.without_storage(entry)) {
+            return Vec::new();
+        }
         self.game(entry).map_or_else(Vec::new, |game| game.draw_storage(entry, draw))
     }
 
@@ -569,7 +623,7 @@ impl ReachStructureBuilder {
                     None
                 }
             };
-            out.push(StructureMaterial { game, plain: PlainMaterial::new(*colour) });
+            out.push(StructureMaterial { game, plain: PlainMaterial::new(*colour), passes: None });
         }
         self.stats.materials = out.len();
         (out, self.stats)
@@ -577,7 +631,10 @@ impl ReachStructureBuilder {
 
     /// The finished materials as scene entries.
     pub fn entries(materials: Vec<StructureMaterial>) -> Vec<MaterialEntry> {
-        materials.into_iter().map(|material| MaterialEntry { passes: Arc::new(material) }).collect()
+        materials.into_iter().map(|mut material| {
+            material.passes = material.game.as_deref().map(StructurePasses::new);
+            MaterialEntry { passes: Arc::new(material) }
+        }).collect()
     }
 
     /// Each distinct method `requests` names, resolved in their order, by
@@ -690,8 +747,8 @@ impl ReachStructureBuilder {
             made.add_shadow_generate(shaders, &definition, &method.method, &spec, DepthConvention::Direct);
         }
         // Stage 2's depth (`c_structure_renderer::render_z_prepass`): an
-        // opaque method's `shadow_generate`, which the decorators and the
-        // single-pass stage then test against.
+        // opaque method without cutouts occludes the decorators and the
+        // single-pass stage.
         if key.z_prepass && !transparent && !definition.is_decal() {
             made.add_z_prepass(shaders, &definition, &method.method, &spec, DepthConvention::Direct, two_sided);
         }
@@ -760,6 +817,41 @@ mod tests {
         }
         assert!(!z_prepass_draws(group(b"rmmx"), true, &small), "the game's instance list names rmmm, not rmmx");
         assert!(!z_prepass_draws(None, false, &small));
+    }
+
+    /// The ramp in m10_030 offsets its cutouts with a height map in the
+    /// colour passes. Its shadow pass uses the original UVs. That pass is
+    /// still needed for a light's shadow map, but must never occlude the
+    /// scene behind the ramp in camera depth.
+    #[test]
+    fn m10_grate_skips_camera_prepass_and_keeps_alpha_tested_shadows() {
+        use crate::render::render_lightmap_shadows::SHADOW_GENERATE;
+        use crate::render::views::render_player_view_reach::Z_PREPASS;
+        let Some(source) = blam_sim::tag_files::test_kits::kit_source(blam_tags::game::GameId::HaloReach) else { return };
+        let mut shaders = ReachShaders::new(&crate::host::test_host(), &source);
+        let mut builder = ReachStructureBuilder::new(&source, &blam_tags::test_kits::definitions_root()).with_dynamic_lights(true);
+        for (slot, name) in ["m10_grate", "m10_concrete"].into_iter().enumerate() {
+            let method = TagReference { group: Some(u32::from_be_bytes(*b"rmsh")), path: format!("levels\\solo\\m10\\shaders\\{name}") };
+            builder.request(0, slot as u16, Some(&method), ReachPartLighting::PerPixel, Halo3Vertex::Rigid, false, true, [1.0; 4]);
+        }
+        let (materials, stats) = builder.finish(&mut shaders, &[], &[]);
+        assert_eq!(stats.built, 2, "{:?}", stats.failures);
+        let entries = ReachStructureBuilder::entries(materials);
+        let grate = &entries[0].passes;
+        for entry in [ALBEDO, STATIC_LIGHTING, SINGLE_PASS_FAR, SHADOW_GENERATE] {
+            let pass = grate.pass(entry, VertexKind::Rigid).expect("the grate retains its colour and shadow passes");
+            let fragment = grate.stage(pass.fragment.expect("cutout pixel shader")).unwrap();
+            let crate::rasterizer::rasterizer_shader_definitions::StageSource::Glsl { source, .. } = fragment.source else { panic!("translated GLSL") };
+            assert!(source.contains("calc_alpha_test_on_ps"), "{entry:?} lost the alpha test");
+            if entry != SHADOW_GENERATE {
+                assert!(source.contains("calc_parallax_simple_ps"), "{entry:?} lost the height offset");
+                assert_eq!(pass.state.depth_write, entry != STATIC_LIGHTING);
+                assert_eq!(pass.state.stencil, crate::render::views::render_player_view_reach::reach_stencil_mode(16));
+            }
+        }
+        assert!(grate.pass(Z_PREPASS, VertexKind::Rigid).is_none());
+        let concrete = entries[1].passes.pass(Z_PREPASS, VertexKind::Rigid).expect("solid concrete still occludes");
+        assert!(concrete.fragment.is_none());
     }
 
     /// The BSP postprocess's `cannot render two pass` (X `0x82FEA690`): set
@@ -1100,6 +1192,21 @@ mod tests {
         let bound: Vec<_> = glass.all_bound_texture_keys().into_iter().flat_map(|(_, keys)| keys).filter(|(name, _)| name == opacity).collect();
         assert!(!bound.is_empty(), "the glass reads its opacity map");
         assert!(bound.iter().all(|(_, key)| !crate::render_methods::render_method_submit_reach::is_stand_in(key)), "{bound:?}");
+    }
+
+    #[test]
+    fn forge_halo_cliff_uses_the_world_uv_stream_before_interpolation() {
+        use blam_tags::render_model::MeshVertexType;
+        // Imported mesh 130, part 27, triangle 359. Interpolating the raw
+        // tag values first collapses the vertical gradient of the cliff.
+        let coords = [[1.0484993, 0.73670787], [1.044216, 0.73649], [1.0349629, 0.7361146]];
+        let vertices = coords.map(|[x, y]| RenderVertex { texcoord: RealPoint2d { x, y }, ..Default::default() });
+        let mut mesh = LevelMesh { mesh: RenderMesh { vertices: vertices.to_vec(), vertex_type: MeshVertexType::World, ..Default::default() }, ..Default::default() };
+        let texcoords = |mesh: &LevelMesh| reach_level_vertices(mesh, None).as_chunks::<LEVEL_STRIDE>().0.iter()
+            .map(|row| [28, 32].map(|at| f32::from_le_bytes(row[at..at + 4].try_into().unwrap()))).collect::<Vec<_>>();
+        assert_eq!(texcoords(&mesh), [[1.0488281, 0.7368164], [1.0439453, 0.7363281], [1.0351563, 0.7363281]]);
+        mesh.vertex_type = MeshVertexType::Rigid;
+        assert_eq!(texcoords(&mesh), coords);
     }
 
     /// 56-byte records: the position's w the handedness, the lightmap

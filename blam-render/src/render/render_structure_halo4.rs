@@ -95,6 +95,10 @@ pub mod vertex_alpha_control {
 /// handedness in w, and the lightmap UV (`uvs` when an instance has its own,
 /// `per_instance_lightmap_texcoords[i]`, else the mesh's).
 pub fn level_vertices(mesh: &LevelMesh, uvs: Option<&[blam_tags::math::RealPoint2d]>) -> Vec<u8> {
+    use crate::rasterizer::rasterizer_vertex_definitions::world_texcoord;
+    // H4 / H2AMP Sapien 0x140C20940 / 0x140C1F5D0: the primary
+    // coordinate on world vertices goes through a half2 before the VS.
+    let world = mesh.vertex_type == blam_tags::render_model::MeshVertexType::World;
     let mut bytes = Vec::with_capacity(mesh.vertices.len() * H4_LEVEL_STRIDE as usize);
     for (index, v) in mesh.vertices.iter().enumerate() {
         let normal = [v.normal.i, v.normal.j, v.normal.k];
@@ -102,6 +106,8 @@ pub fn level_vertices(mesh: &LevelMesh, uvs: Option<&[blam_tags::math::RealPoint
         let binormal = [v.binormal.i, v.binormal.j, v.binormal.k];
         let lightmap = uvs.and_then(|uvs| uvs.get(index)).map_or([v.lightmap_texcoord.x, v.lightmap_texcoord.y], |uv| [uv.x, uv.y]);
         let second = if crate::render::views::object_view_halo4::second_uv_control::zero() { [0.0; 2] } else { [v.texcoord1.x, v.texcoord1.y] };
+        let base = [v.texcoord.x, v.texcoord.y];
+        let base = if world { base.map(world_texcoord) } else { base };
         let values = [
             v.position.x,
             v.position.y,
@@ -111,8 +117,8 @@ pub fn level_vertices(mesh: &LevelMesh, uvs: Option<&[blam_tags::math::RealPoint
             normal[1],
             normal[2],
             1.0,
-            v.texcoord.x,
-            v.texcoord.y,
+            base[0],
+            base[1],
             second[0],
             second[1],
             tangent[0],
@@ -143,13 +149,16 @@ mod tests {
         use blam_tags::render_model::RenderVertex;
         use blam_tags::math::RealPoint2d;
         use crate::render::views::object_view_halo4::second_uv_control;
-        let vertex = RenderVertex { texcoord: RealPoint2d { x: 0.5, y: 0.25 }, texcoord1: RealPoint2d { x: 3.5, y: -0.75 }, ..RenderVertex::default() };
-        let mesh = LevelMesh { mesh: blam_tags::render_model::RenderMesh { vertices: vec![vertex], ..Default::default() }, ..LevelMesh::default() };
+        let vertex = RenderVertex { texcoord: RealPoint2d { x: 0.5001, y: 0.24999 }, texcoord1: RealPoint2d { x: 3.5, y: -0.75 }, ..RenderVertex::default() };
+        let mut mesh = LevelMesh { mesh: blam_tags::render_model::RenderMesh { vertices: vec![vertex], ..Default::default() }, ..LevelMesh::default() };
         let float = |bytes: &[u8], at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let bytes = level_vertices(&mesh, None);
         assert_eq!(bytes.len(), H4_LEVEL_STRIDE as usize);
         assert_eq!((float(&bytes, 32), float(&bytes, 36)), (0.5, 0.25), "the texcoord");
         assert_eq!((float(&bytes, 40), float(&bytes, 44)), (3.5, -0.75), "the raw second UV");
+        mesh.vertex_type = blam_tags::render_model::MeshVertexType::Rigid;
+        let rigid = level_vertices(&mesh, None);
+        assert_eq!((float(&rigid, 32), float(&rigid, 36)), (0.5001, 0.24999), "rigid UVs use normalized bounds, not half precision");
         second_uv_control::set_zero(true);
         let control = level_vertices(&mesh, None);
         second_uv_control::set_zero(false);

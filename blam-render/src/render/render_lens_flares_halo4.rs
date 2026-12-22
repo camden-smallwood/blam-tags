@@ -1,4 +1,4 @@
-//! Halo 4's lens flares on the wgpu object frame (OF-H4): the GL preview's
+//! Halo 4-family lens flares on wgpu: the GL preview's
 //! `H4Game::draw_flares` (`lens_flares_render`, X360 0x82A708D0, MCC
 //! 0x1408D1030; `h4::flares::pass`), each flare's occlusion patch counted
 //! against the frame's depth by FL-CORE's resolve
@@ -49,43 +49,12 @@
 //!
 //! ## Level flares
 //!
-//! Halo 4's lens flares in a level (stage 17, `H4Slot::Flares`), through
-//! Halo 3's flare layer as Reach draws it (`reach::flares::ReachFlares`: the
-//! occlusion resolve, a texel per flare, and reflection 0's draw).
-//!
-//! The sources:
-//!
-//! - the `structure_meta` `attached lens flares` at their cutscene flags
-//!   (`CopyMarkers`, M `0x140162460`; H4-A's
-//!   `Halo4LevelAssembly::lens_flares`), facing the flag's forward
-//!   (`blam_sim::scenario::scenario_level_assembly_halo4::cone_forward`);
-//! - objects' and the sky's `lens_flare` attachments and the `lens_flare`
-//!   parts of the effects objects' attachments start (G-FL), as Halo 3's
-//!   `halo3_flare_sources` finds them `[inferred for Halo 4]`.
-//!
-//! The tag is read as Reach's (`blam_sim::render::render_lens_flares_reach::reach_flare_tag`): Halo 4's reflections
-//! keep Reach's `radius curve` and `brightness curve` (taken at scale 1), and
-//! its occlusion box grows from the real `occlusion inner radius scale`
-//! toward the whole flare as the flare shrinks on screen unless `use simple
-//! occlusion box test` (`lens_flare_render_internal`, MCC `0x1408CF390`, as
-//! the GL preview's `h4::flares` reads it: `inner + (1 − inner)(1 −
-//! saturate((w + h) / 600))`, the same rule). Halo 4 names the reflection's
-//! own map `bitmap override` where Halo 3 says `bitmapOverride`.
-//!
-//! The draw adds `brightness × exposure` into the lit target, its exposure
-//! the executor's header (`scene.constants.view.exposure`), which the compose
-//! sets to the level's `E/8` at the starting camera fx (the scene's
-//! constants are fixed for a load: a camera moving between camera fx keeps
-//! that exposure on its flares) `[deviation, named]`.
-//!
-//! Not drawn here (the GL preview's `h4::flares` has them for objects):
-//! reflections past the first, explicit shader 46's own pixel rule, the
-//! near/far fades and the falloff/cutoff cone, the time and age functions.
-//!
-//! Where the flares are is the engine's
-//! (`blam_sim::render::render_lens_flares_halo4::{halo4_flare_sources,
-//! halo4_effect_flag_flares}`); `halo4_flare_slot` keeps Halo 4's slot for Reach's stages.
+//! Levels use the same reflection materials, evaluator and depth query at
+//! stage 17. They bake against the executor's edited scene and final visible
+//! set, and feed the flare pass the current view's self-illumination
+//! exposure. Source discovery is in `blam_sim::render::render_lens_flares_halo4`.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -99,7 +68,10 @@ use crate::render::render::ModelGpuFrame;
 use blam_sim::render_methods::render_method_types::{Gen3Texture, Gen3Value};
 #[cfg(any(test, feature = "test-support"))]
 use blam_sim::effects::lens_flares_halo4::H4FlareDraw;
-use blam_sim::effects::lens_flares_halo4::{H4FlareView, H4OcclusionRule, H4ReflectionDraw};
+use blam_sim::effects::lens_flares::FlarePass;
+use blam_sim::effects::lens_flares_halo4::{H4FlareView, H4LensFlare, H4OcclusionRule, H4ReflectionDraw};
+use blam_sim::objects::object_functions::FunctionValues;
+use blam_sim::render::render_lens_flares_halo4::H4FlareInput;
 use crate::render::lighting_interface_halo4::h4_frame_values;
 use crate::rasterizer::rasterizer_shader_definitions::{ShaderCache, ShaderStage, StageSource};
 use blam_sim::render::render_view::View;
@@ -109,7 +81,6 @@ use crate::render_methods::render_method_submit::gen3_texture;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CompareKey;
 use crate::rasterizer::rasterizer_states::CullKey;
-use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
@@ -148,6 +119,13 @@ use blam_shade::interface::{
     texture_binding,
 };
 use blam_tags::render_method::{BitmapAddressMode, BitmapFilterMode};
+
+mod collection;
+mod level;
+pub use level::{H4LevelFlareFrame, H4LevelFlares, LEVEL_FLARE_STAGE};
+pub(crate) use level::{level_flare_view, prepare_level_flare_stages, project_level};
+#[cfg(test)]
+pub(crate) use level::tests::hiding_probes;
 
 /// The flares' entry, drawn by [`flare_stage`].
 pub const FLARE_ENTRY: EntryName = EntryName("halo4_object_flare");
@@ -189,12 +167,15 @@ pub struct FlareBlock {
     pub axes: [f32; 4],
     pub modulation: [f32; 4],
     pub tint: [f32; 4],
-    /// Flip u, flip v, mirror (0 or 1), radius by occlusion (0 or 1).
+    /// Flip u, flip v, mirror (0 or 1), how many times the occlusion scales
+    /// the radius.
     pub flags: [f32; 4],
-    /// The result texel (−1: no test, wholly visible), the expected count,
-    /// the transition's steps, the falloff function.
+    /// The result texel (−1: no test, wholly visible), the expected count
+    /// (−1: the texel holds the visible share), the transition's steps, the
+    /// falloff function.
     pub occlusion: [f32; 4],
-    /// `ps_alt_exposure.g`, `ps_scale.r`, whether it draws (0 or 1), 0.
+    /// `ps_alt_exposure.g`, `ps_scale.r`, whether it draws (0 or 1), its
+    /// `pass_code`.
     pub misc: [f32; 4],
 }
 
@@ -213,6 +194,17 @@ pub enum FlareOcclusion {
     Untested,
     /// The resolve's texel and the patch's expected count.
     Counted { texel: u32, expected: f32 },
+    /// The texel a resolve wrote the visible share into.
+    Share { texel: u32 },
+}
+
+/// The shader's number for `pass`.
+fn pass_code(pass: FlarePass) -> f32 {
+    match pass {
+        FlarePass::Upright => 0.0,
+        FlarePass::Legacy => 1.0,
+        FlarePass::SidewaysGreen => 2.0,
+    }
 }
 
 /// `transition_function_evaluate`'s row for `function`, as the GPU reads
@@ -237,13 +229,6 @@ pub fn transition_from_row(row: &[f32], function: u8, value: f32) -> f32 {
     result.clamp(0.0, 1.0)
 }
 
-/// How many times the transition runs for reflection `reflection`: once per
-/// reflection up to it, each easing the last's opacity; once from the
-/// visibility without that feedback.
-pub fn transition_steps(rule: H4OcclusionRule, reflection: usize) -> u32 {
-    if rule.feedback { reflection as u32 + 1 } else { 1 }
-}
-
 #[cfg(test)]
 /// `lens_flares_render`'s visibility from the samples that passed
 /// (`H4FlareAt::visibility`).
@@ -264,7 +249,7 @@ pub fn occluded(draws: &[H4ReflectionDraw], rule: H4OcclusionRule, visibility: f
         .iter()
         .filter_map(|draw| {
             let mut opacity = visibility;
-            for _ in 0..transition_steps(rule, draw.reflection) {
+            for _ in 0..rule.steps(draw.reflection) {
                 opacity = transition_function_evaluate(rule.falloff_function, opacity);
             }
             if opacity <= SMALLEST {
@@ -272,11 +257,14 @@ pub fn occluded(draws: &[H4ReflectionDraw], rule: H4OcclusionRule, visibility: f
             }
             let mut made = draw.draw.clone();
             made.modulation[2] *= opacity;
-            if draw.radius_by_occlusion {
-                let factor = (opacity * 0.5 + 0.5).clamp(0.0, 1.0);
-                made.scale[0] *= factor;
-                made.scale[1] *= factor;
-            }
+            let eased = (opacity * 0.5 + 0.5).clamp(0.0, 1.0);
+            let factor = match draw.radius_scalings {
+                0 => 1.0,
+                1 => eased,
+                _ => eased * opacity,
+            };
+            made.scale[0] *= factor;
+            made.scale[1] *= factor;
             Some(made)
         })
         .collect()
@@ -340,6 +328,9 @@ fn visibility() -> f32 {{
     if (block.occlusion.x < 0.0) {{
         return 1.0;
     }}
+    if (block.occlusion.y < 0.0) {{
+        return flare_share(u32(block.occlusion.x));
+    }}
     var passed = flare_counts(u32(block.occlusion.x)).x;
     if (passed > 0.0 && passed < {fewest}) {{
         passed = {fewest};
@@ -379,6 +370,9 @@ fn vs_h4_object_flare(@builtin(vertex_index) vid: u32) -> FlareOut {{
     if (block.flags.w > 0.5) {{
         size = size * clamp(opacity * 0.5 + 0.5, 0.0, 1.0);
     }}
+    if (block.flags.w > 1.5) {{
+        size = size * opacity;
+    }}
     // The strip's corners (-1,-1) (1,-1) (-1,1) (1,1) as two triangles.
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0),
@@ -395,10 +389,12 @@ fn vs_h4_object_flare(@builtin(vertex_index) vid: u32) -> FlareOut {{
     var center = block.center_rotation.xy;
     let origin = block.origin_bounds.xy;
     if (block.origin_bounds.z > 0.0 || block.origin_bounds.w > 0.0) {{
-        var from_flare = center - origin;
+        let from_flare = center - origin;
         let span = length(from_flare);
-        from_flare = from_flare * (clamp(span, block.origin_bounds.z, block.origin_bounds.w) / span);
-        center = origin + from_flare;
+        // Coincident centers have no direction to clamp along.
+        if (span > 0.0) {{
+            center = origin + from_flare * (clamp(span, block.origin_bounds.z, block.origin_bounds.w) / span);
+        }}
     }}
     place = place + center;
     if (mirrored) {{
@@ -408,17 +404,27 @@ fn vs_h4_object_flare(@builtin(vertex_index) vid: u32) -> FlareOut {{
     out.position = vec4<f32>(place.x, -place.y, 0.0, 1.0);
     let u = (corner.x + 1.0) * 0.5;
     let v = (1.0 - corner.y) * 0.5;
-    out.texcoord = vec2<f32>(abs(u - block.flags.x), abs(v - block.flags.y));
+    let upright = vec2<f32>(abs(u - block.flags.x), abs(v - block.flags.y));
+    // Halo 3's legacy quad, ODST's and Reach's lay the map on its side
+    // (H3 Sapien 0x1410495F0).
+    let sideways = (corner.yx + 1.0) * 0.5;
+    out.texcoord = select(upright, sideways, block.misc.w > 0.5);
     out.brightness = block.tint.a * block.misc.x * block.misc.y * block.modulation.z * opacity;
     return out;
 }}
 
 @fragment
 fn fs_h4_object_flare(input: FlareOut) -> @location(0) vec4<f32> {{
-    // `DefaultPS`.
+    // `DefaultPS`, its hot center by the game's pass.
     let color = textureSample(flare_image, flare_sampler, input.texcoord);
-    let nth = pow(color.g, block.modulation.y);
-    let lit = vec4<f32>(nth) * block.modulation.x + color * block.tint;
+    let power = block.modulation.y;
+    var nth = vec4<f32>(pow(color.g, power));
+    if (block.misc.w > 1.5) {{
+        nth = vec4<f32>(pow(max(color.g, 1e-5), power));
+    }} else if (block.misc.w > 0.5) {{
+        nth = pow(color, vec4<f32>(power)) * color;
+    }}
+    let lit = nth * block.modulation.x + color * block.tint;
     return lit * input.brightness;
 }}
 ",
@@ -509,11 +515,75 @@ pub fn add_flares(desc: &mut FrameDesc, result: TargetRef) -> usize {
     at
 }
 
-/// What one reflection's material shares with its flare's others.
-struct FlarePass {
+/// How a resolve's counts become a flare's visibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlareCounting {
+    /// The samples passed over the patch's expected count: Halo 4's.
+    Expected,
+    /// The samples passed over those on screen: Halo 3's, ODST's and
+    /// Reach's object views.
+    OnScreen,
+}
+
+/// The pass every reflection draws with.
+pub(crate) struct SharedFlarePass {
     vertex: ShaderStage,
     fragment: ShaderStage,
     pass: PassRef,
+}
+
+impl SharedFlarePass {
+    pub(crate) fn new() -> Self {
+        let (vertex, fragment) = flare_stages();
+        let pass = PassRef { vertex: vertex.id(), fragment: Some(fragment.id()), layout: placeholder_layout().id(), interface: Some(Arc::new(flare_interface())), state: flare_state() };
+        Self { vertex, fragment, pass }
+    }
+
+    pub(crate) fn pass(&self) -> PassRef {
+        self.pass.clone()
+    }
+
+    pub(crate) fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
+        [&self.vertex, &self.fragment].into_iter().find(|stage| stage.id() == id).cloned()
+    }
+}
+
+/// Each falloff function's transition row, made once.
+#[derive(Default)]
+pub(crate) struct TransitionRows(HashMap<u8, StorageData>);
+
+impl TransitionRows {
+    pub(crate) fn row(&mut self, function: u8) -> StorageData {
+        self.0
+            .entry(function)
+            .or_insert_with(|| StorageData::new(Arc::from(transition_row(function).iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>())))
+            .clone()
+    }
+}
+
+/// A reflection's part of a [`quad_mesh`]: its quad and the quad mirrored,
+/// which the vertex stage places.
+pub(crate) fn quad_part(material: MaterialId) -> MeshPart {
+    MeshPart {
+        index_start: 0,
+        index_count: QUAD_VERTICES,
+        material,
+        kind: PartKind::Transparent,
+        sort: Some(SortPoint { position: [0.0; 3], farther: 0.0, plane: None }),
+    }
+}
+
+/// A mesh of `parts` whose vertices hold nothing: their stages place them by
+/// their index alone.
+pub(crate) fn quad_mesh(parts: Vec<MeshPart>, bounds: Aabb) -> MeshDesc {
+    MeshDesc {
+        layout: placeholder_layout(),
+        vertices: Arc::from(vec![0u8; QUAD_VERTICES as usize * 4]),
+        indices: Arc::from((0..QUAD_VERTICES).collect::<Vec<u32>>()),
+        parts,
+        streams: Vec::new(),
+        bounds,
+    }
 }
 
 /// One reflection of one flare (module doc).
@@ -522,8 +592,9 @@ pub struct H4FlareMaterial {
     pub flare: usize,
     /// Its place among the flare's reflections.
     pub reflection: usize,
-    shared: Arc<FlarePass>,
-    textures: Vec<MaterialTexture>,
+    shared: Arc<SharedFlarePass>,
+    map: MaterialTexture,
+    resolve: Arc<FlareResolvePass>,
     transition: StorageData,
     block: Mutex<FlareBlock>,
 }
@@ -549,11 +620,16 @@ impl H4FlareMaterial {
 impl MaterialPasses for H4FlareMaterial {
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
-        (entry == FLARE_ENTRY).then(|| self.shared.pass.clone())
+        (entry == FLARE_ENTRY).then(|| self.shared.pass())
     }
 
+    /// Its map, and the target the resolve writes.
     fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
-        if entry == FLARE_ENTRY { self.textures.clone() } else { Vec::new() }
+        if entry == FLARE_ENTRY {
+            vec![self.map.clone(), MaterialTexture::frame(self.resolve.target(), SamplerState::point_clamp())]
+        } else {
+            Vec::new()
+        }
     }
 
     /// Never: each draw's block holds its own reflection.
@@ -573,14 +649,14 @@ impl MaterialPasses for H4FlareMaterial {
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        [&self.shared.vertex, &self.shared.fragment].into_iter().find(|stage| stage.id() == id).cloned()
+        self.shared.stage(id)
     }
 }
 
 /// A flare's map `image` as the GL preview uploads it (`h4_flare_images`:
 /// `upload_image_linear` with its stored levels and the flare sampler).
-fn flare_map(frame: &ModelGpuFrame, flare: usize, image: usize) -> Option<MaterialTexture> {
-    let (picture, texels, mips) = frame.preview.h4.flares.get(flare)?.flare.images.get(image)?.clone();
+fn flare_map(flare: &H4LensFlare, image: usize) -> Option<MaterialTexture> {
+    let (picture, texels, mips) = flare.images.get(image)?.clone();
     let texture = Gen3Texture::sampled("flare_image", picture, texels, mips, Some(FLARE_SAMPLER));
     let (key, source, sampler) = gen3_texture(&texture, None);
     Some(MaterialTexture { key, sampler, source })
@@ -592,8 +668,7 @@ pub struct H4ObjectFlares {
     /// Each material's scene instance.
     instances: Vec<u32>,
     resolve: Arc<FlareResolvePass>,
-    /// The frame target the resolve writes and the reflections read.
-    result: TargetRef,
+    counting: FlareCounting,
     pub notes: Vec<String>,
 }
 
@@ -603,21 +678,28 @@ impl H4ObjectFlares {
     /// target `result` (where [`add_flares`] puts it). `None` (said in
     /// `notes`) with none.
     pub fn attach(frame: &ModelGpuFrame, scene: &mut Scene, result: TargetRef, notes: &mut Vec<String>) -> Option<Self> {
-        let mut flares = Self { materials: Vec::new(), instances: Vec::new(), resolve: Arc::new(FlareResolvePass::new(result, TargetRef::Depth)), result, notes: Vec::new() };
-        let (vertex, fragment) = flare_stages();
-        let pass = PassRef { vertex: vertex.id(), fragment: Some(fragment.id()), layout: placeholder_layout().id(), interface: Some(Arc::new(flare_interface())), state: flare_state() };
-        let shared = Arc::new(FlarePass { vertex, fragment, pass });
-        let results = MaterialTexture::frame(result, SamplerState { address: [wgpu::AddressMode::ClampToEdge; 3], filter: Filter::Point, anisotropy: 1, border: None, lod: [None; 2] });
-        let mut rows: HashMap<u8, StorageData> = HashMap::new();
+        let lenses = frame.preview.h4.flares.iter().map(|at| at.flare.as_ref());
+        Self::attach_lenses(lenses, FlareCounting::Expected, scene, result, notes)
+    }
+
+    pub(crate) fn attach_lenses<'a>(
+        lenses: impl IntoIterator<Item = &'a H4LensFlare>,
+        counting: FlareCounting,
+        scene: &mut Scene,
+        result: TargetRef,
+        notes: &mut Vec<String>,
+    ) -> Option<Self> {
+        let resolve = Arc::new(FlareResolvePass::new(result, TargetRef::Depth));
+        let mut flares = Self { materials: Vec::new(), instances: Vec::new(), resolve, counting, notes: Vec::new() };
+        let shared = Arc::new(SharedFlarePass::new());
+        let mut rows = TransitionRows::default();
         let mut missing = 0;
-        for (index, at) in frame.preview.h4.flares.iter().enumerate() {
-            let rule = at.occlusion_rule();
-            let transition = rows
-                .entry(rule.falloff_function)
-                .or_insert_with(|| StorageData::new(Arc::from(transition_row(rule.falloff_function).iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>())))
-                .clone();
-            for reflection in 0..at.reflection_count() {
-                let Some(map) = at.reflection_image(reflection).and_then(|image| flare_map(frame, index, image)) else {
+        let mut count = 0;
+        for (index, lens) in lenses.into_iter().enumerate() {
+            count += 1;
+            let transition = rows.row(lens.falloff_function);
+            for reflection in 0..lens.reflections.len() {
+                let Some(map) = lens.reflection_image(reflection).and_then(|image| flare_map(lens, image)) else {
                     missing += 1;
                     continue;
                 };
@@ -625,21 +707,14 @@ impl H4ObjectFlares {
                     flare: index,
                     reflection,
                     shared: Arc::clone(&shared),
-                    textures: vec![map, results.clone()],
+                    map,
+                    resolve: Arc::clone(&flares.resolve),
                     transition: transition.clone(),
                     block: Mutex::new(FlareBlock::default()),
                 });
                 scene.materials.push(MaterialEntry { passes: made.clone() });
                 let material = MaterialId(scene.materials.len() as u32 - 1);
-                let list: Vec<u32> = (0..QUAD_VERTICES).collect();
-                let mesh = MeshDesc {
-                    layout: placeholder_layout(),
-                    vertices: Arc::from(vec![0u8; QUAD_VERTICES as usize * 4]),
-                    parts: vec![MeshPart { index_start: 0, index_count: QUAD_VERTICES, material, kind: PartKind::Transparent, sort: Some(SortPoint { position: [0.0; 3], farther: 0.0, plane: None }) }],
-                    indices: Arc::from(list),
-                    streams: Vec::new(),
-                    bounds: Aabb { min: [-1.0e4; 3], max: [1.0e4; 3] },
-                };
+                let mesh = quad_mesh(vec![quad_part(material)], Aabb { min: [-1.0e4; 3], max: [1.0e4; 3] });
                 scene.meshes.push(MeshEntry { desc: mesh });
                 scene.instances.push(Instance {
                     mesh: MeshId(scene.meshes.len() as u32 - 1),
@@ -658,7 +733,7 @@ impl H4ObjectFlares {
         if missing > 0 {
             flares.notes.push(format!("{missing} flare reflections have no map and are not drawn"));
         }
-        flares.notes.push(format!("flares: {} flares, {} reflections", frame.preview.h4.flares.len(), flares.materials.len()));
+        flares.notes.push(format!("flares: {count} flares, {} reflections", flares.materials.len()));
         notes.extend(flares.notes.iter().cloned());
         if flares.materials.is_empty() {
             notes.push("no flare reflection draws".to_owned());
@@ -669,7 +744,12 @@ impl H4ObjectFlares {
 
     /// The frame target the resolve writes ([`add_flares`] puts it there).
     pub fn result(&self) -> TargetRef {
-        self.result
+        self.resolve.target()
+    }
+
+    /// Have the resolve write, and the reflections read, `result`.
+    pub(crate) fn set_result(&self, result: TargetRef) {
+        self.resolve.set_target(result);
     }
 
     /// The resolve to encode before the flares' stage (`ObjectDraw::frame_passes`).
@@ -700,48 +780,86 @@ impl H4ObjectFlares {
     /// `frame` drawn at `size`: each shown flare's patch for the resolve
     /// (in texel order) and each reflection's block (module doc).
     pub fn bake(&self, frame: &ModelGpuFrame, size: [u32; 2]) {
-        let camera = &frame.camera;
-        let eyes = camera_view_frame(camera);
-        let projector = |point: [f32; 3]| project(camera, eyes.eye, eyes.forward, point);
-        let flare_view = H4FlareView { eye: eyes.eye, forward: eyes.forward, right: eyes.right, up: eyes.up, viewport: size.map(|side| side as f32), project: &projector };
-        let view = View::of_orbit(camera, size);
         let bones = frame.bones.as_ref().map(|bones| bones.as_slice());
         let exposure = match h4_frame_values(frame, "ps_view_self_illum_exposure", size.map(|side| side as i32), 0.0) {
             Some(Gen3Value::Floats(value)) => value[1],
             _ => 0.0,
         };
-        let mut patches = Vec::new();
-        let mut each: Vec<Option<(FlareOcclusion, H4OcclusionRule, Vec<H4ReflectionDraw>)>> = Vec::new();
-        for (index, at) in frame.preview.h4.flares.iter().enumerate() {
+        let lenses = frame.preview.h4.flares.iter().map(|at| at.flare.as_ref());
+        self.bake_object(lenses, &frame.camera, size, exposure, |index| {
             if !frame.shown.is(paths::H4_FLARES, index) {
-                each.push(None);
-                continue;
+                return None;
             }
+            let at = &frame.preview.h4.flares[index];
             let values = frame.function_values_of_object(at.object);
             let colors = frame.change_colors_of_object(at.object);
-            let rule = at.occlusion_rule();
+            Some((at.input(values, &colors, bones, frame.time), values))
+        });
+    }
+
+    /// [`Self::bake`] for any game's object view: `input` gives what each of
+    /// `lenses` draws by, none for one that does not draw.
+    pub(crate) fn bake_object<'a, V: Borrow<FunctionValues>>(
+        &self,
+        lenses: impl IntoIterator<Item = &'a H4LensFlare>,
+        camera: &ModelGpuCamera,
+        size: [u32; 2],
+        exposure: f32,
+        input: impl FnMut(usize) -> Option<(H4FlareInput, Option<V>)>,
+    ) {
+        let eyes = camera_view_frame(camera);
+        let projector = |point: [f32; 3]| project(camera, eyes.eye, eyes.forward, point);
+        let flare_view = H4FlareView { eye: eyes.eye, forward: eyes.forward, right: eyes.right, up: eyes.up, viewport: size.map(|side| side as f32), project: &projector };
+        let view = View::of_orbit(camera, size);
+        let (patches, blocks) = self.bake_inputs(lenses, &view, &flare_view, exposure, input);
+        self.resolve.set_patches(patches);
+        for (material, block) in self.materials.iter().zip(blocks) {
+            material.set(block);
+        }
+    }
+
+    fn bake_inputs<'a, V: Borrow<FunctionValues>>(
+        &self,
+        lenses: impl IntoIterator<Item = &'a H4LensFlare>,
+        view: &View,
+        flare_view: &H4FlareView<'_>,
+        exposure: f32,
+        mut input: impl FnMut(usize) -> Option<(H4FlareInput, Option<V>)>,
+    ) -> (Vec<FlarePatch>, Vec<FlareBlock>) {
+        let mut patches = Vec::new();
+        let mut each: Vec<Option<(FlareOcclusion, H4OcclusionRule, Vec<H4ReflectionDraw>)>> = Vec::new();
+        for (index, lens) in lenses.into_iter().enumerate() {
+            let Some((input, values)) = input(index) else {
+                each.push(None);
+                continue;
+            };
+            let values = values.as_ref().map(Borrow::borrow);
+            let rule = lens.occlusion_rule();
             let occlusion = if rule.tests {
-                at.occlusion_patch(values, &colors, bones, &flare_view, frame.time).and_then(|patch| {
+                lens.occlusion_patch(input, values, flare_view).and_then(|patch| {
                     // The resolve counts no more than its table holds.
                     if patches.len() >= MAX_FLARES as usize {
                         return None;
                     }
-                    patches.push(FlarePatch::from_world(&view, patch.corners));
-                    Some(FlareOcclusion::Counted { texel: patches.len() as u32 - 1, expected: patch.expected })
+                    let texel = patches.len() as u32;
+                    patches.push(FlarePatch::from_world(view, patch.corners));
+                    Some(match self.counting {
+                        FlareCounting::Expected => FlareOcclusion::Counted { texel, expected: patch.expected },
+                        FlareCounting::OnScreen => FlareOcclusion::Share { texel },
+                    })
                 })
             } else {
                 Some(FlareOcclusion::Untested)
             };
-            each.push(occlusion.map(|occlusion| (occlusion, rule, at.reflection_draws(values, &colors, bones, &flare_view, frame.time))));
+            each.push(occlusion.map(|occlusion| (occlusion, rule, lens.reflection_draws(input, values, flare_view))));
         }
-        self.resolve.set_patches(patches);
-        for material in &self.materials {
-            let block = each.get(material.flare).and_then(Option::as_ref).and_then(|(occlusion, rule, draws)| {
+        let blocks = self.materials.iter().map(|material| {
+            each.get(material.flare).and_then(Option::as_ref).and_then(|(occlusion, rule, draws)| {
                 let draw = draws.iter().find(|draw| draw.reflection == material.reflection)?;
                 Some(reflection_block(draw, *occlusion, *rule, exposure))
-            });
-            material.set(block.unwrap_or_default());
-        }
+            }).unwrap_or_default()
+        }).collect();
+        (patches, blocks)
     }
 }
 
@@ -752,6 +870,7 @@ pub fn reflection_block(draw: &H4ReflectionDraw, occlusion: FlareOcclusion, rule
     let (texel, expected) = match occlusion {
         FlareOcclusion::Untested => (-1.0, 0.0),
         FlareOcclusion::Counted { texel, expected } => (texel as f32, expected),
+        FlareOcclusion::Share { texel } => (texel as f32, -1.0),
     };
     FlareBlock {
         center_rotation: flare.center_rotation,
@@ -760,9 +879,9 @@ pub fn reflection_block(draw: &H4ReflectionDraw, occlusion: FlareOcclusion, rule
         axes: flare.axes,
         modulation: flare.modulation,
         tint: flare.tint,
-        flags: [f32::from(flare.flip[0]), f32::from(flare.flip[1]), f32::from(flare.mirror), f32::from(draw.radius_by_occlusion)],
-        occlusion: [texel, expected, transition_steps(rule, draw.reflection) as f32, f32::from(rule.falloff_function)],
-        misc: [exposure, 1.0, 1.0, 0.0],
+        flags: [f32::from(flare.flip[0]), f32::from(flare.flip[1]), f32::from(flare.mirror), draw.radius_scalings as f32],
+        occlusion: [texel, expected, rule.steps(draw.reflection) as f32, f32::from(rule.falloff_function)],
+        misc: [exposure, 1.0, 1.0, pass_code(flare.pass)],
     }
 }
 
@@ -800,20 +919,24 @@ mod tests {
         assert_eq!(counted_visibility(0.0, 100.0), 0.0);
     }
 
-    /// The feedback chains the transition once per reflection; without it
-    /// each takes it once (the control: the two differ past the first).
+    /// The feedback chains the transition once per reflection, or as often as
+    /// the game runs it between two; without it each takes it once (the
+    /// control: the two differ past the first).
     #[test]
     fn the_steps_follow_the_feedback() {
-        let rule = H4OcclusionRule { falloff_function: 2, feedback: true, tests: true };
-        assert_eq!(transition_steps(rule, 0), 1);
-        assert_eq!(transition_steps(rule, 3), 4);
-        let flat = H4OcclusionRule { feedback: false, ..rule };
-        assert_eq!(transition_steps(flat, 3), 1);
+        let rule = H4OcclusionRule { falloff_function: 2, feedback: true, transitions: 1, tests: true };
+        assert_eq!(rule.steps(0), 1);
+        assert_eq!(rule.steps(3), 4);
+        let twice = H4OcclusionRule { transitions: 2, ..rule };
+        assert_eq!([twice.steps(0), twice.steps(3)], [2, 8]);
+        let flat = H4OcclusionRule { feedback: false, ..twice };
+        assert_eq!(flat.steps(3), 1);
     }
 
     fn draw() -> H4FlareDraw {
         H4FlareDraw {
             image: 0,
+            pass: FlarePass::Upright,
             center_rotation: [0.1, 0.2, 0.3, 0.0],
             scale: [0.2, 0.1, 1.5, 1.5],
             origin_bounds: [0.1, 0.2, 0.0, 0.0],
@@ -826,36 +949,48 @@ mod tests {
     }
 
     /// The opacity scales the brightness, and the size only with the radius
-    /// flag; under the least visibility nothing draws (the control: at
-    /// visibility 1 with a linear transition the draw is unchanged).
+    /// flag, by as many factors as the game takes; under the least visibility
+    /// nothing draws (the control: at visibility 1 with a linear transition
+    /// the draw is unchanged).
     #[test]
     fn the_occlusion_scales_brightness_and_flagged_radius() {
-        let rule = H4OcclusionRule { falloff_function: 0, feedback: true, tests: true };
-        let plain = H4ReflectionDraw { reflection: 0, draw: draw(), radius_by_occlusion: false };
-        let sized = H4ReflectionDraw { reflection: 1, draw: draw(), radius_by_occlusion: true };
-        let made = occluded(&[plain.clone(), sized], rule, 0.5);
-        assert_eq!(made.len(), 2);
+        let rule = H4OcclusionRule { falloff_function: 0, feedback: true, transitions: 1, tests: true };
+        let plain = H4ReflectionDraw { reflection: 0, draw: draw(), radius_scalings: 0 };
+        let once = H4ReflectionDraw { reflection: 1, draw: draw(), radius_scalings: 1 };
+        let twice = H4ReflectionDraw { reflection: 2, draw: draw(), radius_scalings: 2 };
+        let made = occluded(&[plain.clone(), once, twice], rule, 0.5);
+        assert_eq!(made.len(), 3);
         assert_eq!(made[0].modulation[2], 1.5);
         assert_eq!(made[0].scale, draw().scale);
         assert_eq!(made[1].scale[0], 0.2 * 0.75);
         assert_eq!(made[1].scale[2], 1.5, "the focal scale is not the radius");
+        assert_eq!(made[2].scale[0], 0.2 * (0.75 * 0.5));
         assert!(occluded(std::slice::from_ref(&plain), rule, 0.05).is_empty());
         assert_eq!(occluded(std::slice::from_ref(&plain), rule, 1.0), vec![draw()]);
     }
 
-    /// The block carries the draw row by row, the flags as 0 or 1, the
-    /// texel or −1 untested (the control: the two occlusions differ only in
-    /// the occlusion row).
+    /// The block carries the draw row by row, the texel or −1 untested, and
+    /// −1 for the expected count where the texel holds the share (the
+    /// control: the occlusions differ only in the occlusion row, the passes
+    /// only in their code).
     #[test]
     fn the_block_lays_out_the_draw() {
-        let rule = H4OcclusionRule { falloff_function: 3, feedback: true, tests: true };
-        let reflection = H4ReflectionDraw { reflection: 2, draw: draw(), radius_by_occlusion: true };
+        let rule = H4OcclusionRule { falloff_function: 3, feedback: true, transitions: 1, tests: true };
+        let reflection = H4ReflectionDraw { reflection: 2, draw: draw(), radius_scalings: 2 };
         let counted = reflection_block(&reflection, FlareOcclusion::Counted { texel: 5, expected: 400.0 }, rule, 0.7);
         let untested = reflection_block(&reflection, FlareOcclusion::Untested, rule, 0.7);
-        assert_eq!(counted.flags, [0.0, 1.0, 0.0, 1.0]);
+        let shared = reflection_block(&reflection, FlareOcclusion::Share { texel: 5 }, rule, 0.7);
+        assert_eq!(counted.flags, [0.0, 1.0, 0.0, 2.0]);
         assert_eq!(counted.occlusion, [5.0, 400.0, 3.0, 3.0]);
         assert_eq!(untested.occlusion[0], -1.0);
+        assert_eq!(shared.occlusion, [5.0, -1.0, 3.0, 3.0]);
         assert_eq!(FlareBlock { occlusion: counted.occlusion, ..untested }, counted);
+        assert_eq!(FlareBlock { occlusion: counted.occlusion, ..shared }, counted);
+        for (pass, code) in [(FlarePass::Upright, 0.0), (FlarePass::Legacy, 1.0), (FlarePass::SidewaysGreen, 2.0)] {
+            let reflection = H4ReflectionDraw { draw: H4FlareDraw { pass, ..draw() }, ..reflection.clone() };
+            let block = reflection_block(&reflection, FlareOcclusion::Untested, rule, 0.7);
+            assert_eq!(block.misc, [0.7, 1.0, 1.0, code]);
+        }
         assert_eq!(counted.bytes().len(), BLOCK_BYTES);
         assert_eq!(f32::from_le_bytes(counted.bytes()[0..4].try_into().unwrap()), 0.1);
     }
@@ -880,6 +1015,17 @@ mod tests {
     fn the_flare_pass_validates() {
         let module = naga::front::wgsl::parse_str(&flare_source()).expect("the flare WGSL parses");
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).expect("the flare WGSL validates");
+    }
+
+    #[test]
+    fn the_flare_shader_only_clamps_centers_with_a_direction() {
+        let source = flare_source();
+        let guarded_clamp = "if (span > 0.0) {\n\
+            center = origin + from_flare * (clamp(span, block.origin_bounds.z, block.origin_bounds.w) / span);\n\
+        }";
+        let shader_lines = source.lines().map(str::trim).collect::<Vec<_>>().join("\n");
+        assert!(shader_lines.contains(guarded_clamp));
+        assert_eq!(source.matches("/ span").count(), 1);
     }
 }
 

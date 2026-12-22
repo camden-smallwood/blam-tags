@@ -143,7 +143,11 @@ impl TimeMap {
         };
         if let Some(r) = reason {
             let floor = now.saturating_add(latency);
-            self.anchor_frame = if r == Anchor::SlipAhead { floor } else { self.last_end.max(floor) };
+            if r == Anchor::SlipAhead {
+                // Subsequent re-anchors must only fence against the new line.
+                self.last_end = floor;
+            }
+            self.anchor_frame = self.last_end.max(floor);
             self.anchor_tick = from.0;
             self.rate_millihertz = rate;
             self.anchored = true;
@@ -311,5 +315,20 @@ mod tests {
         assert_eq!(map.map(TickTime::at(Tick(1))), 50_048);
         // Spacing inside the new line is kept.
         assert_eq!(map.map(TickTime::at(Tick(0))), 49_248);
+    }
+
+    #[test]
+    fn a_slip_ahead_drops_the_old_end_for_the_next_reanchor() {
+        let mut map = TimeMap::new();
+        map.begin_batch(Tick(0), 30.0, None, 0, 2048);
+        map.end_batch(Tick(90));
+
+        assert_eq!(map.begin_batch(Tick(90), 30.0, None, 1024, 2048), Some(Anchor::SlipAhead));
+        assert_eq!(map.map(TickTime::at(Tick(90))), 3072);
+        map.end_batch(Tick(91));
+        assert_eq!(map.last_end(), 4672);
+
+        assert_eq!(map.begin_batch(Tick(0), 30.0, Some(Discontinuity::Seek), 2048, 2048), Some(Anchor::Discontinuity(Discontinuity::Seek)));
+        assert_eq!(map.map(TickTime::at(Tick(0))), 4672);
     }
 }

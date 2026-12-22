@@ -130,4 +130,8 @@ impl CornerFeed for StripFeed {
         state.refresh(view);
         state.parts.get(part).cloned().unwrap_or_else(empty_storage)
     }
+
+    fn exposure_stops(&self) -> Option<f32> {
+        Some(self.state.lock().unwrap_or_else(PoisonError::into_inner).stops)
+    }
 }

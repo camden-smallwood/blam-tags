@@ -9,7 +9,9 @@
 //!
 //! - **Sources.** A sky light with a `lens flare` sits at `eye + direction ×
 //!   1023.875`, facing the eye, white, at function value 1 (`v6[35] = 255`)
-//!   and scale 1. A structure marker sits at its `position`, facing its
+//!   and scale 1. One with a `lens flare marker name` takes the direction
+//!   from the eye to that marker of the sky's model, and is not queued when
+//!   the model has none (tag_test `0x831FC0`). A structure marker sits at its `position`, facing its
 //!   direction bytes ÷ 127, white (`0xFFFFFFFF`), value 0, scale 1, its flare
 //!   `lens flares[marker.lens flare index]`.
 //! - **Submit** (`rasterizer_lens_flare_submit` MCC `0x839890`): dropped by
@@ -75,20 +77,22 @@
 //! The sun glow (`sub_850360`, for `sun` flares and occlusion radius 50,
 //! drawn after the flares) is `sun_glow`. Not done: first-person flares (no
 //! first person in a level view: the held weapon's markers and the
-//! first-person depth range `0.967` of the window byte's top bit), lights
-//! made by effects (unattached, with a lifetime; the effect simulations do
-//! not hand their lights here), and the 128-light cap of
-//! `structure_visibility_find_objects` (every light flare in front of the
-//! eye is a candidate here; the occlusion taps hide what walls hide).
+//! first-person depth range `0.967` of the window byte's top bit). The
+//! level view uses the same admitted light datums for attached and free
+//! light flares as for the structure's dynamic lighting.
 
 pub mod object;
 pub use object::*;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use blam_sim::scenario::scenario_level_assembly_halo1::Halo1LevelAssembly;
+use blam_sim::objects::lights_halo1::dynamic_light::CeDynamicLight;
+use blam_sim::scenario::scenario_level_assembly_halo1::{Halo1LevelAssembly, Halo1Sky};
+use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::objects::lights_halo1::level_flare::{
-    CeFlareTag, CeLightFlare, FlareCamera, FlarePlace, FlareSource, FlareTable, ce_flare_sprites, occlusion_square, read_ce_flare,
+    CeFlareTag, CeLightFlare, CeSkyMarker, FlareCamera, FlarePlace, FlareSource, FlareTable, ce_flare_sprites, occlusion_square, read_ce_flare,
+    sky_light_flares,
 };
 use crate::render_methods::render_method_submit_halo1::materials::image_texture;
 use crate::render_methods::render_method_submit_halo1::materials::solid;
@@ -131,7 +135,8 @@ use crate::render_methods::render_method_submit::PassRef;
 use crate::render::render_instance::PickId;
 use crate::render::render_scene::Scene;
 use crate::render_methods::render_method_submit::VertexKind;
-use crate::render::render_visibility::VisibleSet;
+use crate::render::render_lights_halo1::CeLightSelection;
+use crate::render::render_visibility::{CeVisibility, VisibleSet};
 use crate::render::render_stages::StageDesc;
 use crate::render::render_stages::PassFilter;
 use crate::render::render_stages::Select;
@@ -402,46 +407,59 @@ pub struct CeFlares {
     /// The scene instances of the sources (`first..first + sources`).
     pub instances: std::ops::Range<u32>,
     pub notes: Vec<String>,
+    markers: std::ops::Range<usize>,
+    markers_by_cluster: HashMap<ClusterReference, Vec<usize>>,
+    by_light: Vec<Vec<usize>>,
+    by_sky: Vec<Vec<usize>>,
 }
 
 impl CeFlares {
-    /// The instances a view draws: the sky lights of the sky the camera's
-    /// cluster sees, and every structure marker of the active BSPs and
-    /// object light in front of the eye and inside its flare's far fade (the
-    /// occlusion taps hide what walls hide; the game submits only the
-    /// rendered clusters').
-    pub fn visible(&self, view: &View, sky: Option<u16>) -> Vec<u32> {
+    /// Sapien `lights_preprocess_scene` (0x500020) submits structure
+    /// markers in rendered-cluster order, then the admitted lights'
+    /// markers, then the queued sky flares. A light datum can submit
+    /// multiple markers without using additional light-admission slots.
+    pub(crate) fn visible(&self, view: &View, sky: Option<u16>, visibility: Option<&CeVisibility>, lights: &CeLightSelection<'_>, time: f32) -> Vec<u32> {
+        const MAX_WINDOW_FLARES: usize = 1024;
         let Some(table) = &self.table else { return Vec::new() };
         let camera = FlareCamera::of(view);
-        table
-            .sources
-            .iter()
-            .enumerate()
-            .filter(|(_, source)| match source.place {
-                FlarePlace::Sky { .. } => source.sky.is_some() && source.sky == sky,
-                FlarePlace::Marker { position, .. } | FlarePlace::Light { position, .. } => {
-                    let depth = dot(sub(position, camera.eye), camera.forward);
-                    let far = table.tags[source.tag].far_fade;
-                    depth > 0.0 && (far == 0.0 || depth < far)
-                }
+        let markers = visibility.into_iter().flat_map(|region| &region.clusters)
+            .filter_map(|hit| self.markers_by_cluster.get(&hit.cluster)).flatten().copied();
+        let fallback_markers = self.markers.clone().filter(|_| visibility.is_none());
+        let attached = lights.datum_indices().iter().filter_map(|&index| self.by_light.get(index)).flatten().copied();
+        let sky = sky.and_then(|index| self.by_sky.get(usize::from(index))).into_iter().flatten().copied();
+        markers.chain(fallback_markers).chain(attached).chain(sky)
+            .filter_map(|index| {
+                let source = table.source_at(index, time)?;
+                let tag = &table.tags[source.tag];
+                let depth = dot(sub(source.at(camera.eye).0, camera.eye), camera.forward);
+                (!tag.first_person_only && source.color[3] > 0.0 && (tag.far_fade == 0.0 || depth < tag.far_fade)).then_some((index, depth))
             })
-            .map(|(i, _)| table.first_instance + i as u32)
+            .take(MAX_WINDOW_FLARES)
+            // The native submit does not reject points behind the eye; its
+            // occlusion/draw projection does, after they used a queue slot.
+            .filter_map(|(index, depth)| (depth > 0.0).then_some(table.first_instance + index as u32))
             .collect()
     }
 }
 
-/// The flares of `assembly` and of the objects' `lights` placed into
-/// `scene`: one material and one mesh (a quad a reflection) per flare tag,
-/// one instance per source.
-pub fn ce_place_flares(reader: &TagLoader, assembly: &Halo1LevelAssembly, lights: Vec<CeLightFlare>, scene: &mut Scene) -> CeFlares {
-    let mut out = CeFlares::default();
-    let mut tags: Vec<CeFlareTag> = Vec::new();
-    let mut by_path: std::collections::HashMap<String, Option<usize>> = std::collections::HashMap::new();
-    let mut tag_of = |path: &str, notes: &mut Vec<String>| -> Option<usize> {
-        *by_path.entry(path.to_ascii_lowercase()).or_insert_with(|| match read_ce_flare(reader, path) {
+/// The flare tags the sources name, each read once.
+struct FlareTags<'a> {
+    reader: &'a TagLoader,
+    tags: Vec<CeFlareTag>,
+    by_path: HashMap<String, Option<usize>>,
+}
+
+impl<'a> FlareTags<'a> {
+    fn new(reader: &'a TagLoader) -> Self {
+        Self { reader, tags: Vec::new(), by_path: HashMap::new() }
+    }
+
+    /// `path`'s index in the tags; none for one without a reflection.
+    fn get(&mut self, path: &str, notes: &mut Vec<String>) -> Option<usize> {
+        *self.by_path.entry(path.to_ascii_lowercase()).or_insert_with(|| match read_ce_flare(self.reader, path) {
             Ok(tag) if !tag.reflections.is_empty() => {
-                tags.push(tag);
-                Some(tags.len() - 1)
+                self.tags.push(tag);
+                Some(self.tags.len() - 1)
             }
             Ok(_) => None,
             Err(why) => {
@@ -449,45 +467,107 @@ pub fn ce_place_flares(reader: &TagLoader, assembly: &Halo1LevelAssembly, lights
                 None
             }
         })
-    };
+    }
+}
+
+/// The flares of the lights an edit placed into `scene`, by themselves:
+/// `flares` at their markers. `lights` are all of the level's, which
+/// [`CeFlares::visible`] is told of by index.
+pub(crate) fn ce_place_light_flares(reader: &TagLoader, flares: Vec<CeLightFlare>, lights: &[Arc<CeDynamicLight>], scene: &mut Scene) -> CeFlares {
+    let mut out = CeFlares::default();
+    let mut tags = FlareTags::new(reader);
     let mut sources = Vec::new();
+    let lights = add_light_flares(&mut out, &mut tags, &mut sources, flares, lights);
+    place_table(&mut out, FlareTable { tags: tags.tags, sources, first_instance: 0, lights, sky_markers: Vec::new() }, scene);
+    out
+}
+
+/// A source for each of `flares` whose light is one of `lights`; the ones
+/// kept, in the sources' order.
+fn add_light_flares(out: &mut CeFlares, tags: &mut FlareTags<'_>, sources: &mut Vec<FlareSource>, flares: Vec<CeLightFlare>, lights: &[Arc<CeDynamicLight>]) -> Vec<CeLightFlare> {
+    let datum_index: HashMap<_, _> = lights.iter().enumerate().map(|(index, light)| (Arc::as_ptr(light), index)).collect();
+    out.by_light.resize_with(lights.len(), Vec::new);
+    let mut kept = Vec::new();
+    for flare in flares {
+        let Some(&index) = datum_index.get(&Arc::as_ptr(&flare.light)) else { continue };
+        let Some(reference) = flare.light.definition.lens_flare.as_ref() else { continue };
+        let Some(tag) = tags.get(&reference.path, &mut out.notes) else { continue };
+        out.by_light[index].push(sources.len());
+        let place = FlarePlace::Light { position: flare.position, forward: flare.forward, light: kept.len() as u32 };
+        sources.push(FlareSource { place, tag, color: [1.0; 4], value: 0.0, scale: 1.0, sky: None });
+        kept.push(flare);
+    }
+    kept
+}
+
+/// The flares of `assembly` and of the objects' `lights` placed into
+/// `scene`. `find_sky_marker` finds a sky's model's marker, by the sky's
+/// index and the marker's name.
+pub fn ce_place_flares(
+    reader: &TagLoader,
+    assembly: &Halo1LevelAssembly,
+    mut markers: Vec<CeLightFlare>,
+    lights: &[Arc<CeDynamicLight>],
+    find_sky_marker: &mut dyn FnMut(usize, &Halo1Sky, &str) -> Option<CeSkyMarker>,
+    scene: &mut Scene,
+) -> CeFlares {
+    let mut out = CeFlares::default();
+    let mut tags = FlareTags::new(reader);
+    let mut sources = Vec::new();
+    let mut sky_markers = Vec::new();
+    out.by_sky.resize_with(assembly.skies.len(), Vec::new);
     for (index, sky) in assembly.skies.iter().enumerate() {
         let Some(sky) = sky else { continue };
-        for light in &sky.lights {
-            let Some(flare) = light.lens_flare.as_ref() else { continue };
-            if !light.lens_flare_marker_name.is_empty() {
-                out.notes.push(format!("{}: a light at marker `{}` (the sky model's markers are not read); placed by its direction", sky.tag.path, light.lens_flare_marker_name));
-            }
-            let Some(tag) = tag_of(&flare.path, &mut out.notes) else { continue };
-            sources.push(FlareSource { place: FlarePlace::Sky { direction: light.direction }, tag, color: [1.0; 4], value: 1.0, scale: 1.0, sky: Some(index as u16) });
+        for (flare, place) in sky_light_flares(sky, |name| find_sky_marker(index, sky, name), &mut sky_markers) {
+            let Some(tag) = tags.get(&flare.path, &mut out.notes) else { continue };
+            out.by_sky[index].push(sources.len());
+            sources.push(FlareSource { place, tag, color: [1.0; 4], value: 1.0, scale: 1.0, sky: Some(index as u16) });
         }
     }
+    let first_marker = sources.len();
     for bsp in &assembly.bsps {
-        for marker in &bsp.lens_flare_markers {
+        let mut source_by_marker = vec![None; bsp.lens_flare_markers.len()];
+        for (index, marker) in bsp.lens_flare_markers.iter().enumerate() {
             let Some(Some(flare)) = bsp.lens_flares.get(usize::from(marker.lens_flare)) else { continue };
-            let Some(tag) = tag_of(&flare.path, &mut out.notes) else { continue };
+            let Some(tag) = tags.get(&flare.path, &mut out.notes) else { continue };
+            source_by_marker[index] = Some(sources.len());
             sources.push(FlareSource { place: FlarePlace::Marker { position: marker.position, forward: marker.direction }, tag, color: [1.0; 4], value: 0.0, scale: 1.0, sky: None });
         }
+        for (cluster, entry) in bsp.clusters.iter().enumerate() {
+            let (first, count) = entry.lens_flare_markers;
+            let first = usize::from(first).min(source_by_marker.len());
+            let end = (first + usize::from(count)).min(source_by_marker.len());
+            if first < end {
+                out.markers_by_cluster.insert(ClusterReference { bsp: bsp.index, cluster: cluster as u16 }, source_by_marker[first..end].iter().flatten().copied().collect());
+            }
+        }
     }
-    // The objects' lights (`lights_preprocess_scene`): colour, value and
-    // scale read at the draw's time (`FlareTable::source_at`).
-    let mut kept_lights = Vec::new();
-    for light in lights {
-        let Some(flare) = light.light.definition.lens_flare.as_ref() else { continue };
-        let Some(tag) = tag_of(&flare.path, &mut out.notes) else { continue };
-        let place = FlarePlace::Light { position: light.light.position, forward: light.light.forward, light: kept_lights.len() as u32 };
-        sources.push(FlareSource { place, tag, color: [1.0; 4], value: 0.0, scale: 1.0, sky: None });
-        kept_lights.push(light);
-    }
+    out.markers = first_marker..sources.len();
+    // Free effect datums submit at their own origin. Attached datums
+    // already have one flare position for each matched marker.
+    markers.extend(lights.iter().filter(|light| light.fixed.is_some() || light.live.is_some()).map(|light| CeLightFlare {
+        light: Arc::clone(light),
+        position: light.position,
+        forward: light.forward,
+        marker_scale: 1.0,
+    }));
+    let kept_lights = add_light_flares(&mut out, &mut tags, &mut sources, markers, lights);
     if !kept_lights.is_empty() {
         let lit = kept_lights.iter().filter(|l| l.light.color(0.0) != [0.0; 3]).count();
-        out.notes.push(format!("lens flares: {} object light flares ({lit} lit at rest)", kept_lights.len()));
+        out.notes.push(format!("lens flares: {} light flares ({lit} lit at rest)", kept_lights.len()));
     }
-    if sources.is_empty() {
-        return out;
+    place_table(&mut out, FlareTable { tags: tags.tags, sources, first_instance: 0, lights: kept_lights, sky_markers }, scene);
+    out
+}
+
+/// `table`'s sources at the end of `scene`: one material and one mesh (a
+/// quad a reflection) per flare tag, one instance per source.
+fn place_table(out: &mut CeFlares, table: FlareTable, scene: &mut Scene) {
+    if table.sources.is_empty() {
+        return;
     }
     let first = scene.instances.len() as u32;
-    let table = Arc::new(FlareTable { tags, sources, first_instance: first, lights: kept_lights });
+    let table = Arc::new(FlareTable { first_instance: first, ..table });
     let vertex = flare_stage_source("vs_flare");
     let fragment = flare_stage_source("fs_flare");
     let pass = PassRef { vertex: vertex.id(), fragment: Some(fragment.id()), layout: screen_quad_layout().id(), interface: None, state: flare_pass_state() };
@@ -535,7 +615,6 @@ pub fn ce_place_flares(reader: &TagLoader, assembly: &Halo1LevelAssembly, lights
     }
     out.instances = first..scene.instances.len() as u32;
     out.table = Some(table);
-    out
 }
 
 /// The lens flare stage of `view` (pass 23, last): `instances` drawn, the
@@ -611,6 +690,47 @@ mod tests {
             animation_function: PeriodicFunction::One,
             animation_period: 0.0,
             animation_phase: 0.0,
+        }
+    }
+
+    #[test]
+    fn each_view_submits_only_its_rendered_clusters_flare_markers() {
+        use crate::render::render_lights_halo1::CeLightAdmission;
+        use blam_sim::visibility::visibility_collection::{VisibilityRegion, VisibleCluster};
+        use blam_sim::visibility::visibility_projections_and_volumes::VisibilityProjection;
+        use blam_tags::math::{RealPoint3d, RealVector3d};
+
+        let a = ClusterReference { bsp: 0, cluster: 0 };
+        let b = ClusterReference { bsp: 0, cluster: 1 };
+        let source = FlareSource { place: FlarePlace::Marker { position: [10.0, 0.0, 0.0], forward: [-1.0, 0.0, 0.0] }, tag: 0, color: [1.0; 4], value: 0.0, scale: 1.0, sky: None };
+        let sky = FlareSource { place: FlarePlace::Sky { direction: [1.0, 0.0, 0.0] }, sky: Some(0), ..source };
+        let flares = CeFlares {
+            table: Some(Arc::new(FlareTable { tags: vec![tag(Vec::new())], sources: vec![sky, source, source], first_instance: 10, lights: Vec::new(), sky_markers: Vec::new() })),
+            markers: 1..3,
+            markers_by_cluster: HashMap::from([(a, vec![1]), (b, vec![2])]),
+            by_sky: vec![vec![0]],
+            ..Default::default()
+        };
+        let projection = VisibilityProjection {
+            position: RealPoint3d::default(),
+            forward: RealVector3d { i: 1.0, j: 0.0, k: 0.0 },
+            up: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+            tan_half: [1.0; 2],
+            z_near: 0.1,
+            z_far: None,
+        };
+        let walk = |clusters: &[ClusterReference]| {
+            let region = VisibilityRegion {
+                clusters: clusters.iter().map(|&cluster| VisibleCluster { cluster, first_volume: 0, volume_count: 0 }).collect(),
+                ..Default::default()
+            };
+            CeVisibility::from_region(&region, &projection, 20.0)
+        };
+        let view = view([1.0, 0.0, 0.0]);
+        let admission = CeLightAdmission::default();
+        for (clusters, expected) in [(&[a][..], &[11, 10][..]), (&[b, a], &[12, 11, 10]), (&[], &[10])] {
+            let walk = walk(clusters);
+            assert_eq!(flares.visible(&view, Some(0), Some(&walk), &admission.select(Some(&walk), 0.0), 0.0).as_slice(), expected);
         }
     }
 

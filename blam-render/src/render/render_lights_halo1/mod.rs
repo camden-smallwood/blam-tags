@@ -20,7 +20,7 @@
 //!   light own object`; c15–c20 of the model
 //!   stages ([`ce_object_point_lights`](blam_sim::objects::lights_halo1::dynamic_light::ce_object_point_lights)).
 //! - **Structure** (`lights_render_diffuse` MCC `0x7FC690`): per light the
-//!   surfaces in its sphere ([`halo1_light_bounding_sphere`]) redrawn by
+//!   surfaces in its [sphere](blam_sim::objects::object_attachments_halo1::halo1_light_bounding_sphere) redrawn by
 //!   `environment_diffuse_light.vsh` + `fx/env_diffuse_lights.psh`
 //!   (`_rasterizer_environment_diffuse_lights_begin` `0x8484C0`, per light
 //!   `0x847FA0`, per surface `0x8486F0`): texture 0 the bump map (none
@@ -32,12 +32,11 @@
 //!   colour, c1 the shader's `material color`. Blend ONE, ONE on RGB, alpha
 //!   test above 0 (in the shader), depth EQUAL, not written, culled CCW.
 //!
-//! The specular pass (12) is `specular_lights`. Not here: lights made by
-//! effects, and the cluster partition the game draws lights from
-//! (every light reaches every surface in its sphere here; the game's
-//! `sub_7F9760` limits it to the clusters its sphere touches, a superset of
-//! what its attenuation lets show).
+//! The specular pass (12) uses the same per-window admission. Each pass
+//! gathers receivers from the current sphere and the view's surface bits.
 
+pub(crate) mod admission;
+pub(crate) use admission::{CeLightAdmission, CeLightSelection, flare_only_radii};
 pub mod specular;
 pub use specular::*;
 pub mod object;
@@ -46,17 +45,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use blam_sim::objects::lights_halo1::dynamic_light::CeDynamicLight;
-use blam_sim::objects::object_attachments_halo1::{halo1_diffuse_light_constants, halo1_light_bounding_sphere};
+use blam_sim::objects::object_attachments_halo1::halo1_diffuse_light_constants;
 
 use crate::render_methods::render_method_submit_halo1::materials::clamp_bilinear;
 use crate::render_methods::render_method_submit_halo1::materials::image_texture;
 use crate::render_methods::render_method_submit_halo1::materials::put;
 use crate::render_methods::render_method_submit_halo1::materials::put_register;
 use crate::render_methods::render_method_submit_halo1::materials::solid;
-use crate::render::render_structure_halo1::receivers::GatheredPart;
-use crate::render::render_structure_halo1::receivers::gather;
-use crate::render::render_structure_halo1::receivers::place;
-use blam_sim::structures::structures_halo1::meets_sphere;
+use crate::render::render_structure_halo1::receivers::{ReceiverMesh, place};
+use crate::render::render_structure_halo1::surfaces::SurfaceGeometry;
 use crate::render::render_structure_halo1::CeEnvironmentLook;
 use crate::render::render_structure_halo1::CeLinkedPass;
 use crate::render::render_structure_halo1::CeStructureBuilder;
@@ -105,6 +102,12 @@ pub const DIFFUSE_LIGHT_VERTEX: &str = "environment_diffuse_light.vsh";
 pub const DIFFUSE_LIGHT_PIXEL: &str = "env_diffuse_lights.psh";
 /// `FAKELIGHT_OFFSET`: c13–c17.
 const LIGHT_REGISTERS: u32 = 13;
+
+/// `lights_preprocess_scene` (MCC 0x7FB590) does not submit black lights
+/// or dynamic lights with no radius.
+fn light_is_active(color: [f32; 3], radius: f32) -> bool {
+    radius.is_finite() && radius > 0.0 && color != [0.0; 3]
+}
 
 /// The diffuse pass's state (`0x8484C0`): ONE, ONE on RGB, depth EQUAL and
 /// not written, culled CCW (D3D's winding under the y turn).
@@ -175,8 +178,9 @@ impl CeLightReceiverMaterial {
         let radius = light.radius(time);
         // A light with no radius this frame lights nothing: black, which the
         // pass's alpha test drops.
-        let color = if radius > 0.0 { light.color(time) } else { [0.0; 3] };
-        let constants = halo1_diffuse_light_constants(light.position, radius.max(1e-4), &light.gel_basis(time));
+        let color = light.color(time);
+        let color = if light_is_active(color, radius) { color } else { [0.0; 3] };
+        let constants = halo1_diffuse_light_constants(light.place().position, radius.max(1e-4), &light.gel_basis(time));
         for (k, row) in constants.iter().enumerate() {
             put(&mut bytes, block, "c", LIGHT_REGISTERS + k as u32, row);
         }
@@ -220,30 +224,42 @@ pub fn rasterizer_data_map(reader: &TagLoader, name: &str, kind: SamplerKind) ->
 }
 
 /// The lights' structure receivers, placed.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CeLightReceivers {
     /// The receiver instances, drawn by the light stage.
     pub instances: Vec<u32>,
-    /// Per light: how many structure triangles it redraws.
-    pub triangles: Vec<usize>,
-    /// Per light: its receiver instances (one per cluster mesh it reaches).
+    /// Per light: its receiver instances.
     pub per_light: Vec<Vec<u32>>,
+    /// Per light: the slots to fill with surfaces gathered for the view.
+    pub(crate) receiver_meshes: Vec<Option<ReceiverMesh>>,
     pub notes: Vec<String>,
 }
 
-/// Every light's receivers into `scene` (module doc): per light, the
-/// opaque structure triangles in its sphere at its largest radius, one
-/// receiver material per (light, environment).
-pub fn ce_place_light_receivers(
+impl CeLightReceivers {
+    /// Add the receivers of the lights past the first `lights`, placed by
+    /// themselves.
+    pub(crate) fn append(&mut self, lights: usize, added: Self) {
+        self.instances.extend(added.instances);
+        self.per_light.resize_with(lights, Vec::new);
+        self.per_light.extend(added.per_light);
+        self.receiver_meshes.resize_with(lights, || None);
+        self.receiver_meshes.extend(added.receiver_meshes);
+        self.notes.extend(added.notes);
+    }
+}
+
+/// Register one receiver material per (light, environment).
+pub(crate) fn ce_place_light_receivers(
     builder: &mut CeStructureBuilder,
     part_scene: &mut Scene,
     structure_ids: &HashMap<u32, usize>,
     structure: &[Arc<CeStructureMaterial>],
-    structure_instances: u32,
+    geometry: Option<&SurfaceGeometry>,
     lights: &[Arc<CeDynamicLight>],
 ) -> CeLightReceivers {
     let mut out = CeLightReceivers::default();
-    if lights.is_empty() {
+    let Some(geometry) = geometry else { return out };
+    if !lights.iter().any(|light| light.definition.dynamic) {
         return out;
     }
     let linked = match builder.shaders.pass(DIFFUSE_LIGHT_VERTEX, DIFFUSE_LIGHT_PIXEL) {
@@ -261,20 +277,24 @@ pub fn ce_place_light_receivers(
         }
     };
     for light in lights {
-        let mut placed: Vec<(GatheredPart, MaterialId)> = Vec::new();
-        let (center, radius) = halo1_light_bounding_sphere(light.position, light.forward, light.reach(), &light.definition);
-        let gathered = gather(part_scene, structure_instances, |corners| meets_sphere(corners, center, radius));
-        out.triangles.push(gathered.iter().map(|g| g.indices.len() / 3).sum());
-        for g in gathered {
-            let Some(look) = structure_ids.get(&g.material.0).and_then(|&index| structure.get(index)).map(|m| &m.look) else { continue };
+        if !light.definition.dynamic {
+            out.per_light.push(Vec::new());
+            out.receiver_meshes.push(None);
+            continue;
+        }
+        let materials: Vec<_> = geometry.opaque_materials().filter_map(|source| {
+            let look = &structure.get(*structure_ids.get(&source.0)?)?.look;
             let material = Arc::new(CeLightReceiverMaterial::new(Arc::clone(&linked), look, Arc::clone(light), attenuation.as_ref()));
             let id = MaterialId(part_scene.materials.len() as u32);
             part_scene.materials.push(MaterialEntry { passes: material });
-            placed.push((g, id));
+            Some((source, id))
+        }).collect();
+        let receiver = place(part_scene, geometry, materials, LIGHT_RECEIVER, LIGHT_PICK_KIND);
+        if let Some(mesh) = &receiver {
+            out.instances.push(mesh.instance);
         }
-        let instances = place(part_scene, placed, LIGHT_RECEIVER, LIGHT_PICK_KIND);
-        out.instances.extend_from_slice(&instances);
-        out.per_light.push(instances);
+        out.per_light.push(receiver.iter().map(|mesh| mesh.instance).collect());
+        out.receiver_meshes.push(receiver);
     }
     out
 }

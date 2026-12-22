@@ -5,6 +5,47 @@ use crate::tag_files::tag_fields::elements;
 use crate::objects::object_functions::TypeExporter;
 use blam_tags::TagFile;
 
+/// The Halo 2 human jeep's engine export. A preview supplies angular
+/// velocity directly, independently of the controller and seat power.
+#[derive(Debug, Clone, Copy)]
+pub struct Halo2JeepEngine {
+    pub maximum_angular_velocity: f32,
+}
+
+impl Halo2JeepEngine {
+    /// MCC 0x88317C: a motion controller or the control flag makes this
+    /// export true. A zero RPM alone cannot say whether there is a driver.
+    pub const CONTROL: &'static str = "driver_seat_occupied";
+    pub const RPM: &'static str = "engine_rpm";
+
+    pub fn read(tag: &TagFile) -> Option<Self> {
+        if tag.header.group_tag != u32::from_be_bytes(*b"vehi")
+            || blam_tags::game::Game::of(tag) != blam_tags::game::Game::Halo2
+            || tag.root().read_enum_name("type").as_deref() != Some("human jeep")
+        {
+            return None;
+        }
+        let maximum_angular_velocity = tag.root().read_real("engine max angular velocity")?;
+        (maximum_angular_velocity.is_finite() && maximum_angular_velocity >= 0.0)
+            .then_some(Self { maximum_angular_velocity })
+    }
+
+    /// MCC 0x8D0F3E–0x8D0F6E: engine angular velocity divided by the
+    /// definition maximum, with a zero-denominator guard.
+    pub fn normalized_rpm(self, angular_velocity: f32) -> f32 {
+        if self.maximum_angular_velocity == 0.0 { 0.0 } else { angular_velocity / self.maximum_angular_velocity }
+    }
+}
+
+#[test]
+fn halo2_jeep_rpm_uses_the_definition_maximum() {
+    let engine = Halo2JeepEngine { maximum_angular_velocity: 7.75 };
+    assert_eq!(engine.normalized_rpm(0.0), 0.0);
+    assert_eq!(engine.normalized_rpm(3.875), 0.5);
+    assert_eq!(engine.normalized_rpm(7.75), 1.0);
+    assert_eq!(Halo2JeepEngine { maximum_angular_velocity: 0.0 }.normalized_rpm(1.0), 0.0);
+}
+
 /// One of Halo 2's function exporters: the names it claims, with what an idle
 /// object, just placed, gives each. MCC `halo2_tag_test`; the object one is
 /// `sub_86A360`, and every type asks it first.
@@ -61,7 +102,7 @@ pub const OBJECT_EXPORTS: ExportTable = &[
 /// `illumination` it passes to the weapon held, and claims only with one in
 /// hand; the held weapon's own functions answer for it here.
 const UNIT_EXPORTS: ExportTable = &[
-    ("driver_seat_occupied", 0.0),
+    (Halo2JeepEngine::CONTROL, 0.0),
     ("gunner_seat_occupied", 0.0),
     ("driver_seat_power", 0.0),
     ("gunner_seat_power", 0.0),
@@ -116,7 +157,7 @@ const VEHICLE_EXPORTS: ExportTable = &[
     ("right_tread_position", 0.0),
     ("right_tread_velocity", 0.0),
     ("tread_grind", 0.0),
-    ("engine_rpm", 0.0),
+    (Halo2JeepEngine::RPM, 0.0),
     ("engine_power", 0.0),
     ("engine_hack", 0.0),
     ("jump", 0.0),

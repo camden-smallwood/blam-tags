@@ -13,10 +13,10 @@
 //!   `objects::object_placement`): the `Halo3LevelObjects::objects` index. That
 //!   list walks `Level::objects` in order but leaves out sound scenery and
 //!   objects whose placement is missing, then appends objects no placement
-//!   made (a model variant's children, skies, flock boids). The index
-//!   replays that rule ([`object_pick_placements`]); where the Halo 3 rig
-//!   keeps the list itself (`LevelScene::halo3.rig.objects`) the list is read
-//!   instead, so a variant child resolves to its root's placement.
+//!   made (a model variant's children, skies, flock boids). The scene keeps
+//!   the list ([`level_object_placements`]), so a variant child resolves to
+//!   the placement it came with; a scene drawn without its game's frame
+//!   replays the rule ([`object_pick_placements`]).
 
 use std::collections::HashMap;
 
@@ -64,18 +64,30 @@ pub fn object_pick_placements(family: GameFamily, created: &[CreatedObject], pla
     }
 }
 
-/// [`object_pick_placements`] read from the Halo 3 family's own list: each
-/// object's placement, or its root's for an object no placement made (a
-/// variant child); `None` for a sky or a boid.
+/// [`object_pick_placements`] read from the level's own list (Halo 3 on):
+/// the placement of the object each came with
+/// ([`LevelObjects::created_with`](blam_sim::objects::object_placement::LevelObjects::created_with));
+/// `None` for a sky or a boid.
 pub fn halo3_list_placements(objects: &Halo3LevelObjects, created: &[CreatedObject]) -> Vec<Option<u32>> {
-    objects
-        .objects
-        .iter()
-        .map(|o| {
-            let made = if o.created != u32::MAX { o.created } else { objects.objects.get(o.root as usize)?.created };
-            created.get(made as usize).map(|c| c.placement)
-        })
-        .collect()
+    let made = |index: usize| created.get(objects.created_with(index)? as usize).map(|made| made.placement);
+    (0..objects.objects.len()).map(made).collect()
+}
+
+/// By `PickId::object` index, the placement that made each object of `level`
+/// as `scene` drew it: from the scene's own object list where it keeps one,
+/// else by the family's rule.
+pub fn level_object_placements(level: &Level, scene: &LevelScene) -> Vec<Option<u32>> {
+    let list = if let Some(halo3) = &scene.halo3 {
+        halo3.rig.as_ref().map(|rig| &rig.objects)
+    } else if let Some(reach) = &scene.reach {
+        Some(&*reach.objects)
+    } else {
+        scene.halo4.as_ref().map(|halo4| &*halo4.objects)
+    };
+    match list.filter(|list| !list.objects.is_empty()) {
+        Some(list) => halo3_list_placements(list, &level.objects),
+        None => object_pick_placements(level.scenario.family, &level.objects, &level.scenario.placements),
+    }
 }
 
 /// Pick to subject, subject to placement and instances.
@@ -96,13 +108,7 @@ pub struct PlacementIndex {
 impl PlacementIndex {
     /// The index of `level` as `scene` drew it.
     pub fn build(level: &Level, scene: &LevelScene) -> Self {
-        let m = &level.scenario;
-        let rig_list = scene.halo3.as_ref().and_then(|h| h.rig.as_ref()).map(|rig| &rig.objects);
-        let by_placement = match rig_list {
-            Some(list) => halo3_list_placements(list, &level.objects),
-            None => object_pick_placements(m.family, &level.objects, &m.placements),
-        };
-        Self::from_parts(&level.objects, &m.placements, &by_placement, &scene.scene)
+        Self::from_parts(&level.objects, &level.scenario.placements, &level_object_placements(level, scene), &scene.scene)
     }
 
     /// The index from its parts: `created` (`Level::objects`), the
@@ -200,12 +206,12 @@ impl PlacementIndex {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use blam_sim::scenario::scenario::PlacementSource;
     use blam_tags::math::RealPoint3d;
 
-    fn placement(kind: ObjectType, block_index: u32, at: [f32; 3]) -> Placement {
+    pub(crate) fn placement(kind: ObjectType, block_index: u32, at: [f32; 3]) -> Placement {
         Placement {
             kind,
             definition: None,
@@ -234,6 +240,33 @@ mod tests {
 
     fn created(placement: u32) -> CreatedObject {
         CreatedObject { placement, bsps: Default::default(), device_position: None }
+    }
+
+    /// A variant's child goes with the object it was made with, not with
+    /// the placement that object is attached to; a sky's goes with none.
+    #[test]
+    fn a_variant_child_names_the_placement_it_came_with() {
+        use blam_sim::objects::object_placement::{LevelObjects, test_placed_object};
+        use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+        let object = |created: u32, parent: Option<u32>, root: u32| {
+            let mut object = test_placed_object(0, "", IDENTITY_TRANSFORM);
+            (object.created, object.parent, object.root) = (created, parent, root);
+            object
+        };
+        let made_by_none = u32::MAX;
+        let list = LevelObjects {
+            objects: vec![
+                object(0, None, 0),
+                object(1, Some(0), 0),
+                object(made_by_none, Some(1), 0),
+                object(made_by_none, Some(2), 0),
+                object(made_by_none, None, 4),
+                object(made_by_none, Some(4), 4),
+            ],
+            ..LevelObjects::default()
+        };
+        let objects = Halo3LevelObjects { list, ..Default::default() };
+        assert_eq!(halo3_list_placements(&objects, &[created(7), created(9)]), [Some(7), Some(9), Some(9), Some(9), None, None]);
     }
 
     /// Halo 3's list leaves sound scenery out, so the scenery after it is

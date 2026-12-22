@@ -7,5 +7,8 @@ pub use compose::*;
 mod falls_tests;
 mod frame;
 #[cfg(test)]
+mod m10_lighting_tests;
+#[cfg(test)]
 mod m10_sky_tests;
+mod preload;
 pub use frame::*;

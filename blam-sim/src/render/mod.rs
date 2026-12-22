@@ -35,6 +35,7 @@ pub mod render_lens_flares_halo2;
 pub mod render_lens_flares_halo4;
 pub mod render_lens_flares_reach;
 pub mod render_lens_flares;
+pub mod render_light_suppression_halo2;
 pub mod render_lightmap_shadows_halo2;
 pub mod render_lightmap_shadows_halo4;
 pub mod render_lightmap_shadows_reach;

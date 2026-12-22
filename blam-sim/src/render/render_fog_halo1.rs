@@ -234,6 +234,14 @@ fn clamp01(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
 }
 
+/// The plane of planar fog that has none of its own, across the camera's
+/// forward: at the far distance in a region (mode 2), at the eye with no
+/// planar fog (mode 0).
+fn camera_fog_plane(mode: u8, eye: [f32; 3], forward: [f32; 3], z_far: f32) -> [f32; 4] {
+    let distance = dot(forward, eye) + if mode == 2 { z_far } else { 0.0 };
+    [forward[0], forward[1], forward[2], distance]
+}
+
 /// The fog of one view (module doc, steps 1–3).
 pub fn halo1_view_fog(i: &Halo1FogInputs<'_>) -> Halo1ViewFog {
     let atm = i.atmospheric;
@@ -257,8 +265,6 @@ pub fn halo1_view_fog(i: &Halo1FogInputs<'_>) -> Halo1ViewFog {
     }
 
     // `_rasterizer_window_set_fog`.
-    let f = i.forward;
-    let fe = dot(f, i.eye);
     let mut atmospheric_density = if atm.maximum_density <= 0.0 { 1.0 } else { atm.maximum_density };
     let (atmospheric_start, atmospheric_end) = if atm_opaque == 0.0 {
         atmospheric_density = 0.0;
@@ -281,7 +287,7 @@ pub fn halo1_view_fog(i: &Halo1FogInputs<'_>) -> Halo1ViewFog {
                 },
                 PlanarFogSource::Region { .. } => PlanarFogState {
                     mode: 2,
-                    plane: [f[0], f[1], f[2], fe + z_far],
+                    plane: camera_fog_plane(2, i.eye, i.forward, z_far),
                     color: fog.color,
                     maximum_density: density,
                     opaque_distance: planar_opaque,
@@ -289,11 +295,18 @@ pub fn halo1_view_fog(i: &Halo1FogInputs<'_>) -> Halo1ViewFog {
                 },
             }
         }
-        _ => PlanarFogState { mode: 0, plane: [f[0], f[1], f[2], fe], color: [1.0; 3], maximum_density: 0.0, opaque_distance: 1.0, opaque_depth: 1.0 },
+        _ => PlanarFogState {
+            mode: 0,
+            plane: camera_fog_plane(0, i.eye, i.forward, z_far),
+            color: [1.0; 3],
+            maximum_density: 0.0,
+            opaque_distance: 1.0,
+            opaque_depth: 1.0,
+        },
     };
     Halo1ViewFog {
         eye: i.eye,
-        forward: f,
+        forward: i.forward,
         z_far,
         atmospheric_color: atm.color,
         atmospheric_density,
@@ -318,6 +331,19 @@ pub struct FogVertexConstants {
 }
 
 impl Halo1ViewFog {
+    /// This fog in a window drawn from another camera (a mirror's). The game
+    /// chooses the settings and the far distance once, from the real camera
+    /// (`render_window_setup_camera`, CE Sapien `0x504B40`), and each window
+    /// then measures them from its own camera (`_rasterizer_window_set_fog`,
+    /// tag_test `0x83F4D0`).
+    pub fn seen_from(&self, eye: [f32; 3], forward: [f32; 3]) -> Halo1ViewFog {
+        let mut fog = Halo1ViewFog { eye, forward, ..*self };
+        if fog.planar.mode != 1 {
+            fog.planar.plane = camera_fog_plane(fog.planar.mode, eye, forward, fog.z_far);
+        }
+        fog
+    }
+
     /// `N·E − d`: the eye's height above the fog plane.
     pub fn eye_height(&self) -> f32 {
         let p = self.planar.plane;
@@ -632,6 +658,36 @@ mod tests {
         let k = above.object_fog_constants([30.0, 0.0, 0.0]);
         assert_eq!(k[2], [0.0, 0.0, 0.0, 1.0]);
         assert_eq!(k[0][3], 1.0);
+    }
+
+    /// A mirror's window keeps the real camera's settings and measures them
+    /// from the reflected camera, for every planar mode.
+    #[test]
+    fn a_mirror_window_measures_the_real_cameras_fog_from_its_own_camera() {
+        let atm = AtmosphericFog { color: [0.5; 3], maximum_density: 1.0, start_distance: 0.0, opaque_distance: 100.0 };
+        let water = fog(20.0, 4.0);
+        let plane = RealPlane3d { i: 0.0, j: 0.0, k: 1.0, d: 0.0 };
+        let modes = [None, Some((PlanarFogSource::Plane { plane, fog: 0 }, &water)), Some((PlanarFogSource::Region { fog: 0 }, &water))];
+        // The real camera looks along +x at a mirror on x = 10; the
+        // reflected one stands at x = 20 and looks back along −x.
+        let (eye, forward) = ([20.0, 0.0, 5.0], [-1.0, 0.0, 0.0]);
+        for (mode, planar) in modes.into_iter().enumerate() {
+            let real = halo1_view_fog(&inputs(atm, planar, [0.0, 0.0, 5.0]));
+            let mirrored = real.seen_from(eye, forward);
+            assert_eq!(usize::from(mirrored.planar.mode), mode);
+            // The same as a camera standing there in the same fog.
+            let there = halo1_view_fog(&Halo1FogInputs { eye, forward, ..inputs(atm, planar, eye) });
+            assert_eq!(mirrored, there, "mode {mode}");
+            assert_eq!(real.seen_from(real.eye, real.forward), real, "mode {mode}");
+            // A point 50 units in front of the reflected camera is behind
+            // the real one: only the reflected window fogs it.
+            let point = [-30.0, 0.0, 5.0];
+            assert_eq!(mirrored.object_fog_constants(point)[0][3], 0.5, "mode {mode}");
+            assert_eq!(real.object_fog_constants(point)[0][3], 1.0, "mode {mode}");
+        }
+        // A fog plane stays where the level has it.
+        let real = halo1_view_fog(&inputs(atm, modes[1], [0.0, 0.0, 5.0]));
+        assert_eq!(real.seen_from(eye, forward).planar.plane, real.planar.plane);
     }
 
     #[test]

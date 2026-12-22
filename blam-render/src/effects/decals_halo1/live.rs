@@ -12,15 +12,16 @@
 //! triangles from a storage buffer by vertex index), one per batch key any
 //! of the level's effect decal definitions can make.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use blam_sim::structures::structure_runtime_decals_halo1::{CeDecalCache, Halo1DecalInputs, Halo1DecalMesh, MOST_DECALS, live_decal_alpha};
+use blam_sim::visibility::hidden_objects::HiddenObjects;
 
 use crate::effects::decals_halo1::decal_alpha_reference;
 use crate::effects::decals_halo1::decal_branch;
 use crate::effects::decals_halo1::decal_entry;
-use crate::effects::decals_halo1::decal_state;
+use crate::effects::decals_halo1::decal_layer_state;
 use crate::render::views::render_player_view_halo1::level_view::CeLevelView;
 use crate::render_methods::render_method_submit_halo1::materials::image_texture;
 use crate::render_methods::render_method_submit_halo1::materials::solid;
@@ -182,7 +183,7 @@ pub fn live_decal_keys(inputs: &Halo1DecalInputs) -> Vec<LiveDecalKey> {
         if d.water_effect {
             continue;
         }
-        let images = d.bitmap_sizes.len().max(1);
+        let images = d.sheet.sizes.len().max(1);
         for bitmap_index in 0..images {
             let key = LiveDecalKey { layer: d.layer, blend_function: d.blend_function, map: d.map.as_ref().map(|m| m.path.to_ascii_lowercase()), bitmap_index };
             if !keys.contains(&key) {
@@ -201,11 +202,44 @@ pub struct CeLiveDecals {
     /// The level's decal vertex cache and `decals` array, which the sets'
     /// decal makers allocate from as they run.
     cache: Arc<CeDecalCache>,
+    hidden: HiddenObjects,
+}
+
+/// One batch's records at the last step.
+#[derive(Debug)]
+struct LiveBatch {
+    data: StorageData,
+    /// Each decal in it: the object whose effect made it, and the byte its
+    /// records end at.
+    decals: Vec<(Option<u32>, usize)>,
+}
+
+impl LiveBatch {
+    fn empty() -> Self {
+        Self { data: StorageData::new(Arc::from(Vec::new())), decals: Vec::new() }
+    }
+
+    /// The records without those of the objects in `hidden`.
+    fn shown(&self, hidden: &HashSet<u32>) -> StorageData {
+        let gone = |object: &Option<u32>| object.is_some_and(|object| hidden.contains(&object));
+        if !self.decals.iter().any(|(object, _)| gone(object)) {
+            return self.data.clone();
+        }
+        let mut kept = Vec::new();
+        let mut start = 0;
+        for (object, end) in &self.decals {
+            if !gone(object) {
+                kept.extend_from_slice(&self.data.bytes[start..*end]);
+            }
+            start = *end;
+        }
+        StorageData::new(Arc::from(kept))
+    }
 }
 
 #[derive(Debug, Default)]
 struct LiveState {
-    data: Vec<StorageData>,
+    batches: Vec<LiveBatch>,
     /// Decals standing at the last step, and those past their lifetime or
     /// beyond the pool.
     standing: usize,
@@ -221,7 +255,14 @@ impl CeLiveDecals {
         let all: Vec<LiveDecalCell> = keys.into_iter().map(|key| (key, None)).chain(cells.into_iter().map(|(key, cell)| (key, Some(cell)))).collect();
         let count = all.len();
         let keys = all.into_iter().enumerate().map(|(at, key)| (key, at)).collect();
-        Self { keys, state: Mutex::new(LiveState { data: (0..count).map(|_| StorageData::new(Arc::from(Vec::new()))).collect(), ..LiveState::default() }), cache }
+        let batches = (0..count).map(|_| LiveBatch::empty()).collect();
+        Self { keys, state: Mutex::new(LiveState { batches, ..LiveState::default() }), cache, hidden: HiddenObjects::default() }
+    }
+
+    /// Leave out the decals of the objects `hidden` holds, as it stands at
+    /// each draw.
+    pub fn follow(&mut self, hidden: &HiddenObjects) {
+        self.hidden = hidden.clone();
     }
 
     /// The cache it shares with the sets' decal makers.
@@ -243,21 +284,23 @@ impl CeLiveDecals {
     /// head).
     pub fn advance(&self, sets: &[CeScenerySet]) {
         self.cache.step();
-        let mut records: Vec<Vec<f32>> = (0..self.keys.len()).map(|_| Vec::new()).collect();
+        // Each batch's records and decals, as `LiveBatch` holds them.
+        let mut records: Vec<Vec<u8>> = vec![Vec::new(); self.keys.len()];
+        let mut decals: Vec<Vec<(Option<u32>, usize)>> = vec![Vec::new(); self.keys.len()];
         let (mut standing, mut gone, mut unkeyed) = (0usize, 0usize, 0usize);
         // Newest first: by the request's clock time, the latest first.
-        let mut made: Vec<(f32, f32, &Halo1DecalMesh)> = Vec::new();
+        let mut made: Vec<(f32, f32, Option<u32>, &Halo1DecalMesh)> = Vec::new();
         for set in sets {
             for request in set.effects.decal_requests() {
                 let Some(meshes) = &request.made else { continue };
                 let born = set.effects.time_of_tick(request.tick);
                 let age = set.time() - born;
-                made.extend(meshes.iter().map(|mesh| (born, age, mesh)));
+                made.extend(meshes.iter().map(|mesh| (born, age, set.object, mesh)));
             }
         }
         made.sort_by(|a, b| b.0.total_cmp(&a.0));
         {
-            for &(_, age, mesh) in &made {
+            for &(_, age, object, mesh) in &made {
                     let alive = mesh.cache_id.is_none_or(|id| self.cache.alive(id));
                     let alpha = if alive { live_decal_alpha((mesh.lifetime, mesh.decay, mesh.intensity), age) } else { None };
                     let Some(alpha) = alpha else {
@@ -285,19 +328,20 @@ impl CeLiveDecals {
                     let [_, r, g, b] = mesh.color;
                     let color = [r, g, b, alpha].map(|byte| f32::from(byte) / 255.0);
                     let out = &mut records[at];
-                    if out.len() / LIVE_DECAL_FLOATS + mesh.indices.len() > self.capacity(at) as usize {
+                    if out.len() / (LIVE_DECAL_FLOATS * 4) + mesh.indices.len() > self.capacity(at) as usize {
                         continue;
                     }
                     for &index in &mesh.indices {
                         let Some(v) = mesh.vertices.get(index as usize) else { continue };
-                        out.extend_from_slice(&[v.position[0], v.position[1], v.position[2], 1.0]);
-                        out.extend_from_slice(&color);
-                        out.extend_from_slice(&[v.texcoord[0], v.texcoord[1], 0.0, 0.0]);
+                        let place = [v.position[0], v.position[1], v.position[2], 1.0];
+                        let uv = [v.texcoord[0], v.texcoord[1], 0.0, 0.0];
+                        out.extend([place, color, uv].iter().flatten().flat_map(|v| v.to_le_bytes()));
                     }
+                    decals[at].push((object, out.len()));
             }
         }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.data = records.iter().map(|floats| StorageData::new(Arc::from(floats.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()))).collect();
+        state.batches = records.into_iter().zip(decals).map(|(bytes, decals)| LiveBatch { data: StorageData::new(Arc::from(bytes)), decals }).collect();
         state.standing = standing;
         state.gone = gone;
         state.unkeyed = unkeyed;
@@ -325,10 +369,13 @@ impl CeLiveDecals {
         out
     }
 
-    /// The records of batch `at`.
+    /// The records of batch `at`, without a hidden object's.
     pub fn records(&self, at: usize) -> StorageData {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.data.get(at).cloned().unwrap_or_else(|| StorageData::new(Arc::from(Vec::new())))
+        match state.batches.get(at) {
+            Some(batch) => batch.shown(&self.hidden.current_created()),
+            None => StorageData::new(Arc::from(Vec::new())),
+        }
     }
 
     /// Decals standing, gone (past their lifetime or the pool) and unkeyed at the last step.
@@ -360,13 +407,17 @@ impl std::fmt::Debug for CeLiveDecalBatch {
 }
 
 impl MaterialPasses for CeLiveDecalBatch {
+    fn corner_stride(&self, _: EntryName) -> Option<usize> {
+        Some(LIVE_DECAL_FLOATS * 4)
+    }
+
     fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
         (entry == self.entry).then(|| PassRef {
             vertex: self.vertex.id(),
             fragment: Some(self.fragment.id()),
             layout: placeholder_layout().id(),
             interface: None,
-            state: decal_state(self.blend_function),
+            state: decal_layer_state(self.blend_function, self.layer),
         })
     }
 
@@ -455,4 +506,25 @@ pub fn ce_place_live_decals(builder: &mut CeStructureBuilder, live: &Arc<CeLiveD
         });
     }
     first..scene.instances.len() as u32
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::render::render_visibility_publish::HidingProbe;
+
+    /// A batch of three decals, by one record byte or two each: of no
+    /// object (which always draws), of object 0 and of object 1.
+    pub(crate) fn hiding_probe(hidden: &HiddenObjects) -> HidingProbe {
+        const NO_OBJECT: u8 = 9;
+        let data = StorageData::new(Arc::from(vec![NO_OBJECT, NO_OBJECT, 0, 1, 1]));
+        let batch = LiveBatch { data, decals: vec![(None, 2), (Some(0), 3), (Some(1), 5)] };
+        let state = Mutex::new(LiveState { batches: vec![batch], ..LiveState::default() });
+        let live = CeLiveDecals { keys: HashMap::new(), state, cache: Arc::default(), hidden: hidden.clone() };
+        HidingProbe::new("decals of effects", move |_| {
+            let records = live.records(0);
+            let objects = records.bytes.strip_prefix(&[NO_OBJECT; 2]).expect("no object's decal stays");
+            objects.iter().map(|&object| u32::from(object)).collect()
+        })
+    }
 }

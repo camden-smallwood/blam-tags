@@ -1,7 +1,7 @@
 //! Halo CE's shaders resolved to the textures and passes the preview draws.
 
 use blam_sim::render::pass_animation_halo1::CeNumeric;
-use crate::render_methods::render_method_submit_halo1::ce_camo_pass;
+use crate::render_methods::render_method_submit_halo1::ce_camo_passes;
 use crate::render_methods::render_method_submit_halo1::ce_model_passes;
 use crate::render_methods::render_method_submit_halo1::ce_transparent_passes;
 use crate::render_methods::render_method_submit_halo1::read_ce_camo_settings;
@@ -108,7 +108,7 @@ pub fn resolve_ce_shader(
             Ok(settings) => {
                 let two_sided = flags.has("two-sided");
                 textures.dx9_layers[Dx9Layer::ActiveCamo as usize] =
-                    vec![ce_camo_pass(settings, two_sided, &mut bitmap)];
+                    ce_camo_passes(settings, root, group, two_sided, &mut bitmap);
             }
             // Active Camo then draws the plain model; the footer says why,
             // unless the shader's own passes already did.

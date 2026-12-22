@@ -18,6 +18,7 @@ use blam_sim::render::render_view::view_frame_of;
 use blam_sim::effects::effects::EffectOnsets;
 use blam_sim::effects::effects::projectiles::SetFlight;
 use blam_sim::objects::object_functions::FunctionValues;
+use blam_sim::objects::object_functions::live::EffectValues;
 use blam_sim::render::render_view::View;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_tags::math::matrix_math::affine_inverse;
@@ -178,7 +179,9 @@ pub struct ParticleSet {
     /// colour (`particles::h2_system_color`); the effect's initial grey
     /// (`0x808080`, `sub_7CCFB0`) where no level lights it.
     pub h2_radiosity: [[f32; 3]; 2],
-    /// Reach's area screen effects' exposure stops.
+    /// Reach's exposure stops: the view's in a level
+    /// ([`SetFeed::set_exposure_stops`](crate::effects::effects::SetFeed::set_exposure_stops)),
+    /// the area screen effects' in the object preview.
     pub stops: f32,
     /// Where particles land, in the systems' space (`particle_ground`).
     pub ground: f32,
@@ -187,6 +190,8 @@ pub struct ParticleSet {
     pub surface: Option<Arc<dyn blam_sim::effects::particles::ParticleSurface>>,
     /// Each owner's function values (`function_values_of_object`); none at rest.
     pub values: HashMap<u8, FunctionValues>,
+    /// What owner 0's values move with, in a level ([`Self::follow`]).
+    follows: Option<EffectValues>,
     /// The pose the systems' markers ride on, where there is one.
     pub bones: Option<Arc<Vec<[f32; 4]>>>,
     /// The load the field runs for: another starts it again.
@@ -302,6 +307,7 @@ impl ParticleSet {
             ground: 0.0,
             surface: None,
             values: HashMap::new(),
+            follows: None,
             bones: None,
             load: 0,
             follows_camera: false,
@@ -348,6 +354,17 @@ impl ParticleSet {
             }
         }
         self.values = values;
+    }
+
+    /// Read the function values of a level object, owner 0, from `values`:
+    /// as each advance's time has them, where they move.
+    pub fn follow(&mut self, values: EffectValues) {
+        match values {
+            EffectValues::Still(values) => {
+                self.values.insert(0, Arc::unwrap_or_clone(values));
+            }
+            EffectValues::Live(..) => self.follows = Some(values),
+        }
     }
 
     pub fn systems(&self) -> &[Arc<ParticleSystem>] {
@@ -469,6 +486,10 @@ impl ParticleSet {
         if self.flight.is_some() {
             self.advance_flight(time, local);
             return;
+        }
+        if let Some(follows) = &self.follows {
+            let values = follows.follow(&mut self.onsets, time);
+            self.values.insert(0, Arc::unwrap_or_clone(values));
         }
         // The systems run in the placement's space; a world system's gravity
         // and self-acceleration are the world's (`FieldWorld`).
@@ -601,15 +622,23 @@ impl ParticleSet {
     /// `draw_particle_system` builds them: hidden systems and those with a
     /// material of their own give none.
     pub fn quads(&mut self, view: &ViewFrame) -> Vec<SystemQuads> {
+        let mut out = Vec::with_capacity(self.systems.len());
+        self.each_quad(view, true, |quad| out.push(quad));
+        out
+    }
+
+    /// Send each system's corners to the level feed as soon as they are
+    /// ready. The feed only needs the storage bytes; sorting uses
+    /// [`Self::sort_place`] separately.
+    pub(super) fn each_quad(&mut self, view: &ViewFrame, sort_distance: bool, mut emit: impl FnMut(SystemQuads)) {
         let local = self.local_view(view);
         let identity = self.transform == IDENTITY_TRANSFORM;
-        let scale = max_axis_scale(&self.transform);
         let (clock, posed) = self.clock();
         let bones = posed.as_deref().map(Vec::as_slice);
-        let mut out = Vec::with_capacity(self.systems.len());
+        let sort_scale = if sort_distance && !identity { max_axis_scale(&self.transform) } else { 1.0 };
         for (index, system) in self.systems.iter().enumerate() {
             if system.look.material.is_some() || !self.shown.get(index).copied().unwrap_or(true) {
-                out.push(SystemQuads { system: index, distance: 0.0, corners: Vec::new() });
+                emit(SystemQuads { system: index, distance: 0.0, corners: Vec::new() });
                 continue;
             }
             let values = self.values.get(&system.object);
@@ -628,7 +657,7 @@ impl ParticleSet {
             }
             // The sort distance is the local one scaled back to the world's
             // (a placement turns and scales uniformly).
-            let distance = self.field.distance(index, system, bones, &local) * if identity { 1.0 } else { scale };
+            let distance = if sort_distance { self.field.distance(index, system, bones, &local) * sort_scale } else { 0.0 };
             if !identity {
                 for corner in &mut corners {
                     place_corner(&self.transform, corner);
@@ -653,9 +682,8 @@ impl ParticleSet {
                     fog_corner(atmosphere, view.eye, exposure, corner);
                 }
             }
-            out.push(SystemQuads { system: index, distance, corners });
+            emit(SystemQuads { system: index, distance, corners });
         }
-        out
     }
 
     /// System `index`'s live emitters for `view` (world space), as the GL
@@ -810,6 +838,38 @@ mod set_tests {
         set.transform = scale_translation(2.0, [-1.0, 0.0, 0.0]);
         assert!(close(set.sort_place(0).0, [-1.0, 0.0, 0.0]));
         assert_eq!(set.sort_place(9).0, set.origin(), "no such system sorts from the origin");
+    }
+
+    /// A level object's set reads its functions at each time it is run to:
+    /// an effect its scale starts is as old as the scale's last start, after
+    /// a rewind too. One that holds still keeps its values.
+    #[test]
+    fn a_set_follows_its_objects_functions() {
+        use blam_sim::objects::object_functions::live::blinking_test_level;
+        let set_of = |values: EffectValues| {
+            let system = Arc::new(ParticleSystem::for_test(0, "blink", Vec::new()));
+            let mut set = ParticleSet::new("test".to_owned(), vec![system], IDENTITY_TRANSFORM);
+            set.follow(values);
+            set
+        };
+        let objects = blinking_test_level();
+        let object = Arc::clone(objects.live.get(0).expect("its functions move"));
+        let mut set = set_of(EffectValues::following(object, &["blink".to_owned()]).expect("it comes on"));
+        let moments: [(f32, Option<f32>); 5] = [(2.25, None), (2.75, Some(2.5)), (3.25, None), (3.9, Some(3.5)), (2.75, Some(2.5))];
+        for (time, began) in moments {
+            set.advance_still(time);
+            let values = &set.values[&0];
+            assert_eq!(values["blink"] > 0.0, began.is_some(), "at {time}");
+            if let Some(began) = began {
+                let onset = set.onsets.of(0, "blink", Some(values), time);
+                assert!((onset - began).abs() < 0.05, "at {time}: {onset}");
+            }
+        }
+        let mut still = set_of(EffectValues::Still(Arc::new(FunctionValues::from([("blink".to_owned(), 0.5)]))));
+        for time in [2.25, 2.75] {
+            still.advance_still(time);
+            assert_eq!(still.values[&0]["blink"], 0.5, "at {time}");
+        }
     }
 
     /// The default lighting is the GL preview's probe packed as the engine

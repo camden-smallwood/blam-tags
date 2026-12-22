@@ -5,6 +5,8 @@
 //! - the `stipple` fade around the albedo and static lighting stages
 //!   ([`stipple::insert_stipple_stages`](crate::rasterizer::rasterizer_stipple_odst::insert_stipple_stages)), the fade pass being on from the
 //!   view's start to the end of static lighting;
+//! - the dark target in ODST's format, `R10G10B10A2`, and its own bloom
+//!   threshold over it;
 //! - no SSAO after albedo (the Halo 3 frame draws none);
 //! - camera fx with the vision overlay and no palette bloom override
 //!   ([`camera_fx::odst_camera_fx_values`](blam_sim::render::camera_fx_settings_odst::odst_camera_fx_values), per view through
@@ -22,11 +24,13 @@ use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use blam_sim::render::render_view::View;
 use crate::render::screen_postprocess::PostChain;
 use blam_sim::render::camera_fx_settings::{CameraFxLayer, CameraFxValues};
+use crate::render::views::render_player_view::DARK_TARGET;
 use crate::render::views::render_player_view::Halo3LevelState;
 use crate::render::views::render_player_view::Halo3Slot;
 use crate::render::views::render_player_view::halo3_frame;
 use crate::render::render_stages::FrameDesc;
 use crate::render::render_stages::StageDesc;
+use crate::render::render_stages::TargetRef;
 #[cfg(test)]
 use crate::render::screen_postprocess::PostChainOf as _;
 
@@ -59,6 +63,13 @@ pub fn odst_frame(post: &PostChain, layers: &[(Halo3Slot, StageDesc)], layer_sha
         ..post.clone()
     };
     let mut frame = halo3_frame(&odst_post, layers, layer_shaders);
+    // Surface 16 of ODST's table (Sapien 0x1416F7790): linear, where Halo 3's
+    // is sRGB. The main target is 8-bit sRGB in both (`FrameDesc::hdr_format`).
+    if let TargetRef::Frame(dark) = DARK_TARGET
+        && let Some(target) = frame.targets.get_mut(dark as usize)
+    {
+        target.format = wgpu::TextureFormat::Rgb10a2Unorm;
+    }
     let mut added = OdstFrameAdded::default();
     if let Some(view) = extras.view {
         if let Some(sets) = extras.stipple {
@@ -106,7 +117,6 @@ mod tests {
     use blam_sim::render::camera_fx_settings::{Exposure, PaletteOverride, Param};
     use crate::render::views::render_player_view::ClusterSelections;
     use crate::render::render_visibility::VisibleSet;
-    use crate::render::render_stages::StageKind;
 
     fn view() -> View {
         let position = [0.0, 0.0, 0.0];
@@ -141,8 +151,10 @@ mod tests {
         let at = |name: &str| names.iter().position(|n| *n == name).unwrap_or_else(|| panic!("{name} in {names:?}"));
         assert!(at("odst stipple (albedo)") < at("halo3 albedo") && at("halo3 albedo") < at("odst albedo (faded)"));
         assert!(at("odst static lighting (faded)") < at("halo3 composite"));
+        assert!(frame.stages[at("halo3 static lighting")].depth_read_only);
+        assert!(!frame.stages[at("odst static lighting (faded)")].depth_read_only, "the pair writes stencil");
         assert_eq!(names.last(), Some(&"odst visr"));
-        assert!(matches!(frame.stages.last().unwrap().kind, StageKind::FullScreen(_)));
+        assert_eq!(frame.stages.last().unwrap().kind.full_screen_shader(), Some(frame.shaders.last().unwrap().id()));
         assert_eq!(frame.shaders.len(), halo3.shaders.len() + 1);
     }
 

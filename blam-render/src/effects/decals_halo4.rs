@@ -29,8 +29,12 @@
 //!   none; the material's `alpha blend mode`; colour writes RGB on target 0
 //!   and RG on target 1 (`set_color_write_enable(0, 7)`, `(1, 3)`); stencil
 //!   mode 10 (`set_stencil_mode` M `0x140857E90`: `NOT_EQUAL` against 0x20,
-//!   read mask 0x20, no write): a decal skips pixels a decorator or imposter
-//!   stamped (mode 9 writes bit 5); the albedo draws' mode 16 clears it.
+//!   read mask 0x20, no write): a decal skips pixels a decorator, an
+//!   imposter or an object's queued part stamped (mode 9 writes bit 5; the
+//!   queued parts, [`part_stencil_reference`]); the albedo draws' mode 16
+//!   clears it.
+//! - **Visibility.** None: every decal of the level draws, whatever clusters
+//!   the view reaches ([`draw_every_decal`]).
 //! - **Constants.** `vsCurrentTimeLifetime.x` the system's `material shader
 //!   fade time` (at least 1e−4, M `0x14025E860`); the vertex's
 //!   `position.w`, its creation time, is 0 and `vs_time` 0, so the vertex
@@ -44,6 +48,8 @@
 //! Not drawn as the engine does: the per-decal stipple and fade (static
 //! decals have none read), the separate alpha blend mode 5 (both targets'
 //! alpha writes are off, so it changes nothing).
+//!
+//! [`part_stencil_reference`]: crate::render_methods::render_method_submit_halo4::part_stencil_reference
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -107,6 +113,7 @@ use crate::render::render_mesh::PartKind;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render::render_instance::PickId;
 use crate::render::render_scene::Scene;
+use crate::render::render_visibility::VisibleSet;
 use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_stages::TargetRef;
 use crate::render::render_stages::PassFilter;
@@ -505,6 +512,18 @@ pub fn h4_decals_layer(scene: &mut Scene, decals: &Halo4Decals, inputs: &Halo4De
     built
 }
 
+/// The view draws each of `decals`, the scene instances of the level's
+/// decals, in their list's order: `RenderDecals` walks its lists testing only
+/// the definition's flag bit 0, with no cluster, volume or frustum test
+/// (Halo 4 Sapien 0x14050BEC0, H2AMP Sapien 0x14050A050).
+pub fn draw_every_decal(visible: &mut VisibleSet, decals: std::ops::Range<u32>) {
+    if decals.is_empty() {
+        return;
+    }
+    visible.instances.retain(|(instance, _)| !decals.contains(instance));
+    visible.instances.extend(decals.map(|instance| (instance, 1.0)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,6 +550,21 @@ mod tests {
         assert_eq!((stencil.front.compare, stencil.read_mask, stencil.write_mask), (wgpu::CompareFunction::NotEqual, 0x20, 0));
         assert!(decal_stencil_passes(0x0F) && decal_stencil_passes(0x00));
         assert!(!decal_stencil_passes(0xAF) && !decal_stencil_passes(0xA0), "a decorator's or imposter's pixel is skipped");
+        assert!(!decal_stencil_passes(0x2F), "an object's queued part is skipped");
+    }
+
+    /// A decal draws whether or not the walk reached its cluster; what is no
+    /// decal keeps what the walk gave it, and a level without decals changes
+    /// nothing (the controls).
+    #[test]
+    fn every_decal_draws_whatever_the_walk_reached() {
+        let walked = VisibleSet { instances: vec![(3, 0.5), (6, 1.0), (9, 1.0)], ..VisibleSet::default() };
+        let mut visible = walked.clone();
+        draw_every_decal(&mut visible, 5..8);
+        assert_eq!(visible.instances, [(3, 0.5), (9, 1.0), (5, 1.0), (6, 1.0), (7, 1.0)]);
+        let mut none = walked.clone();
+        draw_every_decal(&mut none, std::ops::Range::default());
+        assert_eq!(none.instances, walked.instances);
     }
 
     /// The stages sit at their slots: the albedo call after the albedo and

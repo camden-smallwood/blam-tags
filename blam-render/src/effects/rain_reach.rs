@@ -141,9 +141,13 @@ pub fn rain_noise(reader: &TagLoader, path: &str) -> Result<Vec<f32>, String> {
         .collect())
 }
 
-/// The last view's corners with the exposure bits they were made at, and
-/// the storage they filled.
-type RainCache = (Option<(View, u32)>, Option<StorageData>);
+#[derive(Default)]
+struct RainCache {
+    corners: Option<(View, u32, StorageData)>,
+    /// The top-down occlusion map depends only on the eye. Turning in place
+    /// changes the drops' cube and billboards but leaves this map intact.
+    occlusion: Option<([u32; 3], RainOcclusion)>,
+}
 
 /// The drops' corners per view: each view's drop cube, occlusion map and
 /// live drops (the engine side's still), kept while the view holds.
@@ -174,12 +178,20 @@ impl RainFeed {
 
     /// The live drops' quads seen from `view`.
     pub fn corners_for(&self, view: &ViewFrame) -> Vec<ParticleCorner> {
+        self.exposed_corners(view, &self.occlusion_at(view.eye), self.exposure())
+    }
+
+    fn occlusion_at(&self, eye: [f32; 3]) -> RainOcclusion {
+        let mut occlusion = RainOcclusion::cleared(eye, self.params.occlusion_size);
+        occlusion.rasterize(&self.occluders);
+        occlusion
+    }
+
+    fn exposed_corners(&self, view: &ViewFrame, occlusion: &RainOcclusion, exposure: f32) -> Vec<ParticleCorner> {
         let p = &self.params;
         let density = p.density;
         let center = rain_center(view.eye, view.forward, density);
         let offset = virtual_offset(self.state, center, density);
-        let mut occlusion = RainOcclusion::cleared(view.eye, p.occlusion_size);
-        occlusion.rasterize(&self.occluders);
         let velocity = p.velocity();
         let cube_velocity = velocity.map(|c| c / density);
         // `rain_sample_and_update`: a motion under 0.01 wu a frame is
@@ -191,8 +203,8 @@ impl RainFeed {
         let mut out = Vec::new();
         for (index, &noise) in self.noise.iter().enumerate() {
             let cube = drop_cube(index, noise, offset);
-            if drop_alive_still(cube, cube_velocity, center, density, &occlusion) {
-                drop_corners(drop_world(cube, center, density), 1.0, view.eye, motion, p, self.exposure(), &mut out);
+            if drop_alive_still(cube, cube_velocity, center, density, occlusion) {
+                drop_corners(drop_world(cube, center, density), 1.0, view.eye, motion, p, exposure, &mut out);
             }
         }
         out
@@ -203,12 +215,26 @@ impl CornerFeed for RainFeed {
     fn corners(&self, part: usize, view: &View) -> StorageData {
         let _ = part;
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = (*view, self.exposure.load(Ordering::Relaxed));
-        if cache.0 != Some(key) || cache.1.is_none() {
-            let corners = self.corners_for(&view_frame_of(view));
-            *cache = (Some(key), Some(StorageData::new(Arc::from(pack_corners(&corners)))));
+        let exposure = self.exposure.load(Ordering::Relaxed);
+        if let Some((last, at, storage)) = &cache.corners
+            && last == view && *at == exposure
+        {
+            return storage.clone();
         }
-        cache.1.clone().unwrap_or_else(|| StorageData::new(Arc::from(Vec::new())))
+        let frame = view_frame_of(view);
+        let corners = if crate::render::render::frame_caches_off("campaign_effects") {
+            self.exposed_corners(&frame, &self.occlusion_at(frame.eye), f32::from_bits(exposure))
+        } else {
+            let eye = frame.eye.map(f32::to_bits);
+            if cache.occlusion.as_ref().is_none_or(|(last, _)| *last != eye) {
+                cache.occlusion = Some((eye, self.occlusion_at(frame.eye)));
+            }
+            let (_, occlusion) = cache.occlusion.as_ref().unwrap();
+            self.exposed_corners(&frame, occlusion, f32::from_bits(exposure))
+        };
+        let storage = StorageData::new(Arc::from(pack_corners(&corners)));
+        cache.corners = Some((*view, exposure, storage.clone()));
+        storage
     }
 }
 
@@ -305,7 +331,7 @@ impl ReachRainLayer {
         let look = SpriteShader { base_map: Some(image), samplers: [None; 4], ..SpriteShader::plain(AlphaBlendMode::PreMultipliedAlpha) };
         let frame = view_frame_of(camera);
         let state = still_virtual_state(frame.eye, frame.forward, p.density, p.velocity(), STILL_FRAME_SECONDS);
-        let feed = Arc::new(RainFeed { params: p.clone(), noise, occluders, state, exposure: AtomicU32::new(stops_exposure(stops)[0].to_bits()), cache: Mutex::new((None, None)) });
+        let feed = Arc::new(RainFeed { params: p.clone(), noise, occluders, state, exposure: AtomicU32::new(stops_exposure(stops)[0].to_bits()), cache: Mutex::new(RainCache::default()) });
         let fed = MaterialFeed { feed: Arc::clone(&feed) as Arc<dyn CornerFeed>, part: 0, sort_offset: 0.0 };
         let inner = ParticleMaterial::new(Arc::new(look), [[0.0; 4]; 10], stops, None, fed);
         scene.materials.push(MaterialEntry { passes: Arc::new(RainDropMaterial { inner }) });
@@ -399,7 +425,7 @@ mod tests {
         let p = params();
         let noise = (0..DROP_COUNT).map(|i| ((i * 37) % 256) as f32 / 256.0).collect();
         let state = still_virtual_state([0.0; 3], [1.0, 0.0, 0.0], p.density, p.velocity(), STILL_FRAME_SECONDS);
-        RainFeed { params: p, noise, occluders: Arc::from(occluders), state, exposure: AtomicU32::new(1.0f32.to_bits()), cache: Mutex::new((None, None)) }
+        RainFeed { params: p, noise, occluders: Arc::from(occluders), state, exposure: AtomicU32::new(1.0f32.to_bits()), cache: Mutex::new(RainCache::default()) }
     }
 
     /// In the open the drops draw around the camera; under a roof 50 wu up
@@ -435,6 +461,35 @@ mod tests {
         let ratio = after[0].color[0] / before[0].color[0];
         assert!((ratio - second / first).abs() < 1e-4, "exposure {first} → {second}: ratio {ratio}");
         assert_ne!(before[0].color, after[0].color, "control: the first exposure's colour");
+    }
+
+    #[test]
+    fn the_occlusion_map_survives_turns_but_tracks_the_eye() {
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        use blam_tags::math::RealPoint3d;
+
+        let rain = feed(vec![roof_over([0.0; 3], 10.0)]);
+        let start = FlyingCamera { position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }, yaw: 0.0, pitch: 0.0, fov_y: 1.0, speed: 1.0 };
+        let turned = FlyingCamera { yaw: 1.2, ..start };
+        let moved = FlyingCamera { position: RealPoint3d { x: 12.0, y: 0.0, z: 3.0 }, ..turned };
+        let mut previous_map = None;
+        for (index, camera) in [start, turned, moved].into_iter().enumerate() {
+            let view = camera.view([640, 360]);
+            rain.set_exposure_stops(index as f32);
+            let actual = rain.corners(0, &view);
+            let fresh = pack_corners(&rain.corners_for(&view_frame_of(&view)));
+            assert_eq!(actual.bytes.as_ref(), fresh.as_slice());
+            if !crate::render::render::frame_caches_off("campaign_effects") {
+                let cache = rain.cache.lock().unwrap();
+                let (eye, map) = cache.occlusion.as_ref().unwrap();
+                assert_eq!(*eye, view.position.map(f32::to_bits));
+                let allocation = map.depth.as_ptr();
+                if index == 1 {
+                    assert_eq!(Some(allocation), previous_map);
+                }
+                previous_map = Some(allocation);
+            }
+        }
     }
 
     /// Two triangles `half` wu about `camera`'s xy, 50 wu above it.

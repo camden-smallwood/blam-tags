@@ -8,6 +8,9 @@ use blam_sim::geometry::geometry_definitions_halo2::h2_prt_object_lights;
 pub struct H2Frame {
     /// A PRT model's constants on the object path: lit, then in shadow.
     pub prt_clusters: Option<[Vec<[f32; 4]>; 2]>,
+    /// The variant shown, whose `sort order`s move its regions among the
+    /// transparents; none for a choice of permutations that is no variant.
+    pub variant: Option<usize>,
 }
 
 /// The frame's PRT constants, once the rest of it is set.

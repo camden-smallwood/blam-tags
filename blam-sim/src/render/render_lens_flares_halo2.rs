@@ -40,13 +40,15 @@
 //! Not ported (labelled): the `brightness`, `color` and `rotation` animation
 //! functions (`sub_5D0010` / `sub_5CF760` by time: taken as 1, white and
 //! 0), the per-flare time phase, the queries' history filter (a still takes
-//! the steady state: the share itself), the `sun` record for the scene, and
-//! effect and object attachment flares. `[as read]`: the angle fade uses the
-//! flare-to-camera vector unnormalised (`v85`, `v71 − camera`), so it is
-//! all or nothing.
+//! the steady state: the share itself), and the `sun` record for the scene.
+//! `[as read]`: the angle fade uses the flare-to-camera vector unnormalised
+//! (`v85`, `v71 − camera`), so it is all or nothing.
 
 use blam_tags::TagStruct;
 
+use crate::objects::lights_halo2::H2FlareSubmitter;
+use crate::objects::object_attachments_halo2::Halo2FlareLight;
+use crate::objects::object_edits::ObjectMove;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::BackendTags;
 use blam_tags_definitions::runtime::TagReference;
@@ -268,6 +270,14 @@ pub struct LensFlareSubmit {
     pub color: [f32; 3],
     /// The radius multiplier (the last argument, read under `scale by marker`).
     pub radius_scale: f32,
+}
+
+impl LensFlareSubmit {
+    /// The submission after its object's move, as [`object_flare_submit`]
+    /// places it.
+    pub fn moved(&self, by: &ObjectMove) -> Self {
+        Self { position: by.point(self.position), forward: by.direction(self.forward), radius_scale: self.radius_scale * by.scale(), ..self.clone() }
+    }
 }
 
 /// A forward component through `sub_92D7A0`'s byte and back.
@@ -611,11 +621,13 @@ pub fn submit_view_sprites(d: &LensFlareDefinition, s: &LensFlareSubmit, camera:
     lens_flare_sprites(d, s, camera, occlusion)
 }
 
-/// One scenario light's flare: its `light volumes` index and its submit.
+/// One scenario light's flare: its `light volumes` index, its submit and
+/// the light a view must collect to submit it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LightLensFlare {
     pub light: usize,
     pub submit: LensFlareSubmit,
+    pub collected: Halo2FlareLight,
 }
 
 /// Every scenario light's flare at rest: each `light volumes` placement
@@ -625,7 +637,8 @@ pub struct LightLensFlare {
 /// whose light names a `lens flare`, submitted by [`light_lens_flare_submit`]
 /// at the placement's position and forward, its colour the light's diffuse
 /// at the scenario light's value 1 (`sub_8ED2A0` clamps it to 0..1;
-/// `[inferred]` datum +212 is that colour), no fade.
+/// `[inferred]` datum +212 is that colour), no fade. A light no view
+/// collects has none (`Halo2ScenarioLight::flare_light`).
 pub fn scenario_light_lens_flares(level: &crate::scenario::scenario_zone_state::Level, p: &BackendTags, warnings: &mut Vec<String>) -> Vec<LightLensFlare> {
     use crate::objects::object_attachments_halo2::{halo2_light_load, halo2_scenario_lights};
     let mut out = Vec::new();
@@ -634,6 +647,8 @@ pub fn scenario_light_lens_flares(level: &crate::scenario::scenario_zone_state::
         if !definition.has_lens_flare || !definition.scenario_light_created(light.lightmaps_only) {
             continue;
         }
+        let definition = light.as_placed(&definition);
+        let Some(collected) = light.flare_light(level, &definition) else { continue };
         let flare = match p.read_tag_shared("light", &light.tag.path) {
             Ok(file) => tag_ref_field(&file.root(), "lens flare"),
             Err(error) => {
@@ -643,7 +658,7 @@ pub fn scenario_light_lens_flares(level: &crate::scenario::scenario_zone_state::
         };
         let Some(flare) = flare else { continue };
         let color = definition.diffuse[1].map(|c| c.clamp(0.0, 1.0));
-        out.push(LightLensFlare { light: light.index, submit: light_lens_flare_submit(&flare, light.position, light.forward, color, 0.0, 1.0) });
+        out.push(LightLensFlare { light: light.index, submit: light_lens_flare_submit(&flare, light.position, light.forward, color, 0.0, 1.0), collected });
     }
     out
 }
@@ -661,8 +676,7 @@ pub struct H2ObjectFlare {
     pub object: usize,
     /// Which of its model's flares (the object preview's `h2.flares`).
     pub flare: usize,
-    /// A `lens_flare` attachment's (not a light's or an effect's).
-    pub attachment: bool,
+    pub submitter: H2FlareSubmitter,
     pub submit: LensFlareSubmit,
 }
 
@@ -694,13 +708,14 @@ pub fn object_flares(object: usize, flares: &[crate::objects::lights_halo2::H2Fl
         let values = state.and_then(|state| state.values(OBJECT_FLARE_TIME, &names));
         let colors = state.map_or([[1.0; 3]; 4], |state| state.change_colors(values.as_deref()));
         let Some(parts) = at.submit_parts(values.as_deref(), &colors, rows, OBJECT_FLARE_TIME, 0.0) else { continue };
-        if parts.attachment {
+        if parts.submitter == H2FlareSubmitter::Object {
             if attached == MAXIMUM_ATTACHMENT_FLARES_PER_OBJECT {
                 continue;
             }
             attached += 1;
         }
-        out.push(H2ObjectFlare { object, flare: index, attachment: parts.attachment, submit: object_flare_submit(&parts, transform) });
+        let submit = object_flare_submit(&parts, transform);
+        out.push(H2ObjectFlare { object, flare: index, submitter: parts.submitter, submit });
     }
     out
 }
@@ -811,7 +826,7 @@ mod tests {
             value: 0.5,
             color: [1.0, 0.5, 0.25],
             radius_scale: 3.0,
-            attachment: true,
+            submitter: H2FlareSubmitter::Object,
         };
         // A quarter turn about z, scale 2, at (10, 20, 30).
         let transform = [0.0, 2.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 10.0, 20.0, 30.0];
@@ -824,6 +839,8 @@ mod tests {
         let identity = object_flare_submit(&parts, &blam_tags::math::matrix_math::IDENTITY_TRANSFORM);
         assert_eq!((identity.position, identity.radius_scale), ([1.0, 0.0, 0.0], 3.0));
         assert_ne!(identity.position, submit.position);
+        // An edit that takes the object there takes the submission too.
+        assert_eq!(identity.moved(&ObjectMove(transform)), submit);
     }
 
     fn sun_view(forward: [f32; 3], size: [u32; 2]) -> crate::render::render_view::View {

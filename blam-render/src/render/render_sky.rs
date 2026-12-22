@@ -44,16 +44,11 @@
 //!   tested and written like any object (`render_player_view.cpp:1166,
 //!   1290`), and its transparents in their own sort at the start of the
 //!   transparents (`:746`), each sorted with offset `+100000`
-//!   (`add_transparent_mesh_part`, `render_objects.cpp:695`). Never faded
+//!   ([`SKY_SORT_OFFSET`]). Never faded
 //!   (`expand_sky_object`'s alpha 255, radius 999999), never culled.
 //!   [`place_sky_objects`] tags its instances [`SKY_TAGS`] without a
-//!   cluster, so the frame's albedo, static lighting and sorted transparent
-//!   stages draw them and the object partition skips them. Its transparent
-//!   parts join the frame's one sort with the `+100000` offset
-//!   (`ObjectEntries::sort_bias`), so within a sort layer they draw before
-//!   every other part, as the game's separate first sort does; across
-//!   layers they do not (a sky part in a later layer than another part draws
-//!   after it here, before it in the game).
+//!   cluster, so the frame's albedo, static lighting and sky transparent
+//!   stages draw them and the object partition skips them.
 //! - Its light: the render model's `default lightprobe r/g/b` with the
 //!   dominant light derived from it (`object_refresh_lighting`'s sky branch,
 //!   Ares `render_objects_static_lighting.cpp:1335-1360`).
@@ -86,9 +81,12 @@ use crate::render::render_instance::InstanceLighting;
 use crate::render::render_instance::PickId;
 use crate::render::render_mesh::MeshId;
 
-/// The sort offset a sky object's transparent parts add
-/// (`add_transparent_mesh_part`: `offset += 100000` when the part is the
-/// sky's).
+/// How much farther a sky object's transparent parts sort, in Halo 3 and
+/// every later game (`add_transparent_mesh_part`: `offset += 100000` when
+/// the part is the sky's; Reach Sapien 0x140BAE8CE, Halo 4 0x140C7B920,
+/// H2AMP 0x140C79F90). The planner adds it to what is tagged [`SKY_TAGS`].
+/// The sky sorts alone, so all this changes there is rounding: parts less
+/// than 1/128 of a unit apart can tie.
 pub const SKY_SORT_OFFSET: f32 = 100_000.0;
 
 /// What a sky object's instances are tagged: `SKY`, which the frame's

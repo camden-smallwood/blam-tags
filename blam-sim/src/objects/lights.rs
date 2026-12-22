@@ -12,11 +12,16 @@
 //! [`render_lights`](crate::render::render_lights).
 
 use blam_tags::math::real_math::{BoundingSphere, dot, length, unit_or_unchanged as normalize};
+use crate::effects::effects::PartPlace;
+use crate::game::game_rules::SimRules;
 use crate::math::function_definitions::NamedFunction;
+use crate::objects::light_locations::LightPartition;
 use crate::objects::object_definitions::{elements, has_flag, tag_ref};
+use crate::objects::object_functions::live::{EffectRuns, LiveFunction};
+use crate::objects::object_markers::MarkerFrame;
 use crate::objects::object_placement::LevelObjects;
 use crate::render::render_lights::{LightFades, ONE_TICK_HALF};
-use blam_tags::math::matrix_math::euler_basis;
+use blam_tags::math::matrix_math::{compose, euler_basis};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
 use crate::tag_files::BackendTags;
@@ -114,7 +119,7 @@ pub enum LightSource {
 }
 
 /// A light's shape as placed.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct LightGeometry {
     pub frustum: bool,
     /// Sphere radius, or the frustum's cutoff.
@@ -144,6 +149,10 @@ pub struct Halo3Light {
     /// For a light an effect's part makes, when it is on
     /// ([`EffectLightClock`]); none for one that lasts.
     pub effect: Option<EffectLightClock>,
+    /// The attachment's primary scale function, where it moves: an attached
+    /// light's intensity takes its value beside `tint`, an effect's runs of
+    /// events follow its coming on.
+    pub scale: Option<LiveFunction>,
 }
 
 /// When an effect's `light` part is on: `effect_start_event` makes it as its
@@ -175,16 +184,34 @@ impl EffectLightClock {
     /// (`lights_update`, Ares `lights.cpp:762`), whether or not the event
     /// still runs; one without stays (nothing else of the effect deletes it).
     pub fn age(&self, time: f32, destroy_after: f32) -> Option<f32> {
+        self.age_in_run(time, None, destroy_after)
+    }
+
+    /// [`Self::age`] in a run of the effect that `attachments_update` stopped
+    /// (its scale off, Ares `objects.cpp:10640`) `stopped` seconds after it
+    /// made it: what an event had made by then lives on.
+    pub fn age_in_run(&self, time: f32, stopped: Option<f32>, destroy_after: f32) -> Option<f32> {
         let first = self.times.first_begins(self.event)? - ONE_TICK_HALF;
-        if time < first {
+        let ran = stopped.map_or(time, |stopped| time.min(stopped));
+        if ran < first {
             return None;
         }
         let since = if self.first_only || destroy_after <= 0.0 {
             time - first
         } else {
-            self.times.since_begun(self.event, time)?
+            self.times.since_begun(self.event, ran)? + (time - ran)
         };
         (destroy_after <= 0.0 || since < destroy_after).then_some(since)
+    }
+
+    /// [`Self::age`] at `time` on the level's clock, of an effect that runs
+    /// from its start or while `gate` is on.
+    pub fn age_under(&self, gate: Option<&LiveFunction>, time: f32, destroy_after: f32) -> Option<f32> {
+        // The level's particle sets run on the same clock: the still's
+        // moment plus the level's time (`debug_frame::advance_level`).
+        let Some(gate) = gate else { return self.age(OBJECT_FUNCTION_TIME + time, destroy_after) };
+        let run = gate.last_on(time)?;
+        self.age_in_run(time - run.began, run.ended.map(|ended| ended - run.began), destroy_after)
     }
 }
 
@@ -214,6 +241,11 @@ pub struct Halo3Lights {
     /// The view's per-light fades once it animates ([`Self::tick_fades`]);
     /// a still draws every pick at full fade.
     pub fades: std::sync::Arc<std::sync::Mutex<LightFades>>,
+    /// The level's hidden objects: their lights are not submitted.
+    pub hidden: crate::visibility::hidden_objects::HiddenObjects,
+    /// The clusters that list each light, and the lights the view's walk
+    /// collected ([`Self::connect`]).
+    pub partition: LightPartition,
 }
 
 /// One BSP's marker lights: its `marker light palette` and, parallel to
@@ -317,7 +349,7 @@ impl TagTable {
 /// The scenario's and the BSPs' lights, and the objects' attached ones.
 pub fn halo3_level_lights(level: &Level, markers: &[MarkerLightPalette], objects: Option<&LevelObjects>, p: &BackendTags) -> Halo3Lights {
     let mut table = TagTable::default();
-    let mut out = Halo3Lights::default();
+    let mut out = Halo3Lights { hidden: objects.map(|o| o.hidden.clone()).unwrap_or_default(), ..Halo3Lights::default() };
 
     // Scenario light volumes, with each element's `light data` read from the
     // scenario's block (E-A keeps only position, rotation and flags).
@@ -370,6 +402,7 @@ pub fn halo3_level_lights(level: &Level, markers: &[MarkerLightPalette], objects
             cinematic_only,
             tint: None,
             effect: None,
+            scale: None,
         });
     }
 
@@ -399,71 +432,104 @@ pub fn halo3_level_lights(level: &Level, markers: &[MarkerLightPalette], objects
                 cinematic_only: false,
                 tint: None,
                 effect: None,
+                scale: None,
             });
         }
     }
 
-    // Lights attached to objects, at the attachment's marker.
     if let Some(objects) = objects {
-        for (object_index, object) in objects.objects.iter().enumerate() {
-            let Some(definition) = objects.definition_of(object_index) else { continue };
-            for (attachment_index, attachment) in definition.attachments.iter().enumerate() {
-                if attachment.kind.group == Some(u32::from_be_bytes(*b"effe")) {
-                    effect_part_lights(objects, (object_index, attachment_index), attachment, (&mut table, p), &mut out);
-                    continue;
-                }
-                if attachment.kind.group != Some(u32::from_be_bytes(*b"ligh")) {
-                    continue;
-                }
-                // `light_update` (Ares `lights.cpp:2101`): a weapon lying
-                // loose (no parent) gives no light at all; otherwise the
-                // intensity is scaled by the attachment's primary scale
-                // function's value at rest (`object_get_function_value_simple`,
-                // `lights.cpp:2170`; `Halo3LevelObjects::function_at_rest`),
-                // and a light of colour 0 is not active.
-                if object.kind == crate::objects::object_placement::ObjectType::Weapon && object.parent.is_none() {
-                    continue;
-                }
-                let (scale, _) = objects.function_at_rest(object_index, &attachment.primary_scale, OBJECT_FUNCTION_TIME);
-                if scale <= 0.0 {
-                    continue;
-                }
-                let Some(at) = objects.marker_frame(object_index, &attachment.marker) else { continue };
-                let Some(tag_index) = table.get(p, &attachment.kind, &mut out.warnings) else { continue };
-                let tag = &table.tags[tag_index as usize];
-                if tag.first_person_only {
-                    continue;
-                }
-                let forward = normalize([at[0], at[1], at[2]]);
-                let up = normalize([at[6], at[7], at[8]]);
-                let position = [at[9], at[10], at[11]];
-                let geometry = tag_geometry(tag);
-                out.lights.push(Halo3Light {
-                    source: LightSource::Object { object: object_index as u32, attachment: attachment_index as u32 },
-                    tag: tag_index,
-                    position,
-                    forward,
-                    up,
-                    target: std::array::from_fn(|i| position[i] + forward[i] * geometry.cutoff),
-                    geometry,
-                    cinematic_only: false,
-                    tint: Some(attachment.change_color.and_then(|c| object.change_colors.get(c).copied()).unwrap_or([1.0; 3]).map(|c| c * scale)),
-                    effect: None,
-                });
-            }
-        }
+        object_lights(objects, (&mut table, p), &mut out);
     }
 
+    out.tags = table.tags;
+    out.connect(level, objects);
+    out
+}
+
+/// The lights of `objects`' attachments alone, in no cluster yet
+/// ([`Halo3Lights::connect`]): what a rebuilt object brings.
+pub fn halo3_object_lights(objects: &LevelObjects, p: &BackendTags) -> Halo3Lights {
+    let mut table = TagTable::default();
+    let mut out = Halo3Lights { hidden: objects.hidden.clone(), ..Halo3Lights::default() };
+    object_lights(objects, (&mut table, p), &mut out);
     out.tags = table.tags;
     out
 }
 
-/// The `light` parts of the effect an object's attachment starts at rest
+/// The lights attached to `objects`, at each attachment's marker.
+fn object_lights(objects: &LevelObjects, (table, p): (&mut TagTable, &BackendTags), out: &mut Halo3Lights) {
+    for (object_index, object) in objects.objects.iter().enumerate() {
+        let Some(definition) = objects.definition_of(object_index) else { continue };
+        for (attachment_index, attachment) in definition.attachments.iter().enumerate() {
+            if attachment.kind.group == Some(u32::from_be_bytes(*b"effe")) {
+                effect_part_lights(objects, (object_index, attachment_index), attachment, (&mut *table, p), out);
+                continue;
+            }
+            if attachment.kind.group != Some(u32::from_be_bytes(*b"ligh")) {
+                continue;
+            }
+            // `light_update` (Ares `lights.cpp:2101`): a weapon lying
+            // loose (no parent) gives no light at all; otherwise the
+            // intensity is scaled by the attachment's primary scale
+            // function's value (`object_get_function_value_simple`,
+            // `lights.cpp:2170`; `LevelObjects::function_at_rest`, each
+            // frame where it moves: `Halo3Lights::color`), and a light of
+            // colour 0 is not active.
+            if object.kind == crate::objects::object_placement::ObjectType::Weapon && object.parent.is_none() {
+                continue;
+            }
+            let moving = objects.live.function(object_index, &attachment.primary_scale);
+            let (scale, on) = if moving.is_some() { (1.0, true) } else { objects.function_at_rest(object_index, &attachment.primary_scale, OBJECT_FUNCTION_TIME) };
+            if !on || scale <= 0.0 {
+                continue;
+            }
+            let Some(at) = attached_light_frame(objects, object_index, &attachment.marker) else { continue };
+            let Some(tag_index) = table.get(p, &attachment.kind, &mut out.warnings) else { continue };
+            let tag = &table.tags[tag_index as usize];
+            if tag.first_person_only {
+                continue;
+            }
+            let forward = normalize([at[0], at[1], at[2]]);
+            let up = normalize([at[6], at[7], at[8]]);
+            let position = [at[9], at[10], at[11]];
+            let geometry = tag_geometry(tag);
+            out.lights.push(Halo3Light {
+                source: LightSource::Object { object: object_index as u32, attachment: attachment_index as u32 },
+                tag: tag_index,
+                position,
+                forward,
+                up,
+                target: std::array::from_fn(|i| position[i] + forward[i] * geometry.cutoff),
+                geometry,
+                cinematic_only: false,
+                tint: Some(attachment.change_color.and_then(|c| object.change_colors.get(c).copied()).unwrap_or([1.0; 3]).map(|c| c * scale)),
+                effect: None,
+                scale: moving,
+            });
+        }
+    }
+}
+
+/// The world frame of object `index`'s `light` attachment on `marker`
+/// (`light_update`, H3 Sapien 0x1409672D0): the first marker of the name the
+/// object draws, or the root node for an empty name. A name the model has no
+/// marker of, `root` too, turns the light off, so there is none.
+fn attached_light_frame(objects: &LevelObjects, index: usize, marker: &str) -> Option<[f32; 12]> {
+    let object = objects.objects.get(index)?;
+    if marker.is_empty() {
+        return Some(object.transform);
+    }
+    let model = objects.models.get(object.model? as usize)?;
+    let found = model.drawn_markers(marker, &object.permutations).next()?;
+    Some(compose(&object.transform, &found.frame))
+}
+
+/// The `light` parts of the effect an object's attachment starts
 /// (`attachments_update`: its primary scale unset or active, Ares
-/// `objects.cpp:10586`), each at its location's marker on the object
-/// (`effect_build_locations`, the attachment's own marker standing in where
-/// the object has none of that name), with an [`EffectLightClock`] on the
-/// effect's events (the effect looping from the object's creation,
+/// `objects.cpp:10586`; from each time it comes on, where it moves), one at
+/// each marker of its location on the object
+/// ([`PartPlace::level_frames`]), with an [`EffectLightClock`] on the
+/// effect's events (the effect looping from its start,
 /// `effect_new_looping`). s3d_turf's `sparks_large` flashes its
 /// `hangar_light` for half a second at each burst.
 fn effect_part_lights(
@@ -473,10 +539,7 @@ fn effect_part_lights(
     (table, p): (&mut TagTable, &BackendTags),
     out: &mut Halo3Lights,
 ) {
-    let (_, active) = objects.function_at_rest(object_index, &attachment.primary_scale, OBJECT_FUNCTION_TIME);
-    if !active {
-        return;
-    }
+    let Some(runs) = EffectRuns::of(objects, object_index, &attachment.primary_scale) else { return };
     let effect = match p.read_tag("effect", &attachment.kind.path) {
         Ok(effect) => effect,
         Err(error) => {
@@ -493,26 +556,23 @@ fn effect_part_lights(
     let loop_start = usize::try_from(root.read_block_index("loop start event")).unwrap_or(0).min(events.saturating_sub(1));
     let parallel = has_flag(&root, "flags", "run events in parallel");
     let reuse = !has_flag(&root, "flags", "do not re-use parts when looping");
-    let locations: Vec<String> = elements(&root, "locations")
-        .iter()
-        .map(|location| location.read_string_id("marker name").unwrap_or_default())
-        .collect();
+    let rules = SimRules::of_game(Some(p.game()));
+    let locations = elements(&root, "locations");
     for (event_index, event) in elements(&root, "events").iter().enumerate() {
         for part in elements(event, "parts") {
             let Some(light) = tag_ref(&part, "type").filter(|r| r.group == Some(u32::from_be_bytes(*b"ligh"))) else { continue };
-            let marker = usize::try_from(part.read_block_index("location")).ok().and_then(|i| locations.get(i)).cloned().unwrap_or_default();
-            let at = objects.marker_frame(object_index, &marker).or_else(|| objects.marker_frame(object_index, &attachment.marker));
-            let Some(at) = at else { continue };
+            let Some(place) = PartPlace::read(root, &locations, part, rules) else { continue };
+            let frames = place.level_frames(objects, object_index, &attachment.marker, rules);
+            if frames.is_empty() {
+                continue;
+            }
             let Some(tag_index) = table.get(p, &light, &mut out.warnings) else { continue };
             let tag = &table.tags[tag_index as usize];
             if tag.first_person_only {
                 continue;
             }
-            let forward = normalize([at[0], at[1], at[2]]);
-            let up = normalize([at[6], at[7], at[8]]);
-            let position = [at[9], at[10], at[11]];
             let geometry = tag_geometry(tag);
-            out.lights.push(Halo3Light {
+            out.lights.extend(frames.iter().map(|&MarkerFrame { position, axes: [forward, _, up], .. }| Halo3Light {
                 source: LightSource::Effect { object: object_index as u32, attachment: attachment_index as u32 },
                 tag: tag_index,
                 position,
@@ -530,7 +590,8 @@ fn effect_part_lights(
                     // two or more events.
                     first_only: reuse && (parallel || events - loop_start <= 1 || event_index < loop_start),
                 }),
-            });
+                scale: runs.gate().cloned(),
+            }));
         }
     }
 }
@@ -539,3 +600,31 @@ fn effect_part_lights(
 /// level's still moment ([`STILL_TIME`](crate::game::game_time::STILL_TIME)),
 /// which a periodic function's value depends on.
 pub const OBJECT_FUNCTION_TIME: f32 = crate::game::game_time::STILL_TIME;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::object_definitions::{Halo3ObjectModel, ModelMarker};
+    use crate::objects::object_placement::test_placed_object;
+    use blam_tags::math::matrix_math::translation;
+
+    /// An attached light takes the first marker of its name, the object's
+    /// origin for an empty name, and is off for a name the model lacks, `root`
+    /// too, whatever a child object would do there.
+    #[test]
+    fn an_attached_light_sits_on_the_first_marker_and_needs_one() {
+        let marker = |x| ModelMarker { group: "lamp".to_owned(), region: None, permutation: None, frame: translation([x, 0.0, 0.0]) };
+        for missing_marker_gives_none in [false, true] {
+            let objects = LevelObjects {
+                objects: vec![test_placed_object(0, "", translation([100.0, 0.0, 0.0]))],
+                models: vec![Halo3ObjectModel { markers: vec![marker(1.0), marker(2.0)], missing_marker_gives_none, ..Default::default() }],
+                ..Default::default()
+            };
+            let place = |name: &str| attached_light_frame(&objects, 0, name).map(|frame| frame[9]);
+            assert_eq!(place("Lamp"), Some(101.0));
+            assert_eq!(place(""), Some(100.0));
+            assert_eq!(place("lost"), None);
+            assert_eq!(place("root"), None);
+        }
+    }
+}

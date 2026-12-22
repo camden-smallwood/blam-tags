@@ -55,7 +55,7 @@
 //! `observer_result.field_of_view_scale` `[inferred: Halo 2's default
 //! field of view]`; `render_object_compute_fade` M `0x6BFB90`: 1 to the
 //! model's cutoff, linearly down over 7 radii, cut below 0.095), run
-//! through the view's tracker (`Halo2ShadowTracker`: four kept, the rest
+//! through the view's tracker (`Halo2SuppressionTracker`: four kept, the rest
 //! faded out over about 20 frames on the view's clock; a still settles),
 //! × the fade again × its record's shadow opacity, above 0.09
 //! (`render_lightmap_shadow_object` M `0x6BA7F0` recomputes the fade and
@@ -70,14 +70,17 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use blam_sim::render::render_lightmap_shadows_halo2::{
-    HALO2_SHADOW_DARKENING, HALO2_SHADOW_TARGET_SIDE, Halo2LightmapShadow, Halo2ShadowCaster, Halo2ShadowTracker, caster_candidates, halo2_shadow_blur_kernel, halo2_shadow_tracker_frames, tracked_alphas,
+    HALO2_SHADOW_DARKENING, HALO2_SHADOW_LIMIT, HALO2_SHADOW_TARGET_SIDE, Halo2LightmapShadow, Halo2ShadowCaster, caster_candidates, halo2_shadow_blur_kernel, tracked_alphas,
 };
+use blam_sim::render::render_light_suppression_halo2::Halo2WindowSuppression;
 #[cfg(test)]
 use blam_sim::render::render_lightmap_shadows_halo2::{Halo2ShadowCasting, field_of_view_scale, halo2_shadow_fade};
 
 use crate::render::render_structure_halo2::bone_rows;
 use crate::render::render_structure_halo2::h2_level_layout;
+use blam_sim::render_methods::render_state_dx9::Dx9DepthBias;
 use crate::render_methods::render_method_submit_halo2::H2_TARGET_FORMAT;
+use crate::render_methods::render_method_submit_halo2::h2_depth_bias;
 use crate::render_methods::render_method_submit_halo2::write_member;
 use crate::render::screen_postprocess_halo2::H2_SCREEN;
 use crate::render::screen_postprocess_halo2::H2ScreenMaterial;
@@ -85,7 +88,6 @@ use crate::render::screen_postprocess_halo2::LINEAR_CLAMP;
 use crate::render::screen_postprocess_halo2::ScreenVertex;
 use crate::render::screen_postprocess_halo2::screen_stage;
 use crate::render::screen_postprocess_halo2::screen_state;
-use crate::rasterizer::rasterizer_shader_definitions_halo2::DEPTH_BIAS_MEMBER;
 use crate::rasterizer::rasterizer_shader_definitions_halo2::H2Stages;
 use crate::rasterizer::rasterizer_shader_definitions_halo2::PIN_FAR_MEMBER;
 use blam_shade::link_dx9::link;
@@ -109,6 +111,7 @@ use crate::render::render_mesh::MeshPart;
 use crate::render::render_mesh::PartKind;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render_methods::render_method_submit::VertexKind;
+use crate::render::render_scene_followers::EditSlot;
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_stages::TargetRef;
 use crate::render::render::HEADER_BYTES;
@@ -277,50 +280,72 @@ impl std::borrow::Borrow<Halo2ShadowCaster> for H2ShadowCaster {
     }
 }
 
+/// A level's casters.
+#[derive(Debug, Default)]
+pub struct H2ShadowCasters {
+    casters: Vec<H2ShadowCaster>,
+    /// Each mirror's and receiver's caster.
+    by_instance: HashMap<u32, usize>,
+}
+
+impl H2ShadowCasters {
+    pub fn new(casters: Vec<H2ShadowCaster>) -> Self {
+        let mut by_instance = HashMap::new();
+        for (k, caster) in casters.iter().enumerate() {
+            by_instance.insert(caster.mirror, k);
+            by_instance.extend(caster.receivers.iter().map(|&receiver| (receiver, k)));
+        }
+        Self { casters, by_instance }
+    }
+
+    /// The caster `instance` is the mirror or a receiver of, and its place.
+    fn of_instance(&self, instance: u32) -> Option<(usize, &H2ShadowCaster)> {
+        let k = *self.by_instance.get(&instance)?;
+        Some((k, self.casters.get(k)?))
+    }
+}
+
+impl std::ops::Deref for H2ShadowCasters {
+    type Target = [H2ShadowCaster];
+    fn deref(&self) -> &[H2ShadowCaster] {
+        &self.casters
+    }
+}
+
 /// The casters, set once the scene is built, and this view's alphas.
 #[derive(Default)]
 pub struct H2ShadowShared {
-    casters: OnceLock<Vec<H2ShadowCaster>>,
-    /// Each mirror's and receiver's caster.
-    by_instance: OnceLock<HashMap<u32, usize>>,
+    placed: OnceLock<Arc<H2ShadowCasters>>,
+    /// The casters an edit shows in place of those.
+    pub(crate) edited: EditSlot<H2ShadowCasters>,
     alphas: Mutex<Vec<f32>>,
     /// The view's tracker and clock.
     tracking: Mutex<H2ShadowTracking>,
 }
 
 /// The view's tracker (`render_shadow_tracker_*`, one per window: the
-/// collect picks `unk_12347F8 + 1156·window`), the level clock it last
-/// stepped at, this frame's moment, and the walk's visible instances.
+/// collect picks `unk_12347F8 + 1156·window`) on the level's clock, and the
+/// walk's visible instances.
 #[derive(Default)]
 struct H2ShadowTracking {
-    tracker: Halo2ShadowTracker,
-    stepped_at: Option<f32>,
-    time: f32,
-    dt: f32,
+    window: Halo2WindowSuppression,
     visible: Option<HashSet<u32>>,
 }
 
 impl H2ShadowShared {
     /// The casters placed (once).
     pub fn set(&self, casters: Vec<H2ShadowCaster>) {
-        let mut by_instance = HashMap::new();
-        for (k, caster) in casters.iter().enumerate() {
-            by_instance.insert(caster.mirror, k);
-            for &receiver in &caster.receivers {
-                by_instance.insert(receiver, k);
-            }
-        }
-        let _ = self.by_instance.set(by_instance);
-        let _ = self.casters.set(casters);
+        let _ = self.placed.set(Arc::new(H2ShadowCasters::new(casters)));
     }
 
-    pub fn casters(&self) -> &[H2ShadowCaster] {
-        self.casters.get().map(Vec::as_slice).unwrap_or_default()
+    /// The casters the level was loaded with.
+    pub(crate) fn placed(&self) -> Arc<H2ShadowCasters> {
+        self.placed.get().cloned().unwrap_or_default()
     }
 
-    fn caster_of(&self, instance: u32) -> Option<(usize, &H2ShadowCaster)> {
-        let k = *self.by_instance.get()?.get(&instance)?;
-        Some((k, self.casters().get(k)?))
+    /// The casters drawn now: an edit's, else those placed.
+    pub fn casters(&self) -> Arc<H2ShadowCasters> {
+        self.edited.get().unwrap_or_else(|| self.placed())
     }
 
     /// This view's alphas, by caster.
@@ -331,9 +356,7 @@ impl H2ShadowShared {
     /// This frame's moment on the view's clock (`debug_frame::
     /// advance_level`): `dt` 0 is a still.
     pub fn set_moment(&self, time: f32, dt: f32) {
-        let mut tracking = self.tracking.lock().unwrap_or_else(PoisonError::into_inner);
-        tracking.time = time;
-        tracking.dt = dt;
+        self.tracking.lock().unwrap_or_else(PoisonError::into_inner).window.set_moment(time, dt);
     }
 
     /// The instances the view's walk keeps (`debug_frame::visible_level`);
@@ -343,31 +366,19 @@ impl H2ShadowShared {
     }
 
     /// This frame's alphas, by caster: the collect, then the view's
-    /// tracker, updated and limited once per tracker frame crossed since
-    /// it last stepped (a still, `dt` 0, settles), then the opacity and
-    /// the 0.09 cut.
+    /// tracker ([`Halo2WindowSuppression::frame`]), then the opacity and the
+    /// 0.09 cut.
     pub fn frame_alphas(&self, view: &View) -> Vec<f32> {
         let casters = self.casters();
         let mut tracking = self.tracking.lock().unwrap_or_else(PoisonError::into_inner);
-        let collected = caster_candidates(casters, view, tracking.visible.as_ref());
-        let (time, dt) = (tracking.time, tracking.dt);
-        if dt <= 0.0 {
-            tracking.tracker.settle(&collected);
-        } else {
-            let frames = tracking.stepped_at.map_or(1, |at| halo2_shadow_tracker_frames(at, time));
-            tracking.tracker.update(&collected);
-            for _ in 0..frames {
-                tracking.tracker.limit();
-            }
-        }
-        tracking.stepped_at = Some(time);
-        tracked_alphas(casters, &collected, &tracking.tracker)
+        let collected = caster_candidates(&casters.casters, view, tracking.visible.as_ref());
+        tracked_alphas(&casters.casters, &collected, tracking.window.frame(&collected, HALO2_SHADOW_LIMIT))
     }
 
     /// Whether a shadow is mid-fade (the view keeps drawing).
     #[cfg(test)]
     pub fn fading(&self) -> bool {
-        self.tracking.lock().unwrap_or_else(PoisonError::into_inner).tracker.fading()
+        self.tracking.lock().unwrap_or_else(PoisonError::into_inner).window.fading()
     }
 
     pub fn alpha(&self, caster: usize) -> f32 {
@@ -389,8 +400,8 @@ pub fn generate_state() -> PassState {
 
 /// The apply pass's state (`shadow_apply_combined` implementation 4):
 /// `multiply` (DESTCOLOR, ZERO), colour only, `default opaque` (EQUAL, not
-/// written), cull none.
-pub fn apply_state() -> PassState {
+/// written), cull none, over a receiver whose shader adds `bias`.
+pub fn apply_state(bias: Dx9DepthBias) -> PassState {
     let multiply = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Dst, dst_factor: wgpu::BlendFactor::Zero, operation: wgpu::BlendOperation::Add };
     let rgb = (wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN | wgpu::ColorWrites::BLUE).bits() as u8;
     PassState {
@@ -398,6 +409,7 @@ pub fn apply_state() -> PassState {
         depth_write: false,
         depth_compare: CompareKey::new(wgpu::CompareFunction::Equal),
         cull: CullKey::NONE,
+        bias: h2_depth_bias(bias),
         write_mask: [rgb, 0, 0, 0],
         ..PassState::default()
     }
@@ -423,7 +435,8 @@ impl H2ShadowGenerateMaterial {
 
     /// The rows past the header for a draw of `instance`.
     pub fn rows_for(&self, instance: u32) -> Vec<u8> {
-        let Some((_, caster)) = self.shared.caster_of(instance) else { return vec![0; GENERATE_ROWS * 16] };
+        let casters = self.shared.casters();
+        let Some((_, caster)) = casters.of_instance(instance) else { return vec![0; GENERATE_ROWS * 16] };
         let c = caster.light.constants();
         [c.c31, c.c33, c.c34, c.c35, c.c40].iter().flatten().flat_map(|v| v.to_le_bytes()).collect()
     }
@@ -474,9 +487,21 @@ impl H2ShadowApplyMaterial {
             fragment: Some(stages.fragment.id()),
             layout: h2_level_layout().id(),
             interface: Some(stages.interface.clone()),
-            state: apply_state(),
+            state: apply_state(Dx9DepthBias::default()),
         };
         Ok(Self { stages, pass_ref, textures, shared })
+    }
+
+    /// This pass over the receivers whose shader adds `bias`: the game draws
+    /// it with the receiver's shader (Halo 2 MCC Sapien 0xA7D860), and an
+    /// equal depth test needs the bias the receiver's depth was written at.
+    pub fn with_bias(&self, bias: Dx9DepthBias) -> Self {
+        Self {
+            stages: self.stages.clone(),
+            pass_ref: PassRef { state: apply_state(bias), ..self.pass_ref.clone() },
+            textures: self.textures.clone(),
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     /// The block past the header for a draw at `transform` of caster
@@ -494,7 +519,7 @@ impl H2ShadowApplyMaterial {
                 "u_shadow" => rows.map(|r| r.as_flattened().to_vec()),
                 "c1" => Some(vec![0.0, 0.0, 0.0, alpha]),
                 "c2" => Some(vec![0.0, 0.0, 0.0, HALO2_SHADOW_DARKENING]),
-                name if name == DEPTH_BIAS_MEMBER || name == PIN_FAR_MEMBER => Some(vec![0.0]),
+                PIN_FAR_MEMBER => Some(vec![0.0]),
                 _ => None,
             };
             if let Some(value) = value {
@@ -525,11 +550,35 @@ impl MaterialPasses for H2ShadowApplyMaterial {
         }
         // A moving instance (a turning gear) where it is this frame.
         let transform = draw.scene.placed(draw.instance).unwrap_or(blam_tags::math::matrix_math::IDENTITY_TRANSFORM);
-        self.block_for(&transform, self.shared.caster_of(draw.instance))
+        self.block_for(&transform, self.shared.casters().of_instance(draw.instance))
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
         [&self.stages.vertex, &self.stages.fragment].into_iter().find(|stage| stage.id() == id).cloned()
+    }
+}
+
+/// The apply pass's materials, one for each depth bias its receivers'
+/// shaders add.
+pub struct H2ShadowApplies {
+    pass: H2ShadowApplyMaterial,
+    built: Vec<(Dx9DepthBias, Arc<dyn MaterialPasses>)>,
+}
+
+impl H2ShadowApplies {
+    pub fn new(pass: H2ShadowApplyMaterial) -> Self {
+        Self { pass, built: Vec::new() }
+    }
+
+    /// The material over a receiver whose shader adds `bias`, built the first
+    /// time.
+    pub fn over(&mut self, bias: Dx9DepthBias) -> Arc<dyn MaterialPasses> {
+        if let Some((_, known)) = self.built.iter().find(|(known, _)| *known == bias) {
+            return Arc::clone(known);
+        }
+        let material: Arc<dyn MaterialPasses> = Arc::new(self.pass.with_bias(bias));
+        self.built.push((bias, Arc::clone(&material)));
+        material
     }
 }
 
@@ -550,12 +599,13 @@ pub fn blur_materials(library: &Library) -> Result<[H2ScreenMaterial; 2], String
 }
 
 /// `source`'s vertices and indices (shared) with one opaque part per
-/// `(index_start, index_count)` drawn by `material`; `None` for no range.
-pub fn shadow_mesh_over(source: &MeshDesc, ranges: &[(u32, u32)], material: MaterialId) -> Option<MeshDesc> {
+/// `(index_start, index_count, material)`; `None` for no range. What a
+/// light or a shadow draws again of a mesh.
+pub fn copy_mesh_over(source: &MeshDesc, ranges: &[(u32, u32, MaterialId)]) -> Option<MeshDesc> {
     let parts: Vec<MeshPart> = ranges
         .iter()
-        .filter(|(_, count)| *count > 0)
-        .map(|&(index_start, index_count)| MeshPart { index_start, index_count, material, kind: PartKind::Opaque, sort: None })
+        .filter(|(_, count, _)| *count > 0)
+        .map(|&(index_start, index_count, material)| MeshPart { index_start, index_count, material, kind: PartKind::Opaque, sort: None })
         .collect();
     (!parts.is_empty()).then(|| MeshDesc {
         layout: source.layout.clone(),
@@ -654,8 +704,9 @@ pub fn shadow_stages_at(frame: &mut FrameDesc, view: &View, casters: &[H2ShadowC
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::render::render_visibility_publish::HidingProbe;
     use blam_sim::camera::flying_camera::FlyingCamera;
 
     fn caster(center: [f32; 3]) -> H2ShadowCaster {
@@ -671,6 +722,21 @@ mod tests {
             mirror: 7,
             receivers: vec![8, 9],
         }
+    }
+
+    /// The casters among objects 0 and 1, both ahead of the view.
+    pub(crate) fn hiding_probe() -> HidingProbe {
+        let view = FlyingCamera::default().view([640, 360]);
+        let shadows = H2ShadowShared::default();
+        shadows.set((0..2u32).map(|object| {
+            let mut made = caster(std::array::from_fn(|k| view.position[k] + view.forward[k] * (2.0 + object as f32)));
+            (made.caster.object, made.caster.instance) = (object as usize, object);
+            made
+        }).collect());
+        HidingProbe::new("lightmap shadows", move |visible| {
+            shadows.set_visible(Some(visible.instances.iter().map(|&(index, _)| index).collect()));
+            (0u32..).zip(shadows.frame_alphas(&view)).filter(|(_, alpha)| *alpha > 0.0).map(|(object, _)| object).collect()
+        })
     }
 
     /// The generate source parses and validates as WGSL.
@@ -699,9 +765,28 @@ mod tests {
             naga_check(source, kind).unwrap_or_else(|why| panic!("{kind:?}: {why}"));
         }
         let material = H2ShadowApplyMaterial::new(&MaterialTexture::frame(SHADOW_SCRATCH_TARGET, LINEAR_CLAMP), Arc::new(H2ShadowShared::default())).expect("built");
-        let s = apply_state();
+        let s = apply_state(Dx9DepthBias::default());
         assert_eq!(s.depth_compare.function(), wgpu::CompareFunction::Equal);
         assert!(!s.depth_write);
+        // Over a biased receiver only the bias differs, and it is the lit
+        // passes' own.
+        let bias = Dx9DepthBias { offset: 0.008, slope_scale: 0.0 };
+        let biased = material.with_bias(bias).pass(SHADOW_APPLY, VertexKind::World).expect("the apply pass").state;
+        let mut lit = crate::render_methods::render_method_submit_dx9::Dx9DrawPass::new(
+            crate::rasterizer::dx9::compile_vertex_shaders::vertex_stage::Dx9VertexStage::Default,
+            String::new(),
+            Default::default(),
+        );
+        lit.depth_bias = bias.offset;
+        assert_eq!(biased.bias, crate::render_methods::render_method_submit_halo2::h2_pass_state(&lit, false).0.bias);
+        assert_ne!(biased.bias, s.bias);
+        assert_eq!(PassState { bias: s.bias, ..biased }, s);
+        // One material for each bias, however many receivers have it.
+        let mut applies = H2ShadowApplies::new(material.with_bias(bias));
+        let (plain, over) = (applies.over(Dx9DepthBias::default()), applies.over(bias));
+        assert!(Arc::ptr_eq(&over, &applies.over(bias)) && !Arc::ptr_eq(&over, &plain));
+        let state_of = |material: &Arc<dyn MaterialPasses>| material.pass(SHADOW_APPLY, VertexKind::World).expect("the apply pass").state;
+        assert_eq!((state_of(&plain).bias, state_of(&over).bias), (s.bias, h2_depth_bias(bias)));
         // No caster: alpha 0 in c1.
         let bytes = material.block_for(&blam_tags::math::matrix_math::IDENTITY_TRANSFORM, None);
         let c1 = block.members.iter().find(|m| m.name == "c1").unwrap();
@@ -748,10 +833,17 @@ mod tests {
         }
         assert!(between, "the shadow fades with distance");
         assert!(last_lit < 0.13, "it is cut only near the 0.095 floor ({last_lit})");
-        // The control: five casters on the clock; the fifth fades.
-        let five: Vec<H2ShadowCaster> = (1..=5).map(|k| caster(ahead(2.0 + k as f32))).collect();
+        // The control: five casters on the clock, each an object of its own;
+        // the fifth fades.
+        let five = || -> Vec<H2ShadowCaster> {
+            (1..=5usize).map(|object| {
+                let mut made = caster(ahead(2.0 + object as f32));
+                made.caster.object = object;
+                made
+            }).collect()
+        };
         let crowd = H2ShadowShared::default();
-        crowd.set(five);
+        crowd.set(five());
         crowd.set_moment(10.0, step);
         let first = crowd.frame_alphas(&base);
         assert!((first[4] - 0.995).abs() < 1e-5, "one frame past four: {first:?}");
@@ -772,7 +864,7 @@ mod tests {
         assert_eq!(lone.frame_alphas(&base)[0], 0.0, "dropped at once");
         // A still settles: the fifth is out without frames passing.
         let still = H2ShadowShared::default();
-        still.set((1..=5).map(|k| caster(ahead(2.0 + k as f32))).collect());
+        still.set(five());
         still.set_moment(0.0, 0.0);
         let settled = still.frame_alphas(&base);
         assert_eq!(settled[4], 0.0);

@@ -13,7 +13,9 @@
 //! An instance's cluster is the first cluster whose instance buckets list
 //! it (the portal walk's per-cluster lists, 2-h3 §7); with no bucket, the
 //! cluster holding its world sphere's centre, located through the level's
-//! collision (`LeafLocator`). The level view culls by it.
+//! collision (`LeafLocator`). Halo 3's portal walk admits placed instances
+//! only through the buckets; the stored cluster also supplies placement
+//! metadata for the other view paths.
 //!
 //! Vertices are written in [`LEVEL_VERTEX_STRIDE`]-byte records: position,
 //! normal and lightmap texcoord, little-endian `f32`s: B-2's
@@ -64,7 +66,7 @@ use crate::render::render_debug_structure::{DebugColour, debug_frame, material_c
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::render::views::render_player_view::{
     Halo3BuildStats, Halo3LevelState, Halo3MaterialBuilder, Halo3Slot, LevelSource, MaterialAsk, base_layout,
-    halo3_frame, halo3_level_state, per_vertex_layout, vertex_records,
+    halo3_frame, halo3_level_state_through, per_vertex_layout, vertex_records,
 };
 use blam_sim::render::lighting_interface::Halo3Lighting;
 use blam_sim::scenario::scenario_level_assembly::Halo3LevelAssembly;
@@ -76,6 +78,9 @@ use crate::render::render_stages::{FrameDesc, StageDesc};
 use blam_sim::camera::flying_camera::FlyingCamera;
 use crate::render::render_plain::PlainMaterial;
 use crate::render::screen_postprocess::PostChainOf as _;
+
+#[path = "render_structure_halo3.rs"]
+pub(crate) mod halo3_visibility;
 
 /// Bytes per vertex: position (3), normal (3), lightmap texcoord (2).
 pub const LEVEL_VERTEX_STRIDE: usize = 32;
@@ -166,8 +171,9 @@ pub struct Halo3Part {
     pub timings: Vec<(&'static str, std::time::Duration)>,
     /// Scene instances each cluster draws whole when visible (the walk's
     /// `RegionCluster::whole`): the decal systems in every cluster they
-    /// reach (`games::halo3::decals::place_decal_clusters`).
+    /// reach (`effects::decals::level_decals_layer`).
     pub whole_instances: HashMap<(BspIndex, u16), Vec<u32>>,
+    pub(crate) cluster_parts: halo3_visibility::ClusterParts,
 }
 
 impl LevelScene {
@@ -202,15 +208,22 @@ impl LevelScene {
                     // when shown (`odst::frame::odst_frame`).
                     Some(odst) => {
                         use crate::render::views::render_player_view_odst::{OdstFrameExtras, odst_frame};
-                        use crate::rasterizer::rasterizer_stipple_odst::StippleSets;
-                        let visible = odst.visible.read().ok().and_then(|v| v.clone());
-                        let sets = visible.as_ref().map(StippleSets::split);
+                        let sets = odst.stipple_sets();
                         let visr = odst.visr.as_ref().filter(|_| odst.visr_shown());
                         let extras = OdstFrameExtras { view: view.as_ref(), stipple: sets.as_ref(), visr };
                         odst_frame(&post, &stages, &halo3.shaders, &extras).0
                     }
-                    None => halo3_frame(&post, &stages, &halo3.shaders),
+                    // Halo 3: the dither its fades test, laid each view and
+                    // taken off again under the shadow boxes.
+                    None => {
+                        use crate::rasterizer::rasterizer_stipple_halo3::{clear_under_shadow_volumes, insert_pattern};
+                        let mut frame = halo3_frame(&post, &stages, &halo3.shaders);
+                        insert_pattern(&mut frame);
+                        clear_under_shadow_volumes(&mut frame);
+                        frame
+                    }
                 };
+                halo3.cluster_parts.select(&mut frame);
                 // The per-view stages' own targets (the rig's), after the
                 // frame's; a frame of another size leaves them out (its
                 // stages then report the missing target).
@@ -297,9 +310,12 @@ pub fn transform_of(m: &RealMatrix4x3) -> [f32; 12] {
     ]
 }
 
+fn mesh_bounds(mesh: &LevelMesh) -> Aabb {
+    Aabb::from_points(mesh.vertices.iter().map(|v| [v.position.x, v.position.y, v.position.z]))
+}
+
 fn mesh_desc(mesh: &LevelMesh, material_base: u32) -> MeshDesc {
     let vertices = vertex_bytes(mesh);
-    let bounds = Aabb::from_points(mesh.vertices.iter().map(|v| [v.position.x, v.position.y, v.position.z]));
     let parts = mesh
         .parts
         .iter()
@@ -320,12 +336,31 @@ fn mesh_desc(mesh: &LevelMesh, material_base: u32) -> MeshDesc {
         indices: Arc::from(mesh.indices.as_slice()),
         parts,
         streams: Vec::new(),
-        bounds,
+        bounds: mesh_bounds(mesh),
     }
 }
 
 /// The scene of `level`, with where each mesh and instance came from.
 pub fn build_level_scene(level: &Level) -> LevelScene {
+    build_level_scene_inner(level, None)
+}
+
+/// The same placement and picking metadata for a builder that replaces all
+/// mesh and material arrays before publishing the scene. Keep one bounds
+/// entry per source mesh for framing and for the replacement meshes.
+pub(crate) fn build_level_scene_for_dressing(level: &Level) -> LevelScene {
+    let bounds_only = MeshDesc {
+        layout: VertexLayout::default(),
+        vertices: Arc::from([]),
+        indices: Arc::from([]),
+        parts: Vec::new(),
+        streams: Vec::new(),
+        bounds: Aabb::EMPTY,
+    };
+    build_level_scene_inner(level, Some(&bounds_only))
+}
+
+fn build_level_scene_inner(level: &Level, bounds_only: Option<&MeshDesc>) -> LevelScene {
     let mut scene = Scene::default();
     let mut meshes = Vec::new();
     let mut origins = Vec::new();
@@ -333,21 +368,29 @@ pub fn build_level_scene(level: &Level) -> LevelScene {
     let mut cluster_counts = Vec::new();
     let mut bucket_instances: HashMap<(BspIndex, u16), Vec<u32>> = HashMap::new();
     let mut bounds = Aabb::EMPTY;
+    let mut material_count = 0;
     let family = level.scenario.family;
     for bsp in &level.bsps {
-        let base_material = scene.materials.len() as u32;
+        let base_material = material_count as u32;
         material_base.push((bsp.index, base_material));
         cluster_counts.push((bsp.index, bsp.structure.clusters.len() as u16));
         let materials = bsp.structure.materials.len().max(
             bsp.geometry.meshes.iter().flat_map(|m| m.parts.iter()).map(|p| usize::from(p.material_index) + 1).max().unwrap_or(0),
         );
-        for material in 0..materials {
-            let colour = material_colour(base_material + material as u32);
-            scene.materials.push(MaterialEntry { passes: Arc::new(PlainMaterial::new(colour)) });
+        material_count += materials;
+        if bounds_only.is_none() {
+            for material in 0..materials {
+                let colour = material_colour(base_material + material as u32);
+                scene.materials.push(MaterialEntry { passes: Arc::new(PlainMaterial::new(colour)) });
+            }
         }
         let first_mesh = scene.meshes.len() as u32;
         for (index, mesh) in bsp.geometry.meshes.iter().enumerate() {
-            scene.meshes.push(MeshEntry { desc: mesh_desc(mesh, base_material) });
+            let desc = match bounds_only {
+                Some(empty) => MeshDesc { bounds: mesh_bounds(mesh), ..(*empty).clone() },
+                None => mesh_desc(mesh, base_material),
+            };
+            scene.meshes.push(MeshEntry { desc });
             meshes.push(MeshOrigin { bsp: bsp.index, mesh: index as u16, layer: None });
         }
         let mesh_id = |mesh: u16| (usize::from(mesh) < bsp.geometry.meshes.len()).then(|| MeshId(first_mesh + u32::from(mesh)));
@@ -461,13 +504,13 @@ pub fn build_level_scene(level: &Level) -> LevelScene {
 /// The scene of `level`, with Halo 3's game frame when it is a Halo 3 level
 /// and `halo3` gives where its tags are and E-H's assembly of it.
 pub fn build_level_scene_with(level: &Level, halo3: Option<(&LevelSource, &Halo3LevelAssembly)>) -> LevelScene {
-    let mut scene = build_level_scene(level);
     if let Some((source, assembly)) = halo3
         && level.scenario.game == blam_tags::game::GameId::Halo3
     {
-        dress_halo3(level, &mut scene, source, assembly, None);
+        build_halo3_level_scene_through(level, source, assembly, None, &source.tags())
+    } else {
+        build_level_scene(level)
     }
-    scene
 }
 
 /// An ODST level's scene: dressed as Halo 3's from O-E's assembly (its
@@ -475,10 +518,23 @@ pub fn build_level_scene_with(level: &Level, halo3: Option<(&LevelSource, &Halo3
 /// structure materials wrapped in O-B's `OdstEntries` (the `stipple` fade),
 /// VISR ready (off), camera fx by ODST's rule each view.
 pub fn build_odst_level_scene(level: &Level, source: &LevelSource, odst: &OdstLevelAssembly) -> LevelScene {
-    let mut scene = build_level_scene(level);
     if level.scenario.game == blam_tags::game::GameId::Halo3Odst {
-        dress_halo3(level, &mut scene, source, &odst.assembly, Some(odst));
+        build_halo3_level_scene_through(level, source, &odst.assembly, Some(odst), &source.tags())
+    } else {
+        build_level_scene(level)
     }
+}
+
+/// Dress the Halo 3 or ODST scene through the provider that assembled it.
+pub(crate) fn build_halo3_level_scene_through(
+    level: &Level,
+    source: &LevelSource,
+    assembly: &Halo3LevelAssembly,
+    odst: Option<&OdstLevelAssembly>,
+    provider: &blam_sim::tag_files::BackendTags,
+) -> LevelScene {
+    let mut scene = build_level_scene_for_dressing(level);
+    dress_halo3(level, &mut scene, source, assembly, odst, provider);
     scene
 }
 
@@ -491,8 +547,10 @@ pub struct OdstPart {
     /// The panel's VISR toggle (off by default).
     pub show_visr: AtomicBool,
     /// The level view's last culled set, split by fade for the `stipple`
-    /// stages when the frame is built.
-    pub visible: RwLock<Option<VisibleSet>>,
+    /// stages when the frame is built ([`Self::set_frame_visible`]).
+    visible: RwLock<Option<VisibleSet>>,
+    /// Whether the kit has the dither the `stipple` pre-pass reads.
+    pub dithers: bool,
     /// Opaque structure materials wrapped in `OdstEntries`.
     pub wrapped: usize,
     /// Wrapping or VISR that did not build, and why.
@@ -508,28 +566,33 @@ impl OdstPart {
     pub fn set_visr(&self, on: bool) {
         self.show_visr.store(on, std::sync::atomic::Ordering::Relaxed);
     }
+
+    /// The next frame's culled set, which the fade stages split. Call it
+    /// again whenever the set is corrected after the walk (hidden layers or
+    /// types, live edits): those stages draw lists of their own.
+    pub fn set_frame_visible(&self, visible: &VisibleSet) {
+        *self.visible.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(visible.clone());
+    }
+
+    /// The last culled set, split by fade; none before the first walk, nor
+    /// in a kit without the dither, where every part draws whole.
+    fn stipple_sets(&self) -> Option<crate::rasterizer::rasterizer_stipple_odst::StippleSets> {
+        if !self.dithers {
+            return None;
+        }
+        let visible = self.visible.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        visible.as_ref().map(crate::rasterizer::rasterizer_stipple_odst::StippleSets::split)
+    }
 }
 
 /// Wrap each opaque material of `built` in `OdstEntries`, its pre-pass
-/// translated from its method; the dither is `rasterizer_globals`' default
-/// bitmap 9. Returns how many were wrapped.
-fn odst_wrap(materials: &mut [MaterialEntry], built: &[Option<BuiltMethod>], source: &LevelSource, state: &Arc<Halo3LevelState>, notes: &mut Vec<String>) -> usize {
+/// translated from its method, reading the kit's dither. Returns how many
+/// were wrapped, or why the kit fades nothing.
+fn odst_wrap(materials: &mut [MaterialEntry], built: &[Option<BuiltMethod>], source: &LevelSource, state: &Arc<Halo3LevelState>, notes: &mut Vec<String>) -> Result<usize, String> {
     use crate::rasterizer::rasterizer_shader_definitions_odst::OdstShaders;
-    use crate::rasterizer::rasterizer_stipple_odst::{OdstEntries, dither_bitmap_path, dither_texture, stipple_passes};
-    let tag_source = source.tag_source();
-    let provider = source.tags();
-    let dither = match provider.read_tag("rasterizer_globals", "globals\\rasterizer_globals") {
-        Ok(tag) => dither_bitmap_path(tag.root()).map(|path| dither_texture(&tag_source, &path)),
-        Err(error) => {
-            notes.push(format!("odst: rasterizer_globals: {error:?}"));
-            None
-        }
-    };
-    let Some(dither) = dither else {
-        notes.push("odst: no dither bitmap (default bitmaps[9]); faded instances draw whole".to_owned());
-        return 0;
-    };
-    let mut shaders = OdstShaders::new(&source.host, &tag_source);
+    use crate::rasterizer::rasterizer_stipple_odst::{OdstEntries, level_dither, stipple_passes};
+    let dither = level_dither(source)?;
+    let mut shaders = OdstShaders::new(&source.host, &source.tag_source());
     let mut wrapped = 0;
     for (entry, method) in materials.iter_mut().zip(built) {
         let Some(method) = method.as_ref().filter(|m| !m.transparent) else { continue };
@@ -541,7 +604,7 @@ fn odst_wrap(materials: &mut [MaterialEntry], built: &[Option<BuiltMethod>], sou
             Err(why) => notes.push(format!("odst stipple: {}: {why}", method.definition.path)),
         }
     }
-    wrapped
+    Ok(wrapped)
 }
 
 /// VISR and its camera fx overlay from O-E's vision mode.
@@ -568,10 +631,14 @@ fn odst_visr(source: &LevelSource, odst: &OdstLevelAssembly, notes: &mut Vec<Str
 /// layer: `render_cluster_mesh_part` skips them, 1-h3 §2.3) with the
 /// record's plane and radius, which `add_element` takes for the plane split
 /// (Ares `render_structure.cpp:483, 586`).
+fn halo3_renderable_part(part: &blam_tags::render_model::RenderMeshPart) -> bool {
+    part.part_type != GeometryPartType::LightmapOnly && !part.flags.is_water_surface
+}
+
 fn halo3_parts(mesh: &LevelMesh, mut material: impl FnMut(&blam_tags::render_model::RenderMeshPart) -> u32) -> Vec<MeshPart> {
     mesh.parts
         .iter()
-        .filter(|part| part.part_type != GeometryPartType::LightmapOnly && !part.flags.is_water_surface)
+        .filter(|part| halo3_renderable_part(part))
         .map(|part| MeshPart {
             index_start: part.index_start,
             index_count: part.index_count,
@@ -607,14 +674,21 @@ fn halo3_part_kinds(meshes: &mut [MeshEntry], built: &[Option<BuiltMethod>]) -> 
 /// each placed instance as `instance_lighting` decides, with its own
 /// lightmap texcoords (per pixel) or lighting stream (per vertex) where it
 /// has them; instances lit alike share one mesh's GPU buffers.
-fn dress_halo3(level: &Level, out: &mut LevelScene, source: &LevelSource, assembly: &Halo3LevelAssembly, odst: Option<&OdstLevelAssembly>) {
+fn dress_halo3(
+    level: &Level,
+    out: &mut LevelScene,
+    source: &LevelSource,
+    assembly: &Halo3LevelAssembly,
+    odst: Option<&OdstLevelAssembly>,
+    provider: &blam_sim::tag_files::BackendTags,
+) {
     use blam_sim::scenario::scenario_lightmap::{LightmapRecordKind, cluster_part_lighting, instance_lighting};
     use crate::render_methods::render_method_submit::VertexKind;
 
     use blam_sim::cubemaps::cubemap::{Halo3Cubemaps, instance_cubemap, structure_part_cubemap};
     let mut timings = Timings::start();
     let mut warnings = Vec::new();
-    let mut state = halo3_level_state(level, assembly, source, &mut warnings);
+    let mut state = halo3_level_state_through(level, assembly, provider, &mut warnings);
     state.cubemaps = Halo3Cubemaps::new(level);
     {
         let provider = source.tags();
@@ -789,9 +863,14 @@ fn dress_halo3(level: &Level, out: &mut LevelScene, source: &LevelSource, assemb
     let odst = odst.map(|odst| {
         let mut notes = Vec::new();
         let wrapped = odst_wrap(&mut materials, &built, source, &state, &mut notes);
+        let dithers = wrapped.is_ok();
+        let wrapped = wrapped.unwrap_or_else(|why| {
+            notes.push(format!("odst: {why}"));
+            0
+        });
         timings.step("odst stipple passes");
         let (visr, overlay) = odst_visr(source, odst, &mut notes);
-        OdstPart { visr, overlay, show_visr: AtomicBool::new(false), visible: RwLock::new(None), wrapped, notes }
+        OdstPart { visr, overlay, show_visr: AtomicBool::new(false), visible: RwLock::new(None), dithers, wrapped, notes }
     });
     out.scene.instances = instances;
     out.scene.meshes = meshes;
@@ -803,7 +882,7 @@ fn dress_halo3(level: &Level, out: &mut LevelScene, source: &LevelSource, assemb
         scene: std::mem::take(&mut out.scene),
         ..Default::default()
     };
-    let mut composed = crate::render::views::render_player_view::compose_halo3_layers(level, assembly, source, &state, &mut composed_scene);
+    let mut composed = crate::render::views::render_player_view::compose_halo3_layers_through(level, assembly, source, &state, &mut composed_scene, provider);
     timings.extend(&composed.timings);
     out.scene = composed_scene.scene;
     let mut whole_instances: HashMap<(BspIndex, u16), Vec<u32>> = HashMap::new();
@@ -832,6 +911,8 @@ fn dress_halo3(level: &Level, out: &mut LevelScene, source: &LevelSource, assemb
             shaders.push(stage);
         }
     }
+    let cluster_parts = halo3_visibility::ClusterParts::read(level, source, &out.origins);
+    timings.step("cluster part MOPPs");
     out.halo3 = Some(Halo3Part {
         state,
         stages: composed_scene.stages,
@@ -847,6 +928,7 @@ fn dress_halo3(level: &Level, out: &mut LevelScene, source: &LevelSource, assemb
         odst,
         timings: timings.done(),
         whole_instances,
+        cluster_parts,
     });
 }
 
@@ -958,6 +1040,9 @@ pub struct SceneParts {
     pub meshes: Vec<MeshEntry>,
     pub materials: Vec<MaterialEntry>,
     pub instances: Vec<Instance>,
+    /// The instances' motions ([`Scene::moving`]), by index in
+    /// [`Self::instances`].
+    pub moving: std::collections::HashMap<u32, Arc<dyn crate::render::render_scene::InstanceMotion>>,
 }
 
 /// What [`replace_instances`] did: the instances it retired (kept in
@@ -974,7 +1059,7 @@ pub struct ReplacedInstances {
 /// no tags (no stage selects them; the object partition and the placement
 /// index's boxes skip them) and the caller drops them from the visible
 /// set; `parts`' meshes and materials are appended with their ids rebased,
-/// then its instances.
+/// then its instances with their motions.
 pub fn replace_instances(scene: &mut Scene, retired: &[u32], parts: SceneParts) -> ReplacedInstances {
     let mut kept = Vec::with_capacity(retired.len());
     for &i in retired {
@@ -993,6 +1078,7 @@ pub fn replace_instances(scene: &mut Scene, retired: &[u32], parts: SceneParts) 
         scene.meshes.push(mesh);
     }
     let start = scene.instances.len() as u32;
+    scene.moving.extend(parts.moving.into_iter().map(|(local, motion)| (start + local, motion)));
     for instance in parts.instances {
         let instance = Instance { mesh: MeshId(mesh_base + instance.mesh.0), ..instance };
         if let Some(mesh) = scene.meshes.get(instance.mesh.0 as usize) {
@@ -1042,6 +1128,29 @@ mod tests {
         test_triangle(owner, material, offset, GeometryPartType::OpaqueNonShadowing)
     }
 
+    /// The set published last is the one the fade stages split, so what a
+    /// hidden type or a live edit changed after the walk reaches them.
+    #[test]
+    fn odst_fade_stages_follow_the_visible_set_published_last() {
+        let part = |dithers| OdstPart { visr: None, overlay: None, show_visr: AtomicBool::new(false), visible: RwLock::new(None), dithers, wrapped: 0, notes: Vec::new() };
+        let set = |instances| VisibleSet { instances, objects: Vec::new() };
+        let odst = part(true);
+        assert!(odst.stipple_sets().is_none(), "nothing walked yet");
+        let walked = set(vec![(0, 1.0), (1, 0.4), (2, 0.4)]);
+        odst.set_frame_visible(&walked);
+        let sets = odst.stipple_sets().expect("the walk's");
+        assert_eq!((sets.whole.instances, sets.faded.instances), (vec![(0, 1.0)], vec![(1, 0.4), (2, 0.4)]));
+        // 1's type hidden, 2 moved near and 3 appended by an edit.
+        odst.set_frame_visible(&set(vec![(0, 1.0), (2, 1.0), (3, 0.6)]));
+        let sets = odst.stipple_sets().expect("the corrected set");
+        assert_eq!((sets.whole.instances, sets.faded.instances), (vec![(0, 1.0), (2, 1.0)], vec![(3, 0.6)]));
+        // Without the dither no pre-pass draws, so nothing may leave the
+        // ordinary stages.
+        let plain = part(false);
+        plain.set_frame_visible(&walked);
+        assert!(plain.stipple_sets().is_none());
+    }
+
     #[test]
     fn lightmap_only_parts_are_not_drawn() {
         let mesh = test_triangle(MeshOwner::Cluster(0), 0, 0.0, GeometryPartType::LightmapOnly);
@@ -1056,6 +1165,107 @@ mod tests {
         assert_eq!(bytes.len(), 3 * LEVEL_VERTEX_STRIDE);
         assert_eq!(vertex_position(&bytes, 1), [6.0, 0.0, 0.0]);
         assert_eq!(vertex_position(&bytes, 2), [5.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn dressing_seed_keeps_structure_metadata_without_plain_draw_payloads() {
+        use blam_sim::geometry::geometry_definitions::{GeometrySource, LevelGeometry};
+        use blam_sim::scenario::scenario::scenario_load;
+        use blam_sim::scenario::scenario_zone_sets::BspSelection;
+        use blam_sim::scenario::scenario_zone_state::LoadedBsp;
+        use blam_sim::structures::structures::{ClusterFlagsByName, InstanceBucket, InstanceInfo, StructureClusterInfo, structure_bsp_read};
+        use blam_sim::tag_files::BackendTags;
+        use blam_tags::{TagFile, game::GameId};
+
+        let game = GameId::Halo3;
+        let definitions = blam_tags::test_kits::definitions_root().join("halo3_mcc");
+        let tags = BackendTags::documents_only(game).with_document(
+            "scenario", "seed", TagFile::new(definitions.join("scenario.json")).unwrap(),
+        );
+        let sbsp = TagFile::new(definitions.join("scenario_structure_bsp.json")).unwrap();
+        let mut structure = structure_bsp_read(&sbsp, game).unwrap();
+        structure.clusters = vec![
+            StructureClusterInfo {
+                mesh: Some(0),
+                instance_buckets: vec![InstanceBucket { instances: vec![0, 1, 99], ..Default::default() }],
+                ..Default::default()
+            },
+            StructureClusterInfo { mesh: Some(99), ..Default::default() },
+            StructureClusterInfo { mesh: Some(1), ..Default::default() },
+        ];
+        structure.instances = vec![
+            InstanceInfo {
+                mesh: Some(0),
+                transform: RealMatrix4x3 {
+                    scale: 1.0,
+                    forward: RealVector3d { i: 1.0, j: 0.0, k: 0.0 },
+                    left: RealVector3d { i: 0.0, j: 1.0, k: 0.0 },
+                    up: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+                    position: point3d([10.0, 0.0, 0.0]),
+                },
+                fade_pixels: (4, 2),
+                ..Default::default()
+            },
+            InstanceInfo { mesh: Some(99), ..Default::default() },
+        ];
+        let mut sky = structure_bsp_read(&sbsp, game).unwrap();
+        sky.clusters.push(StructureClusterInfo {
+            mesh: Some(0),
+            flags: ClusterFlagsByName { is_the_sky: true, ..Default::default() },
+            ..Default::default()
+        });
+        let bsp = |index, structure, meshes| LoadedBsp {
+            index, structure, geometry: LevelGeometry { source: GeometrySource::Structure, meshes },
+            lightmap: None, prefabs: None, instance_groups: None,
+        };
+        let level = Level {
+            scenario: scenario_load(&tags, "seed").unwrap(),
+            active: BspMask(0b101),
+            bsps: vec![
+                bsp(0, structure, vec![
+                    triangle(MeshOwner::Cluster(0), 2, 0.0),
+                    LevelMesh::default(),
+                    test_triangle(MeshOwner::Cluster(0), 5, 50.0, GeometryPartType::LightmapOnly),
+                ]),
+                bsp(2, sky, vec![triangle(MeshOwner::Cluster(0), 1, -100.0)]),
+            ],
+            collision: Default::default(),
+            portals: Default::default(),
+            objects: Vec::new(),
+            selection: BspSelection::SingleBsp(0),
+            warnings: Vec::new(),
+            stats: Default::default(),
+        };
+        let plain = build_level_scene_with(&level, None);
+        let seed = build_level_scene_for_dressing(&level);
+        assert_eq!(seed.material_base, [(0, 0), (2, 6)], "even an unused lightmap-only part counts toward the next base");
+        assert_eq!(seed.material_base, plain.material_base);
+        assert_eq!(seed.cluster_counts, plain.cluster_counts);
+        assert_eq!(seed.origins, plain.origins);
+        assert_eq!(seed.meshes, plain.meshes);
+        assert_eq!(seed.bucket_instances, plain.bucket_instances);
+        assert_eq!(seed.bucket_instances[&(0, 0)], [2], "invalid placements do not get scene IDs");
+        assert_eq!(seed.scene.instances.len(), 4);
+        for (seed, plain) in seed.scene.instances.iter().zip(&plain.scene.instances) {
+            assert_eq!((seed.mesh, seed.pick, seed.cluster, seed.tags), (plain.mesh, plain.pick, plain.cluster, plain.tags));
+            assert_eq!((seed.transform, seed.fade, seed.lighting, seed.cubemap), (plain.transform, plain.fade, plain.lighting, plain.cubemap));
+        }
+        assert_eq!(seed.scene.bounds, plain.scene.bounds);
+        let frame = |scene: &Scene| {
+            let camera = starting_camera(scene);
+            (camera.position.to_array(), camera.forward())
+        };
+        assert_eq!(frame(&seed.scene), frame(&plain.scene));
+        assert_eq!(seed.scene.meshes[1].desc.bounds, Aabb::EMPTY);
+        for (seed, plain) in seed.scene.meshes.iter().zip(&plain.scene.meshes) {
+            assert_eq!(seed.desc.bounds, plain.desc.bounds);
+            assert!(seed.desc.vertices.is_empty() && seed.desc.indices.is_empty() && seed.desc.parts.is_empty());
+        }
+        assert!(seed.scene.materials.is_empty());
+        assert_eq!(plain.scene.materials.len(), 8);
+        assert_eq!(plain.scene.meshes[3].desc.parts[0].material, MaterialId(7));
+        assert_eq!(plain.scene.meshes[0].desc.indices.as_ref(), [0, 1, 2]);
+        assert_eq!(plain.scene.meshes[0].desc.vertices.len(), 3 * LEVEL_VERTEX_STRIDE);
     }
 
     /// Follow a converted BSP all the way to a draw record. There is no
@@ -1212,6 +1422,13 @@ mod tests {
     /// (the control).
     #[test]
     fn replacing_instances_appends_and_retires_in_place() {
+        use crate::render::render_scene::InstanceMotion;
+        struct Still;
+        impl InstanceMotion for Still {
+            fn transform_at(&self, _time: f32) -> Option<[f32; 12]> {
+                Some(blam_tags::math::matrix_math::IDENTITY_TRANSFORM)
+            }
+        }
         let mesh = triangle(MeshOwner::Cluster(0), 0, 0.0);
         let instance = |mesh: u32, pick: PickId| Instance {
             mesh: MeshId(mesh),
@@ -1236,9 +1453,11 @@ mod tests {
             meshes: vec![MeshEntry { desc: mesh_desc(&mesh, 0) }],
             materials: vec![MaterialEntry { passes: Arc::new(PlainMaterial::new([0.0, 0.0, 1.0, 1.0])) }],
             instances: vec![instance(0, PickId::object(0))],
+            moving: [(0, Arc::new(Still) as Arc<dyn InstanceMotion>)].into(),
         };
         let replaced = replace_instances(&mut scene, &[0, 2, 99], parts);
         assert_eq!(replaced, ReplacedInstances { retired: vec![0, 2], added: 3..4 });
+        assert_eq!(scene.moving.keys().copied().collect::<Vec<_>>(), [3], "its motion comes along");
         assert_eq!(scene.instances.len(), 4);
         assert_eq!(scene.instances[0].tags, DrawableTags(0));
         assert_eq!(scene.instances[2].tags, DrawableTags(0));

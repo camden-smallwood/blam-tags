@@ -26,8 +26,8 @@ fn reflection<T>(own: bool, run: impl FnOnce() -> T) -> T {
 fn a_cluster_uses_its_first_cube_while_moving_objects_choose_by_reference_point() {
     use crate::render::render_instance::{DrawableTags, PickId};
     use crate::render::render_objects_halo4::H4ReflectionEdits;
-    use crate::render::render_picking_placements::PlacementIndex;
-    use crate::render::render_scene_patch::{PatchKind, PlacedChange, object_placements, patch_level_with_reflections};
+    use crate::render::render_picking_placements::{PlacementIndex, level_object_placements};
+    use crate::render::render_scene_patch::{PatchKind, PlacedChange, patch_level_with_reflections};
     use crate::render::views::render_player_view::LevelSource;
     use crate::render::views::render_player_view_halo4::{H4LevelHost, build_halo4_level_scene};
     use blam_sim::cubemaps::cubemap_reach::{cubemap_position_checksum, registration_point};
@@ -110,7 +110,7 @@ fn a_cluster_uses_its_first_cube_while_moving_objects_choose_by_reference_point(
     check(&scene.scene, b, 0);
     check(&scene.scene, c, 1);
     let index = PlacementIndex::build(&loaded.level, scene);
-    let by_placement = object_placements(&loaded.level, scene);
+    let by_placement = level_object_placements(&loaded.level, scene);
     let move_to = |target: [f32; 3], previous: Option<&H4ReflectionEdits>| {
         let mut document = loaded.level.scenario.placements[placement as usize].clone();
         let origin = document.position.to_array();

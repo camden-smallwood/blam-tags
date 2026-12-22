@@ -97,7 +97,7 @@ pub fn block_disagreement(module: &naga::Module, interface: &WgpuInterface) -> O
 #[cfg(test)]
 mod tests {
 use super::*;
-use crate::hlsl::emit::{Backend, TranslateOptions, Translated, link, translate};
+use crate::hlsl::emit::{Backend, LinkedVertexBindings, TranslateOptions, Translated, link, link_with_vertex_bindings, translate};
 use crate::hlsl::parse::parse;
 use crate::hlsl::pre::Preprocessor;
 use crate::interface::{Interpolation, ValueType};
@@ -120,6 +120,49 @@ fn checked(source: &str, entry: &str, stage: Stage) -> Translated {
     let interface = done.interface.as_ref().expect("a wgpu translation reports its interface");
     assert_eq!(block_disagreement(&module, interface), None, "{}", done.source);
     done
+}
+
+#[test]
+fn wgpu_omits_unreferenced_helper_families() {
+    let source = "
+        float4 unused(uint4 bits) { return f16tof32(bits); }
+        float4 hlsl_fmod(float4 x) { return x; }
+        float4 main_ps(float4 x : TEXCOORD0) : SV_Target { return hlsl_fmod(x); }
+    ";
+    let done = checked(source, "main_ps", Stage::Pixel);
+    assert!(done.source.contains("f1_hlsl_fmod(l_x)"), "{}", done.source);
+    assert!(!done.source.contains("float hlsl_fmod("), "{}", done.source);
+    for call in ["hlsl_f16tof32(", "hlsl_layer(", "hlsl_clip("] {
+        assert!(!done.source.contains(call), "{}", done.source);
+    }
+    let gl = translated(source, "main_ps", Stage::Pixel, &TranslateOptions::default()).unwrap();
+    for declaration in ["float hlsl_fmod(", "float hlsl_f16tof32(", "void hlsl_clip("] {
+        assert!(gl.source.contains(declaration), "{}", gl.source);
+    }
+    assert!(!gl.source.contains("hlsl_layer("), "{}", gl.source);
+}
+
+#[test]
+fn wgpu_keeps_helpers_for_global_initializers_and_vector_overloads() {
+    let source = "
+        float amount;
+        static float remainder = amount % 2.0;
+        float4 main_ps(float4 x : TEXCOORD0) : SV_Target {
+            clip(x);
+            return f16tof32(uint4(x)) + remainder;
+        }
+    ";
+    let done = checked(source, "main_ps", Stage::Pixel);
+    for reference in [
+        "g_remainder = hlsl_fmod(",
+        "float hlsl_f16tof32(uint h)",
+        "vec2 hlsl_f16tof32(uvec2 h)",
+        "vec4 hlsl_f16tof32(uvec4 h)",
+        "hlsl_clip(l_x);",
+    ] {
+        assert!(done.source.contains(reference), "{}", done.source);
+    }
+    assert!(!done.source.contains("hlsl_layer("), "{}", done.source);
 }
 
 /// A loop test that converts to `bool` (an integer counter) still reaches
@@ -338,6 +381,98 @@ fn wgpu_a_linked_pass_agrees_on_every_binding() {
     let other = wgpu("float tint; float4 main_vs(float3 p : POSITION) : SV_Position { return float4(p, tint); }\n", "main_vs", Stage::Vertex);
     let error = link(&other, &clash, &[]).unwrap_err();
     assert!(error.contains("tint"), "{error}");
+}
+
+#[test]
+fn wgpu_vertex_only_bindings_share_one_vertex_source_across_pixel_variants() {
+    let source = "
+        float4x4 view; float fade[3]; float4 tint_b;
+        struct pixel_params { float4 tint; }; pixel_params params_a;
+        Texture2D vertex_map; Texture2D shared_map; Texture2D map_a; Texture2D map_b;
+        SamplerState s;
+        ByteAddressBuffer shared_words; ByteAddressBuffer pixel_words;
+
+        void main_vs(float3 p : POSITION, float2 uv : TEXCOORD0, out float4 o : SV_Position, out float2 t : TEXCOORD0) {
+            o = mul(float4(p, 1), view) * fade[1];
+            t = uv + vertex_map.SampleLevel(s, uv, 0).xy + shared_map.SampleLevel(s, uv, 0).xy
+                + asfloat(shared_words.Load(0));
+        }
+        float4 pixel_a(float3 t : TEXCOORD0, float4 missing : COLOR0) : SV_Target {
+            return (map_a.Sample(s, t.xy) + shared_map.Sample(s, t.xy)) * params_a.tint * fade[2]
+                + missing + asfloat(shared_words.Load(0)) + asfloat(pixel_words.Load(0));
+        }
+        float4 pixel_b(float3 t : TEXCOORD0, float4 missing : COLOR0) : SV_Target {
+            return (map_b.Sample(s, t.xy) + shared_map.Sample(s, t.xy)) * tint_b * fade[2]
+                + missing + asfloat(shared_words.Load(0));
+        }
+    ";
+    let vertex = wgpu(source, "main_vs", Stage::Vertex);
+    let pixel_a = wgpu(source, "pixel_a", Stage::Pixel);
+    let pixel_b = wgpu(source, "pixel_b", Stage::Pixel);
+    let states = [("vertex_map", 7), ("shared_map", 7), ("map_a", 3), ("map_b", 7)];
+    let full_a = link(&vertex, &pixel_a, &states).unwrap();
+    let full_b = link(&vertex, &pixel_b, &states).unwrap();
+    let compact = |pixel| link_with_vertex_bindings(&vertex, pixel, &states, LinkedVertexBindings::VertexOnly).unwrap();
+    let compact_a = compact(&pixel_a);
+    let compact_b = compact(&pixel_b);
+    assert_ne!(full_a.vertex, full_b.vertex, "control: the pixel declarations create vertex variants");
+    assert_eq!(compact_a.vertex, compact_b.vertex);
+    for (full, compact) in [(&full_a, &compact_a), (&full_b, &compact_b)] {
+        assert_eq!(compact.pixel, full.pixel);
+        assert_eq!(compact.interface, full.interface);
+        let module = naga_check(&compact.pixel, Stage::Pixel).unwrap();
+        assert_eq!(block_disagreement(&module, &compact.interface), None);
+    }
+
+    let text = &compact_a.vertex;
+    assert!(text.starts_with("#version 450 core\ninvariant gl_Position;\n"));
+    assert!(text.contains("out vec3 v_TEXCOORD0;"), "the link still widens the vertex output");
+    assert!(compact_a.pixel.contains("vec4 v_COLOR0 = vec4(0);"), "the link still zero-fills unwritten inputs");
+    for pixel_only in ["map_a", "map_b", "params_a", "pixel_params", "tint_b", "pixel_words", "hlsl_sampler1"] {
+        assert!(!text.contains(pixel_only), "{pixel_only} leaked into the vertex source");
+    }
+
+    let interface = &compact_a.interface;
+    assert_eq!(interface.textures.len(), 3);
+    assert_eq!(interface.samplers.len(), 2);
+    assert_eq!(interface.buffers.len(), 2);
+    let module = naga_check(text, Stage::Vertex).unwrap();
+    assert_eq!(block_disagreement(&module, interface), None);
+    let full_module = naga_check(&full_a.vertex, Stage::Vertex).unwrap();
+    let full_offsets = naga_block_offsets(&full_module);
+    assert_eq!(full_offsets.len(), 3);
+    assert_eq!(naga_block_offsets(&module).as_slice(), &full_offsets[..2]);
+
+    let has_binding = |group, binding| {
+        module.global_variables.iter().any(|(_, global)| {
+            global.binding.as_ref().is_some_and(|slot| slot.group == group && slot.binding == binding)
+        })
+    };
+    use crate::interface::{STORAGE_GROUP, TEXTURE_GROUP, UNIFORM_GROUP};
+    assert!(has_binding(UNIFORM_GROUP, 0));
+    for texture in &interface.textures[..2] {
+        assert!(has_binding(TEXTURE_GROUP, texture.binding));
+        assert_eq!(texture.sampler_slot, 0);
+        assert!(text.contains(&format!("#define hlsl_s_{} hlsl_sampler0\n", texture.name)));
+    }
+    assert!(has_binding(TEXTURE_GROUP, interface.samplers[0].binding));
+    assert!(!has_binding(TEXTURE_GROUP, interface.textures[2].binding));
+    assert!(!has_binding(TEXTURE_GROUP, interface.samplers[1].binding));
+    assert!(has_binding(STORAGE_GROUP, interface.buffers[0].binding));
+    assert!(!has_binding(STORAGE_GROUP, interface.buffers[1].binding));
+}
+
+#[test]
+fn wgpu_vertex_only_bindings_keep_a_pixel_only_uniform_block_for_rewrites() {
+    let vertex = wgpu("float4 main_vs(float4 p : POSITION) : SV_Position { return p; }", "main_vs", Stage::Vertex);
+    let pixel = wgpu("float4 tint; float4 main_ps() : SV_Target { return tint; }", "main_ps", Stage::Pixel);
+    assert!(vertex.interface.as_ref().unwrap().block.is_none());
+    let full = link(&vertex, &pixel, &[]).unwrap();
+    let compact = link_with_vertex_bindings(&vertex, &pixel, &[], LinkedVertexBindings::VertexOnly).unwrap();
+    assert_eq!(compact.vertex, full.vertex);
+    assert!(compact.vertex.contains("layout(std140, set = 0, binding = 0) uniform hlsl_Params {"));
+    assert_eq!(compact.pixel, full.pixel);
+    assert_eq!(compact.interface, full.interface);
 }
 
 /// A texture passed to a function that never reads it (terrain's

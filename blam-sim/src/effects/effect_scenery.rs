@@ -12,7 +12,9 @@ use blam_tags::tag_file_backends::TagSource;
 use crate::effects::particles::{ParticleSystem, particle_ground};
 use blam_tags::math::matrix_math::{max_axis_scale, transform_point};
 use blam_tags::math::real_math::unit_or_unchanged as normalize;
+use crate::items::equipment::COUNTED_NAMES;
 use crate::models::models::LoadedRenderModel;
+use crate::objects::object_functions::live::{EffectValues, LiveObject, LiveObjects};
 use crate::objects::object_placement::ObjectType;
 use crate::objects::object_types::object_group_tag;
 use crate::render::render_view::PlacementTurn;
@@ -128,21 +130,35 @@ impl SceneryFunctions {
     /// Whether any placement could start one of its effect attachments: one
     /// is unset, or one is on for a placement with nothing of its own, or
     /// one depends on what placements differ by (their hash, variant or
-    /// device state), so each placement is asked. Loading the systems is
-    /// what this saves for every vehicle and weapon whose effects wait on
-    /// a driver or a trigger.
+    /// device state) or moves as the level plays, so each placement is
+    /// asked. Loading the systems is what this saves for every vehicle and
+    /// weapon whose effects wait on a driver or a trigger.
     pub fn may_start(&self) -> bool {
         if self.scales.iter().any(|name| name.is_empty() || name == "one") {
             return true;
         }
         let Some(functions) = &self.functions else { return false };
         const PER_PLACEMENT: [&str; 6] = ["random_constant", "variant", "position", "power", "locked", "loop"];
-        if functions.reads_any(&self.scales, &PER_PLACEMENT) {
+        if functions.reads_any(&self.scales, &PER_PLACEMENT) || self.may_move() {
             return !self.scales.is_empty();
         }
         let variant = (!self.variants.is_empty()).then_some((0, self.variants.len()));
         let inputs = crate::objects::object_functions::halo3_rest_inputs(0, variant, None);
         self.scales.iter().any(|name| functions.at_rest(name, &inputs, crate::game::game_time::STILL_TIME, 0).1)
+    }
+
+    /// Whether one of the scales may come on or go off as the level plays:
+    /// it reads a periodic function, or what loose equipment counts.
+    pub fn may_move(&self) -> bool {
+        self.functions
+            .as_ref()
+            .is_some_and(|functions| functions.clock_moves(&functions.reaching(&self.scales)) || functions.reads_any(&self.scales, &COUNTED_NAMES))
+    }
+
+    /// The placement's functions as the level plays, where one is periodic.
+    fn live(&self, level: &Level, object: usize, placement: &Placement) -> Option<Arc<LiveObject>> {
+        let functions = self.functions.as_ref().filter(|functions| functions.has_periodic())?;
+        Some(Arc::new(LiveObject::clocked(Arc::clone(functions), self.inputs(level, object, placement), object as u32)))
     }
 
     /// What one placement gives the functions (`halo3_rest_inputs`): `object`
@@ -311,14 +327,25 @@ pub struct ProjectileFeatures {
 }
 
 /// A read object of a level: its `Level::objects` index, placement,
-/// definition path and loaded definition, and (Halo 3, ODST) the function
-/// values its systems read.
+/// definition path and loaded definition, and the function values its
+/// effects read, for one whose functions start them.
 pub struct PlacedScenery<'l> {
     pub index: usize,
     pub placement: &'l Placement,
     pub path: &'l str,
     pub loaded: Rc<LoadedScenery>,
-    pub values: Option<crate::objects::object_functions::FunctionValues>,
+    pub values: Option<EffectValues>,
+}
+
+impl PlacedScenery<'_> {
+    /// Its parts that fire projectiles and whose effects run at `time`, on
+    /// the object placed with `turn`. A scale that comes on or goes off as
+    /// the level plays does not start or stop their fire.
+    pub fn firing(&self, turn: &PlacementTurn, time: f32) -> Vec<Arc<crate::effects::effects::projectiles::ProjectilePartAt>> {
+        let mut parts = placed_by(&self.loaded.projectiles, turn, crate::effects::effects::projectiles::ProjectilePartAt::placed_by);
+        parts.retain(|part| self.values.as_ref().is_none_or(|values| values.onset(&part.scale_by, time).is_some()));
+        parts
+    }
 }
 
 /// A level's placed objects' effects decided (module doc): each object
@@ -336,6 +363,9 @@ pub struct EffectScenery<'a> {
     loaded: HashMap<(String, String), Option<Rc<LoadedScenery>>>,
     /// The projectiles effect parts fire, read once each (PROJ).
     projectiles: HashMap<String, Rc<ProjectileFeatures>>,
+    /// The level's objects whose functions move, which their effects
+    /// follow. Without them only periodic functions move.
+    pub live: LiveObjects,
     /// Read objects whatever they start at rest (a test's).
     pub every_object: bool,
     /// The kit's root folder as the kit names it, where Halo CE's Game
@@ -356,6 +386,7 @@ impl<'a> EffectScenery<'a> {
             names: None,
             loaded: HashMap::new(),
             projectiles: HashMap::new(),
+            live: LiveObjects::default(),
             every_object: false,
             kit_root: None,
             notes: Vec::new(),
@@ -553,7 +584,7 @@ impl<'a> EffectScenery<'a> {
             let Some(definition) = placement.definition.as_ref().filter(|d| !d.path.is_empty()) else { continue };
             let Some(loaded) = self.definition(host, &definition.path, crate::tag_files::reference_group_name(definition)) else { continue };
             let values = match &loaded.functions {
-                Some(functions) => match functions.values_if_started(level, index, placement, time) {
+                Some(functions) => match self.effect_values(functions, level, index, placement, time) {
                     Some(values) => Some(values),
                     None => continue,
                 },
@@ -564,17 +595,25 @@ impl<'a> EffectScenery<'a> {
         out
     }
 
+    /// What a placement's effects read; none where none of them starts, at
+    /// `time` or as the level plays.
+    fn effect_values(&self, functions: &SceneryFunctions, level: &Level, index: usize, placement: &Placement, time: f32) -> Option<EffectValues> {
+        match self.live.of_created(index).cloned().or_else(|| functions.live(level, index, placement)) {
+            Some(object) => EffectValues::following(object, &functions.scales),
+            None => functions.values_if_started(level, index, placement, time).map(|values| EffectValues::Still(Arc::new(values))),
+        }
+    }
+
     /// Halo 4: the point-to-point tracers of every read object of `level`
     /// that starts any (RH-FX, the level's strips), at
     /// `time`, each with its `Level::objects` index, its placement and the
     /// object's own function values.
     #[allow(clippy::type_complexity, reason = "a one-off type, spelled where it is used")]
-    pub fn effect_tracers<H: ObjectHost + ?Sized>(&mut self, host: &H, level: &Level, time: f32) -> Vec<(usize, crate::effects::tracers_halo4::H4TracerAt, [f32; 12], Option<Arc<crate::objects::object_functions::FunctionValues>>)> {
+    pub fn effect_tracers<H: ObjectHost + ?Sized>(&mut self, host: &H, level: &Level, time: f32) -> Vec<(usize, crate::effects::tracers_halo4::H4TracerAt, [f32; 12], Option<EffectValues>)> {
         let game = self.game;
         let mut out = Vec::new();
         for PlacedScenery { index, placement, loaded, values, .. } in self.placed(host, level, time, None) {
             let to_world = placement_transform_of(game, placement);
-            let values = values.map(Arc::new);
             let turn = PlacementTurn::of(&to_world);
             for tracer in &loaded.tracers {
                 let placed = tracer.placed_by(&turn).unwrap_or_else(|| tracer.clone());
@@ -586,17 +625,18 @@ impl<'a> EffectScenery<'a> {
 
     /// The water ripple parts (`rwrd`) of every read object of `level` that
     /// starts any (Halo 3, ODST: the level's ripples), at `time`,
-    /// each with its `Level::objects` index and its origin in the world.
-    pub fn ripple_parts<H: ObjectHost + ?Sized>(&mut self, host: &H, level: &Level, time: f32) -> Vec<(usize, crate::effects::ripples::Gen3RippleAt, [f32; 3])> {
+    /// each with its `Level::objects` index, its origin in the world and the
+    /// object's function values.
+    pub fn ripple_parts<H: ObjectHost + ?Sized>(&mut self, host: &H, level: &Level, time: f32) -> Vec<crate::effects::ripples::PlacedRipple> {
         let game = self.game;
         let mut out = Vec::new();
-        for PlacedScenery { index, placement, loaded, .. } in self.placed(host, level, time, None) {
+        for PlacedScenery { index, placement, loaded, values, .. } in self.placed(host, level, time, None) {
             let to_world = placement_transform_of(game, placement);
             let turn = PlacementTurn::of(&to_world);
             for ripple in &loaded.ripples {
                 let ripple = ripple.placed_by(&turn).unwrap_or_else(|| ripple.clone());
                 let origin = transform_point(&to_world, ripple.origin());
-                out.push((index, ripple, origin));
+                out.push((index, ripple, origin, values.clone()));
             }
         }
         out
@@ -610,12 +650,35 @@ impl<'a> EffectScenery<'a> {
         use crate::effects::screen_effect::LevelScreenPlacement;
         let game = self.game;
         let mut out = Vec::new();
-        for PlacedScenery { placement, loaded, values, .. } in self.placed(host, level, time, None) {
+        for PlacedScenery { index, placement, loaded, values, .. } in self.placed(host, level, time, None) {
             if loaded.screens.is_empty() {
                 continue;
             }
-            out.push(LevelScreenPlacement::new(&loaded.screens, &placement_transform_of(game, placement), values.map(Arc::new)));
+            let placed = LevelScreenPlacement::new(&loaded.screens, &placement_transform_of(game, placement), values);
+            out.push(LevelScreenPlacement { object: Some(index as u32), ..placed });
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::object_functions::{blink_test_function, halo3_test_functions};
+
+    /// An attachment whose scale may come on later is read like one that is
+    /// on in a still: a periodic function's, or one of what loose equipment
+    /// counts, by itself or through a function.
+    #[test]
+    fn effects_whose_scales_move_may_start() {
+        let mut functions = halo3_test_functions(*b"eqip", 0, &[("one", "blink", 1.0), ("one", "steady", 0.5), ("death", "dying", 1.0)]);
+        blink_test_function(&mut functions, 0);
+        let functions = Arc::new(functions);
+        for (scale, starts, moves) in [("", true, false), ("steady", true, false), ("blink", true, true), ("dying", true, true), ("death", true, true), ("missing", false, false)] {
+            let scenery = SceneryFunctions { functions: Some(Arc::clone(&functions)), scales: vec![scale.to_owned()], ..Default::default() };
+            assert_eq!((scenery.may_start(), scenery.may_move()), (starts, moves), "{scale:?}");
+        }
+        let bare = SceneryFunctions { scales: vec!["blink".to_owned()], ..Default::default() };
+        assert_eq!((bare.may_start(), bare.may_move()), (false, false), "no functions to come on");
     }
 }

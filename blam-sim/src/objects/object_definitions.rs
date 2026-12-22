@@ -122,6 +122,8 @@ pub struct Halo3ObjectDefinition {
     /// another game, and for a tag with no such block), which
     /// [`LevelObjects::function_at_rest`] evaluates.
     pub functions: Option<std::sync::Arc<ObjectFunctions>>,
+    /// The loose gen3 equipment definition for the level clock.
+    pub placed_equipment: Option<crate::items::equipment::PlacedEquipment>,
     /// Whether a `cloth` hangs from it (a widget or an attachment of that
     /// type): its placements get the cloth's mesh of their own
     /// (the renderer meshes it per placement).
@@ -232,21 +234,31 @@ impl Halo3ObjectModel {
         if name.is_empty() {
             return Some(IDENTITY_TRANSFORM);
         }
-        self.markers
-            .iter()
-            .filter(|m| m.group.eq_ignore_ascii_case(name))
-            .find(|m| match (m.region, m.permutation) {
-                (Some(region), permutation) => {
-                    let drawn = permutations.get(usize::from(region)).copied().flatten();
-                    drawn.is_some() && (permutation.is_none() || drawn == permutation)
-                }
-                (None, _) => true,
-            })
+        self.drawn_markers(name, permutations)
+            .next()
             .map(|m| m.frame)
             // No marker of that name: Halo 3's root node, one marker
             // (`internal_object_get_markers_by_string_id`, Ares
             // `objects.cpp:2911`, `marker_count == 0`); none for Reach and Halo 4.
             .or((!self.missing_marker_gives_none).then_some(IDENTITY_TRANSFORM))
+    }
+
+    /// Every marker called `name` the object draws under `permutations`, in
+    /// tag order: those of no region, and those of a region that draws their
+    /// permutation. The engine's lookup gives this count to its caller beside
+    /// the root node it fills in for a missing name (H3 Sapien 0x140944640),
+    /// so lights and lens flares, which ask for the count, take none there.
+    pub fn drawn_markers<'a>(&'a self, name: &'a str, permutations: &'a [Option<u16>]) -> impl Iterator<Item = &'a ModelMarker> {
+        self.markers
+            .iter()
+            .filter(move |m| !name.is_empty() && m.group.eq_ignore_ascii_case(name))
+            .filter(move |m| match m.region {
+                Some(region) => {
+                    let drawn = permutations.get(usize::from(region)).copied().flatten();
+                    drawn.is_some() && (m.permutation.is_none() || drawn == m.permutation)
+                }
+                None => true,
+            })
     }
 
     /// Which permutation each region draws under `variant` (by render-model
@@ -439,6 +451,7 @@ impl ObjectTables {
         // Reach and Halo 4 ask `object_get_function_value` in Halo 3's order.
         if let Some(game) = p.game().family().filter(|family| !family.is_dx9()) {
             out.functions = crate::objects::object_functions::read_gen3_object_functions(game, &tag, model_tag.as_ref()).map(std::sync::Arc::new);
+            out.placed_equipment = crate::items::equipment::PlacedEquipment::read(game, &tag, model_tag.as_ref());
         }
         drop(tag);
         if let Some(model_tag) = model_tag {
@@ -504,7 +517,20 @@ impl ObjectTables {
         if let Some(&known) = self.by_render_model.get(&r.path) {
             return known;
         }
-        let index = self.read(p, r).and_then(|tag| match RenderModel::from_tag(&tag) {
+        // Halo 3 and ODST's mesh builder reads this same render model after
+        // placement. Keep the read-only parse in the level's load scope.
+        let decoded = if matches!(p.game(), blam_tags::game::GameId::Halo3 | blam_tags::game::GameId::Halo3Odst) {
+            match p.read_reference_shared(r) {
+                Ok(tag) => Some(RenderModel::from_tag(&tag)),
+                Err(error) => {
+                    self.warnings.push(format!("{} {}: {error}", crate::tag_files::reference_group_name(r), r.path));
+                    None
+                }
+            }
+        } else {
+            self.read(p, r).map(|tag| RenderModel::from_tag(&tag))
+        };
+        let index = decoded.and_then(|model| match model {
             Ok(model) => {
                 self.models.push(object_model(&model, &r.path, lod));
                 self.models.last_mut().expect("pushed").missing_marker_gives_none = matches!(p.game(), blam_tags::game::GameId::HaloReach | blam_tags::game::GameId::Halo4 | blam_tags::game::GameId::Halo2Amp);

@@ -2,8 +2,12 @@
 //! authored shadow minimum in the terrain's actual static-lighting draw,
 //! and trace the sky through the level's postprocessing.
 
+mod ascension_atmosphere;
+mod ascension_equipment;
 mod ascension_lobes;
+mod ascension_patchy;
 mod exposure;
+mod matched_sky;
 mod packed;
 mod rock;
 mod shoreline;
@@ -53,6 +57,51 @@ const ANALYTIC_BINDING: &str = "ps_bsp_lightprobe_analytic";
 const STATIC: &str = "static lighting";
 const SCALE: &str = "ps_bsp_lightmap_scale_constants";
 const LEGACY_MINIMUM: f32 = 0.3;
+
+/// Use a reference absent from disk so neither a fresh scenario read nor a
+/// fresh throttle read can accidentally pass the disabled control.
+#[test]
+fn h2amp_atmosphere_uses_the_open_scenario_and_throttle_together() {
+    use blam_sim::objects::object_placement::CreationOptions;
+    use blam_sim::tag_files::BackendTags;
+    use blam_tags::{TagFieldData, TagReferenceData};
+    use crate::main::main_game::load_level_through;
+    let game = GameId::Halo2Amp;
+    let Some(tags) = blam_tags::test_kits::game_kit_tags(game) else { return };
+    let definitions = blam_tags::test_kits::definitions_root();
+    let provider = || BackendTags::kit_folder(game, &tags, &definitions);
+    let edited = r"levels\sway\preview_only\open_throttles";
+    for (scenario, flag) in [(SCENARIO, "disable patchy fog"), (r"levels\sway\ca_zanzibar\ca_zanzibar", "disable light shafts")] {
+        let mut document = provider().read_tag("scenario", scenario).unwrap();
+        let path = document.root().read_tag_ref_path("performance throttles").unwrap();
+        let mut throttles = provider().read_tag("performance_throttles", &path).unwrap();
+        document.root_mut().field_mut("performance throttles").unwrap().set(TagFieldData::TagReference(TagReferenceData {
+            group_tag_and_name: Some((u32::from_be_bytes(*b"perf"), edited.into())),
+        })).unwrap();
+        for disabled in [true, false] {
+            throttles.root_mut().field_path_mut("Performance Throttles[0]/flags").unwrap().flag_mut(flag).unwrap().set(disabled).unwrap();
+            let loaded = load_level_through(LevelRequest {
+                host: crate::host::test_host(), tags_root: tags.clone(), kit_root: None, game,
+                definitions_root: definitions.clone(), scenario: scenario.into(), document: Some(document.clone()),
+                selection: Some(BspSelection::ZoneSet(0)),
+            }, &CreationOptions::default(), &Default::default(),
+            provider().with_document("performance_throttles", edited, throttles.clone()), true).unwrap();
+            let model = &loaded.level.scenario;
+            assert_eq!(model.performance_throttles.as_ref().unwrap().path, edited);
+            assert!(model.atmosphere_globals.is_some());
+            let mut changed = model.clone();
+            changed.performance_throttles = None;
+            let difference = blam_sim::scenario::scenario_edit_sync::level_data_change;
+            assert_eq!(difference(model, &changed), Some("performance throttles"));
+            changed.performance_throttles.clone_from(&model.performance_throttles);
+            changed.atmosphere_globals = None;
+            assert_eq!(difference(model, &changed), Some("atmosphere globals"));
+            let part = loaded.scene.halo4.as_ref().unwrap();
+            let present = if scenario == SCENARIO { part.patchy_fog.is_some() } else { part.light_shafts.is_some() };
+            assert_eq!(present, !disabled, "{scenario} {flag}");
+        }
+    }
+}
 
 /// H2AMP Sapien 0x140C71050 → 0x140BFE430 and 0x140C39140 → 0x140C4EB60.
 /// Read the submitted bytes, including the lanes this terrain permutation

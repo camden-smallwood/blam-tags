@@ -297,6 +297,35 @@ impl CeFunction {
     }
 }
 
+/// For tests: `function` with a `period` of 1, reading none of the
+/// object's values and clipped to 0 to 1.
+#[cfg(any(test, feature = "test-support"))]
+pub fn ce_test_function(function: PeriodicFunction) -> CeFunction {
+    CeFunction {
+        invert: false,
+        additive: false,
+        rate: 1.0,
+        scale_period_by: Source::None,
+        function,
+        scale_function_by: Source::None,
+        wobble_function: PeriodicFunction::One,
+        wobble_rate: 0.0,
+        wobble_magnitude: 0.0,
+        square_threshold: 0.0,
+        steps: 0,
+        sawtooth: 0,
+        add: Source::None,
+        scale_result_by: Source::None,
+        map_to: TransitionFunction::Linear,
+        bounds_mode: BoundsMode::Clip,
+        bounds: [0.0, 1.0],
+        scale_by: 0.0,
+        usage: String::new(),
+        always_active: false,
+        turn_off_with: None,
+    }
+}
+
 /// What an opened object's functions need.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CeObjectFunctions {
@@ -350,6 +379,11 @@ impl CeObjectFunctions {
             for (index, function) in self.functions.iter().take(4).enumerate() {
                 if !read[index] {
                     continue;
+                }
+                // The gate changes activity even when the output's magnitude
+                // is unchanged (e.g. a powered vehicle at zero speed).
+                if let Some(gate) = function.turn_off_with.and_then(|i| read.get_mut(i)) {
+                    *gate = true;
                 }
                 for source in function.sources() {
                     match source {
@@ -548,6 +582,11 @@ pub struct CeObjectFunctionState {
 impl CeObjectFunctionState {
     /// `A out`…`D out` at scene time `time`.
     pub fn outputs(&self, time: f32) -> [f32; 4] {
-        self.functions.outputs(&self.inputs, time + self.clock_offset)
+        self.outputs_active(time).0
+    }
+
+    /// The outputs and the activity bits checked by sound attachments.
+    pub fn outputs_active(&self, time: f32) -> ([f32; 4], [bool; 4]) {
+        self.functions.outputs_active(&self.inputs, time + self.clock_offset)
     }
 }

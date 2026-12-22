@@ -24,7 +24,8 @@ pub struct WalkOptions<'a> {
 /// - A folder that cannot be read is skipped rather than fatal: a walk of a
 ///   kit is a survey of someone else's install, and one locked folder should
 ///   not end it.
-/// - macOS's `.DS_Store` is never a result.
+/// - macOS's `.DS_Store` is never a result, nor is the temp file of a save in
+///   progress ([`crate::io::atomic::is_temp_file_name`]).
 /// - The extension is matched on the file name rather than
 ///   [`Path::extension`], which reads a file named exactly `.JMS` as having
 ///   none.
@@ -66,7 +67,7 @@ pub fn walk_files_reporting(root: &Path, options: &WalkOptions<'_>) -> (Vec<Path
             // for: only the extension match needs it as text.
             let wanted = options.extensions.is_empty()
                 || name.to_str().is_some_and(|name| has_extension(name, options.extensions));
-            if name == ".DS_Store" || !wanted {
+            if name == ".DS_Store" || crate::io::atomic::is_temp_file_name(name) || !wanted {
                 continue;
             }
             out.push(path);
@@ -111,6 +112,8 @@ mod tests {
         for file in ["b/c/z.jms", "a.JMS", "b/.DS_Store", "b/notes.txt"] {
             std::fs::write(dir.join(file), b"").unwrap();
         }
+        // A save in progress is not a file to work on either.
+        crate::io::atomic::create_temp_sibling(&dir.join("a.JMS")).unwrap();
         let all = walk_files(&dir, &WalkOptions::default());
         assert_eq!(all, vec![dir.join("a.JMS"), dir.join("b/c/z.jms"), dir.join("b/notes.txt")]);
         let jms = walk_files(&dir, &WalkOptions { extensions: &["jms"] });

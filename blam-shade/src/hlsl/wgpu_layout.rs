@@ -144,9 +144,9 @@ pub struct BlockMember {
     pub layout: Layout,
 }
 
-/// What a wgpu stage binds, as declarations: both stages of a pass must
-/// agree on every binding, so a pass declares the union of its two stages'
-/// in each ([`link`](super::emit::link)). A stage alone declares its own.
+/// What a wgpu stage binds, as declarations. The linker uses the union as
+/// the full pass layout; the vertex stage's own declarations are its prefix
+/// ([`link_with_vertex_bindings`](super::emit::link_with_vertex_bindings)).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WgpuBindings {
     /// The struct definitions the block's members need (`T_` and `U_`), by

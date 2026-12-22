@@ -864,17 +864,22 @@ impl ReachPatchyFog {
             return Vec::new();
         }
         self.sort.follow(view);
-        let stage = |name: &'static str, entry: EntryName, color: Vec<TargetRef>| StageDesc {
-            name,
+        vec![(ReachSlot::Transparents, self.prepass_stage(view))]
+    }
+
+    /// The prepass from `view`, whether or not its atmosphere has patchy
+    /// fog (the loading pass asks for it ahead of a view that does).
+    pub(crate) fn prepass_stage(&self, view: &View) -> StageDesc {
+        StageDesc {
+            name: "reach patchy fog prepass",
             kind: StageKind::Draw,
-            targets: TargetSet { color, depth: None, inputs: Vec::new() },
+            targets: TargetSet { color: self.targets.buffers.to_vec(), depth: None, inputs: Vec::new() },
             select: Select { tags: DrawableTags::LIGHT_VOLUME, pass: PassFilter::All },
-            entry,
+            entry: PATCHY_PREPASS,
             order: DrawOrder::StateSorted,
             view: Some(Arc::new(StageView { view: *view, visible: Some(VisibleSet { instances: vec![(self.instance, 1.0)], objects: Vec::new() }), viewport: None })),
             ..StageDesc::default()
-        };
-        vec![(ReachSlot::Transparents, stage("reach patchy fog prepass", PATCHY_PREPASS, self.targets.buffers.to_vec()))]
+        }
     }
 
     /// Add the fog to the frame's visible set, where the sorted

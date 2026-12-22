@@ -16,7 +16,7 @@ use crate::tag_files::tag_loader::TagLoader;
 use crate::render::render_blend::RenderMethodDefinitionBlend;
 use crate::render_methods::render_method_definitions::{
     BlendModeOption, DepthFadeOption, ParticleLightingOption, ParticleSelfIllumination, RenderMethodCategory as Category,
-    RenderMethodOptions, SpecializedRendering, WarpOption,
+    RenderMethodOptions, RenderTargetsOption, SpecializedRendering, WarpOption,
 };
 
 /// `map_to_vector3d_range` (`function_fx.hlsl`), as the kit's PC source
@@ -139,6 +139,10 @@ pub struct SpriteShader {
     /// level's fog table (`get_atmosphere_fog_optimized_LUT`), under
     /// `SCOPE_TRANSPARENTS`, which a particle draws in.
     pub reach_fog: bool,
+    /// Halo 3's and ODST's `render_targets` option `ldr_only`: the shader has
+    /// no output for the dark target, so bloom and the exposure meter never
+    /// see it (`particle_render.hlsl`'s `LDR_ONLY`).
+    pub ldr_only: bool,
     /// The base, alpha, palette and second maps' sampler LOD bias: Reach's
     /// particles submit through `render_method_submit` (Reach tool
     /// 0x1411D40D0 → 0x14119AE20 → 0x14119C7E0, which packs each texture's
@@ -209,6 +213,7 @@ impl SpriteShader {
             plasma_second_sprite: false,
             fog: false,
             reach_fog: false,
+            ldr_only: false,
             lod_bias: [crate::bitmaps::bitmap_images::LodBias::NONE; 4],
         }
     }
@@ -540,6 +545,7 @@ pub fn read_sprite_shader(
         // Reach's particle `fog` was not read: only Halo 3's and ODST's.
         fog: !reach_method && chosen.on(Category::Fog),
         reach_fog: reach_method && chosen.on(Category::Fog),
+        ldr_only: chosen.is(Category::RenderTargets, RenderTargetsOption::LdrOnly),
         lod_bias: if reach_method {
             SPRITE_MAPS.map(|name| reach_sprite_lod_bias(loader, shader, resolved.as_ref(), name))
         } else {

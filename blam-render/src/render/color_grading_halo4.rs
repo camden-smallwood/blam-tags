@@ -126,6 +126,11 @@ impl LevelGrading {
         entry.and_then(|i| self.cameras[1..].get(i)).unwrap_or(&self.cameras[0])
     }
 
+    /// Every volume a camera or a screen effect here can select.
+    pub fn lookups(&self) -> impl Iterator<Item = &GradingLookup> {
+        self.lookups.iter().flatten()
+    }
+
     pub fn filmic_enabled(&self) -> bool {
         self.cameras[0].filmic_enabled
     }

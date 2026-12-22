@@ -59,7 +59,7 @@
 //! `live_emitters`, so a later one moves up a slot); particles past a slot's
 //! capacity (twice the most seen when attached) are not drawn, and counted.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use blam_tags::bitmap::SubresourceOrder;
@@ -67,13 +67,14 @@ use blam_tags::render_method::AlphaBlendMode;
 
 use crate::effects::effects::EffectsLayer;
 use crate::effects::effects::SetFeed;
-use crate::effects::effects::add_part;
+use crate::effects::effects::add_effect_part;
 use crate::effects::particle_emitter::PARTICLE_ENTRY;
 use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::effects::particle_system::ParticleSet;
 use blam_sim::render::render_view::view_frame_of;
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::bitmaps::bitmap_images::ImageTexels;
+use blam_sim::objects::object_functions::FunctionValues;
 use blam_sim::render::render_quads::GlobalSortLayer;
 use blam_sim::render::render_view::ViewFrame;
 use blam_sim::render_methods::render_method_types::{Gen3Texture, Gen3Value, Gen3Values};
@@ -134,6 +135,7 @@ use crate::render_methods::render_method_submit::PassRef;
 use crate::render::render_scene::Scene;
 use crate::render_methods::render_method_submit::VertexKind;
 use crate::render::render_stages::TargetRef;
+use crate::render::views::render_player_view::{MISMATCH_RGBA, constant_texture};
 use blam_shade::hlsl::emit::{Backend, Stage, TranslateOptions, Translated, link, translate};
 use blam_shade::hlsl::parse::Program;
 use blam_shade::interface::{TextureKind as InterfaceTextureKind, UniformBlock, UniformMember, ValueType, WgpuInterface};
@@ -591,6 +593,11 @@ pub fn bound_texture(textures: &[Gen3Texture], name: &str, kind: InterfaceTextur
     if !array && kind != InterfaceTextureKind::D2 {
         return fallback(kind);
     }
+    // The games bind the volume itself, with no look at its shape (Halo 4
+    // Sapien 0x140C762B0, H2AMP 0x140C74930), and the sampler reads zero.
+    if matches!(*texture.image, Image::Volume { .. }) {
+        return constant_texture(kind, MISMATCH_RGBA);
+    }
     // A lone map from a game bitmap goes up as its stored blocks
     // (H4-WARTHOG); an array's frames keep their decodes.
     if !array
@@ -883,6 +890,58 @@ fn block_bytes(block: &UniformBlock, render: &ParticleConstants, draw: &H4Emitte
     bytes
 }
 
+static REST_EMITTER: H4EmitterDraw = H4EmitterDraw {
+    to_world: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]],
+    states: Vec::new(),
+    near: [1e4, 0.0],
+    black_or_white: false,
+};
+
+/// A block baked for a pass and owner leaves just these members to each
+/// slot. The interface gives each member its own range in the block.
+struct ObjectBlockPlan {
+    near_fade: Vec<usize>,
+    far_fade: Vec<usize>,
+    particle: Vec<usize>,
+}
+
+impl ObjectBlockPlan {
+    fn new(block: &UniformBlock) -> Self {
+        let mut plan = Self { near_fade: Vec::new(), far_fade: Vec::new(), particle: Vec::new() };
+        for (index, member) in block.members.iter().enumerate() {
+            match member.name.as_str() {
+                "vsRenderState.fade.nearRange_nearCutoff_edgeRange_edgeCutoff" => plan.near_fade.push(index),
+                "vsRenderState.fade.farRange_farCutoff" => plan.far_fade.push(index),
+                "vs_emitter_to_world_matrix" | "psBlackOrWhitePointEnabled"
+                | "vsLightingBrightDirection" | "psLightingBrightDirection"
+                | "vsLightingBrightColor" | "psLightingBrightColor"
+                | "vsLightingDarkColor" | "psLightingDarkColor"
+                | "vsLightingAmbient" | "psLightingAmbient" => plan.particle.push(index),
+                _ => {}
+            }
+        }
+        plan
+    }
+
+    fn patch(&self, bytes: &mut [u8], block: &UniformBlock, render: &ParticleConstants, emitter: &H4EmitterDraw, far_fade: [f32; 2], lighting: &[[f32; 4]; 4]) {
+        let [near_range, near_cutoff] = emitter.near;
+        let [edge_range, edge_cutoff] = render.edge_fade;
+        for &index in &self.near_fade {
+            write_floats(bytes, &block.members[index], &[near_range.max(1e-4), near_cutoff, edge_range, edge_cutoff]);
+        }
+        for &index in &self.far_fade {
+            write_floats(bytes, &block.members[index], &far_fade);
+        }
+        for &index in &self.particle {
+            let member = &block.members[index];
+            // None of the slot-dependent particle values uses depth enable.
+            if let Some(value) = particle_value(&member.name, render, emitter, false, lighting) {
+                write_member(bytes, member, &MemberValue::Value(value));
+            }
+        }
+    }
+}
+
 /// A particle's atmosphere in a level: `particle.fxh` fogs every particle in
 /// its VS (`ComputeAtmosphericScattering`, the inscatter × the blend
 /// constant's `y` × the exposure, the colour × the extinction) with what
@@ -962,10 +1021,23 @@ struct FeedState {
     /// the set (`SetFeed::advance_to`) without a new view, and a draw kept
     /// across that would move only when the camera does.
     time: f32,
-    /// Per system, per slot: the emitter's draw and its padded states.
-    draws: Vec<Vec<(Arc<H4EmitterDraw>, StorageData)>>,
+    /// Per system, per live slot.
+    draws: Vec<Vec<FeedSlot>>,
+    /// Immutable padded states shared by empty slots, across view and time
+    /// changes. `StorageData` uploads them once for the current device.
+    zero_states: HashMap<u32, StorageData>,
     /// Particles past their slot's capacity at the last view.
     dropped: usize,
+}
+
+struct FeedSlot {
+    draw: Arc<H4EmitterDraw>,
+    /// Padded live states, built only when a pass binds them.
+    storage: Option<StorageData>,
+}
+
+fn state_storage(draw: Option<&H4EmitterDraw>, capacity: u32) -> StorageData {
+    StorageData::new(Arc::from(state_bytes(draw, capacity).0))
 }
 
 /// A set's Halo 4 emitters for the views it is drawn from: built once per
@@ -978,7 +1050,15 @@ pub struct H4Feed {
 }
 
 impl H4Feed {
-    fn refresh(&self, state: &mut FeedState, view: &View) {
+    fn new(set: Arc<SetFeed>, capacity: Vec<Vec<u32>>) -> Self {
+        Self { set, capacity, state: Mutex::new(FeedState { view: None, time: f32::NAN, draws: Vec::new(), zero_states: HashMap::new(), dropped: 0 }) }
+    }
+
+    fn slot_capacity(&self, system: usize, slot: usize) -> u32 {
+        self.capacity.get(system).and_then(|slots| slots.get(slot)).copied().unwrap_or(0)
+    }
+
+    fn refresh(&self, state: &mut FeedState, view: &View, caches_off: bool) {
         let time = self.set.with_set(|set| set.time());
         if state.view.as_ref() == Some(view) && state.time == time {
             return;
@@ -994,10 +1074,10 @@ impl H4Feed {
                     .into_iter()
                     .enumerate()
                     .map(|(slot, draw)| {
-                        let capacity = self.capacity.get(system).and_then(|slots| slots.get(slot)).copied().unwrap_or(0);
-                        let (bytes, kept) = state_bytes(Some(&*draw), capacity);
-                        dropped += draw.states.len() - kept;
-                        (draw, StorageData::new(Arc::from(bytes)))
+                        let capacity = self.slot_capacity(system, slot);
+                        dropped += draw.states.len().saturating_sub(capacity as usize);
+                        let storage = caches_off.then(|| state_storage(Some(&draw), capacity));
+                        FeedSlot { draw, storage }
                     })
                     .collect()
             })
@@ -1007,18 +1087,37 @@ impl H4Feed {
         state.time = time;
     }
 
-    /// System `system`'s slot `slot` for `view`: its draw (none where the
-    /// view has fewer live emitters) and its states.
-    fn slot(&self, system: usize, slot: usize, view: &View) -> (Option<Arc<H4EmitterDraw>>, StorageData) {
+    /// The emitter at this slot, if present. A uniform block needs only its
+    /// draw, even when the pass has a state buffer.
+    fn emitter(&self, system: usize, slot: usize, view: &View) -> Option<Arc<H4EmitterDraw>> {
+        let caches_off = crate::render::render::frame_caches_off("campaign_h4_slots");
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        self.refresh(&mut state, view);
-        match state.draws.get(system).and_then(|slots| slots.get(slot)) {
-            Some((draw, data)) => (Some(Arc::clone(draw)), data.clone()),
-            None => {
-                let capacity = self.capacity.get(system).and_then(|slots| slots.get(slot)).copied().unwrap_or(0);
-                (None, StorageData::new(Arc::from(state_bytes(None, capacity).0)))
-            }
+        self.refresh(&mut state, view, caches_off);
+        if caches_off {
+            // The profiling control also restores the former uniform lookup's
+            // unused storage construction.
+            let _ = self.slot_storage(&mut state, system, slot, caches_off);
         }
+        state.draws.get(system).and_then(|slots| slots.get(slot)).map(|slot| Arc::clone(&slot.draw))
+    }
+
+    fn storage(&self, system: usize, slot: usize, view: &View, caches_off: bool) -> StorageData {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.refresh(&mut state, view, caches_off);
+        self.slot_storage(&mut state, system, slot, caches_off)
+    }
+
+    fn slot_storage(&self, state: &mut FeedState, system: usize, slot: usize, caches_off: bool) -> StorageData {
+        let capacity = self.slot_capacity(system, slot);
+        if let Some(slot) = state.draws.get_mut(system).and_then(|slots| slots.get_mut(slot))
+            && (caches_off || (capacity != 0 && !slot.draw.states.is_empty()))
+        {
+            return slot.storage.get_or_insert_with(|| state_storage(Some(&slot.draw), capacity)).clone();
+        }
+        if caches_off {
+            return state_storage(None, capacity);
+        }
+        state.zero_states.entry(capacity).or_insert_with(|| state_storage(None, capacity)).clone()
     }
 
     /// Forget the draws kept for the last view, so the next ask builds them
@@ -1052,13 +1151,24 @@ pub struct SharedPass {
     /// The pass's vertex and fragment ids, hashed once (FRAME-PERF: each
     /// `pass` call hashed both GLSL sources, every draw every frame).
     ids: (ShaderId, ShaderId),
+    object_block: Option<ObjectBlockPlan>,
 }
 
 impl SharedPass {
     fn render(&self) -> Option<&H4ParticleRender> {
         self.render.as_any().downcast_ref::<H4ParticleRender>()
     }
+
+    fn draw_block_values(&self, values: &H4ObjectValues, drawn: &DrawnObject<'_>, emitter: &H4EmitterDraw, far_fade: [f32; 2], lighting: &[[f32; 4]; 4], level: Option<(&dyn H4LevelGlobals, &View)>) -> Vec<u8> {
+        let (Some(block), Some(render)) = (self.pass.interface.block.as_ref(), self.render()) else { return Vec::new() };
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let functions = render.material.submit.draw_values(H4Draw::Lit, drawn, identity);
+        let values = DrawValues { values, functions: &functions, baked: &render.material.values, mode: render.material.blend_mode, depth_fade: self.depth_fade, level };
+        block_bytes(block, &self.constants, emitter, far_fade, &values, lighting)
+    }
 }
+
+type ObjectBlocks = Arc<Mutex<Option<Vec<Vec<u8>>>>>;
 
 /// One emitter slot of one Halo 4 particle system (module doc).
 pub struct H4ParticleMaterial {
@@ -1076,6 +1186,8 @@ pub struct H4ParticleMaterial {
     /// The object view's values; `None` in a level, which reads the draw's
     /// view.
     pub values: Mutex<Option<Arc<H4ObjectValues>>>,
+    /// The shared frame's template and the index for this pass and owner.
+    object_block: Option<(ObjectBlocks, usize)>,
     /// The level's globals ([`Self::set_level`]); `None` outside a level.
     pub level: Mutex<Option<Arc<dyn H4LevelGlobals>>>,
     /// `effect_lightprobe_setup_lighting_constants`' four vectors for its
@@ -1084,6 +1196,25 @@ pub struct H4ParticleMaterial {
 }
 
 impl H4ParticleMaterial {
+    /// Diagnostic copy with the same slot and shader data at another sort offset.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_sort_offset(&self, sort_offset: f32) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            feed: Arc::clone(&self.feed),
+            system: self.system,
+            slot: self.slot,
+            object: self.object,
+            sort_layer: self.sort_layer,
+            sort_offset,
+            far_fade: self.far_fade,
+            values: Mutex::new(self.values.lock().unwrap_or_else(PoisonError::into_inner).clone()),
+            object_block: self.object_block.clone(),
+            level: Mutex::new(self.level.lock().unwrap_or_else(PoisonError::into_inner).clone()),
+            lighting: Mutex::new(*self.lighting.lock().unwrap_or_else(PoisonError::into_inner)),
+        }
+    }
+
     /// The object view's values for this frame: every draw takes them.
     pub fn set_object(&self, values: H4ObjectValues) {
         *self.values.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(values));
@@ -1103,6 +1234,12 @@ impl H4ParticleMaterial {
     /// Every uniform its pass reads, by name.
     pub fn uniform_names(&self) -> Vec<&str> {
         self.shared.pass.interface.block.as_ref().map(|block| block.members.iter().map(|member| member.name.as_str()).collect()).unwrap_or_default()
+    }
+
+    fn object_template(&self) -> Option<Vec<u8>> {
+        let (templates, index) = self.object_block.as_ref()?;
+        let templates = templates.lock().unwrap_or_else(PoisonError::into_inner);
+        templates.as_ref().map(|blocks| blocks[*index].clone())
     }
 
     /// What a draw reads: the object view's values if set, else the draw's
@@ -1165,28 +1302,24 @@ impl MaterialPasses for H4ParticleMaterial {
     }
 
     fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
-        let (Some(block), Some(render)) = (self.shared.pass.interface.block.as_ref(), self.shared.render()) else { return Vec::new() };
+        let Some(block) = self.shared.pass.interface.block.as_ref() else { return Vec::new() };
         if entry != PARTICLE_ENTRY {
             return Vec::new();
         }
+        let emitter = self.feed.emitter(self.system, self.slot, draw.view);
+        let emitter = emitter.as_deref().unwrap_or(&REST_EMITTER);
+        let level = self.level.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let lighting = *self.lighting.lock().unwrap_or_else(PoisonError::into_inner);
+        if level.is_none()
+            && let Some(plan) = &self.shared.object_block
+            && let Some(mut bytes) = self.object_template()
+        {
+            plan.patch(&mut bytes, block, &self.shared.constants, emitter, self.far_fade, &lighting);
+            return bytes;
+        }
         let values = self.draw_values(draw);
         let drawn = DrawnObject { values: values.functions.as_ref(), time: values.time, owner: values.owner };
-        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
-        let functions = render.material.submit.draw_values(H4Draw::Lit, &drawn, identity);
-        let (emitter, _) = self.feed.slot(self.system, self.slot, draw.view);
-        let rest = H4EmitterDraw { to_world: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]], states: Vec::new(), near: [1e4, 0.0], black_or_white: false };
-        let emitter = emitter.as_deref().unwrap_or(&rest);
-        let level = self.level.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let values = DrawValues {
-            values: &values,
-            functions: &functions,
-            baked: &render.material.values,
-            mode: render.material.blend_mode,
-            depth_fade: self.shared.depth_fade,
-            level: level.as_deref().map(|globals| (globals, draw.view)),
-        };
-        let lighting = *self.lighting.lock().unwrap_or_else(PoisonError::into_inner);
-        block_bytes(block, &self.shared.constants, emitter, self.far_fade, &values, &lighting)
+        self.shared.draw_block_values(&values, &drawn, emitter, self.far_fade, &lighting, level.as_deref().map(|globals| (globals, draw.view)))
     }
 
     /// The pass's storage buffers in its interface's order: the states, the
@@ -1195,13 +1328,14 @@ impl MaterialPasses for H4ParticleMaterial {
         if entry != PARTICLE_ENTRY {
             return Vec::new();
         }
-        let (_, states) = self.feed.slot(self.system, self.slot, draw.view);
+        let caches_off = crate::render::render::frame_caches_off("campaign_h4_slots");
+        let mut states = caches_off.then(|| self.feed.storage(self.system, self.slot, draw.view, caches_off));
         let mut buffers: Vec<_> = self.shared.pass.interface.buffers.iter().collect();
         buffers.sort_by_key(|buffer| buffer.binding);
         buffers
             .iter()
             .map(|buffer| match buffer.name.as_str() {
-                STATE_BUFFER => states.clone(),
+                STATE_BUFFER => states.get_or_insert_with(|| self.feed.storage(self.system, self.slot, draw.view, caches_off)).clone(),
                 MESH_BUFFER => self.shared.mesh.clone().unwrap_or_else(|| StorageData::new(Arc::from(Vec::new()))),
                 _ => StorageData::new(Arc::from(Vec::new())),
             })
@@ -1305,6 +1439,10 @@ pub struct H4Counts {
 pub struct H4ParticleParts {
     pub feeds: Vec<Arc<H4Feed>>,
     materials: Vec<Arc<H4ParticleMaterial>>,
+    object_blocks: ObjectBlocks,
+    /// Each distinct (pass, owner) and the union of their uniform names.
+    object_passes: Vec<(Arc<SharedPass>, u8)>,
+    object_uniforms: BTreeSet<String>,
     /// Per material, its set (the layer's order).
     material_sets: Vec<usize>,
     instances: Vec<u32>,
@@ -1321,8 +1459,20 @@ impl H4ParticleParts {
     /// `shaders` for `convention`, its soft fade reading `depth`; sized from
     /// `view` and six probe views of each set.
     pub fn attach(layer: &EffectsLayer, scene: &mut Scene, shaders: &mut H4Shaders, view: &View, depth: Option<TargetRef>, convention: DepthConvention) -> Self {
-        let mut parts = Self { feeds: Vec::new(), materials: Vec::new(), material_sets: Vec::new(), instances: Vec::new(), set_instances: Vec::new(), notes: Vec::new(), counts: H4Counts::default() };
+        Self::attach_parts(layer, scene, shaders, view, depth, convention, false)
+    }
+
+    pub(crate) fn attach_object(layer: &EffectsLayer, scene: &mut Scene, shaders: &mut H4Shaders, view: &View, depth: Option<TargetRef>, convention: DepthConvention) -> Self {
+        Self::attach_parts(layer, scene, shaders, view, depth, convention, true)
+    }
+
+    fn attach_parts(layer: &EffectsLayer, scene: &mut Scene, shaders: &mut H4Shaders, view: &View, depth: Option<TargetRef>, convention: DepthConvention, object: bool) -> Self {
+        let mut parts = Self {
+            feeds: Vec::new(), materials: Vec::new(), material_sets: Vec::new(), instances: Vec::new(), set_instances: Vec::new(), notes: Vec::new(),
+            counts: H4Counts::default(), object_blocks: Arc::default(), object_passes: Vec::new(), object_uniforms: BTreeSet::new(),
+        };
         let mut passes: HashMap<usize, Result<Arc<SharedPass>, String>> = HashMap::new();
+        let mut object_passes = HashMap::new();
         let frame = view_frame_of(view);
         for set_feed in &layer.feeds {
             // Each own-material system's slots and the most particles each
@@ -1363,7 +1513,8 @@ impl H4ParticleParts {
                 (set.systems().to_vec(), set.looks(), most, load, places, origin)
             });
             let capacity: Vec<Vec<u32>> = most.iter().map(|slots| slots.iter().map(|&count| if count == 0 { 0 } else { (count * 2) as u32 }).collect()).collect();
-            let feed = Arc::new(H4Feed { set: Arc::clone(set_feed), capacity: capacity.clone(), state: Mutex::new(FeedState { view: None, time: f32::NAN, draws: Vec::new(), dropped: 0 }) });
+            let feed = Arc::new(H4Feed::new(Arc::clone(set_feed), capacity.clone()));
+            let owner = set_feed.with_set(|set| set.object);
             let mut own_instances = Vec::new();
             for (index, system) in systems.iter().enumerate() {
                 let Some(material) = system.look.material.as_ref() else { continue };
@@ -1384,7 +1535,12 @@ impl H4ParticleParts {
                                 let words: Vec<u8> = model.vertices.iter().flatten().flat_map(|word| word.to_le_bytes()).collect();
                                 StorageData::new(Arc::from(words))
                             });
-                            Arc::new(SharedPass { render: Arc::clone(material), constants: ParticleConstants::of(render), state: particle_state(render.material.blend_mode), ids: (pass.vertex.id(), pass.fragment.id()), pass, textures, mesh, depth_fade: depth.is_some() })
+                            let object_block = if object {
+                                pass.interface.block.as_ref().map(ObjectBlockPlan::new)
+                            } else {
+                                None
+                            };
+                            Arc::new(SharedPass { render: Arc::clone(material), constants: ParticleConstants::of(render), state: particle_state(render.material.blend_mode), ids: (pass.vertex.id(), pass.fragment.id()), pass, textures, mesh, depth_fade: depth.is_some(), object_block })
                         })
                     })
                     .clone();
@@ -1406,6 +1562,17 @@ impl H4ParticleParts {
                     if capacity == 0 {
                         continue;
                     }
+                    let object_block = shared.object_block.as_ref().map(|_| {
+                        let index = *object_passes.entry((key, system.object)).or_insert_with(|| {
+                            let index = parts.object_passes.len();
+                            parts.object_passes.push((Arc::clone(&shared), system.object));
+                            if let Some(block) = &shared.pass.interface.block {
+                                parts.object_uniforms.extend(block.members.iter().map(|member| member.name.clone()));
+                            }
+                            index
+                        });
+                        (Arc::clone(&parts.object_blocks), index)
+                    });
                     let material = Arc::new(H4ParticleMaterial {
                         shared: Arc::clone(&shared),
                         feed: Arc::clone(&feed),
@@ -1416,13 +1583,14 @@ impl H4ParticleParts {
                         sort_offset: offset,
                         far_fade: system.far_fade,
                         values: Mutex::new(None),
+                        object_block,
                         level: Mutex::new(None),
                         lighting: Mutex::new(DEFAULT_LIGHTING),
                     });
                     scene.materials.push(MaterialEntry { passes: material.clone() });
                     let id = MaterialId(scene.materials.len() as u32 - 1);
                     let bounds = reach_of(load.get(slot).map(std::slice::from_ref).unwrap_or_default(), model_extent, place);
-                    let instance = add_part(scene, slot_mesh(capacity, vertex_count, render.model.is_some(), id, place, bounds), None);
+                    let instance = add_effect_part(scene, slot_mesh(capacity, vertex_count, render.model.is_some(), id, place, bounds), None, owner);
                     parts.instances.push(instance);
                     own_instances.push(instance);
                     parts.materials.push(material);
@@ -1435,6 +1603,24 @@ impl H4ParticleParts {
             parts.set_instances.push(own_instances);
         }
         parts
+    }
+
+    pub(crate) fn object_uniform_names(&self) -> impl Iterator<Item = &str> {
+        self.object_uniforms.iter().map(String::as_str)
+    }
+
+    /// Bake the common bytes once per pass and owner, then publish the whole
+    /// frame so subsequent draws take the same matrices, globals and clock.
+    pub(crate) fn bake_object_blocks<'a>(&self, values: &H4ObjectValues, functions: impl Fn(u8) -> Option<&'a FunctionValues>) {
+        let blocks = self.object_passes.iter().map(|(pass, owner)| {
+            let drawn = DrawnObject { values: functions(*owner), time: values.time, owner: *owner };
+            pass.draw_block_values(values, &drawn, &REST_EMITTER, [0.0; 2], &DEFAULT_LIGHTING, None)
+        }).collect();
+        *self.object_blocks.lock().unwrap_or_else(PoisonError::into_inner) = Some(blocks);
+    }
+
+    pub(crate) fn clear_object_blocks(&self) {
+        *self.object_blocks.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Set `set`'s scene instances (the layer's set order).
@@ -1516,20 +1702,36 @@ mod tests {
         let system = (0..set.len()).find(|&k| set.own_material(k)).expect("an own-material system");
         let systems = set.len();
         let set_feed = Arc::new(SetFeed::new(set));
-        let feed = H4Feed { set: Arc::clone(&set_feed), capacity: vec![vec![1 << 16; 8]; systems], state: Mutex::new(FeedState { view: None, time: f32::NAN, draws: Vec::new(), dropped: 0 }) };
+        let feed = H4Feed::new(Arc::clone(&set_feed), vec![vec![1 << 16; 8]; systems]);
         let eye = [165.93, 103.55, 15.37];
         let camera = FlyingCamera { position: RealPoint3d { x: eye[0], y: eye[1], z: eye[2] }, yaw: 1.19, pitch: 0.05, fov_y: 1.2, speed: 1.0 };
         let view = camera.view([640, 360]);
-        let (first, _) = feed.slot(system, 0, &view);
-        let first = first.expect("a live emitter at the still");
+        let first = feed.emitter(system, 0, &view).expect("a live emitter at the still");
         assert!(!first.states.is_empty(), "particles in flight");
-        let (again, _) = feed.slot(system, 0, &view);
-        assert!(Arc::ptr_eq(&first, &again.expect("still live")), "the control: an unmoved clock keeps the view's draw");
+        let again = feed.emitter(system, 0, &view).expect("still live");
+        assert!(Arc::ptr_eq(&first, &again), "the control: an unmoved clock keeps the view's draw");
         set_feed.advance_to(STILL_TIME + 0.5, eye);
-        let (later, _) = feed.slot(system, 0, &view);
-        let later = later.expect("still live half a second on");
+        let later = feed.emitter(system, 0, &view).expect("still live half a second on");
         assert!(!Arc::ptr_eq(&first, &later), "the same view kept the draw across the clock");
         assert_ne!(first.states, later.states, "the particles moved with the clock");
+    }
+
+    /// A volume reads zero where an effect samples a flat map or an array,
+    /// not its first slice. The control: a flat map reads its own texels.
+    #[test]
+    fn a_volume_on_an_effects_flat_map_reads_zero() {
+        use blam_sim::bitmaps::bitmap_texels::{Texels, TextureImage};
+        let read = |image: Image, kind| {
+            let textures = [Gen3Texture::plain("basemap", Arc::new(image))];
+            match bound_texture(&textures, "basemap", kind, None).source.load().expect("the map loads") {
+                OwnedTexture::Raw { kind, bytes, .. } | OwnedTexture::Bitmap { kind, bytes, .. } => (kind, bytes),
+            }
+        };
+        for (kind, made) in [(InterfaceTextureKind::D2, TextureKind::D2), (InterfaceTextureKind::D2Array, TextureKind::D2Array(1))] {
+            assert_eq!(read(Image::volume_of(1, 1, 2, vec![9; 8]), kind), (made, vec![0; 4]));
+            let flat = TextureImage { rgba: Arc::new(Texels::from(vec![9; 4])), width: 1, height: 1, repeat_x: true, repeat_y: true, scale: [1.0, 1.0] };
+            assert_eq!(read(Image::Flat(flat), kind), (made, vec![9; 4]));
+        }
     }
 
     /// Every index of a billboard list finds its own particle, and the
@@ -1659,6 +1861,65 @@ mod tests {
         assert_eq!(state_bytes(None, 4).0, vec![0u8; 320]);
     }
 
+    #[test]
+    fn zero_state_storage_is_shared_only_at_the_same_capacity() {
+        let set = ParticleSet::new("empty slots".to_owned(), Vec::new(), IDENTITY_TRANSFORM);
+        let feed = H4Feed::new(Arc::new(SetFeed::new(set)), vec![vec![3, 7], vec![3]]);
+        let view = free_view(DepthConvention::Direct);
+        let first = feed.storage(0, 0, &view, false);
+        let same_capacity = feed.storage(1, 0, &view, false);
+        assert_eq!(first.allocation_id(), same_capacity.allocation_id());
+        for (system, slot, capacity) in [(0, 0, 3), (0, 1, 7), (2, 0, 0)] {
+            let cached = feed.storage(system, slot, &view, false);
+            let uncached = feed.storage(system, slot, &view, true);
+            assert_eq!(cached.bytes.len(), capacity as usize * STATE_WORDS * 4);
+            assert_eq!(&*cached.bytes, &state_bytes(None, capacity).0[..]);
+            assert_eq!(cached.bytes, uncached.bytes);
+            assert_ne!(cached.allocation_id(), uncached.allocation_id());
+            if capacity != 3 {
+                assert_ne!(first.allocation_id(), cached.allocation_id());
+            }
+        }
+    }
+
+    #[test]
+    fn refreshing_slots_drops_live_storage_and_keeps_zero_storage() {
+        let set = ParticleSet::new("slot refresh".to_owned(), Vec::new(), IDENTITY_TRANSFORM);
+        let feed = H4Feed::new(Arc::new(SetFeed::new(set)), vec![vec![2, 2, 2]]);
+        let view = free_view(DepthConvention::Direct);
+        let zero = feed.storage(0, 2, &view, false);
+        let mut draw = H4EmitterDraw { to_world: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]], states: Vec::new(), near: [1.0, 0.0], black_or_white: false };
+        let empty = Arc::new(draw.clone());
+        draw.states.push([0x1234_5678; STATE_WORDS]);
+        let live = Arc::new(draw);
+        // Seed a view snapshot with a present emitter of each kind. Any
+        // refresh must take the actual draws, of which the test set has none.
+        feed.state.lock().unwrap().draws = vec![vec![
+            FeedSlot { draw: Arc::clone(&live), storage: None },
+            FeedSlot { draw: Arc::clone(&empty), storage: None },
+        ]];
+
+        assert!(Arc::ptr_eq(&live, &feed.emitter(0, 0, &view).unwrap()));
+        assert!(Arc::ptr_eq(&empty, &feed.emitter(0, 1, &view).unwrap()));
+        if !crate::render::render::frame_caches_off("campaign_h4_slots") {
+            assert!(feed.state.lock().unwrap().draws[0].iter().all(|slot| slot.storage.is_none()));
+        }
+        let live_storage = feed.storage(0, 0, &view, false);
+        assert_eq!(&*live_storage.bytes, &state_bytes(Some(&live), 2).0[..]);
+        assert_eq!(live_storage.allocation_id(), feed.storage(0, 0, &view, false).allocation_id());
+        assert_eq!(zero.allocation_id(), feed.storage(0, 1, &view, false).allocation_id());
+
+        let moved = View { position: [view.position[0] + 1.0, view.position[1], view.position[2]], ..view };
+        assert!(feed.emitter(0, 0, &moved).is_none());
+        assert_eq!(zero.allocation_id(), feed.storage(0, 0, &moved, false).allocation_id());
+        assert_eq!(&*live_storage.bytes, &state_bytes(Some(&live), 2).0[..], "refresh cannot change storage already handed to a draw");
+
+        feed.state.lock().unwrap().draws = vec![vec![FeedSlot { draw: live, storage: Some(live_storage) }]];
+        feed.invalidate();
+        assert!(feed.emitter(0, 0, &moved).is_none(), "invalidation rebuilds even for the same view");
+        assert_eq!(zero.allocation_id(), feed.storage(0, 0, &moved, false).allocation_id());
+    }
+
     /// The identity leaves an emitter as it is; a placement turns its axes
     /// and places its position.
     #[test]
@@ -1726,6 +1987,49 @@ mod tests {
         assert_eq!([float(&bytes, 144), float(&bytes, 148), float(&bytes, 152), float(&bytes, 156)], [1.0, 1.0, 0.0, 1.0], "the unit quad's last two corners");
         assert_eq!(&bytes[160..176], &[0u8; 16], "a uniform no one sets stays zero");
         assert!(float(&bytes, 176) > 0.0, "the preview's exposure");
+    }
+
+    #[test]
+    fn the_object_block_template_matches_full_uniforms_for_each_slot() {
+        let block = UniformBlock {
+            size: 192,
+            members: vec![
+                member("vs_emitter_to_world_matrix", ValueType::Vec4, 0, 3),
+                member("vsRenderState.fade.nearRange_nearCutoff_edgeRange_edgeCutoff", ValueType::Vec4, 48, 1),
+                member("vsRenderState.fade.farRange_farCutoff", ValueType::Vec2, 64, 1),
+                member("psBlackOrWhitePointEnabled", ValueType::UInt, 72, 1),
+                member("vsLightingDarkColor", ValueType::Vec4, 80, 1),
+                member("psLightingAmbient", ValueType::Vec4, 96, 1),
+                member("vsRenderState.gameTime", ValueType::Float, 112, 1),
+                member("psDepthFadeEnabled", ValueType::UInt, 116, 1),
+                member("user_parameter_0", ValueType::Vec4, 128, 1),
+                member("vs_hiddenFromCompilerNaN", ValueType::Vec4, 144, 1),
+            ],
+        };
+        let plan = ObjectBlockPlan::new(&block);
+        let render = test_constants();
+        let functions = Gen3Values::from([("user_parameter_0".to_owned(), Gen3Value::Floats([0.1; 4]))]);
+        let emitter = H4EmitterDraw {
+            to_world: [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0], [10.0, 11.0, 12.0]],
+            states: vec![[7; STATE_WORDS]],
+            near: [0.0, 0.5],
+            black_or_white: true,
+        };
+        for time in [1.0, 14_413.0] {
+            let values = H4ObjectValues { time, ..H4ObjectValues::default() };
+            let shared = level_values(&values, &functions, None);
+            let template = block_bytes(&block, &render, &REST_EMITTER, [0.0; 2], &shared, &DEFAULT_LIGHTING);
+            for (emitter, far_fade, lighting) in [
+                (&REST_EMITTER, NO_FAR_FADE, DEFAULT_LIGHTING),
+                (&emitter, [25.0, 40.0], [[0.3; 4]; 4]),
+            ] {
+                let mut cached = template.clone();
+                plan.patch(&mut cached, &block, &render, emitter, far_fade, &lighting);
+                assert_eq!(cached, block_bytes(&block, &render, emitter, far_fade, &shared, &lighting));
+                assert_ne!(cached, template, "each slot writes its own far fade");
+                assert_eq!(float(&cached, 112), time.rem_euclid(14_400.0));
+            }
+        }
     }
 
     /// A level answering two engine globals (the exposure, a made-up one).

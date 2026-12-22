@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
 use blam_sim::render::render_view::camera_view_frame;
 use crate::render::render::ModelGpuFrame;
+use crate::render::render::frame_caches_off;
 use blam_sim::objects::object_functions::FunctionValues;
 use crate::rasterizer::hlsl_constant_mapping_gen3::camera_to_world;
 use crate::rasterizer::hlsl_constant_mapping_gen3::view_projection;
@@ -54,8 +55,15 @@ use crate::render::render_stages::StageDesc;
 use crate::render::render_stages::TargetRef;
 
 /// The owners' function values the set's systems read.
-fn owner_values(frame: &ModelGpuFrame) -> HashMap<u8, FunctionValues> {
-    frame.preview.particles.iter().filter_map(|system| frame.function_values_of_object(system.object).map(|values| (system.object, values.clone()))).collect()
+fn owner_values(frame: &ModelGpuFrame, reuse: bool) -> HashMap<u8, FunctionValues> {
+    let mut seen = [false; 256];
+    frame.preview.particles.iter().filter_map(|system| {
+        let owner = system.object;
+        if reuse && std::mem::replace(&mut seen[usize::from(owner)], true) {
+            return None;
+        }
+        frame.function_values_of_object(owner).map(|values| (owner, values.clone()))
+    }).collect()
 }
 
 /// The object's particle systems as one set at the identity, run as the
@@ -65,7 +73,7 @@ pub fn h4_object_particle_set(frame: &ModelGpuFrame) -> Option<ParticleSet> {
         return None;
     }
     let mut set = ParticleSet::new("halo4 object".to_owned(), frame.preview.particles.clone(), IDENTITY_TRANSFORM);
-    set.values = owner_values(frame);
+    set.values = owner_values(frame, true);
     set.set_shown(frame.shown.list(blam_sim::models::model_features::paths::PARTICLES));
     set.ground = blam_sim::effects::particles::particle_ground(&frame.preview);
     set.lighting = gen3_lighting_constants(frame);
@@ -98,7 +106,7 @@ impl H4ObjectParticles {
         // size plays no part (a set's quads follow the view's frame alone).
         let view = View::of_orbit(&frame.camera, [1, 1]);
         let layer = EffectsLayer::attach(vec![set], scene, &view, Some(TargetRef::Depth));
-        let parts = H4ParticleParts::attach(&layer, scene, shaders, &view, Some(TargetRef::Depth), depth);
+        let parts = H4ParticleParts::attach_object(&layer, scene, shaders, &view, Some(TargetRef::Depth), depth);
         notes.extend(layer.notes.iter().cloned());
         notes.extend(parts.notes.iter().cloned());
         notes.push(format!("particles: {:?}, {:?}", layer.counts, parts.counts));
@@ -123,10 +131,11 @@ impl H4ObjectParticles {
     /// The set run to `frame`'s time from its eye, and every own-material
     /// slot's values for `frame` drawn at `size` (module doc).
     pub fn bake(&self, frame: &ModelGpuFrame, size: [u32; 2]) {
+        let reuse = !frame_caches_off("campaign_object_particles");
         let eye = camera_view_frame(&frame.camera).eye;
         for feed in &self.layer.feeds {
             feed.with_set(|set| {
-                set.values = owner_values(frame);
+                set.values = owner_values(frame, reuse);
                 // Only the shown permutations' systems draw (the GL
                 // preview's `draw_system`): Spartan armor effects sit on the
                 // `armor_fx` region's markers, which a variant naming no
@@ -141,8 +150,19 @@ impl H4ObjectParticles {
         for feed in &self.parts.feeds {
             feed.invalidate();
         }
+        if self.parts.materials().is_empty() {
+            return;
+        }
         let size = size.map(|side| side as i32);
         let (view_projection, camera_to_world) = (view_projection(&frame.camera), camera_to_world(frame));
+        if reuse {
+            let globals = self.parts.object_uniform_names().filter_map(|name| h4_frame_values(frame, name, size, 0.0).map(|value| (name.to_owned(), value))).collect();
+            let values = H4ObjectValues { view_projection, camera_to_world, globals, time: frame.time, ..H4ObjectValues::default() };
+            self.parts.bake_object_blocks(&values, |owner| frame.function_values_of_object(owner));
+            return;
+        }
+
+        self.parts.clear_object_blocks();
         for material in self.parts.materials() {
             let globals = material.uniform_names().into_iter().filter_map(|name| h4_frame_values(frame, name, size, 0.0).map(|value| (name.to_owned(), value))).collect();
             material.set_object(H4ObjectValues {

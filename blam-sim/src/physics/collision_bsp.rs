@@ -101,6 +101,7 @@ impl CollisionSurface {
     pub const INVISIBLE: u8 = 0x2;
     pub const CLIMBABLE: u8 = 0x4;
     pub const BREAKABLE: u8 = 0x8;
+    pub const CONVEYOR: u8 = 0x20;
 
     /// The plane's index, without the facing flag.
     pub fn plane_index(&self) -> u32 {

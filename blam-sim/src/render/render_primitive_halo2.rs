@@ -22,32 +22,32 @@
 //!   per-pixel policies, 1 for per-vertex with a bucket; everything else, and
 //!   everything without lightmaps, 3 (default lighting). Layer 3's
 //!   implementation is the mode.
-//! - Transparent nodes (M `0x934300`, comparator M `0x9336F0`): sort layer
-//!   from the shader's flags (`water` + `sort first` 0, `water` 1, `sort
-//!   first` 2, else 3); `z = −dot(centre − camera, forward)` (part `position`
-//!   for clusters, the instance's world centre for instances); an optional
-//!   plane from `sbsp.transparent planes` by (section, part × 2 + is
-//!   instance); comparator: sort layer, then if either has a plane the node
-//!   on the camera's side of the other's plane later, else z ascending (far
-//!   first), then submission order.
+//! - Transparent nodes (M `0x934300`, comparator M `0x9336F0`; MCC Sapien
+//!   `0xA70520`, `0xA6F910`): sort layer from the shader's flags (`water` +
+//!   `sort first` 0, `water` 1, `sort first` 2, else 3); `z = −dot(centre −
+//!   camera, forward)` less an object part's `sort order` offset (Sapien
+//!   `0x82C500`: part `position` for clusters, the instance's world centre
+//!   for instances, a skinning matrix's origin for objects); an optional
+//!   plane from `sbsp.transparent planes` by (cluster or instance
+//!   definition, part × 2 + is instance), an instance's placed by it;
+//!   [`transparent_order`] sorts them.
 //!
 //! `[inferred]`: other layers' implementation (`rasterizer_shader_get_
-//! implementation_index` not read) is 0; the transparent `z-sort offset` is 0.
+//! implementation_index` not read) is 0.
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use blam_tags::math::RealPlane3d;
 use blam_tags::render_model::GeometryPartType;
 use blam_tags::{TagFile, TagStruct};
 
-use crate::physics::collision_instanced_geometry::to_world;
 use crate::render::pass_animation_dx9::animation_function;
 use crate::render::render_layers_dx9::Dx9Layer;
 use crate::scenario::scenario_lightmap::LightmapRecordKind;
 use crate::scenario::scenario_zone_state::LoadedBsp;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::BackendTags;
+use crate::tag_files::tag_fields::has_flag;
 use blam_tags_definitions::runtime::TagReference;
 
 /// The number of render layers (`k_number_of_render_layers`).
@@ -56,6 +56,14 @@ pub const RENDER_LAYERS: usize = 25;
 pub const LAYER_LIGHTMAP: u8 = 3;
 /// Render layer 15, `transparent`.
 pub const LAYER_TRANSPARENT: u8 = 15;
+/// The transparent list's last sort layer: a shader's with neither `water`
+/// nor `sort first`, and that of every node no shader makes (the particles,
+/// light volumes and hologram groups: MCC Sapien `0x7D0FA0`, `0x820F70`,
+/// `0x81FF80`).
+pub const LAST_SORT_LAYER: u8 = 3;
+/// How many nodes the transparent list holds (M `0x934300`): those after
+/// them do not draw.
+pub const TRANSPARENT_NODES: usize = 1024;
 
 /// `shader_template_layer_to_render_layer` (M `0x6C4020`, 2-h2 §12), by the
 /// tag enum's option name.
@@ -89,27 +97,23 @@ pub fn render_layer_of(tag_layer: &str) -> Option<u8> {
 pub struct Halo2ShaderInfo {
     pub tag: TagReference,
     pub template: Option<TagReference>,
-    /// Flag `water`.
-    pub water: bool,
-    /// Flag `sort first`.
-    pub sort_first: bool,
     /// Template level of detail 0's passes: `(render layer, pass)`.
     pub passes: Vec<(u8, Option<TagReference>)>,
     /// Bit `n` set for each render layer a pass draws in.
     pub available_layers: u32,
 }
 
-impl Halo2ShaderInfo {
-    /// The transparent sort layer from the shader's flags (M `0x6BD3F0`).
-    pub fn sort_layer(&self) -> u8 {
-        match (self.water, self.sort_first) {
-            (true, true) => 0,
-            (true, false) => 1,
-            (false, true) => 2,
-            (false, false) => 3,
-        }
+/// The transparent sort layer a shader's flags give its parts (M `0x6BD3F0`).
+pub fn shader_sort_layer(shader: TagStruct<'_>) -> u8 {
+    match (has_flag(shader, "flags", "water"), has_flag(shader, "flags", "sort first")) {
+        (true, true) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => LAST_SORT_LAYER,
     }
+}
 
+impl Halo2ShaderInfo {
     /// Whether it goes on list 0 (any layer but transparent).
     pub fn opaque_layers(&self) -> bool {
         self.available_layers & !(1 << LAYER_TRANSPARENT) != 0
@@ -163,7 +167,6 @@ impl Halo2ShaderCache {
 
     fn read(&mut self, p: &BackendTags, r: &TagReference, t: &TagFile) -> Halo2ShaderInfo {
         let root = t.root();
-        let flags: Vec<String> = root.read_flag_names("flags").unwrap_or_default().into_iter().map(|(_, n)| n.to_ascii_lowercase()).collect();
         let template = tag_ref_field(&root, "template");
         let passes = match &template {
             Some(tr) => {
@@ -188,8 +191,6 @@ impl Halo2ShaderCache {
         Halo2ShaderInfo {
             tag: r.clone(),
             template,
-            water: flags.iter().any(|n| n == "water"),
-            sort_first: flags.iter().any(|n| n == "sort first"),
             passes,
             available_layers,
         }
@@ -222,8 +223,10 @@ pub struct SectionPartDraw {
     pub bucket: Option<(u16, u16)>,
     /// 0 world (clusters), 1 rigid (instances).
     pub classification: u8,
-    /// The transparent sort centre (world).
+    /// The transparent sort centre, in the mesh's space (a cluster's is the
+    /// world's; an instance places its own, MCC Sapien `0x5C4710`).
     pub center: [f32; 3],
+    /// The `transparent planes` plane, in the mesh's space.
     pub transparent_plane: Option<RealPlane3d>,
 }
 
@@ -245,18 +248,23 @@ pub fn section_part_draws(p: &BackendTags, bsp: &LoadedBsp, shaders: &mut Halo2S
     let mut out = Vec::new();
     let lightmap = bsp.lightmap.as_ref();
     let image = |v: Option<i16>| v.and_then(|i| u16::try_from(i).ok());
-    let mut add = |p: &BackendTags, kind: SectionKind, mesh_index: u16, mode: u8, lightmap_image: Option<u16>, bucket: Option<(u16, u16)>, place: &dyn Fn([f32; 3]) -> [f32; 3], out: &mut Vec<SectionPartDraw>| {
+    // `definition`: an instance's, with its bounding sphere's centre.
+    let mut add = |p: &BackendTags, kind: SectionKind, mesh_index: u16, mode: u8, lightmap_image: Option<u16>, bucket: Option<(u16, u16)>, definition: Option<(u16, [f32; 3])>, out: &mut Vec<SectionPartDraw>| {
         let Some(mesh) = bsp.geometry.meshes.get(usize::from(mesh_index)) else { return };
-        let (section, is_instance) = match kind {
-            SectionKind::Cluster(c) => (c as i16, 0i16),
-            SectionKind::Instance(i) => (i as i16, 1i16),
+        let section = match kind {
+            SectionKind::Cluster(cluster) => cluster,
+            SectionKind::Instance(instance) => definition.map_or(instance, |(index, _)| index),
         };
         for (pi, part) in mesh.parts.iter().enumerate() {
             if matches!(part.part_type, GeometryPartType::OpaqueNotDrawn | GeometryPartType::LightmapOnly) {
                 continue;
             }
             let shader = bsp.structure.materials.get(usize::from(part.material_index)).filter(|r| !r.path.is_empty()).and_then(|r| shaders.get(p, r));
-            let c = part.sort_position.as_ref().map_or([0.0; 3], |s| [s.position.x, s.position.y, s.position.z]);
+            // Every part of an instance sorts from the instance's centre.
+            let center = match definition {
+                Some((_, center)) => center,
+                None => part.sort_position.as_ref().map_or([0.0; 3], |s| [s.position.x, s.position.y, s.position.z]),
+            };
             out.push(SectionPartDraw {
                 kind,
                 mesh: mesh_index,
@@ -267,8 +275,8 @@ pub fn section_part_draws(p: &BackendTags, bsp: &LoadedBsp, shaders: &mut Halo2S
                 lightmap_image,
                 bucket,
                 classification: u8::from(matches!(kind, SectionKind::Instance(_))),
-                center: place(c),
-                transparent_plane: planes.get(&(section, pi as i16 * 2 + is_instance)).copied(),
+                center,
+                transparent_plane: planes.get(&(section as i16, pi as i16 * 2 + i16::from(definition.is_some()))).copied(),
             });
         }
     };
@@ -278,24 +286,21 @@ pub fn section_part_draws(p: &BackendTags, bsp: &LoadedBsp, shaders: &mut Halo2S
         let available = record.is_some_and(|r| r.kind == LightmapRecordKind::PerPixel);
         let mode = if available { 0 } else { 3 };
         let img = if available { image(record.and_then(|r| r.bitmap_index)) } else { None };
-        add(p, SectionKind::Cluster(ci as u16), mesh, mode, img, None, &|q: [f32; 3]| q, &mut out);
+        add(p, SectionKind::Cluster(ci as u16), mesh, mode, img, None, None, &mut out);
     }
     for (ii, inst) in bsp.structure.instances.iter().enumerate() {
-        let Some(mesh) = inst.definition.and_then(|d| bsp.structure.definitions.get(usize::from(d))).and_then(|d| d.mesh) else { continue };
+        let Some((index, definition)) = inst.definition.and_then(|d| Some((d, bsp.structure.definitions.get(usize::from(d))?))) else { continue };
+        let Some(mesh) = definition.mesh else { continue };
         let record = lightmap.and_then(|l| l.instances.get(ii));
         let (mode, img, bucket) = match record.map(|r| r.kind) {
             Some(LightmapRecordKind::PerPixel) => (0, image(record.and_then(|r| r.bitmap_index)), None),
             Some(LightmapRecordKind::PerVertex) => (1, None, record.and_then(|r| r.bucket)),
             _ => (3, None, None),
         };
-        // The instance's sort centre is its definition's bounding sphere
-        // centre through its transform (instance +60).
-        let centre = inst
-            .definition
-            .and_then(|d| bsp.structure.definitions.get(usize::from(d)))
-            .map(|d| to_world(&inst.transform, [d.bounding_sphere_center.x, d.bounding_sphere_center.y, d.bounding_sphere_center.z]))
-            .unwrap_or([inst.transform.position.x, inst.transform.position.y, inst.transform.position.z]);
-        add(p, SectionKind::Instance(ii as u16), mesh, mode, img, bucket, &|_: [f32; 3]| centre, &mut out);
+        // The instance's centre (+60) is its definition's bounding sphere
+        // centre through its transform.
+        let center = definition.bounding_sphere_center;
+        add(p, SectionKind::Instance(ii as u16), mesh, mode, img, bucket, Some((index, [center.x, center.y, center.z])), &mut out);
     }
     out
 }
@@ -342,68 +347,94 @@ pub fn layer_list(draws: &[SectionPartDraw], shaders: &[Halo2ShaderInfo], layer:
     entries.into_iter().map(|e| e.0).collect()
 }
 
-fn plane_side(p: &RealPlane3d, q: [f32; 3]) -> f32 {
-    p.i * q[0] + p.j * q[1] + p.k * q[2] - p.d
+/// A node of the transparent list, as its sort reads it: one part, its
+/// passes together.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransparentNode {
+    /// [`shader_sort_layer`], or [`LAST_SORT_LAYER`].
+    pub layer: u8,
+    /// `−dot(centre − camera, forward)` less the part's offset: smaller is
+    /// farther.
+    pub z: f32,
+    /// World space, as the plane is.
+    pub center: [f32; 3],
+    pub plane: Option<RealPlane3d>,
 }
 
-/// The transparent comparator (M `0x9336F0`) for two nodes.
-fn compare_nodes(a: (&SectionPartDraw, u8, f32), b: (&SectionPartDraw, u8, f32), camera: [f32; 3]) -> Ordering {
-    let (da, la, za) = a;
-    let (db, lb, zb) = b;
-    if la != lb {
-        return la.cmp(&lb);
-    }
-    if da.transparent_plane.is_some() || db.transparent_plane.is_some() {
-        // The node on the camera's side of the other's plane draws later.
-        if let Some(pb) = &db.transparent_plane {
-            let cam = plane_side(pb, camera) >= 0.0;
-            let node = plane_side(pb, da.center) >= 0.0;
-            return if cam == node { Ordering::Greater } else { Ordering::Less };
+impl TransparentNode {
+    /// Whether it draws after `other` (M `0x9336F0`, MCC Sapien `0xA6F910`).
+    /// Its own plane decides where it has one: after what lies across the
+    /// plane from the camera. Then `other`'s plane: after it on the camera's
+    /// side. This is no order over the list (two nodes can each draw after
+    /// the other), so [`sort_nodes`] takes the game's own steps.
+    fn draws_after(&self, other: &Self, camera: [f32; 3]) -> bool {
+        let in_front = |plane: &RealPlane3d, point: [f32; 3]| plane.d <= plane.i * point[0] + plane.j * point[1] + plane.k * point[2];
+        if self.layer != other.layer {
+            return self.layer > other.layer;
         }
-        if let Some(pa) = &da.transparent_plane {
-            let cam = plane_side(pa, camera) >= 0.0;
-            let node = plane_side(pa, db.center) >= 0.0;
-            return if cam == node { Ordering::Less } else { Ordering::Greater };
+        if let Some(plane) = &self.plane {
+            return in_front(plane, camera) != in_front(plane, other.center);
         }
+        if let Some(plane) = &other.plane {
+            return in_front(plane, camera) == in_front(plane, self.center);
+        }
+        self.z > other.z
     }
-    za.partial_cmp(&zb).unwrap_or(Ordering::Equal)
 }
 
-/// The draw order of the transparent nodes among the draws `visible` keeps.
-/// An insertion sort: the plane rule is not a total order, and ties keep
-/// submission order.
-pub fn transparent_order(draws: &[SectionPartDraw], shaders: &[Halo2ShaderInfo], camera: [f32; 3], forward: [f32; 3], visible: &dyn Fn(&SectionPartDraw) -> bool) -> Vec<u32> {
-    let nodes: Vec<(u32, u8, f32)> = draws
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| visible(d))
-        .filter_map(|(i, d)| {
-            let s = shaders.get(d.shader? as usize)?;
-            if !s.transparent() {
-                return None;
+/// The game's sort of the list (MCC Sapien `0x5F9A80`): a quicksort on the
+/// middle entry, and a selection sort at eight entries or fewer. It is not
+/// stable, and nodes with planes come out by the steps it takes.
+fn sort_nodes(list: &mut [usize], after: impl Fn(usize, usize) -> bool) {
+    let mut ranges = Vec::new();
+    if let Some(last) = list.len().checked_sub(1) {
+        ranges.push((0, last));
+    }
+    while let Some((lo, hi)) = ranges.pop() {
+        if hi - lo < 8 {
+            for end in (lo + 1..=hi).rev() {
+                let mut latest = lo;
+                for at in lo + 1..=end {
+                    if after(list[at], list[latest]) {
+                        latest = at;
+                    }
+                }
+                list.swap(latest, end);
             }
-            let v = [d.center[0] - camera[0], d.center[1] - camera[1], d.center[2] - camera[2]];
-            let z = -(v[0] * forward[0] + v[1] * forward[1] + v[2] * forward[2]);
-            Some((i as u32, s.sort_layer(), z))
-        })
-        .take(1024)
-        .collect();
-    let mut order: Vec<usize> = Vec::with_capacity(nodes.len());
-    for k in 0..nodes.len() {
-        let mut at = order.len();
-        while at > 0 {
-            let prev = nodes[order[at - 1]];
-            let cur = nodes[k];
-            let c = compare_nodes((&draws[cur.0 as usize], cur.1, cur.2), (&draws[prev.0 as usize], prev.1, prev.2), camera);
-            if c == Ordering::Less {
-                at -= 1;
-            } else {
+            continue;
+        }
+        list.swap(lo + (hi - lo).div_ceil(2), lo);
+        let (mut up, mut down) = (lo, hi + 1);
+        loop {
+            up += 1;
+            while up <= hi && !after(list[up], list[lo]) {
+                up += 1;
+            }
+            down -= 1;
+            while down > lo && !after(list[lo], list[down]) {
+                down -= 1;
+            }
+            if down < up {
                 break;
             }
+            list.swap(up, down);
         }
-        order.insert(at, k);
+        list.swap(lo, down);
+        if lo + 1 < down {
+            ranges.push((lo, down - 1));
+        }
+        if up < hi {
+            ranges.push((up, hi));
+        }
     }
-    order.into_iter().map(|k| nodes[k].0).collect()
+}
+
+/// The order the transparent `nodes` draw in, seen from `camera`: indices
+/// into them, given in submission order.
+pub fn transparent_order(nodes: &[TransparentNode], camera: [f32; 3]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..nodes.len().min(TRANSPARENT_NODES)).collect();
+    sort_nodes(&mut order, |a, b| nodes[a].draws_after(&nodes[b], camera));
+    order
 }
 
 // A level shader's resolve as the structure draw asks it (from Baboon's
@@ -624,11 +655,10 @@ mod tests {
         }
     }
 
-    fn shader(layers: &[u8], water: bool, pass: &str) -> Halo2ShaderInfo {
+    fn shader(layers: &[u8], pass: &str) -> Halo2ShaderInfo {
         Halo2ShaderInfo {
             passes: layers.iter().map(|&l| (l, Some(TagReference { group: Some(u32::from_be_bytes(*b"spas")), path: pass.into() }))).collect(),
             available_layers: layers.iter().fold(0, |m, &l| m | (1 << l)),
-            water,
             ..Halo2ShaderInfo::default()
         }
     }
@@ -644,7 +674,7 @@ mod tests {
 
     #[test]
     fn layer_list_sorts_by_pass_then_shader_then_kind() {
-        let shaders = vec![shader(&[1, 3], false, "b"), shader(&[3], false, "a"), shader(&[15], false, "t")];
+        let shaders = vec![shader(&[1, 3], "b"), shader(&[3], "a"), shader(&[15], "t")];
         let draws = vec![
             draw(SectionKind::Instance(0), 0, [0.0; 3]),
             draw(SectionKind::Cluster(0), 0, [0.0; 3]),
@@ -659,16 +689,143 @@ mod tests {
         assert_eq!(l1.iter().map(|e| e.draw).collect::<Vec<_>>(), vec![1, 0]);
     }
 
+    /// A node `x` ahead of a camera at the origin looking along x.
+    fn node(layer: u8, x: f32, plane: Option<RealPlane3d>) -> TransparentNode {
+        TransparentNode { layer, z: -x, center: [x, 0.0, 0.0], plane }
+    }
+
+    /// The plane `x = d`, facing away from the origin.
+    fn at_x(d: f32) -> Option<RealPlane3d> {
+        Some(RealPlane3d { i: 1.0, j: 0.0, k: 0.0, d })
+    }
+
+    #[test]
+    fn a_shaders_flags_give_its_sort_layer() {
+        let cases: [(&[&str], u8); 4] = [(&["water", "sort first"], 0), (&["water"], 1), (&["sort first"], 2), (&[], LAST_SORT_LAYER)];
+        for (flags, layer) in cases {
+            let mut tag = TagFile::new(blam_tags::test_kits::definition("halo2_mcc/shader.json")).unwrap();
+            for flag in flags {
+                tag.root_mut().field_mut("flags").unwrap().flag_mut(flag).unwrap().set(true).unwrap();
+            }
+            assert_eq!(shader_sort_layer(tag.root()), layer, "{flags:?}");
+        }
+    }
+
     #[test]
     fn transparent_nodes_sort_by_layer_then_far_first() {
-        let shaders = vec![shader(&[15], false, "t"), shader(&[15], true, "w")];
-        let draws = vec![
-            draw(SectionKind::Cluster(0), 0, [5.0, 0.0, 0.0]),
-            draw(SectionKind::Cluster(1), 0, [20.0, 0.0, 0.0]),
-            draw(SectionKind::Cluster(2), 1, [1.0, 0.0, 0.0]),
+        let water = 1;
+        let nodes = [node(LAST_SORT_LAYER, 5.0, None), node(LAST_SORT_LAYER, 20.0, None), node(water, 1.0, None)];
+        // Water first, then the far node, then the near one.
+        assert_eq!(transparent_order(&nodes, [0.0; 3]), [2, 1, 0]);
+    }
+
+    /// A pane's plane orders it against what lies on either side, whatever
+    /// the centres' depths say.
+    #[test]
+    fn a_transparent_nodes_plane_decides_before_its_depth() {
+        let layer = LAST_SORT_LAYER;
+        // A wide pane at x = 10 whose centre lies deeper than the node
+        // behind it.
+        let pane = TransparentNode { z: -30.0, center: [10.0, 28.0, 0.0], ..node(layer, 10.0, at_x(10.0)) };
+        let (behind, before) = (node(layer, 20.0, None), node(layer, 5.0, None));
+        assert!(pane.draws_after(&behind, [0.0; 3]) && !behind.draws_after(&pane, [0.0; 3]));
+        assert!(before.draws_after(&pane, [0.0; 3]) && !pane.draws_after(&before, [0.0; 3]));
+        assert_eq!(transparent_order(&[before, pane, behind], [0.0; 3]), [2, 1, 0]);
+        // Control: by depth alone the pane, taken to lie deeper, comes first.
+        let flat = TransparentNode { plane: None, ..pane };
+        assert_eq!(transparent_order(&[before, flat, behind], [0.0; 3]), [1, 2, 0]);
+        // From the other side the order turns round.
+        assert!(before.draws_after(&pane, [40.0, 0.0, 0.0]) != before.draws_after(&pane, [0.0; 3]));
+        // A sort layer decides before any plane.
+        assert!(!pane.draws_after(&TransparentNode { layer: layer + 1, ..behind }, [0.0; 3]));
+    }
+
+    /// Of two nodes with planes, the one asked about goes by its own.
+    #[test]
+    fn a_nodes_own_plane_decides_before_the_others() {
+        let a = node(LAST_SORT_LAYER, 6.0, at_x(5.0));
+        let b = node(LAST_SORT_LAYER, 3.0, at_x(4.0));
+        // `b` lies on the camera's side of `a`'s plane: `a` is not after it.
+        assert!(!a.draws_after(&b, [0.0; 3]));
+        // `a` lies across `b`'s plane from the camera: `b` is after it.
+        assert!(b.draws_after(&a, [0.0; 3]));
+        // Each on the camera's side of the other's plane: neither is after
+        // the other.
+        let c = node(LAST_SORT_LAYER, 3.0, at_x(9.0));
+        assert!(!a.draws_after(&c, [0.0; 3]) && !c.draws_after(&a, [0.0; 3]));
+    }
+
+    /// Equal nodes come out as the game's selection sort leaves them, its
+    /// quicksort takes over past eight, and the list ends at its capacity.
+    #[test]
+    fn the_transparent_sort_takes_the_games_steps() {
+        let equal = |count: usize| transparent_order(&vec![node(LAST_SORT_LAYER, 4.0, None); count], [0.0; 3]);
+        assert!(equal(0).is_empty());
+        assert_eq!(equal(2), [1, 0]);
+        assert_eq!(equal(3), [1, 2, 0]);
+        for count in [8, 9, 40, 200] {
+            // Depths in a shuffled order, none twice.
+            let nodes: Vec<TransparentNode> = (0..count).map(|at| node(LAST_SORT_LAYER, ((at * 7919) % 1009) as f32, None)).collect();
+            let order = transparent_order(&nodes, [0.0; 3]);
+            assert_eq!(order.len(), count);
+            assert!(order.windows(2).all(|pair| nodes[pair[0]].z < nodes[pair[1]].z), "{count}: {order:?}");
+        }
+        assert_eq!(equal(TRANSPARENT_NODES + 10).len(), TRANSPARENT_NODES);
+    }
+
+    /// `transparent planes` names an instance's by its definition, and every
+    /// part of an instance sorts from the instance's centre; a cluster's
+    /// parts have centres of their own.
+    #[test]
+    fn section_parts_take_their_planes_and_centers() {
+        use crate::geometry::geometry_definitions::{LevelGeometry, LevelMesh};
+        use crate::structures::structures::{InstanceDefinitionInfo, InstanceInfo, StructureClusterInfo, structure_bsp_read};
+        use blam_tags::game::GameId;
+        use blam_tags::math::RealPoint3d;
+        use blam_tags::render_model::{RenderMesh, RenderMeshPart, SortingPosition};
+
+        let part = |x: f32| RenderMeshPart {
+            material_index: 0,
+            index_start: 0,
+            index_count: 3,
+            part_type: GeometryPartType::OpaqueNonShadowing,
+            sort_position: Some(SortingPosition {
+                plane: RealPlane3d::default(),
+                position: RealPoint3d { x, y: 0.0, z: 0.0 },
+                radius: 0.0,
+                node_indices: [0; 4],
+                node_weights: [0.0; 3],
+            }),
+            flags: Default::default(),
+        };
+        let mesh = |parts| LevelMesh { mesh: RenderMesh { parts, ..RenderMesh::default() }, ..LevelMesh::default() };
+        let tag = TagFile::new(blam_tags::test_kits::definitions_root().join("halo3_mcc/scenario_structure_bsp.json")).unwrap();
+        let mut structure = structure_bsp_read(&tag, GameId::Halo3).unwrap();
+        structure.clusters = vec![StructureClusterInfo { mesh: Some(0), ..Default::default() }];
+        structure.definitions = vec![
+            InstanceDefinitionInfo::default(),
+            InstanceDefinitionInfo { mesh: Some(1), bounding_sphere_center: RealPoint3d { x: 0.0, y: 7.0, z: 0.0 }, ..Default::default() },
         ];
-        let order = transparent_order(&draws, &shaders, [0.0; 3], [1.0, 0.0, 0.0], &|_| true);
-        // Water (sort layer 1) first, then the far node, then the near one.
-        assert_eq!(order, vec![2, 1, 0]);
+        structure.instances = vec![InstanceInfo { definition: Some(1), ..Default::default() }];
+        let bsp = LoadedBsp {
+            index: 0,
+            structure,
+            geometry: LevelGeometry { meshes: vec![mesh(vec![part(1.0), part(2.0)]), mesh(vec![part(3.0), part(4.0)])], ..Default::default() },
+            lightmap: None,
+            prefabs: None,
+            instance_groups: None,
+        };
+        let plane = |d: f32| RealPlane3d { i: 0.0, j: 0.0, k: 1.0, d };
+        // Cluster 0's part 1, then definition 1's part 0; the last names
+        // definition 0, not instance 0.
+        let planes = HashMap::from([((0, 2), plane(20.0)), ((1, 1), plane(11.0)), ((0, 1), plane(99.0))]);
+        let draws = section_part_draws(&BackendTags::documents_only(GameId::Halo2), &bsp, &mut Halo2ShaderCache::default(), &planes);
+        let sorts: Vec<_> = draws.iter().map(|draw| (draw.center, draw.transparent_plane.map(|plane| plane.d))).collect();
+        assert_eq!(sorts, [
+            ([1.0, 0.0, 0.0], None),
+            ([2.0, 0.0, 0.0], Some(20.0)),
+            ([0.0, 7.0, 0.0], Some(11.0)),
+            ([0.0, 7.0, 0.0], None),
+        ]);
     }
 }

@@ -315,7 +315,7 @@ pub struct H4PatchyFogLayer {
     /// The apply's material on that quad: `Transparent sort distance` ahead
     /// of each view, answering the sorted list's entry.
     pub sort: Arc<ViewSorted>,
-    /// The clock's seconds not yet given to an evaluation
+    /// The latest frame's step awaiting evaluation
     /// (`c_patchy_fog::ms_dt`, [`Self::advance`]).
     pub pending_dt: Mutex<f32>,
 }
@@ -329,11 +329,11 @@ impl H4PatchyFogLayer {
     }
 
     /// The live clock stepped `dt` seconds (`c_patchy_fog::frame_advance_all`):
-    /// the next evaluation scrolls the wind by it.
+    /// the next evaluation scrolls the wind by it. H2AMP Sapien
+    /// 0x140C6E8C5 → 0x140C9D5B3 replaces ms_dt even at zero; 0x140C9C3E3
+    /// reads only this frame. Frames without a draw accrue no wind debt.
     pub fn advance(&self, dt: f32) {
-        if dt > 0.0 {
-            *self.pending_dt.lock().unwrap_or_else(PoisonError::into_inner) += dt;
-        }
+        *self.pending_dt.lock().unwrap_or_else(PoisonError::into_inner) = dt.max(0.0);
     }
 
     /// The view's constants (`None`: the fog does not draw for it); takes

@@ -140,21 +140,86 @@ fn kit_halo3_bunkerworld_composed_owner_inventory() {
     assert_eq!(counted.child_slots, 2, "the two variant-child candidates add two slots");
 }
 
-/// ODST `h100`: 13 merged sound scenery, 3 created in the initial
-/// selection, 8 loop slots; its variant children add none (the
-/// `magnitizer` child is missing from the kit) (composed-owners.md;
-/// readiness-h3-odst.md #1).
+/// The eight slots measured in `composed-owners.md` used Halo 3's
+/// location gate. ODST Sapien 0x1409FA3D0 tests the attachment mask
+/// (+80) at zone creation. The extra location check at 0x1409FE5B0 is
+/// for editor refresh. The ARG devices use manual placement across ten
+/// BSPs; their device and ARG constructors both succeed outside the
+/// initial area (0x1409FF6C0 dispatches 0x140A7F0B0 and 0x140040F10).
 #[test]
 fn kit_odst_h100_composed_owner_inventory() {
+    use crate::objects::object_placement::objects_create_from_scenario;
+    use crate::scenario::scenario::BspPolicy;
+
     let path = "levels\\atlas\\h100\\h100";
     let Some((tags, level)) = kit_level(GameId::Halo3Odst, path) else { return };
-    let (counted, _) = inventory(&tags, &level, path);
+    let (counted, plan) = inventory(&tags, &level, path);
     assert_eq!(counted.inline_sound_scenery, 13);
     assert_eq!(counted.merged_sound_scenery, 13);
     assert_eq!(counted.created_sound_scenery, 3);
     assert_eq!(counted.planned_sound_scenery, 3);
-    assert_eq!(counted.root_slots + counted.child_slots, 8, "{counted:?}");
     assert_eq!(counted.child_slots, 0);
+    let active: Vec<_> = level.active.iter().map(|bsp| {
+        level.scenario.bsps[usize::from(bsp)].structure.as_ref().unwrap().path.as_str()
+    }).collect();
+    assert_eq!(active, [r"levels\atlas\h100\h100_050", r"levels\atlas\h100\h100_shared"]);
+
+    // Change only the creation rule, keeping the ODST resource rows,
+    // collision and attachment masks. Reproduce the original eight
+    // on the same roster and account for every additional attachment.
+    let mut legacy = level.scenario.clone();
+    legacy.game = GameId::Halo3;
+    let old = objects_create_from_scenario(&legacy, level.active, &CreationOptions::default(), &level.collision);
+    let mut old_slots = 0;
+    let mut phones = Vec::new();
+    let mut kiosks = Vec::new();
+    let mut other = Vec::new();
+    for owner in &plan.owners {
+        let OwnerLocator::Placement { source, kind, block_index } = &owner.locator else { continue };
+        if owner.attachments.is_empty() { continue }
+        let created = &level.objects[owner.level_object.unwrap() as usize];
+        let placement = &level.scenario.placements[created.placement as usize];
+        let existed = old.iter().any(|o| o.placement == created.placement);
+        if existed {
+            old_slots += owner.attachments.len();
+        }
+        assert_eq!(source, r"levels\atlas\h100\resources\h100");
+        assert_eq!(*kind, ObjectTypeKey::from(placement.kind));
+        assert_eq!(*block_index, placement.block_index);
+        let [slot] = owner.attachments.as_slice() else { panic!("expected one loop on {:?}", owner.locator) };
+        if placement.kind != ObjectType::ArgDevice {
+            assert!(existed);
+            other.push((placement.kind, *block_index));
+            continue;
+        }
+        assert_eq!(placement.bsp_policy, BspPolicy::ManualBspPlacement);
+        assert!(!placement.flags.startup && !placement.flags.not_automatically && !placement.flags.never_placed);
+        assert_eq!(placement.manual_bsps.iter().count(), 10);
+        assert!(level.active.iter().all(|bsp| placement.manual_bsps.contains(bsp)));
+        assert_eq!(created.bsps, level.active);
+        assert_eq!(existed, *block_index == 0, "only the first phone met the old location gate");
+        assert_eq!(slot.ordinal, 1, "the effect in slot zero is separate");
+        match slot.looping.as_str() {
+            r"sound\device_machines\atlas\arg_nav_objects\arg_phone\arg_phone" => {
+                assert_eq!(slot.marker.as_deref().unwrap_or_default(), "");
+                phones.push(*block_index);
+            }
+            r"sound\device_machines\atlas\arg_nav_objects\arg_ticket_kiosk\arg_ticket_kiosk" => {
+                assert_eq!(slot.marker.as_deref(), Some("marker"));
+                kiosks.push(*block_index);
+            }
+            name => panic!("unexpected ARG loop {name}"),
+        }
+    }
+    phones.sort_unstable();
+    kiosks.sort_unstable();
+    other.sort_unstable();
+    assert_eq!(phones, [0, 2, 5, 6, 8, 10, 14, 19, 27]);
+    assert_eq!(kiosks, [3, 9, 13, 15, 21, 23, 26]);
+    use ObjectType::{SoundScenery, Vehicle};
+    assert_eq!(other, [(Vehicle, 5), (Vehicle, 6), (Vehicle, 26), (Vehicle, 36), (SoundScenery, 0), (SoundScenery, 1), (SoundScenery, 12)]);
+    assert_eq!(old_slots, 8);
+    assert_eq!(counted.root_slots + counted.child_slots, 23, "{counted:?}");
 }
 
 /// H3 `030_outskirts`: zone sets `ab, bc, cd, de, ef` select audibility
@@ -314,6 +379,25 @@ fn kit_with(game: GameId, file: &str) -> Option<BackendTags> {
         return None;
     }
     Some(tags)
+}
+
+#[test]
+fn kit_halo2_warthog_unnamed_inline_samples() {
+    use crate::sound::sound_definitions::{SoundReadOptions, read_sound_definition};
+    let path = r"sound\vehicles\warthog\new_warthog_left\track1\loop";
+    let Some(tags) = kit_with(GameId::Halo2, &format!("{}.sound", path.replace('\\', "/"))) else { return };
+    let tag = tags.read_tag_shared("sound", path).unwrap();
+    let range = tag.root().block_containing("pitch range").unwrap().element(0).unwrap();
+    let perm = range.block_containing("permutation").unwrap().element(0).unwrap();
+    let data: Vec<_> = perm.fields_all().filter_map(|field| Some((field.data_definition_name()?,field.as_data()?.len()))).collect();
+    eprintln!("H2 Warthog hi: {data:?}");
+    assert!(perm.field_ci("samples").is_none());
+    assert!(data.iter().any(|&(name, size)| name == "large_permutation_sound_samples" && size > 0));
+    let sound = read_sound_definition(&tags, path, &SoundReadOptions::default());
+    assert_eq!(sound.pitch_ranges.len(), 4);
+    assert_eq!(sound.pitch_ranges.iter().map(|r| r.actual_permutation_count).collect::<Vec<_>>(), [1,3,3,3]);
+    assert_eq!(sound.media.len(), 10, "{:?}", sound.notes);
+    assert!(sound.pitch_ranges.iter().flat_map(|r| &r.permutations).all(|p| p.media.is_some()));
 }
 
 /// Reach Sword Base (reach-unequal.md "Fixture and clock"):

@@ -34,6 +34,8 @@ use blam_tags_definitions::postprocess::{PostprocessReport, postprocess_group};
 use blam_tags_definitions::runtime::{DecodeContext, DecodeReport, Path as FieldPath, TagGroupValue, TagReference, TagStructDecode};
 use blam_tags::tag_files::tag_group_table::TagGroupTable;
 
+use load_documents::{LoadDocuments, TagCopies};
+
 /// A tag decoded through its group's type.
 #[derive(Debug)]
 pub struct LoadedTag {
@@ -85,7 +87,8 @@ pub fn reference_group_name(reference: &TagReference) -> &'static str {
     reference.group.and_then(blam_tags::paths::group_tag_to_extension).unwrap_or_default()
 }
 
-type TagRead = Result<Arc<TagFile>, TagLoadError>;
+/// One tag as a store or a host's copy answers a read of it.
+pub type TagRead = Result<Arc<TagFile>, TagLoadError>;
 
 /// Tags read raw out of a store (a [`TagFilesBackend`]: a kit's tags folder,
 /// or whatever store the host has), as the level readers read them; through
@@ -104,7 +107,10 @@ pub struct BackendTags {
     instances: Option<(TagInstances, Option<LoadScope>)>,
     /// The host's copies of tags and any pinned read failures, by group
     /// name and `\` path (lower case).
-    documents: HashMap<String, HashMap<String, TagRead>>,
+    documents: TagCopies,
+    /// The copies of the load this reads for, when another reader holds them
+    /// ([`Self::with_load_documents`]).
+    load_documents: Option<LoadDocuments>,
     /// Every tag read, in order, as `group:path`: the load's record, for
     /// notes and tests. A load reads on one thread, hence the `RefCell`.
     reads: RefCell<Vec<String>>,
@@ -121,7 +127,7 @@ impl BackendTags {
     /// `definitions/<game>/`).
     pub fn new(backend: Arc<dyn TagFilesBackend>, game: GameId, definitions: &Path) -> Self {
         let groups = TagGroupTable::for_definitions(definitions, game);
-        Self { backend, game, groups, instances: None, documents: HashMap::new(), reads: RefCell::new(Vec::new()) }
+        Self { backend, game, groups, instances: None, documents: HashMap::new(), load_documents: None, reads: RefCell::new(Vec::new()) }
     }
 
     /// A kit's tags folder: `tags`, read with the layouts under
@@ -137,7 +143,7 @@ impl BackendTags {
     /// alone, with its references logged as missing.
     pub fn documents_only(game: GameId) -> Self {
         let groups = Arc::new(TagGroupTable::default());
-        Self { backend: Arc::new(NoTagFiles(game)), game, groups, instances: None, documents: HashMap::new(), reads: RefCell::new(Vec::new()) }
+        Self { backend: Arc::new(NoTagFiles(game)), game, groups, instances: None, documents: HashMap::new(), load_documents: None, reads: RefCell::new(Vec::new()) }
     }
 
     /// Read through `instances`, pinning in `scope` (the load this is part
@@ -166,6 +172,19 @@ impl BackendTags {
 
     fn with_document_read(mut self, group: &str, path: &str, read: TagRead) -> Self {
         self.documents.entry(group.to_owned()).or_default().insert(normalize_tag_path(path), read);
+        self
+    }
+
+    /// These copies for the load's other readers, held until
+    /// [`LoadDocuments::finish`].
+    pub fn share_documents(&self) -> LoadDocuments {
+        LoadDocuments::new(self.documents.clone())
+    }
+
+    /// Read the copies `documents` holds in place of the store, after this
+    /// reader's own ([`Self::share_documents`]).
+    pub fn with_load_documents(mut self, documents: LoadDocuments) -> Self {
+        self.load_documents = Some(documents);
         self
     }
 
@@ -247,6 +266,9 @@ impl BackendTags {
         self.reads.borrow_mut().push(format!("{group}:{path}"));
         if let Some(read) = self.documents.get(group).and_then(|paths| paths.get(&normalize_tag_path(path))) {
             return read.clone();
+        }
+        if let Some(read) = self.load_documents.as_ref().and_then(|documents| documents.read(group, path)) {
+            return read;
         }
         let name = self.name(group, path);
         let loaded = match &self.instances {
@@ -432,6 +454,7 @@ impl TagCache {
     }
 }
 
+pub mod load_documents;
 pub mod tag_fields;
 pub mod tag_loader;
 pub mod kit_files;

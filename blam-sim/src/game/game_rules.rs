@@ -45,11 +45,6 @@ pub struct SimRules {
     /// older than its `object falloff` field multiplies by a function nothing
     /// fills in, so does not show.
     pub screen_object_falloff: bool,
-    /// Halo 3's and ODST's `submit_object_attachments` (Ares
-    /// `render_objects.cpp` 1793-1801): a lens flare attachment whose marker
-    /// is empty or `root` hangs once on node 0, whatever markers are named
-    /// `root`. Reach's keeps its markers named `root` first.
-    pub root_flare_on_node_zero: bool,
     /// How a gen3 bitmap's format and curve upload, where the game has its
     /// own table (Halo 4's); `None` goes by the format and the curve's sRGB.
     pub bitmap_texels: Option<fn(blam_tags::bitmap::BitmapFormat, blam_tags::bitmap::BitmapCurve) -> crate::bitmaps::bitmap_images::ImageTexels>,
@@ -93,7 +88,6 @@ impl SimRules {
         strip_terms: false,
         screen_effect_terms: false,
         screen_object_falloff: false,
-        root_flare_on_node_zero: false,
         bitmap_texels: None,
         luminance_as_red: false,
         render_method_dialect: blam_tags::render_method::dialect::RenderMethodDialect::Halo3,
@@ -215,7 +209,6 @@ pub const HALO3_SIM_RULES: SimRules = SimRules {
         lod_scaling: crate::effects::particles::LodScaling::Band,
         ..ParticleRules::DEFAULT
     },
-    root_flare_on_node_zero: true,
     // `effect_new_looping`'s `up`/`gravity` vectors, at the object's origin.
     effect_vectors: true,
     effect_vectors_at_origin: true,

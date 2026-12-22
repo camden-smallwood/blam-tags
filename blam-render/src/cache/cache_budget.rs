@@ -85,7 +85,6 @@ impl Owners {
     }
 
     /// Whether `owner` uses it.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn has(&self, owner: u64) -> bool {
         self.tabs.contains(&owner)
     }
@@ -306,7 +305,9 @@ impl ResourceCaches {
     /// End a frame: trim textures and meshes to the budget; the evictions
     /// of each.
     pub fn end_frame(&mut self) -> (u64, u64) {
-        trim_pair(&mut self.textures.store, &mut self.meshes.store, self.budget.limit_bytes)
+        let evicted = trim_pair(&mut self.textures.store, &mut self.meshes.store, self.budget.limit_bytes);
+        if evicted.1 > 0 { self.meshes.forget_evicted_models(); }
+        evicted
     }
 
     /// Note what every cache hands out from now on as `owner`'s, a tab's
@@ -333,12 +334,16 @@ impl ResourceCaches {
         // The kept texture groups hold their textures: let them all go
         // (the other tabs' are made again on their next frame).
         self.meshes.frame.texture_groups.clear();
-        Released {
+        self.meshes.frame.storage_groups = Default::default();
+        self.meshes.frame.shared_groups = Default::default();
+        let released = Released {
             textures: self.textures.release(owner),
             meshes: self.meshes.store.release(owner),
             stages: self.shaders.release(owner),
             pipelines: self.pipelines.release(owner),
-        }
+        };
+        self.meshes.forget_evicted_models();
+        released
     }
 
     /// How many entries each cache holds, for a test to compare against a

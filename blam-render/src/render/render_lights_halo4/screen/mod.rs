@@ -6,12 +6,12 @@
 //! Each light is the GL preview's `H4LitLight` (`h4::light_pass`): explicit
 //! shader 187 `gobo_specular` (artistic) or 204 `pointphysicallycorrect`
 //! (physically correct), technique by place (`MAKE_SS_LIGHT_TECHNIQUE`: spot
-//! 4, specular 8), its `tiny_position` pixel stage over the whole picture,
+//! 4, specular 8), its `tiny_position` pixel stage over a screen quad,
 //! `ps_screen_space_light_constants` from `RenderSSLightInternal`
 //! (`H4LitLight::constants`), added (`ONE, ONE`), or taken away where its
 //! colour is negative. The game bounds each with a stencilled volume
-//! (explicit 52); its falloff reaches zero inside it, so the whole picture is
-//! the same [inferred, as the GL preview's].
+//! (explicit 52). For the stock shaders below, scissor the quad outside the
+//! radial falloff. Other shaders retain the full-screen preview path.
 //!
 //! From H4-A's `Halo4DynamicLight` (`light_new_unattached`, M 0x140E5F960):
 //! physically correct unless the definition is Artistic; a spot by type
@@ -58,6 +58,7 @@
 
 
 pub mod object_view;
+mod bounds;
 
 use std::sync::Arc;
 
@@ -77,12 +78,16 @@ use blam_tags::math::matrix_math::Rows;
 use blam_tags::math::matrix_math::rows4_inverse;
 use blam_tags::math::matrix_math::rows_product;
 use blam_sim::render_methods::render_method_types::Gen3Value;
-use blam_sim::objects::object_lights_halo4::{GOBO_SPECULAR, H4LitLight, POINT_PHYSICALLY_CORRECT, gobo_rows};
+use blam_sim::objects::light_locations::LightSearch;
+use blam_sim::objects::object_lights_halo4::{GOBO_SPECULAR, H4LitLight, H4Relight, POINT_PHYSICALLY_CORRECT, gobo_rows};
+use blam_sim::objects::object_edits::ObjectEdit;
+use blam_sim::visibility::hidden_objects::HiddenObjects;
 use blam_shade::shader_compiler::material_shader_halo4::ExplicitStage;
 use blam_sim::tag_files::tag_loader::TagLoader;
 use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
 use crate::rasterizer::rasterizer_shader_definitions::StageSource;
 use blam_sim::render::render_view::View;
+use blam_sim::render::render_view::Mat4;
 use blam_sim::render::render_view::DepthConvention;
 use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
 use crate::render::views::render_player_view::BitmapSource;
@@ -103,6 +108,7 @@ use crate::render_methods::render_method_submit::EntryName;
 use crate::render_methods::render_method_submit::MaterialPasses;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render_methods::render_method_submit::VertexKind;
+use crate::render::render_lights_halo4::H4LightListing;
 use crate::render::render_stages::TargetRef;
 use blam_shade::hlsl::emit::{Backend, Stage, TranslateOptions, translate};
 use blam_shade::interface::WgpuInterface;
@@ -169,13 +175,66 @@ pub fn wgpu_pixel_to_relative_world(view_projection: &[[f32; 4]; 4], size: [u32;
 /// `wgpu_pixel_to_relative_world`, or with `turned` false the defect's
 /// unturned rows (`1 − 2y/h`): the gates' control only.
 pub fn pixel_to_relative_world(view_projection: &[[f32; 4]; 4], size: [u32; 2], origin: [f32; 3], turned: bool) -> Option<Rows<4>> {
+    Some(relative_world(&pixel_to_world(view_projection, size, turned)?, origin))
+}
+
+fn pixel_to_world(view_projection: &Mat4, size: [u32; 2], turned: bool) -> Option<Rows<4>> {
     let clip: Rows<4> = std::array::from_fn(|row| std::array::from_fn(|column| view_projection[column][row]));
     let [width, height] = size.map(|side| side.max(1) as f32);
     let rows = if turned { [0.0, 2.0 / height, 0.0, -1.0] } else { [0.0, -2.0 / height, 0.0, 1.0] };
     let pixel_to_ndc: Rows<4> = [[2.0 / width, 0.0, 0.0, -1.0], rows, [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    Some(rows_product(rows4_inverse(&clip)?, pixel_to_ndc))
+}
+
+fn relative_world(pixel_to_world: &Rows<4>, origin: [f32; 3]) -> Rows<4> {
     let [x, y, z] = origin;
     let translate: Rows<4> = [[1.0, 0.0, 0.0, -x], [0.0, 1.0, 0.0, -y], [0.0, 0.0, 1.0, -z], [0.0, 0.0, 0.0, 1.0]];
-    Some(rows_product(translate, rows_product(rows4_inverse(&clip)?, pixel_to_ndc)))
+    rows_product(translate, *pixel_to_world)
+}
+
+#[derive(Clone, Copy)]
+struct ScreenView {
+    view_projection: Mat4,
+    camera_to_world: [f32; 16],
+    normal_axis: [f32; 9],
+    pixel_to_world: Option<Rows<4>>,
+}
+
+impl ScreenView {
+    fn new(view: &View, turned: bool) -> Self {
+        let view_projection = view.view_projection();
+        let up = [view.view[0][1], view.view[1][1], view.view[2][1]];
+        let (_, camera_to_world) = camera_matrices(view.forward, up, view.position);
+        Self {
+            view_projection,
+            camera_to_world,
+            normal_axis: normal_axis(&camera_to_world),
+            pixel_to_world: pixel_to_world(&view_projection, view.size, turned),
+        }
+    }
+
+    fn for_draw(view: &View, turned: bool) -> Self {
+        if crate::render::render::frame_caches_off("campaign_h4_lights") {
+            return Self::new(view, turned);
+        }
+        // One most recent view for each orientation; gates can mix both in
+        // the same frame. No scene, light or exposure state is cached here.
+        thread_local! {
+            static VIEWS: [std::cell::Cell<Option<(View, ScreenView)>>; 2] =
+                const { [std::cell::Cell::new(None), std::cell::Cell::new(None)] };
+        }
+        VIEWS.with(|views| {
+            let slot = &views[usize::from(turned)];
+            if let Some((previous, prepared)) = slot.get()
+                && super::same_view(view, &previous)
+            {
+                return prepared;
+            }
+            let prepared = Self::new(view, turned);
+            slot.set(Some((*view, prepared)));
+            prepared
+        })
+    }
 }
 
 /// The lights' vertex stage: the screen quad's corner at `(2c.x − 1,
@@ -248,6 +307,7 @@ pub fn light_pixel_stage(shaders: &mut H4Shaders, reader: &TagLoader, index: usi
 }
 
 /// One Dynamic light as a material on the lights' screen quad.
+#[derive(Clone)]
 pub struct H4ScreenLight {
     pub light: H4LitLight,
     vertex: ShaderStage,
@@ -266,9 +326,18 @@ pub struct H4ScreenLight {
     /// An effect's cheap light's camera fades (`h4::lights::cheap_light_fade`),
     /// applied to its colour per view; `None` for every other light.
     fades: Option<[f32; 3]>,
-    /// A turning gear's attached light: how it shines at each scene time
-    /// (`attached_lights::H4TurningLight`); `None` keeps [`Self::light`].
-    relight: Option<blam_sim::objects::object_lights_halo4::H4Relight>,
+    /// How it shines at each scene time, for a light that changes; `None`
+    /// keeps [`Self::light`].
+    relight: Option<H4Relight>,
+    /// The object it is attached to, and the level's hidden objects: dark
+    /// while that one is among them. `None` for a structure's or flag's.
+    owner: Option<(u32, HiddenObjects)>,
+    /// Where the level looks for it: none for a light no cluster lists (a
+    /// cheap light, an effect's).
+    search: Option<LightSearch>,
+    /// Its place in the clusters' lists: dark while the view does not
+    /// collect it.
+    listing: H4LightListing,
 }
 
 impl H4ScreenLight {
@@ -280,7 +349,26 @@ impl H4ScreenLight {
         let vertex = light_vertex_stage();
         let subtract = !light.color.iter().any(|channel| *channel > 0.0);
         let pass = PassRef { vertex: vertex.id(), fragment: Some(fragment.id()), layout: screen_quad_layout().id(), interface: Some(interface.clone()), state: light_state(subtract) };
-        Ok(Self { light, vertex, fragment, pass, interface, exposure: Arc::new(H4Exposure::preview()), gobo: None, shadow: None, unturned: Arc::default(), fades: None, relight: None })
+        Ok(Self::of_stages(light, vertex, fragment, pass, interface))
+    }
+
+    fn of_stages(light: H4LitLight, vertex: ShaderStage, fragment: ShaderStage, pass: PassRef, interface: Arc<WgpuInterface>) -> Self {
+        Self {
+            light,
+            vertex,
+            fragment,
+            pass,
+            interface,
+            exposure: Arc::new(H4Exposure::preview()),
+            gobo: None,
+            shadow: None,
+            unturned: Arc::default(),
+            fades: None,
+            relight: None,
+            owner: None,
+            search: None,
+            listing: H4LightListing::default(),
+        }
     }
 
     /// A light with stand-in stages and no interface (no kit): for tests of
@@ -295,7 +383,7 @@ impl H4ScreenLight {
         };
         let interface = Arc::new(WgpuInterface::default());
         let pass = PassRef { vertex: vertex.id(), fragment: Some(fragment.id()), layout: screen_quad_layout().id(), interface: Some(interface.clone()), state: light_state(false) };
-        Self { light, vertex, fragment, pass, interface, exposure: Arc::new(H4Exposure::preview()), gobo: None, shadow: None, unturned: Arc::default(), fades: None, relight: None }
+        Self::of_stages(light, vertex, fragment, pass, interface)
     }
 
     /// The light reading `shadow`'s map (its technique must carry the
@@ -343,20 +431,79 @@ impl H4ScreenLight {
         self
     }
 
-    /// A turning gear's attached light, shining at each scene time as
-    /// `relight` gives it (dark where it gives none).
+    /// A light that changes, shining at each scene time as `relight` gives
+    /// it (dark where it gives none); with none, as it is.
     #[must_use]
-    pub fn with_relight(mut self, relight: blam_sim::objects::object_lights_halo4::H4Relight) -> Self {
-        self.relight = Some(relight);
+    pub fn with_relight(mut self, relight: Option<H4Relight>) -> Self {
+        self.relight = relight;
         self
     }
 
-    /// The light as `view` draws it at scene time `time`: a turning gear's
+    /// The light of `object` (none: of no object), dark while `hidden` (the
+    /// level's hidden objects) has it.
+    #[must_use]
+    pub fn with_owner(mut self, object: Option<u32>, hidden: &HiddenObjects) -> Self {
+        self.owner = object.map(|object| (object, hidden.clone()));
+        self
+    }
+
+    /// The object it goes with, if any.
+    pub fn owner(&self) -> Option<u32> {
+        self.owner.as_ref().map(|(object, _)| *object)
+    }
+
+    /// The light the level looks for by `search`, dark while its view does
+    /// not collect `listing`.
+    #[must_use]
+    pub fn listed(mut self, search: Option<LightSearch>, listing: H4LightListing) -> Self {
+        self.search = search;
+        self.listing = listing;
+        self
+    }
+
+    /// Where the level looks for it now; none for a light no cluster lists.
+    pub fn search(&self) -> Option<LightSearch> {
+        self.search
+    }
+
+    /// Its place in the clusters' lists.
+    pub fn listing(&self) -> &H4LightListing {
+        &self.listing
+    }
+
+    /// The light after `edit` of its object: moved with it (a turning
+    /// gear's at every time), or dark for good. The caller lists it where it
+    /// now is ([`Self::listed`]).
+    #[must_use]
+    pub fn edited(&self, edit: ObjectEdit) -> Self {
+        let mut out = self.clone();
+        match edit {
+            ObjectEdit::Moved(by) => {
+                out.light = self.light.moved(&by);
+                out.search = self.search.map(|search| search.moved(&by));
+                if let Some(relight) = self.relight.clone() {
+                    out.relight = Some(H4Relight::new(move |time| relight.at(time).map(|light| light.moved(&by))));
+                }
+            }
+            ObjectEdit::Gone => {
+                out.light.color = [0.0; 3];
+                out.relight = None;
+                out.search = None;
+            }
+        }
+        out
+    }
+
+    /// The light as `view` draws it at scene time `time`: a changing one
     /// as it shines then (dark: no colour), an effect cheap light's colour
-    /// faded by its distance from the camera.
+    /// faded by its distance from the camera, a hidden object's dark, as is
+    /// one the view does not collect.
     pub fn light_for(&self, eye: [f32; 3], time: f32) -> H4LitLight {
+        if self.owner.as_ref().is_some_and(|(object, hidden)| hidden.hides(*object)) || !self.listing.draws() {
+            return H4LitLight { color: [0.0; 3], ..self.light.clone() };
+        }
         let mut light = match &self.relight {
-            Some(relight) => relight(time).unwrap_or_else(|| H4LitLight { color: [0.0; 3], ..self.light.clone() }),
+            Some(relight) => relight.at(time).unwrap_or_else(|| H4LitLight { color: [0.0; 3], ..self.light.clone() }),
             None => self.light.clone(),
         };
         if let Some(fades) = self.fades {
@@ -384,13 +531,12 @@ impl H4ScreenLight {
     fn block(&self, view: &View, time: f32) -> Vec<u8> {
         let Some(block) = self.interface.block.as_ref() else { return Vec::new() };
         let mut bytes = vec![0u8; block.size as usize];
-        let vp = view.view_projection();
-        let row = |r: usize| [view.view[0][r], view.view[1][r], view.view[2][r]];
-        let (_, camera_to_world) = camera_matrices(view.forward, row(1), view.position);
         let exposure = self.exposure.dark_exposure();
         let turned = !self.unturned.load(std::sync::atomic::Ordering::Relaxed);
+        let prepared = ScreenView::for_draw(view, turned);
         let light = self.light_for(view.position, time);
-        let constants = pixel_to_relative_world(&vp, view.size, light.position, turned).map(|matrix| {
+        let constants = prepared.pixel_to_world.as_ref().map(|matrix| {
+            let matrix = relative_world(matrix, light.position);
             let mut constants = light.constants(&matrix, view.position, exposure);
             if let Some(gobo) = &self.gobo {
                 constants[7..10].copy_from_slice(&gobo.rows);
@@ -419,10 +565,10 @@ impl H4ScreenLight {
                         write_member(&mut bytes, member, &MemberValue::Value(Gen3Value::Floats(shadow.info)));
                     }
                 }
-                "ps_worldspace_normal_axis" => write_mat3(&mut bytes, member, &normal_axis(&camera_to_world)),
-                "vs_view_camera_to_world_matrix" | "ps_camera_to_world_matrix" => write_member(&mut bytes, member, &MemberValue::Matrix(camera_to_world)),
+                "ps_worldspace_normal_axis" => write_mat3(&mut bytes, member, &prepared.normal_axis),
+                "vs_view_camera_to_world_matrix" | "ps_camera_to_world_matrix" => write_member(&mut bytes, member, &MemberValue::Matrix(prepared.camera_to_world)),
                 "vs_view_view_projection_matrix" => {
-                    let flat: [f32; 16] = std::array::from_fn(|i| vp[i / 4][i % 4]);
+                    let flat: [f32; 16] = std::array::from_fn(|i| prepared.view_projection[i / 4][i % 4]);
                     write_member(&mut bytes, member, &MemberValue::Matrix(flat));
                 }
                 "ps_material_blend_constant" => write_member(
@@ -441,7 +587,56 @@ impl H4ScreenLight {
     }
 }
 
+/// Only these translated shaders are known to contribute zero beyond the
+/// cutoff in register 5. Check the final compiled source identity, not the
+/// tag path or layout: an edited include may change the light equation.
+/// Columns are Halo 4 and H2AMP, rows are techniques 0, 4, 8, 12. Changes
+/// to translation or ShaderId hashing fall back to full coverage. Inspect
+/// the shaders before updating with the identities printed by the test.
+fn bounded_light_shader(physical: bool, id: ShaderId) -> bool {
+    const ARTISTIC: [[u64; 2]; 4] = [
+        [0xf3fc_c65b_1bc4_b482, 0x3659_dc95_c85c_07d3],
+        [0x202d_6bda_f2ca_f214, 0xdb96_8b70_c89d_8356],
+        [0x66e7_e5e1_6d3e_df28, 0x4e46_3aac_11e3_2e96],
+        [0xf0df_66cb_ea50_dfd6, 0x64b5_3872_3d94_f334],
+    ];
+    const PHYSICAL: [[u64; 2]; 4] = [
+        [0xfc0c_26ce_27df_00be, 0xe871_561d_53f6_87ce],
+        [0xf249_4abb_0282_9c2c, 0x0deb_a334_c05b_0fdd],
+        [0x3862_94c0_25e9_c177, 0x5d6e_4c72_dd48_1878],
+        [0x91a4_e6e0_775a_746a, 0x8625_2445_6483_0ca2],
+    ];
+    let known = if physical { &PHYSICAL } else { &ARTISTIC };
+    known.as_flattened().contains(&id.0)
+}
+
 impl MaterialPasses for H4ScreenLight {
+    fn screen_scissor(&self, draw: &DrawContext<'_>, uniforms: &[u8]) -> Option<[u32; 4]> {
+        // Project the very matrix and attenuation coefficients used by the
+        // fragment shader. Projected gobos and shadows use additional
+        // coordinates; leave those on the unrestricted path.
+        if crate::render::render::frame_caches_off("campaign_light_bounds")
+            || self.gobo.is_some() || self.shadow.is_some()
+            || draw.view.depth != DepthConvention::Direct
+            || !bounded_light_shader(self.light.physical, draw.pass.fragment?)
+            || !uniforms.as_chunks::<4>().0.iter().all(|&v| f32::from_le_bytes(v).is_finite())
+        {
+            return None;
+        }
+        let member = self.interface.block.as_ref()?.members.iter()
+            .find(|m| m.name == "ps_screen_space_light_constants")?;
+        if member.count < 6 || member.stride != 16 { return None; }
+        let start = member.offset as usize;
+        let constants = uniforms.get(start..start + 96)?;
+        let value = |i: usize| f32::from_le_bytes(constants[4*i..4*i+4].try_into().unwrap());
+        let matrix = std::array::from_fn(|i| std::array::from_fn(|j| value(j*4+i)));
+        let radius = if self.light.physical { value(20) } else {
+            if value(21) >= 0.0 { return None; }
+            -value(20) / value(21)
+        };
+        bounds::project(matrix, radius, draw.view.size)
+    }
+
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         let _ = vertex;
         (entry == LIGHT).then(|| self.pass.clone())
@@ -489,13 +684,52 @@ impl MaterialPasses for H4ScreenLight {
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
+        if !crate::render::render::frame_caches_off("campaign_h4_lights") {
+            return if id == self.pass.vertex {
+                Some(self.vertex.clone())
+            } else {
+                (Some(id) == self.pass.fragment).then(|| self.fragment.clone())
+            };
+        }
         [&self.vertex, &self.fragment].into_iter().find(|stage| stage.id() == id).cloned()
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::render::render_visibility_publish::HidingProbe;
+
+    #[test]
+    fn level_light_stage_identity_includes_the_translated_shader_body() {
+        use blam_tags::game::GameId;
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            let Some(root) = blam_tags::test_kits::game_kit_tags(game) else { continue };
+            let source = blam_tags::tag_file_backends::TagSource::LooseFolder {
+                root, game: Some(game), definitions_root: blam_tags::test_kits::definitions_root(),
+            };
+            let host = crate::host::test_host();
+            let mut shaders = H4Shaders::new(&host, &source);
+            let reader = crate::host::loader(&host, &source);
+            for index in [GOBO_SPECULAR, POINT_PHYSICALLY_CORRECT] {
+                for technique in [0, 4, 8, 12] {
+                    let (mut fragment, _) = light_pixel_stage(&mut shaders, &reader, index, technique).unwrap();
+                    let id = fragment.id();
+                    println!("{game:?} explicit {index} technique {technique}: {:#018x}", id.0);
+                    // A changed translation leaves the kit's own shader out
+                    // of the table, and every light draws full screen.
+                    assert!(
+                        bounded_light_shader(index == POINT_PHYSICALLY_CORRECT, id),
+                        "{game:?} explicit {index} technique {technique}: {:#018x} is not in the table", id.0
+                    );
+                    let StageSource::Glsl { source, .. } = &mut fragment.source else { panic!("translated GLSL") };
+                    *source = format!("{source}\n// changed source").into();
+                    assert_ne!(fragment.id(), id);
+                    assert!(!bounded_light_shader(index == POINT_PHYSICALLY_CORRECT, fragment.id()));
+                }
+            }
+        }
+    }
 
     /// An effect cheap light's colour fades per view by its distance from
     /// the camera; the control: the same light without fades keeps its
@@ -511,21 +745,90 @@ mod tests {
         assert_eq!(plain.light_for([12.0, 0.0, 0.0], 0.0).color, [2.0, 1.0, 0.5], "the control");
     }
 
-    /// A turning gear's attached light shines as its relight gives it at
-    /// each scene time, and is dark where it gives none; the control: the
-    /// same light without a relight keeps its built colour at every time.
+    /// A light that changes shines as its relight gives it at each scene
+    /// time, and is dark where it gives none; the control: the same light
+    /// without a relight keeps its built colour at every time.
     #[test]
-    fn a_turning_gears_light_follows_the_clock() {
+    fn a_changing_light_follows_the_clock() {
         let lit = H4LitLight { physical: false, spot: false, specular: 0.0, diffuse: 1.0, position: [0.0; 3], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], color: [2.0, 1.0, 0.5], start: 1.0, end: 5.0, outer: 6.3, inner: 6.3 };
         let shining = lit.clone();
-        let relight: blam_sim::objects::object_lights_halo4::H4Relight =
-            Arc::new(move |time: f32| (time < 1.0).then(|| H4LitLight { color: shining.color.map(|c| c * time), ..shining.clone() }));
-        let turning = H4ScreenLight::for_tests(lit.clone()).with_relight(relight);
-        assert_eq!(turning.light_for([0.0; 3], 0.5).color, [1.0, 0.5, 0.25]);
-        assert_eq!(turning.light_for([0.0; 3], 2.0).color, [0.0; 3], "dark where it gives none");
+        let relight = H4Relight::new(move |time| (time < 1.0).then(|| H4LitLight { color: shining.color.map(|c| c * time), ..shining.clone() }));
+        let changing = H4ScreenLight::for_tests(lit.clone()).with_relight(Some(relight));
+        assert_eq!(changing.light_for([0.0; 3], 0.5).color, [1.0, 0.5, 0.25]);
+        assert_eq!(changing.light_for([0.0; 3], 2.0).color, [0.0; 3], "dark where it gives none");
         let still = H4ScreenLight::for_tests(lit);
         assert_eq!(still.light_for([0.0; 3], 0.5).color, still.light_for([0.0; 3], 2.0).color, "the control");
         assert_eq!(still.light_for([0.0; 3], 2.0).color, [2.0, 1.0, 0.5]);
+    }
+
+    /// A light of object 0 and one of object 1.
+    pub(crate) fn hiding_probe(hidden: &HiddenObjects) -> HidingProbe {
+        let lit = H4LitLight { physical: false, spot: false, specular: 0.0, diffuse: 1.0, position: [0.0; 3], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], color: [1.0; 3], start: 1.0, end: 5.0, outer: 6.3, inner: 6.3 };
+        let lights = [0, 1].map(|object| H4ScreenLight::for_tests(lit.clone()).with_owner(Some(object), hidden));
+        HidingProbe::new("screen-space lights", move |_| {
+            (0u32..).zip(&lights).filter(|(_, light)| light.light_for([0.0; 3], 0.0).color != [0.0; 3]).map(|(object, _)| object).collect()
+        })
+    }
+
+    /// An attached light goes dark with its object, an effect's with its
+    /// host's; a flag's effect (no object) shines on.
+    #[test]
+    fn a_hidden_objects_light_is_dark() {
+        let lit = H4LitLight { physical: false, spot: false, specular: 0.0, diffuse: 1.0, position: [0.0; 3], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], color: [2.0, 1.0, 0.5], start: 1.0, end: 5.0, outer: 6.3, inner: 6.3 };
+        let hidden = HiddenObjects::default();
+        let light = |object| H4ScreenLight::for_tests(lit.clone()).with_owner(object, &hidden);
+        let (lamp, crate_light, flag) = (light(Some(3)), light(Some(4)), light(None));
+        assert_eq!(lamp.light_for([0.0; 3], 0.0).color, lit.color);
+        hidden.set(std::collections::HashSet::from([3]));
+        assert_eq!(lamp.light_for([0.0; 3], 0.0).color, [0.0; 3]);
+        assert_eq!(crate_light.light_for([0.0; 3], 0.0).color, lit.color);
+        assert_eq!(flag.light_for([0.0; 3], 0.0).color, lit.color);
+        hidden.set(std::collections::HashSet::new());
+        assert_eq!(lamp.light_for([0.0; 3], 0.0).color, lit.color, "shown again");
+    }
+
+    /// An object's light goes where an edit put the object, a turning
+    /// gear's at every time; one whose object is gone is dark. The loaded
+    /// light stays (the control).
+    #[test]
+    fn an_edited_objects_light_follows_it() {
+        use blam_sim::objects::object_edits::ObjectMove;
+        let lit = H4LitLight { physical: false, spot: true, specular: 0.0, diffuse: 1.0, position: [0.0, 1.0, 0.0], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], color: [2.0, 1.0, 0.5], start: 1.0, end: 5.0, outer: 1.0, inner: 0.5 };
+        let still = H4ScreenLight::for_tests(lit.clone()).with_owner(Some(3), &HiddenObjects::default());
+        let shining = lit.clone();
+        let turning = still.clone().with_relight(Some(H4Relight::new(move |time| Some(H4LitLight { position: [time, 0.0, 0.0], ..shining.clone() }))));
+        // A quarter turn about +z, then 10 along +x.
+        let turned = ObjectEdit::Moved(ObjectMove([0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 10.0, 0.0, 0.0]));
+        let moved = still.edited(turned).light_for([0.0; 3], 0.0);
+        assert_eq!((moved.position, moved.forward, moved.up), ([9.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]));
+        assert_eq!((moved.color, moved.end), (lit.color, lit.end), "its light is its tag's");
+        assert_eq!(turning.edited(turned).light_for([0.0; 3], 2.0).position, [10.0, 2.0, 0.0]);
+        assert_eq!(turning.edited(ObjectEdit::Gone).light_for([0.0; 3], 2.0).color, [0.0; 3]);
+        assert_eq!(still.light_for([0.0; 3], 0.0), lit, "control");
+    }
+
+    /// A light only an unwalked cluster lists is dark; with every cluster
+    /// shown both shine. The control: a cheap light, which no cluster lists,
+    /// always does. An edited light is looked for where it went, and one
+    /// whose object is gone nowhere.
+    #[test]
+    fn a_light_the_view_does_not_collect_is_dark() {
+        use blam_sim::objects::object_edits::ObjectMove;
+        use blam_tags::math::real_math::BoundingSphere;
+        let lit = H4LitLight { physical: false, spot: false, specular: 0.0, diffuse: 1.0, position: [0.0; 3], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], color: [2.0, 1.0, 0.5], start: 1.0, end: 5.0, outer: 6.3, inner: 6.3 };
+        let search = LightSearch { point: [0.0; 3], bounds: BoundingSphere { center: [0.0; 3], radius: 5.0 }, falls_back: true, owner: None, end: None };
+        let lists = crate::render::render_lights_halo4::lists_for_tests(2);
+        let light = |index| H4ScreenLight::for_tests(lit.clone()).listed(Some(search), H4LightListing::new(&lists, index));
+        let (near, far, cheap) = (light(0), light(1), H4ScreenLight::for_tests(lit.clone()));
+        let colors = || [&near, &far, &cheap].map(|light| light.light_for([0.0; 3], 0.0).color);
+        assert_eq!(colors(), [lit.color; 3], "no walk yet");
+        lists.collect(Some(&[(0, 0)]), &|_, _| true);
+        assert_eq!(colors(), [lit.color, [0.0; 3], lit.color]);
+        lists.collect(None, &|_, _| true);
+        assert_eq!(colors(), [lit.color; 3], "every cluster shown");
+        let by = ObjectMove([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 10.0, 0.0, 0.0]);
+        assert_eq!(near.edited(ObjectEdit::Moved(by)).search().map(|search| search.point), Some([10.0, 0.0, 0.0]));
+        assert_eq!(near.edited(ObjectEdit::Gone).search(), None);
     }
 
 

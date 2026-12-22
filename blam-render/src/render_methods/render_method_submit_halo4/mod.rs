@@ -46,12 +46,12 @@
 //!   patch is applied to the wgpu text.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::rasterizer::rasterizer_shader_definitions_halo4::{H4Shaders, H4Vertex};
 use crate::render_methods::render_method_submit_reach::reads_transparent_globals;
-use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::objects::object_functions::FunctionValues;
+use blam_tags::game::GameId;
 use blam_tags::render_method::AlphaBlendMode;
 use crate::render_methods::render_method_submit::Gen3Material;
 use blam_sim::render_methods::render_method_types::Gen3Value;
@@ -60,7 +60,7 @@ use blam_sim::render_methods::material_submit_halo4::{DrawnObject, H4Draw, blend
 use crate::rasterizer::rasterizer_shader_definitions::{ShaderCache, ShaderStage, StageSource};
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_view::DepthConvention;
-use crate::render_methods::render_method_submit::{BoundTexture, Halo3LevelObjectState, MemberValue, camera_matrices, material_texture, node_rows, pass_state, patch_stage, sampler_groups, write_member};
+use crate::render_methods::render_method_submit::{BoundTexture, Halo3LevelObjectState, MemberValue, bound_texture, camera_matrices, node_rows, pass_state, patch_stage, sampler_groups, visit_frame_images, write_member};
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::ShaderId;
 use crate::render_methods::render_method_submit::{MaterialTexture, SortLayer};
@@ -68,7 +68,7 @@ use crate::rasterizer::rasterizer_vertex_definitions::{VertexFormat, VertexLayou
 use crate::render::render_instance::{Instance, InstanceLighting};
 use crate::render_methods::render_method_submit::{DrawContext, EntryName, MaterialPasses, PassRef, VertexKind};
 use blam_shade::hlsl::emit::Stage;
-use blam_shade::interface::{TextureKind as InterfaceTextureKind, UniformBlock, UniformMember, ValueType, WgpuInterface};
+use blam_shade::interface::{TextureBinding, TextureKind as InterfaceTextureKind, UniformBlock, UniformMember, ValueType, WgpuInterface};
 
 pub use crate::render_methods::render_method_submit::{ALBEDO, ALBEDO_TARGET, NORMAL_TARGET};
 
@@ -76,9 +76,11 @@ mod shader;
 pub use shader::{H4Shader, LazyProgram};
 mod resolve;
 pub use resolve::{H4ResolveCaches, resolve_h4_material, resolve_h4_water_material};
-pub(crate) use resolve::resolve_h4_shadow_policy_material;
+pub(crate) use resolve::{resolve_h4_read_material, resolve_h4_shadow_policy_material};
 mod effect;
 pub use effect::{H4EffectMaterial, resolve_h4_effect_material};
+mod packed;
+use packed::PackedLevelUniforms;
 #[cfg(test)]
 mod resolve_tests;
 
@@ -91,6 +93,13 @@ impl Gen3Material {
     /// Halo 4's, while the material is still its reader's alone.
     pub fn h4_mut(&mut self) -> Option<&mut blam_sim::render_methods::material_submit_halo4::H4Submit> {
         self.extension_mut()?.as_any_mut().downcast_mut()
+    }
+
+    /// Whether its parts draw in the albedo pass alone
+    /// (`H4Submit::draws_albedo_only`), through an `albedo` entry that lights
+    /// the surface itself and writes packed RGBk.
+    pub fn draws_albedo_only(&self) -> bool {
+        !self.decal && self.h4().is_some_and(|submit| submit.draws_albedo_only())
     }
 }
 
@@ -178,9 +187,8 @@ pub const AS_DECAL_TECHNIQUE: &str = "single_pass_as_decal";
 /// colour writes 7 (RGB) on target 0 and 3 (red and green: the encoded
 /// normal) on target 1, so the G-buffer's alpha keeps what the albedo pass
 /// wrote. The part's material submit sets its own `alpha blend mode`. The
-/// as-decal draw sets no stencil (`render_instance_mesh_part` skips the fade
-/// byte for it), so none is tested or written. Cull follows the material, as
-/// [`albedo_decal_state`]'s.
+/// stencil is the part's fade byte ([`part_stencil_reference`]), none here.
+/// Cull follows the material, as [`albedo_decal_state`]'s.
 pub fn albedo_as_decal_state(blend: AlphaBlendMode, two_sided: bool) -> crate::rasterizer::rasterizer_states::PassState {
     use crate::rasterizer::rasterizer_states::{BlendKey, CullKey};
     let key = if blend == AlphaBlendMode::Opaque { BlendKey::NONE } else { pass_state(LIT, blend, two_sided).blend[0] };
@@ -231,7 +239,7 @@ pub(crate) const SHADOWED_TRANSPARENT_TECHNIQUES: [&str; 3] = [
 /// writes 7 (RGB) on target 0, the light buffer the static lighting set up
 /// (`setup_targets_static_lighting`), so its alpha keeps what the static
 /// lighting wrote. The part's material submit sets its own `alpha blend
-/// mode`; cull follows the material, as [`albedo_as_decal_state`]'s.
+/// mode`; stencil and cull as [`albedo_as_decal_state`]'s.
 pub fn shadowed_transparent_state(blend: AlphaBlendMode, two_sided: bool) -> crate::rasterizer::rasterizer_states::PassState {
     use crate::rasterizer::rasterizer_states::{BlendKey, CullKey};
     let key = if blend == AlphaBlendMode::Opaque { BlendKey::NONE } else { pass_state(LIT, blend, two_sided).blend[0] };
@@ -242,6 +250,48 @@ pub fn shadowed_transparent_state(blend: AlphaBlendMode, two_sided: bool) -> cra
         cull: if two_sided { CullKey::NONE } else { CullKey::BACK },
         write_mask: [rgb, 0, 0, 0],
         ..crate::rasterizer::rasterizer_states::PassState::default()
+    }
+}
+
+/// The reference a whole object part queued on the transparency lists draws
+/// under: high bits 0x20, which the scenario decals skip (their stencil
+/// mode 10, `effects::decals_halo4`).
+pub const QUEUED_OBJECT_STENCIL_REFERENCE: u32 = 0x2F;
+
+/// The stencil reference a whole part draws `entry` under, where the engine
+/// gives it other than the albedo stage's: `set_fade_byte(fade, high bits,
+/// inverted)` (Halo 4 Sapien 0x140C96220, H2AMP Sapien 0x140C9A8B0) sets
+/// mode 16 at `high bits | fade >> 4`. `None`: no fade byte is set, or the
+/// stage's own ([`ALBEDO_STENCIL_REFERENCE`]).
+///
+/// - In the albedo pass only an instance's single-pass part takes the high
+///   bits 0xA0, which the single-pass composite moves into the light (Halo 4
+///   Sapien 0x140C31D40, H2AMP Sapien 0x140C3AA40). A cluster's part draws
+///   under the 0 set before the cluster loop (0x140C30D50, 0x140C39A50), and
+///   an object's under its own 0 (0x140C7D150, 0x140C7B7C0), which it keeps
+///   in the lighting and the forward spots.
+/// - A queued part, sorted, as a decal or under the shadow mask, takes 0x20
+///   from an object in both games (0x140C7E500, 0x140C7CB70). An instance's
+///   sets no fade byte in Halo 4 (0x140C31D40 skips it, and 0x140C961D0
+///   leaves mode 0); in H2AMP it takes 0xA0 when sorted, under the shadow
+///   mask or from a single-pass material, else 0.
+///
+/// A fading part keeps the high bits, its own byte's high nibble in the low
+/// ones.
+///
+/// [`ALBEDO_STENCIL_REFERENCE`]: crate::decorators::decorators_halo4::ALBEDO_STENCIL_REFERENCE
+pub fn part_stencil_reference(game: GameId, entry: EntryName, vertex: H4Vertex, single_pass: bool) -> Option<u32> {
+    use crate::decorators::decorators_halo4::{ALBEDO_STENCIL_REFERENCE, DECORATOR_STENCIL_REFERENCE};
+    use crate::render::views::render_player_view_halo4::{STATIC_LIGHTING, TRANSPARENT};
+    let queued = [TRANSPARENT, ALBEDO_AS_DECAL, SHADOWED_TRANSPARENT].contains(&entry);
+    match vertex {
+        H4Vertex::Skinned if queued => Some(QUEUED_OBJECT_STENCIL_REFERENCE),
+        H4Vertex::Skinned if [STATIC_LIGHTING, SPOTLIGHT].contains(&entry) => Some(ALBEDO_STENCIL_REFERENCE),
+        H4Vertex::Rigid if entry == ALBEDO && single_pass => Some(DECORATOR_STENCIL_REFERENCE),
+        H4Vertex::Rigid if queued && game == GameId::Halo2Amp => {
+            Some(if single_pass || entry != ALBEDO_AS_DECAL { DECORATOR_STENCIL_REFERENCE } else { ALBEDO_STENCIL_REFERENCE })
+        }
+        H4Vertex::World | H4Vertex::Rigid | H4Vertex::Skinned => None,
     }
 }
 
@@ -580,6 +630,9 @@ pub fn h4_entries(gen3: &Gen3Material, has: &mut dyn FnMut(&str) -> bool) -> Res
     if gen3.decal {
         return Ok(vec![(ALBEDO_DECAL, "_default")]);
     }
+    if gen3.draws_albedo_only() {
+        return Ok(vec![(ALBEDO, "albedo")]);
+    }
     let opaque = gen3.blend == AlphaBlendMode::Opaque;
     let mut entries = Vec::new();
     if gen3.albedo.is_some() && opaque {
@@ -665,7 +718,8 @@ pub trait H4LevelGlobals: Send + Sync {
     }
 }
 
-#[derive(Debug, Clone)]
+type CachedSubmitConstants = ((u32, bool), Arc<Gen3Values>);
+
 struct EntryPass {
     entry: EntryName,
     vertex: VertexKind,
@@ -673,11 +727,102 @@ struct EntryPass {
     draw: H4Draw,
     pass: PassRef,
     interface: Arc<WgpuInterface>,
+    uniform_reads: OnceLock<UniformReads>,
+    /// Last exact clock/fog pair for draws without object functions or
+    /// change colours. View and instance globals are resolved separately.
+    submit_constants: Mutex<Option<CachedSubmitConstants>>,
+    texture_plan: OnceLock<TexturePlan>,
+    own_textures: GenerationMemo<(), Arc<[BoundTexture]>>,
+    /// The reference it draws under in place of the stage's
+    /// ([`part_stencil_reference`]).
+    stencil_reference: Option<u32>,
+}
+
+impl EntryPass {
+    fn new(entry: EntryName, vertex: VertexKind, pass: PassRef, interface: Arc<WgpuInterface>) -> Self {
+        Self {
+            entry, vertex, draw: submit_draw(entry), pass, interface,
+            stencil_reference: None,
+            uniform_reads: OnceLock::new(),
+            submit_constants: Mutex::new(None),
+            texture_plan: OnceLock::new(),
+            own_textures: GenerationMemo::default(),
+        }
+    }
+}
+
+struct UniformReads {
+    projection: bool,
+    camera_to_world: bool,
+    nodes: bool,
+    change_colors: bool,
+    object_functions: bool,
+    lod_biases: Vec<Option<f32>>,
+    packed: Option<PackedLevelUniforms>,
+}
+
+impl UniformReads {
+    fn new(block: &UniformBlock, material: &H4Material) -> Self {
+        let reads = |names: &[&str]| block.members.iter().any(|member| names.contains(&member.name.as_str()));
+        Self {
+            projection: reads(&["vs_view_view_projection_matrix"]),
+            camera_to_world: reads(&["vs_view_camera_to_world_matrix", "ps_camera_to_world_matrix", "ps_worldspace_normal_axis"]),
+            nodes: reads(&["vs_model_skinning_matrices"]),
+            change_colors: reads(&["ps_material_object_parameters"]),
+            object_functions: material.gen3.h4().is_some_and(|submit| submit.inputs().next().is_some()),
+            lod_biases: block.members.iter().map(|member| member.name.strip_suffix(LOD_BIAS_SUFFIX).map(|name| material.lod_bias(name))).collect(),
+            packed: PackedLevelUniforms::new(block),
+        }
+    }
+}
+
+struct TexturePlan {
+    bindings: Vec<PlannedBinding>,
+    slots: usize,
+    depth: Vec<usize>,
+}
+
+struct PlannedBinding {
+    index: usize,
+    slot: usize,
+    real: bool,
+    dynamic_cube: bool,
+    reads_frame: bool,
+}
+
+impl TexturePlan {
+    fn new(interface: &WgpuInterface, gen3: &Gen3Material) -> Self {
+        let mut order: Vec<_> = (0..interface.textures.len()).collect();
+        order.sort_by_key(|&index| interface.textures[index].binding);
+        let mut slots = HashMap::new();
+        let mut depth = Vec::new();
+        let bindings = order.into_iter().enumerate().map(|(position, index)| {
+            let binding = &interface.textures[index];
+            let name = binding.name.as_str();
+            let own = gen3.textures.iter().find(|texture| texture.uniform == name);
+            let target = matches!(name, "albedo_texture" | "ps_view_albedo" | "normal_texture" | "ps_view_normal");
+            let next_slot = slots.len();
+            let slot = *slots.entry(binding.sampler_slot).or_insert(next_slot);
+            if name.starts_with("psDepthSampler") && binding.kind == InterfaceTextureKind::D2 {
+                depth.push(position);
+            }
+            PlannedBinding {
+                index, slot,
+                real: own.is_some() || target,
+                dynamic_cube: gen3.h4().is_some_and(|submit| submit.takes_dynamic_cubemap(name)),
+                // `material_texture` ignores a chosen index if there is no
+                // actual image at that index, and for frame targets.
+                reads_frame: !target && own.is_some_and(|texture| !texture.frames.is_empty()),
+            }
+        }).collect();
+        Self { bindings, slots: slots.len(), depth }
+    }
 }
 
 /// A Halo 4 material drawn by the wgpu renderer, with the GL preview's
 /// resolved material (bake, maps, per-draw functions).
 pub struct H4Material {
+    names: OnceLock<Vec<String>>,
     gen3: Arc<Gen3Material>,
     passes: Vec<EntryPass>,
     stages: Vec<ShaderStage>,
@@ -809,17 +954,26 @@ impl H4Material {
                 // Structure and objects laid over decorator-stamped albedo
                 // clear the decorator bit, so stage 12 composites only
                 // decorators still in view (H4-C, notes-h4-b-halo4.md).
-                if entry == ALBEDO && !gen3.decorator {
+                let stencil_reference = part_stencil_reference(shaders.game(), entry, vertex, gen3.h4().is_some_and(|submit| submit.is_single_pass()));
+                if (entry == ALBEDO && !gen3.decorator) || stencil_reference.is_some() {
                     state.stencil = crate::decorators::decorators_halo4::albedo_stencil();
                 }
                 let pass = PassRef { vertex: vertex_id, fragment, layout: layout.id(), interface: Some(interface.clone()), state };
-                passes.push(EntryPass { entry, vertex: vertex_kind(vertex), draw: submit_draw(entry), pass, interface });
+                passes.push(EntryPass { stencil_reference, ..EntryPass::new(entry, vertex_kind(vertex), pass, interface) });
                 if !entries.iter().any(|(known, _): &(EntryName, String)| *known == entry) {
                     entries.push((entry, technique.to_owned()));
                 }
             }
         }
-        Ok(Self { gen3, passes, stages, object: Mutex::new(None), level: Mutex::new(None), node_maps: Mutex::new(None), sky_follow: Mutex::new(None), devices: Mutex::new(None), level_objects: Mutex::new(None), entries, hologram: false, bound: GenerationMemo::default() })
+        Ok(Self { names: OnceLock::new(), gen3, passes, stages, object: Mutex::new(None), level: Mutex::new(None), node_maps: Mutex::new(None), sky_follow: Mutex::new(None), devices: Mutex::new(None), level_objects: Mutex::new(None), entries, hologram: false, bound: GenerationMemo::default() })
+    }
+
+    /// A level part of a material that [draws in the albedo pass
+    /// alone](Gen3Material::draws_albedo_only): packed RGBk from `albedo`, no
+    /// static redraw. Only an instance's part is stamped for the single-pass
+    /// composite ([`part_stencil_reference`]).
+    pub(crate) fn packed_albedo(shaders: &mut H4Shaders, shader: &str, gen3: Arc<Gen3Material>, vertex: H4Vertex) -> Result<Self, String> {
+        Self::with_entries(shaders, shader, gen3, &[(ALBEDO, "albedo")], &[vertex], DepthConvention::Direct, false)
     }
 
     /// The object view's hologram (S4-H4): `shader`'s
@@ -853,8 +1007,9 @@ impl H4Material {
     pub fn with_shadow_generate(mut self, shaders: &mut H4Shaders, shader: &str, depth: DepthConvention) -> Self {
         use crate::render::render_lightmap_shadows::{SHADOW_GENERATE, shadow_generate_state};
         const TECHNIQUE: &str = "shadow_generate";
-        // Only opaque parts cast (the caster mirrors take opaque parts).
-        if self.gen3.blend != AlphaBlendMode::Opaque || !shaders.has_technique(shader, TECHNIQUE) {
+        // Only opaque parts cast (the caster mirrors take opaque parts), and
+        // the shadow pass refuses a single-pass material's.
+        if self.gen3.blend != AlphaBlendMode::Opaque || self.gen3.draws_albedo_only() || !shaders.has_technique(shader, TECHNIQUE) {
             return self;
         }
         let groups = material_sampler_groups(&self.gen3);
@@ -865,7 +1020,8 @@ impl H4Material {
         self.stages = stages;
         if let Ok((vertex, fragment @ Some(_), interface)) = made {
             let pass = PassRef { vertex, fragment, layout: layout.id(), interface: Some(interface.clone()), state: shadow_generate_state() };
-            self.passes.push(EntryPass { entry: SHADOW_GENERATE, vertex: VertexKind::Skinned, draw: H4Draw::Lit, pass, interface });
+            self.names.take();
+            self.passes.push(EntryPass::new(SHADOW_GENERATE, VertexKind::Skinned, pass, interface));
             self.entries.push((SHADOW_GENERATE, TECHNIQUE.to_owned()));
         }
         self
@@ -904,7 +1060,8 @@ impl H4Material {
             Ok((vertex, fragment, interface)) => {
                 for (entry, state) in [(CAMO, camo_state(two_sided, has_base)), (CAMO_DEPTH, camo_depth_state(two_sided))] {
                     let pass = PassRef { vertex, fragment, layout: layout.id(), interface: Some(interface.clone()), state };
-                    self.passes.push(EntryPass { entry, vertex: VertexKind::Skinned, draw: H4Draw::Lit, pass, interface: interface.clone() });
+                    self.names.take();
+                    self.passes.push(EntryPass::new(entry, VertexKind::Skinned, pass, interface.clone()));
                     self.entries.push((entry, TECHNIQUE.to_owned()));
                 }
                 (self, None)
@@ -970,6 +1127,12 @@ impl H4Material {
 
     /// Every uniform its passes read, by name.
     pub fn uniform_names(&self) -> Vec<&str> {
+        if crate::render::render::frame_caches_off("campaign_names") { return self.collect_names(); }
+        self.names.get_or_init(|| self.collect_names().into_iter().map(str::to_owned).collect())
+            .iter().map(String::as_str).collect()
+    }
+
+    fn collect_names(&self) -> Vec<&str> {
         let mut names: Vec<&str> = self
             .passes
             .iter()
@@ -1098,13 +1261,7 @@ impl H4Material {
             view_projection,
             camera_to_world,
             pose,
-            transform: instance.map(|instance| {
-                let follow = self.sky_follow.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                match follow.as_ref().and_then(|follow| follow.get(&draw.instance)) {
-                    Some(&(root, parallax)) => crate::render_methods::render_method_submit_reach::sky_follow_transform(instance.transform, root, parallax, view.position),
-                    None => draw.scene.placed(draw.instance).unwrap_or(instance.transform),
-                }
-            }),
+            transform: instance.map(|instance| self.instance_transform(draw, instance)),
             globals,
             change_colors,
             change_color_count,
@@ -1115,16 +1272,24 @@ impl H4Material {
         })
     }
 
+    fn instance_transform(&self, draw: &DrawContext<'_>, instance: &Instance) -> [f32; 12] {
+        let follow = self.sky_follow.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        match follow.as_ref().and_then(|follow| follow.get(&draw.instance)) {
+            Some(&(root, parallax)) => crate::render_methods::render_method_submit_reach::sky_follow_transform(instance.transform, root, parallax, draw.view.position),
+            None => draw.scene.placed(draw.instance).unwrap_or(instance.transform),
+        }
+    }
+
     /// The draw's own values (`H4PassHooks::draw_values`): the submit's
     /// functions and blend constant for `draw`, and the object's change
     /// colours as `ps_material_object_parameters`.
-    fn submit_values(&self, draw: H4Draw, values: &H4ObjectValues) -> Gen3Values {
+    fn submit_values(&self, draw: H4Draw, values: &H4ObjectValues, fogged: bool) -> Gen3Values {
         let Some(submit) = self.gen3.h4() else { return Gen3Values::new() };
         let object = DrawnObject { values: values.functions.as_ref(), time: values.time, owner: values.owner };
         let mut drawn = submit.draw_values(draw, &object, values.hologram_node);
         // With the view's fog on, `set_alpha_blend_mode` sets the fogged
         // blend constant (y 0 under the additive states: no inscatter).
-        if matches!(values.globals.get(ATMOSPHERE_ON), Some(Gen3Value::Integer(1))) {
+        if fogged {
             let constant = Gen3Value::Floats(blend_constant_in_view(submit.blend_state(draw), true));
             for name in ["ps_material_blend_constant", "vs_material_blend_constant"] {
                 drawn.insert(name.to_owned(), constant.clone());
@@ -1135,13 +1300,53 @@ impl H4Material {
         drawn
     }
 
+    fn cached_level_submit_values(&self, pass: &EntryPass, values: &H4ObjectValues, fogged: bool) -> Option<Arc<Gen3Values>> {
+        // These level draws use owner 0 and the same identity hologram
+        // node. Without function exports or change colours, only the
+        // clock and the fogged blend state can change the submit result.
+        if values.functions.is_some() || values.change_color_count != 0 {
+            return None;
+        }
+        let key = (values.time.to_bits(), fogged);
+        let mut held = pass.submit_constants.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, constants)) = held.as_ref().filter(|(known, _)| *known == key) {
+            return Some(constants.clone());
+        }
+        let constants = Arc::new(self.submit_values(pass.draw, values, fogged));
+        *held = Some((key, constants.clone()));
+        Some(constants)
+    }
+
+    fn lod_bias(&self, texture: &str) -> f32 {
+        self.gen3.textures.iter().find(|known| known.uniform == texture).map_or(0.0, |known| known.lod_bias.at(0))
+    }
+
+    fn write_node_member(bytes: &mut [u8], member: &UniformMember, values: &H4ObjectValues, map: Option<&[usize]>) {
+        let local;
+        let pose = match map {
+            Some(map) => {
+                local = crate::render_methods::render_method_submit_reach::mapped_pose(&values.pose, map);
+                &local
+            }
+            None => &values.pose,
+        };
+        let rows = node_rows(member.count as usize, pose, values.transform.as_ref());
+        write_member(bytes, member, &MemberValue::Value(Gen3Value::FloatArray(rows)));
+    }
+
+    fn write_uniform_value(bytes: &mut [u8], member: &UniformMember, value: Gen3Value) {
+        match value {
+            Gen3Value::FloatArray(rows) if member.ty == ValueType::Mat4x3 => write_mat4x3(bytes, member, &rows),
+            value => write_member(bytes, member, &MemberValue::Value(value)),
+        }
+    }
+
     /// `block` as this material fills it for `values` (see the module doc).
     /// `lazy`: a level draw's globals asked for member by member
     /// ([`LazyGlobals`]) after `values.globals`.
-    fn block_bytes(&self, block: &UniformBlock, draw: H4Draw, values: &H4ObjectValues, map: Option<&[usize]>, lazy: Option<&LazyGlobals<'_>>) -> Vec<u8> {
+    fn block_bytes(&self, block: &UniformBlock, values: &H4ObjectValues, map: Option<&[usize]>, lazy: Option<&LazyGlobals<'_>>, drawn: &Gen3Values, reads: Option<&UniformReads>) -> Vec<u8> {
         let mut bytes = vec![0u8; block.size as usize];
-        let drawn = self.submit_values(draw, values);
-        for member in &block.members {
+        for (index, member) in block.members.iter().enumerate() {
             match member.name.as_str() {
                 "vs_view_view_projection_matrix" => write_member(&mut bytes, member, &MemberValue::Matrix(values.view_projection)),
                 "vs_view_camera_to_world_matrix" | "ps_camera_to_world_matrix" => write_member(&mut bytes, member, &MemberValue::Matrix(values.camera_to_world)),
@@ -1153,22 +1358,11 @@ impl H4Material {
                     write_member(&mut bytes, member, &MemberValue::Value(time));
                 }
                 "ps_worldspace_normal_axis" => write_mat3(&mut bytes, member, &normal_axis(&values.camera_to_world)),
-                "vs_model_skinning_matrices" => {
-                    let local;
-                    let pose = match map {
-                        Some(map) => {
-                            local = crate::render_methods::render_method_submit_reach::mapped_pose(&values.pose, map);
-                            &local
-                        }
-                        None => &values.pose,
-                    };
-                    let rows = node_rows(member.count as usize, pose, values.transform.as_ref());
-                    write_member(&mut bytes, member, &MemberValue::Value(Gen3Value::FloatArray(rows)));
-                }
+                "vs_model_skinning_matrices" => Self::write_node_member(&mut bytes, member, values, map),
                 // A texture's sampler LOD bias (`TranslateOptions::lod_bias`).
                 name if name.ends_with(LOD_BIAS_SUFFIX) => {
                     let texture = &name[..name.len() - LOD_BIAS_SUFFIX.len()];
-                    let bias = self.gen3.textures.iter().find(|known| known.uniform == texture).map_or(0.0, |known| known.lod_bias.at(0));
+                    let bias = reads.and_then(|reads| reads.lod_biases[index]).unwrap_or_else(|| self.lod_bias(texture));
                     write_member(&mut bytes, member, &MemberValue::Value(Gen3Value::Floats([bias, 0.0, 0.0, 0.0])));
                 }
                 name => {
@@ -1181,15 +1375,93 @@ impl H4Material {
                         }
                     };
                     let value = global.or_else(|| drawn.get(name)).or_else(|| self.gen3.values.get(name));
-                    match value {
-                        Some(Gen3Value::FloatArray(rows)) if member.ty == ValueType::Mat4x3 => write_mat4x3(&mut bytes, member, rows),
-                        Some(value) => write_member(&mut bytes, member, &MemberValue::Value(value.clone())),
-                        None => {}
+                    if let Some(value) = value {
+                        Self::write_uniform_value(&mut bytes, member, value.clone());
                     }
                 }
             }
         }
         bytes
+    }
+
+    fn functions_for(&self, instance: Option<&Instance>, time: f32) -> Option<FunctionValues> {
+        // Structure picks have no entry in the placed-object function table.
+        let pick = instance?.pick;
+        if !matches!(pick.decode(), crate::render::render_picking::Picked::Object(_)) {
+            return None;
+        }
+        let objects = self.level_objects.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        Halo3LevelObjectState::functions_for(objects.as_deref(), Some(pick), time)
+    }
+
+    fn read_view_uniforms(reads: &UniformReads, view: &View, values: &mut H4ObjectValues) {
+        if reads.projection {
+            let vp = view.view_projection();
+            values.view_projection = std::array::from_fn(|i| vp[i / 4][i % 4]);
+        }
+        if reads.camera_to_world {
+            let up = [view.view[0][1], view.view[1][1], view.view[2][1]];
+            (_, values.camera_to_world) = camera_matrices(view.forward, up, view.position);
+        }
+    }
+
+    fn level_uniforms(&self, pass: &EntryPass, block: &UniformBlock, draw: &DrawContext<'_>, level: &dyn H4LevelGlobals) -> Vec<u8> {
+        let reads = pass.uniform_reads.get_or_init(|| UniformReads::new(block, self));
+        let instance = draw.scene.instances.get(draw.instance as usize);
+        let view = draw.view;
+        let time = draw.scene.constants.view.time;
+        let fogged = reads_transparent_globals(draw.stage)
+            && self.takes_atmosphere_fog()
+            && matches!(level.global(ATMOSPHERE_ON, view, instance), Some(Gen3Value::Integer(1)));
+        let (change_colors, change_color_count) = if reads.change_colors {
+            level.object_change_colors(instance).unwrap_or(([[1.0; 3]; 4], 0))
+        } else {
+            ([[1.0; 3]; 4], 0)
+        };
+        let mut values = H4ObjectValues {
+            time, change_colors, change_color_count,
+            functions: if reads.object_functions { self.functions_for(instance, time) } else { None },
+            hologram_node: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            ..Default::default()
+        };
+        let packed = reads.packed.as_ref().filter(|_| {
+            values.functions.is_none() && values.change_color_count == 0
+                && !crate::render::render::frame_caches_off("campaign_h4_bake")
+        });
+        let bytes = packed.map(|packed| {
+            packed.base_bytes(reads, view, time, fogged, || {
+                Self::read_view_uniforms(reads, view, &mut values);
+                let drawn = self.submit_values(pass.draw, &values, fogged);
+                self.block_bytes(block, &values, None, None, &drawn, Some(reads))
+            })
+        });
+        let maps = if reads.nodes {
+            if let Some(instance) = instance
+                && matches!(instance.pick.decode(), crate::render::render_picking::Picked::Object(_))
+            {
+                let devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                values.pose = crate::render::render_objects::device_pose_for(devices.as_deref(), Some(instance.pick), time);
+            }
+            values.transform = instance.map(|instance| self.instance_transform(draw, instance));
+            self.node_maps.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        } else { None };
+        let map = maps.as_deref().and_then(|maps| maps.get(&(draw.mesh.0, draw.part))).map(|map| &map[..]);
+        let lazy = LazyGlobals { level, view, instance, fogged };
+        if let Some((packed, mut bytes)) = packed.zip(bytes) {
+            packed.apply_draw_values(&mut bytes, block, &values, map, &lazy);
+            return bytes;
+        }
+        Self::read_view_uniforms(reads, view, &mut values);
+        let cached = self.cached_level_submit_values(pass, &values, fogged);
+        let uncached;
+        let drawn = match cached.as_deref() {
+            Some(drawn) => drawn,
+            None => {
+                uncached = self.submit_values(pass.draw, &values, fogged);
+                &uncached
+            }
+        };
+        self.block_bytes(block, &values, map, Some(&lazy), drawn, Some(reads))
     }
 
     /// `interface`'s textures in binding order, the level's own maps first,
@@ -1234,6 +1506,71 @@ impl H4Material {
             .collect()
     }
 
+    fn planned_textures(&self, pass: &EntryPass, draw: &DrawContext<'_>, object: Option<&H4ObjectValues>, level: Option<&dyn H4LevelGlobals>, instance: Option<&Instance>) -> Vec<MaterialTexture> {
+        let plan = pass.texture_plan.get_or_init(|| TexturePlan::new(&pass.interface, &self.gen3));
+        if plan.bindings.is_empty() {
+            return Vec::new();
+        }
+        let generation = blam_sim::bitmaps::bitmap_stored::stored_blocks_generation();
+        let own = pass.own_textures.get_or_make((), generation, || {
+            plan.bindings.iter().map(|planned| {
+                let binding = &pass.interface.textures[planned.index];
+                self.bound.get_or_make((binding.name.clone(), binding.kind, None), generation, || {
+                    bound_texture(&self.gen3, &binding.name, binding.kind, None)
+                })
+            }).collect()
+        });
+        let functions = OnceLock::new();
+        let time = draw.scene.constants.view.time;
+        let own_reflection = own_reflection_forced();
+        let mut slots: Vec<Option<(SamplerState, bool)>> = vec![None; plan.slots];
+        let mut textures = Vec::with_capacity(plan.bindings.len());
+        for (planned, (own_key, own_source, own_state)) in plan.bindings.iter().zip(own.iter()) {
+            let binding = &pass.interface.textures[planned.index];
+            let (texture, real) = if !own_reflection && planned.dynamic_cube
+                && let Some(mut cube) = level.and_then(|level| level.texture(H4_DYNAMIC_CUBEMAP, instance))
+            {
+                cube.sampler = *own_state;
+                (cube, true)
+            } else if let Some(texture) = level.and_then(|level| level.texture(&binding.name, instance)) {
+                (texture, true)
+            } else {
+                let frame = if planned.reads_frame && let Some(submit) = self.gen3.h4() {
+                    let values = match object {
+                        Some(values) => DrawnObject { values: values.functions.as_ref(), time: values.time, owner: values.owner },
+                        None => DrawnObject { values: functions.get_or_init(|| self.functions_for(instance, time)).as_ref(), time, owner: 0 },
+                    };
+                    submit.frame(&binding.name, &values)
+                } else {
+                    None
+                };
+                let (key, source, sampler) = match frame {
+                    Some(frame) => self.bound_texture(&binding.name, binding.kind, Some(frame)),
+                    None => (own_key.clone(), own_source.clone(), *own_state),
+                };
+                (MaterialTexture { key, source, sampler }, planned.real)
+            };
+            let slot = &mut slots[planned.slot];
+            if slot.is_none() || real && slot.is_some_and(|(_, found_real)| !found_real) {
+                *slot = Some((texture.sampler, real));
+            }
+            textures.push(texture);
+        }
+        for (texture, planned) in textures.iter_mut().zip(&plan.bindings) {
+            texture.sampler = slots[planned.slot].expect("every slot has a binding").0;
+        }
+        // Like `bind_depth_sampler`: replace after choosing sampler state
+        // for the other members of the slot.
+        if !plan.depth.is_empty() && level.is_some() && object.is_none()
+            && reads_transparent_globals(draw.stage) && h4_depth_constants(draw.view).is_some()
+        {
+            for &position in &plan.depth {
+                textures[position] = MaterialTexture::frame(crate::render::render_stages::TargetRef::Depth, SamplerState::point_clamp());
+            }
+        }
+        textures
+    }
+
     /// [`bound_texture`] of this material, kept once made.
     fn bound_texture(&self, name: &str, kind: InterfaceTextureKind, frame: Option<usize>) -> BoundTexture {
         if crate::render::render::frame_caches_off("bound") {
@@ -1270,8 +1607,7 @@ pub(super) struct LazyGlobals<'a> {
 impl LazyGlobals<'_> {
     fn get(&self, name: &str) -> Option<Gen3Value> {
         if name == ATMOSPHERE_ON {
-            // In the values themselves.
-            return None;
+            return Some(Gen3Value::Integer(i32::from(self.fogged)));
         }
         let mut value = self.level.global(name, self.view, self.instance);
         if value.is_none() && name == H4_DEPTH_CONSTANTS {
@@ -1387,29 +1723,25 @@ pub fn bind_depth_sampler(interface: &WgpuInterface, textures: &mut [MaterialTex
     }
 }
 
-/// The texture binding `name` of `kind` reads, the GL preview's way
-/// (`draw_pass`'s texture loop): a 2D-array binding the material has no map
-/// for reads the black array (`TextureKind::FlatArray => black_array`), a map
-/// whose image is of another kind than the binding reads that kind's
-/// fallback, and anything else is B-5's `material_texture`.
-fn bound_texture(gen3: &Gen3Material, name: &str, kind: InterfaceTextureKind, frame: Option<usize>) -> BoundTexture {
-    let image_kind = gen3.textures.iter().find(|texture| texture.uniform == name).map(|texture| match &*texture.image {
-        Image::Flat(_) => InterfaceTextureKind::D2,
-        Image::Cube { .. } => InterfaceTextureKind::Cube,
-        Image::Volume { .. } => InterfaceTextureKind::D3,
-    });
-    let fallback = kind == InterfaceTextureKind::D2Array || image_kind.is_some_and(|image| image != kind);
-    material_texture(gen3, if fallback { "" } else { name }, kind, frame)
-}
-
 impl MaterialPasses for H4Material {
     fn lod_biases(&self) -> Vec<(String, blam_sim::bitmaps::bitmap_images::LodBias)> {
         self.gen3.textures.iter().map(|texture| (texture.uniform.clone(), texture.lod_bias)).collect()
     }
 
+    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, InterfaceTextureKind)) {
+        let bound = |binding: &TextureBinding, image: usize| {
+            let (key, source, sampler) = self.bound_texture(&binding.name, binding.kind, Some(image));
+            MaterialTexture { key, sampler, source }
+        };
+        visit_frame_images(&self.gen3, self.passes.iter().map(|pass| &*pass.interface), bound, visit);
+    }
 
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
         self.entry_pass(entry, Some(vertex)).map(|pass| pass.pass.clone())
+    }
+
+    fn stencil_reference(&self, entry: EntryName) -> Option<u32> {
+        self.entry_pass(entry, None)?.stencil_reference
     }
 
     /// Never: every draw's block holds its own instance's nodes and light.
@@ -1422,6 +1754,13 @@ impl MaterialPasses for H4Material {
         let Some(pass) = self.drawn_pass(entry, draw) else { return Vec::new() };
         let level = self.level.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let instance = draw.scene.instances.get(draw.instance as usize);
+        if !crate::render::render::frame_caches_off("campaign_h4")
+            && !crate::render::render::frame_caches_off("bound")
+            && !crate::render::render::frame_caches_off("globals")
+        {
+            let object = self.object.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            return self.planned_textures(pass, draw, object.as_deref(), level.as_deref(), instance);
+        }
         // The textures read no global (`pass_textures`): none looked up.
         let mut textures = self.pass_textures(&pass.interface, &self.draw_values(draw, &[]), level.as_deref(), instance);
         let level_draw = level.is_some() && self.object.lock().unwrap_or_else(PoisonError::into_inner).is_none();
@@ -1434,21 +1773,23 @@ impl MaterialPasses for H4Material {
     fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
         let Some(pass) = self.drawn_pass(entry, draw) else { return Vec::new() };
         let Some(block) = pass.interface.block.as_ref() else { return Vec::new() };
-        let maps = self.node_maps.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let map = maps.as_deref().and_then(|maps| maps.get(&(draw.mesh.0, draw.part)));
         let level = self.level.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let level_draw = level.is_some() && self.object.lock().unwrap_or_else(PoisonError::into_inner).is_none();
-        if level_draw && !crate::render::render::frame_caches_off("globals") {
-            // FRAME-PERF: the level's globals asked for each member as it is
-            // written, not gathered into a map first; the values carry the
-            // fog flag alone (`submit_values` reads it).
-            let values = self.draw_values(draw, &[]);
-            let fogged = matches!(values.globals.get(ATMOSPHERE_ON), Some(Gen3Value::Integer(1)));
-            let lazy = level.as_deref().map(|level| LazyGlobals { level, view: draw.view, instance: draw.scene.instances.get(draw.instance as usize), fogged });
-            return self.block_bytes(block, pass.draw, &values, map.map(|map| &map[..]), lazy.as_ref());
+        let lazy_globals = !crate::render::render::frame_caches_off("globals");
+        if let Some(level) = level.as_deref().filter(|_| level_draw && lazy_globals)
+            && !crate::render::render::frame_caches_off("campaign_h4")
+        {
+            return self.level_uniforms(pass, block, draw, level);
         }
-        let names: Vec<&str> = block.members.iter().map(|member| member.name.as_str()).collect();
-        self.block_bytes(block, pass.draw, &self.draw_values(draw, &names), map.map(|map| &map[..]), None)
+        let maps = self.node_maps.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let map = maps.as_deref().and_then(|maps| maps.get(&(draw.mesh.0, draw.part)));
+        let lazy_level = level.as_deref().filter(|_| level_draw && lazy_globals);
+        let names: Vec<&str> = if lazy_level.is_some() { Vec::new() } else { block.members.iter().map(|member| member.name.as_str()).collect() };
+        let values = self.draw_values(draw, &names);
+        let fogged = matches!(values.globals.get(ATMOSPHERE_ON), Some(Gen3Value::Integer(1)));
+        let lazy = lazy_level.map(|level| LazyGlobals { level, view: draw.view, instance: draw.scene.instances.get(draw.instance as usize), fogged });
+        let drawn = self.submit_values(pass.draw, &values, fogged);
+        self.block_bytes(block, &values, map.map(|map| &map[..]), lazy.as_ref(), &drawn, None)
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
@@ -1484,8 +1825,162 @@ pub fn lit_bsp(instance: Option<&Instance>) -> Option<u8> {
 mod tests {
     use super::*;
 
+    /// The references each game's parts draw under, and what they do to the
+    /// scenario decals and the single-pass composite after them. `None` keeps
+    /// the albedo stage's 0x0F, or no stencil on a queue's stage.
+    #[test]
+    fn parts_stamp_their_games_stencil() {
+        use crate::effects::decals_halo4::decal_stencil_passes;
+        use crate::render::views::render_player_view_halo4::{STATIC_LIGHTING, TRANSPARENT};
+        let (cluster, instance, object) = (H4Vertex::World, H4Vertex::Rigid, H4Vertex::Skinned);
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            let h2a = game == GameId::Halo2Amp;
+            for (entry, vertex, single_pass, reference) in [
+                (ALBEDO, cluster, false, None),
+                (ALBEDO, instance, false, None),
+                (ALBEDO, object, false, None),
+                (ALBEDO, cluster, true, None),
+                (ALBEDO, instance, true, Some(0xAF)),
+                (ALBEDO, object, true, None),
+                (ALBEDO_AS_DECAL, instance, false, h2a.then_some(0x0F)),
+                (ALBEDO_AS_DECAL, instance, true, h2a.then_some(0xAF)),
+                (ALBEDO_AS_DECAL, object, false, Some(0x2F)),
+                (SHADOWED_TRANSPARENT, instance, false, h2a.then_some(0xAF)),
+                (SHADOWED_TRANSPARENT, object, false, Some(0x2F)),
+                (TRANSPARENT, cluster, false, None),
+                (TRANSPARENT, instance, false, h2a.then_some(0xAF)),
+                (TRANSPARENT, object, false, Some(0x2F)),
+                (STATIC_LIGHTING, cluster, false, None),
+                (STATIC_LIGHTING, instance, false, None),
+                (STATIC_LIGHTING, object, false, Some(0x0F)),
+                (SPOTLIGHT, instance, false, None),
+                (SPOTLIGHT, object, false, Some(0x0F)),
+                (LIT, instance, true, None),
+            ] {
+                assert_eq!(part_stencil_reference(game, entry, vertex, single_pass), reference, "{game:?} {entry:?} {vertex:?} single pass {single_pass}");
+            }
+            // An object's part drawn as a decal keeps the scenario decals
+            // off it, and is not composited; an instance's leaves them on.
+            let stamped = |vertex| part_stencil_reference(game, ALBEDO_AS_DECAL, vertex, false).unwrap_or(0) & 0xF0;
+            assert!(!decal_stencil_passes(stamped(object)) && stamped(object) & 0x80 == 0, "{game:?}");
+            assert!(decal_stencil_passes(stamped(instance)), "{game:?}");
+        }
+    }
+
+    #[test]
+    fn planned_level_material_matches_full_submission() {
+        use crate::render::render::FRAME_PART_OFF;
+        use crate::render::render_instance::{DrawableTags, PickId};
+        use crate::render::render_mesh::MeshId;
+        use crate::render::render_scene::Scene;
+        use crate::render::render_stages::TargetRef;
+        use blam_shade::interface::TextureBinding;
+        use blam_shade::shader_compiler::shader_compiler_gen3::Gen3Pass;
+        use blam_sim::camera::flying_camera::FlyingCamera;
+        use blam_sim::render::render_quads::GlobalSortLayer;
+        use blam_sim::render_methods::material_submit_halo4::H4Submit;
+        use blam_sim::render_methods::render_method_types::Gen3MaterialDialect;
+        use blam_tags::material::BakedMaterial;
+
+        struct Level;
+        impl H4LevelGlobals for Level {
+            fn global(&self, name: &str, view: &View, instance: Option<&Instance>) -> Option<Gen3Value> {
+                match name {
+                    ATMOSPHERE_ON => Some(Gen3Value::Integer(1)),
+                    "user_parameter_160" if instance.is_some_and(|instance| instance.pick == PickId::object(1)) => Some(Gen3Value::Floats([2.0; 4])),
+                    "ps_material_shader_transforms" if instance.is_some_and(|instance| instance.pick == PickId::object(2)) => {
+                        Some(Gen3Value::FloatArray(vec![[view.size[0] as f32; 4]]))
+                    }
+                    _ => None,
+                }
+            }
+            fn texture(&self, name: &str, instance: Option<&Instance>) -> Option<MaterialTexture> {
+                let index = instance?.pick.0 & 1;
+                (name == "lightmap").then(|| MaterialTexture::frame(TargetRef::Frame(index), SamplerState::wrap()))
+            }
+            fn object_change_colors(&self, instance: Option<&Instance>) -> Option<([[f32; 3]; 4], u8)> {
+                (instance?.pick == PickId::object(1)).then_some(([[0.5; 3]; 4], 1))
+            }
+        }
+
+        let bake = BakedMaterial { alpha_blend_mode: AlphaBlendMode::Additive, real_vectors: vec![[1.0; 4]], ..Default::default() };
+        let submit = H4Submit::new(bake, 0, 0, None);
+        let gen3 = Arc::new(Gen3Material {
+            values: submit.baked_values(),
+            dialect: Gen3MaterialDialect::Halo4(Arc::new(submit)),
+            albedo: None,
+            lit: Arc::new(Gen3Pass { fullscreen: false, vertex: String::new(), pixel: String::new(), uniforms: Vec::new(), textures: Vec::new() }),
+            fringe: None, screen_maps: Vec::new(), decal: false, decal_modulates_specular: false, after_lighting: false,
+            sort_layer: GlobalSortLayer::Invalid, prt: [None, None, None], camo: None, shadow_generate: None, dynamic_light: None,
+            blend: AlphaBlendMode::Additive, textures: Vec::new(), change_colors: Vec::new(), animations: Vec::new(), shield: None, decorator: false,
+        });
+        let member = |name: &str, ty, offset, count| UniformMember { name: name.to_owned(), ty, offset, count, stride: if count > 1 { 16 } else { 0 } };
+        let binding = |name: &str, binding| TextureBinding { name: name.to_owned(), kind: InterfaceTextureKind::D2, binding, sampler_slot: 0 };
+        let interface = Arc::new(WgpuInterface {
+            block: Some(UniformBlock { size: 320, members: vec![
+                member("vs_view_view_projection_matrix", ValueType::Mat4, 0, 1),
+                member("vs_model_skinning_matrices", ValueType::Vec4, 64, 3),
+                member("ps_material_object_parameters", ValueType::Vec4, 112, 4),
+                member("user_parameter_160", ValueType::Vec4, 176, 1),
+                member("ps_material_blend_constant", ValueType::Vec4, 192, 1),
+                member("vs_time", ValueType::Vec4, 208, 1),
+                member("ps_material_shader_transforms", ValueType::Vec4, 224, 2),
+                member("ps_camera_to_world_matrix", ValueType::Mat4, 256, 1),
+            ] }),
+            textures: vec![binding("lightmap", 2), binding("psDepthSampler_texture", 1), binding("fallback", 0)],
+            ..Default::default()
+        });
+        let pass = PassRef { vertex: ShaderId(1), fragment: None, layout: h4_level_layout().id(), interface: Some(interface.clone()), state: pass_state(LIT, AlphaBlendMode::Additive, false) };
+        let material = H4Material {
+            names: OnceLock::new(),
+            gen3, passes: vec![EntryPass::new(LIT, VertexKind::Rigid, pass.clone(), interface)],
+            stages: Vec::new(), object: Mutex::new(None), level: Mutex::new(Some(Arc::new(Level))),
+            node_maps: Mutex::new(None), sky_follow: Mutex::new(None), devices: Mutex::new(None), level_objects: Mutex::new(None),
+            entries: Vec::new(), hologram: false, bound: GenerationMemo::default(),
+        };
+        let view = FlyingCamera::default().view([64, 32]);
+        let mut reprojected_view = view;
+        reprojected_view.projection[0][0] *= 0.5;
+        let mut moved_view = reprojected_view;
+        moved_view.position[0] += 2.0;
+        let mut resized_view = moved_view;
+        resized_view.size = [128, 32];
+        let mut scene = Scene::default();
+        for index in 0..3 {
+            scene.instances.push(Instance {
+                mesh: MeshId(0), transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, index as f32, 0.0, 0.0],
+                lighting: InstanceLighting::None, cubemap: None, fade: Default::default(),
+                cluster: None, tags: DrawableTags::OBJECT, pick: PickId::object(index),
+            });
+        }
+        for (time, view) in [(1.0, &view), (1.0, &reprojected_view), (1.0, &moved_view), (1.0, &resized_view), (2.0, &resized_view)] {
+            scene.constants.view.time = time;
+            for (stage, instance) in [(H4_DEPTH_READ_STAGE, 0), (H4_DEPTH_READ_STAGE, 2), ("albedo", 0), (H4_DEPTH_READ_STAGE, 1), (H4_DEPTH_READ_STAGE, 0)] {
+                let draw = DrawContext { stage, view, scene: &scene, instance, instances: &[instance], mesh: MeshId(0), part: 0, pass: &pass };
+                let answers = || {
+                    let bytes = material.draw_uniforms(LIT, &draw);
+                    let textures = material.draw_textures(LIT, &draw).into_iter().map(|t| (t.key, t.sampler)).collect::<Vec<_>>();
+                    (bytes, textures)
+                };
+                let actual = answers();
+                for control in ["campaign_h4_bake", "campaign_h4"] {
+                    let previous = FRAME_PART_OFF.replace(Some(control));
+                    let baseline = answers();
+                    FRAME_PART_OFF.set(previous);
+                    assert_eq!(actual, baseline, "{control}: {stage}, instance {instance}, time {time}");
+                }
+                assert_eq!(actual.1[0].1, SamplerState::wrap(), "fallback takes the first real sampler's state");
+                if instance == 2 {
+                    assert_eq!(&actual.0[224..228], &(view.size[0] as f32).to_le_bytes());
+                    assert_eq!(&actual.0[240..256], &[0; 16], "a shorter override clears the rest of the baked array");
+                }
+            }
+        }
+    }
+
     #[test]
     fn zanzibar_puddle_draw_submits_wave_time_and_color_map_transform() {
+        use crate::render::render::FRAME_PART_OFF;
         use crate::render::render_mesh::MeshId;
         use crate::render::render_scene::Scene;
         use crate::render::views::render_player_view_halo4::TRANSPARENT;
@@ -1514,6 +2009,15 @@ mod tests {
         let material = H4Material::with_entries(
             &mut shaders, &shader, gen3, &[(TRANSPARENT, "single_pass_per_pixel")], &[H4Vertex::Rigid], DepthConvention::Direct, false,
         ).expect("puddle shader translates");
+        // Exercise the level path, including re-evaluating the animated
+        // constants when the mapped clock changes.
+        struct Level;
+        impl H4LevelGlobals for Level {
+            fn global(&self, _: &str, _: &View, _: Option<&Instance>) -> Option<Gen3Value> {
+                None
+            }
+        }
+        material.set_level(Arc::new(Level));
         let pass = material.pass(TRANSPARENT, VertexKind::Rigid).expect("puddle transparent pass");
         let blend = pass.state.blend[0].state().expect("puddle alpha blend");
         assert_eq!((blend.color.src_factor, blend.color.dst_factor), (wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::OneMinusSrcAlpha));
@@ -1534,6 +2038,10 @@ mod tests {
             scene.constants.view.time = time;
             let draw = DrawContext { stage: "transparents", view: &view, scene: &scene, instance: 0, instances: &[0], mesh: MeshId(0), part: 0, pass: &pass };
             let bytes = material.draw_uniforms(TRANSPARENT, &draw);
+            let previous = FRAME_PART_OFF.replace(Some("campaign_h4"));
+            let baseline = material.draw_uniforms(TRANSPARENT, &draw);
+            FRAME_PART_OFF.set(previous);
+            assert_eq!(bytes, baseline, "animated constants at {time}s");
             let float = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
             assert_eq!(float(time_at), time);
             assert_eq!([float(transform_at), float(transform_at + 4), float(transform_at + 8)], [1.0, 1.0, 0.0]);

@@ -402,6 +402,27 @@ impl DeviceFunctions {
     pub fn values_at(&self, position: f32, time: f32) -> crate::objects::object_functions::FunctionValues {
         device_function_values(self.functions.as_deref(), &self.inputs, position, self.power, time, self.object)
     }
+
+    /// `object_get_function_value` of `name` with its position at
+    /// `position`, `time` seconds in: the value and whether it is on.
+    pub fn value_at(&self, name: &str, position: f32, time: f32) -> (f32, bool) {
+        let inputs = || device_inputs(&self.inputs, position);
+        crate::objects::object_functions::rest_value(self.functions.as_deref(), name, inputs, time, self.object, None)
+    }
+
+    /// The functions its definition makes.
+    pub(crate) fn functions(&self) -> Option<&crate::objects::object_functions::ObjectFunctions> {
+        self.functions.as_deref()
+    }
+}
+
+/// A placement's rest `inputs` with the device's position at `position`:
+/// `position`, and `loop` (`position <= 0.9`).
+fn device_inputs(inputs: &crate::objects::object_functions::FunctionValues, position: f32) -> crate::objects::object_functions::FunctionValues {
+    let mut inputs = inputs.clone();
+    inputs.insert("position".to_owned(), position.clamp(0.0, 1.0));
+    inputs.insert("loop".to_owned(), f32::from(u8::from(position <= 0.9)));
+    inputs
 }
 
 /// A device's function values with its position at `position` and its power
@@ -418,9 +439,7 @@ pub fn device_function_values(
     time: f32,
     object: u32,
 ) -> crate::objects::object_functions::FunctionValues {
-    let mut inputs = inputs.clone();
-    inputs.insert("position".to_owned(), position.clamp(0.0, 1.0));
-    inputs.insert("loop".to_owned(), f32::from(u8::from(position <= 0.9)));
+    let inputs = device_inputs(inputs, position);
     let mut values = functions.map(|f| f.values_at_rest(&inputs, &[], time, object)).unwrap_or_default();
     values.insert("position".to_owned(), position);
     values.insert("power".to_owned(), power);

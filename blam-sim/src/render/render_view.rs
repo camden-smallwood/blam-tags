@@ -421,24 +421,6 @@ pub fn clip_position(
     ]
 }
 
-/// How many pixels wide plus high a screen-facing sprite of `half` extents
-/// is at `center`: `lens_flare_project_billboard`'s half extents across the
-/// viewport, as Reach's `lens_flare_render_internal` measures them.
-pub fn sprite_pixels(
-    camera: &OrbitProjection,
-    viewport: [i32; 2],
-    center: [f32; 3],
-    half: [f32; 2],
-) -> f32 {
-    let w = clip_position(camera, center)[3];
-    if w <= 0.0 {
-        return 0.0;
-    }
-    let across = half[0] * camera.scale * camera.clip_scale[0] / w * viewport[0] as f32;
-    let down = half[1] * camera.scale * camera.clip_scale[1] / w * viewport[1] as f32;
-    across + down
-}
-
 /// The frame sprites face from `camera`'s eye.
 pub fn camera_view_frame(camera: &OrbitProjection) -> ViewFrame {
     let along = |vector| unrotate_view_vector(camera.yaw, camera.pitch, vector);

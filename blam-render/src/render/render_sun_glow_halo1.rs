@@ -524,7 +524,7 @@ impl MaterialPasses for SunGlowMaterial {
     fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
         let Some(found) = self.entry_of(draw.instance) else { return vec![0u8; SUN_GLOW_BLOCK] };
         let flares = &self.table.flares;
-        let Some(source) = flares.sources.get(found.source) else { return vec![0u8; SUN_GLOW_BLOCK] };
+        let Some(source) = flares.source_at(found.source, draw.scene.constants.view.time) else { return vec![0u8; SUN_GLOW_BLOCK] };
         let Some(tag) = flares.tags.get(source.tag) else { return vec![0u8; SUN_GLOW_BLOCK] };
         if let Some(pass) = SUN_GLOW_BLUR.iter().position(|blur| *blur == entry) {
             let mut bytes = Vec::with_capacity(SUN_GLOW_BLOCK);
@@ -535,13 +535,13 @@ impl MaterialPasses for SunGlowMaterial {
         if entry == SUN_GLOW_COPY {
             // The copy's stage keeps the main view (its viewport the 64²
             // target), so the square is the main view's.
-            let rows = sun_glow_square(tag, source, draw.view).map_or([0.0; 4], |s| sun_glow_copy_rows(&s, draw.view.size));
+            let rows = sun_glow_square(tag, &source, draw.view).map_or([0.0; 4], |s| sun_glow_copy_rows(&s, draw.view.size));
             let mut bytes = Vec::with_capacity(SUN_GLOW_BLOCK);
             put(&mut bytes, &rows);
             put(&mut bytes, &[0.0; 12]);
             return bytes;
         }
-        sun_glow_block(entry, tag, source, draw.view, draw.part)
+        sun_glow_block(entry, tag, &source, draw.view, draw.part)
     }
 
     fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
@@ -559,19 +559,19 @@ pub struct CeSunGlow {
 }
 
 impl CeSunGlow {
-    /// The suns `view` draws, of the flare instances `flares` it draws (the
-    /// lens flare stage's set), with their squares; a sun whose square the
-    /// game would not draw, or whose fade is 0 (its quads add nothing), is
-    /// left out.
-    pub fn visible(&self, view: &View, flares: &[u32]) -> Vec<SunGlowEntry> {
+    /// The suns `view` draws at scene time `time`, of the flare instances
+    /// `flares` it draws (the lens flare stage's set), with their squares; a
+    /// sun whose square the game would not draw, or whose fade is 0 (its
+    /// quads add nothing), is left out.
+    pub fn visible(&self, view: &View, flares: &[u32], time: f32) -> Vec<SunGlowEntry> {
         let Some(table) = &self.table else { return Vec::new() };
         table
             .entries
             .iter()
             .filter(|entry| flares.contains(&(table.flares.first_instance + entry.source as u32)))
             .filter(|entry| {
-                let source = &table.flares.sources[entry.source];
-                sun_glow_square(&table.flares.tags[source.tag], source, view).is_some_and(|square| square.fade > 0.0)
+                let Some(source) = table.flares.source_at(entry.source, time) else { return false };
+                sun_glow_square(&table.flares.tags[source.tag], &source, view).is_some_and(|square| square.fade > 0.0)
             })
             .copied()
             .collect()

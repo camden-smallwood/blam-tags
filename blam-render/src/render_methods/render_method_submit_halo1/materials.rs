@@ -22,6 +22,7 @@ use crate::rasterizer::rasterizer_shader_definitions_halo1::link_halo1;
 use crate::rasterizer::rasterizer_shader_definitions_halo1::object_vertex_stage;
 use blam_sim::bitmaps::bitmap_images::Image;
 use blam_sim::objects::object_functions::object_functions_halo1::CeObjectFunctionState;
+use blam_sim::objects::lights_halo1::dynamic_light::CeObjectPointLights;
 use blam_sim::objects::lights_halo1::level_flare::view_axes;
 use blam_sim::bitmaps::bitmap_images::ImageTexels;
 use crate::render_methods::render_method_submit_dx9::DX9_REFLECTION_SCALE;
@@ -71,6 +72,8 @@ use crate::render::render_stages::TargetRef;
 use blam_shade::interface::{TextureKind as InterfaceTextureKind, UniformBlock};
 use blam_shade::translate::wgpu_pixel_stage;
 
+use super::uniforms::{DrawBlock, DrawBlockLayout, Uniform};
+
 /// The opaque passes of an object's shader (`Dx9Layer::Lightmap`, the
 /// layer a CE model shader's passes are in).
 pub const OPAQUE: EntryName = EntryName("ce opaque");
@@ -114,6 +117,9 @@ pub struct CeObjectValues {
     pub light_direct: Option<[f32; 3]>,
     /// The owner's two point lights (`CeFrame::points`).
     pub points: [[f32; 4]; CE_POINT_LIGHT_ROWS],
+    /// The dynamic lights reaching a level object: with them, its two are
+    /// picked each draw among those shown, in place of [`Self::points`].
+    pub level_points: Option<CeObjectPointLights>,
     /// The owner's `render_lighting` for the lit model stages (rows 4–7
     /// and the direct light); `None` keeps the pass's own rig (the GL
     /// preview's defaults, which are `default_object_lighting`).
@@ -131,6 +137,13 @@ pub struct CeObjectValues {
     /// are worked out each draw at the draw's time in place of
     /// [`Self::bones`] (`sky_animation`).
     pub animation: Option<Arc<blam_sim::render::render_sky_halo1::CeSkyAnimation>>,
+}
+
+impl CeObjectValues {
+    /// The two point lights a draw takes now.
+    pub fn point_rows(&self) -> [[f32; 4]; CE_POINT_LIGHT_ROWS] {
+        self.level_points.as_ref().map_or(self.points, CeObjectPointLights::rows)
+    }
 }
 
 /// What `render_lighting` hands the lit model stages (`model.vsh`'s
@@ -193,6 +206,7 @@ impl Default for CeObjectValues {
             active_camo: false,
             light_direct: None,
             points: [[0.0; 4]; CE_POINT_LIGHT_ROWS],
+            level_points: None,
             lighting: None,
             sky: false,
             object_functions: None,
@@ -558,6 +572,7 @@ pub struct CePassMaterial {
     vertex: ShaderStage,
     fragment: ShaderStage,
     block: UniformBlock,
+    block_layout: DrawBlockLayout,
     textures: Vec<MaterialTexture>,
     draw: Dx9DrawPass,
     values: Mutex<Arc<CeObjectValues>>,
@@ -775,12 +790,14 @@ impl CePassMaterial {
             interface: Some(Arc::new(interface)),
             state: pass_state(&draw, show_backfaces),
         };
+        let block_layout = DrawBlockLayout::new(&block);
         Ok(Self {
             entry,
             pass,
             vertex,
             fragment,
             block,
+            block_layout,
             textures,
             draw,
             values: Mutex::new(Arc::new(CeObjectValues::default())),
@@ -913,49 +930,44 @@ impl CePassMaterial {
     /// constants as `bind_dx9_uniforms` animates them.
     pub fn block_for(&self, draw: &DrawContext<'_>) -> Vec<u8> {
         let values = self.values_for(draw);
-        let block = &self.block;
-        let mut bytes = vec![0u8; block.size as usize];
+        let layout = (!crate::render::render::frame_caches_off("campaign_ce_objects")).then_some(&self.block_layout);
+        let mut block = DrawBlock::new(&self.block, layout);
         let view = draw.view;
         let vp = view.view_projection();
-        put(&mut bytes, block, "u_view_projection", 0, vp.as_flattened());
-        put(&mut bytes, block, "u_depth_fixup", 0, &[if view.depth == DepthConvention::GlFixup { 1.0 } else { 0.0 }]);
+        block.put(Uniform::ViewProjection, 0, vp.as_flattened());
+        block.put(Uniform::DepthFixup, 0, &[if view.depth == DepthConvention::GlFixup { 1.0 } else { 0.0 }]);
         let transform = if values.sky {
             sky_transform(view.position)
         } else {
             draw.scene.placed(draw.instance).unwrap_or(blam_tags::math::matrix_math::IDENTITY_TRANSFORM)
         };
-        for (row, values) in object_rows(&transform).iter().enumerate() {
-            put(&mut bytes, block, "u_object", row as u32, values);
-        }
+        block.rows(Uniform::Object, &object_rows(&transform));
         let time = values.time.unwrap_or(draw.scene.constants.view.time);
         // An animated sky's or scenery's pose at this draw's time (the
         // scene clock: a still view holds one moment), else the fixed bones.
         let animated = values.animation.as_ref().map(|animation| animation.bones_at(time));
         if let Some(bones) = animated.as_ref().or(values.bones.as_ref()) {
-            put(&mut bytes, block, "u_animated", 0, &[1.0]);
-            for (row, value) in bones.iter().enumerate().take(crate::rasterizer::rasterizer_shader_definitions_halo1::OBJECT_BONES * 3) {
-                put(&mut bytes, block, "u_bones", row as u32, value);
-            }
+            block.put(Uniform::Animated, 0, &[1.0]);
+            let count = bones.len().min(crate::rasterizer::rasterizer_shader_definitions_halo1::OBJECT_BONES * 3);
+            block.rows(Uniform::Bones, &bones[..count]);
         }
-        put(&mut bytes, block, "u_eye", 0, &view.position);
-        put(&mut bytes, block, "u_view_size", 0, &[view.size[0] as f32, view.size[1] as f32]);
+        block.put(Uniform::Eye, 0, &view.position);
+        block.put(Uniform::ViewSize, 0, &[view.size[0] as f32, view.size[1] as f32]);
         let [right, up, back] = view_axes(view);
-        put(&mut bytes, block, "u_view_right", 0, &right);
-        put(&mut bytes, block, "u_view_up", 0, &up);
-        put(&mut bytes, block, "u_view_back", 0, &back);
-        put(&mut bytes, block, "u_reflection_scale", 0, &[DX9_REFLECTION_SCALE]);
+        block.put(Uniform::ViewRight, 0, &right);
+        block.put(Uniform::ViewUp, 0, &up);
+        block.put(Uniform::ViewBack, 0, &back);
+        block.put(Uniform::ReflectionScale, 0, &[DX9_REFLECTION_SCALE]);
         let lit = is_ce_lit(self.draw.stage);
         let lighting = values.lighting.filter(|_| lit);
         let direct = match lighting {
             Some(lighting) => lighting.first_direction,
             None => values.light_direct.filter(|_| lit).unwrap_or(self.draw.light_direct),
         };
-        put(&mut bytes, block, "u_light_direct", 0, &direct);
-        put(&mut bytes, block, "u_light_indirect", 0, &self.draw.light_indirect);
+        block.put(Uniform::LightDirect, 0, &direct);
+        block.put(Uniform::LightIndirect, 0, &self.draw.light_indirect);
         if lit {
-            for (row, value) in values.points.iter().enumerate() {
-                put(&mut bytes, block, "u_ce_point", row as u32, value);
-            }
+            block.rows(Uniform::Point, &values.point_rows());
         }
         let clock = Dx9Clock { time, values: values.functions.as_ref() };
         // The object's outputs at this draw's time (its functions run on the
@@ -965,12 +977,10 @@ impl CePassMaterial {
         if let Some(lighting) = &lighting {
             lighting.apply(&mut rows);
         }
-        for (row, value) in rows.iter().enumerate() {
-            put(&mut bytes, block, "u_texture_rows", row as u32, value);
-        }
+        block.rows(Uniform::TextureRows, &rows);
         let (facing, glancing) = self.draw.tints_at(clock);
-        put(&mut bytes, block, "u_tint_facing", 0, &facing);
-        put(&mut bytes, block, "u_tint_glancing", 0, &glancing);
+        block.put(Uniform::TintFacing, 0, &facing);
+        block.put(Uniform::TintGlancing, 0, &glancing);
         for (register, value) in &self.draw.constants {
             let mut value = *value;
             self.draw.animate_constant(*register, &mut value, clock);
@@ -990,10 +1000,10 @@ impl CePassMaterial {
                     value[*component] = if values.active_camo { 1.0 } else { 0.0 };
                 }
             }
-            put_register(&mut bytes, block, *register, value);
+            block.register(*register, value);
         }
         if let Some(tint) = &self.water_tint {
-            put_register(&mut bytes, block, 0, tint.constant(view.forward));
+            block.register(0, tint.constant(view.forward));
         }
         // Another water's ripples (the frame's first): its c2–c6 and c7's
         // fade and map size; this water's own detail bias and levels.
@@ -1010,7 +1020,7 @@ impl CePassMaterial {
                     // the source's last.
                     value = [value[0], mine[1], value[2], mine[3].min(value[3])];
                 }
-                put_register(&mut bytes, block, register, value);
+                block.register(register, value);
             }
         }
         // The object's fog (3-ce §A.2.5): from its bounding sphere's centre
@@ -1028,7 +1038,7 @@ impl CePassMaterial {
                 .map_or(view.position, |mesh| blam_tags::math::matrix_math::transform_point(&transform, mesh.desc.bounds.center()));
             let constants = source.fog(view).object_fog_constants(center);
             for (register, value) in registers.iter().zip(constants) {
-                put_register(&mut bytes, block, *register, value);
+                block.register(*register, value);
             }
         }
         // A transparent stage's vertex fog: c6–c8 into `u_gel_rows`, c9 (its
@@ -1039,17 +1049,15 @@ impl CePassMaterial {
             && source.object_fog_on()
         {
             let constants = source.fog(view).vertex_constants();
-            for (row, value) in [constants.c6, constants.c7, constants.c8].iter().enumerate() {
-                put(&mut bytes, block, "u_gel_rows", row as u32, value);
-            }
-            put(&mut bytes, block, "u_texture_rows", 9, &constants.c9);
+            block.rows(Uniform::GelRows, &[constants.c6, constants.c7, constants.c8]);
+            block.put(Uniform::TextureRows, 9, &constants.c9);
             if self.water_fog {
                 let register = if self.draw.stage == Dx9VertexStage::CeWaterOpacity { 2 } else { 1 };
-                put_register(&mut bytes, block, register, [1.0, 0.0, 0.0, 0.0]);
+                block.register(register, [1.0, 0.0, 0.0, 0.0]);
             }
         }
-        put(&mut bytes, block, "zwriteout", 0, &[1.0; 4]);
-        bytes
+        block.put(Uniform::ZWriteOut, 0, &[1.0; 4]);
+        block.bytes
     }
 }
 
@@ -1074,6 +1082,15 @@ impl MaterialPasses for CePassMaterial {
     /// The block holds the instance's placement.
     fn merges_instances(&self, _entry: EntryName) -> bool {
         false
+    }
+
+    fn shares_stage_bindings(&self, entry: EntryName) -> bool {
+        // This object's animated values affect only the block. Leave frame
+        // target reads and water's first-draw ripple selection in draw order.
+        entry == self.entry
+            && !crate::render::render::frame_caches_off("campaign_ce_objects")
+            && self.ripple_frame.is_none()
+            && self.textures.iter().all(|texture| texture.frame_target().is_none())
     }
 
     fn draw_block(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<Vec<u8>> {
@@ -1105,3 +1122,5 @@ impl MaterialPasses for CePassMaterial {
     }
 }
 
+#[cfg(test)]
+mod tests;

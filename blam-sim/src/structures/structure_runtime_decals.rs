@@ -53,6 +53,7 @@ use crate::physics::collision_instanced_geometry::{to_local, to_world};
 use crate::physics::collisions::LeafLocator;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
+use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::tag_files::BackendTags;
 use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::rotate_about_by_matrix;
@@ -341,9 +342,11 @@ pub struct DecalMesh {
     /// Its decal in the system's `decals[]`.
     pub decal_index: u16,
     pub bsp: BspIndex,
-    /// The runtime decal's cluster, and the cluster of the hit.
+    /// The runtime decal's cluster in its listing BSP.
     pub cluster: u16,
-    pub hit_cluster: Option<u16>,
+    /// Primary collision location. An instance spanning a seam can be
+    /// hit in a different BSP from the one that owns the geometry.
+    pub hit_cluster: Option<ClusterReference>,
     pub vertices: Vec<DecalVertex>,
     pub indices: Vec<u16>,
     /// The four-vertex quad on the hit plane.
@@ -355,6 +358,9 @@ pub struct DecalMesh {
     /// The hit, its normal and the instance it is on.
     pub hit_point: RealPoint3d,
     pub hit_normal: [f32; 3],
+    /// Instance indices are local to the collision BSP, which can differ
+    /// from the decal's listing BSP at a seam.
+    pub hit_bsp: BspIndex,
     pub instance: Option<u16>,
     pub pass: DecalPass,
     pub sprite: [f32; 4],
@@ -504,14 +510,14 @@ fn primary_collision(level: &Level, sampling: &LevelSampling, flags: DecalSystem
             && best.is_none_or(|x| h.t < x.t)
         {
             best_t = h.t;
-            best = Some(Hit { bsp: b.index, instance: None, surface: h.surface, t: h.t, point: [h.point.x, h.point.y, h.point.z] });
+            best = Some(Hit { bsp: b.index, leaf: Some(h.leaf), instance: None, surface: h.surface, t: h.t, point: [h.point.x, h.point.y, h.point.z] });
         }
         if !flags.no_instance_collision
             && let Some(h) = b.instances.test_vector(start, v, best_t, test)
             && best.is_none_or(|x| h.local.t < x.t)
         {
             best_t = h.local.t;
-            best = Some(Hit { bsp: b.index, instance: Some(h.instance), surface: h.local.surface, t: h.local.t, point: [h.point.x, h.point.y, h.point.z] });
+            best = Some(Hit { bsp: b.index, leaf: None, instance: Some(h.instance), surface: h.local.surface, t: h.local.t, point: [h.point.x, h.point.y, h.point.z] });
         }
     }
     let hit = best?;
@@ -532,6 +538,7 @@ fn primary_collision(level: &Level, sampling: &LevelSampling, flags: DecalSystem
 #[derive(Debug, Clone, Copy)]
 struct Hit {
     bsp: BspIndex,
+    leaf: Option<u32>,
     instance: Option<u16>,
     surface: u32,
     t: f32,
@@ -822,7 +829,13 @@ pub fn decal_meshes(level: &Level, sampling: &LevelSampling, system: &DecalSyste
     }
     projection.position = hit.point;
     let hit_point = arr_point(hit.point);
-    let hit_cluster = level.collision.cluster_at(level.active, hit_point).map(|c| c.cluster);
+    // collision_test_vector: the last leaf on a structure ray, the world
+    // point location for an instance (Ares collisions.cpp:930,1136).
+    let hit_cluster = match hit.leaf {
+        Some(leaf) => level.collision.bsp(hit.bsp).and_then(|b| b.cluster_of_leaf(leaf))
+            .map(|cluster| ClusterReference { bsp: hit.bsp, cluster }),
+        None => level.collision.cluster_at(level.active, hit_point),
+    };
     let hit_normal = level
         .collision
         .bsp(hit.bsp)
@@ -861,6 +874,7 @@ pub fn decal_meshes(level: &Level, sampling: &LevelSampling, system: &DecalSyste
             texture_scale,
             hit_point,
             hit_normal,
+            hit_bsp: hit.bsp,
             instance: hit.instance,
             pass: decal.pass,
             sprite: [0.0, 0.0, 1.0, 1.0],

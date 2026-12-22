@@ -3,12 +3,16 @@
 //! RenderSpotlight` M `0x1408DEFC0`, `sub_1408E0490`, `RenderSSLightInternal`
 //! M `0x1408DE5C0`), from Baboon's next/games/halo4/light_shadows (the engine
 //! half; the generate pass, the Poisson constants and the layer are
-//! blam-render's `render::render_lights_halo4::shadows`).
+//! blam-render's `render::render_lights_halo4::shadows`); and where the
+//! level looks for a lighting info's light ([`dynamic_light_search`]).
 
 use blam_tags::math::real_math::Plane;
-use blam_tags::math::real_math::{cross, dot};
+use blam_tags::math::real_math::{BoundingSphere, cross, dot, plus};
+use crate::objects::light_locations::{LightSearch, light_find_valid_point};
+use crate::objects::object_lights_halo4::cone_sphere;
 use crate::render::render_view::{DepthConvention, Mat4, View};
-use crate::structures::structure_lighting_info_halo4::Halo4DynamicLight;
+use crate::structures::structure_bsp_constants::ClusterReference;
+use crate::structures::structure_lighting_info_halo4::{Halo4DynamicLight, Halo4LightType};
 use crate::tag_files::tag_loader::TagLoader;
 use blam_tags::math::real_math::unit_above;
 
@@ -21,6 +25,21 @@ pub fn light_reach(light: &Halo4DynamicLight) -> f32 {
         let brightest = light.colour.iter().fold(0.0f32, |most, c| most.max(c.abs()));
         (brightest / std::f32::consts::PI).sqrt()
     }
+}
+
+/// Where the level looks for a lighting info's light, `locate` giving the
+/// cluster that holds a point: from the first point inside the world within
+/// a unit along its forward, its target (Sapien `0x1412FAD80`, `0x1412FB0C0`).
+/// Its bounds are its reach, or a spot's outer cone of that length
+/// (`0x1412FC250`). It has no owner, and no tag to look on with.
+pub fn dynamic_light_search(light: &Halo4DynamicLight, locate: &dyn Fn([f32; 3]) -> Option<ClusterReference>) -> LightSearch {
+    let marched = light_find_valid_point(locate, light.position, plus(light.position, light.forward));
+    let reach = light_reach(light);
+    let bounds = match light.light_type {
+        Halo4LightType::Spot => cone_sphere(light.position, light.forward, light.definition.outer_cone.to_radians(), reach),
+        _ => BoundingSphere { center: light.position, radius: reach },
+    };
+    LightSearch { point: marched.map_or(light.position, |(point, _)| point), bounds, falls_back: true, owner: None, end: None }
 }
 
 /// One shadowed light's camera (module doc).
@@ -157,7 +176,7 @@ pub fn gobo_aspect(reader: &TagLoader, light: &Halo4DynamicLight) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::structures::structure_lighting_info_halo4::{Halo4LightDefinition, Halo4LightType};
+    use crate::structures::structure_lighting_info_halo4::Halo4LightDefinition;
 
     /// `get_resoultion_from_quality(2)` (M `0x140EB3390`), as the renderer's
     /// map takes it.
@@ -175,6 +194,28 @@ mod tests {
             colour: [1.0, 1.0, 1.0],
             screen_space: true,
         }
+    }
+
+    /// A spot set into a ceiling is looked for from the first point below it
+    /// on its way out, and its bounds are its cone's; one buried deeper than
+    /// its target from where it stands. Controls: a point's bounds are its
+    /// reach, and a physically correct light's reach comes from its colour.
+    #[test]
+    fn a_lighting_infos_light_is_looked_for_along_its_forward() {
+        let below = |ceiling: f32| move |p: [f32; 3]| (p[2] < ceiling).then_some(ClusterReference { bsp: 0, cluster: 0 });
+        let light = spot(false);
+        let search = dynamic_light_search(&light, &below(4.9));
+        assert!(search.point[2] < 4.9 && search.point[2] > 4.75, "{search:?}");
+        let rim = 10.0 / 35f32.to_radians().cos();
+        assert!((search.bounds.radius - rim).abs() < 1e-4, "{search:?}");
+        assert!((search.bounds.center[2] - (5.0 - rim)).abs() < 1e-4, "about the light itself, not the point it is looked for at: {search:?}");
+        assert!(search.falls_back && search.owner.is_none() && search.end.is_none());
+        assert_eq!(dynamic_light_search(&light, &below(3.5)).point, light.position, "its target is buried too");
+        let mut point = light;
+        point.light_type = Halo4LightType::Point;
+        assert_eq!(dynamic_light_search(&point, &below(9.0)).bounds, BoundingSphere { center: point.position, radius: 20.0 });
+        point.definition.artistic = false;
+        assert!((dynamic_light_search(&point, &below(9.0)).bounds.radius - (1.0 / std::f32::consts::PI).sqrt()).abs() < 1e-6);
     }
 
     /// The map the generate pass writes and the place the pixel stage reads

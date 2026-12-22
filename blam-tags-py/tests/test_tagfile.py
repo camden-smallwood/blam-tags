@@ -59,6 +59,39 @@ def test_write_atomic_also_writes():
     assert os.path.getsize(path) == len(tag.write_to_bytes())
 
 
+def test_saves_refuse_a_read_only_tag():
+    tag = _fresh()
+    for save in (tag.write, tag.write_atomic):
+        path = os.path.join(tempfile.mkdtemp(), "locked.biped")
+        with open(path, "wb") as file:
+            file.write(b"original")
+        os.chmod(path, 0o444)
+        try:
+            save(path)
+            assert False, "a read-only tag must not be replaced"
+        except PermissionError:
+            pass
+        with open(path, "rb") as file:
+            assert file.read() == b"original"
+        assert os.listdir(os.path.dirname(path)) == ["locked.biped"]
+
+
+def test_saves_follow_a_link_to_the_tag():
+    # Making a link needs a privilege on Windows that CI may not have.
+    if os.name == "nt":
+        return
+    tag = _fresh()
+    for save in (tag.write, tag.write_atomic):
+        folder = tempfile.mkdtemp()
+        real, link = os.path.join(folder, "real.biped"), os.path.join(folder, "link.biped")
+        with open(real, "wb") as file:
+            file.write(b"original")
+        os.symlink(real, link)
+        save(link)
+        assert os.path.islink(link)
+        assert os.path.getsize(real) == len(tag.write_to_bytes())
+
+
 def test_errors_surface_as_distinct_exceptions():
     """Each Rust error type maps to its own Python exception, so callers can
     catch precisely what `blam-tags` raises."""

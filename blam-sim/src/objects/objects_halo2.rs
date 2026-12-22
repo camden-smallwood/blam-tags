@@ -6,8 +6,9 @@ use crate::models::models::{LoadedObject, LoadedRenderModel};
 use crate::objects::object_attachments_halo2::read_h2_attached_features;
 use crate::objects::objects::{ObjectLoad, ObjectReader};
 use crate::tag_files::object_load::load_cx::LoadCx;
-use crate::tag_files::object_load::load_guard::feature_into;
+use crate::tag_files::object_load::load_guard::{feature, feature_into};
 use blam_tags::TagFile;
+use blam_tags::game::GameId;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// A Halo 2 object's own flares, lights, antennas, particles, light volumes,
@@ -34,6 +35,24 @@ impl<R: ObjectReader + ?Sized> ObjectLoad<'_, R> {
             read_h2_object_features(self.reader, self.object, preview);
         });
     }
+}
+
+/// A Halo 2 object that draws no model, loaded as what the object itself
+/// brings: its change colors, its functions, and what hangs on it. The game
+/// submits an object's attachments whether or not it has a model
+/// (`render_submit.cpp`, Sapien `0x8208A0`), and with none an unnamed marker
+/// is the object's origin and a named one nothing (`0x9C5970`).
+pub fn h2_object_without_model<R: ObjectReader + ?Sized>(reader: &R, object: &TagFile) -> LoadedObject {
+    use crate::objects::object_functions::{read_change_colors, read_object_functions_for};
+    let mut loaded = LoadedObject::default();
+    let mut notes = Vec::new();
+    loaded.change_colors = feature(&mut notes, "its change colors", || read_change_colors(object));
+    loaded.object_functions = feature(&mut notes, "its functions", || read_object_functions_for(Some(GameId::Halo2), object, None));
+    feature_into(&mut notes, "its lights and effects", Arc::make_mut(&mut loaded.model), |preview| {
+        read_h2_object_features(reader, object, preview);
+    });
+    loaded.notes = notes;
+    loaded
 }
 
 /// What an object's passes read of the object itself (W9b): its change
@@ -102,6 +121,35 @@ impl H2ObjectState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An object that names no model (01a's red and green look lights)
+    /// keeps its flare, at its origin; one at a named marker, which only a
+    /// model could have, is nowhere.
+    #[test]
+    fn an_object_without_a_model_keeps_what_hangs_on_it() {
+        use crate::game::game_rules::SimRules;
+        use crate::tag_files::BackendTags;
+        use crate::tag_files::object_load::ObjectLoader;
+        use crate::tag_files::tag_loader::TagLoader;
+        use blam_tags::{StringIdData, TagFieldData, TagReferenceData};
+        const FLARE: &str = r"scenarios\looker_light";
+        let definitions = blam_tags::test_kits::definitions_root();
+        let reference = |group: [u8; 4], path: &str| TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(group), path.to_owned())) });
+        let mut flare = TagFile::new(definitions.join("halo2_mcc/lens_flare.json")).unwrap();
+        flare.root_mut().field_mut("bitmap").unwrap().set(reference(*b"bitm", r"effects\flare")).unwrap();
+        let provider = BackendTags::documents_only(GameId::Halo2).with_shared_document("lens_flare", FLARE, Arc::new(flare));
+        let loader = TagLoader::new(Arc::clone(provider.backend()), "", SimRules::of_game(Some(GameId::Halo2)), true).with_load_documents(provider.share_documents());
+        let reader = ObjectLoader(loader);
+        let mut object = crate::objects::object_definitions::stand_in_object(&definitions, GameId::Halo2, "unused").unwrap();
+        object.root_mut().field_path_mut("attachments[0]/type").unwrap().set(reference(*b"lens", FLARE)).unwrap();
+        let loaded = h2_object_without_model(&reader, &object);
+        assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
+        let flares = &loaded.model.h2.flares;
+        assert_eq!(flares.len(), 1);
+        assert_eq!((flares[0].position, flares[0].forward), ([0.0; 3], [1.0, 0.0, 0.0]));
+        object.root_mut().field_path_mut("attachments[0]/marker").unwrap().set(TagFieldData::OldStringId(StringIdData { string: "lamp".to_owned() })).unwrap();
+        assert!(h2_object_without_model(&reader, &object).model.h2.flares.is_empty());
+    }
 
     /// An object's state (W9b): its chosen colours worked by its function
     /// values (a `darken by` function at 0.5 halves them; the control: with

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use blam_tags::math::real_math::Aabb;
 use blam_tags::math::real_math::BoundingSphere;
+use blam_sim::models::models::BatchSortPosition;
 use crate::render_methods::render_method_submit::MaterialId;
 use crate::rasterizer::VertexLayoutId;
 use crate::rasterizer::rasterizer_states::VertexBufferDesc;
@@ -89,17 +90,25 @@ pub enum PartKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SortPoint {
     pub position: [f32; 3],
-    /// How much farther than `position` the part sorts: Halo 3's and
-    /// ODST's object parts a tenth per region (`add_transparent_mesh_part`'s
-    /// `region_index × 0.1`, Ares `render_objects.cpp:687`), else 0.
+    /// How much farther than `position` the part sorts: an object part's
+    /// own ([`BatchSortPosition::farther`]), else 0.
     pub farther: f32,
     /// The record's plane and radius, in the mesh's space, where the game
     /// hands them to `add_element` (Halo 3's and ODST's structure cluster
     /// and instance parts, Ares `render_structure.cpp:483, 586`): the plane
     /// split orders the part against the other transparents of its layer
-    /// ([`crate::render::render_sort`]). `None` sorts as
-    /// a point.
+    /// ([`crate::render::render_sort`]). Halo 2's, a BSP's `transparent
+    /// planes`, have no radius. `None` sorts as a point.
     pub plane: Option<SortPlane>,
+}
+
+impl SortPoint {
+    /// An object part's, where `bones` (skinning rows, three a node) pose
+    /// it: the same rows its vertices are posed by, or none where they are
+    /// drawn from bind space.
+    pub fn of_batch(place: BatchSortPosition, bones: Option<&[[f32; 4]]>) -> Self {
+        Self { position: place.posed(bones), farther: place.farther, plane: None }
+    }
 }
 
 /// A transparent's sorting plane: `s_positioning`'s `plane` (`n·p − d`)

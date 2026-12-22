@@ -680,10 +680,8 @@ fn instance_inputs(bsp: &LoadedBsp, root: &TagStruct<'_>) -> Vec<ImposterInstanc
         .enumerate()
         .map(|(i, instance)| {
             let own = stored.get(i);
-            let brightness = bsp
-                .prefabs
-                .as_ref()
-                .and_then(|m| m.instance_extras.get(i))
+            let extra = bsp.prefabs.as_ref().and_then(|m| m.instance_extras.get(i));
+            let brightness = extra
                 .map(|e| e.imposter_brightness)
                 .or_else(|| own.and_then(|e| e.read_real("imposter brightness")))
                 .unwrap_or(0.0);
@@ -691,10 +689,7 @@ fn instance_inputs(bsp: &LoadedBsp, root: &TagStruct<'_>) -> Vec<ImposterInstanc
                 let b = read_compression_bounds_at(root, usize::from(c));
                 [[b.px_min, b.py_min, b.pz_min], [b.px_max, b.py_max, b.pz_max]]
             });
-            let stored_policy = bsp
-                .prefabs
-                .as_ref()
-                .and_then(|m| m.instance_extras.get(i))
+            let stored_policy = extra
                 .map(|e| e.imposter_policy)
                 .or_else(|| own.map(|e| int(e, "imposter policy") as i8))
                 .unwrap_or(0);
@@ -707,7 +702,9 @@ fn instance_inputs(bsp: &LoadedBsp, root: &TagStruct<'_>) -> Vec<ImposterInstanc
                 brightness,
                 bounds,
                 stored_policy,
-                stored_transition_distance: own.and_then(|e| e.read_real("imposter transition complete distance")).unwrap_or(0.0),
+                stored_transition_distance: own.and_then(|e| e.read_real("imposter transition complete distance"))
+                    .or_else(|| extra.map(|e| e.authored_imposter_transition_distance))
+                    .unwrap_or(0.0),
             }
         })
         .collect()
@@ -904,6 +901,47 @@ mod tests {
         assert_eq!((reach.policies[1], reach.transition_distances[1]), (Some(1), Some(33.0)));
         let reach_box = build_instance_imposters(ImposterRules::Reach, &reach_in, &groups, &d);
         assert_eq!((reach_box.policies[1], reach_box.transition_distances[1]), (Some(2), Some(120.0)), "control: a box is built, the build's values stand");
+    }
+
+    #[test]
+    fn h2amp_imposter_build_keeps_the_authored_prefab_transition() {
+        use crate::structures::structure_prefabs_halo4::{InstanceExtra, StructurePrefabMerge};
+        use crate::structures::structures::InstanceInfo;
+
+        let tag = TagFile::new(blam_tags::test_kits::definitions_root().join("halo2amp_mcc/scenario_structure_bsp.json")).unwrap();
+        let mut definition = definition();
+        definition.checksums[0].transition_distance = 120.0;
+        let mut bsp = LoadedBsp {
+            index: 0,
+            structure: crate::structures::structures::structure_bsp_read(&tag, GameId::Halo2Amp).unwrap(),
+            geometry: Default::default(),
+            lightmap: None,
+            prefabs: Some(StructurePrefabMerge {
+                instance_extras: vec![InstanceExtra { authored_imposter_transition_distance: 75.0, ..Default::default() }],
+                ..Default::default()
+            }),
+            instance_groups: None,
+        };
+        bsp.structure.instances.push(InstanceInfo {
+            name: "a".into(),
+            transform: identity_at(0.0, 0.0, 0.0),
+            world_sphere_radius: 1.0,
+            imposter_transition_distance: 75.0,
+            ..Default::default()
+        });
+
+        let distances = |bsp: &LoadedBsp| {
+            let inputs = instance_inputs(bsp, &tag.root());
+            let built = build_instance_imposters(ImposterRules::Halo4, &inputs, &[group(&[0])], &definition);
+            (built.transition_distances[0], built.groups[0].maximum_imposter_distance, built.imposters[0].transition_distance)
+        };
+        assert_eq!(distances(&bsp), (Some(75.0), 75.0, 75.0));
+
+        // No authored distance: a group-build default must not replace the
+        // matching imposter's baked distance.
+        bsp.prefabs.as_mut().unwrap().instance_extras[0].authored_imposter_transition_distance = 0.0;
+        bsp.structure.instances[0].imposter_transition_distance = 2f32.powf(0.85) * 10.0;
+        assert_eq!(distances(&bsp), (Some(120.0), 120.0, 120.0));
     }
 
     /// A card policy with geometry is a card; the box sits in 85% of the

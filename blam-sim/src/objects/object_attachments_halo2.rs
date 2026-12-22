@@ -34,8 +34,9 @@
 //!   `lerp(size modifier, value)`. The light is on when its datum's bit 0
 //!   is set, its size is above 0 and any colour is not black.
 //! - **Drawn** (`sub_6BBFE0`, the visible-light gate of `render_lights`):
-//!   not `only render in first person` in a third-person view, and in a
-//!   cluster (datum +72); `rasterizer_render_light` (M `0x6B9840`) then
+//!   not `only render in first person` in a third-person view, bright enough
+//!   ([`halo2_light_visible`]) and in a cluster (datum +72);
+//!   `rasterizer_render_light` (M `0x6B9840`) then
 //!   draws render layers 14 (albedo) and 12 (diffuse) per light, and 13
 //!   (specular) only when the specular colour exceeds 0.01, which
 //!   `rasterizer_light_begin` (M `0x947870`) zeroes for a sphere light
@@ -54,8 +55,16 @@ use blam_tags::math::RealEulerAngles3d;
 
 use crate::geometry::geometry_sampling::{object_struct, read_tag};
 use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo2};
+use blam_tags::game::GameFamily;
+use blam_tags::math::real_math::{BoundingSphere, cross, distance, distance_squared, dot, length, perpendicular, plus, plus_scaled, scaled, unit_or_unchanged};
+use crate::objects::light_locations::{LightOwner, LightSearch, light_find_valid_point};
+use crate::objects::object_edits::ObjectMove;
+use crate::objects::lights::{LightGeometry, aim};
+use crate::physics::collisions::LeafLocator;
 use crate::render::render_objects_static_lighting_halo2::rotate_euler;
+use crate::scenario::scenario_lights::{LightShape, light_definition};
 use crate::scenario::scenario_zone_state::Level;
+use crate::structures::cluster_partitions::engine_point;
 use crate::structures::structures::tag_ref_field;
 use crate::tag_files::BackendTags;
 use blam_tags_definitions::runtime::TagReference;
@@ -105,6 +114,12 @@ pub fn halo2_attachments_read(object: &TagStruct<'_>) -> Vec<Halo2Attachment> {
         .collect()
 }
 
+/// Object definition `definition`'s attachments; none for a tag that does not
+/// read.
+pub fn halo2_definition_attachments(p: &BackendTags, definition: &TagReference, warnings: &mut Vec<String>) -> Vec<Halo2Attachment> {
+    read_tag(p, definition, warnings).and_then(|tag| object_struct(tag.root(), 0).map(|object| halo2_attachments_read(&object))).unwrap_or_default()
+}
+
 /// Per [`Level::objects`] index, its definition's attachments, each
 /// definition read once.
 pub fn halo2_object_attachments(level: &Level, p: &BackendTags, warnings: &mut Vec<String>) -> Vec<Vec<Halo2Attachment>> {
@@ -118,7 +133,7 @@ pub fn halo2_object_attachments(level: &Level, p: &BackendTags, warnings: &mut V
             if let Some(known) = by_definition.get(&key) {
                 return known.clone();
             }
-            let read = read_tag(p, def, warnings).map(|t| object_struct(t.root(), 0).map(|s| halo2_attachments_read(&s)).unwrap_or_default()).unwrap_or_default();
+            let read = halo2_definition_attachments(p, def, warnings);
             by_definition.insert(key, read.clone());
             read
         })
@@ -139,10 +154,13 @@ pub enum Halo2LightType {
 pub mod light_flags {
     pub const NO_ILLUMINATION: u32 = 1 << 0;
     pub const NO_SPECULAR: u32 = 1 << 1;
+    pub const NO_SHADOW: u32 = 1 << 3;
     pub const ONLY_FIRST_PERSON: u32 = 1 << 5;
     pub const ONLY_THIRD_PERSON: u32 = 1 << 6;
+    pub const ONLY_DYNAMIC_ENVMAP: u32 = 1 << 10;
     pub const IGNORE_PARENT_OBJECT: u32 = 1 << 11;
     pub const IGNORE_ALL_PARENTS: u32 = 1 << 13;
+    pub const FRAMERATE_KILLER: u32 = 1 << 20;
 }
 
 /// What a `light` tag gives a dynamic light (the fields `sub_8ED2A0`,
@@ -158,6 +176,13 @@ pub struct Halo2LightDefinition {
     pub size: [f32; 2],
     pub radius: f32,
     pub specular_radius: f32,
+    /// `bounding radius`: the least radius its bounding sphere takes.
+    pub bounding_radius: f32,
+    /// The shape of any light but a sphere.
+    pub frustum: Option<LightShape>,
+    /// How far past its sphere it begins to fade out, by its `illumination
+    /// fade`.
+    pub fade_begins: f32,
     /// `interpolation flags`: `blend in hsv`, `...more colors`.
     pub hsv: bool,
     pub more_colors: bool,
@@ -177,7 +202,8 @@ pub struct Halo2LightDefinition {
 /// What `sub_8ED2A0` leaves a light at one value: its diffuse and specular
 /// colours scaled by its brightness (each at most 4, the GL preview's
 /// `H2Light::shine`), its size and its radius (`max(radius, specular
-/// radius) × size`, `sub_8EB100` as `light_new_from_scenario` takes it).
+/// radius) × size`, `sub_8EB100` as `light_new_from_scenario` takes it; a
+/// frustum's is how far it reaches).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Halo2LightShine {
     pub diffuse: [f32; 3],
@@ -194,6 +220,80 @@ pub const HALO2_DISTANCE_ATTENUATION: &str = "rasterizer\\distance_attenuation";
 
 fn lerp(bounds: [f32; 2], t: f32) -> f32 {
     bounds[0] * (1.0 - t) + bounds[1] * t
+}
+
+/// The squared length one of a light's colours must pass for it to draw.
+const LEAST_VISIBLE_COLOR: f32 = 0.05;
+
+/// Whether a light of these colours (0 to 1, before its brightness) is
+/// bright enough to draw (MCC Sapien `0x9F7580`). A view collects no dim
+/// light (`0x673F70`), so its lens flare does not draw either.
+pub fn halo2_light_visible(diffuse: [f32; 3], specular: [f32; 3]) -> bool {
+    [diffuse, specular].iter().any(|&color| dot(color, color) > LEAST_VISIBLE_COLOR)
+}
+
+/// How far a light takes to fade out by its distance (MCC Sapien
+/// `0x9F94D0`).
+const LIGHT_FADE_LENGTH: f32 = 10.0;
+/// The part of itself a light must keep, and the radius it must reach, for
+/// a view to collect it (MCC Sapien `0x9F7580`).
+const LEAST_COLLECTED: f32 = 0.0001;
+
+/// How far past its sphere a light of this `illumination fade` begins to
+/// fade out (MCC Sapien `0xE18BC4`).
+fn light_fade_begins(option: Option<&str>) -> f32 {
+    match option.map(|option| option.trim().to_ascii_lowercase()).as_deref() {
+        Some("fade far") => 15.0,
+        Some("fade medium") => 10.0,
+        Some("fade close") => 5.0,
+        Some("fade very close") => 0.0,
+        _ => 20.0,
+    }
+}
+
+/// The sphere round `points` (MCC Sapien `0xB5EC00`): its centre halfway
+/// between the two farthest apart, out to the point farthest from there.
+fn sphere_round(points: &[[f32; 3]]) -> BoundingSphere {
+    let first = points.first().copied().unwrap_or_default();
+    let mut ends = (first, first);
+    for (index, &a) in points.iter().enumerate() {
+        for &b in &points[index + 1..] {
+            if distance_squared(a, b) > distance_squared(ends.0, ends.1) {
+                ends = (a, b);
+            }
+        }
+    }
+    let center = scaled(plus(ends.0, ends.1), 0.5);
+    BoundingSphere { center, radius: points.iter().map(|&point| distance(point, center)).fold(0.0, f32::max) }
+}
+
+/// A light as a view collects it, for itself and for its lens flare (MCC
+/// Sapien `0x673F70`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Halo2FlareLight {
+    pub search: LightSearch,
+    /// The sphere its fade is measured from.
+    lit: BoundingSphere,
+    fade_begins: f32,
+}
+
+impl Halo2FlareLight {
+    /// How much of the light is left at its distance from an eye at `eye`
+    /// (its datum's `+256`).
+    pub fn fade(&self, eye: [f32; 3]) -> f32 {
+        let past = distance(self.lit.center, eye) - self.lit.radius - self.fade_begins;
+        1.0 - (past / LIGHT_FADE_LENGTH).clamp(0.0, 1.0)
+    }
+
+    /// Whether the light has not faded out for an eye at `eye`.
+    pub fn reaches(&self, eye: [f32; 3]) -> bool {
+        self.fade(eye) > LEAST_COLLECTED
+    }
+
+    /// The light after its object's move ([`LightSearch::moved`]).
+    pub fn moved(&self, by: &ObjectMove) -> Self {
+        Self { search: self.search.moved(by), lit: BoundingSphere { center: by.point(self.lit.center), ..self.lit }, ..*self }
+    }
 }
 
 impl Halo2LightDefinition {
@@ -235,6 +335,14 @@ impl Halo2LightDefinition {
             Some("very low") => 3,
             _ => 0,
         };
+        let frustum = match light_definition(GameFamily::Halo2, root).0 {
+            LightShape::Sphere { .. } => None,
+            // A pyramid's near end is a point (MCC Sapien `0x9F6640`).
+            LightShape::Frustum { height_scale, field_of_view, falloff, cutoff, .. } if kind == Halo2LightType::Pyramid => {
+                Some(LightShape::Frustum { near_width: 0.0, height_scale, field_of_view, falloff, cutoff })
+            }
+            shape => Some(shape),
+        };
         Self {
             tag,
             kind,
@@ -242,6 +350,9 @@ impl Halo2LightDefinition {
             size,
             radius,
             specular_radius,
+            bounding_radius: root.read_real("bounding radius").unwrap_or(0.0),
+            frustum,
+            fade_begins: light_fade_begins(root.read_enum_option("illumination fade").as_deref()),
             hsv: interpolation.iter().any(|n| n.starts_with("blend in hsv")),
             more_colors: interpolation.iter().any(|n| n.starts_with("...more colors")),
             diffuse: saturate(diffuse),
@@ -277,22 +388,74 @@ impl Halo2LightDefinition {
     }
 
     /// `sub_8ED2A0` at `value` (module doc): `None` while the light is out
-    /// (size not above 0, every colour black) or reaches nothing.
+    /// (size not above 0), too dim to draw ([`halo2_light_visible`]) or
+    /// reaches nothing.
     pub fn shine(&self, value: f32) -> Option<Halo2LightShine> {
         let flags = RgbInterpolation { hsv: self.hsv, long_way: self.more_colors };
         let diffuse = rgb_colors_interpolate_halo2(flags, self.diffuse[0], self.diffuse[1], value).map(|c| c.clamp(0.0, 1.0));
         let specular = rgb_colors_interpolate_halo2(flags, self.specular[0], self.specular[1], value).map(|c| c.clamp(0.0, 1.0));
         let brightness = (lerp(self.brightness, value) * 2.0).clamp(0.0, 4.0);
         let size = lerp(self.size, value);
-        let lit = diffuse.iter().chain(&specular).any(|c| *c != 0.0);
-        if size <= 0.0 || !lit {
+        if size <= 0.0 || !halo2_light_visible(diffuse, specular) {
             return None;
         }
-        let radius = self.radius.max(self.specular_radius) * size;
+        let reach = self.frustum.as_ref().map_or(self.radius.max(self.specular_radius), LightShape::reach);
+        let radius = reach * size;
         if radius <= 0.0001 {
             return None;
         }
         Some(Halo2LightShine { diffuse: diffuse.map(|c| (c * brightness).min(4.0)), specular: specular.map(|c| (c * brightness).min(4.0)), brightness, size, radius })
+    }
+
+    /// The light's bounding sphere (MCC Sapien `0x9F8120`): about `point`,
+    /// the place it is looked for at, `offset` along the way to its target,
+    /// and as large as its upper `size modifer` makes it. A frustum's
+    /// reaches the corners of its far end, `offset` or not.
+    pub fn bounding_sphere(&self, point: [f32; 3], offset: f32) -> BoundingSphere {
+        let (offset, reach) = match &self.frustum {
+            Some(frustum) => {
+                let (width, height) = frustum.frustum_size(frustum.reach()).unwrap_or_default();
+                (0.0, length([frustum.reach(), width * 0.5, height * 0.5]))
+            }
+            None if self.has(light_flags::NO_SPECULAR) => (offset, self.radius),
+            None => (offset, self.radius.max(self.specular_radius)),
+        };
+        BoundingSphere { center: point, radius: offset + (reach * self.size[1]).max(self.bounding_radius) }
+    }
+
+    /// Where a light standing at `point` is looked for (MCC Sapien
+    /// `0x9F7640`): one that casts no shadow falls back on its owner's
+    /// location, an ownerless one on its bounding sphere's centre.
+    pub fn search(&self, point: [f32; 3], offset: f32, owner: Option<LightOwner>) -> LightSearch {
+        LightSearch { point, bounds: self.bounding_sphere(point, offset), falls_back: self.has(light_flags::NO_SHADOW), owner, end: None }
+    }
+
+    /// The light at `position` as a third-person view collects it for its
+    /// lens flare, looked for at `marched` (a point toward its target and
+    /// how far along that is) where it has one. None for a light no such
+    /// view collects.
+    pub fn flare_light(&self, position: [f32; 3], forward: [f32; 3], marched: Option<([f32; 3], f32)>, owner: Option<LightOwner>) -> Option<Halo2FlareLight> {
+        let (point, offset) = marched.unwrap_or((position, 0.0));
+        let search = self.search(point, offset, owner);
+        if self.has(light_flags::ONLY_FIRST_PERSON) || search.bounds.radius <= LEAST_COLLECTED {
+            return None;
+        }
+        // A frustum fades by the sphere round its eight corners. The roll
+        // of an attached one is not kept with its flare.
+        let lit = self.frustum.as_ref().map_or(search.bounds, |frustum| {
+            let up = unit_or_unchanged(perpendicular(forward));
+            let right = cross(forward, up);
+            let corners: Vec<[f32; 3]> = [0.0, frustum.reach()]
+                .into_iter()
+                .flat_map(|along| {
+                    let (width, height) = frustum.frustum_size(along).unwrap_or_default();
+                    let middle = plus_scaled(position, forward, along);
+                    [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)].map(|(x, y)| plus_scaled(plus_scaled(middle, right, x * width), up, y * height))
+                })
+                .collect();
+            sphere_round(&corners)
+        });
+        Some(Halo2FlareLight { search, lit, fade_begins: self.fade_begins })
     }
 
     /// Whether `rasterizer_render_light` draws its specular layer outside a
@@ -317,9 +480,28 @@ pub enum Halo2LightSource {
     /// Object `object`'s attachment `attachment`.
     Object { object: usize, attachment: usize },
     /// Light `light` an effect running on object `object` makes
-    /// (`effect_generate_part` → `sub_A861F0`, MCC halo2_mcc_tool), attached
-    /// to the object unless its part is made unattached.
-    Effect { object: usize, light: usize, attached: bool },
+    /// (`effect_generate_part` → `sub_A861F0`, MCC halo2_mcc_tool).
+    Effect { object: usize, light: usize },
+}
+
+impl Halo2LightSource {
+    /// The object the light hangs on: an effect's is kept apart, and what
+    /// goes by a light's object takes it for one of none (MCC Sapien
+    /// `0x9F7250`).
+    pub fn parent(&self) -> Option<usize> {
+        match *self {
+            Self::Object { object, .. } => Some(object),
+            Self::Scenario(_) | Self::Effect { .. } => None,
+        }
+    }
+
+    /// The object that made the light; a scenario light has none.
+    pub fn owner_object(&self) -> Option<usize> {
+        match *self {
+            Self::Object { object, .. } | Self::Effect { object, .. } => Some(object),
+            Self::Scenario(_) => None,
+        }
+    }
 }
 
 /// A scenario light placed (`light_new_from_scenario`): at the placement's
@@ -334,6 +516,59 @@ pub struct Halo2ScenarioLight {
     /// The placement's `lightmap type` is `lightmaps only`
     /// ([`Halo2LightDefinition::scenario_light_created`]'s argument).
     pub lightmaps_only: bool,
+    /// The placement's `target point`.
+    pub target_point: [f32; 3],
+    /// The shape its `custom geometry` gives in place of the tag's.
+    pub custom_geometry: Option<LightShape>,
+}
+
+impl Halo2ScenarioLight {
+    /// The light as placed (`sub_8EB100`, halo2_tag_test): `definition` with
+    /// the placement's own type and radius where it gives custom geometry. A
+    /// sphere's specular radius keeps its share of the tag's radius.
+    pub fn as_placed(&self, definition: &Halo2LightDefinition) -> Halo2LightDefinition {
+        let mut placed = definition.clone();
+        match self.custom_geometry {
+            Some(LightShape::Sphere { radius }) => {
+                placed.kind = Halo2LightType::Sphere;
+                placed.frustum = None;
+                placed.radius = radius;
+                placed.specular_radius = if definition.specular_radius != 0.0 { definition.specular_radius / definition.radius * radius } else { radius };
+            }
+            Some(shape @ LightShape::Frustum { .. }) => {
+                if definition.kind == Halo2LightType::Sphere {
+                    placed.kind = Halo2LightType::Projective;
+                }
+                placed.frustum = Some(shape);
+            }
+            None => {}
+        }
+        placed
+    }
+
+    /// Where the light `definition` ([`Self::as_placed`]) stands, and its
+    /// target (`light_new_from_scenario`, halo2_tag_test `0x8EB8E0`): one
+    /// that casts shadows stands 0.001 toward its target.
+    pub fn aimed(&self, definition: &Halo2LightDefinition) -> ([f32; 3], [f32; 3]) {
+        let geometry = match &definition.frustum {
+            Some(frustum) => LightGeometry { frustum: true, cutoff: frustum.reach(), ..LightGeometry::default() },
+            None => LightGeometry { radius: definition.radius.max(definition.specular_radius), ..LightGeometry::default() },
+        };
+        let steps_off = !definition.has(light_flags::NO_ILLUMINATION | light_flags::NO_SHADOW);
+        aim(self.position, self.forward, self.target_point, &geometry, steps_off)
+    }
+
+    /// The light `definition` ([`Self::as_placed`]) as a view of `level`
+    /// collects it for its lens flare; none for one that is never collected.
+    pub fn flare_light(&self, level: &Level, definition: &Halo2LightDefinition) -> Option<Halo2FlareLight> {
+        // A scenario light's value is 1.
+        if !halo2_light_visible(definition.diffuse[1], definition.specular[1]) {
+            return None;
+        }
+        let (position, target) = self.aimed(definition);
+        let marched = light_find_valid_point(&|p| level.collision.cluster_at(level.active, engine_point(p)), position, target);
+        definition.flare_light(position, self.forward, marched, None)
+    }
 }
 
 /// A placement's forward and up (`rotate_euler`).
@@ -351,7 +586,17 @@ pub fn halo2_scenario_lights(level: &Level) -> Vec<Halo2ScenarioLight> {
         .filter_map(|(index, light)| {
             let tag = light.definition.clone().filter(|d| !d.path.is_empty())?;
             let (forward, up) = halo2_light_axes(light.rotation);
-            Some(Halo2ScenarioLight { index, tag, position: [light.position.x, light.position.y, light.position.z], forward, up, lightmaps_only: light.lightmaps_only })
+            let position = light.position.to_array();
+            Some(Halo2ScenarioLight {
+                index,
+                tag,
+                position,
+                forward,
+                up,
+                lightmaps_only: light.lightmaps_only,
+                target_point: light.target_point.map_or(position, |target| target.to_array()),
+                custom_geometry: light.custom_geometry,
+            })
         })
         .collect()
 }
@@ -512,6 +757,136 @@ mod tests {
         assert!(l.shine(0.0).is_none(), "black at value 0");
         let half = l.shine(0.5).expect("lit at 0.5");
         assert!((half.brightness - 1.5).abs() < 1e-6 && (half.diffuse[2] - 0.75).abs() < 1e-6, "{half:?}");
+    }
+
+    /// A light draws once either colour's squared length passes 0.05, however
+    /// bright it is, in a level and on a previewed object alike, and its
+    /// flare with it. The control: the dim one still has a colour.
+    #[test]
+    fn a_dim_light_draws_neither_itself_nor_its_flare() {
+        use crate::objects::lights_halo2::H2Light;
+        use crate::render::render_layers_dx9::Dx9Layer;
+        for (diffuse, specular, drawn) in [(0.12, 0.0, false), (0.13, 0.0, true), (0.12, 0.12, false), (0.0, 0.13, true)] {
+            let placed = Halo2LightDefinition { specular: [[specular; 3]; 2], brightness: [2.0; 2], ..light([[diffuse; 3]; 2]) };
+            assert_eq!(placed.shine(1.0).is_some(), drawn, "placed, {diffuse} and {specular}");
+            let attached = H2Light {
+                interpolation: RgbInterpolation::default(),
+                size: placed.size,
+                specular: placed.specular,
+                diffuse: placed.diffuse,
+                brightness: placed.brightness,
+                color_animation: None,
+                brightness_animation: None,
+                diffuse_layer: Dx9Layer::LightDiffuse,
+                radius: placed.radius,
+                specular_radius: placed.specular_radius,
+                effect_duration: 0.0,
+                effect_falloff: 0,
+                path: String::new(),
+            };
+            assert_eq!(attached.shine(1.0, 0.0).is_some(), drawn, "attached, {diffuse} and {specular}");
+            assert_eq!(attached.flare_color(1.0, 0.0), drawn.then_some([diffuse; 3]), "its flare, {diffuse} and {specular}");
+            assert_eq!(attached.diffuse_at(1.0, 0.0), Some([diffuse; 3]));
+        }
+    }
+
+    /// Each kind of light is gone 10 past where its `illumination fade`
+    /// begins, a frustum measured from the sphere round its corners: here
+    /// about the middle of its far end. One only the first person sees is
+    /// never collected.
+    #[test]
+    fn a_light_with_a_flare_is_collected_until_it_has_faded_out() {
+        let sphere = Halo2LightDefinition { fade_begins: light_fade_begins(Some("fade close")), ..light([[1.0; 3]; 2]) };
+        let shape = LightShape::Frustum { near_width: 0.0, height_scale: 1.0, field_of_view: std::f32::consts::FRAC_PI_2, falloff: 1.0, cutoff: 3.0 };
+        let frustum = Halo2LightDefinition { kind: Halo2LightType::Projective, frustum: Some(shape), fade_begins: light_fade_begins(Some("fade very close")), ..light([[1.0; 3]; 2]) };
+        assert!((frustum.bounding_sphere([0.0; 3], 0.0).radius - 27.0f32.sqrt()).abs() < 1e-4);
+        for (definition, gone) in [(&sphere, 4.0 + 5.0 + 10.0), (&frustum, 3.0 + 18.0f32.sqrt() + 10.0)] {
+            let light = definition.flare_light([0.0; 3], [1.0, 0.0, 0.0], None, None).expect("collected");
+            assert!(light.reaches([gone - 0.1, 0.0, 0.0]), "{:?}", definition.kind);
+            assert!(!light.reaches([gone + 0.1, 0.0, 0.0]), "{:?}", definition.kind);
+            assert_eq!(light.fade([gone - 10.1, 0.0, 0.0]), 1.0);
+            assert!((light.fade([gone - 2.5, 0.0, 0.0]) - 0.25).abs() < 1e-4, "{:?}", definition.kind);
+            let first_person = Halo2LightDefinition { flags: light_flags::ONLY_FIRST_PERSON, ..definition.clone() };
+            assert_eq!(first_person.flare_light([0.0; 3], [1.0, 0.0, 0.0], None, None), None);
+        }
+        assert_eq!(light_fade_begins(None), 20.0);
+    }
+
+    fn scenario_light(position: [f32; 3], target_point: [f32; 3]) -> Halo2ScenarioLight {
+        Halo2ScenarioLight {
+            index: 0,
+            tag: TagReference::default(),
+            position,
+            forward: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            lightmaps_only: false,
+            target_point,
+            custom_geometry: None,
+        }
+    }
+
+    /// A light standing under the floor and aimed up through it is looked for
+    /// from where its way comes out, its sphere grown by how far that is. It
+    /// stays where it stands. Control: one aimed down is looked for where it
+    /// stands, which is in no cluster.
+    #[test]
+    fn a_light_under_the_floor_is_found_on_the_way_to_its_target() {
+        use crate::objects::light_locations::light_find_valid_point;
+        use crate::structures::structure_bsp_constants::ClusterReference;
+        let above_floor = |p: [f32; 3]| (p[2] > 0.0).then_some(ClusterReference { bsp: 0, cluster: 3 });
+        let definition = Halo2LightDefinition { flags: light_flags::NO_SHADOW, ..light([[1.0; 3]; 2]) };
+        let up = scenario_light([0.0, 0.0, -0.5], [0.0, 0.0, 9.0]);
+        let (position, target) = up.aimed(&definition);
+        assert_eq!((position, target), ([0.0, 0.0, -0.5], [0.0, 0.0, 3.5]), "4 along the way: its radius");
+        let (point, offset) = light_find_valid_point(&above_floor, position, target).expect("found above the floor");
+        let search = definition.search(point, offset, None);
+        assert!(above_floor(search.point).is_some());
+        assert_eq!(search.bounds, BoundingSphere { center: point, radius: offset + 4.0 });
+        let down = scenario_light([0.0, 0.0, -0.5], [0.0, 0.0, -9.0]);
+        let (position, target) = down.aimed(&definition);
+        assert_eq!(light_find_valid_point(&above_floor, position, target), None);
+    }
+
+    /// One that casts shadows stands 0.001 toward its target and gets no
+    /// fallback; one that casts none stays put and gets it. With its target
+    /// on itself it aims along its forward.
+    #[test]
+    fn a_shadow_casting_light_steps_off_and_does_not_fall_back() {
+        let placed = scenario_light([0.0; 3], [0.0; 3]);
+        for (flags, x, falls_back) in [(0, 0.001, false), (light_flags::NO_SHADOW, 0.0, true), (light_flags::NO_ILLUMINATION, 0.0, false)] {
+            let definition = Halo2LightDefinition { flags, ..light([[1.0; 3]; 2]) };
+            let (position, target) = placed.aimed(&definition);
+            assert_eq!((position, target), ([x, 0.0, 0.0], [4.0, 0.0, 0.0]), "flags {flags:#x}");
+            assert_eq!(definition.search(position, 0.0, None).falls_back, falls_back, "flags {flags:#x}");
+        }
+    }
+
+    /// The sphere takes the upper size, leaves the specular radius out with
+    /// `no specular`, and is never under the tag's bounding radius.
+    #[test]
+    fn a_light_s_bounding_sphere_follows_its_tag() {
+        let base = Halo2LightDefinition { size: [1.0, 2.0], radius: 3.0, specular_radius: 5.0, ..light([[1.0; 3]; 2]) };
+        assert_eq!(base.bounding_sphere([0.0; 3], 0.25).radius, 10.25);
+        assert_eq!(Halo2LightDefinition { flags: light_flags::NO_SPECULAR, ..base.clone() }.bounding_sphere([0.0; 3], 0.0).radius, 6.0);
+        assert_eq!(Halo2LightDefinition { bounding_radius: 20.0, ..base }.bounding_sphere([0.0; 3], 0.0).radius, 20.0);
+    }
+
+    /// A placement's custom geometry replaces the tag's type and radius, and
+    /// scales the specular radius with it. Control: without it the tag's.
+    #[test]
+    fn custom_geometry_replaces_the_tag_s() {
+        let definition = Halo2LightDefinition { specular_radius: 2.0, ..light([[1.0; 3]; 2]) };
+        let mut placed = scenario_light([0.0; 3], [0.0; 3]);
+        assert_eq!(placed.as_placed(&definition), definition);
+        placed.custom_geometry = Some(LightShape::Sphere { radius: 1.0 });
+        let small = placed.as_placed(&definition);
+        assert_eq!((small.radius, small.specular_radius), (1.0, 0.5));
+        assert_eq!(small.shine(1.0).map(|shine| shine.radius), Some(1.0));
+        placed.custom_geometry = Some(LightShape::Frustum { near_width: 1.0, height_scale: 1.0, field_of_view: 0.5, falloff: 1.0, cutoff: 2.0 });
+        let beam = placed.as_placed(&definition);
+        assert_eq!((beam.kind, beam.frustum), (Halo2LightType::Projective, placed.custom_geometry));
+        placed.custom_geometry = Some(LightShape::Sphere { radius: 1.0 });
+        assert_eq!(placed.as_placed(&beam).frustum, None);
     }
 
     /// A sphere never draws specular outside a cinematic; a frustum does
