@@ -55,7 +55,7 @@ impl H2ModelRules {
         Self { place: if sky { Dx9Place::Sky } else { Dx9Place::Object } }
     }
 
-    fn requests_with_lighting(&self, part: &PartRequest<'_>, vertex_lit: bool) -> Vec<PartMaterial> {
+    fn requests_with_lighting(self, part: &PartRequest<'_>, vertex_lit: bool) -> Vec<PartMaterial> {
         let Some(reference) = part.shader else { return Vec::new() };
         let slot = reference.group.map(|group| TagReferenceAt { group, name: reference.path.as_str() });
         let shader = surface_shader(part.tags, slot);

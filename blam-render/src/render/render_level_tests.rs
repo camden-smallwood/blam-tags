@@ -399,6 +399,20 @@ fn halo_2_new_mombasa_bridge_surfaces_keep_their_shading() {
         let clipped = area.filter(|p| p[..3].iter().all(|&c| if dark { c < 16 } else { c > 248 })).count();
         assert!(clipped * 100 < limit * (right - left) * (top - bottom), "{label}: {clipped} clipped pixels");
     }
+    // This car's initial sphere center is below the road. Its origin is
+    // inside cluster 14, so it must be reachable without "All clusters".
+    let input = shot.input(view_at(game, [-300.28, 318.67, 3.71], -0.14, 0.01, [640, 400]));
+    let frame = shot.frame(&input);
+    let world = &shot.preview.world;
+    let objects = world.objects.objects();
+    let car = objects.iter().find_map(|(id, row)| {
+        ((row.transform[9] + 283.135).abs() < 0.01
+            && objects.definition_of(id).is_some_and(|def| def.tag.path.ends_with(r"\uberchassis"))).then_some(id)
+    }).expect("the bridge car is placed");
+    assert!(frame.visible.set.instances.iter().any(|&(slot, _)| {
+        let row = world.instances.get(slot);
+        row.object == Some(car) && row.layer == Layer::Objects && row.tags == DrawableTags::OBJECT
+    }), "the car must be visible above the road");
 }
 
 #[test]

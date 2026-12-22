@@ -29,7 +29,7 @@ pub struct LightOwner {
 
 /// The cluster `owner`'s stored location names in `level`
 /// ([`object_stored_location`]).
-fn owner_cluster(level: &Level, owner: &LightOwner) -> Option<ClusterReference> {
+pub(super) fn owner_cluster(level: &Level, owner: &LightOwner) -> Option<ClusterReference> {
     let retry = ObjectLocationRetry::for_game(level.scenario.game);
     let contact = |centre: [f32; 3], radius: f32| sphere_contact_cluster(&level.collision, level.active, centre, radius);
     object_stored_location(
