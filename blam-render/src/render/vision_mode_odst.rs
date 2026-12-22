@@ -1,357 +1,427 @@
-//! VISR (vision mode) over an ODST level: the `vision_mode` tag's settings,
-//! the constants the engine gives the composite, and the composite itself
-//! as a full-screen stage after the post chain. ODST only (Halo 3 has no
-//! vision mode; nothing in Ares corresponds), read in ODST's
-//! `atlas_tag_test.exe`:
+//! ODST's VISR (`vision_mode_render`, tag_test `0x14059BF10`): the outlines a
+//! `vision_mode` tag draws over the finished picture, each kind of object in its
+//! own color, and the ping that runs out over the world. Explicit shader 91,
+//! `hud_camera_nightvision`; the settings and the numbers it reads are
+//! [`VisionMode`]'s and [`VisrConstants`]'.
 //!
-//! - When: in the HUD stage, after the scene's postprocess, while the
-//!   screen effect's `vision mode` is above 0 (`vision_mode_render`,
-//!   `0x14059BF10`; explicit shader 91, `hud_camera_nightvision`).
-//! - Settings: the scenario's `vision mode override`, else
-//!   `rasterizer_globals` `Vision Mode Settings` (`vision_mode_get_globals`,
-//!   `0x14059B7F0`); the ping block by camera (`vision_mode_get_ping_settings`,
-//!   `0x14059B8A0`: 0 on foot, 1 in a vehicle seat, 2 a flying camera).
-//! - Constants (`vision_mode_set_shader_constants`, `0x14059C370`):
-//!   `falloff = (8^(1/8) / radius)`; with the ping cycle
-//!   `C = speed·delay + width + radius` and the phase `p` (cycles, kept in
-//!   `[1, 2)` once the first ping has gone out), `ping = (C·frac(p),
-//!   min(C·p, radius), −1/width, falloff power)`; per class `i`, with the
-//!   colour functions evaluated at `frac(p)` and `s` the vision intensity:
-//!   `colors[i][0] = (default·intensity·s, alpha·s)`, `colors[i][1] =
-//!   (ping·ping intensity·s, overlapping dimming factor)`.
-//! - Composite (`hud_camera_nightvision.hlsl`, DX11 path): the Laplacian of
-//!   scene depth over the four neighbours, divided by the centre (discard
-//!   at or below 1/255); the class index from stencil `(s + 32) >> 6`;
-//!   dimmed by the class's factor where the Laplacian is positive; the
-//!   distance falloff `exp2(−(d·falloff.x)^8)`, the clip at `ping.y`, the
-//!   pulse `saturate(1 + ping.z·(ping.x − d))^4` behind the wavefront; out
-//!   `rgb = g·(default + ping colour·pulse)·mask`, `a = default.a·mask`
-//!   (`LDR_ALPHA_ADJUST` is `g_exposure.w`, 1 here).
+//! - When: after the scene's own end of the picture, while the screen effects'
+//!   `vision mode` is above 0 (Sapien `0x14064F740`), or by the viewer's switch.
+//! - Outlines: the Laplacian of the depth over its four neighbors, as a share of
+//!   the depth between them. Where it is positive the class's `overlapping
+//!   dimming factor` takes from it.
+//! - Classes: the stencil says what stands at a pixel, `(stencil + 32) >> 6`.
+//!   The view starts it at 254, which is the last class, and the objects of the
+//!   other classes are drawn into it again (`0x14089E4F0`, `0x14089F5F0`).
+//!   Structure and instanced geometry stay in the last class.
+//! - Blend: the class's alpha is only what it takes from the picture, so a class
+//!   of alpha 0 still adds its color.
 //!
-//! The world (structure and instanced geometry) is not redrawn: it keeps
-//! the stencil the view clears to, 254, which reads as class 4, the tag's
-//! "EVERYTHING ELSE" (1-odst section 5.1). Here every pixel reads as class
-//! 4: objects are not redrawn into a class (see `scenario_level_assembly_odst::odst_visr_class` for
-//! the classes they would take). Also left out: the mask bitmap (taken as 1
-//! over the screen), the ping sound, the HUD fade. Depth is read as the
-//! renderer stores it, reversed (near 1): MCC Halo 3's depth target is
-//! reversed too (1-h3-level.md C table: D32 reversed-Z), and the
-//! Laplacian over the centre is then independent of the near plane
-//! [inferred: ODST MCC's depth convention taken to be Halo 3 MCC's]. The
-//! blend is `ONE, INV_SRC_ALPHA`: `c_hud_camera_view::render` (`0x14093D7D0`)
-//! calls `c_rasterizer::set_alpha_blend_mode(7)` (`0x14090C8E0`, Ares
-//! `_alpha_blend_multiply_add`) around the composite, and that function
-//! packs mode 7 as mode 5's state `0x3C9844C2` (colour source 2 = ONE,
-//! destination 6 = INV_SRC_ALPHA; mode 3, alpha blend, is 5/6). So a class
-//! of alpha 0 (every class of `default_vision_mode`) adds its colour.
+//! Left out: the ping's sound and the fade with the HUD.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use blam_sim::scenario::scenario_level_assembly_odst::{VisionMode, VisrCamera, VisrConstants, visr_constants};
-
-use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use crate::rasterizer::rasterizer_shader_definitions::StageSource;
+use blam_shade::interface::TextureKind;
+use blam_sim::camera::camera_rules::CameraRules;
+use blam_sim::models::models::LoadedObject;
+use blam_sim::objects::object_placement::ObjectIndex;
+use blam_sim::render::render_hud_camera_view_odst::{NOTHING_CLASS, vision_class};
 use blam_sim::render::render_view::View;
-use blam_sim::render::render_view::DepthConvention;
-use crate::rasterizer::rasterizer_states::BlendKey;
-use crate::rasterizer::rasterizer_states::PassState;
+use blam_sim::render_methods::render_method_forms::DefaultImage;
+use blam_sim::scenario::scenario_level_assembly::GameAssembly;
+use blam_sim::scenario::scenario_level_assembly_odst::{VisionMode, VisrCamera, VisrClass, VisrConstants, visr_constants};
+use blam_tags::game::GameId;
+use blam_tags_definitions::runtime::TagReference;
+
+use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
+use crate::rasterizer::rasterizer_states::{BlendKey, PassState, StencilKey};
+use crate::rasterizer::rasterizer_stencil_modes::{OdstStencilMode, stencil_mode};
+use crate::render::render_frame_ids::StageId;
+use crate::render::render_frame_slots::Halo3Slot;
+use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, ViewContext};
 use crate::render::render_instance::DrawableTags;
-use crate::render_methods::render_method_submit::EntryName;
-use crate::render::render_stages::DrawOrder;
-use crate::render::render_stages::FrameDesc;
-use crate::render::render_stages::PassFilter;
-use crate::render::render_stages::Select;
-use crate::render::render_stages::StageDesc;
-use crate::render::render_stages::StageKind;
-use crate::render::render_stages::TargetRef;
-use crate::render::render_stages::TargetSet;
+use crate::render::render_layer_filter::Layer;
+use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_stages::{ClearValues, DrawStage, PassFilter, Select, StageDesc, StageView, TargetRef, TargetSet};
+use crate::render::render_view_features::{FeatureGame, VisrView};
+use crate::render::render_visibility::VisibleSet;
+use crate::render::screen_postprocess::{SCREEN_QUAD, ScreenQuad, quad_pass, quad_values, screen_state};
+use crate::render::views::game_views::{Halo3Game, Halo3View, Halo3ViewState};
+use crate::render_methods::gen3_entries::ALBEDO;
+use crate::render_methods::material_build::request_ahead;
+use crate::render_methods::render_method_submit::MaterialTexture;
 
-/// The world's class (stencil 254 → index 4).
-pub const WORLD_CLASS: usize = 4;
+/// The stencil a view starts with: structure, scenery, whatever is no object of
+/// a class of its own.
+const WORLD_STENCIL: u32 = 254;
 
-fn lit(x: f32) -> String {
-    let x = if x.is_finite() { x } else { 0.0 };
-    format!("{x:?}")
+/// The classes an object can be in; the one after them is the world's.
+const OBJECT_CLASSES: usize = NOTHING_CLASS;
+
+/// The vision mode of one world.
+pub struct Visr {
+    mode: VisionMode,
+    camera: VisrCamera,
+    classes: Classes,
+    quad: ScreenQuad,
+    ping: Mutex<Ping>,
 }
 
-fn vec4(v: [f32; 4]) -> String {
-    format!("vec4<f32>({}, {}, {}, {})", lit(v[0]), lit(v[1]), lit(v[2]), lit(v[3]))
+/// What an object is to the player.
+enum Classes {
+    /// By `Level::objects` index.
+    Level(Vec<VisrClass>),
+    /// An object shown alone: every pixel is of its class, and no stencil tells
+    /// them apart.
+    Lone(usize),
 }
 
-/// What the composite reads of `view`: its size and projection scales, then
-/// its near plane. Constants, so that resizing the view or changing its
-/// field of view needs no new shader. `None` unless the projection is the
-/// level camera's reversed infinite one ([`DepthConvention::Direct`]).
-pub fn visr_view_constants(view: &View) -> Option<[[f32; 4]; 2]> {
-    let p = &view.projection;
-    let reversed_infinite = view.depth == DepthConvention::Direct && p[2][2] == 0.0 && p[2][3] == -1.0 && p[3][2] > 0.0;
-    if !reversed_infinite || p[0][0] == 0.0 || p[1][1] == 0.0 {
-        return None;
-    }
-    let [w, h] = view.size.map(|side| side.max(1) as f32);
-    Some([[w, h, p[0][0], p[1][1]], [p[3][2], 0.0, 0.0, 0.0]])
-}
-
-/// The composite as WGSL, the vision mode's constants written in; the
-/// view's are a block after its input ([`visr_view_constants`]).
-pub fn visr_shader(constants: &VisrConstants) -> ShaderStage {
-    let [c0, c1] = constants.colors[WORLD_CLASS];
-    let source = format!(
-        r#"
-struct VisrView {{
-    size: vec2<f32>,
-    scale: vec2<f32>,
-    near: vec4<f32>,
-}};
-@group(0) @binding(0) var depth: texture_2d<f32>;
-@group(0) @binding(1) var<uniform> seen: VisrView;
-fn z(p: vec2<i32>) -> f32 {{
-    let size = vec2<i32>(textureDimensions(depth));
-    return textureLoad(depth, clamp(p, vec2<i32>(0), size - vec2<i32>(1)), 0).r;
-}}
-
-@fragment
-fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
-    let p = vec2<i32>(frag.xy);
-    let o = z(p);
-    if (o <= 0.0) {{
-        discard;
-    }}
-    let lx = (z(p + vec2<i32>(1, 0)) + z(p - vec2<i32>(1, 0))) - 2.0 * o;
-    let ly = (z(p + vec2<i32>(0, 1)) + z(p - vec2<i32>(0, 1))) - 2.0 * o;
-    var g = clamp(sqrt(lx * lx + ly * ly) / o, 0.0, 1.0);
-    if (g <= 1.0 / 255.0) {{
-        discard;
-    }}
-    let c0 = {c0};
-    let c1 = {c1};
-    if (lx + ly > 0.0) {{
-        g = g * c1.a;
-    }}
-    let d_view = seen.near.x / o;
-    let ndc = vec2<f32>(frag.x / seen.size.x * 2.0 - 1.0, 1.0 - frag.y / seen.size.y * 2.0);
-    let v = vec3<f32>(ndc.x * d_view / seen.scale.x, ndc.y * d_view / seen.scale.y, d_view);
-    let d = length(v);
-    let q = d * {falloff};
-    let q2 = q * q;
-    let q4 = q2 * q2;
-    var mask = exp2(-(q4 * q4));
-    let pulse = pow(clamp(1.0 + {ping_z} * ({ping_x} - d), 0.0, 1.0), 4.0) * step(d, {ping_x});
-    mask = mask * step(d, {ping_y});
-    let rgb = g * (c0.rgb + c1.rgb * pulse) * mask;
-    return vec4<f32>(rgb, c0.a * mask);
-}}
-"#,
-        c0 = vec4(c0),
-        c1 = vec4(c1),
-        falloff = lit(constants.falloff[0]),
-        ping_x = lit(constants.ping[0]),
-        ping_y = lit(constants.ping[1]),
-        ping_z = lit(constants.ping[2]),
-    );
-    ShaderStage { label: "odst visr", source: StageSource::Wgsl(Arc::from(source)), entry: "fs_main".to_owned() }
-}
-
-/// VISR over a level: the settings, the camera's ping block, the phase and
-/// the intensity a still view holds.
-#[derive(Debug, Clone)]
-pub struct VisrOverlay {
-    pub settings: VisionMode,
-    pub camera: VisrCamera,
-    pub phase: f32,
-    /// The screen effect's vision value (1: fully on).
-    pub intensity: f32,
-}
-
-impl VisrOverlay {
-    /// The preview's: a flying camera, settled, fully on.
-    pub fn still(settings: VisionMode) -> Self {
-        let phase = settings.ping(VisrCamera::Flying).settled_phase();
-        Self { settings, camera: VisrCamera::Flying, phase, intensity: 1.0 }
+impl Visr {
+    /// `None` outside ODST, and where no vision mode is named.
+    pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
+        if cx.known_game()? != GameId::Halo3Odst {
+            return Ok(None);
+        }
+        let Some((mode, camera, classes)) = settings(cx) else { return Ok(None) };
+        let build = cx.materials()?;
+        let mask = mode.mask_bitmap.as_ref().map(|path| TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: path.clone() });
+        let mask = build.textures.bitmap(cx.tags, mask.as_ref(), DefaultImage::White, TextureKind::D2, SamplerState::wrap());
+        let stencil = match classes {
+            Classes::Level(_) => own_class_only(),
+            Classes::Lone(_) => StencilKey::NONE,
+        };
+        let pass = quad_pass("odst visr", ROWS, &[TextureKind::D2, TextureKind::D2], VISR_TEXT)
+            .entry(SCREEN_QUAD)
+            .state(visr_state(stencil))
+            .texture("depth", MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp()))
+            .texture("mask", mask)
+            .build()
+            .map_err(LoadError::Failed)?;
+        request_ahead(cx.sink, &*pass);
+        Ok(Some(Self { mode, camera, classes, quad: ScreenQuad::new(sink, SCREEN_QUAD, pass), ping: Mutex::default() }))
     }
 
-    pub fn constants(&self) -> VisrConstants {
-        visr_constants(&self.settings, self.camera, self.phase, self.intensity)
+    /// The colors of `class` where the stencil has it.
+    fn outlines(&self, view: &View, constants: &VisrConstants, class: usize) -> StageDesc {
+        let depth = match self.classes {
+            Classes::Level(_) => Some(TargetRef::Depth),
+            Classes::Lone(_) => None,
+        };
+        let targets = TargetSet { color: vec![TargetRef::Ldr], depth, inputs: Vec::new() };
+        let rows = quad_values(visr_rows(view, constants, class));
+        StageDesc {
+            stencil_reference: stencil_of(class),
+            depth_read_only: depth.is_some(),
+            state: Some(visr_state(if depth.is_some() { own_class_only() } else { StencilKey::NONE })),
+            ..self.quad.draw(StageId::Visr, view, targets, &[TargetRef::Depth], rows)
+        }
     }
 
-    /// Whether the camera fx overlay applies (`setup_camera_fx_parameters`
-    /// passes it when vision mode is above 0.9, 1-odst section 4.6).
-    pub fn overlays_camera_fx(&self) -> bool {
-        self.intensity > 0.9
+    fn draw(&self, cx: &FrameContext<'_>, constants: &VisrConstants, out: &mut StageList<Halo3Game>) {
+        let view = &cx.input.view;
+        let classes = match &self.classes {
+            Classes::Level(classes) => classes,
+            Classes::Lone(class) => {
+                out.push(Halo3Slot::Visr, self.outlines(view, &constants.for_class(*class), *class));
+                return;
+            }
+        };
+        out.push(
+            Halo3Slot::Visr,
+            StageDesc {
+                targets: only_depth(),
+                clear: Some(ClearValues { stencil: Some(WORLD_STENCIL), ..ClearValues::default() }),
+                ..StageDesc::clear(StageId::Clear)
+            },
+        );
+        let seen = seen_by_class(cx, classes);
+        let there: Vec<usize> = (0..OBJECT_CLASSES).filter(|class| !seen[*class].instances.is_empty()).collect();
+        for (class, visible) in seen.into_iter().enumerate().filter(|(_, visible)| !visible.instances.is_empty()) {
+            out.push(Halo3Slot::Visr, mark(view, class, visible));
+        }
+        for class in there.into_iter().chain([NOTHING_CLASS]) {
+            out.push(Halo3Slot::Visr, self.outlines(view, constants, class));
+        }
     }
 }
 
-/// `ONE, ONE_MINUS_SRC_ALPHA`: the game's blend mode 7 around the VISR
-/// composite (`set_alpha_blend_mode` `0x14090C8E0`, colour factors of its
-/// packed state `0x3C9844C2`). The alpha channel takes the same factors
-/// here; the LDR picture's alpha is not shown.
-pub fn visr_blend() -> BlendKey {
+/// The level's own, or the globals' for an object shown alone. The camera of a
+/// level flies; an object is looked at as on foot.
+fn settings(cx: &LoadCx<'_>) -> Option<(VisionMode, VisrCamera, Classes)> {
+    match (cx.level, cx.object) {
+        (Some(level), _) => match &level.assembly.own {
+            GameAssembly::Odst(own) => {
+                let mode = own.vision_mode.as_ref()?.settings.clone();
+                Some((mode, VisrCamera::Flying, Classes::Level(own.visr_classes.clone())))
+            }
+            GameAssembly::None
+            | GameAssembly::Halo1(_)
+            | GameAssembly::Halo2(_)
+            | GameAssembly::Halo3(_)
+            | GameAssembly::Reach(_)
+            | GameAssembly::Halo4(_) => None,
+        },
+        (None, Some(object)) => Some((VisionMode::read(cx.tags)?, VisrCamera::OnFoot, Classes::Lone(class_of(cx, object)))),
+        (None, None) => None,
+    }
+}
+
+fn class_of(cx: &LoadCx<'_>, object: &LoadedObject) -> usize {
+    let tag = object.objects.definition_of(ObjectIndex(0)).and_then(|definition| cx.tags.noted(cx.tags.tag(&definition.tag)));
+    tag.map_or(NOTHING_CLASS, |tag| vision_class(&tag))
+}
+
+/// What the stencil holds where an object of `class` stands (`class * 63.75`).
+fn stencil_of(class: usize) -> u32 {
+    if class < OBJECT_CLASSES { class as u32 * 255 / 4 } else { WORLD_STENCIL }
+}
+
+fn own_class_only() -> StencilKey {
+    let face = wgpu::StencilFaceState { compare: wgpu::CompareFunction::Equal, ..wgpu::StencilFaceState::IGNORE };
+    StencilKey::new(&wgpu::StencilState { front: face, back: face, read_mask: 0xFF, write_mask: 0 })
+}
+
+/// `_alpha_blend_multiply_add`, mode 7 (`0x14090C8E0`, set around the pass by
+/// `c_hud_camera_view::render`, `0x14093D7D0`). The picture keeps its alpha.
+fn visr_state(stencil: StencilKey) -> PassState {
     let component = wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::One,
         dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
         operation: wgpu::BlendOperation::Add,
     };
-    BlendKey::new(Some(wgpu::BlendState { color: component, alpha: component }))
-}
-
-/// The composite's stage: full screen over the LDR picture, reading scene
-/// depth, blended as the game blends it ([`visr_blend`]).
-pub fn visr_stage(shader: &ShaderStage, view: [[f32; 4]; 2]) -> StageDesc {
-    StageDesc {
-        name: "odst visr",
-        kind: StageKind::FullScreenWith { fragment: shader.id(), constants: Arc::from(view) },
-        targets: TargetSet { color: vec![TargetRef::Ldr], depth: None, inputs: vec![TargetRef::Depth] },
-        select: Select { tags: DrawableTags(0), pass: PassFilter::All },
-        entry: EntryName("odst_visr"),
-        order: DrawOrder::StateSorted,
-        state_override: Some(PassState::blended(visr_blend())),
-        ..StageDesc::default()
+    PassState {
+        blend: [BlendKey::new(Some(wgpu::BlendState { color: component, alpha: component })); 4],
+        write_mask: [wgpu::ColorWrites::COLOR.bits() as u8; 4],
+        stencil,
+        ..screen_state()
     }
 }
 
-/// `frame` with VISR drawn last, over the picture the post chain wrote.
-/// False (the frame unchanged) when the view's projection is not the
-/// level camera's.
-pub fn insert_visr(frame: &mut FrameDesc, view: &View, overlay: &VisrOverlay) -> bool {
-    let Some(constants) = visr_view_constants(view) else { return false };
-    let shader = visr_shader(&overlay.constants());
-    frame.stages.push(visr_stage(&shader, constants));
-    frame.shaders.push(shader);
-    true
+fn only_depth() -> TargetSet {
+    TargetSet { depth: Some(TargetRef::Depth), ..TargetSet::default() }
 }
+
+/// The visible objects of each class. What a placed object carries is of its
+/// class. An object placed since the level was loaded has none yet and counts as
+/// the world.
+fn seen_by_class(cx: &FrameContext<'_>, classes: &[VisrClass]) -> [VisibleSet; OBJECT_CLASSES] {
+    let objects = cx.world.objects.objects();
+    let mut seen: [VisibleSet; OBJECT_CLASSES] = Default::default();
+    for &(slot, fade) in &cx.visible.set.instances {
+        let created = cx.world.instance(slot).object.and_then(|object| objects.created_with(object));
+        let class = created.and_then(|created| classes.get(created as usize).copied().flatten());
+        let Some(set) = class.and_then(|class| seen.get_mut(usize::from(class))) else { continue };
+        set.instances.push((slot, fade));
+        if let Some(parts) = cx.visible.set.parts_of(slot) {
+            set.parts.push((slot, Arc::clone(parts)));
+        }
+    }
+    for set in &mut seen {
+        set.parts.sort_unstable_by_key(|(slot, _)| *slot);
+    }
+    seen
+}
+
+/// Writes `class` into the stencil wherever its objects are what one sees.
+fn mark(view: &View, class: usize, visible: VisibleSet) -> StageDesc {
+    let state = PassState { stencil: stencil_mode(OdstStencilMode::ObjectRendering), ..PassState::default() };
+    StageDesc {
+        targets: only_depth(),
+        stencil_reference: stencil_of(class),
+        view: Some(Arc::new(StageView { view: *view, visible: Some(visible), viewport: None })),
+        ..StageDesc::draw(
+            StageId::Visr,
+            DrawStage {
+                select: Select { tags: DrawableTags::OBJECT, pass: PassFilter::Opaque },
+                entry: ALBEDO,
+                state_override: Some(state),
+                ..DrawStage::default()
+            },
+        )
+    }
+}
+
+impl FrameFeature<Halo3Game> for Visr {
+    fn view(&self, cx: &ViewContext<'_>, _state: &mut Halo3ViewState, out: &mut Halo3View) {
+        if !cx.input.layers.shown(Layer::Post) {
+            return;
+        }
+        let switched_on = cx.input.studio.as_ref().map_or(cx.input.layers.visr, |studio| studio.switches.visr);
+        let screens = &cx.sim.effects.screens;
+        let amount = if switched_on {
+            1.0
+        } else if screens.is_empty() {
+            0.0
+        } else {
+            screens.sample(&cx.input.view).settings.vision().clamp(0.0, 1.0)
+        };
+        if amount <= 0.0 {
+            return;
+        }
+        let seconds = self.ping.lock().unwrap_or_else(PoisonError::into_inner).seconds(cx.time);
+        // While the world stands still the first ping would never leave the
+        // camera, and nothing would show.
+        let phase = if seconds == 0.0 && cx.dt == 0.0 { self.mode.ping(self.camera).settled_phase() } else { self.mode.phase(self.camera, seconds) };
+        out.visr = Some(VisrView { constants: visr_constants(&self.mode, self.camera, phase, amount), previous_phase: phase });
+    }
+
+    fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
+        if let Some(visr) = Halo3Game::view_of(cx.game).and_then(|view| view.visr.as_ref()) {
+            self.draw(cx, &visr.constants, out);
+        }
+    }
+
+    /// A vision mode that is off asks for the outlines alone. The pipelines that
+    /// mark the objects are as many again as those of the objects, and until
+    /// they are there the picture without them stays.
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
+        if !cx.input.layers.shown(Layer::Post) {
+            return;
+        }
+        match Halo3Game::view_of(cx.game).and_then(|view| view.visr.as_ref()) {
+            Some(visr) => self.draw(cx, &visr.constants, out),
+            None => out.push(Halo3Slot::Visr, self.outlines(&cx.input.view, &VisrConstants::read(&self.mode, self.camera, 0.0, 1.0), NOTHING_CLASS)),
+        }
+    }
+}
+
+impl LayerOutput for Visr {
+    fn rebase(&mut self, at: SceneBase) {
+        self.quad.rebase(at);
+    }
+}
+
+/// How long the vision mode has been on, by the world's clock.
+#[derive(Debug, Clone, Copy)]
+struct Ping {
+    since: f64,
+    seen: f64,
+}
+
+/// A vision mode that nobody saw for so long, in seconds, was off in between.
+const LONGEST_GAP: f64 = 0.5;
+
+impl Default for Ping {
+    fn default() -> Self {
+        Self { since: 0.0, seen: f64::NEG_INFINITY }
+    }
+}
+
+impl Ping {
+    /// Its seconds at `now`. Asked by each view of a frame with the same `now`.
+    fn seconds(&mut self, now: f64) -> f64 {
+        if !(0.0..=LONGEST_GAP).contains(&(now - self.seen)) {
+            self.since = now;
+        }
+        self.seen = now;
+        now - self.since
+    }
+}
+
+/// Four rows of the matrix from `(pixel, depth)` to the world less the eye, the
+/// four numbers that turn a depth into a distance, the game's planes and the
+/// falloff, the ping, and the two colors of the class.
+const ROWS: usize = 9;
+
+fn visr_rows(view: &View, constants: &VisrConstants, class: usize) -> Vec<[f32; 4]> {
+    let rules = CameraRules::ODST;
+    let [a, b, c, d] = view.relative_world();
+    let planes = [rules.near, rules.far.unwrap_or(f32::MAX), constants.falloff[0], 0.0];
+    let [color, ping_color] = constants.colors[class.min(NOTHING_CLASS)];
+    vec![a, b, c, d, view.depth_to_distance(), planes, constants.ping, color, ping_color]
+}
+
+/// `hud_camera_nightvision.hlsl` for one class. The depth is brought to the
+/// game's own planes first, so that a view with others gives the same outlines.
+const VISR_TEXT: &str = r"
+@group(1) @binding(0) var depth: texture_2d<f32>;
+@group(1) @binding(2) var mask: texture_2d<f32>;
+@group(1) @binding(3) var mask_sampler: sampler;
+
+fn stored_depth(at: vec2<i32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(depth));
+    return textureLoad(depth, clamp(at, vec2<i32>(0), size - vec2<i32>(1)), 0).r;
+}
+
+// 0 where nothing drew.
+fn game_depth(at: vec2<i32>) -> f32 {
+    let stored = stored_depth(at);
+    if (stored <= 0.0) {
+        return 0.0;
+    }
+    let k = rows[4];
+    let along = (k.x + k.y * stored) / (k.z + k.w * stored);
+    let near = rows[5].x;
+    let far = rows[5].y;
+    return near * (far - along) / (along * (far - near));
+}
+
+@fragment
+fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let at = vec2<i32>(frag.xy);
+    let place = frag.xy / vec2<f32>(textureDimensions(depth));
+    let stored = stored_depth(at);
+    var cover = textureSampleLevel(mask, mask_sampler, vec2<f32>(place.x, 1.0 - place.y), 0.0).r;
+    let middle = game_depth(at);
+    if (middle <= 0.0 || cover <= 0.0) {
+        discard;
+    }
+    let laplacian = vec2<f32>(
+        game_depth(at + vec2<i32>(1, 0)) + game_depth(at - vec2<i32>(1, 0)) - 2.0 * middle,
+        game_depth(at + vec2<i32>(0, 1)) + game_depth(at - vec2<i32>(0, 1)) - 2.0 * middle);
+    var gradient = clamp(length(laplacian) / middle, 0.0, 1.0);
+    if (gradient <= 1.0 / 255.0) {
+        discard;
+    }
+    let color = rows[7];
+    let ping_color = rows[8];
+    if (laplacian.x + laplacian.y > 0.0) {
+        gradient = gradient * ping_color.a;
+    }
+    let point = mat4x4<f32>(rows[0], rows[1], rows[2], rows[3]) * vec4<f32>(frag.xy, stored, 1.0);
+    let away = length(point.xyz / point.w);
+    let ping = rows[6];
+    cover = cover * exp2(-pow(away * rows[5].z, 8.0)) * step(away, ping.y);
+    let boost = pow(clamp(1.0 + ping.z * (ping.x - away), 0.0, 1.0), 4.0) * step(away, ping.x);
+    return vec4<f32>(gradient * (color.rgb + ping_color.rgb * boost), color.a) * cover;
+}
+";
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_sim::scenario::scenario_level_assembly_odst::{PingSettings, vision_mode_path, visr_mask_and_pulse};
-    use blam_sim::tag_files::test_kits::kit_root;
-    use blam_sim::tag_files::test_kits::kit_source_at;
-    use blam_sim::render::render_view::{look_along, reversed_infinite_projection};
-    use blam_tags::game::GameId;
+    use crate::render::screen_postprocess::assert_quad_wgsl;
 
-    fn settings(radius: f32, width: f32, speed: f32, delay: f32) -> VisionMode {
-        let mut s = VisionMode::default();
-        s.pings[2] = PingSettings { radius, speed, width, falloff: 2.0, delay };
-        for (i, class) in s.classes.iter_mut().enumerate() {
-            class.alpha = 0.5;
-            class.intensity = 1.0 + i as f32;
-            class.ping_intensity = 2.0;
-            class.dimming = 0.25;
-        }
-        s
-    }
-
-    /// The engine's numbers: falloff `8^(1/8)/radius` (1/256 at the
-    /// radius), the ping cycle, the clip at the radius once past the first
-    /// ping; the settled phase lights no pulse inside the radius (the
-    /// control: the wavefront at 20 does).
     #[test]
-    fn constants_follow_set_shader_constants() {
-        let s = settings(40.0, 5.0, 10.0, 2.0);
-        let ping = s.ping(VisrCamera::Flying);
-        assert_eq!(ping.cycle(), 65.0);
-        let still = VisrOverlay::still(s.clone());
-        let c = still.constants();
-        assert!((c.falloff[0] - 8f32.powf(0.125) / 40.0).abs() < 1e-7);
-        assert_eq!(c.ping[1], 40.0, "the clip is the radius");
-        assert!((c.ping[0] - 45.0).abs() < 1e-3, "the wavefront just past radius + width: {}", c.ping[0]);
-        assert_eq!(c.ping[2], -0.2);
-        let (mask, pulse) = visr_mask_and_pulse(&c, 40.0);
-        assert!((mask - 1.0 / 256.0).abs() < 1e-6, "1/256 at the radius: {mask}");
-        for d in [0.0, 10.0, 39.0] {
-            assert_eq!(visr_mask_and_pulse(&c, d).1, 0.0, "no pulse at {d}");
-        }
-        assert_eq!(pulse, 0.0);
-        assert_eq!(visr_mask_and_pulse(&c, 41.0).0, 0.0, "clipped past the radius");
-        // A wavefront at 20 (phase 1 + 20/65) pulses just behind it.
-        let moving = visr_constants(&s, VisrCamera::Flying, 1.0 + 20.0 / 65.0, 1.0);
-        assert!((moving.ping[0] - 20.0).abs() < 1e-3);
-        assert!(visr_mask_and_pulse(&moving, 19.5).1 > 0.5, "0.9^4 just behind the wavefront");
-        assert_eq!(visr_mask_and_pulse(&moving, 21.0).1, 0.0, "nothing ahead of the wavefront");
-        // Before the first ping reaches the radius the clip is the wavefront.
-        let first = visr_constants(&s, VisrCamera::Flying, 0.25, 1.0);
-        assert!((first.ping[1] - 16.25).abs() < 1e-3);
-        // Colours: intensity × s, alpha × s, the dimming as is.
-        let half = visr_constants(&s, VisrCamera::Flying, 1.5, 0.5);
-        assert_eq!(half.colors[4][0][3], 0.25);
-        assert_eq!(half.colors[4][1][3], 0.25);
+    fn the_text_is_valid() {
+        assert_quad_wgsl(ROWS, VISR_TEXT);
+        assert_eq!(visr_rows(&View::default(), &VisrConstants::read(&VisionMode::default(), VisrCamera::Flying, 0.0, 1.0), 9).len(), ROWS);
     }
 
-    fn level_view() -> View {
-        let position = [0.0, 0.0, 0.0];
-        let forward = [1.0, 0.0, 0.0];
-        View {
-            position,
-            view: look_along(position, forward, [0.0, 0.0, 1.0]),
-            projection: reversed_infinite_projection(1.2, 16.0 / 9.0, 0.05),
-            size: [320, 180],
-            forward,
-            depth: DepthConvention::Direct,
-        }
-    }
-
-    /// The composite is valid WGSL, bakes its settings (other settings,
-    /// another shader) but not its view, and goes last over the LDR target;
-    /// a GL-form view is refused (the control).
+    /// The stencil of a class reads as that class.
     #[test]
-    fn the_composite_is_valid_wgsl_and_goes_last() {
-        let overlay = VisrOverlay::still(settings(40.0, 5.0, 10.0, 2.0));
-        let view = level_view();
-        let shader = visr_shader(&overlay.constants());
-        let StageSource::Wgsl(source) = &shader.source else { panic!("wgsl") };
-        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{e:?}"));
-        let other = VisrOverlay::still(settings(80.0, 5.0, 10.0, 2.0));
-        assert_ne!(visr_shader(&other.constants()).id(), shader.id());
-        let mut frame = FrameDesc { stages: vec![StageDesc { name: "halo3 composite", ..StageDesc::default() }], ..FrameDesc::default() };
-        assert!(insert_visr(&mut frame, &view, &overlay));
-        let last = frame.stages.last().unwrap();
-        assert_eq!(last.name, "odst visr");
-        // Alpha 0 (every class of the kit's default vision mode) must still
-        // add its colour; the control: a source-alpha blend would add none.
-        let blend = last.state_override.as_ref().unwrap().blend[0].state().unwrap();
-        assert_eq!(blend.color.src_factor, wgpu::BlendFactor::One);
-        assert_eq!(blend.color.dst_factor, wgpu::BlendFactor::OneMinusSrcAlpha);
-        assert_ne!(BlendKey::alpha().state().unwrap().color.src_factor, wgpu::BlendFactor::One);
-        assert_eq!(last.targets.inputs, vec![TargetRef::Depth]);
-        assert_eq!(frame.shaders.len(), 1);
-        let mut resized = FrameDesc::default();
-        assert!(insert_visr(&mut resized, &View { size: [640, 200], ..view }, &overlay));
-        assert_eq!(resized.shaders[0].id(), shader.id(), "a resize draws with the same shader");
-        assert_ne!(resized.stages[0].kind.full_screen_constants(), last.kind.full_screen_constants(), "and with its own size");
-        let gl = View { depth: DepthConvention::GlFixup, ..view };
-        assert!(visr_view_constants(&gl).is_none());
-        assert!(!insert_visr(&mut FrameDesc::default(), &gl, &overlay));
+    fn the_stencil_gives_the_class_back() {
+        for class in 0..=NOTHING_CLASS {
+            assert_eq!((stencil_of(class) + 32) >> 6, class as u32);
+        }
     }
 
-    /// The kit's default vision mode (h100 and sc100 have no override,
-    /// 1-odst section 5.1) reads: a flying-camera radius, the world class's
-    /// colours, a camera fx overlay. Prints what it read.
+    /// Every class of the kit's `default_vision_mode` has alpha 0 and must still
+    /// add its color.
     #[test]
-    fn the_kit_vision_mode_reads() {
-        let Some(root) = kit_root(GameId::Halo3Odst) else { return };
-        let source = kit_source_at(&root, GameId::Halo3Odst);
-        let reader = crate::host::loader(&crate::host::test_host(), &source);
-        let globals = reader.load("globals\\rasterizer_globals", "rasterizer_globals", *b"rasg").ok();
-        let mut paths = Vec::new();
-        for scenario in ["levels\\atlas\\h100\\h100", "levels\\atlas\\sc100\\sc100", "levels\\atlas\\l200\\l200"] {
-            let tag = reader.load(scenario, "scenario", *b"scnr").expect("the ODST scenario reads");
-            let path = vision_mode_path(tag.root(), globals.as_ref().map(|g| g.root())).expect("a vision mode");
-            eprintln!("NOTE {scenario}: vision mode {path}");
-            paths.push(path);
-        }
-        assert_eq!(paths[0], paths[1], "h100 and sc100 take the globals' vision mode");
-        assert_ne!(paths[0], paths[2], "the control: l200 overrides it");
-        let tag = reader.load(&paths[0], "vision_mode", *b"vmdx").expect("the vision mode reads");
-        let mode = VisionMode::from_root(tag.root());
-        let ping = mode.ping(VisrCamera::Flying);
-        eprintln!("NOTE vision mode: pings {:?}, classes {:?}, overlay {:?}, mask {:?}", mode.pings, mode.classes, mode.camera_fx_overlay, mode.mask_bitmap);
-        assert!(ping.radius > 0.0, "a flying-camera radius");
-        assert!(mode.classes[WORLD_CLASS].default_color.is_some(), "the world's colour function reads");
-        let c = VisrOverlay::still(mode).constants();
-        eprintln!("NOTE world colours {:?}, falloff {:?}, ping {:?}", c.colors[WORLD_CLASS], c.falloff, c.ping);
-        assert!(c.colors[WORLD_CLASS][0][..3].iter().any(|x| *x > 0.0), "the world class draws a colour");
+    fn a_class_without_alpha_adds_its_color() {
+        let state = visr_state(StencilKey::NONE);
+        let color = state.blend[0].state().expect("a blend").color;
+        assert_eq!((color.src_factor, color.dst_factor), (wgpu::BlendFactor::One, wgpu::BlendFactor::OneMinusSrcAlpha));
+    }
+
+    #[test]
+    fn the_ping_starts_when_the_mode_comes_on() {
+        let mut ping = Ping::default();
+        assert_eq!(ping.seconds(100.0), 0.0);
+        assert_eq!(ping.seconds(100.25), 0.25);
+        assert_eq!(ping.seconds(100.25), 0.25, "another view of the same frame");
+        assert_eq!(ping.seconds(105.0), 0.0, "it was off in between");
+        assert_eq!(ping.seconds(3.0), 0.0, "another clock");
     }
 }

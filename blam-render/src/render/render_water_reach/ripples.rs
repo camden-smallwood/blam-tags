@@ -1,432 +1,216 @@
-//! Reach's effect water ripples in a level (REACH-RIPPLE): an effect's
-//! `render_water_ripple` (`rwrd`) part disturbs the water as the game's does.
-//!
-//! # What the game does (Reach 360 build, `render_water.cpp`)
-//!
-//! - `event_generate_part` (`0x82EB4FB8`, case `rwrd`) makes nothing to
-//!   draw: as Halo 3's, it tests a 0.01 sphere 0.025 below the part's
-//!   origin against the water (`water_physics_test_sphere`), takes the point
-//!   straight up by the found surface distance (`point_from_line3d`), and
-//!   when a player's camera is within the ripple's
-//!   `water_physics_get_water_ripple_interaction_max_distance` (`0x83014D28`:
-//!   the tag's `max visibility distance`, else 40) of it adds an event with
-//!   no object velocity and the instance's flow
-//!   (`c_water_renderer::game_interation_event_add`, `0x8277E068`).
-//! - `c_water_renderer::frame_advance` (`0x8277DD88`): `ripple_check_new`,
-//!   and while a ripple was added within 300 ticks `ripple_add` and
-//!   `ripple_update`; `animate_water_ripples` (`0x82780148`) then runs
-//!   `ripple_apply` (`0x827802A0`: explicit 58 entry 1, `albedo`, 8,192
-//!   strips additively into surface 62, the pattern `rasterizer_globals`'
-//!   default bitmap 11 and its array size) and `ripple_slope`
-//!   (`0x82780528`: entry 9, `dynamic_light`, surface 62 into 63).
-//! - The water's part function reads 63 as `tex_ripple_buffer_slope_height`
-//!   while interacting (`next::games::reach::water`).
-//!
-//! The CPU side is Halo 3's ([`Halo3Ripples`], [`RippleState`]) run by
-//! [`RippleRules::Reach`], which holds where the 360's code differs: the
-//! event's flow z, the ring's count advanced twice a batch, the shader's
-//! `life > −0.1`, `≤ 300` ticks, and `s_ripple`'s 128-byte layout. The
-//! passes are the kit's `water\water_ripple.hlsl` translated by
-//! [`ReachShaders`] (the DX11 path MCC builds: the ring a structured
-//! buffer, four instances a particle), through Halo 3's
-//! [`RippleMaterial`].
-//!
-//! Reach's water volumes are its scenario's `structure designs` (not
-//! Halo 3's `structure bsps[]/structure design`), each instance's flow its
-//! `flow velocity` as stored (the result `water_physics_test_sphere_result_write`,
-//! `0x83011858`, copies from the instance's word 1): the engine's
-//! `physics::water_physics_reach::reach_water_volumes_read`.
-//!
-//! [inferred]: Reach's `water_physics_test_primitive` (the per-instance
-//! sphere test) and `active_user_close_to_point_not_deterministic` are not
-//! read; both are taken as Halo 3's ([`WaterVolumes::test_sphere`],
-//! [`RippleSource::close_to`]). Only the event's x and y place a ripple, so
-//! the surface height it finds does not show. Every design the scenario
-//! names is taken as active, as `rain_reach`'s occluders take them. The
-//! 300-tick window is counted at 60 ticks a second, Reach Sapien's
-//! `game_tick_rate()` as Halo 3's (`water::game_ticks`). `ripple_add` draws the position's y offset before
-//! its x; the ring here draws x first (the two are one distribution, and
-//! the game's local random is not seeded deterministically).
-//!
-//! Left out: the rain's splash ripples (`render_splash_ripples`,
-//! `0x8278E668`, explicit 153): the kit ships only their compiled shaders,
-//! no source to translate, and they read earlier frames' depth and normals.
-//!
-//! In the kits only `levels\solo\m30\fx\drainage_pipe` (effect scenery,
-//! placed once in `levels\multi\30_settlement`; its one looping event of 1 s,
-//! a `fx\water_ripples\large_drips` part each pass) makes
-//! ripples at rest.
-//!
-//! [`RippleState`]: blam_sim::effects::ripples::RippleState
-//! [`RippleSource::close_to`]: blam_sim::effects::ripples::RippleSource::close_to
+//! The live ripple rows into the height target, then their slope. Halo 3 and
+//! Reach use the same layout of stages and their own explicit shaders.
 
 use std::sync::Arc;
 
-use blam_sim::scenario::scenario_zone_state::Level;
-use blam_sim::tag_files::BackendTags;
+use blam_shade::interface::TextureKind;
+use blam_shade::shader_library::engine_shaders::{
+    HALO3_WATER_RIPPLE_ALBEDO, HALO3_WATER_RIPPLE_DYNAMIC_LIGHT, REACH_WATER_RIPPLE_ALBEDO, REACH_WATER_RIPPLE_DYNAMIC_LIGHT,
+};
+use blam_sim::effects::ripples::{MAXIMUM_RIPPLE_PARTICLES, REACH_RIPPLE_PARTICLE_BYTES, RIPPLE_PARTICLE_BYTES, RippleWorld};
+use blam_sim::render::render_view::View;
+use blam_sim::render_methods::render_method_forms::BitmapUse;
 
-use crate::rasterizer::rasterizer_shader_definitions_reach::ReachExplicit;
-use crate::rasterizer::rasterizer_shader_definitions_reach::ReachShaders;
-use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use crate::rasterizer::rasterizer_shader_definitions::StageSource;
-use crate::effects::effect_scenery::EffectSceneryLoader;
-use blam_sim::effects::ripples::Halo3Ripples;
-use crate::render::render::ExplicitMaterial;
-use crate::render::render_water::RIPPLE_APPLY_ENTRY;
-use crate::render::render_water::RIPPLE_SLOPE_ENTRY;
-use crate::render::render_water::RippleMaterial;
-use crate::render::render_water::WaterFrame;
-use crate::render::render_water::push_screen_drawable;
-use crate::render::render_water::ripple_apply_layout_id;
-use crate::render::render_water::ripple_apply_mesh;
-use crate::render::render_water::ripple_apply_state;
-use crate::render::render_water::ripple_apply_textures;
-use crate::render::render_water::ripple_slope_state;
-use crate::render::render_water::ripple_slope_textures;
-use crate::render::render_water::screen_strip;
-use crate::render::render_water::screen_strip_layout;
-use blam_sim::effects::ripples::RippleRules;
-use blam_sim::physics::water_physics::WaterVolumes;
-use crate::rasterizer::rasterizer_states::PassState;
-use crate::rasterizer::rasterizer_states::ShaderId;
-use crate::rasterizer::rasterizer_states::VertexLayoutId;
-use crate::render_methods::render_method_submit::SortLayer;
-use crate::render_methods::render_method_submit::EntryName;
-use crate::render_methods::render_method_submit::MaterialPasses;
-use crate::render_methods::render_method_submit::PassRef;
-use crate::render::render_scene::Scene;
-use crate::render::render_stages::TargetRef;
-use blam_tags::tag_file_backends::TagSource;
+use crate::main::preview_load::LoadCx;
+use crate::rasterizer::{PassState, SamplerState};
+use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
+use crate::rasterizer::rasterizer_states::{BlendKey, CullKey};
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
+use crate::render::render_frame_ids::{StageId, TargetId};
+use crate::render::render_mesh::MeshPart;
+use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_stages::{ClearValues, DrawOverrides, OverrideValue, Read, StageDesc, StageKind, StageParts, TargetDesc, TargetRef, TargetSet};
+use crate::render_methods::material_build::MaterialBuild;
+use crate::render_methods::render_method_submit::{DrawContext, EntryFacts, EntryName, MaterialPasses, MaterialTexture, PassRef, Sharing, StorageData, VertexKind};
+use crate::render_methods::shader_pass::ShaderPass;
 
-/// The ripple parts of `level`'s started attachments (`loader`'s) over
-/// `volumes`, run by Reach's code; none without any.
-pub fn reach_ripples_load(loader: &mut EffectSceneryLoader, level: &Level, p: &BackendTags, volumes: &WaterVolumes, notes: &mut Vec<String>) -> Option<Halo3Ripples> {
-    crate::render::render_water::load_ripples(loader, level, p, volumes, notes, RippleRules::Reach)
+use super::super::render_water::{WaterView, quad, quad_mesh, quad_stage};
+
+pub(in crate::render) const HEIGHT: TargetRef = TargetRef::Frame(TargetId::RippleHeight);
+pub(in crate::render) const SLOPE: TargetRef = TargetRef::Frame(TargetId::RippleSlope);
+const APPLY: EntryName = EntryName("water ripple apply");
+const GRADIENT: EntryName = EntryName("water ripple slope");
+const SIZE: [u32; 2] = [800; 2];
+const FLAT: [f64; 4] = [0.5, 0.5, 0.5, 0.0];
+
+pub(in crate::render) struct Ripples {
+    apply: u32,
+    slope: u32,
+    reach: bool,
+    pattern_count: f32,
+    revision: Option<u64>,
+    rows: Option<StorageData>,
 }
 
-/// An explicit shader's pass as an [`ExplicitMaterial`] for meshes of
-/// `layout`, drawn in `state` for `entry`, its stages kept as GLSL under
-/// `label` (as `water::reach_underwater_fog` keeps the fog's).
-pub fn reach_explicit_material(
-    shaders: &mut ReachShaders,
-    shader: ReachExplicit,
-    layout: VertexLayoutId,
-    state: PassState,
-    entry: EntryName,
-    label: &'static str,
-) -> Result<ExplicitMaterial, String> {
-    let pass = shaders.explicit(shader, &[])?;
-    let mut stages = Vec::new();
-    let mut keep = |id: ShaderId| -> Result<ShaderId, String> {
-        let kept = shaders.stage(id).ok_or_else(|| format!("{label}: a stage the shaders did not keep"))?;
-        let stage = ShaderStage {
-            label,
-            source: StageSource::Glsl { source: Arc::clone(&kept.source), fragment: kept.stage == blam_shade::hlsl::emit::Stage::Pixel },
-            entry: "main".to_owned(),
+impl Ripples {
+    pub(in crate::render) fn load(cx: &LoadCx<'_>, build: &MaterialBuild<'_>, sink: &mut SceneSink, reach: bool) -> Option<Self> {
+        if cx.effects.runnable().ripples.is_empty() { return None; }
+        match Self::build(cx, build, sink, reach) {
+            Ok(ripples) => Some(ripples),
+            Err(error) => { cx.note(format!("water ripples: {error}")); None }
+        }
+    }
+
+    fn build(cx: &LoadCx<'_>, build: &MaterialBuild<'_>, sink: &mut SceneSink, reach: bool) -> Result<Self, String> {
+        let [apply, slope] = if reach {
+            [REACH_WATER_RIPPLE_ALBEDO, REACH_WATER_RIPPLE_DYNAMIC_LIGHT]
+        } else {
+            [HALO3_WATER_RIPPLE_ALBEDO, HALO3_WATER_RIPPLE_DYNAMIC_LIGHT]
         };
-        let id = stage.id();
-        stages.push(stage);
-        Ok(id)
+        let layout = placeholder_layout().id();
+        let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+        let blend = BlendKey::new(Some(wgpu::BlendState { color: add, alpha: add }));
+        let (pattern, pattern_count) = pattern(cx, build);
+        let mut apply = ShaderPass::engine(build, apply, 0)?.entry(APPLY).layout(layout)
+            .state(PassState::blended(blend))
+            .storage("vs_ripple_buffer", StorageData::new(vec![0; particle_stride(reach)].into()));
+        if let Some(pattern) = pattern { apply = apply.texture("tex_ripple_pattern", pattern); }
+        let apply = apply.build()?;
+        let buffer = apply.interface().and_then(|interface| interface.buffers.first()).map(|buffer| buffer.binding).ok_or("ripple shader has no ring buffer")?;
+        let slope = ShaderPass::engine(build, slope, 0)?.entry(GRADIENT).layout(layout)
+            .state(PassState { cull: CullKey::NONE, depth_write: false, ..PassState::opaque() })
+            .texture("tex_ripple_buffer_height", MaterialTexture::frame(HEIGHT, SamplerState::LINEAR_CLAMP)).build()?;
+        let apply = quad(sink, Arc::new(RippleApply { pass: apply, buffer }), |id| {
+            let mut mesh = quad_mesh(id);
+            mesh.parts = (1..=MAXIMUM_RIPPLE_PARTICLES as u32).map(|count| {
+                // The DX11 shader indexes the ring as SV_InstanceID / 4.
+                MeshPart { instances: Some(0..4 * count), ..MeshPart::new(0, 6, id) }
+            }).collect();
+            mesh
+        });
+        let slope = quad(sink, slope, quad_mesh);
+        Ok(Self { apply, slope, reach, pattern_count, revision: None, rows: None })
+    }
+
+    pub(in crate::render) fn step(&mut self, world: &RippleWorld) {
+        let revision = world.revision();
+        if !world.is_active() {
+            self.rows = None;
+            self.revision = None;
+        } else if self.revision != Some(revision) {
+            let rows = world.rows();
+            self.rows = (!rows.is_empty()).then(|| StorageData::new(rows));
+            self.revision = Some(revision);
+        }
+    }
+
+    pub(in crate::render) fn rows(&self) -> Option<StorageData> { self.rows.clone() }
+
+    pub(in crate::render) fn rebase(&mut self, base: u32) { self.apply += base; self.slope += base; }
+
+    pub(in crate::render) fn targets() -> [TargetDesc; 2] {
+        [TargetDesc::sized(TargetId::RippleHeight, wgpu::TextureFormat::Rg16Float, SIZE), TargetDesc::sized(TargetId::RippleSlope, wgpu::TextureFormat::Rgba8Unorm, SIZE)]
+    }
+
+    pub(in crate::render) fn stages(&self, view: &View, water: &WaterView, warm: bool) -> Vec<StageDesc> {
+        if !water.visible && !warm { return Vec::new(); }
+        let count = water.ripple_rows.as_ref().map_or(0, |rows| rows.bytes.len() / particle_stride(self.reach)).min(MAXIMUM_RIPPLE_PARTICLES);
+        let part = if warm { 0 } else if let Some(part) = count.checked_sub(1) { part as u16 } else { return vec![flat_slope()] };
+        let mut apply = quad_stage(view, self.apply, StageId::RippleApply, APPLY, HEIGHT);
+        apply.clear = Some(ClearValues { color: Some([0.0; 4]), ..ClearValues::default() });
+        let [x, y, z] = view.position;
+        let [u, v] = water.ripple_center;
+        let values = DrawOverrides {
+            values: vec![
+                (None, "k_vs_camera_position", OverrideValue::Vec4([x, y, z, 0.0])),
+                (None, "k_vs_ripple_pattern_count", OverrideValue::Vec4([self.pattern_count, 0.0, 0.0, 0.0])),
+                (None, "k_ripple_buffer_radius", OverrideValue::Vec4([10.0, 0.0, 0.0, 0.0])),
+                (None, "k_ripple_buffer_center", OverrideValue::Vec4([u, v, 0.0, 0.0])),
+                (None, "k_view_dependent_buffer_center_shifting", OverrideValue::Vec4([u, v, 0.0, 0.0])),
+            ],
+            ..DrawOverrides::default()
+        };
+        if let StageKind::Draw(draw) = &mut apply.kind {
+            draw.overrides = Some(Arc::new(values));
+            draw.parts = Some(Arc::new(StageParts(vec![(self.apply, Arc::from([part]))])));
+        }
+        let mut slope = quad_stage(view, self.slope, StageId::RippleSlope, GRADIENT, SLOPE);
+        slope.reads.push((HEIGHT, Read::Material));
+        vec![apply, slope]
+    }
+}
+
+fn flat_slope() -> StageDesc {
+    StageDesc {
+        targets: TargetSet { color: vec![SLOPE], ..TargetSet::default() },
+        clear: Some(ClearValues { color: Some(FLAT), ..ClearValues::default() }),
+        // The target pool remembers the flat content until a live slope writes
+        // it or the allocation is reused. The first draw after either clears it.
+        keep: Some(1),
+        ..StageDesc::clear(StageId::RippleSlope)
+    }
+}
+
+fn particle_stride(reach: bool) -> usize { if reach { REACH_RIPPLE_PARTICLE_BYTES } else { RIPPLE_PARTICLE_BYTES } }
+
+fn pattern(cx: &LoadCx<'_>, build: &MaterialBuild<'_>) -> (Option<MaterialTexture>, f32) {
+    let texture = || {
+        let globals = cx.tags.raw((b"rasg", "globals\\rasterizer_globals")).ok()?;
+        let pattern = globals.root().field_path("default bitmaps")?.as_block()?.element(11)?;
+        let bitmap = pattern.reference("default bitmaps")?;
+        let key = cx.tags.key(bitmap).ok()?;
+        let info = cx.tags.raw(&key).ok()?;
+        let root = info.root();
+        let count = root.field_path("images").or_else(|| root.field_path("bitmaps"))
+            .and_then(|field| field.as_block()).and_then(|block| block.element(0))
+            .and_then(|row| row.read_int_any("depth")).map_or(1.0, |depth| depth.max(1) as f32);
+        let image = build.textures.get(cx.tags, &BitmapUse::Tag(key), 0, TextureKind::D2Array, SamplerState::LINEAR_CLAMP);
+        Some((image, count))
     };
-    let vertex = keep(pass.vertex)?;
-    let fragment = pass.fragment.map(&mut keep).transpose()?;
-    let pass = PassRef { vertex, fragment, layout, interface: pass.interface, state };
-    let mut material = ExplicitMaterial::new(pass, entry, Vec::new(), SortLayer::NORMAL);
-    material.stages = stages;
-    Ok(material)
+    texture().unwrap_or((None, 1.0))
 }
 
-/// The two ripple passes' materials (`ripple_apply`, `ripple_slope`), made
-/// once the water's frame exists, for the water layer to draw
-/// (`water::reach_water_layer_with`).
-#[derive(Clone, Default)]
-pub struct ReachRipplePasses {
-    /// `albedo`: the ring's particles into the height surface.
-    pub apply: Option<Arc<dyn MaterialPasses>>,
-    /// `dynamic_light`: the height's slope into the slope surface.
-    pub slope: Option<Arc<dyn MaterialPasses>>,
-    /// The stages their passes name.
-    pub stages: Vec<ShaderStage>,
-    /// What could not be made.
-    pub notes: Vec<String>,
-}
+/// The ring's storage snapshot follows the view, rather than the mutable
+/// effect world. Other bindings and both stages belong to ShaderPass.
+struct RippleApply { pass: Arc<ShaderPass>, buffer: u32 }
 
-impl ReachRipplePasses {
-    /// The kit's passes over `frame`'s ring, the slope reading `height`;
-    /// `pattern` is `water::ripple_pattern`'s.
-    pub fn build(shaders: &mut ReachShaders, frame: &Arc<WaterFrame>, height: TargetRef, pattern: Option<&(TagSource, String, f32)>) -> Self {
-        let mut out = Self::default();
-        let apply = ReachExplicit::WaterRipple("albedo");
-        match reach_explicit_material(shaders, apply, ripple_apply_layout_id(), ripple_apply_state(), RIPPLE_APPLY_ENTRY, "reach ripple apply") {
-            Ok(mut material) => {
-                let count = pattern.map_or(1.0, |(_, _, count)| *count);
-                material.textures = ripple_apply_textures(&material.texture_names(), pattern);
-                out.stages.extend(material.stages.iter().cloned());
-                out.apply = Some(Arc::new(RippleMaterial::new(material, Arc::clone(frame), count)));
-            }
-            Err(error) => out.notes.push(format!("ripple apply: {}", error.lines().next().unwrap_or(""))),
-        }
-        let slope = ReachExplicit::WaterRipple("dynamic_light");
-        match reach_explicit_material(shaders, slope, screen_strip_layout().id(), ripple_slope_state(), RIPPLE_SLOPE_ENTRY, "reach ripple slope") {
-            Ok(mut material) => {
-                material.textures = ripple_slope_textures(&material.texture_names(), height);
-                out.stages.extend(material.stages.iter().cloned());
-                out.slope = Some(Arc::new(RippleMaterial::new(material, Arc::clone(frame), 1.0)));
-            }
-            Err(error) => out.notes.push(format!("ripple slope: {}", error.lines().next().unwrap_or(""))),
-        }
-        out
+impl MaterialPasses for RippleApply {
+    fn revision(&self) -> u64 { self.pass.revision() }
+    fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> { self.pass.pass(entry, vertex) }
+    fn facts(&self, entry: EntryName) -> EntryFacts {
+        EntryFacts { animates: true, sharing: Sharing::Draw, ..self.pass.facts(entry) }
     }
-
-    /// Add their drawables to `scene` (the apply's 8,192 instanced strips,
-    /// the slope's one), tagged water and sky as every screen drawable of
-    /// the water is; returns how many.
-    pub fn push(&self, scene: &mut Scene) -> usize {
-        let mut added = 0;
-        if let Some(apply) = &self.apply {
-            push_screen_drawable(scene, Arc::clone(apply), ripple_apply_mesh);
-            added += 1;
+    fn bind(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
+        self.pass.bind(entry, draw, out);
+        let game = &draw.frame.game;
+        if let Some(rows) = game.reach().map(|view| &view.water).or_else(|| game.halo3().map(|view| &view.water)).and_then(|view| view.ripple_rows.as_ref()) {
+            out.storage(self.buffer, rows);
         }
-        if let Some(slope) = &self.slope {
-            push_screen_drawable(scene, Arc::clone(slope), screen_strip);
-            added += 1;
-        }
-        added
     }
+    fn bind_draw(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) { self.pass.bind_draw(entry, draw, out); }
+    fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) { self.pass.images(visit); }
+    fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) { self.pass.passes(visit); }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_sim::physics::water_physics_reach::reach_water_volumes_load;
-    use crate::render::render_water::ripple_storage_bytes;
-    use blam_sim::effects::ripples::{InteractionEvent, MAXIMUM_RIPPLE_LIFE_TICKS, MAXIMUM_RIPPLE_PARTICLES, REACH_RIPPLE_PARTICLE_BYTES, RIPPLE_PARTICLE_BYTES, RippleDefinition, RippleParticle, RippleState};
 
-    fn word(bytes: &[u8], k: usize) -> [u8; 4] {
-        bytes[4 * k..4 * k + 4].try_into().unwrap()
+    #[test]
+    fn nothing_offscreen_and_only_a_kept_clear_when_idle() {
+        let ripple = Ripples { apply: 7, slope: 8, reach: false, pattern_count: 1.0, revision: None, rows: None };
+        let view = View::default();
+        assert!(ripple.stages(&view, &WaterView::default(), false).is_empty());
+        let water = WaterView { visible: true, ..WaterView::default() };
+        let stages = ripple.stages(&view, &water, false);
+        assert_eq!(stages.len(), 1);
+        assert!(matches!(&stages[0].kind, StageKind::Clear));
+        assert!(stages[0].keep.is_some());
+        assert_eq!(stages[0].clear.and_then(|clear| clear.color), Some(FLAT));
     }
 
-    /// `game_interation_event_add` (`0x8277E068`): Reach writes `20·|flow|²`
-    /// over the flow's z when `|flow|² > 1e-4`; a still pool's event keeps
-    /// its z; Halo 3's never changes it (control).
     #[test]
-    fn reachs_event_writes_the_flows_square_over_its_z() {
-        let flow = [0.41602513, 0.2773501, 0.0];
-        let reach = RippleRules::Reach.interaction_event([1.0, 2.0, 3.0], [0.0; 3], flow);
-        let squared = flow[0] * flow[0] + flow[1] * flow[1];
-        assert_eq!(reach.water_velocity[..2], flow[..2]);
-        assert!((reach.water_velocity[2] - 20.0 * squared).abs() < 1e-6, "{:?}", reach.water_velocity);
-        let still = RippleRules::Reach.interaction_event([0.0; 3], [0.0; 3], [0.005, 0.0, 0.0]);
-        assert_eq!(still.water_velocity, [0.005, 0.0, 0.0], "|flow|² 2.5e-5 is under the threshold");
-        let halo3 = RippleRules::Halo3.interaction_event([1.0, 2.0, 3.0], [0.0; 3], flow);
-        assert_eq!(halo3, InteractionEvent { position: [1.0, 2.0, 3.0], object_velocity: [0.0; 3], water_velocity: flow }, "control");
-    }
-
-    /// Reach's ring (`ripple_add` `0x8277F260`, `is_active_ripple_exist`
-    /// `0x8277F1E8`, `ripple_update_main`): a batch of 3 lands 3 slots on
-    /// and the next batch 6 further (the count moves twice a batch); a
-    /// ripple is active 300 ticks on (`≤`); a particle at life −0.05 still
-    /// ages. Controls: Halo 3's ring writes slots 0..3 and 3.., is calm at
-    /// 300, and leaves the −0.05 particle alone.
-    #[test]
-    fn reachs_ring_advances_twice_and_ages_past_zero() {
-        let definition = RippleDefinition { radius: 0.15, duration_min: 2.5, duration_max: 3.0, ..RippleDefinition::default() };
-        let event = InteractionEvent { position: [5.0, 6.0, 0.0], ..InteractionEvent::default() };
-        let batch = vec![(definition, event); 3];
-        let mut mid = |lo: f32, hi: f32| (lo + hi) * 0.5;
-        let alive = |state: &RippleState| -> Vec<usize> { state.particles.iter().enumerate().filter(|(_, p)| p.life > 0.0).map(|(i, _)| i).collect() };
-        let mut reach = RippleState::with_rules(RippleRules::Reach);
-        assert_eq!(reach.add(10, 1.0 / 30.0, &batch, &mut mid), 3);
-        assert_eq!(alive(&reach), vec![3, 4, 5]);
-        reach.add(11, 1.0 / 30.0, &batch, &mut mid);
-        assert_eq!(alive(&reach), vec![3, 4, 5, 9, 10, 11]);
-        assert!(reach.is_active(11 + MAXIMUM_RIPPLE_LIFE_TICKS) && !reach.is_active(12 + MAXIMUM_RIPPLE_LIFE_TICKS));
-        let mut halo3 = RippleState::default();
-        halo3.add(10, 1.0 / 30.0, &batch, &mut mid);
-        halo3.add(11, 1.0 / 30.0, &batch, &mut mid);
-        assert_eq!(alive(&halo3), vec![0, 1, 2, 3, 4, 5], "control: Halo 3's ring");
-        assert!(!halo3.is_active(11 + MAXIMUM_RIPPLE_LIFE_TICKS), "control: Halo 3 is calm at 300");
-        // `life > −0.1` ages; Halo 3's `> 0` does not.
-        reach.particles[3].life = -0.05;
-        halo3.particles[0].life = -0.05;
-        reach.update(1.0 / 30.30303);
-        halo3.update(1.0 / 30.30303);
-        assert!((reach.particles[3].life - (-0.08)).abs() < 1e-5, "{}", reach.particles[3].life);
-        assert_eq!(halo3.particles[0].life, -0.05, "control");
-        // A step of no game time adds nothing (`game_dt > 1e-5`).
-        assert_eq!(reach.add(12, 0.00001, &batch, &mut mid), 0);
-        assert_eq!(halo3.add(12, 0.00001, &batch, &mut mid), 3, "control: Halo 3 takes `≥ 1e-5`");
-    }
-
-    /// `s_ripple` (kit `water\ripple.hlsl`) as `ripple_add` writes it:
-    /// pattern start at word 16, foam at 20..23, flags at 24 (a word each),
-    /// functions at 28; words 15, 18 and 19 the pads (0). The ring's storage
-    /// is 2,048 of them back to back. Control: Halo 3's layout puts the
-    /// pattern at word 15 and the drift flag at 21.
-    #[test]
-    fn reachs_particle_keeps_the_ripple_struct_pads() {
-        let particle = RippleParticle {
-            life: 2.0,
-            pendulum_phase_repeat: 7.0,
-            pattern_start_index: 1.5,
-            pattern_end_index: 2.5,
-            foam_out_radius: 0.3,
-            foam_duration: 0.65,
-            flag_drift: true,
-            flag_foam_unit: true,
-            func_rise: 2,
-            func_foam: 3,
-            ..RippleParticle::DEAD
+    fn visible_ripple_stages_count_only_the_live_rows() {
+        let ripple = Ripples { apply: 7, slope: 8, reach: true, pattern_count: 1.0, revision: None, rows: None };
+        let water = WaterView {
+            visible: true,
+            ripple_rows: Some(StorageData::new(vec![0; 3 * REACH_RIPPLE_PARTICLE_BYTES].into())),
+            ..WaterView::default()
         };
-        let bytes = particle.reach_bytes();
-        assert_eq!(bytes.len(), REACH_RIPPLE_PARTICLE_BYTES);
-        let f = |k: usize| f32::from_le_bytes(word(&bytes, k));
-        let i = |k: usize| i32::from_le_bytes(word(&bytes, k));
-        assert_eq!((f(4), f(14), f(16), f(17), f(20), f(23)), (2.0, 7.0, 1.5, 2.5, 0.3, 0.65));
-        assert_eq!((f(15), f(18), f(19)), (0.0, 0.0, 0.0), "the pads");
-        assert_eq!((i(24), i(25), i(27), i(28), i(31)), (1, 0, 1, 2, 3));
-        let halo3 = particle.bytes();
-        assert_eq!(halo3.len(), RIPPLE_PARTICLE_BYTES);
-        assert_eq!(f32::from_le_bytes(word(&halo3, 15)), 1.5, "control: Halo 3's pattern at word 15");
-        assert_eq!(i32::from_le_bytes(word(&halo3, 21)), 1, "control: Halo 3's drift flag at word 21");
-        let mut ring = RippleState::with_rules(RippleRules::Reach);
-        ring.particles[1] = particle;
-        let storage = ripple_storage_bytes(&ring);
-        assert_eq!(storage.len(), MAXIMUM_RIPPLE_PARTICLES * REACH_RIPPLE_PARTICLE_BYTES);
-        assert_eq!(&storage[REACH_RIPPLE_PARTICLE_BYTES..2 * REACH_RIPPLE_PARTICLE_BYTES], &bytes[..]);
-        assert_ne!(ripple_storage_bytes(&RippleState::default()).len(), storage.len(), "control: Halo 3's ring is 116 a particle");
-    }
-
-    /// The ripple's own distance (`water_physics_get_water_ripple_interaction_max_distance`):
-    /// above 0 it is taken, else 40. The m30 `large_drips` ripple reads its
-    /// fields from the kit (its `max visibility distance` 0: 40).
-    #[test]
-    fn the_interaction_distance_is_the_tags_or_forty() {
-        assert_eq!(RippleDefinition { interaction_distance: 12.0, ..RippleDefinition::default() }.interaction_max_distance(), 12.0);
-        assert_eq!(RippleDefinition::default().interaction_max_distance(), 40.0);
-        use blam_tags::game::GameId;
-        let tags = blam_tags::test_kits::game_kit_tags(GameId::HaloReach).unwrap_or_default();
-        let file = tags.join("fx/water_ripples/large_drips.render_water_ripple");
-        if !file.exists() {
-            blam_tags::test_kits::skip_missing("BLAM_TEST_HREK", &file);
-            return;
-        }
-        let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, blam_tags::test_kits::definitions_root());
-        let drips = RippleDefinition::load(&provider, "fx\\water_ripples\\large_drips").expect("large_drips reads");
-        assert_eq!((drips.flags, drips.radius, drips.amplitude, drips.duration_min, drips.duration_max), (0xF, 0.15, 0.1, 2.5, 3.0));
-        assert_eq!((drips.foam_out_radius, drips.foam_duration, drips.foam_fade_function), (0.3, 0.65, 3), "the foam after Reach's extra word");
-        assert_eq!(drips.interaction_max_distance(), 40.0);
-    }
-
-    /// With `BLAM_TEST_HREK` (REACH-FX-AUDIT): Reach's underwater fog takes
-    /// the water instance's own `fog color` and `fog murkiness`
-    /// (`scenario_position_underwater`, the 360's 0x82D195D8), the murkiness
-    /// times log2 e (`setup_for_frame`, 0x8277E4B8). 30_settlement's pool
-    /// under the drainage pipe (instance 66: murkiness 1, fog (0.208, 0.271,
-    /// 0.255)): a point 0.5 under its top is in it. Controls: a point 1 above
-    /// is not; Halo 3's rules (no scale) keep the murkiness as authored.
-    #[test]
-    fn reachs_underwater_fog_is_the_instances_times_log2_e() {
-        use blam_sim::objects::object_placement::CreationOptions;
-        use blam_sim::scenario::scenario_zone_state::level_load;
-        use blam_tags::game::GameId;
-        let scenario = "levels\\multi\\30_settlement\\30_settlement";
-        let tags = blam_tags::test_kits::game_kit_tags(GameId::HaloReach).unwrap_or_default();
-        let file = tags.join(format!("{}.scenario", scenario.replace('\\', "/")));
-        if !file.exists() {
-            blam_tags::test_kits::skip_missing("BLAM_TEST_HREK", &file);
-            return;
-        }
-        let definitions = blam_tags::test_kits::definitions_root();
-        let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, &definitions);
-        let level = level_load(&provider, scenario, None, &CreationOptions::default()).expect("30_settlement loads");
-        let volumes = reach_water_volumes_load(&provider, &level);
-        let under = volumes.underwater([116.97, 226.97, 37.2]).expect("under the pool's top");
-        assert!((under.murkiness - std::f32::consts::LOG2_E).abs() < 1e-5, "{under:?}");
-        assert!((under.fog_color[0] - 0.2078).abs() < 1e-3 && (under.fog_color[1] - 0.2706).abs() < 1e-3, "{under:?}");
-        assert!(volumes.underwater([116.97, 226.97, 38.7]).is_none(), "the control: above the water");
-        let halo3 = blam_sim::physics::water_physics::WaterVolumes { murkiness_scale: None, ..volumes };
-        assert!((halo3.underwater([116.97, 226.97, 37.2]).expect("the same pool").murkiness - 1.0).abs() < 1e-6, "the control: no scale");
-    }
-
-    /// The user's case: 30_settlement's drainage pipe (the only rest-time
-    /// `rwrd` in the kit). Reach's volumes come from its structure design
-    /// (Halo 3's reader finds none: the control), the pipe's part lands on
-    /// instance 66's surface (top at z ≈ 37.718) with its flow, and the ring
-    /// fills on the level clock within 40 units; 41 units away (control) it
-    /// stays calm.
-    #[test]
-    fn the_settlement_drainage_pipe_ripples_its_pool() {
-        use blam_sim::physics::water_physics::water_volumes_load;
-        use blam_sim::objects::object_placement::CreationOptions;
-        use blam_sim::scenario::scenario_zone_state::level_load;
-        use blam_tags::game::GameId;
-        let scenario = "levels\\multi\\30_settlement\\30_settlement";
-        let tags = blam_tags::test_kits::game_kit_tags(GameId::HaloReach).unwrap_or_default();
-        let file = tags.join(format!("{}.scenario", scenario.replace('\\', "/")));
-        if !file.exists() {
-            blam_tags::test_kits::skip_missing("BLAM_TEST_HREK", &file);
-            return;
-        }
-        let definitions = blam_tags::test_kits::definitions_root();
-        let source = TagSource::LooseFolder { root: tags.clone(), game: Some(GameId::HaloReach), definitions_root: definitions.clone() };
-        let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, &definitions);
-        let level = level_load(&provider, scenario, None, &CreationOptions::default()).expect("30_settlement loads");
-        let volumes = reach_water_volumes_load(&provider, &level);
-        assert_eq!(volumes.instances.len(), 219, "the design's water instances; warnings {:?}", volumes.warnings);
-        assert!(water_volumes_load(&provider, &level).instances.is_empty(), "control: Halo 3's reader finds no Reach water");
-        let mut loader = EffectSceneryLoader::new(&crate::host::test_host(), &source, GameId::HaloReach);
-        let mut notes = Vec::new();
-        let ripples = reach_ripples_load(&mut loader, &level, &provider, &volumes, &mut notes).unwrap_or_else(|| panic!("the pipe's part over the water; notes {notes:?}"));
-        assert_eq!(ripples.sources.len(), 1, "{notes:?}");
-        let pipe = &ripples.sources[0];
-        assert!((pipe.surface[0] - 116.97).abs() < 0.1 && (pipe.surface[1] - 226.97).abs() < 0.1, "{:?}", pipe.surface);
-        assert!((pipe.surface[2] - 37.718).abs() < 0.02, "on the pool's top: {:?}", pipe.surface);
-        assert!((pipe.water_velocity[0] - 0.416).abs() < 1e-3 && (pipe.water_velocity[1] - 0.277).abs() < 1e-3, "the instance's flow: {:?}", pipe.water_velocity);
-        let near = [pipe.surface[0] + 3.0, pipe.surface[1], pipe.surface[2] + 2.0];
-        ripples.advance_to(1.0, near);
-        let state = ripples.state.lock().unwrap();
-        let live = state.particles.iter().filter(|p| p.life > 0.0).count();
-        assert_eq!(state.rules, RippleRules::Reach);
-        // The event lasts 1 s (`duration bounds` 1, 1), and each pass makes
-        // one drip, which lives 2.5 to 3 s: two to four at once.
-        assert!((2..=4).contains(&live), "a drip a pass of 1 s for the 2.5–3 s a ripple lives: {live}");
-        drop(state);
-        let far = reach_ripples_load(&mut loader, &level, &provider, &volumes, &mut notes).unwrap();
-        far.advance_to(1.0, [pipe.surface[0] + 41.0, pipe.surface[1], pipe.surface[2]]);
-        assert_eq!(far.state.lock().unwrap().particles.iter().filter(|p| p.life > 0.0).count(), 0, "control: 41 units off");
-    }
-
-    /// The kit's ripple passes translate (explicit 58's `albedo` and the
-    /// slope's renamed `default_dynamic_light_vs`), and the apply's loader
-    /// steps 32 words a particle, `s_ripple` with its pads (control: not
-    /// Halo 3's 29).
-    #[test]
-    fn the_kit_ripple_passes_translate_and_read_the_padded_ring() {
-        use blam_sim::tag_files::test_kits::kit_root;
-        use blam_sim::tag_files::test_kits::kit_source_at;
-        use crate::render::render_water::WaterSetup;
-        use blam_tags::game::GameId;
-        let Some(root) = kit_root(GameId::HaloReach) else { return };
-        let source = kit_source_at(&root, GameId::HaloReach);
-        let mut shaders = ReachShaders::new(&crate::host::test_host(), &source);
-        let frame = Arc::new(WaterFrame::new(WaterSetup::default()));
-        let passes = ReachRipplePasses::build(&mut shaders, &frame, TargetRef::Frame(0), None);
-        assert!(passes.notes.is_empty(), "{:?}", passes.notes);
-        assert!(passes.apply.is_some() && passes.slope.is_some());
-        let apply_vertex = passes
-            .stages
-            .iter()
-            .find_map(|stage| match &stage.source {
-                StageSource::Glsl { source, fragment: false } if stage.label == "reach ripple apply" => Some(Arc::clone(source)),
-                _ => None,
-            })
-            .expect("the apply's vertex stage");
-        let words = REACH_RIPPLE_PARTICLE_BYTES / 4;
-        assert!(apply_vertex.contains(&format!("int w = i * {words};")), "ripple_apply's loader steps another stride than {words} words");
-        assert!(!apply_vertex.contains(&format!("int w = i * {};", RIPPLE_PARTICLE_BYTES / 4)), "control: not Halo 3's 29");
-        let mut scene = Scene::default();
-        assert_eq!(passes.push(&mut scene), 2);
-        assert_eq!(scene.instances.len(), 2);
+        let stages = ripple.stages(&View::default(), &water, false);
+        assert_eq!(stages.iter().map(|stage| stage.id).collect::<Vec<_>>(), [StageId::RippleApply, StageId::RippleSlope]);
+        let StageKind::Draw(draw) = &stages[0].kind else { panic!("the height stage draws live rings") };
+        assert_eq!(draw.parts.as_ref().map(|parts| &*parts.0[0].1), Some(&[2][..]));
+        assert_eq!(stages[1].reads, [(HEIGHT, Read::Material)]);
     }
 }
