@@ -1,7 +1,9 @@
-//! Halo 4 MCC PCA facial animation (`pca_animation`). A clip supplies a row of
+//! Halo 4 and H2A MCC PCA facial animation (`pca_animation`). A clip supplies a row of
 //! signed coefficients per animation frame. Each coefficient weights a shape
 //! containing one position/tension and normal/stretch delta per mesh vertex.
 //! The renderer applies these in original vertex order, before skinning.
+//! H2A `0x14062A7A0` resolves the model; `0x14062A8F0` packs declaration 49
+//! from 40-byte vertices and copies coefficients in frame-major order.
 
 use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
@@ -582,6 +584,31 @@ impl FacialMorph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kit_halo4_imported_tracks_drive_the_resolved_mesh() {
+        let Some(kit) = crate::tag_files::test_kits::kit(blam_tags::game::GameId::Halo4) else { return };
+        let name = r"cinematics\cin_m083_encryption_a\objects\cin_m083_encryption_a_000\male_scientist02";
+        let face = kit.tags().runtime::<FacialModel>((b"pcaa", name), &()).expect("cinematic facial model");
+        assert!(!face.meshes.is_empty(), "the imported tracks must match at least one render mesh");
+        let mut moved = false;
+        for mesh in face.meshes.values() {
+            let source = &mesh.source;
+            assert!(source.shapes.vertices_per_shape() > 0);
+            for track in source.tracks.values() {
+                let Some(weights) = (0..track.frame_count).map(|i| track.sample_indexed(i as i32, 1.0)).find(|w| !w.is_empty()) else {
+                    continue;
+                };
+                assert!(weights.iter().all(|w| w.shape < source.shapes.shape_count() && w.weight.is_finite()));
+                for vertex in 0..source.shapes.vertices_per_shape() {
+                    let delta = source.shapes.morph(vertex, &weights).expect("a vertex in the matched shape");
+                    assert!(delta.position.into_iter().chain(delta.normal).all(f32::is_finite));
+                    moved |= delta.position != [0.0; 3];
+                }
+            }
+        }
+        assert!(moved, "the sampled tracks should move vertices before skinning");
+    }
 
     #[test]
     fn endpoints_are_thresholded_before_weighting_signed_coefficients() {

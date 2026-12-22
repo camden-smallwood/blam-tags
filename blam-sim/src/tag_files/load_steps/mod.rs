@@ -174,11 +174,6 @@ const fn no_effect(group: &[u8; 4], part: &'static str, address: u64, writes: &'
     LoadStep { group: *group, part, address, verdict: Verdict::NoEffect(writes) }
 }
 
-/// A row nobody does yet.
-const fn open(group: &[u8; 4], part: &'static str, address: u64, gap: &'static str) -> LoadStep {
-    LoadStep { group: *group, part, address, verdict: Verdict::Open(gap) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

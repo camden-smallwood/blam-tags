@@ -22,6 +22,7 @@ pub mod render_debug_commands;
 pub mod render_debug_label_occlusion;
 pub mod render_debug_structure;
 pub mod render_distortions;
+mod render_facial;
 pub mod render_flares;
 pub mod render_fog_halo1;
 pub mod render_frame_graph;

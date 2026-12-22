@@ -49,6 +49,7 @@ impl RenderGeometry {
                     + size_of_val(&*piece.nodes)
                     + size_of_val(&*piece.streams);
                 bytes += piece.exact.as_deref().map_or(0, ExactValues::heap_bytes);
+                bytes += piece.source_vertices.as_ref().map_or(0, |source| size_of_val(&*source.indices));
                 bytes += piece.tree.get().map_or(0, TriangleTree::heap_bytes);
             }
         }
@@ -143,18 +144,18 @@ pub struct GeometryPiece {
 #[derive(Clone, Debug)]
 pub struct SourceVertices {
     pub count: u32,
-    pub position_scale: [f32; 3],
     /// Empty when this piece retains the source order.
     pub indices: Arc<[u32]>,
 }
 
 impl SourceVertices {
     pub fn original(&self, vertex: usize) -> Option<usize> {
-        if self.indices.is_empty() {
-            (vertex < self.count as usize).then_some(vertex)
+        let index = if self.indices.is_empty() {
+            vertex
         } else {
-            self.indices.get(vertex).map(|&index| index as usize)
-        }
+            *self.indices.get(vertex)? as usize
+        };
+        (index < self.count as usize).then_some(index)
     }
 }
 

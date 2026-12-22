@@ -353,6 +353,21 @@ mod tests {
     }
 
     #[test]
+    fn halo4_facial_channels_are_read_only_when_the_morph_stream_marks_them() {
+        let file = embedded("data\\shaders\\material_shaders\\include\\deform.fxh");
+        for kind in ["rigid", "skinned"] {
+            let call = format!("deform_flat_{kind}(vertex, vertexColor, local_to_world_transform);");
+            let words = format!("{call}\n}}\n\nvoid deform_previous_{kind}(");
+            let edited = patched(&file, source(&words)).unwrap();
+            let guard = edited.text.find("if (vertex.normal.w >= 2.0)").unwrap();
+            let color = edited.text.find("1.0 - f16tof32((uint)(vertex.normal.w - 2.0))").unwrap();
+            assert!(guard < color && color < edited.text.find(&call).unwrap());
+            assert!(edited.text.contains("vertexColor = float4(1.0 - vertex.position.w, 1.0,"));
+            assert!(edited.text.contains("vertex.normal.w = 1.0;"));
+        }
+    }
+
+    #[test]
     fn halo3_water_keeps_sampling_before_selecting_the_original_result() {
         use crate::hlsl::emit::{Stage, TranslateOptions, translate};
         use crate::hlsl::parse::parse;

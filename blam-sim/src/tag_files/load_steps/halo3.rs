@@ -1,6 +1,6 @@
 //! Halo 3's load steps, with their addresses in its MCC Sapien.
 
-use super::{LoadSteps, ParentOrder, form, no_effect, open, tag};
+use super::{LoadSteps, ParentOrder, form, no_effect, tag};
 use crate::effects::effects::postprocess::effect_postprocess;
 
 pub(super) const STEPS: LoadSteps = LoadSteps {

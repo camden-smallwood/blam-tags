@@ -200,7 +200,7 @@ fn bind<'a>(
     let Some(model) = cx.noted(cx.runtime::<ObjectModel>(render, &())) else { return Ok(chain) };
     let mut bound = (*chain).clone();
     bound.bind_model(Arc::clone(&model.nodes));
-    if bound.game() == GameId::Halo4 {
+    if matches!(bound.game(), GameId::Halo4 | GameId::Halo2Amp) {
         bound.bind_render(cx.key(render)?);
     }
     if bound.game() == GameId::HaloCe {

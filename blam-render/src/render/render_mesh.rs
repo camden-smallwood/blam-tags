@@ -15,6 +15,7 @@ use blam_sim::models::models::BatchSortPosition;
 use blam_tags::math::real_math::Aabb;
 use blam_tags::math::real_math::BoundingSphere;
 use blam_tags::render_geometry::{GeometryPiece, IndexRange, VertexRange};
+use blam_tags::render_geometry::render_geometry::SourceVertices;
 
 use crate::rasterizer::VertexLayoutId;
 use crate::decorators::decorator_layer::PlacementSpace;
@@ -178,7 +179,13 @@ pub struct MeshDesc {
     /// Slot -> node of the model; empty: the mesh has no bones.
     pub nodes: Arc<[u16]>,
     /// Original render-model mesh and vertex order for Halo 4 PCA.
-    pub(crate) facial: Option<super::render_facial::FacialGeometry>,
+    pub facial: Option<FacialGeometry>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FacialGeometry {
+    pub mesh_index: usize,
+    pub source: SourceVertices,
 }
 
 impl MeshDesc {

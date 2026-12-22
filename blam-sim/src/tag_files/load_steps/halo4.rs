@@ -1,6 +1,6 @@
 //! Halo 4's load steps, with their addresses in its MCC Sapien.
 
-use super::{LoadSteps, ParentOrder, form, no_effect, open, tag};
+use super::{LoadSteps, ParentOrder, form, no_effect, tag};
 use crate::effects::effects::postprocess::effect_postprocess;
 
 pub(super) const STEPS: LoadSteps = LoadSteps {
@@ -44,7 +44,7 @@ pub(super) const STEPS: LoadSteps = LoadSteps {
         no_effect(b"foot", "", 0x1406ed9d0, "a row for each material type"),
         form(b"jmad", "", 0x140637dd0, "ModelAnimationGraph: model_animation_graph_postprocess; AnimationGraphChain: the parents"),
         form(b"clwd", "", 0x1412f3580, "ClothDefinition: limits of grid, iterations and properties"),
-        open(b"pcaa", "", 0x14062c870, "resolves the blend-shape model and prepares its buffers; preview animation does not consume these buffers"),
+        form(b"pcaa", "", 0x14062c870, "FacialModel: resolve the render model, pack imported vertices and prepare coefficient tracks"),
         form(b"ligh", "Midnight_Light_Parameters/Intensity", 0x1412eefc0, "LightDefinition: light_postprocess"),
         form(b"ligh", "Midnight_Light_Parameters/Interpolation Function", 0x1412eefc0, "LightDefinition: light_postprocess"),
         form(b"ligh", "Midnight_Light_Parameters", 0x14131ecf0, "LightDefinition: light_postprocess"),

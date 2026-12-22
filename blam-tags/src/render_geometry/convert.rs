@@ -96,7 +96,7 @@ pub struct MeshWriter<'a> {
     bounds: [[f32; 3]; 2],
     indices: Vec<u32>,
     draws: Option<MeshDraws>,
-    position_scale: Option<[f32; 3]>,
+    keep_source: bool,
 }
 
 enum Written<'a> {
@@ -121,7 +121,7 @@ impl<'a> MeshWriter<'a> {
             None => Written::Kept(vec![VertexIn::default(); plan.vertices as usize]),
         };
         let exact = exact_values(plan);
-        Self { plan, vertices, exact, bounds: NO_BOUNDS, indices: Vec::new(), draws: None, position_scale: None }
+        Self { plan, vertices, exact, bounds: NO_BOUNDS, indices: Vec::new(), draws: None, keep_source: false }
     }
 
     /// Vertex `index` of the mesh. One past the plan's count is ignored.
@@ -168,7 +168,7 @@ impl<'a> MeshWriter<'a> {
     }
 
     fn finish(self, params: &GeometryParams) -> WrittenMesh {
-        let Self { plan, vertices, exact, bounds, mut indices, draws, position_scale } = self;
+        let Self { plan, vertices, exact, bounds, mut indices, draws, keep_source } = self;
         let mut draws = draws.unwrap_or_else(|| MeshDraws {
             parts: plan.parts.clone(),
             subparts: plan.subparts.clone(),
@@ -187,9 +187,9 @@ impl<'a> MeshWriter<'a> {
                 exact: exact.map(Arc::new),
                 source_indices: Arc::default(),
             }],
-            Written::Kept(vertices) => SkinnedMesh { plan, params, vertices, indices, draws, keep_source: position_scale.is_some() }.pieces(),
+            Written::Kept(vertices) => SkinnedMesh { plan, params, vertices, indices, draws, keep_source }.pieces(),
         };
-        WrittenMesh { bounds, pieces, position_scale }
+        WrittenMesh { bounds, pieces, keep_source }
     }
 }
 
@@ -246,7 +246,7 @@ fn keep_to_vertices(indices: &mut [u32], vertices: u32) {
 struct WrittenMesh {
     bounds: [[f32; 3]; 2],
     pieces: Vec<Piece>,
-    position_scale: Option<[f32; 3]>,
+    keep_source: bool,
 }
 
 /// One piece as a thread hands it over.
@@ -492,8 +492,8 @@ fn assemble(
                 pieces: Box::default(),
             };
         };
-        let (bounds, pieces, position_scale) =
-            written.map_or((NO_BOUNDS, Vec::new(), None), |mesh| (mesh.bounds, mesh.pieces, mesh.position_scale));
+        let (bounds, pieces, keep_source) =
+            written.map_or((NO_BOUNDS, Vec::new(), false), |mesh| (mesh.bounds, mesh.pieces, mesh.keep_source));
         let pieces = pieces.into_iter().map(|piece| {
             let (vertices, varying) = match (&piece.packed, place) {
                 (Some(packed), _) => {
@@ -526,9 +526,8 @@ fn assemble(
                 subpart_lights: piece.draws.subpart_lights.into(),
                 nodes: piece.nodes,
                 streams,
-                source_vertices: position_scale.map(|position_scale| super::render_geometry::SourceVertices {
+                source_vertices: keep_source.then(|| super::render_geometry::SourceVertices {
                     count: plan.vertices,
-                    position_scale,
                     indices: piece.source_indices,
                 }),
                 exact: piece.exact,
@@ -1540,7 +1539,7 @@ pub fn gen3_mesh_reader<'a>(
         path: geometry.to_owned(),
         geometry: tag_geometry,
         level: geometry == "imported geometry" || root.field("clusters").is_some(),
-        facial_model: game == GameId::Halo4 && geometry == "render geometry" && root.field("clusters").is_none(),
+        facial_model: matches!(game, GameId::Halo4 | GameId::Halo2Amp) && geometry == "render geometry" && root.field("clusters").is_none(),
         meshes: block_of(&tag_geometry, "meshes")?,
         node_maps: read_per_mesh_node_map(&tag_geometry),
         bounds: OnceLock::new(),
@@ -1714,13 +1713,7 @@ impl MeshReader for Gen3Reader<'_> {
         let (Some(element), Some(raw)) = (self.meshes.element(mesh), self.raw(mesh)) else { return Ok(()) };
         let Some(block) = block_of(&raw, "raw vertices") else { return Ok(()) };
         let bounds = self.bounds(mesh, mesh_vertex_type(&element))?;
-        if self.facial_model {
-            out.position_scale = Some(if bounds.pos_compressed {
-                [bounds.px_max - bounds.px_min, bounds.py_max - bounds.py_min, bounds.pz_max - bounds.pz_min]
-            } else {
-                [1.0; 3]
-            });
-        }
+        out.keep_source = self.facial_model;
         let (_, transfer) = self.lighting(mesh, &element, block.len());
         let transfer = match transfer {
             Some((transfer, field)) => Some((transfer, self.data(&field)?)),
@@ -2106,6 +2099,7 @@ mod tests {
         vertices: Vec<VertexIn>,
         indices: Vec<u32>,
         fault: Option<MeshFault>,
+        keep_source: bool,
     }
 
     impl MeshReader for Meshes {
@@ -2119,6 +2113,7 @@ mod tests {
 
         fn write(&self, mesh: usize, out: &mut MeshWriter<'_>) -> Result<(), MeshFault> {
             let mesh = &self.0[mesh];
+            out.keep_source = mesh.keep_source;
             for (at, vertex) in mesh.vertices.iter().enumerate() {
                 out.vertex(at as u32, vertex);
             }
@@ -2172,6 +2167,7 @@ mod tests {
             indices: (0..triangles).flat_map(|at| [at, at + 1, at + 2]).collect(),
             vertices,
             fault: None,
+            keep_source: false,
         }
     }
 
@@ -2382,6 +2378,27 @@ mod tests {
         assert_eq!(nodes, [5, 6, 5, 9, 8, 9]);
         assert_eq!(geometry.meshes[0].pieces.len(), 1);
         assert_eq!(geometry.meshes[0].pieces[0].vertex_count, 6);
+    }
+
+    #[test]
+    fn halo4_palette_splits_preserve_the_original_vertex_on_both_sides() {
+        let mut input = mesh(LevelVertexLayout::Halo4Skinned, 2, |at| (at % 2) as u8);
+        input.indices = vec![0, 1, 2, 1, 2, 3];
+        input.plan.parts = vec![part(0, 3), part(3, 3)];
+        input.plan.node_maps = vec![[5, 6].into(), [8, 9].into()];
+        input.keep_source = true;
+        let meshes = Meshes(vec![input]);
+        for (slots, piece_count) in [(2, 2), (4, 1)] {
+            let (geometry, _) = build(&meshes, &GeometryParams::model(slots, false), 1);
+            let pieces = &geometry.meshes[0].pieces;
+            assert_eq!(pieces.len(), piece_count);
+            let originals: Vec<_> = pieces.iter().flat_map(|piece| {
+                let source = piece.source_vertices.as_ref().unwrap();
+                assert_eq!(source.count, 4);
+                piece.indices.iter().map(move |corner| source.original(corner as usize).unwrap())
+            }).collect();
+            assert_eq!(originals, [0, 1, 2, 1, 2, 3]);
+        }
     }
 
     #[test]

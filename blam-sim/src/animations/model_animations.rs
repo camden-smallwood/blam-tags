@@ -144,7 +144,7 @@ impl RuntimeTag for AnimationGraphChain {
 }
 
 fn facial_of(cx: &BuildContext<'_>, owner: &TagKey, game: GameId) -> Result<Option<Arc<FacialModel>>, TagLoadError> {
-    if game != GameId::Halo4 {
+    if !matches!(game, GameId::Halo4 | GameId::Halo2Amp) {
         return Ok(None);
     }
     // Resolve the PCA reference from the graph that owns the animation
