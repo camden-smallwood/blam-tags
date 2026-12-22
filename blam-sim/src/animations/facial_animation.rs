@@ -586,6 +586,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn both_mcc_layouts_bind_the_signed_frame_to_declaration_49() {
+        use blam_tags::{TagFieldData, TagFile};
+        use blam_tags::game::GameId;
+
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            let path = blam_tags::test_kits::definitions_root().join(game.as_str()).join("pca_animation.json");
+            let mut tag = TagFile::new(path).unwrap();
+            for block in ["mesh data", "mesh data[0]/animations", "frame data"] {
+                tag.root_mut().field_path_mut(block).unwrap().as_block_mut().unwrap().add_element();
+            }
+            for field in ["vertices per shape", "animations[0]/Count", "animations[0]/PCA coefficient Count"] {
+                tag.root_mut().field_path_mut(&format!("mesh data[0]/{field}")).unwrap().set(TagFieldData::LongInteger(1)).unwrap();
+            }
+            tag.root_mut().field_path_mut("frame data[0]/Coefficients").unwrap()
+                .set(TagFieldData::Data((-0.5f32).to_le_bytes().to_vec())).unwrap();
+            tag.root_mut().field_path_mut("mesh data[0]/stretch scale").unwrap().set(TagFieldData::Real(2.0)).unwrap();
+            let root = tag.root();
+            let mesh = facial_mesh_row(&root, 0, None, 1).unwrap();
+            let track = FacialTrack::read_row(&root, &mesh.elements("animations")[0], None).unwrap();
+            let mut bytes = [0; PACKED_VERTEX_BYTES];
+            bytes[14..].copy_from_slice(&u16::MAX.to_le_bytes());
+            let shapes = FacialShapes::from_packed(&mesh, &bytes).unwrap();
+            let morph = shapes.morph(0, &track.sample_indexed(0, 1.0)).unwrap();
+            assert_eq!(morph.stretch, -1.0, "{game:?}");
+            assert!(FacialShapes::from_packed(&mesh, &bytes[..15]).is_none());
+        }
+    }
+
+    #[test]
     fn kit_halo4_imported_tracks_drive_the_resolved_mesh() {
         let Some(kit) = crate::tag_files::test_kits::kit(blam_tags::game::GameId::Halo4) else { return };
         let name = r"cinematics\cin_m083_encryption_a\objects\cin_m083_encryption_a_000\male_scientist02";
