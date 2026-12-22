@@ -375,11 +375,11 @@ pub fn structure_instance_groups_build_halo4(model: &mut StructureBspModel, merg
     InstanceGroups { groups, cluster_groups, instance_group }
 }
 
-/// `recalculate_instance_group_bounding_spheres` (M `0x1402FDA10`) for one
-/// group: a grow pass over the members in order with growing slack, until a
-/// pass changes nothing (at most nine), then three shrinks toward the member
-/// that grew it last, then 0.001 of margin. Returns the center, radius and
-/// the largest member center distance.
+/// `recalculate_instance_group_bounding_spheres` (Reach Sapien `0x140723660`,
+/// Halo 4 MCC `0x1402FDA10`) for one group: grow over the members in order
+/// with increasing slack until a pass changes nothing (at most nine), then
+/// shrink three times toward the member that grew it last, then add 0.001 of
+/// margin. Returns the center, radius and the largest member center distance.
 pub fn group_sphere(members: &[([f32; 3], f32, f32)]) -> ([f32; 3], f32, f32) {
     let Some(first) = members.first() else { return ([0.0; 3], -1.0, 0.0) };
     let (mut c, mut r) = (first.0, 0f32);

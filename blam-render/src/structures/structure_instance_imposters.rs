@@ -741,25 +741,11 @@ fn group_query(form: ImposterForm, bsp: &LoadedBsp, groups: &[InstanceGroup]) ->
     let groups = match form {
         ImposterForm::Reach => {
             let tree = bsp.structure.parts.visibility.group_tree.as_ref().filter(|tree| tree.has_instance_groups && !tree.groups.is_empty())?;
-            QueriedGroups::Mopps(with_distances(tree, groups))
+            QueriedGroups::Mopps(tree.with_rebuilt_groups(groups))
         }
         ImposterForm::Halo4 => QueriedGroups::Spheres(Arc::clone(bsp.instance_groups.as_ref().filter(|groups| !groups.groups.is_empty())?)),
     };
     Some(GroupQuery { structure: Arc::clone(&bsp.structure), groups })
-}
-
-/// `tree` with the distances of `groups`: the connect takes a group's again over
-/// the transition distances it has just worked out for the members.
-fn with_distances(tree: &Arc<InstanceGroupTree>, groups: &[InstanceGroup]) -> Arc<InstanceGroupTree> {
-    let same = tree.groups.iter().zip(groups).all(|(record, group)| record.maximum_imposter_distance == group.maximum_imposter_distance);
-    if same {
-        return Arc::clone(tree);
-    }
-    let mut tree = InstanceGroupTree::clone(tree);
-    for (record, group) in tree.groups.iter_mut().zip(groups) {
-        record.maximum_imposter_distance = group.maximum_imposter_distance;
-    }
-    Arc::new(tree)
 }
 
 /// Every entry of `groups` is reached with its group.
@@ -889,9 +875,11 @@ impl Materials<'_> {
 
 #[cfg(test)]
 mod tests {
+    use blam_sim::structures::structure_instance_group_visibility_reach::{GroupRecord, MoppCode};
     use blam_sim::structures::structure_instance_imposters_reach::ImposterVertex;
     use blam_sim::structures::structures::InstanceFlagsByName;
     use blam_sim::visibility::visibility_collection::VisibleCluster;
+    use blam_sim::visibility::visibility_projections_and_volumes::VisibilityVolume;
     use blam_tags::math::RealPoint3d;
 
     use super::*;
@@ -1017,6 +1005,58 @@ mod tests {
             assert_eq!(far.instances, [(1, alpha_beside(127))], "{game:?}");
             assert!(far.replaced.is_empty(), "{game:?}");
             assert_eq!(level.set.instances, visible, "{game:?}");
+        }
+    }
+
+    #[test]
+    fn reach_mopp_and_fallback_use_the_rebuilt_group_cutoff() {
+        let leaf = MoppCode { scale: 65_536.0, data: vec![48], ..MoppCode::default() };
+        let stored = Arc::new(InstanceGroupTree {
+            has_instance_groups: true,
+            has_imposters: true,
+            groups: vec![GroupRecord {
+                radius: 2.0,
+                maximum_imposter_distance: 5.0,
+                minimum_centrifugal_distance: 1.0,
+                members: vec![0],
+                ..GroupRecord::default()
+            }],
+            cluster_mopp: vec![Some(0)],
+            cluster_groups: vec![(false, vec![0])],
+            cluster_mopps: vec![leaf.clone()],
+            group_mopps: vec![leaf],
+            ..InstanceGroupTree::default()
+        });
+        let groups = [InstanceGroup {
+            center: RealPoint3d { x: 40.0, y: 0.0, z: 0.0 },
+            radius: 6.0,
+            minimum_centrifugal_distance: 5.0,
+            ..group(&[0], 20.0)
+        }];
+        let tree = stored.with_rebuilt_groups(&groups);
+        assert_eq!(tree.groups[0].radius, 6.0);
+        assert_eq!(stored.groups[0].radius, 2.0);
+        assert!(Arc::ptr_eq(&tree, &tree.with_rebuilt_groups(&groups)));
+        let mut structure = StructureBspModel::empty(GameId::HaloReach, 0);
+        structure.instances.push(InstanceInfo::default());
+        let mut layer = layer(GameId::HaloReach, &[(imposter(0, 0, POLYGON), 0)], &groups);
+        layer.bsps[0].query = Some(GroupQuery { structure: Arc::new(structure), groups: QueriedGroups::Mopps(tree) });
+        let bsp = &layer.bsps[0];
+        let region = VisibilityRegion {
+            clusters: vec![VisibleCluster { cluster: ClusterReference { bsp: 0, cluster: 0 }, first_volume: 0, volume_count: 1 }],
+            volumes: vec![VisibilityVolume::default()],
+            ..VisibilityRegion::default()
+        };
+
+        // The cutoff is at x = 40 + 20 + 5. Retaining any one stale term
+        // would make the near view cross it.
+        for (x, expected) in [(62.0, Reached::Piece), (66.0, Reached::Group)] {
+            let view = view_at(x);
+            let mopp = layer.collected(bsp, &region, &view, 1.0).unwrap();
+            let fallback = layer.by_cluster(bsp, None, &[], &view, 1.0);
+            assert_eq!(mopp.entries, [expected]);
+            assert_eq!(fallback.entries, mopp.entries);
+            assert_eq!(fallback.groups, mopp.groups);
         }
     }
 

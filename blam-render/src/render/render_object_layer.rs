@@ -27,7 +27,7 @@ use blam_sim::objects::object_placement::{LevelObjects, ObjectFade, ObjectIndex}
 use blam_sim::objects::object_states::{ObjectState, ObjectStates};
 use blam_sim::objects::placed_state::Life;
 use blam_sim::render::render_view::View;
-use blam_sim::visibility::visibility_collection::FadeRange;
+use blam_sim::visibility::visibility_collection::{FadeRange, collection_lod_scale};
 use blam_tags::TagLoadError;
 use blam_tags::game::GameId;
 use blam_tags::math::real_math::BoundingSphere;
@@ -93,7 +93,7 @@ pub struct ObjectSlots {
 #[derive(Debug, Clone, Copy)]
 struct Throttle {
     object: DistanceScales,
-    /// `instance fade modifier`, for the pieces a model places as instances.
+    /// The distance modifier for pieces a model places as instances.
     pieces: f32,
 }
 
@@ -525,7 +525,13 @@ impl<R: ModelRules> ObjectLayer<R> {
         let cloth = if sky { None } else { ClothLayer::build(cx, &mut sink, &mut models)? };
         let throttle = Throttle {
             object: object_throttle(cx),
-            pieces: cx.level.and_then(|level| level.throttles.set.instance_lod_scale).unwrap_or(1.0),
+            pieces: cx.level.and_then(|level| {
+                let set = &level.throttles.set;
+                match game {
+                    GameId::HaloReach => set.object_instance_fade_modifier,
+                    _ => set.instance_lod_scale,
+                }
+            }).unwrap_or(1.0),
         };
         Ok((sink, Self { models: Arc::new(Mutex::new(models)), cloth, layer, throttle, rows, skies }))
     }
@@ -828,8 +834,15 @@ pub(crate) fn object_throttle(cx: &LoadCx<'_>) -> DistanceScales {
 /// `object` by its own sphere and its own model's distances.
 fn own_lod(states: &ObjectStates, object: ObjectIndex, view: &View, throttle: DistanceScales, previous: Option<u8>) -> ObjectLod {
     let Some((distances, sphere)) = measured(states, object) else { return WHOLE };
-    let scales = DistanceScales { fov: view.fov_scale, dead: dead_scale(states, object), ..throttle };
+    let scales = DistanceScales { fov: object_lod_scale(states.objects().game, view), dead: dead_scale(states, object), ..throttle };
     distances.lod(&sphere, view, &scales, previous)
+}
+
+fn object_lod_scale(game: GameId, view: &View) -> f32 {
+    match game {
+        GameId::HaloReach => collection_lod_scale(view),
+        _ => view.fov_scale,
+    }
 }
 
 /// The distances of `object` and the sphere they are measured to: its own at the
@@ -854,7 +867,11 @@ fn dead_scale(states: &ObjectStates, object: ObjectIndex) -> f32 {
 /// The alpha of the pieces that the model of `object` places as instances (a
 /// brute's straps and plates). `throttle`: the level's scale of their distance.
 fn pieces_alpha(states: &ObjectStates, object: ObjectIndex, view: &View, throttle: f32) -> f32 {
-    let (Some(family), Some((distances, sphere))) = (states.objects().game.family(), measured(states, object)) else { return 1.0 };
+    let game = states.objects().game;
+    let (Some(family), Some((distances, sphere))) = (game.family(), measured(states, object)) else { return 1.0 };
+    if let (GameId::HaloReach, ObjectDistances::Reach(lod)) = (game, distances) {
+        return lod.reach_pieces_drawn(&sphere, view, throttle);
+    }
     let disappear = distances.instance_disappear() * throttle / dead_scale(states, object);
     FadeRange::object_instance(family, &sphere, disappear).drawn(view, &sphere)
 }
@@ -964,6 +981,13 @@ mod tests {
         assert_eq!(shown(&row, WHOLE, 0.25).0, [(0, 1.0), (1, 0.25)]);
         assert_eq!(shown(&row, WHOLE, 0.0).0, [(0, 1.0)]);
         assert_eq!(shown(&row, ObjectLod { near: 0.5, ..WHOLE }, 1.0).0, [(0, 0.5), (1, 0.5)]);
+    }
+
+    #[test]
+    fn reach_objects_use_the_collections_scale_floor() {
+        let view = View { fov_scale: 0.000_5, ..View::default() };
+        assert_eq!(object_lod_scale(GameId::HaloReach, &view), collection_lod_scale(&view));
+        assert_eq!(object_lod_scale(GameId::Halo4, &view), view.fov_scale);
     }
 
     #[test]

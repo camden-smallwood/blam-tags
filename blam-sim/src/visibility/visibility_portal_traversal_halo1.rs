@@ -437,6 +437,7 @@ mod tests {
             size: [256; 2],
             fov_scale: 1.0,
             observer_scale: 1.0,
+            projection_lod: None,
         }
     }
 

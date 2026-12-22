@@ -28,7 +28,11 @@
 //! `sub_1415C2F40`), and a child partly inside is walked, B before A.
 //! Terminals reached by the walk go to the "partial" list.
 
+use std::sync::Arc;
+
 use blam_tags::TagStruct;
+
+use crate::structures::structure_instance_groups_halo4::InstanceGroup;
 
 /// One Havok MOPP code as a Reach tag stores it (`mopp_code_definition_block`).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -521,6 +525,29 @@ fn mopps(root: &TagStruct<'_>, name: &str) -> Vec<MoppCode> {
 }
 
 impl InstanceGroupTree {
+    /// Update the collector's group spheres and cutoff distances after the
+    /// imposter build. The MOPPs, memberships, and flags still come from the BSP.
+    pub fn with_rebuilt_groups(self: &Arc<Self>, groups: &[InstanceGroup]) -> Arc<Self> {
+        let center = |group: &InstanceGroup| [group.center.x, group.center.y, group.center.z];
+        if self.groups.iter().zip(groups).all(|(record, group)| {
+            record.center == center(group)
+                && record.radius == group.radius
+                && record.maximum_imposter_distance == group.maximum_imposter_distance
+                && record.minimum_centrifugal_distance == group.minimum_centrifugal_distance
+        }) {
+            return Arc::clone(self);
+        }
+
+        let mut tree = Self::clone(self);
+        for (record, group) in tree.groups.iter_mut().zip(groups) {
+            record.center = center(group);
+            record.radius = group.radius;
+            record.maximum_imposter_distance = group.maximum_imposter_distance;
+            record.minimum_centrifugal_distance = group.minimum_centrifugal_distance;
+        }
+        Arc::new(tree)
+    }
+
     /// Read from a Reach `scenario_structure_bsp`'s root.
     pub fn read(root: &TagStruct<'_>) -> Self {
         let flag_bits = |e: &TagStruct<'_>| e.field("flags").and_then(|f| f.flag_bits()).unwrap_or(0);

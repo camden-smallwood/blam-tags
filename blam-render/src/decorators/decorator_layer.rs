@@ -6,11 +6,14 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use blam_shade::interface::TextureKind;
+use blam_sim::camera::camera_rules::CameraRules;
+use blam_sim::camera::orbiting_camera::PERSPECTIVE_FOV_Y;
 use blam_sim::decorators::decorator_bake::{BspDecoratorSet, PlacedDecorators};
 use blam_sim::decorators::decorator_draw::decorator_cull_distance;
 use blam_sim::decorators::decorator_draw_halo4::{DecoratorLods, block_culled, decorator_lod, decorator_sun_term, lod_scale};
 use blam_sim::decorators::decorator_rules::{DecoratorLodRule, InstanceEncoding};
 use blam_sim::decorators::decorator_tag_definitions::{Decimation, DecoratorSetDefinition};
+use blam_sim::render::render_view::View;
 use blam_sim::scenario::level_wind::{LevelWind, Wind, WindClock};
 use blam_sim::scenario::scenario_constants::BspIndex;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
@@ -191,8 +194,13 @@ impl<P: DecoratorPass> DecoratorLayer<P> {
         let h4_scale = lod_scale(self.throttle, tan);
         let pixel_scale = (tan * 1.718_672_9).max(0.001);
         let fov = view.fov_scale.max(0.001);
-        let lod_view = LodView { fov, throttle: self.throttle, h4_scale };
         let rule = self.builder.pass.lod_rule();
+        let reach_lod = if rule == DecoratorLodRule::ReachEdge { reach_lod_scales(view, self.throttle) } else { None };
+        let draw_decorators = match rule {
+            DecoratorLodRule::ReachEdge => reach_lod.is_some(),
+            _ => self.throttle > 0.0,
+        };
+        let (reach_projection, reach_scale) = reach_lod.unwrap_or((1.0, 0.0));
         let lit = page.is_some();
         let mode = move |inverted| match rule {
             DecoratorLodRule::Halo3Fade => None,
@@ -203,7 +211,7 @@ impl<P: DecoratorPass> DecoratorLayer<P> {
             game.overrides(&mut batch.overrides, page.map_or(1.0, |page| page.sway));
         }
         let clusters: BTreeSet<_> = cx.visible.clusters.iter().map(|cluster| (cluster.bsp, cluster.cluster)).collect();
-        if warm || self.throttle > 0.0 {
+        if warm || draw_decorators {
             for set in &self.sets {
                 let Some(definition) = &set.definition else { continue };
                 let lods = DecoratorLods::of(definition);
@@ -212,14 +220,15 @@ impl<P: DecoratorPass> DecoratorLayer<P> {
                         continue;
                     }
                     let distance = (0..3).map(|axis| (sphere.center[axis] - eye[axis]).powi(2)).sum::<f32>().sqrt();
-                    let edge = (distance - sphere.radius).max(0.0);
+                    let reach_x = (distance - sphere.radius).max(0.0) * reach_scale;
+                    let lod_view = LodView { fov, throttle: self.throttle, h4_scale, reach_x };
                     let selected = page.and_then(|page| page.level).map(|level| usize::from(level).min(definition.levels.len().saturating_sub(1)));
                     let choice = selected.or((lit && rule == DecoratorLodRule::Halo3Fade).then_some(0)).map_or_else(
                         || choose(rule, definition, &lods, distance, sphere.radius, lod_view),
                         |level| Some((level, 1.0, false)),
                     );
                     let shares = match definition.decimation {
-                        Some(Decimation::Reach { scale, offset }) => reach_decimation_shares(scale, offset, edge * fov, fov),
+                        Some(Decimation::Reach { scale, offset }) => reach_decimation_shares(scale, offset, reach_x, reach_projection),
                         Some(Decimation::Halo4 { speed, start_distance, floor }) => halo4_decimation_shares(speed, start_distance, floor, distance, h4_scale, pixel_scale),
                         None => (1.0, 1.0),
                     };
@@ -474,6 +483,7 @@ struct LodView {
     fov: f32,
     throttle: f32,
     h4_scale: f32,
+    reach_x: f32,
 }
 
 fn choose(
@@ -482,16 +492,15 @@ fn choose(
     lods: &DecoratorLods,
     distance: f32,
     radius: f32,
-    LodView { fov, throttle, h4_scale }: LodView,
+    LodView { fov, throttle, h4_scale, reach_x }: LodView,
 ) -> Option<(usize, f32, bool)> {
     let last = set.levels.last()?.lod;
     match rule {
         DecoratorLodRule::Halo3Fade => (last.end <= 0.0 || distance <= decorator_cull_distance(last.end, radius, set.early_cull, throttle / fov))
             .then_some((0, 1.0, false)),
         DecoratorLodRule::ReachEdge => {
-            let x = (distance - radius).max(0.0) * fov / throttle;
             set.levels.iter().enumerate().find_map(|(index, level)| {
-                let fade = (x * level.lod.scale + level.lod.offset).min(1.0);
+                let fade = (reach_x * level.lod.scale + level.lod.offset).min(1.0);
                 (fade > 0.0).then_some((index, fade, fade < 1.0 && index + 1 < set.levels.len()))
             })
         }
@@ -502,6 +511,25 @@ fn choose(
             decorator_lod(lods, distance, h4_scale).filter(|&(index, _, _)| index < set.levels.len())
         }
     }
+}
+
+/// Reach 0x140B1D450 and 0x140B52D00: the full-pane projection factor
+/// and its multiplier for distance from the block's sphere surface.
+fn reach_lod_scales(view: &View, throttle: f32) -> Option<(f32, f32)> {
+    if throttle == 0.0 {
+        return None;
+    }
+    let projection = &view.projection;
+    let tan = match view.projection_lod.zip(CameraRules::REACH.lod_reference) {
+        Some((lod, reference)) => (lod * reference * 0.5).tan(),
+        // The flying camera's depth axis is Z; the orbit camera's is Y.
+        None if projection[2][3] != 0.0 => (projection[2][3] / projection[1][1]).abs(),
+        None if projection[1][3] != 0.0 => (projection[1][3] / projection[2][1]).abs(),
+        // Orthographic previews have no angular lens; use the orbit lens.
+        None => (PERSPECTIVE_FOV_Y * 0.5).tan(),
+    };
+    let projection_scale = tan.max(0.001);
+    Some((projection_scale, projection_scale * 1.718_672_9 / throttle))
 }
 
 fn suns(cx: &LoadCx<'_>) -> (ClusterSuns, BspSuns) {
@@ -632,6 +660,8 @@ fn prepare(pass: &impl DecoratorPass, cx: &MaterialBuild<'_>, set: &Arc<Decorato
             let Some(model) = set.level_model(level) else { return Ok(None) };
             let geometry = cx.tags.runtime::<RenderGeometry>(model, &params)?;
             let Some(piece) = geometry.mesh(0).and_then(|mesh| mesh.pieces.first()) else { return Ok(None) };
+            // Reach 0x140B1DD44 only thins LOD 0 of a set with render flag 4
+            // (decoded as Decimation::Reach), including during a cross-fade.
             let strips = if index == 0 && set.decimation.is_some() { Some(cx.tags.runtime::<DecoratorStrips>(model, &())?) } else { None };
             let mut plants = Vec::new();
             let mut by_subpart = BTreeMap::new();
@@ -736,11 +766,17 @@ pub fn decimated_draw(strip: u32, (share, share2): (f32, f32)) -> Option<Decorat
     (vertices > 2).then_some(DecoratorDraw { vertices, data: [total, vertices as f32, second.min(vertices as f32), 0.5 / (first - second).max(1.0)] })
 }
 
-/// Reach 0x140B1DD4E: distance is measured from the block's sphere surface.
-pub fn reach_decimation_shares(scale: f32, offset: f32, distance: f32, fov_scale: f32) -> (f32, f32) {
-    let share = |d: f32| ((d * scale + offset).max(0.0).powi(2) / fov_scale.max(0.001).sqrt()).min(1.0);
-    let first = share(distance);
-    (first, share(distance + 3.0).min(first))
+/// Reach 0x140B1DD4E: square the ramp twice. The second sample is three
+/// units farther in the same scaled distance used for the LOD fade.
+pub fn reach_decimation_shares(scale: f32, offset: f32, x: f32, projection_scale: f32) -> (f32, f32) {
+    let weight = projection_scale.max(0.001).sqrt().recip();
+    let share = |x: f32| {
+        let ramp = (x * scale + offset).max(0.0);
+        let squared = ramp * ramp;
+        (squared * weight) * squared
+    };
+    let first = share(x).min(1.0);
+    (first, share(x + 3.0).min(first))
 }
 
 /// Halo 4 0x140BEDE2E: distance is measured from the center, and the floor
@@ -882,9 +918,63 @@ mod tests {
         let (first, next) = halo4_decimation_shares(1.0, 20.0, 0.6, 500.0, 1.0, 2.0);
         assert_eq!(first, 0.6);
         assert!(next < first);
-        let (first, next) = reach_decimation_shares(-0.05, 1.0, 10.0, 1.0);
-        assert_eq!(first, 0.25);
-        assert!(next < first);
+    }
+
+    #[test]
+    fn reach_lod_uses_full_pane_vertical_fov_and_throttle() {
+        use blam_sim::render::render_view::reversed_projection;
+
+        let vertical_fov = 2.0 * 0.5_f32.atan();
+        let mut view = View {
+            projection: reversed_projection(vertical_fov, 16.0 / 9.0, 0.01, None),
+            fov_scale: 1.7,
+            ..View::default()
+        };
+        assert_eq!(reach_lod_scales(&view, 0.0), None);
+        let (projection, scale) = reach_lod_scales(&view, 2.0).unwrap();
+        assert!((projection - 0.5).abs() < 1e-6);
+        assert!((scale - 1.718_672_9 * 0.25).abs() < 1e-6);
+
+        view.projection_lod = Some(vertical_fov / 0.86);
+        view.projection[1][1] *= 4.0; // A tile narrows the frustum, not the LOD lens.
+        let (tiled_projection, tiled_scale) = reach_lod_scales(&view, 2.0).unwrap();
+        assert!((tiled_projection - projection).abs() < 1e-6);
+        assert!((tiled_scale - scale).abs() < 1e-6);
+
+        view.projection_lod = Some(0.001);
+        assert_eq!(reach_lod_scales(&view, 1.0).unwrap().0, 0.001);
+    }
+
+    #[test]
+    fn reach_standalone_lod_uses_the_orbit_lens() {
+        use blam_sim::camera::orbiting_camera::OrbitProjection;
+
+        let mut camera = OrbitProjection {
+            center: [0.0; 3],
+            scale: 1.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            clip_scale: [0.5, 0.75],
+            clip_offset: [0.0, 0.25],
+            depth_scale: 1.0,
+            depth_map: [0.0, 0.5],
+            perspective: 0.375,
+        };
+        let view = View::of_orbit(&camera, [960, 640]);
+        assert_eq!(reach_lod_scales(&view, 1.0).unwrap().0, 0.5);
+
+        camera.perspective = 0.0;
+        let view = View::of_orbit(&camera, [960, 640]);
+        assert_eq!(reach_lod_scales(&view, 1.0).unwrap().0, (PERSPECTIVE_FOV_Y * 0.5).tan());
+    }
+
+    #[test]
+    fn reach_decimation_samples_the_fourth_power_at_scaled_distance_plus_three() {
+        // The two ramps are 1/2 and 1/8, and the projection weight is 2.
+        assert_eq!(reach_decimation_shares(-0.125, 1.0, 4.0, 0.25), (0.125, 0.000_488_281_25));
+        assert_eq!(reach_decimation_shares(-0.125, 1.0, 9.0, 0.25), (0.0, 0.0));
+        assert_eq!(reach_decimation_shares(0.125, 0.0, 4.0, 0.25), (0.125, 0.125));
+        assert_eq!(reach_decimation_shares(0.125, 0.0, 8.0, 0.25), (1.0, 1.0));
     }
 
     #[test]

@@ -311,6 +311,9 @@ pub struct View {
     /// ([`CameraRules::observer_scale`](crate::camera::camera_rules::CameraRules::observer_scale));
     /// 1 where [`Self::fov_scale`] is not a camera's.
     pub observer_scale: f32,
+    /// Reach's visibility scale before any screenshot tile cuts the projection.
+    /// None for views whose collector uses `fov_scale`.
+    pub projection_lod: Option<f32>,
 }
 
 impl Default for View {
@@ -324,6 +327,7 @@ impl Default for View {
             forward: [0.0; 3],
             fov_scale: 1.0,
             observer_scale: 1.0,
+            projection_lod: None,
         }
     }
 }
@@ -473,6 +477,7 @@ impl View {
             forward: unrotate_view_vector(camera.yaw, camera.pitch, [0.0, 1.0, 0.0]),
             fov_scale: 1.0,
             observer_scale: 1.0,
+            projection_lod: None,
         }
     }
 }

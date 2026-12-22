@@ -77,6 +77,9 @@
 //! policy 5 → `max(10, 400 r)`; else a distance under 1e−4 →
 //! `1.5 + max(0, 2 r · 788.13 / 70)`. Halo 4's rule is
 //! `structure_instance_groups_halo4`'s (`max(10, 400 r)`; `10 (r + 1)^0.85`).
+//! Reach Sapien `0x140723660` then rebuilds each group's sphere from its
+//! members' world spheres in tag order. The two cutoff terms are the largest
+//! member transition and the largest member center offset from the new center.
 //!
 //! Halo 4 (MCC `halo4_tag_test.exe` and the 360 `midnight` build:
 //! `finalize_instances` M `0x14039DFB0`, X `0x8322C248`; `render_instances` M
@@ -125,7 +128,7 @@ use blam_tags_definitions::runtime::TagReference;
 
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::LoadedBsp;
-use crate::structures::structure_instance_groups_halo4::InstanceGroup;
+use crate::structures::structure_instance_groups_halo4::{InstanceGroup, group_sphere};
 use crate::structures::structure_prefabs_halo4::StructurePrefabMerge;
 use crate::structures::structures::StructureBspModel;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
@@ -522,8 +525,8 @@ pub struct ImposterBuild {
     pub transition_distances: Vec<Option<f32>>,
     /// Per sbsp instance, its policy after the build.
     pub policies: Vec<Option<i8>>,
-    /// The groups, their `maximum imposter distance` taken again over the
-    /// members' new distances (`recalculate_instance_group_bounding_spheres`).
+    /// The groups with their updated cutoff distances and, in Reach, their
+    /// rebuilt bounding spheres.
     pub groups: Vec<InstanceGroup>,
     pub counts: ImposterBuildCounts,
 }
@@ -674,10 +677,30 @@ fn build_instance_imposters(
             });
         }
     }
-    for group in &mut out.groups {
-        let most = group.instances.iter().filter_map(|&i| out.transition_distances.get(usize::from(i)).copied().flatten()).reduce(f32::max);
-        if let Some(most) = most {
-            group.maximum_imposter_distance = most;
+    match rule {
+        ImposterRule::Reach => {
+            let mut spheres = Vec::new();
+            for group in &mut out.groups {
+                spheres.clear();
+                spheres.extend(group.instances.iter().filter_map(|&member| {
+                    let index = usize::from(member);
+                    let input = instances.get(index)?;
+                    Some((input.world_center, input.world_radius, out.transition_distances[index]?))
+                }));
+                let ([x, y, z], radius, centrifugal) = group_sphere(&spheres);
+                group.center = RealPoint3d { x, y, z };
+                group.radius = radius;
+                group.minimum_centrifugal_distance = centrifugal;
+                group.maximum_imposter_distance = spheres.iter().fold(0.0_f32, |maximum, &(_, _, transition)| maximum.max(transition));
+            }
+        }
+        ImposterRule::Halo4 => {
+            for group in &mut out.groups {
+                let most = group.instances.iter().filter_map(|&i| out.transition_distances.get(usize::from(i)).copied().flatten()).reduce(f32::max);
+                if let Some(most) = most {
+                    group.maximum_imposter_distance = most;
+                }
+            }
         }
     }
     out
@@ -887,6 +910,54 @@ mod tests {
         assert_eq!(halo4.policies[2], Some(-1));
         assert!((halo4.transition_distances[2].unwrap() - 2f32.powf(0.85) * 10.0).abs() < 1e-4);
         assert!((halo4.transition_distances[0].unwrap() - 2f32.powf(0.85) * 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reach_rebuilds_the_group_sphere_and_cutoff_from_its_members() {
+        let mut inputs = [input("left", 0, [10.0, 0.0, 0.0]), input("right", 0, [18.0, 0.0, 0.0])];
+        inputs[0].world_radius = 2.0;
+        // The sphere is authoritative even when the placement origin differs.
+        inputs[1].matrix = identity_at(30.0, 0.0, 0.0);
+        for (input, distance) in inputs.iter_mut().zip([20.0, 30.0]) {
+            input.bounds = None;
+            input.stored_transition_distance = distance;
+        }
+        let stored = InstanceGroup {
+            center: RealPoint3d { x: 100.0, y: 1.0, z: -1.0 },
+            radius: 10.0,
+            minimum_centrifugal_distance: 8.0,
+            maximum_imposter_distance: 90.0,
+            ..group(&[0, 1])
+        };
+        let definition = ImposterDefinition::default();
+        let reach = build_instance_imposters(ImposterRule::Reach, &inputs, std::slice::from_ref(&stored), &definition);
+        assert!(reach.imposters.is_empty(), "members without imposter geometry still set the cutoff");
+        let rebuilt = &reach.groups[0];
+        // First radius = 2 * 1.0001. Adding the right sphere grows that by
+        // (8 + 1 - first radius) * 0.5001 and moves halfway by the excess.
+        // No shrink has 0.001 of clearance, so only the final margin is added.
+        assert!((rebuilt.center.x - 13.4999).abs() < 1e-5);
+        assert_eq!((rebuilt.center.y, rebuilt.center.z), (0.0, 0.0));
+        assert!((rebuilt.radius - 5.5018).abs() < 1e-5);
+        assert!((rebuilt.minimum_centrifugal_distance - 4.5001).abs() < 1e-5);
+        assert_eq!(rebuilt.maximum_imposter_distance, 30.0);
+        assert!(!group_draws_as_imposter(rebuilt, [47.99, 0.0, 0.0], 1.0));
+        assert!(group_draws_as_imposter(rebuilt, [48.01, 0.0, 0.0], 1.0));
+
+        let halo4 = build_instance_imposters(ImposterRule::Halo4, &inputs, std::slice::from_ref(&stored), &definition);
+        assert_eq!(halo4.groups[0], InstanceGroup { maximum_imposter_distance: 30.0, ..stored });
+    }
+
+    #[test]
+    fn reach_rebuilds_single_member_and_empty_groups() {
+        let inputs = [input("only", 0, [2.0, 3.0, 4.0])];
+        let groups = [group(&[0]), group(&[])];
+        let reach = build_instance_imposters(ImposterRule::Reach, &inputs, &groups, &ImposterDefinition::default());
+        assert_eq!(point(reach.groups[0].center), [2.0, 3.0, 4.0]);
+        assert_eq!(reach.groups[0].radius, 1.0001 + 0.001);
+        assert_eq!(reach.groups[0].minimum_centrifugal_distance, 0.0);
+        assert_eq!(reach.groups[0].maximum_imposter_distance, reach.transition_distances[0].unwrap());
+        assert_eq!(reach.groups[1], InstanceGroup { radius: -1.0, ..InstanceGroup::default() });
     }
 
     /// Halo 4's finalize: a stored policy of 4 or 5 wins over the build's (5

@@ -52,9 +52,8 @@ impl CameraRules {
         observer_vertical * self.render_factor
     }
 
-    /// What the distance tests of a view multiply by (instances, objects,
-    /// lights, flares, decorators): 0.785 at rest, 0.897 in ODST. Reach reads
-    /// it off the camera (`0x140B52DA0`, `+44` of `0x140B12EC0`).
+    /// Camera distance scale: 0.785 at rest, 0.897 in ODST. Reach reads it
+    /// at `0x140B52DA0`; its instance and object LOD use the projection instead.
     pub fn fov_scale(&self, horizontal_degrees: f32) -> f32 {
         self.render_factor * self.observer_scale(horizontal_degrees)
     }

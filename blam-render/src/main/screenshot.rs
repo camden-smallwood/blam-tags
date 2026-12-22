@@ -926,6 +926,7 @@ mod tests {
             view: [[0.0; 4]; 4],
             projection: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, -1.0], [0.0, 0.0, 0.0, 0.0]],
             size: [100, 100], fov_scale: 1.0, observer_scale: 1.0,
+            projection_lod: None,
         };
         scale_projection(&mut view, [2.0; 2], [0.0; 2]);
         let left = SnapshotTile { drawn: [0, 0, 50, 100], kept: [0, 0, 50, 100] };

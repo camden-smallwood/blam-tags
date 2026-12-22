@@ -64,7 +64,7 @@ impl InstanceSphere {
 struct BspGroups {
     index: BspIndex,
     structure: Arc<StructureBspModel>,
-    tree: InstanceGroupTree,
+    tree: Arc<InstanceGroupTree>,
     /// The tag has every query the game would ask: what they do not reach is
     /// not drawn.
     complete: bool,
@@ -72,11 +72,12 @@ struct BspGroups {
 
 impl BspGroups {
     fn new(bsp: &LoadedBsp) -> Option<Self> {
-        let mut tree = InstanceGroupTree::clone(bsp.structure.parts.visibility.group_tree.as_deref()?);
+        let stored = bsp.structure.parts.visibility.group_tree.as_ref()?;
+        let mut tree = bsp.imposters.as_ref().map_or_else(|| Arc::clone(stored), |imposters| stored.with_rebuilt_groups(&imposters.build.groups));
         // A cluster without a render mesh reaches nothing.
-        for (cluster, mopp) in bsp.structure.clusters.iter().zip(&mut tree.cluster_mopp) {
-            if cluster.mesh.is_none() {
-                *mopp = None;
+        for (index, cluster) in bsp.structure.clusters.iter().enumerate() {
+            if cluster.mesh.is_none() && tree.cluster_mopp.get(index).is_some_and(Option::is_some) {
+                Arc::make_mut(&mut tree).cluster_mopp[index] = None;
             }
         }
         let answers = |(cluster, mopp): (usize, &Option<u16>)| match mopp {
@@ -90,12 +91,6 @@ impl BspGroups {
             && tree.cluster_mopp.iter().enumerate().all(answers)
             && tree.group_mopps.len() >= tree.groups.len()
             && (!tree.has_imposters || bsp.imposters.is_some());
-        // The game works the distances out anew when it builds the imposters.
-        if let Some(imposters) = &bsp.imposters {
-            for (group, built) in tree.groups.iter_mut().zip(&imposters.build.groups) {
-                group.maximum_imposter_distance = built.maximum_imposter_distance;
-            }
-        }
         Some(Self { index: bsp.index, structure: Arc::clone(&bsp.structure), tree, complete })
     }
 }

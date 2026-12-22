@@ -555,34 +555,36 @@ fn forge_rocks_stay_visible_until_their_imposters_take_over() {
     use crate::render::render_structure::InstanceOrigin;
     let game = GameId::HaloReach;
     let Some(mut shot) = WorldShot::level(game, r"levels\multi\forge_halo\forge_halo", None) else { return };
-    // Three rocks in group 243. The group used to disappear together
-    // 2.57 units into this move, before any of these pieces began fading.
+    // Group 243 used to disappear at d=2.57. At Sapien's distances the
+    // three meshes have already given way to their polygons at that point.
     let rocks = [298, 299, 787].map(|index| {
         shot.preview.world.assets.origins.instances.iter()
             .position(|origin| matches!(origin, InstanceOrigin::Instance { bsp: 0, index: n } if *n == index))
             .expect("Forge rock placement") as u32
     });
-    let mut mixed = false;
-    let mut distant = false;
-    for d in [0.0, 1.0, 2.0, 2.57, 4.0, 6.0, 9.0, 18.0, 26.0, 28.0, 30.0, 32.0, 28.0, 2.57, 0.0] {
+    let centers = [[-49.57, -62.33, 7.38], [-55.02, -62.53, 5.68], [-52.04, -65.63, 4.62]];
+    let mut mixed = [false; 3];
+    for d in [-27.0, -22.0, -21.0, -20.0, -19.0, -18.0, -17.0, -16.0, 0.0, 2.57, 18.0, 32.0, 2.57, -18.0, -21.0, -27.0] {
         let eye = [-53.84 - 0.04 * d, -102.49 - d, 7.72];
         let input = shot.input(view_at(game, eye, 1.532, -0.04, [2460, 1568]));
         let frame = shot.frame(&input);
-        for slot in rocks.into_iter().take(if d < 18.0 { 3 } else { 2 }) {
-            assert!(frame.visible.set.contains(slot), "rock slot {slot} missing at {eye:?}");
-        }
-        let mesh = frame.visible.set.instances.iter().find(|(slot, _)| *slot == rocks[2]).map_or(0.0, |pair| pair.1);
         let world = &shot.preview.world;
-        let imposter = frame.game.reach().unwrap().imposters.instances.iter().find_map(|&(slot, alpha)| {
-            let mesh = &world.assets.meshes[world.instances.get(slot).mesh.0 as usize];
-            let [x, y, z] = mesh.desc.bounds.sphere().center;
-            ((x + 52.04).abs() < 0.1 && (y + 65.63).abs() < 0.1 && (z - 4.62).abs() < 0.1).then_some(alpha)
-        }).unwrap_or_default();
-        assert!((mesh + imposter - 1.0).abs() <= LSB, "rock 787 at {eye:?}: mesh {mesh}, imposter {imposter}");
-        mixed |= mesh > 0.0 && imposter > 0.0;
-        distant |= imposter == 1.0;
+        for (i, rock) in rocks.into_iter().enumerate() {
+            let mesh = frame.visible.set.instances.iter().find(|(slot, _)| *slot == rock).map_or(0.0, |pair| pair.1);
+            let imposter = frame.game.reach().unwrap().imposters.instances.iter().find_map(|&(slot, alpha)| {
+                let mesh = &world.assets.meshes[world.instances.get(slot).mesh.0 as usize];
+                let center = mesh.desc.bounds.sphere().center;
+                center.iter().zip(centers[i]).all(|(a, b)| (a - b).abs() < 0.1).then_some(alpha)
+            }).unwrap_or_default();
+            assert!((mesh + imposter - 1.0).abs() <= LSB, "rock slot {rock} at {eye:?}: mesh {mesh}, imposter {imposter}");
+            mixed[i] |= mesh > 0.0 && imposter > 0.0;
+            if d == -27.0 { assert_eq!(mesh, 1.0); }
+            if d >= -16.0 { assert_eq!(imposter, 1.0); }
+            // Rock 787: transition 17.40427 / 0.9963981 with a 15% band.
+            if i == 2 && d == -21.0 { assert!((0.46..0.51).contains(&mesh), "{mesh}"); }
+        }
     }
-    assert!(mixed && distant, "the crossing must exercise both the fade and the full imposter");
+    assert_eq!(mixed, [true; 3]);
 }
 
 #[test]

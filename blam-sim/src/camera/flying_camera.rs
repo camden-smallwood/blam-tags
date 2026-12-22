@@ -84,14 +84,16 @@ impl FlyingCamera {
     pub fn view(&self, rules: &CameraRules, size: [u32; 2]) -> View {
         let aspect = size[0].max(1) as f32 / size[1].max(1) as f32;
         let observer = self.observer(rules);
+        let vertical = rules.vertical_fov(observer.field_of_view);
         View {
             position: observer.position,
             view: look_along(observer.position, observer.forward, [0.0, 0.0, 1.0]),
-            projection: reversed_projection(rules.vertical_fov(observer.field_of_view), aspect, rules.near, rules.far),
+            projection: reversed_projection(vertical, aspect, rules.near, rules.far),
             size,
             forward: observer.forward,
             fov_scale: rules.fov_scale(observer.field_of_view),
             observer_scale: rules.observer_scale(observer.field_of_view),
+            projection_lod: rules.lod_reference.map(|reference| (vertical / reference).max(0.001)),
         }
     }
 

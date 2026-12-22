@@ -19,7 +19,7 @@ use blam_tags::math::real_math::BoundingSphere;
 use crate::objects::object_bounds::ObjectBounds;
 use crate::objects::object_lod_halo4;
 use crate::render::render_view::View;
-use crate::visibility::visibility_collection::{center_lod_distance, object_lod_distance};
+use crate::visibility::visibility_collection::{center_lod_distance, collection_lod_scale, object_lod_distance};
 
 /// `ε` of the load steps and the ramps, from Halo 3 on.
 pub(super) const LOD_EPSILON: f32 = 0.000_1;
@@ -48,7 +48,8 @@ pub enum ObjectDistances {
 /// The only factors applied after the load: what the view and the level say.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DistanceScales {
-    /// [`View::fov_scale`]: a narrow view brings everything nearer.
+    /// The view's distance multiplier: [`collection_lod_scale`] for Reach,
+    /// [`View::fov_scale`] elsewhere.
     pub fov: f32,
     /// The `object fade modifier` of the level's performance throttle, 1
     /// without one.
@@ -417,6 +418,15 @@ pub(super) enum HandOver {
 }
 
 impl ReachModelLod {
+    /// Whether pieces instanced by a Reach model draw while its body is visible.
+    /// Sapien 0x140AE6EF0 tests the unboosted distance and the `instance fade
+    /// modifier`. The renderer draws the pieces whole if the fade byte is nonzero.
+    pub fn reach_pieces_drawn(&self, sphere: &BoundingSphere, view: &View, scale: f32) -> f32 {
+        let distance = object_lod_distance(view, sphere.center, sphere.radius) * collection_lod_scale(view);
+        let alpha = fade_ramp(distance, self.instance_disappear, 0.7, 4.0, scale);
+        if alpha_byte(alpha) == 0 { 0.0 } else { 1.0 }
+    }
+
     /// `radius`: that of the model's runtime sphere.
     fn read(model: &TagStruct<'_>, radius: f32, rule: LodRule) -> Self {
         Self {
@@ -631,6 +641,23 @@ pub(super) mod tests {
         assert_eq!((lod(34.0, dead).near, lod(33.0, dead).near), (0.0, 1.0));
         assert_eq!((lod(9.0, dead).shadow, lod(7.5, dead).shadow, lod(25.0, PLAIN).shadow), (0.0, 1.0, 1.0));
         assert!((lod(27.75, PLAIN).shadow - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reach_model_pieces_use_their_own_throttle_and_unboosted_distance() {
+        let lod = ReachModelLod { instance_disappear: 20.0, ..reach(ImposterPolicy::Default, false) };
+        let view = View { fov_scale: 2.0, ..View::default() };
+
+        let pieces = |edge: f32, scale| lod.reach_pieces_drawn(&at(edge + 1.0), &view, scale);
+        assert_eq!(pieces(9.5, 1.0), 1.0);
+        assert_eq!(pieces(9.995, 1.0), 0.0, "the fade truncates to a zero byte before the endpoint");
+        assert_eq!(pieces(10.5, 1.0), 0.0, "the collection scale of 2 halves the world-space cutoff");
+        assert_eq!(pieces(10.5, 1.5), 1.0, "the model-piece modifier extends its cutoff to 30 scaled units");
+        assert_eq!(pieces(5.0, 0.0), 0.0, "an authored zero disables the pieces");
+
+        let dead = DistanceScales { dead: 1.5, ..PLAIN };
+        assert_eq!(lod.lod(19.0, &dead).near, 1.0);
+        assert_eq!(pieces(9.5, 1.0), 1.0, "the body's death boost does not apply to its pieces");
     }
 
     /// Only the first cutoff counts for most models; the cryotube has four

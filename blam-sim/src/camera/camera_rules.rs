@@ -23,6 +23,9 @@ pub struct CameraRules {
     /// The render camera's vertical field of view over the observer's: 0.785,
     /// and in ODST 0.785 x 80 / 70 (`0x140867E20`).
     pub render_factor: f32,
+    /// Reference vertical FOV in radians when the visibility collector
+    /// uses the projection instead of the observer's distance scale.
+    pub lod_reference: Option<f32>,
     /// The observer's aspect, width over height: 4/3 in every game, written
     /// with each update of the observer (Halo 2 `0x5A7FE0`). The window's
     /// shape changes only how wide the picture is.
@@ -62,6 +65,7 @@ impl CameraRules {
             field_of_view,
             reference: field_of_view,
             render_factor,
+            lod_reference: None,
             aspect: OBSERVER_ASPECT,
             near: NEAR,
             far: FAR,
@@ -77,6 +81,7 @@ impl CameraRules {
         field_of_view: 70.0,
         reference: 70.0,
         render_factor: SINGLE_WIDE_FOV_SCALE,
+        lod_reference: None,
         aspect: OBSERVER_ASPECT,
         near: 0.0078125,
         far: Some(1024.0),
@@ -91,6 +96,7 @@ impl CameraRules {
         field_of_view: 70.0,
         reference: 70.0,
         render_factor: SINGLE_WIDE_FOV_SCALE,
+        lod_reference: None,
         aspect: OBSERVER_ASPECT,
         near: 0.06,
         far: Some(1024.0),
@@ -107,7 +113,10 @@ impl CameraRules {
     pub const ODST: Self = Self::gen3(80.0, SINGLE_WIDE_FOV_SCALE * 80.0 / 70.0, PITCH_LIMIT);
 
     /// Planes: `0x140B18890` (`0x1423A4FF8`, `0x1423A4FFC`).
-    pub const REACH: Self = Self::gen3(78.0, SINGLE_WIDE_FOV_SCALE, PITCH_LIMIT);
+    pub const REACH: Self = Self {
+        lod_reference: Some(0.86),
+        ..Self::gen3(78.0, SINGLE_WIDE_FOV_SCALE, PITCH_LIMIT)
+    };
 
     /// Planes: `0x140BE9760` (`0x142749B2C`, `0x142749B30`).
     pub const HALO4: Self = Self::gen3(78.0, SINGLE_WIDE_FOV_SCALE, PITCH_LIMIT);
@@ -122,6 +131,7 @@ impl CameraRules {
         field_of_view: 70.0,
         reference: 70.0,
         render_factor: SINGLE_WIDE_FOV_SCALE,
+        lod_reference: None,
         aspect: OBSERVER_ASPECT,
         near: 0.01,
         far: None,

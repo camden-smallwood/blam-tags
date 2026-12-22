@@ -514,14 +514,9 @@ fn fade_of(level: &LoadedLevel, bsp: &LoadedBsp, at: usize, info: &InstanceInfo)
 
 /// The same throttle for a structure piece and its imposter.
 pub fn structure_lod_modifier(level: &LoadedLevel) -> f32 {
-    let tag = level.throttles.set.instance_lod_scale.unwrap_or(1.0);
-    match level.scenario.game {
-        // MCC's highest video setting uses ×3 (0x18003AEF8, default 2 at
-        // 0x1800062C4).
-        GameId::HaloReach => (tag * 3.0).clamp(0.1, 8.0),
-        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp
-        | GameId::CampaignEvolved | GameId::Halo5 => tag,
-    }
+    // Reach Sapien 0x140B3E980 tests 0x1403EE580 (always false), skipping
+    // the retail video setting multiplier in 0x1407332A0.
+    level.throttles.set.instance_lod_scale.unwrap_or(1.0)
 }
 
 type Halo3Streams = HashMap<(BspIndex, u32, u32), (VertexStream, VertexRange)>;

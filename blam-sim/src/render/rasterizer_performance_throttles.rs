@@ -23,6 +23,8 @@ pub struct ThrottleSet {
     pub effect_lod_scale: Option<f32>,
     pub object_lod_scale: Option<f32>,
     pub instance_lod_scale: Option<f32>,
+    /// `instance fade modifier` scales pieces instanced by an object's model.
+    pub object_instance_fade_modifier: Option<f32>,
     pub decorator_fade_scale: Option<f32>,
     pub object_imposter_cutoff_offset: Option<f32>,
     pub object_detail_fade_modifier: Option<f32>,
@@ -76,6 +78,7 @@ impl ThrottleSet {
             effect_lod_scale: real("effect lod distance scale"),
             object_lod_scale: real("object lod threshold modifier").or_else(|| real("object fade modifier")),
             instance_lod_scale: real("structure instance lod modifier").or_else(|| real("IO fade modifier")),
+            object_instance_fade_modifier: real("instance fade modifier"),
             decorator_fade_scale: real("decorator fade dist scale"),
             object_imposter_cutoff_offset: real("object imposter cutoff offset"),
             object_detail_fade_modifier: real("object detail fade modifier"),

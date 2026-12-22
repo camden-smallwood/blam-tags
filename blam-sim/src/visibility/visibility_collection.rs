@@ -808,12 +808,11 @@ fn linear_fade(d: f32, begin: f32, disappear: f32) -> f32 {
     }
 }
 
-/// The visibility collection's LOD scale: the camera's [`View::fov_scale`], at
-/// least 0.001 (`render_camera_build_projection`, Reach MCC `0x1802884BC`,
-/// Halo 4 MCC tag_test `0x1408ACBB0`; `c_player_view::compute_visibility`
-/// hands it to the collection, Halo 4 MCC `0x1408B57F0`).
+/// Reach Sapien 0x140B70F50 passes the inverse of projection +0xC0 to
+/// collector +0x0C. For a full pane this is vertical FOV / 0.86
+/// (0x140B1581B). The observer scale at +0x10 is a different input.
 pub fn collection_lod_scale(view: &View) -> f32 {
-    view.fov_scale.max(0.001)
+    view.projection_lod.unwrap_or(view.fov_scale).max(0.001)
 }
 
 /// What an instance's transition distance (and an instance group's
@@ -919,6 +918,24 @@ mod tests {
         assert_eq!(fade.alpha(&view, &at(196.0, 1.0)), 1.0);
         assert!((fade.alpha(&view, &at(198.5, 1.0)) - 0.5).abs() < 1e-3);
         assert_eq!(fade.alpha(&view, &at(200.0, 1.0)), 0.0);
+    }
+
+    #[test]
+    fn reach_transitions_follow_vertical_fov_across_pane_sizes() {
+        use crate::camera::{camera_rules::CameraRules, flying_camera::FlyingCamera};
+        for degrees in [55.0, 78.0, 100.0] {
+            let camera = FlyingCamera { field_of_view: degrees, ..Default::default() };
+            let vertical = 2.0 * (0.75 * (degrees.to_radians() * 0.5).tan()).atan() * 0.785;
+            for size in [[1280, 720], [2460, 1568], [800, 800]] {
+                let view = camera.view(&CameraRules::REACH, size);
+                assert!((collection_lod_scale(&view) - vertical / 0.86).abs() < 1e-5);
+                let end = 30.0 * 0.86 / vertical;
+                let fade = FadeRange::transition_lod(30.0, 1.0);
+                assert!((fade.alpha(&view, &at(end - 1.5, 1.0)) - 0.5).abs() < 1e-3);
+                let other = camera.view(&CameraRules::HALO4, size);
+                assert_eq!(collection_lod_scale(&other), other.fov_scale);
+            }
+        }
     }
 
     /// Reach and Halo 4 stop at 75 clusters and 256 volumes; the other limits
