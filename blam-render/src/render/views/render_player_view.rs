@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 
 use blam_shade::interface::TextureKind;
+use blam_shade::stage::ShaderStage;
 use blam_sim::game::game_rules::GameRules;
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::render::camera_fx_settings::{CameraFxTable, CameraFxValues, ExposureRules};
@@ -38,6 +39,7 @@ use blam_sim::visibility::visibility_collection::CameraClusterState;
 use blam_tags::game::GameId;
 
 use crate::decorators::decorator_layer::DecoratorLayer;
+use crate::decorators::decorator_wind::DecoratorWind;
 use crate::decorators::decorators::Halo3DecoratorPass;
 use crate::effects::decals::{DecalLayer, Halo3DecalRules};
 use crate::effects::effect_feed::EffectLayer;
@@ -74,10 +76,10 @@ use crate::render::render_structure::StructureLayer;
 use crate::render::render_transparents::{TRANSPARENT_ENTRY, transparents_stage};
 use crate::render::render_visibility::{VisibleLevel, VisibleSet, WalkLimit, walk_level};
 use crate::render::render_water::WaterFeature;
-use crate::render::render_world::{SimWorld, WorldKind};
+use crate::render::render_world::{SimWorld, WorldKind, WorldRef};
 use crate::render::screen_picture_end::PictureEnd;
 use crate::render::screen_postprocess::ScreenPass;
-use crate::render::views::game_views::{DefaultLight, Halo3Game, Halo3View, Halo3ViewState, SunLight};
+use crate::render::views::game_views::{DefaultLight, Halo3Game, Halo3View, Halo3ViewState, ScopePicture, SunLight};
 use crate::render::views::render_plain_frame::plain_level_frame;
 use crate::render::views::render_player_view_load::is_odst;
 use crate::render::views::render_player_view_odst::{LAST_PICTURE_READ, LastPicture, lit_faded_stages, lit_faded_warm_stages, without_faded};
@@ -128,6 +130,7 @@ struct Halo3Level {
     level: LoadedLevel,
     structure: StructureLayer,
     camera_effects: CameraFxTable,
+    wind: DecoratorWind,
     /// By BSP, whose sun they take: the fog of each setting alone.
     custom_fog: Vec<(BspIndex, Arc<[AtmosphereConstants]>)>,
 }
@@ -147,7 +150,8 @@ impl Halo3Level {
             };
             level.assembly.bsps.iter().map(|bsp| (bsp.index, of_bsp(bsp.sun))).collect()
         });
-        Self { level: level.clone(), structure, camera_effects, custom_fog }
+        let wind = DecoratorWind::load(cx, &level.wind, cx.tags.rules().decorators.wind_rule);
+        Self { level: level.clone(), structure, camera_effects, wind, custom_fog }
     }
 
     /// The camera effects that `cluster` asks for.
@@ -162,6 +166,11 @@ impl Halo3Level {
         let cluster = visible.start;
         let bsp = cluster.map(|cluster| cluster.bsp);
         let eye = cx.input.view.position;
+
+        // A portal walk can still start at the last valid cluster while
+        // outside. Wind there is the global wind, not that BSP's.
+        let wind_bsp = if visible.outside { None } else { bsp };
+        out.wind = self.wind.view(&level.wind, wind_bsp, cx.time, &mut state.wind);
 
         let rules = if odst { &ExposureRules::ODST } else { &ExposureRules::HALO3 };
         // A camera that was in no cluster yet is exposed as one at the start.
@@ -209,6 +218,7 @@ pub struct Halo3Frame {
     skies: Option<ObjectLayer<Halo3ModelRules>>,
     /// Everything else, in the order in which stages of one slot run.
     features: FeatureList<Halo3Game>,
+    distortion_shader: Option<Arc<ShaderStage>>,
     layers: AvailableLayers,
     editor: Option<Arc<dyn WorldEditor>>,
 }
@@ -217,6 +227,36 @@ pub struct Halo3Frame {
 struct Listing {
     features: FeatureList<Halo3Game>,
     layers: Vec<Layer>,
+}
+
+/// Level wind is prepared with the camera. A standalone decorator patch still
+/// uses the layer's preview clock and gust texture.
+struct Decorators(DecoratorLayer<Halo3DecoratorPass>);
+
+impl FrameFeature<Halo3Game> for Decorators {
+    fn view(&self, cx: &ViewContext<'_>, state: &mut Halo3ViewState, out: &mut Halo3View) {
+        if cx.world.assets.kind == WorldKind::Object {
+            FrameFeature::<Halo3Game>::view(&self.0, cx, state, out);
+        }
+    }
+
+    fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
+        FrameFeature::<Halo3Game>::stages(&self.0, cx, out);
+    }
+
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
+        FrameFeature::<Halo3Game>::warm_stages(&self.0, cx, out);
+    }
+
+    fn images(&self, cx: &FrameContext<'_>, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
+        if cx.world.assets.kind == WorldKind::Object {
+            FrameFeature::<Halo3Game>::images(&self.0, cx, visit);
+        }
+    }
+
+    fn edited(&mut self, cx: &StepContext<'_>, edit: &EditReport) {
+        FrameFeature::<Halo3Game>::edited(&mut self.0, cx, edit);
+    }
 }
 
 impl Listing {
@@ -279,9 +319,9 @@ impl Halo3Frame {
         for cloth in cloth {
             list.push_some(Some(Layer::Objects), cloth);
         }
-        list.push(None, ScopeScreen::load(cx, scene));
+        list.push(None, ScopeScreen::load(cx, scene, odst));
         list.push_some(Some(Layer::Decals), decals);
-        list.push_some(Some(Layer::Decorators), decorators);
+        list.push_some(Some(Layer::Decorators), decorators.map(Decorators));
         list.push_some(Some(Layer::Post), ssao);
         list.push_some(Some(Layer::Shadows), shadows);
         list.push_some(Some(Layer::Shadows), self_shadow);
@@ -289,10 +329,14 @@ impl Halo3Frame {
         list.push_some(Some(Layer::Water), water);
         list.push_some(Some(Layer::Objects), shields);
         list.push_some(Some(Layer::Objects), antennas);
-        if let Some(EffectFeatures { particles, trails, cheap, distortion }) = effects {
+        let mut distortion_shader = None;
+        if let Some(EffectFeatures { particles, trails, distortion, .. }) = effects {
+            distortion_shader = distortion.as_ref().map(|distortion| distortion.shader());
+            if let Some(shader) = &distortion_shader {
+                cx.sink.stage(shader);
+            }
             list.push_some(Some(Layer::Particles), particles);
             list.push_some(Some(Layer::Particles), trails);
-            list.push_some(Some(Layer::Particles), cheap);
             list.push_some(Some(Layer::Particles), distortion);
         }
         list.push_some(Some(Layer::Weather), weather);
@@ -306,7 +350,7 @@ impl Halo3Frame {
         list.push_some(None, last_picture);
 
         let layers = available(cx.game, scene.instances.iter().map(|row| row.layer).chain(list.layers));
-        Ok(Self { odst, level, objects, skies, features: list.features, layers, editor })
+        Ok(Self { odst, level, objects, skies, features: list.features, distortion_shader, layers, editor })
     }
 
     fn stages(&self, cx: &FrameContext<'_>, warm: bool) -> FrameDesc {
@@ -314,14 +358,22 @@ impl Halo3Frame {
         self.features.stages(cx, warm, &mut list);
         let mut stages = list.finish();
         sort_effects_with_glass(&mut stages);
+        let mut targets = self.features.targets(cx);
         let mut shaders = Vec::new();
         if stages.iter().any(|stage| stage.id == StageId::ScopeScreen && matches!(stage.kind, StageKind::FullScreen(_))) {
+            let format = if cx.caps.unorm16 { wgpu::TextureFormat::Rg16Unorm } else { wgpu::TextureFormat::Rg16Float };
+            targets.push(TargetDesc::sized(TargetId::ScopeScreen, format, SCOPE_SIZE));
             shaders.push(SCOPE_PASS.stage().clone());
         }
         if !self.odst && stages.iter().any(|stage| stage.id == StageId::StipplePattern) {
             shaders.extend(pattern_shaders());
         }
-        let mut frame = FrameDesc { targets: self.features.targets(cx), stages, shaders, hdr: HdrFormat::Srgb8, occlusion: None };
+        if let Some(shader) = &self.distortion_shader
+            && stages.iter().any(|stage| stage.id == StageId::DistortionApply)
+        {
+            shaders.push(shader.clone());
+        }
+        let mut frame = FrameDesc { targets, stages, shaders, hdr: HdrFormat::Srgb8, occlusion: None };
         if !self.odst {
             clear_under_shadow_volumes(&mut frame);
         }
@@ -344,10 +396,17 @@ impl Halo3Frame {
 /// splits the geometry into several explicit stages, the last stage owns the
 /// effects too.
 fn sort_effects_with_glass(stages: &mut Vec<StageDesc>) {
+    let is_glass_sort = |stage: &StageDesc| {
+        stage.id == StageId::Transparents
+            && matches!(&stage.kind, StageKind::Draw(draw) if draw.select.tags != DrawableTags::default())
+    };
+    if !stages.iter().any(is_glass_sort) {
+        return;
+    }
     let mut effects = Vec::new();
     let mut reads = Vec::new();
     stages.retain_mut(|stage| {
-        if stage.id != StageId::Transparents {
+        if !matches!(stage.id, StageId::Transparents | StageId::Weather) {
             return true;
         }
         let StageKind::Draw(draw) = &mut stage.kind else { return true };
@@ -358,7 +417,7 @@ fn sort_effects_with_glass(stages: &mut Vec<StageDesc>) {
         reads.append(&mut stage.reads);
         false
     });
-    if let Some(stage) = stages.iter_mut().rfind(|stage| stage.id == StageId::Transparents)
+    if let Some(stage) = stages.iter_mut().rfind(|stage| is_glass_sort(stage))
         && let StageKind::Draw(draw) = &mut stage.kind
     {
         draw.effects.extend(effects);
@@ -428,6 +487,11 @@ impl GameFrame for Halo3Frame {
     fn warm(&self, cx: &FrameContext<'_>, images: &mut dyn FnMut(MaterialTexture, TextureKind)) -> FrameDesc {
         for feature in self.held() {
             feature.images(cx, images);
+        }
+        if let Some(level) = &self.level {
+            for (_, gust) in &level.wind.gusts {
+                images(gust.clone(), TextureKind::D2);
+            }
         }
         self.features.images(cx, images);
         self.stages(cx, true)
@@ -862,10 +926,10 @@ fn scope_window(size: [u32; 2]) -> [f32; 4] {
 
 /// The live screens on the Ghost's dashboard, the Gauss turret and scopes: a
 /// shader with the flag `calculate Z camera` shows the depth of the middle of
-/// the view. The game asks for it each time it draws such a shader (Halo 3
-/// `0x14081D410`, ODST `0x1408A6C50`), so the picture is only made while one is
-/// in view.
+/// the view. In ODST the request raised while drawing a material passes
+/// through `0x140885D60` to the following frame's albedo pass.
 struct ScopeScreen {
+    odst: bool,
     asking: Vec<(u32, Arc<[ScopePart]>)>,
 }
 
@@ -876,28 +940,34 @@ struct ScopePart {
 }
 
 impl ScopeScreen {
-    fn load(cx: &LoadCx<'_>, scene: &Scene) -> Self {
+    fn load(cx: &LoadCx<'_>, scene: &Scene, odst: bool) -> Self {
         let asking = asking((0u32..).zip(&scene.instances), &scene.meshes, &scene.materials);
         if !asking.is_empty() {
             cx.sink.stage(SCOPE_PASS.stage());
         }
-        Self { asking }
+        Self { odst, asking }
     }
 
-    fn visible<'a>(&'a self, cx: &'a FrameContext<'_>) -> impl Iterator<Item = PartKind> + 'a {
-        let transparents = cx.input.layers.shown(Layer::Transparents);
-        self.asking.iter().filter(|(slot, _)| cx.visible.set.contains(*slot)).flat_map(move |(slot, parts)| {
-            let selected = cx.visible.set.parts_of(*slot);
-            let rest = &cx.world.instance(*slot).parts;
-            parts.iter().filter_map(move |part| {
-                let shown = selected.map_or_else(|| match rest {
-                    PartChoice::All => true,
-                    PartChoice::Some(indices) => indices.contains(&part.index),
-                    PartChoice::None => false,
-                }, |indices| indices.contains(&part.index));
-                (shown && (transparents || part.kind == PartKind::Opaque)).then_some(part.kind)
-            })
-        })
+    fn visible(&self, world: WorldRef<'_>, visible: &VisibleSet, transparents: bool) -> Option<ScopePicture> {
+        let mut picture = None;
+        for (slot, parts) in self.asking.iter().filter(|(slot, _)| visible.contains(*slot)) {
+            let selected = visible.parts_of(*slot);
+            let rest = &world.instance(*slot).parts;
+            for part in parts.iter().filter(|part| {
+                (transparents || part.kind == PartKind::Opaque)
+                    && selected.map_or_else(|| match rest {
+                        PartChoice::All => true,
+                        PartChoice::Some(indices) => indices.contains(&part.index),
+                        PartChoice::None => false,
+                    }, |indices| indices.contains(&part.index))
+            }) {
+                if part.kind == PartKind::Opaque {
+                    return Some(ScopePicture { opaque_reader: true });
+                }
+                picture = Some(ScopePicture { opaque_reader: false });
+            }
+        }
+        picture
     }
 }
 
@@ -934,19 +1004,21 @@ fn push_scope_screen(size: [u32; 2], is_opaque: bool, out: &mut StageList<Halo3G
 }
 
 impl FrameFeature<Halo3Game> for ScopeScreen {
-    /// Without the target a shader shows the bitmap its tag names.
-    fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
-        use wgpu::TextureFormat::{Rg16Float, Rg16Unorm};
-        if !self.asking.is_empty() {
-            let format = if cx.caps.unorm16 { Rg16Unorm } else { Rg16Float };
-            out.push(TargetDesc::sized(TargetId::ScopeScreen, format, SCOPE_SIZE));
-        }
+    fn view(&self, cx: &ViewContext<'_>, state: &mut Halo3ViewState, out: &mut Halo3View) {
+        let game_picture = cx.input.color.is_none_or(|color| color == DebugColor::Game);
+        let current = cx.visible.filter(|_| game_picture)
+            .and_then(|visible| self.visible(cx.world, &visible.set, cx.input.layers.shown(Layer::Transparents)));
+        out.scope_screen = if self.odst {
+            state.scope_request.collect(cx.input.app_frame, current.is_some())
+                .then(|| ScopePicture { opaque_reader: current.is_some_and(|picture| picture.opaque_reader) })
+        } else {
+            current
+        };
     }
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
-        let mut visible = self.visible(cx).peekable();
-        if visible.peek().is_some() {
-            push_scope_screen(cx.input.view.size, visible.any(|kind| kind == PartKind::Opaque), out);
+        if let Some(picture) = cx.game.halo3().and_then(|view| view.scope_screen.as_ref()) {
+            push_scope_screen(cx.input.view.size, picture.opaque_reader, out);
         }
     }
 
@@ -1015,6 +1087,20 @@ mod tests {
         assert_eq!(scope_window([1920, 540]), [717.0, 135.0, 486.0, 270.0]);
         // Too high: 500 columns ask for 278 rows.
         assert_eq!(scope_window([1000, 1000]), [250.0, 361.0, 500.0, 278.0]);
+    }
+
+    #[test]
+    fn odst_scope_request_is_delayed_once_per_view_frame() {
+        use crate::render::views::game_views::ScopeRequest;
+
+        let mut view = ScopeRequest::default();
+        let mut other_view = ScopeRequest::default();
+        assert!(!view.collect(10, true));
+        assert!(!view.collect(10, true), "rebuilding the same frame must not advance the request");
+        assert!(view.collect(11, false), "the previous frame requested it");
+        assert!(!other_view.collect(11, false), "another camera has no request");
+        assert!(view.collect(11, false));
+        assert!(!view.collect(12, false), "there was no request in the previous frame");
     }
 
     #[test]

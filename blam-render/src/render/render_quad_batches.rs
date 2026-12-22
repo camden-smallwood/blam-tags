@@ -106,8 +106,12 @@ impl QuadRecord {
     /// A flare whose brightness follows the outer count alone (Halo 2's `not
     /// affected by inner occlusion`).
     pub const OUTER_ONLY: u32 = 1 << 10;
-    const HALO1_FLARE: u32 = 1 << 11;
-    const HALO2_FLARE: u32 = 1 << 12;
+    const HALO2_FLARE: u32 = 1 << 11;
+    const LATER_FLARE: u32 = 1 << 12;
+    const SIDEWAYS: u32 = 1 << 13;
+    const SIDEWAYS_GREEN: u32 = 1 << 14;
+    const GROWS_AGAIN: u32 = 1 << 15;
+    const HALO1_FLARE: u32 = 1 << 16;
 
     /// The shape's bits of `kind`.
     const SHAPES: u32 = 0xF;
@@ -130,24 +134,30 @@ impl QuadRecord {
         let mut kind = shape | match definition.rules.math {
             FlareMath::Halo1 => Self::HALO1_FLARE,
             FlareMath::Halo2 => Self::HALO2_FLARE,
-            FlareMath::Later => 0,
+            FlareMath::Later => Self::LATER_FLARE,
         };
-        let mut uv_flip = head_down;
         if let Some(reflection) = definition.reflections.get(usize::from(sprite.reflection)) {
             if reflection.flags.radius_by_occlusion {
                 kind |= Self::GROWS;
+                if definition.rules.radius_scalings > 1 {
+                    kind |= Self::GROWS_AGAIN;
+                }
             }
             if reflection.flags.not_affected_by_inner_occlusion {
                 kind |= Self::OUTER_ONLY;
             }
-            uv_flip ^= reflection.pass != FlarePass::Upright;
+            kind |= match reflection.pass {
+                FlarePass::Upright => 0,
+                FlarePass::Legacy => Self::SIDEWAYS,
+                FlarePass::SidewaysGreen => Self::SIDEWAYS | Self::SIDEWAYS_GREEN,
+            };
         }
         Self {
             center: sprite.center,
             rotation,
             half: sprite.extent,
             registration: [0.0; 2],
-            uv: if uv_flip { [0.0, 1.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0, 1.0] },
+            uv: if head_down { [0.0, 1.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0, 1.0] },
             color: [red, green, blue, sprite.alpha],
             tint,
             axis: [0.0; 3],
@@ -631,7 +641,8 @@ struct Look {
     // The second map's coordinates.
     row_u: vec4<f32>,
     row_v: vec4<f32>,
-    // The weight on alpha, the scale of a zsprite's radius.
+    // The weight on alpha, the scale of a zsprite's radius, and CE's two
+    // flare depth coefficients.
     shown: vec4<f32>,
 };
 @group(3) @binding(1) var<uniform> look: Look;
@@ -640,7 +651,7 @@ struct QuadOut {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
-    // The corner in the zsprite map.
+    // The corner in the zsprite map, or the flare's fragment mode in x.
     @location(2) unit: vec2<f32>,
     // Before the last step's turn of y.
     @location(3) clip: vec4<f32>,
@@ -798,9 +809,14 @@ fn vs_flare(@builtin(vertex_index) index: u32) -> QuadOut {
     let outer = counted(q.axis.x, q.registration.x);
     let share = outer * counted(q.axis.y, q.registration.y);
     var middle = view.view_projection * vec4<f32>(q.center, 1.0);
-    // CE projects its flare sprites with their own planes (0x62CB57).
+    let later = (q.kind & LATER_FLARE) != 0u;
+    // CE uses its own flare planes (0x62CB57), although the counter measures
+    // visibility against the picture's projection. Later games draw their
+    // reflections in screen space.
     if ((q.kind & HALO1_FLARE) != 0u) {
         middle.z = look.shown.z * middle.w + look.shown.w;
+    } else if (later) {
+        middle.z = 0.0;
     }
     if (share <= 0.0 || middle.w <= 0.0 || any(q.reach == vec2<f32>(0.0))) {
         return hidden_corner();
@@ -811,14 +827,23 @@ fn vs_flare(@builtin(vertex_index) index: u32) -> QuadOut {
     if ((q.kind & GROWS) != 0u) {
         offset *= share * 0.5 + 0.5;
     }
+    if ((q.kind & GROWS_AGAIN) != 0u) {
+        offset *= share;
+    }
     let lit = select(share, outer, (q.kind & OUTER_ONLY) != 0u);
     var out: QuadOut;
     out.clip = middle + vec4<f32>(offset, 0.0, 0.0);
     out.position = to_clip(out.clip);
-    out.uv = corner_uv(q.uv, corner);
-    out.color = vec4<f32>(q.color.rgb, clamp(q.color.a * lit, 0.0, 1.0));
+    let sideways = (q.kind & SIDEWAYS) != 0u;
+    out.uv = select(corner_uv(q.uv, corner), (corner.yx + vec2<f32>(1.0)) * 0.5, sideways);
+    let brightness = q.color.a * lit;
+    out.color = vec4<f32>(q.color.rgb, select(clamp(brightness, 0.0, 1.0), brightness, later));
     out.tint = q.tint;
-    out.unit = vec2<f32>(select(0.0, 1.0, (q.kind & HALO2_FLARE) != 0u), 0.0);
+    var mode = select(0.0, 1.0, (q.kind & HALO2_FLARE) != 0u);
+    if (later) {
+        mode = select(2.0, select(3.0, 4.0, (q.kind & SIDEWAYS_GREEN) != 0u), sideways);
+    }
+    out.unit = vec2<f32>(mode, 0.0);
     return out;
 }
 ";
@@ -863,12 +888,26 @@ fn fs_plain(i: QuadOut) -> @location(0) vec4<f32> {
 fn fs_flare(i: QuadOut) -> @location(0) vec4<f32> {
     let t = textureSample(map, map_sampler, i.uv);
     var rgb = i.color.rgb * t.rgb;
+    let mode = i.unit.x;
+    if (mode > 1.5) {
+        // DefaultPS is additive after applying brightness. Use alpha one
+        // to get the same blend with the classic flares' shared state.
+        let power = i.tint.w;
+        var hot = vec3<f32>(pow(t.g, power));
+        if (mode > 3.5) {
+            hot = vec3<f32>(pow(max(t.g, 1e-5), power));
+        } else if (mode > 2.5) {
+            hot = pow(t.rgb, vec3<f32>(power)) * t.rgb;
+        }
+        // The view's exposure is already folded into both colors.
+        return vec4<f32>((rgb + hot * i.tint.rgb) * i.color.a, 1.0);
+    }
     if (i.tint.w > 0.0) {
         rgb += i.tint.rgb * pow(t.rgb, vec3<f32>(i.tint.w));
     }
     // Halo 2's translated lens_flare.flare takes alpha from the reflection
     // alone; Halo CE's widget_sprite multiplies it by the bitmap's alpha.
-    return vec4<f32>(rgb, i.color.a * select(t.a, 1.0, i.unit.x > 0.5));
+    return vec4<f32>(rgb, i.color.a * select(t.a, 1.0, mode > 0.5));
 }
 
 struct Sprite {
@@ -957,8 +996,12 @@ fn kinds_wgsl() -> String {
         ("TWO_ENDS", QuadRecord::TWO_ENDS),
         ("GROWS", QuadRecord::GROWS),
         ("OUTER_ONLY", QuadRecord::OUTER_ONLY),
-        ("HALO1_FLARE", QuadRecord::HALO1_FLARE),
         ("HALO2_FLARE", QuadRecord::HALO2_FLARE),
+        ("LATER_FLARE", QuadRecord::LATER_FLARE),
+        ("SIDEWAYS", QuadRecord::SIDEWAYS),
+        ("SIDEWAYS_GREEN", QuadRecord::SIDEWAYS_GREEN),
+        ("GROWS_AGAIN", QuadRecord::GROWS_AGAIN),
+        ("HALO1_FLARE", QuadRecord::HALO1_FLARE),
     ]
     .map(|(name, value)| format!("const {name}: u32 = {value}u;\n"))
     .concat()
@@ -1062,6 +1105,30 @@ mod tests {
         assert_eq!(halo1.rotation, sprite.rotation);
         assert_eq!(halo1.uv, [0.0, 0.0, 1.0, 1.0]);
         assert_eq!(halo1.tint, [0.5, 0.5, 0.5, 6.0]);
+    }
+
+    #[test]
+    fn later_reflections_keep_their_pass_and_second_radius_scaling() {
+        let mut reflection = FlareReflection::bare();
+        reflection.pass = FlarePass::SidewaysGreen;
+        reflection.flags.radius_by_occlusion = true;
+        let sprite = FlareSprite {
+            center: [5.0, 0.0, 0.0],
+            extent: [2.0, 3.0],
+            rotation: 0.0,
+            color: [1.0; 3],
+            alpha: 2.0,
+            image: 0,
+            highlight: None,
+            tint: Some([0.5, 4.0]),
+            depth_tested: false,
+            reflection: 0,
+        };
+        let lens = LensFlareDefinition::bare(&FlareRules::REACH, vec![reflection]);
+        let quad = QuadRecord::flare(&sprite, &lens, FlareTexels::UNTESTED);
+        let flags = QuadRecord::LATER_FLARE | QuadRecord::SIDEWAYS | QuadRecord::SIDEWAYS_GREEN | QuadRecord::GROWS | QuadRecord::GROWS_AGAIN;
+        assert_eq!(quad.kind & !QuadRecord::SHAPES, flags);
+        assert_eq!(quad.color[3], 2.0);
     }
 
     #[test]

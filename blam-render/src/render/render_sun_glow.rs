@@ -354,22 +354,19 @@ impl SunGlow {
     }
 
     /// Halo CE: the flares that are suns, of those the view lists.
-    fn halo1(&self, cx: &ViewContext<'_>, sky: Option<u16>) -> Option<SunGlowView> {
+    fn halo1(&self, cx: &ViewContext<'_>, drawn: &FlaresView) -> Option<SunGlowView> {
         let Suns::Halo1 { flares, suns } = &self.suns else { return None };
-        let (view, visible) = (&cx.input.view, cx.visible?);
+        let view = &cx.input.view;
+        let admitted = |key| drawn.draws.iter().any(|draw| draw.key == key);
         let placed = suns.iter().filter_map(|&at| {
-            let LevelFlare { flare, listing } = flares.flares.get(at)?;
-            let input = flares.input(at, view.position, cx.time).filter(|_| listing.listed(view, visible, sky))?;
-            flare.definition.accepts(&input, view).then(|| halo1_sun(&flare.definition, &input, view, flare.key))?
+            let flare = &flares.flares.get(at)?.flare;
+            let input = flares.input(at, view.position, cx.time).filter(|_| admitted(flare.key))?;
+            halo1_sun(&flare.definition, &input, view, flare.key)
         });
         let carried = cx.sim.effects.flares.iter().filter_map(|flare| {
             let definition = &flare.definition;
             let input = &flare.input;
-            (!flare.first_person_only
-                && flare.cluster.is_none_or(|cluster| visible.clusters.contains(&cluster))
-                && definition.flags.sun
-                && definition.accepts(input, view))
-            .then(|| halo1_sun(definition, input, view, flare.key))?
+            (definition.flags.sun && admitted(flare.key)).then(|| halo1_sun(definition, input, view, flare.key))?
         });
         let mut suns = placed.chain(carried);
         let mut first = suns.next()?;
@@ -463,7 +460,7 @@ impl LayerOutput for SunGlow {
 
 impl FrameFeature<Halo1Game> for SunGlow {
     fn view(&self, cx: &ViewContext<'_>, _state: &mut Halo1ViewState, out: &mut Halo1View) {
-        out.flares.sun = self.halo1(cx, out.sky);
+        out.flares.sun = self.halo1(cx, &out.flares.flares);
     }
 
     fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {

@@ -151,6 +151,7 @@ pub struct Halo3View {
     pub screen: ScreenEffectView,
     pub wind: WindView,
     pub visr: Option<VisrView>,
+    pub(crate) scope_screen: Option<ScopePicture>,
 }
 
 #[derive(Default)]
@@ -159,6 +160,31 @@ pub struct Halo3ViewState {
     pub wind: WindClock,
     pub light: Halo3LightViewState,
     pub(super) game_time: f64,
+    pub(super) scope_request: ScopeRequest,
+}
+
+/// Whether a scope target needs initialization before the opaque passes.
+pub(crate) struct ScopePicture {
+    pub(super) opaque_reader: bool,
+}
+
+/// ODST's current request and the one collected for the following picture.
+#[derive(Default)]
+pub(super) struct ScopeRequest {
+    frame: Option<u64>,
+    active: bool,
+    pending: bool,
+}
+
+impl ScopeRequest {
+    pub(super) fn collect(&mut self, frame: u64, requested: bool) -> bool {
+        if self.frame != Some(frame) {
+            self.active = self.pending;
+            self.frame = Some(frame);
+        }
+        self.pending = requested;
+        self.active
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -217,6 +243,8 @@ pub struct Halo4View {
 #[derive(Default)]
 pub struct Halo4ViewState {
     pub objects: ObjectView,
+    /// Game time of the last view, for camera and grading transitions.
+    pub game_time: f64,
     /// What `GameFrame::visible` chose, for `GameFrame::view`.
     pub imposters: ImposterView,
     pub wind: WindClock,
