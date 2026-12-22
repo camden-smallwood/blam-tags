@@ -150,6 +150,27 @@ fn replay(row: &Recorded<'_>, old: &Path, out: &Path, defaults: bool, omitted: &
     let output_flat = flat(&rendered);
     ensure!(reference_flat || !output_flat, "nonuniform reference turned into a flat frame");
     let world = &shot.preview.world;
+    if std::env::var_os("BLAM_REPLAY_MATERIALS").is_some() {
+        use blam_render::render::render_picking::pick_frame;
+        use blam_render::render::render_world::WorldRef;
+        let scene = WorldRef { assets: &world.assets, instances: &world.instances, objects: &world.objects };
+        let axes = blam_sim::render::render_view::view_frame_of(&view);
+        let mut seen = std::collections::HashSet::new();
+        for y in 0..9 {
+            for x in 0..15 {
+                let u = (x as f32 - 7.0) / (7.5 * view.projection[0][0]);
+                let v = (4.0 - y as f32) / (4.5 * view.projection[1][1]);
+                let length = (1.0 + u * u + v * v).sqrt();
+                let ray = std::array::from_fn(|i| (axes.forward[i] + u * axes.right[i] + v * axes.up[i]) / length);
+                if let Some(hit) = pick_frame(scene, &picture.frame, view.position, ray)
+                    && seen.insert((hit.instance, hit.material.0))
+                {
+                    let shader = scene.material(hit.material).origin.as_ref().map(|origin| origin.shader.name.as_str());
+                    eprintln!("{} {x},{y} {:?} {:?} {shader:?} {:?}", row.name, hit.origin, hit.point, scene.instance(hit.instance).lighting);
+                }
+            }
+        }
+    }
     let mut layers = std::collections::BTreeMap::new();
     for layer in Layer::ALL {
         let loaded = world.instances.iter().filter(|(_, instance)| instance.layer == layer).count();
@@ -167,6 +188,7 @@ fn replay(row: &Recorded<'_>, old: &Path, out: &Path, defaults: bool, omitted: &
     }).collect::<Vec<_>>();
     Ok(serde_json::json!({
         "name": row.name, "defaults": defaults, "changed_pixels": changed,
+        "notes": shot.preview.notes.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
         "omitted": omitted.iter().map(|layer| layer.key()).collect::<Vec<_>>(),
         "layer_loaded_visible": layers, "clusters": clusters,
         "pixels_over_8": over_eight, "max_delta": maximum,
