@@ -1,384 +1,246 @@
-//! A Halo CE object's lights: their reflections, coronas and colours, read off the object and what it holds.
+//! Halo CE's `light` tag, and how one shines on an object or from an effect's
+//! part (`lights_preprocess_scene`, MCC `0x7FB590`).
 
-use crate::objects::object_attachments::attachments_of;
-use blam_tags::TagFile;
-use crate::tag_files::tag_loader::TagLoader;
-use crate::objects::object_markers_halo1::CeFound;
-use crate::objects::object_markers_halo1::CeMarker;
-use crate::objects::object_markers_halo1::CeObjectMarkers;
-use crate::objects::lights_halo1::level_flare::CeFlareTag;
-use crate::objects::lights_halo1::level_flare::CeOcclusionOffset;
-use crate::objects::lights_halo1::level_flare::FlareCamera;
-use crate::objects::lights_halo1::level_flare::corona_turn;
-use crate::objects::lights_halo1::level_flare::reflection_color;
-use crate::objects::lights_halo1::point::read_light_tag;
-use crate::objects::lights_halo1::FlareSprite;
-use crate::objects::lights_halo1::RgbInterpolation;
-use crate::objects::lights_halo1::ViewFrame;
-use crate::objects::lights_halo1::dot;
-use crate::objects::lights_halo1::function_slot_of;
-use crate::objects::lights_halo1::lerp;
-use crate::objects::lights_halo1::posed_on;
-use crate::objects::lights_halo1::rgb_colors_interpolate_halo1;
-use crate::objects::lights_halo1::HeldLightColor;
+use crate::effects::effect_world::CarriedNow;
+use crate::effects::lens_flares::LensFlareDefinition;
+use crate::game::game_rules::HALO1_TICK_RATE;
+use crate::math::function_definitions_halo1::transition_evaluate;
+use crate::math::periodic_functions_halo1::periodic_evaluate;
+use crate::objects::lights::{own_reference, place_of, reference_of};
+use crate::objects::lights_halo1::dynamic_light::{CeLitLight, cone_cosines};
+use crate::objects::object_attachments_halo1::{HALO1_SPECULAR_RADIUS_SCALE, halo1_gel_basis, halo1_light_bounding_sphere};
+use crate::tag_files::TagLoadError;
+use crate::tag_files::runtime_tag::BuildContext;
+use crate::tag_files::tag_options_halo1::{CeOption as _, PeriodicFunction, TransitionFunction};
+use blam_tags::TagStruct;
+use blam_tags::math::color_math::{RgbInterpolation, rgb_colors_interpolate_halo1};
+use blam_tags::math::real_math::{BoundingSphere, UNSET, lerp};
+use blam_tags_definitions::runtime::TagReference;
 use std::sync::Arc;
 
-/// A light on an object, at one of the markers of its name.
-#[derive(Debug, Clone)]
-pub struct CeLight {
-    /// Which object's functions and change colors drive it; 0 is the opened.
-    pub object: u8,
-    pub node: usize,
-    pub position: [f32; 3],
-    pub forward: [f32; 3],
-    /// `A out` to `D out`, or none, which reads 1.
-    pub primary: Option<usize>,
-    pub change_color: Option<usize>,
-    pub lower: [f32; 4],
-    pub upper: [f32; 4],
-    /// `interpolation flags`, for [`rgb_colors_interpolate_halo1`].
-    pub interpolation: RgbInterpolation,
-    /// `lights_preprocess_scene` submits it to light models.
+/// A `light` as its load step leaves it ([`light_postprocess`]). One that an
+/// effect's part makes (`light_new_unattached`) lives for `duration_ticks` and
+/// goes out by `falloff`.
+#[derive(Debug, Clone, Default)]
+pub struct CeLightDefinition {
+    pub tag: TagReference,
+    /// `lights_preprocess_scene` hands it to what it lights. One without only
+    /// shows its lens flare.
     pub dynamic: bool,
-    /// `find_point_lights_for_object_in_cluster` leaves its own object out.
-    pub spares_owner: bool,
+    pub no_specular: bool,
+    pub dont_light_own_object: bool,
     pub radius: f32,
-    pub radius_bounds: [f32; 2],
-    /// Cosines of its `falloff angle` and `cutoff angle`, or none in all ways.
-    pub cone: Option<[f32; 2]>,
-    pub flare: Option<Arc<CeFlareTag>>,
-    /// The scale of the marker it sits at, for a flare that is scaled by it.
-    pub marker_scale: f32,
-    /// A light an effect made: the value its age gives it, in place of a
-    /// function's, and a color of the bounds alone.
-    pub fixed: Option<f32>,
-    /// Its colour from frame to frame, as its datum keeps it.
-    pub held: HeldLightColor,
+    /// What its value multiplies the radius by, at 0 and at 1.
+    pub radius_modifier: [f32; 2],
+    /// Radians: full inside the first, gone outside the second; both a half
+    /// turn for a light that shines all ways.
+    pub falloff_angle: f32,
+    pub cutoff_angle: f32,
+    /// Their cosines, both -1 for a light that shines all ways.
+    pub cos_falloff: f32,
+    pub cos_cutoff: f32,
+    /// Red, green, blue, and how much of the color is the light's own where a
+    /// change color tints it.
+    pub color_lower: [f32; 4],
+    pub color_upper: [f32; 4],
+    pub interpolation: RgbInterpolation,
+    /// `primary cube map`.
+    pub gel: Option<TagReference>,
+    /// `secondary cube map`, which only the specular pass reads.
+    pub secondary_gel: Option<TagReference>,
+    /// How the gel turns: a function, and its period in seconds.
+    pub yaw: (PeriodicFunction, f32),
+    pub pitch: (PeriodicFunction, f32),
+    pub roll: (PeriodicFunction, f32),
+    pub flare: Option<Arc<LensFlareDefinition>>,
+    /// `lens flare only radius`: where its flare may be seen from past the
+    /// light's own reach.
+    pub flare_only_radius: f32,
+    /// Values used when the light fixture is baked into the lightmap.
+    pub baked_intensity: f32,
+    pub baked_color: [f32; 3],
+    pub duration_ticks: f32,
+    pub falloff: TransitionFunction,
 }
 
-/// The power `fx/widget_sprite.psh` `main_T0_P0` takes a flare's map to
-/// before adding it times the tint factor (`rgb = t⁶ · tint + D0 · t`):
-/// a CE flare sprite's [`FlareSprite::tint`] is `[tint factor, this]`.
-pub const CE_FLARE_TINT_POWER: f32 = 6.0;
-
-pub fn rgb_of(color: [f32; 4]) -> [f32; 3] {
-    [color[0], color[1], color[2]]
+/// The `light` group's load step (Sapien `0x5A3E00`, MCC `0x7F83C0`), which the
+/// kit's tags have not been through. In the game's order: a radius of 0 is 1; a
+/// cutoff of nothing shines all ways, no angle is past a half turn, a falloff
+/// past the cutoff starts from straight ahead; a radius modifier of nothing is 1;
+/// two colors with nothing in them are white, their alphas kept; then the
+/// **lower** color alone is held to 0 to 1, its alpha too; a period of 0 is 1;
+/// the duration becomes ticks.
+pub(super) fn light_postprocess(tag: TagReference, root: TagStruct<'_>, flare: Option<Arc<LensFlareDefinition>>) -> CeLightDefinition {
+    use std::f32::consts::PI;
+    let flagged = |option: &str| root.has_flag("flags", option);
+    let radius = root.real("radius");
+    let (mut falloff_angle, mut cutoff_angle) = (root.real("falloff angle"), root.real("cutoff angle"));
+    if cutoff_angle < UNSET {
+        (falloff_angle, cutoff_angle) = (PI, PI);
+    }
+    (falloff_angle, cutoff_angle) = (falloff_angle.min(PI), cutoff_angle.min(PI));
+    if falloff_angle > cutoff_angle {
+        falloff_angle = 0.0;
+    }
+    let modifier = root.bounds("radius modifier");
+    let (mut lower, mut upper) = (root.argb("color lower bound"), root.argb("color upper bound"));
+    if lower[..3].iter().chain(&upper[..3]).all(|channel| *channel < UNSET) {
+        lower[..3].fill(1.0);
+        upper[..3].fill(1.0);
+    }
+    let turn = |axis: &str| {
+        let period = root.real(&format!("{axis} period"));
+        let function = PeriodicFunction::read(root, &format!("{axis} function")).unwrap_or_default();
+        (function, if period == 0.0 { 1.0 } else { period })
+    };
+    let [cos_falloff, cos_cutoff] = cone_cosines([falloff_angle, cutoff_angle]);
+    CeLightDefinition {
+        tag,
+        dynamic: flagged("dynamic"),
+        no_specular: flagged("no specular"),
+        dont_light_own_object: flagged("don't light own object"),
+        radius: if radius == 0.0 { 1.0 } else { radius },
+        radius_modifier: if modifier.iter().all(|bound| *bound < UNSET) { [1.0, 1.0] } else { modifier },
+        falloff_angle,
+        cutoff_angle,
+        cos_falloff,
+        cos_cutoff,
+        color_lower: lower.map(|channel| channel.clamp(0.0, 1.0)),
+        color_upper: upper,
+        interpolation: RgbInterpolation {
+            hsv: root.has_flag("interpolation flags", "blend in hsv"),
+            long_way: root.has_flag("interpolation flags", "...more colors"),
+        },
+        gel: root.reference("primary cube map").map(reference_of),
+        secondary_gel: root.reference("secondary cube map").map(reference_of),
+        yaw: turn("yaw"),
+        pitch: turn("pitch"),
+        roll: turn("roll"),
+        flare,
+        flare_only_radius: root.real("lens flare only radius"),
+        baked_intensity: root.real("intensity"),
+        baked_color: root.rgb("color"),
+        duration_ticks: root.real("duration") * HALO1_TICK_RATE,
+        falloff: TransitionFunction::read(root, "falloff function").unwrap_or_default(),
+    }
 }
 
-/// `rgb_colors_interpolate_and_scale` (tag_test `sub_4E7030`): the bounds'
-/// alphas say how much of the color the change color tints. It works in the
-/// light's own colour, `held` its colour of the frame before
-/// ([`HeldLightColor`]), which a hue of exactly 1 leaves to be blended again.
-pub fn light_color(
-    flags: RgbInterpolation,
-    lower: [f32; 4],
-    upper: [f32; 4],
-    change: [f32; 3],
-    value: f32,
-    held: [f32; 3],
-) -> [f32; 3] {
-    let mut color = held;
-    rgb_colors_interpolate_halo1(flags, rgb_of(lower), rgb_of(upper), value, &mut color);
-    if lower[3] <= 0.0001 && upper[3] <= 0.0001 {
-        return std::array::from_fn(|channel| color[channel] * change[channel]);
-    }
-    let own = lerp(lower[3], upper[3], value);
-    std::array::from_fn(|channel| color[channel] * own + change[channel] * (1.0 - own))
-}
-
-impl CeLight {
-    /// Where it hangs (node, position and forward in the node's space) and
-    /// the value an effect's light has (none for an attached one).
-    pub fn placed(&self) -> (usize, [f32; 3], [f32; 3], Option<f32>) {
-        (self.node, self.position, self.forward, self.fixed)
+impl CeLightDefinition {
+    pub(crate) fn read(cx: &BuildContext<'_>) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        let root = tag.root();
+        let flare = root.reference("lens flare").and_then(|flare| cx.noted(cx.runtime::<LensFlareDefinition>(flare, &())));
+        Ok(light_postprocess(own_reference(cx), root, flare))
     }
 
-    /// What `object_get_function_value` gives it.
-    pub fn value(&self, outputs: &[f32; 4]) -> f32 {
-        self.fixed
-            .unwrap_or_else(|| self.primary.map_or(1.0, |index| outputs[index]))
-    }
-
-    /// How much of its flare is seen: wholly for a flare marked `no
-    /// occlusion test` (MCC tag_test `sub_839E40`), otherwise what `test`
-    /// measures. `None` when the test could not run.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn flare_seen(&self, test: impl FnOnce() -> Option<f32>) -> Option<f32> {
-        if self.flare.as_deref().is_some_and(|flare| flare.no_occlusion_test) {
-            Some(1.0)
-        } else {
-            test()
+    /// What its colors and its radius go by `now`: the output its `primary
+    /// scale` names, on or off (`object_get_function_value`, MCC `0x803500`,
+    /// gives the stored output). Of one that an effect made, the effect's scale
+    /// less what its falloff took in the ticks it is old. None once such a light
+    /// is past its duration; one without a duration is gone at once.
+    fn value(&self, now: &CarriedNow<'_>) -> Option<f32> {
+        let scale = now.scales[0].value;
+        if !now.made_by_effect {
+            return Some(scale);
         }
+        // An age made from a count of ticks can come back a hair short of it.
+        let age = (now.age * HALO1_TICK_RATE + 1e-3).floor();
+        let lives = self.duration_ticks > 0.0 && age <= self.duration_ticks;
+        lives.then(|| (1.0 - transition_evaluate(self.falloff, age / self.duration_ticks)) * scale)
     }
 
-    /// The patch tested for how much of the flare the model hides, if it
-    /// shows at all: `rasterizer_lens_flares_submit_occlusion_tests`.
-    pub fn occlusion_patch(
-        &self,
-        outputs: &[f32; 4],
-        change_colors: &[[f32; 3]; 4],
-        bones: Option<&[[f32; 4]]>,
-        view: &ViewFrame,
-    ) -> Option<FlareSprite> {
-        let flare = self.flare.as_deref()?;
-        if flare.first_person_only || self.color(self.value(outputs), change_colors) == [0.0; 3] {
+    /// Its color at `value`. The game works in the light's own color
+    /// (`light+20`), which a blend that lands on a hue of exactly 1 leaves as it
+    /// was: `before` is that of the frame before, black for a new light
+    /// (`datum_new` clears it).
+    ///
+    /// `rgb_colors_interpolate_and_scale` (MCC `0x4E7030`): the alphas of the
+    /// two colors say how much of it the change color tints. A light that an
+    /// effect made takes the blend alone.
+    fn color(&self, now: &CarriedNow<'_>, value: f32, before: [f32; 3]) -> [f32; 3] {
+        let ([lower @ .., lower_own], [upper @ .., upper_own]) = (self.color_lower, self.color_upper);
+        let mut color = before;
+        rgb_colors_interpolate_halo1(self.interpolation, lower, upper, value, &mut color);
+        if now.made_by_effect {
+            return color;
+        }
+        let change = now.change_color.unwrap_or([1.0; 3]);
+        if lower_own <= UNSET && upper_own <= UNSET {
+            return std::array::from_fn(|channel| color[channel] * change[channel]);
+        }
+        let own = lerp(lower_own, upper_own, value);
+        std::array::from_fn(|channel| color[channel] * own + change[channel] * (1.0 - own))
+    }
+
+    /// What its lens flare takes from it `now`: its color and its value, which
+    /// the flare's own brightness and radius go by. None while it is black or
+    /// gone; a flare needs no `dynamic` light. `before`: see [`Self::lit_after`].
+    pub fn flare_glow(&self, now: &CarriedNow<'_>, before: [f32; 3]) -> Option<([f32; 3], f32)> {
+        let value = self.value(now)?;
+        let color = self.color(now, value, before);
+        (color != [0.0; 3]).then_some((color, value))
+    }
+
+    /// It as it shines `now`, made this moment.
+    #[cfg(test)]
+    pub(crate) fn lit(&self, now: &CarriedNow<'_>) -> Option<CeLitLight> {
+        self.lit_after(now, None)
+    }
+
+    /// It as it shines `now`, `before` being itself in the frame before. None
+    /// while it is black, has no radius or is gone, and for one that is not
+    /// `dynamic` unless an effect made it: `light_new_unattached` sets the flag
+    /// whatever the tag says.
+    pub(crate) fn lit_after(&self, now: &CarriedNow<'_>, before: Option<&CeLitLight>) -> Option<CeLitLight> {
+        if !self.dynamic && !now.made_by_effect {
             return None;
         }
-        let (position, forward) = self.posed(bones);
-        let radius = flare.occlusion_radius;
-        let offset = match flare.occlusion_offset {
-            CeOcclusionOffset::TowardViewer => view.forward.map(|axis| -axis * radius),
-            CeOcclusionOffset::MarkerForward => {
-                forward.map(|axis| axis * radius * std::f32::consts::SQRT_2)
-            }
-            CeOcclusionOffset::None => [0.0; 3],
-        };
-        Some(FlareSprite {
-            center: std::array::from_fn(|axis| position[axis] + offset[axis]),
-            extent: [radius; 2],
-            rotation: 0.0,
-            color: [0.0; 3],
-            alpha: 0.0,
-            image: 0,
-            highlight: None,
-            tint: None,
-            depth_tested: false,
-        })
-    }
-
-    pub fn color(&self, value: f32, change_colors: &[[f32; 3]; 4]) -> [f32; 3] {
-        let change = self
-            .change_color
-            .map_or([1.0; 3], |index| change_colors[index]);
-        self.held.frame([value, change[0], change[1], change[2]], |mut held| {
-            // `rgb_colors_interpolate`, for a light `light_new_unattached`
-            // made: into the light's colour, kept at a hue of exactly 1.
-            if self.fixed.is_some() {
-                rgb_colors_interpolate_halo1(self.interpolation, rgb_of(self.lower), rgb_of(self.upper), value, &mut held);
-                return held;
-            }
-            light_color(self.interpolation, self.lower, self.upper, change, value, held)
-        })
-    }
-
-    /// `rasterizer_set_model_lighting_point_light`, in the form
-    /// [`crate::render::render_globals_dx9::CE_POINT_LIGHT_ROWS`] takes.
-    pub fn point_rows(
-        &self,
-        outputs: &[f32; 4],
-        change_colors: &[[f32; 3]; 4],
-        bones: Option<&[[f32; 4]]>,
-    ) -> Option<([[f32; 4]; 3], f32)> {
-        if !self.dynamic {
-            return None;
-        }
-        let value = self.value(outputs);
-        let color = self.color(value, change_colors);
-        let radius = self.radius * lerp(self.radius_bounds[0], self.radius_bounds[1], value);
+        let value = self.value(now)?;
+        let color = self.color(now, value, before.map_or([0.0; 3], |before| before.color));
+        let [low, high] = self.radius_modifier;
+        let radius = self.radius * lerp(low, high, value);
         if color == [0.0; 3] || radius <= 0.0 {
             return None;
         }
-        let (position, forward) = self.posed(bones);
-        let (a, b) = match self.cone {
-            Some([falloff, cutoff]) if falloff != cutoff => {
-                let a = 1.0 / (falloff - cutoff);
-                (a, -cutoff * a)
-            }
-            _ => (0.0, 1.0),
-        };
-        let [x, y, z] = position;
-        let [i, j, k] = forward;
-        let [red, green, blue] = color;
-        Some((
-            [
-                [x, y, z, 1.0 / (radius * radius)],
-                [i, j, k, a],
-                [red, green, blue, b],
-            ],
+        let [position, forward, up] = place_of(now);
+        Some(CeLitLight {
+            position,
+            forward,
+            up,
             radius,
-        ))
+            color,
+            gel: self.gel.clone(),
+            gel_frame: now.time as f32,
+            angles: [self.falloff_angle, self.cutoff_angle],
+        })
     }
 
-    /// `rasterizer_lens_flares_draw` (MCC tag_test `0x839E40`), for one light
-    /// of `lights_preprocess_scene`, from the one flare reader
-    /// ([`CeFlareTag`]): each reflection's colour by [`reflection_color`]
-    /// (the game's tint test and animated bounds, `ida_q_halo1.md` §2), its
-    /// tint factor handed on in [`FlareSprite::tint`] for the sprite's
-    /// `rgb = t⁶ · tint + c · t`.
-    pub fn sprites(
-        &self,
-        outputs: &[f32; 4],
-        change_colors: &[[f32; 3]; 4],
-        bones: Option<&[[f32; 4]]>,
-        view: &ViewFrame,
-        time: f32,
-        occlusion: f32,
-    ) -> Vec<FlareSprite> {
-        let Some(flare) = self.flare.as_deref().filter(|flare| !flare.first_person_only) else {
-            return Vec::new();
-        };
-        let marker_scale = if flare.scale_by_marker {
-            self.marker_scale
-        } else {
-            1.0
-        };
-        let value = self.value(outputs);
-        let color = self.color(value, change_colors);
-        if color == [0.0; 3] {
-            return Vec::new();
+    /// The gel's frame for `lit`, a light of this tag: `[forward, side, up]`
+    /// turned by the tag's three functions (MCC `0x847FA0`). The specular pass
+    /// takes the light's own axes instead.
+    pub fn gel_basis(&self, lit: &CeLitLight) -> [[f32; 3]; 3] {
+        let turned = |(function, period): (PeriodicFunction, f32)| periodic_evaluate(function, f64::from(lit.gel_frame) / f64::from(period));
+        halo1_gel_basis(lit.forward, lit.up, turned(self.yaw), turned(self.pitch), turned(self.roll))
+    }
+
+    /// The largest sphere it is looked for with from its place `now`
+    /// (`sub_7F9880`): all its radius can come to, twice that where it has a
+    /// specular light, or the sphere its flare alone is seen from.
+    pub(crate) fn reach(&self, now: &CarriedNow<'_>) -> BoundingSphere {
+        let [position, forward, _] = place_of(now);
+        let [low, high] = self.radius_modifier;
+        let specular = if self.no_specular { 1.0 } else { HALO1_SPECULAR_RADIUS_SCALE };
+        let reach = self.radius * low.max(high).max(0.0) * specular;
+        if self.flare_only_radius > reach {
+            return BoundingSphere { center: position, radius: self.flare_only_radius };
         }
-        let (position, forward) = self.posed(bones);
-        let to_light: [f32; 3] = std::array::from_fn(|axis| position[axis] - view.eye[axis]);
-        let distance = dot(to_light, view.forward);
-        let length = dot(to_light, to_light).sqrt().max(0.0001);
-        let toward = to_light.map(|value| value / length);
-        // The axis runs through the light and the screen's center.
-        let mirror: [f32; 3] =
-            std::array::from_fn(|axis| (view.forward[axis] * distance - to_light[axis]) * 2.0);
-        let fade = if flare.far_fade > 0.0 {
-            ((distance - flare.far_fade) / (flare.near_fade - flare.far_fade)).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        let (falloff, cutoff) = (flare.cos_falloff, flare.cos_cutoff);
-        let slope = if falloff == cutoff {
-            0.0
-        } else {
-            1.0 / (falloff - cutoff)
-        };
-        let offset = -cutoff * slope;
-        let scales = [
-            1.0,
-            (offset - dot(forward, view.forward) * slope).clamp(0.0, 1.0),
-            (offset - dot(forward, toward) * slope).clamp(0.0, 1.0),
-            (dot(toward, view.forward) * slope + offset).clamp(0.0, 1.0),
-        ];
-        let screen_angle = dot(to_light, view.right).atan2(dot(to_light, view.up));
-        let corona = corona_turn(flare.rotation_function, forward, to_light, &FlareCamera::of_frame(view));
-        let mut brightness = fade * occlusion;
-        let mut sprites = Vec::new();
-        // The draw's stack colour the animated reflections interpolate into
-        // ([`reflection_color`]): undefined before the first, black here.
-        let mut animated = [0.0; 3];
-        for (index, reflection) in flare.reflections.iter().enumerate() {
-            let scale = scales[reflection.brightness_scaled_by.min(3)];
-            let mut alpha = lerp(reflection.brightness[0], reflection.brightness[1], value)
-                * scale
-                * brightness;
-            // The first reflection dims the rest.
-            if index == 0 {
-                brightness = alpha;
-            }
-            if alpha <= 0.0 {
-                continue;
-            }
-            let mut radius = lerp(reflection.radius[0], reflection.radius[1], value) * marker_scale;
-            if reflection.radius_by_occlusion {
-                radius *= (occlusion + 1.0) * 0.5;
-            }
-            if reflection.radius_by_depth {
-                radius *= distance;
-            }
-            let mut rotation = reflection.rotation_offset.to_radians();
-            if index == 0 {
-                rotation += corona * flare.rotation_scale;
-            }
-            if reflection.align_with_screen_center {
-                rotation += screen_angle;
-            }
-            let stretch = if index == 0 {
-                flare.corona_scale
-            } else {
-                [1.0; 2]
-            };
-            let (color, tint, dimmed) = reflection_color(reflection, color, time, &mut animated);
-            alpha *= dimmed;
-            // A reflection whose image did not decode draws nothing, but
-            // has dimmed the rest as the game's does.
-            let Some(image) = reflection.image else { continue };
-            sprites.push(FlareSprite {
-                center: std::array::from_fn(|axis| {
-                    position[axis] + mirror[axis] * reflection.position
-                }),
-                extent: [radius * stretch[0], radius * stretch[1]],
-                rotation,
-                color,
-                alpha,
-                image,
-                highlight: None,
-                tint: Some([tint, CE_FLARE_TINT_POWER]),
-                depth_tested: false,
-            });
-        }
-        sprites
+        let (center, radius) = halo1_light_bounding_sphere(position, forward, reach, self);
+        BoundingSphere { center, radius }
     }
 
-    pub fn posed(&self, bones: Option<&[[f32; 4]]>) -> ([f32; 3], [f32; 3]) {
-        posed_on(self.node, self.position, self.forward, bones)
+    /// Whether it changes with time alone: a gel that turns.
+    pub(crate) fn animates(&self) -> bool {
+        self.gel.is_some()
+            && [self.yaw, self.pitch, self.roll].iter().any(|(function, _)| !function.is_constant())
     }
-}
-
-/// The output a light takes its value from.
-impl crate::objects::object_functions::object_functions_halo1::ReadsOutputs for CeLight {
-    fn object(&self) -> u8 {
-        self.object
-    }
-    fn outputs_read(&self) -> Vec<usize> {
-        self.primary.into_iter().collect()
-    }
-}
-
-/// The lights among `object`'s attachments, at its `markers`. `light_new`
-/// makes one per attachment: `light_reconnect_to_map` puts its light at the
-/// first slot of `object_get_marker_by_name`, read whatever the count (the
-/// origin when no marker is found), and `lights_preprocess_scene` draws its
-/// lens flare at every marker found, up to 8, none when none is.
-pub fn read_ce_lights(
-    reader: &TagLoader,
-    object: &TagFile,
-    owner: u8,
-    markers: &CeObjectMarkers,
-) -> Vec<CeLight> {
-    const MOST_FLARES: usize = 8;
-    let mut lights = Vec::new();
-    let light_group = u32::from_be_bytes(*b"ligh");
-    for (path, attachment) in attachments_of(object, light_group) {
-        let Some(template) = read_light_tag(reader, &path) else {
-            continue;
-        };
-        // `light_new`: it needs one or the other to exist.
-        if template.flare.is_none() && !template.dynamic {
-            continue;
-        }
-        let name = attachment.read_string("marker").unwrap_or_default();
-        let found = markers.get(&name, MOST_FLARES);
-        let placed = light_placements(&found, template.dynamic, template.flare.is_some());
-        lights.extend(placed.into_iter().map(|(at, dynamic, flare)| CeLight {
-            object: owner,
-            node: at.node,
-            position: at.position,
-            forward: at.forward(),
-            marker_scale: at.scale,
-            primary: function_slot_of(attachment, "primary scale"),
-            change_color: function_slot_of(attachment, "change color"),
-            dynamic,
-            flare: template.flare.clone().filter(|_| flare),
-            held: HeldLightColor::default(),
-            ..template.clone()
-        }));
-    }
-    lights
-}
-
-/// Where one light attachment draws, and what at each: its dynamic light at
-/// the first slot (`light_reconnect_to_map`), its lens flare at each marker
-/// found (`lights_preprocess_scene`). Each is a place, whether its light is
-/// there, and whether a flare is; a place with neither is left out.
-pub fn light_placements(found: &CeFound, dynamic: bool, flare: bool) -> Vec<(CeMarker, bool, bool)> {
-    let flared = found.found();
-    let first = (found.first(), dynamic, flare && !flared.is_empty());
-    std::iter::once(first)
-        .chain(flared.iter().skip(1).map(|at| (*at, false, flare)))
-        .filter(|(_, dynamic, flare)| *dynamic || *flare)
-        .collect()
 }

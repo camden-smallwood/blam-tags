@@ -1,497 +1,422 @@
-//! The gen3 games' lens flares: their flags, curves and reflections, read off the tag by each game's rules
-//! ([`FlareRules`]) into Halo 4's shape, the widest; and Halo 4's placed on an object.
+//! What a lens flare of Halo 3, ODST, Reach, Halo 4 or Halo 2 Anniversary's
+//! multiplayer draws and tests: `LensFlareEvaluateParameters` (Halo 3
+//! 0x1408357D0, ODST 0x1408C31B0, Reach 0x140B92DE0, X360 Halo 4 0x83AE9730),
+//! the draw and the occlusion square. One body for the five; what a game does
+//! its own way is in its [`FlareRules`](crate::effects::lens_flares::FlareRules).
+//!
+//! The draw places a reflection on screen: it may lock it to its flare's column
+//! or row, keep it within two distances from the flare, or draw it a second
+//! time across the flare. All of that lies in the plane at the flare's depth,
+//! so it is done here in world space.
 
-use crate::models::render_model_markers::RenderModelPreviewMarker;
-use crate::tag_files::tag_loader::TagLoader;
-use crate::bitmaps::bitmap_images::Gen3Bitmap;
-use crate::objects::object_markers::MarkerFrame;
-use crate::objects::object_attachments::{ObjectAttachment, attached, object_attachments};
-use crate::effects::lens_flares::OcclusionOffset;
-use blam_tags::bitmap::SamplerKind;
-use crate::tag_files::tag_fields::{elements, has_flag};
-use crate::effects::lens_flares_gen3::flare_attachment_markers;
-use crate::math::function_definitions::tag_function_at;
-use blam_tags::{TagFile, TagFunction, TagStruct};
-use crate::objects::object_attachments::MemoByPath;
-use crate::effects::lens_flares::CoronaRotation;
-use crate::effects::lens_flares::FlareColorCurve;
-use crate::effects::lens_flares::{FlareBounds, FlareCurve, FlarePass, FlareRules};
-use crate::effects::lens_flares::block_function;
-use crate::effects::lens_flares::image_aspect;
-use crate::effects::lens_flares::occlusion_inner_scale;
-use crate::render::render_view::ViewFrame;
-use std::sync::Arc;
+use std::f32::consts::{PI, SQRT_2};
 
-pub const SMALLEST: f32 = 1e-4;
+use blam_tags::math::periodic_functions::transition_function_evaluate;
+use blam_tags::math::real_math::{dot, plus, scaled, unit_unless_under_micro};
 
-/// `lens_flares_render`'s least visible share that draws.
-#[cfg(any(test, feature = "test-support"))]
-pub const MINIMUM_VISIBLE: f32 = 0.05;
+use crate::effects::lens_flares::{
+    FlareCamera, FlareInput, FlarePass, FlareReflection, FlareSprite, FlareSquare, LensFlareDefinition, OcclusionOffset, OcclusionSize,
+    ReflectionColor, SMALLEST, as_byte, corona_rotation, screen_angle, split_color,
+};
+use crate::game::game_clock::{TimeWrap, game_time_input};
+use crate::objects::object_functions::FunctionsAt;
 
-/// The fewest samples `lens_flares_render` counts a patch as, seen or expected.
-#[cfg(any(test, feature = "test-support"))]
-pub const FEWEST_SAMPLES: f32 = 10.0;
+/// Width plus height, in pixels, past which a square tests its inner share
+/// alone.
+const OCCLUSION_PIXELS: f32 = 600.0;
 
-/// Width plus height, in pixels, past which a patch tests its inner share alone.
-pub const OCCLUSION_PIXELS: f32 = 600.0;
-
-/// The `lens_flare` `flags` the preview reads.
-#[derive(Debug, Clone, Copy)]
-pub struct H4FlareFlags {
-    pub rotate_occlusion_box: bool,
-    pub no_occlusion_test: bool,
-    pub first_person_only: bool,
-    pub simple_occlusion_box: bool,
-    pub no_opacity_feedback: bool,
-    /// Not `don't autofade`: an effect's flare fades with its age.
-    pub autofades: bool,
+/// What a flare's distance and angle leave of its brightness: the far fade
+/// where its two distances differ, the near one nearer than its end, the cone.
+fn seen_from(flare: &LensFlareDefinition, input: &FlareInput, camera: &FlareCamera) -> f32 {
+    let to_flare = camera.to(input.position);
+    let depth = dot(camera.frame.forward, to_flare);
+    let mut brightness = 1.0;
+    let [near, far] = flare.far_fade;
+    if near != far {
+        brightness *= ((depth - far) / (near - far)).clamp(0.0, 1.0);
+    }
+    let [begin, end] = flare.near_fade;
+    if begin != end && depth < end {
+        brightness *= ((depth - begin) / (end - begin)).clamp(0.0, 1.0);
+    }
+    let to_eye = unit_unless_under_micro(to_flare.map(|axis| -axis));
+    let angle = dot(input.forward, to_eye).clamp(-1.0, 1.0).acos();
+    let [falloff, cutoff] = flare.cones;
+    brightness * flare.rules.cone.share(falloff, cutoff, angle)
 }
 
-impl H4FlareFlags {
-    fn read(root: TagStruct<'_>) -> Self {
-        let flagged = |wanted: &str| has_flag(root, "flags", wanted);
-        Self {
-            rotate_occlusion_box: flagged("rotate occlusion testing box with lens flare"),
-            no_occlusion_test: flagged("no occlusion test"),
-            first_person_only: flagged("only render in first person"),
-            simple_occlusion_box: flagged("use simple occlusion box test"),
-            no_opacity_feedback: flagged("no reflection opacity feedback"),
-            autofades: !flagged("don't autofade"),
+pub(crate) fn accepts(flare: &LensFlareDefinition, input: &FlareInput, camera: &FlareCamera) -> bool {
+    input.scale > 0.0 && !flare.reflections.is_empty() && seen_from(flare, input, camera) > 0.0
+}
+
+/// A reflection's radius and brightness before what is seen of the flare
+/// touches them.
+struct Lit {
+    /// What its curves read: the flare's scale, less where its place on screen
+    /// says so.
+    input: f32,
+    brightness: f32,
+    radius: f32,
+}
+
+/// `center` is the flare's place on screen, `scale` its scale. None for a
+/// reflection that is dark or has no size.
+fn lit(reflection: &FlareReflection, center: [f32; 2], scale: f32, light_scale: f32) -> Option<Lit> {
+    let mut input = scale;
+    if reflection.flags.proximity_input {
+        let from_center = center[0].hypot(center[1]);
+        input *= ((SQRT_2 - from_center) / SQRT_2).clamp(0.0, 1.0);
+    }
+    let brightness = reflection.brightness.evaluate(input, 0.0);
+    let radius = reflection.radius.evaluate(input, 0.0) * light_scale;
+    (brightness > 0.0 && radius > 0.0).then_some(Lit { input, brightness, radius })
+}
+
+/// The flare's sprites. `functions`: those its color curves may read; none for
+/// a flare that is no attachment.
+pub(crate) fn sprites(
+    flare: &LensFlareDefinition,
+    input: &FlareInput,
+    functions: Option<FunctionsAt<'_>>,
+    camera: &FlareCamera,
+    time: f64,
+    share: f32,
+    out: &mut Vec<FlareSprite>,
+) {
+    let Some((center, _)) = camera.on_screen(input.position) else {
+        return;
+    };
+    let clock = game_time_input(TimeWrap::Seconds7200, time);
+    let clocks = [clock, input.age];
+    let mut brightness = seen_from(flare, input, camera);
+    for (function, at) in flare.brightness.iter().zip(clocks) {
+        if let Some(function) = function {
+            brightness *= function.evaluate(at, 0.0);
         }
     }
-}
-
-/// A reflection's `flags` the preview reads.
-#[derive(Debug, Clone, Copy)]
-pub struct H4ReflectionFlags {
-    pub rotate_from_center: bool,
-    pub radius_by_distance: bool,
-    pub radius_by_occlusion: bool,
-    pub ignore_external_color: bool,
-    pub lock_x: bool,
-    pub lock_y: bool,
-    pub proximity_input: bool,
-    pub mirror: bool,
-    pub flip_u: bool,
-    pub flip_v: bool,
-}
-
-impl H4ReflectionFlags {
-    fn read(reflection: TagStruct<'_>) -> Self {
-        let flagged = |wanted: &str| has_flag(reflection, "flags", wanted);
-        Self {
-            rotate_from_center: flagged("rotate from center of screen"),
-            radius_by_distance: flagged("radius scaled by distance"),
-            radius_by_occlusion: flagged("radius scaled by occlusion factor"),
-            ignore_external_color: flagged("ignore external color"),
-            lock_x: flagged("lock to flare X"),
-            lock_y: flagged("lock to flare Y"),
-            proximity_input: flagged("proximity to center as function input"),
-            mirror: flagged("mirror across flare"),
-            flip_u: flagged("flip U coordinate"),
-            flip_v: flagged("flip V coordinate"),
+    if brightness <= 0.0 {
+        return;
+    }
+    let (color, scale) = split_color(input.color, input.scale);
+    // The submit packs the color into bytes that drop the fraction (Halo 4
+    // 0x1404FB5E0, Halo 2 Anniversary 0x1404F9770).
+    let external = color.map(as_byte);
+    let mut turn = corona_rotation(flare, input.position, input.forward, &camera.frame);
+    for (function, at) in flare.turn.iter().zip(clocks) {
+        if let Some(function) = function {
+            turn += PI * function.evaluate(at, 0.0);
         }
     }
-}
-
-/// One of a flare's `reflections` (148 bytes at run time).
-#[derive(Debug, Clone)]
-pub struct H4Reflection {
-    pub flags: H4ReflectionFlags,
-    pub pass: FlarePass,
-    /// Into the flare's images.
-    pub image: usize,
-    /// `lens_flare_get_bitmap_aspect_ratio`.
-    pub aspect: [f32; 2],
-    /// Degrees.
-    pub rotation_offset: f32,
-    pub axis_offset: f32,
-    pub offset_bounds: [f32; 2],
-    pub radius: FlareCurve,
-    /// Its width's and its height's share of the radius.
-    pub scale: [FlareCurve; 2],
-    pub brightness: FlareCurve,
-    pub color: H4ReflectionColor,
-    pub modulation: f32,
-    pub tint_power: f32,
-}
-
-#[derive(Debug, Clone)]
-pub enum H4ReflectionColor {
-    Curve(Arc<TagFunction>),
-    /// A Reach-era tag's constant, where it has no curve.
-    Constant([f32; 3]),
-}
-
-/// A `lens_flare` tag, by field name: the kits hold several reflection
-/// layouts. Halo 3's, ODST's and Reach's are read into it too, each by its
-/// own [`FlareRules`].
-#[derive(Debug, Clone)]
-pub struct H4LensFlare {
-    pub rules: &'static FlareRules,
-    pub flags: H4FlareFlags,
-    /// Radians.
-    pub falloff: f32,
-    pub cutoff: f32,
-    pub near_fade: [f32; 2],
-    /// `near fade distance`, `far fade distance`.
-    pub far_fade: [f32; 2],
-    /// The reflection the occlusion patch is sized by, as an index into
-    /// the reflections kept; `None` when the tag's own was left out.
-    pub occlusion_reflection: Option<usize>,
-    pub occlusion_offset: f32,
-    pub offset_direction: OcclusionOffset,
-    pub inner_scale: f32,
-    pub falloff_function: u8,
-    pub rotation_function: CoronaRotation,
-    pub rotation_scale: f32,
-    pub time_brightness: Option<Arc<TagFunction>>,
-    pub age_brightness: Option<Arc<TagFunction>>,
-    pub time_rotation: Option<Arc<TagFunction>>,
-    pub age_rotation: Option<Arc<TagFunction>>,
-    pub time_color: Option<FlareColorCurve>,
-    pub age_color: Option<FlareColorCurve>,
-    pub reflections: Vec<H4Reflection>,
-    /// Each reflection's bitmap image, by `image`; none for a flare whose
-    /// caller keeps its maps itself ([`H4LensFlare::read`]).
-    pub images: Vec<Gen3Bitmap>,
-}
-
-/// The kept reflection a tag reflection index names: a negative index is the
-/// first, one past the tag's reflections stays past them (the draw then takes
-/// the last, as the game does), and one that was left out names none.
-pub fn kept_reflection(kept: &[Option<usize>], index: i128) -> Option<usize> {
-    let index = usize::try_from(index.max(0)).unwrap_or(usize::MAX);
-    match kept.get(index) {
-        Some(place) => *place,
-        None => Some(usize::MAX),
-    }
-}
-
-/// The curves one reflection draws by.
-struct ReflectionCurves {
-    radius: FlareCurve,
-    scale: [FlareCurve; 2],
-    brightness: FlareCurve,
-    /// They are the tag's bounds: Halo 3's legacy pass and ODST's draw them.
-    by_bounds: bool,
-}
-
-impl ReflectionCurves {
-    /// None for a reflection that lacks a curve its game reads.
-    fn read(reflection: TagStruct<'_>, rules: &FlareRules) -> Option<Self> {
-        let whole = || FlareCurve::Bounds([1.0; 2]);
-        let radius = reflection.read_real_bounds("radius");
-        let brightness = reflection.read_fraction_bounds("brightness");
-        let (radius, brightness) = ([radius.lower, radius.upper], [brightness.lower, brightness.upper]);
-        let any_set = radius.iter().chain(&brightness).any(|bound| *bound != 0.0);
-        let brightness = match rules.bounds {
-            FlareBounds::Only => Some(FlareCurve::Fraction(brightness)),
-            // The upgrade clamps each bound, not the value between them.
-            FlareBounds::BeforeCurves if any_set => Some(FlareCurve::Bounds(brightness.map(|bound| bound.clamp(0.0, 1.0)))),
-            FlareBounds::BeforeCurves | FlareBounds::Unread => None,
-        };
-        if let Some(brightness) = brightness {
-            return Some(Self { radius: FlareCurve::Bounds(radius), scale: [whole(), whole()], brightness, by_bounds: true });
+    let mut tint = [1.0; 3];
+    for (curve, at) in flare.color.iter().zip(clocks) {
+        if let Some(curve) = curve {
+            let color = curve.at(at, functions);
+            tint = std::array::from_fn(|channel| tint[channel] * color[channel]);
         }
-        let curve = |name: &str| reflection_function(reflection, name).map(FlareCurve::Function);
-        let stretch = |name: &str| if rules.stretch_curves { curve(name) } else { Some(whole()) };
-        Some(Self {
-            radius: curve("radius curve")?,
-            scale: [stretch("scale curve X")?, stretch("scale curve Y")?],
-            brightness: curve("brightness curve")?,
-            by_bounds: false,
-        })
     }
-}
-
-/// The function of a reflection's curve `name`.
-fn reflection_function(reflection: TagStruct<'_>, name: &str) -> Option<Arc<TagFunction>> {
-    tag_function_at(&reflection.descend(name)?, "function").map(Arc::new)
-}
-
-/// `path`'s flare by the rules of the reader's game, its maps decoded; none
-/// for one that cannot be read or has nothing to draw.
-pub fn read_h4_lens_flare(reader: &TagLoader, path: &str) -> Option<H4LensFlare> {
-    let tag = reader.load(path, "lens_flare", *b"lens").ok()?;
-    let mut images: Vec<(String, i16, Gen3Bitmap)> = Vec::new();
-    let mut flare = H4LensFlare::read(tag.root(), FlareRules::of_game(reader.game()), &mut |path, index| {
-        let known = images.iter().position(|(known, at, _)| known == path && *at == index);
-        let image = match known {
-            Some(image) => image,
-            None => {
-                images.push((path.to_owned(), index, reader.read_gen3_bitmap(path, index, SamplerKind::Texture2D)?));
-                images.len() - 1
-            }
-        };
-        Some((image, image_aspect(&images[image].2.0)))
-    })?;
-    flare.images = images.into_iter().map(|(_, _, image)| image).collect();
-    Some(flare)
-}
-
-/// Gives a reflection's bitmap and image index its place among the caller's
-/// maps and its aspect; none where the caller knows no such map.
-pub type ImageOf<'a> = dyn FnMut(&str, i16) -> Option<(usize, [f32; 2])> + 'a;
-
-impl H4LensFlare {
-    /// A `lens_flare` tag's root by `rules`, with no images. `image_of` gives
-    /// each reflection's bitmap and image index its place among the caller's
-    /// maps and its aspect; a reflection it knows no map for is left out.
-    /// None with no reflection left.
-    pub fn read(
-        root: TagStruct<'_>,
-        rules: &'static FlareRules,
-        image_of: &mut ImageOf<'_>,
-    ) -> Option<Self> {
-        let real = |name: &str| root.read_real(name).unwrap_or(0.0);
-        let own_bitmap = |holder: TagStruct<'_>, field: &str| {
-            holder.read_tag_ref_path(field).filter(|path| !path.is_empty())
-        };
-        let bitmap = own_bitmap(root, "bitmap");
-        let mut reflections = Vec::new();
-        // Each tag reflection's place among those kept, so the tag's occlusion
-        // index still names the reflection it meant once some are left out.
-        let mut kept: Vec<Option<usize>> = Vec::new();
-        for reflection in elements(root, "reflections") {
-            if !rules.every_reflection && !kept.is_empty() {
-                break;
-            }
-            // Gone before the occlusion index is read (H3 Sapien 0x1405C8070).
-            if rules.drops_disabled && has_flag(reflection, "flags", "disabled for debugging") {
-                continue;
-            }
-            let asks_for_legacy = has_flag(reflection, "flags", "use legacy H3 flares system");
-            kept.push(None);
-            let override_map = rules.bitmap_override.and_then(|field| own_bitmap(reflection, field));
-            let Some(path) = override_map.or_else(|| bitmap.clone()) else {
-                continue;
+    let to_flare = camera.to(input.position);
+    let depth = dot(camera.frame.forward, to_flare);
+    let axis = camera.axis_from(input.position);
+    let mut opacity = share;
+    let count = if flare.rules.every_reflection { flare.reflections.len() } else { 1 };
+    for (at, reflection) in flare.reflections.iter().take(count).enumerate() {
+        // Each reflection eases the opacity of the one before it, the first
+        // the share that is seen.
+        if share < 1.0 {
+            let steps = if flare.flags.no_opacity_feedback {
+                opacity = share;
+                1
+            } else {
+                flare.rules.transitions
             };
-            // The curves first, so a reflection left out for want of one leaves
-            // no bitmap behind that nothing draws.
-            let Some(curves) = ReflectionCurves::read(reflection, rules) else {
-                continue;
-            };
-            let Ok(index) = i16::try_from(reflection.read_int_any("bitmap index").unwrap_or(0)) else {
-                continue;
-            };
-            let Some((image, aspect)) = image_of(&path, index) else {
-                continue;
-            };
-            let color = match reflection_function(reflection, "color curve") {
-                Some(curve) => H4ReflectionColor::Curve(curve),
-                None => {
-                    let color = reflection.read_rgb("color");
-                    H4ReflectionColor::Constant([color.red, color.green, color.blue])
-                }
-            };
-            let bounds = reflection.read_real_bounds("offset bounds");
-            let mut flags = H4ReflectionFlags::read(reflection);
-            flags.proximity_input &= !curves.by_bounds;
-            let legacy = asks_for_legacy || curves.by_bounds;
-            let tint_power = reflection.read_real("tint power").unwrap_or(0.0);
-            reflections.push(H4Reflection {
-                flags,
-                pass: if legacy { FlarePass::Legacy } else { rules.pass },
-                image,
-                aspect,
-                rotation_offset: reflection.read_real("rotation offset").unwrap_or(0.0),
-                axis_offset: reflection.read_real("axis offset").unwrap_or(0.0),
-                offset_bounds: [bounds.lower, bounds.upper],
-                radius: curves.radius,
-                scale: curves.scale,
-                brightness: curves.brightness,
-                color,
-                modulation: reflection.read_real("modulation factor").unwrap_or(0.0),
-                tint_power: rules.default_tint_power.filter(|_| tint_power <= SMALLEST).unwrap_or(tint_power),
-            });
-            if let Some(place) = kept.last_mut() {
-                *place = Some(reflections.len() - 1);
-            }
+            opacity = (0..steps).fold(opacity, |opacity, _| transition_function_evaluate(flare.falloff, opacity));
         }
-        if reflections.is_empty() {
-            return None;
-        }
-        // Halo 3 and ODST name the inner share, the others store it.
-        let inner_scale = match root.read_enum_option("occlusion inner radius scale") {
-            Some(_) => occlusion_inner_scale(root).unwrap_or(1.0),
-            None => real("occlusion inner radius scale"),
-        };
-        Some(Self {
-            rules,
-            flags: H4FlareFlags::read(root),
-            falloff: real("falloff angle"),
-            cutoff: real("cutoff angle"),
-            near_fade: [
-                real("near fade begin distance"),
-                real("near fade end distance"),
-            ],
-            far_fade: [real("near fade distance"), real("far fade distance")],
-            occlusion_reflection: kept_reflection(
-                &kept,
-                root.read_int_any("occlusion reflection index").unwrap_or(0),
-            ),
-            occlusion_offset: real("occlusion offset distance"),
-            offset_direction: OcclusionOffset::read(root, OcclusionOffset::TowardViewer),
-            inner_scale,
-            falloff_function: root
-                .read_int_any("falloff function")
-                .and_then(|at| u8::try_from(at).ok())
-                .unwrap_or(0),
-            rotation_function: CoronaRotation::read(root),
-            rotation_scale: real("rotation function scale"),
-            time_brightness: block_function(root, "time brightness"),
-            age_brightness: block_function(root, "age brightness"),
-            time_rotation: block_function(root, "time rotation"),
-            age_rotation: block_function(root, "age rotation"),
-            time_color: FlareColorCurve::read(root, "time color"),
-            age_color: FlareColorCurve::read(root, "age color"),
-            reflections,
-            images: Vec::new(),
-        })
-    }
-}
-
-/// A flare at a marker of the object it is attached to.
-#[derive(Debug, Clone)]
-pub struct H4FlareAt {
-    pub object: u8,
-    pub node: usize,
-    pub position: [f32; 3],
-    pub forward: [f32; 3],
-    pub only_under: Option<(String, String)>,
-    pub scale_by: String,
-    pub secondary_by: String,
-    pub change_color: Option<usize>,
-    pub flare: Arc<H4LensFlare>,
-}
-
-/// A point's normalized device x and y and the projection's scale there, or none
-/// behind the eye.
-pub type Projection<'a> = &'a dyn Fn([f32; 3]) -> Option<([f32; 2], [f32; 2])>;
-
-/// The camera, as the flares read it.
-pub struct H4FlareView<'a> {
-    pub eye: [f32; 3],
-    pub forward: [f32; 3],
-    pub right: [f32; 3],
-    pub up: [f32; 3],
-    pub viewport: [f32; 2],
-    /// A point's normalized device x and y, and the projection's x and y
-    /// scale there (`P[0][0]`, `P[1][1]` for a point at its depth), or none
-    /// behind the eye.
-    pub project: Projection<'a>,
-}
-
-impl H4FlareView<'_> {
-    /// The eye and its axes, without the viewport and projection.
-    pub fn frame(&self) -> ViewFrame {
-        ViewFrame {
-            eye: self.eye,
-            forward: self.forward,
-            right: self.right,
-            up: self.up,
-        }
-    }
-}
-
-/// `lens_flare_render_occlusion`'s world quad, and how many samples it would
-/// pass seen whole.
-#[derive(Debug, Clone, PartialEq)]
-pub struct H4OcclusionPatch {
-    pub corners: [[f32; 3]; 4],
-    pub expected: f32,
-}
-
-/// One reflection's draw: explicit 46's constants.
-#[derive(Debug, Clone, PartialEq)]
-pub struct H4FlareDraw {
-    pub image: usize,
-    pub pass: FlarePass,
-    /// `centerRotation`, `flareScale`, `flareOrigin_offsetBounds`,
-    /// `transformedAxes`.
-    pub center_rotation: [f32; 4],
-    pub scale: [f32; 4],
-    pub origin_bounds: [f32; 4],
-    pub axes: [f32; 4],
-    pub mirror: bool,
-    /// `modulationFactor`, `tintColor`.
-    pub modulation: [f32; 4],
-    pub tint: [f32; 4],
-    pub flip: [bool; 2],
-}
-
-/// What OF-H4's GPU resolve needs of a flare's occlusion: its falloff
-/// transition, whether each reflection eases the last one's opacity, how
-/// many times it runs between two, and whether the flare tests at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct H4OcclusionRule {
-    pub falloff_function: u8,
-    pub feedback: bool,
-    pub transitions: u32,
-    pub tests: bool,
-}
-
-impl H4OcclusionRule {
-    /// How many times the transition runs for reflection `reflection`: each
-    /// eases the last's opacity, the first the visibility; once from the
-    /// visibility without that feedback.
-    pub fn steps(self, reflection: usize) -> u32 {
-        if self.feedback { (reflection as u32 + 1) * self.transitions } else { 1 }
-    }
-}
-
-/// One reflection's draw before its occlusion (OF-H4): its place among the
-/// flare's reflections, its draw at opacity 1, and how many times its radius
-/// is scaled by the opacity ([`FlareRules::radius_scalings`]; 0: never).
-#[derive(Debug, Clone, PartialEq)]
-pub struct H4ReflectionDraw {
-    pub reflection: usize,
-    pub draw: H4FlareDraw,
-    pub radius_scalings: u32,
-}
-
-/// An object's attached `lens_flare`s, at every marker of each name; none
-/// that draw only in first person.
-pub fn read_h4_flares(
-    reader: &TagLoader,
-    object: &TagFile,
-    owner: u8,
-    markers: &[RenderModelPreviewMarker],
-    frame: impl Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize),
-) -> Vec<H4FlareAt> {
-    let mut flares = Vec::new();
-    let lens_group = u32::from_be_bytes(*b"lens");
-    let mut read: MemoByPath<Option<Arc<H4LensFlare>>> = MemoByPath::default();
-    for attachment in object_attachments(object, &[lens_group]) {
-        let ObjectAttachment {
-            path,
-            marker: name,
-            scale_by,
-            secondary_by,
-            change_color,
-            ..
-        } = attachment;
-        let flare = read.get_or_read(&path, |path| read_h4_lens_flare(reader, path).map(Arc::new));
-        let Some(flare) = flare.filter(|flare| !flare.flags.first_person_only) else {
+        let Some(image) = reflection.image.filter(|_| opacity > SMALLEST) else {
             continue;
         };
-        for marker in flare_attachment_markers(markers, &name) {
-            let (place, node) = frame(&marker);
-            flares.push(H4FlareAt {
-                object: owner,
-                node,
-                position: place.position,
-                forward: place.axes[0],
-                only_under: marker.only_under,
-                scale_by: scale_by.clone(),
-                secondary_by: secondary_by.clone(),
-                change_color,
-                flare: Arc::clone(&flare),
-            });
+        let Some(lit) = lit(reflection, center, scale, input.light_scale) else {
+            continue;
+        };
+        let mut color = match &reflection.color {
+            ReflectionColor::Curve(curve) => {
+                let color = curve.evaluate_color(lit.input, 0.0);
+                [color.red, color.green, color.blue]
+            }
+            ReflectionColor::Constant(color) => *color,
+            // No reader of these games makes one.
+            ReflectionColor::Halo1 { .. } => continue,
+        };
+        color = std::array::from_fn(|channel| color[channel] * tint[channel]);
+        if !reflection.flags.ignore_light_color {
+            color = std::array::from_fn(|channel| color[channel] * external[channel]);
+        }
+        let mut rotation = reflection.rotation_offset + turn;
+        if reflection.flags.rotate_from_center {
+            rotation += screen_angle(to_flare, &camera.frame);
+        }
+        let mut radius = lit.radius;
+        if reflection.flags.radius_by_occlusion {
+            radius *= flare.rules.occluded_radius(opacity);
+        }
+        if reflection.flags.radius_by_distance {
+            radius *= depth;
+        }
+        // The legacy pass lays its map on its side and flips none.
+        let side = |flipped: bool| if flipped && reflection.pass == FlarePass::Upright { -1.0 } else { 1.0 };
+        let flips = [side(reflection.flags.flip_u), side(reflection.flags.flip_v)];
+        let position = plus(input.position, scaled(axis, reflection.position));
+        let Some((place, w)) = placed_on_screen(reflection, position, center, camera) else {
+            continue;
+        };
+        let on_plane = |to: [f32; 2]| on_plane(position, w, to, camera);
+        let sprite = FlareSprite {
+            center: on_plane(place),
+            extent: std::array::from_fn(|side| flips[side] * reflection.aspect[side] * reflection.scale[side].evaluate(lit.input, 0.0) * radius),
+            rotation,
+            color,
+            alpha: lit.brightness * brightness * opacity,
+            image: usize::from(image),
+            highlight: None,
+            tint: Some([1.0 - reflection.modulation, reflection.tint_power]),
+            depth_tested: false,
+            reflection: at as u16,
+        };
+        out.push(sprite);
+        if reflection.flags.mirror {
+            let across = std::array::from_fn(|side| 2.0 * center[side] - place[side]);
+            out.push(FlareSprite { center: on_plane(across), rotation: rotation + PI, ..sprite });
         }
     }
-    flares
 }
 
-attached!(H4FlareAt);
+/// Where the draw puts a reflection that lies at `position`, the flare on
+/// screen at `center`: its place there, and the clip w of the plane it is in.
+/// None behind the eye.
+fn placed_on_screen(reflection: &FlareReflection, position: [f32; 3], center: [f32; 2], camera: &FlareCamera) -> Option<([f32; 2], f32)> {
+    let (mut place, w) = camera.on_screen(position)?;
+    if reflection.flags.lock_x {
+        place[0] = center[0];
+    }
+    if reflection.flags.lock_y {
+        place[1] = center[1];
+    }
+    let [lower, upper] = reflection.offset_bounds;
+    if lower > 0.0 || upper > 0.0 {
+        let from_flare = [place[0] - center[0], place[1] - center[1]];
+        let span = from_flare[0].hypot(from_flare[1]);
+        // Two places in one have no direction to keep a distance along.
+        if span > 0.0 {
+            let kept = span.max(lower).min(upper) / span;
+            place = std::array::from_fn(|side| center[side] + from_flare[side] * kept);
+        }
+    }
+    Some((place, w))
+}
+
+/// The point that is on screen at `to`, in the plane facing the view through
+/// `position`, whose clip w is `w`.
+fn on_plane(position: [f32; 3], w: f32, to: [f32; 2], camera: &FlareCamera) -> [f32; 3] {
+    let Some((from, _)) = camera.on_screen(position) else {
+        return position;
+    };
+    let along = |side: usize, axis: [f32; 3]| {
+        let focal = camera.focal[side];
+        if focal == 0.0 { [0.0; 3] } else { scaled(axis, (to[side] - from[side]) * w / focal) }
+    };
+    plus(position, plus(along(0, camera.frame.right), along(1, camera.frame.up)))
+}
+
+/// `lens_flare_render_occlusion` (Halo 3 0x140836330, ODST 0x1408C3900, Reach
+/// 0x140B93860, Halo 4 X360 0x83AE82E0): a square as large as the occlusion
+/// reflection, or as the inner share of it, moved along the offset direction.
+/// Between the two it goes by the square's size on screen: a small flare tests
+/// the whole, one over [`OCCLUSION_PIXELS`] the inner share.
+///
+/// It is made without the clock, so a flare that only its `time brightness` has
+/// put out is still tested.
+pub(crate) fn square(flare: &LensFlareDefinition, input: &FlareInput, camera: &FlareCamera) -> Option<FlareSquare> {
+    let reflection = match flare.occlusion.size {
+        OcclusionSize::Reflection(Some(at)) => flare.reflections.get(usize::from(at)),
+        OcclusionSize::Reflection(None) | OcclusionSize::Radius(_) => None,
+    }
+    .or(flare.reflections.last())?;
+    let (center, w) = camera.on_screen(input.position)?;
+    let (_, scale) = split_color(input.color, input.scale);
+    let mut radius = lit(reflection, center, scale, input.light_scale)?.radius;
+    if reflection.flags.radius_by_occlusion {
+        radius *= flare.rules.occluded_radius(transition_function_evaluate(flare.falloff, 1.0));
+    }
+    if reflection.flags.radius_by_distance {
+        radius *= camera.depth_of(input.position);
+    }
+    let rule = flare.rules.occlusion_box;
+    // Half the sides in pixels of one with a radius of 1.
+    let half: [f32; 2] = std::array::from_fn(|side| {
+        let stretch = if rule.keeps_aspect { reflection.aspect[side] } else { 1.0 };
+        let focal = if rule.projected { camera.focal[side] } else { 1.0 };
+        0.5 * camera.size[side] * stretch * focal / w
+    });
+    let inner = flare.occlusion.inner_scale;
+    radius *= if flare.flags.simple_occlusion_box {
+        inner
+    } else {
+        let sides = 2.0 * (half[0] + half[1]) * if rule.by_own_radius { radius } else { 1.0 };
+        inner + (1.0 - inner) * (1.0 - (sides / OCCLUSION_PIXELS).clamp(0.0, 1.0))
+    };
+    if rule.capped {
+        for (half, size) in half.into_iter().zip(camera.size) {
+            if half * radius > 0.5 * size {
+                radius = 0.5 * size / half;
+            }
+        }
+    }
+    let direction = match flare.occlusion.direction {
+        OcclusionOffset::TowardViewer => unit_unless_under_micro(camera.to(input.position).map(|axis| -axis)),
+        OcclusionOffset::MarkerForward => input.forward,
+        OcclusionOffset::None => [0.0; 3],
+    };
+    let offset = match flare.occlusion.direction {
+        OcclusionOffset::None => 0.0,
+        OcclusionOffset::TowardViewer | OcclusionOffset::MarkerForward => flare.occlusion.offset,
+    };
+    Some(FlareSquare { center: plus(input.position, scaled(direction, offset)), radius, offset })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::effects::lens_flares::{FlareBox, FlareCurve, FlareOcclusion, FlareRules, ReflectionFlags, view_ahead, white_at};
+    use crate::render::render_view::View;
+
+    fn drawn(flare: &LensFlareDefinition, input: &FlareInput, share: f32) -> Vec<FlareSprite> {
+        let mut out = Vec::new();
+        flare.sprites(input, FunctionsAt::EMPTY, &view_ahead(), 0.0, share, &mut out);
+        out
+    }
+
+    fn on_screen(sprite: &FlareSprite) -> [f32; 2] {
+        FlareCamera::of(&view_ahead()).on_screen(sprite.center).unwrap().0
+    }
+
+    /// A color past 1 is divided by its brightest channel, the scale taking the
+    /// rest, and then cut to bytes that drop the fraction (0.5 is 127, not
+    /// 128).
+    #[test]
+    fn a_flares_color_is_split_and_packed_into_bytes() {
+        let growing = FlareReflection { radius: FlareCurve::Bounds([0.0, 1.0]), ..FlareReflection::bare() };
+        let flare = LensFlareDefinition::bare(&FlareRules::HALO4, vec![growing]);
+        let sprites = drawn(&flare, &FlareInput { color: [2.0, 1.0, 0.0], ..white_at([10.0, 0.0, 0.0]) }, 1.0);
+        assert_eq!(sprites[0].color, [255.0, 127.0, 0.0].map(|byte| byte / 255.0));
+        assert_eq!(sprites[0].extent, [2.0, 2.0]);
+    }
+
+    /// The reflections run along the axis through the middle of the screen, and
+    /// a flare's marker scale is in their size.
+    #[test]
+    fn reflections_run_through_the_middle_of_the_screen() {
+        let across = FlareReflection { position: 1.0, ..FlareReflection::bare() };
+        let flare = LensFlareDefinition::bare(&FlareRules::HALO3, vec![FlareReflection::bare(), across]);
+        let sprites = drawn(&flare, &FlareInput { light_scale: 7.0, ..white_at([10.0, 2.0, 1.0]) }, 1.0);
+        let [here, there] = [on_screen(&sprites[0]), on_screen(&sprites[1])];
+        assert!((here[0] + there[0]).abs() < 1e-5 && (here[1] + there[1]).abs() < 1e-5, "{here:?} {there:?}");
+        assert_eq!(sprites[0].extent, [7.0; 2]);
+    }
+
+    /// What the draw does on screen: a locked column, the nearest place an
+    /// offset may have, and a second sprite across the flare.
+    #[test]
+    fn a_reflection_is_locked_kept_off_and_mirrored_on_screen() {
+        let with = |flags, offset_bounds| {
+            let across = FlareReflection { flags, offset_bounds, position: 1.0, ..FlareReflection::bare() };
+            let flare = LensFlareDefinition::bare(&FlareRules::HALO4, vec![across]);
+            drawn(&flare, &white_at([10.0, 2.0, 1.0]), 1.0)
+        };
+        let camera = FlareCamera::of(&view_ahead());
+        let (flare, _) = camera.on_screen([10.0, 2.0, 1.0]).unwrap();
+        let close = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4;
+        let plain = ReflectionFlags::default();
+
+        let locked = with(ReflectionFlags { lock_x: true, ..plain }, [0.0; 2]);
+        assert!(close(on_screen(&locked[0]), [flare[0], -flare[1]]), "{:?}", on_screen(&locked[0]));
+
+        let kept = on_screen(&with(plain, [0.0, 0.1])[0]);
+        assert!(((kept[0] - flare[0]).hypot(kept[1] - flare[1]) - 0.1).abs() < 1e-4, "{kept:?}");
+
+        let mirrored = with(ReflectionFlags { mirror: true, ..plain }, [0.0; 2]);
+        assert_eq!(mirrored.len(), 2);
+        let middle = std::array::from_fn(|side| (on_screen(&mirrored[0])[side] + on_screen(&mirrored[1])[side]) / 2.0);
+        assert!(close(middle, flare), "{middle:?}");
+        assert_eq!(mirrored[1].rotation, mirrored[0].rotation + PI);
+    }
+
+    /// The share seen dims each reflection once more than the one before it:
+    /// twice a step in Halo 3, once in Halo 4, and all alike without feedback.
+    #[test]
+    fn each_reflection_eases_the_last_ones_opacity() {
+        // `late`: below the opacity everywhere between 0 and 1.
+        let falloff = 3;
+        let alphas = |rules, no_opacity_feedback| {
+            let mut flare = LensFlareDefinition { falloff, ..LensFlareDefinition::bare(rules, vec![FlareReflection::bare(); 2]) };
+            flare.flags.no_opacity_feedback = no_opacity_feedback;
+            drawn(&flare, &white_at([10.0, 0.0, 0.0]), 0.9).iter().map(|sprite| sprite.alpha).collect::<Vec<_>>()
+        };
+        let eased = |times: usize| (0..times).fold(0.9, |opacity, _| transition_function_evaluate(falloff, opacity));
+        assert!(eased(1) < 0.9);
+        assert_eq!(alphas(&FlareRules::HALO3, false), [eased(2), eased(4)]);
+        assert_eq!(alphas(&FlareRules::HALO4, false), [eased(1), eased(2)]);
+        assert_eq!(alphas(&FlareRules::HALO4, true), [eased(1), eased(1)]);
+    }
+
+    /// Halo 3 0x140836BB0: small on screen a flare tests its whole radius, over
+    /// 600 pixels the inner share alone. Reach measures it with the
+    /// projection's scale, ODST always tests the inner share.
+    #[test]
+    fn a_large_flare_tests_its_inner_square() {
+        static BY_SCREEN: FlareRules =
+            FlareRules { occlusion_box: FlareBox { projected: true, ..FlareRules::HALO3.occlusion_box }, ..FlareRules::HALO3 };
+        let radius = |rules, position| {
+            let mut flare = LensFlareDefinition::bare(rules, vec![FlareReflection::bare()]);
+            flare.flags.simple_occlusion_box = rules.occlusion_box.always_simple;
+            flare.occlusion = FlareOcclusion { inner_scale: 0.25, ..flare.occlusion };
+            flare.patches(&white_at(position), &view_ahead())[0].unwrap().radius
+        };
+        // 320 + 240 pixels over the distance, twice.
+        let share = |sides: f32| 0.25 + 0.75 * (1.0 - (sides / 600.0).min(1.0));
+        assert!((radius(&FlareRules::HALO3, [10.0, 0.0, 0.0]) - share(112.0)).abs() < 1e-4);
+        assert!((radius(&FlareRules::HALO3, [1.5, 0.0, 0.0]) - 0.25).abs() < 1e-4);
+        assert!((radius(&FlareRules::ODST, [10.0, 0.0, 0.0]) - 0.25).abs() < 1e-4);
+        assert!(radius(&BY_SCREEN, [10.0, 0.0, 0.0]) < share(112.0));
+    }
+
+    /// The square lies the offset away from the flare, and there is none for a
+    /// flare that takes no test or is behind the eye.
+    #[test]
+    fn the_square_moves_by_its_offset() {
+        let mut flare = LensFlareDefinition::bare(&FlareRules::HALO3, vec![FlareReflection::bare()]);
+        flare.occlusion.offset = 2.0;
+        let ahead = |flare: &LensFlareDefinition, x| flare.patches(&white_at([x, 0.0, 0.0]), &view_ahead())[0];
+        let center = |flare: &LensFlareDefinition| ahead(flare, 10.0).unwrap().center;
+        assert_eq!(center(&flare), [10.0, 0.0, 0.0]);
+        for direction in [OcclusionOffset::TowardViewer, OcclusionOffset::MarkerForward] {
+            flare.occlusion.direction = direction;
+            assert_eq!(center(&flare), [8.0, 0.0, 0.0], "{direction:?}");
+        }
+        assert_eq!(ahead(&flare, -10.0), None);
+        flare.flags.no_occlusion_test = true;
+        assert_eq!(ahead(&flare, 10.0), None);
+    }
+
+    /// The two distance fades and the cone refuse a flare whole.
+    #[test]
+    fn a_flare_past_its_limits_is_refused() {
+        let accepts = |flare: &LensFlareDefinition, view: &View| flare.accepts(&white_at([10.0, 0.0, 0.0]), view);
+        let bare = LensFlareDefinition::bare(&FlareRules::HALO4, vec![FlareReflection::bare()]);
+        let view = view_ahead();
+        assert!(accepts(&bare, &view));
+        assert!(!accepts(&LensFlareDefinition { far_fade: [2.0, 5.0], ..bare.clone() }, &view));
+        assert!(!accepts(&LensFlareDefinition { near_fade: [10.0, 20.0], ..bare.clone() }, &view));
+        let behind = FlareInput { forward: [1.0, 0.0, 0.0], ..white_at([10.0, 0.0, 0.0]) };
+        assert!(!LensFlareDefinition { cones: [0.5, 1.0], ..bare.clone() }.accepts(&behind, &view));
+        assert!(!bare.accepts(&FlareInput { scale: 0.0, ..behind }, &view));
+    }
+}

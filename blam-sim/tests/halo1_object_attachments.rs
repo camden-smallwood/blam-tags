@@ -1,102 +1,154 @@
-//! W10b's kit gates: Halo CE object attachments and device inputs at rest.
+//! What Halo CE's objects carry and how they rest, over `a30` and `a10`:
 //!
-//! - Attachments (`a30`, `a10`): every created object's `light` attachments,
-//!   in order, are the lights CE-E's assembly attaches to it
-//!   (`object_attached_lights`, read separately from the same block); the
-//!   same lists paired with the next object's must disagree somewhere.
-//! - Device power: a device with no power group is 0 exactly when it is
-//!   `initially off`; a non-device has none.
-//! - Shadow casters: each caster's shadow matrix holds its own bounding
-//!   sphere centre in its receiver box, and a point 5 radii above it is not.
+//! - lights (`objects::carried`): those of an object's own definition in the
+//!   order of its tag. A `dynamic` light shines once an attachment, at the first
+//!   marker or without one at the origin (`light_reconnect_to_map`); its lens
+//!   flare stands at every marker found, up to eight (`lights_preprocess_scene`);
+//! - device power: a device without a power group has none exactly when it is
+//!   `initially off`; what is no device has no power at all;
+//! - shadow casters: a caster's shadow matrix holds its bounding sphere's center
+//!   in its receiver box, and not a point 5 radii above it.
 //!
-//! Kit root from `BLAM_TEST_HCEEK` through `blam_tags::test_kits`. Release
-//! only. Counts print.
+//! Kit from `BLAM_TEST_HCEEK`; without it the tests pass over.
 
-use blam_sim::objects::object_attachments_halo1::{Halo1ShadowMatrix, halo1_device_power, halo1_object_attachments};
-use blam_sim::objects::object_placement::CreationOptions;
-use blam_sim::render::render_objects_static_lighting::placement_bounding_sphere;
-use blam_sim::scenario::scenario_level_assembly_halo1::halo1_level_assembly;
-use blam_sim::scenario::scenario_zone_state::level_load;
-use blam_sim::tag_files::BackendTags;
+mod visibility_common;
+
+use blam_sim::objects::carried::{CarriedThings, carried};
+use blam_sim::objects::light_definitions::LightDefinition;
+use blam_sim::objects::object_attachments::CarriedSource;
+use blam_sim::objects::object_attachments_halo1::Halo1ShadowMatrix;
+use blam_sim::objects::object_placement::ObjectOrigin;
+use blam_sim::objects::object_states::ObjectLight;
 use blam_tags::game::GameId;
-use blam_tags::test_kits::{definitions_root, kit_tags};
+use std::collections::BTreeMap;
+use visibility_common::{kit, loaded_level};
 
-fn kit() -> Option<BackendTags> {
-    let tags = kit_tags("BLAM_TEST_HCEEK")?;
-    Some(BackendTags::kit_folder(GameId::HaloCe, tags, definitions_root()))
+const LEVELS: [&str; 2] = [r"levels\a30\a30", r"levels\a10\a10"];
+
+/// The most markers of one name a light is hung at.
+const MOST_MARKERS: usize = 8;
+
+/// How many lights an attachment hangs up, and how many of them shine.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HungUp {
+    lights: usize,
+    shining: usize,
 }
 
 #[test]
-fn attachments_agree_with_the_assembly_lights() {
-    let Some(kit) = kit() else {
-        eprintln!("BLAM_TEST_HCEEK not set: skipped");
-        return;
-    };
-    for path in ["levels\\a30\\a30", "levels\\a10\\a10"] {
-        let level = level_load(&kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
-        let assembly = halo1_level_assembly(&level, &kit);
-        let mut warnings = Vec::new();
-        let attachments = halo1_object_attachments(&level, &kit, &mut warnings);
-        assert_eq!(attachments.len(), level.objects.len());
-        let lights_of = |i: usize| -> Vec<String> {
-            attachments[i].iter().filter(|a| a.tag.group == Some(u32::from_be_bytes(*b"ligh"))).map(|a| format!("{}@{}", a.tag.path.to_ascii_lowercase(), a.marker)).collect()
-        };
-        let assembled_of = |i: usize| -> Vec<String> {
-            assembly.object_attached_lights[i].iter().map(|a| format!("{}@{}", assembly.lights[a.light].tag.path.to_ascii_lowercase(), a.marker)).collect()
-        };
-        let total: usize = attachments.iter().map(Vec::len).sum();
-        let lit = (0..level.objects.len()).filter(|&i| !lights_of(i).is_empty()).count();
-        let mut groups: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-        for a in attachments.iter().flatten() {
-            *groups.entry(blam_sim::tag_files::reference_group_name(&a.tag).to_owned()).or_default() += 1;
+fn objects_carry_the_lights_of_their_tags() {
+    let Some(kit) = kit(GameId::HaloCe) else { return };
+    let tags = kit.tags();
+    for path in LEVELS {
+        let level = loaded_level(&tags, path, None);
+        let things = carried(&level.objects, &tags);
+        // By object and attachment.
+        let mut hung: BTreeMap<(u32, u16), HungUp> = BTreeMap::new();
+        let mut order = Vec::new();
+        for light in &things.lights {
+            let CarriedSource::Attachment { index } = light.source else { panic!("{path}: a light that no attachment made: {:?}", light.source) };
+            let LightDefinition::Halo1(definition) = &*light.definition else { panic!("{path}: a light of another game") };
+            let attachments = &level.objects.definition_of(light.at.object).expect("a definition").attachments;
+            let attachment = attachments.iter().find(|attachment| attachment.index == index).expect("the attachment of the light");
+            assert!(attachment.tag.path.eq_ignore_ascii_case(&definition.tag.path), "{path}: {} for {}", definition.tag.path, attachment.tag.path);
+            assert_eq!((light.scales.primary, light.scales.secondary), (attachment.primary_scale, attachment.secondary_scale), "{path}");
+            assert_eq!(light.change_color, attachment.change_color, "{path}");
+            let up = hung.entry((light.at.object.0, index)).or_default();
+            up.lights += 1;
+            up.shining += usize::from(definition.dynamic);
+            order.push((light.at.object.0, index));
         }
-        eprintln!("{path}: {} objects, {total} attachments {groups:?}, {lit} objects with lights, warnings {}", level.objects.len(), warnings.len());
-        for i in 0..level.objects.len() {
-            assert_eq!(lights_of(i), assembled_of(i), "{path}: object {i}");
-        }
-        // The control: shifted by one object, some list disagrees.
-        let shifted = (0..level.objects.len().saturating_sub(1)).any(|i| lights_of(i) != assembled_of(i + 1));
-        assert!(lit == 0 || shifted, "{path}: shifting the objects changed nothing, so the lists cannot tell objects apart");
+        assert!(order.is_sorted(), "{path}: object by object, attachment by attachment");
 
-        // Device power at rest.
-        let mut counts = [0usize; 3];
-        for o in &level.objects {
-            let p = &level.scenario.placements[o.placement as usize];
-            match (halo1_device_power(&level.scenario, p), p.device.as_ref()) {
-                (None, _) => {
-                    assert!(!p.kind.is_device(), "{path}: a device without power");
-                    counts[0] += 1;
-                }
-                (Some(power), Some(d)) => {
-                    if d.power_group.is_none() {
-                        assert_eq!(power == 0.0, d.initially_off, "{path}: placement {}", o.placement);
-                    }
-                    counts[if power == 0.0 { 1 } else { 2 }] += 1;
-                }
-                (Some(_), None) => panic!("{path}: power without device data"),
-            }
-        }
-        eprintln!("{path}: non-devices {}, devices off {}, on {}", counts[0], counts[1], counts[2]);
-
-        // Shadow casters' boxes, over each object's sphere (the
-        // definition's bounding offset and radius: Halo CE's load reads no
-        // placement bounds, so the placement's own sphere is a point).
-        let mut casters = 0;
-        for (i, o) in level.objects.iter().enumerate() {
-            let Some(light) = assembly.object_lights.get(i).filter(|l| l.casts_shadow) else { continue };
-            let (c, r) = light.sphere;
-            if r <= 0.0 {
+        let mut wanted: BTreeMap<(u32, u16), HungUp> = BTreeMap::new();
+        for (index, object) in level.objects.iter() {
+            if matches!(object.origin, ObjectOrigin::Sky { .. }) {
                 continue;
             }
-            let (_, placement_r) = placement_bounding_sphere(&level.scenario.placements[o.placement as usize]);
-            assert_eq!(placement_r, 0.0, "{path}: object {i}: no Halo CE placement carries bounds (else the sphere has two sources)");
-            let m = Halo1ShadowMatrix::new(c, r, light.lighting.shadow_vector);
-            assert!(m.box_contains(m.position), "{path}: object {i}");
-            let above = [0, 1, 2].map(|k| c[k] - light.lighting.shadow_vector[k] * 5.0 * r);
-            assert!(!m.box_contains(above), "{path}: object {i}: the box must end half a radius behind the centre");
+            let Some(definition) = level.objects.definition_of(index) else { continue };
+            for attachment in definition.attachments.iter().filter(|attachment| attachment.tag.group == Some(u32::from_be_bytes(*b"ligh"))) {
+                let light = tags.runtime::<LightDefinition>(&attachment.tag, &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+                let LightDefinition::Halo1(light) = &*light else { panic!("{path}: a light of another game") };
+                let markers = match level.objects.model_of(index) {
+                    _ if attachment.marker.is_empty() => 1,
+                    Some(model) => model.drawn_markers(&attachment.marker, &object.permutations).count().min(MOST_MARKERS),
+                    None => 0,
+                };
+                let shining = usize::from(light.dynamic);
+                let lights = if light.flare.is_some() { markers.max(shining) } else { shining };
+                if lights > 0 {
+                    wanted.insert((index.0, attachment.index), HungUp { lights, shining });
+                }
+            }
+        }
+        eprintln!("{path}: {} objects, {} lights at {} attachments", level.objects.objects.len(), things.lights.len(), wanted.len());
+        assert_eq!(hung, wanted, "{path}");
+        assert!(!wanted.is_empty(), "{path}: the level has lamps");
+    }
+}
+
+#[test]
+fn a_dynamic_light_still_hangs_on_an_owner_without_a_model() {
+    let Some(kit) = kit(GameId::HaloCe) else { return };
+    let tags = kit.tags();
+    let level = loaded_level(&tags, LEVELS[0], None);
+    let things = carried(&level.objects, &tags);
+    let light = things.lights.iter().find(|light| {
+        light.at.marker.is_some() && matches!(&*light.definition, LightDefinition::Halo1(definition) if definition.dynamic)
+    }).expect("a dynamic light with a model marker");
+    let mut objects = (*level.objects).clone();
+    objects.objects[light.at.object.at()].model = None;
+
+    let model_less = CarriedThings::of(&objects, &[light.at.object], &tags);
+    let mut same = model_less.lights.iter().filter(|other| other.source == light.source);
+    let origin = same.next().expect("an origin fallback for the dynamic light");
+    assert!(same.next().is_none());
+    assert_eq!((origin.at.object, origin.at.marker), (light.at.object, None));
+    assert!(matches!(&*origin.definition, LightDefinition::Halo1(definition) if definition.dynamic && definition.flare.is_none()));
+}
+
+#[test]
+fn devices_have_the_power_their_placement_gives() {
+    let Some(kit) = kit(GameId::HaloCe) else { return };
+    let tags = kit.tags();
+    for path in LEVELS {
+        let level = loaded_level(&tags, path, None);
+        let (mut off, mut on) = (0, 0);
+        for (index, object) in level.objects.iter() {
+            assert_eq!(object.device.is_some(), object.kind.is_device(), "{path}: object {}", index.0);
+            let (Some(device), ObjectOrigin::Placed { placement, .. }) = (object.device, object.origin) else { continue };
+            let placed = level.scenario.placements.get(placement as usize).and_then(|placement| placement.device.as_ref());
+            if let Some(placed) = placed.filter(|placed| placed.power_group.is_none()) {
+                assert_eq!(device.power == 0.0, placed.initially_off, "{path}: placement {placement}");
+            }
+            *if device.power == 0.0 { &mut off } else { &mut on } += 1;
+        }
+        eprintln!("{path}: {off} devices off, {on} on");
+        assert!(on > 0, "{path}: a door has power");
+    }
+}
+
+#[test]
+fn a_shadow_box_holds_its_caster() {
+    let Some(kit) = kit(GameId::HaloCe) else { return };
+    let tags = kit.tags();
+    for path in LEVELS {
+        let level = loaded_level(&tags, path, None);
+        let mut casters = 0;
+        for (index, object) in level.objects.iter() {
+            let ObjectLight::Halo1(light) = level.lighter.light_one(&level.objects, index, &object.transform) else { continue };
+            let (center, radius) = light.sphere;
+            if !light.casts_shadow || radius <= 0.0 {
+                continue;
+            }
+            let up = light.lighting.shadow_vector;
+            let matrix = Halo1ShadowMatrix::new(center, radius, up);
+            assert!(matrix.box_contains(matrix.position), "{path}: object {}", index.0);
+            let above: [f32; 3] = std::array::from_fn(|axis| center[axis] - up[axis] * 5.0 * radius);
+            assert!(!matrix.box_contains(above), "{path}: object {}: the box ends half a radius behind the center", index.0);
             casters += 1;
         }
         eprintln!("{path}: {casters} shadow casters with a radius");
-        assert!(casters > 0, "{path}: no caster has a radius (the definitions' bounding radius went unread)");
+        assert!(casters > 0, "{path}: no caster has a radius");
     }
 }

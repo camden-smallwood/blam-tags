@@ -1,18 +1,8 @@
-//! Halo CE object attachments, device inputs at rest, and the geometry of
-//! the passes that draw object shadows (7) and dynamic lights (8, 12) on the
-//! structure. Package W10b (no Ares counterpart: Halo CE's `objects.c`,
-//! `lights.c` and `rasterizer_dx9_shadows.c`, read in MCC
-//! `haloce_mcc_tag_test.exe`).
+//! The geometry of the passes that draw Halo CE's object shadows (7) and
+//! dynamic lights (8, 12) on the structure (Halo CE's `objects.c`, `lights.c`
+//! and `rasterizer_dx9_shadows.c`, read in MCC `haloce_mcc_tag_test.exe`; no
+//! Ares counterpart).
 //!
-//! - **Attachments** (`attachments_new` from `object_new`, 2-ce §7): every
-//!   created object carries its definition's `attachments` (lights, looping
-//!   sounds, contrails, particle systems, effects), each at a marker, scaled
-//!   and tinted by the object's function outputs (`primary scale`,
-//!   `secondary scale`: `A out`…`D out`; `change color`: A…D).
-//! - **Device inputs at rest** (`device_add_scenario_information` MCC
-//!   `0x51C6E0`, 2-ce §10): power from the power group's `initial value`,
-//!   else 0 when `initially off`, else 1; position as the level load gives it
-//!   ([`CreatedObject::device_position`]).
 //! - **Dynamic lights**: the sphere `lights_render_diffuse` (MCC `0x7FC690`)
 //!   and `lights_render_specular` (MCC `0x7FC880`) gather structure surfaces
 //!   in ([`halo1_light_bounding_sphere`]); the gel frame and the vertex
@@ -27,111 +17,16 @@
 //!   colour sent (`lerp(white, shadow colour, fade)`), the projection onto the
 //!   structure (`rasterizer_environment_shadow_draw` MCC `0x85CC60`) and the
 //!   blur's four taps (`rasterizer_shadow_convolve` MCC `0x85D740`).
-//!
-//! [`CreatedObject::device_position`]: crate::objects::object_placement::CreatedObject::device_position
 
-use std::collections::HashMap;
-
-use blam_tags::TagStruct;
-
-use crate::geometry::geometry_sampling::{object_struct, read_tag};
-use crate::render::render_fog_halo1::halo1_tag_ref_field;
-use crate::scenario::scenario::{Placement, ScenarioModel};
-use crate::scenario::scenario_level_assembly_halo1::Halo1LightDefinition;
-use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::BackendTags;
-use blam_tags_definitions::runtime::TagReference;
-use blam_tags::math::real_math::cross;
-use blam_tags::math::real_math::dot;
-use blam_tags::math::real_math::{perpendicular, plus_scaled, unit_unless_tiny};
-
-/// One element of an object definition's `attachments`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Halo1Attachment {
-    /// `type`: a `light`, `sound_looping`, `contrail`, `particle_system` or
-    /// `effect`.
-    pub tag: TagReference,
-    pub marker: String,
-    /// `primary scale`: the output (0 = `A out` … 3 = `D out`) it reads; `None`
-    /// reads 1.
-    pub primary_scale: Option<u8>,
-    pub secondary_scale: Option<u8>,
-    /// `change color`: the change colour (0 = A … 3 = D) it is tinted by.
-    pub change_color: Option<u8>,
-}
-
-/// The slot an attachment's function or change-colour enum names: `none`
-/// is none; `A out`/`A` is 0 … `D out`/`D` is 3.
-pub fn halo1_attachment_slot(option: Option<&str>) -> Option<u8> {
-    let name = option?.trim();
-    let first = name.chars().next()?.to_ascii_uppercase();
-    if name.eq_ignore_ascii_case("none") || !('A'..='D').contains(&first) {
-        return None;
-    }
-    // `A out` or `A`, nothing longer that starts with the letter.
-    let rest = name[1..].trim();
-    (rest.is_empty() || rest.eq_ignore_ascii_case("out")).then_some(first as u8 - b'A')
-}
-
-/// An object struct's `attachments`.
-pub fn halo1_attachments_read(object: &TagStruct<'_>) -> Vec<Halo1Attachment> {
-    let Some(block) = object.field("attachments").and_then(|f| f.as_block()) else { return Vec::new() };
-    block
-        .iter()
-        .filter_map(|a| {
-            let tag = halo1_tag_ref_field(&a, "type").filter(|r| !r.path.is_empty())?;
-            Some(Halo1Attachment {
-                tag,
-                marker: a.read_string("marker").unwrap_or_default(),
-                primary_scale: halo1_attachment_slot(a.read_enum_name("primary scale").as_deref()),
-                secondary_scale: halo1_attachment_slot(a.read_enum_name("secondary scale").as_deref()),
-                change_color: halo1_attachment_slot(a.read_enum_name("change color").as_deref()),
-            })
-        })
-        .collect()
-}
-
-/// Per [`Level::objects`] index, its definition's attachments, each
-/// definition read once.
-pub fn halo1_object_attachments(level: &Level, p: &BackendTags, warnings: &mut Vec<String>) -> Vec<Vec<Halo1Attachment>> {
-    let mut by_definition: HashMap<String, Vec<Halo1Attachment>> = HashMap::new();
-    level
-        .objects
-        .iter()
-        .map(|o| {
-            let Some(def) = level.scenario.placements.get(o.placement as usize).and_then(|p| p.definition.as_ref()) else { return Vec::new() };
-            let key = format!("{}|{}", crate::tag_files::reference_group_name(def), def.path.to_ascii_lowercase());
-            if let Some(known) = by_definition.get(&key) {
-                return known.clone();
-            }
-            let read = read_tag(p, def, warnings).map(|t| object_struct(t.root(), 0).map(|s| halo1_attachments_read(&s)).unwrap_or_default()).unwrap_or_default();
-            by_definition.insert(key, read.clone());
-            read
-        })
-        .collect()
-}
-
-/// A device's `power` at rest (`device_add_scenario_information` MCC
-/// `0x51C6E0`): its power group's `initial value`, else 0 when `initially
-/// off`, else 1. `None` for an object that is not a device.
-pub fn halo1_device_power(model: &ScenarioModel, placement: &Placement) -> Option<f32> {
-    if !placement.kind.is_device() {
-        return None;
-    }
-    let d = placement.device.as_ref()?;
-    Some(match d.power_group.and_then(|g| model.device_groups.get(usize::from(g))) {
-        Some(g) => g.initial_value,
-        None if d.initially_off => 0.0,
-        None => 1.0,
-    })
-}
+use crate::objects::lights_halo1::light::CeLightDefinition;
+use blam_tags::math::real_math::{cross, dot, perpendicular, plus_scaled, unit_unless_tiny};
 
 /// The sphere a dynamic light gathers structure surfaces in (MCC
 /// `0x7FC690`): its whole radius round it with a cutoff of 90° or more; a
 /// sphere of radius `r·sin c` round `p + f·r·cos c` from 45°; `r / cos c` long
 /// along the axis and as wide under 45°. `radius` is the light's this frame
 /// (× 2 for the specular pass, MCC `0x7FC880`).
-pub fn halo1_light_bounding_sphere(position: [f32; 3], forward: [f32; 3], radius: f32, light: &Halo1LightDefinition) -> ([f32; 3], f32) {
+pub fn halo1_light_bounding_sphere(position: [f32; 3], forward: [f32; 3], radius: f32, light: &CeLightDefinition) -> ([f32; 3], f32) {
     use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
     let cutoff = light.cutoff_angle;
     if cutoff >= FRAC_PI_2 {
@@ -221,8 +116,8 @@ pub fn halo1_specular_spot_light_constants(position: [f32; 3], forward: [f32; 3]
 
 /// Whether the specular pass takes its non-spot form (MCC `0x84D320`): no
 /// cone (`cos falloff` −1), or neither cube map.
-pub fn halo1_specular_is_point(light: &Halo1LightDefinition) -> bool {
-    light.cos_falloff == -1.0 || (light.primary_cube_map.is_none() && light.secondary_cube_map.is_none())
+pub fn halo1_specular_is_point(light: &CeLightDefinition) -> bool {
+    light.cos_falloff == -1.0 || (light.gel.is_none() && light.secondary_gel.is_none())
 }
 
 /// An object's shadow matrix (MCC `0x82FDE0`): origin the bounding-sphere
@@ -308,17 +203,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slots_read_letters_and_outputs() {
-        assert_eq!(halo1_attachment_slot(Some("none")), None);
-        assert_eq!(halo1_attachment_slot(Some("A out")), Some(0));
-        assert_eq!(halo1_attachment_slot(Some("D out")), Some(3));
-        assert_eq!(halo1_attachment_slot(Some("C")), Some(2));
-        assert_eq!(halo1_attachment_slot(None), None);
-        // The control: a name that only starts with a letter is not a slot.
-        assert_eq!(halo1_attachment_slot(Some("Bogus")), None);
-    }
-
-    #[test]
     fn the_rotation_of_no_angles_is_the_identity_and_yaw_turns_forward_left() {
         let m = halo1_rotation_from_angles(0.0, 0.0, 0.0);
         assert_eq!(m, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
@@ -328,12 +212,12 @@ mod tests {
 
     #[test]
     fn a_wide_light_gathers_its_whole_sphere_and_a_narrow_one_reaches_down_its_axis() {
-        let wide = Halo1LightDefinition { cutoff_angle: std::f32::consts::PI, ..Halo1LightDefinition::default() };
+        let wide = CeLightDefinition { cutoff_angle: std::f32::consts::PI, ..CeLightDefinition::default() };
         assert_eq!(halo1_light_bounding_sphere([1.0, 2.0, 3.0], [1.0, 0.0, 0.0], 5.0, &wide), ([1.0, 2.0, 3.0], 5.0));
-        let cone = Halo1LightDefinition { cutoff_angle: 60f32.to_radians(), ..Halo1LightDefinition::default() };
+        let cone = CeLightDefinition { cutoff_angle: 60f32.to_radians(), ..CeLightDefinition::default() };
         let (c, r) = halo1_light_bounding_sphere([0.0; 3], [1.0, 0.0, 0.0], 10.0, &cone);
         assert!((c[0] - 5.0).abs() < 1e-4 && (r - 8.660_254).abs() < 1e-4, "{c:?} {r}");
-        let narrow = Halo1LightDefinition { cutoff_angle: 30f32.to_radians(), ..Halo1LightDefinition::default() };
+        let narrow = CeLightDefinition { cutoff_angle: 30f32.to_radians(), ..CeLightDefinition::default() };
         let (c, r) = halo1_light_bounding_sphere([0.0; 3], [1.0, 0.0, 0.0], 10.0, &narrow);
         assert!((c[0] - 11.547).abs() < 1e-3 && (r - 11.547).abs() < 1e-3);
     }

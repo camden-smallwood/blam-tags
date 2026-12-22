@@ -1,19 +1,20 @@
-//! Halo CE's sun glow's square and fade (G-CE2): `rasterizer_sun_glow_draw`
-//! MCC `0x850360` (`rasterizer_dx9_lights.c`), drawn last by
-//! `rasterizer_lens_flares_draw` (MCC `0x839E40`) for each queued flare
-//! whose lens flare has `occlusion radius` 50 or the `sun` flag. The host
-//! draws the mask, copy, blur and glow passes.
+//! Halo CE's sun glow's square and fade: `rasterizer_sun_glow_draw` MCC
+//! 0x850360 (`rasterizer_dx9_lights.c`), drawn last by
+//! `rasterizer_lens_flares_draw` (MCC 0x839E40) for each submitted flare whose
+//! tag is a sun's. The renderer draws the mask, copy, blur and glow passes.
 
-use blam_tags::math::real_math::dot;
-use crate::objects::lights_halo1::level_flare::{CeFlareTag, FlareSource};
-use crate::render::render_view::{DepthConvention, View};
+use blam_tags::math::real_math::{dot, minus, plus, scaled, unit_unless_tiny};
 
-/// Whether `tag` draws a sun glow (`occlusion radius == 50` or `sun`).
-pub fn draws_sun_glow(tag: &CeFlareTag) -> bool {
-    tag.occlusion_radius == 50.0 || tag.sun
+use crate::effects::lens_flares::{FlareCamera, FlareInput, LensFlareDefinition, OcclusionSize};
+use crate::render::render_view::View;
+
+/// Whether a flare draws a sun glow: its `sun` flag, or an `occlusion radius`
+/// of 50.
+pub fn draws_sun_glow(flare: &LensFlareDefinition) -> bool {
+    flare.flags.sun
 }
 
-/// The glow's square as `0x850360` works it out for a view.
+/// The glow's square as 0x850360 works it out for a view.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SunGlowSquare {
     /// `(left, top, right, bottom)` in the game's pixels (y down), floored.
@@ -29,21 +30,14 @@ pub struct SunGlowSquare {
 
 /// The fade of a flare at `to_flare` from the eye (module doc).
 pub fn sun_glow_fade(view: &View, to_flare: [f32; 3]) -> f32 {
-    let length = dot(to_flare, to_flare).sqrt();
-    let direction = if length < 0.0001 { to_flare } else { to_flare.map(|c| c / length) };
-    let forward = {
-        let f = view.forward;
-        let l = dot(f, f).sqrt();
-        if l < 0.0001 { f } else { f.map(|c| c / l) }
-    };
-    let sine = dot(direction, forward).clamp(-1.0, 1.0).acos().sin();
+    let sine = dot(unit_unless_tiny(to_flare), unit_unless_tiny(view.forward)).clamp(-1.0, 1.0).acos().sin();
     let reference = |a: f32, divide: bool| {
         let other = if divide { (a.tan() / (4.0 / 3.0)).atan() } else { (a.tan() * (4.0 / 3.0)).atan() };
         (a.sin() * a.sin() + other.sin() * other.sin()).sqrt()
     };
-    let p00 = view.projection[0][0].abs().max(1e-6);
-    let half_fov = (1.0 / p00).atan();
-    let [w, h] = view.size.map(|side| side.max(1) as f32);
+    let camera = FlareCamera::of(view);
+    let half_fov = (1.0 / camera.focal[0].max(1e-6)).atan();
+    let [w, h] = camera.size;
     let x = sine * (reference(40f32.to_radians(), true) / reference(half_fov, false)) * ((4.0 / 3.0) / (w / h));
     if x.is_nan() || x > 1.0 {
         return 0.0;
@@ -52,30 +46,33 @@ pub fn sun_glow_fade(view: &View, to_flare: [f32; 3]) -> f32 {
     ((x.asin().cos() - cos45) / (1.0 - cos45)).clamp(0.0, 1.0)
 }
 
-/// `0x850360`'s square of `source` (its tag `tag`) in `view`; `None` where
-/// the game draws none (no size, or the sun point behind the eye).
-pub fn sun_glow_square(tag: &CeFlareTag, source: &FlareSource, view: &View) -> Option<SunGlowSquare> {
-    let size = tag.occlusion_radius * 1.25;
+/// 0x850360's square of `flare` at `input` in `view`; `None` where the game
+/// draws none (no size, or the sun's point behind the eye).
+pub fn sun_glow_square(flare: &LensFlareDefinition, input: &FlareInput, view: &View) -> Option<SunGlowSquare> {
+    let radius = match flare.occlusion.size {
+        OcclusionSize::Radius(radius) => radius,
+        OcclusionSize::Reflection(_) => return None,
+    };
+    let size = radius * 1.25;
     if size <= 0.0 {
         return None;
     }
-    let (position, forward) = source.at(view.position);
-    let sun: [f32; 3] = std::array::from_fn(|k| position[k] + forward[k] * tag.occlusion_radius);
-    let c = view.clip(sun);
-    if c[3] <= 0.0 {
-        return None;
-    }
-    let [w, h] = view.size.map(|side| side.max(1) as f32);
-    let (x, y) = (c[0] / c[3], c[1] / c[3]);
+    let camera = FlareCamera::of(view);
+    let sun = plus(input.position, scaled(input.forward, radius));
+    let ([x, y], clip_w) = camera.on_screen(sun)?;
+    let [w, h] = camera.size;
     let cx = ((x + 1.0) * w - 1.0) * 0.5;
     let cy = ((1.0 - y) * h - 1.0) * 0.5;
-    let z = c[2] / c[3];
-    let depth = if view.depth == DepthConvention::GlFixup { (z + 1.0) * 0.5 } else { z }.min(1.0);
-    let hw = view.projection[0][0].abs() * size * 0.5 / c[3] * w;
-    let hh = view.projection[1][1].abs() * size * 0.5 / c[3] * h;
+    let depth = (view.clip(sun)[2] / clip_w).min(1.0);
+    let hw = camera.focal[0] * size * 0.5 / clip_w * w;
+    let hh = camera.focal[1] * size * 0.5 / clip_w * h;
     let side = |v: f32| v.clamp(-32767.0, 32767.0).floor();
-    let to_flare: [f32; 3] = std::array::from_fn(|k| position[k] - view.position[k]);
-    Some(SunGlowSquare { rect: [side(cx - hw), side(cy - hh), side(cx + hw), side(cy + hh)], half: [hw, hh], depth, fade: sun_glow_fade(view, to_flare) })
+    Some(SunGlowSquare {
+        rect: [side(cx - hw), side(cy - hh), side(cx + hw), side(cy + hh)],
+        half: [hw, hh],
+        depth,
+        fade: sun_glow_fade(view, minus(input.position, view.position)),
+    })
 }
 
 /// Quad `i` of the draw: the square grown by `((i/16 × 80) − 4)/32` of its
@@ -91,54 +88,37 @@ pub fn sun_glow_quad(square: &SunGlowSquare, i: u32) -> ([f32; 4], f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::render_view::{look_along, reversed_infinite_projection};
-    use crate::objects::lights_halo1::level_flare::{CeCoronaRotation, CeOcclusionOffset, FlarePlace};
+    use crate::effects::lens_flares::{FlareRules, view_ahead};
 
-    fn view(forward: [f32; 3]) -> View {
-        View {
-            position: [0.0; 3],
-            view: look_along([0.0; 3], forward, [0.0, 0.0, 1.0]),
-            projection: reversed_infinite_projection(1.2, 640.0 / 480.0, 0.05),
-            size: [640, 480],
-            forward,
-            depth: DepthConvention::Direct,
+    fn sun() -> LensFlareDefinition {
+        let mut sun = LensFlareDefinition::bare(&FlareRules::HALO1, Vec::new());
+        sun.occlusion.size = OcclusionSize::Radius(50.0);
+        sun.postprocess();
+        sun
+    }
+
+    /// The flare of a sky's light, 1023.875 out along `direction` and facing
+    /// the eye.
+    fn sky(direction: [f32; 3]) -> FlareInput {
+        FlareInput {
+            position: scaled(direction, 1023.875),
+            forward: direction.map(|axis| -axis),
+            up: [0.0, 0.0, 1.0],
+            color: [1.0; 3],
+            scale: 1.0,
+            age: 0.0,
+            light_scale: 1.0,
         }
     }
 
-    fn sun_tag() -> CeFlareTag {
-        CeFlareTag {
-            path: "sun".to_owned(),
-            cos_falloff: 1.0,
-            cos_cutoff: 0.0,
-            occlusion_radius: 50.0,
-            occlusion_offset: CeOcclusionOffset::TowardViewer,
-            near_fade: 0.0,
-            far_fade: 0.0,
-            no_occlusion_test: false,
-            first_person_only: false,
-            sun: false,
-            scale_by_marker: false,
-            rotation_function: CeCoronaRotation::None,
-            rotation_scale: std::f32::consts::TAU,
-            corona_scale: [1.0, 1.0],
-            reflections: Vec::new(),
-            images: Vec::new(),
-        }
-    }
-
-    fn sky(direction: [f32; 3]) -> FlareSource {
-        FlareSource { place: FlarePlace::Sky { direction }, tag: 0, color: [1.0; 4], value: 1.0, scale: 1.0, sky: Some(0) }
-    }
-
-    /// A sun straight ahead: its square is centred (the game's half-pixel
+    /// A sun straight ahead: its square is centered (the game's half-pixel
     /// rule), `R = 62.5` at `1023.875 − 50` across `R p₀₀ W / w` pixels,
     /// fade 1, depth `near / distance`. The `sun` flag or radius 50 draws a
     /// glow; another radius without the flag does not (the control).
     #[test]
-    fn a_sun_ahead_is_centred_at_full_fade() {
-        let v = view([1.0, 0.0, 0.0]);
-        let tag = sun_tag();
-        let square = sun_glow_square(&tag, &sky([1.0, 0.0, 0.0]), &v).expect("in front");
+    fn a_sun_ahead_is_centered_at_full_fade() {
+        let v = view_ahead();
+        let square = sun_glow_square(&sun(), &sky([1.0, 0.0, 0.0]), &v).expect("in front");
         let distance = 1023.875 - 50.0;
         let p00 = v.projection[0][0].abs();
         let hw = p00 * 62.5 * 0.5 / distance * 640.0;
@@ -148,14 +128,10 @@ mod tests {
         assert_eq!([t, b], [(239.5 - square.half[1]).floor(), (239.5 + square.half[1]).floor()]);
         assert!((square.fade - 1.0).abs() < 1e-5, "{}", square.fade);
         assert!((square.depth - 0.05 / distance).abs() < 1e-6, "{}", square.depth);
-        assert!(draws_sun_glow(&tag));
-        let mut small = sun_tag();
-        small.occlusion_radius = 0.25;
-        assert!(!draws_sun_glow(&small), "radius 0.25 without `sun`");
-        small.sun = true;
-        assert!(draws_sun_glow(&small));
-        // Behind the eye: none.
-        assert!(sun_glow_square(&tag, &sky([-1.0, 0.0, 0.0]), &v).is_none());
+        assert!(draws_sun_glow(&sun()), "its radius is 50");
+        let small = LensFlareDefinition::bare(&FlareRules::HALO1, Vec::new());
+        assert!(!draws_sun_glow(&small), "a radius of 1 without `sun`");
+        assert!(sun_glow_square(&sun(), &sky([-1.0, 0.0, 0.0]), &v).is_none(), "behind the eye");
     }
 
     /// The fade falls off the view axis and is 0 well before the edge of a
@@ -163,7 +139,7 @@ mod tests {
     /// alpha the fade over `i + 1`, truncated to 8 bits.
     #[test]
     fn the_fade_falls_off_the_axis_and_the_quads_grow() {
-        let v = view([1.0, 0.0, 0.0]);
+        let v = view_ahead();
         let angle = |degrees: f32| sun_glow_fade(&v, [degrees.to_radians().cos(), degrees.to_radians().sin(), 0.0]);
         assert!((angle(0.0) - 1.0).abs() < 1e-5);
         let (a, b, c) = (angle(10.0), angle(20.0), angle(70.0));
