@@ -1,29 +1,33 @@
-//! Door state for the still view (`visibility_doors_level`): which door
+//! Door state for the resting level (`visibility_doors_level`): which door
 //! portals the level's machines close, on hand-built graphs (every case with
 //! its disagreeing twin) and on one level per game.
 //!
-//! Kit cases read `BLAM_TEST_H2EK`, `BLAM_TEST_H3EK`, `BLAM_TEST_ODSTEK`,
-//! `BLAM_TEST_HREK`, `BLAM_TEST_H4EK` (kit roots) through
-//! `blam_tags::test_kits`; a kit that is not set prints that it was skipped.
-//! Release only.
+//! The kits' folders are `BLAM_TEST_H2EK`, `BLAM_TEST_H3EK`,
+//! `BLAM_TEST_ODSTEK`, `BLAM_TEST_HREK` and `BLAM_TEST_H4EK`; a kit that is not
+//! set is passed over with a line that says so.
 
-use blam_sim::objects::object_placement::CreationOptions;
-use blam_tags::game::GameFamily;
+mod visibility_common;
+
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
-use blam_sim::scenario::scenario_zone_state::level_load;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
-use blam_sim::tag_files::BackendTags;
 use blam_sim::visibility::visibility_collection::{BspPortals, ClusterPortals, Portal, PortalFlags, PortalGraph, VisibilityRules};
 use blam_sim::visibility::visibility_doors_level::{LevelMachine, level_door_activity, level_doors, level_doors_from};
 use blam_sim::visibility::visibility_portal_activation::{DoorPortals, PortalActivity};
 use blam_sim::visibility::visibility_portal_traversal::visibility_build_region;
 use blam_sim::visibility::visibility_projections_and_volumes::VisibilityProjection;
-use blam_tags::game::GameId;
-use blam_tags::math::{RealPlane3d, RealPoint3d, RealVector3d};
-use blam_tags::test_kits::{definitions_root, kit_tags};
+use blam_tags::game::{GameFamily, GameId};
+use blam_tags::math::{RealPlane3d, RealVector3d};
+use visibility_common::{kit, level, point as at};
 
-fn at(x: f32, y: f32, z: f32) -> RealPoint3d {
-    RealPoint3d { x, y, z }
+/// The rules of a family's oldest game.
+fn rules(family: GameFamily) -> VisibilityRules {
+    match family {
+        GameFamily::Halo1 => VisibilityRules::HALO1,
+        GameFamily::Halo2 => VisibilityRules::HALO2,
+        GameFamily::Halo3 => VisibilityRules::HALO3,
+        GameFamily::Reach => VisibilityRules::REACH,
+        GameFamily::Halo4 => VisibilityRules::HALO4,
+    }
 }
 
 /// A tunnel of `n` clusters along +x (cluster `i` spans `[i, i + 1]`,
@@ -61,7 +65,7 @@ fn seen(g: &PortalGraph, family: GameFamily, act: &PortalActivity) -> usize {
         z_near: 0.01,
         z_far: None,
     };
-    visibility_build_region(g, &VisibilityRules::for_family(family), &camera, ClusterReference { bsp: 0, cluster: 0 }, act).clusters.len()
+    visibility_build_region(g, &rules(family), &camera, ClusterReference { bsp: 0, cluster: 0 }, act).clusters.len()
 }
 
 fn machine(unique_id: u32, position: f32, x: f32, door: bool, cluster: u16) -> LevelMachine {
@@ -143,21 +147,18 @@ fn halo_ce_portals_stay_open() {
 /// the portal: that zone set cannot tell open from shut.
 #[test]
 fn every_game_reads_its_doors() {
-    let cases: [(&str, GameId, &str, Option<BspSelection>); 5] = [
-        ("BLAM_TEST_H2EK", GameId::Halo2, "scenarios\\solo\\07a_highcharity\\07a_highcharity", None),
-        ("BLAM_TEST_H3EK", GameId::Halo3, "levels\\solo\\040_voi\\040_voi", Some(BspSelection::ZoneSet(1))),
-        ("BLAM_TEST_ODSTEK", GameId::Halo3Odst, "levels\\atlas\\h100\\h100", None),
-        ("BLAM_TEST_HREK", GameId::HaloReach, "levels\\solo\\m50\\m50", None),
-        ("BLAM_TEST_H4EK", GameId::Halo4, "environments\\solo\\m60_rescue\\m60_rescue", None),
+    let cases: [(GameId, &str, Option<BspSelection>); 5] = [
+        (GameId::Halo2, "scenarios\\solo\\07a_highcharity\\07a_highcharity", None),
+        (GameId::Halo3, "levels\\solo\\040_voi\\040_voi", Some(BspSelection::ZoneSet(1))),
+        (GameId::Halo3Odst, "levels\\atlas\\h100\\h100", None),
+        (GameId::HaloReach, "levels\\solo\\m50\\m50", None),
+        (GameId::Halo4, "environments\\solo\\m60_rescue\\m60_rescue", None),
     ];
-    for (var, game, path, selection) in cases {
-        let Some(tags) = kit_tags(var) else {
-            eprintln!("{var} not set: {path} skipped");
-            continue;
-        };
-        let k = BackendTags::kit_folder(game, tags, definitions_root());
-        let level = level_load(&k, path, selection, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
-        let doors = level_doors(&level, &k);
+    for (game, path, selection) in cases {
+        let Some(kit) = kit(game) else { continue };
+        let tags = kit.tags();
+        let level = level(&tags, path, selection);
+        let doors = level_doors(&level, &tags);
         let door_machines = doors.machines.iter().filter(|m| m.door).count();
         let located = doors.machines.iter().filter(|m| m.cluster.is_some()).count();
         let at_zero = doors.machines.iter().filter(|m| m.position == 0.0).count();

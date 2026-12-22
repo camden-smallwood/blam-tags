@@ -3,7 +3,6 @@
 //! twin (the same graph with the rule's input changed).
 
 use blam_sim::scenario::scenario_constants::BspIndex;
-use blam_tags::game::GameFamily;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::structures::structure_seams::{SeamBspInput, SeamIdentifierInput, SeamMap};
 use blam_sim::visibility::visibility_collection::{
@@ -13,7 +12,19 @@ use blam_sim::visibility::visibility_collection::{
 use blam_sim::visibility::visibility_portal_activation::{DoorPortals, PortalActivity};
 use blam_sim::visibility::visibility_portal_traversal::visibility_build_region;
 use blam_sim::visibility::visibility_projections_and_volumes::VisibilityProjection;
+use blam_tags::game::GameFamily;
 use blam_tags::math::{RealPlane3d, RealPoint3d, RealVector3d};
+
+/// The rules of a family's oldest game.
+fn rules(family: GameFamily) -> VisibilityRules {
+    match family {
+        GameFamily::Halo1 => VisibilityRules::HALO1,
+        GameFamily::Halo2 => VisibilityRules::HALO2,
+        GameFamily::Halo3 => VisibilityRules::HALO3,
+        GameFamily::Reach => VisibilityRules::REACH,
+        GameFamily::Halo4 => VisibilityRules::HALO4,
+    }
+}
 
 fn at(x: f32, y: f32, z: f32) -> RealPoint3d {
     RealPoint3d { x, y, z }
@@ -76,7 +87,7 @@ fn camera(x: f32, forward_x: f32) -> VisibilityProjection {
 }
 
 fn walk(g: &PortalGraph, family: GameFamily, proj: &VisibilityProjection, start: u16, act: &PortalActivity) -> VisibilityRegion {
-    visibility_build_region(g, &VisibilityRules::for_family(family), proj, ClusterReference { bsp: 0, cluster: start }, act)
+    visibility_build_region(g, &rules(family), proj, ClusterReference { bsp: 0, cluster: start }, act)
 }
 
 fn clusters(r: &VisibilityRegion) -> Vec<u16> {
@@ -106,7 +117,7 @@ fn each_family_stops_at_its_region_cluster_limit() {
         println!("{family:?}: 200-cluster tunnel → {} clusters, overflowed {}", r.clusters.len(), r.overflowed);
         assert_eq!(r.clusters.len(), limit, "{family:?}");
         assert!(r.overflowed, "{family:?}");
-        assert!(r.volumes.len() <= VisibilityRules::for_family(family).limits.volumes);
+        assert!(r.volumes.len() <= rules(family).limits.volumes);
     }
 }
 
@@ -215,12 +226,12 @@ fn the_nearest_door_machine_owns_a_door_portal_in_halo_2_reach_and_halo_4() {
 }
 
 #[test]
-fn halo_3_audio_clusters_are_not_entered_from_outside_and_seed_their_neighbours() {
+fn halo_3_audio_clusters_are_not_entered_from_outside_and_seed_their_neighbors() {
     let mut g = graph(GameFamily::Halo3, vec![tunnel(6, GameFamily::Halo3, 0)]);
     let act = PortalActivity::all_open(&g);
     assert_eq!(clusters(&walk(&g, GameFamily::Halo3, &camera(0.5, 1.0), 0, &act)).len(), 6);
     // Cluster 3 is an audio cluster: the walk from 0 stops at 2, and 2's
-    // audio neighbour 3 is listed without being walked through.
+    // audio neighbor 3 is listed without being walked through.
     g.audio = AudioClusters {
         bsps: vec![BspAudioClusters { bsp: 0, bits: vec![1 << 3], neighbors: vec![vec![], vec![], vec![3], vec![], vec![3], vec![]] }],
     };
@@ -229,7 +240,7 @@ fn halo_3_audio_clusters_are_not_entered_from_outside_and_seed_their_neighbours(
     let mut reach = g.clone();
     reach.family = Some(GameFamily::Reach);
     assert_eq!(clusters(&walk(&reach, GameFamily::Reach, &camera(0.5, 1.0), 0, &act)).len(), 6);
-    // A start in an audio cluster moves to a non-audio neighbour.
+    // A start in an audio cluster moves to a non-audio neighbor.
     let from_audio = walk(&g, GameFamily::Halo3, &camera(3.5, 1.0), 3, &act);
     assert_eq!(from_audio.clusters[0].cluster.cluster, 2);
 }

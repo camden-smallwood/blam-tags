@@ -1,16 +1,17 @@
-//! The visibility gates on kit levels (`BLAM_TEST_*` kit roots; each gate
-//! prints what it read, and skips a kit that is not set):
+//! What a camera can see on the kits' levels (`BLAM_TEST_*` kit roots; each
+//! test prints what it read, and passes over a kit that is not set):
 //!
 //! - a camera in front of every portal, looking through it, reaches the
 //!   far cluster (all three collision layouts, every family's walk);
-//! - from cluster centres on every level of every kit, the walk is stable
+//! - from cluster centers on every level of every kit, the walk is stable
 //!   (the same twice) and plausible (its start first, its clusters real, at
 //!   most the family's limit), a moved camera changes it somewhere, and on
 //!   Halo 3 levels whose PVS is valid it stays inside the stored PVS row;
 //! - `040_voi`: door portals are mapped, and a door at rest closed hides
 //!   what an open one shows;
-//! - PVS repair reproduces the stored audio arrays on `040_voi` and rebuilds
-//!   them for `guardian`, `s3d_edge` and `s3d_avalanche`;
+//! - the audio clusters made from the cutscene flags are the stored ones on
+//!   `040_voi`; `guardian`, `s3d_edge` and `s3d_avalanche` store a PVS of other
+//!   BSPs, which the load makes again;
 //! - Halo CE's walk keeps inside the camera cluster's PVS row, and a row
 //!   with a bit cleared drops that cluster.
 //!
@@ -19,29 +20,43 @@
 
 mod visibility_common;
 
-use blam_sim::physics::collisions::LeafLocator;
-use blam_sim::scenario::scenario_constants::{BspIndex, BspMask};
-use blam_tags::game::GameFamily;
-use blam_sim::scenario::scenario_pvs::{
-    CutsceneFlagInput, PvsRepairInputs, PvsValidity, StoredZoneSetPvs, audio_clusters_agree, rebuild_audio_clusters,
-    scenario_zone_set_pvs_repair_with, zone_set_pvs_read, zone_set_pvs_validity,
-};
-use blam_sim::structures::structure_bsp_constants::ClusterReference;
-use blam_sim::visibility::visibility_collection::{
-    CameraClusterState, PortalGraph, VisibilityRegion, VisibilityRules, portal_graph_build_with, starting_cluster,
-};
-use blam_sim::visibility::visibility_portal_activation::PortalActivity;
-use blam_sim::visibility::visibility_portal_traversal::{visibility_build_region, visibility_trace_path};
-use blam_sim::visibility::visibility_projections_and_volumes::VisibilityProjection;
-use blam_tags::game::GameId;
-use blam_tags::math::{RealPoint3d, RealVector3d};
-use visibility_common::*;
+use std::sync::Arc;
 
-/// The graph of a loaded level, with its zone set's stored PVS.
-fn graph_of(level: &Level, pvs: Option<&StoredZoneSetPvs>) -> PortalGraph {
-    let inputs: Vec<(BspIndex, blam_tags::TagStruct<'_>, &[blam_tags::math::RealPlane3d])> =
-        level.bsps.iter().map(|(i, t)| (*i, t.root(), level.planes(*i))).collect();
-    portal_graph_build_with(level.game, &inputs, pvs, None)
+use blam_sim::game::game_rules::GameRules;
+use blam_sim::physics::collisions::LeafLocator;
+use blam_sim::scenario::scenario_constants::BspIndex;
+use blam_sim::scenario::scenario_pvs::{PvsValidity, ZoneSetPvs, audio_clusters_agree, rebuild_audio_clusters, zone_set_pvs_validity};
+use blam_sim::scenario::scenario_zone_sets::BspSelection;
+use blam_sim::structures::structure_bsp_constants::ClusterReference;
+use blam_sim::structures::structure_seams::SeamMap;
+use blam_sim::visibility::structure_visibility::{StructureVisibility, portal_graph};
+use blam_sim::visibility::visibility_collection::{CameraClusterState, PortalGraph, VisibilityRegion, VisibilityRules, starting_cluster};
+use blam_sim::visibility::visibility_portal_activation::PortalActivity;
+use blam_sim::visibility::visibility_portal_traversal::visibility_build_region;
+use blam_sim::visibility::visibility_projections_and_volumes::VisibilityProjection;
+use blam_tags::game::{GameFamily, GameId};
+use blam_tags::math::{RealPoint3d, RealVector3d};
+use visibility_common::{BspSet, KITS, center_of, kit, level, perpendicular, scenarios};
+
+fn rules(game: GameId) -> &'static VisibilityRules {
+    GameRules::of(Some(game)).visibility
+}
+
+/// The graph of a set of BSPs with a zone set's PVS as it is stored: no repair,
+/// no seam tag.
+fn graph_of(set: &BspSet, pvs: Option<&Arc<ZoneSetPvs>>) -> PortalGraph {
+    let bsps: Vec<(BspIndex, &StructureVisibility)> = set.bsps.iter().map(|(index, bsp)| (*index, &*bsp.parts.visibility)).collect();
+    portal_graph(rules(set.scenario.game), &bsps, pvs, None)
+}
+
+/// The PVS a zone set names. Halo CE's and Halo 2's BSPs bring their own.
+fn stored_pvs(set: &BspSet, zone_set: u16) -> Option<&Arc<ZoneSetPvs>> {
+    set.scenario.zone_set_pvs.get(usize::from(set.scenario.zone_sets.get(usize::from(zone_set))?.pvs_index?))
+}
+
+fn is_valid(game: GameId, g: &PortalGraph, pvs: &ZoneSetPvs) -> bool {
+    let checksums: Vec<_> = g.bsps.iter().map(|b| (b.index, b.import_checksum)).collect();
+    zone_set_pvs_validity(game, pvs, &checksums) == PvsValidity::Valid && !pvs.empty_debug
 }
 
 fn projection(position: RealPoint3d, forward: RealVector3d) -> VisibilityProjection {
@@ -56,8 +71,7 @@ fn projection(position: RealPoint3d, forward: RealVector3d) -> VisibilityProject
 }
 
 /// Whether the back cluster lies on the plane's positive side: Halo CE's
-/// portal normals point into the back cluster (5-ce §A.1), later games'
-/// into the front (the walk's facing rule, 5-h3 §A3).
+/// portal normals point into the back cluster, later games' into the front.
 fn back_is_positive(family: GameFamily) -> bool {
     family == GameFamily::Halo1
 }
@@ -89,46 +103,22 @@ fn sweep_levels(game: GameId, all: &[String]) -> Vec<String> {
     levels
 }
 
-fn load_level(kit: &mut blam_sim::tag_files::BackendTags, path: &str, zone_set: usize) -> Option<(Level, Option<StoredZoneSetPvs>)> {
-    let game = kit.game();
-    let family = game.family()?;
-    let scenario = kit.read_tag("scenario", path).ok()?;
-    let (mask, pvs) = match family {
-        GameFamily::Halo1 | GameFamily::Halo2 => (BspMask::single(0), None),
-        _ => {
-            let mask = zone_set_mask(&scenario, zone_set).unwrap_or(BspMask::single(0));
-            let index = scenario
-                .root()
-                .field("zone sets")
-                .and_then(|f| f.as_block())
-                .and_then(|b| b.element(zone_set))
-                .map(|e| e.read_block_index("pvs index"))
-                .filter(|&i| i >= 0);
-            let all = zone_set_pvs_read(scenario.root(), game);
-            (mask, index.and_then(|i| all.get(i as usize).cloned()))
-        }
-    };
-    drop(scenario);
-    let level = Level::load(kit, path, Some(mask))?;
-    Some((level, pvs))
-}
-
 #[test]
 fn a_camera_in_front_of_every_portal_reaches_the_far_cluster() {
     let mut any = false;
     let mut failures: Vec<String> = Vec::new();
-    for (_, game) in KITS {
-        let Some(mut kit) = kit(game) else { continue };
+    for game in KITS {
+        let Some(kit) = kit(game) else { continue };
         any = true;
-        let family = game.family().unwrap();
-        let rules = VisibilityRules::for_family(family);
-        let all = scenarios(kit.tags());
+        let rules = rules(game);
+        let family = rules.family;
+        let all = scenarios(&kit);
         let levels = sweep_levels(game, &all);
         let (mut tested, mut reached, mut located, mut located_far, mut located_none) = (0usize, 0usize, 0usize, 0usize, 0usize);
         let mut misses = Vec::new();
         for path in levels.iter().take(if game == GameId::Halo4 { 15 } else { 25 }) {
-            let Some((level, pvs)) = load_level(&mut kit, path, 0) else { continue };
-            let g = graph_of(&level, pvs.as_ref());
+            let Some(set) = BspSet::load(&kit.tags(), path, 0) else { continue };
+            let g = graph_of(&set, stored_pvs(&set, 0));
             let act = PortalActivity::all_open(&g);
             for b in &g.bsps {
                 for (pi, p) in b.portals.iter().enumerate() {
@@ -143,14 +133,14 @@ fn a_camera_in_front_of_every_portal_reaches_the_far_cluster() {
                         let eye = p.centroid + n * (0.25 * s);
                         let proj = projection(eye, n * -s);
                         let start = ClusterReference { bsp: b.index, cluster: here };
-                        let r = visibility_build_region(&g, &rules, &proj, start, &act);
+                        let r = visibility_build_region(&g, rules, &proj, start, &act);
                         tested += 1;
                         if r.contains(ClusterReference { bsp: b.index, cluster: there }) {
                             reached += 1;
                         } else if misses.len() < 8 {
                             misses.push(format!("{path} bsp {} portal {pi} {here}->{there}", b.index));
                         }
-                        let at = level.locator.cluster_in(b.index, eye);
+                        let at = set.cluster_in(b.index, eye);
                         if at == Some(here) {
                             located += 1;
                         } else if at == Some(there) {
@@ -180,12 +170,10 @@ fn a_camera_in_front_of_every_portal_reaches_the_far_cluster() {
             failures.push(format!("{game:?}: portal orientation: {located} in its own cluster against {located_far} in the far one"));
         }
         // Reach and Halo 4 locate through kd supernodes; on Reach about half
-        // the portal sides land in a third cluster or outside (last run: 1,211
-        // own, 44 far, 401 outside of 2,376). Open: see notes-e-d-visibility.md.
-        if !matches!(game, GameId::HaloReach | GameId::Halo4)
-            && (located as f64) < 0.80 * tested as f64 {
-                failures.push(format!("{game:?}: the locator agrees with the portal sides only {located} of {tested}"));
-            }
+        // the portal sides land in a third cluster or outside.
+        if !matches!(family, GameFamily::Reach | GameFamily::Halo4) && (located as f64) < 0.80 * tested as f64 {
+            failures.push(format!("{game:?}: the locator agrees with the portal sides only {located} of {tested}"));
+        }
     }
     if !any {
         eprintln!("skipping: no kit set");
@@ -193,7 +181,7 @@ fn a_camera_in_front_of_every_portal_reaches_the_far_cluster() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// The walk from cluster centres: (cameras, total visible, max visible,
+/// The walk from cluster centers: (cameras, total visible, max visible,
 /// overflowed, unstable, moved-and-differed, outside-PVS).
 #[derive(Default, Debug)]
 struct Sweep {
@@ -207,40 +195,36 @@ struct Sweep {
     pvs_checked: usize,
     outside_pvs: usize,
     outside_samples: Vec<String>,
-    collision_errors: Vec<String>,
+    notes: Vec<Arc<str>>,
     empty_bounds: usize,
 }
 
 #[test]
-fn walks_from_cluster_centres_are_stable_plausible_and_change_with_the_camera() {
+fn walks_from_cluster_centers_are_stable_plausible_and_change_with_the_camera() {
     let mut failures: Vec<String> = Vec::new();
-    for (_, game) in KITS {
-        let Some(mut kit) = kit(game) else { continue };
-        let family = game.family().unwrap();
-        let rules = VisibilityRules::for_family(family);
-        let all = scenarios(kit.tags());
+    for game in KITS {
+        let Some(kit) = kit(game) else { continue };
+        let rules = rules(game);
+        let all = scenarios(&kit);
         let mut s = Sweep::default();
         for path in sweep_levels(game, &all) {
-            let Some((level, pvs)) = load_level(&mut kit, &path, 0) else { continue };
-            let g = graph_of(&level, pvs.as_ref());
-            let pvs_valid = pvs.as_ref().is_some_and(|p| {
-                let checksums: Vec<_> = g.bsps.iter().map(|b| (b.index, b.import_checksum)).collect();
-                zone_set_pvs_validity(game, p, &checksums) == PvsValidity::Valid && !p.empty_debug
-            });
+            let tags = kit.tags();
+            let Some(set) = BspSet::load(&tags, &path, 0) else { continue };
+            let pvs = stored_pvs(&set, 0);
+            let g = graph_of(&set, pvs);
+            let pvs_valid = pvs.is_some_and(|pvs| is_valid(game, &g, pvs));
             let act = PortalActivity::all_open(&g);
             s.levels += 1;
-            s.collision_errors.extend(level.collision_errors.iter().take(3).cloned());
+            s.notes.extend(tags.report().notes().into_iter().take(3));
             for b in &g.bsps {
                 for (ci, c) in b.clusters.iter().enumerate() {
                     let center = match c.bounds {
-                        Some([x, y, z]) => {
-                            let c = point((x.lower + x.upper) / 2.0, (y.lower + y.upper) / 2.0, (z.lower + z.upper) / 2.0);
-                            // A cluster with empty bounds (±infinity) has no centre.
-                            if !(c.x.is_finite() && c.y.is_finite() && c.z.is_finite()) {
+                        Some(bounds) => {
+                            let Some(center) = center_of(bounds) else {
                                 s.empty_bounds += 1;
                                 continue;
-                            }
-                            c
+                            };
+                            center
                         }
                         None => {
                             // Halo CE: the mean of the cluster's portal centroids.
@@ -254,10 +238,10 @@ fn walks_from_cluster_centres_are_stable_plausible_and_change_with_the_camera() 
                     let mut st = CameraClusterState::default();
                     let mut regions: Vec<VisibilityRegion> = Vec::new();
                     for dir in [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)] {
-                        let Some(start) = starting_cluster(&level.locator, &g, g.mask(), center, &mut st) else { continue };
+                        let Some(start) = starting_cluster(&set.collision, &g, g.mask(), center, &mut st) else { continue };
                         let proj = projection(center, RealVector3d { i: dir.0, j: dir.1, k: 0.0 });
-                        let r = visibility_build_region(&g, &rules, &proj, start, &act);
-                        let again = visibility_build_region(&g, &rules, &proj, start, &act);
+                        let r = visibility_build_region(&g, rules, &proj, start, &act);
+                        let again = visibility_build_region(&g, rules, &proj, start, &act);
                         s.cameras += 1;
                         if r.clusters != again.clusters || r.volumes.len() != again.volumes.len() {
                             s.unstable += 1;
@@ -277,9 +261,9 @@ fn walks_from_cluster_centres_are_stable_plausible_and_change_with_the_camera() 
                         // start cluster: a camera outside every leaf walks
                         // from its remembered cluster with its real eye, and
                         // a start in an audio cluster walks from a
-                        // neighbour, so neither is held to the row.
-                        let inside = level.locator.cluster_at(g.mask(), center) == Some(start);
-                        if pvs_valid && family == GameFamily::Halo3 && inside && !g.audio.is_audio(start) {
+                        // neighbor, so neither is held to the row.
+                        let inside = set.collision.cluster_at(g.mask(), center) == Some(start);
+                        if pvs_valid && rules.family == GameFamily::Halo3 && inside && !g.audio.is_audio(start) {
                             s.pvs_checked += 1;
                             let outside: Vec<String> = r
                                 .clusters
@@ -314,7 +298,7 @@ fn walks_from_cluster_centres_are_stable_plausible_and_change_with_the_camera() 
             }
         }
         println!(
-            "{game:?}: {} levels, {} cameras, mean {:.1} max {} visible clusters, {} overflowed, {} unstable, {} cluster centres whose turned camera saw differently, {} of {} PVS-checked regions outside the stored row",
+            "{game:?}: {} levels, {} cameras, mean {:.1} max {} visible clusters, {} overflowed, {} unstable, {} cluster centers whose turned camera saw differently, {} of {} PVS-checked regions outside the stored row",
             s.levels,
             s.cameras,
             s.visible as f64 / s.cameras.max(1) as f64,
@@ -338,9 +322,9 @@ fn walks_from_cluster_centres_are_stable_plausible_and_change_with_the_camera() 
         // portal the camera stands in (within 1/64 of its plane), grows a
         // degenerate portal's rectangle by 1/256 and keeps the parent hull
         // when a clip fails, as the game does, so a region can reach past a
-        // cluster-to-cluster PVS row. The design's gate (040_voi) is
-        // `voi_walks_stay_inside_the_stored_pvs_rows`.
-        println!("{game:?}: collision read errors: {:?}; {} clusters skipped for empty bounds", s.collision_errors, s.empty_bounds);
+        // cluster-to-cluster PVS row. `voi_walks_stay_inside_the_stored_pvs_rows`
+        // holds 040_voi to its rows.
+        println!("{game:?}: notes of the reads: {:?}; {} clusters skipped for empty bounds", s.notes, s.empty_bounds);
         for sample in &s.outside_samples {
             println!("{game:?}: outside the PVS row: {sample}");
         }
@@ -348,24 +332,23 @@ fn walks_from_cluster_centres_are_stable_plausible_and_change_with_the_camera() 
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-fn h3_level(path: &str, zone_set: usize) -> Option<(blam_sim::tag_files::BackendTags, Level, Option<StoredZoneSetPvs>)> {
-    let mut kit = kit(GameId::Halo3)?;
-    let (level, pvs) = load_level(&mut kit, path, zone_set)?;
-    Some((kit, level, pvs))
+const VOI: &str = "levels\\solo\\040_voi\\040_voi";
+
+/// Every zone set of 040_voi that names a stored PVS.
+fn voi_zone_sets(set: &BspSet) -> Vec<u16> {
+    (0..).zip(set.scenario.zone_sets.iter()).filter(|(_, zone_set)| zone_set.pvs_index.is_some()).map(|(index, _)| index).collect()
 }
 
 #[test]
 fn voi_doors_are_mapped_and_a_closed_door_hides_what_an_open_one_shows() {
-    let Some(mut kit) = kit(GameId::Halo3) else { return };
-    let path = "levels\\solo\\040_voi\\040_voi";
-    let scenario = kit.read_tag("scenario", path).expect("040_voi");
-    let zone_sets = zone_set_count(&scenario);
-    drop(scenario);
-    let rules = VisibilityRules::for_family(GameFamily::Halo3);
+    let Some(kit) = kit(GameId::Halo3) else { return };
+    let tags = kit.tags();
+    let rules = rules(GameId::Halo3);
+    let zone_sets = voi_zone_sets(&BspSet::load(&tags, VOI, 0).expect("040_voi"));
     let (mut mapped, mut tried, mut hidden) = (0usize, 0usize, 0usize);
-    for zs in 0..zone_sets {
-        let Some((level, Some(pvs))) = load_level(&mut kit, path, zs) else { continue };
-        let g = graph_of(&level, Some(&pvs));
+    for &zone_set in &zone_sets {
+        let set = BspSet::load(&tags, VOI, zone_set).expect("040_voi");
+        let g = graph_of(&set, stored_pvs(&set, zone_set));
         mapped += g.doors.iter().map(|d| d.portals.len()).sum::<usize>();
         let open = PortalActivity::all_open(&g);
         for door in &g.doors {
@@ -381,8 +364,8 @@ fn voi_doors_are_mapped_and_a_closed_door_hides_what_an_open_one_shows() {
                     let proj = projection(eye, n * -s);
                     let start = ClusterReference { bsp: door.bsp, cluster: here };
                     let far = ClusterReference { bsp: door.bsp, cluster: there };
-                    let with_open = visibility_build_region(&g, &rules, &proj, start, &open);
-                    let with_closed = visibility_build_region(&g, &rules, &proj, start, &closed);
+                    let with_open = visibility_build_region(&g, rules, &proj, start, &open);
+                    let with_closed = visibility_build_region(&g, rules, &proj, start, &closed);
                     tried += 1;
                     if with_open.contains(far) && !with_closed.contains(far) {
                         hidden += 1;
@@ -392,92 +375,98 @@ fn voi_doors_are_mapped_and_a_closed_door_hides_what_an_open_one_shows() {
             }
         }
     }
-    println!("040_voi: {zone_sets} zone sets, {mapped} mapped door portals, {tried} door views, {hidden} where the closed door hides the far cluster");
+    println!("040_voi: {} zone sets, {mapped} mapped door portals, {tried} door views, {hidden} where the closed door hides the far cluster", zone_sets.len());
     assert!(mapped > 0, "no door portal mapped");
     assert!(hidden > 0, "closing a door never hid anything");
 }
 
-/// Repair inputs for a level: its stored PVS, cutscene flags and skies.
-fn repair_inputs(kit: &mut blam_sim::tag_files::BackendTags, path: &str, pvs: Option<StoredZoneSetPvs>) -> PvsRepairInputs {
-    let scenario = kit.read_tag("scenario", path).expect("scenario");
-    let (sky_count, default_skies) = skies(&scenario);
-    PvsRepairInputs {
-        game: Some(kit.game()),
-        stored: pvs,
-        cutscene_flags: cutscene_flags(&scenario).into_iter().map(|(name, position)| CutsceneFlagInput { name, position }).collect(),
-        sky_count,
-        default_skies,
-    }
-}
-
+/// The audio clusters follow from the cutscene flags named `audio_cluster*`:
+/// made anew from them they are what the scenario stores.
 #[test]
-fn pvs_repair_reproduces_voi_audio_and_rebuilds_stale_levels() {
-    let Some(mut kit) = kit(GameId::Halo3) else { return };
-    let voi = "levels\\solo\\040_voi\\040_voi";
-    let scenario = kit.read_tag("scenario", voi).expect("040_voi");
-    let zone_sets = zone_set_count(&scenario);
-    drop(scenario);
-    let (mut valid, mut agreed, mut audio_clusters) = (0, 0, 0usize);
-    for zs in 0..zone_sets {
-        let Some((level, Some(pvs))) = load_level(&mut kit, voi, zs) else { continue };
-        let g = graph_of(&level, Some(&pvs));
-        let inputs = repair_inputs(&mut kit, voi, Some(pvs));
-        let repaired = scenario_zone_set_pvs_repair_with(&inputs, &g, Some(&level.locator));
-        if repaired.validity != Some(PvsValidity::Valid) {
+fn voi_audio_clusters_follow_from_its_cutscene_flags() {
+    let Some(kit) = kit(GameId::Halo3) else { return };
+    let tags = kit.tags();
+    let (mut valid, mut audio_clusters) = (0usize, 0usize);
+    let mut differing = Vec::new();
+    for zone_set in voi_zone_sets(&BspSet::load(&tags, VOI, 0).expect("040_voi")) {
+        let set = BspSet::load(&tags, VOI, zone_set).expect("040_voi");
+        let Some(pvs) = stored_pvs(&set, zone_set) else { continue };
+        let g = graph_of(&set, Some(pvs));
+        if !is_valid(GameId::Halo3, &g, pvs) {
             continue;
         }
         valid += 1;
-        let rebuilt = rebuild_audio_clusters(&g, &inputs.cutscene_flags, Some(&level.locator));
-        audio_clusters += g.bsps.iter().map(|b| (0..b.clusters.len() as u16).filter(|&c| rebuilt.is_audio(ClusterReference { bsp: b.index, cluster: c })).count()).sum::<usize>();
-        if audio_clusters_agree(&g, &rebuilt, &g.audio) {
-            agreed += 1;
-        } else {
-            for b in &g.bsps {
-                for c in 0..b.clusters.len() as u16 {
-                    let r = ClusterReference { bsp: b.index, cluster: c };
-                    if rebuilt.is_audio(r) != g.audio.is_audio(r) || rebuilt.neighbors(r) != g.audio.neighbors(r) {
-                        println!("zone set {zs}: {r:?} rebuilt {} {:?} stored {} {:?}", rebuilt.is_audio(r), rebuilt.neighbors(r), g.audio.is_audio(r), g.audio.neighbors(r));
-                    }
-                }
+        let rebuilt = rebuild_audio_clusters(&g, &set.scenario.cutscene_flags, Some(&set.collision));
+        let clusters = g.bsps.iter().flat_map(|b| (0..b.clusters.len() as u16).map(|cluster| ClusterReference { bsp: b.index, cluster }));
+        for c in clusters {
+            audio_clusters += usize::from(rebuilt.is_audio(c));
+            if rebuilt.is_audio(c) != g.audio.is_audio(c) || rebuilt.neighbors(c) != g.audio.neighbors(c) {
+                differing.push(format!(
+                    "zone set {zone_set}: {c:?} made {} {:?}, stored {} {:?}",
+                    rebuilt.is_audio(c),
+                    rebuilt.neighbors(c),
+                    g.audio.is_audio(c),
+                    g.audio.neighbors(c)
+                ));
             }
         }
+        assert_eq!(audio_clusters_agree(&g, &rebuilt, &g.audio), differing.is_empty(), "zone set {zone_set}");
     }
-    println!("040_voi: {valid} valid zone-set PVS, rebuilt audio arrays agree on {agreed}, {audio_clusters} audio clusters rebuilt in all");
+    println!("040_voi: {valid} valid stored PVS, {audio_clusters} audio clusters made in all");
     assert!(valid > 0);
-    assert_eq!(agreed, valid, "rebuilt audio arrays differ from the stored ones");
+    assert!(differing.is_empty(), "{differing:#?}");
     assert!(audio_clusters > 0, "no audio cluster found: the rule was never exercised");
+}
 
+/// Three multiplayer levels store a PVS made for other BSPs: a level never
+/// shows such a one, the load makes it again for the BSPs it has. 040_voi's own
+/// is kept as it is stored.
+#[test]
+fn a_stale_pvs_is_made_again_at_the_load() {
+    let Some(kit) = kit(GameId::Halo3) else { return };
+    let tags = kit.tags();
     for path in ["levels\\multi\\guardian\\guardian", "levels\\multi\\s3d_edge\\s3d_edge", "levels\\multi\\s3d_avalanche\\s3d_avalanche"] {
-        let Some((level, pvs)) = load_level(&mut kit, path, 0) else {
+        let Some(set) = BspSet::load(&tags, path, 0) else {
             println!("{path}: not in the kit");
             continue;
         };
-        let g = graph_of(&level, pvs.as_ref());
-        let inputs = repair_inputs(&mut kit, path, pvs);
-        let repaired = scenario_zone_set_pvs_repair_with(&inputs, &g, Some(&level.locator));
-        let clusters: usize = g.bsps.iter().map(|b| b.clusters.len()).sum();
-        let rebuilt_bits: usize = repaired.audio.bsps.iter().map(|b| b.bits.len()).sum();
-        println!("{path}: validity {:?}, rebuilt {}, {clusters} clusters, {rebuilt_bits} audio words, {} sky arrays", repaired.validity, repaired.rebuilt, repaired.skies.len());
-        assert!(repaired.validity.is_some_and(|v| v != PvsValidity::Valid), "{path}: a stale PVS judged valid");
-        assert!(repaired.rebuilt);
+        let stored = stored_pvs(&set, 0);
+        assert!(!stored.is_some_and(|pvs| is_valid(GameId::Halo3, &graph_of(&set, Some(pvs)), pvs)), "{path}: a stale PVS judged valid");
+
+        let level = level(&tags, path, Some(BspSelection::ZoneSet(0)));
+        let g = &level.portals;
+        let pvs = g.zone_set_pvs.as_ref().expect("a PVS made at the load");
+        assert!(is_valid(GameId::Halo3, g, pvs), "{path}: the new PVS does not fit its BSPs");
+        assert!(!stored.is_some_and(|old| Arc::ptr_eq(old, pvs)), "{path}: the stale PVS is in use");
         for b in &g.bsps {
-            let words = repaired.audio.bsps.iter().find(|a| a.bsp == b.index).map_or(0, |a| a.bits.len());
-            assert_eq!(words, b.clusters.len().div_ceil(32), "{path}: audio words sized to the clusters");
-            let (_, attached, _) = repaired.skies.iter().find(|(i, _, _)| *i == b.index).expect("skies rebuilt");
-            assert_eq!(attached.len(), b.clusters.len());
+            let clusters = b.clusters.len();
+            assert_eq!(pvs.cluster_count(b.index), clusters, "{path}: bsp {}", b.index);
+            let words = pvs.audio.bsps.iter().find(|audio| audio.bsp == b.index).map_or(0, |audio| audio.bits.len());
+            assert_eq!(words, clusters.div_ceil(32), "{path}: audio words sized to the clusters");
+            let (_, attached, visible) = pvs.skies.iter().find(|(bsp, _, _)| *bsp == b.index).expect("skies of every BSP");
+            assert_eq!((attached.len(), visible.len()), (clusters, clusters), "{path}: a sky for every cluster");
+            for cluster in 0..clusters as u16 {
+                let own = ClusterReference { bsp: b.index, cluster };
+                assert_eq!(pvs.test(own, own, false), Some(true), "{path}: {own:?} sees itself");
+            }
         }
+        println!("{path}: made again for {} BSPs, {} clusters", g.bsps.len(), g.bsps.iter().map(|b| b.clusters.len()).sum::<usize>());
     }
+
+    let voi = level(&tags, VOI, Some(BspSelection::ZoneSet(0)));
+    let used = voi.portals.zone_set_pvs.as_ref().expect("the intro's PVS");
+    assert!(voi.scenario.zone_set_pvs.iter().any(|stored| Arc::ptr_eq(stored, used)), "a PVS that fits is taken as it is stored");
 }
 
 #[test]
 fn halo_ce_walks_inside_the_camera_clusters_pvs_and_a_cleared_bit_drops_its_cluster() {
-    let Some(mut kit) = kit(GameId::HaloCe) else { return };
-    let rules = VisibilityRules::for_family(GameFamily::Halo1);
+    let Some(kit) = kit(GameId::HaloCe) else { return };
+    let rules = rules(GameId::HaloCe);
     let mut checked = 0;
     let mut dropped = 0;
     for path in ["levels\\a10\\a10", "levels\\test\\bloodgulch\\bloodgulch", "levels\\b30\\b30"] {
-        let Some((level, _)) = load_level(&mut kit, path, 0) else { continue };
-        let mut g = graph_of(&level, None);
+        let Some(set) = BspSet::load(&kit.tags(), path, 0) else { continue };
+        let mut g = graph_of(&set, None);
         assert!(g.bsps[0].pvs.is_some(), "{path}: no PVS read");
         let act = PortalActivity::all_open(&g);
         let b = g.bsps[0].clone();
@@ -487,7 +476,7 @@ fn halo_ce_walks_inside_the_camera_clusters_pvs_and_a_cleared_bit_drops_its_clus
             let eye = p.centroid + n * 0.25;
             let proj = projection(eye, n * -1.0);
             let start = ClusterReference { bsp: 0, cluster: p.back };
-            let r = visibility_build_region(&g, &rules, &proj, start, &act);
+            let r = visibility_build_region(&g, rules, &proj, start, &act);
             for v in &r.clusters {
                 assert_eq!(g.pvs_test(start, v.cluster, false), Some(true), "{path} portal {pi}: {v:?} outside the PVS row");
             }
@@ -499,7 +488,7 @@ fn halo_ce_walks_inside_the_camera_clusters_pvs_and_a_cleared_bit_drops_its_clus
                 let pvs = g.bsps[0].pvs.as_mut().unwrap();
                 let words = pvs.cluster_count.div_ceil(32);
                 pvs.rows[p.back as usize * words + p.front as usize / 32] &= !(1 << (p.front % 32));
-                let without = visibility_build_region(&g, &rules, &proj, start, &act);
+                let without = visibility_build_region(&g, rules, &proj, start, &act);
                 assert!(!without.contains(far), "{path} portal {pi}: the walk ignored the PVS");
                 g.bsps[0].pvs = saved;
                 dropped += 1;
@@ -511,94 +500,30 @@ fn halo_ce_walks_inside_the_camera_clusters_pvs_and_a_cleared_bit_drops_its_clus
 }
 
 #[test]
-fn h3_level_helper_reads_040_voi() {
-    let Some((_kit, level, pvs)) = h3_level("levels\\solo\\040_voi\\040_voi", 0) else { return };
-    let g = graph_of(&level, pvs.as_ref());
-    println!(
-        "040_voi zone set 0: bsps {:?}, {} clusters, {} portals, seam errors {:?}, warnings {}",
-        g.bsps.iter().map(|b| b.index).collect::<Vec<_>>(),
-        g.bsps.iter().map(|b| b.clusters.len()).sum::<usize>(),
-        g.portal_count(),
-        g.seams.errors,
-        g.warnings.len()
-    );
-    assert!(g.portal_count() > 0);
-    assert!(g.warnings.is_empty(), "{:?}", &g.warnings[..g.warnings.len().min(5)]);
-}
-
-
-#[test]
-fn the_scenario_models_stored_pvs_builds_the_same_graph_as_the_tags() {
-    use blam_sim::scenario::scenario::scenario_load;
-    use blam_sim::scenario::scenario_pvs::{pvs_repair_inputs, scenario_zone_set_pvs_repair, stored_zone_set_pvs};
-    use blam_sim::visibility::visibility_collection::portal_graph_build;
-    let Some(mut kit) = kit(GameId::Halo3) else { return };
-    let voi = "levels\\solo\\040_voi\\040_voi";
-    let m = scenario_load(&kit, voi).expect("040_voi loads");
-    let scenario = kit.read_tag("scenario", voi).expect("040_voi");
-    let from_tag = zone_set_pvs_read(scenario.root(), GameId::Halo3);
-    drop(scenario);
-    let (mut compared, mut doors) = (0usize, 0usize);
-    for zs in 0..m.zone_sets.len() {
-        let Some(index) = m.zone_sets[zs].pvs_index else { continue };
-        let model = stored_zone_set_pvs(&m, zs as u16).expect("a stored PVS");
-        let tag = &from_tag[index as usize];
-        assert_eq!(model.mask, tag.mask, "zone set {zs}");
-        assert_eq!(model.checksums, tag.checksums, "zone set {zs}");
-        assert_eq!(model.door_portals(), tag.door_portals(), "zone set {zs}");
-        for (a, b) in model.bsps.iter().zip(&tag.bsps) {
-            assert_eq!(a.audio_bits, b.audio_bits);
-            assert_eq!(a.audio_neighbors, b.audio_neighbors);
-            assert_eq!(a.attached_sky, b.attached_sky);
-        }
-        compared += 1;
-        let Some((level, _)) = load_level(&mut kit, voi, zs) else { continue };
-        let inputs: Vec<(BspIndex, blam_tags::TagStruct<'_>, &[blam_tags::math::RealPlane3d])> =
-            level.bsps.iter().map(|(i, t)| (*i, t.root(), level.planes(*i))).collect();
-        let frozen = portal_graph_build(GameFamily::Halo3, &inputs, &m, zs as u16, None);
-        let direct = portal_graph_build_with(GameId::Halo3, &inputs, Some(tag), None);
-        assert_eq!(frozen.doors, direct.doors, "zone set {zs}");
-        assert!(audio_clusters_agree(&frozen, &frozen.audio, &direct.audio), "zone set {zs}");
-        doors += frozen.doors.len();
-        // The model's repair inputs carry the flags and skies the tag path reads.
-        let model_inputs = pvs_repair_inputs(&m, zs as u16);
-        assert!(model_inputs.cutscene_flags.iter().any(|f| f.name.starts_with("audio_cluster")));
-        assert_eq!(scenario_zone_set_pvs_repair(&m, zs as u16, &frozen).validity, Some(PvsValidity::Valid));
-    }
-    println!("040_voi: {compared} zone-set PVS agree between the scenario model and the tag, {doors} door entries through portal_graph_build");
-    assert!(compared > 0 && doors > 0);
-}
-
-#[test]
 fn voi_walks_stay_inside_the_stored_pvs_rows() {
-    let Some(mut kit) = kit(GameId::Halo3) else { return };
-    let path = "levels\\solo\\040_voi\\040_voi";
-    let scenario = kit.read_tag("scenario", path).expect("040_voi");
-    let zone_sets = zone_set_count(&scenario);
-    drop(scenario);
-    let rules = VisibilityRules::for_family(GameFamily::Halo3);
-    let (mut checked, mut outside, mut caught, mut through_seams, mut empty_bounds) = (0usize, Vec::new(), 0usize, 0usize, 0usize);
-    for zs in 0..zone_sets {
-        let Some((level, Some(pvs))) = load_level(&mut kit, path, zs) else { continue };
-        let mut g = graph_of(&level, Some(&pvs));
-        let checksums: Vec<_> = g.bsps.iter().map(|b| (b.index, b.import_checksum)).collect();
-        if zone_set_pvs_validity(GameId::Halo3, &pvs, &checksums) != PvsValidity::Valid || pvs.empty_debug {
+    let Some(kit) = kit(GameId::Halo3) else { return };
+    let tags = kit.tags();
+    let rules = rules(GameId::Halo3);
+    let (mut checked, mut outside, mut foreign, mut through_seams, mut empty_bounds) = (0usize, Vec::new(), 0usize, 0usize, 0usize);
+    for zone_set in voi_zone_sets(&BspSet::load(&tags, VOI, 0).expect("040_voi")) {
+        let set = BspSet::load(&tags, VOI, zone_set).expect("040_voi");
+        let Some(pvs) = stored_pvs(&set, zone_set) else { continue };
+        let g = graph_of(&set, Some(pvs));
+        if !is_valid(GameId::Halo3, &g, pvs) {
             continue;
         }
         let act = PortalActivity::all_open(&g);
         let mut seamless = g.clone();
-        seamless.seams = blam_sim::structures::structure_seams::SeamMap::default();
+        seamless.seams = SeamMap::default();
         let mut cameras = Vec::new();
         for b in &g.bsps {
             for c in &b.clusters {
-                let Some([x, y, z]) = c.bounds else { continue };
-                let center = point((x.lower + x.upper) / 2.0, (y.lower + y.upper) / 2.0, (z.lower + z.upper) / 2.0);
-                // A cluster with empty bounds (stored as ±infinity) has no centre.
-                if !(center.x.is_finite() && center.y.is_finite() && center.z.is_finite()) {
+                let Some(bounds) = c.bounds else { continue };
+                let Some(center) = center_of(bounds) else {
                     empty_bounds += 1;
                     continue;
-                }
-                let Some(start) = level.locator.cluster_at(g.mask(), center) else { continue };
+                };
+                let Some(start) = set.collision.cluster_at(g.mask(), center) else { continue };
                 if g.audio.is_audio(start) {
                     continue;
                 }
@@ -607,11 +532,15 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
                 }
             }
         }
-        for (start, proj) in &cameras {
-            let e = proj.position;
-            assert!(e.x.is_finite() && e.y.is_finite() && e.z.is_finite(), "a camera at {e:?}");
-            let r = visibility_build_region(&g, &rules, proj, *start, &act);
+        for (at, (start, proj)) in cameras.iter().enumerate() {
+            let r = visibility_build_region(&g, rules, proj, *start, &act);
             checked += 1;
+            // The disagreeing case: held to the row of another cluster of its
+            // BSP, a walk leaves it somewhere.
+            let (other, _) = &cameras[(at + cameras.len() / 2) % cameras.len()];
+            if other.bsp == start.bsp {
+                foreign += r.clusters.iter().filter(|v| g.pvs_test(*other, v.cluster, false) == Some(false)).count();
+            }
             // Across a seam the walk copies the working portal into the
             // matched cluster unclipped (Ares `structure_seams_connected_cluster_references_get`
             // callers in `visibility_portal_traversal.cpp`; H3 MCC
@@ -623,11 +552,10 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
             let excess: Vec<ClusterReference> =
                 r.clusters.iter().map(|v| v.cluster).filter(|&c| g.pvs_test(*start, c, false) == Some(false)).collect();
             if !excess.is_empty() {
-                let without = visibility_build_region(&seamless, &rules, proj, *start, &act);
+                let without = visibility_build_region(&seamless, rules, proj, *start, &act);
                 for c in excess {
                     if without.contains(c) {
                         if outside.len() < 10 {
-                            let trace = visibility_trace_path(&seamless, &rules, proj, *start, &act, c);
                             let row: Vec<u16> = (0..g.bsp(start.bsp).map_or(0, |b| b.clusters.len()) as u16)
                                 .filter(|&k| g.pvs_test(*start, ClusterReference { bsp: start.bsp, cluster: k }, false) == Some(true))
                                 .collect();
@@ -636,10 +564,10 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
                             let also: Vec<(BspIndex, u16)> = g
                                 .bsps
                                 .iter()
-                                .filter_map(|b| level.locator.cluster_in(b.index, proj.position).map(|k| (b.index, k)))
+                                .filter_map(|b| set.cluster_in(b.index, proj.position).map(|k| (b.index, k)))
                                 .collect();
                             outside.push(format!(
-                                "zone set {zs} from {start:?} at {:?} looking {:?}: {c:?} reached without seams; BSPs holding the eye {also:?}; row of the start in its BSP {row:?}; path {trace:#?}",
+                                "zone set {zone_set} from {start:?} at {:?} looking {:?}: {c:?} reached without seams; BSPs holding the eye {also:?}; row of the start in its BSP {row:?}",
                                 proj.position, proj.forward
                             ));
                         }
@@ -649,28 +577,12 @@ fn voi_walks_stay_inside_the_stored_pvs_rows() {
                 }
             }
         }
-        // The disagreeing case: clear, in the start's row, the bit of a
-        // cluster the walk reached; the check must now flag it.
-        if caught == 0
-            && let Some((start, proj)) = cameras.first()
-        {
-            let r = visibility_build_region(&g, &rules, proj, *start, &act);
-            if let Some(v) = r.clusters.iter().find(|v| v.cluster != *start && v.cluster.bsp == start.bsp)
-                && let Some(rows) = g.zone_set_pvs.as_mut()
-                && let (Some(fi), Some(ti)) = (rows.bsps.iter().position(|&b| b == start.bsp), rows.bsps.iter().position(|&b| b == v.cluster.bsp))
-            {
-                rows.open[fi][start.cluster as usize][ti][v.cluster.cluster as usize / 32] &= !(1 << (v.cluster.cluster % 32));
-                if g.pvs_test(*start, v.cluster, false) == Some(false) {
-                    caught += 1;
-                }
-            }
-        }
     }
     println!(
-        "040_voi: {checked} walks from cluster centres checked against the stored PVS rows, {} outside the row without seams, {through_seams} outside it only through seams, cleared-bit cases caught {caught}, {empty_bounds} clusters skipped for empty bounds",
+        "040_voi: {checked} walks from cluster centers checked against the stored PVS rows, {} outside the row without seams, {through_seams} outside it only through seams, {foreign} outside another cluster's row, {empty_bounds} clusters skipped for empty bounds",
         outside.len()
     );
     assert!(checked > 0);
     assert!(outside.is_empty(), "{outside:#?}");
-    assert!(caught > 0, "the check never saw a cleared bit");
+    assert!(foreign > 0, "every walk fits the row of any cluster: the check cannot fail");
 }

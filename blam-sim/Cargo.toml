@@ -2,6 +2,9 @@
 name = "blam-sim"
 version = "0.1.0"
 edition = "2024"
+# The per-game assembly tests are consolidated in level_assembly and
+# level_edit. Keep discovery explicit while the old sources are archived.
+autotests = false
 description = "Deterministic simulation of Halo objects for every MCC game, organized after the games' own source (Ares)."
 
 [dependencies]
@@ -22,8 +25,117 @@ test-support = ["blam-tags/test-kits"]
 iostore = ["blam-tags/iostore"]
 
 [dev-dependencies]
+blam-shade = { path = "../blam-shade", features = ["naga"] }
 # Kit gating (`test_kits::kit_tags`) for the kit tests.
 blam-tags = { path = "../blam-tags", features = ["test-kits"] }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "collision_kits"
+
+[[test]]
+name = "game_mode_objects"
+
+[[test]]
+name = "h3_builders"
+
+[[test]]
+name = "halo1_object_attachments"
+
+[[test]]
+name = "halo2_change_colors"
+
+[[test]]
+name = "halo2_dynamic_lights"
+
+[[test]]
+name = "halo2_fog_cluster_data"
+
+[[test]]
+name = "halo2_lens_flares"
+
+[[test]]
+name = "halo2_lightmap_shadows"
+
+[[test]]
+name = "halo2_object_lighting"
+
+[[test]]
+name = "halo2_patchy_fog"
+
+[[test]]
+name = "halo2_rest_poses"
+
+[[test]]
+name = "halo2_rest_search"
+
+[[test]]
+name = "halo2_scenery_buckets"
+
+[[test]]
+name = "halo2_weather"
+
+[[test]]
+name = "halo4_authored_probe_kits"
+
+[[test]]
+name = "halo4_merges"
+
+[[test]]
+name = "havok_environment_halo4_kits"
+
+[[test]]
+name = "instance_imposters_kits"
+
+[[test]]
+name = "level_assembly"
+
+[[test]]
+name = "level_edit"
+
+[[test]]
+name = "level_load"
+
+[[test]]
+name = "object_ownership"
+
+[[test]]
+name = "odst_object_placement"
+
+[[test]]
+name = "patchy_fog_halo4_kits"
+
+[[test]]
+name = "reach_zone_set_objects"
+
+[[test]]
+name = "runtime_decals_halo4_kits"
+
+[[test]]
+name = "scenario_load"
+
+[[test]]
+name = "scenario_pvs_generate"
+
+[[test]]
+name = "scenario_resources"
+
+[[test]]
+name = "scenario_zone_sets"
+
+[[test]]
+name = "structures_census"
+
+[[test]]
+name = "visibility_doors"
+
+[[test]]
+name = "visibility_kits"
+
+[[test]]
+name = "visibility_limits"
+
+[[test]]
+name = "water_halo4_kits"

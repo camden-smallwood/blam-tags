@@ -1,5 +1,5 @@
-//! W8's kit gates: instance imposters built from the BSPs' `instance
-//! imposters` tags (`structure_instance_imposters_reach`).
+//! Instance imposters built from the BSPs' `instance imposters` tags
+//! (`structure_instance_imposters_reach`) on kit levels.
 //!
 //! - Reach `20_sword_slayer`: the imposters match, and a matched imposter's
 //!   raw vertices lie on its own instance's world sphere (2 radii and 2 wu
@@ -11,58 +11,50 @@
 //! - Reach `20_sword_slayer` again: the polygon imposters stay inside
 //!   their own instance's world sphere (1.1 radii and 0.5 wu), so an
 //!   imposter drawn wider than its instance on screen is the tool's hull,
-//!   not a placement or scale error (the control: doubled about the centre,
+//!   not a placement or scale error (the control: doubled about the center,
 //!   most leave it).
 //! - Halo 4 `ca_warhouse` (the merged level): the imposters match and lie
 //!   on their instances; no rainbow box is built.
 //!
-//! Kits from `BLAM_TEST_HREK` / `BLAM_TEST_H4EK` (roots) through
-//! `blam_tags::test_kits`. Release only. Counts print.
+//! Kits from `BLAM_TEST_HREK` / `BLAM_TEST_H4EK` (roots). Counts print.
 
-use blam_sim::objects::object_placement::CreationOptions;
-use blam_sim::scenario::scenario_zone_state::{Level, level_load};
-use blam_sim::structures::structure_instance_imposters_reach::{
-    ImposterRules, InstanceImposter, InstanceImposterKind, LevelInstanceImposters, instance_imposters_load,
-};
-use blam_sim::tag_files::BackendTags;
+mod visibility_common;
+
+use blam_sim::scenario::scenario_zone_state::Level;
+use blam_sim::structures::structure_instance_imposters_reach::{BspInstanceImposters, ImposterRule, InstanceImposter, InstanceImposterKind};
 use blam_tags::game::GameId;
-use blam_tags::test_kits::{definitions_root, kit_tags};
+use visibility_common::{kit, level};
 
 const SWORD_SLAYER: &str = "levels\\multi\\20_sword_slayer\\20_sword_slayer";
 const WARHOUSE: &str = "levels\\multi\\ca_warhouse\\ca_warhouse";
 
-fn load(var: &str, game: GameId, path: &str) -> Option<(BackendTags, Level)> {
-    let Some(tags) = kit_tags(var) else {
-        eprintln!("kit skipped: {var} unset");
-        return None;
-    };
-    let kit = BackendTags::kit_folder(game, tags, definitions_root());
-    let level = level_load(&kit, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
-    Some((kit, level))
+/// What each active BSP that has the tag built.
+fn imposters(level: &Level) -> Vec<&BspInstanceImposters> {
+    level.bsps.iter().filter_map(|bsp| bsp.imposters.as_deref()).collect()
 }
 
-fn print(name: &str, found: &LevelInstanceImposters) {
-    eprintln!("{name}: rules {:?}, BSPs with a tag {:?}, warnings {:?}", found.rules, found.with_tag, found.warnings);
-    for b in &found.bsps {
+fn print(name: &str, found: &[&BspInstanceImposters]) {
+    eprintln!("{name}: {} BSPs with imposters", found.len());
+    for b in found {
         eprintln!("  bsp {} {}: {:?}; atlas {:?} scale {:?}; decompressed {}", b.bsp, b.tag.path, b.build.counts, b.atlas.as_ref().map(|a| a.path.as_str()), b.atlas_tile_scale, b.decompressed);
     }
 }
 
 /// Whether every vertex of `imposter` lies within 2 radii and 2 wu of
-/// `centre`.
-fn lies_on(imposter: &InstanceImposter, centre: [f32; 3], radius: f32) -> bool {
+/// `center`.
+fn lies_on(imposter: &InstanceImposter, center: [f32; 3], radius: f32) -> bool {
     let reach = 2.0 * radius + 2.0;
     imposter.vertices.iter().all(|v| {
-        let d = (0..3).map(|k| (v.position[k] - centre[k]).powi(2)).sum::<f32>().sqrt();
+        let d = (0..3).map(|k| (v.position[k] - center[k]).powi(2)).sum::<f32>().sqrt();
         d <= reach
     })
 }
 
 /// `(on their own instance, on the next imposter's instance)` over the
 /// matched (non-box) imposters of `found`.
-fn placement(found: &LevelInstanceImposters) -> (usize, usize, usize) {
+fn placement(found: &[&BspInstanceImposters]) -> (usize, usize, usize) {
     let (mut own, mut other, mut total) = (0, 0, 0);
-    for b in &found.bsps {
+    for b in found {
         let list: Vec<&InstanceImposter> = b.build.imposters.iter().filter(|i| i.kind != InstanceImposterKind::RainbowBox).collect();
         for (k, imposter) in list.iter().enumerate() {
             total += 1;
@@ -76,13 +68,13 @@ fn placement(found: &LevelInstanceImposters) -> (usize, usize, usize) {
 
 #[test]
 fn reach_sword_slayer_imposters_lie_on_their_instances() {
-    let Some((kit, level)) = load("BLAM_TEST_HREK", GameId::HaloReach, SWORD_SLAYER) else { return };
-    let found = instance_imposters_load(&kit, &level);
+    let Some(kit) = kit(GameId::HaloReach) else { return };
+    let level = level(&kit.tags(), SWORD_SLAYER, None);
+    let found = imposters(&level);
     print("20_sword_slayer", &found);
-    assert_eq!(found.rules, Some(ImposterRules::Reach));
-    assert!(!found.bsps.is_empty(), "no BSP built imposters");
-    let matched: usize = found.bsps.iter().map(|b| b.build.counts.matched).sum();
-    let members: usize = found.bsps.iter().map(|b| b.build.counts.members).sum();
+    assert!(!found.is_empty(), "no BSP built imposters");
+    let matched: usize = found.iter().map(|b| b.build.counts.matched).sum();
+    let members: usize = found.iter().map(|b| b.build.counts.members).sum();
     assert!(matched * 10 >= members * 9, "{matched} of {members} members matched");
     let (own, other, total) = placement(&found);
     eprintln!("NOTE 20_sword_slayer: {own} of {total} imposters lie on their instances, {other} on another's");
@@ -92,17 +84,17 @@ fn reach_sword_slayer_imposters_lie_on_their_instances() {
     // The stored distances: where the checksum's is unset the tool ran
     // Reach's rule.
     let (mut agree, mut halo4_agree, mut compared) = (0, 0, 0);
-    for b in &found.bsps {
-        let Some(loaded) = level.bsps.iter().find(|l| l.index == b.bsp) else { continue };
+    for b in &found {
+        let Some(loaded) = level.bsp(b.bsp) else { continue };
         for imposter in b.build.imposters.iter().filter(|i| i.kind == InstanceImposterKind::Polygon) {
             let stored = loaded.structure.instances[usize::from(imposter.instance)].imposter_transition_distance;
             let r = imposter.world_radius;
-            if (imposter.transition_distance - ImposterRules::Reach.transition_distance(0.0, imposter.policy, r)).abs() > 1e-3 {
+            if (imposter.transition_distance - ImposterRule::Reach.transition_distance(0.0, imposter.policy, r)).abs() > 1e-3 {
                 continue;
             }
             compared += 1;
             agree += usize::from((stored - imposter.transition_distance).abs() <= 1e-3 * stored.abs().max(1.0));
-            let other = ImposterRules::Halo4.transition_distance(0.0, imposter.policy, r);
+            let other = ImposterRule::Halo4.transition_distance(0.0, imposter.policy, r);
             halo4_agree += usize::from((stored - other).abs() <= 1e-3 * stored.abs().max(1.0));
         }
     }
@@ -112,8 +104,8 @@ fn reach_sword_slayer_imposters_lie_on_their_instances() {
 }
 
 /// How far past its instance's world sphere a polygon imposter reaches:
-/// `max |v − centre| / radius` over its vertices, with `scaled` the
-/// vertices moved `scaled` times as far from the centre (1: as built).
+/// `max |v − center| / radius` over its vertices, with `scaled` the
+/// vertices moved `scaled` times as far from the center (1: as built).
 fn reach_ratio(imposter: &InstanceImposter, scaled: f32) -> f32 {
     let c = imposter.world_center;
     imposter
@@ -131,19 +123,20 @@ fn reach_ratio(imposter: &InstanceImposter, scaled: f32) -> f32 {
 /// `0x833BD0A8`, the checksum's scale squared below version 1); a scale or
 /// basis applied wrongly would carry the hull past the sphere by its
 /// factor. The bound: every vertex within 1.1 radii and 0.5 wu of the
-/// centre, for 95% of the polygons (a hull of points inside a sphere lies
+/// center, for 95% of the polygons (a hull of points inside a sphere lies
 /// inside it; the slack is the tool's simplification). The control: the
-/// same vertices twice as far from the centre leave most outside.
+/// same vertices twice as far from the center leave most outside.
 #[test]
 fn reach_sword_slayer_polygon_imposters_stay_inside_their_instances() {
-    let Some((kit, level)) = load("BLAM_TEST_HREK", GameId::HaloReach, SWORD_SLAYER) else { return };
-    let found = instance_imposters_load(&kit, &level);
-    let polygons: Vec<&InstanceImposter> = found.bsps.iter().flat_map(|b| b.build.imposters.iter()).filter(|i| i.kind == InstanceImposterKind::Polygon && i.world_radius > 0.5).collect();
+    let Some(kit) = kit(GameId::HaloReach) else { return };
+    let level = level(&kit.tags(), SWORD_SLAYER, None);
+    let found = imposters(&level);
+    let polygons: Vec<&InstanceImposter> = found.iter().flat_map(|b| b.build.imposters.iter()).filter(|i| i.kind == InstanceImposterKind::Polygon && i.world_radius > 0.5).collect();
     let inside = |scaled: f32| polygons.iter().filter(|i| reach_ratio(i, scaled) * i.world_radius <= 1.1 * i.world_radius + 0.5).count();
     let mut ratios: Vec<f32> = polygons.iter().map(|i| reach_ratio(i, 1.0)).collect();
     ratios.sort_by(f32::total_cmp);
     let at = |q: f32| ratios.get(((ratios.len() as f32 - 1.0) * q) as usize).copied().unwrap_or(0.0);
-    let moved: usize = found.bsps.iter().map(|b| b.build.counts.moved).sum();
+    let moved: usize = found.iter().map(|b| b.build.counts.moved).sum();
     let (own, doubled) = (inside(1.0), inside(2.0));
     eprintln!(
         "NOTE 20_sword_slayer polygon extent: {own} of {} inside their sphere (doubled {doubled}); reach / radius median {:.2}, 95th {:.2}, max {:.2}; {moved} moved by the checksum",
@@ -159,12 +152,12 @@ fn reach_sword_slayer_polygon_imposters_stay_inside_their_instances() {
 
 #[test]
 fn halo4_warhouse_imposters_lie_on_their_instances() {
-    let Some((kit, level)) = load("BLAM_TEST_H4EK", GameId::Halo4, WARHOUSE) else { return };
-    let found = instance_imposters_load(&kit, &level);
+    let Some(kit) = kit(GameId::Halo4) else { return };
+    let level = level(&kit.tags(), WARHOUSE, None);
+    let found = imposters(&level);
     print("ca_warhouse", &found);
-    assert_eq!(found.rules, Some(ImposterRules::Halo4));
-    assert!(!found.bsps.is_empty(), "no BSP built imposters");
-    let boxes: usize = found.bsps.iter().map(|b| b.build.counts.rainbow_boxes).sum();
+    assert!(!found.is_empty(), "no BSP built imposters");
+    let boxes: usize = found.iter().map(|b| b.build.counts.rainbow_boxes).sum();
     assert_eq!(boxes, 0, "Halo 4 builds no rainbow box");
     let (own, other, total) = placement(&found);
     eprintln!("NOTE ca_warhouse: {own} of {total} imposters lie on their instances, {other} on another's");
