@@ -363,7 +363,17 @@ impl RuntimeTag for ObjectDefinition {
             | GameId::CampaignEvolved
             | GameId::Halo5 => model_root.and_then(|model| model.reference("render model")),
         };
-        let model = render_model.and_then(|at| cx.noted(cx.runtime::<ObjectModel>(at, &())));
+        let model = render_model.and_then(|at| {
+            let loaded = match cx.runtime::<ObjectModel>(at, &()) {
+                // Stock CE scenery can name a legacy `model` even though the
+                // kit ships the PC `gbxmodel` at that path.
+                Err(TagLoadError::NotFound { .. }) if game == GameId::HaloCe && at.group == u32::from_be_bytes(*b"mode") => {
+                    cx.runtime::<ObjectModel>(TagReferenceAt { group: u32::from_be_bytes(*b"mod2"), ..at }, &())
+                }
+                loaded => loaded,
+            };
+            cx.noted(loaded)
+        });
         let shown = model.as_deref();
         let bounds = |use_: BoundsUse| {
             let mut bounds = ObjectBounds::read_with_model(&object, shown, model_root, game, use_);
@@ -376,7 +386,7 @@ impl RuntimeTag for ObjectDefinition {
         };
 
         let far_model = read_far_model(cx, model_root, shown, game);
-        let distances = read_distances(cx, render_model, model_root, shown, game);
+        let distances = read_distances(cx, model_root, shown, game);
         let distances = if far_model.is_some() { distances } else { distances.without_far_model() };
 
         // Halo CE's objects name what the later games' models do.
@@ -491,7 +501,6 @@ fn read_far_model(cx: &BuildContext<'_>, model_root: Option<&TagStruct<'_>>, mod
 /// `.model`.
 fn read_distances(
     cx: &BuildContext<'_>,
-    render_model: Option<TagReferenceAt<'_>>,
     model_root: Option<&TagStruct<'_>>,
     model: Option<&ObjectModel>,
     game: GameId,
@@ -499,7 +508,7 @@ fn read_distances(
     let sphere = ObjectBounds::of_compression_bounds(model);
     if game == GameId::HaloCe {
         // A model that didn't load is noted already.
-        let gbxmodel = render_model.filter(|_| model.is_some()).and_then(|at| cx.tag(at).ok());
+        let gbxmodel = model.and_then(|model| cx.tag(&model.render_model).ok());
         return gbxmodel.map_or(ObjectDistances::None, |tag| ObjectDistances::read(&tag.root(), &sphere, game));
     }
     model_root.map_or(ObjectDistances::None, |root| ObjectDistances::read(root, &sphere, game))

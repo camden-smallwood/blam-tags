@@ -631,11 +631,6 @@ fn lit_targets() -> TargetSet {
     TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: Vec::new() }
 }
 
-/// What a lit material of these games reads of the frame.
-fn surface_reads() -> Vec<(TargetRef, Read)> {
-    vec![(SHADOW_MASK_TARGET, Read::Material), (ALBEDO_TARGET, Read::Material), (NORMAL_TARGET, Read::Material)]
-}
-
 /// The fade of every structure instance that is not whole, by slot: its byte
 /// stays whether or not an imposter fills the rest (Halo 4 Sapien `0x140B452E0`,
 /// Halo 2 Anniversary `0x140B499E0`). An object's goes with its draw.
@@ -721,7 +716,10 @@ impl Surfaces {
             Halo4Slot::StaticLighting,
             StageDesc {
                 targets: lit_targets(),
-                reads: surface_reads(),
+                // The kit's static_lighting.fxh loads these as engine textures.
+                // They are bound at draw time and don't appear in the
+                // material's image list that the graph uses for optional reads.
+                reads: vec![(SHADOW_MASK_TARGET, Read::Sample), (ALBEDO_TARGET, Read::Sample), (NORMAL_TARGET, Read::Sample)],
                 clear: clear(self.lit_clear, None, None),
                 stencil_reference: SURFACE_REFERENCE,
                 depth_read_only: true,
@@ -819,7 +817,9 @@ impl Transparents {
                 Halo4Slot::ShadowedTransparents,
                 StageDesc {
                     targets: lit_targets(),
-                    reads: surface_reads(),
+                    // The shadowed single-pass entries shade their own surface
+                    // while sampling the deferred shadow mask.
+                    reads: vec![(SHADOW_MASK_TARGET, Read::Sample), (ALBEDO_TARGET, Read::Material), (NORMAL_TARGET, Read::Material)],
                     stencil_reference: SURFACE_REFERENCE,
                     ..StageDesc::draw(StageId::ShadowedTransparents, draw)
                 },
@@ -1136,6 +1136,19 @@ mod tests {
         assert!(Halo4Slot::Decals < Halo4Slot::AlbedoDecals, "scenario decals precede painted markings");
         assert!(Halo4Slot::StaticLighting < Halo4Slot::SinglePassComposite && Halo4Slot::SinglePassComposite < Halo4Slot::ShadowedTransparents);
         assert!(Halo4Slot::ScreenFog < Halo4Slot::SkyTransparents, "the sky's parts are not fogged twice");
+    }
+
+    #[test]
+    fn deferred_lighting_keeps_the_engine_textures_live() {
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            let stages = surfaces(game);
+            let lit = stage(&stages, StageId::StaticLighting);
+            for target in [ALBEDO_TARGET, NORMAL_TARGET, SHADOW_MASK_TARGET] {
+                assert!(lit.reads.contains(&(target, Read::Sample)), "{game:?}: {target:?}");
+            }
+            let transparent = stage(&stages, StageId::ShadowedTransparents);
+            assert!(transparent.reads.contains(&(SHADOW_MASK_TARGET, Read::Sample)), "{game:?}");
+        }
     }
 
     #[test]

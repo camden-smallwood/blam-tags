@@ -25,6 +25,25 @@ use visibility_common::{kit, loaded_level};
 
 const LEVELS: [&str; 2] = [r"levels\a30\a30", r"levels\a10\a10"];
 
+#[test]
+fn the_crashed_lifepod_loads_its_gbxmodel() {
+    let Some(kit) = kit(GameId::HaloCe) else { return };
+    let tags = kit.tags();
+    let level = loaded_level(&tags, LEVELS[0], None);
+    let path = r"scenery\vehicles\lifepod_crashed\lifepod_crashed";
+    let object = level.objects.iter().find_map(|(index, object)| {
+        let definition = level.objects.definition_of(index)?;
+        (matches!(object.origin, ObjectOrigin::Placed { .. }) && definition.tag.path.eq_ignore_ascii_case(path)).then_some(index)
+    }).expect("a placed crashed lifepod");
+    let model = level.objects.model_of(object).expect("the placed lifepod has a render model");
+    assert_eq!(model.render_model.group, Some(u32::from_be_bytes(*b"mod2")));
+    assert!(model.render_model.path.eq_ignore_ascii_case(path));
+    assert!(
+        model.regions.iter().flat_map(|region| &region.permutations).any(|permutation| permutation.sections.iter().any(|&section| section >= 0)),
+        "the lifepod has drawable geometry"
+    );
+}
+
 /// The most markers of one name a light is hung at.
 const MOST_MARKERS: usize = 8;
 
