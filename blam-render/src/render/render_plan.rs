@@ -410,12 +410,17 @@ impl ResolvedPasses {
             let pipeline = *pipelines.entry(key.clone()).or_insert(next);
             let facts = entry.passes.facts(entry_name);
             let frame_copy = question.group_background.or_else(|| facts.copies_frame.and_then(|when| question.copies[copy_index(when)]));
-            let reads = frame_copy.map_or_else(|| Arc::clone(&about.reads), |copy| {
+            let mut reads = frame_copy.map_or_else(|| Arc::clone(&about.reads), |copy| {
                 let mut reads: Vec<_> = about.reads.iter().map(|&id| if id == TargetRef::Frame(TargetId::Behind) { copy } else { id }).collect();
                 if !reads.contains(&copy) {
                     reads.push(copy);
                 }
                 reads.into()
+            });
+            entry.passes.frame_inputs(entry_name, &mut |target| {
+                if !reads.contains(&target) {
+                    reads = reads.iter().copied().chain([target]).collect();
+                }
             });
             let ce_writer = assets.game == Some(GameId::HaloCe) && entry.passes.may_write_ce_carry(entry_name);
             let resolved = ResolvedPass { entry: entry_name, key, facts, blocks: block_sizes(&pass), pass, reads, frame_copy, ce_writer };

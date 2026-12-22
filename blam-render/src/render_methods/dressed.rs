@@ -18,7 +18,7 @@ use blam_sim::render::render_view::View;
 use crate::rasterizer::rasterizer_dynamic_buffer::{BindingWriter, Bindings};
 use crate::rasterizer::rasterizer_states::PassState;
 use crate::render::render_mesh::SortPlane;
-use crate::render::render_stages::{DrawOverrides, TextureSlot};
+use crate::render::render_stages::{DrawOverrides, TargetRef, TextureSlot};
 use crate::render_methods::render_method_submit::{
     DrawContext, EntryFacts, EntryName, MaterialPasses, MaterialSort, MaterialTexture, Pass, PassRef, Sharing, VertexKind, ViewVariant, next_revision,
 };
@@ -329,6 +329,12 @@ impl MaterialPasses for Dressed {
         match self.made.iter().find(|known| known.entry == entry && known.vertex == vertex) {
             Some(known) => Some(known.pass.clone()),
             None => self.dressed_pass(entry, vertex),
+        }
+    }
+
+    fn frame_inputs(&self, entry: EntryName, visit: &mut dyn FnMut(TargetRef)) {
+        if let Some(inner) = self.inner_entry(entry) {
+            self.inner.frame_inputs(inner, visit);
         }
     }
 

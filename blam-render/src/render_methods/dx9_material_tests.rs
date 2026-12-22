@@ -152,3 +152,33 @@ fn halo2_turns_stay_in_template_order_at_each_lod() {
     assert_eq!(selected(48.0), [(0, Some("near0")), (1, Some("near1"))]);
     assert_eq!(selected(10.0), [(2, Some("far0"))]);
 }
+
+#[test]
+fn halo2_studio_lights_keep_the_authored_diffuse_and_specular_passes() {
+    use crate::render::views::render_player_view_halo2::entries;
+
+    let mut layers: [Box<[Dx9Pass]>; blam_sim::render::render_layers_dx9::DX9_LAYER_COUNT] = std::array::from_fn(|_| Box::default());
+    layers[Dx9Layer::LightDiffuse as usize] = Box::new([
+        Dx9Pass { path: "diffuse0".to_owned(), ..Dx9Pass::default() },
+        Dx9Pass { path: "diffuse1".to_owned(), ..Dx9Pass::default() },
+    ]);
+    layers[Dx9Layer::LightDiffuseHigh as usize] = Box::new([Dx9Pass { path: "high".to_owned(), ..Dx9Pass::default() }]);
+    layers[Dx9Layer::LightSpecular as usize] = Box::new([Dx9Pass { path: "specular".to_owned(), ..Dx9Pass::default() }]);
+    let shader = SurfaceShader::Halo2(Arc::new(Halo2Shader {
+        template: TagKey::kit_file(StoreId::of(Path::new("dx9 material"), None, None), "test"),
+        lighting: H2ShaderLighting { specular_brightness: 1.0, ambient_bias: 0.0 },
+        levels: Box::new([Halo2ShaderLevel { max_pixels: f32::INFINITY, layers }]),
+        flags: 0, group: 0, sort_layer: 0, available_layers: 0, missing: Box::default(),
+    }));
+    let part = Dx9Part::default();
+    let object = descriptions(&shader, Dx9Place::Object, &part);
+    let structure = descriptions(&shader, Dx9Place::Structure, &part);
+    for [diffuse, specular] in entries::DEFAULT_LIGHT_ENTRIES.into_iter().chain([entries::DEFAULT_KEY_OUTSIDE_SHADOW]) {
+        let passes = |entry| object.iter().filter(|(_, pass)| pass.entry == entry)
+            .map(|(turn, pass)| (*turn, pass.template.as_ref().unwrap().path.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(passes(diffuse), [(0, "diffuse0"), (1, "diffuse1")]);
+        assert_eq!(passes(specular), [(0, "specular")]);
+        assert!(structure.iter().all(|(_, pass)| pass.entry != diffuse && pass.entry != specular));
+    }
+}

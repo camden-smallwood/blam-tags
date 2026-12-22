@@ -35,7 +35,9 @@ use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_instance::InstanceLighting;
 use crate::render::render_mesh::{StreamDesc, layout_id_with};
 use crate::render::render_object_model::PrtKind;
+use crate::render::render_objects_halo2;
 use crate::render::render_water_halo2::carried_bumpenv;
+use crate::render::render_world::WorldKind;
 use crate::render::render_stages::{CopyWhen, OverrideValue, TargetRef};
 use crate::render::render_structure::LightKind;
 use crate::render_methods::engine_rows::{light_texture, view_texture};
@@ -365,6 +367,7 @@ enum Dx9Source {
     CePoint,
     H2Fog,
     FogVertex,
+    FogVertexRegister(usize),
     FogPixel(usize),
     ViewProjection(usize),
     Object,
@@ -650,6 +653,18 @@ fn add_h2_entry_variants(passes: &mut Vec<Dx9DrawPass>, flags: u16, place: Dx9Pl
             if let Some(entry) = entries::hologram_group_entry(pass.entry).filter(|entry| *entry != pass.entry) {
                 variants.push(Dx9DrawPass { entry, ..pass.clone() });
             }
+            let light_pass = match pass.layer {
+                Dx9Layer::LightDiffuse => Some(0),
+                Dx9Layer::LightSpecular => Some(1),
+                _ => None,
+            };
+            if let Some(light_pass) = light_pass {
+                for entry in entries::DEFAULT_LIGHT_ENTRIES.map(|light| light[light_pass])
+                    .into_iter().chain([entries::DEFAULT_KEY_OUTSIDE_SHADOW[light_pass]])
+                {
+                    variants.push(Dx9DrawPass { entry, ..pass.clone() });
+                }
+            }
         }
     }
     passes.extend(variants);
@@ -794,7 +809,9 @@ impl Dx9PassPlan {
         if description.layer == Dx9Layer::ShadowMask {
             state.stencil = crate::render_methods::render_method_submit_halo2::stencil_mark();
         }
-        if shadowed_entry(description.entry) {
+        if shadowed_entry(description.entry)
+            || crate::render::views::render_player_view_halo2::entries::DEFAULT_KEY_OUTSIDE_SHADOW.contains(&description.entry)
+        {
             state.stencil = crate::render_methods::render_method_submit_halo2::stencil_equal();
         }
         if description.entry == CE_SHADOW {
@@ -1049,6 +1066,11 @@ pub(super) fn compile_rows(pass: &Dx9DrawPass, shader: &TranslatedPass) -> (Box<
                 for at in 0..(member.count as usize).min(10 + DX9_TEXTURE_ROWS) {
                     let (source, wanted) = match at {
                         0..=3 => (Dx9Source::ViewProjection(at), BlockLifetime::Draw),
+                        6..=9 if matches!(pass.request, PassRequest::Halo1 { .. }) => {
+                            // Kit CE vertices (including environment_fog.vsh)
+                            // read fog from c6-c9, not the replacement stages' rows.
+                            (Dx9Source::FogVertexRegister(at - 6), BlockLifetime::Draw)
+                        }
                         13..=17 if ce_receiver(pass.entry) => (Dx9Source::CeLightRegister(at - 13), BlockLifetime::Draw),
                         10.. if fixed_texture_rows => (Dx9Source::Fixed(pass.texture_rows[at - 10]), BlockLifetime::Material),
                         10.. => (Dx9Source::TextureRow(at - 10), texture_lifetime),
@@ -1182,13 +1204,25 @@ impl<'a> Moment<'a> {
                 ObjectLight::None | ObjectLight::Halo3(_) | ObjectLight::Reach(_) | ObjectLight::Halo4(_) => {}
             }
         }
+        if reads_object
+            && h2_light.is_none()
+            && material.place == Dx9Place::Object
+            && matches!(&material.shader, SurfaceShader::Halo2(_))
+            && draw.world.assets.kind == WorldKind::Object
+        {
+            // A standalone object has no BSP light record. Its material
+            // still reads the usual object lighting externs.
+            h2_light = Some(render_objects_halo2::preview_light());
+        }
         if let Some(direction) = draw.frame.studio_light {
             ce_light.distant[0].direction = direction;
             if direction == [0.0; 3] {
                 ce_light.distant[0].color = [0.0; 3];
             }
             if let Some(light) = &mut h2_light {
-                light.primary_direction = direction;
+                // The view points toward the light; the H2 shader receives
+                // the incident vector and negates it for its dot product.
+                light.primary_direction = direction.map(|value| -value);
                 if direction == [0.0; 3] {
                     light.primary_color = [0.0; 3];
                 }
@@ -1231,6 +1265,16 @@ impl<'a> Moment<'a> {
             pass_light: self.pass_light,
             hud: self.hud.as_ref(),
         })
+    }
+
+    fn h2_light_vector(&self, pass: &Dx9DrawPass, direct: bool) -> [f32; 3] {
+        let mut vector = if direct { pass.light_direct } else { pass.light_indirect };
+        for &(target, which) in &pass.externs {
+            if let Dx9Target::LightVector { direct: wanted, component } = target && wanted == direct {
+                vector[component] = self.extern_value(which)[component];
+            }
+        }
+        vector
     }
 
     fn texture_rows(&self, pass: &Dx9DrawPass) -> [[f32; 4]; DX9_TEXTURE_ROWS] {
@@ -1540,6 +1584,13 @@ impl Dx9Material {
         let mut model_fog = None;
         let mut pixel_fog = None;
         let mut vertex_fog = None;
+        let fog_rows = || moment.fog.map_or(
+            [[0.0; 4], [0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 3.0]],
+            |fog| {
+                let constants = fog.vertex_constants();
+                [constants.c6, constants.c7, constants.c8, constants.c9]
+            },
+        );
         let mut vp = None;
         let description = &plan.description;
         for row in rows() {
@@ -1561,12 +1612,13 @@ impl Dx9Material {
                             [x, y, z]
                         }
                         SurfaceShader::Halo1(_) if ce_model(description) => moment.ce_light.distant[0].direction,
-                        SurfaceShader::Halo2(_) if description.layer == Dx9Layer::ObjectLightmap => {
-                            moment.h2_light.as_ref().map_or(description.light_direct, |light| light.primary_direction.map(|x| -x))
-                        }
+                        SurfaceShader::Halo2(_) => moment.h2_light_vector(description, true),
                         _ => description.light_direct,
                     };
                     row4(vec, 0.0)
+                }
+                Dx9Source::LightIndirect if matches!(&self.shader, SurfaceShader::Halo2(_)) => {
+                    row4(moment.h2_light_vector(description, false), 0.0)
                 }
                 Dx9Source::LightIndirect => row4(description.light_indirect, 0.0),
                 Dx9Source::CeLight => {
@@ -1585,13 +1637,11 @@ impl Dx9Material {
                     continue;
                 }
                 Dx9Source::FogVertex => {
-                    let rows = vertex_fog.get_or_insert_with(|| moment.fog.map_or([[0.0; 4]; 3], |fog| {
-                        let v = fog.vertex_constants();
-                        [v.c6, v.c7, v.c8]
-                    }));
-                    writer.write(member, UniformValue::Rows(rows));
+                    let rows = vertex_fog.get_or_insert_with(fog_rows);
+                    writer.write(member, UniformValue::Rows(&rows[..3]));
                     continue;
                 }
+                Dx9Source::FogVertexRegister(at) => vertex_fog.get_or_insert_with(fog_rows)[*at],
                 Dx9Source::FogPixel(at) => pixel_fog.get_or_insert_with(|| moment.fog.map_or([[0.0; 4]; 4], Halo1ViewFog::structure_fog_pass_constants))[*at],
                 Dx9Source::ViewProjection(at) => mat_row(vp.get_or_insert_with(|| draw.view.view_projection()), *at),
                 Dx9Source::Object => {
@@ -1677,6 +1727,18 @@ impl MaterialPasses for Dx9Material {
 
     fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
         self.plan(entry).map(|plan| plan.pass.clone())
+    }
+
+    fn frame_inputs(&self, entry: EntryName, visit: &mut dyn FnMut(TargetRef)) {
+        let Some(plan) = self.plan(entry) else { return };
+        for slot in &plan.textures {
+            if let TextureSlotPlan::Own(texture) = slot
+                && let Some(target @ TargetRef::Frame(_)) = texture.frame_target()
+                && target != WATER_REFRACTION_TARGET && target != FRAME_COPY_TARGET
+            {
+                visit(target);
+            }
+        }
     }
 
     fn facts(&self, entry: EntryName) -> EntryFacts {

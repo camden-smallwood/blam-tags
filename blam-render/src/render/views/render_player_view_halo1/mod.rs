@@ -436,16 +436,10 @@ fn picture_draw(id: StageId, entry: EntryName, tags: DrawableTags, pass: PassFil
 }
 
 fn sky_camera(view: View) -> View {
-    // Sapien 0x673290 draws the sky around the eye at 1/1024 scale.
+    // The CE material already places the sky around this eye at 1/1024 scale
+    // (Sapien 0x673290). Keep the view transform and only change the planes.
     let (near, far) = CameraRules::HALO1.sky_planes;
-    let mut sky = view.with_planes(near, far);
-    for column in &mut sky.view[..3] {
-        for axis in &mut column[..3] {
-            *axis /= 1024.0;
-        }
-    }
-    sky.view[3] = [0.0, 0.0, 0.0, 1.0];
-    sky
+    view.with_planes(near, far)
 }
 
 #[cfg(test)]
@@ -473,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sky_uses_its_own_planes_and_stays_centered_on_the_eye() {
+    fn the_sky_uses_its_own_planes_without_reapplying_the_model_scale() {
         let forward = [0.0, 1.0, 0.0];
         let position = [20.0, 100.0, 7.0];
         let camera = View {
@@ -483,12 +477,13 @@ mod tests {
         };
         let sky = sky_camera(camera);
         let depth = |distance| {
-            let [x, y, z, w] = sky.clip([0.0, distance, 0.0]);
+            // The material's world transform has already placed the vertex.
+            let [x, y, z, w] = sky.clip([position[0], position[1] + distance, position[2]]);
             assert_eq!((x, y), (0.0, 0.0));
             z / w
         };
-        assert!((depth(4.0) - 1.0).abs() < 1e-5);
-        assert!(depth(4_194_304.0).abs() < 1e-5);
-        assert_eq!(sky.position, camera.position);
+        assert!((depth(1.0 / 256.0) - 1.0).abs() < 1e-5);
+        assert!(depth(4096.0).abs() < 1e-5);
+        assert_eq!(sky.view, camera.view);
     }
 }

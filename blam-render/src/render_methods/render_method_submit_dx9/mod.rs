@@ -122,6 +122,8 @@ pub enum Dx9Target {
     Row { row: usize, component: usize },
     /// The tint toward the eye, or at a glancing angle.
     Tint { facing: bool, component: usize },
+    /// A component of the direct or indirect vertex light vector.
+    LightVector { direct: bool, component: usize },
 }
 
 /// A pass with everything the shader's tag gives it.

@@ -164,6 +164,10 @@ pub mod entries {
         [EntryName("h2 light 0 diffuse"), EntryName("h2 light 0 specular")],
         [EntryName("h2 light 1 diffuse"), EntryName("h2 light 1 specular")],
     ];
+    /// The key light's receiver passes while self shadow marks the stencil.
+    pub const DEFAULT_KEY_OUTSIDE_SHADOW: [EntryName; 2] = [
+        EntryName("h2 light 0 diffuse outside shadow"), EntryName("h2 light 0 specular outside shadow"),
+    ];
 
     /// The layers a hologram group draws, in the order it draws them: the
     /// layer's own entry, and the entry of its twin in a group. The twin is
@@ -451,9 +455,33 @@ impl Halo2Frame {
             }
         }
         if default_lights || warm {
-            for [diffuse, specular] in entries::DEFAULT_LIGHT_ENTRIES {
-                out.push(Halo2Slot::LightReceivers, solid(StageId::LightDiffuse, diffuse, object));
-                out.push(Halo2Slot::LightReceivers, solid(StageId::LightSpecular, specular, object));
+            for (index, (pair, light)) in entries::DEFAULT_LIGHT_ENTRIES.into_iter().zip(DEFAULT_LIGHTS).enumerate() {
+                let row = |[x, y, z]: [f32; 3]| OverrideValue::Vec4([x, y, z, 0.0]);
+                let overrides = Arc::new(DrawOverrides {
+                    values: vec![
+                        (None, "u_light_position", row(light.position)),
+                        (None, "u_light_falloff", row([light.falloff_scale(), 0.0, 0.0])),
+                        (None, "light_diffuse_color", row(light.color)),
+                        (None, "light_specular_color", row(light.specular)),
+                    ],
+                    ..DrawOverrides::default()
+                });
+                let mut push = |[diffuse, specular]| {
+                    for (id, entry) in [(StageId::LightDiffuse, diffuse), (StageId::LightSpecular, specular)] {
+                        let mut stage = solid(id, entry, object);
+                        if let StageKind::Draw(draw) = &mut stage.kind {
+                            draw.overrides = Some(Arc::clone(&overrides));
+                        }
+                        out.push(Halo2Slot::LightReceivers, stage);
+                    }
+                };
+                let shadowed_key = index == 0 && studio.switches.self_shadow;
+                if !shadowed_key || warm {
+                    push(pair);
+                }
+                if index == 0 && (shadowed_key || warm) {
+                    push(entries::DEFAULT_KEY_OUTSIDE_SHADOW);
+                }
             }
         }
     }

@@ -1,6 +1,10 @@
 //! Halo 2 material requests for the shared object model builder.
 
+use blam_sim::render::render_globals_dx9::{
+    DEFAULT_AMBIENT, DEFAULT_DIRECT_COLOR, DEFAULT_DIRECT_VECTOR, DEFAULT_INDIRECT_COLOR, DEFAULT_INDIRECT_VECTOR,
+};
 use blam_sim::render::render_layers_dx9::Dx9Layer;
+use blam_sim::render::render_objects_static_lighting_halo2::Halo2RenderLighting;
 use blam_sim::render_methods::render_method_forms::MethodPlace;
 use blam_sim::render_methods::surface_shader::{SurfaceShader, surface_shader};
 use blam_tags::render_geometry::{GeometryMesh, VertexStream};
@@ -21,6 +25,20 @@ use crate::render_methods::render_method_submit::MaterialEntry;
 
 /// The Halo 2 skinned vertex shader's bank holds 64 node matrices.
 static SPEC: ModelSpec = ModelSpec { node_slots: 64, unweighted_slot: false };
+
+/// The stock two-light record for an object opened without a level. The
+/// colors match the kit's no-lightmap pass literals.
+pub(crate) fn preview_light() -> Halo2RenderLighting {
+    let rgb = |[x, y, z, _]: [f32; 4]| [x, y, z];
+    Halo2RenderLighting {
+        ambient: rgb(DEFAULT_AMBIENT),
+        primary_color: rgb(DEFAULT_DIRECT_COLOR),
+        primary_direction: rgb(DEFAULT_DIRECT_VECTOR),
+        secondary_color: rgb(DEFAULT_INDIRECT_COLOR),
+        secondary_direction: rgb(DEFAULT_INDIRECT_VECTOR),
+        ..Halo2RenderLighting::null()
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct H2ModelRules {

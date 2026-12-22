@@ -213,11 +213,18 @@ fn fill_vertex(draw: &mut Dx9DrawPass, pass: &Dx9Pass, uses: RowUse, tags: &Tags
         let value = parameter_of(pass, &constant.parameter);
         let which = extern_of(value, tags);
         if lightmap && matches!(constant.register, LIGHT_DIRECT_REGISTER | LIGHT_INDIRECT_REGISTER) {
-            let vector = if constant.register == LIGHT_DIRECT_REGISTER { &mut draw.light_direct } else { &mut draw.light_indirect };
+            let direct = constant.register == LIGHT_DIRECT_REGISTER;
+            let vector = if direct { &mut draw.light_direct } else { &mut draw.light_indirect };
+            let mask = match constant.components.value_channel() {
+                Some(channel @ 0..3) => std::array::from_fn(|component| component == channel),
+                _ => [true, true, true, false],
+            };
             let value = value.map_or([0.0; 4], parameter_vector);
-            match constant.components.value_channel() {
-                Some(channel @ 0..3) => vector[channel] = value[channel],
-                _ => *vector = [value[0], value[1], value[2]],
+            for component in written(mask) {
+                vector[component] = value[component];
+                if let Some(which) = which {
+                    draw.externs.push((Dx9Target::LightVector { direct, component }, which));
+                }
             }
             continue;
         }

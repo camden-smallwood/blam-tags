@@ -249,8 +249,14 @@ impl LevelVisibility {
 
     fn portal_region(&self, view: &View, start: ClusterReference, limit: WalkLimit) -> Walk {
         let mut projection = walk_projection(view);
-        if let Some(far) = limit.far.filter(|_| limit.portals) {
-            projection.z_far = Some(projection.z_far.map_or(far, |own| own.min(far)));
+        if let Some(far) = limit.far {
+            if limit.portals {
+                projection.z_far = Some(projection.z_far.map_or(far, |own| own.min(far)));
+            } else if self.rules.family == GameFamily::Halo1 {
+                // A visible CE sky model disables the portal distance test.
+                // Receivers still use the finite distance stored in `Walk::far`.
+                projection.z_far = None;
+            }
         }
         let region = visibility_build_region(&self.portals, self.rules, &projection, start, &self.activity);
         Walk { region, projection, far: limit.far }
@@ -1293,6 +1299,20 @@ mod tests {
         let stopped = walk(&world, WalkLimit { far: Some(2.0), portals: true });
         assert!(stopped.clusters.len() < 6 && !stopped.set.contains(0));
         assert_eq!(stopped.walk.expect("a walk").projection.z_far, Some(2.0));
+    }
+
+    #[test]
+    fn a_ce_sky_removes_the_portal_far_plane_but_keeps_the_receiver_limit() {
+        let level = level(&VisibilityRules::HALO1, PortalGraph::default(), None);
+        let mut view = view([0.5, 0.0, 0.0]);
+        view = view.with_planes(0.0078125, Some(1024.0));
+        assert_eq!(walk_projection(&view).z_far, Some(1024.0));
+
+        let sky = level.portal_region(&view, at(0), WalkLimit { far: Some(80.0), portals: false });
+        assert_eq!((sky.projection.z_far, sky.far), (None, Some(80.0)));
+
+        let indoor = level.portal_region(&view, at(0), WalkLimit { far: Some(80.0), portals: true });
+        assert_eq!((indoor.projection.z_far, indoor.far), (Some(80.0), Some(80.0)));
     }
 
     #[test]

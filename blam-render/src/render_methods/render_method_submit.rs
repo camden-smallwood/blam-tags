@@ -215,6 +215,11 @@ pub trait MaterialPasses: Any + Send + Sync {
 
     fn facts(&self, entry: EntryName) -> EntryFacts;
 
+    /// Fixed frame inputs specific to this entry. A material can write a
+    /// texture in one layer and sample it in another. Called on resolution,
+    /// before deciding which attachments can be transient.
+    fn frame_inputs(&self, _entry: EntryName, _visit: &mut dyn FnMut(TargetRef)) {}
+
     /// Writes made by this pass to CE's carried state, before it draws.
     fn ce_carry_writes(&self, _entry: EntryName, _draw: &DrawContext<'_>) -> crate::render_methods::dx9_material::CeCarryWrites {
         crate::render_methods::dx9_material::CeCarryWrites::default()
