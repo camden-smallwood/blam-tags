@@ -470,9 +470,6 @@ impl MaterialPasses for WaterMaterial {
             let transform = water_transform(&self.definition, &WaterCamera::of(view));
             let texture_rows = self.inner.texture_rows_for(self.source, draw).unwrap_or_default();
             let mut bank = decorator_bank(view, &transform, true, &texture_rows, None, fade_row(None));
-            for row in &mut bank[1] {
-                *row = -*row;
-            }
             bank[WATER_FIRST_ROW..WATER_FIRST_ROW + 5].copy_from_slice(&water_vertex_rows(&self.definition, view_planes(view)[1]));
             bank[203..208].fill([0.0; 4]);
             bank[26][0] = ripple_bias(view.size[1]);
@@ -500,11 +497,10 @@ fn write_rows(bytes: &mut [u8], offset: usize, rows: &[[f32; 4]]) {
 
 fn water_vertex(stage: &Arc<ShaderStage>) -> Arc<ShaderStage> {
     let StageSource::Glsl { source, fragment: false } = stage.source() else { return Arc::clone(stage) };
-    // Water computes its own screen UVs from the projection bank. Apply
-    // the vertical turn there, before the kit's vertex code computes them.
-    // The grid writes the whole bank, including lanes whose value is zero.
-    let source = source.replace("    gl_Position.y = -gl_Position.y;\n", "")
-        .replace("baboon_register(material_vertex_c[", "water_register(material_vertex_c[");
+    // The kit translator negates c[1] for screen UVs and undoes that turn
+    // on its clip output, which the linker then turns for rasterization.
+    // Keep those turns; the grid only replaces the entire register bank.
+    let source = source.replace("baboon_register(material_vertex_c[", "water_register(material_vertex_c[");
     let Some((version, body)) = source.split_once('\n') else { return Arc::clone(stage) };
     let source = format!("{version}\nvec4 water_register(vec4 base, vec4 drawn) {{ return drawn; }}\n{body}");
     ShaderStage::new(stage.label(), StageSource::Glsl { source: source.into(), fragment: false }, stage.entry())
