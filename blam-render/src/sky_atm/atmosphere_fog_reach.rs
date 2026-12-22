@@ -75,9 +75,6 @@ pub(super) fn table_rows(fog: &FogView, constants: ScreenFogConstants) -> [[f32;
 const ATM_PS: [&str; 4] = [
     "k_ps_atmosphere_constants.atm_data0", "k_ps_atmosphere_constants.atm_data1", "k_ps_atmosphere_constants.atm_data2", "k_ps_atmosphere_constants.atm_data3",
 ];
-const ATM_VS: [&str; 4] = [
-    "k_vs_atmosphere_constants.atm_data0", "k_vs_atmosphere_constants.atm_data1", "k_vs_atmosphere_constants.atm_data2", "k_vs_atmosphere_constants.atm_data3",
-];
 
 pub(super) fn table_values(rows: &[[f32; 4]; 8]) -> DrawOverrides {
     let mut values: Vec<_> = ATM_PS.into_iter().zip(rows).map(|(name, row)| (None, name, OverrideValue::Vec4(*row))).collect();
@@ -87,7 +84,9 @@ pub(super) fn table_values(rows: &[[f32; 4]; 8]) -> DrawOverrides {
 }
 
 pub(super) fn strip_values(view: &View, constants: &ScreenFogConstants, lut: &[[f32; 4]]) -> DrawOverrides {
-    let mut values: Vec<_> = ATM_VS.into_iter().zip(&constants.vectors).map(|(name, row)| (None, name, OverrideValue::Vec4(*row))).collect();
+    // The strip casts the vertex LUT register to atmosphere constants.
+    // Reflection keeps the backing array's name, not the cast's field names.
+    let mut values = vec![(None, "k_vs_LUT_constants.lut_data", OverrideValue::Rows(Arc::from(&constants.vectors[..4])))];
     // Both fragment variants read the lookup; the lit variant also reads the light.
     for (name, row) in ["k_ps_atmosphere_fog_constants.fog_data0", "k_ps_atmosphere_fog_constants.fog_data1", "k_ps_atmosphere_fog_constants.fog_data2"]
         .into_iter().zip(&constants.vectors[4..])
