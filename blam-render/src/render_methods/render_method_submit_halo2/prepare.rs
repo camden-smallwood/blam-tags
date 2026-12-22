@@ -63,7 +63,7 @@ pub(super) fn draw_pass(pass: &Dx9Pass, layer: Dx9Layer, place: Dx9Place) -> Dx9
     };
     let vertex = vertex_for(pass, place, kind, None);
     let request = PassRequest::Halo2 {
-        file: ShaderFile::Kit(format!("rasterizer\\pixel_shaders_dx9\\{}", pass.pixel_shader_file())),
+        file: ShaderFile::Kit(format!("tags\\rasterizer\\pixel_shaders_dx9\\{}", pass.pixel_shader_file())),
         vertex,
         cases: [
             ("light_definition_specular_enabled", 1),

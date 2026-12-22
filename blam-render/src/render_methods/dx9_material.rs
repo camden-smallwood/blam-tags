@@ -1801,7 +1801,11 @@ impl MaterialPasses for Dx9Material {
             for (at, (binding, texture)) in interface.textures.iter().zip(&plan.textures).enumerate() {
                 match texture {
                     TextureSlotPlan::Own(texture) => {
-                        visit(texture, binding.kind);
+                        // Refraction is view-dependent and declared by the
+                        // water-copy recipe. Warm the stand-in for dry views.
+                        if texture.frame_target() != Some(WATER_REFRACTION_TARGET) {
+                            visit(texture, binding.kind);
+                        }
                         if let Some(stand_in) = &plan.stand_ins[at] {
                             visit(stand_in, binding.kind);
                         }

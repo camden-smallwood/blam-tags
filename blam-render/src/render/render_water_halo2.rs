@@ -263,6 +263,17 @@ pub(crate) fn refraction_copies(stages: &mut [StageDesc], allowed: bool) {
         let is_sorted = stage.id == StageId::Transparents;
         let may_copy = allowed && (is_grid || is_sorted && !grid_copies);
         draw.copy_before.retain(|copy| copy.to != WATER_REFRACTION_TARGET || may_copy);
+        if !allowed {
+            stage.reads.retain(|(target, _)| *target != WATER_REFRACTION_TARGET);
+        } else if is_sorted && grid_copies {
+            // The draw's copy request no longer advertises the read to the
+            // planner. Keep the grid's copy alive for the sorted readers.
+            for (target, read) in &mut stage.reads {
+                if *target == WATER_REFRACTION_TARGET {
+                    *read = Read::Sample;
+                }
+            }
+        }
         grid_copies |= is_grid && draw.copy_before.iter().any(|copy| copy.to == WATER_REFRACTION_TARGET);
     }
 }

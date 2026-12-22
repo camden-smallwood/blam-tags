@@ -84,6 +84,7 @@ use crate::render::views::game_views::{H2PrtRow, Halo2Game, Halo2View};
 use crate::render::views::render_plain_frame::plain_level_frame;
 use crate::render::views::render_view_frame::{ExposureValue, GameView, GameViewState};
 use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialTexture};
+use crate::render_methods::render_method_submit_halo2::WATER_REFRACTION_TARGET;
 
 /// What the level's own solid stages and those of its objects select.
 const WORLD: DrawableTags = STRUCTURE.union(DrawableTags::OBJECT);
@@ -673,10 +674,10 @@ impl GameFrame for Halo2Frame {
             let sky = Self::sky(&fog, visible.outside);
             skies.show_sky(&mut visible, sky);
         }
-        if let Some(state) = state.halo2_mut() {
-            if let Some(objects) = &self.objects {
-                state.objects = ObjectView::choose(cx, objects, &state.objects, &mut visible);
-            }
+        if let Some(state) = state.halo2_mut()
+            && let Some(objects) = &self.objects
+        {
+            state.objects = ObjectView::choose(cx, objects, &state.objects, &mut visible);
         }
         hide_layers(&mut visible, cx.world, cx.input.layers);
         if let Some(state) = state.halo2_mut() {
@@ -789,8 +790,8 @@ fn draw(entry: EntryName, tags: DrawableTags, pass: PassFilter) -> DrawStage {
 /// frame graph counts a read only where one does.
 fn layer_stage(id: StageId, draw: DrawStage) -> StageDesc {
     let mut reads = [TargetId::TexAccum, TargetId::Behind, TargetId::DepthAsColor].map(|id| (TargetRef::Frame(id), Read::Material)).to_vec();
-    if draw.copy_before.iter().any(|copy| copy.to == TargetRef::Frame(TargetId::SecondCopy)) {
-        reads.push((TargetRef::Frame(TargetId::SecondCopy), Read::Material));
+    if draw.copy_before.iter().any(|copy| copy.to == WATER_REFRACTION_TARGET) {
+        reads.push((WATER_REFRACTION_TARGET, Read::Material));
     }
     StageDesc { targets: on_picture(), reads, ..StageDesc::draw(id, draw) }
 }
