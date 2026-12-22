@@ -963,6 +963,8 @@ impl ScenarioParts {
     pub const ACOUSTICS: Self = Self(1 << 19);
     pub const FLOCKS: Self = Self(1 << 20);
     pub const META: Self = Self(1 << 21);
+    /// Card rows read on demand from the current layer documents.
+    pub const EDITOR_LISTS: Self = Self(1 << 22);
 
     pub const fn or(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -2933,6 +2935,9 @@ impl ScenarioModel {
         let heard = edits.fields || edits.any(ACOUSTIC_BLOCKS) || edits.any(CLUSTER_SOUND_BLOCKS) || edits.any(&CLUSTER_DATA_BLOCKS);
         if heard && replace(&mut after.acoustics, ScenarioAcoustics::read(&layers, tags)) {
             parts = parts.or(ScenarioParts::ACOUSTICS);
+        }
+        if edits.any(&["cinematics", "ai objectives", "squads", "scripting data", "thespian"]) {
+            parts = parts.or(ScenarioParts::EDITOR_LISTS);
         }
         after.layers = Arc::new(layer_records(&layers, lists.maps, edits.prints));
         still_wanted(tags)?;

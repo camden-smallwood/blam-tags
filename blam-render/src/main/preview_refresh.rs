@@ -354,8 +354,11 @@ impl<'a> Refreshing<'a> {
             self.rebuild(&mut change, &remade)?;
         }
         match &change.update {
-            LevelUpdate::Nothing => return Ok(None),
-            LevelUpdate::Data => {}
+            // Identical contents need no world edit. Publish the new stamps
+            // so a deferred editor list can still read the matching version.
+            LevelUpdate::Nothing if before.scenario.layers.iter().zip(change.level.scenario.layers.iter())
+                .all(|(old, new)| old.version.same(&new.version)) => return Ok(None),
+            LevelUpdate::Nothing | LevelUpdate::Data => {}
             LevelUpdate::Edit => self.world_edit(before, &change)?,
             LevelUpdate::Reload(why) => return Err(Ends::Reload(why.clone())),
         }
