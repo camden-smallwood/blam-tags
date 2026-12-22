@@ -1,37 +1,34 @@
 //! Kit tests: every HUD shader translates, and each game's HUD draws. A kit
 //! not set up is skipped.
 
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 
-use blam_sim::interface::chud::chud_definitions::{HudDefinition, ScreenMode, read_hud_definition};
-use blam_sim::interface::chud::chud_globals_definitions::{HudGlobals, read_hud_globals};
+use blam_shade::shader_library::{ShaderLibrary, ShaderLibraryConfig};
+use blam_sim::interface::chud::chud_definitions::{HudDefinition, ScreenMode};
+use blam_sim::interface::chud::chud_globals_definitions::{GLOBALS_PATH, HudGlobals, HudSkin};
 use blam_sim::interface::chud::chud_layout::{Motion, Values, default_states};
-use blam_sim::interface::chud::chud_text::HudText;
-use blam_sim::interface::chud::hud_interfaces_halo1::{ce_hud_globals, load_ce_hud};
-use blam_sim::interface::chud::new_hud_definitions_halo2::{h2_hud_globals, read_h2_hud_definition};
-use blam_sim::tag_files::tag_loader::TagLoader;
-use blam_sim::tag_files::test_kits::{kit_loader, kit_root, kit_source};
+use blam_sim::interface::chud::hud_interfaces_halo1::ce_hud_globals;
+use blam_sim::interface::chud::new_hud_definitions_halo2::h2_hud_globals;
+use blam_sim::render_methods::shader_files::TagShaderFiles;
+use blam_sim::tag_files::TagKit;
+use blam_sim::tag_files::test_kits::{kit, kit_root};
 use blam_tags::game::GameId;
 
-use super::chud_draw::{HiddenLayers, HudScene, HudSources, Look, SceneSettings, build_scene, widget_string};
+use super::chud_draw::{HiddenLayers, HudScene, HudSources, Look, SceneSettings, build_scene};
 use super::chud_load::HudArt;
 use super::chud_rasterizer::{HudFrame, HudRenderer};
-use super::chud_shader_definitions::{HudPass, chud_pass};
-use super::chud_shaders_halo1::ce_pass;
+use super::chud_shader_definitions::{HudPass, engine_request};
 use crate::cache::{Budget, ResourceCaches};
+use crate::cache::texture_cache::TextureCache;
 use crate::rasterizer::rasterizer::Gpu;
 use crate::rasterizer::rasterizer_readback::read_back;
-use crate::rasterizer::rasterizer_shader_definitions_gen3::Gen3Sources;
+use crate::render::views::render_view_frame::ViewId;
 
 /// The HUD shader files a kit ships: every `chud_*` source but the shared
 /// headers, which have no entry points of their own.
 fn chud_files(tags: &Path, game: GameId) -> Vec<String> {
-    let folder = match game {
-        GameId::HaloReach => tags.join("shaders").join("chud"),
-        _ => tags.join("shaders"),
-    };
+    let reach = game == GameId::HaloReach;
+    let folder = if reach { tags.join("shaders").join("chud") } else { tags.join("shaders") };
     let mut files: Vec<String> = std::fs::read_dir(folder)
         .into_iter()
         .flatten()
@@ -40,10 +37,7 @@ fn chud_files(tags: &Path, game: GameId) -> Vec<String> {
             let name = entry.file_name().to_string_lossy().into_owned();
             let stem = name.strip_suffix(".hlsl_include")?;
             // Halo 3 names its tags after the whole file: `chud_meter_hlsl`.
-            let stem = match game {
-                GameId::HaloReach => stem,
-                _ => stem.strip_suffix("_hlsl")?,
-            };
+            let stem = if reach { stem } else { stem.strip_suffix("_hlsl")? };
             // Cortana's screen effects are not widget shaders.
             let widget = stem.starts_with("chud_")
                 && !stem.starts_with("chud_cortana")
@@ -58,13 +52,18 @@ fn chud_files(tags: &Path, game: GameId) -> Vec<String> {
 #[test]
 fn every_chud_shader_translates() {
     let mut failures = Vec::new();
+    let library = ShaderLibrary::new(ShaderLibraryConfig::default());
     for game in [GameId::HaloReach, GameId::Halo3, GameId::Halo3Odst] {
-        let Some((source, tags)) = kit_source(game).zip(kit_root(game)) else { continue };
-        let mut sources = Gen3Sources::new(&crate::host::test_host(), &source);
-        let files = chud_files(&tags, game);
+        let Some((kit, folder)) = kit(game).zip(kit_root(game)) else { continue };
+        let tags = kit.tags();
+        let shaders = library.session(TagShaderFiles::new(&tags));
+        let files = chud_files(&folder, game);
         assert!(!files.is_empty(), "{game:?}: no HUD shaders found in the kit");
         for file in files {
-            if let Err(error) = chud_pass(&mut sources, &file).and_then(HudPass::of_linked) {
+            let pass = engine_request(Some(game), &file).ok_or_else(|| "no engine shader entry".to_owned())
+                .and_then(|request| shaders.pass(&request).map_err(|fault| format!("{fault:?}")))
+                .and_then(|pass| HudPass::of_engine(&pass));
+            if let Err(error) = pass {
                 failures.push(format!("{game:?} {file}: {error}"));
             }
         }
@@ -74,42 +73,33 @@ fn every_chud_shader_translates() {
 
 /// `hud` as `game`'s kit draws it, settled, with every
 /// value as it rests.
-fn scene_of(loader: &TagLoader, game: GameId, hud: &mut HudDefinition, globals: &HudGlobals) -> HudScene {
-    let tags = kit_root(game).expect("a kit");
-    let source = kit_source(game).expect("a kit");
+fn scene_of(kit: &TagKit, library: &ShaderLibrary, hud: &HudDefinition, globals: &HudGlobals) -> HudScene {
+    let tags = kit.tags();
+    let shaders = library.session(TagShaderFiles::new(&tags));
     let mode = ScreenMode::FullscreenWide;
-    let mut sources = Gen3Sources::new(&crate::host::test_host(), &source);
-    let art = HudArt::load(loader, Some(&tags), hud, globals, mode, &mut |file| {
-        let pass = match game {
-            GameId::HaloCe => ce_pass(tags.parent().expect("the kit's root"), file),
-            _ => chud_pass(&mut sources, file).and_then(HudPass::of_linked),
-        };
-        pass.map(Arc::new)
-    });
-    assert!(art.errors.is_empty(), "{game:?}: {:#?}", art.errors);
-    for (file, pass) in &art.passes {
-        assert!(pass.is_ok(), "{game:?} {file}: {:?}", pass.as_ref().err());
+    let mut art = HudArt::load(&tags, &shaders, hud, globals, mode);
+    let game = tags.game();
+    let problems: Vec<_> = art.problems().collect();
+    assert!(problems.is_empty(), "{game:?}: {problems:#?}");
+    assert!(art.images.values().any(|bitmap| bitmap.image(false).is_some()), "{game:?}: no bitmaps read");
+    let mut nudged = HudDefinition::clone(hud);
+    if let Some(placement) = nudged.collections.iter_mut().flat_map(|collection| &mut collection.widgets)
+        .find_map(|widget| widget.base.placements.first_mut())
+    {
+        placement.offset.i += 1.0;
     }
-    assert!(!art.images.is_empty(), "{game:?}: no bitmaps read");
-    let (values, text) = (Values::default(), HudText::read(loader, tags.parent(), hud, globals));
-    let mut texts = HashMap::new();
-    for (collection_index, collection) in hud.collections.iter().enumerate() {
-        for (widget_index, widget) in collection.widgets.iter().enumerate() {
-            if let Some((font, string)) = widget_string(&text, widget, &values)
-                && let Some(image) = text.image(font, &string)
-            {
-                texts.insert((collection_index, widget_index), image);
-            }
-        }
-    }
+    let tags = kit.tags();
+    let shaders = library.session(TagShaderFiles::new(&tags));
+    assert!(!art.refresh(&tags, &shaders, &nudged, globals, mode), "{game:?}: a nudge rebuilt the art");
     build_scene(
-        &HudSources { hud, globals, art: &art, texts: &texts },
+        &HudSources { hud, globals, art: &art },
         &SceneSettings {
             mode,
             hidden: &HiddenLayers::default(),
             states: &default_states(),
-            values: &values,
+            values: &Values::default(),
             motion: Motion { animate: false, boot: None, clock: f32::INFINITY },
+            shader_seconds: 0.0,
             look: Look::Game,
             curved: true,
             lowered_crosshair: false,
@@ -134,17 +124,18 @@ fn lit_pixels(gpu: &Gpu, scene: &HudScene) -> usize {
         view_formats: &[],
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut caches = ResourceCaches::new(gpu, Budget::default());
+    let mut caches = ResourceCaches::new(gpu, Budget::UNLIMITED);
+    caches.textures = TextureCache::new(gpu, 0);
     let mut renderer = HudRenderer::new(gpu);
     let whole = [0.0, 0.0, size[0] as f32, size[1] as f32];
     // Its pipelines asked for, then drawn with once they are built.
     for frame in 1..=2 {
-        renderer.prepare(gpu, &mut caches, &HudFrame { view: 0, scene, whole, clip: whole, target: size, format, frame, owner: None });
+        renderer.prepare(gpu, &mut caches, &HudFrame { view: ViewId(0), scene, whole, clip: whole, target: size, format, frame, owner: None });
         caches.pipelines.wait_idle();
     }
     let notes = renderer.take_notes();
     assert!(notes.is_empty(), "{notes:#?}");
-    let report = renderer.report(0, 2).expect("the frame was prepared");
+    let report = renderer.report(ViewId(0), 2).expect("the frame was prepared");
     assert!(report.ready(), "{report:#?}");
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     {
@@ -158,7 +149,7 @@ fn lit_pixels(gpu: &Gpu, scene: &HudScene) -> usize {
             })],
             ..Default::default()
         });
-        renderer.paint(0, &mut pass);
+        renderer.paint(ViewId(0), &mut pass);
     }
     gpu.queue.submit([encoder.finish()]);
     let pixels = read_back(gpu, &target, wgpu::TextureAspect::All, 0, 0).expect("the picture reads back");
@@ -173,29 +164,33 @@ fn each_games_hud_draws() {
         eprintln!("each_games_hud_draws: no wgpu adapter");
         return;
     };
+    let library = ShaderLibrary::new(ShaderLibraryConfig::default());
     for game in [GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach] {
-        let Some(source) = kit_source(game) else { continue };
-        let loader = kit_loader(&source);
+        let Some(kit) = kit(game) else { continue };
+        let tags = kit.tags();
         let mode = ScreenMode::FullscreenWide;
-        let (mut hud, globals) = match game {
-            GameId::HaloCe => (load_ce_hud(&loader, r"ui\hud\cyborg", mode).expect("the Cyborg's HUD"), ce_hud_globals()),
+        let (hud, globals) = match game {
+            GameId::HaloCe => (
+                tags.runtime::<HudDefinition>((b"unhi", r"ui\hud\cyborg"), &mode).expect("the Cyborg's HUD"),
+                ce_hud_globals(),
+            ),
             GameId::Halo2 => {
-                let tag = loader
-                    .load(r"ui\hud\masterchief", "new_hud_definition", *b"nhdt")
-                    .or_else(|_| loader.load(r"objects\characters\unsc\masterchief\masterchief", "new_hud_definition", *b"nhdt"))
+                let hud = tags.runtime::<HudDefinition>((b"nhdt", r"ui\hud\masterchief"), &mode)
+                    .or_else(|_| tags.runtime::<HudDefinition>((b"nhdt", r"objects\characters\unsc\masterchief\masterchief"), &mode))
                     .expect("the Master Chief's HUD");
-                (read_h2_hud_definition(&tag, mode), h2_hud_globals())
+                (hud, h2_hud_globals())
             }
-            _ => {
+            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => {
                 let path = if game == GameId::Halo3Odst { r"ui\chud\smg_silenced" } else { r"ui\chud\assault_rifle" };
-                let tag = loader
-                    .load(path, "chud_definition", *b"chdt")
-                    .or_else(|_| loader.load(r"ui\chud\assault_rifle", "chud_definition", *b"chdt"))
+                let hud = tags.runtime::<HudDefinition>((b"chdt", path), &mode)
+                    .or_else(|_| tags.runtime::<HudDefinition>((b"chdt", r"ui\chud\assault_rifle"), &mode))
                     .expect("a weapon's HUD");
-                (read_hud_definition(&loader, &tag), read_hud_globals(&loader, 0))
+                let globals = tags.runtime::<HudGlobals>((b"chgd", GLOBALS_PATH), &HudSkin(0)).expect("the HUD globals");
+                (hud, HudGlobals::clone(&globals))
             }
+            GameId::Halo2Amp | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => continue,
         };
-        let scene = scene_of(&loader, game, &mut hud, &globals);
+        let scene = scene_of(&kit, &library, &hud, &globals);
         let lit = lit_pixels(&gpu, &scene);
         eprintln!("{game:?}: {} quads, {lit} pixels", scene.quads.len());
         assert!((200..1280 * 720 / 3).contains(&lit), "{game:?}: {lit} pixels lit");

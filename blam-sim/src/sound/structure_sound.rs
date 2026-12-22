@@ -889,10 +889,13 @@ fn read_transition(e: &TagStruct<'_>, palette: &[Option<u16>], sector_base: usiz
     };
     let samples = [mapped(e, "sample 0", palette), mapped(e, "sample 1", palette)];
     let locations = [location("location 0"), location("location 1")];
+    let [i, j, k] = e.read_point3d("up").to_array();
+    // Reach 0x140440630, Halo 4 0x14051A6A0, H2A 0x140518830.
+    let up = if i * i + j * j + k * k == 0.0 { [0.0, 0.0, 1.0] } else { [i, j, k] };
     TransitionGate {
         center: e.read_point3d("center").to_array(),
         forward: e.read_point3d("forward").to_array(),
-        up: e.read_point3d("up").to_array(),
+        up,
         width: e.real("half width"),
         height: e.real("half height"),
         samples,
@@ -945,6 +948,25 @@ fn same_element(a: &TagStruct<'_>, b: &TagStruct<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transition_uses_world_up_only_when_the_stored_vector_is_zero() {
+        use blam_tags::TagFile;
+        let path = blam_tags::test_kits::definitions_root().join("haloreach_mcc").join("scenario.json");
+        let mut tag = TagFile::new(&path).expect("Reach scenario");
+        {
+            let mut root = tag.root_mut();
+            let mut field = root.field_mut("acoustic transitions").expect("transition block");
+            let mut block = field.as_block_mut().expect("transition rows");
+            block.add_element();
+            block.add_element();
+            let mut row = block.element_mut(1).expect("the second transition");
+            row.field_mut("up").expect("up vector").set(TagFieldData::RealPoint3d(blam_tags::math::RealPoint3d { x: 0.0, y: 2.0, z: 0.0 })).expect("a three-component up vector");
+        }
+        let rows = tag.root().elements("acoustic transitions");
+        assert_eq!(read_transition(&rows[0], &[], 0, 0).up, [0.0, 0.0, 1.0]);
+        assert_eq!(read_transition(&rows[1], &[], 0, 0).up, [0.0, 2.0, 0.0]);
+    }
 
     /// `halo2_tag_test` `0x4537A0` / `0x430E40` (sound environments) and
     /// `0x44F4A0` (backgrounds): Halo 2's stored `interpolation speed` is a

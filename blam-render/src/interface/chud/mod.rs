@@ -5,8 +5,8 @@
 //!
 //! Halo 3, ODST and Reach draw through the kit's own HUD shaders
 //! ([`chud_shader_definitions`]), Halo 2 through its `pixel_shaders_dx9`
-//! sources ([`chud_shaders_halo2`]), and Halo CE through one small pass of
-//! ours ([`chud_shaders_halo1`]), as its own were fixed function.
+//! sources ([`chud_shaders_halo2`]), and Halo CE through its screen passes
+//! ([`chud_shaders_halo1`]).
 
 pub mod chud_draw;
 pub mod chud_load;

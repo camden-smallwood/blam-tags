@@ -106,14 +106,24 @@ impl CarriedThings {
         let mut things = Self::default();
         for index in family {
             let Some(object) = objects.get(index) else { continue };
-            // A sky object hangs nothing in the world but flares, and those
-            // are listed with the level's own.
+            let Some(definition) = objects.definition_of(index) else { continue };
+            let Some(wearer) = Wearer::of(objects, index, definition, &without_model) else { continue };
             if matches!(object.origin, ObjectOrigin::Sky { .. }) {
+                // Halo 4 and H2A start the active BSP defaults' sky effects
+                // as attached effects on the sky objects (0x140E2D180).
+                // Direct sky flares are collected with the level's flares.
+                if matches!(objects.game, GameId::Halo4 | GameId::Halo2Amp) && !object.bsps.is_empty() {
+                    for attachment in &definition.attachments {
+                        if attachment.tag.group == Some(u32::from_be_bytes(*b"effe"))
+                            && let Some(effect) = form::<EffectDefinition>(&attachment.tag, tags)
+                        {
+                            Hanger::attachment(attachment).place_effect(&effect, &wearer, &attachment.marker, &mut things.effects);
+                        }
+                    }
+                }
                 continue;
             }
-            let Some(definition) = objects.definition_of(index) else { continue };
             let Some(slot) = object.definition.and_then(|at| by_definition.get_mut(at as usize)) else { continue };
-            let Some(wearer) = Wearer::of(objects, index, definition, &without_model) else { continue };
             slot.get_or_insert_with(|| DefinitionThings::read(definition, objects.game, tags)).place(&wearer, &mut things);
         }
         things
@@ -280,6 +290,10 @@ impl Hanger {
 
     fn each<D>(self, definition: &Arc<D>, places: Vec<MarkerAt>) -> impl Iterator<Item = Carried<D>> {
         places.into_iter().map(move |at| self.at(definition, at))
+    }
+
+    fn place_effect(self, definition: &Arc<EffectDefinition>, wearer: &Wearer<'_>, name: &str, out: &mut Vec<Carried<EffectDefinition>>) {
+        out.extend(wearer.first(name, &ORIGIN).map(|at| self.at(definition, at)));
     }
 }
 
@@ -474,7 +488,7 @@ impl<'a> DefinitionThings<'a> {
                 Hung::Light(light) => light.place(name, wearer, hanger, things),
                 Hung::CheapLight(light) => things.cheap_lights.extend(hanger.each(light, wearer.lights(name))),
                 Hung::Flare(flare) => things.flares.extend(hanger.each(flare, each(MarkerUse::Flare))),
-                Hung::Effect(effect) => things.effects.extend(wearer.first(name, &ORIGIN).map(|at| hanger.at(effect, at))),
+                Hung::Effect(effect) => hanger.place_effect(effect, wearer, name, &mut things.effects),
                 Hung::Trail(trail) => things.trails.extend(hanger.each(trail, each(MarkerUse::Trail))),
                 // The submit that draws an object's flares draws its volumes.
                 Hung::Volume(volume) => things.volumes.extend(hanger.each(volume, each(MarkerUse::Flare))),
@@ -716,6 +730,68 @@ mod tests {
         assert_eq!(markers(&owner.attached("", MarkerUse::Flare)), [None]);
         assert!(owner.lights("missing").is_empty());
         assert!(owner.attached("missing", MarkerUse::Flare).is_empty());
+    }
+
+    #[test]
+    #[ignore = "needs Halo 4 and Halo 2 Anniversary editing kits"]
+    fn bsp_default_skies_start_their_authored_flare_effects_on_sky_objects() {
+        use crate::animations::clip_poses::ObjectClips;
+        use crate::effects::effects::started::{EffectHost, StartedEffects};
+        use crate::game::world_clock::WorldClock;
+        use crate::objects::object_states::{ObjectMoment, ObjectStates};
+        use crate::scenario::scenario_constants::BspMask;
+        use crate::scenario::scenario_zone_state::{LevelInputs, LoadedLevel};
+        use crate::tag_files::test_kits;
+
+        let fixtures: [(GameId, &str, &[&str]); 2] = [
+            (
+                GameId::Halo4,
+                r"levels\multi\ca_tower\ca_tower",
+                &[r"levels\multi\ca_tower\fx\ca_tower_sun_01a", r"levels\multi\ca_tower\fx\ca_tower_sun_02a"],
+            ),
+            (
+                GameId::Halo2Amp,
+                r"levels\sway\ca_zanzibar\ca_zanzibar",
+                &[r"levels\sway\ca_zanzibar\fx\zanz_sunflare"],
+            ),
+        ];
+        for (game, scenario, flare_paths) in fixtures {
+            let Some(kit) = test_kits::kit(game) else { continue };
+            let tags = kit.tags();
+            let inputs = LevelInputs { scenario, selection: None, creation: Default::default(), previous: None, threads: 1 };
+            let level = LoadedLevel::load(&tags, &inputs).expect("the sky's level loads");
+            let sky_rows: Vec<_> = level.objects.iter().filter_map(|(index, object)| {
+                matches!(object.origin, ObjectOrigin::Sky { .. }).then_some(index)
+            }).collect();
+            let carried = CarriedThings::of(&level.objects, &sky_rows, &tags);
+            let mut started = StartedEffects::new(&level.objects, &carried, &[], &tags);
+            let mut states = ObjectStates::new(Arc::clone(&level.objects), ObjectClips::new(&tags));
+            let mut clock = WorldClock::for_game(game);
+            let step = clock.accept_frame(1.0 / f64::from(clock.tick_rate()));
+            let moment = ObjectMoment { time: clock.seconds(), dt: step.seconds() as f32, step, eyes: &[] };
+            states.step(&moment);
+            started.step(&states, &moment);
+            for path in flare_paths {
+                let matching: Vec<_> = started.iter().filter(|run| {
+                    run.definition.events.iter().flat_map(|event| &event.parts).any(|part| {
+                        matches!(&part.kind, EffectPartKind::Flare(flare) if flare.tag.path == *path)
+                    })
+                }).collect();
+                assert_eq!(matching.len(), 1, "{path}");
+                let run = matching[0];
+                let EffectHost::Object(at) = &run.host else { panic!("{path} has no object host") };
+                assert_eq!(run.owner, Some(at.object));
+                assert_eq!(run.placed, None);
+                assert!(sky_rows.contains(&at.object));
+            }
+            assert!(carried.flares.is_empty(), "direct sky flares use the level list");
+
+            let mut inactive = (*level.objects).clone();
+            for sky in &sky_rows {
+                inactive.objects[sky.at()].bsps = BspMask::EMPTY;
+            }
+            assert!(CarriedThings::of(&inactive, &sky_rows, &tags).effects.is_empty());
+        }
     }
 
     /// Halo 2's own volume of a light has scale 1, whatever its marker's.

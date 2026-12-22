@@ -854,23 +854,27 @@ pub struct SectorVolume {
     pub sink: f32,
     /// The `acoustics` palette index.
     pub palette: Option<u16>,
-    /// The refreshed top and bottom planes: unit normal and offset (`n·p = d`).
+    /// The refreshed top and bottom planes: normal and offset (`n·p = d`).
     pub top: ([f32; 3], f32),
     pub bottom: ([f32; 3], f32),
 }
 
 impl SectorVolume {
-    /// A sector with its planes refreshed as Reach `0x82F9CBB0` does
-    /// (native.md §3 step 3): each stored plane's normal (world up when it
-    /// reads zero, as an unprocessed loose tag can) anchored at the vertices'
-    /// mean XY, the top at the highest vertex Z plus `height`, the bottom at
-    /// the lowest vertex Z minus `sink`.
+    /// Refresh both planes as Sapien does (Reach `0x140441A80`, Halo 4
+    /// `0x14051B8F0`). Replace a near-zero normal with world up and flip any
+    /// downward normal before computing its offset at the mean XY and the
+    /// appropriate vertex Z extreme.
     pub fn new(points: Vec<[f32; 3]>, top_normal: [f32; 3], bottom_normal: [f32; 3], height: f32, sink: f32, palette: Option<u16>) -> SectorVolume {
-        let unit = |n: [f32; 3]| {
-            let length = dot(n, n).sqrt();
-            if length > 1e-6 && length.is_finite() { [n[0] / length, n[1] / length, n[2] / length] } else { [0.0, 0.0, 1.0] }
+        let upward = |n: [f32; 3]| {
+            if n.iter().any(|x| !x.is_finite()) || n.iter().all(|x| x.abs() < 0.0001) {
+                [0.0, 0.0, 1.0]
+            } else if n[2] < 0.0 {
+                n.map(|x| -x)
+            } else {
+                n
+            }
         };
-        let (top_n, bottom_n) = (unit(top_normal), unit(bottom_normal));
+        let (top_n, bottom_n) = (upward(top_normal), upward(bottom_normal));
         let count = points.len().max(1) as f32;
         let (mut mx, mut my) = (0.0f32, 0.0f32);
         let (mut max_z, mut min_z) = (f32::NEG_INFINITY, f32::INFINITY);
@@ -2134,6 +2138,16 @@ mod tests {
         // Fewer than three points hold nothing.
         assert!(!SectorVolume::new(vec![[0.0; 3], [1.0, 0.0, 0.0]], [0.0; 3], [0.0; 3], 10.0, 10.0, None).contains([0.5, 0.0, 0.0]));
         assert!(!SectorVolume::new(Vec::new(), [0.0; 3], [0.0; 3], 10.0, 10.0, None).contains([0.0; 3]));
+    }
+
+    #[test]
+    fn a_sector_flips_a_downward_plane_and_restores_a_near_zero_normal() {
+        let points = vec![[0.0; 3], [4.0, 0.0, 0.0], [4.0, 4.0, 0.0], [0.0, 4.0, 0.0]];
+        let sector = SectorVolume::new(points, [-0.5, 0.0, -1.0], [0.00005, 0.0, 0.0], 2.0, 1.0, None);
+        assert_eq!(sector.top, ([0.5, 0.0, 1.0], 3.0));
+        assert_eq!(sector.bottom, ([0.0, 0.0, 1.0], -1.0));
+        assert!(sector.contains([2.0, 2.0, 1.5]));
+        assert!(!sector.contains([2.0, 2.0, 2.5]));
     }
 
     #[test]

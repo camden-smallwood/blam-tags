@@ -1,24 +1,32 @@
 //! Halo CE's HUD shaders: the kit's own `shaders\\fx` pixel shaders over its
 //! `shaders\\vsh\\screen.vsh`, as its screen geometry draws.
 
-use std::path::Path;
-
+use blam_shade::shader_library::{Halo1Vertex, PassRequest, TranslatedPass};
 use blam_sim::interface::chud::hud_interfaces_halo1::CeLook;
 use blam_sim::render::render_blend_dx9::{Dx9Blend, Dx9BlendEquation, Dx9BlendFactor};
 use blam_tags::render_method::AlphaBlendMode;
 
 use super::chud_draw::Blend;
-use super::chud_shader_definitions::HudPass;
-use crate::rasterizer::rasterizer_shader_definitions::StageSource;
-use crate::render::render_structure_halo1::CeStructureShaders;
+use super::chud_shader_definitions::{HudPass, Registers};
 
-/// `SCREENPROJ_OFFSET` (`rasterizer_dx9_vsh_constants.h`): the projection's
-/// four rows, then the texture scale.
-const SCREENPROJ: u32 = 13;
+/// `screen.vsh`'s constants, `SCREENPROJ_OFFSET` (13) and up
+/// (`rasterizer_dx9_vsh_constants.h`): the projection's four rows, then the
+/// texture scale. Its vertices are sent already in clip space and its texture
+/// coordinates as they are.
+const SCREENPROJ: Registers = &[
+    (13, [1.0, 0.0, 0.0, 0.0]),
+    (14, [0.0, 1.0, 0.0, 0.0]),
+    (15, [0.0, 0.0, 1.0, 0.0]),
+    (16, [0.0, 0.0, 0.0, 1.0]),
+    (17, [1.0; 4]),
+];
 
-/// Half of one step of an 8-bit channel: a pixel whose place in the order
-/// is the meter's value itself is lit.
-const HALF_STEP: f32 = 0.002;
+/// One over the steps of a meter's gradient: `1 / max(gradient * 8, 1)`, the
+/// gradient always 1 (Sapien `0x571F70`).
+const GRADIENT_STEP: f32 = 1.0 / 8.0;
+
+/// The least a meter's `min alpha` counts as: the shader divides by it.
+const LEAST_ALPHA: f32 = 0.001;
 
 /// The `shaders\\fx` file `look` draws with, without its extension.
 pub fn ce_shader_file(look: &CeLook) -> &'static str {
@@ -28,25 +36,24 @@ pub fn ce_shader_file(look: &CeLook) -> &'static str {
     }
 }
 
-/// The pass of the kit's `shaders\\fx` shader `file` ([`ce_shader_file`]),
-/// `root` the kit's root folder.
-pub fn ce_pass(root: &Path, file: &str) -> Result<HudPass, String> {
-    let linked = CeStructureShaders::new(root).pass("screen.vsh", &format!("{file}.psh"))?;
-    let text = |source: &StageSource| match source {
-        StageSource::Glsl { source, .. } => Ok(source.to_string()),
-        _ => Err(format!("{file}: not GLSL")),
-    };
-    let mut interface = linked.interface.as_ref().clone();
-    // CE's link names its attributes as the stage does (`a_POSITION0`).
-    for attribute in &mut interface.attributes {
-        if let Some(semantic) = attribute.semantic.strip_prefix("a_") {
-            attribute.semantic = semantic.to_owned();
-        }
+/// What the shader library makes the pass of `file` ([`ce_shader_file`]) from.
+pub(super) fn ce_request(file: &str) -> PassRequest {
+    PassRequest::Halo1 {
+        vertex: Halo1Vertex::Kit("screen.vsh".to_owned()),
+        file: format!("{file}.psh"),
+        entry: "main".to_owned(),
+        alpha_reference: None,
     }
-    HudPass::placed(&text(&linked.vertex.source)?, text(&linked.pixel.source)?, interface)
 }
 
-/// How `look` mixes over what is under it. `screen_meter` writes its colour
+/// `pass`, of `file`, as the HUD draws it. `screen_meter` reads its bitmap
+/// twice, the second time (`s1`) without a filter, for the pixels' order
+/// (Sapien `0x571F70` sets stage 1's filters to point).
+pub(super) fn ce_hud_pass(file: &str, pass: &TranslatedPass) -> Result<HudPass, String> {
+    HudPass::of_placed(pass, SCREENPROJ, (file == "screen_meter").then_some(1))
+}
+
+/// How `look` mixes over what is under it. `screen_meter` writes its color
 /// already faded, and in its alpha how much of what is behind shows
 /// through.
 pub fn ce_blend(look: &CeLook) -> Blend {
@@ -61,65 +68,99 @@ pub fn ce_blend(look: &CeLook) -> Blend {
     }
 }
 
-/// The pass's constants for `look`, by register, with the game value
+/// The pixel shader's constants for `look`, by register, with the game value
 /// `value` and the widget's fade `alpha`.
 ///
-/// `screen_meter` lights the pixels whose blue (the order they light in: the
-/// ammo meters' bullets count up 4, 8, 12... in their A8Y8 bitmaps) is
-/// under `flash_color.a`, and draws the rest in `background_color`, both
-/// through the bitmap's alpha, its shape. What the game puts in its
-/// registers is in no tag or file, so these are worked out from what the
-/// shader does with them: one colour along the whole meter (both ends of
-/// its gradient), no flash, as an MCC capture shows.
+/// `screen_meter`'s are the meter's own fields (Sapien `0x5C9780` reads them,
+/// `0x571F70` puts them in the registers). It lights the pixels whose blue
+/// (the order they light in: the ammo meters' bullets count up 4, 8, 12... in
+/// their A8Y8 bitmaps) is under the meter's place, from the least color to the
+/// most along the bar, and draws the rest in the empty color, both through the
+/// bitmap's alpha, its shape. The flash (`c2`'s color) lasts while a shield
+/// layer charges, which the preview has none of.
 pub fn ce_constants(look: &CeLook, value: f32, alpha: f32) -> Vec<(u32, [f32; 4])> {
-    let mut constants = match look {
+    match look {
         CeLook::Tint([red, green, blue, opacity]) => vec![(0, [*red, *green, *blue, opacity * alpha])],
-        CeLook::Meter { min, max, empty: [red, green, blue, opacity], .. } => {
-            let value = value.clamp(0.0, 1.0);
-            let [r, g, b] = std::array::from_fn(|channel| min[channel] + (max[channel] - min[channel]) * value);
-            // Nothing lights on an empty meter.
-            let reach = if value > 0.0 { value + HALF_STEP } else { 0.0 };
+        CeLook::Meter { min, max, empty, input, place, opacity, translucency, least_alpha, health } => {
+            // A weapon with no rounds sends every color and the place as 0,
+            // the empty color with its alpha: nothing shows.
+            let spent = input.ends_with("ammo") && value <= 0.0;
+            let most = match health {
+                Some(health) if value <= health.least_below => *min,
+                Some(health) if value < health.medium_below => health.medium,
+                Some(_) | None => *max,
+            };
+            let place = if spent { 0.0 } else { place.of(value) };
+            let [least, most] = if spent { [[0.0; 3]; 2] } else { [*min, most] };
+            let [red, green, blue, cover] = if spent { [0.0; 4] } else { *empty };
+            let tint = 1.0 - opacity;
             vec![
-                (0, [r, g, b, 1.0]),
-                (1, [r, g, b, 1.0]),
-                (2, [0.0, 0.0, 0.0, reach]),
-                (3, [red * opacity, green * opacity, blue * opacity, 1.0 - opacity * alpha]),
-                (4, [alpha, alpha, alpha, 1.0 - alpha]),
-                (5, [0.0, 0.0, 0.0, 1.0]),
+                (0, [least[0], least[1], least[2], place]),
+                (1, [most[0], most[1], most[2], GRADIENT_STEP]),
+                (2, [0.0, 0.0, 0.0, place]),
+                (3, [red, green, blue, 1.0 - cover]),
+                (4, [tint, tint, tint, *translucency]),
+                (5, [0.0, 0.0, 0.0, least_alpha.max(LEAST_ALPHA)]),
             ]
         }
-    };
-    // Its vertices are sent already in clip space, and its texture
-    // coordinates as they are.
-    let projection = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0], [1.0; 4]];
-    constants.extend((SCREENPROJ..).zip(projection));
-    constants
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_sim::interface::chud::hud_interfaces_halo1::{HealthColors, MeterPlace};
 
-    /// What `screen_meter` makes of its constants (its arithmetic, written
-    /// out) is the lit colour up to the value and the empty one past it,
-    /// each laid over by its alpha, the bitmap's and the fade.
+    fn meter(input: &str, health: Option<HealthColors>) -> CeLook {
+        CeLook::Meter {
+            min: [1.0, 0.0, 0.0],
+            max: [0.0, 0.0, 1.0],
+            empty: [0.2, 0.4, 0.6, 0.25],
+            input: input.to_owned(),
+            place: MeterPlace { scale: 1.0, multiplier: 4.0, bias: 0.0, least: 0 },
+            opacity: 0.5,
+            translucency: 0.75,
+            least_alpha: 0.0,
+            health,
+        }
+    }
+
+    /// The registers of `screen_meter` come from the meter at 0x571F70.
     #[test]
-    fn a_meter_lights_up_to_its_value() {
-        let look = CeLook::Meter { min: [1.0, 0.0, 0.0], max: [0.0, 0.0, 1.0], empty: [0.2, 0.4, 0.6, 0.5], input: String::new() };
-        let drawn = |value: f32, order: f32, shape: f32, fade: f32| {
-            let constants = ce_constants(&look, value, fade);
-            let c = |register: u32| constants.iter().find(|(at, _)| *at == register).unwrap().1;
-            let empty = order + 0.5 - c(2)[3] >= 0.5;
-            let picked = if empty { c(3) } else { let [r, g, b, _] = c(0); [r, g, b, c(4)[3]] };
-            let behind = picked[3] + (1.0 - picked[3]) * (c(5)[3] - shape).clamp(0.0, 1.0) / c(5)[3];
-            ([0, 1, 2].map(|channel| picked[channel] * shape * c(4)[channel]), behind)
-        };
-        let close = |(color, behind): ([f32; 3], f32), want: [f32; 3], under: f32| {
-            color.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5) && (behind - under).abs() < 1e-5
-        };
-        assert!(close(drawn(0.5, 0.5, 1.0, 1.0), [0.5, 0.0, 0.5], 0.0), "the value itself is lit");
-        assert!(close(drawn(0.5, 0.52, 1.0, 1.0), [0.1, 0.2, 0.3], 0.5), "past it is empty");
-        assert!(close(drawn(0.0, 0.0, 1.0, 1.0), [0.1, 0.2, 0.3], 0.5), "an empty meter lights nothing");
-        assert!(close(drawn(0.5, 0.1, 0.5, 0.5), [0.125, 0.0, 0.125], 0.75), "faded");
+    fn a_meters_registers_are_its_own_fields() {
+        let look = meter("weapon loaded ammo", None);
+        // 15 rounds of 4 each: the place is the byte 60.
+        let place = 60.0 / 255.0;
+        let expected = vec![
+                (0, [1.0, 0.0, 0.0, place]),
+                (1, [0.0, 0.0, 1.0, 0.125]),
+                (2, [0.0, 0.0, 0.0, place]),
+                (3, [0.2, 0.4, 0.6, 0.75]),
+                (4, [0.5, 0.5, 0.5, 0.75]),
+                (5, [0.0, 0.0, 0.0, 0.001]),
+        ];
+        assert_eq!(ce_constants(&look, 15.0, 1.0), expected);
+    }
+
+    #[test]
+    fn a_weapon_with_no_rounds_shows_no_meter() {
+        let constants = ce_constants(&meter("weapon loaded ammo", None), 0.0, 1.0);
+        assert_eq!(constants[0].1, [0.0; 4]);
+        assert_eq!(constants[1].1[..3], [0.0; 3]);
+        assert_eq!(constants[2].1, [0.0; 4]);
+        assert_eq!(constants[3].1, [0.0, 0.0, 0.0, 1.0]);
+        // Any other meter at 0 still shows its empty color.
+        let constants = ce_constants(&meter("weapon heat", None), 0.0, 1.0);
+        assert_eq!(constants[3].1, [0.2, 0.4, 0.6, 0.75]);
+    }
+
+    #[test]
+    fn healths_second_color_goes_by_its_value() {
+        let health = HealthColors { medium: [1.0, 1.0, 0.0], medium_below: 0.5, least_below: 0.25 };
+        let look = meter("unit health", Some(health));
+        let second = |value: f32| ce_constants(&look, value, 1.0)[1].1;
+        assert_eq!(second(1.0), [0.0, 0.0, 1.0, 0.125]);
+        assert_eq!(second(0.4), [1.0, 1.0, 0.0, 0.125]);
+        assert_eq!(second(0.25), [1.0, 0.0, 0.0, 0.125]);
     }
 }

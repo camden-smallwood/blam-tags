@@ -365,7 +365,15 @@ impl RuntimeTag for ObjectDefinition {
         };
         let model = render_model.and_then(|at| cx.noted(cx.runtime::<ObjectModel>(at, &())));
         let shown = model.as_deref();
-        let bounds = |use_: BoundsUse| ObjectBounds::read_with_model(&object, shown, model_root, game, use_);
+        let bounds = |use_: BoundsUse| {
+            let mut bounds = ObjectBounds::read_with_model(&object, shown, model_root, game, use_);
+            if kind == ObjectType::SoundScenery
+                && let Some(radius) = crate::sound::sound_scenery::loaded_bounding_radius(game)
+            {
+                bounds.radius = radius;
+            }
+            bounds
+        };
 
         let far_model = read_far_model(cx, model_root, shown, game);
         let distances = read_distances(cx, render_model, model_root, shown, game);

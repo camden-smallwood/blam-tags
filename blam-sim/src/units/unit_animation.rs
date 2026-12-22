@@ -169,11 +169,7 @@ impl UnitHolds {
     }
 
     pub fn play(&self, clips: &ObjectClips, chain: &Arc<AnimationGraphChain>, clip: ClipRef, primary: Option<&Equippable>, secondary: Option<&Equippable>) -> Result<ClipPlay, String> {
-        let mut play = ClipPlay {
-            clip: clips.load(chain, clip)?, nodes: chain.node_map(clip.graph, &self.nodes),
-            clock: PlaybackClock::Loop, time: 0.0, overlays: Vec::new(), muted: Arc::default(),
-            root_movement: false, weapon_ik: Vec::new(), hand_pose: None,
-        };
+        let mut play = clips.play(chain, clip, &self.nodes)?;
         let primary = primary.or(self.held[0].as_ref().map(|held| &held.option));
         let secondary = secondary.or(self.held[1].as_ref().map(|held| &held.option));
         let mut layer = |id: ClipRef, mask: Option<bool>, center: Option<usize>| -> Result<(), String> {

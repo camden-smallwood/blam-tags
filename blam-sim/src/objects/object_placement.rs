@@ -1791,10 +1791,10 @@ impl<'a> ObjectPass<'a> {
         stand.stand(&place)
     }
 
-    /// A row for each of the scenario's skies, which stand at the origin in
-    /// every active BSP and are never faded. From Halo 3 on a sky is a scenery
-    /// object (`create_sky_object`); the `sky ` tag of Halo CE and Halo 2 is no
-    /// object and gives its model alone.
+    /// A row for each of the scenario's skies, which stand at the origin and
+    /// are never faded. From Halo 3 on a sky is a scenery object
+    /// (`create_sky_object`); the `sky ` tag of Halo CE and Halo 2 is no object
+    /// and gives its model alone.
     fn skies(&mut self, level: &Level) {
         for (at, sky) in level.scenario.skies.iter().enumerate() {
             let Ok(index) = u8::try_from(at) else { break };
@@ -1832,7 +1832,15 @@ impl<'a> ObjectPass<'a> {
                 row.model = Some(self.out.add_model(model));
             }
             row.name = sky.name.and_then(|name| level.scenario.object_names.get(usize::from(name))).map(|name| name.name.clone());
-            row.bsps = level.active;
+            row.bsps = if matches!(self.out.game, GameId::Halo4 | GameId::Halo2Amp) {
+                // The BSP's default sky is the one made with its effects
+                // (Halo 4 tag_test 0x140480A90, 0x140E2D180).
+                level.active.iter()
+                    .filter(|&bsp| level.scenario.bsps.get(usize::from(bsp)).and_then(|bsp| bsp.default_sky) == Some(u16::from(index)))
+                    .fold(BspMask::EMPTY, BspMask::with)
+            } else {
+                level.active
+            };
             row.fade = ObjectFade::None;
             self.push(row);
         }

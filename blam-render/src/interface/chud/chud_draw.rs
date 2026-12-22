@@ -11,7 +11,10 @@ use blam_sim::interface::chud::chud_layout::{
     Affine, ELITE, Extent, GameStates, Motion, Values, curvature_basis, is_count, lay_out, safe_area, still_moving,
 };
 use blam_sim::interface::chud::chud_text::HudText;
+use blam_sim::interface::chud::hud_interfaces_halo1::CeLook;
+use blam_sim::interface::chud::new_hud_definitions_halo2::SpecialHudType;
 use blam_sim::render::render_blend_dx9::Dx9Blend;
+use blam_sim::render_methods::render_method_definitions_halo2::H2HudValues;
 use blam_tags::math::matrix_math::RealAffine2d;
 use blam_tags::math::{RealPoint2d, RealVector2d};
 use blam_tags::render_method::AlphaBlendMode;
@@ -19,7 +22,8 @@ use blam_tags::render_method::AlphaBlendMode;
 use super::chud_load::HudArt;
 use super::chud_shader_definitions::HudPass;
 use super::chud_shaders_halo1::{ce_blend, ce_constants, ce_shader_file};
-use super::chud_shaders_halo2::ShaderMap;
+use super::chud_shaders_halo2::{H2HudState, ShaderMap, h2_custom_colors};
+use crate::render_methods::render_method_submit::MaterialTexture;
 
 /// How a HUD draws its widgets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -86,6 +90,8 @@ pub struct HudQuad {
     /// draws without.
     pub shader: Option<(String, Arc<HudPass>)>,
     pub image: Option<WidgetImage>,
+    /// The texture source ready to queue for this image.
+    pub(super) texture: Option<MaterialTexture>,
     /// Where its sprite lands on the virtual screen.
     pub transform: Affine,
     /// Its origin on the virtual screen.
@@ -112,7 +118,7 @@ pub struct HudQuad {
 /// What one frame of the HUD draws, back to front.
 #[derive(Clone)]
 pub struct HudScene {
-    pub quads: Vec<HudQuad>,
+    pub quads: Arc<[HudQuad]>,
     pub curvature: Curvature,
     pub background: [f32; 3],
     pub look: Look,
@@ -390,9 +396,6 @@ pub struct HudSources<'a> {
     pub globals: &'a HudGlobals,
     /// Its widgets' bitmaps and shaders.
     pub art: &'a HudArt,
-    /// Each text widget's string, written out, for this frame's values, by
-    /// collection and widget.
-    pub texts: &'a HashMap<(usize, usize), WidgetImage>,
 }
 
 /// What a scene is drawn for: the screen mode, game state and values, and
@@ -405,6 +408,8 @@ pub struct SceneSettings<'a> {
     pub values: &'a Values,
     /// How widgets move: animated, and booting up.
     pub motion: Motion,
+    /// The tab's game clock in seconds, including while widget motions settle.
+    pub shader_seconds: f64,
     pub look: Look,
     /// Bend the HUD through the globals' curvature, as the game does.
     pub curved: bool,
@@ -434,12 +439,25 @@ impl HiddenLayers {
 
 /// The scene `settings` ask for.
 pub fn build_scene(sources: &HudSources<'_>, settings: &SceneSettings<'_>) -> HudScene {
-    let HudSources { hud, globals, art, texts } = *sources;
-    let HudArt { images, elite_images, passes, h2_shading, h2_screen_readers, .. } = art;
-    let SceneSettings { mode, hidden, states, values, motion, look, curved, lowered_crosshair, background, crisp_pixels } = *settings;
+    let HudSources { hud, globals, art } = *sources;
+    let SceneSettings { mode, hidden, states, values, motion, shader_seconds, look, curved, lowered_crosshair, background, crisp_pixels } = *settings;
     let elite = values.get(ELITE) >= 0.5;
+    let mut texts = HashMap::new();
+    for (collection, group) in hud.collections.iter().enumerate() {
+        if hidden.huds.contains(&group.layer) {
+            continue;
+        }
+        for (index, widget) in group.widgets.iter().enumerate() {
+            let key = (collection, index);
+            if !hidden.hides(collection, index)
+                && let Some(text) = art.text_image(key, widget, values)
+            {
+                texts.insert(key, text);
+            }
+        }
+    }
     let image_of = |key: &(usize, usize)| {
-        elite.then(|| elite_images.get(key)).flatten().or_else(|| images.get(key)).or_else(|| texts.get(key))
+        art.images.get(key).and_then(|image| image.image(elite)).or_else(|| texts.get(key).map(Arc::as_ref))
     };
     let mut curvature = globals.curvature(mode);
     // ODST lowers the whole middle of its screen in its curvature (its
@@ -454,7 +472,7 @@ pub fn build_scene(sources: &HudSources<'_>, settings: &SceneSettings<'_>) -> Hu
         curvature.crosshair = globals.crosshair_location * (height * 0.8);
     }
     let mut laid_out = lay_out(hud, mode, &curvature, states, values, motion, &|collection, widget| {
-        image_of(&(collection, widget)).map(|image| Extent { size: image.size, reach: image.reach })
+        image_of(&(collection, widget)).map(|art| Extent { size: art.image.size, reach: art.image.reach })
     });
     laid_out.retain(|quad| {
         !hidden.huds.contains(&hud.collections[quad.collection].layer) && !hidden.hides(quad.collection, quad.widget)
@@ -467,83 +485,94 @@ pub fn build_scene(sources: &HudSources<'_>, settings: &SceneSettings<'_>) -> Hu
                 .as_ref()
                 .is_some_and(|animation| still_moving(animation, motion.clock))
         });
-    let quads = laid_out
-        .into_iter()
-        .filter_map(|quad| {
-            let widget = &hud.collections[quad.collection].widgets[quad.widget];
-            let render = widget.base.render.clone().unwrap_or_default();
-            let h2 = h2_shading.get(&(quad.collection, quad.widget));
-            let ce = widget.base.ce.as_ref();
-            let shader = match h2 {
-                Some(shading) => Some((shading.key.clone(), shading.pass.clone())),
-                None => ce
-                    .map(ce_shader_file)
-                    .or_else(|| globals.shader_file(&render))
-                    .and_then(|file| Some((file.to_owned(), passes.get(file)?.as_ref().ok()?.clone()))),
+    let mut quads = Vec::with_capacity(laid_out.len());
+    let no_render = Render::default();
+    let h2_state = H2HudState::preview(elite, values);
+    for quad in laid_out {
+        let key = (quad.collection, quad.widget);
+        let widget = &hud.collections[quad.collection].widgets[quad.widget];
+        let render = widget.base.render.as_ref().unwrap_or(&no_render);
+        let h2 = art.h2_shading.get(&key);
+        let ce = widget.base.ce.as_ref();
+        let shader = match h2 {
+            Some(shading) => Some((shading.key.clone(), shading.pass.clone())),
+            None => ce
+                .map(ce_shader_file)
+                .or_else(|| globals.shader_file(render))
+                .and_then(|file| Some((file.to_owned(), art.passes.get(file)?.draw.as_ref().ok()?.clone()))),
+        };
+        // Halo 2 and CE can show the widget's bitmap when a shader is absent.
+        let unshaded = globals.shader_files.is_empty();
+        if look == Look::Game && ((shader.is_none() && !unshaded) || art.h2_screen_readers.contains(&key)) {
+            continue;
+        }
+        let art_image = image_of(&key);
+        let image = art_image.map(|art| {
+            let mut image = art.image.clone();
+            // The animation's window, inside the sprite's own.
+            if let Some([scale_x, scale_y, left, top]) = quad.texture {
+                let [sprite_x, sprite_y, sprite_left, sprite_top] = image.uv;
+                image.uv = [
+                    sprite_x * scale_x,
+                    sprite_y * scale_y,
+                    sprite_left + sprite_x * left,
+                    sprite_top + sprite_y * top,
+                ];
+            }
+            image
+        });
+        let special = widget.base.h2_special;
+        let shield_meter = look == Look::Game && h2.is_some() && special == SpecialHudType::UnitShieldMeter;
+        let layers = if shield_meter { h2_state.shield_layers().count() as u8 } else { 1 };
+        let blend = match (h2, ce) {
+            (Some(shading), _) if look == Look::Game => Blend::of_h2(shading.blend),
+            (None, Some(ce)) if look == Look::Game && shader.is_some() => ce_blend(ce),
+            _ if look == Look::Bitmaps || unshaded => Blend::ALPHA,
+            _ => Blend::of(&render.blend),
+        };
+        for layer in 0..layers {
+            let inputs = if shield_meter { h2_state.shield_inputs(layer) } else { values.of(&widget.base) };
+            let constants = match (h2, ce) {
+                (Some(shading), _) if look == Look::Game => {
+                    let hud = H2HudValues { fade: quad.alpha, colors: h2_custom_colors(special, layer, &h2_state) };
+                    shading.constants(shader_seconds, &hud, inputs, values)
+                }
+                (None, Some(ce)) if look == Look::Game => {
+                    let value = match ce {
+                        CeLook::Meter { input, .. } => values.get(input),
+                        CeLook::Tint(_) => 0.0,
+                    };
+                    ce_constants(ce, value, quad.alpha)
+                }
+                _ => Vec::new(),
             };
-            // Halo 2's and CE's widgets draw with shaders of their own kind:
-            // one that can't be read shows its bitmap as it is.
-            let unshaded = globals.shader_files.is_empty();
-            if look == Look::Game && shader.is_none() && !unshaded {
-                return None;
-            }
-            // A distortion of the world behind, which a plain background
-            // shows as nothing.
-            if look == Look::Game
-                && (h2.is_some_and(|shading| shading.reads_screen)
-                    || h2_screen_readers.contains(&(quad.collection, quad.widget)))
-            {
-                return None;
-            }
-            let has_shader = shader.is_some();
-            Some(HudQuad {
+            quads.push(HudQuad {
                 collection: quad.collection,
                 widget: quad.widget,
                 origin: quad.origin,
                 share: quad.share,
-                shader,
-                image: image_of(&(quad.collection, quad.widget)).cloned().map(|mut image| {
-                    // The animation's window, inside the sprite's own.
-                    if let Some([scale_x, scale_y, left, top]) = quad.texture {
-                        let [sprite_x, sprite_y, sprite_left, sprite_top] = image.uv;
-                        image.uv = [
-                            sprite_x * scale_x,
-                            sprite_y * scale_y,
-                            sprite_left + sprite_x * left,
-                            sprite_top + sprite_y * top,
-                        ];
-                    }
-                    image
-                }),
+                shader: shader.clone(),
+                image: image.clone(),
+                texture: art_image.map(|image| image.texture.clone()),
                 transform: quad.transform,
                 alpha: quad.alpha,
-                colors: render.color_outputs.each_ref().map(|name| color_value(name, &render, globals)),
+                colors: render.color_outputs.each_ref().map(|name| color_value(name, render, globals)),
                 scalars: meter_scalars(
-                    scalars(&render, values.of(&widget.base)),
-                    globals.shader_file(&render),
-                    image_of(&(quad.collection, quad.widget)).and_then(|image| image.meter_rounds),
+                    scalars(render, inputs),
+                    globals.shader_file(render),
+                    image.as_ref().and_then(|image| image.meter_rounds),
                 ),
-                blend: match (h2, ce) {
-                    (Some(shading), _) if look == Look::Game => Blend::of_h2(shading.draw.blend),
-                    (None, Some(ce)) if look == Look::Game && has_shader => ce_blend(ce),
-                    _ if look == Look::Bitmaps || unshaded => Blend::ALPHA,
-                    _ => Blend::of(&render.blend),
-                },
-                // Halo 2's colours, as they stand once the HUD has settled.
-                constants: match (h2, ce) {
-                    (Some(shading), _) => shading.constants(0.0, quad.alpha, values.of(&widget.base), values),
-                    (None, Some(look)) => ce_constants(look, values.of(&widget.base)[0], quad.alpha),
-                    (None, None) => Vec::new(),
-                },
+                blend,
+                constants,
                 maps: h2.filter(|shading| !shading.maps.is_empty()).map(|shading| Arc::clone(&shading.maps)),
                 flat: widget.base.flat || !curved,
                 wraps: quad.texture.is_some(),
                 extend: quad.extend,
-            })
-        })
-        .collect();
+            });
+        }
+    }
     HudScene {
-        quads,
+        quads: quads.into(),
         curvature,
         background,
         look,
@@ -648,7 +677,7 @@ mod tests {
         points[5] = RealPoint2d { x: 0.0, y: 0.92 };
         points[7] = RealPoint2d { x: 0.98, y: 0.0 };
         let scene = HudScene {
-            quads: Vec::new(),
+            quads: Arc::from([]),
             curvature: Curvature { points, ..Curvature::flat() },
             background: [0.0; 3],
             look: Look::Game,
@@ -686,7 +715,7 @@ mod tests {
     #[test]
     fn the_corners_land_on_the_safe_area() {
         let scene = HudScene {
-            quads: Vec::new(),
+            quads: Arc::from([]),
             curvature: Curvature::flat(),
             background: [0.0; 3],
             look: Look::Game,

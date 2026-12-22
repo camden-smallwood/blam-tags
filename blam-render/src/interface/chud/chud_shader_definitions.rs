@@ -1,70 +1,58 @@
-//! The HUD's shader passes as wgpu stages: GLSL 450 that naga reads, under
-//! the binding convention (`blam_shade::interface`).
+//! The HUD's shader passes as the rasterizer draws them, under the binding
+//! convention ([`blam_shade::interface`]).
 //!
-//! - **Halo 3, ODST and Reach** draw through the kit's own HUD shaders,
-//!   translated and linked by the HLSL emitter's wgpu back end
-//!   ([`chud_pass`]).
-//! - **Halo 2 and CE** draw through the kit's own too, each with the `screen`
-//!   vertex shader it names: Halo 2's `pixel_shaders_dx9` over its vertex
-//!   shader tag's source, CE's `shaders\\fx` over `shaders\\vsh`. Their
+//! - **Halo 3, ODST and Reach** draw through the kit's own HUD shaders
+//!   (`chud_meter`), which the shader library knows as shaders of the engine.
+//! - **Halo 2 and CE** draw through the kit's own too, each over the `screen`
+//!   vertex shader: Halo 2's `pixel_shaders_dx9`, CE's `shaders\\fx`. Their
 //!   vertices come placed on the screen ([`HudPass::placed`]).
 //! - **Bitmaps** ([`Look::Bitmaps`](super::chud_draw::Look)) draw each bitmap as
 //!   it is, bent through the curvature by [`BITMAPS_VERTEX`].
 //!
-//! Every vertex stage also reads the HUD's own block ([`HUD_BLOCK`], group 0
-//! binding 1, beside the pass's own block at binding 0): its placement, for
-//! our vertex stage, and [`HudVertex::clip`], which every stage applies
-//! last. A host may draw the whole screen where it reaches past the
+//! Every vertex stage also reads the HUD's own block ([`HUD_BLOCK`]): its
+//! placement, for our vertex stage, and [`HudVertex::clip`], which every stage
+//! applies last. A host may draw the whole screen where it reaches past the
 //! window's edges (zoomed in), and a wgpu viewport can't reach past them,
 //! so the stage maps the whole screen's clip space onto the part in view.
 
 use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock};
 
-use blam_shade::hlsl::emit::LinkedPass;
 use blam_shade::hlsl::wgpu_layout::{attribute_location, varying_location};
-use blam_shade::interface::{Attribute, ValueType, WgpuInterface};
-use blam_shade::translate::wgpu_pixel_stage;
-use crate::rasterizer::rasterizer_shader_definitions_gen3::Gen3Sources;
-use blam_tags::render_method::dialect::RenderMethodDialect;
+use blam_shade::interface::{Attribute, BlockLifetime, SamplerBinding, TextureBinding, TextureKind, ValueType, WgpuInterface, sampler_binding, texture_binding};
+use blam_shade::shader_library::{EngineShaderId, PassRequest, TranslatedPass};
+use blam_shade::stage::{ShaderStage, StageSource};
+use blam_tags::game::GameId;
+use blam_tags::render_method::Gen3Dialect;
 
-/// One of the HUD's shaders, `file` (`chud_meter`), translated and linked
-/// for wgpu: Halo 3's `shaders\<file>`, Reach's `shaders\chud\<file>`. The
-/// motion sensor's is the one drawn with a fancy vertex.
-pub fn chud_pass(sources: &mut Gen3Sources, file: &str) -> Result<LinkedPass, String> {
-    use blam_shade::hlsl::emit::{Backend, Stage, TranslateOptions, link};
-    use blam_shade::shader_compiler::{shader_compiler_gen3::{VERTEX_CHUD_FANCY, VERTEX_CHUD_SIMPLE}, shader_define_gen3::base_defines};
-    let dialect = sources.dialect();
-    let main = match dialect {
-        RenderMethodDialect::Halo3 => format!("#include \"{file}.hlsl\"\n"),
-        RenderMethodDialect::Reach => format!("#include \"chud\\{file}.hlsl\"\n"),
-    };
-    let vertex_type = if file == "chud_sensor" { VERTEX_CHUD_FANCY } else { VERTEX_CHUD_SIMPLE };
-    let defines = |stage| base_defines(dialect, vertex_type, stage);
-    let wgpu = TranslateOptions { backend: Backend::Wgpu450, ..TranslateOptions::default() };
-    let vertex = sources.compile_for(wgpu, &defines(Stage::Vertex), &main, "default_vs", Stage::Vertex)?;
-    let pixel = sources.compile_for(wgpu, &defines(Stage::Pixel), &main, "default_ps", Stage::Pixel)?;
-    // A widget draws its one bitmap through every sampler: one state.
-    let states: Vec<(&str, u32)> =
-        vertex.textures.iter().chain(&pixel.textures).map(|(name, _)| (name.as_str(), 0)).collect();
-    link(&vertex, &pixel, &states)
-}
+/// Constants of a vertex stage, by register.
+pub type Registers = &'static [(u32, [f32; 4])];
 
 /// A HUD pass, ready for a pipeline.
 pub struct HudPass {
-    pub vertex: String,
-    pub pixel: String,
-    /// The pass's own bindings (its block at group 0 binding 0, its
-    /// textures in group 1) and the vertex stage's attributes.
-    pub interface: WgpuInterface,
+    pub vertex: Arc<ShaderStage>,
+    pub pixel: Arc<ShaderStage>,
+    /// The pass's own bindings and the vertex stage's attributes. The HUD's
+    /// own block is not in it.
+    pub interface: Arc<WgpuInterface>,
     /// Its vertices are sent in clip space, placed on the whole screen,
-    /// with the bitmap's own texture coordinates and a white colour, as
+    /// with the bitmap's own texture coordinates and a white color, as
     /// Halo 2 and CE send theirs; else across the sprite, 0 to 1.
     pub placed: bool,
+    /// What the vertex stage of a placed pass reads: it leaves the vertices
+    /// where they are.
+    pub vertex_registers: Registers,
+    /// The register of a texture that is sampled without a filter.
+    pub point_sampled: Option<u32>,
 }
 
-/// The HUD's own block: what [`HudVertex`] writes.
-const HUD_BLOCK: &str = "layout(std140, set = 0, binding = 1) uniform HudVertex {
+/// The lifetime whose place in the uniform group the HUD's own block takes: no
+/// pass of the HUD stands for an object.
+pub const HUD_LIFETIME: BlockLifetime = BlockLifetime::Object;
+
+/// The HUD's own block: what [`HudVertex`] writes. Its binding is
+/// [`HUD_LIFETIME`]'s.
+const HUD_BLOCK: &str = "layout(std140, set = 3, binding = 2) uniform HudVertex {
     vec4 clip;
     vec4 screen_size;
     vec4 scale_and_offset;
@@ -91,10 +79,12 @@ pub struct HudVertex {
     pub transform1: [f32; 4],
     pub transform2: [f32; 4],
     pub texture_transform: [f32; 4],
+    /// The curvature's nine points, two a row. The last row has one, and in
+    /// its `z` the widget's fade, for our own pixel stage.
     pub basis: [[f32; 4]; 5],
 }
 
-/// [`HUD_BLOCK`]'s size in bytes.
+/// [`HUD_BLOCK`]'s size in bytes: eleven rows of 16.
 pub const HUD_BLOCK_BYTES: u64 = 176;
 
 impl HudVertex {
@@ -118,31 +108,66 @@ const FIT_CLIP: &str = "    gl_Position.xy = gl_Position.xy * hud.clip.xy + hud.
     gl_Position.z = 0.5 * gl_Position.w;
 ";
 
-/// `vertex`, a 450 stage, with the HUD's block and [`FIT_CLIP`] after its
-/// own `main`, its y turned back first when it was `turned`.
-fn fitted(vertex: &str, turned: bool) -> Result<String, String> {
-    let (version, rest) = vertex.split_once('\n').ok_or("an empty vertex stage")?;
+/// `vertex`'s text with the HUD's block and [`FIT_CLIP`] after its own `main`,
+/// its y turned back first when it was `turned`.
+fn fitted(vertex: &ShaderStage, turned: bool) -> Result<Arc<ShaderStage>, String> {
+    let StageSource::Glsl { source, fragment: false } = vertex.source() else {
+        return Err("a HUD's vertex stage is no translated one".to_owned());
+    };
+    let (version, rest) = source.split_once('\n').ok_or("an empty vertex stage")?;
     if !rest.contains("void main()") {
         return Err("a vertex stage with no main".to_owned());
     }
     let turn = if turned { "    gl_Position.y = -gl_Position.y;\n" } else { "" };
     let rest = rest.replacen("void main()", "void hud_stage_main()", 1);
-    Ok(format!("{version}\n{HUD_BLOCK}{rest}\nvoid main() {{\n    hud_stage_main();\n{turn}{FIT_CLIP}}}\n"))
+    let text = format!("{version}\n{HUD_BLOCK}{rest}\nvoid main() {{\n    hud_stage_main();\n{turn}{FIT_CLIP}}}\n");
+    Ok(ShaderStage::new("hud vertex", StageSource::Glsl { source: text.into(), fragment: false }, "main"))
 }
 
 impl HudPass {
-    /// A Halo 3, ODST or Reach HUD shader, as the emitter linked it.
-    pub fn of_linked(linked: LinkedPass) -> Result<Self, String> {
-        Ok(Self { vertex: fitted(&linked.vertex, false)?, pixel: linked.pixel, interface: linked.interface, placed: false })
+    /// A Halo 3, ODST or Reach HUD shader, which places its vertices itself.
+    pub fn of_engine(pass: &TranslatedPass) -> Result<Self, String> {
+        Self::of(pass, None, None)
     }
 
     /// A pass of Halo 2's or CE's, whose vertices the game sends already
-    /// placed on the screen: its `vertex` stage, linked with the engine's y
+    /// placed on the screen. Its vertex stage is linked with the engine's y
     /// turn (its targets keep GL's rows; a HUD's don't), which is turned
     /// back.
-    pub fn placed(vertex: &str, pixel: String, interface: WgpuInterface) -> Result<Self, String> {
-        Ok(Self { vertex: fitted(vertex, true)?, pixel, interface, placed: true })
+    pub fn of_placed(pass: &TranslatedPass, vertex_registers: Registers, point_sampled: Option<u32>) -> Result<Self, String> {
+        Self::of(pass, Some(vertex_registers), point_sampled)
     }
+
+    fn of(pass: &TranslatedPass, placed: Option<Registers>, point_sampled: Option<u32>) -> Result<Self, String> {
+        let interface = &pass.interface;
+        if interface.block(HUD_LIFETIME).is_some() {
+            return Err("a HUD pass that reads an object".to_owned());
+        }
+        if !interface.buffers.is_empty() {
+            return Err("a HUD pass that reads storage buffers".to_owned());
+        }
+        if let Some(texture) = interface.textures.iter().find(|texture| texture.kind != TextureKind::D2) {
+            return Err(format!("a {:?} texture, {}", texture.kind, texture.name));
+        }
+        Ok(Self {
+            vertex: fitted(&pass.vertex, placed.is_some())?,
+            pixel: pass.fragment.clone().ok_or("a HUD pass with no pixel stage")?,
+            interface: Arc::clone(interface),
+            placed: placed.is_some(),
+            vertex_registers: placed.unwrap_or_default(),
+            point_sampled,
+        })
+    }
+}
+
+pub(super) fn engine_request(game: Option<GameId>, file: &str) -> Option<PassRequest> {
+    let dialect = match game? {
+        GameId::Halo3 | GameId::Halo3Odst => Gen3Dialect::Halo3,
+        GameId::HaloReach | GameId::CampaignEvolved => Gen3Dialect::Reach,
+        GameId::Halo4 | GameId::Halo2Amp => Gen3Dialect::Halo4,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo5 => return None,
+    };
+    Some(PassRequest::Engine { shader: EngineShaderId::named(dialect, file)?, case: 0 })
 }
 
 /// The vertex attributes of [`BITMAPS_VERTEX`].
@@ -197,23 +222,41 @@ static BITMAPS_VERTEX: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// [`Look::Bitmaps`](super::chud_draw::Look)' pixel stage: the bitmap's own
-/// colour, faded by `c0.w`, the widget's alpha.
-const BITMAPS_PIXEL: &str = "#version 330
-uniform sampler2D s0;
-uniform vec4 c0;
-in vec4 v_tc0;
-out vec4 out_color;
-void main() {
-    vec4 color = texture(s0, v_tc0.xy);
-    out_color = vec4(color.rgb, color.a * c0.w);
-}
-";
+/// color, faded by the widget's alpha ([`HudVertex::basis`]).
+static BITMAPS_PIXEL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "#version 450 core
+{HUD_BLOCK}layout(set = 1, binding = {}) uniform texture2D s0;
+layout(set = 1, binding = {}) uniform sampler s0_sampler;
+layout(location = {}) in vec4 v_tc0;
+layout(location = 0) out vec4 out_color;
+void main() {{
+    vec4 color = texture(sampler2D(s0, s0_sampler), v_tc0.xy);
+    out_color = vec4(color.rgb, color.a * hud.basis_8.z);
+}}
+",
+        texture_binding(0),
+        sampler_binding(0),
+        varying_location("TEXCOORD0").unwrap_or_default(),
+    )
+});
 
-/// [`BITMAPS_PIXEL`] over [`BITMAPS_VERTEX`], or why it couldn't be made.
-pub static BITMAPS_PASS: LazyLock<Result<Arc<HudPass>, String>> = LazyLock::new(|| {
-    let (pixel, mut interface) = wgpu_pixel_stage(BITMAPS_PIXEL, &[("v_tc0", "TEXCOORD0")])?;
-    interface.attributes = attributes();
-    Ok(Arc::new(HudPass { vertex: BITMAPS_VERTEX.clone(), pixel, interface, placed: false }))
+/// [`BITMAPS_PIXEL`] over [`BITMAPS_VERTEX`].
+pub static BITMAPS_PASS: LazyLock<Arc<HudPass>> = LazyLock::new(|| {
+    let stage = |label, text: &str, fragment| ShaderStage::new(label, StageSource::Glsl { source: text.into(), fragment }, "main");
+    Arc::new(HudPass {
+        vertex: stage("hud vertex", &BITMAPS_VERTEX, false),
+        pixel: stage("hud bitmap", &BITMAPS_PIXEL, true),
+        interface: Arc::new(WgpuInterface {
+            textures: vec![TextureBinding { name: "s0".to_owned(), kind: TextureKind::D2, binding: texture_binding(0), sampler_slot: 0 }],
+            samplers: vec![SamplerBinding { slot: 0, binding: sampler_binding(0) }],
+            attributes: attributes(),
+            ..WgpuInterface::default()
+        }),
+        placed: false,
+        vertex_registers: &[],
+        point_sampled: None,
+    })
 });
 
 #[cfg(test)]
@@ -221,15 +264,33 @@ mod tests {
     use super::*;
     use blam_shade::hlsl::emit::Stage;
     use blam_shade::hlsl::naga_check::naga_check;
+    use blam_shade::interface::UNIFORM_GROUP;
 
-    /// The HUD's own passes are GLSL naga reads, and their block is the
-    /// size [`HudVertex::bytes`] writes.
+    /// The HUD's own pass is GLSL naga reads, and its block is where the
+    /// rasterizer binds it, of the size [`HudVertex::bytes`] writes.
     #[test]
-    fn the_huds_own_passes_validate() {
-        let bitmaps = BITMAPS_PASS.as_ref().unwrap();
-        for (source, stage) in [(&bitmaps.vertex, Stage::Vertex), (&bitmaps.pixel, Stage::Pixel)] {
-            naga_check(source, stage).unwrap_or_else(|error| panic!("{error}\n{source}"));
+    fn the_huds_own_pass_validates() {
+        for (stage, kind) in [(&BITMAPS_PASS.vertex, Stage::Vertex), (&BITMAPS_PASS.pixel, Stage::Pixel)] {
+            let text = stage.source().text();
+            naga_check(text, kind).unwrap_or_else(|error| panic!("{error}\n{text}"));
         }
+        assert!(HUD_BLOCK.contains(&format!("set = {UNIFORM_GROUP}, binding = {})", HUD_LIFETIME.binding())));
         assert_eq!(HudVertex::default().bytes().len() as u64, HUD_BLOCK_BYTES);
+    }
+
+    /// A translated stage keeps its version line first and its own `main` in
+    /// full; a placed one is turned back before the clip is fitted.
+    #[test]
+    fn a_fitted_stage_runs_its_own_main_first() {
+        let own = "#version 450 core\nlayout(location = 0) in vec4 a;\nvoid main() {\n    gl_Position = a;\n}\n";
+        let stage = ShaderStage::new("test", StageSource::Glsl { source: own.into(), fragment: false }, "main");
+        for turned in [false, true] {
+            let made = fitted(&stage, turned).unwrap();
+            let text = made.source().text();
+            naga_check(text, Stage::Vertex).unwrap_or_else(|error| panic!("{error}\n{text}"));
+            assert_eq!(text.matches("gl_Position.y = -gl_Position.y;").count(), usize::from(turned));
+        }
+        let pixel = ShaderStage::new("test", StageSource::Glsl { source: own.into(), fragment: true }, "main");
+        assert!(fitted(&pixel, false).is_err());
     }
 }
