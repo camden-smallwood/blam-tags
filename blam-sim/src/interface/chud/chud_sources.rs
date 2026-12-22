@@ -2,8 +2,6 @@
 //! vehicle's or biped's and each seat's, and a player biped's, which the
 //! globals' player representations pair with it.
 
-use std::sync::Arc;
-
 use blam_tags::TagFile;
 use blam_tags::game::GameId;
 use blam_tags_definitions::runtime::{TagReference, TagStructDecode};
@@ -13,13 +11,13 @@ use blam_tags_definitions::units::unit_definitions::{UnitHudReference, UnitSeat2
 
 use super::named;
 use crate::tag_files::decode_block;
-use crate::tag_files::tag_fields::holder_of;
-use crate::tag_files::tag_loader::TagLoader;
+use crate::tag_files::tag_fields::object_block;
+use crate::tag_files::{LoadedTag, Tags};
 
 /// The game globals: whose player representations give each player biped its
 /// HUD, the grenades and the crosshair's place.
-pub fn game_globals(loader: &TagLoader) -> Option<Arc<TagFile>> {
-    loader.load(r"globals\globals", "globals", *b"matg").ok()
+pub(super) fn game_globals(tags: &Tags) -> Option<LoadedTag> {
+    tags.tag((b"matg", r"globals\globals")).ok()
 }
 
 /// The skins' names, in the order the HUD globals list them.
@@ -56,9 +54,9 @@ pub fn may_reference_huds(group_tag: u32) -> bool {
 
 /// The HUDs `tag` (at `tag_path`, a tag path with or without its extension)
 /// names, the globals' first, in the order its fields hold them.
-pub fn object_huds(loader: &TagLoader, tag: &TagFile, tag_path: &str) -> Vec<HudChoice> {
-    let mut choices = player_huds(loader, tag_path);
-    if let Some(game) = loader.game() {
+pub fn object_huds(tags: &Tags, tag: &TagFile, tag_path: &str) -> Vec<HudChoice> {
+    let mut choices = player_huds(tags, tag_path);
+    if let Some(game) = tags.game() {
         for own in own_huds(tag, game) {
             add(&mut choices, &own.label, &own.path, own.skin);
         }
@@ -69,10 +67,13 @@ pub fn object_huds(loader: &TagLoader, tag: &TagFile, tag_path: &str) -> Vec<Hud
 /// The HUDs the game globals give the object at `tag_path`, a player biped,
 /// each in the skin of its representation: the globals list Spartan, Elite
 /// and Monitor as the skins are listed.
-pub fn player_huds(loader: &TagLoader, tag_path: &str) -> Vec<HudChoice> {
+pub fn player_huds(tags: &Tags, tag_path: &str) -> Vec<HudChoice> {
     let mut choices = Vec::new();
     // Only Reach's representations name a HUD.
-    let (Some(globals), Some(game @ GameId::HaloReach)) = (game_globals(loader), loader.game()) else {
+    let Some(game @ GameId::HaloReach) = tags.game() else {
+        return choices;
+    };
+    let Some(globals) = game_globals(tags) else {
         return choices;
     };
     let own = tag_path_key(tag_path);
@@ -92,7 +93,8 @@ fn unit_hud(interface: &UnitHudReference, game: GameId) -> &str {
     match game {
         GameId::HaloCe => path_of(interface.unit_hud_interface.as_ref()),
         GameId::Halo2 => path_of(interface.new_unit_hud_interface.as_ref()),
-        _ => path_of(interface.chud.as_ref()),
+        GameId::Halo2Amp | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4
+        | GameId::CampaignEvolved | GameId::Halo5 => path_of(interface.chud.as_ref()),
     }
 }
 
@@ -106,15 +108,14 @@ pub fn own_huds(tag: &TagFile, game: GameId) -> Vec<HudChoice> {
         add(&mut choices, "Alt State HUD", path_of(alt), 0);
         return choices;
     }
-    let root = tag.root();
-    if let Some(unit) = holder_of(root, "NEW HUD INTERFACES") {
+    if let Some(unit) = object_block(tag, "NEW HUD INTERFACES") {
         for interface in decode_block::<UnitHudReference>(unit, "NEW HUD INTERFACES", game).0 {
             add(&mut choices, "HUD", unit_hud(&interface, game), 0);
         }
     }
     // A Halo CE seat's HUD is the one HUD its vehicle has.
     if game != GameId::HaloCe
-        && let Some(unit) = holder_of(root, "seats")
+        && let Some(unit) = object_block(tag, "seats")
     {
         for seat in decode_block::<UnitSeat2>(unit, "seats", game).0 {
             let label = seat_label(seat.marker.as_ref().map_or("", |marker| &marker.0));
@@ -127,8 +128,8 @@ pub fn own_huds(tag: &TagFile, game: GameId) -> Vec<HudChoice> {
 }
 
 /// The HUD of the first grenade Halo CE's game globals list.
-pub fn ce_grenade_hud(loader: &TagLoader) -> Option<String> {
-    let globals = game_globals(loader)?;
+pub fn ce_grenade_hud(tags: &Tags) -> Option<String> {
+    let globals = game_globals(tags)?;
     decode_block::<GameGlobalsGrenade>(globals.root(), "grenades", GameId::HaloCe)
         .0
         .iter()
@@ -137,8 +138,8 @@ pub fn ce_grenade_hud(loader: &TagLoader) -> Option<String> {
 
 /// The grenades the game globals list, by name ("frag grenade"), in their
 /// order: the order a HUD's grenade collection is drawn in.
-pub fn grenade_names(loader: &TagLoader) -> Vec<String> {
-    let (Some(globals), Some(game)) = (game_globals(loader), loader.game()) else {
+pub fn grenade_names(tags: &Tags) -> Vec<String> {
+    let (Some(globals), Some(game)) = (game_globals(tags), tags.game()) else {
         return Vec::new();
     };
     decode_block::<GameGlobalsGrenade>(globals.root(), "grenades", game)
@@ -157,7 +158,8 @@ fn weapon_hud_path(weapon: &WeaponDefinition, game: GameId) -> &str {
     path_of(match game {
         GameId::HaloCe => weapon.hud_interface.as_ref(),
         GameId::Halo2 => interface.and_then(|interface| interface.new_hud_interface.as_ref()),
-        _ => interface.and_then(|interface| interface.chud_interface.as_ref()),
+        GameId::Halo2Amp | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4
+        | GameId::CampaignEvolved | GameId::Halo5 => interface.and_then(|interface| interface.chud_interface.as_ref()),
     })
 }
 

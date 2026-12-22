@@ -1,1610 +1,789 @@
-//! The running effects and their particle field: spawning parts and systems, generating particles, a tick at a time.
+//! Halo CE's effects as their events let particles go, tick by tick, and the
+//! level's one pool of those.
 
-use crate::game::game_clock::SimClock;
-use crate::game::game_clock::frame_steps;
-use crate::game::game_clock::resume_point;
-use crate::effects::effects_halo1::draw::CeParticleQuad;
-use crate::effects::effects_halo1::draw::sprite_basis;
-use crate::tag_files::tag_options_halo1::FadeMode;
-use crate::tag_files::tag_options_halo1::ParticleOrientation;
-use crate::effects::effects_halo1::events::CeEventPlays;
-use crate::effects::effects_halo1::events::integral;
-use crate::effects::effects_halo1::events::set_event;
-use crate::effects::effects_halo1::events::update_effect;
-use crate::effects::effects_halo1::particle::BACKWARDS;
-use crate::effects::effects_halo1::particle::MIRROR_U;
-use crate::effects::effects_halo1::particle::MIRROR_V;
-use crate::effects::effects_halo1::particle::next_sequence;
-use crate::effects::effects_halo1::particle::update_particle;
-use crate::effects::effects_halo1::place::CeEffectAt;
-use crate::effects::effects_halo1::place::CeLocation;
-use crate::effects::effects_halo1::place::CeSpawn;
-use crate::effects::effects_halo1::read::CeEffectDef;
-use crate::effects::effects_halo1::CeLight;
-use crate::effects::effects_halo1::CePctlQuad;
-use crate::effects::effects_halo1::CeRandom;
-use crate::effects::effects_halo1::CeRunningSystem;
-use crate::effects::effects_halo1::CeTicks;
-use crate::effects::effects_halo1::FramebufferBlend;
-use crate::effects::effects_halo1::MOST_SYSTEM_PARTICLES;
-use crate::effects::effects_halo1::PRE_ROLL;
-use crate::effects::effects_halo1::STEP;
-use crate::effects::effects_halo1::ViewFrame;
-use crate::effects::effects_halo1::cross;
-use crate::effects::effects_halo1::dot;
-use crate::effects::effects_halo1::new_unattached;
-use crate::effects::effects_halo1::perpendicular;
-use crate::effects::effects_halo1::posed_on;
-use crate::effects::effects_halo1::rgb_colors_interpolate_halo1;
-use crate::effects::effects_halo1::unattached_quads;
-use crate::effects::effects_halo1::unit_or_unchanged;
-use crate::effects::effects_halo1::update_unattached;
-use crate::effects::effects_halo1::UnattachedStart;
-use blam_tags::math::real_math::rotate_about_scaled_last;
-use blam_tags::TagStruct;
+use crate::effects::classic_effects::{ActiveClusters, CeSprite, Screen, StreamKey, Streams, sort_together};
+use crate::effects::effect_rules::EffectRules;
+use crate::effects::effect_world::{DecalRequest, PartKey, WorldStep};
+use crate::effects::effects::definition::{EffectDefinition, EffectEvent, EffectPart, EffectPartKind, PartFacing, PartRun, PartScales};
+use crate::effects::effects::placement::{PlaceAt, vector_axes};
+use crate::effects::effects::rolls::RolledPass;
+use crate::effects::effects::started::{EffectHost, RunId, StartedEffect};
+use crate::effects::effects::times::EffectTimes;
+use crate::effects::effects_halo1::draw::{is_seen, particle_sprite};
+use crate::effects::effects_halo1::events::{event_particle_count, integral};
+use crate::effects::effects_halo1::particle::{BACKWARDS, CeParticle, Fate, MIRROR_U, MIRROR_V, Pose, Ride, next_sequence, update_particle};
+use crate::effects::effects_halo1::read::CeParticlePart;
+use crate::effects::particle_systems_halo1::sim::{ParticleSystems, SystemStart};
+use crate::effects::surroundings::{Surroundings, SurroundingLight};
+use crate::game::game_time_halo1::STEP;
+use crate::math::random_math::Random;
+use crate::math::random_math_halo1::CeRandom;
+use crate::objects::object_placement::ObjectIndex;
+use crate::physics::point_physics::Medium;
+use crate::structures::structure_bsp_constants::ClusterReference;
+use blam_tags::game::GameId;
+use blam_tags::math::color_math::rgb_colors_interpolate_halo1;
+use blam_tags::math::matrix_math::{affine_inverse, frame, transform_point, transform_vector};
+use blam_tags::math::real_math::{distance, plus, rotate_about_scaled_last};
+use blam_tags_definitions::runtime::TagReference;
+use std::collections::BTreeSet;
 use std::sync::Arc;
-use crate::physics::point_physics::Ground;
-use crate::effects::particles::ParticleSurface;
 
-/// `effect_update` runs at most this many events in a tick.
-pub const MOST_EVENTS_A_TICK: usize = 8;
-
-/// The game's pool is shared by the whole level.
+/// The `particle` array, one for the whole game (0x4BB6F0).
 pub const MOST_PARTICLES: usize = 1024;
 
-/// `effect_datum`, the parts the preview keeps.
-#[derive(Debug, Clone)]
-pub struct RunningEffect {
-    pub event: usize,
-    pub in_event: bool,
-    pub time: f32,
-    pub duration: f32,
-    pub last_fraction: f32,
-    pub counts: Vec<f32>,
-    pub finished: bool,
-    pub stopping: bool,
-    /// Deleted by `effect_update`: finished and never set going again.
-    pub deleted: bool,
-    pub scale_a: f32,
-    pub scale_b: f32,
-    pub color: [f32; 3],
-}
-
-/// `particle_datum`, the parts the preview keeps.
-#[derive(Debug, Clone)]
-pub struct CeParticle {
-    pub effect: usize,
-    pub def: usize,
-    /// The node it rides, when `stay attached to marker`; place and
-    /// direction are then the node's.
-    pub node: Option<usize>,
-    pub place: [f32; 3],
-    pub direction: [f32; 3],
-    pub velocity: [f32; 3],
-    pub age: f32,
-    pub lifespan: f32,
-    pub frame_time: f32,
-    pub frame_span: f32,
-    pub sequence: i32,
-    pub frame: i32,
-    pub phase: u8,
-    pub rotation: f32,
-    pub angular_velocity: f32,
-    pub radius: f32,
-    /// Alpha, then red, green and blue.
-    pub color: [f32; 4],
-    pub flags: u8,
-    /// Render frames since `render_particles` last drew it.
-    pub undrawn: u32,
-}
-
-impl CeParticle {
-    /// Its place, direction and velocity where they are drawn: posed on its
-    /// node for one that stays attached to its marker, which keeps them in
-    /// the node's space, else as they are.
-    pub fn posed(&self, bones: Option<&[[f32; 4]]>) -> ([f32; 3], [f32; 3], [f32; 3]) {
-        match self.node {
-            Some(node) => {
-                let (place, direction) = posed_on(node, self.place, self.direction, bones);
-                let (_, velocity) = posed_on(node, self.place, self.velocity, bones);
-                (place, direction, velocity)
-            }
-            None => (self.place, self.direction, self.velocity),
-        }
-    }
-}
-
-/// What one game frame's step of the particles goes by: the object's pose,
-/// the ground, the frame's length, the ticks it ran, and how many particles
-/// of the shared array other fields hold.
-#[derive(Clone, Copy)]
-pub struct FrameStep<'a> {
-    pub bones: Option<&'a [[f32; 4]]>,
-    pub ground: Ground<'a>,
-    pub dt: f32,
-    pub ticked: f32,
-    pub others: usize,
-}
-
-/// `particles_update` (360 and MCC) deletes a particle not drawn for more
-/// than this many render frames; `render_particles` leaves one at or below
-/// its `fade end size` on screen undrawn, so small and distant ones die.
+/// `particles_update` deletes a particle not drawn for more than this many
+/// rendered frames; `render_particles` leaves one at or below its `fade end
+/// size` on screen undrawn, so small and distant ones die.
 pub const MOST_UNDRAWN_FRAMES: u32 = 15;
 
-/// Where an effect's light part can make a light ([`CeParticleField::light_places`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CeLightPlace {
-    /// [`def_key`] of the effect.
-    pub effect: usize,
-    pub light: usize,
-    pub node: usize,
-    pub position: [f32; 3],
-    pub forward: [f32; 3],
-}
+/// The most effects that particles made and that run at once. The game's array
+/// of 256 is shared with every other effect.
+const MOST_MADE: usize = 128;
 
-/// A light an effect's part made: `light_new_unattached` on its location.
-#[derive(Debug, Clone)]
-pub struct CeRunningLight {
-    pub effect: usize,
-    pub def: usize,
-    pub node: usize,
-    pub position: [f32; 3],
-    pub forward: [f32; 3],
-    /// The tick it was made.
-    pub born: u32,
-    pub scale: f32,
-}
+/// Idle allocation slots retained for the per-event particle counts.
+const MOST_SPARE_COUNTS: usize = 32;
 
-/// What `light_particle` (MCC tag_test `0x7F9BE0`) finds under a point of
-/// the object's space: `(light, diffuse)`. A level gives one
-/// (`crate::render::render_objects_static_lighting_halo1::light_particle`
-/// on the structure); without it, as in an object preview, both are the
-/// grey the game starts from.
-#[derive(Clone)]
-#[allow(clippy::type_complexity, reason = "the host hook as Baboon wrote it")]
-pub struct CeParticleLight(pub Arc<dyn Fn([f32; 3]) -> ([f32; 3], [f32; 3]) + Send + Sync>);
+/// The one effect whose `decal` parts the game does not make: 0x4D6A90
+/// compares the effect's path with this (0x4D6B14 to 0x4D6B47) and returns for
+/// a `deca` (0x4D6B49).
+const NO_DECALS: &str = r"scenery\emitters\burning_flame\effects\burning";
 
-impl std::fmt::Debug for CeParticleLight {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CeParticleLight")
-    }
-}
+/// `A scales values` and `B scales values` of an event's `particles`, beyond
+/// those they share with its parts.
+const COUNT: u32 = 1 << 5;
+const COUNT_DELTA: u32 = 1 << 6;
+const DISTRIBUTION_RADIUS: u32 = 1 << 7;
+const DISTRIBUTION_RADIUS_DELTA: u32 = 1 << 8;
+const RADIUS: u32 = 1 << 9;
+const RADIUS_DELTA: u32 = 1 << 10;
+const TINT: u32 = 1 << 11;
 
-impl CeParticleLight {
-    /// `(light, diffuse)` at `point`, or grey without a sampler.
-    pub fn at(light: Option<&Self>, point: [f32; 3]) -> ([f32; 3], [f32; 3]) {
-        light.map_or(([PARTICLE_GREY; 3], [PARTICLE_GREY; 3]), |light| (light.0)(point))
-    }
-}
+/// [`PartKey::run`] of the effects that particles make; the others have their
+/// [`RunId`].
+const MADE: u32 = 0x4000_0000;
 
-/// Every effect's particles, carried from frame to frame.
+const TICK: f64 = 1.0 / 30.0;
+
+/// The particles of a level.
 #[derive(Debug, Default)]
-pub struct CeParticleField {
-    /// What lights the particles and systems it makes.
-    pub light: Option<CeParticleLight>,
-    /// What its particles and systems land on (a level's structure), in
-    /// place of the ground plane.
-    pub surface: Option<Arc<dyn ParticleSurface>>,
-    /// The level's water (none in an object preview).
-    pub water: Option<CeWater>,
-    /// What makes a `decal` part's decals in a level (none in an object
-    /// preview, where the requests alone are kept).
-    pub decal_maker: Option<CeDecalMaker>,
-    /// The decals its effects' `decal` parts asked for, in the order made.
-    pub decals: Vec<CeDecalRequest>,
-    /// The clock time tick 0 stands at (the last restart's start).
-    pub started_at: f32,
-    pub clock: SimClock,
-    pub effects: Vec<RunningEffect>,
-    pub particles: Vec<CeParticle>,
-    pub lights: Vec<CeRunningLight>,
-    /// Particle systems parts have made: the effect, which of its systems,
-    /// and the system as it runs.
-    pub systems: Vec<(usize, usize, CeRunningSystem)>,
-    /// Effects particles and the panel's plays have made, after the
-    /// object's in every index.
-    pub spawned: Vec<CeEffectAt>,
-    /// How many plays of each event effect have been made.
-    pub played: Vec<u32>,
-    /// `game_time_get`.
-    pub tick: u32,
-    pub owed: CeTicks,
-    /// The effects' and particles' draws, seeded at each restart.
-    pub random: CeRandom,
-    /// The particle systems' draws, seeded at each restart.
-    pub system_random: CeRandom,
-    /// What drawing picks at random (a system particle's first sprite),
-    /// apart from the simulation's seeds, so that how many times a frame is
-    /// drawn (a tiled snapshot draws it once per tile) leaves the
-    /// simulation's draws where they were.
-    pub draw_random: CeRandom,
-    /// The clock time the particles' undrawn frames were last counted at:
-    /// a frame drawn again at the same time counts once.
-    pub counted_at: Option<f32>,
-}
+pub(crate) struct ParticlePool(pub(super) Vec<CeParticle>);
 
-/// The object's effects followed by those particles and plays have made,
-/// read in place: one index runs across both, as the effect numbers that
-/// particles, lights and systems carry do. Reading through this instead of a
-/// joined copy keeps each frame step from cloning every effect's locations.
-#[derive(Debug)]
-pub struct Chained<'a, T> {
-    pub own: &'a [T],
-    pub spawned: &'a [T],
-}
+impl ParticlePool {
+    /// `particle_new` looks for the first free place and makes nothing where
+    /// there is none (0x5E4C30, 0x4CFDA0): no old one goes for a new one.
+    pub fn is_full(&self) -> bool {
+        self.count() >= MOST_PARTICLES
+    }
 
-impl<T> Clone for Chained<'_, T> {
-    fn clone(&self) -> Self {
-        *self
+    pub fn add(&mut self, particle: CeParticle) {
+        if !self.is_full() {
+            self.0.push(particle);
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.len()
     }
 }
 
-impl<T> Copy for Chained<'_, T> {}
-
-impl<'a, T> Chained<'a, T> {
-    pub fn new(own: &'a [T], spawned: &'a [T]) -> Self {
-        Self { own, spawned }
-    }
-
-    pub fn get(self, index: usize) -> Option<&'a T> {
-        match self.own.get(index) {
-            Some(item) => Some(item),
-            None => self.spawned.get(index - self.own.len()),
-        }
-    }
-
-    pub fn iter(self) -> impl Iterator<Item = &'a T> {
-        self.own.iter().chain(self.spawned)
-    }
-}
-
-pub type EffectList<'a> = Chained<'a, CeEffectAt>;
-
-/// What an attached effect reads of its object.
-pub struct CeObjectInputs {
-    pub outputs: [f32; 4],
-    /// Which outputs are on.
-    pub active: [bool; 4],
-    pub change_colors: [[f32; 3]; 4],
-}
-
-/// A range's lower bound and delta, each times the scales its `A` and `B`
-/// pairs name.
-pub fn scaled(
-    value: [f32; 2],
-    effect: &RunningEffect,
-    a: [bool; 2],
-    b: [bool; 2],
-) -> [f32; 2] {
-    let mut lower = value[0];
-    let mut delta = value[1] - value[0];
-    if a[0] {
-        lower *= effect.scale_a;
-    }
-    if b[0] {
-        lower *= effect.scale_b;
-    }
-    if a[1] {
-        delta *= effect.scale_a;
-    }
-    if b[1] {
-        delta *= effect.scale_b;
-    }
-    [lower, delta]
-}
-
-pub fn turn_by_location(location: &CeLocation, local: [f32; 3]) -> [f32; 3] {
-    std::array::from_fn(|at| {
-        (0..3)
-            .map(|row| location.axes[row][at] * local[row])
-            .sum::<f32>()
-    })
-}
-
-impl CeParticleField {
-    /// How many particles the systems its effects made hold.
-    pub fn system_particle_count(&self) -> usize {
-        self.systems
-            .iter()
-            .map(|(_, _, running)| running.particle_count())
-            .sum()
-    }
-
-    /// Step every effect and particle to `time`, a frame at a time: each
-    /// frame first runs the ticks it owes, `effects_update` being in
-    /// `game_tick`, then moves particles and systems by its own time, as
-    /// `game_frame` does. `others` particles of the systems' shared array are
-    /// in the object's attached systems. Each new play in `plays` starts a
-    /// copy of its event effect.
-    pub fn advance(
-        &mut self,
-        effects: &[CeEffectAt],
-        plays: &CeEventPlays,
-        inputs: impl Fn(u8) -> CeObjectInputs,
-        to: CeAdvanceTo<'_>,
-        others: usize,
-    ) {
-        let CeAdvanceTo { bones, ground, time, load } = to;
-        let surface = self.surface.clone();
-        let water = self.water.clone();
-        let current = water.as_ref().map(|water| Arc::clone(&water.current));
-        let ground = Ground { height: ground, surface: surface.as_deref(), water: current.as_deref() };
-        let own = effects.len();
-        // The clock first, so it takes the load whatever else restarts it.
-        if self.clock.needs_reset(time, load) || self.effects.len() != own + self.spawned.len() {
-            self.effects = effects.iter().map(|_| new_running()).collect();
-            self.particles.clear();
-            self.lights.clear();
-            self.systems.clear();
-            self.spawned.clear();
-            self.decals.clear();
-            // Plays made before the restart are not made again.
-            self.played.clone_from(&plays.counts);
-            self.system_random = CeRandom::seeded(0x5eed_4321);
-            self.draw_random = CeRandom::seeded(0x5eed_d4a3);
-            self.counted_at = None;
-            self.tick = 0;
-            self.owed = CeTicks::default();
-            self.random = CeRandom(0x1234_5678);
-            for (running, effect) in self.effects.iter_mut().zip(effects) {
-                set_event(running, &effect.def, 0, &mut self.random);
-            }
-            self.clock.start(time - PRE_ROLL);
-            self.started_at = time - PRE_ROLL;
-        }
-        let Some(now) = self.clock.last() else {
-            return;
-        };
-        let now = resume_point(now, time, PRE_ROLL);
-        // Copied out for the steps, which borrow the field, and put back.
-        let mut random = self.random;
-        self.play_events(effects, plays, &mut random);
-        for dt in frame_steps(now, time) {
-            // The spawned effects are lent out for the step, so the step can
-            // read them while it changes the particles and running effects.
-            let spawned = std::mem::take(&mut self.spawned);
-            let list = EffectList::new(effects, &spawned);
-            let ticks = self.owed.run(dt);
-            for _ in 0..ticks {
-                self.tick_effects(list, &inputs, bones, ground, others, &mut random);
-            }
-            let made = self.frame_parts(
-                list,
-                FrameStep {
-                    bones,
-                    ground,
-                    dt,
-                    ticked: ticks as f32 * STEP,
-                    others,
-                },
-                &mut random,
-            );
-            self.spawned = spawned;
-            self.adopt_spawned(made, &mut random);
-            self.forget_spawned(own);
-        }
-        self.clock.record(time);
-        self.random = random;
-    }
-
-    /// Land what it makes on `surface` (a level's structure) in place of
-    /// the ground plane.
-    pub fn set_surface(&mut self, surface: Option<Arc<dyn ParticleSurface>>) {
-        self.surface = surface;
-    }
-
-    /// The decals asked for since the last restart (a level makes them on
-    /// its structure).
-    pub fn decal_requests(&self) -> &[CeDecalRequest] {
-        &self.decals
-    }
-
-    /// The clock time a request's tick stands at.
-    pub fn time_of_tick(&self, tick: u32) -> f32 {
-        self.started_at + tick as f32 * STEP
-    }
-
-    /// The level's water, which decides `create in` and the water and air
-    /// deaths.
-    pub fn set_water(&mut self, water: Option<CeWater>) {
-        self.water = water;
-    }
-
-    /// Make each `decal` part's decals from now on with `maker` (a level's
-    /// structure), inline, from the effects' own random.
-    pub fn set_decal_maker(&mut self, maker: Option<CeDecalMaker>) {
-        self.decal_maker = maker;
-    }
-
-    /// Light what it makes from now on by `light` (a level's structure).
-    pub fn set_light(&mut self, light: Option<CeParticleLight>) {
-        self.light = light;
-    }
-
-    /// How many particles are alive.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn particle_count(&self) -> usize {
-        self.particles.len()
-    }
-
-    /// Whether anything the object's own `own` effects did not make is still
-    /// running: what plays and particles made, and what those left.
-    pub fn runs_played(&self, own: usize) -> bool {
-        !self.spawned.is_empty()
-            || self.particles.iter().any(|particle| particle.effect >= own)
-            || self.lights.iter().any(|light| light.effect >= own)
-            || self.systems.iter().any(|(effect, _, _)| *effect >= own)
-    }
-
-    /// `effect_new_from_object` for each play not yet made: a copy of the
-    /// event's effect on the object's markers, at the plays' scales, white,
-    /// at rest, among those particles have made.
-    pub fn play_events(&mut self, effects: &[CeEffectAt], plays: &CeEventPlays, random: &mut CeRandom) {
-        self.played.resize(effects.len(), 0);
-        for (index, effect) in effects.iter().enumerate() {
-            let wanted = plays.counts.get(index).copied().unwrap_or(0);
-            let made = std::mem::replace(&mut self.played[index], wanted);
-            if effect.event.is_none() {
-                continue;
-            }
-            for _ in made..wanted {
-                // Full, every play fired now is dropped, as the game fails to
-                // allocate it: the later effects' counts still catch up
-                // above, or their plays would come out late once room frees.
-                if self.spawned.len() >= MOST_SPAWNED {
-                    break;
-                }
-                let spawn = CeSpawn {
-                    scales: plays.scales,
-                    color: [1.0; 3],
-                    velocity: [0.0; 3],
-                };
-                let copy = CeEffectAt {
-                    spawn: Some(spawn),
-                    event: None,
-                    ..effect.clone()
-                };
-                let mut running = new_running();
-                set_event(&mut running, &copy.def, 0, random);
-                self.effects.push(running);
-                self.spawned.push(copy);
-            }
-        }
-    }
-
-    /// One `game_tick` of `effects_update`: every effect's events, and the
-    /// lights past their duration let go.
-    pub fn tick_effects(
-        &mut self,
-        effects: EffectList<'_>,
-        inputs: &impl Fn(u8) -> CeObjectInputs,
-        bones: Option<&[[f32; 4]]>,
-        ground: Ground<'_>,
-        others: usize,
-        random: &mut CeRandom,
-    ) {
-        self.tick += 1;
-        let mut system_room =
-            MOST_SYSTEM_PARTICLES.saturating_sub(self.system_particle_count() + others);
-        for (index, effect) in effects.iter().enumerate() {
-            // An event's own effect only stands for its plays.
-            if effect.event.is_some() {
-                continue;
-            }
-            let state = inputs(effect.object);
-            let running = &mut self.effects[index];
-            let system_random = &mut self.system_random;
-            let made = Made {
-                particles: &mut self.particles,
-                lights: &mut self.lights,
-                systems: &mut self.systems,
-                system_random,
-                system_room: &mut system_room,
-                ground,
-                tick: self.tick,
-                bones,
-                light: self.light.as_ref(),
-                water: self.water.as_ref(),
-                decals: &mut self.decals,
-                decal_maker: self.decal_maker.as_ref(),
-            };
-            update_effect(index, running, effect, &state, made, random, STEP);
-        }
-        // `lights_preprocess_scene` lets go of those past their duration.
-        let tick = self.tick;
-        self.lights.retain(|light| {
-            let def = effects
-                .get(light.effect)
-                .and_then(|effect| effect.def.lights.get(light.def));
-            def.is_some_and(|def| def.alive(tick - light.born))
-        });
-    }
-
-    /// One `game_frame`, `dt` long, after `ticked` of ticks:
-    /// `particle_systems_update` by the frame, then, only when ticks ran,
-    /// `particles_update` by them, with the effects what they hit and died
-    /// of make. A particle that steps a frame per update steps one per tick.
-    /// Returns the effects particles made, for [`Self::adopt_spawned`].
-    pub fn frame_parts(
-        &mut self,
-        effects: EffectList<'_>,
-        step: FrameStep<'_>,
-        random: &mut CeRandom,
-    ) -> Vec<CeEffectAt> {
-        let FrameStep {
-            bones,
-            ground,
-            dt,
-            ticked,
-            others,
-        } = step;
-        let mut system_room =
-            MOST_SYSTEM_PARTICLES.saturating_sub(self.system_particle_count() + others);
-        // Those with no type in a state go.
-        let system_random = &mut self.system_random;
-        self.systems.retain_mut(|(effect, def, running)| {
-            effects
-                .get(*effect)
-                .and_then(|effect| effect.def.systems.get(*def))
-                .is_some_and(|def| {
-                    update_unattached(def, running, ground, dt, system_random, &mut system_room)
-                })
-        });
-        // `game_frame` runs `particles_update` only when ticks have.
-        let mut made: Vec<CeEffectAt> = Vec::new();
-        if ticked <= 0.0 {
-            return made;
-        }
-        self.particles.retain_mut(|particle| {
-            if particle.undrawn > MOST_UNDRAWN_FRAMES {
-                return false;
-            }
-            let Some(effect) = effects.get(particle.effect) else {
-                return false;
-            };
-            let def = &effect.def.particles[particle.def];
-            let (fate, collided) = update_particle(particle, def, random, ground, ticked);
-            // `particle_effect_new` for what it hit, then what it died of.
-            if let (Some(scale), Some(effect)) = (collided, &def.collision_effect) {
-                made.extend(spawn_effect(effect, particle, scale, bones));
-            }
-            if let (Fate::Died, Some(effect)) = (fate, &def.death_effect) {
-                made.extend(spawn_effect(effect, particle, 0.0, bones));
-            }
-            fate == Fate::Alive
-        });
-        made
-    }
-
-    /// Starts the effects a frame's particles made, after those already
-    /// spawned, up to the cap.
-    pub fn adopt_spawned(&mut self, made: Vec<CeEffectAt>, random: &mut CeRandom) {
-        for effect in made {
-            if self.spawned.len() >= MOST_SPAWNED {
-                break;
-            }
-            let mut running = new_running();
-            set_event(&mut running, &effect.def, 0, random);
-            self.effects.push(running);
-            self.spawned.push(effect);
-        }
-    }
-
-    /// Lets go of the effects particles made that have run their events and
-    /// left nothing behind, renumbering what came after them. `first` is
-    /// how many are the object's own.
-    pub fn forget_spawned(&mut self, first: usize) {
-        let total = self.effects.len();
-        let mut used = vec![false; total];
-        for particle in &self.particles {
-            used[particle.effect] = true;
-        }
-        for light in &self.lights {
-            used[light.effect] = true;
-        }
-        for (effect, _, _) in &self.systems {
-            used[*effect] = true;
-        }
-        let gone: Vec<bool> = (0..total)
-            .map(|at| at >= first && self.effects[at].finished && !used[at])
-            .collect();
-        if !gone.contains(&true) {
-            return;
-        }
-        let mut renumbered = Vec::with_capacity(total);
-        let mut next = 0;
-        for &dropped in &gone {
-            renumbered.push(next);
-            if !dropped {
-                next += 1;
-            }
-        }
-        let effects = std::mem::take(&mut self.effects);
-        self.effects = effects
-            .into_iter()
-            .zip(&gone)
-            .filter(|(_, dropped)| !**dropped)
-            .map(|(effect, _)| effect)
-            .collect();
-        let spawned = std::mem::take(&mut self.spawned);
-        self.spawned = spawned
-            .into_iter()
-            .zip(&gone[first..])
-            .filter(|(_, dropped)| !**dropped)
-            .map(|(effect, _)| effect)
-            .collect();
-        for particle in &mut self.particles {
-            particle.effect = renumbered[particle.effect];
-        }
-        for light in &mut self.lights {
-            light.effect = renumbered[light.effect];
-        }
-        for (effect, _, _) in &mut self.systems {
-            *effect = renumbered[*effect];
-        }
-    }
-
-    /// The sprites of the particle systems effects' parts have made, with
-    /// the effect and system each came from.
-    pub fn system_quads(
-        &mut self,
-        effects: &[CeEffectAt],
-        view: &ViewFrame,
-        pixel: impl Fn([f32; 3]) -> f32,
-    ) -> Vec<(usize, usize, CePctlQuad)> {
-        let effects = EffectList::new(effects, &self.spawned);
-        let mut quads = Vec::new();
-        let time = self.tick as f32 * STEP;
-        let random = &mut self.draw_random;
-        for (effect, def, running) in &mut self.systems {
-            let Some(at) = effects.get(*effect) else {
-                continue;
-            };
-            let Some(system) = at.def.systems.get(*def) else {
-                continue;
-            };
-            // Each system numbers its groups from nought.
-            let base = quads.len();
-            for mut quad in unattached_quads(system, running, 0, view, &pixel, random, time) {
-                quad.group += base;
-                quads.push((def_key(&at.def), *def, quad));
-            }
-        }
-        quads
-    }
-
-    /// Every place a light part of `effects` (the object's own effects, not
-    /// those its particles spawn) can make a light: the effect's key, the
-    /// light, and the location instance's node, position and forward, as
-    /// [`generate_parts`] makes them; each once.
-    pub fn light_places(effects: &[CeEffectAt]) -> Vec<CeLightPlace> {
-        let mut out: Vec<CeLightPlace> = Vec::new();
-        for effect in effects {
-            for event in &effect.def.events {
-                for part in &event.lights {
-                    let Some(instances) = effect.locations.get(part.location) else { continue };
-                    for instance in instances {
-                        let place = CeLightPlace { effect: def_key(&effect.def), light: part.light, node: instance.node, position: instance.position, forward: instance.axes[0] };
-                        if !out.contains(&place) {
-                            out.push(place);
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// The values of the lights now at `place`, newest first ([`Self::lights`]'
-    /// values): one each, as the game has one light each (an effect that
-    /// loops can make the next before the last is gone).
-    pub fn light_values_at(&self, effects: &[CeEffectAt], place: &CeLightPlace) -> Vec<f32> {
-        let list = EffectList::new(effects, &self.spawned);
-        let mut found: Vec<(u32, f32)> = self
-            .lights
-            .iter()
-            .filter(|light| light.def == place.light && light.node == place.node && light.position == place.position)
-            .filter_map(|light| {
-                let effect = list.get(light.effect)?;
-                if def_key(&effect.def) != place.effect {
-                    return None;
-                }
-                let made = effect.def.lights.get(light.def)?.at(effect.object, light.node, light.position, light.forward, self.tick - light.born, light.scale)?;
-                Some((light.born, made.placed().3?))
-            })
-            .collect();
-        found.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-        found.into_iter().map(|(_, value)| value).collect()
-    }
-
-    /// The lights effects' parts have made, as `lights_preprocess_scene`
-    /// has them now, with the effect and light each came from.
-    pub fn lights(&self, effects: &[CeEffectAt]) -> Vec<(usize, usize, CeLight)> {
-        let effects = EffectList::new(effects, &self.spawned);
-        self.lights
-            .iter()
-            .filter_map(|light| {
-                let effect = effects.get(light.effect)?;
-                let def = effect.def.lights.get(light.def)?;
-                let made = def.at(
-                    effect.object,
-                    light.node,
-                    light.position,
-                    light.forward,
-                    self.tick - light.born,
-                    light.scale,
-                )?;
-                Some((def_key(&effect.def), light.def, made))
-            })
-            .collect()
-    }
-
-    /// `render_particles` and `build_sprite`: each particle's quad, with
-    /// what `pixels` says a sphere of a radius at a point covers on screen,
-    /// counting the frames each goes undrawn, once per clock time however
-    /// many times it is drawn there.
-    pub fn quads(
-        &mut self,
-        effects: &[CeEffectAt],
-        bones: Option<&[[f32; 4]]>,
-        view: &ViewFrame,
-        pixels: impl Fn([f32; 3], f32) -> f32,
-    ) -> Vec<CeParticleQuad> {
-        let effects = EffectList::new(effects, &self.spawned);
-        let mut quads = Vec::new();
-        // Each quad's kind's second map, beside it, so the pass below needn't
-        // find the quad's effect again.
-        let mut secondaries: Vec<Option<Arc<crate::effects::effects_halo1::CeSecondaryMap>>> =
-            Vec::new();
-        // `render_particles` gives a particle's shader the average radius of
-        // its kind drawn with it: sum and count, by effect and kind.
-        let mut radii: std::collections::HashMap<(usize, usize), (f32, f32)> =
-            std::collections::HashMap::new();
-        let now = self.clock.last();
-        let counting = self.counted_at != now;
-        self.counted_at = now;
-        for particle in &mut self.particles {
-            let Some(effect) = effects.get(particle.effect) else {
-                continue;
-            };
-            let def = &effect.def.particles[particle.def];
-            let (center, direction, _) = particle.posed(bones);
-            let radius = def.radius_scale(particle.age, particle.lifespan) * particle.radius;
-            let diameter = pixels(center, radius);
-            if diameter <= def.fade_end_size {
-                if counting {
-                    particle.undrawn = particle.undrawn.saturating_add(1);
-                }
-                continue;
-            }
-            particle.undrawn = 0;
-            let entry = radii
-                .entry((def_key(&effect.def), particle.def))
-                .or_insert((0.0, 0.0));
-            entry.0 += radius;
-            entry.1 += 1.0;
-            let mut scale = radius * 2.0 * def.sprite_scale;
-            if diameter < def.minimum_size {
-                scale *= def.minimum_size / diameter;
-            }
-            let mut fade = 1.0;
-            if def.fade_in > 0.0 && particle.age < def.fade_in {
-                fade = particle.age / def.fade_in;
-            }
-            if def.fade_out > 0.0 && particle.lifespan - particle.age < def.fade_out {
-                fade *= (particle.lifespan - particle.age) / def.fade_out;
-            }
-            let Some(sprite) = usize::try_from(particle.sequence)
-                .ok()
-                .and_then(|at| def.sequences.get(at))
-                .and_then(|frames| {
-                    usize::try_from(particle.frame)
-                        .ok()
-                        .and_then(|at| frames.get(at))
-                })
-            else {
-                continue;
-            };
-            let to_particle =
-                unit_or_unchanged(std::array::from_fn(|axis| center[axis] - view.eye[axis]));
-            let (across, up) = sprite_basis(def.orientation, direction, to_particle, view);
-            // `build_sprite_compute_vertex_fade`, which only a turned sprite takes.
-            if def.orientation != ParticleOrientation::ScreenFacing {
-                let normal = unit_or_unchanged(cross(across, up));
-                let facing = || dot(to_particle, normal).abs();
-                match def.fade_mode {
-                    FadeMode::None => {}
-                    FadeMode::WhenPerpendicular => fade *= facing(),
-                    FadeMode::WhenParallel => fade *= 1.0 - facing(),
-                }
-            }
-            let [alpha, red, green, blue] = particle.color;
-            // Held to [0, 1], as the pctl and contrail paths are: a particle
-            // with final sequences lives past its lifespan, where the fade
-            // out goes negative, and a negative alpha brightens double
-            // multiply rather than hiding it.
-            let shown_alpha = if def.blend != FramebufferBlend::AlphaBlend && !def.nonlinear_tint {
-                fade
-            } else {
-                alpha * fade
-            }
-            .clamp(0.0, 1.0);
-            let size = def.image_widths.get(sprite.image).copied().unwrap_or(1.0) * scale;
-            let [left, right, top, bottom] = sprite.rect;
-            let center_uv = [left + sprite.registration[0], top + sprite.registration[1]];
-            let (sine, cosine) = particle.rotation.sin_cos();
-            let corner = |u: f32, v: f32| {
-                let x0 = u - center_uv[0];
-                let y0 = center_uv[1] - v;
-                let mut x = x0 * cosine - y0 * sine;
-                let mut y = y0 * cosine + x0 * sine;
-                if particle.flags & MIRROR_U != 0 {
-                    x = -x;
-                }
-                if particle.flags & MIRROR_V != 0 {
-                    y = -y;
-                }
-                let place: [f32; 3] = std::array::from_fn(|axis| {
-                    center[axis] + (across[axis] * x + up[axis] * y) * size
-                });
-                [place[0], place[1], place[2], u, v]
-            };
-            secondaries.push(def.secondary.clone());
-            quads.push(CeParticleQuad {
-                effect: def_key(&effect.def),
-                def: particle.def,
-                blend: def.blend,
-                nonlinear_tint: def.nonlinear_tint,
-                sort_bias: def.sort_bias,
-                secondary: None,
-                image: sprite.image,
-                corners: [
-                    corner(left, bottom),
-                    corner(right, bottom),
-                    corner(left, top),
-                    corner(right, top),
-                ],
-                color: [red, green, blue, shown_alpha],
-            });
-        }
-        // Then each kind's second map, with what its kind's sprites average.
-        let time = self.tick as f32 * STEP;
-        for (quad, secondary) in quads.iter_mut().zip(&secondaries) {
-            let Some(map) = secondary else {
-                continue;
-            };
-            let (sum, count) = radii
-                .get(&(quad.effect, quad.def))
-                .copied()
-                .unwrap_or((0.0, 0.0));
-            let average = if count > 0.0 { sum / count } else { 0.0 };
-            quad.secondary = Some(map.draw(time, average));
-        }
-        quads
-    }
-}
-
-/// `effect_new` leaves an effect before its first event.
-pub fn new_running() -> RunningEffect {
-    RunningEffect {
-        event: 0,
-        in_event: false,
-        time: 0.0,
-        duration: 0.0,
-        last_fraction: -1.0,
-        counts: Vec::new(),
-        finished: false,
-        stopping: false,
-        deleted: false,
-        scale_a: 1.0,
-        scale_b: 1.0,
-        color: [1.0; 3],
-    }
-}
-
-/// `global_real_rgb_grey`, which `light_particle` gives where no structure is.
-pub const PARTICLE_GREY: f32 = 0.5;
-
-/// The most effects particles may have made at once. The game's effect
-/// array is shared with every other effect; the preview keeps its own.
-pub const MOST_SPAWNED: usize = 128;
-
-/// Where none of an effect's own markers stand: [`posed_on`] leaves a place
-/// on no node of the skeleton where it is.
-pub const WORLD_NODE: usize = usize::MAX / 8;
-
-/// How a particle's update ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fate {
-    Alive,
-    /// `datum_delete`: gone, and nothing more.
-    Deleted,
-    /// `particle_die`: gone, making its death effect.
-    Died,
-}
-
-/// `particle_effect_new` for an effect: `effect_new_unattached_from_markers`
-/// with two markers where the particle is, `velocity` along its way and
-/// `gravity` straight down; a location naming neither takes the first.
-pub fn spawn_effect(
-    def: &Arc<CeEffectDef>,
-    particle: &CeParticle,
-    scale: f32,
-    bones: Option<&[[f32; 4]]>,
-) -> Option<CeEffectAt> {
-    let (place, direction, velocity) = particle.posed(bones);
-    let along = unit_or_unchanged(direction);
-    let frame = |forward: [f32; 3]| {
-        let up = unit_or_unchanged(perpendicular(forward));
-        CeLocation {
-            node: WORLD_NODE,
-            position: place,
-            axes: [forward, cross(up, forward), up],
-        }
-    };
-    let locations = def
-        .locations
-        .iter()
-        .map(|name| {
-            vec![if name == "gravity" {
-                frame([0.0, 0.0, -1.0])
-            } else {
-                frame(along)
-            }]
-        })
-        .collect();
-    Some(CeEffectAt {
-        object: u8::MAX,
-        def: def.clone(),
-        spawn: Some(CeSpawn {
-            scales: [scale, 0.0],
-            color: [1.0; 3],
-            velocity: velocity.map(|axis| axis * crate::game::game_time_halo1::STEP),
-        }),
-        event: None,
-        primary: None,
-        secondary: None,
-        change_color: None,
-        locations,
-    })
-}
-
-/// What identifies an effect's tag among those the preview has read.
-pub fn def_key(def: &Arc<CeEffectDef>) -> usize {
-    Arc::as_ptr(def) as usize
-}
-
-/// Every effect tag the object's effects can come to run: their own, and
-/// those their particles make when they hit something or die.
-pub fn reachable_defs(effects: &[CeEffectAt]) -> Vec<Arc<CeEffectDef>> {
-    let mut found: Vec<Arc<CeEffectDef>> = Vec::new();
-    let mut pending: Vec<Arc<CeEffectDef>> =
-        effects.iter().map(|effect| effect.def.clone()).collect();
-    while let Some(def) = pending.pop() {
-        if found.iter().any(|known| Arc::ptr_eq(known, &def)) {
-            continue;
-        }
-        for particle in &def.particles {
-            pending.extend(
-                particle
-                    .collision_effect
-                    .iter()
-                    .chain(&particle.death_effect)
-                    .cloned(),
-            );
-        }
-        found.push(def);
-    }
-    found
-}
-
-/// The frame Halo CE's effects advance to: the object's pose, the height of
-/// the ground under it and the time.
-#[derive(Clone, Copy)]
-pub struct CeAdvanceTo<'a> {
-    pub bones: Option<&'a [[f32; 4]]>,
-    pub ground: f32,
-    pub time: f32,
-    /// The load it runs for (`ModelPreviewData::geometry_id`): another
-    /// starts it again ([`SimClock`]).
-    pub load: u64,
-}
-
-/// What an effect's update makes: particles and lights, and the tick, the
-/// object's pose and the ground it makes them by.
-pub struct Made<'a> {
-    pub particles: &'a mut Vec<CeParticle>,
-    pub lights: &'a mut Vec<CeRunningLight>,
-    pub systems: &'a mut Vec<(usize, usize, CeRunningSystem)>,
-    pub system_random: &'a mut CeRandom,
-    /// What is left of the particle systems' shared particles.
-    pub system_room: &'a mut usize,
-    pub ground: Ground<'a>,
-    pub tick: u32,
-    pub bones: Option<&'a [[f32; 4]]>,
-    pub light: Option<&'a CeParticleLight>,
-    pub water: Option<&'a CeWater>,
-    pub decals: &'a mut Vec<CeDecalRequest>,
-    pub decal_maker: Option<&'a CeDecalMaker>,
-}
-
-/// What makes a `decal` part's decals where it asks (`decal_new` with `a5`
-/// 0, MCC tag_test `0x5209D0`): given the request (in the object's space)
-/// and the effects' random seed, which the decal draws from and leaves where
-/// it ends (`decal_new_from_collision`'s `local_random_range`s on
-/// `get_global_local_random_seed_address`, the stream the effect parts draw
-/// from), the decal's meshes in the world.
-#[derive(Clone)]
-#[allow(clippy::type_complexity, reason = "the host hook as Baboon wrote it")]
-pub struct CeDecalMaker(pub Arc<dyn Fn(&CeDecalRequest, &mut u32) -> Vec<crate::structures::structure_runtime_decals_halo1::Halo1DecalMesh> + Send + Sync>);
-
-impl std::fmt::Debug for CeDecalMaker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CeDecalMaker")
-    }
-}
-
-/// A decal an effect's `decal` part asks for (`sub_524E40` →
-/// `decal_new`): from `start` along `vector` (both in the object's space),
-/// the definition's radius times `radius_modifier`, at tick `tick`.
+/// An effect that a particle made as it hit something or died.
 #[derive(Debug, Clone)]
-pub struct CeDecalRequest {
-    pub definition: String,
-    pub start: [f32; 3],
-    pub vector: [f32; 3],
-    pub radius_modifier: f32,
-    pub tick: u32,
-    /// What the field's [`CeDecalMaker`] made of it, when made (in the world).
-    pub made: Option<Arc<Vec<crate::structures::structure_runtime_decals_halo1::Halo1DecalMesh>>>,
+pub(crate) struct MadeEffect {
+    pub definition: Arc<EffectDefinition>,
+    /// Where it was made, forward along the particle's way.
+    pub frame: [f32; 12],
+    pub cluster: Option<ClusterReference>,
+    pub at: f64,
 }
 
-/// `effect_generate_parts` for the parts that make decals: at every
-/// instance of the location the part may be made at, the vector
-/// `effect_random_translational_velocity` (`sub_5272C0`) gives along the
-/// location's forward (or straight down), then the radius modifier
-/// (`real_random_range` of its bounds), as `sub_524E40`'s `deca` case
-/// draws them; not the effect's own velocity.
-pub fn generate_decals(
-    running: &RunningEffect,
-    effect: &CeEffectAt,
-    (decals, maker): (&mut Vec<CeDecalRequest>, Option<&CeDecalMaker>),
-    (bones, water, tick, only): (Option<&[[f32; 4]]>, Option<&CeWater>, u32, usize),
-    random: &mut CeRandom,
-) {
-    for part in effect.def.events[running.event].decals.get(only).map(std::slice::from_ref).unwrap_or_default() {
-        if !part.created {
-            continue;
-        }
-        let Some(instances) = effect.locations.get(part.location) else { continue };
-        for instance in instances {
-            let (point, mut forward) = posed_on(instance.node, instance.position, instance.axes[0], bones);
-            if !part.create_in.allows(water, point, effect.spawn.is_some()) {
-                continue;
-            }
-            if part.face_down {
-                forward = [0.0, 0.0, -1.0];
-            }
-            let speed = effect_random_range(part.velocity, running, part.scales_a.velocity, part.scales_b.velocity, random);
-            let mut cone = part.cone;
-            if part.scales_a.cone {
-                cone *= running.scale_a;
-            }
-            if part.scales_b.cone {
-                cone *= running.scale_b;
-            }
-            let angle = random.next() * cone;
-            let mut direction = forward;
-            if angle != 0.0 {
-                let (sine, cosine) = angle.sin_cos();
-                direction = rotate_about_scaled_last(direction, random.direction3d(), sine, cosine);
-            }
-            let radius_modifier = random.range(part.radius_modifier[0], part.radius_modifier[1]);
-            let mut request = CeDecalRequest {
-                definition: part.definition.clone(),
-                start: point,
-                vector: direction.map(|axis| axis * speed),
-                radius_modifier,
-                tick,
-                made: None,
-            };
-            if let Some(maker) = maker {
-                request.made = Some(Arc::new((maker.0)(&request, &mut random.0)));
-            }
-            decals.push(request);
-        }
-    }
+/// One place of a location.
+#[derive(Debug, Clone, Copy)]
+struct Standing {
+    /// In the world.
+    frame: [f32; 12],
+    /// For what stays attached to it.
+    ride: Ride,
 }
 
-/// Where an effect's event puts the particle systems it makes: the list, the
-/// shared random they start from and what is left of their shared
-/// particles, and the object's pose and the ground they are made by.
-pub struct MadeSystems<'a> {
-    pub systems: &'a mut Vec<(usize, usize, CeRunningSystem)>,
-    pub system_random: &'a mut CeRandom,
-    pub room: &'a mut usize,
-    pub bones: Option<&'a [[f32; 4]]>,
-    pub ground: Ground<'a>,
-    pub light: Option<&'a CeParticleLight>,
-    pub water: Option<&'a CeWater>,
+/// What let a run go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Started(RunId),
+    Particle,
 }
 
-/// Whether an event's particle or part can be made for the object: violent
-/// (`effect_part_allowed_by_disposition` leaves out what is for nonviolent
-/// mode only) and not `space only` (never made). Air and water are
-/// decided per location ([`CreateIn::allows`]).
-pub fn created_here(entry: TagStruct<'_>) -> bool {
-    let environment = entry.read_enum_option("create in");
-    let violence = entry.read_enum_option("violence mode");
-    environment.as_deref() != Some("space only") && violence.as_deref() != Some("nonviolent mode only")
+/// How much of a run was there before its next tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// It began with this tick: an event at its very start is in it.
+    Not,
+    /// It began before; what its events let go until now is past.
+    Late,
+    Before,
 }
 
-/// An event particle's or part's `create in`, by name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CreateIn {
-    #[default]
-    Any,
-    AirOnly,
-    WaterOnly,
-    SpaceOnly,
+/// A pass of an event that lets particles go.
+#[derive(Debug)]
+struct Entered {
+    event: usize,
+    /// [`RolledPass::start`].
+    start: f64,
+    /// By element of the event's `particles`.
+    counts: Vec<f32>,
+    /// How far it was when it last let some go; -1 before the first time.
+    share: f32,
 }
 
-impl CreateIn {
-    pub fn read(entry: TagStruct<'_>) -> Self {
-        match entry.read_enum_option("create in").as_deref() {
-            Some("air only") => Self::AirOnly,
-            Some("water only") => Self::WaterOnly,
-            Some("space only") => Self::SpaceOnly,
-            _ => Self::Any,
-        }
-    }
-
-    /// Whether it is made at `point` (the location's origin): the effect
-    /// part and particle loops (MCC tag_test `sub_526210`, `sub_525640`)
-    /// ask `scenario_location_underwater` (`0x8719D0`) with the effect's own
-    /// location (`a1 + 16`: its object's, for an effect an object holds;
-    /// where it was made, for one a particle spawned) for `air only` (not
-    /// under water) and `water only` (under water). With no water sampler
-    /// (an object preview) nothing is under water.
-    pub fn allows(self, water: Option<&CeWater>, point: [f32; 3], spawned: bool) -> bool {
-        let under = || water.is_some_and(|water| if spawned { (water.underwater)(point) } else { (water.located)(point) });
-        match self {
-            Self::Any => true,
-            Self::AirOnly => !under(),
-            Self::WaterOnly => under(),
-            Self::SpaceOnly => false,
-        }
-    }
+/// One run of an effect that shows sprites or asks for decals.
+#[derive(Debug)]
+struct EffectRun {
+    source: Source,
+    /// [`PartKey::run`].
+    key: u32,
+    definition: Arc<EffectDefinition>,
+    stream: StreamKey,
+    /// How many effects made each other up to it.
+    depth: u8,
+    times: EffectTimes,
+    began: f64,
+    ended: Option<f64>,
+    /// By location.
+    places: Vec<Vec<Standing>>,
+    shown: bool,
+    /// Attached effects ask `scenario_location_underwater` at their object;
+    /// a free effect asks at each location (0x8719D0).
+    creation_origin: Option<[f32; 3]>,
+    scales: [f32; 2],
+    color: [f32; 3],
+    /// What all it makes goes with: that of the particle that made it.
+    velocity: [f32; 3],
+    /// To the nearest eye.
+    distance: f32,
+    seen: Seen,
+    entered: Vec<Entered>,
 }
 
-/// A level's water for points of the object's space: `underwater`
-/// (`scenario_location_underwater`: the point's fog region's fog is water)
-/// and `current` (`scenario_get_current`'s answer, which `point_physics_update`
-/// reports as being in water: the same, for a region with a weather palette
-/// entry).
-#[derive(Clone)]
-pub struct CeWater {
-    pub underwater: Arc<dyn Fn([f32; 3]) -> bool + Send + Sync>,
-    /// `underwater` asked with the object's own location (its cluster) for
-    /// the point: an effect the object holds is located where the object is.
-    pub located: Arc<dyn Fn([f32; 3]) -> bool + Send + Sync>,
-    pub current: Arc<dyn Fn([f32; 3]) -> bool + Send + Sync>,
+/// What a run needs of the tick it goes through.
+struct Tick<'a, 'w> {
+    cx: &'a WorldStep<'w>,
+    now: f64,
+    /// Ticks were dropped before it.
+    resumed: bool,
+    random: &'a mut CeRandom,
+    pool: &'a mut ParticlePool,
+    passes: &'a mut Vec<RolledPass>,
+    spare_counts: &'a mut Vec<Vec<f32>>,
+    systems: &'a mut ParticleSystems,
+    decals: &'a mut Vec<DecalRequest>,
+    active_clusters: &'a ActiveClusters,
 }
 
-impl std::fmt::Debug for CeWater {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CeWater")
-    }
+fn place_of(frame: &[f32; 12]) -> [f32; 3] {
+    [frame[9], frame[10], frame[11]]
 }
 
-/// `effect_generate_parts`, for the parts that make lights: one at every
-/// instance of the location, of the parts [`created_here`].
-pub fn generate_parts(
-    index: usize,
-    running: &RunningEffect,
-    effect: &CeEffectAt,
-    lights: &mut Vec<CeRunningLight>,
-    (tick, only): (u32, usize),
-    (bones, water): (Option<&[[f32; 4]]>, Option<&CeWater>),
-) {
-    for part in effect.def.events[running.event].lights.get(only).map(std::slice::from_ref).unwrap_or_default() {
-        if !part.created {
-            continue;
-        }
-        let Some(instances) = effect.locations.get(part.location) else {
-            continue;
-        };
-        // The type-specific scale.
-        let mut scale = 1.0;
-        if part.scales_a.type_specific {
-            scale = running.scale_a;
-        }
-        if part.scales_b.type_specific {
-            scale *= running.scale_b;
-        }
-        for instance in instances {
-            if !part.create_in.allows(water, posed_on(instance.node, instance.position, instance.axes[0], bones).0, effect.spawn.is_some()) {
-                continue;
-            }
-            lights.push(CeRunningLight {
-                effect: index,
-                def: part.light,
-                node: instance.node,
-                position: instance.position,
-                forward: instance.axes[0],
-                born: tick,
-                scale,
-            });
-        }
-    }
+/// A range as its lower bound and its delta, each times the scales that work on
+/// it.
+fn scaled(range: [f32; 2], by: [PartScales; 2], bits: [u32; 2], scales: [f32; 2]) -> [f32; 2] {
+    [times(range[0], by, bits[0], scales), times(range[1] - range[0], by, bits[1], scales)]
 }
 
-/// `effect_real_random_range`, with a range's pair from each scale.
-pub fn effect_random_range(
-    value: [f32; 2],
-    running: &RunningEffect,
-    a: [bool; 2],
-    b: [bool; 2],
-    random: &mut CeRandom,
-) -> f32 {
-    let [lower, delta] = scaled(value, running, a, b);
+/// `value` times those of `scales` that `by` puts on `bit`.
+fn times(value: f32, by: [PartScales; 2], bit: u32, scales: [f32; 2]) -> f32 {
+    by.iter().zip(scales).filter(|(by, _)| by.has(bit)).fold(value, |value, (_, scale)| value * scale)
+}
+
+/// `effect_real_random_range`.
+fn roll([lower, delta]: [f32; 2], random: &mut CeRandom) -> f32 {
     random.range(0.0, delta) + lower
 }
 
-/// `effect_generate_parts` for the parts that make particle systems:
-/// `particle_system_new_unattached` at every instance of the location,
-/// going by `effect_random_translational_velocity` along the location's
-/// forward (or straight down), tinted by the effect's color.
-pub fn generate_systems(
-    index: usize,
-    running: &RunningEffect,
-    effect: &CeEffectAt,
-    (made, only): (MadeSystems<'_>, usize),
-    random: &mut CeRandom,
-) {
-    let MadeSystems {
-        systems,
-        system_random,
-        room,
-        bones,
-        ground,
-        light,
-        water,
-    } = made;
-    for part in effect.def.events[running.event].systems.get(only).map(std::slice::from_ref).unwrap_or_default() {
-        if !part.created {
-            continue;
-        }
-        let (Some(instances), Some(def)) = (
-            effect.locations.get(part.location),
-            effect.def.systems.get(part.system),
-        ) else {
-            continue;
+/// `effect_random_translational_velocity`'s direction: `forward` turned by a
+/// share of `cone` about any axis.
+fn within_cone(forward: [f32; 3], cone: f32, random: &mut CeRandom) -> [f32; 3] {
+    let angle = random.next() * cone;
+    if angle == 0.0 {
+        return forward;
+    }
+    let (sine, cosine) = angle.sin_cos();
+    rotate_about_scaled_last(forward, random.direction3d(), sine, cosine)
+}
+
+/// The place an effect part or particle asks its conditions of.
+fn run_at(point: [f32; 3], around: &dyn Surroundings) -> PartRun {
+    PartRun { medium: if around.underwater(point) { Medium::Water } else { Medium::Air }, ..PartRun::OUTSIDE }
+}
+
+/// Whether an effect makes anything of what is made here.
+fn makes_sprites(definition: &EffectDefinition) -> bool {
+    definition.events.iter().any(|event| {
+        !event.ce_particles.is_empty()
+            || event.parts.iter().any(|part| matches!(part.kind, EffectPartKind::CeSystem(_) | EffectPartKind::Decal(_)))
+    })
+}
+
+impl EffectRun {
+    /// `before`: where the next tick begins.
+    fn new(effect: &StartedEffect, before: f64, cx: &WorldStep<'_>) -> Self {
+        let mut run = Self {
+            source: Source::Started(effect.id),
+            key: effect.id.0,
+            definition: Arc::clone(&effect.definition),
+            stream: StreamKey { object: effect.owner, deterministic: effect.definition.flags.must_be_deterministic },
+            depth: 0,
+            times: effect.times.clone(),
+            began: effect.began,
+            ended: effect.ended,
+            places: vec![Vec::new(); effect.definition.locations.len()],
+            shown: true,
+            creation_origin: None,
+            scales: [1.0; 2],
+            color: [1.0; 3],
+            velocity: [0.0; 3],
+            distance: 0.0,
+            // Between two frames a run can begin up to two ticks before the
+            // next one.
+            seen: if effect.began >= before - 2.0 * TICK { Seen::Not } else { Seen::Late },
+            entered: Vec::new(),
         };
-        let mut scale = 1.0;
-        if part.scales_a.type_specific {
-            scale = running.scale_a;
+        run.refresh(effect, cx);
+        run
+    }
+
+    /// What of `effect` moves or changes.
+    fn refresh(&mut self, effect: &StartedEffect, cx: &WorldStep<'_>) {
+        self.times.clone_from(&effect.times);
+        self.ended = effect.ended;
+        for (location, standing) in (0u16..).zip(&mut self.places) {
+            standing.clear();
+            standing.extend(cx.started.places(effect.id, location).iter().map(|place| Standing {
+                frame: cx.started.frame(effect, place, cx.states),
+                ride: match (place, &effect.host) {
+                    (PlaceAt::Object(at), _) => Ride::Object(*at),
+                    (PlaceAt::Host { .. }, EffectHost::World { .. }) => Ride::Still,
+                    (PlaceAt::Host { .. }, EffectHost::Object(_) | EffectHost::Flight { .. }) => Ride::Run(effect.id, *place),
+                },
+            }));
         }
-        if part.scales_b.type_specific {
-            scale *= running.scale_b;
+        self.shown = effect.owner.is_none_or(|object| cx.states.row(object).shown);
+        self.creation_origin = match &effect.host {
+            EffectHost::Object(at) => Some(place_of(&cx.states.row(at.object).transform)),
+            EffectHost::World { .. } | EffectHost::Flight { .. } => None,
+        };
+        let ([primary, secondary], color) = cx.started.inputs_of(effect, cx.states);
+        // The value as it is, off or on (`object_get_function_value`).
+        self.scales = [primary.value, secondary.value];
+        self.color = color.unwrap_or([1.0; 3]);
+        self.look_from(cx);
+    }
+
+    fn look_from(&mut self, cx: &WorldStep<'_>) {
+        let stands = self.places.iter().flatten().next().map(|standing| place_of(&standing.frame));
+        let far = |at: [f32; 3]| cx.moment.eyes.iter().map(|eye| distance(eye.position, at)).fold(f32::INFINITY, f32::min);
+        self.distance = stands.map_or(f32::INFINITY, far);
+    }
+
+    /// `effect_update` over one tick: every event that runs in it, in order.
+    fn tick(&mut self, tick: &mut Tick<'_, '_>) {
+        let until = self.ended.map_or(tick.now, |ended| ended.min(tick.now)) - self.began;
+        let before = tick.now - TICK - self.began;
+        if until < 0.0 {
+            return;
         }
-        for instance in instances {
-            let (point, mut forward) =
-                posed_on(instance.node, instance.position, instance.axes[0], bones);
-            if !part.create_in.allows(water, point, effect.spawn.is_some()) {
-                continue;
-            }
-            if part.face_down {
-                forward = [0.0, 0.0, -1.0];
-            }
-            let speed = effect_random_range(
-                part.velocity,
-                running,
-                part.scales_a.velocity,
-                part.scales_b.velocity,
-                random,
-            );
-            let mut cone = part.cone;
-            if part.scales_a.cone {
-                cone *= running.scale_a;
-            }
-            if part.scales_b.cone {
-                cone *= running.scale_b;
-            }
-            let angle = random.next() * cone;
-            let mut direction = forward;
-            if angle != 0.0 {
-                let (sine, cosine) = angle.sin_cos();
-                direction = rotate_about_scaled_last(direction, random.direction3d(), sine, cosine);
-            }
-            // Per second, as the system's own speed is: the spawn's is per tick.
-            let inherited = effect
-                .spawn
-                .map_or([0.0; 3], |spawn| spawn.velocity_per_second());
-            let velocity: [f32; 3] =
-                std::array::from_fn(|axis| direction[axis] * speed + inherited[axis]);
-            let [red, green, blue] = running.color;
-            let start = UnattachedStart {
-                position: point,
-                velocity,
-                color: [1.0, red, green, blue],
-                scale,
+        let seen = std::mem::replace(&mut self.seen, Seen::Before);
+        if seen != Seen::Not && until <= before {
+            self.recycle_counts(self.entered.len(), tick);
+            return;
+        }
+        tick.passes.clear();
+        let from = if seen == Seen::Not { f64::NEG_INFINITY } else { before };
+        self.times.passes_within(from, until, tick.passes);
+        let definition = Arc::clone(&self.definition);
+        // Those that go on are put back behind the others.
+        let known = self.entered.len();
+        for at in 0..tick.passes.len() {
+            let pass = tick.passes[at];
+            let Some(event) = definition.events.get(pass.event).filter(|_| pass.entered() && pass.begins() <= until) else { continue };
+            let share = |time: f64| {
+                if pass.duration <= 0.0 { 1.0 } else { ((time - pass.begins()) / f64::from(pass.duration)).clamp(0.0, 1.0) as f32 }
             };
-            // `particle_system_new` (`0x529D90`) lights it where it starts.
-            let (lighting, _) = CeParticleLight::at(light, start.position);
-            let made = new_unattached(def, start, ground, lighting, system_random, room);
-            systems.push((index, part.system, made));
+            let entered = self.entered[..known].iter_mut().find(|entered| entered.event == pass.event && entered.start == pass.start);
+            let missed_start = (seen == Seen::Late || tick.resumed) && pass.begins() < before;
+            let mut entered = match entered {
+                Some(entered) => Entered { counts: std::mem::take(&mut entered.counts), ..*entered },
+                None => self.enter(event, &pass, !missed_start && self.shown, tick),
+            };
+            // What it would have let go in time that nothing ran in is not made
+            // up for.
+            if missed_start {
+                entered.share = share(before);
+            }
+            let reached = share(pass.cut.map_or(until, |cut| cut.min(until)));
+            if self.shown {
+                self.let_go(event, &entered, reached, tick);
+            }
+            entered.share = reached;
+            self.entered.push(entered);
+        }
+        self.recycle_counts(known, tick);
+    }
+
+    fn recycle_counts(&mut self, count: usize, tick: &mut Tick<'_, '_>) {
+        for mut entered in self.entered.drain(..count) {
+            if entered.counts.capacity() != 0 && tick.spare_counts.len() < MOST_SPARE_COUNTS {
+                entered.counts.clear();
+                tick.spare_counts.push(entered.counts);
+            }
         }
     }
-}
 
-/// `effect_generate_particles`.
-#[allow(clippy::too_many_arguments, reason = "moved from Baboon as it was: the engine call it mirrors takes these")]
-pub fn generate_particles(
-    index: usize,
-    running: &mut RunningEffect,
-    effect: &CeEffectAt,
-    particles: &mut Vec<CeParticle>,
-    random: &mut CeRandom,
-    bones: Option<&[[f32; 4]]>,
-    light: Option<&CeParticleLight>,
-    water: Option<&CeWater>,
-) {
-    let def = &effect.def;
-    let fraction = if running.duration <= 0.0 {
-        1.0
-    } else {
-        running.time / running.duration
-    };
-    let event = &def.events[running.event];
-    // The particle creation's stack colour (`var_58`, tag_test `sub_525640`
-    // at `0x5260C8`): a hue of exactly 1 leaves the previous particle's
-    // (`ida_q2_ce_hsv.md`); undefined before the first, black here.
-    let mut held = [0.0; 3];
-    'entries: for (at, entry) in event.particles.iter().enumerate() {
-        let count = running.counts.get(at).copied().unwrap_or(0.0);
-        let due = (integral(entry.distribution, fraction) * count) as i32
-            - (integral(entry.distribution, running.last_fraction) * count) as i32;
-        if due <= 0 || entry.first_person_only || !entry.created {
-            continue;
+    /// An event's duration begins: how many of each particle it will let go,
+    /// and what its parts make, in the tag's order (`effect_generate_parts`,
+    /// 0x4D6600).
+    fn enter(&self, event: &EffectEvent, pass: &RolledPass, make_parts: bool, tick: &mut Tick<'_, '_>) -> Entered {
+        let mut counts = if event.ce_particles.is_empty() { Vec::new() } else { tick.spare_counts.pop().unwrap_or_default() };
+        counts.reserve(event.ce_particles.len());
+        for entry in &event.ce_particles {
+            let count = scaled(entry.count, [entry.scales_a, entry.scales_b], [COUNT, COUNT_DELTA], self.scales);
+            counts.push(event_particle_count(roll(count, tick.random)));
         }
-        let Some(instances) = effect.locations.get(entry.location) else {
-            continue;
-        };
-        let particle_def = &def.particles[entry.def];
-        for location in instances {
-            if !entry.create_in.allows(water, posed_on(location.node, location.position, location.axes[0], bones).0, effect.spawn.is_some()) {
+        if make_parts {
+            for part in &event.parts {
+                self.make_part(part, tick);
+            }
+        }
+        Entered { event: pass.event, start: pass.start, counts, share: -1.0 }
+    }
+
+    /// `effect_generate_part` (0x4D6A90) for a particle system and for a decal,
+    /// at every place of its location; one without a location makes nothing
+    /// (0x4D6600).
+    fn make_part(&self, part: &EffectPart, tick: &mut Tick<'_, '_>) {
+        let system = if let EffectPartKind::CeSystem(system) = &part.kind { Some(system) } else { None };
+        let decal = if let EffectPartKind::Decal(decal) = &part.kind { Some(decal) } else { None };
+        if (system.is_none() && decal.is_none()) || (decal.is_some() && self.definition.tag.path.eq_ignore_ascii_case(NO_DECALS)) {
+            return;
+        }
+        let by = [part.scales_a, part.scales_b];
+        for standing in self.places.get(usize::from(part.location)).into_iter().flatten() {
+            let frame = &standing.frame;
+            let point = place_of(frame);
+            if !part.conditions.runs(&run_at(self.creation_origin.unwrap_or(point), tick.cx.around)) {
                 continue;
             }
-            for _ in 0..due {
-                // A full pool refuses the rest, but the fraction still moves
-                // on below, or what it refused would all come out at once
-                // when room frees up.
-                if particles.len() >= MOST_PARTICLES {
-                    break 'entries;
+            // Down is the world's.
+            let forward = match part.place.face {
+                PartFacing::Location => [frame[0], frame[1], frame[2]],
+                PartFacing::Down => [0.0, 0.0, -1.0],
+                PartFacing::Up => [0.0, 0.0, 1.0],
+            };
+            let speed = roll(scaled(part.velocity, by, [PartScales::VELOCITY, PartScales::VELOCITY_DELTA], self.scales), tick.random);
+            let cone = times(part.cone_angle, by, PartScales::VELOCITY_CONE, self.scales);
+            let direction = within_cone(forward, cone, tick.random);
+            if let Some(system) = system {
+                let [red, green, blue] = self.color;
+                let start = SystemStart {
+                    run: self.key,
+                    stream: self.stream,
+                    position: point,
+                    velocity: std::array::from_fn(|axis| direction[axis] * speed + self.velocity[axis]),
+                    color: [1.0, red, green, blue],
+                    scale: times(1.0, by, PartScales::TYPE_SPECIFIC, self.scales),
+                };
+                if tick.active_clusters.admits_point(tick.cx.around, point) {
+                    tick.systems.start(system, start, tick.cx, tick.now, tick.random, tick.active_clusters);
                 }
-                let [lower, delta] = scaled(
-                    entry.distribution_radius,
-                    running,
-                    entry.scales_a.distribution_radius,
-                    entry.scales_b.distribution_radius,
-                );
-                let distance = random.range(0.0, delta) + lower;
-                let spread = random.direction3d();
-                let offset = turn_by_location(location, entry.offset);
-                let local: [f32; 3] = std::array::from_fn(|axis| {
-                    location.position[axis] + spread[axis] * distance + offset[axis]
+            }
+            if let Some(decal) = decal {
+                // Not with the effect's own velocity.
+                tick.decals.push(DecalRequest {
+                    decal: decal.clone(),
+                    origin: point,
+                    direction: direction.map(|axis| axis * speed),
+                    up: [frame[6], frame[7], frame[8]],
+                    scale: tick.random.range(part.radius[0], part.radius[1]),
+                    seed: tick.random.0,
+                    bsp: tick.cx.around.cluster(point).map(|cluster| cluster.bsp),
+                    time: tick.now,
                 });
-                // `effect_random_translational_velocity`.
-                let [lower, delta] = scaled(
-                    entry.velocity,
-                    running,
-                    entry.scales_a.velocity,
-                    entry.scales_b.velocity,
-                );
-                let speed = random.range(0.0, delta) + lower;
-                let mut cone = entry.cone;
-                if entry.scales_a.cone {
-                    cone *= running.scale_a;
+            }
+        }
+    }
+
+    /// `effect_generate_particles` (0x4D5620): what the event lets go between
+    /// `entered.share` and `reached` of its duration.
+    fn let_go(&self, event: &EffectEvent, entered: &Entered, reached: f32, tick: &mut Tick<'_, '_>) {
+        // The creation's color on the stack (tag_test 0x5260C8): a hue of
+        // exactly 1 leaves the previous particle's; undefined before the first,
+        // black here.
+        let mut held = [0.0; 3];
+        for (entry, &count) in event.ce_particles.iter().zip(&entered.counts) {
+            let let_go = |share: f32| (integral(entry.distribution, share) * count) as i32;
+            let due = let_go(reached) - let_go(entered.share);
+            for standing in self.places.get(usize::from(entry.location)).into_iter().flatten() {
+                let origin = self.creation_origin.unwrap_or_else(|| place_of(&standing.frame));
+                if due <= 0 || !entry.conditions.runs(&run_at(origin, tick.cx.around)) {
+                    continue;
                 }
-                if entry.scales_b.cone {
-                    cone *= running.scale_b;
-                }
-                let mut direction = entry.direction;
-                let angle = random.next() * cone;
-                if angle != 0.0 {
-                    let axis = random.direction3d();
-                    let (sine, cosine) = angle.sin_cos();
-                    direction = rotate_about_scaled_last(direction, axis, sine, cosine);
-                }
-                let direction = turn_by_location(location, direction);
-                // Each particle goes with the effect too, which moves per tick.
-                let inherited = effect
-                    .spawn
-                    .map_or([0.0; 3], |spawn| spawn.velocity_per_second());
-                let velocity: [f32; 3] =
-                    std::array::from_fn(|axis| direction[axis] * speed + inherited[axis]);
-                let attached = entry.flags.stay_attached;
-                let (place, direction, velocity) = if attached {
-                    (local, direction, velocity)
-                } else {
-                    let (place, direction) = posed_on(location.node, local, direction, bones);
-                    let (_, velocity) = posed_on(location.node, [0.0; 3], velocity, bones);
-                    (place, direction, velocity)
-                };
-                let [lower, delta] = scaled(
-                    entry.radius,
-                    running,
-                    entry.scales_a.radius,
-                    entry.scales_b.radius,
-                );
-                let radius = random.range(0.0, delta) + lower;
-                let [lower, delta] = scaled(
-                    entry.angular_velocity,
-                    running,
-                    entry.scales_a.angular_velocity,
-                    entry.scales_b.angular_velocity,
-                );
-                let angular_velocity = random.range(0.0, delta) + lower;
-                let rotation = if entry.flags.random_initial_angle {
-                    random.range(0.0, std::f32::consts::TAU)
-                } else {
-                    0.0
-                };
-                let mix = if entry.scales_a.tint || entry.scales_b.tint {
-                    let mut mix = 1.0;
-                    if entry.scales_a.tint {
-                        mix = running.scale_a;
+                for _ in 0..due {
+                    // A full pool refuses the rest, and what it refused does
+                    // not come when room frees up.
+                    if tick.pool.is_full() {
+                        return;
                     }
-                    if entry.scales_b.tint {
-                        mix *= running.scale_b;
+                    if let Some(particle) = self.new_particle(entry, standing, &mut held, tick) {
+                        tick.pool.add(particle);
                     }
-                    mix
-                } else {
-                    random.next()
-                };
-                let [low, high] = entry.tint;
-                rgb_colors_interpolate_halo1(
-                    entry.flags.tint_interpolation,
-                    [low[0], low[1], low[2]],
-                    [high[0], high[1], high[2]],
-                    mix,
-                    &mut held,
-                );
-                let rgb = held;
-                let tinted = if entry.flags.tint_from_object {
-                    std::array::from_fn(|channel| rgb[channel] * running.color[channel])
-                } else {
-                    rgb
-                };
-                // `particle_new` (`0x52BE40`): unless it is self-illuminated
-                // and not tinted from the diffuse texture, `light_particle`
-                // at its point (grey with no structure under it, as in a
-                // preview) gives the light it takes unless self-illuminated,
-                // and the diffuse colour it takes with `tint from diffuse
-                // texture`.
-                let mut tinted = tinted;
-                if !particle_def.flags.self_illuminated || particle_def.flags.tint_from_diffuse {
-                    let world = if attached { posed_on(location.node, local, direction, bones).0 } else { place };
-                    let (light, diffuse) = CeParticleLight::at(light, world);
-                    if !particle_def.flags.self_illuminated {
-                        tinted = std::array::from_fn(|channel| tinted[channel] * light[channel]);
-                    }
-                    if particle_def.flags.tint_from_diffuse {
-                        tinted = std::array::from_fn(|channel| tinted[channel] * diffuse[channel]);
-                    }
-                }
-                let alpha = (1.0 - mix) * low[3] + high[3] * mix;
-                let mut lifespan = random.range(particle_def.lifespan[0], particle_def.lifespan[1]);
-                if lifespan <= 0.0 {
-                    lifespan = 0.0001;
-                }
-                let frame_span = if particle_def.animation_rate[1] == 0.0 {
-                    f32::MAX
-                } else {
-                    1.0 / random.range(
-                        particle_def.animation_rate[0],
-                        particle_def.animation_rate[1],
-                    )
-                };
-                let mut flags = 0;
-                if particle_def.flags.can_animate_backwards && random.bits() & 1 != 0 {
-                    flags |= BACKWARDS;
-                }
-                if particle_def.flags.random_horizontal_mirror && random.bits() & 4 != 0 {
-                    flags |= MIRROR_U;
-                }
-                if particle_def.flags.random_vertical_mirror && random.bits() & 8 != 0 {
-                    flags |= MIRROR_V;
-                }
-                let mut particle = CeParticle {
-                    effect: index,
-                    def: entry.def,
-                    node: attached.then_some(location.node),
-                    place,
-                    direction,
-                    velocity,
-                    age: 0.0,
-                    lifespan,
-                    frame_time: -1.0,
-                    frame_span,
-                    sequence: -1,
-                    frame: -1,
-                    phase: 0,
-                    rotation,
-                    angular_velocity,
-                    radius,
-                    color: [alpha, tinted[0], tinted[1], tinted[2]],
-                    flags,
-                    undrawn: 0,
-                };
-                if next_sequence(&mut particle, particle_def, random) {
-                    let count = particle_def.sprites_in(particle.sequence) as i32;
-                    particle.frame = if particle_def.flags.starts_on_random_frame {
-                        let step = if particle.flags & BACKWARDS == 0 {
-                            -1
-                        } else {
-                            1
-                        };
-                        step + (random.next() * count as f32) as i32
-                    } else if particle.flags & BACKWARDS != 0 {
-                        count
-                    } else {
-                        -1
-                    };
-                    particles.push(particle);
                 }
             }
         }
     }
-    running.last_fraction = fraction;
+
+    /// `particle_new` (0x5E4C30) as an effect asks for it. None where the point
+    /// is outside the level (0x4B3700), or the particle has no sequence.
+    fn new_particle(&self, entry: &CeParticlePart, standing: &Standing, held: &mut [f32; 3], tick: &mut Tick<'_, '_>) -> Option<CeParticle> {
+        let definition = &entry.particle;
+        let flags = &definition.flags;
+        let by = [entry.scales_a, entry.scales_b];
+        let random = &mut *tick.random;
+        let frame = &standing.frame;
+
+        // In the location's space.
+        let away = roll(scaled(entry.distribution_radius, by, [DISTRIBUTION_RADIUS, DISTRIBUTION_RADIUS_DELTA], self.scales), random);
+        let spread = random.direction3d();
+        let place: [f32; 3] = std::array::from_fn(|axis| spread[axis] * away + entry.offset[axis]);
+        let speed = roll(scaled(entry.velocity, by, [PartScales::VELOCITY, PartScales::VELOCITY_DELTA], self.scales), random);
+        let direction = within_cone(entry.direction, times(entry.cone, by, PartScales::VELOCITY_CONE, self.scales), random);
+        let velocity = direction.map(|axis| axis * speed);
+        let point = transform_point(frame, place);
+        let (place, direction, velocity) = if entry.stay_attached {
+            let with = if self.velocity == [0.0; 3] { self.velocity } else { transform_vector(&affine_inverse(frame), self.velocity) };
+            (place, direction, plus(velocity, with))
+        } else {
+            (point, transform_vector(frame, direction), plus(transform_vector(frame, velocity), self.velocity))
+        };
+
+        let radius = roll(scaled(entry.radius, by, [RADIUS, RADIUS_DELTA], self.scales), random);
+        let spin = [PartScales::ANGULAR_VELOCITY, PartScales::ANGULAR_VELOCITY_DELTA];
+        let angular_velocity = roll(scaled(entry.angular_velocity, by, spin, self.scales), random);
+        let rotation = if entry.random_initial_angle { random.range(0.0, std::f32::consts::TAU) } else { 0.0 };
+        let mix = if by.iter().any(|by| by.has(TINT)) { times(1.0, by, TINT, self.scales) } else { random.next() };
+        let [[red, green, blue, alpha], high] = entry.tint;
+        rgb_colors_interpolate_halo1(entry.tint_interpolation, [red, green, blue], [high[0], high[1], high[2]], mix, held);
+        let mut color = *held;
+        if entry.tint_from_object {
+            color = std::array::from_fn(|channel| color[channel] * self.color[channel]);
+        }
+
+        let cluster = tick.cx.around.cluster(point);
+        if !tick.active_clusters.admits(cluster) {
+            return None;
+        }
+        // `light_particle` (tag_test 0x7F9BE0) finds the light under it, which
+        // it takes unless it is self-illuminated, and the color of the surface.
+        if !flags.self_illuminated || flags.tint_from_diffuse {
+            let SurroundingLight { ambient, diffuse, .. } = tick.cx.around.light(point);
+            for channel in 0..3 {
+                if !flags.self_illuminated {
+                    color[channel] *= ambient[channel];
+                }
+                if flags.tint_from_diffuse {
+                    color[channel] *= diffuse[channel];
+                }
+            }
+        }
+
+        let lifespan = random.range(definition.lifespan[0], definition.lifespan[1]);
+        let [slowest, fastest] = definition.animation_rate;
+        let frame_span = if fastest == 0.0 { f32::MAX } else { 1.0 / random.range(slowest, fastest) };
+        let mut state = 0;
+        for (may, bit, flag) in [
+            (flags.can_animate_backwards, 1, BACKWARDS),
+            (flags.random_horizontal_mirror, 4, MIRROR_U),
+            (flags.random_vertical_mirror, 8, MIRROR_V),
+        ] {
+            if may && random.bits() & bit != 0 {
+                state |= flag;
+            }
+        }
+        let pose = Pose { place, direction, rotation };
+        let mut particle = CeParticle {
+            definition: Arc::clone(definition),
+            key: PartKey { run: self.key, slot: self.kind_of(entry) },
+            stream: self.stream,
+            depth: self.depth,
+            ride: entry.stay_attached.then_some(standing.ride),
+            frame: *frame,
+            pose,
+            before: pose,
+            velocity,
+            age: 0.0,
+            lifespan: if lifespan <= 0.0 { 0.0001 } else { lifespan },
+            frame_time: -1.0,
+            frame_span,
+            sequence: -1,
+            sprite: -1,
+            phase: 0,
+            angular_velocity,
+            radius,
+            color: [color[0], color[1], color[2], (1.0 - mix) * alpha + high[3] * mix],
+            flags: state,
+            undrawn: 0,
+            cluster,
+        };
+        if !next_sequence(&mut particle, definition, random) {
+            return None;
+        }
+        let backwards = state & BACKWARDS != 0;
+        let sprites = definition.sheet.count(particle.sequence) as i32;
+        particle.sprite = match (flags.starts_on_random_frame, backwards) {
+            (true, _) => (if backwards { 1 } else { -1 }) + (random.next() * sprites as f32) as i32,
+            (false, true) => sprites,
+            (false, false) => -1,
+        };
+        Some(particle)
+    }
+
+    /// Which of the effect's kinds of particle `entry` lets go: the first of
+    /// its elements with the same tag. `render_particles` draws a kind at once.
+    fn kind_of(&self, entry: &CeParticlePart) -> u32 {
+        let mut kinds = self.definition.events.iter().flat_map(|event| &event.ce_particles);
+        kinds.position(|kind| Arc::ptr_eq(&kind.particle, &entry.particle)).unwrap_or_default() as u32
+    }
+
+    /// Whether it still lets something go.
+    fn goes_on(&self, now: f64) -> bool {
+        self.shown && self.ended.is_none() && !self.times.is_over(now - self.began)
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::effects::effects_halo1::sim::*;
+/// All Halo CE effects of a world as far as they show sprites, with the
+/// particles they let go.
+#[derive(Debug, Default)]
+pub(crate) struct EffectParticles {
+    /// Nearest to an eye first.
+    runs: Vec<EffectRun>,
+    /// Every started run that was looked at, those too that show nothing here.
+    known: BTreeSet<RunId>,
+    pool: ParticlePool,
+    /// Where the last tick ended.
+    last: Option<f64>,
+    /// How far the last frame is into the next tick.
+    share: f32,
+    /// The frame [`CeParticle::undrawn`] was last counted for.
+    counted: Option<f64>,
+    /// Effects made by particles, in all.
+    number: u32,
+    /// Those made since they were last taken.
+    made: Vec<MadeEffect>,
+    /// Kept for their room from tick to tick.
+    passes: Vec<RolledPass>,
+    spare_counts: Vec<Vec<f32>>,
+    eyes: Vec<Screen>,
+}
 
-    fn particle(node: Option<usize>) -> CeParticle {
-        CeParticle {
-            effect: 0,
-            def: 0,
-            node,
-            place: [1.0, 0.0, 0.0],
-            direction: [1.0, 0.0, 0.0],
-            velocity: [0.0, 2.0, 0.0],
-            age: 0.0,
-            lifespan: 1.0,
-            frame_time: 0.0,
-            frame_span: 0.0,
-            sequence: 0,
-            frame: 0,
-            phase: 0,
-            rotation: 0.0,
-            angular_velocity: 0.0,
-            radius: 1.0,
-            color: [1.0; 4],
-            flags: 0,
-            undrawn: 0,
+impl EffectParticles {
+    /// As if no step had been.
+    pub fn clear(&mut self) {
+        self.runs.clear();
+        self.known.clear();
+        self.pool.0.clear();
+        self.made.clear();
+        (self.last, self.counted) = (None, None);
+    }
+
+    pub fn count(&self) -> usize {
+        self.pool.count()
+    }
+
+    /// What is attached to an object of `family` goes with it. Its effects end
+    /// by themselves.
+    pub fn leave(&mut self, family: &[ObjectIndex]) {
+        self.pool.0.retain(|particle| !matches!(particle.ride, Some(Ride::Object(at)) if family.contains(&at.object)));
+    }
+
+    /// Looks at what runs now, before the ticks of a frame; the next one begins
+    /// at `before`.
+    pub fn follow(&mut self, cx: &WorldStep<'_>, before: f64) {
+        let started = cx.started;
+        self.known.retain(|id| started.get(*id).is_some());
+        self.runs.retain_mut(|run| match run.source {
+            Source::Started(id) => started.get(id).is_some_and(|effect| {
+                run.refresh(effect, cx);
+                true
+            }),
+            Source::Particle => {
+                run.look_from(cx);
+                true
+            }
+        });
+        for effect in started.iter().filter(|effect| effect.definition.game == GameId::HaloCe) {
+            if self.known.insert(effect.id) && makes_sprites(&effect.definition) {
+                self.runs.push(EffectRun::new(effect, before, cx));
+            }
+        }
+        // The game's pool holds only what is made near a player (0x4B3EA0): so
+        // when there is too little room, it goes to what is near an eye.
+        self.runs.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then(a.key.cmp(&b.key)));
+        let time = cx.moment.time;
+        self.pool.0.retain_mut(|particle| {
+            let frame = match particle.ride {
+                None | Some(Ride::Still) => Some(particle.frame),
+                Some(Ride::Object(at)) => cx.states.row(at.object).shown.then(|| cx.states.marker(&at)),
+                Some(Ride::Run(id, place)) => started
+                    .get(id)
+                    .filter(|effect| effect.ended.is_none_or(|ended| time < ended))
+                    .map(|effect| started.frame(effect, &place, cx.states)),
+            };
+            particle.frame = frame.unwrap_or(particle.frame);
+            frame.is_some()
+        });
+    }
+
+    /// The tick of a level that ends at `now`: every effect's events, then
+    /// every particle.
+    pub fn tick(
+        &mut self,
+        cx: &WorldStep<'_>,
+        now: f64,
+        streams: &mut Streams,
+        systems: &mut ParticleSystems,
+        decals: &mut Vec<DecalRequest>,
+        active_clusters: &ActiveClusters,
+    ) {
+        let resumed = self.last.replace(now).is_some_and(|last| now - last > 1.5 * TICK);
+        let objects = cx.states.objects();
+        let Self { runs, pool, number, made, passes, spare_counts, .. } = self;
+        for run in runs.iter_mut() {
+            let random = streams.of(run.stream, objects);
+            run.tick(&mut Tick {
+                cx,
+                now,
+                resumed,
+                random,
+                pool: &mut *pool,
+                passes: &mut *passes,
+                spare_counts: &mut *spare_counts,
+                systems: &mut *systems,
+                decals: &mut *decals,
+                active_clusters,
+            });
+        }
+        runs.retain(|run| run.source != Source::Particle || !run.times.is_over(now - run.began));
+        let mut making = Making { cx, now, runs, made, number };
+        pool.0.retain_mut(|particle| {
+            if particle.undrawn > MOST_UNDRAWN_FRAMES {
+                return false;
+            }
+            let (fate, collided) = update_particle(particle, streams.of(particle.stream, objects), cx.around, now, STEP);
+            particle.cluster = cx.around.cluster(particle.in_world(particle.pose).place);
+            // `particle_effect_new` for what it hit, then what it died of.
+            if let (Some(scale), Some(effect)) = (collided, &particle.definition.collision_effect) {
+                making.effect(effect, particle, scale);
+            }
+            if let (Fate::Died, Some(effect)) = (fate, &particle.definition.death_effect) {
+                making.effect(effect, particle, 0.0);
+            }
+            fate == Fate::Alive
+        });
+    }
+
+    /// After the ticks of a frame that stands `share` of the way into the next
+    /// one: counts the frames in which no eye saw a particle.
+    pub fn show(&mut self, cx: &WorldStep<'_>, share: f32, active_clusters: &ActiveClusters) {
+        self.share = share;
+        if self.counted.replace(cx.moment.time) == Some(cx.moment.time) {
+            return;
+        }
+        self.eyes.clear();
+        self.eyes.extend(cx.moment.eyes.iter().map(Screen::of));
+        for particle in &mut self.pool.0 {
+            let seen = active_clusters.admits(particle.cluster) && (self.eyes.is_empty() || self.eyes.iter().any(|eye| is_seen(particle, eye)));
+            particle.undrawn = if seen { 0 } else { particle.undrawn.saturating_add(1) };
         }
     }
 
-    /// A particle that stays attached to its marker keeps its place,
-    /// direction and velocity in its node's space and is posed where it is
-    /// drawn; what it makes when it hits something or dies starts there too,
-    /// not where its marker sits in the rest pose.
-    #[test]
-    fn an_attached_particle_makes_its_effects_where_it_is_drawn() {
-        // Node 0 turned a quarter about z (x to y) and moved 10 up.
-        let bones = [
-            [0.0, -1.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 10.0],
-        ];
-        let (place, direction, velocity) = particle(Some(0)).posed(Some(&bones));
-        assert_eq!(place, [0.0, 1.0, 10.0]);
-        assert_eq!(direction, [0.0, 1.0, 0.0]);
-        assert_eq!(velocity, [-2.0, 0.0, 0.0], "a velocity turns, never moves");
-        // One let go into the world is where it is.
-        let free = particle(None).posed(Some(&bones));
-        assert_eq!(free, ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0]));
+    /// The effects particles made since the last call.
+    pub fn take_made(&mut self) -> Vec<MadeEffect> {
+        std::mem::take(&mut self.made)
+    }
+
+    /// `run` shows nothing here: its sprites are made already.
+    pub fn leave_out(&mut self, run: Option<RunId>) {
+        self.known.extend(run);
+    }
+
+    pub fn moves(&self) -> bool {
+        self.pool.count() > 0 || self.runs.iter().any(|run| run.goes_on(self.last.unwrap_or(run.began)))
+    }
+
+    /// Every particle's sprite, those of one kind of one run together.
+    pub fn sprites(&self, screen: &Screen, out: &mut Vec<CeSprite>) {
+        let first = out.len();
+        out.extend(self.pool.0.iter().filter_map(|particle| particle_sprite(particle, screen, self.share)));
+        let draw_of = |sprite: &CeSprite| (sprite.key, sprite.image, sprite.cluster.map(|cluster| (cluster.bsp, cluster.cluster)));
+        out[first..].sort_by_key(draw_of);
+        for draw in out[first..].chunk_by_mut(|a, b| draw_of(a) == draw_of(b)) {
+            sort_together(draw);
+        }
+    }
+}
+
+/// What a tick's particles make effects in.
+struct Making<'a, 'w> {
+    cx: &'a WorldStep<'w>,
+    now: f64,
+    runs: &'a mut Vec<EffectRun>,
+    made: &'a mut Vec<MadeEffect>,
+    number: &'a mut u32,
+}
+
+impl Making<'_, '_> {
+    /// `particle_effect_new`: `effect` where `particle` is, at a scale A of
+    /// `scale` and a B of nothing, with the particle's velocity
+    /// (`effect_new_unattached_from_markers`). It has two markers, one along
+    /// the particle's way and `gravity` straight down; a location that names
+    /// neither takes the first.
+    fn effect(&mut self, effect: &TagReference, particle: &CeParticle, scale: f32) {
+        let depth = particle.depth + 1;
+        let full = || self.runs.iter().filter(|run| run.source == Source::Particle).count() >= MOST_MADE;
+        if depth >= EffectRules::HALO1.deepest || full() {
+            return;
+        }
+        let Some(definition) = self.cx.started.opened().find(|opened| opened.tag.path.eq_ignore_ascii_case(&effect.path)) else { return };
+        let pose = particle.in_world(particle.pose);
+        let facing = |direction: [f32; 3]| frame(vector_axes(direction), pose.place, 1.0);
+        let along = facing(pose.direction);
+        let standing = |frame: [f32; 12]| vec![Standing { frame, ride: Ride::Still }];
+        let places = definition.locations.iter().map(|location| {
+            standing(if location.marker.eq_ignore_ascii_case("gravity") { facing([0.0, 0.0, -1.0]) } else { along })
+        });
+        let cluster = particle.cluster;
+        self.made.push(MadeEffect { definition: Arc::clone(definition), frame: along, cluster, at: self.now });
+        let number = *self.number;
+        *self.number = number.wrapping_add(1);
+        let object = particle.stream.object.map_or(u32::MAX, |object| object.0);
+        let mut run = EffectRun {
+            source: Source::Particle,
+            key: MADE | (number & (MADE - 1)),
+            definition: Arc::clone(definition),
+            stream: StreamKey { deterministic: definition.flags.must_be_deterministic, ..particle.stream },
+            depth,
+            times: EffectTimes::of(definition, Random::seeded(&[object, number]).0),
+            began: self.now,
+            ended: None,
+            places: places.collect(),
+            shown: true,
+            creation_origin: None,
+            scales: [scale, 0.0],
+            color: [1.0; 3],
+            velocity: particle.world_velocity(),
+            distance: 0.0,
+            seen: Seen::Not,
+            entered: Vec::new(),
+        };
+        run.look_from(self.cx);
+        self.runs.push(run);
     }
 }

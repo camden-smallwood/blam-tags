@@ -1,81 +1,34 @@
-//! Halo 4's shield impact: the `shield_impact` an object's damage sections
-//! give it, drawn through `rasterizer_globals`' explicit shader 61 (`c_render_shield::render_object_internal`,
-//! X360 0x83AE5FD8, MCC 0x1408EE840). The tag reads as Reach's does by name,
-//! and the section is chosen as Reach chooses it; what differs is the shader,
-//! which applies its own exposure, and `shield_vitality`, which the game takes
-//! from the shield's damage section. See
-//! `docs/h4-preview-research/shadow-camo-shields.md` §3.
+//! What Halo 4's and Halo 2 Anniversary's shield impact has of its own over
+//! Reach's ([`render_shield_reach`](crate::render::render_shield_reach)): the
+//! names its shader, `rasterizer_globals`' explicit shader 61
+//! (`c_render_shield::render_object_internal`, X360 0x83AE5FD8, MCC
+//! 0x1408EE840), has for the noise maps, and version 5 of the tag with its
+//! `Hit Intensity`.
 
-use crate::tag_files::tag_loader::TagLoader;
-use std::sync::Arc;
+use blam_tags::{BlobFunction, TagStruct};
 
-use blam_tags::TagFile;
+use crate::render::render_shield_reach::ShieldChannel;
 
-use crate::objects::object_functions::FunctionValues;
-use crate::render_methods::render_method_types::Gen3Texture;
-use crate::render::render_shield_reach::{OSCILLATION, PLASMA, ShieldSettings, ShieldValues, shield_impact_path};
+/// What the shader calls the two plasma maps and the vertex stage's two
+/// oscillation maps, in that order.
+pub(super) const TEXTURES: [&str; 4] = [
+    "shield_impact_noise_texture1_texture",
+    "shield_impact_noise_texture2_texture",
+    "vs_shield_impact_noise_texture1_texture",
+    "vs_shield_impact_noise_texture2_texture",
+];
 
-/// The shield's settings and its textures under Halo 4's names (the wgpu
-/// draw translates explicit shader 61 itself, `next::games::halo4::object_shield`).
-#[derive(Debug)]
-pub struct H4Shield {
-    pub settings: ShieldSettings,
-    pub textures: Vec<Gen3Texture>,
-}
+/// The last version without a `Hit Intensity`.
+const WITHOUT_HIT_INTENSITY: i64 = 4;
 
-impl H4Shield {
-    /// The constants `render_object_callback` submits at shield damage
-    /// `damage`, with no hit landed: `shield_vitality` is the shield
-    /// section's own, full at rest.
-    pub fn values(
-        &self,
-        damage: f32,
-        time: f32,
-        values: Option<&FunctionValues>,
-        center: [f32; 3],
-    ) -> ShieldValues {
-        let state = self
-            .settings
-            .state(damage, time, values)
-            .with_vitality(1.0);
-        self.settings.values(&state, center)
+/// `Hit Intensity` of a tag of `version`: the load step (Halo 4 0x1406E81A0,
+/// Halo 2 Anniversary 0x1406E6890) writes a constant 4, Reach's own number,
+/// into one of version 4 or older. A version below 0 is left as it is.
+pub(super) fn hit_intensity(root: &TagStruct<'_>, version: i64) -> Option<ShieldChannel> {
+    const NAME: &str = "Hit Intensity";
+    if (0..=WITHOUT_HIT_INTENSITY).contains(&version) {
+        Some(ShieldChannel::replaced(root, NAME, BlobFunction::new_constant(4.0).into()))
+    } else {
+        ShieldChannel::read(*root, NAME)
     }
-}
-
-/// The model's shield, if it has one.
-pub fn read_h4_shield(reader: &TagLoader, model: &TagFile) -> Option<Arc<H4Shield>> {
-    read_h4_shield_at(reader, &shield_impact_path(model)?)
-}
-
-/// The `shield_impact` at `path`, as [`read_h4_shield`] reads
-/// a model's (a level effect's `shit` part names its own).
-pub fn read_h4_shield_at(reader: &TagLoader, path: &str) -> Option<Arc<H4Shield>> {
-    let settings = ShieldSettings::read(reader, path)?;
-    let rename = |name: &str| {
-        match name {
-            name if name == PLASMA[0] => "shield_impact_noise_texture1_texture",
-            name if name == PLASMA[1] => "shield_impact_noise_texture2_texture",
-            name if name == OSCILLATION[0] => "vs_shield_impact_noise_texture1_texture",
-            name if name == OSCILLATION[1] => "vs_shield_impact_noise_texture2_texture",
-            other => other,
-        }
-        .to_owned()
-    };
-    let textures = settings
-        .textures
-        .iter()
-        .map(|texture| Gen3Texture {
-            uniform: rename(&texture.uniform),
-            image: Arc::clone(&texture.image),
-            texels: texture.texels,
-            mips: texture.mips.clone(),
-            sampler: texture.sampler,
-            frames: Vec::new(),
-            lod_bias: texture.lod_bias,
-        })
-        .collect();
-    Some(Arc::new(H4Shield {
-        settings,
-        textures,
-    }))
 }

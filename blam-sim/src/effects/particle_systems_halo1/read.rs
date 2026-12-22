@@ -1,24 +1,13 @@
-//! Reading a Halo CE particle system (`pctl`): its particle types, states and physics, and where it hangs.
+//! Reading a Halo CE particle system (`pctl`): its particle types, their
+//! states and those of their particles.
 
-use crate::objects::object_attachments::attachments_of;
-use crate::tag_files::tag_loader::TagLoader;
-use crate::effects::effects_halo1::CeEffectCache;
-use crate::objects::object_markers_halo1::CeObjectMarkers;
-use crate::effects::particle_systems_halo1::sim::CeParticleState;
-use crate::effects::particle_systems_halo1::sim::MOST_MARKERS;
-use crate::effects::particle_systems_halo1::sim::TypeState;
-use crate::effects::particle_systems_halo1::CeSpriteSheet;
-use crate::effects::particle_systems_halo1::FramebufferBlend;
-use crate::effects::particle_systems_halo1::PointPhysics;
-use crate::effects::particle_systems_halo1::elements;
-use crate::effects::particle_systems_halo1::function_slot_of;
-use crate::effects::particle_systems_halo1::has_flag;
-use crate::effects::particle_systems_halo1::has_flag_after;
-use crate::effects::particle_systems_halo1::read_secondary_map;
-use crate::effects::particle_systems_halo1::read_sprite_sheet;
-use blam_tags::{TagFile, TagStruct};
-use crate::tag_files::tag_fields::argb_alpha_first as argb_of;
-use crate::tag_files::tag_fields::bounds as bounds_of;
+use crate::bitmaps::bitmap_group_halo1::{CeSpriteFrame, CeSpriteSheet, read_secondary_map, read_sprite_sheet};
+use crate::effects::classic_effects::CeSpriteLook;
+use crate::physics::point_physics::PointPhysicsDefinition;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+use crate::tag_files::tag_fields::has_flag_after;
+use blam_tags::{TagLoadError, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
 use std::sync::Arc;
 
 /// A particle type's `flags`, by name. Each kind of state's
@@ -46,7 +35,7 @@ pub struct ParticleTypeFlags {
 
 impl ParticleTypeFlags {
     pub fn read(entry: TagStruct<'_>) -> Self {
-        let set = |option: &str| has_flag(entry, "flags", option);
+        let set = |option: &str| entry.has_flag("flags", option);
         Self {
             type_states_loop: set("type states loop"),
             type_states_bounce: has_flag_after(entry, "flags", "type states loop"),
@@ -78,12 +67,9 @@ pub enum CreationPhysics {
 
 impl CreationPhysics {
     pub fn read(holder: TagStruct<'_>) -> Self {
-        match holder
-            .read_enum_option("particle creation physics")
-            .as_deref()
-        {
-            Some("explosion") => Self::Explosion,
-            Some("jet") => Self::Jet,
+        match &*holder.option("particle creation physics") {
+            "explosion" => Self::Explosion,
+            "jet" => Self::Jet,
             _ => Self::Default,
         }
     }
@@ -144,6 +130,36 @@ impl ParticleVariables {
     }
 }
 
+/// A state of a particle type.
+#[derive(Debug, Clone)]
+pub struct TypeState {
+    pub duration: [f32; 2],
+    pub transition: [f32; 2],
+    pub variables: TypeVariables,
+    pub creation_physics: CreationPhysics,
+}
+
+/// A state of a type's particles.
+#[derive(Debug, Clone)]
+pub struct CeParticleState {
+    pub duration: [f32; 2],
+    pub transition: [f32; 2],
+    /// Its sprites: index in [`CeParticleSystemDefinition::sheets`], and how
+    /// many the sequence has that a particle picks one of. None for a state
+    /// with no bitmap, or one that won't read: it draws nothing, but keeps its
+    /// place and time in the state list.
+    pub sheet: Option<(u16, usize)>,
+    pub sequence: i32,
+    pub scale: [f32; 2],
+    pub animation_rate: [f32; 2],
+    pub rotation_rate: [f32; 2],
+    /// Alpha, red, green, blue, lower and upper.
+    pub colors: [[f32; 4]; 2],
+    pub radius: f32,
+    pub physics: Option<Arc<PointPhysicsDefinition>>,
+    pub look: Arc<CeSpriteLook>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ParticleType {
     pub flags: ParticleTypeFlags,
@@ -157,188 +173,144 @@ pub struct ParticleType {
     pub particle_states: Vec<CeParticleState>,
 }
 
-/// A `particle_system` tag.
+/// A `particle_system` tag as the load steps leave it.
 #[derive(Debug, Clone)]
-pub struct CePctlDef {
-    pub types: Vec<ParticleType>,
+pub struct CeParticleSystemDefinition {
+    pub tag: TagReference,
     /// `point physics`, which moves a system on no object.
-    pub physics: Option<PointPhysics>,
-    /// Every bitmap its particle states name, for the textures.
+    pub physics: Option<Arc<PointPhysicsDefinition>>,
+    pub types: Vec<ParticleType>,
+    /// Every bitmap its particle states name, once each.
     pub sheets: Vec<Arc<CeSpriteSheet>>,
 }
 
-/// A particle system on one of the object's attachments.
-#[derive(Debug, Clone)]
-pub struct CeParticleSystemAt {
-    /// Which object's functions and change colors drive it; 0 is the opened.
-    pub object: u8,
-    pub def: Arc<CePctlDef>,
-    /// The attachment's marker, each place it is on the model.
-    pub markers: Vec<(usize, [f32; 3], [f32; 3])>,
-    pub primary: Option<usize>,
-    pub change_color: Option<usize>,
-}
+impl RuntimeTag for CeParticleSystemDefinition {
+    type Params = ();
+    const LAYER: u8 = layer::EFFECT_PART;
 
-impl crate::objects::object_functions::object_functions_halo1::ReadsOutputs for CeParticleSystemAt {
-    fn object(&self) -> u8 {
-        self.object
-    }
-    fn outputs_read(&self) -> Vec<usize> {
-        self.primary.into_iter().collect()
-    }
-}
-
-
-pub fn constants_of(holder: TagStruct<'_>) -> [f32; 3] {
-    let found = elements(holder, "physics constants");
-    std::array::from_fn(|at| {
-        found
-            .get(at)
-            .and_then(|constant| constant.read_real("k"))
-            .unwrap_or(0.0)
-    })
-}
-
-pub fn read_physics(reader: &TagLoader, holder: TagStruct<'_>) -> Option<PointPhysics> {
-    let path = holder
-        .read_tag_ref_path("point physics")
-        .filter(|path| !path.is_empty())?;
-    let tag = reader.load(&path, "point_physics", *b"pphy").ok()?;
-    Some(PointPhysics::read(&tag))
-}
-
-pub fn read_pctl_def(
-    reader: &TagLoader,
-    path: &str,
-) -> Option<CePctlDef> {
-    let tag = reader.load(path, "particle_system", *b"pctl").ok()?;
-    let root = tag.root();
-    let mut sheets: Vec<Arc<CeSpriteSheet>> = Vec::new();
-    let mut sheet_paths: Vec<String> = Vec::new();
-    let mut types = Vec::new();
-    for entry in elements(root, "particle types") {
-        let int = |name: &str| entry.read_int_any(name).unwrap_or(0);
-        let states = elements(entry, "states")
-            .iter()
-            .map(|state| {
-                let real = |name: &str| state.read_real(name).unwrap_or(0.0);
-                // Tool's `sub_49BFC0`.
-                let radius = Some(real("radius multiplier"))
-                    .filter(|radius| *radius > 0.0)
-                    .unwrap_or(1.0);
-                let [red, green, blue, alpha] =
-                    crate::tag_files::tag_fields::argb(*state, "color multiplier");
-                TypeState {
-                    duration: bounds_of(*state, "duration bounds"),
-                    transition: bounds_of(*state, "transition time bounds"),
-                    variables: TypeVariables {
-                        scale: real("scale multiplier"),
-                        animation: real("animation_rate_multiplier"),
-                        rotation: real("rotation rate multiplier"),
-                        color: [alpha, red, green, blue],
-                        radius,
-                        minimum: real("minimum particle count"),
-                        rate: real("particle creation rate"),
-                    },
-                    creation_physics: CreationPhysics::read(*state),
-                }
-            })
-            .collect();
-        let mut particle_states = Vec::new();
-        // Every state is kept, drawn or not: the state machine steps
-        // through them by index, so leaving one out would renumber the rest
-        // and lose its time.
-        for state in elements(entry, "particle states") {
-            let sheet_index = state
-                .read_tag_ref_path("bitmaps")
-                .filter(|path| !path.is_empty())
-                .and_then(|bitmap| {
-                    match sheet_paths.iter().position(|known| *known == bitmap) {
-                        Some(at) => Some(at),
-                        None => {
-                            let sheet = read_sprite_sheet(reader, &bitmap)?;
-                            sheets.push(Arc::new(sheet));
-                            sheet_paths.push(bitmap);
-                            Some(sheets.len() - 1)
-                        }
-                    }
-                });
-            let real = |name: &str| state.read_real(name).unwrap_or(0.0);
-            particle_states.push(CeParticleState {
-                duration: bounds_of(state, "duration bounds"),
-                transition: bounds_of(state, "transition time bounds"),
-                sheet: sheet_index.map(|at| (Arc::clone(&sheets[at]), at)),
-                sequence: state.read_int_any("sequence index").unwrap_or(0) as i32,
-                scale: bounds_of(state, "scale"),
-                animation_rate: bounds_of(state, "animation rate"),
-                rotation_rate: bounds_of(state, "rotation rate"),
-                colors: [argb_of(state, "color 1"), argb_of(state, "color 2")],
-                // Tool's `sub_49BFE0`.
-                radius: Some(real("radius multiplier"))
-                    .filter(|radius| *radius > 0.0)
-                    .unwrap_or(1.0),
-                physics: read_physics(reader, state),
-                blend: FramebufferBlend::read(state),
-                map_flags: state.read_int_any("map flags").unwrap_or(0),
-                nonlinear_tint: has_flag(state, "shader flags", "nonlinear tint"),
-                sort_bias: has_flag(state, "shader flags", "sort bias"),
-                secondary: read_secondary_map(reader, state, "bitmap"),
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        let root = tag.root();
+        let mut sheets = Vec::new();
+        let types: Vec<ParticleType> = root.elements("particle types").iter().map(|entry| ParticleType::read(*entry, &mut sheets, cx)).collect();
+        // `particle_system_initialize`: every type needs a state, and one at
+        // least.
+        if types.is_empty() || types.iter().any(|kind| kind.states.is_empty()) {
+            return Err(TagLoadError::NotUsable {
+                file: format!("{}.particle_system", cx.key().name),
+                why: "it has no particle type, or one without a state".into(),
             });
         }
-        types.push(ParticleType {
-            flags: ParticleTypeFlags::read(entry),
-            initial_count: int("initial particle count") as i32,
-            rotational: entry
-                .field("complex sprite render modes")
-                .is_some_and(|field| field.enum_is("rotational")),
-            radius: entry.read_real("radius").unwrap_or(0.0),
-            initial_physics: CreationPhysics::read(entry),
-            constants: constants_of(entry),
-            states,
-            particle_states,
-        });
+        Ok(Self {
+            tag: TagReference { group: Some(cx.key().group), path: cx.key().name.as_str().to_owned() },
+            physics: read_physics(root, cx),
+            types,
+            sheets,
+        })
     }
-    // `particle_system_initialize`: every type needs a state, and one at least.
-    if types.is_empty() || types.iter().any(|kind| kind.states.is_empty()) {
-        return None;
+
+    fn heap_bytes(&self) -> usize {
+        let states = |kind: &ParticleType| {
+            size_of::<ParticleType>()
+                + kind.states.capacity() * size_of::<TypeState>()
+                + kind.particle_states.capacity() * size_of::<CeParticleState>()
+        };
+        let sprites = |sheet: &Arc<CeSpriteSheet>| {
+            sheet.sizes.capacity() * size_of::<[f32; 2]>()
+                + sheet.sequences.iter().map(|sequence| sequence.capacity() * size_of::<CeSpriteFrame>()).sum::<usize>()
+        };
+        self.types.iter().map(states).sum::<usize>() + self.sheets.iter().map(sprites).sum::<usize>()
     }
-    Some(CePctlDef {
-        types,
-        physics: read_physics(reader, root),
-        sheets,
-    })
 }
 
-/// The particle systems among the object's attachments.
-pub fn read_ce_particle_systems(
-    reader: &TagLoader,
-    object: &TagFile,
-    owner: u8,
-    markers: &CeObjectMarkers,
-    cache: &mut CeEffectCache,
-) -> Vec<CeParticleSystemAt> {
-    let group = u32::from_be_bytes(*b"pctl");
-    let mut systems = Vec::new();
-    for (path, attachment) in attachments_of(object, group) {
-        let Some(def) = cache.system(reader, &path) else {
-            continue;
-        };
-        let name = attachment.read_string("marker").unwrap_or_default();
-        // `particle_system_new_particles`: the markers found, no name the
-        // origin; none found makes no particles.
-        let found: Vec<(usize, [f32; 3], [f32; 3])> = markers
-            .get(&name, MOST_MARKERS)
-            .found()
-            .iter()
-            .map(|marker| (marker.node, marker.position, marker.forward()))
-            .collect();
-        systems.push(CeParticleSystemAt {
-            object: owner,
-            def,
-            markers: found,
-            primary: function_slot_of(attachment, "primary scale"),
-            change_color: function_slot_of(attachment, "change color"),
-        });
+fn read_physics(holder: TagStruct<'_>, cx: &BuildContext<'_>) -> Option<Arc<PointPhysicsDefinition>> {
+    cx.noted(cx.runtime::<PointPhysicsDefinition>(holder.reference("point physics")?, &()))
+}
+
+/// A `radius multiplier`, where the load steps of both kinds of state make 1 of
+/// nothing and less (types' 0x5A54A0, particles' 0x5A54C0).
+fn radius_multiplier(state: TagStruct<'_>) -> f32 {
+    let radius = state.real("radius multiplier");
+    if radius > 0.0 { radius } else { 1.0 }
+}
+
+/// A color with its alpha first.
+fn alpha_first(holder: TagStruct<'_>, name: &str) -> [f32; 4] {
+    let [red, green, blue, alpha] = holder.argb(name);
+    [alpha, red, green, blue]
+}
+
+impl ParticleType {
+    fn read(entry: TagStruct<'_>, sheets: &mut Vec<Arc<CeSpriteSheet>>, cx: &BuildContext<'_>) -> Self {
+        let rotational = entry.option("complex sprite render modes") == "rotational";
+        let constants = entry.elements("physics constants");
+        // Every state is kept, drawn or not: the state machine steps through
+        // them by index, so leaving one out would renumber the rest and lose
+        // its time.
+        let states = entry.elements("particle states");
+        let particle_states = states.iter().map(|state| CeParticleState::read(*state, rotational, sheets, cx)).collect();
+        Self {
+            flags: ParticleTypeFlags::read(entry),
+            initial_count: entry.int("initial particle count") as i32,
+            rotational,
+            radius: entry.real("radius"),
+            initial_physics: CreationPhysics::read(entry),
+            constants: std::array::from_fn(|at| constants.get(at).map_or(0.0, |constant| constant.real("k"))),
+            states: entry.elements("states").iter().map(|state| TypeState::read(*state)).collect(),
+            particle_states,
+        }
     }
-    systems
+}
+
+impl TypeState {
+    fn read(state: TagStruct<'_>) -> Self {
+        Self {
+            duration: state.bounds("duration bounds"),
+            transition: state.bounds("transition time bounds"),
+            variables: TypeVariables {
+                scale: state.real("scale multiplier"),
+                animation: state.real("animation_rate_multiplier"),
+                rotation: state.real("rotation rate multiplier"),
+                color: alpha_first(state, "color multiplier"),
+                radius: radius_multiplier(state),
+                minimum: state.real("minimum particle count"),
+                rate: state.real("particle creation rate"),
+            },
+            creation_physics: CreationPhysics::read(state),
+        }
+    }
+}
+
+impl CeParticleState {
+    fn read(state: TagStruct<'_>, rotational: bool, sheets: &mut Vec<Arc<CeSpriteSheet>>, cx: &BuildContext<'_>) -> Self {
+        let bitmap = state.reference("bitmaps");
+        let sheet = bitmap.and_then(|bitmap| {
+            let known = sheets.iter().position(|sheet| sheet.bitmap.path.eq_ignore_ascii_case(bitmap.name));
+            let at = match known {
+                Some(at) => at,
+                None => {
+                    sheets.push(Arc::new(read_sprite_sheet(cx, bitmap.name)?));
+                    sheets.len() - 1
+                }
+            };
+            Some((u16::try_from(at).ok()?, &sheets[at]))
+        });
+        let sequence = state.int("sequence index") as i32;
+        let bitmap = sheet.map(|(_, sheet)| sheet.bitmap.clone()).unwrap_or_default();
+        Self {
+            duration: state.bounds("duration bounds"),
+            transition: state.bounds("transition time bounds"),
+            // A rotational sprite picks from the sequence after its own, which
+            // shows it end on.
+            sheet: sheet.map(|(at, sheet)| (at, sheet.count(sequence.saturating_add(i32::from(rotational))))),
+            sequence,
+            scale: state.bounds("scale"),
+            animation_rate: state.bounds("animation rate"),
+            rotation_rate: state.bounds("rotation rate"),
+            colors: ["color 1", "color 2"].map(|name| alpha_first(state, name)),
+            radius: radius_multiplier(state),
+            physics: read_physics(state, cx),
+            look: CeSpriteLook::read(state, bitmap, read_secondary_map(cx, state, "bitmap")),
+        }
+    }
 }

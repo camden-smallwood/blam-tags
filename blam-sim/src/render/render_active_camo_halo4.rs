@@ -1,13 +1,15 @@
-//! Halo 4's active camouflage: `globals`' `active camo[0]`, and the constants
-//! `c_render_active_camo::render_object_callback` (X360 0x83B65270, MCC
-//! 0x140914160) hands each material's `active_camo` entry point. See
-//! `docs/h4-preview-research/shadow-camo-shields.md` §2.
+//! Halo 4's and Halo 2 Anniversary's active camouflage: `globals`' `active
+//! camo[0]`, the constants `c_render_active_camo::render_object_callback`
+//! (X360 0x83B65270, MCC 0x140914160) hands each material's `active_camo`
+//! entry point, and what a model's flags say of its camouflage.
 
-use crate::tag_files::tag_loader::TagLoader;
-use blam_tags::{TagFieldData, TagFunction};
+use blam_tags::{TagFieldData, TagFunction, TagLoadError, TagStruct};
+
+use crate::render::render_active_camo_reach::{active_camo, curve_bytes};
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
 /// `active camo[0]`'s third person curves and its distortion texture's
-/// placement.
+/// placement: a form of the `globals` tag.
 #[derive(Debug)]
 pub struct H4Camo {
     distortion: TagFunction,
@@ -17,6 +19,42 @@ pub struct H4Camo {
     speed: [f32; 2],
     /// `camo distortion texture`.
     pub texture: Option<String>,
+}
+
+/// What a model's `flags` say of its camouflage, whatever amount its object
+/// has (H2A 0x140ADC5DA: bit 1 writes 0 into the object's camo byte, else bit
+/// 0 writes 255).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CamoPolicy {
+    #[default]
+    ByAmount,
+    /// `active camo never`: the grenades, the energy sword, the flag, the
+    /// oddball and the bomb of Halo 2 Anniversary. It wins over `always on`.
+    Never,
+    /// `active camo always on`.
+    Always,
+}
+
+impl CamoPolicy {
+    /// `model`: the root of the `model` tag.
+    pub fn of_model(model: &TagStruct<'_>) -> Self {
+        if model.has_flag("flags", "active camo never") {
+            Self::Never
+        } else if model.has_flag("flags", "active camo always on") {
+            Self::Always
+        } else {
+            Self::ByAmount
+        }
+    }
+
+    /// The amount the model is drawn with, for its object's `amount`.
+    pub fn amount(self, amount: f32) -> f32 {
+        match self {
+            Self::ByAmount => amount,
+            Self::Never => 0.0,
+            Self::Always => 1.0,
+        }
+    }
 }
 
 /// One object's camo constants.
@@ -33,7 +71,7 @@ pub struct H4CamoDraw {
     pub has_base: bool,
 }
 
-fn read_vector(holder: blam_tags::TagStruct<'_>, name: &str) -> Option<[f32; 2]> {
+fn read_vector(holder: &TagStruct<'_>, name: &str) -> Option<[f32; 2]> {
     match holder.field(name)?.value()? {
         TagFieldData::RealVector2d(vector) => Some([vector.i, vector.j]),
         TagFieldData::RealPoint2d(point) => Some([point.x, point.y]),
@@ -41,22 +79,32 @@ fn read_vector(holder: blam_tags::TagStruct<'_>, name: &str) -> Option<[f32; 2]>
     }
 }
 
-impl H4Camo {
-    pub fn read(reader: &TagLoader) -> Option<Self> {
-        crate::render::render_active_camo_reach::read_active_camo(reader, |camo, curve| {
+impl RuntimeTag for H4Camo {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, _params: &()) -> Result<Self, TagLoadError> {
+        active_camo(cx, |camo, curve| {
             Some(Self {
                 distortion: curve("camo value to distortion")?,
                 transparency: curve("camo value to transparency")?,
                 texture_strength: curve("camo distortion texture strength")?,
                 scale: read_vector(camo, "camo distortion scale").unwrap_or([1.0; 2]),
                 speed: read_vector(camo, "camo distortion translate speed").unwrap_or([0.0; 2]),
-                texture: camo
-                    .read_tag_ref_path("camo distortion texture")
-                    .filter(|path| !path.is_empty()),
+                texture: camo.reference("camo distortion texture").map(|bitmap| bitmap.name.to_owned()),
             })
         })
     }
 
+    fn heap_bytes(&self) -> usize {
+        curve_bytes(&self.distortion)
+            + curve_bytes(&self.transparency)
+            + curve_bytes(&self.texture_strength)
+            + self.texture.as_ref().map_or(0, String::capacity)
+    }
+}
+
+impl H4Camo {
     /// The draw at camo `amount` (the unit's 0 to 1, a byte in the game),
     /// straight through the curves: Halo 4 drops Reach's `1.25a - 0.25`. The
     /// distortion's Y is turned over for a picture that runs up. `time` is
@@ -77,5 +125,18 @@ impl H4Camo {
             textured: strength * distortion > 1e-4 && self.texture.is_some(),
             has_base: transparency < 1.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_models_flags_win_over_the_objects_amount() {
+        assert_eq!(CamoPolicy::ByAmount.amount(0.4), 0.4);
+        assert_eq!(CamoPolicy::Never.amount(1.0), 0.0);
+        assert_eq!(CamoPolicy::Always.amount(0.0), 1.0);
+        assert_eq!(CamoPolicy::default(), CamoPolicy::ByAmount);
     }
 }

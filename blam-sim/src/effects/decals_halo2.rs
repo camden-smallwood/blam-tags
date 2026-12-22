@@ -1,7 +1,7 @@
-//! Halo 2 effects' `decal` and `colony` parts on an object (H2-FX-AUDIT):
+//! Halo 2 effects' `decal` and `colony` parts (H2-FX-AUDIT):
 //! what `effect_generate_part` (MCC halo2_mcc_tool `0x7CEB90`, called by
 //! `sub_7CF420` at each marker of the part's location) does with them, read
-//! here for a level to place (`next::games::halo2::effect_decals`).
+//! here for a level to place.
 //!
 //! - **Whether a decal is made.** When the part's `draw regardless of
 //!   distance` flag is set (flags bit 4), or `sub_73AF10(position, 20, 1)`
@@ -32,20 +32,11 @@
 //! marker and part, and the pass): the game draws from the effect's random
 //! stream, which a preview cannot know.
 
-use blam_tags::math::real_math::rotate_about_scaled_last;
-use std::sync::Arc;
-
-use crate::structures::structure_runtime_decals_halo1::DecalRandom;
-
-use crate::tag_files::tag_fields::has_flag;
-use crate::objects::object_markers::MarkerFrame;
-use crate::models::render_model_markers::RenderModelPreviewMarker;
-use crate::effects::effects::EffectTimes;
-use crate::effects::effects::ONE_TICK;
-use crate::effects::effects::for_each_attached_part;
-use crate::effects::effects::part_markers;
-use crate::tag_files::tag_loader::TagLoader;
-use blam_tags::TagFile;
+use crate::effects::effect_world::{DecalRequest, WorldStep};
+use crate::effects::effects::definition::{EffectPartKind, PartFacing, PartScales};
+use crate::math::random_math::Random;
+use blam_tags::game::GameId;
+use blam_tags::math::real_math::{rotate_about_scaled_last, unit_or_unchanged};
 
 /// The roll below which a `decal` part is made without its flag.
 pub const DECAL_CHANCE: f32 = 0.25;
@@ -54,55 +45,26 @@ pub const DECAL_CHANCE: f32 = 0.25;
 /// (`sub_69EE10`).
 pub const DECAL_PART_VELOCITY: f32 = 0.5;
 
-/// A part's `A/B scales values` bits `sub_7D19E0` reads.
-const SCALES_VELOCITY: u32 = 1;
-const SCALES_VELOCITY_DELTA: u32 = 2;
-const SCALES_CONE: u32 = 4;
-
-/// One `decal` part at one marker of its location.
-#[derive(Debug, Clone)]
-pub struct H2EffectDecal {
-    /// The `decal` tag.
-    pub decal: String,
-    /// The marker's node and its place on it (as the object preview's
-    /// frame gives it, posed by the model's rows).
-    pub node: usize,
-    pub position: [f32; 3],
-    pub forward: [f32; 3],
+struct DecalPart {
     /// `face down regardless of location (decals)`: along global down.
-    pub face_down: bool,
+    face_down: bool,
     /// `draw regardless of distance`.
-    pub always: bool,
+    always: bool,
     /// `velocity bounds`, after the tool's default.
-    pub velocity: [f32; 2],
+    velocity: [f32; 2],
     /// `velocity cone angle`, radians.
-    pub cone: f32,
-    pub radius_modifier: [f32; 2],
+    cone: f32,
+    radius_modifier: [f32; 2],
     /// `A scales values` and `B scales values`, the bits read here.
-    pub scales: [u32; 2],
-    /// The effect's A and B scales: names the object's functions answer.
-    pub scale_by: String,
-    pub secondary_by: String,
-    pub times: Arc<EffectTimes>,
-    pub event: usize,
-    /// The part's own stream (\[deviation\], module doc).
-    pub seed: u32,
+    scales: [PartScales; 2],
 }
 
 /// What one pass of a `decal` part asks of `decal_new`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct H2DecalRoll {
+struct DecalRoll {
     /// The cast: direction and reach, in the world.
-    pub velocity: [f32; 3],
-    pub radius_modifier: f32,
-}
-
-/// What [`read_h2_effect_decals`] finds.
-#[derive(Debug, Clone, Default)]
-pub struct H2EffectDecalsFound {
-    pub decals: Vec<H2EffectDecal>,
-    /// `colony` parts, which make nothing (`colony_new_makes`).
-    pub colonies: usize,
+    velocity: [f32; 3],
+    radius_modifier: f32,
 }
 
 /// A `decal` part's `velocity bounds` as the tool leaves them (`sub_69EE10`:
@@ -123,106 +85,68 @@ pub fn colony_new_makes(colonies: bool, definition: bool, in_cluster: bool) -> b
 #[cfg(test)]
 pub const COLONIES_AT_LOAD: bool = false;
 
-/// FNV-1a over `text`, letter case folded, from `hash`.
-fn fold(hash: u32, text: &str) -> u32 {
-    text.bytes().fold(hash, |h, b| (h ^ u32::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0193))
-}
-
-/// Every `decal` part (and the count of `colony` parts) of the effects
-/// `object`'s attachments run, at each marker of the part's location.
-pub fn read_h2_effect_decals(
-    reader: &TagLoader,
-    object: &TagFile,
-    markers: &[RenderModelPreviewMarker],
-    frame: impl Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize),
-) -> H2EffectDecalsFound {
-    let decal_group = u32::from_be_bytes(*b"deca");
-    let colony_group = u32::from_be_bytes(*b"coln");
-    let mut found = H2EffectDecalsFound::default();
-    for_each_attached_part(reader, object, |part| {
-        if part.group == colony_group {
-            found.colonies += 1;
-            return;
-        }
-        if part.group != decal_group {
-            return;
-        }
-        let root = part.part;
-        let flag = |option: &str| has_flag(root, "flags", option);
-        let scales = |field: &str| {
-            [("velocity", SCALES_VELOCITY), ("velocity delta", SCALES_VELOCITY_DELTA), ("velocity cone angle", SCALES_CONE)]
-                .into_iter()
-                .filter(|(option, _)| has_flag(root, field, option))
-                .fold(0, |bits, (_, bit)| bits | bit)
-        };
-        let velocity = root.read_real_bounds("velocity bounds");
-        let radius = root.read_real_bounds("radius modifier bounds");
-        for (index, marker) in part_markers(markers, &part.marker, part.effect.once).into_iter().enumerate() {
-            let (place, node) = frame(&marker);
-            let seed = fold(fold(fold(0x811C_9DC5, &part.effect.path), &part.marker), &part.path) ^ (index as u32).wrapping_mul(0x9E37_79B9);
-            found.decals.push(H2EffectDecal {
-                decal: part.path.clone(),
-                node,
-                position: place.position,
-                forward: place.axes[0],
-                face_down: flag("face down regardless of location (decals)"),
-                always: flag("draw regardless of distance"),
-                velocity: decal_part_velocity(velocity.lower, velocity.upper),
-                cone: root.read_real("velocity cone angle").unwrap_or(0.0),
-                radius_modifier: [radius.lower, radius.upper],
-                scales: [scales("A scales values"), scales("B scales values")],
-                scale_by: part.effect.scale_by.clone(),
-                secondary_by: part.effect.secondary_by.clone(),
-                times: Arc::clone(&part.times),
-                event: part.event,
-                seed,
+/// Each event onset makes its parts once, at their posed locations and with
+/// the scales supplied by the running effect.
+pub(crate) fn request_decals_halo2(cx: &WorldStep<'_>, out: &mut Vec<DecalRequest>) {
+    if cx.states.objects().game != GameId::Halo2 {
+        return;
+    }
+    for onset in cx.started.onsets() {
+        for at in cx.started.parts_at(onset) {
+            let EffectPartKind::Decal(decal) = &at.part.kind else { continue };
+            let part = at.part;
+            let roll = DecalPart {
+                face_down: part.place.face == PartFacing::Down,
+                always: part.draw_regardless_of_distance,
+                velocity: decal_part_velocity(part.velocity[0], part.velocity[1]),
+                cone: part.cone_angle,
+                radius_modifier: part.radius,
+                scales: [part.scales_a, part.scales_b],
+            };
+            let now = cx.started.now(&at, cx.states);
+            let frame = now.frame;
+            let forward = unit_or_unchanged([frame[0], frame[1], frame[2]]);
+            let origin = [frame[9], frame[10], frame[11]];
+            let time_bits = onset.at.to_bits();
+            let mut random = Random::seeded(&[at.run.times.seed(), at.key.slot, time_bits as u32, (time_bits >> 32) as u32]);
+            let Some(roll) = roll.roll(&mut random, now.scales.map(|scale| scale.or_zero()), forward) else { continue };
+            out.push(DecalRequest {
+                decal: decal.clone(),
+                origin,
+                direction: roll.velocity,
+                up: unit_or_unchanged([frame[6], frame[7], frame[8]]),
+                scale: roll.radius_modifier,
+                seed: random.0,
+                bsp: cx.around.cluster(origin).map(|cluster| cluster.bsp),
+                time: onset.at,
             });
         }
-    });
-    found
+    }
 }
 
-impl H2EffectDecal {
-    /// When its event makes it, from the effect's start to `until` (level
-    /// clock seconds), at most `most`: each pass's start (`sub_7CF420`
-    /// generates parts as the event's duration begins).
-    pub fn onsets(&self, until: f32, most: usize) -> Vec<f32> {
-        let mut out = Vec::new();
-        let mut from = -ONE_TICK;
-        while out.len() < most {
-            let Some(at) = self.times.begins_within(self.event, from, until) else { break };
-            out.push((at - ONE_TICK * 0.5).max(0.0));
-            from = at;
-        }
-        out
-    }
-
-    /// Pass `pass`'s rolls with the effect's A and B scales `scale`, its
-    /// location's forward in the world `forward` (the part's own when not
-    /// face down): none when it is not made (the 0.25 roll).
-    pub fn roll(&self, pass: u32, scale: [f32; 2], forward: [f32; 3]) -> Option<H2DecalRoll> {
-        let mut stream = DecalRandom(self.seed ^ pass.wrapping_mul(0x85EB_CA6B).rotate_left(13));
-        let mut random = || stream.real(0.0, 1.0);
-        if !self.always && random() >= DECAL_CHANCE {
+impl DecalPart {
+    fn roll(&self, random: &mut Random, scale: [f32; 2], forward: [f32; 3]) -> Option<DecalRoll> {
+        let mut unit = || random.real_random_range(0.0, 1.0);
+        if !self.always && unit() >= DECAL_CHANCE {
             return None;
         }
-        let by = |bit: u32| (0..2).filter(|&k| self.scales[k] & bit != 0).map(|k| scale[k]).product::<f32>();
-        let lower = self.velocity[0] * by(SCALES_VELOCITY);
-        let spread = (self.velocity[1] - self.velocity[0]) * by(SCALES_VELOCITY_DELTA);
-        let speed = lower + spread * random();
-        let cone = self.cone * by(SCALES_CONE) * random();
+        let by = |bit| self.scales.iter().zip(scale).filter(|(flags, _)| flags.has(bit)).map(|(_, scale)| scale).product::<f32>();
+        let lower = self.velocity[0] * by(PartScales::VELOCITY);
+        let spread = (self.velocity[1] - self.velocity[0]) * by(PartScales::VELOCITY_DELTA);
+        let speed = lower + spread * unit();
+        let cone = self.cone * by(PartScales::VELOCITY_CONE) * unit();
         let forward = if self.face_down { [0.0, 0.0, -1.0] } else { forward };
         let direction = if cone != 0.0 {
-            let z = 2.0 * random() - 1.0;
-            let phi = std::f32::consts::TAU * random();
+            let z = 2.0 * unit() - 1.0;
+            let phi = std::f32::consts::TAU * unit();
             let r = (1.0 - z * z).max(0.0).sqrt();
             let (sine, cosine) = cone.sin_cos();
             rotate_about_scaled_last(forward, [r * phi.cos(), r * phi.sin(), z], sine, cosine)
         } else {
             forward
         };
-        let radius_modifier = self.radius_modifier[0] + (self.radius_modifier[1] - self.radius_modifier[0]) * random();
-        Some(H2DecalRoll { velocity: direction.map(|c| c * speed), radius_modifier })
+        let radius_modifier = random.real_random_range(self.radius_modifier[0], self.radius_modifier[1]);
+        Some(DecalRoll { velocity: direction.map(|c| c * speed), radius_modifier })
     }
 }
 
@@ -230,23 +154,14 @@ impl H2EffectDecal {
 mod tests {
     use super::*;
 
-    fn decal(always: bool) -> H2EffectDecal {
-        H2EffectDecal {
-            decal: "decal".to_owned(),
-            node: 0,
-            position: [0.0; 3],
-            forward: [1.0, 0.0, 0.0],
+    fn decal(always: bool) -> DecalPart {
+        DecalPart {
             face_down: false,
             always,
             velocity: decal_part_velocity(0.0, 0.0),
             cone: 0.0,
             radius_modifier: [1.0, 1.0],
-            scales: [0, 0],
-            scale_by: String::new(),
-            secondary_by: String::new(),
-            times: Arc::new(EffectTimes::of_events(&[([0.0, 0.0], [1.0, 1.0])], false)),
-            event: 0,
-            seed: 7,
+            scales: [PartScales::default(); 2],
         }
     }
 
@@ -255,7 +170,11 @@ mod tests {
     /// of passes make one (the control).
     #[test]
     fn a_halo2_decal_part_is_made_by_its_flag_or_a_quarter_roll() {
-        let made = |always: bool| (0..4000).filter(|&pass| decal(always).roll(pass, [1.0; 2], [1.0, 0.0, 0.0]).is_some()).count();
+        let made = |always: bool| {
+            (0..4000)
+                .filter(|&pass| decal(always).roll(&mut Random::seeded(&[7, pass]), [1.0; 2], [1.0, 0.0, 0.0]).is_some())
+                .count()
+        };
         assert_eq!(made(true), 4000);
         let quarter = made(false);
         assert!((800..1200).contains(&quarter), "about a quarter: {quarter}");
@@ -268,27 +187,17 @@ mod tests {
     fn a_halo2_decal_part_reaches_half_a_unit_unless_it_says() {
         assert_eq!(decal_part_velocity(0.0, 0.0), [0.5, 0.5]);
         assert_eq!(decal_part_velocity(0.0, 2.0), [0.0, 2.0]);
-        let roll = decal(true).roll(0, [1.0; 2], [0.0, 1.0, 0.0]).unwrap();
+        let roll = decal(true).roll(&mut Random(7), [1.0; 2], [0.0, 1.0, 0.0]).unwrap();
         assert_eq!(roll.velocity, [0.0, 0.5, 0.0]);
-        let down = H2EffectDecal { face_down: true, ..decal(true) }.roll(0, [1.0; 2], [0.0, 1.0, 0.0]).unwrap();
+        let down = DecalPart { face_down: true, ..decal(true) }.roll(&mut Random(7), [1.0; 2], [0.0, 1.0, 0.0]).unwrap();
         assert_eq!(down.velocity, [0.0, 0.0, -0.5]);
-        let scaled = H2EffectDecal { scales: [SCALES_VELOCITY, 0], ..decal(true) }.roll(0, [0.5, 1.0], [1.0, 0.0, 0.0]).unwrap();
+        let scaled = DecalPart { scales: [PartScales(PartScales::VELOCITY), PartScales::default()], ..decal(true) }
+            .roll(&mut Random(7), [0.5, 1.0], [1.0, 0.0, 0.0])
+            .unwrap();
         assert_eq!(scaled.velocity, [0.25, 0.0, 0.0], "A scales its velocity");
-        let coned = H2EffectDecal { cone: 0.3, ..decal(true) }.roll(3, [1.0; 2], [1.0, 0.0, 0.0]).unwrap();
+        let coned = DecalPart { cone: 0.3, ..decal(true) }.roll(&mut Random(7), [1.0; 2], [1.0, 0.0, 0.0]).unwrap();
         let length = coned.velocity.iter().map(|c| c * c).sum::<f32>().sqrt();
         assert!((length - 0.5).abs() < 1e-5 && coned.velocity[0] >= 0.5 * 0.3f32.cos() - 1e-5, "within the cone: {:?}", coned.velocity);
-    }
-
-    /// A looping event makes its decal each pass; a long event makes one by
-    /// the same time (the control).
-    #[test]
-    fn a_halo2_decal_part_is_made_each_pass_of_its_event() {
-        let onsets = decal(true).onsets(3.5, 100);
-        assert_eq!(onsets.len(), 4, "{onsets:?}");
-        assert!(onsets[0].abs() < 1e-6 && (onsets[1] - 1.0).abs() < 1e-3, "{onsets:?}");
-        let long = H2EffectDecal { times: Arc::new(EffectTimes::read_nothing()), ..decal(true) };
-        assert_eq!(long.onsets(3.5, 100).len(), 1, "a 100 s event begins once by then");
-        assert_eq!(decal(true).onsets(100.0, 5).len(), 5, "capped");
     }
 
     /// `colony_new`: the `colonies` global is off as a level loads, so a

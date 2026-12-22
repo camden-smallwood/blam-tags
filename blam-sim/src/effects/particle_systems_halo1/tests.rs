@@ -1,10 +1,9 @@
-// The imports the module these tests were written in had.
+use crate::bitmaps::bitmap_group_halo1::{CeSpriteFrame, CeSpriteSheet, SpritePlaced};
+use crate::effects::particle_systems_halo1::draw::sideways_sprite;
+use crate::effects::particle_systems_halo1::sim::{StateList, StateRun, advance_state, jet, next_state};
 use crate::math::random_math_halo1::CeRandom;
 use crate::render::render_view::ViewFrame;
-use crate::bitmaps::bitmap_group_halo1::CeSpriteSheet;
-use crate::effects::particle_systems_halo1::sim::*;
-use crate::effects::particle_systems_halo1::draw::*;
-
+use blam_tags_definitions::runtime::TagReference;
 
 #[test]
 fn states_end_go_round_or_come_back_as_the_flags_say() {
@@ -91,17 +90,16 @@ fn a_jet_works_out_its_axis_after_adding_the_system_velocity() {
 /// nothing there and draws no sprite, so the sheet hands back no corners.
 #[test]
 fn a_sideways_sprite_0_seen_from_behind_draws_nothing_as_in_the_game() {
-    use crate::bitmaps::bitmap_group_halo1::CeSpriteFrame;
-    use crate::bitmaps::bitmap_group_halo1::SpritePlaced;
     let frame = CeSpriteFrame {
         rect: [0.0, 1.0, 0.0, 1.0],
         registration: [0.5, 0.5],
         image: 0,
     };
     let sheet = CeSpriteSheet {
+        bitmap: TagReference { group: None, path: String::new() },
         sizes: vec![[16.0, 16.0]],
         sequences: vec![vec![frame], vec![frame; 4]],
-        images: vec![None],
+        image_widths: vec![16.0],
     };
     let count = sheet.count(1);
     let at = sideways_sprite(count, 0.0, 0, -0.5);

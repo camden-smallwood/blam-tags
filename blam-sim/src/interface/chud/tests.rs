@@ -1,18 +1,20 @@
 //! Kit tests: each game's HUDs read and laid out from its editing kit, a
 //! kit not set up skipped.
 
+use std::sync::Arc;
+
 use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint2d, RealVector2d};
 
-use super::chud_definitions::{HudDefinition, ScreenMode, TextFormat, WidgetKind, read_hud_definition};
-use super::chud_globals_definitions::read_hud_globals;
+use super::chud_definitions::{HudDefinition, ScreenMode, TextFormat, WidgetKind};
+use super::chud_globals_definitions::{GLOBALS_PATH, HudGlobals, HudSkin};
 use super::chud_layout::{Extent, Motion, Pose, Values, anchor_point, boot_length, default_states, lay_out, placement_for, scale_of};
 use super::chud_sources::{grenade_names, object_huds};
 use super::chud_text::HudText;
-use super::hud_interfaces_halo1::{CeLook, ce_hud_globals, load_ce_hud};
-use super::new_hud_definitions_halo2::{h2_hud_globals, read_h2_hud_definition};
-use crate::tag_files::tag_loader::TagLoader;
-use crate::tag_files::test_kits::{kit_loader, kit_root, kit_source, tags_under};
+use super::hud_interfaces_halo1::{CeLook, MeterPlace, ce_hud_globals};
+use super::new_hud_definitions_halo2::{SpecialHudType, h2_hud_globals};
+use crate::tag_files::Tags;
+use crate::tag_files::test_kits::{documents, documents_in, kit, kit_root, open_document, tags_under};
 
 /// Settled: booted, with no animation playing.
 const STILL: Motion = Motion { animate: false, boot: None, clock: f32::INFINITY };
@@ -22,12 +24,12 @@ fn square(side: f32) -> Extent {
     Extent { size: RealVector2d::ONE * side, reach: RealVector2d::ONE * side }
 }
 
-/// The kit's folder, which holds its fonts: its `tags` folder's parent.
-fn kit_folder(source: &blam_tags::tag_file_backends::TagSource) -> Option<&std::path::Path> {
-    match source {
-        blam_tags::tag_file_backends::TagSource::LooseFolder { root, .. } => root.parent(),
-        _ => None,
-    }
+fn globals(tags: &Tags) -> Arc<HudGlobals> {
+    tags.runtime::<HudGlobals>((b"chgd", GLOBALS_PATH), &HudSkin::default()).expect("the kit's CHUD globals")
+}
+
+fn hud(tags: &Tags, group: &[u8; 4], path: &str, mode: ScreenMode) -> Arc<HudDefinition> {
+    tags.runtime::<HudDefinition>((group, path), &mode).unwrap_or_else(|error| panic!("{path}: {error}"))
 }
 
 /// Reach's assault rifle HUD reads its templates, and its widgets land on
@@ -35,13 +37,10 @@ fn kit_folder(source: &blam_tags::tag_file_backends::TagSource) -> Option<&std::
 /// screen give or take a margin.
 #[test]
 fn the_assault_rifle_hud_reads_and_lays_out() {
-    let Some(source) = kit_source(GameId::HaloReach) else {
-        return;
-    };
-    let loader = kit_loader(&source);
-    let tag = loader.load(r"ui\chud\assault_rifle", "chud_definition", *b"chdt").unwrap();
-    let hud = read_hud_definition(&loader, &tag);
-    let globals = read_hud_globals(&loader, 0);
+    let Some(kit) = kit(GameId::HaloReach) else { return };
+    let tags = kit.tags();
+    let hud = hud(&tags, b"chdt", r"ui\chud\assault_rifle", ScreenMode::FullscreenWide);
+    let globals = globals(&tags);
     assert!(!hud.collections.is_empty());
     assert_eq!(globals.shader_files.len(), 21, "{:?}", globals.shader_files);
     assert_eq!(globals.shader_files[2].as_deref(), Some("chud_meter"));
@@ -70,7 +69,7 @@ fn the_assault_rifle_hud_reads_and_lays_out() {
     assert_eq!(shader_of("l_crosshair"), Some("chud_crosshair"));
     // The schematic is a HUD message whose text is the rifle's icon, drawn
     // from the kit's font package at a third of its texels.
-    let text = HudText::read(&loader, kit_folder(&source), &hud, &globals);
+    let text = HudText::read(&tags, &hud, &globals);
     let format = TextFormat::default();
     assert_eq!(text.string("assault_rifle", format, 0.0), "\u{e112}");
     let icon = text.image(6, "\u{e112}").expect("the rifle's icon draws");
@@ -84,13 +83,10 @@ fn the_assault_rifle_hud_reads_and_lays_out() {
 /// schematic.
 #[test]
 fn grenades_draw_once_per_grenade() {
-    let Some(source) = kit_source(GameId::HaloReach) else {
-        return;
-    };
-    let loader = kit_loader(&source);
-    let tag = loader.load(r"ui\chud\spartan", "chud_definition", *b"chdt").unwrap();
-    let mut hud = read_hud_definition(&loader, &tag);
-    let grenades = grenade_names(&loader);
+    let Some(kit) = kit(GameId::HaloReach) else { return };
+    let tags = kit.tags();
+    let mut hud = HudDefinition::clone(&hud(&tags, b"chdt", r"ui\chud\spartan", ScreenMode::FullscreenWide));
+    let grenades = grenade_names(&tags);
     assert_eq!(grenades, ["frag grenade", "plasma grenade"]);
     hud.repeat_grenades(&grenades);
     let copies: Vec<_> = hud.collections.iter().filter(|collection| collection.base.name == "grenades").collect();
@@ -110,13 +106,11 @@ fn grenades_draw_once_per_grenade() {
 /// own, a vehicle each seat's.
 #[test]
 fn objects_name_their_huds() {
-    let Some(source) = kit_source(GameId::HaloReach) else {
-        return;
-    };
-    let loader = kit_loader(&source);
+    let Some(kit) = kit(GameId::HaloReach) else { return };
+    let tags = kit.tags();
     let huds = |path: &str, extension: &str, group: [u8; 4]| {
-        let tag = loader.load(path, extension, group).unwrap();
-        object_huds(&loader, &tag, &format!("{path}.{extension}"))
+        let tag = tags.tag((&group, path)).unwrap();
+        object_huds(&tags, &tag, &format!("{path}.{extension}"))
             .into_iter()
             .map(|choice| (choice.label, choice.path, choice.skin))
             .collect::<Vec<_>>()
@@ -140,13 +134,10 @@ fn objects_name_their_huds() {
 /// is over, whether or not the HUD's animations play.
 #[test]
 fn the_boot_up_plays_then_rests_hidden() {
-    let Some(source) = kit_source(GameId::HaloReach) else {
-        return;
-    };
-    let loader = kit_loader(&source);
-    let tag = loader.load(r"ui\chud\spartan", "chud_definition", *b"chdt").unwrap();
-    let hud = read_hud_definition(&loader, &tag);
-    let curvature = read_hud_globals(&loader, 0).curvature(ScreenMode::FullscreenWide);
+    let Some(kit) = kit(GameId::HaloReach) else { return };
+    let tags = kit.tags();
+    let hud = hud(&tags, b"chdt", r"ui\chud\spartan", ScreenMode::FullscreenWide);
+    let curvature = globals(&tags).curvature(ScreenMode::FullscreenWide);
     assert!(boot_length(&hud) > 1000.0);
     let boot_alpha = |motion: Motion| {
         lay_out(&hud, ScreenMode::FullscreenWide, &curvature, &default_states(), &Values::default(), motion, &|_, _| Some(square(32.0)))
@@ -172,12 +163,9 @@ fn the_boot_up_plays_then_rests_hidden() {
 /// the corners onto the safe area's.
 #[test]
 fn halo_3s_spartan_hud_reads_and_lays_out() {
-    let Some(source) = kit_source(GameId::Halo3) else {
-        return;
-    };
-    let loader = kit_loader(&source);
-    let tag = loader.load(r"ui\chud\spartan", "chud_definition", *b"chdt").unwrap();
-    let hud = read_hud_definition(&loader, &tag);
+    let Some(kit) = kit(GameId::Halo3) else { return };
+    let tags = kit.tags();
+    let hud = hud(&tags, b"chdt", r"ui\chud\spartan", ScreenMode::FullscreenWide);
     let tracker = hud.collections.iter().find(|collection| collection.base.name == "motion_tracker").unwrap();
     let placement = &tracker.base.placements[0];
     assert_eq!(placement.anchor, "bottom left");
@@ -186,7 +174,7 @@ fn halo_3s_spartan_hud_reads_and_lays_out() {
     // The shield meter waits on its shield, among other states.
     let shield = hud.collections.iter().find(|collection| collection.base.name == "shield_meter").unwrap();
     assert!(shield.base.states.active.iter().flatten().any(|condition| condition.name == "shield available"));
-    let globals = read_hud_globals(&loader, 0);
+    let globals = globals(&tags);
     let curvature = globals.curvature(ScreenMode::FullscreenWide);
     let sphere = curvature.sphere.unwrap();
     for (corner, expected) in [([0.0, 0.0], [-1.0, -1.0]), ([1.0, 1.0], [1.0, 1.0])] {
@@ -203,12 +191,8 @@ fn halo_3s_spartan_hud_reads_and_lays_out() {
 /// hidden by any `[N]` bit, on a flat screen 960 units high.
 #[test]
 fn halo_2s_master_chief_hud_reads_and_lays_out() {
-    let Some(source) = kit_source(GameId::Halo2) else {
-        return;
-    };
-    let loader = kit_loader(&source);
-    let tag = h2_hud(&loader, "masterchief", r"objects\characters\unsc\masterchief\masterchief");
-    let hud = read_h2_hud_definition(&tag, ScreenMode::FullscreenWide);
+    let Some(kit) = kit(GameId::Halo2) else { return };
+    let hud = h2_hud(&kit.tags(), "masterchief", r"objects\characters\unsc\masterchief\masterchief");
     let widget = |name: &str| {
         hud.collections
             .iter()
@@ -222,6 +206,7 @@ fn halo_2s_master_chief_hud_reads_and_lays_out() {
     assert!(shield.base.states.active.iter().flatten().any(|state| state.name == "shield enabled"));
     assert!(shield.base.states.hidden.iter().flatten().any(|state| state.name == "binoculars enabled"));
     assert!(shield.base.h2_shader.is_some());
+    assert_eq!(shield.base.h2_special, SpecialHudType::UnitShieldMeter);
     // The frag panel shows only with frag grenades picked.
     let frag = widget("frag_grenade_default");
     assert!(frag.base.states.active.iter().flatten().any(|state| state.name == "grenade type is frag"));
@@ -243,19 +228,19 @@ fn halo_2s_master_chief_hud_reads_and_lays_out() {
 
 /// A Halo 2 HUD definition: the stock kit keeps it at `ui\hud\<name>`,
 /// some kits (Halo 2 Rebalanced's) beside its object at `elsewhere`.
-fn h2_hud(loader: &TagLoader, name: &str, elsewhere: &str) -> std::sync::Arc<blam_tags::TagFile> {
+fn h2_hud(tags: &Tags, name: &str, elsewhere: &str) -> Arc<HudDefinition> {
     let stock = format!(r"ui\hud\{name}");
-    loader
-        .load(&stock, "new_hud_definition", *b"nhdt")
-        .or_else(|_| loader.load(elsewhere, "new_hud_definition", *b"nhdt"))
+    let mode = ScreenMode::FullscreenWide;
+    tags.runtime::<HudDefinition>((b"nhdt", stock.as_str()), &mode)
+        .or_else(|_| tags.runtime::<HudDefinition>((b"nhdt", elsewhere), &mode))
         .unwrap_or_else(|error| panic!("{name}'s HUD, at {stock} or {elsewhere}: {error}"))
 }
 
 #[test]
 fn halo_ces_unit_and_weapon_huds_read_their_elements() {
-    let Some(source) = kit_source(GameId::HaloCe) else { return };
-    let loader = kit_loader(&source);
-    let unit = load_ce_hud(&loader, r"ui\hud\cyborg", ScreenMode::FullscreenWide).expect("the Cyborg's HUD");
+    let Some(kit) = kit(GameId::HaloCe) else { return };
+    let tags = kit.tags();
+    let unit = hud(&tags, b"unhi", r"ui\hud\cyborg", ScreenMode::FullscreenWide);
     let shield = unit
         .collections
         .iter()
@@ -273,7 +258,7 @@ fn halo_ces_unit_and_weapon_huds_read_their_elements() {
     assert_eq!(sensor.widgets[0].base.placements[0].offset.to_array(), [20.0, 20.0]);
     // The assault rifle's HUD and its child's: statics, overlays and its
     // aiming crosshair at the centre.
-    let weapon = load_ce_hud(&loader, r"weapons\assault rifle\assault rifle", ScreenMode::FullscreenWide).expect("the rifle's HUD");
+    let weapon = hud(&tags, b"wphi", r"weapons\assault rifle\assault rifle", ScreenMode::FullscreenWide);
     let names: Vec<&str> = weapon.collections.iter().map(|collection| collection.base.name.as_str()).collect();
     assert!(names.contains(&"weapon") && names.contains(&"crosshair"), "{names:?}");
     // Its total ammo, from the child HUD, starts a digit cell (24) left of
@@ -291,14 +276,14 @@ fn halo_ces_unit_and_weapon_huds_read_their_elements() {
     assert_eq!(numbers, [("weapon total ammo", 3, [34.0, 6.0])]);
     // The digits make a font: every digit, written a screen digit width
     // (18) apart, the last as wide as its sprite.
-    let text = HudText::read(&loader, None, &weapon, &ce_hud_globals());
+    let text = HudText::read(&tags, &weapon, &ce_hud_globals());
     let image = text.image(0, "0123456789").expect("the digits");
     assert!(image.size[0] > 9.0 * 18.0 && image.size[0] < 9.0 * 18.0 + 48.0, "{:?}", image.size);
     // A point is narrower than a digit (12 to 18).
     let width = |written: &str| text.image(0, written).expect("the digits").size[0];
     assert_eq!(width("1.1") - width("11"), 12.0);
     // Split screen shows its own numbers in place of the full screen's.
-    let split = load_ce_hud(&loader, r"weapons\assault rifle\assault rifle", ScreenMode::Halfscreen).expect("the rifle's HUD");
+    let split = hud(&tags, b"wphi", r"weapons\assault rifle\assault rifle", ScreenMode::Halfscreen);
     let offsets: Vec<_> = split
         .collections
         .iter()
@@ -307,6 +292,64 @@ fn halo_ces_unit_and_weapon_huds_read_their_elements() {
         .map(|widget| widget.base.placements[0].offset.to_array())
         .collect();
     assert!(!offsets.is_empty() && offsets != [[34.0, 6.0]], "{offsets:?}");
+}
+
+#[test]
+fn ce_meter_fields_use_unsigned_bytes_and_its_placement_does_not_mirror() {
+    use blam_tags::{TagFieldData, TagFile, TagReferenceData};
+
+    let mut tag = TagFile::new(blam_tags::test_kits::definitions_root().join("haloce_mcc/weapon_hud_interface.json")).unwrap();
+    tag.root_mut().field_path_mut("meter elements").unwrap().as_block_mut().unwrap().add_element();
+    let mut set = |name: &str, value| {
+        tag.root_mut().field_path_mut(&format!("meter elements[0]/{name}")).unwrap().set(value).unwrap();
+    };
+    set("meter bitmap", TagFieldData::TagReference(TagReferenceData {
+        group_tag_and_name: Some((u32::from_be_bytes(*b"bitm"), r"ui\meter".to_owned())),
+    }));
+    set("width scale", TagFieldData::Real(-1.0));
+    set("height scale", TagFieldData::Real(0.0));
+    set("alpha multiplier", TagFieldData::CharInteger(-56)); // byte 200
+    set("alpha bias", TagFieldData::CharInteger(-128)); // byte 128
+    set("minumum meter value", TagFieldData::CharInteger(-106)); // byte 150
+    set("opacity", TagFieldData::Real(0.25));
+    set("translucency", TagFieldData::Real(0.75));
+
+    let tags = documents(GameId::HaloCe, vec![(b"wphi", "meter", tag)]).tags();
+    let definition = hud(&tags, b"wphi", "meter", ScreenMode::FullscreenWide);
+    let meter = &definition.collections[0].widgets[0].base;
+    assert_eq!(meter.placements[0].scale, RealVector2d::ONE);
+    let Some(CeLook::Meter { place, opacity, translucency, least_alpha, .. }) = &meter.ce else {
+        panic!("the CE reader did not produce a meter");
+    };
+    assert_eq!(*place, MeterPlace { scale: 1.0, multiplier: 200.0, bias: 128.0, least: 150 });
+    assert_eq!(place.of(0.0), 150.0 / 255.0);
+    assert_eq!(place.of(0.4), 208.0 / 255.0);
+    assert_eq!(place.of(1.0), 1.0);
+    assert_eq!((*opacity, *translucency, *least_alpha), (0.25, 0.75, 0.001));
+}
+
+#[test]
+fn a_ce_hud_form_tracks_a_missing_child_that_appears() {
+    use blam_tags::{OpenTags, TagFieldData, TagFile, TagReferenceData};
+
+    let schema = blam_tags::test_kits::definitions_root().join("haloce_mcc/weapon_hud_interface.json");
+    let mut parent = TagFile::new(&schema).unwrap();
+    parent.root_mut().field_path_mut("child hud").unwrap().set(TagFieldData::TagReference(TagReferenceData {
+        group_tag_and_name: Some((u32::from_be_bytes(*b"wphi"), "child".to_owned())),
+    })).unwrap();
+    let open = OpenTags::default();
+    let kit = documents_in(GameId::HaloCe, &open);
+    open_document(&kit, &open, b"wphi", "parent", parent);
+    let first = hud(&kit.tags(), b"wphi", "parent", ScreenMode::FullscreenWide);
+    assert!(first.collections.is_empty());
+
+    let mut child = TagFile::new(&schema).unwrap();
+    child.root_mut().field_path_mut("number elements").unwrap().as_block_mut().unwrap().add_element();
+    open_document(&kit, &open, b"wphi", "child", child);
+    let second = hud(&kit.tags(), b"wphi", "parent", ScreenMode::FullscreenWide);
+    let fields = second.collections[0].widgets[0].base.fields_at.as_ref().unwrap();
+    assert_eq!(fields.hud.as_deref(), Some("child"));
+    assert!(first.collections.is_empty());
 }
 
 /// A Halo 2 widget draws the sequence, font and text size it names for the
@@ -328,8 +371,9 @@ fn halo_2s_split_screens_have_sprites_and_text_of_their_own() {
     set("bitmap widgets[0]/quarterscreen sequence index", TagFieldData::CharInteger(-1));
     set("text widgets[0]/halfscreen scale", TagFieldData::Real(0.75));
     set("text widgets[0]/halfscreen font index", TagFieldData::CharEnum { value: 1, name: None });
+    let tags = documents(GameId::Halo2, vec![(b"nhdt", "widget_modes", tag)]).tags();
     let read = |mode: ScreenMode| {
-        let hud = read_h2_hud_definition(&tag, mode);
+        let hud = hud(&tags, b"nhdt", "widget_modes", mode);
         let (mut sprite, mut text) = (None, None);
         for widget in hud.collections.iter().flat_map(|collection| &collection.widgets) {
             match &widget.kind {
@@ -360,13 +404,10 @@ fn halo_2s_split_screens_have_sprites_and_text_of_their_own() {
 /// widget by their functions, read with the game values its inputs name.
 #[test]
 fn halo_2s_widget_effects_scale_turn_and_move() {
-    let Some(source) = kit_source(GameId::Halo2) else {
-        return;
-    };
-    let loader = kit_loader(&source);
+    let Some(kit) = kit(GameId::Halo2) else { return };
+    let tags = kit.tags();
     let effect = |path: (&str, &str), name: &str| {
-        let tag = h2_hud(&loader, path.0, path.1);
-        let hud = read_h2_hud_definition(&tag, ScreenMode::FullscreenWide);
+        let hud = h2_hud(&tags, path.0, path.1);
         let widget = hud.collections.iter().flat_map(|collection| &collection.widgets).find(|widget| widget.base.name == name).unwrap();
         (widget.base.clone(), widget.base.h2_effect.clone().expect("an effect"))
     };
@@ -398,10 +439,8 @@ fn halo_2_and_ce_widgets_name_the_fields_a_move_writes() {
     let find = |hud: &HudDefinition, name: &str| {
         hud.collections.iter().flat_map(|collection| &collection.widgets).find(|widget| widget.base.name == name).cloned().unwrap()
     };
-    if let Some(source) = kit_source(GameId::Halo2) {
-        let loader = kit_loader(&source);
-        let tag = h2_hud(&loader, "battle_rifle", r"objects\weapons\rifle\battle_rifle\battle_rifle");
-        let hud = read_h2_hud_definition(&tag, ScreenMode::FullscreenWide);
+    if let Some(kit) = kit(GameId::Halo2) {
+        let hud = h2_hud(&kit.tags(), "battle_rifle", r"objects\weapons\rifle\battle_rifle\battle_rifle");
         let meter = find(&hud, "ammo_meter_single");
         // Each screen mode's offset and registration point, of the widget.
         let fullscreen = &meter.base.placements[0];
@@ -411,9 +450,9 @@ fn halo_2_and_ce_widgets_name_the_fields_a_move_writes() {
         let at = meter.base.fields_at.as_deref().expect("its fields");
         assert_eq!((at.hud.as_deref(), at.steps.as_slice(), at.run), (None, &[("bitmap widgets", meter.source.1)][..], None));
     }
-    if let Some(source) = kit_source(GameId::HaloCe) {
-        let loader = kit_loader(&source);
-        let unit = load_ce_hud(&loader, r"ui\hud\cyborg", ScreenMode::FullscreenWide).unwrap();
+    if let Some(kit) = kit(GameId::HaloCe) {
+        let tags = kit.tags();
+        let unit = hud(&tags, b"unhi", r"ui\hud\cyborg", ScreenMode::FullscreenWide);
         // The shield meter, a fixed run of the unit HUD's fields: its
         // anchor offset counts inward from the right edge.
         let shield = find(&unit, "shield meter");
@@ -422,7 +461,7 @@ fn halo_2_and_ce_widgets_name_the_fields_a_move_writes() {
         assert!(shield.base.fields_at.as_deref().is_some_and(|at| at.steps.is_empty() && at.run.is_some()));
         // The rifle's ammo count is its child HUD's, a digit cell left of
         // its anchor offset of 58.
-        let weapon = load_ce_hud(&loader, r"weapons\assault rifle\assault rifle", ScreenMode::FullscreenWide).unwrap();
+        let weapon = hud(&tags, b"wphi", r"weapons\assault rifle\assault rifle", ScreenMode::FullscreenWide);
         let count = find(&weapon, "number 0");
         let placement = &count.base.placements[0];
         assert_eq!(placement.write.as_deref().unwrap().stored(placement.offset).to_array(), [58.0, 6.0]);
@@ -462,14 +501,13 @@ fn every_window_state_names_a_screen_mode() {
 #[test]
 fn every_huds_shaders_are_found_by_name() {
     for game in [GameId::HaloReach, GameId::Halo3, GameId::Halo3Odst] {
-        let Some((source, root)) = kit_source(game).zip(kit_root(game)) else { continue };
-        let loader = kit_loader(&source);
-        let globals = read_hud_globals(&loader, 0);
+        let Some((kit, root)) = kit(game).zip(kit_root(game)) else { continue };
+        let globals = globals(&kit.tags());
         let mut read = 0;
         for path in tags_under(&root, &root.join("ui").join("chud"), "chud_definition") {
-            let Ok(tag) = loader.load(&path, "chud_definition", *b"chdt") else { continue };
+            let tags = kit.tags();
+            let Ok(hud) = tags.runtime::<HudDefinition>((b"chdt", path.as_str()), &ScreenMode::FullscreenWide) else { continue };
             read += 1;
-            let hud = read_hud_definition(&loader, &tag);
             for render in hud.collections.iter().flat_map(|collection| &collection.widgets).filter_map(|widget| widget.base.render.as_ref()) {
                 assert!(globals.shader_file(render).is_some(), "{game:?} {path}: no file for {:?}", render.shader_name);
             }

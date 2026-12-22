@@ -1,84 +1,48 @@
-//! Running particle systems: their types' states, emission and particles, a tick at a time.
+//! The running particle systems of a level: their types' states, the particles
+//! those make and how they move, a rendered frame at a time
+//! (`particle_systems_update`, 0x5C6B60).
 
-use crate::physics::point_physics::Ground;
-use crate::game::game_clock::SimClock;
-use crate::game::game_clock::frame_steps;
-use crate::game::game_clock::resume_point;
-use crate::effects::effects_halo1::CeAdvanceTo;
-use crate::game::game_time_halo1::PRE_ROLL;
+use crate::effects::classic_effects::{ActiveClusters, CeSprite, Screen, StreamKey, Streams};
+use crate::effects::effect_world::WorldStep;
+use crate::effects::effects_halo1::particle::step_point;
+use crate::effects::particle_systems_halo1::draw::system_sprites;
+use crate::effects::particle_systems_halo1::read::{
+    CeParticleState, CeParticleSystemDefinition, CreationPhysics, ParticleType, ParticleVariables, TypeVariables,
+};
+use crate::effects::surroundings::Surroundings;
 use crate::game::game_time_halo1::STEP;
-use crate::effects::particle_systems_halo1::draw::CePctlQuad;
-use crate::effects::particle_systems_halo1::draw::SeenAt;
-use crate::effects::particle_systems_halo1::draw::system_quads;
-use crate::effects::particle_systems_halo1::read::CeParticleSystemAt;
-use crate::effects::particle_systems_halo1::read::CePctlDef;
-use crate::effects::particle_systems_halo1::read::CreationPhysics;
-use crate::effects::particle_systems_halo1::read::ParticleType;
-use crate::effects::particle_systems_halo1::read::ParticleVariables;
-use crate::effects::particle_systems_halo1::read::TypeVariables;
-use crate::effects::particle_systems_halo1::CeRandom;
-use crate::effects::particle_systems_halo1::CeSecondaryMap;
-use crate::effects::particle_systems_halo1::CeSpriteSheet;
-use crate::effects::particle_systems_halo1::FramebufferBlend;
-use crate::effects::particle_systems_halo1::PointPhysics;
-use crate::effects::particle_systems_halo1::ViewFrame;
-use crate::effects::particle_systems_halo1::cross;
-use crate::effects::particle_systems_halo1::posed_on;
-use blam_tags::math::real_math::plus;
-use std::collections::VecDeque;
+use crate::math::random_math_halo1::CeRandom;
+use crate::objects::object_attachments::Carried;
+use crate::objects::object_markers::MarkerAt;
+use crate::objects::object_placement::ObjectIndex;
+use crate::physics::point_physics::Medium;
+use crate::structures::structure_bsp_constants::ClusterReference;
+use blam_tags::math::real_math::{cross, distance, plus};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 /// `particle_system_new_particles` makes at most this many a call.
-pub const MOST_A_CALL: usize = 128;
+const MOST_A_CALL: usize = 128;
 
 /// `particle_systems_initialize`'s `particle system particles` array, which
 /// every system shares, attached or made by an effect.
-pub const MOST_SYSTEM_PARTICLES: usize = 512;
+const MOST_SYSTEM_PARTICLES: usize = 512;
 
-/// `object_get_marker_by_name` finds at most this many.
-pub const MOST_MARKERS: usize = 8;
+/// [`PartKey::run`](crate::effects::effect_world::PartKey::run) of the systems
+/// an object carries: this and its index. Those of an effect have the effect's.
+const ATTACHMENTS: u32 = 0x8000_0000;
 
-#[derive(Debug, Clone)]
-pub struct TypeState {
-    pub duration: [f32; 2],
-    pub transition: [f32; 2],
-    pub variables: TypeVariables,
-    pub creation_physics: CreationPhysics,
-}
-
-#[derive(Debug, Clone)]
-pub struct CeParticleState {
-    pub duration: [f32; 2],
-    pub transition: [f32; 2],
-    /// Its sprite sheet, and which of the system's sheets it is, for the
-    /// textures. None for a state with no bitmap, or one that won't read:
-    /// it draws nothing, but keeps its place and time in the state list.
-    pub sheet: Option<(Arc<CeSpriteSheet>, usize)>,
-    pub sequence: i32,
-    pub scale: [f32; 2],
-    pub animation_rate: [f32; 2],
-    pub rotation_rate: [f32; 2],
-    /// Alpha, red, green, blue, lower and upper.
-    pub colors: [[f32; 4]; 2],
-    pub radius: f32,
-    pub physics: Option<PointPhysics>,
-    pub blend: FramebufferBlend,
-    pub map_flags: i128,
-    pub nonlinear_tint: bool,
-    /// `shader flags`' `sort bias`: sorted a quarter unit nearer.
-    pub sort_bias: bool,
-    /// The shader's second `bitmap`.
-    pub secondary: Option<Arc<CeSecondaryMap>>,
-}
+/// How long `particle_system_initialize` steps a new system at once.
+const FIRST_STEP: f32 = 0.001;
 
 /// The most states one step may pass through. The game has no such bound
 /// (`particle_system_update`), but a state whose durations are all zero or
 /// less would never let it out; tool rejects such tags, the editor does not.
-pub const MOST_STATE_CHANGES: u32 = 256;
+const MOST_STATE_CHANGES: u32 = 256;
 
 /// Counts a state change; past [`MOST_STATE_CHANGES`] the step stops where it
 /// is, as caught up.
-pub fn caught_up(changes: &mut u32, time_left: &mut f32) -> bool {
+fn caught_up(changes: &mut u32, time_left: &mut f32) -> bool {
     *changes += 1;
     if *changes > MOST_STATE_CHANGES {
         *time_left = 0.0;
@@ -90,7 +54,7 @@ pub fn caught_up(changes: &mut u32, time_left: &mut f32) -> bool {
 /// What [`advance_state`] steps: a type's or a particle's state, the
 /// transition it is in (if any), which way it runs through the list, and the
 /// time left of the state or transition and its whole length.
-pub struct StateRun<'a> {
+pub(crate) struct StateRun<'a> {
     pub state: &'a mut Option<usize>,
     pub transition: &'a mut Option<usize>,
     pub forward: &'a mut bool,
@@ -101,7 +65,7 @@ pub struct StateRun<'a> {
 /// The states [`advance_state`] steps through: how many, whether they go
 /// round again or come back, and each one's duration bounds (`false`) or
 /// transition bounds (`true`).
-pub struct StateList<B: Fn(usize, bool) -> [f32; 2]> {
+pub(crate) struct StateList<B: Fn(usize, bool) -> [f32; 2]> {
     pub count: usize,
     pub looping: bool,
     pub bounce: bool,
@@ -114,7 +78,7 @@ pub struct StateList<B: Fn(usize, bool) -> [f32; 2]> {
 /// its transition bounds, and a transition ends in its state for a random
 /// time within that state's duration. `entered` hears the transition each
 /// change leaves running, after its time is drawn.
-pub fn advance_state<B: Fn(usize, bool) -> [f32; 2]>(
+pub(crate) fn advance_state<B: Fn(usize, bool) -> [f32; 2]>(
     run: &mut StateRun<'_>,
     list: &StateList<B>,
     random: &mut CeRandom,
@@ -151,7 +115,9 @@ pub fn advance_state<B: Fn(usize, bool) -> [f32; 2]>(
 
 /// `ps_particle_datum`.
 #[derive(Debug, Clone)]
-pub struct PsParticle {
+pub(crate) struct PsParticle {
+    /// Counts those of its system in the order they were made.
+    pub number: u32,
     pub forward: bool,
     pub valid: bool,
     pub state: Option<usize>,
@@ -159,10 +125,11 @@ pub struct PsParticle {
     pub time_left: f32,
     pub length: f32,
     pub position: [f32; 3],
+    pub cluster: Option<ClusterReference>,
     pub velocity: [f32; 3],
     pub axis: [f32; 3],
     pub rotation: f32,
-    /// -1 until it is first drawn, which picks one at random.
+    /// -1 until it first has a state with sprites, which picks one at random.
     pub sprite: f32,
     pub variables: ParticleVariables,
     pub transition_variables: ParticleVariables,
@@ -170,7 +137,7 @@ pub struct PsParticle {
 
 /// `particle_type`.
 #[derive(Debug, Clone, Default)]
-pub struct RunningType {
+pub(crate) struct RunningType {
     pub state: Option<usize>,
     pub transition: Option<usize>,
     pub time_left: f32,
@@ -182,51 +149,438 @@ pub struct RunningType {
     pub particles: VecDeque<PsParticle>,
 }
 
-/// `particle_system_datum`.
-#[derive(Debug, Clone)]
-pub struct CeRunningSystem {
-    pub on: bool,
-    pub scale: f32,
-    /// Alpha, red, green, blue.
-    pub color: [f32; 4],
-    /// What `light_particle` found under it; alpha-blended sprites take it.
-    pub lighting: [f32; 3],
-    /// On an object, which its type states may loop on; else on its own.
-    pub attached: bool,
-    pub position: [f32; 3],
-    pub velocity: [f32; 3],
-    pub types: Vec<RunningType>,
-    pub first: bool,
+/// Where a system makes its particles.
+#[derive(Debug)]
+enum Stand {
+    /// At the markers of an object's attachment. A name that no node has gives
+    /// no marker and makes nothing.
+    Attachment { carried: Carried<CeParticleSystemDefinition>, markers: Vec<MarkerAt> },
+    /// On no object: `physics` of its tag moves it.
+    Free,
 }
 
-impl CeRunningSystem {
-    /// How many particles it holds.
-    pub fn particle_count(&self) -> usize {
-        self.types.iter().map(|run| run.particles.len()).sum()
+/// `particle_system_datum`.
+#[derive(Debug)]
+pub(crate) struct RunningSystem {
+    pub definition: Arc<CeParticleSystemDefinition>,
+    /// [`PartKey::run`](crate::effects::effect_world::PartKey::run) of its
+    /// sprites, and which system of that run it is.
+    pub run: u32,
+    pub slot: u32,
+    stream: StreamKey,
+    stand: Stand,
+    /// Where it makes particles and which way that faces: its markers, or the
+    /// one place it is.
+    places: Vec<([f32; 3], [f32; 3])>,
+    velocity: [f32; 3],
+    /// Makes new particles.
+    on: bool,
+    /// Its object shows; a hidden attachment has no running particles.
+    pub shown: bool,
+    scale: f32,
+    /// Alpha, red, green, blue.
+    color: [f32; 4],
+    /// What `light_particle` found under it; alpha-blended sprites take it.
+    pub lighting: [f32; 3],
+    /// To the nearest eye.
+    distance: f32,
+    /// None before the first step.
+    pub types: Vec<RunningType>,
+    /// Before the end of its first step.
+    first: bool,
+    /// Particles it made, in all.
+    made: u32,
+}
+
+/// How an effect's part starts a system on no object: where, going how fast,
+/// tinted and scaled.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SystemStart {
+    /// [`PartKey::run`](crate::effects::effect_world::PartKey::run) of the
+    /// effect.
+    pub run: u32,
+    pub stream: StreamKey,
+    pub position: [f32; 3],
+    pub velocity: [f32; 3],
+    /// Alpha, red, green, blue.
+    pub color: [f32; 4],
+    pub scale: f32,
+}
+
+/// One step of a system.
+#[derive(Clone, Copy)]
+struct Through<'a> {
+    around: &'a dyn Surroundings,
+    active_clusters: &'a ActiveClusters,
+    /// When it ends.
+    now: f64,
+    dt: f32,
+}
+
+/// Every particle system of a level.
+#[derive(Debug, Default)]
+pub(crate) struct ParticleSystems {
+    /// Nearest to an eye first.
+    systems: Vec<RunningSystem>,
+    /// Systems that effects started, in all.
+    started: u32,
+}
+
+impl ParticleSystems {
+    /// `carried`: those of the objects' attachments.
+    pub fn new(carried: Vec<Carried<CeParticleSystemDefinition>>) -> Self {
+        let mut systems = Self::default();
+        systems.hang(carried);
+        systems
+    }
+
+    /// The systems on the objects of `family` end, and `carried` start.
+    pub fn replace(&mut self, family: &[ObjectIndex], carried: Vec<Carried<CeParticleSystemDefinition>>) {
+        self.systems.retain(|system| match &system.stand {
+            Stand::Attachment { carried, .. } => !family.contains(&carried.at.object),
+            Stand::Free => true,
+        });
+        self.hang(carried);
+    }
+
+    /// The markers of one attachment follow each other: one system for all of
+    /// them.
+    fn hang(&mut self, carried: Vec<Carried<CeParticleSystemDefinition>>) {
+        let mut slots: BTreeMap<ObjectIndex, u32> = BTreeMap::new();
+        let first = self.systems.len();
+        for one in carried {
+            if let Some(Stand::Attachment { carried, markers }) = self.systems[first..].last_mut().map(|system| &mut system.stand)
+                && (carried.at.object, carried.source) == (one.at.object, one.source)
+            {
+                markers.push(one.at);
+                continue;
+            }
+            let object = one.at.object;
+            let slot = slots.entry(object).or_default();
+            let stream = StreamKey { object: Some(object), deterministic: false };
+            self.systems.push(RunningSystem {
+                stand: Stand::Attachment { markers: vec![one.at], carried: one.clone() },
+                ..RunningSystem::new(one.definition, ATTACHMENTS | object.0, *slot, stream)
+            });
+            *slot += 1;
+        }
+    }
+
+    /// As if no step had been.
+    pub fn restart(&mut self) {
+        self.systems.retain_mut(|system| {
+            system.types.clear();
+            (system.first, system.made) = (true, 0);
+            matches!(system.stand, Stand::Attachment { .. })
+        });
+        self.started = 0;
+    }
+
+    /// Where the systems stand now and what their objects give them, before the
+    /// steps of a frame.
+    pub fn follow(&mut self, cx: &WorldStep<'_>, active_clusters: &ActiveClusters) {
+        for system in &mut self.systems {
+            if let Stand::Attachment { carried, markers } = &system.stand {
+                let row = cx.states.row(carried.at.object);
+                system.shown = row.shown;
+                if !system.shown {
+                    system.types.clear();
+                    system.first = true;
+                    continue;
+                }
+                let now = cx.states.now(carried);
+                // `object_get_function_value`: no function is on, at one.
+                (system.scale, system.on) = (now.scales[0].value, now.scales[0].on);
+                let [red, green, blue] = now.change_color.unwrap_or([1.0; 3]);
+                system.color = [1.0, red, green, blue];
+                system.places.clear();
+                system.places.extend(markers.iter().filter_map(|marker| {
+                    let frame = cx.states.marker(marker);
+                    let position = [frame[9], frame[10], frame[11]];
+                    active_clusters.admits_point(cx.around, position).then_some((position, [frame[0], frame[1], frame[2]]))
+                }));
+            }
+            system.look_from(cx);
+        }
+        // The particles all systems share go to the nearest first.
+        self.systems.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance).then((a.run, a.slot).cmp(&(b.run, b.slot))));
+    }
+
+    /// `particle_system_new_unattached` (0x529D90), as an effect's part makes a
+    /// system: lit by what `light_particle` finds below it, and stepped a
+    /// thousandth of a second at once.
+    pub fn start(
+        &mut self,
+        definition: &Arc<CeParticleSystemDefinition>,
+        start: SystemStart,
+        cx: &WorldStep<'_>,
+        now: f64,
+        random: &mut CeRandom,
+        active_clusters: &ActiveClusters,
+    ) {
+        let mut system = RunningSystem {
+            places: vec![(start.position, [0.0; 3])],
+            velocity: start.velocity,
+            scale: start.scale,
+            color: start.color,
+            lighting: cx.around.light(start.position).ambient,
+            ..RunningSystem::new(Arc::clone(definition), start.run, self.started, start.stream)
+        };
+        self.started = self.started.wrapping_add(1);
+        system.look_from(cx);
+        let mut room = self.room();
+        if system.step(Through { around: cx.around, active_clusters, now, dt: FIRST_STEP }, random, &mut room) {
+            self.systems.push(system);
+        }
+    }
+
+    /// The frame, or part of one, of `dt` seconds that ends at `now`.
+    pub fn step(&mut self, cx: &WorldStep<'_>, now: f64, dt: f32, streams: &mut Streams, active_clusters: &ActiveClusters) {
+        let mut room = self.room();
+        let through = Through { around: cx.around, active_clusters, now, dt };
+        self.systems.retain_mut(|system| {
+            let runs = !system.shown || system.step(through, streams.of(system.stream, cx.states.objects()), &mut room);
+            // `particle_system_delete` takes one on no object once no type is
+            // in a state.
+            let keep = runs || matches!(system.stand, Stand::Attachment { .. });
+            if !keep {
+                room += system.particles();
+            }
+            keep
+        });
+    }
+
+    fn room(&self) -> usize {
+        MOST_SYSTEM_PARTICLES.saturating_sub(self.systems.iter().map(RunningSystem::particles).sum())
+    }
+
+    pub fn moves(&self) -> bool {
+        self.systems.iter().any(RunningSystem::moves)
+    }
+
+    /// `particle_system_render` for every system.
+    pub fn sprites(&self, screen: &Screen, out: &mut Vec<CeSprite>) {
+        for system in self.systems.iter().filter(|system| system.shown) {
+            system_sprites(system, screen, out);
+        }
     }
 }
 
-/// Every particle system of the object, carried from frame to frame.
-#[derive(Debug, Default)]
-pub struct CeParticleSystemField {
-    /// What its particles land on (a level's structure), in place of the
-    /// ground plane.
-    pub surface: Option<std::sync::Arc<dyn crate::effects::particles::ParticleSurface>>,
-    /// Whether a point of the object's space is in water (a current).
-    pub water: Option<crate::effects::effects_halo1::CeWater>,
-    pub clock: SimClock,
-    pub systems: Vec<CeRunningSystem>,
-    /// Seeded at each restart.
-    pub random: CeRandom,
-    /// What drawing picks at random (a particle's first sprite), apart from
-    /// `random`, so that drawing a frame more than once (a tiled snapshot)
-    /// leaves the simulation's draws where they were.
-    pub draw_random: CeRandom,
+impl RunningSystem {
+    /// `particle_system_new_attached`, but for what its first step does.
+    fn new(definition: Arc<CeParticleSystemDefinition>, run: u32, slot: u32, stream: StreamKey) -> Self {
+        Self {
+            definition,
+            run,
+            slot,
+            stream,
+            stand: Stand::Free,
+            places: Vec::new(),
+            velocity: [0.0; 3],
+            on: true,
+            shown: true,
+            scale: 1.0,
+            color: [1.0; 4],
+            lighting: [1.0; 3],
+            distance: f32::INFINITY,
+            types: Vec::new(),
+            first: true,
+            made: 0,
+        }
+    }
+
+    fn look_from(&mut self, cx: &WorldStep<'_>) {
+        let far = |at: [f32; 3]| cx.moment.eyes.iter().map(|eye| distance(eye.position, at)).fold(f32::INFINITY, f32::min);
+        self.distance = self.places.first().map_or(f32::INFINITY, |&(at, _)| far(at));
+    }
+
+    fn particles(&self) -> usize {
+        self.types.iter().map(|run| run.particles.len()).sum()
+    }
+
+    fn moves(&self) -> bool {
+        let runs = |(kind, run): (&ParticleType, &RunningType)| !kind.flags.disabled && run.state.is_some();
+        self.shown
+            && (self.types.is_empty()
+                || ((self.on || self.particles() > 0) && self.definition.types.iter().zip(&self.types).any(runs)))
+    }
+
+    /// `particle_system_update`: a system on no object moves by its own point
+    /// physics; then the types go through their states, making and moving
+    /// their particles. True while any type is in a state. It makes no more
+    /// than `room` particles, which it takes from.
+    fn step(&mut self, through: Through<'_>, random: &mut CeRandom, room: &mut usize) -> bool {
+        let definition = Arc::clone(&self.definition);
+        if self.types.is_empty() {
+            // `particle_system_initialize`: every type in its first state for a
+            // time from its bounds.
+            self.types.extend(definition.types.iter().map(|kind| {
+                let [low, high] = kind.states.first().map_or([0.0; 2], |state| state.duration);
+                let length = random.range(low, high);
+                RunningType { state: Some(0), time_left: length, length, forward: true, ..RunningType::default() }
+            }));
+        }
+        let first = std::mem::replace(&mut self.first, false);
+        let through = if first { Through { dt: FIRST_STEP, ..through } } else { through };
+        let attached = matches!(self.stand, Stand::Attachment { .. });
+        // `particle_system_update_default`, which explosion uses too.
+        if !attached
+            && let (Some(physics), Some((position, _))) = (definition.physics.as_deref(), self.places.first_mut())
+        {
+            step_point(physics, position, &mut self.velocity, 1.0, through.around, through.now, through.dt);
+        }
+        let emitting = self.on && (attached || self.places.first().is_some_and(|&(position, _)| {
+            through.active_clusters.admits_point(through.around, position)
+        }));
+        let mut active = false;
+        for (kind, run) in definition.types.iter().zip(&mut self.types) {
+            if kind.flags.disabled {
+                continue;
+            }
+            run.time_left -= through.dt;
+            advance_state(
+                &mut StateRun {
+                    state: &mut run.state,
+                    transition: &mut run.transition,
+                    forward: &mut run.forward,
+                    time_left: &mut run.time_left,
+                    length: &mut run.length,
+                },
+                &StateList {
+                    count: kind.states.len(),
+                    // A system on no object never goes round again.
+                    looping: kind.flags.type_states_loop && attached,
+                    bounce: kind.flags.type_states_bounce,
+                    bounds: |at, into_transition| {
+                        let state = &kind.states[at];
+                        if into_transition { state.transition } else { state.duration }
+                    },
+                },
+                random,
+                |_, _| {},
+            );
+            let Some(state) = run.state else {
+                *room += run.particles.len();
+                run.particles.clear();
+                continue;
+            };
+            run.variables = match run.transition {
+                None => kind.states[state].variables,
+                Some(next) => kind.states[state].variables.mix(&kind.states[next].variables, share_left(run.time_left, run.length)),
+            };
+            if kind.flags.tint_by_effect_color {
+                for channel in 0..4 {
+                    run.variables.color[channel] *= self.color[channel];
+                }
+            }
+            let flags = &kind.flags;
+            let variables = &mut run.variables;
+            for (scales, value) in [
+                (flags.minimum_count_scales, &mut variables.minimum),
+                (flags.creation_rate_scales, &mut variables.rate),
+                (flags.scale_scales, &mut variables.scale),
+                (flags.animation_rate_scales, &mut variables.animation),
+                (flags.rotation_rate_scales, &mut variables.rotation),
+            ] {
+                if scales {
+                    *value *= self.scale;
+                }
+            }
+            if emitting {
+                let from = Making { first, scale: self.scale, places: &self.places, velocity: self.velocity, made: &mut self.made };
+                new_particles(kind, run, from, through.dt, random, room);
+            }
+            let before = run.particles.len();
+            update_particles(kind, run, through, random);
+            *room += before - run.particles.len();
+            active = true;
+        }
+        active
+    }
+}
+
+/// How much of a state's or a transition's time is left, of 1.
+pub(crate) fn share_left(time_left: f32, length: f32) -> f32 {
+    if length != 0.0 { (time_left / length).clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// The system a type makes particles for: whether this is its first step, its
+/// scale, the places it makes them at, and its own velocity, which they start
+/// with.
+struct Making<'a> {
+    first: bool,
+    scale: f32,
+    places: &'a [([f32; 3], [f32; 3])],
+    velocity: [f32; 3],
+    made: &'a mut u32,
+}
+
+/// `particle_system_new_particles`: the type's initial count the first time,
+/// else what its creation rate makes of the time, at random among the
+/// attachment's markers.
+fn new_particles(kind: &ParticleType, run: &mut RunningType, from: Making<'_>, dt: f32, random: &mut CeRandom, room: &mut usize) {
+    let Making { first, scale, places, velocity: system_velocity, made: number } = from;
+    let Some(state) = run.state else {
+        return;
+    };
+    let wanted = if first {
+        if kind.flags.initial_count_scales { (kind.initial_count as f32 * scale + 0.5) as i32 } else { kind.initial_count }
+    } else {
+        let made = run.variables.rate * dt;
+        let whole = made as i32;
+        let mut wanted = (run.particles.len() as i32).saturating_add(whole);
+        run.fractional += made - whole as f32;
+        if run.fractional > 1.0 {
+            run.fractional -= 1.0;
+            wanted = wanted.saturating_add(1);
+        }
+        wanted
+    };
+    let physics = if first { kind.initial_physics } else { kind.states[state].creation_physics };
+    let mut made = 0;
+    while (run.particles.len() as i32) < wanted && !places.is_empty() && made < MOST_A_CALL && *room > 0 {
+        made += 1;
+        *room -= 1;
+        let rotation = random.range(0.0, std::f32::consts::TAU);
+        let (position, forward) = places[random.index(places.len())];
+        // Each creation adds the system's own velocity; a jet adds it before
+        // it works out its axis.
+        let (position, velocity, axis) = match physics {
+            CreationPhysics::Explosion => {
+                let (position, velocity, axis) = explosion(kind, position, random);
+                (position, plus(velocity, system_velocity), axis)
+            }
+            CreationPhysics::Jet => jet(kind.constants, position, forward, system_velocity, random),
+            CreationPhysics::Default => (position, system_velocity, [0.0; 3]),
+        };
+        run.particles.push_front(PsParticle {
+            number: *number,
+            forward: true,
+            valid: true,
+            state: None,
+            transition: None,
+            time_left: 0.0,
+            length: 0.0,
+            position,
+            cluster: None,
+            velocity,
+            axis,
+            rotation,
+            sprite: -1.0,
+            variables: ParticleVariables::default(),
+            transition_variables: ParticleVariables::default(),
+        });
+        *number = number.wrapping_add(1);
+    }
+    // Short of the minimum, the state hurries on.
+    if (run.particles.len() as f32) < run.variables.minimum {
+        run.time_left *= 0.3;
+    }
 }
 
 /// `randomize_particle_variables`: scale, rates and alpha at random, the
 /// color's channels together.
-pub fn randomize(state: &CeParticleState, random: &mut CeRandom) -> ParticleVariables {
+fn randomize(state: &CeParticleState, random: &mut CeRandom) -> ParticleVariables {
     let together = random.range(0.0, 1.0);
     let animation = random.range(state.animation_rate[0], state.animation_rate[1]);
     let rotation = random.range(state.rotation_rate[0], state.rotation_rate[1]);
@@ -249,7 +603,7 @@ pub fn randomize(state: &CeParticleState, random: &mut CeRandom) -> ParticleVari
 /// `particle_system_next_type_state_index` and
 /// `particle_system_next_particle_state_index`: the next state, round again
 /// or back again if the flags say, else none.
-pub fn next_state(
+pub(crate) fn next_state(
     state: usize,
     forward: &mut bool,
     count: usize,
@@ -276,430 +630,10 @@ pub fn next_state(
     Some(0)
 }
 
-impl CeParticleSystemField {
-    /// Land its particles on `surface` (a level's structure) in place of
-    /// the ground plane.
-    pub fn set_surface(&mut self, surface: Option<std::sync::Arc<dyn crate::effects::particles::ParticleSurface>>) {
-        self.surface = surface;
-    }
-
-    /// The level's water for its particles' deaths.
-    pub fn set_water(&mut self, water: Option<crate::effects::effects_halo1::CeWater>) {
-        self.water = water;
-    }
-
-    /// How many particles its systems hold.
-    pub fn particle_count(&self) -> usize {
-        self.systems
-            .iter()
-            .map(CeRunningSystem::particle_count)
-            .sum()
-    }
-
-    /// Step every system to `to.time`, a frame at a time as `game_frame` runs
-    /// `particle_systems_update`; `others` particles of the shared array are
-    /// in effects' systems.
-    pub fn advance(
-        &mut self,
-        systems: &[CeParticleSystemAt],
-        inputs: impl Fn(u8) -> ([f32; 4], [bool; 4], [[f32; 3]; 4]),
-        to: CeAdvanceTo<'_>,
-        others: usize,
-    ) {
-        let CeAdvanceTo { bones, ground, time, load } = to;
-        let surface = self.surface.clone();
-        let water = self.water.clone();
-        let ground = Ground { height: ground, surface: surface.as_deref(), water: water.as_ref().map(|water| water.current.as_ref()) };
-        if self.clock.needs_reset(time, load) {
-            self.random = CeRandom(0x5eed_1234);
-            self.draw_random = CeRandom(0x5eed_d4a4);
-            self.systems = systems
-                .iter()
-                .map(|system| new_system(&system.def, true, &mut self.random))
-                .collect();
-            self.clock.start(time - PRE_ROLL);
-        }
-        let Some(now) = self.clock.last() else {
-            return;
-        };
-        let now = resume_point(now, time, PRE_ROLL);
-        let mut random = self.random;
-        for step in frame_steps(now, time) {
-            let mut room = MOST_SYSTEM_PARTICLES.saturating_sub(self.particle_count() + others);
-            for (system, running) in systems.iter().zip(&mut self.systems) {
-                let (outputs, active, change_colors) = inputs(system.object);
-                let dt = if running.first { 0.001 } else { step };
-                let inputs = (&outputs, &active, &change_colors);
-                update_system(
-                    system,
-                    running,
-                    inputs,
-                    bones,
-                    SystemStep { ground, dt },
-                    &mut random,
-                    &mut room,
-                );
-                running.first = false;
-            }
-        }
-        self.clock.record(time);
-        self.random = random;
-    }
-
-    /// `particle_system_render`: each particle a sprite, or two while it
-    /// passes between states that draw differently. `pixel` is the world
-    /// size of a pixel at a place, for a scale of nothing. Gives the system,
-    /// the sheet, the image, the blend, the nonlinear tint, the color and
-    /// the corners.
-    pub fn quads(
-        &mut self,
-        systems: &[CeParticleSystemAt],
-        view: &ViewFrame,
-        pixel: impl Fn([f32; 3]) -> f32,
-    ) -> Vec<CePctlQuad> {
-        let mut quads = Vec::new();
-        let mut random = self.draw_random;
-        let time = self.clock.last().unwrap_or(0.0);
-        for (index, (system, running)) in systems.iter().zip(&mut self.systems).enumerate() {
-            let seen = SeenAt {
-                view,
-                pixel: &pixel,
-                time,
-            };
-            system_quads(&system.def, running, index, seen, &mut random, &mut quads);
-        }
-        self.draw_random = random;
-        quads
-    }
-}
-
-/// `particle_system_new_attached` and `particle_system_initialize`: every
-/// type in its first state for a time from its bounds.
-pub fn new_system(def: &CePctlDef, attached: bool, random: &mut CeRandom) -> CeRunningSystem {
-    let types = def
-        .types
-        .iter()
-        .map(|kind| {
-            let first = &kind.states[0];
-            let length = random.range(first.duration[0], first.duration[1]);
-            RunningType {
-                state: Some(0),
-                time_left: length,
-                length,
-                forward: true,
-                ..RunningType::default()
-            }
-        })
-        .collect();
-    CeRunningSystem {
-        on: true,
-        scale: 1.0,
-        color: [1.0; 4],
-        lighting: [1.0; 3],
-        attached,
-        position: [0.0; 3],
-        velocity: [0.0; 3],
-        types,
-        first: true,
-    }
-}
-
-/// How an effect's part starts a system on no object: where, going how fast,
-/// tinted and scaled.
-#[derive(Clone, Copy)]
-pub struct UnattachedStart {
-    pub position: [f32; 3],
-    pub velocity: [f32; 3],
-    pub color: [f32; 4],
-    pub scale: f32,
-}
-
-/// `particle_system_new_unattached`, as an effect's part makes one: at a
-/// point, going, tinted and scaled as the effect says, lit by what
-/// `light_particle` finds below it (`lighting`; grey in a preview, with no
-/// structure). `particle_system_initialize` steps it a thousandth of a
-/// second at once.
-pub fn new_unattached(
-    def: &CePctlDef,
-    start: UnattachedStart,
-    ground: Ground<'_>,
-    lighting: [f32; 3],
-    random: &mut CeRandom,
-    room: &mut usize,
-) -> CeRunningSystem {
-    let UnattachedStart {
-        position,
-        velocity,
-        color,
-        scale,
-    } = start;
-    let mut running = new_system(def, false, random);
-    running.position = position;
-    running.velocity = velocity;
-    running.color = color;
-    running.scale = scale;
-    running.lighting = lighting;
-    update_unattached(def, &mut running, ground, 0.001, random, room);
-    running.first = false;
-    running
-}
-
-/// `particle_system_update` for a system on no object: its own point physics
-/// moves it, and it makes particles where it is. False once no type is in
-/// a state, when `particle_system_delete` takes it. It makes no more than
-/// `room` particles, which it takes from.
-pub fn update_unattached(
-    def: &CePctlDef,
-    running: &mut CeRunningSystem,
-    ground: Ground<'_>,
-    dt: f32,
-    random: &mut CeRandom,
-    room: &mut usize,
-) -> bool {
-    // `particle_system_update_default`, which explosion uses too.
-    if let Some(physics) = def.physics {
-        physics.step_over(
-            &mut running.position,
-            &mut running.velocity,
-            1.0,
-            ground,
-            dt,
-        );
-    }
-    let markers = [(running.position, [0.0; 3])];
-    step_types(def, running, &markers, ground, dt, random, room)
-}
-
-/// What an object's functions give its systems: its outputs, which are on,
-/// and its change colors.
-pub type SystemInputs<'a> = (&'a [f32; 4], &'a [bool; 4], &'a [[f32; 3]; 4]);
-
-/// One step of a system: the height of the ground its particles land on,
-/// and how long the step is.
-#[derive(Clone, Copy)]
-pub struct SystemStep<'a> {
-    pub ground: Ground<'a>,
-    pub dt: f32,
-}
-
-pub fn update_system(
-    system: &CeParticleSystemAt,
-    running: &mut CeRunningSystem,
-    (outputs, active, change_colors): SystemInputs<'_>,
-    bones: Option<&[[f32; 4]]>,
-    step: SystemStep<'_>,
-    random: &mut CeRandom,
-    room: &mut usize,
-) {
-    let SystemStep { ground, dt } = step;
-    // `object_get_function_value`: none is on at one.
-    (running.scale, running.on) = match system.primary {
-        Some(slot) => (outputs[slot], active[slot]),
-        None => (1.0, true),
-    };
-    running.color = match system.change_color {
-        Some(slot) => [
-            1.0,
-            change_colors[slot][0],
-            change_colors[slot][1],
-            change_colors[slot][2],
-        ],
-        None => [1.0; 4],
-    };
-    let markers: Vec<([f32; 3], [f32; 3])> = system
-        .markers
-        .iter()
-        .map(|&(node, position, forward)| posed_on(node, position, forward, bones))
-        .collect();
-    step_types(&system.def, running, &markers, ground, dt, random, room);
-}
-
-/// The types of a system through their states, making and moving their
-/// particles: true while any type is in a state.
-pub fn step_types(
-    def: &CePctlDef,
-    running: &mut CeRunningSystem,
-    markers: &[([f32; 3], [f32; 3])],
-    ground: Ground<'_>,
-    dt: f32,
-    random: &mut CeRandom,
-    room: &mut usize,
-) -> bool {
-    let mut active = false;
-    let (velocity, attached) = (running.velocity, running.attached);
-    for (kind, run) in def.types.iter().zip(&mut running.types) {
-        if kind.flags.disabled {
-            continue;
-        }
-        run.time_left -= dt;
-        advance_state(
-            &mut StateRun {
-                state: &mut run.state,
-                transition: &mut run.transition,
-                forward: &mut run.forward,
-                time_left: &mut run.time_left,
-                length: &mut run.length,
-            },
-            &StateList {
-                count: kind.states.len(),
-                // A system on no object never goes round again.
-                looping: kind.flags.type_states_loop && attached,
-                bounce: kind.flags.type_states_bounce,
-                bounds: |at, into_transition| {
-                    let state = &kind.states[at];
-                    if into_transition { state.transition } else { state.duration }
-                },
-            },
-            random,
-            |_, _| {},
-        );
-        let Some(state) = run.state else {
-            continue;
-        };
-        run.variables = match run.transition {
-            None => kind.states[state].variables,
-            Some(next) => {
-                let t = if run.length != 0.0 {
-                    (run.time_left / run.length).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                kind.states[state].variables.mix(&kind.states[next].variables, t)
-            }
-        };
-        if kind.flags.tint_by_effect_color {
-            for channel in 0..4 {
-                run.variables.color[channel] *= running.color[channel];
-            }
-        }
-        let scale = running.scale;
-        let flags = &kind.flags;
-        let variables = &mut run.variables;
-        for (scales, value) in [
-            (flags.minimum_count_scales, &mut variables.minimum),
-            (flags.creation_rate_scales, &mut variables.rate),
-            (flags.scale_scales, &mut variables.scale),
-            (flags.animation_rate_scales, &mut variables.animation),
-            (flags.rotation_rate_scales, &mut variables.rotation),
-        ] {
-            if scales {
-                *value *= scale;
-            }
-        }
-        if running.on {
-            let from = MakingSystem {
-                first: running.first,
-                scale,
-                markers,
-                velocity,
-            };
-            new_particles(kind, run, from, dt, random, room);
-        }
-        update_particles(kind, run, ground, dt, random);
-        active = true;
-    }
-    active
-}
-
-/// The system a type makes particles for: whether this is its first step,
-/// its scale, the markers it makes them at, and its own velocity, which they
-/// start with.
-#[derive(Clone, Copy)]
-pub struct MakingSystem<'a> {
-    pub first: bool,
-    pub scale: f32,
-    pub markers: &'a [([f32; 3], [f32; 3])],
-    pub velocity: [f32; 3],
-}
-
-/// `particle_system_new_particles`: the type's initial count the first time,
-/// else what its creation rate makes of the time, at random among the
-/// attachment's markers.
-pub fn new_particles(
-    kind: &ParticleType,
-    run: &mut RunningType,
-    from: MakingSystem<'_>,
-    dt: f32,
-    random: &mut CeRandom,
-    room: &mut usize,
-) {
-    let MakingSystem {
-        first,
-        scale,
-        markers,
-        velocity: system_velocity,
-    } = from;
-    let Some(state) = run.state else {
-        return;
-    };
-    let wanted = if first {
-        if kind.flags.initial_count_scales {
-            (kind.initial_count as f32 * scale + 0.5) as i32
-        } else {
-            kind.initial_count
-        }
-    } else {
-        let made = run.variables.rate * dt;
-        let whole = made as i32;
-        let mut wanted = run.particles.len() as i32 + whole;
-        run.fractional += made - whole as f32;
-        if run.fractional > 1.0 {
-            run.fractional -= 1.0;
-            wanted += 1;
-        }
-        wanted
-    };
-    let physics = if first {
-        kind.initial_physics
-    } else {
-        kind.states[state].creation_physics
-    };
-    let mut made = 0;
-    while (run.particles.len() as i32) < wanted
-        && !markers.is_empty()
-        && made < MOST_A_CALL
-        && *room > 0
-    {
-        made += 1;
-        *room -= 1;
-        let rotation = random.range(0.0, std::f32::consts::TAU);
-        let (position, forward) = markers[random.index(markers.len())];
-        // Each creation adds the system's own velocity; a jet adds it before
-        // it works out its axis.
-        let (position, velocity, axis) = match physics {
-            CreationPhysics::Explosion => {
-                let (position, velocity, axis) = explosion(kind, position, random);
-                (position, plus(velocity, system_velocity), axis)
-            }
-            CreationPhysics::Jet => jet(kind.constants, position, forward, system_velocity, random),
-            CreationPhysics::Default => (position, system_velocity, [0.0; 3]),
-        };
-        run.particles.push_front(PsParticle {
-            forward: true,
-            valid: true,
-            state: None,
-            transition: None,
-            time_left: 0.0,
-            length: 0.0,
-            position,
-            velocity,
-            axis,
-            rotation,
-            sprite: -1.0,
-            variables: ParticleVariables::default(),
-            transition_variables: ParticleVariables::default(),
-        });
-    }
-    // Short of the minimum, the state hurries on.
-    if (run.particles.len() as f32) < run.variables.minimum {
-        run.time_left *= 0.3;
-    }
-}
-
 /// `particle_system_new_particle_explosion`: out from the marker at random,
 /// spread across by the first constant and up by the second, going at the
 /// third times that; the axis lies flat, square to the way out.
-pub fn explosion(
+fn explosion(
     kind: &ParticleType,
     marker: [f32; 3],
     random: &mut CeRandom,
@@ -723,7 +657,7 @@ pub fn explosion(
 /// random, plus the system's velocity; the axis is square to the way it then
 /// goes (the system's velocity included, as the game crosses after the add)
 /// and the forward, or to up when the third constant is set.
-pub fn jet(
+pub(crate) fn jet(
     [speed, spread, upright]: [f32; 3],
     marker: [f32; 3],
     forward: [f32; 3],
@@ -747,13 +681,8 @@ pub fn jet(
 
 /// The particles of one type through their states, turned, animated and
 /// moved; those out of states, or killed where the flags say, go.
-pub fn update_particles(
-    kind: &ParticleType,
-    run: &mut RunningType,
-    ground: Ground<'_>,
-    dt: f32,
-    random: &mut CeRandom,
-) {
+fn update_particles(kind: &ParticleType, run: &mut RunningType, through: Through<'_>, random: &mut CeRandom) {
+    let Through { around, now, dt, .. } = through;
     let multipliers = run.variables;
     let states = &kind.particle_states;
     run.particles.retain_mut(|particle| {
@@ -798,11 +727,7 @@ pub fn update_particles(
         let Some(state) = particle.state else {
             return false;
         };
-        let t = if particle.length != 0.0 {
-            (particle.time_left / particle.length).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let t = share_left(particle.time_left, particle.length);
         let rates = match particle.transition {
             None => particle.variables,
             Some(_) => particle.variables.mix(&particle.transition_variables, t),
@@ -812,47 +737,42 @@ pub fn update_particles(
         // `particle_system_update_particle_default`.
         let current = &states[state];
         let (physics, radius) = match particle.transition.map(|next| &states[next]) {
-            None => (
-                current.physics,
-                current.radius * multipliers.radius * kind.radius,
-            ),
+            None => (current.physics.as_deref().cloned(), current.radius),
             Some(next) => {
                 // The physics and the radius blend in opposite directions on
                 // purpose: `point_physics_definition_interpolate(current,
                 // next, t)` (HCEX 0x836E06C0) gives `current * (1 - t) + next
                 // * t`, while the radius is `current * t + next * (1 - t)`.
                 // That is the game's, so it stays.
-                let physics = match (current.physics, next.physics) {
-                    (Some(a), Some(b)) => Some(a.lerp(&b, t)),
-                    (a, b) => a.or(b),
+                let physics = match (current.physics.as_deref(), next.physics.as_deref()) {
+                    (Some(a), Some(b)) => Some(a.lerp(b, t)),
+                    (a, b) => a.or(b).cloned(),
                 };
-                (
-                    physics,
-                    (current.radius * t + next.radius * (1.0 - t))
-                        * multipliers.radius
-                        * kind.radius,
-                )
+                (physics, current.radius * t + next.radius * (1.0 - t))
             }
         };
         if let Some(physics) = physics {
-            // Always in air: the preview has no water. Touching the floor is
-            // touching structure.
-            let grounded = physics.step_over(
-                &mut particle.position,
-                &mut particle.velocity,
-                radius,
-                ground,
-                dt,
-            );
-            // `sub_52B220`: `point_physics_update`'s answer, in air (1), in
-            // water (2, a current) or touching (4), against the type's
-            // `particles die in air` (0x20), `in water` (0x10), `on ground`
-            // (0x40).
-            let in_water = ground.water.is_some_and(|current| current(particle.position));
-            if (kind.flags.die_in_air && !in_water) || (kind.flags.die_in_water && in_water) || (grounded && kind.flags.die_on_ground) {
+            let radius = radius * multipliers.radius * kind.radius;
+            let (medium, step) = step_point(&physics, &mut particle.position, &mut particle.velocity, radius, around, now, dt);
+            // tag_test 0x52B220: `point_physics_update`'s answer, in air (1), in
+            // water (2) or touching (4), against the type's `particles die in
+            // air` (0x20), `in water` (0x10), `on ground` (0x40).
+            let dies = match medium {
+                Medium::Air => kind.flags.die_in_air,
+                Medium::Water => kind.flags.die_in_water,
+            };
+            if dies || (step.died && kind.flags.die_on_ground) {
                 particle.valid = false;
             }
         }
-        true
+        // `particle_system_render` picks the first sprite of one that has none.
+        // Picked here, a frame may be drawn any number of times.
+        if particle.sprite == -1.0
+            && let Some((_, count @ 1..)) = current.sheet
+        {
+            particle.sprite = random.index(count) as f32;
+        }
+        particle.cluster = around.cluster(particle.position);
+        particle.valid
     });
 }

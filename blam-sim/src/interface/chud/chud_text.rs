@@ -7,18 +7,17 @@
 //! files, `h2_fonts`, drawn a texel to a HUD unit (its screen is 960 high).
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use blam_tags::bitmap::BitmapHeader;
 use blam_tags::game::GameId;
 use blam_tags::math::RealVector2d;
 
-use super::chud_bitmaps::WidgetImage;
+use super::chud_bitmaps::{WidgetBitmap, WidgetImage};
 use super::chud_definitions::{HudDefinition, TextFormat, WidgetKind};
 use super::chud_globals_definitions::HudGlobals;
-use crate::bitmaps::bitmap_images::{Image, ImageTexels};
-use crate::bitmaps::bitmap_texels::TextureImage;
-use crate::tag_files::tag_loader::TagLoader;
+use crate::bitmaps::bitmap_images::{ImageTexels, MadeImage, TexelReader};
+use crate::tag_files::Tags;
 use crate::text::font_file_halo2::FontFile;
 use crate::text::font_package::{FontInfo, FontPackage, Glyph};
 
@@ -52,9 +51,9 @@ pub struct HudText {
 
 impl HudText {
     /// The messages `hud`'s text widgets name, from the globals' list, and
-    /// the glyphs they and its numbers need, from the fonts under the kit's
-    /// folder `kit` (a kit without one writes nothing).
-    pub fn read(loader: &TagLoader, kit: Option<&Path>, hud: &HudDefinition, globals: &HudGlobals) -> Self {
+    /// the glyphs they and its numbers need. The source files belong to the
+    /// load job; only the glyphs used by this HUD survive it.
+    pub fn read(tags: &Tags, hud: &HudDefinition, globals: &HudGlobals) -> Self {
         let widgets = || {
             hud.collections.iter().flat_map(|collection| &collection.widgets).filter_map(|widget| match &widget.kind {
                 WidgetKind::Text { font, input, format } => Some((*font, input.as_str(), *format)),
@@ -64,7 +63,7 @@ impl HudText {
         let list = globals
             .text
             .as_deref()
-            .and_then(|path| loader.load(path, "multilingual_unicode_string_list", *b"unic").ok())
+            .and_then(|path| tags.tag((b"unic", path)).ok())
             .and_then(|tag| blam_tags::string_list::read_string_list(&tag));
         let named: BTreeSet<&str> = widgets().filter(|(_, _, format)| !format.number).map(|(_, input, _)| input).collect();
         let mut messages: HashMap<String, String> = list
@@ -94,28 +93,23 @@ impl HudText {
                 characters.extend(message.chars());
             }
         }
+        if wanted.is_empty() {
+            return Self { fonts: HashMap::new(), messages };
+        }
         // Halo CE writes its numbers in the game globals' digit sprites.
-        if loader.game() == Some(GameId::HaloCe) {
-            let fonts = ce_digits(loader).map(|font| (0, font)).into_iter().collect();
+        if tags.game() == Some(GameId::HaloCe) {
+            let fonts = ce_digits(tags).map(|font| (0, font)).into_iter().collect();
             return Self { fonts, messages };
         }
-        if loader.game() == Some(GameId::Halo2) {
-            let fonts = kit.map_or_else(HashMap::new, |root| {
-                wanted
-                    .into_iter()
-                    .filter_map(|(slot, characters)| {
-                        let font = h2_font(root, slot)?;
-                        let glyphs = characters
-                            .into_iter()
-                            .filter_map(|character| Some((character, font.glyph(character)?)))
-                            .collect();
-                        Some((slot, HudFont { info: font.info.clone(), glyphs, units_per_texel: 1.0 }))
-                    })
-                    .collect()
-            });
+        if tags.game() == Some(GameId::Halo2) {
+            let fonts = wanted.into_iter().filter_map(|(slot, characters)| {
+                let font = h2_font(tags, slot)?;
+                let glyphs = characters.into_iter().filter_map(|character| Some((character, font.glyph(character)?))).collect();
+                Some((slot, HudFont { info: font.info, glyphs, units_per_texel: 1.0 }))
+            }).collect();
             return Self { fonts, messages };
         }
-        let Some(package) = kit.and_then(font_package) else {
+        let Some(package) = font_package(tags) else {
             return Self { fonts: HashMap::new(), messages };
         };
         let fonts = wanted
@@ -174,7 +168,7 @@ impl HudText {
         }
         let width = usize::try_from(right.max(pen)).ok()?.max(1);
         let height = usize::try_from(bottom - top).ok()?.max(1);
-        let mut rgba = vec![0u8; width * height * 4];
+        let mut rgba = vec![0u8; width.checked_mul(height)?.checked_mul(4)?];
         let mut pen = 0;
         for glyph in glyphs {
             let left = pen + glyph.origin[0];
@@ -196,17 +190,10 @@ impl HudText {
             pen += glyph.advance;
         }
         let units = font_data.units_per_texel;
-        let image = Image::Flat(TextureImage {
-            rgba: Arc::new(rgba.into()),
-            width,
-            height,
-            repeat_x: false,
-            repeat_y: false,
-            scale: [1.0, 1.0],
-        });
+        let image = MadeImage::flat(u32::try_from(width).ok()?, u32::try_from(height).ok()?, ImageTexels::Linear, rgba);
         let size = RealVector2d { i: width as f32 * units, j: height as f32 * units };
         Some(WidgetImage {
-            bitmap: (Arc::new(image), ImageTexels::Linear, None),
+            bitmap: WidgetBitmap::Text(Arc::new(image)),
             uv: [1.0, 1.0, 0.0, 0.0],
             size,
             reach: size,
@@ -215,31 +202,23 @@ impl HudText {
     }
 }
 
-/// Each kit's compiled font package, read once a session (by kit
-/// folder): a HUD's edits never change it, and it's several megabytes.
-static FONT_PACKAGES: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, Option<Arc<FontPackage>>>>> =
-    std::sync::LazyLock::new(Default::default);
-
-/// Halo 2's fonts, by kit folder and slot, read once a session.
-type H2Fonts = HashMap<(PathBuf, usize), Option<Arc<FontFile>>>;
-static H2_FONTS: std::sync::LazyLock<std::sync::Mutex<H2Fonts>> = std::sync::LazyLock::new(Default::default);
-
 /// The kit's font package, the high-resolution one where it has both.
-fn font_package(root: &Path) -> Option<Arc<FontPackage>> {
-    let mut packages = FONT_PACKAGES.lock().ok()?;
-    packages
-        .entry(root.to_path_buf())
-        .or_insert_with(|| FontPackage::load(root, true).or_else(|| FontPackage::load(root, false)).map(Arc::new))
-        .clone()
+fn font_package(tags: &Tags) -> Option<FontPackage> {
+    ["maps/fonts/font_package_x3.bin", "maps/fonts/font_package.bin"].into_iter().find_map(|path| {
+        let file = tags.kit_file(path).ok()?;
+        FontPackage::read(file.bytes.to_vec())
+    })
 }
 
 /// The Halo 2 kit's font in `slot`.
-fn h2_font(root: &Path, slot: usize) -> Option<Arc<FontFile>> {
-    let mut fonts = H2_FONTS.lock().ok()?;
-    fonts
-        .entry((root.to_path_buf(), slot))
-        .or_insert_with(|| FontFile::load(root, slot).map(Arc::new))
-        .clone()
+fn h2_font(tags: &Tags, slot: usize) -> Option<FontFile> {
+    let table = tags.kit_file("h2_fonts/font_table.txt").ok()?;
+    let name = std::str::from_utf8(&table.bytes).ok()?.lines().nth(slot)?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let file = tags.kit_file(&format!("h2_fonts/{name}")).ok()?;
+    FontFile::read(name, file.bytes.to_vec())
 }
 
 /// What each of Halo CE's digit sprites writes, in the sheet's order.
@@ -248,16 +227,19 @@ const CE_DIGITS: [char; 15] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
 /// Halo CE's numbers as a font: the sprites of the game globals' `hud
 /// digits definition` (a `hud_number`), each set `screen digit width`
 /// after the last, nudged by its `x offset` and `y offset`.
-fn ce_digits(loader: &TagLoader) -> Option<HudFont> {
-    let (path, digits) = super::hud_interfaces_halo1::hud_digits(loader)?;
-    let bitmap_path = super::named(&digits.digits_bitmap.path)?;
-    let bitmap = loader.load(&bitmap_path, "bitmap", *b"bitm").ok()?;
+fn ce_digits(tags: &Tags) -> Option<HudFont> {
+    let (path, digits) = super::hud_interfaces_halo1::hud_digits(tags)?;
+    let bitmap_path = digits.digits_bitmap.path.as_str();
+    if bitmap_path.is_empty() {
+        return None;
+    }
+    let bitmap = tags.skim((b"bitm", bitmap_path)).ok()?;
     // MCC's HUD art is made at twice the size.
-    let texels = if crate::tag_files::tag_fields::has_flag(bitmap.root(), "flags", "hud scale 0.5") { 2 } else { 1 };
-    let definition = blam_tags::bitmap::BitmapDefinition::from_tag(&bitmap);
-    let sprites = &definition.sequences.first()?.sprites;
+    let texels = if bitmap.root().has_flag("flags", "hud scale 0.5") { 2 } else { 1 };
+    let header = tags.runtime::<BitmapHeader>((b"bitm", bitmap_path), &()).ok()?;
+    let sprites = &header.sequences.first()?.sprites;
     // Each sprite's own image of the bitmap, read once each.
-    let mut images: HashMap<i16, Option<Arc<Image>>> = HashMap::new();
+    let mut images: HashMap<u32, Option<TexelReader>> = HashMap::new();
     // A point and a colon are narrower than a digit.
     let digit = i32::from(digits.screen_digit_width);
     let advance_of = |character| {
@@ -272,24 +254,27 @@ fn ce_digits(loader: &TagLoader) -> Option<HudFont> {
     let mut glyphs = HashMap::new();
     let mut ascent = 0;
     for (character, sprite) in CE_DIGITS.into_iter().zip(sprites) {
-        let index = sprite.bitmap_index.max(0);
+        let index = sprite.bitmap_index.max(0) as u32;
         let image = images
             .entry(index)
-            .or_insert_with(|| super::chud_bitmaps::read_hud_bitmap(loader, &bitmap_path, index).map(|(image, _, _)| image));
-        let Some(Image::Flat(image)) = image.as_deref() else { continue };
+            .or_insert_with(|| TexelReader::load(tags, &header, index, 0).ok());
+        let Some(image) = image else { continue };
+        let [width, height] = image.size();
         // Clamped to the image both ways, so a sprite with its edges
         // crossed or outside it (edited by hand) crops nothing.
-        let [left, right, top, bottom] = sprite.pixel_rect(image.width as u32, image.height as u32);
-        let clamp = |edge: f32, size: usize| (edge.round().max(0.0) as usize).min(size);
-        let (x0, x1) = (clamp(left, image.width), clamp(right, image.width));
-        let (y0, y1) = (clamp(top, image.height), clamp(bottom, image.height));
+        let [left, right, top, bottom] = sprite.pixel_rect(width, height);
+        let clamp = |edge: f32, size: u32| (edge.round() as u32).min(size);
+        let (x0, x1) = (clamp(left, width), clamp(right, width));
+        let (y0, y1) = (clamp(top, height), clamp(bottom, height));
         if x1 <= x0 || y1 <= y0 {
             continue;
         }
-        let (width, height) = (x1 - x0, y1 - y0);
+        let (width, height) = ((x1 - x0) as usize, (y1 - y0) as usize);
         let mut rgba = Vec::with_capacity(width * height * 4);
         for y in y0..y1 {
-            rgba.extend_from_slice(&image.rgba[(y * image.width + x0) * 4..(y * image.width + x1) * 4]);
+            for x in x0..x1 {
+                rgba.extend_from_slice(&image.rgba8(x, y));
+            }
         }
         let height_texels = i32::try_from(height).unwrap_or(0);
         ascent = ascent.max(height_texels);

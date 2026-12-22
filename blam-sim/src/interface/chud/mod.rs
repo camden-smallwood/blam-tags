@@ -7,7 +7,8 @@
 //! Halo 2's `new_hud_definition` ([`new_hud_definitions_halo2`]) and Halo
 //! CE's unit, weapon and grenade HUD interfaces ([`hud_interfaces_halo1`])
 //! are read into the same shape, so one layout ([`chud_layout`]) places every
-//! game's widgets.
+//! game's widgets. The HUD, its globals, templates and animation tracks are
+//! runtime forms; drawing reads bitmap headers and font glyphs separately.
 //!
 //! The layout's rules were measured in game: test HUDs of numbered markers
 //! and grids, shown in each kit's Tag Test and compared with the shots. A

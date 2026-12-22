@@ -1,5 +1,5 @@
 //! What a HUD's tag says: its widgets, each placed, shown, animated and
-//! shaded, in the collections that group them. [`read_hud_definition`] reads
+//! shaded, in the collections that group them. [`HudDefinition`] reads
 //! Halo 3's, ODST's and Reach's `chud_definition`; Halo 2's and CE's readers
 //! fill the same shape.
 //!
@@ -14,14 +14,15 @@ use blam_tags::game::GameId;
 use blam_tags::math::{RealPoint2d, RealVector2d};
 use blam_tags_definitions::interface::chud::chud_definitions as chud;
 use blam_tags_definitions::interface::chud::chud_globals_definitions::ChudCurvatureInfoSupportedResFlags;
-use blam_tags_definitions::runtime::{DecodeReport, EnumStorage, FlagStorage, TagEnum, TagFlags, TagOptionList, TagReference, TagStructDecode};
+use blam_tags_definitions::runtime::{EnumStorage, FlagStorage, TagEnum, TagFlags, TagOptionList, TagReference, TagStructDecode};
 
 use super::{argb_parts, named, real_argb_parts};
-use crate::tag_files::tag_loader::TagLoader;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+use crate::tag_files::{TagLoadError, Tags};
 
 /// The screen modes a placement or curvature can cover
 /// (`chud_curvature_res_flags`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScreenMode {
     FullscreenWide,
     FullscreenStandard,
@@ -304,6 +305,7 @@ pub struct Base {
     pub fills_screen: bool,
     /// Halo 2's: the `shader` tag a widget draws with.
     pub h2_shader: Option<String>,
+    pub h2_special: super::new_hud_definitions_halo2::SpecialHudType,
     /// Halo CE's way of drawing it: a tinted sprite or a meter.
     pub ce: Option<super::hud_interfaces_halo1::CeLook>,
     /// Halo 2's `effect`: functions that scale, turn and move it.
@@ -321,22 +323,21 @@ pub struct Base {
     pub external_inputs: [String; 2],
     /// The animation it plays while active, which places, turns and fades
     /// it by its input (a crosshair's pieces spreading as it blooms).
-    pub active_animation: Option<Animation>,
+    pub active_animation: Option<Arc<HudAnimation>>,
+    /// The input belongs to the widget binding, so two widgets can use the
+    /// same tracks with different inputs.
+    pub active_animation_input: String,
     /// The animation it plays as the HUD boots up (`initializing`), read
     /// with the input [`BOOTED`]: played as the HUD comes up.
-    pub boot_animation: Option<Animation>,
+    pub boot_animation: Option<Arc<HudAnimation>>,
 }
 
 /// One track's keyframes: a time in milliseconds and the value there.
 pub type Track<T> = Vec<(f32, T)>;
 
-/// A `chud_animation_definition`, as one widget plays it.
-#[derive(Debug, Clone, Default)]
-pub struct Animation {
-    /// `chud_widget_animation_input_type_enum`: `"time"`, `"extern 1"`,
-    /// `"extern 2"` or `"zero"`; or [`BOOTED`], for the animation a widget
-    /// boots with, read at its end.
-    pub input: String,
+/// The tracks of a `chud_animation_definition`, shared by the widgets that play it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HudAnimation {
     pub position: Track<RealVector2d>,
     /// About the screen's axis, in radians.
     pub rotation: Track<f32>,
@@ -707,25 +708,21 @@ impl TextFormat {
 /// Reads one `chud_definition`'s widgets, with the templates and animations
 /// they name.
 struct Reader<'a> {
-    loader: &'a TagLoader,
-    game: GameId,
+    tags: &'a Tags,
     /// The HUD is laid out as Reach lays them out, its data in templates or
     /// blocks of their own.
     templated: bool,
 }
 
-impl Reader<'_> {
-    /// The template tag a widget's data names, decoded, where it names one
-    /// that loads: it then stands in for the widget's own.
-    fn template<T: TagStructDecode>(&self, reference: Option<&TagReference>, extension: &str, group: [u8; 4]) -> Option<(T, DecodeReport)> {
-        let reference = reference.filter(|reference| !reference.path.is_empty())?;
-        let tag = self.loader.load(&reference.path, extension, group).ok()?;
-        Some(T::decode_root(tag.root(), self.game))
-    }
+impl RuntimeTag for HudAnimation {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
 
-    fn animation(&self, reference: &TagReference, input: String) -> Option<Animation> {
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
         use chud::ChudWidgetBaseFlags as Flag;
-        let (data, _): (chud::ChudWidgetBase, _) = self.template(Some(reference), "chud_animation_definition", *b"chad")?;
+        let game = hud_game(cx)?;
+        let tag = cx.own()?;
+        let (data, _) = chud::ChudWidgetBase::decode_root(tag.root(), game);
         // Milliseconds: whole numbers until Reach.
         let time = |base: &chud::ChudKeyframeBase| {
             base.time_offset_haloreach.or(base.time_offset_ms.map(|time| time as f32)).unwrap_or_default()
@@ -738,8 +735,7 @@ impl Reader<'_> {
                     .unwrap_or_default()
             };
         }
-        Some(Animation {
-            input,
+        Ok(Self {
             position: track!(position, |key| RealVector2d { i: key.position.x, j: key.position.y }),
             rotation: track!(rotation, |key| key.angles.yaw),
             scale: track!(scale, |key| RealVector2d { i: key.scale.i, j: key.scale.j }),
@@ -758,6 +754,109 @@ impl Reader<'_> {
         })
     }
 
+    fn heap_bytes(&self) -> usize {
+        self.position.capacity() * size_of::<(f32, RealVector2d)>()
+            + self.rotation.capacity() * size_of::<(f32, f32)>()
+            + self.scale.capacity() * size_of::<(f32, RealVector2d)>()
+            + self.alpha.capacity() * size_of::<(f32, f32)>()
+            + self.texture.capacity() * size_of::<(f32, [f32; 4])>()
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
+}
+
+/// A Reach widget template, decoded once even when many widgets name it.
+pub struct HudTemplate(TemplateData);
+
+enum TemplateData {
+    States(Option<States>),
+    Placements(Vec<Placement>),
+    Animations(Option<(chud::ChudWidgetAnimationBlock, chud::ChudWidgetAnimationBlock)>),
+    Render(Option<Render>),
+}
+
+impl RuntimeTag for HudTemplate {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        let game = hud_game(cx)?;
+        let tag = cx.own()?;
+        let root = tag.root();
+        let data = match tag.group().tag.to_be_bytes() {
+            [b'w', b's', b'd', b't'] => {
+                let (template, _) = chud::ChudWidgetStateDataTemplate::decode_root(root, game);
+                TemplateData::States(template.state_data.first().map(read_states))
+            }
+            [b'w', b'p', b'd', b't'] => {
+                let (template, _) = chud::ChudWidgetPlacementDataTemplate::decode_root(root, game);
+                TemplateData::Placements(read_placements(&template.placement_data, true))
+            }
+            [b'w', b'a', b'd', b't'] => {
+                let (template, _) = chud::ChudWidgetAnimationDataTemplate::decode_root(root, game);
+                TemplateData::Animations(template.animation_data.into_iter().next().map(|data| (data.initializing, data.active)))
+            }
+            [b'w', b'r', b'd', b't'] => {
+                let (template, report) = chud::ChudWidgetRenderDataTemplate::decode_root(root, game);
+                let render = template.render_data.first().map(|data| {
+                    let mut render = read_render(data);
+                    // A template saved before it had a blend mode names none.
+                    if report.missing.contains_key("render_data/alpha_blend_mode") {
+                        render.blend.clear();
+                    }
+                    render
+                });
+                TemplateData::Render(render)
+            }
+            _ => return Err(TagLoadError::NotUsable {
+                file: cx.key().name.to_string(),
+                why: "not a CHUD widget template".into(),
+            }),
+        };
+        Ok(Self(data))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match &self.0 {
+            TemplateData::States(states) => states.as_ref().map_or(0, states_heap_bytes),
+            TemplateData::Placements(placements) => placements_heap_bytes(placements),
+            TemplateData::Animations(blocks) => blocks.as_ref().map_or(0, |(boot, active)| {
+                boot.animation_tag.path.capacity() + active.animation_tag.path.capacity()
+            }),
+            TemplateData::Render(render) => render.as_ref().map_or(0, render_heap_bytes),
+        }
+    }
+}
+
+pub(super) fn hud_game(cx: &BuildContext<'_>) -> Result<GameId, TagLoadError> {
+    cx.game().ok_or_else(|| TagLoadError::NotUsable {
+        file: cx.key().name.to_string(),
+        why: "the HUD has no game".into(),
+    })
+}
+
+#[derive(Default)]
+struct Animations {
+    active: Option<Arc<HudAnimation>>,
+    input: String,
+    boot: Option<Arc<HudAnimation>>,
+}
+
+impl Reader<'_> {
+    fn template(&self, reference: Option<&TagReference>, group: &[u8; 4]) -> Option<Arc<HudTemplate>> {
+        let path = &reference.filter(|reference| !reference.path.is_empty())?.path;
+        self.tags.runtime::<HudTemplate>((group, path.as_str()), &()).ok()
+    }
+
+    fn animation(&self, reference: &TagReference) -> Option<Arc<HudAnimation>> {
+        if reference.path.is_empty() {
+            return None;
+        }
+        self.tags.runtime::<HudAnimation>((b"chad", reference.path.as_str()), &()).ok()
+    }
+
     /// A widget's `active` and `initializing` (boot) animations. A widget
     /// with no active animation rests where its boot animation leaves it:
     /// the boot sequence's wipes, faded out.
@@ -765,13 +864,13 @@ impl Reader<'_> {
         &self,
         initializing: Option<&chud::ChudWidgetAnimationBlock>,
         active: Option<&chud::ChudWidgetAnimationBlock>,
-    ) -> (Option<Animation>, Option<Animation>) {
-        let boot = initializing.and_then(|block| self.animation(&block.animation_tag, BOOTED.to_owned()));
-        let active = match active.filter(|block| !block.animation_tag.path.is_empty()) {
-            Some(block) => self.animation(&block.animation_tag, option_name(block.input_type)),
-            None => boot.clone(),
+    ) -> Animations {
+        let boot = initializing.and_then(|block| self.animation(&block.animation_tag));
+        let (active, input) = match active.filter(|block| !block.animation_tag.path.is_empty()) {
+            Some(block) => (self.animation(&block.animation_tag), option_name(block.input_type)),
+            None => (boot.clone(), BOOTED.to_owned()),
         };
-        (active, boot)
+        Animations { active, input, boot }
     }
 
     fn base(&self, base: &chud::ChudWidgetBase3) -> Base {
@@ -788,7 +887,7 @@ impl Reader<'_> {
         }
         let layer = base.sort_layer.and_then(|layer| layer.get());
         let render = base.render_data.first();
-        let (active_animation, boot_animation) =
+        let Animations { active, input, boot } =
             base.animation_data.first().map(|data| self.animations(data.initializing.as_ref(), data.active.as_ref())).unwrap_or_default();
         Base {
             sort_layer: match layer {
@@ -808,8 +907,9 @@ impl Reader<'_> {
                 .map(|data| [option_name(data.external_input_a), option_name(data.external_input_b)])
                 .unwrap_or_default(),
             render: render.map(read_flat_render),
-            active_animation,
-            boot_animation,
+            active_animation: active,
+            active_animation_input: input,
+            boot_animation: boot,
             ..shared
         }
     }
@@ -818,37 +918,41 @@ impl Reader<'_> {
     fn reach_base(&self, base: &chud::ChudWidgetBase3, shared: Base) -> Base {
         use chud::ChudWidgetBase3BaseFlags as Flag;
         let states = base.state_data.first().and_then(|data| {
-            let template: Option<(chud::ChudWidgetStateDataTemplate, _)> =
-                self.template(data.state_data_template.as_ref(), "chud_widget_state_data_template", *b"wsdt");
-            template.as_ref().map(|(template, _)| &template.state_data).or(data.state_data.as_ref())?.first().map(read_states)
+            let template = self.template(data.state_data_template.as_ref(), b"wsdt");
+            match template.as_deref() {
+                Some(HudTemplate(TemplateData::States(states))) => states.clone(),
+                _ => data.state_data.as_ref()?.first().map(read_states),
+            }
         });
         let placements = base.placement_data.first().map(|data| {
-            let template: Option<(chud::ChudWidgetPlacementDataTemplate, _)> =
-                self.template(data.placement_data_template.as_ref(), "chud_widget_placement_data_template", *b"wpdt");
-            match template {
-                Some((template, _)) => read_placements(&template.placement_data, true),
-                None => read_placements(data.placement_data.as_deref().unwrap_or_default(), false),
+            let template = self.template(data.placement_data_template.as_ref(), b"wpdt");
+            match template.as_deref() {
+                Some(HudTemplate(TemplateData::Placements(placements))) => placements.clone(),
+                _ => read_placements(data.placement_data.as_deref().unwrap_or_default(), false),
             }
         });
         let animations = base.animation_data.first().and_then(|data| {
-            let template: Option<(chud::ChudWidgetAnimationDataTemplate, _)> =
-                self.template(data.animation_data_template.as_ref(), "chud_widget_animation_data_template", *b"wadt");
-            let data = template.as_ref().map(|(template, _)| &template.animation_data).or(data.animation_data.as_ref())?.first()?;
-            Some(self.animations(Some(&data.initializing), Some(&data.active)))
+            let template = self.template(data.animation_data_template.as_ref(), b"wadt");
+            let (boot, active) = match template.as_deref() {
+                Some(HudTemplate(TemplateData::Animations(blocks))) => {
+                    let (boot, active) = blocks.as_ref()?;
+                    (boot, active)
+                }
+                _ => {
+                    let data = data.animation_data.as_ref()?.first()?;
+                    (&data.initializing, &data.active)
+                }
+            };
+            Some(self.animations(Some(boot), Some(active)))
         });
         let render = base.render_data.first().and_then(|data| {
-            let template: Option<(chud::ChudWidgetRenderDataTemplate, _)> =
-                self.template(data.render_data_template.as_ref(), "chud_widget_render_data_template", *b"wrdt");
-            let Some((template, report)) = template else { return data.render_data.as_ref()?.first().map(read_render) };
-            let mut render = template.render_data.first().map(read_render)?;
-            // A template saved before it had a blend mode (the ballistic
-            // weapons' meter) names none, rather than the first, opaque.
-            if report.missing.contains_key("render_data/alpha_blend_mode") {
-                render.blend.clear();
+            let template = self.template(data.render_data_template.as_ref(), b"wrdt");
+            match template.as_deref() {
+                Some(HudTemplate(TemplateData::Render(render))) => render.clone(),
+                _ => data.render_data.as_ref()?.first().map(read_render),
             }
-            Some(render)
         });
-        let (active_animation, boot_animation) = animations.unwrap_or_default();
+        let Animations { active, input, boot } = animations.unwrap_or_default();
         Base {
             sort_layer: base.sort_layer_haloreach.map_or(0, i32::from),
             inherit_sort_layer: base.base_flags.contains(Flag::InheritSortLayer),
@@ -856,8 +960,9 @@ impl Reader<'_> {
             placements: placements.unwrap_or_default(),
             render,
             external_inputs: [option_name(base.external_input_a), option_name(base.external_input_b)],
-            active_animation,
-            boot_animation,
+            active_animation: active,
+            active_animation_input: input,
+            boot_animation: boot,
             ..shared
         }
     }
@@ -896,10 +1001,75 @@ impl Reader<'_> {
     }
 }
 
-/// `tag`, a Halo 3, ODST or Reach `chud_definition`, with the templates and
-/// animations its widgets name read through `loader`.
-pub fn read_hud_definition(loader: &TagLoader, tag: &TagFile) -> HudDefinition {
-    let Some(game) = loader.game() else { return HudDefinition::default() };
+impl RuntimeTag for HudDefinition {
+    type Params = ScreenMode;
+    const LAYER: u8 = layer::MODEL;
+
+    fn build(cx: &BuildContext<'_>, mode: &ScreenMode) -> Result<Self, TagLoadError> {
+        let game = hud_game(cx)?;
+        let tag = cx.own()?;
+        Ok(match game {
+            GameId::HaloCe => super::hud_interfaces_halo1::read_ce_hud_definition(cx, &tag, *mode),
+            GameId::Halo2 => super::new_hud_definitions_halo2::read_h2_hud_definition(&tag, *mode),
+            GameId::Halo2Amp | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4
+            | GameId::CampaignEvolved | GameId::Halo5 => read_gen3_hud(cx, &tag, game),
+        })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.collections.capacity() * size_of::<Collection>()
+            + self.collections.iter().map(|collection| {
+                base_heap_bytes(&collection.base)
+                    + collection.datasource.as_ref().map_or(0, String::capacity)
+                    + collection.widgets.capacity() * size_of::<Widget>()
+                    + collection.widgets.iter().map(|widget| {
+                        base_heap_bytes(&widget.base) + match &widget.kind {
+                            WidgetKind::Bitmap { bitmap, .. } => bitmap.as_ref().map_or(0, String::capacity),
+                            WidgetKind::Text { input, .. } => input.capacity(),
+                        }
+                    }).sum::<usize>()
+            }).sum::<usize>()
+    }
+}
+
+fn states_heap_bytes(states: &States) -> usize {
+    [&states.active, &states.flash, &states.hidden].into_iter().map(|tree| {
+        tree.capacity() * size_of::<Vec<Condition>>()
+            + tree.iter().map(|group| {
+                group.capacity() * size_of::<Condition>() + group.iter().map(|condition| condition.name.capacity()).sum::<usize>()
+            }).sum::<usize>()
+    }).sum()
+}
+
+fn placements_heap_bytes(placements: &Vec<Placement>) -> usize {
+    placements.capacity() * size_of::<Placement>()
+        + placements.iter().map(|placement| {
+            placement.anchor.capacity() + placement.write.as_ref().map_or(0, |write| {
+                size_of::<PlacementWrite>() + write.offset.capacity() + write.origin.as_ref().map_or(0, String::capacity)
+            })
+        }).sum::<usize>()
+}
+
+fn render_heap_bytes(render: &Render) -> usize {
+    render.shader_name.capacity() + render.blend.capacity()
+        + render.color_outputs.iter().chain(&render.scalar_outputs).map(String::capacity).sum::<usize>()
+}
+
+fn base_heap_bytes(base: &Base) -> usize {
+    base.name.capacity()
+        + states_heap_bytes(&base.states)
+        + placements_heap_bytes(&base.placements)
+        + base.render.as_ref().map_or(0, render_heap_bytes)
+        + base.external_inputs.iter().map(String::capacity).sum::<usize>()
+        + base.active_animation_input.capacity()
+        + base.h2_shader.as_ref().map_or(0, String::capacity)
+        + base.fields_at.as_ref().map_or(0, |at| {
+            size_of::<FieldsAt>() + at.hud.as_ref().map_or(0, String::capacity)
+                + at.steps.capacity() * size_of::<(&'static str, usize)>()
+        })
+}
+
+fn read_gen3_hud(tags: &Tags, tag: &TagFile, game: GameId) -> HudDefinition {
     let (mut definition, report) = chud::ChudDefinitionInfo::decode_root(tag.root(), game);
     let mut templated = game == GameId::HaloReach;
     // Reach's kit still holds HUDs saved in Halo 3's layout (the Ghost's and
@@ -908,7 +1078,7 @@ pub fn read_hud_definition(loader: &TagLoader, tag: &TagFile) -> HudDefinition {
         definition = chud::ChudDefinitionInfo::decode_root(tag.root(), GameId::Halo3).0;
         templated = false;
     }
-    let reader = Reader { loader, game, templated };
+    let reader = Reader { tags, templated };
     let collections = definition
         .widget_collections
         .iter()

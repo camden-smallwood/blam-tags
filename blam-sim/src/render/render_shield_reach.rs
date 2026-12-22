@@ -1,21 +1,26 @@
-//! The shield impact Reach and Halo 4 share: a `shield_impact` tag's
-//! settings, the constants `c_render_shield::render_object_internal` submits
-//! from them each frame, which damage section's impact an object takes, and
-//! which parts draw it. See `docs/reach-preview-research/shield.md`.
+//! The shield over an object: a `shield_impact` tag of Halo 3, ODST, Reach,
+//! Halo 4 or Halo 2 Anniversary as the game leaves it after its load step,
+//! the constants `c_render_shield::render_object_internal` submits from it at
+//! one moment, which damage section's tag an object takes, and which parts of
+//! its model draw it. What Halo 4 has of its own is in
+//! [`render_shield_halo4`](crate::render::render_shield_halo4).
 
-use crate::tag_files::tag_loader::TagLoader;
+use std::sync::{Arc, LazyLock};
 
-use blam_tags::{TagFile, TagStruct};
-
-use crate::tag_files::tag_fields::elements;
-use crate::tag_files::tag_fields::has_flag;
-use crate::math::random_math::hashed_real;
-use crate::objects::object_functions::FunctionValues;
-use crate::render_methods::render_method_types::Gen3Texture;
-use crate::bitmaps::bitmap_images::Sampler;
+use blam_tags::game::GameId;
 use blam_tags::render_method::{BitmapAddressMode, BitmapFilterMode};
+use blam_tags::{BlobFunction, FunctionType, TagFunction, TagLoadError, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
+
+use crate::bitmaps::bitmap_images::Sampler;
+use crate::effects::tag_image::TagImage;
 use crate::math::function_definitions::NamedFunction;
-use blam_tags::bitmap::SamplerKind;
+use crate::math::random_math::hashed_real;
+use crate::objects::object_functions::{FunctionName, FunctionsAt};
+use crate::objects::object_states::ObjectState;
+use crate::objects::placed_state::Life;
+use crate::render::render_shield_halo4;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
 /// `shield_impact` `flags`.
 const PROCEDURAL_UV: &str = "use procedural uv generation";
@@ -25,31 +30,33 @@ const RENDER_ALWAYS: &str = "render always";
 /// (`(*(_WORD *)params & 8) == 0`).
 const NOT_THIRD_PERSON: &str = "dont render third person";
 /// `render_object_internal`'s gate (0x82790E30): it sets the pass up and
-/// draws only when the brightest channel of the edge glow, plasma centre
-/// and plasma edge colours passes this.
+/// draws only when the brightest channel of the edge glow, plasma center
+/// and plasma edge colors passes this.
 const SHOWN_COLOR: f32 = 1e-4;
-/// The scale `render_object_internal` (the 360's 0x82790E30) puts on the
-/// hit colour of a cached impact: `scale_real_rgb_color(.., flt_852145D0)`,
-/// 4.0 in the 360 build (REACH-FX-AUDIT's read).
+/// The scale `render_object_internal` (the 360's 0x82790E30, Reach's Sapien
+/// 0x140B9C110) puts on the hit color of a cached impact:
+/// `scale_real_rgb_color(.., flt_852145D0)`. Halo 4 takes its tag's `Hit
+/// Intensity` instead.
 const HIT_COLOR_SCALE: f32 = 4.0;
 /// `s_shield_parameters::postprocess`'s floor under a range it divides by.
 const SMALLEST: f32 = 1e-4;
+/// Halo 3's and ODST's `shield_impact` of a model that names none of its own.
+const GLOBAL_SHIELD_IMPACT: &str = "globals\\global_shield_impact_settings";
+
+/// The object functions behind a shield: its damage, 0 to 1, and its
+/// overshield, 0 to 5.
+const SHIELD_DAMAGE: &str = "current_shield_damage";
+const OVERSHIELD: &str = "object_overshield_amount";
 
 /// The vertex stage's two noise maps, which the source names as the pixel
 /// stage's but the game binds the oscillation textures to.
-pub const OSCILLATION: [&str; 2] = [
-    "ReachShieldOscillation_texture1",
-    "ReachShieldOscillation_texture2",
-];
-pub const PLASMA: [&str; 2] = [
-    "GlobalTexture_shield_impact_noise_texture1",
-    "GlobalTexture_shield_impact_noise_texture2",
-];
+pub const OSCILLATION: [&str; 2] = ["ReachShieldOscillation_texture1", "ReachShieldOscillation_texture2"];
+pub const PLASMA: [&str; 2] = ["GlobalTexture_shield_impact_noise_texture1", "GlobalTexture_shield_impact_noise_texture2"];
 
-/// The sampler every gen3 shield pass sets on its noise maps (SH-GAME):
-/// wrapped, `_sampler_filter_bilinear` (linear within a level, the nearest
-/// level, no blend between levels: D3D11 `MIN_MAG_LINEAR_MIP_POINT`), no
-/// LOD clamp, no bias.
+/// The sampler every gen3 shield pass sets on its noise maps: wrapped,
+/// `_sampler_filter_bilinear` (linear within a level, the nearest level, no
+/// blend between levels: D3D11 `MIN_MAG_LINEAR_MIP_POINT`), no LOD clamp, no
+/// bias, over the bitmap's own stored levels.
 /// - Halo 3 / ODST: `c_object_renderer::render_shield_impact_mesh_part`
 ///   (Ares `render/render_objects.cpp`, MCC 0x1806E43C0) sets samplers 0
 ///   and 1 to wrap and `_sampler_filter_bilinear`; Ares'
@@ -66,25 +73,12 @@ pub const PLASMA: [&str; 2] = [
 ///   (0x141B87880) gives 2 `0x14` too.
 pub const NOISE_SAMPLER: Sampler = Sampler {
     address: [BitmapAddressMode::Wrap; 2],
+    address_w: BitmapAddressMode::Wrap,
     filter: BitmapFilterMode::Bilinear,
     mips: [None; 2],
 };
 
-/// A shield noise map as the game makes and samples it (SH-GAME): the
-/// bitmap's own texture (`read_gen3_bitmap`: its format's texels and its
-/// stored levels, never a generated chain; `c_rasterizer_texture_ref::
-/// allocate_2d_texture` creates `mipmap count + 1` levels, Ares MCC
-/// 0x1806D7DA0, Reach X360 0x826ACBB0, Halo 4 X360 0x83B00698) under
-/// [`NOISE_SAMPLER`]. Both renderers take these levels and this sampler
-/// from the [`Gen3Texture`]: the GL preview through `upload_image_linear`,
-/// the wgpu one through `gen3_texture` / `bound_texture`. Before, the GL
-/// preview built the chain with `glGenerateMipmap` and wgpu with
-/// `mip_below`, both sampled trilinear: the plasma's `pow(1 − |n1 − n2|,
-/// ≤60)` turned the two chains' rounding into whole steps.
-pub fn noise_texture(reader: &TagLoader, bitmap: &str, uniform: &str) -> Option<Gen3Texture> {
-    let (image, texels, mips) = reader.read_gen3_bitmap(bitmap, 0, SamplerKind::Texture2D)?;
-    Some(Gen3Texture::sampled(uniform, image, texels, mips, Some(NOISE_SAMPLER)))
-}
+// ---------------------------------------------------------------- functions
 
 /// A `shield_impact` function: `shield_color_function_struct` and
 /// `shield_scalar_function_struct`.
@@ -99,117 +93,302 @@ impl std::ops::Deref for ShieldChannel {
     }
 }
 
-impl ShieldChannel {
-    fn read(root: TagStruct<'_>, name: &str) -> Option<Self> {
-        NamedFunction::read(root, name).map(Self)
-    }
-
-    /// `eval_string_id`: what `render_object_internal` knows by name, then
-    /// the object's own functions.
-    pub fn lookup(name: &str, state: &ShieldState<'_>) -> Option<f32> {
-        Some(match name {
-            "" => return None,
-            "recent_shield_damage" => state.recent,
-            "current_shield_damage" => state.current,
-            "shield_intensity" => state.intensity,
-            "render_time" => state.time,
-            "event_time" => state.event_time,
-            "shield_vitality" if state.vitality.is_some() => state.vitality?,
-            other => state
-                .values
-                .and_then(|values| values.get(other))
-                .copied()
-                .unwrap_or(0.0),
-        })
-    }
-
-    /// `eval_scalar_function`'s input and range: time, and a fresh random
-    /// number on every call, when none is named.
-    fn sample(&self, state: &ShieldState<'_>, salt: u32) -> (f32, f32) {
-        self.sample_at(state, salt, state.time)
-    }
-
-    /// [`Self::sample`] with `input` for an unnamed input:
-    /// `eval_scalar_function` (0x827918E0) hands `eval_string_id` its
-    /// caller's value, the render time for every function but the hit's,
-    /// which takes the impact's age.
-    fn sample_at(&self, state: &ShieldState<'_>, salt: u32, input: f32) -> (f32, f32) {
-        let input = Self::lookup(&self.input, state).unwrap_or(input);
-        let range =
-            Self::lookup(&self.range, state).unwrap_or_else(|| hashed_real(state.time, salt));
-        (input, range)
-    }
-
-    fn scalar(&self, state: &ShieldState<'_>, salt: u32) -> f32 {
-        let (input, range) = self.sample(state, salt);
-        self.function.evaluate(input, range)
-    }
-
-    fn color(&self, state: &ShieldState<'_>, salt: u32) -> [f32; 3] {
-        let (input, range) = self.sample(state, salt);
-        let color = self.function.evaluate_color(input, range);
-        [color.red, color.green, color.blue]
-    }
+/// What `render_object_internal` knows by name before it asks the object.
+struct ShieldNames {
+    recent_damage: FunctionName,
+    current_damage: FunctionName,
+    intensity: FunctionName,
+    render_time: FunctionName,
+    event_time: FunctionName,
+    vitality: FunctionName,
+    object_overshield: FunctionName,
 }
 
+static NAMES: LazyLock<ShieldNames> = LazyLock::new(|| ShieldNames {
+    recent_damage: FunctionName::of("recent_shield_damage"),
+    current_damage: FunctionName::of(SHIELD_DAMAGE),
+    intensity: FunctionName::of("shield_intensity"),
+    render_time: FunctionName::of("render_time"),
+    event_time: FunctionName::of("event_time"),
+    vitality: FunctionName::of("shield_vitality"),
+    object_overshield: FunctionName::of(OVERSHIELD),
+});
+
 /// What `render_object_internal` reads its functions against.
-pub struct ShieldState<'a> {
+struct ShieldMoment<'a> {
     /// `state[1]`, the recent impact.
     recent: f32,
     /// `state[2]`, the current impact.
     current: f32,
     /// `state[3]`.
-    pub intensity: f32,
-    time: f32,
-    values: Option<&'a FunctionValues>,
-    /// `shield_vitality`, when the caller answers it rather than the object.
-    vitality: Option<f32>,
-    /// `state[6]`, `event_time`: 0 for the object's own shield
-    /// (`render_object_callback` passes 0), the event's age fraction for an
-    /// effect's (`render_effect_object_callback`).
+    intensity: f32,
+    /// `shield_vitality`: the vitality of the object's shield section for its
+    /// own shield, what the effect says for an effect's.
+    vitality: f32,
+    /// `state[6]`: 0 for the object's own shield (`render_object_callback`
+    /// passes 0), the event's age for an effect's
+    /// (`render_effect_object_callback`).
     event_time: f32,
+    time: f32,
+    functions: FunctionsAt<'a>,
 }
 
-impl ShieldState<'_> {
-    /// The same, with `shield_vitality` read as `vitality` whatever the
-    /// object's functions say.
-    pub fn with_vitality(self, vitality: f32) -> Self {
-        Self {
-            vitality: Some(vitality),
-            ..self
+impl ShieldMoment<'_> {
+    /// `eval_string_id`: what the draw knows by name, then the object's own
+    /// functions. `None`: no name.
+    fn by_name(&self, name: FunctionName) -> Option<f32> {
+        if name.is_none() {
+            return None;
         }
+        let known = &*NAMES;
+        Some(if name == known.recent_damage {
+            self.recent
+        } else if name == known.current_damage {
+            self.current
+        } else if name == known.intensity {
+            self.intensity
+        } else if name == known.render_time {
+            self.time
+        } else if name == known.event_time {
+            self.event_time
+        } else if name == known.vitality {
+            self.vitality
+        } else {
+            self.functions.get(name).or_zero()
+        })
     }
 }
 
-/// A `shield_impact` as `s_shield_parameters::postprocess` leaves it.
-#[derive(Debug)]
-pub struct ShieldSettings {
+impl ShieldChannel {
+    pub(super) fn read(root: TagStruct<'_>, name: &str) -> Option<Self> {
+        NamedFunction::read(root, name).map(Self)
+    }
+
+    /// `function` under the names the tag has at `name`.
+    pub(super) fn replaced(root: &TagStruct<'_>, name: &str, function: TagFunction) -> Self {
+        let named = |field: &str| root.descend(name).map_or(FunctionName::NONE, |holder| FunctionName::of(holder.string_id(field)));
+        Self(NamedFunction { input: named("Input Variable"), range: named("Range Variable"), function: Arc::new(function) })
+    }
+
+    /// `eval_scalar_function`'s input and range (0x827918E0). `unnamed`: the
+    /// input when none is named, the render time for every function but the
+    /// hit's, which take the impact's age. An unnamed range is a fresh random
+    /// number on every call, here one of `salt` and the time.
+    fn sample(&self, moment: &ShieldMoment<'_>, salt: u32, unnamed: f32) -> (f32, f32) {
+        let input = moment.by_name(self.input).unwrap_or(unnamed);
+        let range = moment.by_name(self.range).unwrap_or_else(|| hashed_real(moment.time, salt));
+        (input, range)
+    }
+
+    fn scalar(&self, moment: &ShieldMoment<'_>, salt: u32, unnamed: f32) -> f32 {
+        let (input, range) = self.sample(moment, salt, unnamed);
+        self.function.evaluate(input, range)
+    }
+
+    fn color(&self, moment: &ShieldMoment<'_>, salt: u32, unnamed: f32) -> [f32; 3] {
+        let (input, range) = self.sample(moment, salt, unnamed);
+        let color = self.function.evaluate_color(input, range);
+        [color.red, color.green, color.blue]
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.function.to_bytes().len()
+    }
+}
+
+// ---------------------------------------------------------------- the constants
+
+/// The 13 constants of a Reach, Halo 4 or Halo 2 Anniversary shield draw, in
+/// the order of [`Self::NAMES`]: a material looks the names up once when it is
+/// built, a frame writes by index.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShieldValues(pub [[f32; 4]; 13]);
+
+/// Where [`ShieldValues`] keeps what is read back.
+const EDGE_GLOW: usize = 1;
+const PLASMA_COLOR: usize = 2;
+const PLASMA_EDGE_COLOR: usize = 3;
+const IMPACT_PARAMS: usize = 11;
+const IMPACT_COLOR: usize = 12;
+
+impl ShieldValues {
+    pub const NAMES: [&'static str; 13] = [
+        "plasma_offsets",
+        "edge_glow",
+        "plasma_color",
+        "plasma_edge_color",
+        "edge_scales",
+        "edge_offsets",
+        "plasma_scales",
+        "depth_fade_params",
+        "depth_constants",
+        "vertex_params",
+        "vertex_params2",
+        "impact0_params",
+        "impact0_color",
+    ];
+
+    /// `render_object_internal`'s draw gate ([`SHOWN_COLOR`]): the brightest
+    /// channel of the edge glow, the plasma center and the plasma edge color
+    /// (`plasma_edge_color` holds the edge less the center, so the edge is the
+    /// two summed back).
+    pub fn glows(&self) -> bool {
+        let (edge, plasma, edge_less) = (self.0[EDGE_GLOW], self.0[PLASMA_COLOR], self.0[PLASMA_EDGE_COLOR]);
+        let brightest = (0..3).map(|c| edge[c].max(plasma[c]).max(edge_less[c] + plasma[c])).fold(f32::MIN, f32::max);
+        brightest > SHOWN_COLOR
+    }
+}
+
+/// The constants of Halo 3's and ODST's `shield_impact.hlsl`, which hold still
+/// as long as the tag does, in the order of [`Self::NAMES`]. What moves in that
+/// shader is [`shield_quantities`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Halo3ShieldImpact(pub [[f32; 4]; 11]);
+
+impl Halo3ShieldImpact {
+    pub const NAMES: [&'static str; 11] = [
+        "extrusion_distance",
+        "texture_quantities",
+        "shield_impact_edge_fade",
+        "plasma1_settings",
+        "plasma2_settings",
+        "overshield_color1",
+        "overshield_color2",
+        "overshield_ambient_color",
+        "shield_impact_color1",
+        "shield_impact_color2",
+        "shield_impact_ambient_color",
+    ];
+
+    /// As `render_object_shield_impact` submits them.
+    fn read(root: &TagStruct<'_>) -> Self {
+        let real = |name: &str| root.real(name);
+        let tinted = |color: &str, intensity: &str| {
+            let ([red, green, blue], intensity) = (root.rgb(color), real(intensity));
+            [red * intensity, green * intensity, blue * intensity, 0.0]
+        };
+        let plasma = |sharpness: &str, scale: &str, threshold: &str| [real(sharpness), real(scale), real(threshold), 0.0];
+        // ODST's second noise may have a scale of its own.
+        let secondary = if root.has_flag("flags", "use secondary (non-uniform) texture scale") { "Secondary texture scale" } else { "Texture Scale" };
+        Self([
+            [real("Extrusion Distance"); 4],
+            [real("Texture Scale"), real("Scroll Speed"), real(secondary), 0.0],
+            [real("Edge Fade"); 4],
+            plasma("Plasma Sharpness 1", "Plasma Scale 1", "Plasma Threshold 1"),
+            plasma("Plasma Sharpness 2", "Plasma Scale 2", "Plasma Threshold 2"),
+            tinted("Overshield Color 1", "Overshield Intensity 1"),
+            tinted("Overshield Color 2", "Overshield Intensity 2"),
+            tinted("Overshield Ambient Color", "Overshield Ambient Intensity"),
+            tinted("Impact Color 1", "Impact Intensity 1"),
+            tinted("Impact Color 2", "Impact Intensity 2"),
+            tinted("Impact Ambient Color", "Impact Ambient Intensity 2"),
+        ])
+    }
+}
+
+// ---------------------------------------------------------------- the form
+
+/// One `shield_impact` tag after its load step (Reach 0x14064CF80, Halo 4
+/// 0x1406E81A0, Halo 2 Anniversary 0x1406E6890; Halo 3 and ODST write
+/// nothing).
+#[derive(Debug, Clone)]
+pub struct ShieldImpactDefinition {
+    pub tag: TagReference,
+    /// The version the tag is stored in; everything below is of the newest.
+    pub version: u8,
     pub procedural: bool,
-    render_always: bool,
-    /// Not `dont render third person` ([`NOT_THIRD_PERSON`]).
-    third_person: bool,
+    pub render_always: bool,
+    /// Not `dont render third person`: an effect may submit it there.
+    pub third_person: bool,
     /// `1 / max(Hit Time, 1e-4)`, as `postprocess` (0x833B17A0) leaves
     /// `+0x164`.
     pub inverse_hit_time: f32,
-    hit_color: Option<ShieldChannel>,
-    hit_radius: Option<ShieldChannel>,
-    recent_intensity: f32,
-    current_intensity: f32,
-    scroll_speed: f32,
-    oscillation_tiling: f32,
-    oscillation_scroll: f32,
+    pub hit_color: Option<ShieldChannel>,
+    pub hit_radius: Option<ShieldChannel>,
+    /// Halo 4's and Halo 2 Anniversary's scale of `hit_color`. `None`: the
+    /// game's constant 4.
+    pub hit_intensity: Option<ShieldChannel>,
+    pub recent_intensity: f32,
+    pub current_intensity: f32,
+    pub scroll_speed: f32,
+    pub oscillation_tiling: f32,
+    pub oscillation_scroll: f32,
     pub edge_scales: [f32; 4],
     pub edge_offsets: [f32; 4],
     pub plasma_scales: [f32; 4],
     pub depth_fade_params: [f32; 4],
     /// The procedural pass's single fade, in `depth_constants.w`.
-    inverse_depth_fade: f32,
-    edge_glow: Option<(ShieldChannel, ShieldChannel)>,
-    plasma_center: Option<(ShieldChannel, ShieldChannel)>,
-    plasma_edge: Option<(ShieldChannel, ShieldChannel)>,
-    extrusion: Option<ShieldChannel>,
-    oscillation_amplitude: Option<ShieldChannel>,
-    pub textures: Vec<Gen3Texture>,
+    pub inverse_depth_fade: f32,
+    pub edge_glow: Option<(ShieldChannel, ShieldChannel)>,
+    pub plasma_center: Option<(ShieldChannel, ShieldChannel)>,
+    pub plasma_edge: Option<(ShieldChannel, ShieldChannel)>,
+    pub extrusion: Option<ShieldChannel>,
+    pub oscillation_amplitude: Option<ShieldChannel>,
+    /// Halo 3's and ODST's constants; the functions above are Reach's and
+    /// later games', and empty there. `None` in every other game.
+    pub halo3: Option<Halo3ShieldImpact>,
+    /// The shader's name for it, the picture, how it is sampled. Halo 3's two
+    /// noise maps, Reach's oscillation and plasma pairs.
+    pub textures: Vec<(&'static str, TagImage, Sampler)>,
+}
+
+/// Whose `shield_impact` a tag is: three layouts under one group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShieldLayout {
+    Halo3,
+    Reach,
+    Halo4,
+}
+
+impl ShieldLayout {
+    fn of(game: Option<GameId>) -> Option<Self> {
+        match game? {
+            GameId::Halo3 | GameId::Halo3Odst => Some(Self::Halo3),
+            GameId::HaloReach | GameId::CampaignEvolved => Some(Self::Reach),
+            GameId::Halo4 | GameId::Halo2Amp => Some(Self::Halo4),
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo5 => None,
+        }
+    }
+}
+
+impl RuntimeTag for ShieldImpactDefinition {
+    type Params = ();
+    const LAYER: u8 = layer::EFFECT_PART;
+
+    fn build(cx: &BuildContext<'_>, _params: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        let root = tag.root();
+        let own = TagReference { group: Some(cx.key().group), path: cx.key().name.as_str().to_owned() };
+        match ShieldLayout::of(cx.game()) {
+            Some(ShieldLayout::Halo3) => Ok(Self::of_halo3(own, &root)),
+            Some(layout @ (ShieldLayout::Reach | ShieldLayout::Halo4)) => Ok(shield_impact_postprocess(own, &root, layout)),
+            None => Err(TagLoadError::NotUsable { file: format!("{}.shield_impact", own.path), why: "the game has no shield impact".into() }),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let pairs = [&self.edge_glow, &self.plasma_center, &self.plasma_edge].into_iter().flatten().flat_map(|(color, intensity)| [color, intensity]);
+        let single = [&self.hit_color, &self.hit_radius, &self.hit_intensity, &self.extrusion, &self.oscillation_amplitude].into_iter().flatten();
+        let names: usize = self.textures.iter().map(|(_, image, _)| image.bitmap.path.len()).sum();
+        pairs.chain(single).map(ShieldChannel::heap_bytes).sum::<usize>()
+            + names
+            + self.tag.path.len()
+            + self.textures.capacity() * size_of::<(&'static str, TagImage, Sampler)>()
+    }
+}
+
+/// The noise maps of `fields` that are set, each under the shader's name for
+/// it. An empty one leaves its sampler to the placeholder, as other unbound
+/// maps are.
+fn noise_maps(root: &TagStruct<'_>, fields: &[(&str, &'static str)]) -> Vec<(&'static str, TagImage, Sampler)> {
+    fields
+        .iter()
+        .filter_map(|&(field, name)| {
+            let bitmap = root.reference(field)?;
+            let bitmap = TagReference { group: Some(bitmap.group), path: bitmap.name.to_owned() };
+            Some((name, TagImage { bitmap, image: 0 }, NOISE_SAMPLER))
+        })
+        .collect()
 }
 
 /// The edge radii as `postprocess` turns them into scales and offsets: each
@@ -219,265 +398,389 @@ fn edge_lines(outer: f32, center: f32, inner: f32) -> ([f32; 2], [f32; 2]) {
     ([1.0 / (c - o), 1.0 / (c - i)], [-o / (c - o), -i / (c - i)])
 }
 
-impl ShieldSettings {
-    pub fn read(reader: &TagLoader, path: &str) -> Option<Self> {
-        let tag = reader.load(path, "shield_impact", *b"shit").ok()?;
-        let root = tag.root();
-        let real = |name: &str| root.read_real(name).unwrap_or(0.0);
-        let flagged = |wanted: &str| has_flag(root, "flags", wanted);
-        let ([outer, inner], [outer_offset, inner_offset]) = edge_lines(
-            real("Outer Fade Radius"),
-            real("Center Radius"),
-            real("Inner Fade Radius"),
-        );
-        let ([plasma_outer, plasma_inner], [plasma_outer_offset, plasma_inner_offset]) = edge_lines(
-            real("Plasma Outer Fade Radius"),
-            real("Plasma Center Radius"),
-            real("Plasma Inner Fade Radius"),
-        );
-        let tiling = real("Tiling Scale");
-        let (edge_sharpness, center_sharpness) = (real("Edge Sharpness"), real("Center Sharpness"));
-        let inverse_depth_fade = 1.0 / real("Depth Fade Range").max(SMALLEST);
-        let inverse_plasma_fade = 1.0 / real("Plasma Depth Fade Range").max(SMALLEST);
-        let pair = |color: &str, intensity: &str| {
-            Some((
-                ShieldChannel::read(root, color)?,
-                ShieldChannel::read(root, intensity)?,
-            ))
-        };
-        let mut textures = Vec::new();
-        for (field, uniform) in [
-            ("Plasma Noise Texture 0", PLASMA[0]),
-            ("Plasma Noise Texture 1", PLASMA[1]),
-            ("Oscillation Texture 0", OSCILLATION[0]),
-            ("Oscillation Texture 1", OSCILLATION[1]),
-        ] {
-            let Some(bitmap) = root
-                .read_tag_ref_path(field)
-                .filter(|bitmap| !bitmap.is_empty())
-            else {
-                continue;
-            };
-            if let Some(texture) = noise_texture(reader, &bitmap, uniform) {
-                textures.push(texture);
-            }
+/// The numbers of a tag that its load step may write over, as stored.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ShieldNumbers {
+    recent_intensity: f32,
+    current_intensity: f32,
+    /// Outer, center, inner.
+    radii: [f32; 3],
+    plasma_radii: [f32; 3],
+    depth_fade: f32,
+    plasma_depth_fade: f32,
+    tiling: f32,
+    scroll_speed: f32,
+    edge_sharpness: f32,
+    center_sharpness: f32,
+    oscillation_tiling: f32,
+    oscillation_scroll: f32,
+    hit_time: f32,
+}
+
+impl ShieldNumbers {
+    /// What the load step writes into a tag of version 0 or 1 (Halo 4
+    /// 0x1406E84A0, Reach 0x14064D220, the same numbers).
+    const OF_THE_FIRST_VERSIONS: Self = Self {
+        recent_intensity: 0.4,
+        current_intensity: 0.6,
+        radii: [1.0, 0.5, 0.1],
+        plasma_radii: [1.0, 0.5, 0.1],
+        depth_fade: 0.6,
+        plasma_depth_fade: 0.6,
+        tiling: 1.0,
+        scroll_speed: 0.5,
+        edge_sharpness: 4.0,
+        center_sharpness: 80.0,
+        oscillation_tiling: 2.0,
+        oscillation_scroll: 0.1,
+        hit_time: 1.0,
+    };
+
+    fn read(root: &TagStruct<'_>) -> Self {
+        Self {
+            recent_intensity: root.real("Recent Damage Intensity"),
+            current_intensity: root.real("Current Damage Intensity"),
+            radii: [root.real("Outer Fade Radius"), root.real("Center Radius"), root.real("Inner Fade Radius")],
+            plasma_radii: [root.real("Plasma Outer Fade Radius"), root.real("Plasma Center Radius"), root.real("Plasma Inner Fade Radius")],
+            depth_fade: root.real("Depth Fade Range"),
+            plasma_depth_fade: root.real("Plasma Depth Fade Range"),
+            tiling: root.real("Tiling Scale"),
+            scroll_speed: root.real("Scroll Speed"),
+            edge_sharpness: root.real("Edge Sharpness"),
+            center_sharpness: root.real("Center Sharpness"),
+            oscillation_tiling: root.real("Oscillation Tiling Scale"),
+            oscillation_scroll: root.real("Oscillation Scroll Speed"),
+            hit_time: root.real("Hit Time"),
         }
-        Some(Self {
-            procedural: flagged(PROCEDURAL_UV),
-            render_always: flagged(RENDER_ALWAYS),
-            third_person: !flagged(NOT_THIRD_PERSON),
-            inverse_hit_time: 1.0 / real("Hit Time").max(SMALLEST),
-            hit_color: ShieldChannel::read(root, "Hit Color"),
-            hit_radius: ShieldChannel::read(root, "Hit Radius"),
-            recent_intensity: real("Recent Damage Intensity"),
-            current_intensity: real("Current Damage Intensity"),
-            scroll_speed: real("Scroll Speed"),
-            oscillation_tiling: real("Oscillation Tiling Scale"),
-            oscillation_scroll: real("Oscillation Scroll Speed"),
-            edge_scales: [outer, inner, plasma_outer, plasma_inner],
-            edge_offsets: [
-                outer_offset,
-                inner_offset,
-                plasma_outer_offset,
-                plasma_inner_offset,
+    }
+
+    /// These of a tag of `version` brought up to version 4. A version below 0
+    /// is left as it is.
+    fn upgraded(mut self, version: i64) -> Self {
+        if (0..=1).contains(&version) {
+            self = Self::OF_THE_FIRST_VERSIONS;
+        }
+        if (0..=2).contains(&version) {
+            self.plasma_radii = self.radii;
+        }
+        if (0..=3).contains(&version) {
+            self.plasma_depth_fade = self.depth_fade;
+        }
+        self
+    }
+}
+
+/// A function from `from` at 0 to `to` at 1, as the load step makes them.
+fn ramp(from: f32, to: f32) -> TagFunction {
+    let mut function = BlobFunction::new(FunctionType::Linear);
+    function.set_clamp_range(from, to);
+    function.into()
+}
+
+/// `shield_impact`'s load step (Reach 0x14064CF80, Halo 4 0x1406E81A0, Halo 2
+/// Anniversary 0x1406E6890) over the stored tag: brought up to the newest
+/// version, then the ranges and radii turned into what the shader multiplies
+/// with.
+fn shield_impact_postprocess(tag: TagReference, root: &TagStruct<'_>, layout: ShieldLayout) -> ShieldImpactDefinition {
+    let version = root.int("version");
+    // Versions 0 and 1 keep nothing of the tag but the names its functions
+    // read. (Their noise maps are written with the group code of
+    // `shield_impact`, under which no such tag exists, so they have none.)
+    let first = (0..=1).contains(&version);
+    let numbers = ShieldNumbers::read(root).upgraded(version);
+    let flagged = |option: &str| !first && root.has_flag("flags", option);
+    let channel = |name: &str, first_versions: fn() -> TagFunction| {
+        if first { Some(ShieldChannel::replaced(root, name, first_versions())) } else { ShieldChannel::read(*root, name) }
+    };
+    let blue = || TagFunction::from(BlobFunction::new_constant_color(0x19_4CFF));
+
+    let ([outer, inner], [outer_offset, inner_offset]) = edge_lines(numbers.radii[0], numbers.radii[1], numbers.radii[2]);
+    let ([plasma_outer, plasma_inner], [plasma_outer_offset, plasma_inner_offset]) =
+        edge_lines(numbers.plasma_radii[0], numbers.plasma_radii[1], numbers.plasma_radii[2]);
+    let inverse_depth_fade = 1.0 / numbers.depth_fade.max(SMALLEST);
+    let inverse_plasma_fade = 1.0 / numbers.plasma_depth_fade.max(SMALLEST);
+    let names = match layout {
+        ShieldLayout::Halo3 | ShieldLayout::Reach => [PLASMA[0], PLASMA[1], OSCILLATION[0], OSCILLATION[1]],
+        ShieldLayout::Halo4 => render_shield_halo4::TEXTURES,
+    };
+    let textures = if first {
+        Vec::new()
+    } else {
+        noise_maps(
+            root,
+            &[
+                ("Plasma Noise Texture 0", names[0]),
+                ("Plasma Noise Texture 1", names[1]),
+                ("Oscillation Texture 0", names[2]),
+                ("Oscillation Texture 1", names[3]),
             ],
-            plasma_scales: [
-                tiling,
-                tiling,
-                edge_sharpness - center_sharpness,
-                center_sharpness,
-            ],
-            depth_fade_params: [inverse_depth_fade, inverse_plasma_fade, 0.0, 0.0],
-            inverse_depth_fade,
-            edge_glow: pair("Edge Glow Color", "Edge Glow Intensity"),
-            plasma_center: pair("Plasma Center Color", "Plasma Center Intensity"),
-            plasma_edge: pair("Plasma Edge Color", "Plasma Edge Intensity"),
-            extrusion: ShieldChannel::read(root, "Extrusion Amount"),
-            oscillation_amplitude: ShieldChannel::read(root, "Oscillation Amplitude"),
-            textures,
-        })
+        )
+    };
+    ShieldImpactDefinition {
+        tag,
+        version: u8::try_from(version).unwrap_or(0),
+        // Halo 4's flags no longer have the option.
+        procedural: match layout {
+            ShieldLayout::Halo3 | ShieldLayout::Reach => flagged(PROCEDURAL_UV),
+            ShieldLayout::Halo4 => false,
+        },
+        render_always: flagged(RENDER_ALWAYS),
+        third_person: !flagged(NOT_THIRD_PERSON),
+        inverse_hit_time: 1.0 / numbers.hit_time.max(SMALLEST),
+        hit_color: channel("Hit Color", || BlobFunction::new_constant_color(0xFF_194C).into()),
+        hit_radius: channel("Hit Radius", || ramp(0.05, 0.2)),
+        hit_intensity: match layout {
+            ShieldLayout::Halo3 | ShieldLayout::Reach => None,
+            ShieldLayout::Halo4 => render_shield_halo4::hit_intensity(root, version),
+        },
+        recent_intensity: numbers.recent_intensity,
+        current_intensity: numbers.current_intensity,
+        scroll_speed: numbers.scroll_speed,
+        oscillation_tiling: numbers.oscillation_tiling,
+        oscillation_scroll: numbers.oscillation_scroll,
+        edge_scales: [outer, inner, plasma_outer, plasma_inner],
+        edge_offsets: [outer_offset, inner_offset, plasma_outer_offset, plasma_inner_offset],
+        plasma_scales: [numbers.tiling, numbers.tiling, numbers.edge_sharpness - numbers.center_sharpness, numbers.center_sharpness],
+        depth_fade_params: [inverse_depth_fade, inverse_plasma_fade, 0.0, 0.0],
+        inverse_depth_fade,
+        edge_glow: channel("Edge Glow Color", blue).zip(channel("Edge Glow Intensity", || ramp(0.0, 0.7))),
+        plasma_center: channel("Plasma Center Color", blue).zip(channel("Plasma Center Intensity", || ramp(0.0, 0.07))),
+        plasma_edge: channel("Plasma Edge Color", blue).zip(channel("Plasma Edge Intensity", || ramp(0.0, 2.5))),
+        extrusion: channel("Extrusion Amount", || ramp(0.015, 0.04)),
+        oscillation_amplitude: channel("Oscillation Amplitude", || ramp(0.0, 0.1)),
+        halo3: None,
+        textures,
     }
+}
 
-    /// `object_get_active_shield_render_parameters`: shown while the shield
-    /// has taken damage, or always if it says so.
-    pub fn showing(&self, damage: f32) -> bool {
-        damage > 0.0 || self.render_always
-    }
-
-    /// The state `render_object_internal` decompresses, at the moment of an
-    /// impact of `damage`: recent and current alike.
-    pub fn state<'a>(
-        &self,
-        damage: f32,
-        time: f32,
-        values: Option<&'a FunctionValues>,
-    ) -> ShieldState<'a> {
-        let intensity = self.recent_intensity * damage + self.current_intensity * damage;
-        ShieldState {
-            recent: damage,
-            current: damage,
-            intensity,
-            time,
-            values,
-            vitality: None,
-            event_time: 0.0,
+impl ShieldImpactDefinition {
+    /// Halo 3's and ODST's tag: constants, no functions, no versions.
+    fn of_halo3(tag: TagReference, root: &TagStruct<'_>) -> Self {
+        Self {
+            tag,
+            version: 0,
+            // ODST's option; Halo 3's tag has no flags.
+            procedural: root.has_flag("flags", PROCEDURAL_UV),
+            render_always: false,
+            third_person: true,
+            inverse_hit_time: 0.0,
+            hit_color: None,
+            hit_radius: None,
+            hit_intensity: None,
+            recent_intensity: 0.0,
+            current_intensity: 0.0,
+            scroll_speed: 0.0,
+            oscillation_tiling: 0.0,
+            oscillation_scroll: 0.0,
+            edge_scales: [0.0; 4],
+            edge_offsets: [0.0; 4],
+            plasma_scales: [0.0; 4],
+            depth_fade_params: [0.0; 4],
+            inverse_depth_fade: 0.0,
+            edge_glow: None,
+            plasma_center: None,
+            plasma_edge: None,
+            extrusion: None,
+            oscillation_amplitude: None,
+            halo3: Some(Halo3ShieldImpact::read(root)),
+            textures: noise_maps(
+                root,
+                &[("Shield Impact Noise Texture 1", "shield_impact_noise_texture1"), ("Shield Impact Noise Texture 2", "shield_impact_noise_texture2")],
+            ),
         }
     }
 
-    /// The state an effect's shield part draws with
-    /// (`render_effect_object_callback`, 0x82790CC8, calling
-    /// `render_object_internal` with 1, 1, 1 and the effect object's age):
-    /// recent and current damage 1, so the intensity is the sum of both
-    /// damage intensities, vitality 1, and `event_time` the event's `age`
-    /// fraction (`effects_submit_cheap_attachments`, 0x82EA9570: the event's
-    /// age over its duration).
-    pub fn effect_state<'a>(&self, age: f32, time: f32, values: Option<&'a FunctionValues>) -> ShieldState<'a> {
-        ShieldState {
-            recent: 1.0,
-            current: 1.0,
-            intensity: self.recent_intensity + self.current_intensity,
-            time,
-            values,
-            vitality: Some(1.0),
-            event_time: age,
-        }
-    }
-
-    /// The hit `render_object_internal` puts at a cached impact (the effect
-    /// object's point and age): `impact0_params` the point with the `Hit
-    /// Radius` function's value, `impact0_color` the `Hit Color` function's
-    /// colour (no intensity) times [`HIT_COLOR_SCALE`] with alpha 1, both
-    /// read at `pin(age / Hit Time)` (the unnamed input's value).
-    pub fn effect_impact(&self, state: &ShieldState<'_>, age: f32, point: [f32; 3]) -> [(&'static str, [f32; 4]); 2] {
-        let at = (age * self.inverse_hit_time).clamp(0.0, 1.0);
-        let radius = self.hit_radius.as_ref().map_or(0.0, |channel| {
-            let (input, range) = channel.sample_at(state, 9, at);
-            channel.function.evaluate(input, range)
-        });
-        let color = self.hit_color.as_ref().map_or([0.0; 3], |channel| {
-            let (input, range) = channel.sample_at(state, 8, at);
-            let color = channel.function.evaluate_color(input, range);
-            [color.red, color.green, color.blue].map(|channel| channel * HIT_COLOR_SCALE)
-        });
-        [("impact0_params", [point[0], point[1], point[2], radius]), ("impact0_color", [color[0], color[1], color[2], 1.0])]
-    }
-
-    /// Whether an effect may submit this shield third person
-    /// ([`NOT_THIRD_PERSON`]).
-    pub fn shows_third_person(&self) -> bool {
-        self.third_person
-    }
-
-    /// Every constant the pass reads, but the depth decode, by uniform.
+    /// Every constant the pass reads but the depth decode, with no hit.
     /// `center` is the bounding sphere's, where a shield with no hit puts it.
-    pub fn values(
-        &self,
-        state: &ShieldState<'_>,
-        center: [f32; 3],
-    ) -> ShieldValues {
+    fn values(&self, moment: &ShieldMoment<'_>, center: [f32; 3]) -> ShieldValues {
+        let t = moment.time;
         let tinted = |pair: &Option<(ShieldChannel, ShieldChannel)>, salt: u32| {
             pair.as_ref().map_or([0.0; 3], |(color, intensity)| {
-                let scale = intensity.scalar(state, salt + 1);
-                color.color(state, salt).map(|channel| channel * scale)
+                let scale = intensity.scalar(moment, salt + 1, t);
+                color.color(moment, salt, t).map(|channel| channel * scale)
             })
         };
-        let scalar = |channel: &Option<ShieldChannel>, salt: u32| {
-            channel
-                .as_ref()
-                .map_or(0.0, |channel| channel.scalar(state, salt))
-        };
-        let t = state.time;
+        let scalar = |channel: &Option<ShieldChannel>, salt: u32| channel.as_ref().map_or(0.0, |channel| channel.scalar(moment, salt, t));
         let scroll = t * self.scroll_speed;
         let edge_glow = tinted(&self.edge_glow, 0);
         let plasma = tinted(&self.plasma_center, 2);
         let plasma_edge = tinted(&self.plasma_edge, 4);
         let k = t * self.oscillation_scroll;
-        [
-            (
-                "plasma_offsets",
-                [scroll / 12.0, scroll / 13.0, -scroll / 11.0, scroll / 17.0],
-            ),
-            ("edge_glow", [edge_glow[0], edge_glow[1], edge_glow[2], 1.0]),
-            ("plasma_color", [plasma[0], plasma[1], plasma[2], 1.0]),
-            (
-                "plasma_edge_color",
-                [
-                    plasma_edge[0] - plasma[0],
-                    plasma_edge[1] - plasma[1],
-                    plasma_edge[2] - plasma[2],
-                    1.0,
-                ],
-            ),
-            ("edge_scales", self.edge_scales),
-            ("edge_offsets", self.edge_offsets),
-            ("plasma_scales", self.plasma_scales),
-            ("depth_fade_params", self.depth_fade_params),
-            ("depth_constants", [0.0, 0.0, 0.0, self.inverse_depth_fade]),
-            (
-                "vertex_params",
-                [
-                    scalar(&self.extrusion, 6),
-                    0.0,
-                    scalar(&self.oscillation_amplitude, 7),
-                    self.oscillation_tiling,
-                ],
-            ),
-            ("vertex_params2", [k, k, -1.07 * k, 1.08 * k]),
-            // No hit: the impact sits at the centre, too small to reach anything.
-            (
-                "impact0_params",
-                [center[0], center[1], center[2], SMALLEST],
-            ),
-            ("impact0_color", [0.0; 4]),
-        ]
+        ShieldValues([
+            [scroll / 12.0, scroll / 13.0, -scroll / 11.0, scroll / 17.0],
+            [edge_glow[0], edge_glow[1], edge_glow[2], 1.0],
+            [plasma[0], plasma[1], plasma[2], 1.0],
+            [plasma_edge[0] - plasma[0], plasma_edge[1] - plasma[1], plasma_edge[2] - plasma[2], 1.0],
+            self.edge_scales,
+            self.edge_offsets,
+            self.plasma_scales,
+            self.depth_fade_params,
+            [0.0, 0.0, 0.0, self.inverse_depth_fade],
+            [scalar(&self.extrusion, 6), 0.0, scalar(&self.oscillation_amplitude, 7), self.oscillation_tiling],
+            [k, k, -1.07 * k, 1.08 * k],
+            // No hit: the impact sits at the center, too small to reach anything.
+            [center[0], center[1], center[2], SMALLEST],
+            [0.0; 4],
+        ])
+    }
+
+    /// The hit `render_object_internal` puts at a cached impact: `impact0_params`
+    /// the point with the `Hit Radius`, `impact0_color` the `Hit Color` times
+    /// its intensity with alpha 1, all read at `pin(age / Hit Time)` (the
+    /// unnamed input's value).
+    fn impact(&self, moment: &ShieldMoment<'_>, age: f32, point: [f32; 3]) -> [[f32; 4]; 2] {
+        let at = (age * self.inverse_hit_time).clamp(0.0, 1.0);
+        let radius = self.hit_radius.as_ref().map_or(0.0, |channel| channel.scalar(moment, 9, at));
+        let intensity = self.hit_intensity.as_ref().map_or(HIT_COLOR_SCALE, |channel| channel.scalar(moment, 10, at));
+        let color = self.hit_color.as_ref().map_or([0.0; 3], |channel| channel.color(moment, 8, at).map(|channel| channel * intensity));
+        [[point[0], point[1], point[2], radius], [color[0], color[1], color[2], 1.0]]
     }
 }
 
-/// The constants [`ShieldSettings::values`] gives a shield pass, by uniform.
-pub type ShieldValues = [(&'static str, [f32; 4]); 13];
+// ---------------------------------------------------------------- at one moment
 
-/// `render_object_internal`'s draw gate ([`SHOWN_COLOR`]): the brightest
-/// channel of the edge glow, the plasma centre and the plasma edge colour
-/// (`plasma_edge_color` holds the edge less the centre, so the edge is the
-/// two summed back).
-pub fn shield_glows(values: &ShieldValues) -> bool {
-    let get = |name: &str| values.iter().find(|(known, _)| *known == name).map_or([0.0; 4], |(_, value)| *value);
-    let (edge, plasma, edge_less) = (get("edge_glow"), get("plasma_color"), get("plasma_edge_color"));
-    let brightest = (0..3).map(|c| edge[c].max(plasma[c]).max(edge_less[c] + plasma[c])).fold(f32::MIN, f32::max);
-    brightest > SHOWN_COLOR
+/// The shield damage and overshield bytes Halo 3's `render_object_get_object_values`
+/// (halo3.dll 0x1805757F0; Ares `visibility/visibility_render_objects.cpp`
+/// 485-509) keeps for a render: the damage clamped to a fraction, and
+/// `compress_overshield_amount`'s fifth of the overshield (`render_interface.inl`
+/// 22-29), each times 255 and truncated.
+fn shield_bytes(functions: FunctionsAt<'_>) -> [u8; 2] {
+    let byte = |fraction: f32| (fraction.clamp(0.0, 1.0) * 255.0) as u8;
+    [byte(functions.get(NAMES.current_damage).or_zero()), byte(functions.get(NAMES.object_overshield).or_zero() / 5.0)]
 }
 
-/// `object_get_active_shield_render_parameters`' choice of `shield_impact`,
-/// third person: from the last damage section back, the first that is a
-/// shield with something to render and is live at rest (not `starts
-/// inactive`). A section with an empty `rendering` takes the model's own
-/// override, as `model_postprocess_build_damage_new` fills it.
-pub fn shield_impact_path(model: &TagFile) -> Option<String> {
-    let root = model.root();
-    let info = root.descend("damage info")?;
-    if info.read_real("maximum vitality").unwrap_or(0.0) <= 0.0 {
+/// Halo 3's and ODST's `shield_dynamic_quantities`, as
+/// `render_shield_impact_mesh_part` (halo3.dll 0x1806E43C0; Ares
+/// `render/render_objects.cpp` 1314-1318) sets it: game time, the damage byte
+/// over 255 (`decompress_shield_damage`), and the overshield byte times 5/255.
+/// With the definition's [`Halo3ShieldImpact`] it is all the shader reads.
+///
+/// `None`: nothing is drawn. `submit_object_hierarchy_for_special_traits_recursive`
+/// (Ares `render_objects.cpp` 790-793, 919-922) submits a unit (biped, vehicle,
+/// giant; no other object keeps the two bytes) for damage where its own model
+/// says `has shield impact effect` (`impact_effect`), and for any overshield.
+pub fn shield_quantities(impact_effect: bool, functions: FunctionsAt<'_>, time: f64) -> Option<[f32; 4]> {
+    let [damage, overshield] = shield_bytes(functions);
+    let shows = (impact_effect && damage > 0) || overshield > 0;
+    shows.then_some([time as f32, f32::from(damage) / 255.0, f32::from(overshield) * 5.0 / 255.0, 0.0])
+}
+
+/// Everything a Reach, Halo 4 or Halo 2 Anniversary object's own shield draws
+/// with now, from the object's row and its functions. `None`: nothing is drawn
+/// (dead, not hit, or every color black). Halo 3's and ODST's tags move by
+/// [`shield_quantities`] and have none of these values.
+///
+/// `impact` is the object's third person tag ([`shield_impact_of`]).
+/// `object_get_active_shield_render_parameters` gives it while the shield has
+/// taken damage, or always if the tag says so. Recent and current damage are
+/// alike, `shield_vitality` is the shield section's (Halo 4 0x14127F980, which
+/// the callback 0x140C6EB60 asks; in Reach the object's function of that name,
+/// the same number), and no hit lands. Camouflage takes nothing from it.
+pub fn shield_values(impact: &ShieldImpactDefinition, state: &ObjectState, functions: FunctionsAt<'_>, time: f64) -> Option<ShieldValues> {
+    match state.placed.life {
+        Life::Alive => {}
+        Life::PlacedDead => return None,
+    }
+    let damage = functions.get(NAMES.current_damage).or_zero();
+    if impact.halo3.is_some() || (damage <= 0.0 && !impact.render_always) {
         return None;
     }
-    let reference = |holder: TagStruct<'_>, name: &str| {
-        holder
-            .read_tag_ref_path(name)
-            .filter(|path| !path.is_empty())
+    let moment = ShieldMoment {
+        recent: damage,
+        current: damage,
+        intensity: impact.recent_intensity * damage + impact.current_intensity * damage,
+        vitality: state.shield,
+        event_time: 0.0,
+        time: time as f32,
+        functions,
     };
-    let sections = elements(info, "damage sections");
-    let chosen = sections.into_iter().rev().find(|section| {
-        let starts_inactive = has_flag(*section, "flags", "starts inactive");
-        let shield = section
-            .read_string_id("shield material name")
-            .is_some_and(|name| !name.is_empty());
-        let vitality = section.read_real("vitality percentage").unwrap_or(0.0) > 0.0;
+    let values = impact.values(&moment, state.sphere.center);
+    values.glows().then_some(values)
+}
+
+/// A running effect's `shield_impact` part on its object.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EffectShield {
+    /// The event's age over its duration (`effects_submit_cheap_attachments`,
+    /// 0x82EA9570).
+    pub age: f32,
+    /// `shield_vitality`: Reach passes 1, Halo 4 and Halo 2 Anniversary the
+    /// effect's scale A.
+    pub vitality: f32,
+    /// The part's location's first instance, in the world: where the hit is.
+    pub point: [f32; 3],
+}
+
+/// Everything an effect's shield draws with now over the meshes of its object
+/// (`render_effect_object_callback`, 0x82790CC8, which calls
+/// `render_object_internal` with 1, 1): recent and current damage 1, so the
+/// intensity is the sum of both damage intensities. `functions` are the
+/// object's. `None`: nothing is drawn (the tag refuses third person, or every
+/// color is black).
+pub fn effect_shield_values(impact: &ShieldImpactDefinition, effect: &EffectShield, functions: FunctionsAt<'_>, time: f64) -> Option<ShieldValues> {
+    if !impact.third_person || impact.halo3.is_some() {
+        return None;
+    }
+    let moment = ShieldMoment {
+        recent: 1.0,
+        current: 1.0,
+        intensity: impact.recent_intensity + impact.current_intensity,
+        vitality: effect.vitality,
+        event_time: effect.age,
+        time: time as f32,
+        functions,
+    };
+    let mut values = impact.values(&moment, effect.point);
+    if !values.glows() {
+        return None;
+    }
+    let [params, color] = impact.impact(&moment, effect.age, effect.point);
+    values.0[IMPACT_PARAMS] = params;
+    values.0[IMPACT_COLOR] = color;
+    Some(values)
+}
+
+// ---------------------------------------------------------------- which tag, which parts
+
+/// The `shield_impact` an object shows in third person; `model` is the root of
+/// its `model` tag.
+///
+/// Halo 3 and ODST: the model's `shield impact parameter override`, else the
+/// global one (Ares `render_objects.cpp` 1848).
+///
+/// Reach on, `object_get_active_shield_render_parameters` (MCC `haloreach.dll`
+/// 0x18049DFE4): from the last damage section back, the first that is a shield
+/// with something to render and is live at rest (not `starts inactive`); that
+/// section's parameters or nothing, never an earlier one's. A section with an
+/// empty `rendering` takes the model's own override, as
+/// `model_postprocess_build_damage_new` fills it.
+pub fn shield_impact_of(model: &TagStruct<'_>, game: GameId) -> Option<TagReference> {
+    let reference = |holder: &TagStruct<'_>, name: &str| {
+        holder.reference(name).map(|tag| TagReference { group: Some(tag.group), path: tag.name.to_owned() })
+    };
+    let model_override = reference(model, "shield impact parameter override");
+    match game {
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo5 => return None,
+        GameId::Halo3 | GameId::Halo3Odst => {
+            return Some(model_override.unwrap_or_else(|| TagReference { group: Some(u32::from_be_bytes(*b"shit")), path: GLOBAL_SHIELD_IMPACT.to_owned() }));
+        }
+        GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved => {}
+    }
+    let info = model.descend("damage info")?;
+    if info.real("maximum vitality") <= 0.0 {
+        return None;
+    }
+    let chosen = info.elements("damage sections").into_iter().rev().find(|section| {
         // An empty `rendering` gains an element in postprocess, and so counts.
-        let renders = !elements(*section, "rendering").is_empty()
-            || reference(root, "shield impact parameter override").is_some();
-        shield && vitality && renders && !starts_inactive
+        let renders = !section.elements("rendering").is_empty() || model_override.is_some();
+        !section.string_id("shield material name").is_empty()
+            && section.real("vitality percentage") > 0.0
+            && renders
+            && !section.has_flag("flags", "starts inactive")
     })?;
-    match elements(chosen, "rendering").first() {
-        Some(rendering) => reference(*rendering, "3rd person impact parameters"),
-        None => reference(root, "shield impact parameter override"),
+    match chosen.elements("rendering").first() {
+        Some(rendering) => reference(rendering, "3rd person impact parameters"),
+        None => model_override,
     }
 }
 
@@ -486,126 +789,6 @@ pub fn shield_impact_path(model: &TagFile) -> Option<String> {
 /// off an ordinary part whose material does not refuse them. Decals take it.
 pub fn draws_shield(shield_only: bool, never_shield: bool, decal: bool) -> bool {
     shield_only || (!never_shield && !decal)
-}
-
-
-/// A `shield_impact` tag's constants (Halo 3's, ODST's and Reach's alike) and noise, as `render_object_context`
-/// submits them.
-pub fn read_shield_settings(
-    reader: &TagLoader,
-    path: &str,
-) -> Option<std::sync::Arc<crate::render_methods::render_method_types::Gen3ShieldSettings>> {
-    let tag = reader.load(path, "shield_impact", *b"shit").ok()?;
-    let root = tag.root();
-    let real = |name: &str| root.read_real(name).unwrap_or(0.0);
-    let tinted = |color: &str, intensity: &str| {
-        let (color, intensity) = (root.read_rgb(color), real(intensity));
-        crate::render_methods::render_method_types::Gen3Value::Floats([
-            color.red * intensity,
-            color.green * intensity,
-            color.blue * intensity,
-            0.0,
-        ])
-    };
-    let mut values = crate::render_methods::render_method_types::Gen3Values::new();
-    let mut set = |name: &str, value: crate::render_methods::render_method_types::Gen3Value| {
-        values.insert(name.to_owned(), value);
-    };
-    set(
-        "extrusion_distance",
-        crate::render_methods::render_method_types::Gen3Value::Floats([real("Extrusion Distance"); 4]),
-    );
-    // `render_object_shield_impact`: z is ODST's, for the second noise.
-    let secondary = real(
-        if has_flag(root, "flags", "use secondary (non-uniform) texture scale") {
-            "Secondary texture scale"
-        } else {
-            "Texture Scale"
-        },
-    );
-    set(
-        "texture_quantities",
-        crate::render_methods::render_method_types::Gen3Value::Floats([real("Texture Scale"), real("Scroll Speed"), secondary, 0.0]),
-    );
-    set(
-        "shield_impact_edge_fade",
-        crate::render_methods::render_method_types::Gen3Value::Floats([real("Edge Fade"); 4]),
-    );
-    for (uniform, sharpness, scale, threshold) in [
-        (
-            "plasma1_settings",
-            "Plasma Sharpness 1",
-            "Plasma Scale 1",
-            "Plasma Threshold 1",
-        ),
-        (
-            "plasma2_settings",
-            "Plasma Sharpness 2",
-            "Plasma Scale 2",
-            "Plasma Threshold 2",
-        ),
-    ] {
-        set(
-            uniform,
-            crate::render_methods::render_method_types::Gen3Value::Floats([real(sharpness), real(scale), real(threshold), 0.0]),
-        );
-    }
-    set(
-        "overshield_color1",
-        tinted("Overshield Color 1", "Overshield Intensity 1"),
-    );
-    set(
-        "overshield_color2",
-        tinted("Overshield Color 2", "Overshield Intensity 2"),
-    );
-    set(
-        "overshield_ambient_color",
-        tinted("Overshield Ambient Color", "Overshield Ambient Intensity"),
-    );
-    set(
-        "shield_impact_color1",
-        tinted("Impact Color 1", "Impact Intensity 1"),
-    );
-    set(
-        "shield_impact_color2",
-        tinted("Impact Color 2", "Impact Intensity 2"),
-    );
-    set(
-        "shield_impact_ambient_color",
-        tinted("Impact Ambient Color", "Impact Ambient Intensity 2"),
-    );
-    let mut textures: Vec<crate::render_methods::render_method_types::Gen3Texture> = Vec::new();
-    for (field, uniform) in [
-        (
-            "Shield Impact Noise Texture 1",
-            "shield_impact_noise_texture1",
-        ),
-        (
-            "Shield Impact Noise Texture 2",
-            "shield_impact_noise_texture2",
-        ),
-    ] {
-        // A noise texture unset or unreadable leaves its sampler to the
-        // placeholder, as other unbound maps are, rather than losing the
-        // whole shield. Read as the game makes and samples it
-        // (`noise_texture`, SH-GAME): the bitmap's stored levels and texels
-        // (the kit's `cloud_1` / `cloud_2`: 256², dxt5, `mipmap count` 8, a
-        // whole chain, curve xRGB so sRGB, as Ares'
-        // `c_rasterizer_texture_ref::allocate` reads it), wrapped and
-        // `_sampler_filter_bilinear` (`render_shield_impact_mesh_part`).
-        if let Some(texture) = root
-            .read_tag_ref_path(field)
-            .filter(|bitmap| !bitmap.is_empty())
-            .and_then(|bitmap| noise_texture(reader, &bitmap, uniform))
-        {
-            textures.push(texture);
-        }
-    }
-    Some(std::sync::Arc::new(crate::render_methods::render_method_types::Gen3ShieldSettings {
-        procedural: has_flag(root, "flags", "use procedural uv generation"),
-        values,
-        textures,
-    }))
 }
 
 #[cfg(test)]
@@ -620,10 +803,7 @@ mod tests {
         assert!((inner + 4.0).abs() < 1e-5 && (inner_offset - 4.0).abs() < 1e-5);
         let at = |c: f32| (c * outer + outer_offset).min(c * inner + inner_offset);
         assert!((at(0.75) - 1.0).abs() < 1e-5, "full at the center");
-        assert!(
-            at(0.35).abs() < 1e-5 && at(1.0).abs() < 1e-5,
-            "nothing past either fade"
-        );
+        assert!(at(0.35).abs() < 1e-5 && at(1.0).abs() < 1e-5, "nothing past either fade");
     }
 
     #[test]
@@ -634,71 +814,93 @@ mod tests {
         assert!(!draws_shield(false, false, true));
     }
 
-    /// `render_object_internal`'s gate: nothing shows while every colour
-    /// is black; any channel past 1e-4 of the edge glow, the plasma centre,
-    /// or the plasma edge (centre plus `plasma_edge_color`) shows. The
-    /// control: an edge equal to the centre leaves `plasma_edge_color` 0,
-    /// and the centre alone still shows.
+    /// `render_object_internal`'s gate: nothing shows while every color
+    /// is black; any channel past 1e-4 of the edge glow, the plasma center,
+    /// or the plasma edge (center plus `plasma_edge_color`) shows. The
+    /// control: an edge equal to the center leaves `plasma_edge_color` 0,
+    /// and the center alone still shows.
     #[test]
-    fn a_shield_shows_only_past_its_colour_gate() {
-        let values = |edge: [f32; 3], plasma: [f32; 3], edge_less: [f32; 3]| -> ShieldValues {
+    fn a_shield_shows_only_past_its_color_gate() {
+        let glows = |edge: [f32; 3], plasma: [f32; 3], edge_less: [f32; 3]| {
             let four = |c: [f32; 3]| [c[0], c[1], c[2], 1.0];
-            let mut out: ShieldValues = [("", [0.0; 4]); 13];
-            out[0] = ("edge_glow", four(edge));
-            out[1] = ("plasma_color", four(plasma));
-            out[2] = ("plasma_edge_color", four(edge_less));
-            out
+            let mut out = ShieldValues([[0.0; 4]; 13]);
+            out.0[EDGE_GLOW] = four(edge);
+            out.0[PLASMA_COLOR] = four(plasma);
+            out.0[PLASMA_EDGE_COLOR] = four(edge_less);
+            out.glows()
         };
-        assert!(!shield_glows(&values([0.0; 3], [0.0; 3], [0.0; 3])), "black");
-        assert!(!shield_glows(&values([5e-5, 0.0, 0.0], [0.0; 3], [0.0; 3])), "under the gate");
-        assert!(shield_glows(&values([0.0, 0.0, 2e-4], [0.0; 3], [0.0; 3])), "the edge glow");
-        assert!(shield_glows(&values([0.0; 3], [0.0; 3], [0.0, 3e-4, 0.0])), "the plasma edge");
-        assert!(shield_glows(&values([0.0; 3], [0.5, 0.0, 0.0], [0.0; 3])), "control: the centre alone");
+        assert!(!glows([0.0; 3], [0.0; 3], [0.0; 3]), "black");
+        assert!(!glows([5e-5, 0.0, 0.0], [0.0; 3], [0.0; 3]), "under the gate");
+        assert!(glows([0.0, 0.0, 2e-4], [0.0; 3], [0.0; 3]), "the edge glow");
+        assert!(glows([0.0; 3], [0.0; 3], [0.0, 3e-4, 0.0]), "the plasma edge");
+        assert!(glows([0.0; 3], [0.5, 0.0, 0.0], [0.0; 3]), "control: the center alone");
     }
 
-    /// A vitality the caller answers is read over the object's, which is
-    /// otherwise what `shield_vitality` reads.
     #[test]
-    fn a_given_vitality_answers_over_the_objects_functions() {
-        let mut values = FunctionValues::default();
-        values.insert("shield_vitality".to_owned(), 0.25);
-        let state = ShieldState {
-            recent: 0.0,
-            current: 0.0,
-            intensity: 0.0,
-            time: 0.0,
-            values: Some(&values),
-            vitality: None,
-            event_time: 0.0,
-        };
-        assert_eq!(ShieldChannel::lookup("shield_vitality", &state), Some(0.25));
-        let state = state.with_vitality(1.0);
-        assert_eq!(ShieldChannel::lookup("shield_vitality", &state), Some(1.0));
-        assert_eq!(ShieldChannel::lookup("other", &state), Some(0.0));
+    fn the_indices_name_what_they_are_read_as() {
+        assert_eq!(ShieldValues::NAMES[EDGE_GLOW], "edge_glow");
+        assert_eq!(ShieldValues::NAMES[PLASMA_COLOR], "plasma_color");
+        assert_eq!(ShieldValues::NAMES[PLASMA_EDGE_COLOR], "plasma_edge_color");
+        assert_eq!(ShieldValues::NAMES[IMPACT_PARAMS], "impact0_params");
+        assert_eq!(ShieldValues::NAMES[IMPACT_COLOR], "impact0_color");
     }
-}
 
-// Reach's shield impact: the model's `shield_impact` settings. The settings
-// and constants it shares with Halo 4 are above.
+    /// The names the draw answers itself come before the object's functions of
+    /// the same name; the object answers every other name.
+    #[test]
+    fn the_draw_answers_its_own_names_before_the_object() {
+        let values = [(FunctionName::of("shield_vitality"), 0.25), (FunctionName::of("other"), 0.75)];
+        let moment = ShieldMoment { recent: 0.5, current: 0.4, intensity: 0.3, vitality: 1.0, event_time: 0.2, time: 7.0, functions: FunctionsAt::fixed(&values) };
+        let read = |name: &str| moment.by_name(FunctionName::of(name));
+        assert_eq!(read(""), None);
+        assert_eq!(read("recent_shield_damage"), Some(0.5));
+        assert_eq!(read("current_shield_damage"), Some(0.4));
+        assert_eq!(read("shield_intensity"), Some(0.3));
+        assert_eq!(read("event_time"), Some(0.2));
+        assert_eq!(read("render_time"), Some(7.0));
+        assert_eq!(read("shield_vitality"), Some(1.0));
+        assert_eq!(read("other"), Some(0.75));
+        assert_eq!(read("nobody_has_it"), Some(0.0));
+    }
 
-use std::sync::Arc;
+    /// Each version gets only what the later ones added; a tag of version 4
+    /// and one with a negative version keep their numbers.
+    #[test]
+    fn an_old_tag_gets_what_later_versions_added() {
+        let stored = ShieldNumbers {
+            radii: [0.9, 0.4, 0.2],
+            plasma_radii: [0.8, 0.3, 0.0],
+            depth_fade: 0.5,
+            plasma_depth_fade: 0.25,
+            ..ShieldNumbers::OF_THE_FIRST_VERSIONS
+        };
+        assert_eq!(stored.upgraded(4), stored);
+        assert_eq!(stored.upgraded(-1), stored);
+        let three = stored.upgraded(3);
+        assert_eq!((three.plasma_depth_fade, three.plasma_radii), (0.5, stored.plasma_radii));
+        let two = stored.upgraded(2);
+        assert_eq!((two.plasma_depth_fade, two.plasma_radii), (0.5, stored.radii));
+        assert_eq!(stored.upgraded(1), ShieldNumbers::OF_THE_FIRST_VERSIONS);
+        assert_eq!(stored.upgraded(0), ShieldNumbers::OF_THE_FIRST_VERSIONS);
+    }
 
+    #[test]
+    fn a_ramp_runs_from_its_first_value_to_its_second() {
+        let ramp = ramp(0.05, 0.2);
+        assert!((ramp.evaluate(0.0, 0.0) - 0.05).abs() < 1e-6);
+        assert!((ramp.evaluate(1.0, 0.0) - 0.2).abs() < 1e-6);
+        assert!((ramp.evaluate(0.5, 0.0) - 0.125).abs() < 1e-6);
+    }
 
-/// A model's shield impact: the settings that pick between explicit shaders
-/// 61 (`shield_impact`) and 119 (`shield_impact_procedural_uv`), which the
-/// wgpu draw translates (`next::games::reach::object_shield`).
-#[derive(Debug)]
-pub struct ReachShield {
-    pub settings: ShieldSettings,
-}
-
-/// The model's shield, if it has one.
-pub fn read_reach_shield(reader: &TagLoader, model: &TagFile) -> Option<Arc<ReachShield>> {
-    read_reach_shield_at(reader, &shield_impact_path(model)?)
-}
-
-/// The `shield_impact` at `path` (an effect's `shit` part names one).
-pub fn read_reach_shield_at(reader: &TagLoader, path: &str) -> Option<Arc<ReachShield>> {
-    let settings = ShieldSettings::read(reader, path)?;
-    Some(Arc::new(ReachShield { settings }))
+    /// Halo 3's damage and overshield go through a byte each; damage shows
+    /// only on a model that has the effect, an overshield on any.
+    #[test]
+    fn halo_3s_quantities_are_stored_as_bytes() {
+        let hit = [(FunctionName::of(SHIELD_DAMAGE), 0.5)];
+        let over = [(FunctionName::of(SHIELD_DAMAGE), 0.5), (FunctionName::of(OVERSHIELD), 2.5)];
+        assert_eq!(shield_quantities(true, FunctionsAt::fixed(&hit), 3.0), Some([3.0, 127.0 / 255.0, 0.0, 0.0]));
+        assert_eq!(shield_quantities(false, FunctionsAt::fixed(&hit), 3.0), None);
+        assert_eq!(shield_quantities(false, FunctionsAt::fixed(&over), 3.0), Some([3.0, 127.0 / 255.0, 127.0 * 5.0 / 255.0, 0.0]));
+        assert_eq!(shield_quantities(true, FunctionsAt::EMPTY, 0.0), None);
+    }
 }

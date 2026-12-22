@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use super::chud_definitions::{
-    Animation, Base, HudDefinition, Layer, Placement, ScreenMode, StateTree, Track, WidgetKind,
+    BOOTED, Base, HudAnimation, HudDefinition, Layer, Placement, ScreenMode, StateTree, Track, WidgetKind,
 };
 use super::chud_globals_definitions::Curvature;
 use blam_tags::math::matrix_math::RealAffine2d;
@@ -301,7 +301,7 @@ pub struct Pose {
     pub scale: RealVector2d,
     pub alpha: f32,
     /// The part of the sprite it shows, where its animation picks one (see
-    /// [`super::chud_definitions::Animation::texture`]).
+    /// [`HudAnimation::texture`]).
     pub texture: Option<[f32; 4]>,
 }
 
@@ -350,8 +350,8 @@ fn time_along(clock: f32, length: f32, repeat: super::chud_definitions::Repeat) 
 
 /// Whether `animation` still moves at `clock`: a `time` animation that
 /// loops, or plays once and hasn't finished.
-pub fn still_moving(animation: &Animation, clock: f32) -> bool {
-    animation.input == "time"
+pub fn still_moving(animation: &HudAnimation, input: &str, clock: f32) -> bool {
+    input == "time"
         && clock.is_finite()
         && (animation.repeat != super::chud_definitions::Repeat::Once || clock < duration(animation))
 }
@@ -362,7 +362,7 @@ pub fn boot_length(hud: &HudDefinition) -> f32 {
     hud.collections
         .iter()
         .flat_map(|collection| &collection.widgets)
-        .filter_map(|widget| widget.base.boot_animation.as_ref())
+        .filter_map(|widget| widget.base.boot_animation.as_deref())
         .map(duration)
         .fold(0.0, f32::max)
 }
@@ -400,6 +400,7 @@ pub fn is_rounds(name: &str) -> bool {
     matches!(
         name,
         "WEAPON clip ammo" | "WEAPON total_ammo" | "weapon loaded ammo" | "weapon total ammo" | "weapon magazines"
+        | "weapon secondary weapon loaded ammo" | "weapon secondary weapon total ammo"
     )
 }
 
@@ -424,6 +425,7 @@ pub fn default_external(name: &str) -> f32 {
         "WEAPON clip ammo" | "weapon loaded ammo" => return 36.0,
         "WEAPON total_ammo" | "weapon total ammo" => return 108.0,
         "weapon magazines" => return 3.0,
+        "weapon age" | "weapon secondary weapon loaded ammo" | "weapon secondary weapon total ammo" => return 0.0,
         _ => {}
     }
     // A player starts with two of each grenade.
@@ -528,7 +530,7 @@ fn changes_until<T: PartialEq>(track: &Track<T>) -> Option<f32> {
 /// How long `animation` takes to play through: to the last keyframe of
 /// any track that changes. A track held at one value (a crosshair piece's
 /// turn) does not stretch it.
-fn duration(animation: &Animation) -> f32 {
+fn duration(animation: &HudAnimation) -> f32 {
     [
         changes_until(&animation.position),
         changes_until(&animation.rotation),
@@ -545,32 +547,32 @@ fn duration(animation: &Animation) -> f32 {
 /// read as that share of the way through it (a crosshair's bloom from its
 /// first keyframes to its last); time and zero at the start.
 #[cfg(test)]
-pub fn pose(animation: Option<&Animation>, externals: [f32; 2]) -> Pose {
-    pose_at(animation, externals, None, f32::INFINITY)
+fn pose(animation: Option<&HudAnimation>, input: &str, externals: [f32; 2]) -> Pose {
+    pose_at(animation, input, externals, None, f32::INFINITY)
 }
 
 /// [`pose`], or at `at` milliseconds into the animation when given (a boot
 /// animation playing).
-fn pose_at(animation: Option<&Animation>, externals: [f32; 2], at: Option<f32>, clock: f32) -> Pose {
+fn pose_at(animation: Option<&HudAnimation>, input: &str, externals: [f32; 2], at: Option<f32>, clock: f32) -> Pose {
     let Some(animation) = animation else {
         return Pose::REST;
     };
-    let input = match animation.input.as_str() {
+    let value = match input {
         "extern 1" => externals[0],
         "extern 2" => externals[1],
-        super::chud_definitions::BOOTED => 1.0,
+        BOOTED => 1.0,
         _ => 0.0,
     };
     // A boot animation stands at its last keyframes, even where they all
     // share time 0 (the grenades' flash: hidden, hidden, then shown).
     let time = if let Some(at) = at {
         at
-    } else if animation.input == super::chud_definitions::BOOTED {
+    } else if input == BOOTED {
         f32::INFINITY
-    } else if animation.input == "time" {
+    } else if input == "time" {
         time_along(clock, duration(animation), animation.repeat)
     } else {
-        input.clamp(0.0, 1.0) * duration(animation)
+        value.clamp(0.0, 1.0) * duration(animation)
     };
     let lerp = |from: f32, to: f32, t: f32| from + (to - from) * t;
     let lerp2 = |from: RealVector2d, to: RealVector2d, t: f32| from + (to - from) * t;
@@ -769,7 +771,7 @@ pub fn lay_out(
             // Booted, it plays its active one; unanimated, it still rests
             // where booting left it when it has no active one.
             let booting = motion.boot.and_then(|at| {
-                let boot = widget.base.boot_animation.as_ref()?;
+                let boot = widget.base.boot_animation.as_deref()?;
                 (at < duration(boot)).then_some((boot, at))
             });
             // Halo 3's boot-up wipes die once booted.
@@ -777,12 +779,11 @@ pub fn lay_out(
                 continue;
             }
             let mut posed = match booting {
-                Some((boot, at)) => pose_at(Some(boot), externals, Some(at), motion.clock),
+                Some((boot, at)) => pose_at(Some(boot), BOOTED, externals, Some(at), motion.clock),
                 None => {
-                    let animation = widget.base.active_animation.as_ref().filter(|animation| {
-                        motion.animate || animation.input == super::chud_definitions::BOOTED
-                    });
-                    pose_at(animation, externals, None, motion.clock)
+                    let input = &widget.base.active_animation_input;
+                    let animation = widget.base.active_animation.as_deref().filter(|_| motion.animate || input == BOOTED);
+                    pose_at(animation, input, externals, None, motion.clock)
                 }
             };
             // Halo 2's effect scales, turns and moves it by its functions.
@@ -1088,37 +1089,34 @@ mod tests {
     /// input of 0.5 is halfway through the animation.
     #[test]
     fn an_animation_poses_by_its_input() {
-        let animation = Animation {
-            input: "extern 2".to_owned(),
+        let animation = HudAnimation {
             position: vec![(0.0, RealVector2d::ZERO), (50.0, RealVector2d { i: -27.0, j: 0.0 })],
             alpha: vec![(0.0, 0.4), (50.0, 1.0)],
-            ..Animation::default()
+            ..HudAnimation::default()
         };
-        assert_eq!(pose(Some(&animation), [1.0, 0.0]).alpha, 0.4);
-        let halfway = pose(Some(&animation), [0.0, 0.5]);
+        assert_eq!(pose(Some(&animation), "extern 2", [1.0, 0.0]).alpha, 0.4);
+        let halfway = pose(Some(&animation), "extern 2", [0.0, 0.5]);
         assert!((halfway.offset[0] + 13.5).abs() < 1e-4 && (halfway.alpha - 0.7).abs() < 1e-4, "{halfway:?}");
-        assert_eq!(pose(Some(&animation), [0.0, 1.0]).offset.to_array(), [-27.0, 0.0]);
+        assert_eq!(pose(Some(&animation), "extern 2", [0.0, 1.0]).offset.to_array(), [-27.0, 0.0]);
         // A turn held throughout doesn't stretch the bloom's timeline.
-        let held = Animation {
+        let held = HudAnimation {
             rotation: vec![(0.0, 1.0), (1000.0, 1.0)],
             ..animation
         };
-        assert_eq!(pose(Some(&held), [0.0, 1.0]).offset.to_array(), [-27.0, 0.0]);
-        assert_eq!(pose(Some(&held), [0.0, 1.0]).rotation, 1.0);
+        assert_eq!(pose(Some(&held), "extern 2", [0.0, 1.0]).offset.to_array(), [-27.0, 0.0]);
+        assert_eq!(pose(Some(&held), "extern 2", [0.0, 1.0]).rotation, 1.0);
         // A boot animation is read at its end, the HUD booted.
-        let booted = Animation { input: crate::interface::chud::chud_definitions::BOOTED.to_owned(), ..held };
-        assert_eq!(pose(Some(&booted), [0.0, 0.0]).alpha, 1.0);
-        let flash = Animation { alpha: vec![(0.0, 0.0), (0.0, 0.0), (0.0, 1.0)], ..booted };
+        assert_eq!(pose(Some(&held), BOOTED, [0.0, 0.0]).alpha, 1.0);
+        let flash = HudAnimation { alpha: vec![(0.0, 0.0), (0.0, 0.0), (0.0, 1.0)], ..held };
         // The compass slides a 39% window along its strip as the camera
         // turns: halfway round, the window starts halfway along.
-        let compass = Animation {
-            input: "extern 1".to_owned(),
+        let compass = HudAnimation {
             texture: vec![(0.0, [0.39, 0.9, 0.0, 0.0]), (1000.0, [0.39, 0.9, 1.0, 0.0])],
-            ..Animation::default()
+            ..HudAnimation::default()
         };
-        assert_eq!(pose(Some(&compass), [0.5, 0.0]).texture, Some([0.39, 0.9, 0.5, 0.0]));
-        assert_eq!(pose(None, [0.5, 0.0]).texture, None);
-        assert_eq!(pose(Some(&flash), [0.0, 0.0]).alpha, 1.0);
+        assert_eq!(pose(Some(&compass), "extern 1", [0.5, 0.0]).texture, Some([0.39, 0.9, 0.5, 0.0]));
+        assert_eq!(pose(None, "extern 1", [0.5, 0.0]).texture, None);
+        assert_eq!(pose(Some(&flash), BOOTED, [0.0, 0.0]).alpha, 1.0);
     }
 
     /// A `time` animation plays from when the HUD's states last changed:
@@ -1127,21 +1125,20 @@ mod tests {
     #[test]
     fn a_time_animation_plays_by_how_it_repeats() {
         use crate::interface::chud::chud_definitions::Repeat;
-        let needle = Animation {
-            input: "time".to_owned(),
+        let needle = HudAnimation {
             rotation: vec![(0.0, -0.4), (325.0, -0.9)],
-            ..Animation::default()
+            ..HudAnimation::default()
         };
-        let at = |animation: &Animation, clock: f32| pose_at(Some(animation), [0.0; 2], None, clock).rotation;
+        let at = |animation: &HudAnimation, clock: f32| pose_at(Some(animation), "time", [0.0; 2], None, clock).rotation;
         assert_eq!(at(&needle, 0.0), -0.4);
         assert_eq!(at(&needle, 1000.0), -0.9);
         assert_eq!(at(&needle, f32::INFINITY), -0.9);
-        assert!(still_moving(&needle, 100.0) && !still_moving(&needle, 400.0));
-        let looped = Animation { repeat: Repeat::Loop, ..needle.clone() };
+        assert!(still_moving(&needle, "time", 100.0) && !still_moving(&needle, "time", 400.0));
+        let looped = HudAnimation { repeat: Repeat::Loop, ..needle.clone() };
         assert_eq!(at(&looped, 325.0), -0.4);
         assert_eq!(at(&looped, f32::INFINITY), -0.4);
-        assert!(still_moving(&looped, 4000.0));
-        let seesaw = Animation { repeat: Repeat::Seesaw, ..needle };
+        assert!(still_moving(&looped, "time", 4000.0));
+        let seesaw = HudAnimation { repeat: Repeat::Seesaw, ..needle };
         assert!((at(&seesaw, 650.0) + 0.4).abs() < 1e-5);
         assert!((at(&seesaw, 325.0) + 0.9).abs() < 1e-5);
         assert_eq!(default_external("weapon barrel error scale"), 0.0);

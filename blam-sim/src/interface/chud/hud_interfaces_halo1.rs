@@ -28,17 +28,12 @@ use super::chud_definitions::{
 use super::chud_globals_definitions::{Curvature, HudGlobals};
 use super::{argb_parts, named};
 use crate::tag_files::decode_block;
-use crate::tag_files::tag_loader::TagLoader;
+use crate::tag_files::Tags;
 
 /// CE's three HUD groups.
 pub const UNHI: u32 = u32::from_be_bytes(*b"unhi");
 pub const WPHI: u32 = u32::from_be_bytes(*b"wphi");
 pub const GRHI: u32 = u32::from_be_bytes(*b"grhi");
-
-/// Whether `group_tag` is one of CE's HUD groups.
-pub fn is_ce_hud(group_tag: u32) -> bool {
-    matches!(group_tag, UNHI | WPHI | GRHI)
-}
 
 /// The screen's height in CE's units.
 const UNITS_HIGH: f32 = 960.0;
@@ -60,7 +55,40 @@ pub enum CeLook {
     /// as the value rises, where their brightness (the order they light
     /// in) is within the value of the game value `input`, and the rest in
     /// `empty`.
-    Meter { min: [f32; 3], max: [f32; 3], empty: [f32; 4], input: String },
+    Meter {
+        min: [f32; 3],
+        max: [f32; 3],
+        empty: [f32; 4],
+        input: String,
+        place: MeterPlace,
+        opacity: f32,
+        translucency: f32,
+        least_alpha: f32,
+        health: Option<HealthColors>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeterPlace {
+    pub scale: f32,
+    pub multiplier: f32,
+    pub bias: f32,
+    pub least: u8,
+}
+
+impl MeterPlace {
+    /// The byte computed by 0x5C9780, normalized for the pixel shader.
+    pub fn of(&self, value: f32) -> f32 {
+        let byte = (self.bias + value * self.scale * self.multiplier).round() as u8;
+        f32::from(byte.max(self.least)) / 255.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HealthColors {
+    pub medium: [f32; 3],
+    pub medium_below: f32,
+    pub least_below: f32,
 }
 
 /// CE's screen in each mode: flat, 960 units high (twice the original
@@ -76,38 +104,39 @@ pub fn ce_hud_globals() -> HudGlobals {
 }
 
 /// The HUD in `tag`, a unit's, a weapon's or the grenades', with a weapon
-/// HUD's child HUDs (`loader` loads them) after its own elements.
-pub fn read_ce_hud_definition(loader: &TagLoader, tag: &TagFile, mode: ScreenMode) -> HudDefinition {
+/// HUD's child HUDs after its own elements.
+pub(super) fn read_ce_hud_definition(tags: &Tags, tag: &TagFile, mode: ScreenMode) -> HudDefinition {
     let mut hud = Hud {
-        digit_cell: hud_digits(loader).map_or(0.0, |(_, digits)| f32::from(digits.bitmap_digit_width)),
+        digit_cell: hud_digits(tags).map_or(0.0, |(_, digits)| f32::from(digits.bitmap_digit_width)),
         split: mode.is_split(),
         ..Hud::default()
     };
     match tag.group().tag {
         UNHI => hud.unit(&unhi::UnitHudInterfaceBlockStruct::decode_root(tag.root(), GameId::HaloCe).0),
         GRHI => hud.grenades(&grhi::GrenadeHudInterfaceBlockStruct::decode_root(tag.root(), GameId::HaloCe).0),
-        _ => {
+        WPHI => {
             let (own, _) = WeaponHud::decode_root(tag.root(), GameId::HaloCe);
             hud.weapon(&own);
-            for (path, child) in child_huds(loader, &own) {
+            for (path, child) in child_huds(tags, &own) {
                 hud.child = Some(path);
                 hud.weapon(&child);
             }
         }
+        _ => {}
     }
     hud.definition
 }
 
 /// The weapon HUDs `hud` names as its child, that one's child, and so on,
 /// with their paths: held to a few, as a tag could name itself.
-fn child_huds(loader: &TagLoader, hud: &WeaponHud) -> Vec<(String, WeaponHud)> {
+fn child_huds(tags: &Tags, hud: &WeaponHud) -> Vec<(String, WeaponHud)> {
     let mut children: Vec<(String, WeaponHud)> = Vec::new();
     let mut next = named(&hud.child_hud.path);
     while let Some(path) = next {
         if children.len() == 4 || children.iter().any(|(known, _)| *known == path) {
             break;
         }
-        let Ok(tag) = loader.load(&path, "weapon_hud_interface", *b"wphi") else { break };
+        let Ok(tag) = tags.tag((b"wphi", path.as_str())) else { break };
         let (child, _) = WeaponHud::decode_root(tag.root(), GameId::HaloCe);
         next = named(&child.child_hud.path);
         children.push((path, child));
@@ -117,34 +146,22 @@ fn child_huds(loader: &TagLoader, hud: &WeaponHud) -> Vec<(String, WeaponHud)> {
 
 /// The weapon HUDs a CE weapon HUD (`tag`) draws as its children (`child
 /// hud`, then the child's own), by path.
-pub fn ce_child_huds(loader: &TagLoader, tag: &TagFile) -> Vec<String> {
+pub fn ce_child_huds(tags: &Tags, tag: &TagFile) -> Vec<String> {
     if tag.group().tag != WPHI {
         return Vec::new();
     }
     let (own, _) = WeaponHud::decode_root(tag.root(), GameId::HaloCe);
-    child_huds(loader, &own).into_iter().map(|(path, _)| path).collect()
+    child_huds(tags, &own).into_iter().map(|(path, _)| path).collect()
 }
 
 /// The game globals' `hud digits definition`, the `hud_number` every CE
 /// number is written with, and its path.
-pub fn hud_digits(loader: &TagLoader) -> Option<(String, HudNumberBlockStruct)> {
-    let globals = super::chud_sources::game_globals(loader)?;
+pub(super) fn hud_digits(tags: &Tags) -> Option<(String, HudNumberBlockStruct)> {
+    let globals = super::chud_sources::game_globals(tags)?;
     let (interfaces, _) = decode_block::<InterfaceTagReferencesStruct>(globals.root(), "interface bitmaps", GameId::HaloCe);
     let path = interfaces.iter().find_map(|interface| named(&interface.hud_digits_definition.path))?;
-    let digits = loader.load(&path, "hud_number", *b"hud#").ok()?;
+    let digits = tags.tag((b"hud#", path.as_str())).ok()?;
     Some((path, HudNumberBlockStruct::decode_root(digits.root(), GameId::HaloCe).0))
-}
-
-/// The CE HUD at `path`, whichever of the three groups it is.
-pub fn load_ce_hud(loader: &TagLoader, path: &str, mode: ScreenMode) -> Option<HudDefinition> {
-    load_ce_hud_tag(loader, path).map(|tag| read_ce_hud_definition(loader, &tag, mode))
-}
-
-/// The CE HUD interface at `path`, whichever of the three it is.
-pub fn load_ce_hud_tag(loader: &TagLoader, path: &str) -> Option<Arc<TagFile>> {
-    [("unit_hud_interface", *b"unhi"), ("weapon_hud_interface", *b"wphi"), ("grenade_hud_interface", *b"grhi")]
-        .into_iter()
-        .find_map(|(group, tag)| loader.load(path, group, tag).ok())
 }
 
 /// Where an element's fields put it: its offset from its anchor and its
@@ -178,6 +195,33 @@ struct Sprite {
     sequence: i16,
 }
 
+/// The packed meter fields at +52..+88 in CE's 0x5C9780.
+macro_rules! meter {
+    ($item:expr, [$min:ident, $max:ident, $empty:ident, $least:ident, $multiplier:ident, $bias:ident,
+        $opacity:ident, $translucency:ident, $alpha:ident], $input:expr, $scale:expr, $health:expr) => {
+        CeLook::Meter {
+            min: rgb_parts($item.$min),
+            max: rgb_parts($item.$max),
+            empty: argb_parts($item.$empty),
+            input: $input,
+            place: MeterPlace {
+                scale: $scale,
+                multiplier: f32::from($item.$multiplier as u8),
+                bias: f32::from($item.$bias as u8),
+                least: $item.$least as u8,
+            },
+            opacity: $item.$opacity,
+            translucency: $item.$translucency,
+            least_alpha: $item.$alpha.clamp(0.001, 1.0),
+            health: $health,
+        }
+    };
+    ($item:expr, $input:expr, $scale:expr) => {
+        meter!($item, [color_at_meter_minimum, color_at_meter_maximum, empty_color, minumum_meter_value,
+            alpha_multiplier, alpha_bias, opacity, translucency, min_alpha], $input, $scale, None)
+    };
+}
+
 impl Sprite {
     /// A static element: its bitmap tinted. One with no colour at all draws
     /// nothing: the alpha masks some meters are given as statics.
@@ -192,8 +236,7 @@ impl Sprite {
     }
 
     /// A meter reading `input`, its colours from the least to the most.
-    fn meter(spot: Spot, bitmap: &TagReference, [min, max]: [RgbColor; 2], empty: ArgbColor, sequence: i16, input: String) -> Self {
-        let look = CeLook::Meter { min: rgb_parts(min), max: rgb_parts(max), empty: argb_parts(empty), input };
+    fn meter(spot: Spot, bitmap: &TagReference, sequence: i16, look: CeLook) -> Self {
         Self { spot, bitmap: named(&bitmap.path), look, sequence }
     }
 
@@ -322,10 +365,8 @@ impl Hud {
         let shield_meter = Sprite::meter(
             spot!(unit, anchor_offset_3, width_scale_3, height_scale_3),
             &unit.meter_bitmap,
-            [unit.color_at_meter_minimum, unit.color_at_meter_maximum],
-            unit.empty_color,
             unit.sequence_index_3,
-            "unit shield".to_owned(),
+            meter!(unit, "unit shield".to_owned(), unit_meter_scale(unit.value_scale, 255.0)),
         );
         let health = Sprite::tinted(
             spot!(unit, anchor_offset_4, width_scale_4, height_scale_4),
@@ -336,10 +377,19 @@ impl Hud {
         let health_meter = Sprite::meter(
             spot!(unit, anchor_offset_5, width_scale_5, height_scale_5),
             &unit.meter_bitmap_2,
-            [unit.color_at_meter_minimum_2, unit.color_at_meter_maximum_2],
-            unit.empty_color_2,
             unit.sequence_index_5,
-            "unit health".to_owned(),
+            meter!(
+                unit,
+                [color_at_meter_minimum_2, color_at_meter_maximum_2, empty_color_2, minumum_meter_value_2,
+                    alpha_multiplier_2, alpha_bias_2, opacity_2, translucency_2, min_alpha_2],
+                "unit health".to_owned(),
+                unit_meter_scale(unit.value_scale_2, 8.0),
+                Some(HealthColors {
+                    medium: rgb_parts(unit.medium_health_left_color),
+                    medium_below: unit.max_color_health_fraction_cutoff,
+                    least_below: unit.min_color_health_fraction_cutoff,
+                })
+            ),
         );
         let sensor_background = Sprite::tinted(
             spot!(unit, anchor_offset_6, width_scale_6, height_scale_6),
@@ -382,10 +432,8 @@ impl Hud {
                 Sprite::meter(
                     spot!(meter, anchor_offset_2, width_scale_2, height_scale_2),
                     &meter.meter_bitmap,
-                    [meter.color_at_meter_minimum, meter.color_at_meter_maximum],
-                    meter.empty_color,
                     meter.sequence_index_2,
-                    "unit health".to_owned(),
+                    meter!(meter, "unit health".to_owned(), f32::from(meter.value_scale)),
                 ),
             ];
             for (part, sprite) in parts.into_iter().enumerate() {
@@ -414,13 +462,18 @@ impl Hud {
             self.add("weapon", widget, &[("static elements", index)], None);
         }
         for (index, item) in hud.meter_elements.iter().enumerate().filter(|(_, item)| fits(item.can_use_on_map_type.get())) {
+            let state = item.state_attached_to.name().unwrap_or_default();
+            // 0x641170: heat is in 255ths and remaining age in hundredths.
+            let scale = match state {
+                "heat" => 255.0,
+                "age" => 100.0,
+                _ => 1.0,
+            };
             let sprite = Sprite::meter(
                 spot!(item),
                 &item.meter_bitmap,
-                [item.color_at_meter_minimum, item.color_at_meter_maximum],
-                item.empty_color,
                 item.sequence_index,
-                format!("weapon {}", item.state_attached_to.name().unwrap_or_default()),
+                meter!(item, format!("weapon {state}"), scale),
             );
             let widget = sprite.widget(&format!("meter {index}"), anchor_of(item.anchor.get()), ("meter elements", index));
             self.add("weapon", widget, &[("meter elements", index)], None);
@@ -576,7 +629,11 @@ fn place(anchor: &str, spot: Spot) -> Placement {
         anchor: if centred { "crosshair".to_owned() } else { anchor },
         origin,
         offset: RealVector2d { i: inward(x, spot.offset.i), j: spot.offset.j },
-        scale: spot.scale,
+        // CE finishes a nonpositive stored scale as 1 (0x5A7970, 0x5A7D30, 0x5A7E60).
+        scale: RealVector2d::from_fn(|axis| {
+            let scale = spot.scale[axis];
+            if scale <= 0.0 { 1.0 } else { scale }
+        }),
         index: 0,
         templated: false,
         write: Some(Arc::new(PlacementWrite {
@@ -586,4 +643,9 @@ fn place(anchor: &str, spot: Spot) -> Placement {
             shift: RealVector2d::ZERO,
         })),
     }
+}
+
+/// 0x63E810 supplies a default scale only for the two primary unit meters.
+fn unit_meter_scale(stored: i16, default: f32) -> f32 {
+    if stored == 0 { default } else { f32::from(stored) }
 }

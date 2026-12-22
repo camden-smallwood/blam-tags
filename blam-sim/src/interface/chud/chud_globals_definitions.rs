@@ -15,7 +15,8 @@ use blam_tags::math::{RealPoint2d, RealVector2d, RealVector3d};
 use super::chud_definitions::{Render, ScreenMode, ScreenModes};
 use super::{argb_parts, named, real_argb_parts};
 use crate::tag_files::decode_block;
-use crate::tag_files::tag_loader::TagLoader;
+use crate::tag_files::TagLoadError;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
 /// Where the HUD globals sit in every kit that has them.
 pub const GLOBALS_PATH: &str = "ui\\chud\\globals";
@@ -208,6 +209,9 @@ pub struct HudGlobals {
     /// screen's middle: where the game draws a lowered crosshair.
     pub crosshair_location: RealVector2d,
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct HudSkin(pub usize);
 
 impl Curvature {
     /// In split screen the game scales the HUD evenly, by the safe area's
@@ -420,13 +424,26 @@ fn curvature(info: &ChudCurvatureInfo, sensor_squash: f32, spacing: GlobalsSpaci
     }
 }
 
-/// The kit's HUD globals in skin `skin` (the first where it has fewer), or
-/// flat defaults when they do not load.
-pub fn read_hud_globals(loader: &TagLoader, skin: usize) -> HudGlobals {
-    let Some(game) = loader.game() else { return HudGlobals::default() };
-    let Ok(tag) = loader.load(GLOBALS_PATH, "chud_globals_definition", *b"chgd") else {
-        return HudGlobals::default();
-    };
+impl RuntimeTag for HudGlobals {
+    type Params = HudSkin;
+    const LAYER: u8 = layer::MODEL;
+
+    fn build(cx: &BuildContext<'_>, skin: &HudSkin) -> Result<Self, TagLoadError> {
+        let game = super::chud_definitions::hud_game(cx)?;
+        let tag = cx.own()?;
+        Ok(read_globals(cx, &tag, game, skin.0))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.shader_files.capacity() * size_of::<Option<String>>()
+            + self.shader_files.iter().flatten().map(String::capacity).sum::<usize>()
+            + self.curvatures.capacity() * size_of::<Curvature>()
+            + self.colors.capacity() * size_of::<(&'static str, [f32; 4])>()
+            + self.text.as_ref().map_or(0, String::capacity)
+    }
+}
+
+fn read_globals(cx: &BuildContext<'_>, tag: &blam_tags::TagFile, game: GameId, skin: usize) -> HudGlobals {
     let (globals, _) = ChudGlobalsDefinitionStructDefinition::decode_root(tag.root(), game);
     let shader_files = globals
         .shaders
@@ -436,7 +453,7 @@ pub fn read_hud_globals(loader: &TagLoader, skin: usize) -> HudGlobals {
             Some(path.rsplit('\\').next().unwrap_or(&path).to_owned())
         })
         .collect();
-    let crosshair_location = super::chud_sources::game_globals(loader)
+    let crosshair_location = super::chud_sources::game_globals(cx)
         .and_then(|tag| decode_block::<GameGlobalsPlayerControl>(tag.root(), "player control", game).0.into_iter().next())
         .and_then(|control| control.crosshair_location)
         .unwrap_or_default()

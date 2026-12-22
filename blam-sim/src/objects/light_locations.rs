@@ -4,18 +4,14 @@
 //! (`cluster_partition_reconnect`), and the visible clusters' lights
 //! (Ares `visibility/visibility_collection_objects.cpp:189`).
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use blam_tags::game::GameId;
-use blam_tags::math::real_math::{BoundingSphere, SphereTest, length, minus, plus_scaled, sphere_test, unit_or_unchanged};
+use blam_tags::math::real_math::{BoundingSphere, length, minus, plus_scaled, unit_or_unchanged};
 
-use crate::objects::object_edits::ObjectMove;
+use crate::game::game_rules::GameRules;
 use crate::objects::objects::sphere_contact_cluster;
-use crate::physics::collisions::LeafLocator;
-use crate::render::render_objects_static_lighting::placement_bounding_sphere;
-use crate::render::render_view::View;
-use crate::scenario::scenario::Placement;
 use crate::scenario::scenario_zone_state::Level;
 use crate::structures::cluster_partitions::{
     MAXIMUM_CLUSTERS_PER_OBJECT, ObjectLocationRetry, engine_point, object_stored_location, structure_clusters_in_sphere,
@@ -31,39 +27,18 @@ pub struct LightOwner {
     pub position: [f32; 3],
 }
 
-impl LightOwner {
-    /// The object `placement` makes, in a game whose placements name no
-    /// parent.
-    pub fn of_placement(placement: &Placement) -> Self {
-        let (center, radius) = placement_bounding_sphere(placement);
-        Self { sphere: BoundingSphere { center: center.to_array(), radius }, position: placement.position.to_array() }
-    }
-
-    /// The object after an edit's move.
-    pub fn moved(&self, by: &ObjectMove) -> Self {
-        Self { sphere: by.sphere(&self.sphere), position: by.point(self.position) }
-    }
-}
-
 /// The cluster `owner`'s stored location names in `level`
 /// ([`object_stored_location`]).
-pub fn level_object_location(level: &Level, owner: &LightOwner) -> Option<ClusterReference> {
+fn owner_cluster(level: &Level, owner: &LightOwner) -> Option<ClusterReference> {
     let retry = ObjectLocationRetry::for_game(level.scenario.game);
     let contact = |centre: [f32; 3], radius: f32| sphere_contact_cluster(&level.collision, level.active, centre, radius);
     object_stored_location(
         retry,
         retry.finds_by_contact().then_some(&contact as &dyn Fn([f32; 3], f32) -> Option<ClusterReference>),
-        &|p| level.collision.cluster_at(level.active, engine_point(p)),
+        &|p| level.cluster_at(p),
         &owner.sphere,
         owner.position,
     )
-}
-
-/// The clusters that list `owner` in `level` (`cluster_partition_reconnect`
-/// from its stored location); none for an object in no cluster.
-pub fn level_object_clusters(level: &Level, owner: &LightOwner) -> Vec<(u8, u16)> {
-    let Some(start) = level_object_location(level, owner) else { return Vec::new() };
-    level_light_reach(level, start, &owner.sphere).into_iter().map(|cluster| (cluster.bsp, cluster.cluster)).collect()
 }
 
 /// The first step of a scenario light's march toward its target.
@@ -115,21 +90,6 @@ pub struct LightSearch {
     pub end: Option<[f32; 3]>,
 }
 
-impl LightSearch {
-    /// Where the light is looked for after its object's move. Its tag gives
-    /// its size, so no change of the object's does.
-    pub fn moved(&self, by: &ObjectMove) -> Self {
-        let center = by.point(self.bounds.center);
-        Self {
-            point: by.point(self.point),
-            bounds: BoundingSphere { center, ..self.bounds },
-            falls_back: self.falls_back,
-            owner: self.owner.map(|owner| owner.moved(by)),
-            end: self.end.map(|end| plus_scaled(center, by.direction(minus(end, self.bounds.center)), 1.0)),
-        }
-    }
-}
-
 /// The order a game looks for a light in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LightLocationRule {
@@ -152,12 +112,7 @@ pub enum LightLocationRule {
 impl LightLocationRule {
     /// The order `game`'s `light_reconnect_to_map` follows.
     pub fn for_game(game: GameId) -> Self {
-        match game {
-            GameId::HaloCe => LightLocationRule::Owner,
-            GameId::Halo2 => LightLocationRule::PointThenOwner,
-            GameId::Halo4 | GameId::Halo2Amp => LightLocationRule::PointThenOwnerThenEnd,
-            _ => LightLocationRule::PointThenOwnerThenContact,
-        }
+        GameRules::of(Some(game)).lights.location
     }
 
     /// The cluster the light is located in: `locate` gives the cluster
@@ -186,157 +141,136 @@ impl LightLocationRule {
 
 /// The cluster a light is located in, by `level`'s game's rule; none for a
 /// light the game never draws.
-pub fn level_light_location(level: &Level, search: &LightSearch) -> Option<ClusterReference> {
+fn light_cluster(level: &Level, search: &LightSearch) -> Option<ClusterReference> {
     LightLocationRule::for_game(level.scenario.game).locate(
         search,
-        &|p| level.collision.cluster_at(level.active, engine_point(p)),
-        &|owner| level_object_location(level, owner),
+        &|p| level.cluster_at(p),
+        &|owner| owner_cluster(level, owner),
         &|centre, radius| sphere_contact_cluster(&level.collision, level.active, centre, radius),
     )
 }
 
-/// The clusters a light or an object located in `start` is listed in
-/// (`cluster_partition_reconnect`).
-pub fn level_light_reach(level: &Level, start: ClusterReference, bounds: &BoundingSphere) -> Vec<ClusterReference> {
-    structure_clusters_in_sphere(&level.portals, start, engine_point(bounds.center), bounds.radius, MAXIMUM_CLUSTERS_PER_OBJECT)
+/// The most clusters one light joins: 64 in Halo CE (MCC haloce_tag_test
+/// `0x88DE30`), as many as any object after it.
+fn most_clusters(game: GameId) -> usize {
+    match game {
+        GameId::HaloCe => 64,
+        GameId::Halo2
+        | GameId::Halo2Amp
+        | GameId::Halo3
+        | GameId::Halo3Odst
+        | GameId::HaloReach
+        | GameId::Halo4
+        | GameId::CampaignEvolved
+        | GameId::Halo5 => MAXIMUM_CLUSTERS_PER_OBJECT,
+    }
 }
 
-/// Which clusters list each of a level's lights, and what the last region
-/// walk collected of them. A clone shares the collection.
+/// Where a light is listed: the sphere it is drawn in, and every cluster that
+/// sphere reaches from the light's own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightListing {
+    pub bounds: BoundingSphere,
+    pub clusters: Arc<[ClusterReference]>,
+}
+
+impl LightListing {
+    /// The clusters `cluster_partition_reconnect` lists the light in, from the
+    /// one it is located in. `None`: in no cluster, never drawn. For level
+    /// lights at load and for lights that move.
+    pub fn of_level(level: &Level, search: &LightSearch) -> Option<Self> {
+        let start = light_cluster(level, search)?;
+        let BoundingSphere { center, radius } = search.bounds;
+        let clusters = structure_clusters_in_sphere(&level.portals, start, engine_point(center), radius, most_clusters(level.scenario.game));
+        Some(Self { bounds: search.bounds, clusters: clusters.into() })
+    }
+}
+
+/// Which lights each cluster lists. It knows no view, no hidden flags and no
+/// color, so any number of views read one, and a clone is two counts.
 #[derive(Debug, Clone, Default)]
 pub struct LightPartition {
-    /// Per light, its bounding sphere; none for a light in no cluster.
-    /// Empty where no level listed the lights.
-    bounds: Vec<Option<BoundingSphere>>,
-    /// Per cluster, its lights in the game's order: the last listed first
-    /// (`cluster_partition_reconnect` puts each new reference at the head).
-    clusters: HashMap<(u8, u16), Vec<u32>>,
-    /// The lights the last walk collected, in its order; none while every
-    /// cluster is shown.
-    collected: Arc<Mutex<Option<Arc<[u32]>>>>,
+    /// Per light, where it is listed; none for a light in no cluster.
+    listings: Arc<Vec<Option<LightListing>>>,
+    /// Per cluster (its BSP, then its number), its lights in the game's order:
+    /// the last listed first (`cluster_partition_reconnect` puts each new
+    /// reference at the head).
+    by_cluster: Arc<BTreeMap<(u8, u16), Vec<u32>>>,
+    /// Lights of a preview, which has no clusters.
+    everywhere: u32,
 }
 
 impl LightPartition {
-    /// List each of `lights` (its location and bounding sphere; none for a
-    /// light in no cluster) in the clusters `reach(start, centre, radius)`
-    /// gives.
-    pub fn new(lights: Vec<Option<(ClusterReference, BoundingSphere)>>, reach: &dyn Fn(ClusterReference, &BoundingSphere) -> Vec<ClusterReference>) -> Self {
-        let mut out = Self { bounds: vec![None; lights.len()], ..Self::default() };
-        for (index, light) in lights.into_iter().enumerate() {
-            out.list(index as u32, light, reach);
-        }
-        out
-    }
-
-    /// List light `index` at the head of the clusters it reaches.
-    fn list(&mut self, index: u32, light: Option<(ClusterReference, BoundingSphere)>, reach: &dyn Fn(ClusterReference, &BoundingSphere) -> Vec<ClusterReference>) {
-        if let Some((start, bounds)) = &light {
-            for cluster in reach(*start, bounds) {
-                self.clusters.entry((cluster.bsp, cluster.cluster)).or_default().insert(0, index);
+    /// Lists the lights in their order. `None`: in no cluster, never drawn.
+    pub fn new(listings: impl IntoIterator<Item = Option<LightListing>>) -> Self {
+        let listings: Vec<Option<LightListing>> = listings.into_iter().collect();
+        let mut by_cluster: BTreeMap<(u8, u16), Vec<u32>> = BTreeMap::new();
+        // Each light goes to the head of its lists, so the last one is first.
+        for (index, listing) in listings.iter().enumerate().rev() {
+            let light = index as u32;
+            for cluster in listing.iter().flat_map(|listing| listing.clusters.iter()) {
+                by_cluster.entry((cluster.bsp, cluster.cluster)).or_default().push(light);
             }
         }
-        if let Some(to) = self.bounds.get_mut(index as usize) {
-            *to = light.map(|(_, bounds)| bounds);
-        }
+        Self { listings: Arc::new(listings), by_cluster: Arc::new(by_cluster), everywhere: 0 }
     }
 
-    /// These lists with each light of `changed` taken off them and listed
-    /// again, as `light_reconnect_to_map` does to one that moved: at the
-    /// head, from its new location and sphere (none for one in no cluster
-    /// now). An index past the last adds a light. No walk has collected from
-    /// the copy yet. Lights no level listed stay so.
-    pub fn relisted(&self, changed: Vec<(u32, Option<(ClusterReference, BoundingSphere)>)>, reach: &dyn Fn(ClusterReference, &BoundingSphere) -> Vec<ClusterReference>) -> Self {
-        let mut out = Self { bounds: self.bounds.clone(), clusters: self.clusters.clone(), ..Self::default() };
-        if out.bounds.is_empty() || changed.is_empty() {
-            return out;
-        }
-        let moved: std::collections::HashSet<u32> = changed.iter().map(|&(index, _)| index).collect();
-        for listed in out.clusters.values_mut() {
-            listed.retain(|light| !moved.contains(light));
-        }
-        let count = moved.iter().max().map_or(0, |&last| last as usize + 1).max(out.bounds.len());
-        out.bounds.resize(count, None);
-        for (index, light) in changed {
-            out.list(index, light, reach);
-        }
-        out
+    /// A preview: `count` lights that every view sees.
+    pub fn everywhere(count: u32) -> Self {
+        Self { everywhere: count, ..Self::default() }
     }
 
-    /// [`Self::relisted`] over `level`'s portals: each search located by the
-    /// level's game's rule, none for a light that is gone.
-    pub fn relisted_in(&self, level: &Level, changed: impl IntoIterator<Item = (u32, Option<LightSearch>)>) -> Self {
-        let located = changed.into_iter().map(|(index, search)| (index, search.and_then(|search| Some((level_light_location(level, &search)?, search.bounds))))).collect();
-        self.relisted(located, &|start, bounds| level_light_reach(level, start, bounds))
-    }
-
-    /// [`Self::new`] over `level`'s portals: each search located by the
-    /// level's game's rule, none for a light the game keeps in no cluster.
-    pub fn of_level(level: &Level, searches: impl IntoIterator<Item = Option<LightSearch>>) -> Self {
-        let lights = searches.into_iter().map(|search| search.and_then(|search| Some((level_light_location(level, &search)?, search.bounds)))).collect();
-        Self::new(lights, &|start, bounds| level_light_reach(level, start, bounds))
-    }
-
-    /// Collect the lights of `region`'s clusters, given in the walk's order:
-    /// each cluster's in its list's order, a light the first time
-    /// `seen(cluster, sphere)` says the cluster's volumes (`cluster` a place
-    /// in `region`) meet its sphere. A light one cluster does not see waits
-    /// for the next that lists it. With no region every light is left to the
-    /// view's own test.
-    pub fn collect(&self, region: Option<&[(u8, u16)]>, seen: &dyn Fn(usize, &BoundingSphere) -> bool) {
-        let collected = region.map(|region| {
-            let mut taken = vec![false; self.bounds.len()];
-            let mut out = Vec::new();
-            for (at, cluster) in region.iter().enumerate() {
-                for &light in self.clusters.get(cluster).into_iter().flatten() {
-                    let Some(bounds) = &self.bounds[light as usize] else { continue };
-                    if !taken[light as usize] && seen(at, bounds) {
-                        taken[light as usize] = true;
-                        out.push(light);
-                    }
-                }
+    /// Lists `light` where it is now, as `light_reconnect_to_map` does to one
+    /// that moved: off its old lists, and at the head of its new ones. A light
+    /// past the last one is added; `None` is one that is gone or in no
+    /// cluster. Does nothing in a preview.
+    pub fn relist(&mut self, light: u32, listing: Option<LightListing>) {
+        if self.everywhere > 0 {
+            return;
+        }
+        let listings = Arc::make_mut(&mut self.listings);
+        let index = light as usize;
+        if listings.len() <= index {
+            listings.resize(index + 1, None);
+        }
+        let Some(place) = listings.get_mut(index) else { return };
+        let old = std::mem::replace(place, listing);
+        let by_cluster = Arc::make_mut(&mut self.by_cluster);
+        for cluster in old.iter().flat_map(|listing| listing.clusters.iter()) {
+            if let Some(listed) = by_cluster.get_mut(&(cluster.bsp, cluster.cluster)) {
+                listed.retain(|&other| other != light);
             }
-            Arc::<[u32]>::from(out)
-        });
-        *self.collected.lock().unwrap_or_else(PoisonError::into_inner) = collected;
-    }
-
-    /// The lights the last walk collected, in its order; none while every
-    /// cluster is shown, or where no level listed the lights.
-    pub fn collected(&self) -> Option<Arc<[u32]>> {
-        if self.bounds.is_empty() {
-            return None;
         }
-        self.collected.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        for cluster in place.iter().flat_map(|listing| listing.clusters.iter()) {
+            by_cluster.entry((cluster.bsp, cluster.cluster)).or_default().insert(0, light);
+        }
     }
 
     /// Whether `light` may draw: the game never draws one in no cluster
-    /// (`light_theoretically_produces_light` asks for a location). Every
-    /// light passes where no level listed them.
+    /// (`light_theoretically_produces_light` asks for a location).
     pub fn is_located(&self, light: u32) -> bool {
-        self.bounds.is_empty() || self.bounds.get(light as usize).is_some_and(Option::is_some)
+        light < self.everywhere || self.listings.get(light as usize).is_some_and(Option::is_some)
     }
 
-    /// Whether the last walk collected `light`, or with no walk some cluster
-    /// lists it.
-    pub fn draws(&self, light: u32) -> bool {
-        match self.collected() {
-            Some(collected) => collected.contains(&light),
-            None => self.is_located(light),
-        }
-    }
-
-    /// Which lights `view` considers: those its walk collected, or with no
-    /// walk those in some cluster whose sphere it meets. Every light passes
-    /// where no level listed them.
-    pub fn considered(&self, view: &View) -> impl Fn(usize) -> bool {
-        let collected = self.collected();
-        let planes = view.frustum();
-        move |light| {
-            self.bounds.is_empty()
-                || match &collected {
-                    Some(collected) => collected.contains(&(light as u32)),
-                    None => self.bounds.get(light).copied().flatten().is_some_and(|bounds| sphere_test(&planes, &bounds) != SphereTest::Outside),
+    /// The lights of the clusters `visible`, given in the walk's order: each
+    /// cluster's in its list's order, a light the first time `seen(cluster,
+    /// sphere)` says the cluster's volumes (`cluster` a place in `visible`)
+    /// meet its sphere. A light one cluster does not see waits for the next
+    /// that lists it. A preview gives all of its lights, unasked. `out` is
+    /// emptied first.
+    pub fn collect(&self, visible: &[ClusterReference], seen: &dyn Fn(usize /* in `visible` */, &BoundingSphere) -> bool, out: &mut Vec<u32>) {
+        out.clear();
+        out.extend(0..self.everywhere);
+        let mut taken = vec![false; self.listings.len()];
+        for (at, cluster) in visible.iter().enumerate() {
+            for &light in self.by_cluster.get(&(cluster.bsp, cluster.cluster)).into_iter().flatten() {
+                let index = light as usize;
+                let (Some(taken), Some(Some(listing))) = (taken.get_mut(index), self.listings.get(index)) else { continue };
+                if !*taken && seen(at, &listing.bounds) {
+                    *taken = true;
+                    out.push(light);
                 }
+            }
         }
     }
 }
@@ -408,19 +342,6 @@ mod tests {
         }
     }
 
-    /// A light, the object it hangs on and its end all go where an edit put
-    /// the object; the light keeps its tag's size on a grown one.
-    #[test]
-    fn a_moved_light_is_looked_for_where_its_object_went() {
-        let owner = LightOwner { sphere: sphere(30.0, 1.0), position: [31.0, 0.0, 0.0] };
-        let search = LightSearch { point: [10.0, 0.0, 0.0], bounds: sphere(20.0, 5.0), falls_back: true, owner: Some(owner), end: Some([40.0, 0.0, 0.0]) };
-        let doubled = ObjectMove([2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 100.0, 0.0, 0.0]);
-        let moved = search.moved(&doubled);
-        assert_eq!((moved.point, moved.bounds, moved.end), ([120.0, 0.0, 0.0], sphere(140.0, 5.0), Some([160.0, 0.0, 0.0])));
-        assert_eq!(moved.owner, Some(owner.moved(&doubled)));
-        assert_eq!(LightSearch { owner: None, end: None, ..search }.moved(&doubled).end, None);
-    }
-
     /// A light buried a tenth under a floor that aims up out of it is found
     /// from the first step past the floor; one that aims down, or whose
     /// target is still buried, is not. Control: in the open it is found
@@ -437,33 +358,37 @@ mod tests {
         assert_eq!(light_find_valid_point(&above_floor, [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]), None, "no way to go");
     }
 
+    fn listed(x: f32, clusters: &[u16]) -> Option<LightListing> {
+        Some(LightListing { bounds: sphere(x, 1.0), clusters: clusters.iter().map(|&index| cluster(index)).collect() })
+    }
+
+    /// What a walk over `clusters` collects when every volume meets every
+    /// light.
+    fn walked(partition: &LightPartition, clusters: &[u16]) -> Vec<u32> {
+        let visible: Vec<ClusterReference> = clusters.iter().map(|&index| cluster(index)).collect();
+        // What an earlier walk left goes.
+        let mut out = vec![77];
+        partition.collect(&visible, &|_, _| true, &mut out);
+        out
+    }
+
     /// Lights 0 to 3 in clusters {5}, {5, 6}, {6} and none: the walk takes
     /// its clusters in order, each cluster's newest light first, a light
     /// once; one the first cluster's volumes miss is taken by the next that
-    /// lists it. Control: with every cluster shown nothing is collected and
-    /// only the light in no cluster is left out.
+    /// lists it. Control: a preview gives every light, whatever is visible.
     #[test]
     fn a_walk_collects_the_lights_of_its_clusters_in_order() {
-        let lists: [&[u16]; 4] = [&[5], &[5, 6], &[6], &[]];
-        let lights = (0..4).map(|i| (i < 3).then(|| (cluster(i as u16), sphere(i as f32, 1.0)))).collect();
-        let partition = LightPartition::new(lights, &|start, _| lists[usize::from(start.cluster)].iter().map(|&c| cluster(c)).collect());
-        let shared = partition.clone();
-        let collected = || shared.collected().map(|lights| lights.to_vec());
-        assert_eq!(collected(), None, "no walk yet");
-        partition.collect(Some(&[(0, 6), (0, 5)]), &|_, _| true);
-        assert_eq!(collected(), Some(vec![2, 1, 0]));
-        partition.collect(Some(&[(0, 5)]), &|_, _| true);
-        assert_eq!(collected(), Some(vec![1, 0]), "light 2 is in no walked cluster");
-        assert_eq!((0..4).map(|i| partition.draws(i)).collect::<Vec<_>>(), [true, true, false, false]);
-        partition.collect(Some(&[(0, 5), (0, 6)]), &|at, sphere| at == 1 || sphere.center[0] == 0.0);
-        assert_eq!(collected(), Some(vec![0, 2, 1]), "cluster 5's volumes miss light 1, cluster 6's meet it");
-        partition.collect(Some(&[]), &|_, _| true);
-        assert_eq!(collected(), Some(Vec::new()), "no cluster, no light");
-        partition.collect(None, &|_, _| true);
-        assert_eq!(collected(), None);
-        assert_eq!((0..4).map(|i| partition.is_located(i)).collect::<Vec<_>>(), [true, true, true, false]);
-        assert_eq!((0..4).map(|i| partition.draws(i)).collect::<Vec<_>>(), [true, true, true, false]);
-        assert!(LightPartition::default().is_located(9) && LightPartition::default().draws(9), "control: lights no level listed");
+        let partition = LightPartition::new([listed(0.0, &[5]), listed(1.0, &[5, 6]), listed(2.0, &[6]), None]);
+        assert_eq!(walked(&partition, &[6, 5]), [2, 1, 0]);
+        assert_eq!(walked(&partition, &[5]), [1, 0], "light 2 is in no walked cluster");
+        assert!(walked(&partition, &[]).is_empty(), "no cluster, no light");
+        let mut out = Vec::new();
+        partition.collect(&[cluster(5), cluster(6)], &|at, sphere| at == 1 || sphere.center[0] == 0.0, &mut out);
+        assert_eq!(out, [0, 2, 1], "cluster 5's volumes miss light 1, cluster 6's meet it");
+        assert_eq!([0, 1, 2, 3, 4].map(|light| partition.is_located(light)), [true, true, true, false, false]);
+        let preview = LightPartition::everywhere(2);
+        assert_eq!(walked(&preview, &[]), [0, 1]);
+        assert_eq!([1, 2].map(|light| preview.is_located(light)), [true, false]);
     }
 
     /// Light 1 moves from cluster 5 to 6, light 0 is gone and light 3 is
@@ -471,15 +396,13 @@ mod tests {
     /// The lists it was copied from stay as they were.
     #[test]
     fn a_moved_light_is_listed_where_it_went() {
-        let own = |start: ClusterReference, _: &BoundingSphere| vec![start];
-        let loaded = LightPartition::new(vec![Some((cluster(5), sphere(0.0, 1.0))), Some((cluster(5), sphere(1.0, 1.0))), Some((cluster(6), sphere(2.0, 1.0)))], &own);
-        loaded.collect(Some(&[(0, 5)]), &|_, _| true);
-        let edited = loaded.relisted(vec![(1, Some((cluster(6), sphere(9.0, 1.0)))), (0, None), (3, Some((cluster(5), sphere(3.0, 1.0))))], &own);
-        assert_eq!(edited.collected(), None, "no walk has collected from the copy");
-        edited.collect(Some(&[(0, 5), (0, 6)]), &|_, _| true);
-        assert_eq!(edited.collected().as_deref(), Some(&[3, 1, 2][..]));
-        assert_eq!((0..4).map(|i| edited.is_located(i)).collect::<Vec<_>>(), [false, true, true, true]);
-        assert_eq!(loaded.collected().as_deref(), Some(&[1, 0][..]), "control: the loaded lists");
-        assert!(LightPartition::default().relisted(vec![(0, None)], &own).is_located(0), "lights no level listed stay so");
+        let loaded = LightPartition::new([listed(0.0, &[5]), listed(1.0, &[5]), listed(2.0, &[6])]);
+        let mut edited = loaded.clone();
+        for (light, listing) in [(1, listed(9.0, &[6])), (0, None), (3, listed(3.0, &[5]))] {
+            edited.relist(light, listing);
+        }
+        assert_eq!(walked(&edited, &[5, 6]), [3, 1, 2]);
+        assert_eq!([0, 1, 2, 3].map(|light| edited.is_located(light)), [false, true, true, true]);
+        assert_eq!(walked(&loaded, &[5]), [1, 0], "control: the loaded lists");
     }
 }

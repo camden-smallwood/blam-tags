@@ -1,13 +1,21 @@
-//! Tests of Halo CE's effects (moved from Baboon's ce/effects/tests).
-
-// The imports the module these tests were written in had.
+use crate::bitmaps::bitmap_group_halo1::CeSpriteSheet;
+use crate::effects::classic_effects::{CeSpriteLook, StreamKey};
+use crate::effects::effect_rules::EffectRules;
+use crate::effects::effect_world::PartKey;
+use crate::effects::effects::definition::{CreateIn, PartConditions, PartRun};
+use crate::effects::effects_halo1::draw::sprite_basis;
+use crate::effects::effects_halo1::events::{Distribution, event_particle_count, integral};
+use crate::effects::effects_halo1::particle::{CeParticle, Pose};
+use crate::effects::effects_halo1::read::CeParticleDefinition;
+use crate::effects::effects_halo1::sim::{MOST_PARTICLES, ParticlePool};
+use crate::game::game_clock::SimClock;
+use crate::physics::point_physics::Medium;
+use crate::render::render_blend_halo1::FramebufferBlend;
 use crate::render::render_view::ViewFrame;
+use crate::tag_files::tag_options_halo1::{FadeMode, ParticleOrientation};
 use blam_tags::math::real_math::dot;
-use crate::effects::effects_halo1::events::*;
-use crate::effects::effects_halo1::sim::*;
-use crate::effects::effects_halo1::draw::*;
-
-use crate::tag_files::tag_options_halo1::ParticleOrientation;
+use blam_tags_definitions::runtime::TagReference;
+use std::sync::Arc;
 
 /// `effect_update`'s byte: truncated, then its low eight bits.
 #[test]
@@ -26,31 +34,16 @@ fn an_event_particle_count_wraps_as_the_byte_it_is_kept_in() {
 /// fps frame owes a quarter of one, and the tick lands on the fourth.
 #[test]
 fn effects_tick_at_30_whatever_the_frame_rate() {
-    let inputs = |_| CeObjectInputs {
-        outputs: [0.0; 4],
-        active: [false; 4],
-        change_colors: [[0.0; 3]; 4],
-    };
-    let mut field = CeParticleField::default();
-    field.advance(&[], &CeEventPlays::default(), inputs, CeAdvanceTo { bones: None, ground: 0.0, time: 10.0, load: 0 }, 0);
-    let settled = field.tick;
-    let mut ticks = Vec::new();
+    let mut clock = SimClock::default();
+    let policy = &EffectRules::HALO1.step;
+    clock.advance(10.0, 0, policy, 0.0, &mut || {}, &mut |_, _| {});
+    let mut count = 0;
+    let mut counts = Vec::new();
     for frame in 1..=8 {
-        field.advance(
-            &[],
-            &CeEventPlays::default(),
-            inputs,
-            CeAdvanceTo {
-                bones: None,
-                ground: 0.0,
-                time: 10.0 + frame as f32 / 120.0,
-                load: 0,
-            },
-            0,
-        );
-        ticks.push(field.tick - settled);
+        clock.advance(10.0 + f64::from(frame) / 120.0, 0, policy, 0.0, &mut || {}, &mut |_, _| count += 1);
+        counts.push(count);
     }
-    assert_eq!(ticks, [0, 0, 0, 1, 1, 1, 1, 2]);
+    assert_eq!(counts, [0, 0, 0, 1, 1, 1, 1, 2]);
 }
 
 #[test]
@@ -86,53 +79,81 @@ fn an_event_lets_go_its_particles_along_its_distribution() {
     assert_eq!(integral(BuildupAndFalloff, 0.5), 0.5);
     assert_eq!(integral(Constant, -1.0), 0.0);
 }
-/// The effects a step reads are the object's own and then the spawned ones,
-/// numbered as one list. Reading them in place must number them exactly as
-/// the joined copy did.
 #[test]
-fn spawned_effects_are_numbered_after_the_objects_own_without_a_copy() {
-    let own = [10, 11, 12];
-    let spawned = [20, 21];
-    let list = crate::effects::effects_halo1::sim::Chained::new(&own, &spawned);
-    let joined: Vec<i32> = own.iter().chain(&spawned).copied().collect();
-    for (index, want) in joined.iter().enumerate() {
-        assert_eq!(list.get(index), Some(want));
-    }
-    assert_eq!(list.get(joined.len()), None);
-    assert_eq!(list.iter().copied().collect::<Vec<_>>(), joined);
-    let none: [i32; 0] = [];
-    assert_eq!(crate::effects::effects_halo1::sim::Chained::new(&none, &spawned).get(1), Some(&21));
+fn effect_creation_conditions_use_the_location_medium() {
+    let air = PartRun::OUTSIDE;
+    let water = PartRun { medium: Medium::Water, ..air };
+    let runs = |create_in, at| PartConditions { create_in, ..PartConditions::default() }.runs(at);
+    assert!(runs(CreateIn::AirOnly, &air));
+    assert!(!runs(CreateIn::AirOnly, &water));
+    assert!(runs(CreateIn::WaterOnly, &water));
+    assert!(!runs(CreateIn::WaterOnly, &air));
+    assert!(runs(CreateIn::Any, &air) && runs(CreateIn::Any, &water));
+    assert!(!runs(CreateIn::SpaceOnly, &air) && !runs(CreateIn::SpaceOnly, &water));
 }
 
-/// A particle's effect carries its velocity per tick; what it makes inherits
-/// it per second, systems and particles alike.
 #[test]
-fn a_spawned_effect_hands_on_its_velocity_per_second() {
-    let spawn = crate::effects::effects_halo1::place::CeSpawn {
-        scales: [1.0; 2],
-        color: [1.0; 3],
-        velocity: [0.1, 0.0, -0.2],
-    };
-    let [x, y, z] = spawn.velocity_per_second();
-    assert!((x - 3.0).abs() < 1e-4 && y == 0.0 && (z + 6.0).abs() < 1e-4);
-}
-/// CE-FX-AUDIT: `create in` per location (`sub_526210`, `sub_525640` with
-/// `scenario_location_underwater`): air only is made out of the water,
-/// water only in it, any anywhere, space only never. Control: with no
-/// water sampler (an object preview) air only is made and water only is
-/// not.
-#[test]
-fn create_in_follows_the_water_at_the_location() {
-    let below = |point: [f32; 3]| point[2] < 0.0;
-    // The object's own location is dry whatever the point: its cluster's fog is no water.
-    let water = CeWater { underwater: std::sync::Arc::new(below), located: std::sync::Arc::new(|_| false), current: std::sync::Arc::new(below) };
-    let (wet, dry) = ([0.0, 0.0, -1.0], [0.0, 0.0, 1.0]);
-    assert!(!CreateIn::AirOnly.allows(Some(&water), wet, true) && CreateIn::AirOnly.allows(Some(&water), dry, true));
-    assert!(CreateIn::WaterOnly.allows(Some(&water), wet, true) && !CreateIn::WaterOnly.allows(Some(&water), dry, true));
-    assert!(CreateIn::Any.allows(Some(&water), wet, true) && CreateIn::Any.allows(Some(&water), dry, true));
-    assert!(!CreateIn::SpaceOnly.allows(Some(&water), dry, true));
-    assert!(CreateIn::AirOnly.allows(None, wet, true) && !CreateIn::WaterOnly.allows(None, wet, true), "control: a preview has no water");
-    // An effect the object holds asks with the object's location: the
-    // same wet point is not under water there (a spawned one, above, is).
-    assert!(CreateIn::AirOnly.allows(Some(&water), wet, false) && !CreateIn::WaterOnly.allows(Some(&water), wet, false), "the object's location decides");
+fn the_level_pool_refuses_a_new_particle_without_replacing_an_old_one() {
+    let tag = TagReference { group: None, path: String::new() };
+    let definition = Arc::new(CeParticleDefinition {
+        tag: tag.clone(),
+        flags: Default::default(),
+        physics: None,
+        lifespan: [1.0; 2],
+        fade_in: 0.0,
+        fade_out: 0.0,
+        minimum_size: 0.0,
+        radius_animation: [1.0; 2],
+        animation_rate: [0.0; 2],
+        contact_deterioration: 0.0,
+        fade_end_size: 0.0,
+        first_sequence: 0,
+        sequence_counts: [0, 1, 0],
+        orientation: ParticleOrientation::default(),
+        sprite_scale: 1.0,
+        sheet: Arc::new(CeSpriteSheet { bitmap: tag.clone(), sizes: Vec::new(), sequences: Vec::new(), image_widths: Vec::new() }),
+        look: Arc::new(CeSpriteLook {
+            bitmap: tag,
+            blend: FramebufferBlend::Add,
+            nonlinear_tint: false,
+            clamp: false,
+            point_sampled: false,
+            fades: FadeMode::None,
+            sort: Default::default(),
+            secondary: None,
+        }),
+        collision_effect: None,
+        death_effect: None,
+    });
+    let pose = Pose { place: [0.0; 3], direction: [1.0, 0.0, 0.0], rotation: 0.0 };
+    let mut pool = ParticlePool::default();
+    for slot in 0..=MOST_PARTICLES {
+        pool.add(CeParticle {
+            definition: Arc::clone(&definition),
+            key: PartKey { run: (slot % 2) as u32, slot: slot as u32 },
+            stream: StreamKey { object: None, deterministic: false },
+            depth: 0,
+            ride: None,
+            frame: [0.0; 12],
+            pose,
+            before: pose,
+            velocity: [0.0; 3],
+            age: 0.0,
+            lifespan: 1.0,
+            frame_time: 0.0,
+            frame_span: 1.0,
+            sequence: 0,
+            sprite: 0,
+            phase: 2,
+            angular_velocity: 0.0,
+            radius: 1.0,
+            color: [1.0; 4],
+            flags: 0,
+            undrawn: 0,
+            cluster: None,
+        });
+    }
+    assert_eq!(pool.count(), MOST_PARTICLES);
+    assert!(pool.is_full());
+    assert!(pool.0.iter().enumerate().all(|(slot, particle)| particle.key.slot as usize == slot));
 }

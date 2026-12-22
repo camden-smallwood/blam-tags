@@ -30,6 +30,19 @@ use super::named;
 /// The `new_hud_definition` group.
 pub const NHDT: u32 = u32::from_be_bytes(*b"nhdt");
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SpecialHudType {
+    #[default]
+    Unspecial,
+    SbPlayerEmblem,
+    SbOtherPlayerEmblem,
+    SbPlayerScoreMeter,
+    SbOtherPlayerScoreMeter,
+    UnitShieldMeter,
+    MotionSensor,
+    TerritoryMeter,
+}
+
 /// A unit's share of the screen's height.
 pub const UNITS_HIGH: f32 = 960.0;
 
@@ -72,7 +85,7 @@ const QUARTERSCREEN: ScreenModes = ScreenModes::of(&[ScreenMode::QuarterscreenWi
 /// `tag`, a Halo 2 `new_hud_definition`, with the sprites, fonts and text
 /// sizes its widgets name for the screen `mode`: split screen has smaller
 /// ones of its own.
-pub fn read_h2_hud_definition(tag: &TagFile, mode: ScreenMode) -> HudDefinition {
+pub(super) fn read_h2_hud_definition(tag: &TagFile, mode: ScreenMode) -> HudDefinition {
     let (definition, _) = nhdt::NewHudDefinitionBlockStruct::decode_root(tag.root(), GameId::Halo2);
     let mut hud = HudDefinition::default();
     for (index, widget) in definition.bitmap_widgets.iter().enumerate() {
@@ -97,7 +110,7 @@ fn of_mode<T>(mode: ScreenMode, [full, half, quarter]: [T; 3]) -> T {
 }
 
 fn bitmap_widget(widget: &nhdt::HudBitmapWidgetsStruct, index: usize, mode: ScreenMode) -> Widget {
-    use nhdt::{HudBitmapWidgetsStructFlags as Flag, HudBitmapWidgetsStructSpecialHudType as Special};
+    use nhdt::HudBitmapWidgetsStructFlags as Flag;
     // No sequence (-1, the scoreboard's in quarter screen) draws nothing
     // there.
     let sequence = of_mode(
@@ -134,7 +147,17 @@ fn bitmap_widget(widget: &nhdt::HudBitmapWidgetsStruct, index: usize, mode: Scre
     // how far the bar is lit (`flash_extension`), input 2 where the shield
     // stood before a hit (`flash_leading_edge_position`), the part between
     // flashing as the shield lost. With nothing lost, both are the shield.
-    let external_inputs = if widget.special_hud_type.get() == Some(Special::UnitShieldMeter) {
+    let h2_special = match widget.special_hud_type.name() {
+        Some("s.b. player emblem") => SpecialHudType::SbPlayerEmblem,
+        Some("s.b. other player emblem") => SpecialHudType::SbOtherPlayerEmblem,
+        Some("s.b. player score meter") => SpecialHudType::SbPlayerScoreMeter,
+        Some("s.b. other player score meter") => SpecialHudType::SbOtherPlayerScoreMeter,
+        Some("unit shield meter") => SpecialHudType::UnitShieldMeter,
+        Some("motion sensor") => SpecialHudType::MotionSensor,
+        Some("territory meter") => SpecialHudType::TerritoryMeter,
+        _ => SpecialHudType::Unspecial,
+    };
+    let external_inputs = if h2_special == SpecialHudType::UnitShieldMeter {
         ["UNIT shield".to_owned(), "UNIT shield".to_owned()]
     } else {
         let [first, second, _, _] = inputs;
@@ -145,6 +168,7 @@ fn bitmap_widget(widget: &nhdt::HudBitmapWidgetsStruct, index: usize, mode: Scre
         base: Base {
             name: widget.name.0.clone(),
             h2_effect,
+            h2_special,
             fields_at: Some(Arc::new(FieldsAt { hud: None, steps: vec![("bitmap widgets", index)], run: None })),
             external_inputs,
             flat: true,

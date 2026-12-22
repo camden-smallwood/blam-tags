@@ -1,77 +1,75 @@
-//! Halo 2 object lighting in a level: the lightmap sample under an object
-//! and its mapping through the level's `chocolate_mountain` into the 80-byte
-//! render lighting record the shaders read (MCC `halo2_tag_test.exe`,
-//! `objects\object_lights.cpp`). No Ares counterpart. Package H2-E.
+//! Halo 2 object lighting in a level: the light on the surface that an
+//! object's rays meet, mapped through the level's `chocolate_mountain` into
+//! the 80-byte render lighting record the shaders read
+//! (`objects\object_lights.cpp`). No Ares counterpart. Addresses with M are
+//! `halo2_tag_test.exe`'s, the others Sapien's.
 //!
-//! The sample (`object_lights_get_radiosity` M `0x8FF190`):
+//! # Which light an object gets (`0xA5DBC0`, M `0x8FF190`)
 //!
-//! 1. Only when the BSP's lightmaps are available (`render_lightmaps_available`
-//!    M `0x91F550`); otherwise the function returns success without writing,
-//!    and the zeroed radiosity of a new render state is mapped (3-h2 §5.1).
-//! 2. Rays from the object's centre (datum +48), offset 0.001 against the
-//!    ray (`object_lights_sample_lightmap_rays` M `0x8FD7E0`): one (0, 0, −10),
-//!    or with the definition flag `search cardinal direction lightmaps on
-//!    failure` five (±x, ±y 10 wu, then (0, 0, −40)), then the single down ray
-//!    once more when those all fail.
-//! 3. A ray hits the structure collision (`object_lights_cast_ray` M
-//!    `0x52AF60`, flags `0x0480090D`); `structure_hit_find_render_triangle`
-//!    (M `0x52A910`) walks the hit leaf's `surface references` (instance
-//!    hits: the definition's `render leaves` and `surface references`), keeps
-//!    those whose collision `bsp3d node` lies on the hit plane, and takes the
-//!    first render triangle (`strip index`, three indices of the section)
-//!    that holds the hit point (point-in-triangle on the dominant axis,
-//!    M `0x41F0B0`), with its barycentric `(s, t)`.
-//! 4. The surface (`object_lights_sample_surface` M `0x8FDB70`): a
-//!    transparent part fails; the lightmap colour is the cluster's or a
-//!    per-pixel instance's lightmap page texel at the triangle's
-//!    interpolated lightmap UV (`lightmap triangle index` × 3,
-//!    `section_triangle_interpolate_lightmap_texcoord` M `0x8FBF00`; texel
-//!    fetch M `0x9288F0`: `trunc(size·uv − 0.5)` wrapped), or a per-vertex
-//!    instance's interpolated bucket colour (M `0x8FFF90`); the diffuse
-//!    colour is the part's shader's diffuse map (`runtime properties[0].
-//!    diffuse map`, M `0x5D9EE0`) at the interpolated texcoord, (0.5, 0.5,
-//!    0.5) when unavailable; the incident vector is the interpolated
-//!    per-vertex incident radiosity (M `0x900A10`). Colours are stored as
-//!    pixel32 (8 bits a channel).
+//! 1. Where the BSP's lightmaps are not available (`render_lightmaps_available`
+//!    `0xA86CB0`) the game writes nothing and reports success: the zeroed
+//!    radiosity of a new render state is mapped.
+//! 2. Rays from the center of its bounding sphere, begun 0.001 of themselves
+//!    behind it (`0xA5C210`): one (0, 0, -10), or five for a definition with
+//!    `search cardinal direction lightmaps on failure`, +-10 along x and y and
+//!    40 down. The first that meets a surface decides. When all five fail the
+//!    game casts the single one too and does not count what it finds.
+//! 3. A ray meets the level ([`sample_ray`]) or another object, whichever is
+//!    nearer (`Halo2ObjectLighter::met`).
+//! 4. What flies, and found no light below, takes the sky's
+//!    (`Halo2ObjectLighter::sky_light`).
+//! 5. Else the record stays what a new render state holds,
+//!    [`Halo2RenderLighting::render_default`].
+//!
+//! An object with `use static massive lightmap sample` that is created at map
+//! load has the mean of 64 rays instead, and keeps it wherever it goes
+//! (`mean_light`).
 //!
 //! The mapping (`object_lighting_from_radiosity` M `0x8FC300`,
 //! `object_lighting_apply_global_lighting` M `0x8FCD70`,
 //! `object_lighting_exclude_from_up` M `0x8FFBF0`) is ported as read; see
 //! [`object_lighting_from_radiosity`].
 //!
-//! Not modelled: objects are not in the level collision, so a ray never
-//! hits another object (the object-on-object branch of M `0x8FDB70`); the
-//! sky fallback (M `0x8FEA40`, aircraft, bipeds in state 2 and flagged
-//! creatures only); the fake lightprobes of `use static massive lightmap
-//! sample` (built from objects already alive at BSP activation, 2-h2 §2.5);
-//! the over-time interpolation (a level at rest snaps to its first sample).
+//! Not modelled: that a second and later sample of an object meets scenery
+//! and machines alone (a still level shows the first), and the blend of a
+//! moving object toward its newest sample, which an edit never starts.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+use std::f32::consts::{PI, TAU};
+use std::sync::{Arc, OnceLock};
+
+use blam_tags::TagStruct;
+use blam_tags::math::RealEulerAngles3d;
 use blam_tags::math::color_math::rgb_luminance_halo2;
-
-use blam_tags::tag_files::tag_fields::TagFieldType;
-use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealVector3d};
-use blam_tags::tag_function::h2::H2Function;
-use blam_tags::{TagFile, TagStruct};
-
-use crate::geometry::geometry_definitions::LevelMesh;
-use crate::geometry::geometry_sampling::{StoredTexels, object_struct};
-use crate::objects::object_placement::{CreatedObject, ObjectType};
-use crate::physics::collision_bsp::{BspHit, CollisionBspModel, CollisionTestFlags};
-use crate::physics::collision_instanced_geometry::to_local;
-use crate::scenario::scenario_constants::BspIndex;
-use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, LightmapRecordKind};
-use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
-use crate::structures::structures::{LightmappingPolicy, tag_ref_field};
-use crate::tag_files::BackendTags;
+use blam_tags::math::matrix_math::{euler_basis, transform_point, transform_vector};
+use blam_tags::math::real_math::{BoundingSphere, length, lerp_points, plus, plus_scaled, saturate, scaled, unit_by_reciprocal};
+use blam_tags::render_geometry::{GeometryParams, GeometryPiece, RenderGeometry, RenderMeshView, TriangleHit, VertexStream};
 use blam_tags_definitions::runtime::TagReference;
-use blam_tags::math::real_math::length;
-use blam_tags::math::real_math::scaled;
-use blam_tags::math::real_math::unit_by_reciprocal;
+
+use crate::effects::surroundings::SurroundingLight;
+use crate::geometry::geometry_definitions_halo2::{H2Prt, h2_prt_lighting};
+use crate::geometry::geometry_sampling::{StoredTexels, sampled_bsps, shade, vertices_of};
+use crate::geometry::geometry_sampling_halo2::{
+    Halo2Sampling, Halo2TriangleHit, RaySample, halo2_sampling_load, halo2_texel, lightmaps_available, sample_ray, shader_diffuse_map,
+};
+use crate::geometry::render_geometry::shown_meshes;
+use crate::objects::object_definitions::{ObjectDefinition, ObjectModel};
+use crate::objects::object_lighting_flags::ObjectLightmapMode;
+use crate::objects::object_placement::{ObjectIndex, ObjectOrigin, ObjectType, halo2_created_at_map_load};
+use crate::objects::object_states::ObjectLight;
+use crate::physics::collision_bsp::{CollisionSurface, CollisionTestFlags};
+use crate::physics::collisions::{LeafLocator, LevelCollision, LevelHit};
+use crate::render::chocolate_mountain_definitions::{ChocolateMountain, MappingFunction};
+use crate::render::render_objects_static_lighting::{GameLighting, LightRay, LightingScene, MetObject, Subject, Unlit};
+use crate::scenario::par_map::par_map;
+use crate::scenario::scenario_constants::BspMask;
+use crate::scenario::scenario_zone_state::Level;
+use crate::structures::structures_halo2::H2Probes;
+use crate::tag_files::Tags;
 
 // ---------------------------------------------------------------- the record
 
-/// The 80-byte render lighting block (`render_lighting`, 2-h2 §2.1).
+/// The 80-byte render lighting block (`render_lighting`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Halo2RenderLighting {
     pub ambient: [f32; 3],
@@ -103,8 +101,8 @@ impl Halo2RenderLighting {
         }
     }
 
-    /// The NULL record clusters draw with in lightmap mode 3: every colour
-    /// and vector black (2-h2 §2.7).
+    /// The NULL record clusters draw with in lightmap mode 3: every color
+    /// and vector black.
     pub fn null() -> Self {
         Halo2RenderLighting {
             ambient: [0.0; 3],
@@ -120,7 +118,7 @@ impl Halo2RenderLighting {
 }
 
 /// A 20-byte radiosity sample: incident vector (its length is the accuracy),
-/// diffuse colour and lightmap colour, the two colours as pixel32.
+/// diffuse color and lightmap color, the two colors as pixel32.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Halo2Radiosity {
     pub incident: [f32; 3],
@@ -136,146 +134,22 @@ pub fn pixel32_round_trip(c: [f32; 3]) -> [f32; 3] {
 
 // ---------------------------------------------------------------- chocolate mountain
 
-/// One mapping function (`mapping_function`: a byte block holding the
-/// function).
-pub type MappingFunction = Option<H2Function>;
-
 fn evaluate(f: &MappingFunction, x: f32) -> f32 {
     // `c_function_definition::evaluate(x, 1.0)` then its output range
     // (M `0x5CF760`, `0x5D1010`); a missing function reads 0.
     f.as_ref().map_or(0.0, |f| f.evaluate_scalar(x, 1.0))
 }
 
-/// One `lighting variables` element (160 bytes).
-#[derive(Debug, Clone, Default)]
-pub struct LightingVariables {
-    /// `object affected`: bit 0 `all`, bit `type + 1` for each type.
-    pub object_affected: u32,
-    pub brightness_offset: f32,
-    pub primary_min: [f32; 3],
-    pub primary_max: [f32; 3],
-    /// Degrees.
-    pub primary_exclusion_angle: f32,
-    pub primary_function: MappingFunction,
-    pub secondary_min_lightmap: [f32; 3],
-    pub secondary_max_lightmap: [f32; 3],
-    pub secondary_min_diffuse: [f32; 3],
-    pub secondary_max_diffuse: [f32; 3],
-    /// Degrees.
-    pub secondary_z_rotation: f32,
-    pub secondary_function: MappingFunction,
-    pub ambient_min: [f32; 3],
-    pub ambient_max: [f32; 3],
-    pub ambient_function: MappingFunction,
-    pub shadow_function: MappingFunction,
-}
-
-/// A `chocolate_mountain` (`gldf`) tag.
-#[derive(Debug, Clone, Default)]
-pub struct ChocolateMountain {
-    pub tag: TagReference,
-    pub elements: Vec<LightingVariables>,
-}
-
-impl ChocolateMountain {
-    /// The element for Halo 2 object type index `type_index`: the **last**
-    /// element whose `object affected` has bit `type + 1` or bit 0 (the
-    /// loop keeps overwriting, asserting on a second match; M `0x8FCD70`).
-    pub fn element_for(&self, type_index: u32) -> Option<&LightingVariables> {
-        self.elements.iter().rev().find(|e| e.object_affected & (1 << (type_index + 1)) != 0 || e.object_affected & 1 != 0)
-    }
-
-    pub fn from_tag(r: &TagReference, tag: &TagFile) -> Self {
-        let root = tag.root();
-        let elements = root
-            .field("lighting variables")
-            .and_then(|f| f.as_block())
-            .map(|b| b.iter().map(|e| lighting_variables(&e)).collect())
-            .unwrap_or_default();
-        ChocolateMountain { tag: r.clone(), elements }
-    }
-}
-
-fn rgb(s: &TagStruct<'_>, name: &str) -> [f32; 3] {
-    let c = s.read_rgb(name);
-    [c.red, c.green, c.blue]
-}
-
-/// The bytes of a `mapping_function` struct's `data` byte block.
-pub fn mapping_function_bytes(s: &TagStruct<'_>) -> Option<Vec<u8>> {
-    let block = s.field("data")?.as_block()?;
-    block.iter().map(|e| e.read_int_any("Value").map(|v| v as i8 as u8)).collect()
-}
-
-/// The function of a struct whose function is its struct field named `name`
-/// (the custom editor field of the same name is skipped).
-fn function_named(s: &TagStruct<'_>, name: &str) -> MappingFunction {
-    let f = s
-        .fields()
-        .filter(|f| f.field_type() == TagFieldType::Struct)
-        .find(|f| blam_tags::tag_files::tag_field_names::clean_field_name(f.name()).eq_ignore_ascii_case(name))?
-        .as_struct()?;
-    let bytes = mapping_function_bytes(&f)?;
-    H2Function::parse(&bytes).ok()
-}
-
-fn lighting_variables(e: &TagStruct<'_>) -> LightingVariables {
-    let mut out = LightingVariables {
-        object_affected: e.read_int_any("object affected").unwrap_or(0) as u32,
-        brightness_offset: e.read_real("Lightmap brightness offset").unwrap_or(0.0),
-        ..LightingVariables::default()
-    };
-    if let Some(p) = e.field("primary light").and_then(|f| f.as_struct()) {
-        out.primary_min = rgb(&p, "Min lightmap color");
-        out.primary_max = rgb(&p, "Max lightmap color");
-        out.primary_exclusion_angle = p.read_real("exclusion angle from up").unwrap_or(0.0);
-        out.primary_function = function_named(&p, "function");
-    }
-    if let Some(s) = e.field("secondary light").and_then(|f| f.as_struct()) {
-        out.secondary_min_lightmap = rgb(&s, "Min lightmap color");
-        out.secondary_max_lightmap = rgb(&s, "Max lightmap color");
-        out.secondary_min_diffuse = rgb(&s, "Min diffuse sample");
-        out.secondary_max_diffuse = rgb(&s, "Max diffuse sample");
-        out.secondary_z_rotation = s.read_real("z axis rotation").unwrap_or(0.0);
-        out.secondary_function = function_named(&s, "function");
-    }
-    if let Some(a) = e.field("ambient light").and_then(|f| f.as_struct()) {
-        out.ambient_min = rgb(&a, "Min lightmap sample");
-        out.ambient_max = rgb(&a, "Max lightmap sample");
-        out.ambient_function = function_named(&a, "function");
-    }
-    if let Some(sh) = e.field("lightmap shadows").and_then(|f| f.as_struct()) {
-        out.shadow_function = function_named(&sh, "function 1");
-    }
-    out
-}
-
-/// Halo 2's `gldf` group by its own name (its tags' extension).
-pub const CHOCOLATE_MOUNTAIN_GROUP: &str = "chocolate_mountain";
-
-/// The global lighting a level maps with: `scenario.global lighting`, else
-/// `globals.default global lighting` (M `0x8FC300`). Both fields reference
-/// Halo 2's `gldf` group, whose tags are `.chocolate_mountain`: the
-/// cross-game group table names `gldf` `cheap_light` (another game's group,
-/// `blam-tags`' `the_cross_game_group_table_is_wrong_for_these_groups_only`),
-/// so the read names the group from Halo 2's own table
-/// ([`BackendTags::group_name`]; F16 H2-SENT: the tag never read and every
-/// object took the hard-coded fallback).
-pub fn chocolate_mountain_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> Option<ChocolateMountain> {
-    let r = level.scenario.global_lighting.clone().or_else(|| match p.read_tag_shared("globals", "globals\\globals") {
-        Ok(t) => tag_ref_field(&t.root(), "default global lighting"),
-        Err(e) => {
-            warnings.push(format!("globals: {e}"));
-            None
-        }
+/// The global lighting a level maps with: the scenario's `global lighting`,
+/// else the globals' `default global lighting` (M `0x8FC300`).
+pub(crate) fn level_global_lighting(level: &Level, tags: &Tags) -> Option<Arc<ChocolateMountain>> {
+    let lighting = level.scenario.settings.global_lighting.clone().or_else(|| {
+        let globals = tags.noted(tags.tag((b"matg", r"globals\globals")))?;
+        let root = globals.root();
+        let lighting = root.reference("default global lighting")?;
+        Some(TagReference { group: Some(lighting.group), path: lighting.name.to_owned() })
     })?;
-    match p.read_reference_shared(&r) {
-        Ok(t) => Some(ChocolateMountain::from_tag(&r, &t)),
-        Err(e) => {
-            warnings.push(format!("global lighting {}: {e}", r.path));
-            None
-        }
-    }
+    tags.noted(tags.runtime::<ChocolateMountain>(&lighting, &()))
 }
 
 // ---------------------------------------------------------------- the mapping
@@ -286,10 +160,10 @@ fn clamp3(c: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> [f32; 3] {
 }
 
 /// `object_lighting_exclude_from_up` (M `0x8FFBF0`): `|z|` is limited to
-/// `cos(angle)` (sign kept); the horizontal part is normalised (a vector with
+/// `cos(angle)` (sign kept); the horizontal part is normalized (a vector with
 /// no horizontal part, both components under 0.01, becomes +x) and scaled so
 /// the result is unit length. `angle` in radians, taken by `cos` as given.
-pub fn exclude_from_up(n: [f32; 3], angle: f32) -> [f32; 3] {
+fn exclude_from_up(n: [f32; 3], angle: f32) -> [f32; 3] {
     let c = angle.cos();
     let mut z = n[2];
     if z.abs() > c {
@@ -310,7 +184,7 @@ pub fn exclude_from_up(n: [f32; 3], angle: f32) -> [f32; 3] {
 
 /// A rotation of `v` about world up by `angle` radians `[inferred: the up
 /// vector and the sense of M 0x421A90]`.
-pub fn rotate_about_up(v: [f32; 3], angle: f32) -> [f32; 3] {
+fn rotate_about_up(v: [f32; 3], angle: f32) -> [f32; 3] {
     let (s, c) = angle.sin_cos();
     [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]]
 }
@@ -319,29 +193,36 @@ pub fn rotate_about_up(v: [f32; 3], angle: f32) -> [f32; 3] {
 /// index `type_index` (biped 0 … creature 12). With an element of `global`
 /// for the type, `object_lighting_apply_global_lighting` (M `0x8FCD70`):
 ///
-/// - `L` = lightmap colour + `Lightmap brightness offset`; `a` = accuracy;
-///   `n̂` = the incident vector normalised;
-/// - primary colour = clamp(L, primary min, max) × f_primary(a); direction =
+/// - `L` = lightmap color + `Lightmap brightness offset`; `a` = accuracy;
+///   `n̂` = the incident vector normalized;
+/// - primary color = clamp(L, primary min, max) × f_primary(a); direction =
 ///   −exclude(n̂, exclusion angle × π/180);
-/// - secondary colour = (clamp(L, sec. lightmap) × clamp(D, sec. diffuse) ×
+/// - secondary color = (clamp(L, sec. lightmap) × clamp(D, sec. diffuse) ×
 ///   a² + clamp(L, primary) × (1 − a²)) × f_secondary(a); direction =
 ///   exclude(n̂) rotated about up by `z axis rotation` × π/180;
 /// - ambient = clamp(L, ambient min, max) × f_ambient(lum L) × 1.4 ×
 ///   (1 − (0.1a + 0.6));
-/// - shadow direction = −n̂ with z forced to at most −0.75, renormalised;
+/// - shadow direction = −n̂ with z forced to at most −0.75, renormalized;
 ///   opacity = f_shadows(clamp01(2 lum D)).
 ///
 /// Without one, the hard-coded fallback: exclusion 15 **radians** (passed to
-/// `cos` unconverted, 3-h2 §5.2), rotation 5°, `D' = clamp(D, 0.25, 0.75)`,
+/// `cos` unconverted), rotation 5°, `D' = clamp(D, 0.25, 0.75)`,
 /// primary `L (0.4 + 0.05a)`, secondary `(L(1 − a²) + 2 clamp01(2 L D') a²)
 /// (0.4 − 0.05a)`, ambient `L (1 − (0.1a + 0.6)) (0.7 + (k − 0.7) lum L)`
 /// with k = 1.18 for biped, vehicle, weapon (type ≤ 2), else 0.75; shadow
-/// direction `normalise(−n̂ with z doubled)`, opacity 1 `[inferred: the
-/// scale factors after the decompiled part, 2-h2 §2.4]`. The three colours
+/// direction `normalize(−n̂ with z doubled)`, opacity 1 `[inferred: the
+/// scale factors after the decompiled part]`. The three colors
 /// end clamped to [0, 1].
 pub fn object_lighting_from_radiosity(r: &Halo2Radiosity, global: Option<&ChocolateMountain>, type_index: u32) -> Halo2RenderLighting {
+    map_radiosity(r, global, type_index, true)
+}
+
+/// [`object_lighting_from_radiosity`]. `from_up`: whether the lights are kept
+/// away from straight up and down ([`exclude_from_up`]).
+fn map_radiosity(r: &Halo2Radiosity, global: Option<&ChocolateMountain>, type_index: u32, from_up: bool) -> Halo2RenderLighting {
     let a = length(r.incident);
     let n = unit_by_reciprocal(r.incident);
+    let apart = |angle: f32| if from_up { exclude_from_up(n, angle) } else { n };
     let d = r.diffuse;
     let mut out = Halo2RenderLighting::null();
     out.accuracy = a;
@@ -349,7 +230,7 @@ pub fn object_lighting_from_radiosity(r: &Halo2Radiosity, global: Option<&Chocol
     if let Some(e) = global.and_then(|g| g.element_for(type_index)) {
         let l = r.lightmap.map(|c| c + e.brightness_offset);
         let primary = clamp3(l, e.primary_min, e.primary_max);
-        let dir = exclude_from_up(n, e.primary_exclusion_angle.to_radians());
+        let dir = apart(e.primary_exclusion_angle.to_radians());
         out.primary_direction = dir.map(|x| -x);
         let lm = clamp3(l, e.secondary_min_lightmap, e.secondary_max_lightmap);
         let df = clamp3(d, e.secondary_min_diffuse, e.secondary_max_diffuse);
@@ -371,7 +252,7 @@ pub fn object_lighting_from_radiosity(r: &Halo2Radiosity, global: Option<&Chocol
         out.ambient = scaled(ambient, fa);
     } else {
         let l = r.lightmap;
-        let dir = exclude_from_up(n, 15.0);
+        let dir = apart(15.0);
         out.primary_direction = dir.map(|x| -x);
         let dd = d.map(|c| c.clamp(0.25, 0.75));
         let lit = [0, 1, 2].map(|i| (2.0 * (2.0 * l[i] * dd[i]).clamp(0.0, 1.0)).max(0.0));
@@ -390,703 +271,642 @@ pub fn object_lighting_from_radiosity(r: &Halo2Radiosity, global: Option<&Chocol
 }
 
 /// Halo 2's object type index (M `0xEAB48C`): biped 0, vehicle 1, weapon 2,
-/// equipment 3, scenery 6, machine 7, control 8, light fixture 9, sound
-/// scenery 10, crate 11, creature 12.
+/// equipment 3, garbage 4, projectile 5, scenery 6, machine 7, control 8,
+/// light fixture 9, sound scenery 10, crate 11, creature 12. The kinds of the
+/// other games count as scenery.
 pub fn halo2_type_index(t: ObjectType) -> u32 {
     match t {
         ObjectType::Biped => 0,
         ObjectType::Vehicle => 1,
         ObjectType::Weapon => 2,
         ObjectType::Equipment => 3,
-        ObjectType::Scenery => 6,
+        ObjectType::Garbage => 4,
+        ObjectType::Projectile => 5,
+        ObjectType::Scenery
+        | ObjectType::Terminal
+        | ObjectType::Giant
+        | ObjectType::EffectScenery
+        | ObjectType::ArgDevice
+        | ObjectType::Dispenser
+        | ObjectType::Spawner
+        | ObjectType::Placeholder => 6,
         ObjectType::Machine => 7,
         ObjectType::Control => 8,
         ObjectType::LightFixture => 9,
         ObjectType::SoundScenery => 10,
         ObjectType::Crate => 11,
         ObjectType::Creature => 12,
-        _ => 6,
     }
 }
 
 // ---------------------------------------------------------------- the sample
-
-/// A leaf's run of `surface references`: `(first, count)`.
-#[derive(Debug, Clone, Default)]
-pub struct RenderLeaves {
-    pub leaves: Vec<(u32, u32)>,
-    /// `(strip index, lightmap triangle index, bsp node index)`.
-    pub references: Vec<(u16, u16, i32)>,
-}
-
-impl RenderLeaves {
-    /// The sbsp's `leaves` and `surface references`, or an instance
-    /// definition's `render leaves` and `surface references`.
-    pub fn read(s: &TagStruct<'_>, leaves: &str) -> RenderLeaves {
-        let leaves = s
-            .field(leaves)
-            .and_then(|f| f.as_block())
-            .map(|b| {
-                b.iter()
-                    .map(|l| {
-                        let first = l.read_int_any("first surface reference index").unwrap_or(0).max(0) as u32;
-                        let count = l.read_int_any("surface reference count").unwrap_or(0).max(0) as u32;
-                        (first, count)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let references = s
-            .field("surface references")
-            .and_then(|f| f.as_block())
-            .map(|b| {
-                b.iter()
-                    .map(|r| {
-                        (
-                            r.read_int_any("strip index").unwrap_or(0) as u16,
-                            r.read_int_any("lightmap triangle index").unwrap_or(0) as u16,
-                            r.read_int_any("bsp node index").unwrap_or(-1) as i32,
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        RenderLeaves { leaves, references }
-    }
-}
-
-/// One active BSP's render-surface lookup and lightmap pages.
-#[derive(Debug, Default)]
-pub struct Halo2BspSampling {
-    pub index: BspIndex,
-    pub structure: RenderLeaves,
-    /// Per instance definition.
-    pub definitions: Vec<RenderLeaves>,
-    /// The lightmap `bitmap group`, read once.
-    pub lightmap_bitmap: Option<TagFile>,
-    /// Images decoded on first use.
-    pages: HashMap<usize, Option<StoredTexels>>,
-}
-
-impl Halo2BspSampling {
-    fn page(&mut self, image: usize) -> Option<&StoredTexels> {
-        let bitmap = &self.lightmap_bitmap;
-        self.pages.entry(image).or_insert_with(|| bitmap.as_ref().and_then(|b| StoredTexels::from_tag(b, image))).as_ref()
-    }
-}
-
-/// What the sampler reads beyond the level: the render-surface lookups, the
-/// lightmap pages and the shaders' diffuse maps.
-#[derive(Debug, Default)]
-pub struct Halo2Sampling {
-    pub bsps: Vec<Halo2BspSampling>,
-    /// By lowercased shader path: its diffuse map, image 0.
-    diffuse: HashMap<String, Option<StoredTexels>>,
-    pub warnings: Vec<String>,
-}
-
-impl Halo2Sampling {
-    pub fn bsp(&self, index: BspIndex) -> Option<&Halo2BspSampling> {
-        self.bsps.iter().find(|b| b.index == index)
-    }
-}
-
-/// Builds the lookups from each active BSP's sbsp tag (already read by the
-/// caller) and reads each BSP's lightmap bitmap group.
-pub fn halo2_sampling_load(p: &BackendTags, level: &Level, sbsps: &[(BspIndex, &TagFile)]) -> Halo2Sampling {
-    let mut out = Halo2Sampling::default();
-    for (index, tag) in sbsps {
-        let root = tag.root();
-        let structure = RenderLeaves::read(&root, "leaves");
-        let definitions = root
-            .field("instanced geometries definitions")
-            .and_then(|f| f.as_block())
-            .map(|b| b.iter().map(|d| RenderLeaves::read(&d, "render leaves")).collect())
-            .unwrap_or_default();
-        let bitmap = level.bsps.iter().find(|b| b.index == *index).and_then(|b| b.lightmap.as_ref()).and_then(|l| match &l.kind {
-            LightmapKind::Halo2 { bitmaps, .. } if !bitmaps.path.is_empty() => Some(bitmaps.clone()),
-            _ => None,
-        });
-        let lightmap_bitmap = bitmap.and_then(|r| match p.read_reference(&r) {
-            Ok(t) => Some(t),
-            Err(e) => {
-                out.warnings.push(format!("bsp {index} lightmap bitmaps {}: {e}", r.path));
-                None
-            }
-        });
-        out.bsps.push(Halo2BspSampling { index: *index, structure, definitions, lightmap_bitmap, pages: HashMap::new() });
-    }
-    out
-}
-
-/// Whether a BSP's lightmaps are available (`render_lightmaps_available` M
-/// `0x91F550`): E-B's reader marks every cluster record per-pixel exactly
-/// when the lightmap swapped in and names a bitmap group.
-pub fn lightmaps_available(lightmap: Option<&LightmapBsp>) -> bool {
-    lightmap.is_some_and(|l| l.clusters.iter().any(|c| c.kind == LightmapRecordKind::PerPixel))
-}
-
-/// The game's texel fetch (M `0x9288F0`): `trunc(size × uv − 0.5)`, wrapped,
-/// mip 0.
-pub fn halo2_texel(t: &StoredTexels, uv: [f32; 2]) -> Option<[f32; 4]> {
-    if t.width == 0 || t.height == 0 || !uv[0].is_finite() || !uv[1].is_finite() {
-        return None;
-    }
-    let pick = |c: f32, n: u32| -> u32 {
-        let i = (n as f32 * c - 0.5) as i64;
-        i.rem_euclid(i64::from(n)) as u32
-    };
-    t.texel(0, pick(uv[0], t.width), pick(uv[1], t.height))
-}
-
-/// A render triangle under a collision hit.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RenderTriangleHit {
-    pub bsp: BspIndex,
-    pub cluster: Option<u16>,
-    pub instance: Option<u16>,
-    /// The mesh in [`LoadedBsp::geometry`].
-    pub mesh: u16,
-    pub part: u16,
-    /// The `strip index` (first of three indices) and the `lightmap triangle
-    /// index`.
-    pub strip_index: u32,
-    pub lightmap_triangle: u32,
-    /// Barycentric weights of vertices 1 and 2.
-    pub s: f32,
-    pub t: f32,
-    /// The collision hit point, in the mesh's space (the instance
-    /// definition's for an instance).
-    pub point: [f32; 3],
-}
-
-/// The point-in-triangle test of M `0x41F0B0`: on the axis where the
-/// triangle's normal is largest; `(s, t)` the weights of `b` and `c`.
-/// `None` when the point lies outside (a 1e-4 tolerance) or the triangle is
-/// degenerate.
-pub fn point_in_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<(f32, f32)> {
-    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-    let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
-    let n = [ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]];
-    let nn = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
-    if nn <= 1e-12 {
-        return None;
-    }
-    let axis = if n[2].abs() >= n[1].abs() && n[2].abs() >= n[0].abs() {
-        2
-    } else if n[1].abs() >= n[0].abs() {
-        1
-    } else {
-        0
-    };
-    let (u, v) = match axis {
-        0 => (1, 2),
-        1 => (2, 0),
-        _ => (0, 1),
-    };
-    let det = ab[u] * ac[v] - ab[v] * ac[u];
-    if det.abs() < 1e-12 {
-        return None;
-    }
-    let s = (ap[u] * ac[v] - ap[v] * ac[u]) / det;
-    let t = (ab[u] * ap[v] - ab[v] * ap[u]) / det;
-    let eps = 1e-4;
-    (s >= -eps && t >= -eps && s + t <= 1.0 + eps).then_some((s, t))
-}
-
-fn vertex_position(mesh: &LevelMesh, index: u32) -> Option<[f32; 3]> {
-    let i = *mesh.indices.get(index as usize)? as usize;
-    let p = mesh.vertices.get(i)?.position;
-    Some([p.x, p.y, p.z])
-}
-
-/// The part whose index range holds `index` (M `0x4C3790`).
-fn part_of(mesh: &LevelMesh, index: u32) -> Option<u16> {
-    mesh.parts.iter().position(|p| index >= p.index_start && index < p.index_start + p.index_count).map(|p| p as u16)
-}
-
-/// `structure_hit_find_render_triangle` (M `0x52A910`) for one BSP hit:
-/// `point` and `hit` in the space of `collision` (the instance definition's
-/// for an instance hit); `cluster` is the hit leaf's cluster for a
-/// structure hit.
-pub fn find_render_triangle(
-    bsp: &LoadedBsp,
-    leaves: &RenderLeaves,
-    collision: &CollisionBspModel,
-    hit: &BspHit,
-    point: [f32; 3],
-    instance: Option<u16>,
-    cluster: Option<u16>,
-) -> Option<RenderTriangleHit> {
-    let (first, count) = *leaves.leaves.get(hit.leaf as usize)?;
-    let mesh_index = match instance {
-        None => bsp.structure.clusters.get(usize::from(cluster?))?.mesh?,
-        Some(i) => {
-            let d = bsp.structure.instances.get(i as usize)?.definition?;
-            bsp.structure.definitions.get(d as usize)?.mesh?
-        }
-    };
-    let mesh = bsp.geometry.meshes.get(mesh_index as usize)?;
-    for k in first..first + count {
-        let Some(&(strip, triangle, node)) = leaves.references.get(k as usize) else { break };
-        if node < 0 {
-            continue;
-        }
-        let Some((plane, _, _)) = collision.nodes.node(node as usize) else { continue };
-        if plane != hit.plane {
-            continue;
-        }
-        let si = u32::from(strip);
-        let (Some(a), Some(b), Some(c)) = (vertex_position(mesh, si), vertex_position(mesh, si + 1), vertex_position(mesh, si + 2)) else {
-            continue;
-        };
-        if let Some((s, t)) = point_in_triangle(point, a, b, c) {
-            return Some(RenderTriangleHit {
-                bsp: bsp.index,
-                cluster: if instance.is_none() { cluster } else { None },
-                instance,
-                mesh: mesh_index,
-                part: part_of(mesh, si)?,
-                strip_index: si,
-                lightmap_triangle: u32::from(triangle),
-                s,
-                t,
-                point,
-            });
-        }
-    }
-    None
-}
-
-/// The three vertices of the triangle at index `first` through `get`,
-/// combined by `lerp`.
-fn interpolate<T: Copy>(mesh: &LevelMesh, first: u32, get: impl Fn(usize) -> Option<T>, lerp: impl Fn(T, T, T) -> T) -> Option<T> {
-    let i = |k: u32| mesh.indices.get((first + k) as usize).map(|&v| v as usize);
-    let (a, b, c) = (get(i(0)?)?, get(i(1)?)?, get(i(2)?)?);
-    Some(lerp(a, b, c))
-}
-
-fn bary3(a: [f32; 3], b: [f32; 3], c: [f32; 3], s: f32, t: f32) -> [f32; 3] {
-    [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * s + (c[k] - a[k]) * t)
-}
-
-/// What one ray found.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum RaySample {
-    /// A render triangle with its radiosity.
-    Hit(RenderTriangleHit, Halo2Radiosity),
-    /// The ray hit a transparent part.
-    Transparent,
-    /// The ray hit nothing, or no render triangle held the hit.
-    Miss,
-}
-
-/// Cast one ray (`start`, `v`) into the active BSPs and sample the surface
-/// it hits (`object_lights_cast_ray` + `object_lights_sample_surface`).
-pub fn sample_ray(level: &Level, sampling: &mut Halo2Sampling, diffuse: &mut dyn FnMut(&TagReference) -> Option<StoredTexels>, start: RealPoint3d, v: RealVector3d) -> RaySample {
-    let flags = CollisionTestFlags::halo2_light_sample();
-    // The nearest hit over the active BSPs, structure or instance.
-    let mut best: Option<(BspIndex, Option<u16>, BspHit, [f32; 3])> = None;
-    let mut best_t = 1.0f32;
-    for c in level.collision.bsps.iter().filter(|c| level.active.contains(c.index)) {
-        if let Some(h) = c.structure.test_vector(start, v, best_t, flags) {
-            best_t = h.t;
-            best = Some((c.index, None, h, [h.point.x, h.point.y, h.point.z]));
-        }
-        if let Some(h) = c.instances.test_vector(start, v, best_t, flags) {
-            best_t = h.local.t;
-            best = Some((c.index, Some(h.instance), h.local, [h.local.point.x, h.local.point.y, h.local.point.z]));
-        }
-    }
-    let Some((bsp_index, instance, hit, point)) = best else { return RaySample::Miss };
-    let (Some(bsp), Some(collision)) = (level.bsps.iter().find(|b| b.index == bsp_index), level.collision.bsp(bsp_index)) else {
-        return RaySample::Miss;
-    };
-    let Some(bs) = sampling.bsps.iter().position(|b| b.index == bsp_index) else { return RaySample::Miss };
-    let (leaves, model) = match instance {
-        None => (&sampling.bsps[bs].structure, &collision.structure),
-        Some(i) => {
-            let Some(def) = collision.instances.instances.iter().find(|x| x.instance == i).map(|x| x.definition) else {
-                return RaySample::Miss;
-            };
-            let (Some(l), Some(Some(m))) = (sampling.bsps[bs].definitions.get(def as usize), collision.instances.definitions.get(def as usize)) else {
-                return RaySample::Miss;
-            };
-            (l, m)
-        }
-    };
-    let cluster = if instance.is_none() { collision.cluster_of_leaf(hit.leaf) } else { None };
-    let Some(tri) = find_render_triangle(bsp, leaves, model, &hit, point, instance, cluster) else { return RaySample::Miss };
-    let Some(mesh) = bsp.geometry.meshes.get(tri.mesh as usize) else { return RaySample::Miss };
-    let Some(part) = mesh.parts.get(tri.part as usize) else { return RaySample::Miss };
-    if matches!(part.part_type, blam_tags::render_model::GeometryPartType::Transparent | blam_tags::render_model::GeometryPartType::LightmapOnly) {
-        return RaySample::Transparent;
-    }
-    let (s, t) = (tri.s, tri.t);
-    // The incident vector at the strip triangle.
-    let incident = interpolate(mesh, tri.strip_index, |i| mesh.vertices.get(i).map(|v| [v.vert_color.i, v.vert_color.j, v.vert_color.k]), |a, b, c| bary3(a, b, c, s, t))
-        .unwrap_or([0.0; 3]);
-    // The lightmap colour.
-    let lightmap = bsp.lightmap.as_ref();
-    let lm_first = tri.lightmap_triangle * 3;
-    let per_vertex = instance
-        .and_then(|i| bsp.structure.instances.get(i as usize))
-        .is_some_and(|i| i.lightmapping_policy == LightmappingPolicy::PerVertex);
-    let lightmap_color = if per_vertex {
-        // The bucket's colour at the instance's section offset.
-        instance
-            .and_then(|i| lightmap.and_then(|l| l.instances.get(i as usize)).and_then(|r| r.bucket))
-            .and_then(|(bucket, offset)| {
-                let block = lightmap?.per_vertex.get(bucket as usize)?;
-                let color = |i: usize| {
-                    let base = (usize::from(offset) + i) * 12;
-                    let f = |k: usize| -> Option<f32> {
-                        let lo = u32::from(*block.halves.get(base + 2 * k)?);
-                        let hi = u32::from(*block.halves.get(base + 2 * k + 1)?);
-                        Some(f32::from_bits(lo | (hi << 16)))
-                    };
-                    Some([f(0)?, f(1)?, f(2)?])
-                };
-                interpolate(mesh, tri.strip_index, color, |a, b, c| bary3(a, b, c, s, t))
-            })
-            .unwrap_or([0.0; 3])
-    } else {
-        let image = match instance {
-            None => tri.cluster.and_then(|c| lightmap.and_then(|l| l.clusters.get(c as usize))).and_then(|r| r.bitmap_index),
-            Some(i) => lightmap.and_then(|l| l.instances.get(i as usize)).and_then(|r| r.bitmap_index),
-        };
-        let uv = interpolate(
-            mesh,
-            lm_first,
-            |i| mesh.vertices.get(i).map(|v| [v.lightmap_texcoord.x, v.lightmap_texcoord.y, 0.0]),
-            |a, b, c| bary3(a, b, c, s, t),
-        );
-        match (image.filter(|&i| i >= 0), uv) {
-            (Some(image), Some(uv)) => sampling.bsps[bs].page(image as usize).and_then(|p| halo2_texel(p, [uv[0], uv[1]])).map_or([0.0; 3], |c| [c[0], c[1], c[2]]),
-            _ => [0.0; 3],
-        }
-    };
-    // The diffuse colour: the part's shader's diffuse map at the texcoord.
-    let shader = bsp.structure.materials.get(usize::from(part.material_index)).filter(|r| !r.path.is_empty());
-    let texcoord = interpolate(mesh, tri.strip_index, |i| mesh.vertices.get(i).map(|v| [v.texcoord.x, v.texcoord.y, 0.0]), |a, b, c| bary3(a, b, c, s, t));
-    let diffuse_color = shader
-        .and_then(|r| {
-            let texels = sampling.diffuse.entry(r.path.to_ascii_lowercase()).or_insert_with(|| diffuse(r)).as_ref()?;
-            let uv = texcoord?;
-            halo2_texel(texels, [uv[0], uv[1]]).map(|c| [c[0], c[1], c[2]])
-        })
-        .unwrap_or([0.5; 3]);
-    RaySample::Hit(
-        tri,
-        Halo2Radiosity { incident, diffuse: pixel32_round_trip(diffuse_color), lightmap: pixel32_round_trip(lightmap_color) },
-    )
-}
-
-/// A shader's diffuse map (`runtime properties[0].diffuse map`, else the
-/// parameter named `base_map` `[inferred]`), image 0.
-pub fn shader_diffuse_map(p: &BackendTags, shader: &TagReference) -> Option<StoredTexels> {
-    let tag = p.read_reference_shared(shader).ok()?;
-    let root = tag.root();
-    let from_runtime = root.field("runtime properties").and_then(|f| f.as_block()).and_then(|b| b.element(0)).and_then(|e| tag_ref_field(&e, "diffuse map"));
-    let bitmap = from_runtime.or_else(|| {
-        root.field("parameters")
-            .and_then(|f| f.as_block())
-            .and_then(|b| b.iter().find(|e| e.read_string_id("name").is_some_and(|n| n.eq_ignore_ascii_case("base_map"))))
-            .and_then(|e| tag_ref_field(&e, "bitmap"))
-    })?;
-    let b = p.read_reference_shared(&bitmap).ok()?;
-    StoredTexels::from_tag(&b, 0)
-}
 
 /// Where an object's lighting came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Halo2LightingSource {
     /// A ray found a lightmapped render triangle.
     Lightmap,
-    /// The level has lightmaps but every ray failed (or met a transparent
-    /// part): `object_lights_get_radiosity` (M `0x8FF190`) returns false,
-    /// so `render_object_update_cached_lighting` (M `0x6B5300`) never sets
-    /// the state's "sampled" byte (+2) and never maps a radiosity: the
-    /// record stays the new state's [`Halo2RenderLighting::render_default`].
+    /// A ray met a transparent part first: the gray the game takes for an
+    /// object that has no light yet (`0xA5C5A0`).
+    Transparent,
+    /// A ray met another object, whose radiance transfer gave the light.
+    Object,
+    /// The object flies: the light of the sky it is under.
+    Sky,
+    /// The mean of 64 rays, kept from the level's load on.
+    Averaged,
+    /// The level has lightmaps but no ray found light:
+    /// `object_lights_get_radiosity` (M `0x8FF190`) returns false, so
+    /// `render_object_update_cached_lighting` (M `0x6B5300`) never sets the
+    /// state's "sampled" byte (+2) and never maps a radiosity: the record
+    /// stays the new state's [`Halo2RenderLighting::render_default`].
     NoHit,
     /// The level has no lightmaps: the sampler writes nothing, the zeroed
-    /// radiosity is mapped (3-h2 §5.1).
+    /// radiosity is mapped.
     NoLightmaps,
 }
 
-/// Which lightmap-layer implementation an object draws with
-/// (`render_visible_section_get_lightmap_mode` M `0x6C2830`, 2-h2 §2.6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Halo2ObjectLightmapMode {
-    /// 1, per-vertex: a scenery with a `scenery object info` entry; the
-    /// index into it.
-    PerVertex(u16),
-    /// 2, dynamic: the object's own record.
-    Dynamic,
-    /// 3, default lighting.
-    Default,
-}
-
-/// One created object's lighting.
+/// One object's lighting.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Halo2ObjectLight {
     pub lighting: Halo2RenderLighting,
+    /// What [`Self::lighting`] was mapped from; zeros where nothing was.
     pub radiosity: Halo2Radiosity,
     pub source: Halo2LightingSource,
-    pub mode: Halo2ObjectLightmapMode,
-    /// The triangle the sample came from.
-    pub hit: Option<RenderTriangleHit>,
+    pub mode: ObjectLightmapMode,
+    /// The level's triangle the sample came from.
+    pub hit: Option<Halo2TriangleHit>,
 }
 
-/// An object definition as the lighting reads it.
-#[derive(Debug, Clone, Default)]
-pub struct Halo2ObjectDefinition {
-    /// Flag `search cardinal direction lightmaps on failure`.
-    pub search_cardinal: bool,
-    pub bounding_offset: [f32; 3],
-    /// A scenery's `lightmapping policy` is `Dynamic`.
-    pub dynamic_lightmapping: bool,
-}
-
-/// Each placed definition read once.
-pub fn halo2_object_definitions_load(p: &BackendTags, level: &Level, warnings: &mut Vec<String>) -> HashMap<String, Halo2ObjectDefinition> {
-    let mut out: HashMap<String, Halo2ObjectDefinition> = HashMap::new();
-    for o in &level.objects {
-        let Some(r) = level.scenario.placements.get(o.placement as usize).and_then(|pl| pl.definition.as_ref()) else { continue };
-        let key = r.path.to_ascii_lowercase();
-        if out.contains_key(&key) {
-            continue;
-        }
-        let def = halo2_object_definition_read(p, r, warnings);
-        out.insert(key, def);
-    }
-    out
-}
-
-/// One object definition as the lighting reads it (an entry of [`halo2_object_definitions_load`]);
-/// the default when it will not read (a warning says why).
-pub fn halo2_object_definition_read(p: &BackendTags, r: &TagReference, warnings: &mut Vec<String>) -> Halo2ObjectDefinition {
-    match p.read_reference_shared(r) {
-        Ok(t) => {
-            let root = t.root();
-            let mut d = Halo2ObjectDefinition::default();
-            if let Some(obj) = object_struct(root, 0) {
-                let flags = obj.read_flag_names("flags").unwrap_or_default();
-                d.search_cardinal = flags.iter().any(|(_, n)| n.starts_with("search cardinal direction lightmaps"));
-                let o = obj.read_point3d("bounding offset");
-                d.bounding_offset = [o.x, o.y, o.z];
-            }
-            d.dynamic_lightmapping = root.read_enum_name("lightmapping policy").is_some_and(|n| n.eq_ignore_ascii_case("Dynamic"));
-            d
-        }
-        Err(e) => {
-            warnings.push(format!("definition {}: {e}", r.path));
-            Halo2ObjectDefinition::default()
-        }
+/// The light of an object opened alone: what a new render state holds.
+pub(crate) fn studio_light() -> Halo2ObjectLight {
+    Halo2ObjectLight {
+        lighting: Halo2RenderLighting::render_default(),
+        radiosity: Halo2Radiosity::default(),
+        source: Halo2LightingSource::NoHit,
+        mode: ObjectLightmapMode::Default,
+        hit: None,
     }
 }
 
 /// The rotation of a placement's yaw, pitch, roll applied to `v` (object
 /// space: forward, left, up). Halo 2 builds a placement's forward and up
-/// through `matrix4x3_rotation_from_angles` (Sapien `0x5C3F60`, called by
+/// through `matrix4x3_rotation_from_angles` (`0x5C3F60`, called by
 /// `object_placement_data_new_from_scenario_object` `0x9DB180` through
 /// `0x58A480`): yaw about world Z, then pitch about world Y, then roll about
-/// world X, the same matrix as the later games'
-/// [`euler_basis`](blam_tags::math::matrix_math::euler_basis).
+/// world X, the same matrix as the later games' [`euler_basis`].
 /// Forward is therefore not `(cy·cp, sy·cp, sp)` once roll and yaw are both
 /// set: a truck placed at pitch 1.18, roll −π/2 lies on its side.
 pub fn rotate_euler(e: RealEulerAngles3d, v: [f32; 3]) -> [f32; 3] {
-    let [forward, left, up] = blam_tags::math::matrix_math::euler_basis(e);
+    let [forward, left, up] = euler_basis(e);
     [0, 1, 2].map(|k| forward[k] * v[0] + left[k] * v[1] + up[k] * v[2])
 }
 
-/// The rays of `object_lights_sample_lightmap_rays`: five cardinal ones with
-/// the search flag, else one down.
-pub fn sample_directions(search_cardinal: bool) -> &'static [[f32; 3]] {
-    const FIVE: [[f32; 3]; 5] = [[-10.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, -10.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, -40.0]];
-    const ONE: [[f32; 3]; 1] = [[0.0, 0.0, -10.0]];
-    if search_cardinal { &FIVE } else { &ONE }
+/// The unit vector at `yaw` and `pitch`.
+fn direction_of(yaw: f32, pitch: f32) -> [f32; 3] {
+    [yaw.cos() * pitch.cos(), yaw.sin() * pitch.cos(), pitch.sin()]
 }
 
-/// One object's light (module doc).
-pub fn halo2_object_light(
-    level: &Level,
-    sampling: &mut Halo2Sampling,
-    diffuse: &mut dyn FnMut(&TagReference) -> Option<StoredTexels>,
-    definitions: &HashMap<String, Halo2ObjectDefinition>,
-    global: Option<&ChocolateMountain>,
-    o: &CreatedObject,
-) -> Halo2ObjectLight {
-    halo2_object_light_at(level, &level.scenario.placements[o.placement as usize], sampling, diffuse, definitions, global, o)
+/// The mean of the records of the rays that found light (`0xA5DDD0`). The
+/// directions are averaged by their angles, each a plain mean that does not see
+/// where a circle closes. Without a record every color is black and the light
+/// comes along x.
+fn mean_light(samples: &[Halo2RenderLighting]) -> Halo2RenderLighting {
+    type Pick<T> = fn(&Halo2RenderLighting) -> T;
+    let share = 1.0 / samples.len().max(1) as f32;
+    let color = |pick: Pick<[f32; 3]>| scaled(samples.iter().map(pick).fold([0.0; 3], plus), share);
+    let direction = |pick: Pick<[f32; 3]>| {
+        let yaw: f32 = samples.iter().map(pick).map(|[x, y, _]| y.atan2(x)).sum();
+        let pitch: f32 = samples.iter().map(pick).map(|[x, y, z]| z.atan2((x * x + y * y).sqrt())).sum();
+        direction_of(yaw * share, pitch * share)
+    };
+    let primary_direction = direction(|light| light.primary_direction);
+    Halo2RenderLighting {
+        ambient: color(|light| light.ambient),
+        shadow_direction: direction(|light| light.shadow_direction),
+        accuracy: 0.1,
+        shadow_opacity: samples.iter().map(|light| light.shadow_opacity).sum::<f32>() * share,
+        primary_color: color(|light| light.primary_color),
+        primary_direction,
+        secondary_color: color(|light| light.secondary_color),
+        secondary_direction: primary_direction.map(|axis| -axis),
+    }
 }
 
-/// The lighting of the object `o` creates from `placement` (an editor's copy, or the level's own:
-/// [`halo2_object_light`]); only `o.bsps` is read of `o`.
-pub fn halo2_object_light_at(
-    level: &Level,
-    placement: &crate::scenario::scenario::Placement,
-    sampling: &mut Halo2Sampling,
-    diffuse: &mut dyn FnMut(&TagReference) -> Option<StoredTexels>,
-    definitions: &HashMap<String, Halo2ObjectDefinition>,
-    global: Option<&ChocolateMountain>,
-    o: &CreatedObject,
-) -> Halo2ObjectLight {
-    let def = placement.definition.as_ref().and_then(|r| definitions.get(&r.path.to_ascii_lowercase())).cloned().unwrap_or_default();
-    let type_index = halo2_type_index(placement.kind);
-    // The BSPs it belongs to decide whether lightmaps are available.
-    let available = level.bsps.iter().any(|b| (o.bsps.contains(b.index) || o.bsps.is_empty()) && lightmaps_available(b.lightmap.as_ref()));
-    let mode = object_lightmap_mode_at(level, placement, o, &def, available);
-    let mut radiosity = Halo2Radiosity::default();
-    let mut source = if available { Halo2LightingSource::NoHit } else { Halo2LightingSource::NoLightmaps };
-    let mut hit = None;
-    if available {
-        let s = placement.scale_or_one();
-        let off = rotate_euler(placement.rotation, def.bounding_offset);
-        let centre = [placement.position.x + off[0] * s, placement.position.y + off[1] * s, placement.position.z + off[2] * s];
-        let mut rays: Vec<[f32; 3]> = sample_directions(def.search_cardinal).to_vec();
-        if def.search_cardinal {
-            rays.push([0.0, 0.0, -10.0]);
+/// The light a sky gives to what flies under it (`0xA5D470`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SkyLight {
+    /// Of length 1, unless its lights cancel each other out.
+    direction: [f32; 3],
+    /// Of its lights together. `None`: it has none.
+    color: Option<[f32; 3]>,
+    /// `outdoor ambient color`, where the sky's own surface is not in sight.
+    outdoor: [f32; 3],
+}
+
+impl SkyLight {
+    /// Of a `.sky`.
+    fn read(sky: &TagReference, tags: &Tags) -> Option<Self> {
+        let tag = tags.noted(tags.tag(sky))?;
+        let root = tag.root();
+        let lights: Vec<_> = root
+            .elements("lights")
+            .iter()
+            .map(|light| {
+                let toward = light.read_euler2d("direction");
+                let radiosity = light.elements("radiosity").first().map(|own| (own.rgb("color"), own.real("power")));
+                (direction_of(toward.yaw, toward.pitch), radiosity)
+            })
+            .collect();
+        Some(Self::of(root.rgb("outdoor ambient color"), &lights))
+    }
+
+    /// `lights`: the direction of each, then color and power of its
+    /// `radiosity`. One without counts for its place alone. Each color is
+    /// mixed over those before it by the powers so far.
+    fn of(outdoor: [f32; 3], lights: &[([f32; 3], Option<([f32; 3], f32)>)]) -> Self {
+        if lights.is_empty() {
+            return Self { direction: unit_by_reciprocal([-1.0; 3]), color: None, outdoor };
         }
-        for v in rays {
-            let start = RealPoint3d { x: centre[0] - v[0] * 0.001, y: centre[1] - v[1] * 0.001, z: centre[2] - v[2] * 0.001 };
-            let vv = RealVector3d { i: v[0], j: v[1], k: v[2] };
-            match sample_ray(level, sampling, diffuse, start, vv) {
-                RaySample::Hit(t, r) => {
-                    radiosity = r;
-                    hit = Some(t);
-                    source = Halo2LightingSource::Lightmap;
-                    break;
+        let (mut direction, mut color, mut sum) = ([0.0; 3], [0.0; 3], 0.0f32);
+        for (place, (toward, radiosity)) in lights.iter().enumerate() {
+            let Some((own, power)) = *radiosity else { continue };
+            direction = plus(direction, *toward);
+            if place == 0 {
+                (color, sum) = (own, power);
+            } else if power > 0.0 {
+                color = lerp_points(color, own, saturate(1.0 - sum / power / (place as f32 + 2.0)));
+                sum += power;
+            }
+        }
+        Self { direction: unit_by_reciprocal(direction), color: Some(color), outdoor }
+    }
+}
+
+// ---------------------------------------------------------------- other objects
+
+/// A definition's group and its path in small letters.
+type DefinitionName = (Option<u32>, String);
+
+fn definition_name(tag: &TagReference) -> DefinitionName {
+    (tag.group, tag.path.to_ascii_lowercase())
+}
+
+/// What the light of objects needs of a definition beyond its
+/// [`ObjectDefinition`].
+struct LitDefinition {
+    /// Where no ray finds light its objects take the sky's.
+    flies: bool,
+    /// `None`: its objects have no light for a ray that meets them.
+    model: Option<LitModel>,
+}
+
+/// The definitions of every placed object and of all that their variants make.
+/// One that an edit brings in later neither flies nor gives light until the
+/// level is loaded again.
+fn lit_definitions(level: &Level, tags: &Tags) -> BTreeMap<DefinitionName, LitDefinition> {
+    let mut ahead: Vec<TagReference> =
+        level.objects.iter().filter_map(|created| level.scenario.placements.get(created.placement as usize)?.definition.clone()).collect();
+    let mut found: BTreeMap<DefinitionName, Option<Arc<ObjectDefinition>>> = BTreeMap::new();
+    while let Some(tag) = ahead.pop() {
+        let name = definition_name(&tag);
+        if tag.path.is_empty() || found.contains_key(&name) {
+            continue;
+        }
+        let definition = tags.noted(tags.runtime::<ObjectDefinition>(&tag, &()));
+        ahead.extend(definition.iter().flat_map(|definition| definition.variant_objects.iter().flatten()).map(|made| made.child.clone()));
+        found.insert(name, definition);
+    }
+    let found: Vec<_> = found.into_iter().filter_map(|(name, definition)| Some((name, definition?))).collect();
+    let lit = par_map(&found, 0, |(_, definition)| LitDefinition::read(definition, tags));
+    found.into_iter().map(|(name, _)| name).zip(lit).collect()
+}
+
+impl LitDefinition {
+    fn read(definition: &ObjectDefinition, tags: &Tags) -> Self {
+        let flies = matches!(definition.kind, ObjectType::Vehicle | ObjectType::Biped | ObjectType::Creature)
+            && tags.noted(tags.tag(&definition.tag)).is_some_and(|tag| flies(definition.kind, &tag.root()));
+        Self { flies, model: LitModel::read(definition, tags) }
+    }
+}
+
+/// Whether the sky lights what no ray does (`0xA5DCF2`): a vehicle by its
+/// `type`, a creature by its `physics`, a biped in physics mode 2
+/// (`0xA0C6E0`), the one that a flying biped is in at rest.
+fn flies(kind: ObjectType, root: &TagStruct<'_>) -> bool {
+    match kind {
+        ObjectType::Vehicle => matches!(&*root.option("type"), "human plane" | "alien fighter"),
+        ObjectType::Biped | ObjectType::Creature => root.descend("physics").is_some_and(|physics| physics.has_flag("flags", "flying")),
+        _ => false,
+    }
+}
+
+/// A scenery definition whose objects are lit by themselves. The others hold
+/// their light in the lightmap, and a ray takes none from them.
+fn is_lit_dynamically(definition: &ObjectDefinition) -> bool {
+    definition.kind != ObjectType::Scenery || definition.lighting.lightmap_mode == ObjectLightmapMode::Dynamic
+}
+
+/// A model whose radiance transfer lights what stands on it.
+struct LitModel {
+    geometry: Arc<RenderGeometry>,
+    prt: Arc<H2Prt>,
+    /// The diffuse map of each material's shader.
+    diffuse: Vec<Option<StoredTexels>>,
+}
+
+impl LitModel {
+    /// `None` for a model that has no `PRT info`, no `section render leaves`
+    /// or no collision model (`0x9CE0A0`).
+    fn read(definition: &ObjectDefinition, tags: &Tags) -> Option<Self> {
+        if definition.collision.is_none() || !is_lit_dynamically(definition) {
+            return None;
+        }
+        let reference = &definition.model.as_ref()?.render_model;
+        let tag = tags.noted(tags.tag(reference))?;
+        let root = tag.root();
+        if root.elements("PRT info").is_empty() || root.elements("section render leaves").is_empty() {
+            return None;
+        }
+        let diffuse = |material: &TagStruct<'_>| {
+            let shader = material.reference("shader")?;
+            shader_diffuse_map(tags, &TagReference { group: Some(shader.group), path: shader.name.to_owned() })
+        };
+        Some(Self {
+            geometry: tags.noted(tags.runtime::<RenderGeometry>(reference, &GeometryParams::model(64, false)))?,
+            prt: tags.noted(tags.runtime::<H2Prt>(reference, &()))?,
+            diffuse: root.elements("materials").iter().map(diffuse).collect(),
+        })
+    }
+
+    /// The first triangle on a ray of the finest meshes `object` shows, the
+    /// ray in the object's space.
+    fn triangle(&self, model: &ObjectModel, permutations: &[Option<u16>], instances: u128, start: [f32; 3], along: [f32; 3]) -> Option<(RenderMeshView<'_>, TriangleHit)> {
+        let mut nearest: Option<(RenderMeshView<'_>, TriangleHit)> = None;
+        for &mesh in shown_meshes(model, permutations, instances, 1).iter() {
+            let Some(mesh) = self.geometry.mesh(usize::from(mesh)) else { continue };
+            for view in mesh.pieces.iter().map(GeometryPiece::view) {
+                let longest = nearest.map_or(1.0, |(_, hit)| hit.t);
+                if let Some(hit) = view.ray(start, along, longest, |_| true) {
+                    nearest = Some((view, hit));
                 }
-                // A transparent surface ends the search (the sampler's
-                // result is no longer "no hit").
-                RaySample::Transparent => break,
+            }
+        }
+        nearest
+    }
+
+    /// The light on a triangle (`0xA5C5A0`, `render_prt.cpp` `0x828360`,
+    /// `0x829200`): what its corners' transfer makes of the level's probes, on
+    /// the color of the part's texture.
+    fn radiosity(&self, view: RenderMeshView<'_>, hit: &TriangleHit, probes: &H2Probes, transform: &[f32; 12], time: f64) -> Option<Halo2Radiosity> {
+        /// What a part without a diffuse map has.
+        const PLAIN: [f32; 3] = [192.0 / 255.0, 192.0 / 255.0, 208.0 / 255.0];
+        let light = h2_prt_lighting(&self.prt, probes, transform, time)?;
+        let transfer = view.piece.stream(VertexStream::Halo2Prt)?.bytes();
+        let corners = vertices_of(view, hit.triangle)?;
+        let [a, b, c] = corners.map(|vertex| transferred(transfer, vertex, &light.clusters));
+        let (a, b, c) = (a?, b?, c?);
+        let color = [0, 1, 2].map(|channel| shade(a[channel], b[channel], c[channel], hit.u, hit.v));
+        let diffuse = || {
+            let part = view.piece.parts.get(usize::from(view.part_of(hit.triangle)?))?;
+            let map = self.diffuse.get(usize::from(part.material_index))?.as_ref()?;
+            let [a, b, c] = corners.map(|vertex| view.texcoord(vertex));
+            let [red, green, blue, _] = halo2_texel(map, [0, 1].map(|axis| shade(a[axis], b[axis], c[axis], hit.u, hit.v)))?;
+            Some([red, green, blue])
+        };
+        Some(Halo2Radiosity {
+            incident: scaled(light.light, 0.8),
+            diffuse: pixel32_round_trip(diffuse().unwrap_or(PLAIN)),
+            lightmap: pixel32_round_trip(color),
+        })
+    }
+}
+
+/// The color that the transfer data `bytes` give a vertex: its cluster's mean,
+/// and each channel's four vectors by the vertex's weights.
+fn transferred(bytes: &[u8], vertex: u32, clusters: &[[f32; 4]]) -> Option<[f32; 3]> {
+    let start = (vertex as usize).checked_mul(20)?;
+    let (reals, _) = bytes.get(start..start.checked_add(20)?)?.as_chunks::<4>();
+    let [cluster, weights @ ..]: [f32; 5] = std::array::from_fn(|at| f32::from_le_bytes(reals[at]));
+    let [mean, vectors @ ..] = clusters.get((cluster as usize).checked_mul(4)?..)?.first_chunk::<4>()?;
+    Some([0, 1, 2].map(|channel| mean[channel] + vectors[channel].iter().zip(weights).map(|(vector, weight)| vector * weight).sum::<f32>()))
+}
+
+// ---------------------------------------------------------------- the lighter
+
+/// What a ray of an object found.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Found {
+    Light(Sample),
+    /// A surface that has no light to give: the search ends.
+    Dark,
+    /// No surface, or none that counts: the next ray.
+    Nothing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Sample {
+    radiosity: Halo2Radiosity,
+    source: Halo2LightingSource,
+    hit: Option<Halo2TriangleHit>,
+}
+
+impl Sample {
+    fn without_triangle(radiosity: Halo2Radiosity, source: Halo2LightingSource) -> Self {
+        Self { radiosity, source, hit: None }
+    }
+}
+
+/// Whose rays look for light, and among what.
+#[derive(Clone, Copy)]
+struct Asking<'a> {
+    scene: &'a LightingScene<'a>,
+    object: ObjectIndex,
+    /// The level is just loaded: no other object has light yet.
+    at_load: bool,
+}
+
+/// The mean light of an object that was there when the level was loaded.
+struct Averaged {
+    definition: TagReference,
+    variant: String,
+    light: Halo2ObjectLight,
+}
+
+/// The stable creation index and the placement's `unique id`.
+type PlacementName = (u32, u32);
+
+/// Halo 2's part of [`ObjectLighter`](crate::render::render_objects_static_lighting::ObjectLighter).
+pub(crate) struct Halo2ObjectLighter {
+    sampling: Halo2Sampling,
+    collision: Arc<LevelCollision>,
+    global: Option<Arc<ChocolateMountain>>,
+    /// By the scenario's skies.
+    skies: Vec<Option<SkyLight>>,
+    definitions: BTreeMap<DefinitionName, LitDefinition>,
+    /// Filled once, when the objects of the level are first lit.
+    averaged: OnceLock<BTreeMap<PlacementName, Averaged>>,
+}
+
+impl Halo2ObjectLighter {
+    /// `collision`: what the rays meet of `level`.
+    pub(crate) fn new(level: &Level, collision: Arc<LevelCollision>, tags: &Tags) -> Self {
+        Self {
+            sampling: halo2_sampling_load(sampled_bsps(level), tags),
+            collision,
+            global: level_global_lighting(level, tags),
+            skies: level.scenario.skies.iter().map(|sky| SkyLight::read(sky.sky.as_ref()?, tags)).collect(),
+            definitions: lit_definitions(level, tags),
+            averaged: OnceLock::new(),
+        }
+    }
+
+    /// The light of a root object by its own rays.
+    fn sampled(&self, scene: &LightingScene<'_>, subject: &Subject<'_>) -> Halo2ObjectLight {
+        let mode = self.lightmap_mode(scene, subject);
+        let sample = if self.available(scene, subject.object) {
+            let down = [[0.0, 0.0, -scene.rules.down_ray]];
+            let rays: &[[f32; 3]] = if subject.flags.search_cardinal { scene.rules.sideways } else { &down };
+            let asking = Asking { scene, object: subject.object, at_load: false };
+            let cast = |along: &[f32; 3]| self.cast(scene.level, Some(asking), subject.sphere.center, *along);
+            match rays.iter().map(cast).find(|found| *found != Found::Nothing) {
+                Some(Found::Light(sample)) => Some(sample),
+                Some(Found::Dark | Found::Nothing) | None => self.sky_light(scene, subject),
+            }
+        } else {
+            Some(Sample::without_triangle(Halo2Radiosity::default(), Halo2LightingSource::NoLightmaps))
+        };
+        let Some(Sample { radiosity, source, hit }) = sample else { return Halo2ObjectLight { mode, ..studio_light() } };
+        let lighting = object_lighting_from_radiosity(&radiosity, self.global.as_deref(), halo2_type_index(subject.kind));
+        Halo2ObjectLight { lighting, radiosity, source, mode, hit }
+    }
+
+    /// Whether the BSPs `object` belongs to have lightmaps.
+    fn available(&self, scene: &LightingScene<'_>, object: ObjectIndex) -> bool {
+        any_lightmaps(scene.level, scene.objects.get(object).map_or(BspMask::EMPTY, |object| object.bsps))
+    }
+
+    /// The lightmap layer `subject` draws with
+    /// (`render_visible_section_get_lightmap_mode` M `0x6C2830`): scenery that
+    /// is not lit dynamically and has a `scenery object info` entry draws per
+    /// vertex `[inferred: the render model's checksum is not compared]`, other
+    /// objects dynamic with lightmaps, default without.
+    fn lightmap_mode(&self, scene: &LightingScene<'_>, subject: &Subject<'_>) -> ObjectLightmapMode {
+        if !self.available(scene, subject.object) {
+            return ObjectLightmapMode::Default;
+        }
+        let baked = subject.placement.filter(|_| subject.kind == ObjectType::Scenery && subject.flags.lightmap_mode != ObjectLightmapMode::Dynamic);
+        let entry = baked.zip(scene.objects.get(subject.object)).and_then(|(placement, object)| {
+            let mut lightmaps = scene.level.bsps.iter().filter(|bsp| object.bsps.contains(bsp.index)).filter_map(|bsp| bsp.lightmap.as_deref());
+            let origin = placement.origin_bsp.map(u16::from);
+            lightmaps.find_map(|lightmap| {
+                lightmap.scenery_probes.iter().position(|entry| entry.unique_id as u32 == placement.unique_id && entry.origin_bsp == origin)
+            })
+        });
+        entry.and_then(|entry| u16::try_from(entry).ok()).map_or(ObjectLightmapMode::Dynamic, ObjectLightmapMode::PerVertex)
+    }
+
+    /// One ray `along` from `center` (`0x618D80`). `asking`: whose it is;
+    /// without one it meets the level alone.
+    ///
+    /// A hit that gives nothing to sample ends the ray, but from a two-sided
+    /// surface it goes on 0.02 of itself further, three casts in all.
+    fn cast(&self, level: &Level, asking: Option<Asking<'_>>, center: [f32; 3], along: [f32; 3]) -> Found {
+        let mut start = plus_scaled(center, along, -0.001);
+        let mut objects = asking;
+        for _ in 0..3 {
+            let ray = LightRay { start, along };
+            let ground = || self.collision.test_vector(level.active, ray.point(), ray.vector(), CollisionTestFlags::halo2_light_sample());
+            let met = objects.and_then(|asking| Some((asking, asking.scene.met_object(asking.object, &ray)?)));
+            if let Some((asking, met)) = met.filter(|(_, met)| ground().is_none_or(|ground| met.t < ground.t)) {
+                match self.met(asking, &met, &ray) {
+                    Some(found) => return found,
+                    None => objects = None,
+                }
+            }
+            match sample_ray(level, &self.sampling, ray.point(), ray.vector()) {
+                RaySample::Hit(hit, radiosity) => return Found::Light(Sample { radiosity, source: Halo2LightingSource::Lightmap, hit: Some(hit) }),
+                RaySample::Transparent => return Found::Light(Sample::without_triangle(TRANSPARENT, Halo2LightingSource::Transparent)),
                 RaySample::Miss => {}
             }
-        }
-    }
-    // Only a successful sample is mapped (M `0x6B5300`: the mapping runs
-    // once the state's byte +2 is set, which a failed
-    // `object_lights_get_radiosity` never sets); a level without lightmaps
-    // counts as success and maps the zeroed radiosity.
-    let lighting = match source {
-        Halo2LightingSource::NoHit => Halo2RenderLighting::render_default(),
-        Halo2LightingSource::Lightmap | Halo2LightingSource::NoLightmaps => object_lighting_from_radiosity(&radiosity, global, type_index),
-    };
-    Halo2ObjectLight { lighting, radiosity, source, mode, hit }
-}
-
-/// [`object_lightmap_mode_at`] for the level's own placement of `o`.
-pub fn object_lightmap_mode(level: &Level, o: &CreatedObject, def: &Halo2ObjectDefinition, available: bool) -> Halo2ObjectLightmapMode {
-    object_lightmap_mode_at(level, &level.scenario.placements[o.placement as usize], o, def, available)
-}
-
-/// The object's lightmap mode (2-h2 §2.6): a non-dynamic scenery whose
-/// object id has a `scenery object info` entry draws per-vertex
-/// `[inferred: the render-model checksum is not compared; E-B's reader does
-/// not carry it]`; other objects dynamic with lightmaps, default without.
-pub fn object_lightmap_mode_at(
-    level: &Level,
-    placement: &crate::scenario::scenario::Placement,
-    o: &CreatedObject,
-    def: &Halo2ObjectDefinition,
-    available: bool,
-) -> Halo2ObjectLightmapMode {
-    if !available {
-        return Halo2ObjectLightmapMode::Default;
-    }
-    if placement.kind == ObjectType::Scenery && !def.dynamic_lightmapping {
-        for b in level.bsps.iter().filter(|b| o.bsps.contains(b.index)) {
-            let Some(l) = &b.lightmap else { continue };
-            if let Some(i) = l
-                .scenery_probes
-                .iter()
-                .position(|s| s.unique_id as u32 == placement.unique_id && s.origin_bsp.map(|x| x as u8) == placement.origin_bsp)
-            {
-                return Halo2ObjectLightmapMode::PerVertex(i as u16);
+            if !ground().is_some_and(|hit| self.is_two_sided(&hit)) {
+                return Found::Nothing;
             }
+            start = plus_scaled(start, along, 0.02);
         }
+        Found::Nothing
     }
-    Halo2ObjectLightmapMode::Dynamic
-}
 
-/// The to-local transform of a world point for instance collision, for
-/// callers that test instances themselves.
-pub fn instance_local(level: &Level, bsp: BspIndex, instance: u16, p: [f32; 3]) -> Option<[f32; 3]> {
-    let c = level.collision.bsp(bsp)?;
-    let i = c.instances.instances.iter().find(|x| x.instance == instance)?;
-    let (q, _) = to_local(&i.transform, p, [0.0, 0.0, 1.0]);
-    Some([q.x, q.y, q.z])
-}
+    /// What an object in a ray's way gives. `None`: it has no light of the
+    /// kind a ray takes, and the same ray goes to the level alone.
+    fn met(&self, asking: Asking<'_>, met: &MetObject, ray: &LightRay) -> Option<Found> {
+        let Asking { scene, at_load, .. } = asking;
+        let definition = scene.objects.definition_of(met.object)?;
+        if !is_lit_dynamically(definition) {
+            return Some(Found::Nothing);
+        }
+        let lit = self.definitions.get(&definition_name(&definition.tag))?.model.as_ref()?;
+        if at_load {
+            return Some(Found::Dark);
+        }
+        let (object, model, subject) = (scene.objects.get(met.object)?, scene.objects.model_of(met.object)?, scene.subject(met.object)?);
+        // Sapien 0x617FA0 takes the collision hit back through its posed
+        // node and the inverse bind before making the render lookup.
+        let (from_world, permutations, instances) = scene.rest_geometry_at_hit(met)?;
+        let (start, along) = (transform_point(&from_world, ray.start), transform_vector(&from_world, ray.along));
+        let Some((view, hit)) = lit.triangle(model, permutations, instances, start, along) else { return Some(Found::Nothing) };
+        let mut lightmaps = scene.level.bsps.iter().filter(|bsp| object.bsps.is_empty() || object.bsps.contains(bsp.index)).filter_map(|bsp| bsp.lightmap.as_deref());
+        let probes = lightmaps.find_map(|lightmap| Some(&*lightmap.halo2_probes).filter(|probes| !probes.probes.is_empty()));
+        let light = probes.and_then(|probes| lit.radiosity(view, &hit, probes, &subject.transform, scene.time));
+        Some(light.map_or(Found::Dark, |light| Found::Light(Sample::without_triangle(light, Halo2LightingSource::Object))))
+    }
 
-/// A Halo 2 level's object-lighting context (P3-F1, `Send`): each active
-/// BSP's lightmap sampler (`halo2_sampling_load`, one BSP at a time as the
-/// assembly builds it), the placed definitions as the lighting reads them
-/// (one an edit brings in is read on demand), the global lighting
-/// (`chocolate_mountain`), and the shaders' diffuse maps sampled
-/// (`Halo2AssemblyOptions::default`). [`Self::sample`] is the engine's
-/// `halo2_object_light` over them, so for the level the assembly built it
-/// equals `object_lights[index]`.
-pub struct H2ObjectLighting {
-    sampling: Halo2Sampling,
-    definitions: HashMap<String, Halo2ObjectDefinition>,
-    global: Option<ChocolateMountain>,
-    warnings: Vec<String>,
-}
-
-impl H2ObjectLighting {
-    /// What `halo2_level_assembly_with` reads for the object lights of
-    /// `level`, read again through `p`.
-    pub fn new(level: &Level, p: &BackendTags) -> Self {
-        let mut warnings = Vec::new();
-        let mut sampling = Halo2Sampling::default();
-        for b in &level.bsps {
-            let Some(r) = level.scenario.bsps.get(usize::from(b.index)).and_then(|x| x.structure.clone()) else { continue };
-            match p.read_reference(&r) {
-                Ok(tag) => {
-                    let one = halo2_sampling_load(p, level, &[(b.index, &tag)]);
-                    sampling.bsps.extend(one.bsps);
-                    sampling.warnings.extend(one.warnings);
+    fn is_two_sided(&self, hit: &LevelHit) -> bool {
+        let flags = || {
+            let bsp = self.collision.bsp(hit.bsp)?;
+            let model = match hit.instance {
+                None => &*bsp.structure,
+                Some(instance) => {
+                    let placed = bsp.instances.instances.iter().find(|placed| placed.instance == instance)?;
+                    bsp.instances.definitions.get(usize::from(placed.definition))?.as_ref()?
                 }
-                Err(e) => warnings.push(format!("bsp {} {}: {e}", b.index, r.path)),
+            };
+            Some(model.surfaces.get(hit.surface as usize)?.flags)
+        };
+        flags().is_some_and(|flags| flags & CollisionSurface::TWO_SIDED != 0)
+    }
+
+    /// The light of the sky for an object that flies (`0xA5D470`): its lights'
+    /// color where a ray toward it meets a surface of the sky, else its
+    /// `outdoor ambient color`. The game takes the sky that the view draws,
+    /// whatever cluster the object is in; here it is the object's, so that no
+    /// camera changes the light.
+    fn sky_light(&self, scene: &LightingScene<'_>, subject: &Subject<'_>) -> Option<Sample> {
+        let level = scene.level;
+        let definition = scene.objects.definition_of(subject.object)?;
+        if !self.definitions.get(&definition_name(&definition.tag))?.flies {
+            return None;
+        }
+        let cluster = self.collision.cluster_at(level.active, subject.center()).or_else(|| scene.objects.get(subject.object)?.cluster);
+        let visible = cluster.and_then(|cluster| usize::try_from(level.portals.visible_sky(cluster)?).ok());
+        let sky = visible.or_else(|| level.scenario.settings.flags.always_draw_sky.then_some(0))?;
+        let sky = self.skies.get(sky)?.as_ref()?;
+        let up = LightRay { start: subject.sphere.center, along: scaled(sky.direction, 100.0) };
+        let color = sky.color.filter(|_| self.meets_sky(level, &up)).unwrap_or(sky.outdoor);
+        let radiosity = Halo2Radiosity { incident: sky.direction, diffuse: [85.0 / 255.0; 3], lightmap: pixel32_round_trip(color) };
+        Some(Sample::without_triangle(radiosity, Halo2LightingSource::Sky))
+    }
+
+    /// Whether the first structure surface on `ray` is the sky's: one without
+    /// a material.
+    fn meets_sky(&self, level: &Level, ray: &LightRay) -> bool {
+        let (mut nearest, mut sky) = (1.0, false);
+        for (_, bsp) in self.collision.bsps.iter().filter(|(index, _)| level.active.contains(*index)) {
+            if let Some(hit) = bsp.structure.test_vector(ray.point(), ray.vector(), nearest, CollisionTestFlags::front_facing()) {
+                nearest = hit.t;
+                sky = bsp.structure.surfaces.get(hit.surface as usize).is_some_and(|surface| surface.material == -1);
             }
         }
-        warnings.append(&mut sampling.warnings);
-        let global = chocolate_mountain_load(p, level, &mut warnings);
-        let definitions = halo2_object_definitions_load(p, level, &mut warnings);
-        Self { sampling, definitions, global, warnings }
+        sky
     }
 
-    /// The lighting of the object `object` creates from `placement`
-    /// (`halo2_object_light_at`): the lightmap sample under it through the
-    /// global lighting. For the level's own
-    /// (`level.scenario.placements[object.placement]`, `level.objects[i]`)
-    /// it is the assembly's `object_lights[i]`.
-    pub fn sample(&mut self, level: &Level, p: &BackendTags, placement: &crate::scenario::scenario::Placement, object: &CreatedObject) -> Halo2ObjectLight {
-        if let Some(r) = placement.definition.as_ref() {
-            let key = r.path.to_ascii_lowercase();
-            if !self.definitions.contains_key(&key) {
-                let read = halo2_object_definition_read(p, r, &mut self.warnings);
-                self.definitions.insert(key, read);
+    /// The light of an object with `use static massive lightmap sample`
+    /// (`0xA5DDD0`): 64 rays around it, each four times its radius long and
+    /// mapped as a biped's, their directions as they are.
+    fn mean_of(&self, scene: &LightingScene<'_>, subject: &Subject<'_>) -> Halo2ObjectLight {
+        let BoundingSphere { center, radius } = subject.sphere;
+        let asking = Asking { scene, object: subject.object, at_load: true };
+        let mut samples = Vec::new();
+        if self.available(scene, subject.object) {
+            for (row, column) in (0..8u8).flat_map(|row| (0..8u8).map(move |column| (row, column))) {
+                let pitch = f32::from(row) / 7.0 * PI * 0.85 - 1.335_176_9;
+                let yaw = f32::from(column) / 8.0 * TAU;
+                if let Found::Light(sample) = self.cast(scene.level, Some(asking), center, scaled(direction_of(yaw, pitch), radius * 4.0)) {
+                    samples.push(map_radiosity(&sample.radiosity, self.global.as_deref(), halo2_type_index(ObjectType::Biped), false));
+                }
             }
         }
-        let mut diffuse = |r: &TagReference| shader_diffuse_map(p, r);
-        halo2_object_light_at(level, placement, &mut self.sampling, &mut diffuse, &self.definitions, self.global.as_ref(), object)
+        Halo2ObjectLight {
+            lighting: mean_light(&samples),
+            source: Halo2LightingSource::Averaged,
+            mode: self.lightmap_mode(scene, subject),
+            ..studio_light()
+        }
     }
 
-    /// [`Self::sample`] for the level's own object `index`; `None` past the
-    /// level's objects or for an object whose placement is missing.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn sample_level_object(&mut self, level: &Level, p: &BackendTags, index: usize) -> Option<Halo2ObjectLight> {
-        let object = level.objects.get(index)?;
-        let placement = level.scenario.placements.get(object.placement as usize)?;
-        Some(self.sample(level, p, placement, object))
+    /// The mean light that `subject` keeps. An object whose definition or
+    /// variant was changed is a new one to the game, and so are those added
+    /// later: they are lit as all others.
+    fn kept(&self, scene: &LightingScene<'_>, subject: &Subject<'_>) -> Option<Halo2ObjectLight> {
+        let kept = self.averaged.get()?.get(&placement_name(scene, subject)?)?;
+        let definition = scene.objects.definition_of(subject.object)?;
+        let same = definition_name(&kept.definition) == definition_name(&definition.tag) && kept.variant == scene.objects.get(subject.object)?.variant;
+        same.then_some(kept.light)
+    }
+}
+
+/// The radiosity of a transparent part for an object without light (`0xA5C5A0`).
+const TRANSPARENT: Halo2Radiosity = Halo2Radiosity { incident: [0.0, 0.0, -1.0], diffuse: [64.0 / 255.0; 3], lightmap: [64.0 / 255.0; 3] };
+
+/// Whether one of `bsps`, or of all where that is empty, has lightmaps.
+fn any_lightmaps(level: &Level, bsps: BspMask) -> bool {
+    level.bsps.iter().any(|bsp| (bsps.is_empty() || bsps.contains(bsp.index)) && lightmaps_available(bsp.lightmap.as_deref()))
+}
+
+fn placement_name(scene: &LightingScene<'_>, subject: &Subject<'_>) -> Option<PlacementName> {
+    let ObjectOrigin::Placed { created, .. } = scene.objects.get(subject.object)?.origin else { return None };
+    Some((created, subject.placement?.unique_id))
+}
+
+/// Whether the mean light is worked out for an object: it is flagged, and it is
+/// among those the game creates before it enters the first BSP (`0x9DD010`).
+fn is_averaged(subject: &Subject<'_>) -> bool {
+    subject.flags.averaged_at_load
+        && subject.placement.is_some_and(|placement| {
+            halo2_created_at_map_load(placement) || (subject.flags.model_has_damage_info && !placement.flags.not_automatically)
+        })
+}
+
+/// No object waits for another: what a ray takes from one it meets is the
+/// probes' light through that one's transfer data.
+impl GameLighting for Halo2ObjectLighter {
+    fn light(&self, scene: &LightingScene<'_>, object: ObjectIndex) -> Result<ObjectLight, Unlit> {
+        let Some(subject) = scene.subject(object) else { return Ok(ObjectLight::None) };
+        let light = self.kept(scene, &subject).unwrap_or_else(|| self.sampled(scene, &subject));
+        Ok(ObjectLight::Halo2(Arc::new(light)))
     }
 
-    /// What would not read (a BSP, a lightmap page, a definition).
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn warnings(&self) -> &[String] {
-        &self.warnings
+    /// Its root's, in its own lightmap layer; one with a mean light of its own
+    /// asks no parent (`0x819C70`).
+    fn child(&self, scene: &LightingScene<'_>, object: ObjectIndex, root_light: &ObjectLight) -> ObjectLight {
+        let (ObjectLight::Halo2(root), Some(subject)) = (root_light, scene.subject(object)) else { return root_light.clone() };
+        let light = self.kept(scene, &subject).unwrap_or_else(|| Halo2ObjectLight { mode: self.lightmap_mode(scene, &subject), ..**root });
+        ObjectLight::Halo2(Arc::new(light))
+    }
+
+    /// The colors of the ground below a particle (`0x700B30`).
+    fn point(&self, level: &Level, at: [f32; 3]) -> SurroundingLight {
+        /// Of a point with no light below it.
+        const GRAY: [f32; 3] = [128.0 / 255.0; 3];
+        let found = if any_lightmaps(level, BspMask::EMPTY) { self.cast(level, None, at, [0.0, 0.0, -10.0]) } else { Found::Nothing };
+        let (ambient, diffuse) = match found {
+            Found::Light(sample) => (sample.radiosity.lightmap, sample.radiosity.diffuse),
+            Found::Dark | Found::Nothing => (GRAY, GRAY),
+        };
+        SurroundingLight { diffuse, ambient, probe: [[0.0; 4]; 10] }
+    }
+
+    fn before_all(&self, scene: &LightingScene<'_>) {
+        self.averaged.get_or_init(|| {
+            let subjects: Vec<Subject<'_>> = scene.objects.iter().filter_map(|(object, _)| scene.subject(object)).filter(is_averaged).collect();
+            let lights = par_map(&subjects, 0, |subject| self.mean_of(scene, subject));
+            let named = subjects.iter().zip(lights).filter_map(|(subject, light)| {
+                let definition = scene.objects.definition_of(subject.object)?.tag.clone();
+                let variant = scene.objects.get(subject.object)?.variant.clone();
+                Some((placement_name(scene, subject)?, Averaged { definition, variant, light }))
+            });
+            named.collect()
+        });
     }
 }
 
@@ -1096,9 +916,9 @@ mod tests {
 
     /// Halo 2's placement rotation is Sapien `0x5C3F60`'s: with yaw 0,
     /// pitch 1.179, roll −π/2 (03a_oldmombasa's `e1_truck0`) forward stays
-    /// level and up lies flat, the truck on its side. The control: the
-    /// yaw-then-pitch-then-roll-about-forward rule this replaced stands the
-    /// same truck on its nose (forward z = sin 1.179).
+    /// level and up lies flat, the truck on its side. The control:
+    /// yaw, then pitch, then a roll about forward stands the same truck on its
+    /// nose (forward z = sin 1.179).
     #[test]
     fn placement_rotation_is_sapiens_matrix() {
         let e = RealEulerAngles3d { yaw: 0.0, pitch: 1.179, roll: -std::f32::consts::FRAC_PI_2 };
@@ -1109,8 +929,8 @@ mod tests {
         let (sp, cp) = e.pitch.sin_cos();
         assert!((forward[0] - cp).abs() < 1e-5 && (forward[1] - sp).abs() < 1e-5, "{forward:?}");
         // The control: forward from yaw and pitch alone, roll about it.
-        let old_forward = [cp, 0.0, sp];
-        assert!((old_forward[2] - forward[2]).abs() > 0.9, "the old rule's forward points up");
+        let on_its_nose = [cp, 0.0, sp];
+        assert!((on_its_nose[2] - forward[2]).abs() > 0.9, "the control's forward points up");
         // Yaw alone is unchanged.
         let y = rotate_euler(RealEulerAngles3d { yaw: 0.5, pitch: 0.0, roll: 0.0 }, [1.0, 0.0, 0.0]);
         assert!((y[0] - 0.5f32.cos()).abs() < 1e-6 && (y[1] - 0.5f32.sin()).abs() < 1e-6 && y[2] == 0.0);
@@ -1134,7 +954,7 @@ mod tests {
     fn fallback_exclusion_is_fifteen_radians() {
         // cos(15) = −0.7597 < |z| always: z = 0.5 becomes cos(15) (sign of
         // z kept as the game's `z < 0 ? −c : c`), and the primary direction
-        // negates it to +0.7597 (3-h2 §5.2). A degree reading (cos 15° =
+        // negates it to +0.7597. A degree reading (cos 15° =
         // 0.966) would leave z = 0.5, negated to −0.5.
         let r = Halo2Radiosity { incident: [0.0, 0.866, 0.5], diffuse: [0.5; 3], lightmap: [0.5; 3] };
         let l = object_lighting_from_radiosity(&r, None, 0);
@@ -1153,34 +973,72 @@ mod tests {
         assert!((l.primary_direction[0] + 0.6503).abs() < 1e-3, "{:?}", l.primary_direction);
     }
 
+    fn light(direction: [f32; 3], color: f32) -> Halo2RenderLighting {
+        Halo2RenderLighting { primary_direction: direction, shadow_direction: direction, primary_color: [color; 3], shadow_opacity: color, ..Halo2RenderLighting::null() }
+    }
+
+    /// Between two records the mean of the light that averages 64 rays lies
+    /// halfway in angle, not on the straight line, and has length 1.
     #[test]
-    fn element_choice_takes_the_type_bit_or_all() {
-        let e = |bits: u32| LightingVariables { object_affected: bits, ..LightingVariables::default() };
-        let g = ChocolateMountain { tag: TagReference::default(), elements: vec![e(0b10 | 1 << 13), e(1 << 7)] };
-        // biped (bit 1) → element 0; scenery (type 6, bit 7) → element 1;
-        // vehicle (bit 2) → none.
-        assert_eq!(g.element_for(0).map(|x| x.object_affected), Some(0b10 | 1 << 13));
-        assert_eq!(g.element_for(6).map(|x| x.object_affected), Some(1 << 7));
-        assert!(g.element_for(1).is_none());
+    fn mean_light_averages_angles_and_colors() {
+        let mean = mean_light(&[light([1.0, 0.0, 0.0], 0.2), light([0.0, 0.6, -0.8], 0.6)]);
+        let half = (-0.8f32).atan2(0.6) / 2.0;
+        let expected = [std::f32::consts::FRAC_1_SQRT_2 * half.cos(), std::f32::consts::FRAC_1_SQRT_2 * half.cos(), half.sin()];
+        for axis in 0..3 {
+            assert!((mean.primary_direction[axis] - expected[axis]).abs() < 1e-5, "{:?}", mean.primary_direction);
+            assert_eq!(mean.secondary_direction[axis], -mean.primary_direction[axis]);
+        }
+        assert_eq!(mean.shadow_direction, mean.primary_direction);
+        assert!((mean.primary_color[0] - 0.4).abs() < 1e-6 && (mean.shadow_opacity - 0.4).abs() < 1e-6);
+        assert_eq!(mean.accuracy, 0.1);
+    }
+
+    /// No ray that found light: black, from along x.
+    #[test]
+    fn mean_light_of_nothing_is_black() {
+        let mean = mean_light(&[]);
+        assert_eq!((mean.ambient, mean.primary_color, mean.secondary_color, mean.shadow_opacity), ([0.0; 3], [0.0; 3], [0.0; 3], 0.0));
+        assert_eq!((mean.primary_direction, mean.shadow_direction, mean.secondary_direction[0]), ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], -1.0));
+    }
+
+    /// The 64 rays keep the light where it is; an object's own ray turns it
+    /// away from straight up.
+    #[test]
+    fn mean_samples_are_not_kept_from_up() {
+        let straight = Halo2Radiosity { incident: [0.0, 0.0, 1.0], diffuse: [0.5; 3], lightmap: [0.5; 3] };
+        assert_eq!(map_radiosity(&straight, None, 0, false).primary_direction, [-0.0, -0.0, -1.0]);
+        assert!(object_lighting_from_radiosity(&straight, None, 0).primary_direction[0].abs() > 0.5);
     }
 
     #[test]
-    fn point_in_triangle_weights() {
-        let (a, b, c) = ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
-        let (s, t) = point_in_triangle([0.25, 0.5, 0.0], a, b, c).unwrap();
-        assert!((s - 0.25).abs() < 1e-6 && (t - 0.5).abs() < 1e-6);
-        assert!(point_in_triangle([0.75, 0.5, 0.0], a, b, c).is_none());
+    fn a_sky_mixes_its_lights_by_power() {
+        let (red, blue) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let (east, up) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let sky = SkyLight::of([0.25; 3], &[(east, Some((red, 2.0))), (up, Some((blue, 1.0)))]);
+        // 1 - (2 / 1) / 3: a third of the way to the second color.
+        let color = sky.color.unwrap();
+        assert!((color[0] - 2.0 / 3.0).abs() < 1e-6 && (color[2] - 1.0 / 3.0).abs() < 1e-6, "{color:?}");
+        assert!((sky.direction[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6 && (sky.direction[2] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        // A light without radiosity moves nothing, a dark one only the place.
+        let one = SkyLight::of([0.25; 3], &[(east, Some((red, 2.0))), (up, None)]);
+        assert_eq!((one.direction, one.color), (east, Some(red)));
+        assert_eq!(SkyLight::of([0.25; 3], &[(east, Some((red, 2.0))), (up, Some((blue, 0.0)))]).color, Some(red));
+        // Without lights it comes from below and has the ambient color.
+        let bare = SkyLight::of([0.25; 3], &[]);
+        assert!(bare.color.is_none() && bare.direction[2] < 0.0);
     }
 
+    /// One cluster of four registers: its mean and the vectors by the weights.
     #[test]
-    fn texel_fetch_truncates_and_wraps() {
-        // trunc(4 × 0.1 − 0.5) = trunc(−0.1) = 0; trunc(4 × 1.2 − 0.5) = 4 → 0.
-        let pick = |c: f32, n: u32| ((n as f32 * c - 0.5) as i64).rem_euclid(i64::from(n));
-        assert_eq!(pick(0.1, 4), 0);
-        assert_eq!(pick(1.2, 4), 0);
-        assert_eq!(pick(0.9, 4), 3);
-        // trunc(4 × −0.3 − 0.5) = trunc(−1.7) = −1; the game masks with
-        // `& (size − 1)` (power of two) or `(size + a % size) % size`: 3.
-        assert_eq!(pick(-0.3, 4), 3);
+    fn transfer_data_gives_a_vertex_its_cluster_color() {
+        let mut clusters = vec![[9.0; 4]; 4];
+        clusters.extend([[0.1, 0.2, 0.3, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+        let vertex = [1.0f32, 0.5, 0.25, 0.0, -0.1];
+        let bytes: Vec<u8> = [0.0f32; 5].into_iter().chain(vertex).flat_map(f32::to_le_bytes).collect();
+        let color = transferred(&bytes, 1, &clusters).unwrap();
+        for (channel, expected) in color.into_iter().zip([0.6, 0.45, 0.2]) {
+            assert!((channel - expected).abs() < 1e-6, "{color:?}");
+        }
+        assert!(transferred(&bytes, 2, &clusters).is_none());
     }
 }

@@ -1,12 +1,18 @@
 //! Reach's active camouflage: `globals`' curves, and the constant and blend
-//! `c_render_active_camo::render_object_callback` draws an object with.
+//! `c_render_active_camo::render_object_callback` draws an object with. The
+//! reader of the element is Halo 4's too, and so is the `camo` tag, the
+//! camouflage an effect puts on its object.
 
-use crate::tag_files::tag_loader::TagLoader;
-use blam_tags::TagFunction;
+use std::sync::LazyLock;
 
-use crate::math::function_definitions::tag_function_at;
+use blam_tags::{TagFunction, TagLoadError, TagStruct};
 
-/// `active camo[0]`'s third person curves.
+use crate::math::function_definitions::{NamedFunction, tag_function_at};
+use crate::math::random_math::hashed_real;
+use crate::objects::object_functions::{FunctionName, FunctionsAt};
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+
+/// `active camo[0]`'s third person curves: a form of the `globals` tag.
 #[derive(Debug)]
 pub struct ReachCamo {
     distortion: TagFunction,
@@ -22,25 +28,36 @@ pub struct ReachCamoDraw {
     pub opaque: bool,
 }
 
-/// `read` of `globals`' `active camo[0]`, the element Reach's and Halo 4's
-/// camo both draw by, with its curves' reader (`camo value to …`'s
-/// `function`); None without the globals or the element.
-pub fn read_active_camo<T>(
-    reader: &TagLoader,
-    read: impl FnOnce(blam_tags::TagStruct<'_>, &dyn Fn(&str) -> Option<TagFunction>) -> Option<T>,
-) -> Option<T> {
-    let globals = reader.load("globals\\globals", "globals", *b"matg").ok()?;
+/// `globals`' `active camo[0]`, the element Reach's and Halo 4's camo both
+/// draw by. `read` gets the element and the reader of its curves (`camo value
+/// to ...`'s `function`); it gives nothing when a curve it needs is missing.
+pub(crate) fn active_camo<T>(
+    cx: &BuildContext<'_>,
+    read: impl FnOnce(&TagStruct<'_>, &dyn Fn(&str) -> Option<TagFunction>) -> Option<T>,
+) -> Result<T, TagLoadError> {
+    let globals = cx.own()?;
     let root = globals.root();
-    let camo = crate::tag_files::tag_fields::elements(root, "active camo")
-        .into_iter()
-        .next()?;
-    let curve = |name: &str| tag_function_at(&camo.descend(name)?, "function");
-    read(camo, &curve)
+    let made = root.elements("active camo").first().and_then(|camo| {
+        let curve = |name: &str| tag_function_at(&camo.descend(name)?, "function");
+        read(camo, &curve)
+    });
+    made.ok_or_else(|| TagLoadError::NotUsable {
+        file: format!("{}.globals", cx.key().name),
+        why: "it has no active camo element with all its curves".into(),
+    })
 }
 
-impl ReachCamo {
-    pub fn read(reader: &TagLoader) -> Option<Self> {
-        read_active_camo(reader, |_, curve| {
+/// Heap bytes of a curve, as the tag holds it.
+pub(crate) fn curve_bytes(curve: &TagFunction) -> usize {
+    curve.to_bytes().len()
+}
+
+impl RuntimeTag for ReachCamo {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, _params: &()) -> Result<Self, TagLoadError> {
+        active_camo(cx, |_, curve| {
             Some(Self {
                 distortion: curve("camo value to distortion")?,
                 transparency: curve("camo value to transparency")?,
@@ -48,6 +65,12 @@ impl ReachCamo {
         })
     }
 
+    fn heap_bytes(&self) -> usize {
+        curve_bytes(&self.distortion) + curve_bytes(&self.transparency)
+    }
+}
+
+impl ReachCamo {
     /// The draw at camo `amount` (the unit's 0 to 1, a byte in the game):
     /// `t = pin(1.25a - 0.25)` through both curves. Distortion is scaled to
     /// the 1152 by 720 screen the shader's offsets assume, and its Y turned
@@ -80,8 +103,79 @@ fn draw_of(distortion: f32, transparency: f32) -> ReachCamoDraw {
     }
 }
 
+/// A `camo` tag (`s_camo_effect_definition`) of Reach, Halo 4 or Halo 2
+/// Anniversary: an effect's part that camouflages its object.
+#[derive(Debug, Clone)]
+pub struct CamoEffectDefinition {
+    /// `also apply to object children`.
+    pub children: bool,
+    pub active: Option<NamedFunction>,
+    pub shadow: Option<NamedFunction>,
+}
+
+/// What an unnamed camo function input reads (`eval_string_id`'s default,
+/// `flt_854B0430`): 0. Every kit camo names `event_time`.
+const UNNAMED_INPUT: f32 = 0.0;
+
+/// The names a `camo` tag's functions read from the event: its age and the time.
+static NAMES: LazyLock<[FunctionName; 2]> = LazyLock::new(|| [FunctionName::of("event_time"), FunctionName::of("render_time")]);
+
+impl RuntimeTag for CamoEffectDefinition {
+    type Params = ();
+    const LAYER: u8 = layer::EFFECT_PART;
+
+    fn build(cx: &BuildContext<'_>, _params: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        let root = tag.root();
+        Ok(Self {
+            children: root.has_flag("Flags", "also apply to object children"),
+            active: NamedFunction::read(root, "Active Camo Amount"),
+            shadow: NamedFunction::read(root, "Shadow Amount"),
+        })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        [&self.active, &self.shadow].into_iter().flatten().map(|named| curve_bytes(&named.function)).sum()
+    }
+}
+
+impl CamoEffectDefinition {
+    /// `s_camo_effect_definition::evaluate` at the event's `age` (and the
+    /// render `time`) over the object's `functions`: the camouflage and shadow
+    /// amounts, each `(int)(v * 255 + 0.5)`. `s_camo_function_state::
+    /// eval_string_id` (0x833B12D8) reads its state's time and age for two
+    /// names, else the object's function (`object_get_function_value_simple`),
+    /// the caller's value for none; an unnamed range is a fresh random number.
+    pub fn evaluate(&self, age: f32, time: f32, functions: FunctionsAt<'_>) -> (i32, i32) {
+        let [event_time, render_time] = *NAMES;
+        let lookup = |name: FunctionName, unnamed: f32| {
+            if name.is_none() {
+                unnamed
+            } else if name == event_time {
+                age
+            } else if name == render_time {
+                time
+            } else {
+                functions.get(name).or_zero()
+            }
+        };
+        let scalar = |named: &Option<NamedFunction>, salt: u32| {
+            named.as_ref().map_or(0.0, |named| {
+                let range = lookup(named.range, hashed_real(time, salt));
+                named.function.evaluate(lookup(named.input, UNNAMED_INPUT), range)
+            })
+        };
+        let byte = |value: f32| (value * 255.0 + 0.5) as i32;
+        (byte(scalar(&self.active, 0)), byte(scalar(&self.shadow, 1)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use blam_tags::{BlobFunction, FunctionType};
+
     use super::*;
 
     #[test]
@@ -104,5 +198,23 @@ mod tests {
         let part = draw_of(3.0, 0.5);
         assert!(!part.opaque);
         assert_eq!(part.factor[0], 0.5);
+    }
+
+    /// `event_time` is the age, `render_time` the time, any other name the
+    /// object's, and an unnamed input 0.
+    #[test]
+    fn a_camo_effect_reads_its_age_and_the_object() {
+        let mut identity = BlobFunction::new(FunctionType::Linear);
+        identity.set_clamp_range(0.0, 1.0);
+        let identity = Arc::new(TagFunction::from(identity));
+        let named = |input: &str| {
+            Some(NamedFunction { input: FunctionName::of(input), range: FunctionName::of("nobody_has_it"), function: Arc::clone(&identity) })
+        };
+        let camo = |active: &str, shadow: &str| CamoEffectDefinition { children: false, active: named(active), shadow: named(shadow) };
+        let values = [(FunctionName::of("carried"), 0.5)];
+        let functions = FunctionsAt::fixed(&values);
+        assert_eq!(camo("event_time", "render_time").evaluate(1.0, 0.0, functions), (255, 0));
+        assert_eq!(camo("carried", "").evaluate(1.0, 1.0, functions), (128, 0));
+        assert_eq!(CamoEffectDefinition { children: true, active: None, shadow: None }.evaluate(1.0, 1.0, functions), (0, 0));
     }
 }

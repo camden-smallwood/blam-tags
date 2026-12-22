@@ -1,25 +1,25 @@
 //! The bitmaps widgets show: which part of which image, and how large it
 //! sits on the virtual screen.
 
-use blam_tags::bitmap::{Bitmap, BitmapDefinition, SamplerKind};
+use std::sync::Arc;
+
+use blam_tags::TagKey;
+use blam_tags::bitmap::BitmapHeader;
 use blam_tags::math::RealVector2d;
 
-use crate::bitmaps::bitmap_images::{Gen3Bitmap, Image};
-use crate::tag_files::tag_fields::has_flag;
-use crate::tag_files::tag_loader::TagLoader;
+use crate::bitmaps::bitmap_images::{MadeImage, TexelReader};
+use crate::tag_files::Tags;
 
-/// Image `index` of the bitmap at `path`, as a HUD widget samples it: the
-/// engine's decode, kept once per load. The GPU takes the bitmap's own
-/// blocks at their whole size where it has them.
-pub fn read_hud_bitmap(loader: &TagLoader, path: &str, index: i16) -> Option<Gen3Bitmap> {
-    loader.read_gen3_bitmap(path, index, SamplerKind::Texture2D)
+#[derive(Clone)]
+pub enum WidgetBitmap {
+    Tag { key: TagKey, index: u32 },
+    Text(Arc<MadeImage>),
 }
 
 /// The image a bitmap widget shows and the part of it its sprite covers.
 #[derive(Clone)]
 pub struct WidgetImage {
-    /// The decoded image: a renderer keeps its texture by this `Arc`.
-    pub bitmap: Gen3Bitmap,
+    pub bitmap: WidgetBitmap,
     /// The texture coordinates' scale (xy) and offset (zw).
     pub uv: [f32; 4],
     /// Its size on the virtual screen: the sprite's size in texels, or a
@@ -37,15 +37,17 @@ pub struct WidgetImage {
 /// How many rounds a meter's image shows: its highest tick number (its
 /// blue value, 1 to 255) among ticks lying wholly inside its part of the
 /// bitmap. A tick the crop cuts through is not one of them.
-pub fn meter_rounds(image: &WidgetImage) -> Option<u32> {
-    let Image::Flat(texture) = image.bitmap.0.as_ref() else {
+pub fn meter_rounds(tags: &Tags, image: &WidgetImage) -> Option<u32> {
+    let WidgetBitmap::Tag { key, index } = &image.bitmap else {
         return None;
     };
-    let (width, height) = (texture.width, texture.height);
+    let header = tags.runtime::<BitmapHeader>(key, &()).ok()?;
+    let texture = TexelReader::load(tags, &header, *index, 0).ok()?;
+    let [width, height] = texture.size();
     let [scale_x, scale_y, left, top] = image.uv;
-    let span = |from: f32, to: f32, size: usize| {
-        let start = ((from * size as f32).round().max(0.0) as usize).min(size);
-        let end = (((from + to) * size as f32).round().max(0.0) as usize).clamp(start, size);
+    let span = |from: f32, to: f32, size: u32| {
+        let start = ((from * size as f32).round() as u32).min(size);
+        let end = (((from + to) * size as f32).round() as u32).clamp(start, size);
         (start, end)
     };
     let (x0, x1) = span(left, scale_x, width);
@@ -54,8 +56,8 @@ pub fn meter_rounds(image: &WidgetImage) -> Option<u32> {
     let mut seen = [false; 256];
     for y in y0..y1 {
         for x in x0..x1 {
-            let texel = &texture.rgba[(y * width + x) * 4..][..4];
-            let (blue, alpha) = (usize::from(texel[2]), texel[3]);
+            let [_, _, blue, alpha] = texture.rgba8(x, y);
+            let blue = usize::from(blue);
             if blue == 0 || alpha == 0 {
                 continue;
             }
@@ -72,42 +74,43 @@ pub fn meter_rounds(image: &WidgetImage) -> Option<u32> {
 /// it when given, else its first sprite where it has sprites, else its
 /// first image whole.
 pub fn widget_image(
-    loader: &TagLoader,
+    tags: &Tags,
     path: &str,
     sequence: usize,
     manual: Option<[f32; 4]>,
 ) -> Option<WidgetImage> {
-    widget_frame(loader, path, sequence, 0, manual)
+    widget_frame(tags, path, sequence, 0, manual)
 }
 
 /// Frame `frame` of a widget's sequence, or `None` where the sequence has
 /// no such frame. Halo 2 keeps an Elite's version of a plate as a
 /// sequence's second frame, beside the Chief's.
 pub fn widget_frame(
-    loader: &TagLoader,
+    tags: &Tags,
     path: &str,
     sequence: usize,
     frame: usize,
     manual: Option<[f32; 4]>,
 ) -> Option<WidgetImage> {
-    let tag = loader.load(path, "bitmap", *b"bitm").ok()?;
-    let definition = BitmapDefinition::from_tag(&tag);
+    let key = tags.key((b"bitm", path)).ok()?;
+    let header = tags.runtime::<BitmapHeader>(&key, &()).ok()?;
     // A bitmap made double or triple sized, to stay sharp as it grows,
     // draws at a half or a third of its texels; manual coordinates count
     // in those smaller units.
-    let sized = |flag| has_flag(tag.root(), "Flags", flag);
+    let tag = tags.skim(&key).ok()?;
+    let sized = |flag| tag.root().has_flag("Flags", flag) || tag.root().has_flag("flags", flag);
     let texels_per_unit = if sized("bitmap is triple sized") {
         3.0
     } else if sized("bitmap is double sized")
         || super::new_hud_definitions_halo2::is_half_sized(path)
         // Halo CE's (MCC's) HUD bitmaps made at twice the size.
-        || has_flag(tag.root(), "flags", "hud scale 0.5")
+        || sized("hud scale 0.5")
     {
         2.0
     } else {
         1.0
     };
-    let found = definition.sequences.get(sequence);
+    let found = header.sequences.get(sequence);
     if frame > 0 && found.is_none_or(|sequence| frame >= sequence.frame_count()) {
         return None;
     }
@@ -117,9 +120,11 @@ pub fn widget_frame(
         (None, Some(sequence)) => usize::try_from(sequence.first_bitmap_index).unwrap_or(0) + frame,
         (None, None) => 0,
     };
-    let stored = Bitmap::new(&tag).ok()?;
-    let image = stored.image(index)?;
-    let (width, height) = (image.width() as f32, image.height() as f32);
+    let image = header.images.get(index)?;
+    if image.width == 0 || image.height == 0 {
+        return None;
+    }
+    let (width, height) = (f32::from(image.width), f32::from(image.height));
     let [left, right, top, bottom] = match manual {
         Some(rect) => {
             let [left, top, right, bottom] = rect.map(|unit| unit * texels_per_unit);
@@ -127,19 +132,18 @@ pub fn widget_frame(
         }
         None => sprite.map_or([0.0, 1.0, 0.0, 1.0], |sprite| sprite.rect()),
     };
-    let bitmap = read_hud_bitmap(loader, path, i16::try_from(index).ok()?)?;
     let size = RealVector2d { i: (right - left) * width / texels_per_unit, j: (bottom - top) * height / texels_per_unit };
     // A sprite's origin reaches only across its ink, not the padding the
     // sheet keeps around it (`sprite spacing` texels a side, before the
     // bitmap's own sizing): measured in game, the DMR scope's needle and
     // the crosshair dashes. A whole bitmap reaches its edges.
     let padding = match (sprite, manual) {
-        (Some(_), None) => tag.root().read_int_any("sprite spacing").map_or(0.0, |spacing| spacing as f32) * 2.0,
+        (Some(_), None) => f32::from(header.sprite_spacing) * 2.0,
         _ => 0.0,
     };
     let reach = RealVector2d::from_fn(|axis| (size[axis] - padding).max(0.0));
     Some(WidgetImage {
-        bitmap,
+        bitmap: WidgetBitmap::Tag { key, index: u32::try_from(index).ok()? },
         uv: [right - left, bottom - top, left, top],
         size,
         reach,

@@ -1,96 +1,99 @@
-//! Reach object lighting at rest: each created object's dual-vMF sample and
-//! analytical light (`lights_prepare_for_object_static_new`, X `0x82BD0740`,
-//! M `0x140E589E0`; stored probes `sample_object_lighting_from_probes`, X
-//! `0x82B42198`; rays `lights_distant_lighting_at_point_new`, X `0x82BD1760`;
-//! 2-reach §2). Package R-E.
+//! Reach object lighting: an object's dual vMF sample, the light it names by
+//! its `analytical light index` and the bounce of the ground
+//! (`lights_prepare_for_object_static_new`, X `0x82BD0740`, M `0x140E589E0`,
+//! Sapien `0x14119AAE0`; stored probes `sample_object_lighting_from_probes`, X
+//! `0x82B42198`; rays `lights_distant_lighting_at_point_new`, X `0x82BD1760`,
+//! Sapien `0x141199EF0`; 2-reach §2).
 //!
-//! Ares `objects/object_lights.cpp` (Halo 3) gives the shape; Reach's rule
-//! differs: the sample is dual vMF (16 terms + an analytical light index),
-//! airprobes are named per placement (`all` = blend the nearest), stored
-//! probes are looked up by object id in the Lbsp's `scenery probes` and
-//! `device machine probes` (element 0 only), and the ray table is Reach's
-//! (2-reach §2.4). A static preview needs only the converged sample (§2.5):
-//! nothing has moved, so a stored or named probe always applies.
+//! The first that answers counts:
+//!
+//! 1. model flag `model use sky lighting`: the sky;
+//! 2. the placement's `light airprobe name`: `all` blends the nearest, another
+//!    name takes the nearest probe of that name;
+//! 3. model flag `model use airprobe lighting first`: the blend;
+//! 4. the stored probe: `scenery probes` and `device machine probes` (its first
+//!    alone) by the placement's unique id;
+//! 5. the rays: the lightmap below, or the light of the scenery, machine or
+//!    giant that stands in the way. An air probe nearer to the object than what
+//!    the ray hit takes the place of its light;
+//! 6. the air probes at any distance; 7. the sky; 8. nothing, which is black.
+//!
+//! `locked precomputed probes` keeps a named air probe for an object that has
+//! moved in play. An object is lit here where it stands at rest, so its named
+//! probe counts with and without that flag. The scenario's own `airprobes`
+//! (reference `0xFE`) hold no light in loose tags.
 
-use std::collections::HashMap;
+use std::sync::Arc;
 
-use blam_tags::TagStruct;
-use blam_tags::tag_files::tag_fields::TagFieldType;
+use blam_tags::game::GameId;
+use blam_tags::math::real_math::{distance, length, lerp, minus, plus, scaled, unit_or_unchanged, unit_or_up};
 use blam_tags::math::{RealPoint3d, RealVector3d};
 
-use crate::geometry::geometry_sampling::{LevelSampling, object_struct, read_tag};
-use crate::geometry::geometry_sampling_reach::{ReachSampleOutcome, ReachSampling, reach_sample, reach_sample_air_probes, reach_sky_lighting_at_point};
-use crate::objects::object_placement::{CreatedObject, ObjectType};
-use crate::render::render_objects_static_lighting::{LightmapShadowMode, RAYCAST_SIDEWAYS, casts_lightmap_shadow, object_lighting_inputs_load};
-use blam_tags::math::matrix_math::euler_basis;
+use crate::effects::surroundings::SurroundingLight;
+use crate::geometry::geometry_sampling::{LevelSampling, level_sampling_load, sampled_bsps};
+use crate::geometry::geometry_sampling_reach::{
+    ReachSampleOutcome, ReachSampling, reach_sample, reach_sample_air_probes, reach_sampling_load, reach_sky_lighting_at_point,
+};
+use crate::objects::object_placement::{ObjectIndex, ObjectType};
+use crate::objects::object_states::ObjectLight;
+use crate::physics::collision_bsp::CollisionTestFlags;
+use crate::render::chocolate_mountain_definitions::{ChocolateMountain, MountainData};
+use crate::render::chocolate_mountain_definitions_reach::{reach_mountain, reach_scaled_vmf};
+use crate::render::lighting_interface_reach::gel_sky;
+use crate::render::render_exposure::{DEFAULT_DUAL_VMF, DEFAULT_LIGHT_COLOR, DEFAULT_LIGHT_DIRECTION, ProbeParticleLight, pack_probe_lighting, probe_particle_light};
+use crate::render::render_objects_static_lighting::{
+    GameLighting, LightRay, LightSourceStep, LightingScene, Met, POINT_RAISE, RayPlan, Subject, Unlit, first_light, level_mountain, point_of, sideways_rays, turn,
+};
+use crate::render::render_objects_static_lighting_odst::odst_sideways_stretch;
 use crate::scenario::scenario::Placement;
 use crate::scenario::scenario_constants::BspMask;
-use crate::scenario::scenario_lightmap_reach::{VmfTerms, reach_probe};
-use crate::scenario::scenario_zone_state::Level;
-use crate::structures::structures::tag_ref_field;
-use crate::tag_files::BackendTags;
-use blam_tags_definitions::runtime::TagReference;
-use blam_tags::math::real_math::scaled;
-use blam_tags::math::real_math::unit_or_unchanged;
-use crate::render::render_exposure::{DEFAULT_DUAL_VMF, DEFAULT_LIGHT_COLOR, DEFAULT_LIGHT_DIRECTION};
-use crate::scenario::scenario_level_assembly_reach::ReachLevelAssembly;
-use crate::scenario::scenario_lightmap_reach::construct_analytical_light_from_dualvmf;
-
-/// What a definition says about its lighting, flags read by option name
-/// (MCC numbering, 2-reach §2.3: definition bit 1 cardinal, bit 9 ceiling;
-/// model flags `model use sky lighting`, `model use airprobe lighting
-/// first`, `locked precomputed probes`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ReachDefinitionLighting {
-    pub use_sky_lighting: bool,
-    pub use_airprobe_lighting_first: bool,
-    pub locked_precomputed_probes: bool,
-    pub search_cardinal_on_failure: bool,
-    pub always_on_ceiling: bool,
-    /// A vehicle whose type is in mask 0x2924 (2-reach §2.4) `[inferred: the
-    /// type is the index of its first non-empty `physics types` block]`.
-    pub flying: bool,
-}
-
-/// What Reach object lighting reads beyond the level and the samplers.
-#[derive(Debug, Clone, Default)]
-pub struct ReachObjectLightingInputs {
-    /// Per placement.
-    pub definitions: Vec<Option<ReachDefinitionLighting>>,
-    /// Per placement: `object data/light airprobe name`.
-    pub airprobe_names: Vec<Option<String>>,
-    pub big_vehicle_use_center_point: bool,
-    pub warnings: Vec<String>,
-}
+use crate::scenario::scenario_lightmap_reach::{VmfTerms, construct_analytical_light_from_dualvmf, reach_probe};
+use crate::scenario::scenario_zone_state::{BspLightingInfo, Level};
+use crate::structures::structure_lighting_info_reach::{AnalyticalLightIndex, uber_light};
+use crate::tag_files::Tags;
 
 /// Which rule lit an object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReachLightingSource {
-    /// Its ultimate parent's (`object_update_cached_render_lighting`, X
-    /// `0x827504C0`).
+    /// Its root's (`object_update_cached_render_lighting`, X `0x827504C0`),
+    /// under the mountain of its own kind.
     Parent,
     Sky,
     /// One named airprobe.
     NamedAirProbe,
-    /// The nearest-airprobe blend.
+    /// The blend of the nearest air probes, asked for by itself or nearer than
+    /// what a ray hit.
     AirProbes,
     SceneryProbe,
     MachineProbe,
+    /// The lightmap, or the light of an object a ray met.
     Ray,
     /// Nothing at all: no sky, no lightmap.
     Default,
 }
 
-/// One object's sample.
+/// One object's light, with what its index names looked up. A view makes the
+/// constants of a draw from it ([`Self::for_view`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReachObjectLight {
     pub terms: VmfTerms,
     pub analytical_light_index: i32,
     pub source: ReachLightingSource,
-    /// The bounce light `(direction, colour)` of a ray hit
+    /// The bounce light `(direction, color)` of a ray hit
     /// ([`reach_bounce_light`]); `None` for every other source, whose
     /// record's bounce is zero.
     pub bounce: Option<([f32; 3], [f32; 3])>,
+    /// The light [`Self::analytical_light_index`] names, as `(direction toward
+    /// it, color)`: a lamp's direction is taken from the middle of the object
+    /// (record +108). `None` for none, and where the sample's mask lets nothing
+    /// of it through.
+    pub analytical: Option<([f32; 3], [f32; 3])>,
+    /// The scenario sky whose cloud gel dims [`Self::analytical`].
+    pub gel_sky: Option<u8>,
+    /// What the level's chocolate mountain has for the drawn object's own kind;
+    /// [`MountainData::REACH_NONE`] without an element, by which the game
+    /// adjusts an object too.
+    pub mountain: MountainData,
 }
 
 /// `render_bounce_light_intensity` (Reach MCC haloreach.dll `0x180B42DA4`,
@@ -110,206 +113,253 @@ pub fn reach_bounce_light(terms: &VmfTerms, surface_normal: [f32; 3], albedo: [f
     }
     let n = surface_normal;
     let t = (n[0] * terms[0][0] + n[1] * terms[0][1] + n[2] * terms[0][2]).max(0.0);
-    let colour = std::array::from_fn(|c| RENDER_BOUNCE_LIGHT_INTENSITY * albedo[c] * t * terms[1][c] / std::f32::consts::PI);
-    Some((n.map(|v| -v), colour))
+    let color = std::array::from_fn(|c| RENDER_BOUNCE_LIGHT_INTENSITY * albedo[c] * t * terms[1][c] / std::f32::consts::PI);
+    Some((n.map(|v| -v), color))
 }
 
-fn flag_names(s: &TagStruct<'_>, field: &str) -> Vec<String> {
-    s.read_flag_names(field).unwrap_or_default().into_iter().map(|(_, n)| n).collect()
+/// What a source answers, before its light index is looked up.
+#[derive(Debug, Clone, Copy)]
+struct Sampled {
+    terms: VmfTerms,
+    index: i32,
+    source: ReachLightingSource,
+    bounce: Option<([f32; 3], [f32; 3])>,
 }
 
-fn definition_lighting(p: &BackendTags, definition: &TagReference, warnings: &mut Vec<String>) -> Option<ReachDefinitionLighting> {
-    let tag = read_tag(p, definition, warnings)?;
-    let root = tag.root();
-    let object = object_struct(root, 0)?;
-    let flags = flag_names(&object, "flags");
-    let has = |n: &str| flags.iter().any(|f| f.starts_with(n));
-    let mut out = ReachDefinitionLighting {
-        search_cardinal_on_failure: has("search cardinal direction lightmaps on failure"),
-        always_on_ceiling: has("object is always on the ceiling"),
-        ..ReachDefinitionLighting::default()
-    };
-    if definition.group == Some(u32::from_be_bytes(*b"vehi")) {
-        let types = root.field("physics types").and_then(|f| f.as_struct());
-        let t = types.and_then(|s| s.fields().filter(|f| f.field_type() == TagFieldType::Block).position(|f| f.as_block().is_some_and(|b| !b.is_empty())));
-        out.flying = t.is_some_and(|t| t < 32 && (1u32 << t) & 0x2924 != 0);
-    }
-    let model = tag_ref_field(&object, "model");
-    drop(tag);
-    if let Some(model) = model.and_then(|m| read_tag(p, &m, warnings)) {
-        let flags = flag_names(&model.root(), "flags");
-        let has = |n: &str| flags.iter().any(|f| f.starts_with(n));
-        out.use_sky_lighting = has("model use sky lighting");
-        // Stored as `model use airprobe lighting first{model use airprobe
-        // lighting}` in the current layout, the alias in older ones.
-        out.use_airprobe_lighting_first = has("model use airprobe lighting");
-        out.locked_precomputed_probes = has("locked precomputed probes");
-    }
-    Some(out)
-}
+impl Sampled {
+    /// Nothing answered.
+    const BLACK: Self = Self { terms: [[0.0; 4]; 4], index: 0, source: ReachLightingSource::Default, bounce: None };
 
-/// The inputs: the airprobe names and the scenario flag through E-G's
-/// loader (which also reads Halo 3's definition flags; a second pass reads
-/// Reach's by their Reach names), each definition read once.
-pub fn reach_object_lighting_inputs_load(p: &BackendTags, level: &Level) -> ReachObjectLightingInputs {
-    let shared = object_lighting_inputs_load(p, level);
-    let mut warnings = shared.warnings;
-    let m = &level.scenario;
-    let mut cache: HashMap<(Option<u32>, String), Option<ReachDefinitionLighting>> = HashMap::new();
-    let mut definitions = vec![None; m.placements.len()];
-    for o in &level.objects {
-        let Some(def) = m.placements.get(o.placement as usize).and_then(|pl| pl.definition.as_ref()) else { continue };
-        let key = (def.group, def.path.to_ascii_lowercase());
-        definitions[o.placement as usize] = *cache.entry(key).or_insert_with(|| definition_lighting(p, def, &mut warnings));
-    }
-    ReachObjectLightingInputs { definitions, airprobe_names: shared.airprobe_names, big_vehicle_use_center_point: shared.big_vehicle_use_center_point, warnings }
-}
-
-/// The rays of `lights_distant_lighting_at_point_new` (X `0x82BD1760`;
-/// 2-reach §2.4), each `(start offset, vector)` from the object origin,
-/// `r = max(radius, 0.05)`, `R = max(r, 0.4)`.
-pub fn reach_object_rays(kind: ObjectType, d: &ReachDefinitionLighting, up: [f32; 3], radius: f32, big_vehicle_center: bool) -> Vec<([f32; 3], [f32; 3])> {
-    let r = radius.max(0.05);
-    let big_r = r.max(0.4);
-    let (down, z) = ([0.0, 0.0, -1.0], [0.0, 0.0, 1.0]);
-    let neg_up = scaled(up, -1.0);
-    if d.search_cardinal_on_failure {
-        return RAYCAST_SIDEWAYS.iter().map(|v| ([0.0; 3], scaled(*v, r))).collect();
-    }
-    if d.always_on_ceiling {
-        return vec![(scaled(down, 0.1 * r), scaled(z, 3.0 * big_r))];
-    }
-    if d.flying {
-        return vec![([0.0; 3], scaled(down, 2.0 * big_r)), ([0.0; 3], scaled(z, 2.0 * big_r))];
-    }
-    if matches!(kind, ObjectType::Scenery | ObjectType::Biped) {
-        return vec![([0.0; 3], scaled(neg_up, 3.0 * big_r)), (scaled(up, r), scaled(neg_up, 4.0 * big_r)), (scaled(z, r), scaled(down, 10.0 * big_r))];
-    }
-    let lift = if kind == ObjectType::Vehicle && r > 2.0 && big_vehicle_center { 0.1 * r } else { r };
-    vec![(scaled(z, lift), scaled(down, 10.0 * big_r))]
-}
-
-/// The object's lighting (2-reach §2.3, first match wins).
-pub fn reach_object_lighting(
-    level: &Level,
-    mappings: &LevelSampling,
-    sampling: &ReachSampling,
-    inputs: &ReachObjectLightingInputs,
-    object: &CreatedObject,
-) -> ReachObjectLight {
-    reach_object_lighting_at_depth(level, mappings, sampling, inputs, object, 0)
-}
-
-fn light(terms: VmfTerms, analytical_light_index: i32, source: ReachLightingSource) -> ReachObjectLight {
-    ReachObjectLight { terms, analytical_light_index, source, bounce: None }
-}
-
-fn sky_or_default(level: &Level, sampling: &ReachSampling, at: RealPoint3d) -> ReachObjectLight {
-    match reach_sky_lighting_at_point(level, sampling, at) {
-        Some((t, a)) => light(t, a, ReachLightingSource::Sky),
-        None => light([[0.0; 4]; 4], 0, ReachLightingSource::Default),
+    fn of((terms, index): (VmfTerms, i32), source: ReachLightingSource) -> Self {
+        Self { terms, index, source, bounce: None }
     }
 }
 
-/// The created object of the placement a parent reference names.
-fn parent_object<'l>(level: &'l Level, p: &Placement) -> Option<&'l CreatedObject> {
-    let name = p.parent.as_ref()?.name;
-    let placement = level.scenario.object_names.get(usize::from(name))?.placement?;
-    level.objects.iter().find(|o| o.placement == placement)
+/// Reach's part of [`ObjectLighter`](crate::render::render_objects_static_lighting::ObjectLighter).
+pub(crate) struct ReachLighter {
+    mappings: LevelSampling,
+    sampling: ReachSampling,
+    mountain: Option<Arc<ChocolateMountain>>,
 }
 
-fn reach_object_lighting_at_depth(
-    level: &Level,
-    mappings: &LevelSampling,
-    sampling: &ReachSampling,
-    inputs: &ReachObjectLightingInputs,
-    object: &CreatedObject,
-    depth: u32,
-) -> ReachObjectLight {
-    let Some(p) = level.scenario.placements.get(object.placement as usize) else { return light([[0.0; 4]; 4], 0, ReachLightingSource::Default) };
-    let at = p.position;
-    // A child takes its ultimate parent's sample (X `0x827504C0`).
-    if depth < 8
-        && let Some(parent) = parent_object(level, p)
-    {
-        let l = reach_object_lighting_at_depth(level, mappings, sampling, inputs, parent, depth + 1);
-        return ReachObjectLight { source: ReachLightingSource::Parent, ..l };
+/// How the light's rays meet the level (`c_geometry_sampler::sample`), for
+/// what stands before it.
+const LEVEL_RAY: u32 = CollisionTestFlags::FRONT_FACING
+    | CollisionTestFlags::IGNORE_INVISIBLE
+    | CollisionTestFlags::RENDER_ONLY_BSPS
+    | CollisionTestFlags::SKIP_INSTANCES_WITHOUT_COLLISION;
+
+impl ReachLighter {
+    pub(crate) fn new(level: &Level, tags: &Tags) -> Self {
+        Self {
+            mappings: level_sampling_load(sampled_bsps(level), tags),
+            sampling: reach_sampling_load(sampled_bsps(level), tags),
+            mountain: level_mountain(level, false, tags),
+        }
     }
-    let d = inputs.definitions.get(object.placement as usize).copied().flatten().unwrap_or_default();
-    // 1. `model use sky lighting`.
-    if d.use_sky_lighting {
-        return sky_or_default(level, sampling, at);
+
+    fn mountain_of(&self, kind: ObjectType) -> MountainData {
+        self.mountain.as_ref().and_then(|mountain| mountain.for_type(GameId::HaloReach, kind)).unwrap_or(MountainData::REACH_NONE)
     }
-    // 2. A named airprobe: `all` (MCC string id 384, 3-reach §8) blends the
-    //    nearest; another name takes the nearest Lbsp airprobe of that name
-    //    over every BSP. (The scenario's own `airprobes` fallback, ref
-    //    0xFE, holds no light data in loose tags and is not ported.)
-    if let Some(name) = inputs.airprobe_names.get(object.placement as usize).cloned().flatten() {
-        if name == "all" {
-            if let Some((t, a)) = reach_sample_air_probes(level, object.bsps, at) {
-                return light(t, a, ReachLightingSource::AirProbes);
-            }
-        } else {
-            let named = level
-                .bsps
-                .iter()
-                .filter_map(|b| b.lightmap.as_ref())
-                .flat_map(|l| l.airprobes.iter())
-                .filter(|a| a.name == name)
-                .filter_map(|a| Some((a.position.distance_to(at), a.probe.as_ref().and_then(reach_probe)?)))
-                .min_by(|x, y| x.0.total_cmp(&y.0));
-            if let Some((_, (t, a))) = named {
-                return light(t, a, ReachLightingSource::NamedAirProbe);
+
+    /// The light an `analytical light index` names, as it shines on `at`
+    /// (`c_lighting_interface::get_lightmap_analytical_light`, X `0x826df298`,
+    /// M `0x14087D370`): the sun of a sky or a light of the BSP's lighting info.
+    fn analytical_light(&self, level: &Level, index: i32, at: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+        match AnalyticalLightIndex::from_raw(index) {
+            AnalyticalLightIndex::None => None,
+            AnalyticalLightIndex::Sky(sky) => self.sampling.sky(usize::from(sky)).sun,
+            AnalyticalLightIndex::Uber { bsp, instance } => {
+                let BspLightingInfo::Reach(info) = &level.bsp(bsp)?.lighting_info else { return None };
+                let (vector, color, directional) = uber_light(info, instance)?;
+                let toward = if directional { vector } else { unit_or_up(minus(vector, at)) };
+                Some((toward, color))
             }
         }
     }
-    // 3. `model use airprobe lighting first`.
-    if d.use_airprobe_lighting_first
-        && let Some((t, a)) = reach_sample_air_probes(level, object.bsps, at)
-    {
-        return light(t, a, ReachLightingSource::AirProbes);
+
+    fn sky(&self, level: &Level, at: RealPoint3d) -> Option<Sampled> {
+        reach_sky_lighting_at_point(level, &self.sampling, at).map(|found| Sampled::of(found, ReachLightingSource::Sky))
     }
-    // 4–5. The stored scenery or machine probe of the object's BSP, by
-    //      object id.
-    let lightmaps = level.bsps.iter().filter(|b| object.bsps.contains(b.index)).filter_map(|b| b.lightmap.as_ref());
-    match p.kind {
-        ObjectType::Scenery => {
-            for lm in lightmaps {
-                if let Some((t, a)) = lm.scenery_probes.iter().find(|s| s.unique_id as u32 == p.unique_id).and_then(|s| s.probe.as_ref()).and_then(reach_probe) {
-                    return light(t, a, ReachLightingSource::SceneryProbe);
+
+    /// The blend of the air probes less than `nearer_than` from `at`.
+    fn air_probes(&self, at: [f32; 3], nearer_than: f32) -> Option<Sampled> {
+        reach_sample_air_probes(&self.sampling, at, nearer_than).map(|found| Sampled::of(found, ReachLightingSource::AirProbes))
+    }
+
+    fn sampled(&self, scene: &LightingScene<'_>, subject: &Subject<'_>) -> Result<Sampled, Unlit> {
+        let (level, flags) = (scene.level, &subject.flags);
+        let center = subject.sphere.center;
+        if flags.sky_lighting {
+            return Ok(self.sky(level, subject.center()).unwrap_or(Sampled::BLACK));
+        }
+        if let Some(name) = subject.placement.and_then(|placement| placement.light_airprobe.as_deref()) {
+            let named = match name {
+                "all" => self.air_probes(center, f32::INFINITY),
+                name => named_airprobe(level, subject.center(), name),
+            };
+            if let Some(light) = named {
+                return Ok(light);
+            }
+        }
+        if flags.air_probes_first
+            && let Some(light) = self.air_probes(center, f32::INFINITY)
+        {
+            return Ok(light);
+        }
+        let found = first_light(scene.rules.order, |step| {
+            Ok(match step {
+                LightSourceStep::Stored => {
+                    let bsps = scene.objects.get(subject.object).map_or(BspMask::EMPTY, |object| object.bsps);
+                    subject.placement.and_then(|placement| stored_probe(level, placement, bsps))
                 }
-            }
-        }
-        ObjectType::Machine => {
-            for lm in lightmaps {
-                if let Some((t, a)) = lm.machine_probes.iter().find(|s| s.unique_id as u32 == p.unique_id).and_then(|s| s.positioned.first()).and_then(|(_, pr)| reach_probe(pr)) {
-                    return light(t, a, ReachLightingSource::MachineProbe);
+                LightSourceStep::Ray if scene.rules.ordinary_rays(flags.search_cardinal) => self.cast(scene, subject, &plan(scene, subject).rays(scene.rules))?,
+                LightSourceStep::Sideways if flags.search_cardinal => {
+                    self.cast(scene, subject, &sideways_rays(scene.rules, center, odst_sideways_stretch(subject.sphere.radius), 0.0))?
                 }
+                LightSourceStep::AirProbe => self.air_probes(center, f32::INFINITY),
+                LightSourceStep::Sky => self.sky(level, subject.center()),
+                LightSourceStep::Default => Some(Sampled::BLACK),
+                LightSourceStep::Ray | LightSourceStep::Sideways | LightSourceStep::Cluster => None,
+            })
+        })?;
+        Ok(found.unwrap_or(Sampled::BLACK))
+    }
+
+    /// A successful sample ends the ray batch (Sapien `0x14119A8BA` clears
+    /// the loop's continuation flag). An air probe nearer than that hit
+    /// replaces the sample (`0x14119B3AB`, `0x141199DC0`).
+    fn cast(&self, scene: &LightingScene<'_>, subject: &Subject<'_>, rays: &[LightRay]) -> Result<Option<Sampled>, Unlit> {
+        for ray in rays {
+            if let Some((light, away)) = self.hit(scene, subject, ray)? {
+                return Ok(Some(self.air_probes(subject.sphere.center, away).unwrap_or(light)));
             }
         }
-        _ => {}
+        Ok(None)
     }
-    // 6. Rays into the structure lightmap; then the airprobe blend; then
-    //    the sky.
-    let up = euler_basis(p.rotation)[2];
-    let radius = p.bounds.map_or(0.0, |(_, r)| r * p.scale_or_one());
-    for (offset, v) in reach_object_rays(p.kind, &d, up, radius, inputs.big_vehicle_use_center_point) {
-        let start = RealPoint3d { x: at.x + offset[0], y: at.y + offset[1], z: at.z + offset[2] };
-        let (outcome, s) = reach_sample(level, mappings, sampling, start, RealVector3d { i: v[0], j: v[1], k: v[2] });
-        if let (ReachSampleOutcome::Success | ReachSampleOutcome::NoLightmapForBsp, Some(s)) = (outcome, s) {
-            // The bounce is made on the structure-hit path only.
-            let bounce = if outcome == ReachSampleOutcome::Success { reach_bounce_light(&s.terms, s.surface_normal, s.albedo) } else { None };
-            return ReachObjectLight { bounce, ..light(s.terms, s.analytical_light_index, ReachLightingSource::Ray) };
-        }
+
+    /// The light where `ray` ends, and how far along it that is.
+    fn hit(&self, scene: &LightingScene<'_>, subject: &Subject<'_>, ray: &LightRay) -> Result<Option<(Sampled, f32)>, Unlit> {
+        let level = scene.level;
+        let (start, along) = (ray.point(), ray.vector());
+        let structure = || level.collision.test_vector(level.active, start, along, CollisionTestFlags::new(LEVEL_RAY)).map(|hit| hit.t);
+        Ok(match scene.meets(subject, ray, structure)? {
+            Met::Level => {
+                let (outcome, sample) = reach_sample(level, &self.mappings, &self.sampling, start, along);
+                let Some(sample) = sample else { return Ok(None) };
+                let bounce = match outcome {
+                    ReachSampleOutcome::Success if scene.rules.bounce => reach_bounce_light(&sample.terms, sample.surface_normal, sample.albedo),
+                    // A BSP without a lightmap answers with its sky's light,
+                    // which bounces off nothing.
+                    ReachSampleOutcome::Success | ReachSampleOutcome::NoLightmapForBsp => None,
+                    ReachSampleOutcome::NoHit | ReachSampleOutcome::HitButFailure | ReachSampleOutcome::NoLightmaps => return Ok(None),
+                };
+                let away = distance(ray.start, [sample.point.x, sample.point.y, sample.point.z]);
+                Some((Sampled { bounce, ..Sampled::of((sample.terms, sample.analytical_light_index), ReachLightingSource::Ray) }, away))
+            }
+            Met::Dark => None,
+            Met::Light { light, share, t } => {
+                let ObjectLight::Reach(light) = light else { return Ok(None) };
+                let mut terms = light.terms;
+                if let Some(share) = share {
+                    for color in [1, 3] {
+                        for channel in &mut terms[color][..3] {
+                            *channel *= share;
+                        }
+                    }
+                }
+                Some((Sampled { terms, index: light.analytical_light_index, source: ReachLightingSource::Ray, bounce: light.bounce }, t * length(ray.along)))
+            }
+        })
     }
-    if let Some((t, a)) = reach_sample_air_probes(level, level_bsps(level, object), at) {
-        return light(t, a, ReachLightingSource::AirProbes);
-    }
-    sky_or_default(level, sampling, at)
 }
 
-fn level_bsps(level: &Level, object: &CreatedObject) -> BspMask {
-    if object.bsps.is_empty() { level.active } else { object.bsps }
+impl GameLighting for ReachLighter {
+    fn light(&self, scene: &LightingScene<'_>, object: ObjectIndex) -> Result<ObjectLight, Unlit> {
+        let Some(subject) = scene.subject(object) else { return Ok(ObjectLight::None) };
+        let Sampled { terms, index, source, bounce } = self.sampled(scene, &subject)?;
+        // A sample whose mask is 0 has its light cleared.
+        let analytical = if terms[0][3] > 0.0 { self.analytical_light(scene.level, index, subject.sphere.center) } else { None };
+        Ok(ObjectLight::Reach(Arc::new(ReachObjectLight {
+            terms,
+            analytical_light_index: index,
+            source,
+            bounce,
+            analytical,
+            gel_sky: gel_sky(index, self.sampling.skies.len()),
+            mountain: self.mountain_of(subject.kind),
+        })))
+    }
+
+    /// The chocolate mountain goes by the drawn object's own kind.
+    fn child(&self, scene: &LightingScene<'_>, object: ObjectIndex, root_light: &ObjectLight) -> ObjectLight {
+        let (ObjectLight::Reach(light), Some(entry)) = (root_light, scene.objects.get(object)) else { return root_light.clone() };
+        let mountain = self.mountain_of(entry.kind);
+        if mountain == light.mountain {
+            return root_light.clone();
+        }
+        ObjectLight::Reach(Arc::new(ReachObjectLight { mountain, source: ReachLightingSource::Parent, ..**light }))
+    }
+
+    /// The lightmap below the point, else the air probes, else the default
+    /// sample (`effect_lightprobe_update_from_effect`, X `0x82ED2688`).
+    fn point(&self, level: &Level, at: [f32; 3]) -> SurroundingLight {
+        let start = plus(at, [0.0, 0.0, POINT_RAISE]);
+        let (outcome, sample) = reach_sample(level, &self.mappings, &self.sampling, point_of(start), RealVector3d { i: 0.0, j: 0.0, k: -1.0 });
+        let below = match outcome {
+            ReachSampleOutcome::Success | ReachSampleOutcome::NoLightmapForBsp => sample.map(|sample| (sample.terms, sample.analytical_light_index, sample.albedo)),
+            ReachSampleOutcome::NoHit | ReachSampleOutcome::HitButFailure | ReachSampleOutcome::NoLightmaps => None,
+        };
+        let found = below.or_else(|| reach_sample_air_probes(&self.sampling, start, f32::INFINITY).map(|(terms, index)| (terms, index, [0.0; 3])));
+        let (light, diffuse) = match found {
+            Some((terms, index, diffuse)) => {
+                let (toward, color) = self.analytical_light(level, index, start).unwrap_or(([0.0, 0.0, 1.0], [0.0; 3]));
+                (ProbeParticleLight::of_sample(&terms, toward, color), diffuse)
+            }
+            None => (probe_particle_light(), [0.0; 3]),
+        };
+        SurroundingLight { diffuse, ambient: light.ambient, probe: pack_probe_lighting(&light) }
+    }
+}
+
+/// What the rays of `subject` depend on. They start at its middle itself.
+fn plan(scene: &LightingScene<'_>, subject: &Subject<'_>) -> RayPlan {
+    RayPlan {
+        kind: subject.kind,
+        center: subject.sphere.center,
+        radius: subject.sphere.radius,
+        up: subject.up(),
+        dead: subject.dead,
+        flying: subject.flying,
+        ceiling: scene.rules.ceiling_ray && subject.flags.always_on_ceiling,
+        big_from_center: scene.level.scenario.settings.flags.big_vehicle_center_point,
+        behind: 0.0,
+    }
+}
+
+/// The nearest air probe of that name over every BSP.
+fn named_airprobe(level: &Level, at: RealPoint3d, name: &str) -> Option<Sampled> {
+    let probes = level.bsps.iter().filter_map(|bsp| bsp.lightmap.as_ref()).flat_map(|lightmap| lightmap.airprobes.iter());
+    let lit = probes.filter(|probe| probe.name == name).filter_map(|probe| Some((probe.position.distance_to(at), reach_probe(probe.probe.as_ref()?)?)));
+    lit.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, found)| Sampled::of(found, ReachLightingSource::NamedAirProbe))
+}
+
+/// The probe that a lightmap of the object's BSPs stores for it, by its unique
+/// id: scenery's, or the first of a machine's.
+fn stored_probe(level: &Level, placement: &Placement, bsps: BspMask) -> Option<Sampled> {
+    let mut lightmaps = level.bsps.iter().filter(|bsp| bsps.contains(bsp.index)).filter_map(|bsp| bsp.lightmap.as_ref());
+    match placement.kind {
+        ObjectType::Scenery => lightmaps.find_map(|lightmap| {
+            let own = lightmap.scenery_probes.iter().find(|probe| probe.unique_id as u32 == placement.unique_id)?;
+            Some(Sampled::of(reach_probe(own.probe.as_ref()?)?, ReachLightingSource::SceneryProbe))
+        }),
+        ObjectType::Machine => lightmaps.find_map(|lightmap| {
+            let own = lightmap.machine_probes.iter().find(|probe| probe.unique_id as u32 == placement.unique_id)?;
+            let (_, first) = own.positioned.first()?;
+            Some(Sampled::of(reach_probe(first)?, ReachLightingSource::MachineProbe))
+        }),
+        _ => None,
+    }
 }
 
 // ------------------------------------------------- the pass's lighting
@@ -321,11 +371,6 @@ pub struct ReachObjectLighting {
     pub dual_vmf: [[f32; 4]; 4],
     pub direction: [f32; 3],
     pub intensity: [f32; 3],
-    /// A level object's chocolate mountain inputs, applied per draw (they
-    /// follow the view's exposure and the object's distance); `None` for
-    /// everything else (the preview, the sky, the structure's instances,
-    /// which the game never adjusts).
-    pub mountain: Option<ReachObjectMountain>,
     /// `k_ps_bounce_light_direction` and `k_ps_bounce_light_intensity` as a
     /// draw sets them (`0x180292B0C`); `None` binds zero.
     pub bounce: Option<([f32; 4], [f32; 3])>,
@@ -335,25 +380,80 @@ pub struct ReachObjectLighting {
     pub gel_sky: Option<u8>,
 }
 
-/// What a Reach level object's draw adjusts its light by
-/// ([`reach_mountain`](crate::render::chocolate_mountain_definitions_reach::reach_mountain)).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ReachObjectMountain {
-    /// The drawn object's type's element (`REACH_NONE` without one).
-    pub data: crate::render::chocolate_mountain_definitions::MountainData,
-    /// The record's analytical light colour (record +76: the light's own,
-    /// zero for none).
-    pub analytical: [f32; 3],
-    /// The record's bounce `(direction, colour)` (zero but for a ray hit).
-    pub bounce_direction: [f32; 3],
-    pub bounce: [f32; 3],
-    /// The view's weather sun scale the bounce intensity takes.
-    pub weather: f32,
+impl ReachObjectLight {
+    /// The light as a draw of its object sets it (haloreach.dll `0x180291FF8`,
+    /// `0x180292B0C`), from a view of render exposure `render_exposure` that
+    /// weather leaves `weather_sun_scale` of the sun (`dim_point_light`), at
+    /// LOD distance `distance`: the pass's light ([`reach_pass_light`]), what
+    /// the chocolate mountain makes of it ([`reach_mountain`]), the lobes'
+    /// colors by its scale, and the bounce as `(direction, 1 / max(z, 0.001))`
+    /// and its color by scale and weather.
+    pub fn for_view(&self, distance: f32, weather_sun_scale: f32, render_exposure: f32) -> ReachObjectLighting {
+        let light = reach_pass_light(&self.terms, self.analytical);
+        let analytical = self.analytical.map_or([0.0; 3], |(_, color)| color);
+        let ([x, y, z], bounce) = self.bounce.unwrap_or(([0.0, 0.0, 1.0], [0.0; 3]));
+        let adjusted = reach_mountain(self.mountain, distance, render_exposure, light.dual_vmf, analytical, bounce);
+        ReachObjectLighting {
+            dual_vmf: reach_scaled_vmf(adjusted.dual_vmf, adjusted.scale),
+            bounce: Some(([x, y, z, 1.0 / z.max(0.001)], scaled(adjusted.bounce, adjusted.scale * weather_sun_scale))),
+            gel_sky: self.gel_sky,
+            ..light
+        }
+    }
+
+    /// One step toward `sampled` by `share`: the numbers straight, the
+    /// directions by [`turn`]. `None` where the two are alike to a twentieth.
+    pub(crate) fn toward(&self, sampled: &Self, share: f32) -> Option<Self> {
+        let away = |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum() };
+        // A light that only one of the two has comes from, or goes to, black.
+        let black = |light: Option<([f32; 3], [f32; 3])>| light.map(|(direction, _)| (direction, [0.0; 3]));
+        let lights = self.analytical.or(black(sampled.analytical)).zip(sampled.analytical.or(black(self.analytical)));
+        let size: f32 = sampled.terms.iter().map(|row| row.iter().map(|term| term * term).sum::<f32>().sqrt()).sum();
+        let apart: f32 = self.terms.iter().zip(&sampled.terms).map(|(a, b)| away(a, b)).sum();
+        let lights_apart = lights.map_or(0.0, |((d0, c0), (d1, c1))| away(&d0, &d1) + away(&c0, &c1));
+        if apart + lights_apart <= 0.05 * size.max(0.000_01) {
+            return None;
+        }
+        let terms = std::array::from_fn(|row| {
+            let (from, to) = (self.terms[row], sampled.terms[row]);
+            let mut mixed: [f32; 4] = std::array::from_fn(|k| lerp(from[k], to[k], share));
+            // Rows 0 and 2 are the lobes' directions.
+            if row % 2 == 0 {
+                let [x, y, z] = turn([from[0], from[1], from[2]], [to[0], to[1], to[2]], share);
+                mixed = [x, y, z, mixed[3]];
+            }
+            mixed
+        });
+        let analytical = lights.map(|((d0, c0), (d1, c1))| (turn(d0, d1, share), std::array::from_fn(|k| lerp(c0[k], c1[k], share))));
+        Some(Self { terms, analytical, ..*sampled })
+    }
 }
 
-#[cfg(test)]
-fn sum(color: [f32; 3]) -> f32 {
-    color[0] + color[1] + color[2]
+/// The default sample's light, its lobes and its light turned about the
+/// vertical by `angle`: an object with no level around it, which no mountain
+/// changes.
+pub(crate) fn studio_light(angle: f32) -> ReachObjectLight {
+    let mut terms = DEFAULT_DUAL_VMF;
+    for lobe in [0, 2] {
+        let [x, y, z] = turned([terms[lobe][0], terms[lobe][1], terms[lobe][2]], angle);
+        terms[lobe][..3].copy_from_slice(&[x, y, z]);
+    }
+    ReachObjectLight {
+        terms,
+        analytical_light_index: 0,
+        source: ReachLightingSource::Default,
+        bounce: None,
+        analytical: Some((turned(DEFAULT_LIGHT_DIRECTION, angle), DEFAULT_LIGHT_COLOR)),
+        gel_sky: None,
+        mountain: MountainData::REACH_NONE,
+    }
+}
+
+/// [`studio_light`] as a pass reads it: the preview's own, for a light that
+/// follows the camera.
+pub fn reach_default_object_lighting(angle: f32) -> ReachObjectLighting {
+    let light = studio_light(angle);
+    reach_pass_light(&light.terms, light.analytical)
 }
 
 /// Turn a direction about the vertical.
@@ -364,33 +464,6 @@ fn turned(direction: [f32; 3], angle: f32) -> [f32; 3] {
         sin * direction[0] + cos * direction[1],
         direction[2],
     ]
-}
-
-/// The default sample's lighting, its lobes and light turned about the
-/// vertical by `angle`: the preview's own, for a light that follows the camera.
-pub fn reach_default_object_lighting(angle: f32) -> ReachObjectLighting {
-    let mut sample = DEFAULT_DUAL_VMF;
-    for lobe in [0, 2] {
-        let [x, y, z] = turned([sample[lobe][0], sample[lobe][1], sample[lobe][2]], angle);
-        sample[lobe][..3].copy_from_slice(&[x, y, z]);
-    }
-    let (share, direction, intensity) = construct_analytical_light_from_dualvmf(
-        &sample,
-        turned(DEFAULT_LIGHT_DIRECTION, angle),
-        DEFAULT_LIGHT_COLOR,
-    );
-    // The light now carries its share; the vMF's own mask is full, and the
-    // second lobe's says how much the analytical light holds.
-    sample[0][3] = 1.0;
-    sample[2][3] = share;
-    ReachObjectLighting {
-        dual_vmf: sample,
-        direction,
-        intensity,
-        mountain: None,
-        bounce: None,
-        gel_sky: None,
-    }
 }
 
 /// `s_lightmap_sample::calculate_shadow_direction` of the default sample,
@@ -433,7 +506,7 @@ pub fn light_heading() -> f32 {
     DEFAULT_LIGHT_DIRECTION[1].atan2(DEFAULT_LIGHT_DIRECTION[0])
 }
 
-/// The light a Reach pass reads from R-E's terms and analytical light: the
+/// The light a Reach pass reads from a sample's terms and analytical light: the
 /// analytical light blended toward the vMF lobes
 /// ([`construct_analytical_light_from_dualvmf`]), its share
 /// written in the second lobe's w (`terms[11]`) and the vMF's own mask full,
@@ -441,19 +514,19 @@ pub fn light_heading() -> f32 {
 /// light that names no analytical light blends toward black (the share is
 /// then 0 unless the vMF is dark).
 pub fn reach_pass_light(terms: &VmfTerms, analytical: Option<([f32; 3], [f32; 3])>) -> ReachObjectLighting {
-    let (direction, colour) = analytical.unwrap_or(([0.0, 0.0, 1.0], [0.0; 3]));
-    let (share, direction, intensity) = construct_analytical_light_from_dualvmf(terms, direction, colour);
+    let (direction, color) = analytical.unwrap_or(([0.0, 0.0, 1.0], [0.0; 3]));
+    let (share, direction, intensity) = construct_analytical_light_from_dualvmf(terms, direction, color);
     let mut dual_vmf = *terms;
     dual_vmf[0][3] = 1.0;
     dual_vmf[2][3] = share;
-    ReachObjectLighting { dual_vmf, direction, intensity, mountain: None, bounce: None, gel_sky: None }
+    ReachObjectLighting { dual_vmf, direction, intensity, bounce: None, gel_sky: None }
 }
 
 /// A level instance's analytical light as the structure path sets it
 /// (`c_lighting_interface::set_lightmap_analytical_light_constants`, MCC
 /// `0x14087DB80`, called from
 /// `update_cluster_instance_stream_and_determine_lighting_attributes` with
-/// scale 1): the record's light as it is, its colour times the scale times
+/// scale 1): the record's light as it is, its color times the scale times
 /// the view's weather sun scale (view `+0x114`, `1 − Σw(1 − s)/Σw` over the
 /// weather settings: 1 with none, the preview's dry view), its direction the
 /// light's own; NOT the object rule's blend toward the vMF lobes
@@ -465,103 +538,61 @@ pub fn reach_pass_light(terms: &VmfTerms, analytical: Option<([f32; 3], [f32; 3]
 /// (`convert_uber_light_to_analytical_light`).
 pub fn level_analytical_light(base: &ReachObjectLighting, light: Option<([f32; 3], [f32; 3])>, weather_sun_scale: f32) -> ReachObjectLighting {
     match light {
-        Some((direction, colour)) => ReachObjectLighting { dual_vmf: base.dual_vmf, direction, intensity: colour.map(|c| c * weather_sun_scale), mountain: None, bounce: None, gel_sky: None },
-        None => ReachObjectLighting { dual_vmf: base.dual_vmf, direction: base.direction, intensity: [0.0; 3], mountain: None, bounce: None, gel_sky: None },
-    }
-}
-
-/// `light`'s pass light, its analytical light resolved through the
-/// assembly (`analytical_light`: the sky's sun or an `stli` uber light).
-pub fn object_pass_light(assembly: &ReachLevelAssembly, light: &ReachObjectLight) -> ReachObjectLighting {
-    let analytical = assembly.analytical_light(light.analytical_light_index).map(|a| (a.vector, a.colour));
-    reach_pass_light(&light.terms, analytical)
-}
-
-/// Per placed object (by [`LevelObjects::objects`](crate::objects::object_placement::LevelObjects::objects) index, which is each
-/// object's `light`), the light of its ultimate parent's creation
-/// (`assembly.object_lights` by `Level::objects` index); the default sample
-/// where R-E has none. Each carries the chocolate mountain inputs of its own
-/// type (`mountain`'s element, else `MountainData::REACH_NONE`: the game
-/// adjusts every object, a level with no tag included) with its root's
-/// record's analytical colour and bounce, weather 1
-/// ([`set_object_weather`] sets the view's).
-pub fn level_object_lights(
-    objects: &crate::objects::object_placement::LevelObjects,
-    assembly: &ReachLevelAssembly,
-    mountain: Option<&crate::render::chocolate_mountain_definitions::ChocolateMountain>,
-) -> Vec<ReachObjectLighting> {
-    use crate::render::chocolate_mountain_definitions::MountainData;
-    let fallback = reach_default_object_lighting(0.0);
-    objects
-        .objects
-        .iter()
-        .map(|object| {
-            let root = objects.objects.get(object.root as usize).map_or(object.created, |root| root.created);
-            let record = assembly.object_lights.get(root as usize);
-            let light = record.map_or(fallback, |light| object_pass_light(assembly, light));
-            let analytical = record.and_then(|r| assembly.analytical_light(r.analytical_light_index)).map_or([0.0; 3], |a| a.colour);
-            let (bounce_direction, bounce) = record.and_then(|r| r.bounce).unwrap_or(([0.0, 0.0, 1.0], [0.0; 3]));
-            let data = mountain.and_then(|m| m.for_type(blam_tags::game::GameId::HaloReach, object.kind)).unwrap_or(MountainData::REACH_NONE);
-            let gel_sky = record.and_then(|r| crate::render::lighting_interface_reach::gel_sky(r.analytical_light_index, assembly.skies.len()));
-            ReachObjectLighting { mountain: Some(ReachObjectMountain { data, analytical, bounce_direction, bounce, weather: 1.0 }), gel_sky, ..light }
-        })
-        .collect()
-}
-
-/// Every object light's bounce weather scale (the view's
-/// `dim_point_light`, `0x180292B0C`'s `dword_1829F55A4`).
-pub fn set_object_weather(lights: &mut [ReachObjectLighting], weather: f32) {
-    for light in lights {
-        if let Some(m) = light.mountain.as_mut() {
-            m.weather = weather;
+        Some((direction, color)) => {
+            ReachObjectLighting { dual_vmf: base.dual_vmf, direction, intensity: scaled(color, weather_sun_scale), bounce: None, gel_sky: None }
         }
-    }
-}
-
-/// `light` as a draw of its object sets it from a view of render exposure
-/// `render_exposure` at LOD distance `distance`
-/// (haloreach.dll `0x180291FF8`): the chocolate mountain's adjustment
-/// (`reach_mountain`), the vMF colours × its scale, the bounce constants
-/// `(dir, 1/max(dir.z, 0.001))` and `scale × weather × colour`. A light
-/// without mountain inputs is returned as it is.
-pub fn reach_object_draw_light(light: &ReachObjectLighting, distance: f32, render_exposure: f32) -> ReachObjectLighting {
-    use crate::render::chocolate_mountain_definitions_reach::{reach_mountain, reach_scaled_vmf};
-    let Some(m) = light.mountain else { return *light };
-    let r = reach_mountain(m.data, distance, render_exposure, light.dual_vmf, m.analytical, m.bounce);
-    let [x, y, z] = m.bounce_direction;
-    let bounce = ([x, y, z, 1.0 / z.max(0.001)], r.bounce.map(|c| c * r.scale * m.weather));
-    ReachObjectLighting { dual_vmf: reach_scaled_vmf(r.dual_vmf, r.scale), bounce: Some(bounce), ..*light }
-}
-
-/// Reach's `render_object_has_lightmap_shadow` (inlined in haloreach.dll
-/// `0x18046F9C4` at `0x18046FA76`; `recheck-2026-12-14/ida_reach_shadow_cast.md`):
-/// Halo 3's rule ([`casts_lightmap_shadow`]) but for `default`, which casts
-/// for bipeds and vehicles only (`type <= 1`), not weapons. `never` casts
-/// nothing; `always` and `blur` take one branch, every type but equipment,
-/// projectiles and sound scenery. Roots only: the caller tests the parent.
-pub fn reach_casts_lightmap_shadow(kind: ObjectType, mode: LightmapShadowMode, does_not_cast_shadow: bool) -> bool {
-    match mode {
-        LightmapShadowMode::Default => !does_not_cast_shadow && matches!(kind, ObjectType::Biped | ObjectType::Vehicle),
-        _ => casts_lightmap_shadow(kind, mode, does_not_cast_shadow),
+        None => ReachObjectLighting { dual_vmf: base.dual_vmf, direction: base.direction, intensity: [0.0; 3], bounce: None, gel_sky: None },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::render_exposure::{DEFAULT_DUAL_VMF, DEFAULT_LIGHT_COLOR, DEFAULT_LIGHT_DIRECTION, probe_lightmap_tint, probe_particle_light};
+    use crate::game::game_rules::GameRules;
 
-    /// The bounce: `10 · albedo · max(0, n·d) · colour / π` along `−n`; none
+    /// A sample with a bright lobe from above, a dim one from the side and a
+    /// light of its own: the game's default one (MCC 0x14201E920), whatever
+    /// the preview's becomes.
+    const LOBES: VmfTerms = [
+        [-0.045971, -0.25616, 0.965541, 1.0],
+        [1.754306, 1.543852, 2.033247, 0.294311],
+        [-0.174406, -0.984354, 0.025111, 1.0],
+        [0.289907, 0.122187, 0.0, 0.996935],
+    ];
+    #[allow(clippy::approx_constant, reason = "a sampled direction, not 1/√2; the constant's bits differ")]
+    const TOWARD: [f32; 3] = [-0.122788, -0.696364, 0.707107];
+    const COLOR: [f32; 3] = [4.659558, 3.947189, 3.600812];
+
+    fn sum(color: [f32; 3]) -> f32 {
+        color[0] + color[1] + color[2]
+    }
+
+    fn close(a: [f32; 3], b: [f32; 3]) -> bool {
+        a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-4)
+    }
+
+    /// An object's light with a lamp or sun of its own and a bounce.
+    fn lit(mountain: MountainData) -> ReachObjectLight {
+        ReachObjectLight {
+            bounce: Some(([0.0, 0.0, -1.0], [0.5, 0.25, 0.125])),
+            terms: LOBES,
+            analytical: Some((TOWARD, COLOR)),
+            mountain,
+            ..studio_light(0.0)
+        }
+    }
+
+    /// The bounce: `10 · albedo · max(0, n·d) · color / π` along `−n`; none
     /// for a black albedo (the control), zero for a lobe below the surface.
     #[test]
     fn the_bounce_follows_the_hit_albedo_and_dominant_lobe() {
         let mut terms = [[0.0; 4]; 4];
         terms[0] = [0.0, 0.0, 1.0, 1.0];
         terms[1] = [1.0, 2.0, 3.0, 0.5];
-        let (dir, colour) = reach_bounce_light(&terms, [0.0, 0.0, 1.0], [0.5, 0.5, 0.25]).expect("a lit albedo bounces");
+        let (dir, color) = reach_bounce_light(&terms, [0.0, 0.0, 1.0], [0.5, 0.5, 0.25]).expect("a lit albedo bounces");
         assert_eq!(dir, [-0.0, -0.0, -1.0]);
         let k = 10.0 / std::f32::consts::PI;
-        assert!((colour[0] - 0.5 * k).abs() < 1e-5 && (colour[1] - 1.0 * k).abs() < 1e-5 && (colour[2] - 0.75 * k).abs() < 1e-5, "{colour:?}");
+        assert!((color[0] - 0.5 * k).abs() < 1e-5 && (color[1] - 1.0 * k).abs() < 1e-5 && (color[2] - 0.75 * k).abs() < 1e-5, "{color:?}");
         assert_eq!(reach_bounce_light(&terms, [0.0, 0.0, 1.0], [0.0; 3]), None, "control: black albedo");
         let (_, below) = reach_bounce_light(&terms, [0.0, 0.0, -1.0], [1.0; 3]).unwrap();
         assert_eq!(below, [0.0; 3], "the lobe behind the surface gives none");
@@ -569,90 +600,66 @@ mod tests {
 
     #[test]
     fn the_ray_table_follows_the_object_kind() {
-        let d = ReachDefinitionLighting::default();
-        let up = [0.0, 0.0, 1.0];
-        // Scenery: three rays, the last world-down 10R from up·r.
-        let rays = reach_object_rays(ObjectType::Scenery, &d, up, 1.0, false);
+        let rules = GameRules::of(Some(GameId::HaloReach)).objects.lighting;
+        let plan = |kind, radius| RayPlan {
+            kind,
+            center: [0.0; 3],
+            radius,
+            up: [0.0, 0.0, 1.0],
+            dead: false,
+            flying: false,
+            ceiling: false,
+            big_from_center: false,
+            behind: 0.0,
+        };
+        // Scenery: three rays, the last down the world 10R from up · r.
+        let rays = plan(ObjectType::Scenery, 1.0).rays(&rules);
         assert_eq!(rays.len(), 3);
-        assert_eq!(rays[2], ([0.0, 0.0, 1.0], [0.0, 0.0, -10.0]));
-        // A crate: one ray; R = max(r, 0.4) with r floored at 0.05.
-        let rays = reach_object_rays(ObjectType::Crate, &d, up, 0.0, false);
-        assert_eq!(rays, vec![([0.0, 0.0, 0.05], [0.0, 0.0, -4.0])]);
-        // A big vehicle under the scenario flag starts at 0.1r.
-        let rays = reach_object_rays(ObjectType::Vehicle, &d, up, 3.0, true);
-        assert_eq!(rays[0].0, [0.0, 0.0, 0.3]);
+        assert_eq!(rays[0].start, [0.0; 3], "from the middle itself");
+        assert_eq!(rays[2], LightRay { start: [0.0, 0.0, 1.0], along: [0.0, 0.0, -10.0] });
+        // A crate: one ray; R = max(r, 0.4) with r at least 0.05.
+        assert_eq!(plan(ObjectType::Crate, 0.0).rays(&rules), [LightRay { start: [0.0, 0.0, 0.05], along: [0.0, 0.0, -4.0] }]);
+        // A big vehicle starts at 0.1r only under the scenario's flag.
+        let big = RayPlan { big_from_center: true, ..plan(ObjectType::Vehicle, 3.0) }.rays(&rules);
+        assert!((big[0].start[2] - 0.3).abs() < 1e-6);
+        assert_eq!(plan(ObjectType::Vehicle, 3.0).rays(&rules)[0].start[2], 3.0, "control: without the flag");
         // Ceiling objects cast one ray up; flying ones down and up 2R.
-        let ceiling = ReachDefinitionLighting { always_on_ceiling: true, ..d };
-        assert_eq!(reach_object_rays(ObjectType::Scenery, &ceiling, up, 1.0, false), vec![([0.0, 0.0, -0.1], [0.0, 0.0, 3.0])]);
-        let flying = ReachDefinitionLighting { flying: true, ..d };
-        assert_eq!(reach_object_rays(ObjectType::Vehicle, &flying, up, 1.0, false).len(), 2);
-        let cardinal = ReachDefinitionLighting { search_cardinal_on_failure: true, ..d };
-        assert_eq!(reach_object_rays(ObjectType::Scenery, &cardinal, up, 1.0, false).len(), 9);
-    }
-
-    // The default sample's lighting, as a pass reads it.
-
-    fn close(a: [f32; 3], b: [f32; 3]) -> bool {
-        a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-4)
+        let ceiling = RayPlan { ceiling: true, ..plan(ObjectType::Scenery, 1.0) }.rays(&rules);
+        assert_eq!(ceiling, [LightRay { start: [0.0, 0.0, -0.1], along: [0.0, 0.0, 3.0] }]);
+        assert_eq!(RayPlan { flying: true, ..plan(ObjectType::Vehicle, 1.0) }.rays(&rules).len(), 2);
+        // The sideways ones grow with the object and start at its middle.
+        let sideways = sideways_rays(&rules, [0.0; 3], odst_sideways_stretch(2.0), 0.0);
+        assert_eq!((sideways.len(), sideways[4].start, sideways[4].along), (9, [0.0; 3], [0.0, 0.0, -80.0]));
     }
 
     #[test]
     fn the_default_light_takes_most_of_the_vmf_and_turns_toward_its_lobes() {
-        let lighting = reach_default_object_lighting(0.0);
-        assert!(
-            (lighting.dual_vmf[2][3] - 0.680047).abs() < 1e-5,
-            "{}",
-            lighting.dual_vmf[2][3]
-        );
+        let lighting = reach_pass_light(&LOBES, Some((TOWARD, COLOR)));
+        assert!((lighting.dual_vmf[2][3] - 0.680047).abs() < 1e-5, "{}", lighting.dual_vmf[2][3]);
         assert_eq!(lighting.dual_vmf[0][3], 1.0);
-        assert!(
-            close(lighting.direction, [-0.104348, -0.590215, 0.800473]),
-            "{:?}",
-            lighting.direction
-        );
-        assert!(
-            close(lighting.intensity, [3.696396, 3.145597, 3.052588]),
-            "{:?}",
-            lighting.intensity
-        );
-        assert!(
-            !close(lighting.direction, DEFAULT_LIGHT_DIRECTION),
-            "the lobes move it"
-        );
+        assert!(close(lighting.direction, [-0.104348, -0.590215, 0.800473]), "{:?}", lighting.direction);
+        assert!(close(lighting.intensity, [3.696396, 3.145597, 3.052588]), "{:?}", lighting.intensity);
+        assert!(!close(lighting.direction, TOWARD), "the lobes move it");
     }
 
     #[test]
-    fn the_default_shadow_falls_away_from_the_samples_light() {
+    fn the_default_shadow_falls_down_and_turns_with_the_light() {
         let direction = reach_shadow_direction_at(0.0);
-        assert!(
-            close(direction, [0.106611, 0.603164, -0.790460]),
-            "{direction:?}"
-        );
-        assert!(
-            !close(reach_shadow_direction_at(1.0), direction),
-            "it turns with the light"
-        );
+        assert!(direction[2] < 0.0 && (length(direction) - 1.0).abs() < 1e-5, "{direction:?}");
+        assert!(!close(reach_shadow_direction_at(1.0), direction), "it turns with the light");
+        assert!((reach_shadow_direction_at(1.0)[2] - direction[2]).abs() < 1e-5, "about the vertical");
     }
 
     #[test]
     fn a_light_brighter_than_the_mask_allows_takes_only_the_mask() {
-        let mut vmf = DEFAULT_DUAL_VMF;
+        let mut vmf = LOBES;
         vmf[0][3] = 0.25;
-        let (share, _, _) =
-            construct_analytical_light_from_dualvmf(&vmf, DEFAULT_LIGHT_DIRECTION, DEFAULT_LIGHT_COLOR);
+        let (share, _, _) = construct_analytical_light_from_dualvmf(&vmf, TOWARD, COLOR);
         assert_eq!(share, 0.25);
-        let (share, direction, color) =
-            construct_analytical_light_from_dualvmf(&DEFAULT_DUAL_VMF, [0.0, 0.0, 1.0], [0.0; 3]);
+        let (share, direction, color) = construct_analytical_light_from_dualvmf(&LOBES, [0.0, 0.0, 1.0], [0.0; 3]);
         assert_eq!(share, 0.0, "no light, none of the share");
-        assert!(close(
-            color,
-            std::array::from_fn(|at| {
-                let total = sum([1.754306, 1.543852, 2.033247]) + sum([0.289907, 0.122187, 0.0]);
-                (DEFAULT_DUAL_VMF[1][at] * sum([1.754306, 1.543852, 2.033247])
-                    + DEFAULT_DUAL_VMF[3][at] * sum([0.289907, 0.122187, 0.0]))
-                    / total
-            })
-        ));
+        let [first, second] = [1, 3].map(|row: usize| sum([LOBES[row][0], LOBES[row][1], LOBES[row][2]]));
+        assert!(close(color, std::array::from_fn(|at| (LOBES[1][at] * first + LOBES[3][at] * second) / (first + second))));
         assert!(direction[2] > 0.0);
     }
 
@@ -661,66 +668,32 @@ mod tests {
         let still = reach_default_object_lighting(0.0);
         let turned = reach_default_object_lighting(std::f32::consts::FRAC_PI_2);
         assert!((still.direction[2] - turned.direction[2]).abs() < 1e-5);
-        assert!(
-            close(
-                turned.direction,
-                [-still.direction[1], still.direction[0], still.direction[2]]
-            ),
-            "{:?}",
-            turned.direction
-        );
+        assert!(close(turned.direction, [-still.direction[1], still.direction[0], still.direction[2]]), "{:?}", turned.direction);
         assert!(close(turned.intensity, still.intensity));
         assert_eq!(turned.dual_vmf[1], still.dual_vmf[1]);
     }
 
-    /// The numbers the default sample works out to by hand.
+    /// The numbers this sample works out to by hand.
     #[test]
-    fn a_lit_particle_takes_the_default_samples_bright_dark_and_ambient() {
-        let light = probe_particle_light();
-        assert!(
-            close(light.direction, DEFAULT_LIGHT_DIRECTION),
-            "{:?}",
-            light.direction
-        );
-        assert!(
-            close(light.bright, [1.739811, 1.439954, 1.336653]),
-            "{:?}",
-            light.bright
-        );
-        assert!(
-            close(light.dark, [0.486346, 0.385685, 0.456724]),
-            "{:?}",
-            light.dark
-        );
-        assert!(
-            close(light.ambient, [1.066938, 0.893373, 0.896688]),
-            "{:?}",
-            light.ambient
-        );
-        let objects = reach_default_object_lighting(0.0).direction;
-        assert!(
-            !close(light.direction, objects),
-            "the light as sampled, not as objects get it"
-        );
-    }
-
-    /// e = 23/255: red, over one, holds at one under it, and the rest come back
-    /// as they were.
-    #[test]
-    fn a_lightmap_tint_keeps_its_exponent_in_255ths_and_its_colour_under_one() {
-        let tint = probe_lightmap_tint();
+    fn a_lit_particle_takes_the_samples_bright_dark_and_ambient() {
+        let light = ProbeParticleLight::of_sample(&LOBES, TOWARD, COLOR);
+        assert!(close(light.direction, TOWARD), "{:?}", light.direction);
+        assert!(close(light.bright, [1.739811, 1.439954, 1.336653]), "{:?}", light.bright);
+        assert!(close(light.dark, [0.486346, 0.385685, 0.456724]), "{:?}", light.dark);
+        assert!(close(light.ambient, [1.066938, 0.893373, 0.896688]), "{:?}", light.ambient);
+        // e = 23/255: red, over one, holds at one under it, and the rest come
+        // back as they were.
+        let tint = light.lightmap_tint();
         assert!(close(tint, [1.064515, 0.893373, 0.896688]), "{tint:?}");
-        assert!(
-            tint[0] < probe_particle_light().ambient[0],
-            "clamped before the exponent comes back"
-        );
+        let objects = reach_pass_light(&LOBES, Some((TOWARD, COLOR))).direction;
+        assert!(!close(light.direction, objects), "the light as sampled, not as objects get it");
     }
 
-    /// F17 R-MAT: a lightmapped level instance takes its record's light as
+    /// A lightmapped level instance takes its record's light as
     /// `set_lightmap_analytical_light_constants` sets it (the light's own
-    /// direction, its colour × 1), and index 0 binds zero intensity. Control:
+    /// direction, its color × 1), and index 0 binds zero intensity. Control:
     /// the object rule (`reach_pass_light`) blends the same sun toward the
-    /// sky's vMF lobe, so its direction and colour differ.
+    /// sky's vMF lobe, so its direction and color differ.
     #[test]
     fn level_instances_take_their_records_analytical_light() {
         let terms: VmfTerms = [[0.0, 0.0, 1.0, 1.0], [1.2, 1.6, 1.9, 1.0], [0.0, 0.0, 1.0, 0.0], [0.1, 0.1, 0.1, 0.0]];
@@ -751,23 +724,48 @@ mod tests {
         assert!(sun.direction[0] > none.direction[0], "the sun pulls the light toward +x");
     }
 
-    /// `default` casts for bipeds and vehicles only; the control: Halo 3's
-    /// rule casts a weapon's. `blur` is `always` (haloreach.dll
-    /// `0x18046FAD0`: one branch), and neither casts sound scenery.
+    /// A view's exposure and weather reach the light: a mountain's least
+    /// luminance brightens the lobes in a dark view and not in a bright one,
+    /// the weather dims the bounce alone, and the light of an object opened
+    /// alone is the pass's own.
     #[test]
-    fn default_casts_for_units_only() {
-        use LightmapShadowMode as M;
-        assert!(reach_casts_lightmap_shadow(ObjectType::Biped, M::Default, false));
-        assert!(reach_casts_lightmap_shadow(ObjectType::Vehicle, M::Default, false));
-        assert!(!reach_casts_lightmap_shadow(ObjectType::Weapon, M::Default, false));
-        assert!(casts_lightmap_shadow(ObjectType::Weapon, M::Default, false), "Halo 3's rule: the control");
-        assert!(reach_casts_lightmap_shadow(ObjectType::Scenery, M::Always, false));
-        assert!(reach_casts_lightmap_shadow(ObjectType::Biped, M::Blur, false));
-        assert!(!reach_casts_lightmap_shadow(ObjectType::SoundScenery, M::Always, false));
-        assert!(!reach_casts_lightmap_shadow(ObjectType::SoundScenery, M::Blur, false));
-        assert!(!reach_casts_lightmap_shadow(ObjectType::Equipment, M::Always, false));
-        assert!(!reach_casts_lightmap_shadow(ObjectType::Biped, M::Default, true));
-        assert!(!reach_casts_lightmap_shadow(ObjectType::Scenery, M::Always, true));
-        assert!(!reach_casts_lightmap_shadow(ObjectType::Biped, M::Never, false));
+    fn a_view_adjusts_the_light_of_its_objects() {
+        let plain = lit(MountainData { bounce_to_ambient: 0.0, ..MountainData::REACH_NONE }).for_view(5.0, 1.0, 1.0);
+        let pass = reach_pass_light(&LOBES, Some((TOWARD, COLOR)));
+        assert_eq!((plain.dual_vmf, plain.direction, plain.intensity), (pass.dual_vmf, pass.direction, pass.intensity));
+        assert_eq!(plain.bounce, Some(([0.0, 0.0, -1.0, 1.0 / 0.001], [0.5, 0.25, 0.125])));
+
+        let brightened = lit(MountainData { min_luminance: 2.0, ..MountainData::REACH_NONE });
+        let scale = |exposure: f32| brightened.for_view(5.0, 1.0, exposure).dual_vmf[1][0] / LOBES[1][0];
+        assert!(scale(0.1) > scale(0.2) && scale(0.2) > 1.0, "{} {}", scale(0.1), scale(0.2));
+        assert_eq!(scale(1000.0), 1.0, "control: a bright view needs none");
+
+        let rain = lit(MountainData::REACH_NONE).for_view(5.0, 0.5, 1.0);
+        let dry = lit(MountainData::REACH_NONE).for_view(5.0, 1.0, 1.0);
+        assert_eq!(rain.bounce.map(|(_, color)| color), dry.bounce.map(|(_, color)| color.map(|c| c * 0.5)));
+        assert_eq!(rain.intensity, dry.intensity);
+
+        let alone = studio_light(0.7).for_view(5.0, 1.0, 1.0);
+        let shown = reach_default_object_lighting(0.7);
+        assert_eq!((alone.dual_vmf, alone.direction, alone.intensity), (shown.dual_vmf, shown.direction, shown.intensity));
+    }
+
+    /// The light walks to its sample and then stands still; what counts in
+    /// whole pieces is the sample's from the first step.
+    #[test]
+    fn a_reach_light_reaches_its_sample() {
+        let sampled = ReachObjectLight { analytical_light_index: 7, source: ReachLightingSource::Ray, ..lit(MountainData::REACH_NONE) };
+        let mut shown = ReachObjectLight { terms: [[0.0, 0.0, 1.0, 0.0], [0.1; 4], [0.0, 0.0, 1.0, 0.0], [0.1; 4]], analytical: None, ..studio_light(0.0) };
+        let mut steps = 0;
+        while let Some(next) = shown.toward(&sampled, 0.5) {
+            assert_eq!((next.analytical_light_index, next.source), (7, ReachLightingSource::Ray));
+            shown = next;
+            steps += 1;
+            assert!(steps < 200, "it never arrives");
+        }
+        assert!(steps > 2, "{steps}");
+        assert!((shown.terms[1][0] - LOBES[1][0]).abs() < 0.3, "{:?}", shown.terms);
+        assert!(shown.analytical.is_some_and(|(_, color)| (color[0] - COLOR[0]).abs() < 0.3));
+        assert!(sampled.toward(&sampled, 0.5).is_none());
     }
 }
