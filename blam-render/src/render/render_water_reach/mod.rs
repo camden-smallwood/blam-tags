@@ -3,15 +3,17 @@
 use std::sync::Arc;
 
 use blam_shade::{engine_constants::EngineConstant, interface::TextureKind};
+use blam_sim::cubemaps::cubemap::CubemapChoice;
 use blam_sim::geometry::water::WaterPart;
 use blam_sim::render::render_view::{View, invert, mat_mul};
-use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage};
+use blam_sim::render_methods::render_method_forms::DefaultImage;
 use blam_sim::render_methods::render_method_types::Gen3Value;
 use blam_sim::render_methods::surface_shader::SurfaceShader;
 use blam_sim::scenario::scenario_lightmap::{BakedLight, LightmapKind, cluster_light};
 use blam_sim::scenario::scenario_zone_state::LoadedLevel;
 use blam_tags::math::real_math::Aabb;
 
+use crate::cubemaps::cubemap::cubemap_texture;
 use crate::rasterizer::SamplerState;
 use crate::render::render_instance::InstanceLighting;
 use crate::render::render_stages::{DrawOverrides, OverrideValue};
@@ -176,15 +178,14 @@ pub(super) fn cube(build: &MaterialBuild<'_>, level: &LoadedLevel, part: &WaterP
         let cluster = part.cluster?;
         let image = level.assembly.reach()?.bsp(part.bsp)?.cubemaps.cluster_image(usize::from(cluster))?;
         let bsp = level.scenario.bsps.get(usize::from(part.bsp))?;
-        let key = build.tags.key(bsp.cubemap_bitmaps.as_ref().or(bsp.cubemap.as_ref())?).ok()?;
-        Some((image, key))
+        let bitmap = bsp.cubemap_bitmaps.as_ref().or(bsp.cubemap.as_ref())?;
+        let choice = CubemapChoice::Bitmap { path: bitmap.path.clone(), image: u32::from(image) };
+        Some((image, cubemap_texture(build, &choice)?))
     })();
     let image = cube.as_ref().map(|(image, _)| *image);
-    let bitmap = cube.map(|(_, key)| key).or_else(|| build.tags.key((b"bitm", "shaders\\default_bitmaps\\bitmaps\\default_dynamic_cube_map")).ok());
-    if let Some(texture) = bitmap.and_then(|key| {
-        let sampler = SamplerState { filter: crate::rasterizer::rasterizer_sampler_state_cache::Filter::Trilinear, ..SamplerState::point_clamp() };
-        build.textures.get(build.tags, &BitmapUse::Tag(key), u32::from(image.unwrap_or(0)), TextureKind::Cube, sampler)
-    }) {
+    // A valid BSP bitmap key can still name a missing or non-cube image.
+    // Fall back to image zero of the default cube in all three cases.
+    if let Some(texture) = cube.map(|(_, texture)| texture).or_else(|| cubemap_texture(build, &CubemapChoice::Default)) {
         let pages = inputs.lightmap.get_or_insert_with(|| Arc::new(LightmapPages { pages: vec![Vec::new()] }));
         if let Some(page) = Arc::get_mut(pages).and_then(|pages| pages.pages.first_mut()) {
             page.extend([(ExternTexture::DynamicCube0, texture.clone()), (ExternTexture::DynamicCube1, texture)]);

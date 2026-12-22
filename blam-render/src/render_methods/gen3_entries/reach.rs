@@ -326,14 +326,9 @@ fn tree_timer(time: f32) -> [f32; 4] {
     [(steps % PERIOD) as f32 / 65536.0 * 0.625, 0.0, 0.0, 0.0]
 }
 
-/// The row beside a dynamic cube (Sapien 0x140B5A0E0, sent by 0x140B5A710 to
-/// constant 0x570001): in x the level of detail the shader reads the cube
-/// with, a quarter of the bitmap's sharpness offset less 6. Halo 3 and ODST mean
-/// something else by the row.
-///
-/// The Xbox 360 build adds four times the binary logarithm of the cube's size,
-/// which [`CubeChoice::size`] is there for. Whether the PC build does was not
-/// seen.
+/// Sapien 0x140B5A0E0 computes this offset in scratch storage. Whether
+/// 0x140B5A710 submits it to 0x570001 for ordinary draws still needs a
+/// capture. Use the signed stored byte, without the Xbox size adjustment.
 fn environment_blend(cube: Option<CubeChoice>) -> [f32; 4] {
     let sharpness = cube.map_or(0.0, |cube| f32::from(cube.sharpness as i8) * 0.25 - 6.0);
     [sharpness, 0.0, 0.0, 1.0]

@@ -53,7 +53,7 @@ pub fn cubemap_texture(cx: &MaterialBuild<'_>, choice: &CubemapChoice) -> Option
             let key = cx.tags.noted(cx.tags.key((b"bitm", path.as_str())))?;
             let header = cx.tags.noted(cx.tags.runtime::<BitmapHeader>(&key, &()))?;
             let stored = header.images.get(*image as usize)?;
-            if stored.bitmap_type.get() != BitmapType::CubeMap {
+            if stored.bitmap_type.get() != BitmapType::CubeMap || (cx.game == GameId::HaloReach && stored.pixels.is_err()) {
                 return None;
             }
             (key, *image)
@@ -64,8 +64,8 @@ pub fn cubemap_texture(cx: &MaterialBuild<'_>, choice: &CubemapChoice) -> Option
     cx.textures.get(cx.tags, &BitmapUse::Tag(key), image, TextureKind::Cube, cubemap_sampler())
 }
 
-/// `four times log2 size` of each image: Reach shifts a material's sharpness by
-/// it. The header does not keep the field.
+/// The stored byte named `four times log2 size`, not a value derived from
+/// the texture dimensions. The header does not keep the field.
 fn stored_sharpness(cx: &MaterialBuild<'_>, bitmap: &TagReference) -> Vec<u8> {
     let Some(tag) = cx.tags.noted(cx.tags.skim(bitmap)) else { return Vec::new() };
     let images = tag.root().elements("bitmaps");
