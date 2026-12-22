@@ -512,6 +512,7 @@ fn ascension(loaded: &LoadedLevel, _tags: &Tags) {
     let plane = own.fog.bsps[0].fog_planes[0].plane;
     let below = own.fog.render_fog(0, Some(0), point(13.3, -1.1, -2.04), [0.0, 0.0, -1.0]);
     let depth = plane.d - plane.k * -2.04;
+    assert_eq!(below.planar.tag.as_ref().map(|tag| tag.path.as_str()), Some(r"scenarios\multi\ascension\big_fog"));
     assert_eq!(below.mode, FogMode::Planar);
     assert!(below.planar.submerged && !below.planar.immersed);
     assert!((below.planar.eye_density - depth / 18.0).abs() < 1e-3, "{} at a depth of {depth}", below.planar.eye_density);
@@ -702,7 +703,12 @@ fn ca_warhouse(loaded: &LoadedLevel, _tags: &Tags) {
     assert!(dynamic > 0 && dynamic < info.instances.len());
     assert_eq!(running.len(), dynamic);
     assert!(running.iter().all(|light| light.kind == LevelLightKind::ScreenSpace));
-    assert_eq!(running.iter().filter(|light| light.gobo.is_some()).count(), 1);
+    // Six dynamic spot definitions in the lighting info each name the same bitmap.
+    assert_eq!(running.len(), 6);
+    let gobo_path = r"levels\multi\ca_warhouse\bitmaps\ca_warhouse_gobo_square_diff";
+    for light in running {
+        assert_eq!(light.gobo.as_ref().map(|(tag, _)| tag.path.as_str()), Some(gobo_path));
+    }
 }
 
 /// 220 air probes under 30 names, 89 of them in the sun.

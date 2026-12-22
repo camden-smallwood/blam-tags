@@ -650,7 +650,7 @@ pub fn accumulate_sky(sky: &Halo2Sky, forward: [f32; 3]) -> [FogAccumulator; 3] 
 #[derive(Debug, Clone, Default)]
 pub struct Halo2FogLevel {
     pub palette: Vec<FogPaletteEntry>,
-    /// Per `planar fog palette` entry.
+    /// Per `planar fog palette` entry of the root scenario.
     pub planar_palette: Vec<Option<PlanarFog>>,
     /// Palette rows that name one fog share the same cluster mask.
     pub planar_rows: Vec<u16>,
@@ -800,8 +800,8 @@ impl Halo2FogLevel {
     /// its entry empty, with a note.
     pub fn read(level: &Level, tags: &Tags) -> Halo2FogLevel {
         let scenario = &level.scenario;
-        // The palette belongs to the tag that holds the clusters' data: the
-        // cluster data resource, or the scenario itself.
+        // The atmospheric palette belongs to the tag that holds the clusters'
+        // data: the cluster data resource, or the scenario itself.
         let owner = &scenario.owner(Category::ClusterData, None, PlacementSource::Scenario).key;
         let palette = tags.noted(tags.tag(owner)).map(|tag| read_fog_palette(&tag.root())).unwrap_or_default();
         let mixed = palette.iter().filter(|entry| entry.mixers > 0).count();

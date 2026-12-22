@@ -2342,6 +2342,9 @@ fn read_cluster_data(layers: &ScenarioLayers, bsps: &[ScenarioBsp], tags: &Tags)
         }));
     }
     if layers.game() == GameId::Halo2 {
+        // BSP fog planes index the root scenario's planar palette. The
+        // cluster-data resource only replaces the atmospheric palette.
+        palettes.planar_fog = layers.scenario().tag.root().elements("planar fog palette").into_iter().map(|row| reference(row, "planar fog")).collect();
         for (index, row) in rows.iter_mut().enumerate() {
             let measured = bsps.get(index).and_then(|bsp| bsp.structure.as_ref()).and_then(|tag| tags.noted(tags.skim(tag)));
             row.halo2_stale = Some(measured.is_some_and(|tag| {
@@ -2686,8 +2689,8 @@ fn category_of(block: &str) -> Option<Category> {
         "cutscene flags" | "flags" => Some(Category::CutsceneFlags),
         "device groups" => Some(Category::Devices),
         "atmosphere dumplings" | "weather dumplings" => Some(Category::Dumplings),
-        "scenario cluster data" | "cluster data" | "atmosphere" | "atmosphere palette" | "camera fx palette" | "weather palette" | "atmospheric fog palette"
-        | "planar fog palette" => Some(Category::ClusterData),
+        "planar fog palette" => Some(Category::Scenario),
+        "scenario cluster data" | "cluster data" | "atmosphere" | "atmosphere palette" | "camera fx palette" | "weather palette" | "atmospheric fog palette" => Some(Category::ClusterData),
         other => PLACED_BLOCKS.iter().find(|placed| placed.scenario.contains(&other) || placed.resource.contains(&other)).map(PlacedBlock::category),
     }
 }

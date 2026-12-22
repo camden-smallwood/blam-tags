@@ -11,7 +11,7 @@ mod visibility_common;
 use blam_sim::scenario::scenario_constants::BspIndex;
 use blam_sim::scenario::scenario_fog_halo2::{Halo2FogBsp, Halo2FogLevel};
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
-use blam_sim::structures::structure_cluster_palettes::{ClusterBounds, ClusterPaletteEntry, ClusterPaletteKind, cluster_data_source, cluster_palettes};
+use blam_sim::structures::structure_cluster_palettes::{ClusterPaletteKind, cluster_data_source, cluster_palettes};
 use blam_sim::structures::structures::StructureBspModel;
 use blam_sim::tag_files::Tags;
 use blam_tags::game::GameId;
@@ -84,16 +84,12 @@ fn a_stale_record_is_read_by_centroid() {
         assert!(taken.stale, "{path}");
         assert_eq!(taken.clusters.len(), clusters, "{path}");
 
-        // The same record as if it had been saved for this BSP. Clusters past
-        // its end keep nothing.
-        let mut as_current = palettes.clone();
-        as_current.import_checksum = record.bsp_checksum;
-        as_current.bounds.resize(record.centroids.len(), ClusterBounds { x: (0.0, 0.0), y: (0.0, 0.0), z: (0.0, 0.0) });
-        let by_index = cluster_palettes(&set.scenario, *index, &as_current);
-        assert!(!by_index.stale, "{path}");
-        let nothing = ClusterPaletteEntry::default();
-        let numbered = |c: usize| by_index.clusters.get(c).unwrap_or(&nothing);
-        let other = (0..clusters).filter(|&c| taken.clusters[c].weather != numbered(c).weather).count();
+        // Compare with the record's numbered entries directly: Halo 2 has
+        // already measured staleness against the BSP at the record's slot.
+        // The numbered branch can only read entries within the centroid count.
+        let weather = &record.weather[..record.weather.len().min(record.centroids.len())];
+        let numbered = |c: usize| weather.get(c).copied().flatten().map(u32::from);
+        let other = (0..clusters).filter(|&c| taken.clusters[c].weather != numbered(c)).count();
         eprintln!("{path} BSP {index}: {other} of {clusters} clusters have another weather than their number's element");
         assert_eq!(other, differing, "{path}");
     }
