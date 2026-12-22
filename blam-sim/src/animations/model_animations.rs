@@ -358,6 +358,7 @@ impl AnimationGraphChain {
 
     pub(super) fn base_for(&self, clip: ClipRef) -> Option<ClipRef> {
         use blam_tags::animation::{AnimationName, AnimationStateType, AnimationType};
+        use blam_tags::animation::name::base_state_candidates;
         let entry = self.get(clip)?;
         if self.game == GameId::HaloCe { return animation_data_halo1::idle_beneath(self, &entry.name); }
         let name = AnimationName::parse(&entry.name);
@@ -368,25 +369,10 @@ impl AnimationGraphChain {
         if !name.valid || name.custom || name.state_type != AnimationStateType::Action || name.state == "aim_spine" {
             return stored;
         }
-        let find = |state| self.find_slot([&name.mode, &name.weapon_class, &name.weapon_type], &name.set, state, false).filter(|&id| is_base(id));
-        if matches!(name.state.as_str(), "aim_airborne" | "look_airborne") {
-            return find("airborne").or(stored);
-        }
-        for prefix in ["aim_", "look_", "acc_", "steer_"] {
-            if let Some(state) = name.state.strip_prefix(prefix) {
-                if let Some(base) = find(state) {
-                    return Some(base);
-                }
-                for suffix in ["_up", "_down", "_left", "_right", "_fast", "_slow"] {
-                    if let Some(state) = state.strip_suffix(suffix)
-                        && let Some(base) = find(state)
-                    {
-                        return Some(base);
-                    }
-                }
-            }
-        }
-        stored.or_else(|| find("idle"))
+        base_state_candidates(&name.state).iter().find_map(|state| {
+            self.find_slot([&name.mode, &name.weapon_class, &name.weapon_type], &name.set, state, false)
+                .filter(|&id| is_base(id))
+        }).or(stored)
     }
 
     fn read_groups(&self) -> HashMap<ClipRef, (u8, u16)> {

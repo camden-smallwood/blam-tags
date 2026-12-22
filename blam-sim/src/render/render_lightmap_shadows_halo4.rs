@@ -111,20 +111,26 @@ pub struct SunCascades {
 }
 
 impl SunCascades {
+    /// Longitudinal and transverse half lengths of the outer cascade.
+    pub fn receiver_extents(&self) -> Option<[f32; 2]> {
+        let view = self.views.last()?;
+        Some([0.5 / view.projection[2][2], *self.splits.last()?])
+    }
+
     /// The outer cascade's world-to-frustum rows (in world units), then
     /// the longitudinal and transverse half lengths. The receiver blends
     /// into baked sun within one unit of these edges (`vmf.fxh`).
     pub fn receiver_frustum(&self) -> Option<([[f32; 4]; 3], [f32; 2])> {
         let view = self.views.last()?;
-        let along = 0.5 / view.projection[2][2];
-        let across = *self.splits.last()?;
+        let extents = self.receiver_extents()?;
+        let [along, _] = extents;
         let center: [f32; 3] = std::array::from_fn(|axis| view.position[axis] + 2.0 * along * view.forward[axis]);
         let axes = [
             view.forward,
             [view.view[0][0], view.view[1][0], view.view[2][0]],
             [view.view[0][1], view.view[1][1], view.view[2][1]],
         ];
-        Some((axes.map(|axis| [axis[0], axis[1], axis[2], -dot(axis, center)]), [along, across]))
+        Some((axes.map(|axis| [axis[0], axis[1], axis[2], -dot(axis, center)]), extents))
     }
 }
 

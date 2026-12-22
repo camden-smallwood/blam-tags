@@ -1,4 +1,4 @@
-//! The opened object's lightmap shadow, with the same caster and receiver as a level.
+//! The opened object's lightmap shadow.
 
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::render::render_lightmap_shadows_halo4::{DIRECT_FLOOR, DOWN};
@@ -10,6 +10,7 @@ use crate::render::render_scene_patch::EditReport;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_shadow_pass::{CasterSet, ShadowDraw};
 use crate::render::render_stages::TargetDesc;
+use crate::render::render_world::WorldKind;
 use crate::render::shadow_rules::ShadowRules;
 use crate::render::views::game_views::{Halo4Game, Halo4View, Halo4ViewState};
 
@@ -25,6 +26,12 @@ pub struct H4SelfShadow {
 
 impl H4SelfShadow {
     pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
+        // Sapien's separate FirstPerson pass needs the output user's unit
+        // (Halo 4 0x140C3A200/0x140C3A340, H2A 0x140C340B0/0x140C341F0).
+        // A level preview has a free camera; there is no unit to submit.
+        if cx.kind != WorldKind::Object {
+            return Ok(None);
+        }
         let Some(object) = cx.object else { return Ok(None) };
         let Some(caster) = object.objects.definition_of(ObjectIndex(0)).and_then(|definition| definition.shadow.caster) else { return Ok(None) };
         let receiver = Receiver::load(sink, SELF_MAP)?;

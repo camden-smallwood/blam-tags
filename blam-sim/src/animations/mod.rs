@@ -2,6 +2,7 @@
 pub mod animation_pose;
 pub mod animation_playback;
 pub mod clip_poses;
+pub mod facial_animation;
 pub mod skeleton_pose;
 pub mod blend_screens_reach;
 pub mod animation_ik;

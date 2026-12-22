@@ -7,17 +7,21 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 use blam_tags::animation::{AnimationClip, AnimationType, ModelAnimationGraph, ObjectSpaceOffsets, Skeleton};
 use blam_tags::game::GameId;
 use blam_tags::math::{RealOrientation, RealPoint3d, RealQuaternion};
+use blam_tags::math::matrix_math::{Matrix4, axis_of};
+use blam_tags::math::real_math::{cross, dot};
 use blam_tags::{OverlayDelta, TagBytes, TagLoadError};
 
 use super::animation_data_halo1;
 use super::animation_ik::solve::{PoseSolver, read_pose_solvers};
 use super::animation_ik::weapon::WeaponIk;
-use super::animation_pose::{NodeMap, RootMovement, finite_transform};
+use super::animation_pose::{NodeMap, PosedSkeleton, RootMovement, SkeletonCache, finite_transform, matrix_of_columns, orientation_of, pose_skeleton};
+use super::blend_screens_reach;
 use super::model_animations::{AnimationGraphChain, ClipRef};
 use super::skeleton_pose::LocalPose;
+use crate::models::render_model_markers::RenderModelPreviewNode;
 use crate::objects::object_definitions::{ObjectDefinition, ObjectModel, object_struct};
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
-use crate::tag_files::{TagAddress, TagKit, Tags};
+use crate::tag_files::{TagAddress, TagKit, Tags, WeakTags};
 
 pub use super::animation_playback::PlaybackClock;
 
@@ -26,7 +30,8 @@ const MODEL_GROUP: u32 = u32::from_be_bytes(*b"hlmt");
 
 #[derive(Clone)]
 pub struct ObjectClips {
-    tags: Tags,
+    kit: TagKit,
+    job: WeakTags,
 }
 
 impl std::fmt::Debug for ObjectClips {
@@ -37,16 +42,19 @@ impl std::fmt::Debug for ObjectClips {
 
 impl ObjectClips {
     pub fn new(tags: &Tags) -> Self {
-        Self { tags: tags.clone() }
+        Self { kit: tags.kit().clone(), job: tags.downgrade() }
     }
 
     pub fn chain(&self, object: &ObjectDefinition) -> Option<Arc<AnimationGraphChain>> {
+        // Initial loads contribute graph dependencies to the same read list.
+        // A later worker asking for a chain starts its own short-lived read.
+        let tags = self.job.active().unwrap_or_else(|| self.kit.tags());
         let result = if object.tag.group == Some(MODEL_GROUP) {
-            self.tags.runtime::<ModelGraph>(&object.tag, &()).map(|form| Arc::clone(&form.0))
+            tags.runtime::<ModelGraph>(&object.tag, &()).map(|form| Arc::clone(&form.0))
         } else {
-            self.tags.runtime::<ObjectGraph>(&object.tag, &()).map(|form| Arc::clone(&form.0))
+            tags.runtime::<ObjectGraph>(&object.tag, &()).map(|form| Arc::clone(&form.0))
         };
-        self.tags.noted(result)
+        tags.noted(result)
     }
 
     /// The exact chain is a versioned form. An old and an edited graph may
@@ -56,25 +64,78 @@ impl ObjectClips {
     }
 
     pub fn load(&self, chain: &Arc<AnimationGraphChain>, clip: ClipRef) -> Result<Arc<ClipPose>, String> {
-        if self.tags.is_cancelled() { return Err(TagLoadError::Cancelled.to_string()); }
+        if self.job.active().is_some_and(|tags| tags.is_cancelled()) {
+            return Err(TagLoadError::Cancelled.to_string());
+        }
         let key = CacheKey::of(chain, clip);
         let flight = {
             let mut cache = cache();
             if let Some(pose) = cache.get(key) {
                 return Ok(pose);
             }
-            Arc::clone(cache.loading.entry(key).or_default())
+            cache.flight(key)
         };
         // Nobody holds the cache lock while opening bytes or composing frames.
-        let result = flight.get_or_init(|| build(self.tags.kit(), chain, clip).map(Arc::new)).clone();
+        let result = flight.get_or_init(|| build(self, chain, clip)).clone();
         let mut cache = cache();
-        if cache.loading.get(&key).is_some_and(|active| Arc::ptr_eq(active, &flight)) {
+        if cache.loading.get(&key).is_some_and(|active| std::ptr::eq(active.as_ptr(), Arc::as_ptr(&flight))) {
             cache.loading.remove(&key);
             if let Ok(pose) = &result {
                 cache.save(key, Arc::downgrade(chain), Arc::clone(pose));
             }
         }
         result
+    }
+
+    /// Prepare a picked clip at the preview's neutral aim, on the worker.
+    /// A caller adding holds appends its arm layers to this play.
+    pub fn play(
+        &self,
+        chain: &Arc<AnimationGraphChain>,
+        clip: ClipRef,
+        nodes: &[RenderModelPreviewNode],
+    ) -> Result<ClipPlay, String> {
+        let pose = self.load(chain, clip)?;
+        let overlays = if chain.clip(clip).kind == AnimationType::Base {
+            self.blend_screens(chain, clip, nodes)
+        } else {
+            Vec::new()
+        };
+        Ok(ClipPlay {
+            clip: pose,
+            nodes: chain.node_map(clip.graph, nodes),
+            clock: PlaybackClock::Loop,
+            time: 0.0,
+            overlays,
+            muted: Arc::default(),
+            root_movement: false,
+            weapon_ik: Vec::new(),
+            hand_pose: None,
+        })
+    }
+
+    /// Decode and bind the active group's neutral blend screens. Keep them
+    /// separate from the base clip so levels can lay them between the early
+    /// function overlays and the later ratio/replacement layers.
+    pub fn blend_screens(
+        &self,
+        chain: &Arc<AnimationGraphChain>,
+        base: ClipRef,
+        nodes: &[RenderModelPreviewNode],
+    ) -> Vec<OverlayPlay> {
+        let Some((owner, group)) = chain.overlay_group(base) else { return Vec::new() };
+        let Some(graph) = chain.graphs.get(usize::from(owner)) else { return Vec::new() };
+        let aim = blend_screens_reach::aim();
+        blend_screens_reach::screens(graph, usize::from(group)).into_iter().filter_map(|screen| {
+            let id = ClipRef { graph: owner, clip: screen.animation };
+            let clip = self.load(chain, id).ok()?;
+            let mapping = chain.node_map(owner, nodes);
+            let nodes = match screen.mask {
+                Some(mask) => Arc::new(mapping.masked(&mask)),
+                None => mapping,
+            };
+            Some(OverlayPlay { clip, nodes, clock: PlaybackClock::Once, weight: screen.weight, screen: Some(aim) })
+        }).collect()
     }
 }
 
@@ -204,7 +265,7 @@ type Flight = Arc<OnceLock<DecodeResult>>;
 #[derive(Default)]
 struct Cache {
     kept: HashMap<CacheKey, Cached>,
-    loading: HashMap<CacheKey, Flight>,
+    loading: HashMap<CacheKey, Weak<OnceLock<DecodeResult>>>,
     bytes: usize,
     clock: u64,
 }
@@ -215,6 +276,18 @@ fn cache() -> MutexGuard<'static, Cache> {
 }
 
 impl Cache {
+    fn flight(&mut self, key: CacheKey) -> Flight {
+        if let Some(active) = self.loading.get(&key).and_then(Weak::upgrade) {
+            return active;
+        }
+        // If a worker unwound while reading a clip, the dead flight holds
+        // neither an initialization slot nor a decoded result.
+        self.loading.retain(|_, flight| flight.strong_count() != 0);
+        let flight = Arc::new(OnceLock::new());
+        self.loading.insert(key, Arc::downgrade(&flight));
+        flight
+    }
+
     fn get(&mut self, key: CacheKey) -> Option<Arc<ClipPose>> {
         let kept = self.kept.get_mut(&key)?;
         self.clock += 1;
@@ -293,26 +366,30 @@ fn scale_translations(clip: &mut AnimationClip, nodes: usize, factor: f32) {
     }
 }
 
-fn build(kit: &TagKit, chain: &AnimationGraphChain, clip: ClipRef) -> Result<ClipPose, String> {
+fn build(clips: &ObjectClips, chain: &Arc<AnimationGraphChain>, clip: ClipRef) -> DecodeResult {
     let entry = chain.get(clip).ok_or("The animation is no longer in the graph.")?;
     let owner = usize::from(clip.graph);
     let graph = &chain.graphs[owner];
     let skeleton = skeleton(chain, graph, clip)?;
     if skeleton.is_empty() { return Err(format!("{}: the graph has no skeleton", entry.name)); }
-    let (mut decoded, bytes) = read(kit, chain, clip)?;
+    let (mut decoded, bytes) = read(&clips.kit, chain, clip)?;
     let defaults = defaults(chain, graph, &skeleton);
     let ce = chain.game() == GameId::HaloCe;
+    let object_space = entry.kind == AnimationType::Overlay && matches!(chain.game(), GameId::Halo4 | GameId::Halo2Amp);
+    let mut offset_base = None;
     let pose = match entry.kind {
         AnimationType::Base => decoded.pose(&skeleton, Some(&defaults)),
         AnimationType::Overlay | AnimationType::Replacement => {
             let beneath = chain.base_for(clip).filter(|&base| {
-                ce || chain.get(base).is_some_and(|entry| entry.data.at.is_some())
+                base != clip && chain.get(base).is_some_and(|entry| {
+                    entry.kind == AnimationType::Base && (ce || entry.data.at.is_some())
+                })
             }).map(|base| {
                 let graph = &chain.graphs[usize::from(base.graph)];
                 let shape = self::skeleton(chain, graph, base)?;
-                let (decoded, _) = read(kit, chain, base)?;
-                let rest = self::defaults(chain, graph, &shape);
-                Ok::<_, String>((shape, decoded, rest))
+                // Only base clips are asked for here, so a decode never
+                // waits for its own flight, directly or through another clip.
+                Ok::<_, String>((shape, clips.load(chain, base)?))
             }).transpose()?;
             let retarget = |frame: &[RealOrientation], shape: &Skeleton| {
                 skeleton.nodes.iter().zip(&defaults).map(|(node, rest)| {
@@ -320,10 +397,9 @@ fn build(kit: &TagKit, chain: &AnimationGraphChain, clip: ClipRef) -> Result<Cli
                         .and_then(|at| frame.get(at)).copied().unwrap_or(*rest)
                 }).collect::<Vec<_>>()
             };
-            if ce && let Some((shape, base, rest)) = &beneath {
+            if ce && let Some((shape, base)) = &beneath {
                 let frames = (0..usize::from(decoded.frame_count.max(1))).map(|frame| {
-                    let base = base.pose_frame(shape, Some(rest), frame % usize::from(base.frame_count.max(1)));
-                    let base = retarget(&base, shape);
+                    let base = retarget(frame_of(base, frame % usize::from(base.frames.max(1))), shape);
                     if entry.kind == AnimationType::Overlay {
                         decoded.runtime_overlay_frame(&skeleton, &base, frame)
                     } else {
@@ -332,11 +408,15 @@ fn build(kit: &TagKit, chain: &AnimationGraphChain, clip: ClipRef) -> Result<Cli
                 }).collect();
                 blam_tags::Pose { frames }
             } else {
-                let base = beneath.map_or(defaults.clone(), |(shape, base, rest)| {
-                    retarget(&base.pose_frame(&shape, Some(&rest), 0), &shape)
+                let base = beneath.map_or(defaults.clone(), |(shape, base)| {
+                    retarget(frame_of(&base, 0), &shape)
                 });
                 if entry.kind == AnimationType::Overlay {
-                    decoded.runtime_overlay_pose(&skeleton, &base)
+                    let pose = decoded.runtime_overlay_pose(&skeleton, &base);
+                    if object_space && decoded.object_space_offsets.as_ref().is_some_and(|offsets| !offsets.nodes.is_empty()) {
+                        offset_base = Some(base);
+                    }
+                    pose
                 } else {
                     decoded.retargeted_replacement_pose(&skeleton, &base, &base, &entry.object_space_parents)
                 }
@@ -347,7 +427,7 @@ fn build(kit: &TagKit, chain: &AnimationGraphChain, clip: ClipRef) -> Result<Cli
     let nodes = u16::try_from(skeleton.len()).map_err(|_| "Too many animation nodes.")?;
     let movement = if entry.kind == AnimationType::Base { RootMovement::from_movement(&decoded.movement) } else { RootMovement::default() };
     let solvers = read_pose_solvers(&chain.graphs[owner..], usize::from(clip.clip), &decoded, bytes.as_deref().unwrap_or_default());
-    let offsets = if entry.kind == AnimationType::Overlay && matches!(chain.game(), GameId::Halo4 | GameId::Halo2Amp) {
+    let offsets = if object_space {
         decoded.object_space_offsets.take().map(|mut offsets| {
             for transform in &mut offsets.frames { *transform = finite_transform(*transform); }
             offsets
@@ -355,7 +435,7 @@ fn build(kit: &TagKit, chain: &AnimationGraphChain, clip: ClipRef) -> Result<Cli
     } else {
         None
     };
-    Ok(ClipPose {
+    let mut clip = Arc::new(ClipPose {
         frames,
         nodes,
         loop_frame: entry.loop_frame.min(frames.saturating_sub(1)),
@@ -363,7 +443,82 @@ fn build(kit: &TagKit, chain: &AnimationGraphChain, clip: ClipRef) -> Result<Cli
         movement,
         solvers,
         offsets,
-    })
+    });
+    if let Some(base) = offset_base {
+        let selected = standalone_object_space(&skeleton, base, &clip);
+        Arc::get_mut(&mut clip).ok_or("The selected animation is already shared.")?.transforms = selected;
+    }
+    Ok(clip)
+}
+
+fn frame_of(clip: &ClipPose, frame: usize) -> &[RealOrientation] {
+    let nodes = usize::from(clip.nodes);
+    let start = frame * nodes;
+    clip.transforms.get(start..start + nodes).unwrap_or_default()
+}
+
+/// The selected overlay still rests on its own base action. Sample it with
+/// the same object-space compositor used for live layers, and keep its held
+/// nodes in local space for the primary clip track. Other locals already have
+/// the ordinary `base + delta` result and need no matrix round-trip.
+fn standalone_object_space(skeleton: &Skeleton, base: Vec<RealOrientation>, clip: &Arc<ClipPose>) -> Box<[RealOrientation]> {
+    let nodes: Vec<_> = skeleton.nodes.iter().map(|node| RenderModelPreviewNode {
+        name: node.name.clone(),
+        parent: node.parent,
+        ..RenderModelPreviewNode::default()
+    }).collect();
+    let mut selected = clip.transforms.clone();
+    let Some(offsets) = &clip.offsets else { return selected };
+    let model = SkeletonCache::of(&nodes);
+    let same = Arc::new(NodeMap::SAME);
+    let mut play = ClipPlay {
+        clip: Arc::new(ClipPose {
+            frames: 1, nodes: clip.nodes, loop_frame: 0, transforms: base.into_boxed_slice(),
+            movement: RootMovement::default(), solvers: Vec::new(), offsets: None,
+        }),
+        nodes: Arc::clone(&same),
+        clock: PlaybackClock::Once,
+        time: 0.0,
+        overlays: vec![OverlayPlay {
+            clip: Arc::clone(clip), nodes: same, clock: PlaybackClock::Once, weight: 1.0, screen: None,
+        }],
+        muted: Arc::default(),
+        root_movement: false,
+        weapon_ik: Vec::new(),
+        hand_pose: None,
+    };
+    let mut posed = PosedSkeleton::default();
+    for (index, row) in selected.chunks_mut(usize::from(clip.nodes).max(1)).enumerate() {
+        let [overlay] = play.overlays.as_mut_slice() else { break };
+        overlay.clock = PlaybackClock::WholeTicks { offset: index as u32 };
+        pose_skeleton(&model, &play, &mut posed);
+        for node in offsets.nodes.iter().copied().map(usize::from) {
+            let Some((local, world)) = row.get_mut(node).zip(posed.worlds.get(node)) else { continue };
+            let mut matrix = matrix_of_columns(world);
+            if let Some(parent) = model.parent(node).and_then(|parent| posed.worlds.get(parent)).map(matrix_of_columns) {
+                // A collapsed parent hides this subtree; its local pose is
+                // not recoverable from the world matrix.
+                if determinant(&parent).abs() < 1.0e-20 { continue; }
+                matrix = parent.inverse() * matrix;
+            }
+            let sign = determinant(&matrix).signum();
+            if sign < 0.0 {
+                for axis in &mut matrix.m[..3] {
+                    for value in &mut axis[..3] { *value = -*value; }
+                }
+            }
+            let mut transform = orientation_of(&matrix);
+            if sign < 0.0 { transform.scale = -transform.scale; }
+            if transform.translation.to_array().iter().all(|value| value.is_finite()) && transform.scale.is_finite() {
+                *local = finite_transform(transform);
+            }
+        }
+    }
+    selected
+}
+
+fn determinant(matrix: &Matrix4) -> f32 {
+    dot(axis_of(matrix, 0), cross(axis_of(matrix, 1), axis_of(matrix, 2)))
 }
 
 fn skeleton(chain: &AnimationGraphChain, graph: &ModelAnimationGraph, clip: ClipRef) -> Result<Skeleton, String> {
@@ -394,4 +549,66 @@ fn defaults(chain: &AnimationGraphChain, graph: &ModelAnimationGraph, skeleton: 
         *local = finite_transform(*local);
     }
     locals
+}
+
+#[cfg(test)]
+mod tests {
+    use blam_tags::animation::SkeletonNode;
+
+    use super::*;
+
+    #[test]
+    fn a_selected_object_space_overlay_keeps_its_held_node_over_its_base() {
+        let skeleton = Skeleton {
+            nodes: [-1, 0, 1].into_iter().enumerate().map(|(node, parent)| SkeletonNode {
+                name: node.to_string(), parent, first_child: -1, next_sibling: -1,
+            }).collect(),
+        };
+        let translated = |x, z| RealOrientation {
+            translation: RealPoint3d { x, y: 0.0, z },
+            ..RealOrientation::IDENTITY
+        };
+        let root_turn = RealOrientation {
+            rotation: RealQuaternion { i: 0.0, j: 0.0, k: std::f32::consts::FRAC_1_SQRT_2, w: std::f32::consts::FRAC_1_SQRT_2 },
+            ..RealOrientation::IDENTITY
+        };
+        let layer = Arc::new(ClipPose {
+            frames: 2,
+            nodes: 3,
+            loop_frame: 0,
+            transforms: [
+                root_turn, RealOrientation::IDENTITY, RealOrientation::IDENTITY,
+                root_turn, RealOrientation::IDENTITY, RealOrientation::IDENTITY,
+            ].into(),
+            movement: RootMovement::default(),
+            solvers: Vec::new(),
+            offsets: Some(ObjectSpaceOffsets {
+                nodes: [2].into(),
+                frames: [translated(0.0, 0.5), translated(0.0, 1.0)].into(),
+            }),
+        });
+        let base = vec![RealOrientation::IDENTITY, translated(1.0, 0.0), translated(1.0, 0.0)];
+        let values = standalone_object_space(&skeleton, base, &layer);
+        let at = |frame: usize| {
+            let root = values[frame * 3];
+            let parent = root.multiply(translated(1.0, 0.0));
+            parent.multiply(values[frame * 3 + 2]).translation.to_array()
+        };
+        for (frame, z) in [(0, 0.5), (1, 1.0)] {
+            assert!(at(frame).into_iter().zip([2.0, 0.0, z]).all(|(a, b)| (a - b).abs() < 1.0e-5));
+        }
+    }
+
+    #[test]
+    fn a_finished_or_abandoned_flight_does_not_keep_a_result_alive() {
+        let mut cache = Cache::default();
+        let key = CacheKey { chain: 1, clip: ClipRef { graph: 0, clip: 0 } };
+        let first = cache.flight(key);
+        assert!(Arc::ptr_eq(&first, &cache.flight(key)));
+        let weak = Arc::downgrade(&first);
+        drop(first);
+        assert!(weak.upgrade().is_none());
+        let next = cache.flight(key);
+        assert!(!std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&next)));
+    }
 }
