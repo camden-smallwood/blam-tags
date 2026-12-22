@@ -379,6 +379,33 @@ fn construct_meters_down_from_its_initial_exposure() {
 }
 
 #[test]
+fn sanctuary_imposters_and_patchy_fog_keep_their_color() {
+    let game = GameId::Halo2Amp;
+    let scenario = r"levels\sway\ca_sanctuary\ca_sanctuary";
+    let Some(mut shot) = WorldShot::level(game, scenario, None) else { return };
+    for note in &shot.preview.notes {
+        assert!(!note.contains("imposters left out") && !note.contains("single-pass composite") && !note.starts_with("underwater:"), "{note}");
+    }
+    let eye = [-28.06, 11.70, 18.84];
+    let sky = shot.input(view_at(game, eye, -1.21, 0.30, [1280, 800]));
+    shot.frame(&sky);
+    shot.advance_to(2.0);
+    let clouds = draw(&mut shot, &sky, scenario);
+    assert!(clouds.frame.stages.stages.iter().any(|s| s.id == StageId::PatchyFogLayers));
+    // The diagonal fog blanket used to cover the upper left of the sky.
+    let pixels = clouds.ldr.as_chunks::<4>().0;
+    let region = &pixels.as_chunks::<1280>().0[627..760];
+    let green: u32 = region.iter().flat_map(|row| &row[40..500]).map(|p| u32::from(p[1])).sum();
+    assert!(green < 80 * 133 * 460, "Sanctuary cloud bank covered by fog");
+
+    let ruins = shot.input(view_at(game, eye, -0.47, -0.54, [1280, 800]));
+    let picture = draw(&mut shot, &ruins, scenario);
+    assert!(picture.frame.stages.stages.iter().any(|s| s.id == StageId::SinglePassComposite));
+    let white = picture.ldr.as_chunks::<4>().0.iter().filter(|p| p[0] > 235 && p[1] > 235).count();
+    assert!(white < 3000, "Sanctuary has {white} blown-out pixels on distant geometry");
+}
+
+#[test]
 fn jungle_water_rings_use_their_placements_light_without_tint_flags() {
     use blam_sim::objects::object_states::ObjectLight;
 

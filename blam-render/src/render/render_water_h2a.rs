@@ -31,10 +31,15 @@ impl UnderwaterPass {
         let rgb = if anniversary { wgpu::ColorWrites::COLOR } else { wgpu::ColorWrites::ALL };
         let state = PassState { depth_write: false, cull: CullKey::NONE, write_mask: [rgb.bits() as u8; 4], ..PassState::opaque() };
         let color_sampler = if anniversary { SamplerState::point_clamp() } else { SamplerState::LINEAR_CLAMP };
+        let (color_name, depth_name) = if anniversary {
+            ("tex_ldr_buffer_texture", "tex_depth_buffer_texture")
+        } else {
+            ("tex_ldr_buffer", "tex_depth_buffer")
+        };
         let pass = ShaderPass::engine(build, shader, 0).and_then(|pass| {
             pass.entry(UNDERWATER).layout(placeholder_layout().id()).state(state)
-                .texture("tex_ldr_buffer", MaterialTexture::frame(copy, color_sampler))
-                .texture("tex_depth_buffer", MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp()))
+                .texture(color_name, MaterialTexture::frame(copy, color_sampler))
+                .texture(depth_name, MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp()))
                 .build()
         });
         match pass {
