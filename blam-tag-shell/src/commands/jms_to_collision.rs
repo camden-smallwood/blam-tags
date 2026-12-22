@@ -2,8 +2,8 @@
 //! `tool.exe`.
 //!
 //! Welds the JMS's vertices, builds the BSP3D/BSP2D trees and the
-//! winged-edge geometry, and writes a complete `coll` tag. `tool model
-//! <dir>` is not involved at any point.
+//! winged-edge geometry, and writes a complete `coll` tag.
+//! `tool model <dir>` is not involved at any point.
 //!
 //! Two things worth knowing before trusting the output:
 //!

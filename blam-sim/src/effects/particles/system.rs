@@ -39,10 +39,10 @@ pub struct ParticleSystemDefinition {
     /// targets disabled. A marked emitter is still queued in a sort bucket.
     pub reach_resolution: Option<ReachParticleResolution>,
     /// The near fade: one over its range, and where it starts
-    /// ([`Self::near_fade`]).
+    /// (`Self::near_fade`).
     pub near_range: f32,
     pub near_cutoff: f32,
-    /// `far fade range` and `far fade cutoff` ([`far_fade`]).
+    /// `far fade range` and `far fade cutoff` (`far_fade`).
     pub far_fade: [f32; 2],
     /// In, out, feather in, feather out; none where its level of detail is 1
     /// wherever the camera is.

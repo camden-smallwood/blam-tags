@@ -13,7 +13,7 @@
 //! or has one that fails, keeps the walk's own choice.
 //!
 //! The same instances are tested against the depth of the picture
-//! ([`occlusion`]).
+//! (`occlusion`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};

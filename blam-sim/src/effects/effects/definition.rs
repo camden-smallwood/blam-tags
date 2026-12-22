@@ -1,14 +1,12 @@
 //! One `effect` tag, read once for everybody: its events, where their parts
 //! stand, when a part runs, and the finished definition of what each part
-//! makes. The tag comes finished by [`effect_postprocess`], so its events and
+//! makes. The tag comes finished by `effect_postprocess`, so its events and
 //! parts have the numbers the game knows them by; sounds, reports and drawing
 //! all count alike.
 //!
 //! Halo CE to Halo 2 Anniversary use one form. What a game lacks is empty or
 //! false; what differs between them in how a run goes is
 //! [`EffectRules`](crate::effects::effect_rules::EffectRules)'.
-//!
-//! [`effect_postprocess`]: crate::effects::effects::postprocess::effect_postprocess
 
 use crate::effects::cheap_particles_reach::{CheapEmitterDefinition, CheapLibrary};
 use crate::effects::classic_effects::CeSpriteLook;

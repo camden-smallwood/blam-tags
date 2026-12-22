@@ -291,7 +291,7 @@ impl CeSoundEnvironment {
     }
 
     /// The room parameters of this block, as [`RoomDefinition`] converts a Halo
-    /// CE tag (intensities through [`ce_fraction_to_db`], every value
+    /// CE tag (intensities through `ce_fraction_to_db`, every value
     /// clamped as `fix_sound_environment`).
     pub fn room_params(&self, environment: &str, transition_ms: f32) -> RoomParams {
         let v = self.values;
@@ -1348,12 +1348,12 @@ impl EnvironmentPlan {
     /// with compare `0x18022CA44`; ODST `0x1406F5960` → `0x140455AB0` with
     /// `0x1406F6190`; Halo 2 `halo2_tag_test` backgrounds `0x44CD70` and
     /// sound environments `0x44D9E0` → `0x51F3D0` → `0x51F170` (the same
-    /// quicksort, read line by line against [`qsort_4byte`]) with compare
+    /// quicksort, read line by line against `qsort_4byte`) with compare
     /// `0x450920` (`d[a] > d[b]`)\]: every entry of the BSP's palette,
     /// untouched ones at `FLT_MAX` (`0x7F7FFFFF`), through the game's
     /// unstable quicksort (`halo3_palette_order`); the titles with acoustic
     /// volumes never come here: their cluster fallback is
-    /// [`Self::reach_cluster_state`], which sorts with the same quicksort;
+    /// `Self::reach_cluster_state`, which sorts with the same quicksort;
     /// a plan with no title, palette index). A BSP without topology gives
     /// the listener's palette only.
     pub fn cluster_attributes(&self, bsp: u16, cluster: u16, position: [f32; 3], kind: AcousticKind, max: usize) -> Vec<SelectedPalette> {

@@ -7,7 +7,7 @@
 //! children) and fall back to the first copy in load order: the provenance
 //! `wwise-execution.md` asks to keep "even when object IDs repeat".
 //!
-//! A bank is read once ([`BankRecords`]) and shared by every graph it is part
+//! A bank is read once (`BankRecords`) and shared by every graph it is part
 //! of: a graph is a list of banks and a table that says where each id is, so
 //! the graph of one more bank copies no record.
 //!
@@ -569,7 +569,7 @@ impl WwiseGraph {
     }
 
     /// Actor ancestors of a node, nearest first (not the node). Stops at 0,
-    /// at a repeat (a cycle) or after [`MAX_CHAIN`].
+    /// at a repeat (a cycle) or after `MAX_CHAIN`.
     pub fn parent_chain(&self, id: u32) -> Vec<u32> {
         let mut chain = Vec::new();
         let mut seen = HashSet::from([id]);
@@ -590,7 +590,7 @@ impl WwiseGraph {
     /// override is set, else the root (`DirectParentID == 0`), whose pair
     /// holds even with its override clear. Stops at an override even when
     /// its parent is missing. `None` (unresolved) when the walk reaches a
-    /// node no bank has, a cycle, or [`MAX_CHAIN`] first: 58 rows of the H4
+    /// node no bank has, a cycle, or `MAX_CHAIN` first: 58 rows of the H4
     /// census reach the absent parents `286917234` and `926902467`, and
     /// their raw pair does not establish the inherited policy.
     pub fn virtual_owner(&self, id: u32) -> Option<&NodeBaseParams> {

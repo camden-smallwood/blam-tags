@@ -1,5 +1,5 @@
 //! Halo CE structure BSPs read natively: one walk over surfaces, materials
-//! and clusters ([`Halo1Walk`]), from which the structure's form and its
+//! and clusters (`Halo1Walk`), from which the structure's form and its
 //! meshes are made. No Ares counterpart.
 //!
 //! Rules (MCC `halo1.dll`, 1-ce §2–§3):

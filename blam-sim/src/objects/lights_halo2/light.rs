@@ -45,7 +45,7 @@ const LEAST_VISIBLE_COLOR: f32 = 0.05;
 /// A specular channel up to this draws no specular layer.
 const LEAST_SPECULAR: f32 = 0.01;
 
-/// A `light` as its load step leaves it ([`light_postprocess`]).
+/// A `light` as its load step leaves it (`light_postprocess`).
 #[derive(Debug, Clone)]
 pub struct H2LightDefinition {
     pub tag: TagReference,

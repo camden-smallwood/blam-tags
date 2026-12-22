@@ -246,8 +246,8 @@ pub enum FrictionParameter {
     ById,
 }
 
-/// How an emitter's bounding radius is worked out when it is loaded
-/// ([`bounding_radius`](crate::effects::particles::emitter::bounding_radius)).
+/// How [`Emitter::bounding_radius`](crate::effects::particles::emitter::Emitter::bounding_radius)
+/// is determined at load time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmitterRadius {
     /// The tag's `bounding radius estimate`.

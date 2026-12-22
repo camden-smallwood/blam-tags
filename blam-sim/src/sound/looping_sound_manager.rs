@@ -1842,7 +1842,7 @@ impl LoopingSoundController {
     /// listener returns (`0x457FB0`), which creates a new loop. Its tracks
     /// do not play `in` (that is the start command's alone) but begin as
     /// tracks found without a sound: the body, fading in over
-    /// [`LOOP_COMPONENT_FADE_BACK_IN_MS`] ([`Self::resume_track`]; Ares
+    /// [`LOOP_COMPONENT_FADE_BACK_IN_MS`] (`Self::resume_track`; Ares
     /// `looping_sound_manager.cpp:700–812`; Halo 2 `0x4F3B30` creates the
     /// loop for refresh states 0 and 1, plays `in` only under state 0, and
     /// under state 1 starts the loop sound with `0x432530(1, 2, 0.5)`, the
@@ -1876,7 +1876,7 @@ impl LoopingSoundController {
     ///
     /// - `fade in at start` set: the `in` as an **impulse** (`0x4F2010`
     ///   with sound kind 0; Ares `_sound_impulse`), here an overlap voice
-    ///   ([`Self::start_overlap`]). The game also restarts the fade-in of
+    ///   (`Self::start_overlap`). The game also restarts the fade-in of
     ///   the track's playing loop sounds over its `fade in duration`
     ///   (`0x432530(1, 1, +12, sound, NONE)` on each linked sound of kind
     ///   2; Ares `loop_track_fade_in`) and fades the track's `out`, if one
@@ -1899,10 +1899,10 @@ impl LoopingSoundController {
     ///   now a plain track sound, takes no state change and draws its next
     ///   permutation at each last chunk, looping on. Here the `in` starts a
     ///   new main voice (a new generation: `in`, then the body) and the old
-    ///   main voice is kept as a handed-over voice ([`HandedVoice`]) that
-    ///   keeps queuing its body ([`Self::feed_handed`]), drawing from its
+    ///   main voice is kept as a handed-over voice (`HandedVoice`) that
+    ///   keeps queuing its body (`Self::feed_handed`), drawing from its
     ///   own copy of the selection state (sound `+104`, and `+100` when the
-    ///   loop synchronizes; [`HandedVoice`]). A stop that fades the track's
+    ///   loop synchronizes; `HandedVoice`). A stop that fades the track's
     ///   linked voices fades it too (`0x4F1AD0` walks the list); a normal
     ///   stop that does not fade leaves it looping (`0x4F3B30` state 2
     ///   touches the primary alone), as does the game, whose loop then
@@ -1910,7 +1910,7 @@ impl LoopingSoundController {
     ///
     /// With `fade in at start`, a playing `out` of the track (one only:
     /// `0x4F1BF0` returns the first in the list) is faded out over the
-    /// `fade in duration` ([`Self::fade_out_playing_out`]). In the preview
+    /// `fade in duration` (`Self::fade_out_playing_out`). In the preview
     /// only a stop plays an `out`, so that fade is reached through a start
     /// refresh of a **stopping** loop, which this replay skips: `0x4F3B30`
     /// finds it by definition and identifier, walks it under state 0 and
@@ -1960,14 +1960,14 @@ impl LoopingSoundController {
     ///   playing `out` (`0x4F1BF0(loop, track +64, NONE, track)`, the first
     ///   sound in the track's list on the `out`'s definition) faded out
     ///   over the `fade in duration` (`0x432530(1, 1, +12, NONE, out)`,
-    ///   [`Self::fade_out_playing_out`]), and every linked sound of kind 2
+    ///   `Self::fade_out_playing_out`), and every linked sound of kind 2
     ///   (a body) fading in again over the same time
-    ///   ([`Self::restart_body_fade_in`]).
+    ///   (`Self::restart_body_fade_in`).
     /// - With an `in` and no `fade in at start`: the `in` becomes the
     ///   track's primary (`0x4F2010` kind 1, the track's states set to `in`,
     ///   `+148 = +149 = 0`) and the walk queues the body after it; the
     ///   former primary stays linked and finishes what it plays: its `out`,
-    ///   or the fade its stop gave it ([`Self::hand_over_to_in`]; a released
+    ///   or the fade its stop gave it (`Self::hand_over_to_in`; a released
     ///   voice is not handed over, it plays out).
     /// - A primary still finishing its stop on a track not given a new one
     ///   above (its queued `out`: the successor of `out` is `out`,
@@ -1978,7 +1978,7 @@ impl LoopingSoundController {
     ///   the next refresh, now state 1 (the record's `+2` is 0), finds the
     ///   track without a primary and creates its body fading in over 0.5 s
     ///   (`0x432530(1, 2, 0.5, …)`): here the track waits for the voice's
-    ///   `Ended` and restarts at the next update ([`Self::resume_track`]);
+    ///   `Ended` and restarts at the next update (`Self::resume_track`);
     ///   a stop in the meantime cancels the restart, and the voice's
     ///   queued `out` stays the only one.
     /// - A track with no primary (its stop ended already): the walk sets
@@ -1986,12 +1986,12 @@ impl LoopingSoundController {
     ///   and creates the body (`0x4F2010` kind 2) as at a start: fading in
     ///   over the `fade in duration` with `fade in at start`
     ///   (`0x432530(1, 1, +12, …)`), else with no fade; the transitions it
-    ///   passes play as impulses ([`Self::resume_track_with`]).
+    ///   passes play as impulses (`Self::resume_track_with`).
     ///
     /// Details resume from the deadlines they held: `0x4F2830` fires none
     /// for a loop whose `+82` is 2 and leaves each detail's next time
     /// (`+88 + 4·d`) as it was, so a Halo 2 normal stop keeps them
-    /// ([`Self::stop_own`]) and an overdue one fires at the next update.
+    /// (`Self::stop_own`) and an overdue one fires at the next update.
     ///
     /// **Preview deviation:** with `fade in at start`, a body the stop was
     /// fading out (`fade out at stop`, or no `out`) is faded in again on
@@ -2040,7 +2040,7 @@ impl LoopingSoundController {
     /// again. Per track:
     ///
     /// - No primary (its stop ended): the body is created fading in over
-    ///   0.5 s (`0x432530(1, 2, 0.5, …)`; [`Self::resume_track`]).
+    ///   0.5 s (`0x432530(1, 2, 0.5, …)`; `Self::resume_track`).
     /// - A primary finishing its stop (its queued `out`, or the fade of
     ///   `fade out at stop`): the walk changes nothing on it; its end
     ///   deletes it (`0x4F0F40`) and the next refresh creates the body as
@@ -2578,7 +2578,7 @@ impl LoopingSoundController {
     /// leaves the track: from the last piece queued (else the playing
     /// state), past absent components and the transitions that play as
     /// impulses, to the first state that plays or to a fixed point
-    /// ([`Self::successor`]); a stop state is its own fixed point (the stop
+    /// (`Self::successor`); a stop state is its own fixed point (the stop
     /// sets it, `:871–882`). A fixed point with no component (an `in` with
     /// no `loop`: the walk ends on `loop`) names no sound.
     pub fn queued_state_has_sound(&self, t: usize) -> bool {
@@ -2596,7 +2596,7 @@ impl LoopingSoundController {
     /// back with a new voice and fade", −64 dB at 5,800 ms to 0 dB at 6,301
     /// ms, the 501 ms endpoint of a 500 ms fade, [`REACH_REENTRY_FADE_MS`]).
     /// The culled voice's sound was deleted, so the track has no primary
-    /// sound and restarts as any such track does ([`Self::resume_track`]:
+    /// sound and restarts as any such track does (`Self::resume_track`:
     /// the body, not `in`). The track's generator and history are kept.
     pub fn restore_culled(&mut self, t: u16, ctx: &mut LoopContext<'_>, out: &mut Vec<LoopEmit>) {
         let t = usize::from(t);
@@ -2616,7 +2616,7 @@ impl LoopingSoundController {
     /// `looping_sound_manager.cpp:1646`, Reach `0x14026ED50`). The track
     /// keeps its place and its logical state (generator, history, layer,
     /// alternate) and starts a new sound at the next update
-    /// ([`Self::resume_track`]), which asks admission again (Reach: "the
+    /// (`Self::resume_track`), which asks admission again (Reach: "the
     /// next refresh rebound sparks to its original loop owner"). A new
     /// sound refused a channel is lost the same way on Halo CE, Halo 2,
     /// Halo 3 and Reach ([`SoundRules::refused_loop_sound_is_lost`]: the
@@ -2631,7 +2631,7 @@ impl LoopingSoundController {
     /// plays out, and the track restarts only after its end. Reach: the
     /// next linked sound of the lost one's definition becomes the main
     /// voice the same way, else the track restarts (`0x14026ED50`,
-    /// [`Self::promote_same_definition`]).
+    /// `Self::promote_same_definition`).
     ///
     /// Returns the track; `None` when `request` is not a track's main voice
     /// (an overlap, a detail) or the loop is stopping: those just end. A
@@ -3805,7 +3805,7 @@ impl LoopingSoundController {
     /// now, edited or not. A change of either is a reason to call. Per track:
     ///
     /// - What plays and what is queued are still the same recordings
-    ///   ([`same_recordings`]): nothing stops and nothing is drawn again, the
+    ///   (`same_recordings`): nothing stops and nothing is drawn again, the
     ///   voices keep their generators and histories, and a changed gain moves
     ///   their control gain ([`LoopEmit::SetGain`]). The rest of the edit is
     ///   read where the track next needs it.
@@ -3820,7 +3820,7 @@ impl LoopingSoundController {
     /// queued on it later too: the control gain is on top of that one.
     ///
     /// `false`, with nothing changed, when the edit makes another loop of it
-    /// ([`same_loop`], the Halo 2 peer's included): the caller replaces the
+    /// (`same_loop`, the Halo 2 peer's included): the caller replaces the
     /// loop.
     pub fn take_edit(&mut self, definition: Arc<LoopingSoundDefinition>, ctx: &mut LoopContext<'_>, out: &mut Vec<LoopEmit>) -> bool {
         if !same_loop(&self.definition, &definition) {

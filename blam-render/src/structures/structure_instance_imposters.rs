@@ -6,8 +6,8 @@
 //! ([`structure_instance_imposters_reach`](blam_sim::structures::structure_instance_imposters_reach)):
 //! polygons and rainbow boxes with their light baked into the vertices, and
 //! cards of the BSP's atlas. What draws them is each game's own:
-//! [`structure_instance_imposters_reach`](super::structure_instance_imposters_reach)
-//! and [`structure_instance_imposters_halo4`](super::structure_instance_imposters_halo4).
+//! [`structure_instance_imposters_reach`]
+//! and [`structure_instance_imposters_halo4`].
 //!
 //! # Which ones a view draws
 //!

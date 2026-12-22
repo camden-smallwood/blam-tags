@@ -171,7 +171,7 @@ pub fn halo4_atmosphere_fog_read(root: TagStruct<'_>) -> Halo4AtmosphereFog {
 /// sky and ground; the ceiling is dropped unless sky and ground are both enabled
 /// and no layer uses a function. `[inferred: the order of the steps]`. What the
 /// step fills in a tag below version 8 lies in the tag's other parts
-/// ([`halo4_fog_extras_read`](super::patchy_fog_halo4::halo4_fog_extras_read)).
+/// ([`halo4_fog_extras_read`]).
 pub fn halo4_atmosphere_fog_postprocess(d: &mut Halo4AtmosphereFog) {
     for l in [&mut d.sky, &mut d.ground, &mut d.ceiling] {
         let k = l.color_intensity;

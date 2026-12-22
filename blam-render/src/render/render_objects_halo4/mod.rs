@@ -17,7 +17,7 @@
 //! An object takes its current probe. An admitted model lightmap can modulate
 //! it with the mesh's baked AO (MCC H4 0x140C7CF10, H2A 0x140C7B580).
 //!
-//! What the structure shares with it is [`H4Surface`] and [`queued`].
+//! What the structure shares with it is `H4Surface` and `queued`.
 
 pub mod active_camo;
 pub mod shield_impact;

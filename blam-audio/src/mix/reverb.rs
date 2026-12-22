@@ -1435,7 +1435,7 @@ impl WorldReverb {
     }
 
     /// Add the rooms' response to `send` (stereo interleaved) into `out`
-    /// (interleaved in the layout: [`room_feeds`]). Returns the number of
+    /// (interleaved in the layout: `room_feeds`). Returns the number of
     /// runaway resets in this span. Waiting rooms take the slots that came
     /// free first.
     pub fn process(&mut self, send: &[f32], out: &mut [f32], frames: usize) -> u32 {

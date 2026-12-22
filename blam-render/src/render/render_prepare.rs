@@ -2,7 +2,7 @@
 //!
 //! A draw binds four groups: instance rows, textures, storage buffers and
 //! uniform blocks. Nearly all of it is the same as a frame ago, so a view keeps
-//! it ([`DrawStore`]) and each frame writes what moved:
+//! it (`DrawStore`) and each frame writes what moved:
 //!
 //! - **Rows** of our own WGSL: one buffer, a row for each instance by slot. A
 //!   second draw of an instance with another fade, or a merged draw of instances
@@ -10,7 +10,7 @@
 //! - **Material blocks** in two buffers, those that stay and those that move,
 //!   and **Object blocks** in a third.
 //! - **View rows and Draw blocks**, vertices made on the CPU and the records of
-//!   effects: written for every frame, in the view's [`UploadRing`].
+//!   effects: written for every frame, in the view's `UploadRing`.
 //! - **Bind groups** by what they hold, never by who asked. Offsets into the
 //!   blocks are dynamic, so draws that differ in their values alone share them.
 //!

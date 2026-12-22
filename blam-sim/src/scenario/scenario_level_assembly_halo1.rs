@@ -218,7 +218,7 @@ pub struct Halo1LensFlareMarker {
     pub position: [f32; 3],
     /// The direction bytes × 1/127, normalized.
     pub direction: [f32; 3],
-    /// A [`Halo1BspAssembly::lens_flares`] index.
+    /// A [`Halo1StructureEnvironment::lens_flares`] index.
     pub lens_flare: u8,
 }
 

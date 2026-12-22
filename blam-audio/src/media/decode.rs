@@ -1,7 +1,7 @@
 //! Decoding a recording ([`PlannedMedia`]) into a [`Clip`] (spec §7.1): every
 //! route the plan can register, through `blam_tags::audio`'s decoders. Banks
 //! and packages come open from the
-//! [`MediaLibrary`](super::library::MediaLibrary); nothing here opens one.
+//! [`MediaLibrary`]; nothing here opens one.
 //!
 //! - **In the tag** (Halo CE, Halo 2): the samples' range of the tag, per
 //!   codec. Halo CE's Ogg pieces are decoded as one chain with every join

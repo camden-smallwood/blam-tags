@@ -402,7 +402,7 @@ pub struct LightCandidate {
     pub owner: Option<ObjectIndex>,
     /// Above 0 marks a cheap light: from this distance to twice as far it
     /// comes in, `clamp(distance / near - 1, 0, 1)`. One that does not fade
-    /// near the camera has [`SMALLEST_NEAR_FADE`], 1e-4. All other lights: 0.
+    /// near the camera has `SMALLEST_NEAR_FADE`, 1e-4. All other lights: 0.
     pub near_fade: f32,
 }
 

@@ -13,7 +13,7 @@
 //!    the one before.
 //!
 //! The numbers that differ are [`SunGlowRules`]. The games' ways to find the
-//! square and its strength are [`sun_glow_square`] and [`halo2_sun`]. Halo 2
+//! square and its strength are [`sun_glow_square`] and `halo2_sun`. Halo 2
 //! takes the first sun of its sky.
 
 use std::sync::{Arc, LazyLock};

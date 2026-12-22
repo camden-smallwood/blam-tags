@@ -576,7 +576,7 @@ pub fn actual_thickness(t: f32) -> f32 {
 /// | 1 | sky fog height, base height, max fog distance, distance bias |
 /// | 2 | ground color, ground actual thickness |
 /// | 3 | ground fog height, base height, max fog distance, threshold complement |
-/// | 4 | fog-light direction normalized, `radius_scale = 1/(1.001 − c)`, `c = (|dir| − 1)/−0.9` |
+/// | 4 | fog-light direction normalized, `radius_scale = 1/(1.001 − c)`, `c = (\|dir\| − 1)/−0.9` |
 /// | 5 | fog-light color, `radius_offset = −c · radius_scale` |
 /// | 6 | angular falloff, distance falloff, nearby cutoff, 0 |
 ///

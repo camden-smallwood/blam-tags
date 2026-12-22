@@ -7,9 +7,9 @@
 //!   vertex shader: Halo 2's `pixel_shaders_dx9`, CE's `shaders\\fx`. Their
 //!   vertices come placed on the screen ([`HudPass::placed`]).
 //! - **Bitmaps** ([`Look::Bitmaps`](super::chud_draw::Look)) draw each bitmap as
-//!   it is, bent through the curvature by [`BITMAPS_VERTEX`].
+//!   it is, bent through the curvature by `BITMAPS_VERTEX`.
 //!
-//! Every vertex stage also reads the HUD's own block ([`HUD_BLOCK`]): its
+//! Every vertex stage also reads the HUD's own block (`HUD_BLOCK`): its
 //! placement, for our vertex stage, and [`HudVertex::clip`], which every stage
 //! applies last. A host may draw the whole screen where it reaches past the
 //! window's edges (zoomed in), and a wgpu viewport can't reach past them,
@@ -67,7 +67,7 @@ const HUD_BLOCK: &str = "layout(std140, set = 3, binding = 2) uniform HudVertex 
 } hud;
 ";
 
-/// The HUD's own block's values, in [`HUD_BLOCK`]'s order.
+/// The HUD's own block's values, in `HUD_BLOCK`'s order.
 #[derive(Clone, Copy, Default)]
 pub struct HudVertex {
     /// The whole screen's clip space onto the part in view: `xy` the
@@ -84,7 +84,7 @@ pub struct HudVertex {
     pub basis: [[f32; 4]; 5],
 }
 
-/// [`HUD_BLOCK`]'s size in bytes: eleven rows of 16.
+/// `HUD_BLOCK`'s size in bytes: eleven rows of 16.
 pub const HUD_BLOCK_BYTES: u64 = 176;
 
 impl HudVertex {
@@ -241,7 +241,7 @@ void main() {{
     )
 });
 
-/// [`BITMAPS_PIXEL`] over [`BITMAPS_VERTEX`].
+/// `BITMAPS_PIXEL` over `BITMAPS_VERTEX`.
 pub static BITMAPS_PASS: LazyLock<Arc<HudPass>> = LazyLock::new(|| {
     let stage = |label, text: &str, fragment| ShaderStage::new(label, StageSource::Glsl { source: text.into(), fragment }, "main");
     Arc::new(HudPass {

@@ -56,11 +56,11 @@ pub enum PartFollow {
     /// `use parent position but world orientation`: `effect_get_node_matrix`
     /// (Reach 0x82eb7100, Ares `effects.cpp` 6588-6612) takes the node's
     /// origin alone, never its turn, so the part's direction keeps still.
-    /// With an `anchor` (the node's bind origin, a Reach object's own
-    /// markers, [`crate::objects::object_markers::MarkerFrame::unturned`]) the part was laid
-    /// out unturned about it, and only the anchor is posed: the rest keeps
-    /// its offset. Without one (an attached object's markers, which the rigid
-    /// attach maps onto the parent's node) the place is the posed marker's.
+    /// With an `anchor` (the node's bind origin for a Reach object's own
+    /// markers), the part was laid out unturned about it. Only the anchor
+    /// is posed: the rest keeps its offset. Without one (an attached object's
+    /// markers, which the rigid attach maps onto the parent's node) the place
+    /// is the posed marker's.
     World { anchor: Option<[f32; 3]> },
     /// At one of its effect's world vectors, `direction` in the world
     /// (`effect_new_looping`'s `up` and `gravity`, halo3.dll 0x18014D0B8;
@@ -159,8 +159,8 @@ impl PartFollow {
     /// - `Vector`: about the object's origin and scaled by the object (the
     ///   node's space keeps the location), from the frame laid out at rest to
     ///   the one the game builds on the direction turned into the object's
-    ///   space ([`vector_axes`](crate::effects::effects::vector_axes)); with
-    ///   `up_in_world`, to the world's frame turned back whole.
+    ///   space ([`vector_axes`](crate::effects::effects::placement::vector_axes));
+    ///   with `up_in_world`, to the world's frame turned back whole.
     /// - `World` with an anchor: about it, unscaled: `effect_get_node_matrix`
     ///   (halo3.dll 0x180154CE0, Ares `effects.cpp:6588`) puts the location's
     ///   node-local frame on the node's world origin with no turn and scale 1.

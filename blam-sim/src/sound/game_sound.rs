@@ -1352,7 +1352,7 @@ pub struct EffectSound {
     /// The effect that holds the part (a nested effect's own).
     pub effect: TagReference,
     /// The event's number in the tag, as
-    /// [`crate::effects::effect_step_events::StepEventKind::EffectStarted`]
+    /// [`StepEventKind::EffectStarted`](crate::game::world_clock::StepEventKind::EffectStarted)
     /// names it; for a loop slot the event it is bound to (`bind scale to
     /// event`), `u16::MAX` when unbound.
     pub event: u16,

@@ -793,7 +793,7 @@ fn postprocess_instance_groups(groups: &mut [InstanceGroup]) {
     }
 }
 
-/// The seed of the stand-in roll ([`instance_group_choose`]); the game's own
+/// The seed of the stand-in roll (`instance_group_choose`); the game's own
 /// is not reproducible.
 pub const INSTANCE_CHOICE_STAND_IN_SEED: u32 = 0;
 

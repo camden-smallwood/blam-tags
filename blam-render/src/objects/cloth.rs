@@ -1,7 +1,7 @@
 //! The sheets that objects wear: the `cloth` tags of Halo 2 to Halo 2
 //! Anniversary and Halo CE's `flag`, in a level and on an opened object.
 //!
-//! [`ClothWorld`](blam_sim::objects::cloth::ClothWorld) moves them; this layer
+//! [`ClothWorld`] moves them; this layer
 //! gives each one a mesh and an instance and hands the moved vertices on. A sheet
 //! is an instance of the object that wears it, so it has that object's light,
 //! cubemap, pick and cluster, is culled by its sphere and leaves with its model
@@ -11,7 +11,7 @@
 //! No sheet is stepped here, so none is packed that did not move. Halo CE lets a
 //! flag rest once no view has shown it for five ticks (0x732AD0, 0x732A00), Halo
 //! 3 and ODST step a far sheet less often (0x1409E3BE0, 0x140A8A490): both are
-//! [`ClothWorld`](blam_sim::objects::cloth::ClothWorld)'s, which knows every
+//! [`ClothWorld`]'s, which knows every
 //! view's eye.
 
 use std::sync::Arc;

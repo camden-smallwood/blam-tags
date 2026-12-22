@@ -12,7 +12,7 @@
 //!   model's (+184).
 //! - **Phase.** `phase_k = fmod(dt / period + phase_k, 1)` from 0 at the
 //!   level's start: on the scene's clock that is `fract(t / period)`
-//!   ([`sky_phase`]), so a view whose time is held holds one moment.
+//!   (`sky_phase`), so a view whose time is held holds one moment.
 //! - **Pose** (`sub_7D8C00`): applied only for an `overlay` (+32 = 1; any
 //!   other type leaves the orientations alone) at the fractional frame
 //!   `frame count × phase`, between frame `⌊f⌋` and the next (frame 0 after

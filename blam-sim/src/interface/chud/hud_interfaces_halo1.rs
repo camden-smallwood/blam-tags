@@ -94,7 +94,7 @@ pub struct HealthColors {
 /// CE's screen in each mode: flat, 960 units high (twice the original
 /// 480, which MCC's HUD art, made at twice the size and flagged `hud scale
 /// 0.5`, fits at half its texels), the anchors in from the
-/// window's edges by [`ANCHOR_INSET`].
+/// window's edges by `ANCHOR_INSET`.
 pub fn ce_hud_globals() -> HudGlobals {
     HudGlobals::flat(|_| UNITS_HIGH, |screen| Curvature {
         anchor_inset: ANCHOR_INSET,

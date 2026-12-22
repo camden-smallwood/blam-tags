@@ -82,8 +82,8 @@ impl Tags {
         Ok(KitFile { bytes: bytes?, key, version })
     }
 
-    /// The version of the kit file at `path` ([`path_in_kit`]) this job sees,
-    /// without reading it. Recorded like a read.
+    /// The version this job sees at the normalized kit-relative `path`,
+    /// without reading the file. Recorded like a read.
     pub fn kit_file_version(&self, path: &str) -> TagVersion {
         let key = TagKey::kit_file(self.kit().store().id(), path);
         let files = &self.job.kit_files.0;

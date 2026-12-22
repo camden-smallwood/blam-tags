@@ -2,7 +2,7 @@
 //! `shader_compiler/`): the entry points and defines a pass compiles with, and
 //! where its includes come from.
 //!
-//! Everything here only says what to compile, as a [`PassRecipe`]; the
+//! Everything here only says what to compile, as a `PassRecipe`; the
 //! [library](crate::shader_library) reads the files, translates and keeps.
 
 pub mod global_shaders_halo4;

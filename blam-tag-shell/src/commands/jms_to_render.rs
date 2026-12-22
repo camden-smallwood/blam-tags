@@ -2,8 +2,8 @@
 //! `tool.exe`.
 //!
 //! Welds the JMS's vertices, generates tangent frames, stripifies each
-//! material's triangles and writes a complete `mode` tag. `tool model
-//! <dir>` is not involved at any point.
+//! material's triangles and writes a complete `mode` tag.
+//! `tool model <dir>` is not involved at any point.
 //!
 //! What this does not do, and where that matters:
 //!

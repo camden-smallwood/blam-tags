@@ -3,7 +3,7 @@
 //! the constants `c_render_shield::render_object_internal` submits from it at
 //! one moment, which damage section's tag an object takes, and which parts of
 //! its model draw it. What Halo 4 has of its own is in
-//! [`render_shield_halo4`](crate::render::render_shield_halo4).
+//! [`render_shield_halo4`].
 
 use std::sync::{Arc, LazyLock};
 
@@ -228,7 +228,7 @@ impl ShieldValues {
         "impact0_color",
     ];
 
-    /// `render_object_internal`'s draw gate ([`SHOWN_COLOR`]): the brightest
+    /// `render_object_internal`'s draw gate (`SHOWN_COLOR`): the brightest
     /// channel of the edge glow, the plasma center and the plasma edge color
     /// (`plasma_edge_color` holds the edge less the center, so the edge is the
     /// two summed back).

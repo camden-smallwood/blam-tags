@@ -17,7 +17,7 @@
 //! Anything else is started by hand ([`StartedEffects::play`]).
 //!
 //! The kinds of things that effects make each have a world of their own, which
-//! asks [`StartedEffects::parts`] what there is, and [`StartedEffects::onsets`]
+//! asks `StartedEffects::parts` what there is, and `StartedEffects::onsets`
 //! what began in the last step.
 
 use crate::devices::devices::{DeviceDefinition, DeviceRest};

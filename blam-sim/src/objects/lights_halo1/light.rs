@@ -18,7 +18,7 @@ use blam_tags::math::real_math::{BoundingSphere, UNSET, lerp};
 use blam_tags_definitions::runtime::TagReference;
 use std::sync::Arc;
 
-/// A `light` as its load step leaves it ([`light_postprocess`]). One that an
+/// A `light` as its load step leaves it (`light_postprocess`). One that an
 /// effect's part makes (`light_new_unattached`) lives for `duration_ticks` and
 /// goes out by `falloff`.
 #[derive(Debug, Clone, Default)]
@@ -174,7 +174,8 @@ impl CeLightDefinition {
 
     /// What its lens flare takes from it `now`: its color and its value, which
     /// the flare's own brightness and radius go by. None while it is black or
-    /// gone; a flare needs no `dynamic` light. `before`: see [`Self::lit_after`].
+    /// gone; a flare needs no `dynamic` light. `before` is the light's color
+    /// in the previous frame.
     pub fn flare_glow(&self, now: &CarriedNow<'_>, before: [f32; 3]) -> Option<([f32; 3], f32)> {
         let value = self.value(now)?;
         let color = self.color(now, value, before);

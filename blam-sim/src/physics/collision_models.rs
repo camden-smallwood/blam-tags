@@ -13,7 +13,7 @@
 //!   What a unit holds, the sky and creatures of a flock are left out.
 //! - **Which BSPs.** Halo 2 on: in the collision region with the name of a
 //!   render region, the permutation with the name of the one drawn there,
-//!   else the first, never `default` ([`collision_permutation`]). The games
+//!   else the first, never `default` (`collision_permutation`). The games
 //!   work this out when a `model` loads (Halo 2 0x6BC9F0, Halo 3
 //!   0x1405B5560, ODST 0x14063A790, Reach 0x140605FA0, Halo 4 0x1406BC540,
 //!   Halo 2 Anniversary 0x1406BAC30); the block `runtime regions` they put

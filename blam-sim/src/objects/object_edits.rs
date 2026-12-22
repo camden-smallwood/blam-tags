@@ -59,8 +59,9 @@ pub enum ObjectEdit {
 }
 
 /// The edited objects of a level by their index in its object list
-/// (`Level::objects` in Halo CE and Halo 2, [`LevelObjects::objects`] after
-/// them).
+/// (`Level::objects` in Halo CE and Halo 2,
+/// [`LevelObjects::objects`](crate::objects::object_placement::LevelObjects::objects)
+/// in later games).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ObjectEdits(HashMap<u32, ObjectEdit>);
 

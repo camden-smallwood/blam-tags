@@ -547,7 +547,7 @@ fn named_meshes(model: &RenderModel, mesh_count: usize) -> Arc<[u16]> {
 /// inverse bind, `render_model_build_skinning_for_base_nodes` X
 /// `0x830469C8`), so a placement is authored in model space and rides its
 /// node's motion from the bind pose: a vertex at that node with weight 1
-/// ([`PlainMesh::append_instances`]).
+/// (`PlainMesh::append_instances`).
 pub fn reach_instance_placement_node(render_tag: &TagFile, model: &RenderModel, node_index: i16) -> Option<i16> {
     if !model.flags.contains(blam_tags::render_model::RenderModelFlags::HasNodeMaps) {
         return Some(node_index);

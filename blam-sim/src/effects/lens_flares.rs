@@ -487,7 +487,7 @@ pub enum ReflectionColor {
     Constant([f32; 3]),
     Curve(Arc<TagFunction>),
     /// Halo CE's tint and what animates it
-    /// ([`level_flare`](crate::objects::lights_halo1::level_flare)); colors are
+    /// ([`level_flare`]); colors are
     /// red, green, blue, alpha.
     Halo1 {
         tint: [f32; 4],

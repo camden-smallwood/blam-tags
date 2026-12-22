@@ -1,9 +1,9 @@
 //! What the passes over the finished scene are made of, and two of them: the
 //! light shafts of Halo 3 and the shaders of screen effects.
 //!
-//! There are two kinds of pass. [`ScreenPass`] is a fragment text of ours over
+//! There are two kinds of pass. `ScreenPass` is a fragment text of ours over
 //! frame targets and rows of constants: a full-screen stage, without a mesh or
-//! a material. [`ScreenQuad`] is a material on one triangle, for a pass that
+//! a material. `ScreenQuad` is a material on one triangle, for a pass that
 //! needs a texture of the tags, a sampler or a shader of the kit.
 //!
 //! Targets hold the bottom row of the picture first. The games' texture

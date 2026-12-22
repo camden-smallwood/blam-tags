@@ -369,7 +369,7 @@ pub const H2_MINIMUM_SOUND_GAIN_DB: f32 = -64.0;
 
 /// Halo 2 `0x870390` (`object_is_connected_to_map`) for `owner`, as the
 /// preview can know it (see the module doc, §1): the test is of the owner's
-/// root object ([`root_of`]), which is connected while it is in the world
+/// root object (`root_of`), which is connected while it is in the world
 /// (`root_present`; a root that makes no sound is no owner and is in the
 /// world all the same). `parent` gives the object an object is attached to.
 /// An owner that is not an object (a placed effect) has no object record and

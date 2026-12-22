@@ -11,7 +11,7 @@
 //! past the tenth as in the game).
 //!
 //! [`level`]: a level's detail objects (the cluster palette, placed and drawn);
-//! [`object`]: a detail object collection's own view.
+//! `object`: a detail object collection's own view.
 
 pub mod level;
 mod object;

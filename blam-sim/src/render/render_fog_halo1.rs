@@ -105,7 +105,7 @@ pub struct FogScreen {
     pub wind_perpendicular_weight: f32,
 }
 
-/// A `fog` tag after its load step ([`fog_postprocess_halo1`]).
+/// A `fog` tag after its load step (`fog_postprocess_halo1`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FogDefinition {
     pub tag: TagReference,

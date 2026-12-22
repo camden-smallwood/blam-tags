@@ -344,7 +344,7 @@ impl LoadedTag {
     }
 
     /// Save and report where it went: the target, and whether it differs
-    /// from the source, so callers print a "saved to <path>" line only when
+    /// from the source, so callers print a `saved to <path>` line only when
     /// output went elsewhere.
     ///
     /// In the REPL a redirected commit is a Save As: the output becomes the

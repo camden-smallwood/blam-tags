@@ -262,7 +262,7 @@ pub const FOOTSTEP_ACTIONS: [usize; 3] = [0, 1, 6];
 /// 2), one naming `run` or `move` (the titles' full-speed locomotion cycles,
 /// e.g. `combat:rifle:move_front`) runs, anything else walks. Halo CE's
 /// gait byte is not a speed: it is the unit's base seat
-/// ([`halo_ce_base_seat_runs`]).
+/// (`halo_ce_base_seat_runs`).
 pub fn animation_footstep_action(game: GameId, animation_name: &str) -> usize {
     let (sprinting, running) = animation_gait(animation_name);
     let speed = if running { 2.0 } else { 0.0 };

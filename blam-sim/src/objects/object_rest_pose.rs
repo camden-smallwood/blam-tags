@@ -15,7 +15,7 @@
 //!   (`0x65E350`), units the first animation of `stand` (`0x547940`,
 //!   `0x54CAB0`).
 //! - **Vehicles** by
-//!   [`VehicleRestRule`](crate::objects::object_rules::VehicleRestRule): Halo
+//!   [`VehicleRestRule`]: Halo
 //!   2, 3 and ODST jump to the end of `opening`, or of `closing` when placed
 //!   closed (Halo 2 `0xA3A7C0` with `0x747AB0`, `0xA3AA10`; Halo 3
 //!   `0x14099E2C0` with `0x1404BFD90`; ODST `0x140AAC290`, `0x140A3DF10`);

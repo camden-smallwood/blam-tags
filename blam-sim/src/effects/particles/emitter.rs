@@ -247,8 +247,8 @@ pub struct Emitter {
     /// What Halo 4's update adds.
     pub update_terms: Option<EmitterTerms>,
     /// The radius `c_particle_emitter::submit` tests against the view
-    /// around the emitter (with its location's bounding sphere): see
-    /// [`bounding_radius`].
+    /// around the emitter (with its location's bounding sphere). The load step
+    /// uses the tag's estimate or recomputes it according to [`EmitterRadius`].
     pub bounding_radius: f32,
 }
 

@@ -391,7 +391,7 @@ fn unit_span(view: &View) -> f32 {
     unit_spans(view)[1]
 }
 
-/// [`unit_span`] across and up: the frame's width and height, in normalised
+/// `unit_span` across and up: the frame's width and height, in normalised
 /// device units, one world unit spans one unit ahead of the eye; at `d`
 /// ahead it spans this over `d` (the view distance, not the clip w). The
 /// standard projection's `P₀₀` and `P₁₁`, measured through the view's own

@@ -26,8 +26,8 @@
 //! A placement keeps its [`PlacementSlot`] for as long as the level is open:
 //! a deleted row stays as [`Placement::gone`], a new one gets a new slot. So
 //! whatever is kept by slot (objects, sounds, a selection) stays right over
-//! any edit. [`ScenarioModel::updated`] finds what an edit changed by the
-//! [`BlockPrints`] of the changed tag and reads only that again.
+//! any edit. `ScenarioModel::updated` finds what an edit changed by the
+//! `BlockPrints` of the changed tag and reads only that again.
 //!
 //! Halo CE's children are not merged, as in Sapien: its scenario postprocess
 //! (CE MCC Sapien `0x53F2B0`, the `scnr` group's postprocess proc) fills the

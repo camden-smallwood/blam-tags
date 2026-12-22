@@ -2,7 +2,7 @@
 //! shader files, their constants and textures, and the state it draws with, in
 //! the game's order.
 //!
-//! [`halo1_passes`] is the only way in. It works on a loaded shader
+//! `halo1_passes` is the only way in. It works on a loaded shader
 //! ([`Halo1Shader`]) alone: it reads no tag and no file and translates
 //! nothing, so a pass is data until
 //! [`Dx9Material`](crate::render_methods::dx9_material::Dx9Material) asks for

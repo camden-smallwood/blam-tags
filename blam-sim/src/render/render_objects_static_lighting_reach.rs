@@ -449,7 +449,7 @@ pub(crate) fn studio_light(angle: f32) -> ReachObjectLight {
     }
 }
 
-/// [`studio_light`] as a pass reads it: the preview's own, for a light that
+/// `studio_light` as a pass reads it: the preview's own, for a light that
 /// follows the camera.
 pub fn reach_default_object_lighting(angle: f32) -> ReachObjectLighting {
     let light = studio_light(angle);

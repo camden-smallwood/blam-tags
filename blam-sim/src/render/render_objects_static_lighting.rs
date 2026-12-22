@@ -4,7 +4,7 @@
 //!
 //! [`ObjectLighter`] is what seven games share: which objects are lit, in
 //! which order, and what their rays meet. A game's own part is its
-//! [`GameLighting`]: which sources it asks, how it samples the level, and how
+//! `GameLighting`: which sources it asks, how it samples the level, and how
 //! its light mixes. Here is Halo 3's and ODST's.
 //!
 //! # Order
@@ -14,7 +14,7 @@
 //! them from each cluster's list, the last created first (Ares
 //! `visibility_collection_objects.cpp:143`, `reference_list_add`), and what
 //! was not lit yet when a ray met it fails that ray until the object is lit
-//! again. [`settle`] gives what stands after that: the ground first. Of
+//! again. `settle` gives what stands after that: the ground first. Of
 //! objects that wait for each other the last created goes without, as in the
 //! first pass of the games.
 //!

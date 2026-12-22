@@ -4,7 +4,7 @@
 //! A `Queue::write_buffer` makes a staging buffer of its own and costs 1.3 to
 //! 1.6 µs a call; one upload of 5 MB costs 0.47 ms. So everything a view
 //! writes in a frame is gathered in memory and handed to the queue once
-//! ([`UploadRing::flush`]), one write for each run of neighbors.
+//! (`UploadRing::flush`), one write for each run of neighbors.
 //!
 //! A write to a buffer takes effect before the next submission, not where the
 //! commands stand. Bytes of one app frame therefore never overwrite each other,

@@ -11,12 +11,12 @@
 //!   by half its `variation area` times its phase; the velocity is that
 //!   direction times the entry's `wind magnitude` times the speed. A step
 //!   counter runs beside them.
-//! - **The variance table** (`wind_build_variance_table` [0x5E6920]): three
+//! - **The variance table** (`wind_build_variance_table` \[`0x5E6920`\]): three
 //!   groups of 64 vectors, every eighth a direction drawn from the engine's
-//!   1026-entry direction table (`sub_467630` [0x534900]) and the seven
+//!   1026-entry direction table (`sub_467630` \[`0x534900`\]) and the seven
 //!   between each pair a cubic through the four keys about them
-//!   (`sub_4BB900` [0x5E6B90], Newton's form, step 1), wrapping.
-//! - **A point's wind** (`wind_get_velocity` 0x4BB5C0 [0x5E66E0]): each of
+//!   (`sub_4BB900` \[`0x5E6B90`\], Newton's form, step 1), wrapping.
+//! - **A point's wind** (`wind_get_velocity` 0x4BB5C0 \[`0x5E66E0`\]): each of
 //!   three axes looks up `round(|8 · (p_k + c_k · rate · steps)|) mod 64` in
 //!   its group (half to even; `c = (0.1, 0.2, 0.07)`, `rate` the wind's
 //!   `local variation rate`), the three summed; the wind is `velocity ·

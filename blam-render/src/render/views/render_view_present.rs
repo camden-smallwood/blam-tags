@@ -6,7 +6,7 @@
 //! level until it is loaded, then the whole of it. So a view keeps its last
 //! picture, or the app its loading card, until one frame left nothing out,
 //! everything the world can draw from any heading is there, and the exposure
-//! has come to rest ([`PresentGate`]).
+//! has come to rest (`PresentGate`).
 //!
 //! The card itself is the app's; what it counts is in [`GateReport`].
 

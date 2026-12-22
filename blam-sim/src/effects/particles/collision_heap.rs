@@ -4,7 +4,7 @@
 //! `update_particles_collider` (the 360's 0x82EDF348) scores every
 //! particle its collider moves with `get_particle_priority` (0x82EDFCE0)
 //! and inserts it into `c_particle_system::x_particle_collision_heap`
-//! (`s_particle_heap::insert`, 0x82EDF7F8), which keeps the [`HEAP_SIZE`]
+//! (`s_particle_heap::insert`, 0x82EDF7F8), which keeps the `HEAP_SIZE`
 //! highest. The next frame `c_particle_system::frame_advance_all`
 //! (0x82ECF880) flags those (particle flag 0x20) and clears the heap; only a
 //! flagged particle runs `collide_particle` (0x82EDE3B8). The score reads

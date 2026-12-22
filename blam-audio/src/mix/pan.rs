@@ -445,8 +445,8 @@ fn wwise_point(index: i32, center: f32, mask: u32, units: [i32; 3], rows: &mut [
 /// % and the spread curve's value): the spread `s` percent fans the voice
 /// over `±s·2.56` table units (`s = 100` is the whole circle) in `N =
 /// trunc(2.56·s / w + 1) + 1` points (`1/w` the resolution,
-/// [`wwise_resolution`]; an even `N` is shifted half a step so the fan
-/// stays centered), each point's powers summed ([`wwise_point`]) and each
+/// `wwise_resolution`; an even `N` is shifted half a step so the fan
+/// stays centered), each point's powers summed (`wwise_point`) and each
 /// speaker's gain the square root of the mean power. With no spread every
 /// point is the voice's own direction. The LFE takes nothing (the panner
 /// writes slots 0–6 only; `0x1413ED890` writes slot 7 only for an LFE input
@@ -864,7 +864,7 @@ pub fn route(output: VoiceOutput, source_channels: u16, spatial: &VoiceSpatial, 
 ///   ([`halo2_lfe`]: `0x5D3510` overwrites the LFE in every mode).
 /// - Stereo: left on front left, right on front right (a bed is never split
 ///   into positional emitters); spatialized, [`balance`] scales each side.
-/// - Wider: each channel on its own speaker ([`placements`]); spatialized,
+/// - Wider: each channel on its own speaker (`placements`); spatialized,
 ///   each side takes its balance and the middle the two sides' power mean.
 ///   The ODST quad route is this: a quad recording's four lanes on 5.1
 ///   speakers 0, 1, 4, 5 at unity, nothing on the center or LFE

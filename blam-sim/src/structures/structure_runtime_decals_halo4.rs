@@ -82,7 +82,7 @@
 //! Sapien 0x14050BEC0, H2AMP Sapien 0x14050A050), and so does the renderer.
 //! A mesh still names the cluster it lies in, for what lists the level by
 //! cluster: the one holding a point 5 cm off the hit along its normal
-//! ([`decal_hit_cluster`]). The hit itself lies on the surface, where the
+//! (`decal_hit_cluster`). The hit itself lies on the surface, where the
 //! point test may answer the cluster behind the wall or none.
 //!
 //! The `rand()` stream is seeded per scenario decal for repeatable previews.

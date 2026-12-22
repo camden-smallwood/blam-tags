@@ -1,7 +1,7 @@
-//! What the library keeps of its work ([`ClipCache`]: immutable decoded
+//! What the library keeps of its work (`ClipCache`: immutable decoded
 //! [`Clip`]s shared by [`Arc`], evicted least recently used first when their
 //! bytes pass the budget, never while someone holds one), and what a session
-//! remembers of recordings that failed ([`Misses`]: the reason and when to try
+//! remembers of recordings that failed (`Misses`: the reason and when to try
 //! again).
 //!
 //! Retries follow the spec's editor policy (§7.2; no game counterpart: the
@@ -9,7 +9,7 @@
 //! or remounted): an unavailable package is tried again after 100, 300 and
 //! 1,000 ms of service time ([`RETRY_MS`]), then only once its files are said
 //! to have changed ([`super::MediaLibrary::files_changed`]) or a new owner
-//! asks ([`Misses::rearm`]). Only failures a change on disk can cure
+//! asks (`Misses::rearm`). Only failures a change on disk can cure
 //! ([`is_retryable`]) are retried on the clock; a corrupt, rejected or
 //! unsupported recording stays failed until its files change.
 

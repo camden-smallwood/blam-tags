@@ -5,8 +5,8 @@
 //!
 //! - A fading part is a pair of draws, not a test against a pattern over the
 //!   screen ([`rasterizer_stipple_odst`]), and the static lighting has to make
-//!   its pairs in a stage that may write the depth ([`lit_faded_stages`]).
-//! - A shader can show the last finished picture ([`LastPicture`]).
+//!   its pairs in a stage that may write the depth (`lit_faded_stages`).
+//! - A shader can show the last finished picture (`LastPicture`).
 //!
 //! The rest of the difference is `odst: bool` in the rules of the features:
 //! no ambient occlusion, no light shafts, the VISR behind everything.

@@ -20,7 +20,7 @@
 //! they claim reads 0 at rest in either game, so a name one claims and the
 //! other does not differs only for an object whose own function block
 //! makes it. Halo 2's parts are in
-//! [`function_exports_halo2`](crate::objects::function_exports_halo2).
+//! [`function_exports_halo2`].
 //!
 //! "At rest" is an object just placed and settled: alive, undamaged, nobody
 //! in it or holding it, devices where their groups leave them, a few seconds

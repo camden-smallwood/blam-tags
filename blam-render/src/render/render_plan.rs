@@ -3,7 +3,7 @@
 //!
 //! A stage names the parts it wants by tag and kind and the entry their
 //! materials answer to; its [`DrawOrder`] is a rule of the game. The plan finds
-//! the parts, asks each material once for its pass ([`ResolvedPasses`] keeps
+//! the parts, asks each material once for its pass (`ResolvedPasses` keeps
 //! the answers from frame to frame), puts the parts in order, gives each fade
 //! its stencil reference and joins what one draw can hold.
 //!

@@ -8,7 +8,7 @@
 //! corner after corner) into `raw water vertices`, which hold what only water
 //! needs. Instanced geometry has none.
 //!
-//! One reader serves every game; what differs is in [`WaterRules`]. The
+//! One reader serves every game; what differs is in `WaterRules`. The
 //! records are plain floats: Halo 3 and ODST ([`water_records_halo3`]) and
 //! Reach ([`water_records_reach`]) step one a triangle beside a fixed
 //! barycentric patch ([`water_patch`]); Halo 4 and Halo 2 Anniversary read

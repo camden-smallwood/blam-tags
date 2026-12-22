@@ -12,7 +12,7 @@
 //!   `create even when event loops back to self` (part flag 8).
 //! - **Definitions.** The element postprocess (M 0x1403BC540) holds
 //!   `maximum distance` ≥ 1e-4 and `delay`, `lifetime` ≥ 0, and sets the
-//!   hidden flag `render thread` when any camera setting is on ([`renders`]);
+//!   hidden flag `render thread` when any camera setting is on (`renders`);
 //!   the block's (M 0x1403BC7B0) gives `play sequentially` effects each the
 //!   last one's end as its delay.
 //! - **Sample.** `screen_effect_sample` (M 0x1403BDC50, from

@@ -70,7 +70,7 @@ impl LimitReading {
 }
 
 /// The physics model's ragdoll and limited hinge constraints, read by name,
-/// each range as `game` hands it to Havok ([`LimitReading`]). The tag holds
+/// each range as `game` hands it to Havok (`LimitReading`). The tag holds
 /// degrees.
 pub fn read_joint_limits(physics: &TagFile, game: Option<GameId>) -> Vec<JointLimit> {
     let root = physics.root();

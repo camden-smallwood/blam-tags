@@ -1,6 +1,6 @@
 //! Ares `main/screenshot` (`screenshot_render`, `screenshot_multiple`): a picture larger than the GPU draws at
-//! once drawn in tiles ([`snapshot_tiles`], each through its window of the camera, its kept inside placed with
-//! [`place_tile`]), and the matte ([`Matte`], `snapshot_matte.frag` in WGSL): the frame drawn on black and on
+//! once drawn in tiles (`snapshot_tiles`, each through its window of the camera, its kept inside placed with
+//! `place_tile`), and the matte (`Matte`, `snapshot_matte.frag` in WGSL): the frame drawn on black and on
 //! white made into straight colour and alpha, read back top row first. The renderer's pictures are stored bottom
 //! row first (its vertex stages flip clip y), so the matte flips them back.
 //!

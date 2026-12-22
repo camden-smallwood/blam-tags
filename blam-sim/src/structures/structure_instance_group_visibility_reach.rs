@@ -20,7 +20,7 @@
 //! The planes are moved to the code's offset; the root box is
 //! `[0, 2^24 / scale]³`, the state (terminal offset 0, offsets 0, shift 16).
 //! The virtual machines (`sub_1415B0BF0` ranges, `sub_1415AFF80` flat) are
-//! ported opcode for opcode in [`Vm`]. At a split both children are tested
+//! ported opcode for opcode in `Vm`. At a split both children are tested
 //! (the high child B first, then A): a child outside is dropped, a child
 //! wholly inside is emitted at once to the "whole" list (B before A; the
 //! flat machine lists its terminals A-side first, `sub_1415C2720`; the range

@@ -77,7 +77,7 @@ pub const EXPECTED_PACKAGES: [(&str, bool); 4] = [("soundstream.pck", true), ("s
 const INIT_BANK: &str = "init";
 
 /// The package files `dir` should hold for `language` (the named folder,
-/// else [`PREFERRED_LANGUAGE`]), in [`EXPECTED_PACKAGES`] order, relative
+/// else `PREFERRED_LANGUAGE`), in [`EXPECTED_PACKAGES`] order, relative
 /// to `dir` with `/` separators: what a missing-bank result names
 /// (h2amp-mount.md #4: "A positive mount of H2AMP's own packages still
 /// requires `sound/pc/sfxstream.pck`, `sfxbank.pck`,

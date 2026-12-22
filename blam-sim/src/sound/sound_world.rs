@@ -123,7 +123,7 @@ const PREEMPTION_FADE_MS: f32 = 0.0;
 /// `0x1413A8C10` → `0x14139F960`, H2AMP `0x1413A62C0` → `0x14139D010`)
 /// stops the victim with the transition `{0 ms, curve 4}` through
 /// `0x1413A2170` / `0x14139F820`: no fade. Applied by the Wwise port, not
-/// here; [`SoundWorld::preemption_fade_ms`] returns it for these titles
+/// here; `SoundWorld::preemption_fade_ms` returns it for these titles
 /// so the rule is stated in one place.
 pub const WWISE_LIMIT_KILL_TRANSITION_MS: f32 = 0.0;
 /// Halo 3 and Reach: how fast a displaced voice stops when its platform voice is
@@ -138,7 +138,7 @@ pub const WWISE_LIMIT_KILL_TRANSITION_MS: f32 = 0.0;
 /// resume (`0x1801d1eac`); pause (`0x1801d1e04` → `0x1801d18f0`, `Stop`),
 /// the idle reset (`0x1801d15cc`) and the finish poll (`0x1801d1150`)
 /// clear it. So a playing voice releases over 55 ms, and one that has not
-/// started (or is paused) stops at once ([`SoundWorld::preemption_fade_ms`]).
+/// started (or is paused) stops at once (`SoundWorld::preemption_fade_ms`).
 ///
 /// Reach is the same (tag test): the channel stop `0x1400c5030` calls the
 /// platform stop `0x140279510` → `0x1405bb240` → `0x1405b9ef0`, which with
@@ -6523,7 +6523,7 @@ impl SoundWorld {
     }
 
     /// The host's safety for effect runs that outlived their removed owner
-    /// ([`WorldOwner::detached_effects`]: Halo 3 / ODST / Reach
+    /// (`WorldOwner::detached_effects`: Halo 3 / ODST / Reach
     /// [`OwnerRemoval::LastUpdate`], Halo 4 / H2AMP [`OwnerRemoval::Detach`]):
     /// such a run's loops play on until its `EffectEnded`. A host whose
     /// effects will **not** report that end (its runs were made anew or
@@ -6532,7 +6532,7 @@ impl SoundWorld {
     /// started itself); every other detached run of a removed owner ends
     /// now, cancelled, as if its `EffectEnded { cancelled: true }` had come:
     /// its loops take the ordinary stop (their `out`), its waiting one-shots
-    /// are cancelled ([`Self::end_effect_run`]). The game rule is untouched
+    /// are cancelled (`Self::end_effect_run`). The game rule is untouched
     /// for the normal flow. An editor policy, not a game rule: the game's
     /// effect never loses its clock.
     pub fn forget_effect_runs(&mut self, ends_later: impl Fn(u32) -> bool) -> SoundBatch {
@@ -9613,7 +9613,7 @@ impl SoundWorld {
     }
 
     /// Replace the plan (an edit, a variant change, a zone change): owners
-    /// that continue an existing one ([`Self::match_owners`]) keep their
+    /// that continue an existing one (`Self::match_owners`) keep their
     /// identity and phase; changed loops are retired and recreated; vanished
     /// owners are removed; new owners start (spec §3.3).
     pub fn reconcile(&mut self, plan: Arc<SoundPlan>) -> SoundBatch {

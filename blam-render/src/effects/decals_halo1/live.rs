@@ -35,7 +35,7 @@ pub type LiveDecalCell = (LiveDecalKey, Option<(u8, u16)>);
 /// `vsh/decal.vsh` and `fx/decal_shader.psh` as WGSL, reading the batch's
 /// triangles (three records each) from the part's storage buffer. The
 /// header is the stage's (view-projection, eye, params); `branch` is pixel
-/// c0 ([`decal_branch`]), `reference.x` c1.x ([`decal_alpha_reference`]).
+/// c0 ([`super::decal_branch`]), `reference.x` c1.x ([`super::decal_alpha_reference`]).
 pub const LIVE_DECAL_WGSL: &str = r#"
 struct Draw {
     view_proj: mat4x4<f32>,

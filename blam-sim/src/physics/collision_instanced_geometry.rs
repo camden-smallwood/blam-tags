@@ -217,7 +217,7 @@ impl InstancedGeometry {
 
     /// The nearest hit on any instance along `v` from `p`, nearer than
     /// `max_t`: the instances the [`BoxBvh`] says the segment may reach, in
-    /// index order, through [`Self::test_instances`] (the same result as
+    /// index order, through `Self::test_instances` (the same result as
     /// [`Self::test_vector_scan`]).
     pub fn test_vector(&self, p: RealPoint3d, v: RealVector3d, max_t: f32, f: CollisionTestFlags) -> Option<InstanceHit> {
         if self.instances.is_empty() {

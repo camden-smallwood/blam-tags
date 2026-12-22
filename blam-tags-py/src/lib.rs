@@ -1,6 +1,6 @@
 //! Python bindings for `blam-tags`.
 //!
-//! The bulk of this crate is machine-generated: [`generated`] is produced by
+//! The bulk of this crate is machine-generated: `generated` is produced by
 //! `blam-tags-bindgen` from the rustdoc JSON of `blam-tags` plus the policy in
 //! `bindings.toml`. Hand-written wrappers — the lifetime-parameterized facade
 //! types that cannot be mechanically wrapped — live alongside it and are

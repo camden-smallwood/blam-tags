@@ -1,7 +1,7 @@
 //! Textures on the GPU: the one table of what a stored bitmap format goes up
 //! as, and the upload of a picture's levels.
 //!
-//! What goes up as stored, with no CPU decode ([`upload_format`]):
+//! What goes up as stored, with no CPU decode (`upload_format`):
 //! - `dxt1`/`dxt3`/`dxt5`/`bc7` as BC1/BC2/BC3/BC7, sRGB when the card reads
 //!   them so; the PC's `dxn` (`DxnSnorm`) as signed BC5, as MCC uploads it
 //!   (Ares `c_rasterizer::bitmap_format_to_hardware_format_pc_unchecked`).

@@ -38,7 +38,7 @@
 //! projection's `(m22, m32)`. The pixel shader takes `r = rows · (light →
 //! pixel)`, reads the map at `(r.y, r.x) / r.z` and the depth `−m22 + m32 /
 //! r.z` through `midgraph_poisson_shadow_8tap`: eight taps, turned per pixel,
-//! each `step(depth, map)`. The taps ([`poisson_taps`]) are `sub_14090BE60`'s
+//! each `step(depth, map)`. The taps (`poisson_taps`) are `sub_14090BE60`'s
 //! mode 1 scaled by `DynamicLightShadowFilterSize` over the map's side.
 
 use blam_sim::objects::object_definitions::ShadowKind;

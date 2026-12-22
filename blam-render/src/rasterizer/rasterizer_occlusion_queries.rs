@@ -16,7 +16,7 @@
 //! before; here it is this frame's, and a picture at rest is the same.
 //!
 //! Halo CE and Halo 2 let the shown share follow the counted one over some
-//! frames ([`FlarePace`]). What a view showed last stands in a texture of the
+//! frames (`FlarePace`). What a view showed last stands in a texture of the
 //! view's own.
 //!
 //! [`count_patch`] is the count on the CPU, and [`flare_taps_wgsl`] the

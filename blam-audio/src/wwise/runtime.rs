@@ -911,7 +911,7 @@ impl WwiseRuntime {
     /// h2amp-ready.md #1, h2amp-registration.md #1): the loader publishes
     /// the graph of the banks done so far, Init first, while the rest load.
     /// A waiting post runs now when its event is indexed and every action
-    /// it names resolves in the banks registered ([`Self::post_ready`]); the
+    /// it names resolves in the banks registered (`Self::post_ready`); the
     /// others keep waiting for the next bank or the whole set
     /// ([`Self::set_graph`]). An event a partial graph does not index is
     /// not a miss: its bank may still be loading (h2amp-mount.md #6: an
@@ -1032,7 +1032,7 @@ impl WwiseRuntime {
     /// length, file id]`; the H4 wrapper `0x14034A990` / H2AMP
     /// `0x140347B40` passes cookie `external_voice`, codec 4 and the
     /// variant's file id). Every external Sound the post starts binds to it
-    /// ([`Self::external_media`]); an ordinary post passes `None`.
+    /// (`Self::external_media`); an ordinary post passes `None`.
     ///
     /// The external wrapper posts directly. H4 `0x141391B10` and H2AMP
     /// `0x14138F1C0` check the registry (`0x141390A90` / `0x14138E140`), report monitor

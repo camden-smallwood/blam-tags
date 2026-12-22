@@ -432,7 +432,7 @@ const VARYINGS: [&str; 24] = [
 ];
 
 /// The fixed location of a vertex input, by canonical semantic.
-/// A semantic of [`SHARED_ATTRIBUTES`] has its partner's location.
+/// A semantic of `SHARED_ATTRIBUTES` has its partner's location.
 pub fn attribute_location(semantic: &str) -> Option<u32> {
     let semantic = SHARED_ATTRIBUTES.iter().find(|(shared, _)| *shared == semantic).map_or(semantic, |(_, partner)| *partner);
     ATTRIBUTES.iter().position(|known| *known == semantic).map(|at| at as u32)

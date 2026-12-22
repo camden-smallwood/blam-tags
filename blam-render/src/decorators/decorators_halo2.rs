@@ -20,7 +20,9 @@
 //!   c203: the light direction (negated when its z ≥ 0) with `w =
 //!   clamp((share − min)·k)`, `min` and `k = 1 / max(max − min, 0.001)` the
 //!   set's `lighting min/max scale` with 0 read as 0.4 and 2.0
-//!   (`decorator_set_postprocess` M `0x6AE5E0`, [`lighting_terms`]); c204–c206
+//!   (`decorator_set_postprocess` M `0x6AE5E0`,
+//!   [`lighting_terms`](blam_sim::decorators::decorators_halo2::placement::lighting_terms));
+//!   c204–c206
 //!   the placement's rows `[forward·S | left·S | up·S | position]`; c207 the
 //!   colour, `w` 1. The vertex shader places the model itself, so a model
 //!   here is the set's raw vertices drawn once per placement, its instance
@@ -123,7 +125,7 @@ use crate::render::render_instance::InstanceLighting;
 use crate::render::render_instance::PickId;
 use crate::render::render_visibility::VisibleSet;
 
-/// Bytes of one [`decorator_layout`] vertex.
+/// Bytes of one `decorator_layout` vertex.
 pub const DECORATOR_STRIDE: u32 = 136;
 
 /// `0xE979C4`: the fade's rate by `fade distance` (close, medium, far).

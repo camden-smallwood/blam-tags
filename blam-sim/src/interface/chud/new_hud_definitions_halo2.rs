@@ -377,7 +377,7 @@ fn read_states(state: &nhdt::HudWidgetStateDefinitionStruct2) -> States {
     States { active, hidden: if hidden.is_empty() { Vec::new() } else { vec![hidden] }, ..States::default() }
 }
 
-/// Halo 2's screen in each mode: flat, [`units_high`], with nothing kept
+/// Halo 2's screen in each mode: flat, `units_high`, with nothing kept
 /// back for a title-safe area and the anchors inset instead, by as much of
 /// the television in split screen as in full. The crosshair is as far down
 /// its window in each.

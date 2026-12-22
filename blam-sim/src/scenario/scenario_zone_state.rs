@@ -23,7 +23,7 @@
 //! before the next step begins. It never sees a [`Level`].
 //!
 //! A load that is given the level on show takes over the scenario and every BSP
-//! whose tags are still the same versions ([`BspKey`]).
+//! whose tags are still the same versions (`BspKey`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -117,7 +117,7 @@ impl Level {
     }
 }
 
-/// One BSP with its lightmap. The next load takes it over when its [`BspKey`]
+/// One BSP with its lightmap. The next load takes it over when its `BspKey`
 /// is the same.
 #[derive(Clone)]
 pub struct LoadedBsp {

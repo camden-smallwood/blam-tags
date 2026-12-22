@@ -35,7 +35,7 @@ pub struct BloomRules {
     pub curve: BloomCurve,
     pub sizes: BloomSizes,
     /// Where the five taps of the blur along x stand, in texels. The blur along
-    /// y is the same in every game: [`DOWN_OFFSETS`].
+    /// y is the same in every game: `DOWN_OFFSETS`.
     pub offsets: [f32; 5],
     pub gaussian: BloomGaussian,
     /// How many times smaller than its value a level stores a color.
@@ -44,7 +44,7 @@ pub struct BloomRules {
     /// Reach writes `min(4 x, 8) / 32`.
     pub stored_most: Option<f32>,
     /// The three colors fall with the size of the picture above 1280 x 720
-    /// ([`resolution_scale`]).
+    /// (`resolution_scale`).
     pub scaled_by_resolution: bool,
 }
 
