@@ -4,20 +4,13 @@
 //! outlines extruded by `height`; a sector's `sink` is not applied **\[U\]**)
 //! and Reach / Halo 4 acoustic transitions (the portal rectangle at `center`,
 //! `half width` along `up × forward`, `half height` along `up`; the tools
-//! compute these fields, and the scenario's sound scenery resource wins over
-//! the inline block, as the engine merges resources).
+//! compute these fields; read with the scenario,
+//! [`ScenarioAcoustics::transitions`](crate::sound::structure_sound::ScenarioAcoustics::transitions)).
 
-use blam_tags::TagStruct;
-use blam_tags::game::GameId;
-
-use blam_tags::math::real_math::{cross, dot, minus as sub, plus as add, scaled as scale};
 use blam_tags::math::matrix_math::euler_basis;
-use crate::scenario::scenario_lights::elements_of;
-use blam_tags::math::real_math::unit_by_reciprocal_over_pico as normalize;
-use crate::scenario::scenario_resources::resource_references;
+use blam_tags::math::real_math::{cross, dot, minus as sub, plus as add, scaled as scale, unit_by_reciprocal_over_pico as normalize};
+
 use crate::scenario::scenario_subjects::{SubjectBlockId, SubjectElement, SubjectOrientation, SubjectRef, SubjectShape};
-use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::BackendTags;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AcousticKind {
@@ -45,7 +38,6 @@ impl AcousticKind {
             AcousticKind::WeatherDumpling => "Weather dumplings",
         }
     }
-
 }
 
 /// A volume's shape in the world.
@@ -129,46 +121,7 @@ pub fn volume_of(kind: AcousticKind, e: &SubjectElement) -> Option<AcousticVolum
         SubjectShape::Polygon { points: p, height } => VolumeShape::Prism { points: points(p), height: *height },
         _ => return None,
     };
-    Some(AcousticVolume { kind, subject: SubjectRef::element(e.source.into(), kind.block(), e.index), name: e.name.clone(), shape })
-}
-
-/// Reach / Halo 4 `acoustic transitions`: `center`, `forward`, `up`, `half
-/// width`, `half height` (tool-computed fields).
-pub fn acoustic_transitions(level: &Level, game: GameId, p: &BackendTags, warnings: &mut Vec<String>) -> Vec<AcousticTransition> {
-    // Reach, Halo 4 and Halo 2 Anniversary MP keep acoustic sectors and transitions.
-    if !matches!(game, GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp) {
-        return Vec::new();
-    }
-    let Ok(scenario) = p.read_tag("scenario", &level.scenario.path) else { return Vec::new() };
-    let read = |root: &TagStruct<'_>| -> Option<Vec<AcousticTransition>> {
-        root.field("acoustic transitions")?.as_block()?;
-        Some(
-            elements_of(root, "acoustic transitions")
-                .iter()
-                .enumerate()
-                .map(|(index, e)| AcousticTransition {
-                    index,
-                    center: e.read_point3d("center").to_array(),
-                    forward: e.read_point3d("forward").to_array(),
-                    up: e.read_point3d("up").to_array(),
-                    half_width: e.read_real("half width").unwrap_or(0.0),
-                    half_height: e.read_real("half height").unwrap_or(0.0),
-                })
-                .collect(),
-        )
-    };
-    let resource = resource_references(scenario.root(), game).into_iter().find(|(r, _)| r.group == Some(u32::from_be_bytes(*b"*sce")));
-    if let Some((r, _)) = resource {
-        match p.read_reference(&r) {
-            Ok(tag) => {
-                if let Some(found) = read(&tag.root()) {
-                    return found;
-                }
-            }
-            Err(error) => warnings.push(format!("{} {}: {error}", crate::tag_files::reference_group_name(&r), r.path)),
-        }
-    }
-    read(&scenario.root()).unwrap_or_default()
+    Some(AcousticVolume { kind, subject: SubjectRef::element(e.source, kind.block(), e.index), name: e.name.clone(), shape })
 }
 
 #[cfg(test)]
@@ -177,13 +130,13 @@ mod tests {
     use blam_tags::math::real_math::length;
 
     /// A transition's rectangle is `2·half width` by `2·half height` about
-    /// its centre, perpendicular to its forward.
+    /// its center, perpendicular to its forward.
     #[test]
     fn a_transition_spans_its_half_extents() {
         let t = AcousticTransition { index: 0, center: [1.0, 1.0, 1.0], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], half_width: 2.0, half_height: 0.5 };
         let c = t.corners();
         let len = |a: [f32; 3], b: [f32; 3]| length(sub(a, b));
         assert!((len(c[0], c[1]) - 4.0).abs() < 1e-5 && (len(c[1], c[2]) - 1.0).abs() < 1e-5);
-        assert!(c.iter().all(|p| (p[0] - 1.0).abs() < 1e-5), "in the plane through the centre normal to forward");
+        assert!(c.iter().all(|p| (p[0] - 1.0).abs() < 1e-5), "in the plane through the center normal to forward");
     }
 }

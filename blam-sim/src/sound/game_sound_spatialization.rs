@@ -40,11 +40,13 @@
 //! which a caller hands in as the distance.
 
 use blam_tags::game::GameId;
+use blam_tags::math::real_math::{cross, dot, length, lerp, minus, unit_by_reciprocal_above};
 
 use crate::sound::looping_sound_definitions::LoopingSoundDefinition;
 use crate::sound::sound_classes::SoundClass;
 use crate::sound::sound_commands::{ListenerState, VoiceSpatial};
 use crate::sound::sound_definitions::{DistanceEnvelope, DistanceParameters, SoundDefinition, SoundPlayback};
+use crate::sound::sound_rules::SoundRules;
 
 /// Where a voice's source is this step.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -193,7 +195,7 @@ pub fn placement_distance(game: GameId, base: Option<(f32, f32)>, over: Option<(
     let (mut minimum, mut maximum) = base.map_or((0.0, 0.0), |(lo, hi)| (if lo.is_finite() { lo.max(0.0) } else { 0.0 }, if hi.is_finite() { hi } else { 0.0 }));
     let mut overridden = false;
     if let Some((lower, upper)) = over {
-        let applies = positive(upper) || override_is_independent(game);
+        let applies = positive(upper) || SoundRules::of(game).override_bounds_independent;
         if applies && positive(upper) {
             maximum = upper;
             overridden = true;
@@ -207,14 +209,6 @@ pub fn placement_distance(game: GameId, base: Option<(f32, f32)>, over: Option<(
         return None;
     }
     Some(((minimum.min(maximum), maximum), overridden))
-}
-
-/// Whether `game` replaces each positive override bound independently
-/// (Halo 3 on: Ares `game_sound.cpp:3094–3151`, Reach `0x140263140`) rather
-/// than only with a positive maximum (Halo 2, not read; Halo CE has no
-/// placement override).
-fn override_is_independent(game: GameId) -> bool {
-    !matches!(game, GameId::HaloCe | GameId::Halo2)
 }
 
 /// What else shapes a voice.
@@ -405,8 +399,8 @@ const REAL_EPSILON: f32 = 0.0001;
 /// (`0x431CA0`, `0x431D10`; spatial.md).
 const H2_MINIMUM_FLOOR: f32 = 0.001;
 
-/// Below this squared length a vector has no direction.
-const DIRECTION_EPSILON_SQUARED: f32 = 1.0e-12;
+/// Below this length a vector has no direction.
+const DIRECTION_EPSILON: f32 = 1.0e-6;
 
 /// A sound's distance bounds in `game` (native.md §1): its own, else its
 /// class's default, else the override.
@@ -454,7 +448,7 @@ pub fn sound_distance_bounds(game: GameId, sound: &SoundDefinition, class: Optio
         // `game_sound.cpp:3094–3151`; Reach `0x140263140`, spatial.md: a
         // lone minimum override applies); Halo 2 takes the override only
         // when its maximum is positive.
-        let applies = (upper.is_finite() && upper > 0.0) || override_is_independent(game);
+        let applies = (upper.is_finite() && upper > 0.0) || SoundRules::of(game).override_bounds_independent;
         if applies && upper.is_finite() && upper > 0.0 {
             maximum = upper;
             maximum_source = "override";
@@ -490,9 +484,21 @@ pub fn sound_distance_bounds(game: GameId, sound: &SoundDefinition, class: Optio
 /// Each contributing sound's bounds are its own resolved bounds
 /// ([`sound_distance_bounds`], class from `class`). With no contributing
 /// sound, the tag's tool-computed `runtime distance bounds` are used when
-/// their maximum is positive; else `None`.
+/// their maximum is positive.
+///
+/// Wwise attenuates a Halo 4 / H2AMP loop by the bank's data, which this
+/// resolver does not see (native.md §2: the radius "is not a substitute for
+/// the bank's attenuation data"), so the loop's own
+/// [`LoopingSoundDefinition::maximum_radius`] only stands in where nothing
+/// else gives a positive maximum: the bounds are then `0..radius` (source
+/// `radius`). The other titles' loops hold 0 there and resolve to what they
+/// have, or `None`.
 pub fn loop_distance_bounds(game: GameId, looping: &LoopingSoundDefinition, sound: &dyn Fn(&str) -> Option<std::sync::Arc<SoundDefinition>>, class: &dyn Fn(Option<u16>) -> Option<SoundClass>) -> Option<DistanceBounds> {
-    loop_distance_bounds_with_radius(game, looping, looping.maximum_radius, sound, class)
+    let resolved = loop_summary_bounds(game, looping, sound, class);
+    if positive(looping.maximum_radius) && resolved.is_none_or(|bounds| bounds.maximum <= 0.0) {
+        return Some(DistanceBounds { minimum: 0.0, maximum: looping.maximum_radius, minimum_source: "radius", maximum_source: "radius" });
+    }
+    resolved
 }
 
 /// A Halo 4 / H2AMP loop's `maximum radius` default: the `sound_looping`
@@ -509,38 +515,8 @@ pub fn wwise_loop_maximum_radius(stored: f32) -> f32 {
     if stored.is_finite() && stored >= 0.1 { stored } else { WWISE_LOOP_DEFAULT_MAXIMUM_RADIUS }
 }
 
-/// A `sound_looping` tag's `maximum radius` (read by field name) after the
-/// H4 / H2AMP postprocess ([`wwise_loop_maximum_radius`]). `None` for
-/// every other title (they have no such field or no such rule) or a tag
-/// that does not read.
-pub fn read_loop_maximum_radius(tags: &crate::tag_files::BackendTags, path: &str) -> Option<f32> {
-    if !matches!(tags.game(), GameId::Halo4 | GameId::Halo2Amp) {
-        return None;
-    }
-    let tag = tags.read_tag_shared("sound_looping", path).ok()?;
-    let stored = crate::sound::sound_definitions::number(&tag.root(), "maximum radius").unwrap_or(0.0);
-    Some(wwise_loop_maximum_radius(stored))
-}
-
-/// [`loop_distance_bounds`] with a Halo 4 / H2AMP loop's postprocessed
-/// `maximum radius` ([`read_loop_maximum_radius`]). Wwise attenuates those
-/// loops by the bank's data, which this resolver does not see (native.md
-/// §2: the radius "is not a substitute for the bank's attenuation data"),
-/// so the radius only stands in where nothing else resolves: when no
-/// contributing sound and no tool-computed `runtime distance bounds` give
-/// a positive maximum, the bounds are `0..radius` (source `radius`).
-/// Ignored for other titles.
-pub fn loop_distance_bounds_with_radius(game: GameId, looping: &LoopingSoundDefinition, maximum_radius: Option<f32>, sound: &dyn Fn(&str) -> Option<std::sync::Arc<SoundDefinition>>, class: &dyn Fn(Option<u16>) -> Option<SoundClass>) -> Option<DistanceBounds> {
-    let radius = maximum_radius.filter(|_| matches!(game, GameId::Halo4 | GameId::Halo2Amp)).map(wwise_loop_maximum_radius);
-    let resolved = loop_summary_bounds(game, looping, sound, class);
-    match (resolved, radius) {
-        (Some(bounds), _) if bounds.maximum > 0.0 => Some(bounds),
-        (_, Some(radius)) => Some(DistanceBounds { minimum: 0.0, maximum: radius, minimum_source: "radius", maximum_source: "radius" }),
-        (resolved, None) => resolved,
-    }
-}
-
-/// [`loop_distance_bounds`]'s body.
+/// The bounds [`loop_distance_bounds`] finds in the loop's sounds or its
+/// `runtime distance bounds`.
 fn loop_summary_bounds(game: GameId, looping: &LoopingSoundDefinition, sound: &dyn Fn(&str) -> Option<std::sync::Arc<SoundDefinition>>, class: &dyn Fn(Option<u16>) -> Option<SoundClass>) -> Option<DistanceBounds> {
     let mut minimum = f32::MAX;
     let mut maximum = 0.001_f32;
@@ -602,7 +578,7 @@ fn loop_summary_bounds(game: GameId, looping: &LoopingSoundDefinition, sound: &d
 /// buffer keeps the value it had, here the fresh buffer's defaults
 /// [`DS3D_DEFAULT_MINIMUM_DISTANCE`] / [`DS3D_DEFAULT_MAXIMUM_DISTANCE`]
 /// (`C3dObject::C3dObject` `0x180014D98`). A reused DirectSound channel
-/// would keep the previous voice's value instead; that is not modelled.
+/// would keep the previous voice's value instead; that is not modeled.
 /// The Reach family gives `1` when no maximum resolved (Reach's empty
 /// envelope `0x14026E320`); Halo 2 / H3 / ODST run their primitive on
 /// whatever resolved, as the engine does.
@@ -764,7 +740,7 @@ pub fn cone_gain(game: GameId, playback: &crate::sound::sound_definitions::Sound
         // DirectSound's cosine: the listener seen from the source against
         // the cone orientation (`SubtractVector(listener, source)`,
         // `DotProduct` / `MagnitudeVector`). At the source: no cone.
-        let toward_listener = sub(listener_position, emitter.position);
+        let toward_listener = minus(listener_position, emitter.position);
         let magnitude = length(toward_listener);
         let Some(forward) = normalized(emitter.forward) else {
             return 1.0;
@@ -784,7 +760,7 @@ pub fn cone_gain(game: GameId, playback: &crate::sound::sound_definitions::Sound
     let Some(forward) = normalized(emitter.forward) else {
         return 1.0;
     };
-    let Some(toward_listener) = normalized(sub(listener_position, emitter.position)) else {
+    let Some(toward_listener) = normalized(minus(listener_position, emitter.position)) else {
         return 1.0;
     };
     let angle = dot(forward, toward_listener).clamp(-1.0, 1.0).acos();
@@ -843,7 +819,7 @@ pub fn doppler_cents(game: GameId, listener: &ListenerState, emitter: &Emitter, 
         let cents = 1200.0 * ratio.log2();
         return if cents.is_finite() { cents } else { 0.0 };
     }
-    let Some(u) = normalized(sub(emitter.position, listener.position)) else {
+    let Some(u) = normalized(minus(emitter.position, listener.position)) else {
         return 0.0;
     };
     let listener_speed = dot(u, finite3(listener.velocity));
@@ -970,7 +946,7 @@ pub fn spatialize_selected(game: GameId, sound: &SoundDefinition, class: Option<
     // H2AMP listener setter `0x1413ed450`, ray input `0x14139ae00`:
     // `distance / (a3 · listener[+36])`; Halo 4's ray input `0x14139D750`
     // is the same code [traced: 2026-12-18]).
-    let distance = if matches!(game, GameId::Halo4 | GameId::Halo2Amp) { crate::sound::sound_commands::listener_ray_distance(distance, listener.scale) } else { distance };
+    let distance = if SoundRules::of(game).wwise { crate::sound::sound_commands::listener_ray_distance(distance, listener.scale) } else { distance };
     let class_nonspatial = class.is_some_and(|c| c.nonspatial);
     // CE allocates stereo to the 2D channels even for an absolute source
     // (tag test 0x882FA0, 0x8875E0). It still tests the source's distance.
@@ -991,7 +967,7 @@ pub fn spatialize_selected(game: GameId, sound: &SoundDefinition, class: Option<
     // Halo 2 to Halo 4 interpolate the class's `gain bounds` with the
     // sound's scale gain modifiers ([`scaled_class_gain_db`]).
     let (class_gain_db, scale_gain_db) = match (inputs.scale, class) {
-        (Some(scale), Some(c)) if class_gain_bounds_scale(game) => (scaled_class_gain_db(sound, c, scale), 0.0),
+        (Some(scale), Some(c)) if SoundRules::of(game).class_gain_bounds => (scaled_class_gain_db(sound, c, scale), 0.0),
         _ => (class_gain_db, scale_gain_db),
     };
     let point_of_view_db = if inputs.first_person {
@@ -1025,11 +1001,9 @@ pub fn spatialize_selected(game: GameId, sound: &SoundDefinition, class: Option<
             distance_gain_with(game, distance, &bounds, &playback.envelope, inputs.invert_rolloff && is_reach_family(game))
         };
         let cone = if spatialized { cone_gain(game, &playback, emitter, listener.position) } else { 1.0 };
-        let audible = match game {
-            // An unresolved maximum attenuates nothing there (see `distance_gain`).
-            GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 if bounds.maximum <= 0.0 => true,
-            _ => distance <= bounds.maximum,
-        };
+        // In the Reach family an unresolved maximum attenuates nothing (see
+        // `distance_gain`).
+        let audible = (is_reach_family(game) && bounds.maximum <= 0.0) || distance <= bounds.maximum;
         // The `3d` bit gates Doppler (Ares `sound_manager.cpp:3779–3791`).
         let doppler = if three_d { doppler_cents(game, listener, emitter, class) } else { 0.0 };
         // Halo 2 / ODST invert the whole product, unclamped (H2
@@ -1273,8 +1247,8 @@ pub fn dsound_doppler_ratio(listener_position: [f32; 3], listener_velocity: [f32
     if doppler_factor.is_nan() || doppler_factor <= 0.0 || (listener_velocity == [0.0; 3] && source_velocity == [0.0; 3]) {
         return 1.0;
     }
-    let offset = sub(source_position, listener_position);
-    let radial = if offset == [0.0; 3] { 0.0 } else { dot(offset, sub(source_velocity, listener_velocity)) / length(offset) };
+    let offset = minus(source_position, listener_position);
+    let radial = if offset == [0.0; 3] { 0.0 } else { dot(offset, minus(source_velocity, listener_velocity)) / length(offset) };
     let scaled = f64::from(radial) * f64::from(distance_factor) * 1000.0 * f64::from(doppler_factor);
     let scaled = scaled.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
     if !scaled.is_finite() {
@@ -1483,9 +1457,9 @@ pub fn dsound_pan_gains_iter(listener_local: [f32; 3], channel_mask: u32) -> imp
 /// direction is forward.
 pub fn listener_direction(listener: &ListenerState, position: [f32; 3]) -> ([f32; 3], f32) {
     let (forward, left, up) = listener_basis(listener);
-    let relative = sub(finite3(position), finite3(listener.position));
+    let relative = minus(finite3(position), finite3(listener.position));
     let distance = length(relative);
-    if !distance.is_finite() || distance * distance < DIRECTION_EPSILON_SQUARED {
+    if !distance.is_finite() || distance < DIRECTION_EPSILON {
         return ([1.0, 0.0, 0.0], 0.0);
     }
     let direction = [dot(relative, forward) / distance, dot(relative, left) / distance, dot(relative, up) / distance];
@@ -1560,14 +1534,10 @@ fn listener_basis(listener: &ListenerState) -> ([f32; 3], [f32; 3], [f32; 3]) {
 
 /// Whether `game` resolves bounds the Reach way.
 pub(crate) fn is_reach_family(game: GameId) -> bool {
-    matches!(game, GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5)
-}
-
-/// Whether `game` brackets a sound's scale gain with its class's `gain
-/// bounds` ([`scaled_class_gain_db`]): Halo 2, Halo 3, ODST, Reach and
-/// Halo 4.
-pub(crate) fn class_gain_bounds_scale(game: GameId) -> bool {
-    matches!(game, GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4)
+    match game {
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst => false,
+        GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => true,
+    }
 }
 
 /// The scale gain of `sound` of `class` at `scale`, dB, as Reach's
@@ -1625,10 +1595,6 @@ pub fn gain_to_decibels(gain: f32) -> f32 {
     }
 }
 
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
-
 fn finite_or_zero(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
@@ -1637,30 +1603,9 @@ fn finite3(v: [f32; 3]) -> [f32; 3] {
     [finite_or_zero(v[0]), finite_or_zero(v[1]), finite_or_zero(v[2])]
 }
 
-fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-fn length(a: [f32; 3]) -> f32 {
-    dot(a, a).sqrt()
-}
-
 /// `a / |a|`, or `None` for a (near) zero or non-finite vector.
 fn normalized(a: [f32; 3]) -> Option<[f32; 3]> {
-    let squared = dot(a, a);
-    if !squared.is_finite() || squared < DIRECTION_EPSILON_SQUARED {
-        return None;
-    }
-    let inverse = 1.0 / squared.sqrt();
-    Some([a[0] * inverse, a[1] * inverse, a[2] * inverse])
+    if length(a).is_finite() { unit_by_reciprocal_above(a, DIRECTION_EPSILON) } else { None }
 }
 
 #[cfg(test)]
@@ -1985,7 +1930,7 @@ mod tests {
             details: vec![LoopDetail { sound: Some("detail".into()), ..LoopDetail::default() }],
             remastered: None,
             wwise: false,
-            maximum_radius: None,
+            maximum_radius: 0.0,
             notes: Vec::new(),
         };
         let b = loop_distance_bounds(GameId::HaloReach, &looping, &lookup, &no_class).expect("bounds");
@@ -2470,23 +2415,20 @@ mod tests {
             details: Vec::new(),
             remastered: None,
             wwise: true,
-            maximum_radius: None,
+            maximum_radius: 0.0,
             notes: Vec::new(),
         };
         let none = |_: &str| -> Option<Arc<SoundDefinition>> { None };
         let no_class = |_: Option<u16>| -> Option<SoundClass> { None };
-        let b = loop_distance_bounds_with_radius(GameId::Halo4, &empty, Some(0.0), &none, &no_class).expect("the radius stands in");
-        assert_eq!((b.minimum, b.maximum, b.maximum_source), (0.0, 7.0, "radius"));
-        let b = loop_distance_bounds_with_radius(GameId::Halo2Amp, &empty, Some(12.0), &none, &no_class).expect("radius");
-        assert_eq!(b.maximum, 12.0);
-        // Runtime bounds win over the radius; other titles ignore it.
-        let bounded = LoopingSoundDefinition { distance_bounds: (1.0, 30.0), ..empty.clone() };
-        assert_eq!(loop_distance_bounds_with_radius(GameId::Halo4, &bounded, Some(0.0), &none, &no_class).map(|b| b.maximum), Some(30.0));
-        assert!(loop_distance_bounds_with_radius(GameId::HaloReach, &empty, Some(5.0), &none, &no_class).is_none());
-        assert!(loop_distance_bounds(GameId::Halo4, &empty, &none, &no_class).is_none());
-        // The general resolver takes the definition's postprocessed radius
-        // (native.md §2: every H4 / H2AMP loop, not only sound scenery).
-        let radius = LoopingSoundDefinition { maximum_radius: Some(wwise_loop_maximum_radius(0.05)), ..empty };
-        assert_eq!(loop_distance_bounds(GameId::Halo4, &radius, &none, &no_class).map(|b| b.maximum), Some(7.0));
+        // Nothing resolves: the radius stands in, in both Wwise titles.
+        let radius = LoopingSoundDefinition { maximum_radius: 12.0, ..empty.clone() };
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            let b = loop_distance_bounds(game, &radius, &none, &no_class).expect("the radius stands in");
+            assert_eq!((b.minimum, b.maximum, b.maximum_source), (0.0, 12.0, "radius"));
+        }
+        // Runtime bounds win over it; a loop without a radius has none.
+        let bounded = LoopingSoundDefinition { distance_bounds: (1.0, 30.0), ..radius };
+        assert_eq!(loop_distance_bounds(GameId::Halo4, &bounded, &none, &no_class).map(|b| b.maximum), Some(30.0));
+        assert!(loop_distance_bounds(GameId::HaloReach, &empty, &none, &no_class).is_none());
     }
 }

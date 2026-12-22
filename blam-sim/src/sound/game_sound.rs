@@ -1,10 +1,10 @@
 //! Ares `sound/game_sound`: the sounds objects make that are not their
-//! `lsnd` attachments — animation cues, effect sound parts and loops,
-//! device transitions, unit and vehicle sounds, footsteps — read from tags
+//! `lsnd` attachments (animation cues, effect sound parts and loops,
+//! device transitions, unit and vehicle sounds, footsteps), read from tags
 //! into producer tables, and turned into impulses when their trigger fires
 //! (spec §5.2, §5.3).
 //!
-//! **Animation cues** ([`read_animation_sounds`]). Each graph of the
+//! **Animation cues** ([`AnimationSounds`]). Each graph of the
 //! `parent animation graph` chain supplies the clips whose names no nearer
 //! graph holds (`inherited-audio.md`); a cue keeps the supplying graph and
 //! its graph-local clip index, and resolves its reference slot in the table
@@ -31,33 +31,43 @@
 //! before advancing (Sapien `0x58d000`); Halo 2 on take the half-open
 //! interval `[from, to)` (`animation-sync.md`).
 //!
-//! **Effects** ([`read_effect_sounds`]). An event's `snd!` parts are
+//! **Effects** ([`effect_sounds`]). An event's `snd!` parts are
 //! one-shots at the event's delay; `lsnd` loop slots (Halo 2 / 3 / ODST:
 //! the root `looping sound`, Reach on: the `looping sounds` block) are held
 //! for the effect's life (`effect-producers.md`). Nested `effe` parts are
-//! expanded for preparation with cycle, depth and expansion guards
-//! ([`expand_effect_sounds`]); a nested row carries the chain of effects
-//! above it in [`EffectSound::via`] and plays only when the simulation
-//! creates that child (Halo 3 and ODST's part switch spawns none,
-//! `effect-producers.md`).
+//! followed for preparation with cycle, depth and count guards; a nested
+//! row carries the chain of effects above it in [`EffectSound::via`] and
+//! plays only when the simulation creates that child (from Halo 2 to Reach
+//! the part switch spawns none,
+//! [`EffectRules::parts_play_effects`](crate::effects::effect_rules::EffectRules::parts_play_effects)).
+//! Which parts run is the simulation's to say; a row names its part by the
+//! effect's own numbers.
 //!
-//! **Devices** ([`read_device_sounds`]): the `device` struct's seven
-//! transition references, each a sound or an effect (`device-edges.md`).
+//! **Devices** ([`DeviceSounds`]): the `device` struct's seven transition
+//! references, each a sound or an effect (`device-edges.md`).
 //!
 //! Producers without a simulation behind them (solver contacts, seats, AI)
 //! report `InputUnavailable` (spec §5.2). Nothing here edits a tag.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use blam_tags::TagStruct;
 use blam_tags::game::GameId;
+use blam_tags::{TagLoadError, TagName, TagSkim, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
 
+use crate::effects::effects::definition::{EffectDefinition, EffectPartKind};
 use crate::game::world_clock::{TickTime, cue_crossings};
+use crate::objects::object_lighting_flags::Sweetener;
+use crate::sound::sound_classes::SoundTables;
+use crate::sound::sound_combiners::{CombinerPick, combiner_impulse_pick, read_sound_combiner};
 use crate::sound::sound_commands::{Piece, PieceKind, SilenceReason};
-use crate::sound::sound_definitions::SoundDefinition;
+use crate::sound::sound_definitions::{SoundDefinition, missing_tag};
 use crate::sound::sound_permutations::{DrawStage, PermutationHistory, PromotionChoice, PromotionState, SelectionRequest, SoundRandom, choose_permutation, sound_skip_fraction, sound_skipped};
-use crate::tag_files::{BackendTags, normalize_tag_path};
+use crate::sound::sound_rules::SoundRules;
+use crate::sound::sound_scene::labeled_note;
+use crate::tag_files::Tags;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
 const SOUND: [u8; 4] = *b"snd!";
 const SOUND_LOOPING: [u8; 4] = *b"lsnd";
@@ -69,7 +79,8 @@ const MAX_GRAPH_CHAIN: usize = 32;
 /// One sound cue in an animation (`sound events` / imported `frms` rows).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnimationSoundCue {
-    /// The graph that supplies the clip (the nearest graph can shadow a name).
+    /// The graph that supplies the clip (the nearest graph can shadow a
+    /// name), as a [`TagName`] spells it.
     pub graph: String,
     /// The clip's index in that graph, and its name.
     pub animation: u16,
@@ -97,14 +108,17 @@ pub struct AnimationSoundCue {
     pub footstep: bool,
 }
 
-/// Every sound cue of a graph and its inherited graphs, per animation name.
+/// Every sound cue of a graph and its inherited graphs, per animation name,
+/// with Reach's and Halo 4's imported events applied in a derived copy. Asked
+/// for on the nearest graph (Halo CE: its `model_animations`). Made without
+/// the clips' data. Halo CE to H2AMP.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AnimationSounds {
     pub cues: Vec<AnimationSoundCue>,
     pub notes: Vec<String>,
     /// The animations' effect cues (`effect events`), shaped as sound cues
     /// with the `effect` tag in `sound`; their sounds come from the effect
-    /// producer ([`read_effect_sounds`]).
+    /// producer ([`effect_sounds`]).
     pub effect_cues: Vec<AnimationSoundCue>,
     /// Every named clip of the chain a nearer graph does not shadow, with
     /// its length: what a host needs to play one through its cues (the
@@ -326,32 +340,20 @@ fn flag_is(flag: &str, name: &str) -> bool {
 
 // ---- small tag readers ----
 
-/// The elements of block `block` of `s` (none when absent).
-fn elements<'a>(s: &TagStruct<'a>, block: &str) -> Vec<TagStruct<'a>> {
-    s.field(block).and_then(|f| f.as_block()).map(|b| (0..b.len()).filter_map(|i| b.element(i)).collect()).unwrap_or_default()
-}
-
-/// `s` when it has a field `name`, else the first struct inside it (at most
-/// `depth` levels down) that does: a graph keeps its tables at the root
-/// (Halo CE), under `resources` (Halo 2) or under `definitions` (Halo 3 on).
-fn holder<'a>(s: TagStruct<'a>, name: &str, depth: usize) -> Option<TagStruct<'a>> {
-    if s.field(name).is_some() {
-        return Some(s);
-    }
-    if depth == 0 {
-        return None;
-    }
-    s.fields().filter_map(|f| f.as_struct()).find_map(|inner| holder(inner, name, depth - 1))
-}
-
 /// A string id (Halo 2 on) or a fixed string (Halo CE), empty read as none.
 fn read_name(s: &TagStruct<'_>, field: &str) -> Option<String> {
-    s.read_string_id(field).or_else(|| s.read_string(field)).filter(|n| !n.is_empty())
+    Some(s.string_id(field)).filter(|name| !name.is_empty()).map(str::to_owned)
 }
 
 /// An integer field as `i32` (a block index reads `-1` when absent).
 fn read_i32(s: &TagStruct<'_>, field: &str) -> Option<i32> {
     s.read_int_any(field).and_then(|v| i32::try_from(v).ok())
+}
+
+/// Whether `option` of the flags field `field` is set. An explanation of the
+/// same name can stand before the flags.
+fn flag_set(s: &TagStruct<'_>, field: &str, option: &str) -> bool {
+    s.fields().filter(|f| f.clean_name() == field).filter_map(|f| f.flag(option)).any(|flag| flag.is_set())
 }
 
 /// The set flags' names as editors show them (markup stripped).
@@ -369,11 +371,11 @@ fn strip_extension(path: &str, extension: &str) -> String {
 
 /// The reference `field` of `s` when it names a tag of `group`.
 fn reference_of(s: &TagStruct<'_>, field: &str, group: [u8; 4], extension: &str) -> Option<String> {
-    s.read_tag_ref_with_group(field).filter(|(g, path)| g.to_be_bytes() == group && !path.is_empty()).map(|(_, path)| strip_extension(&path, extension))
+    s.reference(field).filter(|tag| tag.group.to_be_bytes() == group).map(|tag| strip_extension(tag.name, extension))
 }
 
 fn same_path(a: &str, b: &str) -> bool {
-    normalize_tag_path(a) == normalize_tag_path(b)
+    TagName::new(a) == TagName::new(b)
 }
 
 // ---- animation cues ----
@@ -414,18 +416,20 @@ pub const COMBINER_CUE_PREFIX: &str = "sound_combiner ";
 pub const MODEL_NOT_LOADED: &str = "model index required, model not loaded";
 
 fn reference_rows(table: &TagStruct<'_>, block: &str, field: &str, group: [u8; 4], extension: &str) -> Vec<ReferenceRow> {
-    elements(table, block)
+    table
+        .elements(block)
         .iter()
         .map(|row| {
             let mut flags = flag_names(row, "flags");
-            if let Some(model) = row.read_tag_ref_path("model").filter(|p| !p.is_empty()) {
+            let model = row.reference("model").map(|model| model.name);
+            if let Some(model) = model {
                 flags.push(format!("model {model}"));
             }
-            if let Some(variant) = row.read_string_id("variant") {
+            if let Some(variant) = read_name(row, "variant") {
                 flags.push(format!("variant {variant}"));
             }
             let required = row.field("internal_flags").is_some_and(|f| f.flag_names().any(|(_, n)| blam_tags::option_display_name(n).trim().eq_ignore_ascii_case("model_index_required")));
-            let model_required = required.then(|| row.read_tag_ref_path("model").filter(|p| !p.is_empty()).map(|p| strip_extension(&p, "model")));
+            let model_required = required.then(|| model.map(|path| strip_extension(path, "model")));
             let combiner = (group == SOUND).then(|| reference_of(row, field, *b"scmb", "sound_combiner")).flatten();
             ReferenceRow { path: reference_of(row, field, group, extension), flags, model_required, combiner }
         })
@@ -441,10 +445,9 @@ fn reference_rows(table: &TagStruct<'_>, block: &str, field: &str, group: [u8; 4
 /// marker it resolves in world space) stays unresolved, with a note on
 /// `graph`. Other titles keep their `scmb` rows unresolved (Reach's kit has
 /// the group; its path was not traced).
-fn resolve_reference_combiners(tags: &BackendTags, graph: &str, rows: &mut [ReferenceRow], notes: &mut Vec<String>) {
-    use crate::sound::sound_combiners::{CombinerPick, combiner_impulse_pick, has_sound_combiners, read_sound_combiner};
-    if !has_sound_combiners(tags.game()) {
-        return;
+fn resolve_reference_combiners(tags: &Tags, graph: &str, rows: &mut [ReferenceRow], notes: &mut Vec<String>) -> Result<(), TagLoadError> {
+    if !tags.rules().sound.combiners {
+        return Ok(());
     }
     for (slot, row) in rows.iter_mut().enumerate() {
         let Some(combiner) = row.combiner.clone() else { continue };
@@ -464,21 +467,19 @@ fn resolve_reference_combiners(tags: &BackendTags, graph: &str, rows: &mut [Refe
                 CombinerPick::NoEntries => notes.push(format!("{what} has no entries; the object impulse (0x14020D230) posts nothing")),
                 CombinerPick::FirstEntryNone => notes.push(format!("{what}: its first entry names no loaded sound; the object impulse (0x14020D230) posts nothing")),
             },
-            Err(error) => notes.push(format!("{what}: {error}")),
+            Err(error) => notes.push(format!("{}; {what} posts nothing", missing_tag("sound_combiner", &combiner, error)?)),
         }
     }
+    Ok(())
 }
 
 /// Give [`MODEL_NOT_LOADED`] to each row that requires its model when the
 /// model is not a tag of the store (Halo 4 / H2AMP; the flag exists in no
 /// other title's layout).
-fn mark_unloaded_models(tags: &BackendTags, rows: &mut [ReferenceRow]) {
+fn mark_unloaded_models(tags: &Tags, rows: &mut [ReferenceRow]) {
     for row in rows {
         let Some(model) = &row.model_required else { continue };
-        let loaded = model.as_deref().is_some_and(|path| {
-            let name = blam_tags::tag_files::TagFileName::new(u32::from_be_bytes(*b"hlmt"), "model", path.replace('/', "\\"));
-            blam_tags::tag_files::TagFilesBackend::tag_file_exists(&**tags.backend(), &name)
-        });
+        let loaded = model.as_deref().is_some_and(|path| tags.exists((b"hlmt", path)));
         if !loaded && !row.flags.iter().any(|f| f == MODEL_NOT_LOADED) {
             row.flags.push(MODEL_NOT_LOADED.to_owned());
         }
@@ -577,7 +578,8 @@ fn foot_of(event: &TagStruct<'_>) -> Option<&'static str> {
 }
 
 fn graph_event_rows(holder: &TagStruct<'_>, block: &str, reference: &str) -> Vec<AnimationEventRow> {
-    elements(holder, block)
+    holder
+        .elements(block)
         .iter()
         .map(|row| AnimationEventRow { frame: read_i32(row, "frame").unwrap_or(0), reference: read_i32(row, reference).unwrap_or(-1), marker: read_name(row, "marker name") })
         .collect()
@@ -591,7 +593,7 @@ fn graph_events(animation: &TagStruct<'_>) -> Option<AnimationEvents> {
     } else {
         animation.field("shared animation data").and_then(|f| f.as_block()).and_then(|b| b.element(0))?
     };
-    let feet = elements(&holder, "frame events").iter().filter_map(|e| foot_of(e).map(|foot| FootKey { frame: read_i32(e, "frame").unwrap_or(0), foot })).collect();
+    let feet = holder.elements("frame events").iter().filter_map(|e| foot_of(e).map(|foot| FootKey { frame: read_i32(e, "frame").unwrap_or(0), foot })).collect();
     Some(AnimationEvents { sounds: graph_event_rows(&holder, "sound events", "sound"), effects: graph_event_rows(&holder, "effect events", "effect"), feet })
 }
 
@@ -624,7 +626,8 @@ impl ImportedAnimation {
 
 /// An imported animation's `sound events` / `effect events` rows.
 fn imported_event_rows(animation: &TagStruct<'_>, block: &str, reference: &str) -> Vec<ImportedEventRow> {
-    elements(animation, block)
+    animation
+        .elements(block)
         .iter()
         .map(|row| ImportedEventRow {
             frame_event: read_i32(row, "frame event").unwrap_or(-1),
@@ -645,11 +648,13 @@ struct ImportedEvents {
 
 impl ImportedEvents {
     fn read(root: &TagStruct<'_>) -> Self {
-        let animations = elements(root, "frame events")
+        let animations = root
+            .elements("frame events")
             .iter()
             .map(|e| ImportedAnimation {
                 name: read_name(e, "animation name").unwrap_or_default(),
-                anchors: elements(e, "animation events")
+                anchors: e
+                    .elements("animation events")
                     .iter()
                     .map(|a| ImportedAnchor { frame: read_i32(a, "frame").unwrap_or(0), frame_offset: read_i32(a, "frame offset").unwrap_or(0), foot: foot_of(a) })
                     .collect(),
@@ -777,75 +782,95 @@ fn emit_feet(key: &ClipKey<'_>, feet: &[FootKey], problems: &mut RowProblems, ou
 }
 
 /// The `parent animation graph` a graph names.
-fn parent_graph(root: TagStruct<'_>) -> Option<String> {
-    let owner = holder(root, "parent animation graph", 2)?;
-    reference_of(&owner, "parent animation graph", *b"jmad", "model_animation_graph")
+fn parent_graph(root: &TagStruct<'_>) -> Option<String> {
+    reference_of(&root.holder_of("parent animation graph")?, "parent animation graph", *b"jmad", "model_animation_graph")
 }
 
-/// Read an animation graph's sound cues (and its inherited graphs'), with
-/// Reach / H4 imported events applied in a derived copy (never editing the
-/// graph).
-pub fn read_animation_sounds(tags: &BackendTags, graph: &str) -> AnimationSounds {
-    let mut out = AnimationSounds::default();
-    if tags.game() == GameId::HaloCe {
-        read_halo1_animation_sounds(tags, &strip_extension(graph, "model_animations"), &mut out);
-        return out;
+impl RuntimeTag for AnimationSounds {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, (): &()) -> Result<Self, TagLoadError> {
+        let own = cx.own_skim()?;
+        let path = cx.key().name.as_str();
+        let mut out = AnimationSounds::default();
+        if cx.game() == Some(GameId::HaloCe) {
+            read_halo1_animation_sounds(path, &own.root(), &mut out);
+            return Ok(out);
+        }
+        // A clip name a nearer graph holds shadows the same name above it.
+        let mut shadowed: HashSet<String> = HashSet::new();
+        for (path, graph) in graph_chain(cx, path, own, &mut out.notes)? {
+            let names = read_graph_cues(cx, &path, &graph.root(), &shadowed, &mut out)?;
+            shadowed.extend(names);
+        }
+        Ok(out)
     }
-    // The chain, nearest first (`model_animations::load_graph_chain`'s
-    // order; a parent that does not read ends it).
-    let mut chain = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut next = Some(strip_extension(graph, "model_animation_graph"));
-    while let Some(path) = next.take() {
-        if !seen.insert(normalize_tag_path(&path)) {
-            out.notes.push(format!("{path}: the parent animation graph chain loops; stopped there"));
+
+    fn heap_bytes(&self) -> usize {
+        let cues = |cues: &Vec<AnimationSoundCue>| cues.capacity() * size_of::<AnimationSoundCue>() + cues.iter().map(|cue| cue.graph.capacity() + cue.animation_name.capacity() + cue.sound.capacity()).sum::<usize>();
+        cues(&self.cues) + cues(&self.effect_cues) + self.clips.capacity() * size_of::<AnimationClip>() + self.clips.iter().map(|clip| clip.graph.capacity() + clip.name.capacity()).sum::<usize>()
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
+}
+
+/// The graph `own` at `path` and the graphs it inherits from, nearest first,
+/// with their names. A parent that does not read ends the chain.
+fn graph_chain(tags: &Tags, path: &str, own: TagSkim, notes: &mut Vec<String>) -> Result<Vec<(String, TagSkim)>, TagLoadError> {
+    let mut seen: HashSet<TagName> = HashSet::from([TagName::new(path)]);
+    let mut next = parent_graph(&own.root());
+    let mut chain = vec![(path.to_owned(), own)];
+    while let Some(parent) = next.take() {
+        let name = TagName::new(&parent);
+        if !seen.insert(name.clone()) {
+            notes.push(format!("{parent}: the parent animation graph chain loops; stopped there"));
             break;
         }
         if chain.len() >= MAX_GRAPH_CHAIN {
-            out.notes.push(format!("{path}: more than {MAX_GRAPH_CHAIN} graphs in the parent chain; stopped there"));
+            notes.push(format!("{parent}: more than {MAX_GRAPH_CHAIN} graphs in the parent chain; stopped there"));
             break;
         }
-        match tags.read_tag_shared("model_animation_graph", &path) {
-            Ok(tag) => {
-                next = parent_graph(tag.root());
-                chain.push((path, tag));
+        match tags.skim((b"jmad", parent.as_str())) {
+            Ok(graph) => {
+                next = parent_graph(&graph.root());
+                chain.push((name.as_str().to_owned(), graph));
             }
-            Err(error) => {
-                out.notes.push(format!("model_animation_graph {path}: {error}"));
-                break;
-            }
+            Err(error) => notes.push(missing_tag("model_animation_graph", &parent, error)?),
         }
     }
-    // A clip name a nearer graph holds shadows the same name above it.
-    let mut shadowed: HashSet<String> = HashSet::new();
-    for (path, tag) in &chain {
-        let names = read_graph_cues(tags, path, tag.root(), &shadowed, &mut out);
-        shadowed.extend(names);
-    }
-    out
+    Ok(chain)
 }
 
 /// One graph's cues for the clips `shadowed` does not hide; returns the
 /// clip names it holds.
-fn read_graph_cues(tags: &BackendTags, path: &str, root: TagStruct<'_>, shadowed: &HashSet<String>, out: &mut AnimationSounds) -> Vec<String> {
-    let Some(animations) = holder(root, "animations", 2).map(|h| elements(&h, "animations")) else {
+///
+/// A graph keeps its tables at the root (Halo CE), under `resources` (Halo 2)
+/// or under `definitions` (Halo 3 on).
+fn read_graph_cues(tags: &Tags, path: &str, root: &TagStruct<'_>, shadowed: &HashSet<String>, out: &mut AnimationSounds) -> Result<Vec<String>, TagLoadError> {
+    let Some(animations) = root.holder_of("animations").map(|h| h.elements("animations")) else {
         out.notes.push(format!("{path}: no animations block"));
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let tables = holder(root, "sound references", 2);
+    let tables = root.holder_of("sound references");
     let mut sound_table = tables.map(|t| reference_rows(&t, "sound references", "sound", SOUND, "sound")).unwrap_or_default();
     let mut effect_table = tables.map(|t| reference_rows(&t, "effect references", "effect", EFFECT, "effect")).unwrap_or_default();
 
     // Reach on: the imported list replaces the tables and the matching
     // animations' rows (`native.md` §4).
-    let import_ref = holder(root, "imported events", 2).and_then(|h| reference_of(&h, "imported events", *b"frms", "frame_event_list"));
-    let import = import_ref.and_then(|frms| match tags.read_tag_shared("frame_event_list", &frms) {
-        Ok(tag) => Some(ImportedEvents::read(&tag.root())),
-        Err(error) => {
-            out.notes.push(format!("{path}: imported events {frms}: {error}; the graph's own rows are used"));
-            None
-        }
-    });
+    let import_ref = root.holder_of("imported events").and_then(|h| reference_of(&h, "imported events", *b"frms", "frame_event_list"));
+    let import = match import_ref {
+        Some(frms) => match tags.skim((b"frms", frms.as_str())) {
+            Ok(tag) => Some(ImportedEvents::read(&tag.root())),
+            Err(error) => {
+                out.notes.push(format!("{}; {path} keeps its own event rows", missing_tag("frame_event_list", &frms, error)?));
+                None
+            }
+        },
+        None => None,
+    };
     if let Some(import) = &import {
         sound_table.clone_from(&import.sounds);
         effect_table.clone_from(&import.effects);
@@ -858,7 +883,7 @@ fn read_graph_cues(tags: &BackendTags, path: &str, root: TagStruct<'_>, shadowed
 
     mark_unloaded_models(tags, &mut sound_table);
     mark_unloaded_models(tags, &mut effect_table);
-    resolve_reference_combiners(tags, path, &mut sound_table, &mut out.notes);
+    resolve_reference_combiners(tags, path, &mut sound_table, &mut out.notes)?;
     let mut problems = RowProblems::default();
     let mut legacy_under_import = 0usize;
     let mut names = Vec::new();
@@ -899,24 +924,16 @@ fn read_graph_cues(tags: &BackendTags, path: &str, root: TagStruct<'_>, shadowed
         ));
     }
     problems.report(path, &mut out.notes);
-    names
+    Ok(names)
 }
 
 /// Halo CE: `model_animations`' `sound references`, each animation's
 /// `sound` at `sound frame index`, and its two foot frame bytes (both zero:
 /// none; equal: the left one, `footfalls.md`).
-fn read_halo1_animation_sounds(tags: &BackendTags, path: &str, out: &mut AnimationSounds) {
-    let tag = match tags.read_tag_shared("model_animations", path) {
-        Ok(tag) => tag,
-        Err(error) => {
-            out.notes.push(format!("model_animations {path}: {error}"));
-            return;
-        }
-    };
-    let root = tag.root();
-    let table = reference_rows(&root, "sound references", "sound", SOUND, "sound");
+fn read_halo1_animation_sounds(path: &str, root: &TagStruct<'_>, out: &mut AnimationSounds) {
+    let table = reference_rows(root, "sound references", "sound", SOUND, "sound");
     let mut problems = RowProblems::default();
-    for (index, animation) in elements(&root, "animations").iter().enumerate() {
+    for (index, animation) in root.elements("animations").iter().enumerate() {
         let Ok(index) = u16::try_from(index) else { break };
         let name = read_name(animation, "name").unwrap_or_default();
         if !name.is_empty() {
@@ -971,79 +988,12 @@ pub fn cue_occurrences(cues: &[&AnimationSoundCue], from_frame: f32, to_frame: f
 
 // ---- footsteps ----
 
-/// Halo CE's material types, the order its `material_effects` `materials`
-/// rows are indexed by (`shader` / `model_collision_geometry` `material
-/// type`).
-const HALO1_MATERIAL_TYPES: [&str; 33] = [
-    "dirt",
-    "sand",
-    "stone",
-    "snow",
-    "wood",
-    "metal (hollow)",
-    "metal (thin)",
-    "metal (thick)",
-    "rubber",
-    "glass",
-    "force field",
-    "grunt",
-    "hunter armor",
-    "hunter skin",
-    "elite",
-    "jackal",
-    "jackal energy shield",
-    "engineer skin",
-    "engineer force field",
-    "flood combat form",
-    "flood carrier form",
-    "cyborg armor",
-    "cyborg energy shield",
-    "human armor",
-    "human skin",
-    "sentinel",
-    "monitor",
-    "plastic",
-    "water",
-    "leaves",
-    "elite energy shield",
-    "ice",
-    "hunter shield",
-];
-
-/// The footstep material choices of a game: Halo CE's material types, or
-/// the global materials' names (`globals\globals` `materials`). Empty when
-/// the globals do not read.
-pub fn footstep_materials(tags: &BackendTags, game: GameId) -> Vec<String> {
-    if game == GameId::HaloCe {
-        return HALO1_MATERIAL_TYPES.iter().map(|m| (*m).to_owned()).collect();
-    }
-    global_materials(tags).into_iter().map(|m| m.name).collect()
-}
-
-/// ODST: the global material `material`'s rain substitute, its `footsteps
-/// in rain material name` ("When it's raining, use this as the footstep
-/// material"; footfalls.md "ODST": concrete 104 names wet concrete 247).
-/// `None` for the other titles (no such field), a material with none, or a
-/// name no `materials` row has (an unavailable override keeps the
-/// material).
-pub fn rain_footstep_material(tags: &BackendTags, material: &str) -> Option<String> {
-    if tags.game() != GameId::Halo3Odst {
-        return None;
-    }
-    let globals = tags.read_tag_shared("globals", "globals\\globals").ok()?;
-    let owner = holder(globals.root(), "materials", 1)?;
-    let rows = elements(&owner, "materials");
-    let row = rows.iter().find(|m| read_name(m, "name").is_some_and(|n| n.eq_ignore_ascii_case(material)))?;
-    let rain = read_name(row, "footsteps in rain material name")?;
-    rows.iter().any(|m| read_name(m, "name").is_some_and(|n| n.eq_ignore_ascii_case(&rain))).then_some(rain)
-}
-
-/// A `globals` `materials` row.
-#[derive(Debug, Clone)]
+/// A `globals` `materials` row, for the sweeteners a footstep takes from it.
+/// Its footstep table is [`SoundTables::materials`]'s.
+#[derive(Debug, Clone, PartialEq)]
 struct GlobalMaterial {
     name: String,
     parent: Option<String>,
-    material_effects: Option<String>,
     /// Its `sweeteners`: `sound sweetener (small|medium|large)` and
     /// `effect sweetener (small|medium|large)` (Halo 2 on), by size.
     sound_sweeteners: [Option<String>; 3],
@@ -1051,77 +1001,58 @@ struct GlobalMaterial {
     /// Its `sweetener inheritance flags` `sound_small|medium|large` and
     /// `effect_small|medium|large`, by size: a set flag keeps the parent's
     /// sweetener of that kind and size from being inherited
-    /// ([`material_sweetener`]).
+    /// ([`material_sweetener`]). The `globals` load step walks from the root
+    /// materials down (Halo 2 `halo2_tag_test` `0x4BFB00`, 14 slots, flags
+    /// `+296`; Halo 3 MCC `tool` `0x1407FC700`, 17 slots, flags `+0x150`;
+    /// ODST `0x1403D5790`; Reach 360 `0x830B9DB8`; Halo 4 360 `0x82E93A70`;
+    /// H2AMP `0x14010B840`, flags `+392`). Before that it copies a
+    /// material's own sweeteners into its empty melee slots, which no
+    /// footstep reads.
     sound_sweeteners_not_inherited: [bool; 3],
     effect_sweeteners_not_inherited: [bool; 3],
 }
 
-fn global_materials(tags: &BackendTags) -> Vec<GlobalMaterial> {
-    let Ok(globals) = tags.read_tag_shared("globals", "globals\\globals") else { return Vec::new() };
-    let Some(owner) = holder(globals.root(), "materials", 1) else { return Vec::new() };
-    elements(&owner, "materials")
-        .iter()
-        .filter_map(|m| {
-            let sweeteners = m.field("sweeteners").and_then(|f| f.as_struct());
+/// The globals' `materials`, in tag order. Asked for on the `globals` tag.
+#[derive(Debug, Default, PartialEq)]
+struct GlobalMaterials(Vec<GlobalMaterial>);
+
+impl RuntimeTag for GlobalMaterials {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, (): &()) -> Result<Self, TagLoadError> {
+        const SIZES: [&str; 3] = ["small", "medium", "large"];
+        let globals = cx.own()?;
+        let read = |material: &TagStruct<'_>| {
+            let sweeteners = material.field("sweeteners").and_then(|f| f.as_struct());
             let sweetener = |kind: &str, size: &str| -> Option<String> {
-                let s = sweeteners.as_ref()?;
-                let name = format!("{kind} sweetener ({size})");
-                let (group, path) = s.read_tag_ref_with_group(&name).filter(|(_, p)| !p.is_empty())?;
-                Some(match group.to_be_bytes() {
-                    SOUND => strip_extension(&path, "sound"),
-                    EFFECT => strip_extension(&path, "effect"),
-                    _ => path,
+                let tag = sweeteners.as_ref()?.reference(&format!("{kind} sweetener ({size})"))?;
+                Some(match tag.group.to_be_bytes() {
+                    SOUND => strip_extension(tag.name, "sound"),
+                    EFFECT => strip_extension(tag.name, "effect"),
+                    _ => tag.name.to_owned(),
                 })
             };
-            let sizes = |kind: &str| [sweetener(kind, "small"), sweetener(kind, "medium"), sweetener(kind, "large")];
-            let not_inherited = |kind: &str| ["small", "medium", "large"].map(|size| sweeteners.as_ref().is_some_and(|s| crate::sound::sound_definitions::flag(s, "sweetener inheritance flags", &format!("{kind}_{size}"))));
+            let not_inherited = |kind: &str, size: &str| sweeteners.as_ref().is_some_and(|s| flag_set(s, "sweetener inheritance flags", &format!("{kind}_{size}")));
             Some(GlobalMaterial {
-                name: read_name(m, "name")?,
-                parent: read_name(m, "parent name"),
-                material_effects: reference_of(m, "material effects", *b"foot", "material_effects"),
-                sound_sweeteners: sizes("sound"),
-                effect_sweeteners: sizes("effect"),
-                sound_sweeteners_not_inherited: not_inherited("sound"),
-                effect_sweeteners_not_inherited: not_inherited("effect"),
+                name: read_name(material, "name")?,
+                parent: read_name(material, "parent name"),
+                sound_sweeteners: SIZES.map(|size| sweetener("sound", size)),
+                effect_sweeteners: SIZES.map(|size| sweetener("effect", size)),
+                sound_sweeteners_not_inherited: SIZES.map(|size| not_inherited("sound", size)),
+                effect_sweeteners_not_inherited: SIZES.map(|size| not_inherited("effect", size)),
             })
-        })
-        .collect()
-}
-
-/// Halo 2's one remastered-only sound legacy mode still plays: the sound
-/// `globals\globals` `custom references[1]` names (`halo2_tag_test`
-/// `0x450F10` rejects a `play only in remastered mode` sound in legacy mode
-/// unless its index equals `0x4D1A50`'s; that helper returns the cached
-/// index `dword_10054A8`, set at map init `0x4D1BB0`, else the tag index at
-/// `+12` of element 1 of the 16-byte block at globals `+236`, `custom
-/// references`, when the block has more than one element). The path
-/// without its extension; `None` for every other game, a block of fewer
-/// than two rows, or a row naming no sound.
-pub fn halo2_legacy_exempt_sound(tags: &BackendTags) -> Option<String> {
-    if tags.game() != GameId::Halo2 {
-        return None;
+        };
+        Ok(GlobalMaterials(globals.root().elements("materials").iter().filter_map(read).collect()))
     }
-    let globals = tags.read_tag_shared("globals", "globals\\globals").ok()?;
-    let owner = holder(globals.root(), "custom references", 1)?;
-    legacy_exempt_row(&elements(&owner, "custom references"))
-}
 
-/// The exempt sound of a `custom references` block ([`halo2_legacy_exempt_sound`]):
-/// row 1's `custom reference` when there are two or more rows and it names
-/// a sound.
-fn legacy_exempt_row(rows: &[TagStruct<'_>]) -> Option<String> {
-    if rows.len() <= 1 {
-        return None;
+    fn heap_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<GlobalMaterial>()
     }
-    reference_of(&rows[1], "custom reference", SOUND, "sound")
-}
 
-/// The walk footstep sound for global material `material`, through the
-/// game's `globals` (see [`footstep_sound_in`]). `None` when anything on the
-/// way is missing; Halo CE keeps its footsteps on the biped (`footsteps`),
-/// so it needs [`footstep_sound_in`].
-pub fn footstep_sound(tags: &BackendTags, material: &str, game: GameId) -> Option<String> {
-    footstep_sound_in(tags, None, material, 0, game)
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
 }
 
 /// What a footstep lookup found (`footfalls.md` #10). A missing row or an
@@ -1179,18 +1110,6 @@ impl FootstepOutcome {
     }
 }
 
-/// The footstep sound for `material` and material-effect `action` (0 walk,
-/// 1 run, … — the `effects` block's element order) from `material_effects`
-/// (the object's `material effects` / Halo CE biped `footsteps` tag), or,
-/// when `None`, the global material's own `material effects`. Only `snd!`
-/// primaries are returned; [`footstep_outcome`] says why there is none.
-pub fn footstep_sound_in(tags: &BackendTags, material_effects: Option<&str>, material: &str, action: usize, game: GameId) -> Option<String> {
-    match footstep_outcome(tags, material_effects, material, action, game) {
-        FootstepOutcome::Sound(s) => Some(s),
-        _ => None,
-    }
-}
-
 /// The material-effect action a foot contact requests (`footfalls.md`
 /// "Gait"; the `effects` block's element index): 0 walk, 1 run, 6 sprint.
 ///
@@ -1232,87 +1151,26 @@ pub fn footstep_action(game: GameId, speed: f32, sprinting: bool, ce_run: bool) 
     if sprinting && game != GameId::Halo3 { SPRINT } else { RUN }
 }
 
-/// The typed footstep lookup behind [`footstep_sound_in`].
-///
-/// Halo CE indexes the `materials` rows by material type. Halo 2 on find
-/// the `sounds` row named `material`, then each `parent name` above it
-/// (`footfalls.md`'s parent walk); a matched row with an empty primary is
-/// silent, not a reason to look further (`footfalls.md` #9).
-///
-/// The tables searched ([`footstep_tables`]): the explicit one
-/// (`material_effects`, the walker's own). Halo 2 searches it alone, and
-/// without one makes no footstep **[traced: a foot contact
-/// (`halo2_tag_test` `0x8B0B60` → `0x8B22F0`) runs only for a biped whose
-/// `material effects` is set, and goes through `0x61E280`, which hands
-/// `0x61DA20` the object material `NONE` (`word_E82AB4` = `0xFFFF`), so
-/// the object-material fallback after an explicit miss (`0x61D7D0`,
-/// h2-world.md "Surface and object lookup") finds no material
-/// (`0x5E87D0` answers `NONE` with none) and no row]**. The other titles
-/// keep their traced rule: the explicit table alone, else the chain's
-/// first. The action fallbacks (`13 → 14`, `20 → 19 → 16 → 15`, `17 →
-/// 15`) are contact-only and not applied.
-pub fn footstep_outcome(tags: &BackendTags, material_effects: Option<&str>, material: &str, action: usize, game: GameId) -> FootstepOutcome {
-    footstep_lookup(tags, material_effects, material, action, game).0
-}
-
-/// [`footstep_outcome`] and the table its row came from (else the first
-/// table searched), for [`footstep_parts`] to read the row's other slots
-/// from the same table.
-fn footstep_lookup(tags: &BackendTags, material_effects: Option<&str>, material: &str, action: usize, game: GameId) -> (FootstepOutcome, Option<String>) {
-    if game == GameId::HaloCe {
-        return (halo1_footstep_outcome(tags, material_effects, material, action), None);
-    }
-    let materials = global_materials(tags);
-    // The material, then its parents (guarded against a loop).
-    let chain = material_chain(&materials, material);
-    let tables = footstep_tables(material_effects, &chain, &materials, game);
-    if tables.is_empty() {
-        let outcome = if materials.is_empty() && material_effects.is_none() { FootstepOutcome::MissingTag("globals\\globals".to_owned()) } else { FootstepOutcome::NoRow };
-        return (outcome, None);
-    }
-    let names: Vec<&str> = if chain.is_empty() { vec![material] } else { chain.iter().map(|m| m.name.as_str()).collect() };
-    for foot in &tables {
-        let Ok(tag) = tags.read_tag_shared("material_effects", foot) else { return (FootstepOutcome::MissingTag(foot.clone()), Some(foot.clone())) };
-        let Some(effect) = elements(&tag.root(), "effects").into_iter().nth(action) else { continue };
-        let rows = elements(&effect, "sounds");
-        for name in &names {
-            if let Some(row) = rows.iter().find(|r| read_name(r, "material name").is_some_and(|n| n.eq_ignore_ascii_case(name))) {
-                return (primary_outcome(row, "tag (effect or sound)"), Some(foot.clone()));
-            }
-        }
-    }
-    (FootstepOutcome::NoRow, tables.first().cloned())
-}
-
 /// Halo CE's footstep: the biped's `footsteps` table, its `materials` row
 /// by material type.
-fn halo1_footstep_outcome(tags: &BackendTags, material_effects: Option<&str>, material: &str, action: usize) -> FootstepOutcome {
+fn halo1_footstep_outcome(tags: &Tags, material_effects: Option<&TagReference>, material: &str, action: usize, tables: &SoundTables) -> FootstepOutcome {
     let Some(foot) = material_effects else { return FootstepOutcome::MissingTag("the biped's footsteps".to_owned()) };
-    let Some(index) = HALO1_MATERIAL_TYPES.iter().position(|m| m.eq_ignore_ascii_case(material)) else { return FootstepOutcome::NoRow };
-    let path = strip_extension(foot, "material_effects");
-    let Ok(tag) = tags.read_tag_shared("material_effects", &path) else { return FootstepOutcome::MissingTag(path) };
-    let Some(effect) = elements(&tag.root(), "effects").into_iter().nth(action) else { return FootstepOutcome::NoRow };
-    let Some(row) = elements(&effect, "materials").into_iter().nth(index) else { return FootstepOutcome::NoRow };
+    let Some(index) = tables.materials.iter().position(|m| m.name.eq_ignore_ascii_case(material)) else { return FootstepOutcome::NoRow };
+    let Ok(tag) = tags.tag(foot) else { return FootstepOutcome::MissingTag(foot.path.clone()) };
+    let effects = tag.root().elements("effects");
+    let Some(row) = effects.get(action).and_then(|effect| effect.elements("materials").into_iter().nth(index)) else { return FootstepOutcome::NoRow };
     primary_outcome(&row, "sound")
 }
 
-/// The material effects table a Halo 2-on footstep searches
-/// ([`footstep_outcome`]): the explicit one; without it, none in Halo 2,
-/// the chain's first in the other titles.
-fn footstep_tables(material_effects: Option<&str>, chain: &[&GlobalMaterial], materials: &[GlobalMaterial], game: GameId) -> Vec<String> {
-    let mut tables: Vec<String> = material_effects.map(|foot| strip_extension(foot, "material_effects")).into_iter().collect();
-    if tables.is_empty() && game != GameId::Halo2 {
-        tables.extend(footstep_table_path(None, chain, materials));
-    }
-    tables
+/// The first row of `rows` that one of `names` names, the names nearest
+/// first.
+fn named_row<'r, 'a>(rows: &'r [TagStruct<'a>], names: &[&str]) -> Option<&'r TagStruct<'a>> {
+    names.iter().find_map(|name| rows.iter().find(|row| row.string_id("material name").eq_ignore_ascii_case(name)))
 }
 
 /// A matched footstep row's primary reference, typed.
 fn primary_outcome(row: &TagStruct<'_>, field: &str) -> FootstepOutcome {
-    match row.read_tag_ref_with_group(field) {
-        Some((group, path)) if !path.is_empty() => primary_kind(group.to_be_bytes(), &path),
-        _ => FootstepOutcome::EmptyPrimary,
-    }
+    row.reference(field).map_or(FootstepOutcome::EmptyPrimary, |tag| primary_kind(tag.group.to_be_bytes(), tag.name))
 }
 
 /// A non-empty primary by its group: a sound plays, an effect runs, and
@@ -1343,65 +1201,91 @@ pub struct FootstepPart {
     pub tag: String,
 }
 
-/// Every slot a foot contact submits for `material` and `action`, and the
-/// typed outcome of the sound block's primary (for diagnostics).
+/// Every slot a foot contact submits for `material` and `action` (0 walk, 1
+/// run, ...: the `effects` block's element order), and the typed outcome of
+/// the sound block's primary (for diagnostics).
 ///
-/// **Halo 2 on** (footfalls.md; H4 `0x14050D920` / `0x14050E340`; H2 to
-/// H2AMP share the layout): the `effects[action]` row of the material
-/// effects holds a `sounds` and an `effects` block; the row matching the
-/// material (or, failing it, a parent material, [`footstep_outcome`]'s
-/// walk) gives three sound slots — primary, sweetener, secondary — and
-/// three effect slots likewise. The sweetener slot is filled only when the
+/// **The table.** `material_effects` is the walker's own: the object's
+/// `material effects`, Halo CE's biped `footsteps`. Halo 2 searches it alone,
+/// and without one makes no footstep **\[traced: a foot contact
+/// (`halo2_tag_test` `0x8B0B60` → `0x8B22F0`) runs only for a biped whose
+/// `material effects` is set, and goes through `0x61E280`, which hands
+/// `0x61DA20` the object material `NONE` (`word_E82AB4` = `0xFFFF`), so
+/// the object-material fallback after an explicit miss (`0x61D7D0`,
+/// h2-world.md "Surface and object lookup") finds no material
+/// (`0x5E87D0` answers `NONE` with none) and no row\]**. The later titles
+/// search the explicit table alone too; without one, the global material's
+/// ([`SoundTables::materials`]).
+///
+/// **The row.** Halo CE indexes the `materials` rows by material type and has
+/// one slot, the row's sound. Halo 2 on find the row named `material`, then
+/// each `parent name` above it (`footfalls.md`'s parent walk); a matched row
+/// with an empty primary is silent, not a reason to look further
+/// (`footfalls.md` #9). The action fallbacks (`13 → 14`, `20 → 19 → 16 →
+/// 15`, `17 → 15`) are contact-only and not applied.
+///
+/// **The slots, Halo 2 on** (footfalls.md; H4 `0x14050D920` / `0x14050E340`;
+/// H2 to H2AMP share the layout): the `effects[action]` row of the material
+/// effects holds a `sounds` and an `effects` block; the row of each that
+/// matches gives three sound slots (primary, sweetener, secondary) and three
+/// effect slots likewise. The sweetener slot is filled only when the
 /// row's `sweetener mode` is `sweetener enabled` and the object has a
 /// sweetener size: the global material's `sound sweetener` / `effect
-/// sweetener` of that size, after the `globals` postprocess's inheritance
-/// (`material_sweetener`: Halo 2, Halo 3, ODST, Reach, Halo 4 and H2AMP
-/// honor the `sweetener inheritance flags` \[traced:
-/// `sweetener_inheritance_flags_apply`\]). Each slot is submitted on its own: a `NONE` slot is skipped
-/// and the others still play (no early exit). A sound slot that names an
-/// effect or a looping sound is not played by the sound post (H4 hands it
-/// over as a tag index unrerouted; whether the post rejects it was not
-/// confirmed): it is left out here. An effect slot naming a non-effect is
-/// left out likewise.
+/// sweetener` of that size, after the `globals` load step's inheritance
+/// ([`SoundRules::sweetener_inheritance`]). Each slot is submitted on its
+/// own: a `NONE` slot is skipped and the others still play (no early exit).
+/// A sound slot that names an effect or a looping sound is not played by the
+/// sound post (H4 hands it over as a tag index unrerouted; whether the post
+/// rejects it was not confirmed): it is left out here. An effect slot naming
+/// a non-effect is left out likewise.
 ///
-/// **Halo CE** has one slot: [`footstep_outcome`]'s sound.
-///
-/// `sweetener_size`: 0 small, 1 medium, 2 large (the object's `sweetener
-/// size` as the object postprocess leaves it; `None`: no sweetener. Halo
-/// 3, ODST, Reach, Halo 4 and H2AMP read `default` as medium, and Halo 2's
-/// enum has no `default`: `sound_scene`'s `sweetener_size`, traced).
-pub fn footstep_parts(tags: &BackendTags, material_effects: Option<&str>, material: &str, action: usize, game: GameId, sweetener_size: Option<usize>) -> (Vec<FootstepPart>, FootstepOutcome) {
-    let (outcome, table) = footstep_lookup(tags, material_effects, material, action, game);
+/// `sweetener`: the object's `sweetener size`. `Default` is medium where the
+/// object load step makes it so ([`SoundRules::default_sweetener_medium`]),
+/// else no sweetener.
+pub fn footstep_parts(tags: &Tags, material_effects: Option<&TagReference>, material: &str, action: usize, tables: &SoundTables, sweetener: Sweetener) -> (Vec<FootstepPart>, FootstepOutcome) {
+    let game = tables.classes.game;
     if game == GameId::HaloCe {
+        let outcome = halo1_footstep_outcome(tags, material_effects, material, action, tables);
         let parts = outcome.sound().map(|s| vec![FootstepPart { slot: 0, effect: false, tag: s.to_owned() }]).unwrap_or_default();
         return (parts, outcome);
     }
-    let materials = global_materials(tags);
-    let chain = material_chain(&materials, material);
-    // The table the sound row came from ([`footstep_outcome`]).
-    let Some(foot) = table else { return (Vec::new(), outcome) };
-    let Ok(tag) = tags.read_tag_shared("material_effects", &foot) else { return (Vec::new(), outcome) };
-    let Some(row) = elements(&tag.root(), "effects").into_iter().nth(action) else { return (Vec::new(), outcome) };
+    let materials = tags.runtime::<GlobalMaterials>(("globals", "globals\\globals"), &()).unwrap_or_default();
+    let of_material = || tables.materials.iter().find(|m| m.name.eq_ignore_ascii_case(material)).and_then(|m| m.effects.as_ref());
+    let table = material_effects.or_else(|| if game == GameId::Halo2 { None } else { of_material() });
+    let Some(table) = table else {
+        let outcome = if materials.0.is_empty() { FootstepOutcome::MissingTag("globals\\globals".to_owned()) } else { FootstepOutcome::NoRow };
+        return (Vec::new(), outcome);
+    };
+    let Ok(tag) = tags.tag(table) else { return (Vec::new(), FootstepOutcome::MissingTag(table.path.clone())) };
+    let effects = tag.root().elements("effects");
+    let Some(row) = effects.get(action) else { return (Vec::new(), FootstepOutcome::NoRow) };
+
+    let rules = SoundRules::of(game);
+    let size = match sweetener {
+        Sweetener::Small => Some(0),
+        Sweetener::Medium => Some(1),
+        Sweetener::Large => Some(2),
+        Sweetener::Default => rules.default_sweetener_medium.then_some(1),
+    };
+    // The material, then its parents.
+    let chain = material_chain(&materials.0, material);
     let names: Vec<&str> = if chain.is_empty() { vec![material] } else { chain.iter().map(|m| m.name.as_str()).collect() };
+    let mut outcome = FootstepOutcome::NoRow;
     let mut parts = Vec::new();
     for (block, effect) in [("sounds", false), ("effects", true)] {
-        let rows = elements(&row, block);
-        let Some(matched) = names.iter().find_map(|name| rows.iter().find(|r| read_name(r, "material name").is_some_and(|n| n.eq_ignore_ascii_case(name)))) else { continue };
-        let wanted = if effect { EFFECT } else { SOUND };
-        let typed = |field: &str| -> Option<String> {
-            let (group, path) = matched.read_tag_ref_with_group(field).filter(|(_, p)| !p.is_empty())?;
-            (group.to_be_bytes() == wanted).then(|| strip_extension(&path, if effect { "effect" } else { "sound" }))
-        };
-        let sweetener = if sweetener_enabled(matched) {
-            sweetener_size.and_then(|size| material_sweetener(&chain, effect, size, sweetener_inheritance_flags_apply(game)))
-        } else {
-            None
-        };
-        for (slot, tag) in [(0u8, typed("tag (effect or sound)")), (1, sweetener), (2, typed("secondary tag (effect or sound)"))] {
-            if let Some(tag) = tag {
-                parts.push(FootstepPart { slot, effect, tag });
-            }
+        let rows = row.elements(block);
+        let Some(matched) = named_row(&rows, &names) else { continue };
+        if !effect {
+            outcome = primary_outcome(matched, "tag (effect or sound)");
         }
+        let (group, extension) = if effect { (EFFECT, "effect") } else { (SOUND, "sound") };
+        let sweetener = if sweetener_enabled(matched) { size.and_then(|size| material_sweetener(&chain, effect, size, rules.sweetener_inheritance)) } else { None };
+        let slots = [
+            (0u8, reference_of(matched, "tag (effect or sound)", group, extension)),
+            (1, sweetener),
+            (2, reference_of(matched, "secondary tag (effect or sound)", group, extension)),
+        ];
+        parts.extend(slots.into_iter().filter_map(|(slot, tag)| Some(FootstepPart { slot, effect, tag: tag? })));
     }
     (parts, outcome)
 }
@@ -1409,44 +1293,6 @@ pub fn footstep_parts(tags: &BackendTags, material_effects: Option<&str>, materi
 /// A row's `sweetener mode` is `sweetener enabled` (by option name).
 fn sweetener_enabled(row: &TagStruct<'_>) -> bool {
     row.field("sweetener mode").is_some_and(|f| f.enum_is("sweetener enabled"))
-}
-
-/// Whether `game`'s `globals` postprocess honors the materials'
-/// `sweetener inheritance flags`: Reach (360 `recursive_material_inherit`
-/// `0x830B9DB8`), Halo 4 (360 `recursive_material_inherit` `0x82E93A70`,
-/// from `game_globals_postprocess_materials` `0x82E93518`), and H2AMP
-/// **\[traced: `halo2a_tag_test` `0x14010B840` (`recursive_material_inherit`:
-/// called with the root `NONE` by `0x14010B290`, from the `globals`
-/// postprocess `0x140109D90`) recurses from the roots down and, for each
-/// of the 17 slots `k` of a material with a parent, copies the parent's
-/// reference only when bit `k` of the material's `sweetener inheritance
-/// flags` (material `+392`) is clear and its own slot is empty; the
-/// footstep reads slot `size` (sounds) or `8 + size` (effects):
-/// `0x14050A2D0`, material `+132 + 16·size` / `+260 + 16·size`\]**. Before
-/// that loop H2AMP also fills a material's own empty `sound sweetener
-/// (melee small|melee|melee large)` from its `sound sweetener
-/// (small|medium|large)` and its `effect sweetener (melee)` from its
-/// `effect sweetener (medium)`, each unless that slot's flag is set; no
-/// footstep reads those slots.
-///
-/// Halo 2, Halo 3 and ODST resolve it the same way at tag load \[traced:
-/// the `matg` postprocess fills each material's parent index, then walks
-/// the materials from the roots down, and for each slot `k` copies the
-/// parent's reference into the child when the child's `sweetener
-/// inheritance flags` bit `k` is clear, the parent's slot is set and the
-/// child's is empty. Halo 3 MCC `tool` `0x1407FC3B0` → `0x1407FC700` (17
-/// slots from material `+0x40`, flags `+0x150`); ODST `atlas_tag_test`
-/// `0x1403D46F0` → `0x1403D53F0` → `0x1403D5790` (the same); Halo 2
-/// `halo2_tag_test` `0x4BEEF0` → `0x4BFB00` (14 slots from material
-/// `+72`, flags `+296`)\]. Before that loop the walk copies a child's
-/// medium sweeteners into its empty melee slots (Halo 3 and ODST also the
-/// small and large into the melee small and large), which no footstep
-/// slot reads. The kit tags leave those slots empty because the game fills
-/// them: the Halo 3 cache build reads the result (360
-/// `material_effect_find_effects` `0x82C22480` reads the surface
-/// material's own slots).
-fn sweetener_inheritance_flags_apply(game: GameId) -> bool {
-    matches!(game, GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp)
 }
 
 /// The sweetener of kind `effect` (else sound) and size `size` that the
@@ -1497,47 +1343,58 @@ fn material_chain<'m>(materials: &'m [GlobalMaterial], material: &str) -> Vec<&'
     chain
 }
 
-/// The material effects tag a Halo 2-on footstep reads: the object's, else
-/// the first global material of the chain that names one.
-fn footstep_table_path(material_effects: Option<&str>, chain: &[&GlobalMaterial], materials: &[GlobalMaterial]) -> Option<String> {
-    match material_effects {
-        Some(foot) => Some(strip_extension(foot, "material_effects")),
-        None => chain.iter().find_map(|m| m.material_effects.clone()).filter(|_| !materials.is_empty()),
-    }
-}
-
 // ---- effects ----
 
 /// One sound an effect can make: an event's sound part (`snd!`) or a looping
 /// sound (`lsnd`) it holds while alive.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectSound {
-    /// The effect tag that holds the part (a nested effect's own path).
-    pub effect: String,
-    /// The event; for a loop slot the event it is bound to (`bind scale to
+    /// The effect that holds the part (a nested effect's own).
+    pub effect: TagReference,
+    /// The event's number in the tag, as
+    /// [`crate::effects::effect_step_events::StepEventKind::EffectStarted`]
+    /// names it; for a loop slot the event it is bound to (`bind scale to
     /// event`), `u16::MAX` when unbound.
     pub event: u16,
-    /// The part; for a loop slot its ordinal.
+    /// The part's number in the event's `parts`; for a loop slot its
+    /// ordinal.
     pub part: u16,
-    pub sound: String,
+    pub sound: TagReference,
     /// `sound_looping` held for the effect's life (a loop slot), rather than
     /// a one-shot `sound`.
     pub looping: bool,
     /// The marker or location it plays at.
-    pub location: Option<String>,
+    pub location: Option<Arc<str>>,
     /// Seconds after the event starts (for a nested effect's sound, plus the
     /// delays of the events above it that create the child).
     pub delay_s: (f32, f32),
     /// The effects above this one, root first; empty for the root effect's
     /// own sounds. A nested row plays only when the simulation creates that
     /// child.
-    pub via: Vec<String>,
+    pub via: Arc<[TagReference]>,
     /// A one-shot part dispatched detached, in world space: it plays where
-    /// its location was when it fired and stays there while the owner moves
-    /// (h2amp-emp.md #3: H2AMP's part bit 1, the kit's `offset origin away
-    /// from geometry (lights)`, sends the request down the world-space path
-    /// `0x14020d460` instead of the attached `0x140208ed0`; flipping only
-    /// that bit reversed the routing; see [`effect_part_world_space`]).
+    /// its location was when it fired and stays there while the owner moves.
+    /// The definition's `EffectPart::detached`: `never attached to object`,
+    /// and from Halo 3 on `offset origin away from geometry (lights)`.
+    ///
+    /// - Halo 4: the effect part loop `0x14037BCC0` passes
+    ///   `event_generate_part` (`0x14037A7B0`) a "detached" argument that is
+    ///   the part's `never attached to object` (`0x14037C27F`) and is set
+    ///   after the lights offset (`0x14037C308`); with it, or with no
+    ///   object, the `snd!` part takes the world post (`0x14037BC04`), else
+    ///   the object's emitter or the object impulse (`0x14037BB3E` to
+    ///   `0x14037BBFD`). H2AMP `0x140377950` has the same branch
+    ///   (`0x140378CCF` to `0x140378D9D`; h2amp-emp.md #3: the world path
+    ///   `0x14020D460` instead of the attached `0x140208ED0`, and flipping
+    ///   only that bit reversed the routing).
+    /// - Reach: `event_generate_parts` (360 `0x82EB4108`; MCC
+    ///   `0x140375B30`) and `event_generate_part` (360 `0x82EB4FB8`; MCC
+    ///   `0x140374BC0`), which sends the part to
+    ///   `unattached_impulse_sound_new` (`0x1401FAD40`), else to
+    ///   `object_impulse_sound_new` (`0x1401F5BC0`).
+    /// - Halo 3 and ODST: Halo 3 360 `0x829F4460` to `0x829F4E18`, MCC
+    ///   `0x180153E34` to `0x180154288`; ODST `0x140499AF0` to
+    ///   `0x140498D90` (`0x1404BB8F0` unattached, else `0x1404B7840`).
     pub world_space: bool,
     /// Whether the part's `A scales values` and `B scales values` take
     /// `type-specific scale`: a one-shot part's request scale is then the
@@ -1549,114 +1406,142 @@ pub struct EffectSound {
     pub type_scales: [bool; 2],
 }
 
-/// Whether an effect part with `flags` (option names) is dispatched in
-/// world space for `game`.
-///
-/// - Halo 4 / H2AMP: part bit 1, named `offset origin away from geometry
-///   (lights)` (h2amp-emp.md: measured on H2AMP). Traced in H4: the effect
-///   part loop `0x14037BCC0` passes `event_generate_part` (`0x14037A7B0`)
-///   a "detached" argument that is the part's `never attached to object`
-///   (`0x14037C27F`) and is set after the `offset origin away from
-///   geometry (lights)` offset (`0x14037C308`); with it, or with no object,
-///   the `snd!` part takes the world post (`0x14037BC04`), else the
-///   object's emitter or the object impulse (`0x14037BB3E` –
-///   `0x14037BBFD`). H2AMP `0x140377950` has the same branch
-///   (`0x140378CCF` – `0x140378D9D`).
-/// - Reach: the same rule (traced). `event_generate_parts` (360
-///   `0x82EB4108`; MCC `0x140375B30`) starts the detached argument as the
-///   part's `never attached to object` (`flags & 4`) and
-///   sets it after the `offset origin away from geometry (lights)`
-///   (`flags & 2`) unobstructed-point offset; `event_generate_part` (360
-///   `0x82EB4FB8`; MCC `0x140374BC0`) sends a `snd!` part with it, or with
-///   no object, to `unattached_impulse_sound_new` (`0x1401FAD40`), else to
-///   `object_impulse_sound_new` (`0x1401F5BC0`).
-/// - Halo 3 and ODST: the same rule [traced: Halo 3 360
-///   `0x829F4460` (Ares `effects.cpp` `event_generate_parts`: the
-///   detached argument starts as part flag bit 2 and is set after the bit 1
-///   unobstructed-point offset) → `0x829F4E18`; Halo 3 MCC `0x180153E34` →
-///   `event_generate_part` `0x180154288` (`snd!`: no object or detached →
-///   unattached impulse); ODST `0x140499AF0` → `0x140498D90`
-///   (`0x1404BB8F0` unattached, else `0x1404B7840`)].
-/// - Other titles with it: `never attached to object`.
-pub fn effect_part_world_space(game: GameId, flags: &[String]) -> bool {
-    let has = |name: &str| flags.iter().any(|f| f.eq_ignore_ascii_case(name));
-    has("never attached to object") || (matches!(game, GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp) && has("offset origin away from geometry (lights)"))
-}
+/// The most effects on one chain from the root.
+const EFFECT_MAX_DEPTH: usize = 8;
+/// The most nested effects one walk enters.
+const EFFECT_MAX_EXPANSIONS: usize = 256;
 
-/// A nested effect a part names.
-#[derive(Debug, Clone, PartialEq)]
-pub struct EffectChild {
-    pub event: u16,
-    pub part: u16,
-    pub effect: String,
-    /// The creating event's delay.
-    pub delay_s: (f32, f32),
-}
-
-/// What one effect tag holds before nested effects are expanded.
+/// What one effect holds by itself.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct EffectNode {
-    pub sounds: Vec<EffectSound>,
-    pub children: Vec<EffectChild>,
-    pub notes: Vec<String>,
+struct OwnSounds {
+    /// With no effects above them.
+    sounds: Vec<EffectSound>,
+    nested: Vec<NestedEffect>,
+    notes: Vec<String>,
 }
 
-/// The most effects on one chain from the root ([`expand_effect_sounds`]).
-pub const EFFECT_MAX_DEPTH: usize = 8;
-/// The most nested effects one expansion reads.
-pub const EFFECT_MAX_EXPANSIONS: usize = 256;
+/// An effect that a part of another one names.
+#[derive(Debug, Clone, PartialEq)]
+struct NestedEffect {
+    event: u16,
+    part: u16,
+    effect: TagReference,
+    /// The creating event's delay.
+    delay_s: (f32, f32),
+}
 
-/// Expand `root`'s sounds and those of the effects its parts name, depth
-/// first in authored order. A child already on its own chain is a cycle and
-/// is not entered; a chain is at most `max_depth` effects long; at most
-/// `max_expansions` children are entered in all. The same child named by two
-/// parts is entered twice (two parts create two instances). Each guard that
-/// stops an expansion leaves a note.
-pub fn expand_effect_sounds(root: &str, load: &mut dyn FnMut(&str) -> Result<EffectNode, String>, max_depth: usize, max_expansions: usize) -> (Vec<EffectSound>, Vec<String>) {
+/// `tag` without the extension some old tags write behind the name.
+fn bare_reference(tag: &TagReference, extension: &str) -> TagReference {
+    TagReference { group: tag.group, path: strip_extension(&tag.path, extension) }
+}
+
+/// The sound parts, loop slots and nested effects of `definition`. A part
+/// `disabled for debugging`, or in an event that is, has no row: the game's
+/// load step deletes them (Halo 3 / ODST MCC tool.exe `effect_validate_events`
+/// `0x140A82D60`, `effect_validate_event_parts` `0x140A82B20`; Reach's
+/// scrubber `scrub_event_parts` `0x830824A0`; the flag exists from Halo 3
+/// on): ODST `lightning_bolts_constant` parts 1 and 2, H4
+/// `storm_hologram_spawn` parts 1 and 4 make no sound. Every other condition
+/// is the running effect's to judge.
+fn own_sounds(effect: &TagReference, definition: &EffectDefinition) -> OwnSounds {
+    let mut own = OwnSounds::default();
+    for (event_index, event) in (0u16..).zip(&definition.events) {
+        let event_delay = (event.delay[0], event.delay[1]);
+        for part in event.parts.iter().filter(|part| !part.conditions.never) {
+            let tag = match &part.kind {
+                EffectPartKind::Sound(tag) => tag,
+                EffectPartKind::Effect(tag) => {
+                    own.nested.push(NestedEffect { event: event_index, part: part.index, effect: bare_reference(tag, "effect"), delay_s: event_delay });
+                    continue;
+                }
+                EffectPartKind::Particles(_)
+                | EffectPartKind::Trail(_)
+                | EffectPartKind::Volume(_)
+                | EffectPartKind::Tracer(_)
+                | EffectPartKind::Light(_)
+                | EffectPartKind::CheapLight(_)
+                | EffectPartKind::Flare(_)
+                | EffectPartKind::CheapEmitter(_)
+                | EffectPartKind::Ripple(_)
+                | EffectPartKind::ScreenEffect(_)
+                | EffectPartKind::Liquid(_)
+                | EffectPartKind::CeSystem(_)
+                | EffectPartKind::Shield(_)
+                | EffectPartKind::Camo(_)
+                | EffectPartKind::Decal(_)
+                | EffectPartKind::Projectile(_)
+                | EffectPartKind::Object(_)
+                | EffectPartKind::Other(_) => continue,
+            };
+            let looping = tag.group == Some(u32::from_be_bytes(SOUND_LOOPING));
+            let sound = bare_reference(tag, if looping { "sound_looping" } else { "sound" });
+            let place = definition.locations.get(usize::from(part.location));
+            let slot = part.loop_slot();
+            if let Some(slot) = slot
+                && place.is_none()
+            {
+                // Location NONE fails the source resolution: no loop plays
+                // (effect-producers.md #9).
+                let detail = format!("loop slot {slot} ({}) has no valid location; the game fails its source resolution and plays no loop (effect-producers.md)", sound.path);
+                own.notes.push(labeled_note(SilenceReason::MissingMarker, &detail));
+                continue;
+            }
+            own.sounds.push(EffectSound {
+                effect: effect.clone(),
+                event: if slot.is_some() && !part.bind_scale_to_event { u16::MAX } else { event_index },
+                part: slot.unwrap_or(part.index),
+                sound,
+                looping,
+                location: place.filter(|place| !place.marker.is_empty()).map(|place| Arc::<str>::from(place.marker.as_str())),
+                delay_s: if slot.is_some() { (0.0, 0.0) } else { event_delay },
+                via: Arc::default(),
+                world_space: !looping && part.detached,
+                type_scales: part.type_specific.map(|scaled| !looping && scaled),
+            });
+        }
+    }
+    own
+}
+
+/// `root`'s sounds and those of the effects its parts name, depth first in
+/// authored order. An effect already on its own chain is a cycle and is not
+/// entered; a chain is at most `max_depth` effects long; at most
+/// `max_expansions` nested effects are entered in all. The same effect named
+/// by two parts is entered twice (two parts create two instances). Each guard
+/// that stops the walk leaves a note.
+fn walk_effects(root: &TagReference, own: &mut dyn FnMut(&TagReference) -> OwnSounds, max_depth: usize, max_expansions: usize) -> (Vec<EffectSound>, Vec<String>) {
+    /// An effect to enter, the effects above it, and the delay its creating
+    /// events add.
+    struct Entered {
+        effect: TagReference,
+        via: Arc<[TagReference]>,
+        delay_s: (f32, f32),
+    }
     let mut sounds = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let mut expansions = 0usize;
-    let mut capped = false;
-    // (effect, the effects above it, the delay its creating events add)
-    let mut stack: Vec<(String, Vec<String>, (f32, f32))> = vec![(root.to_owned(), Vec::new(), (0.0, 0.0))];
-    while let Some((effect, via, offset)) = stack.pop() {
-        let node = match load(&effect) {
-            Ok(node) => node,
-            Err(error) => {
-                notes.push(format!("effect {effect}: {error}"));
-                continue;
-            }
-        };
-        notes.extend(node.notes.iter().map(|n| format!("effect {effect}: {n}")));
-        for sound in &node.sounds {
-            let mut sound = sound.clone();
-            sound.delay_s = (sound.delay_s.0 + offset.0, sound.delay_s.1 + offset.1);
-            sound.via.clone_from(&via);
-            sounds.push(sound);
-        }
-        let mut chain = via;
-        chain.push(effect.clone());
+    let mut stack = vec![Entered { effect: root.clone(), via: Arc::default(), delay_s: (0.0, 0.0) }];
+    while let Some(Entered { effect, via, delay_s: above }) = stack.pop() {
+        let held = own(&effect);
+        notes.extend(held.notes);
+        let later = |delay: (f32, f32)| (delay.0 + above.0, delay.1 + above.1);
+        sounds.extend(held.sounds.into_iter().map(|sound| EffectSound { delay_s: later(sound.delay_s), via: Arc::clone(&via), ..sound }));
+        let chain: Arc<[TagReference]> = via.iter().chain([&effect]).cloned().collect();
         let mut children = Vec::new();
-        for child in &node.children {
-            if chain.iter().any(|above| same_path(above, &child.effect)) {
-                notes.push(format!("effect {effect}: event {} part {} names {}, already above it; the cycle is not followed", child.event, child.part, child.effect));
-                continue;
+        for nested in held.nested {
+            let named = format!("effect {}: event {} part {} names {}", effect.path, nested.event, nested.part, nested.effect.path);
+            if chain.iter().any(|above| same_path(&above.path, &nested.effect.path)) {
+                notes.push(format!("{named}, already above it; the cycle is not followed"));
+            } else if chain.len() >= max_depth {
+                notes.push(format!("{named} past the nesting limit of {max_depth}; not followed"));
+            } else if expansions >= max_expansions {
+                notes.push(format!("effect {}: more than {max_expansions} nested effects; the rest are not followed", root.path));
+            } else {
+                expansions += 1;
+                children.push(Entered { effect: nested.effect, via: Arc::clone(&chain), delay_s: later(nested.delay_s) });
             }
-            if chain.len() >= max_depth {
-                notes.push(format!("effect {effect}: event {} part {} names {} past the nesting limit of {max_depth}; not followed", child.event, child.part, child.effect));
-                continue;
-            }
-            if expansions >= max_expansions {
-                if !capped {
-                    notes.push(format!("effect {root}: more than {max_expansions} nested effects; the rest are not followed"));
-                    capped = true;
-                }
-                continue;
-            }
-            expansions += 1;
-            children.push((child.effect.clone(), chain.clone(), (offset.0 + child.delay_s.0, offset.1 + child.delay_s.1)));
         }
-        // Reversed onto the stack so the first child is expanded first.
+        // Reversed onto the stack so the first child is entered first.
         stack.extend(children.into_iter().rev());
     }
     let mut seen = HashSet::new();
@@ -1664,80 +1549,11 @@ pub fn expand_effect_sounds(root: &str, load: &mut dyn FnMut(&str) -> Result<Eff
     (sounds, notes)
 }
 
-/// One effect tag's sound parts, loop slots and nested effects.
-fn read_effect_node(tags: &BackendTags, path: &str) -> Result<EffectNode, String> {
-    let tag = tags.read_tag_shared("effect", path).map_err(|e| e.to_string())?;
-    let root = tag.root();
-    let mut node = EffectNode::default();
-    let locations: Vec<Option<String>> = elements(&root, "locations").iter().map(|l| read_name(l, "marker name")).collect();
-    let location_of = |index: Option<i32>| -> Option<String> { index.and_then(|i| usize::try_from(i).ok()).and_then(|i| locations.get(i).cloned().flatten()) };
-    for (event_index, event) in elements(&root, "events").iter().enumerate() {
-        let Ok(event_index) = u16::try_from(event_index) else { break };
-        // The effect postprocess deletes events and parts marked `disabled
-        // for debugging` (Halo 3 / ODST MCC tool.exe `effect_validate_events`
-        // 0x140A82D60, `effect_validate_event_parts` 0x140A82B20; Reach's
-        // scrubber `scrub_event_parts` 0x830824A0; the flag exists from
-        // Halo 3 on): ODST `lightning_bolts_constant` parts 1 and 2, H4
-        // `storm_hologram_spawn` parts 1 and 4 make no sound.
-        if flag_names(event, "flags").iter().any(|f| f.eq_ignore_ascii_case("disabled for debugging")) {
-            node.notes.push(format!("event {event_index} is disabled for debugging (deleted by the effect postprocess)"));
-            continue;
-        }
-        let delay = event.read_real_bounds("delay bounds");
-        let delay_s = (delay.lower, delay.upper);
-        for (part_index, part) in elements(event, "parts").iter().enumerate() {
-            let Ok(part_index) = u16::try_from(part_index) else { break };
-            let part_flags = flag_names(part, "flags");
-            if part_flags.iter().any(|f| f.eq_ignore_ascii_case("disabled for debugging")) {
-                continue;
-            }
-            let Some((group, reference)) = part.read_tag_ref_with_group("type").filter(|(_, p)| !p.is_empty()) else { continue };
-            let location = location_of(read_i32(part, "location"));
-            let (looping, extension) = match group.to_be_bytes() {
-                SOUND => (false, "sound"),
-                SOUND_LOOPING => (true, "sound_looping"),
-                EFFECT => {
-                    node.children.push(EffectChild { event: event_index, part: part_index, effect: strip_extension(&reference, "effect"), delay_s });
-                    continue;
-                }
-                _ => continue,
-            };
-            node.sounds.push(EffectSound {
-                effect: path.to_owned(),
-                event: event_index,
-                part: part_index,
-                sound: strip_extension(&reference, extension),
-                looping,
-                location,
-                delay_s,
-                via: Vec::new(),
-                world_space: !looping && effect_part_world_space(tags.game(), &part_flags),
-                type_scales: ["A scales values", "B scales values"].map(|field| !looping && flag_names(part, field).iter().any(|f| f.eq_ignore_ascii_case("type-specific scale"))),
-            });
-        }
-    }
-    // Loop slots: Reach on a `looping sounds` block, Halo 2 – ODST one slot
-    // at the root.
-    let slots: Vec<TagStruct<'_>> = if root.field("looping sounds").is_some() { elements(&root, "looping sounds") } else { vec![root] };
-    for (slot, holder) in slots.iter().enumerate() {
-        let Ok(slot) = u16::try_from(slot) else { break };
-        let Some(looping) = reference_of(holder, "looping sound", SOUND_LOOPING, "sound_looping") else { continue };
-        let location_index = read_i32(holder, "location");
-        let location = location_of(location_index);
-        if location.is_none() && !location_index.and_then(|i| usize::try_from(i).ok()).is_some_and(|i| i < locations.len()) {
-            // Location NONE fails the source resolution: no loop plays
-            // (effect-producers.md #9).
-            node.notes.push(format!("MissingMarker: loop slot {slot} ({looping}) has no valid location; the game fails its source resolution and plays no loop (effect-producers.md)"));
-            continue;
-        }
-        let event = read_i32(holder, "bind scale to event").and_then(|e| u16::try_from(e).ok()).unwrap_or(u16::MAX);
-        node.sounds.push(EffectSound { effect: path.to_owned(), event, part: slot, sound: looping, looping: true, location, delay_s: (0.0, 0.0), via: Vec::new(), world_space: false, type_scales: [false; 2] });
-    }
-    Ok(node)
-}
-
-/// Every sound an effect can make, nested effects expanded with cycle and
-/// expansion guards.
+/// Every sound an effect can make: the rows of its sound parts and loop
+/// slots, also of the effects its parts name. A part that never runs has no
+/// row; which of the others run (first person, violence, medium) is judged
+/// while the effect plays. The notes say what did not read or was not
+/// followed.
 ///
 /// The effect datum's runtime bit `0x80000` (Ares `effects.h`
 /// `_effect_do_not_make_sounds_bit`, tested in the sound part arm,
@@ -1749,17 +1565,17 @@ fn read_effect_node(tags: &BackendTags, path: &str) -> Result<EffectNode, String
 /// `transition effect (generic)` with the model's `skip sounds on generic
 /// effect`. The preview simulates no damage, so no effect it runs has the
 /// bit, and nothing here reads it.
-pub fn read_effect_sounds(tags: &BackendTags, effect: &str) -> (Vec<EffectSound>, Vec<String>) {
-    let mut cache: HashMap<String, Result<EffectNode, String>> = HashMap::new();
-    let mut load = |path: &str| -> Result<EffectNode, String> { cache.entry(normalize_tag_path(path)).or_insert_with(|| read_effect_node(tags, path)).clone() };
-    let root = strip_extension(effect, "effect");
-    let (sounds, mut notes) = expand_effect_sounds(&root, &mut load, EFFECT_MAX_DEPTH, EFFECT_MAX_EXPANSIONS);
-    if matches!(tags.game(), GameId::Halo3 | GameId::Halo3Odst) && sounds.iter().any(|s| !s.via.is_empty()) {
-        notes.push(format!(
-            "effect {root}: nested effect parts are listed for preparation only; Halo 3 / ODST's part switch does not create the child (effect-producers.md)"
-        ));
+pub fn effect_sounds(effect: &TagReference, tags: &Tags) -> (Arc<[EffectSound]>, Vec<String>) {
+    let mut own = |effect: &TagReference| match tags.runtime::<EffectDefinition>(effect, &()) {
+        Ok(definition) => own_sounds(effect, &definition),
+        Err(error) => OwnSounds { notes: vec![labeled_note(SilenceReason::MissingTag, &format!("effect {}: {error}", effect.path))], ..OwnSounds::default() },
+    };
+    let root = bare_reference(effect, "effect");
+    let (sounds, mut notes) = walk_effects(&root, &mut own, EFFECT_MAX_DEPTH, EFFECT_MAX_EXPANSIONS);
+    if !tags.rules().effects.parts_play_effects && sounds.iter().any(|s| !s.via.is_empty()) {
+        notes.push(format!("effect {}: nested effect parts are listed for preparation only; the game's part switch does not create the child (effect-producers.md)", root.path));
     }
-    (sounds, notes)
+    (sounds.into(), notes)
 }
 
 // ---- devices ----
@@ -1865,57 +1681,49 @@ const DEVICE_OTHER_EDGES: [(&str, &str); 10] = [
     ("error_sound", "error"),
 ];
 
-const DEVICE_GROUPS: [&str; 3] = ["device_machine", "device_control", "device_terminal"];
-
-/// A device tag's sounds. `device` is a tag path; its extension, when given,
-/// names the group, else machine, control and terminal are tried in turn.
-/// A device that does not read has none.
-pub fn read_device_sounds(tags: &BackendTags, device: &str) -> DeviceSounds {
-    let mut out = DeviceSounds::default();
-    let named = DEVICE_GROUPS.iter().find(|g| device.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(g)));
-    let tag = match named {
-        Some(group) => tags.read_tag_shared(group, &strip_extension(device, group)).ok(),
-        None => DEVICE_GROUPS.iter().find_map(|g| tags.read_tag_shared(g, device).ok()),
-    };
-    let Some(tag) = tag else { return out };
-    let root = tag.root();
-    if let Some(device_struct) = holder(root, "delay time", 2) {
-        out.delay_s = device_struct.read_real("delay time").map(|s| if s.is_finite() { s.max(0.0) } else { 0.0 });
-        out.transition_s = device_struct.read_real("position transition time").map(|s| if s.is_finite() { s.max(0.0) } else { 0.0 });
-        out.acceleration_s = device_struct.read_real("position acceleration time").map(|s| if s.is_finite() { s.max(0.0) } else { 0.0 });
-    }
-    if let Some(device_struct) = holder(root, "open (up)", 2) {
-        for (field, edge) in DEVICE_EDGES {
-            let Some((group, path)) = device_struct.read_tag_ref_with_group(field).filter(|(_, p)| !p.is_empty()) else { continue };
-            match group.to_be_bytes() {
-                SOUND => {
-                    let sound = Some(strip_extension(&path, "sound"));
-                    match edge {
-                        "opening" => out.opening = sound,
-                        "closing" => out.closing = sound,
-                        "open" => out.open = sound,
-                        "close" => out.close = sound,
-                        "deactivated" => out.deactivated = sound,
-                        "activated" => out.activated = sound,
-                        _ => out.delay = sound,
+impl DeviceSounds {
+    /// What the machine, control or terminal at `root` names; `device` is
+    /// its path, for the notes. An object of another kind names nothing.
+    pub(crate) fn read(root: &TagStruct<'_>, device: &str) -> DeviceSounds {
+        let mut out = DeviceSounds::default();
+        if let Some(motion) = root.holder_of("delay time") {
+            let seconds = |field: &str| motion.read_real(field).map(|s| if s.is_finite() { s.max(0.0) } else { 0.0 });
+            out.delay_s = seconds("delay time");
+            out.transition_s = seconds("position transition time");
+            out.acceleration_s = seconds("position acceleration time");
+        }
+        if let Some(edges) = root.holder_of("open (up)") {
+            for (field, edge) in DEVICE_EDGES {
+                let Some(tag) = edges.reference(field) else { continue };
+                match tag.group.to_be_bytes() {
+                    SOUND => {
+                        let sound = Some(strip_extension(tag.name, "sound"));
+                        match edge {
+                            "opening" => out.opening = sound,
+                            "closing" => out.closing = sound,
+                            "open" => out.open = sound,
+                            "close" => out.close = sound,
+                            "deactivated" => out.deactivated = sound,
+                            "activated" => out.activated = sound,
+                            _ => out.delay = sound,
+                        }
                     }
+                    EFFECT => out.effects.push((edge.to_owned(), strip_extension(tag.name, "effect"))),
+                    _ => {}
                 }
-                EFFECT => out.effects.push((edge.to_owned(), strip_extension(&path, "effect"))),
+            }
+        }
+        for (field, edge) in DEVICE_OTHER_EDGES {
+            let Some(tag) = root.holder_of(field).and_then(|holder| holder.reference(field)) else { continue };
+            match &tag.group.to_be_bytes() {
+                &SOUND => out.other.push((edge.to_owned(), strip_extension(tag.name, "sound"))),
+                &EFFECT => out.effects.push((edge.to_owned(), strip_extension(tag.name, "effect"))),
+                b"scmb" => out.notes.push(device_combiner_note(device, field, &strip_extension(tag.name, "sound_combiner"))),
                 _ => {}
             }
         }
+        out
     }
-    for (field, edge) in DEVICE_OTHER_EDGES {
-        let Some(owner) = holder(root, field, 1) else { continue };
-        let Some((group, path)) = owner.read_tag_ref_with_group(field).filter(|(_, p)| !p.is_empty()) else { continue };
-        match &group.to_be_bytes() {
-            &SOUND => out.other.push((edge.to_owned(), strip_extension(&path, "sound"))),
-            &EFFECT => out.effects.push((edge.to_owned(), strip_extension(&path, "effect"))),
-            b"scmb" => out.notes.push(device_combiner_note(device, field, &strip_extension(&path, "sound_combiner"))),
-            _ => {}
-        }
-    }
-    out
 }
 
 // ---- device motion ----
@@ -1944,8 +1752,7 @@ pub struct DeviceMotionRates {
 ///   update `0x63c7cc` calls the step `0x4e2e30` with no time step; the
 ///   Xbox 360 build's `device_update` passes the same two rates). The
 ///   constant is 30, the game's tick rate; `tick_rate` stands in for it.
-/// - Halo 2 on: per-second rates, `1 / max(t, 1/30)` (0 for a time of 0,
-///   [`crate::devices::devices::device_position_velocity`]) and
+/// - Halo 2 on: per-second rates, `1 / max(t, 1/30)` (0 for a time of 0) and
 ///   `1 / max(a, 1/900)` (a time of 0 included), integrated with the tick
 ///   length (ODST tag test `0x140b488e0`, device-edges.md; H3
 ///   `device_update` → `0x1800a2fc0` with `game_tick_length`, Ares
@@ -1981,7 +1788,7 @@ pub fn device_motion_rates(game: GameId, transition_s: f32, acceleration_s: f32,
         DeviceMotionRates { velocity_max: per_tick(t), acceleration_max: per_tick(a), dt: 1.0 }
     } else {
         DeviceMotionRates {
-            velocity_max: crate::devices::devices::device_position_velocity(t),
+            velocity_max: if t == 0.0 { 0.0 } else { 1.0 / t.max(1.0 / 30.0) },
             acceleration_max: 1.0 / a.max(1.0 / 900.0),
             dt: 1.0 / tick_rate,
         }
@@ -2097,8 +1904,8 @@ pub struct ImpulseRequest {
 /// selector's (classic.md §2: definition-level suppression is distinct from
 /// candidate skip). Halo CE keeps its sound skip added to the candidates'
 /// (its request-level test was not traced).
-pub fn impulse_piece(request: &ImpulseRequest, game: GameId, history: &mut PermutationHistory, random: &mut SoundRandom) -> Result<Piece, SilenceReason> {
-    impulse_piece_promoted(request, game, history, random, None).map(|(piece, _)| piece)
+pub fn impulse_piece(request: &ImpulseRequest, game: GameId, history: &mut PermutationHistory, random: &mut SoundRandom, tables: &SoundTables) -> Result<Piece, SilenceReason> {
+    impulse_piece_promoted(request, game, history, random, None, tables).map(|(piece, _)| piece)
 }
 
 /// [`impulse_piece`] with Reach's promotion (`reach_tag_test`
@@ -2110,7 +1917,14 @@ pub fn impulse_piece(request: &ImpulseRequest, game: GameId, history: &mut Permu
 /// initialises sound `+216`). A suppressed request is `GameLimit`
 /// (`promotion_suppressed`) and draws no permutation. Other titles, or a
 /// sound without rules, ignore `promotion`.
-pub fn impulse_piece_promoted(request: &ImpulseRequest, game: GameId, history: &mut PermutationHistory, random: &mut SoundRandom, promotion: Option<(&mut PromotionState, i64)>) -> Result<(Piece, i8), SilenceReason> {
+pub fn impulse_piece_promoted(
+    request: &ImpulseRequest,
+    game: GameId,
+    history: &mut PermutationHistory,
+    random: &mut SoundRandom,
+    promotion: Option<(&mut PromotionState, i64)>,
+    tables: &SoundTables,
+) -> Result<(Piece, i8), SilenceReason> {
     if game != GameId::HaloCe && sound_skipped(&request.sound, request.scale, random) {
         return Err(SilenceReason::NoTrigger);
     }
@@ -2129,7 +1943,7 @@ pub fn impulse_piece_promoted(request: &ImpulseRequest, game: GameId, history: &
             PromotionChoice::Suppressed(_) => return Err(SilenceReason::GameLimit),
         }
     }
-    let chosen = choose_permutation(&request.sound, &selection, history, random)?;
+    let chosen = choose_permutation(&request.sound, &selection, history, random, tables)?;
     let mut piece = chosen.piece(0, PieceKind::Impulse);
     piece.gain_db += request.gain_db;
     Ok((piece, rule_index))
@@ -2154,6 +1968,9 @@ fn impulse_selection(request: &ImpulseRequest, game: GameId) -> SelectionRequest
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tag_files::test_kits::{definitions_root, documents, kit, kit_root, tags_under};
+    use blam_tags::{TagFieldData, TagFile, TagReferenceData};
+    use std::collections::HashMap;
 
     fn cue(frame: u16, ordinal: u16) -> AnimationSoundCue {
         AnimationSoundCue {
@@ -2273,73 +2090,110 @@ mod tests {
         assert_eq!(halo1_foot_keys(1, 18).len(), 2);
     }
 
+    fn reference(group: [u8; 4], path: &str) -> TagReference {
+        TagReference { group: Some(u32::from_be_bytes(group)), path: path.to_owned() }
+    }
+
     fn sound(effect: &str, delay: f32) -> EffectSound {
-        EffectSound { effect: effect.to_owned(), event: 0, part: 0, sound: format!("{effect}.snd"), looping: false, location: None, delay_s: (delay, delay), via: Vec::new(), world_space: false, type_scales: [false; 2] }
+        EffectSound {
+            effect: reference(EFFECT, effect),
+            event: 0,
+            part: 0,
+            sound: reference(SOUND, effect),
+            looping: false,
+            location: None,
+            delay_s: (delay, delay),
+            via: Arc::default(),
+            world_space: false,
+            type_scales: [false; 2],
+        }
+    }
+
+    fn nested(effect: &str, delay: f32) -> NestedEffect {
+        NestedEffect { event: 0, part: 1, effect: reference(EFFECT, effect), delay_s: (delay, delay) }
+    }
+
+    /// An effect with one sound of its own that names `nested`.
+    fn effect(name: &str, delay: f32, nested: Vec<NestedEffect>) -> OwnSounds {
+        OwnSounds { sounds: vec![sound(name, delay)], nested, notes: Vec::new() }
+    }
+
+    fn walk(effects: &HashMap<&str, OwnSounds>, root: &str, depth: usize, cap: usize) -> (Vec<EffectSound>, Vec<String>) {
+        let mut own = |effect: &TagReference| effects.get(effect.path.as_str()).cloned().unwrap_or_default();
+        walk_effects(&reference(EFFECT, root), &mut own, depth, cap)
     }
 
     #[test]
-    fn detached_parts_by_title_and_flag() {
-        let flags = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
-        let lights = flags(&["offset origin away from geometry (lights)"]);
-        assert!(effect_part_world_space(GameId::Halo2Amp, &lights), "h2amp-emp.md: bit 1 routes to the world-space path");
-        assert!(effect_part_world_space(GameId::Halo4, &lights));
-        assert!(effect_part_world_space(GameId::HaloReach, &lights), "Reach event_generate_parts (0x140375B30) sets the detached argument after the lights offset");
-        assert!(effect_part_world_space(GameId::Halo3, &lights), "Halo 3 event_generate_parts (MCC 0x180153E34) sets the detached argument after the lights offset");
-        assert!(effect_part_world_space(GameId::Halo3Odst, &lights), "ODST 0x140499AF0 sets the detached argument after the lights offset");
-        assert!(effect_part_world_space(GameId::HaloReach, &flags(&["Never Attached To Object"])));
-        assert!(!effect_part_world_space(GameId::Halo2Amp, &flags(&["face down regardless of location (decals)"])));
-    }
-
-    fn child(effect: &str, delay: f32) -> EffectChild {
-        EffectChild { event: 0, part: 1, effect: effect.to_owned(), delay_s: (delay, delay) }
-    }
-
-    fn run(nodes: &HashMap<&str, EffectNode>, root: &str, depth: usize, cap: usize) -> (Vec<EffectSound>, Vec<String>) {
-        let mut load = |path: &str| -> Result<EffectNode, String> { nodes.get(path).cloned().ok_or_else(|| "missing".to_owned()) };
-        expand_effect_sounds(root, &mut load, depth, cap)
-    }
-
-    #[test]
-    fn nested_effects_expand_with_their_chain_and_delay() {
-        let mut nodes = HashMap::new();
-        nodes.insert("a", EffectNode { sounds: vec![sound("a", 0.0)], children: vec![child("b", 0.5), child("b", 1.0)], notes: Vec::new() });
-        nodes.insert("b", EffectNode { sounds: vec![sound("b", 0.25)], children: Vec::new(), notes: Vec::new() });
-        let (sounds, notes) = run(&nodes, "a", EFFECT_MAX_DEPTH, EFFECT_MAX_EXPANSIONS);
+    fn nested_effects_follow_with_their_chain_and_delay() {
+        let effects = HashMap::from([("a", effect("a", 0.0, vec![nested("b", 0.5), nested("b", 1.0)])), ("b", effect("b", 0.25, Vec::new()))]);
+        let (sounds, notes) = walk(&effects, "a", EFFECT_MAX_DEPTH, EFFECT_MAX_EXPANSIONS);
         assert!(notes.is_empty(), "{notes:?}");
-        // The child named by two parts is two instances.
+        // The effect named by two parts is two instances.
         assert_eq!(sounds.len(), 3);
-        assert_eq!(sounds[1].via, vec!["a".to_owned()]);
+        assert_eq!(&*sounds[1].via, [reference(EFFECT, "a")]);
         assert_eq!(sounds[1].delay_s, (0.75, 0.75));
         assert_eq!(sounds[2].delay_s, (1.25, 1.25));
     }
 
     #[test]
-    fn cycles_depth_and_expansion_count_are_guarded() {
+    fn cycles_depth_and_count_are_guarded() {
         // A self-link and a two-step cycle.
-        let mut nodes = HashMap::new();
-        nodes.insert("a", EffectNode { sounds: vec![sound("a", 0.0)], children: vec![child("a", 0.0), child("b", 0.0)], notes: Vec::new() });
-        nodes.insert("b", EffectNode { sounds: vec![sound("b", 0.0)], children: vec![child("A", 0.0)], notes: Vec::new() });
-        let (sounds, notes) = run(&nodes, "a", EFFECT_MAX_DEPTH, EFFECT_MAX_EXPANSIONS);
+        let effects = HashMap::from([("a", effect("a", 0.0, vec![nested("a", 0.0), nested("b", 0.0)])), ("b", effect("b", 0.0, vec![nested("A", 0.0)]))]);
+        let (sounds, notes) = walk(&effects, "a", EFFECT_MAX_DEPTH, EFFECT_MAX_EXPANSIONS);
         assert_eq!(sounds.len(), 2);
         assert_eq!(notes.len(), 2, "{notes:?}");
 
-        // An endless chain: c0 → c1 → … stops at the depth limit.
+        // A long chain, c0 → c1 → …, stops at the depth limit.
         let names: Vec<String> = (0..20).map(|i| format!("c{i}")).collect();
-        let mut chain = HashMap::new();
-        for pair in names.windows(2) {
-            chain.insert(pair[0].as_str(), EffectNode { sounds: vec![sound(&pair[0], 0.0)], children: vec![child(&pair[1], 0.0)], notes: Vec::new() });
-        }
-        let (sounds, notes) = run(&chain, "c0", 4, EFFECT_MAX_EXPANSIONS);
+        let chain: HashMap<&str, OwnSounds> = names.windows(2).map(|pair| (pair[0].as_str(), effect(&pair[0], 0.0, vec![nested(&pair[1], 0.0)]))).collect();
+        let (sounds, notes) = walk(&chain, "c0", 4, EFFECT_MAX_EXPANSIONS);
         assert_eq!(sounds.len(), 4);
         assert_eq!(notes.len(), 1);
 
-        // A wide fan-out stops at the expansion cap, with one note.
-        let mut wide = HashMap::new();
-        wide.insert("root", EffectNode { sounds: Vec::new(), children: (0..10).map(|_| child("leaf", 0.0)).collect(), notes: Vec::new() });
-        wide.insert("leaf", EffectNode { sounds: vec![sound("leaf", 0.0)], children: Vec::new(), notes: Vec::new() });
-        let (sounds, notes) = run(&wide, "root", EFFECT_MAX_DEPTH, 3);
+        // A wide fan-out stops at the count, with one note.
+        let leaves = OwnSounds { nested: (0..10).map(|_| nested("leaf", 0.0)).collect(), ..OwnSounds::default() };
+        let wide = HashMap::from([("root", leaves), ("leaf", effect("leaf", 0.0, Vec::new()))]);
+        let (sounds, notes) = walk(&wide, "root", EFFECT_MAX_DEPTH, 3);
         assert_eq!(sounds.len(), 3);
         assert_eq!(notes.len(), 1);
+    }
+
+    fn add(tag: &mut TagFile, block: &str) {
+        tag.root_mut().field_path_mut(block).expect(block).as_block_mut().expect(block).add_element();
+    }
+
+    fn set(tag: &mut TagFile, field: &str, value: TagFieldData) {
+        tag.root_mut().field_path_mut(field).expect(field).set(value).expect(field);
+    }
+
+    /// Halo 3: a part `disabled for debugging` has no row, one `never
+    /// attached to object` plays in the world, and the loop slot that no
+    /// event binds is held for the effect's life.
+    #[test]
+    fn sound_parts_and_the_loop_slot_are_an_effects_rows() {
+        let new = |group: &str| TagFile::new(definitions_root().join(GameId::Halo3.as_str()).join(format!("{group}.json"))).expect("the definition");
+        let names = |group: [u8; 4], path: &str| TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(group), path.to_owned())) });
+        let mut tag = new("effect");
+        add(&mut tag, "locations");
+        add(&mut tag, "events");
+        for part in 0..2 {
+            add(&mut tag, "events[0]/parts");
+            set(&mut tag, &format!("events[0]/parts[{part}]/type"), names(SOUND, "sound\\once"));
+            set(&mut tag, &format!("events[0]/parts[{part}]/location"), TagFieldData::ShortBlockIndex(0));
+        }
+        set(&mut tag, "events[0]/parts[0]/flags", TagFieldData::WordFlags { value: 1 << 2, names: Vec::new() });
+        set(&mut tag, "events[0]/parts[1]/flags", TagFieldData::WordFlags { value: 1 << 3, names: Vec::new() });
+        set(&mut tag, "looping sound", names(SOUND_LOOPING, "sound\\held"));
+        set(&mut tag, "location", TagFieldData::CharBlockIndex(0));
+        set(&mut tag, "bind scale to event", TagFieldData::CharBlockIndex(-1));
+        let kit = documents(GameId::Halo3, vec![(b"effe", "effects\\hum", tag), (b"snd!", "sound\\once", new("sound")), (b"lsnd", "sound\\held", new("sound_looping"))]);
+        let (sounds, notes) = effect_sounds(&reference(EFFECT, "effects\\hum"), &kit.tags());
+        assert!(notes.is_empty(), "{notes:?}");
+        let (held, once): (Vec<&EffectSound>, Vec<&EffectSound>) = sounds.iter().partition(|s| s.looping);
+        assert_eq!(once.len(), 1, "{once:?}");
+        assert_eq!((once[0].event, once[0].part, once[0].sound.path.as_str(), once[0].world_space), (0, 0, "sound\\once", true));
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!((held[0].event, held[0].part, held[0].sound.path.as_str(), held[0].world_space), (u16::MAX, 0, "sound\\held", false));
     }
 
     fn cue_with(flags: &[&str]) -> AnimationSoundCue {
@@ -2414,7 +2268,7 @@ mod tests {
     /// `model_index_required` bit is set while its model index is `NONE`.
     #[test]
     fn a_required_model_that_is_not_loaded_suppresses_the_cue() {
-        let tags = BackendTags::documents_only(GameId::Halo4);
+        let tags = documents(GameId::Halo4, Vec::new()).tags();
         let mut rows = vec![
             ReferenceRow { path: Some("s".into()), flags: Vec::new(), model_required: Some(None), combiner: None },
             ReferenceRow { path: Some("s".into()), flags: Vec::new(), model_required: Some(Some("objects\\missing\\missing".into())), combiner: None },
@@ -2497,46 +2351,17 @@ mod tests {
     #[test]
     #[ignore = "needs the Halo 4 / H2AMP editing kits (BLAM_TEST_H4EK, BLAM_TEST_H2AEK)"]
     fn kit_combiner_sound_references_resolve_or_are_noted() {
-        use crate::tag_files::test_kits::{definitions_root, kit_source, tags_under};
-        use std::sync::Arc;
         for game in [GameId::Halo4, GameId::Halo2Amp] {
-            let Some(source) = kit_source(game) else { continue };
-            let tags = BackendTags::new(Arc::new(source), game, &definitions_root());
-            let root = tags.tags().to_path_buf();
+            let (Some(kit), Some(root)) = (kit(game), kit_root(game)) else { continue };
+            let tags = kit.tags();
             let mut resolved = 0usize;
             for graph in tags_under(&root, &root, "model_animation_graph") {
-                let sounds = read_animation_sounds(&tags, &graph);
+                let Ok(sounds) = tags.runtime::<AnimationSounds>((b"jmad", graph.as_str()), &()) else { continue };
+                assert!(sounds.cues.iter().all(|c| !c.sound.is_empty()), "{graph}: a cue with no sound");
                 resolved += sounds.cues.iter().filter(|c| c.flags.iter().any(|f| f.starts_with(COMBINER_CUE_PREFIX))).count();
             }
             eprintln!("{game:?}: {resolved} animation cues resolved through a sound_combiner");
         }
-    }
-
-    /// Kit: Halo 2's legacy-mode exemption is `custom references[1]` of the
-    /// globals (`0x4D1A50`), a sound when it is anything.
-    #[test]
-    fn kit_halo2_legacy_exempt_sound_is_a_custom_reference() {
-        let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_H2EK") else { return };
-        let kit = BackendTags::kit_folder(GameId::Halo2, tags, blam_tags::test_kits::definitions_root());
-        if let Some(path) = halo2_legacy_exempt_sound(&kit) {
-            assert!(!path.is_empty() && !path.ends_with(".sound"), "{path}");
-        }
-        let other = BackendTags::documents_only(GameId::Halo3);
-        assert_eq!(halo2_legacy_exempt_sound(&other), None);
-    }
-
-    /// Kit: a50's `small door` waits 0.5 s before it moves (device-edges.md:
-    /// Sapien converts it to 15 ticks) and names its delay cue.
-    #[test]
-    fn kit_halo1_small_door_reads_its_authored_delay() {
-        let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_HCEEK") else { return };
-        let kit = BackendTags::kit_folder(GameId::HaloCe, tags, blam_tags::test_kits::definitions_root());
-        let door = read_device_sounds(&kit, "levels\\a50\\devices\\small door\\small door.device_machine");
-        assert_eq!(door.delay_s, Some(0.5), "{door:?}");
-        // 1 s each for position transition and acceleration (device-edges.md):
-        // the native run arrives 28 ticks after motion starts.
-        assert_eq!((door.transition_s, door.acceleration_s), (Some(1.0), Some(1.0)), "{door:?}");
-        assert_eq!(device_arrival_ticks(GameId::HaloCe, door.transition_s.unwrap_or(0.0), door.acceleration_s.unwrap_or(0.0), 30.0), Some(28));
     }
 
     /// device-edges.md "CE Sapien: the A50 small door": 1 s / 1 s at 30 Hz
@@ -2624,16 +2449,33 @@ mod tests {
         assert_eq!(FootstepOutcome::Sound("s".into()).sound(), Some("s"));
     }
 
+    /// Without a table of its own a walker's footstep is a missing tag where
+    /// nothing else could answer, not a plain silence.
+    #[test]
+    fn a_footstep_without_any_table_is_a_missing_tag() {
+        for (game, missing) in [(GameId::HaloCe, "the biped's footsteps"), (GameId::Halo2, "globals\\globals"), (GameId::Halo3, "globals\\globals")] {
+            let tags = documents(game, Vec::new()).tags();
+            let (parts, outcome) = footstep_parts(&tags, None, "water", 0, &SoundTables::empty(game), Sweetener::Medium);
+            assert!(parts.is_empty(), "{game:?}: {parts:?}");
+            assert_eq!(outcome, FootstepOutcome::MissingTag(missing.to_owned()), "{game:?}");
+        }
+    }
+
+    fn sound_tables(tags: &Tags) -> Arc<SoundTables> {
+        tags.runtime::<SoundTables>(("globals", "globals\\globals"), &false).expect("the kit's sound tables")
+    }
+
     /// Kit: CE footsteps resolve through the biped's `footsteps` table
-    /// (water is slot 28), and a missing table is a `MissingTag`, not a
-    /// silent `None`.
+    /// (water is slot 28).
     #[test]
     fn kit_halo1_footstep_outcomes() {
-        let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_HCEEK") else { return };
-        let kit = BackendTags::kit_folder(GameId::HaloCe, tags, blam_tags::test_kits::definitions_root());
-        assert!(matches!(footstep_outcome(&kit, None, "water", 0, GameId::HaloCe), FootstepOutcome::MissingTag(_)));
-        assert_eq!(footstep_outcome(&kit, Some("globals\\cyborg"), "not a material", 0, GameId::HaloCe), FootstepOutcome::NoRow);
-        let water = footstep_outcome(&kit, Some("globals\\cyborg"), "water", 0, GameId::HaloCe);
+        let Some(kit) = kit(GameId::HaloCe) else { return };
+        let tags = kit.tags();
+        let tables = sound_tables(&tags);
+        let cyborg = reference(*b"foot", "globals\\cyborg");
+        let outcome = |material: &str| footstep_parts(&tags, Some(&cyborg), material, 0, &tables, Sweetener::Medium).1;
+        assert_eq!(outcome("not a material"), FootstepOutcome::NoRow);
+        let water = outcome("water");
         assert!(water.sound().is_some_and(|s| s.to_ascii_lowercase().contains("water")), "{water:?}");
     }
 
@@ -2645,22 +2487,29 @@ mod tests {
     /// footstep does not reach. With no table there is no footstep.
     #[test]
     fn kit_halo2_a_footstep_searches_the_walkers_table_alone() {
-        let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_H2EK") else { return };
-        let kit = BackendTags::kit_folder(GameId::Halo2, tags, blam_tags::test_kits::definitions_root());
-        let glass = Some("effects\\materials\\brittle\\glass");
-        let plastic = Some("effects\\materials\\tough\\inorganic_plastic");
-        let rubber = FootstepOutcome::Sound("sound\\materials\\tough\\rubber\\rubber_small".to_owned());
-        assert_eq!(footstep_lookup(&kit, plastic, "default_material", 10, GameId::Halo2).0, rubber, "the row is in the material's table");
-        assert_eq!(footstep_lookup(&kit, glass, "default_material", 10, GameId::Halo2), (FootstepOutcome::NoRow, Some("effects\\materials\\brittle\\glass".to_owned())));
-        assert_eq!(footstep_outcome(&kit, glass, "default_material", 10, GameId::Halo3), FootstepOutcome::NoRow);
-        let (parts, outcome) = footstep_parts(&kit, glass, "default_material", 10, GameId::Halo2, None);
+        let Some(kit) = kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
+        let tables = sound_tables(&tags);
+        let lookup = |table: Option<&TagReference>| footstep_parts(&tags, table, "default_material", 10, &tables, Sweetener::Default);
+        let glass = reference(*b"foot", "effects\\materials\\brittle\\glass");
+        let plastic = reference(*b"foot", "effects\\materials\\tough\\inorganic_plastic");
+        let rubber = "sound\\materials\\tough\\rubber\\rubber_small";
+        assert_eq!(lookup(Some(&plastic)).1, FootstepOutcome::Sound(rubber.to_owned()), "the row is in the material's table");
+        let (parts, outcome) = lookup(Some(&glass));
         assert_eq!(outcome, FootstepOutcome::NoRow);
-        assert!(!parts.iter().any(|p| p.tag.eq_ignore_ascii_case("sound\\materials\\tough\\rubber\\rubber_small")), "{parts:?}");
-        assert_eq!(footstep_outcome(&kit, None, "default_material", 10, GameId::Halo2), FootstepOutcome::NoRow, "no table, no footstep");
+        assert!(!parts.iter().any(|p| p.tag.eq_ignore_ascii_case(rubber)), "{parts:?}");
+        assert_eq!(lookup(None), (Vec::new(), FootstepOutcome::NoRow), "no table, no footstep");
     }
 
-    fn material(name: &str, parent: Option<&str>, foot: Option<&str>) -> GlobalMaterial {
-        GlobalMaterial { name: name.to_owned(), parent: parent.map(str::to_owned), material_effects: foot.map(str::to_owned), sound_sweeteners: [None, None, None], effect_sweeteners: [None, None, None], sound_sweeteners_not_inherited: [false; 3], effect_sweeteners_not_inherited: [false; 3] }
+    fn material(name: &str, parent: Option<&str>) -> GlobalMaterial {
+        GlobalMaterial {
+            name: name.to_owned(),
+            parent: parent.map(str::to_owned),
+            sound_sweeteners: [None, None, None],
+            effect_sweeteners: [None, None, None],
+            sound_sweeteners_not_inherited: [false; 3],
+            effect_sweeteners_not_inherited: [false; 3],
+        }
     }
 
     #[test]
@@ -2668,12 +2517,12 @@ mod tests {
         // Halo 4 360 recursive_material_inherit 0x82E93A70: a child keeps
         // its own sweetener, takes its parent's into an empty slot, and
         // takes nothing for a slot whose inheritance flag is set.
-        let mut root = material("stone", None, None);
+        let mut root = material("stone", None);
         root.sound_sweeteners = [Some("s\\small".into()), Some("s\\medium".into()), None];
         root.effect_sweeteners = [None, Some("e\\medium".into()), None];
-        let mut middle = material("gravel", Some("stone"), None);
+        let mut middle = material("gravel", Some("stone"));
         middle.sound_sweeteners_not_inherited = [true, false, false];
-        let mut leaf = material("pebbles", Some("gravel"), None);
+        let mut leaf = material("pebbles", Some("gravel"));
         leaf.sound_sweeteners = [None, Some("own\\medium".into()), None];
         let materials = [root, middle, leaf];
         let chain = material_chain(&materials, "pebbles");
@@ -2682,7 +2531,7 @@ mod tests {
         assert_eq!(material_sweetener(&chain, false, 0, true), None, "gravel's flag blocks stone's small sweetener for it and its children");
         assert_eq!(material_sweetener(&chain, false, 0, false).as_deref(), Some("s\\small"), "titles without the flags walk the chain");
         assert_eq!(material_sweetener(&chain, false, 2, true), None);
-        assert!(sweetener_inheritance_flags_apply(GameId::Halo2Amp), "H2AMP 0x14010B840 tests the flags");
+        assert!(SoundRules::of(GameId::Halo2Amp).sweetener_inheritance, "H2AMP 0x14010B840 tests the flags");
     }
 
     #[test]
@@ -2691,27 +2540,24 @@ mod tests {
         // 0x1407FC700, ODST atlas_tag_test 0x1403D5790, Halo 2
         // halo2_tag_test 0x4BFB00) skips a slot whose inheritance flag is
         // set, so a flagged child with an empty slot has no sweetener.
-        let mut root = material("stone", None, None);
+        let mut root = material("stone", None);
         root.sound_sweeteners = [Some("s\\small".into()), None, None];
-        let mut leaf = material("gravel", Some("stone"), None);
+        let mut leaf = material("gravel", Some("stone"));
         leaf.sound_sweeteners_not_inherited = [true, false, false];
         let materials = [root, leaf];
         let chain = material_chain(&materials, "gravel");
         for game in [GameId::Halo2, GameId::Halo3, GameId::Halo3Odst] {
-            assert!(sweetener_inheritance_flags_apply(game), "{game:?}");
-            assert_eq!(material_sweetener(&chain, false, 0, sweetener_inheritance_flags_apply(game)), None, "{game:?}");
+            let flags = SoundRules::of(game).sweetener_inheritance;
+            assert!(flags, "{game:?}");
+            assert_eq!(material_sweetener(&chain, false, 0, flags), None, "{game:?}");
         }
     }
 
     #[test]
     fn the_material_chain_walks_parents_and_stops_on_a_loop() {
-        let materials = [material("grass", Some("dirt"), None), material("dirt", Some("grass"), Some("fx\\foot")), material("stone", None, None)];
+        let materials = [material("grass", Some("dirt")), material("dirt", Some("grass")), material("stone", None)];
         let chain = material_chain(&materials, "GRASS");
         assert_eq!(chain.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["grass", "dirt"]);
-        // The object's table wins; else the first material of the chain naming one.
-        assert_eq!(footstep_table_path(Some("objects\\b.material_effects"), &chain, &materials).as_deref(), Some("objects\\b"));
-        assert_eq!(footstep_table_path(None, &chain, &materials).as_deref(), Some("fx\\foot"));
-        assert_eq!(footstep_table_path(None, &material_chain(&materials, "stone"), &materials), None);
         assert!(material_chain(&materials, "unknown").is_empty());
     }
 
@@ -2719,26 +2565,19 @@ mod tests {
     /// typed by its block (sounds post, effects run), never a NONE slot.
     #[test]
     fn kit_halo3_footstep_parts_skip_none_and_keep_the_rest() {
-        let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_H3EK") else { return };
-        let kit = BackendTags::kit_folder(GameId::Halo3, tags, blam_tags::test_kits::definitions_root());
+        let Some(kit) = kit(GameId::Halo3) else { return };
+        let tags = kit.tags();
+        let tables = sound_tables(&tags);
         // footfalls.md: a footstep reads the walker's own response table, the
-        // biped's (nested) `object/material effects`, as the plan does; the
-        // global materials' tables carry no walk rows in this kit.
-        let biped = kit.read_tag("biped", "objects\\characters\\masterchief\\masterchief").expect("the Master Chief biped");
-        fn table(s: &blam_tags::TagStruct<'_>, depth: usize) -> Option<String> {
-            if let Some((_, path)) = s.read_tag_ref_with_group("material effects").filter(|(_, p)| !p.is_empty()) {
-                return Some(path);
-            }
-            if depth == 0 {
-                return None;
-            }
-            s.fields().filter_map(|f| f.as_struct()).find_map(|inner| table(&inner, depth - 1))
-        }
-        let own = table(&biped.root(), 4).expect("the biped names its material effects");
-        let materials = footstep_materials(&kit, GameId::Halo3);
+        // biped's `material effects`, as the plan does; the global materials'
+        // tables carry no walk rows in this kit.
+        let biped = tags.tag((b"bipd", "objects\\characters\\masterchief\\masterchief")).expect("the Master Chief biped");
+        let root = biped.root();
+        let own = root.holder_of("material effects").and_then(|holder| holder.reference("material effects")).expect("the biped names its material effects");
+        let own = TagReference { group: Some(own.group), path: own.name.to_owned() };
         let mut any = false;
-        for material in materials.iter().take(40) {
-            let (parts, outcome) = footstep_parts(&kit, Some(&own), material, 0, GameId::Halo3, Some(1));
+        for material in tables.materials.iter().take(40).map(|m| m.name.as_str()) {
+            let (parts, outcome) = footstep_parts(&tags, Some(&own), material, 0, &tables, Sweetener::Medium);
             any |= !parts.is_empty();
             assert!(parts.iter().all(|p| !p.tag.is_empty() && p.slot <= 2), "{material}: {parts:?}");
             // The sounds block's primary, when a sound, is slot 0.

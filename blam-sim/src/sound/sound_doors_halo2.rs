@@ -9,25 +9,20 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use blam_tags::game::{GameFamily, GameId};
-use blam_tags::math::matrix_math::compose;
+use blam_tags::game::GameFamily;
+use blam_tags::math::matrix_math::max_axis_scale;
+use blam_tags::math::real_math::BoundingSphere;
 use blam_tags_definitions::runtime::TagReference;
 
-use crate::objects::object_marker_table::DefinitionMarkers;
-use crate::objects::object_placement::{ObjectType, halo2_created_at_map_load, placement_transform};
+use crate::objects::object_placement::{LevelObject, LevelObjects, ObjectIndex, halo2_created_at_map_load};
 use crate::scenario::scenario::ObjectIdSource;
 use crate::scenario::scenario_constants::BspIndex;
-use crate::scenario::scenario_edit::{EditTag, edit_tag_of};
-use crate::scenario::scenario_lights::elements_of;
 use crate::scenario::scenario_zone_state::Level;
-use crate::sound::sound_obstruction::ObstructionWorld;
-use crate::sound::sound_scene::{Halo2RootSphere, OwnerLocator, halo2_definition_sphere};
-use crate::sound::sound_world::{RowEdit, remap_locator};
+use crate::sound::sound_obstruction::{ObstructionWorld, placed_machines};
 use crate::structures::cluster_partitions::{engine_point, sphere_intersects_cluster_portal, structure_clusters_in_sphere};
 use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::structures::structures::tag_ref_field;
-use crate::tag_files::BackendTags;
-use crate::tag_files::tag_fields::object_struct;
+use crate::tag_files::Tags;
+use crate::visibility::visibility_collection::PortalGraph;
 use crate::visibility::visibility_doors_level::machine_definition_blocks_portals;
 
 const MAXIMUM_CLUSTER_PORTALS: usize = 512;
@@ -36,94 +31,53 @@ const MAXIMUM_GAME_PORTALS: usize = 128;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DoorCandidate {
     pub(super) datum: u32,
-    pub(super) object: u32,
+    pub(super) object: ObjectIndex,
     pub(super) distance: f32,
     pub(super) side: usize,
 }
 
 pub(super) type PortalCandidates = Vec<(u16, Vec<DoorCandidate>)>;
 
-/// Live scenario machines, including those with no planned sound or eligible
-/// portal. The object ID comparison follows Sapien `0x9C5D10`; definition
-/// and resolved variant are the remaining replacement checks in `0x9DBA70`.
-#[derive(Clone, Debug)]
+/// What makes a live machine the same one after an edit. The identifiers
+/// are compared as Sapien `0x9C5D10` does; the definition and the resolved
+/// variant are the other replacement checks of `0x9DBA70`.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct H2DoorMachine {
-    pub(super) locator: OwnerLocator,
     pub(super) unique_id: u32,
     pub(super) source: Option<ObjectIdSource>,
+    /// Kept for an identifier the structure gave: only there is it part of
+    /// it.
     pub(super) origin_bsp: Option<BspIndex>,
     pub(super) definition: TagReference,
     pub(super) variant: Option<usize>,
 }
 
-pub(super) fn level_machines(level: &Level, tags: &BackendTags) -> HashMap<u32, H2DoorMachine> {
-    let scenario = &level.scenario;
-    let mut variants = HashMap::new();
-    level.objects.iter().enumerate().filter_map(|(index, object)| {
-        let placement = scenario.placements.get(object.placement as usize)?;
-        if placement.kind != ObjectType::Machine || placement.flags.never_placed {
-            return None;
-        }
-        let definition = placement.definition.as_ref()?;
-        let (default, names) = variants.entry(definition).or_insert_with(|| {
-            let tag = tags.read_reference_shared(definition).ok()?;
-            let object = object_struct(&tag)?;
-            let default = object.read_string_id("default model variant").unwrap_or_default();
-            let names: Vec<String> = match tag_ref_field(&object, "model") {
-                Some(reference) => {
-                    let model = tags.read_reference_shared(&reference).ok()?;
-                    elements_of(&model.root(), "variants").iter().map(|row| row.read_string_id("name").unwrap_or_default()).collect()
-                }
-                None => Vec::new(),
+/// The level's machines, including those with no planned sound or eligible
+/// portal.
+pub(super) fn level_machines(level: &Level, objects: &LevelObjects) -> HashMap<ObjectIndex, H2DoorMachine> {
+    placed_machines(level, objects)
+        .filter(|(_, _, placement)| !placement.flags.never_placed)
+        .filter_map(|(index, _, placement)| {
+            let machine = H2DoorMachine {
+                unique_id: placement.unique_id,
+                source: placement.id_source,
+                origin_bsp: placement.origin_bsp.filter(|_| placement.id_source == Some(ObjectIdSource::Structure)),
+                definition: placement.definition.clone()?,
+                // Sapien `0x9DB180` only copies a placement variant for types
+                // in `0x847`, which excludes machines. `0x9CE2E0` uses the
+                // object's default when the placement variant is empty.
+                variant: objects.definition_of(index)?.variant_index(""),
             };
-            Some((default, names))
-        }).as_ref()?;
-        // Sapien `0x9DB180` only copies a placement variant for types in
-        // `0x847`, which excludes machines. `0x9CE2E0` uses the object's
-        // default when the placement variant is empty.
-        let variant = crate::models::models::choose_variant_index(names.iter().map(String::as_str), "", default, false);
-        let source = match edit_tag_of(placement.source, &scenario.merges)? {
-            EditTag::Scenario => scenario.path.clone(),
-            EditTag::Merged { path, .. } => path,
-        };
-        let locator = OwnerLocator::Placement { source, kind: ObjectType::Machine.into(), block_index: placement.block_index };
-        Some((index as u32, H2DoorMachine {
-            locator,
-            unique_id: placement.unique_id,
-            source: placement.id_source,
-            origin_bsp: placement.origin_bsp,
-            definition: definition.clone(),
-            variant,
-        }))
-    }).collect()
+            Some((index, machine))
+        })
+        .collect()
 }
 
-pub(super) fn surviving_machines(old: &HashMap<u32, H2DoorMachine>, new: &HashMap<u32, H2DoorMachine>, edits: &[RowEdit]) -> HashMap<u32, u32> {
-    let mut by_id = HashMap::<u32, Vec<_>>::new();
-    for (&object, machine) in new {
-        by_id.entry(machine.unique_id).or_default().push((object, machine));
-    }
-    let mut by_new_object = HashMap::new();
-    for (&object, machine) in old {
-        let Some(row) = remap_locator(&machine.locator, edits) else { continue };
-        let Some(candidates) = by_id.get(&machine.unique_id) else { continue };
-        // Known edits constrain the match even if a replacement reused the
-        // authored identifier. Without a usable identifier, require the row.
-        let exact_row = machine.unique_id == u32::MAX
-            || !matches!(machine.source, Some(ObjectIdSource::Structure | ObjectIdSource::Editor))
-            || edits.iter().any(|edit| edit.touches(&machine.locator));
-        let mut matching = candidates.iter().filter(|(_, candidate)| {
-            candidate.source == machine.source
-                && (machine.source != Some(ObjectIdSource::Structure) || candidate.origin_bsp == machine.origin_bsp)
-                && (!exact_row || candidate.locator == row)
-        });
-        let Some((next, candidate)) = matching.next() else { continue };
-        if matching.next().is_none() && candidate.definition == machine.definition && candidate.variant == machine.variant {
-            // An ambiguous match to a new live object transfers no range.
-            by_new_object.entry(*next).and_modify(|old| *old = None).or_insert(Some(object));
-        }
-    }
-    by_new_object.into_iter().filter_map(|(new, old)| Some((old?, new))).collect()
+/// Whether machine `object` of the level before is the same live object in
+/// the level after: an edit keeps an object's number, so the row it had then
+/// is the row it has now, or it is gone.
+pub(super) fn machine_survives(object: ObjectIndex, before: &HashMap<ObjectIndex, H2DoorMachine>, after: &HashMap<ObjectIndex, H2DoorMachine>) -> bool {
+    before.get(&object).is_some_and(|machine| after.get(&object) == Some(machine))
 }
 
 #[derive(Clone, Debug)]
@@ -140,14 +94,14 @@ pub(super) struct H2DoorLocations {
 struct DoorProjection {
     // Game portal -> BSP portal; the machine's range corresponds to +486/+488.
     game_portals: Vec<u16>,
-    machine_portals: HashMap<u32, std::ops::Range<usize>>,
+    machine_portals: HashMap<ObjectIndex, std::ops::Range<usize>>,
     // Occluder -> game portal. Unowned door portals keep NONE.
     machine_mapping: Vec<Option<usize>>,
 }
 
 impl H2DoorLocations {
-    pub(super) fn new(cluster_count: usize, encoded_pas: Vec<u32>, door_portals: Vec<u16>) -> Self {
-        Self { cluster_count, encoded_pas: encoded_pas.into(), door_portals: door_portals.into(), candidates: Arc::new([]), projection: OnceLock::new() }
+    pub(super) fn new(cluster_count: usize, encoded_pas: Arc<[u32]>, door_portals: Vec<u16>) -> Self {
+        Self { cluster_count, encoded_pas, door_portals: door_portals.into(), candidates: Arc::new([]), projection: OnceLock::new() }
     }
 
     pub(super) fn set_candidates(&mut self, candidates: PortalCandidates) {
@@ -155,29 +109,12 @@ impl H2DoorLocations {
         self.projection = OnceLock::new();
     }
 
-    /// Filter a pending activation's roster before its projection is built.
-    pub(super) fn exclude_activation_candidates(&mut self, removed: &[u32]) {
-        for (_, candidates) in Arc::make_mut(&mut self.candidates) {
-            candidates.retain(|candidate| !removed.contains(&candidate.object));
-        }
-        self.projection = OnceLock::new();
-    }
-
-    pub(super) fn remove_level_objects(&mut self, removed: &[u32]) {
-        self.active_projection().machine_portals.retain(|object, _| !removed.contains(object));
-    }
-
-    pub(super) fn remap_level_objects(&mut self, remap: &HashMap<u32, u32>) {
-        let projection = self.active_projection();
-        projection.machine_portals = std::mem::take(&mut projection.machine_portals)
-            .into_iter()
-            .filter_map(|(old, range)| Some((*remap.get(&old)?, range)))
-            .collect();
-    }
-
-    fn active_projection(&mut self) -> &mut DoorProjection {
-        self.projection();
-        self.projection.get_mut().expect("activated door projection")
+    /// Take the game portals of every machine `lives` denies. The rest of
+    /// the activated map stays: no other machine is promoted.
+    pub(super) fn retain_level_objects(&mut self, lives: impl Fn(ObjectIndex) -> bool) {
+        let mut projection = self.projection.take().unwrap_or_else(|| self.build_projection());
+        projection.machine_portals.retain(|&object, _| lives(object));
+        self.projection = OnceLock::from(projection);
     }
 
     fn projection(&self) -> &DoorProjection {
@@ -211,7 +148,7 @@ impl H2DoorLocations {
             if let Ok(occluder) = self.door_portals.binary_search(&portal) {
                 projection.machine_mapping[occluder] = Some(game_portal);
             }
-            let object = owners[usize::from(portal)].expect("owned portal").object;
+            let Some(DoorCandidate { object, .. }) = owners[usize::from(portal)] else { continue };
             projection.machine_portals.entry(object).and_modify(|range| range.end += 1).or_insert(game_portal..game_portal + 1);
         }
         projection
@@ -220,7 +157,7 @@ impl H2DoorLocations {
     /// `0x52B650` finds the occluder matching the machine's first game
     /// portal. `0x52B6F0` tests the front PAS first, even when both bits
     /// are set. `0x44C530` reads the portal's back cluster for row 0.
-    pub(super) fn source_side(&self, object: u32, listener: usize) -> Option<(u16, usize)> {
+    pub(super) fn source_side(&self, object: ObjectIndex, listener: usize) -> Option<(u16, usize)> {
         if listener >= self.cluster_count {
             return None;
         }
@@ -293,50 +230,59 @@ fn sort_portals(portals: &mut [u16], datums: &[u32; MAXIMUM_CLUSTER_PORTALS]) {
 /// ordering on a fresh scenario load. Editor-only placed machines follow
 /// the automatic pass in the preview creator's block order; these keys do
 /// not model interactive delete-and-recreate history.
-pub(super) fn level_portal_candidates(level: &Level, tags: &BackendTags, world: &ObstructionWorld, excluded: &[u32]) -> HashMap<BspIndex, PortalCandidates> {
+pub(super) fn level_portal_candidates(level: &Level, objects: &LevelObjects, tags: &Tags, world: &ObstructionWorld) -> HashMap<BspIndex, PortalCandidates> {
     // The runtime queries the two cluster partitions, so even an automatic
     // scenario row can only compete if a surviving live object answers it.
     // Use the creator's roster (including its duplicate-name filtering).
-    let mut candidates: Vec<_> = level.objects.iter().enumerate().filter_map(|(index, object)| {
-        let index = index as u32;
-        let placement = level.scenario.placements.get(object.placement as usize)?;
-        (placement.kind == ObjectType::Machine && !placement.flags.never_placed && !excluded.contains(&index)).then_some((index, object, placement))
-    }).collect();
+    let mut candidates: Vec<_> = placed_machines(level, objects).filter(|(_, _, placement)| !placement.flags.never_placed).collect();
     candidates.sort_by_key(|(_, _, p)| (!halo2_created_at_map_load(p), p.block_index));
-    let mut definitions: HashMap<&TagReference, Option<(Halo2RootSphere, Halo2RootSphere)>> = HashMap::new();
+    let mut definitions: HashMap<&TagReference, Option<DoorDefinition>> = HashMap::new();
     let mut machines = Vec::new();
     for (index, object, placement) in candidates {
         let Some(reference) = placement.definition.as_ref() else { continue };
-        let definition = definitions.entry(reference).or_insert_with(|| door_spheres(tags, reference));
-        let Some((bounds, partition)) = definition else { continue };
-        let transform = placement_transform(placement);
-        let node_zero = bounds.node_zero.map_or(transform, |local| compose(&transform, &local));
+        let Some(definition) = *definitions.entry(reference).or_insert_with(|| DoorDefinition::read(tags, reference)) else { continue };
         // 0x57DCB0 uses object +48/+60 for the portal test, but
         // object_connect_to_map (0x8733E0) partitions by +64/+76.
-        let (center, radius) = bounds.world(&transform, &node_zero);
-        let (partition_center, partition_radius) = partition.world(&transform, &node_zero);
-        let Some(cluster) = world.h2_object_location(partition_center, partition_radius, placement.position.to_array(), true).filter(|c| object.bsps.contains(c.bsp)) else { continue };
-        let memberships = structure_clusters_in_sphere(&level.portals, cluster, engine_point(partition_center), partition_radius, 256);
-        machines.push((index, engine_point(center), radius, memberships));
+        let partition = definition.partition_sphere(object);
+        let Some(cluster) = world.h2_object_location(partition.center, partition.radius, placement.position.to_array(), true).filter(|c| object.bsps.contains(c.bsp)) else { continue };
+        let clusters = structure_clusters_in_sphere(&level.portals, cluster, engine_point(partition.center), partition.radius, 256);
+        machines.push(ConnectedMachine { object: index, sphere: object.sphere, clusters });
     }
-    // Keep the same eligibility as nearest_door_portal_owners, including
-    // doors reached from the partition sphere rather than the test sphere.
+    portal_candidates(&level.portals, &machines)
+}
+
+/// A live machine as the portal test sees it.
+#[derive(Clone, Debug)]
+pub(super) struct ConnectedMachine {
+    pub(super) object: ObjectIndex,
+    /// Object `+48/+60`.
+    pub(super) sphere: BoundingSphere,
+    /// The clusters its partition sphere reaches.
+    pub(super) clusters: Vec<ClusterReference>,
+}
+
+/// For every door portal of `portals`, by BSP, the `machines` (in datum
+/// order) that can own it. The same eligibility as
+/// `nearest_door_portal_owners`, including doors reached from the partition
+/// sphere rather than the test sphere.
+pub(super) fn portal_candidates(portals: &PortalGraph, machines: &[ConnectedMachine]) -> HashMap<BspIndex, PortalCandidates> {
     let mut by_bsp: HashMap<BspIndex, PortalCandidates> = HashMap::new();
-    for door in &level.portals.doors {
-        let Some(bsp) = level.portals.bsp(door.bsp) else { continue };
+    for door in &portals.doors {
+        let Some(bsp) = portals.bsp(door.bsp) else { continue };
         for &index in &door.portals {
             let Some(portal) = bsp.portals.get(usize::from(index)) else { continue };
             let sides = [
                 ClusterReference { bsp: door.bsp, cluster: portal.back },
                 ClusterReference { bsp: door.bsp, cluster: portal.front },
             ];
-            let candidates: Vec<_> = machines.iter().enumerate().filter_map(|(datum, (object, center, radius, memberships))| {
-                let side = sides.iter().position(|side| memberships.contains(side))?;
+            let candidates: Vec<_> = machines.iter().enumerate().filter_map(|(datum, machine)| {
+                let side = sides.iter().position(|side| machine.clusters.contains(side))?;
+                let (center, radius) = (engine_point(machine.sphere.center), machine.sphere.radius);
                 let distance = center.distance_to(portal.centroid);
-                if distance >= portal.radius + *radius || !sphere_intersects_cluster_portal(portal, *center, *radius) {
+                if distance >= portal.radius + radius || !sphere_intersects_cluster_portal(portal, center, radius) {
                     return None;
                 }
-                Some(DoorCandidate { datum: datum as u32, object: *object, distance, side })
+                Some(DoorCandidate { datum: datum as u32, object: machine.object, distance, side })
             }).collect();
             if !candidates.is_empty() {
                 by_bsp.entry(door.bsp).or_default().push((index, candidates));
@@ -346,17 +292,38 @@ pub(super) fn level_portal_candidates(level: &Level, tags: &BackendTags, world: 
     by_bsp
 }
 
-fn door_spheres(tags: &BackendTags, reference: &TagReference) -> Option<(Halo2RootSphere, Halo2RootSphere)> {
-    let tag = tags.read_reference_shared(reference).ok()?;
-    if !machine_definition_blocks_portals(tag.root(), GameFamily::Halo2) {
-        return None;
+/// What the activation asks of a machine definition that blocks portals.
+#[derive(Clone, Copy, Debug)]
+struct DoorDefinition {
+    /// `dynamic light sphere offset` and `radius` of a definition that
+    /// attaches to clusters by that sphere.
+    dynamic_sphere: Option<([f32; 3], f32)>,
+}
+
+impl DoorDefinition {
+    /// `None` for a machine that blocks no portal, or whose tag did not
+    /// read.
+    fn read(tags: &Tags, reference: &TagReference) -> Option<Self> {
+        let tag = tags.noted(tags.tag(reference))?;
+        let root = tag.root();
+        if !machine_definition_blocks_portals(root, GameFamily::Halo2) {
+            return None;
+        }
+        let object = root.holder_of("dynamic light sphere radius")?;
+        let radius = object.real("dynamic light sphere radius");
+        let dynamic = radius > 0.0 && object.has_flag("flags", "attach to clusters by dynamic sphere");
+        Some(DoorDefinition { dynamic_sphere: dynamic.then(|| (object.read_point3d("dynamic light sphere offset").to_array(), radius)) })
     }
-    let object = object_struct(&tag)?;
-    let model = tag_ref_field(&object, "model").and_then(|model| tags.read_reference_shared(&model).ok());
-    let mut bounds = halo2_definition_sphere(object, model.as_deref(), false);
-    let partition = halo2_definition_sphere(object, model.as_deref(), true);
-    bounds.node_zero = DefinitionMarkers::read(tags, GameId::Halo2, reference, &mut Vec::new()).and_then(|markers| markers.bounding_node_zero());
-    Some((bounds, partition))
+
+    /// The sphere `object` connects to the map by (`halo2_tag_test`
+    /// `0x869DB0`): its bounding sphere, or that sphere's center moved by
+    /// the dynamic light sphere's offset in world axes, with that sphere's
+    /// radius at the object's scale.
+    fn partition_sphere(&self, object: &LevelObject) -> BoundingSphere {
+        let Some((offset, radius)) = self.dynamic_sphere else { return object.sphere };
+        let center = object.sphere.center;
+        BoundingSphere { center: [center[0] + offset[0], center[1] + offset[1], center[2] + offset[2]], radius: radius * max_axis_scale(&object.transform) }
+    }
 }
 
 #[cfg(test)]
@@ -370,42 +337,41 @@ mod tests {
         // opposite order to their salts; neither is the preview object ID.
         let early = 0x8001_0006;
         let late = 0x8006_0001;
-        let owners = [(2, late, 5), (4, early, 22), (7, late, 5), (8, early, 22), (11, late, 5), (13, early, 22)];
-        let mut pas = vec![0; 2 * doors.len() * 2];
+        let (first, second) = (ObjectIndex(22), ObjectIndex(5));
+        let owners = [(2, late, second), (4, early, first), (7, late, second), (8, early, first), (11, late, second), (13, early, first)];
+        let mut pas = vec![0u32; 2 * doors.len() * 2];
         // Occluder 2 is portal 4 (early's first); clusters 33 and 1
         // distinguish the second word from the first and front from back.
         pas[9] = 0b10;
         pas[10] = 0b10;
         pas[11] = 0b10;
-        let mut map = H2DoorLocations::new(34, pas, doors.to_vec());
+        let mut map = H2DoorLocations::new(34, pas.into(), doors.to_vec());
         map.set_candidates(owners.into_iter().map(|(portal, datum, object)| (portal, vec![DoorCandidate { datum, object, distance: 0.0, side: 0 }])).collect());
         assert_eq!(map.game_portals(), [4, 13, 8, 2, 11, 7]);
-        assert_eq!(map.projection().machine_portals, HashMap::from([(22, 0..3), (5, 3..6)]));
+        assert_eq!(map.projection().machine_portals, HashMap::from([(first, 0..3), (second, 3..6)]));
         assert_eq!(map.projection().machine_mapping, [Some(3), None, Some(0), Some(5), Some(2), Some(4), Some(1)]);
-        assert_eq!(map.source_side(22, 33), Some((4, 0)), "front wins when both bits are set");
-        assert_eq!(map.source_side(22, 1), Some((4, 1)));
-        assert_eq!(map.source_side(22, 0), None);
-        assert_eq!(map.source_side(5, 33), None);
-        assert_eq!(map.source_side(77, 33), None, "unmapped object");
+        assert_eq!(map.source_side(first, 33), Some((4, 0)), "front wins when both bits are set");
+        assert_eq!(map.source_side(first, 1), Some((4, 1)));
+        assert_eq!(map.source_side(first, 0), None);
+        assert_eq!(map.source_side(second, 33), None);
+        assert_eq!(map.source_side(ObjectIndex(77), 33), None, "unmapped object");
     }
 
     #[test]
     fn h2_equal_distance_activation_keeps_back_then_newest_precedence_without_live_promotion() {
-        let mut map = H2DoorLocations::new(2, vec![1, 0], vec![0]);
+        let mut map = H2DoorLocations::new(2, Arc::from([1u32, 0]), vec![0]);
+        let (older, owner, front) = (ObjectIndex(20), ObjectIndex(10), ObjectIndex(30));
         let candidate = |datum, object, side| DoorCandidate { datum, object, distance: 1.0, side };
-        map.set_candidates(vec![(0, vec![candidate(0, 20, 0), candidate(1, 10, 0), candidate(2, 30, 1)])]);
-        assert_eq!(map.source_side(10, 0), Some((0, 0)));
-        map.remove_level_objects(&[10]);
-        assert_eq!(map.source_side(10, 0), None);
-        assert_eq!(map.source_side(20, 0), None);
-        map.remove_level_objects(&[10, 20]);
-        assert_eq!(map.source_side(30, 0), None);
-        map.remove_level_objects(&[30]);
+        map.set_candidates(vec![(0, vec![candidate(0, older, 0), candidate(1, owner, 0), candidate(2, front, 1)])]);
+        assert_eq!(map.source_side(owner, 0), Some((0, 0)));
+        map.retain_level_objects(|object| object != owner);
+        assert_eq!(map.source_side(owner, 0), None);
+        assert_eq!(map.source_side(older, 0), None);
+        assert_eq!(map.source_side(front, 0), None);
         assert_eq!(map.game_portals(), &[0], "live removal leaves the activation's game-portal order intact");
         assert_eq!(map.projection().machine_mapping, [Some(0)]);
         assert!(map.projection().machine_portals.is_empty());
-        assert_eq!(map.source_side(30, 0), None);
-        map.exclude_activation_candidates(&[10]);
-        assert_eq!(map.source_side(20, 0), Some((0, 0)), "a new activation still chooses the back-side candidate");
+        map.set_candidates(vec![(0, vec![candidate(0, older, 0), candidate(2, front, 1)])]);
+        assert_eq!(map.source_side(older, 0), Some((0, 0)), "a new activation still chooses the back-side candidate");
     }
 }

@@ -14,13 +14,16 @@
 //! (spec §4.1). Ops in one batch apply in order; two ops at the same time
 //! keep their order (Stop then Play stays Stop then Play).
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
+use blam_tags::game::GameId;
+
 use crate::game::world_clock::{Discontinuity, Tick, TickTime};
-use crate::sound::sound_ids::{MediaId, OwnerId, QueueGeneration, RequestId, RoleId, WorldId};
+use crate::sound::sound_banks::BankRequest;
+use crate::sound::sound_classes::LoopFadeCurve;
 use crate::sound::sound_environment_definitions::FilterPairs;
-use crate::sound::sound_media::MediaRef;
+use crate::sound::sound_ids::{MediaId, OwnerId, QueueGeneration, RequestId, RoleId, WorldId};
+use crate::sound::sound_media::PlannedMedia;
 
 /// Which part of a classic loop or impulse a piece is (Ares
 /// `looping_sound_manager`'s track states, plus impulses and details).
@@ -266,7 +269,7 @@ pub enum FadeCurve {
     /// 9 Constant), mirrored when falling (`wwise-runtime.md`, `0x1413FB660`).
     Wwise(u8),
     /// A loop voice's fade in the class's linear mode (`loop fade out is
-    /// linear` set: [`LoopFadeCurve::Linear`](crate::sound::sound_classes::LoopFadeCurve::Linear), h2-paired-loops.md "Fade
+    /// linear` set: [`LoopFadeCurve::Linear`], h2-paired-loops.md "Fade
     /// controls", `0x4F1AD0` → `0x432530` → `0x42E1B0`): with
     /// `u = t / (D + 1)`, exit `floor + (start − floor)·(1 − u)`, entry
     /// `floor + (peak − floor)·u`; the endpoints are `T` and `T + D + 1`.
@@ -275,12 +278,11 @@ pub enum FadeCurve {
 
 impl FadeCurve {
     /// The classic fade shape of `game` (see each variant for its source).
-    pub fn classic(game: blam_tags::game::GameId) -> Self {
-        use blam_tags::game::GameId;
+    pub fn classic(game: GameId) -> Self {
         match game {
             GameId::HaloReach => FadeCurve::ReachSqrt,
             GameId::Halo2 => FadeCurve::H2Sqrt,
-            _ => FadeCurve::Linear,
+            GameId::HaloCe | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => FadeCurve::Linear,
         }
     }
 
@@ -290,17 +292,18 @@ impl FadeCurve {
     /// square-root mode is the title's measured sqrt shape: Halo 2
     /// `sqrt(1 − u)` on exit (h2-paired-loops.md, the mode-1 row), Reach
     /// `1 − sqrt(u)` (reach-refresh.md, the default-mode table); Halo 3 and
-    /// ODST take the class's own formula ([`LoopFadeCurve::level`](crate::sound::sound_classes::LoopFadeCurve::level), Halo 2's
+    /// ODST take the class's own formula ([`LoopFadeCurve::level`], Halo 2's
     /// shape). The linear mode is [`FadeCurve::FloorLinear`]. Halo CE has no
     /// loop fade mode: its classic shape.
-    pub fn loop_fade(game: blam_tags::game::GameId, curve: crate::sound::sound_classes::LoopFadeCurve) -> Self {
-        use crate::sound::sound_classes::LoopFadeCurve;
-        use blam_tags::game::GameId;
-        match (game, curve) {
-            (GameId::HaloCe, _) => FadeCurve::classic(game),
-            (_, LoopFadeCurve::Linear) => FadeCurve::FloorLinear,
-            (GameId::HaloReach, LoopFadeCurve::SquareRoot) => FadeCurve::ReachSqrt,
-            (_, LoopFadeCurve::SquareRoot) => FadeCurve::H2Sqrt,
+    pub fn loop_fade(game: GameId, curve: LoopFadeCurve) -> Self {
+        let square_root = match game {
+            GameId::HaloCe => return FadeCurve::classic(game),
+            GameId::HaloReach => FadeCurve::ReachSqrt,
+            GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => FadeCurve::H2Sqrt,
+        };
+        match curve {
+            LoopFadeCurve::Linear => FadeCurve::FloorLinear,
+            LoopFadeCurve::SquareRoot => square_root,
         }
     }
 }
@@ -404,8 +407,9 @@ pub struct ExternalSourceBinding {
 /// One thing the world asks the session to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SoundOp {
-    /// Make a recording known (once per media id; repeats are ignored).
-    RegisterMedia(Arc<MediaRef>),
+    /// Make a recording known, with the banks its class has it in, before
+    /// any operation names it (once per media id; repeats are ignored).
+    RegisterMedia(PlannedMedia),
     /// Start reading a recording ahead of a start (bank demand).
     Prefetch { media: MediaId },
     SetListener(ListenerState),
@@ -528,19 +532,11 @@ pub enum SoundOp {
     /// Set a Wwise game parameter on one emitter (`Some`) or globally
     /// (`None`), ramping from its current value over `ramp_ms`.
     SetGameParameter { owner: Option<OwnerId>, parameter: u32, value: f32, ramp_ms: f32 },
-    /// Load the Wwise packages in `packages` (`<game>/sound/pc`, the shared
-    /// packages plus the `language` folder's) off the render path. Posts
-    /// wait for the load; a load that fails ends them
-    /// [`SilenceReason::BankUnavailable`]. Never routed to another title's
-    /// packages (`wwise-execution.md`, H2AMP). `scenario` is the level's
-    /// scenario tag path (`None` for a standalone object): the session
-    /// derives the scenario's bank demand from it, and each posted sound's
-    /// own (blam-tags `banks.rs`). `sounds` are the tag paths of every
-    /// Wwise sound the plan may post (sorted, once each, as the plan keys
-    /// them): the session adds each one's `sound_bank_demand`. `zone_set`
-    /// is the level's active zone set (`None`: a standalone object or a
-    /// single-BSP selection), the scenario demand's zone set.
-    LoadBanks { packages: PathBuf, language: Option<String>, scenario: Option<String>, sounds: Vec<String>, zone_set: Option<u32> },
+    /// Load these Wwise banks (`<game>/sound/pc`, the shared packages plus
+    /// the language folder's) off the render path. Posts wait for the load;
+    /// a load that fails ends them [`SilenceReason::BankUnavailable`]. Never
+    /// routed to another title's packages (`wwise-execution.md`, H2AMP).
+    LoadBanks(Arc<BankRequest>),
 }
 
 /// How far a batch's ops describe the world.
@@ -726,7 +722,8 @@ pub enum PlaybackFeedback {
     /// update counter when it retires such a chunk, `reach_tag_test`
     /// `0x1405B8D40` / `0x1405B9200` / `0x1405BA3A0`, loop-scheduler.md
     /// "Reach master tracks, marker windows and empty layers"). The
-    /// recording's marker chunks are [`MediaRef::marker_chunk_ends`]; `seq`
+    /// recording's marker chunks are
+    /// [`MediaRef::marker_chunk_ends`](crate::sound::sound_media::MediaRef::marker_chunk_ends); `seq`
     /// is the piece that played it and `chunk` the chunk's index among the
     /// recording's marker chunks. The world stamps the owning loop track's
     /// marker gate with its update counter.

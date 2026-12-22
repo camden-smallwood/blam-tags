@@ -61,6 +61,7 @@
 //! override it (the world's [`sound_distance_bounds`] stands for it).
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use blam_tags::game::GameId;
 
@@ -71,13 +72,13 @@ use crate::sound::sound_classes::SoundClass;
 use crate::sound::sound_definitions::SoundDefinition;
 use crate::sound::sound_ids::RequestId;
 use crate::sound::sound_obstruction::{H2ClusterDistances, ObstructionWorld};
+use crate::sound::sound_rules::SoundRules;
 use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::tag_files::BackendTags;
 
 /// Whether these rules are `game`'s: Halo 3 (Ares) and ODST (traced,
 /// matching; module table).
 pub fn applies(game: GameId) -> bool {
-    matches!(game, GameId::Halo3 | GameId::Halo3Odst)
+    SoundRules::of(game).track_controllers
 }
 
 /// Ares `k_valid_real_epsilon` (`math/real_math.h:72`): a silence distance
@@ -192,24 +193,20 @@ pub fn cluster_path(world: &ObstructionWorld, listener: Option<ClusterReference>
 /// is active, and the BSP's `audibility` block has an element. A BSP that is
 /// not usable keeps none (its distances read zero). There is no legacy PAS
 /// fallback in Halo 3 or ODST.
-///
-/// To be called from `ObstructionWorld::read` for Halo 3 and ODST.
-pub fn read_cluster_distances(world: &mut ObstructionWorld, level: &Level, tags: &BackendTags) {
+pub fn read_cluster_distances(world: &mut ObstructionWorld, level: &Level) {
     let single = level.scenario.bsps.len() == 1 || world.bsps.len() == 1;
     let mut notes = Vec::new();
     for b in &mut world.bsps {
-        let Some(reference) = level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.structure.as_ref()) else { continue };
+        let Some(loaded) = level.bsp(b.index) else { continue };
+        let sound = &loaded.structure.parts.sound;
+        let path = level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.structure.as_ref()).map_or("", |r| r.path.as_str());
         if !single {
-            notes.push(format!("BSP {} ({}): more than one BSP referenced and active, so the game reads no cluster distance (zero) for the loop audibility test", b.index, reference.path));
+            notes.push(format!("BSP {} ({path}): more than one BSP referenced and active, so the game reads no cluster distance (zero) for the loop audibility test", b.index));
             continue;
         }
-        let Ok(tag) = tags.read_reference(reference) else {
-            notes.push(format!("InputUnavailable: BSP {} ({}): structure did not read; its cluster distances read zero for the loop audibility test", b.index, reference.path));
-            continue;
-        };
-        match H2ClusterDistances::read(&tag.root()) {
-            Ok(distances @ H2ClusterDistances::Audibility { .. }) => b.h2_cluster_distances = Some(distances),
-            _ => notes.push(format!("BSP {} ({}): no audibility row, so its cluster distances read zero (Ares can_use_audibility)", b.index, reference.path)),
+        match &sound.audibility {
+            Some(row) => b.h2_cluster_distances = Some(Arc::new(H2ClusterDistances::Audibility { cluster_count: sound.cluster_count, bounds: row.distance_bounds, codes: row.distances.clone() })),
+            None => notes.push(format!("BSP {} ({path}): no audibility row, so its cluster distances read zero (Ares can_use_audibility)", b.index)),
         }
     }
     world.notes.extend(notes);
@@ -983,7 +980,7 @@ mod tests {
             details: Vec::new(),
             remastered: None,
             wwise: false,
-            maximum_radius: None,
+            maximum_radius: 0.0,
             notes: Vec::new(),
         };
         assert_eq!(first_track_sound(&looping, &[(1, "loop"), (0, "in")], &[], &[]), Some("a_in".to_owned()));

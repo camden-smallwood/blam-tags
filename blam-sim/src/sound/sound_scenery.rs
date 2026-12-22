@@ -1,7 +1,9 @@
 //! Ares `sound/sound_scenery`: the scenario's sound scenery for the debug
 //! views (`blam_render::sound::sound_manager_debug` draws it) and the card's
 //! audition: each placement's volume (Halo 2 on: the element's
-//! `sound_scenery/volume type`, `height`, `override distance bounds`; Halo CE
+//! `sound_scenery/volume type`, `height`, `override distance bounds`, as the
+//! level read them,
+//! [`SoundPlacement`](crate::sound::structure_sound::SoundPlacement); Halo CE
 //! has only spheres) and its distances.
 //!
 //! **The distances** ([`resolve_scenery_distances`]): the voices' own
@@ -9,23 +11,28 @@
 //! `loop_distance_bounds` (its tracks' and details' sounds by role, class
 //! defaults included, the tag's runtime bounds when none contributes), over
 //! the definition's loops the smallest minimum and the largest maximum, then
-//! the element's override by the game's rule (`placement_distance`).
+//! the element's override by the game's rule (`placement_distance`). Halo 4
+//! and H2AMP, whose voices the sound bank attenuates, take what the game
+//! works out for the definition as it loads it (`wwise_definition_distances`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use blam_tags::TagStruct;
+use blam_tags::game::GameId;
+use blam_tags::math::matrix_math::euler_basis;
+use blam_tags::math::real_math::{dot, length, minus, plus, scaled, unit_by_reciprocal_over_pico as normalize};
 
 use crate::objects::object_placement::ObjectType;
-use blam_tags::math::matrix_math::euler_basis;
-use crate::scenario::scenario_lights::{OwnerTags, elements_of, with_element};
-use blam_tags::math::real_math::unit_by_reciprocal_over_pico as normalize;
 use crate::scenario::scenario_subjects::{SubjectBlockId, SubjectOrientation, SubjectRef, SubjectTable};
 use crate::scenario::scenario_zone_state::Level;
-use crate::sound::sound_acoustics_definitions::{AcousticKind, AcousticTransition, AcousticVolume, acoustic_transitions, volume_of};
-use crate::sound::game_sound_spatialization::{PlacementOverride, placement_distance};
-use crate::sound::sound_definitions::DistanceEnvelope;
-use crate::tag_files::BackendTags;
-use blam_tags::game::GameId;
+use crate::sound::game_sound_spatialization::{DistanceBounds, loop_distance_bounds, placement_distance};
+use crate::sound::looping_sound_definitions::LoopingSoundDefinition;
+use crate::sound::sound_acoustics_definitions::{AcousticKind, AcousticTransition, AcousticVolume, volume_of};
+use crate::sound::sound_classes::SoundTables;
+use crate::sound::sound_definitions::{SoundDefinition, SoundParams};
+use crate::sound::sound_rules::SoundRules;
+use crate::tag_files::Tags;
 
 /// A sound scenery's volume (`sound_scenery/volume type`; Halo CE has only
 /// spheres).
@@ -51,25 +58,25 @@ const SHORT_AXIS: f32 = 0.001;
 /// clamped segment, end caps included, and a short axis reduces to its
 /// origin. `up` need not be normalized; a zero `up` is world up.
 pub fn volume_distance(volume: SoundVolume, origin: [f32; 3], up: [f32; 3], listener: [f32; 3]) -> Option<f32> {
-    let relative = sub3(listener, origin);
+    let relative = minus(listener, origin);
     let up = unit_or_world_up(up);
     match volume {
-        SoundVolume::Sphere => Some(length3(relative)),
+        SoundVolume::Sphere => Some(length(relative)),
         SoundVolume::Cylinder { height } => {
             if !(height.is_finite() && height >= SHORT_AXIS) {
                 return None;
             }
-            let along = dot3(relative, up);
+            let along = dot(relative, up);
             let t = along / height;
             if !(0.0..=1.0).contains(&t) {
                 return None;
             }
-            Some(length3(sub3(relative, scale3(up, along))))
+            Some(length(minus(relative, scaled(up, along))))
         }
         SoundVolume::Pill { height } => {
-            let t = if height.is_finite() && height >= SHORT_AXIS { (dot3(relative, up) / height).clamp(0.0, 1.0) } else { 0.0 };
+            let t = if height.is_finite() && height >= SHORT_AXIS { (dot(relative, up) / height).clamp(0.0, 1.0) } else { 0.0 };
             let height = if height.is_finite() { height } else { 0.0 };
-            Some(length3(sub3(relative, scale3(up, height * t))))
+            Some(length(minus(relative, scaled(up, height * t))))
         }
     }
 }
@@ -88,33 +95,13 @@ pub fn volume_apparent_position(volume: SoundVolume, origin: [f32; 3], up: [f32;
         return origin;
     }
     let up = unit_or_world_up(up);
-    let t = (dot3(sub3(listener, origin), up) / height).clamp(0.0, 1.0);
-    add3(origin, scale3(up, height * t))
+    let t = (dot(minus(listener, origin), up) / height).clamp(0.0, 1.0);
+    plus(origin, scaled(up, height * t))
 }
 
 fn unit_or_world_up(v: [f32; 3]) -> [f32; 3] {
-    let l = length3(v);
-    if l.is_finite() && l > 1.0e-6 { scale3(v, 1.0 / l) } else { [0.0, 0.0, 1.0] }
-}
-
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn scale3(a: [f32; 3], k: f32) -> [f32; 3] {
-    [a[0] * k, a[1] * k, a[2] * k]
-}
-
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn length3(a: [f32; 3]) -> f32 {
-    dot3(a, a).sqrt()
+    let l = length(v);
+    if l.is_finite() && l > 1.0e-6 { scaled(v, 1.0 / l) } else { [0.0, 0.0, 1.0] }
 }
 
 /// Where a sound scenery's distances came from.
@@ -147,6 +134,9 @@ pub struct SoundSceneryMarker {
     pub override_bounds: Option<(f32, f32)>,
     /// The definition's `sound_looping` tags (what the card auditions).
     pub loops: Vec<String>,
+    /// Halo 4 and H2AMP's stored definition maximum, before the loop bounds
+    /// are folded into it.
+    stored_maximum: Option<f32>,
 }
 
 impl SoundSceneryMarker {
@@ -184,7 +174,7 @@ impl SoundData {
 /// an object's `attachments` at the root, later games under `object`).
 fn find_block_elements<'a>(s: &TagStruct<'a>, name: &str, depth: usize) -> Option<Vec<TagStruct<'a>>> {
     if s.field(name).and_then(|f| f.as_block()).is_some() {
-        return Some(elements_of(s, name));
+        return Some(s.elements(name));
     }
     if depth == 0 {
         return None;
@@ -213,11 +203,12 @@ fn strip_extension(path: String, extension: &str) -> String {
 #[derive(Debug, Clone, Default, PartialEq)]
 struct DefinitionSound {
     loops: Vec<String>,
+    stored_maximum: Option<f32>,
 }
 
-fn definition_sound(p: &BackendTags, path: &str, warnings: &mut Vec<String>) -> DefinitionSound {
+fn definition_sound(tags: &Tags, path: &str, warnings: &mut Vec<String>) -> DefinitionSound {
     let mut out = DefinitionSound::default();
-    let definition = match p.read_tag("sound_scenery", path) {
+    let definition = match tags.tag((b"ssce", path)) {
         Ok(tag) => tag,
         Err(error) => {
             warnings.push(format!("sound_scenery {path}: {error}"));
@@ -225,6 +216,12 @@ fn definition_sound(p: &BackendTags, path: &str, warnings: &mut Vec<String>) -> 
         }
     };
     let root = definition.root();
+    if tags.rules().sound.wwise {
+        // The second of the four trailing words (+472) is read as a float
+        // by Halo 4 0x1406E9BA0 and H2AMP 0x1406E8290.
+        let maximum = f32::from_bits(root.int("YJNXHAWAO2") as u32);
+        out.stored_maximum = (maximum.is_finite() && maximum > 0.0).then_some(maximum);
+    }
     for attachment in find_block_elements(&root, "attachments", 2).unwrap_or_default() {
         out.loops.extend(refs_of_group(&attachment, *b"lsnd", "sound_looping"));
     }
@@ -232,51 +229,33 @@ fn definition_sound(p: &BackendTags, path: &str, warnings: &mut Vec<String>) -> 
 }
 
 /// Every sound scenery's distances as the engine resolves them, through the
-/// resolver the voices use (native.md §1 "Consequence": "replace the
-/// overlay's inferred all-reference min/max with a shared, game-aware
-/// resolver"): each looping sound's [`loop_distance_bounds`] (its tracks'
-/// and details' sounds by role, class defaults from `classes`, the tag's
-/// runtime bounds when none contributes), the smallest minimum and largest
-/// maximum over the definition's loops, then the element's override
-/// ([`placement_distance`]). A loop or sound that does not read
-/// contributes nothing (the loop is noted once in the warnings).
-///
-/// [`loop_distance_bounds`]: crate::sound::game_sound_spatialization::loop_distance_bounds
-pub fn resolve_scenery_distances(data: &mut SoundData, p: &BackendTags, classes: &crate::sound::sound_classes::SoundClasses, options: &crate::sound::sound_definitions::SoundReadOptions) {
-    use crate::sound::game_sound_spatialization::DistanceBounds;
-    use crate::sound::looping_sound_definitions::read_looping_sound;
-    use crate::sound::sound_definitions::{SoundDefinition, read_sound_definition};
-    use std::cell::RefCell;
-    use std::sync::Arc;
-    if data.scenery.is_empty() {
-        return;
-    }
-    let game = p.game();
-    let sounds: RefCell<HashMap<String, Option<Arc<SoundDefinition>>>> = RefCell::new(HashMap::new());
+/// resolver the voices use: each looping sound's [`loop_distance_bounds`]
+/// (its tracks' and details' sounds by role, class defaults from `tables`,
+/// the tag's runtime bounds when none contributes), the smallest minimum and
+/// largest maximum over the definition's loops (Halo 4 and H2AMP:
+/// `wwise_definition_distances`), then the element's override
+/// ([`placement_distance`]). A loop or sound that does not read contributes
+/// nothing (the loop is noted once in the warnings). Everything comes from
+/// the forms, which hold no samples.
+pub fn resolve_scenery_distances(data: &mut SoundData, tags: &Tags, tables: &SoundTables) {
+    let Some(game) = tags.game() else { return };
+    // A tag that did not read is no contributor: its empty definition would
+    // otherwise lend the class's bounds.
     let sound = |path: &str| -> Option<Arc<SoundDefinition>> {
-        let key = path.to_ascii_lowercase();
-        if let Some(known) = sounds.borrow().get(&key) {
-            return known.clone();
-        }
-        let definition = read_sound_definition(p, path, options);
-        // A tag that did not read is no contributor (its empty definition
-        // would otherwise lend the class's bounds).
-        let read = (!definition.notes.iter().any(|note| note.starts_with("MissingTag"))).then_some(definition);
-        sounds.borrow_mut().insert(key, read.clone());
-        read
+        let definition = tags.runtime::<SoundDefinition>((b"snd!", path), &SoundParams::default()).ok()?;
+        (!definition.notes.iter().any(|note| note.starts_with("MissingTag"))).then_some(definition)
     };
-    let class = |index: Option<u16>| classes.class(index).cloned();
+    let class = |index: Option<u16>| tables.classes.class(index).cloned();
+    let wwise = SoundRules::of(game).wwise;
     let mut loops: HashMap<String, Option<DistanceBounds>> = HashMap::new();
-    let mut warnings = Vec::new();
     for scenery in &mut data.scenery {
-        let mut bounds: Option<(f32, f32)> = None;
+        let mut bounds = scenery.stored_maximum.map(|maximum| (f32::MAX, maximum));
         for path in &scenery.loops {
-            let resolved = *loops.entry(path.to_ascii_lowercase()).or_insert_with(|| match read_looping_sound(p, path) {
-                // H4 / H2AMP: the loop's own `maximum radius` (< 0.1 → 7.0,
-                // native.md §2) when nothing else bounds it.
-                Ok(looping) => crate::sound::game_sound_spatialization::loop_distance_bounds_with_radius(game, &looping, crate::sound::game_sound_spatialization::read_loop_maximum_radius(p, path), &sound, &class),
+            let resolved = *loops.entry(path.to_ascii_lowercase()).or_insert_with(|| match tags.runtime::<LoopingSoundDefinition>((b"lsnd", path.as_str()), &()) {
+                Ok(looping) if wwise => Some(wwise_definition_distances(&looping, &sound)),
+                Ok(looping) => loop_distance_bounds(game, &looping, &sound, &class),
                 Err(error) => {
-                    warnings.push(error);
+                    data.warnings.push(format!("sound_looping {path}: {error}"));
                     None
                 }
             });
@@ -284,64 +263,25 @@ pub fn resolve_scenery_distances(data: &mut SoundData, p: &BackendTags, classes:
                 bounds = Some(bounds.map_or((b.minimum, b.maximum), |(lo, hi)| (lo.min(b.minimum), hi.max(b.maximum))));
             }
         }
+        let bounds = bounds.filter(|(_, hi)| *hi > 0.0).map(|(lo, hi)| (lo.min(hi), hi));
         let (distance, source) = resolved_distance(game, scenery.override_bounds, bounds);
         scenery.distance = distance;
         scenery.distance_source = source;
     }
-    data.warnings.extend(warnings);
 }
 
-/// The element's `sound_scenery` struct (Halo 2 on): volume, override.
-///
-/// The override ([`PlacementOverride`]) carries every field the element
-/// authors, each overriding on its own (producers.md: Ares
-/// `game_sound.cpp:3094–3151`, positive minimum, maximum, inner and outer
-/// cone **independently**, the outer cone gain when below unity; Reach
-/// `0x140263140` replaces each nonzero field of its `override distance
-/// parameters` independently, spatial.md):
-///
-/// - Halo 2 / 3 / ODST: `override distance bounds` (minimum, maximum).
-/// - Reach on: `override distance parameters` (the whole
-///   `sound_distance_parameters_struct`: don't obstruct, don't play, attack,
-///   minimum, sustain begin and end, maximum, sustain dB).
-/// - Every title: `override cone angle bounds` (inner, outer) and
-///   `override outer cone gain` dB.
-///
-/// `None` when nothing overrides. A minimum-only override is kept so
-/// [`sound_distance_bounds`] can apply the game's rule.
-///
-/// [`sound_distance_bounds`]: crate::sound::game_sound_spatialization::sound_distance_bounds
-pub(crate) fn element_sound(element: &TagStruct<'_>) -> Option<(SoundVolume, Option<PlacementOverride>)> {
-    let s = element.descend("sound_scenery")?;
-    let height = s.read_real("height").unwrap_or(0.0);
-    let volume = match s.field("volume type") {
-        Some(f) if f.enum_is("vertical cylinder") => SoundVolume::Cylinder { height },
-        Some(f) if f.enum_is("pill") => SoundVolume::Pill { height },
-        _ => SoundVolume::Sphere,
-    };
-    let mut over = PlacementOverride::default();
-    if let Some(parameters) = s.field("override distance parameters").and_then(|f| f.as_struct()) {
-        let real = |name: &str| crate::sound::sound_definitions::number(&parameters, name).unwrap_or(0.0);
-        over.minimum = real("minimum distance");
-        over.maximum = real("maximum distance");
-        over.envelope = DistanceEnvelope {
-            dont_obstruct: real("don't obstruct distance"),
-            dont_play: real("don't play distance"),
-            attack: real("attack distance"),
-            sustain_begin: real("sustain begin distance"),
-            sustain_end: real("sustain end distance"),
-            sustain_db: real("sustain db"),
-        };
-    } else {
-        let bounds = s.read_real_bounds("override distance bounds");
-        over.minimum = bounds.lower;
-        over.maximum = bounds.upper;
-    }
-    let cone = s.read_angle_bounds("override cone angle bounds");
-    over.inner_cone_angle = cone.lower;
-    over.outer_cone_angle = cone.upper;
-    over.outer_cone_gain_db = crate::sound::sound_definitions::number(&s, "override outer cone gain").unwrap_or(0.0);
-    Some((volume, (!over.is_empty()).then_some(over)))
+/// What one attached looping sound gives a Halo 4 or H2AMP `sound_scenery`
+/// as the game loads it (`0x1406E9BA0`, H2AMP `0x1406E8290`): the minimum is
+/// its lower `runtime distance bounds`; the maximum the largest of its upper
+/// one and the `Max Radius` of its first track's `in` and `loop`. The caller
+/// also includes the scenery definition's stored maximum.
+fn wwise_definition_distances(looping: &LoopingSoundDefinition, sound: &dyn Fn(&str) -> Option<Arc<SoundDefinition>>) -> DistanceBounds {
+    let (lower, upper) = looping.distance_bounds;
+    let radius = |path: &Option<String>| path.as_deref().and_then(sound).map_or(0.0, |s| s.events.max_radius);
+    let track = looping.tracks.first().map_or(0.0, |track| radius(&track.r#in).max(radius(&track.r#loop)));
+    let maximum = if upper.is_finite() { upper.max(track) } else { track };
+    let minimum = if lower.is_finite() { lower.max(0.0) } else { 0.0 };
+    DistanceBounds { minimum, maximum, minimum_source: "loop", maximum_source: "loop" }
 }
 
 /// An authored override's distance pair as the bounds resolver wants it:
@@ -376,15 +316,13 @@ fn up_of(orientation: &SubjectOrientation) -> [f32; 3] {
 }
 
 /// The level's sound markers: the subject table's sound scenery (each
-/// definition's looping sounds read through `p`; its distances are the
+/// definition's looping sounds read through `tags`; its distances are the
 /// element's override alone until the caller runs
 /// [`resolve_scenery_distances`] with the classes it plays) and acoustic
-/// volumes, and the
-/// acoustic transitions (the scenario's sound scenery resource when it
-/// names one, else the inline block).
-pub fn read_sound(level: &Level, table: &SubjectTable, p: &BackendTags) -> SoundData {
+/// volumes, and the scenario's acoustic transitions, joined over its layers
+/// (Reach's sound scenery resource, Halo 4's child scenarios).
+pub fn read_sound(level: &Level, table: &SubjectTable, tags: &Tags) -> SoundData {
     let mut out = SoundData::default();
-    let mut owners = OwnerTags::new(&level.scenario.path);
     let mut definitions: HashMap<String, DefinitionSound> = HashMap::new();
     let id = SubjectBlockId::Object(ObjectType::SoundScenery);
     if let Some(block) = table.block(id) {
@@ -393,29 +331,31 @@ pub fn read_sound(level: &Level, table: &SubjectTable, p: &BackendTags) -> Sound
             let read = match &definition {
                 Some(path) => {
                     if !definitions.contains_key(path) {
-                        let value = definition_sound(p, path, &mut out.warnings);
+                        let value = definition_sound(tags, path, &mut out.warnings);
                         definitions.insert(path.clone(), value);
                     }
                     definitions.get(path).cloned().unwrap_or_default()
                 }
                 None => DefinitionSound::default(),
             };
-            let (volume, placement) = with_element(&mut owners, p, table, block.row, e, |s| element_sound(&s)).flatten().unwrap_or((SoundVolume::Sphere, None));
-            let over = placement.and_then(|p| p.distance_bounds()).and_then(|(lo, hi)| override_of(lo, hi));
+            let subject = SubjectRef::element(e.source, id, e.index);
+            let placement = level.scenario.slot_of(&subject).and_then(|slot| level.scenario.placements[slot].sound);
+            let over = placement.and_then(|p| p.distances).and_then(|p| p.distance_bounds()).and_then(|(lo, hi)| override_of(lo, hi));
             // The override alone: the caller resolves the loops' bounds
             // with the classes of its edition (`resolve_scenery_distances`).
             let (distance, distance_source) = resolved_distance(table.game, over, None);
             out.scenery.push(SoundSceneryMarker {
-                subject: SubjectRef::element(e.source.into(), id, e.index),
+                subject,
                 name: e.name.clone(),
                 definition,
                 position: e.position.to_array(),
                 up: normalize(up_of(&e.orientation)),
-                volume,
+                volume: placement.map_or(SoundVolume::Sphere, |p| p.volume),
                 distance,
                 distance_source,
                 override_bounds: over,
                 loops: read.loops,
+                stored_maximum: read.stored_maximum,
             });
         }
     }
@@ -423,7 +363,12 @@ pub fn read_sound(level: &Level, table: &SubjectTable, p: &BackendTags) -> Sound
         let Some(block) = table.block(kind.block()) else { continue };
         out.volumes.extend(block.elements.iter().filter_map(|e| volume_of(kind, e)));
     }
-    out.transitions = acoustic_transitions(level, table.game, p, &mut out.warnings);
+    if SoundRules::of(table.game).acoustic_volumes {
+        let transitions = level.scenario.acoustics.transitions.iter().enumerate();
+        out.transitions = transitions
+            .map(|(index, t)| AcousticTransition { index, center: t.center, forward: t.forward, up: t.up, half_width: t.width, half_height: t.height })
+            .collect();
+    }
     out
 }
 
@@ -479,5 +424,21 @@ mod tests {
         // A full override wins everywhere; a zero minimum keeps the definition's.
         assert_eq!(resolved_distance(GameId::Halo3, Some((2.0, 20.0)), def).0, Some((2.0, 20.0)));
         assert_eq!(resolved_distance(GameId::Halo2, Some((0.0, 20.0)), def).0, Some((1.0, 20.0)));
+    }
+
+    #[test]
+    fn wwise_scenery_reads_the_stored_maximum_as_float_bits() {
+        use blam_tags::{TagFieldData, TagFile};
+        use crate::tag_files::test_kits::{definitions_root, documents};
+
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            let mut tag = TagFile::new(definitions_root().join(game.as_str()).join("sound_scenery.json")).expect("the scenery definition");
+            let mut root = tag.root_mut();
+            root.field_mut("YJNXHAWAO2").expect("the stored maximum").set(TagFieldData::LongInteger(54.25_f32.to_bits() as i32)).expect("a long integer");
+            let kit = documents(game, vec![(b"ssce", "scenery\\emitter", tag)]);
+            let mut warnings = Vec::new();
+            let read = definition_sound(&kit.tags(), "scenery\\emitter", &mut warnings);
+            assert_eq!(read.stored_maximum, Some(54.25), "{game:?}: {warnings:?}");
+        }
     }
 }

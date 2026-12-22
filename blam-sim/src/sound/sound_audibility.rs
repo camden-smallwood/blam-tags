@@ -85,12 +85,9 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
 use crate::scenario::scenario_constants::BspIndex;
-use crate::scenario::scenario_lights::{elements_of, has_flag};
-use crate::scenario::scenario_zone_sets::BspSelection;
 use crate::scenario::scenario_zone_state::Level;
-use crate::sound::sound_obstruction::AudibilityRow;
+use crate::sound::sound_obstruction::{AudibilityRow, active_zone_set_pvs};
 use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::tag_files::BackendTags;
 
 /// A room pair whose portal-path distance is below this is a door candidate
 /// for the room (Sapien `0x140621610`: `distance < 20.0`).
@@ -198,10 +195,12 @@ pub struct RoomAssignment {
     pub masters: Vec<ClusterReference>,
 }
 
-/// Index of the unordered room pair `(a, b)`, `a ≠ b`, in an `n`-room packed
-/// distance table: for `i < j`, `i·n − i(i + 1)/2 + j − i − 1`
-/// (h3-audibility.md step 5; acoustic-dsp.md "Resolve the zone"). `None`
-/// on the diagonal (not stored) or out of range.
+/// Index of the unordered pair `(a, b)`, `a ≠ b`, of `n` rooms or clusters in
+/// a packed table: for `i < j`, `i·n − i(i + 1)/2 + j − i − 1`
+/// (h3-audibility.md step 5; acoustic-dsp.md "Resolve the zone"), which is
+/// the `j + i(n − 1) − i(i + 1)/2 − 1` of Halo CE's sound PAS (`0x891490`)
+/// and of Halo 2's cluster distances and sound PAS (`0x52B330`,
+/// `0x52B4B0`). `None` on the diagonal (not stored) or out of range.
 pub fn pair_index(n: usize, a: usize, b: usize) -> Option<usize> {
     let (i, j) = (a.min(b), a.max(b));
     if i == j || j >= n {
@@ -909,28 +908,20 @@ pub fn generate(input: &AudibilityInput) -> Result<AudibilityRow, String> {
 }
 
 /// The generator's input from a prepared level: the active BSPs' portal
-/// graph (`level.portals`), the `no one can hear through this` bit read by
-/// name from each structure tag (the portal graph keeps the other four
-/// flags), the seams, and the active zone set's door lists through its PVS
-/// index. Notes say what could not be read.
-pub fn input_from_level(level: &Level, tags: Option<&BackendTags>) -> (AudibilityInput, Vec<String>) {
+/// graph (`level.portals`), each structure's `no one can hear through this`
+/// portals (`StructureSound::silent_portals`; the portal graph keeps the
+/// other four flags), the seams, and the active zone set's door lists
+/// through its PVS index. Notes say what could not be used.
+pub fn input_from_level(level: &Level) -> (AudibilityInput, Vec<String>) {
     let mut notes = Vec::new();
     let mut input = AudibilityInput { scenario_bsp_count: level.scenario.bsps.len(), ..AudibilityInput::default() };
     let mut graphs: Vec<_> = level.portals.bsps.iter().filter(|g| level.active.contains(g.index)).collect();
     graphs.sort_by_key(|g| g.index);
     for g in graphs {
-        let hearing: Vec<bool> = match (tags, level.scenario.bsps.get(usize::from(g.index)).and_then(|s| s.structure.as_ref())) {
-            (Some(tags), Some(reference)) => match tags.read_reference(reference) {
-                Ok(tag) => elements_of(&tag.root(), "cluster portals").iter().map(|p| has_flag(p, "flags", "no one can hear through this")).collect(),
-                Err(e) => {
-                    notes.push(format!("InputUnavailable: BSP {}: structure did not read ({e:?}); `no one can hear through this` taken as clear", g.index));
-                    Vec::new()
-                }
-            },
-            _ => Vec::new(),
-        };
-        if !hearing.is_empty() && hearing.len() != g.portals.len() {
-            notes.push(format!("InputUnavailable: BSP {}: {} tag portals for {} graph portals; `no one can hear through this` taken as clear", g.index, hearing.len(), g.portals.len()));
+        let silent = level.bsp(g.index).map_or(&[][..], |b| &b.structure.parts.sound.silent_portals[..]);
+        let silent_known = silent.len() == g.portals.len();
+        if !silent_known {
+            notes.push(format!("InputUnavailable: BSP {}: {} tag portals for {} graph portals; `no one can hear through this` taken as clear", g.index, silent.len(), g.portals.len()));
         }
         let portals = g
             .portals
@@ -947,7 +938,7 @@ pub fn input_from_level(level: &Level, tags: Option<&BackendTags>) -> (Audibilit
                     door: p.flags.door,
                     no_way: p.flags.no_way,
                     one_way_reversed: p.flags.one_way_reversed,
-                    no_one_can_hear: hearing.len() == g.portals.len() && hearing[i],
+                    no_one_can_hear: silent_known && silent[i],
                 },
             })
             .collect();
@@ -955,24 +946,22 @@ pub fn input_from_level(level: &Level, tags: Option<&BackendTags>) -> (Audibilit
         for c in 0..cluster_portals.len() {
             let Ok(cluster) = u16::try_from(c) else { break };
             let me = ClusterReference { bsp: g.index, cluster };
-            let links = level.portals.seams.connected_cluster_references(me, false);
+            let links = level.seams.connected_cluster_references(me, false);
             if !links.is_empty() {
                 input.seam_links.insert(me, links);
             }
         }
         input.bsps.push(AudibilityBsp { index: g.index, cluster_portals, portals });
     }
-    if let BspSelection::ZoneSet(set) = level.selection
-        && let Some(pvs) = level.scenario.zone_sets.get(usize::from(set)).and_then(|z| z.pvs_index).and_then(|i| level.scenario.zone_set_pvs.get(usize::from(i)))
-    {
-        input.doors = pvs.portal_device_map.iter().map(|m| m.game_portal_to_portal.clone()).collect();
+    if let Some(pvs) = active_zone_set_pvs(level) {
+        input.doors = pvs.device_maps.iter().map(|m| m.game_portals.clone()).collect();
     }
     (input, notes)
 }
 
 /// [`input_from_level`] then [`generate`].
-pub fn generate_for_level(level: &Level, tags: Option<&BackendTags>) -> (Result<AudibilityRow, String>, Vec<String>) {
-    let (input, notes) = input_from_level(level, tags);
+pub fn generate_for_level(level: &Level) -> (Result<AudibilityRow, String>, Vec<String>) {
+    let (input, notes) = input_from_level(level);
     (generate(&input), notes)
 }
 
@@ -1012,6 +1001,8 @@ mod tests {
                 assert_eq!(pair_index(n, i, j), Some(expected));
                 assert_eq!(pair_index(n, j, i), Some(expected));
                 assert_eq!(pair_index(n, i, j), Some(i * n - i * (i + 1) / 2 + j - i - 1));
+                // As Halo CE and Halo 2 write it.
+                assert_eq!(pair_index(n, i, j), Some(j + i * (n - 1) - i * (i + 1) / 2 - 1));
                 expected += 1;
             }
             assert_eq!(pair_index(n, i, i), None);

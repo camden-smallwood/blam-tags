@@ -8,10 +8,24 @@
 //! from a table of its own (`halo2_tag_test` `0x4EBD10`,
 //! `halo2_postprocess_classes`). Fields are read by name through
 //! `TagStruct`; classic.md §4 and native.md §1 are the references.
+//!
+//! [`SoundTables`] is the one form of it and of all else the globals say about
+//! sound; the steps the games run over these tags when they load are done as
+//! it is built.
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use blam_tags::game::GameId;
+use blam_tags::{TagName, TagReferenceAt, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
 
-use crate::tag_files::BackendTags;
+use crate::sound::game_sound_spatialization::gain_to_decibels;
+use crate::sound::sound_definitions::{DistanceEnvelope, bounds, flag, missing_tag, number, number_deep, read_distance_parameters, struct_named};
+use crate::sound::sound_environment_definitions::{FilterPair, FilterPairs};
+use crate::sound::sound_loops_halo3::OdstClassGate;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+use crate::tag_files::{LoadedTag, TagLoadError, Tags};
 
 /// What a class does when its recording is not ready in time
 /// (`cache miss mode`).
@@ -41,7 +55,7 @@ pub struct SoundClass {
     /// [`crate::sound::game_sound_spatialization::reach_distance_parameters`]).
     /// All zero for earlier titles, whose classes store only `distance
     /// bounds`.
-    pub default_envelope: crate::sound::sound_definitions::DistanceEnvelope,
+    pub default_envelope: DistanceEnvelope,
     /// Halo 2 `inner_silence_distance` (class +92), the fallback of a
     /// sound's own when that is not positive (`halo2_tag_test` `0x4E8030`;
     /// [`crate::sound::sound_definitions::SoundPlayback::inner_silence_distance`]).
@@ -166,7 +180,7 @@ pub struct SoundClass {
     /// The internal flags `multilingual` and `don't strip languages`
     /// together (`& 0x180`): Reach's sound postprocess gives each
     /// permutation of the class one runtime language row per language
-    /// (`reach_tag_test` `0x140269580`; `class_keeps_every_language`).
+    /// (`reach_tag_test` `0x140269580`).
     /// Read by option name.
     pub keeps_every_language: bool,
     /// The internal flag `stops with object` (Halo 2 on, read by option
@@ -185,7 +199,7 @@ pub struct SoundClass {
     /// where the layout has neither field (Halo CE – Halo 3). Only ODST's
     /// `0x140337F00` is applied
     /// ([`crate::sound::sound_loops_halo3::odst_class_admits`]).
-    pub odst_gate: crate::sound::sound_loops_halo3::OdstClassGate,
+    pub odst_gate: OdstClassGate,
 }
 
 /// The shape of a loop voice's fade (h2-paired-loops.md "Fade controls",
@@ -238,7 +252,8 @@ impl SoundClass {
     /// (`sound_manager.cpp:1996-1997`, `:4270-4310`); acoustic-dsp.md: the
     /// air and underwater levels differ for 39 of 54 Halo 3 classes, 48/64
     /// ODST, 55/71 Reach. Only the titles of
-    /// [`underwater_propagation_applies`] use it.
+    /// [`crate::sound::sound_rules::SoundRules::underwater_propagation`] use
+    /// it.
     pub fn in_water(&self) -> SoundClass {
         SoundClass {
             room_gain_db: self.underwater_room_gain_db,
@@ -248,21 +263,22 @@ impl SoundClass {
             ..self.clone()
         }
     }
-}
 
-/// Whether `game` has a listener-underwater propagation the preview
-/// models: Halo 3, ODST and Reach (the class `underwater` pairs, the
-/// `sound_global_propagation` `underwater propagation` bed, ducking,
-/// reverb and entry/exit one-shots; Ares `sound_try_to_get_global_propagation`
-/// `0x1801B78A0`, Reach `0x1400D0060`). Halo CE's water is its fog's `is
-/// water` environment pair (the environment selection's own); Halo 2 has
-/// no listener medium; Halo 4 and H2AMP route it through Wwise, which the
-/// preview does not model.
-pub fn underwater_propagation_applies(game: GameId) -> bool {
-    matches!(game, GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach)
-}
+    /// Whether each recording of the class keeps all its languages: the
+    /// internal flags `multilingual` and `don't strip languages` together
+    /// (`reach_tag_test` `0x140269580`).
+    pub fn keeps_every_language(&self) -> bool {
+        self.keeps_every_language
+    }
 
-impl SoundClass {
+    /// Which FMOD bank the class's recordings are in: `Some(true)` the
+    /// language's, `Some(false)` `sfx.fsb` (classic-language.md,
+    /// language-route.md). A sound whose class the table does not have is
+    /// `None`, and both banks are searched.
+    pub fn multilingual(&self) -> Option<bool> {
+        Some(self.multilingual)
+    }
+
     /// A class with no limits and the given default distances.
     pub fn unlimited(index: u16, name: &str, min: f32, max: f32) -> Self {
         SoundClass {
@@ -270,7 +286,7 @@ impl SoundClass {
             name: name.to_owned(),
             default_minimum_distance: min,
             default_maximum_distance: max,
-            default_envelope: crate::sound::sound_definitions::DistanceEnvelope::default(),
+            default_envelope: DistanceEnvelope::default(),
             inner_silence_distance: 0.0,
             max_sounds_per_tag: 0,
             max_sounds_per_object: 0,
@@ -308,7 +324,7 @@ impl SoundClass {
             multilingual: false,
             keeps_every_language: false,
             stops_with_object: false,
-            odst_gate: crate::sound::sound_loops_halo3::OdstClassGate::default(),
+            odst_gate: OdstClassGate::default(),
         }
     }
 }
@@ -330,38 +346,263 @@ impl SoundClasses {
         index.and_then(|i| self.classes.get(i as usize))
     }
 
-    /// The game's classes: read from its `sound_classes` tag through `tags`
-    /// (Halo 3 on), or the executable's table (Halo CE, Halo 2). Never
-    /// fails: a class table that cannot be read gives an empty table and a
-    /// note, and sounds then keep their own distances.
-    ///
-    /// Halo 2 reads its `legacy sound classes` (the default edition); use
-    /// [`Self::read_for_edition`] for the remastered ones.
-    pub fn read(tags: &BackendTags) -> SoundClasses {
-        Self::read_for_edition(tags, false)
-    }
-
-    /// [`Self::read`], choosing Halo 2's `remastered sound classes` when
-    /// `h2_remastered` (Halo 2 MCC's `sound_globals` names both; other games
-    /// have one table).
-    pub fn read_for_edition(tags: &BackendTags, h2_remastered: bool) -> SoundClasses {
-        let game = tags.game();
-        match game {
-            GameId::HaloCe => halo1_classes(),
-            GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => read_tag_classes(tags, h2_remastered),
-            _ => {
-                let mut classes = SoundClasses::empty(game);
-                classes.notes.push(format!("no sound classes for {game:?}"));
-                classes
-            }
-        }
-    }
-
-    /// An empty table (tests, unknown games).
+    /// An empty table: a title without sound classes, and what is there while
+    /// they could not be read.
     pub fn empty(game: GameId) -> SoundClasses {
         SoundClasses { game, classes: Vec::new(), source: String::new(), notes: Vec::new() }
     }
 }
+
+// ---- everything the globals say about sound ----
+
+/// The tag [`SoundTables`] is asked for on.
+const GLOBALS: (&[u8; 4], &str) = (b"matg", r"globals\globals");
+
+/// Everything the globals and the tags they name say about sound: one form,
+/// asked for on the `globals` tag. What a kit lacks is a note and the default
+/// beside it; Halo CE's classes and materials are its executable's, so its
+/// globals are not read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoundTables {
+    pub classes: Arc<SoundClasses>,
+    pub globals: Arc<SoundGlobals>,
+    /// Reach's named skip fractions, by a permutation's skip type: the
+    /// `sound combat dialogue constants` (`spk!`) `almost never`, `rarely`,
+    /// `somewhat` and `often` are rows 0 to 3, and its 24 padding bytes the
+    /// zeros of 4 to 9 (the selector reads `+4 * index` for an index up to
+    /// 9, `0x1402644C0`; `0x1400CB4A0`). Without the tag every named skip
+    /// reads 0, as the selector's fallback does. Zeros for the other titles.
+    pub reach_named_skips: [f32; 10],
+    /// Halo 2's one remastered-only sound that legacy mode still plays: the
+    /// sound in the second row of the globals' `custom references`.
+    /// `halo2_tag_test` `0x450F10` rejects a `play only in remastered mode`
+    /// sound in legacy mode unless its index equals `0x4D1A50`'s; that helper
+    /// returns the cached index `dword_10054A8`, set at map init `0x4D1BB0`,
+    /// else the tag index at `+12` of element 1 of the 16-byte block at
+    /// globals `+236`, when the block has more than one element.
+    pub halo2_legacy_exempt: Option<TagReference>,
+    /// Reach: the `sound mix`'s `default transmission settings` (obstruction,
+    /// occlusion), which `0x1401F49C0` reads at globals `+980` -> `+60`.
+    /// `None` without one; the executable then uses
+    /// [`FilterPairs::FALLBACK`].
+    pub mix_filters: Option<FilterPairs>,
+    /// The global materials, in the order of the tag's `materials`; for Halo
+    /// CE the executable's material types, whose number is the row.
+    pub materials: Vec<GlobalMaterialSounds>,
+}
+
+/// What one global material says about footsteps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlobalMaterialSounds {
+    /// Lower case.
+    pub name: String,
+    /// Its `material effects`, else those of its nearest parent that names
+    /// some.
+    pub effects: Option<TagReference>,
+    /// ODST: the material whose footsteps it has while it rains (`footsteps
+    /// in rain material name`: "When it's raining, use this as the footstep
+    /// material"; concrete 104 names wet concrete 247), lower case. `None`
+    /// also for a name no material has: an unavailable override keeps the
+    /// material.
+    pub in_rain: Option<String>,
+}
+
+impl SoundTables {
+    /// The tables of a kit that says nothing.
+    pub(crate) fn empty(game: GameId) -> SoundTables {
+        SoundTables {
+            classes: Arc::new(SoundClasses::empty(game)),
+            globals: Arc::default(),
+            reach_named_skips: [0.0; 10],
+            halo2_legacy_exempt: None,
+            mix_filters: None,
+            materials: Vec::new(),
+        }
+    }
+
+    /// [`Self::empty`] with what Halo CE's executable carries.
+    fn halo1() -> SoundTables {
+        let materials = HALO1_MATERIAL_TYPES.iter().map(|&name| GlobalMaterialSounds { name: name.to_owned(), effects: None, in_rain: None }).collect();
+        SoundTables { classes: Arc::new(halo1_classes()), materials, ..SoundTables::empty(GameId::HaloCe) }
+    }
+}
+
+impl RuntimeTag for SoundTables {
+    /// Halo 2's edition: the remastered one has a class table of its own.
+    /// False for every other game.
+    type Params = bool;
+    const LAYER: u8 = layer::LEAF + 1;
+
+    fn build(cx: &BuildContext<'_>, h2_remastered: &bool) -> Result<Self, TagLoadError> {
+        let Some(game) = cx.game() else {
+            return Err(TagLoadError::NotUsable { file: format!("{}.globals", cx.key().name), why: "no game to read it for".into() });
+        };
+        if game == GameId::HaloCe {
+            return Ok(SoundTables::halo1());
+        }
+        let mut tables = SoundTables::empty(game);
+        let mut globals = SoundGlobals::default();
+        let own = match cx.own() {
+            Ok(own) => Some(own),
+            Err(error) => {
+                let note = missing_tag("globals", cx.key().name.as_str(), error)?;
+                globals.notes.push(format!("{note}; no sound mix or propagation"));
+                None
+            }
+        };
+        let sound_globals = own.as_ref().and_then(|own| sound_globals_of(&own.root()));
+        tables.classes = Arc::new(read_classes(cx, sound_globals.as_ref(), game, *h2_remastered)?);
+        if let Some(sound_globals) = &sound_globals {
+            tables.mix_filters = globals.read_named_tags(cx, sound_globals)?;
+            if game == GameId::HaloReach {
+                tables.reach_named_skips = read_reach_named_skips(cx, sound_globals, &mut globals.notes)?;
+            }
+        }
+        if let Some(own) = &own {
+            let root = own.root();
+            tables.materials = read_materials(&root, game);
+            if game == GameId::Halo2 {
+                tables.halo2_legacy_exempt = legacy_exempt_row(&root.elements("custom references"));
+            }
+        }
+        tables.globals = Arc::new(globals);
+        Ok(tables)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let classes: usize = self.classes.classes.iter().map(|class| size_of::<SoundClass>() + class.name.capacity()).sum();
+        let path = |reference: &Option<TagReference>| reference.as_ref().map_or(0, |reference| reference.path.capacity());
+        let materials: usize = self
+            .materials
+            .iter()
+            .map(|material| size_of::<GlobalMaterialSounds>() + material.name.capacity() + path(&material.effects) + material.in_rain.as_ref().map_or(0, String::capacity))
+            .sum();
+        classes + materials
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
+}
+
+/// The globals' one `sound globals` element.
+fn sound_globals_of<'a>(globals: &TagStruct<'a>) -> Option<TagStruct<'a>> {
+    globals.block_containing("sound globals")?.element(0)
+}
+
+/// The tag `reference` names, or a note that it did not read.
+fn noted_tag(tags: &Tags, group: &str, reference: TagReferenceAt<'_>, notes: &mut Vec<String>) -> Result<Option<LoadedTag>, TagLoadError> {
+    match tags.tag(reference) {
+        Ok(tag) => Ok(Some(tag)),
+        Err(error) => {
+            notes.push(missing_tag(group, reference.name, error)?);
+            Ok(None)
+        }
+    }
+}
+
+/// [`SoundTables::reach_named_skips`] of the constants `sound_globals` names:
+/// all four, or zeros.
+fn read_reach_named_skips(tags: &Tags, sound_globals: &TagStruct<'_>, notes: &mut Vec<String>) -> Result<[f32; 10], TagLoadError> {
+    let mut skips = [0.0; 10];
+    let Some(reference) = sound_globals.reference("sound combat dialogue constants") else { return Ok(skips) };
+    let Some(constants) = noted_tag(tags, "sound_dialogue_constants", reference, notes)? else { return Ok(skips) };
+    let root = constants.root();
+    if let [Some(almost_never), Some(rarely), Some(somewhat), Some(often)] = ["almost never", "rarely", "somewhat", "often"].map(|name| number(&root, name)) {
+        skips[..4].copy_from_slice(&[almost_never, rarely, somewhat, often]);
+    }
+    Ok(skips)
+}
+
+/// [`SoundTables::halo2_legacy_exempt`] of a `custom references` block: row
+/// 1's `custom reference` when there are two or more rows and it names a
+/// sound.
+fn legacy_exempt_row(rows: &[TagStruct<'_>]) -> Option<TagReference> {
+    let reference = rows.get(1)?.reference("custom reference")?;
+    (reference.group == u32::from_be_bytes(*b"snd!")).then(|| TagReference { group: Some(reference.group), path: reference.name.to_owned() })
+}
+
+/// How far up its parents a material looks for its `material effects`: a kit
+/// may name parents in a circle.
+const MOST_PARENTS: usize = 32;
+
+/// The globals' `materials` ([`GlobalMaterialSounds`]). A row without a name
+/// cannot be asked for and is left out.
+fn read_materials(globals: &TagStruct<'_>, game: GameId) -> Vec<GlobalMaterialSounds> {
+    struct Row<'a> {
+        name: String,
+        parent: String,
+        effects: Option<TagReferenceAt<'a>>,
+        in_rain: String,
+    }
+    let rows: Vec<Row<'_>> = globals
+        .elements("materials")
+        .iter()
+        .map(|material| Row {
+            name: material.string_id("name").to_ascii_lowercase(),
+            parent: material.string_id("parent name").to_ascii_lowercase(),
+            effects: material.reference("material effects").filter(|effects| effects.group == u32::from_be_bytes(*b"foot")),
+            in_rain: if game == GameId::Halo3Odst { material.string_id("footsteps in rain material name").to_ascii_lowercase() } else { String::new() },
+        })
+        .filter(|row| !row.name.is_empty())
+        .collect();
+    // The first row of a name is the one that name asks for.
+    let mut by_name: HashMap<&str, usize> = HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        by_name.entry(&row.name).or_insert(index);
+    }
+    let effects_of = |row: usize| {
+        let parents = std::iter::successors(Some(row), |&row| by_name.get(rows[row].parent.as_str()).copied());
+        parents.take(MOST_PARENTS).find_map(|row| rows[row].effects)
+    };
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| GlobalMaterialSounds {
+            name: row.name.clone(),
+            effects: effects_of(index).map(|effects| TagReference { group: Some(effects.group), path: effects.name.to_owned() }),
+            in_rain: by_name.contains_key(row.in_rain.as_str()).then(|| row.in_rain.clone()),
+        })
+        .collect()
+}
+
+/// Halo CE's material types, the order its `material_effects` `materials`
+/// rows are indexed by (`shader` / `model_collision_geometry` `material
+/// type`).
+const HALO1_MATERIAL_TYPES: [&str; 33] = [
+    "dirt",
+    "sand",
+    "stone",
+    "snow",
+    "wood",
+    "metal (hollow)",
+    "metal (thin)",
+    "metal (thick)",
+    "rubber",
+    "glass",
+    "force field",
+    "grunt",
+    "hunter armor",
+    "hunter skin",
+    "elite",
+    "jackal",
+    "jackal energy shield",
+    "engineer skin",
+    "engineer force field",
+    "flood combat form",
+    "flood carrier form",
+    "cyborg armor",
+    "cyborg energy shield",
+    "human armor",
+    "human skin",
+    "sentinel",
+    "monitor",
+    "plastic",
+    "water",
+    "leaves",
+    "elite energy shield",
+    "ice",
+    "hunter shield",
+];
 
 // ---- the global gains, propagation and mix ----
 
@@ -452,53 +693,33 @@ impl SoundGlobals {
     /// The room send's dB for `class`: its reverb gain plus the global room
     /// gain through `real_gain_to_decibels`, unpinned (see the type docs).
     pub fn room_db(&self, class_room_gain_db: f32) -> f32 {
-        finite_or_zero(class_room_gain_db) + crate::sound::game_sound_spatialization::gain_to_decibels(self.global_room_gain)
+        finite_or_zero(class_room_gain_db) + gain_to_decibels(self.global_room_gain)
     }
 
     /// The direct path's dB for `class`, likewise.
     pub fn direct_db(&self, class_direct_gain_db: f32) -> f32 {
-        finite_or_zero(class_direct_gain_db) + crate::sound::game_sound_spatialization::gain_to_decibels(self.direct_path_gain)
+        finite_or_zero(class_direct_gain_db) + gain_to_decibels(self.direct_path_gain)
     }
 
-    /// Read the `sound globals` tags of the game (Halo 2 on; Halo CE has
-    /// none: its classes are the executable's). Never fails: what does not
-    /// read is noted and left `None`; the script gains stay 1.0.
-    pub fn read(tags: &BackendTags) -> SoundGlobals {
-        let mut out = SoundGlobals::default();
-        if tags.game() == GameId::HaloCe {
-            return out;
-        }
-        let Ok(globals) = tags.read_tag_shared("globals", "globals\\globals") else {
-            out.notes.push("MissingTag: globals\\globals did not read; no sound mix or propagation".to_owned());
-            return out;
-        };
-        let root = globals.root();
-        let Some(sound_globals) = root.block_containing("sound globals").and_then(|b| b.element(0)) else {
-            return out;
-        };
-        let reference = |name: &str| -> Option<String> {
-            match sound_globals.field_ci(name)?.value()? {
-                blam_tags::TagFieldData::TagReference(reference) => reference.group_tag_and_name.map(|(_, path)| path).filter(|path| !path.is_empty()),
-                _ => None,
-            }
-        };
-        out.sound_mix = reference("sound mix");
-        out.sound_propagation = reference("sound propagation");
-        if let Some(path) = out.sound_propagation.clone() {
-            let path = strip_group_extension(&path, "sound_global_propagation");
-            match tags.read_tag_shared("sound_global_propagation", &path) {
-                Ok(tag) => out.underwater = read_underwater(&tag.root()),
-                Err(error) => out.notes.push(format!("MissingTag: sound_global_propagation {path}: {error}")),
+    /// Read the tags `sound_globals` names (Halo 2 on). What does not read
+    /// is noted and left `None`; the script gains stay 1.0. Gives the mix's
+    /// [`SoundTables::mix_filters`].
+    fn read_named_tags(&mut self, tags: &Tags, sound_globals: &TagStruct<'_>) -> Result<Option<FilterPairs>, TagLoadError> {
+        if let Some(reference) = sound_globals.reference("sound propagation") {
+            self.sound_propagation = Some(reference.name.to_owned());
+            if let Some(tag) = noted_tag(tags, "sound_global_propagation", reference, &mut self.notes)? {
+                self.underwater = read_underwater(&tag.root());
             }
         }
-        if let Some(path) = out.sound_mix.clone() {
-            let path = strip_group_extension(&path, "sound_mix");
-            match tags.read_tag_shared("sound_mix", &path) {
-                Ok(tag) => out.transmission = read_transmission(&tag.root()),
-                Err(error) => out.notes.push(format!("MissingTag: sound_mix {path}: {error}")),
+        let mut filters = None;
+        if let Some(reference) = sound_globals.reference("sound mix") {
+            self.sound_mix = Some(reference.name.to_owned());
+            if let Some(tag) = noted_tag(tags, "sound_mix", reference, &mut self.notes)? {
+                self.transmission = read_transmission(&tag.root());
+                filters = read_mix_filters(&tag.root());
             }
         }
-        out
+        Ok(filters)
     }
 }
 
@@ -506,17 +727,9 @@ fn finite_or_zero(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
 
-/// `path` without a trailing `.group`.
-fn strip_group_extension(path: &str, group: &str) -> String {
-    match path.rsplit_once('.') {
-        Some((stem, ext)) if ext.eq_ignore_ascii_case(group) => stem.to_owned(),
-        _ => path.to_owned(),
-    }
-}
-
 /// The struct `name` in `s` or a struct or first block element inside it
 /// (at most `depth` levels down).
-fn find_struct<'a>(s: &blam_tags::TagStruct<'a>, name: &str, depth: usize) -> Option<blam_tags::TagStruct<'a>> {
+fn find_struct<'a>(s: &TagStruct<'a>, name: &str, depth: usize) -> Option<TagStruct<'a>> {
     if let Some(field) = s.field_ci(name) {
         if let Some(inner) = field.as_struct() {
             return Some(inner);
@@ -531,10 +744,9 @@ fn find_struct<'a>(s: &blam_tags::TagStruct<'a>, name: &str, depth: usize) -> Op
     s.fields().filter_map(|f| f.as_struct().or_else(|| f.as_block().and_then(|b| b.element(0)))).find_map(|inner| find_struct(&inner, name, depth - 1))
 }
 
-fn read_underwater(root: &blam_tags::TagStruct<'_>) -> Option<UnderwaterPropagation> {
-    use crate::sound::sound_definitions::number;
+fn read_underwater(root: &TagStruct<'_>) -> Option<UnderwaterPropagation> {
     let s = find_struct(root, "underwater propagation", 2)?;
-    let reference = |name: &str| s.read_tag_ref_path(name).filter(|p| !p.is_empty());
+    let reference = |name: &str| s.reference(name).map(|reference| reference.name.to_owned());
     Some(UnderwaterPropagation {
         sound_environment: reference("sound environment"),
         background_sound: reference("background sound"),
@@ -545,8 +757,7 @@ fn read_underwater(root: &blam_tags::TagStruct<'_>) -> Option<UnderwaterPropagat
     })
 }
 
-fn read_transmission(root: &blam_tags::TagStruct<'_>) -> Option<MixTransmission> {
-    use crate::sound::sound_definitions::number;
+fn read_transmission(root: &TagStruct<'_>) -> Option<MixTransmission> {
     let settings = find_struct(root, "default transmission settings", 2)?;
     let pair = |name: &str, fallback: (f32, f32)| -> (f32, f32) {
         find_struct(&settings, name, 0).map_or(fallback, |s| (number(&s, "cutoff frequency").unwrap_or(fallback.0), number(&s, "output gain").unwrap_or(fallback.1)))
@@ -554,36 +765,86 @@ fn read_transmission(root: &blam_tags::TagStruct<'_>) -> Option<MixTransmission>
     Some(MixTransmission { obstruction: pair("obstruction settings", MixTransmission::FALLBACK.obstruction), occlusion: pair("occlusion settings", MixTransmission::FALLBACK.occlusion) })
 }
 
+/// Both filters of a mix, each with its cutoff and its gain; `None` when one
+/// of the four is not there.
+fn read_mix_filters(mix: &TagStruct<'_>) -> Option<FilterPairs> {
+    let settings = struct_named(mix, "default transmission settings")?;
+    let pair = |name: &str| -> Option<FilterPair> {
+        let filter = struct_named(&settings, name)?;
+        Some(FilterPair { cutoff_hz: number(&filter, "cutoff frequency")?, gain_db: number(&filter, "output gain")? })
+    };
+    Some(FilterPairs { obstruction: pair("obstruction settings")?, occlusion: pair("occlusion settings")? })
+}
+
 // ---- Halo 3 on, and Halo 2: the `sound_classes` tag ----
 
 /// The conventional path of a game's classes, when `globals` does not say.
 const SOUND_CLASSES_PATH: &str = "sound\\sound_classes";
 
-/// The `sound_classes` tag `globals\globals` names in its `sound globals`
-/// (Halo 2: `legacy sound classes` or `remastered sound classes`; older
-/// Halo 2 layouts and later games: `sound classes`), else
-/// [`SOUND_CLASSES_PATH`].
-fn sound_classes_path(tags: &BackendTags, h2_remastered: bool, notes: &mut Vec<String>) -> String {
-    let from_globals = || -> Option<String> {
-        let globals = tags.read_tag_shared("globals", "globals\\globals").ok()?;
-        let root = globals.root();
-        let sound_globals = root.block_containing("sound globals")?.element(0)?;
-        let preferred: &[&str] = if h2_remastered { &["remastered sound classes", "sound classes"] } else { &["legacy sound classes", "sound classes"] };
-        preferred.iter().find_map(|name| {
-            let field = sound_globals.field_ci(name)?;
-            match field.value()? {
-                blam_tags::TagFieldData::TagReference(reference) => reference.group_tag_and_name.map(|(_, path)| path).filter(|path| !path.is_empty()),
-                _ => None,
-            }
-        })
-    };
-    match from_globals() {
-        Some(path) => crate::sound::sound_definitions::sound_tag_path(&path).trim_end_matches(".sound_classes").to_owned(),
-        None => {
-            notes.push(format!("globals\\globals names no sound classes; reading {SOUND_CLASSES_PATH}"));
-            SOUND_CLASSES_PATH.to_owned()
+/// The classes of `game`: its `sound_classes` tag, or the executable's table.
+/// One that cannot be read gives an empty table and a note, and sounds then
+/// keep their own distances.
+fn read_classes(tags: &Tags, sound_globals: Option<&TagStruct<'_>>, game: GameId, h2_remastered: bool) -> Result<SoundClasses, TagLoadError> {
+    match game {
+        GameId::HaloCe => Ok(halo1_classes()),
+        GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => read_tag_classes(tags, sound_globals, game, h2_remastered),
+        GameId::CampaignEvolved | GameId::Halo5 => {
+            let mut classes = SoundClasses::empty(game);
+            classes.notes.push(format!("no sound classes for {game:?}"));
+            Ok(classes)
         }
     }
+}
+
+/// The `sound_classes` tag `sound_globals` names (Halo 2: `legacy sound
+/// classes` or `remastered sound classes`; older Halo 2 layouts and later
+/// games: `sound classes`), else the one at [`SOUND_CLASSES_PATH`].
+fn sound_classes_reference<'a>(sound_globals: Option<&TagStruct<'a>>, h2_remastered: bool, notes: &mut Vec<String>) -> TagReferenceAt<'a> {
+    let edition = if h2_remastered { "remastered sound classes" } else { "legacy sound classes" };
+    let named = sound_globals.and_then(|globals| [edition, "sound classes"].into_iter().find_map(|name| globals.reference(name)));
+    named.unwrap_or_else(|| {
+        notes.push(format!("globals\\globals names no sound classes; reading {SOUND_CLASSES_PATH}"));
+        TagReferenceAt { group: u32::from_be_bytes(*b"sncl"), name: SOUND_CLASSES_PATH }
+    })
+}
+
+/// What `read` finds in the row `class` of the game's sound classes: for the
+/// form of a `sound`, which may not ask for [`SoundTables`] (its layer is the
+/// lower one). `None` for a class or a table that is not there; the notes on
+/// it are the table's to give.
+fn read_class_row<T>(tags: &Tags, class: Option<u16>, read: impl FnOnce(&TagStruct<'_>) -> T) -> Result<Option<T>, TagLoadError> {
+    let Some(class) = class else { return Ok(None) };
+    let globals = match tags.tag(GLOBALS) {
+        Ok(globals) => Some(globals),
+        Err(error) => {
+            missing_tag("globals", GLOBALS.1, error)?;
+            None
+        }
+    };
+    let sound_globals = globals.as_ref().and_then(|globals| sound_globals_of(&globals.root()));
+    let mut notes = Vec::new();
+    let reference = sound_classes_reference(sound_globals.as_ref(), false, &mut notes);
+    let Some(tag) = noted_tag(tags, "sound_classes", reference, &mut notes)? else { return Ok(None) };
+    let row = tag.root().block_containing("sound classes").and_then(|block| block.element(usize::from(class)));
+    Ok(row.map(|row| read(&row)))
+}
+
+/// Whether Reach's class `class` keeps every language
+/// ([`SoundClass::keeps_every_language`]). False for a class that is not
+/// there.
+pub(crate) fn reach_class_keeps_every_language(tags: &Tags, class: Option<u16>) -> Result<bool, TagLoadError> {
+    Ok(read_class_row(tags, class, keeps_every_language)?.unwrap_or(false))
+}
+
+/// [`SoundClass::multilingual`] of the class `class` of Halo 3, ODST and
+/// Reach, whose rows say it themselves.
+pub(crate) fn class_is_multilingual(tags: &Tags, class: Option<u16>) -> Result<Option<bool>, TagLoadError> {
+    read_class_row(tags, class, |row| flag(row, "internal flags", "multilingual"))
+}
+
+/// [`SoundClass::keeps_every_language`] of a `sound classes` row.
+fn keeps_every_language(row: &TagStruct<'_>) -> bool {
+    flag(row, "internal flags", "multilingual") && flag(row, "internal flags", "don't strip languages")
 }
 
 /// Read the game's `sound_classes` tag by field name. Every layout from
@@ -596,39 +857,30 @@ fn sound_classes_path(tags: &BackendTags, h2_remastered: bool, notes: &mut Vec<S
 /// kept (classic.md §4). Class names come from the `sound` tag's `class`
 /// enum, not from this table: they are left empty here (Halo 2's named
 /// rows take the executable's names, `halo2_postprocess_classes`).
-fn read_tag_classes(tags: &BackendTags, h2_remastered: bool) -> SoundClasses {
-    use crate::sound::sound_definitions::{bounds, number, number_deep};
-    let game = tags.game();
+fn read_tag_classes(tags: &Tags, sound_globals: Option<&TagStruct<'_>>, game: GameId, h2_remastered: bool) -> Result<SoundClasses, TagLoadError> {
     let mut out = SoundClasses::empty(game);
-    let path = sound_classes_path(tags, h2_remastered, &mut out.notes);
-    out.source.clone_from(&path);
-    let tag = match tags.read_tag_shared("sound_classes", &path) {
-        Ok(tag) => tag,
-        Err(error) => {
-            out.notes.push(format!("MissingTag: sound_classes {path}: {error}"));
-            return out;
-        }
+    let reference = sound_classes_reference(sound_globals, h2_remastered, &mut out.notes);
+    reference.name.clone_into(&mut out.source);
+    let Some(tag) = noted_tag(tags, "sound_classes", reference, &mut out.notes)? else { return Ok(out) };
+    let Some(block) = tag.root().block_containing("sound classes") else {
+        out.notes.push(format!("sound_classes {}: no sound classes block", reference.name));
+        return Ok(out);
     };
-    let root = tag.root();
-    let Some(block) = root.block_containing("sound classes") else {
-        out.notes.push(format!("sound_classes {path}: no sound classes block"));
-        return out;
-    };
-    let count = |s: &blam_tags::TagStruct<'_>, names: &[&str]| -> u16 {
+    let count = |s: &TagStruct<'_>, names: &[&str]| -> u16 {
         names.iter().find_map(|name| number(s, name)).map_or(0, |value| value.clamp(0.0, f32::from(u16::MAX)) as u16)
     };
     // Halo 2: each row's `valid` bits as the tag stores them, for the load's
     // postprocess ([`halo2_postprocess_classes`]).
     let mut halo2_validity: Vec<Halo2RowValidity> = Vec::new();
-    for index in 0..block.len() {
-        let Some(class) = block.element(index) else { continue };
+    for (index, class) in block.iter().enumerate() {
         let distances = bounds(&class, "distance bounds").unwrap_or_else(|| (number_deep(&class, "minimum distance", 2).unwrap_or(0.0), number_deep(&class, "maximum distance", 2).unwrap_or(0.0)));
         // Reach on: the whole `distance parameters` struct, by name (absent
         // fields, and every field of the older `distance bounds` layouts,
         // read as zero: nothing to overlay).
-        let default_envelope = class.field_ci("distance parameters").and_then(|field| field.as_struct()).map(|parameters| crate::sound::sound_definitions::read_distance_parameters(&parameters).envelope).unwrap_or_default();
-        let has = |option: &str| crate::sound::sound_definitions::flag(&class, "flags", option);
-        let internal = |option: &str| crate::sound::sound_definitions::flag(&class, "internal flags", option);
+        let default_envelope = struct_named(&class, "distance parameters").map(|parameters| read_distance_parameters(&parameters).envelope).unwrap_or_default();
+        let has = |option: &str| flag(&class, "flags", option);
+        let internal = |option: &str| flag(&class, "internal flags", option);
+        let gain_bounds = bounds(&class, "gain bounds").unwrap_or((0.0, 0.0));
         let postpone = class.field_ci("cache miss mode").is_some_and(|field| field.enum_is("postpone"));
         if game == GameId::Halo2 {
             halo2_validity.push(Halo2RowValidity { valid: internal("valid"), doppler_factor: internal("valid doppler factor"), obstruction_factor: internal("valid obstruction factor") });
@@ -672,8 +924,8 @@ fn read_tag_classes(tags: &BackendTags, h2_remastered: bool) -> SoundClasses {
             // sound's scale gain modifiers and interpolated by the scale
             // (`gain_lower_db` below,
             // `game_sound_spatialization::scaled_class_gain_db`).
-            gain_db: bounds(&class, "gain bounds").map_or(0.0, |(_, upper)| upper),
-            gain_lower_db: bounds(&class, "gain bounds").map_or(0.0, |(lower, _)| lower),
+            gain_db: gain_bounds.1,
+            gain_lower_db: gain_bounds.0,
             doppler_factor: number(&class, "doppler factor").unwrap_or(1.0),
             dry_stereo: has("dry stereo mix"),
             no_object_obstruction: has("no object obstruction"),
@@ -682,8 +934,9 @@ fn read_tag_classes(tags: &BackendTags, h2_remastered: bool) -> SoundClasses {
             send_to_lfe: has("send (mono) to lfe"),
             bypass_lfe: has("bypass lfe"),
             send_to_lfe_gain_db: number(&class, "send to lfe gain").unwrap_or(0.0),
-            // [U] Which classes the engine treats as non-spatial (`stereo
-            // playback type`, Reach's `suppress spatialization`) was not read.
+            // Which classes the engine treats as non-spatial (`stereo
+            // playback type`, Reach's `suppress spatialization`) was not read
+            // in any build.
             nonspatial: false,
             room_gain_db: number(&class, "air reverb gain").or_else(|| number(&class, "reverb gain")).unwrap_or(0.0),
             direct_gain_db: number(&class, "air direct path gain").unwrap_or(0.0),
@@ -695,25 +948,25 @@ fn read_tag_classes(tags: &BackendTags, h2_remastered: bool) -> SoundClasses {
             transmission_interpolation_s: number(&class, "transmission interpolation time").unwrap_or(0.0),
             base_obstruction: number(&class, "air base obstruction").unwrap_or(0.0),
             base_occlusion: number(&class, "air base occlusion").unwrap_or(0.0),
-            // [U] The ducker rows (`ext ducking`, the per-channel ducking
-            // fields) are not interpreted yet.
+            // What the ducker rows (`ext ducking`, the per-channel ducking
+            // fields) do was not read in any build.
             ducks: false,
             loop_fade_out_is_linear: has("loop fade out is linear"),
             no_proximity_promotion: has("don't promote priority by proximity"),
             use_huge_transmission: has("use huge transmission"),
             is_speech: internal("is speech"),
             multilingual: internal("multilingual"),
-            keeps_every_language: internal("multilingual") && internal("don't strip languages"),
+            keeps_every_language: keeps_every_language(&class),
             // Ares `sound_classes.inl:141` (`stops_with_object`).
             stops_with_object: internal("stops with object"),
             // ODST `sound_classes`: `bind to acoustics` (class +15) and
             // `suppress spatialization` (+16), byte flags, by option name
             // (`atlas_tag_test` `0x140337F00`, `0x14055E800`).
-            odst_gate: crate::sound::sound_loops_halo3::OdstClassGate {
-                suppress_first_person: crate::sound::sound_definitions::flag(&class, "suppress spatialization", "first person"),
-                suppress_third_person: crate::sound::sound_definitions::flag(&class, "suppress spatialization", "third person"),
-                bind_outside: crate::sound::sound_definitions::flag(&class, "bind to acoustics", "outside"),
-                bind_inside: crate::sound::sound_definitions::flag(&class, "bind to acoustics", "inside"),
+            odst_gate: OdstClassGate {
+                suppress_first_person: flag(&class, "suppress spatialization", "first person"),
+                suppress_third_person: flag(&class, "suppress spatialization", "third person"),
+                bind_outside: flag(&class, "bind to acoustics", "outside"),
+                bind_inside: flag(&class, "bind to acoustics", "inside"),
             },
         });
     }
@@ -723,7 +976,7 @@ fn read_tag_classes(tags: &BackendTags, h2_remastered: bool) -> SoundClasses {
     if game == GameId::Halo3 {
         halo3_postprocess_mix_values(&mut out.classes);
     }
-    out
+    Ok(out)
 }
 
 // ---- Halo 2: the load's postprocess from the executable's table ----
@@ -971,7 +1224,7 @@ const HALO3_MULTIPLAYER_REPRESENTATIONS: [usize; 2] = [2, 3];
 /// `0x180171FB8`, from the cache-file load `0x1800A6538` with the `matg`
 /// and `scnr` tags; read whole\]). With a scenario whose `type` (byte `+0`)
 /// is `multiplayer` (1), after the four gain writes
-/// ([`halo3_postprocess_mix_values`]) the load:
+/// (`halo3_postprocess_mix_values`) the load:
 ///
 /// - copies class `no_pad` whole (152 bytes) over class `unused1_impacts!`
 ///   and sets the copy's `distance bounds` to 3–15;
@@ -991,26 +1244,27 @@ pub struct Halo3MultiplayerMix {
 }
 
 impl Halo3MultiplayerMix {
-    /// The mix the cache load makes for `scenario`: `Some` only for Halo 3
-    /// with a scenario whose `type` is `multiplayer`.
-    pub fn read(tags: &BackendTags, scenario: &str) -> Option<Halo3MultiplayerMix> {
-        if tags.game() != GameId::Halo3 {
+    /// The mix the cache load makes for the scenario at the path `scenario`:
+    /// `Some` only for Halo 3 with a scenario whose `type` is `multiplayer`.
+    pub fn read(tags: &Tags, scenario: &str) -> Option<Halo3MultiplayerMix> {
+        if tags.game() != Some(GameId::Halo3) {
             return None;
         }
-        let scenario = tags.read_tag_shared("scenario", scenario).ok()?;
-        if !scenario.root().field_ci("type").is_some_and(|field| field.enum_is("multiplayer")) {
+        let scenario = tags.tag((b"scnr", scenario)).ok()?;
+        if !scenario.root().field("type").is_some_and(|field| field.enum_is("multiplayer")) {
             return None;
         }
         let mut mix = Halo3MultiplayerMix::default();
-        let Ok(globals) = tags.read_tag_shared("globals", "globals\\globals") else { return Some(mix) };
-        let root = globals.root();
-        let Some(representations) = root.fields().find(|f| f.clean_name().trim_start_matches('@').eq_ignore_ascii_case("player representation")).and_then(|f| f.as_block()) else { return Some(mix) };
+        let Some(globals) = tags.noted(tags.tag(GLOBALS)) else { return Some(mix) };
+        let representations = globals.root().elements("@player representation");
         for row in HALO3_MULTIPLAYER_REPRESENTATIONS {
-            let Some((group, path)) = representations.element(row).and_then(|r| r.read_tag_ref_with_group("third person unit")).filter(|(_, p)| !p.is_empty()) else { continue };
-            let reference = blam_tags_definitions::runtime::TagReference { group: Some(group), path };
-            let Ok(unit) = tags.read_tag_shared(tags.group_name(&reference), &reference.path) else { continue };
-            let Some(sound) = melee_sound(unit.root(), 3) else { continue };
-            let sound = crate::tag_files::normalize_tag_path(&sound);
+            let Some(unit) = representations.get(row).and_then(|row| row.reference("third person unit")) else { continue };
+            let Some(unit) = tags.noted(tags.tag(unit)) else { continue };
+            // Halo 3 keeps the field in the `object` struct, inside the
+            // `unit` struct of a biped.
+            let root = unit.root();
+            let Some(sound) = root.holder_of("melee sound").and_then(|object| object.reference("melee sound")) else { continue };
+            let sound = TagName::new(sound.name).as_str().to_owned();
             if !mix.melee_sounds.contains(&sound) {
                 mix.melee_sounds.push(sound);
             }
@@ -1029,30 +1283,14 @@ impl Halo3MultiplayerMix {
         *row = copy;
     }
 
-    /// The class the load leaves the sound at `path` with, given its tag's
-    /// `class` field: `unused1_impacts!` for a moved melee sound whose class
-    /// is `no_pad`; `None` for every other sound (its own class stands).
-    pub(crate) fn moved_class(&self, path: &str, class: &blam_tags::TagField<'_>) -> Option<(u16, String)> {
-        let path = crate::tag_files::normalize_tag_path(path);
-        if !self.melee_sounds.contains(&path) || !class.enum_is("no_pad") {
-            return None;
-        }
-        let index = u16::try_from(class.option_index("unused1_impacts!")?).ok()?;
-        Some((index, blam_tags::option_display_name("unused1_impacts!").into_owned()))
+    /// The class the load gives `sound` in place of `no_pad`
+    /// ([`crate::sound::sound_definitions::SoundParams::class`]): `unused1_impacts!`
+    /// for a moved melee sound, `None` for every other sound. A moved sound
+    /// of another class keeps its own; its form sees to that.
+    pub fn moved_class(&self, sound: &TagReference) -> Option<u16> {
+        let name = TagName::new(&sound.path);
+        self.melee_sounds.iter().any(|melee| melee == name.as_str()).then_some(HALO3_CLASS_UNUSED1_IMPACTS as u16)
     }
-}
-
-/// The `melee sound` reference of an object tag's root (Halo 3 keeps it in
-/// the `object` struct, inside the `unit` struct of a biped), at most
-/// `depth` structs down.
-fn melee_sound(s: blam_tags::TagStruct<'_>, depth: usize) -> Option<String> {
-    if s.field("melee sound").is_some() {
-        return s.read_tag_ref_with_group("melee sound").map(|(_, path)| path).filter(|p| !p.is_empty());
-    }
-    if depth == 0 {
-        return None;
-    }
-    s.fields().filter_map(|f| f.as_struct()).find_map(|inner| melee_sound(inner, depth - 1))
 }
 
 // ---- Halo CE: the executable's table ----
@@ -1181,22 +1419,6 @@ fn halo1_classes() -> SoundClasses {
     }
 }
 
-/// Whether the class at `class` keeps every language
-/// ([`SoundClass::keeps_every_language`]); `false` for an unknown class.
-pub(crate) fn class_keeps_every_language(tags: &BackendTags, class: Option<u16>) -> bool {
-    SoundClasses::read(tags).class(class).is_some_and(|row| row.keeps_every_language)
-}
-
-/// The `multilingual` flag of the class at `class` in the game's class
-/// table: what [`crate::sound::sound_media::MediaSource::Fmod`]'s
-/// `localized` carries (`Some(true)`: the language bank only; `Some(false)`:
-/// `sfx.fsb` only; classic-language.md, language-route.md). `None` when the
-/// sound names no class or the table has no such row (the media then
-/// searches both banks).
-pub(crate) fn class_multilingual(tags: &BackendTags, class: Option<u16>) -> Option<bool> {
-    SoundClasses::read(tags).class(class).map(|row| row.multilingual)
-}
-
 /// Halo CE's default scale gain pair for `class` (amplitude, at scale 0 and
 /// 1): what a sound whose scale gain pair is stored as two zeros takes
 /// (haloce_mcc_tag_test `0x87BFA0`); `(1, 1)` for an unknown class.
@@ -1207,6 +1429,7 @@ pub(crate) fn halo1_class_default_scale_gain(class: Option<u16>) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tag_files::{TagKit, test_kits};
 
     /// An underwater listener hears the class's underwater pair, every
     /// other field kept (Ares `sound_class_get_propagation`).
@@ -1224,9 +1447,6 @@ mod tests {
         let wet = class.in_water();
         assert_eq!((wet.room_gain_db, wet.direct_gain_db, wet.base_obstruction, wet.base_occlusion), (-10.0, -20.0, 0.5, 0.6));
         assert_eq!((wet.index, wet.default_maximum_distance), (3, 9.0));
-        assert!(underwater_propagation_applies(GameId::Halo3Odst));
-        assert!(!underwater_propagation_applies(GameId::HaloCe));
-        assert!(!underwater_propagation_applies(GameId::Halo4));
     }
 
     #[test]
@@ -1268,7 +1488,7 @@ mod tests {
     #[test]
     fn unlimited_classes_have_no_envelope() {
         let class = SoundClass::unlimited(0, "c", 3.0, 8.0);
-        assert_eq!(class.default_envelope, crate::sound::sound_definitions::DistanceEnvelope::default());
+        assert_eq!(class.default_envelope, DistanceEnvelope::default());
     }
 
     #[test]
@@ -1302,8 +1522,8 @@ mod tests {
     }
 
     /// A Halo 2 `sound_classes` tag of `rows` rows, each row `i` given
-    /// `edit(i, row)`, served alone at `sound\sound_classes`.
-    fn halo2_class_tag(rows: usize, edit: impl Fn(usize, &mut blam_tags::TagStructMut<'_>)) -> BackendTags {
+    /// `edit(i, row)`, alone in a kit at `sound\sound_classes`.
+    fn halo2_class_tag(rows: usize, edit: impl Fn(usize, &mut blam_tags::TagStructMut<'_>)) -> TagKit {
         let path = blam_tags::test_kits::definitions_root().join("halo2_mcc").join("sound_classes.json");
         let mut tag = blam_tags::TagFile::new(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         {
@@ -1316,7 +1536,7 @@ mod tests {
                 edit(i, &mut row);
             }
         }
-        BackendTags::documents_only(GameId::Halo2).with_document("sound_classes", SOUND_CLASSES_PATH, tag)
+        test_kits::documents(GameId::Halo2, vec![(b"sncl", SOUND_CLASSES_PATH, tag)])
     }
 
     /// `halo2_tag_test` `0x4EBD10`: the load sets every named class's
@@ -1326,7 +1546,7 @@ mod tests {
     #[test]
     fn halo2_load_takes_the_executables_class_rows() {
         use blam_tags::TagFieldData;
-        let tags = halo2_class_tag(20, |i, row| {
+        let kit = halo2_class_tag(20, |i, row| {
             match i {
                 // `weapon_ready` (5): valid, `stops with object` clear in
                 // the tag, its own distances and doppler kept.
@@ -1348,7 +1568,9 @@ mod tests {
                 _ => {}
             }
         });
-        let classes = SoundClasses::read(&tags);
+        let tables = kit.tags().runtime::<SoundTables>(GLOBALS, &false).expect("a kit without globals has the class table");
+        let classes = &tables.classes;
+        assert_eq!(tables.globals.notes.len(), 1, "{:?}", tables.globals.notes);
         assert_eq!(classes.classes.len(), 54, "the block is resized to NUMBER_OF_SOUND_CLASSES");
         let at = |i: u16| classes.class(Some(i)).expect("a row");
         let ready = at(5);
@@ -1368,6 +1590,52 @@ mod tests {
         assert!(mission.is_speech && mission.multilingual);
         assert_eq!((mission.default_minimum_distance, mission.default_maximum_distance, mission.priority, mission.room_gain_db, mission.gain_lower_db), (3.0, 20.0, 6, -14.0, -20.0));
         assert!(at(20).stops_with_object && at(24).stops_with_object && !at(32).stops_with_object);
+    }
+
+    /// The globals of `definitions`, with a `materials` row for each of
+    /// `rows`: its name, its parent's, its effects and its name in the rain.
+    fn materials_of(definitions: &str, game: GameId, rows: &[(&str, &str, &str, &str)]) -> Vec<GlobalMaterialSounds> {
+        use blam_tags::{StringIdData, TagFieldData, TagReferenceData};
+        let path = blam_tags::test_kits::definitions_root().join(definitions).join("globals.json");
+        let mut tag = blam_tags::TagFile::new(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        {
+            let mut root = tag.root_mut();
+            let mut field = root.field_mut("materials").expect("the globals have materials");
+            let mut block = field.as_block_mut().expect("materials is a block");
+            for (index, (name, parent, effects, in_rain)) in rows.iter().enumerate() {
+                block.add_element();
+                let mut row = block.element_mut(index).expect("the row just added");
+                for (field, text) in [("name", name), ("parent name", parent), ("footsteps in rain material name", in_rain)] {
+                    if let Some(mut field) = row.field_mut(field) {
+                        assert!(field.set(TagFieldData::StringId(StringIdData { string: (*text).to_owned() })).is_ok());
+                    }
+                }
+                if !effects.is_empty() {
+                    let reference = TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"foot"), (*effects).to_owned())) };
+                    assert!(row.field_mut("material effects").expect("material effects").set(TagFieldData::TagReference(reference)).is_ok());
+                }
+            }
+        }
+        read_materials(&tag.root(), game)
+    }
+
+    #[test]
+    fn a_material_without_effects_has_its_nearest_parents() {
+        let rows = [("Hard", "", r"fx\hard", ""), ("concrete", "hard", "", "Wet_Concrete"), ("tile", "concrete", "", "lava"), ("wet_concrete", "", r"fx\wet", ""), ("a", "b", "", ""), ("b", "a", "", "")];
+        let materials = materials_of("halo3odst_mcc", GameId::Halo3Odst, &rows);
+        let effects: Vec<Option<&str>> = materials.iter().map(|m| m.effects.as_ref().map(|e| e.path.as_str())).collect();
+        assert_eq!(effects, [Some(r"fx\hard"), Some(r"fx\hard"), Some(r"fx\hard"), Some(r"fx\wet"), None, None], "a circle of parents ends");
+        let in_rain: Vec<Option<&str>> = materials.iter().map(|m| m.in_rain.as_deref()).collect();
+        assert_eq!(in_rain, [None, Some("wet_concrete"), None, None, None, None], "a name no material has is no substitute");
+        assert_eq!(materials[0].name, "hard");
+    }
+
+    #[test]
+    fn a_moved_sound_is_found_in_any_spelling() {
+        let mix = Halo3MultiplayerMix { melee_sounds: vec![r"sound\weapons\melee".to_owned()] };
+        let sound = |path: &str| TagReference { group: Some(u32::from_be_bytes(*b"snd!")), path: path.to_owned() };
+        assert_eq!(mix.moved_class(&sound(r"Sound\weapons\Melee")), Some(16));
+        assert_eq!(mix.moved_class(&sound(r"sound\weapons\fire")), None);
     }
 
     #[test]

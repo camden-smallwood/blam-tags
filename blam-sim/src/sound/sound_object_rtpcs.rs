@@ -80,15 +80,15 @@
 //!
 //! # What the preview does with it
 //!
-//! The plan carries each owner's rows ([`ObjectRtpc`], in
-//! [`crate::sound::sound_scene::SoundPlan::object_rtpcs`]) with their
-//! targets resolved by the rule above and each function's value at rest.
-//! Every world update sends each row whose target is live: a host-supplied
-//! function value ([`crate::sound::sound_world::OwnerPose::functions`])
-//! when there is one, else the rest value. A row aimed at an attachment's
-//! loop is computed while that attachment's loop lives (posted, held by its
-//! gate, or waiting on a lost dependency) and goes to that loop's game
-//! object ([`crate::sound::sound_wwise_emitters::LoopEmitters::route_rtpc_ops`]):
+//! A planned owner carries its rows ([`ObjectRtpc`], in
+//! [`crate::sound::sound_scene::PlannedOwner::rtpcs`]) with their targets
+//! resolved by the rule above and each function named by its position in
+//! [`crate::sound::sound_scene::PlannedOwner::functions`]. Every world
+//! update sends each row whose target is live the value the owner's
+//! function has now. A row aimed at an attachment's loop is computed while
+//! that attachment's loop lives (posted, held by its gate, or waiting on a
+//! lost dependency) and goes to that loop's game object
+//! ([`crate::sound::sound_wwise_emitters::LoopEmitters::route_rtpc_ops`]):
 //! the loop's own emitter once it has one (an attachment loop not flagged
 //! `combine all 3d playback`; dropped, and replayed when the emitter is
 //! bound, while it has none: handler case `0x21` skips a `NONE` `+28`), the
@@ -101,19 +101,12 @@
 use std::collections::{HashMap, HashSet};
 
 use blam_tags::TagStruct;
-use blam_tags::game::GameId;
 
 use crate::objects::object_placement::ObjectType;
-use crate::scenario::scenario_lights::elements_of;
 use crate::sound::sound_commands::{SoundBatch, SoundOp};
 use crate::sound::sound_ids::{OwnerId, ProducerKind};
 use crate::sound::sound_media::wwise_short_id;
-
-/// Whether `game` pushes object `Sound RTPCs` (Halo 4 and H2AMP, the Wwise
-/// titles).
-pub fn has_object_rtpcs(game: GameId) -> bool {
-    matches!(game, GameId::Halo4 | GameId::Halo2Amp)
-}
+use crate::sound::sound_rules::SoundRules;
 
 /// Whether a type's producer sends a row whose attachment index is outside
 /// the object's attachments to the object's own emitter: biped (H4
@@ -147,24 +140,25 @@ pub struct ObjectRtpcRows {
 /// Read a definition's `Sound RTPCs` (the type struct at the tag root) and
 /// the count of its `object` struct's `attachments`. Rows without an `RTPC
 /// Name` are dropped: they name no game parameter. Empty for the titles
-/// without the block.
-pub fn read_object_rtpc_rows(root: &TagStruct<'_>, object: &TagStruct<'_>, game: GameId) -> ObjectRtpcRows {
-    if !has_object_rtpcs(game) {
+/// without the block ([`SoundRules::object_rtpcs`]).
+pub fn read_object_rtpc_rows(root: &TagStruct<'_>, object: &TagStruct<'_>, rules: &SoundRules) -> ObjectRtpcRows {
+    if !rules.object_rtpcs {
         return ObjectRtpcRows::default();
     }
-    let attachments = elements_of(object, "attachments").len();
-    let rows = elements_of(root, "Sound RTPCs")
+    let attachments = object.elements("attachments").len();
+    let rows = root
+        .elements("Sound RTPCs")
         .iter()
         .enumerate()
         .filter_map(|(row, e)| {
-            let name = e.read_string_id("RTPC Name")?.trim().to_owned();
+            let name = e.string_id("RTPC Name").trim().to_owned();
             if name.is_empty() {
                 return None;
             }
             Some(ObjectRtpcRow {
                 row: u16::try_from(row).ok()?,
-                attachment: e.read_int_any("Attachment Index").and_then(|v| i64::try_from(v).ok()).unwrap_or(-1),
-                function: e.read_string_id("Function").unwrap_or_default().trim().to_ascii_lowercase(),
+                attachment: e.int_or("Attachment Index", -1),
+                function: e.string_id("Function").trim().to_ascii_lowercase(),
                 name,
             })
         })
@@ -181,61 +175,43 @@ pub enum RtpcTarget {
     Object,
 }
 
-/// One planned row: its target, function, parameter id and rest value.
+/// One planned row: its target, function and parameter id.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObjectRtpc {
     pub row: u16,
     pub target: RtpcTarget,
-    /// The function, lowercased (empty: none named).
-    pub function: String,
+    /// The function's position in the owner's
+    /// [`crate::sound::sound_scene::PlannedOwner::functions`]; `None`: the
+    /// constant one (no name, or `one`).
+    pub function: Option<u16>,
     pub name: String,
     /// The Wwise game parameter id: [`wwise_short_id`] of `name`.
     pub parameter: u32,
-    /// The function's magnitude at rest (no driver, no script, the
-    /// placement's variant and device state), whatever its activity; 0 when
-    /// nothing answers it.
-    pub rest: f32,
-    /// Its magnitude once the host says it is inactive: 0, unless it is
-    /// inactive at rest and still exports one (`rest`).
-    pub inactive: f32,
 }
 
-/// `object_get_function_value`'s constant names (H4 `0x140E43910`: the
-/// empty id and id 680 give 1 and report active; id 681 gives 0), checked
-/// before the object's own functions and the host's (also the
-/// sweeteners' source, [`crate::sound::sound_object_sweeteners`]).
-fn constant_value(function: &str) -> Option<f32> {
-    match function {
-        "" | "one" => Some(1.0),
-        "zero" => Some(0.0),
-        _ => None,
-    }
+/// Whether `object_get_function_value` answers `function` 1 before it looks
+/// at the object (H4 `0x140E43910`: the empty id and id 680, `one`). Its
+/// other constant, `zero` (id 681), is a function that is off, so it is
+/// asked of the object like any name.
+pub(crate) fn is_constant_one(function: &str) -> bool {
+    matches!(function, "" | "one")
 }
 
-/// A row's planned magnitudes: its function at rest, and once inactive.
-/// The producer reads the magnitude whatever its activity, and an inactive
-/// function's is 0 unless its definition exports it all the same (Halo 4
-/// Sapien `0x14120DE40`, definition flag `0x10`), which a function that is
-/// inactive at rest shows by its rest magnitude.
-pub(crate) fn planned_values(function: &str, rest: impl Fn(&str) -> Option<(f32, bool)>) -> (f32, f32) {
-    let (value, active) = constant_value(function).map(|v| (v, true)).or_else(|| rest(function)).unwrap_or((0.0, false));
-    let value = if value.is_finite() { value } else { 0.0 };
-    (value, if active { 0.0 } else { value })
-}
-
-/// The magnitude of `function` this update: a constant name's constant,
-/// else the host's value, `inactive` when the host says it is inactive (a
-/// non-finite value), or `rest` when the host gives none.
-pub(crate) fn live_value(function: &str, rest: f32, inactive: f32, functions: &HashMap<String, f32>) -> f32 {
-    constant_value(function).unwrap_or_else(|| functions.get(function).map_or(rest, |v| if v.is_finite() { *v } else { inactive }))
+/// The magnitude of the function at `position` this update: 1 for the
+/// constant one, 0 for a function that is off (a value that is no number),
+/// else the owner's value. `None`: no value has been given for it yet, so
+/// whoever asks waits. The producers read the magnitude whatever the
+/// activity, and what is off has none.
+pub(crate) fn live_value(position: Option<u16>, functions: &[f32]) -> Option<f32> {
+    let Some(position) = position else { return Some(1.0) };
+    functions.get(usize::from(position)).map(|value| if value.is_finite() { *value } else { 0.0 })
 }
 
 /// The planned rows of an owner of type `kind` (`None`: not an object type
-/// that has the block, nothing planned), each function's rest magnitude
-/// from `rest` (`object_get_function_value` at rest: value and activity;
-/// `None` when nothing answers it, read as 0, as the game's missing
-/// function).
-pub fn plan_object_rtpcs(rows: &ObjectRtpcRows, kind: Option<ObjectType>, rest: impl Fn(&str) -> Option<(f32, bool)>) -> Vec<ObjectRtpc> {
+/// that has the block, nothing planned). `position` gives a function's
+/// place in the owner's list, adding it when it is not there; `None` when
+/// the list has no room, which leaves the row out.
+pub fn plan_object_rtpcs(rows: &ObjectRtpcRows, kind: Option<ObjectType>, mut position: impl FnMut(&str) -> Option<u16>) -> Vec<ObjectRtpc> {
     let Some(kind) = kind else { return Vec::new() };
     rows.rows
         .iter()
@@ -248,8 +224,8 @@ pub fn plan_object_rtpcs(rows: &ObjectRtpcRows, kind: Option<ObjectType>, rest: 
             } else {
                 return None;
             };
-            let (rest, inactive) = planned_values(&r.function, &rest);
-            Some(ObjectRtpc { row: r.row, target, function: r.function.clone(), name: r.name.clone(), parameter: wwise_short_id(&r.name), rest, inactive })
+            let function = if is_constant_one(&r.function) { None } else { Some(position(&r.function)?) };
+            Some(ObjectRtpc { row: r.row, target, function, name: r.name.clone(), parameter: wwise_short_id(&r.name) })
         })
         .collect()
 }
@@ -259,8 +235,11 @@ pub fn plan_object_rtpcs(rows: &ObjectRtpcRows, kind: Option<ObjectType>, rest: 
 pub struct RtpcOwner<'a> {
     pub id: OwnerId,
     pub rows: &'a [ObjectRtpc],
-    /// The host's function values, by lowercased name.
-    pub functions: &'a HashMap<String, f32>,
+    /// The owner's function values now, by position in
+    /// [`crate::sound::sound_scene::PlannedOwner::functions`]; a value that
+    /// is no number: off. Shorter than that list, or empty, while the owner
+    /// has had no pose: its rows wait.
+    pub functions: &'a [f32],
     /// The ordinals of its attachments whose looping sound lives (posted,
     /// held by its gate, or waiting on a lost dependency; not stopping):
     /// the runtime record's "active, loop handle set".
@@ -294,8 +273,8 @@ pub fn object_rtpc_ops<'a>(state: &mut ObjectRtpcState, owners: impl IntoIterato
             if !live {
                 continue;
             }
+            let Some(value) = live_value(row.function, owner.functions) else { continue };
             let key = (owner.id, row.row, row.parameter);
-            let value = live_value(&row.function, row.rest, row.inactive, owner.functions);
             seen.insert(key);
             if state.sent.get(&key).is_some_and(|v| v.to_bits() == value.to_bits()) {
                 continue;
@@ -352,33 +331,48 @@ mod tests {
         }
     }
 
-    fn rest_of(name: &str) -> Option<(f32, bool)> {
-        match name {
-            // Full health at rest; an idle engine reads 0 and is inactive.
-            "body_vitality" => Some((1.0, true)),
-            "engine_audio" => Some((0.25, false)),
-            _ => None,
-        }
+    /// The rows planned over a list of functions that starts empty, and
+    /// that list.
+    fn planned(rows: &ObjectRtpcRows, kind: Option<ObjectType>) -> (Vec<ObjectRtpc>, Vec<String>) {
+        let mut names: Vec<String> = Vec::new();
+        let planned = plan_object_rtpcs(rows, kind, |name| {
+            let at = names.iter().position(|known| known == name).unwrap_or_else(|| {
+                names.push(name.to_owned());
+                names.len() - 1
+            });
+            u16::try_from(at).ok()
+        });
+        (planned, names)
     }
 
     #[test]
     fn vehicle_rows_target_attachments_and_drop_none_rows() {
-        let planned = plan_object_rtpcs(&scorpion_rows(), Some(ObjectType::Vehicle), rest_of);
+        let (rows, names) = planned(&scorpion_rows(), Some(ObjectType::Vehicle));
         // Vehicles (H4 `0x140F20900`) have no main-body branch.
-        assert_eq!(planned.iter().map(|r| (r.row, r.target)).collect::<Vec<_>>(), vec![(0, RtpcTarget::Attachment(0)), (12, RtpcTarget::Attachment(9))]);
-        // The magnitude whatever its activity (the producer ignores it).
-        assert_eq!(planned[0].rest, 0.25);
-        assert_eq!(planned[1].parameter, wwise_short_id("veh_scorpion_health"));
+        assert_eq!(rows.iter().map(|r| (r.row, r.target, r.function)).collect::<Vec<_>>(), vec![(0, RtpcTarget::Attachment(0), Some(0)), (12, RtpcTarget::Attachment(9), Some(1))]);
+        assert_eq!(names, vec!["engine_audio".to_owned(), "body_vitality".to_owned()], "only what a kept row reads");
+        assert_eq!(rows[1].parameter, wwise_short_id("veh_scorpion_health"));
     }
 
     #[test]
     fn biped_none_and_out_of_range_rows_go_to_the_object() {
         let rows = ObjectRtpcRows { attachments: 8, rows: vec![row(0, -1, "audio_player_sprint_charge", "player_sprint_charge"), row(1, 8, "", "always_one"), row(2, 7, "zero", "never")] };
-        let planned = plan_object_rtpcs(&rows, Some(ObjectType::Biped), |_| None);
-        assert_eq!(planned.iter().map(|r| (r.target, r.rest)).collect::<Vec<_>>(), vec![(RtpcTarget::Object, 0.0), (RtpcTarget::Object, 1.0), (RtpcTarget::Attachment(7), 0.0)]);
+        let (biped, names) = planned(&rows, Some(ObjectType::Biped));
+        assert_eq!(biped.iter().map(|r| (r.target, r.function)).collect::<Vec<_>>(), vec![(RtpcTarget::Object, Some(0)), (RtpcTarget::Object, None), (RtpcTarget::Attachment(7), Some(1))]);
+        assert_eq!(names, vec!["audio_player_sprint_charge".to_owned(), "zero".to_owned()]);
         // Equipment, like vehicles, skips them.
-        assert_eq!(plan_object_rtpcs(&rows, Some(ObjectType::Equipment), |_| None).len(), 1);
-        assert!(plan_object_rtpcs(&rows, None, |_| None).is_empty());
+        assert_eq!(planned(&rows, Some(ObjectType::Equipment)).0.len(), 1);
+        assert!(planned(&rows, None).0.is_empty());
+    }
+
+    /// The constant one needs no value; a function that is off reads 0; one
+    /// nobody has given a value for yet makes its row wait.
+    #[test]
+    fn a_value_is_the_functions_or_waits_for_it() {
+        assert_eq!(live_value(None, &[]), Some(1.0));
+        assert_eq!(live_value(Some(1), &[0.25, 0.5]), Some(0.5));
+        assert_eq!(live_value(Some(0), &[f32::NAN]), Some(0.0));
+        assert_eq!(live_value(Some(2), &[0.25, 0.5]), None);
     }
 
     /// An object row sends only while the owner has its emitter (`+604`
@@ -388,14 +382,11 @@ mod tests {
     #[test]
     fn object_rows_wait_for_the_owners_emitter() {
         let rows = ObjectRtpcRows { attachments: 2, rows: vec![row(0, -1, "one", "body"), row(1, 1, "one", "loop")] };
-        let planned = plan_object_rtpcs(&rows, Some(ObjectType::Weapon), |_| None);
-        assert_eq!(planned.iter().map(|r| r.target).collect::<Vec<_>>(), vec![RtpcTarget::Object, RtpcTarget::Attachment(1)]);
+        let (rows, _) = planned(&rows, Some(ObjectType::Weapon));
+        assert_eq!(rows.iter().map(|r| r.target).collect::<Vec<_>>(), vec![RtpcTarget::Object, RtpcTarget::Attachment(1)]);
         let mut state = ObjectRtpcState::default();
-        let functions = HashMap::new();
         let id = owner_id(5);
-        let step = |state: &mut ObjectRtpcState, has_emitter: bool| {
-            object_rtpc_ops(state, [RtpcOwner { id, rows: &planned, functions: &functions, live_attachments: &[1], has_emitter }]).into_iter().map(|(target, _)| target).collect::<Vec<_>>()
-        };
+        let step = |state: &mut ObjectRtpcState, has_emitter: bool| object_rtpc_ops(state, [RtpcOwner { id, rows: &rows, functions: &[], live_attachments: &[1], has_emitter }]).into_iter().map(|(target, _)| target).collect::<Vec<_>>();
         assert_eq!(step(&mut state, false), vec![RtpcTarget::Attachment(1)], "no emitter: the object row sends nothing");
         assert_eq!(step(&mut state, true), vec![RtpcTarget::Object], "the emitter appears: the object row sends");
         assert!(step(&mut state, true).is_empty());
@@ -404,71 +395,46 @@ mod tests {
     }
 
     #[test]
-    fn scorpion_alarm_parameter_is_full_health_at_rest() {
-        let planned = plan_object_rtpcs(&scorpion_rows(), Some(ObjectType::Vehicle), rest_of);
-        let mut state = ObjectRtpcState::default();
-        let functions = HashMap::new();
-        let id = owner_id(3);
-        let ops = object_rtpc_ops(&mut state, [RtpcOwner { id, rows: &planned, functions: &functions, live_attachments: &[9], has_emitter: true }]);
-        assert_eq!(ops, vec![(RtpcTarget::Attachment(9), SoundOp::SetGameParameter { owner: Some(id), parameter: wwise_short_id("veh_scorpion_health"), value: 1.0, ramp_ms: 0.0 })]);
-    }
-
-    #[test]
     fn a_function_value_reaches_its_rtpc_on_its_owner() {
-        let planned = plan_object_rtpcs(&scorpion_rows(), Some(ObjectType::Vehicle), rest_of);
+        let (rows, _) = planned(&scorpion_rows(), Some(ObjectType::Vehicle));
         let mut state = ObjectRtpcState::default();
         let (a, b) = (owner_id(1), owner_id(2));
-        let none = HashMap::new();
-        let mut supplied = HashMap::new();
-        supplied.insert("engine_audio".to_owned(), 0.75);
-        supplied.insert("body_vitality".to_owned(), 0.3);
-        let ops = object_rtpc_ops(
-            &mut state,
-            [RtpcOwner { id: a, rows: &planned, functions: &supplied, live_attachments: &[0, 9], has_emitter: true }, RtpcOwner { id: b, rows: &planned, functions: &none, live_attachments: &[0], has_emitter: true }],
-        );
-        let sent: Vec<(OwnerId, u32, f32)> = ops
-            .iter()
-            .map(|(_, op)| match op {
-                SoundOp::SetGameParameter { owner: Some(o), parameter, value, ramp_ms } => {
-                    assert_eq!(*ramp_ms, 0.0);
-                    (*o, *parameter, *value)
-                }
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            sent,
-            vec![(a, wwise_short_id("veh_scorpion_engine"), 0.75), (a, wwise_short_id("veh_scorpion_health"), 0.3), (b, wwise_short_id("veh_scorpion_engine"), 0.25)]
-        );
+        // `engine_audio`, then `body_vitality`.
+        let owner = |id: OwnerId, functions: &'static [f32], live: &'static [u32]| (id, functions, live);
+        let mut step = |owners: &[(OwnerId, &'static [f32], &'static [u32])]| -> Vec<(OwnerId, u32, f32)> {
+            object_rtpc_ops(&mut state, owners.iter().map(|&(id, functions, live_attachments)| RtpcOwner { id, rows: &rows, functions, live_attachments, has_emitter: true }))
+                .iter()
+                .map(|(_, op)| match op {
+                    SoundOp::SetGameParameter { owner: Some(o), parameter, value, ramp_ms } => {
+                        assert_eq!(*ramp_ms, 0.0);
+                        (*o, *parameter, *value)
+                    }
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let (engine, health) = (wwise_short_id("veh_scorpion_engine"), wwise_short_id("veh_scorpion_health"));
+        let first = [owner(a, &[0.75, 0.3], &[0, 9]), owner(b, &[0.25, 1.0], &[0])];
+        assert_eq!(step(&first), vec![(a, engine, 0.75), (a, health, 0.3), (b, engine, 0.25)]);
         // Unchanged: nothing again. A changed value: once.
-        let again = object_rtpc_ops(&mut state, [RtpcOwner { id: a, rows: &planned, functions: &supplied, live_attachments: &[0, 9], has_emitter: true }, RtpcOwner { id: b, rows: &planned, functions: &none, live_attachments: &[0], has_emitter: true }]);
-        assert!(again.is_empty());
-        supplied.insert("body_vitality".to_owned(), 0.1);
-        // Inactive (NaN), as it is at rest: the magnitude it has there.
-        supplied.insert("engine_audio".to_owned(), f32::NAN);
-        let changed = object_rtpc_ops(&mut state, [RtpcOwner { id: a, rows: &planned, functions: &supplied, live_attachments: &[0, 9], has_emitter: true }]);
-        assert_eq!(changed.len(), 2);
-        assert!(matches!(changed[0].1, SoundOp::SetGameParameter { value, .. } if value == 0.25));
-        assert!(matches!(changed[1].1, SoundOp::SetGameParameter { value, .. } if value == 0.1));
-        // Inactive though it is active at rest: 0, not the rest value.
-        supplied.insert("body_vitality".to_owned(), f32::NAN);
-        let off = object_rtpc_ops(&mut state, [RtpcOwner { id: a, rows: &planned, functions: &supplied, live_attachments: &[0, 9], has_emitter: true }]);
-        assert_eq!(off.len(), 1);
-        assert!(matches!(off[0].1, SoundOp::SetGameParameter { value, .. } if value == 0.0));
+        assert!(step(&first).is_empty());
+        assert_eq!(step(&[owner(a, &[0.75, 0.1], &[0, 9])]), vec![(a, health, 0.1)]);
+        // Off: 0, not the value it last had.
+        assert_eq!(step(&[owner(a, &[f32::NAN, 0.1], &[0, 9])]), vec![(a, engine, 0.0)]);
     }
 
     #[test]
     fn a_row_waits_for_its_attachment_loop_and_resends_when_it_returns() {
-        let planned = plan_object_rtpcs(&scorpion_rows(), Some(ObjectType::Vehicle), rest_of);
+        let (rows, _) = planned(&scorpion_rows(), Some(ObjectType::Vehicle));
         let mut state = ObjectRtpcState::default();
-        let functions = HashMap::new();
         let id = owner_id(4);
-        let step = |state: &mut ObjectRtpcState, live: &[u32]| object_rtpc_ops(state, [RtpcOwner { id, rows: &planned, functions: &functions, live_attachments: live, has_emitter: true }]).len();
-        assert_eq!(step(&mut state, &[]), 0);
-        assert_eq!(step(&mut state, &[9]), 1);
-        assert_eq!(step(&mut state, &[9]), 0);
-        assert_eq!(step(&mut state, &[]), 0);
-        assert_eq!(step(&mut state, &[9]), 1);
+        let step = |state: &mut ObjectRtpcState, functions: &[f32], live: &[u32]| object_rtpc_ops(state, [RtpcOwner { id, rows: &rows, functions, live_attachments: live, has_emitter: true }]).len();
+        assert_eq!(step(&mut state, &[0.0, 1.0], &[]), 0);
+        assert_eq!(step(&mut state, &[], &[9]), 0, "no value yet");
+        assert_eq!(step(&mut state, &[0.0, 1.0], &[9]), 1);
+        assert_eq!(step(&mut state, &[0.0, 1.0], &[9]), 0);
+        assert_eq!(step(&mut state, &[0.0, 1.0], &[]), 0);
+        assert_eq!(step(&mut state, &[0.0, 1.0], &[9]), 1);
     }
 
     #[test]
@@ -488,29 +454,26 @@ mod tests {
 
     /// The H2AMP kit's `h2a_scorpion`: row 12 binds `body_vitality` to
     /// `veh_scorpion_health` on attachment 9 (the critical-damage alarm
-    /// loop), at 1 at rest (full health), and the vehicle's `NONE` rows plan
-    /// nothing.
+    /// loop), and the vehicle's `NONE` rows plan nothing.
     #[test]
     #[ignore = "reads the H2AMP editing kit (BLAM_TEST_H2AEK)"]
     fn kit_h2amp_scorpion_health_rtpc() {
-        use std::sync::Arc;
+        use blam_tags::game::GameId;
 
-        use crate::sound::sound_scene::{ObjectSceneInput, OwnerLocator, PrepareOptions, SceneInput, prepare_sound_scene};
-        use crate::tag_files::BackendTags;
-        use crate::tag_files::test_kits::{definitions_root, kit_source};
-        let Some(source) = kit_source(GameId::Halo2Amp) else { return };
-        let tags = BackendTags::new(Arc::new(source), GameId::Halo2Amp, &definitions_root());
-        let path = "objects\\vehicles\\h2a_scorpion\\h2a_scorpion";
-        if !tags.tags().join(format!("{}.vehicle", path.replace('\\', "/"))).is_file() {
-            eprintln!("skip: {path} is not in the H2AMP kit");
+        use crate::sound::object_sounds::ObjectSounds;
+        use crate::tag_files::test_kits::kit;
+        let Some(kit) = kit(GameId::Halo2Amp) else { return };
+        let tags = kit.tags();
+        let vehicle = (b"vehi", "objects\\vehicles\\h2a_scorpion\\h2a_scorpion");
+        if !tags.exists(vehicle) {
+            eprintln!("skip: {} is not in the H2AMP kit", vehicle.1);
             return;
         }
-        let input = ObjectSceneInput { group: "vehicle", path, loaded: None, variant: None, animation_graph: None, held_weapons: [None, None] };
-        let plan = prepare_sound_scene(&tags, SceneInput::Object(input), &PrepareOptions::default()).expect("H2AMP has a sound engine").plan;
-        let rows = plan.object_rtpcs.get(&OwnerLocator::Standalone { path: path.to_owned() }).expect("the scorpion plans its Sound RTPCs");
+        let sounds = tags.runtime::<ObjectSounds>(vehicle, &()).expect("the scorpion reads");
+        let (rows, names) = planned(&sounds.rtpcs, Some(ObjectType::Vehicle));
         let health = rows.iter().find(|r| r.row == 12).expect("row 12");
-        assert_eq!((health.target, health.function.as_str(), health.parameter), (RtpcTarget::Attachment(9), "body_vitality", wwise_short_id("veh_scorpion_health")));
-        assert_eq!(health.rest, 1.0);
+        let function = health.function.and_then(|f| names.get(usize::from(f))).map(String::as_str);
+        assert_eq!((health.target, function, health.parameter), (RtpcTarget::Attachment(9), Some("body_vitality"), wwise_short_id("veh_scorpion_health")));
         assert!(rows.iter().all(|r| r.target != RtpcTarget::Object), "a vehicle sends no main-body rows");
     }
 }

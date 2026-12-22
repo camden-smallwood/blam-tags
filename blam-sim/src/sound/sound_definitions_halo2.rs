@@ -1,4 +1,4 @@
-//! Ares `sound/sound_definitions` for Halo 2: inline, per-language audio,
+//! Ares `sound/sound_definitions` for Halo 2: per-language audio in the tag,
 //! and the edition redirect.
 //!
 //! **Languages.** A permutation does not hold its samples. It holds an index
@@ -20,31 +20,35 @@
 //! `H2Sound::infer_legacy_rate`, checked over every entry of the kit).
 //!
 //! **Chunks.** An entry's audio is split into chunks (`file offset` per
-//! chunk); [`MediaSource::Inline`] carries the offsets and the decoder joins
-//! them (Opus chunks are one stream).
+//! chunk), each a piece of the recording ([`TagSamples::pieces`]). Opus
+//! chunks are one stream, and one piece.
 //!
 //! **Editions** (classic.md §1, halo2_tag_test `0x450F10`). In remastered mode
 //! a valid `remastered sound` reference replaces the sound; without one a
 //! `play only in legacy mode` sound is rejected. In legacy mode a `play only
-//! in remastered mode` sound is rejected, except the one special sound
-//! `0x4D1A50` names (a cached id or a globals entry; not modelled here). A
-//! rejected sound reads with no media and a `Disabled:` note.
+//! in remastered mode` sound is rejected, except the one sound `0x4D1A50`
+//! names ([`crate::sound::sound_classes::SoundTables::halo2_legacy_exempt`]),
+//! which whoever asks for it says with
+//! [`crate::sound::sound_definitions::SoundParams::exempt`]. A rejected sound
+//! reads with no media and a `Disabled:` note.
 //!
 //! Halo 2's older layout keeps samples on the permutation, like Halo CE but
 //! in cents and dB; it is read by
-//! [`crate::sound::sound_definitions_halo1::read_inline_pitch_ranges`].
+//! `sound_definitions_halo1::read_inline_pitch_ranges`.
 
 use std::sync::Arc;
 
 use blam_tags::game::GameId;
-use blam_tags::{TagBlock, TagFieldData, TagFieldType, TagFile, TagStruct};
+use blam_tags::tag_files::TagFileName;
+use blam_tags::{TagBlock, TagFieldData, TagFieldType, TagKey, TagLoadError, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
 
 use crate::sound::sound_definitions::{
-    MediaSink, ReadContext, SoundDefinition, enum_name, flag, index_u16, media_label, named, permutation_header, pitch_range_header, read_class, read_flags, read_playback, read_scale, struct_named,
+    ReadContext, SoundDefinition, enum_name, flag, index_u16, missing_tag, named, number, permutation_header, pitch_range_header, postprocess_form, read_admission_inputs, read_class, read_flags,
+    read_playback, read_scale, struct_named,
 };
-use crate::sound::sound_definitions_halo1::{Units, channels_for, codec_for, rate_for, read_inline_pitch_ranges};
-use crate::sound::sound_media::{InlineCodec, MediaSource};
-use crate::tag_files::BackendTags;
+use crate::sound::sound_definitions_halo1::{self, Units, channels_for, codec_for, rate_for, read_inline_pitch_ranges, unread_samples};
+use crate::sound::sound_media::{InlineCodec, MediaRef, MediaSource, Piece, TagSamples};
 
 /// The engine's sample rates (`sound_definitions.h`), the only ones a tag
 /// can hold.
@@ -56,42 +60,41 @@ pub const DEFAULT_LANGUAGE: &str = "english";
 
 /// Read a Halo 2 `sound` tag for the edition and language `context` asks
 /// for, following the `remastered sound` redirect in remastered mode.
-pub(crate) fn read(tags: &BackendTags, tag: &TagFile, context: &ReadContext<'_>) -> SoundDefinition {
-    let root = tag.root();
-    let remastered_mode = context.options.h2_remastered;
-    let redirect = named(&root, "remastered sound").and_then(|field| match field.value()? {
-        TagFieldData::TagReference(reference) => reference.group_tag_and_name.map(|(_, path)| crate::sound::sound_definitions::sound_tag_path(&path)),
-        _ => None,
-    });
-    let redirect = redirect.filter(|path| !path.is_empty());
-    // Legacy mode spares one remastered-only sound: `0x450F10` skips the
-    // rejection for the sound `0x4D1A50` returns, `globals\globals`
-    // `custom references[1]` (cached at map init `0x4D1BB0`).
-    let exempt = !remastered_mode
-        && crate::sound::game_sound::halo2_legacy_exempt_sound(tags).is_some_and(|path| crate::tag_files::normalize_tag_path(&path) == crate::tag_files::normalize_tag_path(context.path));
-    if remastered_mode && let Some(redirect_path) = &redirect {
-        match tags.read_tag_shared("sound", redirect_path) {
+pub(crate) fn read(root: &TagStruct<'_>, context: &ReadContext<'_>) -> Result<SoundDefinition, TagLoadError> {
+    let remastered_mode = context.params.h2_remastered;
+    let exempt = !remastered_mode && context.params.exempt;
+    let redirect = root.reference("remastered sound");
+    // What the store calls it, for the definition; the reference as spelled
+    // is what the store is asked for.
+    let redirect_key = redirect.and_then(|reference| context.cx.key(reference).ok());
+    let remastered = redirect_key.as_ref().map(|key| key.name.as_str().to_owned());
+    if remastered_mode
+        && let (Some(reference), Some(key)) = (redirect, &redirect_key)
+    {
+        return match context.cx.skim(reference) {
             Ok(redirected) => {
-                let redirect_context = context.for_path(redirect_path);
-                let mut definition = read_body(&redirected, &redirect_context, true);
-                context.path.clone_into(&mut definition.path);
-                definition.remastered = Some(redirect_path.clone());
-                definition.notes.insert(0, format!("remastered: {} plays its redirect {redirect_path}", context.path));
-                return definition;
+                let path = blam_tags::paths::strip_extension_ignore_ascii_case(reference.name, "sound");
+                let file = TagFileName::new(reference.group, "sound", path.replace('/', "\\"));
+                let mut definition = read_body(&redirected.root(), context, &file)?;
+                definition.source = TagReference { group: Some(reference.group), path: reference.name.to_owned() };
+                definition.notes.insert(0, format!("remastered: {} plays its redirect {}", context.path, key.name));
+                definition.remastered = remastered;
+                Ok(definition)
             }
             // A redirect that does not resolve is no redirect (`0x450F10`
             // tests the reference's validity, not its name).
             Err(error) => {
-                let mut definition = read_body(tag, context, remastered_mode);
-                definition.remastered = Some(redirect_path.clone());
-                definition.notes.push(format!("MissingTag: sound {redirect_path} (remastered redirect of {}): {error}", context.path));
-                return reject_by_edition(definition, remastered_mode, exempt);
+                let note = missing_tag("sound", key.name.as_str(), error)?;
+                let mut definition = read_body(root, context, context.cx.file_name())?;
+                definition.remastered = remastered;
+                definition.notes.push(format!("{note} (remastered redirect of {})", context.path));
+                Ok(reject_by_edition(definition, remastered_mode, exempt))
             }
-        }
+        };
     }
-    let mut definition = read_body(tag, context, remastered_mode);
-    definition.remastered = redirect;
-    reject_by_edition(definition, remastered_mode, exempt)
+    let mut definition = read_body(root, context, context.cx.file_name())?;
+    definition.remastered = remastered;
+    Ok(reject_by_edition(definition, remastered_mode, exempt))
 }
 
 /// Drop every recording of a sound the edition rejects (classic.md §1): a
@@ -119,14 +122,14 @@ fn reject_by_edition(mut definition: SoundDefinition, remastered_mode: bool, exe
 }
 
 /// Everything but the redirect: class, flags (with the class-distance bits),
-/// playback, scale and pitch ranges with their recordings.
-fn read_body(tag: &TagFile, context: &ReadContext<'_>, remastered_mode: bool) -> SoundDefinition {
-    let root = tag.root();
+/// playback, scale and pitch ranges with their recordings. `file`: the tag at
+/// `root`, which for a redirect is not the asked one.
+fn read_body(root: &TagStruct<'_>, context: &ReadContext<'_>, file: &TagFileName) -> Result<SoundDefinition, TagLoadError> {
     let mut definition = SoundDefinition::empty(context.path, GameId::Halo2);
-    (definition.class, definition.class_name) = read_class(&root);
-    definition.flags = read_flags(&root);
-    definition.flags.legacy_only = flag(&root, "flags", "play only in legacy mode");
-    definition.flags.remastered_only = flag(&root, "flags", "play only in remastered mode");
+    (definition.class, definition.class_name) = read_class(root);
+    definition.flags = read_flags(root);
+    definition.flags.legacy_only = flag(root, "flags", "play only in legacy mode");
+    definition.flags.remastered_only = flag(root, "flags", "play only in remastered mode");
     // native.md §1 (sapien `0x67F3EC`–`0x67F4F6`; `0x685970` / `0x685A20`):
     // sound +16 masks `0x1000` and `0x2000` take the class's minimum and
     // maximum distance instead of the local +24/+28. In the MCC layout +16
@@ -135,52 +138,38 @@ fn read_body(tag: &TagFile, context: &ReadContext<'_>, remastered_mode: bool) ->
     // the engine tests are this field's bits 12 and 13. The definitions name
     // only the flags' first twelve bits, so these two are read as bits — the
     // one place this reader cannot go by option name.
-    let bits = named(&root, "flags").and_then(|field| field.flag_bits()).unwrap_or(0);
+    let bits = named(root, "flags").and_then(|field| field.flag_bits()).unwrap_or(0);
     definition.flags.use_class_minimum_distance = bits & 0x1000 != 0;
     definition.flags.use_class_maximum_distance = bits & 0x2000 != 0;
-    let playback = struct_named(&root, "playback").unwrap_or(root);
+    let playback = struct_named(root, "playback").unwrap_or(*root);
     definition.playback = read_playback(&playback);
-    definition.playback.inner_silence_distance = crate::sound::sound_definitions::number(&root, "inner_silence_distance").filter(|v| v.is_finite()).unwrap_or(0.0);
-    definition.scale = read_scale(struct_named(&root, "scale").as_ref());
-    crate::sound::sound_definitions::read_admission_inputs(&root, GameId::Halo2, &mut definition);
-    let edition = if remastered_mode { "remastered" } else { "legacy" };
-    let language = context.options.language.clone().unwrap_or_else(|| DEFAULT_LANGUAGE.to_owned());
-    let mut sink = MediaSink::new(context.stamp(Some(language.clone()), Some(edition)));
-    let mut notes = Vec::new();
+    definition.playback.inner_silence_distance = number(root, "inner_silence_distance").filter(|v| v.is_finite()).unwrap_or(0.0);
+    definition.scale = read_scale(struct_named(root, "scale").as_ref());
+    read_admission_inputs(root, GameId::Halo2, &mut definition);
     let Some(ranges) = root.block_containing("pitch range") else {
         definition.notes.push(format!("EmptyEvent: sound {}: no pitch ranges block", context.path));
-        return definition;
+        return Ok(definition);
     };
-    match LanguageEntries::read(&root) {
-        Some(entries) => definition.pitch_ranges = read_language_ranges(&ranges, &entries, &language, context, &mut sink, &mut notes),
-        None => {
-            definition.pitch_ranges = read_inline_pitch_ranges(&root, &ranges, Units::CentsDecibels, definition.flags.split_long_sound, context, &mut sink, &mut notes);
-        }
+    match LanguageEntries::read(root) {
+        Some(entries) => read_language_ranges(&ranges, &entries, context, file, &mut definition)?,
+        None => read_inline_pitch_ranges(root, &ranges, Units::CentsDecibels, context, file, &mut definition)?,
     }
-    definition.notes.extend(notes);
-    definition.media = sink.media;
-    definition
+    postprocess_form(&mut definition);
+    Ok(definition)
 }
 
-/// The pitch ranges of a layout with `language permutation info`: each
-/// permutation's recording in `language` (Baboon `model.rs`
-/// `sound_permutation_rows_for_game`, `InlineH2`).
-fn read_language_ranges(
-    ranges: &TagBlock<'_>,
-    entries: &LanguageEntries<'_>,
-    language: &str,
-    context: &ReadContext<'_>,
-    sink: &mut MediaSink,
-    notes: &mut Vec<String>,
-) -> Vec<crate::sound::sound_definitions::SoundPitchRange> {
+/// The pitch ranges of a layout with `language permutation info`, added to
+/// `definition`: each permutation's recording in the asked language (Baboon
+/// `model.rs` `sound_permutation_rows_for_game`, `InlineH2`).
+fn read_language_ranges(ranges: &TagBlock<'_>, entries: &LanguageEntries<'_>, context: &ReadContext<'_>, file: &TagFileName, definition: &mut SoundDefinition) -> Result<(), TagLoadError> {
+    let language = context.params.language.as_deref().unwrap_or(DEFAULT_LANGUAGE);
+    let key = TagKey::of(context.cx.key().store, file);
+    let notes = &mut definition.notes;
     let mut ordinal = 0usize;
-    let mut out = Vec::with_capacity(ranges.len());
-    for pr_index in 0..ranges.len() {
-        let Some(range_struct) = ranges.element(pr_index) else { continue };
+    for (pr_index, range_struct) in ranges.iter().enumerate() {
         let mut range = pitch_range_header(&range_struct);
         if let Some(permutations) = range_struct.block_containing("permutation") {
-            for perm_index in 0..permutations.len() {
-                let Some(perm_struct) = permutations.element(perm_index) else { continue };
+            for (perm_index, perm_struct) in permutations.iter().enumerate() {
                 let mut permutation = permutation_header(&perm_struct);
                 let lpi = stored_entry_index(&perm_struct).filter(|&index| !entries.entries(index).is_empty()).unwrap_or(ordinal);
                 ordinal += 1;
@@ -189,22 +178,22 @@ fn read_language_ranges(
                         if fallback {
                             notes.push(format!("language: sound {} pitch range {pr_index} permutation {perm_index} has no {language}; plays {}", context.path, entry.language));
                         }
-                        match (entry.codec, entries.samples(entry)) {
-                            (Some(codec), Some((bytes, chunks))) => {
-                                let len = bytes.len();
+                        let element = entry_struct(&entries.lpi, entry.lpi, entry.raw);
+                        match (entry.codec, element.and_then(|element| entry_pieces(&element, entry.codec))) {
+                            (Some(codec), Some(pieces)) => {
                                 permutation.sample_count = entries.frames(entry).map(|frames| frames.max(0.0) as u64);
-                                let source = MediaSource::Inline {
-                                    codec,
-                                    channels: entries.channels,
-                                    sample_rate: entries.rate_of(entry),
-                                    bytes: Arc::from(bytes),
-                                    pieces: Arc::from(vec![(0, len)]),
-                                    chunks: Arc::from(chunks),
-                                    stored_frames: entries.stored_frames(entry),
-                                };
-                                let entry_id = (u32::from(index_u16(entry.lpi)) << 16) | u32::from(entry.raw.map_or(u16::MAX, index_u16));
-                                let label = media_label(context.path, &range.name, pr_index, &permutation.name, perm_index);
-                                permutation.media = Some(sink.add(source, index_u16(pr_index), index_u16(perm_index), entry_id, format!("{label} \u{b7} {}", entry.language)));
+                                let place = (index_u16(pr_index), index_u16(perm_index), entry_id(entry.lpi, entry.raw));
+                                let spoken: Arc<str> = Arc::from(entry.language.as_str());
+                                match TagSamples::describe(context.cx, file.clone(), pieces, place, Some(Arc::clone(&spoken)), context.params.h2_remastered) {
+                                    Ok(samples) => {
+                                        let content = samples.hash;
+                                        let source = MediaSource::InTag { samples, codec, channels: entries.channels, sample_rate: entries.rate_of(entry), stored_frames: entries.stored_frames(entry) };
+                                        let media = MediaRef::at(&context.stamp(&key, Some(spoken)), source, content, place, permutation.sample_count);
+                                        permutation.media = Some(media.id);
+                                        definition.media.push(Arc::new(media));
+                                    }
+                                    Err(error) => notes.push(unread_samples(context.path, pr_index, perm_index, error)?),
+                                }
                             }
                             (None, _) => notes.push(format!(
                                 "UnsupportedCodec: sound {} pitch range {pr_index} permutation {perm_index} ({}): compression {:?} has no decoder",
@@ -219,9 +208,33 @@ fn read_language_ranges(
             }
         }
         range.actual_permutation_count = index_u16(range.permutations.len());
-        out.push(range);
+        definition.pitch_ranges.push(range);
     }
-    out
+    Ok(())
+}
+
+/// What tells one permutation's language rows apart: the index into
+/// `language permutation info`, and below it the row's in `raw info block`
+/// (`u16::MAX`: the element is the row).
+fn entry_id(lpi: usize, raw: Option<usize>) -> u32 {
+    (u32::from(index_u16(lpi)) << 16) | u32::from(raw.map_or(u16::MAX, index_u16))
+}
+
+/// The pieces of the recording at `place` in the tag at `root`, when it has
+/// that language's there ([`TagSamples::read`] after the tag was saved).
+/// `language` is `None` for the older layout, which has no rows.
+pub(crate) fn pieces_at(root: &TagStruct<'_>, place: (u16, u16, u32), language: Option<&str>) -> Option<Vec<Piece>> {
+    let Some(language) = language else {
+        return sound_definitions_halo1::pieces_at(root, place);
+    };
+    let (_, _, entry) = place;
+    let raw = Some((entry & 0xFFFF) as usize).filter(|&raw| raw != usize::from(u16::MAX));
+    let element = entry_struct(&language_permutation_info(root)?, (entry >> 16) as usize, raw)?;
+    if !entry_language(&element).eq_ignore_ascii_case(language) {
+        return None;
+    }
+    let compression = enum_name(&element, "compression").or_else(|| enum_name(root, "compression")).unwrap_or_default();
+    entry_pieces(&element, codec_for(&compression))
 }
 
 /// The index a permutation keeps into `language permutation info` (its
@@ -251,8 +264,8 @@ struct Entry {
     raw: Option<usize>,
 }
 
-/// A Halo 2 sound's per-language audio, read without copying samples
-/// (Baboon `h2.rs` `H2Sound`).
+/// A Halo 2 sound's per-language audio, without its samples (Baboon
+/// `h2.rs` `H2Sound`).
 struct LanguageEntries<'a> {
     lpi: TagBlock<'a>,
     channels: u16,
@@ -289,7 +302,22 @@ fn stored_count(element: &TagStruct<'_>) -> Option<i64> {
 
 /// The length of the `nth` data field.
 fn data_len(element: &TagStruct<'_>, nth: usize) -> usize {
-    element.fields().filter_map(|field| field.as_data()).nth(nth).map_or(0, <[u8]>::len)
+    element.fields().filter(|field| field.field_type() == TagFieldType::Data).nth(nth).and_then(|field| field.data_at()).map_or(0, |at| at.len())
+}
+
+/// The language of one entry; one that does not say is English.
+fn entry_language(entry: &TagStruct<'_>) -> String {
+    enum_name(entry, "language").map_or_else(|| DEFAULT_LANGUAGE.to_owned(), |name| blam_tags::option_display_name(&name).into_owned())
+}
+
+/// The samples of `entry`, its first data field that is not empty, cut at
+/// its chunks. Opus chunks are one stream and stay together.
+fn entry_pieces(entry: &TagStruct<'_>, codec: Option<InlineCodec>) -> Option<Vec<Piece>> {
+    let samples = entry.fields().filter(|field| field.field_type() == TagFieldType::Data).find_map(|field| Piece::whole(&field))?;
+    Some(match codec {
+        Some(InlineCodec::OggVorbis | InlineCodec::XboxAdpcm | InlineCodec::Pcm { .. }) => samples.split(&chunk_offsets(entry)),
+        Some(InlineCodec::Opus) | None => vec![samples],
+    })
 }
 
 /// The `file offset` of each chunk: the first non-empty block whose first
@@ -336,7 +364,7 @@ impl<'a> LanguageEntries<'a> {
             let mut entries = Vec::with_capacity(raws.len());
             for raw in raws {
                 let Some(entry) = entry_struct(&lpi, group, raw) else { continue };
-                let language = enum_name(&entry, "language").map(|name| blam_tags::option_display_name(&name).into_owned()).unwrap_or_else(|| DEFAULT_LANGUAGE.to_owned());
+                let language = entry_language(&entry);
                 let compression = enum_name(&entry, "compression").unwrap_or_else(|| tag_compression.clone());
                 // A language slot with no audio in it.
                 if data_len(&entry, 0) == 0 {
@@ -377,7 +405,7 @@ impl<'a> LanguageEntries<'a> {
     }
 
     /// The entry's stored length in whole frames, for the decode check
-    /// (`MediaSource::Inline` `stored_frames`): [`Self::frames`] when it is
+    /// ([`MediaSource::InTag`]'s `stored_frames`): [`Self::frames`] when it is
     /// a whole positive number; `None` otherwise, so a count this reader
     /// cannot place never cuts audio.
     fn stored_frames(&self, entry: &Entry) -> Option<u64> {
@@ -426,13 +454,6 @@ impl<'a> LanguageEntries<'a> {
     fn rate_of(&self, entry: &Entry) -> u32 {
         if self.is_legacy(entry) { self.legacy_rate.unwrap_or(self.tag_rate) } else { self.tag_rate }
     }
-
-    /// The samples and chunk offsets of `entry`, copied out of the tag.
-    fn samples(&self, entry: &Entry) -> Option<(Vec<u8>, Vec<usize>)> {
-        let element = entry_struct(&self.lpi, entry.lpi, entry.raw)?;
-        let bytes = element.fields().find_map(|field| field.as_data().filter(|data| !data.is_empty()))?.to_vec();
-        Some((bytes, chunk_offsets(&element)))
-    }
 }
 
 /// The struct holding one entry's fields: a `raw info block` element, or the
@@ -448,7 +469,7 @@ fn entry_struct<'a>(lpi: &TagBlock<'a>, group: usize, raw: Option<usize>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sound::sound_definitions::{SoundPermutation, SoundPitchRange};
+    use crate::sound::sound_definitions::{SkipFraction, SoundPermutation, SoundPitchRange};
     use crate::sound::sound_ids::MediaId;
 
     fn definition(legacy_only: bool, remastered_only: bool) -> SoundDefinition {
@@ -462,7 +483,7 @@ mod tests {
             max_gain_pitch_bounds: (0.0, 0.0),
             playback_bend_bounds: (0.0, 0.0),
             actual_permutation_count: 1,
-            permutations: vec![SoundPermutation { name: "1".into(), skip_fraction: 0.0, gain_db: 0.0, media: Some(MediaId(1)), next_piece: None, sample_count: None, language_sample_counts: Vec::new() }],
+            permutations: vec![SoundPermutation { name: "1".into(), skip: SkipFraction::Fixed(0.0), gain_db: 0.0, media: Some(MediaId(1)), next_piece: None, sample_count: None, language_sample_counts: Vec::new() }],
         });
         d
     }
@@ -486,5 +507,11 @@ mod tests {
         assert!(!spared.notes.iter().any(|n| n.starts_with("Disabled:")));
         // The exemption lifts only the legacy-mode test.
         assert!(!reject_by_edition(definition(true, false), true, true).has_media());
+    }
+
+    #[test]
+    fn an_entrys_id_holds_both_its_indices() {
+        assert_eq!(entry_id(3, Some(2)), 0x0003_0002);
+        assert_eq!(entry_id(3, None), 0x0003_FFFF);
     }
 }

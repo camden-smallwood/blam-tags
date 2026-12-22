@@ -1,59 +1,58 @@
 //! Ares `sound/sound_definitions` for Halo CE (and Halo 2's older layout,
 //! which keeps its samples on the permutation the same way): a `sound` tag
-//! whose recordings are stored inline, one stream per permutation, in one of
+//! whose recordings are stored in it, one stream per permutation, in one of
 //! four `compression`s (PCM, Xbox ADPCM, IMA ADPCM, Ogg Vorbis).
 //!
 //! **Chained pieces.** CE stores a long sound, mostly music, as a chain: a
 //! pitch range's first `actual permutation count` permutations are the ones
 //! a sound plays, and each names the piece that continues it in `next
 //! permutation index` until −1. The chain is folded into the head's
-//! [`MediaSource::Inline`] `pieces` (each piece a whole stream of its own,
-//! decoded in turn; CE crosslaps Ogg pieces, ce-vorbis.md), so the selector
-//! only ever chooses heads. Baboon `src/app/editor/sound/model.rs`
+//! [`TagSamples::pieces`] (each piece a whole stream of its own, decoded in
+//! turn; CE crosslaps Ogg pieces, ce-vorbis.md), so the selector only ever
+//! chooses heads. Baboon `src/app/editor/sound/model.rs`
 //! (`inline_permutation_chain`, `chained_pieces`, `permutation_inline_params`,
 //! `sound_permutation_rows_for_game`) is the tested audition rule this ports.
 //!
 //! **Units.** CE stores pitches as ratios (1.0 = recorded) and gains as
 //! amplitude fractions; the definition keeps cents and dB like every later
-//! game, converted here. Postprocess defaults follow haloce_mcc_tag_test
-//! `0x87BFA0` (sound postprocess): nonpositive distances take the class's
-//! (left `None` here; the class table applies them), a zero `gain modifier`
-//! is 1.0, an outer cone angle of 0 means no cone, a scale pair stored as
-//! two zeros means 1.0 (its gain pair: the class's default, table
-//! `0xC5BFA8`/`0xC5BFAC`).
+//! game, converted here. The game's load steps work on the ratios and
+//! fractions, so they are done here too, before the conversion
+//! (haloce_mcc_tag_test):
+//!
+//! - the sound, `0x87BFA0`: nonpositive distances take the class's (left
+//!   `None` here; the class table applies them), a zero `gain modifier` is
+//!   1.0, an outer cone angle of 0 means no cone, a scale pair stored as two
+//!   zeros means 1.0 (its gain pair: the class's default, table
+//!   `0xC5BFA8`/`0xC5BFAC`) (`read_playback`, `read_scale`);
+//! - a pitch range, `0x87C510` (`pitch_range_postprocess`);
+//! - a permutation, `0x87C5F0` (`permutation_postprocess`).
 
 use std::sync::Arc;
 
 use blam_tags::game::GameId;
-use blam_tags::{TagBlock, TagFile, TagStruct};
+use blam_tags::tag_files::TagFileName;
+use blam_tags::{TagBlock, TagField, TagFieldType, TagKey, TagLoadError, TagStruct};
 
 use crate::sound::sound_classes::halo1_class_default_scale_gain;
 use crate::sound::sound_definitions::{
-    MediaSink, ReadContext, SoundDefinition, SoundPermutation, SoundPitchRange, SoundPlayback, SoundScale, all_named, bounds, cents_i16, enum_name, flag, index_u16, media_label, named, number,
-    number_of, read_class, text,
+    DistanceEnvelope, ReadContext, SkipFraction, SoundDefinition, SoundPermutation, SoundPitchRange, SoundPlayback, SoundScale, all_named, bounds, cents_i16, enum_name, flag, index_u16, named,
+    number, number_of, read_admission_inputs, read_class, text,
 };
-use crate::sound::sound_media::{InlineCodec, MediaSource};
+use crate::sound::sound_media::{InlineCodec, MediaRef, MediaSource, Piece, TagSamples};
 
 /// Read a Halo CE `sound` tag.
-pub(crate) fn read(tag: &TagFile, context: &ReadContext<'_>) -> SoundDefinition {
-    let root = tag.root();
+pub(crate) fn read(root: &TagStruct<'_>, context: &ReadContext<'_>) -> Result<SoundDefinition, TagLoadError> {
     let mut definition = SoundDefinition::empty(context.path, GameId::HaloCe);
-    (definition.class, definition.class_name) = read_class(&root);
-    definition.flags.split_long_sound = flag(&root, "flags", "split long sound into permutations");
-    definition.playback = read_playback(&root);
-    definition.scale = read_scale(&root, definition.class, definition.playback.skip_fraction_modifier);
-    crate::sound::sound_definitions::read_admission_inputs(&root, GameId::HaloCe, &mut definition);
-    let mut sink = MediaSink::new(context.stamp(None, None));
-    let mut notes = Vec::new();
+    (definition.class, definition.class_name) = read_class(root);
+    definition.flags.split_long_sound = flag(root, "flags", "split long sound into permutations");
+    definition.playback = read_playback(root);
+    definition.scale = read_scale(root, definition.class, definition.playback.skip_fraction_modifier);
+    read_admission_inputs(root, GameId::HaloCe, &mut definition);
     match root.block_containing("pitch range") {
-        Some(ranges) => {
-            definition.pitch_ranges = read_inline_pitch_ranges(&root, &ranges, Units::HaloCe, definition.flags.split_long_sound, context, &mut sink, &mut notes);
-        }
-        None => notes.push(format!("EmptyEvent: sound {}: no pitch ranges block", context.path)),
+        Some(ranges) => read_inline_pitch_ranges(root, &ranges, Units::HaloCe, context, context.cx.file_name(), &mut definition)?,
+        None => definition.notes.push(format!("EmptyEvent: sound {}: no pitch ranges block", context.path)),
     }
-    definition.notes.extend(notes);
-    definition.media = sink.media;
-    definition
+    Ok(definition)
 }
 
 /// How a layout stores pitch and gain.
@@ -95,7 +94,7 @@ fn read_playback(root: &TagStruct<'_>) -> SoundPlayback {
     let one_if_unset = |ratio: f32| if ratio > 0.0 { ratio } else { 1.0 };
     let angle = |name: &str| number(root, name).unwrap_or(0.0).clamp(0.0, std::f32::consts::TAU);
     let outer = angle("outer cone angle");
-    let gain = all_named(root, "gain modifier").first().copied().and_then(number_of).filter(|gain| *gain != 0.0).unwrap_or(1.0);
+    let gain = all_named(root, "gain modifier").next().and_then(number_of).filter(|gain| *gain != 0.0).unwrap_or(1.0);
     SoundPlayback {
         minimum_distance: positive("minimum distance"),
         maximum_distance: positive("maximum distance"),
@@ -115,7 +114,7 @@ fn read_playback(root: &TagStruct<'_>) -> SoundPlayback {
         azimuth: None,
         positional_gain_db: 0.0,
         first_person_gain_db: 0.0,
-        envelope: crate::sound::sound_definitions::DistanceEnvelope::default(),
+        envelope: DistanceEnvelope::default(),
         inner_silence_distance: 0.0,
     }
 }
@@ -129,7 +128,7 @@ fn read_playback(root: &TagStruct<'_>) -> SoundPlayback {
 /// kept as ratios ([`SoundScale::pitch_modifier_ratio`]): CE interpolates
 /// the multiplier, and the cents form only serves the trace.
 fn read_scale(root: &TagStruct<'_>, class: Option<u16>, skip_fraction: f32) -> SoundScale {
-    let nth = |name: &str, n: usize| all_named(root, name).get(n).copied().and_then(number_of).unwrap_or(0.0).max(0.0);
+    let nth = |name: &str, n: usize| all_named(root, name).nth(n).and_then(number_of).unwrap_or(0.0).max(0.0);
     let pair = |a: f32, b: f32, default: (f32, f32)| if a == 0.0 && b == 0.0 { default } else { (a, b) };
     let skip = pair(nth("skip fraction modifier", 0), nth("skip fraction modifier", 1), (1.0, 1.0));
     let gain = pair(nth("gain modifier", 1), nth("gain modifier", 2), halo1_class_default_scale_gain(class));
@@ -141,6 +140,24 @@ fn read_scale(root: &TagStruct<'_>, class: Option<u16>, skip_fraction: f32) -> S
         present: true,
         pitch_modifier_ratio: Some(pitch),
     }
+}
+
+/// The pitch range load step (`0x87C510`), in ratios: the bend interval is
+/// widened to include the recording's natural pitch, even for a narrow bend
+/// range. An unset natural pitch is 1.
+fn pitch_range_postprocess(natural: f32, bend: (f32, f32)) -> (f32, f32) {
+    let center = if natural > 0.0 { natural } else { 1.0 };
+    (bend.0.min(center), bend.1.max(center))
+}
+
+/// The permutation load step (`0x87C5F0`, registered on the block
+/// definition): `skip fraction` (+0x20) clamped to `0..=1`, and a `gain`
+/// (+0x24) of 0 set to 1. The kit stores a gain of 0 on every permutation;
+/// playback multiplies this gain in (`0x886C50`: permutation gain × scale ×
+/// the sound's `gain modifier`).
+fn permutation_postprocess(skip: f32, gain: f32) -> (f32, f32) {
+    let skip = if skip.is_finite() { skip.clamp(0.0, 1.0) } else { 0.0 };
+    (skip, if gain > 0.0 { gain } else { 1.0 })
 }
 
 /// The codec a `compression` option name denotes, matched by the exact name
@@ -216,14 +233,19 @@ fn ce_decoded_bytes_of(raw: &[u8], channels: u16) -> Option<u64> {
     (bytes > 0 && bytes % frame == 0).then_some(bytes)
 }
 
-/// Inline audio in CE and the older Halo 2 permutations. The H2 large
-/// permutation has three unnamed data fields; only the sample definition
-/// holds audio. Never substitute the mouth or lipsync data for an empty clip.
-pub fn inline_permutation_samples<'a>(permutation: &TagStruct<'a>) -> Option<&'a [u8]> {
+/// The data field with a permutation's samples, in CE and the older Halo 2
+/// layout. The H2 large permutation has three unnamed data fields; only the
+/// sample definition holds audio. Never substitute the mouth or lipsync data
+/// for an empty clip.
+fn permutation_samples<'a>(permutation: &TagStruct<'a>) -> Option<TagField<'a>> {
     named(permutation, "samples")
-        .or_else(|| permutation.fields_all().find(|field| field.data_definition_name() == Some("large_permutation_sound_samples")))?
-        .as_data()
-        .filter(|data| !data.is_empty())
+        .or_else(|| permutation.fields_all().find(|field| field.data_definition_name() == Some("large_permutation_sound_samples")))
+        .filter(|field| field.field_type() == TagFieldType::Data)
+}
+
+/// A permutation's samples, of a tag that was read whole.
+pub fn inline_permutation_samples<'a>(permutation: &TagStruct<'a>) -> Option<&'a [u8]> {
+    permutation_samples(permutation)?.as_data().filter(|data| !data.is_empty())
 }
 
 /// The permutation chained after each of a range's permutations, and how
@@ -234,7 +256,7 @@ pub fn inline_permutation_samples<'a>(permutation: &TagStruct<'a>) -> Option<&'a
 /// `split long sound into permutations`, one head chaining every
 /// permutation in order; else every permutation a head with no chain.
 /// (Baboon chains nothing for a zero count; the game is followed here.)
-pub(crate) fn chain_layout(range: &TagStruct<'_>, permutations: &TagBlock<'_>, split: bool) -> (usize, Vec<Option<usize>>) {
+pub fn chain_layout(range: &TagStruct<'_>, permutations: &TagBlock<'_>, split: bool) -> (usize, Vec<Option<usize>>) {
     let count = permutations.len();
     // Halo 2 Sapien 0x793FA0 / Tool 0x821DB0 upgrade each large
     // permutation separately, even with the split flag set. The older
@@ -262,7 +284,7 @@ pub(crate) fn chain_layout(range: &TagStruct<'_>, permutations: &TagBlock<'_>, s
 }
 
 /// The pieces chained after `head`, in order, each once.
-pub(crate) fn chained_pieces(head: usize, next: &[Option<usize>]) -> Vec<usize> {
+pub fn chained_pieces(head: usize, next: &[Option<usize>]) -> Vec<usize> {
     let mut pieces = Vec::new();
     let mut seen = std::collections::HashSet::from([head]);
     let mut current = head;
@@ -275,122 +297,149 @@ pub(crate) fn chained_pieces(head: usize, next: &[Option<usize>]) -> Vec<usize> 
     pieces
 }
 
+/// The permutations whose samples play when `head` does, in order: itself
+/// and what is chained after it, up to one without samples.
+fn chain_samples<'a>(permutations: &TagBlock<'a>, head: usize, next: &[Option<usize>]) -> Vec<(TagStruct<'a>, Piece)> {
+    let chain = std::iter::once(head).chain(chained_pieces(head, next));
+    chain
+        .map_while(|index| {
+            let permutation = permutations.element(index)?;
+            let samples = Piece::whole(&permutation_samples(&permutation)?)?;
+            Some((permutation, samples))
+        })
+        .collect()
+}
+
+/// The pieces of the recording at `place` in the tag at `root`, when it has
+/// one there ([`TagSamples::read`] after the tag was saved).
+pub(crate) fn pieces_at(root: &TagStruct<'_>, (range, permutation, _): (u16, u16, u32)) -> Option<Vec<Piece>> {
+    let split = flag(root, "flags", "split long sound into permutations");
+    let range = root.block_containing("pitch range")?.element(usize::from(range))?;
+    let permutations = range.block_containing("permutation")?;
+    let (heads, next) = chain_layout(&range, &permutations, split);
+    let head = usize::from(permutation);
+    let pieces: Vec<Piece> = if head < heads { chain_samples(&permutations, head, &next).into_iter().map(|(_, piece)| piece).collect() } else { Vec::new() };
+    (!pieces.is_empty()).then_some(pieces)
+}
+
 /// Every pitch range of a layout that keeps samples on its permutations
-/// (Halo CE; Halo 2's older layout): each head permutation's recording with
-/// its chained pieces, codec from `compression` (the permutation's, else
-/// the tag's), channels from `encoding`, rate from `sample rate` (Baboon
-/// `permutation_inline_params`). A permutation without samples has no
-/// media; one whose compression has no decoder has none either, with an
-/// `UnsupportedCodec` note.
+/// (Halo CE; Halo 2's older layout), added to `definition`: each head
+/// permutation's recording with its chained pieces, codec from `compression`
+/// (the permutation's, else the tag's), channels from `encoding`, rate from
+/// `sample rate` (Baboon `permutation_inline_params`). A permutation without
+/// samples has no media; one whose compression has no decoder has none
+/// either, with an `UnsupportedCodec` note. `file` is the tag that is read.
 pub(crate) fn read_inline_pitch_ranges(
     root: &TagStruct<'_>,
     ranges: &TagBlock<'_>,
     units: Units,
-    split: bool,
     context: &ReadContext<'_>,
-    sink: &mut MediaSink,
-    notes: &mut Vec<String>,
-) -> Vec<SoundPitchRange> {
+    file: &TagFileName,
+    definition: &mut SoundDefinition,
+) -> Result<(), TagLoadError> {
     let channels = enum_name(root, "encoding").and_then(|name| channels_for(&name)).unwrap_or(1);
     let sample_rate = enum_name(root, "sample rate").and_then(|name| rate_for(&name)).unwrap_or(22_050);
     let tag_compression = enum_name(root, "compression");
-    let ce = units == Units::HaloCe;
-    let pitch = |value: f32| if ce { ratio_to_cents(value) } else { value };
-    let gain = |value: f32| if ce { amplitude_to_db(value.clamp(0.0, 1.0)) } else { value };
-    let unit_pitch = if ce { 1.0 } else { 0.0 };
-    let mut out = Vec::with_capacity(ranges.len());
-    for pr_index in 0..ranges.len() {
-        let Some(range_struct) = ranges.element(pr_index) else { continue };
-        let name = text(&range_struct, "name");
-        let mut bend = bounds(&range_struct, "bend bounds").unwrap_or((unit_pitch, unit_pitch));
-        let natural = number(&range_struct, "natural pitch").unwrap_or(unit_pitch);
-        if ce {
-            // CE postprocess (0x87C510) expands the interval to include
-            // the recording's natural pitch, even for a narrow bend range.
-            let centre = if natural > 0.0 { natural } else { 1.0 };
-            bend = (bend.0.min(centre), bend.1.max(centre));
-        } else {
-            bend = crate::sound::sound_definitions::sorted(bend);
-        }
+    let split = definition.flags.split_long_sound;
+    let stamp = context.stamp(&TagKey::of(context.cx.key().store, file), None);
+    for (pr_index, range_struct) in ranges.iter().enumerate() {
+        let stored_bend = bounds(&range_struct, "bend bounds");
+        let stored_natural = number(&range_struct, "natural pitch");
+        let (natural_pitch, bend_bounds) = match units {
+            Units::HaloCe => {
+                let natural = stored_natural.unwrap_or(1.0);
+                let bend = pitch_range_postprocess(natural, stored_bend.unwrap_or((1.0, 1.0)));
+                (ratio_to_cents(natural), (ratio_to_cents(bend.0), ratio_to_cents(bend.1)))
+            }
+            Units::CentsDecibels => (stored_natural.unwrap_or(0.0), stored_bend.unwrap_or((0.0, 0.0))),
+        };
         let mut range = SoundPitchRange {
-            name: name.clone(),
-            natural_pitch: pitch(natural),
-            bend_bounds: (pitch(bend.0), pitch(bend.1)),
+            name: text(&range_struct, "name"),
+            natural_pitch,
+            bend_bounds,
             max_gain_pitch_bounds: (0.0, 0.0),
             playback_bend_bounds: (0.0, 0.0),
             actual_permutation_count: 0,
             permutations: Vec::new(),
         };
         let Some(permutations) = range_struct.block_containing("permutation") else {
-            out.push(range);
+            definition.pitch_ranges.push(range);
             continue;
         };
         let (actual, next) = chain_layout(&range_struct, &permutations, split);
         range.actual_permutation_count = index_u16(actual);
-        for perm_index in 0..permutations.len() {
-            let Some(perm_struct) = permutations.element(perm_index) else { continue };
-            let perm_name = text(&perm_struct, "name");
+        for (perm_index, perm_struct) in permutations.iter().enumerate() {
+            let stored_skip = number(&perm_struct, "skip fraction").unwrap_or(0.0);
+            let stored_gain = number(&perm_struct, "gain").unwrap_or(0.0);
+            let (skip, gain_db) = match units {
+                Units::HaloCe => {
+                    let (skip, gain) = permutation_postprocess(stored_skip, stored_gain);
+                    (skip, amplitude_to_db(gain.min(1.0)))
+                }
+                Units::CentsDecibels => (stored_skip, stored_gain),
+            };
             let mut permutation = SoundPermutation {
-                name: perm_name.clone(),
-                skip_fraction: number(&perm_struct, "skip fraction").unwrap_or(0.0),
-                // A CE permutation's `gain` (+0x24) of 0 reads as 1.0: the
-                // permutation block's postprocess (haloce_mcc_tag_test
-                // `0x87C5F0`, registered on the block definition) sets a
-                // zero gain to 1.0 after clamping `skip fraction` (+0x20).
-                // The kit stores 0 on every permutation; playback multiplies
-                // this gain in (`0x886C50`: permutation gain × scale × the
-                // sound's `gain modifier`).
-                gain_db: gain(number(&perm_struct, "gain").filter(|g| !ce || *g > 0.0).unwrap_or(if ce { 1.0 } else { 0.0 })),
+                name: text(&perm_struct, "name"),
+                skip: SkipFraction::Fixed(skip),
+                gain_db,
                 media: None,
                 next_piece: next.get(perm_index).copied().flatten().map(index_u16),
                 sample_count: None,
                 language_sample_counts: Vec::new(),
             };
             // Past the actual count are the pieces the heads chain into.
-            if perm_index < actual
-                && let Some(head) = inline_permutation_samples(&perm_struct)
-            {
+            let chain = if perm_index < actual { chain_samples(&permutations, perm_index, &next) } else { Vec::new() };
+            if !chain.is_empty() {
                 let compression = enum_name(&perm_struct, "compression").or_else(|| tag_compression.clone()).unwrap_or_default();
-                match codec_for(&compression) {
-                    Some(codec) => {
-                        let mut bytes = head.to_vec();
-                        let mut pieces = vec![(0, bytes.len())];
-                        // Halo CE Ogg: every piece's stored decoded count
-                        // (`+56`), summed over the chain; any piece without
-                        // one leaves the whole length unknown.
-                        let decoded = |s: &TagStruct<'_>| if ce && codec == InlineCodec::OggVorbis { ce_decoded_bytes(s, channels) } else { None };
-                        let mut stored_bytes = decoded(&perm_struct);
-                        for piece in chained_pieces(perm_index, &next) {
-                            // A piece with no samples ends the chain there.
-                            let Some(piece_struct) = permutations.element(piece) else { break };
-                            let Some(data) = inline_permutation_samples(&piece_struct) else { break };
-                            let start = bytes.len();
-                            bytes.extend_from_slice(data);
-                            pieces.push((start, bytes.len()));
-                            stored_bytes = stored_bytes.zip(decoded(&piece_struct)).map(|(a, b)| a + b);
-                        }
-                        let stored_frames = stored_bytes.map(|b| b / (2 * u64::from(channels.max(1))));
-                        permutation.sample_count = stored_frames.or_else(|| fixed_rate_frames(codec, bytes.len(), channels));
-                        let source = MediaSource::Inline {
-                            codec,
-                            channels,
-                            sample_rate,
-                            bytes: Arc::from(bytes),
-                            pieces: Arc::from(pieces),
-                            chunks: Arc::from(Vec::<usize>::new()),
-                            stored_frames,
-                        };
-                        let label = media_label(context.path, &name, pr_index, &perm_name, perm_index);
-                        permutation.media = Some(sink.add(source, index_u16(pr_index), index_u16(perm_index), 0, label));
+                let Some(codec) = codec_for(&compression) else {
+                    definition.notes.push(format!("UnsupportedCodec: sound {} pitch range {pr_index} permutation {perm_index}: compression {compression:?} has no decoder", context.path));
+                    range.permutations.push(permutation);
+                    continue;
+                };
+                // Halo CE Ogg: every piece's stored decoded count (`+56`),
+                // summed over the chain; any piece without one leaves the
+                // whole length unknown.
+                let stored_frames = match (units, codec) {
+                    (Units::HaloCe, InlineCodec::OggVorbis) => {
+                        let decoded: Option<u64> = chain.iter().map(|(piece, _)| ce_decoded_bytes(piece, channels)).sum();
+                        decoded.map(|bytes| bytes / (2 * u64::from(channels.max(1))))
                     }
-                    None => notes.push(format!("UnsupportedCodec: sound {} pitch range {pr_index} permutation {perm_index}: compression {compression:?} has no decoder", context.path)),
+                    (Units::HaloCe | Units::CentsDecibels, _) => None,
+                };
+                let bytes: usize = chain.iter().map(|(_, piece)| piece.at.len()).sum();
+                permutation.sample_count = stored_frames.or_else(|| fixed_rate_frames(codec, bytes, channels));
+                let place = (index_u16(pr_index), index_u16(perm_index), 0);
+                let pieces = chain.into_iter().map(|(_, piece)| piece).collect();
+                let samples = TagSamples::describe(context.cx, file.clone(), pieces, place, None, context.params.h2_remastered);
+                match samples {
+                    Ok(samples) => {
+                        let content = samples.hash;
+                        let media = MediaRef::at(&stamp, MediaSource::InTag { samples, codec, channels, sample_rate, stored_frames }, content, place, permutation.sample_count);
+                        permutation.media = Some(media.id);
+                        definition.media.push(Arc::new(media));
+                    }
+                    Err(error) => definition.notes.push(unread_samples(context.path, pr_index, perm_index, error)?),
                 }
             }
             range.permutations.push(permutation);
         }
-        out.push(range);
+        definition.pitch_ranges.push(range);
     }
-    out
+    Ok(())
+}
+
+/// The note of samples that could not be read for their hash. A tag that
+/// changed under the job, and a cancel, stay errors.
+pub(crate) fn unread_samples(path: &str, range: usize, permutation: usize, error: TagLoadError) -> Result<String, TagLoadError> {
+    match error {
+        TagLoadError::Changed { .. } | TagLoadError::Cancelled => Err(error),
+        TagLoadError::NoReference
+        | TagLoadError::UnknownGroup(_)
+        | TagLoadError::NotFound { .. }
+        | TagLoadError::Unreadable { .. }
+        | TagLoadError::NotUsable { .. }
+        | TagLoadError::Cyclic { .. } => Ok(format!("MissingMedia: sound {path} pitch range {range} permutation {permutation}: {error}")),
+    }
 }
 
 #[cfg(test)]
@@ -406,6 +455,14 @@ mod tests {
         assert!((cone_gain_db(0.5) - 20.0 * 0.5f32.log10()).abs() < 1e-5);
         assert_eq!(cone_gain_db(1.0e-9), -100.0);
         assert_eq!(amplitude_to_db(0.0), -96.0, "other levels keep their floor");
+    }
+
+    #[test]
+    fn a_ce_load_step_widens_the_bend_and_fills_an_unset_gain() {
+        assert_eq!(pitch_range_postprocess(1.5, (0.9, 1.1)), (0.9, 1.5));
+        assert_eq!(pitch_range_postprocess(0.0, (1.2, 1.4)), (1.0, 1.4), "an unset natural pitch is the recorded one");
+        assert_eq!(permutation_postprocess(1.5, 0.0), (1.0, 1.0));
+        assert_eq!(permutation_postprocess(-1.0, 0.25), (0.0, 0.25));
     }
 
     #[test]

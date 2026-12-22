@@ -89,12 +89,11 @@
 //!
 //! # What the preview does with it
 //!
-//! The plan carries each owner's playable rows ([`ObjectSweetener`], in
-//! [`crate::sound::sound_scene::SoundPlan::object_sweeteners`]) with each
-//! function's rest value. Every world update evaluates them on each present
-//! owner from the host's function values, else the rest value (as the RTPC
-//! rows do), keeps the two-bit history per owner, and posts each crossing as
-//! an impulse on the owner. The preview has one Wwise emitter per owner, so
+//! A planned owner carries its playable rows ([`ObjectSweetener`], in
+//! [`crate::sound::sound_scene::PlannedOwner::sweeteners`]). Every world
+//! update evaluates them on each present owner from its function values (as
+//! the RTPC rows do), keeps the two-bit history per owner, and posts each
+//! crossing as an impulse on the owner. The preview has one Wwise emitter per owner, so
 //! the biped's emitter post and the others' object impulse both land on the
 //! owner's emitter, at its origin; [`SweetenerEmitter`] records which the
 //! game uses. An owner that leaves forgets its history (a new object in the
@@ -114,23 +113,17 @@
 
 use std::collections::{HashMap, HashSet};
 
-use blam_tags::TagStruct;
-use blam_tags::game::GameId;
+use blam_tags::{TagName, TagStruct};
 
 use crate::objects::object_placement::ObjectType;
-use crate::scenario::scenario_lights::elements_of;
 use crate::sound::sound_ids::OwnerId;
-use crate::sound::sound_object_rtpcs::{live_value, planned_values};
+use crate::sound::sound_object_rtpcs::{is_constant_one, live_value};
+use crate::sound::sound_rules::SoundRules;
 
 /// The ordinal base of the sweetener roles (`ProducerKind::Unit`): row `r`
 /// posts as ordinal `SWEETENER_ROLE_BASE + r`, apart from the unit's other
 /// roles (ordinal 0: the seat diagnostics).
 pub const SWEETENER_ROLE_BASE: u32 = 0x100;
-
-/// Whether `game` runs object `Sound Sweeteners` (Halo 4 and H2AMP).
-pub fn has_object_sweeteners(game: GameId) -> bool {
-    matches!(game, GameId::Halo4 | GameId::Halo2Amp)
-}
 
 /// Which crossing a row posts on (`Mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,8 +148,8 @@ pub enum SweetenerSound {
     /// A `sound` (`snd!`), path without extension.
     Sound(String),
     /// A `sound_combiner` (`scmb`), path without extension, not (yet)
-    /// resolved: not played. The plan resolves the ones the object impulse
-    /// posts into [`Self::Combined`]
+    /// resolved: not played. The reader of the object's sounds resolves the
+    /// ones the object impulse posts into [`Self::Combined`]
     /// ([`crate::sound::sound_combiners::resolve_sweetener_combiners`]).
     Combiner(String),
     /// A `sound_combiner` the object impulse resolves (H4 `0x14020D230`,
@@ -194,30 +187,31 @@ pub struct ObjectSweetenerRow {
 }
 
 /// Read a definition's `Sound Sweeteners` (the type struct at the tag
-/// root). Empty for the titles without the block and for projectiles.
-pub fn read_object_sweetener_rows(root: &TagStruct<'_>, game: GameId) -> Vec<ObjectSweetenerRow> {
-    if !has_object_sweeteners(game) {
+/// root). Empty for the titles without the block
+/// ([`SoundRules::object_sweeteners`]) and for projectiles.
+pub fn read_object_sweetener_rows(root: &TagStruct<'_>, rules: &SoundRules) -> Vec<ObjectSweetenerRow> {
+    if !rules.object_sweeteners {
         return Vec::new();
     }
-    elements_of(root, "Sound Sweeteners")
+    root.elements("Sound Sweeteners")
         .iter()
         .enumerate()
         .filter_map(|(row, e)| {
-            let (group, path) = e.read_tag_ref_with_group("sound")?;
-            let path = path.trim();
+            let reference = e.reference("sound")?;
+            let path = reference.name.trim();
             if path.is_empty() {
                 return None;
             }
-            let sound = match &group.to_be_bytes() {
+            let sound = match &reference.group.to_be_bytes() {
                 b"scmb" => SweetenerSound::Combiner(crate::sound::sound_scene::strip_tag_extension(path, &["sound_combiner"])),
                 _ => SweetenerSound::Sound(crate::sound::sound_scene::strip_tag_extension(path, &["sound"])),
             };
             Some(ObjectSweetenerRow {
                 row: u16::try_from(row).ok()?,
-                function: e.read_string_id("Function").unwrap_or_default().trim().to_ascii_lowercase(),
+                function: e.string_id("Function").trim().to_ascii_lowercase(),
                 sound,
-                switch_point: e.read_real("Switch point").unwrap_or(0.0),
-                mode: SweetenerMode::from_mode(e.read_int_any("Mode").and_then(|v| i64::try_from(v).ok()).unwrap_or(0)),
+                switch_point: e.real("Switch point"),
+                mode: SweetenerMode::from_mode(e.int("Mode")),
             })
         })
         .collect()
@@ -248,19 +242,15 @@ pub fn sweetener_emitter(kind: ObjectType) -> Option<SweetenerEmitter> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObjectSweetener {
     pub row: u16,
-    /// The function, lowercased (empty: none named).
-    pub function: String,
-    /// The `sound` path, no extension.
-    pub sound: String,
+    /// The function's position in the owner's
+    /// [`crate::sound::sound_scene::PlannedOwner::functions`]; `None`: the
+    /// constant one (no name, or `one`).
+    pub function: Option<u16>,
+    /// The sound it posts, in the plan's `sounds`.
+    pub sound: TagName,
     pub switch_point: f32,
     pub mode: SweetenerMode,
     pub emitter: SweetenerEmitter,
-    /// The function's magnitude at rest, whatever its activity; 0 when
-    /// nothing answers it.
-    pub rest: f32,
-    /// Its magnitude once the host says it is inactive
-    /// ([`crate::sound::sound_object_rtpcs::ObjectRtpc::inactive`]).
-    pub inactive: f32,
     /// Whether a post on the object's own emitter plays: false for a
     /// combiner row (the emitter post reads a combiner as a sound
     /// definition, [`crate::sound::sound_combiners`]).
@@ -275,29 +265,27 @@ pub struct ObjectSweetener {
 }
 
 /// The planned rows of an owner of type `kind` (`None` or a type without a
-/// producer: nothing), each function's rest magnitude from `rest` (as
-/// [`crate::sound::sound_object_rtpcs::plan_object_rtpcs`] reads it).
+/// producer: nothing). `position` gives a function's place in the owner's
+/// list, as for [`crate::sound::sound_object_rtpcs::plan_object_rtpcs`].
 /// Unresolved `scmb` rows are left out (not played); resolved ones post
 /// their combiner's pick.
-pub fn plan_object_sweeteners(rows: &[ObjectSweetenerRow], kind: Option<ObjectType>, rest: impl Fn(&str) -> Option<(f32, bool)>) -> Vec<ObjectSweetener> {
+pub fn plan_object_sweeteners(rows: &[ObjectSweetenerRow], kind: Option<ObjectType>, mut position: impl FnMut(&str) -> Option<u16>) -> Vec<ObjectSweetener> {
     let Some(emitter) = kind.and_then(sweetener_emitter) else { return Vec::new() };
     rows.iter()
         .filter_map(|r| {
             let sound = r.sound.posted_sound()?;
-            let (rest, inactive) = planned_values(&r.function, &rest);
+            let function = if is_constant_one(&r.function) { None } else { Some(position(&r.function)?) };
             let (emitter_post_plays, world_origin, combiner) = match &r.sound {
                 SweetenerSound::Combined { world_origin, .. } => (false, *world_origin, true),
-                _ => (true, false, false),
+                SweetenerSound::Sound(_) | SweetenerSound::Combiner(_) => (true, false, false),
             };
             Some(ObjectSweetener {
                 row: r.row,
-                function: r.function.clone(),
-                sound: sound.to_owned(),
+                function,
+                sound: TagName::new(sound),
                 switch_point: r.switch_point,
                 mode: r.mode,
                 emitter,
-                rest,
-                inactive,
                 emitter_post_plays,
                 world_origin,
                 combiner,
@@ -311,8 +299,9 @@ pub fn plan_object_sweeteners(rows: &[ObjectSweetenerRow], kind: Option<ObjectTy
 pub struct SweetenerOwner<'a> {
     pub id: OwnerId,
     pub rows: &'a [ObjectSweetener],
-    /// The host's function values, by lowercased name.
-    pub functions: &'a HashMap<String, f32>,
+    /// The owner's function values now
+    /// ([`crate::sound::sound_object_rtpcs::RtpcOwner::functions`]).
+    pub functions: &'a [f32],
     /// The object has its own emitter (object `+604`) this update: a
     /// biped's posts go to it when it does, through the object impulse when
     /// not (H4 `0x140F02710`). A living biped always has one
@@ -332,8 +321,8 @@ pub struct ObjectSweetenerState {
 pub struct SweetenerPost {
     pub owner: OwnerId,
     pub row: u16,
-    /// The `sound` path, no extension.
-    pub sound: String,
+    /// The sound to post, in the plan's `sounds`.
+    pub sound: TagName,
     /// The path the post takes this update: a biped without an emitter
     /// posts through the object impulse.
     pub emitter: SweetenerEmitter,
@@ -361,9 +350,7 @@ pub fn post_path(row: &ObjectSweetener, has_emitter: bool) -> SweetenerEmitter {
 /// masks the count as the x86 shift does — the block's 16 rows fill the
 /// word exactly). `value` is finite ([`live_value`]).
 fn row_edge(row: &ObjectSweetener, value: f32, previous: u32) -> (bool, u32) {
-    let i = 2 * u32::from(row.row);
-    let at_or_above = 1u32.wrapping_shl(i);
-    let below = 1u32.wrapping_shl(i + 1);
+    let (at_or_above, below) = history_bits(row.row);
     let was_above = previous & at_or_above != 0;
     let was_below = previous & below != 0;
     let fires = match row.mode {
@@ -373,8 +360,15 @@ fn row_edge(row: &ObjectSweetener, value: f32, previous: u32) -> (bool, u32) {
     (fires, if row.switch_point <= value { at_or_above } else { below })
 }
 
+/// A row's two bits of the history word: at or above, below.
+fn history_bits(row: u16) -> (u32, u32) {
+    let i = 2 * u32::from(row);
+    (1u32.wrapping_shl(i), 1u32.wrapping_shl(i + 1))
+}
+
 /// One update of every present owner's rows: the crossings to post, in
-/// owner and row order. An owner not shown forgets its history.
+/// owner and row order. An owner not shown forgets its history; a row whose
+/// function has no value yet keeps its own.
 pub fn object_sweetener_posts<'a>(state: &mut ObjectSweetenerState, owners: impl IntoIterator<Item = SweetenerOwner<'a>>) -> Vec<SweetenerPost> {
     let mut posts = Vec::new();
     let mut seen = HashSet::new();
@@ -386,7 +380,11 @@ pub fn object_sweetener_posts<'a>(state: &mut ObjectSweetenerState, owners: impl
         let previous = state.history.get(&owner.id).copied().unwrap_or(0);
         let mut next = 0u32;
         for row in owner.rows {
-            let value = live_value(&row.function, row.rest, row.inactive, owner.functions);
+            let Some(value) = live_value(row.function, owner.functions) else {
+                let (at_or_above, below) = history_bits(row.row);
+                next |= previous & (at_or_above | below);
+                continue;
+            };
             let (fires, bit) = row_edge(row, value, previous);
             next |= bit;
             if fires {
@@ -425,17 +423,18 @@ mod tests {
         ]
     }
 
+    /// Every name at position 0: the rows of these tests read one function.
+    fn first(_: &str) -> Option<u16> {
+        Some(0)
+    }
+
     fn step(state: &mut ObjectSweetenerState, rows: &[ObjectSweetener], id: OwnerId, value: Option<f32>) -> Vec<u16> {
-        let mut functions = HashMap::new();
-        if let Some(v) = value {
-            functions.insert("sprint".to_owned(), v);
-        }
-        object_sweetener_posts(state, [SweetenerOwner { id, rows, functions: &functions, has_emitter: true }]).iter().map(|p| p.row).collect()
+        object_sweetener_posts(state, [SweetenerOwner { id, rows, functions: value.as_slice(), has_emitter: true }]).iter().map(|p| p.row).collect()
     }
 
     #[test]
     fn mode_one_posts_on_a_strict_rise_through_the_switch_point() {
-        let rows = plan_object_sweeteners(&sprint_rows()[1..], Some(ObjectType::Biped), |_| None);
+        let rows = plan_object_sweeteners(&sprint_rows()[1..], Some(ObjectType::Biped), first);
         let id = owner_id(1);
         let mut state = ObjectSweetenerState::default();
         // The first sample only sets history.
@@ -452,7 +451,7 @@ mod tests {
 
     #[test]
     fn mode_zero_posts_on_a_strict_fall_below_the_switch_point() {
-        let rows = plan_object_sweeteners(&sprint_rows()[..1], Some(ObjectType::Biped), |_| None);
+        let rows = plan_object_sweeteners(&sprint_rows()[..1], Some(ObjectType::Biped), first);
         let id = owner_id(2);
         let mut state = ObjectSweetenerState::default();
         assert!(step(&mut state, &rows, id, Some(0.2)).is_empty());
@@ -467,25 +466,26 @@ mod tests {
 
     #[test]
     fn no_post_at_rest() {
-        // Rest values on either side of both switch points: no crossing
+        // Values on either side of both switch points that stay: no crossing
         // however many updates pass.
         for rest in [0.0f32, 1.0, -1.0, 0.2] {
-            let rows = plan_object_sweeteners(&sprint_rows(), Some(ObjectType::Biped), |_| Some((rest, false)));
+            let rows = plan_object_sweeteners(&sprint_rows(), Some(ObjectType::Biped), first);
             let id = owner_id(3);
             let mut state = ObjectSweetenerState::default();
             for _ in 0..4 {
-                assert!(step(&mut state, &rows, id, None).is_empty(), "rest {rest}");
+                assert!(step(&mut state, &rows, id, Some(rest)).is_empty(), "rest {rest}");
             }
         }
     }
 
-    /// An inactive function (NaN) falls through a switch point it was above,
-    /// though the same function is active, and above it, at rest.
+    /// A function that goes off (NaN) falls through a switch point it was
+    /// above; an update without a value for it changes nothing.
     #[test]
     fn a_function_going_inactive_is_a_fall() {
-        let rows = plan_object_sweeteners(&sprint_rows()[..1], Some(ObjectType::Biped), |_| Some((1.0, true)));
+        let rows = plan_object_sweeteners(&sprint_rows()[..1], Some(ObjectType::Biped), first);
         let id = owner_id(8);
         let mut state = ObjectSweetenerState::default();
+        assert!(step(&mut state, &rows, id, Some(1.0)).is_empty());
         assert!(step(&mut state, &rows, id, None).is_empty());
         assert_eq!(step(&mut state, &rows, id, Some(f32::NAN)), vec![0]);
         assert!(step(&mut state, &rows, id, Some(f32::NAN)).is_empty());
@@ -493,7 +493,7 @@ mod tests {
 
     #[test]
     fn a_returning_owner_starts_from_fresh_history() {
-        let rows = plan_object_sweeteners(&sprint_rows()[1..], Some(ObjectType::Vehicle), |_| None);
+        let rows = plan_object_sweeteners(&sprint_rows()[1..], Some(ObjectType::Vehicle), first);
         let id = owner_id(4);
         let mut state = ObjectSweetenerState::default();
         assert!(step(&mut state, &rows, id, Some(-1.0)).is_empty());
@@ -505,22 +505,20 @@ mod tests {
     #[test]
     fn the_emitter_follows_the_type() {
         let posts_for = |kind| {
-            let rows = plan_object_sweeteners(&sprint_rows()[1..], Some(kind), |_| None);
+            let rows = plan_object_sweeteners(&sprint_rows()[1..], Some(kind), first);
             let id = owner_id(5);
             let mut state = ObjectSweetenerState::default();
-            let functions_low: HashMap<String, f32> = [("sprint".to_owned(), -1.0)].into();
-            let functions_high: HashMap<String, f32> = [("sprint".to_owned(), 1.0)].into();
-            object_sweetener_posts(&mut state, [SweetenerOwner { id, rows: &rows, functions: &functions_low, has_emitter: true }]);
-            object_sweetener_posts(&mut state, [SweetenerOwner { id, rows: &rows, functions: &functions_high, has_emitter: true }])
+            object_sweetener_posts(&mut state, [SweetenerOwner { id, rows: &rows, functions: &[-1.0], has_emitter: true }]);
+            object_sweetener_posts(&mut state, [SweetenerOwner { id, rows: &rows, functions: &[1.0], has_emitter: true }])
         };
         let biped = posts_for(ObjectType::Biped);
-        assert_eq!(biped, vec![SweetenerPost { owner: owner_id(5), row: 1, sound: "sound\\equip_storm_sprint_out".into(), emitter: SweetenerEmitter::ObjectEmitter, world_origin: false, combiner: false }]);
+        assert_eq!(biped, vec![SweetenerPost { owner: owner_id(5), row: 1, sound: TagName::new("sound\\equip_storm_sprint_out"), emitter: SweetenerEmitter::ObjectEmitter, world_origin: false, combiner: false }]);
         for kind in [ObjectType::Vehicle, ObjectType::Weapon, ObjectType::Equipment] {
             assert_eq!(posts_for(kind)[0].emitter, SweetenerEmitter::ObjectImpulse);
         }
         // Projectiles and other types have no sweetener producer.
-        assert!(plan_object_sweeteners(&sprint_rows(), Some(ObjectType::Projectile), |_| None).is_empty());
-        assert!(plan_object_sweeteners(&sprint_rows(), None, |_| None).is_empty());
+        assert!(plan_object_sweeteners(&sprint_rows(), Some(ObjectType::Projectile), first).is_empty());
+        assert!(plan_object_sweeteners(&sprint_rows(), None, first).is_empty());
     }
 
     #[test]
@@ -528,9 +526,9 @@ mod tests {
         let mut rows = sprint_rows();
         rows[0].sound = SweetenerSound::Combiner("sound\\combined".into());
         rows[1].function = "one".into();
-        let planned = plan_object_sweeteners(&rows, Some(ObjectType::Weapon), |_| None);
+        let planned = plan_object_sweeteners(&rows, Some(ObjectType::Weapon), first);
         assert_eq!(planned.len(), 1);
-        assert_eq!(planned[0].rest, 1.0);
+        assert_eq!(planned[0].function, None);
     }
 
     #[test]
@@ -538,7 +536,7 @@ mod tests {
         // Row 0 (mode 0 at 0.2) and row 1 (mode 1 at 0) on one function:
         // 0.5 → −0.5 crosses both thresholds downward (row 0 posts), and
         // −0.5 → 0.5 crosses both upward (row 1 posts).
-        let rows = plan_object_sweeteners(&sprint_rows(), Some(ObjectType::Biped), |_| None);
+        let rows = plan_object_sweeteners(&sprint_rows(), Some(ObjectType::Biped), first);
         let id = owner_id(6);
         let mut state = ObjectSweetenerState::default();
         assert!(step(&mut state, &rows, id, Some(0.5)).is_empty());
@@ -556,12 +554,11 @@ mod tests {
     fn biped_combiner_rows_post_only_without_an_emitter() {
         let mut rows = sprint_rows();
         rows[1].sound = SweetenerSound::Combined { combiner: "sound\\comb".into(), sound: "sound\\picked".into(), world_origin: true };
-        let planned = plan_object_sweeteners(&rows[1..], Some(ObjectType::Biped), |_| None);
+        let planned = plan_object_sweeteners(&rows[1..], Some(ObjectType::Biped), first);
         assert_eq!((planned[0].emitter_post_plays, planned[0].world_origin, planned[0].combiner), (false, true, true));
         let id = owner_id(7);
-        let low: HashMap<String, f32> = [("sprint".to_owned(), -1.0)].into();
-        let high: HashMap<String, f32> = [("sprint".to_owned(), 1.0)].into();
-        let run = |state: &mut ObjectSweetenerState, functions: &HashMap<String, f32>, has_emitter: bool| object_sweetener_posts(state, [SweetenerOwner { id, rows: &planned, functions, has_emitter }]);
+        let (low, high) = ([-1.0f32], [1.0f32]);
+        let run = |state: &mut ObjectSweetenerState, functions: &[f32], has_emitter: bool| object_sweetener_posts(state, [SweetenerOwner { id, rows: &planned, functions, has_emitter }]);
         // Alive: the rise crosses, nothing posts, and the history moved
         // (a second rise needs a new fall first).
         let mut state = ObjectSweetenerState::default();
@@ -571,18 +568,18 @@ mod tests {
         // Dead (no emitter): the impulse posts the pick at the world origin.
         let mut state = ObjectSweetenerState::default();
         assert!(run(&mut state, &low, false).is_empty());
-        assert_eq!(run(&mut state, &high, false), vec![SweetenerPost { owner: id, row: 1, sound: "sound\\picked".into(), emitter: SweetenerEmitter::ObjectImpulse, world_origin: true, combiner: true }]);
+        assert_eq!(run(&mut state, &high, false), vec![SweetenerPost { owner: id, row: 1, sound: TagName::new("sound\\picked"), emitter: SweetenerEmitter::ObjectImpulse, world_origin: true, combiner: true }]);
     }
 
     /// The other types post through the object impulse whatever
     /// `has_emitter` says; a plain sound row on a biped's emitter plays.
     #[test]
     fn post_path_follows_the_emitter_only_for_bipeds() {
-        let biped = plan_object_sweeteners(&sprint_rows()[1..], Some(ObjectType::Biped), |_| None);
+        let biped = plan_object_sweeteners(&sprint_rows()[1..], Some(ObjectType::Biped), first);
         assert_eq!(post_path(&biped[0], true), SweetenerEmitter::ObjectEmitter);
         assert_eq!(post_path(&biped[0], false), SweetenerEmitter::ObjectImpulse);
         assert!(biped[0].emitter_post_plays && !biped[0].world_origin && !biped[0].combiner);
-        let vehicle = plan_object_sweeteners(&sprint_rows()[1..], Some(ObjectType::Vehicle), |_| None);
+        let vehicle = plan_object_sweeteners(&sprint_rows()[1..], Some(ObjectType::Vehicle), first);
         assert_eq!(post_path(&vehicle[0], true), SweetenerEmitter::ObjectImpulse);
     }
 
@@ -593,27 +590,23 @@ mod tests {
     #[test]
     #[ignore = "reads the H4 editing kit (BLAM_TEST_H4EK)"]
     fn kit_h4_storm_masterchief_sprint_sweeteners() {
-        use std::sync::Arc;
+        use blam_tags::game::GameId;
 
-        use crate::sound::looping_sound_manager::SoundLookup;
-        use crate::sound::sound_scene::{ObjectSceneInput, OwnerLocator, PrepareOptions, SceneInput, prepare_sound_scene};
-        use crate::tag_files::BackendTags;
-        use crate::tag_files::test_kits::{definitions_root, kit_source};
-        let Some(source) = kit_source(GameId::Halo4) else { return };
-        let tags = BackendTags::new(Arc::new(source), GameId::Halo4, &definitions_root());
-        let path = "objects\\characters\\storm_masterchief\\storm_masterchief";
-        if !tags.tags().join(format!("{}.biped", path.replace('\\', "/"))).is_file() {
-            eprintln!("skip: {path} is not in the H4 kit");
+        use crate::sound::object_sounds::ObjectSounds;
+        use crate::tag_files::test_kits::kit;
+        let Some(kit) = kit(GameId::Halo4) else { return };
+        let tags = kit.tags();
+        let biped = (b"bipd", "objects\\characters\\storm_masterchief\\storm_masterchief");
+        if !tags.exists(biped) {
+            eprintln!("skip: {} is not in the H4 kit", biped.1);
             return;
         }
-        let input = ObjectSceneInput { group: "biped", path, loaded: None, variant: None, animation_graph: None, held_weapons: [None, None] };
-        let plan = prepare_sound_scene(&tags, SceneInput::Object(input), &PrepareOptions::default()).expect("H4 has a sound engine").plan;
-        let rows = plan.object_sweeteners.get(&OwnerLocator::Standalone { path: path.to_owned() }).expect("the biped plans its Sound Sweeteners");
-        let find = |name: &str| rows.iter().find(|r| r.sound.to_ascii_lowercase().ends_with(name)).unwrap_or_else(|| panic!("{name}"));
+        let sounds = tags.runtime::<ObjectSounds>(biped, &()).expect("the biped reads");
+        let rows = plan_object_sweeteners(&sounds.sweeteners, Some(ObjectType::Biped), first);
+        let find = |name: &str| rows.iter().find(|r| r.sound.as_str().ends_with(name)).unwrap_or_else(|| panic!("{name}"));
         let sprint_in = find("equip_storm_sprint_in");
         assert_eq!((sprint_in.mode, sprint_in.switch_point, sprint_in.emitter), (SweetenerMode::Decreasing, 0.2, SweetenerEmitter::ObjectEmitter));
         let sprint_out = find("equip_storm_sprint_out");
         assert_eq!((sprint_out.mode, sprint_out.switch_point), (SweetenerMode::Increasing, 0.0));
-        assert!(plan.sound(&sprint_in.sound).is_some() && plan.sound(&sprint_out.sound).is_some(), "both sounds are in the plan");
     }
 }

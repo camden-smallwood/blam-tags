@@ -1,21 +1,31 @@
 //! Ares `sound/sound_definitions`: a `sound` (`snd!`) tag as the sound
 //! engine uses it — its class, distances, scale modifiers, pitch ranges and
-//! permutations, and where each permutation's recording lives — read once
-//! per prepared scene into an immutable [`SoundDefinition`].
+//! permutations, and where each permutation's recording lies. One runtime
+//! form ([`SoundDefinition`]) per tag, language and edition: made once,
+//! immutable, shared by every scene and player that names the sound. It
+//! holds no samples, only their places in the tag
+//! ([`crate::sound::sound_media::TagSamples`]).
 //!
 //! Readers per game live beside this file (`sound_definitions_halo1`,
 //! `_halo2`, and the gen3 reader here for Halo 3, ODST and Reach); Halo 4
-//! and H2AMP sounds name Wwise events ([`SoundDefinition::events`]).
+//! and H2AMP sounds name Wwise events ([`SoundDefinition::events`]). What a
+//! game changes in the tag when it loads is done on the form
+//! (`sound_postprocess`): the tag stays as stored, for the editor.
 //! The permutation selector is [`crate::sound::sound_permutations`].
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::path::Path;
 use std::sync::Arc;
 
 use blam_tags::game::GameId;
-use blam_tags::{TagField, TagFieldData, TagFieldType, TagFile, TagStruct};
+use blam_tags::{TagBlock, TagField, TagFieldData, TagFieldType, TagFile, TagKey, TagLoadError, TagOptions, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
 
-use crate::sound::sound_ids::MediaId;
+use crate::sound::sound_classes::{SoundTables, class_is_multilingual, reach_class_keeps_every_language};
+use crate::sound::sound_ids::{MediaId, StableHasher};
 use crate::sound::sound_media::{MediaRef, MediaSource, ReachChunk, ResourceStamp};
+use crate::sound::{sound_definitions_halo1, sound_definitions_halo2};
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
 /// A sound's flags the engine reads (by option name; layouts differ).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -246,13 +256,32 @@ pub struct SoundScale {
     pub pitch_modifier_ratio: Option<(f32, f32)>,
 }
 
+/// How often a request for a permutation is refused.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SkipFraction {
+    /// The permutation's own, `0..=1`.
+    Fixed(f32),
+    /// Reach: a row of [`SoundTables::reach_named_skips`], which the
+    /// selector reads with every draw (`0x1402644C0`). The value is the
+    /// globals', so the row is kept and not the value.
+    Named(u8),
+}
+
+impl SkipFraction {
+    pub fn value(self, tables: &SoundTables) -> f32 {
+        match self {
+            SkipFraction::Fixed(skip) => skip,
+            SkipFraction::Named(row) => tables.reach_named_skips.get(usize::from(row)).copied().unwrap_or(0.0),
+        }
+    }
+}
+
 /// One permutation of a pitch range.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoundPermutation {
     /// As stored, empty when unnamed.
     pub name: String,
-    /// `skip fraction` `0..=1`.
-    pub skip_fraction: f32,
+    pub skip: SkipFraction,
     /// `gain` dB.
     pub gain_db: f32,
     /// The recording; `None` when the permutation has none in this kit (the
@@ -263,13 +292,15 @@ pub struct SoundPermutation {
     pub next_piece: Option<u16>,
     /// Sample frames, when the tag records them.
     pub sample_count: Option<u64>,
-    /// Reach: the frame counts of the permutation's runtime language rows
-    /// when its class keeps every language (`0x140269580`: the class's
-    /// internal flags have both `multilingual` and `don't strip
-    /// languages`, so the postprocess makes 12 rows, one per language, a
-    /// language with no raw info entry left at 0), indexed by language.
-    /// Empty when the permutation has the one row, whose count is
-    /// [`Self::sample_count`] (every other class, and every other title).
+    /// Reach: the frame counts of the permutation's 12 language rows, by
+    /// [`REACH_LANGUAGES`]; a language with no raw info entry is 0. Empty
+    /// for a permutation without raw info, and for every other title.
+    ///
+    /// The game has these rows only for a class that keeps every language
+    /// (`0x140269580`: its internal flags hold both `multilingual` and
+    /// `don't strip languages`;
+    /// [`crate::sound::sound_classes::SoundClass::keeps_every_language`]).
+    /// Any other class has one row, whose count is [`Self::sample_count`].
     pub language_sample_counts: Vec<u64>,
 }
 
@@ -483,20 +514,21 @@ pub const REACH_FMOD_LENGTH_RATE: u32 = 48_000;
 /// smaller of its pair: sound `+72`/`+74` and `+112`/`+114`) [traced:
 /// 2026-12-18]; the rate is [`REACH_FMOD_LENGTH_RATE`]. Each permutation
 /// contributes the mean of that length over its runtime language rows
-/// ([`reach_language_frames`]): `0x140264820` sums `0x140269790` over the
+/// ([`reach_language_frames`], 12 when the class keeps every language,
+/// `every_language`): `0x140264820` sums `0x140269790` over the
 /// permutation's language block (`+24`) and divides by its count, then
 /// divides the range's sum by its permutation count (1 when it has none)
 /// [traced: `0x140264820`, `0x140269580`]. A row the postprocess left
 /// without frames (no raw info for that language, no chunks) is 0 and
 /// still counts; no permutation gives 0.
-pub fn promotion_pitch_range_ms(sound: &SoundDefinition, range: usize) -> i32 {
+fn promotion_pitch_range_ms(sound: &SoundDefinition, range: usize, every_language: bool) -> i32 {
     let Some(r) = sound.pitch_ranges.get(range) else { return 0 };
     let sum: f64 = r
         .permutations
         .iter()
         .map(|p| {
-            let rows = reach_language_frames(p);
-            rows.iter().map(|&frames| reach_permutation_length_ms(sound, r, frames)).sum::<f64>() / rows.len() as f64
+            let rows = reach_language_frames(p, every_language);
+            rows.iter().map(|&frames| reach_permutation_length_ms(sound, r, frames)).sum::<f64>() / rows.len().max(1) as f64
         })
         .sum();
     let mean = sum / r.permutations.len().max(1) as f64;
@@ -506,15 +538,15 @@ pub fn promotion_pitch_range_ms(sound: &SoundDefinition, range: usize) -> i32 {
 /// The frame counts of a Reach permutation's runtime language rows, each
 /// row the `+8` that `0x140264820` hands `0x140269790`: the 12 per-language
 /// rows ([`SoundPermutation::language_sample_counts`]) when its class keeps
-/// every language, else the one row ([`SoundPermutation::sample_count`],
-/// 0 when the postprocess wrote none) [traced: `0x140269580`,
-/// `0x140267CA0`]. Never empty.
-pub fn reach_language_frames(permutation: &SoundPermutation) -> Vec<u64> {
-    if permutation.language_sample_counts.is_empty() { vec![permutation.sample_count.unwrap_or(0)] } else { permutation.language_sample_counts.clone() }
+/// every language, else the one row ([`SoundPermutation::sample_count`]).
+/// None for a permutation without frames, which counts as 0 [traced:
+/// `0x140269580`, `0x140267CA0`].
+fn reach_language_frames(permutation: &SoundPermutation, every_language: bool) -> &[u64] {
+    if every_language && !permutation.language_sample_counts.is_empty() { &permutation.language_sample_counts } else { permutation.sample_count.as_slice() }
 }
 
 /// `0x140269790`: one Reach recording of `frames` samples in range `r`,
-/// ms ([`promotion_pitch_range_ms`]'s per-permutation length).
+/// ms (`promotion_pitch_range_ms`'s per-permutation length).
 pub fn reach_permutation_length_ms(sound: &SoundDefinition, r: &SoundPitchRange, frames: u64) -> f64 {
     let random = &sound.playback.random_pitch_bounds;
     let modifier = sound.scale.pitch_modifier_cents;
@@ -522,6 +554,28 @@ pub fn reach_permutation_length_ms(sound: &SoundDefinition, r: &SoundPitchRange,
     let low = random_low + f32::from(modifier.0.min(modifier.1));
     let scale = f64::from((r.natural_pitch / 1200.0).exp2()) / f64::from((low / 1200.0).exp2());
     frames as f64 * 1000.0 * scale / f64::from(REACH_FMOD_LENGTH_RATE)
+}
+
+/// A Reach promotion rule as the tag stores it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StoredPromotionRule {
+    /// `pitch range`, a block index (−1: none).
+    pitch_range: i64,
+    maximum_playing_count: i16,
+    suppression_time_s: f32,
+}
+
+/// The `promotion` → `promotion rules` of a Reach `sound` root.
+fn stored_promotion_rules(root: &TagStruct<'_>) -> Vec<StoredPromotionRule> {
+    let Some(block) = struct_named(root, "promotion").and_then(|promotion| promotion.block_containing("promotion rules")) else { return Vec::new() };
+    block
+        .iter()
+        .map(|rule| StoredPromotionRule {
+            pitch_range: rule.int_or("pitch range", -1),
+            maximum_playing_count: i16::try_from(rule.int("maximum playing count")).unwrap_or(0),
+            suppression_time_s: rule.real("suppression time"),
+        })
+        .collect()
 }
 
 /// Reach's promotion rules after the sound postprocess (`0x140264820`):
@@ -533,46 +587,51 @@ pub fn reach_permutation_length_ms(sound: &SoundDefinition, r: &SoundPitchRange,
 /// clears it). A non-last rule with count 0 is kept: it stops the walk, so
 /// the later rules never apply (the postprocess's "will suppress later
 /// promotion rules" warning).
-pub fn reach_promotion_rules(root: &TagStruct<'_>, sound: &SoundDefinition) -> Vec<PromotionRule> {
-    let Some(block) = struct_named(root, "promotion").and_then(|promotion| promotion.block_containing("promotion rules")) else { return Vec::new() };
-    let raw: Vec<(i128, i16, f32)> = (0..block.len())
-        .filter_map(|i| block.element(i))
-        .map(|rule| {
-            let range = named_field_int(&rule, "pitch range").unwrap_or(-1);
-            let count = named_field_int(&rule, "maximum playing count").and_then(|v| i16::try_from(v).ok()).unwrap_or(0);
-            let suppression = number(&rule, "suppression time").filter(|v| v.is_finite()).unwrap_or(0.0);
-            (range, count, suppression)
-        })
-        .collect();
-    promotion_rules_postprocess(sound, &raw)
-}
-
-/// [`reach_promotion_rules`] from the rules' stored `(pitch range,
-/// maximum playing count, suppression time)`.
-pub fn promotion_rules_postprocess(sound: &SoundDefinition, raw: &[(i128, i16, f32)]) -> Vec<PromotionRule> {
-    let last = raw.len().saturating_sub(1);
-    raw.iter()
+fn promotion_rules_postprocess(sound: &SoundDefinition, stored: &[StoredPromotionRule], every_language: bool) -> Vec<PromotionRule> {
+    let last = stored.len().saturating_sub(1);
+    stored
+        .iter()
         .enumerate()
-        .map(|(i, &(range, count, suppression))| {
-            let count = if i == last { 0 } else { count };
-            let pitch_range = usize::try_from(range).ok().filter(|&r| r < sound.pitch_ranges.len()).map(index_u16);
+        .map(|(i, rule)| {
+            let count = if i == last { 0 } else { rule.maximum_playing_count };
+            let pitch_range = usize::try_from(rule.pitch_range).ok().filter(|&r| r < sound.pitch_ranges.len()).map(index_u16);
             let (increment_ms, threshold_ms) = match pitch_range {
                 Some(r) => {
-                    let t = promotion_pitch_range_ms(sound, usize::from(r));
+                    let t = promotion_pitch_range_ms(sound, usize::from(r), every_language);
                     let threshold = (f64::from((f32::from(count) - 0.25).max(0.0)) * f64::from(t)).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
                     (t, threshold)
                 }
                 None => (0, 0),
             };
-            PromotionRule { pitch_range, maximum_playing_count: count, suppression_time_s: suppression, threshold_ms, increment_ms }
+            PromotionRule { pitch_range, maximum_playing_count: count, suppression_time_s: rule.suppression_time_s, threshold_ms, increment_ms }
         })
         .collect()
+}
+
+/// What a sound's form depends on besides its tag.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct SoundParams {
+    /// `None`: the kit's default language.
+    pub language: Option<Arc<str>>,
+    /// Halo 2: the remastered edition. False for every other game.
+    pub h2_remastered: bool,
+    /// Halo 3 multiplayer: the class this sound is moved to
+    /// ([`crate::sound::sound_classes::Halo3MultiplayerMix::moved_class`]).
+    /// `None` for all others.
+    pub class: Option<u16>,
+    /// Halo 2, legacy mode: the one remastered-only sound that still plays
+    /// ([`SoundTables::halo2_legacy_exempt`], `halo2_tag_test` `0x4D1A50`).
+    pub exempt: bool,
 }
 
 /// A `sound` tag as the engine uses it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoundDefinition {
+    /// The tag's name as tags compare: `\`, lower case, no extension.
     pub path: String,
+    /// The tag the recordings are of: this one, or what Halo 2's remastered
+    /// edition plays in its place.
+    pub source: TagReference,
     pub game: GameId,
     /// The `sound class` index, and its name where the class table names it.
     pub class: Option<u16>,
@@ -587,9 +646,9 @@ pub struct SoundDefinition {
     /// definition's and the source's). Empty for titles whose pitch ranges
     /// carry none; read it through [`Self::pitch_range_distance`].
     pub pitch_range_distances: Vec<DistanceParameters>,
-    /// Every recording the permutations name, registered with the session.
+    /// Every recording the permutations name, in the tag's order.
     pub media: Vec<Arc<MediaRef>>,
-    /// Halo 2: the `remastered sound` redirect, when valid.
+    /// Halo 2: the `remastered sound` redirect, when it names a tag.
     pub remastered: Option<String>,
     /// Halo 4 / H2AMP events.
     pub events: SoundEvents,
@@ -617,7 +676,8 @@ pub struct SoundDefinition {
     /// `haloce_mcc_tag_test` `0x8868F0`). `false` for every other game.
     pub ce_44khz: bool,
     /// Reach: the `promotion` → `promotion rules`, as the sound postprocess
-    /// leaves them (`reach_tag_test` `0x140264820`, [`reach_promotion_rules`]).
+    /// leaves them (`reach_tag_test` `0x140264820`,
+    /// `promotion_rules_postprocess`).
     /// The rule a request plays is a runtime selection the world makes per
     /// request ([`crate::sound::sound_permutations::PromotionState`],
     /// `0x1400CAA40`); empty for every other title and for a sound without
@@ -628,16 +688,24 @@ pub struct SoundDefinition {
     /// recording itself is not inline (FMOD banks; Reach schedules details
     /// by `frames × 1000 / rate`, reach-timing.md).
     pub sample_rate: Option<u32>,
-    /// Reach: per recording, which of its marker chunks
-    /// ([`MediaRef::marker_chunk_ends`], by index) carry the `can
-    /// transition` bit 27 (`0x140274CA2` tests it before an early marker
-    /// transition, loop-scheduler.md "Markers and hardware compatibility");
-    /// a chunk with only bit 29 stamps the marker gate but allows no
-    /// transition. Empty for the other titles and for recordings with none.
-    pub transition_chunks: HashMap<MediaId, Vec<u32>>,
-    /// What the read could not use, and why.
+    /// Reach: per recording, index for index with [`Self::media`], which of
+    /// its marker chunks ([`MediaRef::marker_chunk_ends`], by index) carry
+    /// the `can transition` bit 27 (`0x140274CA2` tests it before an early
+    /// marker transition, loop-scheduler.md "Markers and hardware
+    /// compatibility"); a chunk with only bit 29 stamps the marker gate but
+    /// allows no transition. Empty for the other titles.
+    pub transition_chunks: Vec<Vec<u32>>,
+    /// Halo 4 / H2AMP: the `Sound bank` its events are in, when it names
+    /// one ([`crate::sound::sound_banks::bank_request`]).
+    pub(crate) sound_bank: Option<TagReference>,
+    /// What the read could not use, and why. Each starts with the
+    /// [`crate::sound::sound_commands::SilenceReason`] label it explains
+    /// (`MissingTag: …`, `UnsupportedCodec: …`).
     pub notes: Vec<String>,
 }
+
+/// The group of every game's `sound` tags.
+const SOUND_GROUP: u32 = u32::from_be_bytes(*b"snd!");
 
 impl SoundDefinition {
     /// An empty definition for `path` (no pitch ranges): a sound that will
@@ -645,6 +713,7 @@ impl SoundDefinition {
     pub fn empty(path: &str, game: GameId) -> Self {
         SoundDefinition {
             path: path.to_owned(),
+            source: TagReference { group: Some(SOUND_GROUP), path: path.to_owned() },
             game,
             class: None,
             class_name: None,
@@ -662,7 +731,8 @@ impl SoundDefinition {
             sub_priority: 0.0,
             ce_44khz: false,
             promotion_rules: Vec::new(),
-            transition_chunks: HashMap::new(),
+            transition_chunks: Vec::new(),
+            sound_bank: None,
             notes: Vec::new(),
         }
     }
@@ -678,34 +748,20 @@ impl SoundDefinition {
         self.pitch_ranges.iter().any(|r| r.permutations.iter().any(|p| p.media.is_some()))
     }
 
-    pub fn media_ref(&self, id: MediaId) -> Option<&Arc<MediaRef>> {
-        self.media.iter().find(|m| m.id == id)
+    /// Pitch range `index`, when the sound has it.
+    pub fn pitch_range(&self, index: usize) -> Option<&SoundPitchRange> {
+        self.pitch_ranges.get(index)
+    }
+
+    /// The recording of one of this sound's permutations.
+    pub fn recording(&self, permutation: &SoundPermutation) -> Option<&Arc<MediaRef>> {
+        let id = permutation.media?;
+        self.media.iter().find(|media| media.id == id)
     }
 }
 
-/// What reading a sound needs besides the tag.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct SoundReadOptions {
-    /// The kit's tags folder (FMOD banks sit beside it).
-    pub tags_root: std::path::PathBuf,
-    /// The selected language (`None`: the default).
-    pub language: Option<String>,
-    /// Halo 2 edition: read the `remastered sound` redirect's permutations.
-    pub h2_remastered: bool,
-    /// The revision the host read the tag at (bumped per edit).
-    pub revision: u64,
-    /// Halo 3: the multiplayer cache load's class change of the moved melee
-    /// sounds ([`crate::sound::sound_classes::Halo3MultiplayerMix`]), when
-    /// the level is a multiplayer scenario.
-    pub halo3_multiplayer: Option<Arc<crate::sound::sound_classes::Halo3MultiplayerMix>>,
-}
-/// Read `path` as a `sound` tag for the game `tags` reads, with every
-/// permutation's recording described ([`crate::sound::sound_media`]). A tag
-/// that will not read gives an empty definition with a note (the caller
-/// reports `MissingTag` from the note).
-///
-/// Per game: Halo CE ([`crate::sound::sound_definitions_halo1`]: inline Ogg
-/// / Xbox ADPCM / PCM, chained pieces), Halo 2
+/// Per game: Halo CE ([`crate::sound::sound_definitions_halo1`]: Ogg, Xbox
+/// ADPCM or PCM in the tag, chained pieces), Halo 2
 /// ([`crate::sound::sound_definitions_halo2`]: per-language entries, chunk
 /// offsets, the remastered redirect, class distance flags), Halo 3 / ODST /
 /// Reach here (an FMOD subsound per permutation, found by the engine's
@@ -713,123 +769,185 @@ pub struct SoundReadOptions {
 /// Halo 4 / H2AMP event names. The reading rules are Baboon's audition rules
 /// (`src/app/editor/sound/{model,h2}.rs`), which its kit tests cover.
 ///
-/// Every note starts with the [`crate::sound::sound_commands::SilenceReason`]
-/// label it explains (`MissingTag: …`, `UnsupportedCodec: …`).
-pub fn read_sound_definition(tags: &crate::tag_files::BackendTags, path: &str, options: &SoundReadOptions) -> Arc<SoundDefinition> {
-    let game = tags.game();
-    let path = sound_tag_path(path);
-    let context = ReadContext::new(tags, &path, options);
-    let tag = match tags.read_tag_shared("sound", &path) {
-        Ok(tag) => tag,
-        Err(error) => {
-            let mut definition = SoundDefinition::empty(&path, game);
-            definition.notes.push(format!("MissingTag: sound {path}: {error}"));
-            return Arc::new(definition);
+/// A tag that does not read gives an empty definition with one `MissingTag`
+/// note and no error: the scene that names it goes on without it and says so.
+impl RuntimeTag for SoundDefinition {
+    type Params = SoundParams;
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, params: &SoundParams) -> Result<Self, TagLoadError> {
+        let path = cx.key().name.as_str();
+        let Some(game) = cx.game() else {
+            return Err(TagLoadError::NotUsable { file: format!("{path}.sound"), why: "no game to read it for".into() });
+        };
+        let skim = match cx.own_skim() {
+            Ok(skim) => skim,
+            Err(error) => {
+                let mut definition = SoundDefinition::empty(path, game);
+                definition.notes.push(missing_tag("sound", path, error)?);
+                return Ok(definition);
+            }
+        };
+        let context = ReadContext::new(cx, game, params);
+        let definition = read_sound(&skim.root(), &context)?;
+        if !context.passed_over.get() {
+            return Ok(definition);
         }
-    };
-    let mut definition = match game {
-        GameId::HaloCe => crate::sound::sound_definitions_halo1::read(&tag, &context),
-        GameId::Halo2 => crate::sound::sound_definitions_halo2::read(tags, &tag, &context),
-        GameId::Halo3 | GameId::Halo3Odst => read_gen3(&tag, &context, None, gen3_localized(tags, &tag)),
-        GameId::HaloReach => read_gen3(&tag, &context, Some(&reach_read_inputs(tags, &tag)), gen3_localized(tags, &tag)),
-        GameId::Halo4 | GameId::Halo2Amp => read_events(&tag, &context),
-        _ => {
-            let mut definition = SoundDefinition::empty(&path, game);
-            definition.notes.push(format!("UnsupportedVersion: sound {path}: no sound reader for {game:?}"));
+        read_sound(&cx.own_raw()?.tag.root(), &context)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let ranges: usize = self
+            .pitch_ranges
+            .iter()
+            .map(|range| {
+                let names: usize = range.permutations.iter().map(|p| p.name.capacity() + p.language_sample_counts.capacity() * size_of::<u64>()).sum();
+                range.name.capacity() + range.permutations.capacity() * size_of::<SoundPermutation>() + names
+            })
+            .sum();
+        let media: usize = self.media.iter().map(|media| size_of::<MediaRef>() + media.reach_chunks.capacity() * size_of::<ReachChunk>()).sum();
+        self.pitch_ranges.capacity() * size_of::<SoundPitchRange>() + ranges + media + self.notes.iter().map(String::capacity).sum::<usize>()
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
+}
+
+/// The note of a tag that did not read. A tag that changed under the
+/// job, and a cancel, are not the tag's fault and stay errors.
+pub(crate) fn missing_tag(group: &str, path: &str, error: TagLoadError) -> Result<String, TagLoadError> {
+    match error {
+        TagLoadError::Changed { .. } | TagLoadError::Cancelled => Err(error),
+        TagLoadError::NoReference
+        | TagLoadError::UnknownGroup(_)
+        | TagLoadError::NotFound { .. }
+        | TagLoadError::Unreadable { .. }
+        | TagLoadError::NotUsable { .. }
+        | TagLoadError::Cyclic { .. } => Ok(format!("MissingTag: {group} {path}: {error}")),
+    }
+}
+
+/// The sound at `root` as its game reads it, with the load steps done.
+fn read_sound(root: &TagStruct<'_>, context: &ReadContext<'_>) -> Result<SoundDefinition, TagLoadError> {
+    let mut definition = match context.game {
+        GameId::HaloCe => sound_definitions_halo1::read(root, context)?,
+        GameId::Halo2 => sound_definitions_halo2::read(root, context)?,
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => read_gen3(root, context)?,
+        GameId::Halo4 | GameId::Halo2Amp => read_events(root, context),
+        GameId::CampaignEvolved | GameId::Halo5 => {
+            let mut definition = SoundDefinition::empty(context.path, context.game);
+            definition.notes.push(format!("UnsupportedVersion: sound {}: no sound reader for {:?}", context.path, context.game));
             definition
         }
     };
     if definition.sample_rate.is_none() {
-        definition.sample_rate = enum_name(&tag.root(), "sample rate").and_then(|name| crate::sound::sound_definitions_halo1::rate_for(&name));
+        definition.sample_rate = enum_name(root, "sample rate").and_then(|name| sound_definitions_halo1::rate_for(&name));
     }
-    if game == GameId::HaloReach {
-        definition.promotion_rules = reach_promotion_rules(&tag.root(), &definition);
-    }
-    if let Some(mix) = &options.halo3_multiplayer
-        && let Some((class, name)) = named(&tag.root(), "class").and_then(|field| mix.moved_class(&path, &field))
+    // Halo 3's multiplayer cache load moves only a sound whose class is
+    // `no_pad` (`halo3.dll` `0x180171FB8`).
+    if let Some(class) = context.params.class
+        && let Some(field) = named(root, "class")
+        && field.enum_is("no_pad")
     {
         definition.class = Some(class);
-        definition.class_name = Some(name);
+        definition.class_name = match field.options() {
+            Some(TagOptions::Enum { names, .. }) => names.get(usize::from(class)).map(|name| blam_tags::option_display_name(name).into_owned()),
+            Some(TagOptions::Flags(_)) | None => None,
+        };
     }
-    Arc::new(definition)
+    Ok(definition)
 }
 
-/// The `multilingual` flag of a gen3 sound's class
-/// ([`crate::sound::sound_classes::class_multilingual`]).
-fn gen3_localized(tags: &crate::tag_files::BackendTags, tag: &TagFile) -> Option<bool> {
-    let (class, _) = read_class(&tag.root());
-    crate::sound::sound_classes::class_multilingual(tags, class)
+// ---- what the games do when the tag loads ----
+
+/// What the load steps need of a tag and its form does not keep.
+#[derive(Debug, Default)]
+struct LoadInputs {
+    /// Reach: what orders each pitch range's permutations, index for index.
+    reach_order: Vec<Vec<ReachPermutationKey>>,
+    promotion_rules: Vec<StoredPromotionRule>,
+    /// Reach: the sound's class keeps every language.
+    every_language: bool,
 }
 
-// ---- the read context and the media it registers ----
+/// What the game changes in a `sound` tag when it loads, on the form (the
+/// steps' addresses in each MCC Sapien stand in
+/// `tag_files/load_steps`):
+///
+/// - **bend bounds in order**, every pitch range of Halo 2 on ([`sorted`]);
+/// - **Reach**: each pitch range's permutations in the runtime order with
+///   the usable ones first ([`reach_runtime_permutation_order`]), then the
+///   promotion rules ([`promotion_rules_postprocess`]). What a permutation's
+///   raw info says of its skip fraction, its frames and its languages is
+///   taken while it is read ([`reach_permutation_postprocess`]);
+/// - **Halo 4, H2AMP**: the event's radius and cooldown and the file id of
+///   each external voice ([`events_postprocess`]).
+///
+/// Halo CE's steps (haloce_mcc_tag_test `0x87BFA0`, `0x87C510`, `0x87C5F0`)
+/// work on its ratios and fractions, and are done where the reader turns
+/// those into cents and decibels
+/// ([`crate::sound::sound_definitions_halo1`]); Halo 2's redirect is
+/// followed by its reader. The full-volume bend bounds, which every game
+/// also writes here, are [`crate::sound::sound_pitch_ranges::runtime_bend`].
+fn sound_postprocess(definition: &mut SoundDefinition, load: LoadInputs) {
+    match definition.game {
+        GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 => {}
+        GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst => sort_bend_bounds(definition),
+        GameId::HaloReach => {
+            sort_bend_bounds(definition);
+            for (range, keys) in definition.pitch_ranges.iter_mut().zip(load.reach_order) {
+                let (ordered, usable) = reach_runtime_permutation_order(std::mem::take(&mut range.permutations), keys);
+                range.permutations = ordered;
+                // The selector draws from the usable ones. None usable: the
+                // postprocess warns "has no usable permutation" and the
+                // selector asserts on a zero count; the preview keeps them
+                // all (a zero count reads as every permutation,
+                // [`SoundPitchRange::playable`]).
+                range.actual_permutation_count = index_u16(usable);
+            }
+            definition.promotion_rules = promotion_rules_postprocess(definition, &load.promotion_rules, load.every_language);
+        }
+        GameId::Halo4 | GameId::Halo2Amp => events_postprocess(&mut definition.events),
+    }
+}
 
-/// What every per-game reader needs: the tag's path, the game, the options,
-/// and the identity a recording's [`ResourceStamp`] carries.
+fn sort_bend_bounds(definition: &mut SoundDefinition) {
+    for range in &mut definition.pitch_ranges {
+        range.bend_bounds = sorted(range.bend_bounds);
+    }
+}
+
+/// [`sound_postprocess`] of a game whose steps need nothing but the form.
+pub(crate) fn postprocess_form(definition: &mut SoundDefinition) {
+    sound_postprocess(definition, LoadInputs::default());
+}
+
+// ---- the read context ----
+
+/// What every per-game reader needs: whose tag it is, for which game and
+/// params, and what a recording of it is stamped with.
 pub(crate) struct ReadContext<'a> {
+    pub cx: &'a BuildContext<'a>,
+    /// The definition's name, for its notes.
     pub path: &'a str,
     pub game: GameId,
-    pub options: &'a SoundReadOptions,
-    /// The kit's tags folder: `options.tags_root`, else the store's.
-    pub tags_root: std::path::PathBuf,
+    pub params: &'a SoundParams,
+    /// [`ResourceStamp::source`] of this kit.
+    pub source: Arc<str>,
+    /// Set by a reader that needs rows a skim did not read: the tag is then
+    /// read whole.
+    passed_over: Cell<bool>,
 }
 
 impl<'a> ReadContext<'a> {
-    pub(crate) fn new(tags: &crate::tag_files::BackendTags, path: &'a str, options: &'a SoundReadOptions) -> Self {
-        let tags_root = if options.tags_root.as_os_str().is_empty() { tags.tags().to_path_buf() } else { options.tags_root.clone() };
-        ReadContext { path, game: tags.game(), options, tags_root }
+    fn new(cx: &'a BuildContext<'a>, game: GameId, params: &'a SoundParams) -> Self {
+        ReadContext { cx, path: cx.key().name.as_str(), game, params, source: ResourceStamp::source_of(cx.kit().store().id()), passed_over: Cell::new(false) }
     }
 
-    /// The same context for another tag (Halo 2's remastered redirect).
-    pub(crate) fn for_path<'b>(&'b self, path: &'b str) -> ReadContext<'b> {
-        ReadContext { path, game: self.game, options: self.options, tags_root: self.tags_root.clone() }
-    }
-
-    /// The stamp of this tag's recordings; `edition` is Halo 2's.
-    pub(crate) fn stamp(&self, language: Option<String>, edition: Option<&str>) -> ResourceStamp {
-        ResourceStamp {
-            source: self.tags_root.display().to_string(),
-            tag: self.path.to_owned(),
-            revision: self.options.revision,
-            language,
-            edition: edition.map(str::to_owned),
-        }
-    }
-}
-
-/// Collects a definition's recordings as its permutations name them.
-pub(crate) struct MediaSink {
-    pub stamp: ResourceStamp,
-    pub media: Vec<Arc<MediaRef>>,
-}
-
-impl MediaSink {
-    pub(crate) fn new(stamp: ResourceStamp) -> Self {
-        MediaSink { stamp, media: Vec::new() }
-    }
-
-    /// Register one recording and return its id. `entry` tells apart the
-    /// recordings of one permutation (Halo 2's language entries).
-    pub(crate) fn add(&mut self, source: MediaSource, pitch_range: u16, permutation: u16, entry: u32, label: String) -> MediaId {
-        self.add_chunked(source, pitch_range, permutation, entry, label, None)
-    }
-
-    /// [`Self::add`] with Reach's marker ordinals and its full chunk layout.
-    fn add_chunked(&mut self, source: MediaSource, pitch_range: u16, permutation: u16, entry: u32, label: String, reach: Option<(Vec<f32>, Vec<ReachChunk>)>) -> MediaId {
-        let id = MediaRef::id_of(&self.stamp, pitch_range, permutation, entry);
-        let (marker_chunk_ends, reach_chunks) = reach.map_or_else(|| (Arc::<[f32]>::from([]), None), |(markers, chunks)| (markers.into(), Some(chunks.into())));
-        self.media.push(Arc::new(MediaRef { id, source, stamp: self.stamp.clone(), label, pitch_range, permutation, marker_chunk_ends, reach_chunks }));
-        id
-    }
-}
-
-/// A `sound` tag path as the store reads it: `\`-separated, without the
-/// `.sound` extension.
-pub(crate) fn sound_tag_path(path: &str) -> String {
-    let path = path.replace('/', "\\");
-    let cut = path.len().checked_sub(".sound".len()).filter(|&at| path.get(at..).is_some_and(|tail| tail.eq_ignore_ascii_case(".sound")));
-    match cut {
-        Some(at) => path.get(..at).unwrap_or_default().to_owned(),
-        None => path,
+    /// The stamp of the recordings in the tag `key`.
+    pub(crate) fn stamp(&self, key: &TagKey, language: Option<Arc<str>>) -> Arc<ResourceStamp> {
+        Arc::new(ResourceStamp { source: Arc::clone(&self.source), tag: Arc::from(key.name.as_str()), language, edition: self.params.h2_remastered })
     }
 }
 
@@ -839,24 +957,18 @@ pub(crate) fn index_u16(index: usize) -> u16 {
     u16::try_from(index).unwrap_or(u16::MAX)
 }
 
-/// `sound\…\loop · pitch range · permutation`, for traces.
-pub(crate) fn media_label(path: &str, pitch_range: &str, pitch_range_index: usize, permutation: &str, permutation_index: usize) -> String {
-    let range = if pitch_range.is_empty() { format!("pitch range {pitch_range_index}") } else { pitch_range.to_owned() };
-    let perm = if permutation.is_empty() { format!("#{permutation_index}") } else { permutation.to_owned() };
-    format!("{path} \u{b7} {range} \u{b7} {perm}")
-}
-
 // ---- reading fields by name, whatever their width ----
 
-/// The field whose clean name is `name` (letter case aside).
+/// The field whose clean name is `name`, letter case aside (the event
+/// layouts write `Max Radius`); else the one that was called so once.
 pub(crate) fn named<'a>(s: &TagStruct<'a>, name: &str) -> Option<TagField<'a>> {
-    s.field_ci(name)
+    s.field_ci(name).or_else(|| s.field(name))
 }
 
 /// Every field whose clean name is `name`, in layout order: Halo CE's root
 /// repeats `gain modifier`, `pitch modifier` and `skip fraction modifier`.
-pub(crate) fn all_named<'a>(s: &TagStruct<'a>, name: &str) -> Vec<TagField<'a>> {
-    s.fields().filter(|field| !field.name().is_empty() && field.clean_name().eq_ignore_ascii_case(name)).collect()
+pub(crate) fn all_named<'a>(s: &TagStruct<'a>, name: &str) -> impl Iterator<Item = TagField<'a>> {
+    s.fields().filter(move |field| !field.name().is_empty() && field.clean_name().eq_ignore_ascii_case(name))
 }
 
 /// A scalar field's value as `f32`: reals, fractions, angles and integers
@@ -877,9 +989,11 @@ pub(crate) fn number_of(field: TagField<'_>) -> Option<f32> {
     }
 }
 
-/// [`number_of`] of the field named `name`.
+/// [`number_of`] of the field named `name`: the first of that name that
+/// holds a number, as Reach's low-pass settings put an editor's marker of
+/// the same name ahead of each value.
 pub(crate) fn number(s: &TagStruct<'_>, name: &str) -> Option<f32> {
-    named(s, name).and_then(number_of)
+    all_named(s, name).find_map(number_of).or_else(|| s.field(name).and_then(number_of))
 }
 
 /// [`number`] in `s` or a struct inside it, at most `depth` levels down
@@ -934,7 +1048,7 @@ pub(crate) fn struct_named<'a>(s: &TagStruct<'a>, name: &str) -> Option<TagStruc
 /// as the editors show it).
 pub(crate) fn flag(s: &TagStruct<'_>, field: &str, option: &str) -> bool {
     match named(s, field) {
-        Some(f) => crate::tag_files::tag_fields::has_flag(*s, f.name(), option),
+        Some(f) => s.has_flag(f.name(), option),
         None => false,
     }
 }
@@ -1053,13 +1167,13 @@ fn reach_language_zero_raw_info<'a>(root: &TagStruct<'a>) -> Option<TagStruct<'a
 /// What admission reads from a `sound` root (`sound_admission`'s inputs),
 /// every field by name: `encoding`, Reach's `sub priority`, Halo CE's
 /// `sample rate` `44kHz`. Reach's promotion rules need the pitch ranges'
-/// lengths and are read after them ([`reach_promotion_rules`]).
+/// lengths and come after them ([`sound_postprocess`]).
 pub(crate) fn read_admission_inputs(root: &TagStruct<'_>, game: GameId, definition: &mut SoundDefinition) {
     definition.encoding = enum_name(root, "encoding").and_then(|name| encoding_index(&name));
     definition.compression = match game {
         GameId::Halo3 | GameId::Halo3Odst => enum_name(root, "compression").and_then(|name| compression_index(&name)),
         GameId::HaloReach => reach_compression(root),
-        _ => None,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo2Amp | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => None,
     };
     definition.sub_priority = number(root, "sub priority").filter(|v| v.is_finite()).unwrap_or(0.0);
     definition.ce_44khz = game == GameId::HaloCe && enum_name(root, "sample rate").is_some_and(|name| blam_tags::option_display_name(name.trim()).eq_ignore_ascii_case("44khz"));
@@ -1130,12 +1244,12 @@ pub(crate) fn sorted((a, b): (f32, f32)) -> (f32, f32) {
 
 /// One pitch range's fields every game from Halo 2 on names alike: name,
 /// natural pitch, bend bounds, playback bend bounds and full-volume bounds
-/// (cents). Permutations are left to the caller.
+/// (cents), as stored. Permutations are left to the caller.
 pub(crate) fn pitch_range_header(range: &TagStruct<'_>) -> SoundPitchRange {
     SoundPitchRange {
         name: text(range, "name"),
         natural_pitch: number(range, "natural pitch").unwrap_or(0.0),
-        bend_bounds: sorted(bounds(range, "bend bounds").unwrap_or((0.0, 0.0))),
+        bend_bounds: bounds(range, "bend bounds").unwrap_or((0.0, 0.0)),
         max_gain_pitch_bounds: bounds(range, "full volume bounds").or_else(|| bounds(range, "max gain pitch bounds")).unwrap_or((0.0, 0.0)),
         playback_bend_bounds: bounds(range, "playback bend bounds").unwrap_or((0.0, 0.0)),
         actual_permutation_count: 0,
@@ -1148,7 +1262,7 @@ pub(crate) fn pitch_range_header(range: &TagStruct<'_>) -> SoundPitchRange {
 pub(crate) fn permutation_header(permutation: &TagStruct<'_>) -> SoundPermutation {
     SoundPermutation {
         name: text(permutation, "name"),
-        skip_fraction: number(permutation, "skip fraction").unwrap_or(0.0),
+        skip: SkipFraction::Fixed(number(permutation, "skip fraction").unwrap_or(0.0)),
         gain_db: number(permutation, "gain").unwrap_or(0.0),
         media: None,
         next_piece: None,
@@ -1168,88 +1282,90 @@ pub(crate) fn permutation_header(permutation: &TagStruct<'_>) -> SoundPermutatio
 /// reports `MissingMedia` rather than play another tag's same-named clip
 /// (classic.md §5).
 ///
-/// Reach (`reach` given) also runs the pitch-range postprocess
-/// `reach_tag_test` `0x140269BE0` ([`reach_runtime_permutations`]):
-/// scheduling frames from the raw data, the named skip fractions, the
-/// runtime language rows ([`ReachReadInputs::keeps_every_language`]) and
-/// the runtime permutation order.
-///
-/// `localized` is the class's `multilingual` flag (`None` when the class
-/// table could not say): the manifest lookup stays in that bank
-/// (classic-language.md; Reach `0x1405b5dc0`, language-route.md).
-fn read_gen3(tag: &TagFile, context: &ReadContext<'_>, reach: Option<&ReachReadInputs>, localized: Option<bool>) -> SoundDefinition {
-    let root = tag.root();
+/// Reach also takes what the pitch-range postprocess `reach_tag_test`
+/// `0x140269BE0` reads of each permutation's raw info
+/// ([`reach_permutation_postprocess`]): scheduling frames, the named skip
+/// fractions, the language rows and what orders the permutations.
+fn read_gen3(root: &TagStruct<'_>, context: &ReadContext<'_>) -> Result<SoundDefinition, TagLoadError> {
+    let reach = context.game == GameId::HaloReach;
     let mut definition = SoundDefinition::empty(context.path, context.game);
-    (definition.class, definition.class_name) = read_class(&root);
-    definition.flags = read_flags(&root);
-    read_admission_inputs(&root, context.game, &mut definition);
-    if let Some(playback) = struct_named(&root, "playback") {
+    (definition.class, definition.class_name) = read_class(root);
+    definition.flags = read_flags(root);
+    read_admission_inputs(root, context.game, &mut definition);
+    if let Some(playback) = struct_named(root, "playback") {
         definition.playback = read_playback(&playback);
     }
-    definition.scale = read_scale(struct_named(&root, "scale").as_ref());
-    let mut sink = MediaSink::new(context.stamp(context.options.language.clone(), None));
+    definition.scale = read_scale(struct_named(root, "scale").as_ref());
     let Some(pitch_ranges) = root.block_containing("pitch range") else {
         definition.notes.push(format!("EmptyEvent: sound {}: no pitch ranges block", context.path));
-        return definition;
+        return Ok(definition);
     };
+    // Another language is another recording only where the class has one per
+    // language; without a class both banks are searched.
+    let language = match &context.params.language {
+        Some(language) if class_is_multilingual(context.cx, definition.class)? != Some(false) => Some(Arc::clone(language)),
+        Some(_) | None => None,
+    };
+    let stamp = context.stamp(context.cx.key(), language);
+    let tags_root: Arc<Path> = Arc::from(context.cx.kit().store().backend().root_directory_path());
+    let raw_infos = if reach { reach_raw_infos(root) } else { None };
+    let mut load = LoadInputs::default();
     let multiple_ranges = pitch_ranges.len() > 1;
-    for pr_index in 0..pitch_ranges.len() {
-        let Some(range_struct) = pitch_ranges.element(pr_index) else { continue };
+    for (pr_index, range_struct) in pitch_ranges.iter().enumerate() {
         let mut range = pitch_range_header(&range_struct);
         // Reach: the range's own `distance parameters` (zero, i.e. nothing
         // to overlay, for Halo 3 / ODST, which have no such struct).
         let range_distance = struct_named(&range_struct, "distance parameters").map(|d| read_distance_parameters(&d)).unwrap_or_default();
-        let range_name = range.name.clone();
-        let folder = fmod_pitch_range_folder(&range_name, multiple_ranges);
-        let mut reach_keys = Vec::new();
+        let mut keys = Vec::new();
         if let Some(permutations) = range_struct.block_containing("permutation") {
-            for perm_index in 0..permutations.len() {
-                let Some(perm_struct) = permutations.element(perm_index) else { continue };
+            for (perm_index, perm_struct) in permutations.iter().enumerate() {
                 let mut permutation = permutation_header(&perm_struct);
-                if let Some(reach) = reach {
-                    reach_keys.push(reach_permutation_postprocess(&root, &perm_struct, reach, &mut permutation));
+                if reach {
+                    keys.push(reach_permutation_postprocess(raw_infos.as_ref(), &perm_struct, &mut permutation));
                 }
-                let id = fmod_bank_subsound_id_hash(context.path, folder, &permutation.name);
+                let id = fmod_bank_subsound_id_hash(context.path, fmod_pitch_range_folder(&range.name, multiple_ranges), &permutation.name);
                 let source = MediaSource::Fmod {
-                    tags_root: context.tags_root.clone(),
+                    tags_root: Arc::clone(&tags_root),
                     subsound_id: Some(id),
-                    key: permutation.name.clone(),
-                    language: context.options.language.clone(),
+                    key: Arc::from(permutation.name.as_str()),
+                    language: context.params.language.clone(),
                     allow_name_fallback: false,
-                    localized,
                     // The world plays the scene's submitted length.
                     audition: false,
                 };
-                let label = media_label(context.path, &range_name, pr_index, &permutation.name, perm_index);
+                let content = {
+                    let mut hasher = StableHasher::default();
+                    hasher.u64(u64::from(id)).str(&permutation.name).finish()
+                };
+                let mut media = MediaRef::at(&stamp, source, content, (index_u16(pr_index), index_u16(perm_index), 0), permutation.sample_count);
                 // Reach's marker chunks (the sound source's marker stamps,
                 // loop-scheduler.md); Halo 3 and ODST have no marker gate.
-                let words = reach.map(|_| reach_permutation_chunk_words(&perm_struct));
-                let layout = words.as_deref().map(|words| (reach_marker_chunk_ends(words), reach_chunks(words)));
-                let transitions = words.as_deref().map_or_else(Vec::new, reach_transition_chunks);
-                let media = sink.add_chunked(source, index_u16(pr_index), index_u16(perm_index), 0, label, layout);
-                if !transitions.is_empty() {
-                    definition.transition_chunks.insert(media, transitions);
+                if reach {
+                    let words = reach_permutation_chunk_words(&perm_struct, context);
+                    let markers = reach_marker_chunk_ends(&words);
+                    media.marker_chunk_ends = (!markers.is_empty()).then(|| Arc::from(markers));
+                    media.reach_chunks = reach_chunks(&words);
+                    definition.transition_chunks.push(reach_transition_chunks(&words));
                 }
-                permutation.media = Some(media);
+                permutation.media = Some(media.id);
+                definition.media.push(Arc::new(media));
                 range.permutations.push(permutation);
             }
         }
         range.actual_permutation_count = index_u16(range.permutations.len());
-        if reach.is_some() && reach_keys.len() == range.permutations.len() {
-            let (ordered, usable) = reach_runtime_permutation_order(std::mem::take(&mut range.permutations), reach_keys);
-            range.permutations = ordered;
-            // The selector draws from the usable ones. None usable: the
-            // postprocess warns "has no usable permutation" and the
-            // selector asserts on a zero count; the preview keeps them all
-            // (a zero count reads as every permutation,
-            // [`SoundPitchRange::playable`]).
-            range.actual_permutation_count = index_u16(usable);
-        }
+        load.reach_order.push(keys);
         definition.pitch_ranges.push(range);
         definition.pitch_range_distances.push(range_distance);
     }
-    definition.media = sink.media;
-    definition
+    if reach {
+        load.promotion_rules = stored_promotion_rules(root);
+        // The one thing of the class table a sound's load step needs
+        // (`0x140269580`), and only for the lengths its rules count in.
+        let has_languages = || definition.pitch_ranges.iter().flat_map(|range| &range.permutations).any(|p| !p.language_sample_counts.is_empty());
+        load.every_language = !load.promotion_rules.is_empty() && has_languages() && reach_class_keeps_every_language(context.cx, definition.class)?;
+    }
+    sound_postprocess(&mut definition, load);
+    Ok(definition)
 }
 
 // ---- Reach: the pitch-range postprocess ----
@@ -1257,40 +1373,19 @@ fn read_gen3(tag: &TagFile, context: &ReadContext<'_>, reach: Option<&ReachReadI
 /// What Reach's permutation comparator (`reach_tag_test` `0x140269480`)
 /// orders by, read before the permutations move.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ReachPermutationKey {
+struct ReachPermutationKey {
     /// `permutation flags` bit 0, `don't play in dvd build`: last.
-    pub dvd_excluded: bool,
+    dvd_excluded: bool,
     /// A nonzero `mission range` bound: after those without.
-    pub mission_limited: bool,
+    mission_limited: bool,
     /// A skip (`skip fraction > 0` or a named skip type): after those
     /// without.
-    pub skips: bool,
+    skips: bool,
     /// The permutation's name, compared without letter case (`0x14005D540`).
-    pub name: String,
+    name: String,
     /// Whether the partition keeps it among the usable permutations
     /// ([`reach_permutation_usable`]).
-    pub usable: bool,
-}
-
-/// What Reach's pitch-range postprocess reads besides the `sound` tag.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ReachReadInputs {
-    /// [`reach_named_skip_fractions`].
-    pub named_skips: [f32; 10],
-    /// Whether the sound's class keeps every language: `0x140269580` gives
-    /// each permutation 12 language rows when the class's internal flags
-    /// (`0x14026CE70`, the executable's class table, which the
-    /// `sound_classes` postprocess copies into the tag's `internal flags`:
-    /// 360 `sound_classes_tag_postprocess` `0x83328AF0`) have both
-    /// `multilingual` and `don't strip languages` (`& 0x180`), else one
-    /// row ([`crate::sound::sound_classes::class_keeps_every_language`]).
-    pub keeps_every_language: bool,
-}
-
-/// [`ReachReadInputs`] for the Reach `sound` tag `tag`.
-fn reach_read_inputs(tags: &crate::tag_files::BackendTags, tag: &TagFile) -> ReachReadInputs {
-    let (class, _) = read_class(&tag.root());
-    ReachReadInputs { named_skips: reach_named_skip_fractions(tags), keeps_every_language: crate::sound::sound_classes::class_keeps_every_language(tags, class) }
+    usable: bool,
 }
 
 /// Reach's languages in the order of the game's language index (the raw
@@ -1299,38 +1394,14 @@ fn reach_read_inputs(tags: &crate::tag_files::BackendTags, tag: &TagFile) -> Rea
 /// enum's options.
 pub const REACH_LANGUAGES: [&str; 12] = ["english", "japanese", "german", "french", "spanish", "mexican spanish", "italian", "korean", "chinese-traditional", "chinese-simplified", "portuguese", "polish"];
 
-/// Reach's named skip fractions: the `spk!` (`sound_dialogue_constants`)
-/// tag `globals\globals` → `sound globals` → `sound combat dialogue
-/// constants` names; its `almost never`, `rarely`, `somewhat`, `often`
-/// reals are indices 0–3 and its 24 padding bytes the zeros of 4–9 (the
-/// selector reads `spk!` `+4·index` for index ≤ 9, `0x1402644C0`). No
-/// `spk!`: every named skip reads 0, as the selector's fallback does.
-pub fn reach_named_skip_fractions(tags: &crate::tag_files::BackendTags) -> [f32; 10] {
-    let mut out = [0.0; 10];
-    let read = || -> Option<[f32; 4]> {
-        let globals = tags.read_tag_shared("globals", "globals\\globals").ok()?;
-        let root = globals.root();
-        let sound_globals = root.block_containing("sound globals")?.element(0)?;
-        let (_, path) = sound_globals.read_tag_ref_with_group("sound combat dialogue constants").filter(|(_, p)| !p.is_empty())?;
-        let path = path.trim_end_matches(".sound_dialogue_constants").to_owned();
-        let constants = tags.read_tag_shared("sound_dialogue_constants", &path).ok()?;
-        let c = constants.root();
-        Some([number(&c, "almost never")?, number(&c, "rarely")?, number(&c, "somewhat")?, number(&c, "often")?])
-    };
-    if let Some(named) = read() {
-        out[..4].copy_from_slice(&named);
-    }
-    out
-}
-
 /// The named skip a raw info's `skip fraction name` selects
 /// (`0x140269BE0`, by the string ids it compares, resolved through the
 /// executable's static string-id table): a skip type for the four named
 /// fractions, a fixed skip for `always`, `never` and `secret`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ReachSkipName {
+enum ReachSkipName {
     /// Skip type `0..=3` (`almost_never`, `rarely`, `somewhat`, `often`).
-    Named(u16),
+    Named(i16),
     /// `always` (string id 760: skip 0), `never` (383) or `secret` (815:
     /// skip 1): the skip fraction is replaced and the stored type kept
     /// (`0x140269BE0` compares the ids; 383 and 756–760 match the faux
@@ -1342,7 +1413,7 @@ pub enum ReachSkipName {
 }
 
 /// [`ReachSkipName`] for a `skip fraction name` string.
-pub fn reach_skip_name(name: &str) -> ReachSkipName {
+fn reach_skip_name(name: &str) -> ReachSkipName {
     match name.trim().to_ascii_lowercase().as_str() {
         "almost_never" | "almost never" => ReachSkipName::Named(0),
         "rarely" => ReachSkipName::Named(1),
@@ -1362,7 +1433,7 @@ pub fn reach_skip_name(name: &str) -> ReachSkipName {
 /// name (string id 0) and a skip fraction (after the name's override) of
 /// at least 1. A permutation whose row has no entries stays usable.
 /// `first_name`: that entry's `skip fraction name`, `None` with no entry.
-pub fn reach_permutation_usable(first_name: Option<&str>, skip_fraction: f32) -> bool {
+fn reach_permutation_usable(first_name: Option<&str>, skip_fraction: f32) -> bool {
     match first_name {
         None => true,
         Some(name) if name.trim().eq_ignore_ascii_case("never") => false,
@@ -1371,107 +1442,90 @@ pub fn reach_permutation_usable(first_name: Option<&str>, skip_fraction: f32) ->
     }
 }
 
-/// The `skip fraction name` of the first entry of the raw info a Reach
-/// permutation's `raw info` index names (`0x14025F2E0` reads element 0);
-/// `None` when the row has no entry.
-fn reach_raw_info_first_name(root: &TagStruct<'_>, index: i128) -> Option<String> {
-    let index = usize::try_from(index).ok()?;
-    let extra = root.block_containing("extra info")?.element(0)?;
-    let info = extra.block_containing("language permutation info")?.element(index)?;
-    let first = info.block_containing("raw info")?.element(0)?;
-    Some(match named(&first, "skip fraction name").and_then(|f| f.value()) {
-        Some(TagFieldData::StringId(sid) | TagFieldData::OldStringId(sid)) => sid.string,
-        _ => String::new(),
-    })
+/// The `language permutation info` block of a Reach `sound` root, which
+/// every permutation's `raw info` indexes.
+fn reach_raw_infos<'a>(root: &TagStruct<'a>) -> Option<TagBlock<'a>> {
+    root.block_containing("extra info")?.element(0)?.block_containing("language permutation info")
 }
 
-/// The raw info a Reach permutation's `raw info` index names: `extra info`
-/// → `language permutation info[index]` → `raw info block`, its English
-/// entry (else the first; `0x140266390` is asked for language 0).
-fn reach_raw_info<'a>(root: &TagStruct<'a>, index: i128) -> Option<TagStruct<'a>> {
-    let index = usize::try_from(index).ok()?;
-    let extra = root.block_containing("extra info")?.element(0)?;
-    let info = extra.block_containing("language permutation info")?.element(index)?;
-    let raw = info.block_containing("raw info")?;
-    let entries: Vec<TagStruct<'a>> = (0..raw.len()).filter_map(|i| raw.element(i)).collect();
-    let english = entries.iter().position(|e| enum_name(e, "language").is_some_and(|l| blam_tags::option_display_name(&l).eq_ignore_ascii_case("english")));
-    entries.get(english.unwrap_or(0)).copied()
+/// The entries of the raw info a Reach permutation's `raw info` index names:
+/// `extra info` → `language permutation info[index]` → `raw info block`, one
+/// per language it was imported in.
+fn reach_raw_info_entries<'a>(infos: Option<&TagBlock<'a>>, permutation: &TagStruct<'_>) -> Vec<TagStruct<'a>> {
+    let entries = || infos?.element(permutation.index("raw info")?)?.block_containing("raw info");
+    entries().map(|block| block.iter().collect()).unwrap_or_default()
 }
 
-/// The 12 language rows `0x140269580` builds for a permutation whose class
-/// keeps every language: row `i` takes, through `0x140266390` →
-/// `0x140260BB0`, the first entry of the permutation's `raw info` whose
-/// `language` is [`REACH_LANGUAGES`]`[i]`, and `0x140267CA0` writes that
-/// entry's raw data `+8` (the shell's `block alignment`) to the row's `+8`;
-/// a language with no entry (or no frames) leaves the row's 0.
-fn reach_language_row_frames(root: &TagStruct<'_>, index: i128) -> Vec<u64> {
-    let mut rows = vec![0u64; REACH_LANGUAGES.len()];
-    let Some(raw) = usize::try_from(index).ok().and_then(|index| {
-        let extra = root.block_containing("extra info")?.element(0)?;
-        extra.block_containing("language permutation info")?.element(index)?.block_containing("raw info")
-    }) else {
-        return rows;
-    };
-    let mut seen = [false; REACH_LANGUAGES.len()];
-    for entry in (0..raw.len()).filter_map(|i| raw.element(i)) {
-        let Some(language) = enum_name(&entry, "language").and_then(|l| REACH_LANGUAGES.iter().position(|name| blam_tags::option_display_name(&l).eq_ignore_ascii_case(name))) else { continue };
-        if std::mem::replace(&mut seen[language], true) {
-            continue;
+/// The index in [`REACH_LANGUAGES`] of a raw info entry's `language`.
+fn reach_entry_language(entry: &TagStruct<'_>) -> Option<usize> {
+    let language = entry.option("language");
+    REACH_LANGUAGES.iter().position(|name| language.eq_ignore_ascii_case(name))
+}
+
+/// The frame count of a raw info entry: its first raw data's `+8` (the
+/// field the tag shell labels `block alignment`; `0x140267CA0` copies it to
+/// the language row the scheduler reads, reach-rows.md). 0 when it has none.
+fn reach_entry_frames(entry: &TagStruct<'_>) -> u64 {
+    let data = entry.block_containing("raw data").and_then(|data| data.element(0));
+    data.map_or(0, |data| u64::try_from(data.int("block alignment")).unwrap_or(0))
+}
+
+/// One permutation's part of `0x140269BE0`, from one walk over its raw
+/// info:
+///
+/// - the `skip fraction name` of its English entry (else the first;
+///   `0x140266390` is asked for language 0) sets the skip type (or a fixed
+///   skip), and that entry's frame count becomes
+///   [`SoundPermutation::sample_count`];
+/// - the 12 language rows `0x140269580` builds for a class that keeps every
+///   language become [`SoundPermutation::language_sample_counts`]: row `i`
+///   takes, through `0x140266390` → `0x140260BB0`, the first entry whose
+///   `language` is [`REACH_LANGUAGES`]`[i]`; a language with no entry (or
+///   no frames) leaves the row's 0;
+/// - the first entry decides whether the permutation stays usable
+///   ([`reach_permutation_usable`]).
+///
+/// Returns the comparator's key.
+fn reach_permutation_postprocess(infos: Option<&TagBlock<'_>>, perm: &TagStruct<'_>, permutation: &mut SoundPermutation) -> ReachPermutationKey {
+    let entries = reach_raw_info_entries(infos, perm);
+    let mut english = None;
+    if !entries.is_empty() {
+        let mut rows = vec![None; REACH_LANGUAGES.len()];
+        for entry in &entries {
+            let Some(language) = reach_entry_language(entry) else { continue };
+            if rows[language].is_none() {
+                rows[language] = Some(reach_entry_frames(entry));
+                if language == 0 {
+                    english = Some(entry);
+                }
+            }
         }
-        rows[language] = entry.block_containing("raw data").and_then(|b| b.element(0)).and_then(|data| named_field_int(&data, "block alignment")).and_then(|f| u64::try_from(f).ok()).unwrap_or(0);
+        permutation.language_sample_counts = rows.into_iter().map(Option::unwrap_or_default).collect();
     }
-    rows
-}
-
-/// One permutation's part of `0x140269BE0`: the raw info's `skip fraction
-/// name` sets the skip type (or a fixed skip), the skip type `0..=9` takes
-/// its fraction from `table` (the selector's `spk!` read, resolved here
-/// once), and the first raw data's `+8` frame count (the field the tag
-/// shell labels `block alignment`; `0x140267CA0` copies it to the language
-/// row the scheduler reads, reach-rows.md) becomes
-/// [`SoundPermutation::sample_count`]. When the class keeps every language
-/// ([`ReachReadInputs::keeps_every_language`]) the 12 language rows'
-/// counts become [`SoundPermutation::language_sample_counts`]
-/// ([`reach_language_row_frames`]). Returns the comparator's key.
-fn reach_permutation_postprocess(root: &TagStruct<'_>, perm: &TagStruct<'_>, reach: &ReachReadInputs, permutation: &mut SoundPermutation) -> ReachPermutationKey {
-    let table = &reach.named_skips;
-    let int = |s: &TagStruct<'_>, name: &str| named_field_int(s, name);
-    if reach.keeps_every_language {
-        permutation.language_sample_counts = int(perm, "raw info").map(|index| reach_language_row_frames(root, index)).unwrap_or_else(|| vec![0; REACH_LANGUAGES.len()]);
-    }
-    let mut skip_type = int(perm, "play fraction type").and_then(|v| i16::try_from(v).ok()).unwrap_or(-1);
-    if let Some(raw) = int(perm, "raw info").and_then(|index| reach_raw_info(root, index)) {
-        let name = match named(&raw, "skip fraction name").and_then(|f| f.value()) {
-            Some(TagFieldData::StringId(sid) | TagFieldData::OldStringId(sid)) => sid.string,
-            _ => String::new(),
-        };
-        match reach_skip_name(&name) {
-            ReachSkipName::Named(t) => skip_type = i16::try_from(t).unwrap_or(-1),
-            ReachSkipName::Fixed(skip) => permutation.skip_fraction = skip,
+    let mut skip = number(perm, "skip fraction").unwrap_or(0.0);
+    let mut skip_type = i16::try_from(perm.int_or("play fraction type", -1)).unwrap_or(-1);
+    if let Some(entry) = english.or(entries.first()) {
+        match reach_skip_name(entry.string_id("skip fraction name")) {
+            ReachSkipName::Named(named) => skip_type = named,
+            ReachSkipName::Fixed(fixed) => skip = fixed,
             ReachSkipName::None => skip_type = -1,
         }
-        if let Some(data) = raw.block_containing("raw data").and_then(|b| b.element(0))
-            && let Some(frames) = named_field_int(&data, "block alignment").filter(|&f| f > 0)
-        {
-            permutation.sample_count = u64::try_from(frames).ok();
-        }
+        permutation.sample_count = Some(reach_entry_frames(entry)).filter(|&frames| frames > 0);
     }
-    let first_name = int(perm, "raw info").and_then(|index| reach_raw_info_first_name(root, index));
-    let key = ReachPermutationKey {
+    let first_name = entries.first().map(|entry| entry.string_id("skip fraction name"));
+    // The selector `0x1402644C0`: a type above 9 (unsigned; NONE included)
+    // keeps the local fraction; 0–9 reads the named table.
+    permutation.skip = match u8::try_from(skip_type) {
+        Ok(row @ 0..=9) => SkipFraction::Named(row),
+        Ok(_) | Err(_) => SkipFraction::Fixed(skip),
+    };
+    ReachPermutationKey {
         dvd_excluded: flag(perm, "permutation flags", "don't play in dvd build"),
         mission_limited: bounds(perm, "mission range").is_some_and(|(lo, hi)| lo > 0.0 || hi > 0.0),
-        skips: permutation.skip_fraction > 0.0 || skip_type != -1,
+        skips: skip > 0.0 || skip_type != -1,
         name: permutation.name.clone(),
-        usable: reach_permutation_usable(first_name.as_deref(), permutation.skip_fraction),
-    };
-    // The selector: a type above 9 (unsigned; NONE included) keeps the
-    // local fraction; 0–9 reads the named table.
-    if let Ok(index) = usize::try_from(skip_type)
-        && let Some(&fraction) = table.get(index)
-    {
-        permutation.skip_fraction = fraction;
+        usable: reach_permutation_usable(first_name, skip),
     }
-    key
 }
 
 /// The marker flags of a Reach permutation chunk's `encoded size and
@@ -1480,12 +1534,12 @@ fn reach_permutation_postprocess(root: &TagStruct<'_>, perm: &TagStruct<'_>, rea
 /// `0x1405B8DB7`, `0x1405B9299`, `0x1405BA458`: `test [chunk+4],
 /// 28000000h`; bit 27 is the chunk transition bit `0x140274CA2` reads,
 /// loop-scheduler.md "Markers and hardware compatibility").
-pub const REACH_CHUNK_MARKER_BITS: u32 = 0x2800_0000;
+const REACH_CHUNK_MARKER_BITS: u32 = 0x2800_0000;
 
 /// The encoded size in a Reach chunk word: its low 25 bits (Ares
 /// `c_sound_chunk_flags_and_sample_size`: 25 size bits, 2 encoding bits,
 /// 5 flag bits from bit 27).
-pub const REACH_CHUNK_SIZE_MASK: u32 = 0x01FF_FFFF;
+const REACH_CHUNK_SIZE_MASK: u32 = 0x01FF_FFFF;
 
 /// Where a recording's marker chunks end, as fractions of the whole
 /// (ascending), from its chunks' `encoded size and flags` words in play
@@ -1500,7 +1554,7 @@ pub const REACH_CHUNK_SIZE_MASK: u32 = 0x01FF_FFFF;
 /// permutation_raw_data->block_alignment) == 0` for compressions 3, 2
 /// and 8), and those codecs give every block the same frame count; XMA,
 /// the 360's, is not\]. Empty when no chunk is flagged or the sizes are all zero.
-pub fn reach_marker_chunk_ends(words: &[u32]) -> Vec<f32> {
+fn reach_marker_chunk_ends(words: &[u32]) -> Vec<f32> {
     let total: u64 = words.iter().map(|w| u64::from(w & REACH_CHUNK_SIZE_MASK)).sum();
     if total == 0 {
         return Vec::new();
@@ -1519,12 +1573,12 @@ pub fn reach_marker_chunk_ends(words: &[u32]) -> Vec<f32> {
 /// The `can transition` bit of a Reach chunk word (bit 27; `0x140274CA2`,
 /// loop-scheduler.md: the chunk transition test of an early marker
 /// transition).
-pub const REACH_CHUNK_CAN_TRANSITION: u32 = 0x0800_0000;
+const REACH_CHUNK_CAN_TRANSITION: u32 = 0x0800_0000;
 
 /// Which of a recording's marker chunks (the chunks
 /// [`reach_marker_chunk_ends`] places, by index among them) carry
 /// [`REACH_CHUNK_CAN_TRANSITION`]. Same chunk words, same order.
-pub fn reach_transition_chunks(words: &[u32]) -> Vec<u32> {
+fn reach_transition_chunks(words: &[u32]) -> Vec<u32> {
     let total: u64 = words.iter().map(|w| u64::from(w & REACH_CHUNK_SIZE_MASK)).sum();
     if total == 0 {
         return Vec::new();
@@ -1535,7 +1589,9 @@ pub fn reach_transition_chunks(words: &[u32]) -> Vec<u32> {
 fn reach_chunks(words: &[u32]) -> Vec<ReachChunk> {
     let total: u64 = words.iter().map(|w| u64::from(w & REACH_CHUNK_SIZE_MASK)).sum();
     if total == 0 {
-        return Vec::new();
+        // The decoder uses this to recognize Reach recordings and find the
+        // bank's real chunk layout even when the loose tag has no samples.
+        return vec![ReachChunk { end: 1.0, can_transition: true }];
     }
     let mut through = 0;
     words.iter().map(|word| {
@@ -1544,20 +1600,20 @@ fn reach_chunks(words: &[u32]) -> Vec<ReachChunk> {
     }).collect()
 }
 
-/// The loose `languages` block's English row (as for the raw info), else
-/// the first row. For bank playback the decoder reports the actual
-/// selected subsound's chunk stride instead, even for localized audio.
-fn reach_permutation_chunk_words(perm: &TagStruct<'_>) -> Vec<u32> {
+/// The `encoded size and flags` words of a Reach permutation's chunks: of
+/// the loose `languages` block's English row (as for the raw info), else the
+/// first row. For bank playback the decoder reports the actual selected
+/// subsound's chunk stride instead, even for localized audio.
+fn reach_permutation_chunk_words(perm: &TagStruct<'_>, context: &ReadContext<'_>) -> Vec<u32> {
     let Some(languages) = perm.block_containing("languages") else { return Vec::new() };
-    let rows: Vec<TagStruct<'_>> = (0..languages.len()).filter_map(|i| languages.element(i)).collect();
-    let row = rows.iter().find(|r| named_field_int(r, "source language") == Some(0)).or(rows.first());
-    let Some(chunks) = row.and_then(|r| r.block_containing("chunks")) else { return Vec::new() };
-    (0..chunks.len()).filter_map(|i| chunks.element(i)).map(|c| named_field_int(&c, "encoded size and flags").map_or(0, |v| v as u32)).collect()
-}
-
-/// An integer-shaped field by clean name (block indices included).
-fn named_field_int(s: &TagStruct<'_>, name: &str) -> Option<i128> {
-    named(s, name)?.value()?.int_any()
+    let row = languages.iter().find(|row| row.int_or("source language", -1) == 0).or_else(|| languages.element(0));
+    let Some(chunks) = row.and_then(|row| row.block_containing("chunks")) else { return Vec::new() };
+    if !chunks.is_read() {
+        context.passed_over.set(true);
+        return Vec::new();
+    }
+    // A set top bit reads as a negative number.
+    chunks.iter().map(|chunk| chunk.int("encoded size and flags") as u32).collect()
 }
 
 /// Reach's runtime permutation order (`0x140269BE0`): a stable partition
@@ -1573,12 +1629,9 @@ fn named_field_int(s: &TagStruct<'_>, name: &str) -> Option<i128> {
 /// so the raw-info index follows the permutation as the engine's does).
 /// Boneyard (reach-rows.md): `desert_wind2_1`…`_7` before `m70_ext1`…`5`,
 /// runtime 0..11 → loose 5..11, 0..4.
-pub fn reach_runtime_permutations(permutations: Vec<SoundPermutation>, keys: Vec<ReachPermutationKey>) -> Vec<SoundPermutation> {
-    reach_runtime_permutation_order(permutations, keys).0
-}
-
-/// [`reach_runtime_permutations`] and the usable count.
-pub fn reach_runtime_permutation_order(permutations: Vec<SoundPermutation>, keys: Vec<ReachPermutationKey>) -> (Vec<SoundPermutation>, usize) {
+///
+/// Returns the permutations and how many of them are usable.
+fn reach_runtime_permutation_order(permutations: Vec<SoundPermutation>, keys: Vec<ReachPermutationKey>) -> (Vec<SoundPermutation>, usize) {
     let (mut usable, unusable): (Vec<_>, Vec<_>) = keys.into_iter().zip(permutations).partition(|(k, _)| k.usable);
     usable.sort_by(|(a, _), (b, _)| {
         a.dvd_excluded
@@ -1600,7 +1653,7 @@ pub fn reach_runtime_permutation_order(permutations: Vec<SoundPermutation>, keys
 /// behind its `audio` feature (blam-sim does not turn that on: it never
 /// decodes). Reverse-engineered there from reach_tag_test `sub_140256B00`;
 /// the tests below repeat its vectors.
-pub fn fmod_bank_subsound_id_hash(tag_path: &str, pitch_range: Option<&str>, permutation: &str) -> u32 {
+fn fmod_bank_subsound_id_hash(tag_path: &str, pitch_range: Option<&str>, permutation: &str) -> u32 {
     fn push_normalized(out: &mut String, part: &str) {
         for ch in part.chars() {
             out.push(if ch == '/' { '\\' } else { ch.to_ascii_lowercase() });
@@ -1624,7 +1677,7 @@ pub fn fmod_bank_subsound_id_hash(tag_path: &str, pitch_range: Option<&str>, per
 /// than one range always (an unnamed one as an empty component), with one
 /// unless it is the implicit `|default|` (blam-tags `fmod_pitch_range_folder`,
 /// copied for the same reason as [`fmod_bank_subsound_id_hash`]).
-pub fn fmod_pitch_range_folder(pitch_range: &str, multiple_ranges: bool) -> Option<&str> {
+fn fmod_pitch_range_folder(pitch_range: &str, multiple_ranges: bool) -> Option<&str> {
     if multiple_ranges || !pitch_range.eq_ignore_ascii_case("|default|") { Some(pitch_range) } else { None }
 }
 
@@ -1636,70 +1689,80 @@ pub fn fmod_pitch_range_folder(pitch_range: &str, multiple_ranges: bool) -> Opti
 /// postprocess's derived values are applied to this runtime copy (the tag
 /// keeps the authored ones): the radius floor, the cooldown bit and each
 /// external voice variant's file id (wwise-routing.md, external-tags.md).
-fn read_events(tag: &TagFile, context: &ReadContext<'_>) -> SoundDefinition {
-    let root = tag.root();
+fn read_events(root: &TagStruct<'_>, context: &ReadContext<'_>) -> SoundDefinition {
     let mut definition = SoundDefinition::empty(context.path, context.game);
-    (definition.class, definition.class_name) = read_class(&root);
-    definition.events = read_wwise_sound_events(tag);
-    let has = |option: &str| flag(&root, "flags", option);
+    (definition.class, definition.class_name) = read_class(root);
+    definition.events = stored_events(root);
+    let has = |option: &str| flag(root, "flags", option);
     // The event layout's flags field carries the propagation bit too.
     definition.flags.instant_propagation = has("instant sound propagation");
     definition.flags.radio_combo_voice = has("radio combo voice");
     definition.flags.ignore_node_transform = has("ignore node transform");
     definition.flags.has_lipsync_data = has("has lipsync data");
+    definition.sound_bank = root.reference("Sound bank").map(|bank| TagReference { group: Some(bank.group), path: bank.name.to_owned() });
     if definition.events.event.is_none() && definition.events.player_event.is_none() && definition.events.fallback_event.is_none() {
         definition.notes.push(format!("UnknownEvent: sound {}: names no event", context.path));
     }
+    postprocess_form(&mut definition);
     definition
 }
 
 /// Read and postprocess the Wwise event fields directly from a Halo 4 or H2AMP
 /// `sound` document, including any unsaved edits to its external voice rows.
 pub fn read_wwise_sound_events(tag: &TagFile) -> SoundEvents {
-    let root = tag.root();
-    let event = |name: &str| -> Option<String> {
-        match named(&root, name)?.value()? {
-            TagFieldData::StringId(sid) | TagFieldData::OldStringId(sid) => Some(sid.string).filter(|s| !s.is_empty()),
-            _ => None,
-        }
-    };
-    let has = |option: &str| flag(&root, "flags", option);
-    let radius = number(&root, "max radius").unwrap_or(0.0);
-    // The layouts name it `Don't play time.`, the period included.
-    let dont_play = number(&root, "don't play time.").or_else(|| number(&root, "don't play time")).unwrap_or(0.0);
+    let mut events = stored_events(&tag.root());
+    events_postprocess(&mut events);
+    events
+}
+
+/// The event fields as the tag stores them.
+fn stored_events(root: &TagStruct<'_>) -> SoundEvents {
+    let event = |name: &str| Some(text(root, name)).filter(|event| !event.is_empty());
+    let has = |option: &str| flag(root, "flags", option);
     SoundEvents {
         event: event("event name"),
         player_event: event("player event name"),
         fallback_event: event("fallback event name"),
-        max_radius: if radius < 0.1 || !radius.is_finite() { 20.0 } else { radius },
-        dont_play_time_s: dont_play,
-        cooldown: dont_play > 0.02,
+        max_radius: number(root, "max radius").unwrap_or(0.0),
+        // The layouts name it `Don't play time.`, the period included.
+        dont_play_time_s: number(root, "don't play time.").or_else(|| number(root, "don't play time")).unwrap_or(0.0),
+        cooldown: false,
         external_source: has("is external source"),
         override_external_event: has("override external source event"),
-        voice_variants: read_voice_variants(&root),
+        voice_variants: read_voice_variants(root),
         delay_if_bank_missing: has("delay start if sound bank not loaded"),
     }
 }
 
+/// The `.sound` load step of Halo 4 and H2AMP (wwise-routing.md,
+/// external-tags.md §2): a radius below 0.1 becomes 20, an interval of more
+/// than 0.02 s sets the cooldown bit, and each external voice takes the id
+/// of its file (H4 `0x1403472B0`, H2AMP `0x140344070`). A voice without a
+/// path keeps 0: there is nothing to hash.
+fn events_postprocess(events: &mut SoundEvents) {
+    if events.max_radius < 0.1 || !events.max_radius.is_finite() {
+        events.max_radius = 20.0;
+    }
+    events.cooldown = events.dont_play_time_s > 0.02;
+    for voice in &mut events.voice_variants {
+        voice.file_id = if voice.voice_path.is_empty() { 0 } else { external_voice_file_id(&voice.voice_path) };
+    }
+}
+
 /// `lipsync info[0]` → `deterministic event info`, each row by field name
-/// (external-tags.md §2). Rows with an empty voice path keep a zero file id
-/// (the postprocess has no path to hash).
+/// (external-tags.md §2).
 fn read_voice_variants(root: &TagStruct<'_>) -> Vec<ExternalVoiceVariant> {
     let Some(rows) = root.block_containing("lipsync info").and_then(|b| b.element(0)).and_then(|info| info.block_containing("deterministic event info")) else {
         return Vec::new();
     };
     (0..rows.len())
         .filter_map(|index| rows.element(index))
-        .map(|row| {
-            let voice_path = text(&row, "voice file path");
-            let flags = named(&row, "flags").and_then(|field| field.flag_bits()).map_or(0, |bits| u32::try_from(bits & 0xFFFF_FFFF).unwrap_or(0));
-            ExternalVoiceVariant {
-                flags,
-                file_id: if voice_path.is_empty() { 0 } else { external_voice_file_id(&voice_path) },
-                voice_path,
-                duration_s: number(&row, "event duration").unwrap_or(0.0),
-                skip_fraction: number(&row, "skip fraction").unwrap_or(0.0),
-            }
+        .map(|row| ExternalVoiceVariant {
+            flags: named(&row, "flags").and_then(|field| field.flag_bits()).map_or(0, |bits| u32::try_from(bits & 0xFFFF_FFFF).unwrap_or(0)),
+            voice_path: text(&row, "voice file path"),
+            file_id: 0,
+            duration_s: number(&row, "event duration").unwrap_or(0.0),
+            skip_fraction: number(&row, "skip fraction").unwrap_or(0.0),
         })
         .collect()
 }
@@ -1708,8 +1771,6 @@ fn read_voice_variants(root: &TagStruct<'_>) -> Vec<ExternalVoiceVariant> {
 mod tests {
     use super::*;
 
-    // Vectors from blam-tags `audio::fsb5` tests (reach_tag_test
-    // `sub_140256B00`, checked against haloreach_mcc `*.fsb.info` ids).
     /// Reach chunk words: 25 size bits, flags from bit 27; a chunk with
     /// bit 27 (`can transition`) or bit 29 marks where it ends, in
     /// proportion to the encoded sizes (loop-scheduler.md, `0x1405B8D40`).
@@ -1731,6 +1792,9 @@ mod tests {
         assert!(reach_marker_chunk_ends(&[word(10, 3 << 25), word(10, 1 << 28)]).is_empty());
         assert!(reach_marker_chunk_ends(&[1 << 27]).is_empty(), "no size: nowhere to place it");
         assert!(reach_marker_chunk_ends(&[]).is_empty());
+        let whole_recording = vec![ReachChunk { end: 1.0, can_transition: true }];
+        assert_eq!(reach_chunks(&[]), whole_recording);
+        assert_eq!(reach_chunks(&[1 << 27]), whole_recording);
         // Bit 27 allows a transition; bit 29 alone only stamps the gate.
         assert_eq!(reach_transition_chunks(&[word(10, 1 << 29), word(10, 0), word(10, 1 << 27)]), vec![1]);
         assert!(reach_transition_chunks(&[1 << 27]).is_empty(), "no size");
@@ -1766,6 +1830,8 @@ mod tests {
         assert_eq!(reach_selected_compression(REACH_PC_COMPRESSION_MASK, 0, &[]), 3);
     }
 
+    /// Vectors from blam-tags `audio::fsb5` tests (reach_tag_test
+    /// `sub_140256B00`, checked against haloreach_mcc `*.fsb.info` ids).
     #[test]
     fn subsound_id_hash_matches_the_engine() {
         let ambush = r"sound\dialog\combat\civilian_1\default\01_contact\ambush";
@@ -1787,27 +1853,62 @@ mod tests {
         assert_eq!(fmod_pitch_range_folder("", true), Some(""));
     }
 
+    /// A Halo CE sound of one PCM permutation holding `samples`.
+    fn ce_sound(samples: &[u8], gain: f32) -> TagFile {
+        let path = blam_tags::test_kits::definitions_root().join("haloce_mcc").join("sound.json");
+        let mut tag = TagFile::new(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let mut root = tag.root_mut();
+        let mut ranges = root.field_mut("pitch ranges").expect("pitch ranges");
+        let mut ranges = ranges.as_block_mut().expect("a block");
+        ranges.add_element();
+        let mut range = ranges.element_mut(0).expect("the range just added");
+        let mut permutations = range.field_mut("permutations").expect("permutations");
+        let mut permutations = permutations.as_block_mut().expect("a block");
+        permutations.add_element();
+        let mut permutation = permutations.element_mut(0).expect("the permutation just added");
+        permutation.field_mut("samples").expect("samples").set(TagFieldData::Data(samples.to_vec())).expect("data");
+        permutation.field_mut("gain").expect("gain").set(TagFieldData::RealFraction(gain)).expect("a fraction");
+        tag
+    }
+
+    /// The form of `tag`, open under the name `sound\\a` in a kit of its own.
+    fn form(tag: TagFile) -> Arc<SoundDefinition> {
+        let kit = crate::tag_files::test_kits::documents(GameId::HaloCe, vec![(b"snd!", r"sound\a", tag)]);
+        kit.tags().runtime::<SoundDefinition>((b"snd!", r"sound\a"), &SoundParams::default()).expect("a sound always gives a form")
+    }
+
+    /// Another version of the tag with the same samples has the same
+    /// recordings: only other samples make another one.
     #[test]
-    fn tag_paths_lose_the_extension_and_use_backslashes() {
-        assert_eq!(sound_tag_path("sound/a/b.sound"), r"sound\a\b");
-        assert_eq!(sound_tag_path(r"sound\a\b.SOUND"), r"sound\a\b");
-        assert_eq!(sound_tag_path(r"sound\a\b"), r"sound\a\b");
-        assert_eq!(sound_tag_path(""), "");
+    fn a_recording_is_known_by_its_samples_not_by_the_tags_version() {
+        let content = |sound: &SoundDefinition| sound.media.iter().map(|media| media.content).collect::<Vec<_>>();
+        let before = form(ce_sound(&[1; 64], 1.0));
+        assert_eq!(before.media.len(), 1, "{:?}", before.notes);
+        let louder = form(ce_sound(&[1; 64], 0.5));
+        assert_ne!(before.pitch_ranges, louder.pitch_ranges);
+        assert_eq!(content(&before), content(&louder));
+        assert_ne!(content(&before), content(&form(ce_sound(&[2; 64], 1.0))));
+        let permutation = &before.pitch_ranges[0].permutations[0];
+        assert_eq!(before.recording(permutation).map(|media| media.id), permutation.media);
+    }
+
+    /// The samples stay in the tag: the form has their place, and gives them
+    /// back whole.
+    #[test]
+    fn the_samples_are_read_from_their_place_in_the_tag() {
+        let samples: Vec<u8> = (0..=255).cycle().take(70_000).collect();
+        let sound = form(ce_sound(&samples, 1.0));
+        let Some(MediaSource::InTag { samples: place, .. }) = sound.media.first().map(|media| &media.source) else { panic!("{:?}", sound.notes) };
+        let read = place.read().expect("the kit is still open");
+        assert_eq!((read.bytes, read.pieces), (samples, vec![70_000]));
     }
 
     #[test]
-    fn the_same_recording_read_twice_has_one_id_and_an_edit_another() {
-        let options = SoundReadOptions { revision: 3, ..SoundReadOptions::default() };
-        let stamp = |revision: u64| ResourceStamp { source: "kit".into(), tag: "s".into(), revision, language: None, edition: None };
-        let mut a = MediaSink::new(stamp(options.revision));
-        let mut b = MediaSink::new(stamp(options.revision));
-        let mut c = MediaSink::new(stamp(options.revision + 1));
-        let source = || MediaSource::Synthetic { frames: 1, channels: 1, sample_rate: 1, hertz: 0.0, amplitude: 0.0 };
-        let ia = a.add(source(), 0, 1, 0, String::new());
-        let ib = b.add(source(), 0, 1, 0, String::new());
-        let ic = c.add(source(), 0, 1, 0, String::new());
-        assert_eq!(ia, ib);
-        assert_ne!(ia, ic);
+    fn a_tag_that_does_not_load_is_an_empty_sound_with_a_note() {
+        let kit = crate::tag_files::test_kits::documents(GameId::Halo3, Vec::new());
+        let sound = kit.tags().runtime::<SoundDefinition>((b"snd!", r"sound\none"), &SoundParams::default()).expect("no error");
+        assert_eq!((sound.path.as_str(), sound.has_media(), sound.notes.len()), (r"sound\none", false, 1));
+        assert!(sound.notes[0].starts_with("MissingTag: "), "{:?}", sound.notes);
     }
 
     fn key(name: &str) -> ReachPermutationKey {
@@ -1815,7 +1916,7 @@ mod tests {
     }
 
     fn named_permutation(name: &str) -> SoundPermutation {
-        SoundPermutation { name: name.to_owned(), skip_fraction: 0.0, gain_db: 0.0, media: None, next_piece: None, sample_count: None, language_sample_counts: Vec::new() }
+        SoundPermutation { name: name.to_owned(), skip: SkipFraction::Fixed(0.0), gain_db: 0.0, media: None, next_piece: None, sample_count: None, language_sample_counts: Vec::new() }
     }
 
     #[test]
@@ -1825,7 +1926,7 @@ mod tests {
         let names: Vec<String> = (1..=5).map(|i| format!("m70_ext{i}")).chain((1..=7).map(|i| format!("desert_wind2_{i}"))).collect();
         let permutations = names.iter().map(|n| named_permutation(n)).collect();
         let keys = names.iter().map(|n| key(n)).collect();
-        let runtime: Vec<String> = reach_runtime_permutations(permutations, keys).into_iter().map(|p| p.name).collect();
+        let runtime: Vec<String> = reach_runtime_permutation_order(permutations, keys).0.into_iter().map(|p| p.name).collect();
         let expected: Vec<String> = (5..12).chain(0..5).map(|i| names[i].clone()).collect();
         assert_eq!(runtime, expected);
     }
@@ -1838,11 +1939,11 @@ mod tests {
         keys[1].skips = true;
         keys[2].mission_limited = true;
         let permutations = names.iter().map(|n| named_permutation(n)).collect();
-        let runtime: Vec<String> = reach_runtime_permutations(permutations, keys).into_iter().map(|p| p.name).collect();
+        let runtime: Vec<String> = reach_runtime_permutation_order(permutations, keys).0.into_iter().map(|p| p.name).collect();
         assert_eq!(runtime, vec!["d", "a", "c", "b"]);
         // The name comparison ignores letter case.
         let permutations = vec![named_permutation("B"), named_permutation("a")];
-        let runtime: Vec<String> = reach_runtime_permutations(permutations, vec![key("B"), key("a")]).into_iter().map(|p| p.name).collect();
+        let runtime: Vec<String> = reach_runtime_permutation_order(permutations, vec![key("B"), key("a")]).0.into_iter().map(|p| p.name).collect();
         assert_eq!(runtime, vec!["a", "B"]);
     }
 
@@ -1896,7 +1997,7 @@ mod tests {
         // an invalid pitch range gives −1 and 0, the last rule's count is 0.
         let mut sound = SoundDefinition::empty("s", GameId::HaloReach);
         sound.sample_rate = Some(48_000);
-        let permutation = |frames: u64| SoundPermutation { name: String::new(), skip_fraction: 0.0, gain_db: 0.0, media: None, next_piece: None, sample_count: Some(frames), language_sample_counts: Vec::new() };
+        let permutation = |frames: u64| SoundPermutation { name: String::new(), skip: SkipFraction::Fixed(0.0), gain_db: 0.0, media: None, next_piece: None, sample_count: Some(frames), language_sample_counts: Vec::new() };
         sound.pitch_ranges.push(SoundPitchRange {
             name: String::new(),
             natural_pitch: 0.0,
@@ -1907,8 +2008,9 @@ mod tests {
             // 4,800 and 9,600 frames at 48 kHz: 100 and 200 ms, mean 150.
             permutations: vec![permutation(4_800), permutation(9_600)],
         });
-        assert_eq!(promotion_pitch_range_ms(&sound, 0), 150);
-        let rules = promotion_rules_postprocess(&sound, &[(0, 3, 0.5), (7, 2, 1.0), (0, 4, 2.0)]);
+        assert_eq!(promotion_pitch_range_ms(&sound, 0, false), 150);
+        let stored = [(0, 3, 0.5), (7, 2, 1.0), (0, 4, 2.0)].map(|(pitch_range, maximum_playing_count, suppression_time_s)| StoredPromotionRule { pitch_range, maximum_playing_count, suppression_time_s });
+        let rules = promotion_rules_postprocess(&sound, &stored, false);
         assert_eq!(rules.len(), 3);
         assert_eq!((rules[0].pitch_range, rules[0].increment_ms, rules[0].threshold_ms, rules[0].maximum_playing_count), (Some(0), 150, 412, 3));
         assert_eq!((rules[1].pitch_range, rules[1].increment_ms, rules[1].threshold_ms), (None, 0, 0));
@@ -1924,7 +2026,7 @@ mod tests {
         sound.sample_rate = Some(22_050);
         sound.playback.random_pitch_bounds = (0.0, -600.0);
         sound.scale.pitch_modifier_cents = (100, -600);
-        let permutation = |frames: u64| SoundPermutation { name: String::new(), skip_fraction: 0.0, gain_db: 0.0, media: None, next_piece: None, sample_count: Some(frames), language_sample_counts: Vec::new() };
+        let permutation = |frames: u64| SoundPermutation { name: String::new(), skip: SkipFraction::Fixed(0.0), gain_db: 0.0, media: None, next_piece: None, sample_count: Some(frames), language_sample_counts: Vec::new() };
         sound.pitch_ranges.push(SoundPitchRange {
             name: String::new(),
             natural_pitch: 0.0,
@@ -1936,7 +2038,7 @@ mod tests {
             // 4,800 and 9,600 frames at 48 kHz, ×2 for min = −1200 cents.
             permutations: vec![permutation(4_800), permutation(9_600)],
         });
-        assert_eq!(promotion_pitch_range_ms(&sound, 0), 300);
+        assert_eq!(promotion_pitch_range_ms(&sound, 0, false), 300);
     }
 
     #[test]
@@ -1950,9 +2052,9 @@ mod tests {
         rows[0] = 48_000;
         rows[1] = 96_000;
         // English 1 s, Japanese 2 s, the other ten 0: a 250 ms mean.
-        let multilingual = SoundPermutation { name: String::new(), skip_fraction: 0.0, gain_db: 0.0, media: None, next_piece: None, sample_count: Some(48_000), language_sample_counts: rows };
-        let one_row = SoundPermutation { name: String::new(), skip_fraction: 0.0, gain_db: 0.0, media: None, next_piece: None, sample_count: Some(84_000), language_sample_counts: Vec::new() };
-        let no_frames = SoundPermutation { name: String::new(), skip_fraction: 0.0, gain_db: 0.0, media: None, next_piece: None, sample_count: None, language_sample_counts: Vec::new() };
+        let multilingual = SoundPermutation { name: String::new(), skip: SkipFraction::Fixed(0.0), gain_db: 0.0, media: None, next_piece: None, sample_count: Some(48_000), language_sample_counts: rows };
+        let one_row = SoundPermutation { name: String::new(), skip: SkipFraction::Fixed(0.0), gain_db: 0.0, media: None, next_piece: None, sample_count: Some(84_000), language_sample_counts: Vec::new() };
+        let no_frames = SoundPermutation { name: String::new(), skip: SkipFraction::Fixed(0.0), gain_db: 0.0, media: None, next_piece: None, sample_count: None, language_sample_counts: Vec::new() };
         sound.pitch_ranges.push(SoundPitchRange {
             name: String::new(),
             natural_pitch: 0.0,
@@ -1963,10 +2065,11 @@ mod tests {
             // (250 + 1750 + 0) / 3.
             permutations: vec![multilingual, one_row, no_frames],
         });
-        assert_eq!(promotion_pitch_range_ms(&sound, 0), 666);
-        assert_eq!(reach_language_frames(&sound.pitch_ranges[0].permutations[2]), vec![0]);
-        assert_eq!(reach_language_frames(&sound.pitch_ranges[0].permutations[1]), vec![84_000]);
-        assert_eq!(reach_language_frames(&sound.pitch_ranges[0].permutations[0]).len(), 12);
+        assert_eq!(promotion_pitch_range_ms(&sound, 0, true), 666);
+        // A class that does not has the one row: (1000 + 1750 + 0) / 3.
+        assert_eq!(promotion_pitch_range_ms(&sound, 0, false), 916);
+        let rows = |permutation: usize, every_language| reach_language_frames(&sound.pitch_ranges[0].permutations[permutation], every_language).len();
+        assert_eq!([rows(0, true), rows(0, false), rows(1, true), rows(2, true)], [12, 1, 1, 0]);
     }
 
     #[test]
@@ -2024,15 +2127,14 @@ mod tests {
     #[test]
     #[ignore = "reads the H4 editing kit (BLAM_TEST_H4EK)"]
     fn kit_halo4_has_lipsync_data_is_read_by_option_name() {
-        use crate::tag_files::test_kits::{definitions_root, kit_source};
-        let Some(source) = kit_source(GameId::Halo4) else { return };
-        let tags = crate::tag_files::BackendTags::new(Arc::new(source), GameId::Halo4, &definitions_root());
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo4) else { return };
+        let tags = kit.tags();
         let dialog = r"sound\dialog\combat\storm_marine01\default\09_involuntary\pain";
-        if !tags.tags().join(format!("{}.sound", dialog.replace('\\', "/"))).is_file() {
+        if !tags.exists((b"snd!", dialog)) {
             eprintln!("skip: {dialog} is not in the kit");
             return;
         }
-        let read = read_sound_definition(&tags, dialog, &SoundReadOptions::default());
+        let read = tags.runtime::<SoundDefinition>((b"snd!", dialog), &SoundParams::default()).expect("a sound always gives a form");
         assert!(read.flags.has_lipsync_data, "{dialog}: {:?}", read.notes);
         assert!(!SoundFlags::default().has_lipsync_data);
     }
@@ -2045,6 +2147,15 @@ mod tests {
         assert_eq!(reach_skip_name("never"), ReachSkipName::Fixed(1.0));
         assert_eq!(reach_skip_name("secret"), ReachSkipName::Fixed(1.0), "string id 815 takes skip 1 (0x140269BE0)");
         assert_eq!(reach_skip_name(""), ReachSkipName::None);
+    }
+
+    #[test]
+    fn a_named_skip_is_the_globals_row() {
+        let mut tables = SoundTables::empty(GameId::HaloReach);
+        tables.reach_named_skips[2] = 0.4;
+        assert_eq!(SkipFraction::Named(2).value(&tables), 0.4);
+        assert_eq!(SkipFraction::Named(9).value(&tables), 0.0);
+        assert_eq!(SkipFraction::Fixed(0.7).value(&tables), 0.7);
     }
 
     /// Reach's distance overlay replaces on any nonzero field

@@ -29,7 +29,8 @@
 //!
 //! ODST's pools are not measured: it runs Halo 3's engine and takes its
 //! counts and limits. Its channel exhaustion differs: a one-shot that finds
-//! no channel is not stopped but stays eligible ([`exhaustion_keeps_eligible`];
+//! no channel is not stopped but stays eligible
+//! (`SoundRules::exhaustion_keeps_eligible`, [`CHANNEL_WAIT_BUDGET_MS`];
 //! voice-onset.md "Exhaustion differs"). Halo CE's EAX hardware path probes its buffers (minimums
 //! 16/2/2/2); the software counts are used. The physical-source pools of
 //! Halo 3 are reported ([`ChannelPools::physical`]) but never refuse: a
@@ -53,35 +54,29 @@ pub const PROMOTED_PRIORITY_CAP: i32 = 8;
 /// Reach; Reach `0x1400c6130` tests `(class + 14) & 0x2000`).
 pub const DONT_PROMOTE_BY_PROXIMITY: u16 = 0x2000;
 
-/// Whether a one-shot refused for channel exhaustion ([`StopReason::NoChannel`])
-/// stays eligible and asks again at later updates, rather than being
-/// stopped: ODST. On the same exhausted range, Halo 3 (`0x1403cfca0`) and
-/// Reach (`0x1400c5280`) issued stop reason 7 and detached the sound; ODST
-/// (`0x1403341f0`) returned false without either call, its caller
-/// (`0x14033dac3`) skipped to the next channel, and touching the same
-/// channel again once capacity was supplied succeeded (voice-onset.md "H3
-/// Sapien, ODST Atlas and Reach tag tests": "Exhaustion differs").
+/// The longest an ODST one-shot refused for channel exhaustion
+/// ([`StopReason::NoChannel`]) waits for a channel: unbounded, whatever its
+/// class's cache-miss mode. ODST alone keeps such a sound
+/// (`SoundRules::exhaustion_keeps_eligible`): on the same exhausted range,
+/// Halo 3 (`0x1403cfca0`) and Reach (`0x1400c5280`) issued stop reason 7 and
+/// detached the sound; ODST (`0x1403341f0`) returned false without either
+/// call, its caller (`0x14033dac3`) skipped to the next channel, and
+/// touching the same channel again once capacity was supplied succeeded
+/// (voice-onset.md "H3 Sapien, ODST Atlas and Reach tag tests": "Exhaustion
+/// differs").
 ///
-/// How long ODST keeps it (traced 2026-12-18): `0x1403341F0` is
-/// `channel_touch` (Ares `sound_manager.cpp:4070`), whose only caller is
-/// `touch_channels` (`0x14033D9C0`); on a failed platform-source search it
-/// logs and returns false with no `sound_stop` / `channel_stop` (Ares
-/// `:4172–4176` stops there), so the sound keeps its logical channel. The
-/// channel update (`0x14033B750` → `0x1403338A0`) skips a channel with no
-/// source and voice, so the sound does not advance, and `prioritize_sounds`
-/// (`0x140334E70`) finds its own channel again each update and starts no
-/// timer: its only timed stop is the cache-miss branch (`> 250` ms with no
-/// channel), taken only while the permutation is not ready. Nothing bounds
-/// the wait: the sound starts, from its beginning, once a source is free,
-/// unless a stronger sound takes its channel or its tracker or refresh
-/// stops it ([`CHANNEL_WAIT_BUDGET_MS`]).
-pub fn exhaustion_keeps_eligible(game: GameId) -> bool {
-    game == GameId::Halo3Odst
-}
-
-/// The longest an ODST one-shot waits for a channel
-/// ([`exhaustion_keeps_eligible`]): unbounded, whatever its class's
-/// cache-miss mode.
+/// Why nothing bounds the wait: `0x1403341F0` is `channel_touch` (Ares
+/// `sound_manager.cpp:4070`), whose only caller is `touch_channels`
+/// (`0x14033D9C0`); on a failed platform-source search it logs and returns
+/// false with no `sound_stop` / `channel_stop` (Ares `:4172–4176` stops
+/// there), so the sound keeps its logical channel. The channel update
+/// (`0x14033B750` → `0x1403338A0`) skips a channel with no source and voice,
+/// so the sound does not advance, and `prioritize_sounds` (`0x140334E70`)
+/// finds its own channel again each update and starts no timer: its only
+/// timed stop is the cache-miss branch (`> 250` ms with no channel), taken
+/// only while the permutation is not ready. The sound starts, from its
+/// beginning, once a source is free, unless a stronger sound takes its
+/// channel or its tracker or refresh stops it.
 pub const CHANNEL_WAIT_BUDGET_MS: f32 = f32::INFINITY;
 
 /// Within a millisecond counts as "the same moment" (the ms clocks).
@@ -170,7 +165,7 @@ impl ChannelPools {
                 vec![(E(Mono), 44), (E(Stereo), 44), (E(Quad), 21), (E(FivePointOne), 14)],
             ),
             GameId::HaloReach => pools(vec![(E(Mono), 36), (E(Stereo), 36), (E(Quad), 18), (E(FivePointOne), 12)], Vec::new()),
-            _ => None,
+            GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => None,
         }
     }
 
@@ -339,22 +334,28 @@ impl StopReason {
     /// The native stop reason (h3-channels.md, reach-impulses.md, the IDA
     /// reads above); `None` where not measured.
     pub fn code(self, game: GameId) -> Option<u8> {
-        match (game, self) {
-            (GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst, StopReason::DuplicateStart) | (GameId::Halo2 | GameId::Halo3, StopReason::NoChannel) => Some(7),
-            // ODST issues no stop on exhaustion ([`exhaustion_keeps_eligible`]).
-            (GameId::Halo3Odst, StopReason::NoChannel) => None,
-            (GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst, StopReason::PerObject) => Some(5),
-            (GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst, StopReason::PerTag) => Some(6),
-            (GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst, StopReason::Preempted) => Some(9),
-            (GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst, StopReason::Speech) => Some(13),
-            (GameId::HaloReach, StopReason::DuplicateStart | StopReason::PerObject) => Some(5),
-            (GameId::HaloReach, StopReason::PerObjectPerClass) => Some(6),
-            (GameId::HaloReach, StopReason::PerTag) => Some(8),
-            (GameId::HaloReach, StopReason::PerClass) => Some(9),
-            (GameId::HaloReach, StopReason::Speech) => Some(16),
-            (GameId::HaloReach, StopReason::Preempted) => Some(12),
-            (GameId::HaloReach, StopReason::NoChannel) => Some(0),
-            _ => None,
+        match game {
+            GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst => match self {
+                StopReason::DuplicateStart => Some(7),
+                // ODST issues no stop on exhaustion ([`CHANNEL_WAIT_BUDGET_MS`]).
+                StopReason::NoChannel => (game != GameId::Halo3Odst).then_some(7),
+                StopReason::PerObject => Some(5),
+                StopReason::PerTag => Some(6),
+                StopReason::Preempted => Some(9),
+                StopReason::Speech => Some(13),
+                StopReason::PerObjectPerClass | StopReason::PerClass | StopReason::UnsupportedFormat => None,
+            },
+            GameId::HaloReach => match self {
+                StopReason::DuplicateStart | StopReason::PerObject => Some(5),
+                StopReason::PerObjectPerClass => Some(6),
+                StopReason::PerTag => Some(8),
+                StopReason::PerClass => Some(9),
+                StopReason::Speech => Some(16),
+                StopReason::Preempted => Some(12),
+                StopReason::NoChannel => Some(0),
+                StopReason::UnsupportedFormat => None,
+            },
+            GameId::HaloCe | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => None,
         }
     }
 }
@@ -452,7 +453,8 @@ impl AdmissionState {
             GameId::HaloCe => self.admit_halo1(candidate, now_ms),
             GameId::Halo2 => self.admit_halo2(candidate, now_ms),
             GameId::HaloReach => self.admit_reach(candidate, now_ms),
-            _ => self.admit_halo3(candidate, now_ms),
+            // The last four have no channels and were answered above.
+            GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => self.admit_halo3(candidate, now_ms),
         };
         if let Admission::Admitted { channel, .. } = &decision
             && let Some(slot) = self.channels.as_mut().and_then(|c| c.get_mut(usize::from(*channel)))
@@ -815,7 +817,7 @@ pub fn discard_window_ms(game: GameId, mode: CacheMissMode, update_ms: f32) -> f
     }
     match game {
         GameId::HaloCe | GameId::Halo2 => update_ms.max(0.0),
-        _ => DISCARD_WINDOW_MS,
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => DISCARD_WINDOW_MS,
     }
 }
 
@@ -839,6 +841,7 @@ fn squared(d: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sound::sound_rules::SoundRules;
 
     /// Audit g2:151: MCC music takes a channel of its own encoding directly
     /// (the channel type compared with the encoding, not Ares's offset
@@ -1163,9 +1166,8 @@ mod tests {
     /// stop; its duplicate-start refusal keeps reason 7.
     #[test]
     fn odst_keeps_an_exhausted_sound_eligible() {
-        assert!(exhaustion_keeps_eligible(GameId::Halo3Odst));
-        for game in [GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::HaloReach, GameId::Halo4] {
-            assert!(!exhaustion_keeps_eligible(game), "{game:?}");
+        for game in [GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
+            assert_eq!(SoundRules::of(game).exhaustion_keeps_eligible, game == GameId::Halo3Odst, "{game:?}");
         }
         assert_eq!(StopReason::NoChannel.code(GameId::Halo3), Some(7));
         assert_eq!(StopReason::NoChannel.code(GameId::Halo3Odst), None);

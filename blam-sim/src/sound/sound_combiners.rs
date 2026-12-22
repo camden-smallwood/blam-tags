@@ -279,22 +279,22 @@
 //! | biped `Sound Sweeteners` | the biped's emitter (`0x1402047D0`, object `+604`) while it lives, the impulse once it is dead (above) | resolved, played only when the owner has no emitter ([`crate::sound::sound_object_sweeteners::SweetenerOwner::has_emitter`]); the preview's bipeds never die, so not played, and the plan says so |
 //! | animation `sound references` (`sound^`, `scmb` allowed) | the cue callback `0x140E3B3A0` (from the frame-event walk `0x1403DD9F0`, called by `0x1415A9000`): the emitter (`0x1402047D0`) when the object has one and the sound's `flags` byte has no `has lipsync data` (a combiner's entry count never sets it), else the impulse `0x14020D230` | resolved by the graph reader ([`crate::sound::game_sound::COMBINER_CUE_PREFIX`]); played only on an owner without an emitter (`game_sound::cue_permission`); a plain sound with `has lipsync data` takes the impulse's placement on any owner (`game_sound::cue_post`) |
 //! | acoustics `entry sound` / `exit sound` | the palette cue `0x14020BA30` → `0x140205870` → `0x1400D0EC0`: `tag_get('snd!')` and the emitter post `0x140204DF0`; no combiner resolution | not played: the reader drops the reference and notes it (`sound_environment_definitions`) |
-//! | device control `action denied sound` | the interaction handler `0x1401C6C60` (case 2, control `+720`) → `0x14020CF80` on the **denied player's unit**: its emitter when it has one (the emitter post above), nothing when it has none, the impulse only for object `NONE` | not played: the device reader notes it (`game_sound::read_device_sounds`); the preview has no interaction producer |
+//! | device control `action denied sound` | the interaction handler `0x1401C6C60` (case 2, control `+720`) → `0x14020CF80` on the **denied player's unit**: its emitter when it has one (the emitter post above), nothing when it has none, the impulse only for object `NONE` | not played: the device reader notes it ([`crate::sound::game_sound::DeviceSounds`]); the preview has no interaction producer |
 //! | device sounds through `0x140F2BE40` (`hold start`, machine and control edges) | `effe` → the effect, `snd!` → the impulse (marker `NONE`, point `(0, 0, 0)`; no emitter check), anything else → `halt()` (an assert; nothing posts) | the definition allows no `scmb` there; a device's sounds are posted as object impulses at the origin point (`SoundWorld::device_impulse`) |
 //! | effect parts (`type`, no `scmb` in the allowed list) | `event_generate_part` `0x14037A7B0`: on an effect's object, not detached, the object's emitter when it has one, else the impulse (marker node and node-local point); detached or objectless, the world post | the definition does not allow one; a part on an owner without an emitter takes the impulse's placement (`SoundWorld::effect_part_object_impulse`) |
 //! | footsteps (`material effects` sounds) | the material effect play `0x14050E340`: the object's emitter, else the located post `0x14020D660` at the contact point; never the impulse | not an object impulse |
 
 use std::collections::HashSet;
 
-use blam_tags::TagStruct;
 use blam_tags::game::GameId;
+use blam_tags::{TagLoadError, TagStruct};
 
 use crate::objects::object_placement::ObjectType;
-use crate::scenario::scenario_lights::elements_of;
 use crate::sound::sound_commands::SilenceReason;
 use crate::sound::sound_object_sweeteners::{ObjectSweetenerRow, SweetenerEmitter, SweetenerSound, sweetener_emitter};
-use crate::sound::sound_scene::{PlanDiagnostic, strip_tag_extension};
-use crate::tag_files::BackendTags;
+use crate::sound::sound_rules::SoundRules;
+use crate::sound::sound_scene::{labeled_note, strip_tag_extension};
+use crate::tag_files::Tags;
 
 /// The object impulse's `(object, sound)` guard never skips a post in the
 /// MCC builds: its pair is only ever written `NONE` (H4 `0x140207980`,
@@ -302,22 +302,14 @@ use crate::tag_files::BackendTags;
 /// tests and the plan's readers.
 pub const IMPULSE_GUARD_IS_DEAD: bool = true;
 
-/// Whether `game` has `sound_combiner` tags the object impulse resolves
-/// (Halo 4 and H2AMP; Reach's kit has the group too, but this rule was
-/// traced only in these two builds).
-pub fn has_sound_combiners(game: GameId) -> bool {
-    matches!(game, GameId::Halo4 | GameId::Halo2Amp)
-}
-
 /// A combiner's `entries`: each row's `sound` path without extension, or
 /// `None` where the game's tag index is `NONE` (an empty reference, or a
 /// tag the store does not hold).
 pub fn read_combiner_entries(root: &TagStruct<'_>, exists: impl Fn(&str) -> bool) -> Vec<Option<String>> {
-    elements_of(root, "entries")
+    root.elements("entries")
         .iter()
         .map(|e| {
-            let path = e.read_tag_ref_path("sound")?;
-            let path = strip_tag_extension(&path, &["sound"]);
+            let path = strip_tag_extension(e.reference("sound")?.name, &["sound"]);
             (!path.is_empty() && exists(&path)).then_some(path)
         })
         .collect()
@@ -345,31 +337,28 @@ impl CombinerEntries {
 /// Whether a sound tag's `flags` has `ignore node transform` (Halo 4 /
 /// H2AMP `SoundEventDefinitionFlags`; read by option name).
 pub fn sound_ignores_node_transform(root: &TagStruct<'_>) -> bool {
-    crate::sound::sound_definitions::flag(root, "flags", "ignore node transform")
+    root.has_flag("flags", "ignore node transform")
 }
 
 /// Whether a sound tag, as the impulse's located sound, makes the impulse
 /// take its point as a world point ([`impulse_world_point`]: its `flags`
 /// `ignore node transform`, and in H2AMP its `Event Name`'s id).
 pub fn sound_located_at_world_point(game: GameId, root: &TagStruct<'_>) -> bool {
-    let event = crate::sound::sound_definitions::named(root, "event name").and_then(|field| match field.value()? {
-        blam_tags::TagFieldData::StringId(sid) | blam_tags::TagFieldData::OldStringId(sid) => Some(sid.string).filter(|s| !s.is_empty()),
-        _ => None,
-    });
-    impulse_world_point(game, sound_ignores_node_transform(root), event.as_deref())
+    let event = Some(root.string_id("Event Name")).filter(|name| !name.is_empty());
+    impulse_world_point(game, sound_ignores_node_transform(root), event)
 }
 
 /// Read the combiner at `path` (no extension) from `tags`: its entries as
 /// [`read_combiner_entries`] reads them, an entry being `NONE` when its
-/// sound is not a tag of the store, and entry 0's location flag.
-pub fn read_sound_combiner(tags: &BackendTags, path: &str) -> Result<CombinerEntries, String> {
-    let tag = tags.read_tag_shared("sound_combiner", path).map_err(|error| error.to_string())?;
-    let exists = |sound: &str| {
-        let name = blam_tags::tag_files::TagFileName::new(u32::from_be_bytes(*b"snd!"), "sound", sound.replace('/', "\\"));
-        blam_tags::tag_files::TagFilesBackend::tag_file_exists(&**tags.backend(), &name) || tags.read_tag_shared("sound", sound).is_ok()
+/// sound is not a tag of the kit, and entry 0's location flag. Only a game
+/// whose impulse resolves combiners ([`SoundRules::combiners`]) asks.
+pub fn read_sound_combiner(tags: &Tags, path: &str) -> Result<CombinerEntries, TagLoadError> {
+    let tag = tags.tag((b"scmb", path))?;
+    let entries = read_combiner_entries(&tag.root(), |sound| tags.exists((b"snd!", sound)));
+    let first_ignores_node_transform = match (tags.game(), entries.first()) {
+        (Some(game), Some(Some(first))) => tags.skim((b"snd!", first.as_str())).is_ok_and(|sound| sound_located_at_world_point(game, &sound.root())),
+        _ => false,
     };
-    let entries = read_combiner_entries(&tag.root(), exists);
-    let first_ignores_node_transform = entries.first().cloned().flatten().is_some_and(|first| tags.read_tag_shared("sound", &first).is_ok_and(|sound| sound_located_at_world_point(tags.game(), &sound.root())));
     Ok(CombinerEntries { entries, first_ignores_node_transform })
 }
 
@@ -568,18 +557,12 @@ pub const BIPED_IMPULSE_RAISE: f32 = 0.4;
 /// cluster from its point already (see the module note).
 pub const IMPULSE_CLUSTER_FROM_POINT_TYPES: u32 = 0x2003;
 
-/// Whether `game`'s object impulse is the one traced here (H4
-/// `0x14020D230`, H2AMP `0x140208ED0`): its location, slot 0 and
-/// first-person bit apply.
-pub fn object_impulse_traced(game: GameId) -> bool {
-    matches!(game, GameId::Halo4 | GameId::Halo2Amp)
-}
-
 /// What slot 0 adds to an object impulse's point on an object of type
 /// `kind`: `(0, 0, 0.4)` for a biped ([`BIPED_IMPULSE_RAISE`]), nothing
-/// otherwise and in other titles.
+/// otherwise and in titles whose impulse was not traced
+/// ([`SoundRules::object_impulse_traced`]).
 pub fn impulse_raise(game: GameId, kind: Option<ObjectType>) -> [f32; 3] {
-    if object_impulse_traced(game) && kind == Some(ObjectType::Biped) { [0.0, 0.0, BIPED_IMPULSE_RAISE] } else { [0.0; 3] }
+    if SoundRules::of(game).object_impulse_traced && kind == Some(ObjectType::Biped) { [0.0, 0.0, BIPED_IMPULSE_RAISE] } else { [0.0; 3] }
 }
 
 /// The two event ids for which H2AMP's location (`0x140208DD0`; also the
@@ -675,14 +658,15 @@ pub fn emitter_combiner_note(what: &str, combiner: &str) -> String {
 /// row's [`SweetenerSound::Combined`], located at the world origin when
 /// entry 0's sound ignores the node transform. A biped posts that pick only
 /// when it has no emitter ([`biped_has_emitter`]: once dead), so its row is
-/// resolved too and the plan says that a living biped's emitter post plays
+/// resolved too and a note says that a living biped's emitter post plays
 /// nothing; a combiner that posts nothing leaves the row unplayed, with a
-/// diagnostic (one a row, as the definition is read once). `kind`: the
-/// owner definition's type (`None`: no producer, nothing to say).
+/// note. Each note starts with its reason's label
+/// ([`crate::sound::sound_scene::note_reason`]). `kind`: the owner
+/// definition's type (`None`: no producer, nothing to say).
 ///
-/// `load` reads a combiner ([`read_sound_combiner`] in the plan).
-pub fn resolve_sweetener_combiners(game: GameId, kind: Option<ObjectType>, owner: &str, rows: &mut [ObjectSweetenerRow], mut load: impl FnMut(&str) -> Result<CombinerEntries, String>, diagnostics: &mut Vec<PlanDiagnostic>) {
-    if !has_sound_combiners(game) {
+/// `load` reads a combiner ([`read_sound_combiner`]).
+pub fn resolve_sweetener_combiners(rules: &SoundRules, kind: Option<ObjectType>, rows: &mut [ObjectSweetenerRow], mut load: impl FnMut(&str) -> Result<CombinerEntries, TagLoadError>, notes: &mut Vec<String>) {
+    if !rules.combiners {
         return;
     }
     let Some(emitter) = kind.and_then(sweetener_emitter) else { return };
@@ -690,26 +674,24 @@ pub fn resolve_sweetener_combiners(game: GameId, kind: Option<ObjectType>, owner
     for row in rows.iter_mut() {
         let SweetenerSound::Combiner(combiner) = &row.sound else { continue };
         let combiner = combiner.clone();
-        let diagnose = |reason: SilenceReason, detail: String, out: &mut Vec<PlanDiagnostic>| out.push(PlanDiagnostic { reason, subject: owner.to_owned(), detail });
         match load(&combiner) {
             Ok(read) => match combiner_impulse_pick(&read.entries) {
                 CombinerPick::Post { sound, .. } => {
                     if emitter == SweetenerEmitter::ObjectEmitter {
-                        diagnose(
+                        notes.push(labeled_note(
                             SilenceReason::UnsupportedVersion,
-                            format!("{} (a living biped always has one: 0x140EFF660; once dead it would post `{sound}`, which the preview does not simulate)", emitter_combiner_note(&format!("Sound Sweeteners row {}", row.row), &combiner)),
-                            &mut *diagnostics,
-                        );
+                            &format!("{} (a living biped always has one: 0x140EFF660; once dead it would post `{sound}`, which the preview does not simulate)", emitter_combiner_note(&format!("Sound Sweeteners row {}", row.row), &combiner)),
+                        ));
                     }
                     let world_origin = matches!(impulse_location(read.first_ignores_node_transform, [0.0; 3]), ImpulseLocation::WorldPoint(_));
                     row.sound = SweetenerSound::Combined { combiner, sound, world_origin };
                 }
-                CombinerPick::NoEntries => diagnose(SilenceReason::NoTrigger, format!("Sound Sweeteners row {}: sound_combiner `{combiner}` has no entries; the object impulse (0x14020D230) posts nothing", row.row), &mut *diagnostics),
-                CombinerPick::FirstEntryNone => diagnose(SilenceReason::NoTrigger, format!("Sound Sweeteners row {}: sound_combiner `{combiner}`'s first entry names no loaded sound; the object impulse (0x14020D230) posts nothing", row.row), &mut *diagnostics),
+                CombinerPick::NoEntries => notes.push(labeled_note(SilenceReason::NoTrigger, &format!("Sound Sweeteners row {}: sound_combiner `{combiner}` has no entries; the object impulse (0x14020D230) posts nothing", row.row))),
+                CombinerPick::FirstEntryNone => notes.push(labeled_note(SilenceReason::NoTrigger, &format!("Sound Sweeteners row {}: sound_combiner `{combiner}`'s first entry names no loaded sound; the object impulse (0x14020D230) posts nothing", row.row))),
             },
             Err(error) => {
                 if said.insert(combiner.to_ascii_lowercase()) {
-                    diagnose(SilenceReason::MissingTag, format!("Sound Sweeteners row {}: sound_combiner `{combiner}`: {error}", row.row), &mut *diagnostics);
+                    notes.push(labeled_note(SilenceReason::MissingTag, &format!("Sound Sweeteners row {}: sound_combiner `{combiner}`: {error}", row.row)));
                 }
             }
         }
@@ -720,6 +702,7 @@ pub fn resolve_sweetener_combiners(game: GameId, kind: Option<ObjectType>, owner
 mod tests {
     use super::*;
     use crate::sound::sound_object_sweeteners::{SweetenerMode, plan_object_sweeteners};
+    use crate::sound::sound_scene::note_reason;
 
     fn s(path: &str) -> Option<String> {
         Some(path.to_owned())
@@ -755,13 +738,13 @@ mod tests {
     fn impulse_types_post_the_combiners_pick() {
         for kind in [ObjectType::Vehicle, ObjectType::Weapon, ObjectType::Equipment] {
             let mut rows = vec![combiner_row(0, "sound\\comb")];
-            let mut diagnostics = Vec::new();
-            resolve_sweetener_combiners(GameId::Halo4, Some(kind), "objects\\x", &mut rows, |_| Ok(CombinerEntries::new(vec![s("sound\\a"), s("sound\\b")])), &mut diagnostics);
-            assert!(diagnostics.is_empty());
+            let mut notes = Vec::new();
+            resolve_sweetener_combiners(SoundRules::of(GameId::Halo4), Some(kind), &mut rows, |_| Ok(CombinerEntries::new(vec![s("sound\\a"), s("sound\\b")])), &mut notes);
+            assert!(notes.is_empty());
             assert_eq!(rows[0].sound, SweetenerSound::Combined { combiner: "sound\\comb".into(), sound: "sound\\b".into(), world_origin: false });
-            let planned = plan_object_sweeteners(&rows, Some(kind), |_| None);
+            let planned = plan_object_sweeteners(&rows, Some(kind), |_| Some(0));
             assert_eq!(planned.len(), 1);
-            assert_eq!(planned[0].sound, "sound\\b");
+            assert_eq!(planned[0].sound.as_str(), "sound\\b");
         }
     }
 
@@ -771,12 +754,12 @@ mod tests {
     #[test]
     fn biped_combiner_rows_resolve_and_are_said() {
         let mut rows = vec![combiner_row(2, "sound\\comb")];
-        let mut diagnostics = Vec::new();
-        resolve_sweetener_combiners(GameId::Halo2Amp, Some(ObjectType::Biped), "objects\\b", &mut rows, |_| Ok(CombinerEntries { entries: vec![s("sound\\a"), s("sound\\b")], first_ignores_node_transform: true }), &mut diagnostics);
+        let mut notes = Vec::new();
+        resolve_sweetener_combiners(SoundRules::of(GameId::Halo2Amp), Some(ObjectType::Biped), &mut rows, |_| Ok(CombinerEntries { entries: vec![s("sound\\a"), s("sound\\b")], first_ignores_node_transform: true }), &mut notes);
         assert_eq!(rows[0].sound, SweetenerSound::Combined { combiner: "sound\\comb".into(), sound: "sound\\b".into(), world_origin: true });
-        assert_eq!(diagnostics.len(), 1);
-        assert_eq!(diagnostics[0].reason, SilenceReason::UnsupportedVersion);
-        let planned = plan_object_sweeteners(&rows, Some(ObjectType::Biped), |_| None);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(note_reason(&notes[0]).map(|(reason, _)| reason), Some(SilenceReason::UnsupportedVersion));
+        let planned = plan_object_sweeteners(&rows, Some(ObjectType::Biped), |_| Some(0));
         assert_eq!(planned.len(), 1);
         assert!(!planned[0].emitter_post_plays);
         assert!(planned[0].world_origin);
@@ -924,21 +907,20 @@ mod tests {
     #[test]
     fn empty_and_missing_combiners_are_diagnosed() {
         let mut rows = vec![combiner_row(0, "sound\\empty"), combiner_row(1, "sound\\first_none"), combiner_row(2, "sound\\missing"), combiner_row(3, "sound\\missing")];
-        let mut diagnostics = Vec::new();
+        let mut notes = Vec::new();
         resolve_sweetener_combiners(
-            GameId::Halo4,
+            SoundRules::of(GameId::Halo4),
             Some(ObjectType::Weapon),
-            "objects\\w",
             &mut rows,
             |path| match path {
                 "sound\\empty" => Ok(CombinerEntries::new(Vec::new())),
                 "sound\\first_none" => Ok(CombinerEntries::new(vec![None, s("sound\\b")])),
-                _ => Err("not found".into()),
+                _ => Err(TagLoadError::NotFound { file: format!("{path}.sound_combiner") }),
             },
-            &mut diagnostics,
+            &mut notes,
         );
         assert!(rows.iter().all(|r| matches!(r.sound, SweetenerSound::Combiner(_))));
-        let reasons: Vec<SilenceReason> = diagnostics.iter().map(|d| d.reason).collect();
+        let reasons: Vec<SilenceReason> = notes.iter().filter_map(|note| note_reason(note)).map(|(reason, _)| reason).collect();
         // The missing combiner is said once.
         assert_eq!(reasons, vec![SilenceReason::NoTrigger, SilenceReason::NoTrigger, SilenceReason::MissingTag]);
     }
@@ -946,9 +928,9 @@ mod tests {
     #[test]
     fn other_titles_leave_rows_alone() {
         let mut rows = vec![combiner_row(0, "sound\\comb")];
-        let mut diagnostics = Vec::new();
-        resolve_sweetener_combiners(GameId::Halo3, Some(ObjectType::Weapon), "objects\\w", &mut rows, |_| panic!("not read"), &mut diagnostics);
-        assert!(diagnostics.is_empty());
+        let mut notes = Vec::new();
+        resolve_sweetener_combiners(SoundRules::of(GameId::Halo3), Some(ObjectType::Weapon), &mut rows, |_| panic!("not read"), &mut notes);
+        assert!(notes.is_empty());
         assert_eq!(rows[0].sound, SweetenerSound::Combiner("sound\\comb".into()));
     }
 
@@ -958,17 +940,17 @@ mod tests {
     #[test]
     #[ignore = "needs the Halo 4 / H2AMP editing kits (BLAM_TEST_H4EK, BLAM_TEST_H2AEK)"]
     fn kit_combiners_read_by_field_name() {
-        use crate::tag_files::test_kits::{definitions_root, kit_source, tags_under};
-        use std::sync::Arc;
+        use crate::tag_files::test_kits::{kit, tags_under};
         for game in [GameId::Halo4, GameId::Halo2Amp] {
-            let Some(source) = kit_source(game) else { continue };
-            let tags = BackendTags::new(Arc::new(source), game, &definitions_root());
-            let root = tags.tags().to_path_buf();
+            let Some(kit) = kit(game) else { continue };
+            let Some(folder) = kit.kit_folder() else { continue };
+            let root = folder.join("tags");
+            let tags = kit.tags();
             let combiners = tags_under(&root, &root, "sound_combiner");
             eprintln!("{game:?}: {} sound_combiner tags", combiners.len());
             for path in &combiners {
-                let tag = tags.read_tag_shared("sound_combiner", path).unwrap_or_else(|error| panic!("{path}: {error}"));
-                let rows = elements_of(&tag.root(), "entries").len();
+                let tag = tags.tag((b"scmb", path.as_str())).unwrap_or_else(|error| panic!("{path}: {error}"));
+                let rows = tag.root().elements("entries").len();
                 let entries = read_sound_combiner(&tags, path).unwrap_or_else(|error| panic!("{path}: {error}"));
                 assert_eq!(entries.entries.len(), rows, "{path}");
                 if entries.first_ignores_node_transform {

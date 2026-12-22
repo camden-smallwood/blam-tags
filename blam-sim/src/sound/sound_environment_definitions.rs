@@ -4,36 +4,24 @@
 //! native.md §3; reach-transition-gate.md; reach-cluster-defaults.md;
 //! h2-rooms.md; h2-camera.md; environment-producers.md).
 //!
-//! The plan is read once per prepared scene from the level (cluster
-//! palettes, background sound and sound environment palettes, acoustic
-//! sectors and transitions); the host supplies the listener's BSP and
-//! cluster each step ([`listener_cluster`] computes it from the level).
+//! The plan joins, once per prepared scene, what the level's forms say of
+//! its active BSPs ([`crate::sound::structure_sound`]: palettes, cluster
+//! labels, acoustic sectors and transitions, and which game keeps them
+//! where); the host supplies the listener's BSP and cluster each step
+//! ([`listener_cluster`] computes it from the level).
 //!
-//! **Palettes, per game** (definitions `*_mcc/scenario`,
-//! `scenario_structure_bsp`):
+//! **Labels, per game**:
 //!
-//! - Halo CE: each sbsp's own `background sound palette` and `sound
-//!   environment palette`, selected by its clusters' `background sound` and
-//!   `sound environment` (CE `0x4B4A30`: cluster +4 → BSP +508, cluster +6 →
-//!   BSP +520). Each BSP's palettes are appended to the plan's lists.
-//! - Halo 2: the scenario's `scenario cluster data` (the cluster data
-//!   resource's `cluster data` where one loads) with the scenario's
-//!   `background sound palette` and `sound environment palette` (h2-camera.md:
-//!   the runtime cluster view comes from the scenario assignments; the loose
-//!   sbsp's first background is NONE). A BSP with no element keeps its sbsp's
-//!   stored selections and palettes, as for Halo CE.
-//! - Halo 3 on: the `acoustics palette`; one index selects both the
-//!   background (`ambience`) and the room (`reverb`), so the plan's
+//! - Halo CE: each BSP's own palettes, appended to the plan's lists.
+//! - Halo 2: the scenario's palettes, the labels from the scenario's record
+//!   of the BSP. A BSP with no record keeps its own palettes and labels, as
+//!   for Halo CE.
+//! - Halo 3 on: one index selects both the background and the room, so
 //!   [`EnvironmentPlan::backgrounds`] and [`EnvironmentPlan::environments`]
-//!   are parallel. H3 MCC `0x1405088C0` reads 84-byte acoustics palette rows
-//!   (background reference index +40, inside +56); ODST `0x1404B5200` 88-byte
-//!   rows. The cluster labels are `ClusterPaletteTable`'s `Acoustics` slot
-//!   (the scenario's cluster data by tool's build rule). Halo 3 and ODST's
-//!   `OLD background sound palette` / `sound environment palette` are not
-//!   read: the listener path reads the acoustics palette.
-//! - Reach, Halo 4, H2AMP: as Halo 3, plus each binding's `default acoustic
-//!   palette` substituted for a NONE cluster label (reach-cluster-defaults.md:
-//!   `0x140128E00`), and the acoustic sectors and transitions.
+//!   are parallel. The labels are the scenario's cluster data by tool's
+//!   build rule ([`cluster_palettes`]); from Reach on a record's `default
+//!   acoustic palette` stands for a NONE label (reach-cluster-defaults.md:
+//!   `0x140128E00`).
 //!
 //! Selection: Halo CE by the listener's cluster; Halo 2, Halo 3 and ODST by
 //! the listener's cluster and its acoustic group's portals (the nearest
@@ -66,34 +54,36 @@
 //! is the winning fog's `is water` (the stepping mode
 //! [`crate::sound::sound_environment_state::RoomSlots`] keys on).
 //!
-//! Not modelled: Halo 4's sector `flags` and `occlusion value` (meaning
-//! not read), and the cross-BSP seam neighbours of a group (Ares walks one
+//! Not modeled: Halo 4's sector `flags` and `occlusion value` (meaning
+//! not read), and the cross-BSP seam neighbors of a group (Ares walks one
 //! BSP's portals).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use blam_tags::TagStruct;
 use blam_tags::game::GameId;
+use blam_tags::math::RealPoint3d;
 use blam_tags::math::real_math::{cross, dot, minus as sub};
 use blam_tags::tag_files::tag_fields::TagFieldData;
 use blam_tags_definitions::runtime::TagReference;
 
-use crate::render::render_fog_halo1::{fog_definition_read, halo1_tag_ref_field};
-use crate::scenario::scenario::MergeLog;
+use crate::render::render_fog_halo1::fog_definition_read;
+use crate::scenario::scenario::ScenarioClusterData;
 use crate::scenario::scenario_level_assembly_halo1::{Halo1ClusterFog, Halo1FogPlane};
-use crate::scenario::scenario_lights::{elements_of, has_flag};
-use crate::scenario::scenario_resources::resource_references;
 use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
+use crate::sound::sound_classes::SoundTables;
 use crate::sound::sound_commands::{ListenerState, RoomParams};
-use crate::sound::sound_media::wwise_short_id;
+use crate::sound::sound_obstruction::H2ClusterDistances;
+use crate::sound::sound_rules::SoundRules;
+use crate::sound::structure_sound::{RoomDefinition, StructureSound};
 use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::structures::structure_cluster_palettes::{
-    ClusterBounds, ClusterDataSource, ClusterPaletteKind, ClusterPaletteRow, ClusterPaletteTable, halo2_cluster_palettes_build, read_cluster_bounds, read_sbsp_palettes,
-};
-use crate::tag_files::BackendTags;
+use crate::structures::structure_cluster_palettes::{cluster_data_source, cluster_palettes};
+use crate::structures::structures::StructureBspModel;
+use crate::tag_files::Tags;
 
 /// A background sound palette entry.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct BackgroundSound {
     pub name: String,
     /// The `sound_looping` that plays while the listener is in a cluster
@@ -106,8 +96,8 @@ pub struct BackgroundSound {
     /// In 1/s. Halo 3 on store an `interpolation time` in seconds, read
     /// here as its reciprocal. Halo 2's field is labelled `interpolation
     /// speed:1/sec`, but the game divides the update's time by it: it is a
-    /// time in seconds, read here as its reciprocal too
-    /// (`halo2_stored_seconds_as_speed`). 0: none stored (or a time near
+    /// time in seconds, read here as its reciprocal too (`0x4537A0`,
+    /// `0x44F4A0`). 0: none stored (or a time near
     /// zero); the consumer's default applies (Ares
     /// `game_sound.cpp:5482–5494`: two seconds).
     pub interpolation_speed: f32,
@@ -123,7 +113,9 @@ pub struct BackgroundSound {
     /// Halo 2's `scale with weather intensity` (scale flags bit 3): the
     /// row's interior, portal and exterior scales follow the current
     /// weather intensity (weather-writers.md, environment-producers.md:
-    /// all eight tested rows; unflagged rows stay at their scales).
+    /// all eight tested rows; unflagged rows stay at their scales). That is
+    /// 1 when a level starts (`0x6AAC59`) and only a script changes it
+    /// (`weather_change_intensity`), so the preview shows it only.
     pub scale_with_weather: bool,
     /// Halo 2's `use adjacent cluster as portal scale` and `use adjacent
     /// cluster as exterior scale` (scale flags bits 1 and 2, `+88 & 2` and
@@ -134,7 +126,7 @@ pub struct BackgroundSound {
     /// Reach on: the ambience's `weather sound` ("plays when rain is
     /// active, weather rate gets applied to scale"): a second loop on the
     /// row whose scale is the scene's published rain amount
-    /// ([`crate::sound::sound_world::SoundStep::weather`]; weather-writers.md
+    /// ([`crate::sound::sound_world::SoundStep::rain`]; weather-writers.md
     /// "Reach: use `RainParameters.amount`", weather-order.md "Reach M10":
     /// interior + rain while the amount is positive). `None` where the
     /// layout has no such field (Halo CE through ODST).
@@ -165,7 +157,7 @@ pub struct WwiseAux {
 }
 
 /// A sound environment palette entry (a room).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct EnvironmentEntry {
     pub name: String,
     /// The `sound_environment` tag.
@@ -298,7 +290,7 @@ impl CeSoundEnvironment {
         }
     }
 
-    /// The room parameters of this block, as [`read_room`] converts a Halo
+    /// The room parameters of this block, as [`RoomDefinition`] converts a Halo
     /// CE tag (intensities through [`ce_fraction_to_db`], every value
     /// clamped as `fix_sound_environment`).
     pub fn room_params(&self, environment: &str, transition_ms: f32) -> RoomParams {
@@ -323,7 +315,7 @@ impl CeSoundEnvironment {
 }
 
 /// A Halo CE `fog` as the sound environment contest reads it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct CeFog {
     pub path: String,
     /// `flags` bit 0 (`is water`): the stepping mode when the fog wins.
@@ -397,7 +389,7 @@ pub struct SoundArc {
 }
 
 /// One palette a selection reaches: the listener's own (distance 0, no
-/// arc) or a neighbour's through a portal or a transition.
+/// arc) or a neighbor's through a portal or a transition.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SelectedPalette {
     pub palette: u16,
@@ -615,9 +607,9 @@ impl AcousticGroups {
     /// Build the groups as the native builders do (H2 `0x5ebca0`, H3 Sapien
     /// `0x1406b3800`, H4 `0x1404f8d10`; h2-groups.md, h3-guardian.md,
     /// grind-post.md): clusters in index order seed a group; a stack walks
-    /// neighbours with an equal label (`NONE` included); each member's
+    /// neighbors with an equal label (`NONE` included); each member's
     /// portals in stored order are recorded once per group, internal ones
-    /// included, pointing at the far side. Halo 3 pushes a neighbour already
+    /// included, pointing at the far side. Halo 3 pushes a neighbor already
     /// on the stack and skips it when popped again; ODST
     /// (`check_pending`) checks the stack first, which changes only the
     /// member order.
@@ -705,7 +697,15 @@ pub fn ambience_gain(game: GameId, cutoff: f32, distance: f32) -> f32 {
     let t = match game {
         GameId::Halo4 | GameId::Halo2Amp if cutoff.is_nan() || cutoff <= 0.0 => 0.0,
         GameId::HaloReach if cutoff.is_nan() || cutoff.abs() < 1e-4 => 0.0,
-        _ => (1.0 - distance / cutoff.max(0.001)).clamp(0.0, 1.0),
+        GameId::HaloCe
+        | GameId::Halo2
+        | GameId::Halo3
+        | GameId::Halo3Odst
+        | GameId::HaloReach
+        | GameId::Halo4
+        | GameId::Halo2Amp
+        | GameId::CampaignEvolved
+        | GameId::Halo5 => (1.0 - distance / cutoff.max(0.001)).clamp(0.0, 1.0),
     };
     AMBIENCE_FLOOR + (1.0 - AMBIENCE_FLOOR) * t * t * (3.0 - 2.0 * t)
 }
@@ -1041,12 +1041,12 @@ pub struct EnvironmentPlan {
     /// no `sound_mix` read; [`FilterPairs::FALLBACK`] applies).
     pub mix_filters: Option<FilterPairs>,
     /// Halo 3, ODST, Reach: the `sound_global_propagation` `underwater
-    /// propagation`'s `sound environment` as a room
-    /// ([`EnvironmentPlan::propagation_entry`]), which an underwater
+    /// propagation`'s `sound environment` as a room, at
+    /// [`UNDERWATER_REVERB_SPEED`] and with no cutoff, which an underwater
     /// listener hears ahead of the palette's (Ares `game_sound.cpp:4553`).
     /// `None` where the globals name none or another title.
     pub underwater: Option<EnvironmentEntry>,
-    /// Halo 3 / ODST: per BSP, the palette its cluster labels index, as
+    /// Halo 3 on: per BSP, the palette its cluster labels index, as
     /// `(bsp, base, count)` in [`Self::backgrounds`] / [`Self::environments`]
     /// (the scenario's acoustics palette, or a BSP's own appended one): the
     /// cluster query sorts that whole palette (`qsort_4byte`). A BSP not
@@ -1072,80 +1072,96 @@ pub const UNDERWATER_REVERB_SPEED: f32 = 10000.0;
 const DEFAULT_TRANSITION_MS: f32 = 2000.0;
 
 impl EnvironmentPlan {
-    /// Read the level's environment.
-    pub fn read(level: &Level, tags: &BackendTags) -> EnvironmentPlan {
+    /// The level's environment, joined from the forms of its active BSPs
+    /// (`parts.sound`), its scenario (`acoustics`) and the rooms they name.
+    /// `previous` is given back when that comes to the same plan, as it does
+    /// while those forms are the same.
+    pub fn read(level: &Level, tags: &Tags, previous: Option<&Arc<EnvironmentPlan>>) -> Arc<EnvironmentPlan> {
+        let plan = Self::joined(level, tags);
+        match previous {
+            Some(previous) if **previous == plan => previous.clone(),
+            Some(_) | None => Arc::new(plan),
+        }
+    }
+
+    fn joined(level: &Level, tags: &Tags) -> EnvironmentPlan {
         let game = level.scenario.game;
         let mut plan = EnvironmentPlan { game: Some(game), ..Default::default() };
         match game {
             GameId::HaloCe => {
                 for b in &level.bsps {
-                    read_sbsp_selections(level, tags, b, &mut plan);
+                    plan.append_own_palettes(b);
+                    plan.append_ce_fogs(b, tags);
                 }
             }
-            GameId::Halo2 => read_halo2(level, tags, &mut plan),
-            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => read_acoustics(level, tags, &mut plan),
-            other => plan.notes.push(format!("{other:?}: no environment reader; the listener stays dry")),
-        }
-        // Each room once per tag: the classic parameters, or (Halo 4, H2AMP)
-        // the Wwise environment.
-        let wwise = matches!(game, GameId::Halo4 | GameId::Halo2Amp);
-        let mut rooms: HashMap<String, (Option<RoomParams>, Option<WwiseAux>)> = HashMap::new();
-        let mut specifics: HashMap<String, (Option<CeSoundEnvironment>, Option<FilterPair>)> = HashMap::new();
-        for entry in &mut plan.environments {
-            let Some(path) = entry.environment.clone() else { continue };
-            let first = !rooms.contains_key(&path);
-            let (room, aux) = rooms.entry(path.clone()).or_insert_with(|| (read_room(tags, &path), if wwise { read_aux(tags, &path) } else { None })).clone();
-            if first && room.is_none() && aux.is_none() {
-                let what = if wwise { "no Wwise environment name" } else { "no classic room parameters" };
-                plan.notes.push(format!("sound_environment {path}: {what} read"));
+            GameId::Halo2 => plan.join_halo2(level, tags),
+            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach => plan.join_acoustics(level),
+            GameId::Halo4 | GameId::Halo2Amp => {
+                plan.join_acoustics(level);
+                resample_transitions(&mut plan, |p| level.cluster_at(p).map(|c| (u16::from(c.bsp), c.cluster)));
             }
-            let speed = entry.interpolation_speed;
-            entry.room = room.map(|mut r| {
-                r.transition_ms = transition_ms(speed);
-                r
-            });
-            entry.aux = aux;
-            let (ce, forced) = *specifics.entry(path.clone()).or_insert_with(|| read_environment_specifics(tags, &path, game));
-            entry.ce = ce;
-            entry.forced_lowpass = forced;
-            if let Some(ce) = entry.ce {
-                // The room the stepping starts from is the block's own.
-                entry.room = Some(ce.room_params(&path, transition_ms(speed)));
+            GameId::CampaignEvolved | GameId::Halo5 => {
+                plan.notes.push(format!("{game:?}: no environment reader; the listener stays dry"));
+                return plan;
             }
         }
+        plan.join_rooms(tags);
         if game != GameId::HaloCe {
-            read_acoustic_bsps(level, tags, &mut plan);
+            plan.join_acoustic_bsps(level);
         }
-        if game == GameId::HaloReach {
-            plan.mix_filters = read_mix_filters(tags, &mut plan.notes);
+        if SoundRules::of(game).underwater_propagation
+            && let Some(tables) = tags.noted(tags.runtime::<SoundTables>(("globals", "globals\\globals"), &false))
+        {
+            // Reach's alone; `None` in the other two.
+            plan.mix_filters = tables.mix_filters;
+            plan.underwater = tables.globals.underwater.as_ref().and_then(|u| u.sound_environment.as_deref()).map(|path| plan.propagation_entry(path, tags));
         }
         plan
     }
 
-    /// The underwater propagation's `sound environment` `path` as an entry:
-    /// its classic room (a Halo CE block or a Reach forced low-pass where
-    /// the tag has one), at [`UNDERWATER_REVERB_SPEED`], no cutoff. The room
-    /// is `None` (and a note says so) when the tag gives no classic
-    /// parameters.
-    pub fn propagation_entry(tags: &BackendTags, path: &str, game: GameId, notes: &mut Vec<String>) -> EnvironmentEntry {
-        let room = read_room(tags, path).map(|mut r| {
-            r.transition_ms = transition_ms(UNDERWATER_REVERB_SPEED);
-            r
-        });
-        if room.is_none() {
-            notes.push(format!("sound_environment {path} (underwater propagation): no classic room parameters read"));
+    /// The room of each palette entry, asked for and noted once per tag: the
+    /// classic parameters, or (Halo 4, H2AMP) the Wwise environment.
+    fn join_rooms(&mut self, tags: &Tags) {
+        let wwise = self.game.is_some_and(|game| SoundRules::of(game).wwise);
+        let mut rooms: HashMap<String, Option<Arc<RoomDefinition>>> = HashMap::new();
+        for entry in &mut self.environments {
+            let Some(path) = &entry.environment else { continue };
+            let room = match rooms.get(path) {
+                Some(known) => known.clone(),
+                None => {
+                    let room = room_definition(path, tags, &mut self.notes);
+                    if room.as_ref().is_some_and(|r| r.room.is_none() && r.aux.is_none()) {
+                        let what = if wwise { "no Wwise environment name" } else { "no classic room parameters" };
+                        self.notes.push(format!("sound_environment {path}: {what} read"));
+                    }
+                    rooms.insert(path.clone(), room.clone());
+                    room
+                }
+            };
+            if let Some(room) = room {
+                entry.set_room(&room);
+            }
         }
-        let (ce, forced_lowpass) = read_environment_specifics(tags, path, game);
-        EnvironmentEntry {
+    }
+
+    /// The underwater propagation's `sound environment` `path` as an entry:
+    /// its classic room (a Reach forced low-pass where the tag has one), at
+    /// [`UNDERWATER_REVERB_SPEED`], no cutoff. The room is `None` (and a
+    /// note says so) when the tag gives no classic parameters.
+    fn propagation_entry(&mut self, path: &str, tags: &Tags) -> EnvironmentEntry {
+        let mut entry = EnvironmentEntry {
             name: "underwater propagation".to_owned(),
             environment: Some(path.to_owned()),
-            room,
-            aux: None,
-            cutoff_distance: 0.0,
             interpolation_speed: UNDERWATER_REVERB_SPEED,
-            ce,
-            forced_lowpass,
+            ..Default::default()
+        };
+        if let Some(room) = room_definition(path, tags, &mut self.notes) {
+            entry.set_room(&room);
+            if entry.room.is_none() {
+                self.notes.push(format!("sound_environment {path} (underwater propagation): no classic room parameters read"));
+            }
         }
+        entry
     }
 
     /// The fog region holding `position` in cluster `cluster` of BSP `bsp`
@@ -1233,7 +1249,7 @@ impl EnvironmentPlan {
         if at.bsp_cluster.is_none() && !at.resolved {
             return EnvironmentSelection { reason: "unresolved".to_owned(), unresolved: true, ..Default::default() };
         }
-        if !self.game.is_some_and(uses_acoustic_volumes) {
+        if !self.game.is_some_and(|game| SoundRules::of(game).acoustic_volumes) {
             let Some((bsp, cluster)) = at.bsp_cluster else { return outside() };
             let reason = format!("cluster ({bsp}, {cluster})");
             if self.game == Some(GameId::HaloCe) {
@@ -1342,7 +1358,7 @@ impl EnvironmentPlan {
 
     /// [`Self::cluster_attributes`] uncut, each palette with the portal it
     /// was reached through (H2 `0x44CD70`'s out portal indices): a
-    /// neighbour's, the portal of its distance; the listener's own
+    /// neighbor's, the portal of its distance; the listener's own
     /// palette's, the portal with the least disc-plus-pair distance among
     /// the group's portals not blocking sound whose far cluster has another
     /// palette, whatever the cutoffs (`v47`, from `FLT_MAX`; ties to the
@@ -1417,7 +1433,7 @@ impl EnvironmentPlan {
                 Some(self.halo2_label_palettes.iter().find(|(b, _)| *b == bsp).map_or((0, whole), |(_, palettes)| palettes[slot]))
             }
             Some(GameId::Halo3 | GameId::Halo3Odst) => Some(self.label_palettes.iter().find(|(b, _, _)| *b == bsp).map_or((0, whole), |&(_, base, count)| (base, count))),
-            _ => None,
+            Some(GameId::HaloCe | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5) | None => None,
         }
     }
 
@@ -1616,11 +1632,6 @@ fn outside() -> EnvironmentSelection {
     EnvironmentSelection { reason: "outside".to_owned(), outside: true, ..Default::default() }
 }
 
-/// Whether `game` selects by transition → sector → cluster.
-fn uses_acoustic_volumes(game: GameId) -> bool {
-    matches!(game, GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp)
-}
-
 /// A BSP or cluster index as the byte a stored location holds; 255 and
 /// above cannot be told from NONE there.
 fn byte_of(v: u16) -> Option<u8> {
@@ -1630,43 +1641,14 @@ fn byte_of(v: u16) -> Option<u8> {
 /// The active BSP and cluster holding `position`: a resolved lookup, so no
 /// cluster means outside every active BSP.
 pub fn listener_cluster(level: &Level, position: [f32; 3]) -> ListenerCluster {
-    ListenerCluster { bsp_cluster: crate::structures::structures::cluster_at(level, position).map(|c| (u16::from(c.bsp), c.cluster)), resolved: true }
-}
-
-/// Read a `sound_environment` tag's reverb parameters.
-///
-/// The I3DL2 fields are read by name at the root (Halo CE through ODST, and
-/// Reach's legacy layout) or under `reverb settings` (Reach). Halo 2 on
-/// store the intensities in dB (`room intensity:dB`); Halo CE stores `room
-/// intensity`, `room intensity hf`, `reflections intensity` and `reverb
-/// intensity` as `real_fraction`s, which its EAX path turns into the
-/// millibel parameter `trunc(12000·f − 10000)` (acoustic-dsp.md §3: CE
-/// `0x773C90` → `0x772750`, all 27 local reverb intensities matched), so
-/// `f` is `(12000·f − 10000)/100` dB, linear in `f` (0.5 → −40 dB, 1 →
-/// +20 dB before the clamps). The delays, decay, ratio, diffusion, density
-/// and HF reference are plain reals in every title. A missing
-/// field takes Ares' `default_sound_environment`, and every value is clamped
-/// as Ares `fix_sound_environment` (`sound_environment_definitions.cpp`,
-/// `0x1803889B0`) clamps it. `None` when the tag does not read or holds no
-/// `room intensity` (Halo 4 and H2AMP's Wwise layout names a Wwise
-/// environment instead). `transition_ms` is the two-second default; the
-/// plan sets each entry's from its palette row.
-pub fn read_room(tags: &BackendTags, path: &str) -> Option<RoomParams> {
-    let path = match path.rsplit_once('.') {
-        Some((stem, ext)) if ext.eq_ignore_ascii_case("sound_environment") => stem,
-        _ => path,
-    };
-    let tag = tags.read_tag("sound_environment", path).ok()?;
-    let root = tag.root();
-    let s = if reverb_value(&root, "room intensity").is_some() { root } else { root.field("reverb settings")?.as_struct()? };
-    room_from(&s, path)
+    ListenerCluster { bsp_cluster: level.cluster_at(position).map(|c| (u16::from(c.bsp), c.cluster)), resolved: true }
 }
 
 /// A reverb field's value and whether it is stored linear (a
 /// `real_fraction`). Matched by its clean name without the range in
 /// parentheses (`decay time (.1 to 20)` is `decay time`); `custom` fields of
 /// the same name (Reach) are passed over.
-fn reverb_value(s: &TagStruct<'_>, name: &str) -> Option<(f32, bool)> {
+pub(super) fn reverb_value(s: &TagStruct<'_>, name: &str) -> Option<(f32, bool)> {
     s.fields().find_map(|f| {
         let clean = f.clean_name();
         if !clean.split('(').next().unwrap_or("").trim().eq_ignore_ascii_case(name) {
@@ -1681,287 +1663,51 @@ fn reverb_value(s: &TagStruct<'_>, name: &str) -> Option<(f32, bool)> {
 }
 
 /// A Halo CE reverb fraction in dB through the EAX millibel parameter
-/// `trunc(12000·f − 10000)` (see [`read_room`]).
-fn ce_fraction_to_db(fraction: f32) -> f32 {
+/// `trunc(12000·f − 10000)` (see [`RoomDefinition`]).
+pub(super) fn ce_fraction_to_db(fraction: f32) -> f32 {
     if fraction.is_finite() { (12000.0 * fraction - 10000.0).trunc() / 100.0 } else { -100.0 }
 }
 
-/// A Halo 4 / H2AMP `sound_environment`'s Wwise environment: `reverb
-/// settings`' `Environment name` (its FNV-1 short id is the aux bus) and the
-/// two wet levels. `None` without a name (the legacy layout, an empty
-/// name).
-pub fn read_aux(tags: &BackendTags, path: &str) -> Option<WwiseAux> {
-    let path = match path.rsplit_once('.') {
-        Some((stem, ext)) if ext.eq_ignore_ascii_case("sound_environment") => stem,
-        _ => path,
-    };
-    let tag = tags.read_tag("sound_environment", path).ok()?;
-    let root = tag.root();
-    let s = root.field("reverb settings")?.as_struct()?;
-    aux_from(&s)
-}
-
-fn aux_from(s: &TagStruct<'_>) -> Option<WwiseAux> {
-    let name = s.fields().find_map(|f| {
-        if !f.clean_name().trim().eq_ignore_ascii_case("environment name") {
-            return None;
-        }
-        match f.value()? {
-            TagFieldData::StringId(sid) | TagFieldData::OldStringId(sid) => Some(sid.string).filter(|n| !n.is_empty()),
-            _ => None,
-        }
-    })?;
-    let level = |field: &str| reverb_value(s, field).map(|(v, _)| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
-    Some(WwiseAux { bus: wwise_short_id(&name), name, wet: level("wet mix value").unwrap_or(1.0), player_wet: level("player wet mix value").unwrap_or(0.0) })
-}
-
-fn room_from(s: &TagStruct<'_>, path: &str) -> Option<RoomParams> {
-    reverb_value(s, "room intensity")?;
-    let db = |name: &str, default: f32| reverb_value(s, name).map_or(default, |(v, linear)| if linear { ce_fraction_to_db(v) } else { v });
-    let plain = |name: &str, default: f32| reverb_value(s, name).map_or(default, |(v, _)| v);
-    let clamp = |v: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { lo };
-    Some(RoomParams {
-        environment: path.to_owned(),
-        room_db: clamp(db("room intensity", -100.0), -100.0, 0.0),
-        room_hf_db: clamp(db("room intensity hf", -100.0), -100.0, 0.0),
-        decay_time_s: clamp(plain("decay time", 1.0), 0.1, 20.0),
-        decay_hf_ratio: clamp(plain("decay hf ratio", 1.0), 0.1, 2.0),
-        reflections_db: clamp(db("reflections intensity", -100.0), -100.0, 10.0),
-        reflections_delay_s: clamp(plain("reflections delay", 0.0), 0.0, 0.3),
-        reverb_db: clamp(db("reverb intensity", -100.0), -100.0, 20.0),
-        reverb_delay_s: clamp(plain("reverb delay", 0.0), 0.0, 0.1),
-        diffusion: clamp(plain("diffusion", 1.0), 0.0, 1.0),
-        density: clamp(plain("density", 1.0), 0.0, 1.0),
-        hf_reference_hz: clamp(plain("hf reference", 5000.0), 20.0, 20000.0),
-        transition_ms: DEFAULT_TRANSITION_MS,
-    })
-}
-
-/// The room crossfade for an interpolation speed in 1/s.
-fn transition_ms(speed: f32) -> f32 {
+/// The room crossfade for an interpolation speed in 1/s (0: none stored).
+pub(super) fn transition_ms(speed: f32) -> f32 {
     if speed > 1e-4 && speed.is_finite() { 1000.0 / speed } else { DEFAULT_TRANSITION_MS }
 }
 
-/// An interpolation time in seconds as a speed in 1/s (0: none stored).
-fn speed_of_time(seconds: f32) -> f32 {
-    if seconds > 1e-4 && seconds.is_finite() { 1.0 / seconds } else { 0.0 }
-}
-
-/// Halo 2's palette `interpolation speed` (labelled `1/sec`) as the speed
-/// in 1/s the game moves at. **[traced: the game uses the stored value as
-/// a time in seconds.]**
-/// - Sound environments: `halo2_tag_test` `0x4537A0` copies palette `+52`
-///   into the record's `+0`, 2.0 when `|v| < 1e-4`. `0x430E40` steps a
-///   slot by `dt / max(+0, 0.001)`, with `dt` the sound manager's `+512`,
-///   the frame's milliseconds / 1000 (`0x433160`).
-/// - Background sounds: `0x44F4A0` gives `dt / +104`, or `dt / 2.0` when
-///   `|v| < 1e-4`. A negative stored time is **not modelled** there (the
-///   game divides by it and the slew inverts); it is read as instant, as
-///   the environment path's `max(v, 0.001)` makes it.
-///
-/// 0 when none is stored (the consumer's two-second default), else
-/// `1 / max(v, 0.001)`.
-pub(crate) fn halo2_stored_seconds_as_speed(stored: Option<f32>) -> f32 {
-    match stored {
-        Some(v) if v.is_finite() && v.abs() >= 1e-4 => 1.0 / v.max(0.001),
-        _ => 0.0,
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Reading
+// Joining the forms
 
-/// A block index as read: negative (and the unsigned NONE) is NONE.
-fn index_of(v: Option<i128>) -> Option<u32> {
-    v.and_then(|v| u32::try_from(v).ok()).filter(|&v| v != u32::from(u16::MAX) && v != u32::MAX)
+/// Row `i` of a list whose `count` entries were appended at `base`, as a row
+/// of the whole list.
+pub(super) fn rebase(i: Option<u16>, base: usize, count: usize) -> Option<u16> {
+    let i = usize::from(i?);
+    if i < count { u16::try_from(base + i).ok() } else { None }
 }
 
-/// Palette index `i` of a list of `count` entries appended at `base`.
-fn rebase(i: Option<u32>, base: usize, count: usize) -> Option<u16> {
-    let i = usize::try_from(i?).ok().filter(|&i| i < count)?;
-    u16::try_from(base.checked_add(i)?).ok()
-}
-
-/// The identity map of `count` palette rows appended at `base`.
-fn identity(base: usize, count: usize) -> Vec<Option<u16>> {
-    (0..count).map(|i| u16::try_from(base + i).ok()).collect()
-}
-
-fn entry_name(e: &TagStruct<'_>) -> String {
-    e.read_string("name").or_else(|| e.read_string_id("name")).unwrap_or_default()
-}
-
-fn reference(e: &TagStruct<'_>, name: &str) -> Option<String> {
-    e.read_tag_ref_with_group(name).map(|(_, path)| path).filter(|p| !p.is_empty())
-}
-
-/// A palette row's `entry sound` / `exit sound` as the cue plays it: a
-/// `sound` path, or `None` for an empty reference and for a
-/// `sound_combiner` (Halo 4 / H2AMP layouts allow `scmb` there). Halo 4
-/// (traced): the palette cue (`0x14020BA30` → `0x140205870` →
-/// `0x1400D0EC0`) reads the reference with `tag_get('snd!')` and posts it
-/// through `0x140204DF0`, which does not resolve a combiner (it reads the
-/// combiner's 12-byte root as a sound definition: no rule to play); H2AMP
-/// the same (traced 2026-12-18: `0x1402076C0` reads palette `+44` / `+60`
-/// into `0x1402014B0` → `0x1400CDB50` → `0x1400CDBD0`, `tag_get('snd!')`,
-/// posted through `0x140200A30`, `game_sound.cpp:1389`, H4's `:1388`). The
-/// listener history still
-/// advances on such a row, as on any miss ([`combiner_cue_notes`] says so
-/// in the plan's notes).
-fn cue_sound_reference(e: &TagStruct<'_>, name: &str) -> Option<String> {
-    e.read_tag_ref_with_group(name).filter(|(group, path)| !path.is_empty() && &group.to_be_bytes() != b"scmb").map(|(_, path)| path)
-}
-
-/// The notes for a palette row (`row`, the scenario's or a resource's
-/// `acoustics palette` element) whose `entry sound` / `exit sound` names a
-/// `sound_combiner` ([`cue_sound_reference`]).
-fn combiner_cue_notes(row: &TagStruct<'_>, index: usize) -> Vec<String> {
-    let Some(ambience) = row.field("ambience").and_then(|f| f.as_struct()) else { return Vec::new() };
-    ["entry sound", "exit sound"]
-        .into_iter()
-        .filter_map(|name| {
-            let (group, path) = ambience.read_tag_ref_with_group(name)?;
-            (&group.to_be_bytes() == b"scmb" && !path.is_empty()).then(|| {
-                format!(
-                    "acoustics palette row {index} `{name}` is sound_combiner `{path}`: the palette cue (0x14020BA30 → 0x1400D0EC0) posts it with tag_get('snd!') through 0x140204DF0, which does not resolve a combiner; not played (the listener history still advances)"
-                )
-            })
-        })
-        .collect()
-}
-
-fn positive_real(e: &TagStruct<'_>, name: &str) -> f32 {
-    e.read_real(name).filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0)
-}
-
-/// A Halo CE / Halo 2 `background sound palette` row (flat; Halo CE has no
-/// inside sound, cutoff or speed).
-fn classic_background(e: &TagStruct<'_>) -> BackgroundSound {
-    let cutoff = positive_real(e, "cutoff distance");
-    let scale = |name: &str| e.read_real(name).filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0);
-    BackgroundSound {
-        name: entry_name(e),
-        looping: reference(e, "background sound"),
-        inside: reference(e, "inside cluster sound"),
-        cutoff_distance: cutoff,
-        // Halo 2 only: Halo CE's row has no such field.
-        interpolation_speed: halo2_stored_seconds_as_speed(e.read_real("interpolation speed")),
-        scale_with_distance: cutoff > 0.0,
-        scales: has_flag(e, "scale flags", "override default scale").then(|| [scale("interior scale"), scale("portal scale"), scale("exterior scale")]),
-        scale_with_weather: has_flag(e, "scale flags", "scale with weather intensity"),
-        adjacent_scales: [has_flag(e, "scale flags", "use adjacent cluster as portal scale"), has_flag(e, "scale flags", "use adjacent cluster as exterior scale")],
-        weather_sound: None,
-        entry: None,
-        exit: None,
-    }
-}
-
-/// A Halo CE / Halo 2 `sound environment palette` row.
-fn classic_environment(e: &TagStruct<'_>) -> EnvironmentEntry {
-    EnvironmentEntry {
-        name: entry_name(e),
-        environment: reference(e, "sound environment"),
-        room: None,
-        aux: None,
-        cutoff_distance: positive_real(e, "cutoff distance"),
-        // Halo 2 only: Halo CE's row has no such field.
-        interpolation_speed: halo2_stored_seconds_as_speed(e.read_real("interpolation speed")),
-        ce: None,
-        forced_lowpass: None,
-    }
-}
-
-/// A Halo 3-on ambience's override scales, under either layout name
-/// (`scale flags` / `scale flags DEPRICATED!`, and likewise the three
-/// scales); `None` without `override default scale`.
-fn acoustics_scales(a: &TagStruct<'_>) -> Option<[f32; 3]> {
-    let flagged = has_flag(a, "scale flags", "override default scale") || has_flag(a, "scale flags DEPRICATED", "override default scale");
-    let scale = |name: &str| {
-        a.read_real(name)
-            .or_else(|| a.read_real(&format!("{name} DEPRICATED")))
-            .filter(|v| v.is_finite())
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0)
-    };
-    flagged.then(|| [scale("interior scale"), scale("portal scale"), scale("exterior scale")])
-}
-
-/// A Halo 3-on `acoustics palette` row: `ambience` is the background,
-/// `reverb` the room; each stores an `interpolation time` in seconds.
-fn acoustics_entry(e: &TagStruct<'_>) -> (BackgroundSound, EnvironmentEntry) {
-    let name = entry_name(e);
-    let speed = |s: &TagStruct<'_>| speed_of_time(s.read_real("interpolation time").or_else(|| s.read_real("interpolation speed")).unwrap_or(0.0));
-    let background = match e.field("ambience").and_then(|f| f.as_struct()) {
-        Some(a) => {
-            let cutoff = positive_real(&a, "cutoff distance");
-            BackgroundSound {
-                name: name.clone(),
-                looping: reference(&a, "background sound"),
-                inside: reference(&a, "inside cluster sound"),
-                cutoff_distance: cutoff,
-                interpolation_speed: speed(&a),
-                scale_with_distance: cutoff > 0.0,
-                // Reach's `scale flags` / `interior`, `portal`, `exterior
-                // scale` (named `… DEPRICATED!` in the Reach and Halo 4
-                // layouts, still read by `0x1401EEA30`: flag bit 0
-                // `override default scale`, +72..+84; research_w9 g0:71).
-                scales: acoustics_scales(&a),
-                scale_with_weather: false,
-                adjacent_scales: [false; 2],
-                weather_sound: reference(&a, "weather sound"),
-                entry: cue_sound_reference(&a, "entry sound"),
-                exit: cue_sound_reference(&a, "exit sound"),
-            }
-        }
-        None => BackgroundSound { name: name.clone(), looping: None, inside: None, cutoff_distance: 0.0, interpolation_speed: 0.0, scale_with_distance: false, scales: None, scale_with_weather: false, adjacent_scales: [false; 2], weather_sound: None, entry: None, exit: None },
-    };
-    let environment = match e.field("reverb").and_then(|f| f.as_struct()) {
-        Some(r) => EnvironmentEntry {
-            name,
-            environment: reference(&r, "sound environment"),
-            room: None,
-            aux: None,
-            cutoff_distance: positive_real(&r, "cutoff distance"),
-            interpolation_speed: speed(&r),
-            ce: None,
-            forced_lowpass: None,
-        },
-        None => EnvironmentEntry { name, environment: None, room: None, aux: None, cutoff_distance: 0.0, interpolation_speed: 0.0, ce: None, forced_lowpass: None },
-    };
-    (background, environment)
-}
-
-/// Append `root`'s `acoustics palette`; its base and count.
-fn append_acoustics_palette(root: &TagStruct<'_>, plan: &mut EnvironmentPlan) -> (usize, usize) {
-    let base = plan.backgrounds.len();
-    let rows = elements_of(root, "acoustics palette");
-    plan.acoustics_types.resize(base, None);
-    for (index, e) in rows.iter().enumerate() {
-        plan.notes.extend(combiner_cue_notes(e, index));
-        let kind = e.field("reverb").and_then(|f| f.as_struct()).and_then(|r| crate::sound::sound_definitions::enum_name(&r, "type"));
-        plan.acoustics_types.push(match kind.as_deref().map(blam_tags::option_display_name).as_deref() {
-            Some("outside") => Some(0),
-            Some("inside") => Some(1),
-            _ => None,
-        });
-        let (b, env) = acoustics_entry(e);
-        plan.backgrounds.push(b);
-        plan.environments.push(env);
-    }
-    (base, rows.len())
-}
-
-/// The scenario resource of group `group` (a primary, not a per-BSP layer),
-/// read; `None` when the scenario names none or it does not read (its
-/// inline blocks are then kept, as the merge keeps them).
-fn read_resource(tags: &BackendTags, root: TagStruct<'_>, group: &str, notes: &mut Vec<String>) -> Option<blam_tags::TagFile> {
-    let (r, _) = resource_references(root, tags.game()).into_iter().find(|(r, per_bsp)| !per_bsp && crate::tag_files::reference_group_name(r) == group)?;
-    match tags.read_reference(&r) {
-        Ok(tag) => Some(tag),
+/// The room of the `sound_environment` `path`; one that cannot be read is
+/// noted.
+fn room_definition(path: &str, tags: &Tags, notes: &mut Vec<String>) -> Option<Arc<RoomDefinition>> {
+    match tags.runtime::<RoomDefinition>((b"snde", path), &()) {
+        Ok(room) => Some(room),
         Err(error) => {
-            notes.push(format!("{group} {}: {error}; the scenario's inline blocks are used", r.path));
+            notes.push(format!("sound_environment {path}: {error}"));
             None
         }
+    }
+}
+
+impl EnvironmentEntry {
+    /// Take what its tag says, the room at this row's own crossfade.
+    fn set_room(&mut self, definition: &RoomDefinition) {
+        let environment = self.environment.clone().unwrap_or_default();
+        let transition_ms = transition_ms(self.interpolation_speed);
+        self.room = match definition.ce {
+            // The room the stepping starts from is the block's own.
+            Some(ce) => Some(ce.room_params(&environment, transition_ms)),
+            None => definition.room.as_ref().map(|room| RoomParams { environment, transition_ms, ..room.clone() }),
+        };
+        self.ce = definition.ce;
+        self.aux = definition.aux.clone();
+        self.forced_lowpass = definition.forced_lowpass;
     }
 }
 
@@ -1970,223 +1716,192 @@ fn structure_of<'a>(level: &'a Level, b: &LoadedBsp) -> Option<&'a TagReference>
     level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.structure.as_ref())
 }
 
-/// Halo CE, and a Halo 2 BSP without scenario cluster data: the sbsp's own
-/// palettes (appended) and its clusters' stored `background sound` and
-/// `sound environment`.
-fn read_sbsp_selections(level: &Level, tags: &BackendTags, b: &LoadedBsp, plan: &mut EnvironmentPlan) {
-    let game = level.scenario.game;
-    let empty = || (u16::from(b.index), vec![(None, None); b.structure.clusters.len()]);
-    let Some(r) = structure_of(level, b) else {
-        plan.notes.push(format!("BSP {}: no structure reference", b.index));
-        plan.clusters.push(empty());
-        return;
-    };
-    let tag = match tags.read_reference(r) {
-        Ok(tag) => tag,
-        Err(error) => {
-            plan.notes.push(format!("BSP {}: {} would not read: {error}", b.index, r.path));
-            plan.clusters.push(empty());
-            return;
-        }
-    };
-    let root = tag.root();
-    let backgrounds = elements_of(&root, "background sound palette");
-    let environments = elements_of(&root, "sound environment palette");
-    let (bg_base, env_base) = (plan.backgrounds.len(), plan.environments.len());
-    plan.backgrounds.extend(backgrounds.iter().map(classic_background));
-    plan.environments.extend(environments.iter().map(classic_environment));
-    if game == GameId::HaloCe {
-        let fog = read_ce_fog(tags, &root, u16::from(b.index), plan);
-        plan.ce_fog.push(fog);
+impl EnvironmentPlan {
+    /// BSP `b`'s own palettes, appended, and its clusters' stored labels into
+    /// them: Halo CE, and a BSP the scenario has no record of. Returns where
+    /// the two palettes are, `(base, count)`.
+    fn append_own_palettes(&mut self, b: &LoadedBsp) -> [(usize, usize); 2] {
+        let sound = &b.structure.parts.sound;
+        let backgrounds = (self.backgrounds.len(), sound.backgrounds.len());
+        let environments = (self.environments.len(), sound.environments.len());
+        self.backgrounds.extend_from_slice(&sound.backgrounds);
+        self.environments.extend_from_slice(&sound.environments);
+        self.acoustics_types.extend_from_slice(&sound.types);
+        let rows = sound.clusters.iter().map(|&(ambience, reverb)| (rebase(ambience, backgrounds.0, backgrounds.1), rebase(reverb, environments.0, environments.1))).collect();
+        self.clusters.push((u16::from(b.index), rows));
+        [backgrounds, environments]
     }
-    let (rows, _) = read_sbsp_palettes(game, root);
-    let rows = rows
-        .iter()
-        .map(|row| {
-            (
-                rebase(row[ClusterPaletteKind::BackgroundSound.slot()], bg_base, backgrounds.len()),
-                rebase(row[ClusterPaletteKind::SoundEnvironment.slot()], env_base, environments.len()),
-            )
-        })
-        .collect();
-    plan.clusters.push((u16::from(b.index), rows));
-}
 
-/// A Halo CE BSP's fog tables (`clusters[].fog`, `fog planes`, `fog
-/// regions` → `fog palette` → `fog`; 1-ce §5.2), each fog read once into
-/// [`EnvironmentPlan::ce_fogs`] with its `background sound` and `sound
-/// environment` appended to the plan's palettes as rows named `fog <path>`.
-fn read_ce_fog(tags: &BackendTags, root: &TagStruct<'_>, bsp: u16, plan: &mut EnvironmentPlan) -> CeBspFog {
-    let index16 = |v: Option<i128>| v.and_then(|v| u16::try_from(v).ok()).filter(|&v| v != u16::MAX);
-    let clusters = elements_of(root, "clusters").iter().map(|c| Halo1ClusterFog::from_stored(c.read_int_any("fog").and_then(|v| i16::try_from(v).ok()).unwrap_or(-1))).collect();
-    let planes = elements_of(root, "fog planes")
-        .iter()
-        .map(|e| {
-            let p = e.read_plane3d("plane");
-            Halo1FogPlane { front_region: index16(e.read_int_any("front region")), plane: [p.i, p.j, p.k, p.d] }
-        })
-        .collect();
-    let palette: Vec<Option<usize>> = elements_of(root, "fog palette").iter().map(|e| halo1_tag_ref_field(e, "fog").and_then(|r| ce_fog_index(tags, &r, plan))).collect();
-    let regions = elements_of(root, "fog regions").iter().map(|e| index16(e.read_int_any("fog palette")).and_then(|p| palette.get(usize::from(p)).copied().flatten())).collect();
-    CeBspFog { bsp, clusters, planes, regions }
-}
-
-/// The [`EnvironmentPlan::ce_fogs`] index of fog `r`, read on first use.
-fn ce_fog_index(tags: &BackendTags, r: &TagReference, plan: &mut EnvironmentPlan) -> Option<usize> {
-    if r.path.is_empty() {
-        return None;
-    }
-    if let Some(i) = plan.ce_fogs.iter().position(|f| f.path.eq_ignore_ascii_case(&r.path)) {
-        return Some(i);
-    }
-    let tag = match tags.read_reference(r) {
-        Ok(tag) => tag,
-        Err(error) => {
-            plan.notes.push(format!("fog {}: {error}; its sound environment is not considered", r.path));
-            return None;
-        }
-    };
-    let root = tag.root();
-    let definition = fog_definition_read(r.clone(), &root);
-    let name = format!("fog {}", r.path);
-    let background = reference(&root, "background sound").and_then(|looping| {
-        plan.backgrounds.push(BackgroundSound {
-            name: name.clone(),
-            looping: Some(looping),
-            inside: None,
-            cutoff_distance: 0.0,
-            interpolation_speed: 0.0,
-            scale_with_distance: false,
-            scales: None,
-            scale_with_weather: false,
-            adjacent_scales: [false; 2],
-            weather_sound: None,
-            entry: None,
-            exit: None,
+    /// Halo CE: the BSP's fog tables, their regions indexing
+    /// [`Self::ce_fogs`].
+    fn append_ce_fogs(&mut self, b: &LoadedBsp, tags: &Tags) {
+        let sound = &b.structure.parts.sound;
+        let Some(fog) = &sound.fog else { return };
+        let fogs: Vec<Option<usize>> = sound.fogs.iter().map(|f| self.ce_fog_index(&f.path, tags)).collect();
+        self.ce_fog.push(CeBspFog {
+            bsp: u16::from(b.index),
+            clusters: fog.clusters.clone(),
+            planes: fog.planes.clone(),
+            regions: fog.regions.iter().map(|region| region.and_then(|i| fogs.get(i).copied().flatten())).collect(),
         });
-        u16::try_from(plan.backgrounds.len() - 1).ok()
-    });
-    let environment = reference(&root, "sound environment").and_then(|environment| {
-        plan.environments.push(EnvironmentEntry { name, environment: Some(environment), room: None, aux: None, cutoff_distance: 0.0, interpolation_speed: 0.0, ce: None, forced_lowpass: None });
-        u16::try_from(plan.environments.len() - 1).ok()
-    });
-    plan.ce_fogs.push(CeFog { path: r.path.clone(), is_water: definition.is_water, distance_to_water_plane: definition.distance_to_water_plane, background, environment });
-    Some(plan.ce_fogs.len() - 1)
-}
+    }
 
-/// A `sound_environment`'s Halo CE block ([`CeSoundEnvironment::read`],
-/// Halo CE only) and its forced low-pass (`lowpass settings`: `cutoff
-/// frequency`, `output gain`; read by name, so a legacy layout without the
-/// struct gives `None`).
-fn read_environment_specifics(tags: &BackendTags, path: &str, game: GameId) -> (Option<CeSoundEnvironment>, Option<FilterPair>) {
-    let stem = match path.rsplit_once('.') {
-        Some((stem, ext)) if ext.eq_ignore_ascii_case("sound_environment") => stem,
-        _ => path,
-    };
-    let Ok(tag) = tags.read_tag("sound_environment", stem) else { return (None, None) };
-    let root = tag.root();
-    let ce = if game == GameId::HaloCe { CeSoundEnvironment::read(&root) } else { None };
-    let forced = root.field("lowpass settings").and_then(|f| f.as_struct()).and_then(|s| filter_pair(&s));
-    (ce, forced)
-}
-
-/// A `cutoff frequency` / `output gain` struct (the `custom` fields of the
-/// same names are passed over).
-fn filter_pair(s: &TagStruct<'_>) -> Option<FilterPair> {
-    let (cutoff_hz, _) = reverb_value(s, "cutoff frequency")?;
-    let (gain_db, _) = reverb_value(s, "output gain")?;
-    Some(FilterPair { cutoff_hz, gain_db })
-}
-
-/// Reach: the globals' `sound globals[0].sound mix`'s `default transmission
-/// settings` (obstruction, occlusion), which `0x1401F49C0` reads at globals
-/// +980 → +60; `None` when there is no `sound_mix` (the executable then
-/// uses [`FilterPairs::FALLBACK`]).
-fn read_mix_filters(tags: &BackendTags, notes: &mut Vec<String>) -> Option<FilterPairs> {
-    let globals = tags.read_tag_shared("globals", "globals\\globals").ok()?;
-    let root = globals.root();
-    let path = elements_of(&root, "sound globals").first()?.read_tag_ref_path("sound mix").filter(|p| !p.is_empty())?;
-    let mix = match tags.read_tag("sound_mix", &path) {
-        Ok(tag) => tag,
-        Err(error) => {
-            notes.push(format!("sound_mix {path}: {error}; the fallback filters apply"));
-            return None;
+    /// The [`Self::ce_fogs`] index of the `fog` `path`, read on first use
+    /// with its `background sound` and `sound environment` appended to the
+    /// plan's palettes as rows named `fog <path>` (`fog palette` → `fog`;
+    /// 1-ce §5.2).
+    fn ce_fog_index(&mut self, path: &str, tags: &Tags) -> Option<usize> {
+        if let Some(i) = self.ce_fogs.iter().position(|f| f.path.eq_ignore_ascii_case(path)) {
+            return Some(i);
         }
-    };
-    let mix_root = mix.root();
-    let transmission = mix_root.field("default transmission settings")?.as_struct()?;
-    let pair = |name: &str| transmission.field(name).and_then(|f| f.as_struct()).and_then(|s| filter_pair(&s));
-    Some(FilterPairs { obstruction: pair("obstruction settings")?, occlusion: pair("occlusion settings")? })
-}
+        let reference = TagReference { group: Some(u32::from_be_bytes(*b"fog ")), path: path.to_owned() };
+        let tag = match tags.tag(&reference) {
+            Ok(tag) => tag,
+            Err(error) => {
+                self.notes.push(format!("fog {path}: {error}; its sound environment is not considered"));
+                return None;
+            }
+        };
+        let root = tag.root();
+        let definition = fog_definition_read(reference, &root);
+        let name = format!("fog {path}");
+        let background = root.reference("background sound").and_then(|looping| {
+            self.backgrounds.push(BackgroundSound { name: name.clone(), looping: Some(looping.name.to_owned()), ..Default::default() });
+            u16::try_from(self.backgrounds.len() - 1).ok()
+        });
+        let environment = root.reference("sound environment").and_then(|environment| {
+            self.environments.push(EnvironmentEntry { name, environment: Some(environment.name.to_owned()), ..Default::default() });
+            u16::try_from(self.environments.len() - 1).ok()
+        });
+        self.ce_fogs.push(CeFog { path: path.to_owned(), is_water: definition.is_water, distance_to_water_plane: definition.distance_to_water_plane, background, environment });
+        Some(self.ce_fogs.len() - 1)
+    }
 
-/// Halo 2: the scenario's (or its cluster data resource's) palettes and
-/// cluster data, built per BSP as the game's `structure_bsp_postprocess`
-/// builds them at load **[traced: `halo2_tag_test` `0x4C0210` (tool
-/// `0x6ACF30`, the same code), `0x4BC710`]**: the element whose `bsp`
-/// names the BSP ([`halo2_cluster_data_for`]); its selections direct when
-/// current, by nearest centroid when stale ([`halo2_cluster_data_stale`],
-/// [`halo2_cluster_palettes_build`]). A BSP no element names keeps its own
-/// palettes and selections.
-fn read_halo2(level: &Level, tags: &BackendTags, plan: &mut EnvironmentPlan) {
-    match tags.read_tag_shared("scenario", &level.scenario.path) {
-        Ok(scenario) => {
-            let resource = read_resource(tags, scenario.root(), "scenario_cluster_data_resource", &mut plan.notes);
-            let layer = match &resource {
-                Some(t) => t.root(),
-                None => scenario.root(),
+    /// Halo 2: the scenario's palettes and cluster data, laid over each BSP
+    /// as the game's `structure_bsp_postprocess` does at load **[traced:
+    /// `halo2_tag_test` `0x4C0210` (tool `0x6ACF30`, the same code),
+    /// `0x4BC710`]**: the record whose `bsp` names the BSP
+    /// ([`halo2_cluster_data_for`]); its labels direct when current, by
+    /// nearest centroid when stale ([`halo2_cluster_data_stale`]). A BSP no
+    /// record names keeps its own palettes and labels.
+    fn join_halo2(&mut self, level: &Level, tags: &Tags) {
+        let acoustics = &level.scenario.acoustics;
+        self.backgrounds.extend_from_slice(&acoustics.backgrounds);
+        self.environments.extend_from_slice(&acoustics.environments);
+        let palettes = [(0, self.backgrounds.len()), (0, self.environments.len())];
+        for b in &level.bsps {
+            let index = u16::from(b.index);
+            let Some((element, record)) = structure_of(level, b).and_then(|r| halo2_cluster_data_for(&level.scenario.cluster_data, r)) else {
+                let own = self.append_own_palettes(b);
+                self.halo2_label_palettes.push((index, own));
+                continue;
             };
-            // Appended first, at base 0: the model's cluster indices are
-            // rebased against the merged palettes from 0.
-            plan.backgrounds.extend(elements_of(&layer, "background sound palette").iter().map(classic_background));
-            plan.environments.extend(elements_of(&layer, "sound environment palette").iter().map(classic_environment));
+            let labels = acoustics.cluster_data.get(element).map_or(&[][..], |(_, labels)| labels.as_slice());
+            let stale = halo2_cluster_data_stale(level, tags, element, record, b, &mut self.notes);
+            let bounds = &b.structure.parts.palettes.bounds;
+            let rows = (0..b.structure.clusters.len())
+                .map(|cluster| {
+                    let entry = if stale { bounds.get(cluster).and_then(|b| halo2_nearest_centroid(b.center(), &record.centroids)) } else { Some(cluster) };
+                    // The game sizes the labels to the centroids first, new
+                    // ones NONE.
+                    let (ambience, reverb) = entry.filter(|&e| e < record.centroids.len()).and_then(|e| labels.get(e)).copied().unwrap_or_default();
+                    (rebase(ambience, 0, palettes[0].1), rebase(reverb, 0, palettes[1].1))
+                })
+                .collect();
+            self.clusters.push((index, rows));
+            // The scenario's palettes replaced the BSP's: its labels index
+            // them.
+            self.halo2_label_palettes.push((index, palettes));
         }
-        Err(error) => plan.notes.push(format!("scenario {}: {error}", level.scenario.path)),
     }
-    let (bg_count, env_count) = (plan.backgrounds.len(), plan.environments.len());
-    for b in &level.bsps {
-        let Some((element, d)) = structure_of(level, b).and_then(|r| halo2_cluster_data_for(&level.scenario.cluster_data, r)) else {
-            // The sbsp's own palettes, appended: its labels index them.
-            let (bg_base, env_base) = (plan.backgrounds.len(), plan.environments.len());
-            read_sbsp_selections(level, tags, b, plan);
-            let palettes = [(bg_base, plan.backgrounds.len() - bg_base), (env_base, plan.environments.len() - env_base)];
-            plan.halo2_label_palettes.push((u16::from(b.index), palettes));
-            continue;
-        };
-        let widen = |v: &[Option<u16>]| v.iter().map(|i| i.map(u32::from)).collect::<Vec<_>>();
-        // Halo 2's `background sounds` is the model's `acoustics` (the
-        // lineage the later `acoustics{background sounds}` continues).
-        let backgrounds = if d.acoustics.is_empty() { d.background_sounds.as_slice() } else { d.acoustics.as_slice() };
-        let n = d.centroids.len();
-        let source = ClusterDataSource {
-            bsp_checksum: d.bsp_checksum,
-            centroids: d.centroids.clone(),
-            acoustics: vec![None; n],
-            background_sounds: widen(backgrounds),
-            sound_environments: widen(d.sound_environments.as_slice()),
-            weather: vec![None; n],
-            atmospheric: vec![None; n],
-            camera_fx: vec![None; n],
-        };
-        let bounds: Vec<ClusterBounds> = b
-            .structure
-            .clusters
-            .iter()
-            .map(|c| ClusterBounds { x: (c.bounds[0].lower, c.bounds[0].upper), y: (c.bounds[1].lower, c.bounds[1].upper), z: (c.bounds[2].lower, c.bounds[2].upper) })
-            .collect();
-        let stale = halo2_cluster_data_stale(level, tags, element, d, b, &mut plan.notes);
-        let built = halo2_cluster_palettes_build(&source, stale, &bounds);
-        let rows: Vec<(Option<u16>, Option<u16>)> = built.clusters.iter().map(|e| (rebase(e.background_sound, 0, bg_count), rebase(e.sound_environment, 0, env_count))).collect();
-        plan.clusters.push((u16::from(b.index), rows));
-        // The scenario's palettes replaced the sbsp's: its labels index them.
-        plan.halo2_label_palettes.push((u16::from(b.index), [(0, bg_count), (0, env_count)]));
+
+    /// Halo 3 on: the scenario's acoustics palette, sectors and transitions,
+    /// and each BSP's labels.
+    fn join_acoustics(&mut self, level: &Level) {
+        let acoustics = &level.scenario.acoustics;
+        self.backgrounds.extend_from_slice(&acoustics.backgrounds);
+        self.environments.extend_from_slice(&acoustics.environments);
+        self.acoustics_types.extend_from_slice(&acoustics.types);
+        self.sectors.extend_from_slice(&acoustics.sectors);
+        self.transitions.extend_from_slice(&acoustics.transitions);
+        let count = self.backgrounds.len();
+        for b in &level.bsps {
+            let index = u16::from(b.index);
+            if cluster_data_source(&level.scenario, b.index).is_none() {
+                // The stored labels index the BSP's own acoustics palette.
+                let [(base, count), _] = self.append_own_palettes(b);
+                self.label_palettes.push((index, base, count));
+                continue;
+            }
+            let rows = cluster_palettes(&level.scenario, b.index, &b.structure.parts.palettes)
+                .clusters
+                .iter()
+                .map(|cluster| {
+                    let label = rebase(cluster.acoustics.and_then(|i| u16::try_from(i).ok()), 0, count);
+                    (label, label)
+                })
+                .collect();
+            self.clusters.push((index, rows));
+            self.label_palettes.push((index, 0, count));
+        }
     }
+
+    /// Each active BSP's sound topology: its portals (the level's portal
+    /// graph, with the BSP's `no one can hear through this`), its encoded
+    /// cluster distances (Halo 2 through ODST; none from Reach on, where the
+    /// pair distance is 0 as Ares without audibility) and the ambience and
+    /// reverb groups over the plan's cluster labels.
+    fn join_acoustic_bsps(&mut self, level: &Level) {
+        let check_pending = self.game == Some(GameId::Halo3Odst);
+        for b in &level.bsps {
+            let index = u16::from(b.index);
+            let Some(graph) = level.portals.bsp(b.index) else {
+                self.notes.push(format!("BSP {index}: no portal graph; only the listener's own palette is selected"));
+                continue;
+            };
+            let sound = &b.structure.parts.sound;
+            let portals: Vec<SoundPortal> = graph
+                .portals
+                .iter()
+                .enumerate()
+                .map(|(i, p)| SoundPortal {
+                    back: p.back,
+                    front: p.front,
+                    centroid: [p.centroid.x, p.centroid.y, p.centroid.z],
+                    normal: [p.plane.i, p.plane.j, p.plane.k],
+                    radius: p.radius,
+                    blocks_sound: p.flags.no_way || sound.silent_portals.get(i).copied().unwrap_or(false),
+                })
+                .collect();
+            let cluster_portals: Vec<Vec<u16>> = graph.clusters.iter().map(|c| c.portals.clone()).collect();
+            let rows: &[ClusterPalettes] = self.clusters.iter().find(|(bsp, _)| *bsp == index).map(|(_, r)| r.as_slice()).unwrap_or_default();
+            let ambience_labels: Vec<Option<u16>> = (0..cluster_portals.len()).map(|c| rows.get(c).and_then(|r| r.0)).collect();
+            let reverb_labels: Vec<Option<u16>> = (0..cluster_portals.len()).map(|c| rows.get(c).and_then(|r| r.1)).collect();
+            let ambience = AcousticGroups::build(&ambience_labels, &cluster_portals, &portals, check_pending);
+            let reverb = if reverb_labels == ambience_labels { ambience.clone() } else { AcousticGroups::build(&reverb_labels, &cluster_portals, &portals, check_pending) };
+            let distances = cluster_distances(sound, graph.clusters.len());
+            self.acoustic_bsps.push(AcousticBsp { bsp: index, portals, distances, ambience, reverb });
+        }
+    }
+}
+
+/// `audibility[0]`'s cluster distances, for a BSP of `cluster_count`
+/// clusters. An old Halo 2 BSP's `sound PAS data` gives none here: only the
+/// obstruction reads it.
+fn cluster_distances(sound: &StructureSound, cluster_count: usize) -> Option<ClusterDistances> {
+    let (bounds, encoded) = match (sound.distances.as_deref(), &sound.audibility) {
+        (Some(H2ClusterDistances::Audibility { bounds, codes, .. }), _) => (*bounds, codes),
+        (Some(H2ClusterDistances::LegacyPas { .. }), _) | (None, None) => return None,
+        (None, Some(row)) => (row.distance_bounds, &row.distances),
+    };
+    Some(ClusterDistances { cluster_count, bounds, encoded: encoded.clone() })
 }
 
 /// Halo 2: the `scenario cluster data` element `structure_bsp_postprocess`
 /// takes for the BSP `bsp`, with its index: the first whose `bsp` names
 /// it (`halo2_tag_test` `0x4C0210` compares the element's reference's tag
-/// with the sbsp's), with or without centroids.
-fn halo2_cluster_data_for<'a>(cluster_data: &'a [crate::scenario::scenario::ScenarioClusterData], bsp: &TagReference) -> Option<(usize, &'a crate::scenario::scenario::ScenarioClusterData)> {
+/// with the BSP's), with or without centroids.
+fn halo2_cluster_data_for<'a>(cluster_data: &'a [ScenarioClusterData], bsp: &TagReference) -> Option<(usize, &'a ScenarioClusterData)> {
     cluster_data.iter().enumerate().find(|(_, d)| d.bsp.as_ref().is_some_and(|r| !r.path.is_empty() && r.path.eq_ignore_ascii_case(&bsp.path)))
 }
 
@@ -2196,155 +1911,34 @@ fn halo2_cluster_data_for<'a>(cluster_data: &'a [crate::scenario::scenario::Scen
 /// checksum` differs from that BSP's import checksum or its centroid count
 /// from that BSP's cluster count; not stale when that BSP's reference
 /// names no tag.
-fn halo2_cluster_data_stale(level: &Level, tags: &BackendTags, element: usize, d: &crate::scenario::scenario::ScenarioClusterData, b: &LoadedBsp, notes: &mut Vec<String>) -> bool {
+fn halo2_cluster_data_stale(level: &Level, tags: &Tags, element: usize, d: &ScenarioClusterData, b: &LoadedBsp, notes: &mut Vec<String>) -> bool {
     let Some(r) = level.scenario.bsps.get(element).and_then(|s| s.structure.as_ref()).filter(|r| !r.path.is_empty()) else { return false };
-    let (checksum, clusters) = match structure_of(level, b) {
-        Some(own) if own.path.eq_ignore_ascii_case(&r.path) => (b.structure.import_checksum as i32, b.structure.clusters.len()),
-        _ => match tags.read_reference(r) {
-            Ok(tag) => {
-                let (checksum, bounds, _) = read_cluster_bounds(tag.root(), level.scenario.game);
-                (checksum, bounds.len())
-            }
+    let measured = match structure_of(level, b) {
+        Some(own) if own.path.eq_ignore_ascii_case(&r.path) => b.structure.clone(),
+        Some(_) | None => match tags.runtime::<StructureBspModel>(r, &()) {
+            Ok(structure) => structure,
             Err(error) => {
                 notes.push(format!("BSP {}: cluster data element {element} is measured against {}, which would not read: {error}", b.index, r.path));
                 return false;
             }
         },
     };
-    d.bsp_checksum != checksum || d.centroids.len() != clusters
+    d.bsp_checksum != measured.import_checksum as i32 || d.centroids.len() != measured.clusters.len()
 }
 
-/// Read one sector, its palette index mapped through `palette`.
-fn read_sector(e: &TagStruct<'_>, palette: &[Option<u16>]) -> SectorVolume {
-    let points = elements_of(e, "points").iter().map(|p| p.read_point3d("position").to_array()).collect();
-    let top = e.read_plane3d("top plane");
-    let bottom = e.read_plane3d("bottom plane");
-    let index = index_of(e.read_int_any("acoustics")).and_then(|i| palette.get(usize::try_from(i).ok()?).copied().flatten());
-    SectorVolume::new(points, [top.i, top.j, top.k], [bottom.i, bottom.j, bottom.k], e.read_real("height").unwrap_or(0.0), e.read_real("sink").unwrap_or(0.0), index)
-}
-
-/// Read one transition, its palette and sector indices mapped.
-fn read_transition(e: &TagStruct<'_>, palette: &[Option<u16>], sector_base: usize, sector_count: usize) -> TransitionGate {
-    let map = |i: Option<u32>| i.and_then(|i| palette.get(usize::try_from(i).ok()?).copied().flatten());
-    // `bsp index` / `cluster index` are chars: the unsigned byte, 0xFF NONE.
-    let byte = |v: Option<i128>| v.map(|v| (v & 0xFF) as u8).filter(|&b| b != 0xFF);
-    let location = |name: &str| {
-        let Some(l) = e.field(name).and_then(|f| f.as_struct()) else { return AcousticLocation::default() };
-        let cluster = l.field("cluster reference").and_then(|f| f.as_struct());
-        AcousticLocation {
-            sector: rebase(index_of(l.read_int_any("sector index")), sector_base, sector_count),
-            bsp: cluster.as_ref().and_then(|c| byte(c.read_int_any("bsp index"))),
-            cluster: cluster.as_ref().and_then(|c| byte(c.read_int_any("cluster index"))),
+/// Halo 2's search of a stale record (`halo2_tag_test` `0x4C0210`): the
+/// first of `centroids` at the smallest squared distance from `center`,
+/// summed y, x, z as the game does, with no test of the centroids or the
+/// cluster's bounds.
+fn halo2_nearest_centroid(center: RealPoint3d, centroids: &[RealPoint3d]) -> Option<usize> {
+    let mut nearest: Option<(f32, usize)> = None;
+    for (i, p) in centroids.iter().enumerate() {
+        let d = (p.y - center.y) * (p.y - center.y) + (p.x - center.x) * (p.x - center.x) + (p.z - center.z) * (p.z - center.z);
+        if d < nearest.map_or(f32::MAX, |(best, _)| best) {
+            nearest = Some((d, i));
         }
-    };
-    let samples = [map(index_of(e.read_int_any("sample 0"))), map(index_of(e.read_int_any("sample 1")))];
-    let locations = [location("location 0"), location("location 1")];
-    TransitionGate {
-        center: e.read_point3d("center").to_array(),
-        forward: e.read_point3d("forward").to_array(),
-        up: e.read_point3d("up").to_array(),
-        width: e.read_real("half width").unwrap_or(0.0),
-        height: e.read_real("half height").unwrap_or(0.0),
-        samples,
-        locations,
-        offsets: [e.read_real("sample point offset 0").unwrap_or(0.0), e.read_real("sample point offset 1").unwrap_or(0.0)],
-        authored: (samples, locations),
     }
-}
-
-/// `source`'s sectors and transitions, their palette indices through
-/// `palette`, appended.
-fn append_volumes(source: &TagStruct<'_>, palette: &[Option<u16>], plan: &mut EnvironmentPlan) {
-    let sector_base = plan.sectors.len();
-    let sectors = elements_of(source, "acoustic sectors");
-    plan.sectors.extend(sectors.iter().map(|e| read_sector(e, palette)));
-    let transitions = elements_of(source, "acoustic transitions");
-    plan.transitions.extend(transitions.iter().map(|e| read_transition(e, palette, sector_base, sectors.len())));
-}
-
-/// Halo 3 on: the acoustics palette, per-BSP defaults, cluster labels and
-/// (Reach on) the sectors and transitions.
-fn read_acoustics(level: &Level, tags: &BackendTags, plan: &mut EnvironmentPlan) {
-    let game = level.scenario.game;
-    let mut scenario_palette: Option<(usize, usize)> = None;
-    match tags.read_tag_shared("scenario", &level.scenario.path) {
-        Ok(scenario) if matches!(game, GameId::Halo4 | GameId::Halo2Amp) => {
-            // The root, then each child in pre-order, every block appended and
-            // its indices rebased (`ScenarioTagMerger::Merge`, see
-            // `scenario_children_halo4`), as `scenario.rs` rebases the
-            // cluster labels. A transition's BSP index stays in the root's
-            // space (the child has no BSP block to map it through).
-            let children = crate::scenario::scenario_children_halo4::load_children(tags, scenario.root(), &mut MergeLog::default());
-            let mut roots = vec![scenario.root()];
-            roots.extend(children.iter().map(|(child, _)| child.root()));
-            for root in &roots {
-                let (base, count) = append_acoustics_palette(root, plan);
-                append_volumes(root, &identity(base, count), plan);
-            }
-        }
-        Ok(scenario) => {
-            // The cluster data resource replaces the inline cluster data and
-            // its palettes (`scenario.rs` reads the layer owning cluster data).
-            let resource = read_resource(tags, scenario.root(), "scenario_cluster_data_resource", &mut plan.notes);
-            let layer = resource.as_ref().map_or_else(|| scenario.root(), |t| t.root());
-            let (base, count) = append_acoustics_palette(&layer, plan);
-            scenario_palette = Some((base, count));
-            if game == GameId::HaloReach {
-                // Sectors and transitions: the sound scenery resource's when it
-                // has the blocks, else the inline ones (as
-                // `sound_acoustics_definitions::acoustic_transitions`). Their
-                // indices name that tag's own palette.
-                let sound = read_resource(tags, scenario.root(), "scenario_sound_scenery_resource", &mut plan.notes)
-                    .filter(|t| t.root().field("acoustic transitions").and_then(|f| f.as_block()).is_some());
-                // Without a sound scenery resource the scenario's own volumes
-                // stand: the cluster data resource replaces the palette
-                // (resource field type 1) and remaps nothing.
-                match &sound {
-                    Some(t) => {
-                        let map = map_palette(&t.root(), &layer, base, count);
-                        append_volumes(&t.root(), &map, plan);
-                    }
-                    None => append_volumes(&scenario.root(), &identity(base, count), plan),
-                }
-            }
-        }
-        Err(error) => plan.notes.push(format!("scenario {}: {error}", level.scenario.path)),
-    }
-
-    let table = ClusterPaletteTable::read(level, Some(tags));
-    plan.notes.extend(table.notes.iter().cloned());
-    let palette_count = plan.backgrounds.len();
-    let acoustics = |row: &ClusterPaletteRow| row[ClusterPaletteKind::Acoustics.slot()];
-    for b in &level.bsps {
-        let rows: &[ClusterPaletteRow] = table.bsps.iter().find(|r| r.bsp == b.index).map(|r| r.clusters.as_slice()).unwrap_or_default();
-        let labels: Vec<Option<u16>> = if level.scenario.cluster_data.get(usize::from(b.index)).is_some() {
-            // The default belongs to the postprocessed row, including on
-            // reassignment. ClusterPaletteTable has already applied it.
-            if let Some((base, count)) = scenario_palette {
-                plan.label_palettes.push((u16::from(b.index), base, count));
-            }
-            rows.iter().map(|row| rebase(acoustics(row), 0, palette_count)).collect()
-        } else {
-            // No scenario element: the sbsp's stored labels index its own
-            // acoustics palette (`ClusterPaletteTable`'s stored sound slots).
-            let appended = match structure_of(level, b).map(|r| tags.read_reference(r)) {
-                Some(Ok(tag)) => Some(append_acoustics_palette(&tag.root(), plan)),
-                Some(Err(error)) => {
-                    plan.notes.push(format!("BSP {}: its sbsp would not read for its acoustics palette: {error}", b.index));
-                    None
-                }
-                None => None,
-            };
-            if let Some((base, count)) = appended {
-                plan.label_palettes.push((u16::from(b.index), base, count));
-            }
-            rows.iter().map(|row| appended.and_then(|(base, count)| rebase(acoustics(row), base, count))).collect()
-        };
-        plan.clusters.push((u16::from(b.index), labels.into_iter().map(|l| (l, l)).collect()));
-    }
-    if matches!(game, GameId::Halo4 | GameId::Halo2Amp) {
-        resample_transitions(plan, |p| crate::structures::structures::cluster_at(level, p).map(|c| (u16::from(c.bsp), c.cluster)));
-    }
+    nearest.map(|(_, i)| i)
 }
 
 /// Halo 4 / H2AMP's fresh-load transition resampling (grind-post.md:
@@ -2377,57 +1971,6 @@ fn resample_transitions(plan: &mut EnvironmentPlan, cluster_at: impl Fn([f32; 3]
                 t.samples[side] = clusters.iter().find(|(b, _)| *b == bsp).and_then(|(_, rows)| rows.get(usize::from(cluster))).and_then(|r| r.0);
             }
         }
-    }
-}
-
-/// Each active BSP's sound topology: its portals (from the level's portal
-/// graph, with the sound-blocking flags read by name from the sbsp's
-/// `cluster portals`), its encoded cluster distances (`audibility`, Halo 2
-/// through ODST; none from Reach on, where the pair distance is 0 as Ares
-/// without audibility) and the ambience and reverb groups over the plan's
-/// cluster labels.
-fn read_acoustic_bsps(level: &Level, tags: &BackendTags, plan: &mut EnvironmentPlan) {
-    let check_pending = plan.game == Some(GameId::Halo3Odst);
-    for b in &level.bsps {
-        let index = u16::from(b.index);
-        let Some(graph) = level.portals.bsp(b.index) else {
-            plan.notes.push(format!("BSP {index}: no portal graph; only the listener's own palette is selected"));
-            continue;
-        };
-        let sbsp = structure_of(level, b).and_then(|r| tags.read_reference(r).ok());
-        let root = sbsp.as_ref().map(|t| t.root());
-        let blocking: Vec<bool> = root
-            .as_ref()
-            .map(|r| elements_of(r, "cluster portals").iter().map(|p| has_flag(p, "flags", "no-way") || has_flag(p, "flags", "no one can hear through this")).collect())
-            .unwrap_or_default();
-        let distances = root.as_ref().and_then(|r| elements_of(r, "audibility").into_iter().next()).map(|a| {
-            let bounds = a.read_real_bounds("cluster distance bounds");
-            ClusterDistances {
-                cluster_count: graph.clusters.len(),
-                bounds: (bounds.lower, bounds.upper),
-                encoded: elements_of(&a, "cluster distances").iter().map(|e| e.read_int_any("encoded data").map_or(0, |v| (v & 0xFF) as u8)).collect(),
-            }
-        });
-        let portals: Vec<SoundPortal> = graph
-            .portals
-            .iter()
-            .enumerate()
-            .map(|(i, p)| SoundPortal {
-                back: p.back,
-                front: p.front,
-                centroid: [p.centroid.x, p.centroid.y, p.centroid.z],
-                normal: [p.plane.i, p.plane.j, p.plane.k],
-                radius: p.radius,
-                blocks_sound: blocking.get(i).copied().unwrap_or(false),
-            })
-            .collect();
-        let cluster_portals: Vec<Vec<u16>> = graph.clusters.iter().map(|c| c.portals.clone()).collect();
-        let rows: &[(Option<u16>, Option<u16>)] = plan.clusters.iter().find(|(bsp, _)| *bsp == index).map(|(_, r)| r.as_slice()).unwrap_or_default();
-        let ambience_labels: Vec<Option<u16>> = (0..cluster_portals.len()).map(|c| rows.get(c).and_then(|r| r.0)).collect();
-        let reverb_labels: Vec<Option<u16>> = (0..cluster_portals.len()).map(|c| rows.get(c).and_then(|r| r.1)).collect();
-        let ambience = AcousticGroups::build(&ambience_labels, &cluster_portals, &portals, check_pending);
-        let reverb = if reverb_labels == ambience_labels { ambience.clone() } else { AcousticGroups::build(&reverb_labels, &cluster_portals, &portals, check_pending) };
-        plan.acoustic_bsps.push(AcousticBsp { bsp: index, portals, distances, ambience, reverb });
     }
 }
 
@@ -2514,49 +2057,6 @@ fn qsort_4byte(base: &mut [usize], greater: impl Fn(usize, usize) -> bool) {
     }
 }
 
-/// A sound scenery resource's `acoustics palette` mapped onto the
-/// scenario's (`dest`, the layer whose `count` rows were appended at
-/// `base`), as Reach merges the resource \[traced: 360
-/// `scenario_resource_merge` `0x832E8308` and
-/// `scenario_resource_prepare_block_for_merge` `0x832E8B78`: the sound
-/// scenery resource (`sound_scenery_resource_private_definition`, merged
-/// after the cluster data resource, whose type-1 field has replaced the
-/// scenario's palette) lists the palette as field type 4, which copies
-/// nothing and maps each row through `tag_block_find_element` with no
-/// compare, `tag_block_match_element_recursive` `0x82F590B0`, before
-/// `tag_block_indexes_adjust` rewrites the resource's palette indices; a
-/// resource with no rows over a nonempty palette is not remapped\]: each
-/// row to the first scenario row equal to it field for field, else `NONE`.
-/// Nothing is appended.
-fn map_palette(source: &TagStruct<'_>, dest: &TagStruct<'_>, base: usize, count: usize) -> Vec<Option<u16>> {
-    let rows = elements_of(source, "acoustics palette");
-    if rows.is_empty() && count > 0 {
-        return identity(base, count);
-    }
-    let scenario = elements_of(dest, "acoustics palette");
-    rows.iter().map(|row| scenario.iter().take(count).position(|d| same_element(d, row)).and_then(|i| u16::try_from(base + i).ok())).collect()
-}
-
-/// `tag_block_match_element_recursive` (Reach 360 `0x82F590B0`): two
-/// elements of one layout match when every field does: a tag reference by
-/// its group and name, a block by its count and each element, a struct or
-/// array field by field, any other field by value.
-fn same_element(a: &TagStruct<'_>, b: &TagStruct<'_>) -> bool {
-    a.fields().count() == b.fields().count()
-        && a.fields().zip(b.fields()).all(|(x, y)| {
-            if let (Some(x), Some(y)) = (x.as_struct(), y.as_struct()) {
-                return same_element(&x, &y);
-            }
-            if let (Some(x), Some(y)) = (x.as_block(), y.as_block()) {
-                return x.len() == y.len() && (0..x.len()).all(|i| x.element(i).zip(y.element(i)).is_some_and(|(x, y)| same_element(&x, &y)));
-            }
-            if let (Some(x), Some(y)) = (x.as_array(), y.as_array()) {
-                return x.len() == y.len() && (0..x.len()).all(|i| x.element(i).zip(y.element(i)).is_some_and(|(x, y)| same_element(&x, &y)));
-            }
-            x.value() == y.value()
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2566,7 +2066,6 @@ mod tests {
     /// though it has no centroids; a BSP no element names takes none.
     #[test]
     fn halo2_cluster_data_is_found_by_its_bsp_reference() {
-        use crate::scenario::scenario::ScenarioClusterData;
         let named = |path: &str, centroids: usize| ScenarioClusterData { bsp: Some(TagReference { group: None, path: path.to_owned() }), centroids: vec![Default::default(); centroids], ..Default::default() };
         let data = [named("levels\\a\\b1", 2), named("levels\\a\\b0", 0), named("levels\\a\\b0", 3)];
         let bsp = |path: &str| TagReference { group: None, path: path.to_owned() };
@@ -2575,23 +2074,13 @@ mod tests {
         assert!(halo2_cluster_data_for(&data, &bsp("levels\\a\\b2")).is_none());
     }
 
-    /// `halo2_tag_test` `0x4537A0` / `0x430E40` (sound environments) and
-    /// `0x44F4A0` (backgrounds): Halo 2's stored `interpolation speed` is a
-    /// time in seconds; nothing stored (`|v| < 1e-4`) is the two-second
-    /// default; a negative time is instant (`max(v, 0.001)`).
+    /// `halo2_tag_test` `0x4C0210`: the first centroid at the smallest
+    /// distance.
     #[test]
-    fn halo2_interpolation_speed_is_stored_as_seconds() {
-        use crate::sound::sound_environment_state::interpolation_seconds;
-        let seconds = |v: Option<f32>| interpolation_seconds(halo2_stored_seconds_as_speed(v));
-        assert!((seconds(Some(0.5)) - 0.5).abs() < 1e-6, "0.5 stored: half a second, not two");
-        assert!((seconds(Some(4.0)) - 4.0).abs() < 1e-5, "4 stored: four seconds, not a quarter");
-        assert_eq!(seconds(Some(0.0)), 2.0);
-        assert_eq!(seconds(Some(0.00005)), 2.0);
-        assert_eq!(seconds(None), 2.0);
-        assert_eq!(seconds(Some(f32::NAN)), 2.0);
-        assert!((seconds(Some(-1.0)) - 0.001).abs() < 1e-6);
-        // The room crossfade follows the same time.
-        assert!((transition_ms(halo2_stored_seconds_as_speed(Some(0.5))) - 500.0).abs() < 1e-3);
+    fn halo2_takes_the_first_nearest_centroid() {
+        let at = |x: f32| RealPoint3d { x, y: 0.0, z: 0.0 };
+        assert_eq!(halo2_nearest_centroid(at(1.0), &[at(9.0), at(2.0), at(0.0)]), Some(1), "a tie keeps the first");
+        assert_eq!(halo2_nearest_centroid(at(1.0), &[]), None);
     }
 
     fn background(name: &str, cutoff: f32) -> BackgroundSound {
@@ -2839,11 +2328,10 @@ mod tests {
         assert_eq!(ce_fraction_to_db(0.0), -100.0);
         assert_eq!(ce_fraction_to_db(0.123_45), -85.18, "truncated to whole millibels");
         assert_eq!(transition_ms(0.0), DEFAULT_TRANSITION_MS);
-        assert_eq!(transition_ms(speed_of_time(0.5)), 500.0);
+        assert_eq!(transition_ms(2.0), 500.0);
         assert_eq!(rebase(Some(2), 3, 4), Some(5));
         assert_eq!(rebase(Some(4), 3, 4), None, "past the palette");
-        assert_eq!(index_of(Some(-1)), None);
-        assert_eq!(index_of(Some(65535)), None);
+        assert_eq!(rebase(None, 3, 4), None);
         assert_eq!(byte_of(255), None);
     }
 
@@ -2961,49 +2449,11 @@ mod tests {
         assert_eq!(palettes(&plan.select(at, [15.0, 0.0, 0.0])), vec![(2, 0.0)], "{game:?}");
     }
 
-    /// A Reach `scenario` whose `acoustics palette` holds one row per
-    /// `(background sound, ambience cutoff)`.
-    fn reach_palette_tag(rows: &[(&str, f32)]) -> blam_tags::TagFile {
-        use blam_tags::{TagFile, TagReferenceData};
-        let path = blam_tags::test_kits::definitions_root().join("haloreach_mcc").join("scenario.json");
-        let mut tag = TagFile::new(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        for (i, (sound, cutoff)) in rows.iter().enumerate() {
-            let mut root = tag.root_mut();
-            {
-                let mut field = root.field_mut("acoustics palette").expect("a Reach scenario has an acoustics palette");
-                let mut block = field.as_block_mut().expect("the palette is a block");
-                block.add_element();
-            }
-            let reference = TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"lsnd"), (*sound).to_owned())) });
-            assert!(root.field_path_mut(&format!("acoustics palette[{i}]/ambience/background sound")).expect("a background sound").set(reference).is_ok());
-            assert!(root.field_path_mut(&format!("acoustics palette[{i}]/ambience/cutoff distance")).expect("an ambience cutoff").set(TagFieldData::Real(*cutoff)).is_ok());
-        }
-        tag
-    }
-
-    /// Reach 360 `scenario_resource_prepare_block_for_merge` `0x832E8B78`:
-    /// the sound scenery resource's palette (field type 4) maps each row to
-    /// the first scenario row equal field for field
-    /// (`tag_block_match_element_recursive`), else `NONE`, and appends
-    /// nothing; a resource with no rows keeps its indices.
-    #[test]
-    fn a_sound_scenery_palette_maps_onto_equal_scenario_rows() {
-        let scenario = reach_palette_tag(&[("sound\\a", 5.0), ("sound\\b", 5.0)]);
-        let mut plan = EnvironmentPlan { game: Some(GameId::HaloReach), ..Default::default() };
-        let (base, count) = append_acoustics_palette(&scenario.root(), &mut plan);
-        assert_eq!((base, count), (0, 2));
-        // An equal row, one differing only in its cutoff, one not present.
-        let resource = reach_palette_tag(&[("sound\\b", 5.0), ("sound\\b", 6.0), ("sound\\c", 5.0)]);
-        assert_eq!(map_palette(&resource.root(), &scenario.root(), base, count), vec![Some(1), None, None]);
-        let empty = reach_palette_tag(&[]);
-        assert_eq!(map_palette(&empty.root(), &scenario.root(), base, count), vec![Some(0), Some(1)]);
-    }
-
     #[test]
     fn halo3_ties_follow_the_games_quicksort() {
         // The listener in cluster 1 (palette 0) halfway between portal 0
         // (cluster 0, palette 2) and portal 1 (cluster 2, palette 1): both
-        // neighbours at 5. `qsort_4byte` over [0, 1, 2] with distances [0,
+        // neighbors at 5. `qsort_4byte` over [0, 1, 2] with distances [0,
         // 5, 5] moves the first greatest (palette 1) to the end: [0, 2, 1].
         let (mut plan, _) = row_bsp([Some(2), Some(0), Some(1)]);
         plan.backgrounds = vec![background("a", 30.0), background("b", 30.0), background("c", 30.0)];
@@ -3055,7 +2505,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cluster_fallback_reaches_neighbours_through_portals() {
+    fn the_cluster_fallback_reaches_neighbors_through_portals() {
         let (plan, _) = row_bsp([Some(0), Some(1), Some(2)]);
         // In cluster 1, 1.5 from portal 1's disc (x = 18.5): palette 2's
         // ambience (cutoff 30) is in reach, palette 0 (cutoff 3) at 8.5 is
@@ -3075,7 +2525,7 @@ mod tests {
         // Halo 3 selects both through `select`.
         let s = plan.select(ListenerCluster { resolved: true, bsp_cluster: Some((0, 1)) }, [18.5, 0.0, 0.0]);
         assert_eq!((s.ambiences.len(), s.reverbs.len(), s.secondary), (2, 1, Some(2)));
-        // A listener whose own palette is NONE still hears a neighbour.
+        // A listener whose own palette is NONE still hears a neighbor.
         let (plan, _) = row_bsp([None, Some(1), Some(1)]);
         let s = plan.cluster_attributes(0, 0, [9.0, 0.0, 0.0], AcousticKind::Ambience, 2);
         assert_eq!(s.iter().map(|s| (s.palette, s.distance)).collect::<Vec<_>>(), vec![(1, 1.0)]);
@@ -3251,43 +2701,5 @@ mod tests {
         // forward +y, up +z: the lateral axis up × forward is −x.
         assert_eq!(t.world([1.0, 1.0, 2.0]), [0.0, 3.0, 5.0]);
         assert_eq!(t.face(), SoundArc { center: [1.0, 2.0, 5.0], radius: 2.5 });
-    }
-
-    /// Kit (H4, H2AMP): a palette row whose `entry sound` / `exit sound`
-    /// names a `sound_combiner` reads as no cue sound and is noted, one note
-    /// a combiner reference; every other reference reads as itself.
-    #[test]
-    #[ignore = "needs the Halo 4 / H2AMP editing kits (BLAM_TEST_H4EK, BLAM_TEST_H2AEK)"]
-    fn kit_combiner_palette_cues_are_dropped_and_noted() {
-        use crate::tag_files::test_kits::{definitions_root, kit_source, tags_under};
-        use std::sync::Arc;
-        for game in [GameId::Halo4, GameId::Halo2Amp] {
-            let Some(source) = kit_source(game) else { continue };
-            let tags = BackendTags::new(Arc::new(source), game, &definitions_root());
-            let root = tags.tags().to_path_buf();
-            let mut combiners = 0usize;
-            for path in tags_under(&root, &root, "scenario") {
-                let Ok(tag) = tags.read_tag_shared("scenario", &path) else { continue };
-                for (index, row) in elements_of(&tag.root(), "acoustics palette").iter().enumerate() {
-                    let Some(ambience) = row.field("ambience").and_then(|f| f.as_struct()) else { continue };
-                    let mut expected = 0usize;
-                    for name in ["entry sound", "exit sound"] {
-                        let Some((group, reference)) = ambience.read_tag_ref_with_group(name).filter(|(_, p)| !p.is_empty()) else {
-                            assert_eq!(cue_sound_reference(&ambience, name), None);
-                            continue;
-                        };
-                        if &group.to_be_bytes() == b"scmb" {
-                            expected += 1;
-                            assert_eq!(cue_sound_reference(&ambience, name), None, "{path} row {index} {name}");
-                        } else {
-                            assert_eq!(cue_sound_reference(&ambience, name), Some(reference), "{path} row {index} {name}");
-                        }
-                    }
-                    assert_eq!(combiner_cue_notes(row, index).len(), expected, "{path} row {index}");
-                    combiners += expected;
-                }
-            }
-            eprintln!("{game:?}: {combiners} palette cue references name a sound_combiner");
-        }
     }
 }

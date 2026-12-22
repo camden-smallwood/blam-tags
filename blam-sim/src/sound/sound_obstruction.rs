@@ -12,7 +12,7 @@
 //! |---|---|---|
 //! | Ray obstruction | `0` clear; a forward hit alone `1 − f`; forward and reverse hits `clamp(1 − r − f, 0, 1)` (the share of the segment inside the wall) | H3 `halo3.dll` `0x18017D140` → `0x1801FD748` (mask `0x801`); ODST `atlas_tag_test` `0x1405773C0`; Reach `reach_tag_test` `0x14027A7F0`; Ares `game_sound_transmission.cpp` `compute_structure_obstruction` |
 //! | Exclusion | the source's disc distance `d` to the listener's nearest portal, `1 − 1/(1 + d/r)`; no portal: 1 | H3 `0x18015C88C` (nearest portal), `0x1801BE55C` (disc); ODST `0x140638DC0`; Reach `0x14012B180`; Ares `compute_sound_portal_propagation` |
-//! | Door occlusion | the maximum live door value over the doors between the listener's room and the source's | H3 `0x18017CDE4`, `0x18024A434`, `0x1800A35F8`; ODST `0x1405779E0`, Reach `0x14027AF50` (detour gate) |
+//! | Door occlusion | the maximum live door value over the doors between the listener's room and the source's | H3 `0x18017CDE4`, `0x18024A434`, `0x1800A35F8`; ODST `0x1405779E0` (Sapien `0x140423AA0` → `0x140697BA0`), Reach `0x14027AF50` (detour gate) |
 //!
 //! **Per title.**
 //!
@@ -55,9 +55,51 @@
 //!   `use huge transmission` source takes the BSP's cluster distances
 //!   instead ([`ObstructionWorld::h2_cluster_path_obstruction`]).
 //! - **Halo CE**: its own model, from the BSP's sound PAS bytes, the
-//!   cluster PVS and one camera → source ray that also meets scenery and
-//!   machines (see [`classic_obstruction_applies`] and
-//!   [`ObstructionWorld::obstruct_detail`]).
+//!   cluster PVS and one camera → source ray that also meets water and the
+//!   level's scenery and machines where they stand now.
+//!
+//! Which title does what is in [`SoundRules`]: `classic_obstruction`,
+//! `ray_obstruction`, `objects_block`, `room_propagation` and
+//! `shortens_by_source_radius`.
+//!
+//! **The classic engines.**
+//!
+//! - **Halo 2** (`halo2_tag_test`): `0x4337F0` builds an entry per bound
+//!   spatial source and `0x431790` → `0x4F0640` / `0x4EFE80` run every
+//!   manager update with no budget: a structure-only ray listener → source
+//!   on the collision BSP (`0x600830`); a forward miss is 0, a forward hit
+//!   with a reverse hit `clamp(1 − r − f, 0, 1)`, a reverse miss `1 − f` —
+//!   Halo 3's arithmetic. There is no same-cluster skip. A class flagged
+//!   `use huge transmission` (`0x40`) or a definition flagged `0x20` takes
+//!   the cluster path `1 − d/max(d + path, 0.001)` instead
+//!   ([`ObstructionWorld::h2_cluster_path_obstruction`], with the BSP's
+//!   cluster distances [`H2ClusterDistances`]: `audibility[0]`, else the
+//!   legacy `sound PAS data`); the caller holds the flags and picks the
+//!   path. Its per-cluster occlusion terms (entry +52/+56) were not traced:
+//!   no exclusion.
+//! - **Halo CE** (`haloce_mcc_tag_test` `0x879930`, called for the nearest
+//!   listener by `0x886950` every update, Sapien `0x40C310`; acoustics.md
+//!   "CE audibility", acoustic-dsp.md §1 CE row). Occlusion 0.6 and
+//!   obstruction 1 by default. With both clusters valid: the BSP's `sound
+//!   PAS data` byte for the pair (`0x891490`, Sapien `0x56C890`: a packed
+//!   triangle, index `j + i·(N − 1) − i(i + 1)/2 − 1` for `i < j`, 0 on the
+//!   diagonal) gives `pas = (byte & 127)·256/127`; below 256, a source
+//!   cluster in the listener cluster's PVS (`structure_bsp_get_cluster_pvs`
+//!   `0x8915D0`, the BSP's `cluster data`) sets occlusion 0.45 and casts one
+//!   ray camera → source (`collision_test_vector` `0x81EE60`, Sapien
+//!   `0x543C90`, flags `0xC0E1`); a miss clears both; whenever occlusion is
+//!   still non-zero, obstruction becomes `clamp(1.4·(1 − d/(pas + d)), 0,
+//!   1)` with `d` the listener distance (a NaN, `d = pas = 0`, gives 0). An
+//!   obstruction of exactly 1 refuses the sound ([`classic_refuses`]). The
+//!   flags `0xC0E1`: `0x1` front faces only (the BSP bits, `& 0x1F`, as
+//!   [`CollisionTestFlags`]), `0x20` structure, `0x40` media (the water
+//!   plane of the last cluster the ray entered, `0x81EE60` after the
+//!   structure walk), `0x80` objects, and object types `1 << (type + 8)`
+//!   (`0x81FCE0`, Sapien `0x5438F0`): `0x4000` scenery (6), `0x8000`
+//!   machine (7). The objects are tested at their nodes as they stand now,
+//!   so a closed door muffles and the same door standing open does not
+//!   ([`ObstructionWorld::set_object_colliders`]). Not modeled: the
+//!   `game_time > 1` guard (the preview is always past it).
 //!
 //! **Rooms.** Exclusion and door occlusion apply between different rooms
 //! only. A room is the active zone set's saved audibility room
@@ -111,32 +153,37 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use blam_tags::TagStruct;
 use blam_tags::game::GameId;
-use blam_tags::math::real_math::BoundingSphere;
+use blam_tags::math::real_math::{BoundingSphere, length, minus};
 use blam_tags::math::{RealPoint3d, RealVector3d};
 use blam_tags_definitions::runtime::TagReference;
 
-use crate::objects::object_placement::{ObjectKinds, ObjectType};
+use crate::objects::object_placement::{LevelObject, LevelObjects, ObjectIndex, ObjectKinds, ObjectOrigin, ObjectType};
 use crate::objects::objects::structure_contact_cluster;
 use crate::physics::bsp3d::{self, KdSupernode, SuperNodeChild, plane3d_distance};
 use crate::physics::collision_bsp::{Bsp3dNodes, CollisionBspModel, CollisionTestFlags};
-use crate::physics::collision_instanced_geometry::{InstanceCollision, InstancedGeometry, to_local};
-use crate::physics::collisions::{NO_CLUSTER, ObjectColliders, ObjectHit};
+use crate::physics::collision_instanced_geometry::{InstanceCollision, InstancedGeometry, segment_reaches_sphere, to_local};
+use crate::physics::collisions::{BspCollision, NO_CLUSTER, ObjectColliders, ObjectHit};
+use crate::scenario::level_media::LevelMedia;
+use crate::scenario::scenario::Placement;
 use crate::scenario::scenario_constants::BspIndex;
-use crate::scenario::scenario_lights::{elements_of, has_flag};
+use crate::scenario::scenario_pvs::ZoneSetPvs;
 use crate::scenario::scenario_zone_sets::BspSelection;
 use crate::scenario::scenario_zone_state::Level;
+use crate::sound::object_sounds::ObjectSounds;
+use crate::sound::sound_audibility::pair_index;
 use crate::sound::sound_environment_definitions::SoundPortal;
-use crate::sound::sound_world::RowEdit;
+use crate::sound::sound_rules::SoundRules;
+use crate::sound::structure_sound::{ReachInstanceMembership, ScenarioAcoustics, StructureSound};
 use crate::structures::cluster_partitions::{ObjectLocationRetry, object_stored_location};
 use crate::structures::structure_bsp_constants::ClusterReference;
 use crate::structures::structure_seams::SeamMap;
-use crate::structures::structures::StructureClusterInfo;
-use crate::tag_files::BackendTags;
-use crate::visibility::visibility_collection::{ClusterPvs, Portal};
+use crate::structures::structures::{StructureBspModel, StructureClusterInfo};
+use crate::tag_files::Tags;
+use crate::visibility::visibility_collection::{ClusterPvs, Portal, PortalGraph};
 
 #[path = "sound_doors_halo2.rs"]
 mod h2_doors;
@@ -195,11 +242,11 @@ pub struct ObstructionPolicy {
 pub struct ObstructionQuery {
     /// The source's radius, world units (Reach shortens the ray by it).
     pub source_radius: f32,
-    /// The source's ignored object ([`Level::objects`] index), which the
-    /// object query passes through (reach-dispatch.md: ignoring the panel
-    /// restores the structure-only result even with the wide mask). Halo
-    /// CE's ray does not take it (not traced).
-    pub ignore_object: Option<u32>,
+    /// The source's ignored object, which the object query passes through
+    /// (reach-dispatch.md: ignoring the panel restores the structure-only
+    /// result even with the wide mask). Halo CE's ray does not take it (not
+    /// traced).
+    pub ignore_object: Option<ObjectIndex>,
     /// The large-source ("huge transmission") branch (entry `+0x4D` in
     /// H3 `0x1800AD3A8` / ODST `0x14033D9C0`; Halo 2 entry `+71`,
     /// `0x4337F0`): the runtime source flag `0x2000`
@@ -252,9 +299,9 @@ pub enum ObstructionHitKind {
     /// Kind 3: an instanced geometry placement (`0x14041D780`: placement at
     /// hit `+60`, BSP at `+76`).
     Instance { bsp: BspIndex, placement: u16 },
-    /// Kind 4: a placed object ([`Level::objects`] index; `0x14041E330`).
-    /// The object's collision node is not reported by [`ObjectColliders`].
-    Object { object: u32 },
+    /// Kind 4: a placed object (`0x14041E330`). The object's collision node
+    /// is not reported by [`ObjectColliders`].
+    Object { object: ObjectIndex },
 }
 
 /// A ray's first hit: where along the segment (`0..=1`, listener → source)
@@ -310,7 +357,7 @@ pub struct InstanceIndexKey {
 pub struct InstanceIndexEntry {
     pub placement: u16,
     /// The BSP that owns the placement: a seam registration puts a
-    /// placement of one BSP into a neighbouring BSP's index.
+    /// placement of one BSP into a neighboring BSP's index.
     pub bsp: BspIndex,
     /// [`InstanceIndexEntry::NO_COLLISION`] and the other rejection bits.
     pub flags: u16,
@@ -676,15 +723,14 @@ pub struct RegistrationInstance {
     pub does_not_block_aoe: bool,
     /// `pathfinding policy` is `none` (`+124 == 2`).
     pub pathfinding_none: bool,
-    /// The definition has collision surfaces (definition `+80` non-zero).
-    pub has_collision: bool,
 }
 
 impl RegistrationInstance {
-    /// The entry flags `0x140140960` writes.
-    fn entry_flags(&self) -> u16 {
+    /// The entry flags `0x140140960` writes. `collides`: the definition has
+    /// collision surfaces (definition `+80` non-zero).
+    fn entry_flags(&self, collides: bool) -> u16 {
         let mut flags = 0;
-        if self.render_only || !self.has_collision {
+        if self.render_only || !collides {
             flags |= InstanceIndexEntry::NO_COLLISION;
         }
         if self.does_not_block_aoe {
@@ -724,6 +770,9 @@ pub struct InstanceRegistrationBsp<'a> {
     /// Its cluster portals, in block order.
     pub portals: &'a [Portal],
     pub tags: &'a InstanceRegistrationTags,
+    /// Per placement: its definition has collision surfaces (definition
+    /// `+80` non-zero). One past the end has none.
+    pub collides: &'a [bool],
 }
 
 /// Per axis lower and upper.
@@ -778,7 +827,7 @@ fn seam_cluster_references(seams: &SeamMap, bsp: BspIndex, cluster: u16, seam: u
 
 /// `0x1403620F0` with `0x14035E630`: whether a sphere touches a cluster
 /// portal. Off the plane by the radius or more, or no nearer the centroid
-/// than both radii: no. Else the centre is projected onto the plane and
+/// than both radii: no. Else the center is projected onto the plane and
 /// onto the two axes the normal's largest component leaves (in the order
 /// the native table `0x1415873A8` gives for its sign), and it touches
 /// unless some edge has it outside by more than `√(r² − d²)`.
@@ -1057,15 +1106,15 @@ impl Registration<'_, '_> {
     }
 }
 
-/// `0x140141130`: register placement `placement` of BSP `owner` into
-/// cluster `cluster` of `target`. Nothing when the target has no
+/// `0x140141130`: register the placement `entry` names, stored as
+/// `instance`, into cluster `cluster` of `target`. Nothing when the target has no
 /// supernodes or no traversal geometry entries (BSP `+148`), or the
 /// placement's bounds miss the cluster's. For the cluster, and each one
 /// traversal geometry adds after it: a count pass at size 0.2, ratio
 /// 0.333, repeated with size ×1.4 and ratio +0.1 while it reaches 32
 /// nodes, then the write pass. Every walk starts at supernode 0 with the
 /// first cluster's bounds as node bounds.
-fn register_placement(target: &InstanceRegistrationBsp<'_>, build: &mut IndexBuild, cluster: u16, through_seam: bool, instance: &RegistrationInstance, placement: u16, owner: BspIndex) {
+fn register_placement(target: &InstanceRegistrationBsp<'_>, build: &mut IndexBuild, cluster: u16, through_seam: bool, instance: &RegistrationInstance, entry: InstanceIndexEntry) {
     if target.super_nodes.is_empty() || target.tags.traversal_portals.is_empty() {
         return;
     }
@@ -1080,7 +1129,7 @@ fn register_placement(target: &InstanceRegistrationBsp<'_>, build: &mut IndexBui
         bounds,
         through_seam,
         instance: *instance,
-        entry: InstanceIndexEntry { placement, bsp: owner, flags: instance.entry_flags() },
+        entry,
         size: 0.2,
         ratio: 0.333,
         write: false,
@@ -1120,7 +1169,7 @@ fn register_placement(target: &InstanceRegistrationBsp<'_>, build: &mut IndexBui
 /// BSP's index with traversal geometry spreading it through the portals
 /// its sphere touches. Each index then gets
 /// `clamp(n + ⌊n/4⌋, 1, 32767)` hash slots for its `n` linked nodes and its
-/// supernodes' in-use masks. A seam neighbour not in `bsps` (one with a
+/// supernodes' in-use masks. A seam neighbor not in `bsps` (one with a
 /// saved hierarchy, or inactive) is not written.
 ///
 /// Not reproduced: the final traversal-geometry pass `0x140141A00`, which
@@ -1140,13 +1189,14 @@ pub fn build_reach_instance_indices(bsps: &[InstanceRegistrationBsp<'_>], seams:
             .collect();
         for (i, instance) in owner.tags.instances.iter().enumerate() {
             let Ok(placement) = u16::try_from(i) else { break };
+            let entry = InstanceIndexEntry { placement, bsp: owner.index, flags: instance.entry_flags(owner.collides.get(i).copied().unwrap_or(false)) };
             for (j, list) in lists.iter().enumerate() {
                 if list.binary_search(&placement).is_err() {
                     continue;
                 }
                 let Ok(cluster) = u16::try_from(j) else { break };
                 if let Some(build) = builds.get_mut(k) {
-                    register_placement(owner, build, cluster, false, instance, placement, owner.index);
+                    register_placement(owner, build, cluster, false, instance, entry);
                 }
                 let seam_indices = owner.clusters.get(j).map_or(&[][..], |c| c.seam_indices.as_slice());
                 for &seam in seam_indices {
@@ -1154,10 +1204,10 @@ pub fn build_reach_instance_indices(bsps: &[InstanceRegistrationBsp<'_>], seams:
                     if instance.seam_bits.get(seam >> 5).is_none_or(|w| w & (1u32 << (seam & 31)) == 0) {
                         continue;
                     }
-                    for neighbour in seam_cluster_references(seams, owner.index, cluster, seam) {
-                        let Some(t) = bsps.iter().position(|b| b.index == neighbour.bsp) else { continue };
+                    for neighbor in seam_cluster_references(seams, owner.index, cluster, seam) {
+                        let Some(t) = bsps.iter().position(|b| b.index == neighbor.bsp) else { continue };
                         if let (Some(target), Some(build)) = (bsps.get(t), builds.get_mut(t)) {
-                            register_placement(target, build, neighbour.cluster, true, instance, placement, owner.index);
+                            register_placement(target, build, neighbor.cluster, true, instance, entry);
                         }
                     }
                 }
@@ -1293,40 +1343,53 @@ pub fn reach_transmission_step(state: f32, target: f32, dt: f32, interp: f32, fi
 
 /// A door's live value from its quantized 16-bit word: Halo 3 maps the
 /// endpoints exactly (`word / 65535`, `0x1800A35F8`); Reach's mapped branch
-/// centres each code (`(word + 0.5) / 65536`, `0x1401F1C90`;
+/// centers each code (`(word + 0.5) / 65536`, `0x1401F1C90`;
 /// acoustic-dsp.md "Positive control").
 pub fn door_occlusion_from_word(game: GameId, word: u16) -> f32 {
+    if centers_door_codes(game) { (f32::from(word) + 0.5) / 65536.0 } else { f32::from(word) / 65535.0 }
+}
+
+/// Whether `game`'s 16-bit door word names a cell of the range, read back
+/// at its center (Reach on), rather than a point of it, end points included
+/// (Halo 3, ODST; no title before them has the word).
+fn centers_door_codes(game: GameId) -> bool {
     match game {
-        GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => (f32::from(word) + 0.5) / 65536.0,
-        _ => f32::from(word) / 65535.0,
+        GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => true,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => false,
     }
 }
 
 /// A door machine's live occlusion for its device `position` (`0` closed …
 /// `1` open) and its tag's `door occlusion bounds` `(lower, upper)`:
-/// `upper + (lower − upper)·position`, quantized into the title's 16-bit
-/// door word and read back as the source path reads it
-/// ([`door_occlusion_from_word`]).
+/// `upper + (lower − upper)·position`, clamped to `[0, 1]`, quantized into
+/// the title's 16-bit door word and read back as the source path reads it
+/// ([`door_occlusion_from_word`]). Every machine's own update does this, so
+/// a door that moves is heard at once.
 ///
-/// - Halo 3, ODST: machine update `0x1803A59F4` → `0x18015C2D8`, quantizer
-///   `0x1800A3554` (16 bits over `[0, 1]`: `⌊0.5 + v·65535⌋`); with bounds
-///   `0..0.6` positions 0, ¼, ½, 1 give words 39321, 29491, 19661, 0
-///   (h3-zone-doors.md "Moving door", verify_h3_door.py).
-/// - Reach (and, unverified, Halo 4 and H2AMP, which share its read-back):
-///   `reach_tag_test` `0x140DDD940` clamps the value to `[0, 1]` before
-///   `0x1401F3D20` posts it; the word's encoding runs on the sound thread
-///   and was not read, so `⌊v·65536⌋` (capped at 65535) is assumed — the
-///   inverse of the read-back `(word + 0.5)/65536` (`0x1401F1C90`), within
-///   one code either way.
+/// - Halo 3: machine update `0x1803A59F4` → `0x18015C2D8` (Sapien
+///   `0x1409B4050` → `0x14061CE30` → `0x140508340`, the bounds at
+///   +198h/+19Ch), quantizer `0x1800A3554` (16 bits over `[0, 1]`:
+///   `⌊0.5 + v·65535⌋`); with bounds `0..0.6` positions 0, ¼, ½, 1 give
+///   words 39321, 29491, 19661, 0 (h3-zone-doors.md "Moving door",
+///   verify_h3_door.py).
+/// - ODST: the same (Sapien `0x140A69F70`, bounds +1A8h/+1ACh, position
+///   +168h → `0x1406A46E0` → `0x140570040`). A deleted door leaves its
+///   portals open with occlusion 0 (`0x140A69860`).
+/// - Reach: `reach_tag_test` `0x140DDD940` (Sapien `0x1411337C0`, the value
+///   at `0x141133BBB`) clamps the value to `[0, 1]` before `0x1401F3D20`
+///   posts it (Sapien `0x1405A73B0`, `set_door_occlusion_message`). The
+///   word's encoding runs on the sound thread and was not read there: Halo
+///   4's stands for it, the inverse of the read-back `(word + 0.5)/65536`
+///   (`0x1401F1C90`), within one code either way.
+/// - Halo 4: Sapien `0x1412D7100`, posted by `0x1406253A0` and stored as
+///   `⌊v·65536⌋`, at most 65535 (`0x140627770`). H2AMP: Sapien
+///   `0x1412CC200`, `0x140623290`.
 pub fn door_occlusion_from_position(game: GameId, bounds: (f32, f32), position: f32) -> f32 {
     let position = if position.is_finite() { position } else { 0.0 };
     let (lower, upper) = (if bounds.0.is_finite() { bounds.0 } else { 0.0 }, if bounds.1.is_finite() { bounds.1 } else { 0.0 });
     let v = unit(upper + (lower - upper) * position);
-    let word = match game {
-        GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => (v * 65536.0).floor().min(65535.0) as u16,
-        _ => (0.5 + v * 65535.0).floor().min(65535.0) as u16,
-    };
-    door_occlusion_from_word(game, word)
+    let word = if centers_door_codes(game) { (v * 65536.0).floor() } else { (0.5 + v * 65535.0).floor() };
+    door_occlusion_from_word(game, word.min(65535.0) as u16)
 }
 
 /// Halo CE's occlusion before the cluster test (`haloce_mcc_tag_test`
@@ -1352,54 +1415,6 @@ pub fn classic_refuses(game: GameId, detail: &ObstructionDetail) -> bool {
     game == GameId::HaloCe && detail.obstruction == CE_DEFAULT_OBSTRUCTION
 }
 
-/// Whether `game` casts the structure ray (see the module table).
-pub fn ray_obstruction_applies(game: GameId) -> bool {
-    matches!(game, GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach) || classic_obstruction_applies(game)
-}
-
-/// Halo CE and Halo 2: the classic engines' obstruction, modelled here
-/// (read in IDA for this module).
-///
-/// - **Halo 2** (`halo2_tag_test`): yes. `0x4337F0` builds an entry per
-///   bound spatial source and `0x431790` → `0x4F0640` / `0x4EFE80` run
-///   every manager update with no budget: a structure-only ray listener →
-///   source on the collision BSP (`0x600830`); a forward miss is 0, a
-///   forward hit with a reverse hit `clamp(1 − r − f, 0, 1)`, a reverse
-///   miss `1 − f` — Halo 3's arithmetic. There is no same-cluster skip.
-///   A class flagged `use huge transmission` (`0x40`) or a definition
-///   flagged `0x20` takes the cluster path `1 − d/max(d + path, 0.001)`
-///   instead ([`ObstructionWorld::h2_cluster_path_obstruction`], with the
-///   BSP's cluster distances [`H2ClusterDistances`]: `audibility[0]`, else
-///   the legacy `sound PAS data`); the caller holds the flags and picks
-///   the path. Its per-cluster occlusion
-///   terms (entry +52/+56) were not traced: no exclusion.
-/// - **Halo CE** (`haloce_mcc_tag_test` `0x879930`, called for the nearest
-///   listener by `0x886950` every update; acoustics.md "CE audibility",
-///   acoustic-dsp.md §1 CE row): its own model. Occlusion 0.6 and
-///   obstruction 1 by default. With both clusters valid: the BSP's `sound
-///   PAS data` byte for the pair (`0x891490`, Sapien `0x56C890`: a packed
-///   triangle, index `j + i·(N − 1) − i(i + 1)/2 − 1` for `i < j`, 0 on the
-///   diagonal) gives `pas = (byte & 127)·256/127`; below 256, a source
-///   cluster in the listener cluster's PVS (`structure_bsp_get_cluster_pvs`
-///   `0x8915D0`, the BSP's `cluster data`) sets occlusion 0.45 and casts one
-///   ray camera → source (`collision_test_vector` `0x81EE60`, flags
-///   `0xC0E1`); a miss clears both; whenever occlusion is still non-zero,
-///   obstruction becomes `clamp(1.4·(1 − d/(pas + d)), 0, 1)` with `d` the
-///   listener distance (a NaN, `d = pas = 0`, gives 0). An obstruction of
-///   exactly 1 refuses the sound ([`classic_refuses`]). The flags `0xC0E1`:
-///   `0x1` front faces only (the BSP bits, `& 0x1F`, as
-///   [`CollisionTestFlags`]), `0x20` structure, `0x40` media (the cluster's
-///   fog plane, `0x81EE60` after the structure walk), `0x80` objects, and
-///   object types `1 << (type + 8)` (`0x81FCE0`): `0x4000` scenery (6),
-///   `0x8000` machine (7) — CE's doors block the ray as machines. Not
-///   modelled: the media plane (no fog planes are read), objects attached
-///   to a parent, animated machine collision (a machine that left rest is
-///   skipped, [`ObstructionWorld::set_machine_position`]), and the
-///   `game_time > 1` guard (the preview is always past it).
-pub fn classic_obstruction_applies(game: GameId) -> bool {
-    matches!(game, GameId::Halo2 | GameId::HaloCe)
-}
-
 /// The large-source formula (H3 `0x18017D140` step 2, research_w9 §1):
 /// `direct` the listener → source distance, `path` the room distance,
 /// `hit` whether the forward ray hit. `s = 1 − direct / max(direct + path,
@@ -1410,26 +1425,16 @@ pub fn large_source_formula(direct: f32, path: f32, hit: bool) -> f32 {
     if s.is_nan() || s < 0.1 { 0.0 } else { s - 0.1 }
 }
 
-/// Whether `game` computes portal exclusion and door occlusion.
-pub fn room_propagation_applies(game: GameId) -> bool {
-    matches!(game, GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp)
-}
-
-/// Whether `game` shortens the ray by the source's radius (Reach,
-/// later-collision.md).
-pub fn shortens_by_source_radius(game: GameId) -> bool {
-    game == GameId::HaloReach
-}
-
-/// One active BSP as the obstruction queries need it.
+/// One active BSP as the obstruction queries need it. The large parts are
+/// the level's own, shared.
 #[derive(Debug, Clone)]
 pub struct ObstructionBsp {
     pub index: BspIndex,
-    /// The structure collision (no instances: mask `0x801` has no
-    /// instanced-geometry bit).
-    pub structure: CollisionBspModel,
-    /// Per collision leaf, its cluster ([`NO_CLUSTER`] for none).
-    pub leaf_clusters: Vec<u16>,
+    /// The BSP's collision: its structure (mask `0x801` meets nothing else),
+    /// each leaf's cluster ([`NO_CLUSTER`] for none), and its instanced
+    /// geometry, which only Reach's wide mask meets. The instances are in
+    /// placement order.
+    pub collision: Arc<BspCollision>,
     pub portals: Vec<SoundPortal>,
     /// Per cluster, indices into [`Self::portals`].
     pub cluster_portals: Vec<Vec<u16>>,
@@ -1438,29 +1443,24 @@ pub struct ObstructionBsp {
     pub sound_clusters: Vec<i32>,
     /// Halo CE: the BSP's `sound PAS data`, one byte per unordered cluster
     /// pair (`N(N − 1)/2` bytes); `None` when not read or of another size.
-    pub sound_pas: Option<Vec<u8>>,
+    pub sound_pas: Option<Arc<[u8]>>,
     /// Halo CE (and Halo 2): the BSP's own PVS (`cluster data`).
     pub pvs: Option<ClusterPvs>,
-    /// Halo 2: the BSP's cluster-to-cluster distance source as
-    /// `structure_audibility.cpp` picks it ([`H2ClusterDistances`]);
-    /// `None` when not read (other titles) or when the BSP has neither.
-    pub h2_cluster_distances: Option<H2ClusterDistances>,
-    /// Reach: the BSP's instanced geometry collision (the level's
-    /// [`crate::physics::collisions::BspCollision::instances`]), which only
-    /// the wide mask meets; empty for the other titles. `instances` must be
-    /// in placement order (as [`InstancedGeometry::from_structure_bsp`]
-    /// builds it).
-    pub instances: InstancedGeometry,
-    /// Reach: which of [`Self::instances`] are registered for the wide ray
+    /// The BSP's cluster-to-cluster distances: Halo 2's source as
+    /// `structure_audibility.cpp` picks it, Halo 3's and ODST's
+    /// `audibility[0]` ([`H2ClusterDistances`]); `None` when not read (other
+    /// titles) or when the BSP has neither.
+    pub h2_cluster_distances: Option<Arc<H2ClusterDistances>>,
+    /// Reach: which of the BSP's instances are registered for the wide ray
     /// ([`InstanceIndex`]); a host replaces it live through
     /// [`ObstructionWorld::set_instance_membership`].
-    pub instance_index: InstanceIndex,
+    pub instance_index: Arc<InstanceIndex>,
 }
 
 impl ObstructionBsp {
     /// Placement `placement`'s collision, if it has one.
     pub fn instance(&self, placement: u16) -> Option<&InstanceCollision> {
-        let list = &self.instances.instances;
+        let list = &self.collision.instances.instances;
         match list.binary_search_by_key(&placement, |i| i.instance) {
             Ok(i) => list.get(i),
             Err(_) => list.iter().find(|i| i.instance == placement),
@@ -1474,20 +1474,19 @@ impl ObstructionBsp {
 
     /// Halo CE's sound PAS byte between clusters `a` and `b`
     /// (`haloce_mcc_tag_test` `0x891490`, Sapien `0x56C890`): 0 for one
-    /// cluster; for `i = min`, `j = max` the byte at `j + i·(N − 1) −
-    /// i(i + 1)/2 − 1`. `None` without PAS bytes or for a cluster out of
-    /// range (the game asserts there).
+    /// cluster. `None` without PAS bytes or for a cluster out of range (the
+    /// game asserts there).
     pub fn sound_pas_byte(&self, a: u16, b: u16) -> Option<u8> {
         let pas = self.sound_pas.as_ref()?;
         let n = self.cluster_count();
-        let (i, j) = (usize::from(a.min(b)), usize::from(a.max(b)));
-        if j >= n || pas.len() != n * (n - 1) / 2 {
+        let (a, b) = (usize::from(a), usize::from(b));
+        if a.max(b) >= n || pas.len() != n * (n - 1) / 2 {
             return None;
         }
-        if i == j {
+        if a == b {
             return Some(0);
         }
-        pas.get(j + i * (n - 1) - i * (i + 1) / 2 - 1).copied()
+        pas.get(pair_index(n, a, b)?).copied()
     }
 
     /// Halo 2's distance between clusters `a` and `b`, world units
@@ -1498,9 +1497,11 @@ impl ObstructionBsp {
     }
 }
 
-/// Halo 2's cluster-to-cluster distance for one BSP, as
+/// The cluster-to-cluster distance of one BSP, as Halo 2's
 /// `structure_audibility.cpp` reads it (`halo2_tag_test` `0x52BA50`,
-/// acoustic-dsp.md "Resolve the zone", H2 row).
+/// acoustic-dsp.md "Resolve the zone", H2 row). Halo 3 and ODST keep the
+/// same `audibility[0]` codes and decode them the same way
+/// ([`crate::sound::sound_loops_halo3`]).
 ///
 /// **Selection** (`0x52BA50`): one cluster is distance 0; otherwise a BSP
 /// whose `audibility` block has any element uses element 0 (and only it: a
@@ -1522,7 +1523,7 @@ impl ObstructionBsp {
 /// transmission's `use huge transmission` path
 /// ([`ObstructionWorld::h2_cluster_path_obstruction`], `0x4EFE80`); the
 /// sound environment / ambience cluster palette choice (`0x44CD70`,
-/// `0x44D9E0`, `0x44E670`: the distance to each portal-neighbour cluster
+/// `0x44D9E0`, `0x44E670`: the distance to each portal-neighbor cluster
 /// plus the portal distance); a cluster mask of clusters within 256 of four
 /// listeners (`0x44F550`); and the AI's hearing (`event_handling.cpp`
 /// `0xA717C0`: clusters within 40; `0xAA2B30`). `elongation` stores no
@@ -1544,12 +1545,12 @@ impl H2ClusterDistances {
     /// order; `Err` (saying what is missing) when the BSP has no
     /// `audibility` element and no `sound PAS data` bytes.
     pub fn read(root: &TagStruct<'_>) -> Result<Self, String> {
-        let cluster_count = elements_of(root, "clusters").len();
-        let row0 = elements_of(root, "audibility").into_iter().next().map(|row| {
+        let cluster_count = root.elements("clusters").len();
+        let row0 = root.elements("audibility").into_iter().next().map(|row| {
             let bounds = row.read_real_bounds("cluster distance bounds");
             // `char_integer`: the stored byte, read unsigned (`v as u8` keeps
             // the low byte of a sign-extended value).
-            let codes = elements_of(&row, "cluster distances").iter().map(|e| e.read_int_any("encoded data").unwrap_or(0) as u8).collect();
+            let codes = row.elements("cluster distances").iter().map(|e| e.read_int_any("encoded data").unwrap_or(0) as u8).collect();
             ((bounds.lower, bounds.upper), codes)
         });
         Self::select(cluster_count, row0, root.field("sound PAS data").and_then(|f| f.as_data()))
@@ -1584,13 +1585,6 @@ impl H2ClusterDistances {
         }
     }
 
-    /// The packed index of the unordered pair `(a, b)`, `a ≠ b`, both below
-    /// `n` (`0x52B330`).
-    fn index(n: usize, a: usize, b: usize) -> usize {
-        let (i, j) = (a.min(b), a.max(b));
-        j + i * (n - 1) - i * (i + 1) / 2 - 1
-    }
-
     /// The distance between clusters `a` and `b`, world units: 0 for one
     /// cluster; `None` for a cluster out of range or a pair past the stored
     /// bytes (the game asserts on both).
@@ -1603,7 +1597,7 @@ impl H2ClusterDistances {
         if a == b {
             return Some(0.0);
         }
-        let index = Self::index(n, a, b);
+        let index = pair_index(n, a, b)?;
         Some(match self {
             Self::Audibility { bounds: (lo, hi), codes, .. } => match *codes.get(index)? {
                 0 => 0.0,
@@ -1624,8 +1618,8 @@ impl H2ClusterDistances {
 pub struct DoorDevice {
     /// The placement's `object id / unique id`.
     pub unique_id: u32,
-    /// The created object answering it ([`Level::objects`] index), if any.
-    pub created: Option<u32>,
+    /// The machine answering it, if any.
+    pub created: Option<ObjectIndex>,
     pub bsp: BspIndex,
     /// `first game portal index .. + game portal count`.
     pub game_portals: Range<u16>,
@@ -1634,7 +1628,9 @@ pub struct DoorDevice {
 }
 
 /// A zone set's saved audibility row, as stored (`game_audibility_block`;
-/// field names from the H3/ODST/Reach/H4 definitions).
+/// field names from the H3/ODST/Reach/H4 definitions), or one BSP's own
+/// (`structure_bsp_audibility_block`, Halo 3 and ODST), the same record
+/// with clusters in place of rooms. Without rooms it is no row.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AudibilityRow {
     /// `room count`.
@@ -1660,16 +1656,37 @@ pub struct AudibilityRow {
 }
 
 impl AudibilityRow {
-    /// Read from a `zone set audibility` element.
+    /// Read from an element of the scenario's `zone set audibility`, or of a
+    /// structure BSP's `audibility`. A BSP's element has no maps between
+    /// rooms and clusters, and does not store how many clusters it covers:
+    /// that follows from the number of its pairs.
     pub fn read(row: &TagStruct<'_>) -> Self {
-        let ints = |block: &str, field: &str| elements_of(row, block).iter().map(|e| e.read_int_any(field).unwrap_or(0)).collect::<Vec<i128>>();
+        let ints = |block: &str, field: &str| row.elements(block).iter().map(|e| e.read_int_any(field).unwrap_or(0)).collect::<Vec<i128>>();
         let spans = |block: &str, first: &str, count: &str| {
-            elements_of(row, block).iter().map(|e| (e.read_int_any(first).unwrap_or(-1) as i32, e.read_int_any(count).unwrap_or(0) as i32)).collect::<Vec<(i32, i32)>>()
+            row.elements(block).iter().map(|e| (e.read_int_any(first).unwrap_or(-1) as i32, e.read_int_any(count).unwrap_or(0) as i32)).collect::<Vec<(i32, i32)>>()
         };
+        let door_count = row.read_int_any("door portal count").map_or(0, |v| v.max(0) as usize);
+        if row.field("cluster distances").is_some() {
+            let bounds = row.read_real_bounds("cluster distance bounds");
+            let distances: Vec<u8> = ints("cluster distances", "encoded data").into_iter().map(|v| v as u8).collect();
+            let mut clusters = 1;
+            while clusters * (clusters - 1) / 2 < distances.len() {
+                clusters += 1;
+            }
+            return AudibilityRow {
+                room_count: clusters,
+                door_count,
+                distance_bounds: (bounds.lower, bounds.upper),
+                distances,
+                door_pas: ints("encoded door pas", "encoded data").into_iter().map(|v| v as u32).collect(),
+                room_door_pas: ints("cluster door portal encoded pas", "encoded data").into_iter().map(|v| v as u32).collect(),
+                ..AudibilityRow::default()
+            };
+        }
         let bounds = row.read_real_bounds("room distance bounds");
         AudibilityRow {
             room_count: row.read_int_any("room count").map_or(0, |v| v.max(0) as usize),
-            door_count: row.read_int_any("door portal count").map_or(0, |v| v.max(0) as usize),
+            door_count,
             distance_bounds: (bounds.lower, bounds.upper),
             distances: ints("room distances", "encoded data").into_iter().map(|v| v as u8).collect(),
             door_pas: ints("encoded door pas", "encoded data").into_iter().map(|v| v as u32).collect(),
@@ -1680,19 +1697,16 @@ impl AudibilityRow {
         }
     }
 
-    /// The stored code between rooms `a` and `b` (acoustic-dsp.md: `i·N −
-    /// i(i + 1)/2 + j − i − 1` for `i < j`; the diagonal is 0 and not
+    /// The stored code between rooms `a` and `b` (the diagonal is 0 and not
     /// stored).
     pub fn code(&self, a: usize, b: usize) -> Option<u8> {
-        let n = self.room_count;
-        let (i, j) = (a.min(b), a.max(b));
-        if j >= n {
+        if a.max(b) >= self.room_count {
             return None;
         }
-        if i == j {
+        if a == b {
             return Some(0);
         }
-        self.distances.get(i * n - i * (i + 1) / 2 + j - i - 1).copied()
+        self.distances.get(pair_index(self.room_count, a, b)?).copied()
     }
 
     /// The distance between rooms `a` and `b`: code 0 → 0, 255 → 256 (a
@@ -1798,7 +1812,7 @@ struct CacheKey {
     source: [u32; 3],
     radius: u32,
     policy: ObstructionPolicy,
-    ignore: Option<u32>,
+    ignore: Option<ObjectIndex>,
     huge_transmission: bool,
     ignore_position: bool,
     source_cluster: Option<ClusterReference>,
@@ -1811,14 +1825,11 @@ struct CacheKey {
 struct LiveState {
     /// Door values by (BSP, game portal).
     doors: HashMap<(BspIndex, u16), f32>,
-    /// Halo CE: machines ([`Level::objects`] indices) away from rest, whose
-    /// at-rest collision the ray skips.
-    moved_objects: HashSet<u32>,
     policy: ObstructionPolicy,
-    /// The host's live object colliders, replacing
-    /// [`ObstructionWorld::objects`] once set (`Some(None)`: none).
-    objects: Option<Option<Arc<dyn ObjectColliders>>>,
-    /// Bumped on every object pose or collider change.
+    /// The placed objects at their pose now
+    /// ([`ObstructionWorld::set_object_colliders`]); `None`: none.
+    objects: Option<Arc<dyn ObjectColliders>>,
+    /// Bumped with every other value of `objects`.
     objects_generation: u64,
     /// Live instance registrations replacing a BSP's
     /// [`ObstructionBsp::instance_index`].
@@ -1832,7 +1843,6 @@ struct LiveState {
 #[derive(Debug, Default)]
 struct Snapshot {
     doors: HashMap<(BspIndex, u16), f32>,
-    moved: HashSet<u32>,
     policy: ObstructionPolicy,
     objects: Option<Arc<dyn ObjectColliders>>,
     membership: HashMap<BspIndex, Arc<InstanceIndex>>,
@@ -1840,7 +1850,7 @@ struct Snapshot {
 
 impl Snapshot {
     fn index<'a>(&'a self, b: &'a ObstructionBsp) -> &'a InstanceIndex {
-        self.membership.get(&b.index).map_or(&b.instance_index, |i| &**i)
+        self.membership.get(&b.index).unwrap_or(&b.instance_index)
     }
 }
 
@@ -1852,28 +1862,187 @@ pub(super) struct H2DoorState {
 }
 
 impl H2DoorState {
-    pub(super) fn remove_level_objects(&mut self, removed: &[u32]) {
+    pub(super) fn remove_level_objects(&mut self, removed: &[ObjectIndex]) {
         for locations in self.locations.values_mut() {
-            locations.remove_level_objects(removed);
+            locations.retain_level_objects(|object| !removed.contains(&object));
         }
     }
 
-    pub(super) fn remap_level_objects(&mut self, old: &ObstructionWorld, new: &ObstructionWorld, edits: &[RowEdit]) {
-        let remap = h2_doors::surviving_machines(&old.h2_door_machines, &new.h2_door_machines, edits);
+    /// Follow an edit of the level: a machine that `new` still has as `old`
+    /// had it keeps its game portals, one that was deleted or replaced loses
+    /// them, and one that was added has none.
+    pub(super) fn remap_level_objects(&mut self, old: &ObstructionWorld, new: &ObstructionWorld) {
         for locations in self.locations.values_mut() {
-            locations.remap_level_objects(&remap);
+            locations.retain_level_objects(|object| h2_doors::machine_survives(object, &old.h2_door_machines, &new.h2_door_machines));
         }
     }
 
     /// Classic H2 `0x44C530`: the listener's front PAS side selects the
     /// portal's back cluster, and vice versa. Unknown or unmapped falls
     /// through to the object's root location.
-    pub(super) fn source_cluster(&self, world: &ObstructionWorld, object: u32, listener: ClusterReference) -> Option<ClusterReference> {
+    pub(super) fn source_cluster(&self, world: &ObstructionWorld, object: ObjectIndex, listener: ClusterReference) -> Option<ClusterReference> {
         let (portal, side) = self.locations.get(&listener.bsp)?.source_side(object, usize::from(listener.cluster))?;
         let portal = world.bsp(listener.bsp)?.portals.get(usize::from(portal))?;
         let cluster = [portal.back, portal.front][side];
         (cluster != NO_CLUSTER).then_some(ClusterReference { bsp: listener.bsp, cluster })
     }
+}
+
+/// One active BSP's part of [`WorldInputs`].
+struct BspInputs {
+    index: BspIndex,
+    reference: Option<TagReference>,
+    collision: Arc<BspCollision>,
+    sound: Arc<StructureSound>,
+    /// Reach, where the instance index is built: the form its clusters'
+    /// instance buckets are in. Compared only, so not held.
+    clusters: Option<Weak<StructureBspModel>>,
+}
+
+/// What a world was built from: the same parts again give the same world
+/// ([`ObstructionWorld::read`]).
+struct WorldInputs {
+    game: GameId,
+    selection: BspSelection,
+    /// How many BSPs the scenario references
+    /// ([`crate::sound::sound_loops_halo3::read_cluster_distances`]).
+    scenario_bsps: usize,
+    bsps: Vec<BspInputs>,
+    portals: Arc<PortalGraph>,
+    seams: Arc<SeamMap>,
+    acoustics: Arc<ScenarioAcoustics>,
+    /// The active zone set's: its game portals and their machines.
+    pvs: Option<Arc<ZoneSetPvs>>,
+    /// Halo CE: the water planes its ray meets.
+    media: Option<Arc<LevelMedia>>,
+    /// Per [`ObstructionWorld::devices`] row, the machine's position at
+    /// rest.
+    doors_at_rest: Vec<f32>,
+}
+
+impl WorldInputs {
+    fn of(level: &Level, doors_at_rest: Vec<f32>) -> Self {
+        let scenario = &level.scenario;
+        let bsps = level
+            .bsps
+            .iter()
+            .map(|b| {
+                let parts = &b.structure.parts;
+                let built = matches!(parts.sound.instances, Some(ReachInstanceMembership::Registration(_)));
+                BspInputs {
+                    index: b.index,
+                    reference: scenario.bsps.get(usize::from(b.index)).and_then(|s| s.structure.clone()),
+                    collision: level.collision.bsp(b.index).unwrap_or(&parts.collision).clone(),
+                    sound: parts.sound.clone(),
+                    clusters: built.then(|| Arc::downgrade(&b.structure)),
+                }
+            })
+            .collect();
+        WorldInputs {
+            game: scenario.game,
+            selection: level.selection,
+            scenario_bsps: scenario.bsps.len(),
+            bsps,
+            portals: level.portals.clone(),
+            seams: level.seams.clone(),
+            acoustics: scenario.acoustics.clone(),
+            pvs: active_zone_set_pvs(level).cloned(),
+            media: (scenario.game == GameId::HaloCe).then(|| level.media.clone()),
+            doors_at_rest,
+        }
+    }
+
+    /// Whether both are the same parts, by identity.
+    fn same(&self, other: &Self) -> bool {
+        fn both<T>(a: &Option<T>, b: &Option<T>, same: impl Fn(&T, &T) -> bool) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => same(a, b),
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => false,
+            }
+        }
+        self.game == other.game
+            && self.selection == other.selection
+            && self.scenario_bsps == other.scenario_bsps
+            && self.bsps.len() == other.bsps.len()
+            && self.bsps.iter().zip(&other.bsps).all(|(a, b)| {
+                a.index == b.index && a.reference == b.reference && Arc::ptr_eq(&a.collision, &b.collision) && Arc::ptr_eq(&a.sound, &b.sound) && both(&a.clusters, &b.clusters, Weak::ptr_eq)
+            })
+            && Arc::ptr_eq(&self.portals, &other.portals)
+            && Arc::ptr_eq(&self.seams, &other.seams)
+            && Arc::ptr_eq(&self.acoustics, &other.acoustics)
+            && both(&self.pvs, &other.pvs, Arc::ptr_eq)
+            && both(&self.media, &other.media, Arc::ptr_eq)
+            && self.doors_at_rest == other.doors_at_rest
+    }
+}
+
+impl std::fmt::Debug for WorldInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorldInputs").field("game", &self.game).field("selection", &self.selection).finish_non_exhaustive()
+    }
+}
+
+/// The active zone set's PVS, whose game portals its door machines drive;
+/// `None` for a single BSP. The door list is read through the zone set's
+/// PVS index (h3-audibility.md: Sapien `0x1406EB510`), not its audibility
+/// index.
+pub(super) fn active_zone_set_pvs(level: &Level) -> Option<&Arc<ZoneSetPvs>> {
+    let BspSelection::ZoneSet(set) = level.selection else { return None };
+    let index = level.scenario.zone_sets.get(usize::from(set))?.pvs_index?;
+    level.scenario.zone_set_pvs.get(usize::from(index))
+}
+
+/// The placed machines that exist, in creation order, each with its
+/// placement. One that was deleted keeps its row, and answers for nothing.
+fn placed_machines<'a>(level: &'a Level, objects: &'a LevelObjects) -> impl Iterator<Item = (ObjectIndex, &'a LevelObject, &'a Placement)> {
+    objects.iter().filter_map(move |(index, object)| {
+        let ObjectOrigin::Placed { created, placement } = object.origin else { return None };
+        if object.kind != ObjectType::Machine || level.objects.get(created as usize).is_none_or(|o| o.gone) {
+            return None;
+        }
+        let placement: &'a Placement = level.scenario.placements.get(placement as usize)?;
+        (!placement.gone).then_some((index, object, placement))
+    })
+}
+
+/// Halo 3 on: the active zone set's door machines with their tags' `door
+/// occlusion bounds`, and each one's position at rest. An association no
+/// machine answers is left out: nothing writes its slots (they read 0, H3
+/// reset `0x1803A56AC`).
+fn door_devices(level: &Level, objects: &LevelObjects, tags: &Tags, notes: &mut Vec<String>) -> (Vec<DoorDevice>, Vec<f32>) {
+    let (mut devices, mut at_rest) = (Vec::new(), Vec::new());
+    let Some(pvs) = active_zone_set_pvs(level) else { return (devices, at_rest) };
+    // The first machine created with an identifier answers it.
+    let mut machines: HashMap<u32, (ObjectIndex, &LevelObject, &Placement)> = HashMap::new();
+    for machine in placed_machines(level, objects) {
+        machines.entry(machine.2.unique_id).or_insert(machine);
+    }
+    let mut bounds_by_definition: HashMap<&TagReference, Option<(f32, f32)>> = HashMap::new();
+    for (bsp, map) in pvs.device_maps.iter().enumerate() {
+        let Ok(bsp) = BspIndex::try_from(bsp) else { break };
+        if !level.active.contains(bsp) {
+            continue;
+        }
+        for &(unique_id, first, count) in &map.associations {
+            let (Ok(first), Ok(count)) = (u16::try_from(first), u16::try_from(count)) else { continue };
+            // The identifier's bits as the placement stores them.
+            let unique_id = unique_id as u32;
+            let Some(&(object, row, placement)) = machines.get(&unique_id) else { continue };
+            let Some(definition) = placement.definition.as_ref() else { continue };
+            let bounds = *bounds_by_definition.entry(definition).or_insert_with(|| match tags.runtime::<ObjectSounds>(definition, &()) {
+                Ok(sounds) => Some(sounds.door_occlusion.unwrap_or_default()),
+                Err(why) => {
+                    notes.push(format!("InputUnavailable: machine {}: {why}; its door occlusion is not driven", definition.path));
+                    None
+                }
+            });
+            let Some(occlusion_bounds) = bounds else { continue };
+            devices.push(DoorDevice { unique_id, created: Some(object), bsp, game_portals: first..first.saturating_add(count), occlusion_bounds });
+            at_rest.push(row.device.as_ref().map_or(0.0, |device| device.position));
+        }
+    }
+    (devices, at_rest)
 }
 
 /// A level's obstruction geometry, built once per prepared level
@@ -1896,18 +2065,17 @@ pub struct ObstructionWorld {
     /// ([`Self::set_machine_position`]).
     pub devices: Vec<DoorDevice>,
     h2_doors: H2DoorState,
-    h2_door_machines: HashMap<u32, H2DoorMachine>,
+    h2_door_machines: HashMap<ObjectIndex, H2DoorMachine>,
     pub(super) classic_active_structures: Vec<(BspIndex, Option<TagReference>)>,
     /// Per BSP, its `game portal to portal map` length: Reach's game portals
     /// at or past it are occluding portals with no door slot, which read
     /// fully occluded (`reach_tag_test` `0x1401EFBB0` → `0x1401F1C90`
     /// returns 1 for slot NONE).
     pub game_portal_counts: HashMap<BspIndex, usize>,
-    /// Halo CE: the level's scenery and machines for the obstruction ray
-    /// (`0xC0E1`'s object bits); `None`: structure only.
-    pub objects: Option<Arc<dyn ObjectColliders>>,
     /// What could not be built (each led by a [`crate::sound::sound_commands::SilenceReason`] label).
     pub notes: Vec<String>,
+    /// `None` for a world a host built itself.
+    inputs: Option<WorldInputs>,
     live: Mutex<LiveState>,
 }
 
@@ -1925,44 +2093,33 @@ impl ObstructionWorld {
             h2_door_machines: HashMap::new(),
             classic_active_structures: Vec::new(),
             game_portal_counts: HashMap::new(),
-            objects: None,
             notes: Vec::new(),
+            inputs: None,
             live: Mutex::new(LiveState::default()),
         }
     }
 
-    /// Give the Halo CE ray the level's placed objects, their hits naming
-    /// [`Level::objects`] indices. [`crate::physics::collision_models::ObjectCollision`]
-    /// implements the trait but reads the `model` → `collision model` chain
-    /// of Halo 2 on; CE's objects name their `collision model` directly
-    /// (see `collision_models_halo1`), so a CE provider is still to be
-    /// built. Without one the CE ray meets the structure only. Clears the
-    /// cache.
-    pub fn set_objects(&mut self, objects: Arc<dyn ObjectColliders>) {
-        self.objects = Some(objects);
-        self.objects_moved();
-    }
-
-    /// Replace the placed objects' colliders on a shared world (the world
-    /// lives in an `Arc` once planned): Halo CE's ray and Reach's wide mask
-    /// meet these from now on (`None`: no objects). Counts as a pose change
-    /// ([`Self::objects_moved`]).
+    /// The placed objects as they stand now, on a shared world (the world
+    /// lives in an `Arc` once planned): Halo CE's ray meets the scenery and
+    /// machines among them, Reach's wide mask scenery, machines and giants;
+    /// no other title's ray meets an object. `None`: only the structure
+    /// blocks. An object that takes another pose, a door that opens, comes
+    /// as other colliders, and every cached pair is worked out again. The
+    /// colliders the world already has change nothing, so a host may hand
+    /// them in at every step.
     pub fn set_object_colliders(&self, objects: Option<Arc<dyn ObjectColliders>>) {
-        if let Ok(mut live) = self.live.lock() {
-            live.objects = Some(objects);
-            live.objects_generation = live.objects_generation.wrapping_add(1);
-            live.cache.clear();
+        let Ok(mut live) = self.live.lock() else { return };
+        let unchanged = match (&live.objects, &objects) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        };
+        if unchanged {
+            return;
         }
-    }
-
-    /// The objects the colliders answer for moved (a new pose, an animated
-    /// machine): cached results that could have met them are dropped
-    /// (reach-dispatch.md: the cache is keyed by object pose).
-    pub fn objects_moved(&self) {
-        if let Ok(mut live) = self.live.lock() {
-            live.objects_generation = live.objects_generation.wrapping_add(1);
-            live.cache.clear();
-        }
+        live.objects = objects;
+        live.objects_generation = live.objects_generation.wrapping_add(1);
+        live.cache.clear();
     }
 
     /// Set Reach's obstruction switches ([`ObstructionPolicy`]; the console
@@ -2001,7 +2158,7 @@ impl ObstructionWorld {
         {
             return Some(index.clone());
         }
-        self.bsp(bsp).map(|b| Arc::new(b.instance_index.clone()))
+        self.bsp(bsp).map(|b| b.instance_index.clone())
     }
 
     /// A world over `bsps` (tests and hosts that build their own).
@@ -2010,79 +2167,17 @@ impl ObstructionWorld {
         ObstructionWorld { bsps, ..ObstructionWorld::empty() }
     }
 
-    /// Build from the level's active BSPs: their structure collision, leaf
-    /// clusters, portals and seams. No `acoustics sound cluster index` (see
-    /// [`Self::read`]).
-    pub fn new(level: &Level) -> Self {
-        let mut world = ObstructionWorld::empty();
-        for b in &level.bsps {
-            if !level.active.contains(b.index) {
-                continue;
-            }
-            let Some(collision) = level.collision.bsp(b.index) else {
-                world.notes.push(format!("InputUnavailable: BSP {}: no collision; its sounds are not obstructed", b.index));
-                continue;
-            };
-            let (portals, cluster_portals) = match level.portals.bsp(b.index) {
-                Some(graph) => (
-                    graph
-                        .portals
-                        .iter()
-                        .map(|p| SoundPortal {
-                            back: p.back,
-                            front: p.front,
-                            centroid: [p.centroid.x, p.centroid.y, p.centroid.z],
-                            normal: [p.plane.i, p.plane.j, p.plane.k],
-                            radius: p.radius,
-                            blocks_sound: p.flags.no_way,
-                        })
-                        .collect(),
-                    graph.clusters.iter().map(|c| c.portals.clone()).collect(),
-                ),
-                None => {
-                    world.notes.push(format!("InputUnavailable: BSP {}: no portal graph; its sources take full exclusion across rooms", b.index));
-                    (Vec::new(), Vec::new())
-                }
-            };
-            world.bsps.push(ObstructionBsp {
-                index: b.index,
-                structure: collision.structure.clone(),
-                leaf_clusters: collision.leaf_clusters.clone(),
-                portals,
-                cluster_portals,
-                sound_clusters: Vec::new(),
-                sound_pas: None,
-                pvs: level.portals.bsp(b.index).and_then(|g| g.pvs.clone()),
-                h2_cluster_distances: None,
-                instances: InstancedGeometry::default(),
-                instance_index: InstanceIndex::default(),
-            });
-        }
-        world.bsps.sort_by_key(|b| b.index);
-        let seams = &level.portals.seams;
-        for b in &world.bsps {
-            for cluster in 0..b.cluster_portals.len() {
-                let Ok(cluster) = u16::try_from(cluster) else { break };
-                let c = ClusterReference { bsp: b.index, cluster };
-                let root = seams.root(c);
-                if root != c {
-                    world.rooms.insert(c, root);
-                }
-                let connected = seams.connected_cluster_references(c, true);
-                if connected.len() > 1 {
-                    world.seam_neighbours.insert(c, connected);
-                }
-            }
-        }
-        world
-    }
-
-    /// [`Self::new`], plus what each title reads from its tags:
+    /// The world of a level's active BSPs. Everything of the structure and
+    /// scenario tags comes from the forms the level holds; only the door
+    /// machines' own tags are asked for. `previous` is given back when its
+    /// parts are still the level's (collision, portals, seams, acoustics)
+    /// and its door machines are the same: it keeps its cached pairs and
+    /// its doors' present positions.
+    ///
+    /// What each title takes:
     ///
     /// - Halo CE: each BSP's `sound PAS data` ([`ObstructionBsp::sound_pas`])
-    ///   and the machines' rest positions ([`Self::set_machine_position`]).
-    ///   The ray's objects need a tag source this reader does not have: the
-    ///   host gives them ([`Self::set_objects`]).
+    ///   and the water planes of its ray.
     /// - Halo 2: each BSP's door impulse locations and cluster distances
     ///   ([`ObstructionBsp::h2_cluster_distances`]) for the huge-transmission
     ///   path ([`Self::h2_cluster_path_obstruction`]).
@@ -2090,113 +2185,172 @@ impl ObstructionWorld {
     ///   `compute_structure_obstruction` compares it for the exclusion
     ///   rule), the active zone set's audibility rooms and doors when its
     ///   row is current ([`Self::apply_audibility`]), its door machines
-    ///   ([`DoorDevice`]) at their rest positions.
-    /// - Reach also: each BSP's instanced geometry collision and its
-    ///   registration ([`InstanceIndex`]: the saved `instance kd hierarchy`,
-    ///   else the index the game builds from the clusters' render-mesh
-    ///   instance buckets, supernodes and seams,
-    ///   [`build_reach_instance_indices`]), for the wide mask. Placed
-    ///   objects come from the host ([`Self::set_object_colliders`]).
-    pub fn read(level: &Level, tags: &BackendTags) -> Self {
-        let mut world = ObstructionWorld::new(level);
+    ///   ([`DoorDevice`]) at the position the devices have in `objects`.
+    /// - Halo 3 and ODST also: the BSPs' own cluster distances, for the loop
+    ///   tracks' creation gate
+    ///   ([`crate::sound::sound_loops_halo3::cluster_path`]).
+    /// - Reach also: each BSP's registered instances ([`InstanceIndex`]: the
+    ///   saved `instance kd hierarchy`, else the index the game builds from
+    ///   the clusters' render-mesh instance buckets, supernodes and seams,
+    ///   [`build_reach_instance_indices`]), for the wide mask.
+    ///
+    /// The objects a ray meets come from the host
+    /// ([`Self::set_object_colliders`]).
+    pub fn read(level: &Level, objects: &LevelObjects, tags: &Tags, previous: Option<&Arc<ObstructionWorld>>) -> Arc<ObstructionWorld> {
         let game = level.scenario.game;
-        if matches!(game, GameId::HaloCe | GameId::Halo2) {
-            world.classic_active_structures = level.active.iter().map(|index| {
-                let reference = level.scenario.bsps.get(usize::from(index)).and_then(|bsp| bsp.structure.clone());
-                (index, reference)
-            }).collect();
-        }
-        if game == GameId::HaloCe {
-            world.read_classic_pas(level, tags);
-            for (created, object) in level.objects.iter().enumerate() {
-                let machine = level.scenario.placements.get(object.placement as usize).is_some_and(|p| p.kind == ObjectType::Machine);
-                if machine && let (Ok(created), Some(position)) = (u32::try_from(created), object.device_position) {
-                    world.set_machine_position(game, created, position);
-                }
-            }
-            return world;
+        let rules = SoundRules::of(game);
+        let mut world = ObstructionWorld::empty();
+        let mut doors_at_rest = Vec::new();
+        if rules.room_propagation {
+            (world.devices, doors_at_rest) = door_devices(level, objects, tags, &mut world.notes);
         }
         if game == GameId::Halo2 {
-            world.read_h2_audibility(level, tags);
-            return world;
+            world.h2_door_machines = h2_doors::level_machines(level, objects);
         }
-        // Halo 3 / ODST: the structure BSPs' own audibility cluster
-        // distances (`structure_get_cluster_distance`, structure_audibility.cpp:204),
-        // read by the loop-track creation gate's cluster test.
-        if matches!(game, GameId::Halo3 | GameId::Halo3Odst) {
-            crate::sound::sound_loops_halo3::read_cluster_distances(&mut world, level, tags);
+        let inputs = WorldInputs::of(level, doors_at_rest);
+        if let Some(previous) = previous
+            && previous.inputs.as_ref().is_some_and(|old| old.same(&inputs))
+            && previous.devices == world.devices
+            && previous.h2_door_machines == world.h2_door_machines
+        {
+            return previous.clone();
         }
-        if !room_propagation_applies(game) {
-            return world;
+        world.read_bsps(level);
+        if rules.classic_obstruction {
+            world.classic_active_structures = inputs.bsps.iter().map(|b| (b.index, b.reference.clone())).collect();
         }
-        // Reach BSPs with no saved hierarchy, built together below: a seam
-        // registration writes into a neighbouring BSP's index.
-        let mut pending: Vec<(BspIndex, InstanceRegistrationTags)> = Vec::new();
-        for b in &mut world.bsps {
-            let mut kd = None;
-            let mut registration = None;
-            match level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.structure.as_ref()).map(|r| tags.read_reference(r)) {
-                Some(Ok(tag)) => {
-                    let root = tag.root();
-                    b.sound_clusters = elements_of(&root, "clusters").iter().map(|c| c.read_int_any("acoustics sound cluster index").map_or(-1, |v| v as i32)).collect();
-                    if game == GameId::HaloReach {
-                        kd = read_kd_membership(&root);
-                        if kd.is_none() {
-                            registration = Some(read_registration_tags(&root));
-                        }
-                    }
-                }
-                Some(Err(_)) => world.notes.push(format!("InputUnavailable: BSP {}: structure did not read; acoustic sound clusters unknown", b.index)),
-                None => {}
-            }
-            if game == GameId::HaloReach && attach_reach_instances(level, b, kd, &mut world.notes) {
-                match registration {
-                    Some(mut registration) => {
-                        // Definition `+80` (its collision surface count) is
-                        // what the entry flags test; the collision reader
-                        // keeps no definition without surfaces.
-                        for (i, instance) in registration.instances.iter_mut().enumerate() {
-                            instance.has_collision = u16::try_from(i).ok().and_then(|p| b.instance(p)).is_some_and(|inst| b.instances.definitions.get(usize::from(inst.definition)).is_some_and(Option::is_some));
-                        }
-                        pending.push((b.index, registration));
-                    }
-                    None => world.notes.push(format!("InputUnavailable: BSP {}: no structure tag to build its instance index from; its instances do not obstruct", b.index)),
+        match game {
+            GameId::HaloCe => world.read_classic_pas(level),
+            GameId::Halo2 => world.read_h2_audibility(level, objects, tags),
+            GameId::Halo3 | GameId::Halo3Odst => crate::sound::sound_loops_halo3::read_cluster_distances(&mut world, level),
+            GameId::HaloReach => world.attach_reach_instances(level),
+            GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {}
+        }
+        if rules.room_propagation {
+            world.read_rooms(level);
+            for (device, &position) in world.devices.iter().zip(&inputs.doors_at_rest) {
+                if let Some(object) = device.created {
+                    world.set_machine_position(game, object, position);
                 }
             }
         }
-        if !pending.is_empty() {
-            world.attach_built_instance_indices(level, &pending);
-        }
-        world.read_doors(level, tags);
-        world
+        world.inputs = Some(inputs);
+        Arc::new(world)
     }
 
-    /// Reach: build the instance indices of the BSPs in `pending` together
-    /// ([`build_reach_instance_indices`]) and attach them.
-    fn attach_built_instance_indices(&mut self, level: &Level, pending: &[(BspIndex, InstanceRegistrationTags)]) {
+    /// The active BSPs, their portals and the rooms their seams join.
+    fn read_bsps(&mut self, level: &Level) {
+        for b in &level.bsps {
+            let parts = &b.structure.parts;
+            // The level shares the form's collision unless it had to add
+            // instances (for example prefab instances).
+            let collision = level.collision.bsp(b.index).unwrap_or(&parts.collision);
+            if collision.leaf_clusters.is_empty() {
+                self.notes.push(format!("InputUnavailable: BSP {}: no collision; its sounds are not obstructed", b.index));
+                continue;
+            }
+            let graph = level.portals.bsp(b.index);
+            if graph.is_none() {
+                self.notes.push(format!("InputUnavailable: BSP {}: no portal graph; its sources take full exclusion across rooms", b.index));
+            }
+            let portals = graph.map_or_else(Vec::new, |graph| {
+                graph
+                    .portals
+                    .iter()
+                    .map(|p| SoundPortal {
+                        back: p.back,
+                        front: p.front,
+                        centroid: [p.centroid.x, p.centroid.y, p.centroid.z],
+                        normal: [p.plane.i, p.plane.j, p.plane.k],
+                        radius: p.radius,
+                        blocks_sound: p.flags.no_way,
+                    })
+                    .collect()
+            });
+            self.bsps.push(ObstructionBsp {
+                index: b.index,
+                collision: collision.clone(),
+                portals,
+                cluster_portals: graph.map_or_else(Vec::new, |graph| graph.clusters.iter().map(|c| c.portals.clone()).collect()),
+                sound_clusters: parts.sound.sound_clusters.clone(),
+                sound_pas: None,
+                pvs: graph.and_then(|graph| graph.pvs.clone()),
+                h2_cluster_distances: None,
+                instance_index: Arc::default(),
+            });
+        }
+        for b in &self.bsps {
+            for cluster in 0..b.cluster_portals.len() {
+                let Ok(cluster) = u16::try_from(cluster) else { break };
+                let c = ClusterReference { bsp: b.index, cluster };
+                let root = level.seams.root(c);
+                if root != c {
+                    self.rooms.insert(c, root);
+                }
+                let connected = level.seams.connected_cluster_references(c, true);
+                if connected.len() > 1 {
+                    self.seam_neighbours.insert(c, connected);
+                }
+            }
+        }
+    }
+
+    /// Reach: each BSP's instance registration: the saved hierarchy's when
+    /// it has nodes, else the game's own index
+    /// ([`build_reach_instance_indices`]; reach-registration.md;
+    /// `reach_tag_test` `0x140141E80` from `0x14008B1E0` / `0x14008B230`),
+    /// built for every such BSP together, because a seam registration
+    /// writes into a neighboring BSP's index.
+    fn attach_reach_instances(&mut self, level: &Level) {
+        let mut pending: Vec<(BspIndex, Arc<InstanceRegistrationTags>, Vec<bool>)> = Vec::new();
+        for b in &mut self.bsps {
+            if b.collision.instances.instances.is_empty() {
+                continue;
+            }
+            match level.bsp(b.index).and_then(|l| l.structure.parts.sound.instances.as_ref()) {
+                Some(ReachInstanceMembership::Stored(index)) => {
+                    if index.members.is_empty() {
+                        self.notes.push(format!("InputUnavailable: BSP {}: no collidable instance is registered; its instances do not obstruct", b.index));
+                    }
+                    b.instance_index = index.clone();
+                }
+                Some(ReachInstanceMembership::Registration(registration)) => {
+                    // Definition `+80` (its collision surface count) is what
+                    // the entry flags test; the collision reader keeps no
+                    // definition without surfaces.
+                    let collides = (0..registration.instances.len())
+                        .map(|i| u16::try_from(i).ok().and_then(|p| b.instance(p)).is_some_and(|inst| b.collision.instances.definitions.get(usize::from(inst.definition)).is_some_and(Option::is_some)))
+                        .collect();
+                    pending.push((b.index, registration.clone(), collides));
+                }
+                None => self.notes.push(format!("InputUnavailable: BSP {}: nothing to build its instance index from; its instances do not obstruct", b.index)),
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
         let built = {
             let inputs: Vec<InstanceRegistrationBsp<'_>> = pending
                 .iter()
-                .filter_map(|(index, registration)| {
-                    let b = self.bsp(*index)?;
-                    let structure = &level.bsps.iter().find(|l| l.index == *index)?.structure;
+                .filter_map(|(index, registration, collides)| {
                     Some(InstanceRegistrationBsp {
                         index: *index,
-                        super_nodes: b.structure.super_nodes().unwrap_or(&[]),
-                        clusters: &structure.clusters,
-                        portals: level.portals.bsp(*index).map_or(&[][..], |g| g.portals.as_slice()),
+                        super_nodes: self.bsp(*index)?.collision.structure.super_nodes().unwrap_or(&[]),
+                        clusters: &level.bsp(*index)?.structure.clusters,
+                        portals: level.portals.bsp(*index).map_or(&[][..], |g| &g.portals[..]),
                         tags: registration,
+                        collides,
                     })
                 })
                 .collect();
-            build_reach_instance_indices(&inputs, &level.portals.seams)
+            build_reach_instance_indices(&inputs, &level.seams)
         };
         for (index, built) in built {
             let Some(b) = self.bsps.iter_mut().find(|b| b.index == index) else { continue };
             if built.members.is_empty() {
                 self.notes.push(format!("InputUnavailable: BSP {index}: no collidable instance is registered; its instances do not obstruct"));
             }
-            b.instance_index = built;
+            b.instance_index = Arc::new(built);
         }
     }
 
@@ -2204,17 +2358,12 @@ impl ObstructionWorld {
     /// `structure_bsp_cluster_encoded_sound_data`, BSP +532 in
     /// `haloce_mcc_tag_test` `0x891490`), kept only at `N(N − 1)/2` bytes
     /// for `N` clusters (the game asserts the offset is in range).
-    fn read_classic_pas(&mut self, level: &Level, tags: &BackendTags) {
+    fn read_classic_pas(&mut self, level: &Level) {
         for b in &mut self.bsps {
-            let Some(reference) = level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.structure.as_ref()) else { continue };
-            let Ok(tag) = tags.read_reference(reference) else {
-                self.notes.push(format!("InputUnavailable: BSP {}: structure did not read; its sounds are not obstructed", b.index));
-                continue;
-            };
-            let root = tag.root();
-            let n = elements_of(&root, "clusters").len();
-            match root.field("sound PAS data").and_then(|f| f.as_data()) {
-                Some(data) if n > 0 && data.len() == n * (n - 1) / 2 => b.sound_pas = Some(data.to_vec()),
+            let Some(sound) = level.bsp(b.index).map(|l| &l.structure.parts.sound) else { continue };
+            let n = sound.cluster_count;
+            match &sound.sound_pas {
+                Some(data) if n > 0 && data.len() == n * (n - 1) / 2 => b.sound_pas = Some(data.clone()),
                 Some(data) => self.notes.push(format!("InputUnavailable: BSP {}: sound PAS data has {} bytes for {n} clusters (want {}); its sounds are not obstructed", b.index, data.len(), n * n.saturating_sub(1) / 2)),
                 None => self.notes.push(format!("InputUnavailable: BSP {}: no sound PAS data; its sounds are not obstructed", b.index)),
             }
@@ -2224,69 +2373,53 @@ impl ObstructionWorld {
         }
     }
 
-    /// Halo 2: each active BSP's cluster distance source
-    /// ([`H2ClusterDistances::read`]: `audibility[0]`, else the legacy
-    /// `sound PAS data`). A BSP with neither, or with fewer stored pairs
-    /// than its clusters need, gets a note.
-    fn read_h2_audibility(&mut self, level: &Level, tags: &BackendTags) {
+    /// Halo 2: each active BSP's cluster distances ([`H2ClusterDistances`])
+    /// and the door portals its machines' impulses play from. A BSP with no
+    /// distance source, or with fewer stored pairs than its clusters need,
+    /// gets a note.
+    ///
+    /// The door projection is made when it is first asked for, from the
+    /// machines this level has; a sound world keeps the one it started with
+    /// over later edits ([`H2DoorState`]).
+    fn read_h2_audibility(&mut self, level: &Level, objects: &LevelObjects, tags: &Tags) {
         for b in &mut self.bsps {
-            let Some(reference) = level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.structure.as_ref()) else { continue };
-            let Ok(tag) = tags.read_reference(reference) else {
-                self.notes.push(format!("InputUnavailable: BSP {} ({}): structure did not read; no cluster distances for the huge-transmission path", b.index, reference.path));
-                continue;
-            };
-            let root = tag.root();
-            match H2ClusterDistances::read(&root) {
-                Ok(distances) => {
+            let Some(loaded) = level.bsp(b.index) else { continue };
+            let sound = &loaded.structure.parts.sound;
+            let name = level.scenario.bsps.get(usize::from(b.index)).and_then(|s| s.structure.as_ref()).map_or("", |r| r.path.as_str());
+            match &sound.distances {
+                Some(distances) => {
                     let n = distances.cluster_count();
                     let want = n * n.saturating_sub(1) / 2;
                     if distances.stored_pairs() < want {
-                        let source = if matches!(distances, H2ClusterDistances::Audibility { .. }) { "audibility row 0 cluster distances" } else { "sound PAS data" };
-                        self.notes.push(format!("InputUnavailable: BSP {} ({}): {source} stores {} of the {want} pairs {n} clusters need; the rest have no distance", b.index, reference.path, distances.stored_pairs()));
+                        let source = match **distances {
+                            H2ClusterDistances::Audibility { .. } => "audibility row 0 cluster distances",
+                            H2ClusterDistances::LegacyPas { .. } => "sound PAS data",
+                        };
+                        self.notes.push(format!("InputUnavailable: BSP {} ({name}): {source} stores {} of the {want} pairs {n} clusters need; the rest have no distance", b.index, distances.stored_pairs()));
                     }
-                    b.h2_cluster_distances = Some(distances);
+                    b.h2_cluster_distances = Some(distances.clone());
                 }
-                Err(why) => self.notes.push(format!("InputUnavailable: BSP {} ({}): {why}; no cluster distances for the huge-transmission path", b.index, reference.path)),
+                None => self.notes.push(format!("InputUnavailable: BSP {} ({name}): no audibility row and no sound PAS data ({} clusters); no cluster distances for the huge-transmission path", b.index, sound.cluster_count)),
             }
             let Some(graph) = level.portals.bsp(b.index) else { continue };
-            let door_portals: Vec<_> = graph.portals.iter().enumerate().filter(|(_, p)| p.flags.door).map(|(i, _)| i as u16).collect();
+            let door_portals: Vec<u16> = graph.portals.iter().enumerate().filter(|(_, p)| p.flags.door).filter_map(|(i, _)| u16::try_from(i).ok()).collect();
             if door_portals.is_empty() {
                 continue;
             }
-            let Some(row) = elements_of(&root, "audibility").into_iter().next() else { continue };
-            let pas: Vec<_> = elements_of(&row, "encoded door pas").iter().map(|r| r.read_int_any("encoded data").unwrap_or(0) as u32).collect();
+            let Some(pas) = &sound.door_pas else { continue };
             let cluster_count = graph.clusters.len();
-            if row.read_int_any("door portal count") != Some(door_portals.len() as i128) || pas.len() != 2 * door_portals.len() * cluster_count.div_ceil(32) {
-                self.notes.push(format!("InputUnavailable: BSP {} ({}): stale encoded door PAS; machine impulses keep their root cluster", b.index, reference.path));
+            if pas.door_portals as usize != door_portals.len() || pas.words.len() != 2 * door_portals.len() * cluster_count.div_ceil(32) {
+                self.notes.push(format!("InputUnavailable: BSP {} ({name}): stale encoded door PAS; machine impulses keep their root cluster", b.index));
                 continue;
             }
-            self.h2_doors.locations.insert(b.index, H2DoorLocations::new(cluster_count, pas, door_portals));
+            self.h2_doors.locations.insert(b.index, H2DoorLocations::new(cluster_count, pas.words.clone(), door_portals));
         }
-        self.rebuild_h2_door_locations(level, tags, &[]);
-    }
-
-    /// Prepare fresh classic Halo 2 BSP activation inputs. The projection
-    /// is built when used; a live edit of an active BSP retains its old
-    /// projection. `excluded` contains unavailable `Level::objects` indices.
-    pub fn rebuild_h2_door_locations(&mut self, level: &Level, tags: &BackendTags, excluded: &[u32]) {
-        self.h2_door_machines = h2_doors::level_machines(level, tags);
-        self.h2_door_machines.retain(|object, _| !excluded.contains(object));
         if self.h2_doors.locations.is_empty() {
             return;
         }
-        let mut candidates = h2_doors::level_portal_candidates(level, tags, self, excluded);
+        let mut candidates = h2_doors::level_portal_candidates(level, objects, tags, self);
         for (&bsp, locations) in &mut self.h2_doors.locations {
             locations.set_candidates(candidates.remove(&bsp).unwrap_or_default());
-        }
-    }
-
-    /// Exclude objects already retired by the editor from this prepared
-    /// plan's roster and pending activation inputs, without rereading tags.
-    /// For an active BSP, use the world's live removal/reconcile instead.
-    pub fn exclude_h2_door_activation_objects(&mut self, excluded: &[u32]) {
-        self.h2_door_machines.retain(|object, _| !excluded.contains(object));
-        for locations in self.h2_doors.locations.values_mut() {
-            locations.exclude_activation_candidates(excluded);
         }
     }
 
@@ -2294,7 +2427,7 @@ impl ObstructionWorld {
         self.h2_doors.clone()
     }
 
-    pub(super) fn h2_door_source_cluster(&self, object: u32, listener: ClusterReference) -> Option<ClusterReference> {
+    pub(super) fn h2_door_source_cluster(&self, object: ObjectIndex, listener: ClusterReference) -> Option<ClusterReference> {
         self.h2_doors.source_cluster(self, object, listener)
     }
 
@@ -2306,7 +2439,7 @@ impl ObstructionWorld {
     /// neither side of the door reaches. The last association naming a
     /// machine is its own (`portal_activation_door_portal_search_for_doors`
     /// writes each it finds over the one before).
-    pub(super) fn door_source_cluster(&self, object: u32, listener: ClusterReference) -> Option<ClusterReference> {
+    pub(super) fn door_source_cluster(&self, object: ObjectIndex, listener: ClusterReference) -> Option<ClusterReference> {
         let device = self.devices.iter().rev().find(|d| d.created == Some(object))?;
         let door = self.doors.iter().find(|d| d.bsp == device.bsp && d.game_portal == device.game_portals.start)?;
         let room = self.room(listener);
@@ -2314,98 +2447,38 @@ impl ObstructionWorld {
         Some(door.near_clusters?[side])
     }
 
-    /// Halo 3 on: the active zone set's door machines and, when its saved
-    /// audibility row is current, its rooms and door occluders.
-    fn read_doors(&mut self, level: &Level, tags: &BackendTags) {
-        let game = level.scenario.game;
+    /// Halo 3 on: the active zone set's rooms and door occluders, from its
+    /// saved audibility row when that is current, else generated as Sapien
+    /// does (h3-audibility.md, `0x140621610`;
+    /// [`crate::sound::sound_audibility`]).
+    fn read_rooms(&mut self, level: &Level) {
         let BspSelection::ZoneSet(set) = level.selection else {
             self.notes.push("InputUnavailable: a single BSP is loaded, not a zone set: no audibility rooms or doors".to_string());
             return;
         };
-        let Some(zone_set) = level.scenario.zone_sets.get(usize::from(set)) else { return };
-        let scenario = tags.read_tag_shared("scenario", &level.scenario.path).ok();
-        let root = scenario.as_ref().map(|t| t.root());
-        // The door list is read through the zone set's PVS index
-        // (h3-audibility.md: Sapien `0x1406EB510`), not its audibility index.
-        let mut portal_maps: HashMap<BspIndex, Vec<i16>> = HashMap::new();
-        if let Some(pvs) = zone_set.pvs_index.and_then(|i| level.scenario.zone_set_pvs.get(usize::from(i))) {
-            let mut bounds_by_definition: HashMap<String, Option<(f32, f32)>> = HashMap::new();
-            for (bsp, map) in pvs.portal_device_map.iter().enumerate() {
+        if level.scenario.zone_sets.get(usize::from(set)).is_none() {
+            return;
+        }
+        if let Some(pvs) = active_zone_set_pvs(level) {
+            for (bsp, map) in pvs.device_maps.iter().enumerate() {
                 let Ok(bsp) = BspIndex::try_from(bsp) else { break };
-                if !level.active.contains(bsp) {
-                    continue;
-                }
-                self.game_portal_counts.insert(bsp, map.game_portal_to_portal.len());
-                let mut physical = map.game_portal_to_portal.clone();
-                // Reach: game portals past the map continue into `occluding
-                // portal to portal map` (`0x140459D30`).
-                if let (Some(root), Some(pvs_index)) = (root.as_ref(), zone_set.pvs_index) {
-                    let occluding = elements_of(root, "zone set pvs")
-                        .get(usize::from(pvs_index))
-                        .and_then(|z| elements_of(z, "portal=>device mapping").get(usize::from(bsp)).map(|m| elements_of(m, "occluding portal to portal map").iter().map(|e| e.read_int_any("portal index").map_or(-1, |v| v as i16)).collect::<Vec<_>>()))
-                        .unwrap_or_default();
-                    physical.extend(occluding);
-                }
-                portal_maps.insert(bsp, physical);
-                for association in &map.devices {
-                    let (Ok(first), Ok(count)) = (u16::try_from(association.first_game_portal), u16::try_from(association.game_portal_count)) else { continue };
-                    let created = level.objects.iter().position(|o| level.scenario.placements.get(o.placement as usize).is_some_and(|p| p.kind == ObjectType::Machine && p.unique_id == association.unique_id));
-                    let placement = created.and_then(|c| level.scenario.placements.get(level.objects[c].placement as usize));
-                    let Some(definition) = placement.and_then(|p| p.definition.as_ref()) else {
-                        // No machine answers the association: nothing writes
-                        // its slots (they read 0, H3 reset `0x1803A56AC`).
-                        continue;
-                    };
-                    let key = definition.path.to_ascii_lowercase();
-                    let bounds = *bounds_by_definition.entry(key).or_insert_with(|| match tags.read_reference_shared(definition) {
-                        Ok(tag) => {
-                            let b = tag.root().read_real_bounds("door occlusion bounds");
-                            Some((b.lower, b.upper))
-                        }
-                        Err(e) => {
-                            self.notes.push(format!("InputUnavailable: machine {}: {e:?}; its door occlusion is not driven", definition.path));
-                            None
-                        }
-                    });
-                    let Some(occlusion_bounds) = bounds else { continue };
-                    self.devices.push(DoorDevice {
-                        unique_id: association.unique_id,
-                        created: created.and_then(|c| u32::try_from(c).ok()),
-                        bsp,
-                        game_portals: first..first.saturating_add(count),
-                        occlusion_bounds,
-                    });
+                if level.active.contains(bsp) {
+                    self.game_portal_counts.insert(bsp, map.game_portals.len());
                 }
             }
         }
-        // The machines at rest drive their slots (the still view's update).
-        let rest: Vec<(u32, f32)> = self
-            .devices
-            .iter()
-            .filter_map(|d| {
-                let created = d.created?;
-                Some((created, level.objects.get(created as usize)?.device_position.unwrap_or(0.0)))
-            })
-            .collect();
-        for (created, position) in rest {
-            self.set_machine_position(game, created, position);
-        }
-        let Some(root) = root else {
-            self.notes.push(format!("InputUnavailable: {}: scenario did not read; no audibility rooms or doors", level.scenario.path));
-            return;
+        let saved = level.scenario.acoustics.zone_sets.get(usize::from(set));
+        let portal_maps = saved.map_or(&[][..], |s| &s.portal_maps[..]);
+        let why = match saved.map(|s| &s.row).filter(|row| row.room_count > 0) {
+            None => "no saved audibility row".to_owned(),
+            Some(row) => match self.apply_audibility(row, portal_maps) {
+                Ok(()) => return,
+                // A stale row is regenerated (h3-zone-doors.md: the saved
+                // row fails the current level's checks).
+                Err(why) => format!("its saved audibility row is stale ({why})"),
+            },
         };
-        let index = elements_of(&root, "zone sets").get(usize::from(set)).map_or(-1, |z| z.read_block_index("audibility index"));
-        let Some(row) = usize::try_from(index).ok().and_then(|i| elements_of(&root, "zone set audibility").get(i).map(AudibilityRow::read)) else {
-            // No saved row: generate it as Sapien does (h3-audibility.md,
-            // `0x140621610`; `sound_audibility`).
-            self.generate_audibility(level, tags, set, "no saved audibility row", &portal_maps);
-            return;
-        };
-        if let Err(why) = self.apply_audibility(&row, &portal_maps) {
-            // A stale row is regenerated (h3-zone-doors.md: the saved row
-            // fails the current level's checks).
-            self.generate_audibility(level, tags, set, &format!("audibility row {index} is stale ({why})"), &portal_maps);
-        }
+        self.generate_audibility(level, set, &why, portal_maps);
     }
 
     /// The zone set's audibility row generated in memory by the port of
@@ -2413,8 +2486,8 @@ impl ObstructionWorld {
     /// H3 Sapien `0x140621610`), applied with the saved row's checks; `why`
     /// says why the saved row was not used. A failure leaves seam-merged
     /// cluster rooms and no door occluders.
-    fn generate_audibility(&mut self, level: &Level, tags: &BackendTags, set: u16, why: &str, portal_maps: &HashMap<BspIndex, Vec<i16>>) {
-        let (generated, notes) = crate::sound::sound_audibility::generate_for_level(level, Some(tags));
+    fn generate_audibility(&mut self, level: &Level, set: u16, why: &str, portal_maps: &[(BspIndex, Arc<[i16]>)]) {
+        let (generated, notes) = crate::sound::sound_audibility::generate_for_level(level);
         self.notes.extend(notes);
         match generated.and_then(|row| self.apply_audibility(&row, portal_maps)) {
             Ok(()) => self.notes.push(format!("zone set {set}: {why}; rooms and doors generated in memory (Sapien 0x140621610)")),
@@ -2434,7 +2507,7 @@ impl ObstructionWorld {
     /// map`), for the doors' near rooms (ODST `0x1405779E0`, Reach
     /// `0x14027AF50`: the physical portal's back and front clusters'
     /// rooms).
-    pub fn apply_audibility(&mut self, row: &AudibilityRow, portal_maps: &HashMap<BspIndex, Vec<i16>>) -> Result<(), String> {
+    pub fn apply_audibility(&mut self, row: &AudibilityRow, portal_maps: &[(BspIndex, Arc<[i16]>)]) -> Result<(), String> {
         if !row.sizes_agree() {
             return Err(format!("block sizes disagree with {} rooms and {} doors", row.room_count, row.door_count));
         }
@@ -2484,8 +2557,9 @@ impl ObstructionWorld {
                 continue;
             }
             let near_clusters = portal_maps
-                .get(&bsp)
-                .and_then(|m| m.get(usize::from(game_portal)))
+                .iter()
+                .find(|(of, _)| *of == bsp)
+                .and_then(|(_, map)| map.get(usize::from(game_portal)))
                 .and_then(|&p| usize::try_from(p).ok())
                 .and_then(|p| self.bsp(bsp)?.portals.get(p))
                 .and_then(|portal| {
@@ -2512,41 +2586,62 @@ impl ObstructionWorld {
         }
     }
 
-    /// A machine's device position changed (`created`: its
-    /// [`Level::objects`] index; `position` `0` closed … `1` open, before
-    /// `position reversed`, as the pose takes it). The host calls this
-    /// whenever the machine it animates moves — the same position drives
-    /// the picture and the sound (h3-moving.md "Baboon"). Clears the cache.
+    /// A machine's device position this step (`0` closed … `1` open, before
+    /// `position reversed`, as the pose takes it). The host calls this for
+    /// every machine that moves: the same position drives the picture and
+    /// the sound (h3-moving.md "Baboon"). Every machine's own update does it
+    /// in the games (Halo 3 Sapien `0x1409B4050`, ODST `0x140A69F70`, Reach
+    /// `0x1411337C0`, Halo 4 `0x1412D7100`, H2AMP `0x1412CC200`).
     ///
     /// - Halo 3 on: every [`DoorDevice`] of the machine writes its game
     ///   portals' slots with [`door_occlusion_from_position`] (H3
     ///   `0x1803A59F4`, Reach `0x140DDD940`), whether or not the portal is
     ///   active: the sound word follows position, not activation
     ///   (h3-zone-doors.md: an open request at zero travel stays fully
-    ///   closed).
-    /// - Halo CE: no door occluders; a machine away from rest (`position ≠
-    ///   0`) leaves the ray, since its at-rest collision no longer stands
-    ///   where the ray tests it (animated collision is not modelled; the
-    ///   rule matches the portal activation's `position ≠ 0`).
-    /// - Halo 2, Halo 4 and H2AMP's Havok rays: no effect beyond the slots.
-    pub fn set_machine_position(&self, game: GameId, created: u32, position: f32) {
+    ///   closed). Whether the portal lets anything through at all is the
+    ///   level's own portal state. The cached pairs are worked out again
+    ///   only when a slot changed.
+    /// - Halo CE: nothing here. The door itself stands in the ray
+    ///   ([`Self::set_object_colliders`]).
+    /// - Halo 2: nothing here. Its doors only place their own impulses, by
+    ///   the map the activation made.
+    pub fn set_machine_position(&self, game: GameId, object: ObjectIndex, position: f32) {
+        match game {
+            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => {}
+            GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => return,
+        }
         let position = if position.is_finite() { position.clamp(0.0, 1.0) } else { 0.0 };
         let Ok(mut live) = self.live.lock() else { return };
-        if game == GameId::HaloCe {
-            if position != 0.0 {
-                live.moved_objects.insert(created);
-            } else {
-                live.moved_objects.remove(&created);
-            }
-        } else {
-            for device in self.devices.iter().filter(|d| d.created == Some(created)) {
-                let value = door_occlusion_from_position(game, device.occlusion_bounds, position);
-                for game_portal in device.game_portals.clone() {
-                    live.doors.insert((device.bsp, game_portal), value);
-                }
+        let mut changed = false;
+        for device in self.devices.iter().filter(|d| d.created == Some(object)) {
+            let value = door_occlusion_from_position(game, device.occlusion_bounds, position);
+            for game_portal in device.game_portals.clone() {
+                changed |= live.doors.insert((device.bsp, game_portal), value) != Some(value);
             }
         }
-        live.cache.clear();
+        if changed {
+            live.cache.clear();
+        }
+    }
+
+    /// Release the absent machines' sound slots without waiting for a plan
+    /// rebuild. Deleted doors leave zero loss (ODST `0x140A69860`, Halo 4
+    /// `0x1412D7D90`, H2AMP `0x1412CCF90`), independent of their open-position
+    /// occlusion bound. The level handles portal activity.
+    pub(super) fn release_machine_portals(&self, objects: &[ObjectIndex]) {
+        if objects.is_empty() {
+            return;
+        }
+        let Ok(mut live) = self.live.lock() else { return };
+        let mut changed = false;
+        for device in self.devices.iter().filter(|device| device.created.is_some_and(|object| objects.contains(&object))) {
+            for game_portal in device.game_portals.clone() {
+                changed |= live.doors.insert((device.bsp, game_portal), 0.0) != Some(0.0);
+            }
+        }
+        if changed {
+            live.cache.clear();
+        }
     }
 
     /// Forget every cached result (a zone or door change the host made
@@ -2581,7 +2676,8 @@ impl ObstructionWorld {
     /// changes the ray obstruction; rooms, exclusion and doors come from the
     /// structure (reach-dispatch.md "Preview decision").
     pub fn obstruct_query(&self, game: GameId, listener: [f32; 3], source: [f32; 3], query: &ObstructionQuery) -> ObstructionResult {
-        if self.bsps.is_empty() || !(ray_obstruction_applies(game) || room_propagation_applies(game)) {
+        let rules = SoundRules::of(game);
+        if self.bsps.is_empty() || !(rules.ray_obstruction || rules.room_propagation) {
             return ObstructionResult::default();
         }
         let radius = if query.source_radius.is_finite() { query.source_radius.max(0.0) } else { 0.0 };
@@ -2604,16 +2700,10 @@ impl ObstructionWorld {
                 if let Some(hit) = live.cache.get(&key) {
                     return *hit;
                 }
-                let snapshot = Snapshot {
-                    doors: live.doors.clone(),
-                    moved: live.moved_objects.clone(),
-                    policy: live.policy,
-                    objects: live.objects.clone().unwrap_or_else(|| self.objects.clone()),
-                    membership: live.membership.clone(),
-                };
+                let snapshot = Snapshot { doors: live.doors.clone(), policy: live.policy, objects: live.objects.clone(), membership: live.membership.clone() };
                 (Some(key), snapshot)
             }
-            Err(_) => (None, Snapshot { objects: self.objects.clone(), ..Snapshot::default() }),
+            Err(_) => (None, Snapshot::default()),
         };
         let result = self.compute(game, listener, source, radius, query, &snapshot);
         if let Some(key) = key
@@ -2631,6 +2721,7 @@ impl ObstructionWorld {
     /// → `compute_structure_obstruction`; H3 `0x18017D140`, ODST
     /// `0x1405773C0`, Halo 2 `0x4EFE80`).
     fn compute(&self, game: GameId, listener: [f32; 3], source: [f32; 3], radius: f32, query: &ObstructionQuery, snap: &Snapshot) -> ObstructionResult {
+        let rules = SoundRules::of(game);
         let ignore = query.ignore_object;
         let mut out = ObstructionResult::default();
         if !finite(listener) || !finite(source) {
@@ -2640,7 +2731,7 @@ impl ObstructionWorld {
             out.detail = self.classic_ce(listener, source, query, snap);
             return out;
         }
-        if classic_obstruction_applies(game) {
+        if rules.classic_obstruction {
             // Halo 2 (`0x4EFE80`): a large entry (+71) casts no ray. An
             // entry with +68 set (an unspatialized source with a valid
             // cluster, `0x4337F0` writes `0x01010001` at +68: ignore
@@ -2683,21 +2774,21 @@ impl ObstructionWorld {
         if at_listener == at_source && game != GameId::Halo3Odst {
             return out;
         }
-        if ray_obstruction_applies(game) {
+        if rules.ray_obstruction {
             if large {
                 // The forward ray is cast even for a large source (step 1;
                 // the unspatialized entry's point is the origin, H3 zeroes
                 // it), with no reverse ray and no interior end points.
                 let end = if ignore_position { [0.0; 3] } else { source };
-                let direction = sub(end, listener);
-                let hit = if len(direction) > DEGENERATE_LENGTH { self.first_hit(listener, direction, RayMask::Structure, None, snap) } else { None };
+                let direction = minus(end, listener);
+                let hit = if length(direction) > DEGENERATE_LENGTH { self.first_hit(listener, direction, RayMask::Structure, None, snap) } else { None };
                 out.first_hit = hit;
                 out.detail.obstruction = self.large_source_obstruction(listener, source, at_listener, at_source, ignore_position, hit.is_some());
             } else {
                 (out.detail.obstruction, out.first_hit) = self.ray_obstruction(game, listener, source, radius, ignore, snap);
             }
         }
-        if !room_propagation_applies(game) {
+        if !rules.room_propagation {
             return out;
         }
         let (Some(l), Some(s)) = (at_listener, at_source) else { return out };
@@ -2757,7 +2848,7 @@ impl ObstructionWorld {
             (Some(l), Some(s)) => distances.distance(self.room(l), self.room(s)).unwrap_or(0.0),
             _ => 0.0,
         };
-        large_source_formula(len(sub(source, listener)), path, hit)
+        large_source_formula(length(minus(source, listener)), path, hit)
     }
 
     /// The obstruction ray (see the module table) and its first hit.
@@ -2765,19 +2856,19 @@ impl ObstructionWorld {
     /// skips the rays when the listener is within it, and takes its mask
     /// and reverse from the [`ObstructionPolicy`] (`0x14027A7F0`); the other
     /// titles cast `0x801` with the ordinary reverse.
-    fn ray_obstruction(&self, game: GameId, listener: [f32; 3], source: [f32; 3], radius: f32, ignore: Option<u32>, snap: &Snapshot) -> (f32, Option<ObstructionHit>) {
+    fn ray_obstruction(&self, game: GameId, listener: [f32; 3], source: [f32; 3], radius: f32, ignore: Option<ObjectIndex>, snap: &Snapshot) -> (f32, Option<ObstructionHit>) {
         let mut end = source;
-        if shortens_by_source_radius(game) && radius > DEGENERATE_LENGTH {
-            let along = sub(source, listener);
-            let length = len(along);
-            if length <= radius {
+        if SoundRules::of(game).shortens_by_source_radius && radius > DEGENERATE_LENGTH {
+            let along = minus(source, listener);
+            let distance = length(along);
+            if distance <= radius {
                 return (0.0, None);
             }
-            let keep = (length - radius) / length;
+            let keep = (distance - radius) / distance;
             end = [listener[0] + along[0] * keep, listener[1] + along[1] * keep, listener[2] + along[2] * keep];
         }
-        let direction = sub(end, listener);
-        if len(direction) <= DEGENERATE_LENGTH {
+        let direction = minus(end, listener);
+        if length(direction) <= DEGENERATE_LENGTH {
             return (0.0, None);
         }
         let reach = game == GameId::HaloReach;
@@ -2802,7 +2893,7 @@ impl ObstructionWorld {
     /// and the objects (`0x14045B8A0` → `0x14041E330`), a strictly closer
     /// hit replacing the one so far. `ignore` is passed through by the
     /// object query.
-    fn first_hit(&self, p: [f32; 3], v: [f32; 3], mask: RayMask, ignore: Option<u32>, snap: &Snapshot) -> Option<ObstructionHit> {
+    fn first_hit(&self, p: [f32; 3], v: [f32; 3], mask: RayMask, ignore: Option<ObjectIndex>, snap: &Snapshot) -> Option<ObstructionHit> {
         let mut best = self.structure_first_hit(p, v, 1.0);
         if mask == RayMask::Wide {
             if let Some(hit) = self.instance_first_hit(p, v, best.map_or(1.0, |h| h.t), snap) {
@@ -2827,7 +2918,7 @@ impl ObstructionWorld {
         let mut best: Option<ObstructionHit> = None;
         for b in &self.bsps {
             let limit = best.map_or(limit, |h| h.t);
-            if let Some(hit) = b.structure.test_vector(point, vector, limit, flags)
+            if let Some(hit) = b.collision.structure.test_vector(point, vector, limit, flags)
                 && best.is_none_or(|h| hit.t < h.t)
             {
                 best = Some(ObstructionHit { t: hit.t, kind: ObstructionHitKind::Structure { bsp: b.index } });
@@ -2851,7 +2942,7 @@ impl ObstructionWorld {
         for b in &self.bsps {
             let index = snap.index(b);
             let candidates: Vec<(BspIndex, u16)> = if index.is_keyed() {
-                index.segment_candidates(&b.structure, &b.leaf_clusters, p, v, limit.min(1.0))
+                index.segment_candidates(&b.collision.structure, &b.collision.leaf_clusters, p, v, limit.min(1.0))
             } else {
                 index.members.iter().map(|&placement| (b.index, placement)).collect()
             };
@@ -2861,7 +2952,7 @@ impl ObstructionWorld {
                 }
                 let Some(owner) = self.bsp(bsp) else { continue };
                 let Some(inst) = owner.instance(placement) else { continue };
-                if let Some(t) = test_instance(&owner.instances, inst, p, v, best_t)
+                if let Some(t) = test_instance(&owner.collision.instances, inst, p, v, best_t)
                     && t < best_t
                 {
                     best_t = t;
@@ -2878,20 +2969,20 @@ impl ObstructionWorld {
     /// placement) alone (`0x14041D4D0` → `0x14041D780`, no second search).
     /// The structure: the reversed segment with the upper word and the
     /// instanced-geometry bit cleared (`0x6821`), the structure alone.
-    fn targeted_exit(&self, forward: &ObstructionHit, end: [f32; 3], reverse: [f32; 3], ignore: Option<u32>, snap: &Snapshot) -> Option<f32> {
+    fn targeted_exit(&self, forward: &ObstructionHit, end: [f32; 3], reverse: [f32; 3], ignore: Option<ObjectIndex>, snap: &Snapshot) -> Option<f32> {
         let back = match forward.kind {
             ObstructionHitKind::Structure { .. } => self.structure_first_hit(end, reverse, 1.0)?.t,
             ObstructionHitKind::Instance { bsp, placement } => {
                 let b = self.bsp(bsp)?;
-                test_instance(&b.instances, b.instance(placement)?, end, reverse, 1.0)?
+                test_instance(&b.collision.instances, b.instance(placement)?, end, reverse, 1.0)?
             }
             ObstructionHitKind::Object { object } => objects_first_hit(&**snap.objects.as_ref()?, end, reverse, reach_obstruction_object_kinds(), ignore, Some(object))?.t,
         };
         Some(1.0 - back)
     }
 
-    /// Halo CE's obstruction (`haloce_mcc_tag_test` `0x879930`; see
-    /// [`classic_obstruction_applies`]). The detail carries CE's two
+    /// Halo CE's obstruction (`haloce_mcc_tag_test` `0x879930`, Sapien
+    /// `0x40C310`; see the module docs). The detail carries CE's two
     /// controls: `obstruction` (source +60, the EAX buffer obstruction of
     /// `0x88AB30`) and its occlusion (+56, EAX buffer occlusion, which acts
     /// on the direct and the room path alike) as `door_occlusion`, so
@@ -2924,7 +3015,7 @@ impl ObstructionWorld {
                     }
                 }
                 if occlusion != 0.0 {
-                    let d = len(sub(source, listener));
+                    let d = length(minus(source, listener));
                     let v = (1.0 - d / (pas + d)) * 1.4;
                     // `v >= 0` is false for a NaN (`d = pas = 0`).
                     obstruction = if v >= 0.0 { v.min(1.0) } else { 0.0 };
@@ -2935,42 +3026,31 @@ impl ObstructionWorld {
     }
 
     /// Whether Halo CE's ray camera → source (flags `0xC0E1`) hits: the
-    /// structure's front faces, then the scenery and machines
-    /// ([`Self::objects`], or the live colliders of
-    /// [`Self::set_object_colliders`]) that have not left rest. The game asks only for
-    /// a hit, not where.
+    /// structure's front faces, the water plane of the cluster the ray ends
+    /// in, then the scenery and machines as they stand now
+    /// ([`Self::set_object_colliders`]). The game asks only for a hit, not
+    /// where.
     fn classic_ce_ray_hits(&self, listener: [f32; 3], source: [f32; 3], snap: &Snapshot) -> bool {
-        let direction = sub(source, listener);
-        if len(direction) <= DEGENERATE_LENGTH {
+        let direction = minus(source, listener);
+        if length(direction) <= DEGENERATE_LENGTH {
             return false;
         }
-        if self.test_vector(listener, direction).is_some() {
+        if self.test_vector(listener, direction).is_some() || self.water_blocks(listener, source, direction) {
             return true;
         }
-        let Some(objects) = snap.objects.as_ref() else { return false };
-        let moved = &snap.moved;
         let kinds = ObjectKinds::of(ObjectType::Scenery).union(ObjectKinds::of(ObjectType::Machine));
-        // Step past moved machines one at a time (the collider ignores one
-        // object per query), at most a few times.
-        let (mut start, mut along, mut ignore) = (listener, direction, None);
-        for _ in 0..8 {
-            let Some(hit) = objects.test_vector_ignoring(start, along, kinds, ignore) else { return false };
-            if !moved.contains(&hit.object) {
-                return true;
-            }
-            let rest = 1.0 - hit.t;
-            if rest.is_nan() || rest <= 0.0 {
-                return false;
-            }
-            start = [start[0] + along[0] * hit.t, start[1] + along[1] * hit.t, start[2] + along[2] * hit.t];
-            along = [along[0] * rest, along[1] * rest, along[2] * rest];
-            ignore = Some(hit.object);
-        }
-        false
+        SoundRules::of(GameId::HaloCe).objects_block && snap.objects.as_ref().is_some_and(|objects| objects.test_vector(listener, direction, kinds).is_some())
     }
 
-    /// `collision_test_vector` with the structure and front-facing bits: the
-    /// nearest hit fraction over the active BSPs' structures.
+    /// Whether water stands between `listener` and `source`: the ray's media
+    /// test (flag `0x40`), which asks the fog region of the last cluster the
+    /// ray entered. It runs after the structure test, and for a ray no
+    /// structure stopped that is the cluster at its end.
+    fn water_blocks(&self, listener: [f32; 3], source: [f32; 3], direction: [f32; 3]) -> bool {
+        let Some(media) = self.inputs.as_ref().and_then(|inputs| inputs.media.as_ref()) else { return false };
+        self.locate(source).is_some_and(|cluster| media.first_hit(cluster, listener, direction).is_some())
+    }
+
     /// Halo 2's cluster path, which replaces the obstruction ray for a
     /// source whose class is flagged `use huge transmission` (class flags
     /// `0x40`) or whose definition has flag `0x20` (`halo2_tag_test`
@@ -3016,10 +3096,12 @@ impl ObstructionWorld {
             return Some(0.0);
         }
         let path = self.h2_cluster_distance_between(l, s)?;
-        let distance = len(sub(source, listener));
+        let distance = length(minus(source, listener));
         Some(1.0 - distance / (distance + path).max(0.001))
     }
 
+    /// `collision_test_vector` with the structure and front-facing bits: the
+    /// nearest hit fraction over the active BSPs' structures.
     fn test_vector(&self, p: [f32; 3], v: [f32; 3]) -> Option<f32> {
         self.structure_first_hit(p, v, 1.0).map(|h| h.t)
     }
@@ -3029,15 +3111,14 @@ impl ObstructionWorld {
     /// [`crate::physics::collisions::LevelCollision::leaf_at`]).
     pub fn locate(&self, p: [f32; 3]) -> Option<ClusterReference> {
         let point = RealPoint3d { x: p[0], y: p[1], z: p[2] };
-        let b = self.bsps.iter().find_map(|b| b.structure.bsp3d_test_point(point).map(|leaf| (b, leaf)))?;
-        let cluster = b.0.leaf_clusters.get(b.1 as usize).copied().filter(|&c| c != NO_CLUSTER)?;
-        Some(ClusterReference { bsp: b.0.index, cluster })
+        let (b, leaf) = self.bsps.iter().find_map(|b| b.collision.structure.bsp3d_test_point(point).map(|leaf| (b, leaf)))?;
+        Some(ClusterReference { bsp: b.index, cluster: b.collision.cluster_of_leaf(leaf)? })
     }
 
     /// Halo 2: the cluster a root object connects to the map in, from its
-    /// bounding sphere (`centre`, `radius`) and its origin.
+    /// bounding sphere (`center`, `radius`) and its origin.
     ///
-    /// - The centre's cluster ([`Self::locate`]; `0x411240` of object
+    /// - The center's cluster ([`Self::locate`]; `0x411240` of object
     ///   `+64`).
     /// - `creating` (`object_new` `0x870DF0` → `0x86E9E0`, the placement's
     ///   location, which no scenario placement presets: `0x8E5620`):
@@ -3048,14 +3129,14 @@ impl ObstructionWorld {
     ///   `object_connect_to_map` `0x8733E0` itself on a reconnect).
     ///
     /// `None` outside every cluster.
-    pub fn h2_object_location(&self, centre: [f32; 3], radius: f32, origin: [f32; 3], creating: bool) -> Option<ClusterReference> {
-        if let Some(cluster) = self.locate(centre) {
+    pub fn h2_object_location(&self, center: [f32; 3], radius: f32, origin: [f32; 3], creating: bool) -> Option<ClusterReference> {
+        if let Some(cluster) = self.locate(center) {
             return Some(cluster);
         }
-        let point = RealPoint3d { x: centre[0], y: centre[1], z: centre[2] };
+        let point = RealPoint3d { x: center[0], y: center[1], z: center[2] };
         if creating
-            && let Some((b, leaf)) = self.bsps.iter().find_map(|b| b.structure.sphere_leaves(point, radius).first().map(|&leaf| (b, leaf)))
-            && let Some(cluster) = b.leaf_clusters.get(leaf as usize).copied().filter(|&c| c != NO_CLUSTER)
+            && let Some((b, leaf)) = self.bsps.iter().find_map(|b| b.collision.structure.sphere_leaves(point, radius).first().map(|&leaf| (b, leaf)))
+            && let Some(cluster) = b.collision.cluster_of_leaf(leaf)
         {
             return Some(ClusterReference { bsp: b.index, cluster });
         }
@@ -3069,7 +3150,7 @@ impl ObstructionWorld {
     /// ([`ObjectLocationRetry::finds_by_contact`]).
     pub(super) fn object_location(&self, game: GameId, sphere: &BoundingSphere, position: [f32; 3], creating: bool) -> Option<ClusterReference> {
         let retry = ObjectLocationRetry::for_game(game);
-        let contact = |centre: [f32; 3], radius: f32| structure_contact_cluster(self.bsps.iter().map(|b| (b.index, &b.structure, b.leaf_clusters.as_slice())), centre, radius);
+        let contact = |center: [f32; 3], radius: f32| structure_contact_cluster(self.bsps.iter().map(|b| (b.index, &*b.collision.structure, &b.collision.leaf_clusters[..])), center, radius);
         let contact: Option<&dyn Fn([f32; 3], f32) -> Option<ClusterReference>> = if creating && retry.finds_by_contact() { Some(&contact) } else { None };
         object_stored_location(retry, contact, &|p| self.locate(p), sphere, position)
     }
@@ -3108,8 +3189,8 @@ impl ObstructionWorld {
         self.bsp(c.bsp)?.sound_clusters.get(usize::from(c.cluster)).copied()
     }
 
-    /// The listener's nearest portal by distance to its centre over the
-    /// listener cluster's (and seam neighbours') portal lists, updating on a
+    /// The listener's nearest portal by distance to its center over the
+    /// listener cluster's (and seam neighbors') portal lists, updating on a
     /// strict improvement (H3 `0x18015C88C`; Ares
     /// `game_sound_find_closest_portal`).
     fn nearest_listener_portal(&self, c: ClusterReference, listener: [f32; 3]) -> Option<SoundPortal> {
@@ -3121,7 +3202,7 @@ impl ObstructionWorld {
             let Some(list) = b.cluster_portals.get(usize::from(candidate.cluster)) else { continue };
             for &p in list {
                 let Some(portal) = b.portals.get(usize::from(p)) else { continue };
-                let d = len(sub(listener, portal.centroid));
+                let d = length(minus(listener, portal.centroid));
                 if best.as_ref().is_none_or(|(bd, _)| d < *bd) {
                     best = Some((d, *portal));
                 }
@@ -3183,106 +3264,6 @@ impl ObstructionWorld {
     }
 }
 
-/// A saved `instance kd hierarchy`: its nodes' `(cluster index, collidable
-/// headers' instance indices)` and its `hash data` count.
-type KdMembership = (Vec<(i32, Vec<u16>)>, usize);
-
-/// The saved `instance kd hierarchy`'s nodes as `(cluster index, collidable
-/// headers' instance indices)` and its `hash data` count; `None` when it
-/// has no nodes (every loose Reach kit BSP read for reach-instances.md:
-/// Sword Base saves 1,795 placements and empty hash and node blocks).
-fn read_kd_membership(root: &TagStruct<'_>) -> Option<KdMembership> {
-    let kd = root.field("instance kd hierarchy").and_then(|f| f.as_struct())?;
-    let nodes = elements_of(&kd, "nodes");
-    if nodes.is_empty() {
-        return None;
-    }
-    let nodes = nodes
-        .iter()
-        .map(|n| {
-            let cluster = n.read_int_any("cluster index").map_or(-1, |v| v as i32);
-            let placements = elements_of(n, "collidable headers").iter().filter_map(|h| h.read_int_any("instance index").and_then(|v| u16::try_from(v).ok())).collect();
-            (cluster, placements)
-        })
-        .collect();
-    Some((nodes, elements_of(&kd, "hash data").len()))
-}
-
-/// Reach: give `b` its instance collision, and the saved hierarchy's
-/// registration when it has nodes. `true` when the index must be built
-/// instead (the hierarchy is empty: reach-registration.md; `reach_tag_test`
-/// `0x140141E80` from `0x14008B1E0` / `0x14008B230`), which
-/// [`build_reach_instance_indices`] does for every such BSP together.
-fn attach_reach_instances(level: &Level, b: &mut ObstructionBsp, kd: Option<KdMembership>, notes: &mut Vec<String>) -> bool {
-    let Some(collision) = level.collision.bsp(b.index) else { return false };
-    b.instances = collision.instances.clone();
-    if b.instances.instances.is_empty() {
-        return false;
-    }
-    match kd {
-        Some((nodes, slots)) => {
-            let index = InstanceIndex::from_kd_nodes(&nodes, slots);
-            if index.members.is_empty() {
-                notes.push(format!("InputUnavailable: BSP {}: no collidable instance is registered; its instances do not obstruct", b.index));
-            }
-            b.instance_index = index;
-            false
-        }
-        None => {
-            if level.bsps.iter().any(|l| l.index == b.index) {
-                true
-            } else {
-                notes.push(format!("InputUnavailable: BSP {}: no structure model; its instances do not obstruct", b.index));
-                false
-            }
-        }
-    }
-}
-
-/// What [`build_reach_instance_indices`] reads from a Reach BSP's tag:
-/// `super node parent mappings`, `super node recursable_masks`, the
-/// `structure_super_node_traversal_geometry_block` portal lists and every
-/// `instanced geometry instances` row (`has_collision` is filled by the
-/// caller from the collision definitions). Unreadable values read as
-/// none / zero.
-fn read_registration_tags(root: &TagStruct<'_>) -> InstanceRegistrationTags {
-    let parents = elements_of(root, "super node parent mappings")
-        .iter()
-        .map(|m| SuperNodeParent {
-            parent_super_node: m.read_int_any("parent_super_node_index").and_then(|v| i16::try_from(v).ok()).unwrap_or(-1),
-            parent_internal_node: m.read_int_any("parent_internal_node_index").and_then(|v| i8::try_from(v).ok()).unwrap_or(-1),
-            above: has_flag(m, "flags", "above"),
-            // A long: its bits as stored.
-            traversal_geometry_mask: m.read_int_any("has_traversal_geometry_mask").map_or(0, |v| v as u32),
-            first_traversal_geometry: m.read_int_any("first_traversal_geometry_index").and_then(|v| i16::try_from(v).ok()).unwrap_or(-1),
-        })
-        .collect();
-    let recursable_masks = elements_of(root, "super node recursable_masks").iter().map(|m| m.read_int_any("mask").map_or(0, |v| v as u16)).collect();
-    let traversal_portals = elements_of(root, "structure_super_node_traversal_geometry_block")
-        .iter()
-        .map(|g| elements_of(g, "portal_indices").iter().filter_map(|i| i.read_int_any("index").and_then(|v| u16::try_from(v).ok())).collect())
-        .collect();
-    let instances = elements_of(root, "instanced geometry instances")
-        .iter()
-        .map(|r| {
-            let real = |name: &str| r.read_real(name).unwrap_or(0.0);
-            let center = r.read_point3d("world bounding sphere center");
-            let seam = |k: usize| r.read_int_any(&format!("seam bit vector {k}")).map_or(0, |v| v as u32);
-            RegistrationInstance {
-                bounds: [[real("bounds x0"), real("bounds x1")], [real("bounds y0"), real("bounds y1")], [real("bounds z0"), real("bounds z1")]],
-                center: [center.x, center.y, center.z],
-                radius: real("world bounding sphere radius"),
-                seam_bits: [seam(0), seam(1), seam(2), seam(3)],
-                render_only: has_flag(r, "flags", "render only"),
-                does_not_block_aoe: has_flag(r, "flags", "does not block aoe damage"),
-                pathfinding_none: r.read_enum_option("pathfinding policy").as_deref() == Some("none"),
-                has_collision: false,
-            }
-        })
-        .collect();
-    InstanceRegistrationTags { parents, recursable_masks, traversal_portals, instances }
-}
-
 impl Default for ObstructionWorld {
     fn default() -> Self {
         ObstructionWorld::empty()
@@ -3300,22 +3281,13 @@ fn test_instance(geometry: &InstancedGeometry, inst: &InstanceCollision, p: [f32
     model.test_vector(lp, lv, max_t, CollisionTestFlags::front_facing()).map(|h| h.t)
 }
 
-/// Whether `p + t·v`, `t` in `[0, t1]`, comes within `r` of `c`.
-fn segment_reaches_sphere(p: [f32; 3], v: [f32; 3], t1: f32, c: [f32; 3], r: f32) -> bool {
-    let pc = sub(c, p);
-    let vv = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-    let t = if vv > 0.0 { ((pc[0] * v[0] + pc[1] * v[1] + pc[2] * v[2]) / vv).clamp(0.0, t1.max(0.0)) } else { 0.0 };
-    let d = [pc[0] - v[0] * t, pc[1] - v[1] * t, pc[2] - v[2] * t];
-    d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= r * r
-}
-
 /// The nearest object hit of `p + t·v` (`t` over the whole segment) of
 /// `kinds`, passing through `ignore`; with `want`, only that object counts
 /// (the targeted query on one object's model). The collider ignores one
 /// object per query, so the walk steps past a skipped hit and ignores it on
 /// the next query, at most eight times (a skipped object behind the new
 /// start shows only back faces to a front-face test).
-fn objects_first_hit(objects: &dyn ObjectColliders, p: [f32; 3], v: [f32; 3], kinds: ObjectKinds, ignore: Option<u32>, want: Option<u32>) -> Option<ObjectHit> {
+fn objects_first_hit(objects: &dyn ObjectColliders, p: [f32; 3], v: [f32; 3], kinds: ObjectKinds, ignore: Option<ObjectIndex>, want: Option<ObjectIndex>) -> Option<ObjectHit> {
     let (mut from, mut skip) = (0.0f32, ignore);
     for _ in 0..8 {
         let rest = 1.0 - from;
@@ -3347,14 +3319,6 @@ fn unit(v: f32) -> f32 {
 
 fn finite(p: [f32; 3]) -> bool {
     p.iter().all(|v| v.is_finite())
-}
-
-fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn len(v: [f32; 3]) -> f32 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
 }
 
 #[cfg(test)]
@@ -3433,17 +3397,19 @@ pub(crate) mod tests {
         let portal = SoundPortal { back: 1, front: 0, centroid: [0.0, 0.0, 0.5 * (bottom + top)], normal: [0.0, 0.0, 1.0], radius, blocks_sound: false };
         ObstructionWorld::from_bsps(vec![ObstructionBsp {
             index: 0,
-            structure: slab(bottom, top),
-            leaf_clusters: vec![0, 1],
+            collision: collision(slab(bottom, top), vec![0, 1], InstancedGeometry::default()),
             portals: vec![portal],
             cluster_portals: vec![vec![0], vec![0]],
             sound_clusters: Vec::new(),
             sound_pas: None,
             pvs: None,
             h2_cluster_distances: None,
-            instances: InstancedGeometry::default(),
-            instance_index: InstanceIndex::default(),
+            instance_index: Arc::default(),
         }])
+    }
+
+    fn collision(structure: CollisionBspModel, leaf_clusters: Vec<u16>, instances: InstancedGeometry) -> Arc<BspCollision> {
+        Arc::new(BspCollision { structure: Arc::new(structure), leaf_clusters: leaf_clusters.into(), instances })
     }
 
     pub(crate) fn h2_door_test_world() -> ObstructionWorld {
@@ -3452,18 +3418,16 @@ pub(crate) mod tests {
 
     pub(crate) fn h2_door_test_world_with_machines(machines: &[(u32, u32, u32)]) -> ObstructionWorld {
         use crate::scenario::scenario::ObjectIdSource;
-        use crate::sound::sound_scene::OwnerLocator;
 
         let mut w = world(-0.1, 0.1, 100.0);
-        w.bsps[0].h2_cluster_distances = Some(H2ClusterDistances::LegacyPas { cluster_count: 2, bytes: vec![0x7F] });
+        w.bsps[0].h2_cluster_distances = far_clusters();
         w.classic_active_structures = vec![(0, Some(TagReference { group: Some(u32::from_be_bytes(*b"sbsp")), path: "bsp".to_owned() }))];
-        let mut locations = H2DoorLocations::new(2, vec![0b10, 0b01], vec![0]);
+        let mut locations = H2DoorLocations::new(2, Arc::from([0b10u32, 0b01]), vec![0]);
         locations.set_candidates(vec![(0, machines.iter().enumerate().map(|(i, &(object, _, _))| {
-            h2_doors::DoorCandidate { datum: i as u32, object, distance: i as f32 * 0.25, side: 0 }
+            h2_doors::DoorCandidate { datum: i as u32, object: ObjectIndex(object), distance: i as f32 * 0.25, side: 0 }
         }).collect())]);
         w.h2_doors.locations.insert(0, locations);
-        w.h2_door_machines = machines.iter().map(|&(object, unique_id, block_index)| (object, H2DoorMachine {
-            locator: OwnerLocator::Placement { source: "scenario".to_owned(), kind: ObjectType::Machine.into(), block_index },
+        w.h2_door_machines = machines.iter().map(|&(object, unique_id, _)| (ObjectIndex(object), H2DoorMachine {
             unique_id,
             source: Some(ObjectIdSource::Editor),
             origin_bsp: None,
@@ -3473,26 +3437,34 @@ pub(crate) mod tests {
         w
     }
 
+    /// Halo 2's PAS byte for the longest distance, 256, between the two
+    /// clusters of [`world`].
+    fn far_clusters() -> Option<Arc<H2ClusterDistances>> {
+        Some(Arc::new(H2ClusterDistances::LegacyPas { cluster_count: 2, bytes: vec![0x7F] }))
+    }
+
     /// [`world`] as Halo CE sees it: one PAS byte between the two clusters
     /// and a PVS row per cluster (`visible`: each cluster sees the other).
     fn ce_world(byte: u8, visible: bool) -> ObstructionWorld {
         let mut w = world(-0.1, 0.1, 100.0);
-        w.bsps[0].sound_pas = Some(vec![byte]);
+        w.bsps[0].sound_pas = Some(Arc::from([byte]));
         let other = if visible { 0b11 } else { 0 };
         w.bsps[0].pvs = Some(ClusterPvs { cluster_count: 2, rows: vec![0b01 | other, 0b10 | other], doors_closed: None });
         w
     }
 
-    /// A placed object standing across every segment at its middle.
+    /// A placed object of one type standing across every segment at its
+    /// middle.
     #[derive(Debug)]
-    struct Panel(u32);
+    struct Panel(ObjectType);
 
     impl ObjectColliders for Panel {
-        fn test_vector_ignoring(&self, p: [f32; 3], v: [f32; 3], kinds: ObjectKinds, ignore: Option<u32>) -> Option<crate::physics::collisions::ObjectHit> {
-            if ignore == Some(self.0) || !kinds.contains(ObjectType::Machine) {
+        fn test_vector_ignoring(&self, p: [f32; 3], v: [f32; 3], kinds: ObjectKinds, ignore: Option<ObjectIndex>) -> Option<ObjectHit> {
+            let object = ObjectIndex(5);
+            if ignore == Some(object) || !kinds.contains(self.0) {
                 return None;
             }
-            Some(crate::physics::collisions::ObjectHit { t: 0.5, point: [p[0] + v[0] * 0.5, p[1] + v[1] * 0.5, p[2] + v[2] * 0.5], normal: [0.0, 0.0, 1.0], object: self.0 })
+            Some(ObjectHit { t: 0.5, point: [p[0] + v[0] * 0.5, p[1] + v[1] * 0.5, p[2] + v[2] * 0.5], normal: [0.0, 0.0, 1.0], object })
         }
     }
 
@@ -3656,7 +3628,7 @@ pub(crate) mod tests {
         // `0x891490`: `j + i(N − 1) − i(i + 1)/2 − 1`, N = 4.
         let mut w = world(-0.1, 0.1, 100.0);
         w.bsps[0].cluster_portals = vec![Vec::new(); 4];
-        w.bsps[0].sound_pas = Some(vec![10, 11, 12, 13, 14, 15]);
+        w.bsps[0].sound_pas = Some(Arc::from([10u8, 11, 12, 13, 14, 15]));
         let b = &w.bsps[0];
         let pairs = [((0, 1), 10), ((0, 2), 11), ((0, 3), 12), ((1, 2), 13), ((1, 3), 14), ((2, 3), 15)];
         for ((i, j), byte) in pairs {
@@ -3720,21 +3692,30 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ce_machines_block_the_ray_until_they_leave_rest() {
+    fn ce_scenery_and_machines_block_the_ray_as_they_stand() {
         // Same cluster, clear structure: pas 0, own PVS, the ray misses.
-        let mut w = ce_world(2, true);
+        let w = ce_world(2, true);
         let (l, s) = ([0.0, 0.0, 2.0], [1.0, 0.0, 3.0]);
-        assert_eq!(w.obstruct_detail(GameId::HaloCe, l, s, 0.0), ObstructionDetail::default());
-        // A machine across the segment: a hit; obstruction 1.4(1 − d/d) = 0.
-        w.set_objects(Arc::new(Panel(5)));
-        let d = w.obstruct_detail(GameId::HaloCe, l, s, 0.0);
-        near(d.door_occlusion, CE_VISIBLE_OCCLUSION);
-        near(d.obstruction, 0.0);
-        // Opening: out of the ray; back at rest: in it again.
-        w.set_machine_position(GameId::HaloCe, 5, 0.25);
-        assert_eq!(w.obstruct_detail(GameId::HaloCe, l, s, 0.0), ObstructionDetail::default());
-        w.set_machine_position(GameId::HaloCe, 5, 0.0);
-        near(w.obstruct_detail(GameId::HaloCe, l, s, 0.0).door_occlusion, CE_VISIBLE_OCCLUSION);
+        let detail = || w.obstruct_detail(GameId::HaloCe, l, s, 0.0);
+        assert_eq!(detail(), ObstructionDetail::default());
+        for kind in [ObjectType::Scenery, ObjectType::Machine] {
+            // Across the segment: a hit; obstruction 1.4(1 − d/d) = 0.
+            w.set_object_colliders(Some(Arc::new(Panel(kind))));
+            near(detail().door_occlusion, CE_VISIBLE_OCCLUSION);
+            near(detail().obstruction, 0.0);
+            // A device's position is Halo 3's door value; here only the
+            // colliders say where a machine stands.
+            w.set_machine_position(GameId::HaloCe, ObjectIndex(5), 0.25);
+            near(detail().door_occlusion, CE_VISIBLE_OCCLUSION);
+            // Out of the way.
+            w.set_object_colliders(None);
+            assert_eq!(detail(), ObstructionDetail::default(), "{kind:?}");
+        }
+        // Flags `0xC0E1` name no other type.
+        for kind in [ObjectType::Biped, ObjectType::Vehicle, ObjectType::Weapon, ObjectType::Control] {
+            w.set_object_colliders(Some(Arc::new(Panel(kind))));
+            assert_eq!(detail(), ObstructionDetail::default(), "{kind:?}");
+        }
     }
 
     #[test]
@@ -3745,7 +3726,7 @@ pub(crate) mod tests {
         assert_eq!(at(0.25), 29491.0 / 65535.0);
         assert_eq!(at(0.5), 19661.0 / 65535.0);
         assert_eq!(at(1.0), 0.0);
-        // Reach reads its word back centred.
+        // Reach reads its word back centered.
         assert_eq!(door_occlusion_from_position(GameId::HaloReach, (0.0, 0.6), 1.0), 0.5 / 65536.0);
         near(door_occlusion_from_position(GameId::HaloReach, (0.0, 0.6), 0.0), 0.6);
     }
@@ -3754,18 +3735,45 @@ pub(crate) mod tests {
     fn a_machine_position_drives_its_game_portals() {
         let mut w = world(-0.001, 0.001, 1.0);
         w.doors = vec![DoorOccluder { bsp: 0, game_portal: 0, sides: [vec![cref(0)], vec![cref(1)]], candidates: Vec::new(), near_clusters: None }];
-        w.devices = vec![DoorDevice { unique_id: 9, created: Some(7), bsp: 0, game_portals: 0..1, occlusion_bounds: (0.0, 0.6) }];
+        w.devices = vec![DoorDevice { unique_id: 9, created: Some(ObjectIndex(7)), bsp: 0, game_portals: 0..1, occlusion_bounds: (0.0, 0.6) }];
         let door = |w: &ObstructionWorld| w.obstruct_detail(GameId::Halo3, [0.0, 0.0, 2.0], [0.0, 0.0, -2.0], 0.0).door_occlusion;
         assert_eq!(door(&w), 0.0, "an unwritten slot is open");
-        w.set_machine_position(GameId::Halo3, 7, 0.0);
+        w.set_machine_position(GameId::Halo3, ObjectIndex(7), 0.0);
         assert_eq!(door(&w), 39321.0 / 65535.0);
-        w.set_machine_position(GameId::Halo3, 7, 0.5);
+        w.set_machine_position(GameId::Halo3, ObjectIndex(7), 0.5);
         assert_eq!(door(&w), 19661.0 / 65535.0);
-        w.set_machine_position(GameId::Halo3, 7, 1.0);
+        w.set_machine_position(GameId::Halo3, ObjectIndex(7), 1.0);
         assert_eq!(door(&w), 0.0);
         // Another machine writes nothing here.
-        w.set_machine_position(GameId::Halo3, 8, 0.0);
+        w.set_machine_position(GameId::Halo3, ObjectIndex(8), 0.0);
         assert_eq!(door(&w), 0.0);
+        // The later titles have the same door.
+        for game in [GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
+            w.set_machine_position(game, ObjectIndex(7), 0.0);
+            let shut = w.obstruct_detail(game, [0.0, 0.0, 2.0], [0.0, 0.0, -2.0], 0.0).door_occlusion;
+            assert_eq!(shut, door_occlusion_from_position(game, (0.0, 0.6), 0.0), "{game:?}");
+            near(shut, 0.6);
+        }
+    }
+
+    #[test]
+    fn removing_a_door_clears_its_cached_loss_until_it_returns() {
+        let mut w = world(-0.001, 0.001, 1.0);
+        w.doors = vec![DoorOccluder { bsp: 0, game_portal: 0, sides: [vec![cref(0)], vec![cref(1)]], candidates: Vec::new(), near_clusters: None }];
+        let machine = ObjectIndex(7);
+        let bounds = (0.2, 0.6);
+        w.devices = vec![DoorDevice { unique_id: 9, created: Some(machine), bsp: 0, game_portals: 0..1, occlusion_bounds: bounds }];
+        for game in [GameId::Halo3Odst, GameId::Halo4, GameId::Halo2Amp] {
+            let door = || w.obstruct_detail(game, [0.0, 0.0, 2.0], [0.0, 0.0, -2.0], 0.0).door_occlusion;
+            w.set_machine_position(game, machine, 0.0);
+            assert_eq!(door(), door_occlusion_from_position(game, bounds, 0.0));
+            w.release_machine_portals(&[ObjectIndex(8)]);
+            assert_eq!(door(), door_occlusion_from_position(game, bounds, 0.0));
+            w.release_machine_portals(&[machine]);
+            assert_eq!(door(), 0.0);
+            w.set_machine_position(game, machine, 1.0);
+            assert_eq!(door(), door_occlusion_from_position(game, bounds, 1.0));
+        }
     }
 
     #[test]
@@ -3784,7 +3792,7 @@ pub(crate) mod tests {
     #[test]
     fn a_current_audibility_row_binds_its_doors() {
         let mut w = world(-0.001, 0.001, 1.0);
-        let maps = HashMap::from([(0, vec![0i16])]);
+        let maps: [(BspIndex, Arc<[i16]>); 1] = [(0, Arc::from([0i16]))];
         w.apply_audibility(&row(0), &maps).unwrap();
         assert_eq!(w.doors.len(), 1);
         let door = &w.doors[0];
@@ -3801,7 +3809,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_stale_audibility_row_changes_nothing() {
-        let maps = HashMap::new();
+        let maps: [(BspIndex, Arc<[i16]>); 0] = [];
         // A direct portal pair at a non-zero distance (h3-zone-doors.md).
         let mut w = world(-0.001, 0.001, 1.0);
         assert!(w.apply_audibility(&row(5), &maps).is_err());
@@ -3893,19 +3901,19 @@ pub(crate) mod tests {
     /// entry). Cluster 4 lists the keystone, cluster 7 both.
     fn keystone_world() -> ObstructionWorld {
         let mut w = world(z(0.576_635), 0.3, 100.0);
-        w.bsps[0].instances = InstancedGeometry {
-            instances: vec![placed(1048, 0, 0.0), placed(1618, 1, 0.0)],
-            definitions: vec![Some(slab(z(0.503_288), z(0.245_525))), Some(slab(z(1.0 - 0.318_809), -0.2))],
+        Arc::make_mut(&mut w.bsps[0].collision).instances = InstancedGeometry {
+            instances: vec![placed(1048, 0, 0.0), placed(1618, 1, 0.0)].into(),
+            definitions: vec![Some(slab(z(0.503_288), z(0.245_525))), Some(slab(z(1.0 - 0.318_809), -0.2))].into(),
             ..InstancedGeometry::default()
         };
-        w.bsps[0].instance_index = InstanceIndex::from_cluster_buckets(&[vec![1048], vec![1048, 1618]], |_| true);
+        w.bsps[0].instance_index = Arc::new(InstanceIndex::from_cluster_buckets(&[vec![1048], vec![1048, 1618]], |_| true));
         w
     }
 
     const LISTENER: [f32; 3] = [0.0, 0.0, 1.0];
     const SOURCE: [f32; 3] = [0.0, 0.0, -1.0];
 
-    fn reach(w: &ObstructionWorld, ignore_object: Option<u32>) -> ObstructionResult {
+    fn reach(w: &ObstructionWorld, ignore_object: Option<ObjectIndex>) -> ObstructionResult {
         w.obstruct_query(GameId::HaloReach, LISTENER, SOURCE, &ObstructionQuery { source_radius: 0.0, ignore_object, ..ObstructionQuery::default() })
     }
 
@@ -3962,7 +3970,7 @@ pub(crate) mod tests {
     #[test]
     fn unregistered_or_render_only_placements_do_not_obstruct() {
         let mut w = keystone_world();
-        w.bsps[0].instance_index = InstanceIndex::from_cluster_buckets(&[vec![1048], vec![1048, 1618]], |p| p != 1048);
+        w.bsps[0].instance_index = Arc::new(InstanceIndex::from_cluster_buckets(&[vec![1048], vec![1048, 1618]], |p| p != 1048));
         w.set_policy(WIDE);
         let r = reach(&w, None);
         // The wall is met first now; the spanner from the source.
@@ -4005,10 +4013,10 @@ pub(crate) mod tests {
     /// over the whole plane, front faces only (a ray going down meets the
     /// top, going up the bottom).
     #[derive(Debug)]
-    struct Blocks(Vec<(u32, ObjectType, f32, f32)>);
+    struct Blocks(Vec<(ObjectIndex, ObjectType, f32, f32)>);
 
     impl ObjectColliders for Blocks {
-        fn test_vector_ignoring(&self, p: [f32; 3], v: [f32; 3], kinds: ObjectKinds, ignore: Option<u32>) -> Option<ObjectHit> {
+        fn test_vector_ignoring(&self, p: [f32; 3], v: [f32; 3], kinds: ObjectKinds, ignore: Option<ObjectIndex>) -> Option<ObjectHit> {
             let mut best: Option<ObjectHit> = None;
             for &(object, kind, lo, hi) in &self.0 {
                 if ignore == Some(object) || !kinds.contains(kind) || v[2] == 0.0 {
@@ -4037,7 +4045,7 @@ pub(crate) mod tests {
     #[test]
     fn a_machine_behind_the_wall_counts_only_under_the_ordinary_reverse() {
         // The panel met from the source at 0.223705.
-        let w = wall_world(Blocks(vec![(5, ObjectType::Machine, z(1.0 - 0.223_705), -0.4)]));
+        let w = wall_world(Blocks(vec![(ObjectIndex(5), ObjectType::Machine, z(1.0 - 0.223_705), -0.4)]));
         w.set_policy(WIDE);
         let r = reach(&w, None);
         near(r.detail.obstruction, 0.221_422);
@@ -4046,7 +4054,7 @@ pub(crate) mod tests {
         near(reach(&w, None).detail.obstruction, 0.021_761);
         // The source ignoring the panel restores the structure result.
         w.set_policy(WIDE);
-        near(reach(&w, Some(5)).detail.obstruction, 0.021_761);
+        near(reach(&w, Some(ObjectIndex(5))).detail.obstruction, 0.021_761);
         // The structure mask never meets it.
         w.set_policy(ObstructionPolicy::default());
         near(reach(&w, None).detail.obstruction, 0.021_761);
@@ -4056,15 +4064,15 @@ pub(crate) mod tests {
     fn a_machine_before_the_wall_is_the_first_hit_and_the_wall_extends_its_exit() {
         // Panel entered at 0.223698, left at 0.326295: both modes give
         // 0.352937 (reach-dispatch.md).
-        let w = wall_world(Blocks(vec![(5, ObjectType::Machine, z(0.326_295), z(0.223_698))]));
+        let w = wall_world(Blocks(vec![(ObjectIndex(5), ObjectType::Machine, z(0.326_295), z(0.223_698))]));
         for policy in [WIDE, WIDE_TARGETED] {
             w.set_policy(policy);
             let r = reach(&w, None);
             near(r.detail.obstruction, 0.352_937);
-            assert_eq!(r.first_hit.map(|h| h.kind), Some(ObstructionHitKind::Object { object: 5 }), "{policy:?}");
+            assert_eq!(r.first_hit.map(|h| h.kind), Some(ObstructionHitKind::Object { object: ObjectIndex(5) }), "{policy:?}");
         }
         // A biped is not in the wide mask's object types.
-        let w = wall_world(Blocks(vec![(6, ObjectType::Biped, z(0.326_295), z(0.223_698))]));
+        let w = wall_world(Blocks(vec![(ObjectIndex(6), ObjectType::Biped, z(0.326_295), z(0.223_698))]));
         w.set_policy(WIDE);
         assert_eq!(reach(&w, None).first_hit.map(|h| h.kind), Some(ObstructionHitKind::Structure { bsp: 0 }));
     }
@@ -4074,28 +4082,29 @@ pub(crate) mod tests {
         // A scenery block between the machine and the source: the targeted
         // query steps past it to the machine's own exit (a failed query
         // would give 1 − 0.223698).
-        let w = wall_world(Blocks(vec![(5, ObjectType::Machine, z(0.326_295), z(0.223_698)), (7, ObjectType::Scenery, z(0.40), z(0.38))]));
+        let w = wall_world(Blocks(vec![(ObjectIndex(5), ObjectType::Machine, z(0.326_295), z(0.223_698)), (ObjectIndex(7), ObjectType::Scenery, z(0.40), z(0.38))]));
         w.set_policy(WIDE_TARGETED);
         near(reach(&w, None).detail.obstruction, 0.352_937);
     }
 
     #[test]
     fn the_cache_is_keyed_by_policy_ignore_pose_and_membership() {
-        let w = wall_world(Blocks(vec![(5, ObjectType::Machine, z(1.0 - 0.223_705), -0.4)]));
+        let w = wall_world(Blocks(vec![(ObjectIndex(5), ObjectType::Machine, z(1.0 - 0.223_705), -0.4)]));
         w.set_policy(WIDE);
         near(reach(&w, None).detail.obstruction, 0.221_422);
-        near(reach(&w, Some(5)).detail.obstruction, 0.021_761);
+        near(reach(&w, Some(ObjectIndex(5))).detail.obstruction, 0.021_761);
         w.set_policy(WIDE_TARGETED);
         near(reach(&w, None).detail.obstruction, 0.021_761);
         w.set_policy(WIDE);
         assert_eq!(w.live.lock().unwrap().cache.len(), 3);
         // A pose change (here: the panel gone) drops the cached results.
-        w.set_object_colliders(Some(Arc::new(Blocks(Vec::new()))));
+        let gone: Arc<dyn ObjectColliders> = Arc::new(Blocks(Vec::new()));
+        w.set_object_colliders(Some(gone.clone()));
         assert!(w.live.lock().unwrap().cache.is_empty());
         near(reach(&w, None).detail.obstruction, 0.021_761);
-        w.objects_moved();
-        assert!(w.live.lock().unwrap().cache.is_empty());
-        reach(&w, None);
+        // The colliders it already has are no change.
+        w.set_object_colliders(Some(gone));
+        assert_eq!(w.live.lock().unwrap().cache.len(), 1);
         w.set_instance_membership(0, InstanceIndex::default());
         assert!(w.live.lock().unwrap().cache.is_empty());
     }
@@ -4139,7 +4148,6 @@ pub(crate) mod tests {
             center: [0.5 * (x0 + x1), 0.0, 0.0],
             radius: 0.5,
             seam_bits: [seam_bits, 0, 0, 0],
-            has_collision: true,
             ..RegistrationInstance::default()
         }
     }
@@ -4153,6 +4161,9 @@ pub(crate) mod tests {
             instances,
         }
     }
+
+    /// Every placement of these tests has a definition with collision.
+    const COLLIDES: &[bool] = &[true; 1619];
 
     fn key(cluster: u16, super_node: u32, internal_node: u8) -> InstanceIndexKey {
         InstanceIndexKey { cluster, super_node, internal_node }
@@ -4175,7 +4186,7 @@ pub(crate) mod tests {
         let supernodes = vec![leaves];
         let clusters = vec![cluster(vec![0, 1], Vec::new())];
         let t = tags(vec![narrow(2.5, 2.9, 0), narrow(-0.5, 0.5, 0)]);
-        let bsp = InstanceRegistrationBsp { index: 0, super_nodes: &supernodes, clusters: &clusters, portals: &[], tags: &t };
+        let bsp = InstanceRegistrationBsp { index: 0, super_nodes: &supernodes, clusters: &clusters, portals: &[], tags: &t, collides: COLLIDES };
         let built = build_reach_instance_indices(&[bsp], &SeamMap::default());
         let (index_bsp, index) = &built[0];
         assert_eq!(*index_bsp, 0);
@@ -4214,6 +4225,11 @@ pub(crate) mod tests {
         let bsp = InstanceRegistrationBsp { tags: &none, ..bsp };
         let built = build_reach_instance_indices(&[bsp], &SeamMap::default());
         assert!(built[0].1.tree.is_empty() && built[0].1.members.is_empty());
+        // Placement 1's definition has no collision: in the tree, but no ray
+        // takes it.
+        let bsp = InstanceRegistrationBsp { tags: &t, collides: &[true], ..bsp };
+        let index = build_reach_instance_indices(&[bsp], &SeamMap::default()).remove(0).1;
+        assert_eq!(index.members, vec![0]);
     }
 
     #[test]
@@ -4231,7 +4247,7 @@ pub(crate) mod tests {
         let mut t = tags(vec![narrow(-8.0, 8.0, 0)]);
         t.recursable_masks = vec![0x7FFF, 0x7FFF];
         t.parents.push(SuperNodeParent { parent_super_node: 0, parent_internal_node: 7, ..SuperNodeParent::default() });
-        let bsp = InstanceRegistrationBsp { index: 0, super_nodes: &supernodes, clusters: &clusters, portals: &[], tags: &t };
+        let bsp = InstanceRegistrationBsp { index: 0, super_nodes: &supernodes, clusters: &clusters, portals: &[], tags: &t, collides: COLLIDES };
         let index = build_reach_instance_indices(&[bsp], &SeamMap::default()).remove(0).1;
         let registered: Vec<u8> = index.tree.iter().filter(|n| !n.collidable.is_empty()).map(|n| n.key.internal_node).collect();
         let mut sorted = registered;
@@ -4242,7 +4258,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn seam_bits_register_into_the_neighbouring_bsp_and_its_traversal_portals() {
+    fn seam_bits_register_into_the_neighboring_bsp_and_its_traversal_portals() {
         use crate::structures::structure_seams::{SeamClusterMapping, SeamMapping};
         use crate::visibility::visibility_collection::PortalFlags;
         let supernodes = vec![x_supernode(|k| leaf_ref(k as u32))];
@@ -4273,8 +4289,8 @@ pub(crate) mod tests {
         let run = |seam_bits: u32| {
             let own_tags = tags(vec![narrow(2.5, 2.9, seam_bits)]);
             let bsps = [
-                InstanceRegistrationBsp { index: 0, super_nodes: &supernodes, clusters: &own, portals: &[], tags: &own_tags },
-                InstanceRegistrationBsp { index: 1, super_nodes: &supernodes, clusters: &across, portals: &portals, tags: &across_tags },
+                InstanceRegistrationBsp { index: 0, super_nodes: &supernodes, clusters: &own, portals: &[], tags: &own_tags, collides: COLLIDES },
+                InstanceRegistrationBsp { index: 1, super_nodes: &supernodes, clusters: &across, portals: &portals, tags: &across_tags, collides: &[] },
             ];
             build_reach_instance_indices(&bsps, &seams)
         };
@@ -4322,7 +4338,7 @@ pub(crate) mod tests {
         let clusters = vec![cluster(vec![0], Vec::new()), cluster(vec![1], Vec::new())];
         let t = tags(vec![narrow(2.5, 2.9, 0), narrow(2.5, 2.9, 0)]);
         let supernodes = structure.supernodes.clone().unwrap();
-        let bsp = InstanceRegistrationBsp { index: 0, super_nodes: &supernodes, clusters: &clusters, portals: &[], tags: &t };
+        let bsp = InstanceRegistrationBsp { index: 0, super_nodes: &supernodes, clusters: &clusters, portals: &[], tags: &t, collides: COLLIDES };
         let index = build_reach_instance_indices(&[bsp], &SeamMap::default()).remove(0).1;
         assert!(index.is_keyed());
         // Leaf 10 (cell 25, x 2..3) is in cluster 0: placement 0 only.
@@ -4347,7 +4363,8 @@ pub(crate) mod tests {
     fn keyed_keystone_world(spanner_cluster: usize) -> ObstructionWorld {
         let mut w = keystone_world();
         let supernodes = vec![x_supernode(|_| 0x4000_0000)];
-        w.bsps[0].structure.supernodes = Some(supernodes.clone());
+        let geometry = Arc::make_mut(&mut w.bsps[0].collision);
+        geometry.structure = Arc::new(CollisionBspModel { supernodes: Some(supernodes.clone()), ..CollisionBspModel::clone(&geometry.structure) });
         let mut clusters: Vec<StructureClusterInfo> = (0..3).map(|_| cluster(Vec::new(), Vec::new())).collect();
         for c in &mut clusters {
             c.bounds = bounds3([-10.0, 10.0], [-10.0, 10.0], [-10.0, 10.0]);
@@ -4356,11 +4373,11 @@ pub(crate) mod tests {
         clusters[1].instance_buckets[0].instances = vec![1048];
         clusters[spanner_cluster].instance_buckets[0].instances.push(1618);
         let mut instances = vec![RegistrationInstance::default(); 1619];
-        instances[1048] = RegistrationInstance { bounds: [[-0.5, 0.5], [-0.5, 0.5], [-1.0, 1.0]], radius: 30.0, has_collision: true, ..RegistrationInstance::default() };
+        instances[1048] = RegistrationInstance { bounds: [[-0.5, 0.5], [-0.5, 0.5], [-1.0, 1.0]], radius: 30.0, ..RegistrationInstance::default() };
         instances[1618] = instances[1048];
         let t = tags(instances);
-        let bsp = InstanceRegistrationBsp { index: 0, super_nodes: &supernodes, clusters: &clusters, portals: &[], tags: &t };
-        w.bsps[0].instance_index = build_reach_instance_indices(&[bsp], &SeamMap::default()).remove(0).1;
+        let bsp = InstanceRegistrationBsp { index: 0, super_nodes: &supernodes, clusters: &clusters, portals: &[], tags: &t, collides: COLLIDES };
+        w.bsps[0].instance_index = Arc::new(build_reach_instance_indices(&[bsp], &SeamMap::default()).remove(0).1);
         w
     }
 
@@ -4415,21 +4432,6 @@ pub(crate) mod tests {
             // Out of range: the game asserts.
             assert_eq!(d.distance(0, 4), None);
             assert_eq!(d.distance(4, 4), None);
-        }
-    }
-
-    #[test]
-    fn h2_packed_index_matches_the_research_form() {
-        // `j + i(N − 1) − i(i + 1)/2 − 1` (0x52B330) = `i·N − i(i + 1)/2 + j − i − 1`.
-        for n in 2..12usize {
-            let mut next = 0;
-            for i in 0..n {
-                for j in i + 1..n {
-                    assert_eq!(H2ClusterDistances::index(n, i, j), i * n - i * (i + 1) / 2 + j - i - 1);
-                    assert_eq!(H2ClusterDistances::index(n, j, i), next, "row-major over the upper triangle");
-                    next += 1;
-                }
-            }
         }
     }
 
@@ -4509,7 +4511,7 @@ pub(crate) mod tests {
     fn odst_has_no_same_cluster_early_out() {
         // Both sides of the slab are cluster 0.
         let mut w = world(-0.1, 0.1, 100.0);
-        w.bsps[0].leaf_clusters = vec![0, 0];
+        Arc::make_mut(&mut w.bsps[0].collision).leaf_clusters = Arc::from([0u16, 0]);
         let (l, s) = ([0.0, 0.0, 2.0], [0.0, 0.0, -2.0]);
         assert_eq!(w.obstruct_detail(GameId::Halo3, l, s, 0.0), ObstructionDetail::default());
         let d = w.obstruct_detail(GameId::Halo3Odst, l, s, 0.0);
@@ -4550,7 +4552,7 @@ pub(crate) mod tests {
         let (l, s) = ([0.0, 0.0, 5.0], [0.0, 0.0, -5.0]);
         // A large source without cluster distances: the ray stands.
         near(w.obstruct_query(GameId::Halo2, l, s, &huge()).detail.obstruction, 0.02);
-        w.bsps[0].h2_cluster_distances = Some(H2ClusterDistances::LegacyPas { cluster_count: 2, bytes: vec![0x7F] });
+        w.bsps[0].h2_cluster_distances = far_clusters();
         w.invalidate();
         // With distances: the cluster path, no ray.
         let r = w.obstruct_query(GameId::Halo2, l, s, &huge());
@@ -4568,12 +4570,12 @@ pub(crate) mod tests {
         // Listener above the slab (cluster 0), source below (cluster 1), 10 apart.
         let mut w = world(-0.1, 0.1, 100.0);
         assert_eq!(w.h2_cluster_path_obstruction([0.0, 0.0, 5.0], [0.0, 0.0, -5.0]), None, "no distance source");
-        w.bsps[0].h2_cluster_distances = Some(H2ClusterDistances::LegacyPas { cluster_count: 2, bytes: vec![0x7F] });
+        w.bsps[0].h2_cluster_distances = far_clusters();
         near(w.h2_cluster_path_obstruction([0.0, 0.0, 5.0], [0.0, 0.0, -5.0]).unwrap(), 1.0 - 10.0 / (10.0 + 256.0));
         // One cluster: 0.
         assert_eq!(w.h2_cluster_path_obstruction([0.0, 0.0, 5.0], [1.0, 0.0, 6.0]), Some(0.0));
         // A zero path distance: nothing obstructs.
-        w.bsps[0].h2_cluster_distances = Some(H2ClusterDistances::Audibility { cluster_count: 2, bounds: (1.0, 2.0), codes: vec![0] });
+        w.bsps[0].h2_cluster_distances = Some(Arc::new(H2ClusterDistances::Audibility { cluster_count: 2, bounds: (1.0, 2.0), codes: vec![0] }));
         near(w.h2_cluster_path_obstruction([0.0, 0.0, 5.0], [0.0, 0.0, -5.0]).unwrap(), 0.0);
     }
 
@@ -4582,9 +4584,8 @@ pub(crate) mod tests {
     /// audibility source (acoustic-dsp.md H2 row).
     #[test]
     fn h2_elongation_takes_audibility_row_zero() {
-        let Some(source) = crate::tag_files::test_kits::kit_source(GameId::Halo2) else { return };
-        let reader = crate::tag_files::test_kits::kit_loader(&source);
-        let tag = reader.load("scenarios\\multi\\elongation\\elongation", "scenario_structure_bsp", *b"sbsp").expect("elongation's BSP reads");
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo2) else { return };
+        let tag = kit.tags().tag((b"sbsp", "scenarios\\multi\\elongation\\elongation")).expect("elongation's BSP reads");
         let root = tag.root();
         assert_eq!(root.field("sound PAS data").and_then(|f| f.as_data()).map_or(0, <[u8]>::len), 0, "elongation stores no sound PAS bytes");
         let distances = H2ClusterDistances::read(&root).expect("a distance source");
@@ -4602,33 +4603,33 @@ pub(crate) mod tests {
 
     #[test]
     fn h2_high_charity_rebuilds_the_machine_mapping_from_loose_tags() {
-        use crate::objects::object_placement::CreationOptions;
-        use crate::scenario::scenario_zone_state::level_load;
-        use crate::tag_files::test_kits::{definitions_root, kit_source};
+        use crate::objects::object_placement::{CreationOptions, ObjectInputs, level_objects};
+        use crate::scenario::scenario_zone_state::LevelInputs;
 
-        let Some(source) = kit_source(GameId::Halo2) else { return };
-        let tags = BackendTags::new(Arc::new(source), GameId::Halo2, &definitions_root());
-        let path = "scenarios\\solo\\07a_highcharity\\07a_highcharity";
-        let mut level = level_load(&tags, path, Some(BspSelection::SingleBsp(2)), &CreationOptions::default()).expect("High Charity BSP 2");
-        let bsp = tags.read_tag_shared("scenario_structure_bsp", "scenarios\\solo\\07a_highcharity\\high_2").expect("high_2 structure");
-        let row = elements_of(&bsp.root(), "audibility")[0];
-        let mapping = elements_of(&row, "machine door mapping");
+        let Some(kit) = crate::tag_files::test_kits::kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
+        let bsp = tags.tag((b"sbsp", "scenarios\\solo\\07a_highcharity\\high_2")).expect("high_2 structure");
+        let mapping = bsp.root().elements("audibility").first().expect("an audibility row").elements("machine door mapping");
         assert_eq!(mapping.len(), 31);
         assert!(mapping.iter().all(|entry| entry.read_int_any("machine door index") == Some(-1)));
 
-        // The preview's object IDs can be assigned in a different order.
-        level.objects.reverse();
-        let object = |id| {
-            level.objects.iter().position(|o| {
-                let p = &level.scenario.placements[o.placement as usize];
-                p.kind == ObjectType::Machine && p.unique_id == id
-            }).expect("created machine") as u32
+        let inputs = LevelInputs {
+            scenario: "scenarios\\solo\\07a_highcharity\\07a_highcharity",
+            selection: Some(BspSelection::SingleBsp(2)),
+            creation: CreationOptions::default(),
+            previous: None,
+            threads: 1,
         };
+        let mut level = Level::load(&tags, &inputs).expect("High Charity BSP 2");
+        // The level can number its objects in a different order.
+        Arc::make_mut(&mut level.objects).reverse();
+        let objects = level_objects(&level, &ObjectInputs { cubemaps: &[], held_weapons: false }, &tags);
+        let object = |id| placed_machines(&level, &objects).find(|(_, _, placement)| placement.unique_id == id).expect("created machine").0;
         let cluster = |cluster| ClusterReference { bsp: 2, cluster };
-        let world = ObstructionWorld::read(&level, &tags);
+        let world = ObstructionWorld::read(&level, &objects, &tags, None);
         let game_portals = world.h2_doors.locations[&2].game_portals();
         let index = |portal| game_portals.iter().position(|&p| p == portal).expect("owned portal");
-        assert!(index(1) < index(3), "resource row 28's datum predates row 31's even with reversed preview IDs");
+        assert!(index(1) < index(3), "resource row 28's datum predates row 31's even with reversed object numbers");
         // Resource machine 28 (unique ID 21067) owns cluster portal 1,
         // the first door PAS row, with back/front 42/84.
         assert_eq!(world.h2_door_source_cluster(object(21067), cluster(42)), Some(cluster(42)));
@@ -4638,57 +4639,16 @@ pub(crate) mod tests {
         assert_eq!(world.h2_door_source_cluster(object(21300), cluster(93)), Some(cluster(93)));
         assert_eq!(world.h2_door_source_cluster(object(21300), cluster(36)), None);
         assert_eq!(world.h2_door_source_cluster(object(669515907), cluster(42)), None, "a platform never answers for a door portal");
+        // The same level again is the same world.
+        assert!(Arc::ptr_eq(&world, &ObstructionWorld::read(&level, &objects, &tags, Some(&world))));
     }
 
     #[test]
     fn h2_competing_doors_choose_a_survivor_only_at_activation() {
-        use blam_tags::{TagFieldData, TagFile};
-        use blam_tags_definitions::runtime::TagReference;
-        use crate::objects::object_placement::CreatedObject;
-        use crate::scenario::scenario::{BspPolicy, Placement, PlacementSource, scenario_load};
-        use crate::scenario::scenario_constants::BspMask;
-        use crate::tag_files::test_kits::definitions_root;
-        use crate::visibility::visibility_collection::{BspPortals, ClusterPortals, PortalFlags, PortalGraph};
+        use super::h2_doors::{ConnectedMachine, portal_candidates};
+        use crate::visibility::visibility_collection::{BspPortals, ClusterPortals, PortalFlags};
         use crate::visibility::visibility_portal_activation::DoorPortals;
 
-        let definitions = definitions_root().join("halo2_mcc");
-        let scenario_tag = TagFile::new(definitions.join("scenario.json")).expect("scenario definitions");
-        let mut door = TagFile::new(definitions.join("device_machine.json")).expect("machine definitions");
-        door.root_mut().field_path_mut("device/object/bounding radius").unwrap().set(TagFieldData::Real(2.0)).unwrap();
-        let mut platform = door.clone();
-        platform.root_mut().field_mut("type").unwrap().set_option("platform").unwrap();
-        assert_eq!(platform.root().read_enum_name("type").as_deref(), Some("platform"));
-        let tags = BackendTags::documents_only(GameId::Halo2)
-            .with_document("scenario", "doors", scenario_tag)
-            .with_document("device_machine", "far", door.clone())
-            .with_document("device_machine", "near", door);
-        let mut scenario = scenario_load(&tags, "doors").expect("in-memory scenario");
-        let active = BspMask::single(0);
-        let placement = |path: &str, z, block_index| Placement {
-            kind: ObjectType::Machine,
-            definition: Some(TagReference { group: Some(u32::from_be_bytes(*b"mach")), path: path.to_owned() }),
-            name: None,
-            position: pt(0.0, 0.0, z),
-            rotation: Default::default(),
-            scale: 1.0,
-            flags: Default::default(),
-            stored_can_attach: BspMask::EMPTY,
-            manual_bsps: BspMask::EMPTY,
-            origin_bsp: Some(0),
-            unique_id: block_index,
-            source: PlacementSource::Scenario,
-            editor_folder: None,
-            parent: None,
-            variant: None,
-            change_colors: None,
-            device: None,
-            multiplayer: None,
-            id_source: None,
-            bsp_policy: BspPolicy::Default,
-            block_index,
-            bounds: None,
-        };
-        scenario.placements = vec![placement("far", 0.8, 1), placement("near", 0.3, 0)];
         let portal = Portal {
             back: 1,
             front: 0,
@@ -4699,58 +4659,56 @@ pub(crate) mod tests {
             radius: 1.5,
         };
         let bsp = BspPortals { portals: vec![portal], clusters: vec![ClusterPortals { portals: vec![0], ..Default::default() }; 2], ..Default::default() };
-        let mut level = Level {
-            scenario,
-            active,
-            bsps: Vec::new(),
-            collision: Default::default(),
-            portals: PortalGraph { bsps: vec![bsp], doors: vec![DoorPortals { bsp: 0, portals: vec![0], device_id: None }], ..Default::default() },
-            objects: vec![CreatedObject { placement: 0, bsps: active, device_position: None }, CreatedObject { placement: 1, bsps: active, device_position: None }],
-            selection: BspSelection::SingleBsp(0),
-            warnings: Vec::new(),
-            stats: Default::default(),
-        };
-        let mut world = h2_door_test_world();
+        let portals = PortalGraph { bsps: vec![bsp], doors: vec![DoorPortals { bsp: 0, portals: vec![0], device_id: None }], ..Default::default() };
+        let (far, close) = (ObjectIndex(0), ObjectIndex(1));
+        let machine = |object, z| ConnectedMachine { object, sphere: BoundingSphere { center: [0.0, 0.0, z], radius: 2.0 }, clusters: vec![cref(0), cref(1)] };
+        // The one nearer the portal is the later one in the datum order.
+        let both = [machine(far, 0.8), machine(close, 0.3)];
         // Listener 0 uses the front PAS row, which selects the back
         // cluster (1), distinct from the two machines' root cluster (0).
-        let survivor = [0.0, 0.0, 0.8];
-        assert_eq!(world.h2_object_location(survivor, 2.0, survivor, true), Some(cref(0)));
-        world.h2_doors.locations.insert(0, H2DoorLocations::new(2, vec![0b01, 0b10], vec![0]));
-        let assert_owner = |world: &ObstructionWorld, expected| {
-            for object in 0..2 {
-                assert_eq!(world.h2_door_source_cluster(object, cref(0)), (expected == Some(object)).then_some(cref(1)), "preview object {object}");
-            }
+        let activated = |machines: &[ConnectedMachine]| {
+            let mut world = h2_door_test_world_with_machines(&[(0, 10, 0), (1, 20, 1)]);
+            let mut locations = H2DoorLocations::new(2, Arc::from([0b01u32, 0b10]), vec![0]);
+            locations.set_candidates(portal_candidates(&portals, machines).remove(&0).unwrap_or_default());
+            world.h2_doors.locations.insert(0, locations);
+            world
         };
-        world.rebuild_h2_door_locations(&level, &tags, &[]);
-        assert_owner(&world, Some(1));
-
-        // Retiring a live machine revokes its range but leaves the
-        // projection and the other machine's range unchanged.
+        let owner = |world: &ObstructionWorld, state: &H2DoorState| {
+            let answers: Vec<_> = [far, close].into_iter().filter(|&object| state.source_cluster(world, object, cref(0)) == Some(cref(1))).collect();
+            assert!(answers.len() < 2, "one machine at most answers for a portal");
+            answers.first().copied()
+        };
+        let world = activated(&both);
         let mut live = world.h2_door_state();
-        live.remove_level_objects(&[1]);
-        assert_eq!(live.source_cluster(&world, 1, cref(0)), None);
-        assert_eq!(live.source_cluster(&world, 0, cref(0)), None);
-        assert_owner(&world, Some(1));
-        live.remove_level_objects(&[0]);
-        assert_eq!(live.source_cluster(&world, 0, cref(0)), None);
+        assert_eq!(owner(&world, &live), Some(close));
 
-        world.exclude_h2_door_activation_objects(&[1]);
-        assert_owner(&world, Some(0)); // Activation excludes objects already removed.
-        world.rebuild_h2_door_locations(&level, &tags, &[0, 1]);
-        assert_owner(&world, None);
-        world.rebuild_h2_door_locations(&level, &tags, &[]);
-        assert_owner(&world, Some(1)); // A fresh activation uses the same baked PAS.
-        let near = level.objects.pop().unwrap();
-        world.rebuild_h2_door_locations(&level, &tags, &[]);
-        assert_owner(&world, Some(0)); // A placement row alone cannot win.
-        level.objects.push(near);
-        level.objects[1].bsps = BspMask::EMPTY;
-        world.rebuild_h2_door_locations(&level, &tags, &[]);
-        assert_owner(&world, Some(0)); // A live object outside the BSP partition cannot win.
-        level.objects[1].bsps = active;
-        let edited_tags = tags.with_document("device_machine", "near", platform);
-        world.rebuild_h2_door_locations(&level, &edited_tags, &[]);
-        assert_owner(&world, Some(0)); // A replaced definition can no longer own the portal.
+        // Deleting the live machine takes its portals; the other one is not
+        // promoted, and the level's own activation is as it was.
+        live.remove_level_objects(&[close]);
+        assert_eq!(owner(&world, &live), None);
+        assert_eq!(owner(&world, &world.h2_door_state()), Some(close));
+
+        // An edit that keeps both keeps the owner; one that replaces its
+        // definition does not, and another activation chooses again.
+        let mut live = world.h2_door_state();
+        live.remap_level_objects(&world, &activated(&both));
+        assert_eq!(owner(&world, &live), Some(close));
+        let mut edited = activated(&both[..1]);
+        edited.h2_door_machines.get_mut(&close).expect("the replaced machine").definition.path = "platform".to_owned();
+        live.remap_level_objects(&world, &edited);
+        assert_eq!(owner(&edited, &live), None);
+        assert_eq!(owner(&edited, &edited.h2_door_state()), Some(far));
+
+        // A machine that reaches neither cluster, or whose sphere stops
+        // short of the portal, cannot own it.
+        let elsewhere = ConnectedMachine { clusters: Vec::new(), ..machine(close, 0.3) };
+        let away = machine(close, 4.0);
+        for other in [elsewhere, away] {
+            let world = activated(&[machine(far, 0.8), other]);
+            assert_eq!(owner(&world, &world.h2_door_state()), Some(far));
+        }
+        let none = activated(&[]);
+        assert_eq!(owner(&none, &none.h2_door_state()), None);
     }
 
     #[test]
@@ -4767,21 +4725,21 @@ pub(crate) mod tests {
     }
 
     /// Halo 2's object location (`0x86E9E0`, `0x8733E0`): the bounding
-    /// sphere's centre decides; with the centre in the slab, a new object
+    /// sphere's center decides; with the center in the slab, a new object
     /// takes the first leaf its sphere reaches (the lower one, back first),
     /// a reconnecting one, or a sphere reaching no leaf, its origin's.
     #[test]
-    fn h2_object_location_takes_the_centre_then_the_sphere_then_the_origin() {
+    fn h2_object_location_takes_the_center_then_the_sphere_then_the_origin() {
         let w = world(-0.1, 0.1, 100.0);
         let above = [0.0, 0.0, 5.0];
-        assert_eq!(w.h2_object_location([0.0, 0.0, -3.0], 0.5, above, true), Some(cref(1)), "the centre wins over the origin");
+        assert_eq!(w.h2_object_location([0.0, 0.0, -3.0], 0.5, above, true), Some(cref(1)), "the center wins over the origin");
         assert_eq!(w.h2_object_location([0.0; 3], 0.5, above, true), Some(cref(1)), "the sphere's first leaf");
         assert_eq!(w.h2_object_location([0.0; 3], 0.5, above, false), Some(cref(0)), "a reconnect skips the sphere");
         assert_eq!(w.h2_object_location([0.0; 3], 0.05, above, true), Some(cref(0)), "a sphere inside the slab reaches no leaf");
         assert_eq!(w.h2_object_location([0.0; 3], 0.05, [0.0; 3], true), None);
     }
 
-    /// The other titles' root object location: the sphere's centre first,
+    /// The other titles' root object location: the sphere's center first,
     /// then what each looks for next, for a new object and a moved one.
     #[test]
     fn object_location_follows_each_titles_rule() {
@@ -4790,7 +4748,7 @@ pub(crate) mod tests {
         let (inside, below) = ([0.0; 3], [0.0, 0.0, -5.0]);
         for game in [GameId::HaloCe, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach] {
             for creating in [true, false] {
-                assert_eq!(w.object_location(game, &sphere(3.0, 0.5), below, creating), Some(cref(0)), "{game:?}: the centre wins over the origin");
+                assert_eq!(w.object_location(game, &sphere(3.0, 0.5), below, creating), Some(cref(0)), "{game:?}: the center wins over the origin");
             }
         }
         for creating in [true, false] {
@@ -4827,7 +4785,7 @@ pub(crate) mod tests {
         }
         // Halo 2's large sources: the path between the two locations.
         let mut w = world(-0.1, 0.1, 100.0);
-        w.bsps[0].h2_cluster_distances = Some(H2ClusterDistances::LegacyPas { cluster_count: 2, bytes: vec![0x7F] });
+        w.bsps[0].h2_cluster_distances = far_clusters();
         let path = |from: [f32; 3], query: ObstructionQuery| w.obstruct_query(GameId::Halo2, from, below, &ObstructionQuery { huge_transmission: true, ..query }).detail.obstruction;
         near(path(above, ObstructionQuery::default()), 1.0 - 4.0 / 260.0);
         near(path(above, source(0)), 0.0);
@@ -4841,14 +4799,14 @@ pub(crate) mod tests {
     fn a_door_machine_sounds_from_the_listeners_side_of_its_portal() {
         let mut w = world(-0.001, 0.001, 1.0);
         w.doors = vec![DoorOccluder { bsp: 0, game_portal: 3, sides: [vec![cref(0)], vec![cref(1)]], candidates: Vec::new(), near_clusters: Some([cref(5), cref(6)]) }];
-        let device = |created: u32, game_portals: Range<u16>| DoorDevice { unique_id: created, created: Some(created), bsp: 0, game_portals, occlusion_bounds: (0.0, 0.6) };
+        let device = |created: u32, game_portals: Range<u16>| DoorDevice { unique_id: created, created: Some(ObjectIndex(created)), bsp: 0, game_portals, occlusion_bounds: (0.0, 0.6) };
         w.devices = vec![device(7, 3..5), device(8, 4..5)];
         w.rooms = HashMap::from([(cref(2), cref(1))]);
-        assert_eq!(w.door_source_cluster(7, cref(0)), Some(cref(5)));
-        assert_eq!(w.door_source_cluster(7, cref(1)), Some(cref(6)));
-        assert_eq!(w.door_source_cluster(7, cref(2)), Some(cref(6)), "the listener's room decides, not its cluster");
-        assert_eq!(w.door_source_cluster(7, cref(3)), None, "a room neither side reaches");
-        assert_eq!(w.door_source_cluster(8, cref(0)), None, "a portal with no door occluder");
-        assert_eq!(w.door_source_cluster(9, cref(0)), None, "a machine that drives no door");
+        assert_eq!(w.door_source_cluster(ObjectIndex(7), cref(0)), Some(cref(5)));
+        assert_eq!(w.door_source_cluster(ObjectIndex(7), cref(1)), Some(cref(6)));
+        assert_eq!(w.door_source_cluster(ObjectIndex(7), cref(2)), Some(cref(6)), "the listener's room decides, not its cluster");
+        assert_eq!(w.door_source_cluster(ObjectIndex(7), cref(3)), None, "a room neither side reaches");
+        assert_eq!(w.door_source_cluster(ObjectIndex(8), cref(0)), None, "a portal with no door occluder");
+        assert_eq!(w.door_source_cluster(ObjectIndex(9), cref(0)), None, "a machine that drives no door");
     }
 }

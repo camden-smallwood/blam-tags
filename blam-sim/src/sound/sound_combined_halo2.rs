@@ -87,6 +87,7 @@
 //! object, combine or range to tell the two apart.
 
 use super::*;
+use crate::sound::looping_sound_manager::SoundLookup;
 use crate::sound::sound_range_halo2::{H2RecordState, H2Refresh};
 
 /// Halo 2: the record walk's state of an owner's looping-sound records
@@ -239,8 +240,8 @@ impl SoundWorld {
     /// Give owner `index`'s running loop `slot` its remastered peer slot if
     /// it needs one and has none (remastered mode only, `0x455790`), and
     /// start it: a copy of the instance's record (marker, scale functions,
-    /// rests, effect slot and scale: `0x455790` copies
-    /// record bytes 2–31) over the peer's definition, its own generator.
+    /// effect slot and scale: `0x455790` copies record bytes 2–31) over the
+    /// peer's definition, its own generator.
     /// The peer's start joins the peer definition's shared loop when that
     /// definition combines ([`Self::join_combined`]), else it is the
     /// instance's own loop.
@@ -323,11 +324,9 @@ impl SoundWorld {
             producer: l.producer,
             looping: Arc::clone(&peer),
             controller,
-            marker: l.marker.clone(),
-            primary_scale: l.primary_scale.clone(),
-            alternate_function: l.alternate_function.clone(),
-            primary_rest: l.primary_rest,
-            alternate_rest: l.alternate_rest,
+            marker: l.marker,
+            primary: l.primary,
+            secondary: l.secondary,
             effect: l.effect,
             fixed_scale: l.fixed_scale,
             stopping: false,
@@ -1110,7 +1109,7 @@ impl SoundWorld {
     fn h2_attachment_record_key(&self, index: usize, l: &OwnerLoop) -> Option<u32> {
         let owner = self.owners.get(index)?;
         let a = owner.planned.attachments.iter().find(|a| u32::from(a.ordinal) == l.ordinal)?;
-        Some(if a.looping.eq_ignore_ascii_case(&l.looping.path) { l.ordinal } else { l.ordinal | H2_PEER_RANGE_KEY })
+        Some(if a.looping.path.eq_ignore_ascii_case(&l.looping.path) { l.ordinal } else { l.ordinal | H2_PEER_RANGE_KEY })
     }
 
     /// The record-pool index of owner `index`'s loop `l` (`0x451950` walks
@@ -1156,8 +1155,10 @@ impl SoundWorld {
     pub(super) fn h2_attachment_peer_union_refreshes(&self, peer: &LoopingSoundDefinition) -> bool {
         (0..self.owners.len()).filter(|&i| self.owners[i].present && self.combines(i, peer)).any(|i| {
             self.owners[i].planned.attachments.iter().any(|b| {
-                self.looping_for(&b.looping)
-                    .and_then(|def| self.h2_split_peer_definition(&def))
+                self.plan
+                    .loops
+                    .of(&b.looping)
+                    .and_then(|def| self.h2_split_peer_definition(def))
                     .is_some_and(|p| p.path.eq_ignore_ascii_case(&peer.path))
                     && self.h2_attachment_refreshes(i, b, peer)
             })
@@ -1299,11 +1300,9 @@ impl SoundWorld {
             producer: ProducerKind::Attachment,
             looping: Arc::clone(peer),
             controller,
-            marker: a.marker.clone(),
-            primary_scale: a.primary_scale.clone(),
-            alternate_function: a.alternate_function.clone(),
-            primary_rest: a.primary_rest,
-            alternate_rest: a.alternate_rest,
+            marker: a.marker,
+            primary: a.primary,
+            secondary: a.secondary,
             effect: None,
             fixed_scale: None,
             stopping: false,
@@ -1350,7 +1349,7 @@ impl SoundWorld {
             let ordinal = u32::from(a.ordinal);
             records.insert(ordinal, H2RecordState::NEW);
             order.push(ordinal);
-            if self.settings.h2_remastered && self.looping_for(&a.looping).is_some_and(|l| self.h2_split_peer_definition(&l).is_some()) {
+            if self.settings.h2_remastered && self.plan.loops.of(&a.looping).is_some_and(|l| self.h2_split_peer_definition(l).is_some()) {
                 records.insert(ordinal | H2_PEER_RANGE_KEY, H2RecordState::NEW);
                 order.push(ordinal | H2_PEER_RANGE_KEY);
             }
@@ -1542,10 +1541,10 @@ impl SoundWorld {
         }
         let gate = self.h2_attachment_gate(index, a, looping);
         let owner = self.owners.get(index)?;
-        let active = Self::activity_unavailable(owner, a.primary_scale.as_ref(), a.primary_rest).is_none();
+        let active = Self::activity_unavailable(owner, a.primary).is_none();
         // `0x457FB0`: `0x4D3B00()` (cinematic in progress), record type 1
         // and object type 1 (vehicle).
-        let vehicle = owner.planned.kind == Some(ObjectTypeKey::from(ObjectType::Vehicle));
+        let vehicle = owner.planned.kind == Some(ObjectType::Vehicle);
         let force = force_continue(PREVIEW_CINEMATIC_IN_PROGRESS, true, vehicle);
         let loop_live = self.h2_record_loop_live(index, u32::from(a.ordinal), looping);
         Some((gate, active, force, loop_live))
@@ -1630,10 +1629,10 @@ impl SoundWorld {
             for b in &self.owners[i].planned.attachments {
                 let ordinal = u32::from(b.ordinal);
                 let mut keys = Vec::new();
-                if b.looping.eq_ignore_ascii_case(path) {
+                if b.looping.path.eq_ignore_ascii_case(path) {
                     keys.push(ordinal);
                 }
-                if self.settings.h2_remastered && self.looping_for(&b.looping).and_then(|d| self.h2_split_peer_definition(&d)).is_some_and(|p| p.path.eq_ignore_ascii_case(path)) {
+                if self.settings.h2_remastered && self.plan.loops.of(&b.looping).and_then(|d| self.h2_split_peer_definition(d)).is_some_and(|p| p.path.eq_ignore_ascii_case(path)) {
                     keys.push(ordinal | H2_PEER_RANGE_KEY);
                 }
                 for key in keys {
@@ -1796,7 +1795,7 @@ impl SoundWorld {
         if self.plan.game != GameId::Halo2 {
             return;
         }
-        let marker = self.owners.get(index).and_then(|o| o.loops.get(slot)).and_then(Option::as_ref).and_then(|l| l.marker.clone());
+        let marker = self.owners.get(index).and_then(|o| o.loops.get(slot)).and_then(Option::as_ref).and_then(|l| l.marker);
         let mut ids: Vec<RequestId> = self
             .live
             .iter()
@@ -1806,7 +1805,7 @@ impl SoundWorld {
         ids.sort();
         for id in ids {
             let Some(r) = self.live.get(&id) else { continue };
-            if class_stops_when_attached_to_object(self.plan.classes.class(r.sound.class)) {
+            if class_stops_when_attached_to_object(self.plan.tables.classes.class(r.sound.class)) {
                 continue;
             }
             let (role, path, kind, offset) = (r.role, r.sound.path.clone(), r.kind.clone(), r.offset);
@@ -1814,7 +1813,7 @@ impl SoundWorld {
             if !forgotten {
                 continue;
             }
-            let fixed = self.fixed_source(&kind, self.request_position(&kind, marker.as_deref(), offset));
+            let fixed = self.fixed_source(&kind, self.request_position(&kind, marker, offset));
             if let Some(r) = self.live.get_mut(&id) {
                 r.untracked = Some(fixed);
             }
@@ -1841,7 +1840,7 @@ impl SoundWorld {
     /// sound scenery object's record, never for an effect's.
     fn h2_effect_record_maximum(&self, looping: &LoopingSoundDefinition) -> f32 {
         let game = self.plan.game;
-        crate::sound::game_sound_spatialization::loop_distance_bounds(game, looping, &|p| self.plan.sound(p), &|c| self.plan.classes.class(c).cloned()).map_or(0.0, |b| b.maximum)
+        crate::sound::game_sound_spatialization::loop_distance_bounds(game, looping, &|p| self.plan.sound(p), &|c| self.plan.tables.classes.class(c).cloned()).map_or(0.0, |b| b.maximum)
     }
 
     /// `0x457FB0`'s range test of owner `index`'s effect record `l` on its
@@ -1851,7 +1850,7 @@ impl SoundWorld {
     fn h2_effect_record_in_range(&self, index: usize, l: &OwnerLoop) -> bool {
         let Some(owner) = self.owners.get(index) else { return true };
         let source_valid = effect_location_lost(self.plan.game, owner, l).is_none();
-        let position = Self::owner_point(owner, l.marker.as_deref());
+        let position = Self::owner_point(owner, l.marker);
         crate::sound::sound_range_halo2::effect_record_in_range(l.looping.flags.fake_spatialization_with_distance, source_valid, position, self.listener.position, self.h2_effect_record_maximum(&l.looping))
     }
 
@@ -1997,17 +1996,23 @@ impl SoundWorld {
 mod tests {
     use std::sync::Arc;
 
+    use blam_tags::TagName;
     use blam_tags::game::GameId;
+    use blam_tags::math::real_math::BoundingSphere;
+    use blam_tags_definitions::runtime::TagReference;
 
     use super::super::*;
     use super::H2_PEER_RANGE_KEY;
     use crate::game::world_clock::{Step, WorldClock};
+    use crate::objects::object_functions::names::FunctionName;
+    use crate::objects::object_placement::{ObjectIndex, ObjectOrigin, ObjectType};
+    use crate::sound::object_sounds::ObjectSounds;
     use crate::sound::looping_sound_definitions::{LoopFlags, LoopTrack, LoopingSoundDefinition};
-    use crate::sound::sound_classes::{SoundClass, SoundClasses};
+    use crate::sound::sound_classes::{SoundClass, SoundClasses, SoundTables};
     use crate::sound::sound_commands::PieceKind;
-    use crate::sound::sound_definitions::{SoundPermutation, SoundPitchRange};
+    use crate::sound::sound_definitions::{SkipFraction, SoundPermutation, SoundPitchRange};
     use crate::sound::sound_media::MediaRef;
-    use crate::sound::sound_scene::{OwnerLocator, PlannedAttachment, PlannedOwner, SoundPlan};
+    use crate::sound::sound_scene::{PlannedAttachment, PlannedOwner, SoundPlan, SourceOwner};
 
     const GAME: GameId = GameId::Halo2;
     const CLASSIC_LOOP: &str = "sound\\fire_loop";
@@ -2024,7 +2029,7 @@ mod tests {
         let mut permutations = Vec::new();
         for i in 0..3u16 {
             let media = Arc::new(MediaRef::synthetic(&format!("{path}#{i}"), 4800, 1, 48_000, 440.0 + f32::from(i)));
-            permutations.push(SoundPermutation { name: format!("p{i}"), skip_fraction: 0.0, gain_db: 0.0, media: Some(media.id), next_piece: None, sample_count: Some(4800), language_sample_counts: Vec::new() });
+            permutations.push(SoundPermutation { name: format!("p{i}"), skip: SkipFraction::Fixed(0.0), gain_db: 0.0, media: Some(media.id), next_piece: None, sample_count: Some(4800), language_sample_counts: Vec::new() });
             def.media.push(media);
         }
         def.pitch_ranges.push(SoundPitchRange {
@@ -2054,33 +2059,57 @@ mod tests {
             details: Vec::new(),
             remastered: remastered.map(str::to_owned),
             wwise: false,
-            maximum_radius: None,
+            maximum_radius: 0.0,
             notes: Vec::new(),
         })
     }
 
-    fn owner(block_index: u32, at: [f32; 3]) -> PlannedOwner {
+    fn tag(path: &str) -> TagReference {
+        TagReference { group: None, path: path.to_owned() }
+    }
+
+    fn add_sound(plan: &mut SoundPlan, sound: Arc<SoundDefinition>) {
+        plan.sounds.insert(TagName::new(&sound.path), sound);
+    }
+
+    fn add_loop(plan: &mut SoundPlan, looping: Arc<LoopingSoundDefinition>) {
+        plan.loops.insert(TagName::new(&looping.path), looping);
+    }
+
+    /// The plan's loop called `path`.
+    fn planned_loop(world: &SoundWorld, path: &str) -> Arc<LoopingSoundDefinition> {
+        world.plan.loops.get(&TagName::new(path)).cloned().expect("the plan's loop")
+    }
+
+    fn object(index: u32) -> SourceOwner {
+        SourceOwner::Object(ObjectIndex(index))
+    }
+
+    /// Where object `index` is among the world's owners.
+    fn owner_index(world: &SoundWorld, index: u32) -> usize {
+        world.owners.iter().position(|o| o.planned.owner == object(index)).expect("the object")
+    }
+
+    fn owner(index: u32, at: [f32; 3]) -> PlannedOwner {
         PlannedOwner {
-            locator: OwnerLocator::Placement { source: "levels\\test\\test".to_owned(), kind: crate::sound::sound_scene::ObjectTypeKey(9), block_index },
-            definition: Some("scenery\\fire".to_owned()),
-            kind: None,
-            name: None,
-            level_object: Some(block_index),
-            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, at[0], at[1], at[2]],
-            attachments: vec![PlannedAttachment { ordinal: 0, looping: CLASSIC_LOOP.to_owned(), marker: None, primary_scale: None, alternate_function: None, primary_rest: None, alternate_rest: None, turn_off_with: None }],
-            sound_scenery: None,
-            animation_graph: None,
-            effects: Vec::new(),
-            device: None,
-            markers: Vec::new(),
-            markers_known: false,
-            node_zero: None,
-            parent_marker: None,
-            model: None,
-            variant: None,
-            material_effects: None,
-            top_level_for_aoe_damage: false,
+            owner: object(index),
+            origin: Some(ObjectOrigin::Placed { created: index, placement: index }),
+            kind: Some(ObjectType::Scenery),
+            definition: Some(tag("scenery\\fire")),
+            parent: None,
             held: None,
+            name: None,
+            variant: None,
+            model: None,
+            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, at[0], at[1], at[2]],
+            markers: Vec::new(),
+            functions: Vec::new(),
+            attachments: vec![PlannedAttachment { ordinal: 0, looping: tag(CLASSIC_LOOP), marker: None, primary: None, secondary: None }],
+            sounds: Arc::new(ObjectSounds::default()),
+            rtpcs: Vec::new(),
+            sweeteners: Vec::new(),
+            sound_scenery: None,
+            effects: Vec::new(),
         }
     }
 
@@ -2100,19 +2129,20 @@ mod tests {
         limited.priority = 3;
         let free = SoundClass::unlimited(CLASSIC_CLASS, "object_looping_classic", 1.0, 50.0);
         let mut p = SoundPlan::empty(GAME);
-        p.insert_sound(sound(CLASSIC_BODY, CLASSIC_CLASS));
-        p.insert_sound(sound(PEER_BODY, PEER_CLASS));
+        add_sound(&mut p, sound(CLASSIC_BODY, CLASSIC_CLASS));
+        add_sound(&mut p, sound(PEER_BODY, PEER_CLASS));
         let classic = LoopFlags { combine_all_3d_playback: true, legacy_only: true, ..LoopFlags::default() };
         let peer = LoopFlags { combine_all_3d_playback: peer_combines, remastered_only: true, ..LoopFlags::default() };
-        p.insert_looping(looping(CLASSIC_LOOP, CLASSIC_BODY, classic, Some(PEER_LOOP)));
-        p.insert_looping(looping(PEER_LOOP, PEER_BODY, peer, None));
-        p.classes = Arc::new(SoundClasses { game: GAME, classes: vec![free, limited], source: String::new(), notes: Vec::new() });
+        add_loop(&mut p, looping(CLASSIC_LOOP, CLASSIC_BODY, classic, Some(PEER_LOOP)));
+        add_loop(&mut p, looping(PEER_LOOP, PEER_BODY, peer, None));
+        let classes = Arc::new(SoundClasses { game: GAME, classes: vec![free, limited], source: String::new(), notes: Vec::new() });
+        p.tables = Arc::new(SoundTables { classes, ..SoundTables::empty(GAME) });
         p.settings.h2_remastered = remastered;
         p.owners = (0..count)
             .map(|i| {
                 let angle = i as f32 * 1.1;
                 let r = 2.0 + 2.0 * i as f32;
-                owner(i, [r * angle.cos(), r * angle.sin(), 0.0])
+                Arc::new(owner(i, [r * angle.cos(), r * angle.sin(), 0.0]))
             })
             .collect();
         Arc::new(p)
@@ -2122,11 +2152,29 @@ mod tests {
         SoundWorld::new(WorldId { slot: 1, generation: 0 }, plan)
     }
 
-    fn advance(world: &mut SoundWorld, clock: &mut WorldClock) -> SoundBatch {
+    /// One step with the listener at `listener`, posing `owners`.
+    fn step_with(world: &mut SoundWorld, step: Step, listener: [f32; 3], owners: &[OwnerPose]) -> SoundBatch {
         let events = StepEvents::default();
-        let step: Step = clock.advance_ticks(6);
-        let input = SoundStep { step, listener: ListenerState::default(), listener_teleported: false, listener_cluster: ListenerCluster::default(), owners: &[], removed: &[], events: &events, weather: None, raining: None, underwater: None, skipped: &[] };
+        let input = SoundStep {
+            plan: world.plan.id,
+            step,
+            listener: ListenerState { position: listener, ..ListenerState::default() },
+            listener_teleported: false,
+            listener_cluster: ListenerCluster::default(),
+            owners,
+            absent: &[],
+            skipped: &[],
+            events: &events,
+            colliders: None,
+            rain: 0.0,
+            raining: None,
+            underwater: None,
+        };
         world.advance(&input)
+    }
+
+    fn advance(world: &mut SoundWorld, clock: &mut WorldClock) -> SoundBatch {
+        step_with(world, clock.advance_ticks(6), ListenerState::default().position, &[])
     }
 
     /// Starts and cancels per class over `updates` updates, and whether
@@ -2256,17 +2304,14 @@ mod tests {
         classic.playback.maximum_distance = Some(classic_max);
         let mut peer = (*sound(PEER_BODY, PEER_CLASS)).clone();
         peer.playback.maximum_distance = Some(peer_max);
-        p.insert_sound(Arc::new(classic));
-        p.insert_sound(Arc::new(peer));
-        p.owners = vec![owner(0, [20.0, 0.0, 0.0])];
+        add_sound(&mut p, Arc::new(classic));
+        add_sound(&mut p, Arc::new(peer));
+        p.owners = vec![Arc::new(owner(0, [20.0, 0.0, 0.0]))];
         Arc::new(p)
     }
 
     fn advance_at(world: &mut SoundWorld, clock: &mut WorldClock, listener: [f32; 3]) -> SoundBatch {
-        let events = StepEvents::default();
-        let step: Step = clock.advance_ticks(6);
-        let input = SoundStep { step, listener: ListenerState { position: listener, ..ListenerState::default() }, listener_teleported: false, listener_cluster: ListenerCluster::default(), owners: &[], removed: &[], events: &events, weather: None, raining: None, underwater: None, skipped: &[] };
-        world.advance(&input)
+        step_with(world, clock.advance_ticks(6), listener, &[])
     }
 
     /// `0x451950` refreshes every record and `0x457FB0` gates each on the
@@ -2282,9 +2327,9 @@ mod tests {
         for _ in 0..3 {
             advance_at(&mut world, &mut clock, [0.0; 3]);
         }
-        let peer = world.plan.looping(PEER_LOOP).expect("peer");
-        let classic = world.plan.looping(CLASSIC_LOOP).expect("classic");
-        let fire = world.owners.iter().position(|o| o.planned.level_object == Some(0)).expect("the fire");
+        let peer = planned_loop(&world, PEER_LOOP);
+        let classic = planned_loop(&world, CLASSIC_LOOP);
+        let fire = owner_index(&world, 0);
         let a = world.owners[fire].planned.attachments[0].clone();
         assert!(world.attachment_maximum(&world.owners[fire], &peer) < 20.0, "premise: the peer's maximum is below the distance");
         assert!(world.h2_attachment_refreshes(fire, &a, &classic), "the classic record is refreshed");
@@ -2340,13 +2385,13 @@ mod tests {
     #[test]
     fn halo2_controller_definition_clears_the_redirect_for_every_producer() {
         let combined = world(fire_plan(1, false, true));
-        let classic = combined.plan.looping(CLASSIC_LOOP).expect("classic");
+        let classic = planned_loop(&combined, CLASSIC_LOOP);
         assert!(combined.h2_controller_definition(&classic).remastered.is_none());
         let uncombined = world(Arc::new(uncombined_plan(1, true)));
-        let classic = uncombined.plan.looping(CLASSIC_LOOP).expect("classic");
+        let classic = planned_loop(&uncombined, CLASSIC_LOOP);
         assert!(uncombined.h2_controller_definition(&classic).remastered.is_none(), "neither side combines: the peer is still its own slot");
         assert_eq!(uncombined.h2_split_peer_definition(&classic).map(|p| p.path.clone()).as_deref(), Some(PEER_LOOP));
-        let peer = uncombined.plan.looping(PEER_LOOP).expect("peer");
+        let peer = planned_loop(&uncombined, PEER_LOOP);
         assert!(uncombined.h2_split_peer_definition(&peer).is_none(), "the peer has no redirect of its own");
     }
 
@@ -2386,7 +2431,7 @@ mod tests {
     fn uncombined_plan(count: u32, remastered: bool) -> SoundPlan {
         let mut p = (*fire_plan(count, false, remastered)).clone();
         let plain = LoopFlags { legacy_only: true, ..LoopFlags::default() };
-        p.insert_looping(looping(CLASSIC_LOOP, CLASSIC_BODY, plain, Some(PEER_LOOP)));
+        add_loop(&mut p, looping(CLASSIC_LOOP, CLASSIC_BODY, plain, Some(PEER_LOOP)));
         p
     }
 
@@ -2396,7 +2441,7 @@ mod tests {
     fn uncombined_ranged_plan(classic_max: f32, peer_max: f32) -> Arc<SoundPlan> {
         let mut p = (*ranged_plan(classic_max, peer_max)).clone();
         let plain = LoopFlags { legacy_only: true, ..LoopFlags::default() };
-        p.insert_looping(looping(CLASSIC_LOOP, CLASSIC_BODY, plain, Some(PEER_LOOP)));
+        add_loop(&mut p, looping(CLASSIC_LOOP, CLASSIC_BODY, plain, Some(PEER_LOOP)));
         Arc::new(p)
     }
 
@@ -2412,11 +2457,11 @@ mod tests {
         for _ in 0..3 {
             advance_at(&mut world, &mut clock, [0.0; 3]);
         }
-        let classic = world.plan.looping(CLASSIC_LOOP).expect("classic");
+        let classic = planned_loop(&world, CLASSIC_LOOP);
         assert!(!world.combines(0, &classic), "premise: the classic loop does not combine");
         assert_eq!(slots_of(&world, CLASSIC_LOOP).len(), 1, "the classic loop runs");
         assert!(slots_of(&world, PEER_LOOP).is_empty(), "no remastered loop out of its own range");
-        let fire = world.owners.iter().position(|o| o.planned.level_object == Some(0)).expect("the fire");
+        let fire = owner_index(&world, 0);
         assert!(world.owners[fire].out_of_range.contains_key(&H2_PEER_RANGE_KEY), "the peer record is marked out of range");
         for _ in 0..2 {
             advance_at(&mut world, &mut clock, [15.0, 0.0, 0.0]);
@@ -2440,27 +2485,25 @@ mod tests {
     #[test]
     fn halo2_remastered_peer_record_resumes_its_own_stopping_loop() {
         let mut p = uncombined_plan(1, true);
-        p.owners[0].attachments[0].primary_scale = Some("power".to_owned());
+        let fire = Arc::make_mut(&mut p.owners[0]);
+        fire.functions = vec![FunctionName::of("power")];
+        fire.attachments[0].primary = Some(0);
+        let transform = fire.transform;
         let mut world = world(Arc::new(p));
         let mut clock = WorldClock::new(60.0);
         let step = |world: &mut SoundWorld, clock: &mut WorldClock, power: f32| {
-            // The plan's owner: the world creates its owners at the first
-            // update (`SoundWorld::install`).
-            let o = &world.plan.owners[0];
             let pose = OwnerPose {
-                owner: OwnerRef::LevelObject(o.level_object.expect("a placement")),
-                transform: o.transform,
+                owner: object(0),
+                transform,
+                sphere: BoundingSphere { center: [transform[9], transform[10], transform[11]], radius: 0.0 },
                 markers: Vec::new(),
-                functions: vec![("power".to_owned(), power)],
-                node_zero: None,
-                teleported: false,
+                functions: vec![(0, power)],
+                velocity: [0.0; 3],
                 speed: None,
+                device: None,
+                scripted: false,
             };
-            let events = StepEvents::default();
-            let step: Step = clock.advance_ticks(6);
-            let poses = [pose];
-            let input = SoundStep { step, listener: ListenerState::default(), listener_teleported: false, listener_cluster: ListenerCluster::default(), owners: &poses, removed: &[], events: &events, weather: None, raining: None, underwater: None, skipped: &[] };
-            world.advance(&input)
+            step_with(world, clock.advance_ticks(6), ListenerState::default().position, &[pose])
         };
         let stopping_of = |world: &SoundWorld, path: &str| -> Vec<bool> { world.owners.iter().flat_map(|o| o.loops.iter().flatten()).filter(|l| l.looping.path.eq_ignore_ascii_case(path)).map(|l| l.stopping).collect() };
         step(&mut world, &mut clock, 1.0);
@@ -2514,14 +2557,14 @@ mod tests {
     /// listener at the origin for two updates, and the fire's index.
     fn effect_world(classic_max: f32, peer_max: f32, remastered: bool, flags: LoopFlags) -> (SoundWorld, WorldClock, usize) {
         let mut p = (*uncombined_ranged_plan(classic_max, peer_max)).clone();
-        p.insert_looping(looping(CLASSIC_LOOP, CLASSIC_BODY, flags, Some(PEER_LOOP)));
+        add_loop(&mut p, looping(CLASSIC_LOOP, CLASSIC_BODY, flags, Some(PEER_LOOP)));
         p.settings.h2_remastered = remastered;
         let mut world = world(Arc::new(p));
         let mut clock = WorldClock::new(60.0);
         for _ in 0..2 {
             advance_at(&mut world, &mut clock, [0.0; 3]);
         }
-        let fire = world.owners.iter().position(|o| o.planned.level_object == Some(0)).expect("the fire");
+        let fire = owner_index(&world, 0);
         (world, clock, fire)
     }
 
@@ -2661,11 +2704,9 @@ mod tests {
     /// A render-only step (no tick): `refresh_owners` and the record walk
     /// do not run.
     fn render_at(world: &mut SoundWorld, clock: &mut WorldClock, listener: [f32; 3]) -> SoundBatch {
-        let events = StepEvents::default();
         let step: Step = clock.advance_ticks(0);
         assert_eq!(step.ticks(), 0, "premise: a render-only step");
-        let input = SoundStep { step, listener: ListenerState { position: listener, ..ListenerState::default() }, listener_teleported: false, listener_cluster: ListenerCluster::default(), owners: &[], removed: &[], events: &events, weather: None, raining: None, underwater: None, skipped: &[] };
-        world.advance(&input)
+        step_with(world, step, listener, &[])
     }
 
     /// The game refreshes its records only in its update (`0x451950`): a
@@ -2730,21 +2771,21 @@ mod tests {
         let mut p = (*fire_plan(1, true, true)).clone();
         let mut far = owner(1, [300.0, 0.0, 0.0]);
         far.attachments.clear();
-        p.owners = vec![owner(0, [5.0, 0.0, 0.0]), far];
+        p.owners = vec![Arc::new(owner(0, [5.0, 0.0, 0.0])), Arc::new(far)];
         let mut world = world(Arc::new(p));
         let mut clock = WorldClock::new(60.0);
         for _ in 0..2 {
             advance_at(&mut world, &mut clock, [0.0; 3]);
         }
-        assert!(world.owners.iter().any(|o| o.planned.level_object == Some(0)), "the fire");
-        let far = world.owners.iter().position(|o| o.planned.level_object == Some(1)).expect("the effect's owner");
+        assert!(world.owners.iter().any(|o| o.planned.owner == object(0)), "the fire");
+        let far = owner_index(&world, 1);
         let effect = EffectSlot { instance: 11, slot: 0, event: u16::MAX };
         let mut batch = SoundBatch::default();
         world.start_effect_loop(far, effect, CLASSIC_LOOP, None, &mut batch);
         for _ in 0..2 {
             advance_at(&mut world, &mut clock, [0.0; 3]);
         }
-        let peer = world.plan.looping(PEER_LOOP).expect("peer");
+        let peer = planned_loop(&world, PEER_LOOP);
         assert!(world.combines(far, &peer), "premise: the peer definition combines");
         let slot = world.owners[far].loops.iter().position(|l| l.as_ref().is_some_and(|l| !l.stopping && l.effect == Some(effect) && l.looping.path.eq_ignore_ascii_case(PEER_LOOP))).expect("the effect's peer record");
         let l = world.owners[far].loops[slot].as_ref().expect("slot").clone();
@@ -2758,21 +2799,21 @@ mod tests {
         let mut p = (*fire_plan(1, true, true)).clone();
         let mut near_owner = owner(1, [5.0, 0.0, 0.0]);
         near_owner.attachments.clear();
-        p.owners = vec![owner(0, [300.0, 0.0, 0.0]), near_owner];
+        p.owners = vec![Arc::new(owner(0, [300.0, 0.0, 0.0])), Arc::new(near_owner)];
         let mut world = self::world(Arc::new(p));
         let mut clock = WorldClock::new(60.0);
         for _ in 0..2 {
             advance_at(&mut world, &mut clock, [0.0; 3]);
         }
-        let fire = world.owners.iter().position(|o| o.planned.level_object == Some(0)).expect("the fire");
-        let host = world.owners.iter().position(|o| o.planned.level_object == Some(1)).expect("the effect's owner");
+        let fire = owner_index(&world, 0);
+        let host = owner_index(&world, 1);
         world.start_effect_loop(host, effect, CLASSIC_LOOP, None, &mut batch);
         for _ in 0..2 {
             advance_at(&mut world, &mut clock, [0.0; 3]);
         }
         let a = world.owners[fire].planned.attachments[0].clone();
-        let classic = world.plan.looping(CLASSIC_LOOP).expect("classic");
-        let peer = world.plan.looping(PEER_LOOP).expect("peer");
+        let classic = planned_loop(&world, CLASSIC_LOOP);
+        let peer = planned_loop(&world, PEER_LOOP);
         assert!(!world.h2_attachment_refreshes(fire, &a, &classic), "premise: the attachment's own record is out of range");
         assert!(world.attachment_refreshes(fire, &a, &classic), "the effect record of the classic definition keeps the one loop");
         assert!(world.h2_peer_record_refreshes(fire, &a, &peer), "and the effect's peer record keeps the one remastered loop");
@@ -2791,22 +2832,18 @@ mod tests {
     /// (`0x44F760`; deleted only with the effect, `0x44F9A0`), so its
     /// stopping member slot is kept like an attachment record's while the
     /// shared loop exists and the run lives, and goes with the run's end.
-    fn fire_index(world: &SoundWorld) -> usize {
-        world.owners.iter().position(|o| o.planned.level_object == Some(0)).expect("the fire")
-    }
-
     #[test]
     fn halo2_a_stopping_effect_member_is_kept_while_its_effect_lives() {
         let mut p = (*fire_plan(1, false, false)).clone();
         let mut second = owner(1, [3.0, 0.0, 0.0]);
         second.attachments.clear();
-        p.owners = vec![owner(0, [2.0, 0.0, 0.0]), second];
+        p.owners = vec![Arc::new(owner(0, [2.0, 0.0, 0.0])), Arc::new(second)];
         let mut world = world(Arc::new(p));
         let mut clock = WorldClock::new(60.0);
         for _ in 0..2 {
             advance_at(&mut world, &mut clock, [0.0; 3]);
         }
-        let e = world.owners.iter().position(|o| o.planned.level_object == Some(1)).expect("the effect's owner");
+        let e = owner_index(&world, 1);
         let effect = EffectSlot { instance: 21, slot: 0, event: u16::MAX };
         let mut batch = SoundBatch::default();
         world.start_effect_loop(e, effect, CLASSIC_LOOP, None, &mut batch);
@@ -2819,8 +2856,9 @@ mod tests {
         assert_eq!(world.owners[e].loops[slot].as_ref().map(|l| l.combined), Some(Combined::Host), "premise: the effect's record joins the shared loop, last in the walk");
         // A walk whose last refreshed record is the fire's (an effect record
         // earlier in the pool) leaves the effect's record a member.
-        let fire_slot = world.owners[fire_index(&world)].loops.iter().position(|l| l.as_ref().is_some_and(|l| l.combined == Combined::Member)).expect("the fire's record");
-        assert!(world.h2_move_shared_host(e, slot, fire_index(&world), fire_slot, false));
+        let fire = owner_index(&world, 0);
+        let fire_slot = world.owners[fire].loops.iter().position(|l| l.as_ref().is_some_and(|l| l.combined == Combined::Member)).expect("the fire's record");
+        assert!(world.h2_move_shared_host(e, slot, fire, fire_slot, false));
         assert_eq!(world.owners[e].loops[slot].as_ref().map(|l| l.combined), Some(Combined::Member), "premise: the effect's record is a member");
         // The record's stop refresh: a stopping member.
         if let Some(Some(l)) = world.owners[e].loops.get_mut(slot) {
@@ -2848,13 +2886,13 @@ mod tests {
         const IN_SOUND: &str = "sound\\fire_in";
         let (world0, _, _) = effect_world(50.0, 50.0, false, LoopFlags { legacy_only: true, ..LoopFlags::default() });
         let mut p = (*world0.plan).clone();
-        p.insert_sound(sound(IN_SOUND, PEER_CLASS));
+        add_sound(&mut p, sound(IN_SOUND, PEER_CLASS));
         let mut with_in = (*looping(CLASSIC_LOOP, CLASSIC_BODY, LoopFlags { legacy_only: true, ..LoopFlags::default() }, Some(PEER_LOOP))).clone();
         with_in.tracks[0].r#in = Some(IN_SOUND.to_owned());
-        p.insert_looping(Arc::new(with_in));
+        add_loop(&mut p, Arc::new(with_in));
         // The effect's loop alone: the fire's own attachment would start
         // the same `in`.
-        p.owners[0].attachments.clear();
+        Arc::make_mut(&mut p.owners[0]).attachments.clear();
         let mut world = world(Arc::new(p));
         let mut clock = WorldClock::new(60.0);
         let starts = |batch: &SoundBatch| -> [usize; 2] {
@@ -2869,7 +2907,7 @@ mod tests {
         for _ in 0..2 {
             advance_at(&mut world, &mut clock, [200.0, 0.0, 0.0]);
         }
-        let fire = world.owners.iter().position(|o| o.planned.level_object == Some(0)).expect("the fire");
+        let fire = owner_index(&world, 0);
         let effect = EffectSlot { instance: 12, slot: 0, event: u16::MAX };
         let mut batch = SoundBatch::default();
         world.start_effect_loop(fire, effect, CLASSIC_LOOP, None, &mut batch);
@@ -2894,10 +2932,10 @@ mod tests {
     /// remastered loop's track has an `in`, in `remastered` mode or legacy.
     fn peer_in_plan(remastered: bool) -> SoundPlan {
         let mut p = (*uncombined_ranged_plan(50.0, 50.0)).clone();
-        p.insert_sound(sound(PEER_IN, PEER_CLASS));
+        add_sound(&mut p, sound(PEER_IN, PEER_CLASS));
         let mut peer = (*looping(PEER_LOOP, PEER_BODY, LoopFlags { remastered_only: true, ..LoopFlags::default() }, None)).clone();
         peer.tracks[0].r#in = Some(PEER_IN.to_owned());
-        p.insert_looping(Arc::new(peer));
+        add_loop(&mut p, Arc::new(peer));
         p.settings.h2_remastered = remastered;
         p
     }
@@ -2934,7 +2972,7 @@ mod tests {
         for _ in 0..3 {
             assert!(peer_starts(&advance_at(&mut world, &mut clock, [0.0; 3])).is_empty(), "no peer in legacy mode");
         }
-        let fire = world.owners.iter().position(|o| o.planned.level_object == Some(0)).expect("the fire");
+        let fire = owner_index(&world, 0);
         assert!(world.owners[fire].h2_records.attachments.get(&0).is_some_and(|s| s.continues()), "premise: the original record ran");
         assert!(!world.owners[fire].h2_records.attachments.contains_key(&H2_PEER_RANGE_KEY), "no peer record in legacy mode");
         let mut settings = world.settings.clone();
@@ -2951,11 +2989,11 @@ mod tests {
     #[test]
     fn halo2_toggle_effect_peer_continues() {
         let mut p = peer_in_plan(false);
-        p.owners[0].attachments.clear();
+        Arc::make_mut(&mut p.owners[0]).attachments.clear();
         let mut world = world(Arc::new(p));
         let mut clock = WorldClock::new(60.0);
         advance_at(&mut world, &mut clock, [0.0; 3]);
-        let fire = world.owners.iter().position(|o| o.planned.level_object == Some(0)).expect("the fire");
+        let fire = owner_index(&world, 0);
         let effect = EffectSlot { instance: 3, slot: 0, event: u16::MAX };
         let mut batch = SoundBatch::default();
         world.start_effect_loop(fire, effect, CLASSIC_LOOP, None, &mut batch);
@@ -2980,7 +3018,7 @@ mod tests {
         for _ in 0..3 {
             advance_at(&mut world, &mut clock, [0.0; 3]);
         }
-        let fire = world.owners.iter().position(|o| o.planned.level_object == Some(0)).expect("the fire");
+        let fire = owner_index(&world, 0);
         let mut settings = world.settings.clone();
         settings.h2_remastered = false;
         world.set_settings(settings);

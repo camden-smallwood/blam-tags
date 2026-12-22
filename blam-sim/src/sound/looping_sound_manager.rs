@@ -115,6 +115,12 @@
 //! Halo CE limits each channel's own pitch and crossfades over 0.5 s
 //! (tag_test `0x886E60`).
 //!
+//! **A tag edit** ([`LoopingSoundController::take_edit`]). The games load a
+//! tag once, so what an edit does to a loop that runs is the preview's to
+//! say: a track whose recordings the edit left alone keeps its voices, its
+//! queue, its generator and its histories and takes the new numbers over; a
+//! track that plays other recordings now is cut and starts again.
+//!
 //! **Preview deviations** (spec §6.1 step 1): pieces are drawn ahead into
 //! the queue rather than at each piece's end; the queue covers
 //! `queue_ahead_ms` of queued time (h2-starve.md), counting pieces
@@ -151,19 +157,24 @@ use crate::game::world_clock::TickTime;
 use crate::sound::game_sound::{ImpulseRequest, impulse_piece, impulse_piece_promoted};
 use crate::sound::game_sound_spatialization::{TrackVoice, scale_modifiers};
 use crate::sound::looping_sound_definitions::{DetailFlags, DetailPeriod, LoopDetail, LoopTrack, LoopingSoundDefinition};
-use crate::sound::sound_classes::SoundClasses;
+use crate::sound::sound_classes::{SoundClass, SoundClasses, SoundTables};
 use crate::sound::sound_commands::{PieceKind, PlaybackFeedback, Piece, QueueMode, RequestAllocator, SilenceReason, SoundSettings};
 use crate::sound::sound_definitions::SoundDefinition;
 use crate::sound::sound_ids::{MediaId, QueueGeneration, RequestId};
 use crate::sound::sound_media::MediaSource;
 use crate::sound::sound_permutations::{ChosenPermutation, DrawStage, PermutationHistory, PromotionState, SelectionRequest, SoundRandom, choose_permutation};
 use crate::sound::sound_pitch_ranges::{MINIMUM_RANGE_GAIN_DB, PITCH_RANGE_FADE_MS, choose_pitch_range, is_active, played_pitch, range_gain_db, ranges_overlap, slew_halo1_cents, slew_pitch_scale};
+use crate::sound::sound_rules::SoundRules;
 use crate::sound::sound_world::SharedHistories;
 
 /// Finds the `sound` definitions a loop names (the plan's table).
 pub trait SoundLookup {
     fn sound(&self, path: &str) -> Option<Arc<SoundDefinition>>;
-    fn classes(&self) -> &SoundClasses;
+    /// What the kit's globals say about sound.
+    fn tables(&self) -> &SoundTables;
+    fn classes(&self) -> &SoundClasses {
+        &self.tables().classes
+    }
     /// The `sound_looping` definition at `path` (a Halo 2 peer's
     /// `remastered looping sound`); `None` when not prepared.
     fn looping(&self, path: &str) -> Option<Arc<LoopingSoundDefinition>> {
@@ -226,13 +237,12 @@ pub struct LoopContext<'a> {
     pub requests: &'a mut RequestAllocator,
     pub settings: &'a SoundSettings,
     /// The world's shared played masks (h2-shared.md), lent for the call.
-    /// Used where [`SharedHistories::applies`] (Halo 2): every emitter of a
+    /// Used under [`SoundRules::shared_random`] (Halo 2): every emitter of a
     /// sound reads and updates the same masks while the loop keeps its own
     /// previous choices. `None` keeps each loop's own history.
     pub shared_histories: Option<&'a mut SharedHistories>,
     /// The world's one random stream, lent for the call where the title
-    /// draws from its global seed
-    /// ([`crate::sound::sound_world::shares_world_random`]: Halo 2,
+    /// draws from its global seed ([`SoundRules::shared_random`]: Halo 2,
     /// h2-layers.md); every draw of this controller (permutations, detail
     /// offsets, periods) then comes from it in the game's order. `None`
     /// keeps the loop's own generator.
@@ -456,7 +466,7 @@ pub fn detail_stop(game: GameId, flags: &DetailFlags, fade_out_s: f32, loop_dele
                 DetailStop::Tracked
             }
         }
-        _ => {
+        GameId::Halo2Amp | GameId::Halo4 | GameId::Halo5 => {
             if loop_deleted {
                 DetailStop::Cut
             } else {
@@ -610,6 +620,14 @@ struct TrackSound {
     /// the sound's `maximum bend per second`; `None` before its first
     /// update.
     halo1_cents: Option<f32>,
+    /// What tag edits changed about its level since it started, dB. The
+    /// pieces it started with carry the gains of that moment, so its control
+    /// gain carries the difference ([`LoopingSoundController::take_edit`]).
+    edited_db: f32,
+    /// The part of [`Self::edited_db`] that comes from its sound rather than
+    /// from the track: a piece drawn after the edit has it already and is
+    /// queued without it.
+    edited_sound_db: f32,
 }
 
 impl TrackSound {
@@ -623,6 +641,8 @@ impl TrackSound {
             cannot_transition: kind == TrackSoundKind::Loop && ranges_overlap(sound),
             retires_ms: None,
             halo1_cents: None,
+            edited_db: 0.0,
+            edited_sound_db: 0.0,
         }
     }
 
@@ -652,6 +672,50 @@ struct Voice {
     offset: Option<[f32; 3]>,
     /// `None` for a detail.
     track: Option<TrackSound>,
+}
+
+/// Whether `edited`, a definition after an edit, is still the loop
+/// `running` is to a controller: the same tracks and details, under the same
+/// rules for its generators and its length. Anything else about it can change
+/// while it plays ([`LoopingSoundController::take_edit`]).
+fn same_loop(running: &LoopingSoundDefinition, edited: &LoopingSoundDefinition) -> bool {
+    let rules = |d: &LoopingSoundDefinition| (d.game, d.wwise, d.flags.not_a_loop, d.flags.synchronize_playback, d.flags.synchronize_tracks, d.flags.combine_all_3d_playback);
+    rules(running) == rules(edited) && running.tracks.len() == edited.tracks.len() && running.details.len() == edited.details.len() && running.remastered == edited.remastered
+}
+
+/// Whether two definitions of a sound choose among the same recordings: as
+/// many pitch ranges of as many permutations, each with the same recording.
+/// Then a piece chosen from one names the same thing in the other, and a
+/// played mask keeps its meaning.
+fn same_recordings(a: &SoundDefinition, b: &SoundDefinition) -> bool {
+    a.pitch_ranges.len() == b.pitch_ranges.len()
+        && a.pitch_ranges.iter().zip(&b.pitch_ranges).all(|(a, b)| a.permutations.len() == b.permutations.len() && a.permutations.iter().zip(&b.permutations).all(|(a, b)| a.media == b.media))
+}
+
+/// `held` as `sounds` gives it now, when that is another definition of the
+/// same recordings; `None` when there is nothing to take over.
+fn edited_sound(held: &Arc<SoundDefinition>, sounds: &dyn SoundLookup) -> Option<Arc<SoundDefinition>> {
+    sounds.sound(&held.path).filter(|now| !Arc::ptr_eq(now, held) && same_recordings(held, now))
+}
+
+/// How much louder an edit made a recording of `held`, in dB. Without a
+/// recording, use the sound's base gain.
+fn edited_level_db(held: &Arc<SoundDefinition>, media: Option<MediaId>, sounds: &dyn SoundLookup) -> f32 {
+    let Some(now) = edited_sound(held, sounds) else { return 0.0 };
+    let level = |sound: &SoundDefinition| {
+        let chosen = media.and_then(|media| sound.pitch_ranges.iter().flat_map(|range| &range.permutations).find(|permutation| permutation.media == Some(media)));
+        sound.playback.gain_base_db + chosen.map_or(0.0, |permutation| permutation.gain_db)
+    };
+    level(&now) - level(held)
+}
+
+/// What an edit did to a track's voices ([`TrackRuntime::take_sounds`]).
+struct EditedVoices {
+    /// The looping voices whose level it changed.
+    moved: Vec<RequestId>,
+    /// What is queued behind the main voice's piece changed by another
+    /// amount than that piece: one control gain cannot be right for both.
+    queue: Option<Vec<Piece>>,
 }
 
 /// A loop sound to start in a given pitch range
@@ -1149,6 +1213,108 @@ impl TrackRuntime {
         self.play_out_as_primary(next, voice);
     }
 
+    /// Whether the track cannot go on under `edited`, its definition after an
+    /// edit: a state it plays or has queued names another sound there, one
+    /// with other recordings, or none that reads. What plays out on its own
+    /// does not count.
+    fn plays_other_recordings(&self, edited: &LoopTrack, sounds: &dyn SoundLookup) -> bool {
+        let other = |state: LoopState, held: &Arc<SoundDefinition>| {
+            let now = component(edited, state).and_then(|path| sounds.sound(path));
+            now.is_none_or(|now| !now.path.eq_ignore_ascii_case(&held.path) || !same_recordings(held, &now))
+        };
+        let queued = |pending: &VecDeque<QueuedPiece>| pending.iter().any(|q| other(q.state, &q.sound));
+        let main = self.request.is_some() && !self.released && (queued(&self.pending) || self.sound.as_ref().is_some_and(|sound| other(self.current, sound)));
+        let beside = self.handed.iter().filter(|h| !h.released).any(|h| queued(&h.pending) || self.track_sound(h.request).is_some_and(|(sound, _)| other(h.state, sound)));
+        let outgoing = self.crossfade.as_ref().map(|c| &c.outgoing).is_some_and(|head| queued(&head.pending) || head.sound.as_ref().is_some_and(|sound| other(head.current, sound)));
+        main || beside || outgoing
+    }
+
+    /// Point everything the track holds at the definitions `sounds` gives
+    /// now, where those have the same recordings, and move each looping
+    /// voice's level by what that changed and by `track_db`, the change of the
+    /// track's own gain ([`TrackSound::edited_db`]). A sound that plays once
+    /// ends as it began.
+    fn take_sounds(&mut self, track_db: f32, sounds: &dyn SoundLookup) -> EditedVoices {
+        let queued_db = |q: &QueuedPiece| edited_level_db(&q.sound, Some(q.piece.media), sounds);
+        // How much louder what a voice plays has become: by its piece where
+        // that is known (the oldest one queued, unless the voice still plays a
+        // piece of an earlier queue), else by its sound.
+        let playing_db = |piece: Option<&QueuedPiece>, sound: Option<&Arc<SoundDefinition>>, media: Option<MediaId>| match (piece, sound) {
+            (Some(piece), _) => queued_db(piece),
+            (None, Some(sound)) => edited_level_db(sound, media, sounds),
+            (None, None) => 0.0,
+        };
+        let is_current = |playing: Option<(QueueGeneration, u32, MediaId)>, generation: QueueGeneration| playing.is_none_or(|(g, _, _)| g == generation);
+        let mut changes: Vec<(RequestId, f32)> = Vec::new();
+        let mut queue = None;
+        if let Some(request) = self.request {
+            let piece = self.pending.front().filter(|front| self.playing.is_none_or(|(g, seq, _)| g == self.generation && seq == front.seq));
+            let sound_db = playing_db(piece, self.sound.as_ref(), self.playing.map(|(_, _, media)| media));
+            let first_queued = usize::from(piece.is_some());
+            // Before PieceStarted there may be no current mixer piece yet;
+            // replacing its queue then could discard the opening sound.
+            if self.playing.is_some() && !self.released && self.restart.is_none() && self.pending.iter().skip(first_queued).any(|q| queued_db(q) != sound_db) {
+                let generation = self.generation;
+                self.generation = generation.next();
+                // The current piece keeps its original generation in the
+                // mixer. Keep every pending draw; only its submitted gain
+                // changes, so selection and the next draw stay the same.
+                if piece.is_some() {
+                    self.pending.pop_front();
+                }
+                let pieces = self.pending.iter_mut().map(|q| {
+                    let gain_change = queued_db(q) - sound_db;
+                    q.piece.gain_db += gain_change;
+                    q.piece.clone()
+                }).collect();
+                let first_seq = self.pending.front().map_or(self.next_seq, |q| q.seq);
+                self.drawn.retain(|d| d.generation == generation && d.seq >= first_seq);
+                for draw in &mut self.drawn {
+                    draw.generation = self.generation;
+                }
+                queue = Some(pieces);
+            }
+            changes.push((request, sound_db));
+        }
+        for h in &self.handed {
+            let piece = h.pending.front().filter(|_| is_current(h.playing, h.generation));
+            changes.push((h.request, playing_db(piece, self.track_sound(h.request).map(|(sound, _)| sound), h.playing.map(|(_, _, media)| media))));
+        }
+        if let Some(head) = self.crossfade.as_ref().map(|c| &c.outgoing)
+            && let Some(request) = head.request
+        {
+            changes.push((request, playing_db(head.pending.front(), head.sound.as_ref(), head.reach_chunk.as_ref().map(|cursor| cursor.media))));
+        }
+        let mut moved = Vec::new();
+        for (request, sound_db) in changes {
+            let Some(voice) = self.track_sound_mut(request) else { continue };
+            if voice.kind == TrackSoundKind::Impulse {
+                continue;
+            }
+            voice.edited_db += track_db + sound_db;
+            voice.edited_sound_db += sound_db;
+            if track_db + sound_db != 0.0 {
+                moved.push(request);
+            }
+        }
+        let renew = |sound: &mut Arc<SoundDefinition>| {
+            if let Some(now) = edited_sound(sound, sounds) {
+                *sound = now;
+            }
+        };
+        self.sound.iter_mut().for_each(renew);
+        self.pending.iter_mut().for_each(|q| renew(&mut q.sound));
+        self.overlaps.iter_mut().for_each(|v| renew(&mut v.sound));
+        self.handed.iter_mut().flat_map(|h| h.pending.iter_mut()).for_each(|q| renew(&mut q.sound));
+        self.reach_chunk.iter_mut().for_each(|cursor| renew(&mut cursor.sound));
+        if let Some(head) = self.crossfade.as_mut().map(|c| &mut c.outgoing) {
+            head.sound.iter_mut().for_each(renew);
+            head.pending.iter_mut().for_each(|q| renew(&mut q.sound));
+            head.reach_chunk.iter_mut().for_each(|cursor| renew(&mut cursor.sound));
+        }
+        EditedVoices { moved, queue }
+    }
+
     fn head(&self, reach: bool) -> TrackHead {
         TrackHead {
             request: self.request,
@@ -1313,7 +1479,7 @@ impl TrackRuntime {
         // chunk. Retain the piece-level fallback for feedback producers
         // without a Reach layout.
         if let Some(first) = self.pending.front()
-            && first.sound.media.iter().any(|m| m.id == first.piece.media && m.reach_chunks.is_some())
+            && first.sound.media.iter().any(|m| m.id == first.piece.media && !m.reach_chunks.is_empty())
         {
             return Some(Arc::clone(&first.sound));
         }
@@ -1521,12 +1687,12 @@ fn piece_duration_ms(sound: &SoundDefinition, piece: &Piece) -> Option<f32> {
         let length = crate::sound::sound_definitions::reach_permutation_length_ms(sound, range, frames) as f32;
         return Some(length * ((piece.pitch_cents - range.natural_pitch) / 1200.0).exp2());
     }
-    // An inline recording knows its rate; a bank's comes from the tag's
+    // A recording in the tag knows its rate; a bank's comes from the tag's
     // `sample rate` (Reach details schedule by the generated frame count
     // over it, reach-rows.md, reach-timing.md).
-    let rate = match sound.media_ref(piece.media).map(|m| &m.source) {
-        Some(MediaSource::Inline { sample_rate, .. } | MediaSource::Synthetic { sample_rate, .. }) => *sample_rate,
-        _ => sound.sample_rate?,
+    let rate = match sound.media.iter().find(|m| m.id == piece.media).map(|m| &m.source) {
+        Some(MediaSource::InTag { sample_rate, .. } | MediaSource::Synthetic { sample_rate, .. }) => *sample_rate,
+        Some(MediaSource::Fmod { .. } | MediaSource::WwiseEvent { .. } | MediaSource::Wem { .. }) | None => sound.sample_rate?,
     };
     if rate == 0 {
         return None;
@@ -1580,19 +1746,19 @@ fn reach_missing_row_duration(game: GameId, sound: &SoundDefinition, piece: &Pie
 /// it, then for each pitch range that postprocesses
 /// keeps the largest `0x140269790` length
 /// ([`reach_permutation_length_ms`]) of every permutation of the range,
-/// usable or not, and every one of its language rows
-/// ([`reach_language_frames`]: 12 when the class keeps every language,
-/// else one) [traced: `0x140264820`, `0x140269580`], truncated to an
-/// integer at each step. `None` when no permutation's frame count is
-/// known.
+/// usable or not, and every one of its language rows (12 when the sound's
+/// class `class` keeps every language, else one) [traced: `0x140264820`,
+/// `0x140269580`], truncated to an integer at each step. `None` when no
+/// permutation's frame count is known.
 ///
 /// [`reach_permutation_length_ms`]: crate::sound::sound_definitions::reach_permutation_length_ms
-/// [`reach_language_frames`]: crate::sound::sound_definitions::reach_language_frames
-fn longest_duration_ms(sound: &SoundDefinition) -> Option<f32> {
+fn longest_duration_ms(sound: &SoundDefinition, class: Option<&SoundClass>) -> Option<f32> {
+    let every_language = class.is_some_and(|class| class.keeps_every_language());
     let mut longest: Option<f32> = None;
     for range in &sound.pitch_ranges {
-        for permutation in range.permutations.iter().filter(|p| p.sample_count.is_some() || !p.language_sample_counts.is_empty()) {
-            for frames in crate::sound::sound_definitions::reach_language_frames(permutation) {
+        for permutation in &range.permutations {
+            let rows = if every_language && !permutation.language_sample_counts.is_empty() { &permutation.language_sample_counts[..] } else { permutation.sample_count.as_slice() };
+            for &frames in rows {
                 let ms = crate::sound::sound_definitions::reach_permutation_length_ms(sound, range, frames) as f32;
                 longest = Some(longest.map_or(ms, |l: f32| l.max(ms)));
             }
@@ -2201,9 +2367,11 @@ impl LoopingSoundController {
             voices.insert(0, request);
         }
         for request in voices {
-            if rt.track_sound(request).is_some_and(|(_, sound)| sound.retires_ms.is_some()) {
+            if let Some((_, sound)) = rt.track_sound(request)
+                && sound.retires_ms.is_some()
+            {
                 rt.set_retirement(request, None);
-                out.push(LoopEmit::SetGain { request, gain_db, ramp_ms: fade_ms + 1.0 });
+                out.push(LoopEmit::SetGain { request, gain_db: gain_db + sound.edited_db, ramp_ms: fade_ms + 1.0 });
             }
             out.push(LoopEmit::RestartHalo2BodyFade { request, at, fade_ms });
         }
@@ -2267,6 +2435,7 @@ impl LoopingSoundController {
         // The last piece queued on it, else what it plays.
         let queued = voice.pending.back().filter(|q| q.state == state).map(|q| (q.piece.choice.pitch_range, random_pitch(&q.sound, &q.piece)));
         let Some((range, random_pitch)) = queued.or_else(|| rt.track_sound(request).map(|(_, sound)| (sound.range, sound.random_pitch))) else { return };
+        let edited_sound_db = rt.track_sound(request).map_or(0.0, |(_, sound)| sound.edited_sound_db);
         let Some(path) = self.definition.tracks.get(t).and_then(|track| component(track, state)).cloned() else { return };
         // A definition that no longer reads ends the voice with its queue,
         // as a draw that finds no permutation does (`0x4F4E00`: `0x4E8520`
@@ -2292,8 +2461,9 @@ impl LoopingSoundController {
                 Some(random) => random,
                 None => ctx.shared_random.as_deref_mut().unwrap_or(&mut *loop_random),
             };
-            let Ok(chosen) = choose_permutation(&sound, &selection, &mut h.history, random) else { break };
-            let piece = chosen.piece(h.next_seq, state.kind());
+            let Ok(chosen) = choose_permutation(&sound, &selection, &mut h.history, random, ctx.sounds.tables()) else { break };
+            let mut piece = chosen.piece(h.next_seq, state.kind());
+            piece.gain_db -= edited_sound_db;
             h.pending.push_back(QueuedPiece { seq: h.next_seq, state, sound: Arc::clone(&sound), choice: piece.choice.note.clone(), piece: piece.clone() });
             h.next_seq = h.next_seq.wrapping_add(1);
             pieces.push(piece);
@@ -2307,9 +2477,9 @@ impl LoopingSoundController {
     }
 
     /// The control gain the controller holds `request` at now (its
-    /// edition mute or Reach layer; a voice fading out for an alternate or
-    /// another pitch range is on its
-    /// way to silence), or `None` when the request is not this loop's.
+    /// edition mute or Reach layer, else what tag edits changed since it
+    /// started; a voice fading out for an alternate or another pitch range is
+    /// on its way to silence), or `None` when the request is not this loop's.
     /// What a voice faded by something outside the controller (the Halo
     /// 2 / Halo 3 inaudible fade) returns to.
     pub fn held_gain_db(&self, request: RequestId) -> Option<f32> {
@@ -2321,7 +2491,7 @@ impl LoopingSoundController {
                 return Some(SILENT_DB);
             }
             if rt.request == Some(request) || rt.overlaps.iter().any(|v| v.request == request) {
-                return Some(self.track_db(t));
+                return Some(self.voice_db(t, request));
             }
         }
         Some(self.held_db())
@@ -2449,7 +2619,7 @@ impl LoopingSoundController {
     /// ([`Self::resume_track`]), which asks admission again (Reach: "the
     /// next refresh rebound sparks to its original loop owner"). A new
     /// sound refused a channel is lost the same way on Halo CE, Halo 2,
-    /// Halo 3 and Reach (`sound_world::refused_loop_sound_is_lost`: the
+    /// Halo 3 and Reach ([`SoundRules::refused_loop_sound_is_lost`]: the
     /// games delete it), and held by the world without a session voice
     /// until a channel frees elsewhere (ODST).
     ///
@@ -2513,7 +2683,7 @@ impl LoopingSoundController {
         match self.definition.game {
             GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst => self.promote_next_linked(t),
             GameId::HaloReach => self.promote_same_definition(t, lost),
-            _ => false,
+            GameId::HaloCe | GameId::Halo2Amp | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => false,
         }
     }
 
@@ -2724,6 +2894,17 @@ impl LoopingSoundController {
         if self.muted || self.tracks.get(t).is_some_and(|rt| !rt.layer_on) { SILENT_DB } else { 0.0 }
     }
 
+    /// [`Self::track_db`] for `request`, one of track `t`'s voices: silence
+    /// where the track is silent, else what tag edits changed about its
+    /// level since it started ([`TrackSound::edited_db`]).
+    fn voice_db(&self, t: usize, request: RequestId) -> f32 {
+        let held = self.track_db(t);
+        if held <= SILENT_DB {
+            return held;
+        }
+        held + self.tracks.get(t).and_then(|rt| rt.track_sound(request)).map_or(0.0, |(_, voice)| voice.edited_db)
+    }
+
     /// Track `t`'s live voices, without those a crossfade is taking out
     /// (they keep ramping to silence).
     fn track_voices(&self, t: usize) -> Vec<RequestId> {
@@ -2753,9 +2934,8 @@ impl LoopingSoundController {
             if let Some(rt) = self.tracks.get_mut(t) {
                 rt.layer_on = want;
             }
-            let gain_db = self.track_db(t);
             for request in self.track_voices(t) {
-                out.push(LoopEmit::SetGain { request, gain_db, ramp_ms });
+                out.push(LoopEmit::SetGain { request, gain_db: self.voice_db(t, request), ramp_ms });
             }
         }
     }
@@ -2810,9 +2990,8 @@ impl LoopingSoundController {
             self.muted = muted;
             // A crossfade's outgoing voice keeps ramping to silence.
             for t in 0..self.tracks.len() {
-                let gain_db = self.track_db(t);
                 for request in self.track_voices(t) {
-                    out.push(LoopEmit::SetGain { request, gain_db, ramp_ms: 0.0 });
+                    out.push(LoopEmit::SetGain { request, gain_db: self.voice_db(t, request), ramp_ms: 0.0 });
                 }
             }
             let gain_db = self.held_db();
@@ -3030,6 +3209,11 @@ impl LoopingSoundController {
                         // The voice gets the live modifier each update in
                         // VoiceSpatial. Store only base minus natural here.
                         piece.pitch_cents -= live_pitch;
+                        // On a voice that plays on, what an edit changed about
+                        // its sound's gain is in the control gain already.
+                        if previous.is_some() {
+                            piece.gain_db -= self.tracks.get(t).and_then(TrackRuntime::primary).map_or(0.0, |voice| voice.edited_sound_db);
+                        }
                         Ok((piece, sound))
                     }
                     Err(reason) => Err((reason, format!("{} `{path}`: no permutation plays", state.label()))),
@@ -3062,11 +3246,12 @@ impl LoopingSoundController {
     /// takes the generator's place ([`Self::update_pitch_ranges`]).
     fn choose(&mut self, t: usize, path: &str, sound: &SoundDefinition, selection: &SelectionRequest, frame: Option<&mut SoundRandom>, ctx: &mut LoopContext<'_>) -> Result<ChosenPermutation, SilenceReason> {
         let key = path.to_ascii_lowercase();
+        let tables = ctx.sounds.tables();
         if let Some(rt) = self.tracks.get_mut(t)
             && let Some(random) = rt.random.as_mut()
         {
             let history = rt.histories.entry(key).or_default();
-            return choose_permutation(sound, selection, history, frame.unwrap_or(random));
+            return choose_permutation(sound, selection, history, frame.unwrap_or(random), tables);
         }
         let history = self.histories.entry(key).or_default();
         let random = match frame {
@@ -3074,8 +3259,8 @@ impl LoopingSoundController {
             None => ctx.shared_random.as_deref_mut().unwrap_or(&mut self.random),
         };
         match ctx.shared_histories.as_deref_mut() {
-            Some(shared) if SharedHistories::applies(ctx.game) => shared.with_shared(path, history, |h| choose_permutation(sound, selection, h, random)),
-            _ => choose_permutation(sound, selection, history, random),
+            Some(shared) if SoundRules::of(ctx.game).shared_random => shared.with_shared(path, history, |h| choose_permutation(sound, selection, h, random, tables)),
+            _ => choose_permutation(sound, selection, history, random, tables),
         }
     }
 
@@ -3577,8 +3762,8 @@ impl LoopingSoundController {
     fn resume_track(&mut self, t: usize, ctx: &mut LoopContext<'_>, out: &mut Vec<LoopEmit>) {
         let fade_ms = match self.definition.game {
             GameId::HaloReach => REACH_REENTRY_FADE_MS,
-            _ if self.halo1() => HALO1_LOOP_COMMAND_FADE_IN_MS,
-            _ => LOOP_COMPONENT_FADE_BACK_IN_MS,
+            GameId::HaloCe => HALO1_LOOP_COMMAND_FADE_IN_MS,
+            GameId::Halo2 | GameId::Halo2Amp | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::CampaignEvolved | GameId::Halo5 => LOOP_COMPONENT_FADE_BACK_IN_MS,
         };
         self.resume_track_with(t, fade_ms, ctx, out);
     }
@@ -3613,6 +3798,123 @@ impl LoopingSoundController {
         if !pieces.is_empty() {
             self.start_main(t, pieces, ctx, out);
         }
+    }
+
+    /// Take an edited definition over while the loop runs: `definition` is
+    /// the loop's from here on, and `ctx.sounds` gives the sounds as they are
+    /// now, edited or not. A change of either is a reason to call. Per track:
+    ///
+    /// - What plays and what is queued are still the same recordings
+    ///   ([`same_recordings`]): nothing stops and nothing is drawn again, the
+    ///   voices keep their generators and histories, and a changed gain moves
+    ///   their control gain ([`LoopEmit::SetGain`]). The rest of the edit is
+    ///   read where the track next needs it.
+    /// - Another recording, another sound in that place, or a body where the
+    ///   track had none: its voices are cut and it starts as with the loop.
+    ///
+    /// A track of a stopping loop plays its end out as it began it. A detail
+    /// that plays does too, and its next time stays, unless its new period
+    /// does not reach that far.
+    ///
+    /// A voice's pieces keep the gain its [`LoopEmit::Start`] named, those
+    /// queued on it later too: the control gain is on top of that one.
+    ///
+    /// `false`, with nothing changed, when the edit makes another loop of it
+    /// ([`same_loop`], the Halo 2 peer's included): the caller replaces the
+    /// loop.
+    pub fn take_edit(&mut self, definition: Arc<LoopingSoundDefinition>, ctx: &mut LoopContext<'_>, out: &mut Vec<LoopEmit>) -> bool {
+        if !same_loop(&self.definition, &definition) {
+            return false;
+        }
+        let peer_definition = match &self.peer {
+            None => None,
+            Some(peer) => match definition.remastered.as_deref().and_then(|path| ctx.sounds.looping(path)) {
+                Some(edited) if same_loop(&peer.definition, &edited) => Some(edited),
+                _ => return false,
+            },
+        };
+        self.take_own_edit(definition, ctx, out);
+        if let (Some(peer), Some(edited)) = (self.peer.as_mut(), peer_definition) {
+            peer.take_own_edit(edited, ctx, out);
+        }
+        true
+    }
+
+    /// [`Self::take_edit`] for this controller alone, its peer aside.
+    fn take_own_edit(&mut self, definition: Arc<LoopingSoundDefinition>, ctx: &mut LoopContext<'_>, out: &mut Vec<LoopEmit>) {
+        let before = std::mem::replace(&mut self.definition, definition);
+        if !self.started || self.unsupported || self.stopped {
+            return;
+        }
+        let from = out.len();
+        // What could not play is told again if it still cannot.
+        self.reported.clear();
+        for t in 0..self.tracks.len() {
+            let (Some(old), Some(new)) = (before.tracks.get(t), self.definition.tracks.get(t)) else { continue };
+            let track_db = new.gain_db - old.gain_db;
+            let Some(rt) = self.tracks.get_mut(t) else { continue };
+            // A track that starts by itself at its next update needs no help.
+            let starts_anyway = rt.culled || rt.resume || rt.retry || rt.restart.is_some();
+            let gained_a_body = old.r#loop.is_none() && new.r#loop.is_some() && !starts_anyway;
+            if gained_a_body || rt.plays_other_recordings(new, ctx.sounds) {
+                self.replace_track(t, ctx, out);
+                continue;
+            }
+            let EditedVoices { moved, queue } = rt.take_sounds(track_db, ctx.sounds);
+            let request = rt.request;
+            let generation = rt.generation;
+            if self.track_db(t) > SILENT_DB {
+                for request in self.track_voices(t) {
+                    if moved.contains(&request) {
+                        let gain_db = self.voice_db(t, request);
+                        out.push(LoopEmit::SetGain { request, gain_db, ramp_ms: 0.0 });
+                    }
+                }
+            }
+            if let (Some(request), Some(pieces)) = (request, queue) {
+                out.push(LoopEmit::Queue { request, generation, mode: QueueMode::AfterCurrent, pieces });
+            }
+        }
+        let render = render_ms(ctx);
+        for d in 0..self.details.len() {
+            let Some(detail) = self.definition.details.get(d) else { continue };
+            if before.details.get(d) == Some(detail) {
+                continue;
+            }
+            let bounds = self.period_bounds(detail, ctx);
+            let latest = render + (bounds.0.max(bounds.1).max(0.0) * 1000.0) as i64;
+            if let Some(rt) = self.details.get_mut(d) {
+                rt.deadline_ms = rt.deadline_ms.map(|at| at.min(latest));
+                rt.silenced = false;
+            }
+        }
+        self.mute_new_starts(from, out);
+    }
+
+    /// Cut every voice of track `t` and start it as with the loop: an edit
+    /// gave it other recordings, so its queue and its histories name nothing
+    /// any more. Its generator goes on, and its layer stays as it is. The cut
+    /// voices are the loop's until their `Ended`.
+    fn replace_track(&mut self, t: usize, ctx: &mut LoopContext<'_>, out: &mut Vec<LoopEmit>) {
+        let render = render_ms(ctx);
+        let Some(rt) = self.tracks.get_mut(t) else { return };
+        let before = std::mem::replace(rt, TrackRuntime::new());
+        rt.generation = before.generation.next();
+        rt.random = before.random;
+        rt.pitch_scale = before.pitch_scale;
+        rt.layer_on = before.layer_on;
+        rt.marker_stamp = before.marker_stamp;
+        rt.overlaps = before.overlaps;
+        if let (Some(request), Some(sound)) = (before.request, before.sound) {
+            rt.overlaps.push(Voice { request, sound, offset: None, track: before.voice });
+        }
+        for voice in &mut rt.overlaps {
+            out.push(LoopEmit::Cancel { request: voice.request, fade_ms: 0.0 });
+            if let Some(sound) = voice.track.as_mut() {
+                sound.retires_ms = Some(render);
+            }
+        }
+        self.start_track_with(t, None, ctx, out);
     }
 
     /// Advance to `ctx.now`: crossfades that ended, failed tracks to
@@ -3793,7 +4095,7 @@ impl LoopingSoundController {
         let Some(incoming) = playing.or_else(|| self.start_range_sound(t, best, frame, ctx, out)) else { return };
         self.lead_with(t, incoming, out);
         let fade_ms = PITCH_RANGE_FADE_MS + 1.0;
-        let gain_db = self.track_db(t);
+        let gain_db = self.voice_db(t, incoming);
         if let Some(rt) = self.tracks.get_mut(t) {
             rt.set_retirement(incoming, None);
             rt.set_retirement(outgoing, Some(render_ms(ctx) + fade_ms as i64));
@@ -4272,7 +4574,7 @@ impl LoopingSoundController {
         let first = rt.linked.iter().copied().find_map(|request| rt.track_sound(request).filter(|(sound, voice)| sound.path == body.path && voice.kind != TrackSoundKind::Impulse).map(|(_, voice)| (request, voice)));
         let Some((incoming, voice)) = first.filter(|(request, _)| rt.handed.iter().any(|h| h.request == *request)) else { return false };
         let render = render_ms(ctx);
-        let gain_db = self.track_db(t);
+        let gain_db = self.voice_db(t, incoming);
         self.lead_with(t, incoming, out);
         let Some(rt) = self.tracks.get_mut(t) else { return false };
         rt.alternate = want;
@@ -4307,7 +4609,8 @@ impl LoopingSoundController {
     /// the side `want` names.
     fn reverse_crossfade(&mut self, t: usize, want: bool, ctx: &mut LoopContext<'_>, out: &mut Vec<LoopEmit>) -> bool {
         let render = render_ms(ctx);
-        let held = self.track_db(t);
+        let returning = self.tracks.get(t).and_then(|rt| rt.crossfade.as_ref()?.outgoing.request);
+        let held = returning.map_or(0.0, |request| self.voice_db(t, request));
         let Some(rt) = self.tracks.get_mut(t) else { return false };
         let reversible = rt.crossfade.as_ref().is_some_and(|c| render < c.ends_ms && c.outgoing.alternate == want && c.outgoing.request.is_some());
         if !reversible || rt.released {
@@ -4394,9 +4697,10 @@ impl LoopingSoundController {
                 Some(states) if ctx.game == GameId::HaloReach && !sound.promotion_rules.is_empty() => Some((states.entry(path.to_ascii_lowercase()).or_default(), render)),
                 _ => None,
             };
+            let tables = ctx.sounds.tables();
             let chosen = match ctx.shared_histories.as_deref_mut() {
-                Some(shared) if SharedHistories::applies(ctx.game) => shared.with_shared(&path, history, |h| impulse_piece(&impulse, ctx.game, h, random).map(|p| (p, -1))),
-                _ => impulse_piece_promoted(&impulse, ctx.game, history, random, promotion),
+                Some(shared) if SoundRules::of(ctx.game).shared_random => shared.with_shared(&path, history, |h| impulse_piece(&impulse, ctx.game, h, random, tables).map(|p| (p, -1))),
+                _ => impulse_piece_promoted(&impulse, ctx.game, history, random, promotion, tables),
             };
             match chosen {
                 Ok((mut piece, promotion_rule)) => {
@@ -4523,7 +4827,8 @@ impl LoopingSoundController {
         let zero = low.abs() < ZERO_PERIOD && high.abs() < ZERO_PERIOD;
         if zero
             && self.definition.game == GameId::HaloReach
-            && let Some(seconds) = detail.sound.as_deref().and_then(|p| ctx.sounds.sound(p)).and_then(|s| longest_duration_ms(&s)).map(|ms| ms.trunc() / 1000.0)
+            && let Some(sound) = detail.sound.as_deref().and_then(|p| ctx.sounds.sound(p))
+            && let Some(seconds) = longest_duration_ms(&sound, ctx.sounds.classes().class(sound.class)).map(|ms| ms.trunc() / 1000.0)
             && seconds > 0.0
         {
             return (seconds, seconds);
@@ -4835,7 +5140,8 @@ impl LoopingSoundController {
             // left to cut; a next piece may already be rendering.
             return;
         }
-        if !rt.sound.as_ref().is_some_and(|s| s.transition_chunks.get(&media).is_some_and(|c| c.contains(&chunk))) {
+        let transitions = rt.sound.as_ref().and_then(|s| s.transition_chunks.get(s.media.iter().position(|m| m.id == media)?));
+        if !transitions.is_some_and(|chunks| chunks.contains(&chunk)) {
             return;
         }
         // What is queued after the playing piece: in its generation, the
@@ -5327,23 +5633,24 @@ mod tests {
     use super::*;
     use crate::game::world_clock::Tick;
     use crate::sound::looping_sound_definitions::{DetailFlags, LoopFlags, TrackFlags};
-    use crate::sound::sound_definitions::{SoundPermutation, SoundPitchRange, SoundScale};
+    use crate::sound::sound_definitions::{SkipFraction, SoundPermutation, SoundPitchRange, SoundScale};
     use crate::sound::sound_ids::{MediaId, WorldId};
+    use crate::sound::sound_media::MediaRef;
 
     const GAME: GameId = GameId::Halo3;
 
     struct Lookup {
         sounds: HashMap<String, Arc<SoundDefinition>>,
         loops: HashMap<String, Arc<LoopingSoundDefinition>>,
-        classes: SoundClasses,
+        tables: SoundTables,
     }
 
     impl SoundLookup for Lookup {
         fn sound(&self, path: &str) -> Option<Arc<SoundDefinition>> {
             self.sounds.get(path).cloned()
         }
-        fn classes(&self) -> &SoundClasses {
-            &self.classes
+        fn tables(&self) -> &SoundTables {
+            &self.tables
         }
         fn looping(&self, path: &str) -> Option<Arc<LoopingSoundDefinition>> {
             self.loops.get(path).cloned()
@@ -5354,7 +5661,7 @@ mod tests {
     fn sound(path: &str, base: u64, count: u16) -> Arc<SoundDefinition> {
         let mut def = SoundDefinition::empty(path, GAME);
         let permutations = (0..count)
-            .map(|i| SoundPermutation { name: format!("p{i}"), skip_fraction: 0.0, gain_db: 0.0, media: Some(MediaId(base + u64::from(i))), next_piece: None, sample_count: None, language_sample_counts: Vec::new() })
+            .map(|i| SoundPermutation { name: format!("p{i}"), skip: SkipFraction::Fixed(0.0), gain_db: 0.0, media: Some(MediaId(base + u64::from(i))), next_piece: None, sample_count: None, language_sample_counts: Vec::new() })
             .collect();
         def.pitch_ranges.push(SoundPitchRange {
             name: String::new(),
@@ -5373,7 +5680,7 @@ mod tests {
         for (path, base) in [("in", 100), ("body", 200), ("out", 300), ("alt in", 400), ("alt body", 500), ("alt out", 600), ("detail", 700)] {
             sounds.insert(path.to_owned(), sound(path, base, 3));
         }
-        Lookup { sounds, loops: HashMap::new(), classes: SoundClasses::empty(GAME) }
+        Lookup { sounds, loops: HashMap::new(), tables: SoundTables::empty(GAME) }
     }
 
     fn definition(tracks: Vec<LoopTrack>, details: Vec<LoopDetail>) -> Arc<LoopingSoundDefinition> {
@@ -5388,7 +5695,7 @@ mod tests {
             details,
             remastered: None,
             wwise: false,
-            maximum_radius: None,
+            maximum_radius: 0.0,
             notes: Vec::new(),
         })
     }
@@ -5904,7 +6211,10 @@ mod tests {
     fn reach_longest_duration_reads_every_language_row() {
         // 0x140264820 / 0x140269580: a class that keeps every language
         // gives the permutation 12 rows; +168 is the largest over all of
-        // them, not the English row alone.
+        // them, not the English row alone. Another class keeps the one row
+        // of the kit's language, whatever rows the tag has.
+        let one = SoundClass::unlimited(0, "one", 1.0, 10.0);
+        let every = SoundClass { multilingual: true, keeps_every_language: true, ..one.clone() };
         let mut timed = (*sound("timed", 40, 1)).clone();
         timed.game = GameId::HaloReach;
         timed.pitch_ranges[0].permutations[0].sample_count = Some(48_000);
@@ -5912,9 +6222,11 @@ mod tests {
         rows[0] = 48_000;
         rows[2] = 144_000;
         timed.pitch_ranges[0].permutations[0].language_sample_counts = rows;
-        assert_eq!(longest_duration_ms(&timed), Some(3000.0), "the German row's 3 s");
+        assert_eq!(longest_duration_ms(&timed, Some(&every)), Some(3000.0), "the German row's 3 s");
+        assert_eq!(longest_duration_ms(&timed, Some(&one)), Some(1000.0), "the one row the class keeps");
+        assert_eq!(longest_duration_ms(&timed, None), Some(1000.0), "no class");
         timed.pitch_ranges[0].permutations[0].language_sample_counts.clear();
-        assert_eq!(longest_duration_ms(&timed), Some(1000.0), "one row: its own 1 s");
+        assert_eq!(longest_duration_ms(&timed, Some(&every)), Some(1000.0), "a tag without rows: its own 1 s");
     }
 
     #[test]
@@ -6090,8 +6402,8 @@ mod tests {
             playback_bend_bounds: (0.0, 0.0),
             actual_permutation_count: 2,
             permutations: vec![
-                SoundPermutation { name: "a".into(), skip_fraction: 0.0, gain_db: 0.0, media: None, next_piece: None, sample_count: None, language_sample_counts: Vec::new() },
-                SoundPermutation { name: "b".into(), skip_fraction: 0.0, gain_db: 0.0, media: None, next_piece: None, sample_count: Some(48_000), language_sample_counts: Vec::new() },
+                SoundPermutation { name: "a".into(), skip: SkipFraction::Fixed(0.0), gain_db: 0.0, media: None, next_piece: None, sample_count: None, language_sample_counts: Vec::new() },
+                SoundPermutation { name: "b".into(), skip: SkipFraction::Fixed(0.0), gain_db: 0.0, media: None, next_piece: None, sample_count: Some(48_000), language_sample_counts: Vec::new() },
             ],
         });
         let piece = |permutation: u16| Piece { seq: 0, media: MediaId(0), kind: PieceKind::Detail, gain_db: 0.0, pitch_cents: 0.0, fade_in_ms: 0.0, overlap_ms: 0.0, start_frame: 0, choice: crate::sound::sound_commands::PieceChoice { pitch_range: 0, permutation, note: String::new() } };
@@ -6158,9 +6470,8 @@ mod tests {
         for (path, base) in [("in", 100u64), ("body", 200)] {
             let mut def = (*h.lookup.sounds[path]).clone();
             def.game = GameId::HaloReach;
-            for i in 0..3 {
-                def.transition_chunks.insert(MediaId(base + i), vec![0]);
-            }
+            def.media = (0..3).map(|i| Arc::new(MediaRef { id: MediaId(base + i), ..MediaRef::synthetic("chunk", 48_000, 1, 48_000, 440.0) })).collect();
+            def.transition_chunks = vec![vec![0]; 3];
             h.lookup.sounds.insert(path.to_owned(), Arc::new(def));
         }
         let mut c = LoopingSoundController::new(reach(vec![track()]), 7);
@@ -6880,10 +7191,11 @@ mod tests {
     }
 
     /// The controller's Halo 2 detail stream follows the game's draw
-    /// order (`shares_world_random`): distance, angles, the impulse's skip,
-    /// gain, pitch and permutation draws, then the period, row by row on
-    /// one world stream (synthetic distance bounds; the kit fixture
-    /// `kit_h2_spacestation_detail_sequence` uses the authored ones).
+    /// order ([`SoundRules::shared_random`]): distance, angles, the
+    /// impulse's skip, gain, pitch and permutation draws, then the period,
+    /// row by row on one world stream (synthetic distance bounds; the kit
+    /// fixture `kit_h2_spacestation_detail_sequence` uses the authored
+    /// ones).
     #[test]
     fn the_h2_detail_stream_follows_the_native_draw_order() {
         let rows: Vec<((f32, f32), (f32, f32))> = SPACESTATION_ROWS.iter().enumerate().map(|(i, &(p, _))| (p, if i == 2 { (0.0, 0.0) } else { (2.0, 6.0) })).collect();
@@ -6906,17 +7218,15 @@ mod tests {
     /// controller then follows the game's full draw order on the same rows.
     #[test]
     fn kit_h2_spacestation_detail_sequence() {
-        use crate::tag_files::BackendTags;
-        use crate::tag_files::test_kits::{definitions_root, kit_source};
         let game = GameId::Halo2;
-        let Some(source) = kit_source(game) else { return };
-        let tags = BackendTags::new(Arc::new(source), game, &definitions_root());
+        let Some(kit) = crate::tag_files::test_kits::kit(game) else { return };
+        let tags = kit.tags();
         let path = "sound\\ambience\\spacestation\\spacestation_bigroom\\spacestation_bigroom";
-        if !tags.tags().join(format!("{}.sound_looping", path.replace('\\', "/"))).is_file() {
+        if !tags.exists((b"lsnd", path)) {
             eprintln!("skip: {path} is not in the Halo 2 kit");
             return;
         }
-        let read = crate::sound::looping_sound_definitions::read_looping_sound(&tags, path).expect("the loop reads");
+        let read = tags.runtime::<LoopingSoundDefinition>((b"lsnd", path), &()).expect("the loop reads");
         assert_eq!(read.details.len(), 8);
         for (detail, &(period, immediate)) in read.details.iter().zip(&SPACESTATION_ROWS) {
             assert_eq!(detail.period_bounds, period, "{}", detail.name);
@@ -6984,7 +7294,7 @@ mod tests {
             permutations: frames
                 .iter()
                 .enumerate()
-                .map(|(i, &f)| SoundPermutation { name: ["boy1", "boy2", "lowmen1", "lowmen2"][i].to_owned(), skip_fraction: 0.0, gain_db: 0.0, media: Some(MediaId(900 + i as u64)), next_piece: None, sample_count: Some(f), language_sample_counts: Vec::new() })
+                .map(|(i, &f)| SoundPermutation { name: ["boy1", "boy2", "lowmen1", "lowmen2"][i].to_owned(), skip: SkipFraction::Fixed(0.0), gain_db: 0.0, media: Some(MediaId(900 + i as u64)), next_piece: None, sample_count: Some(f), language_sample_counts: Vec::new() })
                 .collect(),
         });
         let piece = |permutation: u16| Piece { seq: 0, media: MediaId(900 + u64::from(permutation)), kind: PieceKind::Detail, gain_db: 0.0, pitch_cents: 0.0, fade_in_ms: 0.0, overlap_ms: 0.0, start_frame: 0, choice: crate::sound::sound_commands::PieceChoice { pitch_range: 0, permutation, note: String::new() } };
@@ -7032,7 +7342,7 @@ mod tests {
             permutations: frames
                 .iter()
                 .enumerate()
-                .map(|(i, &f)| SoundPermutation { name: format!("p{i}"), skip_fraction: 0.0, gain_db: 0.0, media: Some(MediaId(base + i as u64)), next_piece: None, sample_count: Some(f), language_sample_counts: Vec::new() })
+                .map(|(i, &f)| SoundPermutation { name: format!("p{i}"), skip: SkipFraction::Fixed(0.0), gain_db: 0.0, media: Some(MediaId(base + i as u64)), next_piece: None, sample_count: Some(f), language_sample_counts: Vec::new() })
                 .collect(),
         });
         Arc::new(def)
@@ -8207,9 +8517,9 @@ mod tests {
     fn playing_detail(game: GameId, flags: DetailFlags, fade_out_s: f32, speech: bool) -> (Harness, LoopingSoundController, RequestId) {
         let mut h = Harness::new();
         h.game = game;
-        let mut class = crate::sound::sound_classes::SoundClass::unlimited(0, "c", 1.0, 10.0);
+        let mut class = SoundClass::unlimited(0, "c", 1.0, 10.0);
         class.is_speech = speech;
-        h.lookup.classes = SoundClasses { game, classes: vec![class], source: String::new(), notes: Vec::new() };
+        h.lookup.tables.classes = Arc::new(SoundClasses { game, classes: vec![class], source: String::new(), notes: Vec::new() });
         let mut d = (*h.lookup.sounds["detail"]).clone();
         d.game = game;
         d.class = Some(0);
@@ -8719,5 +9029,103 @@ mod tests {
         assert!(!changes(1100), "60 cents");
         assert!(!changes(1900), "540 cents");
         assert!(changes(2100), "660 cents");
+    }
+
+    // ---- a tag edit while the loop runs (`take_edit`) ----
+
+    /// A running loop of `tracks`, with the request of its first track.
+    fn running(tracks: Vec<LoopTrack>) -> (Harness, LoopingSoundController, RequestId) {
+        let mut h = Harness::new();
+        let mut c = LoopingSoundController::new(definition(tracks, Vec::new()), 7);
+        let (request, _) = main_start(&h.run(1000, false, |ctx, out| c.start(ctx, out)));
+        (h, c, request)
+    }
+
+    /// The first piece of `request` ends and its second one plays.
+    fn second_piece(h: &mut Harness, c: &mut LoopingSoundController, request: RequestId) {
+        for event in [
+            PlaybackFeedback::PieceStarted { request, generation: QueueGeneration(0), seq: 0, frame: 0 },
+            PlaybackFeedback::PieceConsumed { request, generation: QueueGeneration(0), seq: 0, frame: 0 },
+            PlaybackFeedback::PieceStarted { request, generation: QueueGeneration(0), seq: 1, frame: 0 },
+        ] {
+            h.run(1500, false, |ctx, out| c.feedback(&event, ctx, out));
+        }
+    }
+
+    /// Hands `c` its own definition with `change` made to it.
+    fn edit(h: &mut Harness, c: &mut LoopingSoundController, change: impl FnOnce(&mut LoopingSoundDefinition)) -> (bool, Vec<LoopEmit>) {
+        let mut edited = (*c.definition).clone();
+        change(&mut edited);
+        let mut taken = false;
+        let emits = h.run(1600, false, |ctx, out| taken = c.take_edit(Arc::new(edited), ctx, out));
+        (taken, emits)
+    }
+
+    #[test]
+    fn a_tracks_edited_gain_moves_its_voice_and_starts_nothing() {
+        let (mut h, mut c, request) = running(vec![track()]);
+        second_piece(&mut h, &mut c, request);
+        assert_eq!(edit(&mut h, &mut c, |_| {}), (true, Vec::new()), "nothing changed");
+        assert_eq!(edit(&mut h, &mut c, |d| d.tracks[0].gain_db = -6.0), (true, vec![LoopEmit::SetGain { request, gain_db: -6.0, ramp_ms: 0.0 }]));
+        assert_eq!(edit(&mut h, &mut c, |d| d.tracks[0].gain_db = -4.0), (true, vec![LoopEmit::SetGain { request, gain_db: -4.0, ramp_ms: 0.0 }]), "from the gain it started with");
+        assert_eq!(edit(&mut h, &mut c, |d| d.tracks[0].gain_db = SILENT_DB), (true, vec![LoopEmit::SetGain { request, gain_db: SILENT_DB, ramp_ms: 0.0 }]), "the edit itself can silence a live voice");
+    }
+
+    /// The control gain takes the sound's change over; a piece drawn later
+    /// has it in its own gain and must not have it twice.
+    #[test]
+    fn a_sounds_edited_gain_moves_the_voice_and_not_its_later_pieces() {
+        let (mut h, mut c, request) = running(vec![track()]);
+        second_piece(&mut h, &mut c, request);
+        let mut quieter = (*h.lookup.sounds["body"]).clone();
+        quieter.playback.gain_base_db -= 3.0;
+        h.lookup.sounds.insert("body".to_owned(), Arc::new(quieter));
+        assert_eq!(edit(&mut h, &mut c, |_| {}), (true, vec![LoopEmit::SetGain { request, gain_db: -3.0, ramp_ms: 0.0 }]));
+        let consumed = PlaybackFeedback::PieceConsumed { request, generation: QueueGeneration(0), seq: 1, frame: 0 };
+        let later = h.run(1700, false, |ctx, out| c.feedback(&consumed, ctx, out));
+        assert!(matches!(later.as_slice(), [LoopEmit::Queue { mode: QueueMode::Append, pieces, .. }] if pieces.iter().all(|p| p.gain_db == 0.0)), "{later:?}");
+    }
+
+    /// The `in` plays while the edited body waits behind it: the voice keeps
+    /// its level and the body is queued again.
+    #[test]
+    fn a_queued_sounds_edited_gain_is_queued_again() {
+        let (mut h, mut c, request) = running(vec![track()]);
+        h.run(1500, false, |ctx, out| c.feedback(&PlaybackFeedback::PieceStarted { request, generation: QueueGeneration(0), seq: 0, frame: 0 }, ctx, out));
+        let choices: Vec<_> = c.tracks[0].pending.iter().skip(1).map(|q| (q.seq, q.piece.media)).collect();
+        let mut quieter = (*h.lookup.sounds["body"]).clone();
+        quieter.playback.gain_base_db -= 3.0;
+        h.lookup.sounds.insert("body".to_owned(), Arc::new(quieter));
+        let (taken, emits) = edit(&mut h, &mut c, |_| {});
+        assert!(taken);
+        match emits.as_slice() {
+            [LoopEmit::Queue { request: r, mode: QueueMode::AfterCurrent, pieces, .. }] => {
+                assert_eq!(*r, request);
+                assert!(!pieces.is_empty() && pieces.iter().all(|p| p.kind == PieceKind::Loop && p.gain_db == -3.0), "{pieces:?}");
+                assert_eq!(pieces.iter().map(|p| (p.seq, p.media)).collect::<Vec<_>>(), choices, "the edit does not draw any new permutations");
+            }
+            other => panic!("expected the body queued again, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn other_recordings_restart_their_track_alone() {
+        let beside = LoopTrack { name: "beside".to_owned(), r#loop: Some("alt body".into()), ..LoopTrack::default() };
+        let (mut h, mut c, request) = running(vec![track(), beside]);
+        let replaced = c.snapshot()[1].request.expect("the second track plays");
+        h.lookup.sounds.insert("alt body".to_owned(), sound("alt body", 900, 3));
+        let (taken, emits) = edit(&mut h, &mut c, |_| {});
+        assert!(taken);
+        assert!(emits.contains(&LoopEmit::Cancel { request: replaced, fade_ms: 0.0 }), "{emits:?}");
+        assert!(emits.iter().any(|e| matches!(e, LoopEmit::Start { part: LoopPart::Track(1), pieces, .. } if pieces.iter().all(|p| p.media.0 >= 900))), "{emits:?}");
+        assert_eq!(emits.len(), 2, "{emits:?}");
+        assert_eq!(c.snapshot()[0].request, Some(request), "the first track plays on");
+    }
+
+    #[test]
+    fn an_edit_of_the_tracks_themselves_is_another_loop() {
+        let (mut h, mut c, request) = running(vec![track()]);
+        assert_eq!(edit(&mut h, &mut c, |d| d.tracks.push(track())), (false, Vec::new()));
+        assert_eq!((c.definition.tracks.len(), c.snapshot()[0].request), (1, Some(request)), "the running loop is untouched");
     }
 }

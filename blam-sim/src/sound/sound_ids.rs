@@ -164,9 +164,12 @@ impl QueueGeneration {
 }
 
 /// A decodable recording, as the plan registered it with the session. The
-/// value is a stable hash of the media's identity and resource stamp (see
-/// [`crate::sound::sound_media::MediaRef::id_of`]): the same recording read
-/// twice from the same revision gets the same id; an edit gets a new one.
+/// value is a hash of where the recording is (kit, tag, language, edition,
+/// place in the tag) and of what it holds (see
+/// [`crate::sound::sound_media::MediaRef::id_of`]). No version of the tag is
+/// in it: read again after a save, an undo or an edited gain, a recording
+/// has the id it had, so a loop that plays it goes on; only other samples,
+/// or another bank recording, are another id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct MediaId(pub u64);
 

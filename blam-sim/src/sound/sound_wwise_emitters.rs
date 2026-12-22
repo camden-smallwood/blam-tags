@@ -209,13 +209,14 @@
 //! until the effect is destroyed (below: one more update, then its
 //! `death_delay`); then `0x14036F930` → `0x140375BE0` sends each loop
 //! message 32 (stop intent). The preview keeps a removed owner's
-//! effect loops until the host reports their run's end
+//! effect loops until their run's end is reported
 //! ([`crate::game::world_clock::StepEventKind::EffectEnded`]) for that
-//! owner. What ends a detached run is the host's effect clock
-//! ([`crate::effects::effect_step_events::OwnerRemoval::Detach`], traced
-//! 2026-12-17): `0x140370D10` marks an effect already stopped (runtime bit
-//! `0x2`, set only by the effect stop `0x140375AC0`, which already sent its
-//! loops message 32) deleted (runtime `0x20`) with its definition's
+//! owner. The effects the picture draws report theirs; the world's own
+//! clock reports those the world started. What ends a detached run
+//! ([`crate::sound::sound_rules::OwnerRemoval::Detach`]): `0x140370D10`
+//! marks an effect already stopped (runtime bit `0x2`, set only by the
+//! effect stop `0x140375AC0`, which already sent its loops message 32)
+//! deleted (runtime `0x20`) with its definition's
 //! `death_delay`, any other object-deleted (`0x40`), and destroys one with
 //! runtime bit `0x40000000` at once (`0x14036F930` → `0x140375BE0`:
 //! message 32 now; no caller of the flags setter `0x14037D4E0` sets that
@@ -647,21 +648,26 @@ impl LoopEmitters {
 mod tests {
     use std::sync::Arc;
 
+    use blam_tags::TagName;
     use blam_tags::game::GameId;
+    use blam_tags::math::real_math::BoundingSphere;
+    use blam_tags_definitions::runtime::TagReference;
 
     use super::*;
     use crate::game::world_clock::{StepEvent, StepEventKind, StepEvents, TickTime, WorldClock};
-    use crate::objects::object_placement::ObjectType;
+    use crate::objects::object_functions::names::FunctionName;
+    use crate::objects::object_placement::{ObjectIndex, ObjectOrigin, ObjectType};
     use crate::sound::game_sound::EffectSound;
     use crate::sound::looping_sound_definitions::{LoopFlags, LoopTrack};
+    use crate::sound::object_sounds::ObjectSounds;
     use crate::sound::sound_commands::{ListenerState, PlaybackFeedback, SilenceReason, SoundBatch};
     use crate::sound::sound_environment_definitions::ListenerCluster;
     use crate::sound::sound_definitions::{SoundDefinition, SoundEvents};
     use crate::sound::sound_ids::WorldId;
     use crate::sound::sound_media::wwise_short_id;
     use crate::sound::sound_object_rtpcs::ObjectRtpc;
-    use crate::sound::sound_scene::{ObjectTypeKey, OwnerLocator, PlannedAttachment, PlannedOwner, SoundPlan};
-    use crate::sound::sound_world::{OwnerPose, OwnerRef, SoundStep, SoundWorld, WWISE_EMITTER_IDLE_GRACE};
+    use crate::sound::sound_scene::{PlannedAttachment, PlannedOwner, SoundPlan, SourceOwner};
+    use crate::sound::sound_world::{OwnerPose, SoundStep, SoundWorld, WWISE_EMITTER_IDLE_GRACE};
 
     const W: WorldId = WorldId { slot: 1, generation: 0 };
 
@@ -681,7 +687,7 @@ mod tests {
             details: Vec::new(),
             remastered: None,
             wwise: true,
-            maximum_radius: None,
+            maximum_radius: 0.0,
             notes: Vec::new(),
         }
     }
@@ -848,32 +854,57 @@ mod tests {
         Arc::new(def)
     }
 
-    fn attachment(ordinal: u16, looping: &str) -> PlannedAttachment {
-        PlannedAttachment { ordinal, looping: looping.to_owned(), marker: None, primary_scale: None, alternate_function: None, primary_rest: None, alternate_rest: None, turn_off_with: None }
+    fn tag(path: &str) -> TagReference {
+        TagReference { group: None, path: path.to_owned() }
     }
 
+    fn add_sound(plan: &mut SoundPlan, sound: Arc<SoundDefinition>) {
+        plan.sounds.insert(TagName::new(&sound.path), sound);
+    }
+
+    fn add_loop(plan: &mut SoundPlan, looping: LoopingSoundDefinition) {
+        plan.loops.insert(TagName::new(&looping.path), Arc::new(looping));
+    }
+
+    /// A copy of the plan's loop called `path`.
+    fn planned_loop(plan: &SoundPlan, path: &str) -> LoopingSoundDefinition {
+        plan.loops.get(&TagName::new(path)).map(|planned| (**planned).clone()).expect("the plan's loop")
+    }
+
+    /// The effect `fx\smoke` holds the loop `sound\fx_loop` for its life.
+    fn add_smoke(plan: &mut SoundPlan) {
+        let slot = EffectSound { effect: tag("fx\\smoke"), event: u16::MAX, part: 0, sound: tag("sound\\fx_loop"), looping: true, location: None, delay_s: (0.0, 0.0), via: Arc::from([]), world_space: false, type_scales: [false; 2] };
+        plan.effect_sounds.insert(TagName::new("fx\\smoke"), Arc::from([slot]));
+    }
+
+    /// The vehicle, every test's only owner.
+    const VEHICLE: SourceOwner = SourceOwner::Object(ObjectIndex(0));
+
+    fn attachment(ordinal: u16, looping: &str) -> PlannedAttachment {
+        PlannedAttachment { ordinal, looping: tag(looping), marker: None, primary: None, secondary: None }
+    }
+
+    /// Its one function, [`pose`]'s value, is `body_vitality`.
     fn vehicle() -> PlannedOwner {
         PlannedOwner {
-            locator: OwnerLocator::Placement { source: "levels\\test\\test".to_owned(), kind: ObjectTypeKey(1), block_index: 0 },
-            definition: Some("objects\\vehicles\\tank\\tank".to_owned()),
-            kind: None,
-            name: None,
-            level_object: Some(0),
-            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 5.0, 0.0, 0.0],
-            attachments: vec![attachment(0, "sound\\engine_loop"), attachment(1, "sound\\alarm_loop")],
-            sound_scenery: None,
-            animation_graph: None,
-            effects: Vec::new(),
-            device: None,
-            markers: Vec::new(),
-            markers_known: false,
-            node_zero: None,
-            parent_marker: None,
-            model: None,
-            variant: None,
-            material_effects: None,
-            top_level_for_aoe_damage: false,
+            owner: VEHICLE,
+            origin: Some(ObjectOrigin::Placed { created: 0, placement: 0 }),
+            kind: Some(ObjectType::Vehicle),
+            definition: Some(tag("objects\\vehicles\\tank\\tank")),
+            parent: None,
             held: None,
+            name: None,
+            variant: None,
+            model: None,
+            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 5.0, 0.0, 0.0],
+            markers: Vec::new(),
+            functions: vec![FunctionName::of("body_vitality")],
+            attachments: vec![attachment(0, "sound\\engine_loop"), attachment(1, "sound\\alarm_loop")],
+            sounds: Arc::new(ObjectSounds::default()),
+            rtpcs: Vec::new(),
+            sweeteners: Vec::new(),
+            sound_scenery: None,
+            effects: Vec::new(),
         }
     }
 
@@ -887,25 +918,22 @@ mod tests {
 
     fn plan_from(alarm_combined: bool) -> SoundPlan {
         let mut plan = SoundPlan::empty(GameId::Halo4);
-        plan.tags_root = std::path::PathBuf::from("/kit/tags");
         for (loop_path, in_path, event, combined) in [("sound\\engine_loop", "sound\\engine_in", "play_engine", false), ("sound\\alarm_loop", "sound\\alarm_in", "play_alarm", alarm_combined)] {
-            plan.insert_sound(wwise_sound(in_path, event));
+            add_sound(&mut plan, wwise_sound(in_path, event));
             let mut l = looping(loop_path, combined);
             l.tracks[0].r#in = Some(in_path.to_owned());
             l.flags.implicit_speed_rtpc = true;
-            plan.insert_looping(Arc::new(l));
+            add_loop(&mut plan, l);
         }
-        let owner = vehicle();
-        let rows = vec![ObjectRtpc { row: 0, target: RtpcTarget::Attachment(1), function: "body_vitality".to_owned(), name: "veh_scorpion_health".to_owned(), parameter: wwise_short_id("veh_scorpion_health"), rest: 1.0, inactive: 0.0 }];
-        plan.object_rtpcs.insert(owner.locator.clone(), Arc::new(rows));
-        plan.owners = vec![owner];
+        let mut owner = vehicle();
+        owner.rtpcs = vec![ObjectRtpc { row: 0, target: RtpcTarget::Attachment(1), function: Some(0), name: "veh_scorpion_health".to_owned(), parameter: wwise_short_id("veh_scorpion_health") }];
+        plan.owners = vec![Arc::new(owner)];
         plan
     }
 
-    fn advance(world: &mut SoundWorld, clock: &mut WorldClock, owners: &[OwnerPose], removed: &[OwnerRef]) -> SoundBatch {
-        let events = StepEvents::default();
-        let input = SoundStep { step: clock.advance_ticks(6), listener: ListenerState::default(), listener_teleported: false, listener_cluster: ListenerCluster::default(), owners, removed, events: &events, weather: None, raining: None, underwater: None, skipped: &[] };
-        world.advance(&input)
+    /// Six ticks. `absent`: the owners gone, named in every step they are.
+    fn advance(world: &mut SoundWorld, clock: &mut WorldClock, owners: &[OwnerPose], absent: &[SourceOwner]) -> SoundBatch {
+        advance_with(world, clock, owners, absent, Vec::new())
     }
 
     /// `(event name, request, the emitter the session posts it on)`.
@@ -921,15 +949,20 @@ mod tests {
         batch.ops.iter().filter_map(|op| if let SoundOp::SetSwitch { owner, group, .. } = op { (*group == wwise_short_id("player_type")).then_some(*owner) } else { None }).collect()
     }
 
-    fn pose(health: f32) -> OwnerPose {
+    /// The vehicle where it stands at rest, its function at `value` (NaN:
+    /// off).
+    fn pose(value: f32) -> OwnerPose {
+        let transform = vehicle().transform;
         OwnerPose {
-            owner: OwnerRef::LevelObject(0),
-            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 5.0, 0.0, 0.0],
+            owner: VEHICLE,
+            transform,
+            sphere: BoundingSphere { center: [transform[9], transform[10], transform[11]], radius: 0.0 },
             markers: Vec::new(),
-            functions: vec![("body_vitality".to_owned(), health)],
-            node_zero: None,
-            teleported: false,
+            functions: vec![(0, value)],
+            velocity: [0.0; 3],
             speed: None,
+            device: None,
+            scripted: false,
         }
     }
 
@@ -944,7 +977,7 @@ mod tests {
     fn an_attachment_rtpc_reaches_only_its_loops_emitter() {
         let mut world = SoundWorld::new(W, plan(false));
         let mut clock = WorldClock::new(60.0);
-        let first = advance(&mut world, &mut clock, &[], &[]);
+        let first = advance(&mut world, &mut clock, &[pose(1.0)], &[]);
         let posted = posts(&first);
         let on = |name: &str| posted.iter().find(|(n, _, _)| n == name).map(|(_, _, e)| *e).expect(name);
         let (engine, alarm) = (on("play_engine"), on("play_alarm"));
@@ -953,7 +986,7 @@ mod tests {
         assert!(switches.contains(&engine) && switches.contains(&alarm), "{switches:?}");
         let owner = *switches.iter().find(|o| **o != engine && **o != alarm).expect("the owner's own switch");
         let health = wwise_short_id("veh_scorpion_health");
-        assert_eq!(parameters(&first, health), vec![(Some(alarm), 1.0)], "the rest value, on the alarm's emitter only");
+        assert_eq!(parameters(&first, health), vec![(Some(alarm), 1.0)], "the function's value, on the alarm's emitter only");
         // The row goes before the alarm's start post (its first block plays at the value).
         let at_set = first.ops.iter().position(|op| matches!(op, SoundOp::SetGameParameter { parameter, .. } if *parameter == health)).expect("the set");
         let at_post = first.ops.iter().position(|op| matches!(op, SoundOp::PostEvent { event_name, .. } if event_name == "play_alarm")).expect("the post");
@@ -972,7 +1005,7 @@ mod tests {
     fn a_combined_attachment_loop_shares_its_owners_emitter() {
         let mut world = SoundWorld::new(W, plan(true));
         let mut clock = WorldClock::new(60.0);
-        let first = advance(&mut world, &mut clock, &[], &[]);
+        let first = advance(&mut world, &mut clock, &[pose(1.0)], &[]);
         let posted = posts(&first);
         let on = |name: &str| posted.iter().find(|(n, _, _)| n == name).map(|(_, _, e)| *e).expect(name);
         let (engine, alarm) = (on("play_engine"), on("play_alarm"));
@@ -991,32 +1024,47 @@ mod tests {
     fn loop_emitters_unregister_after_their_posts_drain() {
         let mut world = SoundWorld::new(W, plan(false));
         let mut clock = WorldClock::new(60.0);
-        let first = advance(&mut world, &mut clock, &[], &[]);
+        let first = advance(&mut world, &mut clock, &[pose(1.0)], &[]);
         let posted = posts(&first);
         let emitters: Vec<OwnerId> = posted.iter().map(|(_, _, e)| *e).collect();
         let unregistered = |batch: &SoundBatch| batch.ops.iter().filter_map(|op| if let SoundOp::StopOwner { owner, fade_ms } = op { assert_eq!(*fade_ms, 0.0); Some(*owner) } else { None }).collect::<Vec<_>>();
-        let removed = advance(&mut world, &mut clock, &[], &[OwnerRef::LevelObject(0)]);
+        let removed = advance(&mut world, &mut clock, &[], &[VEHICLE]);
         assert!(unregistered(&removed).iter().all(|o| !emitters.contains(o)), "posts still live: {:?}", removed.ops);
-        let waiting = advance(&mut world, &mut clock, &[], &[]);
+        let waiting = advance(&mut world, &mut clock, &[], &[VEHICLE]);
         assert!(unregistered(&waiting).iter().all(|o| !emitters.contains(o)), "posts still live: {:?}", waiting.ops);
         // The session ends the cancelled starts.
         let ended: Vec<PlaybackFeedback> = posted.iter().map(|(_, request, _)| PlaybackFeedback::Ended { request: *request, reason: SilenceReason::Cancelled, frame: 0 }).collect();
         let mut gone = unregistered(&world.feedback(&ended));
         for _ in 0..4 {
-            gone.extend(unregistered(&advance(&mut world, &mut clock, &[], &[])));
+            gone.extend(unregistered(&advance(&mut world, &mut clock, &[], &[VEHICLE])));
         }
         for e in &emitters {
             assert_eq!(gone.iter().filter(|o| *o == e).count(), 1, "{e} unregistered once: {gone:?}");
         }
     }
 
-    fn advance_with(world: &mut SoundWorld, clock: &mut WorldClock, owners: &[OwnerPose], removed: &[OwnerRef], kinds: Vec<StepEventKind>) -> SoundBatch {
+    /// [`advance`], the vehicle's effects doing `kinds` at the step's start.
+    fn advance_with(world: &mut SoundWorld, clock: &mut WorldClock, owners: &[OwnerPose], absent: &[SourceOwner], kinds: Vec<StepEventKind>) -> SoundBatch {
         let step = clock.advance_ticks(6);
         let mut events = StepEvents::default();
         for kind in kinds {
-            events.push(StepEvent { owner: 0, child: Vec::new(), at: TickTime::at(step.from), kind });
+            events.push(StepEvent { owner: Some(ObjectIndex(0)), at: TickTime::at(step.from), kind });
         }
-        let input = SoundStep { step, listener: ListenerState::default(), listener_teleported: false, listener_cluster: ListenerCluster::default(), owners, removed, events: &events, weather: None, raining: None, underwater: None, skipped: &[] };
+        let input = SoundStep {
+            plan: world.plan().id,
+            step,
+            listener: ListenerState::default(),
+            listener_teleported: false,
+            listener_cluster: ListenerCluster::default(),
+            owners,
+            absent,
+            skipped: &[],
+            events: &events,
+            colliders: None,
+            rain: 0.0,
+            raining: None,
+            underwater: None,
+        };
         world.advance(&input)
     }
 
@@ -1038,15 +1086,14 @@ mod tests {
     #[test]
     fn an_effect_loop_posts_on_its_own_non_player_emitter() {
         let mut p = plan_from(false);
-        p.insert_sound(wwise_sound("sound\\fx_in", "play_fx"));
+        add_sound(&mut p, wwise_sound("sound\\fx_in", "play_fx"));
         let mut l = looping("sound\\fx_loop", true);
         l.tracks[0].r#in = Some("sound\\fx_in".to_owned());
-        p.insert_looping(Arc::new(l));
-        let slot = EffectSound { effect: "fx\\smoke".to_owned(), event: u16::MAX, part: 0, sound: "sound\\fx_loop".to_owned(), looping: true, location: None, delay_s: (0.0, 0.0), via: Vec::new(), world_space: false, type_scales: [false; 2] };
-        p.effect_sounds.insert("fx\\smoke".to_owned(), Arc::new(vec![slot]));
+        add_loop(&mut p, l);
+        add_smoke(&mut p);
         let mut world = SoundWorld::new(W, Arc::new(p));
         let mut clock = WorldClock::new(60.0);
-        let first = advance(&mut world, &mut clock, &[], &[]);
+        let first = advance(&mut world, &mut clock, &[pose(1.0)], &[]);
         let before: Vec<OwnerId> = switched(&first);
         let engine = posts(&first).iter().find(|(n, _, _)| n == "play_engine").map(|(_, _, e)| *e).expect("engine");
         let started = StepEventKind::EffectStarted { effect: "fx\\smoke".to_owned(), event: 0, part: 0, instance: 1, scale: None, power: None, marker: None };
@@ -1060,21 +1107,17 @@ mod tests {
     /// The engine loop gated on `engine_power`, with an `out` event.
     fn gated_plan(combined: bool) -> Arc<SoundPlan> {
         let mut plan = SoundPlan::empty(GameId::Halo4);
-        plan.tags_root = std::path::PathBuf::from("/kit/tags");
-        plan.insert_sound(wwise_sound("sound\\engine_in", "play_engine"));
-        plan.insert_sound(wwise_sound("sound\\engine_out", "stop_engine"));
+        add_sound(&mut plan, wwise_sound("sound\\engine_in", "play_engine"));
+        add_sound(&mut plan, wwise_sound("sound\\engine_out", "stop_engine"));
         let mut l = looping("sound\\engine_loop", combined);
         l.tracks[0].r#in = Some("sound\\engine_in".to_owned());
         l.tracks[0].out = Some("sound\\engine_out".to_owned());
-        plan.insert_looping(Arc::new(l));
+        add_loop(&mut plan, l);
         let mut owner = vehicle();
-        owner.attachments = vec![PlannedAttachment { primary_scale: Some("engine_power".to_owned()), ..attachment(0, "sound\\engine_loop") }];
-        plan.owners = vec![owner];
+        owner.functions = vec![FunctionName::of("engine_power")];
+        owner.attachments = vec![PlannedAttachment { primary: Some(0), ..attachment(0, "sound\\engine_loop") }];
+        plan.owners = vec![Arc::new(owner)];
         Arc::new(plan)
-    }
-
-    fn power(value: f32) -> OwnerPose {
-        OwnerPose { functions: vec![("engine_power".to_owned(), value)], ..pose(1.0) }
     }
 
     /// Start the gated engine, close its gate (its `out` posts), then
@@ -1083,12 +1126,12 @@ mod tests {
     fn out_then_removed(combined: bool) -> (crate::sound::sound_ids::RequestId, crate::sound::sound_ids::RequestId, OwnerId, SoundBatch) {
         let mut world = SoundWorld::new(W, gated_plan(combined));
         let mut clock = WorldClock::new(60.0);
-        advance(&mut world, &mut clock, &[], &[]);
-        let on = advance(&mut world, &mut clock, &[power(1.0)], &[]);
+        advance(&mut world, &mut clock, &[pose(f32::NAN)], &[]);
+        let on = advance(&mut world, &mut clock, &[pose(1.0)], &[]);
         let (_, start, _) = posts(&on).into_iter().find(|(n, _, _)| n == "play_engine").expect("the gate opened");
-        let off = advance(&mut world, &mut clock, &[power(f32::NAN)], &[]);
+        let off = advance(&mut world, &mut clock, &[pose(f32::NAN)], &[]);
         let (_, out, on_emitter) = posts(&off).into_iter().find(|(n, _, _)| n == "stop_engine").expect("the gate closed: `out`");
-        let removed = advance(&mut world, &mut clock, &[], &[OwnerRef::LevelObject(0)]);
+        let removed = advance(&mut world, &mut clock, &[], &[VEHICLE]);
         (start, out, on_emitter, removed)
     }
 
@@ -1113,22 +1156,19 @@ mod tests {
         assert!(!cancels(&removed).contains(&out), "{:?}", removed.ops);
     }
 
-    /// A standalone player-driven vehicle with one looping attachment, the
+    /// A player-driven vehicle opened alone, with one looping attachment, the
     /// loop flagged `Use vehicle parent for playerness` or not.
     fn player_vehicle_plan(use_vehicle_parent: bool) -> Arc<SoundPlan> {
         let mut plan = SoundPlan::empty(GameId::Halo4);
-        plan.tags_root = std::path::PathBuf::from("/kit/tags");
-        plan.insert_sound(wwise_sound("sound\\engine_in", "play_engine"));
+        add_sound(&mut plan, wwise_sound("sound\\engine_in", "play_engine"));
         let mut l = looping("sound\\engine_loop", false);
         l.flags.use_vehicle_parent_for_playerness = use_vehicle_parent;
         l.tracks[0].r#in = Some("sound\\engine_in".to_owned());
-        plan.insert_looping(Arc::new(l));
+        add_loop(&mut plan, l);
         let mut root = vehicle();
-        root.locator = OwnerLocator::Standalone { path: "objects\\vehicles\\tank\\tank".to_owned() };
-        root.level_object = None;
-        root.kind = Some(ObjectTypeKey::from(ObjectType::Vehicle));
+        root.origin = Some(ObjectOrigin::Opened);
         root.attachments = vec![attachment(0, "sound\\engine_loop")];
-        plan.owners = vec![root];
+        plan.owners = vec![Arc::new(root)];
         plan.settings.player_controlled = true;
         Arc::new(plan)
     }
@@ -1141,7 +1181,7 @@ mod tests {
         for (flag, expected) in [(false, "player"), (true, "non_player")] {
             let mut world = SoundWorld::new(W, player_vehicle_plan(flag));
             let mut clock = WorldClock::new(60.0);
-            let first = advance(&mut world, &mut clock, &[], &[]);
+            let first = advance(&mut world, &mut clock, &[pose(1.0)], &[]);
             let engine = posts(&first).iter().find(|(n, _, _)| n == "play_engine").map(|(_, _, e)| *e).expect("engine");
             let values = switch_values(&first);
             let of = |emitter: OwnerId| values.iter().filter(|(o, _)| *o == emitter).map(|(_, v)| *v).collect::<Vec<_>>();
@@ -1212,16 +1252,16 @@ mod tests {
     fn a_reopened_gate_after_the_out_drained_posts_on_a_new_emitter() {
         let mut world = SoundWorld::new(W, gated_plan(false));
         let mut clock = WorldClock::new(60.0);
-        advance(&mut world, &mut clock, &[], &[]);
-        let on = advance(&mut world, &mut clock, &[power(1.0)], &[]);
+        advance(&mut world, &mut clock, &[pose(f32::NAN)], &[]);
+        let on = advance(&mut world, &mut clock, &[pose(1.0)], &[]);
         let (_, start, first) = posts(&on).into_iter().find(|(n, _, _)| n == "play_engine").expect("the gate opened");
-        let off = advance(&mut world, &mut clock, &[power(f32::NAN)], &[]);
+        let off = advance(&mut world, &mut clock, &[pose(f32::NAN)], &[]);
         let (_, out, on_emitter) = posts(&off).into_iter().find(|(n, _, _)| n == "stop_engine").expect("the gate closed: `out`");
         assert_eq!(on_emitter, first, "the `out` plays on the loop's game object");
         ended(&mut world, &[start, out]);
-        let drained = advance(&mut world, &mut clock, &[power(f32::NAN)], &[]);
+        let drained = advance(&mut world, &mut clock, &[pose(f32::NAN)], &[]);
         assert!(drained.ops.iter().any(|op| matches!(op, SoundOp::StopOwner { owner, .. } if *owner == first)), "released once drained: {:?}", drained.ops);
-        let again = advance(&mut world, &mut clock, &[power(1.0)], &[]);
+        let again = advance(&mut world, &mut clock, &[pose(1.0)], &[]);
         let (_, _, second) = posts(&again).into_iter().find(|(n, _, _)| n == "play_engine").expect("the gate opened again");
         assert_ne!(second, first, "a new game object");
         assert!(switched(&again).contains(&second), "the new game object's `player_type`: {:?}", again.ops);
@@ -1233,12 +1273,12 @@ mod tests {
     fn a_gate_reopened_before_the_out_drained_keeps_its_emitter() {
         let mut world = SoundWorld::new(W, gated_plan(false));
         let mut clock = WorldClock::new(60.0);
-        advance(&mut world, &mut clock, &[], &[]);
-        let on = advance(&mut world, &mut clock, &[power(1.0)], &[]);
+        advance(&mut world, &mut clock, &[pose(f32::NAN)], &[]);
+        let on = advance(&mut world, &mut clock, &[pose(1.0)], &[]);
         let (_, _, first) = posts(&on).into_iter().find(|(n, _, _)| n == "play_engine").expect("the gate opened");
-        let off = advance(&mut world, &mut clock, &[power(f32::NAN)], &[]);
+        let off = advance(&mut world, &mut clock, &[pose(f32::NAN)], &[]);
         assert!(posts(&off).iter().any(|(n, _, _)| n == "stop_engine"));
-        let again = advance(&mut world, &mut clock, &[power(1.0)], &[]);
+        let again = advance(&mut world, &mut clock, &[pose(1.0)], &[]);
         let (_, _, second) = posts(&again).into_iter().find(|(n, _, _)| n == "play_engine").expect("the gate opened again");
         assert_eq!(second, first);
         assert!(!switched(&again).contains(&first), "no new registration");
@@ -1248,16 +1288,15 @@ mod tests {
     /// and a flagged effect loop.
     fn speed_plan() -> SoundPlan {
         let mut p = plan_from(false);
-        let mut alarm = (*p.looping("sound\\alarm_loop").expect("alarm")).clone();
+        let mut alarm = planned_loop(&p, "sound\\alarm_loop");
         alarm.flags.implicit_speed_rtpc = false;
-        p.insert_looping(Arc::new(alarm));
-        p.insert_sound(wwise_sound("sound\\fx_in", "play_fx"));
+        add_loop(&mut p, alarm);
+        add_sound(&mut p, wwise_sound("sound\\fx_in", "play_fx"));
         let mut l = looping("sound\\fx_loop", false);
         l.tracks[0].r#in = Some("sound\\fx_in".to_owned());
         l.flags.implicit_speed_rtpc = true;
-        p.insert_looping(Arc::new(l));
-        let slot = EffectSound { effect: "fx\\smoke".to_owned(), event: u16::MAX, part: 0, sound: "sound\\fx_loop".to_owned(), looping: true, location: None, delay_s: (0.0, 0.0), via: Vec::new(), world_space: false, type_scales: [false; 2] };
-        p.effect_sounds.insert("fx\\smoke".to_owned(), Arc::new(vec![slot]));
+        add_loop(&mut p, l);
+        add_smoke(&mut p);
         p
     }
 
@@ -1271,7 +1310,7 @@ mod tests {
     fn loop_speed_needs_implicit_speed_rptc_on_an_object_record_and_scale_goes_to_every_loop() {
         let mut world = SoundWorld::new(W, Arc::new(speed_plan()));
         let mut clock = WorldClock::new(60.0);
-        let first = advance(&mut world, &mut clock, &[], &[]);
+        let first = advance(&mut world, &mut clock, &[pose(1.0)], &[]);
         let on = |batch: &SoundBatch, name: &str| posts(batch).iter().find(|(n, _, _)| n == name).map(|(_, _, e)| *e).expect(name);
         let (engine, alarm) = (on(&first, "play_engine"), on(&first, "play_alarm"));
         let started = StepEventKind::EffectStarted { effect: "fx\\smoke".to_owned(), event: 0, part: 0, instance: 1, scale: None, power: None, marker: None };
@@ -1291,7 +1330,7 @@ mod tests {
     fn two_concurrent_effect_runs_post_on_two_emitters() {
         let mut world = SoundWorld::new(W, Arc::new(speed_plan()));
         let mut clock = WorldClock::new(60.0);
-        advance(&mut world, &mut clock, &[], &[]);
+        advance(&mut world, &mut clock, &[pose(1.0)], &[]);
         let run = |instance| StepEventKind::EffectStarted { effect: "fx\\smoke".to_owned(), event: 0, part: 0, instance, scale: None, power: None, marker: None };
         let batch = advance_with(&mut world, &mut clock, &[], &[], vec![run(1), run(2)]);
         let fx: Vec<OwnerId> = posts(&batch).into_iter().filter(|(n, _, _)| n == "play_fx").map(|(_, _, e)| e).collect();
@@ -1314,25 +1353,25 @@ mod tests {
     #[test]
     fn a_removed_owners_effect_loop_plays_on_until_its_run_ends() {
         let mut p = speed_plan();
-        p.insert_sound(wwise_sound("sound\\fx_out", "stop_fx"));
-        let mut l = (*p.looping("sound\\fx_loop").expect("fx")).clone();
+        add_sound(&mut p, wwise_sound("sound\\fx_out", "stop_fx"));
+        let mut l = planned_loop(&p, "sound\\fx_loop");
         l.tracks[0].out = Some("sound\\fx_out".to_owned());
-        p.insert_looping(Arc::new(l));
+        add_loop(&mut p, l);
         let mut world = SoundWorld::new(W, Arc::new(p));
         let mut clock = WorldClock::new(60.0);
-        advance(&mut world, &mut clock, &[], &[]);
+        advance(&mut world, &mut clock, &[pose(1.0)], &[]);
         let started = StepEventKind::EffectStarted { effect: "fx\\smoke".to_owned(), event: 0, part: 0, instance: 1, scale: None, power: None, marker: None };
         let batch = advance_with(&mut world, &mut clock, &[], &[], vec![started]);
         let (_, start, fx) = posts(&batch).into_iter().find(|(n, _, _)| n == "play_fx").expect("the effect loop's start");
-        let removed = advance(&mut world, &mut clock, &[], &[OwnerRef::LevelObject(0)]);
+        let removed = advance(&mut world, &mut clock, &[], &[VEHICLE]);
         assert!(!posts(&removed).iter().any(|(n, _, _)| n == "stop_fx"), "detached, still playing: {:?}", removed.ops);
         assert!(!cancels(&removed).contains(&start), "not cut: {:?}", removed.ops);
-        let later = advance(&mut world, &mut clock, &[], &[]);
+        let later = advance(&mut world, &mut clock, &[], &[VEHICLE]);
         assert!(!later.ops.iter().any(|op| matches!(op, SoundOp::StopOwner { owner, .. } if *owner == fx)), "its game object lives: {:?}", later.ops);
         assert!(!cancels(&later).contains(&start));
         // The run ends: the removed owner's detached loop takes stop intent.
         let end = StepEventKind::EffectEnded { effect: "fx\\smoke".to_owned(), cancelled: false, instance: 1 };
-        let ended_run = advance_with(&mut world, &mut clock, &[], &[], vec![end]);
+        let ended_run = advance_with(&mut world, &mut clock, &[], &[VEHICLE], vec![end]);
         let (_, out, on_emitter) = posts(&ended_run).into_iter().find(|(n, _, _)| n == "stop_fx").expect("stop intent posts the `out`");
         assert_eq!(on_emitter, fx);
         assert!(!cancels(&ended_run).contains(&start));
@@ -1341,7 +1380,7 @@ mod tests {
         let unregistered = |batch: &SoundBatch| batch.ops.iter().filter_map(|op| if let SoundOp::StopOwner { owner, .. } = op { Some(*owner) } else { None }).collect::<Vec<_>>();
         gone.extend(unregistered(&ended(&mut world, &[start, out])));
         for _ in 0..3 {
-            gone.extend(unregistered(&advance(&mut world, &mut clock, &[], &[])));
+            gone.extend(unregistered(&advance(&mut world, &mut clock, &[], &[VEHICLE])));
         }
         assert_eq!(gone.iter().filter(|o| **o == fx).count(), 1, "{gone:?}");
     }
@@ -1394,10 +1433,10 @@ mod tests {
     /// [`player_vehicle_plan`] with an `out` on the engine loop.
     fn player_vehicle_plan_with_out(use_vehicle_parent: bool) -> Arc<SoundPlan> {
         let mut plan = (*player_vehicle_plan(use_vehicle_parent)).clone();
-        plan.insert_sound(wwise_sound("sound\\engine_out", "stop_engine"));
-        let mut l = (*plan.looping("sound\\engine_loop").expect("engine")).clone();
+        add_sound(&mut plan, wwise_sound("sound\\engine_out", "stop_engine"));
+        let mut l = planned_loop(&plan, "sound\\engine_loop");
         l.tracks[0].out = Some("sound\\engine_out".to_owned());
-        plan.insert_looping(Arc::new(l));
+        add_loop(&mut plan, l);
         Arc::new(plan)
     }
 
@@ -1418,7 +1457,7 @@ mod tests {
     fn a_vehicle_loop_that_loses_its_playerness_moves_to_a_new_game_object() {
         let mut world = SoundWorld::new(W, player_vehicle_plan_with_out(false));
         let mut clock = WorldClock::new(60.0);
-        let first = advance(&mut world, &mut clock, &[], &[]);
+        let first = advance(&mut world, &mut clock, &[pose(1.0)], &[]);
         let (_, _, engine) = posts(&first).into_iter().find(|(n, _, _)| n == "play_engine").expect("engine");
         assert!(switch_values(&first).contains(&(engine, wwise_short_id("player"))), "{:?}", first.ops);
         set_player(&mut world, false);
@@ -1451,7 +1490,7 @@ mod tests {
     fn a_vehicle_loop_never_registered_as_a_player_does_not_restart() {
         let mut world = SoundWorld::new(W, player_vehicle_plan_with_out(true));
         let mut clock = WorldClock::new(60.0);
-        advance(&mut world, &mut clock, &[], &[]);
+        advance(&mut world, &mut clock, &[pose(1.0)], &[]);
         set_player(&mut world, false);
         for _ in 0..3 {
             let batch = advance(&mut world, &mut clock, &[], &[]);
@@ -1460,24 +1499,21 @@ mod tests {
     }
 
     /// H4 `0x140212350` case 4: `looping_sound_speed` is the magnitude of the
-    /// object's velocity (object floats 34..36, `+136`): the owner's posed
-    /// motion, not the host's unit ground speed (`OwnerPose::speed`, the
-    /// footstep gait's input).
+    /// object's velocity (object floats 34..36, `+136`), not its ground speed
+    /// (`OwnerPose::speed`, the footstep gait's input).
     #[test]
-    fn loop_speed_is_the_owners_motion_not_the_hosts_unit_speed() {
+    fn loop_speed_is_the_objects_velocity_not_its_ground_speed() {
         let mut world = SoundWorld::new(W, plan(false));
         let mut clock = WorldClock::new(60.0);
-        let first = advance(&mut world, &mut clock, &[], &[]);
+        let first = advance(&mut world, &mut clock, &[pose(1.0)], &[]);
         let engine = posts(&first).iter().find(|(n, _, _)| n == "play_engine").map(|(_, _, e)| *e).expect("engine");
         let speed_id = wwise_short_id("looping_sound_speed");
         assert_eq!(parameters(&first, speed_id).into_iter().filter(|(o, _)| *o == Some(engine)).map(|(_, v)| v).collect::<Vec<_>>(), vec![0.0]);
-        // Standing still with a host speed: the object does not move.
+        // A ground speed alone: the object does not move.
         let still = advance(&mut world, &mut clock, &[OwnerPose { speed: Some(9.0), ..pose(1.0) }], &[]);
         assert!(parameters(&still, speed_id).iter().all(|(o, _)| *o != Some(engine)), "unchanged at 0: {:?}", still.ops);
-        // One world unit in 6 ticks at 60 Hz: 10 world units a second.
-        let mut moved = pose(1.0);
-        moved.transform[9] += 1.0;
-        let batch = advance(&mut world, &mut clock, &[OwnerPose { speed: Some(9.0), ..moved }], &[]);
+        let moving = OwnerPose { speed: Some(9.0), velocity: [6.0, 0.0, -8.0], ..pose(1.0) };
+        let batch = advance(&mut world, &mut clock, &[moving], &[]);
         let sent: Vec<f32> = parameters(&batch, speed_id).into_iter().filter(|(o, _)| *o == Some(engine)).map(|(_, v)| v).collect();
         assert_eq!(sent.len(), 1, "{:?}", batch.ops);
         assert!((sent[0] - 10.0).abs() < 1e-3, "{sent:?}");

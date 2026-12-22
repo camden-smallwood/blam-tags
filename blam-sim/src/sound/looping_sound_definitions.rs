@@ -5,14 +5,16 @@
 //! `0x884620`); Halo 2 through Reach have in/loop/out/alt loop/alt out/alt
 //! trans in/alt trans out; Reach adds marker waiting, period types,
 //! explicit fade modes and layers. Every field is read by name and every
-//! flag by option name, so the per-game positions never matter.
-
-use std::sync::Arc;
+//! flag by option name, so the per-game positions never matter. What a game
+//! does to the tag when it loads is `looping_sound_postprocess`.
 
 use blam_tags::game::GameId;
 use blam_tags::{TagFieldData, TagStruct};
 
-use crate::tag_files::BackendTags;
+use crate::sound::game_sound_spatialization::wwise_loop_maximum_radius;
+use crate::sound::sound_definitions::number;
+use crate::tag_files::TagLoadError;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
 /// A track's flags (by option name; positions differ per game).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -208,6 +210,7 @@ pub struct LoopFlags {
 /// A `sound_looping` tag.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoopingSoundDefinition {
+    /// Lower case, `\\` between folders, no extension.
     pub path: String,
     pub game: GameId,
     pub flags: LoopFlags,
@@ -227,10 +230,9 @@ pub struct LoopingSoundDefinition {
     /// Halo 4 / H2AMP: the loop's `maximum radius` after the tag
     /// postprocess (below 0.1 it becomes 7.0: native.md §2, H4
     /// `0x140346C10`, H2AMP `0x140344270`, definition +32;
-    /// [`crate::sound::game_sound_spatialization::wwise_loop_maximum_radius`]).
-    /// The distance resolver uses it where nothing else bounds the loop.
-    /// `None` for the other titles.
-    pub maximum_radius: Option<f32>,
+    /// [`wwise_loop_maximum_radius`]). The distance resolver uses it where
+    /// nothing else bounds the loop. 0 for the other titles.
+    pub maximum_radius: f32,
     pub notes: Vec<String>,
 }
 
@@ -258,8 +260,30 @@ impl LoopingSoundDefinition {
     }
 }
 
-/// Read `path` as a `sound_looping` tag. `Err` carries why it could not be
-/// read (the caller reports `MissingTag`).
+impl RuntimeTag for LoopingSoundDefinition {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        let path = cx.key().name.as_str();
+        let Some(game) = cx.game() else {
+            return Err(TagLoadError::NotUsable { file: format!("{path}.sound_looping"), why: "no game to read it for".into() });
+        };
+        Ok(read(&cx.own()?.root(), path, game))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let paths: usize = self.sounds().iter().map(String::len).sum();
+        let names: usize = self.tracks.iter().map(|track| track.name.capacity()).chain(self.details.iter().map(|detail| detail.name.capacity())).sum();
+        self.tracks.capacity() * size_of::<LoopTrack>() + self.details.capacity() * size_of::<LoopDetail>() + paths + names
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
+}
+
+/// The `sound_looping` tag at `root`, under the name `path`.
 ///
 /// Every field is read by name, so one reader serves every game's layout
 /// (definitions `<game>/sound_looping.json`):
@@ -276,39 +300,30 @@ impl LoopingSoundDefinition {
 ///   `alt fade out duration`. Halo 2's version-1 detail gain is unnamed: it
 ///   is the real right after `random period bounds`.
 /// - **Reach**: the `master marker track`'s flags, gain and fades are copied
-///   onto the other tracks as the load postprocess does (loop-scheduler.md
-///   "Reach master tracks": MCC `0x14025B2F0`, first name match wins, an
-///   unmatched nonempty name falls back to track zero); `period type`,
+///   onto the other tracks ([`looping_sound_postprocess`]); `period type`,
 ///   layers and the detail's own fade-out.
 /// - **Halo 4 / H2AMP**: read the same way, marked [`LoopingSoundDefinition::wwise`].
-pub fn read_looping_sound(tags: &BackendTags, path: &str) -> Result<Arc<LoopingSoundDefinition>, String> {
-    let game = tags.game();
-    let tag = tags.read_tag_shared("sound_looping", path).map_err(|e| format!("sound_looping {path}: {e}"))?;
-    let root = tag.root();
-    let mut notes = Vec::new();
-    let classic_halo1 = game == GameId::HaloCe;
-
+fn read(root: &TagStruct<'_>, path: &str, game: GameId) -> LoopingSoundDefinition {
     let flags = LoopFlags {
-        deafening_to_ai: flag(&root, "flags", "deafening to AIs"),
-        not_a_loop: flag(&root, "flags", "not a loop"),
-        stops_music: flag(&root, "flags", "stops music"),
-        always_spatialize: flag(&root, "flags", "always spatialize"),
-        synchronize_playback: flag(&root, "flags", "synchronize playback"),
-        synchronize_tracks: flag(&root, "flags", "synchronize tracks"),
-        fake_spatialization_with_distance: flag(&root, "flags", "fake spatialization with distance"),
-        combine_all_3d_playback: flag(&root, "flags", "combine all 3d playback"),
-        legacy_only: flag(&root, "flags", "legacy only"),
-        remastered_only: flag(&root, "flags", "remastered only"),
-        dont_apply_random_spatialization_to_details: flag(&root, "flags", "don't apply random spatialization to details"),
-        use_vehicle_parent_for_playerness: flag(&root, "flags", "Use vehicle parent for playerness"),
-        implicit_speed_rtpc: flag(&root, "flags", "Implicit speed RPTC"),
-        dont_delay_retries: flag(&root, "flags", "don't delay retries!"),
+        deafening_to_ai: flag(root, "flags", "deafening to AIs"),
+        not_a_loop: flag(root, "flags", "not a loop"),
+        stops_music: flag(root, "flags", "stops music"),
+        always_spatialize: flag(root, "flags", "always spatialize"),
+        synchronize_playback: flag(root, "flags", "synchronize playback"),
+        synchronize_tracks: flag(root, "flags", "synchronize tracks"),
+        fake_spatialization_with_distance: flag(root, "flags", "fake spatialization with distance"),
+        combine_all_3d_playback: flag(root, "flags", "combine all 3d playback"),
+        legacy_only: flag(root, "flags", "legacy only"),
+        remastered_only: flag(root, "flags", "remastered only"),
+        dont_apply_random_spatialization_to_details: flag(root, "flags", "don't apply random spatialization to details"),
+        use_vehicle_parent_for_playerness: flag(root, "flags", "Use vehicle parent for playerness"),
+        implicit_speed_rtpc: flag(root, "flags", "Implicit speed RPTC"),
+        dont_delay_retries: flag(root, "flags", "don't delay retries!"),
     };
 
     // `marty's music time`: a real before Reach, real bounds from Reach on
     // (the upper bound kept).
-    let music_time_s = root.read_real("marty's music time").unwrap_or_else(|| root.read_real_bounds("marty's music time").upper);
-    let distance = root.read_real_bounds("runtime distance bounds");
+    let music_time_s = root.read_real("marty's music time").unwrap_or_else(|| root.bounds("marty's music time")[1]);
     let sound_class = root
         .field("runtime sound class")
         .and_then(|f| f.enum_index())
@@ -316,7 +331,7 @@ pub fn read_looping_sound(tags: &BackendTags, path: &str) -> Result<Arc<LoopingS
 
     // Halo CE: the two `detail sound period` multipliers (at scale zero,
     // then at scale one), as MCC `0x884620` reads them at +4 and +16.
-    let period_scale = if classic_halo1 {
+    let period_scale = if game == GameId::HaloCe {
         let periods: Vec<f32> = root
             .fields()
             .filter(|f| f.clean_name().eq_ignore_ascii_case("detail sound period"))
@@ -331,47 +346,58 @@ pub fn read_looping_sound(tags: &BackendTags, path: &str) -> Result<Arc<LoopingS
         None
     };
 
-    let mut tracks = Vec::new();
-    if let Some(block) = root.field("tracks").and_then(|f| f.as_block()) {
-        for i in 0..block.len() {
-            let Some(e) = block.element(i) else { continue };
-            tracks.push(read_track(&e, game));
-        }
-    }
-    if game == GameId::HaloReach || game == GameId::Halo4 || game == GameId::Halo2Amp || game == GameId::CampaignEvolved {
-        apply_master_track(&root, &mut tracks, &mut notes);
-    }
-
-    let mut details = Vec::new();
-    if let Some(block) = root.field("detail sounds").and_then(|f| f.as_block()) {
-        for i in 0..block.len() {
-            let Some(e) = block.element(i) else { continue };
-            let mut detail = read_detail(&e, game);
-            detail.period_scale = period_scale;
-            details.push(detail);
-        }
-    }
-
-    let remastered = reference(&root, "remastered looping sound");
+    let mut notes = Vec::new();
     let wwise = matches!(game, GameId::Halo4 | GameId::Halo2Amp);
     if wwise {
         notes.push("Wwise title: the loop's events play through the Wwise runtime (spec §6.2), not the classic controller".to_owned());
     }
-
-    Ok(Arc::new(LoopingSoundDefinition {
+    let mut definition = LoopingSoundDefinition {
         path: path.to_owned(),
         game,
         flags,
         music_time_s,
-        distance_bounds: (distance.lower, distance.upper),
+        distance_bounds: bounds(root, "runtime distance bounds"),
         sound_class,
-        tracks,
-        details,
-        remastered,
+        tracks: root.elements("tracks").iter().map(|track| read_track(track, game)).collect(),
+        details: root.elements("detail sounds").iter().map(|detail| LoopDetail { period_scale, ..read_detail(detail, game) }).collect(),
+        remastered: reference(root, "remastered looping sound"),
         wwise,
-        maximum_radius: wwise.then(|| crate::sound::game_sound_spatialization::wwise_loop_maximum_radius(crate::sound::sound_definitions::number(&root, "maximum radius").unwrap_or(0.0))),
+        maximum_radius: 0.0,
         notes,
-    }))
+    };
+    let stored = StoredForLoad { master_marker_track: root.string_id("master marker track"), maximum_radius: number(root, "maximum radius").unwrap_or(0.0) };
+    looping_sound_postprocess(&mut definition, &stored);
+    definition
+}
+
+/// The stored fields only the load step reads.
+struct StoredForLoad<'a> {
+    master_marker_track: &'a str,
+    maximum_radius: f32,
+}
+
+/// What the games do to a `sound_looping` tag when it loads, on the form
+/// (Sapien: Reach `0x14054D170`, Halo 4 `0x14061B7D0`, H2AMP `0x140619A40`):
+///
+/// - Reach on: the `master marker track`'s values go onto the other tracks
+///   ([`apply_master_track`]). Campaign Evolved's layout has the field too.
+/// - Halo 4 and H2AMP: a `maximum radius` below 0.1 becomes 7
+///   ([`wwise_loop_maximum_radius`]).
+fn looping_sound_postprocess(definition: &mut LoopingSoundDefinition, stored: &StoredForLoad<'_>) {
+    match definition.game {
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo5 => {}
+        GameId::HaloReach | GameId::CampaignEvolved => apply_master_track(stored.master_marker_track, definition),
+        GameId::Halo4 | GameId::Halo2Amp => {
+            apply_master_track(stored.master_marker_track, definition);
+            definition.maximum_radius = wwise_loop_maximum_radius(stored.maximum_radius);
+        }
+    }
+}
+
+/// The two bounds of a field, zeros without it.
+fn bounds(s: &TagStruct<'_>, name: &str) -> (f32, f32) {
+    let [lower, upper] = s.bounds(name);
+    (lower, upper)
 }
 
 /// Whether the flags field `field` has its option `option` set (matched by
@@ -380,23 +406,14 @@ fn flag(s: &TagStruct<'_>, field: &str, option: &str) -> bool {
     s.field(field).and_then(|f| f.flag(option)).is_some_and(|f| f.is_set())
 }
 
-/// The `sound` path a reference names, without its extension; `None` when
-/// empty.
+/// The path a reference names; `None` when empty.
 fn reference(s: &TagStruct<'_>, name: &str) -> Option<String> {
-    let (_, path) = s.read_tag_ref_with_group(name)?;
-    if path.is_empty() {
-        return None;
-    }
-    let stem = match path.rsplit_once('.') {
-        Some((stem, ext)) if ext.eq_ignore_ascii_case("sound") || ext.eq_ignore_ascii_case("sound_looping") => stem.to_owned(),
-        _ => path,
-    };
-    Some(stem)
+    s.reference(name).map(|reference| reference.name.to_owned())
 }
 
-/// The first of `names` that `s` has, as a reference.
+/// The first of `names` that names a tag.
 fn reference_any(s: &TagStruct<'_>, names: &[&str]) -> Option<String> {
-    names.iter().find(|n| s.field(n).is_some()).and_then(|n| reference(s, n))
+    names.iter().find_map(|name| reference(s, name))
 }
 
 /// A Halo CE `real_fraction` gain as dB: a stored zero (or less) is the
@@ -417,18 +434,18 @@ fn read_track(e: &TagStruct<'_>, game: GameId) -> LoopTrack {
         wait_for_marker: flag(e, "flags", "make fades wait for markers"),
         layer_wait_for_marker: flag(e, "layer flags", "make layer wait for markers"),
     };
-    let gain = e.read_real("gain").unwrap_or(0.0);
+    let gain = e.real("gain");
     let gain_db = if halo1 { fraction_to_db(gain) } else { gain };
-    let fade_out_s = e.read_real("fade out duration").unwrap_or(0.0);
+    let fade_out_s = e.real("fade out duration");
     // Halo CE (and Halo 2 version-0 tracks) share the one fade-out duration
     // for the alternate crossfade and stop (MCC `0x884620` reads +12).
     let has_alt_durations = e.field("alt crossfade duration").is_some();
     let layer = e.field("layer").and_then(|f| f.enum_index()).and_then(|i| u16::try_from(i).ok()).filter(|&i| i > 0);
     LoopTrack {
-        name: e.read_string_id("name").unwrap_or_default(),
+        name: e.string_id("name").to_owned(),
         flags,
         gain_db,
-        fade_in_s: e.read_real("fade in duration").unwrap_or(0.0),
+        fade_in_s: e.real("fade in duration"),
         fade_out_s,
         r#in: reference_any(e, &["in", "start"]),
         r#loop: reference(e, "loop"),
@@ -437,11 +454,11 @@ fn read_track(e: &TagStruct<'_>, game: GameId) -> LoopTrack {
         alt_out: reference_any(e, &["alt out", "alternate end"]),
         alt_trans_in: reference(e, "alt trans in"),
         alt_trans_out: reference(e, "alt trans out"),
-        alt_crossfade_s: if has_alt_durations { e.read_real("alt crossfade duration").unwrap_or(0.0) } else { fade_out_s },
-        alt_fade_out_s: if has_alt_durations { e.read_real("alt fade out duration").unwrap_or(0.0) } else { fade_out_s },
+        alt_crossfade_s: if has_alt_durations { e.real("alt crossfade duration") } else { fade_out_s },
+        alt_fade_out_s: if has_alt_durations { e.real("alt fade out duration") } else { fade_out_s },
         layer,
-        layer_fade_in_s: e.read_real("layer fade in duration").unwrap_or(0.0),
-        layer_fade_out_s: e.read_real("layer fade out duration").unwrap_or(0.0),
+        layer_fade_in_s: e.real("layer fade in duration"),
+        layer_fade_out_s: e.real("layer fade out duration"),
         fade_modes: TrackFadeModes {
             fade_in: LoopFadeMode::read(e, "fade in mode"),
             fade_out: LoopFadeMode::read(e, "fade out mode"),
@@ -455,11 +472,7 @@ fn read_track(e: &TagStruct<'_>, game: GameId) -> LoopTrack {
 
 fn read_detail(e: &TagStruct<'_>, game: GameId) -> LoopDetail {
     let halo1 = game == GameId::HaloCe;
-    let period = e.read_real_bounds("random period bounds");
     let gain = e.read_real("detail gain").or_else(|| e.read_real("gain")).or_else(|| real_after(e, "random period bounds")).unwrap_or(0.0);
-    let yaw = e.read_angle_bounds("yaw bounds");
-    let pitch = e.read_angle_bounds("pitch bounds");
-    let distance = e.read_real_bounds("distance bounds");
     let is_reach_style = e.field("period type").is_some();
     let period_type = match e.field("period type") {
         Some(f) if f.enum_is("relative to end of playback") => DetailPeriod::FromEndOfPlayback,
@@ -467,9 +480,9 @@ fn read_detail(e: &TagStruct<'_>, game: GameId) -> LoopDetail {
         None => DetailPeriod::FromStart,
     };
     LoopDetail {
-        name: e.read_string_id("name").unwrap_or_default(),
+        name: e.string_id("name").to_owned(),
         sound: reference(e, "sound"),
-        period_bounds: (period.lower, period.upper),
+        period_bounds: bounds(e, "random period bounds"),
         gain_db: if halo1 { fraction_to_db(gain) } else { gain },
         flags: DetailFlags {
             dont_play_with_alternate: flag(e, "flags", "don't play with alternate"),
@@ -480,10 +493,10 @@ fn read_detail(e: &TagStruct<'_>, game: GameId) -> LoopDetail {
             stop_with_loop: flag(e, "flags", "stop with loop"),
         },
         period: period_type,
-        yaw_bounds: (yaw.lower, yaw.upper),
-        pitch_bounds: (pitch.lower, pitch.upper),
-        distance_bounds: (distance.lower, distance.upper),
-        fade_out_s: e.read_real("fade out duration").unwrap_or(0.0),
+        yaw_bounds: bounds(e, "yaw bounds"),
+        pitch_bounds: bounds(e, "pitch bounds"),
+        distance_bounds: bounds(e, "distance bounds"),
+        fade_out_s: e.real("fade out duration"),
         fade_out_mode: LoopFadeMode::read(e, "fade out mode"),
         period_scale: None,
     }
@@ -507,14 +520,14 @@ fn real_after(e: &TagStruct<'_>, name: &str) -> Option<f32> {
 /// to track zero; an unset name names no master. The ordinary copy moves
 /// flags, gain and the four fade duration/mode pairs onto every other
 /// track; the layer fields (from `+156`) are not copied. The
-/// separate surround-master branch and the copy onto details are not
-/// ported (noted).
-fn apply_master_track(root: &TagStruct<'_>, tracks: &mut [LoopTrack], notes: &mut Vec<String>) {
-    let Some(name) = root.read_string_id("master marker track") else { return };
-    if tracks.len() < 2 {
+/// separate surround-master branch and the copy onto details are not done;
+/// the note says so.
+fn apply_master_track(name: &str, definition: &mut LoopingSoundDefinition) {
+    let tracks = &mut definition.tracks;
+    if name.is_empty() || tracks.len() < 2 {
         return;
     }
-    let master = tracks.iter().position(|t| t.name.eq_ignore_ascii_case(&name)).unwrap_or(0);
+    let master = tracks.iter().position(|t| t.name.eq_ignore_ascii_case(name)).unwrap_or(0);
     let Some(source) = tracks.get(master).cloned() else { return };
     for (i, t) in tracks.iter_mut().enumerate() {
         if i == master {
@@ -532,5 +545,59 @@ fn apply_master_track(root: &TagStruct<'_>, tracks: &mut [LoopTrack], notes: &mu
         t.alt_crossfade_s = source.alt_crossfade_s;
         t.alt_fade_out_s = source.alt_fade_out_s;
     }
-    notes.push(format!("master marker track `{name}` (track {master}): flags, gain and fades copied to the other tracks; the copy onto details is not applied"));
+    definition.notes.push(format!("master marker track `{name}` (track {master}): flags, gain and fades copied to the other tracks; the copy onto details is not applied"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn looping(game: GameId, tracks: Vec<LoopTrack>) -> LoopingSoundDefinition {
+        LoopingSoundDefinition {
+            path: "a".to_owned(),
+            game,
+            flags: LoopFlags::default(),
+            music_time_s: 0.0,
+            distance_bounds: (0.0, 0.0),
+            sound_class: None,
+            tracks,
+            details: Vec::new(),
+            remastered: None,
+            wwise: false,
+            maximum_radius: 0.0,
+            notes: Vec::new(),
+        }
+    }
+
+    fn track(name: &str, gain_db: f32) -> LoopTrack {
+        LoopTrack { name: name.to_owned(), gain_db, layer_fade_in_s: gain_db, ..LoopTrack::default() }
+    }
+
+    fn gains(game: GameId, master: &str) -> Vec<f32> {
+        let mut definition = looping(game, vec![track("a", -1.0), track("b", -2.0), track("c", -3.0)]);
+        looping_sound_postprocess(&mut definition, &StoredForLoad { master_marker_track: master, maximum_radius: 0.0 });
+        let layers: Vec<f32> = definition.tracks.iter().map(|track| track.layer_fade_in_s).collect();
+        assert_eq!(layers, [-1.0, -2.0, -3.0], "the layer fields stay a track's own");
+        definition.tracks.iter().map(|track| track.gain_db).collect()
+    }
+
+    #[test]
+    fn the_master_marker_track_gives_its_gain_to_the_others() {
+        assert_eq!(gains(GameId::HaloReach, "B"), [-2.0, -2.0, -2.0]);
+        assert_eq!(gains(GameId::HaloReach, "none of them"), [-1.0, -1.0, -1.0], "an unmatched name is track zero");
+        assert_eq!(gains(GameId::HaloReach, ""), [-1.0, -2.0, -3.0]);
+        assert_eq!(gains(GameId::Halo3, "b"), [-1.0, -2.0, -3.0]);
+    }
+
+    #[test]
+    fn only_the_wwise_titles_have_a_maximum_radius() {
+        let radius = |game, stored| {
+            let mut definition = looping(game, Vec::new());
+            looping_sound_postprocess(&mut definition, &StoredForLoad { master_marker_track: "", maximum_radius: stored });
+            definition.maximum_radius
+        };
+        assert_eq!(radius(GameId::Halo4, 0.05), 7.0);
+        assert_eq!(radius(GameId::Halo2Amp, 12.0), 12.0);
+        assert_eq!(radius(GameId::HaloReach, 12.0), 0.0);
+    }
 }

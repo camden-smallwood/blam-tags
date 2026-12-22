@@ -36,9 +36,9 @@
 //! limbo (`object_set_in_limbo`), deleted, or while the structure BSP is
 //! switched (`objects_disconnect_from_structure_bsp`, reconnected after).
 //!
-//! In the preview's static scene every placed object is a root that is
-//! never put in limbo and no BSP switch is in progress, so the bit is set
-//! for every present root; a child is decided by its root. The gate
+//! In the preview no object is put in limbo and no BSP switch is in
+//! progress, so the bit is set for every root that is in the world; an
+//! object attached to another is decided by its root. The gate
 //! therefore closes only for an owner whose root object is not in the world
 //! ([`object_connected_to_map`]). Limbo (a picked-up weapon, a unit's
 //! stowed inventory) and BSP switches need the game's simulation, which
@@ -249,7 +249,8 @@
 //! and for a fixed-activity record its deletion at `0x44F9A0`), which the
 //! preview's loop controller does not report.
 
-use crate::sound::sound_scene::OwnerLocator;
+use crate::objects::object_placement::ObjectIndex;
+use crate::sound::sound_scene::SourceOwner;
 
 /// A Halo 2 looping-sound record's state byte `+2` and its refreshed flag
 /// (`+4` bit `0x100`), as `0x457FB0` reads and writes them (module doc,
@@ -366,26 +367,33 @@ pub fn step_record(s: &mut H2RecordState, gate: H2RecordGate, active: bool, forc
 /// `k_minimum_sound_gain_db`).
 pub const H2_MINIMUM_SOUND_GAIN_DB: f32 = -64.0;
 
-/// Halo 2 `0x870390` (`object_is_connected_to_map`) for an owner at
-/// `locator`, as the preview's static scene can know it (see the module
-/// doc, §1): the test is of the owner's root object (`0x86FB50`), which is
-/// connected while it is in the world (`root_present`). An owner that is
-/// not an object (the listener's environment) has no object record and is
-/// not gated (`0x451950` tests record type 1 only).
-pub fn object_connected_to_map(locator: &OwnerLocator, root_present: impl Fn(&OwnerLocator) -> bool) -> bool {
-    match root_of(locator) {
-        OwnerLocator::Environment => true,
-        root => root_present(root),
+/// Halo 2 `0x870390` (`object_is_connected_to_map`) for `owner`, as the
+/// preview can know it (see the module doc, §1): the test is of the owner's
+/// root object ([`root_of`]), which is connected while it is in the world
+/// (`root_present`; a root that makes no sound is no owner and is in the
+/// world all the same). `parent` gives the object an object is attached to.
+/// An owner that is not an object (a placed effect) has no object record and
+/// is not gated (`0x451950` tests record type 1 only).
+pub fn object_connected_to_map(owner: SourceOwner, parent: impl Fn(ObjectIndex) -> Option<ObjectIndex>, root_present: impl Fn(SourceOwner) -> bool) -> bool {
+    match owner {
+        SourceOwner::PlacedEffect(_) => true,
+        SourceOwner::Object(object) => root_present(SourceOwner::Object(root_of(object, parent))),
     }
 }
 
-/// The root of a locator: a child's parent chain followed to its end (the
-/// ultimate parent, `0x86FB50`).
-pub(crate) fn root_of(locator: &OwnerLocator) -> &OwnerLocator {
-    match locator {
-        OwnerLocator::Child { parent, .. } => root_of(parent),
-        other => other,
+/// How many links [`root_of`] follows: more than any object tree has, so a
+/// chain that closes on itself ends.
+const PARENT_LINKS: usize = 16;
+
+/// The ultimate parent of `object` (`0x86FB50`), itself when it is attached
+/// to nothing.
+fn root_of(object: ObjectIndex, parent: impl Fn(ObjectIndex) -> Option<ObjectIndex>) -> ObjectIndex {
+    let mut root = object;
+    for _ in 0..PARENT_LINKS {
+        let Some(above) = parent(root) else { break };
+        root = above;
     }
+    root
 }
 
 /// What the inaudible-fade walk needs of a one-shot voice.
@@ -475,37 +483,41 @@ fn db_to_amplitude(db: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sound::sound_scene::ObjectTypeKey;
 
-    fn placement(row: u32) -> OwnerLocator {
-        OwnerLocator::Placement { source: "scenarios\\test\\test".into(), kind: ObjectTypeKey(6), block_index: row }
+    fn object(index: u32) -> SourceOwner {
+        SourceOwner::Object(ObjectIndex(index))
     }
 
-    fn child_of(parent: OwnerLocator, slot: u16) -> OwnerLocator {
-        OwnerLocator::Child { parent: Box::new(parent), slot }
+    /// 5 hangs on 4, 4 on 3; every other object is a root.
+    fn parent(object: ObjectIndex) -> Option<ObjectIndex> {
+        matches!(object.0, 4 | 5).then(|| ObjectIndex(object.0 - 1))
     }
 
     #[test]
     fn a_present_root_is_connected_to_the_map() {
-        let root = placement(3);
-        assert!(object_connected_to_map(&root, |r| *r == placement(3)));
+        assert!(object_connected_to_map(object(3), parent, |r| r == object(3)));
     }
 
     #[test]
     fn a_child_is_decided_by_its_ultimate_parent() {
-        let grandchild = child_of(child_of(placement(3), 0), 1);
-        assert!(object_connected_to_map(&grandchild, |r| *r == placement(3)));
-        assert!(!object_connected_to_map(&grandchild, |r| *r == placement(4)));
+        assert!(object_connected_to_map(object(5), parent, |r| r == object(3)));
+        assert!(!object_connected_to_map(object(5), parent, |r| r == object(4)));
     }
 
     #[test]
     fn an_absent_root_is_not_connected() {
-        assert!(!object_connected_to_map(&placement(3), |_| false));
+        assert!(!object_connected_to_map(object(3), parent, |_| false));
     }
 
     #[test]
-    fn the_environment_has_no_object_record_and_is_not_gated() {
-        assert!(object_connected_to_map(&OwnerLocator::Environment, |_| false));
+    fn a_placed_effect_has_no_object_record_and_is_not_gated() {
+        assert!(object_connected_to_map(SourceOwner::PlacedEffect(0), parent, |_| false));
+    }
+
+    #[test]
+    fn a_chain_that_closes_on_itself_ends() {
+        let closed = |object: ObjectIndex| Some(ObjectIndex(1 - object.0));
+        assert!(root_of(ObjectIndex(0), closed).0 <= 1);
     }
 
     #[test]

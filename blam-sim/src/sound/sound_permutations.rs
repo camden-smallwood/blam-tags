@@ -21,10 +21,12 @@
 //! advanced, keeping the random sequence and the silence truthful.
 //!
 //! Reach's named skip values (the `spk!` table, skip index 0–9 at
-//! permutation `+14`, `reach_tag_test` `0x1402644C0`) are resolved into
-//! [`SoundPermutation::skip_fraction`] when the sound is read
-//! ([`crate::sound::sound_definitions`]); the skip inversion input (`s ≥
-//! 0.5 → 1 − s`, the selector's last argument) is
+//! permutation `+14`, `reach_tag_test` `0x1402644C0`) lie in a tag of the
+//! globals: the permutation keeps the row
+//! ([`crate::sound::sound_definitions::SkipFraction`]) and the selector
+//! takes the fraction out of the [`SoundTables`] it is given, as the game's
+//! does. The skip inversion input (`s ≥ 0.5 → 1 − s`, the selector's last
+//! argument) is
 //! [`SelectionRequest::invert_skip`]. Reach draws the random pitch
 //! **before** the permutation (reach-rows.md: "the initial pitch draw
 //! consumes a step even with equal bounds"). Halo 2 draws per
@@ -44,9 +46,10 @@ use std::fmt::Write as _;
 
 use blam_tags::game::GameId;
 
+use crate::sound::sound_classes::SoundTables;
 use crate::sound::sound_commands::{Piece, PieceChoice, PieceKind, SilenceReason};
 use crate::sound::sound_definitions::{PromotionRule, SoundDefinition, SoundPermutation, SoundPitchRange};
-use crate::sound::sound_ids::MediaId;
+use crate::sound::sound_ids::{MediaId, StableHasher};
 use crate::sound::sound_pitch_ranges::choose_pitch_range;
 
 /// The selector's generator: the games' LCG, seeded per owning scope.
@@ -79,7 +82,7 @@ impl SoundRandom {
     /// A seed derived from an identity (owner slot, role ordinal …), so two
     /// owners of one sound draw independently and a replay repeats.
     pub fn seeded(parts: &[u64]) -> Self {
-        let mut h = crate::sound::sound_ids::StableHasher::default();
+        let mut h = StableHasher::default();
         for p in parts {
             h.u64(*p);
         }
@@ -193,15 +196,16 @@ pub struct SelectionRequest {
 /// The skip fraction the selector tests: the permutation's plus the
 /// request's modifier, inverted when the request asks (`s ≥ 0.5 → 1 − s`,
 /// `reach_tag_test` `0x1402644C0`).
-fn tested_skip(permutations: &[SoundPermutation], index: usize, modifier: f32, invert: bool) -> f32 {
-    let skip = permutations.get(index).map_or(0.0, |p| p.skip_fraction) + modifier;
-    if invert && skip >= 0.5 { 1.0 - skip } else { skip }
+fn tested_skip(permutations: &[SoundPermutation], index: usize, test: SkipTest<'_>) -> f32 {
+    let skip = permutations.get(index).map_or(0.0, |p| p.skip.value(test.tables)) + test.modifier;
+    if test.invert && skip >= 0.5 { 1.0 - skip } else { skip }
 }
 
 /// Choose a pitch range and a permutation of `sound` for `request`,
-/// updating `history` and drawing from `random`. `Err` says why nothing
-/// can play (`MissingMedia` when no permutation has a recording,
-/// `EmptyEvent` for a sound with no permutations).
+/// updating `history` and drawing from `random`. `tables` are the scene's
+/// (Reach's named skips are read from them). `Err` says why nothing can play
+/// (`MissingMedia` when no permutation has a recording, `EmptyEvent` for a
+/// sound with no permutations).
 ///
 /// The slots are drawn over all of a range's playable permutations, as
 /// the engine draws; a chosen permutation without a recording is
@@ -226,7 +230,7 @@ fn tested_skip(permutations: &[SoundPermutation], index: usize, modifier: f32, i
 ///   real). **[research-pending for H3–ODST: the order of the gain and pitch
 ///   draws relative to the permutation's was not traced in those MCC
 ///   builds.]**
-pub fn choose_permutation(sound: &SoundDefinition, request: &SelectionRequest, history: &mut PermutationHistory, random: &mut SoundRandom) -> Result<ChosenPermutation, SilenceReason> {
+pub fn choose_permutation(sound: &SoundDefinition, request: &SelectionRequest, history: &mut PermutationHistory, random: &mut SoundRandom, tables: &SoundTables) -> Result<ChosenPermutation, SilenceReason> {
     if sound.pitch_ranges.iter().all(|range| range.playable().is_empty()) {
         return Err(SilenceReason::EmptyEvent);
     }
@@ -255,14 +259,14 @@ pub fn choose_permutation(sound: &SoundDefinition, request: &SelectionRequest, h
         // Reach: pitch → slots → one skip draw at a start, slots and skip
         // at a wrap (reach-rows.md, reach-unequal.md: 108 + 121 selections
         // matched).
-        (DrawStage::LoopStart, _) => Some(random.range(low, high)),
+        (DrawStage::LoopStart, GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5) => Some(random.range(low, high)),
         (DrawStage::Impulse, GameId::Halo2) => {
             // `0x42FBA0`: the gain variance first, one-sided.
             gain_draw = Some(random.real());
             Some(random.range(low, high))
         }
         (DrawStage::Impulse, GameId::HaloReach) => Some(random.range(low, high)),
-        (DrawStage::Impulse, _) => None,
+        (DrawStage::Impulse, GameId::HaloCe | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5) => None,
     };
     // Every title passes NONE for a new track sound, even if this definition
     // played on a previous one (CE 0x881AF1). Its permutation history is
@@ -292,11 +296,11 @@ pub fn choose_permutation(sound: &SoundDefinition, request: &SelectionRequest, h
         usize::from(perm)
     } else {
         let mask = history.played.get_mut(range_index).ok_or(SilenceReason::MissingMedia)?;
-        let skip = SkipTest { modifier: request.skip_modifier, invert: request.invert_skip };
+        let skip = SkipTest { modifier: request.skip_modifier, invert: request.invert_skip, tables };
         let slot = match request.game {
             GameId::HaloCe => select_halo1(&range.permutations, &eligible, mask, previous, skip, random, &mut trace),
             GameId::HaloReach if request.in_order => select_in_order(&range.permutations, &eligible, mask, previous, skip, random, &mut trace),
-            _ => select_classic(&range.permutations, &eligible, mask, previous, skip, random, &mut trace),
+            GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => select_classic(&range.permutations, &eligible, mask, previous, skip, random, &mut trace),
         };
         eligible.get(slot).copied().ok_or(SilenceReason::MissingMedia)?
     };
@@ -558,9 +562,11 @@ fn eligible(range: &SoundPitchRange) -> Vec<usize> {
 
 /// How a candidate's skip is tested.
 #[derive(Debug, Clone, Copy)]
-struct SkipTest {
+struct SkipTest<'a> {
     modifier: f32,
     invert: bool,
+    /// What a named skip stands for.
+    tables: &'a SoundTables,
 }
 
 /// When every eligible permutation has played, clear the mask, reserving
@@ -596,7 +602,7 @@ fn select_classic(
     eligible: &[usize],
     mask: &mut Vec<u64>,
     previous: Option<usize>,
-    skip: SkipTest,
+    skip: SkipTest<'_>,
     random: &mut SoundRandom,
     trace: &mut Trace,
 ) -> usize {
@@ -617,7 +623,7 @@ fn select_classic(
             continue;
         }
         mark_played(mask, index);
-        let fraction = tested_skip(permutations, index, skip.modifier, skip.invert);
+        let fraction = tested_skip(permutations, index, skip);
         if fraction <= random.real() {
             return slot;
         }
@@ -645,7 +651,7 @@ fn select_halo1(
     eligible: &[usize],
     mask: &mut Vec<u64>,
     previous: Option<usize>,
-    skip: SkipTest,
+    skip: SkipTest<'_>,
     random: &mut SoundRandom,
     trace: &mut Trace,
 ) -> usize {
@@ -666,7 +672,7 @@ fn select_halo1(
             && !is_played(mask, index)
         {
             mark_played(mask, index);
-            let fraction = tested_skip(permutations, index, skip.modifier, skip.invert);
+            let fraction = tested_skip(permutations, index, skip);
             let real = crate::math::random_math::high16_times_inverse_65535(random.next_state());
             if real >= fraction {
                 return slot;
@@ -694,7 +700,7 @@ fn select_halo1(
 /// candidate after a failed skip and asserts "got a collision picking the
 /// next in-order permutation"; that collision ends the search here with the
 /// candidate (the native would spin until the mask filled).
-fn select_in_order(permutations: &[SoundPermutation], eligible: &[usize], mask: &mut Vec<u64>, previous: Option<usize>, skip: SkipTest, random: &mut SoundRandom, trace: &mut Trace) -> usize {
+fn select_in_order(permutations: &[SoundPermutation], eligible: &[usize], mask: &mut Vec<u64>, previous: Option<usize>, skip: SkipTest<'_>, random: &mut SoundRandom, trace: &mut Trace) -> usize {
     let n = eligible.len();
     let mut last = previous;
     // The reset keeps the caller's previous (`a3` is not cleared natively).
@@ -719,7 +725,7 @@ fn select_in_order(permutations: &[SoundPermutation], eligible: &[usize], mask: 
         return slot;
     }
     mark_played(mask, index);
-    let fraction = tested_skip(permutations, index, skip.modifier, skip.invert);
+    let fraction = tested_skip(permutations, index, skip);
     if fraction > random.real() {
         // Rejected: the native recomputes this same candidate, now played.
         trace.rejections += 1;
@@ -731,9 +737,10 @@ fn select_in_order(permutations: &[SoundPermutation], eligible: &[usize], mask: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sound::sound_definitions::SkipFraction;
 
     fn permutation(index: u64, skip: f32, media: bool) -> SoundPermutation {
-        SoundPermutation { name: format!("p{index}"), skip_fraction: skip, gain_db: 0.0, media: media.then_some(MediaId(index + 1)), next_piece: None, sample_count: None, language_sample_counts: Vec::new() }
+        SoundPermutation { name: format!("p{index}"), skip: SkipFraction::Fixed(skip), gain_db: 0.0, media: media.then_some(MediaId(index + 1)), next_piece: None, sample_count: None, language_sample_counts: Vec::new() }
     }
 
     fn range(permutations: Vec<SoundPermutation>, bend: (f32, f32)) -> SoundPitchRange {
@@ -762,8 +769,13 @@ mod tests {
         SelectionRequest { game, pitch_cents: 0.0, skip_modifier: 0.0, in_order: false, invert_skip: false, stage: DrawStage::Impulse, pitch_range: None }
     }
 
+    /// [`choose_permutation`] of a scene whose globals name nothing.
+    fn choose(sound: &SoundDefinition, request: &SelectionRequest, history: &mut PermutationHistory, random: &mut SoundRandom) -> Result<ChosenPermutation, SilenceReason> {
+        choose_permutation(sound, request, history, random, &SoundTables::empty(request.game))
+    }
+
     fn draw(sound: &SoundDefinition, request: &SelectionRequest, history: &mut PermutationHistory, random: &mut SoundRandom, count: usize) -> Vec<u16> {
-        (0..count).map(|_| choose_permutation(sound, request, history, random).map(|c| c.permutation).unwrap_or(u16::MAX)).collect()
+        (0..count).map(|_| choose(sound, request, history, random).map(|c| c.permutation).unwrap_or(u16::MAX)).collect()
     }
 
     #[test]
@@ -771,11 +783,11 @@ mod tests {
         let mut history = PermutationHistory::default();
         let mut random = SoundRandom(1);
         let empty = sound(GameId::Halo3, Vec::new());
-        assert_eq!(choose_permutation(&empty, &request(GameId::Halo3), &mut history, &mut random), Err(SilenceReason::EmptyEvent));
+        assert_eq!(choose(&empty, &request(GameId::Halo3), &mut history, &mut random), Err(SilenceReason::EmptyEvent));
         let no_perms = sound(GameId::Halo3, vec![range(Vec::new(), (0.0, 0.0))]);
-        assert_eq!(choose_permutation(&no_perms, &request(GameId::Halo3), &mut history, &mut random), Err(SilenceReason::EmptyEvent));
+        assert_eq!(choose(&no_perms, &request(GameId::Halo3), &mut history, &mut random), Err(SilenceReason::EmptyEvent));
         let silent = sound(GameId::Halo3, vec![range(vec![permutation(0, 0.0, false), permutation(1, 0.0, false)], (0.0, 0.0))]);
-        assert_eq!(choose_permutation(&silent, &request(GameId::Halo3), &mut history, &mut random), Err(SilenceReason::MissingMedia));
+        assert_eq!(choose(&silent, &request(GameId::Halo3), &mut history, &mut random), Err(SilenceReason::MissingMedia));
     }
 
     #[test]
@@ -830,7 +842,7 @@ mod tests {
         let mut history = PermutationHistory::default();
         let mut random = SoundRandom(5);
         for _ in 0..12 {
-            let chosen = choose_permutation(&s, &request(GameId::HaloCe), &mut history, &mut random).unwrap_or_else(|e| panic!("{e:?}"));
+            let chosen = choose(&s, &request(GameId::HaloCe), &mut history, &mut random).unwrap_or_else(|e| panic!("{e:?}"));
             if chosen.permutation == 0 {
                 assert!(chosen.note.contains("failure cap"), "{}", chosen.note);
             }
@@ -838,7 +850,7 @@ mod tests {
         // Every permutation skips: the cap still returns one.
         for game in [GameId::HaloCe, GameId::Halo3] {
             let all = sound(game, vec![range(vec![permutation(0, 2.0, true), permutation(1, 2.0, true), permutation(2, 2.0, true)], (0.0, 0.0))]);
-            let chosen = choose_permutation(&all, &request(game), &mut PermutationHistory::default(), &mut SoundRandom(5));
+            let chosen = choose(&all, &request(game), &mut PermutationHistory::default(), &mut SoundRandom(5));
             assert!(chosen.as_ref().is_ok_and(|c| c.note.contains("failure cap")), "{game:?}: {chosen:?}");
         }
     }
@@ -853,7 +865,7 @@ mod tests {
         let mut random = SoundRandom(3);
         let mut hits = Vec::new();
         for _ in 0..9 {
-            match choose_permutation(&s, &request(GameId::Halo3), &mut history, &mut random) {
+            match choose(&s, &request(GameId::Halo3), &mut history, &mut random) {
                 Ok(c) => hits.push(Some(c.permutation)),
                 Err(reason) => {
                     assert_eq!(reason, SilenceReason::MissingMedia);
@@ -873,7 +885,7 @@ mod tests {
         // equal bounds, before the slot draw.
         let s = plain(GameId::HaloReach, 5);
         let mut reach_random = SoundRandom(23);
-        let reach = choose_permutation(&s, &request(GameId::HaloReach), &mut PermutationHistory::default(), &mut reach_random).unwrap_or_else(|e| panic!("{e:?}"));
+        let reach = choose(&s, &request(GameId::HaloReach), &mut PermutationHistory::default(), &mut reach_random).unwrap_or_else(|e| panic!("{e:?}"));
         // The same draw with the pitch step consumed first by hand.
         let mut manual = SoundRandom(23);
         manual.next_state();
@@ -883,11 +895,26 @@ mod tests {
 
     #[test]
     fn skip_inversion_tests_one_minus_a_high_skip() {
+        let tables = SoundTables::empty(GameId::HaloReach);
+        let test = |invert| SkipTest { modifier: 0.0, invert, tables: &tables };
         let permutations = vec![permutation(0, 0.9, true)];
-        assert!((tested_skip(&permutations, 0, 0.0, true) - 0.1).abs() < 1e-6);
-        assert!((tested_skip(&permutations, 0, 0.0, false) - 0.9).abs() < 1e-6);
+        assert!((tested_skip(&permutations, 0, test(true)) - 0.1).abs() < 1e-6);
+        assert!((tested_skip(&permutations, 0, test(false)) - 0.9).abs() < 1e-6);
         let low = vec![permutation(0, 0.2, true)];
-        assert!((tested_skip(&low, 0, 0.0, true) - 0.2).abs() < 1e-6, "below 0.5 is kept");
+        assert!((tested_skip(&low, 0, test(true)) - 0.2).abs() < 1e-6, "below 0.5 is kept");
+    }
+
+    /// `reach_tag_test` `0x1402644C0` reads the `spk!` table at each pick:
+    /// one definition follows whatever the globals say now.
+    #[test]
+    fn a_named_skip_is_the_globals() {
+        let mut s = plain(GameId::HaloReach, 2);
+        s.pitch_ranges[0].permutations[0].skip = SkipFraction::Named(3);
+        let mut tables = SoundTables::empty(GameId::HaloReach);
+        let at = |tables: &SoundTables| tested_skip(&s.pitch_ranges[0].permutations, 0, SkipTest { modifier: 0.0, invert: false, tables });
+        assert_eq!(at(&tables), 0.0, "no `spk!` tag: every named skip is 0");
+        tables.reach_named_skips[3] = 0.75;
+        assert_eq!(at(&tables), 0.75);
     }
 
     #[test]
@@ -897,7 +924,7 @@ mod tests {
         let s = sound(GameId::HaloReach, vec![range(vec![permutation(0, 0.0, true), permutation(1, 2.0, true), permutation(2, 0.0, true)], (0.0, 0.0))]);
         let req = SelectionRequest { in_order: true, ..request(GameId::HaloReach) };
         let mut history = PermutationHistory { previous: vec![Some(0)], ..PermutationHistory::default() };
-        let chosen = choose_permutation(&s, &req, &mut history, &mut SoundRandom(9)).unwrap_or_else(|e| panic!("{e:?}"));
+        let chosen = choose(&s, &req, &mut history, &mut SoundRandom(9)).unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(chosen.permutation, 1);
         assert!(chosen.note.contains("skip rejections"), "{}", chosen.note);
     }
@@ -919,8 +946,6 @@ mod tests {
         assert_eq!(random, SoundRandom(5), "nothing drawn at zero");
     }
 
-
-
     #[test]
     fn halo2_impulse_draws_gain_then_pitch_then_the_permutation() {
         // g1:269: gain (one-sided), pitch (always), then the slot draw.
@@ -928,7 +953,7 @@ mod tests {
         s.playback.gain_base_db = -3.0;
         s.playback.gain_variance_db = 2.0;
         s.playback.random_pitch_bounds = (-50.0, 50.0);
-        let chosen = choose_permutation(&s, &request(GameId::Halo2), &mut PermutationHistory::default(), &mut SoundRandom(31)).unwrap_or_else(|e| panic!("{e:?}"));
+        let chosen = choose(&s, &request(GameId::Halo2), &mut PermutationHistory::default(), &mut SoundRandom(31)).unwrap_or_else(|e| panic!("{e:?}"));
         let mut manual = SoundRandom(31);
         let r_gain = manual.real();
         let pitch = manual.range(-50.0, 50.0);
@@ -944,14 +969,14 @@ mod tests {
         s.playback.gain_variance_db = 6.0;
         s.playback.random_pitch_bounds = (-100.0, 100.0);
         let start = SelectionRequest { stage: DrawStage::LoopStart, ..request(GameId::Halo2) };
-        let chosen = choose_permutation(&s, &start, &mut PermutationHistory::default(), &mut SoundRandom(8)).unwrap_or_else(|e| panic!("{e:?}"));
+        let chosen = choose(&s, &start, &mut PermutationHistory::default(), &mut SoundRandom(8)).unwrap_or_else(|e| panic!("{e:?}"));
         let mut manual = SoundRandom(8);
         manual.next_state();
         assert_eq!(usize::from(chosen.permutation), manual.slot(5), "one pitch step, then the slot");
         assert_eq!(chosen.pitch_cents, -100.0, "pinned to the lower bound");
         assert_eq!(chosen.gain_db, 0.0, "no gain variance on a loop");
         let wrap = SelectionRequest { stage: DrawStage::LoopWrap, ..request(GameId::Halo2) };
-        let chosen = choose_permutation(&s, &wrap, &mut PermutationHistory::default(), &mut SoundRandom(8)).unwrap_or_else(|e| panic!("{e:?}"));
+        let chosen = choose(&s, &wrap, &mut PermutationHistory::default(), &mut SoundRandom(8)).unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(usize::from(chosen.permutation), SoundRandom(8).slot(5), "the slot is the first draw");
     }
 
@@ -967,7 +992,7 @@ mod tests {
     fn a_forced_pitch_range_overrides_the_pitch_pick() {
         let s = sound(GameId::HaloReach, vec![range(vec![permutation(0, 0.0, true)], (0.0, 0.0)), range(vec![permutation(1, 0.0, true)], (100.0, 200.0))]);
         let forced = SelectionRequest { pitch_range: Some(1), ..request(GameId::HaloReach) };
-        let chosen = choose_permutation(&s, &forced, &mut PermutationHistory::default(), &mut SoundRandom(4)).unwrap_or_else(|e| panic!("{e:?}"));
+        let chosen = choose(&s, &forced, &mut PermutationHistory::default(), &mut SoundRandom(4)).unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(chosen.pitch_range, 1);
     }
 
@@ -993,7 +1018,7 @@ mod tests {
         let s = plain(GameId::HaloCe, 6);
         let mut history = PermutationHistory { pending: Some((0, 4)), ..PermutationHistory::default() };
         let mut random = SoundRandom(11);
-        let first = choose_permutation(&s, &request(GameId::HaloCe), &mut history, &mut random);
+        let first = choose(&s, &request(GameId::HaloCe), &mut history, &mut random);
         assert_eq!(first.map(|c| c.permutation), Ok(4));
         assert_eq!(history.pending, None);
     }
@@ -1021,13 +1046,13 @@ mod tests {
             // What this definition played before picks nothing.
             let mut history = PermutationHistory { previous_range: Some(0), ..PermutationHistory::default() };
             let mut random = SoundRandom(8);
-            let chosen = choose_permutation(&s, &start, &mut history, &mut random).unwrap_or_else(|e| panic!("{game:?}: {e:?}"));
+            let chosen = choose(&s, &start, &mut history, &mut random).unwrap_or_else(|e| panic!("{game:?}: {e:?}"));
             let mut manual = SoundRandom(8);
             let real = manual.real();
             let drawn = match game {
                 GameId::HaloCe => 1200.0 * ((-100.0f32 / 1200.0).exp2() + ((100.0f32 / 1200.0).exp2() - (-100.0f32 / 1200.0).exp2()) * real).log2(),
                 GameId::HaloReach => -100.0 + 200.0 * real,
-                _ => -100.0,
+                GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => -100.0,
             };
             assert_eq!(usize::from(chosen.permutation), manual.slot(5), "{game:?}: one pitch step, then the slot");
             assert!((chosen.pitch_cents - (1200.0 + drawn)).abs() < 1e-2, "{game:?}: {}", chosen.pitch_cents);
@@ -1035,7 +1060,7 @@ mod tests {
 
             let wrap = SelectionRequest { stage: DrawStage::LoopWrap, pitch_cents: drawn, pitch_range: Some(1), ..request(game) };
             let mut random = SoundRandom(8);
-            let chosen = choose_permutation(&s, &wrap, &mut PermutationHistory::default(), &mut random).unwrap_or_else(|e| panic!("{game:?}: {e:?}"));
+            let chosen = choose(&s, &wrap, &mut PermutationHistory::default(), &mut random).unwrap_or_else(|e| panic!("{game:?}: {e:?}"));
             assert_eq!(usize::from(chosen.permutation), SoundRandom(8).slot(5), "{game:?}: the slot is the first draw");
             assert_eq!((chosen.pitch_range, chosen.pitch_cents, chosen.gain_db), (1, drawn, 0.0), "{game:?}");
         }
@@ -1050,7 +1075,7 @@ mod tests {
         if let Some(range) = s.pitch_ranges.get_mut(0) {
             range.natural_pitch = 50.0;
         }
-        let chosen = choose_permutation(&s, &SelectionRequest { pitch_cents: 200.0, ..request(GameId::Halo3) }, &mut PermutationHistory::default(), &mut SoundRandom(42));
+        let chosen = choose(&s, &SelectionRequest { pitch_cents: 200.0, ..request(GameId::Halo3) }, &mut PermutationHistory::default(), &mut SoundRandom(42));
         let chosen = chosen.unwrap_or_else(|e| panic!("{e:?}"));
         assert!((-8.0..=-4.0).contains(&chosen.gain_db), "{}", chosen.gain_db);
         assert!((50.0..=250.0).contains(&chosen.pitch_cents), "{}", chosen.pitch_cents);

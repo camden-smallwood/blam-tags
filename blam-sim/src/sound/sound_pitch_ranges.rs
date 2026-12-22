@@ -140,7 +140,7 @@ pub fn range_gain_db(sound: &SoundDefinition, index: usize, pitch: f32) -> f32 {
 pub fn played_pitch(sound: &SoundDefinition, index: usize, pitch: f32) -> f32 {
     let bounds = match sound.game {
         GameId::HaloCe | GameId::Halo2 => None,
-        _ => sound.pitch_ranges.get(index).filter(|range| range.playback_bend_bounds != (0.0, 0.0)),
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => sound.pitch_ranges.get(index).filter(|range| range.playback_bend_bounds != (0.0, 0.0)),
     };
     let Some(range) = bounds else { return pitch };
     let (low, high) = sorted(range.playback_bend_bounds);
@@ -179,7 +179,7 @@ pub fn slew_halo1_cents(sound: &SoundDefinition, current: f32, target: f32, seco
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sound::sound_definitions::{SoundPermutation, SoundScale};
+    use crate::sound::sound_definitions::{SkipFraction, SoundPermutation, SoundScale};
     use crate::sound::sound_ids::MediaId;
 
     /// Every game whose postprocess finds overlapping ranges.
@@ -199,7 +199,7 @@ mod tests {
                 actual_permutation_count: 1,
                 permutations: vec![SoundPermutation {
                     name: format!("p{index}"),
-                    skip_fraction: 0.0,
+                    skip: SkipFraction::Fixed(0.0),
                     gain_db: 0.0,
                     media: Some(MediaId(index as u64 + 1)),
                     next_piece: None,

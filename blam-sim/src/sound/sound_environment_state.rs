@@ -60,7 +60,8 @@ use blam_tags::math::real_math::{cross, dot};
 
 use crate::sound::sound_classes::UnderwaterPropagation;
 use crate::sound::sound_commands::{ListenerState, RoomParams, RoomSlot, SoundOp};
-use crate::sound::sound_environment_definitions::{CeSoundEnvironment, EnvironmentEntry, EnvironmentPlan, EnvironmentSelection, FilterPair, FilterPairs, ReverbImage, SoundArc, ambience_gain, reach_reverb_images};
+use crate::sound::sound_environment_definitions::{AMBIENCE_FLOOR, CeSoundEnvironment, EnvironmentEntry, EnvironmentPlan, EnvironmentSelection, FilterPair, FilterPairs, ReverbImage, SoundArc, UNDERWATER_REVERB_SPEED, ambience_gain, reach_reverb_images};
+use crate::sound::sound_rules::SoundRules;
 
 /// The interpolation time when a palette stores none (Ares
 /// `game_sound.cpp:5482–5494`; h2-world.md, h2amp-rooms.md: two seconds).
@@ -258,7 +259,7 @@ impl AmbienceController {
                     fresh.push(id);
                     // A new Reach loop: the full target scale at once, the
                     // level from −64 dB (`0x1401F36C0`, flag 0x400).
-                    let reach = level.map(|l| ReachChannels { scale: l.scale, amplitude: crate::sound::sound_environment_definitions::AMBIENCE_FLOOR, target: Some(l), speed: l.speed });
+                    let reach = level.map(|l| ReachChannels { scale: l.scale, amplitude: AMBIENCE_FLOOR, target: Some(l), speed: l.speed });
                     self.handles.push(AmbienceHandle { id, looping: t.looping, gain: 0.0, target: gain, interpolation_s: t.interpolation_s, reach });
                 }
             }
@@ -305,7 +306,7 @@ impl AmbienceController {
         let same = match (&self.inside, inside) {
             (Some((_, a)), Some(b)) => a.eq_ignore_ascii_case(b),
             (None, None) => true,
-            _ => false,
+            (Some(_), None) | (None, Some(_)) => false,
         };
         if !same {
             if let Some((id, _)) = self.inside.take() {
@@ -371,43 +372,6 @@ impl ReachChannels {
     }
 }
 
-/// The ambience targets and inside layer of `selection` for `game`: each
-/// ambience palette's loop at [`ambience_gain`] of its cutoff and distance
-/// (Halo 2: times [`halo2_background_scale`], the portal-to-interior or
-/// portal-to-exterior blend of Sapien `0x5B68E0`; the other titles with
-/// stored scales: the interior scale for the listener's own palette, the
-/// portal scale for a neighbour's), with its interpolation time; the
-/// inside layer of the
-/// listener's own palette (distance 0, no arc: h2-camera.md's "tracked entry
-/// zero only when the current cluster is the primary").
-pub fn ambience_targets(game: GameId, plan: &EnvironmentPlan, selection: &EnvironmentSelection) -> (Vec<AmbienceTarget>, Option<String>) {
-    ambience_targets_with_weather(game, plan, selection, None)
-}
-
-/// Halo 2's weather multiplier on a background row's scales: a row flagged
-/// `scale with weather intensity` follows the current intensity, read
-/// before the frame's weather step (H2 `0x4521B9` reads current
-/// `0xE953E4`, not the target; weather-writers.md, weather-order.md: Delta
-/// Control's `weather_change_intensity 60 0.4` gave 1.00, 0.85, 0.70, 0.40
-/// at the audio entries); unflagged rows and the other titles are 1.
-/// `weather` is the host's last published intensity `0..=1`; `None`
-/// (unknown) is the game's initial state, intensity 1 (`0x6AAC59` sets
-/// current and target to 1). A flagged row that also overrides its
-/// default scales multiplies them by the intensity **[traced:
-/// `halo2_tag_test` `0x451D10`: an entry's three scales are the row's
-/// `+92/+96/+100` under `override default scale` (`+88 & 1`), else 1, then
-/// each times the current intensity under `+88 & 8`]**.
-pub fn weather_scale(game: GameId, background: &crate::sound::sound_environment_definitions::BackgroundSound, weather: Option<f32>) -> f32 {
-    if game != GameId::Halo2 || !background.scale_with_weather {
-        return 1.0;
-    }
-    match weather {
-        Some(w) if w.is_finite() => w.clamp(0.0, 1.0),
-        Some(_) => 0.0,
-        None => 1.0,
-    }
-}
-
 /// Halo 2's background scale for one tracked entry (Sapien `0x5B68E0`,
 /// game_sound.cpp; acoustics.md H2 row): the row's `interior`, `portal`
 /// and `exterior` scales (`[1, 1, 1]` without `override default scale`,
@@ -417,9 +381,8 @@ pub fn weather_scale(game: GameId, background: &crate::sound::sound_environment_
 /// `s = clamp(3t² − 2t³, 0, 1)`, and the scale runs **from the portal
 /// scale** (at the portal) to the interior scale when the listener's
 /// cluster is the primary tracked cluster, else to the exterior scale:
-/// `portal + (far − portal)·s`. The caller passes the scales the weather
-/// multiplier (flag `0x8`, [`weather_scale`]) and the primary's adjacent
-/// scales already applied.
+/// `portal + (far − portal)·s`. The caller passes the scales with the
+/// primary's adjacent scales already applied.
 pub fn halo2_background_scale(scales: [f32; 3], cutoff: f32, distance: f32, primary_inside: bool) -> f32 {
     let [interior, portal, exterior] = scales;
     let t = if (0.0 - cutoff).abs() < 0.0001 {
@@ -434,15 +397,36 @@ pub fn halo2_background_scale(scales: [f32; 3], cutoff: f32, distance: f32, prim
     (far - portal) * s + portal
 }
 
-/// [`ambience_targets`] with the listener's weather intensity (Halo 2's
-/// weather-scaled rows: [`weather_scale`]; Reach's rain amount:
-/// [`reach_rain_amount`]), for a dry listener (an underwater one:
-/// [`ambience_targets_with_propagation`]).
-pub fn ambience_targets_with_weather(game: GameId, plan: &EnvironmentPlan, selection: &EnvironmentSelection, weather: Option<f32>) -> (Vec<AmbienceTarget>, Option<String>) {
-    ambience_targets_with_propagation(game, plan, selection, weather, None)
-}
-
-/// [`ambience_targets_with_weather`] with the underwater propagation:
+/// The ambience targets and inside layer of `selection` for `game`: each
+/// ambience palette's loop at [`ambience_gain`] of its cutoff and distance
+/// (Halo 2: times [`halo2_background_scale`], the portal-to-interior or
+/// portal-to-exterior blend of Sapien `0x5B68E0`; the other titles with
+/// stored scales: the interior scale for the listener's own palette, the
+/// portal scale for a neighbor's), with its interpolation time; the
+/// inside layer of the listener's own palette (distance 0, no arc:
+/// h2-camera.md's "tracked entry zero only when the current cluster is the
+/// primary").
+///
+/// `rain` is Reach's published rain amount at the listener (`None`: dry); no
+/// other title's background follows the weather here:
+///
+/// - Halo 2's rows flagged `scale with weather intensity` multiply their
+///   three scales by the current intensity **[traced: `halo2_tag_test`
+///   `0x451D10`: an entry's scales are the row's `+92/+96/+100` under
+///   `override default scale` (`+88 & 1`), else 1, then each times the
+///   intensity `0xE953E4` under `+88 & 8`]**. A level starts it at 1
+///   (`0x6AAC59`, current and target), and only a script's
+///   `weather_change_intensity` moves it, so without scripts the factor is 1.
+/// - Halo 4 and H2AMP read a weather scalar for the row's weather sound (H4
+///   `0x145560844`, H2AMP `0x143BC90A4`; a seeded 0.375 admitted
+///   `m10_crash_audio` row 14's `ics_m10_wind_loop_03` at scale 0.375), but
+///   nothing in those builds writes it: the game tick (H4 `0x140142563` →
+///   `0x140891190`) advanced simulated rain to 1 while the audio value
+///   stayed 0, both render calls passing its block hit a return stub, and a
+///   PE scan found no store or stored pointer (weather-writers.md "H4 and
+///   H2AMP", weather-order.md "indirect publication check"). The value is 0
+///   and the layer never plays.
+///
 /// `propagation` is the globals' `sound_global_propagation` `underwater
 /// propagation` while the listener's propagation is active (Reach
 /// `0x1400D0060`: listener byte +77 set and one view; Halo 3 / ODST Ares
@@ -463,11 +447,11 @@ pub fn ambience_targets_with_propagation(
     game: GameId,
     plan: &EnvironmentPlan,
     selection: &EnvironmentSelection,
-    weather: Option<f32>,
+    rain: Option<f32>,
     propagation: Option<&UnderwaterPropagation>,
 ) -> (Vec<AmbienceTarget>, Option<String>) {
     if game == GameId::HaloReach {
-        return reach_ambience_targets(plan, selection, weather, propagation);
+        return reach_ambience_targets(plan, selection, rain, propagation);
     }
     let mut targets = Vec::new();
     let mut inside = None;
@@ -485,12 +469,10 @@ pub fn ambience_targets_with_propagation(
             // Halo 2 blends between the portal scale and the interior
             // (listener in the primary cluster) or exterior scale by the
             // entry's portal distance (`halo2_tag_test` `0x451D10`, Sapien
-            // `0x5B68E0`): the weather multiplies the row's three scales
-            // first, then the primary's `use adjacent cluster as …` scales
-            // replace its portal or exterior scale unmultiplied.
+            // `0x5B68E0`); the primary's `use adjacent cluster as …` scales
+            // replace its portal or exterior scale.
             GameId::Halo2 => {
-                let intensity = weather_scale(game, b, weather);
-                let [interior, portal, exterior] = b.scales.unwrap_or([1.0; 3]).map(|v| v * intensity);
+                let [interior, portal, exterior] = b.scales.unwrap_or([1.0; 3]);
                 match halo2 {
                     Some(h) => {
                         let entry = h.entries.get(i).copied().unwrap_or_default();
@@ -505,25 +487,19 @@ pub fn ambience_targets_with_propagation(
                     }
                 }
             }
-            _ => b.scales.map_or(1.0, |[interior, portal, _]| if own { interior } else { portal }) * weather_scale(game, b, weather),
+            GameId::HaloCe
+            | GameId::Halo3
+            | GameId::Halo3Odst
+            | GameId::HaloReach
+            | GameId::Halo4
+            | GameId::Halo2Amp
+            | GameId::CampaignEvolved
+            | GameId::Halo5 => b.scales.map_or(1.0, |[interior, portal, _]| if own { interior } else { portal }),
         };
         // Halo CE has no interpolation: its winning background is swapped.
         let interpolation_s = if game == GameId::HaloCe { 0.0 } else { interpolation_seconds(b.interpolation_speed) };
         let gain = ambience_gain(game, b.cutoff_distance, s.distance);
         targets.push(AmbienceTarget { looping, gain: gain * scale, interpolation_s, level: None });
-        // Reach: the row's weather layer plays while rain is active, its
-        // scale the published rain amount (`weather sound`: "plays when
-        // rain is active, weather rate gets applied to scale";
-        // weather-order.md "Reach M10": interior, then interior + rain on
-        // the next audio pass, back to interior when rain stops). It is its
-        // own handle, keyed by its loop: a changed visual with the same
-        // loop does not restart it (weather-writers.md M10).
-        if let Some(weather_sound) = b.weather_sound.clone() {
-            let amount = reach_rain_amount(game, weather);
-            if amount > 0.0 {
-                targets.push(AmbienceTarget { looping: weather_sound, gain: gain * amount, interpolation_s, level: None });
-            }
-        }
     }
     if matches!(game, GameId::Halo3 | GameId::Halo3Odst)
         && let Some(p) = propagation
@@ -561,14 +537,14 @@ const UNDERWATER_BED_INTERPOLATION_S: f32 = 1.0;
 /// another title, or a propagation room that did not read leaves `targets`
 /// as they are.
 pub fn with_underwater_room(game: GameId, underwater: Option<&EnvironmentEntry>, targets: Vec<RoomTarget>) -> Vec<RoomTarget> {
-    if !crate::sound::sound_classes::underwater_propagation_applies(game) {
+    if !SoundRules::of(game).underwater_propagation {
         return targets;
     }
     let Some(room) = underwater.and_then(|e| e.room.clone()) else { return targets };
     if game == GameId::HaloReach {
         return vec![RoomTarget { preset: RoomPreset::Classic(room), interpolation_s: UNDERWATER_INTERPOLATION_S, arc: None, image: Some(ReverbImage::FULL), ce: None }];
     }
-    let speed = underwater.map_or(crate::sound::sound_environment_definitions::UNDERWATER_REVERB_SPEED, |e| e.interpolation_speed);
+    let speed = underwater.map_or(UNDERWATER_REVERB_SPEED, |e| e.interpolation_speed);
     let mut out = Vec::with_capacity(2);
     out.push(RoomTarget { preset: RoomPreset::Classic(room), interpolation_s: interpolation_seconds(speed), arc: None, image: None, ce: None });
     out.extend(targets.into_iter().take(1));
@@ -585,7 +561,9 @@ pub fn with_underwater_room(game: GameId, underwater: Option<&EnvironmentEntry>,
 ///    0 dB ([`ambience_gain`] at distance 0: −64 dB for a zero cutoff)
 ///    plus the propagation's `environment ducking`;
 /// 3. the primary's `weather sound`: the primary's scale × the rain
-///    amount, the primary's level, while the amount is over 1e-4;
+///    amount, the primary's level, while the amount is over 1e-4 (its own
+///    handle, keyed by its loop: a changed visual with the same loop does
+///    not restart it, weather-writers.md M10);
 /// 4. the secondary background: scale `0x1401EEA30(row, d₂, secondary)`,
 ///    level [`ambience_gain`] at its distance plus the ducking; **dropped
 ///    when it is the primary's loop**;
@@ -600,7 +578,7 @@ pub fn with_underwater_room(game: GameId, underwater: Option<&EnvironmentEntry>,
 /// ([`EnvironmentSelection::reach_portal_distance`], traced 2026-12-18).
 /// `d₂` is the secondary's distance. Speed is `1 / interpolation time`
 /// (two seconds within 1e-4 of zero).
-fn reach_ambience_targets(plan: &EnvironmentPlan, selection: &EnvironmentSelection, weather: Option<f32>, propagation: Option<&UnderwaterPropagation>) -> (Vec<AmbienceTarget>, Option<String>) {
+fn reach_ambience_targets(plan: &EnvironmentPlan, selection: &EnvironmentSelection, rain: Option<f32>, propagation: Option<&UnderwaterPropagation>) -> (Vec<AmbienceTarget>, Option<String>) {
     let game = GameId::HaloReach;
     let mut targets: Vec<AmbienceTarget> = Vec::new();
     let mut inside = None;
@@ -616,7 +594,7 @@ fn reach_ambience_targets(plan: &EnvironmentPlan, selection: &EnvironmentSelecti
         let db = if p.background_sound_gain_db.is_finite() { p.background_sound_gain_db } else { 0.0 };
         push(&mut targets, bed, AmbienceLevel { scale: 1.0, level_db: db, speed: REACH_PROPAGATION_BED_SPEED });
     }
-    let rain = reach_rain_amount(game, weather);
+    let rain = reach_rain(rain);
     let mut primary: Option<(Option<String>, Option<String>)> = None;
     for (i, s) in selection.ambiences.iter().take(2).enumerate() {
         let Some(b) = plan.backgrounds.get(usize::from(s.palette)) else { continue };
@@ -630,7 +608,7 @@ fn reach_ambience_targets(plan: &EnvironmentPlan, selection: &EnvironmentSelecti
         let speed = 1.0 / interpolation_seconds(b.interpolation_speed);
         let same = |a: &Option<String>, b: &Option<String>| match (a, b) {
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-            _ => false,
+            (Some(_), None) | (None, _) => false,
         };
         let (background_dup, weather_dup) = match &primary {
             Some((pb, pw)) if !is_primary => (same(pb, &b.looping), same(pw, &b.weather_sound)),
@@ -666,32 +644,14 @@ pub fn reach_ambience_scale(scales: Option<[f32; 3]>, cutoff: f32, distance: f32
     }
 }
 
-/// Reach's rain amount the weather layer reads: the scene's last published
-/// `RainParameters.amount` (`0x144D8D7D4`; weather-writers.md "Reach: use
-/// `RainParameters.amount`": weighted, over a 0.0001 floor, clamped to
-/// `[0, 1]`, `crate::effects::rain_reach::rain_sample`), clamped again
-/// here; `None` (no published sample) is dry (the empty-palette control
-/// was dry). 0 for every other title.
-///
-/// Halo 4 and H2AMP read a weather scalar too (H4 `0x145560844`, H2AMP
-/// `0x143BC90A4`; a seeded 0.375 admitted `m10_crash_audio` row 14's
-/// `ics_m10_wind_loop_03` at scale 0.375), but nothing in those builds
-/// writes it: the game tick (H4 `0x140142563` → `0x140891190`) advanced
-/// simulated rain to 1 while the audio value stayed 0, both render calls
-/// passing its block hit a return stub, and a PE scan found no store or
-/// stored pointer (weather-writers.md "H4 and H2AMP", weather-order.md
-/// "indirect publication check"). The game's value is therefore 0 and the
-/// layer stays inactive whatever the host's rain sample is; a host
-/// weather input for these titles would diverge from the game until a
-/// writer is found.
-pub fn reach_rain_amount(game: GameId, weather: Option<f32>) -> f32 {
-    if game != GameId::HaloReach {
-        return 0.0;
-    }
-    match weather {
-        Some(w) if w.is_finite() => w.clamp(0.0, 1.0),
-        _ => 0.0,
-    }
+/// Reach's rain amount as its weather layers read it: the scene's last
+/// published `RainParameters.amount` (`0x144D8D7D4`; weather-writers.md
+/// "Reach: use `RainParameters.amount`": weighted, over a 0.0001 floor,
+/// clamped to `[0, 1]`, `crate::effects::rain_reach::rain_sample`), clamped
+/// again here; `None` (no published sample) is dry (the empty-palette
+/// control was dry).
+fn reach_rain(amount: Option<f32>) -> f32 {
+    amount.filter(|a| a.is_finite()).map_or(0.0, |a| a.clamp(0.0, 1.0))
 }
 
 // ---------------------------------------------------------------------------
@@ -802,7 +762,7 @@ impl RoomSlots {
             // `0x4537A0` with that update's time: the same advance as
             // ODST's, without the fixed period.
             GameId::Halo2 => self.step_odst(targets, dt),
-            _ => self.step(targets, dt),
+            GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => self.step(targets, dt),
         }
         self.slots != before
     }
@@ -992,7 +952,7 @@ impl RoomSlots {
     /// - The others: [`SoundOp::SetRooms`] when it differs from the last
     ///   one published, every slot with its weight reached over `ramp_ms`.
     pub fn publish(&mut self, game: GameId, listener: &ListenerState, ramp_ms: f32) -> Option<SoundOp> {
-        let op = if matches!(game, GameId::Halo4 | GameId::Halo2Amp) {
+        let op = if SoundRules::of(game).wwise {
             let op = SoundOp::SetAuxSends { owner: None, sends: self.aux_rows() };
             self.published = Some(op.clone());
             return Some(op);
@@ -1075,8 +1035,8 @@ impl RoomSlots {
 /// environment (Halo 4 / H2AMP: its Wwise aux; the others: its classic
 /// parameters) with its interpolation time and arc; a palette whose
 /// environment did not read is skipped.
-pub fn room_targets(game: GameId, plan: &EnvironmentPlan, selection: &EnvironmentSelection) -> Vec<RoomTarget> {
-    let wwise = matches!(game, GameId::Halo4 | GameId::Halo2Amp);
+fn room_targets(game: GameId, plan: &EnvironmentPlan, selection: &EnvironmentSelection) -> Vec<RoomTarget> {
+    let wwise = SoundRules::of(game).wwise;
     selection
         .reverbs
         .iter()
@@ -1091,11 +1051,11 @@ pub fn room_targets(game: GameId, plan: &EnvironmentPlan, selection: &Environmen
         .collect()
 }
 
-/// [`room_targets`] heard from `listener`: Reach's targets carry their
+/// The room targets of `selection` heard from `listener`: Reach's carry their
 /// slot images from [`reach_reverb_images`] (in `selection.reverbs` order,
 /// before a palette whose environment did not read is skipped: the image
-/// belongs to the palette's position, `0x1401F49C0`); the other titles' are
-/// [`room_targets`]' own.
+/// belongs to the palette's position, `0x1401F49C0`), Halo 3's and ODST's
+/// [`odst_reverb_image`]; the other titles' carry none.
 pub fn room_targets_heard(game: GameId, plan: &EnvironmentPlan, selection: &EnvironmentSelection, listener: &ListenerState) -> Vec<RoomTarget> {
     if matches!(game, GameId::Halo3 | GameId::Halo3Odst) {
         return odst_room_targets(plan, selection, listener);
@@ -1282,12 +1242,12 @@ fn odst_room_targets(plan: &EnvironmentPlan, selection: &EnvironmentSelection, l
 ///
 /// - No disc, or `cutoff <= distance`: the whole circle `(0, 2π)`, pitch
 ///   factor 1 for the own room and 0 otherwise, fallback 0 (unity gains for
-///   the own room, silence for a neighbour).
+///   the own room, silence for a neighbor).
 /// - Otherwise, with `d` the unit vector from the disc's center to the
 ///   listener in listener space (forward, left, up), negated for a
-///   neighbour, `depth = −distance` for the own room and `+distance`
+///   neighbor, `depth = −distance` for the own room and `+distance`
 ///   otherwise, and `f = clamp(depth / max(cutoff, 0.001), −1, 1)`: the half
-///   width is `acos(f)`, a neighbour's `max(atan2(radius, distance),
+///   width is `acos(f)`, a neighbor's `max(atan2(radius, distance),
 ///   acos(f)) · clamp(1 − |f|, 0, 1)`; the arc is `atan2(d.y, d.x) ∓ width`,
 ///   moved by a turn when it leaves `[−2π, 2π]`; `pitch_factor = 1 − |d.z|`,
 ///   `fallback = |d.z| · (1 ± |f|) / 2` (plus for the own room).
@@ -1394,6 +1354,11 @@ pub fn directional_gains(listener: &ListenerState, arc: Option<&SoundArc>, image
 mod tests {
     use super::*;
     use crate::sound::sound_environment_definitions::{BackgroundSound, EnvironmentEntry, SelectedPalette, WwiseAux};
+
+    /// The targets of a dry listener.
+    fn ambience_targets(game: GameId, plan: &EnvironmentPlan, selection: &EnvironmentSelection) -> (Vec<AmbienceTarget>, Option<String>) {
+        ambience_targets_with_propagation(game, plan, selection, None, None)
+    }
 
     fn target(looping: &str, gain: f32, interpolation_s: f32) -> AmbienceTarget {
         AmbienceTarget { looping: looping.into(), gain, interpolation_s, level: None }
@@ -1527,7 +1492,7 @@ mod tests {
         let plan = EnvironmentPlan { game: Some(GameId::HaloReach), backgrounds: vec![reach_row("a", 2.0, None, Some("rain")), same], ..Default::default() };
         let list = vec![SelectedPalette { palette: 0, distance: 0.0, arc: None }, SelectedPalette { palette: 1, distance: 0.5, arc: None }];
         let selection = EnvironmentSelection { ambiences: list, ..Default::default() };
-        let (t, _) = ambience_targets_with_weather(GameId::HaloReach, &plan, &selection, Some(1.0));
+        let (t, _) = ambience_targets_with_propagation(GameId::HaloReach, &plan, &selection, Some(1.0), None);
         assert_eq!(t.iter().map(|t| t.looping.as_str()).collect::<Vec<_>>(), vec!["a_loop", "rain"]);
         assert!(t[0].level.unwrap().level_db.abs() < 1e-4, "the primary's 0 dB, not the secondary's");
         // The controller keeps the first entry of a loop for Reach.
@@ -1620,9 +1585,9 @@ mod tests {
     fn reach_weather_scales_the_slot_scale() {
         let plan = EnvironmentPlan { game: Some(GameId::HaloReach), backgrounds: vec![reach_row("a", 4.0, Some([0.2, 0.6, 1.0]), Some("rain"))], ..Default::default() };
         let selection = EnvironmentSelection { ambiences: vec![SelectedPalette { palette: 0, distance: 0.0, arc: None }], ..Default::default() };
-        let (t, _) = ambience_targets_with_weather(GameId::HaloReach, &plan, &selection, Some(0.5));
+        let (t, _) = ambience_targets_with_propagation(GameId::HaloReach, &plan, &selection, Some(0.5), None);
         assert!((by_loop(&t, "rain").unwrap().level.unwrap().scale - 0.1).abs() < 1e-6);
-        let (t, _) = ambience_targets_with_weather(GameId::HaloReach, &plan, &selection, Some(0.00005));
+        let (t, _) = ambience_targets_with_propagation(GameId::HaloReach, &plan, &selection, Some(0.00005), None);
         assert!(by_loop(&t, "rain").is_none(), "a rate at or under 1e-4 plays no layer");
     }
 
@@ -1909,8 +1874,8 @@ mod tests {
     }
 
     /// `0x1404B28F0`: the own room with no disc is heard all around, a
-    /// neighbour beyond its cutoff not at all; within the cutoff a
-    /// neighbour's disc ahead is loudest in front.
+    /// neighbor beyond its cutoff not at all; within the cutoff a
+    /// neighbor's disc ahead is loudest in front.
     #[test]
     fn odst_images() {
         let listener = ListenerState::default();
@@ -2264,37 +2229,19 @@ mod tests {
         assert_eq!(zero.player_wet_scalar(), 1.0, "a nonpositive player wet falls back to one");
     }
 
+    /// Halo 2's `scale with weather intensity` follows the script's intensity,
+    /// which starts at 1 (`0x6AAC59`): the rain at the listener moves neither
+    /// a flagged row nor an unflagged one.
     #[test]
-    fn halo_2_weather_scales_flagged_backgrounds() {
-        let row = |name: &str, flagged: bool| BackgroundSound {
-            name: name.into(),
-            looping: Some(format!("{name}_loop")),
-            inside: None,
-            cutoff_distance: 0.0,
-            interpolation_speed: 0.0,
-            scale_with_distance: false,
-            scales: None,
-            scale_with_weather: flagged,
-            adjacent_scales: [false; 2],
-            weather_sound: None,
-            entry: None,
-            exit: None,
-        };
+    fn halo2_weather_flagged_backgrounds_play_at_full_intensity() {
+        let row = |name: &str, flagged: bool| BackgroundSound { name: name.into(), looping: Some(format!("{name}_loop")), scale_with_weather: flagged, ..Default::default() };
         let plan = EnvironmentPlan { game: Some(GameId::Halo2), backgrounds: vec![row("rain", true), row("dry", false)], ..Default::default() };
         let list = vec![SelectedPalette { palette: 0, distance: 0.0, arc: None }, SelectedPalette { palette: 1, distance: 0.0, arc: None }];
         let selection = EnvironmentSelection { ambiences: list, ..Default::default() };
-        // weather-writers.md: Delta Control's fade samples 0.85, 0.70, 0.40.
-        for w in [0.85, 0.7, 0.4] {
-            let (targets, _) = ambience_targets_with_weather(GameId::Halo2, &plan, &selection, Some(w));
-            assert!((targets[0].gain - w).abs() < 1e-6, "flagged row follows the intensity");
-            assert!((targets[1].gain - 1.0).abs() < 1e-6, "an unflagged row stays at 1");
+        for rain in [None, Some(0.0), Some(0.4)] {
+            let (targets, _) = ambience_targets_with_propagation(GameId::Halo2, &plan, &selection, rain, None);
+            assert!(targets.iter().all(|t| (t.gain - 1.0).abs() < 1e-6), "{rain:?}: {targets:?}");
         }
-        let (unknown, _) = ambience_targets_with_weather(GameId::Halo2, &plan, &selection, None);
-        assert!((unknown[0].gain - 1.0).abs() < 1e-6, "no input: the initial intensity 1");
-        let (stopped, _) = ambience_targets_with_weather(GameId::Halo2, &plan, &selection, Some(0.0));
-        assert!(stopped[0].gain.abs() < 1e-6);
-        let (reach, _) = ambience_targets_with_weather(GameId::Halo3, &plan, &selection, Some(0.0));
-        assert!((reach[0].gain - 1.0).abs() < 1e-6, "the H2 flag only");
     }
 
     /// weather-writers.md "H4 and H2AMP": the audio weather value is never
@@ -2304,13 +2251,11 @@ mod tests {
     fn halo4_weather_layer_stays_inactive() {
         let row = reach_row("m10_crash", 2.0, None, Some("ics_m10_wind_loop_03"));
         for game in [GameId::Halo4, GameId::Halo2Amp] {
-            assert_eq!(reach_rain_amount(game, Some(0.375)), 0.0);
             let plan = EnvironmentPlan { game: Some(game), backgrounds: vec![row.clone()], ..Default::default() };
             let selection = EnvironmentSelection { ambiences: vec![SelectedPalette { palette: 0, distance: 0.0, arc: None }], ..Default::default() };
-            let (targets, _) = ambience_targets_with_weather(game, &plan, &selection, Some(1.0));
+            let (targets, _) = ambience_targets_with_propagation(game, &plan, &selection, Some(1.0), None);
             assert_eq!(targets.iter().map(|t| t.looping.as_str()).collect::<Vec<_>>(), vec!["m10_crash_loop"], "{game:?}");
         }
-        assert_eq!(reach_rain_amount(GameId::HaloReach, Some(0.375)), 0.375);
     }
 
     /// Sapien `0x5B68E0`: from the portal scale at the portal to the
@@ -2330,11 +2275,10 @@ mod tests {
     }
 
     /// `halo2_tag_test` `0x451D10`: an entry's scale blends from its
-    /// portal disc distance (not its gain distance), the weather multiplies
-    /// the row's own scales, an adjacent palette's scale replaces the
-    /// primary's portal scale unmultiplied, and the first entry's inside
-    /// layer plays when the query's first palette is the listener's own,
-    /// even a neighbour's entry.
+    /// portal disc distance (not its gain distance), an adjacent palette's
+    /// scale replaces the primary's portal scale, and the first entry's
+    /// inside layer plays when the query's first palette is the listener's own,
+    /// even a neighbor's entry.
     #[test]
     fn halo2_entries_drive_the_background_scale() {
         use crate::sound::sound_environment_definitions::{Halo2Backgrounds, Halo2TrackedBackground};
@@ -2353,7 +2297,7 @@ mod tests {
             exit: None,
         };
         let plan = EnvironmentPlan { game: Some(GameId::Halo2), backgrounds: vec![row], ..Default::default() };
-        // A neighbour's entry first (the listener's own palette names no
+        // A neighbor's entry first (the listener's own palette names no
         // background): gain distance 0.5, portal disc 2.
         let arc = SoundArc { center: [0.0; 3], radius: 1.0 };
         let entry = Halo2TrackedBackground { portal_distance: 2.0, portal_scale: Some(0.5), exterior_scale: None };
@@ -2362,17 +2306,17 @@ mod tests {
             halo2: Some(Halo2Backgrounds { inside: true, entries: vec![entry] }),
             ..Default::default()
         };
-        let (targets, inside) = ambience_targets_with_weather(GameId::Halo2, &plan, &selection, Some(0.5));
+        let (targets, inside) = ambience_targets(GameId::Halo2, &plan, &selection);
         assert_eq!(inside.as_deref(), Some("a_inside"));
-        // Interior 0.2 × 0.5 = 0.1, portal 0.5 (adjacent, unmultiplied):
-        // t = 2 / 4, s = 0.5: 0.5 + (0.1 − 0.5) · 0.5 = 0.3.
+        // Interior 0.2, portal 0.5 (adjacent): t = 2 / 4, s = 0.5:
+        // 0.5 + (0.2 − 0.5) · 0.5 = 0.35.
         let gain = crate::sound::sound_environment_definitions::ambience_gain(GameId::Halo2, 4.0, 0.5);
-        assert!((targets[0].gain - 0.3 * gain).abs() < 1e-5, "{targets:?}");
-        // Outside: toward the exterior, 1 × 0.5.
+        assert!((targets[0].gain - 0.35 * gain).abs() < 1e-5, "{targets:?}");
+        // Outside: toward the exterior, 0.5 + (1 − 0.5) · 0.5 = 0.75.
         let outside = EnvironmentSelection { halo2: Some(Halo2Backgrounds { inside: false, entries: vec![entry] }), ..selection };
-        let (targets, inside) = ambience_targets_with_weather(GameId::Halo2, &plan, &outside, Some(0.5));
+        let (targets, inside) = ambience_targets(GameId::Halo2, &plan, &outside);
         assert_eq!(inside, None);
-        assert!((targets[0].gain - 0.5 * gain).abs() < 1e-5, "{targets:?}");
+        assert!((targets[0].gain - 0.75 * gain).abs() < 1e-5, "{targets:?}");
     }
 
     /// weather-order.md "Reach M10": interior alone dry, interior + rain
@@ -2398,13 +2342,13 @@ mod tests {
         let plan = EnvironmentPlan { game: Some(GameId::HaloReach), backgrounds: vec![row], ..Default::default() };
         let selection = EnvironmentSelection { ambiences: vec![SelectedPalette { palette: 0, distance: 0.0, arc: None }], ..Default::default() };
         let loops = |t: &[AmbienceTarget]| t.iter().map(|t| (t.looping.clone(), (t.gain * 1000.0).round() / 1000.0)).collect::<Vec<_>>();
-        let (dry, _) = ambience_targets_with_weather(GameId::HaloReach, &plan, &selection, None);
+        let (dry, _) = ambience_targets_with_propagation(GameId::HaloReach, &plan, &selection, None, None);
         assert_eq!(loops(&dry), vec![("m10_int".to_owned(), 1.0)]);
-        let (zero, _) = ambience_targets_with_weather(GameId::HaloReach, &plan, &selection, Some(0.0));
+        let (zero, _) = ambience_targets_with_propagation(GameId::HaloReach, &plan, &selection, Some(0.0), None);
         assert_eq!(zero.len(), 1);
-        let (wet, _) = ambience_targets_with_weather(GameId::HaloReach, &plan, &selection, Some(0.375));
+        let (wet, _) = ambience_targets_with_propagation(GameId::HaloReach, &plan, &selection, Some(0.375), None);
         assert_eq!(loops(&wet), vec![("m10_int".to_owned(), 1.0), ("m10_rain_int1".to_owned(), 0.375)]);
-        let (halo4, _) = ambience_targets_with_weather(GameId::Halo4, &plan, &selection, Some(1.0));
+        let (halo4, _) = ambience_targets_with_propagation(GameId::Halo4, &plan, &selection, Some(1.0), None);
         assert_eq!(halo4.len(), 1, "H4: no published rain, no layer");
     }
 }
