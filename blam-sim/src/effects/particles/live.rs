@@ -53,6 +53,14 @@ pub struct LiveParticle {
 pub struct LiveEmitter {
     /// `vs_emitter_to_world_matrix`: forward, left, up and position.
     pub to_world: [[f32; 3]; 4],
+    /// Sort center, even when `to_world` is the identity for world-space particles.
+    pub center: [f32; 3],
+    /// Reach's low-resolution sort queue, regardless of the render target used.
+    pub bucketed: bool,
+    /// `frame_texcoord`'s scroll at the simulation clock, in sprite units.
+    pub scroll: [f32; 2],
+    /// The placement's ten probe constants, when it has a sample.
+    pub lighting: Option<[[f32; 4]; 10]>,
     /// In the order the game draws them.
     pub particles: Vec<LiveParticle>,
     /// The near fade and its cutoff: inverse range for the shared billboard
@@ -133,6 +141,10 @@ impl ParticleSystemDefinition {
         let [range, cutoff] = self.near_fade(view);
         LiveEmitter {
             to_world: [forward, left, up, place],
+            center: now.center,
+            bucketed: self.reach_resolution.is_some_and(|resolution| resolution.bucketed(now.center, view)),
+            scroll: emitter.scroll.map(|speed| speed * now.time as f32),
+            lighting: surroundings.map(|light| light.probe),
             particles: live.collect(),
             near: [if self.rules.actual_material { range.recip() } else { range }, cutoff],
             black_or_white: !stays(&emitter.black_point, 0.0) || white.is_some_and(|white| !stays(white, 1.0)),

@@ -36,7 +36,6 @@ use crate::cache::texture_table::TextureTable;
 use crate::main::load_pool::{RequestSink, panic_detail};
 use crate::main::preview_load::SceneBase;
 use crate::render::render_frame_graph::GraphCaps;
-use crate::render::render_frame_ids::StageId;
 use crate::render::render_game_frame::{FrameContext, GameFrame, StepContext, ViewContext};
 use crate::render::render_instance::{Instance, InstanceLighting, InstanceTable, PartChoice};
 use crate::render::render_layer_filter::LevelLayers;
@@ -337,8 +336,7 @@ impl RenderWorld {
         visible.set.occluder_filter = input.into();
         let game = self.game.view(&ViewContext { visible: Some(&visible), ..cx }, &visible, &mut state.game, exposure);
         let time = self.shader_time();
-        let mut stages = self.game.frame(&FrameContext { world, sim: &self.sim, input, visible: &visible, game: &game, exposure, time, caps });
-        retain_distortion_shader(&mut stages);
+        let stages = self.game.frame(&FrameContext { world, sim: &self.sim, input, visible: &visible, game: &game, exposure, time, caps });
         ViewFrame {
             world: self.id,
             revision: self.revision(),
@@ -455,8 +453,7 @@ impl RenderWorld {
                 images.push((texture, kind));
             }
         };
-        let mut stages = self.game.warm(&FrameContext { world, sim: &self.sim, input, visible: &visible, game: &game, exposure, time, caps }, &mut visit);
-        retain_distortion_shader(&mut stages);
+        let stages = self.game.warm(&FrameContext { world, sim: &self.sim, input, visible: &visible, game: &game, exposure, time, caps }, &mut visit);
         // A draw binds one image of an animated slot, and the pictures that
         // come later would be missing for a moment.
         for material in &self.assets.materials {
@@ -702,16 +699,6 @@ impl RenderWorld {
         let states = ObjectStates::new(Arc::new(objects), ObjectClips::new(&tags));
         let frame = Box::new(test_frame::BareFrame { game, stages });
         Self::new(assets, InstanceTable::from_rows(scene.instances), states, EffectWorld::default(), frame)
-    }
-}
-
-fn retain_distortion_shader(frame: &mut FrameDesc) {
-    if !frame.stages.iter().any(|stage| stage.id == StageId::DistortionApply) {
-        return;
-    }
-    let shader = crate::render::render_distortions::distortion_apply_shader();
-    if !frame.shaders.iter().any(|known| known.id() == shader.id()) {
-        frame.shaders.push(shader);
     }
 }
 

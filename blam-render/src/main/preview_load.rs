@@ -531,7 +531,7 @@ impl Job {
                 let mut effects = EffectWorld::new(objects, carried.clone(), &placed_effects(level), around, tags);
                 let global = level.scenario.settings.area_screen_effect.as_ref()
                     .and_then(|effect| tags.noted(tags.runtime::<ScreenEffectDefinition>(effect, &())));
-                effects.screens.set_global(global);
+                effects.set_global_screen(global);
                 effects.set_throttles(&level.throttles);
                 Ok(Things { states, carried: Arc::new(carried), effects })
             }

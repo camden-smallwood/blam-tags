@@ -5,6 +5,8 @@
 use std::sync::Arc;
 
 use blam_tags::TagStruct;
+use blam_tags::game::GameId;
+use blam_tags::math::real_math::distance;
 use blam_tags_definitions::runtime::TagReference;
 
 use crate::effects::effects::times::ONE_TICK;
@@ -33,6 +35,9 @@ pub struct ParticleSystemDefinition {
     /// `coordinate system`: particles left where they were made.
     pub world: bool,
     pub sort: SortBias,
+    /// Reach's classification inputs, even with its low-resolution render
+    /// targets disabled. A marked emitter is still queued in a sort bucket.
+    pub reach_resolution: Option<ReachParticleResolution>,
     /// The near fade: one over its range, and where it starts
     /// ([`Self::near_fade`]).
     pub near_range: f32,
@@ -75,6 +80,25 @@ pub struct ParticleSystemDefinition {
     pub(crate) world_axes: bool,
     /// When it runs, for one a particle starts.
     pub(crate) play: ChildPlay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReachParticleResolution {
+    pub multiplier: f32,
+    pub overdraw: f32,
+}
+
+impl ReachParticleResolution {
+    /// Reach Sapien 0x140968160: the reference is 1.3613569 radians (78°),
+    /// already divided out of `observer_scale`. The distance is radial, not
+    /// the signed depth used by the transparent sorter.
+    pub fn bucketed(self, center: [f32; 3], view: &View) -> bool {
+        if self.overdraw <= 0.0 || view.observer_scale <= 0.0 {
+            return false;
+        }
+        let scale = view.observer_scale.recip();
+        scale * scale * self.overdraw / distance(center, view.position) > self.multiplier
+    }
 }
 
 /// When a system that a particle starts runs, in seconds since. Its effect plays
@@ -266,6 +290,10 @@ impl ParticleSystemDefinition {
             carried,
             world: system.option("coordinate system") == "world",
             sort: SortBias::steps(i32::try_from(system.int("sort bias")).unwrap_or(0)),
+            reach_resolution: (tags.game() == Some(GameId::HaloReach) && flagged(&["dynamic particle resolution"])).then(|| ReachParticleResolution {
+                multiplier: system.real("dynamic resolution multiplier"),
+                overdraw: system.real("runtime overdraw"),
+            }),
             // Reach's postprocess takes it of `max(range, ε)`, so a range of
             // nothing fades over a hair.
             near_range: if rules.later_look { near_range.max(POSTPROCESS_EPSILON) } else { near_range }.recip(),
@@ -426,6 +454,7 @@ impl ParticleSystemDefinition {
             carried: Vec::new(),
             world: true,
             sort: SortBias::default(),
+            reach_resolution: None,
             near_range: 1.0,
             near_cutoff: 0.0,
             far_fade: far_fade(0.0, 0.0),
@@ -444,6 +473,23 @@ impl ParticleSystemDefinition {
             world_axes: false,
             play: ChildPlay::LASTING,
         }
+    }
+}
+
+#[cfg(test)]
+mod reach_resolution_tests {
+    use super::*;
+
+    #[test]
+    fn reach_uses_radial_distance_and_the_squared_observer_fov() {
+        let resolution = ReachParticleResolution { multiplier: 2.0, overdraw: 10.0 };
+        let mut camera = View::default();
+        assert!(resolution.bucketed([0.0, 4.0, 0.0], &camera));
+        assert!(!resolution.bucketed([0.0, 5.0, 0.0], &camera), "the comparison is strict");
+        camera.observer_scale = 0.5;
+        assert!(resolution.bucketed([0.0, 19.0, 0.0], &camera));
+        assert!(!resolution.bucketed([0.0, 20.0, 0.0], &camera));
+        assert!(!ReachParticleResolution { overdraw: 0.0, ..resolution }.bucketed([0.0; 3], &camera));
     }
 }
 

@@ -948,6 +948,8 @@ pub(crate) struct EmitterNow<'a> {
     pub state: ParticleState,
     /// From where its particles are to the world.
     pub frame: Frame,
+    /// The emitter in the world, even if the particles are already in world space.
+    pub center: [f32; 3],
     /// Seconds on the world's clock.
     pub time: f64,
     pub surroundings: Option<SurroundingLight>,
@@ -999,8 +1001,12 @@ impl ParticleWorld {
 
     /// A weather `effect` (`effect_new_weather`), all of whose locations are the
     /// camera and which plays over and over. [`Self::step_weather`] steps it.
-    pub fn weather(effect: &EffectDefinition, tags: &Tags) -> Self {
-        let mut world = Self::new(tags);
+    pub fn weather(effect: &EffectDefinition, game: GameId) -> Self {
+        let mut world = Self {
+            pool: crate::game::game_rules::GameRules::of(Some(game)).particles.pool,
+            gravity: PhysicsConstants::of(game).gravity,
+            ..Self::default()
+        };
         let times = EffectTimes::of(effect, 0);
         let loop_start = effect.loop_start.filter(|&event| event > 0).and_then(|event| times.begins_at(usize::from(event)));
         for (event, made) in effect.events.iter().enumerate() {
@@ -1266,6 +1272,7 @@ impl ParticleWorld {
                     particles: &running.particles,
                     state: location.state,
                     frame: if system.world { ([0.0; 3], IDENTITY3) } else { frame },
+                    center: frame.0,
                     time,
                     surroundings: location.surroundings,
                 })
@@ -1279,6 +1286,24 @@ impl ParticleWorld {
         let Some((system, _)) = self.find(key) else { return };
         for emitter in self.emitters(key, draw.view) {
             system.emitter_vertices(&emitter, draw, out);
+        }
+    }
+
+    /// Free geometry also takes one sort place per Reach emitter. Scratch is
+    /// reused by the caller and is cleared before each emitter.
+    pub fn vertices_by_emitter(
+        &self,
+        key: PartKey,
+        draw: &ParticleDraw<'_>,
+        scratch: &mut Vec<ParticleCorner>,
+        mut emit: impl FnMut([f32; 3], bool, Option<[[f32; 4]; 10]>, &[ParticleCorner]),
+    ) {
+        let Some((system, _)) = self.find(key) else { return };
+        for emitter in self.emitters(key, draw.view) {
+            scratch.clear();
+            system.emitter_vertices(&emitter, draw, scratch);
+            let bucketed = system.reach_resolution.is_some_and(|resolution| resolution.bucketed(emitter.center, draw.view));
+            emit(emitter.center, bucketed, emitter.surroundings.map(|light| light.probe), scratch);
         }
     }
 

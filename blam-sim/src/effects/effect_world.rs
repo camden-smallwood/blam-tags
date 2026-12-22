@@ -244,6 +244,12 @@ impl EffectWorld {
         self.runnable = Arc::new(RunnableDefinitions { cheap_library: self.cheap.library().cloned(), ..runnable });
     }
 
+    /// Camera-relative effects use the same collision snapshot and roof map
+    /// as the world's emitters, including after placement edits.
+    pub fn surroundings(&self) -> Option<&dyn Surroundings> {
+        self.around.as_deref()
+    }
+
     pub fn set_surroundings(&mut self, around: Arc<dyn Surroundings>) {
         if self.around.is_some() {
             self.started.set_surroundings(Arc::clone(&around));

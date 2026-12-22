@@ -1,132 +1,189 @@
-//! Distortion on the wgpu renderer (package W3): the distortion target, the
-//! stage that adds distortion particles' displacement into it, and the
-//! stages that bend the picture by it, as functions any game frame adds.
-//!
-//! The game (Ares, MCC 2014 addresses; the kit's own
-//! `shaders/displacement_hlsl` and `particle_render_hlsl` sources):
-//! - **Which particles.** `c_particle_system::calculate_pass` (`0x180489550`)
-//!   sends a system whose particle has `distortion active` to
-//!   `_effect_pass_distortion`; the emitter's submit then sets
-//!   `c_render_globals::set_distortion_visible(true)`. A distortion particle
-//!   is one whose shader's `specialized_rendering` is not `none`
-//!   (`IS_DISTORTION_PARTICLE`); its pixel shader writes its displacement,
-//!   not colour (`compute_normalized_distortion`, the particle program's
-//!   distortion branch in [`crate::effects::particle_emitter`]). Its material answers
-//!   [`DISTORTION_ENTRY`] ([`crate::effects::particle_emitter_material`]).
-//! - **Accumulate.** `c_player_view::submit_distortions` (`0x18068B5F0`),
-//!   right after `render_albedo`, renders `_effect_pass_distortion` through
-//!   `generate_distortions` (`0x18068B810`: `c_transparency_renderer::render`)
-//!   after `c_rasterizer::setup_targets_distortion` (`0x180671240`): no depth
-//!   target and the z test off, render target 0 `_surface_distortion`
-//!   (`DXGI_FORMAT_R16G16_FLOAT`, half the screen each way:
-//!   `rasterizer_render_targets.cpp`'s table), cleared to `0x00808000`
-//!   (red and green `0x80`), viewport and scissor the window's pixel bounds
-//!   halved. Displacements add into it ([`distortion_state`]: the target holds
-//!   the rest value plus the sum, which only an add keeps; the GL preview
-//!   draws them `ONE, ONE` too). [`distortion_stage`] is that stage at the
-//!   frame's size; [`half_distortion_stage`] draws it into the game's half
-//!   viewport.
-//! - **Apply.** `c_player_view::apply_distortions` (`0x18068B8B0`), after
-//!   `render_transparents` and before the lens flares, when a distortion was
-//!   drawn: `stretch_rect(_surface_accum_LDR, _surface_post_LDR)`, then
-//!   `c_rasterizer::draw_full_window_displacement` (`0x18069B670`): opaque,
-//!   z off, the distortion (sampler 0) and `post_LDR` (sampler 1) both
-//!   bilinear and clamped, into the accumulation (`LDR_ONLY`: the colour
-//!   target alone, not the dark one). `displacement.hlsl`'s `default_ps`:
-//!   `displacement = 0.5 × 2 × max_displacement × screen_constants.zw ×
-//!   (sample − 0x80 / 0xff)` (the screenshot scales are 1 outside a tiled
-//!   screenshot), `clip(dot > 0)`, `colour = sample(ldr, texcoord +
-//!   displacement)`. [`apply_stages`] is the copy and that pass.
-//!
-//! Choices a reader should know:
-//! - The rest value. `0x80 / 0xff` "is the exact 0 displacement for 16-bit.
-//!   Need to get it exact for the clip to work." A float target stores the
-//!   clear as the nearest half float, `257 / 512` ([`DISTORTION_REST`]); the
-//!   apply subtracts that, so an untouched pixel is exactly zero and is
-//!   clipped, as the comment intends (subtracting `128 / 255` itself would
-//!   leave `7.7e-6` everywhere and shift the whole picture by a hundredth of
-//!   a pixel: `[inferred]` what MCC's PC float target does; not measured).
-//! - Bilinear reads are four loads and a lerp in the apply program (a
-//!   full-screen stage's inputs are unfilterable), each texel less the rest
-//!   first, so a field at rest interpolates to exactly zero.
-//! - The targets keep OpenGL's rows (finding 7): the game's texture `v`
-//!   runs down the frame, these up, so the apply reads `v − displacement.y`.
-//! - Motion blur shares `draw_full_window_displacement`; a still camera has
-//!   none (`apply_distortions` turns it off once the camera has not moved).
-//!   The HUD's turbulence (`chud_apply_distortion`) is the HUD's, not the
-//!   level's.
-//!
-//! Halo 2's frame distortion (`effect_shader_alphablend_distortion`) is not
-//! this pass: it reads a copy of the frame where it draws, as colour. The
-//! frame makes the copy before its particles ([`frame_copy_stage`]; the game
-//! copies before each such draw, `sub_915630`, the GL preview's
-//! `copy_frame`) and attaches its particles with
-//! [`EffectsLayer::attach_reading`](crate::effects::effects::EffectsLayer::attach_reading).
+//! Distortion accumulation and resolve for Halo 3 and later.
 
 use std::sync::{Arc, LazyLock};
 
-use crate::effects::effects::PARTICLES;
-use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use crate::rasterizer::rasterizer_shader_definitions::StageSource;
-use blam_sim::render::render_view::View;
-use crate::rasterizer::rasterizer_states::BlendKey;
-use crate::rasterizer::rasterizer_states::CompareKey;
-use crate::rasterizer::rasterizer_states::CullKey;
-use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
-use crate::rasterizer::rasterizer_states::PassState;
-use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
+use blam_tags::game::GameId;
+use crate::effects::effect_feed::{EffectLayer, stage_with_effects};
+use crate::effects::particle_emitter::screen_constants;
+use crate::effects::tracers_halo4::H4Trails;
+use crate::gpu_particle::particle_block_halo4::H4Particles;
+use crate::gpu_particle::trail_material::TrailLayer;
+use crate::main::preview_load::{LayerOutput, SceneBase};
+use crate::render::render_frame_ids::{StageId, TargetId};
+use crate::render::render_frame_slots::{Halo3Slot, Halo4Slot, ReachSlot};
+use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList};
+use crate::render::render_stages::{Content, DrawOverrides, DrawStage, FullScreenShader, FullScreenStage, OverrideValue, Read, TargetSize};
+use crate::render::render_view_features::FeatureGame;
+use crate::render::views::game_views::{Halo3Game, Halo4Game, ReachGame};
+
+use blam_shade::stage::ShaderStage;
+use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey, PassState};
+use crate::render::render_stages::{ClearValues, StageDesc, StageView, TargetDesc, TargetRef, TargetSet};
 use crate::render_methods::render_method_submit::EntryName;
-use crate::render::render_visibility::VisibleSet;
-use crate::render::render_stages::ClearValues;
-use crate::render::render_stages::DrawOrder;
-use crate::render::render_stages::PassFilter;
-use crate::render::render_stages::Select;
-use crate::render::render_stages::StageDesc;
-use crate::render::render_stages::StageKind;
-use crate::render::render_stages::StageView;
-use crate::render::render_stages::TargetDesc;
-use crate::render::render_stages::TargetRef;
-use crate::render::render_stages::TargetSet;
 
 /// The entry point distortion particles answer.
 pub const DISTORTION_ENTRY: EntryName = EntryName("fx_distortion");
 
-/// `_surface_distortion`'s format, `DXGI_FORMAT_R16G16_FLOAT`.
-pub const DISTORTION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
-
-/// The distortion target at rest: `setup_targets_distortion`'s clear
-/// `0x00808000` (`0x80 / 0xff` in red and green) as the half-float target
-/// stores it (module doc).
-pub const DISTORTION_REST: f32 = 257.0 / 512.0;
-
-/// How much of the frame the distortion target is drawn at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DistortionResolution {
-    /// The frame's own size: one displacement a pixel.
-    Full,
-    /// The game's: half the frame each way (`submit_distortions`' halved
-    /// pixel bounds), read back bilinear across the frame.
-    Half,
+pub struct DistortionRules {
+    pub size: TargetSize,
+    pub format: wgpu::TextureFormat,
+    pub signed: bool,
+    pub depth_test: bool,
 }
 
-impl DistortionResolution {
-    /// The share of the distortion target, each way, the stage draws into.
-    pub fn span(self) -> f32 {
-        match self {
-            Self::Full => 1.0,
-            Self::Half => 0.5,
+impl DistortionRules {
+    // Row 50 in Halo 4 (0x1427842E0) and H2A (0x142788740): view scale
+    // (1, 1), DXGI format 24, the 10-bit UNORM buffer.
+    pub const HALO4: Self = Self { size: TargetSize::View, format: wgpu::TextureFormat::Rgb10a2Unorm, signed: false, depth_test: false };
+}
+
+pub struct Distortion {
+    pub rules: DistortionRules,
+    particles: Option<EffectLayer>,
+    trails: Option<TrailLayer>,
+    native_particles: Option<H4Particles>,
+    native_trails: Option<H4Trails>,
+}
+
+const MAP: TargetRef = TargetRef::Frame(TargetId::Distortion);
+const SNAPSHOT: TargetRef = TargetRef::Frame(TargetId::DistortionSource);
+
+impl Distortion {
+    pub fn of_layers(rules: DistortionRules, particles: Option<EffectLayer>, trails: Option<TrailLayer>) -> Self {
+        Self { rules, particles, trails, native_particles: None, native_trails: None }
+    }
+
+    pub fn with_native(mut self, particles: Option<H4Particles>, trails: Option<H4Trails>) -> Self {
+        self.rules = DistortionRules::HALO4;
+        self.native_particles = particles;
+        self.native_trails = trails;
+        self
+    }
+
+    /// Read by the frame's shader registration at load.
+    pub fn shader(&self) -> Arc<ShaderStage> {
+        distortion_apply_shader()
+    }
+
+    fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
+        let format = if self.rules.format == wgpu::TextureFormat::Rg16Unorm && !cx.caps.unorm16 {
+            wgpu::TextureFormat::Rg16Float
+        } else {
+            self.rules.format
+        };
+        out.push(TargetDesc { id: TargetId::Distortion, format, size: self.rules.size });
+        out.push(TargetDesc::full(TargetId::DistortionSource, cx.caps.hdr));
+    }
+
+    fn stages<G: FeatureGame>(&self, cx: &FrameContext<'_>, out: &mut StageList<G>, map: G::Slot, apply: G::Slot) {
+        let particles = self.particles.as_ref().and_then(|particles| particles.distortion::<G>(cx));
+        let trails = self.trails.as_ref().and_then(|trails| trails.distortion::<G>(cx));
+        let native_particles = self.native_particles.as_ref().and_then(|particles| particles.distortion(cx));
+        let native_trails = self.native_trails.as_ref().and_then(|trails| trails.distortion(cx));
+        let records = [particles, trails, native_particles, native_trails];
+        if records.iter().all(Option::is_none) {
+            return;
+        }
+        let native = matches!(cx.world.assets.game, Some(GameId::Halo4 | GameId::Halo2Amp));
+        let overrides = native.then(|| {
+            // The kit's distortion particle shader multiplies the map's
+            // displacement by pixels/unit (z), then divides its result by
+            // width and height (xy).
+            let [width, height, projection] = screen_constants(&cx.input.view);
+            Arc::new(DrawOverrides {
+                values: vec![(None, "psDistortionScreenConstants", OverrideValue::Vec4([width, height, projection, 0.0]))],
+                ..DrawOverrides::default()
+            })
+        });
+        let draw = DrawStage { entry: DISTORTION_ENTRY, overrides, ..DrawStage::default() };
+        // 0x140C73400 clears row 50 to 0.5. Its 10-bit value is the
+        // 511/1023 that explicit pass 37 subtracts (0x14277FA98).
+        let rest = if native { 511.0 / 1023.0 } else if self.rules.signed { 0.0 } else { 0.5 };
+        let mut stage_view = cx.input.view;
+        stage_view.size = self.rules.size.at(stage_view.size);
+        let mut stage = StageDesc {
+            targets: TargetSet { color: vec![MAP], depth: None, inputs: Vec::new() },
+            clear: Some(ClearValues { color: Some([rest, rest, 0.0, 0.0]), ..ClearValues::default() }),
+            view: Some(Arc::new(StageView { view: stage_view, visible: None, viewport: None })),
+            reads: vec![(TargetRef::Depth, Read::Material)],
+            ..StageDesc::draw(StageId::DistortionAccumulate, draw)
+        };
+        for mut records in records.into_iter().flatten() {
+            // A full-size depth buffer cannot be attached to a half-size
+            // target. The particle shader tests the corresponding texel.
+            Arc::make_mut(&mut records).distortion_depth_test = self.rules.depth_test;
+            stage = stage_with_effects(stage, records);
+        }
+        out.push(map, stage);
+        out.push(apply, StageDesc::copy(StageId::DistortionCopy, TargetRef::Hdr, SNAPSHOT));
+        // The centered UNORM encoding rounds 0.5 up one half-step.
+        let stored_rest = if self.rules.format == wgpu::TextureFormat::Rg16Unorm && cx.caps.unorm16 {
+            32768.0 / 65535.0
+        } else {
+            rest as f32
+        };
+        let unfiltered = u8::from(cx.world.assets.game == Some(GameId::HaloReach)) as f32;
+        let draw = FullScreenStage {
+            shader: FullScreenShader::Pass(self.shader()),
+            // H4 explicit 37 converts offsets to pixels at 1/4 of the
+            // window's size (0x140C87BD0), then samples in pixel coordinates.
+            constants: Some(Arc::from([[stored_rest, unfiltered, if native { 0.25 } else { 1.0 }, 0.0]])),
+        };
+        out.push(apply, StageDesc {
+            targets: TargetSet { color: vec![TargetRef::Hdr], depth: None, inputs: vec![MAP, SNAPSHOT] },
+            // A zero offset discards the fragment.
+            content: Content::Keep,
+            ..StageDesc::full_screen(StageId::DistortionApply, draw)
+        });
+    }
+}
+
+impl LayerOutput for Distortion {
+    fn rebase(&mut self, at: SceneBase) {
+        if let Some(particles) = &mut self.particles {
+            particles.rebase(at);
+        }
+        if let Some(trails) = &mut self.trails {
+            trails.rebase(at);
+        }
+        if let Some(particles) = &mut self.native_particles {
+            particles.rebase(at);
+        }
+        if let Some(trails) = &mut self.native_trails {
+            trails.rebase(at);
         }
     }
 }
 
-/// The distortion target a frame adds to its own (its size the frame's).
-pub fn distortion_target() -> TargetDesc {
-    TargetDesc { name: "fx distortion", format: DISTORTION_FORMAT, size: None }
+macro_rules! distortion_feature {
+    ($game:ty, $map:expr, $apply:expr) => {
+        impl FrameFeature<$game> for Distortion {
+            fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
+                self.targets(cx, out);
+            }
+
+            fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<$game>) {
+                self.stages::<$game>(cx, out, $map, $apply);
+            }
+        }
+    };
+}
+
+distortion_feature!(Halo3Game, Halo3Slot::DistortionMap, Halo3Slot::DistortionApply);
+distortion_feature!(ReachGame, ReachSlot::DistortionMap, ReachSlot::DistortionApply);
+distortion_feature!(Halo4Game, Halo4Slot::DistortionMap, Halo4Slot::DistortionApply);
+
+pub fn distortion_apply_shader() -> Arc<ShaderStage> {
+    static APPLY: LazyLock<Arc<ShaderStage>> = LazyLock::new(|| {
+        ShaderStage::wgsl("distortion apply", APPLY_WGSL, "fs_distortion_apply")
+    });
+    APPLY.clone()
 }
 
 /// A distortion particle's draw state: added into the target, no depth test
 /// or write (`setup_targets_distortion(.., false)`), both faces.
-pub fn distortion_state() -> PassState {
+pub(crate) fn distortion_state() -> PassState {
     let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
     PassState {
         blend: [BlendKey::new(Some(wgpu::BlendState { color: add, alpha: add })); 4],
@@ -138,156 +195,11 @@ pub fn distortion_state() -> PassState {
     }
 }
 
-/// How Halo 2's frame distortion samples the copy of the frame: linear and
-/// clamped (the GL preview's `copy_frame` target, `Sampling::LINEAR_CLAMPED`).
-pub fn frame_copy_sampler() -> SamplerState {
-    SamplerState { address: [wgpu::AddressMode::ClampToEdge; 3], filter: Filter::Bilinear, anisotropy: 1, border: None, lod: [None; 2] }
-}
-
-/// The game's distortion viewport in a frame of `size`: its pixel bounds
-/// halved, from the corner.
-pub fn half_viewport(size: [u32; 2]) -> [u32; 4] {
-    [0, 0, (size[0] / 2).max(1), (size[1] / 2).max(1)]
-}
-
-/// The accumulate stage at the frame's size, from the frame's view and
-/// visible set: the particles' distortion entry added into `distortion`,
-/// cleared to [`DISTORTION_REST`] first, no depth attached.
-pub fn distortion_stage(distortion: TargetRef) -> StageDesc {
-    StageDesc {
-        name: "fx distortion",
-        kind: StageKind::Draw,
-        targets: TargetSet { color: vec![distortion], depth: None, inputs: Vec::new() },
-        clear: Some(ClearValues { color: Some([f64::from(DISTORTION_REST), f64::from(DISTORTION_REST), 0.0, 0.0]), depth: None, stencil: None }),
-        select: Select { tags: PARTICLES, pass: PassFilter::Transparent },
-        entry: DISTORTION_ENTRY,
-        order: DrawOrder::BackToFront,
-        ..StageDesc::default()
-    }
-}
-
-/// The accumulate stage as the game draws it: into the top-left half of
-/// `distortion` each way ([`half_viewport`] of `view`'s size), from `view`
-/// at that size (the particle program scales its pixel back to the depth's
-/// for the soft fade), drawing `visible` (`None`: the frame's visible set).
-/// Pair it with [`apply_stages`] at [`DistortionResolution::Half`].
-pub fn half_distortion_stage(distortion: TargetRef, view: &View, visible: Option<VisibleSet>) -> StageDesc {
-    let viewport = half_viewport(view.size);
-    let half = View { size: [viewport[2], viewport[3]], ..*view };
-    StageDesc { view: Some(Arc::new(StageView { view: half, visible, viewport: Some(viewport) })), ..distortion_stage(distortion) }
-}
-
-/// The targets the apply reads and writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DistortionTargets {
-    /// The colour bent (`_surface_accum_LDR`: Halo 3's lit colour target).
-    pub color: TargetRef,
-    /// A target of `color`'s format and size the colour is copied into
-    /// (`_surface_post_LDR`).
-    pub copy: TargetRef,
-    /// The distortion target ([`distortion_target`]).
-    pub distortion: TargetRef,
-}
-
-/// `apply_distortions`: the colour copied (`stretch_rect`), then the
-/// displacement pass reading the distortion target (drawn at `resolution`)
-/// and the copy, writing the colour where a displacement is not zero.
-/// The apply program ([`apply_shader`] at `resolution`) must be in the
-/// frame's shaders ([`distortion_shaders`]).
-pub fn apply_stages(targets: &DistortionTargets, resolution: DistortionResolution) -> [StageDesc; 2] {
-    [
-        StageDesc {
-            name: "fx distortion copy",
-            kind: StageKind::Copy { from: targets.color.index(), to: targets.copy.index() },
-            ..StageDesc::default()
-        },
-        StageDesc {
-            name: "fx distortion apply",
-            kind: StageKind::FullScreen(apply_shader(resolution).id()),
-            targets: TargetSet { color: vec![targets.color], depth: None, inputs: vec![targets.distortion, targets.copy] },
-            entry: EntryName("fx_distortion_apply"),
-            ..StageDesc::default()
-        },
-    ]
-}
-
-/// A clear-only distortion chain whose two intermediate writes have no
-/// other declared users. Material texture reads are checked during preparation.
-pub(crate) struct EmptyDistortion {
-    pub accumulate: usize,
-    pub copy: usize,
-    pub apply: usize,
-    pub targets: DistortionTargets,
-}
-
-impl EmptyDistortion {
-    /// Only reads after these writes can see the contents left by the chain.
-    pub fn affects(&self, stage: usize, target: TargetRef) -> bool {
-        (stage > self.accumulate && target == self.targets.distortion)
-            || (stage > self.copy && target == self.targets.copy)
-    }
-}
-
-pub(crate) fn empty_distortion(stages: &[StageDesc], no_batches: impl FnOnce(usize) -> bool) -> Option<EmptyDistortion> {
-    let mut accumulates = stages.iter().enumerate().filter(|(_, stage)| stage.entry == DISTORTION_ENTRY);
-    let (accumulate, draw) = accumulates.next()?;
-    if !no_batches(accumulate) || accumulates.next().is_some() || !matches!(draw.kind, StageKind::Draw) {
-        return None;
-    }
-    let [distortion @ TargetRef::Frame(_)] = draw.targets.color.as_slice() else { return None };
-    let rest = f64::from(DISTORTION_REST);
-    if draw.clear != Some(ClearValues { color: Some([rest, rest, 0.0, 0.0]), depth: None, stencil: None })
-        || draw.targets.depth.is_some() || !draw.targets.inputs.is_empty()
-    {
-        return None;
-    }
-    let apply = stages.iter().position(|stage| stage.entry == EntryName("fx_distortion_apply"))?;
-    let resolve = &stages[apply];
-    let copy = apply.checked_sub(1)?;
-    let [color] = resolve.targets.color.as_slice() else { return None };
-    let [map, snapshot @ TargetRef::Frame(_)] = resolve.targets.inputs.as_slice() else { return None };
-    let StageKind::FullScreen(shader) = resolve.kind else { return None };
-    if copy <= accumulate || map != distortion || snapshot == distortion || color == snapshot || color == distortion
-        || resolve.targets.depth.is_some() || resolve.clear.is_some() || resolve.state_override.is_some()
-        || resolve.view.is_some() || resolve.scissor.is_some()
-        || !matches!(stages[copy].kind, StageKind::Copy { from, to } if from == color.index() && to == snapshot.index())
-        || ![DistortionResolution::Full, DistortionResolution::Half].into_iter().any(|r| apply_shader(r).id() == shader)
-    {
-        return None;
-    }
-    let chain = EmptyDistortion { accumulate, copy, apply, targets: DistortionTargets { color: *color, copy: *snapshot, distortion: *distortion } };
-    for (index, stage) in stages.iter().enumerate().skip(accumulate + 1) {
-        if index == apply {
-            continue;
-        }
-        // A later attachment may load or blend with the old contents.
-        // A copy into the map before apply can introduce a displacement of its own.
-        if stage.targets.inputs.iter().chain(&stage.targets.color).chain(&stage.targets.depth).any(|&target| chain.affects(index, target))
-            || matches!(stage.kind, StageKind::Copy { from, to }
-                if chain.affects(index, TargetRef::from_index(from)) || (index < apply && to == distortion.index()))
-        {
-            return None;
-        }
-    }
-    Some(chain)
-}
-
-/// Halo 2's copy of the frame before its particles (`GLOBAL particle
-/// distortion`): `from` into `to`, a target of its format and size.
-pub fn frame_copy_stage(from: TargetRef, to: TargetRef) -> StageDesc {
-    StageDesc { name: "fx frame copy", kind: StageKind::Copy { from: from.index(), to: to.index() }, ..StageDesc::default() }
-}
-
-/// The apply program (`displacement.hlsl`'s `default_ps`), its rest value
-/// and the share of the distortion target drawn written in.
 const APPLY_WGSL: &str = r#"
 @group(0) @binding(0) var displacement_map: texture_2d<f32>;
 @group(0) @binding(1) var scene_copy: texture_2d<f32>;
-
-// `distortion_offset` as the half-float target holds it.
-const REST: f32 = $REST;
-// The share of the distortion target the distortion stage drew into.
-const SPAN: f32 = $SPAN;
+// Rest offset as stored by the attachment, and point sampling for Reach.
+@group(0) @binding(2) var<uniform> rules: vec4<f32>;
 
 // One texel of `map`'s top-left `extent`, clamped inside it, less `rest`.
 fn texel(map: texture_2d<f32>, at: vec2<i32>, extent: vec2<i32>, rest: vec4<f32>) -> vec4<f32> {
@@ -313,504 +225,17 @@ fn bilinear(map: texture_2d<f32>, uv: vec2<f32>, extent: vec2<i32>, rest: vec4<f
 fn fs_distortion_apply(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let full = vec2<i32>(textureDimensions(scene_copy));
     let uv = frag.xy / vec2<f32>(full);
-    let drawn = max(vec2<i32>(vec2<f32>(textureDimensions(displacement_map)) * SPAN), vec2<i32>(1));
-    // `0.5 × 2 × max_displacement × screen_constants.zw × (sample − offset)`,
-    // the screenshot scales 1.
-    let displacement = bilinear(displacement_map, uv, drawn, vec4<f32>(REST, REST, 0.0, 0.0)).xy;
+    let drawn = vec2<i32>(textureDimensions(displacement_map));
+    let rest = vec4<f32>(rules.xx, 0.0, 0.0);
+    let displacement = bilinear(displacement_map, uv, drawn, rest).xy;
     if (dot(displacement, displacement) <= 0.0) {
         discard;
     }
     // The game's v runs down the frame, these rows up.
-    return bilinear(scene_copy, uv + vec2<f32>(displacement.x, -displacement.y), full, vec4<f32>(0.0));
+    let moved = uv + vec2<f32>(displacement.x, -displacement.y) * rules.z;
+    if (rules.y > 0.5) {
+        return texel(scene_copy, vec2<i32>(moved * vec2<f32>(full)), full, vec4<f32>(0.0));
+    }
+    return bilinear(scene_copy, moved, full, vec4<f32>(0.0));
 }
 "#;
-
-/// The apply program's source for `resolution`.
-pub fn apply_wgsl(resolution: DistortionResolution) -> String {
-    APPLY_WGSL.replace("$REST", &format!("{DISTORTION_REST:?}")).replace("$SPAN", &format!("{:?}", resolution.span()))
-}
-
-static SOURCES: LazyLock<[Arc<str>; 2]> =
-    LazyLock::new(|| [Arc::from(apply_wgsl(DistortionResolution::Full)), Arc::from(apply_wgsl(DistortionResolution::Half))]);
-
-/// The apply program's fragment stage for `resolution`.
-pub fn apply_shader(resolution: DistortionResolution) -> ShaderStage {
-    let source = match resolution {
-        DistortionResolution::Full => SOURCES[0].clone(),
-        DistortionResolution::Half => SOURCES[1].clone(),
-    };
-    ShaderStage { label: "fx distortion apply", source: StageSource::Wgsl(source), entry: "fs_distortion_apply".to_owned() }
-}
-
-/// Both apply programs, for a frame's shaders.
-pub fn distortion_shaders() -> Vec<ShaderStage> {
-    vec![apply_shader(DistortionResolution::Full), apply_shader(DistortionResolution::Half)]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use blam_sim::bitmaps::bitmap_images::Image;
-    use blam_sim::bitmaps::bitmap_images::ImageTexels;
-    use blam_tags::render_method::AlphaBlendMode;
-    use blam_sim::bitmaps::bitmap_texels::TextureImage;
-    use blam_sim::camera::flying_camera::FlyingCamera;
-    use crate::effects::effects::add_part;
-    use crate::effects::effects::particle_stage;
-    use crate::effects::effects::placeholder_mesh;
-    use crate::effects::particle_emitter_material::CornerFeed;
-    use crate::effects::particle_emitter_material::MaterialFeed;
-    use crate::effects::particle_emitter_material::ParticleMaterial;
-    use crate::effects::particle_emitter::DISTORTION_PC_RANGE;
-    use crate::effects::particle_emitter::pack_corners;
-    use crate::effects::particle_emitter::screen_constants;
-    use blam_sim::render::render_view::view_frame_of;
-    use blam_tags::math::floating_point_tools::half_to_f32;
-    use blam_tags::math::real_math::Aabb;
-    use crate::render_methods::render_method_submit::StorageData;
-    use crate::render_methods::render_method_submit::MaterialEntry;
-    use crate::render_methods::render_method_submit::MaterialId;
-    use crate::render::render_scene::Scene;
-    use crate::render_methods::render_method_submit::VertexKind;
-    use crate::render::render_stages::FrameDesc;
-    use crate::render::render_stages::TargetFormats;
-    use crate::render::render::plan_frame;
-    use blam_sim::effects::particles::ParticleCorner;
-    use blam_sim::effects::particles::SpriteShader;
-    use blam_tags::math::RealPoint3d;
-
-    /// Both apply programs validate in naga with their constants written in.
-    #[test]
-    fn the_apply_programs_validate() {
-        for resolution in [DistortionResolution::Full, DistortionResolution::Half] {
-            let source = apply_wgsl(resolution);
-            assert!(!source.contains('$'), "every constant is written in");
-            let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("{e:?}"));
-        }
-        assert!(apply_wgsl(DistortionResolution::Half).contains("SPAN: f32 = 0.5;"));
-        assert_ne!(apply_shader(DistortionResolution::Full).id(), apply_shader(DistortionResolution::Half).id());
-    }
-
-    /// The rest value is `0x80 / 0xff` rounded to the nearest half float
-    /// (the step is `2^-11` in 0.5..1); `128 / 255` itself is not what the
-    /// target holds (the control: subtracting it would not cancel).
-    #[test]
-    fn the_rest_value_is_the_clear_as_a_half_float() {
-        let clear = 128.0f64 / 255.0;
-        let step = 2f64.powi(-11);
-        let stored = 0.5 + ((clear - 0.5) / step).round() * step;
-        assert_eq!(f64::from(DISTORTION_REST), stored);
-        assert_ne!(f64::from(DISTORTION_REST), clear);
-        // Half-float bits 0x3804: 0.5 plus four steps.
-        assert_eq!(half_to_f32(0x3804), DISTORTION_REST);
-    }
-
-    /// The stages are the game's: the accumulate draws only the particles'
-    /// distortion entry into the distortion target alone, cleared to rest,
-    /// no depth; the half stage draws into the halved viewport from the view
-    /// at that size; the apply copies the colour then reads the distortion
-    /// and the copy into the colour.
-    #[test]
-    fn the_stages_follow_the_game() {
-        let target = TargetRef::Frame(9);
-        let stage = distortion_stage(target);
-        assert_eq!(stage.targets, TargetSet { color: vec![target], depth: None, inputs: Vec::new() });
-        let rest = f64::from(DISTORTION_REST);
-        assert_eq!(stage.clear.and_then(|c| c.color), Some([rest, rest, 0.0, 0.0]));
-        assert_eq!((stage.select.tags, stage.select.pass, stage.entry), (PARTICLES, PassFilter::Transparent, DISTORTION_ENTRY));
-        assert!(stage.view.is_none());
-        let view = FlyingCamera { position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }, yaw: 0.0, pitch: 0.0, fov_y: 1.0, speed: 1.0 }.view([641, 361]);
-        let half = half_distortion_stage(target, &view, None);
-        let own = half.view.as_ref().expect("its own view");
-        assert_eq!(own.viewport, Some([0, 0, 320, 180]));
-        assert_eq!(own.view.size, [320, 180]);
-        assert_eq!(own.view.view_projection(), view.view_projection(), "the same camera");
-        let targets = DistortionTargets { color: TargetRef::Hdr, copy: TargetRef::Frame(6), distortion: target };
-        let [copy, apply] = apply_stages(&targets, DistortionResolution::Half);
-        assert!(matches!(copy.kind, StageKind::Copy { from: 0, to } if to == TargetRef::Frame(6).index()));
-        assert!(matches!(apply.kind, StageKind::FullScreen(id) if id == apply_shader(DistortionResolution::Half).id()));
-        assert_eq!(apply.targets.inputs, vec![target, TargetRef::Frame(6)]);
-        assert_eq!(apply.targets.color, vec![TargetRef::Hdr]);
-        let state = distortion_state();
-        assert_eq!(state.blend[0].state().map(|b| (b.color.src_factor, b.color.dst_factor)), Some((wgpu::BlendFactor::One, wgpu::BlendFactor::One)));
-    }
-
-    #[test]
-    fn a_copy_into_the_distortion_map_before_apply_keeps_the_chain() {
-        let targets = DistortionTargets { color: TargetRef::Hdr, copy: TargetRef::Frame(1), distortion: TargetRef::Frame(2) };
-        let accumulate = distortion_stage(targets.distortion);
-        let [snapshot, apply] = apply_stages(&targets, DistortionResolution::Full);
-        let write_map = frame_copy_stage(TargetRef::Frame(3), targets.distortion);
-        let stages = [accumulate.clone(), snapshot.clone(), apply.clone()];
-        assert!(empty_distortion(&stages, |index| index == 0).is_some());
-
-        let stages = [accumulate.clone(), write_map.clone(), snapshot.clone(), apply.clone()];
-        assert!(empty_distortion(&stages, |index| index == 0).is_none());
-
-        let stages = [write_map.clone(), accumulate.clone(), snapshot.clone(), apply.clone()];
-        assert!(empty_distortion(&stages, |index| index == 1).is_some(), "the clear overwrites an earlier copy");
-        let stages = [accumulate, snapshot, apply, write_map];
-        assert!(empty_distortion(&stages, |index| index == 0).is_some(), "a later copy cannot affect apply");
-    }
-
-    /// A fixed list of corners for every part and view.
-    struct Fixed(Vec<u8>);
-
-    impl CornerFeed for Fixed {
-        fn corners(&self, part: usize, view: &View) -> StorageData {
-            let _ = (part, view);
-            StorageData::new(Arc::from(self.0.clone()))
-        }
-    }
-
-    /// A one-texel unsigned map of `texel`'s red and green. MCC's DX11
-    /// particle program reads an unsigned map as sampled, `0..1` (no
-    /// `× 255/127 − 128/127`: that is its DX9 build's): `(255, 0)` pushes
-    /// along `u` alone.
-    fn unsigned_map(texel: [u8; 2]) -> (Arc<Image>, ImageTexels, Option<Arc<[Image]>>) {
-        let rgba = vec![texel[0], texel[1], 0, 255];
-        let image = TextureImage { rgba: Arc::new(rgba.into()), width: 1, height: 1, repeat_x: true, repeat_y: true, scale: [1.0; 2] };
-        (Arc::new(Image::Flat(image)), ImageTexels::Linear, None)
-    }
-
-    /// A look that distorts by `scale` (or draws colour with `None`) by the
-    /// unsigned map `texel`.
-    fn look_of(scale: Option<f32>, texel: [u8; 2]) -> SpriteShader {
-        let mut look = SpriteShader::plain(AlphaBlendMode::Additive);
-        look.distortion = scale;
-        look.base_map = Some(unsigned_map(texel));
-        look
-    }
-
-    /// A look pushing along `u` by `scale` ([`look_of`] `(255, 0)`).
-    fn look(scale: Option<f32>) -> SpriteShader {
-        look_of(scale, [255, 0])
-    }
-
-    /// A one-unit square facing `view`, `distance` ahead, its sides the
-    /// camera's right and up at one unit (the distortion's lean).
-    fn facing_square(view: &View, distance: f32) -> Vec<ParticleCorner> {
-        let frame = view_frame_of(view);
-        let at = |u: f32, v: f32| -> ParticleCorner {
-            let place = std::array::from_fn(|k| frame.eye[k] + frame.forward[k] * distance + frame.right[k] * (u - 0.5) + frame.up[k] * (v - 0.5));
-            ParticleCorner { place, sprite: [u, 1.0 - v], billboard: [u, 1.0 - v], color: [1.0; 4], lean: [frame.right, frame.up], ..ParticleCorner::default() }
-        };
-        vec![at(0.0, 0.0), at(1.0, 0.0), at(1.0, 1.0), at(0.0, 0.0), at(1.0, 1.0), at(0.0, 1.0)]
-    }
-
-    /// A scene of one particle part of `look`'s material drawing `corners`.
-    fn one_part(look: SpriteShader, corners: &[ParticleCorner]) -> Scene {
-        let mut scene = Scene::default();
-        let fed = MaterialFeed { feed: Arc::new(Fixed(pack_corners(corners))), part: 0, sort_offset: 0.0 };
-        scene.materials.push(MaterialEntry { passes: Arc::new(ParticleMaterial::new(Arc::new(look), [[0.0; 4]; 10], 0.0, None, fed)) });
-        let centre = corners.first().map_or([0.0; 3], |c| c.place);
-        let bounds = Aabb::from_points(corners.iter().map(|c| c.place));
-        add_part(&mut scene, placeholder_mesh(12, MaterialId(0), centre, bounds), None);
-        scene
-    }
-
-    /// The distortion stage draws a distortion part and the particle stage
-    /// does not; a colour part the other way about.
-    #[test]
-    fn the_distortion_stage_draws_only_distortions() {
-        let view = FlyingCamera { position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }, yaw: 0.0, pitch: 0.0, fov_y: 1.0, speed: 1.0 }.view([320, 240]);
-        let corners = facing_square(&view, 4.0);
-        let desc = FrameDesc { targets: vec![distortion_target()], stages: vec![distortion_stage(TargetRef::Frame(0)), particle_stage(TargetRef::Hdr, TargetRef::Depth)], shaders: Vec::new() };
-        let vis = VisibleSet { instances: vec![(0, 1.0)], objects: Vec::new() };
-        let counts = |scene: &Scene| {
-            let plan = plan_frame(&desc, scene, &vis, &view, &TargetFormats::scene(&desc));
-            (plan.stages[0].batches.len(), plan.stages[1].batches.len())
-        };
-        let bends = one_part(look(Some(2.0)), &corners);
-        assert!(bends.materials[0].passes.pass(DISTORTION_ENTRY, VertexKind::World).is_some());
-        assert_eq!(counts(&bends), (1, 0), "a distortion: the distortion stage only");
-        assert_eq!(counts(&one_part(look(None), &corners)), (0, 1), "colour: the particle stage only");
-    }
-
-    /// **GPU gate**: a distortion particle bends a synthetic picture. The
-    /// picture holds each pixel's own place (red its x, green its y); a
-    /// square pushing along `u` (`distortion_scale` 4, one unit across, four
-    /// ahead) moves what the pixels at its centre show by the game's amount,
-    /// `scale × side × screen_constants.z / depth × 1024 / 32767` pixels to
-    /// the right (6.9 here) and none up or down; pixels away from it are
-    /// untouched. The game's half-size target gives the same move. The map
-    /// is unsigned `(255, 0)`, read as MCC's DX11 program reads it, `(1, 0)`
-    /// (F16-DISTORT: the DX9 unpack Baboon used read it `(1, −1.008)` and
-    /// moved it up too). Controls that must disagree: `distortion_scale` 0
-    /// moves nothing (the target stays at rest and every pixel is clipped),
-    /// nor does an unsigned map of 0 (the unpack read it `−1.008` each way,
-    /// a full push: Avalanche's `distortion_exhaust` on its mostly-black
-    /// `force_arc` drew the second rock pillar so).
-    #[test]
-    fn a_distortion_bends_a_synthetic_picture() {
-        use crate::cache::cache_budget::Budget;
-        use crate::cache::ResourceCaches;
-        use crate::rasterizer::rasterizer_render_targets::SceneTargets;
-        use crate::harness::device;
-        use crate::harness::shot::shoot_into;
-        use crate::render::render::{FRAME_PART_OFF, frame_caches_off, run_frame};
-        const SIZE: [u32; 2] = [320, 240];
-        const DISTANCE: f32 = 4.0;
-        const SCALE: f32 = 4.0;
-        let Some(gpu) = device::gpu_for("a_distortion_bends_a_synthetic_picture") else {
-            return;
-        };
-        let view = FlyingCamera { position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }, yaw: 0.0, pitch: 0.0, fov_y: 1.0, speed: 1.0 }.view(SIZE);
-        let ramp = ShaderStage {
-            label: "test ramp",
-            source: StageSource::Wgsl(Arc::from(
-                "@fragment\nfn fs_ramp(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {\n    return vec4<f32>(frag.x, frag.y, 0.25, 1.0);\n}\n",
-            )),
-            entry: "fs_ramp".to_owned(),
-        };
-        let ramp_stage = StageDesc {
-            name: "ramp",
-            kind: StageKind::FullScreen(ramp.id()),
-            targets: TargetSet { color: vec![TargetRef::Hdr], depth: None, inputs: Vec::new() },
-            ..StageDesc::default()
-        };
-        let (distortion, copy) = (TargetRef::Frame(0), TargetRef::Frame(1));
-        let frame_targets = vec![distortion_target(), TargetDesc { name: "copy", format: wgpu::TextureFormat::Rgba16Float, size: None }];
-        let targets = DistortionTargets { color: TargetRef::Hdr, copy, distortion };
-        let frame = |resolution: Option<DistortionResolution>| {
-            let mut stages = vec![ramp_stage.clone()];
-            if let Some(resolution) = resolution {
-                stages.push(match resolution {
-                    DistortionResolution::Full => distortion_stage(distortion),
-                    DistortionResolution::Half => half_distortion_stage(distortion, &view, None),
-                });
-                stages.extend(apply_stages(&targets, resolution));
-            }
-            let mut shaders = vec![ramp.clone()];
-            shaders.extend(distortion_shaders());
-            FrameDesc { targets: frame_targets.clone(), stages, shaders }
-        };
-        let mut caches = ResourceCaches::new(gpu, Budget { limit_bytes: u64::MAX });
-        let vis = VisibleSet { instances: vec![(0, 1.0)], objects: Vec::new() };
-        let corners = facing_square(&view, DISTANCE);
-        let mut draw = |scene: &Scene, desc: &FrameDesc| -> (Vec<u16>, u32) {
-            let out = SceneTargets::new(gpu, SIZE);
-            for _ in 0..8 {
-                let shot = shoot_into(gpu, &out, |encoder| run_frame(gpu, desc, scene, &vis, &mut caches, &view, encoder, &out));
-                assert!(shot.stats.errors.is_empty(), "{:?}", shot.stats.errors);
-                if shot.stats.draws_waiting == 0 && caches.pipelines.pending() == 0 {
-                    return (shot.hdr, shot.stats.stages);
-                }
-                caches.pipelines.wait_idle();
-            }
-            panic!("the distortion frame did not settle");
-        };
-        let at = |hdr: &[u16], x: usize, y: usize, channel: usize| half_to_f32(hdr[(y * SIZE[0] as usize + x) * 4 + channel]);
-        let bending = one_part(look(Some(SCALE)), &corners);
-        let still = one_part(look(Some(0.0)), &corners);
-        let black = one_part(look_of(Some(SCALE), [0, 0]), &corners);
-        let no_distortion = one_part(look(None), &corners);
-        let (base, base_stages) = draw(&bending, &frame(None));
-        let (cx, cy) = (SIZE[0] as usize / 2, SIZE[1] as usize / 2);
-        assert!((at(&base, cx, cy, 0) - (cx as f32 + 0.5)).abs() < 0.2, "the ramp holds each pixel's place");
-        // The square spans ±(0.5 / 4) × screen_constants.z ≈ ±27 px.
-        let [_, _, pixels] = screen_constants(&view);
-        let expected = SCALE * 1.0 * pixels / DISTANCE * DISTORTION_PC_RANGE;
-        let reach = (0.5 / DISTANCE * pixels).ceil() as usize + 3;
-        println!("expected move {expected:.3} px; the square reaches {reach} px from the centre");
-        for resolution in [DistortionResolution::Full, DistortionResolution::Half] {
-            let desc = frame(Some(resolution));
-            let (bent, active_stages) = draw(&bending, &desc);
-            assert_eq!(active_stages, base_stages + 3, "a distortion batch keeps the whole chain");
-            let mut moves = Vec::new();
-            for (dx, dy) in [(0i32, 0i32), (-6, 3), (5, -4)] {
-                let (x, y) = ((cx as i32 + dx) as usize, (cy as i32 + dy) as usize);
-                let across = at(&bent, x, y, 0) - at(&base, x, y, 0);
-                let along = at(&bent, x, y, 1) - at(&base, x, y, 1);
-                moves.push((across, along));
-                assert!((across - expected).abs() < 0.5, "{resolution:?}: the centre moves {across:.3} px across, {expected:.3} expected");
-                assert!(along.abs() < 0.5, "{resolution:?}: no move up or down ({along:.3})");
-            }
-            let mut outside = 0;
-            for y in 0..SIZE[1] as usize {
-                for x in 0..SIZE[0] as usize {
-                    let differs = (0..4).any(|c| at(&bent, x, y, c) != at(&base, x, y, c));
-                    if differs && (x.abs_diff(cx) > reach || y.abs_diff(cy) > reach) {
-                        outside += 1;
-                    }
-                }
-            }
-            println!("{resolution:?}: moves {moves:?}; {outside} pixels changed outside the square");
-            assert_eq!(outside, 0, "{resolution:?}: nothing away from the square changes");
-            // A frame with no distortion batches must match the old path
-            // bit for bit, even when the same map just held an active effect.
-            let (optimized, empty_stages) = draw(&no_distortion, &desc);
-            let previous = FRAME_PART_OFF.replace(Some("campaign_gpu"));
-            let (reference, reference_stages) = draw(&no_distortion, &desc);
-            FRAME_PART_OFF.set(previous);
-            assert_eq!(optimized, reference);
-            assert_eq!(reference, base);
-            assert_eq!(reference_stages, base_stages + 3);
-            if !frame_caches_off("campaign_gpu") {
-                assert_eq!(empty_stages, base_stages);
-            }
-
-            let mut consumed = desc.clone();
-            consumed.stages.push(StageDesc {
-                name: "read the distortion snapshot",
-                kind: StageKind::Copy { from: copy.index(), to: TargetRef::Hdr.index() },
-                ..StageDesc::default()
-            });
-            let (copied, protected_stages) = draw(&no_distortion, &consumed);
-            assert_eq!(copied, reference);
-            assert_eq!(protected_stages, reference_stages + 1, "another reader keeps the copy and its chain");
-
-            // The control: the same square at scale 0 moves nothing.
-            let (unmoved, _) = draw(&still, &desc);
-            let changed = base.iter().zip(&unmoved).filter(|(a, b)| a != b).count();
-            assert_eq!(changed, 0, "{resolution:?}: distortion scale 0 changes nothing ({changed} channels)");
-            let (unpushed, _) = draw(&black, &desc);
-            let changed = base.iter().zip(&unpushed).filter(|(a, b)| a != b).count();
-            assert_eq!(changed, 0, "{resolution:?}: an unsigned map of 0 pushes nothing ({changed} channels)");
-        }
-    }
-
-    /// **Kit + GPU gate**: a Halo 3 level's distortion effect bends the level
-    /// picture. Docks places `broiler_steam` (its `distortion_shimmer`
-    /// particle), s3d_avalanche `av_haze_small`; the first level whose
-    /// effect scenery composes a distortion is drawn from cameras four units
-    /// off each such set on four sides and five above (one side can be
-    /// behind a wall), aimed at it, with the distortion stages added the way
-    /// the compose notes give them (the accumulate before the particles, at
-    /// the game's half size, the apply after the transparents). Control that
-    /// must disagree: the same stages with nothing to accumulate leave the
-    /// picture exactly as without them.
-    #[test]
-    fn halo3_distortion_bends_the_level_picture() {
-        use crate::cache::cache_budget::Budget;
-        use crate::cache::ResourceCaches;
-        use crate::rasterizer::rasterizer_render_targets::SceneTargets;
-        use crate::render::views::render_player_view::SCENE_COPY;
-        use crate::harness::device;
-        use crate::harness::shot::shoot_into;
-        use crate::render::render_debug_structure::DebugColour;
-        use blam_sim::structures::cluster_partitions::engine_point;
-        use crate::render::render_visibility::visible_level;
-        use crate::main::main_game::LevelRequest;
-        use crate::main::main_game::load_level;
-        use crate::render::render::run_frame;
-        use blam_tags::game::GameId;
-        const SIZE: [u32; 2] = [640, 360];
-        let tags = blam_sim::tag_files::test_kits::kit_tags(GameId::Halo3);
-        let levels = ["levels\\dlc\\docks\\docks", "levels\\multi\\s3d_avalanche\\s3d_avalanche"];
-        let first = tags.join("levels/dlc/docks/docks.scenario");
-        if !first.exists() {
-            blam_tags::test_kits::skip_missing("BLAM_TEST_H3EK", &first);
-            return;
-        }
-        let Some(gpu) = device::gpu_for("halo3_distortion_bends_the_level_picture") else {
-            return;
-        };
-        let mut found = None;
-        for scenario in levels {
-            let request = LevelRequest { host: crate::host::test_host(),
-                tags_root: tags.clone(),
-                kit_root: None,
-                game: GameId::Halo3,
-                definitions_root: blam_tags::test_kits::definitions_root(),
-                scenario: scenario.to_owned(),
-                document: None,
-                selection: None,
-            };
-            let Ok(loaded) = load_level(request) else {
-                println!("{scenario}: did not load");
-                continue;
-            };
-            let counts = loaded.scene.halo3.as_ref().and_then(|h| h.frame.effects.as_ref()).map(|e| e.counts);
-            println!("{scenario}: effects {counts:?}");
-            if counts.is_some_and(|c| c.distortions > 0) {
-                found = Some((scenario, loaded));
-                break;
-            }
-        }
-        let (scenario, loaded) = found.expect("a Halo 3 level composes a distortion particle");
-        let halo3 = loaded.scene.halo3.as_ref().expect("its game frame");
-        let effects = halo3.frame.effects.as_ref().expect("its particles");
-        let scene = &loaded.scene.scene;
-        let bends = |instance: u32| {
-            let mesh = &scene.meshes[scene.instances[instance as usize].mesh.0 as usize];
-            mesh.desc.parts.iter().any(|part| scene.materials[part.material.0 as usize].passes.pass(DISTORTION_ENTRY, VertexKind::World).is_some())
-        };
-        let places: Vec<[f32; 3]> = effects.scenery.iter().filter(|(_, list)| list.iter().any(|&i| bends(i))).map(|(place, _)| *place).take(6).collect();
-        println!("{scenario}: {} effect scenery sets distort", places.len());
-        assert!(!places.is_empty(), "{scenario}: a placed set distorts");
-        let mut caches = ResourceCaches::new(gpu, Budget { limit_bytes: u64::MAX });
-        // 0: without the distortion stages; 1: with them; 2: with them and
-        // nothing to accumulate.
-        let mut draw = |camera: FlyingCamera, with: u8| -> Vec<u8> {
-            let mut walk = blam_sim::visibility::visibility_collection::CameraClusterState::default();
-            let visible = visible_level(&loaded.level, &loaded.scene, &camera, SIZE, true, &mut walk);
-            let view = camera.view(SIZE);
-            let mut frame: FrameDesc = loaded.scene.frame(DebugColour::Game);
-            // Whatever distortion stages the compose already adds are
-            // replaced by the test's own.
-            frame.stages.retain(|s| !s.name.starts_with("fx distortion"));
-            if with > 0 {
-                let distortion = TargetRef::Frame(frame.targets.len() as u32);
-                frame.targets.push(distortion_target());
-                let accumulate = VisibleSet { instances: if with == 1 { effects.drawn(None) } else { Vec::new() }, objects: Vec::new() };
-                let transparents = frame.stages.iter().position(|s| s.name == "halo3 transparents").expect("the transparents stage");
-                let targets = DistortionTargets { color: TargetRef::Hdr, copy: SCENE_COPY, distortion };
-                for (k, stage) in apply_stages(&targets, DistortionResolution::Half).into_iter().enumerate() {
-                    frame.stages.insert(transparents + 1 + k, stage);
-                }
-                let particles = frame.stages.iter().position(|s| s.name == "particles").unwrap_or(transparents);
-                frame.stages.insert(particles, half_distortion_stage(distortion, &view, Some(accumulate)));
-                frame.shaders.extend(distortion_shaders());
-            }
-            let out = SceneTargets::new(gpu, SIZE);
-            let mut last = Vec::new();
-            for _ in 0..12 {
-                let shot = shoot_into(gpu, &out, |encoder| run_frame(gpu, &frame, scene, &visible.visible, &mut caches, &view, encoder, &out));
-                if with == 1 && !shot.stats.errors.is_empty() {
-                    println!("  errors {:?}", shot.stats.errors);
-                }
-                let settled = shot.stats.draws_waiting == 0 && caches.pipelines.pending() == 0;
-                last = shot.ldr;
-                if settled {
-                    break;
-                }
-                caches.pipelines.wait_idle();
-            }
-            last
-        };
-        let differing = |a: &[u8], b: &[u8]| a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).filter(|(x, y)| x != y).count();
-        let mut best = 0;
-        // Docks' steam stands in its broiler room: a camera from one side
-        // can stand behind a wall, where the soft fade (the scene's depth in
-        // front of the particle) kills every pixel. Each set is looked at
-        // from four sides and from above, aimed at it.
-        let offsets: [[f32; 3]; 5] = [[-4.0, 0.0, 1.0], [4.0, 0.0, 1.0], [0.0, -4.0, 1.0], [0.0, 4.0, 1.0], [0.5, 0.0, 5.0]];
-        for place in &places {
-            for offset in offsets {
-                let eye = [place[0] + offset[0], place[1] + offset[1], place[2] + offset[2]];
-                let yaw = (-offset[1]).atan2(-offset[0]);
-                let pitch = (-offset[2]).atan2(offset[0].hypot(offset[1]));
-                let camera = FlyingCamera { position: engine_point(eye), yaw, pitch, fov_y: 1.2, speed: 1.0 };
-                let without = draw(camera, 0);
-                let with = draw(camera, 1);
-                let empty = draw(camera, 2);
-                let changed = differing(&with, &without);
-                let control = differing(&empty, &without);
-                println!("  at {place:?} from {offset:?}: the distortion changes {changed} px; nothing accumulated changes {control} px");
-                if let Ok(dir) = std::env::var("BABOON_APP_SHOTS") {
-                    let path = std::path::Path::new(&dir).join(format!("level_halo3_distortion_{:.0}_{:.0}_{:.0}_{:.0}.png", place[0], place[1], offset[0], offset[1]));
-                    if let Some(image) = image::RgbaImage::from_raw(SIZE[0], SIZE[1], with) {
-                        let _ = image.save(&path);
-                    }
-                }
-                assert_eq!(control, 0, "with nothing accumulated the stages must change nothing ({control} px)");
-                best = best.max(changed);
-            }
-        }
-        assert!(best >= 100, "no camera saw the distortion bend the picture (best {best} px)");
-    }
-}

@@ -26,7 +26,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 
 use blam_shade::interface::TextureKind;
-use blam_shade::stage::ShaderStage;
 use blam_sim::game::game_rules::GameRules;
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::render::camera_fx_settings::{CameraFxTable, CameraFxValues, ExposureRules};
@@ -218,7 +217,6 @@ pub struct Halo3Frame {
     skies: Option<ObjectLayer<Halo3ModelRules>>,
     /// Everything else, in the order in which stages of one slot run.
     features: FeatureList<Halo3Game>,
-    distortion_shader: Option<Arc<ShaderStage>>,
     layers: AvailableLayers,
     editor: Option<Arc<dyn WorldEditor>>,
 }
@@ -332,11 +330,9 @@ impl Halo3Frame {
         list.push_some(Some(Layer::Water), water);
         list.push_some(Some(Layer::Objects), shields);
         list.push_some(Some(Layer::Objects), antennas);
-        let mut distortion_shader = None;
         if let Some(EffectFeatures { particles, trails, distortion, .. }) = effects {
-            distortion_shader = distortion.as_ref().map(|distortion| distortion.shader());
-            if let Some(shader) = &distortion_shader {
-                cx.sink.stage(shader);
+            if let Some(pass) = &distortion {
+                cx.sink.stage(&pass.shader());
             }
             list.push_some(Some(Layer::Particles), particles);
             list.push_some(Some(Layer::Particles), trails);
@@ -353,7 +349,7 @@ impl Halo3Frame {
         list.push_some(None, last_picture);
 
         let layers = available(cx.game, scene.instances.iter().map(|row| row.layer).chain(list.layers));
-        Ok(Self { odst, level, objects, skies, features: list.features, distortion_shader, layers, editor })
+        Ok(Self { odst, level, objects, skies, features: list.features, layers, editor })
     }
 
     fn stages(&self, cx: &FrameContext<'_>, warm: bool) -> FrameDesc {
@@ -370,11 +366,6 @@ impl Halo3Frame {
         }
         if !self.odst && stages.iter().any(|stage| stage.id == StageId::StipplePattern) {
             shaders.extend(pattern_shaders());
-        }
-        if let Some(shader) = &self.distortion_shader
-            && stages.iter().any(|stage| stage.id == StageId::DistortionApply)
-        {
-            shaders.push(shader.clone());
         }
         let mut frame = FrameDesc { targets, stages, shaders, hdr: HdrFormat::Srgb8, occlusion: None };
         if !self.odst {

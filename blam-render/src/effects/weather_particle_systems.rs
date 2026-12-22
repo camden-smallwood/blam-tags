@@ -6,14 +6,12 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use blam_shade::interface::TextureKind;
 use blam_sim::effects::effects::definition::EffectDefinition;
 use blam_sim::effects::particles::sim::ParticleWorld;
-use blam_sim::effects::surroundings::{LevelSurroundings, Surroundings};
+use blam_sim::effects::surroundings::Surroundings;
 use blam_sim::effects::weather_particle_systems::{TileLens, WeatherOcclusion, WeatherTile};
-use blam_sim::physics::collision_models::ObjectCollision;
 use blam_sim::render::camera_fx_settings::ExposureStops;
 use blam_sim::render::render_view::{View, view_frame_of};
 use blam_sim::scenario::scenario_zone_state::LoadedLevel;
 use blam_sim::sky_atm::atmosphere::setting_weights;
-use blam_sim::tag_files::Tags;
 use blam_tags::game::GameId;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 
@@ -21,7 +19,6 @@ use crate::effects::effect_feed::{
     DefinitionId, DrawSlot, EffectFeed, EffectRecords, EffectStage, EffectStageDraw, EffectView, EffectViewTerms,
     ParticleFog, RecordKind, stage_with_effects,
 };
-use crate::effects::effects::packed_storage;
 use crate::effects::particle_emitter_material::{ParticleMaterial, ParticleReads};
 use crate::effects::particle_system::ParticleSetFeed;
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
@@ -61,9 +58,7 @@ struct Snapshots {
 
 pub struct Halo3Weather {
     game: GameId,
-    tags: Tags,
     level: LoadedLevel,
-    around: Arc<dyn Surroundings>,
     effects: Vec<Option<Arc<EffectDefinition>>>,
     looks: HashMap<DefinitionId, u32>,
     materials: Vec<Arc<ParticleMaterial>>,
@@ -84,7 +79,7 @@ impl Halo3Weather {
         let build = cx.materials()?;
         let read = ParticleReads { depth: true, behind: false, fog: true };
         for effect in effects.iter().flatten() {
-            let population = ParticleWorld::weather(effect, cx.tags);
+            let population = ParticleWorld::weather(effect, game);
             for definition in population.definitions() {
                 needs_shelter |= definition.weather_occluded();
                 let look = &definition.look;
@@ -113,14 +108,12 @@ impl Halo3Weather {
         if looks.is_empty() {
             return Ok(None);
         }
-        let objects = Arc::new(ObjectCollision::new(cx.states.objects(), cx.states, cx.tags));
-        let around = Arc::new(LevelSurroundings::new(&level.level, level.collision.clone(), level.water.clone(), objects, level.lighter.points(), cx.tags));
-        if needs_shelter {
+        if needs_shelter && let Some(around) = cx.effects.surroundings() {
             // The first query builds the collision roof table. Do it while
             // loading, before a view can first encounter an occluded system.
             around.sheltered([0.0; 3]);
         }
-        Ok(Some(Self { game, tags: cx.tags.clone(), level: level.clone(), around, effects, looks, materials, snapshots: Mutex::default() }))
+        Ok(Some(Self { game, level: level.clone(), effects, looks, materials, snapshots: Mutex::default() }))
     }
 
     fn snapshot(&self, population: &Population, cx: &ViewContext<'_>, fog: &Halo3View, weight: f32) -> Option<Arc<EffectStage>> {
@@ -146,10 +139,10 @@ impl Halo3Weather {
         for corner in &mut records.corners {
             corner.color[3] *= weight;
         }
-        let (first_particle, storage) = packed_storage(&records.corners, &records.particles)?;
+        let (first_particle, detail_base, storage) = records.particle_storage()?;
         let mut draws = Vec::new();
         let mut indices = Vec::new();
-        for draw in records.draws {
+        for (ordinal, draw) in records.draws.iter().enumerate() {
             let Some(&instance) = instances.get(&draw.look) else { continue };
             let start = u32::try_from(indices.len()).ok()?;
             let end = draw.base.checked_add(draw.count)?;
@@ -157,7 +150,11 @@ impl Halo3Weather {
                 RecordKind::Corners => indices.extend(draw.base..end),
                 RecordKind::Particles => indices.extend(quad_indices(first_particle.checked_add(draw.base)?..first_particle.checked_add(end)?)),
             }
-            draws.push(EffectStageDraw::new(instance, start..u32::try_from(indices.len()).ok()?, draw.sort));
+            let submission = EffectStageDraw::new(instance, start..u32::try_from(indices.len()).ok()?, draw.sort);
+            draws.push(match records.particle_properties(ordinal) {
+                Some(properties) => submission.with_particle(properties, detail_base),
+                None => submission,
+            });
         }
         Some(Arc::new(EffectStage::new(draws, indices, storage, terms, &cx.input.view)))
     }
@@ -191,6 +188,7 @@ fn follow_camera(world: &mut ParticleWorld, view: &View, around: &dyn Surroundin
 
 impl FrameFeature<Halo3Game> for Halo3Weather {
     fn view(&self, cx: &ViewContext<'_>, state: &mut Halo3ViewState, out: &mut Halo3View) {
+        let Some(around) = cx.sim.effects.surroundings() else { return };
         let populations = &mut state.light.weather.gen3.populations;
         populations.resize_with(self.effects.len(), || None);
         let weights = setting_weights(&self.level, cx.input.view.position, cx.visible.and_then(|visible| visible.start));
@@ -210,20 +208,20 @@ impl FrameFeature<Halo3Game> for Halo3Weather {
             let Some(effect) = self.effects.get(row).and_then(Option::as_deref) else { continue };
             let population = populations[row].get_or_insert_with(|| {
                 let mut sim = SimWorld::default();
-                sim.effects.particles = ParticleWorld::weather(effect, &self.tags);
+                sim.effects.particles = ParticleWorld::weather(effect, self.game);
                 Population { sim, wall_time: cx.time, local_time: 0.0, active: false, snapshot: None }
             });
             let delta = cx.time - population.wall_time;
             if delta < 0.0 {
                 population.local_time = 0.0;
-                population.sim.effects.particles = ParticleWorld::weather(effect, &self.tags);
+                population.sim.effects.particles = ParticleWorld::weather(effect, self.game);
             } else if population.active {
                 population.local_time += delta;
             }
             population.active = true;
             population.wall_time = cx.time;
-            population.sim.effects.particles.step_weather(&cx.input.view, self.around.as_ref(), population.local_time);
-            follow_camera(&mut population.sim.effects.particles, &cx.input.view, self.around.as_ref());
+            population.sim.effects.particles.step_weather(&cx.input.view, around, population.local_time);
+            follow_camera(&mut population.sim.effects.particles, &cx.input.view, around);
             population.snapshot = self.snapshot(population, cx, out, weight);
             if let Some(stage) = &population.snapshot {
                 finished.push((weight, Arc::downgrade(stage)));
