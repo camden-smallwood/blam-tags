@@ -67,6 +67,11 @@ impl ModelRules for H2ModelRules {
             kind: if transparent { PartKind::Transparent } else { PartKind::Opaque },
             role: PartRole::Drawn,
         };
+        if self.place == Dx9Place::Sky {
+            let count = shader.levels.first().map_or(0, |level| level.layers[Dx9Layer::Transparent as usize].len());
+            let turns = u16::try_from(count).unwrap_or(u16::MAX);
+            return (0..turns).map(|turn| request(turn, false)).collect();
+        }
         // A turn gets its own material if any level of detail uses it.
         let turns = |transparent| {
             shader.levels.iter().flat_map(|level| {
@@ -76,9 +81,6 @@ impl ModelRules for H2ModelRules {
             }).max().map_or(0, |count| u16::try_from(count).unwrap_or(u16::MAX))
         };
         let transparent_turns = turns(true);
-        if self.place == Dx9Place::Sky {
-            return (0..transparent_turns).map(|turn| request(turn, false)).collect();
-        }
         let opaque_turns = turns(false);
         let mut requests = Vec::with_capacity(usize::from(opaque_turns) + usize::from(transparent_turns));
         if shader.opaque_layers() {

@@ -53,3 +53,21 @@ pub(crate) fn halo2_passes(level: &Halo2ShaderLevel, place: Dx9Place) -> Vec<Dx9
         level.layers[layer as usize].iter().map(move |pass| prepare::draw_pass(pass, layer, place))
     }).collect()
 }
+
+/// The sky submits layer 15 with culling and depth writes off. Its vertices
+/// are on the far plane, so the depth test only admits uncovered pixels.
+pub(crate) fn sky_passes(level: &Halo2ShaderLevel) -> Vec<Dx9DrawPass> {
+    use crate::render::views::render_player_view_halo2::entries::SKY;
+    use crate::render_methods::render_method_submit_dx9::{Dx9Compare, Dx9Cull};
+
+    let layer = Dx9Layer::Transparent;
+    level.layers[layer as usize].iter().map(|pass| {
+        let mut draw = prepare::draw_pass(pass, layer, Dx9Place::Sky);
+        draw.entry = SKY;
+        draw.cull = Dx9Cull::None;
+        draw.depth.compare = Some(Dx9Compare::LessOrEqual);
+        draw.depth.write = false;
+        draw.depth_bias = Default::default();
+        draw
+    }).collect()
+}

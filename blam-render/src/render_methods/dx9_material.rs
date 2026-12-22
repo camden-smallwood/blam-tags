@@ -51,7 +51,7 @@ use crate::render_methods::render_method_submit_dx9::{
     ALWAYS, DX9_REFLECTION_SCALE, Dx9Address, Dx9Compare, Dx9Cull, Dx9Depth, Dx9DepthBias, Dx9DrawPass, Dx9DrawTexture, Dx9Target, Dx9TextureSource,
 };
 use crate::render_methods::render_method_submit_halo1::{self as ce, halo1_passes};
-use crate::render_methods::render_method_submit_halo2::{FRAME_COPY_TARGET, TEXACCUM_TARGET, WATER_REFRACTION_TARGET, fill_template, halo2_passes, vertex_for};
+use crate::render_methods::render_method_submit_halo2::{FRAME_COPY_TARGET, TEXACCUM_TARGET, WATER_REFRACTION_TARGET, fill_template, halo2_passes, sky_passes, vertex_for};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dx9Place {
@@ -72,14 +72,13 @@ pub struct Dx9Part {
     pub layout: Option<VertexLayoutId>,
     pub classification: Option<u8>,
     pub plane: [f32; 3],
-    pub sky_movement: f32,
 }
 
 impl Default for Dx9Part {
     fn default() -> Self {
         Self {
             permutation: 0, turn: 0, light: LightKind::None, prt: PrtKind::None,
-            layout: None, classification: None, plane: [0.0; 3], sky_movement: 1.0,
+            layout: None, classification: None, plane: [0.0; 3],
         }
     }
 }
@@ -476,7 +475,10 @@ impl Dx9Material {
             }
             let vertex = vertex_kind(place, &part);
             match (&description.template, &mut description.request) {
-                (Some(template), PassRequest::Halo2 { vertex: stage, .. }) => *stage = vertex_for(template, place, vertex, part.classification),
+                (Some(template), PassRequest::Halo2 { vertex: stage, .. }) => {
+                    let selected = vertex_for(template, place, vertex, part.classification);
+                    *stage = if place == Dx9Place::Sky { selected.at_far_plane() } else { selected };
+                }
                 (_, PassRequest::Halo1 { vertex: stage, .. }) => *stage = stage.for_mesh(vertex != VertexKind::World),
                 _ => {}
             }
@@ -589,6 +591,9 @@ pub(super) fn descriptions(shader: &SurfaceShader, place: Dx9Place, part: &Dx9Pa
             }
             vec![(ALWAYS, passes)]
         }
+        SurfaceShader::Halo2(shader) if place == Dx9Place::Sky => {
+            vec![(ALWAYS, shader.levels.first().map_or_else(Vec::new, sky_passes))]
+        }
         SurfaceShader::Halo2(shader) => shader.levels.iter().enumerate().map(|(at, level)| {
             let below = shader.levels.get(at + 1).map_or(0.0, |next| next.max_pixels);
             let mut passes = halo2_passes(level, place);
@@ -612,14 +617,7 @@ pub(super) fn descriptions(shader: &SurfaceShader, place: Dx9Place, part: &Dx9Pa
                 continue;
             }
             pass.pixels = pixels.clone();
-            let entry = if place == Dx9Place::Sky && matches!(shader, SurfaceShader::Halo2(_)) {
-                pass.depth.compare = None;
-                pass.depth.write = false;
-                EntryName("h2 sky")
-            } else {
-                pass.entry
-            };
-            pass.entry = entry;
+            let entry = pass.entry;
             let slot = counts.iter().position(|(known, _)| *known == entry).unwrap_or_else(|| {
                 counts.push((entry, 0));
                 counts.len() - 1
@@ -1187,7 +1185,8 @@ struct Moment<'a> {
 
 impl<'a> Moment<'a> {
     fn new(material: &Dx9Material, draw: &'a DrawContext<'a>, reads_object: bool) -> Self {
-        let index = reads_object.then(|| draw.world.instance(draw.instance).object).flatten().filter(|index| index.at() < draw.world.objects.len());
+        let sky = material.place == Dx9Place::Sky && matches!(material.shader, SurfaceShader::Halo2(_));
+        let index = (reads_object && !sky).then(|| draw.world.instance(draw.instance).object).flatten().filter(|index| index.at() < draw.world.objects.len());
         let object = index.map(|index| draw.world.objects.row(index));
         let functions = index.map_or(FunctionsAt::EMPTY, |index| draw.world.objects.functions(index));
         let object_number = index.map(|index| index.0);
@@ -1477,18 +1476,13 @@ impl<'a> Moment<'a> {
             || self.draw.world.instance(self.draw.instance).transform,
             |object| object.transform,
         );
-        if material.place == Dx9Place::Sky {
-            if matches!(material.shader, SurfaceShader::Halo1(_)) {
-                let eye = self.draw.view.position;
-                let scale = 1.0 / 1024.0;
-                transform = IDENTITY_TRANSFORM.map(|value| value * scale);
-                for lane in 0..3 {
-                    transform[9 + lane] = eye[lane] * (1.0 - scale);
-                }
-            } else {
-                for lane in 0..3 {
-                    transform[9 + lane] += self.draw.view.position[lane] * material.part.sky_movement;
-                }
+        // Halo 2 places its sky in the stage's view, including the reflection.
+        if material.place == Dx9Place::Sky && matches!(material.shader, SurfaceShader::Halo1(_)) {
+            let eye = self.draw.view.position;
+            let scale = 1.0 / 1024.0;
+            transform = IDENTITY_TRANSFORM.map(|value| value * scale);
+            for lane in 0..3 {
+                transform[9 + lane] = eye[lane] * (1.0 - scale);
             }
         }
         transform

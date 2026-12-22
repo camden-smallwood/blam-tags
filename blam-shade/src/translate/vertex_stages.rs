@@ -90,6 +90,8 @@ pub enum Halo2Vertex {
     Translated(ShaderFile),
     /// `screen`, for vertices already in clip space.
     Screen,
+    /// An otherwise unchanged vertex stage drawn at the reversed far depth.
+    AtFarPlane(Box<Self>),
 }
 
 /// Where Halo 2's vertex shaders are.
@@ -413,6 +415,11 @@ impl Halo1Vertex {
 }
 
 impl Halo2Vertex {
+    /// Keep this stage's vertex program and output its position at far depth.
+    pub fn at_far_plane(self) -> Self {
+        Self::AtFarPlane(Box::new(self))
+    }
+
     /// The stage's GLSL, as [`Halo1Vertex::text`] gives it.
     pub fn text(&self, sources: &dyn ShaderSources) -> Result<String, ShaderFault> {
         match self.origin()? {
@@ -430,7 +437,9 @@ impl Halo2Vertex {
     /// plane.
     pub fn link_rules(&self) -> Dx9LinkRules {
         // A stage that has no text is never linked.
-        self.origin().map_or(Dx9LinkRules { kit_clip: true, vertex_bank: None, pin_far: false }, |origin| origin.link_rules())
+        let mut rules = self.origin().map_or(Dx9LinkRules { kit_clip: true, vertex_bank: None, pin_far: false }, |origin| origin.link_rules());
+        rules.pin_far |= matches!(self, Self::AtFarPlane(_));
+        rules
     }
 
     /// Whether the rows of `u_texture_rows` hold a map's scale and offset
@@ -461,6 +470,7 @@ impl Halo2Vertex {
             Self::Skinned => Origin::Ours(Stage::plain(Program::Default, Form::Skinned)),
             Self::Prt => Origin::Ours(Stage::plain(Program::Prt, Form::Skinned)),
             Self::Screen => Origin::Kit(tag(&format!("{HALO2_FOLDER}screen"), CLASSIFICATIONS[0].1)),
+            Self::AtFarPlane(vertex) => return vertex.origin(),
             Self::Decorator(path) => {
                 let (name, wanted) = path.strip_suffix(']').and_then(|open| open.split_once('[')).unwrap_or((path.as_str(), "world"));
                 let by_number = wanted.trim().parse::<usize>().ok().and_then(|index| CLASSIFICATIONS.get(index));

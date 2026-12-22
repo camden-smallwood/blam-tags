@@ -154,6 +154,33 @@ fn halo2_turns_stay_in_template_order_at_each_lod() {
 }
 
 #[test]
+fn halo2_sky_uses_only_layer_fifteen_even_when_the_shader_has_camouflage() {
+    use super::render_method_submit_dx9::{Dx9Compare, Dx9Cull};
+    use crate::render::views::render_player_view_halo2::entries::SKY;
+
+    let level = |max_pixels, sky: &str| {
+        let mut layers: [Box<[Dx9Pass]>; blam_sim::render::render_layers_dx9::DX9_LAYER_COUNT] = std::array::from_fn(|_| Box::default());
+        let pass = |path: &str| Dx9Pass { path: path.to_owned(), ..Dx9Pass::default() };
+        layers[Dx9Layer::ActiveCamo as usize] = Box::new([pass("camo")]);
+        layers[Dx9Layer::Transparent as usize] = Box::new([pass(sky)]);
+        Halo2ShaderLevel { max_pixels, layers }
+    };
+    let shader = SurfaceShader::Halo2(Arc::new(Halo2Shader {
+        template: TagKey::kit_file(StoreId::of(Path::new("dx9 material"), None, None), "test"),
+        lighting: H2ShaderLighting { specular_brightness: 1.0, ambient_bias: 0.0 },
+        levels: Box::new([level(f32::INFINITY, "sky"), level(48.0, "low")]),
+        flags: 0, group: 0, sort_layer: 0, available_layers: 1 << 15, missing: Box::default(),
+    }));
+    let passes = descriptions(&shader, Dx9Place::Sky, &Dx9Part::default());
+    let [(turn, pass)] = passes.as_slice() else { panic!("expected one sky pass, found {}", passes.len()) };
+    assert_eq!((*turn, pass.entry, pass.layer), (0, SKY, Dx9Layer::Transparent));
+    assert_eq!(pass.template.as_ref().unwrap().path, "sky");
+    assert!(pass.pixels.contains(&0.0) && pass.pixels.contains(&480.0));
+    assert_eq!(pass.cull, Dx9Cull::None);
+    assert_eq!(pass.depth, Dx9Depth { compare: Some(Dx9Compare::LessOrEqual), write: false });
+}
+
+#[test]
 fn halo2_studio_lights_keep_the_authored_diffuse_and_specular_passes() {
     use crate::render::views::render_player_view_halo2::entries;
 

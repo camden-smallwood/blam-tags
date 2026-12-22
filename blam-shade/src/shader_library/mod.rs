@@ -521,7 +521,7 @@ impl PassRequest {
                 Halo2Vertex::Translated(
                     ShaderFile::Tag { name: file, .. } | ShaderFile::Kit(file) | ShaderFile::Include(file) | ShaderFile::Embedded { file, .. },
                 ) => drawn_by_vertices_of(file),
-                Halo2Vertex::World | Halo2Vertex::Rigid | Halo2Vertex::Skinned | Halo2Vertex::Prt | Halo2Vertex::Decorator(_) => {
+                Halo2Vertex::World | Halo2Vertex::Rigid | Halo2Vertex::Skinned | Halo2Vertex::Prt | Halo2Vertex::Decorator(_) | Halo2Vertex::AtFarPlane(_) => {
                     PassScope::Surface
                 }
             },
