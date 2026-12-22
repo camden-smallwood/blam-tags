@@ -697,6 +697,7 @@ fn a_pending_full_screen_pass_with_a_shorter_lut_holds_the_picture() {
     assert!(matches!(state, FrameState::Waiting(Pending { pipelines: 1, textures: 0, meshes: 0 })), "the first request is always pending");
     assert!(stats.picture_held && stats.errors.is_empty(), "{stats:?}");
     assert_eq!((stats.waiting_screens, stats.passes), (1, 0));
+    assert_eq!(stats.waiting_stage.map(|(stage, _)| stage), Some(StageId::Composite));
     assert_eq!(pixel(&pane.picture(gpu), CENTER), bytes(RED));
 
     host.draw_one(&mut pane, &green);

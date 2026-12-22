@@ -750,6 +750,9 @@ fn prepare_stages(
         let screen = match screens.prepare(prepare, index as u16, uploads, caches, &mut pending) {
             Ok(screen) => {
                 stats.waiting_screens += u32::from(screen.is_none());
+                if screen.is_none() {
+                    stats.waiting_stage.get_or_insert((stage.id, "screen pass"));
+                }
                 screen
             }
             Err(CreateError::Invalid(why)) => {
@@ -778,7 +781,7 @@ fn count(stats: &mut FrameStats, plan: &FramePlan, prepared: &PreparedDraws, pen
         stats.pipelines_failed = left_out;
     } else {
         stats.draws_waiting = left_out;
-        stats.waiting_stage = prepared.waiting_stage;
+        stats.waiting_stage = prepared.waiting_stage.or(stats.waiting_stage);
     }
     stats.waiting_pipelines = pending.pipelines;
     stats.waiting_textures = pending.textures;
