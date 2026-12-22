@@ -1,7 +1,6 @@
 //! Halo CE's effect decals on the level clock (CE-FX-AUDIT): the decals the
-//! effect scenery's `decal` parts make as they run (`decal_new` with `a5` 0,
-//! MCC tag_test `0x5209D0`, made inline from the effects' own random by the
-//! sets' [`CeDecalMaker`](blam_sim::effects::effects_halo1::CeDecalMaker)),
+//! effects' `decal` parts make as they run (`decal_new` with `a5` 0,
+//! MCC tag_test `0x5209D0`),
 //! each aged and faded as `decals_update` (`0x523D10`) does and dropped
 //! past its lifetime, drawn as the structure's decal batches are
 //! ([`crate::effects::decals_halo1`]: `decal.vsh` + `decal_shader.psh`, by blend function,
@@ -12,51 +11,13 @@
 //! triangles from a storage buffer by vertex index), one per batch key any
 //! of the level's effect decal definitions can make.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use blam_sim::structures::structure_runtime_decals_halo1::{CeDecalCache, Halo1DecalInputs, Halo1DecalMesh, MOST_DECALS, live_decal_alpha};
-use blam_sim::visibility::hidden_objects::HiddenObjects;
-
-use crate::effects::decals_halo1::decal_alpha_reference;
-use crate::effects::decals_halo1::decal_branch;
-use crate::effects::decals_halo1::decal_entry;
-use crate::effects::decals_halo1::decal_layer_state;
-use crate::render::views::render_player_view_halo1::level_view::CeLevelView;
-use crate::render_methods::render_method_submit_halo1::materials::image_texture;
-use crate::render_methods::render_method_submit_halo1::materials::solid;
-use crate::render::render_structure_halo1::CeStructureBuilder;
-use blam_sim::bitmaps::bitmap_images::Image;
-use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use crate::rasterizer::rasterizer_shader_definitions::StageSource;
-use crate::effects::effects::placeholder_mesh;
-use crate::effects::effect_scenery_halo1::CeScenerySet;
-use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
-use crate::rasterizer::Filter;
-use crate::rasterizer::SamplerState;
-use crate::rasterizer::ShaderId;
-use blam_tags::math::real_math::Aabb;
-use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
-use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render_methods::render_method_submit::DrawContext;
-use crate::render::render_instance::DrawableTags;
-use crate::render_methods::render_method_submit::EntryName;
-use blam_sim::visibility::visibility_collection::FadeRange;
-use crate::render::render_instance::Instance;
-use crate::render::render_instance::InstanceLighting;
-use crate::render_methods::render_method_submit::MaterialEntry;
-use crate::render_methods::render_method_submit::MaterialId;
-use crate::render_methods::render_method_submit::MaterialPasses;
-use crate::render::render_mesh::MeshEntry;
-use crate::render::render_mesh::MeshId;
-use crate::render::render_mesh::PartKind;
-use crate::render_methods::render_method_submit::PassRef;
-use crate::render::render_instance::PickId;
-use crate::render::render_scene::Scene;
-use crate::render_methods::render_method_submit::StorageData;
-use crate::render_methods::render_method_submit::VertexKind;
-use blam_shade::interface::TextureKind as InterfaceTextureKind;
-use blam_tags::bitmap::SamplerKind;
+use blam_sim::effects::effect_world::DecalRequest;
+use blam_sim::scenario::scenario_zone_state::LoadedLevel;
+use blam_sim::structures::structure_bsp_constants::ClusterReference;
+use blam_sim::structures::structure_runtime_decals_halo1::{CeDecalCache, Halo1DecalInputs, Halo1DecalMesh, MOST_DECALS, halo1_decal_new_from_effect, live_decal_alpha};
 
 /// Floats of one decal vertex record: position (w 1), colour (RGBA), uv.
 pub const LIVE_DECAL_FLOATS: usize = 12;
@@ -83,7 +44,7 @@ struct Draw {
     branch: vec4<f32>,
     reference: vec4<f32>,
 };
-@group(0) @binding(0) var<uniform> draw: Draw;
+@group(3) @binding(3) var<uniform> draw: Draw;
 @group(1) @binding(0) var map: texture_2d<f32>;
 @group(1) @binding(1) var map_sampler: sampler;
 
@@ -101,21 +62,31 @@ struct VsOut {
 };
 
 @vertex
-fn vs_decal(@location(0) unused: f32, @builtin(vertex_index) index: u32) -> VsOut {
-    var out: VsOut;
-    out.position = vec4<f32>(0.0, 0.0, 0.0, 1.0) + vec4<f32>(unused * 0.0);
+fn vs_decal(@builtin(vertex_index) index: u32) -> VsOut {
     if (index >= arrayLength(&records)) {
+        var out: VsOut;
+        out.position = vec4<f32>(0.0, 0.0, -2.0, 1.0);
         return out;
     }
     let r = records[index];
-    var p = draw.view_proj * vec4<f32>(r.position.xyz, 1.0);
+    return placed(r.position.xyz, r.color, r.uv.xy);
+}
+
+@vertex
+fn vs_placed(@location(0) position: vec3<f32>, @location(7) color: vec4<f32>, @location(2) uv: vec2<f32>) -> VsOut {
+    return placed(position, color, uv);
+}
+
+fn placed(position: vec3<f32>, color: vec4<f32>, uv: vec2<f32>) -> VsOut {
+    var out: VsOut;
+    var p = draw.view_proj * vec4<f32>(position, 1.0);
     if (draw.params.x > 0.5) {
         p.z = (p.z + p.w) * 0.5;
     }
     p.y = -p.y;
     out.position = p;
-    out.uv = r.uv.xy;
-    out.color = r.color;
+    out.uv = uv;
+    out.color = color;
     return out;
 }
 
@@ -151,10 +122,6 @@ fn fs_decal(i: VsOut) -> @location(0) vec4<f32> {
     return res;
 }
 "#;
-
-fn stage(entry: &str) -> ShaderStage {
-    ShaderStage { label: "ce live decal", source: StageSource::Wgsl(Arc::from(LIVE_DECAL_WGSL)), entry: entry.to_owned() }
-}
 
 /// What a decal batch is keyed by (`rasterizer_decals_batch_add_decal`:
 /// blend function, map and image; the layer picks the stage).
@@ -202,50 +169,16 @@ pub struct CeLiveDecals {
     /// The level's decal vertex cache and `decals` array, which the sets'
     /// decal makers allocate from as they run.
     cache: Arc<CeDecalCache>,
-    hidden: HiddenObjects,
-}
-
-/// One batch's records at the last step.
-#[derive(Debug)]
-struct LiveBatch {
-    data: StorageData,
-    /// Each decal in it: the object whose effect made it, and the byte its
-    /// records end at.
-    decals: Vec<(Option<u32>, usize)>,
-}
-
-impl LiveBatch {
-    fn empty() -> Self {
-        Self { data: StorageData::new(Arc::from(Vec::new())), decals: Vec::new() }
-    }
-
-    /// The records without those of the objects in `hidden`.
-    fn shown(&self, hidden: &HashSet<u32>) -> StorageData {
-        let gone = |object: &Option<u32>| object.is_some_and(|object| hidden.contains(&object));
-        if !self.decals.iter().any(|(object, _)| gone(object)) {
-            return self.data.clone();
-        }
-        let mut kept = Vec::new();
-        let mut start = 0;
-        for (object, end) in &self.decals {
-            if !gone(object) {
-                kept.extend_from_slice(&self.data.bytes[start..*end]);
-            }
-            start = *end;
-        }
-        StorageData::new(Arc::from(kept))
-    }
 }
 
 #[derive(Debug, Default)]
 struct LiveState {
-    batches: Vec<LiveBatch>,
-    /// Decals standing at the last step, and those past their lifetime or
-    /// beyond the pool.
-    standing: usize,
-    gone: usize,
-    /// Meshes whose batch no key covers.
-    unkeyed: usize,
+    batches: Vec<Vec<u8>>,
+    meshes: Vec<(f64, Halo1DecalMesh)>,
+    last_time: Option<f64>,
+    /// The cluster lists, newest first. Their byte spans address the batches
+    /// without regrouping an A/B/A sequence into A/A/B.
+    order: HashMap<ClusterReference, Vec<(usize, std::ops::Range<usize>)>>,
 }
 
 impl CeLiveDecals {
@@ -255,19 +188,8 @@ impl CeLiveDecals {
         let all: Vec<LiveDecalCell> = keys.into_iter().map(|key| (key, None)).chain(cells.into_iter().map(|(key, cell)| (key, Some(cell)))).collect();
         let count = all.len();
         let keys = all.into_iter().enumerate().map(|(at, key)| (key, at)).collect();
-        let batches = (0..count).map(|_| LiveBatch::empty()).collect();
-        Self { keys, state: Mutex::new(LiveState { batches, ..LiveState::default() }), cache, hidden: HiddenObjects::default() }
-    }
-
-    /// Leave out the decals of the objects `hidden` holds, as it stands at
-    /// each draw.
-    pub fn follow(&mut self, hidden: &HiddenObjects) {
-        self.hidden = hidden.clone();
-    }
-
-    /// The cache it shares with the sets' decal makers.
-    pub fn cache(&self) -> &Arc<CeDecalCache> {
-        &self.cache
+        let batches = vec![Vec::new(); count];
+        Self { keys, state: Mutex::new(LiveState { batches, ..LiveState::default() }), cache }
     }
 
     pub fn keys(&self) -> Vec<(LiveDecalCell, usize)> {
@@ -276,255 +198,111 @@ impl CeLiveDecals {
         keys
     }
 
-    /// The decals the sets' effects have made, as they stand at each set's
-    /// time, each faded by its age: one past its lifetime is let go
-    /// (`decals_update` frees its pages and datum), one the cache evicted is
-    /// gone. A batch draws its decals newest first, as a cluster's list
-    /// holds them (`decal_reinsert` `0x523220` puts a new decal at the
-    /// head).
-    pub fn advance(&self, sets: &[CeScenerySet]) {
-        self.cache.step();
-        // Each batch's records and decals, as `LiveBatch` holds them.
-        let mut records: Vec<Vec<u8>> = vec![Vec::new(); self.keys.len()];
-        let mut decals: Vec<Vec<(Option<u32>, usize)>> = vec![Vec::new(); self.keys.len()];
-        let (mut standing, mut gone, mut unkeyed) = (0usize, 0usize, 0usize);
-        // Newest first: by the request's clock time, the latest first.
-        let mut made: Vec<(f32, f32, Option<u32>, &Halo1DecalMesh)> = Vec::new();
-        for set in sets {
-            for request in set.effects.decal_requests() {
-                let Some(meshes) = &request.made else { continue };
-                let born = set.effects.time_of_tick(request.tick);
-                let age = set.time() - born;
-                made.extend(meshes.iter().map(|mesh| (born, age, set.object, mesh)));
-            }
-        }
-        made.sort_by(|a, b| b.0.total_cmp(&a.0));
-        {
-            for &(_, age, object, mesh) in &made {
-                    let alive = mesh.cache_id.is_none_or(|id| self.cache.alive(id));
-                    let alpha = if alive { live_decal_alpha((mesh.lifetime, mesh.decay, mesh.intensity), age) } else { None };
-                    let Some(alpha) = alpha else {
-                        if let Some(id) = mesh.cache_id {
-                            self.cache.free(id);
-                        }
-                        gone += 1;
-                        continue;
-                    };
-                    if mesh.cache_id.is_none() && standing >= MOST_DECALS {
-                        gone += 1;
-                        continue;
-                    }
-                    // Its cluster's batch (`rasterizer_decals_draw`: a
-                    // cluster's decals draw when the cluster does), else
-                    // the key's batch of no cluster.
-                    let key = LiveDecalKey::of(mesh);
-                    let cell = (key.clone(), Some((mesh.bsp, mesh.cluster)));
-                    let Some(&at) = self.keys.get(&cell).or_else(|| self.keys.get(&(key, None))) else {
-                        unkeyed += 1;
-                        continue;
-                    };
-                    standing += 1;
-                    // `decal_color`'s `(a, r, g, b)` bytes as RGBA, the alpha faded.
-                    let [_, r, g, b] = mesh.color;
-                    let color = [r, g, b, alpha].map(|byte| f32::from(byte) / 255.0);
-                    let out = &mut records[at];
-                    if out.len() / (LIVE_DECAL_FLOATS * 4) + mesh.indices.len() > self.capacity(at) as usize {
-                        continue;
-                    }
-                    for &index in &mesh.indices {
-                        let Some(v) = mesh.vertices.get(index as usize) else { continue };
-                        let place = [v.position[0], v.position[1], v.position[2], 1.0];
-                        let uv = [v.texcoord[0], v.texcoord[1], 0.0, 0.0];
-                        out.extend([place, color, uv].iter().flatten().flat_map(|v| v.to_le_bytes()));
-                    }
-                    decals[at].push((object, out.len()));
-            }
-        }
+    /// Drain requests once. Expired or evicted geometry never makes another draw.
+    pub(super) fn advance_requests(&self, level: &LoadedLevel, inputs: &Halo1DecalInputs, requests: Vec<DecalRequest>, time: f64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.batches = records.into_iter().zip(decals).map(|(bytes, decals)| LiveBatch { data: StorageData::new(Arc::from(bytes)), decals }).collect();
-        state.standing = standing;
-        state.gone = gone;
-        state.unkeyed = unkeyed;
+        if state.last_time.is_some_and(|previous| time < previous) {
+            self.cache.reset();
+            state.meshes.clear();
+        }
+        state.last_time = Some(time);
+        self.cache.step();
+        for request in requests {
+            let Some(bsp) = request.bsp.or_else(|| level.cluster_at(request.origin).map(|cluster| cluster.bsp)) else { continue };
+            let mut cache = self.cache.as_ref();
+            let mut seed = request.seed;
+            let meshes = halo1_decal_new_from_effect(&level.level, bsp, inputs, &request.decal, request.origin, request.direction, request.scale, &mut seed, &mut cache);
+            if let Ok(meshes) = meshes {
+                state.meshes.extend(meshes.into_iter().map(|mesh| (request.time, mesh)));
+            }
+        }
+        state.meshes.retain(|(born, mesh)| {
+            let alive = mesh.cache_id.is_none_or(|id| self.cache.alive(id));
+            let age = (time - born) as f32;
+            if alive && live_decal_alpha((mesh.lifetime, mesh.decay, mesh.intensity), age).is_some() {
+                return true;
+            }
+            if let Some(id) = mesh.cache_id {
+                self.cache.free(id);
+            }
+            false
+        });
+        let mut records: Vec<Vec<u8>> = vec![Vec::new(); self.keys.len()];
+        let mut order: HashMap<_, Vec<_>> = HashMap::new();
+        let mut standing = 0;
+        state.meshes.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        for (born, mesh) in state.meshes.iter().rev() {
+            if mesh.cache_id.is_none() && standing >= MOST_DECALS {
+                continue;
+            }
+            let Some(alpha) = live_decal_alpha((mesh.lifetime, mesh.decay, mesh.intensity), (time - born) as f32) else { continue };
+            let key = LiveDecalKey::of(mesh);
+            let cell = (key.clone(), Some((mesh.bsp, mesh.cluster)));
+            let Some(&at) = self.keys.get(&cell).or_else(|| self.keys.get(&(key, None))) else {
+                continue;
+            };
+            let out = &mut records[at];
+            if out.len() / (LIVE_DECAL_FLOATS * 4) + mesh.indices.len() > self.capacity(at) as usize {
+                continue;
+            }
+            let [_, r, g, b] = mesh.color;
+            let color = [r, g, b, alpha].map(|byte| f32::from(byte) / 255.0);
+            let start = out.len();
+            for triangle in mesh.indices.as_chunks::<3>().0 {
+                if triangle.iter().any(|&index| index as usize >= mesh.vertices.len()) {
+                    continue;
+                }
+                for &index in triangle {
+                    let v = &mesh.vertices[index as usize];
+                    let place = [v.position[0], v.position[1], v.position[2], 1.0];
+                    let uv = [v.texcoord[0], v.texcoord[1], 0.0, 0.0];
+                    out.extend([place, color, uv].into_iter().flatten().flat_map(f32::to_le_bytes));
+                }
+            }
+            standing += 1;
+            let cluster = ClusterReference { bsp: mesh.bsp, cluster: mesh.cluster };
+            if start != out.len() {
+                order.entry(cluster).or_default().push((at, start..out.len()));
+            }
+        }
+        state.batches = records;
+        state.order = order;
+    }
+
+    pub(super) fn in_cluster(&self, cluster: ClusterReference, mut append: impl FnMut(usize, &[u8])) {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(order) = state.order.get(&cluster) {
+            self.cache.touch(Some((cluster.bsp, cluster.cluster)));
+            self.cache.touch(None);
+            for (key, range) in order {
+                append(*key, &state.batches[*key][range.clone()]);
+            }
+        }
     }
 
     /// How many corners batch `at` draws at most.
-    fn capacity(&self, at: usize) -> u32 {
+    pub(super) fn capacity(&self, at: usize) -> u32 {
         let clustered = self.keys.iter().any(|((_, cell), &slot)| slot == at && cell.is_some());
         if clustered { CLUSTER_BATCH_CORNERS } else { BATCH_CORNERS }
     }
 
-    /// The (key, cluster) cells the decals `sets` hold stand in.
-    pub fn cells_of(sets: &[CeScenerySet]) -> Vec<(LiveDecalKey, (u8, u16))> {
-        let mut out: Vec<(LiveDecalKey, (u8, u16))> = Vec::new();
-        for set in sets {
-            for request in set.effects.decal_requests() {
-                for mesh in request.made.iter().flat_map(|made| made.iter()) {
-                    let cell = (LiveDecalKey::of(mesh), (mesh.bsp, mesh.cluster));
-                    if !out.contains(&cell) {
-                        out.push(cell);
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// The records of batch `at`, without a hidden object's.
-    pub fn records(&self, at: usize) -> StorageData {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match state.batches.get(at) {
-            Some(batch) => batch.shown(&self.hidden.current_created()),
-            None => StorageData::new(Arc::from(Vec::new())),
-        }
-    }
-
-    /// Decals standing, gone (past their lifetime or the pool) and unkeyed at the last step.
-    pub fn counts(&self) -> (usize, usize, usize) {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        (state.standing, state.gone, state.unkeyed)
-    }
-}
-
-/// One batch of live decals: its layer's stage, blend and image.
-pub struct CeLiveDecalBatch {
-    entry: EntryName,
-    layer: u8,
-    blend_function: u8,
-    image: Option<Arc<Image>>,
-    live: Arc<CeLiveDecals>,
-    at: usize,
-    /// The cluster it draws with (none: a key's batch of no cluster).
-    cell: Option<(u8, u16)>,
-    view: Option<Arc<CeLevelView>>,
-    vertex: ShaderStage,
-    fragment: ShaderStage,
-}
-
-impl std::fmt::Debug for CeLiveDecalBatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CeLiveDecalBatch").field("entry", &self.entry).field("layer", &self.layer).field("at", &self.at).finish()
-    }
-}
-
-impl MaterialPasses for CeLiveDecalBatch {
-    fn corner_stride(&self, _: EntryName) -> Option<usize> {
-        Some(LIVE_DECAL_FLOATS * 4)
-    }
-
-    fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
-        (entry == self.entry).then(|| PassRef {
-            vertex: self.vertex.id(),
-            fragment: Some(self.fragment.id()),
-            layout: placeholder_layout().id(),
-            interface: None,
-            state: decal_layer_state(self.blend_function, self.layer),
-        })
-    }
-
-    fn draw_textures(&self, entry: EntryName, _draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
-        if entry != self.entry {
-            return Vec::new();
-        }
-        let sampler = SamplerState { address: [wgpu::AddressMode::ClampToEdge; 3], filter: Filter::Trilinear, anisotropy: 1, border: None, lod: [None; 2] };
-        vec![match &self.image {
-            Some(image) => MaterialTexture { sampler, ..image_texture(image) },
-            None => solid(InterfaceTextureKind::D2, None),
-        }]
-    }
-
-    fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
-        if entry != self.entry {
-            return Vec::new();
-        }
-        let density = self.view.as_ref().map_or(0.0, |view| view.fog(draw.view).atmospheric_density);
-        decal_branch(self.blend_function).into_iter().chain([decal_alpha_reference(self.layer, density), 0.0, 0.0, 0.0]).flat_map(f32::to_le_bytes).collect()
-    }
-
-    /// The batch's records; none gets one zero record (the binding needs
-    /// one; its corners make no triangle).
-    fn draw_storage(&self, entry: EntryName, _draw: &DrawContext<'_>) -> Vec<StorageData> {
-        if entry != self.entry {
-            return Vec::new();
-        }
-        // Drawn: its decals are the cache's most recently used
-        // (`lruv_block_touch` as the cluster's decals draw).
-        self.live.cache.touch(self.cell);
-        let records = self.live.records(self.at);
-        if records.bytes.len() >= LIVE_DECAL_FLOATS * 4 {
-            return vec![records];
-        }
-        vec![StorageData::new(Arc::from(vec![0u8; LIVE_DECAL_FLOATS * 4]))]
-    }
-
-    fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        [&self.vertex, &self.fragment].into_iter().find(|stage| stage.id() == id).cloned()
-    }
-}
-
-/// `live`'s batches into `scene`, each a storage-fed part over `bounds`
-/// drawn in its layer's stage as a [`DrawableTags::DECAL`] instance of its
-/// cluster, so a cluster's decals draw when the cluster does, as the
-/// structure's decals do (`rasterizer_decals_draw`, per rendered cluster);
-/// a key's batch of no cluster takes decals of clusters no probe found.
-/// The instances added.
-pub fn ce_place_live_decals(builder: &mut CeStructureBuilder, live: &Arc<CeLiveDecals>, scene: &mut Scene, bounds: Aabb, mut pick: impl FnMut(u32) -> PickId) -> std::ops::Range<u32> {
-    let first = scene.instances.len() as u32;
-    for ((key, cell), at) in live.keys() {
-        let image = key.map.as_ref().and_then(|map| builder.image(map, SamplerKind::Texture2D, key.bitmap_index));
-        let material = Arc::new(CeLiveDecalBatch {
-            entry: decal_entry(key.layer),
-            layer: key.layer,
-            blend_function: key.blend_function,
-            image,
-            live: Arc::clone(live),
-            at,
-            cell,
-            view: builder.fog.clone(),
-            vertex: stage("vs_decal"),
-            fragment: stage("fs_decal"),
-        });
-        let id = MaterialId(scene.materials.len() as u32);
-        scene.materials.push(MaterialEntry { passes: material });
-        let center = std::array::from_fn(|k| (bounds.min[k] + bounds.max[k]) * 0.5);
-        let mut desc = placeholder_mesh(live.capacity(at), id, center, bounds);
-        for part in &mut desc.parts {
-            part.kind = PartKind::Opaque;
-            part.sort = None;
-        }
-        let mesh = MeshId(scene.meshes.len() as u32);
-        scene.meshes.push(MeshEntry { desc });
-        let index = scene.instances.len() as u32;
-        scene.instances.push(Instance {
-            mesh,
-            transform: IDENTITY_TRANSFORM,
-            lighting: InstanceLighting::None,
-            cubemap: None,
-            fade: FadeRange::default(),
-            cluster: cell,
-            tags: DrawableTags::DECAL,
-            pick: pick(index - first),
-        });
-    }
-    first..scene.instances.len() as u32
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use crate::render::render_visibility_publish::HidingProbe;
 
-    /// A batch of three decals, by one record byte or two each: of no
-    /// object (which always draws), of object 0 and of object 1.
-    pub(crate) fn hiding_probe(hidden: &HiddenObjects) -> HidingProbe {
-        const NO_OBJECT: u8 = 9;
-        let data = StorageData::new(Arc::from(vec![NO_OBJECT, NO_OBJECT, 0, 1, 1]));
-        let batch = LiveBatch { data, decals: vec![(None, 2), (Some(0), 3), (Some(1), 5)] };
-        let state = Mutex::new(LiveState { batches: vec![batch], ..LiveState::default() });
-        let live = CeLiveDecals { keys: HashMap::new(), state, cache: Arc::default(), hidden: hidden.clone() };
-        HidingProbe::new("decals of effects", move |_| {
-            let records = live.records(0);
-            let objects = records.bytes.strip_prefix(&[NO_OBJECT; 2]).expect("no object's decal stays");
-            objects.iter().map(|&object| u32::from(object)).collect()
-        })
+    #[test]
+    fn revisiting_a_material_does_not_reorder_a_cluster_list() {
+        let cell = |cluster| ClusterReference { bsp: 0, cluster };
+        let state = LiveState {
+            batches: vec![vec![3, 1], vec![2, 0]],
+            order: HashMap::from([(cell(0), vec![(0, 0..1), (1, 0..1), (0, 1..2)]), (cell(1), vec![(1, 1..2)])]),
+            ..LiveState::default()
+        };
+        let live = CeLiveDecals { state: Mutex::new(state), ..CeLiveDecals::default() };
+        let mut shown = Vec::new();
+        live.in_cluster(cell(0), |key, bytes| shown.push((key, bytes[0])));
+        assert_eq!(shown, [(0, 3), (1, 2), (0, 1)]);
     }
 }

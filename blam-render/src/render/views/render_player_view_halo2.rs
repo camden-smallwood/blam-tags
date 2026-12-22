@@ -85,8 +85,7 @@ use crate::render::views::render_plain_frame::plain_level_frame;
 use crate::render::views::render_view_frame::{ExposureValue, GameView, GameViewState};
 use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialTexture};
 
-/// What the level's own stages and those of its objects select. Decorators
-/// bring their own stages.
+/// What the level's own solid stages and those of its objects select.
 const WORLD: DrawableTags = STRUCTURE.union(DrawableTags::OBJECT);
 const STRUCTURE: DrawableTags = DrawableTags::STRUCTURE.union(DrawableTags::INSTANCE);
 
@@ -533,7 +532,8 @@ impl Halo2Frame {
         // Particles are nodes of the same list (`0x815E80`), so they sort with
         // the glass around them. They have a layer of their own in the menu.
         let transparents = warm || cx.input.layers.shown(Layer::Transparents);
-        let tags = if transparents { WORLD.union(DrawableTags::PARTICLES) } else { DrawableTags::PARTICLES };
+        let decorators = warm || cx.input.layers.shown(Layer::Decorators);
+        let tags = transparent_tags(transparents, decorators);
         let list = draw(entries::TRANSPARENT, tags, PassFilter::Transparent);
         let groups = shown.holograms.iter().filter(|_| transparents).map(|(object, slots)| {
             let reader = self.surfaces.group_reads(cx, slots);
@@ -659,6 +659,15 @@ impl GameFrame for Halo2Frame {
             // picture's (`0x801C70` to `0x801C91`, used by `0x80C8A0`).
             fog_walk_limit(here)
         });
+        // The decorator cells belong to their authored cluster. Keep this
+        // admission in the visible set shared by opaque and transparent draws.
+        let clusters = &visible.clusters;
+        visible.set.instances.retain(|&(slot, _)| {
+            let row = cx.world.instance(slot);
+            !row.tags.intersects(DrawableTags::DECORATOR) || row.cluster.is_none_or(|(bsp, cluster)| {
+                clusters.contains(&ClusterReference { bsp, cluster })
+            })
+        });
         if let Some(skies) = &self.skies {
             let fog = fog.unwrap_or_else(|| self.fog(view, visible.start));
             let sky = Self::sky(&fog, visible.outside);
@@ -753,6 +762,17 @@ impl GameFrame for Halo2Frame {
 }
 
 // ---------------------------------------------------------- stages in general
+
+fn transparent_tags(world: bool, decorators: bool) -> DrawableTags {
+    let mut tags = DrawableTags::PARTICLES;
+    if world {
+        tags = tags.union(WORLD);
+    }
+    if decorators {
+        tags = tags.union(DrawableTags::DECORATOR);
+    }
+    tags
+}
 
 fn on_picture() -> TargetSet {
     TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() }
@@ -1444,6 +1464,15 @@ mod tests {
 
     fn close(a: [f32; 3], b: [f32; 3]) -> bool {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3)
+    }
+
+    #[test]
+    fn transparent_queue_respects_the_independent_decorator_switch() {
+        let particles = DrawableTags::PARTICLES;
+        assert_eq!(transparent_tags(false, false), particles);
+        assert_eq!(transparent_tags(false, true), particles.union(DrawableTags::DECORATOR));
+        assert_eq!(transparent_tags(true, false), particles.union(WORLD));
+        assert_eq!(transparent_tags(true, true), particles.union(WORLD).union(DrawableTags::DECORATOR));
     }
 
     /// The clear color goes through bytes, cut and not rounded, and its alpha is

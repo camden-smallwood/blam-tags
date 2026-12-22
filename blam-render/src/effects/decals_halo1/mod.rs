@@ -26,14 +26,28 @@ use std::sync::Arc;
 
 use blam_sim::structures::structure_runtime_decals_halo1::Halo1DecalMesh;
 
-use crate::render::views::render_player_view_halo1::level_view::CeLevelView;
-use crate::render_methods::render_method_submit_halo1::materials::image_texture;
-use crate::render_methods::render_method_submit_halo1::materials::put_register;
-use crate::render_methods::render_method_submit_halo1::materials::solid;
-use crate::render::render_structure_halo1::CeLinkedPass;
-use crate::render::render_structure_halo1::CeStructureBuilder;
-use crate::render::render_structure_halo1::put_view;
-use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
+use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::effects::effect_feed::{EffectStage, EffectStageDraw, EffectViewTerms};
+use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
+use crate::render::render_frame_ids::StageId;
+use crate::render::render_frame_slots::Halo1Slot;
+use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, StepContext};
+use crate::render::render_instance::{PartChoice, pick_kind};
+use crate::render::render_layer_filter::Layer;
+use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_stages::{DrawOrder, DrawStage, PassFilter, Select, StageDesc, StageView, TargetRef, TargetSet};
+use crate::render::render_visibility::VisibleSet;
+use crate::render::render_world::SimWorld;
+use crate::render::views::game_views::Halo1Game;
+use crate::render_methods::material_build::MaterialBuild;
+use crate::render_methods::render_method_submit::{EntryFacts, ObjectRows, Pass, PassRows, Sharing, StorageData, ViewVariant, next_revision};
+use blam_shade::engine_constants::ConstantFamily;
+use blam_shade::interface::{BlockLifetime, TextureKind};
+use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage};
+use blam_sim::structures::structure_bsp_constants::ClusterReference;
+use blam_sim::structures::structure_runtime_decals_halo1::{CeDecalCache, Halo1DecalInputs, halo1_decal_inputs_add};
+use blam_tags::render_geometry::{IndexRange, VertexRange};
+use blam_shade::stage::ShaderStage;
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CompareKey;
 use crate::rasterizer::rasterizer_states::DepthBiasKey;
@@ -41,7 +55,6 @@ use crate::rasterizer::rasterizer_states::StencilKey;
 use crate::rasterizer::Filter;
 use crate::rasterizer::PassState;
 use crate::rasterizer::SamplerState;
-use crate::rasterizer::ShaderId;
 use blam_tags::math::real_math::Aabb;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use crate::render_methods::render_method_submit::MaterialTexture;
@@ -55,19 +68,12 @@ use blam_sim::visibility::visibility_collection::FadeRange;
 use crate::render::render_instance::Instance;
 use crate::render::render_instance::InstanceLighting;
 use crate::render_methods::render_method_submit::MaterialEntry;
-use crate::render_methods::render_method_submit::MaterialId;
 use crate::render_methods::render_method_submit::MaterialPasses;
 use crate::render::render_mesh::MeshDesc;
-use crate::render::render_mesh::MeshEntry;
-use crate::render::render_mesh::MeshId;
 use crate::render::render_mesh::MeshPart;
-use crate::render::render_mesh::PartKind;
 use crate::render_methods::render_method_submit::PassRef;
 use crate::render::render_instance::PickId;
-use crate::render::render_scene::Scene;
 use crate::render_methods::render_method_submit::VertexKind;
-use blam_shade::interface::TextureKind as InterfaceTextureKind;
-use blam_tags::bitmap::SamplerKind;
 
 /// Decal layers light (2) and alpha-tested (3): before the diffuse texture
 /// pass (pass 9).
@@ -76,9 +82,6 @@ pub const DECAL_EARLY: EntryName = EntryName("ce decals light, alpha-tested");
 pub const DECAL_LATE: EntryName = EntryName("ce decals primary, secondary");
 /// Decal layer water (4): after the water groups (pass 19).
 pub const DECAL_WATER: EntryName = EntryName("ce decals water");
-
-pub const DECAL_VERTEX: &str = "decal.vsh";
-pub const DECAL_PIXEL: &str = "decal_shader.psh";
 
 /// The decal layer `alpha-tested`.
 const ALPHA_TESTED_LAYER: u8 = 3;
@@ -195,7 +198,7 @@ pub fn decal_state(function: u8) -> PassState {
         write_mask: [mask; 4],
         // `_rasterizer_decals_begin`: cull CCW, as the structure's passes
         // (the decal fan is CW from the front, as structure triangles are).
-        cull: crate::render::render_structure_halo1::STRUCTURE_CULL,
+        cull: crate::rasterizer::rasterizer_states::CullKey::FRONT,
         ..PassState::opaque()
     }
 }
@@ -221,196 +224,264 @@ pub(crate) fn structure_diffuse_stencil() -> StencilKey {
     equal_stencil(0x01 | ALPHA_TESTED_DECAL_STENCIL, 0, wgpu::StencilOperation::Keep)
 }
 
-/// One decal batch's material: the blend function, layer and image every
-/// decal of the batch shares.
-pub struct CeDecalMaterial {
-    entry: EntryName,
+struct CeDecalMaterial {
+    revision: u64,
     layer: u8,
+    blend: u8,
     pass: PassRef,
-    linked: Arc<CeLinkedPass>,
-    textures: Vec<MaterialTexture>,
-    block: Vec<u8>,
-    view: Option<Arc<CeLevelView>>,
-}
-
-impl CeDecalMaterial {
-
-    fn block_for(&self, draw: &DrawContext<'_>) -> Vec<u8> {
-        let mut bytes = self.block.clone();
-        let block = &self.linked.block;
-        put_view(&mut bytes, block, draw.view);
-        let density = self.view.as_ref().map_or(0.0, |view| view.fog(draw.view).atmospheric_density);
-        put_register(&mut bytes, block, 1, [decal_alpha_reference(self.layer, density), 0.0, 0.0, 0.0]);
-        bytes
-    }
+    texture: MaterialTexture,
+    live: bool,
 }
 
 impl MaterialPasses for CeDecalMaterial {
+    fn revision(&self) -> u64 { self.revision }
+
     fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
-        (entry == self.entry).then(|| self.pass.clone())
+        (entry == decal_entry(self.layer)).then(|| self.pass.clone())
     }
 
-    fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
-        if entry == self.entry { self.textures.clone() } else { Vec::new() }
+    fn facts(&self, _: EntryName) -> EntryFacts {
+        EntryFacts { sharing: if self.live { Sharing::Draw } else { Sharing::Stage }, animates: false, variant: ViewVariant::default(), copies_frame: None, instanced: false }
     }
 
-    fn draw_block(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<Vec<u8>> {
-        (entry == self.entry).then(|| self.block_for(draw))
-    }
-
-    fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        [&self.linked.vertex, &self.linked.pixel].into_iter().find(|stage| stage.id() == id).cloned()
-    }
-}
-
-/// What a decal batch is keyed by (`rasterizer_decals_batch_add_decal`:
-/// blend function, map and image; the layer picks the stage).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct BatchKey {
-    layer: u8,
-    blend_function: u8,
-    map: Option<String>,
-    bitmap_index: usize,
-}
-
-impl CeStructureBuilder {
-    /// The material of decals like `mesh`.
-    pub fn decal(&mut self, mesh: &Halo1DecalMesh) -> Result<CeDecalMaterial, String> {
-        let linked = self.shaders.pass(DECAL_VERTEX, DECAL_PIXEL)?;
-        let image = mesh.map.as_ref().and_then(|map| self.image(&map.path, SamplerKind::Texture2D, mesh.bitmap_index));
-        let sampler = SamplerState { address: [wgpu::AddressMode::ClampToEdge; 3], filter: Filter::Trilinear, anisotropy: 1, border: None, lod: [None; 2] };
-        let texture = match &image {
-            Some(image) => MaterialTexture { sampler, ..image_texture(image) },
-            None => solid(InterfaceTextureKind::D2, None),
-        };
-        let textures = linked
-            .interface
-            .textures
-            .iter()
-            .map(|binding| if binding.name == "s0" { texture.clone() } else { solid(binding.kind, None) })
-            .collect();
-        let mut block = vec![0u8; linked.block.size as usize];
-        put_register(&mut block, &linked.block, 0, decal_branch(mesh.blend_function));
-        Ok(CeDecalMaterial {
-            entry: decal_entry(mesh.layer),
-            layer: mesh.layer,
-            pass: PassRef {
-                vertex: linked.vertex.id(),
-                fragment: Some(linked.pixel.id()),
-                layout: decal_layout().id(),
-                interface: Some(linked.interface.clone()),
-                state: decal_layer_state(mesh.blend_function, mesh.layer),
-            },
-            linked,
-            textures,
-            block,
-            view: self.fog.clone(),
-        })
-    }
-}
-
-/// What [`ce_place_decals`] added.
-#[derive(Debug, Clone, Default)]
-pub struct PlacedDecals {
-    /// Scene instances added, in order: one per (cluster, batch).
-    pub instances: std::ops::Range<u32>,
-    pub materials: Vec<Arc<CeDecalMaterial>>,
-    /// Decal meshes drawn.
-    pub decals: usize,
-    pub notes: Vec<String>,
-}
-
-impl std::fmt::Debug for CeDecalMaterial {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CeDecalMaterial").field("entry", &self.entry).field("layer", &self.layer).finish()
-    }
-}
-
-/// `decals` into `scene`: a material per batch key, and per cluster and
-/// batch one mesh holding its decals in list order, placed once as a
-/// [`DrawableTags::DECAL`] instance of the cluster (the game draws a
-/// cluster's decals when the cluster is rendered). `pick` names each
-/// instance.
-pub fn ce_place_decals(
-    builder: &mut CeStructureBuilder,
-    decals: &[Halo1DecalMesh],
-    scene: &mut Scene,
-    mut pick: impl FnMut(u32) -> PickId,
-) -> PlacedDecals {
-    let first = scene.instances.len() as u32;
-    let mut out = PlacedDecals::default();
-    let mut materials: HashMap<BatchKey, Option<MaterialId>> = HashMap::new();
-    // (bsp, cluster, material) → vertices, indices, bounds, in list order.
-    type DecalGroup = ((u8, u16, MaterialId), Vec<u8>, Vec<u32>, Aabb);
-    let mut groups: Vec<DecalGroup> = Vec::new();
-    for mesh in decals {
-        if mesh.vertices.is_empty() || mesh.indices.is_empty() {
-            continue;
+    fn bind(&self, _: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
+        out.texture(0, &self.texture, TextureKind::D2);
+        if self.live {
+            static EMPTY: std::sync::LazyLock<StorageData> = std::sync::LazyLock::new(|| StorageData::new(Arc::from([])));
+            out.storage(0, draw.effect.map_or(&*EMPTY, |stage| &stage.storage));
         }
-        let key = BatchKey { layer: mesh.layer, blend_function: mesh.blend_function, map: mesh.map.as_ref().map(|m| m.path.clone()), bitmap_index: mesh.bitmap_index };
-        let material = *materials.entry(key).or_insert_with(|| match builder.decal(mesh) {
-            Ok(material) => {
-                let id = MaterialId(scene.materials.len() as u32);
-                let material = Arc::new(material);
-                scene.materials.push(MaterialEntry { passes: material.clone() });
-                out.materials.push(material);
-                Some(id)
-            }
-            Err(why) => {
-                out.notes.push(format!("decal {}: {why}", mesh.definition.path));
-                None
+    }
+
+    fn bind_draw(&self, _: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
+        let density = draw.frame.game.halo1().map_or(0.0, |view| {
+            view.mirror.as_ref().filter(|mirror| &mirror.view == draw.view).map_or(&view.fog, |mirror| &mirror.fog).atmospheric_density
+        });
+        let matrix = draw.view.view_projection();
+        let values = [matrix[0], matrix[1], matrix[2], matrix[3], [0.0; 4], [0.0; 4], decal_branch(self.blend),
+            [decal_alpha_reference(self.layer, density), 0.0, 0.0, 0.0]];
+        out.block(BlockLifetime::Draw, 128, &mut |bytes| {
+            for (word, value) in bytes.chunks_exact_mut(4).zip(values.as_flattened()) {
+                word.copy_from_slice(&value.to_le_bytes());
             }
         });
-        let Some(material) = material else { continue };
-        let group_key = (mesh.bsp, mesh.cluster, material);
-        let at = match groups.iter().position(|(known, ..)| *known == group_key) {
-            Some(at) => at,
-            None => {
-                groups.push((group_key, Vec::new(), Vec::new(), Aabb::EMPTY));
-                groups.len() - 1
+    }
+
+    fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
+        visit(&self.texture, TextureKind::D2);
+    }
+
+    fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {
+        visit(decal_entry(self.layer), VertexKind::World, &self.pass);
+    }
+}
+
+fn material(
+    build: &MaterialBuild<'_>, key: &LiveDecalKey, live: bool,
+) -> MaterialEntry {
+    let sampler = SamplerState { address: [wgpu::AddressMode::ClampToEdge; 3], filter: Filter::Trilinear, anisotropy: 1, border: None, lod: [None; 2] };
+    let texture = key.map.as_ref()
+        .and_then(|map| build.tags.noted(build.tags.key((b"bitm", map.as_str()))))
+        .and_then(|map| build.textures.get(build.tags, &BitmapUse::Tag(map), key.bitmap_index as u32, TextureKind::D2, sampler))
+        .unwrap_or_else(|| build.textures.bitmap(build.tags, None, DefaultImage::White, TextureKind::D2, sampler));
+    let source: Arc<str> = Arc::from(LIVE_DECAL_WGSL);
+    let vertex = if live { "vs_decal" } else { "vs_placed" };
+    let layout = if live { crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout() } else { decal_layout() };
+    let pass = Arc::new(Pass {
+        vertex: ShaderStage::wgsl("CE decal vertex", Arc::clone(&source), vertex),
+        fragment: Some(ShaderStage::wgsl("CE decal pixel", source, "fs_decal")),
+        layout: layout.id(), interface: None, state: decal_layer_state(key.blend_function, key.layer),
+        rows: PassRows { family: ConstantFamily::Plain, object: ObjectRows::None },
+    });
+    MaterialEntry { passes: Arc::new(CeDecalMaterial { revision: next_revision(), layer: key.layer, blend: key.blend_function, pass, texture, live }), origin: None, wants_scope_camera: false }
+}
+
+/// Halo CE's placed and effect decals.
+pub struct CeDecalLayer {
+    rows: HashMap<(ClusterReference, u8), Vec<u32>>,
+    live_slots: Vec<(u32, u8)>,
+    live: CeLiveDecals,
+    inputs: Halo1DecalInputs,
+    level: blam_sim::scenario::scenario_zone_state::LoadedLevel,
+}
+
+fn decal_instance(mesh: crate::render::render_mesh::MeshId, cluster: Option<(u8, u16)>, pick: PickId) -> Instance {
+    Instance {
+        mesh, transform: IDENTITY_TRANSFORM, lighting: InstanceLighting::None, cubemap: None,
+        fade: FadeRange::default(), cluster, tags: DrawableTags::DECAL, pick,
+        object: None, parts: PartChoice::All, layer: Layer::Decals,
+    }
+}
+
+impl CeDecalLayer {
+    pub fn build(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
+        let Some(level) = cx.level else { return Ok(None) };
+        let Some(assembly) = level.assembly.halo1() else { return Ok(None) };
+        let mut inputs = Halo1DecalInputs::default();
+        halo1_decal_inputs_add(cx.tags, &mut inputs, cx.effects.runnable().decals.iter().cloned());
+        for warning in &inputs.warnings {
+            cx.note(warning.as_str());
+        }
+        let keys = live_decal_keys(&inputs);
+        if keys.is_empty() && assembly.decals.meshes.is_empty() && cx.effects.runnable().decals.is_empty() {
+            return Ok(None);
+        }
+        let build = cx.materials()?;
+        let live = CeLiveDecals::new(keys, Vec::new(), Arc::new(CeDecalCache::game(&assembly.decals.meshes)));
+        let mut live_slots = Vec::new();
+        let bounds = level.bsps.iter().fold(Aabb::EMPTY, |bounds, bsp| {
+            bounds.union(Aabb { min: bsp.structure.bounds.map(|axis| axis.lower), max: bsp.structure.bounds.map(|axis| axis.upper) })
+        });
+        let live_vertices = VertexRange::from(vec![0u8; 12]);
+        let live_indices = IndexRange::from(vec![0u32, 1, 2]);
+        for ((key, cell), at) in live.keys() {
+            let id = sink.material(material(build, &key, true));
+            let desc = MeshDesc::new(crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout(), live_vertices.clone(), live_indices.clone(), vec![MeshPart::new(0, 3, id)], bounds);
+            let mesh = sink.mesh(desc);
+            debug_assert_eq!(at, live_slots.len());
+            live_slots.push((sink.instance(decal_instance(mesh, cell, PickId::NONE)), key.layer));
+        }
+
+        let mut placed: Vec<_> = assembly.decals.meshes.iter().rev()
+            .filter(|mesh| !mesh.vertices.is_empty() && mesh.indices.len() >= 3)
+            .collect();
+        placed.sort_by_key(|mesh| (mesh.bsp, mesh.cluster, mesh.layer));
+
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let mut runs = Vec::new();
+        let mut materials = HashMap::new();
+        // Only neighbors in a layer's cluster list share a batch (0x4E5270, 0x4E44A0).
+        for run in placed.chunk_by(|a, b| {
+            (a.bsp, a.cluster) == (b.bsp, b.cluster) && LiveDecalKey::of(a) == LiveDecalKey::of(b)
+        }) {
+            let first = run[0];
+            let key = LiveDecalKey::of(first);
+            let id = *materials.entry(key.clone()).or_insert_with(|| sink.material(material(build, &key, false)));
+            let start = indices.len() as u32;
+            let mut bounds = Aabb::EMPTY;
+            for mesh in run {
+                let base = (vertices.len() / DECAL_STRIDE as usize) as u32;
+                vertices.extend(decal_vertices(mesh));
+                indices.extend(mesh.indices.as_chunks::<3>().0.iter()
+                    .filter(|triangle| triangle.iter().all(|&i| (i as usize) < mesh.vertices.len()))
+                    .flatten().map(|&i| base + i));
+                bounds = bounds.union(Aabb::from_points(mesh.vertices.iter().map(|v| v.position)));
+            }
+            let count = indices.len() as u32 - start;
+            if count != 0 {
+                runs.push((first, bounds, MeshPart::new(start, count, id)));
+            }
+        }
+        let vertices = VertexRange::from(vertices);
+        let indices = IndexRange::from(indices);
+        let mut rows: HashMap<_, Vec<_>> = HashMap::new();
+        for (first, bounds, part) in runs {
+            let cluster = ClusterReference { bsp: first.bsp, cluster: first.cluster };
+            let mesh = sink.mesh(MeshDesc::new(decal_layout(), vertices.clone(), indices.clone(), vec![part], bounds));
+            let slot = sink.instance(decal_instance(mesh, Some((first.bsp, first.cluster)), PickId::new(pick_kind::DECAL, first.scenario_decal)));
+            rows.entry((cluster, first.layer)).or_default().push(slot);
+        }
+        Ok(Some(Self { rows, live_slots, live, inputs, level: level.clone() }))
+    }
+
+    fn push(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>, warm: bool) {
+        for (slot, id, layer, entry, reference) in [
+            (Halo1Slot::DecalsLight, StageId::DecalsLight, 2, DECAL_EARLY, 0),
+            (Halo1Slot::DecalsLight, StageId::DecalsLight, ALPHA_TESTED_LAYER, DECAL_EARLY, ALPHA_TESTED_DECAL_STENCIL),
+            (Halo1Slot::DecalsPrimary, StageId::DecalsPrimary, 0, DECAL_LATE, 0),
+            (Halo1Slot::DecalsPrimary, StageId::DecalsSecondary, 1, DECAL_LATE, 0),
+            (Halo1Slot::DecalsWater, StageId::DecalsWater, 4, DECAL_WATER, 0),
+        ] {
+            let (draws, effects) = if warm {
+                let mut draws = Vec::new();
+                draws.extend(self.rows.iter().filter(|((_, number), _)| *number == layer).flat_map(|(_, rows)| rows).map(|&slot| (slot, 1.0)));
+                draws.sort_unstable_by_key(|&(slot, _)| slot);
+                draws.extend(self.live_slots.iter().filter(|(_, number)| *number == layer).map(|&(slot, _)| (slot, 1.0)));
+                (draws, Vec::new())
+            } else {
+                (Vec::new(), self.ordered(cx, layer).into_iter().map(Arc::new).collect())
+            };
+            if draws.is_empty() && effects.is_empty() {
+                continue;
+            }
+            out.push(slot, StageDesc {
+                targets: TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
+                view: Some(Arc::new(StageView { view: cx.input.view, visible: Some(VisibleSet::new(draws, Vec::new())), viewport: None })),
+                stencil_reference: reference,
+                depth_read_only: reference == 0,
+                ..StageDesc::draw(id, DrawStage { select: Select { tags: DrawableTags::DECAL, pass: PassFilter::All }, entry, order: DrawOrder::AsListed, effects, ..DrawStage::default() })
+            });
+        }
+    }
+
+    fn ordered(&self, cx: &FrameContext<'_>, layer: u8) -> Option<EffectStage> {
+        let mut runs: Vec<EffectStageDraw> = Vec::new();
+        let mut indices = Vec::new();
+        let mut bytes = Vec::new();
+        let mut last_material = None;
+        let mut append = |slot, length| {
+            let material = cx.world.mesh(cx.world.instance(slot).mesh).desc.parts[0].material;
+            if let Some(last) = runs.last_mut().filter(|_| last_material == Some(material)) {
+                last.indices.end += length;
+            } else {
+                let start = runs.last().map_or(0, |last| last.indices.end);
+                runs.push(EffectStageDraw::new(slot, start..start + length, None));
+                last_material = Some(material);
             }
         };
-        let (_, vertices, indices, bounds) = &mut groups[at];
-        let base = (vertices.len() / DECAL_STRIDE as usize) as u32;
-        vertices.extend(decal_vertices(mesh));
-        indices.extend(mesh.indices.iter().map(|&i| base + i));
-        *bounds = bounds.union(Aabb::from_points(mesh.vertices.iter().map(|v| v.position)));
-        out.decals += 1;
+        for &cluster in &cx.visible.clusters {
+            self.live.in_cluster(cluster, |key, records| {
+                let Some(&(slot, number)) = self.live_slots.get(key) else { return };
+                if number != layer {
+                    return;
+                }
+                let stride = LIVE_DECAL_FLOATS * 4;
+                let first = (bytes.len() / stride) as u32;
+                let count = (records.len() / stride) as u32;
+                bytes.extend_from_slice(records);
+                append(slot, count);
+                indices.extend(first..first + count);
+            });
+            for &slot in self.rows.get(&(cluster, layer)).into_iter().flatten() {
+                let mesh = &cx.world.mesh(cx.world.instance(slot).mesh).desc;
+                let Some(part) = mesh.parts.first() else { continue };
+                let range = part.index_start..part.index_start + part.index_count;
+                append(slot, part.index_count);
+                indices.extend(range.filter_map(|at| mesh.indices.get(at)));
+            }
+        }
+        (!runs.is_empty()).then(|| EffectStage::new(runs, indices, StorageData::new(bytes.into()), Arc::default(), &cx.input.view))
     }
-    for ((bsp, cluster, material), vertices, indices, bounds) in groups {
-        let mesh = MeshId(scene.meshes.len() as u32);
-        let count = indices.len() as u32;
-        scene.meshes.push(MeshEntry {
-            desc: MeshDesc {
-                layout: decal_layout(),
-                vertices: Arc::from(vertices),
-                indices: Arc::from(indices),
-                parts: vec![MeshPart { index_start: 0, index_count: count, material, kind: PartKind::Opaque, sort: None }],
-                streams: Vec::new(),
-                bounds,
-            },
-        });
-        let index = scene.instances.len() as u32;
-        scene.instances.push(Instance {
-            mesh,
-            transform: IDENTITY_TRANSFORM,
-            lighting: InstanceLighting::None,
-            cubemap: None,
-            fade: FadeRange::default(),
-            cluster: Some((bsp, cluster)),
-            tags: DrawableTags::DECAL,
-            pick: pick(index - first),
-        });
-        scene.bounds = scene.bounds.union(bounds);
+}
+
+impl LayerOutput for CeDecalLayer {
+    fn rebase(&mut self, at: SceneBase) {
+        for slot in self.rows.values_mut().flatten() {
+            *slot += at.instance;
+        }
+        for (slot, _) in &mut self.live_slots {
+            *slot += at.instance;
+        }
     }
-    out.instances = first..scene.instances.len() as u32;
-    out
+}
+
+impl FrameFeature<Halo1Game> for CeDecalLayer {
+    fn step(&mut self, cx: &StepContext<'_>, sim: &mut SimWorld) {
+        self.live.advance_requests(&self.level, &self.inputs, sim.effects.take_decals(), cx.moment.time);
+    }
+
+    fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>) {
+        self.push(cx, out, false);
+    }
+
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo1Game>) {
+        self.push(cx, out, true);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::render_structure_halo1::{DIFFUSE, ce_level_frame};
     use wgpu::{CompareFunction, StencilOperation};
 
     #[test]
@@ -437,14 +508,8 @@ mod tests {
         }
         assert!(decal_alpha_reference(ALPHA_TESTED_LAYER, 0.0) > 127.0 / 255.0);
 
-        let frame = ce_level_frame([0.0; 3]);
-        let early = frame.stages.iter().position(|s| s.entry == DECAL_EARLY).unwrap();
-        let diffuse = frame.stages.iter().position(|s| s.entry == DIFFUSE).unwrap();
-        assert!(early < diffuse);
-        assert_eq!(frame.stages[early].stencil_reference, 0x02);
-        assert_eq!(frame.stages[diffuse].stencil_reference, 0);
-        assert_eq!(frame.stages[early].targets.depth, frame.stages[diffuse].targets.depth);
-        assert!(!frame.stages[early].depth_read_only);
+        assert!(Halo1Slot::DecalsLight < Halo1Slot::StructureDiffuse);
+        assert!(Halo1Slot::StructureDiffuse < Halo1Slot::DecalsPrimary);
     }
 }
 
