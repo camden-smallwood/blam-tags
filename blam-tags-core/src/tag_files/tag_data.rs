@@ -542,7 +542,7 @@ impl TagStructData {
             // chunk. Preserve them as EmptyPlaceholder entries so write-side
             // re-emits them at the same position.
             absorb_empty_tgsts(reader, "trailing empty tgst", &mut sub_chunks)?;
-            reader.leave(chunk)?;
+            reader.leave(&chunk)?;
 
             // Boxing drops what trailing placeholders grew the list past
             // the capacity `read_sub_chunks` sized it to.
@@ -1025,7 +1025,7 @@ impl<'a> TreeReader<'a> {
     }
 
     /// Back into the chunk around `open`, all of which must have been read.
-    pub(in crate::tag_files) fn leave(&mut self, open: OpenChunk) -> Result<(), TagReadError> {
+    pub(in crate::tag_files) fn leave(&mut self, open: &OpenChunk) -> Result<(), TagReadError> {
         if self.at != self.end {
             return Err(TagReadError::ChunkSizeMismatch {
                 chunk: open.chunk,
@@ -1398,7 +1398,7 @@ fn read_resource(
         }
     };
 
-    reader.leave(chunk)?;
+    reader.leave(&chunk)?;
     Ok(resource)
 }
 
@@ -1945,7 +1945,7 @@ impl TagBlockData {
             TagBlockElements::default()
         };
 
-        reader.leave(chunk)?;
+        reader.leave(&chunk)?;
 
         Ok(Self {
             block_index: definition.index,

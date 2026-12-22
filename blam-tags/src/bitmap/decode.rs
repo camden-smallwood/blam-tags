@@ -43,7 +43,13 @@ pub fn decode_block_rgba8(
         .ok_or_else(|| BitmapError::FormatNotSupported(format!("{format:?}")))?;
     out.fill(0);
     let written = (width * height * 4) as usize;
-    decode_into(format, width, height, input, &mut out[..written], palette)
+    let available = out.len() as u64;
+    let out = out.get_mut(..written).ok_or(BitmapError::PixelSliceOutOfBounds {
+        offset: 0,
+        size: written as u64,
+        available,
+    })?;
+    decode_into(format, width, height, input, out, palette)
 }
 
 /// Decode one mip level of the given format into RGBA8 (memory order
@@ -100,7 +106,7 @@ pub(super) fn decode_into(
     p8_palette: super::p8::P8Palette,
 ) -> Result<(), BitmapError> {
     let stored = checked_bytes(format.level_bytes(width, height), input.len())?;
-    let input = &input[..stored];
+    let input = slice::bytes(input, 0, stored)?;
 
     use BitmapFormat::*;
     match format {

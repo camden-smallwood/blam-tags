@@ -325,7 +325,7 @@ impl Game {
 
 #[cfg(test)]
 mod tests {
-    use super::{Game, GameFamily, GameId};
+    use super::{Game, GameFamily, GameId, GameSet};
 
     #[test]
     fn every_game_id_reads_back_as_itself() {

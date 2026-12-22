@@ -38,12 +38,12 @@ impl TagFile {
     /// Root element of the `info` stream — import / source metadata —
     /// if this tag has one that reads.
     pub fn import_info(&self) -> Option<TagStruct<'_>> {
-        stream_root(self.side_stream(b"info")?)
+        stream_root(self.side_stream(*b"info")?)
     }
 
     /// Mutable counterpart of [`TagFile::import_info`].
     pub fn import_info_mut(&mut self) -> Option<TagStructMut<'_>> {
-        stream_root_mut(self.side_stream_mut(b"info")?)
+        stream_root_mut(self.side_stream_mut(*b"info")?)
     }
 }
 

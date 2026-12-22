@@ -717,7 +717,7 @@ mod tests {
     fn a_place_is_cut_to_what_there_is() {
         let at = TagDataAt { place: Place::Held { home: None, bytes: TagBytes::of(vec![0; 10]) }, range: 0..10 };
         let part = at.part(4..8);
-        assert_eq!((part.len(), part.part(1..3).range.clone()), (4, 5..7));
+        assert_eq!((part.len(), part.part(1..3).range), (4, 5..7));
         assert_eq!((at.part(8..20).len(), part.part(9..12).len()), (2, 0));
     }
 }

@@ -466,7 +466,7 @@ impl TagFile {
             TagContainer::Mcc => {
                 let file = file_bytes(saved).map_err(|error| refused("saved tag", error))?;
                 let (_, _, rest) = read_main_stream(&file).map_err(|error| refused("saved tag", error))?;
-                self.side_streams.check_saved(&file, rest).map_err(|why| refused("saved tag", why))
+                self.side_streams.check_saved(&file, rest.position()).map_err(|why| refused("saved tag", why))
             }
         }
     }
@@ -657,18 +657,18 @@ impl TagFile {
     /// Whether the file has this side stream: `b"want"`, `b"info"` or
     /// `b"assd"`. Answered without parsing it, so a damaged one counts.
     pub fn has_side_stream(&self, signature: &[u8; 4]) -> bool {
-        self.side_streams.has(signature)
+        self.side_streams.has(*signature)
     }
 
     /// A side stream, parsed on the first question and kept. `None` if there
     /// is none or it is damaged.
-    pub(crate) fn side_stream(&self, signature: &[u8; 4]) -> Option<&TagStream> {
+    pub(crate) fn side_stream(&self, signature: [u8; 4]) -> Option<&TagStream> {
         self.side_streams.get(signature)
     }
 
     /// [`Self::side_stream`], to change. From here on it is written from its
     /// tree rather than as the bytes it was read as.
-    pub(crate) fn side_stream_mut(&mut self, signature: &[u8; 4]) -> Option<&mut TagStream> {
+    pub(crate) fn side_stream_mut(&mut self, signature: [u8; 4]) -> Option<&mut TagStream> {
         self.side_streams.get_mut(signature)
     }
 
@@ -696,7 +696,7 @@ impl TagFile {
     /// Attach a side stream of the layout at `schema_path`, holding one
     /// default root element. No-op if the file has one already, damaged or not.
     pub(crate) fn attach_side_stream(&mut self, signature: [u8; 4], schema_path: &Path) -> Result<(), Box<dyn Error>> {
-        if self.has_side_stream(&signature) {
+        if self.side_streams.has(signature) {
             return Ok(());
         }
         let layout = TagLayout::from_json(schema_path)?;
@@ -706,15 +706,15 @@ impl TagFile {
 
     /// Drop a side stream. Damage that starts with it goes too: where a stream
     /// that cannot be followed ends, and what is behind it, is not known.
-    pub(crate) fn detach_side_stream(&mut self, signature: &[u8; 4]) {
+    pub(crate) fn detach_side_stream(&mut self, signature: [u8; 4]) {
         self.side_streams.detach(signature);
         self.all_warnings = OnceLock::new();
     }
 
     /// Drop a side stream that does not parse, so one can be made anew. False,
     /// with nothing dropped, if where the damaged one ends is not known.
-    pub(crate) fn drop_damaged_side_stream(&mut self, signature: &[u8; 4]) -> bool {
-        if self.side_stream(signature).is_some() || !self.has_side_stream(signature) {
+    pub(crate) fn drop_damaged_side_stream(&mut self, signature: [u8; 4]) -> bool {
+        if self.side_stream(signature).is_some() || !self.side_streams.has(signature) {
             return true;
         }
         if self.side_streams.tail_starts_with(signature) {
@@ -737,18 +737,18 @@ impl TagFile {
 
     /// Drop the `info` stream if present.
     pub fn remove_import_info(&mut self) {
-        self.detach_side_stream(b"info");
+        self.detach_side_stream(*b"info");
     }
 
     /// Root element of the `assd` stream — asset depot storage —
     /// if this tag has one that reads.
     pub fn asset_depot_storage(&self) -> Option<TagStruct<'_>> {
-        stream_root(self.side_stream(b"assd")?)
+        stream_root(self.side_stream(*b"assd")?)
     }
 
     /// Mutable counterpart of [`TagFile::asset_depot_storage`].
     pub fn asset_depot_storage_mut(&mut self) -> Option<TagStructMut<'_>> {
-        stream_root_mut(self.side_stream_mut(b"assd")?)
+        stream_root_mut(self.side_stream_mut(*b"assd")?)
     }
 
     /// Attach an empty `assd` (asset depot storage) stream — tag-
@@ -764,7 +764,7 @@ impl TagFile {
 
     /// Drop the `assd` stream if present.
     pub fn remove_asset_depot_storage(&mut self) {
-        self.detach_side_stream(b"assd");
+        self.detach_side_stream(*b"assd");
     }
 
     /// Placeholder for the engine's file-header checksum. Currently a
@@ -969,7 +969,7 @@ impl SideStreams {
             // What the bytes here start as, whether or not they can be followed.
             let starts_as = input.clone().chunk_header().ok().map(|header| header.signature.to_be_bytes());
             let error = match step_over_stream(&mut input) {
-                Ok(signature) if found.find(&signature).is_none() => {
+                Ok(signature) if found.find(signature).is_none() => {
                     let bytes = kept_part(file, at..input.position());
                     let form = SideStreamForm::InFile { bytes, at, endian, parsed: OnceLock::new() };
                     found.streams.push(SideStream { signature, form });
@@ -1001,24 +1001,24 @@ impl SideStreams {
         found
     }
 
-    fn find(&self, signature: &[u8; 4]) -> Option<&SideStream> {
-        self.streams.iter().find(|stream| stream.signature == *signature)
+    fn find(&self, signature: [u8; 4]) -> Option<&SideStream> {
+        self.streams.iter().find(|stream| stream.signature == signature)
     }
 
-    fn has(&self, signature: &[u8; 4]) -> bool {
+    fn has(&self, signature: [u8; 4]) -> bool {
         self.find(signature).is_some() || self.tail_starts_with(signature)
     }
 
-    fn tail_starts_with(&self, signature: &[u8; 4]) -> bool {
-        self.tail.as_ref().is_some_and(|tail| tail.signature == Some(*signature))
+    fn tail_starts_with(&self, signature: [u8; 4]) -> bool {
+        self.tail.as_ref().is_some_and(|tail| tail.signature == Some(signature))
     }
 
-    fn get(&self, signature: &[u8; 4]) -> Option<&TagStream> {
+    fn get(&self, signature: [u8; 4]) -> Option<&TagStream> {
         self.find(signature)?.parsed().ok()
     }
 
-    fn get_mut(&mut self, signature: &[u8; 4]) -> Option<&mut TagStream> {
-        self.streams.iter_mut().find(|stream| stream.signature == *signature)?.open()
+    fn get_mut(&mut self, signature: [u8; 4]) -> Option<&mut TagStream> {
+        self.streams.iter_mut().find(|stream| stream.signature == signature)?.open()
     }
 
     /// Put a stream in its place in the order of [`SIDE_STREAMS`].
@@ -1028,8 +1028,8 @@ impl SideStreams {
         self.streams.insert(at, SideStream { signature, form: SideStreamForm::Open(Box::new(stream)) });
     }
 
-    fn detach(&mut self, signature: &[u8; 4]) {
-        self.streams.retain(|stream| stream.signature != *signature);
+    fn detach(&mut self, signature: [u8; 4]) {
+        self.streams.retain(|stream| stream.signature != signature);
         if self.tail_starts_with(signature) {
             self.tail = None;
         }
@@ -1056,12 +1056,10 @@ impl SideStreams {
         Ok(())
     }
 
-    /// Whether what is behind the main stream of a file just written, from the
-    /// cursor to the end of `file`, is these streams; and whether each that was
-    /// written from its tree parses again. The others need not: they were
-    /// written as they were read, damage included.
-    fn check_saved(&self, file: &TagBytes, input: Cursor<'_>) -> Result<(), String> {
-        let mut at = input.position();
+    /// Check that the given offset to the end of the saved file holds these
+    /// streams, and that each stream written from its tree parses again. The
+    /// others were written as they were read, damage included.
+    fn check_saved(&self, file: &TagBytes, mut at: usize) -> Result<(), String> {
         let mut follows = |expected: &[u8]| {
             let start = at;
             at += expected.len();
@@ -1492,10 +1490,9 @@ mod side_streams {
 
     /// Where the last chunk of this signature starts. Signatures are stored
     /// back to front in a little-endian file.
-    fn last_chunk(file: &[u8], signature: &[u8; 4]) -> usize {
-        let mut stored = *signature;
-        stored.reverse();
-        file.windows(4).rposition(|bytes| *bytes == stored).expect("the chunk is there")
+    fn last_chunk(file: &[u8], mut signature: [u8; 4]) -> usize {
+        signature.reverse();
+        file.windows(4).rposition(|bytes| *bytes == signature).expect("the chunk is there")
     }
 
     fn pixels(tag: &TagFile) -> Vec<u8> {
@@ -1528,7 +1525,7 @@ mod side_streams {
         edit(&mut tag);
         let edited = tag.write_to_bytes().unwrap();
         assert_ne!(edited, file);
-        let info = last_chunk(&file, b"info");
+        let info = last_chunk(&file, *b"info");
         assert!(edited.ends_with(&file[info..]), "the edit reached the import information");
         let again = TagFile::read_from_bytes(&edited).expect("the edited bitmap reads");
         assert_eq!(pixels(&again), pixels(&tag));
@@ -1545,7 +1542,7 @@ mod side_streams {
         tag.add_import_info(definition("halo3_mcc/tag_import_information.json")).unwrap();
         tag.add_dependency_list(definition("halo3_mcc/tag_dependency_list.json")).unwrap();
         let file = tag.write_to_bytes().unwrap();
-        let places = [b"want", b"info", b"assd"].map(|signature| last_chunk(&file, signature));
+        let places = [*b"want", *b"info", *b"assd"].map(|signature| last_chunk(&file, signature));
         assert!(places.is_sorted() && places[0] == bare.len(), "{places:?}");
         assert!(TagFile::read_from_bytes(&file).unwrap().read_warnings().is_empty());
         tag.remove_asset_depot_storage();
@@ -1560,8 +1557,8 @@ mod side_streams {
     #[test]
     fn a_tag_with_damaged_import_information_opens_and_saves_it_unchanged() {
         let mut file = bitmap_file();
-        let info = last_chunk(&file, b"info");
-        let size = last_chunk(&file, b"tgbl") + 8;
+        let info = last_chunk(&file, *b"info");
+        let size = last_chunk(&file, *b"tgbl") + 8;
         assert!(size > info, "the block is in the import information");
         file[size + 3] = 0xAD;
 
@@ -1597,8 +1594,8 @@ mod side_streams {
     #[test]
     fn a_stream_longer_than_its_sizes_say_is_kept_with_all_that_follows_it() {
         let mut file = bitmap_file();
-        let want = last_chunk(&file, b"want");
-        let size = last_chunk(&file[..last_chunk(&file, b"info")], b"bdat") + 8;
+        let want = last_chunk(&file, *b"want");
+        let size = last_chunk(&file[..last_chunk(&file, *b"info")], *b"bdat") + 8;
         assert!(size > want, "the chunk is in the dependency list");
         file[size] -= 4;
 
@@ -1626,7 +1623,7 @@ mod side_streams {
     #[test]
     fn unknown_bytes_and_a_second_stream_are_kept_behind_the_streams() {
         let whole = bitmap_file();
-        let second = whole[last_chunk(&whole, b"info")..].to_vec();
+        let second = whole[last_chunk(&whole, *b"info")..].to_vec();
         for extra in [b"junk".to_vec(), vec![0; 100], second] {
             let file = [whole.clone(), extra].concat();
             let mut tag = TagFile::read_from_bytes(&file).expect("the main stream is whole");
@@ -1653,7 +1650,7 @@ mod side_streams {
         let dir = crate::test_kits::TempDir::new("blam-tags-cut-side-stream");
         let path = dir.join("cut.bitmap");
         std::fs::write(&path, b"original").unwrap();
-        for length in [last_chunk(&bytes, b"want"), last_chunk(&bytes, b"info"), bytes.len() - 1] {
+        for length in [last_chunk(&bytes, *b"want"), last_chunk(&bytes, *b"info"), bytes.len() - 1] {
             let error = tag.save(&path, &bytes[..length]).expect_err("the save is cut");
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{length}");
             assert_eq!(std::fs::read(&path).unwrap(), b"original", "{length}");

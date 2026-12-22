@@ -471,7 +471,7 @@ impl TagFunctionEditor {
     }
 
     /// `math:functions:rescale`: the output range and both exclusion bounds
-    /// times `by` (see [`BlobFunction::rescale`]). Halo 2 functions refuse.
+    /// times `by` (see `BlobFunction::rescale`). Halo 2 functions refuse.
     pub fn rescale(&mut self, by: f32) -> Result<(), FunctionEditError> {
         self.blob_mut()?.rescale(by);
         Ok(())

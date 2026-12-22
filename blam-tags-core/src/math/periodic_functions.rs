@@ -15,7 +15,7 @@
 //!     (`[12][1024]` u8, indexed by function_type; row 0 unused — type 0 returns
 //!     1.0).
 //!
-//! [`FUNCTION_TABLES`] is the raw table bytes pulled verbatim from the
+//! `FUNCTION_TABLES` is the raw table bytes pulled verbatim from the
 //! dllcache (transition rows 1..=7 then periodic rows 1..=11) and verified
 //! byte-exact against fresh reads across every row — including the periodic
 //! noise/jitter/wander/spark rows (types 8..=11), which hold *baked

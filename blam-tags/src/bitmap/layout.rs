@@ -1,5 +1,5 @@
 //! How a bitmap's faces, layers, slices and levels lie: where each level of
-//! an image is in its stored bytes ([`StoredShape`]), and the composition of
+//! an image is in its stored bytes (`StoredShape`), and the composition of
 //! multi-layer bitmaps (cube maps and 2D arrays) into a single
 //! Tool-importable RGBA8 layout.
 //!

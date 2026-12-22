@@ -102,7 +102,7 @@ impl TagStream {
         let block_data_header = reader.expect_chunk(u32::from_be_bytes(*b"bdat"), 1, "bdat")?;
         let block_data = reader.enter(block_data_header.size, "bdat")?;
         let data = TagBlockData::read(&layout, root_block_layout, reader, 0)?;
-        reader.leave(block_data)?;
+        reader.leave(&block_data)?;
 
         // The outer stream size is deliberately NOT validated. MCC's current
         // tool.exe rewrites a recompiled tag's inner chunk sizes — blay,

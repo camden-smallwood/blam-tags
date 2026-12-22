@@ -753,10 +753,9 @@ fn expand_snorm16(word: [u8; 2]) -> f32 {
 /// `count` components of `N` bytes each.
 fn components<const N: usize>(bytes: &[u8], count: usize, value: impl Fn([u8; N]) -> f32) -> [f32; 4] {
     let mut out = [0.0, 0.0, 0.0, 1.0];
-    for (component, stored) in out.iter_mut().take(count).zip(bytes.chunks_exact(N)) {
-        if let Ok(stored) = stored.try_into() {
-            *component = value(stored);
-        }
+    let (stored_components, _) = bytes.as_chunks::<N>();
+    for (component, &stored) in out.iter_mut().take(count).zip(stored_components) {
+        *component = value(stored);
     }
     out
 }

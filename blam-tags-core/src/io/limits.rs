@@ -19,7 +19,7 @@ use crate::error::TagReadError;
 pub(crate) const PREALLOC_CAP: usize = 4096;
 
 /// How many elements to reserve for a count read from the data: the count,
-/// up to [`PREALLOC_CAP`].
+/// up to `PREALLOC_CAP`.
 #[inline]
 pub fn prealloc(count: usize) -> usize {
     count.min(PREALLOC_CAP)

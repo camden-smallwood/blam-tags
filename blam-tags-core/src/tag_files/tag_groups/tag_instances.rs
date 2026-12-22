@@ -1331,7 +1331,7 @@ impl TagReadList {
                         known.version = read.version.clone();
                     }
                     if known.spelled.is_none() {
-                        known.spelled = read.spelled.clone();
+                        known.spelled.clone_from(&read.spelled);
                     }
                 }
             }

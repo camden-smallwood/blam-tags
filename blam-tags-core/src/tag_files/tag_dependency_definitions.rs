@@ -23,12 +23,12 @@ impl TagFile {
     /// Root element of the `want` stream — the dependency list — if
     /// this tag has one that reads. Most tags do.
     pub fn dependency_list(&self) -> Option<TagStruct<'_>> {
-        stream_root(self.side_stream(b"want")?)
+        stream_root(self.side_stream(*b"want")?)
     }
 
     /// Mutable counterpart of [`TagFile::dependency_list`].
     pub fn dependency_list_mut(&mut self) -> Option<TagStructMut<'_>> {
-        stream_root_mut(self.side_stream_mut(b"want")?)
+        stream_root_mut(self.side_stream_mut(*b"want")?)
     }
 
     /// Read only the optional dependency-list (`want`) stream from a tag file.
@@ -112,7 +112,7 @@ impl TagFile {
 
     /// Drop the `want` stream if present.
     pub fn remove_dependency_list(&mut self) {
-        self.detach_side_stream(b"want");
+        self.detach_side_stream(*b"want");
     }
 
     /// Rebuild the `want` stream's dependency list from this tag's
@@ -140,7 +140,7 @@ impl TagFile {
         refs.retain(|(g, _)| *g != impo);
 
         // 2. Ensure the stream exists and can be changed.
-        if !self.drop_damaged_side_stream(b"want") {
+        if !self.drop_damaged_side_stream(*b"want") {
             return Err("the tag's dependency list is damaged and where it ends is not known, so it cannot be rebuilt".into());
         }
         self.add_dependency_list(schema_path)?;

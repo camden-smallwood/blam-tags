@@ -313,12 +313,14 @@ impl StoredClip {
     }
 }
 
+type PackedSections = (Arc<[String]>, Box<[i64]>);
+
 #[derive(Debug, Clone)]
 struct PackedForm {
     frame_count: i16,
     codec_frame_count: Option<i16>,
     /// The names of the sections, one list for all clips, and their sizes.
-    sections: Option<(Arc<[String]>, Box<[i64]>)>,
+    sections: Option<PackedSections>,
 }
 
 impl PackedForm {

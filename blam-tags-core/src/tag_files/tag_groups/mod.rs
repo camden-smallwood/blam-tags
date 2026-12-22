@@ -349,11 +349,11 @@ impl<'a> TagStruct<'a> {
         let cursor = crate::tag_files::tag_field_resolve::lookup_from_struct(
             self.layout, self.struct_data, self.struct_raw, path,
         )?;
-        Some(self.field_at_cursor(cursor))
+        Some(self.field_at_cursor(&cursor))
     }
 
     /// The field a path walk from this struct ended at.
-    fn field_at_cursor(&self, cursor: crate::tag_files::tag_field_resolve::TagFieldCursor<'a>) -> TagField<'a> {
+    fn field_at_cursor(&self, cursor: &crate::tag_files::tag_field_resolve::TagFieldCursor<'a>) -> TagField<'a> {
         TagStruct { struct_data: cursor.struct_data, struct_raw: cursor.struct_raw, ..*self }
             .field_view(cursor.field_index)
     }

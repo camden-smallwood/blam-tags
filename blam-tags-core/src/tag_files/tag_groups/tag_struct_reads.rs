@@ -124,7 +124,7 @@ impl<'a> TagStruct<'a> {
         let Some(cursor) = lookup_container_from_struct(self.layout, self.struct_data, self.struct_raw, path) else {
             return Vec::new();
         };
-        let field = self.field_at_cursor(cursor);
+        let field = self.field_at_cursor(&cursor);
         if let Some(block) = field.as_block() {
             return block.iter().collect();
         }

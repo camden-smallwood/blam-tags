@@ -9,7 +9,7 @@
 //!
 //! Here, two things follow that:
 //!
-//! - [`read_layout_shared`]: a tag whose `blay` chunk is the same as one read
+//! - `read_layout_shared`: a tag whose `blay` chunk is the same as one read
 //!   before shares that tag's parsed [`TagLayout`]. The chunk's first 20 bytes,
 //!   the [`SingleTagFileLayoutIdentifier`], are not part of the question: they
 //!   say which build wrote the layout or are a new guid, so most tags of one
@@ -17,7 +17,7 @@
 //!   tags have 921 layouts and a Halo 4 kit's 1,277. The shared ones are held
 //!   up to [`SHARED_LAYOUT_BYTES`] of chunk bytes, the one asked for longest
 //!   ago let go first; a tag keeps its own until it is dropped.
-//! - [`LayoutTables`]: what is worked out from a layout and asked for once per
+//! - `LayoutTables`: what is worked out from a layout and asked for once per
 //!   tag, element or field: names, child slots, plans, the forms of an older
 //!   engine.
 
@@ -44,7 +44,8 @@ const LARGEST_SHARED_LAYOUT: usize = 4 << 20;
 
 /// The 20 bytes in front of a layout that differ per tag: tool's
 /// `s_single_tag_file_layout_identifier`. Kept beside the shared layout on
-/// [`crate::TagStream`] and written back per tag.
+/// [`TagStream`](crate::tag_files::tag_group_stream_runtime::TagStream) and
+/// written back per tag.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SingleTagFileLayoutIdentifier {
     /// The number of the build that wrote the layout; `u32::MAX` for one that

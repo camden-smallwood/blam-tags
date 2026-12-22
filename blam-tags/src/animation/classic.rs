@@ -734,7 +734,7 @@ fn apply_variations(stored: &[(Option<usize>, f32)], clips: &mut [GraphClip]) {
             }
         } else {
             let weights = running_sums(&chain, |clip| {
-                let weight = stored[clip].1.abs();
+                let weight = stored.get(clip).map_or(0.0, |(_, weight)| weight.abs());
                 if weight.is_finite() && weight >= 0.0001 { weight } else { 1.0 }
             });
             link(clips, &chain, &weights);

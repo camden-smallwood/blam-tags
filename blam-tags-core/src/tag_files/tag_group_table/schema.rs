@@ -509,7 +509,7 @@ pub fn definition_stamp(path: &Path) -> DefinitionStamp {
 /// The definitions `path` inherits from, nearest first, each with its parsed
 /// JSON: `parent_tag` is looked up in the `_meta.json` beside it, and so on up
 /// the chain. A missing or unparseable link ends the walk, the same posture as
-/// [`merge_parent_schemas`].
+/// `merge_parent_schemas`.
 pub fn ancestor_definitions(path: &Path) -> Vec<(PathBuf, serde_json::Value)> {
     use serde_json::Value;
     let Some(dir) = path.parent() else { return Vec::new() };

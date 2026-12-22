@@ -424,7 +424,7 @@ fn specular_power(roughness: f32) -> f32 {
 }
 
 /// `0x140B335B0`: the factor between the two bases of the water fog formula.
-const WATER_MURKINESS_SCALE: f32 = 1.442_695;
+const WATER_MURKINESS_SCALE: f32 = std::f32::consts::LOG2_E;
 
 impl RenderMethod {
     /// What Reach's `shader` step (`0x140B32C00`, MCC Reach Sapien) works out

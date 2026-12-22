@@ -433,13 +433,13 @@ fn tiled_pixels<'a>(
     images: &TagBlock<'a>,
     textures: &X360Textures<'a>,
 ) -> Result<StoredPixels, BitmapFault> {
-    let texture = textures.texture(index, &e, images).map_err(x360_fault)?;
+    let texture = textures.texture(index, &e, images).map_err(|error| x360_fault(&error))?;
     let payload = texture.field.data_at().ok_or(BitmapFault::NoPixels)?;
     let seam = x360_secondary_len(&texture.resource).min(payload.len());
-    let surface = x360_surface(e, seam > 0).map_err(x360_fault)?;
+    let surface = x360_surface(e, seam > 0).map_err(|error| x360_fault(&error))?;
     let pair = match texture.pair {
         Some((partner, current)) => {
-            let other = x360_surface(partner, seam > 0).map_err(x360_fault)?;
+            let other = x360_surface(partner, seam > 0).map_err(|error| x360_fault(&error))?;
             Some((if current == 0 { [surface, other] } else { [other, surface] }, current))
         }
         None => None,
@@ -456,7 +456,7 @@ fn tiled_pixels<'a>(
 
 /// Why an Xbox 360 image's texture cannot be read, as a fault: it is not there,
 /// or its storage is none we know.
-fn x360_fault(error: BitmapError) -> BitmapFault {
+fn x360_fault(error: &BitmapError) -> BitmapFault {
     match error {
         BitmapError::X360ResourceMissing { .. } | BitmapError::EmptySurface { .. } => BitmapFault::NoPixels,
         _ => BitmapFault::UnknownFormat,

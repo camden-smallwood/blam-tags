@@ -2,7 +2,7 @@
 //! tools' tag-file backends (reach-tool_faux `tag_files.h:28`,
 //! `s_tag_files_shim`: "one table per kind of store"), as [`TagSource`], which
 //! implements the core's
-//! [`TagFilesBackend`](crate::tag_files::TagFilesBackend).
+//! [`TagFilesBackend`].
 //!
 //! A [`TagSource`] is a loose tags folder ([`single_tag_file_backend`]), a
 //! single tag file, a monolithic tag cache ([`crate::monolithic`]), or a set

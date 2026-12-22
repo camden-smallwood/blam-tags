@@ -440,7 +440,11 @@ impl FieldDefinition {
 
 /// The names a raw name says it had.
 fn former_names(raw: &str) -> Box<[Box<str>]> {
-    old_names(raw).map(|old| Box::from(&*clean_field_name(old))).filter(|old: &Box<str>| !old.is_empty()).collect()
+    old_names(raw)
+        .map(clean_field_name)
+        .filter(|old| !old.is_empty())
+        .map(|old| Box::from(old.as_ref()))
+        .collect()
 }
 
 impl Definitions {

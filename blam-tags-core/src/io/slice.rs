@@ -473,8 +473,8 @@ mod tests {
     }
 
     /// A chunk header in `endian`.
-    fn header(signature: &[u8; 4], version: u32, size: u32, endian: Endian) -> Vec<u8> {
-        let words = [u32::from_be_bytes(*signature), version, size];
+    fn header(signature: [u8; 4], version: u32, size: u32, endian: Endian) -> Vec<u8> {
+        let words = [u32::from_be_bytes(signature), version, size];
         words
             .iter()
             .flat_map(|word| match endian {
@@ -488,9 +488,9 @@ mod tests {
     fn a_chunk_is_read_within_its_size_and_to_its_end() {
         for endian in [Endian::Le, Endian::Be] {
             let mut data = vec![0u8; 3];
-            data.extend(header(b"tgda", 0, 6, endian));
+            data.extend(header(*b"tgda", 0, 6, endian));
             data.extend([1, 2, 3, 4, 5, 6]);
-            data.extend(header(b"tgda", 7, 0, endian));
+            data.extend(header(*b"tgda", 7, 0, endian));
             let mut input = Cursor::new(&data, 3, endian);
             let chunk = input.expect_chunk(u32::from_be_bytes(*b"tgda"), 0, "tgda").expect("the chunk");
             let mut content = input.within(chunk.size, "tgda").expect("its content");
@@ -526,7 +526,7 @@ mod tests {
         let little: Vec<u8> = (0..16).collect();
         let big: Vec<u8> = little.chunks(4).flat_map(|word| word.iter().rev().copied()).collect();
         let guid = Cursor::new(&little, 0, Endian::Le).guid();
-        assert_eq!(guid.map(|guid| guid.to_vec()), Ok(little.clone()));
+        assert_eq!(guid.map(|guid| guid.to_vec()), Ok(little));
         assert_eq!(Cursor::new(&big, 0, Endian::Be).guid(), guid);
     }
 }

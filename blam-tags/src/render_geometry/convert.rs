@@ -10,7 +10,7 @@
 //! - [`gen3_mesh_reader`]: Halo 3 to Halo 2 Anniversary.
 //! - [`halo2_section_reader`]: Halo 2's sections, of models and levels.
 //!
-//! Both go over the tag's rows as columns ([`RowReader`]): what a row holds
+//! Both go over the tag's rows as columns (`RowReader`): what a row holds
 //! and where is asked of the block once, never assumed, and never looked up by
 //! name for a vertex.
 
@@ -441,7 +441,7 @@ fn write_meshes(
         return work();
     }
     let mut done = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(&work)).collect();
+        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
         let mut done = Vec::new();
         for worker in workers {
             match worker.join() {
@@ -526,7 +526,7 @@ fn assemble(
                 subpart_lights: piece.draws.subpart_lights.into(),
                 nodes: piece.nodes,
                 streams,
-                source_vertices: keep_source.then(|| super::render_geometry::SourceVertices {
+                source_vertices: keep_source.then_some(super::render_geometry::SourceVertices {
                     count: plan.vertices,
                     indices: piece.source_indices,
                 }),
@@ -937,7 +937,8 @@ impl VertexRepair {
     /// A length off 1 by no more is left alone.
     const UNIT_SLACK: f32 = 0.0002;
     const MOST_TEXCOORD: f32 = 65_536.0;
-    const MOST_POSITION: f32 = 999_999.875;
+    /// Exactly 999,999.875.
+    const MOST_POSITION: f32 = f32::from_bits(0x4974_23fe);
 
     /// `None`: the game takes the vertices as stored. Halo 2 has no such step
     /// (its raw vertex block at 0xF2758C has no function).
@@ -955,9 +956,9 @@ impl VertexRepair {
     /// more than 0.0002: normalized. Else untouched. They are not made
     /// perpendicular.
     ///
-    /// Weights: not finite is 0, each cut to 0..1, **not** scaled to a sum of
-    /// 1. Texcoord and lightmap texcoord: not finite is (0, 0), cut to
-    /// +-65,536. Position: not finite is the origin, cut to +-999,999.875.
+    /// Weights: not finite is 0, each cut to 0..1, **not** scaled to sum to 1.
+    /// Texcoord and lightmap texcoord: not finite is (0, 0), cut to
+    /// ±65,536. Position: not finite is the origin, cut to ±999,999.875.
     pub fn apply(&self, vertex: &mut VertexIn) {
         vertex.normal = Self::direction(vertex.normal, self.normal);
         vertex.binormal = Self::direction(vertex.binormal, self.binormal);
@@ -2319,9 +2320,11 @@ mod tests {
         assert_eq!(geometry.meshes[0].pieces[0].indices.iter().collect::<Vec<_>>(), [0, 0, 0, 1, 2, 3]);
     }
 
+    type DrawnCorner = ([f32; 3], Vec<(u16, f32)>);
+
     /// The corners of every triangle in drawing order, with the node each
     /// follows.
-    fn drawn(mesh: &GeometryMesh) -> Vec<([f32; 3], Vec<(u16, f32)>)> {
+    fn drawn(mesh: &GeometryMesh) -> Vec<DrawnCorner> {
         let corners = mesh.pieces.iter().flat_map(|piece| {
             let view = piece.view();
             piece.indices.iter().map(move |index| (view.position(index), view.influences(index).collect()))
@@ -2467,7 +2470,7 @@ mod tests {
             ..VertexIn::default()
         };
         repair.apply(&mut vertex);
-        assert_eq!(vertex.position, [1.0, 999_999.875, -3.0]);
+        assert_eq!(vertex.position, [1.0, f32::from_bits(0x4974_23fe), -3.0]);
         assert_eq!(vertex.normal, [0.0, 0.0, 1.0001], "near enough to 1");
         assert_eq!(vertex.binormal, [0.0, 1.0, 0.0]);
         assert_eq!(vertex.tangent, [-1.0, 0.0, 0.0]);
