@@ -8,6 +8,7 @@ use std::sync::Arc;
 use blam_shade::interface::TextureKind;
 use blam_sim::camera::camera_rules::CameraRules;
 use blam_sim::camera::flying_camera::FlyingCamera;
+use blam_sim::effects::screen_effect::{ScreenEffectDefinition, ScreenLayer};
 use blam_sim::render::render_view::View;
 use blam_sim::render_methods::render_method_forms::DefaultImage;
 use blam_sim::scenario::scenario_lightmap::{BakedLight, instance_light};
@@ -52,6 +53,36 @@ fn forge_halo() -> Option<WorldShot> {
 
 fn m10(selection: Option<BspSelection>) -> Option<WorldShot> {
     WorldShot::level(GameId::HaloReach, r"levels\solo\m10\m10", selection)
+}
+
+#[test]
+fn reach_vision_screen_shaders_are_attached_view_effects() {
+    let Some(kit) = test_kits::kit(GameId::HaloReach) else { return };
+    let tags = kit.tags();
+    for (group, path, effects, has_stencil) in [
+        (b"weap", r"objects\weapons\rifle\sniper_rifle\sniper_rifle", "screen effects", false),
+        (b"bipd", r"objects\characters\spartans\spartans", "unit/screen effects", true),
+        (b"bipd", r"objects\characters\elite\elite", "unit/screen effects", true),
+    ] {
+        let object = tags.tag((group, path)).expect("vision effect owner");
+        let block = object.root().elements(effects);
+        let reference = block[0].reference("screen effect").expect("attached vision screen effect");
+        let effect = tags.runtime::<ScreenEffectDefinition>(reference, &()).expect("vision effect definition");
+        let element = &effect.effects[0];
+        assert!(element.first_person && element.third_person && element.only_attached_object);
+        assert!(!element.unattached, "{path}: a free camera cannot see this effect");
+        let shader = element.shader.as_ref().expect("vision shader");
+        assert_eq!(shader.layer, ScreenLayer::PreTransparents);
+        let tag = tags.tag(&shader.shader).expect("vision shader tag");
+        let bindings = tag.root().elements("render_method/parameters");
+        let uses = |name, mode| bindings.iter().any(|binding| {
+            binding.string_id("parameter name") == name
+                && binding.int("bitmap flags") & 0x10 != 0
+                && binding.int("bitmap extern RTT mode") == mode
+        });
+        assert!(uses("normal_map", 7), "{path}");
+        assert_eq!(uses("stencil_map", 8), has_stencil, "{path}");
+    }
 }
 
 fn camera([x, y, z, yaw, pitch]: Pose, size: [u32; 2]) -> View {

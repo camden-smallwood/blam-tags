@@ -52,7 +52,10 @@ pub enum ReachSlot {
     Albedo, AlbedoFaded, OcclusionTests, ObjectAlbedoDecals, DecalsAlbedo, DecalsBump, ShadowMaskClear, Shadows, Ssao,
     /// Drawn again: the ambient occlusion stamp and the shadow boxes overwrite the pattern.
     StippleAgain,
-    SinglePassMask, OcclusionPoll, SolidParticles, StaticLighting, StaticLightingFaded, DecalsLit, ScreenLights, ShadowedLights,
+    SinglePassMask, OcclusionPoll, SolidParticles, StaticLighting, StaticLightingFaded, DecalsLit,
+    /// Sapien `0x140B723F0`: layer 2 on the lit scene, before screen-space lights.
+    PreTransparentScreenEffects,
+    ScreenLights, ShadowedLights,
     WaterRipples, Water, UnderwaterFog, FogTable, ScreenFog, PlanarFog, SkyTransparents, PatchyFogPrepass,
     CamoLight, Transparents, CheapParticles, Splashes, DistortionMap, DistortionApply, Shields, LensFlares, HelpersUnder,
     ScreenEffects, Bloom, Composite, AntiAliasing, HelpersOver,

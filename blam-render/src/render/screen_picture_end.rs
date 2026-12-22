@@ -153,7 +153,7 @@ impl PictureEnd {
             shafts.shaders().into_iter().for_each(|shader| cx.sink.stage(shader));
         }
         if let Some(shaders) = &shaders {
-            shaders.shaders().into_iter().for_each(|shader| cx.sink.stage(shader));
+            shaders.shaders().for_each(|shader| cx.sink.stage(shader));
         }
         if let Some(blur) = &blur {
             blur.passes().into_iter().for_each(|pass| cx.sink.stage(pass.stage()));
@@ -451,6 +451,9 @@ impl FrameFeature<ReachGame> for PictureEnd {
 
     fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
         self.targets_for(cx, out);
+        if shows_post(cx.input) && let Some((shaders, view)) = self.shaders.as_ref().zip(cx.game.reach()) {
+            shaders.pre_transparent_targets(&view.screen.sample.shaders, out);
+        }
     }
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<ReachGame>) {
@@ -461,6 +464,9 @@ impl FrameFeature<ReachGame> for PictureEnd {
         }
         let Some(view) = cx.game.reach() else { return };
         let screen = &view.screen;
+        if shows_post(cx.input) && let Some(shaders) = &self.shaders {
+            shaders.pre_transparent_stages(&cx.input.view, &screen.sample.shaders, out);
+        }
         let bloom_view = BloomView { size: cx.caps.size, shafts: false, blend: None };
         let bloom = self.bloom(cx, bloom_view, &view.camera_effects, &Grading::None, ReachSlot::Bloom, out);
         if let Some(stage) = self.composite(&cx.input.view, screen, [&Grading::None; 2], 1.0, bloom, TargetRef::Ldr) {

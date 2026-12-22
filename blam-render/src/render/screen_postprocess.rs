@@ -14,13 +14,13 @@ use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock};
 
 use blam_shade::engine_constants::{DRAW_WGSL, PassScope};
-use blam_shade::interface::TextureKind;
+use blam_shade::interface::{TextureKind, TextureOrigin, texture_binding_name};
 use blam_shade::stage::ShaderStage;
 use blam_shade::uniform_writer::UniformValue;
 use blam_sim::effects::screen_effect::{Gen3ScreenShader, ScreenEffectDefinition, ScreenLayer};
 use blam_sim::render::camera_fx_settings::{CameraFxValues, LightshaftConstants};
 use blam_sim::render::render_view::View;
-use blam_sim::render_methods::surface_shader::surface_shader;
+use blam_sim::render_methods::surface_shader::{SurfaceShader, surface_shader};
 use blam_sim::visibility::visibility_collection::FadeRange;
 use blam_tags::TagReferenceAt;
 use blam_tags::game::GameId;
@@ -34,6 +34,7 @@ use crate::rasterizer::rasterizer_states::{CompareKey, PassState};
 use crate::rasterizer::rasterizer_vertex_definitions::{VertexFormat, VertexLayout, attribute, position_layout};
 use crate::rasterizer::rasterizer_wgsl::BILINEAR_WGSL;
 use crate::render::render_frame_ids::{StageId, TargetId};
+use crate::render::render_frame_slots::ReachSlot;
 use crate::render::render_game_frame::{FrameGame, StageList};
 use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
 use crate::render::render_layer_filter::Layer;
@@ -41,19 +42,20 @@ use crate::render::render_mesh::{MeshDesc, MeshPart};
 use crate::render::render_object_model::PrtKind;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{
-    Content, DrawOverrides, DrawStage, FullScreenShader, FullScreenStage, OverrideValue, PassFilter, Read, Select, StageDesc, StageView, TargetDesc,
+    Content, DrawOverrides, DrawStage, FullScreenShader, FullScreenStage, OverrideValue, PassFilter, Read, Select, StageDesc, StageKind, StageView, TargetDesc,
     TargetRef, TargetSet, TargetSize, TextureSlot,
 };
 use crate::render::render_structure::LightKind;
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_volume_meshes::screen_mesh;
 use crate::render::screen_bloom::{BloomGaussian, gaussian_pass, size_row};
+use crate::render::views::game_views::ReachGame;
 use crate::render_methods::engine_rows::ExternTexture;
 use crate::render_methods::gen3_entries::{EntrySpec, ShaderEntry, StateRule};
-use crate::render_methods::gen3_material::Gen3Material;
-use crate::render_methods::material_build::SurfaceInputs;
+use crate::render_methods::gen3_material::{EntryPlan, Gen3Material};
+use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs, baked_sampler};
 use crate::render_methods::render_method_submit::{DrawContext, EntryName, MaterialEntry, MaterialId, MaterialPasses, MaterialTexture, VertexKind};
-use crate::render_methods::shader_pass::{DrawSlots, ShaderPass};
+use crate::render_methods::shader_pass::{DrawSlots, ShaderPass, texture_index};
 
 // ---------------------------------------------------------------------------
 // A pass over frame targets
@@ -413,22 +415,29 @@ const SHADER_COPY: TargetRef = TargetRef::Frame(TargetId::Resolved);
 /// The picture as a screen shader is laid over it: in light, as the games' sRGB
 /// surface blends.
 const SHADER_LIGHT: TargetRef = TargetRef::Frame(TargetId::BloomFull);
+/// Reach uses surface 17 for the `screen shader normal` bitmap mode.
+const REACH_NORMAL_COPY: TargetRef = TargetRef::Frame(TargetId::PostSource);
+
+#[derive(Debug)]
+struct ReachScreenDraw {
+    quad: ScreenQuad,
+    state: PassState,
+    normals: Vec<(u32, SamplerState)>,
+}
 
 /// The full-screen shaders that screen effects ask for (`shader effect` of ODST
-/// and Reach, material shaders of Halo 4 and Halo 2 Anniversary). Each one reads
-/// a copy of the picture and is laid over it with its own blend.
+/// and Reach, material shaders of Halo 4 and Halo 2 Anniversary).
 #[derive(Debug)]
 pub struct ScreenShaders {
     copy: ScreenPass,
     under: ScreenPass,
     encode: ScreenPass,
     quads: Vec<(TagReference, ScreenQuad)>,
+    pre_transparents: Vec<(TagReference, ReachScreenDraw)>,
+    normal_copy: Option<ScreenPass>,
 }
 
-/// Whether a shader draws over the finished picture. Reach's
-/// `pre-transparents` layer draws in the middle of the scene (X360
-/// `0x8302A358`); over the finished picture it would hide what it should lie
-/// under, so it is left out.
+/// Whether a shader draws over the finished picture.
 fn over_the_picture(layer: ScreenLayer) -> bool {
     match layer {
         ScreenLayer::PreUi | ScreenLayer::PostUi => true,
@@ -440,30 +449,55 @@ impl ScreenShaders {
     /// A material for each shader an effect in reach names; `None` without one:
     /// then no frame has a stage for them.
     pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
+        let game = cx.known_game()?;
+        let reach_level = game == GameId::HaloReach && cx.level.is_some();
         let global = cx.level.and_then(|level| level.scenario.settings.area_screen_effect.as_ref())
             .and_then(|reference| cx.tags.noted(cx.tags.runtime::<ScreenEffectDefinition>(reference, &())));
-        let mut wanted: Vec<&TagReference> = Vec::new();
+        let mut wanted = Vec::new();
         let screens = global.iter().chain(&cx.effects.runnable().screens);
         for shader in screens.flat_map(|screen| &screen.effects).filter_map(|element| element.shader.as_ref()) {
-            if over_the_picture(shader.layer) && !wanted.contains(&&shader.shader) {
-                wanted.push(&shader.shader);
+            if (over_the_picture(shader.layer) || reach_level) && !wanted.contains(&(&shader.shader, shader.layer)) {
+                wanted.push((&shader.shader, shader.layer));
             }
         }
         if wanted.is_empty() {
             return Ok(None);
         }
-        let Some(entries) = screen_entries(cx.known_game()?) else { return Ok(None) };
+        let Some(entries) = screen_entries(game) else { return Ok(None) };
         let build = cx.materials()?;
-        let mut quads = Vec::with_capacity(wanted.len());
-        for reference in wanted {
+        let mut quads = Vec::new();
+        let mut pre_transparents = Vec::new();
+        for (reference, layer) in wanted {
             let at = reference.group.map(|group| TagReferenceAt { group, name: &reference.path });
             let shader = surface_shader(cx.tags, at);
-            match Gen3Material::new(build, &shader, entries, LightKind::None, PrtKind::None, SurfaceInputs::default()) {
-                Ok(material) => quads.push((reference.clone(), ScreenQuad::on(sink, SCREEN_SHADER, material, corner_mesh))),
-                Err(why) => cx.note(format!("{}: the screen shader is not drawn: {why}", reference.path)),
+            let material = Gen3Material::new(build, &shader, entries, LightKind::None, PrtKind::None, SurfaceInputs::default());
+            let result = material.and_then(|material| {
+                if layer == ScreenLayer::PreTransparents {
+                    let entry = material.entry(SCREEN_SHADER, VertexKind::World).ok_or("missing screen entry")?;
+                    let normals = reach_normal_bindings(cx, at, build, &material, entry)?;
+                    // Sapien `0x140A5BE14` sets color-write mask 7 for the draw.
+                    let state = PassState {
+                        blend: entry.pass.state.blend,
+                        write_mask: [(wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN | wgpu::ColorWrites::BLUE).bits() as u8; 4],
+                        ..screen_state()
+                    };
+                    let quad = ScreenQuad::on(sink, SCREEN_SHADER, material, corner_mesh);
+                    pre_transparents.push((reference.clone(), ReachScreenDraw { quad, state, normals }));
+                } else {
+                    quads.push((reference.clone(), ScreenQuad::on(sink, SCREEN_SHADER, material, corner_mesh)));
+                }
+                Ok(())
+            });
+            if let Err(why) = result {
+                cx.note(format!("{}: the screen shader is not drawn: {why}", reference.path));
             }
         }
-        Ok((!quads.is_empty()).then(|| Self::with_quads(quads)))
+        Ok((!quads.is_empty() || !pre_transparents.is_empty()).then(|| {
+            let mut shaders = Self::with_quads(quads);
+            shaders.normal_copy = pre_transparents.iter().any(|(_, draw)| !draw.normals.is_empty()).then(turned_copy_pass);
+            shaders.pre_transparents = pre_transparents;
+            shaders
+        }))
     }
 
     fn with_quads(quads: Vec<(TagReference, ScreenQuad)>) -> Self {
@@ -473,11 +507,13 @@ impl ScreenShaders {
             under: ScreenPass::new("screen shader under", 1, 0, &under),
             encode: ScreenPass::new("screen shader encode", 2, 0, &encode),
             quads,
+            pre_transparents: Vec::new(),
+            normal_copy: None,
         }
     }
 
-    pub(crate) fn shaders(&self) -> [&Arc<ShaderStage>; 3] {
-        [&self.copy, &self.under, &self.encode].map(ScreenPass::stage)
+    pub(crate) fn shaders(&self) -> impl Iterator<Item = &Arc<ShaderStage>> {
+        [&self.copy, &self.under, &self.encode].into_iter().chain(&self.normal_copy).map(ScreenPass::stage)
     }
 
     /// The quads to draw for `shaders`, in their order. A shader that is there
@@ -495,9 +531,15 @@ impl ScreenShaders {
         for (_, quad) in &mut self.quads {
             quad.rebase(at);
         }
+        for (_, draw) in &mut self.pre_transparents {
+            draw.quad.rebase(at);
+        }
     }
 
     pub(crate) fn targets(&self, out: &mut Vec<TargetDesc>) {
+        if self.quads.is_empty() {
+            return;
+        }
         out.extend([
             TargetDesc::full(TargetId::Resolved, wgpu::TextureFormat::Rgba8UnormSrgb),
             TargetDesc::full(TargetId::BloomFull, wgpu::TextureFormat::Rgba16Float),
@@ -513,12 +555,89 @@ impl ScreenShaders {
             out.push(slot, self.encode.draw(StageId::ScreenShaders, &[SHADER_LIGHT, SHADER_COPY], TargetRef::Ldr, &[]));
         }
     }
+
+    fn chosen_pre_transparents<'a>(&'a self, shaders: &'a [Gen3ScreenShader]) -> impl Iterator<Item = &'a ReachScreenDraw> {
+        shaders.iter()
+            .filter(|shader| shader.layer == ScreenLayer::PreTransparents && shader.alpha > 0.0)
+            .take(MOST_SCREEN_SHADERS)
+            .filter_map(|shader| self.pre_transparents.iter().find(|(reference, _)| *reference == shader.shader).map(|(_, draw)| draw))
+    }
+
+    pub(crate) fn pre_transparent_targets(&self, shaders: &[Gen3ScreenShader], out: &mut Vec<TargetDesc>) {
+        if self.chosen_pre_transparents(shaders).any(|draw| !draw.normals.is_empty()) {
+            out.push(TargetDesc::full(TargetId::PostSource, wgpu::TextureFormat::Rgb10a2Unorm));
+        }
+    }
+
+    pub(crate) fn pre_transparent_stages(&self, view: &View, shaders: &[Gen3ScreenShader], out: &mut StageList<ReachGame>) {
+        let slot = ReachSlot::PreTransparentScreenEffects;
+        let id = StageId::ScreenShaders;
+        let mut copy = self.normal_copy.as_ref();
+        for draw in self.chosen_pre_transparents(shaders) {
+            let mut overrides = shader_coordinates();
+            let mut reads = &[][..];
+            if !draw.normals.is_empty() {
+                if let Some(copy) = copy.take() {
+                    out.push(slot, copy.draw(id, &[TargetRef::Frame(TargetId::Normal)], REACH_NORMAL_COPY, &[]));
+                }
+                reads = &[REACH_NORMAL_COPY];
+                overrides.textures.extend(draw.normals.iter().map(|&(index, sampler)| {
+                    (None, TextureSlot::Index(index), MaterialTexture::frame(REACH_NORMAL_COPY, sampler))
+                }));
+            }
+            let targets = TargetSet { color: vec![TargetRef::Hdr], depth: None, inputs: Vec::new() };
+            let mut stage = draw.quad.draw(id, view, targets, reads, overrides);
+            if let StageKind::Draw(stage) = &mut stage.kind {
+                stage.state_override = Some(draw.state.clone());
+            }
+            out.push(slot, stage);
+        }
+    }
 }
 
-/// The picture where a screen shader reads it, and the vertex stage's transforms
-/// as the identity: the corners already carry the texture coordinates of the
-/// whole picture.
-fn shader_overrides() -> DrawOverrides {
+/// Reach's bitmap RTT modes are distinct from shader externs. Its material
+/// submit (Sapien `0x140B5B780`) binds 7 to the normals and 8 to a stencil view
+/// of surface 9. The latter is not a material texture our frame can bind.
+/// Check only the bitmaps actually read by this entry; tags can carry old
+/// parameters from an earlier choice of options.
+fn reach_normal_bindings(
+    cx: &LoadCx<'_>, at: Option<TagReferenceAt<'_>>, build: &MaterialBuild<'_>, material: &Gen3Material,
+    entry: &EntryPlan,
+) -> Result<Vec<(u32, SamplerState)>, String> {
+    let at = at.ok_or("missing Reach screen shader reference")?;
+    let tag = cx.tags.tag(at).map_err(|error| error.to_string())?;
+    let root = tag.root();
+    let parameters = root.elements("render_method/parameters");
+    let SurfaceShader::Method(method) = material.finished() else { return Err("expected a Reach screen render method".into()) };
+    let interface = entry.pass.interface.as_deref().ok_or("missing screen shader bindings")?;
+    let mut normals = Vec::new();
+    for binding in &interface.textures {
+        let (origin, name) = texture_binding_name(&binding.name);
+        if origin != TextureOrigin::UserParameter {
+            continue;
+        }
+        let Some(parameter) = method.method.parameters.iter().find(|parameter| &*parameter.parameter_name == name) else { continue };
+        if parameter.bitmap_flags & 0x10 == 0 {
+            continue;
+        }
+        let authored = parameters.iter().find(|parameter| parameter.string_id("parameter name") == name)
+            .ok_or_else(|| format!("{name}: inherited screen bitmap RTT mode is unavailable"))?;
+        match authored.int("bitmap extern RTT mode") {
+            0 => {}
+            7 => {
+                let bitmap = method.parameter(name).and_then(|parameter| parameter.bitmap.as_ref()).ok_or("missing screen normal sampler")?;
+                let sampler = baked_sampler(bitmap.sampler, Some(GameId::HaloReach), build.anisotropy_level);
+                normals.push((texture_index(binding), sampler));
+            }
+            8 => return Err(format!("{name}: the pre-transparents shader needs a stencil texture")),
+            mode => return Err(format!("{name}: bitmap RTT mode {mode} is unavailable before transparents")),
+        }
+    }
+    Ok(normals)
+}
+
+/// The corners already carry the texture coordinates of the whole picture.
+fn shader_coordinates() -> DrawOverrides {
     const TRANSFORMS: [&str; 5] = [
         "screenspace_sampler_xform",
         "screenspace_to_pixelspace_xform_vs",
@@ -526,14 +645,20 @@ fn shader_overrides() -> DrawOverrides {
         "k_vs_screen_screenspace_to_pixel_xform",
         "k_vs_screen_screenspace_xform",
     ];
-    let picture = MaterialTexture::frame(SHADER_COPY, SamplerState::bilinear_clamp());
     DrawOverrides {
         values: TRANSFORMS.iter().map(|name| (None, *name, OverrideValue::Vec4([1.0, 1.0, 0.0, 0.0]))).collect(),
+        ..DrawOverrides::default()
+    }
+}
+
+fn shader_overrides() -> DrawOverrides {
+    let picture = MaterialTexture::frame(SHADER_COPY, SamplerState::bilinear_clamp());
+    DrawOverrides {
         textures: vec![
             (None, TextureSlot::Role(ExternTexture::SceneColor), picture.clone()),
             (None, TextureSlot::Role(ExternTexture::SceneCopy), picture),
         ],
-        ..DrawOverrides::default()
+        ..shader_coordinates()
     }
 }
 
@@ -710,5 +835,39 @@ mod tests {
         assert_eq!(slots(&vec![a; 12]).len(), 8);
         assert_eq!(slots(&[shader("a", ScreenLayer::PreUi, 0.0), shader("c", ScreenLayer::PostUi, 1.0), b]), [5]);
         assert!(slots(&[shader("a", ScreenLayer::PreTransparents, 1.0)]).is_empty());
+    }
+
+    #[test]
+    fn reach_screen_shaders_share_one_normal_copy_and_draw_into_hdr() {
+        let early = shader("a", ScreenLayer::PreTransparents, 1.0);
+        let mut shaders = ScreenShaders::with_quads(Vec::new());
+        shaders.normal_copy = Some(turned_copy_pass());
+        shaders.pre_transparents.push((early.shader.clone(), ReachScreenDraw {
+            quad: ScreenQuad::placed(3, SCREEN_SHADER),
+            state: screen_state(),
+            normals: vec![(0, SamplerState::point_clamp())],
+        }));
+        let inactive = [shader("a", ScreenLayer::PreUi, 1.0), shader("a", ScreenLayer::PreTransparents, 0.0)];
+        let mut targets = Vec::new();
+        shaders.pre_transparent_targets(&inactive, &mut targets);
+        let mut out = StageList::new();
+        shaders.pre_transparent_stages(&View::default(), &inactive, &mut out);
+        assert!(targets.is_empty() && out.finish().is_empty());
+
+        let sample = [inactive[0].clone(), early.clone(), early];
+        shaders.pre_transparent_targets(&sample, &mut targets);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, TargetId::PostSource);
+        let mut out = StageList::new();
+        shaders.pre_transparent_stages(&View::default(), &sample, &mut out);
+        let stages = out.finish();
+        let [copy, first, second] = stages.as_slice() else { panic!("one copy followed by two draws") };
+        assert_eq!(copy.targets.inputs, [TargetRef::Frame(TargetId::Normal)]);
+        assert_eq!(copy.targets.color, [REACH_NORMAL_COPY]);
+        for draw in [first, second] {
+            assert_eq!(draw.targets.color, [TargetRef::Hdr]);
+            assert_eq!(draw.reads, [(REACH_NORMAL_COPY, Read::Material)]);
+            assert!(draw.targets.depth.is_none());
+        }
     }
 }

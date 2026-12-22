@@ -439,6 +439,8 @@ mod tests {
         for (slot, id) in [
             (ReachSlot::Transparents, StageId::Transparents),
             (ReachSlot::SkyTransparents, StageId::SkyTransparents),
+            (ReachSlot::ScreenLights, StageId::ScreenLights),
+            (ReachSlot::PreTransparentScreenEffects, StageId::ScreenShaders),
             (ReachSlot::StaticLighting, StageId::StaticLighting),
             (ReachSlot::SinglePassMask, StageId::SinglePassMask),
             (ReachSlot::ObjectAlbedoDecals, StageId::ObjectAlbedoDecals),
@@ -460,6 +462,8 @@ mod tests {
                 StageId::ObjectAlbedoDecals,
                 StageId::SinglePassMask,
                 StageId::StaticLighting,
+                StageId::ScreenShaders,
+                StageId::ScreenLights,
                 StageId::SkyTransparents,
                 StageId::Transparents,
             ]
