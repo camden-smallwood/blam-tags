@@ -36,7 +36,9 @@ const LEVELS: [LevelCase; 7] = [
     LevelCase { game: GameId::Halo3, key: "guardian", scenario: r"levels\multi\guardian\guardian", required: &[Layer::Structure, Layer::Objects, Layer::Lights, Layer::Shadows, Layer::Flares, Layer::Post], visr: false },
     LevelCase { game: GameId::Halo3Odst, key: "sc100", scenario: r"levels\atlas\sc100\sc100", required: &[Layer::Structure, Layer::Objects, Layer::Post], visr: true },
     LevelCase { game: GameId::HaloReach, key: "settlement", scenario: r"levels\multi\30_settlement\30_settlement", required: &[Layer::Structure, Layer::Objects, Layer::Post], visr: false },
-    LevelCase { game: GameId::Halo4, key: "valhalla", scenario: r"levels\multi\z11_valhalla\z11_valhalla", required: &[Layer::Structure, Layer::Objects, Layer::Water, Layer::Post], visr: false },
+    // Valhalla's 12 nonempty cluster meshes contain only river water.
+    // The opaque terrain is instanced, so these are two independent layers.
+    LevelCase { game: GameId::Halo4, key: "valhalla", scenario: r"levels\multi\z11_valhalla\z11_valhalla", required: &[Layer::Instances, Layer::Objects, Layer::Water, Layer::Post], visr: false },
     LevelCase { game: GameId::Halo2Amp, key: "zanzibar", scenario: r"levels\sway\ca_zanzibar\ca_zanzibar", required: &[Layer::Structure, Layer::Objects, Layer::Post], visr: false },
 ];
 
@@ -88,7 +90,14 @@ fn level_toggles(case: &LevelCase) {
     }
     assert_eq!(available.visr, case.visr, "{}: VISR availability", case.key);
 
-    let mut input = opening_input(&shot);
+    // Zanzibar's only nonempty cluster mesh is in cluster 5. Look down
+    // toward it from the recorded spawn; the level opening test above
+    // separately checks the horizontal camera.
+    let mut input = if case.game == GameId::Halo2Amp {
+        shot.input(view_at(case.game, [-15.805673, 0.097094774, 2.3325815], 0.785_398_3, -0.350_000_08, [1600, 1000]))
+    } else {
+        opening_input(&shot)
+    };
     // The frame must start drawing with the same eye and clock for every toggle.
     let on = draw(&mut shot, &input, case.key);
     for layer in Layer::ALL.into_iter().filter(|&layer| available.has(layer)) {
@@ -97,8 +106,8 @@ fn level_toggles(case: &LevelCase) {
         let off = draw(&mut shot, &input, &key);
         let world = &shot.preview.world;
         assert!(off.frame.visible.set.instances.iter().all(|&(slot, _)| world.instances.get(slot).layer != layer), "{key}: a hidden instance is still visible");
-        if layer == Layer::Structure {
-            assert!(compare(&on.ldr, &off.ldr, LSB).differing > 0, "{key}: hiding the structure did not change the picture");
+        if layer == Layer::Structure || (case.game == GameId::Halo4 && layer == Layer::Instances) {
+            assert!(compare(&on.ldr, &off.ldr, LSB).differing > 0, "{key}: hiding the level geometry did not change the picture");
         }
         if case.game == GameId::Halo3 {
             halo3_lighting_toggle(layer, &on.frame, &off.frame, &key);
