@@ -1,5 +1,5 @@
-//! Reach writes its fully lit plants into the main accumulation, with
-//! normal and inverted stencil coverage for a transition between two LODs.
+//! Reach shades plants in its single pass, with normal and inverted
+//! stencil coverage for a transition between two LODs.
 
 use blam_shade::shader_library::engine_shaders::*;
 use blam_sim::decorators::decorator_rules::{DecoratorLodRule, InstanceEncoding};
@@ -11,7 +11,7 @@ use crate::decorators::decorator_passes::{self, SetPass, engine_pass};
 use crate::rasterizer::rasterizer_states::{CullKey, PassState};
 use crate::rasterizer::rasterizer_stencil_modes::reach_stencil_mode;
 use crate::rasterizer::rasterizer_stipple_reach::{MODE_FADE, SINGLE_PASS_BITS};
-use crate::render::render_frame_ids::StageId;
+use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_stages::{DrawStage, PassFilter, Select, StageDesc, TargetRef, TargetSet};
 use crate::render_methods::material_build::MaterialBuild;
@@ -60,7 +60,8 @@ impl DecoratorPass for ReachDecoratorPass {
 
     fn stage(&self) -> StageDesc {
         StageDesc {
-            targets: TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), ..TargetSet::default() },
+            // The fullscreen single-pass resolve replaces HDR with the contents of surface 16.
+            targets: TargetSet { color: vec![TargetRef::Frame(TargetId::Albedo)], depth: Some(TargetRef::Depth), ..TargetSet::default() },
             stencil_reference: SINGLE_PASS_BITS | 4,
             ..StageDesc::draw(StageId::Decorators, DrawStage {
                 select: Select { tags: DrawableTags::DECORATOR, pass: PassFilter::All }, entry: DECORATOR, ..DrawStage::default()

@@ -213,11 +213,13 @@ impl ReachSsaoDefinition {
 // ---------------------------------------------------------------------------
 // The passes
 
-/// `rows[0]`: `View::depth_to_distance`.
+/// `rows[0]`: `View::depth_to_distance`. Pack the taps in the kit's top-down
+/// order; world depth in this renderer has its bottom row first.
 const DOWNSAMPLE_WGSL: &str = r"
 fn distance_at(p: vec2<i32>) -> f32 {
     let last = vec2<i32>(textureDimensions(input0)) - vec2<i32>(1);
-    let depth = textureLoad(input0, clamp(p, vec2<i32>(0), last), 0).r;
+    let source = vec2<i32>(p.x, last.y - p.y);
+    let depth = textureLoad(input0, clamp(source, vec2<i32>(0), last), 0).r;
     let k = rows[0];
     let over = k.x + k.y * depth;
     // Nothing is there: the farthest a half float holds.
@@ -274,7 +276,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 }
 ";
 
-/// Writes no color: what is left stamps the stencil.
+/// Writes no color: what is left stamps the stencil. `rows[0].x` is the full
+/// height, for mapping the world stencil into the top-down edge mask.
 const STAMP_WGSL: &str = r"
 fn at(p: vec2<i32>) -> f32 {
     let last = vec2<i32>(textureDimensions(input0)) - vec2<i32>(1);
@@ -283,7 +286,8 @@ fn at(p: vec2<i32>) -> f32 {
 
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) {
-    let t = frag.xy / 4.0 - vec2<f32>(0.5);
+    let screen = vec2<f32>(frag.x, rows[0].x - frag.y);
+    let t = screen / 4.0 - vec2<f32>(0.5);
     let f = fract(t);
     let c = vec2<i32>(floor(t));
     let top = mix(at(c), at(c + vec2<i32>(1, 0)), f.x);
@@ -294,8 +298,10 @@ fn fs_main(@builtin(position) frag: vec4<f32>) {
 }
 ";
 
-/// `rows`: [`ReachSsaoDefinition::rows`]. The pixel's own depth is its quarter
-/// of the block's texel, so that the depth buffer is free for the stencil.
+/// `rows[0..6]`: [`ReachSsaoDefinition::rows`]; `rows[6].x`: full height.
+/// The pixel's own depth is its quarter of the block's texel, so that the depth
+/// buffer is free for the stencil. The DX11 tap offsets are asymmetric, so the
+/// kernel must run in the same top-down coordinates as the packed depths.
 const OCCLUSION_WGSL: &str = r"
 fn at(p: vec2<i32>) -> vec4<f32> {
     let last = vec2<i32>(textureDimensions(input0)) - vec2<i32>(1);
@@ -320,7 +326,7 @@ fn pair(b: vec2<i32>, center: f32, x0: i32, y0: i32, x1: i32, y1: i32) -> f32 {
 
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let p = vec2<i32>(frag.xy);
+    let p = vec2<i32>(vec2<f32>(frag.x, rows[6].x - frag.y));
     let b = p / 2;
     let block = at(b);
     var depths = array<f32, 4>(block.x, block.y, block.z, block.w);
@@ -395,8 +401,8 @@ impl ReachSsao {
             depths: ScreenPass::new("reach ssao downsample", 1, 1, DOWNSAMPLE_WGSL),
             edges: ScreenPass::new("reach ssao mask generate", 1, 1, EDGES_WGSL),
             edges_max: ScreenPass::new("reach ssao mask max", 1, 0, EDGES_MAX_WGSL),
-            stamp: ScreenPass::new("reach ssao stamp", 1, 0, STAMP_WGSL),
-            occlusion: ScreenPass::new("reach ssao hdao", 1, 6, OCCLUSION_WGSL),
+            stamp: ScreenPass::new("reach ssao stamp", 1, 1, STAMP_WGSL),
+            occlusion: ScreenPass::new("reach ssao hdao", 1, 7, OCCLUSION_WGSL),
         }
     }
 
@@ -406,6 +412,9 @@ impl ReachSsao {
 
     fn list(&self, view: &View) -> [StageDesc; 5] {
         let clips = [self.definition.near_clip, self.definition.far_clip, 0.0, 0.0];
+        let screen = [view.size[1] as f32, 0.0, 0.0, 0.0];
+        let [corner, bounds, curve, fade, scale, offset] = self.definition.rows();
+        let occlusion = [corner, bounds, curve, fade, scale, offset, screen];
         [
             self.depths.draw(StageId::SsaoDepth, &[TargetRef::Depth], DEPTHS, &[view.depth_to_distance()]),
             self.edges.draw(StageId::SsaoMask, &[DEPTHS], EDGES, &[clips]),
@@ -415,12 +424,12 @@ impl ReachSsao {
                 content: Content::Keep,
                 state: Some(stamp_state()),
                 stencil_reference: STAMP_REFERENCE,
-                ..self.stamp.draw(StageId::SsaoStamp, &[EDGES_MAX], EDGES_MAX, &[])
+                ..self.stamp.draw(StageId::SsaoStamp, &[EDGES_MAX], EDGES_MAX, &[screen])
             },
             StageDesc {
                 targets: TargetSet { color: vec![SHADOW_MASK], depth: Some(TargetRef::Depth), inputs: vec![DEPTHS] },
                 stencil_reference: TEST_REFERENCE,
-                ..self.occlusion.draw_over(StageId::SsaoApply, &[DEPTHS], SHADOW_MASK, &self.definition.rows(), occlusion_state())
+                ..self.occlusion.draw_over(StageId::SsaoApply, &[DEPTHS], SHADOW_MASK, &occlusion, occlusion_state())
             },
         ]
     }
