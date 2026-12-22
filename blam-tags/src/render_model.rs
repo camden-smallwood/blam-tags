@@ -23,7 +23,8 @@
 //! Targets H3 / Reach MCC tags where every render mesh stores its
 //! buffers inline under `render geometry/per mesh temporary[i]`.
 
-use crate::tag_files::tag_groups::{TagField, TagStruct};
+use crate::tag_files::read_plan::{Reads, Want};
+use crate::tag_files::tag_groups::{TagBlock, TagStruct};
 use crate::tag_files::tag_fields::TagFieldData;
 use crate::tag_files::single_tag_file::TagFile;
 use crate::game::Game;
@@ -32,6 +33,11 @@ use crate::geometry::{
     strip_to_list_u32, CompressionBounds,
 };
 use crate::math::{RealOrientation, RealPlane3d, RealPoint2d, RealPoint3d, RealQuaternion, RealVector3d};
+use crate::render_geometry::convert::{
+    Gen3VertexRows, MeshFault, NodeIndexField, Row, RowFields, RowReader, Rows, StripIndexField, WordField, decompress,
+    halo2_influences, halo2_vertex, halo2_vertex_rows, of_halo2_vertex, through_node_map, weighted_first,
+};
+use crate::render_geometry::VertexIn;
 use crate::typed_enums::{Enum, Flags};
 
 //================================================================================
@@ -121,12 +127,13 @@ pub enum PartFlags {
 ///     entirely (invisible `z_invis_lightquad` surfaces baked only to
 ///     feed the offline lightmapper).
 ///   - the remainder route by `is_transparent ? Transparent : (type & 3)`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug,
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default,
          num_derive::FromPrimitive, num_derive::ToPrimitive,
          strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
 #[strum(ascii_case_insensitive)]
 #[repr(i8)]
 pub enum GeometryPartType {
+    #[default]
     #[strum(serialize = "opaque not drawn")] OpaqueNotDrawn = 0,
     #[strum(serialize = "opaque shadow only")] OpaqueShadowOnly = 1,
     #[strum(serialize = "opaque shadow casting")] OpaqueShadowCasting = 2,
@@ -873,9 +880,7 @@ pub struct RenderMeshPart {
     /// [`RenderMesh`] is self-contained — no second walk of the raw
     /// `Geometry.part_sorting_position` block needed.
     pub sort_position: Option<SortingPosition>,
-    /// The part's `flags`, where a reader sets them (level meshes; the
-    /// gen3 render-model decoders carry the detail-cull bits); empty
-    /// otherwise.
+    /// The part's flags, where its format has some; else none is set.
     pub flags: MeshPartFlags,
 }
 
@@ -910,16 +915,274 @@ pub struct MeshPartFlags {
 }
 
 impl MeshPartFlags {
-    /// A gen3 render geometry part's `part flags`, by option name, as far
-    /// as the render-model decoders carry them: the two detail-cull bits and
-    /// `transparent should output depth for DoF`.
-    pub fn of_part_detail(part: &TagStruct<'_>) -> Self {
-        let flags: Flags<PartFlags, u32> = part.flags_named("part flags").unwrap_or_default();
-        MeshPartFlags {
-            draw_cull_distance_medium: flags.contains(PartFlags::DrawCullDistanceMedium),
-            draw_cull_distance_close: flags.contains(PartFlags::DrawCullDistanceClose),
-            transparent_should_output_depth_for_dof: flags.contains(PartFlags::TransparentShouldOutputDepthForDof),
-            ..MeshPartFlags::default()
+    /// The `part flags` of Halo 3 to Halo 2 Anniversary. Two names for one flag
+    /// are Reach's and Halo 4's.
+    fn of(flags: Flags<PartFlags, u32>) -> Self {
+        use PartFlags as F;
+        Self {
+            is_water_surface: flags.contains(F::IsWaterSurface),
+            per_vertex_lightmap_part: flags.contains(F::PerVertexLightmapPart),
+            transparent: flags.test_any(&[F::Transparent, F::IsTransparent]),
+            cannot_render_single_pass: flags.test_any(&[F::CannotRenderSinglePassRender, F::CannotSinglePassRender]),
+            cannot_render_two_pass: flags.test_any(&[F::CannotRenderTwoPass, F::CannotTwoPass]),
+            subparts_has_uberlights_info: flags.contains(F::SubpartsHasUberlightsInfo),
+            has_transparent_sorting_plane: flags.contains(F::HasTransparentSortingPlane),
+            ignored_by_lightmapper: flags.contains(F::IgnoredByLightmapper),
+            override_triangle_list: false,
+            draw_cull_distance_medium: flags.contains(F::DrawCullDistanceMedium),
+            draw_cull_distance_close: flags.contains(F::DrawCullDistanceClose),
+            transparent_should_output_depth_for_dof: flags.contains(F::TransparentShouldOutputDepthForDof),
+        }
+    }
+}
+
+/// What is drawn of a mesh's triangles.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MeshDraws {
+    pub parts: Vec<RenderMeshPart>,
+    pub subparts: Vec<RenderMeshSubpart>,
+    /// By subpart, its `analytical light index` (-1: none); empty where the
+    /// format has none.
+    pub subpart_lights: Vec<i32>,
+}
+
+impl MeshDraws {
+    /// Cuts every range to an index buffer of this length.
+    pub(crate) fn keep_to(&mut self, indices: usize) {
+        let parts = self.parts.iter_mut().map(|part| (&mut part.index_start, &mut part.index_count));
+        let subparts = self.subparts.iter_mut().map(|subpart| (&mut subpart.index_start, &mut subpart.index_count));
+        for (start, count) in parts.chain(subparts) {
+            (*start, *count) = span_within(indices, *start as usize, *count as usize);
+        }
+    }
+}
+
+/// A range of a buffer of `indices`, cut to it.
+fn span_within(indices: usize, start: usize, count: usize) -> (u32, u32) {
+    let start = start.min(indices);
+    (start as u32, count.min(indices - start) as u32)
+}
+
+/// The parts and subparts of one mesh of Halo 3 to Halo 2 Anniversary as the
+/// tag has them, over indices that may still be a strip.
+#[derive(Default)]
+pub(crate) struct MeshParts {
+    parts: Vec<StoredPart>,
+    subparts: Vec<StoredSubpart>,
+}
+
+struct StoredPart {
+    /// Its range is the part's own.
+    part: RenderMeshPart,
+    subparts: std::ops::Range<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct StoredSubpart {
+    start: usize,
+    count: usize,
+    light: i32,
+}
+
+struct PartFields;
+
+impl PartFields {
+    const MATERIAL: usize = 0;
+    const SORTING: usize = 1;
+    const INDEX_START: usize = 2;
+    const INDEX_COUNT: usize = 3;
+    const SUBPART_START: usize = 4;
+    const SUBPART_COUNT: usize = 5;
+    const TYPE: usize = 6;
+    const FLAGS: usize = 7;
+    /// The names of [`PartFlags`], in its order.
+    const FLAG_NAMES: &'static [&'static str] = &[
+        "dislikes photons",
+        "ignored by lightmapper",
+        "has transparent sorting plane",
+        "is water surface",
+        "is hologram",
+        "per vertex lightmap part",
+        "debug flag instance part",
+        "subparts has uberlights info",
+        "draw cull distance medium",
+        "draw cull distance close",
+        "draw cull rendering shields",
+        "cannot render single pass render",
+        "transparent",
+        "cannot render two pass",
+        "cannot single pass render",
+        "is transparent",
+        "cannot two pass",
+        "transparent should output depth for DoF",
+        "do not include in static lightmap",
+        "do not include in PVS generation",
+        "draw cull rendering active camo",
+    ];
+}
+
+impl Reads for PartFields {
+    const FIELDS: &'static [Want] = &[
+        Want::new("render method index"),
+        Want::new("transparent sorting index"),
+        Want::new("index start"),
+        Want::new("index count"),
+        Want::new("subpart start"),
+        Want::new("subpart count"),
+        Want::new("part type"),
+        Want::options("part flags", Self::FLAG_NAMES),
+    ];
+}
+
+impl RowFields for PartFields {}
+
+struct SubpartFields;
+
+impl SubpartFields {
+    const INDEX_START: usize = 0;
+    const INDEX_COUNT: usize = 1;
+    const LIGHT: usize = 2;
+}
+
+impl Reads for SubpartFields {
+    const FIELDS: &'static [Want] =
+        &[Want::new("index start"), Want::new("index count"), Want::new("analytical light index")];
+}
+
+impl RowFields for SubpartFields {}
+
+impl MeshParts {
+    /// `sorting`: the geometry's `part sorting position`.
+    pub(crate) fn read(
+        parts: &Rows<'_>,
+        subparts: Option<&Rows<'_>>,
+        sorting: &[SortingPosition],
+    ) -> Result<Self, MeshFault> {
+        let reader = RowReader::new::<PartFields>(parts);
+        reader.check()?;
+        let parts = reader.rows().map(|row| StoredPart::read(row, sorting)).collect();
+        let subparts = match subparts {
+            Some(subparts) => {
+                let reader = RowReader::new::<SubpartFields>(subparts);
+                reader.check()?;
+                reader.rows().map(StoredSubpart::read).collect()
+            }
+            None => Vec::new(),
+        };
+        Ok(Self { parts, subparts })
+    }
+
+    fn subparts_of(&self, part: &StoredPart) -> &[StoredSubpart] {
+        let end = part.subparts.end.min(self.subparts.len());
+        self.subparts.get(part.subparts.start..end).unwrap_or_default()
+    }
+
+    /// Over a triangle list of `indices`, whose order stays as it is:
+    /// `structure_surface_to_triangle_mapping.triangle_index` counts in it.
+    ///
+    /// A part is the span of its subparts, which stand one after the other: its
+    /// own `index count` is a short in Halo 3, too small for a large mesh. Tags
+    /// from before subparts were filled leave them zeroed; there the part's own
+    /// range counts.
+    pub(crate) fn of_list(&self, indices: usize) -> MeshDraws {
+        let mut draws = MeshDraws::default();
+        for (number, stored) in (0..).zip(&self.parts) {
+            let subparts = self.subparts_of(stored);
+            let start = subparts.iter().map(|subpart| subpart.start).min();
+            let count: usize = subparts.iter().map(|subpart| subpart.count).sum();
+            let (start, count) = match start.filter(|_| count > 0) {
+                Some(start) => (start, count),
+                None => (stored.part.index_start as usize, stored.part.index_count as usize),
+            };
+            let (index_start, index_count) = span_within(indices, start, count);
+            draws.parts.push(RenderMeshPart { index_start, index_count, ..stored.part });
+            for subpart in subparts {
+                draws.subparts.push(RenderMeshSubpart {
+                    part_index: number,
+                    index_start: index_of(subpart.start),
+                    index_count: index_of(subpart.count),
+                });
+                draws.subpart_lights.push(subpart.light);
+            }
+        }
+        draws
+    }
+
+    /// Over a triangle strip, which becomes a list in the order of the parts.
+    ///
+    /// Each subpart counts its odd triangles from its own start, where the game
+    /// counts from the part's: the same while every subpart starts an even
+    /// number of indices in, as every kit's do (`strip_parity_tests`). A part
+    /// whose subparts give nothing is its own range, as in [`Self::of_list`].
+    pub(crate) fn of_strip(&self, strip: &[u32]) -> (Vec<u32>, MeshDraws) {
+        let mut list = Vec::new();
+        let mut draws = MeshDraws::default();
+        let add = |list: &mut Vec<u32>, start: usize, count: usize| {
+            let end = start.saturating_add(count).min(strip.len());
+            if let Some(range) = strip.get(start..end) {
+                list.extend(strip_to_list_u32(range).into_iter().flat_map(|(a, b, c)| [a, b, c]));
+            }
+        };
+        for (number, stored) in (0..).zip(&self.parts) {
+            let part_start = list.len();
+            for subpart in self.subparts_of(stored) {
+                let start = list.len();
+                add(&mut list, subpart.start, subpart.count);
+                draws.subparts.push(RenderMeshSubpart {
+                    part_index: number,
+                    index_start: start as u32,
+                    index_count: (list.len() - start) as u32,
+                });
+                draws.subpart_lights.push(subpart.light);
+            }
+            if list.len() == part_start {
+                add(&mut list, stored.part.index_start as usize, stored.part.index_count as usize);
+            }
+            draws.parts.push(RenderMeshPart {
+                index_start: part_start as u32,
+                index_count: (list.len() - part_start) as u32,
+                ..stored.part
+            });
+        }
+        (list, draws)
+    }
+}
+
+/// A place in an index buffer; one that no buffer reaches stays past its end.
+fn index_of(at: usize) -> u32 {
+    u32::try_from(at).unwrap_or(u32::MAX)
+}
+
+impl StoredPart {
+    fn read(row: Row<'_, '_>, sorting: &[SortingPosition]) -> Self {
+        let first = usize::try_from(row.int(PartFields::SUBPART_START, 0));
+        let count = usize::try_from(row.int(PartFields::SUBPART_COUNT, 0));
+        Self {
+            part: RenderMeshPart {
+                material_index: row.int(PartFields::MATERIAL, 0).max(0) as u16,
+                index_start: index_of(row.count(PartFields::INDEX_START)),
+                index_count: index_of(row.count(PartFields::INDEX_COUNT)),
+                part_type: GeometryPartType::from_raw(row.int(PartFields::TYPE, 0) as i8),
+                sort_position: usize::try_from(row.int(PartFields::SORTING, -1))
+                    .ok()
+                    .and_then(|at| sorting.get(at))
+                    .copied(),
+                flags: MeshPartFlags::of(row.flags(PartFields::FLAGS)),
+            },
+            subparts: match (first, count) {
+                (Ok(first), Ok(count)) => first..first + count,
+                _ => 0..0,
+            },
+        }
+    }
+}
+
+impl StoredSubpart {
+    fn read(row: Row<'_, '_>) -> Self {
+        Self {
+            start: row.count(SubpartFields::INDEX_START),
+            count: row.count(SubpartFields::INDEX_COUNT),
+            light: row.int(SubpartFields::LIGHT, -1) as i32,
         }
     }
 }
@@ -1433,13 +1696,10 @@ fn read_u32_flags_word(s: &TagStruct<'_>, name: &str) -> u32 {
 /// Read a block of `indices_word_block` (one `word*` per element) into a
 /// flat `Vec<u16>`.
 fn read_word_block(parent: &TagStruct<'_>, field: &str) -> Vec<u16> {
-    let Some(block) = parent.field(field).and_then(|f| f.as_block()) else {
-        return Vec::new();
-    };
-    (0..block.len())
-        .filter_map(|k| block.element(k))
-        .map(|e| e.read_int_any("word").unwrap_or(0) as u16)
-        .collect()
+    let block = parent.field(field).and_then(|f| f.as_block());
+    block.map_or_else(Vec::new, |block| {
+        Rows::of(block).integers::<WordField, _>(|word| word as u16).unwrap_or_default()
+    })
 }
 
 /// Read an N-element `array` of single-field elements into a Vec via a
@@ -1463,14 +1723,7 @@ fn elem_scalar_i128(e: &TagStruct<'_>) -> i128 {
     e.fields()
         .next()
         .and_then(|f| f.value())
-        .map(|v| match v {
-            TagFieldData::CharInteger(c) => c as i128,
-            // Halo 4 and H2A type `node_indices_array` as a byte.
-            TagFieldData::ByteInteger(b) => b as i128,
-            TagFieldData::ShortInteger(s) => s as i128,
-            TagFieldData::LongInteger(l) => l as i128,
-            _ => 0,
-        })
+        .and_then(|v| v.int_any())
         .unwrap_or(0)
 }
 
@@ -1644,9 +1897,6 @@ fn derive_render_meshes_h2(tag: &TagFile) -> Result<Vec<RenderMesh>, RenderModel
         .collect())
 }
 
-/// Decode one H2 `sections[i]` element into a [`RenderMesh`]. Returns an empty
-/// mesh (no vertices/parts) when the section carries no geometry, preserving the
-/// section↔mesh index alignment.
 /// How a Halo 2 section binds its vertices to the skeleton: the one rule
 /// the preview and the JMS exporter both resolve skinning by, so an exported
 /// JMS binds each vertex to the bones the preview shows.
@@ -1684,119 +1934,99 @@ impl H2SectionSkin {
         Self { rigid: h2_section_is_rigid(section).unwrap_or(false), rigid_node, node_map }
     }
 
+    /// The one node all vertices follow; `None`: each has its own.
+    pub(crate) fn whole_node(&self) -> Option<i16> {
+        self.rigid.then(|| self.rigid_node.unwrap_or(0))
+    }
+
     /// One raw vertex's `(global node, weight)` influences, each usable
     /// (a node, a positive weight); a vertex of a rigid section, or one with
     /// no usable influence, is the rigid node at full weight.
     pub(crate) fn influences(&self, v: &TagStruct<'_>) -> Vec<(i32, f32)> {
-        let rigid_node = self.rigid_node.unwrap_or(0) as i32;
-        if self.rigid {
-            return vec![(rigid_node, 1.0)];
+        let mut influences = self.resolve(of_halo2_vertex(v, halo2_influences)).to_vec();
+        influences.retain(|(_, weight)| *weight > 0.0);
+        influences
+    }
+
+    /// [`Self::influences`] of a vertex's stored pairs: the usable ones first,
+    /// then places of no weight.
+    pub(crate) fn resolve(&self, stored: [(i32, f32); 4]) -> [(i32, f32); 4] {
+        const UNUSED: (i32, f32) = (-1, 0.0);
+        let mut found = [UNUSED; 4];
+        let mut used = 0;
+        if !self.rigid {
+            let usable = stored.map(|(index, weight)| (self.global_node(index), weight));
+            for influence in usable.into_iter().filter(|&(node, weight)| node >= 0 && weight > 0.0) {
+                found[used] = influence;
+                used += 1;
+            }
         }
-        let found: Vec<(i32, f32)> = h2_vertex_influences(v, &self.node_map)
-            .into_iter()
-            .filter(|&(node, weight)| node >= 0 && weight > 0.0)
-            .collect();
-        if found.is_empty() { vec![(rigid_node, 1.0)] } else { found }
+        if used == 0 {
+            found[0] = (i32::from(self.rigid_node.unwrap_or(0)), 1.0);
+        }
+        found
+    }
+
+    /// A stored index as a node of the model, -1 for one outside the section's
+    /// map.
+    fn global_node(&self, index: i32) -> i32 {
+        match usize::try_from(index) {
+            Ok(at) if !self.node_map.is_empty() => self.node_map.get(at).map_or(-1, |&node| i32::from(node)),
+            _ => index,
+        }
     }
 }
 
+/// Decode one H2 `sections[i]` element into a [`RenderMesh`]. Returns an empty
+/// mesh (no vertices/parts) when the section carries no geometry, preserving the
+/// section↔mesh index alignment.
 fn read_h2_section(section: &TagStruct<'_>) -> RenderMesh {
     let skin = H2SectionSkin::read(section);
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    let mut parts = Vec::new();
-
-    let section_data = section
+    let body = section
         .field("section data")
         .and_then(|f| f.as_block())
-        .and_then(|b| b.element(0));
-    if let Some(sd) = section_data
-        .as_ref()
-        .and_then(|e| e.field("section").and_then(|f| f.as_struct()))
-    {
-        if let Some(raw) = sd.field("raw vertices").and_then(|f| f.as_block()) {
-            vertices.reserve(raw.len());
-            for k in 0..raw.len() {
-                let raw_vertex = raw.element(k).unwrap();
-                let mut vertex = read_h2_render_vertex(&raw_vertex);
-                (vertex.node_indices, vertex.node_weights) =
-                    pack_node_influences(skin.influences(&raw_vertex), 0);
-                vertices.push(vertex);
-            }
-        }
-        // H2 indices are u16; each part reads its range as a strip (0xFFFF
-        // restarts) or a list, per `h2_part_triangles`.
-        let strip: Vec<u16> = sd
-            .field("strip indices")
-            .and_then(|f| f.as_block())
-            .map(|b| {
-                (0..b.len())
-                    .filter_map(|k| b.element(k))
-                    .map(|e| e.read_int_any("index").unwrap_or(0) as u16)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(pblock) = sd.field("parts").and_then(|f| f.as_block()) {
-            for pi in 0..pblock.len() {
-                let part = pblock.element(pi).unwrap();
-                let material_index = part.read_int_any("material").unwrap_or(0).max(0) as u16;
-                let part_type =
-                    GeometryPartType::from_raw(part.read_int_any("type").unwrap_or(0) as i8);
-                let index_start = indices.len() as u32;
-                for (a, b, c) in h2_part_triangles(&part, &strip) {
-                    indices.extend([a as u32, b as u32, c as u32]);
-                }
-                parts.push(RenderMeshPart {
-                    material_index,
-                    index_start,
-                    index_count: indices.len() as u32 - index_start,
-                    part_type,
-                    sort_position: None,
-                    flags: MeshPartFlags::default(),
-                });
-            }
-        }
-    }
-
-    RenderMesh::new(vertices, indices, parts, skin.rigid_node)
+        .and_then(|b| b.element(0))
+        .and_then(|e| e.field("section").and_then(|f| f.as_struct()));
+    let Some(body) = body else { return RenderMesh::new(Vec::new(), Vec::new(), Vec::new(), skin.rigid_node) };
+    let vertices = body.field("raw vertices").and_then(|f| f.as_block()).map_or_else(Vec::new, |block| {
+        let rows = Rows::of(block);
+        let reader = halo2_vertex_rows(&rows);
+        let vertices = reader.rows().map(|row| {
+            let (node_indices, node_weights) = pack_node_influences(skin.resolve(halo2_influences(row)), 0);
+            RenderVertex { node_indices, node_weights, ..h2_render_vertex(&halo2_vertex(row)) }
+        });
+        vertices.collect()
+    });
+    let strip = body.field("strip indices").and_then(|f| f.as_block()).map_or_else(Vec::new, |block| {
+        Rows::of(block).integers::<StripIndexField, _>(|index| index as u16).unwrap_or_default()
+    });
+    let (indices, draws) = h2_model_draws(&body, &strip);
+    RenderMesh::new(vertices, indices, draws.parts, skin.rigid_node)
 }
 
-/// A raw vertex's influences as global node indices, by the rule tool.exe
-/// bakes into the vertex buffer (`geometry_postprocess_get_point_skinning`,
-/// 2003 H2 tool): `adjusted compound node index` other than -1 wins at full
-/// weight; otherwise `node indices (NEW)`, or `(OLD)` when `use new node
-/// indices` is 0, paired with `node weights`. Every halo2_mcc vertex sets
-/// `use new`, and 59 of 1,264,614 carry a compound index. Local indices go
-/// through the section `node map`.
-fn h2_vertex_influences(v: &TagStruct<'_>, node_map: &[i16]) -> Vec<(i32, f32)> {
-    let remap = |index: i128| -> i32 {
-        match usize::try_from(index) {
-            Ok(i) if !node_map.is_empty() => node_map.get(i).map_or(-1, |&n| n as i32),
-            _ => index as i32,
+/// The triangles and parts of a model's section over its `strip indices`. Each
+/// part reads its range as a strip (0xFFFF restarts) or a list, as
+/// [`h2_part_triangles`] says.
+pub(crate) fn h2_model_draws(section: &TagStruct<'_>, strip: &[u16]) -> (Vec<u32>, MeshDraws) {
+    let mut indices: Vec<u32> = Vec::new();
+    let mut draws = MeshDraws::default();
+    if let Some(parts) = section.field("parts").and_then(|f| f.as_block()) {
+        for part in parts.iter() {
+            let index_start = indices.len() as u32;
+            for (a, b, c) in h2_part_triangles(&part, strip) {
+                indices.extend([a, b, c].map(u32::from));
+            }
+            draws.parts.push(RenderMeshPart {
+                material_index: part.read_int_any("material").unwrap_or(0).max(0) as u16,
+                index_start,
+                index_count: indices.len() as u32 - index_start,
+                part_type: GeometryPartType::from_raw(part.read_int_any("type").unwrap_or(0) as i8),
+                sort_position: None,
+                flags: MeshPartFlags::default(),
+            });
         }
-    };
-    let compound = v.read_int_any("adjusted compound node index").unwrap_or(-1);
-    if compound != -1 {
-        return vec![(remap(compound), 1.0)];
     }
-    let (field, element) = if v.read_int_any("use new node indices").unwrap_or(1) != 0 {
-        ("node indices (NEW)", "node index (NEW)")
-    } else {
-        ("node indices (OLD)", "node index (OLD)")
-    };
-    let (Some(nodes), Some(weights)) = (
-        v.field(field).and_then(|f| f.as_array()),
-        v.field("node weights").and_then(|f| f.as_array()),
-    ) else {
-        return Vec::new();
-    };
-    (0..nodes.len().min(weights.len()))
-        .filter_map(|k| {
-            let index = nodes.element(k)?.read_int_any(element)?;
-            let weight = weights.element(k)?.read_real("node_weight")?;
-            (index >= 0).then(|| (remap(index), weight))
-        })
-        .collect()
+    (indices, draws)
 }
 
 /// Up to four `(global node, weight)` influences into a [`RenderVertex`]'s
@@ -1849,17 +2079,33 @@ pub(crate) fn heaviest_four_influences(influences: impl IntoIterator<Item = (i32
 /// by the caller, which knows the section's classification and node map; the
 /// lightmap fields are left zero (a level section's reader fills them).
 pub fn read_h2_render_vertex(v: &TagStruct<'_>) -> RenderVertex {
+    h2_render_vertex(&of_halo2_vertex(v, halo2_vertex))
+}
+
+fn h2_render_vertex(vertex: &VertexIn) -> RenderVertex {
     RenderVertex {
-        position: v.read_point3d("position"),
-        texcoord: v.read_point2d("texcoord"),
-        normal: v.read_vec3("normal"),
-        tangent: v.read_vec3("tangent"),
-        binormal: v.read_vec3("binormal"),
-        node_indices: [0; 4],
         node_weights: [1.0, 0.0, 0.0, 0.0],
-        lightmap_texcoord: RealPoint2d { x: 0.0, y: 0.0 },
-        vert_color: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
-        texcoord1: RealPoint2d::ZERO,
+        lightmap_texcoord: RealPoint2d::ZERO,
+        vert_color: RealVector3d::ZERO,
+        ..render_vertex(vertex)
+    }
+}
+
+/// The vertex as the readers of every format hand it over.
+fn render_vertex(vertex: &VertexIn) -> RenderVertex {
+    let point = |[x, y, z]: [f32; 3]| RealPoint3d { x, y, z };
+    let vector = |[i, j, k]: [f32; 3]| RealVector3d { i, j, k };
+    RenderVertex {
+        position: point(vertex.position),
+        texcoord: vertex.texcoord.into(),
+        normal: vector(vertex.normal),
+        tangent: vector(vertex.tangent),
+        binormal: vector(vertex.binormal),
+        node_indices: vertex.nodes,
+        node_weights: vertex.weights,
+        lightmap_texcoord: vertex.lightmap_texcoord.into(),
+        vert_color: vector(vertex.color),
+        texcoord1: vertex.texcoord1.into(),
     }
 }
 
@@ -2057,20 +2303,64 @@ pub(crate) fn gbxmodel_part_local_nodes(part: &TagStruct<'_>) -> Vec<i32> {
         .collect()
 }
 
+/// A row of a CE part's `uncompressed vertices`.
+struct GbxmodelVertexFields;
+
+impl GbxmodelVertexFields {
+    const POSITION: usize = 0;
+    const NORMAL: usize = 1;
+    const TEXCOORD: usize = 2;
+    /// Index and weight.
+    const NODES: [(usize, usize); 2] = [(3, 4), (5, 6)];
+}
+
+impl Reads for GbxmodelVertexFields {
+    const FIELDS: &'static [Want] = &[
+        Want::new("position"),
+        Want::new("normal"),
+        Want::new("texture coords"),
+        Want::new("node0 index"),
+        Want::new("node0 weight"),
+        Want::new("node1 index"),
+        Want::new("node1 weight"),
+    ];
+}
+
+impl RowFields for GbxmodelVertexFields {}
+
+/// Three places of a CE part's strip.
+struct GbxmodelTriangleFields;
+
+impl Reads for GbxmodelTriangleFields {
+    const FIELDS: &'static [Want] =
+        &[Want::new("vertex0 index"), Want::new("vertex1 index"), Want::new("vertex2 index")];
+}
+
+impl RowFields for GbxmodelTriangleFields {}
+
+/// A CE vertex's `node0`/`node1` and their weights as stored.
+fn gbxmodel_stored_influences(row: Row<'_, '_>) -> [(i32, f32); 2] {
+    GbxmodelVertexFields::NODES.map(|(node, weight)| {
+        let [weight] = row.reals(weight);
+        (row.int(node, -1) as i32, weight)
+    })
+}
+
 /// A CE vertex's `node0`/`node1` influences as global nodes, through the
 /// part's local node table when the model has one.
 pub(crate) fn gbxmodel_vertex_influences(v: &TagStruct<'_>, local_nodes: Option<&[i32]>) -> Vec<(i32, f32)> {
-    [("node0 index", "node0 weight"), ("node1 index", "node1 weight")]
+    let plan = v.plan::<GbxmodelVertexFields>();
+    gbxmodel_influences(Row::Element { element: *v, plan: &plan }, local_nodes)
+}
+
+fn gbxmodel_influences(row: Row<'_, '_>, local_nodes: Option<&[i32]>) -> Vec<(i32, f32)> {
+    let global = |node: i32| match local_nodes {
+        Some(table) => usize::try_from(node).ok().and_then(|at| table.get(at)).copied(),
+        None => Some(node),
+    };
+    gbxmodel_stored_influences(row)
         .into_iter()
-        .filter_map(|(index, weight)| {
-            let node = v.read_int_any(index)? as i32;
-            let weight = v.read_real(weight)?;
-            let node = match local_nodes {
-                Some(table) => *usize::try_from(node).ok().and_then(|i| table.get(i))?,
-                None => node,
-            };
-            Some((node, weight))
-        })
+        .filter_map(|(node, weight)| Some((global(node)?, weight)))
         .collect()
 }
 
@@ -2079,18 +2369,12 @@ pub(crate) fn gbxmodel_vertex_influences(v: &TagStruct<'_>, local_nodes: Option<
 /// part's own `centroid`, carried by the two nodes its vertices weigh most by
 /// their stored `node0`/`node1` indices, the weights shared out between them.
 /// `render_model_parts` sorts by the centroid under the primary node alone.
-fn gbxmodel_part_sort_position(part: &TagStruct<'_>) -> SortingPosition {
+fn gbxmodel_part_sort_position(part: &TagStruct<'_>, vertices: Option<&RowReader<'_>>) -> SortingPosition {
     const MOST_NODES: usize = 64;
     let mut totals = [0.0f32; MOST_NODES];
-    if let Some(vertices) = part.field("uncompressed vertices").and_then(|f| f.as_block()) {
-        for k in 0..vertices.len() {
-            let vertex = vertices.element(k).unwrap();
-            for (index, weight) in [("node0 index", "node0 weight"), ("node1 index", "node1 weight")] {
-                let node = vertex.read_int_any(index).and_then(|node| usize::try_from(node).ok());
-                if let Some(total) = node.and_then(|node| totals.get_mut(node)) {
-                    *total += vertex.read_real(weight).unwrap_or(0.0);
-                }
-            }
+    for (node, weight) in vertices.iter().flat_map(|rows| rows.rows()).flat_map(gbxmodel_stored_influences) {
+        if let Some(total) = usize::try_from(node).ok().and_then(|node| totals.get_mut(node)) {
+            *total += weight;
         }
     }
     let (mut primary, mut secondary) = ((0, 0.0f32), (0, 0.0f32));
@@ -2121,33 +2405,23 @@ fn read_gbxmodel_geometry(geo: &TagStruct<'_>, uv_scale: [f32; 2], local_nodes: 
     let mut parts = Vec::new();
 
     if let Some(pblock) = geo.field("parts").and_then(|f| f.as_block()) {
-        for pi in 0..pblock.len() {
-            let part = pblock.element(pi).unwrap();
+        for part in pblock.iter() {
             let material_index = part.read_int_any("shader index").unwrap_or(0).max(0) as u16;
             let vbase = vertices.len() as u32;
             let local_table = local_nodes.then(|| gbxmodel_part_local_nodes(&part));
-            if let Some(uv) = part.field("uncompressed vertices").and_then(|f| f.as_block()) {
-                for k in 0..uv.len() {
-                    let raw_vertex = uv.element(k).unwrap();
-                    let mut vertex = read_gbxmodel_render_vertex(&raw_vertex, uv_scale);
-                    (vertex.node_indices, vertex.node_weights) = pack_node_influences(
-                        gbxmodel_vertex_influences(&raw_vertex, local_table.as_deref()),
-                        0,
-                    );
-                    vertices.push(vertex);
-                }
+            let raw = part.field("uncompressed vertices").and_then(|f| f.as_block()).map(Rows::of);
+            let raw = raw.as_ref().map(RowReader::new::<GbxmodelVertexFields>);
+            for row in raw.iter().flat_map(|rows| rows.rows()) {
+                let influences = gbxmodel_influences(row, local_table.as_deref());
+                let (node_indices, node_weights) = pack_node_influences(influences, 0);
+                vertices.push(RenderVertex { node_indices, node_weights, ..gbxmodel_render_vertex(row, uv_scale) });
             }
             // Flatten the triangle chunks (each holds 3 vertex indices) into one
             // strip; `-1` becomes the 0xFFFF restart sentinel for strip_to_list.
             let mut strip: Vec<u16> = Vec::new();
-            if let Some(td) = part.field("triangles").and_then(|f| f.as_block()) {
-                for k in 0..td.len() {
-                    let t = td.element(k).unwrap();
-                    for f in t.fields() {
-                        if let Some(TagFieldData::ShortInteger(i)) = f.value() {
-                            strip.push(i as u16);
-                        }
-                    }
+            if let Some(chunks) = part.field("triangles").and_then(|f| f.as_block()).map(Rows::of) {
+                for row in RowReader::new::<GbxmodelTriangleFields>(&chunks).rows() {
+                    strip.extend([0, 1, 2].map(|corner| row.int(corner, -1) as u16));
                 }
             }
             let index_start = indices.len() as u32;
@@ -2164,7 +2438,7 @@ fn read_gbxmodel_geometry(geo: &TagStruct<'_>, uv_scale: [f32; 2], local_nodes: 
                 index_start,
                 index_count: indices.len() as u32 - index_start,
                 part_type: GeometryPartType::OpaqueNonShadowing,
-                sort_position: Some(gbxmodel_part_sort_position(&part)),
+                sort_position: Some(gbxmodel_part_sort_position(&part, raw.as_ref())),
                 flags: MeshPartFlags::default(),
             });
         }
@@ -2177,20 +2451,14 @@ fn read_gbxmodel_geometry(geo: &TagStruct<'_>, uv_scale: [f32; 2], local_nodes: 
 /// position; the model-level base-map UV scale folded into the texcoord; no
 /// authored tangent basis (the preview derives one). UV is unflipped. Skinning
 /// is filled by the caller, which knows the part's local node table.
-fn read_gbxmodel_render_vertex(v: &TagStruct<'_>, uv_scale: [f32; 2]) -> RenderVertex {
-    let uv = v.read_point2d("texture coords");
-    RenderVertex {
-        position: v.read_point3d("position"),
-        texcoord: RealPoint2d { x: uv.x * uv_scale[0], y: uv.y * uv_scale[1] },
-        normal: v.read_vec3("normal"),
-        tangent: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
-        binormal: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
-        node_indices: [0; 4],
-        node_weights: [1.0, 0.0, 0.0, 0.0],
-        lightmap_texcoord: RealPoint2d { x: 0.0, y: 0.0 },
-        vert_color: RealVector3d { i: 0.0, j: 0.0, k: 0.0 },
-        texcoord1: RealPoint2d::ZERO,
-    }
+fn gbxmodel_render_vertex(row: Row<'_, '_>, uv_scale: [f32; 2]) -> RenderVertex {
+    let [u, v] = row.reals(GbxmodelVertexFields::TEXCOORD);
+    render_vertex(&VertexIn {
+        position: row.reals(GbxmodelVertexFields::POSITION),
+        normal: row.reals(GbxmodelVertexFields::NORMAL),
+        texcoord: [u * uv_scale[0], v * uv_scale[1]],
+        ..VertexIn::default()
+    })
 }
 
 fn read_instance_placements(root: &TagStruct<'_>) -> Vec<InstancePlacement> {
@@ -2455,64 +2723,72 @@ fn read_compression_info(geo: &TagStruct<'_>) -> Vec<CompressionInfo> {
 }
 
 fn read_sorting_positions(geo: &TagStruct<'_>) -> Vec<SortingPosition> {
-    let Some(block) = geo.field("part sorting position").and_then(|f| f.as_block()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(block.len());
-    for i in 0..block.len() {
-        let s = block.element(i).unwrap();
-        let idx_vec = read_array_with(&s, "node indices", |e| elem_scalar_i128(e) as u8);
-        let mut node_indices = [0u8; 4];
-        for (k, v) in idx_vec.iter().take(4).enumerate() {
-            node_indices[k] = *v;
-        }
-        let wt_vec = read_array_with(&s, "node weights", elem_scalar_f32);
-        let mut node_weights = [0f32; 3];
-        for (k, v) in wt_vec.iter().take(3).enumerate() {
-            node_weights[k] = *v;
-        }
-        out.push(SortingPosition {
-            plane: s.read_plane3d("plane"),
-            position: s.read_point3d("position"),
-            radius: s.read_real("radius").unwrap_or(0.0),
-            node_indices,
-            node_weights,
-        });
-    }
-    out
+    let block = geo.field("part sorting position").and_then(|f| f.as_block());
+    block.map_or_else(Vec::new, |block| read_sorting_rows(&Rows::of(block)).unwrap_or_default())
 }
 
-fn read_raw_vertex(v: &TagStruct<'_>) -> RawVertex {
-    let node_indices = read_fixed_array(v, "node indices", |e| elem_scalar_i128(e) as u8);
-    let node_weights = read_fixed_array(v, "node weights", elem_scalar_f32);
-    RawVertex {
-        position: v.read_point3d("position"),
-        texcoord: v.read_point2d("texcoord"),
-        normal: v.read_point3d("normal").as_vector(),
-        binormal: v.read_point3d("binormal").as_vector(),
-        tangent: v.read_point3d("tangent").as_vector(),
-        lightmap_texcoord: v.read_point2d("lightmap texcoord"),
-        node_indices,
-        node_weights,
-        vertex_color: v.read_point3d("vertex color").as_vector(),
-    }
+struct SortingFields;
+
+impl SortingFields {
+    const PLANE: usize = 0;
+    const POSITION: usize = 1;
+    const RADIUS: usize = 2;
+    const NODE_INDICES: usize = 3;
+    const NODE_WEIGHTS: usize = 4;
 }
 
-/// The first four elements of an inline array straight into a fixed array,
-/// the rest zero, without collecting them into a `Vec` first.
-fn read_fixed_array<T: Copy + Default>(
-    v: &TagStruct<'_>,
-    name: &str,
-    elem: impl Fn(&TagStruct<'_>) -> T,
-) -> [T; 4] {
-    let mut out = [T::default(); 4];
-    if let Some(array) = v.field(name).and_then(|f| f.as_array()) {
-        let elements = (0..array.len()).filter_map(|k| array.element(k));
-        for (slot, element) in out.iter_mut().zip(elements) {
-            *slot = elem(&element);
+impl Reads for SortingFields {
+    const FIELDS: &'static [Want] = &[
+        Want::new("plane"),
+        Want::new("position"),
+        Want::new("radius"),
+        Want::new("node indices"),
+        Want::new("node weights"),
+    ];
+}
+
+impl RowFields for SortingFields {
+    const ARRAYS: &'static [(usize, usize)] = &[(Self::NODE_INDICES, 4), (Self::NODE_WEIGHTS, 12)];
+}
+
+/// The rows of a `part sorting position`.
+pub(crate) fn read_sorting_rows(rows: &Rows<'_>) -> Result<Vec<SortingPosition>, MeshFault> {
+    let reader = RowReader::new::<SortingFields>(rows);
+    reader.check()?;
+    let positions = reader.rows().map(|row| {
+        let [i, j, k, d] = row.reals(SortingFields::PLANE);
+        let [x, y, z] = row.reals(SortingFields::POSITION);
+        let [radius] = row.reals(SortingFields::RADIUS);
+        let [a, b, c, _] = row.words(SortingFields::NODE_WEIGHTS).map(f32::from_bits);
+        SortingPosition {
+            plane: RealPlane3d { i, j, k, d },
+            position: RealPoint3d { x, y, z },
+            radius,
+            node_indices: row.node_bytes(SortingFields::NODE_INDICES),
+            node_weights: [a, b, c],
         }
-    }
-    out
+    });
+    Ok(positions.collect())
+}
+
+fn read_raw_vertices(block: TagBlock<'_>) -> Vec<RawVertex> {
+    let rows = Rows::of(block);
+    let reader = Gen3VertexRows::new(&rows, true);
+    let vertices = (0..rows.len()).map(|row| {
+        let vertex = render_vertex(&reader.vertex(row));
+        RawVertex {
+            position: vertex.position,
+            texcoord: vertex.texcoord,
+            normal: vertex.normal,
+            binormal: vertex.binormal,
+            tangent: vertex.tangent,
+            lightmap_texcoord: vertex.lightmap_texcoord,
+            node_indices: vertex.node_indices,
+            node_weights: vertex.node_weights,
+            vertex_color: vertex.vert_color,
+        }
+    });
+    vertices.collect()
 }
 
 fn read_per_mesh_temporary(geo: &TagStruct<'_>) -> Vec<PerMeshTemporary> {
@@ -2522,16 +2798,8 @@ fn read_per_mesh_temporary(geo: &TagStruct<'_>) -> Vec<PerMeshTemporary> {
     let mut out = Vec::with_capacity(block.len());
     for i in 0..block.len() {
         let p = block.element(i).unwrap();
-        let raw_vertices = p
-            .field("raw vertices")
-            .and_then(|f| f.as_block())
-            .map(|b| {
-                (0..b.len())
-                    .filter_map(|k| b.element(k))
-                    .map(|v| read_raw_vertex(&v))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let raw_vertices =
+            p.field("raw vertices").and_then(|f| f.as_block()).map(read_raw_vertices).unwrap_or_default();
         let raw_indices = read_word_block(&p, "raw indices");
         let raw_water_data = p
             .field("raw water data")
@@ -2577,12 +2845,7 @@ pub(crate) fn read_per_mesh_node_map(geo: &TagStruct<'_>) -> Vec<Vec<u8>> {
         let map = e
             .field("node map")
             .and_then(|f| f.as_block())
-            .map(|nb| {
-                (0..nb.len())
-                    .filter_map(|k| nb.element(k))
-                    .map(|n| n.read_int_any("node index").unwrap_or(0) as u8)
-                    .collect()
-            })
+            .map(|nodes| Rows::of(nodes).integers::<NodeIndexField, _>(|node| node as u8).unwrap_or_default())
             .unwrap_or_default();
         out.push(map);
     }
@@ -2616,16 +2879,8 @@ fn read_per_instance_lightmap_texcoords(geo: &TagStruct<'_>) -> Vec<PerInstanceL
     let mut out = Vec::with_capacity(block.len());
     for i in 0..block.len() {
         let e = block.element(i).unwrap();
-        let texture_coordinates = e
-            .field("texture coordinates")
-            .and_then(|f| f.as_block())
-            .map(|tc| {
-                (0..tc.len())
-                    .filter_map(|k| tc.element(k))
-                    .map(|v| read_raw_vertex(&v))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let texture_coordinates =
+            e.field("texture coordinates").and_then(|f| f.as_block()).map(read_raw_vertices).unwrap_or_default();
         out.push(PerInstanceLightmapTexcoords {
             texture_coordinates,
             vertex_buffer_index: read_i16(&e, "vertex buffer index"),
@@ -2795,16 +3050,6 @@ where
     read_meshes_at_path(root, "render geometry", bounds_for, index_format)
 }
 
-/// H3/ODST use an unsigned count in a signed-short schema field. The later
-/// long fields do not wrap at 32,768; keep their nonnegative-count behavior.
-fn triangle_list_index_count(part: &TagStruct<'_>) -> usize {
-    match part.field("index count").and_then(|field| field.value()) {
-        Some(TagFieldData::ShortInteger(count)) => crate::geometry::index_count(i128::from(count)),
-        Some(value) => value.int_any().unwrap_or(0).max(0) as usize,
-        None => 0,
-    }
-}
-
 fn read_meshes_at_path<F>(
     root: &TagStruct<'_>,
     path_prefix: &str,
@@ -2825,16 +3070,11 @@ where
         .and_then(|f| f.as_block())
         .ok_or_else(|| RenderModelError::MissingPath(meshes_path.clone()))?;
 
-    // Geometry-level transparent sort positions (one `SortingPosition` per
-    // entry). Each transparent part references one by `transparent sorting
-    // index`. Read once here so the per-part loop can resolve + attach it to
-    // the render-ready `RenderMeshPart` (engine feeds these to
-    // `c_transparency_renderer::add_element` as the back-to-front sort key).
-    let sort_positions: Vec<SortingPosition> = root
-        .field_path(path_prefix)
-        .and_then(|f| f.as_struct())
-        .map(|geo| read_sorting_positions(&geo))
-        .unwrap_or_default();
+    let geometry = root.field_path(path_prefix).and_then(|f| f.as_struct());
+    // Where transparent parts lie; each names its entry with `transparent
+    // sorting index`. The engine feeds them to
+    // `c_transparency_renderer::add_element` as the back-to-front sort key.
+    let sort_positions = geometry.as_ref().map(read_sorting_positions).unwrap_or_default();
 
     // Per-mesh node palettes. When a mesh has one, its raw vertices carry
     // palette-LOCAL blend indices — the engine uploads `map[local]`'s
@@ -2845,11 +3085,7 @@ where
     // applied for the preview (`hydrate.rs` leaves the X360 packed buffers'
     // indices palette-local too, in the same form), so the meshes come out
     // with skeleton indices.
-    let node_maps: Vec<Vec<u8>> = root
-        .field_path(path_prefix)
-        .and_then(|f| f.as_struct())
-        .map(|geo| read_per_mesh_node_map(&geo))
-        .unwrap_or_default();
+    let node_maps = geometry.as_ref().map(read_per_mesh_node_map).unwrap_or_default();
 
     let count = meshes_block.len();
     let mut out = Vec::with_capacity(count);
@@ -2876,46 +3112,24 @@ where
             mesh_flags.contains(MeshFlags::UseRegionIndexForSorting);
         let has_vertex_color = mesh_flags.contains(MeshFlags::MeshHasVertexColor);
 
-        let empty_mesh = || RenderMesh {
-            subparts: Vec::new(),
-            vertices: Vec::new(),
-            indices: Vec::new(),
-            parts: Vec::new(),
+        let empty_mesh = RenderMesh {
             rigid_node_index,
             use_region_index_for_sorting,
             has_vertex_color,
             vertex_type,
+            ..RenderMesh::default()
         };
-        let Some(pmt) = pmt_block.element(mi) else {
-            out.push(empty_mesh());
-            continue;
-        };
-        let Some(raw_v) = pmt.field("raw vertices").and_then(|f| f.as_block()) else {
-            out.push(empty_mesh());
+        let raw = pmt_block.element(mi).and_then(|pmt| {
+            let vertices = pmt.field("raw vertices")?.as_block()?;
+            Some((pmt, vertices))
+        });
+        let Some((pmt, raw_v)) = raw else {
+            out.push(empty_mesh);
             continue;
         };
 
-        let mut vertices: Vec<RenderVertex> = Vec::with_capacity(raw_v.len());
-        let mut fields = VertexFields::default();
-        for k in 0..raw_v.len() {
-            let v = raw_v.element(k).unwrap();
-            vertices.push(fields.decode(&v, &bounds, rigid_node_index));
-        }
-        // Palette-local → global blend indices (see `node_maps` above). Only
-        // weighted influences remap: a rigid mesh's fallback influence is the
-        // mesh-level `rigid node index`, which is already global.
-        let node_map = node_maps.get(mi).map(|m| m.as_slice()).unwrap_or(&[]);
-        if !node_map.is_empty() && rigid_node_index.is_none() {
-            for vertex in vertices.iter_mut() {
-                for k in 0..4 {
-                    if vertex.node_weights[k] > 0.0 {
-                        let local = vertex.node_indices[k] as usize;
-                        vertex.node_indices[k] =
-                            node_map.get(local).copied().unwrap_or(vertex.node_indices[k]);
-                    }
-                }
-            }
-        }
+        let node_map = node_maps.get(mi).map_or(&[][..], Vec::as_slice);
+        let vertices = read_gen3_vertices(raw_v, &bounds, rigid_node_index, node_map);
 
         let is_strip = match index_format {
             IndexFormatPolicy::ForceTriangleList => false,
@@ -2924,154 +3138,59 @@ where
         // The 16-bit `raw indices`, or `raw indices32` for a mesh with more
         // vertices than 16 bits address (Reach, Halo 4 and Halo 2
         // Anniversary scenery such as m70's Infinity).
-        let raw_index_list = if is_strip { read_mesh_strip_indices(&pmt) } else { read_mesh_indices(&pmt) }
+        let stored = if is_strip { read_mesh_strip_indices(&pmt) } else { read_mesh_indices(&pmt) }
             .unwrap_or_default();
 
         let parts_block = mesh
             .field("parts")
             .and_then(|f| f.as_block())
             .ok_or(RenderModelError::MissingField("meshes[i]/parts"))?;
-        // Decode per-subpart when a part declares them (matching ass.rs /
-        // the H3 toolset rule); part-level `index start/count` is only a
-        // summary and decodes WRONG for multi-subpart parts. Fall back to
-        // the part's own range when subparts are absent.
-        let subparts_block = mesh.field("subparts").and_then(|f| f.as_block());
-
-        let mut indices: Vec<u32> = Vec::new();
-        let mut parts: Vec<RenderMeshPart> = Vec::with_capacity(parts_block.len());
-        let mut subparts: Vec<RenderMeshSubpart> = Vec::new();
-
-        if !is_strip {
-            // Triangle-list (BSP cluster/instance) meshes: keep the RAW index
-            // buffer untouched. `structure_surface_to_triangle_mapping
-            // .triangle_index` — which the geometry sampler uses to map a
-            // collision hit → render triangle — is a position in THIS buffer,
-            // so reordering it (the old per-subpart reassembly) made the sampler
-            // resolve wrong triangles. Each part's draw range is its subparts'
-            // contiguous raw span; sum the subpart counts as u32 because the
-            // part-level `index count` is an i16 that overflows on large meshes
-            // (the bug the 2026-06-07 per-subpart pass worked around).
-            indices = raw_index_list;
-            let n = indices.len() as u32;
-            for pi in 0..parts_block.len() {
-                let part = parts_block.element(pi).unwrap();
-                let material_index = part.read_int_any("render method index").unwrap_or(0).max(0) as u16;
-                let part_type = GeometryPartType::from_raw(part.read_int_any("part type").unwrap_or(0) as i8);
-                let sub_start = part.read_int_any("subpart start").unwrap_or(0);
-                let sub_count = part.read_int_any("subpart count").unwrap_or(0);
-                let (mut index_start, mut index_count) = (0u32, 0u32);
-                let mut from_subparts = false;
-                if let Some(sps) = subparts_block.as_ref()
-                    && sub_count > 0 {
-                        let mut start = usize::MAX;
-                        let mut total = 0usize;
-                        for off in 0..sub_count as usize {
-                            let Some(sp) = sps.element(sub_start as usize + off) else { break };
-                            let s = crate::geometry::index_start(sp.read_int_any("index start").unwrap_or(0));
-                            let c = triangle_list_index_count(&sp);
-                            start = start.min(s);
-                            total += c;
-                            subparts.push(RenderMeshSubpart {
-                                part_index: pi as u32,
-                                index_start: s as u32,
-                                index_count: c as u32,
-                            });
-                        }
-                        // Tags from before subparts were filled leave them zeroed.
-                        if start != usize::MAX && total > 0 {
-                            index_start = start as u32;
-                            index_count = total as u32;
-                            from_subparts = true;
-                        }
-                    }
-                if !from_subparts {
-                    index_start = crate::geometry::index_start(part.read_int_any("index start").unwrap_or(0)) as u32;
-                    index_count = triangle_list_index_count(&part) as u32;
-                }
-                if index_start > n { index_start = n; }
-                if index_start + index_count > n { index_count = n - index_start; }
-                let transparent_sorting_index = part.read_block_index("transparent sorting index");
-                let sort_position = if transparent_sorting_index >= 0 {
-                    sort_positions.get(transparent_sorting_index as usize).copied()
-                } else { None };
-                parts.push(RenderMeshPart { material_index, index_start, index_count, part_type, sort_position, flags: MeshPartFlags::of_part_detail(&part) });
-            }
+        let subparts = mesh.field("subparts").and_then(|f| f.as_block()).map(Rows::of);
+        // Rows of a tag that is in memory have all their fields.
+        let parts = MeshParts::read(&Rows::of(parts_block), subparts.as_ref(), &sort_positions).unwrap_or_default();
+        let (indices, draws) = if is_strip {
+            parts.of_strip(&stored)
         } else {
-            // Triangle-strip (object render_model) meshes: de-strip per subpart
-            // into a fresh triangle-list buffer. These carry no structure-surface
-            // mapping, so the reassembled order is never indexed by the sampler.
-            // Each subpart counts its odd triangles from its own start, where the
-            // game counts from the part's: the same while every subpart starts
-            // an even number of indices in, as every kit's do
-            // (`strip_parity_tests`).
-            let emit_range = |start_i: i128, count_i: i128, indices: &mut Vec<u32>| {
-                if count_i <= 0 { return; }
-                let start = crate::geometry::index_start(start_i);
-                let count = count_i as usize;
-                if start >= raw_index_list.len() { return; }
-                let end = (start + count).min(raw_index_list.len());
-                for (a, b, c) in strip_to_list_u32(&raw_index_list[start..end]) {
-                    indices.extend([a, b, c]);
-                }
-            };
-            for pi in 0..parts_block.len() {
-                let part = parts_block.element(pi).unwrap();
-                let material_index = part.read_int_any("render method index").unwrap_or(0).max(0) as u16;
-                let part_type = GeometryPartType::from_raw(part.read_int_any("part type").unwrap_or(0) as i8);
-                let part_index_start = indices.len() as u32;
-                let sub_start = part.read_int_any("subpart start").unwrap_or(0);
-                let sub_count = part.read_int_any("subpart count").unwrap_or(0);
-                let mut used_subparts = false;
-                if let Some(sps) = subparts_block.as_ref()
-                    && sub_count > 0 {
-                        for off in 0..sub_count as usize {
-                            let Some(sp) = sps.element(sub_start as usize + off) else { break };
-                            let s = sp.read_int_any("index start").unwrap_or(0);
-                            let c = sp.read_int_any("index count").unwrap_or(0);
-                            let index_start = indices.len() as u32;
-                            emit_range(s, c, &mut indices);
-                            subparts.push(RenderMeshSubpart {
-                                part_index: pi as u32,
-                                index_start,
-                                index_count: indices.len() as u32 - index_start,
-                            });
-                        }
-                        // Tags from before subparts were filled leave them zeroed.
-                        used_subparts = indices.len() as u32 > part_index_start;
-                    }
-                if !used_subparts {
-                    let start_i = part.read_int_any("index start").unwrap_or(0);
-                    let count_i = part.read_int_any("index count").unwrap_or(0);
-                    emit_range(start_i, count_i, &mut indices);
-                }
-                let part_index_count = indices.len() as u32 - part_index_start;
-                let transparent_sorting_index = part.read_block_index("transparent sorting index");
-                let sort_position = if transparent_sorting_index >= 0 {
-                    sort_positions.get(transparent_sorting_index as usize).copied()
-                } else { None };
-                parts.push(RenderMeshPart {
-                    material_index,
-                    index_start: part_index_start,
-                    index_count: part_index_count,
-                    part_type,
-                    sort_position,
-                    flags: MeshPartFlags::of_part_detail(&part),
-                });
-            }
-        }
-
-        out.push(RenderMesh {
-            subparts,
-            vertices,
-            indices,
-            parts,
-            rigid_node_index,
-            use_region_index_for_sorting,
-            has_vertex_color,
-            vertex_type,
-        });
+            let draws = parts.of_list(stored.len());
+            (stored, draws)
+        };
+        out.push(RenderMesh { vertices, indices, parts: draws.parts, subparts: draws.subparts, ..empty_mesh });
     }
     Ok(out)
+}
+
+/// `raw vertices` out of their bounds, on nodes of the model.
+///
+/// A rigid mesh rides one node: the mesh-level `rigid node index`, which is
+/// global. Its raw vertices still carry an influence, but that index is
+/// palette-LOCAL (Reach spartans' helmets say node 0 at full weight, and their
+/// one-entry node map says local 0 is `b_helmet`), so it is never the node to
+/// bind to.
+fn read_gen3_vertices(
+    raw: TagBlock<'_>,
+    bounds: &CompressionBounds,
+    rigid_node: Option<i16>,
+    node_map: &[u8],
+) -> Vec<RenderVertex> {
+    let rows = Rows::of(raw);
+    let reader = Gen3VertexRows::new(&rows, rigid_node.is_none());
+    let second = reader.has_second_texcoord();
+    let vertices = (0..rows.len()).map(|row| {
+        let mut vertex = reader.vertex(row);
+        match rigid_node {
+            Some(node) => {
+                vertex.nodes = [node as u8, 0, 0, 0];
+                vertex.weights = [1.0, 0.0, 0.0, 0.0];
+            }
+            None => {
+                weighted_first(&mut vertex);
+                through_node_map(&mut vertex, node_map);
+            }
+        }
+        decompress(&mut vertex, bounds, second);
+        render_vertex(&vertex)
+    });
+    vertices.collect()
 }
 
 /// Decorator-specific extractor: per-subpart triangle-lists from
@@ -3092,12 +3211,7 @@ pub fn extract_decorator_subparts(tag: &TagFile) -> Option<DecoratorSubpartGeome
     let raw_v = pmt0.field("raw vertices").and_then(|f| f.as_block())?;
     pmt0.field("raw indices").and_then(|f| f.as_block())?;
 
-    let mut vertices: Vec<RenderVertex> = Vec::with_capacity(raw_v.len());
-    let mut fields = VertexFields::default();
-    for k in 0..raw_v.len() {
-        let v = raw_v.element(k)?;
-        vertices.push(fields.decode(&v, &bounds, None));
-    }
+    let vertices = read_gen3_vertices(raw_v, &bounds, None, &[]);
     let raw_index_list = read_mesh_strip_indices(&pmt0).unwrap_or_default();
 
     let mut subpart_indices: Vec<Vec<u32>> = Vec::new();
@@ -3123,216 +3237,6 @@ pub fn extract_decorator_subparts(tag: &TagFile) -> Option<DecoratorSubpartGeome
 
     Some(DecoratorSubpartGeometry { vertices, subpart_indices })
 }
-
-/// Per-instance lightmap UV streams from the lightmap tag's
-/// `imported geometry/per_instance_lightmap_texcoords[]`.
-#[derive(Debug, Clone)]
-pub struct PerInstanceLightmapUvs {
-    pub block_index: usize,
-    pub uvs: Vec<RealPoint2d>,
-}
-
-/// Walk the lightmap tag's `per_instance_lightmap_texcoords` block; only
-/// the `lightmap texcoord` field of each `texture coordinates` entry is read.
-pub fn extract_per_instance_lightmap_uvs(root: &TagStruct<'_>) -> Vec<PerInstanceLightmapUvs> {
-    let Some(block) = root
-        .field_path("imported geometry/per_instance_lightmap_texcoords")
-        .and_then(|f| f.as_block())
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(block.len());
-    for i in 0..block.len() {
-        let Some(elem) = block.element(i) else { continue };
-        // Halo 3 and Reach fill `texture coordinates` (`lightmap texcoord`);
-        // Halo 4 leaves it empty and fills `texture coordinates (concise)`
-        // (`texcoord`) instead.
-        let full = elem.field("texture coordinates").and_then(|f| f.as_block()).filter(|b| !b.is_empty());
-        let (tc, field) = match full {
-            Some(tc) => (Some(tc), "lightmap texcoord"),
-            None => (elem.field("texture coordinates (concise)").and_then(|f| f.as_block()), "texcoord"),
-        };
-        let Some(tc) = tc else {
-            out.push(PerInstanceLightmapUvs { block_index: i, uvs: Vec::new() });
-            continue;
-        };
-        let mut uvs = Vec::with_capacity(tc.len());
-        for k in 0..tc.len() {
-            let Some(v) = tc.element(k) else {
-                uvs.push(RealPoint2d::default());
-                continue;
-            };
-            uvs.push(v.read_point2d(field));
-        }
-        out.push(PerInstanceLightmapUvs { block_index: i, uvs });
-    }
-    out
-}
-
-/// The raw-vertex fields [`decode_render_vertex`] reads, found by name on a
-/// block's first vertex and read by index from then on: every element of a
-/// block shares its struct layout. A render model's or BSP's vertices made
-/// ten lookups by name each (5–10 % of a level load).
-#[derive(Default)]
-struct VertexFields {
-    /// The layout and struct the indices were found in ([`TagStruct::layout_key`]).
-    key: Option<(usize, u32)>,
-    position: Option<usize>,
-    normal: Option<usize>,
-    tangent: Option<usize>,
-    binormal: Option<usize>,
-    texcoord: Option<usize>,
-    lightmap_texcoord: Option<usize>,
-    vertex_color: Option<usize>,
-    texcoord1: Option<usize>,
-    node_indices: Option<usize>,
-    node_weights: Option<usize>,
-}
-
-impl VertexFields {
-    /// `v` decoded as [`decode_render_vertex`] decodes it.
-    fn decode(&mut self, v: &TagStruct<'_>, bounds: &CompressionBounds, rigid_node_index: Option<i16>) -> RenderVertex {
-        let key = v.layout_key();
-        if self.key != Some(key) {
-            let at = |name: &str| v.field(name).map(|field| field.field_index());
-            *self = VertexFields {
-                key: Some(key),
-                position: at("position"),
-                normal: at("normal"),
-                tangent: at("tangent"),
-                binormal: at("binormal"),
-                texcoord: at("texcoord"),
-                lightmap_texcoord: at("lightmap texcoord"),
-                vertex_color: at("vertex color"),
-                texcoord1: at("texcoord1"),
-                node_indices: at("node indices"),
-                node_weights: at("node weights"),
-            };
-        }
-        let field = |index: Option<usize>| index.and_then(|index| v.field_by_index(index));
-        let point3 = |index: Option<usize>| {
-            field(index)
-                .and_then(|f| f.value())
-                .and_then(|data| if let TagFieldData::RealPoint3d(p) = data { Some(p) } else { None })
-                .unwrap_or(crate::math::RealPoint3d::ZERO)
-        };
-        let point2 = |index: Option<usize>| {
-            field(index)
-                .and_then(|f| f.value())
-                .and_then(|data| if let TagFieldData::RealPoint2d(p) = data { Some(p) } else { None })
-                .unwrap_or(crate::math::RealPoint2d::ZERO)
-        };
-        let read = VertexRead {
-            position: point3(self.position),
-            normal: point3(self.normal),
-            tangent: point3(self.tangent),
-            binormal: point3(self.binormal),
-            texcoord: point2(self.texcoord),
-            lightmap_texcoord: point2(self.lightmap_texcoord),
-            vertex_color: point3(self.vertex_color),
-            texcoord1: self.texcoord1.map(|index| point2(Some(index))),
-            node_indices: field(self.node_indices),
-            node_weights: field(self.node_weights),
-        };
-        decode_vertex_read(&read, bounds, rigid_node_index)
-    }
-}
-
-/// A raw vertex's fields as read, by name or by index.
-struct VertexRead<'a> {
-    position: crate::math::RealPoint3d,
-    normal: crate::math::RealPoint3d,
-    tangent: crate::math::RealPoint3d,
-    binormal: crate::math::RealPoint3d,
-    texcoord: crate::math::RealPoint2d,
-    lightmap_texcoord: crate::math::RealPoint2d,
-    vertex_color: crate::math::RealPoint3d,
-    /// `None` where the raw vertex has no `texcoord1` field.
-    texcoord1: Option<crate::math::RealPoint2d>,
-    node_indices: Option<TagField<'a>>,
-    node_weights: Option<TagField<'a>>,
-}
-
-/// A raw vertex read by name, field by field: what [`VertexFields`] reads
-/// by index (kept as the tests' control).
-#[cfg(test)]
-fn decode_render_vertex(
-    v: &TagStruct<'_>,
-    bounds: &CompressionBounds,
-    rigid_node_index: Option<i16>,
-) -> RenderVertex {
-    let read = VertexRead {
-        position: v.read_point3d("position"),
-        normal: v.read_point3d("normal"),
-        tangent: v.read_point3d("tangent"),
-        binormal: v.read_point3d("binormal"),
-        texcoord: v.read_point2d("texcoord"),
-        lightmap_texcoord: v.read_point2d("lightmap texcoord"),
-        vertex_color: v.read_point3d("vertex color"),
-        texcoord1: v.field("texcoord1").map(|_| v.read_point2d("texcoord1")),
-        node_indices: v.field("node indices"),
-        node_weights: v.field("node weights"),
-    };
-    decode_vertex_read(&read, bounds, rigid_node_index)
-}
-
-fn decode_vertex_read(read: &VertexRead<'_>, bounds: &CompressionBounds, rigid_node_index: Option<i16>) -> RenderVertex {
-    let position = bounds.decompress_position(read.position);
-    let normal = read.normal.as_vector();
-    let tangent = read.tangent.as_vector();
-    let binormal = read.binormal.as_vector();
-    let texcoord = bounds.decompress_texcoord(read.texcoord);
-    let lightmap_texcoord = read.lightmap_texcoord;
-    let vert_color = read.vertex_color.as_vector();
-    let texcoord1 = read.texcoord1.map_or(RealPoint2d::ZERO, |uv| bounds.decompress_texcoord(uv));
-
-    let mut node_indices = [0u8; 4];
-    let mut node_weights = [0f32; 4];
-    let mut filled = 0usize;
-    if let (Some(idx_arr), Some(wt_arr)) = (
-        read.node_indices.and_then(|f| f.as_array()),
-        read.node_weights.and_then(|f| f.as_array()),
-    ) {
-        for k in 0..idx_arr.len().min(wt_arr.len()).min(4) {
-            let idx = idx_arr.element(k).unwrap().fields().next()
-                .and_then(|f| f.value())
-                .and_then(|value| node_index_byte(&value))
-                .unwrap_or(0);
-            let wt = wt_arr.element(k).unwrap().fields().next()
-                .and_then(|f| f.value())
-                .and_then(|v| if let TagFieldData::Real(r) = v { Some(r) } else { None })
-                .unwrap_or(0.0);
-            if wt > 0.0 {
-                node_indices[filled] = idx;
-                node_weights[filled] = wt;
-                filled += 1;
-            }
-        }
-    }
-    // A rigid mesh rides one node: the mesh-level `rigid node index`, which
-    // is global. Its raw vertices still carry an influence, but that index
-    // is palette-LOCAL (Reach spartans' helmets say node 0 at full weight,
-    // and their one-entry node map says local 0 is `b_helmet`), so it is
-    // never the node to bind to.
-    if let Some(node) = rigid_node_index.filter(|&node| node >= 0) {
-        node_indices = [node as u8, 0, 0, 0];
-        node_weights = [1.0, 0.0, 0.0, 0.0];
-    }
-
-    RenderVertex {
-        position,
-        texcoord,
-        normal,
-        tangent,
-        binormal,
-        node_indices,
-        node_weights,
-        lightmap_texcoord,
-        vert_color,
-        texcoord1,
-    }
-}
-
 
 /// The region a lowercased UE mesh name's body-part token suggests.
 /// `armor` contains `arm`, so it is tested first or no mesh would ever
@@ -3874,7 +3778,7 @@ mod tests {
                 .field("raw vertices").and_then(|f| f.as_block()).unwrap();
             assert_eq!(raw_vertices.len(), mesh.vertices.len());
             for (k, vertex) in mesh.vertices.iter().enumerate() {
-                let local = h2_vertex_influences(&raw_vertices.element(k).unwrap(), &[]);
+                let local = of_halo2_vertex(&raw_vertices.element(k).unwrap(), halo2_influences);
                 let heaviest = local.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
                 assert!((vertex.node_indices[0] as usize) < model.nodes.len());
                 resolved.push((vertex.position, vertex.node_indices[0] as usize));
@@ -4051,60 +3955,106 @@ mod tests {
 }
 
 #[cfg(test)]
-mod vertex_binding_tests {
+mod mesh_parts_tests {
     use super::*;
 
-    /// Every raw vertex of up to 150 render models per kit (H3, ODST, Reach,
-    /// H4) and the BSPs named below: read by index after one lookup per
-    /// block, it is the vertex read by name field by field (the control,
-    /// `decode_render_vertex`). Prints both times.
     #[test]
-    fn vertices_read_by_index_are_the_vertices_read_by_name() {
-        let mut models = Vec::new();
-        for var in ["BLAM_TEST_H3EK", crate::test_kits::ODST_KIT, "BLAM_TEST_HREK", "BLAM_TEST_H4EK"] {
-            let Some(tags) = crate::test_kits::kit_tags(var) else { continue };
-            let mut found = Vec::new();
-            let mut folders = vec![tags.join("objects")];
-            while let Some(folder) = folders.pop() {
-                let Ok(entries) = std::fs::read_dir(&folder) else { continue };
-                let mut entries: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
-                entries.sort();
-                for path in entries {
-                    if path.is_dir() {
-                        folders.push(path);
-                    } else if path.extension().is_some_and(|e| e == "render_model") && found.len() < 150 {
-                        found.push(path);
-                    }
-                }
-            }
-            models.extend(found);
-        }
-        let (mut by_name, mut by_index, mut vertices) = (std::time::Duration::ZERO, std::time::Duration::ZERO, 0usize);
-        for path in &models {
-            let Ok(tag) = TagFile::read(path) else { continue };
-            let root = tag.root();
-            let (Some(pmt), Some(meshes)) = (
-                root.field_path("render geometry/per mesh temporary").and_then(|f| f.as_block()),
-                root.field_path("render geometry/meshes").and_then(|f| f.as_block()),
-            ) else {
-                continue;
-            };
-            let bounds = CompressionBounds::identity();
-            for (mi, element) in pmt.iter().enumerate() {
-                let Some(raw) = element.field("raw vertices").and_then(|f| f.as_block()) else { continue };
-                let bounds = meshes.element(mi).map_or(bounds, |mesh| bounds.for_mesh(&mesh));
-                let start = std::time::Instant::now();
-                let named: Vec<RenderVertex> = raw.iter().map(|v| decode_render_vertex(&v, &bounds, None)).collect();
-                by_name += start.elapsed();
-                let start = std::time::Instant::now();
-                let mut fields = VertexFields::default();
-                let indexed: Vec<RenderVertex> = raw.iter().map(|v| fields.decode(&v, &bounds, None)).collect();
-                by_index += start.elapsed();
-                assert_eq!(format!("{named:?}"), format!("{indexed:?}"), "{} mesh {mi}", path.display());
-                vertices += named.len();
+    fn reach_subpart_reads_the_complete_signed_light_id() {
+        let mut tag = TagFile::new(crate::test_kits::definition("haloreach_mcc/render_model.json")).unwrap();
+        let ids = [0x0001_0007, 0, -1, 0xFFBE_EF02_u32 as i32];
+        {
+            let mut root = tag.root_mut();
+            let mut meshes = root.field_path_mut("render geometry/meshes").unwrap();
+            let mut meshes = meshes.as_block_mut().unwrap();
+            let mesh = meshes.add_element();
+            let mut mesh = meshes.element_mut(mesh).unwrap();
+            let mut subparts = mesh.field_mut("subparts").unwrap();
+            let mut subparts = subparts.as_block_mut().unwrap();
+            for id in ids {
+                let row = subparts.add_element();
+                subparts.element_mut(row).unwrap().field_mut("analytical light index").unwrap().set(TagFieldData::LongInteger(id)).unwrap();
             }
         }
-        println!("{} render models, {vertices} vertices: by name {by_name:?}, by index {by_index:?}", models.len());
+        let subparts = tag.root().field_path("render geometry/meshes[0]/subparts").unwrap().as_block().unwrap();
+        let rows = Rows::of(subparts);
+        let reader = RowReader::new::<SubpartFields>(&rows);
+        assert_eq!(reader.rows().map(|row| StoredSubpart::read(row).light).collect::<Vec<_>>(), ids);
+    }
+
+    #[test]
+    fn the_part_flag_names_are_those_of_the_enum_in_its_order() {
+        use crate::typed_enums::SchemaEnum;
+        let names: Vec<&str> = PartFlags::variants().iter().map(|flag| flag.schema_name()).collect();
+        assert_eq!(PartFields::FLAG_NAMES, names);
+        let indices: Vec<u32> = PartFlags::variants().iter().map(|flag| flag.to_index()).collect();
+        assert_eq!(indices, (0..21).collect::<Vec<_>>());
+    }
+
+    /// Two parts of three and one subparts, one whose subparts are zeroed, one
+    /// without any.
+    fn stored() -> MeshParts {
+        let part = |index_start: u32, index_count: u32, subparts| StoredPart {
+            part: RenderMeshPart {
+                material_index: 0,
+                index_start,
+                index_count,
+                part_type: GeometryPartType::OpaqueShadowCasting,
+                sort_position: None,
+                flags: MeshPartFlags::default(),
+            },
+            subparts,
+        };
+        let subpart = |start, count, light| StoredSubpart { start, count, light };
+        MeshParts {
+            // Halo 3's count of the first part does not fit its short.
+            parts: vec![part(0, 1, 0..3), part(9, 3, 3..4), part(12, 3, 4..5), part(15, 300, 9..11)],
+            subparts: vec![subpart(0, 3, 0x0001_0007), subpart(3, 3, -1), subpart(6, 3, 8), subpart(9, 3, 9), subpart(0, 0, -1)],
+        }
+    }
+
+    fn ranges(draws: &MeshDraws) -> Vec<(u32, u32)> {
+        draws.parts.iter().map(|part| (part.index_start, part.index_count)).collect()
+    }
+
+    #[test]
+    fn a_list_keeps_its_order_and_a_part_spans_its_subparts() {
+        let draws = stored().of_list(18);
+        assert_eq!(ranges(&draws), [(0, 9), (9, 3), (12, 3), (15, 3)]);
+        let subparts: Vec<(u32, u32)> = draws.subparts.iter().map(|subpart| (subpart.part_index, subpart.index_start)).collect();
+        assert_eq!(subparts, [(0, 0), (0, 3), (0, 6), (1, 9), (2, 0)]);
+        assert_eq!(draws.subpart_lights, [0x0001_0007, -1, 8, 9, -1]);
+    }
+
+    #[test]
+    fn a_strip_becomes_the_list_of_its_parts() {
+        // Every three indices are a strip of one triangle.
+        let strip: Vec<u32> = (0..18).collect();
+        let (list, draws) = stored().of_strip(&strip);
+        assert_eq!(ranges(&draws), [(0, 9), (9, 3), (12, 3), (15, 3)]);
+        assert_eq!(list[..15], strip[..15]);
+        assert_eq!(draws.subpart_lights, [0x0001_0007, -1, 8, 9, -1]);
+        assert_eq!(draws.subparts[4], RenderMeshSubpart { part_index: 2, index_start: 12, index_count: 0 });
+    }
+
+    #[test]
+    fn ranges_past_the_indices_are_cut() {
+        let mut draws = stored().of_list(usize::MAX);
+        draws.keep_to(10);
+        assert_eq!(ranges(&draws), [(0, 9), (9, 1), (10, 0), (10, 0)]);
+        assert_eq!((draws.subparts[3].index_start, draws.subparts[3].index_count), (9, 1));
+    }
+
+    /// Usable influences move to the front; without one the vertex follows the
+    /// section's rigid node.
+    #[test]
+    fn a_halo2_vertex_keeps_its_usable_influences_first() {
+        let skin = H2SectionSkin { rigid: false, rigid_node: Some(5), node_map: vec![7, 8, 9] };
+        let stored = [(-1, 0.5), (2, 0.25), (1, 0.0), (0, 0.25)];
+        assert_eq!(skin.resolve(stored), [(9, 0.25), (7, 0.25), (-1, 0.0), (-1, 0.0)]);
+        assert_eq!(skin.resolve([(40, 1.0); 4])[0], (5, 1.0));
+        assert_eq!(skin.whole_node(), None);
+        let rigid = H2SectionSkin { rigid: true, ..skin };
+        assert_eq!((rigid.resolve(stored)[0], rigid.whole_node()), ((5, 1.0), Some(5)));
     }
 }
 
@@ -4112,8 +4062,7 @@ mod vertex_binding_tests {
 mod strip_parity_tests {
     use super::*;
 
-    /// The gen3 strip decoders (`derive_render_meshes`' `emit_range`,
-    /// `ass.rs`, `jms/render.rs`) de-strip each subpart on its own, so a
+    /// The gen3 strip decoders (`MeshParts::of_strip`, `ass.rs`, `jms/render.rs`) de-strip each subpart on its own, so a
     /// subpart's odd triangles count from the subpart's `index start`. The
     /// game draws a part's strip (or contiguous subparts merged) as one D3D11
     /// `TRIANGLESTRIP` (Ares `render_mesh_part_default`), counting parity from

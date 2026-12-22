@@ -3,7 +3,7 @@
 //! `pub(crate)` pipeline internals; the module is public for the few that
 //! callers outside the crate use (`CompressionBounds`, the strip-to-list
 //! helpers, `read_compression_bounds*`, `mesh_vertex_type`,
-//! `JMS_TO_WORLD`).
+//! `collision_ring`, `JMS_TO_WORLD`).
 //!
 //! Categories:
 //! - **Compression bounds**: dequantize bounds-compressed positions
@@ -14,10 +14,11 @@
 //! - **Strip → list conversion**: restart-aware (`0xFFFF` sentinel)
 //!   triangle-strip decoder with parity-flip windings + degenerate
 //!   filtering. Matches TagTool's `ReadTriangleStrip` exactly.
-//! - **BSP edge-ring walker**: shared between `collision_model` and
-//!   `scenario_structure_bsp` (both have the same Halo BSP shape —
-//!   surfaces walk an edge ring, each edge belongs to two surfaces,
-//!   matching side decides start-vs-end vertex emission).
+//! - **BSP edge-ring walker** ([`collision_ring`]): the one walk around a
+//!   collision surface, for `model_collision_geometry`,
+//!   `collision_model` and `scenario_structure_bsp` (all have the same
+//!   Halo BSP shape — surfaces walk an edge ring, each edge belongs to
+//!   two surfaces, matching side decides start-vs-end vertex emission).
 //!
 //! Vector / quaternion / point math is now expressed via inherent
 //! methods + `Ops` impls on the [`crate::math`] types
@@ -28,10 +29,11 @@
 //! World-units → JMS/ASS centimeter scale factor `SCALE` also
 //! lives here so both format modules use the same value.
 
-use crate::tag_files::tag_groups::TagStruct;
+use crate::tag_files::tag_groups::{TagBlock, TagStruct};
 use crate::tag_files::tag_fields::TagFieldData;
 use crate::math::{RealPoint2d, RealPoint3d};
 use crate::render_model::MeshVertexType;
+use crate::{Reads, Want};
 
 /// World-units → centimeter scale factor used by JMS / ASS export
 /// (`position * SCALE` everywhere positions cross into the artist
@@ -406,6 +408,18 @@ pub(crate) fn shader_basename(path: &str) -> String {
 // Mesh indices
 //================================================================================
 
+/// An element of `raw indices` or `raw indices32`: each has one of the two.
+struct RawIndexFields;
+
+impl RawIndexFields {
+    const WORD: usize = 0;
+    const DWORD: usize = 1;
+}
+
+impl Reads for RawIndexFields {
+    const FIELDS: &'static [Want] = &[Want::new("word"), Want::new("dword")];
+}
+
 /// A mesh's index buffer from its `per mesh temporary` element, widened to
 /// `u32`: the 16-bit `raw indices` when it has any, else `raw indices32`
 /// (meshes with more vertices than 16 bits can address). `None` when neither
@@ -414,16 +428,22 @@ pub(crate) fn shader_basename(path: &str) -> String {
 /// `raw indices`' `word` is declared `short_integer` in every schema, so an
 /// index of 32,768 or more reads back negative; it is masked to its 16 bits.
 pub(crate) fn read_mesh_indices(pmt: &TagStruct<'_>) -> Option<Vec<u32>> {
-    let read = |block: &str, field: &str, mask: u32| {
+    let read = |block: &str, field: usize, mask: u32| -> Option<Vec<u32>> {
         let block = pmt.field(block).and_then(|f| f.as_block()).filter(|b| !b.is_empty())?;
-        Some(
-            (0..block.len())
-                .filter_map(|k| block.element(k))
-                .map(|e| e.read_int_any(field).unwrap_or(0) as u32 & mask)
+        let plan = block.plan::<RawIndexFields>();
+        Some(match block.column(&plan, field) {
+            Some(column) => (0..block.len()).map(|row| column.int(row) as u32 & mask).collect(),
+            None => block
+                .iter()
+                .map(|row| {
+                    let value = row.planned(&plan, field).and_then(|f| f.value()).and_then(|v| v.int_any());
+                    value.unwrap_or(0) as u32 & mask
+                })
                 .collect(),
-        )
+        })
     };
-    read("raw indices", "word", 0xFFFF).or_else(|| read("raw indices32", "dword", u32::MAX))
+    read("raw indices", RawIndexFields::WORD, 0xFFFF)
+        .or_else(|| read("raw indices32", RawIndexFields::DWORD, u32::MAX))
 }
 
 /// [`read_mesh_indices`] for a triangle strip, ready for
@@ -510,18 +530,59 @@ pub(crate) fn mesh_is_triangle_strip(mesh: &TagStruct<'_>, pmt: &TagStruct<'_>) 
 // BSP edge-ring walker
 //================================================================================
 
-/// Cached row of a Halo BSP `edges[]` block. Walking a surface's
-/// polygon ring hammers these fields tens of thousands of times in
-/// hot loops, so callers pre-cache once into a `Vec<EdgeRow>` rather
-/// than re-resolving via `as_struct()` per step.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct EdgeRow {
-    pub(crate) start_vertex: i32,
-    pub(crate) end_vertex: i32,
-    pub(crate) forward_edge: i32,
-    pub(crate) reverse_edge: i32,
-    pub(crate) left_surface: i32,
-    pub(crate) right_surface: i32,
+/// One winged edge of a collision BSP: vertices, following edges and
+/// surfaces by number, -1 for none.
+///
+/// An edge runs from `start` to `end` around the surface on its `left`,
+/// whose ring goes on at `forward`; the surface on its `right` runs along it
+/// the other way and goes on at `reverse`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CollisionEdge {
+    pub start: i32,
+    pub end: i32,
+    pub forward: i32,
+    pub reverse: i32,
+    pub left: i32,
+    pub right: i32,
+}
+
+/// The vertices of `surface` in order, walked from `first_edge`. `None`: a
+/// missing edge, one that names the surface on neither side, or a ring that is
+/// not closed after `limit` steps. What was walked until then is no polygon: a
+/// chord would close it into a shape that is not the surface.
+///
+/// `edge` gives an edge by number, `None` past the end. Each caller has its
+/// own limit; two sides to an edge make a ring of more than twice the edges
+/// impossible.
+pub fn collision_ring(
+    surface: i32,
+    first_edge: i32,
+    limit: usize,
+    edge: impl Fn(i32) -> Option<CollisionEdge>,
+) -> Option<Vec<i32>> {
+    let mut ring = Vec::new();
+    let mut at = first_edge;
+    for _ in 0..limit {
+        let here = edge(at)?;
+        at = if here.left == surface {
+            ring.push(here.start);
+            here.forward
+        } else if here.right == surface {
+            ring.push(here.end);
+            here.reverse
+        } else {
+            return None;
+        };
+        if at == first_edge {
+            return Some(ring);
+        }
+    }
+    None
+}
+
+/// Edge `at` of a list, as [`collision_ring`] asks for it.
+pub(crate) fn edge_at(edges: &[CollisionEdge], at: i32) -> Option<CollisionEdge> {
+    edges.get(usize::try_from(at).ok()?).copied()
 }
 
 /// One of Halo's winged-edge index fields, read at the width the tag stores.
@@ -542,85 +603,92 @@ pub(crate) struct EdgeRow {
 /// now and every walker calls it, because the exporter and the verifier disagreeing
 /// about what an index means is worse than either being wrong alone — the verifier
 /// agrees with itself, reports the tree sound, and the export is missing collision.
-pub(crate) fn index_field(tag: &crate::tag_files::tag_groups::TagStruct<'_>, name: &str) -> i32 {
-    let Some(value) = tag.field(name).and_then(|field| field.value()) else {
-        return -1;
-    };
+pub(crate) fn index_field(tag: &TagStruct<'_>, name: &str) -> i32 {
+    tag.field(name).and_then(|field| field.value()).map_or(-1, |value| index_value(&value))
+}
+
+/// The rule of [`index_field`] for a value.
+fn index_value(value: &TagFieldData) -> i32 {
     // The field's own width decides what NONE is, and how many bits are an index.
-    let (bits, none): (u64, u64) = match value {
-        TagFieldData::ByteInteger(v) => (v as u64, u8::MAX as u64),
-        TagFieldData::CharInteger(v) => (v as u8 as u64, u8::MAX as u64),
-        TagFieldData::WordInteger(v) => (v as u64, u16::MAX as u64),
-        TagFieldData::ShortInteger(v) => (v as u16 as u64, u16::MAX as u64),
-        TagFieldData::DwordInteger(v) => (v as u64, u32::MAX as u64),
-        TagFieldData::LongInteger(v) => (v as u32 as u64, u32::MAX as u64),
-        TagFieldData::QwordInteger(v) => (v, u64::MAX),
-        TagFieldData::Int64Integer(v) => (v as u64, u64::MAX),
-        // Not an integer field: absent, as the readers treated it.
+    let (bits, width): (u64, usize) = match *value {
+        TagFieldData::ByteInteger(v) => (v as u64, 1),
+        TagFieldData::CharInteger(v) => (v as u64, 1),
+        TagFieldData::WordInteger(v) => (v as u64, 2),
+        TagFieldData::ShortInteger(v) => (v as u64, 2),
+        TagFieldData::DwordInteger(v) => (v as u64, 4),
+        TagFieldData::LongInteger(v) => (v as u64, 4),
+        TagFieldData::QwordInteger(v) => (v, 8),
+        TagFieldData::Int64Integer(v) => (v as u64, 8),
+        // Not an integer field: absent.
         _ => return -1,
     };
+    stored_index(bits, width)
+}
+
+/// The rule of [`index_field`] for the bits of an integer stored in `width`
+/// bytes; bits above them (a decoder's sign extension) do not count.
+fn stored_index(bits: u64, width: usize) -> i32 {
+    let none = match width {
+        1 => u8::MAX as u64,
+        2 => u16::MAX as u64,
+        4 => u32::MAX as u64,
+        _ => u64::MAX,
+    };
+    let bits = bits & none;
     if bits == none || bits > i32::MAX as u64 {
         return -1;
     }
     bits as i32
 }
 
-/// A BSP's `edges` block as [`EdgeRow`]s, read once so the edge-ring walk
-/// doesn't go through the field API per step. Missing fields read as `-1`, and
-/// every index goes through [`index_field`] — these are unsigned words.
-pub(crate) fn read_edge_rows(edges: &crate::tag_files::tag_groups::TagBlock<'_>) -> Vec<EdgeRow> {
+/// The six fields of an `edges` element, in [`CollisionEdge`]'s order.
+struct EdgeFields;
+
+impl Reads for EdgeFields {
+    const FIELDS: &'static [Want] = &[
+        Want::new("start vertex"),
+        Want::new("end vertex"),
+        Want::new("forward edge"),
+        Want::new("reverse edge"),
+        Want::new("left surface"),
+        Want::new("right surface"),
+    ];
+}
+
+/// A BSP's `edges` block, read once so the edge-ring walk doesn't go through
+/// the field API per step. Missing fields read as `-1`, and every index goes
+/// by the rule of [`index_field`] — these are unsigned words.
+pub(crate) fn read_edge_rows(edges: &TagBlock<'_>) -> Vec<CollisionEdge> {
+    let plan = edges.plan::<EdgeFields>();
+    let columns: [_; 6] = std::array::from_fn(|field| edges.column(&plan, field));
+    let index = |row: usize, field: usize| match &columns[field] {
+        Some(column) => stored_index(column.int(row) as u64, column.bytes(row).len()),
+        None => edges
+            .element(row)
+            .and_then(|edge| edge.planned(&plan, field)?.value())
+            .map_or(-1, |value| index_value(&value)),
+    };
     (0..edges.len())
-        .map(|k| {
-            let e = edges.element(k).unwrap();
-            let int = |name: &str| index_field(&e, name);
-            EdgeRow {
-                start_vertex: int("start vertex"),
-                end_vertex: int("end vertex"),
-                forward_edge: int("forward edge"),
-                reverse_edge: int("reverse edge"),
-                left_surface: int("left surface"),
-                right_surface: int("right surface"),
-            }
+        .map(|row| CollisionEdge {
+            start: index(row, 0),
+            end: index(row, 1),
+            forward: index(row, 2),
+            reverse: index(row, 3),
+            left: index(row, 4),
+            right: index(row, 5),
         })
         .collect()
 }
 
-/// Walk a single surface's edge ring and return the ordered list of
-/// vertex indices that bound it. Each edge belongs to two surfaces;
-/// the matching side decides which vertex (start vs end) to emit
-/// AND which neighbour edge to follow next. Returns an empty vec on
-/// malformed rings (cycles that don't return to `first_edge` within
-/// a reasonable bound).
-///
-/// Used by both `collision_model` (object collision) and
-/// `scenario_structure_bsp` (level collision).
+/// [`collision_ring`] over a whole `edges` block, empty for a broken ring.
+/// Used by `collision_model` (object collision) and `scenario_structure_bsp`
+/// (level collision).
 pub(crate) fn walk_surface_ring(
     surface_index: i32,
     first_edge: i32,
-    edges: &[EdgeRow],
+    edges: &[CollisionEdge],
 ) -> Vec<i32> {
-    let mut out = Vec::new();
-    let mut current = first_edge;
-    let mut steps = 0;
-    let max_steps = edges.len() * 2 + 8;
-    loop {
-        if current < 0 || (current as usize) >= edges.len() { return Vec::new(); }
-        let e = edges[current as usize];
-        let next = if e.left_surface == surface_index {
-            out.push(e.start_vertex);
-            e.forward_edge
-        } else if e.right_surface == surface_index {
-            out.push(e.end_vertex);
-            e.reverse_edge
-        } else {
-            return Vec::new();
-        };
-        if next == first_edge { break; }
-        current = next;
-        steps += 1;
-        if steps > max_steps { return Vec::new(); }
-    }
-    out
+    collision_ring(surface_index, first_edge, edges.len() * 2 + 8, |at| edge_at(edges, at)).unwrap_or_default()
 }
 
 /// Write `values` tab-separated on one line at the JMS / ASS / JMA text
@@ -920,7 +988,7 @@ mod tests {
 
 #[cfg(test)]
 mod edge_index_tests {
-    use super::read_edge_rows;
+    use super::{collision_ring, edge_at, read_edge_rows, stored_index, walk_surface_ring, CollisionEdge};
     use crate::tag_files::tag_fields::TagFieldData;
     use crate::TagFile;
 
@@ -987,12 +1055,49 @@ mod edge_index_tests {
         let rows = read_edge_rows(&edges);
 
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].start_vertex, 40_000, "start vertex read as a negative");
-        assert_eq!(rows[0].end_vertex, 33_000, "end vertex read as a negative");
-        assert_eq!(rows[0].forward_edge, 50_000, "forward edge read as a negative");
-        assert_eq!(rows[0].left_surface, 32_768, "left surface read as a negative");
-        assert_eq!(rows[0].right_surface, 7, "an ordinary index has to survive too");
-        assert_eq!(rows[0].reverse_edge, -1, "NONE (0xFFFF) still means none");
+        assert_eq!(rows[0].start, 40_000, "start vertex read as a negative");
+        assert_eq!(rows[0].end, 33_000, "end vertex read as a negative");
+        assert_eq!(rows[0].forward, 50_000, "forward edge read as a negative");
+        assert_eq!(rows[0].left, 32_768, "left surface read as a negative");
+        assert_eq!(rows[0].right, 7, "an ordinary index has to survive too");
+        assert_eq!(rows[0].reverse, -1, "NONE (0xFFFF) still means none");
+    }
+
+    /// The width decides what NONE is, whether the decoder extended the sign
+    /// or not.
+    #[test]
+    fn none_is_all_bits_of_the_stored_width() {
+        assert_eq!(stored_index(0xFFFF, 2), -1);
+        assert_eq!(stored_index(-1i64 as u64, 2), -1);
+        assert_eq!(stored_index(-25_536i64 as u64, 2), 40_000);
+        assert_eq!(stored_index(0xFFFF, 4), 65_535);
+        assert_eq!(stored_index(0xFFFF_FFFF, 4), -1);
+    }
+
+    /// Two triangles over the shared edge 0: the right one runs along it
+    /// backward.
+    #[test]
+    fn a_ring_is_whole_or_none() {
+        let edge = |start, end, forward, reverse, left, right| CollisionEdge { start, end, forward, reverse, left, right };
+        let mut edges = vec![
+            edge(0, 1, 1, 3, 0, 1),
+            edge(1, 2, 2, -1, 0, -1),
+            edge(2, 0, 0, -1, 0, -1),
+            edge(0, 3, 4, -1, 1, -1),
+            edge(3, 1, 0, -1, 1, -1),
+        ];
+        let ring = |edges: &[CollisionEdge], surface, first, limit| {
+            collision_ring(surface, first, limit, |at| edge_at(edges, at))
+        };
+        assert_eq!(ring(&edges, 0, 0, 3), Some(vec![0, 1, 2]));
+        assert_eq!(ring(&edges, 1, 0, 3), Some(vec![1, 0, 3]));
+        assert_eq!(ring(&edges, 1, 0, 2), None, "not closed after two steps");
+        assert_eq!(ring(&edges, 2, 0, 9), None, "no edge names surface 2");
+        assert_eq!(ring(&edges, 0, -1, 9), None, "no first edge");
+        // Edges 1 and 2 circle without coming back to edge 0.
+        edges[2].forward = 1;
+        assert_eq!(ring(&edges, 0, 0, 100), None);
+        assert!(walk_surface_ring(0, 0, &edges).is_empty());
     }
 
     /// The other half of reading the width from the field: a `long_integer` index

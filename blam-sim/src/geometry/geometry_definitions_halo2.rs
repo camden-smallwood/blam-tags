@@ -1,181 +1,80 @@
-//! Halo 2 level geometry: sections, and the lightmap tag's copy swapped in
-//! where its checksum matches. No Ares counterpart. Owned by package E-B.
+//! Halo 2's drawn meshes, as [`MeshReader`]s, and its precomputed radiance
+//! transfer. No Ares counterpart.
 //!
 //! A section is `raw vertices` (196 bytes each in the tag), `strip indices`
 //! and `parts`. The game builds its vertex buffers from the raw vertices at
 //! load (`geometry_section_build_vertex_buffers` M `0x5DA530`), so a loose
 //! tag holds everything as blocks (1-h2 §2.3). Structure parts are always
-//! triangle **lists**: the rasteriser picks strips only for a render-visible
+//! triangle **lists**: the rasterizer picks strips only for a render-visible
 //! record with flag `0x200`, which structure and instance records never carry
 //! (`visibility_collection_get_section_flags` M `0x57C0A0`), and every kit
 //! part sets `override triangle list` besides (5-h2 §C1).
-
-use blam_tags::TagStruct;
-use blam_tags::math::RealPlane3d;
-use blam_tags::render_model::{
-    GeometryPartType, MeshPartFlags, MeshVertexType, RenderMesh, RenderMeshPart, RenderMeshSubpart, RenderVertex, SortingPosition,
-    read_h2_render_vertex,
-};
-
-use crate::geometry::geometry_definitions::{LevelMesh, MeshOwner};
-
-/// What a section's parts and lighting streams held, for the census.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SectionStats {
-    pub parts: usize,
-    /// Parts with `override triangle list` set.
-    pub list_parts: usize,
-    /// Parts whose triangles named a vertex past the section's.
-    pub dropped_triangles: usize,
-    /// `section lighting flags`: `has lm texcoords`, `has lm inc. rad.`,
-    /// `has lm colors`.
-    pub has_lightmap_texcoords: bool,
-    pub has_incident_radiosity: bool,
-    pub has_lightmap_colors: bool,
-}
-
-/// One section as a [`LevelMesh`]. `info` is the section's `section info`
-/// (or the lightmap copy's `geometry info`), which holds its lighting flags.
-/// A vertex's [`RenderVertex::vert_color`] is its `primary lightmap incident
-/// direction` (the attribute `incident radiosity`, whose length is the
-/// accuracy; 1-h2 §3.5): the per-vertex stream the world's lightmap pass
-/// draws with.
-pub fn read_section(section: &TagStruct<'_>, info: Option<&TagStruct<'_>>, owner: MeshOwner) -> (LevelMesh, SectionStats) {
-    let mut stats = SectionStats::default();
-    if let Some(info) = info {
-        let flags = info.read_flag_names("section lighting flags").unwrap_or_default();
-        let has = |name: &str| flags.iter().any(|(_, n)| n.eq_ignore_ascii_case(name));
-        stats.has_lightmap_texcoords = has("has lm texcoords");
-        stats.has_incident_radiosity = has("has lm inc. rad.");
-        stats.has_lightmap_colors = has("has lm colors");
-    }
-    // The model reader's raw vertex, with the lightmap fields it leaves zero.
-    let vertices: Vec<RenderVertex> = section
-        .field("raw vertices")
-        .and_then(|f| f.as_block())
-        .map(|b| {
-            b.iter()
-                .map(|v| RenderVertex {
-                    lightmap_texcoord: v.read_point2d("primary lightmap texcoord"),
-                    vert_color: v.read_vec3("primary lightmap incident direction"),
-                    ..read_h2_render_vertex(&v)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    // `index` is a short: vertex 32,768 and up reads back negative and is
-    // masked back to its sixteen bits.
-    let strip: Vec<u32> = section
-        .field("strip indices")
-        .and_then(|f| f.as_block())
-        .map(|b| b.iter().map(|e| e.read_int_any("index").unwrap_or(0) as u16 as u32).collect())
-        .unwrap_or_default();
-
-    let mut indices = Vec::with_capacity(strip.len());
-    let mut parts = Vec::new();
-    let mut subparts = Vec::new();
-    let subpart_block = section.field("subparts").and_then(|f| f.as_block());
-    if let Some(part_block) = section.field("parts").and_then(|f| f.as_block()) {
-        for (pi, part) in part_block.iter().enumerate() {
-            stats.parts += 1;
-            let flags = part.read_flag_names("flags").unwrap_or_default();
-            let override_list = flags.iter().any(|(_, n)| n.eq_ignore_ascii_case("override triangle list"));
-            if override_list {
-                stats.list_parts += 1;
-            }
-            let start = part.read_int_any("strip start index").unwrap_or(0) as u16 as usize;
-            let length = part.read_int_any("strip length").unwrap_or(0) as u16 as usize;
-            let index_start = indices.len() as u32;
-            let end = start.saturating_add(length).min(strip.len());
-            // The section's own index run, kept as triples; a triangle naming
-            // a vertex the section lacks is dropped whole.
-            let mut map_start = None;
-            if start < end {
-                for tri in strip[start..end].as_chunks::<3>().0 {
-                    if tri.iter().any(|&v| v as usize >= vertices.len()) {
-                        stats.dropped_triangles += 1;
-                        continue;
-                    }
-                    indices.extend_from_slice(tri);
-                }
-                map_start = Some(start);
-            }
-            let index_count = indices.len() as u32 - index_start;
-            // Subparts index the section's strip indices; carried as spans of
-            // this mesh's list where the part kept every triangle.
-            let first = part.read_int_any("first subpart index").unwrap_or(0).max(0) as usize;
-            let count = part.read_int_any("subpart count").unwrap_or(0).max(0) as usize;
-            if let (Some(sb), Some(map_start)) = (subpart_block.as_ref(), map_start)
-                && index_count as usize == end - start
-            {
-                for k in first..first + count {
-                    let Some(sp) = sb.element(k) else { break };
-                    let s = sp.read_int_any("indices_start_index").unwrap_or(0) as u16 as usize;
-                    let l = sp.read_int_any("indices_length").unwrap_or(0) as u16 as usize;
-                    if s >= map_start && s + l <= end {
-                        subparts.push(RenderMeshSubpart {
-                            part_index: pi as u32,
-                            index_start: index_start + (s - map_start) as u32,
-                            index_count: l as u32,
-                        });
-                    }
-                }
-            }
-            let position = part.read_point3d("position");
-            parts.push(RenderMeshPart {
-                material_index: part.read_int_any("material").unwrap_or(0).max(0) as u16,
-                index_start,
-                index_count,
-                part_type: GeometryPartType::from_raw(part.read_int_any("type").unwrap_or(0) as i8),
-                flags: MeshPartFlags { override_triangle_list: override_list, ..MeshPartFlags::default() },
-                sort_position: Some(SortingPosition {
-                    plane: RealPlane3d::default(),
-                    position,
-                    radius: 0.0,
-                    node_indices: [0; 4],
-                    node_weights: [0.0; 3],
-                }),
-            });
-        }
-    }
-    let vertex_type = match owner {
-        MeshOwner::Cluster(_) => MeshVertexType::World,
-        MeshOwner::InstanceDefinition(_) => MeshVertexType::Rigid,
-    };
-    let mesh = LevelMesh {
-        mesh: RenderMesh { subparts, vertex_type, ..RenderMesh::new(vertices, indices, parts, None) },
-        prt: None,
-        owner,
-        per_vertex_lighting_offset: None,
-    };
-    (mesh, stats)
-}
-
-/// A bucket raw vertex's colour and incident direction as six `f32`s.
-pub fn bucket_vertex(v: &TagStruct<'_>) -> [f32; 6] {
-    let c = v.read_rgb("primary lightmap color");
-    let d = v.read_vec3("primary lightmap incident direction");
-    [c.red, c.green, c.blue, d.i, d.j, d.k]
-}
-
-// Halo 2 precomputed radiance transfer: what the `sh prt` layer needs that a
-// tag only holds in raw form. The game turns the render_model's `PRT info`
-// into per-vertex data and per-cluster constants at load; see
-// `prt_project_cluster_basis` and `prt_setup_draw`.
+//!
+//! A level's sections are numbered clusters first, then instance definitions,
+//! then the structure's water sections. The lightmap tag has a copy of the
+//! first two kinds in the same order.
+//!
+//! Of the radiance transfer a tag holds only the raw form. The game turns the
+//! render model's `PRT info` into data of each vertex and constants of each
+//! cluster at load: `prt_project_cluster_basis` and `prt_setup_draw`.
 
 use std::collections::HashMap;
 
-use blam_tags::{RenderModel, TagFile};
+use blam_tags::render_geometry::{
+    GeometryMeshFlags, LevelVertexLayout, MeshFault, MeshLighting, MeshPlan, MeshReader, MeshWriter, TexcoordRounding, VertexIn, VertexStream,
+    halo2_section_reader,
+};
+use blam_tags::render_model::MeshVertexType;
+use blam_tags::{Reads, TagStruct, Want};
 
-use crate::render::render_globals_dx9::DEFAULT_AMBIENT;
-use crate::render::render_globals_dx9::DEFAULT_DIRECT_COLOR;
-use crate::render::render_globals_dx9::DEFAULT_INDIRECT_COLOR;
-use crate::render::render_globals_dx9::DEFAULT_INDIRECT_VECTOR;
-use crate::render::render_lights_dx9::DEFAULT_LIGHTS;
-use crate::render::render_lights_dx9::light_direction;
+use crate::geometry::render_geometry::Rows;
+use crate::render::render_globals_dx9::{DEFAULT_AMBIENT, DEFAULT_DIRECT_COLOR, DEFAULT_INDIRECT_COLOR, DEFAULT_INDIRECT_VECTOR};
+use crate::render::render_lights_dx9::{DEFAULT_LIGHTS, light_direction};
+use crate::structures::structures_halo2::{H2Probes, h2_probe_sample};
+
+// ------------------------------------------------------------------- sections
+
+/// The struct at `path` in every element of `block`. An element without one
+/// stands for itself: it has no vertices, and the numbers of those behind it
+/// stay what they are.
+fn sections_of<'a>(owner: &TagStruct<'a>, block: &str, path: &str) -> Vec<TagStruct<'a>> {
+    owner.elements(block).into_iter().map(|element| element.descend(path).unwrap_or(element)).collect()
+}
+
+/// The sections of the structure BSP at `root` by mesh number: its clusters',
+/// its instance definitions' and its water definitions'.
+pub(crate) fn structure_sections_halo2<'a>(root: &TagStruct<'a>) -> Vec<TagStruct<'a>> {
+    let mut sections = sections_of(root, "clusters", "cluster data[0]/section");
+    sections.extend(sections_of(root, "instanced geometries definitions", "render info/render data[0]/section"));
+    sections.extend(root.elements("water definitions").iter().filter_map(|water| water.descend("section[0]/section")));
+    sections
+}
+
+/// The meshes of the structure BSP at `root`.
+pub(crate) fn structure_mesh_reader_halo2<'a>(root: &TagStruct<'a>) -> Box<dyn MeshReader + 'a> {
+    halo2_section_reader(structure_sections_halo2(root), LevelVertexLayout::World)
+}
+
+/// The copy of a structure's meshes in the lightmap at `root`, its vertices
+/// split where the lightmap has a seam.
+pub(crate) fn lightmap_mesh_reader_halo2<'a>(root: &TagStruct<'a>) -> Box<dyn MeshReader + 'a> {
+    let mut sections = Vec::new();
+    if let Some(group) = root.descend("lightmap groups[0]") {
+        sections.extend(sections_of(&group, "clusters", "cache data[0]/geometry"));
+        sections.extend(sections_of(&group, "poop definitions", "cache data[0]/geometry"));
+    }
+    halo2_section_reader(sections, LevelVertexLayout::World)
+}
+
+/// The meshes of the render model at `root`, one for each of its `sections`.
+pub(crate) fn model_mesh_reader_halo2<'a>(root: &TagStruct<'a>) -> Box<dyn MeshReader + 'a> {
+    halo2_section_reader(root.elements("sections"), LevelVertexLayout::Skinned)
+}
+
+// --------------------------------------------------------- radiance transfer
 
 /// `info->m_sh_order` is asserted to be 3 in the game.
-const SH_ORDER: i128 = 3;
+const SH_ORDER: i64 = 3;
 const SH_COEFFICIENTS: usize = 9;
 /// Red, green and blue coefficients, for the mean and for each PCA vector.
 const CLUSTER_VECTOR: usize = SH_COEFFICIENTS * 3;
@@ -184,19 +83,18 @@ const VERTEX_FLOATS: usize = 5;
 /// The vertex stage takes exactly four PCA vectors, in one `vec4` each.
 const PCA_VECTORS: usize = 4;
 /// Mean, then red, green and blue weights.
-#[cfg(test)]
 const CLUSTER_REGISTERS: usize = 4;
 /// The size of the vertex stage's constant array: ten clusters on each of the
 /// scarab's three LODs, the most in the kit. Beside the bone palette, twice
 /// this is more than a driver links.
 pub const H2_PRT_REGISTERS: usize = 120;
 
-/// What a model's `sh prt` passes draw with.
+/// What a model's `sh prt` passes draw with, beside each vertex's
+/// [`VertexStream::Halo2Prt`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct H2Prt {
-    /// Parallel to the preview's vertices: cluster, then four PCA weights.
-    /// Clusters count across LODs, which each have their own basis.
-    pub vertices: Vec<[f32; VERTEX_FLOATS]>,
+    /// Under the default lights. The clusters count across the levels of
+    /// detail, which each have a basis of their own.
     pub clusters: Vec<[f32; 4]>,
     pub light: [f32; 3],
     /// Every LOD's clusters in order, for lighting them again.
@@ -204,10 +102,17 @@ pub struct H2Prt {
 }
 
 impl H2Prt {
-    /// Stay parallel to vertices that have none of this.
-    pub fn pad(&mut self, count: usize) {
-        self.vertices
-            .resize(self.vertices.len() + count, [0.0; VERTEX_FLOATS]);
+    /// Of the render model at `root`, lit by the default lights' two
+    /// directions. `None` for a model without transfer data, and for one
+    /// whose data does not fit what the vertex stage takes.
+    pub(crate) fn read(root: &TagStruct<'_>) -> Option<Self> {
+        let TransferInfo { basis, .. } = TransferInfo::read(&root.descend("PRT info[0]")?)?;
+        let lights = h2_prt_lights();
+        Some(Self { clusters: cluster_constants(&basis, &sh_project(&lights)), light: lights.first()?.direction, basis })
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        size_of_val(&*self.clusters) + size_of_val(&*self.basis)
     }
 
     /// The constants of every cluster under `lights` and an ambient color.
@@ -225,10 +130,10 @@ impl H2Prt {
         cluster_constants(&self.basis, &coefficients)
     }
 
-    /// The constants of every cluster under lighting already in SH (F16
-    /// H2-MAT, the level's probes): `prt_project_cluster_basis` of the
-    /// coefficients as given, nothing added.
-    pub fn clusters_from_sh(&self, sh: &[[f32; SH_COEFFICIENTS]; 3]) -> Vec<[f32; 4]> {
+    /// The constants of every cluster under lighting already in SH, that of a
+    /// level's probes: `prt_project_cluster_basis` of the coefficients as
+    /// given, nothing added.
+    fn clusters_from_sh(&self, sh: &[[f32; SH_COEFFICIENTS]; 3]) -> Vec<[f32; 4]> {
         cluster_constants(&self.basis, sh)
     }
 }
@@ -241,7 +146,7 @@ impl H2Prt {
 /// Each band rotates within itself, so its coefficients are solved from the
 /// band's values at fixed directions (least squares over more directions
 /// than the band has coefficients: exact for a rotation).
-pub fn sh_rotate(sh: &[[f32; SH_COEFFICIENTS]; 3], rotation: [[f32; 3]; 3]) -> [[f32; SH_COEFFICIENTS]; 3] {
+fn sh_rotate(sh: &[[f32; SH_COEFFICIENTS]; 3], rotation: [[f32; 3]; 3]) -> [[f32; SH_COEFFICIENTS]; 3] {
     const DIRECTIONS: [[f32; 3]; 12] = [
         [1.0, 0.0, 0.0],
         [0.0, 1.0, 0.0],
@@ -305,8 +210,9 @@ pub struct H2PrtLight {
     pub color: [f32; 3],
 }
 
-/// `sh_evaluate_direction`, for order 3.
-fn sh_evaluate(direction: [f32; 3]) -> [f32; SH_COEFFICIENTS] {
+/// `sh_evaluate_direction`, for order 3. A direction that is not a unit long
+/// is taken as it is.
+pub(crate) fn sh_evaluate(direction: [f32; 3]) -> [f32; SH_COEFFICIENTS] {
     let [x, y, z] = direction;
     let inverse_root_pi = 1.0 / std::f32::consts::PI.sqrt();
     let root_3 = 3f32.sqrt() * inverse_root_pi;
@@ -326,7 +232,7 @@ fn sh_evaluate(direction: [f32; 3]) -> [f32; SH_COEFFICIENTS] {
 }
 
 /// `sh_project_directional`, for order 3, summed over `lights`.
-fn sh_project(lights: &[H2PrtLight]) -> [[f32; SH_COEFFICIENTS]; 3] {
+pub(crate) fn sh_project(lights: &[H2PrtLight]) -> [[f32; SH_COEFFICIENTS]; 3] {
     let mut channels = [[0.0; SH_COEFFICIENTS]; 3];
     for light in lights {
         let shape = sh_evaluate(light.direction);
@@ -374,102 +280,127 @@ fn cluster_constants(basis: &[f32], light: &[[f32; SH_COEFFICIENTS]; 3]) -> Vec<
     registers
 }
 
-fn reals(info: &TagStruct<'_>, block: &str, field: &str) -> Option<Vec<f32>> {
-    let block = info.field(block)?.as_block()?;
-    block
+struct ClusterBasisField;
+
+impl Reads for ClusterBasisField {
+    const FIELDS: &'static [Want] = &[Want::new("basis data")];
+}
+
+struct RawTransferField;
+
+impl Reads for RawTransferField {
+    const FIELDS: &'static [Want] = &[Want::new("raw pca data")];
+}
+
+/// Where the transfer data of one section starts.
+#[derive(Clone, Copy)]
+struct SectionTransfer {
+    /// The first of its reals in `raw_pca_data`.
+    first: usize,
+    /// The first cluster of its level of detail.
+    first_cluster: usize,
+}
+
+/// A render model's `PRT info`, checked.
+struct TransferInfo {
+    /// The clusters of every level of detail, one after the other.
+    basis: Vec<f32>,
+    /// By section.
+    sections: HashMap<usize, SectionTransfer>,
+}
+
+impl TransferInfo {
+    /// The counts and offsets are the tag's, so the sums are checked: a
+    /// corrupt one makes no transfer rather than a wrapped slice.
+    fn read(info: &TagStruct<'_>) -> Option<Self> {
+        if info.int("SH Order") != SH_ORDER || info.int("pca vectors per cluster") != PCA_VECTORS as i64 {
+            return None;
+        }
+        let count = |element: &TagStruct<'_>, name: &str| usize::try_from(element.int_or(name, -1)).ok();
+        let cluster_count = count(info, "num of clusters")?;
+        let cluster_floats = cluster_count.checked_mul(CLUSTER_VECTOR * (PCA_VECTORS + 1))?;
+        let stored = Rows::<1>::of::<ClusterBasisField>(info, "cluster basis");
+        let mut out = Self { basis: Vec::new(), sections: HashMap::new() };
+        for (level, lod) in info.elements("lod info").iter().enumerate() {
+            let offset = count(lod, "cluster offset")?;
+            let end = offset.checked_add(cluster_floats).filter(|&end| end <= stored.len())?;
+            out.basis.extend((offset..end).map(|row| stored.real(0, row)));
+            let first_cluster = level.checked_mul(cluster_count)?;
+            for section in lod.elements("section info") {
+                let first = count(&section, "pca data offset")?;
+                out.sections.insert(count(&section, "section index")?, SectionTransfer { first, first_cluster });
+            }
+        }
+        let registers = out.basis.len() / (CLUSTER_VECTOR * (PCA_VECTORS + 1)) * CLUSTER_REGISTERS;
+        (registers > 0 && registers <= H2_PRT_REGISTERS).then_some(out)
+    }
+}
+
+/// The transfer data of a model's vertices, which the tag keeps apart from
+/// them: the same meshes with the same vertices as
+/// [`model_mesh_reader_halo2`]'s, and nothing but [`VertexStream::Halo2Prt`].
+struct TransferMeshes<'a> {
+    stored: Rows<'a, 1>,
+    /// By mesh: how many vertices, and where their data starts.
+    meshes: Vec<Option<(u32, SectionTransfer)>>,
+}
+
+/// `None` for a model whose vertices have no transfer data.
+pub(crate) fn transfer_mesh_reader_halo2<'a>(root: &TagStruct<'a>) -> Option<Box<dyn MeshReader + 'a>> {
+    let info = root.descend("PRT info[0]")?;
+    let TransferInfo { sections, .. } = TransferInfo::read(&info)?;
+    let vertices = |section: &TagStruct<'_>| {
+        let block = section.field_path("section data[0]/section/raw vertices")?.as_block()?;
+        u32::try_from(block.len()).ok()
+    };
+    let meshes = root
+        .elements("sections")
         .iter()
-        .map(|element| element.read_real(field))
-        .collect()
+        .enumerate()
+        .map(|(number, section)| Some((vertices(section)?, *sections.get(&number)?)))
+        .collect();
+    Some(Box::new(TransferMeshes { stored: Rows::of::<RawTransferField>(&info, "raw_pca_data"), meshes }))
 }
 
-/// A render model's PRT data, lit by the default lights' two directions.
-pub fn read_model_prt(
-    tag: &TagFile,
-    model: &RenderModel,
-    meshes: &[RenderMesh],
-) -> Option<H2Prt> {
-    read_h2_prt(tag, model, meshes, &h2_prt_lights())
-}
-
-/// Read a Halo 2 render_model's PRT data, walking `meshes` in the order the
-/// preview appended them. `None` for a model without any, and for one whose
-/// data does not fit what the vertex stage takes.
-pub fn read_h2_prt(
-    tag: &TagFile,
-    model: &RenderModel,
-    meshes: &[RenderMesh],
-    lights: &[H2PrtLight],
-) -> Option<H2Prt> {
-    let root = tag.root();
-    let info = root.field("PRT info")?.as_block()?;
-    let info = info.element(0)?;
-    if info.read_int_any("SH Order*")? != SH_ORDER
-        || info.read_int_any("pca vectors per cluster*")? != PCA_VECTORS as i128
-    {
-        return None;
+impl MeshReader for TransferMeshes<'_> {
+    fn mesh_count(&self) -> usize {
+        self.meshes.len()
     }
-    let cluster_count = usize::try_from(info.read_int_any("num of clusters*")?).ok()?;
-    let basis = reals(&info, "cluster basis*", "basis data")?;
-    let raw = reals(&info, "raw_pca_data*", "raw pca data")?;
-    let light_coefficients = sh_project(lights);
-    // The counts and offsets are the tag's, so the sums are checked: a
-    // corrupt one makes no PRT rather than a wrapped slice.
-    let cluster_floats = cluster_count.checked_mul(CLUSTER_VECTOR * (PCA_VECTORS + 1))?;
 
-    let mut clusters = Vec::new();
-    let mut all_basis = Vec::new();
-    // Section index to where its data starts and the first cluster of its LOD.
-    let mut sections = HashMap::new();
-    let lods = info.field("lod info*")?.as_block()?;
-    for lod_index in 0..lods.len() {
-        let lod = lods.element(lod_index)?;
-        let offset = usize::try_from(lod.read_int_any("cluster offset*")?).ok()?;
-        let first_cluster = lod_index.checked_mul(cluster_count)?;
-        let lod_basis = basis.get(offset..offset.checked_add(cluster_floats)?)?;
-        all_basis.extend_from_slice(lod_basis);
-        clusters.extend(cluster_constants(lod_basis, &light_coefficients));
-        let block = lod.field("section info*")?.as_block()?;
-        for index in 0..block.len() {
-            let section = block.element(index)?;
-            sections.insert(
-                usize::try_from(section.read_int_any("section index*")?).ok()?,
-                (
-                    usize::try_from(section.read_int_any("pca data offset*")?).ok()?,
-                    first_cluster,
-                ),
-            );
+    fn plan(&self, mesh: usize) -> Option<MeshPlan> {
+        let (vertices, _) = (*self.meshes.get(mesh)?)?;
+        Some(MeshPlan {
+            vertex_type: MeshVertexType::World,
+            layout: LevelVertexLayout::Plain,
+            texcoord: TexcoordRounding::None,
+            lighting: MeshLighting::Probe,
+            flags: GeometryMeshFlags::default(),
+            rigid_node: None,
+            vertices,
+            streams: vec![VertexStream::Halo2Prt],
+            parts: Vec::new(),
+            subparts: Vec::new(),
+            subpart_lights: Vec::new(),
+            node_maps: Vec::new(),
+        })
+    }
+
+    /// A vertex behind the end of the data gets cluster 0 at no weight.
+    fn write(&self, mesh: usize, out: &mut MeshWriter<'_>) -> Result<(), MeshFault> {
+        let Some(&Some((vertices, SectionTransfer { first, first_cluster }))) = self.meshes.get(mesh) else { return Ok(()) };
+        for vertex in 0..vertices {
+            let mut prt = [0.0; 9];
+            let start = (vertex as usize).checked_mul(VERTEX_FLOATS).and_then(|step| first.checked_add(step));
+            if let Some(start) = start.filter(|start| start.checked_add(VERTEX_FLOATS).is_some_and(|end| end <= self.stored.len())) {
+                for (at, value) in prt.iter_mut().take(VERTEX_FLOATS).enumerate() {
+                    *value = self.stored.real(0, start + at);
+                }
+                prt[0] += first_cluster as f32;
+            }
+            out.vertex(vertex, &VertexIn { prt, ..VertexIn::default() });
         }
+        Ok(())
     }
-    if clusters.len() > H2_PRT_REGISTERS {
-        return None;
-    }
-
-    let mut vertices = Vec::new();
-    for (_, _, mesh_index) in crate::models::render_models::mesh_order(model, meshes.len()) {
-        let section = sections.get(&mesh_index);
-        for vertex in 0..meshes[mesh_index].vertices.len() {
-            let floats = section.and_then(|(offset, first_cluster)| {
-                let start = vertex
-                    .checked_mul(VERTEX_FLOATS)
-                    .and_then(|step| offset.checked_add(step))?;
-                let data = raw.get(start..start.checked_add(VERTEX_FLOATS)?)?;
-                Some([
-                    data[0] + *first_cluster as f32,
-                    data[1],
-                    data[2],
-                    data[3],
-                    data[4],
-                ])
-            });
-            vertices.push(floats.unwrap_or_default());
-        }
-    }
-    Some(H2Prt {
-        vertices,
-        clusters,
-        light: lights.first()?.direction,
-        basis: all_basis,
-    })
 }
 
 /// The object path's lighting as a PRT pass takes it: the indirect light,
@@ -502,9 +433,8 @@ pub fn h2_prt_lights() -> [H2PrtLight; 2] {
     })
 }
 
-/// What a PRT object's `sh prt` passes read (F16 H2-MAT,
-/// `prt_build_cluster_constants` M `0x6CB6E0`, `prt_setup_draw` M
-/// `0x6CC030`): its clusters projected from the level probe at its origin
+/// What a PRT object's `sh prt` passes read (`prt_build_cluster_constants` M
+/// `0x6CB6E0`, `prt_setup_draw` M `0x6CC030`): its clusters projected from the level probe at its origin
 /// (rotated into the model's frame), and that probe's `bump direction`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct H2PrtLighting {
@@ -512,14 +442,13 @@ pub struct H2PrtLighting {
     pub light: [f32; 3],
 }
 
-/// A PRT object's lighting (F16 H2-MAT, `prt_build_cluster_constants` M
-/// `0x6CB6E0`): the probe sample at its origin, rotated into the model's
-/// frame by its placement's rotation, projected on every cluster; the
-/// probe's bump direction as `c68`. `[divergence: the game samples at each
-/// section's node and rotates by that node; a level object at rest is
-/// sampled at its origin with its placement's rotation]`.
-pub fn h2_prt_lighting(prt: &H2Prt, probes: &[crate::structures::structures_halo2::H2Probe], transform: &[f32; 12]) -> Option<H2PrtLighting> {
-    let (sh, bump) = crate::structures::structures_halo2::h2_probe_sample(probes, [transform[9], transform[10], transform[11]])?;
+/// A PRT object's lighting (`prt_build_cluster_constants` M `0x6CB6E0`): the
+/// probe sample at its origin and `time`, rotated into the model's frame by
+/// its placement's rotation, projected on every cluster; the sample's bump
+/// direction as `c68`. The game samples at each section's node and rotates by
+/// that node, which is the same for a level object at rest.
+pub fn h2_prt_lighting(prt: &H2Prt, probes: &H2Probes, transform: &[f32; 12], time: f64) -> Option<H2PrtLighting> {
+    let (sh, bump) = h2_probe_sample(probes, [transform[9], transform[10], transform[11]], time)?;
     let axis = |c: usize| {
         let v = [transform[3 * c], transform[3 * c + 1], transform[3 * c + 2]];
         let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
@@ -535,7 +464,7 @@ pub fn h2_prt_lighting(prt: &H2Prt, probes: &[crate::structures::structures_halo
 mod prt_tests {
     use super::*;
 
-    /// F16 H2-MAT: SH lighting rotated into a model's frame is the light
+    /// SH lighting rotated into a model's frame is the light
     /// seen from that frame: a directional light along `d` in the world
     /// reads as one along `Rᵀ d` in a model turned by `R`; the control, the
     /// identity, leaves the coefficients as they are.

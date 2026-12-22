@@ -38,6 +38,7 @@ use crate::collision_codec::{
     flagged, plane2d_distance, projection_of, projection_row, ref_index, unpack_node3d, unpack_s15,
     NONE,
 };
+use crate::geometry::{collision_ring, edge_at, read_edge_rows, CollisionEdge};
 use crate::math::RealPlane2d;
 use crate::TagFile;
 
@@ -623,46 +624,22 @@ fn misroutes(d: &Decoded) -> (usize, usize) {
 
 // ------------------------------------------------------------- decoding
 
-/// One winged edge as `decode` reads it: start vertex, end vertex, forward
-/// edge, reverse edge, left surface, right surface.
-type WingedEdge = (i32, i32, i32, i32, i32, i32);
-
 /// Surface `surface`'s vertex ring, walked from `first` through the winged
 /// edges, or an empty ring when the walk does not come back to `first`.
 ///
-/// The ring runs start->end along an edge whose left surface is this one
-/// and end->start along one whose right surface is, as
-/// `geometry::walk_surface_ring` reads it. An edge that names this surface
-/// on neither side, a link or vertex out of range, or a walk past 64 steps
-/// is a broken ring: kept, its corners so far would close with a chord into
-/// a polygon that is not the surface and be tested as if it were. Empty, it
-/// counts as an open ring and is left out of the polygons.
-fn walk_ring(surface: i32, first: i32, edges: &[WingedEdge], vertex_count: usize) -> Vec<u32> {
-    let mut ring = Vec::new();
-    let mut at = first;
-    for _ in 0..64 {
-        let Some(&(start, end, forward, reverse, left, right)) =
-            usize::try_from(at).ok().and_then(|i| edges.get(i))
-        else {
-            return Vec::new();
-        };
-        let (v, next) = if left == surface {
-            (start, forward)
-        } else if right == surface {
-            (end, reverse)
-        } else {
-            return Vec::new();
-        };
-        if v < 0 || v as usize >= vertex_count {
-            return Vec::new();
-        }
-        ring.push(v as u32);
-        at = next;
-        if at == first {
-            return ring;
-        }
-    }
-    Vec::new()
+/// The walk is the exporters' ([`collision_ring`]). An edge that names this
+/// surface on neither side, a link or vertex out of range, or a walk past 64
+/// steps is a broken ring: kept, its corners so far would close with a chord
+/// into a polygon that is not the surface and be tested as if it were. Empty,
+/// it counts as an open ring and is left out of the polygons.
+fn walk_ring(surface: i32, first: i32, edges: &[CollisionEdge], vertex_count: usize) -> Vec<u32> {
+    collision_ring(surface, first, 64, |at| edge_at(edges, at))
+        .and_then(|ring| {
+            ring.into_iter()
+                .map(|vertex| u32::try_from(vertex).ok().filter(|vertex| (*vertex as usize) < vertex_count))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
@@ -674,21 +651,9 @@ fn decode(bsp: &crate::TagStruct<'_>) -> Option<Decoded> {
         vertices.push([p.x, p.y, p.z]);
     }
 
-    let mut edges = Vec::new();
-    for e in blk("edges")?.iter() {
-        // Unsigned words, read through the one rule that knows it — see
-        // `geometry::index_field`. This used to be spelled out here, and the
-        // exporter had the opposite reading.
-        let g = |n: &str| crate::geometry::index_field(&e, n);
-        edges.push((
-            g("start vertex"),
-            g("end vertex"),
-            g("forward edge"),
-            g("reverse edge"),
-            g("left surface"),
-            g("right surface"),
-        ));
-    }
+    // Unsigned words, read through the one rule that knows it: see
+    // `geometry::index_field`.
+    let edges = read_edge_rows(&blk("edges")?);
 
     let mut planes = Vec::new();
     for e in blk("planes")?.iter() {
@@ -1522,15 +1487,19 @@ mod tests {
     #[test]
     fn a_ring_that_does_not_close_or_strays_onto_another_surface_is_open() {
         // Edges 0: 0->1, 1: 1->2, 2: 2->0, each continuing to the next.
-        let edges: Vec<WingedEdge> = vec![(0, 1, 1, -1, 0, -1), (1, 2, 2, -1, 0, -1), (2, 0, 0, -1, 0, -1)];
+        let edge = |start, end, forward, left, right| CollisionEdge { start, end, forward, reverse: -1, left, right };
+        let edges = vec![edge(0, 1, 1, 0, -1), edge(1, 2, 2, 0, -1), edge(2, 0, 0, 0, -1)];
         assert_eq!(walk_ring(0, 0, &edges, 3), vec![0, 1, 2]);
         // Edge 1 names surfaces 5 and 6, not 0.
         let mut mislinked = edges.clone();
-        mislinked[1] = (1, 2, 2, -1, 5, 6);
+        mislinked[1] = edge(1, 2, 2, 5, 6);
         assert!(walk_ring(0, 0, &mislinked, 3).is_empty());
         // Edge 2 leads off the end instead of back to edge 0.
         let mut broken = edges;
-        broken[2] = (2, 0, 7, -1, 0, -1);
+        broken[2] = edge(2, 0, 7, 0, -1);
+        assert!(walk_ring(0, 0, &broken, 3).is_empty());
+        // Vertex 3 is past the end.
+        broken[2] = edge(3, 0, 0, 0, -1);
         assert!(walk_ring(0, 0, &broken, 3).is_empty());
     }
 

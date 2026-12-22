@@ -2,7 +2,8 @@
 //! bodies) appended to its instances, meshes, compression infos, instance
 //! definitions and materials, as the engine does when it loads a level BSP
 //! from loose tags. No Ares counterpart (Halo 3 has no prefabs); the rules
-//! are Halo 4's own `structure_bsp_definitions.cpp`. Package H4-E.
+//! are Halo 4's own `structure_bsp_definitions.cpp`, and Halo 2
+//! Anniversary's are the same.
 //!
 //! `c_structure_bsp_group_vtable::preprocess_tag` (M `0x140150000`) →
 //! `structure_bsp_handle_external_references` (X `0x82DE9C50`, M
@@ -13,10 +14,10 @@
 //! 2. `base material count` (+1488) = the material count before the merge;
 //! 3. when `external references` is not empty,
 //!    `PrefabBuilder::AddExternalReferencesToBSP` (X `0x82DE7B20`, M
-//!    `0x140151AB0`) walks the references ([`structure_bsp_prefab_merge_halo4`]);
+//!    `0x140151AB0`) walks the references ([`structure_prefab_merge_halo4`]);
 //! 4. the instance groups are rebuilt over every instance
 //!    (`structure_bsp_build_instance_groups` M `0x1402FE700`, forced:
-//!    `structure::structure_instance_groups_halo4`);
+//!    `structures::structure_instance_groups_halo4`);
 //! 5. `flags` gain `external references converted to io`, and
 //!    `Instance Geometry Tag Instance Count` (+680) = the instance count.
 //!
@@ -26,21 +27,20 @@
 //! BSPs), so its validity checks 3–6 hold only after it.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
+use blam_tags::TagStruct;
 use blam_tags::game::GameId;
-use blam_tags::math::{RealBounds, RealMatrix4x3, RealPoint3d, RealVector3d};
-use blam_tags::{TagFile, TagStruct};
-
-use crate::geometry::geometry_definitions::{GeometrySource, LevelGeometry, MeshOwner, level_geometry_read_with};
-use crate::physics::collision_bsp::CollisionBspModel;
-use crate::structures::structures::{
-    InstanceBucket, InstanceDefinitionInfo, InstanceFlagsByName, InstanceInfo, LightmappingPolicy, MeshInfo, NO_CLUSTER,
-    StructureBspModel, structure_bsp_read, tag_ref_field,
-};
-use crate::tag_files::BackendTags;
-use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::basis_apply;
+use blam_tags::math::{RealBounds, RealMatrix4x3, RealPoint3d, RealVector3d};
+use blam_tags_definitions::runtime::TagReference;
+
+use crate::physics::collisions::BspCollision;
+use crate::structures::structures::{
+    CompressionBounds, ImposterPolicy, InstanceBucket, InstanceFlagBits, InstanceInfo, LightmappingPolicy, MeshInfo, StructureBspModel,
+    block_len, owned,
+};
+use crate::tag_files::{TagLoadError, Tags};
 
 /// A merge stops appending a prefab's meshes once the level would hold this
 /// many (`Prefab: Skipping %s's %d meshes, we already have %d/%d.`).
@@ -50,8 +50,8 @@ pub const MAXIMUM_STRUCTURE_MESHES: usize = 2048;
 /// %s is exceeds max prefab recursion depth of %i!`).
 pub const MAXIMUM_PREFAB_DEPTH: u32 = 6;
 
-/// The values of an instance the merge and the instance-group build read
-/// that [`InstanceInfo`] does not carry, for every instance after the merge.
+/// The values of an instance that [`InstanceInfo`] does not carry as they
+/// were authored, for every instance after the merge.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct InstanceExtra {
     /// `bounds x0…z1` (+80): the level's own as stored; a prefab instance's
@@ -60,19 +60,12 @@ pub struct InstanceExtra {
     pub bounds: [RealBounds; 3],
     /// `flags` (+54) as bits (`instanced_geometry_flags`).
     pub raw_flags: u16,
-    /// `pathfinding policy` (+132).
-    pub pathfinding_policy: i8,
-    /// `imposter policy` (+134): 1 the instance-group budget scales by
-    /// 0.4, 2 and 3 budget 24, 4 and 5 budget 0, 5 also fixes the imposter
-    /// distance (`structure_instance_groups_halo4`).
+    /// `imposter policy` (+134) as stored; [`InstanceInfo::imposter_policy`]
+    /// is the same by its meaning.
     pub imposter_policy: i8,
     /// Authored transition distance after prefab overrides, before the
     /// group builder fills in its runtime default on `InstanceInfo`.
     pub authored_imposter_transition_distance: f32,
-    /// `Light Channels` (+56).
-    pub light_channels: u32,
-    /// `lightmap resolution scale` (+140).
-    pub lightmap_resolution_scale: f32,
     /// `imposter brightness` (+124).
     pub imposter_brightness: f32,
 }
@@ -103,8 +96,8 @@ pub enum PrefabReferenceOutcome {
 /// One `external references` element, at any depth.
 #[derive(Debug, Clone)]
 pub struct PrefabReference {
-    /// Its index in the top-level `external references` block (the
-    /// definition's `external_index`).
+    /// Its index in the level's own `external references`; a nested one has
+    /// that of the reference it came with.
     pub top_index: u16,
     pub depth: u32,
     pub name: String,
@@ -120,9 +113,13 @@ pub struct PrefabReference {
 
 /// One distinct prefab BSP, in first-reference order: where its meshes,
 /// compression infos and definitions went, and how its materials map.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PrefabBsp {
     pub bsp: TagReference,
+    /// The prefab's own structure. Held as long as the level is: its Havok
+    /// shapes are asked for next, and many BSPs of a level place the same
+    /// prefabs.
+    pub form: Arc<StructureBspModel>,
     /// Its mesh `m` is merged mesh `first_mesh + m`, compression info
     /// `first_compression + m` and instance definition `first_definition +
     /// m`.
@@ -132,7 +129,6 @@ pub struct PrefabBsp {
     pub mesh_count: u16,
     /// Prefab material → merged material.
     pub material_remap: Vec<u16>,
-    pub emissive_material_count: u32,
 }
 
 /// The counts before the merge.
@@ -146,8 +142,8 @@ pub struct OwnCounts {
     pub external_references: usize,
 }
 
-/// The merge's result. The merged data itself is written into the
-/// [`StructureBspModel`].
+/// What the merge did. The merged data itself is in the
+/// [`StructureBspModel`] beside it.
 #[derive(Debug, Clone, Default)]
 pub struct StructurePrefabMerge {
     /// The flags test passed (`has instance groups`, not `external
@@ -161,95 +157,168 @@ pub struct StructurePrefabMerge {
     pub instance_extras: Vec<InstanceExtra>,
     /// One per mesh after the merge.
     pub mesh_budgets: Vec<MeshBudget>,
-    /// The (`render method`, `imported material index`) of every material
-    /// after the merge: the key the material merge compares.
-    pub material_keys: Vec<(Option<TagReference>, i32)>,
-    pub emissive_material_count: u32,
-    /// Prefab instances the merge put in clusters' instance buckets
-    /// (`add_instance_to_clusters`), and those it could not place because no
-    /// collision was given.
-    pub instances_bucketed: usize,
-    pub instances_unbucketed: usize,
-    /// Prefab environment objects (or a prefab `structure_meta`'s objects)
-    /// the engine appends to the level (`PrefabBuilder::
-    /// AddEnvironmentObjectsToBSP` M `0x140151730`). Counted, not merged: 0
-    /// in the kit (no prefab BSP has either; 2-h4 §1.5).
-    pub prefab_objects_not_merged: usize,
+    /// What was left out, and why.
     pub warnings: Vec<String>,
 }
 
-/// Whether the flags field `field` of `s` has the option `name` set.
-fn flag_set(s: &TagStruct<'_>, field: &str, name: &str) -> bool {
-    s.field(field).is_some_and(|f| match (f.flag_bits(), f.option_index(name)) {
-        (Some(bits), Some(i)) => (bits >> i) & 1 == 1,
-        _ => false,
-    })
+/// What a merge reads of a structure tag beyond its [`StructureBspModel`]: as
+/// the level's own or as a prefab's.
+#[derive(Debug, Default)]
+pub(crate) struct PrefabMergeInputs {
+    /// The flags test of the merge.
+    merges: bool,
+    /// The options' bits in this tag's instance `flags`.
+    flag_bits: InstanceFlagBits,
+    /// By instance.
+    extras: Vec<InstanceExtra>,
+    /// By instance, its `mesh_index` (+60) as stored: the merge maps that and
+    /// not the mesh of the instance's definition.
+    instance_meshes: Vec<u16>,
+    /// By mesh.
+    budgets: Vec<MeshBudget>,
+    /// By material, its `imported material index`.
+    imported_materials: Vec<i32>,
+    references: Vec<ExternalReference>,
+    /// `(DEPRECATED) environment objects`: counted only.
+    deprecated_objects: usize,
 }
 
-fn block_len(s: &TagStruct<'_>, path: &str) -> usize {
-    s.field_path(path).and_then(|f| f.as_block()).map_or(0, |b| b.len())
+/// An `external references` element as stored.
+#[derive(Debug)]
+struct ExternalReference {
+    prefab: Option<TagReference>,
+    name: String,
+    matrix: RealMatrix4x3,
+    override_flags: u16,
+    flags_mask: u16,
+    overrides: Overrides,
 }
 
-fn int(s: &TagStruct<'_>, name: &str) -> i64 {
-    s.read_int_any(name).unwrap_or(0) as i64
+/// The values a reference gives every instance of its prefab, those whose bit
+/// `instance policy mask` has set. Its pathfinding policy (bit 0) and lightmap
+/// resolution (bit 3) are for the tools that bake a level.
+#[derive(Debug)]
+struct Overrides {
+    lightmapping_policy: Option<LightmappingPolicy>,
+    imposter_policy: Option<i8>,
+    imposter_transition_distance: Option<f32>,
+    light_channels: Option<u32>,
+    imposter_brightness: Option<f32>,
 }
 
-/// An element's 4×3 matrix (`scale`, `forward`, `left`, `up`, `position`).
-fn matrix_of(s: &TagStruct<'_>) -> RealMatrix4x3 {
-    RealMatrix4x3 {
-        scale: s.read_real("scale").unwrap_or(1.0),
-        forward: s.read_vec3("forward"),
-        left: s.read_vec3("left"),
-        up: s.read_vec3("up"),
-        position: s.read_point3d("position"),
+impl PrefabMergeInputs {
+    /// `budgets`: of the tag's meshes, in their order.
+    pub(super) fn read(root: &TagStruct<'_>, flag_bits: InstanceFlagBits, budgets: Vec<MeshBudget>) -> Self {
+        let instances = root.elements("instanced geometry instances");
+        Self {
+            merges: root.has_flag("flags", "has instance groups") && !root.has_flag("flags", "external references converted to io"),
+            flag_bits,
+            extras: instances.iter().map(InstanceExtra::read).collect(),
+            instance_meshes: instances.iter().map(|instance| instance.int("mesh_index") as u16).collect(),
+            budgets,
+            imported_materials: root.elements("materials").iter().map(|m| m.int_or("imported material index", -1) as i32).collect(),
+            references: root.elements("external references").iter().map(ExternalReference::read).collect(),
+            deprecated_objects: block_len(root, "(DEPRECATED) environment objects"),
+        }
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        size_of_val(&*self.extras)
+            + size_of_val(&*self.instance_meshes)
+            + size_of_val(&*self.budgets)
+            + size_of_val(&*self.imported_materials)
+            + size_of_val(&*self.references)
     }
 }
 
-/// The identity matrix.
-pub fn matrix_identity() -> RealMatrix4x3 {
-    RealMatrix4x3 {
-        scale: 1.0,
-        forward: RealVector3d { i: 1.0, j: 0.0, k: 0.0 },
-        left: RealVector3d { i: 0.0, j: 1.0, k: 0.0 },
-        up: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
-        position: RealPoint3d::default(),
+impl InstanceExtra {
+    fn read(instance: &TagStruct<'_>) -> Self {
+        let axis = |lower: &str, upper: &str| RealBounds { lower: instance.real(lower), upper: instance.real(upper) };
+        Self {
+            bounds: [axis("bounds x0", "bounds x1"), axis("bounds y0", "bounds y1"), axis("bounds z0", "bounds z1")],
+            raw_flags: instance.int("flags") as u16,
+            imposter_policy: instance.int("imposter policy") as i8,
+            authored_imposter_transition_distance: instance.real("imposter transition complete distance"),
+            imposter_brightness: instance.real("imposter brightness"),
+        }
     }
+}
+
+impl ExternalReference {
+    fn read(reference: &TagStruct<'_>) -> Self {
+        Self {
+            prefab: reference.reference("prefab reference").map(owned),
+            name: reference.string_id("name").to_owned(),
+            matrix: RealMatrix4x3 {
+                scale: reference.real_or("scale", 1.0),
+                forward: reference.read_vec3("forward"),
+                left: reference.read_vec3("left"),
+                up: reference.read_vec3("up"),
+                position: reference.read_point3d("position"),
+            },
+            override_flags: reference.int("override flags") as u16,
+            flags_mask: reference.int("instance flags Mask") as u16,
+            overrides: Overrides::read(reference),
+        }
+    }
+}
+
+impl Overrides {
+    fn read(reference: &TagStruct<'_>) -> Self {
+        let mask = reference.int("instance policy mask");
+        let given = |bit: u32| mask >> bit & 1 == 1;
+        Self {
+            lightmapping_policy: given(1)
+                .then(|| reference.read_enum_option("override lightmapping policy").map(|name| LightmappingPolicy::from_name(&name)))
+                .flatten(),
+            imposter_policy: given(2).then(|| reference.int("override imposter policy") as i8),
+            imposter_transition_distance: given(4).then(|| reference.real("override imposter transition distance")),
+            // A real field, converted to the integer mask of channels.
+            light_channels: given(5).then(|| reference.real("override light channel flags") as i32 as u32),
+            imposter_brightness: given(6).then(|| reference.real("override imposter brightness")),
+        }
+    }
+}
+
+const IDENTITY: RealMatrix4x3 = RealMatrix4x3 {
+    scale: 1.0,
+    forward: RealVector3d { i: 1.0, j: 0.0, k: 0.0 },
+    left: RealVector3d { i: 0.0, j: 1.0, k: 0.0 },
+    up: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+    position: RealPoint3d { x: 0.0, y: 0.0, z: 0.0 },
+};
+
+fn rotate(m: &RealMatrix4x3, v: [f32; 3]) -> [f32; 3] {
+    basis_apply(&[m.forward.to_array(), m.left.to_array(), m.up.to_array()], v)
 }
 
 /// `matrix4x3_transform_point`: scale · (rotation · p) + position.
-pub fn matrix_transform_point(m: &RealMatrix4x3, p: RealPoint3d) -> RealPoint3d {
-    let r = basis_apply(&[m.forward.to_array(), m.left.to_array(), m.up.to_array()], [p.x, p.y, p.z]);
-    RealPoint3d { x: m.scale * r[0] + m.position.x, y: m.scale * r[1] + m.position.y, z: m.scale * r[2] + m.position.z }
+fn transform_point(m: &RealMatrix4x3, p: RealPoint3d) -> RealPoint3d {
+    let [x, y, z] = rotate(m, [p.x, p.y, p.z]);
+    RealPoint3d { x: m.scale * x + m.position.x, y: m.scale * y + m.position.y, z: m.scale * z + m.position.z }
 }
 
 /// `matrix4x3_multiply(a, b)` (M `0x1401EAFA0`): `a ∘ b`.
-pub fn matrix_multiply(a: &RealMatrix4x3, b: &RealMatrix4x3) -> RealMatrix4x3 {
-    let v = |r: [f32; 3]| RealVector3d { i: r[0], j: r[1], k: r[2] };
+fn multiply(a: &RealMatrix4x3, b: &RealMatrix4x3) -> RealMatrix4x3 {
+    let axis = |v: RealVector3d| {
+        let [i, j, k] = rotate(a, v.to_array());
+        RealVector3d { i, j, k }
+    };
     RealMatrix4x3 {
         scale: a.scale * b.scale,
-        forward: v(basis_apply(&[a.forward.to_array(), a.left.to_array(), a.up.to_array()], [b.forward.i, b.forward.j, b.forward.k])),
-        left: v(basis_apply(&[a.forward.to_array(), a.left.to_array(), a.up.to_array()], [b.left.i, b.left.j, b.left.k])),
-        up: v(basis_apply(&[a.forward.to_array(), a.left.to_array(), a.up.to_array()], [b.up.i, b.up.j, b.up.k])),
-        position: matrix_transform_point(a, b.position),
+        forward: axis(b.forward),
+        left: axis(b.left),
+        up: axis(b.up),
+        position: transform_point(a, b.position),
     }
-}
-
-/// An instance element's stored bounds.
-fn bounds_of(s: &TagStruct<'_>) -> [RealBounds; 3] {
-    let r = |n: &str| s.read_real(n).unwrap_or(0.0);
-    [
-        RealBounds { lower: r("bounds x0"), upper: r("bounds x1") },
-        RealBounds { lower: r("bounds y0"), upper: r("bounds y1") },
-        RealBounds { lower: r("bounds z0"), upper: r("bounds z1") },
-    ]
 }
 
 /// The box of `b`'s eight corners through `m` (the merge's bounds rule).
 fn transform_bounds(m: &RealMatrix4x3, b: &[RealBounds; 3]) -> [RealBounds; 3] {
     let mut out = [RealBounds { lower: f32::MAX, upper: -f32::MAX }; 3];
     for corner in 0..8 {
-        let pick = |axis: usize, bit: usize| if (corner >> bit) & 1 == 0 { b[axis].lower } else { b[axis].upper };
-        let p = matrix_transform_point(m, RealPoint3d { x: pick(0, 0), y: pick(1, 1), z: pick(2, 2) });
+        let pick = |axis: usize| if (corner >> axis) & 1 == 0 { b[axis].lower } else { b[axis].upper };
+        let p = transform_point(m, RealPoint3d { x: pick(0), y: pick(1), z: pick(2) });
         for (o, v) in out.iter_mut().zip([p.x, p.y, p.z]) {
             o.lower = o.lower.min(v);
             o.upper = o.upper.max(v);
@@ -258,475 +327,373 @@ fn transform_bounds(m: &RealMatrix4x3, b: &[RealBounds; 3]) -> [RealBounds; 3] {
     out
 }
 
-/// An instance element's extras.
-fn extra_of(s: &TagStruct<'_>) -> InstanceExtra {
-    InstanceExtra {
-        bounds: bounds_of(s),
-        raw_flags: int(s, "flags") as u16,
-        pathfinding_policy: int(s, "pathfinding policy") as i8,
-        imposter_policy: int(s, "imposter policy") as i8,
-        authored_imposter_transition_distance: s.read_real("imposter transition complete distance").unwrap_or(0.0),
-        light_channels: int(s, "Light Channels") as u32,
-        lightmap_resolution_scale: s.read_real("lightmap resolution scale").unwrap_or(1.0),
-        imposter_brightness: s.read_real("imposter brightness").unwrap_or(0.0),
-    }
-}
-
-/// Each mesh's part sums.
-fn mesh_budgets_of(root: &TagStruct<'_>) -> Vec<MeshBudget> {
-    let Some(meshes) = root.field_path("render geometry/meshes").and_then(|f| f.as_block()) else { return Vec::new() };
-    meshes
-        .iter()
-        .map(|m| {
-            let mut b = MeshBudget::default();
-            if let Some(parts) = m.field("parts").and_then(|f| f.as_block()) {
-                for p in parts.iter() {
-                    b.index_count = b.index_count.wrapping_add(int(&p, "index count") as u32);
-                    b.budget_vertex_count = b.budget_vertex_count.wrapping_add(int(&p, "budget vertex count") as u16 as u32);
-                }
-            }
-            b
-        })
-        .collect()
-}
-
-/// Each material's merge key.
-fn material_keys_of(root: &TagStruct<'_>) -> Vec<(Option<TagReference>, i32)> {
-    let Some(block) = root.field_path("materials").and_then(|f| f.as_block()) else { return Vec::new() };
-    block.iter().map(|m| (tag_ref_field(&m, "render method"), m.read_int_any("imported material index").unwrap_or(-1) as i32)).collect()
-}
-
 /// Two material references name the same tag (group and path, the path
 /// without regard to case).
-fn same_tag(a: &Option<TagReference>, b: &Option<TagReference>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => a.group == b.group && a.path.eq_ignore_ascii_case(&b.path),
-        (None, None) => true,
-        _ => false,
-    }
+fn same_tag(a: &TagReference, b: &TagReference) -> bool {
+    a.group == b.group && a.path.eq_ignore_ascii_case(&b.path)
 }
 
-/// The flag options [`InstanceFlagsByName`] names, in its order.
-const INSTANCE_FLAG_NAMES: [&str; 4] = ["not for render", "render only", "collidable", "not in lightprobes"];
+/// A mesh without a compression info of its own.
+const NO_BOUNDS: CompressionBounds = CompressionBounds { position: [[0.0; 2]; 3], texcoord: [[0.0; 2]; 2] };
 
-/// Each of [`INSTANCE_FLAG_NAMES`]'s bit in an instance `flags` field's
-/// option list.
-fn instance_flag_bits(field: Option<blam_tags::TagField<'_>>) -> [Option<u32>; 4] {
-    INSTANCE_FLAG_NAMES.map(|name| field.as_ref().and_then(|f| f.option_index(name)))
-}
-
-/// An instance's flags by option name, from bits.
-fn flags_by_name(options: &[Option<u32>; 4], bits: u16) -> InstanceFlagsByName {
-    let set = |k: usize| options[k].is_some_and(|i| (bits >> i) & 1 == 1);
-    InstanceFlagsByName { not_for_render: set(0), render_only: set(1), collidable: set(2), not_in_lightprobes: set(3), ..InstanceFlagsByName::default() }
-}
-
-/// A prefab BSP read once: its model, its instance elements' extras, mesh
-/// budgets and material keys.
-struct PrefabBody {
-    /// The parsed tag, kept only when it has `external references` of its
-    /// own to recurse into (none in the kit).
-    tag: Option<Rc<TagFile>>,
-    /// [`INSTANCE_FLAG_NAMES`]' bits in its instance flags.
-    flag_options: [Option<u32>; 4],
-    /// Its environment objects (or `structure_meta` objects): counted only.
-    objects: usize,
-    model: StructureBspModel,
-    extras: Vec<InstanceExtra>,
-    budgets: Vec<MeshBudget>,
-    materials: Vec<(Option<TagReference>, i32)>,
-    emissive: u32,
-    /// Raw `mesh_index` (+60) of each instance: the merge maps it, not the
-    /// instance's definition.
-    instance_meshes: Vec<i64>,
-}
-
-/// The merge's working state.
-struct Builder<'a> {
-    p: &'a BackendTags,
-    game: GameId,
-    model: &'a mut StructureBspModel,
-    collision: Option<&'a CollisionBspModel>,
-    out: StructurePrefabMerge,
-    /// Distinct prefab BSPs by lower-case path: their [`PrefabBsp`] index.
-    palette: HashMap<String, u16>,
-    bodies: Vec<PrefabBody>,
-}
-
-/// Halo 4's prefab merge of `sbsp` into `model` (its [`structure_bsp_read`]),
-/// as the engine runs it on a loose level BSP. `collision` is the level's
-/// collision BSP, which places each prefab instance in clusters
-/// (`add_instance_to_clusters`); without it the clusters' instance buckets
-/// keep only the level's own instances.
+/// `model` with its prefabs, as the engine merges them when it loads a level
+/// BSP from loose tags, and what the merge did. `None` in the games without
+/// prefabs. `collision` is the BSP's own: it says which clusters a prefab's
+/// instance lies in (`add_instance_to_clusters`).
 ///
-/// After it, `model` holds the merged instances, definitions, meshes and
-/// materials, `compression_info_count` and
-/// `instance_geometry_tag_instance_count` are the merged counts, and
-/// `external_reference_count` is 0 (the engine's `external references
-/// converted to io`: the merge has run). Rebuild the instance groups next
-/// (`structure_instance_groups_build_halo4`).
-pub fn structure_bsp_prefab_merge_halo4(
-    p: &BackendTags,
-    sbsp: &TagFile,
-    model: &mut StructureBspModel,
-    collision: Option<&CollisionBspModel>,
-) -> StructurePrefabMerge {
-    let root = sbsp.root();
-    let game = model.game;
-    let mut out = StructurePrefabMerge {
+/// The merged model holds every instance, definition, mesh and material;
+/// `compression_info_count` and `instance_geometry_tag_instance_count` are the
+/// merged counts, and `external_reference_count` is 0 (the engine's `external
+/// references converted to io`: the merge has run). Its instance groups are
+/// still the stored ones: rebuild them next
+/// (`structure_instance_groups_build_halo4`). The lightmap is checked after
+/// the merge, against the merged counts.
+pub fn structure_prefab_merge_halo4(
+    tags: &Tags,
+    model: &StructureBspModel,
+    collision: &BspCollision,
+) -> Option<(StructureBspModel, StructurePrefabMerge)> {
+    match model.game {
+        GameId::Halo4 | GameId::Halo2Amp => {}
+        GameId::HaloCe
+        | GameId::Halo2
+        | GameId::Halo3
+        | GameId::Halo3Odst
+        | GameId::HaloReach
+        | GameId::CampaignEvolved
+        | GameId::Halo5 => return None,
+    }
+    let inputs = &model.merge_inputs;
+    let mut merge = StructurePrefabMerge {
+        ran: inputs.merges,
         own: OwnCounts {
             instances: model.instances.len(),
             meshes: model.meshes.len(),
             compression_infos: model.compression_info_count,
             materials: model.materials.len(),
             definitions: model.definitions.len(),
-            external_references: block_len(&root, "external references"),
+            external_references: inputs.references.len(),
         },
-        instance_extras: root
-            .field_path("instanced geometry instances")
-            .and_then(|f| f.as_block())
-            .map(|b| b.iter().map(|e| extra_of(&e)).collect())
-            .unwrap_or_default(),
-        mesh_budgets: mesh_budgets_of(&root),
-        material_keys: material_keys_of(&root),
-        emissive_material_count: block_len(&root, "emissive materials") as u32,
+        instance_extras: inputs.extras.clone(),
+        mesh_budgets: inputs.budgets.clone(),
         ..Default::default()
     };
-    out.instance_extras.resize(model.instances.len(), InstanceExtra::default());
-    out.mesh_budgets.resize(model.meshes.len(), MeshBudget::default());
-    out.ran = flag_set(&root, "flags", "has instance groups") && !flag_set(&root, "flags", "external references converted to io");
-    if !out.ran {
-        return out;
+    merge.instance_extras.resize(model.instances.len(), InstanceExtra::default());
+    merge.mesh_budgets.resize(model.meshes.len(), MeshBudget::default());
+    let mut merged = model.clone();
+    if !merge.ran {
+        return Some((merged, merge));
     }
-    let mut b = Builder { p, game, model, collision, out, palette: HashMap::new(), bodies: Vec::new() };
-    if b.out.own.external_references > 0 {
-        b.add_references(&root, &matrix_identity(), 0, None);
-    }
-    let Builder { model, mut out, .. } = b;
-    model.instance_geometry_tag_instance_count = Some(model.instances.len() as i32);
-    model.external_reference_count = 0;
-    if out.instance_extras.len() != model.instances.len() {
-        out.warnings.push(format!("{} instance extras for {} instances", out.instance_extras.len(), model.instances.len()));
-    }
-    out
+    // The references are appended once: the merged model has none left.
+    merged.merge_inputs = Arc::default();
+    let mut imported_materials = inputs.imported_materials.clone();
+    imported_materials.resize(merged.materials.len(), -1);
+    let mut builder = Builder { tags, model: merged, collision, merge, imported_materials, palette: HashMap::new() };
+    builder.add_references(&inputs.references, &IDENTITY, 0, None);
+    let Builder { model: mut merged, merge, .. } = builder;
+    merged.instance_geometry_tag_instance_count = Some(merged.instances.len() as i32);
+    merged.external_reference_count = 0;
+    Some((merged, merge))
+}
+
+/// The merge's working state.
+struct Builder<'a> {
+    tags: &'a Tags,
+    model: StructureBspModel,
+    collision: &'a BspCollision,
+    merge: StructurePrefabMerge,
+    /// The `imported material index` of every material of `model`: with its
+    /// tag the key that the material merge compares.
+    imported_materials: Vec<i32>,
+    /// Distinct prefab BSPs by lower-case path: their [`PrefabBsp`] index.
+    palette: HashMap<String, u16>,
 }
 
 impl Builder<'_> {
-    /// `PrefabBuilder::AddExternalReferencesToBSP` over `source`'s
-    /// `external references`, composed with `parent`.
-    fn add_references(&mut self, source: &TagStruct<'_>, parent: &RealMatrix4x3, depth: u32, top: Option<u16>) {
-        let Some(refs) = source.field_path("external references").and_then(|f| f.as_block()) else { return };
-        for (n, r) in refs.iter().enumerate() {
-            if depth > MAXIMUM_PREFAB_DEPTH {
-                self.out.warnings.push(format!("prefab recursion deeper than {MAXIMUM_PREFAB_DEPTH}: skipped"));
+    /// `PrefabBuilder::AddExternalReferencesToBSP` over the `external
+    /// references` of one tag, composed with `parent`. `top`: the level's own
+    /// reference these came with.
+    fn add_references(&mut self, references: &[ExternalReference], parent: &RealMatrix4x3, depth: u32, top: Option<u16>) {
+        if depth > MAXIMUM_PREFAB_DEPTH && !references.is_empty() {
+            self.merge.warnings.push(format!("prefab recursion deeper than {MAXIMUM_PREFAB_DEPTH}: skipped"));
+            return;
+        }
+        for (n, reference) in references.iter().enumerate() {
+            // Whoever gave up on this level does not wait for its prefabs.
+            if self.tags.is_cancelled() {
                 return;
             }
+            let transform = multiply(parent, &reference.matrix);
             let top_index = top.unwrap_or(n as u16);
-            let reference_matrix = matrix_of(&r);
-            let transform = matrix_multiply(parent, &reference_matrix);
-            let prefab = tag_ref_field(&r, "prefab reference");
-            let name = r.read_string_id("name").unwrap_or_default();
-            let mut record = PrefabReference {
+            let (Ok(outcome) | Err(outcome)) = self.add_reference(reference, &transform);
+            self.merge.references.push(PrefabReference {
                 top_index,
                 depth,
-                name,
-                prefab: prefab.clone(),
+                name: reference.name.clone(),
+                prefab: reference.prefab.clone(),
                 transform,
-                outcome: PrefabReferenceOutcome::NoPrefab,
-                override_flags: int(&r, "override flags") as u16,
-                flags_mask: int(&r, "instance flags Mask") as u16,
-            };
-
-            // The prefab, then its BSP.
-            let Some(prefab_tag) = prefab.as_ref().and_then(|pr| self.p.read_tag_shared("prefab", &pr.path).ok()) else {
-                self.out.references.push(record);
-                continue;
-            };
-            let Some(bsp_ref) = tag_ref_field(&prefab_tag.root(), "bsp reference") else {
-                record.outcome = PrefabReferenceOutcome::NoBsp;
-                self.out.references.push(record);
-                continue;
-            };
-            let key = bsp_ref.path.to_ascii_lowercase();
-            let first = !self.palette.contains_key(&key);
-            if first {
-                let Some(body) = self.read_body(&bsp_ref) else {
-                    record.outcome = PrefabReferenceOutcome::NoBsp;
-                    self.out.references.push(record);
-                    continue;
-                };
-                self.palette.insert(key.clone(), self.out.prefab_bsps.len() as u16);
-                self.out.prefab_bsps.push(PrefabBsp { bsp: bsp_ref.clone(), ..Default::default() });
-                self.bodies.push(body);
-            }
-            let pi = self.palette[&key];
-            let prefab_meshes = self.bodies[pi as usize].model.meshes.len();
-            if self.model.meshes.len() + prefab_meshes >= MAXIMUM_STRUCTURE_MESHES {
-                record.outcome = PrefabReferenceOutcome::MeshLimit;
-                self.out.references.push(record);
-                continue;
-            }
-            if first {
-                self.append_body(pi);
-            }
-            let (first_instance, instance_count) = self.append_instances(pi, &r, &reference_matrix, &transform);
-            record.outcome = PrefabReferenceOutcome::Merged { prefab_bsp: pi, first_instance, instance_count };
-            self.out.references.push(record);
-
-            // Environment objects (or the prefab's own `structure_meta`
-            // objects) the engine appends to the level: counted only.
-            let objects = self.bodies[pi as usize].objects;
-            if objects > 0 {
-                self.out.prefab_objects_not_merged += objects;
-                self.out.warnings.push(format!("{}: {objects} prefab environment objects not merged", bsp_ref.path));
-            }
+                outcome,
+                override_flags: reference.override_flags,
+                flags_mask: reference.flags_mask,
+            });
 
             // The prefab BSP's own references, pre-order.
-            if let Some(tag) = self.bodies[pi as usize].tag.clone() {
-                self.add_references(&tag.root(), &transform, depth + 1, Some(top_index));
+            if let PrefabReferenceOutcome::Merged { prefab_bsp, .. } = outcome {
+                let nested = Arc::clone(&self.merge.prefab_bsps[usize::from(prefab_bsp)].form.merge_inputs);
+                self.add_references(&nested.references, &transform, depth + 1, Some(top_index));
             }
         }
     }
 
-    /// Read a prefab BSP and what the merge needs of it.
-    fn read_body(&mut self, bsp: &TagReference) -> Option<PrefabBody> {
-        let tag = self.p.read_tag("scenario_structure_bsp", &bsp.path).ok()?;
-        let model = match structure_bsp_read(&tag, self.game) {
-            Ok(m) => m,
-            Err(e) => {
-                self.out.warnings.push(format!("{}: {e}", bsp.path));
-                return None;
+    /// One reference: its prefab, that one's BSP, and the instances of it.
+    /// `Err`: why it was left out.
+    fn add_reference(
+        &mut self,
+        reference: &ExternalReference,
+        transform: &RealMatrix4x3,
+    ) -> Result<PrefabReferenceOutcome, PrefabReferenceOutcome> {
+        let bsp = self.bsp_of(reference)?;
+        let known = self.palette.get(&bsp.path.to_ascii_lowercase()).copied();
+        let form = match known {
+            Some(prefab_bsp) => Arc::clone(&self.merge.prefab_bsps[usize::from(prefab_bsp)].form),
+            None => match self.tags.runtime::<StructureBspModel>(&bsp, &()) {
+                Ok(form) => form,
+                Err(error) => {
+                    self.warn(reference, &error);
+                    return Err(PrefabReferenceOutcome::NoBsp);
+                }
+            },
+        };
+        if self.model.meshes.len() + form.meshes.len() >= MAXIMUM_STRUCTURE_MESHES {
+            let (more, held) = (form.meshes.len(), self.model.meshes.len());
+            self.merge.warnings.push(format!("{}: skipped its {more} meshes, the level has {held} of {MAXIMUM_STRUCTURE_MESHES}", bsp.path));
+            return Err(PrefabReferenceOutcome::MeshLimit);
+        }
+        let prefab_bsp = known.unwrap_or_else(|| self.append_body(bsp, &form));
+        let (first_instance, instance_count) = self.append_instances(prefab_bsp, &form, reference, transform);
+
+        // The engine appends the prefab's environment objects to the level
+        // (`PrefabBuilder::AddEnvironmentObjectsToBSP` M `0x140151730`). No
+        // prefab BSP of the kit has any (2-h4 §1.5).
+        let objects = form.environment_objects.len().max(form.merge_inputs.deprecated_objects);
+        if objects > 0 {
+            let path = &self.merge.prefab_bsps[usize::from(prefab_bsp)].bsp.path;
+            self.merge.warnings.push(format!("{path}: {objects} prefab environment objects not merged"));
+        }
+        Ok(PrefabReferenceOutcome::Merged { prefab_bsp, first_instance, instance_count })
+    }
+
+    /// The BSP of the prefab that `reference` names.
+    fn bsp_of(&mut self, reference: &ExternalReference) -> Result<TagReference, PrefabReferenceOutcome> {
+        let prefab = reference.prefab.as_ref().ok_or(PrefabReferenceOutcome::NoPrefab)?;
+        let tag = match self.tags.tag(prefab) {
+            Ok(tag) => tag,
+            Err(error) => {
+                self.warn(reference, &error);
+                return Err(PrefabReferenceOutcome::NoPrefab);
             }
         };
-        let root = tag.root();
-        let instances = root.field_path("instanced geometry instances").and_then(|f| f.as_block());
-        let extras = instances.as_ref().map(|b| b.iter().map(|e| extra_of(&e)).collect()).unwrap_or_default();
-        let instance_meshes = instances.as_ref().map(|b| b.iter().map(|e| int(&e, "mesh_index")).collect()).unwrap_or_default();
-        let budgets = mesh_budgets_of(&root);
-        let materials = material_keys_of(&root);
-        let emissive = block_len(&root, "emissive materials") as u32;
-        let flag_options = instance_flag_bits(instances.as_ref().and_then(|b| b.element(0)).and_then(|e| e.field("flags")));
-        let objects = model.environment_objects.len().max(block_len(&root, "(DEPRECATED) environment objects"));
-        let nested = block_len(&root, "external references") > 0;
-        Some(PrefabBody { tag: nested.then(|| Rc::new(tag)), flag_options, objects, model, extras, budgets, materials, emissive, instance_meshes })
+        tag.root().reference("bsp reference").map(owned).ok_or(PrefabReferenceOutcome::NoBsp)
     }
 
-    /// The first reference to a prefab BSP: pad the compression infos,
-    /// append its emissive materials, merge its materials, and append each
-    /// of its meshes with its compression info and instance definition
-    /// (`append_render_geo_to_render_geo` M `0x1401553B0`).
-    fn append_body(&mut self, pi: u16) {
-        let body = &self.bodies[pi as usize];
-        let model = &mut *self.model;
+    fn warn(&mut self, reference: &ExternalReference, error: &TagLoadError) {
+        self.merge.warnings.push(format!("prefab `{}`: {error}", reference.name));
+    }
+
+    /// The first reference to a prefab BSP: pad the compression infos, merge
+    /// its materials, and append each of its meshes with its compression info
+    /// and instance definition (`append_render_geo_to_render_geo` M
+    /// `0x1401553B0`). Gives its index in the merge's prefab BSPs.
+    fn append_body(&mut self, bsp: TagReference, form: &Arc<StructureBspModel>) -> u16 {
+        let model = &mut self.model;
         // 4.1: compression infos padded to the mesh count.
-        if (model.compression_info_count as usize) < model.meshes.len() {
-            model.compression_info_count = model.meshes.len() as u32;
+        if model.compression.len() < model.meshes.len() {
+            model.compression.resize(model.meshes.len(), NO_BOUNDS);
         }
-        // 4.2: emissive materials appended.
-        self.out.emissive_material_count += body.emissive;
         // 4.3: each material reuses the first level material naming the same
         // tag when both `imported material index` are NONE; else appended.
-        let mut remap = Vec::with_capacity(body.materials.len());
-        for (mi, key) in body.materials.iter().enumerate() {
-            let found = (key.1 == -1)
-                .then(|| self.out.material_keys.iter().position(|q| q.1 == -1 && same_tag(&q.0, &key.0)))
+        let mut material_remap = Vec::with_capacity(form.materials.len());
+        for (m, material) in form.materials.iter().enumerate() {
+            let imported = form.merge_inputs.imported_materials.get(m).copied().unwrap_or(-1);
+            let found = (imported == -1)
+                .then(|| model.materials.iter().zip(&self.imported_materials).position(|(own, &at)| at == -1 && same_tag(own, material)))
                 .flatten();
             let index = found.unwrap_or_else(|| {
-                self.out.material_keys.push(key.clone());
-                model.materials.push(body.model.materials.get(mi).cloned().unwrap_or_default());
-                self.out.material_keys.len() - 1
+                model.materials.push(material.clone());
+                self.imported_materials.push(imported);
+                model.materials.len() - 1
             });
-            remap.push(index as u16);
+            material_remap.push(index as u16);
         }
         // 4.4: each mesh, its compression info and definition.
-        let entry = &mut self.out.prefab_bsps[pi as usize];
-        entry.first_mesh = model.meshes.len() as u16;
-        entry.first_compression = model.compression_info_count as u16;
-        entry.first_definition = model.definitions.len() as u16;
-        entry.mesh_count = body.model.meshes.len() as u16;
-        entry.material_remap = remap;
-        entry.emissive_material_count = body.emissive;
-        for (m, mesh) in body.model.meshes.iter().enumerate() {
-            let mesh_index = model.meshes.len() as u16;
-            let compression_index = model.compression_info_count as u16;
+        let (first_mesh, first_compression) = (model.meshes.len() as u16, model.compression.len() as u16);
+        let first_definition = model.definitions.len() as u16;
+        for (m, mesh) in form.meshes.iter().enumerate() {
             // `mesh flags` = `per-instance lighting` | the source's bits 8,
-            // 9, 12, 13 (positions and texcoords); vertex colour and `no
+            // 9, 12, 13 (positions and texcoords); vertex color and `no
             // lightmap` are cleared. Vertex type, PRT type, lighting policy
             // and index type are copied.
             model.meshes.push(MeshInfo { has_vertex_color: false, has_per_instance_lighting: true, has_no_lightmap: false, ..*mesh });
-            self.out.mesh_budgets.push(body.budgets.get(m).copied().unwrap_or_default());
-            model.compression_info_count += 1;
-            let mut definition: InstanceDefinitionInfo = body.model.definitions.get(m).cloned().unwrap_or_default();
-            definition.mesh = Some(mesh_index);
-            definition.compression_index = Some(compression_index);
+            self.merge.mesh_budgets.push(form.merge_inputs.budgets.get(m).copied().unwrap_or_default());
+            model.compression.push(form.compression.get(m).copied().unwrap_or(NO_BOUNDS));
+            let mut definition = form.definitions.get(m).cloned().unwrap_or_default();
+            definition.mesh = Some(first_mesh + m as u16);
+            definition.compression_index = Some(first_compression + m as u16);
+            // Its collision surfaces name the prefab's meshes.
+            for (mesh, _) in definition.surfaces.triangles.iter_mut() {
+                *mesh = mesh.saturating_add(first_mesh);
+            }
             model.definitions.push(definition);
         }
+        model.compression_info_count = model.compression.len() as u32;
+
+        let index = self.merge.prefab_bsps.len() as u16;
+        self.palette.insert(bsp.path.to_ascii_lowercase(), index);
+        self.merge.prefab_bsps.push(PrefabBsp {
+            bsp,
+            form: Arc::clone(form),
+            first_mesh,
+            first_compression,
+            first_definition,
+            mesh_count: form.meshes.len() as u16,
+            material_remap,
+        });
+        index
     }
 
     /// Every reference: each prefab instance appended (`n + Σ C_k + j`) and
     /// put in the clusters it touches. Returns the first merged index and
     /// the count.
-    fn append_instances(&mut self, pi: u16, r: &TagStruct<'_>, reference_matrix: &RealMatrix4x3, transform: &RealMatrix4x3) -> (u32, u32) {
-        let first_instance = self.model.instances.len() as u32;
-        let entry = self.out.prefab_bsps[pi as usize].clone();
-        let override_flags = int(r, "override flags") as u16;
-        let flags_mask = int(r, "instance flags Mask") as u16;
-        let policy_mask = int(r, "instance policy mask") as u16;
-        let reference_name = r.read_string_id("name").unwrap_or_default();
-        let lightmapping = r.read_enum_option("override lightmapping policy").map(|n| LightmappingPolicy::from_name(&n));
-        let body_index = pi as usize;
-        let mut count = 0u32;
-        for j in 0..self.bodies[body_index].model.instances.len() {
-            let body = &self.bodies[body_index];
+    fn append_instances(
+        &mut self,
+        prefab_bsp: u16,
+        form: &StructureBspModel,
+        reference: &ExternalReference,
+        transform: &RealMatrix4x3,
+    ) -> (u32, u32) {
+        let first_instance = self.model.instances.len();
+        let prefab = &self.merge.prefab_bsps[usize::from(prefab_bsp)];
+        let (first_mesh, first_compression, first_definition) = (prefab.first_mesh, prefab.first_compression, prefab.first_definition);
+        let (override_flags, flags_mask, overrides) = (reference.override_flags, reference.flags_mask, &reference.overrides);
+        let inputs = &form.merge_inputs;
+        for (j, src) in form.instances.iter().enumerate() {
             // The instance's own `mesh_index` names the prefab mesh; one past
             // the prefab's meshes ends the reference.
-            let Some(m) = body.instance_meshes.get(j).and_then(|&m| u16::try_from(m & 0xFFFF).ok()).filter(|&m| m < entry.mesh_count) else {
-                self.out.warnings.push(format!("{}: instance {j} names mesh past the prefab's: stopped", entry.bsp.path));
+            let Some(m) = inputs.instance_meshes.get(j).copied().filter(|&m| usize::from(m) < form.meshes.len()) else {
+                let path = &self.merge.prefab_bsps[usize::from(prefab_bsp)].bsp.path;
+                self.merge.warnings.push(format!("{path}: instance {j} names mesh past the prefab's: stopped"));
                 break;
             };
-            let src = &body.model.instances[j];
-            let mut extra = body.extras.get(j).copied().unwrap_or_default();
-            // flags = (inst & (override | !mask)) | (override & mask)
-            let bits = (override_flags & flags_mask) | ((override_flags | !flags_mask) & extra.raw_flags);
-            extra.raw_flags = bits;
+            let mut extra = inputs.extras.get(j).copied().unwrap_or_default();
+            extra.raw_flags = (override_flags & flags_mask) | ((override_flags | !flags_mask) & extra.raw_flags);
+            // Bounds: the stored box's corners through the reference's own
+            // matrix, not its parents'.
+            extra.bounds = transform_bounds(&reference.matrix, &extra.bounds);
             let mut info = InstanceInfo {
-                definition: Some(entry.first_definition + m),
-                transform: matrix_multiply(transform, &src.transform),
-                flags: flags_by_name(&body.flag_options, bits),
-                world_sphere_center: matrix_transform_point(transform, src.world_sphere_center),
-                world_sphere_radius: src.world_sphere_radius * reference_matrix.scale,
-                mesh: Some(entry.first_mesh + m),
-                compression_index: Some(entry.first_compression + m),
-                name: format!("{reference_name}||{}", src.name),
+                definition: Some(first_definition + m),
+                transform: multiply(transform, &src.transform),
+                flags: inputs.flag_bits.named(u64::from(extra.raw_flags)),
+                world_sphere_center: transform_point(transform, src.world_sphere_center),
+                world_sphere_radius: src.world_sphere_radius * reference.matrix.scale,
+                mesh: Some(first_mesh + m),
+                compression_index: Some(first_compression + m),
+                name: format!("{}||{}", reference.name, src.name),
                 ..src.clone()
             };
-            // Policies, by `instance policy mask` bit.
-            if policy_mask & 1 != 0 {
-                extra.pathfinding_policy = int(r, "override pathfinding policy") as i8;
+            if let Some(policy) = overrides.lightmapping_policy {
+                info.lightmapping_policy = policy;
             }
-            if policy_mask & 2 != 0
-                && let Some(l) = lightmapping
-            {
-                info.lightmapping_policy = l;
+            if let Some(policy) = overrides.imposter_policy {
+                info.imposter_policy = ImposterPolicy::from_stored(i64::from(policy));
+                extra.imposter_policy = policy;
             }
-            if policy_mask & 4 != 0 {
-                extra.imposter_policy = int(r, "override imposter policy") as i8;
-            }
-            if policy_mask & 8 != 0 {
-                extra.lightmap_resolution_scale = r.read_real("override lightmap resolution scale").unwrap_or(0.0);
-            }
-            if policy_mask & 0x10 != 0 {
-                let distance = r.read_real("override imposter transition distance").unwrap_or(0.0);
+            if let Some(distance) = overrides.imposter_transition_distance {
                 info.imposter_transition_distance = distance;
                 extra.authored_imposter_transition_distance = distance;
             }
-            if policy_mask & 0x40 != 0 {
-                extra.imposter_brightness = r.read_real("override imposter brightness").unwrap_or(0.0);
+            if let Some(channels) = overrides.light_channels {
+                info.light_channels = channels;
             }
-            if policy_mask & 0x20 != 0 {
-                // A real field converted to the integer channel mask.
-                extra.light_channels = r.read_real("override light channel flags").unwrap_or(0.0) as i32 as u32;
+            if let Some(brightness) = overrides.imposter_brightness {
+                info.imposter_brightness = brightness;
+                extra.imposter_brightness = brightness;
             }
-            // Bounds: the stored box's corners through the reference's own
-            // matrix.
-            extra.bounds = transform_bounds(reference_matrix, &extra.bounds);
             let index = self.model.instances.len();
             self.model.instances.push(info);
-            self.out.instance_extras.push(extra);
-            if self.add_instance_to_clusters(index) {
-                self.out.instances_bucketed += 1;
-            } else {
-                self.out.instances_unbucketed += 1;
-            }
-            count += 1;
+            self.merge.instance_extras.push(extra);
+            self.add_instance_to_clusters(index, &extra.bounds);
         }
-        (first_instance, count)
+        (first_instance as u32, (self.model.instances.len() - first_instance) as u32)
     }
 
     /// `add_instance_to_clusters` (M `0x140154F40`): 5×5×5 points over the
     /// instance's bounds, each located in the level's collision BSP; every
     /// cluster reached gets the instance in its mesh's bucket for the
-    /// instance's definition (a new bucket when none). False without a
-    /// collision.
-    fn add_instance_to_clusters(&mut self, index: usize) -> bool {
-        let Some(collision) = self.collision else { return false };
-        let b = self.out.instance_extras[index].bounds;
+    /// instance's definition (a bucket of its own when none).
+    fn add_instance_to_clusters(&mut self, index: usize, bounds: &[RealBounds; 3]) {
         let mut hit = vec![false; self.model.clusters.len()];
+        let at = |axis: usize, step: u8| (bounds[axis].upper - bounds[axis].lower) * (f32::from(step) * 0.25) + bounds[axis].lower;
         for x in 0..5 {
             for y in 0..5 {
                 for z in 0..5 {
-                    let at = |axis: usize, k: i32| (b[axis].upper - b[axis].lower) * (k as f32 * 0.25) + b[axis].lower;
-                    let p = RealPoint3d { x: at(0, x), y: at(1, y), z: at(2, z) };
-                    let Some(leaf) = collision.bsp3d_test_point(p) else { continue };
-                    let Some(&cluster) = self.model.leaves.get(leaf as usize) else { continue };
-                    if cluster != NO_CLUSTER
-                        && let Some(h) = hit.get_mut(cluster as usize)
-                    {
-                        *h = true;
+                    let point = RealPoint3d { x: at(0, x), y: at(1, y), z: at(2, z) };
+                    let leaf = self.collision.structure.bsp3d_test_point(point);
+                    let cluster = leaf.and_then(|leaf| self.collision.cluster_of_leaf(leaf));
+                    if let Some(hit) = cluster.and_then(|cluster| hit.get_mut(usize::from(cluster))) {
+                        *hit = true;
                     }
                 }
             }
         }
         let definition = self.model.instances[index].definition;
-        let definition_mesh = definition.and_then(|d| self.model.definitions.get(d as usize)).and_then(|d| d.mesh);
+        let definition_mesh = definition.and_then(|d| self.model.definitions.get(usize::from(d))?.mesh);
         for c in (0..hit.len()).filter(|&c| hit[c]) {
             let Some(mesh) = self.model.clusters[c].mesh else { continue };
             // The bucket lives on the cluster's mesh: every cluster drawing
             // that mesh sees it.
-            for cluster in self.model.clusters.iter_mut().filter(|k| k.mesh == Some(mesh)) {
-                let bucket = match cluster.instance_buckets.iter().position(|bk| bk.definition == definition) {
-                    Some(i) => &mut cluster.instance_buckets[i],
-                    None => {
-                        cluster.instance_buckets.push(InstanceBucket { mesh: definition_mesh, definition, instances: Vec::new() });
-                        cluster.instance_buckets.last_mut().expect("just pushed")
-                    }
-                };
-                bucket.instances.push(index as u16);
+            for cluster in self.model.clusters.iter_mut().filter(|cluster| cluster.mesh == Some(mesh)) {
+                let buckets = &mut cluster.instance_buckets;
+                match buckets.iter_mut().find(|bucket| bucket.definition == definition) {
+                    Some(bucket) => bucket.instances.push(index as u16),
+                    None => buckets.push(InstanceBucket { mesh: definition_mesh, definition, instances: vec![index as u16] }),
+                }
             }
         }
-        true
     }
 }
 
-/// The prefab meshes' geometry, for a BSP drawn from its structure's own
-/// `render geometry` (no valid lightmap): that block holds only the level's
-/// meshes, so each prefab BSP's meshes are read from it and appended at
-/// their merged indices, owned by their merged definitions, their parts'
-/// materials re-pointed through the merge. A lightmap copy already holds
-/// them (`Lbsp.imported geometry`), so nothing is done for one. Returns what
-/// could not be read.
-pub fn prefab_geometry_append_halo4(p: &BackendTags, merge: &StructurePrefabMerge, geometry: &mut LevelGeometry) -> Vec<String> {
-    let mut warnings = Vec::new();
-    if geometry.source != GeometrySource::Structure {
-        return warnings;
-    }
-    let game = p.game();
-    for entry in &merge.prefab_bsps {
-        let tag = match p.read_tag_shared("scenario_structure_bsp", &entry.bsp.path) {
-            Ok(t) => t,
-            Err(e) => {
-                warnings.push(format!("{}: {e}", entry.bsp.path));
-                continue;
-            }
-        };
-        let prefab = match structure_bsp_read(&tag, game).and_then(|m| level_geometry_read_with(&tag, &m, None)) {
-            Ok(g) => g,
-            Err(e) => {
-                warnings.push(format!("{}: {e}", entry.bsp.path));
-                continue;
-            }
-        };
-        for (m, mut mesh) in prefab.meshes.into_iter().enumerate().take(entry.mesh_count as usize) {
-            mesh.owner = MeshOwner::InstanceDefinition(entry.first_definition + m as u16);
-            for part in &mut mesh.parts {
-                part.material_index = entry.material_remap.get(part.material_index as usize).copied().unwrap_or(part.material_index);
-            }
-            let at = entry.first_mesh as usize + m;
-            if geometry.meshes.len() <= at {
-                geometry.meshes.resize_with(at + 1, Default::default);
-            }
-            geometry.meshes[at] = mesh;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turned(scale: f32, position: [f32; 3]) -> RealMatrix4x3 {
+        let [x, y, z] = position;
+        RealMatrix4x3 {
+            scale,
+            forward: RealVector3d { i: 0.0, j: 1.0, k: 0.0 },
+            left: RealVector3d { i: -1.0, j: 0.0, k: 0.0 },
+            up: RealVector3d { i: 0.0, j: 0.0, k: 1.0 },
+            position: RealPoint3d { x, y, z },
         }
     }
-    warnings
+
+    /// A reference in a prefab is placed by both matrices, the outer one
+    /// last.
+    #[test]
+    fn nested_references_compose() {
+        let (outer, inner) = (turned(2.0, [10.0, 0.0, 0.0]), turned(3.0, [1.0, 0.0, 0.0]));
+        let both = multiply(&outer, &inner);
+        assert_eq!(both.scale, 6.0);
+        let p = RealPoint3d { x: 1.0, y: 2.0, z: 3.0 };
+        assert_eq!(transform_point(&both, p), transform_point(&outer, transform_point(&inner, p)));
+        assert_eq!(multiply(&IDENTITY, &inner), inner);
+    }
+
+    /// A turned box is as wide along x as it was along y.
+    #[test]
+    fn bounds_go_through_their_corners() {
+        let side = |lower, upper| RealBounds { lower, upper };
+        let out = transform_bounds(&turned(2.0, [1.0, 0.0, 0.0]), &[side(0.0, 1.0), side(0.0, 4.0), side(-1.0, 1.0)]);
+        assert_eq!(out, [side(-7.0, 1.0), side(0.0, 2.0), side(-2.0, 2.0)]);
+    }
 }

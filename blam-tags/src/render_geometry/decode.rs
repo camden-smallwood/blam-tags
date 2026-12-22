@@ -73,32 +73,10 @@
 //! downstream exporters recompute face normals anyway).
 
 use crate::math::real_math::cross;
-use super::MeshVertexType;
+use super::{MeshVertexType, VertexIn};
 use crate::typed_enums::SchemaEnum;
 use crate::math::floating_point_tools::half_to_f32;
 use crate::math::unit_vector_quantization::{unpack_dec3n, unpack_dhen3n, unpack_udec4n};
-
-/// Decoded author-format vertex. Layout matches the fields the JMS
-/// exporter reads from `raw_vertex_block` (`crate::jms::read_vertex`).
-#[derive(Debug, Clone, Default)]
-pub struct AuthorVertex {
-    /// Object-space position. Compressed `[0, 1]` form for formats
-    /// where the engine bounds-decompresses (UDec4N, UShort4N);
-    /// world-space float for formats with explicit Float positions.
-    pub position: [f32; 3],
-    /// Unit normal, `[-1, +1]` per component.
-    pub normal: [f32; 3],
-    /// Unit tangent, `[-1, +1]` per component.
-    pub tangent: [f32; 3],
-    /// Unit binormal, `[-1, +1]` per component (reconstructed via
-    /// cross(normal, tangent) when the buffer carries a tangent).
-    pub binormal: [f32; 3],
-    /// Texture coordinates. Compressed `[0, 1]` form for UShort2N
-    /// formats (decompressed downstream); world-space for half2 / float2.
-    pub texcoord: [f32; 2],
-    /// Up to 4 `(node_index, weight)` pairs (skinned formats only).
-    pub node_sets: Vec<(i16, f32)>,
-}
 
 /// Decode error variants. The dispatcher returns these; the
 /// hydration layer panics on `Unsupported` / `StrideMismatch`.
@@ -127,13 +105,19 @@ impl std::fmt::Display for VertexDecodeError {
 
 impl std::error::Error for VertexDecodeError {}
 
-/// Decode a vertex buffer into a list of [`AuthorVertex`].
+/// Decode a vertex buffer, giving each vertex as the tag's own `raw vertices`
+/// would hold it.
+///
+/// Positions and texture coordinates stay in the compressed `[0, 1]` form where
+/// the engine takes them out of the mesh's bounds (UDec4N, UShort4N, UShort2N);
+/// float and half ones are as they are. Nodes are places in the mesh's node
+/// map, those that weigh something first; only the skinned formats have any.
 pub fn decode_vertex_buffer(
     vertex_type: MeshVertexType,
     vertex_count: u32,
     stride: u16,
     bytes: &[u8],
-) -> Result<Vec<AuthorVertex>, VertexDecodeError> {
+) -> Result<Vec<VertexIn>, VertexDecodeError> {
     let need = (vertex_count as usize) * (stride as usize);
     if bytes.len() < need {
         return Err(VertexDecodeError::TruncatedBuffer {
@@ -166,7 +150,7 @@ pub fn decode_vertex_buffer(
 /// normal DHEN3N | tangent DEC3N.
 fn decode_rigid_compressed(
     count: u32, stride: u16, bytes: &[u8],
-) -> Result<Vec<AuthorVertex>, VertexDecodeError> {
+) -> Result<Vec<VertexIn>, VertexDecodeError> {
     expect_stride(16, stride)?;
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count as usize {
@@ -176,13 +160,13 @@ fn decode_rigid_compressed(
         let v = read_ushortn(&bytes[off + 6..off + 8]);
         let normal = unpack_dhen3n(be_word(&bytes[off + 8..off + 12]));
         let tangent = unpack_dec3n(be_word(&bytes[off + 12..off + 16]));
-        out.push(AuthorVertex {
+        out.push(VertexIn {
             position: [pos[0], pos[1], pos[2]],
             normal,
             tangent,
             binormal: cross(normal, tangent),
             texcoord: [u, v],
-            node_sets: Vec::new(),
+            ..VertexIn::default()
         });
     }
     Ok(out)
@@ -199,7 +183,7 @@ fn decode_rigid_compressed(
 /// remaps them through `per_mesh_node_map` the same way.
 fn decode_skinned_compressed(
     count: u32, stride: u16, bytes: &[u8],
-) -> Result<Vec<AuthorVertex>, VertexDecodeError> {
+) -> Result<Vec<VertexIn>, VertexDecodeError> {
     expect_stride(24, stride)?;
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count as usize {
@@ -209,22 +193,16 @@ fn decode_skinned_compressed(
         let v = read_ushortn(&bytes[off + 6..off + 8]);
         let normal = unpack_dhen3n(be_word(&bytes[off + 8..off + 12]));
         let tangent = unpack_dec3n(be_word(&bytes[off + 12..off + 16]));
-        let idx = &bytes[off + 16..off + 20];
-        let wts = &bytes[off + 20..off + 24];
-        let mut node_sets = Vec::with_capacity(4);
-        for k in 0..4 {
-            let w = wts[k] as f32 / 255.0;
-            if w > 0.0 {
-                node_sets.push((idx[k] as i16, w));
-            }
-        }
-        out.push(AuthorVertex {
+        let (nodes, weights) = read_bones(&bytes[off + 16..off + 24]);
+        out.push(VertexIn {
             position: [pos[0], pos[1], pos[2]],
             normal,
             tangent,
             binormal: cross(normal, tangent),
             texcoord: [u, v],
-            node_sets,
+            nodes,
+            weights,
+            ..VertexIn::default()
         });
     }
     Ok(out)
@@ -234,7 +212,7 @@ fn decode_skinned_compressed(
 /// normal DHEN3N | tangent DEC3N.
 fn decode_rigid(
     count: u32, stride: u16, bytes: &[u8],
-) -> Result<Vec<AuthorVertex>, VertexDecodeError> {
+) -> Result<Vec<VertexIn>, VertexDecodeError> {
     expect_stride(20, stride)?;
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count as usize {
@@ -249,13 +227,13 @@ fn decode_rigid(
         let v = read_ushortn(&bytes[off + 10..off + 12]);
         let normal = unpack_dhen3n(be_word(&bytes[off + 12..off + 16]));
         let tangent = unpack_dec3n(be_word(&bytes[off + 16..off + 20]));
-        out.push(AuthorVertex {
+        out.push(VertexIn {
             position: [px, py, pz],
             normal,
             tangent,
             binormal: cross(normal, tangent),
             texcoord: [u, v],
-            node_sets: Vec::new(),
+            ..VertexIn::default()
         });
     }
     Ok(out)
@@ -265,7 +243,7 @@ fn decode_rigid(
 /// blend_weights.
 fn decode_skinned(
     count: u32, stride: u16, bytes: &[u8],
-) -> Result<Vec<AuthorVertex>, VertexDecodeError> {
+) -> Result<Vec<VertexIn>, VertexDecodeError> {
     expect_stride(28, stride)?;
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count as usize {
@@ -277,22 +255,16 @@ fn decode_skinned(
         let v = read_ushortn(&bytes[off + 10..off + 12]);
         let normal = unpack_dhen3n(be_word(&bytes[off + 12..off + 16]));
         let tangent = unpack_dec3n(be_word(&bytes[off + 16..off + 20]));
-        let idx = &bytes[off + 20..off + 24];
-        let wts = &bytes[off + 24..off + 28];
-        let mut node_sets = Vec::with_capacity(4);
-        for k in 0..4 {
-            let w = wts[k] as f32 / 255.0;
-            if w > 0.0 {
-                node_sets.push((idx[k] as i16, w));
-            }
-        }
-        out.push(AuthorVertex {
+        let (nodes, weights) = read_bones(&bytes[off + 20..off + 28]);
+        out.push(VertexIn {
             position: [px, py, pz],
             normal,
             tangent,
             binormal: cross(normal, tangent),
             texcoord: [u, v],
-            node_sets,
+            nodes,
+            weights,
+            ..VertexIn::default()
         });
     }
     Ok(out)
@@ -302,7 +274,7 @@ fn decode_skinned(
 /// normal DHEN3N | tangent DEC3N.
 fn decode_world(
     count: u32, stride: u16, bytes: &[u8],
-) -> Result<Vec<AuthorVertex>, VertexDecodeError> {
+) -> Result<Vec<VertexIn>, VertexDecodeError> {
     expect_stride(28, stride)?;
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count as usize {
@@ -315,13 +287,13 @@ fn decode_world(
         let v = read_half(&bytes[off + 18..off + 20]);
         let normal = unpack_dhen3n(be_word(&bytes[off + 20..off + 24]));
         let tangent = unpack_dec3n(be_word(&bytes[off + 24..off + 28]));
-        out.push(AuthorVertex {
+        out.push(VertexIn {
             position: [px, py, pz],
             normal,
             tangent,
             binormal: cross(normal, tangent),
             texcoord: [u, v],
-            node_sets: Vec::new(),
+            ..VertexIn::default()
         });
     }
     Ok(out)
@@ -331,7 +303,7 @@ fn decode_world(
 /// normal DHEN3N. **No tangent** — distinct from rigid_compressed.
 fn decode_decorator(
     count: u32, stride: u16, bytes: &[u8],
-) -> Result<Vec<AuthorVertex>, VertexDecodeError> {
+) -> Result<Vec<VertexIn>, VertexDecodeError> {
     expect_stride(16, stride)?;
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count as usize {
@@ -342,13 +314,13 @@ fn decode_decorator(
         let u = read_ushortn(&bytes[off + 8..off + 10]);
         let v = read_ushortn(&bytes[off + 10..off + 12]);
         let normal = unpack_dhen3n(be_word(&bytes[off + 12..off + 16]));
-        out.push(AuthorVertex {
+        out.push(VertexIn {
             position: [px, py, pz],
             normal,
             tangent: [1.0, 0.0, 0.0],
             binormal: [0.0, 1.0, 0.0],
             texcoord: [u, v],
-            node_sets: Vec::new(),
+            ..VertexIn::default()
         });
     }
     Ok(out)
@@ -357,7 +329,7 @@ fn decode_decorator(
 /// `position_only` (12 B, decl[41]): pos FLOAT3 only.
 fn decode_position_only(
     count: u32, stride: u16, bytes: &[u8],
-) -> Result<Vec<AuthorVertex>, VertexDecodeError> {
+) -> Result<Vec<VertexIn>, VertexDecodeError> {
     expect_stride(12, stride)?;
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count as usize {
@@ -365,13 +337,13 @@ fn decode_position_only(
         let px = read_float(&bytes[off..off + 4]);
         let py = read_float(&bytes[off + 4..off + 8]);
         let pz = read_float(&bytes[off + 8..off + 12]);
-        out.push(AuthorVertex {
+        out.push(VertexIn {
             position: [px, py, pz],
             normal: [0.0, 0.0, 1.0],
             tangent: [1.0, 0.0, 0.0],
             binormal: [0.0, 1.0, 0.0],
             texcoord: [0.0, 0.0],
-            node_sets: Vec::new(),
+            ..VertexIn::default()
         });
     }
     Ok(out)
@@ -402,6 +374,19 @@ fn read_half(bytes: &[u8]) -> f32 {
 /// A big-endian 32-bit word.
 fn be_word(bytes: &[u8]) -> u32 {
     u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// Four bone indices and then their four weights, a byte each. The bones that
+/// weigh something come first, zeros after them.
+fn read_bones(bytes: &[u8]) -> ([u8; 4], [f32; 4]) {
+    let (indices, stored) = bytes.split_at(4);
+    let (mut nodes, mut weights) = ([0; 4], [0.0; 4]);
+    let weighted = indices.iter().zip(stored).filter(|(_, weight)| **weight > 0);
+    for ((node, weight), (index, stored)) in nodes.iter_mut().zip(&mut weights).zip(weighted) {
+        *node = *index;
+        *weight = f32::from(*stored) / 255.0;
+    }
+    (nodes, weights)
 }
 
 /// IEEE 754 binary32 (single) BE → f32.
@@ -466,11 +451,9 @@ mod tests {
         let vertex = &decoded[0];
 
         // The fourth weight is zero, so it is not a bone this vertex uses.
-        assert_eq!(
-            vertex.node_sets.iter().map(|(node, _)| *node).collect::<Vec<_>>(),
-            vec![7, 11, 13],
-        );
-        let total: f32 = vertex.node_sets.iter().map(|(_, weight)| *weight).sum();
+        assert_eq!(vertex.nodes, [7, 11, 13, 0]);
+        assert_eq!(vertex.weights[3], 0.0);
+        let total: f32 = vertex.weights.iter().sum();
         assert!(
             (total - 1.0).abs() < 1e-6,
             "weights add to {total}, not one -- the fields are being read at the wrong offset",
@@ -507,9 +490,8 @@ mod tests {
         bytes[20] = 0x05;       // blend_idx[0] = 5
         bytes[24] = 0xff;       // blend_weight[0] = 1.0
         let v = decode_vertex_buffer(MeshVertexType::Skinned, 1, 28, &bytes).unwrap();
-        assert_eq!(v[0].node_sets.len(), 1);
-        assert_eq!(v[0].node_sets[0].0, 5);
-        assert!((v[0].node_sets[0].1 - 1.0).abs() < 1e-3);
+        assert_eq!(v[0].nodes, [5, 0, 0, 0]);
+        assert_eq!(v[0].weights, [1.0, 0.0, 0.0, 0.0]);
     }
 
     /// Decoding a shipped cache is not allowed to end the process.

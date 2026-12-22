@@ -1,7 +1,9 @@
 //! CE MCC `structure_visibility_traverse_surface_lists` (0x896B60).
 
-use super::{Halo1LegacySurface, Halo1Subcluster};
 use blam_tags::TagStruct;
+
+use super::{Halo1LegacySurface, Halo1Subcluster, SurfaceIndexFields};
+use crate::structures::structures::int_rows;
 
 const COMPRESSED_VERTEX_SIZE: usize = 32;
 
@@ -14,14 +16,24 @@ pub(super) fn read(
     if !subclusters.first()?.is_empty() {
         return None;
     }
-    let clusters = root.field("clusters")?.as_block()?;
-    let lightmaps = root.field("lightmaps")?.as_block()?;
-    Some(clusters.iter().map(|cluster| {
-        let Some(indices) = cluster.field("surface indices").and_then(|field| field.as_block()) else {
-            return Vec::new();
-        };
-        // Keep every word's place in the run: the headers are three long integers.
-        let words: Vec<_> = indices.iter().map(|entry| entry.read_int_any("index").unwrap_or(-1)).collect();
+    // The compressed vertices of every material, by lightmap and material.
+    let vertices: Vec<Vec<&[u8]>> = root
+        .elements("lightmaps")
+        .iter()
+        .map(|lightmap| {
+            lightmap
+                .elements("materials")
+                .iter()
+                .map(|material| material.field("compressed vertices").and_then(|field| field.as_data()).unwrap_or_default())
+                .collect()
+        })
+        .collect();
+    let named = |lightmap: i64, material: i64| -> Option<&[u8]> {
+        vertices.get(usize::try_from(lightmap).ok()?)?.get(usize::try_from(material).ok()?).copied()
+    };
+    let lists = root.elements("clusters").into_iter().map(|cluster| {
+        // Every word keeps its place in the run: the headers are three long integers.
+        let words = int_rows::<SurfaceIndexFields>(&cluster, "surface indices");
         let mut remaining = words.as_slice();
         let mut references = Vec::new();
         while let [lightmap, material, count, tail @ ..] = remaining {
@@ -29,13 +41,7 @@ pub(super) fn read(
             let Ok(count) = usize::try_from(*count) else { break };
             let Some((ids, rest)) = tail.split_at_checked(count) else { break };
             remaining = rest;
-
-            let Some(vertices) = usize::try_from(*lightmap).ok()
-                .and_then(|index| lightmaps.element(index))
-                .and_then(|lightmap| lightmap.field("materials")?.as_block())
-                .and_then(|materials| materials.element(usize::try_from(*material).ok()?))
-                .and_then(|material| material.field("compressed vertices")?.as_data())
-            else { continue };
+            let Some(vertices) = named(*lightmap, *material) else { continue };
             references.extend(ids.iter().filter_map(|&id| {
                 let surface_id = u32::try_from(id).ok()?;
                 let [a, b, c] = *surfaces.get(surface_id as usize)?;
@@ -44,7 +50,8 @@ pub(super) fn read(
             }));
         }
         references
-    }).collect())
+    });
+    Some(lists.collect())
 }
 
 fn position(vertices: &[u8], vertex: u16) -> Option<[f32; 3]> {
@@ -57,7 +64,9 @@ fn position(vertices: &[u8], vertex: u16) -> Option<[f32; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::structures::structures_halo1::{Halo1MeshTriangle, Halo1SurfaceVisibility, structure_bsp_read_halo1_with_stats};
+    use crate::structures::structures::{StructureBspModel, StructureOwn};
+    use crate::structures::structures_halo1::{Halo1MeshTriangle, Halo1Walk};
+    use blam_tags::game::GameId;
     use blam_tags::tag_files::tag_files_dx9::ClassicEngine;
     use blam_tags::tag_files::tag_group_editing::{add_block_element, set_field_value};
     use blam_tags::{TagFieldData, TagFile};
@@ -107,20 +116,25 @@ mod tests {
         append_indices(&mut tag, "clusters[1]/subclusters[0]/surface indices", &[0]);
 
         let read = |tag: &TagFile| {
-            let data = Halo1SurfaceVisibility::read(&tag.root()).unwrap();
-            let (model, geometry, _, stats) = structure_bsp_read_halo1_with_stats(tag).unwrap();
-            assert_eq!(geometry.meshes[0].indices.len() / 3, data.mesh_triangles[0].len());
-            assert_eq!(geometry.meshes[1].indices.len() / 3, data.mesh_triangles[1].len());
-            (data, model, geometry, stats)
+            let model = StructureBspModel::read(tag, GameId::HaloCe).unwrap();
+            let StructureOwn::Halo1(own) = &model.own else { panic!("a Halo CE structure") };
+            let data = own.visibility.clone();
+            let root = tag.root();
+            let walk = Halo1Walk::read(&root).unwrap();
+            let meshes = [walk.cluster_mesh(0), walk.cluster_mesh(1)];
+            for (mesh, triangles) in meshes.iter().zip(&data.mesh_triangles) {
+                assert_eq!(mesh.indices.len() / 3, triangles.len());
+            }
+            (data, model, meshes, walk.stats)
         };
-        let (legacy, model, geometry, stats) = read(&tag);
+        let (legacy, model, meshes, stats) = read(&tag);
         let lists = legacy.legacy_surfaces.as_ref().unwrap();
         assert_eq!(lists[0].iter().map(|surface| surface.surface_id).collect::<Vec<_>>(), [1, 1, 0]);
         assert_eq!(lists[1], [Halo1LegacySurface { surface_id: 1, corners: [[10.5, 0.0, 0.0], [11.5, 0.0, 0.0], [12.5, 0.0, 0.0]] }]);
         let triangle = |surface_id| Halo1MeshTriangle { surface_id, material_triangle_ordinal: 0 };
         assert_eq!(legacy.mesh_triangles[0], [triangle(0), triangle(1)]);
         assert!(legacy.mesh_triangles[1].is_empty());
-        assert_eq!(geometry.meshes[0].parts.iter().map(|part| part.material_index).collect::<Vec<_>>(), [0, 2]);
+        assert_eq!(meshes[0].parts.iter().map(|part| part.material_index).collect::<Vec<_>>(), [0, 2]);
         assert_eq!(model.clusters[0].shared_parts[0].clusters, [0, 1]);
         assert_eq!(stats.shared_surfaces, 1);
         assert_eq!(stats.unowned_surfaces, 0);
@@ -128,11 +142,11 @@ mod tests {
         // Kit mode is determined by cluster zero alone, and ignores the legacy lists.
         add_block_element(&mut tag, "clusters[0]/subclusters").unwrap();
         append_indices(&mut tag, "clusters[0]/subclusters[0]/surface indices", &[0]);
-        let (modern, model, geometry, stats) = read(&tag);
+        let (modern, model, meshes, stats) = read(&tag);
         assert!(modern.legacy_surfaces.is_none());
         assert_eq!(modern.mesh_triangles[0], [triangle(0)]);
         assert!(modern.mesh_triangles[1].is_empty());
-        assert_eq!(geometry.meshes[0].parts[0].material_index, 0);
+        assert_eq!(meshes[0].parts[0].material_index, 0);
         assert_eq!(model.clusters[0].shared_parts[0].clusters, [0, 1]);
         assert_eq!(stats.shared_surfaces, 1);
         assert_eq!(stats.unowned_surfaces, 1);

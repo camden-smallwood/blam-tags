@@ -1,6 +1,6 @@
-//! Halo CE structure BSPs read natively: metadata, geometry from the
-//! uncompressed vertex blob (56 + 20 bytes a vertex) and the lightmap pages.
-//! No Ares counterpart. Owned by package E-B.
+//! Halo CE structure BSPs read natively: one walk over surfaces, materials
+//! and clusters ([`Halo1Walk`]), from which the structure's form and its
+//! meshes are made. No Ares counterpart.
 //!
 //! Rules (MCC `halo1.dll`, 1-ce §2–§3):
 //! - Geometry is `lightmaps[i]/materials[j]`: each material's vertex blob and
@@ -21,28 +21,28 @@
 //!   flattened order, which [`StructureBspModel::materials`] follows. The
 //!   per-subcluster references and original mesh triangle addresses are
 //!   available from [`Halo1SurfaceVisibility`].
-//! - The lightmap page is `bitmap_group_try_and_get_bitmap(sbsp.lightmap
-//!   bitmaps, lightmaps[i].bitmap)`: none when the group is unset, the index
-//!   is −1 or past the group's bitmaps.
 //! - Opaque passes see only materials whose shader type is not transparent
 //!   (`shader_type_is_transparent`): `shader_environment` is the opaque one.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use blam_tags::game::GameId;
-use blam_tags::render_model::{GeometryPartType, MeshPartFlags, MeshVertexType, RenderMesh, RenderMeshPart, RenderVertex};
-use blam_tags::{TagFile, TagStruct};
+use blam_tags::render_geometry::{GeometryParams, RenderGeometry, build_render_geometry};
+use blam_tags::render_model::{GeometryPartType, MeshPartFlags, MeshVertexType, RenderMeshPart};
+use blam_tags::{Reads, TagLoadError, TagStruct, Want};
+use blam_tags_definitions::runtime::TagReference;
 use blam_tags_definitions::structures::structure_bsp_definitions::{StructureCluster, StructureMarker as MarkerRecord};
 
-use crate::geometry::geometry_definitions::{GeometrySource, LevelGeometry, LevelMesh, MeshOwner};
-use crate::geometry::geometry_definitions_halo1::{BlobLayout, RENDERED_VERTEX_SIZE, blob_layout, blob_vertex};
-use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, LightmapRecord, LightmapRecordKind};
+use crate::geometry::geometry_definitions_halo1::{Halo1Vertices, StructureMeshes};
+use crate::geometry::render_geometry::{conversion_threads, not_usable, same_geometry};
 use crate::structures::structures::{
-    MeshInfo, SharedParts, StructureBspModel, StructureClusterInfo, StructureError, StructureMarker, read_leaves, tag_ref_field,
+    Halo1Structure, MeshInfo, SharedParts, StructureBspModel, StructureClusterInfo, StructureError, StructureMarker, StructureOwn, filled_block,
+    int_rows, owned, read_leaves,
 };
 use crate::structures::structures_halo2::portal_indices;
 use crate::tag_files::decode_block;
-use blam_tags_definitions::runtime::TagReference;
+use crate::tag_files::runtime_tag::{BuildContext, Keep, RuntimeTag, layer};
 
 const GAME: GameId = GameId::HaloCe;
 
@@ -87,8 +87,8 @@ pub struct Halo1SurfaceVisibility {
     pub subclusters: Vec<Vec<Halo1Subcluster>>,
     /// In tag cluster order. Present only when cluster zero has no subclusters.
     pub legacy_surfaces: Option<Vec<Vec<Halo1LegacySurface>>>,
-    /// Indexed by original `LevelGeometry::meshes` index, then by the
-    /// triangle offset in that mesh's original index buffer, before any
+    /// Indexed by the mesh's number in the structure's `RenderGeometry`, then
+    /// by the triangle offset in that mesh's index buffer, before any
     /// compaction. For a triangle at a part-local offset `i`, use
     /// `part.index_start / 3 + i`. Shared surfaces have one entry in
     /// the lowest cluster that names them.
@@ -96,31 +96,13 @@ pub struct Halo1SurfaceVisibility {
 }
 
 impl Halo1SurfaceVisibility {
-    /// Read visibility from the same BSP tag as the original level geometry.
-    /// Uses the geometry reader's surface grouping and drop rules.
-    pub fn read(root: &TagStruct<'_>) -> Result<Self, StructureError> {
-        let materials = read_materials(root, false)?;
-        let surfaces = read_surfaces(root);
-        let subclusters = read_subclusters(root, surfaces.len());
-        let legacy_surfaces = legacy_surfaces::read(root, &surfaces, &subclusters);
-        let by_cluster = cluster_triangles(&materials, &surfaces, &subclusters, legacy_surfaces.as_deref(), &mut Halo1ReadStats::default());
-        let mesh_triangles = by_cluster
-            .into_iter()
-            .map(|cluster| {
-                let mut triangles = Vec::new();
-                let runs = std::iter::once(cluster.own).chain(cluster.shared.into_iter().map(|(_, run)| run));
-                for run in runs {
-                    for (ids, material) in run.into_iter().zip(&materials) {
-                        triangles.extend(ids.into_iter().map(|id| Halo1MeshTriangle {
-                            surface_id: id as u32,
-                            material_triangle_ordinal: (id - material.first_surface) as u32,
-                        }));
-                    }
-                }
-                triangles
-            })
-            .collect();
-        Ok(Self { surface_count: surfaces.len(), subclusters, legacy_surfaces, mesh_triangles })
+    pub(super) fn heap_bytes(&self) -> usize {
+        let subclusters = self.subclusters.iter().map(|cluster| {
+            size_of_val(cluster) + cluster.iter().map(|sub| size_of_val(sub) + size_of_val(&*sub.surface_ids)).sum::<usize>()
+        });
+        let legacy = self.legacy_surfaces.iter().flatten().map(|surfaces| size_of_val(surfaces) + size_of_val(&**surfaces));
+        let triangles = self.mesh_triangles.iter().map(|triangles| size_of_val(triangles) + size_of_val(&**triangles));
+        subclusters.chain(legacy).chain(triangles).sum()
     }
 }
 
@@ -148,62 +130,82 @@ pub struct Halo1ReadStats {
     pub surfaces_past_materials: usize,
 }
 
-/// A Halo CE structure BSP with its geometry and lightmap.
-pub fn structure_bsp_read_halo1(sbsp: &TagFile) -> Result<(StructureBspModel, LevelGeometry, LightmapBsp), StructureError> {
-    structure_bsp_read_halo1_with_stats(sbsp).map(|(m, g, l, _)| (m, g, l))
+impl Halo1ReadStats {
+    pub fn read(root: &TagStruct<'_>) -> Result<Self, StructureError> {
+        Ok(Halo1Walk::read(root)?.stats)
+    }
 }
 
-struct CeMaterial<'a> {
+/// One material of `lightmaps[i]/materials[j]`.
+struct Material<'a> {
     shader: TagReference,
-    bitmap: i16,
     first_surface: usize,
     surface_count: usize,
-    count: usize,
-    layout: BlobLayout,
-    blob: &'a [u8],
+    vertices: Halo1Vertices<'a>,
 }
 
+struct SurfaceFields;
+
+impl Reads for SurfaceFields {
+    const FIELDS: &'static [Want] = &[Want::new("vertices")];
+}
+
+struct CornerFields;
+
+impl Reads for CornerFields {
+    const FIELDS: &'static [Want] = &[Want::new("a")];
+}
+
+/// The rows of `subclusters[]/surface indices` and of a cluster's `surface
+/// indices`.
+struct SurfaceIndexFields;
+
+impl Reads for SurfaceIndexFields {
+    const FIELDS: &'static [Want] = &[Want::new("index")];
+}
+
+/// The root `surfaces`: three vertices of the surface's material.
 fn read_surfaces(root: &TagStruct<'_>) -> Vec<[u16; 3]> {
-    let Some(block) = root.field_path("surfaces").and_then(|f| f.as_block()) else { return Vec::new() };
+    let Some(block) = filled_block(root, "surfaces") else { return Vec::new() };
+    let plan = block.plan::<SurfaceFields>();
+    let mut corner_plan = None;
     block
         .iter()
-        .map(|s| {
-            let mut tri = [u16::MAX; 3];
-            if let Some(corners) = s.field("vertices").and_then(|f| f.as_array()) {
-                for (slot, c) in tri.iter_mut().zip(corners.iter()) {
-                    *slot = c.read_int_any("a").map_or(u16::MAX, |v| v as u16);
+        .map(|surface| {
+            let mut vertices = [u16::MAX; 3];
+            if let Some(corners) = surface.planned(&plan, 0).and_then(|field| field.as_array()) {
+                for (vertex, corner) in vertices.iter_mut().zip(corners.iter()) {
+                    let plan = corner_plan.get_or_insert_with(|| corner.plan::<CornerFields>());
+                    *vertex = corner.planned(plan, 0).and_then(|field| field.value()?.int_any()).map_or(u16::MAX, |v| v as u16);
                 }
             }
-            tri
+            vertices
         })
         .collect()
 }
 
-fn read_materials<'a>(root: &TagStruct<'a>, has_lightmap_group: bool) -> Result<Vec<CeMaterial<'a>>, StructureError> {
-    let lightmaps = root.field_path("lightmaps").and_then(|f| f.as_block()).ok_or_else(|| StructureError::Missing("lightmaps".into()))?;
-
-    let mut materials: Vec<CeMaterial<'_>> = Vec::new();
-    for lm in lightmaps.iter() {
-        let bitmap = lm.read_int_any("bitmap").unwrap_or(-1) as i16;
-        let Some(block) = lm.field("materials").and_then(|f| f.as_block()) else { continue };
-        for m in block.iter() {
-            let count = m
-                .field("vertex buffers")
-                .and_then(|f| f.as_array())
-                .and_then(|a| a.element(0))
-                .and_then(|b| b.read_int_any("count"))
-                .unwrap_or(0)
-                .max(0) as usize;
-            let blob = m.field("uncompressed vertices").and_then(|f| f.as_data()).unwrap_or(&[]);
-            let layout = blob_layout(count, blob.len());
-            materials.push(CeMaterial {
-                shader: tag_ref_field(&m, "shader").unwrap_or_default(),
-                bitmap: if has_lightmap_group { bitmap } else { -1 },
-                first_surface: m.read_int_any("surfaces").unwrap_or(0).max(0) as usize,
-                surface_count: m.read_int_any("surface count").unwrap_or(0).max(0) as usize,
-                count,
-                layout,
-                blob,
+/// Every material in lightmap → material order. `stats` counts the lit ones:
+/// those whose lightmap has a page.
+fn read_materials<'a>(root: &TagStruct<'a>, stats: &mut Halo1ReadStats) -> Result<Vec<Material<'a>>, StructureError> {
+    let lightmaps = root.field("lightmaps").and_then(|field| field.as_block()).ok_or_else(|| StructureError::Missing("lightmaps".into()))?;
+    let has_pages = root.reference("lightmap bitmaps").is_some();
+    let mut materials = Vec::new();
+    for lightmap in lightmaps.iter() {
+        let lit = has_pages && lightmap.int_or("bitmap", -1) >= 0;
+        for material in lightmap.elements("materials") {
+            let whole = |name: &str| usize::try_from(material.int(name)).unwrap_or(0);
+            let count = material.elements("vertex buffers").first().map_or(0, |buffer| usize::try_from(buffer.int("count")).unwrap_or(0));
+            let blob = material.field("uncompressed vertices").and_then(|field| field.as_data()).unwrap_or_default();
+            let vertices = Halo1Vertices::new(count, blob);
+            stats.materials += 1;
+            stats.refused_blobs += usize::from(vertices.is_refused());
+            stats.lit_materials += usize::from(lit);
+            stats.lit_with_lightmap_stream += usize::from(lit && vertices.has_lightmap());
+            materials.push(Material {
+                shader: material.reference("shader").map(owned).unwrap_or_default(),
+                first_surface: whole("surfaces"),
+                surface_count: whole("surface count"),
+                vertices,
             });
         }
     }
@@ -211,246 +213,295 @@ fn read_materials<'a>(root: &TagStruct<'a>, has_lightmap_group: bool) -> Result<
 }
 
 fn read_subclusters(root: &TagStruct<'_>, surface_count: usize) -> Vec<Vec<Halo1Subcluster>> {
-    let Some(clusters) = root.field("clusters").and_then(|f| f.as_block()) else { return Vec::new() };
-    clusters
-        .iter()
-        .map(|cluster| {
-            let Some(subclusters) = cluster.field("subclusters").and_then(|f| f.as_block()) else { return Vec::new() };
-            subclusters
-                .iter()
-                .map(|subcluster| {
-                    let bounds = ["world bounds x", "world bounds y", "world bounds z"].map(|name| subcluster.read_real_bounds(name));
-                    let surface_ids = subcluster
-                        .field("surface indices")
-                        .and_then(|f| f.as_block())
-                        .map(|block| {
-                            block
-                                .iter()
-                                .filter_map(|entry| u32::try_from(entry.read_int_any("index")?).ok())
-                                .filter(|&id| (id as usize) < surface_count)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    Halo1Subcluster { lower: bounds.map(|b| b.lower), upper: bounds.map(|b| b.upper), surface_ids }
-                })
-                .collect()
-        })
-        .collect()
+    let subcluster = |subcluster: &TagStruct<'_>| {
+        let bounds = ["world bounds x", "world bounds y", "world bounds z"].map(|name| subcluster.bounds(name));
+        Halo1Subcluster {
+            lower: bounds.map(|[lower, _]| lower),
+            upper: bounds.map(|[_, upper]| upper),
+            surface_ids: int_rows::<SurfaceIndexFields>(subcluster, "surface indices")
+                .into_iter()
+                .filter_map(|id| u32::try_from(id).ok())
+                .filter(|&id| (id as usize) < surface_count)
+                .collect(),
+        }
+    };
+    root.elements("clusters").iter().map(|cluster| cluster.elements("subclusters").iter().map(subcluster).collect()).collect()
 }
 
-// Each run is stored in flattened lightmap → material order.
-type MaterialSurfaces = Vec<Vec<usize>>;
+/// Surfaces of one run of parts, by material.
+type MaterialSurfaces = BTreeMap<usize, Vec<usize>>;
 
-struct ClusterTriangles {
+/// The surfaces one cluster's mesh holds.
+#[derive(Default)]
+struct ClusterSurfaces {
     own: MaterialSurfaces,
+    /// By the clusters that name them.
     shared: Vec<(Vec<u16>, MaterialSurfaces)>,
 }
 
-fn cluster_triangles(
-    materials: &[CeMaterial<'_>],
-    surfaces: &[[u16; 3]],
-    subclusters: &[Vec<Halo1Subcluster>],
-    legacy_surfaces: Option<&[Vec<Halo1LegacySurface>]>,
-    stats: &mut Halo1ReadStats,
-) -> Vec<ClusterTriangles> {
-    // Surface → the clusters whose visibility lists name it. A surface on a
-    // cluster boundary is named by both, and either cluster being visible
-    // puts it in the frame's surface list.
-    let mut owners: Vec<Vec<u16>> = vec![Vec::new(); surfaces.len()];
-    for (ci, cluster) in subclusters.iter().enumerate() {
-        let mut add_owner = |id: u32| {
-            let list = &mut owners[id as usize];
-            if list.last() != Some(&(ci as u16)) {
-                list.push(ci as u16);
-            }
-        };
-        if let Some(legacy) = legacy_surfaces {
-            legacy[ci].iter().for_each(|surface| add_owner(surface.surface_id));
-        } else {
-            cluster.iter().flat_map(|sub| sub.surface_ids.iter().copied()).for_each(add_owner);
-        }
-    }
-    stats.unowned_surfaces = owners.iter().filter(|o| o.is_empty()).count();
-    stats.shared_surfaces = owners.iter().map(|o| o.len().saturating_sub(1)).sum();
-    let covered: usize = materials.iter().map(|m| m.first_surface + m.surface_count).max().unwrap_or(0);
-    stats.surfaces_past_materials = surfaces.len().saturating_sub(covered);
-
-    // Per cluster, per material: the triangles only it names, in surface
-    // order; and per set of clusters naming the same surfaces, per
-    // material, the shared ones, kept in the lowest cluster's mesh only.
-    // The game draws a visible surface once however many visible clusters
-    // name it (one bit per surface, `structure_render_preprocess`); a copy
-    // per cluster drew a shared surface twice, its multiplying passes
-    // darkening it (a30's zigzag streak).
-    let mut by_cluster: Vec<_> = subclusters.iter().map(|_| ClusterTriangles { own: vec![Vec::new(); materials.len()], shared: Vec::new() }).collect();
-    let mut shared: BTreeMap<Vec<u16>, MaterialSurfaces> = BTreeMap::new();
-    for (mi, m) in materials.iter().enumerate() {
-        let vertex_count = m.count.min(m.blob.len() / RENDERED_VERTEX_SIZE);
-        for si in m.first_surface..(m.first_surface + m.surface_count).min(surfaces.len()) {
-            let tri = &surfaces[si];
-            let clusters = &owners[si];
-            if clusters.is_empty() {
-                continue;
-            }
-            if tri.iter().any(|&v| v as usize >= vertex_count) {
-                stats.dropped_triangles += 1;
-                continue;
-            }
-            match clusters.as_slice() {
-                [c] => by_cluster[*c as usize].own[mi].push(si),
-                _ => shared.entry(clusters.clone()).or_insert_with(|| vec![Vec::new(); materials.len()])[mi].push(si),
-            }
-        }
-    }
-    for (set, per_material) in shared {
-        by_cluster[usize::from(set[0])].shared.push((set, per_material));
-    }
-    by_cluster
+/// One mesh: which vertex of which material each of its vertices is.
+pub(crate) struct Halo1ClusterMesh {
+    pub(crate) vertices: Vec<(u16, u16)>,
+    pub(crate) indices: Vec<u32>,
+    pub(crate) parts: Vec<RenderMeshPart>,
+    shared_parts: Vec<SharedParts>,
+    triangles: Vec<Halo1MeshTriangle>,
 }
 
-/// [`structure_bsp_read_halo1`] with what it found along the way.
-pub fn structure_bsp_read_halo1_with_stats(sbsp: &TagFile) -> Result<(StructureBspModel, LevelGeometry, LightmapBsp, Halo1ReadStats), StructureError> {
-    let root = sbsp.root();
-    let mut stats = Halo1ReadStats::default();
-    let lightmap_group = tag_ref_field(&root, "lightmap bitmaps");
-    let materials = read_materials(&root, lightmap_group.is_some())?;
-    stats.materials = materials.len();
-    for m in &materials {
-        stats.refused_blobs += usize::from(m.layout == BlobLayout::Refused);
-        if m.bitmap >= 0 {
-            stats.lit_materials += 1;
-            stats.lit_with_lightmap_stream += usize::from(m.layout == BlobLayout::WithLightmap);
+/// The walk over a BSP's surfaces, materials and clusters. The structure's
+/// form and its meshes both come from it, so that a mesh's triangles and
+/// what [`Halo1SurfaceVisibility`] says of them agree.
+pub(crate) struct Halo1Walk<'a> {
+    materials: Vec<Material<'a>>,
+    surfaces: Vec<[u16; 3]>,
+    subclusters: Vec<Vec<Halo1Subcluster>>,
+    legacy_surfaces: Option<Vec<Vec<Halo1LegacySurface>>>,
+    clusters: Vec<ClusterSurfaces>,
+    pub(crate) stats: Halo1ReadStats,
+}
+
+impl<'a> Halo1Walk<'a> {
+    pub(crate) fn read(root: &TagStruct<'a>) -> Result<Self, StructureError> {
+        let mut stats = Halo1ReadStats::default();
+        let materials = read_materials(root, &mut stats)?;
+        let surfaces = read_surfaces(root);
+        stats.surfaces = surfaces.len();
+        let subclusters = read_subclusters(root, surfaces.len());
+        let legacy_surfaces = legacy_surfaces::read(root, &surfaces, &subclusters);
+        let mut walk = Self { materials, surfaces, subclusters, legacy_surfaces, clusters: Vec::new(), stats };
+        walk.share_out();
+        Ok(walk)
+    }
+
+    pub(crate) fn cluster_count(&self) -> usize {
+        self.clusters.len()
+    }
+
+    fn meshes(&self) -> Vec<Halo1ClusterMesh> {
+        (0..self.cluster_count()).map(|cluster| self.cluster_mesh(cluster)).collect()
+    }
+
+    fn into_drawn_surfaces(self, meshes: Vec<Halo1ClusterMesh>) -> Halo1DrawnSurfaces {
+        let mut mesh_info = Vec::with_capacity(meshes.len());
+        let mut mesh_triangles = Vec::with_capacity(meshes.len());
+        let mut shared_parts = Vec::with_capacity(meshes.len());
+        for mesh in meshes {
+            mesh_info.push(MeshInfo { vertex_type: MeshVertexType::World, part_count: mesh.parts.len() as u32, ..MeshInfo::default() });
+            mesh_triangles.push(mesh.triangles);
+            shared_parts.push(mesh.shared_parts);
+        }
+        Halo1DrawnSurfaces {
+            meshes: mesh_info,
+            shared_parts,
+            materials: self.materials.into_iter().map(|material| material.shader).collect(),
+            visibility: Arc::new(Halo1SurfaceVisibility {
+                surface_count: self.surfaces.len(),
+                subclusters: self.subclusters,
+                legacy_surfaces: self.legacy_surfaces,
+                mesh_triangles,
+            }),
         }
     }
 
-    let surfaces = read_surfaces(&root);
-    stats.surfaces = surfaces.len();
+    /// The vertices of a material that [`Halo1ClusterMesh::vertices`] names.
+    pub(crate) fn vertices(&self, material: u16) -> Option<&Halo1Vertices<'a>> {
+        self.materials.get(usize::from(material)).map(|material| &material.vertices)
+    }
 
-    let (cluster_records, _) = decode_block::<StructureCluster>(root, "clusters", GAME);
-    let cluster_block = root.field_path("clusters").and_then(|f| f.as_block());
-    let cluster_count = cluster_records.len();
-    let subclusters = read_subclusters(&root, surfaces.len());
-    let legacy_surfaces = legacy_surfaces::read(&root, &surfaces, &subclusters);
-    let by_cluster = cluster_triangles(&materials, &surfaces, &subclusters, legacy_surfaces.as_deref(), &mut stats);
+    /// Gives every surface to the mesh of the one cluster that keeps it.
+    fn share_out(&mut self) {
+        // Surface → the clusters whose visibility lists name it. A surface on a
+        // cluster boundary is named by both, and either cluster being visible
+        // puts it in the frame's surface list.
+        let mut owners: Vec<Vec<u16>> = vec![Vec::new(); self.surfaces.len()];
+        for (ci, cluster) in self.subclusters.iter().enumerate() {
+            let mut add_owner = |id: u32| {
+                let Some(list) = owners.get_mut(id as usize) else { return };
+                if list.last() != Some(&(ci as u16)) {
+                    list.push(ci as u16);
+                }
+            };
+            match &self.legacy_surfaces {
+                Some(legacy) => legacy.get(ci).into_iter().flatten().for_each(|surface| add_owner(surface.surface_id)),
+                None => cluster.iter().flat_map(|sub| sub.surface_ids.iter().copied()).for_each(add_owner),
+            }
+        }
+        self.stats.unowned_surfaces = owners.iter().filter(|o| o.is_empty()).count();
+        self.stats.shared_surfaces = owners.iter().map(|o| o.len().saturating_sub(1)).sum();
+        let covered = self.materials.iter().map(|m| m.first_surface.saturating_add(m.surface_count)).max().unwrap_or(0);
+        self.stats.surfaces_past_materials = self.surfaces.len().saturating_sub(covered);
 
-    let mut meshes = Vec::with_capacity(cluster_count);
-    let mut mesh_infos = Vec::with_capacity(cluster_count);
-    let mut shared_parts: Vec<Vec<SharedParts>> = vec![Vec::new(); cluster_count];
-    for (ci, cluster) in by_cluster.into_iter().enumerate() {
-        let mut vertices: Vec<RenderVertex> = Vec::new();
-        let mut indices: Vec<u32> = Vec::new();
-        let mut parts = Vec::new();
-        let mut remaps: Vec<Option<Vec<u32>>> = vec![None; materials.len()];
-        let mut add = |per_material: MaterialSurfaces, vertices: &mut Vec<RenderVertex>, indices: &mut Vec<u32>, parts: &mut Vec<RenderMeshPart>| {
-            for (mi, list) in per_material.into_iter().enumerate() {
-                if list.is_empty() {
+        // Per cluster, per material: the triangles only it names, in surface
+        // order; and per set of clusters naming the same surfaces, per
+        // material, the shared ones, kept in the lowest cluster's mesh only.
+        // The game draws a visible surface once however many visible clusters
+        // name it (one bit per surface, `structure_render_preprocess`); a copy
+        // per cluster drew a shared surface twice, its multiplying passes
+        // darkening it (a30's zigzag streak).
+        let mut clusters: Vec<ClusterSurfaces> = self.subclusters.iter().map(|_| ClusterSurfaces::default()).collect();
+        let mut shared: BTreeMap<&[u16], MaterialSurfaces> = BTreeMap::new();
+        for (mi, material) in self.materials.iter().enumerate() {
+            let end = material.first_surface.saturating_add(material.surface_count).min(self.surfaces.len());
+            for si in material.first_surface..end {
+                let named = owners[si].as_slice();
+                if named.is_empty() {
                     continue;
                 }
-                let m = &materials[mi];
-                let remap = remaps[mi].get_or_insert_with(|| vec![u32::MAX; m.count]);
-                let index_start = indices.len() as u32;
-                for si in list {
-                    for v in surfaces[si] {
-                        let slot = &mut remap[v as usize];
-                        if *slot == u32::MAX {
-                            *slot = vertices.len() as u32;
-                            vertices.push(blob_vertex(m.blob, m.count, m.layout, v as usize));
-                        }
-                        indices.push(*slot);
-                    }
+                if self.surfaces[si].iter().any(|&vertex| usize::from(vertex) >= material.vertices.len()) {
+                    self.stats.dropped_triangles += 1;
+                    continue;
                 }
-                let transparent = m.shader.group != Some(u32::from_be_bytes(*b"senv"));
-                parts.push(RenderMeshPart {
-                    material_index: mi as u16,
-                    index_start,
-                    index_count: indices.len() as u32 - index_start,
-                    part_type: if transparent { GeometryPartType::Transparent } else { GeometryPartType::OpaqueShadowCasting },
-                    sort_position: None,
-                    flags: MeshPartFlags { transparent, ..MeshPartFlags::default() },
-                });
+                let list = match named {
+                    [cluster] => &mut clusters[usize::from(*cluster)].own,
+                    _ => shared.entry(named).or_default(),
+                };
+                list.entry(mi).or_default().push(si);
             }
-        };
-        add(cluster.own, &mut vertices, &mut indices, &mut parts);
-        for (set, per_material) in cluster.shared {
-            let first = parts.len() as u16;
-            add(per_material, &mut vertices, &mut indices, &mut parts);
-            shared_parts[ci].push(SharedParts { parts: first..parts.len() as u16, clusters: set });
         }
-        mesh_infos.push(MeshInfo { vertex_type: MeshVertexType::World, part_count: parts.len() as u32, ..MeshInfo::default() });
-        meshes.push(LevelMesh {
-            mesh: RenderMesh::new(vertices, indices, parts, None),
-            prt: None,
-            owner: MeshOwner::Cluster(ci as u16),
-            per_vertex_lighting_offset: None,
-        });
+        for (set, surfaces) in shared {
+            clusters[usize::from(set[0])].shared.push((set.to_vec(), surfaces));
+        }
+        self.clusters = clusters;
     }
 
-    let clusters = cluster_records
-        .iter()
-        .enumerate()
-        .map(|(ci, c)| StructureClusterInfo {
+    /// The mesh of cluster `cluster`: its own surfaces, then each run it keeps
+    /// for several; a part for each material in a run. Vertices stand in the
+    /// order they are first used.
+    pub(crate) fn cluster_mesh(&self, cluster: usize) -> Halo1ClusterMesh {
+        let mut mesh =
+            Halo1ClusterMesh { vertices: Vec::new(), indices: Vec::new(), parts: Vec::new(), shared_parts: Vec::new(), triangles: Vec::new() };
+        let Some(cluster) = self.clusters.get(cluster) else { return mesh };
+        let mut places = BTreeMap::new();
+        self.append(&cluster.own, &mut places, &mut mesh);
+        for (set, surfaces) in &cluster.shared {
+            let first = mesh.parts.len() as u16;
+            self.append(surfaces, &mut places, &mut mesh);
+            mesh.shared_parts.push(SharedParts { parts: first..mesh.parts.len() as u16, clusters: set.clone() });
+        }
+        mesh
+    }
+
+    /// `places`: by material, each of its vertices' place in the mesh.
+    fn append(&self, surfaces: &MaterialSurfaces, places: &mut BTreeMap<usize, Vec<u32>>, mesh: &mut Halo1ClusterMesh) {
+        for (&mi, list) in surfaces {
+            let material = &self.materials[mi];
+            let places = places.entry(mi).or_insert_with(|| vec![u32::MAX; material.vertices.len()]);
+            let index_start = mesh.indices.len() as u32;
+            for &si in list {
+                for vertex in self.surfaces[si] {
+                    let place = &mut places[usize::from(vertex)];
+                    if *place == u32::MAX {
+                        *place = mesh.vertices.len() as u32;
+                        mesh.vertices.push((mi as u16, vertex));
+                    }
+                    mesh.indices.push(*place);
+                }
+                mesh.triangles.push(Halo1MeshTriangle { surface_id: si as u32, material_triangle_ordinal: (si - material.first_surface) as u32 });
+            }
+            let transparent = material.shader.group != Some(u32::from_be_bytes(*b"senv"));
+            mesh.parts.push(RenderMeshPart {
+                material_index: mi as u16,
+                index_start,
+                index_count: mesh.indices.len() as u32 - index_start,
+                part_type: if transparent { GeometryPartType::Transparent } else { GeometryPartType::OpaqueShadowCasting },
+                sort_position: None,
+                flags: MeshPartFlags { transparent, ..MeshPartFlags::default() },
+            });
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Halo1DrawnSurfaces {
+    meshes: Vec<MeshInfo>,
+    shared_parts: Vec<Vec<SharedParts>>,
+    materials: Vec<TagReference>,
+    visibility: Arc<Halo1SurfaceVisibility>,
+}
+
+/// The two runtime forms read the same CE surface walk. Triangle addresses in
+/// the visibility form must agree with the packed draw indices.
+#[derive(Debug)]
+pub(crate) struct Halo1DrawnBsp {
+    pub(crate) geometry: RenderGeometry,
+    surfaces: Halo1DrawnSurfaces,
+}
+
+impl RuntimeTag for Halo1DrawnBsp {
+    type Params = ();
+    const LAYER: u8 = layer::GEOMETRY - 1;
+    const KEEP: Keep = Keep::WhileHeld;
+
+    fn build(cx: &BuildContext<'_>, (): &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own_raw()?;
+        let walk = Halo1Walk::read(&tag.root()).map_err(|error| not_usable(cx, error.to_string()))?;
+        let meshes = walk.meshes();
+        let reader = StructureMeshes { walk: &walk, meshes: &meshes };
+        let params = GeometryParams::level();
+        let threads = conversion_threads(cx, &reader, &params);
+        let geometry = build_render_geometry(&reader, &params, threads, &|note| cx.note(note))?;
+        Ok(Self { geometry, surfaces: walk.into_drawn_surfaces(meshes) })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.geometry.heap_bytes()
+            + self.surfaces.visibility.heap_bytes()
+            + size_of_val(&*self.surfaces.meshes)
+            + size_of_val(&*self.surfaces.materials)
+            + self.surfaces.shared_parts.iter().flatten().map(|part| size_of_val(part) + size_of_val(&*part.clusters)).sum::<usize>()
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        same_geometry(&self.geometry, &old.geometry) && self.surfaces == old.surfaces
+    }
+}
+
+/// A Halo CE structure BSP. Its lightmap is a form of its own
+/// (`LightmapBsp`), its [`Halo1Structure::receivers`] want the collision.
+pub(super) fn structure_bsp_read_halo1(root: &TagStruct<'_>, drawn: Option<Arc<Halo1DrawnBsp>>) -> Result<StructureBspModel, StructureError> {
+    let surfaces;
+    let data = match &drawn {
+        Some(drawn) => &drawn.surfaces,
+        None => {
+            let walk = Halo1Walk::read(root)?;
+            let meshes = walk.meshes();
+            surfaces = walk.into_drawn_surfaces(meshes);
+            &surfaces
+        }
+    };
+    let (cluster_records, _) = decode_block::<StructureCluster>(*root, "clusters", GAME);
+    let cluster_rows = root.elements("clusters");
+    let mut clusters = Vec::with_capacity(data.meshes.len());
+    for (ci, (record, row)) in cluster_records.iter().zip(&cluster_rows).enumerate() {
+        clusters.push(StructureClusterInfo {
             mesh: Some(ci as u16),
-            portals: cluster_block.as_ref().and_then(|b| b.element(ci)).map(|e| portal_indices(&e)).unwrap_or_default(),
-            sky: c.sky.filter(|&s| s >= 0),
-            weather: c.weather.and_then(|w| w.index).map(|w| w as i16),
-            shared_parts: std::mem::take(&mut shared_parts[ci]),
+            portals: portal_indices(row),
+            sky: record.sky.filter(|&s| s >= 0),
+            weather: record.weather.and_then(|w| w.index).map(|w| w as i16),
+            shared_parts: data.shared_parts.get(ci).cloned().unwrap_or_default(),
             ..StructureClusterInfo::default()
-        })
-        .collect();
-    let (marker_records, _) = decode_block::<MarkerRecord>(root, "markers", GAME);
+        });
+    }
+    let (marker_records, _) = decode_block::<MarkerRecord>(*root, "markers", GAME);
     let markers = marker_records
         .into_iter()
         .map(|m| StructureMarker { name: m.name.unwrap_or_default(), rotation: m.rotation, position: m.position, marker_type: None, parameter: String::new() })
         .collect();
-
-    let model = StructureBspModel {
-        game: GAME,
-        import_checksum: 0,
-        clusters,
-        instances: Vec::new(),
-        definitions: Vec::new(),
-        materials: materials.iter().map(|m| m.shader.clone()).collect(),
-        leaves: read_leaves(&root),
+    Ok(StructureBspModel {
+        materials: data.materials.clone(),
+        leaves: read_leaves(root),
         markers,
-        environment_objects: Vec::new(),
-        water: Vec::new(),
-        meshes: mesh_infos,
-        compression_info_count: 0,
-        instance_geometry_tag_instance_count: None,
-        external_reference_count: 0,
-        bsp_index: None,
-        water_definitions: Vec::new(),
-    };
-    let lit = lightmap_group.is_some();
-    let lightmap = LightmapBsp {
-        kind: LightmapKind::Halo1Pages { bitmap: lightmap_group.unwrap_or_default() },
-        clusters: (0..cluster_count)
-            .map(|_| LightmapRecord {
-                kind: if lit { LightmapRecordKind::PerPixel } else { LightmapRecordKind::DefaultSky },
-                ..LightmapRecord::default()
-            })
-            .collect(),
-        instances: Vec::new(),
-        per_vertex: Vec::new(),
-        probes: Vec::new(),
-        airprobes: Vec::new(),
-        scenery_probes: Vec::new(),
-        machine_probes: Vec::new(),
-        per_instance_uvs: Vec::new(),
-        bsp_reference_index: -1,
-        import_checksum: 0,
-        mesh_count: cluster_count as u32,
-        stored_probes: Vec::new(),
-        flags: Vec::new(),
-        compression_scalars: Vec::new(),
-        floating_shadow: None,
-        halo4_counts: None,
-        compression_info_count: 0,
-        material_bitmaps: materials.iter().map(|m| m.bitmap).collect(),
-        triangle_mapping: Vec::new(),
-    };
-    let geometry = LevelGeometry { source: GeometrySource::Structure, meshes };
-    Ok((model, geometry, lightmap, stats))
+        has_render_geometry: data.meshes.iter().any(|mesh| mesh.part_count > 0),
+        meshes: data.meshes.clone(),
+        own: StructureOwn::Halo1(Halo1Structure {
+            visibility: Arc::clone(&data.visibility),
+            receivers: Arc::default(),
+            lightmap: root.reference("lightmap bitmaps").map(owned),
+            _drawn: drawn,
+        }),
+        clusters,
+        ..StructureBspModel::empty(GAME, 0)
+    })
 }
 
 /// Whether a triangle's bounds meet the sphere at `center` of `radius`.

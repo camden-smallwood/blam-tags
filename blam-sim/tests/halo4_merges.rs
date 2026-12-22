@@ -11,23 +11,27 @@
 use std::path::{Path, PathBuf};
 
 use blam_sim::objects::object_placement::ObjectType;
-use blam_sim::physics::collision_bsp::CollisionBspModel;
-use blam_sim::scenario::scenario::{ObjectIdSource, scenario_load};
-use blam_sim::scenario::scenario_lightmap::lightmap_bsp_validity;
-use blam_tags::math::matrix_math::quaternion_to_euler_angles;
-use blam_tags::math::matrix_math::rotation_to_angles;
-use blam_tags::math::matrix_math::quaternion_basis;
-use blam_sim::structures::structure_instance_groups_halo4::{InstanceGroups, structure_instance_groups_build_halo4, structure_instance_groups_read_halo4};
-use blam_sim::structures::structure_prefabs_halo4::{PrefabReferenceOutcome, structure_bsp_prefab_merge_halo4};
-use blam_sim::structures::structures::structure_bsp_read;
-use blam_sim::tag_files::BackendTags;
+use blam_sim::scenario::scenario::{ObjectIdSource, ScenarioModel};
+use blam_sim::scenario::scenario_constants::PlacementSlot;
+use blam_sim::scenario::scenario_lightmap::{LightmapBsp, lightmap_bsp_validity};
+use blam_sim::structures::structure_instance_groups_halo4::{InstanceGroups, structure_instance_groups_build_halo4};
+use blam_sim::structures::structure_prefabs_halo4::{PrefabReferenceOutcome, structure_prefab_merge_halo4};
+use blam_sim::structures::structures::StructureBspModel;
+use blam_sim::tag_files::{TagKit, TagLoadError};
 use blam_tags::game::GameId;
 use blam_tags::math::RealQuaternion;
+use blam_tags::math::matrix_math::quaternion_basis;
+use blam_tags::math::matrix_math::quaternion_to_euler_angles;
+use blam_tags::math::matrix_math::rotation_to_angles;
+use blam_tags::tag_file_backends::TagSource;
 use blam_tags::test_kits::{definitions_root, kit_tags};
 
-fn kit() -> Option<(BackendTags, PathBuf)> {
-    let tags = kit_tags("BLAM_TEST_H4EK")?;
-    Some((BackendTags::kit_folder(GameId::Halo4, tags.clone(), definitions_root()), tags))
+/// The kit, and its `tags` folder.
+fn kit() -> Option<(TagKit, PathBuf)> {
+    let root = kit_tags("BLAM_TEST_H4EK")?;
+    let definitions_root = definitions_root();
+    let source = TagSource::LooseFolder { root: root.clone(), game: Some(GameId::Halo4), definitions_root: definitions_root.clone() };
+    Some((TagKit::of_source(&source, &definitions_root), root))
 }
 
 /// Every level BSP of the kit as a tag path (`\`, no extension): every
@@ -93,12 +97,16 @@ fn groups_agree(a: &InstanceGroups, b: &InstanceGroups, tol: f32) -> Result<f32,
     Ok(worst)
 }
 
+fn grouped_instances(groups: &InstanceGroups) -> usize {
+    groups.groups.iter().map(|group| group.instances.len()).sum()
+}
+
 /// The prefab merge against the lightmap records, and the group rebuild
 /// against the stored groups of prefab-free BSPs, over every level BSP.
 #[test]
 fn halo4_level_bsps_merge_prefabs_and_rebuild_instance_groups() {
-    let Some((k, tags)) = kit() else { return };
-    let bsps = level_bsps(&tags);
+    let Some((kit, folder)) = kit() else { return };
+    let bsps = level_bsps(&folder);
     eprintln!("{} level bsps", bsps.len());
 
     let (mut merged_bsps, mut merged_match, mut instances, mut instances_match) = (0, 0, 0usize, 0usize);
@@ -110,46 +118,52 @@ fn halo4_level_bsps_merge_prefabs_and_rebuild_instance_groups() {
     let mut shuffled_disagreed = false;
     let mut worst_sphere = 0f32;
     let mut dangling = 0usize;
+    let mut cinema_only = Vec::new();
 
     for path in &bsps {
-        let Ok(tag) = k.read_tag("scenario_structure_bsp", path) else { continue };
-        let Ok(mut model) = structure_bsp_read(&tag, GameId::Halo4) else {
-            merge_failures.push(format!("{path}: structure did not read"));
+        // A job for each BSP: its prefabs' tags go with it.
+        let tags = kit.tags();
+        let unmerged = match tags.runtime::<StructureBspModel>(("scenario_structure_bsp", path.as_str()), &()) {
+            Ok(structure) => structure,
+            Err(error @ TagLoadError::NotUsable { .. }) => {
+                merge_failures.push(error.to_string());
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let Some((mut model, merge)) = structure_prefab_merge_halo4(&tags, &unmerged, &unmerged.parts.collision) else {
+            merge_failures.push(format!("{path}: no prefab merge for Halo 4"));
             continue;
         };
-        let unmerged = model.clone();
-        let collision = CollisionBspModel::from_structure_bsp(tag.root(), GameId::Halo4).ok();
-        let merge = structure_bsp_prefab_merge_halo4(&k, &tag, &mut model, collision.as_ref());
         if !merge.ran {
             continue;
         }
+        let missing = InstanceGroups::default();
+        let stored = unmerged.instance_groups.as_deref().unwrap_or(&missing);
         dangling += merge.references.iter().filter(|r| matches!(r.outcome, PrefabReferenceOutcome::NoPrefab | PrefabReferenceOutcome::NoBsp)).count();
-        let lbsp = k.read_tag("scenario_lightmap_bsp_data", path).ok();
+        cinema_only.extend(model.instances.iter().filter(|i| i.flags.cinema_only).map(|i| format!("{path}: {}", i.name)));
 
         if merge.own.external_references > 0 {
             // The merged instances against the lightmap's records.
-            let Some(lbsp) = lbsp else { continue };
+            let lbsp = ("scenario_lightmap_bsp_data", path.as_str());
+            let (Ok(tag), Ok(lbsp)) = (tags.raw(lbsp), tags.runtime::<LightmapBsp>(lbsp, &())) else { continue };
             merged_bsps += 1;
-            let root = lbsp.root();
-            let records: Vec<(i128, [f32; 3])> = root
-                .field_path("instances")
-                .and_then(|f| f.as_block())
-                .map(|b| {
-                    b.iter()
-                        .map(|r| {
-                            let p = r.read_point3d("instance world-space position");
-                            (r.read_int_any("mesh index").unwrap_or(-1), [p.x, p.y, p.z])
-                        })
-                        .collect()
+            let records: Vec<(i64, [f32; 3])> = tag
+                .root()
+                .elements("instances")
+                .iter()
+                .map(|r| {
+                    let p = r.read_point3d("instance world-space position");
+                    (r.int_or("mesh index", -1), [p.x, p.y, p.z])
                 })
-                .unwrap_or_default();
+                .collect();
             let mut ok = records.len() == model.instances.len();
             let mut first_bad = None;
             for (i, (inst, (mesh, at))) in model.instances.iter().zip(&records).enumerate() {
                 instances += 1;
                 let c = inst.world_sphere_center;
                 let near = (c.x - at[0]).abs() <= 1e-3 && (c.y - at[1]).abs() <= 1e-3 && (c.z - at[2]).abs() <= 1e-3;
-                let same_mesh = inst.mesh.map(i128::from) == Some(*mesh);
+                let same_mesh = inst.mesh.map(i64::from) == Some(*mesh);
                 if near && same_mesh {
                     instances_match += 1;
                 } else {
@@ -183,16 +197,14 @@ fn halo4_level_bsps_merge_prefabs_and_rebuild_instance_groups() {
             // The stored groups are stale once prefabs merge: they name none
             // of the prefab instances.
             let rebuilt = structure_instance_groups_build_halo4(&mut model, &merge);
-            let stored = structure_instance_groups_read_halo4(&tag);
-            if rebuilt.grouped_instances() > stored.grouped_instances() {
+            if grouped_instances(&rebuilt) > grouped_instances(stored) {
                 stale_seen = true;
             }
         } else {
             // A prefab-free BSP: the rebuild must give the stored groups back.
             free_bsps += 1;
             let rebuilt = structure_instance_groups_build_halo4(&mut model, &merge);
-            let stored = structure_instance_groups_read_halo4(&tag);
-            match groups_agree(&rebuilt, &stored, 1e-3) {
+            match groups_agree(&rebuilt, stored, 1e-3) {
                 Ok(w) => {
                     free_match += 1;
                     worst_sphere = worst_sphere.max(w);
@@ -203,12 +215,12 @@ fn halo4_level_bsps_merge_prefabs_and_rebuild_instance_groups() {
             // sphere centres; the rebuild must change.
             if !shuffled_disagreed && rebuilt.groups.len() >= 2 {
                 let (a, b) = (rebuilt.groups[0].instances[0] as usize, rebuilt.groups[rebuilt.groups.len() - 1].instances[0] as usize);
-                let mut shuffled = unmerged;
+                let mut shuffled = StructureBspModel::clone(&unmerged);
                 let ca = shuffled.instances[a].world_sphere_center;
                 shuffled.instances[a].world_sphere_center = shuffled.instances[b].world_sphere_center;
                 shuffled.instances[b].world_sphere_center = ca;
                 let regrouped = structure_instance_groups_build_halo4(&mut shuffled, &merge);
-                if groups_agree(&regrouped, &stored, 1e-3).is_err() {
+                if groups_agree(&regrouped, stored, 1e-3).is_err() {
                     shuffled_disagreed = true;
                 }
             }
@@ -221,6 +233,7 @@ fn halo4_level_bsps_merge_prefabs_and_rebuild_instance_groups() {
     );
     eprintln!("lightmap validity: {valid_before} valid before the merge; {valid_after} of {checksum_ok} with a matching checksum valid after");
     eprintln!("instance groups: {free_match} of {free_bsps} prefab-free bsps rebuild their stored groups; worst sphere difference {worst_sphere:e}");
+    eprintln!("cinema only: {cinema_only:?}");
     for f in merge_failures.iter().chain(&free_failures).take(20) {
         eprintln!("  {f}");
     }
@@ -230,37 +243,41 @@ fn halo4_level_bsps_merge_prefabs_and_rebuild_instance_groups() {
     assert_eq!(valid_before, 0, "a lightmap valid before its prefabs merged");
     assert!(stale_seen, "no BSP's stored groups were stale after the merge");
     assert!(shuffled_disagreed, "swapping two instances' spheres left the groups as stored");
+    // The one piece of the kit that only a cinematic shows gets the flag from
+    // its reference.
+    assert!(cinema_only.iter().any(|piece| piece.contains("infinity_unsc_terminal_0021")), "a prefab's piece lost `cinema only`");
 }
 
 /// m80's structure objects, markers and cones reach the scenario
-/// (`scenario_load` runs the merge for Halo 4).
+/// (`ScenarioModel::load` runs the merge for Halo 4).
 #[test]
 fn halo4_structure_meta_merges_objects_markers_and_cones() {
-    let Some((k, _)) = kit() else { return };
+    let Some((kit, _)) = kit() else { return };
+    let tags = kit.tags();
     let path = "environments\\solo\\m80_delta\\m80_delta";
-    let mut m = scenario_load(&k, path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
-    let merge = m.structure_meta.take().expect("Halo 4 scenario_load runs the structure_meta merge");
+    let m = ScenarioModel::load(&tags, path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let merge = m.structure_meta.as_deref().expect("a Halo 4 scenario has its structure_meta merge");
     let door = "door_airlock_one_enter_maya";
     // The disagreeing case: the loose tags themselves (every placement the
     // merge did not add) hold no structure placement and do not place the
     // door.
-    let loose: Vec<usize> = (0..m.placements.len()).filter(|&i| m.placements[i].id_source != Some(ObjectIdSource::Structure)).collect();
-    assert_eq!(m.placements.len() - loose.len(), merge.placements_added, "structure placements not from the merge");
+    let loose: Vec<PlacementSlot> =
+        m.placements.living().filter(|(_, p)| p.id_source != Some(ObjectIdSource::Structure)).map(|(slot, _)| slot).collect();
+    assert_eq!(m.placements.living_count() - loose.len(), merge.placements_added, "structure placements not from the merge");
     assert!(
-        !loose.iter().any(|&i| m.placements[i].name.is_some_and(|n| m.object_names[n as usize].name == door)),
+        !loose.iter().any(|&slot| m.placements[slot].name.is_some_and(|n| m.object_names[usize::from(n)].name == door)),
         "{door} placed by the loose tags"
     );
     let flags_before = m.cutscene_flags.len() - merge.flags_added;
 
     // What the smet tags hold, read directly.
     let (mut objects, mut markers, mut cones) = (0usize, 0usize, 0usize);
-    for b in &m.bsps {
-        let Some(r) = &b.structure_metadata else { continue };
-        let Ok(t) = k.read_reference(r) else { continue };
-        let len = |n: &str| t.root().field_path(n).and_then(|f| f.as_block()).map_or(0, |x| x.len());
-        objects += len("Objects");
-        markers += len("Effects markers");
-        cones += len("Light Cones");
+    for metadata in m.bsps.iter().filter_map(|bsp| bsp.structure_metadata.as_ref()) {
+        let Ok(tag) = tags.raw(metadata) else { continue };
+        let root = tag.root();
+        objects += root.elements("Objects").len();
+        markers += root.elements("Effects markers").len();
+        cones += root.elements("Light Cones").len();
     }
 
     eprintln!(
@@ -286,15 +303,16 @@ fn halo4_structure_meta_merges_objects_markers_and_cones() {
 
     // The placements stay in creation order, and every name points back.
     let order = ObjectType::creation_order(m.game);
-    let ranks: Vec<usize> = m.placements.iter().map(|p| order.iter().position(|&o| o == p.kind).unwrap_or(order.len())).collect();
+    let ranks: Vec<usize> = m.placements.living().map(|(_, p)| order.iter().position(|&o| o == p.kind).unwrap_or(order.len())).collect();
     assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "placements out of creation order");
-    for (i, p) in m.placements.iter().enumerate() {
+    for (slot, p) in m.placements.living() {
         if let Some(n) = p.name {
-            assert_eq!(m.object_names[n as usize].placement, Some(i as u32), "name {} of placement {i}", m.object_names[n as usize].name);
+            let name = &m.object_names[usize::from(n)];
+            assert_eq!(name.placement, Some(slot.0), "name {} of {slot:?}", name.name);
         }
     }
     let named = m.object_names.iter().find(|n| n.name == door).unwrap_or_else(|| panic!("{door} not named"));
-    let p = &m.placements[named.placement.expect("the door's placement") as usize];
+    let p = &m.placements[PlacementSlot(named.placement.expect("the door's placement"))];
     assert_eq!(p.kind, ObjectType::Machine);
     assert_eq!(p.id_source, Some(ObjectIdSource::Structure));
     let airlock = m.bsps.iter().position(|b| b.structure.as_ref().is_some_and(|r| r.path.ends_with("12_airlock_one")));

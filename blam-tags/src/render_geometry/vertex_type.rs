@@ -24,6 +24,21 @@
 // lacked options the other had).
 pub use crate::render_model::{MeshVertexType, PrtVertexType as MeshPrtVertexType};
 
+use super::render_geometry::Transfer;
+use crate::render_model::PrtVertexType;
+
+impl Transfer {
+    /// `None`: the mesh has no transfer data.
+    pub fn of(prt: PrtVertexType) -> Option<Self> {
+        match prt {
+            PrtVertexType::None => None,
+            PrtVertexType::Ambient => Some(Self::Ambient),
+            PrtVertexType::Linear => Some(Self::Linear),
+            PrtVertexType::Quadratic => Some(Self::Quadratic),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

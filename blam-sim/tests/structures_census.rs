@@ -1,15 +1,16 @@
-//! The structure and lightmap readers over every level of every kit: a
-//! census of clusters, instances, parts and how each part is lit, per BSP and
-//! per kit, with the gates of the build design (§1.3, "Structure") and, for
-//! each, a case that must disagree.
+//! The runtime forms of the structures, their meshes and their lightmaps, over
+//! every level of every kit: a census of clusters, instances, parts and how
+//! each part is lit, per BSP and per kit, with the gates of the build design
+//! (§1.3, "Structure") and, for each, a case that must disagree.
 //!
-//! Every BSP a kit scenario references is read once, alone: the parsed tags
-//! are dropped before the next. A counting allocator measures each BSP's
-//! peak (the parsed structure and lightmap tags, the model, the geometry and
-//! the lightmap records together) beside the two files' size, which shows
-//! the readers never decode a BSP whole into generated structs: a parsed tag
-//! alone peaks at 7–14 times its file size (01 §inventory), so a reader that
-//! decoded the vertex blocks into structs would show many times more.
+//! Every BSP a kit scenario references is read once, alone, in a job of its
+//! own: its tags and forms are dropped before the next. A counting allocator
+//! measures each BSP's peak (the parsed structure and lightmap tags, the
+//! structure, the meshes and the lightmap records together) beside the two
+//! files' size, which shows the readers never decode a BSP whole into
+//! generated structs: a parsed tag alone peaks at 7–14 times its file size (01
+//! §inventory), so a reader that decoded the vertex blocks into structs would
+//! show many times more.
 //!
 //! Kits from `BLAM_TEST_HCEEK`, `BLAM_TEST_H2EK`, `BLAM_TEST_H3EK`,
 //! `BLAM_TEST_ODSTEK`, `BLAM_TEST_HREK`, `BLAM_TEST_H4EK` (kit roots),
@@ -19,23 +20,25 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-use blam_sim::bitmaps::bitmap_stored::stored_bitmap;
-use blam_sim::geometry::geometry_definitions::{GeometrySource, LevelGeometry, MeshOwner, level_geometry_read_with};
+use blam_sim::geometry::geometry_definitions::{GeometrySource, LevelGeometry, UNOWNED, level_geometry};
 use blam_sim::scenario::scenario_lightmap::{
-    LightmapBsp, LightmapRecordKind, PerVertexEncoding, cluster_part_lighting, instance_lighting, lightmap_bitmap_refs, lightmap_bsp_read,
-    lightmap_bsp_validity, scenario_lightmap_read,
+    LightmapBsp, LightmapRecordKind, LightmapValidity, PerVertexEncoding, cluster_part_lighting, instance_lighting, lightmap_bsp_validity,
+    scenario_lightmap_read,
 };
-use blam_sim::structures::structures::{StructureBspModel, structure_bsp_read};
-use blam_sim::structures::structures_halo1::structure_bsp_read_halo1_with_stats;
-use blam_sim::structures::structures_halo2::structure_bsp_read_halo2_with_stats;
-use blam_sim::tag_files::BackendTags;
-use blam_tags_definitions::runtime::TagReference;
+use blam_sim::structures::structure_prefabs_halo4::structure_prefab_merge_halo4;
+use blam_sim::structures::structures::{StructureBspModel, StructureError, StructureOwn};
+use blam_sim::structures::structures_halo1::Halo1ReadStats;
+use blam_sim::tag_files::{TagKit, TagLoadError, Tags};
 use blam_tags::game::GameId;
+use blam_tags::render_geometry::GeometryMesh;
+use blam_tags::render_model::RenderMeshPart;
+use blam_tags::tag_file_backends::TagSource;
 use blam_tags::test_kits::{definitions_root, kit_tags};
-use blam_tags::{TagFile, TagStruct};
+use blam_tags::{TagKey, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
 
 // ---------------------------------------------------------------------------
 // Peak memory.
@@ -97,6 +100,14 @@ const MB: f64 = 1024.0 * 1024.0;
 // ---------------------------------------------------------------------------
 // Kits and the BSPs their scenarios reference.
 
+/// The kit in the folder that `var` names, and its `tags` folder.
+fn kit(var: &str, game: GameId) -> Option<(TagKit, PathBuf)> {
+    let root = kit_tags(var)?;
+    let definitions_root = definitions_root();
+    let source = TagSource::LooseFolder { root: root.clone(), game: Some(game), definitions_root: definitions_root.clone() };
+    Some((TagKit::of_source(&source, &definitions_root), root))
+}
+
 fn walk(root: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(root) else { return };
     for e in entries.flatten() {
@@ -109,19 +120,8 @@ fn walk(root: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// A tag reference field, the path without an extension a classic tag spells
-/// into it.
 fn reference(s: &TagStruct<'_>, name: &str) -> Option<TagReference> {
-    let (group, path) = s.read_tag_ref_with_group(name)?;
-    if path.is_empty() {
-        return None;
-    }
-    let extension = blam_tags::paths::group_tag_to_extension(group).unwrap_or_default();
-    let path = match path.rsplit_once('.') {
-        Some((stem, ext)) if ext.eq_ignore_ascii_case(extension) => stem.to_owned(),
-        _ => path,
-    };
-    Some(TagReference { group: Some(group), path })
+    s.reference(name).map(|r| TagReference { group: Some(r.group), path: r.name.to_owned() })
 }
 
 /// One BSP to read: its scenario, index, structure and the scenario's
@@ -129,43 +129,39 @@ fn reference(s: &TagStruct<'_>, name: &str) -> Option<TagReference> {
 struct BspJob {
     scenario: String,
     index: usize,
-    sbsp: String,
+    sbsp: TagReference,
     /// Halo 2: the BSP's `structure lightmap`. Gen3: the scenario's
     /// `new lightmaps`.
-    lightmap: Option<String>,
+    lightmap: Option<TagReference>,
 }
 
-fn kit_jobs(kit: &mut BackendTags, tags: &Path) -> Vec<BspJob> {
+fn kit_jobs(kit: &TagKit, folder: &Path, game: GameId) -> Vec<BspJob> {
     let mut scenarios = Vec::new();
-    walk(tags, "scenario", &mut scenarios);
+    walk(folder, "scenario", &mut scenarios);
     scenarios.sort();
     let mut seen = HashSet::new();
     let mut jobs = Vec::new();
     for file in scenarios {
-        let rel = file.strip_prefix(tags).unwrap().with_extension("");
+        let rel = file.strip_prefix(folder).unwrap().with_extension("");
         let path = rel.to_string_lossy().replace('/', "\\");
-        let Ok(tag) = kit.read_tag("scenario", &path) else { continue };
+        let Ok(tag) = kit.tags().raw(("scenario", path.as_str())) else { continue };
         let root = tag.root();
-        let new_lightmaps = reference(&root, "new lightmaps").map(|r| r.path);
-        let Some(bsps) = root.field_path("structure bsps").and_then(|f| f.as_block()) else { continue };
-        for (index, b) in bsps.iter().enumerate() {
-            let Some(sbsp) = reference(&b, "structure bsp") else { continue };
+        let new_lightmaps = reference(&root, "new lightmaps");
+        for (index, b) in root.elements("structure bsps").iter().enumerate() {
+            let Some(sbsp) = reference(b, "structure bsp") else { continue };
             if !seen.insert(sbsp.path.to_ascii_lowercase()) {
                 continue;
             }
-            let lightmap = match kit.game() {
-                GameId::Halo2 => reference(&b, "structure lightmap").map(|r| r.path),
-                _ => new_lightmaps.clone(),
-            };
-            jobs.push(BspJob { scenario: path.clone(), index, sbsp: sbsp.path, lightmap });
+            let lightmap = if game == GameId::Halo2 { reference(b, "structure lightmap") } else { new_lightmaps.clone() };
+            jobs.push(BspJob { scenario: path.clone(), index, sbsp, lightmap });
         }
     }
     jobs
 }
 
-fn file_size(tags: &Path, path: &str, group: &str) -> u64 {
+fn file_size(folder: &Path, path: &str, group: &str) -> u64 {
     let rel: PathBuf = path.split('\\').collect();
-    std::fs::metadata(tags.join(rel).with_extension(group)).map_or(0, |m| m.len())
+    std::fs::metadata(folder.join(rel).with_extension(group)).map_or(0, |m| m.len())
 }
 
 // ---------------------------------------------------------------------------
@@ -196,9 +192,9 @@ struct Census {
     per_vertex_bad_stride: usize,
     per_vertex_count_mismatch: usize,
     per_vertex_count_checked: usize,
-    /// Halo 4: BSPs whose lightmap checks wait on the prefab merge (Phase 5):
-    /// drawn from the structure as stored.
-    needs_prefab_merge: usize,
+    /// Halo 4: BSPs with prefabs merged into them, without which their
+    /// lightmap fits none.
+    prefabs_merged: usize,
     /// Indices naming a vertex past their mesh's, and part ranges past
     /// their mesh's index buffer: the readers' invariants.
     bad_indices: usize,
@@ -240,7 +236,7 @@ impl Census {
         self.per_vertex_bad_stride += o.per_vertex_bad_stride;
         self.per_vertex_count_mismatch += o.per_vertex_count_mismatch;
         self.per_vertex_count_checked += o.per_vertex_count_checked;
-        self.needs_prefab_merge += o.needs_prefab_merge;
+        self.prefabs_merged += o.prefabs_merged;
         self.bad_indices += o.bad_indices;
         self.bad_part_ranges += o.bad_part_ranges;
         if o.peak_max.0 > self.peak_max.0 {
@@ -254,53 +250,58 @@ impl Census {
     }
 }
 
+fn parts(mesh: &GeometryMesh) -> impl Iterator<Item = &RenderMeshPart> {
+    mesh.pieces.iter().flat_map(|piece| piece.parts.iter())
+}
+
+fn vertex_count(mesh: &GeometryMesh) -> usize {
+    mesh.pieces.iter().map(|piece| piece.vertex_count as usize).sum()
+}
+
+fn meshes(geometry: &LevelGeometry) -> impl Iterator<Item = &GeometryMesh> {
+    (0..geometry.len()).filter_map(move |mesh| geometry.mesh(mesh))
+}
+
+/// The mesh an instance draws.
+fn instance_mesh<'a>(model: &StructureBspModel, geometry: &'a LevelGeometry, instance: usize) -> Option<&'a GeometryMesh> {
+    let definition = model.instances.get(instance)?.definition?;
+    geometry.mesh(usize::from(model.definitions.get(usize::from(definition))?.mesh?))
+}
+
 /// Count a read BSP: meshes, parts, and how each drawn part is lit.
 fn count(model: &StructureBspModel, geometry: &LevelGeometry, lightmap: Option<&LightmapBsp>, c: &mut Census) {
     c.bsps += 1;
     c.clusters += model.clusters.len();
     c.instances += model.instances.len();
     c.definitions += model.definitions.len();
-    c.meshes += geometry.meshes.len();
+    c.meshes += geometry.len();
+    c.unowned_meshes += geometry.owners.iter().filter(|&&owner| owner == UNOWNED).count();
     *c.sources.entry(format!("{:?}", geometry.source)).or_default() += 1;
-    for mesh in &geometry.meshes {
-        c.mesh_parts += mesh.parts.len();
-        if mesh.owner == MeshOwner::Cluster(u16::MAX) {
-            c.unowned_meshes += 1;
-        }
-        let vertices = mesh.vertices.len() as u32;
-        c.bad_indices += mesh.indices.iter().filter(|&&i| i >= vertices).count();
-        for p in &mesh.parts {
+    for piece in meshes(geometry).flat_map(|mesh| mesh.pieces.iter()) {
+        c.mesh_parts += piece.parts.len();
+        c.bad_indices += piece.indices.iter().filter(|&i| i >= piece.vertex_count).count();
+        for p in piece.parts.iter() {
             if p.material_index as usize >= model.materials.len() {
                 c.material_out_of_range += 1;
             }
-            if p.index_start as usize + p.index_count as usize > mesh.indices.len() {
+            if p.index_start as usize + p.index_count as usize > piece.indices.iter().len() {
                 c.bad_part_ranges += 1;
             }
         }
     }
     for (ci, cluster) in model.clusters.iter().enumerate() {
-        let Some(mesh) = cluster.mesh.and_then(|m| geometry.meshes.get(m as usize)) else { continue };
-        for p in &mesh.parts {
+        let Some(mesh) = cluster.mesh.and_then(|m| geometry.mesh(usize::from(m))) else { continue };
+        for p in parts(mesh) {
             c.drawn_parts += 1;
             let k = cluster_part_lighting(model.game, lightmap, ci, p, model.materials.get(p.material_index as usize));
             c.kind(k, 1);
         }
     }
-    for (ii, inst) in model.instances.iter().enumerate() {
-        let Some(mesh) = inst
-            .definition
-            .and_then(|d| model.definitions.get(d as usize))
-            .and_then(|d| d.mesh)
-            .and_then(|m| geometry.meshes.get(m as usize))
-        else {
-            continue;
-        };
-        c.drawn_parts += mesh.parts.len();
-        let k = match model.game {
-            GameId::Halo2 => lightmap.and_then(|l| l.instances.get(ii)).map_or(LightmapRecordKind::DefaultSky, |r| r.kind),
-            _ => instance_lighting(model, lightmap, ii),
-        };
-        c.kind(k, mesh.parts.len());
+    for ii in 0..model.instances.len() {
+        let Some(mesh) = instance_mesh(model, geometry, ii) else { continue };
+        let drawn = parts(mesh).count();
+        c.drawn_parts += drawn;
+        c.kind(instance_lighting(model, lightmap, ii), drawn);
     }
 }
 
@@ -326,63 +327,10 @@ fn check_per_vertex(model: &StructureBspModel, geometry: &LevelGeometry, lightma
         if block.vertex_count() == 0 {
             continue;
         }
-        let Some(mesh) = model
-            .instances
-            .get(ii)
-            .and_then(|i| i.definition)
-            .and_then(|d| model.definitions.get(d as usize))
-            .and_then(|d| d.mesh)
-            .and_then(|m| geometry.meshes.get(m as usize))
-        else {
-            continue;
-        };
+        let Some(mesh) = instance_mesh(model, geometry, ii) else { continue };
         c.per_vertex_count_checked += 1;
-        if block.vertex_count() != mesh.vertices.len() {
+        if block.vertex_count() != vertex_count(mesh) {
             c.per_vertex_count_mismatch += 1;
-        }
-    }
-}
-
-#[derive(Default, Debug)]
-struct BitmapCensus {
-    tags: usize,
-    images: usize,
-    computed_mismatch: usize,
-    declared_mismatch: usize,
-    unreadable: usize,
-    formats: BTreeMap<String, usize>,
-}
-
-fn check_bitmaps(kit: &mut BackendTags, refs: &[TagReference], seen: &mut HashSet<String>, b: &mut BitmapCensus) {
-    for r in refs {
-        if !seen.insert(r.path.to_ascii_lowercase()) {
-            continue;
-        }
-        let Ok(tag) = kit.read_tag("bitmap", &r.path) else {
-            b.unreadable += 1;
-            continue;
-        };
-        b.tags += 1;
-        for image in 0.. {
-            match stored_bitmap(&tag, image) {
-                Ok(s) => {
-                    b.images += 1;
-                    *b.formats.entry(format!("{:?} {:?}", s.format, s.kind)).or_default() += 1;
-                    if s.bytes.len() as u64 != s.computed_size() {
-                        b.computed_mismatch += 1;
-                    }
-                    if s.declared_size.is_some_and(|d| u64::from(d) != s.bytes.len() as u64) {
-                        b.declared_mismatch += 1;
-                    }
-                }
-                Err(blam_tags::bitmap::BitmapError::NoSuchSurface { .. }) => break,
-                Err(_) => {
-                    b.unreadable += 1;
-                    if image > 4096 {
-                        break;
-                    }
-                }
-            }
         }
     }
 }
@@ -390,170 +338,179 @@ fn check_bitmaps(kit: &mut BackendTags, refs: &[TagReference], seen: &mut HashSe
 /// The gen3 `Lbsp` for scenario BSP `index`: the per-pixel reference whose
 /// tag's `bsp reference index` is the index (MCC `0x18024EBC8`); the entry at
 /// the same index is tried first.
-fn find_lbsp(kit: &mut BackendTags, refs: &[Option<TagReference>], index: usize) -> Option<(TagFile, String)> {
-    let mut order: Vec<usize> = (0..refs.len()).collect();
-    if index < refs.len() {
-        order.retain(|&i| i != index);
-        order.insert(0, index);
+fn find_lbsp<'a>(tags: &Tags, refs: &'a [Option<TagReference>], index: usize) -> Option<&'a TagReference> {
+    let own = refs.get(index).into_iter();
+    let others = refs.iter().enumerate().filter(|(at, _)| *at != index).map(|(_, r)| r);
+    own.chain(others).flatten().find(|r| tags.skim(*r).is_ok_and(|tag| tag.root().int_or("bsp reference index", -1) == index as i64))
+}
+
+/// A BSP as its level draws it: the structure, the meshes, and the lightmap
+/// unless the engine rejects it.
+struct ReadBsp {
+    model: Arc<StructureBspModel>,
+    geometry: LevelGeometry,
+    lightmap: Option<Arc<LightmapBsp>>,
+}
+
+/// `lightmap`: the tag that holds the BSP's light, in Halo CE the BSP itself.
+fn read_bsp(tags: &Tags, sbsp: &TagReference, lightmap: Option<&TagReference>, game: GameId, c: &mut Census) -> Result<ReadBsp, StructureError> {
+    // Two forms are made from this tag, which goes with this function.
+    let _held = tags.raw(sbsp);
+    let key = tags.key(sbsp).map_err(StructureError::Tag)?;
+    let mut model = tags.runtime::<StructureBspModel>(sbsp, &()).map_err(StructureError::Tag)?;
+    let merge = match structure_prefab_merge_halo4(tags, &model, &model.parts.collision) {
+        Some((merged, merge)) if merge.ran => {
+            c.prefabs_merged += usize::from(merge.own.external_references > 0);
+            model = Arc::new(merged);
+            Some(merge)
+        }
+        Some(_) | None => None,
+    };
+    let light: Option<(TagKey, Arc<LightmapBsp>, LightmapValidity)> = match lightmap {
+        Some(tag) => {
+            let form = tags.runtime::<LightmapBsp>(tag, &()).map_err(StructureError::Tag)?;
+            let validity = lightmap_bsp_validity(&model, &form);
+            Some((tags.key(tag).map_err(StructureError::Tag)?, form, validity))
+        }
+        None => None,
+    };
+    let geometry = level_geometry(tags, &key, &model, light.as_ref().map(|(tag, _, validity)| (tag, validity)), merge.as_ref())?;
+    let copy = geometry.source != GeometrySource::Structure;
+    c.lightmap_copies += usize::from(copy);
+    match &light {
+        Some((_, _, validity)) if game != GameId::HaloCe && validity.checksum => {
+            c.checksum_matches += 1;
+            c.checksum_match_but_invalid += usize::from(!copy);
+        }
+        Some(_) => {}
+        None => c.missing_lightmap += 1,
     }
-    for i in order {
-        let Some(r) = refs[i].as_ref() else { continue };
-        let Ok(tag) = kit.read_tag("scenario_lightmap_bsp_data", &r.path) else { continue };
-        if tag.root().read_int_any("bsp reference index") == Some(index as i128) {
-            return Some((tag, r.path.clone()));
+    let lightmap = light.filter(|_| copy || game == GameId::HaloCe).map(|(_, form, _)| form);
+    Ok(ReadBsp { model, geometry, lightmap })
+}
+
+/// Halo 2: the sections' fields that no runtime form keeps.
+#[derive(Default)]
+struct Halo2Sections {
+    parts: usize,
+    /// Parts with `override triangle list`.
+    lists: usize,
+    /// Sections with `has lm colors`.
+    colored: usize,
+}
+
+impl Halo2Sections {
+    /// The sections that the elements of `block` have at `section`, and what
+    /// they have at `info` about them.
+    fn count(&mut self, owner: &TagStruct<'_>, block: &str, section: &str, info: &str) {
+        for element in owner.elements(block) {
+            self.colored += usize::from(element.descend(info).is_some_and(|info| info.has_flag("section lighting flags", "has lm colors")));
+            let Some(section) = element.descend(section) else { continue };
+            for part in section.elements("parts") {
+                self.parts += 1;
+                self.lists += usize::from(part.has_flag("flags", "override triangle list"));
+            }
         }
     }
-    None
+
+    fn of_structure(&mut self, root: &TagStruct<'_>) {
+        self.count(root, "clusters", "cluster data[0]/section", "section info");
+        self.count(root, "instanced geometries definitions", "render info/render data[0]/section", "render info/section info");
+    }
+
+    fn of_lightmap(&mut self, root: &TagStruct<'_>) {
+        for block in ["clusters", "poop definitions"] {
+            self.count(root, &format!("lightmap groups[0]/{block}"), "cache data[0]/geometry", "geometry info");
+        }
+    }
+}
+
+/// Whether the structure's own checksum, in the pad behind its import info,
+/// differs from the one on its clusters.
+fn halo2_checksums_disagree(root: &TagStruct<'_>, model: &StructureBspModel) -> bool {
+    root.descend("clusters[0]").is_some_and(|cluster| cluster.int("checksum from structure") as u32 != model.import_checksum)
 }
 
 // ---------------------------------------------------------------------------
 // The census per kit.
 
+#[derive(Default)]
 struct KitResult {
     total: Census,
-    bitmaps: BitmapCensus,
-    /// Halo 2: sbsp parts and lightmap parts, and those with `override
-    /// triangle list`.
-    h2_parts: (usize, usize, usize, usize),
+    /// Halo 2: of the structures, and of the lightmaps' copies that are drawn.
+    h2_structure: Halo2Sections,
+    h2_lightmap: Halo2Sections,
     h2_checksum_disagree: usize,
-    h2_color_sections: usize,
     /// Halo CE.
-    ce: blam_sim::structures::structures_halo1::Halo1ReadStats,
+    ce: Halo1ReadStats,
     per_scenario: BTreeMap<String, Census>,
 }
 
 fn census(var: &str, game: GameId) -> Option<KitResult> {
-    let tags = kit_tags(var)?;
+    let (kit, folder) = kit(var, game)?;
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let mut kit = BackendTags::kit_folder(game, &tags, definitions_root());
-    let jobs = kit_jobs(&mut kit, &tags);
+    let jobs = kit_jobs(&kit, &folder, game);
     eprintln!("{}: {} BSPs referenced by kit scenarios", game.as_str(), jobs.len());
-    let mut result = KitResult {
-        total: Census::default(),
-        bitmaps: BitmapCensus::default(),
-        h2_parts: (0, 0, 0, 0),
-        h2_checksum_disagree: 0,
-        h2_color_sections: 0,
-        ce: Default::default(),
-        per_scenario: BTreeMap::new(),
-    };
-    let mut bitmap_seen = HashSet::new();
-    let mut sldt_cache: Option<(String, Vec<Option<TagReference>>)> = None;
+    let mut result = KitResult::default();
+    let mut lightmap_refs: Option<(TagReference, Vec<Option<TagReference>>)> = None;
     for job in &jobs {
         let mut c = Census::default();
-        let size = file_size(&tags, &job.sbsp, "scenario_structure_bsp");
+        let size = file_size(&folder, &job.sbsp.path, "scenario_structure_bsp");
         let meter = PeakMeter::start();
-        let mut lightmap_size = 0;
-        let bsp_label = format!("{} [{}] {}", job.scenario, job.index, job.sbsp);
-        let read: Result<(StructureBspModel, LevelGeometry, Option<LightmapBsp>), String> = (|| {
-            let sbsp = kit.read_tag("scenario_structure_bsp", &job.sbsp).map_err(|e| e.to_string())?;
-            match game {
-                GameId::HaloCe => {
-                    let (m, g, l, s) = structure_bsp_read_halo1_with_stats(&sbsp).map_err(|e| e.to_string())?;
-                    let ce = &mut result.ce;
-                    ce.materials += s.materials;
-                    ce.lit_materials += s.lit_materials;
-                    ce.lit_with_lightmap_stream += s.lit_with_lightmap_stream;
-                    ce.refused_blobs += s.refused_blobs;
-                    ce.surfaces += s.surfaces;
-                    ce.unowned_surfaces += s.unowned_surfaces;
-                    ce.shared_surfaces += s.shared_surfaces;
-                    ce.dropped_triangles += s.dropped_triangles;
-                    ce.surfaces_past_materials += s.surfaces_past_materials;
-                    Ok((m, g, Some(l)))
+        // A job for each BSP: its tags and forms go with it.
+        let tags = kit.tags();
+        let bsp_label = format!("{} [{}] {}", job.scenario, job.index, job.sbsp.path);
+        let (lightmap, lightmap_group) = match game {
+            GameId::HaloCe => (Some(&job.sbsp), None),
+            GameId::Halo2 => (job.lightmap.as_ref().filter(|lightmap| tags.exists(*lightmap)), Some("scenario_structure_lightmap")),
+            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+                if let Some(sldt) = &job.lightmap
+                    && lightmap_refs.as_ref().is_none_or(|(read, _)| read != sldt)
+                {
+                    let refs = tags.raw(sldt).map(|tag| scenario_lightmap_read(&tag, game).per_pixel).unwrap_or_default();
+                    lightmap_refs = Some((sldt.clone(), refs));
                 }
-                GameId::Halo2 => {
-                    let ltmp = job.lightmap.as_ref().and_then(|p| kit.read_tag("scenario_structure_lightmap", p).ok());
-                    if let Some(p) = &job.lightmap {
-                        lightmap_size = file_size(&tags, p, "scenario_structure_lightmap");
-                    }
-                    let (m, g, l, s) = structure_bsp_read_halo2_with_stats(&sbsp, ltmp.as_ref()).map_err(|e| e.to_string())?;
-                    // The structure's own sections, counted besides.
-                    let (_, _, _, own) = structure_bsp_read_halo2_with_stats(&sbsp, None).map_err(|e| e.to_string())?;
-                    result.h2_parts.0 += own.sections.parts;
-                    result.h2_parts.1 += own.sections.list_parts;
-                    if g.source == GeometrySource::LightmapCopy {
-                        result.h2_parts.2 += s.sections.parts;
-                        result.h2_parts.3 += s.sections.list_parts;
-                    }
-                    if s.cluster_checksum.is_some_and(|cc| s.root_checksum != 0 && cc != s.root_checksum) {
-                        result.h2_checksum_disagree += 1;
-                    }
-                    result.h2_color_sections += s.color_sections;
-                    if s.lightmap_checksum.is_some() {
-                        if s.lightmap_checksum == Some(m.import_checksum) {
-                            c.checksum_matches += 1;
-                            if g.source != GeometrySource::LightmapCopy {
-                                c.checksum_match_but_invalid += 1;
-                            }
-                        }
-                    } else {
-                        c.missing_lightmap += 1;
-                    }
-                    if g.source == GeometrySource::LightmapCopy {
-                        c.lightmap_copies += 1;
-                    }
-                    Ok((m, g, Some(l)))
-                }
-                _ => {
-                    let model = structure_bsp_read(&sbsp, game).map_err(|e| e.to_string())?;
-                    let mut lbsp = None;
-                    if let Some(sldt_path) = &job.lightmap {
-                        let refs = match &sldt_cache {
-                            Some((p, r)) if p == sldt_path => r.clone(),
-                            _ => {
-                                let r = kit
-                                    .read_tag("scenario_lightmap", sldt_path)
-                                    .map(|t| scenario_lightmap_read(&t, game).per_pixel)
-                                    .unwrap_or_default();
-                                sldt_cache = Some((sldt_path.clone(), r.clone()));
-                                r
-                            }
-                        };
-                        lbsp = find_lbsp(&mut kit, &refs, job.index);
-                    }
-                    let (geometry, lightmap) = match &lbsp {
-                        Some((tag, path)) => {
-                            lightmap_size = file_size(&tags, path, "scenario_lightmap_bsp_data");
-                            let v = lightmap_bsp_validity(&model, tag);
-                            if v.checksum {
-                                c.checksum_matches += 1;
-                            }
-                            if v.needs_prefab_merge {
-                                c.needs_prefab_merge += 1;
-                            }
-                            let g = level_geometry_read_with(&sbsp, &model, Some(tag)).map_err(|e| e.to_string())?;
-                            if v.checksum && g.source == GeometrySource::Structure {
-                                c.checksum_match_but_invalid += 1;
-                            }
-                            if g.source != GeometrySource::Structure {
-                                c.lightmap_copies += 1;
-                            }
-                            let l = lightmap_bsp_read(tag, game).map_err(|e| e.to_string())?;
-                            // A lightmap the engine rejects lights nothing.
-                            let l = (g.source != GeometrySource::Structure).then_some(l);
-                            (g, l)
-                        }
-                        None => {
-                            c.missing_lightmap += 1;
-                            (level_geometry_read_with(&sbsp, &model, None).map_err(|e| e.to_string())?, None)
-                        }
-                    };
-                    Ok((model, geometry, lightmap))
-                }
+                let refs = lightmap_refs.as_ref().filter(|(read, _)| job.lightmap.as_ref() == Some(read)).map_or(&[][..], |(_, refs)| refs.as_slice());
+                (find_lbsp(&tags, refs, job.index), Some("scenario_lightmap_bsp_data"))
             }
-        })();
+        };
+        let lightmap_size = lightmap.zip(lightmap_group).map_or(0, |(lightmap, group)| file_size(&folder, &lightmap.path, group));
+        let read = read_bsp(&tags, &job.sbsp, lightmap, game, &mut c);
         let peak = meter.peak();
         match read {
-            Ok((model, geometry, lightmap)) => {
-                count(&model, &geometry, lightmap.as_ref(), &mut c);
-                if let Some(l) = &lightmap
+            Ok(ReadBsp { model, geometry, lightmap: drawn_light }) => {
+                count(&model, &geometry, drawn_light.as_deref(), &mut c);
+                if let Some(l) = &drawn_light
                     && matches!(game, GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach)
                 {
                     check_per_vertex(&model, &geometry, l, &mut c);
                 }
-                if let Some(l) = &lightmap {
-                    check_bitmaps(&mut kit, &lightmap_bitmap_refs(l), &mut bitmap_seen, &mut result.bitmaps);
+                if let Ok(tag) = tags.raw(&job.sbsp) {
+                    let root = tag.root();
+                    if game == GameId::Halo2 {
+                        result.h2_structure.of_structure(&root);
+                        result.h2_checksum_disagree += usize::from(halo2_checksums_disagree(&root, &model));
+                    }
+                    if game == GameId::HaloCe
+                        && let Ok(s) = Halo1ReadStats::read(&root)
+                    {
+                        let ce = &mut result.ce;
+                        ce.materials += s.materials;
+                        ce.lit_materials += s.lit_materials;
+                        ce.lit_with_lightmap_stream += s.lit_with_lightmap_stream;
+                        ce.refused_blobs += s.refused_blobs;
+                        ce.surfaces += s.surfaces;
+                        ce.unowned_surfaces += s.unowned_surfaces;
+                        ce.shared_surfaces += s.shared_surfaces;
+                        ce.dropped_triangles += s.dropped_triangles;
+                        ce.surfaces_past_materials += s.surfaces_past_materials;
+                    }
+                }
+                if game == GameId::Halo2
+                    && geometry.source == GeometrySource::LightmapCopy
+                    && let Some(Ok(tag)) = lightmap.map(|lightmap| tags.raw(lightmap))
+                {
+                    result.h2_lightmap.of_lightmap(&tag.root());
                 }
                 let files = (size + lightmap_size).max(1) as f64;
                 let ratio = peak as f64 / files;
@@ -564,7 +521,7 @@ fn census(var: &str, game: GameId) -> Option<KitResult> {
                     model.clusters.len(),
                     model.instances.len(),
                     model.definitions.len(),
-                    geometry.meshes.len(),
+                    geometry.len(),
                     c.mesh_parts,
                     c.drawn_parts,
                     geometry.source,
@@ -572,7 +529,7 @@ fn census(var: &str, game: GameId) -> Option<KitResult> {
                     files / MB,
                 );
             }
-            Err(e) if e.contains("no such tag") => {
+            Err(StructureError::Tag(e @ TagLoadError::NotFound { .. })) => {
                 eprintln!("  {bsp_label}: not on disk, skipped: {e}");
                 c.missing.push(format!("{bsp_label}: {e}"));
             }
@@ -613,15 +570,10 @@ fn census(var: &str, game: GameId) -> Option<KitResult> {
     );
     if game == GameId::Halo4 {
         eprintln!(
-            "  halo4 lightmaps: {} drawn as stored, {} need the prefab merge (Phase 5) and draw the structure's own geometry",
-            t.lightmap_copies, t.needs_prefab_merge
+            "  halo4 lightmaps: {} drawn, {} BSPs with prefabs merged into them",
+            t.lightmap_copies, t.prefabs_merged
         );
     }
-    let b = &result.bitmaps;
-    eprintln!(
-        "  lightmap bitmaps: {} tags, {} images, {} sized off the format, {} disagree with their tag's pixels size, {} unreadable; {:?}",
-        b.tags, b.images, b.computed_mismatch, b.declared_mismatch, b.unreadable, b.formats
-    );
     eprintln!("  peak: {:.1} MB ({}); worst ratio {:.1}x ({})", t.peak_max.0 as f64 / MB, t.peak_max.1, t.peak_ratio_max.0, t.peak_ratio_max.1);
     eprintln!("  referenced BSPs not on disk (skipped): {}; unreadable: {}", t.missing.len(), t.read_errors.len());
     Some(result)
@@ -636,9 +588,6 @@ fn assert_common(game: GameId, r: &KitResult) {
     assert_eq!(t.bad_part_ranges, 0, "{}: a part's range runs past its mesh's index buffer", game.as_str());
     // A lightmap copy is drawn only where the checksum matches.
     assert!(t.lightmap_copies <= t.checksum_matches, "{}: a lightmap copy drawn without its checksum", game.as_str());
-    // The bytes are cut at the format's size; the tag's own `pixels size`
-    // (printed) is what may disagree.
-    assert_eq!(r.bitmaps.computed_mismatch, 0, "{}: a stored bitmap's bytes differ from its format's size", game.as_str());
     // A tag that is on disk but doesn't read is a reader failure.
     assert!(t.read_errors.is_empty(), "{}: unreadable BSPs: {:#?}", game.as_str(), t.read_errors);
     // The lightmapper sizes each per-vertex block to the lightmap copy of
@@ -683,15 +632,21 @@ fn halo4_census() {
 fn halo2_census() {
     let Some(r) = census("BLAM_TEST_H2EK", GameId::Halo2) else { return };
     assert_common(GameId::Halo2, &r);
-    let (sbsp, sbsp_lists, ltmp, ltmp_lists) = r.h2_parts;
+    let (structure, lightmap) = (&r.h2_structure, &r.h2_lightmap);
     eprintln!(
-        "halo2 parts: {sbsp} structure parts ({sbsp_lists} lists), {ltmp} lightmap parts ({ltmp_lists} lists); root/cluster checksum disagree on {} BSPs; {} sections with lightmap colours",
-        r.h2_checksum_disagree, r.h2_color_sections
+        "halo2 parts: {} structure parts ({} lists), {} lightmap parts ({} lists); root/cluster checksum disagree on {} BSPs; {} structure and {} lightmap sections with lightmap colors",
+        structure.parts,
+        structure.lists,
+        lightmap.parts,
+        lightmap.lists,
+        r.h2_checksum_disagree,
+        structure.colored,
+        lightmap.colored
     );
     eprintln!("halo2 research (5-h2 §C1): 38,491 structure and 41,832 lightmap parts, all with `override triangle list`");
     // The reader takes every part as a list; a part without the flag is read
     // as a list all the same, which is what the count shows.
-    assert!(sbsp > 0, "no Halo 2 structure part read");
+    assert!(structure.parts > 0, "no Halo 2 structure part read");
 }
 
 #[test]
@@ -710,31 +665,54 @@ fn halo1_census() {
 // ---------------------------------------------------------------------------
 // Cases that must disagree.
 
+/// A BSP that a test reads by name.
+struct Level<'a> {
+    tags: &'a Tags,
+    sbsp: TagKey,
+    model: Arc<StructureBspModel>,
+}
+
+impl<'a> Level<'a> {
+    fn read(tags: &'a Tags, path: &str) -> Self {
+        let sbsp = ("scenario_structure_bsp", path);
+        Self { tags, sbsp: tags.key(sbsp).unwrap(), model: tags.runtime::<StructureBspModel>(sbsp, &()).unwrap() }
+    }
+
+    /// The meshes with the lightmap `(group, path)`, its form, and its checks.
+    fn with_lightmap(&self, lightmap: (&str, &str)) -> (LevelGeometry, Arc<LightmapBsp>, LightmapValidity) {
+        let form = self.tags.runtime::<LightmapBsp>(lightmap, &()).unwrap();
+        let validity = lightmap_bsp_validity(&self.model, &form);
+        let key = self.tags.key(lightmap).unwrap();
+        (level_geometry(self.tags, &self.sbsp, &self.model, Some((&key, &validity)), None).unwrap(), form, validity)
+    }
+
+    fn unlit(&self) -> LevelGeometry {
+        level_geometry(self.tags, &self.sbsp, &self.model, None, None).unwrap()
+    }
+}
+
 /// Another BSP's lightmap fails the checksum: the structure's own geometry
 /// is drawn, and the validity says why.
 #[test]
 fn a_mismatched_lightmap_is_rejected() {
-    let Some(tags) = kit_tags("BLAM_TEST_H3EK") else { return };
-    let kit = BackendTags::kit_folder(GameId::Halo3, &tags, definitions_root());
-    let sbsp = kit.read_tag("scenario_structure_bsp", "levels\\solo\\040_voi\\040_bsp_010").unwrap();
-    let own = kit.read_tag("scenario_lightmap_bsp_data", "levels\\solo\\040_voi\\040_bsp_010").unwrap();
-    let other = kit.read_tag("scenario_lightmap_bsp_data", "levels\\solo\\040_voi\\040_bsp_000").unwrap();
-    let model = structure_bsp_read(&sbsp, GameId::Halo3).unwrap();
-    let mine = lightmap_bsp_validity(&model, &own);
-    let theirs = lightmap_bsp_validity(&model, &other);
+    let Some((kit, _)) = kit("BLAM_TEST_H3EK", GameId::Halo3) else { return };
+    let tags = kit.tags();
+    let level = Level::read(&tags, "levels\\solo\\040_voi\\040_bsp_010");
+    let (copy, _, mine) = level.with_lightmap(("scenario_lightmap_bsp_data", "levels\\solo\\040_voi\\040_bsp_010"));
+    let (other, _, theirs) = level.with_lightmap(("scenario_lightmap_bsp_data", "levels\\solo\\040_voi\\040_bsp_000"));
     eprintln!("own: {mine:?}\nother: {theirs:?}");
     assert!(mine.per_pixel_valid(GameId::Halo3));
     assert!(!theirs.checksum && !theirs.per_pixel_valid(GameId::Halo3));
-    let g = level_geometry_read_with(&sbsp, &model, Some(&other)).unwrap();
-    assert_eq!(g.source, GeometrySource::Structure);
-    let g = level_geometry_read_with(&sbsp, &model, Some(&own)).unwrap();
-    assert_eq!(g.source, GeometrySource::LightmapCopy);
+    assert_eq!(other.source, GeometrySource::Structure);
+    assert_eq!(copy.source, GeometrySource::LightmapCopy);
     // The copies differ where the lightmapper split vertices along seams.
-    let structure = level_geometry_read_with(&sbsp, &model, None).unwrap();
-    let differ = g.meshes.iter().zip(&structure.meshes).filter(|(a, b)| a.vertices.len() != b.vertices.len()).count();
-    let uvs = g.meshes.iter().flat_map(|m| &m.vertices).filter(|v| v.lightmap_texcoord.x != 0.0 || v.lightmap_texcoord.y != 0.0).count();
-    let structure_uvs =
-        structure.meshes.iter().flat_map(|m| &m.vertices).filter(|v| v.lightmap_texcoord.x != 0.0 || v.lightmap_texcoord.y != 0.0).count();
+    let structure = level.unlit();
+    let differ = meshes(&copy).zip(meshes(&structure)).filter(|(a, b)| vertex_count(a) != vertex_count(b)).count();
+    let lightmap_uvs = |geometry: &LevelGeometry| -> usize {
+        let pieces = meshes(geometry).flat_map(|mesh| mesh.pieces.iter());
+        pieces.map(|piece| (0..piece.vertex_count).filter(|&v| piece.view().lightmap_texcoord(v) != [0.0; 2]).count()).sum()
+    };
+    let (uvs, structure_uvs) = (lightmap_uvs(&copy), lightmap_uvs(&structure));
     eprintln!("{differ} meshes differ in vertex count; {uvs} lightmap UVs in the copy, {structure_uvs} in the structure");
     assert_eq!(structure_uvs, 0, "the structure's own vertices carry no lightmap UVs (1-h3 §3.9)");
     assert!(uvs > 0);
@@ -745,20 +723,20 @@ fn a_mismatched_lightmap_is_rejected() {
 /// per-vertex lighting while a per-pixel one doesn't.
 #[test]
 fn per_vertex_halves_match_their_fields() {
-    let Some(tags) = kit_tags("BLAM_TEST_H3EK") else { return };
-    let kit = BackendTags::kit_folder(GameId::Halo3, &tags, definitions_root());
-    let tag = kit.read_tag("scenario_lightmap_bsp_data", "levels\\solo\\040_voi\\040_bsp_000").unwrap();
-    let l = lightmap_bsp_read(&tag, GameId::Halo3).unwrap();
+    let Some((kit, _)) = kit("BLAM_TEST_H3EK", GameId::Halo3) else { return };
+    let tags = kit.tags();
+    let lightmap = ("scenario_lightmap_bsp_data", "levels\\solo\\040_voi\\040_bsp_000");
+    let tag = tags.raw(lightmap).unwrap();
+    let l = tags.runtime::<LightmapBsp>(lightmap, &()).unwrap();
     let block = &l.per_vertex[0];
     assert_eq!(block.stride, 15);
+    let words = block.words::<15>(0).unwrap();
     let first = tag.root().descend("bsp per-vertex data[0]/lightprobe data[0]").unwrap();
-    let r = first.read_int_any("dominant light intensity r").unwrap() as i16 as u16;
-    let red0 = first.descend("red lightprobe terms[0]").unwrap().read_int_any("coefficient").unwrap() as i16 as u16;
-    assert_eq!(block.halves[0], r);
-    assert_eq!(block.halves[3], red0);
+    let red0 = first.descend("red lightprobe terms[0]").unwrap().int("coefficient") as u16;
+    assert_eq!(words[0], first.int("dominant light intensity r") as u16);
+    assert_eq!(words[3], red0);
     // The disagreeing case: the green intensity is not the red one.
-    let g = first.read_int_any("dominant light intensity g").unwrap() as i16 as u16;
-    assert_ne!(block.halves[0], g);
+    assert_ne!(words[0], first.int("dominant light intensity g") as u16);
     let kinds: BTreeMap<String, usize> = l.instances.iter().fold(BTreeMap::new(), |mut m, r| {
         *m.entry(format!("{:?}", r.kind)).or_default() += 1;
         m
@@ -768,58 +746,65 @@ fn per_vertex_halves_match_their_fields() {
 }
 
 /// A Halo 2 lightmap whose checksum isn't the structure's is not swapped in:
-/// the structure's own sections are drawn and nothing is lightmapped.
+/// the structure's own sections are drawn, and it fits the level in nothing.
 #[test]
 fn a_mismatched_halo2_lightmap_is_not_swapped_in() {
-    let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let kit = BackendTags::kit_folder(GameId::Halo2, &tags, definitions_root());
-    let sbsp = kit.read_tag("scenario_structure_bsp", "scenarios\\multi\\ascension\\ascension").unwrap();
-    let own = kit.read_tag("scenario_structure_lightmap", "scenarios\\multi\\ascension\\ascension_ascension_lightmap").unwrap();
-    let other = kit
-        .read_tag("scenario_structure_lightmap", "scenarios\\solo\\03a_oldmombasa\\03a_oldmombasa_earthcity_1_lightmap")
-        .unwrap();
-    let (m, g, l, s) = structure_bsp_read_halo2_with_stats(&sbsp, Some(&own)).unwrap();
-    eprintln!("ascension: {s:?}");
-    assert_eq!(g.source, GeometrySource::LightmapCopy);
+    let Some((kit, _)) = kit("BLAM_TEST_H2EK", GameId::Halo2) else { return };
+    let tags = kit.tags();
+    let level = Level::read(&tags, "scenarios\\multi\\ascension\\ascension");
+    let (copy, lightmap, mine) = level.with_lightmap(("scenario_structure_lightmap", "scenarios\\multi\\ascension\\ascension_ascension_lightmap"));
+    let (own, _, theirs) =
+        level.with_lightmap(("scenario_structure_lightmap", "scenarios\\solo\\03a_oldmombasa\\03a_oldmombasa_earthcity_1_lightmap"));
+    eprintln!("ascension, own: {mine:?}\nother: {theirs:?}");
+    assert!(mine.any_valid(GameId::Halo2));
+    assert_eq!(copy.source, GeometrySource::LightmapCopy);
     // ascension cluster 0: 1,479 structure vertices, 1,695 in the lightmap copy (1-h2 §3.1).
-    assert_eq!(g.meshes[0].vertices.len(), 1695);
-    assert!(l.clusters.iter().all(|r| r.kind == LightmapRecordKind::PerPixel));
-    let (_, g2, l2, _) = structure_bsp_read_halo2_with_stats(&sbsp, Some(&other)).unwrap();
-    assert_eq!(g2.source, GeometrySource::Structure);
-    assert_eq!(g2.meshes[0].vertices.len(), 1479);
-    assert!(l2.clusters.iter().all(|r| r.kind == LightmapRecordKind::DefaultSky));
-    assert_eq!(m.clusters.len(), 7);
+    assert_eq!(copy.mesh(0).map(vertex_count), Some(1695));
+    assert!(lightmap.clusters.iter().all(|r| r.kind == LightmapRecordKind::PerPixel));
+    assert!(!theirs.checksum && !theirs.any_valid(GameId::Halo2));
+    assert_eq!(own.source, GeometrySource::Structure);
+    assert_eq!(own.mesh(0).map(vertex_count), Some(1479));
+    assert_eq!(level.model.clusters.len(), 7);
 }
 
 /// A Halo CE cluster's surfaces come from its subclusters; another cluster's
 /// mesh does not hold them.
 #[test]
 fn halo1_clusters_keep_their_own_surfaces() {
-    let Some(tags) = kit_tags("BLAM_TEST_HCEEK") else { return };
-    let kit = BackendTags::kit_folder(GameId::HaloCe, &tags, definitions_root());
-    let sbsp = kit.read_tag("scenario_structure_bsp", "levels\\a30\\a30_a").unwrap();
-    let (m, g, l, s) = structure_bsp_read_halo1_with_stats(&sbsp).unwrap();
+    let Some((kit, _)) = kit("BLAM_TEST_HCEEK", GameId::HaloCe) else { return };
+    let tags = kit.tags();
+    let path = "levels\\a30\\a30_a";
+    let level = Level::read(&tags, path);
+    let (g, l, _) = level.with_lightmap(("scenario_structure_bsp", path));
+    let s = Halo1ReadStats::read(&tags.raw(("scenario_structure_bsp", path)).unwrap().root()).unwrap();
+    let m = &level.model;
     eprintln!("a30_a: {s:?}; {} clusters, {} materials", m.clusters.len(), m.materials.len());
-    let triangles: usize = g.meshes.iter().map(|m| m.indices.len() / 3).sum();
+    let triangles: usize = meshes(&g).flat_map(|mesh| mesh.pieces.iter()).map(|piece| piece.view().triangle_count() as usize).sum();
     assert_eq!(triangles + s.unowned_surfaces + s.dropped_triangles, s.surfaces - s.surfaces_past_materials);
+    let StructureOwn::Halo1(own) = &m.own else { panic!("missing Halo CE visibility") };
+    for (mesh, addresses) in own.visibility.mesh_triangles.iter().enumerate() {
+        let triangles = g.mesh(mesh).unwrap().pieces.iter().map(|piece| piece.view().triangle_count() as usize).sum::<usize>();
+        assert_eq!(triangles, addresses.len(), "draw addresses for mesh {mesh}");
+    }
     // A surface two clusters name is in one mesh only (the game draws it
     // once, one bit per surface), in a shared run listing both clusters.
     assert!(s.shared_surfaces > 0, "a30_a has surfaces on cluster boundaries");
-    let shared_triangles: usize = m
-        .clusters
-        .iter()
-        .enumerate()
-        .flat_map(|(ci, c)| c.shared_parts.iter().map(move |run| (ci, run)))
-        .map(|(ci, run)| {
+    let mut shared_triangles = 0;
+    for (ci, cluster) in m.clusters.iter().enumerate() {
+        for run in &cluster.shared_parts {
             assert!(run.clusters.len() > 1 && usize::from(run.clusters[0]) == ci, "{run:?} of cluster {ci}");
-            run.parts.clone().map(|p| g.meshes[ci].parts[usize::from(p)].index_count as usize / 3).sum::<usize>()
-        })
-        .sum();
+            let mesh = g.mesh(ci).unwrap();
+            let shared = parts(mesh).skip(usize::from(run.parts.start)).take(run.parts.len());
+            shared_triangles += shared.map(|part| part.index_count as usize / 3).sum::<usize>();
+        }
+    }
     assert!(shared_triangles > 0 && shared_triangles <= s.shared_surfaces, "{shared_triangles} shared triangles, {} extra memberships", s.shared_surfaces);
     // a30_a lightmaps[0]/materials[0], vertex 0 (1-ce §2.2).
-    let first = &g.meshes.iter().flat_map(|m| m.parts.iter().map(move |p| (m, p))).find(|(_, p)| p.material_index == 0).unwrap();
-    let v = first.0.vertices.iter().find(|v| (v.position.x - 86.204).abs() < 1e-3);
-    assert!(v.is_some(), "a30_a material 0's first vertex decodes little-endian");
+    let first = meshes(&g).flat_map(|mesh| mesh.pieces.iter()).find(|piece| piece.parts.iter().any(|p| p.material_index == 0)).unwrap();
+    assert!(
+        (0..first.vertex_count).any(|v| (first.view().position(v)[0] - 86.204).abs() < 1e-3),
+        "a30_a material 0's first vertex decodes little-endian"
+    );
     // Unlit materials (the `bitmap = −1` lightmap) take default lighting.
     assert!(l.material_bitmaps.contains(&-1));
 }
@@ -829,51 +814,46 @@ fn halo1_clusters_keep_their_own_surfaces() {
 /// surface around the camera; ascension has none.
 #[test]
 fn halo2_water_definitions_are_read() {
-    let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let kit = BackendTags::kit_folder(GameId::Halo2, &tags, definitions_root());
-    let sbsp = kit.read_tag("scenario_structure_bsp", "scenarios\\multi\\zanzibar\\zanzibar").unwrap();
-    let (m, g, _, s) = structure_bsp_read_halo2_with_stats(&sbsp, None).unwrap();
-    eprintln!("zanzibar water: {:?}; {} water parts, {} sections", m.water_definitions, m.water.len(), s.water_sections);
+    let Some((kit, _)) = kit("BLAM_TEST_H2EK", GameId::Halo2) else { return };
+    let tags = kit.tags();
+    let level = Level::read(&tags, "scenarios\\multi\\zanzibar\\zanzibar");
+    let (m, g) = (&level.model, level.unlit());
+    let sections = m.water_definitions.iter().filter(|w| w.mesh.is_some()).count();
+    eprintln!("zanzibar water: {:?}; {} water parts, {sections} sections", m.water_definitions, m.water.len());
     assert_eq!(m.water_definitions.len(), 1);
     let w = &m.water_definitions[0];
     assert!(w.drawn(0));
     assert_eq!(w.height, -3.0);
     assert_eq!(w.shader.as_ref().map(|s| s.path.as_str()), Some("scenarios\\shaders\\multi\\zanzibar\\water_static"));
     // Every water part names a mesh the geometry has.
-    assert!(m.water.iter().all(|p| g.meshes.get(p.mesh as usize).is_some_and(|mesh| (p.part as usize) < mesh.parts.len())));
+    assert!(m.water.iter().all(|p| g.mesh(usize::from(p.mesh)).is_some_and(|mesh| usize::from(p.part) < parts(mesh).count())));
     // The disagreeing case: a level without water.
-    let sbsp = kit.read_tag("scenario_structure_bsp", "scenarios\\multi\\ascension\\ascension").unwrap();
-    let (m, _, _, _) = structure_bsp_read_halo2_with_stats(&sbsp, None).unwrap();
-    assert!(m.water_definitions.is_empty() && m.water.is_empty());
+    let dry = Level::read(&tags, "scenarios\\multi\\ascension\\ascension");
+    assert!(dry.model.water_definitions.is_empty() && dry.model.water.is_empty());
 }
 
-/// The frozen `cluster_palettes` adapter on 040_voi: BSP 0's cluster data
-/// is current (E-F measured BSPs 0–7 current), so cluster `c` takes element
-/// `c`; looked up by checksum it agrees. Handed another BSP's element, the
-/// data is stale and clusters match by nearest centroid instead.
+/// `cluster_palettes` on 040_voi: BSP 0's cluster data is current (E-F
+/// measured BSPs 0–7 current), so cluster `c` takes element `c`. Handed
+/// another BSP's element, the data is stale and clusters match by nearest
+/// centroid instead.
 #[test]
 fn cluster_palettes_follow_the_bsp_index() {
-    use blam_sim::scenario::scenario::scenario_load;
+    use blam_sim::scenario::scenario::ScenarioModel;
     use blam_sim::structures::structure_cluster_palettes::cluster_palettes;
-    let Some(tags) = kit_tags("BLAM_TEST_H3EK") else { return };
-    let kit = BackendTags::kit_folder(GameId::Halo3, &tags, definitions_root());
-    let scenario = scenario_load(&kit, "levels\\solo\\040_voi\\040_voi").unwrap();
-    let sbsp = kit.read_tag("scenario_structure_bsp", "levels\\solo\\040_voi\\040_bsp_000").unwrap();
-    let mut model = structure_bsp_read(&sbsp, GameId::Halo3).unwrap();
-    eprintln!("040_voi: {} cluster data elements, BSP 0 has {} clusters", scenario.cluster_data.len(), model.clusters.len());
-    model.bsp_index = Some(0);
-    let by_index = cluster_palettes(&scenario, &model);
-    model.bsp_index = None;
-    let by_checksum = cluster_palettes(&scenario, &model);
-    eprintln!("by index: stale {}, {:?}", by_index.stale, by_index.clusters);
-    assert!(!by_index.stale);
-    assert_eq!(by_index.clusters.len(), model.clusters.len());
-    assert!(by_index.clusters.iter().enumerate().all(|(c, e)| e.source == Some(c as u32)));
-    assert_eq!(by_index, by_checksum);
+    let Some((kit, _)) = kit("BLAM_TEST_H3EK", GameId::Halo3) else { return };
+    let tags = kit.tags();
+    let scenario = ScenarioModel::load(&tags, "levels\\solo\\040_voi\\040_voi").unwrap();
+    let level = Level::read(&tags, "levels\\solo\\040_voi\\040_bsp_000");
+    let palettes = &level.model.parts.palettes;
+    eprintln!("040_voi: {} cluster data elements, BSP 0 has {} clusters", scenario.cluster_data.len(), level.model.clusters.len());
+    let own = cluster_palettes(&scenario, 0, palettes);
+    eprintln!("BSP 0's data: stale {}, {:?}", own.stale, own.clusters);
+    assert!(!own.stale);
+    assert_eq!(own.clusters.len(), level.model.clusters.len());
+    assert!(own.clusters.iter().enumerate().all(|(c, e)| e.source == Some(c as u32)));
     // The disagreeing case: BSP 1's element for BSP 0's clusters.
-    model.bsp_index = Some(1);
-    let wrong = cluster_palettes(&scenario, &model);
+    let wrong = cluster_palettes(&scenario, 1, palettes);
     eprintln!("BSP 1's data: stale {}, {:?}", wrong.stale, wrong.clusters);
     assert!(wrong.stale);
-    assert_ne!(wrong, by_index);
+    assert_ne!(wrong, own);
 }

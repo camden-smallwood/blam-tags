@@ -2,6 +2,7 @@
 //! `model_collision_geometry` keeps its BSPs per node, Halo 2's physics
 //! models their shapes flat, and the rest go through the generic readers.
 
+use crate::geometry::{collision_ring, edge_at, read_edge_rows};
 use crate::jms::JmsFile;
 use crate::{TagBlock, TagFieldData, TagFile, TagStruct};
 
@@ -24,16 +25,6 @@ pub fn collision_jms_for_game(
             None => JmsFile::from_collision_model(tag)?,
         },
     })
-}
-
-#[derive(Clone, Copy)]
-struct CeCollisionEdge {
-    start_vertex: i32,
-    end_vertex: i32,
-    forward_edge: i32,
-    reverse_edge: i32,
-    left_surface: i32,
-    right_surface: i32,
 }
 
 /// Reconstruct a CE collision JMS while retaining the tag's actual
@@ -170,17 +161,7 @@ fn append_halo1_collision_bsp(
         return;
     };
 
-    let edge_rows = (0..edges.len())
-        .filter_map(|index| edges.element(index))
-        .map(|edge| CeCollisionEdge {
-            start_vertex: edge.read_int_any("start vertex").unwrap_or(-1) as i32,
-            end_vertex: edge.read_int_any("end vertex").unwrap_or(-1) as i32,
-            forward_edge: edge.read_int_any("forward edge").unwrap_or(-1) as i32,
-            reverse_edge: edge.read_int_any("reverse edge").unwrap_or(-1) as i32,
-            left_surface: edge.read_int_any("left surface").unwrap_or(-1) as i32,
-            right_surface: edge.read_int_any("right surface").unwrap_or(-1) as i32,
-        })
-        .collect::<Vec<_>>();
+    let edge_rows = read_edge_rows(&edges);
     let points = (0..vertices.len())
         .filter_map(|index| vertices.element(index))
         .map(
@@ -217,10 +198,13 @@ fn append_halo1_collision_bsp(
             continue;
         };
         let first_edge = surface.read_int_any("first edge").unwrap_or(-1) as i32;
-        let polygon = walk_halo1_collision_surface(surface_index as i32, first_edge, &edge_rows);
-        if polygon.len() < 3 {
+        // A broken ring is no polygon; none of the kit's own surfaces has one.
+        let Some(polygon) =
+            collision_ring(surface_index as i32, first_edge, edge_rows.len() + 1, |at| edge_at(&edge_rows, at))
+                .filter(|polygon| polygon.len() >= 3)
+        else {
             continue;
-        }
+        };
         let source_material = surface.read_int_any("material").unwrap_or(-1) as i32;
         let shader_name = (source_material >= 0)
             .then(|| collision_materials.element(source_material as usize))
@@ -270,40 +254,6 @@ fn append_halo1_collision_bsp(
             });
         }
     }
-}
-
-fn walk_halo1_collision_surface(
-    surface: i32,
-    first_edge: i32,
-    edges: &[CeCollisionEdge],
-) -> Vec<i32> {
-    if first_edge < 0 {
-        return Vec::new();
-    }
-    let mut polygon = Vec::new();
-    let mut edge_index = first_edge;
-    for _ in 0..=edges.len() {
-        let Some(edge) = edges.get(edge_index as usize) else {
-            break;
-        };
-        let next = if edge.left_surface == surface {
-            polygon.push(edge.start_vertex);
-            edge.forward_edge
-        } else if edge.right_surface == surface {
-            polygon.push(edge.end_vertex);
-            edge.reverse_edge
-        } else {
-            break;
-        };
-        if next == first_edge {
-            break;
-        }
-        if next < 0 || next == edge_index {
-            return Vec::new();
-        }
-        edge_index = next;
-    }
-    polygon
 }
 
 /// Halo 2 physics models store their shapes flat; Halo 3 and later nest them

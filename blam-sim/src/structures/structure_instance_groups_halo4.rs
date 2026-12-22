@@ -2,7 +2,7 @@
 //! merge (Halo 4's `structures/structure_instance_groups.cpp`; Halo 3 has no
 //! instance groups, so Ares has no counterpart). The loose tags' groups are
 //! stale: they name none of the prefab instances and miss some of the
-//! level's own (5-h4 §A.1). Package H4-E.
+//! level's own (5-h4 §A.1).
 //!
 //! `structure_bsp_build_instance_groups` (M `0x1402FE700`, forced by the
 //! prefab merge):
@@ -26,13 +26,13 @@
 //! level BSPs that place no prefabs get their stored groups back, member for
 //! member and in order, and their spheres within 1e-4.
 
-use blam_tags::TagFile;
+use blam_tags::TagStruct;
 use blam_tags::math::RealPoint3d;
+use blam_tags::math::real_math::distance;
+use blam_tags::math::real_math::plus as add3;
 
 use crate::structures::structure_prefabs_halo4::StructurePrefabMerge;
-use crate::structures::structures::{StructureBspModel, first_int};
-use blam_tags::math::real_math::plus as add3;
-use blam_tags::math::real_math::distance;
+use crate::structures::structures::{ImposterPolicy, StructureBspModel, block_len, index_rows};
 
 /// The clusters a group's instances lie in: one bit per cluster below 256
 /// (`MAXIMUM_CLUSTERS_PER_STRUCTURE`).
@@ -50,7 +50,7 @@ pub struct InstanceGroup {
     /// transition complete distance`.
     pub maximum_imposter_distance: f32,
     /// `minimum centrifugal distance from group center`: the largest
-    /// distance from the centre to a member's sphere centre.
+    /// distance from the center to a member's sphere center.
     pub minimum_centrifugal_distance: f32,
     /// Member instances, ascending.
     pub instances: Vec<u16>,
@@ -64,17 +64,9 @@ pub struct InstanceGroups {
     /// group order. A cluster with any gets a MOPP index; its order is the
     /// order of clusters with groups.
     pub cluster_groups: Vec<Vec<u16>>,
-    /// Per instance, its group; `None` for an excluded instance.
+    /// Per instance, its group; `None` for one that is left out (no mesh, or
+    /// nothing to draw).
     pub instance_group: Vec<Option<u16>>,
-    /// Instances left out (no mesh, or nothing to draw).
-    pub excluded: usize,
-}
-
-impl InstanceGroups {
-    /// Every instance some group names.
-    pub fn grouped_instances(&self) -> usize {
-        self.groups.iter().map(|g| g.instances.len()).sum()
-    }
 }
 
 /// The bisection's limits (M `0x142233398`).
@@ -259,9 +251,9 @@ impl Builder {
 
 /// The instance-group budget of an instance with `budget_vertices` from its
 /// mesh's parts and `imposter_policy` (M `0x1402FD620`).
-fn instance_budget(budget_vertices: u32, imposter_policy: i8) -> i32 {
+fn instance_budget(budget_vertices: u32, imposter_policy: ImposterPolicy) -> i32 {
     let v = budget_vertices as f32;
-    match imposter_policy as u8 {
+    match imposter_policy.stored() {
         1 => ((v * 0.4 + 1.0) as i32).min(30),
         2 | 3 => 24,
         4 | 5 => 0,
@@ -272,9 +264,8 @@ fn instance_budget(budget_vertices: u32, imposter_policy: i8) -> i32 {
     }
 }
 
-/// Rebuild `model`'s instance groups (after
-/// `structure_bsp_prefab_merge_halo4`, whose result supplies the instance
-/// and mesh values `model` lacks). Also fixes each instance's `imposter
+/// Rebuild `model`'s instance groups after `structure_prefab_merge_halo4`,
+/// whose result has the meshes' budgets. Also fixes each instance's `imposter
 /// transition complete distance` as the engine does: policy 5 →
 /// max(10, 400 r); an unset one → 10 (r + 1)^0.85.
 pub fn structure_instance_groups_build_halo4(model: &mut StructureBspModel, merge: &StructurePrefabMerge) -> InstanceGroups {
@@ -282,20 +273,18 @@ pub fn structure_instance_groups_build_halo4(model: &mut StructureBspModel, merg
     let mut records = vec![Record::default(); n];
 
     // 1. Records.
-    for (i, (inst, rec)) in model.instances.iter().zip(records.iter_mut()).enumerate() {
-        let extra = merge.instance_extras.get(i).copied().unwrap_or_default();
+    for (inst, rec) in model.instances.iter().zip(records.iter_mut()) {
         rec.decorator_type = !inst.flags.collidable && inst.world_sphere_radius < 0.4;
         let mesh = inst.definition.and_then(|d| model.definitions.get(d as usize)).and_then(|d| d.mesh);
         let Some(budget) = mesh.and_then(|m| merge.mesh_budgets.get(m as usize)) else {
             rec.done = true;
             continue;
         };
-        rec.budget = instance_budget(budget.budget_vertex_count, extra.imposter_policy);
+        rec.budget = instance_budget(budget.budget_vertex_count, inst.imposter_policy);
         if budget.budget_vertex_count == 0 || budget.index_count == 0 {
             rec.done = true;
         }
     }
-    let excluded = records.iter().filter(|r| r.done).count();
     for (c, cluster) in model.clusters.iter().enumerate().take(256) {
         for bucket in &cluster.instance_buckets {
             for &i in &bucket.instances {
@@ -360,9 +349,8 @@ pub fn structure_instance_groups_build_halo4(model: &mut StructureBspModel, merg
         .collect();
 
     // 4. Imposter distances, then spheres.
-    for (i, inst) in model.instances.iter_mut().enumerate() {
-        let policy = merge.instance_extras.get(i).map_or(0, |e| e.imposter_policy);
-        if policy == 5 {
+    for inst in &mut model.instances {
+        if inst.imposter_policy == ImposterPolicy::Never {
             inst.imposter_transition_distance = 10f32.max(inst.world_sphere_radius * 400.0);
         } else if inst.imposter_transition_distance < 0.0001 {
             inst.imposter_transition_distance = (inst.world_sphere_radius + 1.0).powf(0.85) * 10.0;
@@ -384,14 +372,14 @@ pub fn structure_instance_groups_build_halo4(model: &mut StructureBspModel, merg
         group.maximum_imposter_distance = spheres.iter().fold(0f32, |m, s| s.2.max(m));
     }
 
-    InstanceGroups { groups, cluster_groups, instance_group, excluded }
+    InstanceGroups { groups, cluster_groups, instance_group }
 }
 
 /// `recalculate_instance_group_bounding_spheres` (M `0x1402FDA10`) for one
 /// group: a grow pass over the members in order with growing slack, until a
 /// pass changes nothing (at most nine), then three shrinks toward the member
-/// that grew it last, then 0.001 of margin. Returns the centre, radius and
-/// the largest member centre distance.
+/// that grew it last, then 0.001 of margin. Returns the center, radius and
+/// the largest member center distance.
 pub fn group_sphere(members: &[([f32; 3], f32, f32)]) -> ([f32; 3], f32, f32) {
     let Some(first) = members.first() else { return ([0.0; 3], -1.0, 0.0) };
     let (mut c, mut r) = (first.0, 0f32);
@@ -469,49 +457,35 @@ pub fn group_sphere(members: &[([f32; 3], f32, f32)]) -> ([f32; 3], f32, f32) {
     (c, r, centrifugal)
 }
 
-/// The groups a loose sbsp stores, read for comparison with a rebuild
-/// ("stored" against "rebuilt"; they are stale in the kit).
-pub fn structure_instance_groups_read_halo4(sbsp: &TagFile) -> InstanceGroups {
-    let root = sbsp.root();
-    let instance_count = root.field_path("instanced geometry instances").and_then(|f| f.as_block()).map_or(0, |b| b.len());
-    let index_list = |e: &blam_tags::TagStruct<'_>, name: &str| -> Vec<u16> {
-        e.field(name)
-            .and_then(|f| f.as_block())
-            .map(|b| b.iter().filter_map(|x| first_int(&x)).map(|v| v as u16).collect())
-            .unwrap_or_default()
-    };
+/// The groups a structure tag stores, `None` when it has none. They stand
+/// where no prefab was merged; a merge rebuilds them.
+pub(super) fn structure_instance_groups_read(root: &TagStruct<'_>) -> Option<InstanceGroups> {
+    let indices = |element: &TagStruct<'_>, name: &str| index_rows(element, name).into_iter().map(|index| index as u16).collect::<Vec<u16>>();
     let groups: Vec<InstanceGroup> = root
-        .field_path("instance group to instance spheres")
-        .and_then(|f| f.as_block())
-        .map(|b| {
-            b.iter()
-                .map(|g| InstanceGroup {
-                    center: g.read_point3d("center"),
-                    radius: g.read_real("radius").unwrap_or(0.0),
-                    cluster_count: g.read_int_any("cluster count").unwrap_or(0) as u16,
-                    decorator_type: g.field("flags").is_some_and(|f| {
-                        matches!((f.flag_bits(), f.option_index("is decorator type")), (Some(bits), Some(i)) if (bits >> i) & 1 == 1)
-                    }),
-                    maximum_imposter_distance: g.read_real("maximum imposter distance").unwrap_or(0.0),
-                    minimum_centrifugal_distance: g.read_real("minimum centrifugal distance from group center").unwrap_or(0.0),
-                    instances: index_list(&g, "instance indices"),
-                })
-                .collect()
+        .elements("instance group to instance spheres")
+        .iter()
+        .map(|group| InstanceGroup {
+            center: group.read_point3d("center"),
+            radius: group.real("radius"),
+            cluster_count: group.int("cluster count") as u16,
+            decorator_type: group.has_flag("flags", "is decorator type"),
+            maximum_imposter_distance: group.real("maximum imposter distance"),
+            minimum_centrifugal_distance: group.real("minimum centrifugal distance from group center"),
+            instances: indices(group, "instance indices"),
         })
-        .unwrap_or_default();
-    let cluster_groups = root
-        .field_path("cluster to instance group spheres")
-        .and_then(|f| f.as_block())
-        .map(|b| b.iter().map(|c| index_list(&c, "instance group indices")).collect())
-        .unwrap_or_default();
-    let mut instance_group = vec![None; instance_count];
+        .collect();
+    if groups.is_empty() {
+        return None;
+    }
+    let cluster_groups =
+        root.elements("cluster to instance group spheres").iter().map(|cluster| indices(cluster, "instance group indices")).collect();
+    let mut instance_group = vec![None; block_len(root, "instanced geometry instances")];
     for (g, group) in groups.iter().enumerate() {
-        for &i in &group.instances {
-            if let Some(slot) = instance_group.get_mut(i as usize) {
+        for &instance in &group.instances {
+            if let Some(slot) = instance_group.get_mut(usize::from(instance)) {
                 *slot = Some(g as u16);
             }
         }
     }
-    let excluded = instance_group.iter().filter(|g| g.is_none()).count();
-    InstanceGroups { groups, cluster_groups, instance_group, excluded }
+    Some(InstanceGroups { groups, cluster_groups, instance_group })
 }

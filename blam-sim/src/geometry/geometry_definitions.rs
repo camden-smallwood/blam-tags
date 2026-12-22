@@ -1,21 +1,19 @@
-//! A BSP's meshes, keeping each one's cluster, instance and part identity
-//! (Ares `geometry/geometry_definitions.cpp`). Vertices come through
-//! `blam_tags::render_model`: the lightmap tag's copy where it is valid,
-//! else the structure's own. Halo 3 onward. Owned by package E-B.
+//! A BSP's drawn meshes (Ares `geometry/geometry_definitions.cpp`): of the
+//! lightmap tag where that is valid, else the structure's own, and whose each
+//! mesh is. And what turns light for the baked transfer of Halo 3 and ODST.
+
+use std::sync::Arc;
 
 use blam_tags::game::GameId;
-use blam_tags::geometry::{CompressionBounds, read_compression_bounds_at_path};
-use blam_tags::render_model::{
-    IndexFormatPolicy, MeshPartFlags, MeshVertexType, PrtVertexType, RenderMesh, extract_render_geometry_meshes_at_with,
-};
-use blam_tags::typed_enums::SchemaEnum;
-use blam_tags::{TagFile, TagStruct};
-use blam_tags_definitions::geometry::geometry_definitions::Mesh as MeshRecord;
+use blam_tags::math::matrix_math::rows_product;
+use blam_tags::render_geometry::{GeometryMesh, GeometryMeshFlags, GeometryParams, MeshLighting, RenderGeometry};
+use blam_tags::render_model::MeshVertexType;
+use blam_tags::{TagKey, TagLoadError};
 
-use crate::geometry::lightprobe_definitions::PrtStream;
-use crate::scenario::scenario_lightmap::lightmap_bsp_validity;
-use crate::structures::structures::{StructureBspModel, StructureError, flag_named, is_gen3, structure_bsp_read};
-use crate::tag_files::decode_block;
+use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapValidity};
+use crate::structures::structure_prefabs_halo4::{PrefabBsp, StructurePrefabMerge};
+use crate::structures::structures::{StructureBspModel, StructureError};
+use crate::tag_files::Tags;
 
 /// Where a BSP's drawn geometry was read from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -25,38 +23,49 @@ pub enum GeometrySource {
     LightmapCopy,
     /// The structure's own.
     Structure,
+    /// The copy in the second lightmap tag of Halo 3 and ODST, whose light is
+    /// by vertex.
     PerVertexSet,
 }
 
-/// A BSP's meshes.
-#[derive(Debug, Clone, Default)]
+/// A BSP's drawn meshes. Cheap to clone.
+#[derive(Debug, Clone)]
 pub struct LevelGeometry {
     pub source: GeometrySource,
-    pub meshes: Vec<LevelMesh>,
+    /// Of the tag that [`Self::source`] says.
+    pub drawn: Arc<RenderGeometry>,
+    /// The meshes of the merged prefabs, which come behind the structure's own.
+    /// A lightmap's copy has them among its own; then there are none here.
+    pub prefabs: Vec<Arc<RenderGeometry>>,
+    /// By mesh of the merged structure.
+    pub owners: Box<[MeshOwner]>,
+    /// Since Reach, by mesh: where a cluster's own light starts in its block
+    /// of light by vertex, which is read at `SV_VertexID - offset` (1-reach
+    /// §3.4).
+    pub vertex_light_offsets: Box<[Option<u32>]>,
 }
 
-/// One mesh: the one [`RenderMesh`] (vertices, indices, parts with their
-/// flags, subparts, vertex type) and where the level places it. Not a second
-/// mesh type: it derefs to its [`RenderMesh`].
-#[derive(Debug, Clone, Default)]
-pub struct LevelMesh {
-    pub mesh: RenderMesh,
-    pub prt: Option<PrtStream>,
-    pub owner: MeshOwner,
-    pub per_vertex_lighting_offset: Option<u32>,
-}
-
-impl std::ops::Deref for LevelMesh {
-    type Target = RenderMesh;
-
-    fn deref(&self) -> &RenderMesh {
-        &self.mesh
+impl LevelGeometry {
+    /// By its number in the merged structure, as `cluster.mesh` and
+    /// `definition.mesh` name it.
+    pub fn mesh(&self, index: usize) -> Option<&GeometryMesh> {
+        let mut index = index;
+        for geometry in std::iter::once(&self.drawn).chain(&self.prefabs) {
+            match index.checked_sub(geometry.meshes.len()) {
+                None => return geometry.mesh(index),
+                Some(behind) => index = behind,
+            }
+        }
+        None
     }
-}
 
-impl std::ops::DerefMut for LevelMesh {
-    fn deref_mut(&mut self) -> &mut RenderMesh {
-        &mut self.mesh
+    /// How many meshes the merged structure has.
+    pub fn len(&self) -> usize {
+        self.owners.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.owners.is_empty()
     }
 }
 
@@ -73,52 +82,30 @@ impl Default for MeshOwner {
     }
 }
 
-/// A gen3 part's flags from its mesh record, read by option name.
-fn part_flags_of<E: blam_tags_definitions::runtime::TagOptionList, S: blam_tags_definitions::runtime::FlagStorage>(
-    flags: &blam_tags_definitions::runtime::TagFlags<E, S>,
-) -> MeshPartFlags {
-    MeshPartFlags {
-        is_water_surface: flag_named(flags, "is water surface"),
-        per_vertex_lightmap_part: flag_named(flags, "per vertex lightmap part"),
-        transparent: flag_named(flags, "transparent") || flag_named(flags, "is transparent"),
-        cannot_render_single_pass: flag_named(flags, "cannot render single pass render") || flag_named(flags, "cannot single pass render"),
-        cannot_render_two_pass: flag_named(flags, "cannot render two pass") || flag_named(flags, "cannot two pass"),
-        subparts_has_uberlights_info: flag_named(flags, "subparts has uberlights info"),
-        has_transparent_sorting_plane: flag_named(flags, "has transparent sorting plane"),
-        ignored_by_lightmapper: flag_named(flags, "ignored by lightmapper"),
-        override_triangle_list: false,
-        draw_cull_distance_medium: flag_named(flags, "draw cull distance medium"),
-        draw_cull_distance_close: flag_named(flags, "draw cull distance close"),
-        // The option name carries its `#expensive` note in the definitions.
-        transparent_should_output_depth_for_dof: flag_named(flags, "transparent should output depth for DoF")
-            || flag_named(flags, "transparent should output depth for DoF#expensive"),
-    }
-}
-
-/// Mesh `mesh`'s owner: the first cluster whose `mesh index` it is, else the
-/// first instance definition's; [`UNOWNED`] when neither names it.
-pub fn mesh_owner(sbsp: &StructureBspModel, mesh: usize) -> MeshOwner {
-    if let Some(c) = sbsp.clusters.iter().position(|c| c.mesh.map(usize::from) == Some(mesh)) {
-        return MeshOwner::Cluster(c as u16);
-    }
-    if let Some(d) = sbsp.definitions.iter().position(|d| d.mesh.map(usize::from) == Some(mesh)) {
-        return MeshOwner::InstanceDefinition(d as u16);
-    }
-    UNOWNED
-}
-
 /// The owner of a mesh no cluster or instance definition names.
 pub const UNOWNED: MeshOwner = MeshOwner::Cluster(u16::MAX);
 
-/// A BSP's geometry, from the lightmap tag's copy (`lbsp`) where given and
-/// valid, else the structure's.
-pub fn level_geometry_read(sbsp: &TagFile, lbsp: Option<&TagFile>, game: GameId) -> Result<LevelGeometry, StructureError> {
-    let model = structure_bsp_read(sbsp, game)?;
-    level_geometry_read_with(sbsp, &model, lbsp)
+/// Each mesh's owner: the first cluster whose `mesh index` it is, else the
+/// first instance definition's, else [`UNOWNED`].
+fn mesh_owners(structure: &StructureBspModel) -> Box<[MeshOwner]> {
+    let mut owners = vec![UNOWNED; structure.meshes.len()];
+    let clusters = structure.clusters.iter().enumerate().map(|(c, cluster)| (cluster.mesh, MeshOwner::Cluster(c as u16)));
+    let definitions =
+        structure.definitions.iter().enumerate().map(|(d, definition)| (definition.mesh, MeshOwner::InstanceDefinition(d as u16)));
+    for (mesh, owner) in clusters.chain(definitions) {
+        if let Some(slot) = mesh.and_then(|mesh| owners.get_mut(usize::from(mesh)))
+            && *slot == UNOWNED
+        {
+            *slot = owner;
+        }
+    }
+    owners.into()
 }
 
-/// [`level_geometry_read`] for a caller that has read the structure's
-/// metadata already.
+/// The meshes that the level draws, of the BSP `sbsp` or of its lightmap.
+/// `structure`: the form of `sbsp`, for Halo 4 and Halo 2 Anniversary with its
+/// prefabs merged, and `prefabs` what that merge did. `lightmap`: the lightmap
+/// tag and its checks against `structure`.
 ///
 /// The lightmap tag's `imported geometry` is drawn when the lightmap is
 /// valid (`scenario_structure_bsp_get_render_geometry`, MCC `0x18024E880` /
@@ -126,286 +113,121 @@ pub fn level_geometry_read(sbsp: &TagFile, lbsp: Option<&TagFile>, game: GameId)
 /// triangles as the structure's, with vertices split along chart seams and
 /// the lightmap UVs filled. Its parts can be merged by shader and in another
 /// order (Reach `m10_050` mesh 676: four, not six), which settles depth ties.
-/// Otherwise the structure's own `render geometry`.
-/// Meshes stay in mesh-index order, so `cluster.mesh` and
-/// `definition.mesh` index [`LevelGeometry::meshes`].
-pub fn level_geometry_read_with(sbsp: &TagFile, model: &StructureBspModel, lbsp: Option<&TagFile>) -> Result<LevelGeometry, StructureError> {
-    let game = model.game;
-    if !is_gen3(game) {
-        return Err(StructureError::WrongGame(game));
-    }
-    let validity = lbsp.map(|l| lightmap_bsp_validity(model, l));
-    let (tag, source) = match (lbsp, validity) {
-        (Some(l), Some(v)) if v.per_pixel_valid(game) => (l, GeometrySource::LightmapCopy),
-        (Some(l), Some(v)) if matches!(game, GameId::Halo3 | GameId::Halo3Odst) && v.per_vertex_set_valid() => (l, GeometrySource::PerVertexSet),
-        _ => (sbsp, GeometrySource::Structure),
+///
+/// A structure that is there for its collision alone draws nothing and is no
+/// error. A prefab whose meshes cannot be read is left out with a note.
+pub fn level_geometry(
+    tags: &Tags,
+    sbsp: &TagKey,
+    structure: &StructureBspModel,
+    lightmap: Option<(&TagKey, &LightmapValidity)>,
+    prefabs: Option<&StructurePrefabMerge>,
+) -> Result<LevelGeometry, StructureError> {
+    let source = lightmap.map_or(GeometrySource::Structure, |(_, validity)| source_of(structure.game, validity));
+    let tag = match lightmap {
+        Some((lightmap, _)) if source != GeometrySource::Structure => lightmap,
+        Some(_) | None => sbsp,
     };
-    let geometry = match source {
-        GeometrySource::Structure => "render geometry",
-        _ => "imported geometry",
+    let own_meshes = prefabs.map_or(structure.meshes.len(), |merge| merge.own.meshes);
+    let drawn = match tags.runtime::<RenderGeometry>(tag, &GeometryParams::level()) {
+        Ok(drawn) => drawn,
+        Err(TagLoadError::NotUsable { .. }) if source == GeometrySource::Structure && !structure.has_render_geometry => {
+            Arc::new(RenderGeometry { meshes: vec![undrawn(); own_meshes].into() })
+        }
+        Err(error) => return Err(StructureError::Tag(error)),
     };
-    let root = tag.root();
-    // Which compression bounds decode which mesh: each instance definition
-    // names its own `compression index`; cluster meshes are world vertices,
-    // stored uncompressed (`CompressionBounds::for_vertex_type`).
-    let mut mesh_compression = vec![None; model.meshes.len().max(block_len(&root, &format!("{geometry}/meshes")))];
-    for d in &model.definitions {
-        if let (Some(m), Some(c)) = (d.mesh, d.compression_index)
-            && let Some(slot) = mesh_compression.get_mut(m as usize)
-        {
-            *slot = Some(c as usize);
+    let prefabs = match prefabs {
+        Some(merge) if source == GeometrySource::Structure => {
+            merge.prefab_bsps.iter().map(|prefab| prefab_geometry(tags, prefab)).collect::<Result<_, _>>()?
         }
-    }
-    let meshes = extract_render_geometry_meshes_at_with(
-        &root,
-        geometry,
-        |m| match mesh_compression.get(m).copied().flatten() {
-            Some(c) => read_compression_bounds_at_path(&root, geometry, c),
-            None => CompressionBounds::identity(),
-        },
-        IndexFormatPolicy::ForceTriangleList,
-    )
-    .map_err(|e| StructureError::Geometry(e.to_string()))?;
-    let (records, _) = decode_block::<MeshRecord>(root, &format!("{geometry}/meshes"), game);
-    let prt = read_prt_streams(&root, geometry, &records);
-
-    // Reach clusters read their per-vertex lighting at `SV_VertexID −
-    // pervertex block offset` (1-reach §3.4).
-    let cluster_offsets: Vec<Option<u32>> = match (source, game) {
-        (GeometrySource::Structure, _) | (_, GameId::Halo3 | GameId::Halo3Odst) => Vec::new(),
-        _ => lbsp
-            .map(|l| {
-                l.root()
-                    .field_path("clusters")
-                    .and_then(|f| f.as_block())
-                    .map(|b| {
-                        b.iter()
-                            .map(|c| {
-                                (c.read_int_any("pervertex block index").unwrap_or(-1) >= 0)
-                                    .then(|| c.read_int_any("pervertex block offset").unwrap_or(0) as u32)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default(),
+        Some(_) | None => Vec::new(),
     };
-
-    let mut out = Vec::with_capacity(meshes.len());
-    let mut prt = prt.into_iter();
-    for (mi, mesh) in meshes.into_iter().enumerate() {
-        let record = records.get(mi);
-        let owner = mesh_owner(model, mi);
-        let per_vertex_lighting_offset = match owner {
-            MeshOwner::Cluster(c) => cluster_offsets.get(c as usize).copied().flatten(),
-            MeshOwner::InstanceDefinition(_) => None,
-        };
-        out.push(level_mesh(mesh, record, prt.next().flatten(), owner, per_vertex_lighting_offset));
-    }
-    Ok(LevelGeometry { source, meshes: out })
+    let owners = mesh_owners(structure);
+    let vertex_light_offsets = vertex_light_offsets(tags, structure.game, source, tag, &owners)?;
+    Ok(LevelGeometry { source, drawn, prefabs, owners, vertex_light_offsets })
 }
 
-fn block_len(root: &TagStruct<'_>, path: &str) -> usize {
-    root.field_path(path).and_then(|f| f.as_block()).map_or(0, |b| b.len())
-}
-
-/// Each mesh's PRT stream, where its `PRT vertex type` is set and
-/// `per_mesh_prt_data[mesh]` holds bytes.
-fn read_prt_streams(root: &TagStruct<'_>, geometry: &str, records: &[MeshRecord]) -> Vec<Option<PrtStream>> {
-    let block = root.field_path(&format!("{geometry}/per_mesh_prt_data")).and_then(|f| f.as_block());
-    records
-        .iter()
-        .enumerate()
-        .map(|(mi, r)| {
-            let vertex_type = r.transfer_vector_vertex_type.name().and_then(PrtVertexType::from_schema_name).unwrap_or_default();
-            if !vertex_type.is_some() {
-                return None;
-            }
-            let pca = block.as_ref()?.element(mi)?.field("mesh pca data")?.as_data()?.to_vec();
-            (!pca.is_empty()).then_some(PrtStream { vertex_type, pca })
-        })
-        .collect()
-}
-
-/// A decoded mesh with its parts' flags attached (the derived layer drops
-/// them, 01 §A2).
-fn level_mesh(
-    mut mesh: RenderMesh,
-    record: Option<&MeshRecord>,
-    prt: Option<PrtStream>,
-    owner: MeshOwner,
-    per_vertex_lighting_offset: Option<u32>,
-) -> LevelMesh {
-    for (pi, part) in mesh.parts.iter_mut().enumerate() {
-        part.flags = record.and_then(|r| r.parts.get(pi)).map(|r| part_flags_of(&r.flags)).unwrap_or_default();
-    }
-    mesh.vertex_type = record.and_then(|r| r.vertex_type.name()).and_then(MeshVertexType::from_schema_name).unwrap_or_default();
-    LevelMesh { mesh, prt, owner, per_vertex_lighting_offset }
-}
-
-// Halo 3's baked occlusion: each mesh's `PRT vertex type` picks an entry point
-// and `per_mesh_prt_data` holds its coefficients, a vertex at a time.
-//
-// Reach keeps only the ambient term. Its tool (`sub_140B14EB0`) derives each
-// mesh's `lighting policy` from that type: ambient lights by
-// `static_prt_ambient`, linear and quadratic are "no longer supported" and
-// light by `static_sh`. The client (`sub_1404019F0`) clamps the gray to 0..1.
-
-use crate::tag_files::tag_fields::elements;
-use blam_tags::math::matrix_math::rows_product;
-use blam_tags::RenderModel;
-
-/// The most any vertex carries: quadratic's nine.
-pub const COEFFICIENTS: usize = 9;
-
-const CHANNELS: usize = 3;
-
-/// How much of the transfer a mesh baked, as `_transfer_prt_*`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Gen3PrtKind {
-    None,
-    Ambient,
-    Linear,
-    Quadratic,
-}
-
-impl Gen3PrtKind {
-    /// A mesh's `PRT vertex type`, by option name; none for `No PRT`, an
-    /// unnamed value or no field.
-    fn from_tag(mesh: TagStruct<'_>) -> Self {
-        match mesh.read_enum_option("PRT vertex type").as_deref() {
-            Some("PRT Ambient") => Self::Ambient,
-            Some("PRT Linear") => Self::Linear,
-            Some("PRT Quadratic") => Self::Quadratic,
-            _ => Self::None,
+/// Which tag's meshes a lightmap with these checks has the level draw.
+fn source_of(game: GameId, validity: &LightmapValidity) -> GeometrySource {
+    match game {
+        // One tag holds the meshes and the lightmap.
+        GameId::HaloCe | GameId::CampaignEvolved | GameId::Halo5 => GeometrySource::Structure,
+        // By the checksum alone, with bitmaps or without (M `0x410320`).
+        GameId::Halo2 if validity.checksum => GeometrySource::LightmapCopy,
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp if validity.per_pixel_valid(game) => {
+            GeometrySource::LightmapCopy
         }
+        GameId::Halo3 | GameId::Halo3Odst if validity.per_vertex_set_valid() => GeometrySource::PerVertexSet,
+        GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => GeometrySource::Structure,
     }
+}
 
-    fn coefficients(self) -> usize {
-        match self {
-            Self::None => 0,
-            Self::Ambient => 1,
-            Self::Linear => 4,
-            Self::Quadratic => COEFFICIENTS,
+/// A mesh that draws nothing. It keeps the numbers of those behind it.
+pub(super) fn undrawn() -> GeometryMesh {
+    GeometryMesh {
+        vertex_type: MeshVertexType::default(),
+        lighting: MeshLighting::Probe,
+        flags: GeometryMeshFlags::default(),
+        rigid_node: None,
+        bounds: [[f32::MAX; 3], [f32::MIN; 3]],
+        pieces: Box::default(),
+    }
+}
+
+/// The meshes of one merged prefab, for a level that is drawn from its
+/// structures: as the merge changes them, with its materials' numbers in the
+/// merged structure. Their buffers are the prefab's own, whichever levels it
+/// is in.
+fn prefab_geometry(tags: &Tags, prefab: &PrefabBsp) -> Result<Arc<RenderGeometry>, StructureError> {
+    let mut meshes = match tags.runtime::<RenderGeometry>(&prefab.bsp, &GeometryParams::level()) {
+        Ok(geometry) => geometry.meshes.to_vec(),
+        Err(TagLoadError::Cancelled) => return Err(StructureError::Tag(TagLoadError::Cancelled)),
+        Err(error) => {
+            tags.note(format!("prefab geometry: {error}"));
+            Vec::new()
         }
-    }
-}
-
-/// A model's coefficients, parallel to the preview's vertices.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Gen3Prt {
-    pub vertices: Vec<[f32; COEFFICIENTS]>,
-    /// Where each mesh's vertices end, and what it baked.
-    meshes: Vec<(u32, Gen3PrtKind)>,
-}
-
-impl Gen3Prt {
-    /// Stay parallel to vertices that have none of this.
-    pub fn pad(&mut self, count: usize) {
-        self.vertices
-            .resize(self.vertices.len() + count, [0.0; COEFFICIENTS]);
-    }
-
-    /// Take on an attached object's own, after everything so far.
-    pub fn append(&mut self, other: &Gen3Prt) {
-        let base = self.vertices.len() as u32;
-        // What was padded on has no mesh, and must not read as `other`'s first.
-        self.meshes.push((base, Gen3PrtKind::None));
-        self.vertices.extend_from_slice(&other.vertices);
-        self.meshes
-            .extend(other.meshes.iter().map(|(end, kind)| (end + base, *kind)));
-    }
-
-    /// What the mesh holding `vertex` baked.
-    pub fn kind_at(&self, vertex: u32) -> Gen3PrtKind {
-        let found = self.meshes.iter().find(|(end, _)| vertex < *end);
-        found.map_or(Gen3PrtKind::None, |(_, kind)| *kind)
-    }
-}
-
-/// `render geometry`'s `per_mesh_prt_data`, or none if any mesh's data does not
-/// hold exactly a vertex's worth for each of its vertices.
-pub fn read_gen3_prt(
-    tag: &TagFile,
-    model: &RenderModel,
-    meshes: &[RenderMesh],
-) -> Option<Gen3Prt> {
-    let geometry = tag.root().descend("render geometry")?;
-    let tag_meshes = elements(geometry, "meshes");
-    let data = elements(geometry, "per_mesh_prt_data*");
-    if tag_meshes.len() != meshes.len() || data.len() != meshes.len() {
-        return None;
-    }
-    // The tags on disk leave the policy at 0; only its field marks the rules.
-    let has_policy = tag_meshes
-        .first()
-        .is_some_and(|mesh| mesh.field("lighting policy").is_some());
-    let mut per_mesh = Vec::with_capacity(meshes.len());
-    for ((mesh, tag_mesh), element) in meshes.iter().zip(&tag_meshes).zip(&data) {
-        let kind = Gen3PrtKind::from_tag(*tag_mesh);
-        let kind = if has_policy && kind != Gen3PrtKind::Ambient {
-            Gen3PrtKind::None
-        } else {
-            kind
-        };
-        let bytes = element
-            .field("mesh pca data")
-            .and_then(|field| field.as_data())
-            .unwrap_or(&[]);
-        let mut prt = Gen3Prt::default();
-        prt.pad(mesh.vertices.len());
-        // Every coefficient of red, then green, then blue; the shaders read
-        // one gray channel.
-        let each = kind.coefficients() * CHANNELS * size_of::<f32>();
-        let fits = each > 0 && bytes.len() == each * mesh.vertices.len();
-        if fits {
-            let count = kind.coefficients();
-            for (vertex, chunk) in prt.vertices.iter_mut().zip(bytes.chunks_exact(each)) {
-                let word = |at: usize| {
-                    f32::from_le_bytes([chunk[at], chunk[at + 1], chunk[at + 2], chunk[at + 3]])
-                };
-                for (coefficient, value) in vertex.iter_mut().take(count).enumerate() {
-                    let sum: f32 = (0..CHANNELS)
-                        .map(|channel| word((channel * count + coefficient) * 4))
-                        .sum();
-                    *value = sum / CHANNELS as f32;
-                    if has_policy {
-                        *value = value.clamp(0.0, 1.0);
-                    }
-                }
-            }
-            // The transfer lies in the same frame as the mesh's own normals,
-            // rigid or skinned; the shader turns the light for any pose.
-            for vertex in &mut prt.vertices {
-                // `static_prt_linear_vs` unpacks its four from a byte stream.
-                if kind == Gen3PrtKind::Linear {
-                    vertex[..4]
-                        .iter_mut()
-                        .for_each(|value| *value = (*value + 1.0) * 0.5);
-                }
+    };
+    meshes.resize(usize::from(prefab.mesh_count), undrawn());
+    for mesh in &mut meshes {
+        // M `0x1401553B0`: a prefab's mesh is lit by instance.
+        mesh.flags = GeometryMeshFlags { vertex_color: false, per_instance_lighting: true, no_lightmap: false, ..mesh.flags };
+        if mesh.lighting == MeshLighting::VertexColor {
+            mesh.lighting = MeshLighting::Probe;
+        }
+        for part in mesh.pieces.iter_mut().flat_map(|piece| piece.parts.iter_mut()) {
+            if let Some(&material) = prefab.material_remap.get(usize::from(part.material_index)) {
+                part.material_index = material;
             }
         }
-        let kind = if fits { kind } else { Gen3PrtKind::None };
-        per_mesh.push((prt.vertices, kind));
     }
-    let order = crate::models::render_models::mesh_order(model, meshes.len());
-    Some(in_preview_order(
-        &per_mesh,
-        order.iter().map(|(_, _, mesh)| *mesh),
-    ))
+    Ok(Arc::new(RenderGeometry { meshes: meshes.into() }))
 }
 
-/// Each mesh's coefficients laid out as the preview lays out its vertices.
-fn in_preview_order(
-    per_mesh: &[(Vec<[f32; COEFFICIENTS]>, Gen3PrtKind)],
-    order: impl Iterator<Item = usize>,
-) -> Gen3Prt {
-    let mut prt = Gen3Prt::default();
-    for (vertices, kind) in order.filter_map(|mesh| per_mesh.get(mesh)) {
-        prt.vertices.extend_from_slice(vertices);
-        prt.meshes.push((prt.vertices.len() as u32, *kind));
+/// [`LevelGeometry::vertex_light_offsets`]. `drawn`: the lightmap tag, but for
+/// [`GeometrySource::Structure`].
+fn vertex_light_offsets(
+    tags: &Tags,
+    game: GameId,
+    source: GeometrySource,
+    drawn: &TagKey,
+    owners: &[MeshOwner],
+) -> Result<Box<[Option<u32>]>, StructureError> {
+    let by_offset = match game {
+        GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => source != GeometrySource::Structure,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => false,
+    };
+    if !by_offset {
+        return Ok(vec![None; owners.len()].into());
     }
-    prt
+    let lightmap = tags.runtime::<LightmapBsp>(drawn, &()).map_err(StructureError::Tag)?;
+    let offset = |owner: &MeshOwner| match *owner {
+        MeshOwner::Cluster(cluster) => {
+            let record = lightmap.clusters.get(usize::from(cluster)).filter(|record| record.pervertex_block.is_some())?;
+            Some(record.pervertex_offset as u32)
+        }
+        MeshOwner::InstanceDefinition(_) => None,
+    };
+    Ok(owners.iter().map(offset).collect())
 }
 
 /// The last five coefficients' functions as `n * M * n`, in the game's order
@@ -439,8 +261,9 @@ pub fn second_order_rotation(
 }
 
 #[cfg(test)]
-mod prt_tests {
+mod tests {
     use super::*;
+    use crate::structures::structures::{InstanceDefinitionInfo, MeshInfo, StructureClusterInfo};
 
     fn evaluate(coefficients: [f32; 5], n: [f32; 3]) -> f32 {
         let term = |m: &[[f32; 3]; 3]| -> f32 {
@@ -490,66 +313,50 @@ mod prt_tests {
         assert!((evaluate(stored, at(about_x)) - evaluate(stored, n)).abs() > 0.01);
     }
 
+    fn structure(clusters: &[Option<u16>], definitions: &[u16], meshes: usize) -> StructureBspModel {
+        let mut structure = StructureBspModel::empty(GameId::Halo4, 0);
+        structure.clusters = clusters.iter().map(|&mesh| StructureClusterInfo { mesh, ..StructureClusterInfo::default() }).collect();
+        structure.definitions =
+            definitions.iter().map(|&mesh| InstanceDefinitionInfo { mesh: Some(mesh), ..InstanceDefinitionInfo::default() }).collect();
+        structure.meshes = vec![MeshInfo::default(); meshes];
+        structure
+    }
+
     #[test]
-    fn a_vertex_finds_its_mesh_and_past_the_end_there_is_none() {
-        let prt = Gen3Prt {
-            vertices: Vec::new(),
-            meshes: vec![(4, Gen3PrtKind::Ambient), (9, Gen3PrtKind::Quadratic)],
+    fn the_first_cluster_owns_a_mesh_and_a_definition_only_what_no_cluster_has() {
+        let owners = mesh_owners(&structure(&[Some(1), None, Some(1)], &[1, 2, 9], 4));
+        assert_eq!(*owners, [UNOWNED, MeshOwner::Cluster(0), MeshOwner::InstanceDefinition(1), UNOWNED]);
+    }
+
+    /// Two own meshes, a prefab of one and a prefab of three: numbers run
+    /// through all of them.
+    #[test]
+    fn prefab_meshes_are_numbered_behind_the_own_ones() {
+        let numbered = |nodes: std::ops::Range<i16>| {
+            Arc::new(RenderGeometry { meshes: nodes.map(|node| GeometryMesh { rigid_node: Some(node), ..undrawn() }).collect() })
         };
-        assert_eq!(prt.kind_at(3), Gen3PrtKind::Ambient);
-        assert_eq!(prt.kind_at(4), Gen3PrtKind::Quadratic);
-        assert_eq!(prt.kind_at(9), Gen3PrtKind::None);
+        let geometry = LevelGeometry {
+            source: GeometrySource::Structure,
+            drawn: numbered(0..2),
+            prefabs: vec![numbered(2..3), numbered(3..6)],
+            owners: vec![UNOWNED; 6].into(),
+            vertex_light_offsets: vec![None; 6].into(),
+        };
+        let found: Vec<Option<i16>> = (0..geometry.len() + 1).map(|mesh| geometry.mesh(mesh).and_then(|mesh| mesh.rigid_node)).collect();
+        assert_eq!(found, [Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), None]);
     }
 
     #[test]
-    fn coefficients_follow_the_previews_order_not_the_tags() {
-        let vertex = |value: f32| [value; COEFFICIENTS];
-        let per_mesh = [
-            (vec![vertex(0.0), vertex(0.5)], Gen3PrtKind::Ambient),
-            (vec![vertex(1.0)], Gen3PrtKind::Quadratic),
-        ];
-        let prt = in_preview_order(&per_mesh, [1, 0].into_iter());
-        assert_eq!(prt.vertices[0][0], 1.0);
-        assert_eq!(prt.vertices[2][0], 0.5);
-        assert_eq!(prt.kind_at(0), Gen3PrtKind::Quadratic);
-        assert_eq!(prt.kind_at(1), Gen3PrtKind::Ambient);
-    }
-
-    #[test]
-    fn a_mesh_two_permutations_share_appears_twice() {
-        let per_mesh = [(vec![[0.0; COEFFICIENTS]], Gen3PrtKind::Ambient)];
-        assert_eq!(
-            in_preview_order(&per_mesh, [0, 0].into_iter())
-                .vertices
-                .len(),
-            2
-        );
-    }
-
-    #[test]
-    fn an_attached_object_keeps_its_transfer_and_padding_stays_empty() {
-        let mut prt = in_preview_order(
-            &[(vec![[0.25; COEFFICIENTS]; 2], Gen3PrtKind::Linear)],
-            [0].into_iter(),
-        );
-        prt.pad(3);
-        let other = in_preview_order(
-            &[(vec![[0.5; COEFFICIENTS]; 4], Gen3PrtKind::Ambient)],
-            [0].into_iter(),
-        );
-        prt.append(&other);
-        assert_eq!(prt.vertices.len(), 9);
-        assert_eq!(prt.vertices[5][0], 0.5);
-        assert_eq!(prt.kind_at(1), Gen3PrtKind::Linear);
-        assert_eq!(prt.kind_at(4), Gen3PrtKind::None, "padding");
-        assert_eq!(prt.kind_at(5), Gen3PrtKind::Ambient);
-        assert_eq!(prt.kind_at(9), Gen3PrtKind::None);
-    }
-
-    #[test]
-    fn padding_keeps_parallel() {
-        let mut prt = Gen3Prt::default();
-        prt.pad(3);
-        assert_eq!(prt.vertices.len(), 3);
+    fn only_a_lightmap_that_fits_gives_the_meshes() {
+        let pixels = LightmapValidity { checksum: true, mesh_count: true, bitmaps: true, ..LightmapValidity::default() };
+        let vertices = LightmapValidity { bitmaps: false, per_vertex: true, ..pixels };
+        assert_eq!(source_of(GameId::Halo3, &pixels), GeometrySource::LightmapCopy);
+        assert_eq!(source_of(GameId::Halo3, &vertices), GeometrySource::PerVertexSet);
+        assert_eq!(source_of(GameId::HaloReach, &vertices), GeometrySource::LightmapCopy);
+        // Halo 4 counts instances, materials and compression infos too.
+        assert_eq!(source_of(GameId::Halo4, &pixels), GeometrySource::Structure);
+        assert_eq!(source_of(GameId::Halo2, &LightmapValidity { checksum: true, ..LightmapValidity::default() }), GeometrySource::LightmapCopy);
+        assert_eq!(source_of(GameId::HaloCe, &pixels), GeometrySource::Structure);
+        assert_eq!(source_of(GameId::Halo3, &LightmapValidity { checksum: false, ..pixels }), GeometrySource::Structure);
     }
 }

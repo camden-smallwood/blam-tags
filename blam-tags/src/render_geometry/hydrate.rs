@@ -14,11 +14,12 @@
 //! code (`crate::jms`, etc.) walks the same shape regardless of
 //! origin.
 
+use crate::tag_files::read_plan::{ReadPlan, Reads, Want};
 use crate::tag_files::tag_groups::{TagStruct, TagStructMut};
 use crate::tag_files::tag_fields::TagFieldData;
 use crate::monolithic::FixupAddress;
 use crate::render_geometry::{
-    decode_vertex_buffer, AuthorVertex, MeshVertexType, RenderGeometryResource,
+    decode_vertex_buffer, MeshVertexType, RenderGeometryResource, VertexIn,
 };
 use crate::TagFile;
 use crate::TagOptions;
@@ -197,6 +198,25 @@ pub fn author_geometry_populated(tag: &TagFile) -> Option<bool> {
     if seen { Some(all) } else { None }
 }
 
+/// What says which buffers a mesh has and how to read them.
+struct MeshFields;
+
+impl MeshFields {
+    const VERTEX_BUFFERS: usize = 0;
+    const INDEX_BUFFER: usize = 1;
+    const INDEX_KIND: usize = 2;
+    const VERTEX_TYPE: usize = 3;
+}
+
+impl Reads for MeshFields {
+    const FIELDS: &'static [Want] = &[
+        Want::new("vertex buffer indices"),
+        Want::new("index buffer index"),
+        Want::new("index buffer type"),
+        Want::new("vertex type"),
+    ];
+}
+
 /// Decoded geometry for one geometry struct.
 struct GeometryPlan {
     path: &'static str,
@@ -205,7 +225,7 @@ struct GeometryPlan {
 
 /// Decoded geometry for one mesh.
 struct MeshPlanItem {
-    vertices: Vec<AuthorVertex>,
+    vertices: Vec<VertexIn>,
     indices: Vec<u32>,
     is_index32: bool,
     /// The mesh's `index buffer type`, carried so the author-format block can
@@ -260,9 +280,10 @@ fn build_plan(
     // in place. That is the MCC PC form, and every reader (the JMS, ASS and
     // preview paths) applies the node map itself. Remapping here as well
     // sent each influence through the map twice, onto the wrong bone.
+    let fields = meshes.plan::<MeshFields>();
     let mut items = Vec::with_capacity(meshes.len());
     for mesh in meshes.iter() {
-        items.push(decode_mesh(&mesh, &resource, primary)?);
+        items.push(decode_mesh(&mesh, &fields, &resource, primary)?);
     }
 
     Ok(Some(GeometryPlan { path, meshes: items }))
@@ -270,11 +291,16 @@ fn build_plan(
 
 fn decode_mesh(
     mesh: &TagStruct<'_>,
+    fields: &ReadPlan,
     resource: &RenderGeometryResource,
     primary: &[u8],
 ) -> Result<MeshPlanItem, HydrateError> {
-    let vbi0 = read_vbi_slot(mesh, 0);
-    let ibi: i64 = mesh.read_int_any("index buffer index").unwrap_or(-1) as i64;
+    let option = |field| Some(mesh.planned(fields, field)?.enum_option()?.to_owned());
+    let vbi0 = first_vertex_buffer(mesh, fields);
+    let ibi = mesh
+        .planned(fields, MeshFields::INDEX_BUFFER)
+        .and_then(|field| field.value()?.int_any())
+        .unwrap_or(-1) as i64;
 
     // Mesh has no primary vertex buffer — empty mesh / instance
     // imposter / etc. Soft skip without checking vertex type.
@@ -283,7 +309,7 @@ fn decode_mesh(
             vertices: Vec::new(),
             indices: Vec::new(),
             is_index32: false,
-            index_kind: mesh.read_enum_name("index buffer type"),
+            index_kind: option(MeshFields::INDEX_KIND),
         });
     }
 
@@ -301,7 +327,7 @@ fn decode_mesh(
     // name. A name nothing knows is reported, not fatal: the caller decides
     // whether a mesh it cannot read is worth failing the whole tag over.
     // Resolved after the buffer is in hand so the report can name the stride.
-    let vt_name = mesh.read_enum_name("vertex type").unwrap_or_default();
+    let vt_name = option(MeshFields::VERTEX_TYPE).unwrap_or_default();
     let vertex_type = MeshVertexType::from_schema_name(&vt_name).ok_or_else(|| {
         HydrateError::UnknownVertexType {
             name: vt_name.clone(),
@@ -364,16 +390,16 @@ fn decode_mesh(
         vertices,
         indices,
         is_index32,
-        index_kind: mesh.read_enum_name("index buffer type"),
+        index_kind: option(MeshFields::INDEX_KIND),
     })
 }
 
-fn read_vbi_slot(mesh: &TagStruct<'_>, slot: usize) -> i64 {
-    let Some(arr) = mesh.field("vertex buffer indices").and_then(|f| f.as_array()) else {
-        return -1;
-    };
-    let Some(elem) = arr.element(slot) else { return -1; };
-    elem.read_int_any("vertex buffer index").unwrap_or(-1) as i64
+/// The mesh's main vertex buffer; -1: none.
+fn first_vertex_buffer(mesh: &TagStruct<'_>, fields: &ReadPlan) -> i64 {
+    let first = mesh
+        .planned(fields, MeshFields::VERTEX_BUFFERS)
+        .and_then(|field| field.as_array()?.element(0)?.read_int_any("vertex buffer index"));
+    first.unwrap_or(-1) as i64
 }
 
 fn decode_u16_be(bytes: &[u8]) -> Vec<u32> {
@@ -424,7 +450,7 @@ fn apply_plan(tag: &mut TagFile, plan: &GeometryPlan) -> Result<usize, HydrateEr
     Ok(hydrated)
 }
 
-fn write_raw_vertices(pmt_elem: &mut TagStructMut<'_>, vertices: &[AuthorVertex]) {
+fn write_raw_vertices(pmt_elem: &mut TagStructMut<'_>, vertices: &[VertexIn]) {
     let Some(mut rv_field) = pmt_elem.field_mut("raw vertices") else { return; };
     let Some(mut rv) = rv_field.as_block_mut() else { return; };
     rv.clear();
@@ -497,7 +523,7 @@ fn write_index_kind(pmt_elem: &mut TagStructMut<'_>, index_kind: Option<&str>) {
     let _ = field.set(replacement);
 }
 
-fn write_vertex(elem: &mut TagStructMut<'_>, v: &AuthorVertex) {
+fn write_vertex(elem: &mut TagStructMut<'_>, v: &VertexIn) {
     set_point3d(elem, "position", v.position);
     set_point3d(elem, "normal", v.normal);
     set_point3d(elem, "tangent", v.tangent);
@@ -511,7 +537,7 @@ fn write_vertex(elem: &mut TagStructMut<'_>, v: &AuthorVertex) {
     if let Some(mut idx_arr_field) = elem.field_mut("node indices")
         && let Some(mut idx_arr) = idx_arr_field.as_array_mut() {
             for k in 0..idx_arr.len() {
-                let idx_value = v.node_sets.get(k).map(|p| p.0).unwrap_or(0);
+                let idx_value = v.nodes.get(k).copied().unwrap_or(0);
                 let Some(mut row) = idx_arr.element_mut(k) else { continue; };
                 set_int_first_field(&mut row, idx_value as i128);
             }
@@ -519,7 +545,7 @@ fn write_vertex(elem: &mut TagStructMut<'_>, v: &AuthorVertex) {
     if let Some(mut wt_arr_field) = elem.field_mut("node weights")
         && let Some(mut wt_arr) = wt_arr_field.as_array_mut() {
             for k in 0..wt_arr.len() {
-                let w = v.node_sets.get(k).map(|p| p.1).unwrap_or(0.0);
+                let w = v.weights.get(k).copied().unwrap_or(0.0);
                 let Some(mut row) = wt_arr.element_mut(k) else { continue; };
                 set_real_first_field(&mut row, w);
             }
