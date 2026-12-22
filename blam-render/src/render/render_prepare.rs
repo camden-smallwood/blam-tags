@@ -1592,32 +1592,29 @@ impl DrawStore {
         let mut fresh: Vec<(PassKey, u16, &PlannedDraw)> = Vec::new();
         let mut seen: HashSet<PassKey, Quick> = HashSet::default();
         let mut memo = Memo(None);
+        let mut numbers = Vec::with_capacity(work.plan.stages.iter().map(|stage| stage.draws.len()).sum());
+        let mut missing = Vec::new();
         for (stage, planned) in work.draws() {
             let key = key_of(planned);
-            if memo.get(&key).is_some() {
-                continue;
-            }
-            memo.set(key, 0);
-            if self.passes.find(&key, work.now).is_none() && seen.insert(key) {
-                fresh.push((key, stage, planned));
+            if let Some(at) = memo.get(&key) {
+                numbers.push(at);
+            } else if let Some(at) = self.passes.find(&key, work.now) {
+                numbers.push(memo.set(key, at));
+            } else {
+                if seen.insert(key) {
+                    fresh.push((key, stage, planned));
+                }
+                missing.push((numbers.len(), key));
+                numbers.push(0);
             }
         }
         if !fresh.is_empty() {
             self.meet(work, cx, fresh);
+            for (index, key) in missing {
+                numbers[index] = self.passes.places[&key];
+            }
         }
-        let mut memo = Memo(None);
-        work.draws()
-            .map(|(_, planned)| {
-                let key = key_of(planned);
-                match memo.get(&key) {
-                    Some(at) => at,
-                    None => {
-                        let at = self.passes.places[&key];
-                        memo.set(key, at)
-                    }
-                }
-            })
-            .collect()
+        numbers
     }
 
     /// Reads up on passes drawn for the first time.

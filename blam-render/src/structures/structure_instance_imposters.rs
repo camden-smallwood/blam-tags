@@ -255,8 +255,8 @@ struct BspImposters {
     entries: Range<usize>,
     /// The BSP's instance groups with the connect's distances.
     groups: Vec<InstanceGroup>,
-    /// Scene slots of all of the BSP's pieces, by instance.
-    pieces: Vec<(u16, u32)>,
+    /// Scene slots replaced by each group, resolved once as the BSP loads.
+    group_slots: Vec<Vec<u32>>,
     /// `None`: the BSP has no usable group data.
     query: Option<GroupQuery>,
 }
@@ -431,7 +431,9 @@ impl InstanceImposters {
             bsp,
             entries: first_entry..self.entries.len(),
             groups: groups.to_vec(),
-            pieces: places.pieces_in(bsp),
+            group_slots: groups.iter().map(|group| {
+                group.instances.iter().flat_map(|&member| places.pieces_of(bsp, member)).copied().collect()
+            }).collect(),
             query,
         });
     }
@@ -464,12 +466,8 @@ impl InstanceImposters {
                     out.instances.push((entry.slot, alpha_beside(byte)));
                 }
             }
-            for members in reach.groups.iter().filter_map(|group| bsp.groups.get(usize::from(*group))) {
-                for &member in &members.instances {
-                    let first = bsp.pieces.partition_point(|(instance, _)| *instance < member);
-                    let slots = bsp.pieces[first..].iter().take_while(|(instance, _)| *instance == member);
-                    out.replaced.extend(slots.map(|(_, slot)| *slot));
-                }
+            for slots in reach.groups.iter().filter_map(|group| bsp.group_slots.get(usize::from(*group))) {
+                out.replaced.extend_from_slice(slots);
             }
         }
         out.replaced.sort_unstable();
@@ -766,12 +764,13 @@ fn with_distances(tree: &Arc<InstanceGroupTree>, groups: &[InstanceGroup]) -> Ar
 
 /// Every entry of `groups` is reached with its group.
 fn mark_groups(entries: &[Entry], groups: &[u16], reached: &mut [Reached]) {
-    let groups: BTreeSet<u16> = groups.iter().copied().collect();
-    if groups.is_empty() {
-        return;
+    let Some(&last) = groups.iter().max() else { return };
+    let mut selected = vec![false; usize::from(last) + 1];
+    for &group in groups {
+        selected[usize::from(group)] = true;
     }
     for (entry, reached) in entries.iter().zip(reached) {
-        if groups.contains(&entry.imposter.group) {
+        if selected.get(usize::from(entry.imposter.group)) == Some(&true) {
             *reached = Reached::Group;
         }
     }
@@ -837,11 +836,6 @@ impl StructurePlaces {
 
     fn pieces_of(&self, bsp: BspIndex, instance: u16) -> &[u32] {
         self.pieces.get(&(bsp, instance)).map_or(&[], Vec::as_slice)
-    }
-
-    fn pieces_in(&self, bsp: BspIndex) -> Vec<(u16, u32)> {
-        let of_bsp = self.pieces.range((bsp, 0)..=(bsp, u16::MAX));
-        of_bsp.flat_map(|(&(_, instance), slots)| slots.iter().map(move |slot| (instance, *slot))).collect()
     }
 
     fn clusters_of(&self, slot: u32) -> &[ClusterReference] {
