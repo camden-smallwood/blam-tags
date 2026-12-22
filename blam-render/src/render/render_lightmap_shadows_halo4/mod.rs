@@ -552,6 +552,29 @@ impl FrameFeature<Halo4Game> for H4ObjectShadows {
         }
     }
 
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) {
+        // A later camera can select a different caster layout or switch
+        // between depth comparison, soft variance and blob shadows.
+        let casters: Vec<_> = cx.visible.set.instances.iter().filter_map(|&(slot, _)| {
+            let row = cx.world.instance(slot);
+            (row.object.is_some() && row.tags.intersects(DrawableTags::SHADOW_CASTER)).then_some(slot)
+        }).collect();
+        let Some(&first) = casters.first() else { return };
+        let bounds = shadow_box([0.0, 0.0, -1.0], cx.input.view.position, 1.0, 1.0, false).1;
+        let side = MOST_PIXELS;
+        let view = ShadowRules::HALO4.apply.caster.camera(bounds.camera(side));
+        let modes = [
+            ShadowMode::Compare(ShadowFilter::Point),
+            ShadowMode::Variance { blob: false, bounds_test: false },
+            ShadowMode::Variance { blob: true, bounds_test: false },
+        ];
+        let draws: Vec<_> = modes.into_iter().enumerate().map(|(i, mode)| ShadowDraw {
+            object: None, slot: i as u32, view, side, bounds, alpha: 1.0, mode,
+            casters: if i == 0 { casters.clone() } else { vec![first] },
+        }).collect();
+        self.receiver.stages(cx, &draws, Halo4Slot::Shadows, out);
+    }
+
     fn edited(&mut self, cx: &StepContext<'_>, edit: &EditReport) {
         self.casters.edited(cx.world.instances, edit);
         for slots in &mut self.imposters {

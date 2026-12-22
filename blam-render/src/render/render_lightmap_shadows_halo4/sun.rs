@@ -156,14 +156,38 @@ impl FrameFeature<Halo4Game> for H4SunShadows {
     fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
         if let Some(cascades) = cx.game.halo4().and_then(|view| view.shadows.sun.as_ref()) {
             out.push(TargetDesc::sized(TargetId::SunShadowMap, DEPTH_FORMAT, [cascades.side; 2]));
+        } else if cx.input.all_clusters {
+            out.push(TargetDesc::sized(TargetId::SunShadowMap, DEPTH_FORMAT, [800; 2]));
         }
     }
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) {
-        let Some(cascades) = cx.game.halo4().and_then(|view| view.shadows.sun.as_ref()) else { return };
-        let Some(camera) = self.camera_bsp(cx.visible.start.map(|cluster| cluster.bsp)) else { return };
+        if let Some(cascades) = cx.game.halo4().and_then(|view| view.shadows.sun.as_ref())
+            && let Some(camera) = self.camera_bsp(cx.visible.start.map(|cluster| cluster.bsp))
+        {
+            self.emit(cx, out, camera, cascades, false);
+        }
+    }
+
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) {
+        // All cascades use the same pipeline formats. One uncropped set of
+        // casters covers every BSP, even from a camera outside the map.
+        if let Some(camera) = self.bsps.iter().find(|bsp| bsp.settings.cascades != 0)
+            && let Some(maps) = cascades(&cx.input.view, camera.direction, &camera.settings)
+        {
+            self.emit(cx, out, camera, &maps, true);
+        }
+    }
+
+    fn edited(&mut self, cx: &StepContext<'_>, edit: &EditReport) {
+        self.casters.edited(cx.world.instances, edit);
+    }
+}
+
+impl H4SunShadows {
+    fn emit(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>, camera: &BspShadow, cascades: &SunCascades, warm: bool) {
         let Some(inverse) = invert(&cx.input.view.view_projection()) else { return };
-        let agreeing: Vec<_> = self.bsps.iter().filter(|bsp| dot(bsp.direction, camera.direction) >= SUN_AGREEMENT).collect();
+        let agreeing: Vec<_> = self.bsps.iter().filter(|bsp| warm || dot(bsp.direction, camera.direction) >= SUN_AGREEMENT).collect();
         let excluded = self.excluded(&cx.world.assets.origins);
         let meshes: Vec<_> = agreeing.iter().filter_map(|bsp| bsp.merged).collect();
         let taps = match camera.settings.quality { 1 => 12.0, 2 => 6.0, _ => 8.0 };
@@ -177,13 +201,13 @@ impl FrameFeature<Halo4Game> for H4SunShadows {
                 let states = cx.world.objects;
                 if object.at() < states.len() {
                     let row = states.row(object);
-                    if row.shown && sphere_test(&planes, &row.sphere) != SphereTest::Outside {
+                    if warm || row.shown && sphere_test(&planes, &row.sphere) != SphereTest::Outside {
                         flagged.extend(self.casters.of_object(object).iter().copied().filter(|&slot| cx.input.shows(cx.world, slot)));
                     }
                 }
             }
             let individual: Vec<_> = agreeing.iter().filter_map(|bsp| excluded.get(&bsp.index)).flatten().copied()
-                .filter(|&slot| sphere_test(&planes, &cx.world.sphere(slot)) != SphereTest::Outside).collect();
+                .filter(|&slot| warm || sphere_test(&planes, &cx.world.sphere(slot)) != SphereTest::Outside).collect();
             let state = PassState { depth_write: true, cull: CullKey::NONE, bias: DepthBiasKey::new(0, -SLOPE_BIAS),
                 write_mask: [0; 4], ..PassState::default() };
             let generate = ShadowGenerate { entry: SHADOW_GENERATE, state: state.clone(),
@@ -221,11 +245,10 @@ impl FrameFeature<Halo4Game> for H4SunShadows {
                 .chain([[frustum.bias, frustum.filter_width, taps, cascades.side as f32]]).collect();
             out.push(Halo4Slot::FloatingShadows, self.apply.draw(StageId::SunShadowApply, &cx.input.view,
                 TargetSet { color: vec![MASK], ..TargetSet::default() }, &[TargetRef::Depth, MAP], quad_values(rows)));
+            if warm {
+                break;
+            }
         }
-    }
-
-    fn edited(&mut self, cx: &StepContext<'_>, edit: &EditReport) {
-        self.casters.edited(cx.world.instances, edit);
     }
 }
 
