@@ -4,13 +4,28 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use blam_shade::hlsl::wgpu_layout::attribute_location;
-use blam_sim::decorators::decorator_bake::BspDecoratorSet;
+use blam_sim::decorators::decorator_bake::{BspDecoratorSet, instance_transform};
 use blam_sim::decorators::decorator_rules::InstanceEncoding;
 use blam_tags::render_geometry::RenderMeshView;
 
 use crate::rasterizer::rasterizer_vertex_definitions::{VertexAttribute, VertexFormat, VertexLayout};
 
 pub(super) const INSTANCE_BYTES: usize = 16;
+
+/// The block-local bounds used by the shader to place one set of plant rows.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PlacementSpace {
+    pub encoding: InstanceEncoding,
+    pub min: [f32; 3],
+    pub size: [f32; 3],
+}
+
+impl PlacementSpace {
+    pub(crate) fn transform(self, bytes: &[u8], row: u32) -> Option<[f32; 12]> {
+        let placements = bytes.as_chunks::<INSTANCE_BYTES>().0;
+        instance_transform(self.encoding, placements.get(row as usize)?, self.min, self.size)
+    }
+}
 /// TEXCOORD7 is unused on all decorator vertex layouts.
 pub(super) const STRIP_PLACE: u32 = 14;
 

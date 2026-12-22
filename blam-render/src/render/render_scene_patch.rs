@@ -30,11 +30,12 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use blam_sim::animations::clip_poses::ObjectClips;
 use blam_sim::effects::surroundings::Surroundings;
 use blam_sim::objects::carried::CarriedThings;
 use blam_sim::objects::object_definitions::{FarModelKind, ObjectModel};
 use blam_sim::objects::object_placement::{LevelObjects, ObjectIndex, ObjectOrigin, placed_object_transform};
-use blam_sim::objects::object_states::{ObjectLight, ObjectStateEdit, ObjectStates};
+use blam_sim::objects::object_states::{ObjectLight, ObjectStateEdit, ObjectStates, PreparedObjectRows};
 use blam_sim::objects::objects::sphere_contact_cluster;
 use blam_sim::render::render_objects_static_lighting::{MovedLight, ObjectLighter};
 use blam_sim::scenario::level_edit::{LevelUpdate, PlacedKind, ScenarioChange};
@@ -53,13 +54,13 @@ use blam_tags::math::{RealEulerAngles3d, RealPoint3d};
 use blam_tags::{TagKey, TagLoadError};
 
 use crate::decorators::decorator_layer::{DecoratorSetBuffers, DecoratorSets};
-use crate::main::preview_load::SceneBase;
+use crate::main::preview_load::{SceneBase, level_surroundings};
 use crate::objects::cloth::CLOTH;
 use crate::render::render_instance::{DrawableTags, Instance, InstanceHandle, InstanceTable, PartChoice, PickId, pick_kind};
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_mesh::MeshId;
 use crate::render::render_object_imposters::ImposterBuilder;
-use crate::render::render_object_layer::{ObjectLayer, ObjectSlots, place_object};
+use crate::render::render_object_layer::{ObjectLayer, ObjectSlots, complete_slots, place_object};
 use crate::render::render_object_model::{ModelMeshes, ModelRules, ObjectModelBuilder, RegionOrder, WantedParts};
 use crate::render::render_rules::RenderRules;
 use crate::render::render_scene_sink::SceneSink;
@@ -94,14 +95,14 @@ pub struct WorldEdit {
     /// What changed, by placement, for the app's selection and for features.
     pub placements: Vec<PlacementSlot>,
     /// The level's objects after the change, when objects were added or made
-    /// again. The editor leaves it `None`: the load driver fills it after
-    /// `prepare`, and `RenderWorld::edit` applies it before `states` and `rows`.
+    /// again. The editor carries the prepared object rows; the load driver
+    /// supplies the surroundings of the final transforms before the edit is applied.
     /// Without it an added object would have no row and no effects.
     pub objects: Option<ReplacedObjects>,
     pub notes: Vec<String>,
 }
 
-/// What `ObjectStates::replace_objects`, `EffectWorld::set_surroundings` and
+/// What `ObjectStates::replace_prepared`, `EffectWorld::set_surroundings` and
 /// `EffectWorld::replace_objects` take.
 pub struct ReplacedObjects {
     pub objects: Arc<LevelObjects>,
@@ -109,6 +110,8 @@ pub struct ReplacedObjects {
     pub family: Vec<ObjectIndex>,
     pub around: Arc<dyn Surroundings>,
     pub tags: Tags,
+    /// Rest stacks decoded and suspension settled by the edit worker.
+    pub prepared: PreparedObjectRows,
 }
 
 pub enum RowEdit {
@@ -207,8 +210,8 @@ pub trait WorldEditor: Send + Sync {
 
     /// For an object page, after its first whole picture: the meshes and
     /// materials that `WantedParts::Of` left out, for every model of the
-    /// object, far models too. Only `added` and `placed` are filled (the same
-    /// slots, the fuller `ModelMeshes`), so the picture does not change.
+    /// object, far models too. Existing slots are retained; meshes for other
+    /// preview selections get hidden slots until that selection is used.
     /// `None`: nothing is missing, or a level.
     fn complete(&self, world: &EditView, tags: &Tags) -> Result<Option<WorldEdit>, EditRefused>;
 
@@ -555,6 +558,7 @@ struct Plan {
     found: Vec<Found>,
     /// Objects of deleted placements.
     gone: Vec<ObjectIndex>,
+    replacement: Option<ReplacedObjects>,
 }
 
 impl Plan {
@@ -637,8 +641,15 @@ impl<R: ModelRules> LevelEditor<R> {
         seats.retain(|seat| !is_made(seat.object));
 
         let mut states = ObjectStates::clone(&world.objects);
+        let mut prepared_rows = None;
         if !family.is_empty() {
-            states.replace_objects(Arc::clone(objects), &family);
+            let mut prepared = PreparedObjectRows::new(objects, &family, &ObjectClips::new(tags));
+            // Suspension casts hit the edited level's structure, without
+            // querying other objects. Effects need the final posed colliders.
+            let around = level_surroundings(&change.level, &world.objects, tags);
+            prepared.settle(objects, around.as_ref());
+            states.replace_prepared(Arc::clone(objects), &family, prepared.clone());
+            prepared_rows = Some((prepared, around));
             let tops = made_places(objects, &states, &family, &seats);
             seats.extend(seat_made(world, &mut states, &family, &tops));
             seats.sort_unstable_by_key(|seat| seat.object);
@@ -661,7 +672,10 @@ impl<R: ModelRules> LevelEditor<R> {
         } else {
             shown.iter().map(|(object, _)| object).filter(|object| nearest_placed(*object).is_some_and(|placed| gone.contains(&placed))).collect()
         };
-        Plan { objects: Arc::clone(objects), states, named, seats, found, gone }
+        let replacement = prepared_rows.map(|(prepared, around)| ReplacedObjects {
+            objects: Arc::clone(objects), family, prepared, around, tags: tags.clone(),
+        });
+        Plan { objects: Arc::clone(objects), states, named, seats, found, gone, replacement }
     }
 
     /// The states of the plan's objects: places, clusters and light.
@@ -1147,7 +1161,7 @@ impl<R: ModelRules> WorldEditor for LevelEditor<R> {
                 rows.entry(object).or_default().push(slot);
             }
         }
-        let job = Job { world, change, tags, plan, rows };
+        let mut job = Job { world, change, tags, plan, rows };
         let states = self.states(&job)?;
         let added = self.sink(world);
         let base = added.base;
@@ -1166,10 +1180,12 @@ impl<R: ModelRules> WorldEditor for LevelEditor<R> {
                 self.keep(making.edit.added);
                 return Err(why);
             }
+            crate::render::render_lightmap_shadows_dx9::install_edit(&cx, &mut making.edit.added);
         }
         let Making { mut edit, next } = making;
         self.give(base, &mut edit, next);
         self.note_offsets(&job);
+        edit.objects = job.plan.replacement.take();
         Ok(edit)
     }
 
@@ -1203,19 +1219,28 @@ impl<R: ModelRules> WorldEditor for LevelEditor<R> {
             }
             whole.push((object, meshes));
         }
-        if edit.added.scene.meshes.is_empty() {
-            // Materials without a mesh wait for the next edit.
-            self.keep(edit.added);
-            return Ok(None);
-        }
         for (object, [model, far_model]) in whole {
             if model.is_some() || far_model.is_some() {
-                let near = slots_of(&world.instances, object, model.as_deref());
-                let far = slots_of(&world.instances, object, far_model.as_deref());
+                let mut near = slots_of(&world.instances, object, model.as_deref());
+                let mut far = slots_of(&world.instances, object, far_model.as_deref());
+                if let Some(model) = &model {
+                    complete_slots(&mut edit.added, &world.objects, object, model, &mut near);
+                }
+                if let Some(model) = &far_model {
+                    complete_slots(&mut edit.added, &world.objects, object, model, &mut far);
+                }
                 edit.placed.push((object, ObjectSlots { model, near, far_model, far, ..ObjectSlots::default() }));
             }
         }
-        self.give(base, &mut edit, base.instance);
+        let rows = std::mem::take(&mut edit.added.scene.instances);
+        if edit.added.scene.meshes.is_empty() && rows.is_empty() {
+            self.keep(edit.added);
+            return Ok(None);
+        }
+        crate::render::render_lightmap_shadows_dx9::install_edit(&cx, &mut edit.added);
+        let next = base.instance + rows.len() as u32;
+        edit.rows.extend(rows.into_iter().map(|row| RowEdit::Push { row: Box::new(row), clusters: Vec::new() }));
+        self.give(base, &mut edit, next);
         Ok(Some(edit))
     }
 
@@ -1318,7 +1343,9 @@ mod tests {
         ];
         let slots = ObjectSlots { model: model(&[9, 10]), near: vec![(4, 0), (30, 1)], far_model: model(&[2]), far: vec![(31, 0)], ..ObjectSlots::default() };
         edit.placed = vec![(ObjectIndex(1), slots)];
-        edit.decorators = vec![DecoratorSetBuffers { bsp: 0, set: 0, slots: 32..35, spheres: Vec::new(), clusters: Vec::new() }];
+        let mut decorators = DecoratorSetBuffers::empty(0, 0, 32);
+        decorators.slots = 32..35;
+        edit.decorators = vec![decorators];
 
         edit.rebase(SceneBase { mesh: 12, material: 25, instance: 100 });
 

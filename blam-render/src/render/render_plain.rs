@@ -8,13 +8,14 @@ use blam_shade::interface::{BlockLifetime, TextureKind};
 use blam_shade::stage::ShaderStage;
 use blam_sim::render_methods::material_resolve::textures::{DetailComposition, DetailFunction};
 use blam_tags::math::real_math::unit_or_unchanged;
+use blam_tags::render_geometry::LevelVertexLayout;
 
 use crate::cache::texture_cache::{TextureBytes, TextureFault, TextureKey, TextureLevels, TextureShape, TextureSource};
 use crate::cache::texture_table::TextureTable;
 use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
 use crate::rasterizer::rasterizer_states::{BlendKey, CullKey, PassState, PolygonKey};
 use crate::rasterizer::rasterizer_vertex_definitions::{VertexAttribute, VertexFormat, VertexLayout, attribute};
-use crate::rasterizer::SamplerState;
+use crate::rasterizer::{SamplerState, VertexLayoutId};
 use crate::render::render_stages::TextureSlot;
 use crate::render::render_world::WorldKind;
 use crate::render_methods::render_method_submit::{
@@ -126,6 +127,53 @@ fn vs_level(
     @location(7) lightmap_uv: vec2<f32>, @builtin(instance_index) instance: u32
 ) -> VsOut {
     return vertex(v, lightmap_uv, tangent, binormal, instance);
+}
+
+fn native_vertex(v: VsIn, tangent: vec3<f32>, binormal: vec3<f32>, instance: u32) -> VsOut {
+    var out = vertex(v, v.uv, tangent, binormal, instance);
+    let r = records[instance];
+    let axes = mat3x3<f32>(r.row0.xyz, r.row1.xyz, r.row2.xyz);
+    // Placement scale is uniform. The pixel shaders normalize these
+    // directions; remove the reflection from a negative placement scale.
+    if (determinant(axes) < 0.0) {
+        out.normal = -out.normal;
+        out.tangent = -out.tangent;
+        out.binormal = -out.binormal;
+    }
+    return out;
+}
+
+@vertex
+fn vs_native_plain(v: VsIn, @builtin(instance_index) instance: u32) -> VsOut {
+    return native_vertex(v, vec3<f32>(0.0), vec3<f32>(0.0), instance);
+}
+
+@vertex
+fn vs_native_world(
+    v: VsIn, @location(3) tangent: vec3<f32>, @location(4) binormal: vec3<f32>,
+    @builtin(instance_index) instance: u32
+) -> VsOut {
+    return native_vertex(v, tangent, binormal, instance);
+}
+
+@vertex
+fn vs_native_reach(
+    @location(0) position: vec4<f32>, @location(1) normal: vec4<f32>,
+    @location(2) uv: vec2<f32>, @location(3) tangent: vec4<f32>,
+    @builtin(instance_index) instance: u32
+) -> VsOut {
+    let binormal = cross(normal.xyz, tangent.xyz) * (position.w * 2.0 - 1.0);
+    return native_vertex(VsIn(position.xyz, normal.xyz, uv), tangent.xyz, binormal, instance);
+}
+
+@vertex
+fn vs_native_halo4(
+    @location(0) position: vec4<f32>, @location(1) normal: vec4<f32>,
+    @location(2) uv: vec2<f32>, @location(3) tangent: vec4<f32>,
+    @builtin(instance_index) instance: u32
+) -> VsOut {
+    let binormal = cross(normal.xyz, tangent.xyz) * tangent.w;
+    return native_vertex(VsIn(position.xyz, normal.xyz, uv), tangent.xyz, binormal, instance);
 }
 
 @vertex
@@ -454,8 +502,7 @@ static WHITE: LazyLock<MaterialTexture> =
 static NO_CLUSTER_COLORS: LazyLock<MaterialTexture> =
     LazyLock::new(|| TextureTable::constant(TextureKind::D2, [0; 4], SamplerState::wrap()));
 
-fn make_passes(layout: VertexLayout, vertex: Arc<ShaderStage>) -> [(EntryName, PassRef); FRAGMENTS.len()] {
-    let layout = layout.id();
+fn make_passes(layout: VertexLayoutId, vertex: Arc<ShaderStage>) -> [(EntryName, PassRef); FRAGMENTS.len()] {
     FRAGMENTS.map(|(entry, fragment)| {
         let state = match entry {
             DEPTH | TEXTURED_DEPTH => depth_state(),
@@ -480,11 +527,27 @@ fn make_passes(layout: VertexLayout, vertex: Arc<ShaderStage>) -> [(EntryName, P
 }
 
 static PASSES: LazyLock<[(EntryName, PassRef); FRAGMENTS.len()]> =
-    LazyLock::new(|| make_passes(VertexLayout::plain(), ShaderStage::wgsl("plain", PLAIN_WGSL, "vs_main")));
+    LazyLock::new(|| make_passes(VertexLayout::plain().id(), ShaderStage::wgsl("plain", PLAIN_WGSL, "vs_main")));
 static LEVEL_PASSES: LazyLock<[(EntryName, PassRef); FRAGMENTS.len()]> =
-    LazyLock::new(|| make_passes(level_layout(), ShaderStage::wgsl("plain level", PLAIN_WGSL, "vs_level")));
+    LazyLock::new(|| make_passes(level_layout().id(), ShaderStage::wgsl("plain level", PLAIN_WGSL, "vs_level")));
 static OBJECT_PASSES: LazyLock<[(EntryName, PassRef); FRAGMENTS.len()]> =
-    LazyLock::new(|| make_passes(object_layout(), ShaderStage::wgsl("plain object", PLAIN_WGSL, "vs_object")));
+    LazyLock::new(|| make_passes(object_layout().id(), ShaderStage::wgsl("plain object", PLAIN_WGSL, "vs_object")));
+
+/// Plain passes over a standalone BSP's native (unconverted) vertex streams.
+#[derive(Debug)]
+pub(crate) struct NativePlainPasses([(EntryName, PassRef); FRAGMENTS.len()]);
+
+impl NativePlainPasses {
+    pub(crate) fn new(layout: LevelVertexLayout, id: VertexLayoutId) -> Self {
+        let vertex = match layout {
+            LevelVertexLayout::Plain => "vs_native_plain",
+            LevelVertexLayout::Halo1Structure | LevelVertexLayout::World | LevelVertexLayout::Skinned => "vs_native_world",
+            LevelVertexLayout::ReachWorld | LevelVertexLayout::ReachSkinned => "vs_native_reach",
+            LevelVertexLayout::Halo4World | LevelVertexLayout::Halo4Skinned => "vs_native_halo4",
+        };
+        Self(make_passes(id, ShaderStage::wgsl("plain native mesh", PLAIN_WGSL, vertex)))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layout {
@@ -503,6 +566,7 @@ pub struct PlainMaterial {
     scales: [[f32; 2]; 6],
     detail: DetailComposition,
     layout: Layout,
+    native: Option<Arc<NativePlainPasses>>,
     lines: bool,
 }
 
@@ -510,7 +574,7 @@ impl PlainMaterial {
     pub fn new(color: [f32; 4]) -> Self {
         Self {
             color, texture: None, revision: next_revision(), other_maps: Default::default(), scales: [[1.0; 2]; 6],
-            detail: DetailComposition::default(), layout: Layout::Plain, lines: false,
+            detail: DetailComposition::default(), layout: Layout::Plain, native: None, lines: false,
         }
     }
 
@@ -521,6 +585,12 @@ impl PlainMaterial {
 
     pub(crate) fn object(mut self) -> Self {
         self.layout = Layout::Object;
+        self
+    }
+
+    pub(crate) fn native(mut self, passes: Arc<NativePlainPasses>) -> Self {
+        self.layout = Layout::Plain;
+        self.native = Some(passes);
         self
     }
 
@@ -542,10 +612,11 @@ impl PlainMaterial {
     }
 
     fn entries(&self) -> impl Iterator<Item = &(EntryName, PassRef)> {
-        let passes = match self.layout {
-            Layout::Plain => &*PASSES,
-            Layout::Level => &*LEVEL_PASSES,
-            Layout::Object => &*OBJECT_PASSES,
+        let passes = match (&self.native, self.layout) {
+            (Some(passes), _) => &passes.0,
+            (None, Layout::Plain) => &*PASSES,
+            (None, Layout::Level) => &*LEVEL_PASSES,
+            (None, Layout::Object) => &*OBJECT_PASSES,
         };
         passes.iter().filter(|(entry, _)| (*entry == LINES) == self.lines)
     }

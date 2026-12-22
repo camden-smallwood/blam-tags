@@ -574,7 +574,7 @@ impl<'a, R: ShieldDrawRules + ?Sized> Covers<'a, R> {
             let Some(under) = sink.material_entry(part.material, self.existing.map(|assets| assets.materials.as_slice())).cloned() else { continue };
             let revision = Under::Material(under.passes.revision());
             if let Some(material) = self.material(sink, source, revision, &under) {
-                parts.push(MeshPart { material, kind: PartKind::Transparent, ..part.clone() });
+                parts.push(MeshPart { material, kind: PartKind::Transparent, ce_link: None, ..part.clone() });
                 follows.push(Follows::Part(number));
             }
         }

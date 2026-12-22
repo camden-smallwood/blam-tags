@@ -378,12 +378,7 @@ pub fn screen_light_stage(id: StageId, entry: EntryName, view: &View, lights: &[
             select: Select { tags: DrawableTags::LIGHT_VOLUME, pass: PassFilter::All },
             entry,
             order: DrawOrder::AsListed,
-            state_override: None,
-            parts: None,
-            stipple: None,
-            indices: None,
-            overrides: None,
-            copy_before: Vec::new(),
+            ..DrawStage::default()
         },
     );
     stage.targets = targets;

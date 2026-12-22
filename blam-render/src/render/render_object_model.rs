@@ -21,13 +21,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use blam_sim::models::models::ModelVariant;
+use blam_sim::models::models::{BatchOutline, InstancedRenderMesh, LoadedRenderModel, ModelVariant, RenderModelBatch};
 use blam_sim::objects::object_definitions::{ModelRegion, ObjectDefinition, ObjectModel};
 use blam_sim::render_methods::surface_shader::{SurfaceShader, surface_shader};
 use blam_sim::scenario::par_map::par_map;
+use blam_sim::scenario::scenario_lightmap::LightmapBsp;
+use blam_sim::scenario::scenario_lightmap_halo4::Halo4Entry;
 use blam_sim::tag_files::Tags;
 use blam_sim::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+use blam_sim::objects::object_placement::ObjectIndex;
+use blam_sim::visibility::visibility_collection::FadeRange;
 use blam_tags::game::GameId;
+use blam_tags::math::matrix_math::compose;
 use blam_tags::material::TransparentShadowPolicy;
 use blam_tags::math::real_math::{Aabb, basis_apply};
 use blam_tags::render_geometry::{
@@ -40,12 +45,72 @@ use blam_tags::{TagKey, TagLoadError, TagReferenceAt};
 use blam_tags_definitions::runtime::TagReference;
 
 use crate::main::preview_load::SceneBase;
-use crate::render::render_instance::PartChoice;
-use crate::render::render_mesh::{MeshDesc, MeshId, MeshPart, PartKind, SortPoint};
+use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
+use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
+use crate::render::render_layer_filter::Layer;
+use crate::render::render_mesh::{CePartLink, MeshDesc, MeshId, MeshPart, PartKind, SortPoint, StreamDesc};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_surface_library::{SurfaceKey, SurfaceLibrary};
 use crate::render_methods::material_build::MaterialBuild;
-use crate::render_methods::render_method_submit::MaterialEntry;
+use crate::render_methods::render_method_submit::{MaterialEntry, MaterialId};
+
+/// Puts the reusable pieces of a standalone mesh into the scene. Each piece
+/// keeps its native buffers; its placements differ only in their transforms.
+/// The caller still places the ordinary batches (collision, portals, and
+/// uninstanced geometry) through its regular preview path.
+pub(crate) fn place_instanced_preview(
+    sink: &mut SceneSink,
+    model: &LoadedRenderModel,
+    root: Option<ObjectIndex>,
+    transform: &[f32; 12],
+    mut material: impl FnMut(&mut SceneSink, &InstancedRenderMesh, &MeshDesc, &RenderModelBatch) -> Option<(MaterialId, PartKind)>,
+) {
+    for source in &model.instanced_meshes {
+        if source.placements.is_empty() {
+            continue;
+        }
+        let streams = source.streams.iter().map(|(kind, data)| StreamDesc::of(*kind, Some(data.clone()))).collect();
+        let mut mesh = MeshDesc::new(VertexLayout::of(source.layout), source.vertices.clone(), source.indices.clone(), Vec::new(), source.bounds)
+            .with_streams(streams);
+        let mut parts = Vec::new();
+        for batch in &source.batches {
+            let group = if batch.outline == BatchOutline::Lines { 2 } else { 3 };
+            let count = batch.index_count.min(source.indices.count.saturating_sub(batch.index_start)) / group * group;
+            if count == 0 {
+                continue;
+            }
+            let Some((material, kind)) = material(sink, source, &mesh, batch) else { continue };
+            parts.push(MeshPart {
+                kind,
+                sort: batch.sort_position.map(|position| SortPoint::of_batch(position, None)),
+                ..MeshPart::new(batch.index_start, count, material)
+            });
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        mesh.parts = parts;
+        let mesh = sink.mesh(mesh);
+        for placement in source.placements.iter() {
+            let slot = sink.base.instance + sink.scene.instances.len() as u32;
+            sink.instance(Instance {
+                mesh,
+                transform: compose(transform, &placement.transform),
+                lighting: InstanceLighting::None,
+                cubemap: None,
+                fade: FadeRange::default(),
+                cluster: None,
+                tags: DrawableTags::OBJECT,
+                pick: root.map_or_else(|| PickId::instance(slot), |index| PickId::object(index.0)),
+                // This row already includes the root transform. Attaching the
+                // root's object row would replace it with that object's pose.
+                object: None,
+                parts: PartChoice::All,
+                layer: Layer::Objects,
+            });
+        }
+    }
+}
 
 /// One render model in a scene: every mesh once, for all variants, levels of
 /// detail and objects.
@@ -303,6 +368,27 @@ pub trait ModelRules: Send + Sync + 'static {
     /// Runs on a worker, in any order. A shader that cannot be made gives the
     /// game's own stand-in (`shaders\invalid`, the test grid), never silence.
     fn material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey) -> Option<MaterialEntry>;
+
+    fn lightmapped_requests(&self, part: &PartRequest<'_>, lightmap: &ModelAoPiece, excluded: bool) -> Vec<PartMaterial> {
+        let _ = (lightmap, excluded);
+        self.requests(part)
+    }
+
+    fn lightmapped_material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey, lightmap: &ModelAoPiece) -> Option<MaterialEntry> {
+        let _ = lightmap;
+        self.material(cx, key)
+    }
+}
+
+/// Baked AO for one piece of an authored render-model mesh. `source_vertices`
+/// maps piece-local GPU indices back to the tag's vertices after splitting.
+#[derive(Clone)]
+pub struct ModelAoPiece {
+    pub map: Arc<LightmapBsp>,
+    pub entry: Halo4Entry,
+    pub offset: u32,
+    pub source_vertices: Option<Arc<[u32]>>,
+    pub uv: Option<blam_tags::render_geometry::VertexRange>,
 }
 
 /// One part of a model's mesh, as a rule set is asked about it.
@@ -353,7 +439,7 @@ pub struct OwnedModelChoice {
 /// key.
 pub struct ObjectModelBuilder<R: ModelRules> {
     pub rules: R,
-    library: SurfaceLibrary,
+    library: SurfaceLibrary<ModelSurfaceKey>,
     models: HashMap<TagKey, BuiltModel>,
 }
 
@@ -388,20 +474,23 @@ impl<R: ModelRules> ObjectModelBuilder<R> {
                 .collect::<Result<_, _>>()?;
 
         let mut seen = HashSet::new();
-        let missing: Vec<&SurfaceKey> = prepared
+        let missing: Vec<_> = prepared
             .iter()
             .flat_map(Prepared::surfaces)
-            .filter(|key| self.library.known(key).is_none() && seen.insert(*key))
+            .filter(|(key, _)| self.library.known(key).is_none() && seen.insert(*key))
             .collect();
-        let made = par_map(&missing, threads, |key| self.rules.material(cx, key));
+        let made = par_map(&missing, threads, |(key, lightmap)| match lightmap {
+            Some(lightmap) => self.rules.lightmapped_material(cx, &key.surface, lightmap),
+            None => self.rules.material(cx, &key.surface),
+        });
         // A reader answers a cancelled job with errors, so what was made of
         // them is not the material.
         if cx.tags.is_cancelled() {
             return Err(TagLoadError::Cancelled);
         }
-        for (key, entry) in missing.into_iter().zip(made) {
+        for ((key, _), entry) in missing.into_iter().zip(made) {
             if entry.is_none() {
-                cx.tags.note(format!("{}: no material could be made, its parts are not drawn", shader_name(cx.tags, key)));
+                cx.tags.note(format!("{}: no material could be made, its parts are not drawn", shader_name(cx.tags, &key.surface)));
             }
             self.library.add(sink, key, entry);
         }
@@ -426,8 +515,15 @@ impl<R: ModelRules> ObjectModelBuilder<R> {
     /// A render model or a shader has changed: the next [`Self::meshes`] builds
     /// what was made of it again. True if anything was.
     pub fn forget(&mut self, tag: &TagKey) -> bool {
+        let local_to = |key: &ModelSurfaceKey| key.scope.as_ref().is_some_and(|scope| &scope.model == tag || &scope.lightmap == tag);
         let mut had = self.models.remove(tag).is_some();
-        had |= self.library.forget(tag);
+        self.models.retain(|_, model| {
+            let uses_lightmap = model.planned.values().flatten().flat_map(|piece| &piece.parts)
+                .any(|part| local_to(&part.surface));
+            had |= uses_lightmap;
+            !uses_lightmap
+        });
+        had |= self.library.forget_where(|key| local_to(key) || key.surface.shader.as_ref() == Some(tag));
         for built in self.models.values_mut() {
             had |= built.forget_shader(tag);
         }
@@ -552,7 +648,7 @@ impl BuiltModel {
         model: &TagKey,
         order: &RegionOrder,
         wanted: &BTreeSet<u32>,
-        library: &SurfaceLibrary,
+        library: &SurfaceLibrary<ModelSurfaceKey>,
         sink: &mut SceneSink,
         upload: &dyn Fn(&MeshDesc),
     ) -> Arc<ModelMeshes> {
@@ -598,7 +694,7 @@ impl BuiltOrder {
         &mut self,
         numbers: &[u32],
         planned: &BTreeMap<u32, Vec<PlannedMesh>>,
-        library: &SurfaceLibrary,
+        library: &SurfaceLibrary<ModelSurfaceKey>,
         sink: &mut SceneSink,
         upload: &dyn Fn(&MeshDesc),
     ) {
@@ -645,24 +741,40 @@ struct PlannedMesh {
     mesh: usize,
     piece: u16,
     parts: Vec<PlannedPart>,
+    ao: Option<ModelAoPiece>,
     bounds: Aabb,
     bytes: u64,
 }
 
 struct PlannedPart {
-    surface: SurfaceKey,
+    surface: ModelSurfaceKey,
     kind: PartKind,
     index_start: u32,
     index_count: u32,
     /// Object space, default pose.
     sort: Option<[f32; 3]>,
+    ce_link: Option<CePartLink>,
     part: ModelPart,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ModelSurfaceKey {
+    surface: SurfaceKey,
+    scope: Option<ModelSurfaceScope>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ModelSurfaceScope {
+    model: TagKey,
+    lightmap: TagKey,
+    mesh: u32,
+    piece: u16,
 }
 
 impl PlannedMesh {
     /// The mesh under an order of regions. `None`: none of its parts has a
     /// material.
-    fn under(&self, order: &RegionOrder, library: &SurfaceLibrary) -> Option<(MeshDesc, Vec<ModelPart>)> {
+    fn under(&self, order: &RegionOrder, library: &SurfaceLibrary<ModelSurfaceKey>) -> Option<(MeshDesc, Vec<ModelPart>)> {
         let piece = self.geometry.mesh(self.mesh)?.pieces.get(usize::from(self.piece))?;
         let mut drawn = Vec::with_capacity(self.parts.len());
         let mut parts = Vec::with_capacity(self.parts.len());
@@ -678,13 +790,25 @@ impl PlannedMesh {
                 drawn.push(MeshPart {
                     kind: planned.kind,
                     sort,
+                    ce_link: planned.ce_link,
                     sort_region,
                     ..MeshPart::new(planned.index_start, planned.index_count, material)
                 });
                 parts.push(planned.part);
             }
         }
-        (!drawn.is_empty()).then(|| (MeshDesc::of_piece(piece, self.bounds, drawn), parts))
+        if drawn.is_empty() {
+            return None;
+        }
+        let mut mesh = MeshDesc::of_piece(piece, self.bounds, drawn);
+        mesh.facial = piece.source_vertices.as_ref().map(|source| super::render_facial::FacialGeometry {
+            mesh_index: self.mesh,
+            source: source.clone(),
+        });
+        if let Some(uv) = self.ao.as_ref().and_then(|ao| ao.uv.clone()) {
+            mesh.streams.push(StreamDesc::of(VertexStream::LightmapUv, Some(uv)));
+        }
+        Some((mesh, parts))
     }
 }
 
@@ -723,24 +847,26 @@ impl Prepared {
         let everything = held.is_none() && asked.any(|parts| matches!(parts, WantedParts::All));
         let geometry = read_geometry(rules.spec(), cx, &job.key, &list, &unread, everything)?;
 
+        let lightmap = if missing.is_empty() { None } else { list.source.lightmap(cx.tags)? };
         let mut planner = Planner { rules, cx, model: job.model, list: &list, shaders: BTreeMap::new() };
         let planned: BTreeMap<u32, Vec<PlannedMesh>> = missing
             .into_iter()
             .map(|number| {
                 let of_mesh = geometry.get(&number).or_else(|| held_geometry(&number));
-                (number, of_mesh.map_or_else(Vec::new, |geometry| planner.mesh(number, geometry)))
+                let Some(of_mesh) = of_mesh else { return Ok((number, Vec::new())) };
+                Ok((number, planner.mesh(number, of_mesh, &job.key, lightmap.as_ref())?))
             })
-            .collect();
+            .collect::<Result<_, TagLoadError>>()?;
         // A rule set may name a shader of its own beside the part's.
         let parts = planned.values().flatten().flat_map(|mesh| &mesh.parts);
-        let asked = parts.filter_map(|part| part.surface.shader.clone());
+        let asked = parts.filter_map(|part| part.surface.surface.shader.clone());
         let shaders = planner.shaders.into_values().filter_map(|shader| shader.key).chain(asked).collect();
         Ok(Self { list, geometry, planned, shaders, wanted })
     }
 
     /// The materials it needs, in the order of its meshes and their parts.
-    fn surfaces(&self) -> impl Iterator<Item = &SurfaceKey> {
-        self.planned.values().flatten().flat_map(|mesh| &mesh.parts).map(|part| &part.surface)
+    fn surfaces(&self) -> impl Iterator<Item = (&ModelSurfaceKey, Option<&ModelAoPiece>)> {
+        self.planned.values().flatten().flat_map(|mesh| mesh.parts.iter().map(move |part| (&part.surface, mesh.ao.as_ref())))
     }
 }
 
@@ -850,6 +976,15 @@ struct ModelSource {
     placements: Vec<InstancePlace>,
     /// The mesh whose subparts the placements draw, one each.
     instance_mesh: Option<u16>,
+    lightmap: Option<ModelLightmapSource>,
+}
+
+#[derive(Debug, PartialEq)]
+struct ModelLightmapSource {
+    reference: TagReference,
+    checksum: u32,
+    excluded: Vec<Vec<bool>>,
+    vertex_counts: Vec<usize>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -890,6 +1025,30 @@ impl RuntimeTag for ModelSource {
             TagLoadError::NotUsable { file, why: error.to_string().into() }
         })?;
         let game = cx.game();
+        let root = tag.root();
+        let lightmap = if matches!(game, Some(GameId::Halo4 | GameId::Halo2Amp))
+            && let Some(reference) = root.reference("lightmap bsp data reference")
+            && let Some(checksum) = root.read_int_any("runtime import info checksum")
+        {
+            let excluded = root.elements("render geometry/meshes").iter().map(|mesh| {
+                mesh.elements("parts").iter().map(|part| {
+                    part.read_flag_names("flags").is_some_and(|flags| {
+                        flags.iter().any(|(_, name)| name.eq_ignore_ascii_case("do not include in static lightmap"))
+                    })
+                }).collect()
+            }).collect();
+            let vertex_counts = root.elements("render geometry/per mesh temporary").iter().map(|mesh| {
+                mesh.field("raw vertices").and_then(|field| field.as_block()).map_or(0, |block| block.len())
+            }).collect();
+            Some(ModelLightmapSource {
+                reference: TagReference { group: Some(reference.group), path: reference.name.to_owned() },
+                checksum: checksum as u32,
+                excluded,
+                vertex_counts,
+            })
+        } else {
+            None
+        };
         // Halo CE: `shaders` runs parallel to the model's materials.
         let shaders = if game == Some(GameId::HaloCe) { tag.root().elements("shaders") } else { Vec::new() };
         let materials = model.materials.iter().enumerate().map(|(index, material)| SourceMaterial {
@@ -932,6 +1091,7 @@ impl RuntimeTag for ModelSource {
             permutations: permutations.collect(),
             placements: placements.collect(),
             instance_mesh,
+            lightmap,
         })
     }
 
@@ -948,6 +1108,16 @@ impl RuntimeTag for ModelSource {
 }
 
 impl ModelSource {
+    fn lightmap(&self, tags: &Tags) -> Result<Option<(TagKey, Arc<LightmapBsp>)>, TagLoadError> {
+        let Some(source) = &self.lightmap else { return Ok(None) };
+        if source.reference.is_none() {
+            return Ok(None);
+        }
+        let Some(key) = usable(tags, tags.key(&source.reference))? else { return Ok(None) };
+        let map = usable(tags, tags.runtime::<LightmapBsp>(&key, &()))?;
+        Ok(map.filter(|map| map.import_checksum == source.checksum).map(|map| (key, map)))
+    }
+
     fn permutation(&self, region: u8, permutation: u16) -> Option<&SourcePermutation> {
         self.permutations.get(usize::from(region))?.get(usize::from(permutation))
     }
@@ -1166,13 +1336,32 @@ struct MeshPlace {
 }
 
 impl<R: ModelRules> Planner<'_, '_, R> {
-    fn mesh(&mut self, number: u32, geometry: &MeshGeometry) -> Vec<PlannedMesh> {
-        let Some(mesh) = geometry.geometry.mesh(geometry.mesh) else { return Vec::new() };
+    fn mesh(
+        &mut self,
+        number: u32,
+        geometry: &MeshGeometry,
+        model: &TagKey,
+        lightmap: Option<&(TagKey, Arc<LightmapBsp>)>,
+    ) -> Result<Vec<PlannedMesh>, TagLoadError> {
+        let Some(mesh) = geometry.geometry.mesh(geometry.mesh) else { return Ok(Vec::new()) };
+        let lightmap = lightmap.filter(|_| !mesh.flags.no_lightmap && number != PLACED_INSTANCES);
+        let ao = match (lightmap, &self.list.source.lightmap) {
+            (Some((_, map)), Some(source)) => model_ao_pieces(self.cx.tags, model, number, mesh, map, source)?,
+            _ => Vec::new(),
+        };
         let places = self.places(number);
         let mut planned = Vec::with_capacity(mesh.pieces.len());
         for (at, piece) in (0..=u16::MAX).zip(&mesh.pieces) {
+            let ao = ao.get(usize::from(at)).and_then(Option::as_ref);
+            let scope = lightmap.filter(|_| ao.is_some()).map(|(key, _)| ModelSurfaceScope {
+                model: model.clone(), lightmap: key.clone(), mesh: number, piece: at,
+            });
+            let excluded = self.list.source.lightmap.as_ref().and_then(|source| source.excluded.get(number as usize));
             // Every permutation that draws the piece asks for the same.
-            let materials: Vec<Vec<PartMaterial>> = piece.parts.iter().map(|part| self.part(mesh, part)).collect();
+            let materials: Vec<Vec<PartMaterial>> = piece.parts.iter().zip(&piece.part_numbers).map(|(part, orig)| {
+                let excluded = excluded.and_then(|flags| flags.get(usize::from(*orig))).copied().unwrap_or(true);
+                self.part(mesh, part, ao, excluded)
+            }).collect();
             let mut parts = Vec::new();
             for place in &places {
                 for ((part, part_number), materials) in piece.parts.iter().zip(&piece.part_numbers).zip(&materials) {
@@ -1181,11 +1370,12 @@ impl<R: ModelRules> Planner<'_, '_, R> {
                         continue;
                     }
                     parts.extend(materials.iter().map(|material| PlannedPart {
-                        surface: material.key.clone(),
+                        surface: ModelSurfaceKey { surface: material.key.clone(), scope: scope.clone() },
                         kind: material.kind,
                         index_start: part.index_start,
                         index_count: part.index_count,
                         sort: if instance.is_some() { None } else { sort_position(self.cx.game, material.kind, mesh, piece, part) },
+                        ce_link: ce_part_link(self.cx.game, material.kind, place, number, *part_number, part.flags),
                         part: ModelPart {
                             region: place.region,
                             permutation: place.permutation,
@@ -1202,12 +1392,13 @@ impl<R: ModelRules> Planner<'_, '_, R> {
                     mesh: geometry.mesh,
                     piece: at,
                     parts,
+                    ao: ao.cloned(),
                     bounds: piece_bounds(mesh, piece),
-                    bytes: piece_bytes(piece),
+                    bytes: piece_bytes(piece) + ao.and_then(|ao| ao.uv.as_ref()).map_or(0, |uv| u64::from(uv.len)),
                 });
             }
         }
-        planned
+        Ok(planned)
     }
 
     /// By region, permutation and level.
@@ -1229,7 +1420,7 @@ impl<R: ModelRules> Planner<'_, '_, R> {
     }
 
     /// What the rules want for a part.
-    fn part(&mut self, mesh: &GeometryMesh, part: &RenderMeshPart) -> Vec<PartMaterial> {
+    fn part(&mut self, mesh: &GeometryMesh, part: &RenderMeshPart, ao: Option<&ModelAoPiece>, excluded: bool) -> Vec<PartMaterial> {
         let game = self.cx.game;
         let list = self.list;
         let listed = list.source.materials.get(usize::from(part.material_index));
@@ -1238,7 +1429,7 @@ impl<R: ModelRules> Planner<'_, '_, R> {
             return Vec::new();
         }
         let shader = self.shader(part.material_index, reference);
-        let mut materials = self.rules.requests(&PartRequest {
+        let request = PartRequest {
             tags: self.cx.tags,
             model: self.model,
             shader: reference,
@@ -1246,7 +1437,11 @@ impl<R: ModelRules> Planner<'_, '_, R> {
             mesh,
             part_kind: part_kind(shader.transparent, shader.policy, part.flags),
             shader_permutation: listed.map_or(0, |material| material.permutation),
-        });
+        };
+        let mut materials = match ao {
+            Some(ao) => self.rules.lightmapped_requests(&request, ao, excluded),
+            None => self.rules.requests(&request),
+        };
         for material in &mut materials {
             if material.key.shader.is_none() {
                 material.key.shader.clone_from(&shader.key);
@@ -1281,6 +1476,110 @@ impl<R: ModelRules> Planner<'_, '_, R> {
         self.shaders.insert(material, made.clone());
         made
     }
+}
+
+/// Preserve the model's lightmap vertex addresses across palette splitting.
+/// An unskinned read retains the tag's indices, including the order of each
+/// authored part's triangles. Each split piece consumes the next run of that
+/// part's indices, in order (the geometry converter never reorders triangles).
+fn source_vertex_maps(mesh: &GeometryMesh, original: &GeometryPiece) -> Option<Vec<Arc<[u32]>>> {
+    let mut next: Vec<_> = original.parts.iter().map(|part| part.index_start).collect();
+    let mut maps = Vec::with_capacity(mesh.pieces.len());
+    for piece in &mesh.pieces {
+        let mut vertices = vec![u32::MAX; piece.vertex_count as usize];
+        for (part, &number) in piece.parts.iter().zip(&piece.part_numbers) {
+            let source_part = original.parts.get(usize::from(number))?;
+            let cursor = next.get_mut(usize::from(number))?;
+            let end = cursor.checked_add(part.index_count)?;
+            if end > source_part.index_start.checked_add(source_part.index_count)? {
+                return None;
+            }
+            for (local_index, source_index) in (part.index_start..part.index_start.checked_add(part.index_count)?).zip(*cursor..end) {
+                let local = piece.indices.get(local_index)?;
+                let source = original.indices.get(source_index)?;
+                let mapped = vertices.get_mut(local as usize)?;
+                if *mapped != u32::MAX && *mapped != source {
+                    return None;
+                }
+                *mapped = source;
+            }
+            *cursor = end;
+        }
+        maps.push(vertices.into());
+    }
+    Some(maps)
+}
+
+fn model_ao_pieces(
+    tags: &Tags,
+    model: &TagKey,
+    number: u32,
+    mesh: &GeometryMesh,
+    map: &Arc<LightmapBsp>,
+    source: &ModelLightmapSource,
+) -> Result<Vec<Option<ModelAoPiece>>, TagLoadError> {
+    let index = number as usize;
+    let Some(record) = map.instances.get(index) else { return Ok(Vec::new()) };
+    // MCC Sapien H4 0x140C7CF10 / 0x140C2A7F0, H2A 0x140C7B580 / 0x140C29980.
+    // An AO bit in either field qualifies the selected lighting mode.
+    if record.pervertex_block != Some(1) && record.lightprobe_texture_array_index != 1 {
+        return Ok(Vec::new());
+    }
+    let (entry, offset) = if record.pervertex_block.is_some() {
+        let Ok(offset) = u32::try_from(record.pervertex_offset) else { return Ok(Vec::new()) };
+        (Halo4Entry::StaticPerVertexAo, offset)
+    } else {
+        (Halo4Entry::StaticPerPixelAo, 0)
+    };
+
+    let count = source.vertex_counts.get(index).copied().unwrap_or(0);
+    let identity = matches!(&*mesh.pieces, [piece] if piece.vertex_count as usize == count);
+    let maps = if identity {
+        Vec::new()
+    } else {
+        let Ok(mesh_number) = u16::try_from(number) else { return Ok(Vec::new()) };
+        let params = GeometryParams { meshes: GeometryMeshes::Of(vec![mesh_number]), ..GeometryParams::level() };
+        let raw = usable(tags, tags.runtime::<RenderGeometry>(model, &params))?;
+        let Some(original) = raw.as_ref().and_then(|raw| raw.mesh(index)).and_then(|mesh| mesh.pieces.first()) else {
+            return Ok(Vec::new());
+        };
+        let Some(maps) = source_vertex_maps(mesh, original) else { return Ok(Vec::new()) };
+        maps
+    };
+    let pieces = mesh.pieces.iter().enumerate().map(|(piece_index, piece)| {
+        let source_vertices = maps.get(piece_index).cloned();
+        let uv = if entry == Halo4Entry::StaticPerPixelAo {
+            let uv = blam_sim::scenario::scenario_lightmap_halo4::uvs_of(map, index)?;
+            Some(match &source_vertices {
+                None if u64::from(uv.len) == u64::from(piece.vertex_count) * 8 => uv.clone(),
+                None => return None,
+                Some(vertices) => {
+                    let mut packed = Vec::with_capacity(vertices.len().saturating_mul(8));
+                    for &vertex in vertices.iter() {
+                        let first = (vertex as usize).checked_mul(8)?;
+                        let value = uv.bytes().get(first..first.checked_add(8)?);
+                        packed.extend_from_slice(if vertex == u32::MAX { &[0; 8] } else { value? });
+                    }
+                    packed.into()
+                }
+            })
+        } else {
+            None
+        };
+        Some(ModelAoPiece { map: Arc::clone(map), entry, offset, source_vertices, uv })
+    });
+    Ok(pieces.collect())
+}
+
+/// The CE queue admits either positive link byte. Only the next byte creates an edge.
+fn ce_part_link(game: GameId, kind: PartKind, place: &MeshPlace, geometry: u32, part: u16, flags: MeshPartFlags) -> Option<CePartLink> {
+    (game == GameId::HaloCe && kind == PartKind::Transparent && flags.ce_links.participates()).then(|| CePartLink {
+        region: place.region,
+        permutation: place.permutation,
+        geometry,
+        part,
+        next: flags.ce_links.next_part(),
+    })
 }
 
 /// Whether the game draws a part at all. Halo 3 (`part_is_renderable`,
@@ -1532,6 +1831,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ce_queued_parts_keep_authored_numbers_for_links() {
+        use blam_tags::render_model::CePartLinks;
+
+        let place = MeshPlace { region: 1, permutation: 4, levels: 1, instances: None };
+        let links = |previous, next| MeshPartFlags { ce_links: CePartLinks { previous, next }, ..MeshPartFlags::default() };
+        let link = |kind, part, flags| ce_part_link(GameId::HaloCe, kind, &place, 6, part, flags);
+        assert_eq!(
+            link(PartKind::Transparent, 2, links(-1, 3)),
+            Some(CePartLink { region: 1, permutation: 4, geometry: 6, part: 2, next: Some(3) })
+        );
+        assert_eq!(
+            link(PartKind::Transparent, 3, links(2, -1)),
+            Some(CePartLink { region: 1, permutation: 4, geometry: 6, part: 3, next: None })
+        );
+        assert_eq!(link(PartKind::Transparent, 1, links(-1, 0)), None);
+        assert_eq!(link(PartKind::Opaque, 2, links(-1, 3)), None);
+    }
+
     impl MeshReader for Triangles {
         fn mesh_count(&self) -> usize {
             2
@@ -1580,6 +1898,7 @@ mod tests {
                 index_start: 0,
                 index_count: 3,
                 sort: Some([1.0, 2.0, 3.0]),
+                ce_link: None,
                 part: part(mesh, 0, 0xFF, None),
             };
             let planned = PlannedMesh {

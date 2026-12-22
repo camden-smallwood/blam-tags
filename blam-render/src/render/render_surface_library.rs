@@ -29,19 +29,25 @@ pub struct SurfaceKey {
 
 /// Collects requests in order, builds them on the load's workers and gives
 /// numbers in the order they were asked for.
-#[derive(Debug, Clone, Default)]
-pub struct SurfaceLibrary {
+#[derive(Debug, Clone)]
+pub struct SurfaceLibrary<K = SurfaceKey> {
     /// In the order they were first asked for. A key's place never changes.
-    asked: Vec<SurfaceKey>,
-    places: HashMap<SurfaceKey, usize>,
+    asked: Vec<K>,
+    places: HashMap<K, usize>,
     /// By place. `None`: asked for and not made yet.
     made: Vec<Option<Arc<[MaterialId]>>>,
 }
 
-impl SurfaceLibrary {
+impl<K> Default for SurfaceLibrary<K> {
+    fn default() -> Self {
+        Self { asked: Vec::new(), places: HashMap::new(), made: Vec::new() }
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash + Sync> SurfaceLibrary<K> {
     /// The key's place in the list that [`Self::build`] returns; the same key
     /// gives the same place.
-    pub fn request(&mut self, key: SurfaceKey) -> usize {
+    pub fn request(&mut self, key: K) -> usize {
         if let Some(&place) = self.places.get(&key) {
             return place;
         }
@@ -59,7 +65,7 @@ impl SurfaceLibrary {
         &mut self,
         cx: &LoadCx<'_>,
         sink: &mut SceneSink,
-        make: impl Fn(&SurfaceKey) -> Vec<MaterialEntry> + Sync,
+        make: impl Fn(&K) -> Vec<MaterialEntry> + Sync,
     ) -> Result<Vec<Arc<[MaterialId]>>, LoadError> {
         let missing = self.missing();
         let made = cx.map(&missing, |key| {
@@ -73,7 +79,7 @@ impl SurfaceLibrary {
     }
 
     /// The materials of a key that was built.
-    pub fn known(&self, key: &SurfaceKey) -> Option<&Arc<[MaterialId]>> {
+    pub fn known(&self, key: &K) -> Option<&Arc<[MaterialId]>> {
         self.made.get(*self.places.get(key)?)?.as_ref()
     }
 
@@ -85,23 +91,22 @@ impl SurfaceLibrary {
     }
 
     /// The keys without materials, in the order they were asked for.
-    fn missing(&self) -> Vec<SurfaceKey> {
+    fn missing(&self) -> Vec<K> {
         let missing = self.asked.iter().zip(&self.made).filter(|(_, ids)| ids.is_none());
         missing.map(|(key, _)| key.clone()).collect()
     }
 
     /// Puts the materials that were made for `key` into the scene.
-    pub(super) fn add(&mut self, sink: &mut SceneSink, key: &SurfaceKey, entries: impl IntoIterator<Item = MaterialEntry>) {
+    pub(super) fn add(&mut self, sink: &mut SceneSink, key: &K, entries: impl IntoIterator<Item = MaterialEntry>) {
         let place = self.request(key.clone());
         self.made[place] = Some(entries.into_iter().map(|entry| sink.material(entry)).collect());
     }
 
-    /// The materials made of the tag `shader` are out of date: the next build
-    /// makes them again. Whether there were any.
-    pub(super) fn forget(&mut self, shader: &TagKey) -> bool {
+    /// Whether any matching material was made and must now be rebuilt.
+    pub(super) fn forget_where(&mut self, invalid: impl Fn(&K) -> bool) -> bool {
         let mut had = false;
         for (key, ids) in self.asked.iter().zip(&mut self.made) {
-            if key.shader.as_ref() == Some(shader) {
+            if invalid(key) {
                 had |= ids.take().is_some();
             }
         }

@@ -37,6 +37,7 @@ use crate::render_methods::material_build::MaterialBuild;
 use crate::render_methods::render_method_submit::{MaterialEntry, MaterialId, MaterialTexture};
 
 use super::decorator_instances::{INSTANCE_BYTES, instance_layout, mesh_layout, placement_ranges, write_vertex};
+pub(crate) use super::decorator_instances::PlacementSpace;
 use super::decorator_wind::DecoratorWind;
 use super::decorators::Halo3DecoratorPass;
 use super::decorators_halo4::H4DecoratorPass;
@@ -549,6 +550,10 @@ impl<P: DecoratorPass> SetBuilder<P> {
         let pick = PickId::new(pick_kind::DECORATOR, u32::from(bsp) << 16 | u32::from(baked.set));
         out.definition = Some(prepared.definition.clone());
         for (block, ranges) in baked.blocks.iter().zip(ranges) {
+            let stream = StreamDesc {
+                decorator: Some(PlacementSpace { encoding, min: block.bounds_min, size: block.bounds_size }),
+                ..stream.clone()
+            };
             let sphere = block.sphere;
             // This box is only for consumers of scene bounds; the draw uses
             // the baked sphere itself, including for portal visibility.

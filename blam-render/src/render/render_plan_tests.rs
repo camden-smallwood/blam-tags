@@ -25,7 +25,7 @@ use super::render_layer_filter::{Layer, LevelLayers};
 use super::render_mesh::{MeshDesc, MeshEntry, MeshId, MeshPart, PartKind, SortPlane, SortPoint};
 use super::render_plan::{FramePlan, PlannedDraw, PlannedIndices, ResolvedPasses, left_out, linked_halo1_order, plan_on, posed_point};
 use super::render_stages::{
-    CopyBefore, CopyWhen, DrawOrder, DrawStage, FrameDesc, Halo1TransparentLink, Halo2TransparentGroup, PassFilter, Select, StageDesc, StageParts, StageView, StippleDraw, StippleMode, TargetRef,
+    CopyBefore, CopyWhen, DrawOrder, DrawStage, FrameDesc, Halo2TransparentGroup, PassFilter, Select, StageDesc, StageParts, StageView, StippleDraw, StippleMode, TargetRef,
     ViewIndices,
 };
 use super::render_visibility::{VisibleLevel, VisibleSet};
@@ -701,12 +701,22 @@ fn two_live_effect_ranges_on_one_instance_sort_independently_of_the_mesh() {
 
 #[test]
 fn ce_next_link_draws_its_destination_before_the_source_at_either_encounter() {
-    let parts = [((1, 2), (1, 20, 8)), ((1, 3), (1, 28, 8)), ((2, 3), (2, 28, 8)), ((1, 4), (1, 20, 8))];
-    let links = [Halo1TransparentLink { from: (1, 2), next: (1, 3) }];
-    assert_eq!(linked_halo1_order(&parts, &links, &[0, 2, 1, 3]), [1, 0, 3, 2]);
-    assert_eq!(linked_halo1_order(&parts, &links, &[1, 2, 0, 3]), [1, 0, 3, 2]);
-    assert_eq!(linked_halo1_order(&parts, &links, &[0, 2]), [0, 2], "another emission's core is no partner");
-    assert_eq!(linked_halo1_order(&parts, &links, &[0, 1, 2]), [1, 0, 2], "an omitted pass remains omitted");
+    use super::render_mesh::CePartLink;
+    use super::render_plan::Owner;
+    let core = CePartLink { region: 0, permutation: 0, geometry: 0, part: 3, next: None };
+    let luminous = CePartLink { part: 2, next: Some(3), ..core };
+    let parts = [(1, luminous), (1, core), (2, core), (1, luminous)];
+    let sorted = |order| linked_halo1_order(order, |at| Some((Owner::Object(parts[at].0), parts[at].1)));
+    assert_eq!(sorted(vec![0, 2, 1, 3]), [1, 0, 3, 2]);
+    assert_eq!(sorted(vec![1, 2, 0, 3]), [1, 0, 3, 2]);
+    assert_eq!(sorted(vec![3, 2, 0, 1]), [1, 3, 0, 2]);
+    assert_eq!(sorted(vec![0, 2]), [0, 2], "another emission's core is no partner");
+    assert_eq!(sorted(vec![0, 1, 2]), [1, 0, 2], "an omitted pass remains omitted");
+    let order: Vec<_> = (0..33).collect();
+    let capped = linked_halo1_order(order.clone(), |at| {
+        Some((Owner::Slot(0), CePartLink { part: at as u16, next: (at == 0).then_some(32), ..core }))
+    });
+    assert_eq!(capped, order, "the 33rd part cannot join a chain");
 }
 
 /// The runs of Halo CE's structure stand for the whole structure, one after the

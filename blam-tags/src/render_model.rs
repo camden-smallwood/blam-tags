@@ -888,6 +888,8 @@ pub struct RenderMeshPart {
 /// games), as the level renderers read them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MeshPartFlags {
+    /// Halo CE gbxmodel's two signed part-link bytes.
+    pub ce_links: CePartLinks,
     pub is_water_surface: bool,
     pub per_vertex_lightmap_part: bool,
     /// Reach / Halo 4 `transparent` (`is transparent`).
@@ -920,6 +922,7 @@ impl MeshPartFlags {
     fn of(flags: Flags<PartFlags, u32>) -> Self {
         use PartFlags as F;
         Self {
+            ce_links: CePartLinks::default(),
             is_water_surface: flags.contains(F::IsWaterSurface),
             per_vertex_lightmap_part: flags.contains(F::PerVertexLightmapPart),
             transparent: flags.test_any(&[F::Transparent, F::IsTransparent]),
@@ -933,6 +936,34 @@ impl MeshPartFlags {
             draw_cull_distance_close: flags.contains(F::DrawCullDistanceClose),
             transparent_should_output_depth_for_dof: flags.contains(F::TransparentShouldOutputDepthForDof),
         }
+    }
+}
+
+/// Halo CE's authored links into the same geometry part block. Zero and
+/// negative values do not name a linked part (MCC Sapien 0x581D20).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CePartLinks {
+    pub previous: i8,
+    pub next: i8,
+}
+
+impl CePartLinks {
+    pub fn read(part: &TagStruct<'_>) -> Self {
+        // The model submission skips stripped parts before it opens their shaders.
+        if part.read_int_any("flags").is_some_and(|flags| flags & 1 != 0) {
+            return Self::default();
+        }
+        let byte = |field| part.read_int_any(field).and_then(|value| i8::try_from(value).ok()).unwrap_or(-1);
+        Self { previous: byte("prev filthy part index"), next: byte("next filthy part index") }
+    }
+
+    /// Previous-only parts enter the lookup, but only `next` creates an edge.
+    pub fn participates(self) -> bool {
+        self.previous > 0 || self.next > 0
+    }
+
+    pub fn next_part(self) -> Option<u8> {
+        (self.next > 0).then_some(self.next as u8)
     }
 }
 
@@ -2439,7 +2470,7 @@ fn read_gbxmodel_geometry(geo: &TagStruct<'_>, uv_scale: [f32; 2], local_nodes: 
                 index_count: indices.len() as u32 - index_start,
                 part_type: GeometryPartType::OpaqueNonShadowing,
                 sort_position: Some(gbxmodel_part_sort_position(&part, raw.as_ref())),
-                flags: MeshPartFlags::default(),
+                flags: MeshPartFlags { ce_links: CePartLinks::read(&part), ..MeshPartFlags::default() },
             });
         }
     }
@@ -3616,6 +3647,15 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn needler_gbxmodel_retains_both_signed_link_bytes() {
+        let Some(tags) = kit_tags("BLAM_TEST_HCEEK") else { return };
+        let tag = read_kit_tag(&tags, "haloce_mcc", "weapons/needler/fp/fp.gbxmodel", "gbxmodel");
+        let meshes = RenderModel::derive_render_meshes(&tag).expect("derive meshes");
+        assert_eq!(meshes[0].parts[2].flags.ce_links, CePartLinks { previous: -1, next: 3 });
+        assert_eq!(meshes[0].parts[3].flags.ce_links, CePartLinks { previous: 2, next: -1 });
     }
 
     /// Every gbxmodel vertex used to arrive bound to node 0. The elite is one

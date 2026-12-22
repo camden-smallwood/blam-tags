@@ -96,6 +96,7 @@ pub struct MeshWriter<'a> {
     bounds: [[f32; 3]; 2],
     indices: Vec<u32>,
     draws: Option<MeshDraws>,
+    position_scale: Option<[f32; 3]>,
 }
 
 enum Written<'a> {
@@ -120,7 +121,7 @@ impl<'a> MeshWriter<'a> {
             None => Written::Kept(vec![VertexIn::default(); plan.vertices as usize]),
         };
         let exact = exact_values(plan);
-        Self { plan, vertices, exact, bounds: NO_BOUNDS, indices: Vec::new(), draws: None }
+        Self { plan, vertices, exact, bounds: NO_BOUNDS, indices: Vec::new(), draws: None, position_scale: None }
     }
 
     /// Vertex `index` of the mesh. One past the plan's count is ignored.
@@ -167,7 +168,7 @@ impl<'a> MeshWriter<'a> {
     }
 
     fn finish(self, params: &GeometryParams) -> WrittenMesh {
-        let Self { plan, vertices, exact, bounds, mut indices, draws } = self;
+        let Self { plan, vertices, exact, bounds, mut indices, draws, position_scale } = self;
         let mut draws = draws.unwrap_or_else(|| MeshDraws {
             parts: plan.parts.clone(),
             subparts: plan.subparts.clone(),
@@ -184,10 +185,11 @@ impl<'a> MeshWriter<'a> {
                 draws,
                 nodes: Arc::from([]),
                 exact: exact.map(Arc::new),
+                source_indices: Arc::default(),
             }],
-            Written::Kept(vertices) => SkinnedMesh { plan, params, vertices, indices, draws }.pieces(),
+            Written::Kept(vertices) => SkinnedMesh { plan, params, vertices, indices, draws, keep_source: position_scale.is_some() }.pieces(),
         };
-        WrittenMesh { bounds, pieces }
+        WrittenMesh { bounds, pieces, position_scale }
     }
 }
 
@@ -244,6 +246,7 @@ fn keep_to_vertices(indices: &mut [u32], vertices: u32) {
 struct WrittenMesh {
     bounds: [[f32; 3]; 2],
     pieces: Vec<Piece>,
+    position_scale: Option<[f32; 3]>,
 }
 
 /// One piece as a thread hands it over.
@@ -257,6 +260,7 @@ struct Piece {
     part_numbers: Box<[u16]>,
     nodes: Arc<[u16]>,
     exact: Option<Arc<ExactValues>>,
+    source_indices: Arc<[u32]>,
 }
 
 struct PackedVertices {
@@ -488,7 +492,8 @@ fn assemble(
                 pieces: Box::default(),
             };
         };
-        let (bounds, pieces) = written.map_or((NO_BOUNDS, Vec::new()), |mesh| (mesh.bounds, mesh.pieces));
+        let (bounds, pieces, position_scale) =
+            written.map_or((NO_BOUNDS, Vec::new(), None), |mesh| (mesh.bounds, mesh.pieces, mesh.position_scale));
         let pieces = pieces.into_iter().map(|piece| {
             let (vertices, varying) = match (&piece.packed, place) {
                 (Some(packed), _) => {
@@ -521,6 +526,11 @@ fn assemble(
                 subpart_lights: piece.draws.subpart_lights.into(),
                 nodes: piece.nodes,
                 streams,
+                source_vertices: position_scale.map(|position_scale| super::render_geometry::SourceVertices {
+                    count: plan.vertices,
+                    position_scale,
+                    indices: piece.source_indices,
+                }),
                 exact: piece.exact,
                 tree: Arc::default(),
             }
@@ -587,6 +597,7 @@ struct SkinnedMesh<'a> {
     vertices: Vec<VertexIn>,
     indices: Vec<u32>,
     draws: MeshDraws,
+    keep_source: bool,
 }
 
 /// Triangles of part `part`: these positions of the mesh's indices.
@@ -789,6 +800,7 @@ impl SkinnedMesh<'_> {
             nodes: slots.into_nodes(self.params),
             draws: self.draws,
             exact: None,
+            source_indices: Arc::default(),
         }
     }
 
@@ -800,11 +812,15 @@ impl SkinnedMesh<'_> {
         let mut indices = Vec::new();
         let mut draws = MeshDraws::default();
         let mut part_numbers = Vec::new();
+        let mut source_indices = Vec::new();
         for run in &group.runs {
             let index_start = indices.len() as u32;
             for index in &self.indices[run.start..run.end] {
                 let copy = *copies.entry((*index, maps[run.part])).or_insert_with(|| {
                     order.push((run.part, &self.vertices[*index as usize]));
+                    if self.keep_source {
+                        source_indices.push(*index);
+                    }
                     order.len() as u32 - 1
                 });
                 indices.push(copy);
@@ -840,6 +856,7 @@ impl SkinnedMesh<'_> {
             part_numbers: part_numbers.into(),
             nodes: group.slots.into_nodes(self.params),
             exact: None,
+            source_indices: source_indices.into(),
         }
     }
 
@@ -1485,6 +1502,7 @@ struct Gen3Reader<'a> {
     /// A structure BSP's or its lightmap's: lightmap coordinates, always
     /// triangle lists, bounds by mesh.
     level: bool,
+    facial_model: bool,
     meshes: TagBlock<'a>,
     /// Palette place -> node, by mesh. The vertices of a mesh that has one
     /// name places in it.
@@ -1522,6 +1540,7 @@ pub fn gen3_mesh_reader<'a>(
         path: geometry.to_owned(),
         geometry: tag_geometry,
         level: geometry == "imported geometry" || root.field("clusters").is_some(),
+        facial_model: game == GameId::Halo4 && geometry == "render geometry" && root.field("clusters").is_none(),
         meshes: block_of(&tag_geometry, "meshes")?,
         node_maps: read_per_mesh_node_map(&tag_geometry),
         bounds: OnceLock::new(),
@@ -1695,6 +1714,13 @@ impl MeshReader for Gen3Reader<'_> {
         let (Some(element), Some(raw)) = (self.meshes.element(mesh), self.raw(mesh)) else { return Ok(()) };
         let Some(block) = block_of(&raw, "raw vertices") else { return Ok(()) };
         let bounds = self.bounds(mesh, mesh_vertex_type(&element))?;
+        if self.facial_model {
+            out.position_scale = Some(if bounds.pos_compressed {
+                [bounds.px_max - bounds.px_min, bounds.py_max - bounds.py_min, bounds.pz_max - bounds.pz_min]
+            } else {
+                [1.0; 3]
+            });
+        }
         let (_, transfer) = self.lighting(mesh, &element, block.len());
         let transfer = match transfer {
             Some((transfer, field)) => Some((transfer, self.data(&field)?)),
@@ -2310,7 +2336,10 @@ mod tests {
     #[test]
     fn a_mesh_with_too_many_nodes_is_split_in_order() {
         // Ten triangles over twelve nodes; a piece takes five.
-        let meshes = Meshes(vec![mesh(LevelVertexLayout::Skinned, 10, |at| at as u8)]);
+        let mut input = mesh(LevelVertexLayout::Skinned, 10, |at| at as u8);
+        let links = crate::render_model::CePartLinks { previous: -1, next: 3 };
+        input.plan.parts[0].flags.ce_links = links;
+        let meshes = Meshes(vec![input]);
         let (whole, _) = build(&meshes, &GeometryParams::model(12, false), 1);
         let (split, _) = build(&meshes, &GeometryParams::model(5, false), 1);
         assert_eq!(whole.meshes[0].pieces.len(), 1);
@@ -2319,6 +2348,7 @@ mod tests {
         for piece in &split.meshes[0].pieces {
             assert!(piece.nodes.len() <= 5);
             assert_eq!(&piece.part_numbers[..], [0]);
+            assert_eq!(piece.parts[0].flags.ce_links, links);
             assert_eq!((piece.parts[0].index_start, piece.parts[0].index_count), (0, piece.indices.count));
         }
         assert_eq!(whole.meshes[0].bounds, split.meshes[0].bounds);

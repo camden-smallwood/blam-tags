@@ -35,10 +35,10 @@ use crate::render::render::{pipeline_key, read_only_state};
 use crate::render::render_frame_graph::{GraphCaps, PlannedReads, target_sets};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_instance::{DrawableTags, Instance, PartChoice};
-use crate::render::render_mesh::{MeshDesc, MeshEntry, MeshId, PartKind, SortPlane};
+use crate::render::render_mesh::{CePartLink, MeshDesc, MeshEntry, MeshId, PartKind, SortPlane};
 use crate::render::render_sky::SKY_SORT_OFFSET;
 use crate::render::render_sort::{SortKey, back_to_front_split};
-use crate::render::render_stages::{CopyWhen, DrawOrder, DrawStage, FrameDesc, Halo1TransparentLink, StageDesc, StageKind, StippleMode, TargetRef, ViewIndices};
+use crate::render::render_stages::{CopyWhen, DrawOrder, DrawStage, FrameDesc, StageDesc, StageKind, StippleMode, TargetRef, ViewIndices};
 use crate::render::render_visibility::VisibleSet;
 use crate::render::render_world::{LevelAssets, WorldId, WorldRef};
 use crate::render::views::render_view_frame::{FramePacket, ViewFrame};
@@ -701,7 +701,7 @@ struct Drawn {
 
 /// An object, or an instance that belongs to none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Owner {
+pub(super) enum Owner {
     Object(u32),
     Slot(u32),
 }
@@ -1173,9 +1173,15 @@ impl<'a> Planner<'a> {
                 } else {
                     self.back_to_front(stage, items)
                 };
-                if halo1 && !stage.draw.halo1_links.is_empty() {
-                    let parts: Vec<_> = items.iter().map(|item| ((item.found.slot, item.found.part), self.surface(&item.found))).collect();
-                    order = linked_halo1_order(&parts, &stage.draw.halo1_links, &order);
+                if halo1 {
+                    order = linked_halo1_order(order, |at| {
+                        let found = &items[at].found;
+                        if found.effect.is_some() {
+                            return None;
+                        }
+                        let link = self.mesh(found).parts[usize::from(found.part)].ce_link?;
+                        Some((self.owner(found.slot), link))
+                    });
                 }
             }
             DrawOrder::ClusterTwoPass => {
@@ -1378,11 +1384,15 @@ impl<'a> Planner<'a> {
             payloads.push(Halo2Node::Parts(start..end));
             start = end;
             let Item { found, sort, .. } = &run[0];
-            if let Some(key) = found.effect.and_then(|at| at.get(stage.draw)).and_then(|(_, draw)| draw.sort) {
+            if let Some((_, draw)) = found.effect.and_then(|at| at.get(stage.draw))
+                && let Some(key) = draw.sort
+            {
                 nodes.push(TransparentNode {
                     layer: LAST_SORT_LAYER,
                     z: key.z_sort,
-                    center: std::array::from_fn(|axis| stage.view.position[axis] - stage.view.forward[axis] * key.z_sort),
+                    center: draw.sort_center().unwrap_or_else(|| {
+                        std::array::from_fn(|axis| stage.view.position[axis] - stage.view.forward[axis] * key.z_sort)
+                    }),
                     plane: None,
                 });
                 continue;
@@ -1514,54 +1524,63 @@ type StateKey = (u32, u32, u32, u16);
 /// Sapien 0x753E10 marks a group visited, visits its positive next link,
 /// draws the group, then visits its previous link. The first sorted encounter
 /// therefore anchors the chain even when its first item is not its head.
-pub(super) fn linked_halo1_order(
-    parts: &[((u32, u16), (u32, u32, u32))], links: &[Halo1TransparentLink], order: &[usize],
-) -> Vec<usize> {
-    let by_part: HashMap<_, _> = order.iter().map(|&at| parts[at]).collect();
-    let mut linked = HashMap::new();
-    let (mut next, mut previous) = (HashMap::new(), HashMap::new());
-    for link in links {
-        let (Some(&from), Some(&to)) = (by_part.get(&link.from), by_part.get(&link.next)) else { continue };
-        if from == to || next.contains_key(&from) || previous.contains_key(&to) {
-            continue;
+pub(super) fn linked_halo1_order(order: Vec<usize>, link: impl Fn(usize) -> Option<(Owner, CePartLink)>) -> Vec<usize> {
+    // 0x581D20: the first 32 submitted groups of each model, across regions.
+    // Keep each group's already sorted pieces together, even across GPU meshes.
+    let mut queued = Vec::new();
+    for (place, &at) in order.iter().enumerate() {
+        if let Some((owner, part)) = link(at) {
+            queued.push((owner, part, place));
         }
-        next.insert(from, to);
-        previous.insert(to, from);
-        linked.entry(from).or_insert_with(Vec::new);
-        linked.entry(to).or_insert_with(Vec::new);
     }
-    if linked.is_empty() {
-        return order.to_vec();
+    if !queued.iter().any(|(_, part, _)| part.next.is_some()) {
+        return order;
     }
-    let mut submitted = order.to_vec();
-    submitted.sort_unstable();
-    submitted.dedup();
-    for at in submitted {
-        let (_, surface) = parts[at];
-        if let Some(passes) = linked.get_mut(&surface) {
-            passes.push(at);
+    let key = |&(_, part, _): &(Owner, CePartLink, usize)| (part.region, part.part, part.permutation, part.geometry);
+    queued.sort_unstable_by_key(|row| (row.0, key(row), row.2));
+    let mut groups = Vec::new();
+    let mut membership = vec![None; order.len()];
+    for model in queued.chunk_by(|a, b| a.0 == b.0) {
+        let start = groups.len();
+        for pieces in model.chunk_by(|a, b| key(a) == key(b)).take(32) {
+            groups.push((pieces, None, None));
+        }
+        for from in start..groups.len() {
+            let Some(part) = groups[from].0[0].1.next else { continue };
+            let Some(to) = (start..groups.len()).find(|&i| groups[i].0[0].1.part == u16::from(part)) else { continue };
+            if from != to && groups[to].2.is_none() {
+                groups[from].1 = Some(to);
+                groups[to].2 = Some(from);
+            }
+        }
+    }
+    for (id, &(pieces, next, previous)) in groups.iter().enumerate() {
+        if next.is_some() || previous.is_some() {
+            for &(_, _, place) in pieces {
+                membership[place] = Some(id);
+            }
         }
     }
     let mut output = Vec::with_capacity(order.len());
-    let mut visited = std::collections::HashSet::new();
+    let mut visited = vec![false; groups.len()];
     let mut visit = Vec::new();
-    for &at in order {
-        let (_, surface) = parts[at];
-        if !linked.contains_key(&surface) {
+    for (place, &at) in order.iter().enumerate() {
+        let Some(surface) = membership[place] else {
             output.push(at);
             continue;
-        }
+        };
         visit.push((surface, false));
         while let Some((surface, draw)) = visit.pop() {
+            let (pieces, next, previous) = groups[surface];
             if draw {
-                output.extend_from_slice(&linked[&surface]);
-            } else if visited.insert(surface) {
-                if let Some(before) = previous.get(&surface) {
-                    visit.push((*before, false));
+                output.extend(pieces.iter().map(|&(_, _, place)| order[place]));
+            } else if !std::mem::replace(&mut visited[surface], true) {
+                if let Some(before) = previous {
+                    visit.push((before, false));
                 }
                 visit.push((surface, true));
-                if let Some(after) = next.get(&surface) {
-                    visit.push((*after, false));
+                if let Some(after) = next {
+                    visit.push((after, false));
                 }
             }
         }

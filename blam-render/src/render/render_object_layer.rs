@@ -24,7 +24,7 @@ use blam_sim::game::game_rules::GameRules;
 use blam_sim::objects::object_definitions::{FarModelKind, ObjectModel};
 use blam_sim::objects::object_distances::{DistanceScales, ObjectDistances, ObjectLod};
 use blam_sim::objects::object_placement::{LevelObjects, ObjectFade, ObjectIndex};
-use blam_sim::objects::object_states::ObjectStates;
+use blam_sim::objects::object_states::{ObjectState, ObjectStates};
 use blam_sim::objects::placed_state::Life;
 use blam_sim::render::render_view::View;
 use blam_sim::visibility::visibility_collection::FadeRange;
@@ -113,9 +113,38 @@ impl ObjectSlots {
 #[derive(Debug, Clone, Default)]
 struct ObjectRow {
     slots: ObjectSlots,
-    /// What `slots.near` and `slots.far` show.
+    forms: FormsByModel,
+    generation: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FormsByModel {
+    permutations: Arc<[Option<u16>]>,
+    instances: u128,
     near: Arc<Forms>,
     far: Arc<Forms>,
+}
+
+impl FormsByModel {
+    fn matches(&self, state: &ObjectState) -> bool {
+        self.instances == state.instances && (Arc::ptr_eq(&self.permutations, &state.permutations) || self.permutations == state.permutations)
+    }
+
+    fn of(objects: &LevelObjects, states: &ObjectStates, object: ObjectIndex, layer: Layer, slots: &ObjectSlots) -> Self {
+        let state = states.row(object);
+        let [near, far] = wanted(objects, states, object, layer);
+        let forms = |meshes: &Option<Arc<ModelMeshes>>, slots: &[(u32, u16)], wanted: Option<Wanted<'_>>| {
+            let (Some(meshes), Some(wanted)) = (meshes, wanted) else { return Arc::default() };
+            let levels = choices(objects.game, meshes, &wanted.choice);
+            Arc::new(Forms::of(meshes, &levels, slots.iter().map(|(_, mesh)| *mesh)))
+        };
+        Self {
+            permutations: Arc::clone(&state.permutations),
+            instances: state.instances,
+            near: forms(&slots.model, &slots.near, near),
+            far: forms(&slots.far_model, &slots.far, far),
+        }
+    }
 }
 
 fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -263,21 +292,22 @@ struct Wanted<'a> {
 /// What an object asks of its own model and of the far one that is a render
 /// model.
 fn wanted<'a>(objects: &'a LevelObjects, states: &ObjectStates, object: ObjectIndex, layer: Layer) -> [Option<Wanted<'a>>; 2] {
-    let (Some(row), Some(model)) = (objects.get(object), objects.model_of(object)) else { return [None, None] };
-    let permutations = Arc::clone(&states.row(object).permutations);
+    let Some(model) = objects.model_of(object) else { return [None, None] };
+    let state = states.row(object);
+    let permutations = Arc::clone(&state.permutations);
     // A sky is drawn whole at any distance.
     let levels = if layer == Layer::Sky { 1 } else { u8::MAX };
     let far = match objects.definition_of(object).and_then(|definition| definition.far_model.as_ref()) {
         Some(far) if layer != Layer::Sky => match far.kind {
             FarModelKind::LodRenderModel => {
-                let (permutations, instances) = same_names(model, &far.model, &permutations, row.instances);
+                let (permutations, instances) = same_names(model, &far.model, &permutations, state.instances);
                 Some(Wanted { model: &far.model, choice: OwnedModelChoice { permutations, instances, levels } })
             }
             FarModelKind::Imposter(_) => None,
         },
         Some(_) | None => None,
     };
-    [Some(Wanted { model, choice: OwnedModelChoice { permutations, instances: row.instances, levels } }), far]
+    [Some(Wanted { model, choice: OwnedModelChoice { permutations, instances: state.instances, levels } }), far]
 }
 
 /// What `far` shows of an object that shows `permutations` and `instances` of
@@ -363,18 +393,21 @@ impl<'a> Placer<'a> {
     /// order.
     fn place(&mut self, sink: &mut SceneSink, placing: &Placing<'_>, mut built: impl Iterator<Item = Arc<ModelMeshes>>) -> ObjectRow {
         let mut row = ObjectRow::default();
+        let state = self.states.row(placing.object);
+        row.forms.permutations = Arc::clone(&state.permutations);
+        row.forms.instances = state.instances;
         let [near, far] = &placing.models;
         if let Some((wanted, meshes)) = near.as_ref().and_then(|wanted| Some((wanted, built.next()?))) {
             let (shown, forms) = self.look(&meshes, &wanted.choice);
             row.slots.near = self.instances(sink, placing.object, &meshes, shown.iter().cloned());
-            row.near = forms;
+            row.forms.near = forms;
             row.slots.model = Some(meshes);
         }
         if let Some((wanted, meshes)) = far.as_ref().and_then(|wanted| Some((wanted, built.next()?))) {
             let (shown, forms) = self.look(&meshes, &wanted.choice);
             // At rest the object stands near.
             row.slots.far = self.instances(sink, placing.object, &meshes, shown.iter().map(|(mesh, _)| (*mesh, PartChoice::None)));
-            row.far = forms;
+            row.forms.far = forms;
             row.slots.far_model = Some(meshes);
         }
         row
@@ -427,6 +460,25 @@ pub fn place_object<R: ModelRules>(
     let requests: Vec<_> = placing.requests().collect();
     let built = models.meshes(sink, cx, &requests)?;
     Ok(Placer::new(cx.game, objects, states, layer).place(sink, &placing, built.into_iter()).slots)
+}
+
+/// Gives the studio's newly built meshes an instance that can be selected by
+/// a live variant change. They start hidden and take the object's row.
+pub(super) fn complete_slots(
+    sink: &mut SceneSink,
+    states: &ObjectStates,
+    object: ObjectIndex,
+    model: &ModelMeshes,
+    slots: &mut Vec<(u32, u16)>,
+) {
+    let objects = states.objects();
+    let unplaced: Vec<_> = (0..=u16::MAX)
+        .zip(&model.meshes)
+        .map(|(at, _)| at)
+        .filter(|at| !slots.iter().any(|(_, placed)| placed == at))
+        .collect();
+    let placer = Placer::new(objects.game, objects, states, Layer::Objects);
+    slots.extend(placer.instances(sink, object, model, unplaced.into_iter().map(|mesh| (mesh, PartChoice::None))));
 }
 
 impl<R: ModelRules> ObjectLayer<R> {
@@ -538,14 +590,8 @@ impl<R: ModelRules> ObjectLayer<R> {
                 continue;
             }
             let Some(row) = self.rows.get_mut(object.at()) else { continue };
-            let [near, far] = wanted(objects, world.objects, object, self.layer);
-            let forms = |meshes: &Option<Arc<ModelMeshes>>, slots: &[(u32, u16)], wanted: Option<Wanted<'_>>| {
-                let (Some(meshes), Some(wanted)) = (meshes, wanted) else { return Arc::default() };
-                let levels = choices(objects.game, meshes, &wanted.choice);
-                Arc::new(Forms::of(meshes, &levels, slots.iter().map(|(_, mesh)| *mesh)))
-            };
-            row.near = forms(&row.slots.model, &row.slots.near, near);
-            row.far = forms(&row.slots.far_model, &row.slots.far, far);
+            row.forms = FormsByModel::of(objects, world.objects, object, self.layer, &row.slots);
+            row.generation = row.generation.wrapping_add(1);
         }
     }
 }
@@ -603,6 +649,14 @@ object_feature!(Halo1Game, Halo2Game, Halo3Game, ReachGame, Halo4Game);
 pub struct ObjectView {
     /// By object index. An object that the view did not reach stands whole.
     pub choice: Arc<[ObjectLod]>,
+    /// Part selections changed live in the studio, keyed by the object they affect.
+    live: Arc<HashMap<ObjectIndex, LiveForms>>,
+}
+
+#[derive(Debug, Clone)]
+struct LiveForms {
+    generation: u64,
+    forms: FormsByModel,
 }
 
 const WHOLE: ObjectLod = ObjectLod { near: 1.0, far: 0.0, shadow: 1.0, level: 0, detail: [1.0; 2] };
@@ -621,6 +675,7 @@ impl ObjectView {
         let level = |at: usize| previous.choice.get(at).map(|lod| lod.level);
         let mut choice: Vec<ObjectLod> = (0..states.len()).map(|at| ObjectLod { level: level(at).unwrap_or(0), ..WHOLE }).collect();
         let mut state = vec![Reached::No; states.len()];
+        let mut live = HashMap::new();
 
         let set = std::mem::take(&mut visible.set);
         let mut shown = Shown { instances: Vec::with_capacity(set.instances.len()), parts: set.parts };
@@ -657,13 +712,26 @@ impl ObjectView {
                     ShownModel::ByDistance => pieces_alpha(states, object, view, layer.throttle.pieces),
                     ShownModel::Model | ShownModel::FarModel | ShownModel::Imposter => 1.0,
                 };
-                layer.rows[at].show(lod, pieces, |slot| &world.instance(slot).parts, &mut shown);
+                let row = &layer.rows[at];
+                let state = states.row(object);
+                let forms = if world.assets.kind == WorldKind::Object && !row.forms.matches(state) {
+                    let kept = previous.live.get(&object).filter(|forms| forms.generation == row.generation && forms.forms.matches(state));
+                    let forms = kept.cloned().unwrap_or_else(|| LiveForms {
+                        generation: row.generation,
+                        forms: FormsByModel::of(objects, states, object, layer.layer, &row.slots),
+                    });
+                    &live.entry(object).or_insert(forms).forms
+                } else {
+                    &row.forms
+                };
+                row.show(forms, lod, pieces, |slot| &world.instance(slot).parts, &mut shown);
             }
         }
         shown.parts.sort_unstable_by_key(|(slot, _)| *slot);
         visible.set.instances = shown.instances;
         visible.set.parts = shown.parts;
-        Self { choice: choice.into() }
+        let live = if live.is_empty() && previous.live.is_empty() { Arc::clone(&previous.live) } else { Arc::new(live) };
+        Self { choice: choice.into(), live }
     }
 }
 
@@ -686,9 +754,9 @@ impl ObjectRow {
     /// Lists what `lod` shows of the object. `pieces`: the alpha of the pieces a
     /// model places as instances, at this distance. `rest`: the parts that a
     /// slot's instance shows by itself.
-    fn show<'a>(&self, lod: &ObjectLod, pieces: impl Fn() -> f32, rest: impl Fn(u32) -> &'a PartChoice, out: &mut Shown) {
+    fn show<'a>(&self, forms: &FormsByModel, lod: &ObjectLod, pieces: impl Fn() -> f32, rest: impl Fn(u32) -> &'a PartChoice, out: &mut Shown) {
         let gone = detail_gone(lod.detail);
-        for (alpha, slots, forms) in [(lod.near, &self.slots.near, self.near.at(lod.level)), (lod.far, &self.slots.far, self.far.at(0))] {
+        for (alpha, slots, forms) in [(lod.near, &self.slots.near, forms.near.at(lod.level)), (lod.far, &self.slots.far, forms.far.at(0))] {
             if alpha <= 0.0 {
                 continue;
             }
@@ -847,14 +915,14 @@ mod tests {
         let (near_slots, near_forms, near_model) = place(near, false);
         let (far_slots, far_forms, far_model) = place(far, true);
         let slots = ObjectSlots { model: near_model, near: near_slots, far_model, far: far_slots, ..ObjectSlots::default() };
-        (ObjectRow { slots, near: near_forms, far: far_forms }, rest)
+        (ObjectRow { slots, forms: FormsByModel { near: near_forms, far: far_forms, ..FormsByModel::default() }, generation: 0 }, rest)
     }
 
     type Listed = (Vec<(u32, f32)>, Vec<(u32, Vec<u16>)>);
 
     fn shown(row: &(ObjectRow, Vec<PartChoice>), lod: ObjectLod, pieces: f32) -> Listed {
         let mut out = Shown { instances: Vec::new(), parts: Vec::new() };
-        row.0.show(&lod, || pieces, |slot| &row.1[slot as usize], &mut out);
+        row.0.show(&row.0.forms, &lod, || pieces, |slot| &row.1[slot as usize], &mut out);
         (out.instances, out.parts.into_iter().map(|(slot, parts)| (slot, parts.to_vec())).collect())
     }
 
@@ -890,6 +958,23 @@ mod tests {
         assert_eq!(shown(&row, WHOLE, 0.25).0, [(0, 1.0), (1, 0.25)]);
         assert_eq!(shown(&row, WHOLE, 0.0).0, [(0, 1.0)]);
         assert_eq!(shown(&row, ObjectLod { near: 0.5, ..WHOLE }, 1.0).0, [(0, 0.5), (1, 0.5)]);
+    }
+
+    #[test]
+    fn a_live_instance_mask_reselects_parts_of_the_same_mesh() {
+        let piece = |instance| ModelPart { instance: Some(instance), ..part(u8::MAX, PartRole::Drawn) };
+        let (row, rest) = row(GameId::Halo3, vec![vec![piece(0), piece(1)]], Vec::new());
+        let model = row.slots.model.as_ref().expect("the shared mesh");
+        let showing = |instances| {
+            let levels = choices(GameId::Halo3, model, &OwnedModelChoice { permutations: Arc::from([Some(0)]), instances, levels: 1 });
+            let forms = FormsByModel { near: Arc::new(Forms::of(model, &levels, [0].into_iter())), ..FormsByModel::default() };
+            let mut out = Shown { instances: Vec::new(), parts: Vec::new() };
+            row.show(&forms, &WHOLE, || 1.0, |slot| &rest[slot as usize], &mut out);
+            (out.instances, out.parts.into_iter().map(|(slot, parts)| (slot, parts.to_vec())).collect::<Vec<_>>())
+        };
+        assert_eq!(showing(1), (vec![(0, 1.0)], vec![(0, vec![0])]));
+        assert_eq!(showing(2), (vec![(0, 1.0)], vec![(0, vec![1])]));
+        assert!(showing(0).0.is_empty());
     }
 
     /// Detail parts leave when their own alpha is 0, each with the twin after

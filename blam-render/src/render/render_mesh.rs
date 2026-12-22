@@ -17,6 +17,7 @@ use blam_tags::math::real_math::BoundingSphere;
 use blam_tags::render_geometry::{GeometryPiece, IndexRange, VertexRange};
 
 use crate::rasterizer::VertexLayoutId;
+use crate::decorators::decorator_layer::PlacementSpace;
 use crate::rasterizer::rasterizer_states::VertexBufferDesc;
 use crate::rasterizer::rasterizer_vertex_definitions::{StreamStep, VertexLayout, VertexStream};
 use crate::render_methods::render_method_submit::MaterialId;
@@ -45,17 +46,19 @@ pub struct StreamDesc {
     /// it; every element reads zero.
     pub data: Option<VertexRange>,
     pub step: StreamStep,
+    /// CPU decoding of the same placement rows used by this decorator block.
+    pub(crate) decorator: Option<PlacementSpace>,
 }
 
 impl StreamDesc {
     pub fn of(stream: VertexStream, data: Option<VertexRange>) -> Self {
         let step = if stream.is_constant() { StreamStep::Constant } else { StreamStep::Vertex };
-        Self { kind: Some(stream), layout: VertexLayout::of_table(stream.table()), data, step }
+        Self { kind: Some(stream), layout: VertexLayout::of_table(stream.table()), data, step, decorator: None }
     }
 
     /// A stream of the caller's own layout: decorators, imposters, water.
     pub fn own(layout: VertexLayout, data: Option<VertexRange>, step: StreamStep) -> Self {
-        Self { kind: None, layout, data, step }
+        Self { kind: None, layout, data, step, decorator: None }
     }
 }
 
@@ -123,6 +126,17 @@ pub struct SortPlane {
     pub radius: f32,
 }
 
+/// A queued Halo CE model part's authored identity, shared by its pieces and
+/// material passes. `next` names a part in the model emission, not a draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CePartLink {
+    pub region: u8,
+    pub permutation: u16,
+    pub geometry: u32,
+    pub part: u16,
+    pub next: Option<u8>,
+}
+
 /// One draw range.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshPart {
@@ -133,6 +147,8 @@ pub struct MeshPart {
     pub material: MaterialId,
     pub kind: PartKind,
     pub sort: Option<SortPoint>,
+    /// A Halo CE transparent model group that can link to another group.
+    pub ce_link: Option<CePartLink>,
     /// Region of the model for a mesh with `region sort`: its transparent
     /// parts draw region by region. 0: none.
     pub sort_region: u8,
@@ -145,7 +161,7 @@ pub struct MeshPart {
 impl MeshPart {
     /// Opaque, no sorting point, no region.
     pub fn new(index_start: u32, index_count: u32, material: MaterialId) -> Self {
-        Self { index_start, index_count, material, kind: PartKind::Opaque, sort: None, sort_region: 0, instances: None }
+        Self { index_start, index_count, material, kind: PartKind::Opaque, sort: None, ce_link: None, sort_region: 0, instances: None }
     }
 }
 
@@ -161,6 +177,8 @@ pub struct MeshDesc {
     pub bounds: Aabb,
     /// Slot -> node of the model; empty: the mesh has no bones.
     pub nodes: Arc<[u16]>,
+    /// Original render-model mesh and vertex order for Halo 4 PCA.
+    pub(crate) facial: Option<super::render_facial::FacialGeometry>,
 }
 
 impl MeshDesc {
@@ -171,7 +189,10 @@ impl MeshDesc {
         parts: Vec<MeshPart>,
         bounds: Aabb,
     ) -> Self {
-        Self { layout, vertices: vertices.into(), indices: indices.into(), parts, streams: Vec::new(), bounds, nodes: Arc::default() }
+        Self {
+            layout, vertices: vertices.into(), indices: indices.into(), parts, streams: Vec::new(), bounds,
+            nodes: Arc::default(), facial: None,
+        }
     }
 
     /// Layout, vertices, indices, nodes and own streams of a piece of tag

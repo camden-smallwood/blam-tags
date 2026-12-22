@@ -14,6 +14,7 @@
 //! and part, and the part's material.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use blam_sim::animations::animation_pose::{WeightRule, skin_point};
 use blam_sim::scenario::scenario_subjects::SubjectRef;
@@ -27,11 +28,13 @@ use crate::rasterizer::rasterizer_states::{CullKey, PassState};
 use crate::rasterizer::rasterizer_vertex_definitions::{VertexAttribute, VertexFormat, VertexLayout, location};
 use crate::render::render_debug_commands::DebugMarker;
 use crate::render::render_instance::{DrawableTags, PartChoice};
-use crate::render::render_mesh::MeshDesc;
+use crate::render::render_frame_ids::StageId;
+use crate::render::render_mesh::{MeshDesc, MeshPart};
+use crate::render::render_stages::{DrawOverrides, StageKind};
 use crate::render::render_structure::{InstanceOrigin, MeshOrigin};
 use crate::render::render_visibility::{VisibleLevel, VisibleSet};
 use crate::render::render_world::WorldRef;
-use crate::render::views::render_view_frame::GameView;
+use crate::render::views::render_view_frame::{GameView, ViewFrame};
 use crate::render_methods::render_method_submit::{MaterialId, MaterialPasses};
 
 /// What a [`PickId`](crate::render::render_instance::PickId) names.
@@ -115,11 +118,39 @@ impl Faces {
 /// surfaces of a cluster. The structure is picked whole: what the walk left
 /// out is hidden behind what it did not.
 pub fn pick(world: WorldRef<'_>, visible: &VisibleLevel, _view: &GameView, origin: [f32; 3], direction: [f32; 3]) -> Option<PickHit> {
+    pick_drawn(world, &visible.set, origin, direction, &mut material_faces(world))
+}
+
+/// Picks the decorator rows and index prefixes submitted in this frame,
+/// alongside the geometry of its main visible set.
+pub fn pick_frame(world: WorldRef<'_>, frame: &ViewFrame, origin: [f32; 3], direction: [f32; 3]) -> Option<PickHit> {
+    let mut batches = vec![PickBatch { visible: &frame.visible.set, group: PickGroup::Geometry, overrides: None }];
+    for stage in frame.stages.stages.iter().filter(|stage| stage.id == StageId::Decorators) {
+        let (StageKind::Draw(draw), Some(visible)) = (&stage.kind, stage.view.as_ref().and_then(|view| view.visible.as_ref())) else { continue };
+        batches.push(PickBatch { visible, group: PickGroup::InstancedDecorators, overrides: draw.overrides.as_deref() });
+    }
+    pick_batches(world, &batches, origin, direction, &mut material_faces(world))
+}
+
+fn material_faces<'a>(world: WorldRef<'a>) -> impl FnMut(MaterialId) -> Faces + 'a {
     let mut known: HashMap<MaterialId, Faces> = HashMap::new();
     let materials = &world.assets.materials;
-    pick_drawn(world, &visible.set, origin, direction, &mut |id| {
+    move |id| {
         *known.entry(id).or_insert_with(|| materials.get(id.0 as usize).map_or(Faces::BOTH, |material| Faces::of(&*material.passes)))
-    })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickGroup {
+    All,
+    Geometry,
+    InstancedDecorators,
+}
+
+struct PickBatch<'a> {
+    visible: &'a VisibleSet,
+    group: PickGroup,
+    overrides: Option<&'a DrawOverrides>,
 }
 
 /// A triangle of an instance.
@@ -140,17 +171,34 @@ fn pick_drawn(
     direction: [f32; 3],
     faces: &mut dyn FnMut(MaterialId) -> Faces,
 ) -> Option<PickHit> {
-    let reached = |&(slot, _): &(u32, f32)| Some((entry_distance(world, slot, origin, direction)?, slot));
-    let mut reached: Vec<(f32, u32)> = visible.instances.iter().filter_map(reached).collect();
+    let batches = [PickBatch { visible, group: PickGroup::All, overrides: None }];
+    pick_batches(world, &batches, origin, direction, faces)
+}
+
+fn pick_batches(
+    world: WorldRef<'_>,
+    batches: &[PickBatch<'_>],
+    origin: [f32; 3],
+    direction: [f32; 3],
+    faces: &mut dyn FnMut(MaterialId) -> Faces,
+) -> Option<PickHit> {
+    let mut reached = Vec::new();
+    for batch in batches {
+        for &(slot, _) in &batch.visible.instances {
+            if let Some(from) = entry_distance(world, slot, origin, direction, batch.group) {
+                reached.push((from, slot, batch));
+            }
+        }
+    }
     // By where the ray enters their bounds: the meshes behind the hit are never
     // walked.
     reached.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let mut best: Option<TriangleHit> = None;
-    for (from, slot) in reached {
+    for (from, slot, batch) in reached {
         if best.is_some_and(|best| best.distance < from) {
             break;
         }
-        let Some(hit) = nearest_triangle(world, visible, slot, origin, direction, faces) else { continue };
+        let Some(hit) = nearest_triangle(world, batch, slot, origin, direction, faces) else { continue };
         if best.is_none_or(|best| hit.distance < best.distance || (hit.distance == best.distance && hit.slot > best.slot)) {
             best = Some(hit);
         }
@@ -178,7 +226,10 @@ fn named(world: WorldRef<'_>, hit: TriangleHit, origin: [f32; 3], direction: [f3
 
 /// Where the ray enters the bounds of instance `slot` at the earliest. `None`:
 /// it misses them, or the instance is not picked.
-fn entry_distance(world: WorldRef<'_>, slot: u32, origin: [f32; 3], direction: [f32; 3]) -> Option<f32> {
+fn entry_distance(world: WorldRef<'_>, slot: u32, origin: [f32; 3], direction: [f32; 3], group: PickGroup) -> Option<f32> {
+    if slot as usize >= world.instances.len() || world.instances.resolve(world.instances.handle(slot)).is_none() {
+        return None;
+    }
     let row = world.instance(slot);
     // The rig's mirrors, boxes, volumes and quads are drawn only by its own
     // stages; patchy fog is a quad over the screen.
@@ -186,9 +237,15 @@ fn entry_distance(world: WorldRef<'_>, slot: u32, origin: [f32; 3], direction: [
         return None;
     }
     let desc = &world.mesh(row.mesh).desc;
-    // A mesh drawn through a stream of instances (decorators, water's shared
-    // patch) does not hold places in the world.
-    if desc.bounds.is_empty() || desc.stream_instances().is_some() {
+    let decorator = desc.streams.iter().any(|stream| stream.decorator.is_some());
+    if desc.bounds.is_empty()
+        || match group {
+            PickGroup::All => false,
+            PickGroup::Geometry => decorator,
+            PickGroup::InstancedDecorators => !decorator,
+        }
+        || !decorator && desc.stream_instances().is_some()
+    {
         return None;
     }
     if pose_of(world, slot, desc).is_some() {
@@ -227,7 +284,7 @@ fn pose_of<'a>(world: WorldRef<'a>, slot: u32, desc: &MeshDesc) -> Option<&'a [[
 /// ray.
 fn nearest_triangle(
     world: WorldRef<'_>,
-    visible: &VisibleSet,
+    batch: &PickBatch<'_>,
     slot: u32,
     origin: [f32; 3],
     direction: [f32; 3],
@@ -243,29 +300,54 @@ fn nearest_triangle(
         PartChoice::None => Some(&[]),
     };
     // The view's choice of parts wins over the instance's own.
-    let chosen = visible.parts_of(slot).map(|parts| &parts[..]).or(own);
+    let chosen = batch.visible.parts_of(slot).map(|parts| &parts[..]).or(own);
     let (from, along) = in_space_of(&row.transform, origin, direction);
     // A mirroring placement turns the winding of every triangle.
     let [xx, xy, xz, yx, yy, yz, zx, zy, zz, ..] = row.transform;
     let mirrored = dot([xx, xy, xz], cross([yx, yy, yz], [zx, zy, zz])) < 0.0;
+    let decorator = desc.streams.iter().find_map(|stream| Some((stream.decorator?, stream.data.as_ref()?.bytes())));
+    let plant_bounds = decorator.map(|_| {
+        let count = vertices.bytes.len() / (desc.layout.stride as usize).max(1);
+        grown(&Aabb::from_points((0..count as u32).filter_map(|vertex| vertices.position(vertex))))
+    });
     let mut nearest: Option<TriangleHit> = None;
     for (index, part) in (0u16..).zip(&desc.parts) {
         if chosen.is_some_and(|chosen| !chosen.contains(&index)) {
             continue;
         }
+        let range = part_indices(batch.overrides, slot, index, part);
         let shown = faces(part.material);
-        for triangle in 0..part.index_count / 3 {
-            let first = part.index_start.saturating_add(triangle * 3);
-            let corner = |at: u32| vertices.position(desc.indices.get(first.checked_add(at)?)?);
-            let (Some(a), Some(b), Some(c)) = (corner(0), corner(1), corner(2)) else { break };
-            let corners = [a, b, c];
-            let Some((distance, front)) = line_triangle(from, along, corners) else { continue };
-            if distance > 0.0 && shown.show(front != mirrored) && nearest.is_none_or(|nearest| distance < nearest.distance) {
+        let mut try_part = |from, along, plant: Option<[f32; 12]>| {
+            let limit = nearest.map_or(f32::INFINITY, |hit| hit.distance);
+            if let Some((distance, corners)) = vertices.hit(range.clone(), from, along, shown, mirrored, limit) {
+                let corners = plant.map_or(corners, |plant| corners.map(|corner| transform_point(&plant, corner)));
                 nearest = Some(TriangleHit { slot, part: index, material: part.material, corners, distance });
             }
+        };
+        if let Some(((space, bytes), bounds)) = decorator.zip(plant_bounds.as_ref()) {
+            let Some(count) = desc.stream_instances() else { continue };
+            let plants = part.instances.clone().unwrap_or(0..count);
+            for plant in plants.start..plants.end.min(count) {
+                let Some(transform) = space.transform(bytes, plant) else { continue };
+                let (from, along) = in_space_of(&transform, from, along);
+                if line_box(from, along, 0.0, bounds).is_some() {
+                    try_part(from, along, Some(transform));
+                }
+            }
+        } else if desc.stream_instances().is_none() {
+            try_part(from, along, None);
         }
     }
     nearest
+}
+
+fn part_indices(overrides: Option<&DrawOverrides>, slot: u32, index: u16, part: &MeshPart) -> Range<u32> {
+    if let Some(overrides) = overrides
+        && let Ok(at) = overrides.indices.binary_search_by_key(&(slot, index), |&(slot, part, _)| (slot, part))
+    {
+        return overrides.indices[at].2.clone();
+    }
+    part.index_start..part.index_start.saturating_add(part.index_count)
 }
 
 /// The vertices of a mesh as they are drawn, before the instance's transform.
@@ -342,6 +424,30 @@ impl<'a> Vertices<'a> {
             }
         }
         Some(skin_point(skin.rows, nodes, weights, stored, skin.rule))
+    }
+
+    fn hit(
+        &self,
+        range: Range<u32>,
+        from: [f32; 3],
+        along: [f32; 3],
+        faces: Faces,
+        mirrored: bool,
+        mut limit: f32,
+    ) -> Option<(f32, [[f32; 3]; 3])> {
+        let mut nearest = None;
+        for triangle in 0..range.end.saturating_sub(range.start) / 3 {
+            let first = range.start + triangle * 3;
+            let corner = |at: u32| self.position(self.desc.indices.get(first.checked_add(at)?)?);
+            let (Some(a), Some(b), Some(c)) = (corner(0), corner(1), corner(2)) else { break };
+            let corners = [a, b, c];
+            let Some((distance, front)) = line_triangle(from, along, corners) else { continue };
+            if distance > 0.0 && distance < limit && faces.show(front != mirrored) {
+                nearest = Some((distance, corners));
+                limit = distance;
+            }
+        }
+        nearest
     }
 }
 
@@ -695,6 +801,47 @@ mod tests {
         let vertex = |pose: Option<&[[f32; 4]]>| Vertices::of(&mesh, pose, WeightRule::FirstIsRest).and_then(|vertices| vertices.position(0));
         assert_eq!(vertex(Some(&pose)), Some([4.0, 2.0, 3.0]));
         assert_eq!(vertex(None), Some([1.0, 2.0, 3.0]));
+    }
+
+    #[test]
+    fn decorator_hits_use_the_block_rows_and_the_drawn_index_prefix() {
+        use blam_sim::decorators::decorator_rules::InstanceEncoding;
+        use blam_tags::render_geometry::VertexRange;
+
+        use crate::decorators::decorator_layer::PlacementSpace;
+        use crate::rasterizer::rasterizer_vertex_definitions::StreamStep;
+        use crate::render::render_mesh::{MeshEntry, MeshId, StreamDesc};
+
+        let mut world = stacked_test_scene();
+        let mut mesh = world.assets.meshes[0].desc.clone();
+        let mut placements = [[0u8; 16]; 2];
+        for placement in &mut placements {
+            placement[8..12].copy_from_slice(&[127, 127, 127, 217]);
+        }
+        placements[1][0..2].copy_from_slice(&32768u16.to_le_bytes());
+        let layout = VertexLayout { stride: 16, attributes: Vec::new() };
+        let data = VertexRange::from(placements.as_flattened().to_vec());
+        let mut stream = StreamDesc::own(layout, Some(data), StreamStep::Instance);
+        stream.decorator = Some(PlacementSpace { encoding: InstanceEncoding::Halo3, min: [0.0, 0.0, 3.0], size: [16.0, 1.0, 1.0] });
+        mesh.streams = vec![stream];
+        mesh.bounds = Aabb { min: [0.0, 0.0, 3.0], max: [10.0, 2.0, 4.0] };
+        mesh.parts[0].instances = Some(1..2);
+        Arc::make_mut(&mut Arc::make_mut(&mut world.assets).meshes).push(MeshEntry { desc: mesh });
+        let row = Instance { mesh: MeshId(1), transform: IDENTITY_TRANSFORM, tags: DrawableTags::DECORATOR, ..world.instances.get(1).clone() };
+        rows(&mut world).replace(1, row);
+        let world = WorldRef { assets: &world.assets, instances: &world.instances, objects: &world.objects };
+        let visible = VisibleSet::new(vec![(1, 1.0)], Vec::new());
+        let pick = |x, overrides: Option<&DrawOverrides>| {
+            let batches = [PickBatch { visible: &visible, group: PickGroup::InstancedDecorators, overrides }];
+            pick_batches(world, &batches, [x, 0.25, 10.0], DOWN, &mut |_| Faces::BOTH)
+        };
+        let hit = pick(8.25, None).expect("the drawn placement");
+        assert_eq!(hit.instance, 1);
+        assert!((hit.point[2] - 3.0).abs() < 1e-5);
+        assert!((hit.corners[0][0] - 8.0).abs() < 0.001);
+        assert!(pick(0.25, None).is_none(), "the first packed row belongs to a different draw");
+        let thinned = DrawOverrides { indices: vec![(1, 0, 0..0)], ..DrawOverrides::default() };
+        assert!(pick(8.25, Some(&thinned)).is_none());
     }
 
     /// Of two surfaces in one place the higher slot is taken, in whatever order

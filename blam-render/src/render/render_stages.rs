@@ -251,9 +251,6 @@ pub struct DrawStage {
     /// Atomic nodes of Halo 2's part sort. The group's stages execute in
     /// order at the node's sorted position.
     pub halo2_groups: Arc<[Halo2TransparentGroup]>,
-    /// CE model links, resolved by the dresser to the representative draw
-    /// parts of the same model emission. Missing partners are ignored.
-    pub halo1_links: Arc<[Halo1TransparentLink]>,
     /// Effect batches contribute their own live index ranges to this sort.
     pub effects: Vec<Arc<crate::effects::effect_feed::EffectStage>>,
 }
@@ -262,12 +259,6 @@ pub struct DrawStage {
 pub struct Halo2TransparentGroup {
     pub center: [f32; 3],
     pub stages: Vec<StageDesc>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct Halo1TransparentLink {
-    pub from: (u32, u16),
-    pub next: (u32, u16),
 }
 
 impl Default for DrawStage {
@@ -284,7 +275,6 @@ impl Default for DrawStage {
             overrides: None,
             copy_before: Vec::new(),
             halo2_groups: Arc::default(),
-            halo1_links: Arc::default(),
             effects: Vec::new(),
         }
     }

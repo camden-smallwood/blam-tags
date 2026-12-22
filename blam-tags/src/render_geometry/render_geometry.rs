@@ -129,12 +129,33 @@ pub struct GeometryPiece {
     /// In the order the layout's shaders name them; a level mesh's own
     /// lightmap coordinates are here too.
     pub streams: Box<[(VertexStream, VertexRange)]>,
+    /// Original Halo 4 render-model vertices, for mesh-local PCA shapes.
+    pub source_vertices: Option<SourceVertices>,
     /// Level meshes of Reach, H4, H2A; `None`: the bytes are the tag's
     /// values.
     pub(crate) exact: Option<Arc<ExactValues>>,
     /// Made at the first [`RenderMeshView::ray`] or
     /// [`RenderMeshView::triangles_in`]; clones share it.
     pub(crate) tree: Arc<OnceLock<TriangleTree>>,
+}
+
+/// Maps a piece back to the vertices before bone-palette splitting.
+#[derive(Clone, Debug)]
+pub struct SourceVertices {
+    pub count: u32,
+    pub position_scale: [f32; 3],
+    /// Empty when this piece retains the source order.
+    pub indices: Arc<[u32]>,
+}
+
+impl SourceVertices {
+    pub fn original(&self, vertex: usize) -> Option<usize> {
+        if self.indices.is_empty() {
+            (vertex < self.count as usize).then_some(vertex)
+        } else {
+            self.indices.get(vertex).map(|&index| index as usize)
+        }
+    }
 }
 
 impl GeometryPiece {
@@ -415,6 +436,7 @@ mod tests {
             subpart_lights: Box::default(),
             nodes: Arc::from([]),
             streams: streams.collect(),
+            source_vertices: None,
             exact: None,
             tree: Arc::default(),
         }

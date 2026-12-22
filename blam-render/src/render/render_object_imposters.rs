@@ -976,7 +976,8 @@ mod tests {
     #[test]
     fn an_imposter_shows_by_its_objects_choice() {
         let lod = |near, far| ObjectLod { near, far, shadow: 1.0, level: 0, detail: [1.0; 2] };
-        let view = ObjectView { choice: vec![lod(1.0, 0.0), lod(1.0, 0.5), lod(0.0, 1.0)].into() };
+        let mut view = ObjectView::default();
+        view.choice = vec![lod(1.0, 0.0), lod(1.0, 0.5), lod(0.0, 1.0)].into();
         let empty = || VisibleLevel { set: VisibleSet::default(), clusters: Vec::new(), start: None, outside: false, overflowed: false, walk: None };
         // Object 7 is past the table.
         let mut layer = layer(ImposterForm::Reach, &[0, 1, 2, 7]);
