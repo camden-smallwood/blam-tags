@@ -4,15 +4,12 @@
 use std::sync::Arc;
 
 use blam_shade::interface::{BlockLifetime, TextureKind};
-use blam_shade::shader_library::PassRequest;
 use blam_shade::stage::{ShaderStage, StageSource};
-use blam_sim::objects::object_functions::names::FunctionsAt;
-use blam_sim::render::parameter_animation::AnimationOwner;
-use blam_sim::render::render_globals_dx9::DX9_TEXTURE_ROWS;
 use blam_sim::render::render_layers_dx9::Dx9Layer;
 use blam_sim::render::render_view::View;
 use blam_sim::render::render_water_halo2::{Halo2WaterDefinition, WaterCamera, water_grid, water_transform};
 use blam_sim::render_methods::render_method_definitions_halo2::Dx9ParameterValue;
+use blam_sim::render_methods::render_method_forms::ExternTexture;
 use blam_sim::render_methods::surface_shader::{SurfaceShader, surface_shader};
 use blam_sim::scenario::scenario_constants::BspIndex;
 use blam_sim::scenario::scenario_level_assembly::LevelAssembly;
@@ -26,22 +23,21 @@ use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::Halo2Slot;
-use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList};
+use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, ViewContext};
 use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_mesh::{MeshDesc, MeshPart};
 use crate::render::render_patchy_fog_halo2::fog_at;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{ClearValues, CopyBefore, CopyWhen, DrawOrder, DrawOverrides, DrawStage, OverrideValue, PassFilter, Read, Select, StageDesc, StageView, TargetDesc, TargetRef, TextureSlot};
-use crate::render::render_visibility::VisibleSet;
+use crate::render::render_visibility::{VisibleLevel, VisibleSet};
 use crate::render::screen_postprocess_halo2::{BlobQuad, H2AlphaFill, TARGET_FORMAT, in_view, into_color, into_picture, view_planes};
-use crate::render::views::game_views::Halo2Game;
+use crate::render::views::game_views::{Halo2Game, Halo2View, Halo2ViewState};
 use crate::render::views::render_player_view_halo2::SkyPlace;
 use crate::render_methods::dx9_material::{Dx9Material, Dx9Part, Dx9Place, layer_entry};
-use crate::render_methods::material_build::{SurfaceInputs, fault_text};
+use crate::render_methods::material_build::SurfaceInputs;
 use crate::render_methods::render_method_submit::{DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, MaterialTexture, Pass, PassRef, VertexKind, next_revision};
-use crate::render_methods::render_method_submit_dx9::Dx9DrawPass;
-use crate::render_methods::render_method_submit_halo2::{FRAME_COPY_TARGET, fill_template, halo2_passes, vertex_for};
+use crate::render_methods::render_method_submit_halo2::{FRAME_COPY_TARGET, WATER_REFRACTION_TARGET};
 
 const WATER: EntryName = EntryName("h2 water");
 const WATER_EDGE_BLEND: EntryName = EntryName("h2 water edge blend");
@@ -171,15 +167,15 @@ impl Halo2Water {
         Ok(Some(Self { assembly: Arc::clone(&loaded.assembly), grids, clear_alpha }))
     }
 
-    fn active<'a>(&'a self, cx: &FrameContext<'_>) -> Option<&'a WaterGrid> {
-        if cx.visible.outside {
+    fn active(&self, visible: &VisibleLevel, view: &View, game: &Halo2View) -> Option<&WaterGrid> {
+        if visible.outside {
             return None;
         }
-        let cluster = cx.visible.start?;
+        let cluster = visible.start?;
         let grid = self.grids.iter().find(|grid| grid.bsp == cluster.bsp)?;
-        let fog = &cx.game.halo2()?.fog.render;
+        let fog = &game.fog.render;
         let disabled = fog.as_ref().map_or_else(
-            || fog_at(&self.assembly, cluster, &cx.input.view).is_some_and(|fog| fog.immersion.disable_water),
+            || fog_at(&self.assembly, cluster, view).is_some_and(|fog| fog.immersion.disable_water),
             |fog| fog.immersion.disable_water,
         );
         (!disabled).then_some(grid)
@@ -235,9 +231,10 @@ impl Halo2Water {
             textures.push((None, TextureSlot::Index(*slot), image.clone()));
         }
         let overrides = Arc::new(DrawOverrides { textures, ..DrawOverrides::default() });
-        let copy_before = grid.copy.into_iter().map(|when| CopyBefore { from: TargetRef::Ldr, to: FRAME_COPY_TARGET, when }).collect();
+        let copy_before = grid.copy.into_iter().map(|when| CopyBefore { from: TargetRef::Ldr, to: copy_target(when), when }).collect();
         let draw = DrawStage { select: select(DrawableTags::WATER), entry: WATER, overrides: Some(overrides), copy_before, ..DrawStage::default() };
-        let reads = grid.reflection.then_some((REFLECTION, Read::Material)).into_iter().collect();
+        let reads = grid.reflection.then_some(REFLECTION).into_iter().chain(grid.copy.map(copy_target))
+            .map(|target| (target, Read::Material)).collect();
         out.push(Halo2Slot::Water, StageDesc {
             targets: into_picture(),
             reads,
@@ -245,6 +242,46 @@ impl Halo2Water {
             ..StageDesc::draw(StageId::Water, draw)
         });
     }
+}
+
+fn copy_target(when: CopyWhen) -> TargetRef {
+    match when {
+        CopyWhen::Once => WATER_REFRACTION_TARGET,
+        CopyWhen::EachDraw | CopyWhen::EachGroup => FRAME_COPY_TARGET,
+    }
+}
+
+/// Refraction uses a single copy: the grid may take it before the sorted
+/// transparent list, otherwise the list's first reader takes it (0x811790).
+pub(crate) fn refraction_copies(stages: &mut [StageDesc], allowed: bool) {
+    use crate::render::render_stages::StageKind;
+
+    let mut grid_copies = false;
+    for stage in stages {
+        let StageKind::Draw(draw) = &mut stage.kind else { continue };
+        let is_grid = stage.id == StageId::Water;
+        let is_sorted = stage.id == StageId::Transparents;
+        let may_copy = allowed && (is_grid || is_sorted && !grid_copies);
+        draw.copy_before.retain(|copy| copy.to != WATER_REFRACTION_TARGET || may_copy);
+        grid_copies |= is_grid && draw.copy_before.iter().any(|copy| copy.to == WATER_REFRACTION_TARGET);
+    }
+}
+
+/// The water grid writes c0–c2 before the late material draws (0x811800).
+/// A stage before the grid still reads its own constants.
+pub(crate) fn carried_bumpenv(draw: &DrawContext<'_>, register: usize) -> Option<[f32; 4]> {
+    if !carries_water_bumps(draw.stage) {
+        return None;
+    }
+    draw.frame.game.halo2()?.carried_bumpenv?.get(register).copied()
+}
+
+fn carries_water_bumps(stage: StageId) -> bool {
+    matches!(
+        stage,
+        StageId::Transparents | StageId::Hologram | StageId::Camo | StageId::Shield
+            | StageId::Particles | StageId::DistortionAccumulate | StageId::BloomSource
+    )
 }
 
 fn select(tags: DrawableTags) -> Select {
@@ -261,6 +298,14 @@ impl LayerOutput for Halo2Water {
 }
 
 impl FrameFeature<Halo2Game> for Halo2Water {
+    fn view(&self, cx: &ViewContext<'_>, _: &mut Halo2ViewState, out: &mut Halo2View) {
+        let active = cx.visible.and_then(|visible| self.active(visible, &cx.input.view, out));
+        out.carried_bumpenv = active.map(|grid| {
+            let [reflection, refraction, fresnel, _] = water_pixel_constants(&grid.definition, cx.input.view.forward);
+            [reflection, refraction, fresnel]
+        });
+    }
+
     fn targets(&self, _: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
         if self.grids.iter().any(|grid| grid.reflection) {
             out.push(TargetDesc::sized(TargetId::WaterReflection, TARGET_FORMAT, REFLECTION_SIZE));
@@ -268,7 +313,7 @@ impl FrameFeature<Halo2Game> for Halo2Water {
     }
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
-        if let Some(grid) = self.active(cx) {
+        if let Some(grid) = cx.game.halo2().and_then(|game| self.active(cx.visible, &cx.input.view, game)) {
             self.stages_for(cx, grid, out, false);
         }
     }
@@ -293,19 +338,12 @@ fn make_grid(cx: &LoadCx<'_>, sink: &mut SceneSink, bsp: BspIndex, definition: &
     let SurfaceShader::Halo2(tag) = &shader else { return Err(format!("{}: no Halo 2 water shader", reference.path)) };
     let level = tag.levels.first().ok_or_else(|| format!("{}: no water shader level", reference.path))?;
     let form = level.layers[Dx9Layer::Lightmap as usize].first().ok_or_else(|| format!("{}: no water lightmap pass", reference.path))?;
-    let reflection = form.textures.iter().any(|texture| matches!(&texture.value, Dx9ParameterValue::Extern(name) if name == "GLOBAL water reflection"));
     let materials = cx.materials().map_err(|error| error.to_string())?;
     let part = Dx9Part { layout: Some(decorator_layout().id()), classification: Some(1), ..Dx9Part::default() };
     let inner = Dx9Material::for_part(materials, &shader, Dx9Place::Structure, part, SurfaceInputs::default())?;
     let source = layer_entry(Dx9Layer::Lightmap);
     let pass = inner.pass(source, VertexKind::World).ok_or_else(|| format!("{}: no drawable water pass", reference.path))?;
-    let mut description = halo2_passes(level, Dx9Place::Structure).into_iter().find(|draw| draw.layer == Dx9Layer::Lightmap)
-        .ok_or_else(|| format!("{}: no water pass description", reference.path))?;
-    if let PassRequest::Halo2 { vertex, .. } = &mut description.request {
-        *vertex = vertex_for(form, Dx9Place::Structure, VertexKind::World, Some(1));
-    }
-    let translated = materials.shaders.pass(&description.request).map_err(|fault| fault_text(&fault))?;
-    fill_template(&mut description, &translated, cx.tags)?;
+    let reflection = inner.uses_texture_role(source, ExternTexture::WaterReflection);
     let ripple = form.textures.first().and_then(|texture| {
         let Dx9ParameterValue::Bitmap(path) = &texture.value else { return None };
         // Animated water maps use the shared DX9 image bank. Static and
@@ -319,8 +357,10 @@ fn make_grid(cx: &LoadCx<'_>, sink: &mut SceneSink, bsp: BspIndex, definition: &
         Some((index, materials.textures.signed(cx.tags, Some(&bitmap), sampler_of(texture))))
     });
     let copy = inner.facts(source).copies_frame;
+    let water = WaterMaterial::new(inner, pass, definition.clone(), source)
+        .map_err(|why| format!("{}: {why}", reference.path))?;
     let material = sink.material(MaterialEntry {
-        passes: Arc::new(WaterMaterial::new(inner, pass, definition.clone(), source, description)),
+        passes: Arc::new(water),
         origin: None,
         wants_scope_camera: false,
     });
@@ -361,49 +401,35 @@ struct WaterMaterial {
     pass: PassRef,
     source: EntryName,
     definition: Halo2WaterDefinition,
-    description: Dx9DrawPass,
     block_size: u32,
-    vertex_offset: Option<usize>,
+    vertex_offset: usize,
     pixel_offsets: [Option<usize>; 4],
 }
 
 impl WaterMaterial {
-    fn new(inner: Arc<Dx9Material>, mut pass: PassRef, definition: Halo2WaterDefinition, source: EntryName, description: Dx9DrawPass) -> Self {
-        let find = |name: &str| pass.interface.as_deref()?.block(BlockLifetime::Draw)?.members.iter().find(|member| member.name == name);
-        let vertex_offset = find("vertex_c").filter(|member| member.count > 207).map(|member| member.offset as usize);
+    fn new(inner: Arc<Dx9Material>, pass: PassRef, definition: Halo2WaterDefinition, source: EntryName) -> Result<Self, String> {
+        let block = pass.interface.as_deref().and_then(|interface| interface.block(BlockLifetime::Draw))
+            .ok_or_else(|| "the water pass has no draw block".to_owned())?;
+        let find = |name: &str| block.members.iter().find(|member| member.name == name);
+        let vertex_offset = find("vertex_c").filter(|member| member.count >= 208 && member.stride == 16)
+            .map(|member| member.offset as usize).ok_or_else(|| "the water vertex stage has no grid register bank".to_owned())?;
         let pixel_offsets = if let Some(bank) = find("c") {
             std::array::from_fn(|index| (index < bank.count as usize).then(|| bank.offset as usize + index * bank.stride as usize))
         } else {
             ["c0", "c1", "c2", "c3"].map(|name| find(name).map(|member| member.offset as usize))
         };
-        let block_size = pass.interface.as_deref().and_then(|interface| interface.block(BlockLifetime::Draw)).map_or(0, |block| block.size);
-        if vertex_offset.is_some() {
-            let vertex = water_vertex(&pass.vertex);
-            let fragment = pass.fragment.as_ref().map(ripple_fragment);
-            pass = Arc::new(Pass {
-                vertex,
-                fragment,
-                layout: pass.layout,
-                interface: pass.interface.clone(),
-                state: pass.state,
-                rows: pass.rows,
-            });
-        }
-        Self { revision: next_revision(), inner, pass, source, definition, description, block_size, vertex_offset, pixel_offsets }
-    }
-
-    fn texture_rows(&self, clock: f64) -> [[f32; 4]; DX9_TEXTURE_ROWS] {
-        let mut rows = self.description.texture_rows;
-        let owner = AnimationOwner::Level { number: 0.0, interpolators: FunctionsAt::EMPTY };
-        for animation in &self.description.animated_rows {
-            animation.apply(&mut rows, clock, owner);
-        }
-        for (row, lane, animations) in &self.description.animated_row_values {
-            for animation in animations {
-                rows[*row][*lane] = animation.vector(clock, owner)[*lane];
-            }
-        }
-        rows
+        let block_size = block.size;
+        let vertex = water_vertex(&pass.vertex);
+        let fragment = pass.fragment.as_ref().map(water_fragment);
+        let pass = Arc::new(Pass {
+            vertex,
+            fragment,
+            layout: pass.layout,
+            interface: pass.interface.clone(),
+            state: pass.state,
+            rows: pass.rows,
+        });
+        Ok(Self { revision: next_revision(), inner, pass, source, definition, block_size, vertex_offset, pixel_offsets })
     }
 }
 
@@ -425,17 +451,16 @@ impl MaterialPasses for WaterMaterial {
         out.block(BlockLifetime::Draw, self.block_size, &mut |bytes| {
             self.inner.bind_draw(self.source, draw, &mut BindingWriter::new(&mut Bindings::default(), Some(&mut *bytes)));
             let view = draw.view;
-            if let Some(offset) = self.vertex_offset {
-                let transform = water_transform(&self.definition, &WaterCamera::of(view));
-                let mut bank = decorator_bank(view, &transform, true, &self.texture_rows(draw.frame.clock), None, fade_row(None));
-                for row in &mut bank[1] {
-                    *row = -*row;
-                }
-                bank[WATER_FIRST_ROW..WATER_FIRST_ROW + 5].copy_from_slice(&water_vertex_rows(&self.definition, view_planes(view)[1]));
-                bank[203..208].fill([0.0; 4]);
-                bank[26][0] = ripple_bias(view.size[1]);
-                write_rows(bytes, offset, &bank);
+            let transform = water_transform(&self.definition, &WaterCamera::of(view));
+            let texture_rows = self.inner.texture_rows_for(self.source, draw).unwrap_or_default();
+            let mut bank = decorator_bank(view, &transform, true, &texture_rows, None, fade_row(None));
+            for row in &mut bank[1] {
+                *row = -*row;
             }
+            bank[WATER_FIRST_ROW..WATER_FIRST_ROW + 5].copy_from_slice(&water_vertex_rows(&self.definition, view_planes(view)[1]));
+            bank[203..208].fill([0.0; 4]);
+            bank[26][0] = ripple_bias(view.size[1]);
+            write_rows(bytes, self.vertex_offset, &bank);
             for (offset, row) in self.pixel_offsets.into_iter().zip(water_pixel_constants(&self.definition, view.forward)) {
                 if let Some(offset) = offset {
                     write_rows(bytes, offset, &[row]);
@@ -461,22 +486,44 @@ fn water_vertex(stage: &Arc<ShaderStage>) -> Arc<ShaderStage> {
     let StageSource::Glsl { source, fragment: false } = stage.source() else { return Arc::clone(stage) };
     // Water computes its own screen UVs from the projection bank. Apply
     // the vertical turn there, before the kit's vertex code computes them.
-    let source = source.replace("    gl_Position.y = -gl_Position.y;\n", "");
+    // The grid writes the whole bank, including lanes whose value is zero.
+    let source = source.replace("    gl_Position.y = -gl_Position.y;\n", "")
+        .replace("baboon_register(material_vertex_c[", "water_register(material_vertex_c[");
+    let Some((version, body)) = source.split_once('\n') else { return Arc::clone(stage) };
+    let source = format!("{version}\nvec4 water_register(vec4 base, vec4 drawn) {{ return drawn; }}\n{body}");
     ShaderStage::new(stage.label(), StageSource::Glsl { source: source.into(), fragment: false }, stage.entry())
+}
+
+fn water_fragment(stage: &Arc<ShaderStage>) -> Arc<ShaderStage> {
+    let StageSource::Glsl { source, fragment: true } = stage.source() else { return Arc::clone(stage) };
+    let mut source = source.to_string();
+    // `render_water` supplies all four lanes of c0–c3 (0x811800), including
+    // zeroes that must not pick up a material row through baboon_register.
+    for register in 0..4 {
+        let drawn = format!("draw_c{register}");
+        source = source.replace(&format!("baboon_register(material_c{register}, {drawn})"), &drawn);
+        let drawn = format!("draw_c[{register}]");
+        source = source.replace(&format!("baboon_register(material_c[{register}], {drawn})"), &drawn);
+    }
+    source = source.replace(
+        "baboon_register(material_c[at], draw_c[at])",
+        "(at >= 0 && at < 4 ? draw_c[at] : baboon_register(material_c[at], draw_c[at]))",
+    );
+    let source = bias_wave_sample(&source).unwrap_or(source);
+    ShaderStage::new(stage.label(), StageSource::Glsl { source: source.into(), fragment: true }, stage.entry())
 }
 
 fn ripple_bias(height: u32) -> f32 {
     (height.max(1) as f32 / 480.0).log2()
 }
 
-fn ripple_fragment(stage: &Arc<ShaderStage>) -> Arc<ShaderStage> {
-    let StageSource::Glsl { source, fragment: true } = stage.source() else { return Arc::clone(stage) };
+fn bias_wave_sample(source: &str) -> Option<String> {
     const SAMPLE: &str = "texture(s0,";
-    let Some(draw_block) = source.find(" uniform baboon_Draw {") else { return Arc::clone(stage) };
-    let Some(end_block) = source[draw_block..].find("};\n") else { return Arc::clone(stage) };
+    let draw_block = source.find(" uniform baboon_Draw {")?;
+    let end_block = source[draw_block..].find("};\n")?;
     let insert = draw_block + end_block + "};\n".len();
     if !source[draw_block..insert].contains("draw_vertex_c[") || !source[insert..].contains(SAMPLE) {
-        return Arc::clone(stage);
+        return None;
     }
     // The first sampler alone takes the game's bias (0x811F7A). Keep the
     // separate texture/sampler constructor at the texture call site.
@@ -494,7 +541,7 @@ fn ripple_fragment(stage: &Arc<ShaderStage>) -> Arc<ShaderStage> {
             }
             depth == 0
         });
-        let Some(end) = end.map(|end| start + SAMPLE.len() + end) else { return Arc::clone(stage) };
+        let end = start + SAMPLE.len() + end?;
         rewritten.push_str(&remaining[..end]);
         if !explicit_bias {
             rewritten.push_str(", draw_vertex_c[26].x");
@@ -502,7 +549,7 @@ fn ripple_fragment(stage: &Arc<ShaderStage>) -> Arc<ShaderStage> {
         remaining = &remaining[end..];
     }
     rewritten.push_str(remaining);
-    ShaderStage::new(stage.label(), StageSource::Glsl { source: rewritten.into(), fragment: true }, stage.entry())
+    Some(rewritten)
 }
 
 #[cfg(test)]
@@ -627,10 +674,41 @@ mod tests {
     fn only_the_wave_sampler_takes_the_bias() {
         let source = "#version 450 core\nlayout(std140, set = 3, binding = 3) uniform baboon_Draw {\n    vec4 draw_vertex_c[208];\n};\n\
             vec4 pixel(vec2 uv) { return texture(s0, vec2(uv.x, uv.y)) + texture(s1, uv); }\n";
-        let stage = ShaderStage::new("water test", StageSource::Glsl { source: source.into(), fragment: true }, "main");
-        let biased = ripple_fragment(&stage);
-        let text = biased.source().text();
+        let text = bias_wave_sample(source).expect("water stage");
         assert!(text.contains("texture(s0, vec2(uv.x, uv.y), draw_vertex_c[26].x)"));
         assert!(text.contains("texture(s1, uv)"));
+    }
+
+    #[test]
+    fn the_grid_gets_the_one_refraction_copy_if_it_uses_it() {
+        let stage = |id, copies| StageDesc::draw(id, DrawStage { copy_before: copies, ..DrawStage::default() });
+        let copy = |when| CopyBefore { from: TargetRef::Ldr, to: copy_target(when), when };
+        let refraction = copy(CopyWhen::Once);
+        let distortion = copy(CopyWhen::EachDraw);
+        let mut stages = [
+            stage(StageId::Water, vec![refraction]),
+            stage(StageId::Transparents, vec![distortion, refraction]),
+        ];
+        refraction_copies(&mut stages, true);
+        let copies_of = |stage: &StageDesc| match &stage.kind {
+            crate::render::render_stages::StageKind::Draw(draw) => draw.copy_before.clone(),
+            _ => unreachable!("draw stage"),
+        };
+        assert_eq!(copies_of(&stages[0]), [refraction]);
+        assert_eq!(copies_of(&stages[1]), [distortion]);
+
+        let mut stages = [stage(StageId::Transparents, vec![distortion, refraction])];
+        refraction_copies(&mut stages, true);
+        assert_eq!(copies_of(&stages[0]), [distortion, refraction]);
+        refraction_copies(&mut stages, false);
+        assert_eq!(copies_of(&stages[0]), [distortion]);
+    }
+
+    #[test]
+    fn bump_registers_carry_only_to_draws_after_the_grid() {
+        assert!(carries_water_bumps(StageId::Transparents));
+        assert!(carries_water_bumps(StageId::Hologram));
+        assert!(!carries_water_bumps(StageId::Lightmap));
+        assert!(!carries_water_bumps(StageId::WaterEdgeBlend));
     }
 }

@@ -79,6 +79,7 @@ use crate::render::render_view_features::{H2Outside, PlanarFogSplit};
 use crate::render::render_visibility::{VisibleLevel, VisibleSet, WalkLimit, walk_level};
 use crate::render::render_world::{SimWorld, WorldRef};
 use crate::render::screen_postprocess_halo2::{BlobQuad, depth_digits_stage, depth_digits_target};
+use crate::render::render_water_halo2::refraction_copies;
 use crate::render::views::game_views::{H2PrtRow, Halo2Game, Halo2View};
 use crate::render::views::render_plain_frame::plain_level_frame;
 use crate::render::views::render_view_frame::{ExposureValue, GameView, GameViewState};
@@ -316,13 +317,19 @@ impl Halo2Frame {
 
     fn compose(&self, cx: &FrameContext<'_>, warm: bool) -> FrameDesc {
         let mut targets = self.features.list.targets(cx);
+        let refraction = warm || !cx.visible.outside && cx.visible.start.is_some_and(|cluster| {
+            self.assembly.as_deref().and_then(|assembly| assembly.halo2())
+                .and_then(|halo2| halo2.bsp(cluster.bsp)).is_some_and(|bsp| bsp.water.is_some())
+        });
         let mut own = vec![
             TargetDesc::full(TargetId::TexAccum, LDR_FORMAT),
             TargetDesc::full(TargetId::Behind, LDR_FORMAT),
-            TargetDesc::full(TargetId::SecondCopy, LDR_FORMAT),
             TargetDesc::full(TargetId::HologramBackground, LDR_FORMAT),
             depth_digits_target(),
         ];
+        if refraction {
+            own.push(TargetDesc::full(TargetId::SecondCopy, LDR_FORMAT));
+        }
         if cx.input.studio.is_some() {
             own.push(TargetDesc::sized(TargetId::SelfShadowMap, SELF_SHADOW_FORMAT, [SELF_SHADOW_SIDE; 2]));
         }
@@ -345,6 +352,7 @@ impl Halo2Frame {
         self.features.list.stages(cx, warm, &mut stages);
         let mut stages = stages.finish();
         join_transparent_effects(&mut stages);
+        refraction_copies(&mut stages, refraction);
         FrameDesc {
             targets,
             stages,

@@ -26,6 +26,7 @@ pub const TEXACCUM_TARGET: &str = "GLOBAL target texaccum";
 pub const FRAME_COPY: &str = "GLOBAL active camo";
 
 pub const WATER_REFRACTION: &str = "GLOBAL water refraction";
+pub const WATER_REFLECTION: &str = "GLOBAL water reflection";
 
 /// Whether the extern `name` is drawn from the preview's copy of the frame.
 /// One list, for what binds the copy and what lets a pass draw with it.

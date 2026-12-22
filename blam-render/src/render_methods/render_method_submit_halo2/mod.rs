@@ -15,6 +15,7 @@ pub(super) use prepare::channel_mask;
 
 pub const TEXACCUM_TARGET: TargetRef = TargetRef::Frame(TargetId::TexAccum);
 pub const FRAME_COPY_TARGET: TargetRef = TargetRef::Frame(TargetId::Behind);
+pub(crate) const WATER_REFRACTION_TARGET: TargetRef = TargetRef::Frame(TargetId::SecondCopy);
 pub const SHADOW_MAP_TARGET: TargetRef = TargetRef::Frame(TargetId::SelfShadowMap);
 pub const SHADOW_MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 

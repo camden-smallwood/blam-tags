@@ -17,7 +17,7 @@ use blam_sim::render::render_globals_dx9::{DEFAULT_DIRECT_VECTOR, DEFAULT_INDIRE
 use blam_sim::render::render_layers_dx9::Dx9Layer;
 use blam_sim::render_methods::material_rules::ConstantPrecision;
 use blam_sim::render_methods::render_method_definitions_halo2::passes::{
-    ACTIVE_CAMO_BUMP, CAMERA_FEEDS, FRAME_COPY, LIGHT_FALLOFF, LIGHT_GEL, TEXACCUM_TARGET, VECTOR_NORMALIZATION, WATER_REFRACTION,
+    ACTIVE_CAMO_BUMP, CAMERA_FEEDS, FRAME_COPY, LIGHT_FALLOFF, LIGHT_GEL, TEXACCUM_TARGET, VECTOR_NORMALIZATION, WATER_REFLECTION, WATER_REFRACTION,
 };
 use blam_sim::render_methods::render_method_definitions_halo2::{ChannelMask, ComponentMask, Dx9ParameterValue, Dx9Pass, H2Extern, RegisterBank};
 use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage, ExternTexture};
@@ -364,12 +364,19 @@ fn fill_constants(draw: &mut Dx9DrawPass, pass: &Dx9Pass, bindings: &[ConstantBi
     if !constants.iter().any(|(register, _)| *register == Z_WRITE_OUT_REGISTER) {
         constants.push((Z_WRITE_OUT_REGISTER, [1.0; 4]));
     }
-    if pass.path.to_ascii_lowercase().contains(WATER_PASSES) {
-        let given = |register: u32| bindings.iter().any(|binding| binding.register == register && parameter_of(pass, &binding.source).is_some());
-        draw.carried_bumps = (0..CARRIED_BUMPS).map(|bump| (u32::from(bump), bump)).filter(|&(register, _)| !given(register)).collect();
-        constants.retain(|(register, _)| !draw.carried_bumps.iter().any(|(carried, _)| carried == register));
-    }
+    draw.carried_bumps = unfilled_water_bumps(pass, bindings);
+    constants.retain(|(register, _)| !draw.carried_bumps.iter().any(|(carried, _)| carried == register));
     draw.constants = constants;
+}
+
+fn unfilled_water_bumps(pass: &Dx9Pass, bindings: &[ConstantBinding]) -> Vec<(u32, u8)> {
+    if !pass.path.to_ascii_lowercase().contains(WATER_PASSES) {
+        return Vec::new();
+    }
+    let given = |register: u32| bindings.iter().any(|binding| {
+        binding.register == register && parameter_of(pass, &binding.source).is_some()
+    });
+    (0..CARRIED_BUMPS).map(|bump| (u32::from(bump), bump)).filter(|&(register, _)| !given(register)).collect()
 }
 
 /// The shape a sampler reads.
@@ -411,7 +418,8 @@ fn draw_texture(draw: &mut Dx9DrawPass, pass: &Dx9Pass, sampler: &SamplerBinding
     let anisotropy = stage.map_or(1, |stage| stage.anisotropy);
     let filter = match &source {
         // The engine's own pictures have one level.
-        Dx9TextureSource::Texaccum | Dx9TextureSource::FrameCopy => Filter::Bilinear,
+        Dx9TextureSource::Texaccum | Dx9TextureSource::FrameCopy | Dx9TextureSource::WaterRefraction
+        | Dx9TextureSource::Bitmap { bitmap: BitmapUse::Extern(ExternTexture::WaterReflection), .. } => Filter::Bilinear,
         Dx9TextureSource::Bitmap { .. }
         | Dx9TextureSource::Frames { .. }
         | Dx9TextureSource::Normalization
@@ -441,7 +449,10 @@ fn extern_picture(
             Some(CopyWhen::EachGroup) if when == CopyWhen::Once => CopyWhen::EachGroup,
             Some(CopyWhen::EachGroup | CopyWhen::Once) | None => when,
         });
-        return Ok(Dx9TextureSource::FrameCopy);
+        return Ok(match when {
+            CopyWhen::Once => Dx9TextureSource::WaterRefraction,
+            CopyWhen::EachDraw | CopyWhen::EachGroup => Dx9TextureSource::FrameCopy,
+        });
     }
     if let Some(image) = GRADIENTS.iter().position(|gradient| *gradient == name) {
         return Ok(match bitmap(GRADIENT_BITMAP) {
@@ -462,6 +473,7 @@ fn extern_picture(
         LIGHT_FALLOFF => Dx9TextureSource::Falloff,
         LIGHT_GEL => Dx9TextureSource::Gel,
         LIGHTMAP => Dx9TextureSource::Bitmap { bitmap: BitmapUse::Extern(ExternTexture::LightmapIntensity), image: 0 },
+        WATER_REFLECTION => Dx9TextureSource::Bitmap { bitmap: BitmapUse::Extern(ExternTexture::WaterReflection), image: 0 },
         _ => return Err(format!("texture extern {name} has no level source")),
     })
 }
@@ -473,5 +485,41 @@ fn copy_of_the_frame(name: &str) -> Option<CopyWhen> {
         FRAME_COPY => Some(CopyWhen::EachGroup),
         WATER_REFRACTION => Some(CopyWhen::Once),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn water_reflection_uses_the_view_target_without_a_scene_copy() {
+        let pass = Dx9Pass::default();
+        let mut draw = draw_pass(&pass, Dx9Layer::Lightmap, Dx9Place::Structure);
+        let no_bitmap = |_: &str| panic!("water uses frame targets");
+
+        let reflection = extern_picture(&mut draw, &pass, WATER_REFLECTION, &no_bitmap).expect("reflection");
+        assert!(matches!(reflection, Dx9TextureSource::Bitmap { bitmap: BitmapUse::Extern(ExternTexture::WaterReflection), image: 0 }));
+        assert_eq!(draw.copies_frame, None);
+
+        let refraction = extern_picture(&mut draw, &pass, WATER_REFRACTION, &no_bitmap).expect("refraction");
+        assert!(matches!(refraction, Dx9TextureSource::WaterRefraction));
+        assert_eq!(draw.copies_frame, Some(CopyWhen::Once));
+
+        let distortion = extern_picture(&mut draw, &pass, PARTICLE_DISTORTION, &no_bitmap).expect("distortion");
+        assert!(matches!(distortion, Dx9TextureSource::FrameCopy));
+        assert_eq!(draw.copies_frame, Some(CopyWhen::EachDraw));
+    }
+
+    #[test]
+    fn water_only_inherits_bump_registers_not_set_by_the_pass() {
+        let pass = Dx9Pass {
+            path: r"shaders\shader_passes\water\water_pool".to_owned(),
+            parameters: vec![("authored_bump".to_owned(), Dx9ParameterValue::Value(0.0))],
+            ..Dx9Pass::default()
+        };
+        let bindings = [ConstantBinding { register: 1, components: "rgba".to_owned(), source: "authored_bump".to_owned() }];
+        assert_eq!(unfilled_water_bumps(&pass, &bindings), [(0, 0), (2, 2)]);
+        assert!(unfilled_water_bumps(&Dx9Pass::default(), &bindings).is_empty());
     }
 }

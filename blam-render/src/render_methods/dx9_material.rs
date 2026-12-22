@@ -35,6 +35,7 @@ use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_instance::InstanceLighting;
 use crate::render::render_mesh::{StreamDesc, layout_id_with};
 use crate::render::render_object_model::PrtKind;
+use crate::render::render_water_halo2::carried_bumpenv;
 use crate::render::render_stages::{CopyWhen, OverrideValue, TargetRef};
 use crate::render::render_structure::LightKind;
 use crate::render_methods::engine_rows::{light_texture, view_texture};
@@ -48,7 +49,7 @@ use crate::render_methods::render_method_submit_dx9::{
     ALWAYS, DX9_REFLECTION_SCALE, Dx9Address, Dx9Compare, Dx9Cull, Dx9Depth, Dx9DepthBias, Dx9DrawPass, Dx9DrawTexture, Dx9Target, Dx9TextureSource,
 };
 use crate::render_methods::render_method_submit_halo1::{self as ce, halo1_passes};
-use crate::render_methods::render_method_submit_halo2::{FRAME_COPY_TARGET, TEXACCUM_TARGET, fill_template, halo2_passes, vertex_for};
+use crate::render_methods::render_method_submit_halo2::{FRAME_COPY_TARGET, TEXACCUM_TARGET, WATER_REFRACTION_TARGET, fill_template, halo2_passes, vertex_for};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dx9Place {
@@ -156,7 +157,7 @@ fn ce_address(texture: &Dx9DrawTexture) -> [Dx9Address; 3] {
 fn h2_address(texture: &Dx9DrawTexture) -> [Dx9Address; 3] {
     texture.address.unwrap_or_else(|| {
         let mode = match &texture.source {
-            Dx9TextureSource::Normalization | Dx9TextureSource::FrameCopy | Dx9TextureSource::Texaccum
+            Dx9TextureSource::Normalization | Dx9TextureSource::FrameCopy | Dx9TextureSource::WaterRefraction | Dx9TextureSource::Texaccum
             | Dx9TextureSource::Falloff | Dx9TextureSource::Gel
             | Dx9TextureSource::Bitmap { bitmap: BitmapUse::Empty(_), .. }
             | Dx9TextureSource::Bitmap { bitmap: BitmapUse::Extern(ExternTexture::LightmapIntensity | ExternTexture::WaterReflection), .. } => Dx9Address::Clamp,
@@ -380,6 +381,7 @@ enum RegisterChange {
     CarriedBump(u8),
     WaterTint,
     WaterFog,
+    WaterRippleBias,
     ModelFog(usize),
     Glow(usize),
     ReceiverColor,
@@ -403,6 +405,17 @@ impl Dx9Material {
 
     pub fn receives(&self) -> Dx9Receives {
         self.receives
+    }
+
+    pub(crate) fn uses_texture_role(&self, entry: EntryName, role: ExternTexture) -> bool {
+        self.plan(entry).is_some_and(|plan| {
+            plan.textures.iter().any(|texture| matches!(texture, TextureSlotPlan::Extern(found, _) if *found == role))
+        })
+    }
+
+    pub(crate) fn texture_rows_for(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<[[f32; 4]; DX9_TEXTURE_ROWS]> {
+        let plan = self.plan(entry)?;
+        Some(Moment::new(self, draw, false).texture_rows(&plan.description))
     }
 
     pub fn again(&self, cx: &MaterialBuild<'_>, shader: &SurfaceShader) -> Result<(Arc<Self>, MaterialChange), String> {
@@ -519,15 +532,14 @@ impl Dx9Material {
     fn ce_reflection_cap(&self, plan: &Dx9PassPlan) -> Option<u8> {
         let SurfaceShader::Halo1(shader) = &self.shader else { return None };
         let Halo1Shader::Water(water) = &**shader else { return None };
-        match &plan.description.request {
-            // The base and depth-only passes return before the setter in
-            // 0x623200, and the reflection only resets the bias afterward.
-            PassRequest::Halo1 { file, .. } if file.ends_with("transparent_water_reflection.psh") => {
-                Some(water.ripple_levels.min(4).saturating_sub(1))
-            }
-            _ => None,
-        }
+        // The base and depth-only passes return before the setter in
+        // 0x623200, and the reflection only resets the bias afterward.
+        ce_water_reflection(&plan.description).then(|| water.ripple_levels.min(4).saturating_sub(1))
     }
+}
+
+fn ce_water_reflection(pass: &Dx9DrawPass) -> bool {
+    matches!(&pass.request, PassRequest::Halo1 { file, .. } if file.ends_with("transparent_water_reflection.psh"))
 }
 
 fn same_shader(left: &SurfaceShader, right: &SurfaceShader) -> bool {
@@ -876,6 +888,10 @@ fn build_texture(
         Dx9TextureSource::Normalization => own(TextureTable::normalization(sampler)),
         Dx9TextureSource::Texaccum => own(MaterialTexture::frame(TEXACCUM_TARGET, sampler)),
         Dx9TextureSource::FrameCopy => own(MaterialTexture::frame(FRAME_COPY_TARGET, sampler)),
+        Dx9TextureSource::WaterRefraction => (
+            TextureSlotPlan::Own(MaterialTexture::frame(WATER_REFRACTION_TARGET, sampler)),
+            Some(TextureTable::constant(kind, [0; 4], sampler)),
+        ),
         Dx9TextureSource::Falloff => {
             let falloff = crate::render::render_lights_halo2::falloff_sampler();
             let sampler = if cx.game == blam_tags::game::GameId::Halo2 { falloff } else { SamplerState { lod: [None; 2], ..falloff } };
@@ -916,7 +932,7 @@ fn register_lifetime(changes: &[RegisterChange]) -> BlockLifetime {
         RegisterChange::Animated(_, animations) => animations.iter().any(object_animation),
         RegisterChange::Glow(_) => false,
         RegisterChange::CeAnimation | RegisterChange::Eye | RegisterChange::Color { .. } | RegisterChange::Camo(_) | RegisterChange::Extern(_, _)
-        | RegisterChange::CarriedBump(_) | RegisterChange::WaterTint | RegisterChange::WaterFog | RegisterChange::ModelFog(_)
+        | RegisterChange::CarriedBump(_) | RegisterChange::WaterTint | RegisterChange::WaterFog | RegisterChange::WaterRippleBias | RegisterChange::ModelFog(_)
         | RegisterChange::ReceiverColor | RegisterChange::ReceiverSpecular => true,
     });
     if per_draw { BlockLifetime::Draw } else { BlockLifetime::Material }
@@ -974,6 +990,9 @@ pub(super) fn compile_rows(pass: &Dx9DrawPass, shader: &TranslatedPass) -> (Box<
     }
     if let Some(register) = pass.water_fog {
         registers.entry(register).or_default().1.push(RegisterChange::WaterFog);
+    }
+    if ce_water_reflection(pass) {
+        registers.entry(1).or_default().1.push(RegisterChange::WaterRippleBias);
     }
     for (at, name) in FOG_NAMES.into_iter().enumerate() {
         if let Some(register) = named_register(shader, name) {
@@ -1328,7 +1347,11 @@ impl<'a> Moment<'a> {
                 RegisterChange::Camo(lane) => value[*lane] = self.camouflage,
                 RegisterChange::Extern(lane, which) => value[*lane] = self.extern_value(*which)[*lane],
                 RegisterChange::CarriedBump(stage) => {
-                    if let Some(carried) = override_row(self.draw, ["carried_bumpenv_0", "carried_bumpenv_1", "carried_bumpenv_2"][usize::from(*stage)]) {
+                    let stage = usize::from(*stage);
+                    let names = ["carried_bumpenv_0", "carried_bumpenv_1", "carried_bumpenv_2"];
+                    if let Some(carried) = names.get(stage).and_then(|name| override_row(self.draw, name))
+                        .or_else(|| carried_bumpenv(self.draw, stage))
+                    {
                         value = carried;
                     }
                 }
@@ -1340,6 +1363,15 @@ impl<'a> Moment<'a> {
                 RegisterChange::WaterFog => {
                     if self.fog.is_some_and(|fog| fog.atmospheric_density > 0.0 || fog.planar.mode != 0) {
                         value = [1.0, 0.0, 0.0, 0.0];
+                    }
+                }
+                RegisterChange::WaterRippleBias => {
+                    if let SurfaceShader::Halo1(shader) = &material.shader
+                        && let Halo1Shader::Water(water) = &**shader
+                    {
+                        value[1] = blam_sim::render::render_water_halo1::reflection_mip_bias(
+                            self.draw.view.size[1], water.ripple_detail_bias,
+                        );
                     }
                 }
                 RegisterChange::ModelFog(at) => {
@@ -1637,7 +1669,9 @@ impl MaterialPasses for Dx9Material {
         for (at, (binding, texture)) in interface.textures.iter().zip(&plan.textures).enumerate() {
             let slot = crate::render_methods::shader_pass::texture_index(binding);
             let bind = |out: &mut BindingWriter<'_>, texture: &MaterialTexture| {
-                if binding.sampler_slot == 0 && matches!(&self.shader, SurfaceShader::Halo1(_)) {
+                // The interface compacts bindings; the first one need not be
+                // the classic stage-0 sampler.
+                if binding.name == "s0" && matches!(&self.shader, SurfaceShader::Halo1(_)) {
                     let cap = self.ce_reflection_cap(plan).or_else(|| {
                         override_row(draw, CE_CARRIED_MAX_LOD).map(|row| row[0] as u8)
                     });
@@ -1651,7 +1685,12 @@ impl MaterialPasses for Dx9Material {
                 out.texture(slot, texture, binding.kind);
             };
             match texture {
-                TextureSlotPlan::Own(texture) => bind(out, texture),
+                TextureSlotPlan::Own(texture) => {
+                    let picture = plan.stand_ins[at].as_ref().filter(|_| {
+                        !draw.frame.stages.targets.iter().any(|target| TargetRef::Frame(target.id) == WATER_REFRACTION_TARGET)
+                    }).unwrap_or(texture);
+                    bind(out, picture);
+                }
                 TextureSlotPlan::Frames { images, animation } => {
                     let animation = &plan.texture_animations[usize::from(*animation)];
                     let moment = Moment::new(self, draw, object_animation(animation));
@@ -1721,7 +1760,12 @@ impl MaterialPasses for Dx9Material {
             let Some(interface) = plan.pass.interface.as_deref() else { continue };
             for (at, (binding, texture)) in interface.textures.iter().zip(&plan.textures).enumerate() {
                 match texture {
-                    TextureSlotPlan::Own(texture) => visit(texture, binding.kind),
+                    TextureSlotPlan::Own(texture) => {
+                        visit(texture, binding.kind);
+                        if let Some(stand_in) = &plan.stand_ins[at] {
+                            visit(stand_in, binding.kind);
+                        }
+                    }
                     TextureSlotPlan::Frames { images, .. } => images.iter().for_each(|image| visit(image, binding.kind)),
                     TextureSlotPlan::Extern(role, _) => {
                         if let Some(image) = &plan.stand_ins[at] {

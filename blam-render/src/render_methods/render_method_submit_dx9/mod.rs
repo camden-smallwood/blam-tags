@@ -55,6 +55,9 @@ pub enum Dx9TextureSource {
     Texaccum,
     /// A copy of the frame so far.
     FrameCopy,
+    /// Halo 2's once-per-frame refraction picture, apart from distortion
+    /// and active camouflage.
+    WaterRefraction,
     /// Halo 2: how a light fades from its middle to its radius. White without
     /// a light, which is its middle.
     Falloff,
@@ -177,8 +180,7 @@ pub struct Dx9DrawPass {
     /// the kit's shaders declare and no `#const` fills, with their number from
     /// 0. Turned with the camera (`rasterizer_water_draw`).
     pub carried_bumps: Vec<(u32, u8)>,
-    /// How often the copy behind [`Dx9TextureSource::FrameCopy`] is made, where
-    /// it is not once for each group of draws.
+    /// How often the pass needs a copy of the frame.
     pub copies_frame: Option<CopyWhen>,
     /// The vectors a lightmap pass lights by where the draw has no light
     /// record. Most passes keep them in the tag, each as its pixel shader
