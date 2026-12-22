@@ -137,6 +137,10 @@ pub trait ShaderSources: Send + Sync {
     fn file(&self, file: &ShaderFile) -> Result<Arc<SourceText>, SourceError>;
 }
 
+// The decoder selects a known static name. A literal `&str` field makes
+// serde derive a borrow from the disk buffer even with a custom decoder.
+type StaticFieldName = &'static str;
+
 /// One text a shader is made from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum ShaderFile {
@@ -157,7 +161,7 @@ pub enum ShaderFile {
         group: [u8; 4],
         name: String,
         #[serde(with = "field_name")]
-        field: &'static str,
+        field: StaticFieldName,
     },
 }
 
@@ -922,11 +926,9 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Serde for a field name: read back, it is the one `&'static str` of that
-/// name. The names are a handful, so each is made once and kept.
+/// Resolve cache entries to the same static names used by the shader readers.
 mod field_name {
-    use super::{LazyLock, Mutex, lock};
-    use std::collections::BTreeSet;
+    use crate::translate::vertex_stages::CLASSIFICATIONS;
 
     // The signature serde's `with` asks for.
     #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -935,15 +937,12 @@ mod field_name {
     }
 
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<&'static str, D::Error> {
-        static NAMES: LazyLock<Mutex<BTreeSet<&'static str>>> = LazyLock::new(Mutex::default);
         let name: String = serde::Deserialize::deserialize(deserializer)?;
-        let mut names = lock(&NAMES);
-        if let Some(known) = names.get(name.as_str()) {
-            return Ok(*known);
-        }
-        let name: &'static str = Box::leak(name.into_boxed_str());
-        names.insert(name);
-        Ok(name)
+        [super::DEFINITION_FIELD, "include file", "code"]
+            .into_iter()
+            .chain(CLASSIFICATIONS.iter().map(|&(_, field)| field))
+            .find(|&field| field == name)
+            .ok_or_else(|| serde::de::Error::custom("unknown cached shader field"))
     }
 }
 

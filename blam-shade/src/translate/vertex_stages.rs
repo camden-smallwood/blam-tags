@@ -100,7 +100,7 @@ const HALO1_FOLDER: &str = "shaders\\vsh\\";
 /// The code of each `geometry classifications dx9` element, in the order of
 /// the `vertex_shader` group. A source file is asked for by a field that lives
 /// as long as the program, so each is spelled out.
-pub(super) static CLASSIFICATIONS: [(&str, &str); 12] = [
+pub(crate) static CLASSIFICATIONS: [(&str, &str); 12] = [
     ("world", "geometry classifications dx9[0]/code"),
     ("rigid", "geometry classifications dx9[1]/code"),
     ("rigid boned", "geometry classifications dx9[2]/code"),
