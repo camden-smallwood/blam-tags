@@ -1,11 +1,15 @@
-//! The shot harness and goldens (`test-support`): shot gates, golden comparison; paths from the environment, not a host's manifest.
+//! What tests and shot tools draw with (`test-support`): no window, paths from
+//! the environment, never from a host's manifest.
 //!
-//! Windowless shots with pixel gates. Goldens are kept per adapter under
-//! `harness/goldens/<adapter>.json` (`gates::goldens_dir`); an unknown
-//! adapter records and skips.
+//! - [`world_shot`]: a level or an object, loaded and drawn as the app does it.
+//! - [`shot`]: a frame the test describes itself.
+//! - [`gates`]: comparisons, recorded pictures and counted skips.
+//! - [`capture_compare`]: a view against a capture of Sapien's.
+//! - [`device`], [`glslang`]: the windowless GPU, and glslang where installed.
 
+pub mod capture_compare;
 pub mod device;
 pub mod gates;
 pub mod glslang;
 pub mod shot;
-pub mod synthetic;
+pub mod world_shot;
