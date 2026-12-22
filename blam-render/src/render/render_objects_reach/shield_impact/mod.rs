@@ -1,7 +1,4 @@
-//! Reach's shield impact (`explicit\shield_impact`) on the GPU: a level's shields and an object's. Halo 4's shield is
-//! near-identical and draws beside it.
+//! What is Reach's own in how a shield is drawn; the shields of a level and of
+//! one object are a [`ShieldLayer`](crate::render::render_shields::ShieldLayer).
 
-pub(crate) mod level;
-pub use level::*;
 mod object;
-pub use object::*;

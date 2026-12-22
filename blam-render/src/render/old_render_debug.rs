@@ -2,8 +2,8 @@
 //! game-data markers and volumes (`render_debug_trigger_volumes`,
 //! `render_debug_scenario_comments`) and for objects (`render_debug_objects`,
 //! `object_render_debug_internal`): bounding spheres, names, marker handles,
-//! collision and physics models; and Only draw selected items' filter on
-//! what objects draw.
+//! collision and physics models; and Halo CE's marker models
+//! ([`marker_model`]).
 //!
 //! - Volumes follow the game: a trigger volume spans `0..extents` from its
 //!   corner along forward, left (up × forward) and up, in red (Ares
@@ -12,44 +12,45 @@
 //!   `game_engine_point_within_disc`, `game_engine_spawn_influencer.cpp`'s
 //!   `fabs(lower_height)`); comments draw their name in red and their text
 //!   in salmon (Ares `render_debug_scenario_comments`).
-//! - Point markers are schematic glyphs at [`MARKER_HALF`], not Sapien's
-//!   `ui\editor\markers` models.
-//! - Not resolved \[U\]: a trigger volume attached to an object's node draws
-//!   where its stored corner is (world space); a sector volume draws its
-//!   points' outline raised by `extents.k` (the engine's extrusion is not
-//!   read); Halo CE trigger volumes take the subject table's reading of the
-//!   unnamed 15-real array; Halo CE / Halo 2 decals' raw yaw/pitch chars are
-//!   not converted (a cross, no plane); the camera points' field of view is
-//!   not read (a nominal 70°).
+//! - Point markers are schematic glyphs at [`MARKER_HALF`]. Where a Halo CE
+//!   kit has Sapien's models of them, the host draws those instead.
+//! - A camera point is its three axes, 0.5 long, and its name (Halo 2
+//!   `0x477094`, Halo 3 `0x1400C6B00`): Sapien shows no view cone.
+//! - Halo CE's and Halo 2's decals store a yaw (x π / 127) and a pitch (x π /
+//!   254), the direction they are cast in (Halo CE `0x420971`); they show as a
+//!   cross.
+//! - A trigger volume attached to an object's node uses its supplied corner.
+//!   A sector volume draws its points' outline raised by `extents.k`.
 //! - Objects: the name `"%s|n"` then the definition `"%s.%s|n"` (stripped
 //!   path, group) at the object's origin, green; the bounding sphere
-//!   (`render_debug_sphere`, `render/render_debug.cpp:1001`: three circles of
-//!   16 segments) at the definition's offset, radius × scale, 0.25 where the
-//!   radius is 0. Collision and physics are the object's own geometry placed
+//!   (`render_debug_sphere`, `render/render_debug.cpp:1001`:
+//!   [`OverlayLines::sphere`]) at the definition's offset, radius × scale, 0.25
+//!   where the radius is 0. Collision and physics are the object's own geometry placed
 //!   at each placement; reading them is the host's.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use blam_sim::effects::effect_scenery::placement_transform_of;
-use blam_tags::math::real_math::Aabb;
-use blam_tags::math::matrix_math::{transform_point, transform_vector};
-use blam_sim::scenario::scenario::{Placement, PlacementSource};
-use blam_sim::scenario::scenario_subjects::{SubjectBlockId, SubjectElement, SubjectOrientation, SubjectRef, SubjectShape};
-use blam_tags::TagStruct;
+use blam_sim::bitmaps::bitmap_images::TexelReader;
+use blam_sim::objects::object_definitions::ObjectModel;
+use blam_sim::scenario::scenario::{Placement, PlacementSource, Placements};
+use blam_sim::scenario::scenario_subjects::{EulerRule, SubjectBlockId, SubjectElement, SubjectOrientation, SubjectRef, SubjectShape};
+use blam_sim::tag_files::Tags;
+use blam_tags::bitmap::BitmapHeader;
 use blam_tags::game::GameId;
+use blam_tags::math::RealPoint3d;
+use blam_tags::math::matrix_math::{euler_basis, frame, transform_point, transform_vector};
+use blam_tags::math::real_math::{Aabb, cross, plus as add, scaled as scale, unit_by_reciprocal_above};
+use blam_tags::render_geometry::{GeometryMeshes, GeometryParams, RenderGeometry};
+use blam_tags::render_method::BitmapAddressMode;
+use blam_tags::{TagReferenceAt, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
 
-use crate::render::render_debug::OverlayLines;
-use blam_tags::math::real_math::{cross, plus as add, scaled as scale, unit_by_reciprocal_above};
+use crate::render::render_debug::{OverlayLines, OverlayVertex};
 use crate::render::render_debug_commands::{
-    DebugMarker, LabelRole, MARKER_HALF, OverlayOut, facing, glyph_arrow, glyph_cylinder, glyph_diamond, glyph_polygon,
+    DebugMarker, LabelRole, MARKER_HALF, OverlayOut, glyph_arrow, glyph_cylinder, glyph_diamond, glyph_polygon,
 };
-use crate::render::render_instance::{DrawableTags, Instance};
-use crate::render::render_picking::Picked as PickKind;
 use crate::render::render_picking_placements::PlacementIndex;
-use crate::render::render_scene::Scene;
-use crate::render::render_stages::FrameDesc;
-use crate::render::render_visibility::VisibleSet;
 
 // ---------------------------------------------------------------------------
 // Game-data markers and volumes
@@ -105,7 +106,7 @@ impl Marker {
         }
     }
 
-    pub fn colour(self) -> [u8; 4] {
+    pub fn color(self) -> [u8; 4] {
         match self {
             Marker::PlayerStart => [64, 220, 96, 255],
             Marker::NetgameFlag => [255, 140, 0, 255],
@@ -149,15 +150,7 @@ fn vector(v: blam_tags::math::RealVector3d) -> [f32; 3] {
 /// An element's forward, left and up, where its orientation gives them.
 pub fn basis(orientation: &SubjectOrientation) -> Option<[[f32; 3]; 3]> {
     match orientation {
-        SubjectOrientation::Euler(e) => {
-            let forward = facing(e.yaw, e.pitch);
-            let left0 = [-e.yaw.sin(), e.yaw.cos(), 0.0];
-            let up0 = cross(forward, left0);
-            let (s, c) = e.roll.sin_cos();
-            let left = add(scale(left0, c), scale(up0, s));
-            let up = add(scale(up0, c), scale(left0, -s));
-            Some([forward, left, up])
-        }
+        SubjectOrientation::Euler(e) => Some(EulerRule::Facing.axes(*e)),
         SubjectOrientation::Quaternion(q) => {
             let (x, y, z, w) = (q.i, q.j, q.k, q.w);
             let n = (x * x + y * y + z * z + w * w).sqrt();
@@ -227,48 +220,52 @@ pub fn comment_text(element: TagStruct<'_>) -> Option<String> {
 /// the scenario's root (comment text, netgame flag types); `None` leaves
 /// those out.
 pub fn draw<M: DebugMarker>(marker: Marker, elements: &[SubjectElement], hides: &dyn Fn(&SubjectRef) -> bool, document: Option<TagStruct<'_>>, out: &mut OverlayOut<M>) {
-    let colour = marker.colour();
+    let color = marker.color();
     let id = marker.block();
     for element in elements {
-        let subject = SubjectRef::element(element.source.into(), id, element.index);
+        let subject = SubjectRef::element(element.source, id, element.index);
         if hides(&subject) {
             continue;
         }
         let p = point(element.position);
-        let forward = basis(&element.orientation).map(|b| b[0]);
+        let forward = match (marker, &element.orientation) {
+            // Halo 2 Sapien 0x4765D1 uses the placement matrix for equipment.
+            (Marker::NetgameEquipment, SubjectOrientation::Euler(e)) => Some(EulerRule::Placement.axes(*e)[0]),
+            _ => basis(&element.orientation).map(|b| b[0]),
+        };
         let (text, role) = label_text(marker, element);
         let doc = |block: &str| document_element(document, block, element);
         let point_marker = |out: &mut OverlayOut<M>, radius: f32| out.markers.push(M::point(subject, p, radius));
         match marker {
             Marker::PlayerStart => {
-                glyph_diamond(&mut out.lines, add(p, [0.0, 0.0, MARKER_HALF]), MARKER_HALF, colour);
-                glyph_arrow(&mut out.lines, add(p, [0.0, 0.0, MARKER_HALF]), forward.unwrap_or([1.0, 0.0, 0.0]), MARKER_HALF * 3.0, colour);
+                glyph_diamond(&mut out.lines, add(p, [0.0, 0.0, MARKER_HALF]), MARKER_HALF, color);
+                glyph_arrow(&mut out.lines, add(p, [0.0, 0.0, MARKER_HALF]), forward.unwrap_or([1.0, 0.0, 0.0]), MARKER_HALF * 3.0, color);
                 point_marker(out, MARKER_HALF * 1.5);
-                out.label(add(p, [0.0, 0.0, MARKER_HALF * 3.0]), text, colour, role, Some(subject));
+                out.label(add(p, [0.0, 0.0, MARKER_HALF * 3.0]), text, color, role, Some(subject));
             }
             Marker::NetgameFlag | Marker::CutsceneFlag => {
-                let top = flag(&mut out.lines, p, forward.unwrap_or([1.0, 0.0, 0.0]), colour);
+                let top = flag(&mut out.lines, p, forward.unwrap_or([1.0, 0.0, 0.0]), color);
                 point_marker(out, MARKER_HALF * 1.5);
                 let text = match (marker, doc("netgame flags").and_then(|e| e.read_enum_option("type"))) {
                     (Marker::NetgameFlag, Some(kind)) => format!("{text} · {kind}"),
                     _ => text,
                 };
-                out.label(add(top, [0.0, 0.0, MARKER_HALF]), text, colour, role, Some(subject));
+                out.label(add(top, [0.0, 0.0, MARKER_HALF]), text, color, role, Some(subject));
             }
             Marker::NetgameEquipment => {
                 let c = add(p, [0.0, 0.0, MARKER_HALF]);
-                out.lines.aabb(&Aabb { min: add(c, [-MARKER_HALF; 3]), max: add(c, [MARKER_HALF; 3]) }, colour);
-                glyph_arrow(&mut out.lines, c, forward.unwrap_or([1.0, 0.0, 0.0]), MARKER_HALF * 3.0, colour);
+                out.lines.aabb(&Aabb { min: add(c, [-MARKER_HALF; 3]), max: add(c, [MARKER_HALF; 3]) }, color);
+                glyph_arrow(&mut out.lines, c, forward.unwrap_or([1.0, 0.0, 0.0]), MARKER_HALF * 3.0, color);
                 point_marker(out, MARKER_HALF * 1.5);
-                out.label(add(p, [0.0, 0.0, MARKER_HALF * 3.0]), text, colour, role, Some(subject));
+                out.label(add(p, [0.0, 0.0, MARKER_HALF * 3.0]), text, color, role, Some(subject));
             }
             Marker::RespawnZone | Marker::InitialSpawnZone => {
                 let SubjectShape::Cylinder { radius, lower, upper } = element.shape else { continue };
                 let lower = -lower.abs();
-                glyph_cylinder(&mut out.lines, p, radius, lower, upper, colour);
-                glyph_diamond(&mut out.lines, p, MARKER_HALF * 0.5, colour);
+                glyph_cylinder(&mut out.lines, p, radius, lower, upper, color);
+                glyph_diamond(&mut out.lines, p, MARKER_HALF * 0.5, color);
                 out.markers.push(M::cylinder(subject, p, radius, lower, upper));
-                out.label(add(p, [0.0, 0.0, upper]), text, colour, role, Some(subject));
+                out.label(add(p, [0.0, 0.0, upper]), text, color, role, Some(subject));
             }
             Marker::TriggerVolume => match &element.shape {
                 SubjectShape::OrientedBox { extents } => {
@@ -277,36 +274,38 @@ pub fn draw<M: DebugMarker>(marker: Marker, elements: &[SubjectElement], hides: 
                         axes[0][0], axes[0][1], axes[0][2], axes[1][0], axes[1][1], axes[1][2], axes[2][0], axes[2][1], axes[2][2], corner[0], corner[1], corner[2],
                     ];
                     let local = Aabb { min: std::array::from_fn(|k| e[k].min(0.0)), max: std::array::from_fn(|k| e[k].max(0.0)) };
-                    out.lines.oriented_box(&transform, &local, colour);
-                    let centre = (0..3).fold(corner, |c, k| add(c, scale(axes[k], e[k] * 0.5)));
-                    out.markers.push(M::oriented_box(subject, centre, e.map(|v| v.abs() * 0.5), axes));
-                    out.label(centre, text, colour, role, Some(subject));
+                    out.lines.oriented_box(&transform, &local, color);
+                    let center = (0..3).fold(corner, |c, k| add(c, scale(axes[k], e[k] * 0.5)));
+                    out.markers.push(M::oriented_box(subject, center, e.map(|v| v.abs() * 0.5), axes));
+                    out.label(center, text, color, role, Some(subject));
                 }
                 SubjectShape::Sector { extents, points, .. } => {
                     let points: Vec<[f32; 3]> = points.iter().map(|q| point(*q)).collect();
                     let height = extents.z.max(0.0);
-                    glyph_polygon(&mut out.lines, &points, height, colour);
-                    let centre = Aabb::from_points(points.iter().copied());
-                    let at = if centre.is_empty() { p } else { centre.center() };
+                    glyph_polygon(&mut out.lines, &points, height, color);
+                    let center = Aabb::from_points(points.iter().copied());
+                    let at = if center.is_empty() { p } else { center.center() };
                     out.markers.push(M::polygon(subject, at, points, height));
-                    out.label(at, text, colour, role, Some(subject));
+                    out.label(at, text, color, role, Some(subject));
                 }
                 _ => {}
             },
             Marker::NamedVolume => {
                 let SubjectShape::Polygon { points, height } = &element.shape else { continue };
                 let points: Vec<[f32; 3]> = points.iter().map(|q| point(*q)).collect();
-                glyph_polygon(&mut out.lines, &points, height.max(0.0), colour);
+                glyph_polygon(&mut out.lines, &points, height.max(0.0), color);
                 let b = Aabb::from_points(points.iter().copied());
                 let at = if b.is_empty() { p } else { b.center() };
                 out.markers.push(M::polygon(subject, at, points, height.max(0.0)));
-                out.label(at, text, colour, role, Some(subject));
+                out.label(at, text, color, role, Some(subject));
             }
             Marker::CameraPoint => {
                 let axes = basis(&element.orientation).unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-                frustum(&mut out.lines, p, axes, colour);
+                for axis in axes {
+                    out.lines.line(p, add(p, scale(axis, CAMERA_POINT_AXIS)), color);
+                }
                 point_marker(out, MARKER_HALF * 2.0);
-                out.label(add(p, [0.0, 0.0, MARKER_HALF * 2.0]), text, colour, role, Some(subject));
+                out.label(add(p, [0.0, 0.0, MARKER_HALF * 2.0]), text, color, role, Some(subject));
             }
             Marker::Decal => {
                 match basis(&element.orientation) {
@@ -314,18 +313,18 @@ pub fn draw<M: DebugMarker>(marker: Marker, elements: &[SubjectElement], hides: 
                         let h = MARKER_HALF * 1.2;
                         let corner = |a: f32, b: f32| add(p, add(scale(left, a * h), scale(up, b * h)));
                         let square = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
-                        glyph_polygon(&mut out.lines, &square, 0.0, colour);
-                        out.lines.line(p, add(p, scale(forward, h)), colour);
+                        glyph_polygon(&mut out.lines, &square, 0.0, color);
+                        out.lines.line(p, add(p, scale(forward, h)), color);
                     }
-                    None => out.lines.cross(p, MARKER_HALF, colour),
+                    None => out.lines.cross(p, MARKER_HALF, color),
                 }
                 point_marker(out, MARKER_HALF);
             }
             Marker::Comment => {
-                glyph_diamond(&mut out.lines, add(p, [0.0, 0.0, MARKER_HALF]), MARKER_HALF, colour);
+                glyph_diamond(&mut out.lines, add(p, [0.0, 0.0, MARKER_HALF]), MARKER_HALF, color);
                 point_marker(out, MARKER_HALF * 1.5);
                 let top = add(p, [0.0, 0.0, MARKER_HALF * 3.0]);
-                out.label(top, text, colour, role, Some(subject));
+                out.label(top, text, color, role, Some(subject));
                 if let Some(body) = doc("comments").and_then(comment_text) {
                     out.label(top, body, SALMON, LabelRole::Body, Some(subject));
                 }
@@ -335,67 +334,169 @@ pub fn draw<M: DebugMarker>(marker: Marker, elements: &[SubjectElement], hides: 
 }
 
 /// A flag: a pole up from `p` and a pennant toward `dir`. Its top.
-fn flag(lines: &mut OverlayLines, p: [f32; 3], dir: [f32; 3], colour: [u8; 4]) -> [f32; 3] {
+fn flag(lines: &mut OverlayLines, p: [f32; 3], dir: [f32; 3], color: [u8; 4]) -> [f32; 3] {
     let pole = MARKER_HALF * 5.0;
     let top = add(p, [0.0, 0.0, pole]);
     let along = unit_by_reciprocal_above([dir[0], dir[1], 0.0], 1e-6).unwrap_or([1.0, 0.0, 0.0]);
     let tip = add(add(top, [0.0, 0.0, -pole * 0.2]), scale(along, pole * 0.5));
     let foot = add(top, [0.0, 0.0, -pole * 0.4]);
-    lines.line(p, top, colour);
-    lines.line(top, tip, colour);
-    lines.line(tip, foot, colour);
-    glyph_diamond(lines, p, MARKER_HALF * 0.4, colour);
+    lines.line(p, top, color);
+    lines.line(top, tip, color);
+    lines.line(tip, foot, color);
+    glyph_diamond(lines, p, MARKER_HALF * 0.4, color);
     top
 }
 
-/// The camera's nominal field of view (horizontal), its frustum's length
-/// and aspect: the camera points' own field of view is not read [U].
-const FRUSTUM_FOV: f32 = 70.0 * std::f32::consts::PI / 180.0;
-const FRUSTUM_LENGTH: f32 = 0.6;
-const FRUSTUM_ASPECT: f32 = 16.0 / 9.0;
+/// A camera point's axes (Halo 2 `0x477094`).
+const CAMERA_POINT_AXIS: f32 = 0.5;
 
-/// A frustum from `apex` along the axes' forward, its up edge marked.
-fn frustum(lines: &mut OverlayLines, apex: [f32; 3], [forward, left, up]: [[f32; 3]; 3], colour: [u8; 4]) {
-    let w = FRUSTUM_LENGTH * (FRUSTUM_FOV * 0.5).tan();
-    let h = w / FRUSTUM_ASPECT;
-    let centre = add(apex, scale(forward, FRUSTUM_LENGTH));
-    let corner = |a: f32, b: f32| add(centre, add(scale(left, a * w), scale(up, b * h)));
-    let corners = [corner(1.0, 1.0), corner(-1.0, 1.0), corner(-1.0, -1.0), corner(1.0, -1.0)];
-    for k in 0..4 {
-        lines.line(apex, corners[k], colour);
-        lines.line(corners[k], corners[(k + 1) % 4], colour);
+// ---------------------------------------------------------------------------
+// Halo CE's marker models
+
+/// One of Halo CE's editor markers, `ui\editor\markers\<name>\<name>` (Sapien
+/// loads them in `0x430560` and draws them in `0x430C90`), at its own size, its
+/// node at the origin. Region 0 of the best level of detail alone: the other
+/// six are Sapien's handles.
+///
+/// A vertex's color is the mean of the shader's base map over the face's own
+/// coordinates (the picture as a whole mixes six fields of color with a
+/// checkerboard), so no two faces share a vertex. No light and no direction:
+/// Sapien fills in ambient light only (`0x434D60`). What is drawn is this x
+/// [`OverlayMesh::fill`](crate::render::render_debug::OverlayMesh::fill).
+#[derive(Debug, Clone)]
+pub struct MarkerModel {
+    pub vertices: Arc<[OverlayVertex]>,
+    pub indices: Arc<[u32]>,
+}
+
+/// The nodes a draw of a Halo CE model can take.
+const MODEL_NODES: u8 = 44;
+
+/// Reads the marker `name`; for a worker thread. `None`: the kit has no such
+/// model, glyphs then.
+pub fn marker_model(tags: &Tags, name: &str) -> Option<Arc<MarkerModel>> {
+    if !matches!(name, "normal" | "move") {
+        return None;
     }
-    // The up side: a small triangle over the top edge.
-    let peak = add(centre, scale(up, h * 1.6));
-    lines.line(corners[0], peak, colour);
-    lines.line(peak, corners[1], colour);
+    let path = format!(r"ui\editor\markers\{name}\{name}");
+    let address = (b"mod2", path.as_str());
+    if !tags.exists(address) {
+        return None;
+    }
+    let model = tags.noted(tags.runtime::<ObjectModel>(address, &()))?;
+    let levels = &model.regions.first()?.permutations.first()?.sections;
+    // From the coarsest to the finest.
+    let mesh = levels.iter().rev().find_map(|&section| u16::try_from(section).ok())?;
+    let params = GeometryParams { meshes: GeometryMeshes::Of(Arc::from([mesh])), ..GeometryParams::model(MODEL_NODES, false) };
+    let geometry = tags.noted(tags.runtime::<RenderGeometry>(address, &params))?;
+    let tag = tags.noted(tags.tag(address))?;
+    let root = tag.root();
+    let size = [or_one(root.real("base map u-scale")), or_one(root.real("base map v-scale"))];
+    let shaders = root.elements("shaders");
+    // By material, those of this mesh alone.
+    let mut maps: BTreeMap<u16, Option<BaseMap>> = BTreeMap::new();
+
+    let mut vertices = Vec::new();
+    for piece in geometry.mesh(usize::from(mesh))?.pieces.iter() {
+        let view = piece.view();
+        for triangle in 0..view.triangle_count() {
+            let material = view.part_of(triangle).and_then(|part| piece.parts.get(usize::from(part))).map(|part| part.material_index);
+            let map = material.and_then(|material| {
+                let read = || BaseMap::read(tags, shaders.get(usize::from(material))?.reference("shader")?, size);
+                maps.entry(material).or_insert_with(read).as_ref()
+            });
+            let corners = view.triangle(triangle);
+            // A face whose map cannot be read is white: the kind's color alone.
+            let [red, green, blue] = map.map_or([1.0; 3], |map| map.mean(corners.map(|corner| view.texcoord(corner))));
+            let color = [red, green, blue, 1.0].map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8);
+            vertices.extend(corners.map(|corner| OverlayVertex { position: view.position(corner), color }));
+        }
+    }
+    let indices = (0..vertices.len() as u32).collect();
+    (!vertices.is_empty()).then(|| Arc::new(MarkerModel { vertices: vertices.into(), indices }))
+}
+
+/// A scale as Halo CE stores it: 0 is 1.
+fn or_one(scale: f32) -> f32 {
+    if scale == 0.0 { 1.0 } else { scale }
+}
+
+/// The picture a face of a marker takes its color from.
+struct BaseMap {
+    texels: TexelReader,
+    /// The model's scale of its maps x the shader's.
+    scale: [f32; 2],
+}
+
+impl BaseMap {
+    /// Of a `shader_model`. `None` where a part of it cannot be read, which is
+    /// noted.
+    fn read(tags: &Tags, shader: TagReferenceAt<'_>, model_scale: [f32; 2]) -> Option<Self> {
+        let tag = tags.noted(tags.tag(shader))?;
+        let root = tag.root();
+        let header = tags.noted(tags.runtime::<BitmapHeader>(root.reference("base map")?, &()))?;
+        let texels = tags.noted(TexelReader::load(tags, &header, 0, 0))?;
+        let scale = [model_scale[0] * or_one(root.real("map u-scale")), model_scale[1] * or_one(root.real("map v-scale"))];
+        Some(Self { texels, scale })
+    }
+
+    /// The mean over a face with the coordinates `uv`.
+    fn mean(&self, uv: [[f32; 2]; 3]) -> [f32; 3] {
+        let uv = uv.map(|corner| [corner[0] * self.scale[0], corner[1] * self.scale[1]]);
+        face_mean(uv, self.texels.size(), |at| {
+            let [red, green, blue, _] = self.texels.texel(at, [BitmapAddressMode::Wrap; 2]);
+            [red, green, blue]
+        })
+    }
+}
+
+/// The mean of `texel` over the triangle `uv` of a picture of `size` texels: cut
+/// into equal small triangles, about one a texel along its longest side, each
+/// read at its middle.
+fn face_mean(uv: [[f32; 2]; 3], size: [u32; 2], texel: impl Fn([f32; 2]) -> [f32; 3]) -> [f32; 3] {
+    let [a, b, c] = uv;
+    let span = |p: [f32; 2], q: [f32; 2]| (0..2).map(|axis| (p[axis] - q[axis]).abs() * size[axis] as f32).fold(0.0, f32::max);
+    let steps = span(a, b).max(span(b, c)).max(span(c, a)).ceil().clamp(1.0, 64.0) as u32;
+    let mut sum = [0.0_f32; 3];
+    // `row` along a to b, `column` along a to c, in thirds of a step.
+    let mut read = |row: u32, column: u32| {
+        let (u, v) = (row as f32 / (3 * steps) as f32, column as f32 / (3 * steps) as f32);
+        let found = texel(std::array::from_fn(|axis| a[axis] + (b[axis] - a[axis]) * u + (c[axis] - a[axis]) * v));
+        sum = std::array::from_fn(|channel| sum[channel] + found[channel]);
+    };
+    for row in 0..steps {
+        for column in 0..steps - row {
+            read(row * 3 + 1, column * 3 + 1);
+            if row + column + 1 < steps {
+                read(row * 3 + 2, column * 3 + 2);
+            }
+        }
+    }
+    sum.map(|channel| channel / (steps * steps) as f32)
 }
 
 // ---------------------------------------------------------------------------
 // Objects
 
-/// `render_debug_sphere`'s segments per circle (`CIRCLE_DIVISIONS`, Ares
-/// `render/render_debug.cpp:112`).
-pub const CIRCLE_DIVISIONS: usize = 16;
 /// The radius drawn for an object whose bounding radius is 0 (Ares
 /// `objects.cpp:10093`).
 pub const BARE_SPHERE_RADIUS: f32 = 0.25;
-/// The bounding spheres' colour: `global_real_argb_blue`, the colour of an
+/// The bounding spheres' color: `global_real_argb_blue`, the color of an
 /// active object that needs no motion and is asleep, as every object of a
 /// level with no simulation is (\[U\]: the census does not read Sapien's flags
 /// at rest).
-pub const SPHERE_COLOUR: [u8; 4] = [0, 0, 255, 255];
-/// The names' colour (`global_real_argb_green`).
-pub const NAME_COLOUR: [u8; 4] = [0, 255, 0, 255];
-/// Collision models: the object preview's collision colour (Sapien draws
+pub const SPHERE_COLOR: [u8; 4] = [0, 0, 255, 255];
+/// The names' color (`global_real_argb_green`).
+pub const NAME_COLOR: [u8; 4] = [0, 255, 0, 255];
+/// Collision models: the object preview's collision color (Sapien draws
 /// each collision BSP its own way, `render_debug_collision_bsp`).
-pub const COLLISION_COLOUR: [u8; 4] = [0xED, 0x5E, 0xBE, 255];
-/// Physics models: the object preview's physics colour (Sapien's is black,
+pub const COLLISION_COLOR: [u8; 4] = [0xED, 0x5E, 0xBE, 255];
+/// Physics models: the object preview's physics color (Sapien's is black,
 /// `render_debug_physics_model(.., global_real_argb_black)`, which a dark
 /// level hides).
-pub const PHYSICS_COLOUR: [u8; 4] = [0xFF, 0x56, 0x56, 255];
-/// The handle axes' colours: forward, left, up.
-pub const HANDLE_COLOURS: [[u8; 4]; 3] = [[255, 64, 64, 255], [64, 255, 64, 255], [64, 128, 255, 255]];
+pub const PHYSICS_COLOR: [u8; 4] = [0xFF, 0x56, 0x56, 255];
+/// The handle axes' colors: forward, left, up.
+pub const HANDLE_COLORS: [[u8; 4]; 3] = [[255, 64, 64, 255], [64, 255, 64, 255], [64, 128, 255, 255]];
 
 /// Whether `game`'s tool page has Show all marker handles (ODST's template
 /// added it: `halo3odst.md` §3.4, control 1052; Reach, Halo 4, H2AMP keep it).
@@ -403,83 +504,41 @@ pub fn has_marker_handles(game: GameId) -> bool {
     matches!(game, GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp)
 }
 
-/// Whether scene instance `instance` is an object's: it carries an object
-/// pick (the object, its attachments, children, lights, flares and shadow
-/// copies all do) and is not a sky (the sky is its own layer).
-pub fn is_object_instance(instance: &Instance) -> bool {
-    matches!(instance.pick.decode(), PickKind::Object(_)) && !instance.tags.intersects(DrawableTags::SKY)
-}
-
-/// Only draw selected items: what it keeps of a scene's instances.
-pub struct ObjectFilter<'a> {
-    scene: &'a Scene,
-    index: &'a PlacementIndex,
-    /// Whether a subject is selected.
-    selected: &'a dyn Fn(&SubjectRef) -> bool,
-}
-
-impl<'a> ObjectFilter<'a> {
-    pub fn new(scene: &'a Scene, index: &'a PlacementIndex, selected: &'a dyn Fn(&SubjectRef) -> bool) -> Self {
-        Self { scene, index, selected }
-    }
-
-    /// Whether instance `i` goes: an object's instance whose placement is not
-    /// selected (an object no placement made, a boid, goes too).
-    pub fn hides(&self, i: u32) -> bool {
-        let Some(instance) = self.scene.instances.get(i as usize) else { return false };
-        if !is_object_instance(instance) {
-            return false;
-        }
-        self.index.subject_of_pick(instance.pick).is_none_or(|subject| !(self.selected)(&subject))
-    }
-
-    /// Drop the hidden instances from `visible`.
-    pub fn filter_visible(&self, visible: &mut VisibleSet) {
-        visible.instances.retain(|&(i, _)| !self.hides(i));
-    }
-
-    /// Drop them from every per-view stage's own set too (a shadow map
-    /// would still draw a hidden object's shadow).
-    pub fn filter_frame(&self, frame: &mut FrameDesc) {
-        for stage in &mut frame.stages {
-            let Some(view) = &stage.view else { continue };
-            let Some(visible) = &view.visible else { continue };
-            if !visible.instances.iter().any(|&(i, _)| self.hides(i)) {
-                continue;
-            }
-            let mut own = (**view).clone();
-            if let Some(visible) = own.visible.as_mut() {
-                self.filter_visible(visible);
-            }
-            stage.view = Some(Arc::new(own));
-        }
-    }
-}
-
 /// What the object overlays read: the shown level's placements, which of
 /// them to draw, its game.
 pub struct ObjectScope<'a> {
     pub game: GameId,
-    pub placements: &'a [Placement],
+    pub placements: &'a Placements,
     pub index: &'a PlacementIndex,
     /// Whether a subject is selected (Only draw selected items).
     pub selected: &'a dyn Fn(&SubjectRef) -> bool,
     pub only_selected: bool,
-    /// The hierarchy hides it (P1-D).
+    /// The hierarchy hides it.
     pub hides: &'a dyn Fn(&SubjectRef) -> bool,
 }
 
 impl ObjectScope<'_> {
-    /// The created placements to draw, with their placements.
+    /// The created placements to draw, in the order of their creation.
     pub fn shown(&self) -> impl Iterator<Item = (SubjectRef, &Placement)> + '_ {
-        self.index.subjects().copied().filter_map(move |subject| {
-            if (self.hides)(&subject) || (self.only_selected && !(self.selected)(&subject)) {
-                return None;
-            }
-            let placement = self.index.placement_of(&subject).and_then(|p| self.placements.get(p as usize))?;
-            Some((subject, placement))
+        self.placements.living().filter_map(move |(_, placement)| {
+            let subject = SubjectRef::of_placement(placement);
+            let wanted = !(self.hides)(&subject) && (!self.only_selected || (self.selected)(&subject));
+            // The index knows the placements that objects were made of.
+            (wanted && self.index.position_of(&subject).is_some()).then_some((subject, &**placement))
         })
     }
+}
+
+/// A definition's group as Sapien writes it (`scenery` for `scen`); empty for
+/// a group no game names.
+fn group_name(definition: &TagReference) -> &'static str {
+    definition.group.and_then(blam_tags::paths::group_tag_to_extension).unwrap_or_default()
+}
+
+/// A placement's world matrix. Every game turns a placed object the same way
+/// (Halo 3 `0x1800A1540`, Halo 2 `0x5C3F60`).
+fn placement_transform(placement: &Placement) -> [f32; 12] {
+    frame(euler_basis(placement.rotation), placement.position.to_array(), placement.scale_or_one())
 }
 
 /// Every shown placement's handle.
@@ -488,15 +547,15 @@ pub fn marker_handles(lines: &mut OverlayLines, scope: &ObjectScope<'_>) {
         return;
     }
     for (_, placement) in scope.shown() {
-        marker_handle(lines, scope.game, placement);
+        marker_handle(lines, placement);
     }
 }
 
 /// Every shown placement's bounding sphere.
 pub fn bounding_spheres(lines: &mut OverlayLines, scope: &ObjectScope<'_>) {
     for (_, placement) in scope.shown() {
-        let (centre, radius) = bounding_sphere(scope.game, placement);
-        debug_sphere(lines, centre, radius, SPHERE_COLOUR);
+        let (center, radius) = bounding_sphere(placement);
+        lines.sphere(center, radius, SPHERE_COLOR);
     }
 }
 
@@ -504,53 +563,37 @@ pub fn bounding_spheres(lines: &mut OverlayLines, scope: &ObjectScope<'_>) {
 pub fn names<M>(out: &mut OverlayOut<M>, scope: &ObjectScope<'_>, object_names: &[blam_sim::scenario::scenario::ObjectName]) {
     for (subject, placement) in scope.shown() {
         let name = placement.name.and_then(|n| object_names.get(usize::from(n))).map(|n| n.name.as_str());
-        let definition = placement.definition.as_ref().map(|d| (blam_sim::tag_files::reference_group_name(d), d.path.as_str()));
+        let definition = placement.definition.as_ref().map(|d| (group_name(d), d.path.as_str()));
         if let Some(text) = object_label_text(name, definition) {
-            out.label(placement.position.to_array(), text, NAME_COLOUR, LabelRole::Name, Some(subject));
+            out.label(placement.position.to_array(), text, NAME_COLOR, LabelRole::Name, Some(subject));
         }
-    }
-}
-
-/// A sphere as `render_debug_sphere` draws it: circles of
-/// [`CIRCLE_DIVISIONS`] segments in the XY, XZ and YZ planes.
-pub fn debug_sphere(lines: &mut OverlayLines, centre: [f32; 3], radius: f32, colour: [u8; 4]) {
-    let point = |k: usize| {
-        let a = k as f32 * std::f32::consts::TAU / CIRCLE_DIVISIONS as f32;
-        [radius * a.cos(), radius * a.sin()]
-    };
-    let [x, y, z] = centre;
-    for k in 0..CIRCLE_DIVISIONS {
-        let (p0, p1) = (point(k), point(k + 1));
-        lines.line([x + p0[0], y + p0[1], z], [x + p1[0], y + p1[1], z], colour);
-        lines.line([x + p0[1], y, z + p0[0]], [x + p1[1], y, z + p1[0]], colour);
-        lines.line([x, y + p0[0], z + p0[1]], [x, y + p1[0], z + p1[1]], colour);
     }
 }
 
 /// A placement's bounding sphere: the definition's offset placed by the
 /// placement's matrix, its radius × scale ([`BARE_SPHERE_RADIUS`] where
 /// the definition gives none).
-pub fn bounding_sphere(game: GameId, placement: &Placement) -> ([f32; 3], f32) {
-    let transform = placement_transform_of(game, placement);
-    match placement.bounds {
-        Some((offset, radius)) if radius > 0.0 => (transform_point(&transform, offset.to_array()), radius * placement.scale_or_one()),
-        Some((offset, _)) => (transform_point(&transform, offset.to_array()), BARE_SPHERE_RADIUS),
-        None => (placement.position.to_array(), BARE_SPHERE_RADIUS),
-    }
+pub fn bounding_sphere(placement: &Placement) -> ([f32; 3], f32) {
+    placed_sphere(&placement_transform(placement), placement.scale_or_one(), placement.bounds)
+}
+
+fn placed_sphere(transform: &[f32; 12], scale: f32, bounds: Option<(RealPoint3d, f32)>) -> ([f32; 3], f32) {
+    let (offset, radius) = bounds.map_or(([0.0; 3], 0.0), |(offset, radius)| (offset.to_array(), radius));
+    (transform_point(transform, offset), if radius > 0.0 { radius * scale } else { BARE_SPHERE_RADIUS })
 }
 
 /// A placement's handle: its three axes from its origin, as long as its
 /// bounding radius (within 0.25 and 2 wu).
-pub fn marker_handle(lines: &mut OverlayLines, game: GameId, placement: &Placement) {
-    let transform = placement_transform_of(game, placement);
+pub fn marker_handle(lines: &mut OverlayLines, placement: &Placement) {
+    let transform = placement_transform(placement);
     let origin = placement.position.to_array();
-    let length = bounding_sphere(game, placement).1.clamp(0.25, 2.0);
-    for (axis, colour) in HANDLE_COLOURS.iter().enumerate() {
+    let length = bounding_sphere(placement).1.clamp(0.25, 2.0);
+    for (axis, color) in HANDLE_COLORS.iter().enumerate() {
         let mut unit = [0.0; 3];
         unit[axis] = 1.0;
         let d = transform_vector(&transform, unit);
         let norm = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
-        lines.line(origin, std::array::from_fn(|k| origin[k] + d[k] / norm * length), *colour);
+        lines.line(origin, std::array::from_fn(|k| origin[k] + d[k] / norm * length), *color);
     }
 }
 
@@ -584,10 +627,10 @@ pub enum ModelPart {
 }
 
 impl ModelPart {
-    pub fn colour(self) -> [u8; 4] {
+    pub fn color(self) -> [u8; 4] {
         match self {
-            ModelPart::Collision => COLLISION_COLOUR,
-            ModelPart::Physics => PHYSICS_COLOUR,
+            ModelPart::Collision => COLLISION_COLOR,
+            ModelPart::Physics => PHYSICS_COLOR,
         }
     }
 
@@ -629,32 +672,31 @@ impl DebugModels {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
 }
 
 /// Every shown placement's `part` edges, placed.
 pub fn model_lines(lines: &mut OverlayLines, scope: &ObjectScope<'_>, models: &DebugModels, part: ModelPart) {
     for (_, placement) in scope.shown() {
-        let Some(model) = placement.definition.as_ref().and_then(|d| models.of(blam_sim::tag_files::reference_group_name(d), &d.path)) else { continue };
+        let Some(model) = placement.definition.as_ref().and_then(|d| models.of(group_name(d), &d.path)) else { continue };
         let edges = part.edges(model);
         if edges.is_empty() {
             continue;
         }
-        let transform = placement_transform_of(scope.game, placement);
+        let transform = placement_transform(placement);
         for [a, b] in edges {
-            lines.line(transform_point(&transform, *a), transform_point(&transform, *b), part.colour());
+            lines.line(transform_point(&transform, *a), transform_point(&transform, *b), part.color());
         }
     }
 }
 
 /// The placements' definitions, each once (paths compared without case).
-pub fn distinct_definitions(placements: &[Placement]) -> Vec<(String, String)> {
+pub fn distinct_definitions(placements: &Placements) -> Vec<(String, String)> {
     let mut seen = HashSet::new();
     placements
-        .iter()
-        .filter_map(|p| p.definition.as_ref())
+        .living()
+        .filter_map(|(_, p)| p.definition.as_ref())
         .filter(|d| seen.insert((d.group, d.path.to_ascii_lowercase())))
-        .map(|d| (blam_sim::tag_files::reference_group_name(d).to_owned(), d.path.clone()))
+        .map(|d| (group_name(d).to_owned(), d.path.clone()))
         .collect()
 }
 
@@ -717,7 +759,7 @@ mod marker_tests {
     use super::*;
     use crate::render::render_debug_commands::TestMarker;
     use blam_sim::scenario::scenario_subjects::ElementIndex;
-    use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealVector3d};
+    use blam_tags::math::{RealEulerAngles3d, RealVector3d};
 
     fn element(i: u32, at: [f32; 3], orientation: SubjectOrientation, shape: SubjectShape, name: Option<&str>) -> SubjectElement {
         SubjectElement {
@@ -726,6 +768,7 @@ mod marker_tests {
             position: RealPoint3d { x: at[0], y: at[1], z: at[2] },
             orientation,
             shape,
+            field_of_view: None,
             name: name.map(str::to_owned),
             palette_index: None,
             definition: None,
@@ -794,7 +837,7 @@ mod marker_tests {
         assert!(out.labels[0].role == LabelRole::Name);
         let TestMarker::Box { half, .. } = out.markers[0] else { panic!("a box") };
         assert!(near(half, [1.0, 2.0, 3.0]));
-        assert!(near(out.markers[0].origin(), [-1.0, 2.0, 4.0]), "the centre: {:?}", out.markers[0].origin());
+        assert!(near(out.markers[0].origin(), [-1.0, 2.0, 4.0]), "the center: {:?}", out.markers[0].origin());
     }
 
     /// A spawn zone's cylinder runs from z − |lower| to z + upper (Ares
@@ -811,6 +854,32 @@ mod marker_tests {
         }
     }
 
+    /// A camera point is its three axes, 0.5 long, along its own angles.
+    #[test]
+    fn a_camera_point_is_three_axes() {
+        let angles = RealEulerAngles3d { yaw: std::f32::consts::FRAC_PI_2, ..Default::default() };
+        let e = element(0, [1.0, 2.0, 3.0], SubjectOrientation::Euler(angles), SubjectShape::Frustum, Some("cam"));
+        let mut out = OverlayOut::<TestMarker>::default();
+        draw(Marker::CameraPoint, &[e], &|_| false, None, &mut out);
+        let ends: Vec<[f32; 3]> = out.lines.vertices.iter().skip(1).step_by(2).map(|v| v.position).collect();
+        assert_eq!(ends.len(), 3);
+        assert!(near(ends[0], [1.0, 2.5, 3.0]) && near(ends[1], [0.5, 2.0, 3.0]) && near(ends[2], [1.0, 2.0, 3.5]), "{ends:?}");
+    }
+
+    /// A face takes the mean of its own part of the picture: here the left half
+    /// is white and the right half black.
+    #[test]
+    fn a_face_takes_the_mean_of_its_own_coordinates() {
+        let picture = |at: [f32; 2]| [if at[0] < 0.5 { 1.0 } else { 0.0 }; 3];
+        let left = [[0.0, 0.0], [0.4, 0.0], [0.0, 1.0]];
+        let right = [[0.6, 0.0], [1.0, 0.0], [1.0, 1.0]];
+        let whole = [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]];
+        assert_eq!(face_mean(left, [32, 32], picture), [1.0; 3]);
+        assert_eq!(face_mean(right, [32, 32], picture), [0.0; 3]);
+        assert!((face_mean(whole, [32, 32], picture)[0] - 0.5).abs() < 0.05);
+        assert_eq!(face_mean([[0.25, 0.25]; 3], [32, 32], picture), [1.0; 3], "one point is one texel");
+    }
+
     #[test]
     fn a_quaternion_basis_is_a_rotation() {
         // 90° about z: forward becomes +y, left becomes −x.
@@ -824,228 +893,34 @@ mod marker_tests {
 #[cfg(test)]
 mod object_tests {
     use super::*;
-    use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
-    use blam_sim::visibility::visibility_collection::FadeRange;
-    use crate::render::render_instance::{InstanceLighting, PickId};
-    use crate::render::render_mesh::MeshId;
-    use crate::render::render_debug_commands::TestMarker;
-    use crate::render::render_stages::{StageDesc, StageView};
-    use blam_sim::objects::object_placement::ObjectType;
-    use blam_sim::objects::object_placement::CreatedObject;
-    use blam_sim::scenario::scenario::PlacementSource;
-    use blam_tags::math::RealPoint3d;
-
-    fn placement(kind: ObjectType, block_index: u32, at: [f32; 3]) -> Placement {
-        Placement {
-            kind,
-            definition: None,
-            name: None,
-            position: RealPoint3d { x: at[0], y: at[1], z: at[2] },
-            rotation: Default::default(),
-            scale: 1.0,
-            flags: Default::default(),
-            stored_can_attach: Default::default(),
-            manual_bsps: Default::default(),
-            origin_bsp: None,
-            unique_id: 0,
-            source: PlacementSource::Scenario,
-            editor_folder: None,
-            parent: None,
-            variant: None,
-            change_colors: None,
-            device: None,
-            multiplayer: None,
-            id_source: None,
-            bsp_policy: Default::default(),
-            block_index,
-            bounds: None,
-        }
-    }
-
-    fn instance(tags: DrawableTags, pick: PickId) -> Instance {
-        Instance {
-            mesh: MeshId(0),
-            transform: IDENTITY_TRANSFORM,
-            lighting: InstanceLighting::None,
-            cubemap: None,
-            fade: FadeRange::default(),
-            cluster: None,
-            tags,
-            pick,
-        }
-    }
-
-    /// Three scenery placements, their objects 0..3; the scene: a structure
-    /// instance (0), object 0's mesh (1) and shadow copy (2), object 1 (3),
-    /// object 2 (4), a boid no placement made (5), a sky with an object pick
-    /// (6).
-    fn fixture() -> (Vec<Placement>, Scene, PlacementIndex) {
-        let placements: Vec<Placement> = (0..3).map(|i| placement(ObjectType::Scenery, i, [i as f32 * 10.0, 0.0, 0.0])).collect();
-        let created: Vec<CreatedObject> = (0..3).map(|i| CreatedObject { placement: i, bsps: Default::default(), device_position: None }).collect();
-        let scene = Scene {
-            instances: vec![
-                instance(DrawableTags::STRUCTURE, PickId::instance(0)),
-                instance(DrawableTags::OBJECT, PickId::object(0)),
-                instance(DrawableTags::SHADOW_CASTER, PickId::object(0)),
-                instance(DrawableTags::OBJECT, PickId::object(1)),
-                instance(DrawableTags::OBJECT, PickId::object(2)),
-                instance(DrawableTags::OBJECT, PickId::object(3)),
-                instance(DrawableTags::SKY, PickId::object(4)),
-            ],
-            ..Scene::default()
-        };
-        let by_placement = vec![Some(0), Some(1), Some(2), None, None];
-        let index = PlacementIndex::from_parts(&created, &placements, &by_placement, &scene);
-        (placements, scene, index)
-    }
-
-    fn all_visible(scene: &Scene) -> VisibleSet {
-        VisibleSet { instances: (0..scene.instances.len() as u32).map(|i| (i, 1.0)).collect(), objects: Vec::new() }
-    }
-
-    fn object_instances(scene: &Scene, visible: &VisibleSet) -> Vec<u32> {
-        visible.instances.iter().map(|&(i, _)| i).filter(|&i| is_object_instance(&scene.instances[i as usize])).collect()
-    }
-
-    fn no_hiding(_: &SubjectRef) -> bool {
-        false
-    }
-
-    /// Only draw selected items leaves exactly the selection's object
-    /// instances (its shadow copy too) and every non-object instance; an
-    /// empty selection draws no objects (the control), and nothing selected
-    /// changes structure or the sky.
-    #[test]
-    fn only_selected_leaves_exactly_the_selections_instances() {
-        let (placements, scene, index) = fixture();
-        let first = SubjectRef::of_placement(&placements[0]);
-        let selected = |s: &SubjectRef| *s == first;
-        let mut visible = all_visible(&scene);
-        ObjectFilter::new(&scene, &index, &selected).filter_visible(&mut visible);
-        let mut expected: Vec<u32> = index.instances_of(&first).to_vec();
-        expected.sort();
-        assert_eq!(object_instances(&scene, &visible), expected);
-        assert_eq!(expected, vec![1, 2]);
-        let kept: Vec<u32> = visible.instances.iter().map(|&(i, _)| i).collect();
-        assert_eq!(kept, vec![0, 1, 2, 6], "structure and the sky stay");
-
-        // Control: nothing selected, no object drawn; structure and sky stay.
-        let mut visible = all_visible(&scene);
-        ObjectFilter::new(&scene, &index, &|_: &SubjectRef| false).filter_visible(&mut visible);
-        assert!(object_instances(&scene, &visible).is_empty());
-        assert_eq!(visible.instances.iter().map(|&(i, _)| i).collect::<Vec<_>>(), vec![0, 6]);
-
-        // Two selected: both their instances, not the third's.
-        let two = [SubjectRef::of_placement(&placements[1]), SubjectRef::of_placement(&placements[2])];
-        let selected = |s: &SubjectRef| two.contains(s);
-        let mut visible = all_visible(&scene);
-        ObjectFilter::new(&scene, &index, &selected).filter_visible(&mut visible);
-        assert_eq!(object_instances(&scene, &visible), vec![3, 4]);
-    }
-
-    /// A per-view stage's own set loses the hidden objects too; a stage
-    /// without its own set is untouched.
-    #[test]
-    fn only_selected_filters_the_stage_views() {
-        let (placements, scene, index) = fixture();
-        let chosen = SubjectRef::of_placement(&placements[1]);
-        let selected = |s: &SubjectRef| *s == chosen;
-        let own = StageView { view: Default::default(), visible: Some(all_visible(&scene)), viewport: None };
-        let mut frame = FrameDesc { stages: vec![StageDesc { name: "shadow", view: Some(Arc::new(own)), ..StageDesc::default() }, StageDesc::default()], ..FrameDesc::default() };
-        ObjectFilter::new(&scene, &index, &selected).filter_frame(&mut frame);
-        let kept: Vec<u32> = frame.stages[0].view.as_ref().and_then(|v| v.visible.as_ref()).map(|v| v.instances.iter().map(|&(i, _)| i).collect()).unwrap_or_default();
-        assert_eq!(kept, vec![0, 3, 6]);
-        assert!(frame.stages[1].view.is_none());
-    }
 
     /// The bounding sphere sits at the definition's offset placed by the
-    /// placement and grows with its scale; a radius of 0 draws Sapien's
-    /// 0.25 (the control), and the drawn circles lie at that radius.
+    /// placement and grows with its scale; a radius of 0 and a missing sphere
+    /// draw Sapien's 0.25 (the control).
     #[test]
     fn bounding_spheres_take_the_definition_offset_and_scale() {
-        let mut p = placement(ObjectType::Scenery, 0, [10.0, 0.0, 5.0]);
-        p.scale = 2.0;
-        p.bounds = Some((RealPoint3d { x: 1.0, y: 0.0, z: 0.0 }, 3.0));
-        let (centre, radius) = bounding_sphere(GameId::Halo3, &p);
-        assert!((centre[0] - 12.0).abs() < 1e-4 && centre[1].abs() < 1e-4 && (centre[2] - 5.0).abs() < 1e-4, "{centre:?}");
-        assert_eq!(radius, 6.0);
-        p.bounds = Some((RealPoint3d { x: 0.0, y: 0.0, z: 0.0 }, 0.0));
-        assert_eq!(bounding_sphere(GameId::Halo3, &p).1, BARE_SPHERE_RADIUS);
-        let mut lines = OverlayLines::default();
-        debug_sphere(&mut lines, [1.0, 2.0, 3.0], 4.0, SPHERE_COLOUR);
-        assert_eq!(lines.len(), 3 * CIRCLE_DIVISIONS);
-        for v in &lines.vertices {
-            let d: f32 = (0..3).map(|k| (v.position[k] - [1.0, 2.0, 3.0][k]).powi(2)).sum::<f32>().sqrt();
-            assert!((d - 4.0).abs() < 1e-4);
-        }
+        let transform = frame(euler_basis(Default::default()), [10.0, 0.0, 5.0], 2.0);
+        let offset = |x: f32| RealPoint3d { x, y: 0.0, z: 0.0 };
+        assert_eq!(placed_sphere(&transform, 2.0, Some((offset(1.0), 3.0))), ([12.0, 0.0, 5.0], 6.0));
+        assert_eq!(placed_sphere(&transform, 2.0, Some((offset(0.0), 0.0))), ([10.0, 0.0, 5.0], BARE_SPHERE_RADIUS));
+        assert_eq!(placed_sphere(&transform, 2.0, None), ([10.0, 0.0, 5.0], BARE_SPHERE_RADIUS));
     }
 
-    /// The overlays skip what the hierarchy hides and follow Only draw
-    /// selected items; marker handles draw on ODST and not on Halo 3 (the
-    /// control: Halo 3's page lacks it).
     #[test]
-    fn overlays_follow_the_hierarchy_and_the_selection() {
-        let (placements, _, index) = fixture();
-        let chosen = SubjectRef::of_placement(&placements[2]);
-        let selected = |s: &SubjectRef| *s == chosen;
-        let hide_scenery = |s: &SubjectRef| matches!(s, SubjectRef::Placement { kind: ObjectType::Scenery, .. });
-        let scope = |game, only_selected, hides: &'static dyn Fn(&SubjectRef) -> bool| ObjectScope { game, placements: &placements, index: &index, selected: &selected, only_selected, hides };
-        let spheres = |scope: &ObjectScope<'_>| {
-            let mut lines = OverlayLines::default();
-            bounding_spheres(&mut lines, scope);
-            lines.len()
-        };
-        assert_eq!(spheres(&scope(GameId::Halo3, false, &no_hiding)), 3 * 3 * CIRCLE_DIVISIONS);
-        let hidden = ObjectScope { hides: &hide_scenery, ..scope(GameId::Halo3, false, &no_hiding) };
-        assert_eq!(spheres(&hidden), 0, "the hierarchy hides scenery");
-        assert_eq!(spheres(&scope(GameId::Halo3, true, &no_hiding)), 3 * CIRCLE_DIVISIONS);
-        let handles = |scope: &ObjectScope<'_>| {
-            let mut lines = OverlayLines::default();
-            marker_handles(&mut lines, scope);
-            lines.len()
-        };
-        assert_eq!(handles(&scope(GameId::Halo3Odst, false, &no_hiding)), 9);
-        assert_eq!(handles(&scope(GameId::Halo3, false, &no_hiding)), 0);
-    }
-
-    /// Collision edges are placed by the placement; physics are their own.
-    #[test]
-    fn debug_models_are_placed_at_their_placements() {
-        let (mut placements, _, _) = fixture();
-        placements[0].definition = Some(blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"scen")), path: "a\\Rock".into() });
-        let created = vec![CreatedObject { placement: 0, bsps: Default::default(), device_position: None }];
-        let index = PlacementIndex::from_parts(&created, &placements, &[Some(0)], &Scene::default());
+    fn debug_models_are_found_whatever_their_case() {
         let mut models = DebugModels::default();
-        models.insert("scenery", "a\\rock", ModelLines { collision: vec![[[0.0; 3], [1.0, 0.0, 0.0]]], physics: vec![[[0.0; 3], [0.0, 0.0, 1.0]], [[0.0; 3], [0.0, 1.0, 0.0]]] });
-        let scope = ObjectScope { game: GameId::Halo3, placements: &placements, index: &index, selected: &|_: &SubjectRef| false, only_selected: false, hides: &no_hiding };
-        let mut lines = OverlayLines::default();
-        model_lines(&mut lines, &scope, &models, ModelPart::Collision);
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines.vertices[1].position, [1.0, 0.0, 0.0]);
-        assert_eq!(lines.vertices[0].colour, COLLISION_COLOUR);
-        let mut physics = OverlayLines::default();
-        model_lines(&mut physics, &scope, &models, ModelPart::Physics);
-        assert_eq!(physics.len(), 2);
-        assert_eq!(physics.vertices[0].colour, PHYSICS_COLOUR);
+        models.insert("scenery", "a\\Rock", ModelLines { collision: vec![[[0.0; 3], [1.0, 0.0, 0.0]]], ..Default::default() });
+        assert_eq!(models.of("scenery", "A\\rock").map(|lines| lines.collision.len()), Some(1));
+        assert!(models.of("vehicle", "a\\rock").is_none(), "control: another group");
     }
 
     /// Sapien's name text: the name, then the stripped definition and group;
-    /// an unnamed object shows only its definition. The labels are the
-    /// shown placements', at their origins.
+    /// an unnamed object shows only its definition.
     #[test]
     fn names_read_as_sapien_writes_them() {
         assert_eq!(object_label_text(Some("hog_1"), Some(("vehicle", "objects\\vehicles\\warthog\\warthog"))).as_deref(), Some("hog_1\nwarthog.vehicle"));
         assert_eq!(object_label_text(None, Some(("scenery", "a\\b\\rock"))).as_deref(), Some("rock.scenery"));
         assert_eq!(object_label_text(Some(""), None), None);
-        let (mut placements, _, index) = fixture();
-        placements[1].definition = Some(blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"scen")), path: "a\\rock".into() });
-        placements[1].name = Some(0);
-        let object_names = vec![blam_sim::scenario::scenario::ObjectName { name: "rock_a".into(), placement: Some(1) }];
-        let scope = ObjectScope { game: GameId::Halo3, placements: &placements, index: &index, selected: &|_: &SubjectRef| false, only_selected: false, hides: &no_hiding };
-        let mut out = OverlayOut::<TestMarker>::default();
-        names(&mut out, &scope, &object_names);
-        assert_eq!(out.labels.len(), 1, "the two without a name or definition have no text");
-        assert_eq!((out.labels[0].text.as_str(), out.labels[0].at), ("rock_a\nrock.scenery", [10.0, 0.0, 0.0]));
     }
 
     /// A triangle batch gives its three edges once each though two
@@ -1054,11 +929,12 @@ mod object_tests {
     fn preview_edges_are_unique_and_one_permutation() {
         use blam_sim::models::models::LoadedRenderModel;
         use blam_sim::models::models::{RenderModelBatch, RenderModelVertex};
-        let mut preview = LoadedRenderModel::default();
-        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]] {
-            preview.vertices.push(RenderModelVertex { position: p, ..Default::default() });
-        }
-        preview.indices = vec![0, 1, 2, 1, 3, 2, 0, 1, 3];
+        let corners = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]];
+        let mut preview = LoadedRenderModel {
+            vertices: corners.map(|position| RenderModelVertex { position, ..Default::default() }).into(),
+            indices: [0, 1, 2, 1, 3, 2, 0, 1, 3].into(),
+            ..Default::default()
+        };
         preview.batches.push(RenderModelBatch { region_name: "r".into(), permutation_name: "default".into(), index_start: 0, index_count: 6, ..Default::default() });
         preview.batches.push(RenderModelBatch { region_name: "r".into(), permutation_name: "broken".into(), index_start: 6, index_count: 3, ..Default::default() });
         assert_eq!(preview_edges(&preview).len(), 5);

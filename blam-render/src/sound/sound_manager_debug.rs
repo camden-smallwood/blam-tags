@@ -7,12 +7,11 @@
 //! transitions' rectangles. The data is `blam_sim::sound::{sound_scenery,
 //! sound_acoustics_definitions}`'s; the toggles are the host's.
 
-use blam_tags::math::real_math::{cross, plus as add, scaled as scale};
 use blam_sim::scenario::scenario_lights::any_perpendicular;
-use blam_tags::math::real_math::unit_by_reciprocal_over_pico as normalize;
 use blam_sim::scenario::scenario_subjects::SubjectRef;
 use blam_sim::sound::sound_acoustics_definitions::{AcousticKind, AcousticTransition, AcousticVolume, VolumeShape};
 use blam_sim::sound::sound_scenery::{SoundData, SoundSceneryMarker, SoundVolume};
+use blam_tags::math::real_math::{cross, plus as add, scaled as scale, unit_by_reciprocal_over_pico as normalize};
 
 use crate::objects::lights::polyline_loop;
 use crate::render::render_debug::OverlayLines;
@@ -20,53 +19,37 @@ use crate::render::render_debug_commands::{LabelRole, MARKER_HALF, OverlayOut, g
 use crate::render::render_picking::{AnalyticSubject, MarkerShape};
 
 // ---------------------------------------------------------------------------
-// Colours (sRGB; Ares `render_debug_sound_at_point`'s green / dark green)
+// Colors (sRGB; Ares `render_debug_sound_at_point`'s green / dark green)
 
-pub const SOUND_COLOUR: [u8; 4] = [120, 255, 120, 255];
-pub const MINIMUM_COLOUR: [u8; 4] = [0, 255, 0, 255];
-pub const MAXIMUM_COLOUR: [u8; 4] = [0, 128, 0, 255];
-pub const SPACE_COLOUR: [u8; 4] = [90, 140, 255, 255];
-pub const SECTOR_COLOUR: [u8; 4] = [120, 110, 255, 255];
-pub const TRANSITION_COLOUR: [u8; 4] = [200, 120, 255, 255];
-pub const ATMOSPHERE_COLOUR: [u8; 4] = [150, 200, 230, 255];
-pub const WEATHER_COLOUR: [u8; 4] = [190, 190, 190, 255];
+pub const SOUND_COLOR: [u8; 4] = [120, 255, 120, 255];
+pub const MINIMUM_COLOR: [u8; 4] = [0, 255, 0, 255];
+pub const MAXIMUM_COLOR: [u8; 4] = [0, 128, 0, 255];
+pub const SPACE_COLOR: [u8; 4] = [90, 140, 255, 255];
+pub const SECTOR_COLOR: [u8; 4] = [120, 110, 255, 255];
+pub const TRANSITION_COLOR: [u8; 4] = [200, 120, 255, 255];
+pub const ATMOSPHERE_COLOR: [u8; 4] = [150, 200, 230, 255];
+pub const WEATHER_COLOR: [u8; 4] = [190, 190, 190, 255];
 
-/// Segments of a cylinder's circles.
-const CIRCLE_SEGMENTS: usize = 24;
-
-/// An acoustic volume's colour by its kind.
-pub fn kind_colour(kind: AcousticKind) -> [u8; 4] {
+/// An acoustic volume's color by its kind.
+pub fn kind_color(kind: AcousticKind) -> [u8; 4] {
     match kind {
-        AcousticKind::Space => SPACE_COLOUR,
-        AcousticKind::Sector => SECTOR_COLOUR,
-        AcousticKind::AtmosphereDumpling => ATMOSPHERE_COLOUR,
-        AcousticKind::WeatherDumpling => WEATHER_COLOUR,
-    }
-}
-
-/// A circle of `radius` round `centre` perpendicular to unit `axis`.
-fn circle_about(lines: &mut OverlayLines, centre: [f32; 3], axis: [f32; 3], radius: f32, colour: [u8; 4]) {
-    let u = any_perpendicular(axis);
-    let v = normalize(cross(axis, u));
-    let at = |k: usize| {
-        let a = std::f32::consts::TAU * k as f32 / CIRCLE_SEGMENTS as f32;
-        add(centre, add(scale(u, radius * a.cos()), scale(v, radius * a.sin())))
-    };
-    for k in 0..CIRCLE_SEGMENTS {
-        lines.line(at(k), at(k + 1), colour);
+        AcousticKind::Space => SPACE_COLOR,
+        AcousticKind::Sector => SECTOR_COLOR,
+        AcousticKind::AtmosphereDumpling => ATMOSPHERE_COLOR,
+        AcousticKind::WeatherDumpling => WEATHER_COLOR,
     }
 }
 
 /// A cylinder of `radius` from `base` `height` along unit `up`, with four
 /// side lines.
-fn cylinder_about(lines: &mut OverlayLines, base: [f32; 3], up: [f32; 3], height: f32, radius: f32, colour: [u8; 4]) {
+fn cylinder_about(lines: &mut OverlayLines, base: [f32; 3], up: [f32; 3], height: f32, radius: f32, color: [u8; 4]) {
     let top = add(base, scale(up, height));
-    circle_about(lines, base, up, radius, colour);
-    circle_about(lines, top, up, radius, colour);
     let u = any_perpendicular(up);
     let v = normalize(cross(up, u));
+    lines.circle(base, u, v, radius, color);
+    lines.circle(top, u, v, radius, color);
     for side in [u, v, scale(u, -1.0), scale(v, -1.0)] {
-        lines.line(add(base, scale(side, radius)), add(top, scale(side, radius)), colour);
+        lines.line(add(base, scale(side, radius)), add(top, scale(side, radius)), color);
     }
 }
 
@@ -74,17 +57,17 @@ fn cylinder_about(lines: &mut OverlayLines, base: [f32; 3], up: [f32; 3], height
 /// nothing without distances.
 pub fn radius_lines(lines: &mut OverlayLines, s: &SoundSceneryMarker) {
     let Some((min, max)) = s.distance else { return };
-    for (radius, colour) in [(min, MINIMUM_COLOUR), (max, MAXIMUM_COLOUR)] {
+    for (radius, color) in [(min, MINIMUM_COLOR), (max, MAXIMUM_COLOR)] {
         if radius <= 0.0 {
             continue;
         }
         match s.volume {
-            SoundVolume::Sphere => glyph_sphere(lines, s.position, radius, colour),
-            SoundVolume::Cylinder { height } => cylinder_about(lines, s.position, s.up, height, radius, colour),
+            SoundVolume::Sphere => glyph_sphere(lines, s.position, radius, color),
+            SoundVolume::Cylinder { height } => cylinder_about(lines, s.position, s.up, height, radius, color),
             SoundVolume::Pill { height } => {
-                cylinder_about(lines, s.position, s.up, height, radius, colour);
-                glyph_sphere(lines, s.position, radius, colour);
-                glyph_sphere(lines, add(s.position, scale(s.up, height)), radius, colour);
+                cylinder_about(lines, s.position, s.up, height, radius, color);
+                glyph_sphere(lines, s.position, radius, color);
+                glyph_sphere(lines, add(s.position, scale(s.up, height)), radius, color);
             }
         }
     }
@@ -92,27 +75,19 @@ pub fn radius_lines(lines: &mut OverlayLines, s: &SoundSceneryMarker) {
 
 /// One volume's lines.
 pub fn volume_lines(lines: &mut OverlayLines, v: &AcousticVolume) {
-    let colour = kind_colour(v.kind);
+    let color = kind_color(v.kind);
     match &v.shape {
         VolumeShape::Box { corner, axes, extents } => {
-            let at = |k: usize| (0..3).fold(*corner, |p, a| if k & (1 << a) != 0 { add(p, scale(axes[a], extents[a])) } else { p });
-            for a in 0..8usize {
-                for axis in 0..3 {
-                    let b = a | (1 << axis);
-                    if b != a {
-                        lines.line(at(a), at(b), colour);
-                    }
-                }
-            }
+            lines.box_edges(|k| (0..3).fold(*corner, |p, a| if k & (1 << a) != 0 { add(p, scale(axes[a], extents[a])) } else { p }), color);
         }
-        VolumeShape::Prism { points, height } => glyph_polygon(lines, points, *height, colour),
+        VolumeShape::Prism { points, height } => glyph_polygon(lines, points, *height, color),
     }
 }
 
 /// One transition's rectangle and its forward arrow.
 pub fn transition_lines(lines: &mut OverlayLines, t: &AcousticTransition) {
-    polyline_loop(lines, &t.corners(), TRANSITION_COLOUR);
-    glyph_arrow(lines, t.center, t.forward, (t.half_width.min(t.half_height)).max(0.25), TRANSITION_COLOUR);
+    polyline_loop(lines, &t.corners(), TRANSITION_COLOR);
+    glyph_arrow(lines, t.center, t.forward, (t.half_width.min(t.half_height)).max(0.25), TRANSITION_COLOR);
 }
 
 /// What one kind draws.
@@ -132,10 +107,10 @@ pub fn part_out(data: &SoundData, part: Part, hidden: &dyn Fn(&SubjectRef) -> bo
     match part {
         Part::Scenery => {
             for s in data.scenery.iter().filter(|s| !hidden(&s.subject)) {
-                glyph_diamond(&mut out.lines, s.position, MARKER_HALF, SOUND_COLOUR);
+                glyph_diamond(&mut out.lines, s.position, MARKER_HALF, SOUND_COLOR);
                 out.markers.push(AnalyticSubject { subject: s.subject, origin: s.position, shape: MarkerShape::Point { radius: MARKER_HALF } });
                 if let Some(name) = s.name.as_deref().filter(|n| !n.is_empty()) {
-                    out.label(s.position, name, SOUND_COLOUR, LabelRole::Name, Some(s.subject));
+                    out.label(s.position, name, SOUND_COLOR, LabelRole::Name, Some(s.subject));
                 }
             }
         }
@@ -148,7 +123,7 @@ pub fn part_out(data: &SoundData, part: Part, hidden: &dyn Fn(&SubjectRef) -> bo
             for v in data.volumes.iter().filter(|v| v.kind == kind && !hidden(&v.subject)) {
                 volume_lines(&mut out.lines, v);
                 if let Some(name) = v.name.as_deref().filter(|n| !n.is_empty()) {
-                    out.label(v.centre(), name, kind_colour(kind), LabelRole::Name, Some(v.subject));
+                    out.label(v.centre(), name, kind_color(kind), LabelRole::Name, Some(v.subject));
                 }
             }
         }
@@ -164,14 +139,17 @@ pub fn part_out(data: &SoundData, part: Part, hidden: &dyn Fn(&SubjectRef) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_tags::math::real_math::{length, minus as sub};
     use blam_sim::objects::object_placement::ObjectType;
-    use blam_sim::scenario::scenario_subjects::{ElementIndex, SubjectBlockId, SubjectSource};
+    use blam_sim::scenario::scenario::PlacementSource;
+    use blam_sim::scenario::scenario_subjects::{ElementIndex, SubjectBlockId};
     use blam_sim::sound::sound_scenery::DistanceSource;
+    use blam_tags::math::real_math::{length, minus as sub};
+
+    use crate::render::render_debug::CIRCLE_SEGMENTS;
 
     fn scenery(volume: SoundVolume, distance: Option<(f32, f32)>) -> SoundSceneryMarker {
         SoundSceneryMarker {
-            subject: SubjectRef::element(SubjectSource::Scenario, SubjectBlockId::Object(ObjectType::SoundScenery), ElementIndex::new(&[0])),
+            subject: SubjectRef::element(PlacementSource::Scenario, SubjectBlockId::Object(ObjectType::SoundScenery), ElementIndex::new(&[0])),
             name: None,
             definition: Some("sound\\test".to_owned()),
             position: [0.0, 0.0, 1.0],
@@ -191,7 +169,7 @@ mod tests {
     fn sound_radii_are_the_distances_and_none_without_them() {
         let mut lines = OverlayLines::default();
         radius_lines(&mut lines, &scenery(SoundVolume::Sphere, Some((0.7, 8.0))));
-        assert_eq!(lines.len(), 2 * 3 * 24);
+        assert_eq!(lines.len(), 2 * 3 * CIRCLE_SEGMENTS);
         for v in &lines.vertices {
             let d = length(sub(v.position, [0.0, 0.0, 1.0]));
             assert!((d - 0.7).abs() < 1e-4 || (d - 8.0).abs() < 1e-4, "{d}");

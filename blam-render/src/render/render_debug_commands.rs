@@ -1,18 +1,21 @@
 //! Ares `render/render_debug_commands`: queued debug primitives and world labels composed per frame.
 //!
 //! A debug builder appends lines, labels and pickable markers to an
-//! [`OverlayOut`]; a frame's [`FrameOverlay`] is composed with the
-//! selection's lines into the overlay pass's input ([`compose`]). The
-//! pickable markers are the host's type ([`DebugMarker`]): the engine says
-//! where and what shape, the host picks them.
+//! [`OverlayOut`]. The host keeps one per kind of overlay until its level
+//! changes ([`KeptOverlay`]); a frame lists the kept ones ([`FrameOverlay`]),
+//! and [`compose`] puts them before the selection's pieces without copying a
+//! line. The pickable markers are the host's type ([`DebugMarker`]): the engine
+//! says where and what shape, the host picks them.
 //!
 //! The shared glyphs ([`glyph_diamond`] and the rest) keep markers alike
 //! across the debug builders.
 
+use std::sync::Arc;
+
 use blam_tags::math::real_math::{cross, plus as add, scaled as scale, unit_by_reciprocal_above};
 use blam_sim::scenario::scenario_subjects::SubjectRef;
 
-use crate::render::render_debug::{OverlayInput, OverlayLines};
+use crate::render::render_debug::{OverlayInput, OverlayLines, OverlayPiece};
 use crate::render::render_picking::AnalyticSubject;
 
 /// A pickable shape a debug builder hands back, made by the host's picking
@@ -47,7 +50,7 @@ pub struct WorldLabel {
     pub at: [f32; 3],
     pub text: String,
     /// sRGB, as the lines.
-    pub colour: [u8; 4],
+    pub color: [u8; 4],
     pub role: LabelRole,
     pub subject: Option<SubjectRef>,
 }
@@ -70,14 +73,13 @@ impl<M> Default for OverlayOut<M> {
 
 impl<M> OverlayOut<M> {
     pub fn extend(&mut self, other: OverlayOut<M>) {
-        self.lines.vertices.extend(other.lines.vertices);
-        self.lines.triangles.extend(other.lines.triangles);
+        self.lines.extend(&other.lines);
         self.labels.extend(other.labels);
         self.markers.extend(other.markers);
     }
 
-    pub fn label(&mut self, at: [f32; 3], text: impl Into<String>, colour: [u8; 4], role: LabelRole, subject: Option<SubjectRef>) {
-        self.labels.push(WorldLabel { at, text: text.into(), colour, role, subject });
+    pub fn label(&mut self, at: [f32; 3], text: impl Into<String>, color: [u8; 4], role: LabelRole, subject: Option<SubjectRef>) {
+        self.labels.push(WorldLabel { at, text: text.into(), color, role, subject });
     }
 
     pub fn is_empty(&self) -> bool {
@@ -85,26 +87,37 @@ impl<M> OverlayOut<M> {
     }
 }
 
-/// One frame's overlay.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FrameOverlay<M = AnalyticSubject> {
-    pub out: OverlayOut<M>,
-    pub see_through: bool,
-    pub labels: bool,
-}
-
-impl<M> Default for FrameOverlay<M> {
-    fn default() -> Self {
-        Self { out: OverlayOut::default(), see_through: false, labels: false }
+impl OverlayOut {
+    /// As the host keeps it. `see_through`: its hidden parts show faint.
+    pub fn keep(self, see_through: bool) -> KeptOverlay {
+        KeptOverlay {
+            piece: OverlayPiece { lines: Arc::new(self.lines), see_through },
+            labels: self.labels.into(),
+            markers: self.markers.into(),
+        }
     }
 }
 
-/// The view's overlay input: the overlays' lines, then `selection`'s on
-/// top.
-pub fn compose<M>(frame: &FrameOverlay<M>, selection: &OverlayInput) -> OverlayInput {
-    let mut lines = frame.out.lines.clone();
-    lines.extend(&selection.lines);
-    OverlayInput { lines, see_through: frame.see_through, ..OverlayInput::default() }
+/// One kind of overlay as built, kept until what it shows changes.
+#[derive(Debug, Clone)]
+pub struct KeptOverlay {
+    pub piece: OverlayPiece,
+    pub labels: Arc<[WorldLabel]>,
+    pub markers: Arc<[AnalyticSubject]>,
+}
+
+/// One frame's overlays, in drawing order.
+#[derive(Debug, Clone, Default)]
+pub struct FrameOverlay {
+    pub kept: Vec<Arc<KeptOverlay>>,
+    pub labels: bool,
+}
+
+/// The overlays' pieces, then `selection`'s; `selection`'s other fields as they
+/// are.
+pub fn compose(frame: &FrameOverlay, selection: &OverlayInput) -> OverlayInput {
+    let filled = frame.kept.iter().map(|kept| &kept.piece).filter(|piece| !piece.lines.is_empty());
+    OverlayInput { pieces: filled.chain(&selection.pieces).cloned().collect(), ..selection.clone() }
 }
 
 // ---------------------------------------------------------------------------
@@ -112,8 +125,6 @@ pub fn compose<M>(frame: &FrameOverlay<M>, selection: &OverlayInput) -> OverlayI
 
 /// A point marker's half size in world units, and its pick radius.
 pub const MARKER_HALF: f32 = 0.12;
-/// Segments in a circle.
-const CIRCLE_SEGMENTS: usize = 24;
 
 /// The unit direction of a yaw and pitch (radians; yaw about +z from +x,
 /// pitch up).
@@ -122,75 +133,55 @@ pub fn facing(yaw: f32, pitch: f32) -> [f32; 3] {
 }
 
 /// An octahedron about `at`.
-pub fn glyph_diamond(lines: &mut OverlayLines, at: [f32; 3], half: f32, colour: [u8; 4]) {
+pub fn glyph_diamond(lines: &mut OverlayLines, at: [f32; 3], half: f32, color: [u8; 4]) {
     let tips = [[half, 0.0, 0.0], [0.0, half, 0.0], [-half, 0.0, 0.0], [0.0, -half, 0.0]];
     let (top, bottom) = (add(at, [0.0, 0.0, half]), add(at, [0.0, 0.0, -half]));
     for k in 0..4 {
         let a = add(at, tips[k]);
         let b = add(at, tips[(k + 1) % 4]);
-        lines.line(a, b, colour);
-        lines.line(a, top, colour);
-        lines.line(a, bottom, colour);
+        lines.line(a, b, color);
+        lines.line(a, top, color);
+        lines.line(a, bottom, color);
     }
 }
 
 /// A line from `at` along `dir` (a unit vector), `length` long, with a head.
-pub fn glyph_arrow(lines: &mut OverlayLines, at: [f32; 3], dir: [f32; 3], length: f32, colour: [u8; 4]) {
+pub fn glyph_arrow(lines: &mut OverlayLines, at: [f32; 3], dir: [f32; 3], length: f32, color: [u8; 4]) {
     let Some(dir) = unit_by_reciprocal_above(dir, 1e-6) else { return };
     let tip = add(at, scale(dir, length));
-    lines.line(at, tip, colour);
+    lines.line(at, tip, color);
     let side = unit_by_reciprocal_above(cross([0.0, 0.0, 1.0], dir), 1e-6).unwrap_or([0.0, 1.0, 0.0]);
     let back = scale(dir, -length * 0.3);
-    lines.line(tip, add(tip, add(back, scale(side, length * 0.15))), colour);
-    lines.line(tip, add(tip, add(back, scale(side, -length * 0.15))), colour);
+    lines.line(tip, add(tip, add(back, scale(side, length * 0.15))), color);
+    lines.line(tip, add(tip, add(back, scale(side, -length * 0.15))), color);
 }
 
 /// A horizontal circle.
-pub fn glyph_circle(lines: &mut OverlayLines, centre: [f32; 3], radius: f32, colour: [u8; 4]) {
-    let at = |k: usize| {
-        let a = k as f32 / CIRCLE_SEGMENTS as f32 * std::f32::consts::TAU;
-        add(centre, [radius * a.cos(), radius * a.sin(), 0.0])
-    };
-    for k in 0..CIRCLE_SEGMENTS {
-        lines.line(at(k), at(k + 1), colour);
-    }
+pub fn glyph_circle(lines: &mut OverlayLines, center: [f32; 3], radius: f32, color: [u8; 4]) {
+    lines.circle(center, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], radius, color);
 }
 
-/// An upright cylinder from `centre.z + lower` to `centre.z + upper`, with
+/// An upright cylinder from `center.z + lower` to `center.z + upper`, with
 /// four side lines.
-pub fn glyph_cylinder(lines: &mut OverlayLines, centre: [f32; 3], radius: f32, lower: f32, upper: f32, colour: [u8; 4]) {
-    let (bottom, top) = (add(centre, [0.0, 0.0, lower]), add(centre, [0.0, 0.0, upper]));
-    glyph_circle(lines, bottom, radius, colour);
-    glyph_circle(lines, top, radius, colour);
+pub fn glyph_cylinder(lines: &mut OverlayLines, center: [f32; 3], radius: f32, lower: f32, upper: f32, color: [u8; 4]) {
+    let (bottom, top) = (add(center, [0.0, 0.0, lower]), add(center, [0.0, 0.0, upper]));
+    glyph_circle(lines, bottom, radius, color);
+    glyph_circle(lines, top, radius, color);
     for k in 0..4 {
         let a = k as f32 * std::f32::consts::FRAC_PI_2;
         let offset = [radius * a.cos(), radius * a.sin(), 0.0];
-        lines.line(add(bottom, offset), add(top, offset), colour);
+        lines.line(add(bottom, offset), add(top, offset), color);
     }
 }
 
 /// Three great circles.
-pub fn glyph_sphere(lines: &mut OverlayLines, centre: [f32; 3], radius: f32, colour: [u8; 4]) {
-    let at = |k: usize, plane: usize| {
-        let a = k as f32 / CIRCLE_SEGMENTS as f32 * std::f32::consts::TAU;
-        let (c, s) = (radius * a.cos(), radius * a.sin());
-        let offset = match plane {
-            0 => [c, s, 0.0],
-            1 => [c, 0.0, s],
-            _ => [0.0, c, s],
-        };
-        add(centre, offset)
-    };
-    for plane in 0..3 {
-        for k in 0..CIRCLE_SEGMENTS {
-            lines.line(at(k, plane), at(k + 1, plane), colour);
-        }
-    }
+pub fn glyph_sphere(lines: &mut OverlayLines, center: [f32; 3], radius: f32, color: [u8; 4]) {
+    lines.sphere(center, radius, color);
 }
 
 /// A closed outline through `points`, and when `height` is above zero the
 /// same outline `height` higher with an upright line at each point.
-pub fn glyph_polygon(lines: &mut OverlayLines, points: &[[f32; 3]], height: f32, colour: [u8; 4]) {
+pub fn glyph_polygon(lines: &mut OverlayLines, points: &[[f32; 3]], height: f32, color: [u8; 4]) {
     let n = points.len();
     if n < 2 {
         return;
@@ -201,14 +192,14 @@ pub fn glyph_polygon(lines: &mut OverlayLines, points: &[[f32; 3]], height: f32,
         if n == 2 && k == 1 {
             break;
         }
-        lines.line(a, b, colour);
+        lines.line(a, b, color);
         if height > 0.0 {
-            lines.line(add(a, up), add(b, up), colour);
+            lines.line(add(a, up), add(b, up), color);
         }
     }
     if height > 0.0 {
         for &p in points {
-            lines.line(p, add(p, up), colour);
+            lines.line(p, add(p, up), color);
         }
     }
 }
@@ -260,14 +251,25 @@ impl DebugMarker for TestMarker {
 mod tests {
     use super::*;
 
-    /// A frame's see-through flag reaches the overlay pass's input (the
-    /// control: off stays off).
+    /// Every piece keeps its own see-through and depth flags, the selection's
+    /// comes last, and what the selection has beside lines stays.
     #[test]
-    fn compose_carries_see_through() {
-        let frame = FrameOverlay::<TestMarker> { out: OverlayOut::default(), see_through: false, labels: true };
-        assert!(!compose(&frame, &OverlayInput::default()).see_through);
-        let on = FrameOverlay { see_through: true, ..frame };
-        assert!(compose(&on, &OverlayInput::default()).see_through, "control: the toggle's pass");
+    fn composing_keeps_each_piece_and_puts_the_selection_last() {
+        let out = |write_depth: bool| {
+            let mut out = OverlayOut::<AnalyticSubject>::default();
+            out.lines.line([0.0; 3], [1.0; 3], [255; 4]);
+            out.lines.write_depth = write_depth;
+            out
+        };
+        let kept = vec![Arc::new(out(true).keep(false)), Arc::new(OverlayOut::default().keep(true)), Arc::new(out(false).keep(true))];
+        let handles = Arc::new(out(false).lines);
+        let selection = OverlayInput { pieces: vec![out(false).keep(false).piece], on_top: Some(Arc::clone(&handles)), revision: 7, ..OverlayInput::default() };
+        let input = compose(&FrameOverlay { kept: kept.clone(), labels: true }, &selection);
+        let flags: Vec<(bool, bool)> = input.pieces.iter().map(|piece| (piece.see_through, piece.lines.write_depth)).collect();
+        assert_eq!(flags, [(false, true), (true, false), (false, false)], "the empty one is left out");
+        assert!(Arc::ptr_eq(&input.pieces[0].lines, &kept[0].piece.lines), "no line is copied");
+        assert!(input.on_top.is_some_and(|lines| Arc::ptr_eq(&lines, &handles)));
+        assert_eq!(input.revision, 7);
     }
 
     #[test]

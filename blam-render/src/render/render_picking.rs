@@ -1,85 +1,68 @@
-//! What a pick names (Ares `render/render_debug`'s object picking has no
-//! counterpart for the id buffer; a Rust module here): the kind and index a
-//! [`PickId`](crate::render::render_instance::PickId) decodes to.
+//! What is under the mouse: a ray against the drawn triangles ([`pick`]) and
+//! against shapes that are no mesh ([`pick_analytic`]), and what a pick names
+//! ([`Picked`]). No Ares counterpart.
 //!
-//! Picking: rays against the scene's triangles (no Ares counterpart).
+//! The ray meets what the view draws: the instances of its visible set, the
+//! parts chosen there, posed vertices where they stand now. A face that its
+//! material culls lets the ray through, so what is seen behind a one-sided
+//! wall is what gets picked. That is the rule of the games' own editors, whose
+//! rays take front faces only (Halo CE's mask 0x61, `0x450280`; Halo 2
+//! `0x42EA2F`; Halo 3 `0x1400616E0`). The alpha of a cutout is never read
+//! there, and it is not here: a leaf card is picked whole.
 //!
-//! A ray against the drawn triangles of the visible instances, nearest hit
-//! first, both faces (the debug frame culls nothing), moved from Baboon's
-//! `next::level::picking`. Each instance's mesh bounds, placed, reject it
-//! before its triangles are tried. The hit names the scene instance (and so
-//! its cluster or placed instance), its mesh and part, and the part's
-//! material (numbered as `LevelScene::material_base` numbers them, whatever
-//! the scene's own material list). The editor's analytic shapes (markers,
-//! volumes, AI points) and its subject pick stay in the host.
+//! The hit names the instance (and so its cluster or placed instance), its mesh
+//! and part, and the part's material.
+
+use std::collections::HashMap;
+
+use blam_sim::animations::animation_pose::{WeightRule, skin_point};
+use blam_sim::scenario::scenario_subjects::SubjectRef;
+use blam_sim::structures::structure_bsp_constants::ClusterReference;
+use blam_tags::math::floating_point_tools::half_to_f32;
+use blam_tags::math::intersections::{line_box, line_triangle, point_in_polygon};
+use blam_tags::math::matrix_math::{affine_inverse, transform_point, transform_vector};
+use blam_tags::math::real_math::{Aabb, cross, dot, minus as sub, plus as add3, scaled as scale3};
+
+use crate::rasterizer::rasterizer_states::{CullKey, PassState};
+use crate::rasterizer::rasterizer_vertex_definitions::{VertexAttribute, VertexFormat, VertexLayout, location};
+use crate::render::render_debug_commands::DebugMarker;
+use crate::render::render_instance::{DrawableTags, PartChoice};
+use crate::render::render_mesh::MeshDesc;
+use crate::render::render_structure::{InstanceOrigin, MeshOrigin};
+use crate::render::render_visibility::{VisibleLevel, VisibleSet};
+use crate::render::render_world::WorldRef;
+use crate::render::views::render_view_frame::GameView;
+use crate::render_methods::render_method_submit::{MaterialId, MaterialPasses};
 
 /// What a [`PickId`](crate::render::render_instance::PickId) names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Picked {
     Nothing,
     Instance(u32),
+    /// By `ObjectIndex`.
     Object(u32),
     /// Something an object's effect draws, by the object's `Level::objects`
-    /// index (not [`Self::Object`]'s from Halo 3 on).
+    /// index (not [`Self::Object`]'s).
     Effect(u32),
     Other(u8, u32),
 }
 
-
-use blam_tags::math::matrix_math::{max_axis_scale, transform_point};
-use blam_tags::math::real_math::Aabb;
-use blam_tags::math::real_math::{cross, dot, minus as sub, plus as add3, scaled as scale3};
-use blam_sim::scenario::scenario_subjects::SubjectRef;
-
-use crate::render::render_debug_commands::DebugMarker;
-use blam_sim::structures::structure_bsp_constants::ClusterReference;
-
-use crate::render::render_instance::DrawableTags;
-use crate::render::render_mesh::MeshDesc;
-use crate::render::render_scene::Scene;
-use crate::render::render_structure::{InstanceOrigin, LevelScene, MeshOrigin, mesh_vertex_position};
-use crate::render_methods::render_method_submit::MaterialId;
-
-/// What is under the cursor: a ray's nearest triangle (Baboon's `next::level::picking::Picked`; renamed
-/// at the merge, the id-buffer [`Picked`] above is a different type).
+/// A ray's nearest triangle.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PickHit {
-    /// The scene instance.
+    /// The instance's slot.
     pub instance: u32,
     pub origin: InstanceOrigin,
-    /// The instance's cluster, where it has one.
+    /// The instance's cluster, or where its object is.
     pub cluster: Option<ClusterReference>,
     pub mesh: MeshOrigin,
     /// The part's index in its mesh.
     pub part: u16,
     pub material: MaterialId,
     pub point: [f32; 3],
+    /// The hit triangle's posed corners in world space, in mesh winding order.
+    pub corners: [[f32; 3]; 3],
     pub distance: f32,
-}
-
-/// The distance along the unit ray `(o, d)` to triangle `t`, either face
-/// (Möller–Trumbore).
-pub fn ray_triangle(o: [f32; 3], d: [f32; 3], t: [[f32; 3]; 3]) -> Option<f32> {
-    let e1 = sub(t[1], t[0]);
-    let e2 = sub(t[2], t[0]);
-    let p = cross(d, e2);
-    let det = dot(e1, p);
-    if det.abs() < 1e-12 {
-        return None;
-    }
-    let inv = 1.0 / det;
-    let s = sub(o, t[0]);
-    let u = dot(s, p) * inv;
-    if !(0.0..=1.0).contains(&u) {
-        return None;
-    }
-    let q = cross(s, e1);
-    let v = dot(d, q) * inv;
-    if v < 0.0 || u + v > 1.0 {
-        return None;
-    }
-    let distance = dot(e2, q) * inv;
-    (distance > 0.0).then_some(distance)
 }
 
 /// Whether the unit ray `(o, d)` passes within `r` of `c`, ahead of `o`.
@@ -90,148 +73,306 @@ pub fn ray_meets_sphere(o: [f32; 3], d: [f32; 3], c: [f32; 3], r: f32) -> bool {
     closest <= r * r && (along >= 0.0 || dot(to, to) <= r * r)
 }
 
-/// The nearest drawn triangle of `visible` (scene instance indices) along
-/// the unit ray from `origin` in `direction`.
-#[cfg(any(test, feature = "test-support"))]
-pub fn pick(scene: &LevelScene, visible: &[u32], origin: [f32; 3], direction: [f32; 3]) -> Option<PickHit> {
-    pick_in(scene, &scene.scene, visible, origin, direction)
+/// How far a bound is widened, against rounding and for flat boxes.
+const SLACK: f32 = 1e-3;
+
+/// Which faces of a material are drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Faces {
+    front: bool,
+    back: bool,
 }
 
-/// `pick` over `instances`, the scene the view draws (a live patch of
-/// `scene`'s, P3-C: moved instances, appended ones); an instance past
-/// `scene`'s origins (appended by a patch) is a layer drawable named by its
-/// pick id.
-pub fn pick_in(scene: &LevelScene, instances: &Scene, visible: &[u32], origin: [f32; 3], direction: [f32; 3]) -> Option<PickHit> {
-    let mut best: Option<PickHit> = None;
-    for &i in visible {
-        let Some(instance) = instances.instances.get(i as usize) else { continue };
-        // The rig's mirrors, boxes, volumes and quads are drawn only by its
-        // own stages (a mirror keeps its original's pick id); patchy fog is
-        // a quad over the screen.
-        if instance.tags.intersects(DrawableTags::RIG.union(DrawableTags::PATCHY_FOG)) {
+impl Faces {
+    const BOTH: Self = Self { front: true, back: true };
+
+    /// A face shows when a pass that writes color does not cull it. A material
+    /// without such a pass is drawn in a way only its feature knows: both.
+    fn of(material: &dyn MaterialPasses) -> Self {
+        let mut faces = Self::default();
+        material.passes(&mut |_, _, pass| faces.add(&pass.state));
+        if faces == Self::default() { Self::BOTH } else { faces }
+    }
+
+    fn add(&mut self, pass: &PassState) {
+        if pass.write_mask.iter().all(|mask| *mask == 0) {
+            return;
+        }
+        self.front |= pass.cull != CullKey::FRONT;
+        self.back |= pass.cull != CullKey::BACK;
+    }
+
+    fn show(self, front: bool) -> bool {
+        if front { self.front } else { self.back }
+    }
+}
+
+/// The nearest drawn triangle among `visible` along the ray from `origin` in
+/// `direction`, which has length 1. Of two at one distance (a surface drawn
+/// twice) the instance with the higher slot is taken, and its first part.
+///
+/// `_view` could say more in Halo CE alone, whose walk leaves out single
+/// surfaces of a cluster. The structure is picked whole: what the walk left
+/// out is hidden behind what it did not.
+pub fn pick(world: WorldRef<'_>, visible: &VisibleLevel, _view: &GameView, origin: [f32; 3], direction: [f32; 3]) -> Option<PickHit> {
+    let mut known: HashMap<MaterialId, Faces> = HashMap::new();
+    let materials = &world.assets.materials;
+    pick_drawn(world, &visible.set, origin, direction, &mut |id| {
+        *known.entry(id).or_insert_with(|| materials.get(id.0 as usize).map_or(Faces::BOTH, |material| Faces::of(&*material.passes)))
+    })
+}
+
+/// A triangle of an instance.
+#[derive(Clone, Copy)]
+struct TriangleHit {
+    slot: u32,
+    part: u16,
+    material: MaterialId,
+    corners: [[f32; 3]; 3],
+    distance: f32,
+}
+
+/// [`pick`] with `faces` as the materials' answer.
+fn pick_drawn(
+    world: WorldRef<'_>,
+    visible: &VisibleSet,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    faces: &mut dyn FnMut(MaterialId) -> Faces,
+) -> Option<PickHit> {
+    let reached = |&(slot, _): &(u32, f32)| Some((entry_distance(world, slot, origin, direction)?, slot));
+    let mut reached: Vec<(f32, u32)> = visible.instances.iter().filter_map(reached).collect();
+    // By where the ray enters their bounds: the meshes behind the hit are never
+    // walked.
+    reached.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut best: Option<TriangleHit> = None;
+    for (from, slot) in reached {
+        if best.is_some_and(|best| best.distance < from) {
+            break;
+        }
+        let Some(hit) = nearest_triangle(world, visible, slot, origin, direction, faces) else { continue };
+        if best.is_none_or(|best| hit.distance < best.distance || (hit.distance == best.distance && hit.slot > best.slot)) {
+            best = Some(hit);
+        }
+    }
+    best.map(|hit| named(world, hit, origin, direction))
+}
+
+fn named(world: WorldRef<'_>, hit: TriangleHit, origin: [f32; 3], direction: [f32; 3]) -> PickHit {
+    let row = world.instance(hit.slot);
+    let origins = &world.assets.origins;
+    let own = row.cluster.map(|(bsp, cluster)| ClusterReference { bsp, cluster });
+    PickHit {
+        instance: hit.slot,
+        // What an edit added has no origin; its pick names it.
+        origin: origins.instances.get(hit.slot as usize).copied().unwrap_or(InstanceOrigin::Layer { layer: u16::MAX, pick: row.pick }),
+        cluster: own.or_else(|| world.object_of(hit.slot)?.cluster),
+        mesh: origins.meshes.get(row.mesh.0 as usize).copied().unwrap_or(MeshOrigin { bsp: 0, mesh: 0, layer: None }),
+        part: hit.part,
+        material: hit.material,
+        point: add3(origin, scale3(direction, hit.distance)),
+        corners: hit.corners.map(|corner| transform_point(&row.transform, corner)),
+        distance: hit.distance,
+    }
+}
+
+/// Where the ray enters the bounds of instance `slot` at the earliest. `None`:
+/// it misses them, or the instance is not picked.
+fn entry_distance(world: WorldRef<'_>, slot: u32, origin: [f32; 3], direction: [f32; 3]) -> Option<f32> {
+    let row = world.instance(slot);
+    // The rig's mirrors, boxes, volumes and quads are drawn only by its own
+    // stages; patchy fog is a quad over the screen.
+    if row.tags.intersects(DrawableTags::RIG.union(DrawableTags::PATCHY_FOG).union(DrawableTags::SHIELD)) {
+        return None;
+    }
+    let desc = &world.mesh(row.mesh).desc;
+    // A mesh drawn through a stream of instances (decorators, water's shared
+    // patch) does not hold places in the world.
+    if desc.bounds.is_empty() || desc.stream_instances().is_some() {
+        return None;
+    }
+    if pose_of(world, slot, desc).is_some() {
+        // Neither the box of the default pose nor the object's sphere is sure
+        // to hold a posed mesh; one that misses both is not near the ray.
+        let sphere = world.sphere(slot);
+        let at_rest = grown(&desc.bounds.transformed(&row.transform));
+        let near = ray_meets_sphere(origin, direction, sphere.center, sphere.radius + SLACK) || line_box(origin, direction, 0.0, &at_rest).is_some();
+        return near.then_some(0.0);
+    }
+    let (from, along) = in_space_of(&row.transform, origin, direction);
+    line_box(from, along, 0.0, &grown(&desc.bounds))
+}
+
+fn grown(bounds: &Aabb) -> Aabb {
+    Aabb { min: bounds.min.map(|axis| axis - SLACK), max: bounds.max.map(|axis| axis + SLACK) }
+}
+
+/// The ray in the space of `transform`. Distances along it stay those of the
+/// world.
+fn in_space_of(transform: &[f32; 12], origin: [f32; 3], direction: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let inverse = affine_inverse(transform);
+    (transform_point(&inverse, origin), transform_vector(&inverse, direction))
+}
+
+/// The skinning rows that move the vertices of instance `slot`. `None`: they
+/// are drawn as they are stored.
+fn pose_of<'a>(world: WorldRef<'a>, slot: u32, desc: &MeshDesc) -> Option<&'a [[f32; 4]]> {
+    if desc.nodes.is_empty() {
+        return None;
+    }
+    world.object_of(slot)?.pose.as_deref()
+}
+
+/// The nearest triangle of instance `slot` that shows its drawn face to the
+/// ray.
+fn nearest_triangle(
+    world: WorldRef<'_>,
+    visible: &VisibleSet,
+    slot: u32,
+    origin: [f32; 3],
+    direction: [f32; 3],
+    faces: &mut dyn FnMut(MaterialId) -> Faces,
+) -> Option<TriangleHit> {
+    let row = world.instance(slot);
+    let desc = &world.mesh(row.mesh).desc;
+    let rule = world.assets.game.map_or(WeightRule::Normalized, WeightRule::of);
+    let vertices = Vertices::of(desc, pose_of(world, slot, desc), rule)?;
+    let own: Option<&[u16]> = match &row.parts {
+        PartChoice::All => None,
+        PartChoice::Some(parts) => Some(&parts[..]),
+        PartChoice::None => Some(&[]),
+    };
+    // The view's choice of parts wins over the instance's own.
+    let chosen = visible.parts_of(slot).map(|parts| &parts[..]).or(own);
+    let (from, along) = in_space_of(&row.transform, origin, direction);
+    // A mirroring placement turns the winding of every triangle.
+    let [xx, xy, xz, yx, yy, yz, zx, zy, zz, ..] = row.transform;
+    let mirrored = dot([xx, xy, xz], cross([yx, yy, yz], [zx, zy, zz])) < 0.0;
+    let mut nearest: Option<TriangleHit> = None;
+    for (index, part) in (0u16..).zip(&desc.parts) {
+        if chosen.is_some_and(|chosen| !chosen.contains(&index)) {
             continue;
         }
-        // Layer drawables (objects, decals, water, decorators) are named by
-        // their layer and pick id (`InstanceOrigin::Layer`).
-        let instance_origin = scene.origins.get(i as usize).copied().unwrap_or(InstanceOrigin::Layer { layer: u16::MAX, pick: instance.pick });
-        let Some(mesh) = instances.meshes.get(instance.mesh.0 as usize) else { continue };
-        let desc = &mesh.desc;
-        // A mesh drawn through a per-instance stream (water's shared patch)
-        // holds `bc` in its vertices, not positions: not picked here.
-        if desc.stream_instances().is_some() {
-            continue;
-        }
-        if desc.bounds.is_empty() {
-            continue;
-        }
-        // A moving instance is picked where it is this frame.
-        let Some(placed) = instances.placed(i) else { continue };
-        let sphere = desc.bounds.sphere();
-        let centre = transform_point(&placed, sphere.center);
-        if !ray_meets_sphere(origin, direction, centre, sphere.radius * max_axis_scale(&placed) + 1e-3) {
-            continue;
-        }
-        for (p, part) in desc.parts.iter().enumerate() {
-            let start = part.index_start as usize;
-            let end = (start + part.index_count as usize).min(desc.indices.len());
-            // A posed instance (an animated scenery) is picked as it stands
-            // now: its vertices skinned by its material's bones.
-            let bones = instances.materials.get(part.material.0 as usize).and_then(|m| m.passes.pose(instances, i));
-            for tri in desc.indices.get(start..end).unwrap_or(&[]).as_chunks::<3>().0 {
-                let corner = |k: usize| {
-                    let at = tri[k] as usize;
-                    transform_point(&placed, bones.as_deref().map_or_else(|| mesh_vertex_position(desc, at), |b| skinned_vertex_position(desc, at, b)))
-                };
-                let Some(distance) = ray_triangle(origin, direction, [corner(0), corner(1), corner(2)]) else { continue };
-                if best.is_some_and(|b| b.distance <= distance) {
-                    continue;
-                }
-                best = Some(PickHit {
-                    instance: i,
-                    origin: instance_origin,
-                    // An object has no cluster of its own: its location
-                    // cluster from the walk's partition, once built.
-                    cluster: instance.cluster.map(|(bsp, cluster)| ClusterReference { bsp, cluster }).or_else(|| scene.walk.object_location(i)),
-                    mesh: scene.meshes.get(instance.mesh.0 as usize).copied().unwrap_or(MeshOrigin { bsp: 0, mesh: 0, layer: None }),
-                    part: p as u16,
-                    material: scene.pick_material(part.material),
-                    point: std::array::from_fn(|k| origin[k] + direction[k] * distance),
-                    distance,
-                });
+        let shown = faces(part.material);
+        for triangle in 0..part.index_count / 3 {
+            let first = part.index_start.saturating_add(triangle * 3);
+            let corner = |at: u32| vertices.position(desc.indices.get(first.checked_add(at)?)?);
+            let (Some(a), Some(b), Some(c)) = (corner(0), corner(1), corner(2)) else { break };
+            let corners = [a, b, c];
+            let Some((distance, front)) = line_triangle(from, along, corners) else { continue };
+            if distance > 0.0 && shown.show(front != mirrored) && nearest.is_none_or(|nearest| distance < nearest.distance) {
+                nearest = Some(TriangleHit { slot, part: index, material: part.material, corners, distance });
             }
         }
     }
-    best
+    nearest
 }
 
-/// Vertex `i` of `desc` skinned by `bones` (three rows a node,
-/// bind-relative): each influence's node (`BLENDINDICES0`) and weight
-/// (`BLENDWEIGHT0`), the weighted sum ÷ the weights' total, as the CE object
-/// stages' `ce_skinned_pose`; the bind position where the layout has no
-/// influences, they weigh nothing, or a node lies past `bones`.
-pub fn skinned_vertex_position(desc: &MeshDesc, i: usize, bones: &[[f32; 4]]) -> [f32; 3] {
-    let position = mesh_vertex_position(desc, i);
-    let read = |semantic: &str| -> Option<[f32; 4]> {
-        let location = blam_shade::hlsl::wgpu_layout::attribute_location(semantic)?;
-        let attribute = desc.layout.attributes.iter().find(|a| a.location == location && a.format == crate::rasterizer::rasterizer_vertex_definitions::VertexFormat::Float32x4)?;
-        let at = i * desc.layout.stride as usize + attribute.offset as usize;
-        let bytes = desc.vertices.get(at..at + 16)?;
-        Some(std::array::from_fn(|k| f32::from_le_bytes([bytes[4 * k], bytes[4 * k + 1], bytes[4 * k + 2], bytes[4 * k + 3]])))
-    };
-    let (Some(nodes), Some(weights)) = (read("BLENDINDICES0"), read("BLENDWEIGHT0")) else { return position };
-    skin_point(bones, position, nodes, weights)
+/// The vertices of a mesh as they are drawn, before the instance's transform.
+struct Vertices<'a> {
+    desc: &'a MeshDesc,
+    bytes: &'a [u8],
+    /// Where a vertex holds its position.
+    position: usize,
+    skin: Option<Skin<'a>>,
 }
 
-/// `p` skinned by `bones` through four (node, weight) influences (see
-/// [`skinned_vertex_position`]).
-pub fn skin_point(bones: &[[f32; 4]], p: [f32; 3], nodes: [f32; 4], weights: [f32; 4]) -> [f32; 3] {
-    let total: f32 = weights.iter().sum();
-    if total <= 0.0001 {
-        return p;
+struct Skin<'a> {
+    /// Three rows a node of the model.
+    rows: &'a [[f32; 4]],
+    slots: VertexAttribute,
+    weights: VertexAttribute,
+    rule: WeightRule,
+}
+
+/// The attribute of `semantic`, if `layout` has it.
+fn attribute_of(layout: &VertexLayout, semantic: &str) -> Option<VertexAttribute> {
+    let at = location(semantic);
+    layout.attributes.iter().copied().find(|attribute| attribute.location == at)
+}
+
+/// `N` floats of a vertex.
+fn floats<const N: usize>(vertex: &[u8], at: usize) -> Option<[f32; N]> {
+    let (values, _) = vertex.get(at..at + N * 4)?.as_chunks::<4>();
+    Some(std::array::from_fn(|k| f32::from_le_bytes(values[k])))
+}
+
+/// An attribute of four floats, whole or half. `None`: no layout with bones has
+/// another format.
+fn four_floats(vertex: &[u8], attribute: VertexAttribute) -> Option<[f32; 4]> {
+    let at = attribute.offset as usize;
+    if attribute.format == VertexFormat::Float16x4 {
+        let (values, _) = vertex.get(at..at + 8)?.as_chunks::<2>();
+        return Some(std::array::from_fn(|k| half_to_f32(u16::from_le_bytes(values[k]))));
     }
-    let mut sum = [0.0f32; 3];
-    for (node, weight) in nodes.into_iter().zip(weights) {
-        if weight <= 0.0 {
-            continue;
+    if attribute.format == VertexFormat::Float32x4 { floats(vertex, at) } else { None }
+}
+
+impl<'a> Vertices<'a> {
+    /// `None`: the mesh holds no places (corners of a quad on the screen,
+    /// vertices that their shader makes).
+    fn of(desc: &'a MeshDesc, pose: Option<&'a [[f32; 4]]>, rule: WeightRule) -> Option<Self> {
+        let position = attribute_of(&desc.layout, "POSITION0")?;
+        if !matches!(position.format, VertexFormat::Float32x3 | VertexFormat::Float32x4) {
+            return None;
         }
-        let base = (node.max(0.0) + 0.5) as usize * 3;
-        let Some(rows) = bones.get(base..base + 3) else { return p };
-        for (k, row) in rows.iter().enumerate() {
-            sum[k] += weight * (row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + row[3]);
-        }
+        let skin = pose.and_then(|rows| {
+            let (slots, weights) = (attribute_of(&desc.layout, "BLENDINDICES0")?, attribute_of(&desc.layout, "BLENDWEIGHT0")?);
+            Some(Skin { rows, slots, weights, rule })
+        });
+        Some(Self { desc, bytes: desc.vertices.bytes(), position: position.offset as usize, skin })
     }
-    sum.map(|v| v / total)
+
+    /// `None`: past the end.
+    fn position(&self, vertex: u32) -> Option<[f32; 3]> {
+        let stride = self.desc.layout.stride as usize;
+        let start = (vertex as usize).checked_mul(stride)?;
+        let vertex = self.bytes.get(start..start.checked_add(stride)?)?;
+        let stored = floats(vertex, self.position)?;
+        let Some(skin) = &self.skin else { return Some(stored) };
+        let (slots, weights) = (four_floats(vertex, skin.slots)?, four_floats(vertex, skin.weights)?);
+        let mut nodes = [0u16; 4];
+        for (k, (slot, weight)) in slots.into_iter().zip(weights).enumerate() {
+            let node = self.desc.nodes.get(slot as usize).copied().filter(|node| (usize::from(*node) + 1) * 3 <= skin.rows.len());
+            match node {
+                Some(node) => nodes[k] = node,
+                // The slot of vertices without weights, which follow no node.
+                None if weight > 0.0 => return Some(stored),
+                None => {}
+            }
+        }
+        Some(skin_point(skin.rows, nodes, weights, stored, skin.rule))
+    }
 }
 
 /// Two triangles at x, y in 0..1, one at z 0 in cluster 3 and one in front
 /// of it at z 2 in cluster 7, one mesh (origin BSP 0, mesh 4) whose one part
-/// is material 5: the picking tests' scene, here and in a host's.
+/// is material 5, seen from above on their front: the picking tests' world,
+/// here and in a host's.
 #[cfg(any(test, feature = "test-support"))]
-pub fn stacked_test_scene() -> LevelScene {
+pub fn stacked_test_scene() -> crate::render::render_world::RenderWorld {
     use std::sync::Arc;
-    use blam_tags::math::real_math::Aabb;
-    use blam_tags::math::matrix_math::translation;
+
     use blam_sim::visibility::visibility_collection::FadeRange;
+    use blam_tags::game::GameId;
+    use blam_tags::math::matrix_math::translation;
+
     use crate::render::render_instance::{Instance, InstanceLighting, PickId};
-    use crate::render::render_mesh::{MeshEntry, MeshId, MeshPart, PartKind};
-    use crate::rasterizer::rasterizer_vertex_definitions::VertexLayout;
-    // `VertexLayout::plain`: position, normal, lightmap texcoord.
+    use crate::render::render_layer_filter::Layer;
+    use crate::render::render_mesh::{MeshEntry, MeshId, MeshPart};
+    use crate::render::render_scene::Scene;
+    use crate::render::render_structure::SceneOrigins;
+    use crate::render::render_world::{LevelAssets, RenderWorld};
+
+    // `VertexLayout::plain`: position, normal, texture coordinate.
     let mut vertices = Vec::new();
     for [x, y] in [[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0]] {
         for value in [x, y, 0.0, 0.0, 0.0, 1.0, x, y] {
             vertices.extend_from_slice(&value.to_le_bytes());
         }
     }
-    let entry = MeshEntry {
-        desc: MeshDesc {
-            layout: VertexLayout::plain(),
-            vertices: Arc::from(vertices),
-            indices: Arc::from(vec![0u32, 1, 2]),
-            parts: vec![MeshPart { index_start: 0, index_count: 3, material: MaterialId(5), kind: PartKind::Opaque, sort: None }],
-            streams: Vec::new(),
-            bounds: Aabb { min: [0.0; 3], max: [1.0, 1.0, 0.0] },
-        },
-    };
+    let bounds = Aabb { min: [0.0; 3], max: [1.0, 1.0, 0.0] };
+    let desc = MeshDesc::new(VertexLayout::plain(), vertices, vec![0u32, 1, 2], vec![MeshPart::new(0, 3, MaterialId(5))], bounds);
     let at = |z: f32, cluster: u16| Instance {
         mesh: MeshId(0),
         transform: translation([0.0, 0.0, z]),
@@ -240,32 +381,27 @@ pub fn stacked_test_scene() -> LevelScene {
         fade: FadeRange::default(),
         cluster: Some((0, cluster)),
         tags: DrawableTags::STRUCTURE,
-        pick: PickId(0),
+        pick: PickId::NONE,
+        object: None,
+        parts: PartChoice::All,
+        layer: Layer::Structure,
     };
-    LevelScene {
-        scene: Scene { meshes: vec![entry], instances: vec![at(0.0, 3), at(2.0, 7)], ..Default::default() },
+    let scene = Scene { meshes: vec![MeshEntry { desc }], instances: vec![at(0.0, 3), at(2.0, 7)], ..Scene::default() };
+    let origins = SceneOrigins {
+        instances: vec![InstanceOrigin::Cluster { bsp: 0, cluster: 3 }, InstanceOrigin::Cluster { bsp: 0, cluster: 7 }],
         meshes: vec![MeshOrigin { bsp: 0, mesh: 4, layer: None }],
-        origins: vec![InstanceOrigin::Cluster { bsp: 0, cluster: 3 }, InstanceOrigin::Cluster { bsp: 0, cluster: 7 }],
-        material_base: Vec::new(),
-        cluster_counts: Vec::new(),
-        bucket_instances: Default::default(),
-        halo3: None,
-        reach: None,
-        halo4: None,
-        halo2: None,
-        ce: None,
-        walk: Default::default(),
-        cloth: Default::default(),
-    }
+        ..SceneOrigins::default()
+    };
+    let mut world = RenderWorld::of_scene(GameId::Halo3, scene);
+    world.assets = Arc::new(LevelAssets { origins: Arc::new(origins), ..LevelAssets::clone(&world.assets) });
+    world
 }
-
 
 // ---------------------------------------------------------------------------
 // Analytic shapes: elements that are not meshes (markers, volumes, AI points)
 
-/// The shape an element that is not a mesh is picked and boxed by (a
-/// marker, volume or AI point of the engine's subject table, P1-E's
-/// `SubjectShape`, placed in world space by whoever converts the row).
+/// The shape an element that is not a mesh is picked and boxed by (a marker,
+/// volume or AI point), placed in world space by whoever converts the row.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MarkerShape {
     /// A point, picked within `radius` (a screen-sized handle in world units).
@@ -310,24 +446,6 @@ fn analytic_ray_sphere(o: [f32; 3], d: [f32; 3], c: [f32; 3], r: f32) -> Option<
     }
 }
 
-/// The slab test of the unit ray against a box given in its own frame
-/// (`o`, `d` already in it): the entry distance, or 0 from inside.
-fn ray_local_box(o: [f32; 3], d: [f32; 3], min: [f32; 3], max: [f32; 3]) -> Option<f32> {
-    let (mut near, mut far) = (f32::NEG_INFINITY, f32::INFINITY);
-    for k in 0..3 {
-        if d[k].abs() < 1e-12 {
-            if o[k] < min[k] || o[k] > max[k] {
-                return None;
-            }
-            continue;
-        }
-        let (a, b) = ((min[k] - o[k]) / d[k], (max[k] - o[k]) / d[k]);
-        near = near.max(a.min(b));
-        far = far.min(a.max(b));
-    }
-    (near <= far && far >= 0.0).then_some(near.max(0.0))
-}
-
 /// The closest distances between the ray `(o, d)` and the segment `a..b`:
 /// `(along the ray, gap)`.
 fn ray_segment(o: [f32; 3], d: [f32; 3], a: [f32; 3], b: [f32; 3]) -> (f32, f32) {
@@ -340,20 +458,6 @@ fn ray_segment(o: [f32; 3], d: [f32; 3], a: [f32; 3], b: [f32; 3]) -> (f32, f32)
     let t = dot(sub(on_segment, o), d).max(0.0);
     let gap = sub(add3(o, scale3(d, t)), on_segment);
     (t, dot(gap, gap).sqrt())
-}
-
-/// Whether `(x, y)` lies inside the polygon's outline (even-odd).
-fn inside_outline(points: &[[f32; 3]], x: f32, y: f32) -> bool {
-    let mut inside = false;
-    let mut j = points.len().wrapping_sub(1);
-    for (i, p) in points.iter().enumerate() {
-        let q = points[j];
-        if (p[1] > y) != (q[1] > y) && x < (q[0] - p[0]) * (y - p[1]) / (q[1] - p[1]) + p[0] {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
 }
 
 impl AnalyticSubject {
@@ -386,7 +490,7 @@ impl AnalyticSubject {
                 let rel = sub(o, c);
                 let lo = [dot(rel, axes[0]), dot(rel, axes[1]), dot(rel, axes[2])];
                 let ld = [dot(d, axes[0]), dot(d, axes[1]), dot(d, axes[2])];
-                ray_local_box(lo, ld, half.map(|h| -h), *half)
+                line_box(lo, ld, 0.0, &Aabb { min: half.map(|h| -h), max: *half })
             }
             MarkerShape::Cylinder { radius, lower, upper } => {
                 let (z0, z1) = (c[2] + lower.min(*upper), c[2] + upper.max(*lower));
@@ -440,7 +544,7 @@ pub fn ray_prism(points: &[[f32; 3]], height: f32, o: [f32; 3], d: [f32; 3]) -> 
     // entry point, or where the ray crosses the base or the top).
     let base = Aabb::from_points(points.iter().copied());
     let b = base.with_point([base.max[0], base.max[1], base.max[2] + height.max(0.0)]);
-    let t = ray_local_box(o, d, b.min, b.max)?;
+    let t = line_box(o, d, 0.0, &b)?;
     let floor = points.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
     let top = floor + height.max(0.0);
     let candidates = [Some(t), (d[2].abs() > 1e-12).then(|| (floor - o[2]) / d[2]), (d[2].abs() > 1e-12).then(|| (top - o[2]) / d[2])];
@@ -450,12 +554,15 @@ pub fn ray_prism(points: &[[f32; 3]], height: f32, o: [f32; 3], d: [f32; 3]) -> 
         .filter(|&s| s >= 0.0)
         .filter(|&s| {
             let p = add3(o, scale3(d, s));
-            inside_outline(points, p[0], p[1]) && p[2] >= floor - 1e-3 && p[2] <= top + 1e-3
+            point_in_polygon([p[0], p[1]], points.iter().map(|q| [q[0], q[1]])) && p[2] >= floor - 1e-3 && p[2] <= top + 1e-3
         })
         .reduce(f32::min)
 }
 
-/// The nearest of `subjects` along the unit ray, and its distance.
+/// The nearest of `subjects` along the unit ray, and its distance; the first of
+/// equals. What stands before it is not asked: only the level's collision can
+/// hide an element, never a drawn wall, and the caller asks that (Halo CE
+/// `0x450280`, Halo 2 `0x42E986`).
 pub fn pick_analytic(subjects: &[AnalyticSubject], origin: [f32; 3], direction: [f32; 3]) -> Option<(SubjectRef, f32)> {
     subjects
         .iter()
@@ -465,7 +572,6 @@ pub fn pick_analytic(subjects: &[AnalyticSubject], origin: [f32; 3], direction: 
             _ => Some(hit),
         })
 }
-
 
 /// The debug builders' pickable shapes are these ([`DebugMarker`]).
 impl DebugMarker for AnalyticSubject {
@@ -488,88 +594,147 @@ impl DebugMarker for AnalyticSubject {
 
 #[cfg(test)]
 mod tests {
-    use blam_tags::math::matrix_math::translation;
+    use std::sync::Arc;
+
+    use blam_tags::math::matrix_math::{IDENTITY_TRANSFORM, translation};
 
     use super::*;
-    use crate::render::render_instance::{Instance, PickId};
+    use crate::rasterizer::rasterizer_vertex_definitions::attribute;
+    use crate::render::render_instance::{Instance, InstanceTable, PickId};
+    use crate::render::render_world::RenderWorld;
 
-    #[test]
-    fn a_ray_meets_a_triangle_from_either_side_and_misses_beside_it() {
-        let t = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
-        assert_eq!(ray_triangle([0.2, 0.2, 5.0], [0.0, 0.0, -1.0], t), Some(5.0));
-        assert_eq!(ray_triangle([0.2, 0.2, -2.0], [0.0, 0.0, 1.0], t), Some(2.0));
-        assert_eq!(ray_triangle([0.9, 0.9, 5.0], [0.0, 0.0, -1.0], t), None);
-        assert_eq!(ray_triangle([0.2, 0.2, 5.0], [0.0, 0.0, 1.0], t), None, "behind the origin");
+    const DOWN: [f32; 3] = [0.0, 0.0, -1.0];
+    const UP: [f32; 3] = [0.0, 0.0, 1.0];
+    const ONE_SIDED: Faces = Faces { front: true, back: false };
+
+    /// The hit among `slots`, every material with `faces`.
+    fn pick_among(world: &RenderWorld, slots: &[u32], faces: Faces, origin: [f32; 3], direction: [f32; 3]) -> Option<PickHit> {
+        let mut visible = VisibleSet::default();
+        visible.instances.extend(slots.iter().map(|slot| (*slot, 1.0)));
+        let world = WorldRef { assets: &world.assets, instances: &world.instances, objects: &world.objects };
+        pick_drawn(world, &visible, origin, direction, &mut |_| faces)
+    }
+
+    fn rows(world: &mut RenderWorld) -> &mut InstanceTable {
+        Arc::make_mut(&mut world.instances)
     }
 
     #[test]
     fn the_nearest_visible_triangle_is_named() {
-        let scene = stacked_test_scene();
-        let down = [0.0, 0.0, -1.0];
-        let hit = pick(&scene, &[0, 1], [0.25, 0.25, 10.0], down).expect("a hit");
-        assert_eq!(hit.instance, 1);
+        let world = stacked_test_scene();
+        let hit = pick_among(&world, &[0, 1], Faces::BOTH, [0.25, 0.25, 10.0], DOWN).expect("a hit");
+        assert_eq!((hit.instance, hit.part), (1, 0));
         assert_eq!(hit.cluster, Some(ClusterReference { bsp: 0, cluster: 7 }));
         assert_eq!(hit.mesh, MeshOrigin { bsp: 0, mesh: 4, layer: None });
         assert_eq!(hit.material, MaterialId(5));
+        assert_eq!(hit.corners, [[0.0, 0.0, 2.0], [1.0, 0.0, 2.0], [0.0, 1.0, 2.0]]);
         assert!((hit.distance - 8.0).abs() < 1e-5);
+        assert!((hit.point[2] - 2.0).abs() < 1e-5);
         // With the near one not visible, the far one is named instead.
-        let hidden = pick(&scene, &[0], [0.25, 0.25, 10.0], down).expect("a hit");
+        let hidden = pick_among(&world, &[0], Faces::BOTH, [0.25, 0.25, 10.0], DOWN).expect("a hit");
         assert_eq!(hidden.cluster, Some(ClusterReference { bsp: 0, cluster: 3 }));
         // Beside both, nothing.
-        assert!(pick(&scene, &[0, 1], [5.0, 5.0, 10.0], down).is_none());
+        assert!(pick_among(&world, &[0, 1], Faces::BOTH, [5.0, 5.0, 10.0], DOWN).is_none());
+        // Nor behind the ray's start.
+        assert!(pick_among(&world, &[0, 1], Faces::BOTH, [0.25, 0.25, 10.0], UP).is_none());
     }
 
-    /// A layer's drawable is named by its layer and pick id; a rig mirror
-    /// in front of it (the caster copy that keeps its original's pick id)
-    /// is passed over, as is patchy fog's screen quad. Control: the same
-    /// mirror tagged as an object is the hit.
+    /// From below, the ray goes through the back of a one-sided surface to
+    /// what stands behind it (Halo 2 `0x42EA2F`, Halo 3 `0x1400616E0`). A
+    /// mirroring placement turns its triangles over.
+    #[test]
+    fn the_back_of_a_one_sided_surface_lets_the_ray_through() {
+        let mut world = stacked_test_scene();
+        let (below, above) = ([0.4, 0.25, -10.0], [0.4, 0.25, 10.0]);
+        assert_eq!(pick_among(&world, &[0, 1], Faces::BOTH, below, UP).map(|hit| hit.instance), Some(0));
+        assert!(pick_among(&world, &[0, 1], ONE_SIDED, below, UP).is_none());
+        assert_eq!(pick_among(&world, &[0, 1], ONE_SIDED, above, DOWN).map(|hit| hit.instance), Some(1));
+        let mut mirrored = translation([1.0, 0.0, 2.0]);
+        mirrored[0] = -1.0;
+        rows(&mut world).set_transform(1, mirrored);
+        assert_eq!(pick_among(&world, &[0, 1], ONE_SIDED, below, UP).map(|hit| hit.instance), Some(1), "through the lower one");
+        assert_eq!(pick_among(&world, &[0, 1], ONE_SIDED, above, DOWN).map(|hit| hit.instance), Some(0));
+    }
+
+    #[test]
+    fn a_material_shows_the_faces_its_color_passes_do_not_cull() {
+        let pass = |cull| PassState { cull, ..PassState::opaque() };
+        let of = |passes: &[PassState]| {
+            let mut faces = Faces::default();
+            passes.iter().for_each(|pass| faces.add(pass));
+            faces
+        };
+        assert_eq!(of(&[pass(CullKey::BACK)]), ONE_SIDED);
+        assert_eq!(of(&[pass(CullKey::NONE)]), Faces::BOTH);
+        assert_eq!(of(&[pass(CullKey::BACK), pass(CullKey::FRONT)]), Faces::BOTH);
+        let depth_only = PassState { write_mask: [0; 4], ..pass(CullKey::NONE) };
+        assert_eq!(of(&[pass(CullKey::FRONT), depth_only]), Faces { front: false, back: true });
+    }
+
+    #[test]
+    fn halo2_pick_vertices_use_the_pose_and_the_remainder_weight() {
+        let layout = VertexLayout {
+            stride: 44,
+            attributes: vec![
+                attribute("POSITION0", VertexFormat::Float32x3, 0),
+                attribute("BLENDINDICES0", VertexFormat::Float32x4, 12),
+                attribute("BLENDWEIGHT0", VertexFormat::Float32x4, 28),
+            ],
+        };
+        let vertex: [f32; 11] = [1.0, 2.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0];
+        let bytes: Vec<_> = vertex.into_iter().flat_map(f32::to_le_bytes).collect();
+        let mesh = MeshDesc::new(layout, bytes, Vec::<u32>::new(), Vec::new(), Aabb::default()).with_nodes(Arc::from([1, 0]));
+        let pose = [
+            [1.0, 0.0, 0.0, 4.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let vertex = |pose: Option<&[[f32; 4]]>| Vertices::of(&mesh, pose, WeightRule::FirstIsRest).and_then(|vertices| vertices.position(0));
+        assert_eq!(vertex(Some(&pose)), Some([4.0, 2.0, 3.0]));
+        assert_eq!(vertex(None), Some([1.0, 2.0, 3.0]));
+    }
+
+    /// Of two surfaces in one place the higher slot is taken, in whatever order
+    /// the walk reached them; a part that does not show is not there.
+    #[test]
+    fn a_tie_goes_to_the_higher_slot_and_hidden_parts_are_passed() {
+        let mut world = stacked_test_scene();
+        rows(&mut world).set_transform(1, IDENTITY_TRANSFORM);
+        let above = [0.25, 0.25, 10.0];
+        for slots in [[0, 1], [1, 0]] {
+            assert_eq!(pick_among(&world, &slots, Faces::BOTH, above, DOWN).map(|hit| hit.instance), Some(1));
+        }
+        rows(&mut world).set_parts(1, PartChoice::None);
+        assert_eq!(pick_among(&world, &[0, 1], Faces::BOTH, above, DOWN).map(|hit| hit.instance), Some(0));
+    }
+
+    /// A layer's drawable is named by its layer and pick id; a rig mirror in
+    /// front of it is passed over, as is patchy fog's screen quad. Control:
+    /// the same mirror tagged as an object is the hit.
     #[test]
     fn layer_drawables_are_named_and_the_rigs_are_passed_over() {
-        let mut scene = stacked_test_scene();
-        let layer_instance = |z: f32, tags: DrawableTags, pick: PickId| Instance {
-            transform: translation([0.0, 0.0, z]),
-            tags,
-            pick,
-            ..scene.scene.instances[0].clone()
-        };
-        let object = PickId::object(9);
+        let mut world = stacked_test_scene();
+        let pick = PickId::object(9);
         let extra = [
-            layer_instance(4.0, DrawableTags::OBJECT, object),
-            layer_instance(6.0, DrawableTags::SHADOW_CASTER, object),
-            layer_instance(7.0, DrawableTags::PATCHY_FOG.union(DrawableTags::SKY), PickId::new(6, 0)),
+            (4.0, DrawableTags::OBJECT, pick),
+            (6.0, DrawableTags::SHADOW_CASTER, pick),
+            (7.0, DrawableTags::PATCHY_FOG.union(DrawableTags::SKY), PickId::new(6, 0)),
+            (8.0, DrawableTags::SHIELD, PickId::NONE),
         ];
-        for (k, instance) in extra.into_iter().enumerate() {
-            scene.scene.instances.push(instance);
-            scene.origins.push(InstanceOrigin::Layer { layer: k as u16, pick: scene.scene.instances.last().unwrap().pick });
+        for (z, tags, pick) in extra {
+            let row = Instance { transform: translation([0.0, 0.0, z]), tags, pick, cluster: None, ..world.instances.get(0).clone() };
+            rows(&mut world).push(row, &[]);
         }
-        let down = [0.0, 0.0, -1.0];
-        let hit = pick(&scene, &[0, 1, 2, 3, 4], [0.25, 0.25, 10.0], down).expect("a hit");
-        assert_eq!(hit.instance, 2, "the object, not the mirror above it nor the fog");
-        assert_eq!(hit.origin, InstanceOrigin::Layer { layer: 0, pick: object });
-        scene.scene.instances[3].tags = DrawableTags::OBJECT;
-        let hit = pick(&scene, &[0, 1, 2, 3, 4], [0.25, 0.25, 10.0], down).expect("a hit");
+        let all = [0, 1, 2, 3, 4, 5];
+        let hit = pick_among(&world, &all, Faces::BOTH, [0.25, 0.25, 10.0], DOWN).expect("a hit");
+        assert_eq!((hit.instance, hit.cluster), (2, None), "the object, not the mirror above it nor the fog");
+        assert_eq!(hit.origin, InstanceOrigin::Layer { layer: u16::MAX, pick });
+        let mirror = Instance { tags: DrawableTags::OBJECT, ..world.instances.get(3).clone() };
+        rows(&mut world).replace(3, mirror);
+        let hit = pick_among(&world, &all, Faces::BOTH, [0.25, 0.25, 10.0], DOWN).expect("a hit");
         assert_eq!(hit.instance, 3, "control: an object there is the hit");
-    }
-
-    /// An object instance is named with its location cluster once the
-    /// walk's partition is built; before, it has none (control).
-    #[test]
-    fn a_picked_object_names_its_location_cluster() {
-        use blam_sim::structures::cluster_partitions::ObjectPartition;
-        use crate::render::render_visibility::LevelWalk;
-        let mut scene = stacked_test_scene();
-        scene.scene.instances[1].cluster = None;
-        scene.scene.instances[1].tags = DrawableTags::OBJECT;
-        let down = [0.0, 0.0, -1.0];
-        let before = pick(&scene, &[0, 1], [0.25, 0.25, 10.0], down).expect("a hit");
-        assert_eq!((before.instance, before.cluster), (1, None));
-        let mut partition = ObjectPartition::default();
-        partition.location.insert(1, ClusterReference { bsp: 0, cluster: 11 });
-        scene.walk = LevelWalk::with_objects(None, partition);
-        let after = pick(&scene, &[0, 1], [0.25, 0.25, 10.0], down).expect("a hit");
-        assert_eq!(after.cluster, Some(ClusterReference { bsp: 0, cluster: 11 }));
-        // A structure instance keeps its own cluster.
-        let below = pick(&scene, &[0], [0.25, 0.25, 10.0], down).expect("a hit");
-        assert_eq!(below.cluster, Some(ClusterReference { bsp: 0, cluster: 3 }));
     }
 }
