@@ -379,6 +379,31 @@ fn construct_meters_down_from_its_initial_exposure() {
 }
 
 #[test]
+fn reach_forge_shore_keeps_its_lighting_across_headings() {
+    let game = GameId::HaloReach;
+    let scenario = r"levels\multi\forge_halo\forge_halo";
+    let Some(mut shot) = WorldShot::level(game, scenario, None) else { return };
+    for yaw in [-1.35, -1.85, -2.35] {
+        let input = shot.input(view_at(game, [-0.92, 42.45, 15.74], yaw, -0.48, [640, 400]));
+        let picture = draw(&mut shot, &input, scenario);
+        // The shoreline and cliff occupy over half the frame. Losing the
+        // deferred attachments leaves almost all of that area near black.
+        let black = picture.ldr.chunks_exact(4).filter(|p| p[..3].iter().all(|&c| c < 25)).count();
+        assert!(black < 640 * 400 / 5, "Forge shoreline at yaw {yaw}: {black} near-black pixels");
+    }
+}
+
+#[test]
+fn reach_m10_scorch_decals_do_not_burn_out_the_courtyard() {
+    let game = GameId::HaloReach;
+    let Some(mut shot) = WorldShot::level(game, M10, None) else { return };
+    let input = shot.input(view_at(game, [72.02, 44.45, -4.98], -2.23, -0.52, [640, 400]));
+    let picture = draw(&mut shot, &input, M10);
+    let white = picture.ldr.chunks_exact(4).filter(|p| p[..3].iter().all(|&c| c > 245)).count();
+    assert!(white < 640 * 400 / 50, "m10 scorch decals: {white} clipped pixels");
+}
+
+#[test]
 fn m10_decorators_under_the_floor_leave_the_decal_whole() {
     use crate::rasterizer::rasterizer_states::PassState;
     use crate::render::render_stages::StageKind;

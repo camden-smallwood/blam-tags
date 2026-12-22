@@ -11,7 +11,7 @@ use super::{
     ExposureForm, FogRule, GameMeshes, LIT, LodBiasRule, MARKING_STENCIL_REFERENCE, MeshLayout, RGB, RGBA, SINGLE_PASS, SINGLE_PASS_FAR, SamplerSlots,
     ShaderEntry, StateRule, Z_PREPASS, alpha_tested, always, blend_state, camouflage, clusters_and_instances, decal_bias, early_decal, finished_method,
     for_a_light, is_blended, is_opaque, is_painted, is_probe_lit, joined, late_decal, lit, modulates_specular, over, part_decal, point,
-    scenario_decal_state, see_through, solid, solid_with_holes, surface,
+    scenario_decal_state, see_through, solid, solid_with_holes, specular_multiplier, surface,
 };
 use crate::rasterizer::rasterizer_states::{BlendKey, CullKey, PassState};
 use crate::rasterizer::rasterizer_stencil_modes::StencilMode;
@@ -228,11 +228,18 @@ fn see_through_ambient(case: &EntryCase<'_>) -> bool {
 /// Scenario decals, in the same passes as Halo 3's
 /// ([`HALO3_DECAL`](super::HALO3_DECAL)).
 pub static REACH_DECAL: &[EntrySpec] = &[
-    level(DECAL_ALBEDO_ENTRY, point("default"), specular_decal, StateRule::DecalSpecular { object: false }),
+    level(DECAL_ALBEDO_ENTRY, point("default"), writes_scenario_decal_specular, StateRule::DecalSpecular { object: false }),
     level(DECAL_ALBEDO_ENTRY, point("default"), before_the_lights, StateRule::Decal { object: false }),
     level(DECAL_BUMP_ENTRY, point("default"), bump_decal, StateRule::DecalBump),
     level(DECAL_LIT_ENTRY, point("default"), after_the_lights, StateRule::DecalLit { object: false }),
 ];
+
+fn writes_scenario_decal_specular(case: &EntryCase<'_>) -> bool {
+    // Reach MCC's c_decal::render_core (0x18022CFB8) writes RGB alone when
+    // the packed specular multiplier is 0xFF000000. That includes m10's
+    // multiply scorch decals even though they select the modulate option.
+    specular_decal(case) && specular_multiplier(case.form)[0] != 1.0
+}
 
 /// Water (M 0x140811200): opaque, with what is behind it from a copy of the
 /// picture. The two blended entries for a view without that copy, `albedo` and
