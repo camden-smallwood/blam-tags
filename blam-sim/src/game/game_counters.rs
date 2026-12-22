@@ -1,7 +1,7 @@
 //! Per-thread counts of the preview's per-frame work, for the frame-cost
 //! harness (Baboon's `harness::frame_cost`): how often a frame asks a function's value,
 //! works out what each feature shows, looks up a child system's parent track
-//! or a particle's lifespan, finds an IK effector, or lays a pose edit over
+//! or a particle's lifespan, or lays a pose edit over
 //! the skeleton. Test builds only; each site adds one with [`bump`]. Per
 //! thread, so tests on other threads do not disturb a count.
 
@@ -17,22 +17,16 @@ thread_local! {
     pub static PARTICLE_CHILD_LOOKUPS: Cell<u64> = const { Cell::new(0) };
     /// The entries those searches went through: a track or a live particle each.
     pub static PARTICLE_CHILD_SCANNED: Cell<u64> = const { Cell::new(0) };
-    /// IK effector lookups (Reach's `effector_index`).
-    pub static IK_EFFECTOR_LOOKUPS: Cell<u64> = const { Cell::new(0) };
-    /// Of those, the ones the skeleton index missed, which scan the nodes by name.
-    pub static IK_EFFECTOR_SCANS: Cell<u64> = const { Cell::new(0) };
     /// `pose::apply` calls.
     pub static POSE_APPLY_CALLS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Every counter, by the column name the harness writes it under.
-pub const ALL: [(&str, &LocalKey<Cell<u64>>); 7] = [
+pub const ALL: [(&str, &LocalKey<Cell<u64>>); 5] = [
     ("function_value_evals", &FUNCTION_VALUE_EVALS),
     ("feature_shown_calls", &FEATURE_SHOWN_CALLS),
     ("particle_child_lookups", &PARTICLE_CHILD_LOOKUPS),
     ("particle_child_scanned", &PARTICLE_CHILD_SCANNED),
-    ("ik_effector_lookups", &IK_EFFECTOR_LOOKUPS),
-    ("ik_effector_scans", &IK_EFFECTOR_SCANS),
     ("pose_apply_calls", &POSE_APPLY_CALLS),
 ];
 
@@ -47,12 +41,12 @@ pub fn add(counter: &'static LocalKey<Cell<u64>>, count: u64) {
 }
 
 /// Every counter's value now, in [`ALL`]'s order.
-pub fn snapshot() -> [u64; 7] {
+pub fn snapshot() -> [u64; ALL.len()] {
     ALL.map(|(_, counter)| counter.with(Cell::get))
 }
 
 /// What each counter gained since `before`.
-pub fn since(before: [u64; 7]) -> [u64; 7] {
+pub fn since(before: [u64; ALL.len()]) -> [u64; ALL.len()] {
     let now = snapshot();
     std::array::from_fn(|at| now[at] - before[at])
 }
@@ -71,6 +65,6 @@ fn a_count_is_this_threads_alone() {
         });
     });
     let gained = since(before);
-    assert_eq!(gained[6], 1, "the other thread's bump stays there");
+    assert_eq!(gained[4], 1, "the other thread's bump stays there");
     assert_eq!(gained[0], 0);
 }
