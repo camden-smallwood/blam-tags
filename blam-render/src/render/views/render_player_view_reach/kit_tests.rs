@@ -35,7 +35,7 @@ use crate::render::render_picking::Picked;
 use crate::render::render_stages::{DrawStage, StageKind};
 use crate::render::render_structure::{InstanceOrigin, starting_camera};
 use crate::render::render_world::RenderWorld;
-use crate::render::views::render_view_frame::{OwnerId, ViewFrame, ViewId, ViewInput, ViewState};
+use crate::render::views::render_view_frame::{GameView, OwnerId, ViewFrame, ViewId, ViewInput, ViewState};
 use crate::render_methods::gen3_entries::{ALBEDO, LIT, SINGLE_PASS};
 use crate::render_methods::render_method_submit::VertexKind;
 
@@ -383,10 +383,18 @@ fn the_direction_map_keeps_its_visibility() {
 fn blended_parts_take_the_fog() {
     let Some(mut shot) = forge_halo() else { return };
     let pose = [-140.58, -196.87, 37.51, 0.95, 0.2];
-    let mut fogged = without(&shot, pose, FORGE, Layer::Particles);
+    let fogged = without(&shot, pose, FORGE, Layer::Particles);
     let foggy = draw(&mut shot, &fogged);
-    fogged.layers = fogged.layers.without(Layer::Fog);
-    let bare = draw(&mut shot, &fogged);
+    // Disable only the material fog switch after exposure and screen fog
+    // have been prepared. Hiding the whole fog layer also changes the
+    // opaque background visible through clouds marked "don't fog me".
+    let bare = shot.draw_changed(&fogged, |frame| {
+        let GameView::Reach(reach) = &mut frame.game else { panic!("expected Reach") };
+        assert!(reach.fog.fog.enabled);
+        reach.fog.fog.enabled = false;
+    });
+    assert!(bare.stats.errors.is_empty(), "{:?}", bare.stats);
+    assert!(!draws(&bare.frame, StageId::ScreenFog).is_empty());
     let area = whole(&bare);
     let dark: Vec<_> = pixels(&foggy, area)
         .into_iter()
@@ -448,10 +456,12 @@ fn kiva_trim_keeps_its_bias_through_the_structure_load() {
 /// their own, before everything else.
 #[test]
 fn spray_draws_over_the_sky() {
-    let Some(mut shot) = m10(None) else { return };
-    shot.advance_to(3.0);
     for pose in [[213.89, 113.36, 2.40, 1.8091, 0.6802], [209.03, 126.45, 15.74, 1.9317, 0.6648]] {
+        // Particle creation depends on the eye at each simulation step.
+        let Some(mut shot) = m10(None) else { return };
         let (shown, bare) = (input(&shot, pose, FORGE), without(&shot, pose, FORGE, Layer::Particles));
+        shot.frame(&shown);
+        shot.advance_to(3.0);
         let frame = shot.frame(&shown);
         let ids: Vec<_> = frame.stages.stages.iter().map(|stage| stage.id).collect();
         let place = |id| ids.iter().position(|seen| *seen == id);
@@ -463,6 +473,19 @@ fn spray_draws_over_the_sky() {
         let upper = [0, 0, FORGE[0] as usize, FORGE[1] as usize / 2];
         let spray = pixels(&with, upper).into_iter().zip(pixels(&bare, upper)).filter(|(a, b)| brightness(*a).abs_diff(brightness(*b)) > 24).count();
         assert!(spray > 100, "{pose:?}: {spray} pixels of spray");
+        // The lip can fall below the midpoint. Check the entire silhouette
+        // against the distant sky separately from spray over nearby rocks.
+        let [z0, z1, w0, w1] = shown.view.depth_to_distance();
+        let mut over_sky = 0;
+        let mut over_rock = 0;
+        for ((a, b), &depth) in with.ldr.as_chunks::<4>().0.iter().zip(bare.ldr.as_chunks::<4>().0).zip(&bare.depth) {
+            let value = |p: &[u8; 4]| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]);
+            if value(a).abs_diff(value(b)) <= 24 { continue; }
+            let distance = (z0 + z1 * depth) / (w0 + w1 * depth);
+            over_sky += usize::from(distance > 2000.0);
+            over_rock += usize::from(distance < 50.0);
+        }
+        assert!(over_sky > 1000 && over_rock > 1000, "{pose:?}: {over_sky} over sky, {over_rock} over rock");
     }
 }
 
