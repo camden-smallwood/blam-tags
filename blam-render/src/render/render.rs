@@ -24,7 +24,7 @@ use crate::main::load_pool::{LoadPool, panic_detail};
 use crate::rasterizer::rasterizer_dynamic_buffer::UploadRing;
 use crate::rasterizer::rasterizer_errors::{CreateError, create};
 use crate::rasterizer::rasterizer_render_targets::hdr_target_format;
-use crate::rasterizer::rasterizer_states::PipelineLayoutKey;
+use crate::rasterizer::rasterizer_states::{PipelineLayoutKey, PipelineState};
 use crate::rasterizer::{Gpu, GpuTexture, PassState, PipelineKey, StencilKey, TargetSetId};
 use crate::render::render_frame_graph::{
     CompiledFrame, FrameGraph, FrameOutputs, GraphCaps, GraphError, Node, PhysicalTarget, PlannedReads, texture_bytes,
@@ -802,7 +802,7 @@ struct Warming {
 
 struct WarmWork {
     /// Parts of the draw plan, those not asked for yet first.
-    pieces: VecDeque<FramePlan>,
+    pieces: VecDeque<(FramePlan, Vec<PipelineKey>)>,
     /// Stages without meshes, by index.
     screens: Vec<u16>,
     images: Vec<(MaterialTexture, TextureKind)>,
@@ -868,7 +868,7 @@ const PIECE: usize = 256;
 /// The draws of a plan in pieces that are plans of their own, one draw for
 /// each set of things to bind: the hundredth copy of a rock needs nothing the
 /// first did not.
-fn pieces_of(plan: FramePlan, stages: &[StageDesc]) -> VecDeque<FramePlan> {
+fn pieces_of(plan: FramePlan, stages: &[StageDesc]) -> VecDeque<(FramePlan, Vec<PipelineKey>)> {
     let FramePlan { stages: planned, instances, indices } = plan;
     let count = planned.len();
     let empty = || FramePlan { stages: (0..count).map(|_| PlannedStage::default()).collect(), instances: Vec::new(), indices: Vec::new() };
@@ -894,13 +894,13 @@ fn pieces_of(plan: FramePlan, stages: &[StageDesc]) -> VecDeque<FramePlan> {
             piece.stages[index].draws.push(draw);
             held += 1;
             if held == PIECE {
-                pieces.push_back(std::mem::replace(&mut piece, empty()));
+                pieces.push_back((std::mem::replace(&mut piece, empty()), Vec::new()));
                 held = 0;
             }
         }
     }
     if held > 0 {
-        pieces.push_back(piece);
+        pieces.push_back((piece, Vec::new()));
     }
     pieces
 }
@@ -966,10 +966,23 @@ impl WarmWork {
             if full || started.elapsed() >= budget {
                 break;
             }
-            let Some(piece) = self.pieces.pop_front() else { break };
+            let Some((piece, mut links)) = self.pieces.pop_front() else { break };
+            // Every draw in this piece has already asked for its resources.
+            // While only pipelines remain, avoid rebuilding hundreds of
+            // bindings each repaint. A lost cache entry needs a fresh request.
+            while let Some(key) = links.last() {
+                if matches!(cx.caches.pipelines.peek(key), Some(PipelineState::Pending)) {
+                    break;
+                }
+                links.pop();
+            }
+            if !links.is_empty() {
+                self.pieces.push_back((piece, links));
+                continue;
+            }
             match self.draws.prepare(&prepare, &piece, &mut self.uploads, cx.caches) {
                 Ok(prepared) if prepared.pending == Pending::default() => {}
-                Ok(_) => self.pieces.push_back(piece),
+                Ok(prepared) => self.pieces.push_back((piece, prepared.waiting_links)),
                 Err(CreateError::Invalid(_)) => {}
                 Err(CreateError::OutOfMemory) => full = true,
             }

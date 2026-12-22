@@ -130,6 +130,8 @@ pub(crate) struct PreparedDraws {
     /// for those that are left out.
     pub stages: Vec<Vec<PreparedDraw>>,
     pub pending: Pending,
+    /// Only for warm-up: retry the piece once its outstanding links finish.
+    pub waiting_links: Vec<PipelineKey>,
     pub waiting_stage: Option<(crate::render::render_frame_ids::StageId, &'static str)>,
     pub blocks_written: u32,
     pub blocks_kept: u32,
@@ -2060,7 +2062,12 @@ impl DrawStore {
             }
         }
         let pending = binder.pending;
-        Ok(PreparedDraws { stages, pending, waiting_stage, blocks_written, blocks_kept, problems: problems.0 })
+        let waiting_links = if warms && pending.textures == 0 && pending.meshes == 0 {
+            binder.waiting_pipelines.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        Ok(PreparedDraws { stages, pending, waiting_links, waiting_stage, blocks_written, blocks_kept, problems: problems.0 })
     }
 }
 
