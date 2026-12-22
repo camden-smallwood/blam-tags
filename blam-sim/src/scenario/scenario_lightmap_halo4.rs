@@ -7,24 +7,25 @@
 //! `0x83ABA930`, M `0x14088ECB0`; `select_mesh_entry_point_for_pass`, M
 //! `0x1408CE100`), and the texel decodes the geometry sampler reads
 //! (`scenario_lightmap_point_sample`, X `0x82AFB328`; the per-vertex decode
-//! of `include\lighting\vmf.fxh`). Package H4-A. Sources: 1-h4 §2.4, §3.
+//! of `include\lighting\vmf.fxh`). Sources: 1-h4 §2.4, §3.
 
 // Terms are indexed as the engine's loops index them.
 #![allow(clippy::needless_range_loop)]
 
 use blam_tags::game::GameId;
+use blam_tags::math::floating_point_tools::half_to_f32;
+use blam_tags::render_geometry::VertexRange;
+use blam_tags_definitions::runtime::TagReference;
 
 use crate::geometry::geometry_sampling::StoredTexels;
 use crate::geometry::lightprobe_definitions::StoredProbe;
-use blam_tags::math::floating_point_tools::half_to_f32;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap::{HALO4_TEXTURES, LightmapBsp, LightmapKind};
-use crate::structures::structures::StructureBspModel;
-use blam_tags_definitions::runtime::TagReference;
+use crate::structures::structures::{MeshInfo, StructureBspModel};
 
 /// A dual vMF basis as `ps_model_vmf_lighting` holds it (`s_dual_vmf_basis`,
-/// 16 floats): lobe-0 direction and `w`, lobe-0 colour and the analytic
-/// (sun) scalar, lobe-1 direction and `w`, lobe-1 colour and AO.
+/// 16 floats): lobe-0 direction and `w`, lobe-0 color and the analytic
+/// (sun) scalar, lobe-1 direction and `w`, lobe-1 color and AO.
 pub type Halo4Vmf = [[f32; 4]; 4];
 
 /// Order-3 SH, red, green, blue × 9 (the sample's +120 / +156 / +192).
@@ -53,7 +54,7 @@ pub const MINIMUM_DIRECT_UNDER_SHADOW: f32 = 0.3;
 /// The entry points of `entry_point_enum` a lit pass can select (1-h4 §2.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Halo4Entry {
-    /// 17: no kit material compiles it; the part keeps the clear colour.
+    /// 17: no kit material compiles it; the part keeps the clear color.
     VertexColorLighting,
     StaticPerPixel,
     StaticPerPixelHybridRefinement,
@@ -195,26 +196,20 @@ pub fn halo4_probe(p: &StoredProbe) -> Option<(Halo4Vmf, Sh27)> {
 /// `static_per_vertex`; a probe → AO forms or `static_probe`; else per pixel
 /// by the analytical light index and the `Lbsp` flags; a per-pixel instance
 /// without lightmap UVs, and every instance of a BSP without a valid
-/// lightmap, falls to the mesh's `lighting policy` (0 → 17, else 8).
+/// lightmap, falls to the mesh's lighting policy (vertex color → 17, else 8),
+/// which the games work out from the mesh when they load it (H4 `0x1409685E0`,
+/// H2A `0x140966D90`): the stored field is never read.
 pub fn halo4_instance_lighting(sbsp: &StructureBspModel, lightmap: Option<&LightmapBsp>, instance: usize) -> Halo4InstanceLighting {
-    let mesh_policy = || {
-        let mesh = sbsp.instances.get(instance).and_then(|i| i.mesh.or_else(|| i.definition.and_then(|d| sbsp.definitions.get(usize::from(d))?.mesh)));
-        match mesh.and_then(|m| sbsp.meshes.get(usize::from(m))).and_then(|m| m.lighting_policy) {
-            Some(1) | Some(2) => Halo4Entry::StaticProbe,
-            _ => Halo4Entry::VertexColorLighting,
-        }
+    let mesh = instance_mesh(sbsp, instance);
+    let mesh_policy = || match mesh {
+        Some(mesh) if !mesh.has_vertex_color => Halo4Entry::StaticProbe,
+        Some(_) | None => Halo4Entry::VertexColorLighting,
     };
     let none = |entry| Halo4InstanceLighting { entry, analytical_light_index: -1, pervertex_offset: 0, pervertex_block: None, probe: None, has_uvs: false };
     let Some(lm) = lightmap else { return none(mesh_policy()) };
     let Some(r) = lm.instances.get(instance) else { return none(mesh_policy()) };
     let flags = Halo4LightmapFlags::from_names(&lm.flags);
-    let has_uvs = uvs_of(lm, instance).is_some_and(|u| !u.is_empty());
-    let no_lightmap_flag = sbsp
-        .instances
-        .get(instance)
-        .and_then(|i| i.mesh.or_else(|| i.definition.and_then(|d| sbsp.definitions.get(usize::from(d))?.mesh)))
-        .and_then(|m| sbsp.meshes.get(usize::from(m)))
-        .is_some_and(|m| m.has_no_lightmap);
+    let has_uvs = uvs_of(lm, instance).is_some_and(|uvs| !uvs.is_empty());
     let mut out = Halo4InstanceLighting {
         entry: Halo4Entry::StaticPerPixel,
         analytical_light_index: r.analytical_light_index,
@@ -223,7 +218,7 @@ pub fn halo4_instance_lighting(sbsp: &StructureBspModel, lightmap: Option<&Light
         probe: None,
         has_uvs,
     };
-    if no_lightmap_flag {
+    if mesh.is_some_and(|m| m.has_no_lightmap) {
         out.entry = mesh_policy();
         return out;
     }
@@ -259,12 +254,17 @@ pub fn halo4_instance_lighting(sbsp: &StructureBspModel, lightmap: Option<&Light
     out
 }
 
-/// The lightmap UVs of instance `i` (`per_instance_lightmap_texcoords[i]`).
-pub fn uvs_of(lm: &LightmapBsp, i: usize) -> Option<&[blam_tags::math::RealPoint2d]> {
-    match lm.per_instance_uvs.get(i) {
-        Some(u) if u.block_index == i => Some(u.uvs.as_slice()),
-        _ => lm.per_instance_uvs.iter().find(|u| u.block_index == i).map(|u| u.uvs.as_slice()),
-    }
+/// The mesh an instance draws: its own, else its definition's.
+fn instance_mesh(sbsp: &StructureBspModel, instance: usize) -> Option<&MeshInfo> {
+    let instance = sbsp.instances.get(instance)?;
+    let mesh = instance.mesh.or_else(|| sbsp.definitions.get(usize::from(instance.definition?))?.mesh)?;
+    sbsp.meshes.get(usize::from(mesh))
+}
+
+/// The lightmap UVs of instance `i` (`per_instance_lightmap_texcoords[i]`),
+/// two reals a vertex.
+pub fn uvs_of(lm: &LightmapBsp, i: usize) -> Option<&VertexRange> {
+    lm.per_instance_uvs.get(i)
 }
 
 /// One BSP's bindings (1-h4 §3.3–3.4). `lightmap` is the loader's (valid
@@ -301,7 +301,7 @@ pub fn halo4_bsp_lighting(bsp: BspIndex, sbsp: &StructureBspModel, lightmap: Opt
     out
 }
 
-/// A BSP's lightmap textures as the CPU reads them: image 0 of the colour
+/// A BSP's lightmap textures as the CPU reads them: image 0 of the color
 /// (2 layers), direction (3 layers), analytic and per-vertex bitmaps.
 #[derive(Debug, Clone, Default)]
 pub struct Halo4LightmapTexels {
@@ -335,17 +335,17 @@ fn direction_w(d: [f32; 3]) -> f32 {
 /// sampler and decorators read; read in the 360 build): the texel under
 /// `uv` of each layer, point sampled.
 ///
-/// - With direction (3 layers), colour (2) and analytic (1): lobe-0
+/// - With direction (3 layers), color (2) and analytic (1): lobe-0
 ///   direction `(dir2.r, dir0.r, dir0.g)`, lobe-1 `(dir2.g, dir1.r,
 ///   dir1.g)`, each `w = √max(0, 1 − |d|²)`. The direction array is `dxn`,
 ///   read signed as the GPU reads it (BC5_SNORM, [`StoredTexels::texel_signed`]);
 ///   the 360 build's `·2 − 1` belongs to its unsigned upload, and on PC data
 ///   a remap after an unsigned decode is wrong where the block interpolates
-///   across zero; colours `colour[k].rgb ·
-///   S_k · exp(log(1/512)·colour[k].a)` (no `512/511` remap on the CPU);
+///   across zero; colors `color[k].rgb ·
+///   S_k · exp(log(1/512)·color[k].a)` (no `512/511` remap on the CPU);
 ///   `[1].w` = analytic `.r`, `[3].w` = 1.
-/// - Simplified irradiance (colour and analytic of one layer): lobe 0 =
-///   `(0, 0.1, 0)`, `w = √0.99`, colour from layer 0; lobe 1 zero.
+/// - Simplified irradiance (color and analytic of one layer): lobe 0 =
+///   `(0, 0.1, 0)`, `w = √0.99`, color from layer 0; lobe 1 zero.
 /// - Otherwise the default lighting.
 ///
 /// The global and per-BSP direct / indirect / analytic scales are at their
@@ -389,7 +389,7 @@ pub fn halo4_per_pixel_sample(t: &Halo4LightmapTexels, uv: [f32; 2]) -> Halo4Vmf
 /// The per-vertex probe of texel `index` (`sample_lightprobe_texture_565_vs`
 /// in `vmf.fxh`, decoded on the CPU `[inferred: the shader's decode]`):
 /// texel `(index % 1024, index / 1024)`; layers 0 / 1 the direct / indirect
-/// colour, 2–4 `sh1..3`; directions `(sh1.r, sh2.r, sh3.r)·2 − 1` and
+/// color, 2–4 `sh1..3`; directions `(sh1.r, sh2.r, sh3.r)·2 − 1` and
 /// `(sh1.b, sh2.b, sh3.b)·2 − 1`; intensity `exp(log(1/512)·sh3.g)` × the
 /// per-vertex scalar; sun `sh2.g`, AO `sh1.g`.
 pub fn halo4_per_vertex_sample(t: &Halo4LightmapTexels, index: i64) -> Option<Halo4Vmf> {

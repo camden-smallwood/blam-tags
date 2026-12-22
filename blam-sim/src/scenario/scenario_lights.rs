@@ -2,32 +2,26 @@
 //! shapes from the `light` definitions or the element's custom geometry,
 //! their axes, and where their projection rays land on structure), its probe
 //! points (cubemaps, their reference points, airprobes, Halo 2's SH lighting
-//! points) and its skies, read for the debug views (`blam_render::objects::lights`
-//! draws them). Orientation follows Halo 3: zero rotation points the light
-//! along `euler_basis`'s third row, its up along the second (Ares
-//! `lights.cpp:968–1039`); Halo 2 is taken to be the same **\[U\]**.
-//!
-//! The owning-tag readers ([`OwnerTags`], [`with_element`]) are shared with
-//! `sound::sound_scenery`.
-
-use std::collections::HashMap;
-use blam_tags::math::real_math::unit_by_reciprocal_over_pico;
+//! points) and its skies, for the debug views (`blam_render::objects::lights`
+//! draws them). The lights that shine are the assembly's
+//! ([`LevelLights`](crate::scenario::scenario_level_assembly::LevelLights)).
 
 use blam_tags::game::GameId;
-use blam_tags::math::{RealPoint3d, RealVector3d};
-use blam_tags::{TagFile, TagStruct};
-
-use blam_tags::math::real_math::{cross, minus as sub, plus as add, scaled as scale};
-use crate::physics::collision_bsp::CollisionTestFlags;
 use blam_tags::math::matrix_math::euler_basis;
-use crate::scenario::scenario::PlacementSource;
-use blam_tags::game::GameFamily;
-use crate::scenario::scenario_resources::resource_references;
-use crate::scenario::scenario_subjects::{
-    SubjectBlock, SubjectBlockId, SubjectElement, SubjectOrientation, SubjectRef, SubjectSource, SubjectTable,
-};
-use crate::scenario::scenario_zone_state::Level;
-use crate::tag_files::BackendTags;
+use blam_tags::math::real_math::{cross, minus as sub, plus as add, scaled as scale, unit_by_reciprocal_over_pico};
+use blam_tags::math::{RealEulerAngles3d, RealPoint3d, RealVector3d};
+use blam_tags::{TagLoadError, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
+
+use crate::effects::tag_image::TagImage;
+use crate::objects::light_definitions::LightDefinition;
+use crate::objects::lights::gel_aspect;
+use crate::physics::collision_bsp::CollisionTestFlags;
+use crate::scenario::scenario::{LightData, LightPlacement};
+use crate::scenario::scenario_layers::{Category, ScenarioLayers};
+use crate::scenario::scenario_subjects::{SubjectBlockId, SubjectElement, SubjectRef};
+use crate::scenario::scenario_zone_state::{Level, LevelError, LoadedLevel};
+use crate::tag_files::Tags;
 
 // ---------------------------------------------------------------------------
 // Data
@@ -52,7 +46,7 @@ impl LightShape {
 
     /// The bounding sphere at `position` facing `forward`: the sphere's
     /// own, or the sphere round a frustum's cutoff length
-    /// (`Halo3Light::sphere`).
+    /// (`Halo3Light::size_sphere`).
     pub fn bounding_sphere(&self, position: [f32; 3], forward: [f32; 3]) -> ([f32; 3], f32) {
         match *self {
             LightShape::Sphere { radius } => (position, radius),
@@ -90,7 +84,7 @@ pub struct LightMarker {
     /// The definition's gel bitmap.
     pub gel: Option<String>,
     /// Where the projection rays hit structure, in ray order (a frustum:
-    /// its cutoff corners, then its centre; a sphere: ±forward, ±up,
+    /// its cutoff corners, then its center; a sphere: ±forward, ±up,
     /// ±right); `None` where a ray hit nothing.
     pub projection: Vec<Option<[f32; 3]>>,
 }
@@ -137,7 +131,7 @@ impl ProbeKind {
         match self {
             ProbeKind::Cubemap => Some(SubjectBlockId::Cubemap),
             ProbeKind::Airprobe => Some(SubjectBlockId::Airprobe),
-            _ => None,
+            ProbeKind::ReferencePoint | ProbeKind::ShLightingPoint => None,
         }
     }
 }
@@ -181,150 +175,115 @@ impl LightingData {
 }
 
 // ---------------------------------------------------------------------------
-// Reading (shared with `sound::sound_scenery`)
+// Shapes
 
-/// The tags that hold the subject table's elements: the scenario (the
-/// provider's document) and each merged source, each read once.
-pub struct OwnerTags {
-    scenario: String,
-    tags: HashMap<SubjectSource, Option<TagFile>>,
+/// What Halo 2 holds a cone's angle to (`0xA51670`), degrees.
+const HALO2_CONE_DEGREES: [f32; 2] = [1.0, 120.0];
+/// The narrowest a frustum starts (Ares `lights.cpp:2247`).
+const LEAST_WIDTH: f32 = 1e-4;
+
+fn halo2_cone(angle: f32) -> f32 {
+    angle.clamp(HALO2_CONE_DEGREES[0].to_radians(), HALO2_CONE_DEGREES[1].to_radians())
 }
 
-impl OwnerTags {
-    pub fn new(scenario: &str) -> Self {
-        Self { scenario: scenario.to_owned(), tags: HashMap::new() }
-    }
-
-    /// The tag `source` names (`PlacementSource::Merged(i)` indexes
-    /// `table.merges.sources`).
-    pub fn get(&mut self, p: &BackendTags, table: &SubjectTable, source: PlacementSource) -> Option<&TagFile> {
-        let scenario = &self.scenario;
-        self.tags
-            .entry(SubjectSource::from(source))
-            .or_insert_with(|| match source {
-                PlacementSource::Scenario => p.read_tag("scenario", scenario).ok(),
-                PlacementSource::Merged(i) => table.merges.sources.get(usize::from(i)).and_then(|s| p.read_tag(&s.group, &s.path).ok()),
-            })
-            .as_ref()
-    }
-}
-
-/// The name of `row`'s first hop inside the tag `source` names: the row's
-/// own in the scenario or a child scenario, the resource's block in a
-/// resource tag.
-pub fn owner_block(table: &SubjectTable, row: &SubjectBlock, source: PlacementSource) -> Option<&'static str> {
-    match source {
-        PlacementSource::Scenario => row.block.first().copied(),
-        PlacementSource::Merged(i) => {
-            let group = &table.merges.sources.get(usize::from(i))?.group;
-            if group == "scenario" { row.block.first().copied() } else { row.resource.map(|r| r.block) }
+/// A `light` tag's own geometry and gel, for the games whose scenarios place
+/// lights. The gel's aspect is in the height already.
+fn tag_shape(tags: &Tags, tag: &TagReference) -> Result<Option<(LightShape, Option<TagImage>)>, TagLoadError> {
+    let definition = tags.runtime::<LightDefinition>(tag, &())?;
+    Ok(match &*definition {
+        LightDefinition::Halo1(_) | LightDefinition::Halo4(_) => None,
+        LightDefinition::Halo2(light) => Some(match &light.frustum {
+            Some(frustum) => {
+                let shape = LightShape::Frustum {
+                    near_width: frustum.near_width,
+                    height_scale: frustum.stretch,
+                    field_of_view: halo2_cone(frustum.half_view * 2.0),
+                    falloff: frustum.falloff,
+                    cutoff: frustum.cutoff,
+                };
+                (shape, frustum.gel.clone())
+            }
+            None => (halo2_unlit_frustum(tags, tag)?.unwrap_or(LightShape::Sphere { radius: light.radius }), None),
+        }),
+        LightDefinition::Halo3(light) => {
+            let own = &light.shape;
+            let shape = if own.frustum {
+                LightShape::Frustum {
+                    near_width: own.near_width,
+                    height_scale: own.height_scale,
+                    field_of_view: own.field_of_view,
+                    falloff: own.falloff,
+                    cutoff: own.cutoff,
+                }
+            } else {
+                LightShape::Sphere { radius: own.radius }
+            };
+            Some((shape, light.gel.clone()))
         }
-    }
-}
-
-/// Element `index` of block `block` of `root`.
-pub fn element_in<'a>(root: TagStruct<'a>, block: &str, index: u32) -> Option<TagStruct<'a>> {
-    root.field(block)?.as_block()?.element(index as usize)
-}
-
-/// Every element of block `block` of `root`.
-pub fn elements_of<'a>(root: &TagStruct<'a>, block: &str) -> Vec<TagStruct<'a>> {
-    root.field(block).and_then(|f| f.as_block()).map(|b| (0..b.len()).filter_map(|i| b.element(i)).collect()).unwrap_or_default()
-}
-
-/// Whether flags field `field` of `s` has option `name` set (markup after
-/// `#` ignored).
-pub fn has_flag(s: &TagStruct<'_>, field: &str, name: &str) -> bool {
-    s.read_flag_names(field).unwrap_or_default().iter().any(|(_, n)| n.split('#').next().is_some_and(|n| n.trim() == name))
-}
-
-/// `f` over a depth-one element's struct in the tag that owns it.
-pub fn with_element<R>(owners: &mut OwnerTags, p: &BackendTags, table: &SubjectTable, row: &SubjectBlock, e: &SubjectElement, f: impl FnOnce(TagStruct<'_>) -> R) -> Option<R> {
-    let block = owner_block(table, row, e.source)?;
-    let tag = owners.get(p, table, e.source)?;
-    element_in(tag.root(), block, e.index.own()).map(f)
-}
-
-/// A `light` tag's own geometry, by field name per family: Halo 2 `type`
-/// (sphere / orthogonal / projective / pyramid), `radius`, `near width`,
-/// `height stretch`, `field of view` (degrees), `falloff distance`, `cutoff
-/// distance`, `gel map`; Halo 3 / ODST / Reach `type` (sphere / frustum),
-/// `maximum distance` (Reach's clean name: `attenuation end distance`),
-/// `frustum near width`, `frustum height scale`, `frustum field of view`
-/// (degrees), `gel bitmap`, falloff = cutoff = maximum distance (Ares
-/// `lights.cpp:968–1039`, `games::halo3::lights::tag_geometry`).
-pub(crate) fn light_definition(family: GameFamily, root: &TagStruct<'_>) -> (LightShape, Option<String>) {
-    let real = |name: &str| root.read_real(name).unwrap_or(0.0);
-    let kind = root.field("type");
-    if matches!(family, GameFamily::Halo2) {
-        let gel = root.read_tag_ref_path("gel map").filter(|g| !g.is_empty());
-        if kind.as_ref().is_none_or(|k| k.enum_is("sphere")) {
-            return (LightShape::Sphere { radius: real("radius") }, gel);
+        LightDefinition::Reach(light) => {
+            let shape = if light.frustum {
+                LightShape::Frustum {
+                    near_width: light.near_width,
+                    height_scale: light.height_scale,
+                    field_of_view: light.field_of_view,
+                    falloff: light.start,
+                    cutoff: light.end,
+                }
+            } else {
+                LightShape::Sphere { radius: light.end }
+            };
+            Some((shape, light.gel.clone()))
         }
-        let orthogonal = kind.as_ref().is_some_and(|k| k.enum_is("orthogonal"));
-        let shape = LightShape::Frustum {
-            near_width: real("near width"),
-            height_scale: real("height stretch"),
-            field_of_view: if orthogonal { 0.0 } else { real("field of view").to_radians() },
-            falloff: real("falloff distance"),
-            cutoff: real("cutoff distance"),
-        };
-        return (shape, gel);
-    }
-    let gel = root.read_tag_ref_path("gel bitmap").filter(|g| !g.is_empty());
-    let maximum = root.read_real("maximum distance").or_else(|| root.read_real("attenuation end distance")).unwrap_or(0.0);
-    if kind.as_ref().is_some_and(|k| k.enum_is("frustum")) {
-        let shape = LightShape::Frustum {
-            near_width: real("frustum near width"),
-            height_scale: root.read_real("frustum height scale").unwrap_or(1.0),
-            field_of_view: real("frustum field of view").to_radians(),
-            falloff: maximum,
-            cutoff: maximum,
-        };
-        return (shape, gel);
-    }
-    (LightShape::Sphere { radius: maximum }, gel)
-}
-
-/// The element's `light data` geometry when its `custom geometry` flag is
-/// set (Halo 2, 3, ODST and Reach share the struct): `type`, `width`,
-/// `height scale`, `field of view` (an angle: radians), `falloff distance`,
-/// `cutoff distance`; a sphere's radius is the cutoff
-/// (`games::halo3::lights`).
-pub(crate) fn custom_geometry(element: &TagStruct<'_>) -> Option<LightShape> {
-    let data = element.descend("light data")?;
-    if !has_flag(&data, "flags", "custom geometry") {
-        return None;
-    }
-    let real = |name: &str| data.read_real(name).unwrap_or(0.0);
-    let kind = data.field("type");
-    let cutoff = real("cutoff distance");
-    if kind.as_ref().is_none_or(|k| k.enum_is("sphere")) {
-        return Some(LightShape::Sphere { radius: cutoff });
-    }
-    Some(LightShape::Frustum {
-        near_width: real("width").max(1e-4),
-        height_scale: data.read_real("height scale").unwrap_or(1.0),
-        field_of_view: if kind.as_ref().is_some_and(|k| k.enum_is("orthogonal")) { 0.0 } else { real("field of view") },
-        falloff: real("falloff distance"),
-        cutoff,
     })
 }
 
-/// Forward and up of an element's orientation (Halo 3's light convention:
-/// `euler_basis` rows 2 and 1, `games::halo3::lights`).
-fn light_axes(orientation: &SubjectOrientation) -> ([f32; 3], [f32; 3]) {
-    match orientation {
-        SubjectOrientation::Euler(angles) => {
-            let [_, left, up] = euler_basis(*angles);
-            (up, left)
-        }
-        SubjectOrientation::Basis { forward, up } => {
-            let f = forward.to_array();
-            (f, up.as_ref().map_or_else(|| any_perpendicular(f), |u| u.to_array()))
-        }
-        _ => ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+/// The outline of a Halo 2 light whose type is a frustum and whose definition
+/// has none, because it lights nothing that way: `orthogonal`, a parallel
+/// beam, or one with a spherical falloff. `None`: a sphere.
+fn halo2_unlit_frustum(tags: &Tags, tag: &TagReference) -> Result<Option<LightShape>, TagLoadError> {
+    let light = tags.tag(tag)?;
+    let root = light.root();
+    let is = |option: &str| root.field("type").is_some_and(|kind| kind.enum_is(option));
+    let orthogonal = is("orthogonal");
+    if !orthogonal && !is("projective") && !is("pyramid") {
+        return Ok(None);
     }
+    Ok(Some(LightShape::Frustum {
+        // A pyramid's near end is a point (`0x9F6640`).
+        near_width: if is("pyramid") { 0.0 } else { root.real("near width") },
+        height_scale: root.real("height stretch"),
+        field_of_view: if orthogonal { 0.0 } else { halo2_cone(root.real("field of view").to_radians()) },
+        falloff: root.real("falloff distance"),
+        cutoff: root.real("cutoff distance"),
+    }))
+}
+
+/// The shape a placement's `custom geometry` gives, taken whole in place of
+/// the tag's (Halo 2 `0x8EB100`, Halo 3 `0x1409668E0`); a sphere's radius is
+/// the cutoff. The tag's gel still stretches it (Halo 2 `0x9F3C98`, Halo 3
+/// `0x140964730`).
+fn custom_shape(game: GameId, data: &LightData, gel: Option<&TagImage>, tags: &Tags) -> LightShape {
+    if !data.frustum {
+        return LightShape::Sphere { radius: data.cutoff_distance };
+    }
+    // 0 is 1, as in `LightShape::frustum_size`.
+    let stretch = if data.height_scale == 0.0 { 1.0 } else { data.height_scale };
+    LightShape::Frustum {
+        near_width: data.width.max(LEAST_WIDTH),
+        height_scale: stretch * gel.map_or(1.0, |gel| gel_aspect(tags, gel)),
+        field_of_view: if game == GameId::Halo2 { halo2_cone(data.field_of_view) } else { data.field_of_view },
+        falloff: data.falloff_distance,
+        cutoff: data.cutoff_distance,
+    }
+}
+
+/// Which way a placed light points and its up: the third and the second row of
+/// its rotation, all three angles counted, so that one without a turn points
+/// along +Z with its up along +Y (Halo 2 `0x9F6E20`, Halo 3
+/// `light_new_from_scenario`, Ares `lights.cpp:968`).
+fn light_axes(rotation: RealEulerAngles3d) -> ([f32; 3], [f32; 3]) {
+    let [_, left, up] = euler_basis(rotation);
+    (up, left)
 }
 
 /// The ends of a light's projection rays.
@@ -348,100 +307,79 @@ pub fn projection_targets(light: &LightMarker) -> Vec<[f32; 3]> {
 /// `itab = {0, 1, 3, 2}`).
 pub fn frustum_quad(light: &LightMarker, shape: &LightShape, distance: f32) -> [[f32; 3]; 4] {
     let (w, h) = shape.frustum_size(distance).unwrap_or((0.0, 0.0));
-    let centre = add(light.position, scale(light.forward, distance));
+    let center = add(light.position, scale(light.forward, distance));
     let right = light.right();
     let up = light.up;
-    [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(dx, dy)| add(add(centre, scale(right, dx * w)), scale(up, dy * h)))
+    [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(dx, dy)| add(add(center, scale(right, dx * w)), scale(up, dy * h)))
 }
 
-/// Every lighting marker of the level: the subject table's light volumes,
-/// cubemaps and airprobes (merged), the cubemaps' reference points, Halo
-/// 2's SH lighting points (the structure lighting resource the scenario
-/// names, else its inline block: the resource wins, as the engine merges),
-/// and the skies. Reads the light definitions and the owning tags through
-/// `p`; the projection rays go against `level`'s collision.
-pub fn read_lighting(level: &Level, table: &SubjectTable, p: &BackendTags) -> LightingData {
-    let game = table.game;
-    let family = game.family();
+// ---------------------------------------------------------------------------
+// The level's markers
+
+/// Every lighting marker of the level: its light volumes, cubemaps and
+/// airprobes with the rows they are edited by, the cubemaps' reference points,
+/// Halo 2's SH lighting points, and the skies. Reads the light definitions;
+/// the projection rays go against the level's collision. For a worker.
+pub fn level_lighting(level: &LoadedLevel, tags: &Tags) -> LightingData {
+    let level: &Level = &level.level;
+    let scenario = &level.scenario;
     let mut out = LightingData::default();
-    let mut owners = OwnerTags::new(&level.scenario.path);
-    let mut definitions: HashMap<String, Option<(LightShape, Option<String>)>> = HashMap::new();
 
-    if let Some(block) = table.block(SubjectBlockId::LightVolume) {
-        let row = block.row;
-        for e in &block.elements {
-            let (forward, up) = light_axes(&e.orientation);
-            let definition = e.definition.as_ref();
-            let read = match definition {
-                Some(d) => {
-                    if !definitions.contains_key(&d.path) {
-                        let value = match (p.read_tag("light", &d.path), family) {
-                            (Ok(tag), Some(family)) => Some(light_definition(family, &tag.root())),
-                            (Ok(_), None) => None,
-                            (Err(error), _) => {
-                                out.warnings.push(format!("light {}: {error}", d.path));
-                                None
-                            }
-                        };
-                        definitions.insert(d.path.clone(), value);
-                    }
-                    definitions.get(&d.path).cloned().flatten()
-                }
-                None => None,
-            };
-            let custom = with_element(&mut owners, p, table, row, e, |s| custom_geometry(&s)).flatten();
-            let mut light = LightMarker {
-                subject: SubjectRef::element(e.source.into(), SubjectBlockId::LightVolume, e.index),
-                name: e.name.clone(),
-                definition: definition.map(|d| d.path.clone()),
-                position: e.position.to_array(),
-                forward: unit_by_reciprocal_over_pico(forward),
-                up: unit_by_reciprocal_over_pico(up),
-                shape: custom.or_else(|| read.as_ref().map(|(shape, _)| *shape)),
-                custom_geometry: custom.is_some(),
-                gel: read.and_then(|(_, gel)| gel),
-                projection: Vec::new(),
-            };
-            light.projection = projection_targets(&light)
-                .into_iter()
-                .map(|target| {
-                    let v = sub(target, light.position);
-                    level
-                        .collision
-                        .test_vector(level.active, point(light.position), RealVector3d { i: v[0], j: v[1], k: v[2] }, CollisionTestFlags::front_facing())
-                        .map(|hit| hit.point.to_array())
-                })
-                .collect();
-            out.lights.push(light);
-        }
-    }
-
-    for kind in [ProbeKind::Cubemap, ProbeKind::Airprobe] {
-        let Some(id) = kind.block() else { continue };
-        let Some(block) = table.block(id) else { continue };
-        for e in &block.elements {
-            let position = e.position.to_array();
-            out.probes.push(ProbeMarker { kind, subject: Some(SubjectRef::element(e.source.into(), id, e.index)), name: e.name.clone(), position, parent: None });
-            if kind == ProbeKind::Cubemap {
-                let points = with_element(&mut owners, p, table, block.row, e, |s| reference_points(&s)).unwrap_or_default();
-                out.probes.extend(points.into_iter().map(|at| ProbeMarker { kind: ProbeKind::ReferencePoint, subject: None, name: None, position: at, parent: Some(position) }));
+    // The subject table and the model take their rows from the same tags in the
+    // same order, so row and placement stand at the same place.
+    if let Some(rows) = scenario.subjects.block(SubjectBlockId::LightVolume) {
+        for (row, light) in rows.elements.iter().zip(scenario.light_volumes.iter()) {
+            if tags.is_cancelled() {
+                return out;
             }
+            out.lights.push(light_marker(level, row, light, tags, &mut out.warnings));
         }
     }
 
-    if game == GameId::Halo2 {
-        let points = sh_lighting_points(level, p, &mut out.warnings);
-        out.probes.extend(points.into_iter().map(|at| ProbeMarker { kind: ProbeKind::ShLightingPoint, subject: None, name: None, position: at, parent: None }));
+    if let Some(rows) = scenario.subjects.block(SubjectBlockId::Cubemap) {
+        for (row, cubemap) in rows.elements.iter().zip(scenario.cubemaps.iter()) {
+            if tags.is_cancelled() {
+                return out;
+            }
+            let position = row.position.to_array();
+            out.probes.push(probe_of(ProbeKind::Cubemap, SubjectBlockId::Cubemap, row));
+            out.probes.extend(cubemap.reference_points.iter().map(|at| ProbeMarker {
+                kind: ProbeKind::ReferencePoint,
+                subject: None,
+                name: None,
+                position: at.to_array(),
+                parent: Some(position),
+            }));
+        }
+    }
+    if let Some(rows) = scenario.subjects.block(SubjectBlockId::Airprobe) {
+        for row in &rows.elements {
+            if tags.is_cancelled() {
+                return out;
+            }
+            out.probes.push(probe_of(ProbeKind::Airprobe, SubjectBlockId::Airprobe, row));
+        }
+    }
+    if scenario.game == GameId::Halo2 {
+        match sh_lighting_points(level, tags) {
+            Ok(points) => out.probes.extend(points.into_iter().map(|position| ProbeMarker {
+                kind: ProbeKind::ShLightingPoint,
+                subject: None,
+                name: None,
+                position,
+                parent: None,
+            })),
+            Err(error) => warn(&mut out.warnings, error.to_string()),
+        }
     }
 
-    out.skies = level
-        .scenario
+    out.skies = scenario
         .skies
         .iter()
         .enumerate()
         .map(|(index, sky)| SkyRow {
             index,
-            name: sky.name.and_then(|n| level.scenario.object_names.get(usize::from(n))).map(|n| n.name.clone()),
+            name: sky.name.and_then(|n| scenario.object_names.get(usize::from(n))).map(|n| n.name.clone()),
             sky: sky.sky.as_ref().map(|s| s.path.clone()),
             active_on_bsps: sky.active_on_bsps.iter().collect(),
         })
@@ -449,30 +387,80 @@ pub fn read_lighting(level: &Level, table: &SubjectTable, p: &BackendTags) -> Li
     out
 }
 
-/// A cubemap element's `reference points` (Reach, Halo 4).
-fn reference_points(cubemap: &TagStruct<'_>) -> Vec<[f32; 3]> {
-    elements_of(cubemap, "reference points").iter().map(|e| e.read_point3d("reference point").to_array()).collect()
-}
-
-/// Halo 2's SH lighting points: those of the
-/// `scenario_structure_lighting_resource` the scenario names (`structure
-/// lighting`), else its inline `structure bsp lighting`; each element's
-/// `lighting points/position`.
-fn sh_lighting_points(level: &Level, p: &BackendTags, warnings: &mut Vec<String>) -> Vec<[f32; 3]> {
-    let Ok(scenario) = p.read_tag("scenario", &level.scenario.path) else { return Vec::new() };
-    let resource = resource_references(scenario.root(), GameId::Halo2).into_iter().find(|(r, _)| r.group == Some(u32::from_be_bytes(*b"sslt")));
-    let from_resource = resource.and_then(|(r, _)| match p.read_reference(&r) {
-        Ok(tag) => Some(lighting_points(&tag.root(), "structure lighting")),
+/// One light volume, with where its rays land.
+fn light_marker(level: &Level, row: &SubjectElement, light: &LightPlacement, tags: &Tags, warnings: &mut Vec<String>) -> LightMarker {
+    let definition = light.definition.as_ref();
+    let own = definition.and_then(|tag| match tag_shape(tags, tag) {
+        Ok(own) => own,
         Err(error) => {
-            warnings.push(format!("{} {}: {error}", crate::tag_files::reference_group_name(&r), r.path));
+            warn(warnings, format!("light {}: {error}", tag.path));
             None
         }
     });
-    from_resource.unwrap_or_else(|| lighting_points(&scenario.root(), "structure bsp lighting"))
+    let (own_shape, gel) = own.map_or((None, None), |(shape, gel)| (Some(shape), gel));
+    let custom = light.data.custom_geometry;
+    let (forward, up) = light_axes(light.rotation);
+    let mut marker = LightMarker {
+        subject: SubjectRef::element(row.source, SubjectBlockId::LightVolume, row.index),
+        name: row.name.clone(),
+        definition: definition.map(|tag| tag.path.clone()),
+        position: light.position.to_array(),
+        forward: unit_by_reciprocal_over_pico(forward),
+        up: unit_by_reciprocal_over_pico(up),
+        shape: if custom { Some(custom_shape(level.scenario.game, &light.data, gel.as_ref(), tags)) } else { own_shape },
+        custom_geometry: custom,
+        gel: gel.map(|gel| gel.bitmap.path),
+        projection: Vec::new(),
+    };
+    marker.projection = projection_targets(&marker)
+        .into_iter()
+        .map(|target| {
+            let [i, j, k] = sub(target, marker.position);
+            let hit = level.collision.test_vector(level.active, point(marker.position), RealVector3d { i, j, k }, CollisionTestFlags::front_facing());
+            hit.map(|hit| hit.point.to_array())
+        })
+        .collect();
+    marker
 }
 
-fn lighting_points(root: &TagStruct<'_>, block: &str) -> Vec<[f32; 3]> {
-    elements_of(root, block).iter().flat_map(|bsp| elements_of(bsp, "lighting points").into_iter().map(|e| e.read_point3d("position").to_array()).collect::<Vec<_>>()).collect()
+fn probe_of(kind: ProbeKind, block: SubjectBlockId, row: &SubjectElement) -> ProbeMarker {
+    ProbeMarker {
+        kind,
+        subject: Some(SubjectRef::element(row.source, block, row.index)),
+        name: row.name.clone(),
+        position: row.position.to_array(),
+        parent: None,
+    }
+}
+
+/// Each text once: twenty lights may share a tag that does not read.
+fn warn(warnings: &mut Vec<String>, text: String) {
+    if !warnings.contains(&text) {
+        warnings.push(text);
+    }
+}
+
+/// Halo 2's SH lighting points, from the tag that gives the level its structure
+/// lighting: the resource the scenario names, else the scenario's own block.
+/// None where the resource does not read.
+fn sh_lighting_points(level: &Level, tags: &Tags) -> Result<Vec<[f32; 3]>, LevelError> {
+    let layers = ScenarioLayers::open(tags, &level.scenario.path)?;
+    let mut points = Vec::new();
+    for layer in layers.sources(Category::StructureLighting) {
+        let block = if layer.source.is_scenario() { "structure bsp lighting" } else { "structure lighting" };
+        for bsp in layer.tag.root().elements(block) {
+            if tags.is_cancelled() {
+                return Err(LevelError::Cancelled);
+            }
+            points.extend(bsp.elements("lighting points").iter().map(|e| e.read_point3d("position").to_array()));
+        }
+    }
+    Ok(points)
+}
+
+/// Every element of block `block` of `root`.
+pub fn elements_of<'a>(root: &TagStruct<'a>, block: &str) -> Vec<TagStruct<'a>> {
+    root.elements(block)
 }
 
 /// A unit vector perpendicular to `a`.

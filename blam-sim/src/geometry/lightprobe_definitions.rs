@@ -1,6 +1,5 @@
-//! Light probe types: spherical harmonics and vMF probes, and the raw
-//! per-vertex halves (Ares `geometry/lightprobe_definitions.h`). Owned by
-//! package E-B.
+//! Light probe types: spherical harmonics and vMF probes (Ares
+//! `geometry/lightprobe_definitions.h`).
 //!
 //! Probes are kept as the tag stores them (half floats, raw `u16` bits), with
 //! a decoded form where the engine decodes them on the CPU: Halo 3's single
@@ -8,22 +7,11 @@
 //! `c_lighting_interface::calculate_and_set_ravi_constants` (MCC
 //! `0x18028048C`, 1-h3 §3.5).
 
-use blam_tags::render_model::PrtVertexType;
 use blam_tags::math::floating_point_tools::half_to_f32;
 
 /// A third-order spherical-harmonic probe, nine coefficients a channel.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Sh9Rgb(pub [[f32; 9]; 3]);
-
-/// A mesh's PRT stream: its transfer type and the `mesh pca data` bytes as
-/// stored (`per_mesh_prt_data[mesh]`). The engine draws `static_prt_*` with
-/// it only for a `single-probe` instance (MCC `render_mesh_part_default`
-/// `0x18028EB94`, 1-h3 §2.3).
-#[derive(Debug, Clone, Default)]
-pub struct PrtStream {
-    pub vertex_type: PrtVertexType,
-    pub pca: Vec<u8>,
-}
 
 /// A Halo 3 / ODST probe: dominant light and nine SH terms a channel, the
 /// halves as stored (72 bytes: direction 3 halves, intensity 3 halves, 27 SH

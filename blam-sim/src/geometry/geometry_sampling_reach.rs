@@ -6,31 +6,34 @@
 //!
 //! Halo 3's sampler ([`crate::geometry::geometry_sampling`], Ares
 //! `geometry/geometry_sampling.cpp`) gives the shape: the collision hit, the
-//! surface's run in the `surface to triangle mapping`, the best triangle and
-//! its weights. Reach differs in what a hit yields: dual-vMF terms, not SH
-//! (1-reach §3.3–3.5), and an analytical light index. The mappings and the
-//! collision come from E-G's [`LevelSampling`] (its Halo 3 bitmaps and skies
-//! are not used here); the Reach bitmaps, the direction LUT and the skies'
-//! dual vMF are read by [`reach_sampling_load`].
+//! surface's drawn triangles, the best of them and its weights. Reach differs
+//! in what a hit yields: dual-vMF terms, not SH (1-reach §3.3–3.5), and an
+//! analytical light index. The surfaces' albedo comes from [`LevelSampling`]
+//! (its Halo 3 bitmaps and skies are not used here); the Reach bitmaps and the
+//! skies' dual vMF are read by [`reach_sampling_load`].
 
 // Terms are indexed as the engine's loops index them.
 #![allow(clippy::needless_range_loop)]
 
-use blam_tags::math::{RealPoint3d, RealVector3d};
+use std::sync::Arc;
 
-use crate::geometry::geometry_definitions::LevelMesh;
-use crate::geometry::geometry_sampling::{LevelSampling, StoredTexels, part_material, point_in_triangle3d, read_tag, render_model_of, sample_diffuse_textures, shade};
 use blam_tags::math::real_math::unit_or_unchanged;
-use crate::physics::collision_bsp::CollisionTestFlags;
-use crate::physics::collision_instanced_geometry::to_local;
-use crate::physics::collisions::LeafLocator;
-use crate::scenario::scenario_constants::{BspIndex, BspMask};
-use crate::scenario::scenario_lightmap::LightmapRecord;
-use crate::scenario::scenario_lightmap_reach::{DIFFUSE_TABLE, DIRECTION_LUT, ReachBspLighting, ReachSkyLighting, SKY_ANALYTICAL_LIGHT, VmfTerms, decode_dual_vmf_texel, direction_lut_read, fetch_per_vertex_bytes, reach_bsp_lighting, reach_probe, reach_sky_lighting};
-use crate::scenario::scenario_zone_state::Level;
-use crate::structures::structures::LightmappingPolicy;
-use crate::tag_files::BackendTags;
+use blam_tags::math::{RealPoint3d, RealVector3d};
+use blam_tags::render_geometry::GeometryPiece;
 use blam_tags_definitions::runtime::TagReference;
+
+use crate::geometry::geometry_sampling::{LevelSampling, SampledBsp, StoredTexels, sample_diffuse_textures, sampled_triangle, sky_render_model, transform_normal};
+use crate::geometry::lightprobe_definitions::StoredProbe;
+use crate::physics::collision_bsp::CollisionTestFlags;
+use crate::scenario::scenario_constants::{BspIndex, BspMask};
+use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapRecord};
+use crate::scenario::scenario_lightmap_reach::{ReachBspLighting, ReachSkyLighting, SKY_ANALYTICAL_LIGHT, VmfTerms, decode_dual_vmf_texel, reach_bsp_lighting, reach_probe, reach_sky_lighting};
+use crate::scenario::scenario_sky::{DefaultSkyRule, default_light_sky, structure_sky_index};
+use crate::scenario::scenario_zone_state::Level;
+use crate::structures::structure_bsp_constants::ClusterReference;
+use crate::structures::structure_lighting_info_reach::AnalyticalLightIndex;
+use crate::structures::structures::LightmappingPolicy;
+use crate::tag_files::Tags;
 
 /// One active BSP's Reach lightmap textures and draw bindings.
 #[derive(Debug, Clone, Default)]
@@ -42,20 +45,17 @@ pub struct ReachBspSampling {
     pub intensity: Option<StoredTexels>,
     pub scale: f32,
     pub lighting: ReachBspLighting,
+    /// Holds the air probes.
+    lightmap: Option<Arc<LightmapBsp>>,
 }
 
-/// What the Reach sampler reads beyond the [`Level`] and E-G's
-/// [`LevelSampling`].
+/// What the Reach sampler reads beyond the [`Level`] and the surfaces' albedo
+/// in [`LevelSampling`].
 #[derive(Debug, Clone, Default)]
 pub struct ReachSampling {
     pub bsps: Vec<ReachBspSampling>,
     /// Per scenario sky.
     pub skies: Vec<ReachSkyLighting>,
-    /// `rasterizer\direction_lut_1002`.
-    pub lut: Vec<[f32; 3]>,
-    /// `rasterizer\diffusetable` (`g_sample_vmf_diffuse`).
-    pub diffuse_table: Option<StoredTexels>,
-    pub warnings: Vec<String>,
 }
 
 impl ReachSampling {
@@ -63,40 +63,45 @@ impl ReachSampling {
         self.bsps.iter().find(|b| b.bsp == index)
     }
 
-    /// Sky `k`'s light, sky 0's when `k` has none.
+    /// Sky `k`'s light, `k` taken modulo the skies there are (Sapien
+    /// `0x140B7BD50`); sky 0's when that one has none.
     pub fn sky(&self, k: usize) -> ReachSkyLighting {
-        self.skies.get(k).copied().filter(|s| s.dual_vmf.is_some()).or_else(|| self.skies.first().copied()).unwrap_or_default()
+        let sky = k.checked_rem(self.skies.len()).and_then(|k| self.skies.get(k)).filter(|sky| sky.dual_vmf.is_some());
+        sky.or(self.skies.first()).copied().unwrap_or_default()
+    }
+
+    /// An analytical light id with a sky's number modulo the skies there are
+    /// (Sapien `0x140B7BD50`): one that names none, 255, is a sky too.
+    fn light_id(&self, id: i32) -> i32 {
+        match AnalyticalLightIndex::from_raw(id) {
+            AnalyticalLightIndex::Sky(sky) => sky_light_id(usize::from(sky).checked_rem(self.skies.len()).unwrap_or(usize::from(sky))),
+            AnalyticalLightIndex::None | AnalyticalLightIndex::Uber { .. } => id,
+        }
     }
 }
 
-/// Read the Reach lightmap textures of every active BSP, the direction LUT,
-/// the diffuse table and each sky's render model, each tag once.
-pub fn reach_sampling_load(p: &BackendTags, level: &Level) -> ReachSampling {
-    let mut out = ReachSampling::default();
-    let mut warnings = Vec::new();
-    for b in &level.bsps {
-        let lighting = reach_bsp_lighting(b.index, b.lightmap.as_ref(), b.structure.instances.len());
-        let (direction, intensity, scale) = match &lighting.per_pixel {
-            Some((a, i, s)) => {
-                let d = read_tag(p, a, &mut warnings).and_then(|t| StoredTexels::from_tag(&t, 0));
-                let n = read_tag(p, i, &mut warnings).and_then(|t| StoredTexels::from_tag(&t, 0));
-                if d.is_none() || n.is_none() {
-                    warnings.push(format!("BSP {}: a per-pixel lightmap bitmap would not decode", b.index));
-                }
-                (d, n, *s)
-            }
-            None => (None, None, 0.0),
-        };
-        out.bsps.push(ReachBspSampling { bsp: b.index, direction, intensity, scale, lighting });
+/// The analytical light id of a sky's sun.
+fn sky_light_id(sky: usize) -> i32 {
+    SKY_ANALYTICAL_LIGHT | (sky as i32 & 0xFF)
+}
+
+/// Read the Reach lightmap textures of every active BSP and each sky's light.
+pub fn reach_sampling_load(bsps: Vec<SampledBsp>, tags: &Tags) -> ReachSampling {
+    let skies = bsps.first().map(|bsp| Arc::clone(&bsp.scenario.skies)).unwrap_or_default();
+    let light = |sky: &TagReference| Some(reach_sky_lighting(&sky_render_model(tags, sky)?.root()));
+    ReachSampling {
+        bsps: bsps.into_iter().map(|bsp| bsp_sampling(bsp, tags)).collect(),
+        skies: skies.iter().map(|sky| sky.sky.as_ref().and_then(light).unwrap_or_default()).collect(),
     }
-    out.lut = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: DIRECTION_LUT.into() }, &mut warnings).and_then(|t| direction_lut_read(&t)).unwrap_or_default();
-    out.diffuse_table = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: DIFFUSE_TABLE.into() }, &mut warnings).and_then(|t| StoredTexels::from_tag(&t, 0));
-    for sky in &level.scenario.skies {
-        let light = sky.sky.as_ref().and_then(|s| render_model_of(p, s, &mut warnings)).map(|rm| reach_sky_lighting(&rm.root())).unwrap_or_default();
-        out.skies.push(light);
-    }
-    out.warnings = warnings;
-    out
+}
+
+fn bsp_sampling(bsp: SampledBsp, tags: &Tags) -> ReachBspSampling {
+    let lighting = reach_bsp_lighting(bsp.index, bsp.lightmap.as_deref(), bsp.structure.instances.len());
+    let (direction, intensity, scale) = match &lighting.per_pixel {
+        Some((direction, intensity, scale)) => (StoredTexels::load(tags, direction, 0), StoredTexels::load(tags, intensity, 0), *scale),
+        None => (None, None, 0.0),
+    };
+    ReachBspSampling { bsp: bsp.index, direction, intensity, scale, lighting, lightmap: bsp.lightmap }
 }
 
 /// What a sample hit and the light there.
@@ -109,7 +114,7 @@ pub struct ReachSample {
     /// The interpolated surface normal, in world space.
     pub normal: [f32; 3],
     /// The geometry test's surface normal: the hit triangle's vertex
-    /// normals interpolated, not normalised, in the instance's own space for
+    /// normals interpolated, not normalized, in the instance's own space for
     /// an instance hit (Ares `geometry_sampling.cpp:1076`, the `m_surface_normal`
     /// the bounce reads; Reach MCC haloreach.dll `0x18020C3B8` reads it from
     /// the test result at +0x28 and transforms only the copy it writes out).
@@ -143,45 +148,6 @@ pub enum ReachSampleOutcome {
     NoLightmaps,
     /// The hit BSP has no valid lightmap: the sky's default probe and sun.
     NoLightmapForBsp,
-}
-
-/// The vertex indices of the triangle whose last index is `last`
-/// (Ares `geometry_sampling.cpp:223`: the mapping's first field is the
-/// triangle's last index).
-fn triangle(mesh: &LevelMesh, last: u32) -> Option<[usize; 3]> {
-    let l = last as usize;
-    let i = mesh.indices.get(l.checked_sub(2)?..=l)?;
-    let tri = [i[0] as usize, i[1] as usize, i[2] as usize];
-    tri.iter().all(|&v| v < mesh.vertices.len()).then_some(tri)
-}
-
-/// The first triangle of a run holding `point` (error above −1e-4), else
-/// the best (Ares `:223–258`): `(mesh section, triangle, s, t, last index)`.
-fn best_triangle<'m>(runs: &[(u32, u16)], mesh_of: &dyn Fn(u16) -> Option<&'m LevelMesh>, point: [f32; 3]) -> Option<(u16, [usize; 3], f32, f32, u32)> {
-    let mut best: Option<(f32, u16, [usize; 3], f32, f32, u32)> = None;
-    for &(last, section) in runs {
-        let Some(mesh) = mesh_of(section) else { continue };
-        let Some(tri) = triangle(mesh, last) else { continue };
-        let p = tri.map(|i| {
-            let v = mesh.vertices[i].position;
-            [v.x, v.y, v.z]
-        });
-        let (epsilon, s, t) = point_in_triangle3d(point, p[0], p[1], p[2]);
-        if best.as_ref().is_none_or(|b| epsilon > b.0) {
-            best = Some((epsilon, section, tri, s, t, last));
-            if epsilon > -0.0001 {
-                break;
-            }
-        }
-    }
-    best.map(|(_, section, tri, s, t, last)| (section, tri, s, t, last))
-}
-
-/// The hit's albedo (module doc): the material of the part holding index
-/// `last`, sampled at the triangle's interpolated texture coordinate.
-fn hit_albedo(mappings: &LevelSampling, maps: &crate::geometry::geometry_sampling::BspSampling, mesh: &LevelMesh, last: u32, vx: &[blam_tags::render_model::RenderVertex; 3], s: f32, t: f32) -> [f32; 3] {
-    let uv = [shade(vx[0].texcoord.x, vx[1].texcoord.x, vx[2].texcoord.x, s, t), shade(vx[0].texcoord.y, vx[1].texcoord.y, vx[2].texcoord.y, s, t)];
-    sample_diffuse_textures(maps, &mappings.textures, part_material(mesh, last), uv)
 }
 
 /// A per-pixel texel's terms at `uv` (point sampled, clamped; MCC binds the
@@ -314,7 +280,7 @@ pub const SAMPLER_DIRECTION_LUT: [[f32; 3]; 92] = [
 /// A per-vertex probe's six bytes as the CPU sampler decodes them (Reach
 /// Sapien `0x140526BA0`; not the shader's `decompress_per_vertex`): each
 /// value goes through a 16-bit unorm (`trunc(x·65535)/65535`); the mask is
-/// `m/3`, not squared; the colours `(c/255)²·hdr` and the ambient
+/// `m/3`, not squared; the colors `(c/255)²·hdr` and the ambient
 /// `(c/31)²·hdr`; the direction from [`SAMPLER_DIRECTION_LUT`] (up when the
 /// index is 92 or more, the block's initial value, `0x140B79550`); lobe-0
 /// bandwidth 1; `[2]` is `(0, 0, 1, m)`.
@@ -368,11 +334,8 @@ pub fn cluster_probe_index(vertex: usize, offset: i32) -> Option<usize> {
 
 /// Probe `i` of a per-vertex block, as the CPU sampler decodes it.
 fn per_vertex_terms(bs: &ReachBspSampling, block: u16, probe: usize) -> Option<VmfTerms> {
-    let buffer = bs.lighting.per_vertex.get(usize::from(block))?.as_ref()?;
-    if probe >= buffer.probes {
-        return None;
-    }
-    Some(per_vertex_sample_terms(fetch_per_vertex_bytes(&buffer.bytes, probe)?, buffer.hdr_scale))
+    let (light, block) = (bs.lighting.per_vertex.as_ref()?, usize::from(block));
+    Some(per_vertex_sample_terms(light.probe(block, probe)?, *light.hdr_scales.get(block)?))
 }
 
 /// Sapien `0x1405278F0` chooses the sample by the placement's lightmapping
@@ -383,7 +346,7 @@ fn per_vertex_terms(bs: &ReachBspSampling, block: u16, probe: usize) -> Option<V
 fn instance_sample(
     policy: LightmappingPolicy,
     record: &LightmapRecord,
-    probes: &[crate::geometry::lightprobe_definitions::StoredProbe],
+    probes: &[StoredProbe],
     vertex: impl FnOnce(u16) -> Option<VmfTerms>,
     pixel: impl FnOnce() -> Option<VmfTerms>,
 ) -> Option<(VmfTerms, i32)> {
@@ -391,7 +354,13 @@ fn instance_sample(
         LightmappingPolicy::SingleProbe => reach_probe(probes.get(usize::from(record.probe_block?))?)?.0,
         LightmappingPolicy::PerVertex => vertex(record.pervertex_block?)?,
         LightmappingPolicy::PerPixelShared if record.lightprobe_texture_array_index != -1 => pixel()?,
-        _ => return None,
+        LightmappingPolicy::PerPixelShared
+        | LightmappingPolicy::PerPixelSeparate
+        | LightmappingPolicy::PerPixel
+        | LightmappingPolicy::Exclude
+        | LightmappingPolicy::PerPixelAo
+        | LightmappingPolicy::PerVertexAo
+        | LightmappingPolicy::Other => return None,
     };
     Some((terms, record.analytical_light_index))
 }
@@ -409,8 +378,32 @@ pub fn no_lighting_data_sample(sampling: &ReachSampling) -> Option<VmfTerms> {
 /// The sky's sample for a BSP with no lightmap: `default dual vmf` and sky
 /// `k`'s sun (`0xFFBEEF00 | k`).
 pub fn reach_sky_sample(sampling: &ReachSampling, sky: usize) -> Option<(VmfTerms, i32)> {
-    let s = sampling.sky(sky);
-    Some((s.dual_vmf?, SKY_ANALYTICAL_LIGHT | (sky as i32 & 0xFF)))
+    Some((sampling.sky(sky).dual_vmf?, sampling.light_id(sky_light_id(sky))))
+}
+
+/// The analytical light of a cluster surface (Sapien `0x14052A320`): that of
+/// the **subpart** with the surface's first triangle that lies in a part
+/// (`0x1405275D0`), which need not be the triangle the point is on.
+/// `default_sky`, the BSP's, only where no subpart holds it. A stored 0 is sky 0
+/// (`0x140809E10`).
+fn cluster_analytical_light(bsp: &SampledBsp, surface: usize, default_sky: usize) -> i32 {
+    let stored = bsp.structure.surfaces.of(surface).iter().find_map(|&(mesh, triangle)| {
+        let view = bsp.mesh(mesh)?;
+        view.part_of(triangle)?;
+        Some(subpart_light(view.piece, triangle))
+    });
+    match stored.flatten() {
+        None => sky_light_id(default_sky),
+        Some(0) => sky_light_id(0),
+        Some(light) => light,
+    }
+}
+
+/// The `analytical light index` of the subpart that draws a triangle.
+fn subpart_light(piece: &GeometryPiece, triangle: u32) -> Option<i32> {
+    let last = triangle.checked_mul(3)? + 2;
+    let subpart = piece.subparts.iter().position(|subpart| last.checked_sub(subpart.index_start).is_some_and(|into| into < subpart.index_count))?;
+    piece.subpart_lights.get(subpart).copied()
 }
 
 /// `c_geometry_sampler::sample` for Reach (X `0x82F49A08`; 2-reach §2.4): the
@@ -433,8 +426,9 @@ pub fn reach_sky_sample(sampling: &ReachSampling, sky: usize) -> Option<(VmfTerm
 ///
 /// - cluster parts and per-pixel instances: the per-pixel texel at the hit's
 ///   lightmap UV as the CPU block holds it ([`texel_sample_terms`]); the
-///   analytical light is the BSP's default sky's (`0xFFBEEF00 | default
-///   sky`) for a cluster, the record's for an instance;
+///   analytical light is the drawn subpart's for a cluster, asked for only
+///   when the texel or probe has a sun part above 0, and the record's for an
+///   instance;
 /// - per-vertex clusters (a part flagged `per vertex lightmap part`) and
 ///   instances: the probe of the triangle's nearest corner
 ///   ([`per_vertex_corner`]), decoded by [`per_vertex_sample_terms`] (MCC
@@ -444,166 +438,116 @@ pub fn reach_sky_sample(sampling: &ReachSampling, sky: usize) -> Option<(VmfTerm
 /// - probe instances: the probe;
 /// - an instance with none of these (or whose data would not read): a
 ///   success lit by the sky ([`no_lighting_data_sample`]);
-/// - a BSP with no valid lightmap: the sky (outcome `NoLightmapForBsp`).
+/// - a BSP with no valid lightmap: a sky (outcome `NoLightmapForBsp`), the one
+///   seen from the hit's cluster, else the BSP's.
 ///
-/// Another object's cached light (the game's object hits) is not modelled:
-/// rays meet only the level.
+/// `mappings`: the level's, for the albedo. Rays meet the level alone; objects
+/// are the caller's.
 pub fn reach_sample(level: &Level, mappings: &LevelSampling, sampling: &ReachSampling, start: RealPoint3d, v: RealVector3d) -> (ReachSampleOutcome, Option<ReachSample>) {
-    if level.scenario.lightmap.is_none() {
+    if level.scenario.settings.lightmap.is_none() {
         return (ReachSampleOutcome::NoLightmaps, None);
     }
     let flags = CollisionTestFlags::new(
         CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE | CollisionTestFlags::RENDER_ONLY_BSPS | CollisionTestFlags::SKIP_INSTANCES_WITHOUT_COLLISION,
     );
     let Some(hit) = level.collision.test_vector(level.active, start, v, flags) else { return (ReachSampleOutcome::NoHit, None) };
-    let Some(loaded) = level.bsps.iter().find(|b| b.index == hit.bsp) else { return (ReachSampleOutcome::HitButFailure, None) };
-    let default_sky = level.scenario.bsps.get(usize::from(hit.bsp)).and_then(|b| b.default_sky).map_or(0, usize::from);
+    let failed = (ReachSampleOutcome::HitButFailure, None);
+    let (Some(bs), Some(maps)) = (sampling.bsp(hit.bsp), mappings.bsp(hit.bsp)) else { return failed };
+    let bsp = &maps.level;
     let mut out = ReachSample {
         terms: [[0.0; 4]; 4],
         analytical_light_index: 0,
         point: hit.point,
-        normal: [hit.normal.i, hit.normal.j, hit.normal.k],
-        surface_normal: [hit.normal.i, hit.normal.j, hit.normal.k],
+        normal: hit.normal.to_array(),
+        surface_normal: hit.normal.to_array(),
         bsp: hit.bsp,
         cluster: None,
         instance: hit.instance,
         albedo: [0.0; 3],
         sun: 0.0,
     };
-    let (Some(bs), Some(maps)) = (sampling.bsp(hit.bsp), mappings.bsp(hit.bsp)) else { return (ReachSampleOutcome::HitButFailure, None) };
-    let Some(lm) = loaded.lightmap.as_ref() else {
-        return match reach_sky_sample(sampling, default_sky) {
-            Some((terms, light)) => {
-                out.terms = terms;
-                out.sun = terms[2][3];
-                out.analytical_light_index = light;
-                (ReachSampleOutcome::NoLightmapForBsp, Some(out))
-            }
-            None => (ReachSampleOutcome::HitButFailure, None),
+    let lit = |mut out: ReachSample, terms: VmfTerms, light: i32| {
+        (out.terms, out.sun, out.analytical_light_index) = (terms, terms[2][3], sampling.light_id(light));
+        out
+    };
+    let Some(lm) = bsp.lightmap.as_deref() else {
+        let sky = sky_without_lightmap(level, hit.bsp, level.cluster_at(hit.point.to_array()));
+        return match reach_sky_sample(sampling, sky) {
+            Some((terms, light)) => (ReachSampleOutcome::NoLightmapForBsp, Some(lit(out, terms, light))),
+            None => failed,
         };
     };
-    let sbsp = &loaded.structure;
-    let meshes = &loaded.geometry.meshes;
-    let pt = [hit.point.x, hit.point.y, hit.point.z];
-    match hit.instance {
-        Some(ii) => {
-            let i = usize::from(ii);
-            let Some(info) = sbsp.instances.get(i) else { return (ReachSampleOutcome::HitButFailure, None) };
-            let Some(def) = info.definition else { return (ReachSampleOutcome::HitButFailure, None) };
-            let Some(mesh) = sbsp.definitions.get(usize::from(def)).and_then(|d| d.mesh).and_then(|m| meshes.get(usize::from(m))) else {
-                return (ReachSampleOutcome::HitButFailure, None);
-            };
-            let Some(d) = maps.definitions.get(usize::from(def)) else { return (ReachSampleOutcome::HitButFailure, None) };
-            let (local, _) = to_local(&info.transform, pt, [0.0; 3]);
-            let Some((_, tri, s, t, last)) = best_triangle(d.mapping.triangles(hit.surface), &|_| Some(mesh), [local.x, local.y, local.z]) else {
-                return (ReachSampleOutcome::HitButFailure, None);
-            };
-            let vx = tri.map(|k| mesh.vertices[k]);
-            out.albedo = hit_albedo(mappings, maps, mesh, last, &vx, s, t);
-            let n = [
-                shade(vx[0].normal.i, vx[1].normal.i, vx[2].normal.i, s, t),
-                shade(vx[0].normal.j, vx[1].normal.j, vx[2].normal.j, s, t),
-                shade(vx[0].normal.k, vx[1].normal.k, vx[2].normal.k, s, t),
-            ];
-            out.surface_normal = n;
-            let m = &info.transform;
-            out.normal = unit_or_unchanged([0, 1, 2].map(|k| {
-                let (f, l, u) = ([m.forward.i, m.forward.j, m.forward.k], [m.left.i, m.left.j, m.left.k], [m.up.i, m.up.j, m.up.k]);
-                n[0] * f[k] + n[1] * l[k] + n[2] * u[k]
-            }));
-            let Some(record) = lm.instances.get(i) else { return (ReachSampleOutcome::HitButFailure, None) };
-            let sample = instance_sample(
-                info.lightmapping_policy, record, &lm.stored_probes,
-                |block| per_vertex_terms(bs, block, tri[per_vertex_corner(s, t)]),
-                || {
-                    let u = lm.per_instance_uvs.get(i)?;
-                    let [a, b, c] = tri.map(|k| u.uvs.get(k).copied());
-                    let (a, b, c) = (a?, b?, c?);
-                    texel_terms(bs, [shade(a.x, b.x, c.x, s, t), shade(a.y, b.y, c.y, s, t)])
-                },
-            );
-            match sample {
-                Some((terms, analytical)) => {
-                    out.analytical_light_index = analytical;
-                    out.terms = terms;
-                    out.sun = terms[2][3];
-                    (ReachSampleOutcome::Success, Some(out))
-                }
-                None => match no_lighting_data_sample(sampling) {
-                    Some(terms) => {
-                        out.terms = terms;
-                        out.sun = terms[2][3];
-                        out.normal = [0.0, 0.0, 1.0];
-                        out.albedo = [1.0; 3];
-                        out.analytical_light_index = 0;
-                        (ReachSampleOutcome::Success, Some(out))
-                    }
-                    None => (ReachSampleOutcome::HitButFailure, None),
-                },
-            }
+    let Some(found) = sampled_triangle(bsp, &hit, false) else { return failed };
+    let [_, s, t] = found.hit.weights;
+    let nearest = found.vertices[per_vertex_corner(s, t)] as usize;
+    out.albedo = sample_diffuse_textures(maps, &mappings.textures, found.hit.material, found.texcoord());
+    out.surface_normal = found.hit.normal;
+    if let Some(instance) = hit.instance {
+        let instance = usize::from(instance);
+        let (Some(info), Some(record)) = (bsp.structure.instances.get(instance), lm.instances.get(instance)) else { return failed };
+        out.normal = unit_or_unchanged(transform_normal(&info.transform, found.hit.normal));
+        let sample = instance_sample(
+            info.lightmapping_policy,
+            record,
+            &lm.stored_probes,
+            |block| per_vertex_terms(bs, block, nearest),
+            || texel_terms(bs, found.lightmap_texcoord(Some(bsp.instance_texcoords(lm, instance)?))?),
+        );
+        if let Some((terms, light)) = sample {
+            return (ReachSampleOutcome::Success, Some(lit(out, terms, light)));
         }
-        None => {
-            let mesh_of = |section: u16| sbsp.clusters.get(usize::from(section)).and_then(|c| c.mesh).and_then(|m| meshes.get(usize::from(m)));
-            let Some((section, tri, s, t, last)) = best_triangle(maps.structure.triangles(hit.surface), &mesh_of, pt) else {
-                return (ReachSampleOutcome::HitButFailure, None);
-            };
-            let Some(mesh) = mesh_of(section) else { return (ReachSampleOutcome::HitButFailure, None) };
-            out.cluster = Some(section);
-            let vx = tri.map(|k| mesh.vertices[k]);
-            out.albedo = hit_albedo(mappings, maps, mesh, last, &vx, s, t);
-            out.surface_normal = [
-                shade(vx[0].normal.i, vx[1].normal.i, vx[2].normal.i, s, t),
-                shade(vx[0].normal.j, vx[1].normal.j, vx[2].normal.j, s, t),
-                shade(vx[0].normal.k, vx[1].normal.k, vx[2].normal.k, s, t),
-            ];
-            out.normal = unit_or_unchanged(out.surface_normal);
-            out.analytical_light_index = SKY_ANALYTICAL_LIGHT | (default_sky as i32 & 0xFF);
-            // The part holding the triangle's last index (the run's own
-            // index-buffer position, as `find_render_method_index_from_collision`
-            // finds the part).
-            let per_vertex_part = mesh
-                .parts
-                .iter()
-                .find(|p| (p.index_start..p.index_start + p.index_count).contains(&last))
-                .is_some_and(|p| p.flags.per_vertex_lightmap_part);
-            let terms = if per_vertex_part {
-                bs.lighting.clusters.get(usize::from(section)).copied().flatten().and_then(|c| {
-                    cluster_probe_index(tri[per_vertex_corner(s, t)], c.offset).and_then(|probe| per_vertex_terms(bs, c.block, probe))
-                })
-            } else {
-                let uv = [
-                    shade(vx[0].lightmap_texcoord.x, vx[1].lightmap_texcoord.x, vx[2].lightmap_texcoord.x, s, t),
-                    shade(vx[0].lightmap_texcoord.y, vx[1].lightmap_texcoord.y, vx[2].lightmap_texcoord.y, s, t),
-                ];
-                texel_terms(bs, uv)
-            };
-            match terms {
-                Some(terms) => {
-                    out.terms = terms;
-                    out.sun = terms[2][3];
-                    (ReachSampleOutcome::Success, Some(out))
-                }
-                None => (ReachSampleOutcome::HitButFailure, None),
-            }
-        }
+        let Some(terms) = no_lighting_data_sample(sampling) else { return failed };
+        (out.normal, out.albedo) = ([0.0, 0.0, 1.0], [1.0; 3]);
+        return (ReachSampleOutcome::Success, Some(lit(out, terms, 0)));
     }
+    let Some(cluster) = found.cluster else { return failed };
+    out.cluster = Some(cluster);
+    out.normal = unit_or_unchanged(out.surface_normal);
+    let terms = if found.part().is_some_and(|part| part.flags.per_vertex_lightmap_part) {
+        let block = bs.lighting.clusters.get(usize::from(cluster)).copied().flatten();
+        block.and_then(|block| per_vertex_terms(bs, block.block, cluster_probe_index(nearest, block.offset)?))
+    } else {
+        found.lightmap_texcoord(None).and_then(|uv| texel_terms(bs, uv))
+    };
+    let Some(terms) = terms else { return failed };
+    let light = if terms[2][3] > 0.0 {
+        cluster_analytical_light(bsp, hit.surface as usize, structure_sky_index(level, hit.bsp).unwrap_or(0))
+    } else {
+        0
+    };
+    (ReachSampleOutcome::Success, Some(lit(out, terms, light)))
+}
+
+/// The sky that lights a place of `bsp` with no lightmap data
+/// ([`DefaultSkyRule::ClusterThenBsp`]); 0 in a level without skies.
+fn sky_without_lightmap(level: &Level, bsp: BspIndex, cluster: Option<ClusterReference>) -> usize {
+    default_light_sky(level, DefaultSkyRule::ClusterThenBsp, bsp, cluster, None).map_or(0, usize::from)
 }
 
 /// `c_geometry_sampler::sample_air_probes` (X `0x82F48480`; 2-reach §2.3
-/// row 7): over the active BSPs' Lbsp `airprobes` whose `manual bsp flags`
-/// are empty or meet `bsps`, up to the six nearest, weighted `1/max(d,
-/// 0.01)³` and normalised; the 16 terms blended, the two direction triples
-/// renormalised; the analytical light of the heaviest probe. `None` with no
-/// probe.
-pub fn reach_sample_air_probes(level: &Level, bsps: BspMask, point: RealPoint3d) -> Option<(VmfTerms, i32)> {
+/// row 7): over the BSPs' Lbsp `airprobes` whose `manual bsp flags` are empty
+/// or name one of them, up to the six nearest, weighted `1/max(d, 0.01)³` and
+/// normalized; the 16 terms blended, the two direction triples renormalized;
+/// the analytical light of the heaviest probe. `None` with no probe.
+///
+/// Only probes nearer than `nearer_than` take part: after a ray's hit the game
+/// asks again with the hit's distance, and a probe that lies nearer than the
+/// lightmap point lights the object instead (Sapien `0x14119AAE0` at
+/// `0x14119B3AB`). Without a hit: infinity.
+pub fn reach_sample_air_probes(level: &ReachSampling, point: [f32; 3], nearer_than: f32) -> Option<(VmfTerms, i32)> {
+    let bsps = level.bsps.iter().fold(BspMask::EMPTY, |bsps, bsp| bsps.with(bsp.bsp));
+    let point = RealPoint3d { x: point[0], y: point[1], z: point[2] };
     let mut near: Vec<(f32, VmfTerms, i32)> = Vec::with_capacity(6);
-    for a in level.bsps.iter().filter_map(|b| b.lightmap.as_ref()).flat_map(|l| l.airprobes.iter()) {
+    for a in level.bsps.iter().filter_map(|bsp| bsp.lightmap.as_deref()).flat_map(|lightmap| &lightmap.airprobes) {
         let flags = u32::from(a.manual_bsp_flags as u16);
         if flags != 0 && flags & bsps.0 == 0 {
             continue;
         }
         let Some((terms, light)) = a.probe.as_ref().and_then(reach_probe) else { continue };
         let d = a.position.distance_to(point);
+        if d >= nearer_than {
+            continue;
+        }
         if near.len() < 6 {
             near.push((d, terms, light));
         } else if let Some((f, _)) = near.iter().enumerate().max_by(|x, y| x.1.0.total_cmp(&y.1.0))
@@ -612,7 +556,8 @@ pub fn reach_sample_air_probes(level: &Level, bsps: BspMask, point: RealPoint3d)
             near[f] = (d, terms, light);
         }
     }
-    blend_air_probes(&near)
+    let (terms, light) = blend_air_probes(&near)?;
+    Some((terms, level.light_id(light)))
 }
 
 /// The blend of [`reach_sample_air_probes`] over `(distance, terms, light)`.
@@ -639,16 +584,12 @@ pub fn blend_air_probes(near: &[(f32, VmfTerms, i32)]) -> Option<(VmfTerms, i32)
 }
 
 /// `lights_sky_lighting_at_point_new` (X `0x82BD23D8`; 2-reach §2.3 row 8):
-/// the sky of the point's cluster (its visible sky, the BSP's default sky
-/// outside every cluster), its `default dual vmf` and sun.
+/// the sky of the point's cluster (its visible sky, else its BSP's default
+/// sky; outside every cluster the first BSP's), its `default dual vmf` and sun.
 pub fn reach_sky_lighting_at_point(level: &Level, sampling: &ReachSampling, point: RealPoint3d) -> Option<(VmfTerms, i32)> {
-    let sky = match level.collision.cluster_at(level.active, point) {
-        Some(c) => level.portals.visible_sky(c).and_then(|s| usize::try_from(s).ok()),
-        None => None,
-    }
-    .or_else(|| level.bsps.first().and_then(|b| level.scenario.bsps.get(usize::from(b.index))?.default_sky.map(usize::from)))
-    .unwrap_or(0);
-    reach_sky_sample(sampling, sky)
+    let cluster = level.cluster_at(point.to_array());
+    let bsp = cluster.map(|cluster| cluster.bsp).or_else(|| level.bsps.first().map(|bsp| bsp.index))?;
+    reach_sky_sample(sampling, sky_without_lightmap(level, bsp, cluster))
 }
 
 #[cfg(test)]
@@ -657,7 +598,7 @@ mod tests {
 
     #[test]
     fn instance_sampling_preserves_the_baked_probe_and_the_records_analytical_light() {
-        use crate::geometry::lightprobe_definitions::{DualVmfProbe, StoredProbe};
+        use crate::geometry::lightprobe_definitions::DualVmfProbe;
         use blam_tags::math::floating_point_tools::f32_to_half;
         let mut source = DualVmfProbe { analytical_light_index: SKY_ANALYTICAL_LIGHT, ..Default::default() };
         source.vmf[3] = f32_to_half(0.25);
@@ -674,15 +615,15 @@ mod tests {
     #[test]
     fn the_air_probe_blend_weights_by_inverse_cube() {
         let probe = |c: f32, dir: [f32; 3]| -> VmfTerms { [[dir[0], dir[1], dir[2], 1.0], [c, c, c, 1.0], [dir[0], dir[1], dir[2], 1.0], [c, c, c, 0.0]] };
-        // One at 1 wu (colour 1), one at 2 wu (colour 9): weights 1 and 1/8.
+        // One at 1 wu (color 1), one at 2 wu (color 9): weights 1 and 1/8.
         let (t, light) = blend_air_probes(&[(1.0, probe(1.0, [0.0, 0.0, 1.0]), 7), (2.0, probe(9.0, [1.0, 0.0, 0.0]), 9)]).unwrap();
         let expect = (1.0 * 1.0 + 9.0 / 8.0) / (1.0 + 1.0 / 8.0);
         assert!((t[1][0] - expect).abs() < 1e-5);
-        // Directions renormalised; the heaviest probe's light.
+        // Directions renormalized; the heaviest probe's light.
         let len = (t[0][0] * t[0][0] + t[0][1] * t[0][1] + t[0][2] * t[0][2]).sqrt();
         assert!((len - 1.0).abs() < 1e-5);
         assert_eq!(light, 7);
-        // The disagreeing weighting (1/d) would give another colour.
+        // The disagreeing weighting (1/d) would give another color.
         let wrong = (1.0 + 9.0 / 2.0) / 1.5;
         assert!((t[1][0] - wrong).abs() > 0.5);
         assert!(blend_air_probes(&[]).is_none());
@@ -693,7 +634,7 @@ mod tests {
     /// `decompress_per_vertex` gives `(m/3)²`.
     #[test]
     fn per_vertex_samples_take_the_mask_unsquared() {
-        // Direction 1, mask code 2, ambient codes 31/0/15, colours 255/128/0.
+        // Direction 1, mask code 2, ambient codes 31/0/15, colors 255/128/0.
         let dword: u32 = 1 | (2 << 7) | (31 << 9) | (15 << 19) | (255 << 24);
         let word: u16 = 128;
         let mut b = [0u8; 6];
@@ -749,6 +690,37 @@ mod tests {
         let short = decode_dual_vmf_texel([0.0, 0.0, 0.0, 0.5], [[0.5, 0.5, 0.5, 0.6], [0.5, 0.5, 0.5, 0.5], [0.2, 0.2, 0.2, 0.5]], 2.0);
         let ts = texel_sample_terms(short);
         assert_eq!((ts[0], ts[1], ts[3]), (short[0], short[1], short[3]));
+    }
+
+    /// A sky's number is taken modulo the skies there are, so "none" (255) is
+    /// one of them too; a lamp's id stays.
+    #[test]
+    fn a_sky_number_goes_round() {
+        let sampling = ReachSampling { skies: vec![ReachSkyLighting::default(); 4], ..ReachSampling::default() };
+        assert_eq!(sampling.light_id(SKY_ANALYTICAL_LIGHT | 255), SKY_ANALYTICAL_LIGHT | 3);
+        assert_eq!(sampling.light_id(SKY_ANALYTICAL_LIGHT | 2), SKY_ANALYTICAL_LIGHT | 2);
+        for stays in [0, 7] {
+            assert_eq!(sampling.light_id(stays), stays);
+        }
+    }
+
+    /// Only probes nearer than the lightmap point that a ray met take part.
+    #[test]
+    fn air_probes_beyond_the_hit_are_left_out() {
+        use crate::geometry::lightprobe_definitions::DualVmfProbe;
+        use crate::scenario::scenario_lightmap::{AirProbe, LightmapKind};
+        let probe = |x: f32, analytical_light_index: i32| AirProbe {
+            position: RealPoint3d { x, y: 0.0, z: 0.0 },
+            probe: Some(StoredProbe::Reach(DualVmfProbe { analytical_light_index, ..Default::default() })),
+            ..Default::default()
+        };
+        let kind = LightmapKind::ReachDualVmf { a: TagReference::default(), b: TagReference::default(), scale: 1.0 };
+        let lightmap = LightmapBsp { airprobes: vec![probe(2.0, 7), probe(5.0, 9)], ..LightmapBsp::empty(kind) };
+        let sampling = ReachSampling { bsps: vec![ReachBspSampling { lightmap: Some(Arc::new(lightmap)), ..Default::default() }], ..Default::default() };
+        let light = |nearer_than: f32| reach_sample_air_probes(&sampling, [4.0, 0.0, 0.0], nearer_than).map(|(_, light)| light);
+        assert_eq!(light(f32::INFINITY), Some(9));
+        assert_eq!(light(1.5), Some(9));
+        assert_eq!(light(1.0), None);
     }
 
     /// An instance with no lighting data takes sky 0's dual vMF (the sky

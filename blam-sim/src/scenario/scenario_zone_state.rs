@@ -1,505 +1,963 @@
-//! The loaded level: the active zone set's BSPs read and assembled, with
-//! collision, the portal graph and the objects created (Ares
-//! `scenario/scenario_zone_state.cpp`). Package E-A, stage 2.
+//! The loaded level: the active BSPs with their collision, portals and
+//! lightmaps, the objects created for them, and what the renderer, the app and
+//! the sound read of them (Ares `scenario/scenario_zone_state.cpp`).
 //!
-//! [`level_load`] does what Sapien does on open, in this order:
+//! [`LoadedLevel::load`] does what Sapien does when it opens a scenario:
 //!
 //! 1. the scenario with its resources or children merged, its zone sets run
-//!    through the editor's postprocess, and Sapien's first selection (zone
-//!    set 0; Halo CE and Halo 2 BSP 0);
-//! 2. each active BSP: its collision, its structure (Halo 4: its prefabs
-//!    merged and its instance groups rebuilt), its geometry (the lightmap's
-//!    copy where the lightmap is valid), its lightmap records, each sbsp
-//!    parsed once;
-//! 3. the portal graph of the active BSPs with the zone set's stored PVS, its
-//!    audio clusters and attached skies rebuilt where the PVS is stale, the
-//!    `audio_cluster` flags located through the level's collision;
-//! 4. the placements' bounding spheres from their definitions, the tools'
-//!    attach pass (`can attach to bsp flags`, skies' `active on bsps`), and
-//!    the objects Sapien creates for the active BSPs.
+//!    through the editor's postprocess, and Sapien's first selection (zone set
+//!    0; Halo CE and Halo 2 BSP 0);
+//! 2. each active BSP, side by side: its structure (Halo 4 and Halo 2
+//!    Anniversary: with its prefabs), the lightmap that belongs to it, its drawn
+//!    meshes, its lighting info and its instance imposters;
+//! 3. the zone set's PVS, made again where it is stale, and the portal graph;
+//! 4. the placements' bounding spheres, the tools' attach pass and the objects
+//!    Sapien creates; then the doors these leave closed;
+//! 5. the assembly, the objects' models and the water, side by side; the flocks;
+//!    last the light samples, which need all of it.
 //!
-//! The parsed sbsp tags are held until the portal graph is built (it reads
-//! every active BSP's portals and seams together), then dropped.
+//! [`Level::load`] stops after the fourth step without the doors.
+//!
+//! A BSP's part of step 2 knows only the scenario and its own tags, and its raw
+//! tags live on the stack of that part: the largest tags of a level are gone
+//! before the next step begins. It never sees a [`Level`].
+//!
+//! A load that is given the level on show takes over the scenario and every BSP
+//! whose tags are still the same versions ([`BspKey`]).
 
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use blam_tags::tag_files::tag_fields::TagFieldType;
 use blam_tags::game::GameId;
-use blam_tags::math::{RealPlane3d, RealPoint3d};
-use blam_tags::{TagFile, TagStruct};
-
-use crate::geometry::geometry_definitions::{LevelGeometry, level_geometry_read_with};
-use crate::objects::object_placement::{CreatedObject, CreationOptions, ObjectType, object_placement_attach, objects_create_from_scenario};
-use crate::physics::collision_bsp::CollisionBspModel;
-use crate::physics::collisions::{BspCollision, LevelCollision};
-use crate::physics::havok_environment_halo4::{HavokEnvironment, HavokGroupFilter, QsTransform};
-use crate::scenario::scenario::{ScenarioError, ScenarioModel, scenario_load};
-use crate::scenario::scenario_constants::{BspIndex, BspMask};
-use blam_tags::game::GameFamily;
-use crate::scenario::scenario_lightmap::{LightmapBsp, ScenarioLightmapInfo, lightmap_bsp_read, lightmap_bsp_validity, scenario_lightmap_read};
-use crate::scenario::scenario_pvs::{CutsceneFlagInput, PvsRepairInputs, StoredZoneSetPvs, scenario_zone_set_pvs_repair_with, stored_zone_set_pvs};
-use crate::scenario::scenario_zone_sets::{BspSelection, ZoneSetMode, active_bsps, sapien_initial_selection, scenario_postprocess_zone_sets};
-use crate::structures::structure_instance_groups_halo4::{InstanceGroups, structure_instance_groups_build_halo4};
-use crate::structures::structure_prefabs_halo4::{PrefabReferenceOutcome, StructurePrefabMerge, prefab_geometry_append_halo4, structure_bsp_prefab_merge_halo4};
-use crate::structures::structures::{StructureBspModel, StructureError, structure_bsp_read, tag_ref_field};
-use crate::structures::structures_halo1::structure_bsp_read_halo1;
-use crate::structures::structures_halo2::structure_bsp_read_halo2;
-use crate::tag_files::BackendTags;
+use blam_tags::math::RealPoint3d;
+use blam_tags::paths::strip_extension_ignore_ascii_case;
+use blam_tags::tag_files::TagFileName;
+use blam_tags::{TagKey, TagLoadError, TagReadList, TagVersion};
 use blam_tags_definitions::runtime::TagReference;
-use crate::visibility::visibility_collection::{PortalGraph, portal_graph_build_with};
 
-/// A level ready to draw and query, owned and `Send`.
-#[derive(Debug)]
+use crate::ai::ai_flocks::place_flocks;
+use crate::cubemaps::cubemap::level_cubemaps;
+use crate::geometry::geometry_definitions::{GeometrySource, LevelGeometry, level_geometry};
+use crate::objects::object_definitions::ObjectDefinition;
+use crate::objects::object_placement::{
+    CreatedObject, CreationOptions, LevelObjects, MadeObject, ObjectInputs, ObjectType, level_objects, object_placement_attach, objects_create_from_scenario,
+};
+use crate::physics::collisions::{BspCollision, LeafLocator, LevelCollision};
+use crate::physics::havok_environment_halo4::HavokGroupFilter;
+use crate::physics::water_physics::{WaterRules, WaterVolumes};
+use crate::render::rasterizer_performance_throttles::{LevelThrottles, PerformanceThrottles};
+use crate::render::render_objects_static_lighting::ObjectLighter;
+use crate::scenario::level_media::LevelMedia;
+use crate::scenario::level_wind::LevelWind;
+use crate::scenario::par_map::par_map;
+use crate::scenario::scenario::{PlayerStart, ScenarioError, ScenarioModel, ScenarioSky};
+use crate::scenario::scenario_constants::{BspIndex, BspMask, PlacementSlot};
+use crate::scenario::scenario_layers::ScenarioLayers;
+use crate::scenario::scenario_level_assembly::LevelAssembly;
+use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapValidity, lightmap_bsp_validity};
+use crate::scenario::scenario_lightmap_reach::UberLightBsps;
+use crate::scenario::scenario_pvs::scenario_zone_set_pvs_repair;
+use crate::scenario::scenario_rules::PlacementBounds;
+use crate::scenario::scenario_zone_sets::{BspSelection, ZoneSetMode, active_bsps, sapien_initial_selection, scenario_postprocess_zone_sets};
+use crate::structures::structure_bsp_constants::ClusterReference;
+use crate::structures::structure_instance_groups_halo4::{InstanceGroups, structure_instance_groups_build_halo4};
+use crate::structures::structure_instance_imposters_reach::BspInstanceImposters;
+use crate::structures::structure_lighting_info_halo4::Halo4LightingInfo;
+use crate::structures::structure_lighting_info_reach::StructureLightingInfo;
+use crate::structures::structure_prefabs_halo4::{StructurePrefabMerge, structure_prefab_merge_halo4};
+use crate::structures::structure_seams::SeamMap;
+use crate::structures::structures::{StructureBspModel, StructureError, remap_surfaces};
+use crate::tag_files::Tags;
+use crate::visibility::structure_visibility::{StructureVisibility, portal_graph};
+use crate::visibility::visibility_collection::PortalGraph;
+use crate::visibility::visibility_doors_level::{LevelDoors, level_doors};
+
+/// The simulation side of a level. Everything is shared: a clone is a dozen
+/// counts.
+#[derive(Clone)]
 pub struct Level {
-    pub scenario: ScenarioModel,
-    pub active: BspMask,
-    pub bsps: Vec<LoadedBsp>,
-    pub collision: LevelCollision,
-    pub portals: PortalGraph,
-    pub objects: Vec<CreatedObject>,
-    /// What the load selected (Sapien's first selection unless given).
+    pub scenario: Arc<ScenarioModel>,
+    /// What the load selected: Sapien's first selection unless another was
+    /// asked for.
     pub selection: BspSelection,
-    /// What the load could not use (a BSP or lightmap tag that would not
-    /// read, a collision that would not decode).
-    pub warnings: Vec<String>,
-    pub stats: LevelStats,
+    pub active: BspMask,
+    pub creation: CreationOptions,
+    /// The active BSPs, ascending. One whose tag cannot be read is missing.
+    pub bsps: Vec<Arc<LoadedBsp>>,
+    pub collision: Arc<LevelCollision>,
+    pub portals: Arc<PortalGraph>,
+    pub seams: Arc<SeamMap>,
+    /// The creation order of the load, then what edits added. An index is never
+    /// reused or moved: `ObjectOrigin::Placed::created`. An object an edit took
+    /// away stays in its place with `gone` set.
+    pub objects: Arc<Vec<CreatedObject>>,
+    pub wind: Arc<LevelWind>,
+    pub media: Arc<LevelMedia>,
 }
 
-/// One active BSP.
-#[derive(Debug)]
+impl Level {
+    /// The level without what is drawn or heard of it, for tests and for tools
+    /// that only ask where things are.
+    pub fn load(tags: &Tags, inputs: &LevelInputs<'_>) -> Result<Self, LevelError> {
+        Ok(read_level(tags, inputs, &mut Clock::start())?.level)
+    }
+
+    /// The active BSP `index`.
+    pub fn bsp(&self, index: BspIndex) -> Option<&Arc<LoadedBsp>> {
+        self.bsps.iter().find(|bsp| bsp.index == index)
+    }
+
+    /// The cluster of the leaf that holds `point`, of the lowest active BSP
+    /// that has one.
+    pub fn cluster_at(&self, point: [f32; 3]) -> Option<ClusterReference> {
+        let [x, y, z] = point;
+        LeafLocator::cluster_at(&*self.collision, self.active, RealPoint3d { x, y, z })
+    }
+}
+
+/// One BSP with its lightmap. The next load takes it over when its [`BspKey`]
+/// is the same.
+#[derive(Clone)]
 pub struct LoadedBsp {
     pub index: BspIndex,
-    pub structure: StructureBspModel,
+    pub(crate) key: BspKey,
+    pub structure: Arc<StructureBspModel>,
+    /// The drawn meshes, in shared buffers: the same that the scene, the light
+    /// samplers and picking hold. Nothing else keeps vertices.
     pub geometry: LevelGeometry,
-    /// The lightmap records: Halo CE's and Halo 2's from their readers; from
-    /// Halo 3 on, the `Lbsp` when it is valid for this structure.
-    pub lightmap: Option<LightmapBsp>,
-    /// Halo 4: the prefab merge's record (`structure` already holds the
-    /// merged instances, meshes and materials); `None` for the other games.
-    pub prefabs: Option<StructurePrefabMerge>,
-    /// Halo 4: the instance groups rebuilt over the merged instances (the
-    /// loose tags' are stale), when the merge ran; the stored ones are
-    /// `structure_instance_groups_read_halo4` of the sbsp.
-    pub instance_groups: Option<InstanceGroups>,
+    /// Halo CE's of the BSP itself, Halo 2's of its row, later the scenario's
+    /// `Lbsp`, when it is valid for this structure.
+    pub lightmap: Option<Arc<LightmapBsp>>,
+    /// The cached tag form when this level renumbers the lightmap's IDs.
+    /// The runtime cache checks its bitmap dependencies on a zone switch.
+    unmapped_lightmap: Option<Arc<LightmapBsp>>,
+    pub lightmap_validity: Option<LightmapValidity>,
+    /// Halo 4 and Halo 2 Anniversary: what the prefab merge did. `structure`
+    /// already holds the merged instances, meshes and materials.
+    pub prefabs: Option<Arc<StructurePrefabMerge>>,
+    /// Halo 4 and Halo 2 Anniversary: made over the merged instances, for the
+    /// loose tag's own are stale; without a merge, and in Reach, the stored
+    /// ones (`structure.instance_groups`).
+    pub instance_groups: Option<Arc<InstanceGroups>>,
+    pub lighting_info: BspLightingInfo,
+    pub imposters: Option<Arc<BspInstanceImposters>>,
 }
 
-/// How long each step took and how much it read.
-#[derive(Debug, Clone, Default)]
-pub struct LevelStats {
-    /// `(step, milliseconds)`, in load order.
-    pub steps: Vec<(&'static str, f64)>,
-    /// Tags read through the provider.
-    pub tags_read: usize,
-    /// Distinct object definitions read for their bounding spheres.
-    pub definitions_read: usize,
+/// The finished `scenario_structure_lighting_info` of a BSP.
+#[derive(Clone, Default)]
+pub enum BspLightingInfo {
+    #[default]
+    None,
+    Reach(Arc<StructureLightingInfo>),
+    Halo4(Arc<Halo4LightingInfo>),
 }
 
-impl LevelStats {
-    fn step(&mut self, name: &'static str, since: &mut Instant) {
-        self.steps.push((name, since.elapsed().as_secs_f64() * 1000.0));
-        *since = Instant::now();
+impl BspLightingInfo {
+    /// Whether both are one and the same form.
+    fn is(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::None, Self::None) => true,
+            (Self::Reach(own), Self::Reach(others)) => Arc::ptr_eq(own, others),
+            (Self::Halo4(own), Self::Halo4(others)) => Arc::ptr_eq(own, others),
+            (Self::None | Self::Reach(_) | Self::Halo4(_), _) => false,
+        }
+    }
+}
+
+/// What a [`LoadedBsp`] was made from. The same key, the same content: the
+/// versions of the `sbsp`, of its lightmap, lighting info and imposters and of
+/// its prefabs in merge order, the BSP's index and the game.
+#[derive(Clone, Debug)]
+pub(crate) struct BspKey {
+    game: GameId,
+    index: BspIndex,
+    /// What the scenario names: the structure, its lighting info, Halo 2's
+    /// lightmap, the scenario's lightmap.
+    named: [Option<TagReference>; 4],
+    /// The tag of [`LoadedBsp::lightmap`].
+    lightmap: Option<TagKey>,
+    tags: Vec<(TagReference, TagVersion)>,
+}
+
+/// By [`TagVersion::same`]: a file whose disk did not answer is equal to
+/// nothing, itself included, and its BSP is read again.
+impl PartialEq for BspKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.game == other.game
+            && self.index == other.index
+            && self.named == other.named
+            && self.lightmap == other.lightmap
+            && self.tags.len() == other.tags.len()
+            && self.tags.iter().zip(&other.tags).all(|((tag, version), (other_tag, other_version))| tag == other_tag && version.same(other_version))
+    }
+}
+
+impl BspKey {
+    fn of(scenario: &ScenarioModel, index: BspIndex, lightmap: Option<TagKey>, made_from: Vec<TagReference>, tags: &Tags) -> Self {
+        let row = scenario.bsps.get(usize::from(index));
+        let named = [
+            row.and_then(|row| row.structure.clone()),
+            row.and_then(|row| row.lighting_info.clone()),
+            row.and_then(|row| row.lightmap.clone()),
+            scenario.settings.lightmap.clone(),
+        ];
+        let versioned = |tag: TagReference| {
+            let version = version_of(tags, &tag);
+            (tag, version)
+        };
+        let tags = made_from.into_iter().map(versioned).collect();
+        Self { game: scenario.game, index, named, lightmap, tags }
     }
 
-    /// The whole load, in milliseconds.
-    pub fn total_ms(&self) -> f64 {
-        self.steps.iter().map(|(_, ms)| ms).sum()
+    /// Whether this job would read the same BSP again. All its tags are in the
+    /// job's read list afterwards.
+    fn is_current(&self, scenario: &ScenarioModel, tags: &Tags) -> bool {
+        let made_from = self.tags.iter().map(|(tag, _)| tag.clone()).collect();
+        *self == Self::of(scenario, self.index, self.lightmap.clone(), made_from, tags)
     }
 }
 
-/// Why a level couldn't be loaded.
+/// The version this job sees of `tag`. Noted like a load, nothing is parsed.
+fn version_of(tags: &Tags, tag: &TagReference) -> TagVersion {
+    let named = tag.group.and_then(|group| Some((group, tags.group_name(group)?)));
+    let Some((group, group_name)) = named else { return TagVersion::Missing };
+    // Some old tags write a name with its extension.
+    let name = strip_extension_ignore_ascii_case(&tag.path, &group_name);
+    tags.view().version(&TagFileName::new(group, &*group_name, name.replace('/', "\\")))
+}
+
+/// Why a level could not be loaded.
 #[derive(Debug, Clone)]
 pub enum LevelError {
     Scenario(ScenarioError),
     Structure(StructureError),
+    /// The job was cancelled: give up quietly.
+    Cancelled,
 }
 
+impl std::fmt::Display for LevelError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LevelError::Scenario(ScenarioError::Tag(error)) => write!(formatter, "{error}"),
+            LevelError::Scenario(ScenarioError::UnsupportedGame(game)) => write!(formatter, "levels of {} are not read", game.as_str()),
+            LevelError::Structure(error) => write!(formatter, "{error}"),
+            LevelError::Cancelled => formatter.write_str("cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for LevelError {}
+
 impl From<ScenarioError> for LevelError {
-    fn from(e: ScenarioError) -> Self {
-        LevelError::Scenario(e)
+    fn from(error: ScenarioError) -> Self {
+        match error {
+            ScenarioError::Tag(TagLoadError::Cancelled) => LevelError::Cancelled,
+            error => LevelError::Scenario(error),
+        }
     }
 }
 
 impl From<StructureError> for LevelError {
-    fn from(e: StructureError) -> Self {
-        LevelError::Structure(e)
+    fn from(error: StructureError) -> Self {
+        match error {
+            StructureError::Tag(TagLoadError::Cancelled) => LevelError::Cancelled,
+            error => LevelError::Structure(error),
+        }
     }
 }
 
-// A level is built on a worker and handed back.
+/// Asked between the steps of a load.
+pub(super) fn go_on(tags: &Tags) -> Result<(), LevelError> {
+    if tags.is_cancelled() { Err(LevelError::Cancelled) } else { Ok(()) }
+}
+
+/// Everything a level gives the renderer, the app and the sound.
+#[derive(Clone)]
+pub struct LoadedLevel {
+    pub level: Level,
+    pub assembly: Arc<LevelAssembly>,
+    pub objects: Arc<LevelObjects>,
+    pub water: Arc<WaterVolumes>,
+    pub lighter: Arc<ObjectLighter>,
+    pub throttles: Arc<LevelThrottles>,
+    /// `None`: no machine blocks a portal in this level.
+    pub doors: Option<Arc<LevelDoors>>,
+    /// Where the camera starts: the first player start. Without one the
+    /// renderer takes a place from the bounds.
+    pub start: Option<PlayerStart>,
+    /// `(step, milliseconds)` in load order.
+    pub steps: Arc<Vec<(&'static str, f64)>>,
+    pub(super) read: Arc<ScenarioRead>,
+}
+
+impl std::ops::Deref for LoadedLevel {
+    type Target = Level;
+
+    fn deref(&self) -> &Level {
+        &self.level
+    }
+}
+
+// A level is built on a worker, handed back and shared.
 const _: fn() = || {
-    fn send<T: Send>() {}
-    send::<Level>();
+    fn shared<T: Send + Sync>() {}
+    shared::<Level>();
+    shared::<LoadedLevel>();
 };
 
-/// The level of `scenario` for `sel` (Sapien's initial selection when
-/// `None`), each tag read once and dropped.
-pub fn level_load(p: &BackendTags, scenario: &str, sel: Option<BspSelection>, o: &CreationOptions) -> Result<Level, LevelError> {
-    let reads_before = p.read_count();
-    let mut stats = LevelStats::default();
-    let mut warnings = Vec::new();
-    let mut clock = Instant::now();
+/// What the next load needs to take the scenario over.
+pub(super) struct ScenarioRead {
+    /// The skies as the tag stores them. The attach pass writes the active BSPs
+    /// into them, and from Reach on it leaves a sky alone that has some: with
+    /// another zone set it has to begin from these.
+    pub(super) stored_skies: Arc<Vec<ScenarioSky>>,
+    /// Every tag the scenario model was made from, at the version read.
+    pub(super) tags: TagReadList,
+}
 
+pub struct LevelInputs<'a> {
+    pub scenario: &'a str,
+    /// `None`: [`sapien_initial_selection`].
+    pub selection: Option<BspSelection>,
+    pub creation: CreationOptions,
+    /// The level on show, for a switch or a reload: the scenario model and
+    /// every BSP whose tags are the same are taken over.
+    pub previous: Option<&'a LoadedLevel>,
+    pub threads: usize,
+}
+
+/// How long each step took.
+struct Clock {
+    since: Instant,
+    steps: Vec<(&'static str, f64)>,
+}
+
+impl Clock {
+    fn start() -> Self {
+        Self { since: Instant::now(), steps: Vec::new() }
+    }
+
+    fn step(&mut self, name: &'static str) {
+        self.steps.push((name, self.since.elapsed().as_secs_f64() * 1000.0));
+        self.since = Instant::now();
+    }
+}
+
+/// Creatures of a flock are placed by the level's own random numbers: the same
+/// each time it is opened.
+const FLOCK_SEED: u64 = 0;
+
+/// The three large steps that need the finished [`Level`] and not each other.
+#[derive(Clone, Copy)]
+enum Step {
+    Assembly,
+    Objects,
+    Water,
+}
+
+enum StepDone {
+    Assembly(Result<Arc<LevelAssembly>, LevelError>),
+    Objects(LevelObjects),
+    Water(Arc<WaterVolumes>),
+}
+
+impl LoadedLevel {
+    pub fn load(tags: &Tags, inputs: &LevelInputs<'_>) -> Result<Self, LevelError> {
+        let mut clock = Clock::start();
+        // The scenario's tags are read for the model and again for the
+        // decorators' placements, which the model does not keep. Held here, they
+        // are parsed once.
+        let decorated = tags.rules().scenario.steps.decorators;
+        let layers = if decorated { Some(ScenarioLayers::open(tags, inputs.scenario)?) } else { None };
+        let ReadLevel { level, read, definitions } = read_level(tags, inputs, &mut clock)?;
+
+        let scenario = tags.tag((b"scnr", inputs.scenario)).map_err(ScenarioError::Tag)?;
+        let throttles = PerformanceThrottles::level(tags, &scenario);
+        drop(scenario);
+        let doors = doors_of(&level, tags);
+        let cubemaps = level_cubemaps(&level, tags);
+        clock.step("doors and cube maps");
+        go_on(tags)?;
+
+        let threads = inputs.threads;
+        let steps = [Step::Assembly, Step::Objects, Step::Water];
+        let done = par_map(&steps, threads, |step| match step {
+            Step::Assembly => StepDone::Assembly(LevelAssembly::build(&level, &cubemaps, &throttles, tags, threads).map(Arc::new)),
+            Step::Objects => {
+                let inputs = ObjectInputs { cubemaps: &cubemaps, held_weapons: true };
+                StepDone::Objects(level_objects(&level, &inputs, tags))
+            }
+            Step::Water => StepDone::Water(Arc::new(WaterVolumes::read(&level, WaterRules::of(tags.game()), tags))),
+        });
+        drop(layers);
+        drop(definitions);
+        go_on(tags)?;
+        let (mut assembly, mut objects, mut water) = (None, None, None);
+        for step in done {
+            match step {
+                StepDone::Assembly(made) => assembly = Some(made?),
+                StepDone::Objects(made) => objects = Some(made),
+                StepDone::Water(made) => water = Some(made),
+            }
+        }
+        // Each step gave its own.
+        let (Some(assembly), Some(mut objects), Some(water)) = (assembly, objects, water) else { return Err(LevelError::Cancelled) };
+        clock.step("assembly, objects, water");
+
+        let flocks = place_flocks(&level, &objects, FLOCK_SEED);
+        if !flocks.is_empty() {
+            let creatures: Vec<MadeObject> = flocks
+                .into_iter()
+                .map(|creature| MadeObject { definition: creature.creature, variant: String::new(), transform: creature.transform })
+                .collect();
+            objects.add_made(&creatures, tags);
+        }
+        clock.step("flocks");
+        go_on(tags)?;
+
+        let lighter = ObjectLighter::new(&level, Arc::clone(&level.collision), tags);
+        clock.step("light samples");
+        go_on(tags)?;
+
+        let start = level.scenario.first_start();
+        let mut steps = clock.steps;
+        steps.extend(assembly.steps.iter().copied());
+        Ok(Self {
+            level,
+            assembly,
+            objects: Arc::new(objects),
+            water,
+            lighter: Arc::new(lighter),
+            throttles: Arc::new(throttles),
+            doors,
+            start,
+            steps: Arc::new(steps),
+            read,
+        })
+    }
+}
+
+/// The doors of the still view, `None` when no machine owns a portal: then
+/// every portal is as the graph has it.
+pub(super) fn doors_of(level: &Level, tags: &Tags) -> Option<Arc<LevelDoors>> {
+    let doors = level_doors(level, tags);
+    for warning in &doors.warnings {
+        tags.note(warning.as_str());
+    }
+    (doors.owned > 0).then(|| Arc::new(doors))
+}
+
+/// A [`Level`] and what its load still holds.
+struct ReadLevel {
+    level: Level,
+    read: Arc<ScenarioRead>,
+    /// The forms of the placed objects' definitions, asked for their bounds:
+    /// held until the objects are built, which ask for the same ones.
+    definitions: Vec<Arc<ObjectDefinition>>,
+}
+
+fn read_level(tags: &Tags, inputs: &LevelInputs<'_>, clock: &mut Clock) -> Result<ReadLevel, LevelError> {
     // 1. The scenario and the selection.
-    let mut m = scenario_load(p, scenario)?;
-    scenario_postprocess_zone_sets(&mut m, ZoneSetMode::Editor);
-    let selection = sel.unwrap_or_else(|| sapien_initial_selection(&m));
-    let active = active_bsps(&m, selection);
-    let game = m.game;
-    let gen3 = matches!(m.family, GameFamily::Halo3 | GameFamily::Reach | GameFamily::Halo4);
-    stats.step("scenario", &mut clock);
+    let (mut scenario, read) = read_scenario(tags, inputs)?;
+    let selection = inputs.selection.unwrap_or_else(|| sapien_initial_selection(&scenario));
+    let active = active_bsps(&scenario, selection);
+    clock.step("scenario");
+    go_on(tags)?;
 
-    // 2. Each active BSP.
-    let lightmaps = if gen3 {
-        match m.lightmap.as_ref().map(|r| p.read_reference_shared(r)) {
-            Some(Ok(t)) => scenario_lightmap_read(&t, game),
-            Some(Err(e)) => {
-                warnings.push(format!("scenario lightmap: {e}"));
-                ScenarioLightmapInfo::default()
-            }
-            None => ScenarioLightmapInfo::default(),
-        }
-    } else {
-        ScenarioLightmapInfo::default()
-    };
-    let mut collision = LevelCollision::new();
-    let mut bsps = Vec::new();
-    let mut sbsp_tags: Vec<(BspIndex, std::sync::Arc<TagFile>)> = Vec::new();
-    for b in active.iter() {
-        let Some(r) = m.bsps.get(b as usize).and_then(|x| x.structure.clone()) else { continue };
-        let tag = match p.read_reference_shared(&r) {
-            Ok(t) => t,
-            Err(e) => {
-                warnings.push(format!("bsp {b} {}: {e}", r.path));
-                continue;
-            }
-        };
-        // The collision first: Halo 4's prefab merge places each prefab
-        // instance in clusters through it. Decoded once, then kept.
-        let mut bsp_collision = BspCollision::from_structure_bsp(b, tag.root(), game);
-        let structure_collision = bsp_collision.as_ref().ok().map(|c| &c.structure);
-        bsps.push(read_bsp(p, &m, b, &tag, structure_collision, &lightmaps, &mut warnings)?);
-        // Halo 4: the prefabs' Havok shapes join the BSP's environment.
-        if let (Ok(c), Some(merge)) = (bsp_collision.as_mut(), bsps.last().and_then(|l| l.prefabs.as_ref())) {
-            let w = halo4_add_prefab_havok(p, merge, &mut c.instances.havok);
-            warnings.extend(w.into_iter().map(|w| format!("bsp {b} prefab havok: {w}")));
-        }
-        match bsp_collision {
-            Ok(c) => collision.insert(c),
-            Err(e) => warnings.push(format!("bsp {b} collision: {e}")),
-        }
-        sbsp_tags.push((b, tag));
+    // 2. The active BSPs. Read the shared scenario lightmap only if a BSP needs
+    // building; each job reads only its own BSP and the referenced lightmap.
+    let lightmap_sets = OnceLock::new();
+    let indices: Vec<BspIndex> = active.iter().collect();
+    let read_bsps = par_map(&indices, inputs.threads, |index| read_bsp(tags, &scenario, *index, inputs.previous, &lightmap_sets));
+    let mut bsps = Vec::with_capacity(indices.len());
+    let mut collision = LevelCollision::default();
+    for bsp in read_bsps {
+        let Some((bsp, bsp_collision)) = bsp? else { continue };
+        collision.insert(bsp.index, bsp_collision);
+        bsps.push(bsp);
     }
-    if matches!(game, GameId::Halo4 | GameId::Halo2Amp) {
-        collision.havok_filter = halo4_havok_group_filter(p, &mut warnings);
-        for b in &collision.bsps {
-            if let Some(e) = &b.instances.havok_error {
-                warnings.push(format!("bsp {}: {e}", b.index));
+    if merges_prefabs(scenario.game) {
+        collision.havok_filter = havok_group_filter(tags);
+        for (index, bsp) in &collision.bsps {
+            if let Some(error) = &bsp.instances.havok_error {
+                tags.note(format!("bsp {index}: {error}"));
             }
         }
     }
-    stats.step("bsps", &mut clock);
+    clock.step("bsps");
+    go_on(tags)?;
 
-    // 3. The portal graph, with the zone set's stored PVS repaired where stale.
-    // The zone set's stored PVS (Halo 3 on), in the visibility package's form.
-    let stored: Option<StoredZoneSetPvs> = match selection {
-        BspSelection::ZoneSet(z) => stored_zone_set_pvs(&m, z),
-        BspSelection::SingleBsp(_) => None,
+    // 3. The portal graph.
+    let portals = read_portals(tags, &scenario, selection, &bsps, &collision);
+    clock.step("portals");
+    go_on(tags)?;
+
+    // 4. The placements and the objects.
+    let slots: Vec<PlacementSlot> = scenario.placements.living().map(|(slot, _)| slot).collect();
+    let definitions = read_placement_bounds(tags, &mut scenario, &slots, inputs.threads);
+    go_on(tags)?;
+    object_placement_attach(&mut scenario, active, &cluster_skies(&bsps), &collision);
+    let objects = objects_create_from_scenario(&scenario, active, &inputs.creation, &collision);
+    let wind = LevelWind::read(&scenario, &bsps, tags);
+    let media = LevelMedia::read(&scenario, &bsps, tags);
+    clock.step("placements");
+    go_on(tags)?;
+
+    let level = Level {
+        scenario: Arc::new(scenario),
+        selection,
+        active,
+        creation: inputs.creation.clone(),
+        bsps,
+        collision: Arc::new(collision),
+        seams: Arc::new(portals.seams.clone()),
+        portals: Arc::new(portals),
+        objects: Arc::new(objects),
+        wind: Arc::new(wind),
+        media: Arc::new(media),
     };
-    let seams = match m.structure_seams.as_ref().map(|r| p.read_reference_shared(r)) {
-        Some(Ok(t)) => Some(t),
-        Some(Err(e)) => {
-            warnings.push(format!("structure seams: {e}"));
-            None
-        }
-        None => None,
-    };
-    let mut portals = {
-        let no_planes: &[RealPlane3d] = &[];
-        let inputs: Vec<(BspIndex, TagStruct<'_>, &[RealPlane3d])> = sbsp_tags
-            .iter()
-            .map(|(b, t)| (*b, t.root(), collision.bsp(*b).map_or(no_planes, |c| c.structure.planes.as_slice())))
-            .collect();
-        portal_graph_build_with(game, &inputs, stored.as_ref(), seams.as_deref())
-    };
-    if let Some(stored) = stored {
-        let inputs = PvsRepairInputs {
-            game: Some(game),
-            stored: Some(stored),
-            cutscene_flags: m.cutscene_flags.iter().map(|f| CutsceneFlagInput { name: f.name.clone(), position: f.position }).collect(),
-            sky_count: m.skies.len(),
-            default_skies: active
-                .iter()
-                .map(|b| (b, m.bsps.get(b as usize).and_then(|x| x.default_sky).and_then(|s| i16::try_from(s).ok())))
-                .collect(),
-        };
-        scenario_zone_set_pvs_repair_with(&inputs, &portals, Some(&collision)).apply(&mut portals);
+    Ok(ReadLevel { level, read, definitions })
+}
+
+/// The scenario model with its zone sets as the editor has them: the one on
+/// show while none of its tags has changed, else read.
+fn read_scenario(tags: &Tags, inputs: &LevelInputs<'_>) -> Result<(ScenarioModel, Arc<ScenarioRead>), LevelError> {
+    if let Some(previous) = inputs.previous
+        && let Ok(asked) = tags.key((b"scnr", inputs.scenario))
+        && previous.level.scenario.layers.first().is_some_and(|scenario| scenario.key == asked)
+        && are_current(&previous.read.tags, tags)
+    {
+        let mut scenario = ScenarioModel::clone(&previous.level.scenario);
+        scenario.skies = Arc::clone(&previous.read.stored_skies);
+        return Ok((scenario, Arc::clone(&previous.read)));
     }
-    drop(sbsp_tags);
-    drop(seams);
-    stats.step("portals", &mut clock);
+    let mut scenario = ScenarioModel::load(tags, inputs.scenario)?;
+    let read = ScenarioRead { stored_skies: Arc::clone(&scenario.skies), tags: tags.view().read_list() };
+    scenario_postprocess_zone_sets(&mut scenario, ZoneSetMode::Editor);
+    Ok((scenario, Arc::new(read)))
+}
 
-    // 4. Placements: bounds, the attach pass, the objects.
-    if gen3 {
-        stats.definitions_read = read_placement_bounds(p, &mut m);
-    } else if m.family == GameFamily::Halo1 {
-        stats.definitions_read = read_halo1_placement_bounds(p, &mut m);
+/// Whether this job sees every tag of `read` as it was read. If so they are in
+/// its read list afterwards.
+fn are_current(read: &TagReadList, tags: &Tags) -> bool {
+    // A key has its name in lower case, which a disk that tells letter cases
+    // apart may not know. The store is asked first, so that such a name is
+    // never what the job itself holds the tag for: missing.
+    let named = |(tag, version): (&TagKey, &TagVersion)| {
+        let group_name = tags.group_name(tag.group)?;
+        let name = TagFileName::new(tag.group, &*group_name, tag.name.as_str());
+        tags.view().store().version(&name).same(version).then_some(name)
+    };
+    let Some(names) = read.iter().map(named).collect::<Option<Vec<TagFileName>>>() else { return false };
+    !names.is_empty() && names.iter().zip(read.iter()).all(|(name, (_, version))| tags.view().version(name).same(version))
+}
+
+/// Whether a game's structures are put together with prefabs, which also
+/// brings Havok shapes the rays meet.
+fn merges_prefabs(game: GameId) -> bool {
+    match game {
+        GameId::Halo4 | GameId::Halo2Amp => true,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo5 => false,
     }
-    let cluster_skies: Vec<(BspIndex, Vec<Option<i16>>)> =
-        bsps.iter().map(|b: &LoadedBsp| (b.index, b.structure.clusters.iter().map(|c| c.sky).collect())).collect();
-    object_placement_attach(&mut m, active, &cluster_skies, &collision);
-    let objects = objects_create_from_scenario(&m, active, o, &collision);
-    stats.step("objects", &mut clock);
-    stats.tags_read = p.read_count() - reads_before;
-
-    Ok(Level { scenario: m, active, bsps, collision, portals, objects, selection, warnings, stats })
 }
 
 /// Halo 4's Havok group filter: the globals' `havok collision filter` tag
 /// (what `sub_1406D55B0` in Sapien reads through the global `hcfd` tag).
-fn halo4_havok_group_filter(p: &BackendTags, warnings: &mut Vec<String>) -> Option<HavokGroupFilter> {
-    let globals = match p.read_tag_shared("globals", "globals\\globals") {
-        Ok(t) => t,
-        Err(e) => {
-            warnings.push(format!("globals: {e} (no Havok collision filter: Halo 4 rays meet the structure BSP)"));
+fn havok_group_filter(tags: &Tags) -> Option<HavokGroupFilter> {
+    let globals = match tags.tag(("globals", r"globals\globals")) {
+        Ok(globals) => globals,
+        Err(TagLoadError::Cancelled) => return None,
+        Err(error) => {
+            tags.note(format!("{error} (no Havok collision filter: Halo 4 rays meet the structure BSP)"));
             return None;
         }
     };
-    let Some(r) = tag_ref_field(&globals.root(), "havok collision filter") else {
-        warnings.push("globals: no havok collision filter (Halo 4 rays meet the structure BSP)".into());
+    let Some(filter) = globals.root().reference("havok collision filter") else {
+        tags.note("globals: no havok collision filter (Halo 4 rays meet the structure BSP)");
         return None;
     };
-    drop(globals);
-    match p.read_reference_shared(&r) {
-        Ok(t) => HavokGroupFilter::from_tag(t.root()),
-        Err(e) => {
-            warnings.push(format!("havok collision filter {}: {e}", r.path));
-            None
-        }
-    }
+    let filter = tags.noted(tags.tag(filter))?;
+    HavokGroupFilter::from_tag(filter.root())
 }
 
-/// Each merged prefab reference's Havok shapes placed in `env`
-/// (`PrefabBuilder::AddExternalReferencesToBSP` → `AddHavokDataToBSP` /
-/// `AddHavokInstanceToBSP`, Sapien M `0x14057E470` → `0x14057FAE0` /
-/// `0x1405806B0`): skipped when the reference's `instance flags Mask` and
-/// `override flags` both set `render only` (bit 1, M `0x14057F214`); placed
-/// by the reference's composed matrix with `userData` the level's instance
-/// count before its instances were appended (M `0x14057F347`, `+0x274`).
-/// Each prefab BSP's blobs are read once.
-fn halo4_add_prefab_havok(p: &BackendTags, merge: &StructurePrefabMerge, env: &mut HavokEnvironment) -> Vec<String> {
-    let mut warnings = Vec::new();
-    let mut palette: HashMap<u16, Option<usize>> = HashMap::new();
-    for r in &merge.references {
-        let PrefabReferenceOutcome::Merged { prefab_bsp, first_instance, .. } = r.outcome else { continue };
-        if r.flags_mask & 2 != 0 && r.override_flags & 2 != 0 {
-            continue;
-        }
-        let slot = *palette.entry(prefab_bsp).or_insert_with(|| {
-            let bsp = &merge.prefab_bsps.get(usize::from(prefab_bsp))?.bsp;
-            let tag = match p.read_reference_shared(bsp) {
-                Ok(t) => t,
-                Err(e) => {
-                    warnings.push(format!("{}: {e}", bsp.path));
-                    return None;
-                }
-            };
-            match HavokEnvironment::from_structure_bsp(tag.root()) {
-                Ok(h) => {
-                    env.prefabs.push(h.compounds);
-                    Some(env.prefabs.len() - 1)
-                }
-                Err(e) => {
-                    warnings.push(format!("{}: {e}", bsp.path));
-                    None
-                }
-            }
-        });
-        let Some(slot) = slot else { continue };
-        let m = &r.transform;
-        let t = QsTransform::from_matrix(
-            m.scale,
-            [m.forward.i, m.forward.j, m.forward.k],
-            [m.left.i, m.left.j, m.left.k],
-            [m.up.i, m.up.j, m.up.k],
-            [m.position.x, m.position.y, m.position.z],
-        );
-        env.place_prefab(slot, t, first_instance);
-    }
-    warnings
-}
+// ---------------------------------------------------------------------------
+// One BSP
 
-/// One active BSP's structure, geometry and lightmap, by family.
+/// A BSP and its collision, which the level keeps in a table of its own.
+type ReadBsp = (Arc<LoadedBsp>, Arc<BspCollision>);
+
+/// One active BSP: the one on show while its tags are the same, else read.
+/// `None`, with a note: the scenario names none, or its tag cannot be read.
 fn read_bsp(
-    p: &BackendTags,
-    m: &ScenarioModel,
-    b: BspIndex,
-    sbsp: &TagFile,
-    collision: Option<&CollisionBspModel>,
-    lightmaps: &ScenarioLightmapInfo,
-    warnings: &mut Vec<String>,
-) -> Result<LoadedBsp, StructureError> {
-    let game = m.game;
-    match m.family {
-        GameFamily::Halo1 => {
-            let (mut structure, geometry, lightmap) = structure_bsp_read_halo1(sbsp)?;
-            structure.bsp_index = Some(b);
-            Ok(LoadedBsp { index: b, structure, geometry, lightmap: Some(lightmap), prefabs: None, instance_groups: None })
-        }
-        GameFamily::Halo2 => {
-            // The BSP's `structure lightmap` (`scenario_structure_lightmap`).
-            let ltmp = read_optional(p, m.bsps.get(b as usize).and_then(|x| x.lightmap.as_ref()), warnings);
-            let (mut structure, geometry, lightmap) = structure_bsp_read_halo2(sbsp, ltmp.as_deref())?;
-            structure.bsp_index = Some(b);
-            Ok(LoadedBsp { index: b, structure, geometry, lightmap: Some(lightmap), prefabs: None, instance_groups: None })
-        }
-        _ => {
-            let mut structure = structure_bsp_read(sbsp, game)?;
-            structure.bsp_index = Some(b);
-            // Halo 4: the prefab merge, then the instance groups over every
-            // instance, as the sbsp's load runs them (M `0x14015AD40`); the
-            // lightmap's validity below sees the merged counts.
-            let prefabs = (m.family == GameFamily::Halo4).then(|| structure_bsp_prefab_merge_halo4(p, sbsp, &mut structure, collision));
-            if let Some(merge) = &prefabs {
-                warnings.extend(merge.warnings.iter().map(|w| format!("bsp {b} prefabs: {w}")));
-            }
-            let instance_groups = prefabs.as_ref().filter(|merge| merge.ran).map(|merge| structure_instance_groups_build_halo4(&mut structure, merge));
-            // The `Lbsp` of the scenario lightmap's per-pixel set at the BSP's
-            // index; Halo 3 and ODST fall back to the per-vertex set.
-            let mut lbsp = read_optional(p, lightmaps.per_pixel.get(b as usize).and_then(Option::as_ref), warnings);
-            let valid = |l: &std::sync::Arc<TagFile>| lightmap_bsp_validity(&structure, l).any_valid(game);
-            if matches!(game, GameId::Halo3 | GameId::Halo3Odst)
-                && !lbsp.as_ref().is_some_and(valid)
-                && let Some(pv) = read_optional(p, lightmaps.per_vertex.get(b as usize).and_then(Option::as_ref), warnings)
-            {
-                lbsp = Some(pv);
-            }
-            if let Some(l) = &lbsp
-                && l.root().read_int_any("bsp reference index").is_some_and(|i| i != i128::from(b))
-            {
-                warnings.push(format!("bsp {b}: its lightmap names another bsp reference index"));
-            }
-            let mut geometry = level_geometry_read_with(sbsp, &structure, lbsp.as_deref())?;
-            // Drawn from the structure's own geometry, the prefab meshes come
-            // from their prefab BSPs.
-            if let Some(merge) = &prefabs {
-                warnings.extend(prefab_geometry_append_halo4(p, merge, &mut geometry).into_iter().map(|w| format!("bsp {b} prefab geometry: {w}")));
-            }
-            let lightmap = match &lbsp {
-                Some(l) if valid(l) => match lightmap_bsp_read(l, game) {
-                    Ok(x) => Some(x),
-                    Err(e) => {
-                        warnings.push(format!("bsp {b} lightmap: {e}"));
-                        None
-                    }
-                },
-                _ => None,
-            };
-            Ok(LoadedBsp { index: b, structure, geometry, lightmap, prefabs, instance_groups })
-        }
+    tags: &Tags,
+    scenario: &ScenarioModel,
+    index: BspIndex,
+    previous: Option<&LoadedLevel>,
+    sets: &OnceLock<Option<LightmapSets>>,
+) -> Result<Option<ReadBsp>, LevelError> {
+    go_on(tags)?;
+    let Some(named) = scenario.bsps.get(usize::from(index)).and_then(|row| row.structure.as_ref()) else { return Ok(None) };
+    if let Some(same) = previous.and_then(|previous| taken_over(tags, scenario, index, previous)) {
+        return Ok(Some(same));
     }
-}
-
-fn read_optional(p: &BackendTags, r: Option<&TagReference>, warnings: &mut Vec<String>) -> Option<std::sync::Arc<TagFile>> {
-    let r = r?;
-    match p.read_reference_shared(r) {
-        Ok(t) => Some(t),
-        Err(e) => {
-            warnings.push(format!("{} {}: {e}", crate::tag_files::reference_group_name(r), r.path));
-            None
+    // The structure, its meshes and Halo CE's lightmap are made from this one
+    // tag, the largest of the level. It goes with this function.
+    let held = tags.raw(named);
+    let (form, sbsp) = match tags.runtime::<StructureBspModel>(named, &()).and_then(|form| Ok((form, tags.key(named)?))) {
+        Ok(read) => read,
+        Err(TagLoadError::Cancelled) => return Err(LevelError::Cancelled),
+        Err(error) => {
+            tags.note(format!("bsp {index}: {error}"));
+            return Ok(None);
         }
-    }
-}
+    };
+    let mut structure = Arc::unwrap_or_clone(form);
+    structure.bsp_index = Some(index);
 
-/// A definition as the bounds caches key it: its group tag and lower-case
-/// path.
-type DefinitionKey = (Option<u32>, String);
-
-/// Every placement's definition's `bounding offset` and `bounding radius`
-/// (the object struct's, reached through the type's parent structs), each
-/// definition read once; returns how many were read. The tools' attach pass
-/// tests this sphere (T `0x140D23F40`; the render model's node-0 default
-/// matrix it also composes is not applied).
-fn read_placement_bounds(p: &BackendTags, m: &mut ScenarioModel) -> usize {
-    let mut cache: HashMap<DefinitionKey, Option<(RealPoint3d, f32)>> = HashMap::new();
-    for placement in &mut m.placements {
-        let Some(def) = &placement.definition else { continue };
-        let key = (def.group, def.path.to_ascii_lowercase());
-        let bounds = *cache.entry(key).or_insert_with(|| {
-            let tag = p.read_reference_shared(def).ok()?;
-            let bounds = object_bounds(tag.root(), 0)?;
-            // Reach, Halo 4 and Halo 2 Anniversary fill a radius <= 0 (and the offset) from the
-            // model's runtime sphere at load (`object_postprocess`, Reach X
-            // 0x82CADB08, M 0x140D88C20): kit tags store 0.
-            if bounds.1 <= 0.0 && matches!(p.game(), GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp) {
-                let (offset, radius) = crate::objects::object_definitions_reach::object_postprocess_bounding_sphere(p, &tag.root());
-                return Some((offset, radius));
-            }
-            // Halo 3 and ODST fill them from the model's `model object
-            // data[0]` (the object group's postprocess, H3 S `0x1409AB180`).
-            if bounds.1 <= 0.0 && matches!(p.game(), GameId::Halo3 | GameId::Halo3Odst) {
-                return Some(halo3_model_object_bounds(p, &tag.root()).unwrap_or(bounds));
-            }
-            Some(bounds)
-        });
-        placement.bounds = bounds;
-    }
-    cache.len()
-}
-
-/// Halo CE: the definition `bounding offset` and `bounding radius` of the
-/// scenery and light fixture placements, the two types whose BSP test
-/// falls back to the offset (`halo1_bsps`); each definition read once;
-/// returns how many were read. The others keep `None`.
-fn read_halo1_placement_bounds(p: &BackendTags, m: &mut ScenarioModel) -> usize {
-    let mut cache: HashMap<DefinitionKey, Option<(RealPoint3d, f32)>> = HashMap::new();
-    for placement in &mut m.placements {
-        if !matches!(placement.kind, ObjectType::Scenery | ObjectType::LightFixture) {
-            continue;
-        }
-        let Some(def) = &placement.definition else { continue };
-        let key = (def.group, def.path.to_ascii_lowercase());
-        placement.bounds = *cache.entry(key).or_insert_with(|| object_bounds(p.read_reference_shared(def).ok()?.root(), 0));
-    }
-    cache.len()
-}
-
-/// Halo 3's object postprocess for a definition whose `bounding radius` is
-/// 0 or less (H3 MCC Sapien `0x1409AB180`; kit tags such as Deadlock's
-/// chain-link gates store 0): the radius and offset of its model's `model
-/// object data[0]`, the offset carried through the render model's first
-/// node's inverse matrix when the element's `type` is `user defined` or
-/// `auto generated` (`type - 1 <= 1`). `None` without a model or element
-/// (the definition keeps its own).
-pub fn halo3_model_object_bounds(p: &BackendTags, definition: &TagStruct<'_>) -> Option<(RealPoint3d, f32)> {
-    use crate::objects::object_definitions_reach::{matrix4x3_transform_point, render_model_node0_inverse};
-    let object = crate::geometry::geometry_sampling::object_struct(*definition, 0)?;
-    let model_ref = crate::structures::structures::tag_ref_field(&object, "model")?;
-    let model = p.read_reference_shared(&model_ref).ok()?;
-    let root = model.root();
-    let data = root.field("model object data")?.as_block()?.iter().next()?;
-    let mut offset = data.read_point3d("offset");
-    let radius = data.read_real("radius").unwrap_or(0.0);
-    let kind = data.read_enum_name("type").map(|n| n.split('#').next().unwrap_or("").trim().to_ascii_lowercase());
-    if matches!(kind.as_deref(), Some("user defined" | "auto generated"))
-        && let Some(render) = crate::structures::structures::tag_ref_field(&root, "render model")
-        && let Ok(render) = p.read_reference_shared(&render)
-        && let Some(inverse) = render_model_node0_inverse(&render.root())
+    // The prefabs first: the instance groups go over every instance, as the
+    // sbsp's load makes them (M 0x14015AD40), and the lightmap is checked
+    // against the merged counts.
+    let mut collision = Arc::clone(&structure.parts.collision);
+    let mut instance_groups = structure.instance_groups.clone();
+    let mut prefabs = None;
+    if merges_prefabs(scenario.game)
+        && let Some((mut merged, merge)) = structure_prefab_merge_halo4(tags, &structure, &collision)
     {
-        offset = matrix4x3_transform_point(&inverse, offset);
+        for warning in &merge.warnings {
+            tags.note(format!("bsp {index} prefabs: {warning}"));
+        }
+        if merge.ran {
+            instance_groups = Some(Arc::new(structure_instance_groups_build_halo4(&mut merged, &merge)));
+        }
+        collision = Arc::new(collision.with_prefab_havok(&merge, tags));
+        structure = merged;
+        prefabs = Some(Arc::new(merge));
     }
-    Some((offset, radius))
+    go_on(tags)?;
+
+    let sets = sets.get_or_init(|| lightmap_sets(tags, scenario)).as_ref();
+    let lightmap = choose_lightmap(tags, scenario, &structure, index, sets);
+    if let Some((_, lightmap, validity)) = &lightmap
+        && validity.per_pixel_valid(scenario.game)
+    {
+        // Rays meet the drawn triangles, and those are the lightmap's.
+        remap_surfaces(&mut structure, lightmap);
+    }
+    go_on(tags)?;
+    let drawn = lightmap.as_ref().map(|(tag, _, validity)| (tag, validity));
+    let mut geometry = level_geometry(tags, &sbsp, &structure, drawn, prefabs.as_deref())?;
+    drop(held);
+    go_on(tags)?;
+
+    let lighting_info = lighting_info_of(tags, scenario, index, &structure);
+    let mut made_from = vec![named.clone()];
+    made_from.extend(lightmap_tags(tags, scenario, index, lightmap.as_ref().map(|(tag, form, _)| (tag, form.as_ref())), sets));
+    made_from.extend(lighting_info_tag(scenario, index, &structure).cloned());
+    made_from.extend(structure.instance_imposters.clone());
+    made_from.extend(prefabs.iter().flat_map(|merge| merge.prefab_bsps.iter().map(|prefab| prefab.bsp.clone())));
+    let (lightmap_tag, lightmap, lightmap_validity, unmapped_lightmap) = match lightmap {
+        Some((tag, lightmap, validity)) => {
+            if let Some(map) = sets.and_then(|sets| sets.uber_light_bsps) {
+                if geometry.source != GeometrySource::Structure {
+                    geometry.drawn = Arc::new(map.geometry(&geometry.drawn));
+                }
+                (Some(tag), Some(Arc::new(map.lightmap(&lightmap))), Some(validity), Some(lightmap))
+            } else {
+                (Some(tag), Some(lightmap), Some(validity), None)
+            }
+        }
+        None => (None, None, None, None),
+    };
+    let mut bsp = LoadedBsp {
+        index,
+        key: BspKey::of(scenario, index, lightmap_tag, made_from, tags),
+        structure: Arc::new(structure),
+        geometry,
+        lightmap,
+        unmapped_lightmap,
+        lightmap_validity,
+        prefabs,
+        instance_groups,
+        lighting_info,
+        imposters: None,
+    };
+    bsp.imposters = BspInstanceImposters::read(&bsp, tags).map(Arc::new);
+    Ok(Some((Arc::new(bsp), collision)))
 }
 
-/// The object struct's bounding sphere: in `s`, or in its first struct field
-/// (`scenery` → `object`, `biped` → `unit` → `object`).
-fn object_bounds(s: TagStruct<'_>, depth: u32) -> Option<(RealPoint3d, f32)> {
-    if let Some(r) = s.read_real("bounding radius") {
-        return Some((s.read_point3d("bounding offset"), r));
-    }
-    if depth >= 4 {
+/// The BSP `index` of the level on show, while this job would read the same
+/// again.
+fn taken_over(tags: &Tags, scenario: &ScenarioModel, index: BspIndex, previous: &LoadedLevel) -> Option<ReadBsp> {
+    let bsp = previous.level.bsp(index)?;
+    let collision = previous.level.collision.bsp(index)?;
+    if !bsp.key.is_current(scenario, tags) {
         return None;
     }
-    let inner = s.fields().find(|f| f.field_type() == TagFieldType::Struct)?.as_struct()?;
-    object_bounds(inner, depth + 1)
+    // These two are made from more tags than the key names (the sizes of the
+    // lightmap's bitmaps): their table knows whether they still hold.
+    let lightmap = match (&bsp.key.lightmap, bsp.unmapped_lightmap.as_ref().or(bsp.lightmap.as_ref())) {
+        (Some(key), Some(held)) => {
+            // By the spelling it was read under: a key's is folded.
+            let named = bsp.key.tags.iter().map(|(tag, _)| tag).find(|tag| tags.key(*tag).is_ok_and(|own| own == *key));
+            named.is_some_and(|tag| tags.runtime::<LightmapBsp>(tag, &()).is_ok_and(|now| Arc::ptr_eq(&now, held)))
+        }
+        (None, None) => true,
+        (Some(_), None) | (None, Some(_)) => false,
+    };
+    let same = lightmap && lighting_info_of(tags, scenario, index, &bsp.structure).is(&bsp.lighting_info);
+    same.then(|| (Arc::clone(bsp), Arc::clone(collision)))
+}
+
+/// The tag of a BSP's lighting info: the scenario's row names it. Without one
+/// Halo 4 and Halo 2 Anniversary take the BSP's own, Reach none.
+fn lighting_info_tag<'a>(scenario: &'a ScenarioModel, index: BspIndex, structure: &'a StructureBspModel) -> Option<&'a TagReference> {
+    let row = scenario.bsps.get(usize::from(index)).and_then(|row| row.lighting_info.as_ref());
+    match scenario.game {
+        GameId::HaloReach => row,
+        GameId::Halo4 | GameId::Halo2Amp => row.or(structure.lighting_info.as_ref()),
+        // Halo 3 and ODST name one too: nothing of it is drawn.
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => None,
+    }
+}
+
+fn lighting_info_of(tags: &Tags, scenario: &ScenarioModel, index: BspIndex, structure: &StructureBspModel) -> BspLightingInfo {
+    let Some(tag) = lighting_info_tag(scenario, index, structure) else { return BspLightingInfo::None };
+    if merges_prefabs(scenario.game) {
+        tags.noted(tags.runtime::<Halo4LightingInfo>(tag, &())).map_or(BspLightingInfo::None, BspLightingInfo::Halo4)
+    } else {
+        tags.noted(tags.runtime::<StructureLightingInfo>(tag, &())).map_or(BspLightingInfo::None, BspLightingInfo::Reach)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Which lightmap
+
+/// The `Lbsp` references of the scenario's lightmap, by position.
+struct LightmapSets {
+    /// Halo 3 and ODST `per-pxiel lightmap BSPs` (the layout's spelling);
+    /// Reach on `lightmap BSP references`.
+    per_pixel: Vec<Option<TagReference>>,
+    /// Halo 3 and ODST `per-vertex lightmap BSPs`.
+    per_vertex: Vec<Option<TagReference>>,
+    uber_light_bsps: Option<UberLightBsps>,
+}
+
+fn lightmap_sets(tags: &Tags, scenario: &ScenarioModel) -> Option<LightmapSets> {
+    if matches!(scenario.game, GameId::HaloCe | GameId::Halo2) {
+        return None;
+    }
+    let tag = tags.noted(tags.tag(scenario.settings.lightmap.as_ref()?))?;
+    let root = tag.root();
+    let list = |block: &str| -> Vec<Option<TagReference>> {
+        let rows = root.elements(block);
+        let named = rows.iter().map(|row| row.reference("lightmap bsp data reference"));
+        named.map(|at| at.map(|at| TagReference { group: Some(at.group), path: at.name.to_owned() })).collect()
+    };
+    Some(match scenario.game {
+        GameId::HaloCe | GameId::Halo2 => return None,
+        GameId::Halo3 | GameId::Halo3Odst => LightmapSets {
+            per_pixel: list("per-pxiel lightmap BSPs"),
+            per_vertex: list("per-vertex lightmap BSPs"),
+            uber_light_bsps: None,
+        },
+        GameId::HaloReach => LightmapSets {
+            per_pixel: list("lightmap BSP references"),
+            per_vertex: Vec::new(),
+            uber_light_bsps: UberLightBsps::read(&root),
+        },
+        GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+            LightmapSets { per_pixel: list("lightmap BSP references"), per_vertex: Vec::new(), uber_light_bsps: None }
+        }
+    })
+}
+
+/// The lightmap of an active BSP, checked once against its structure (with the
+/// prefabs in it). Halo CE's is in the BSP itself and Halo 2's is named by the
+/// BSP's row: they stand whatever the check says. Later games take the `Lbsp`
+/// of the scenario's lightmap by the game's `LightmapRule`, and none that is
+/// not valid.
+pub(crate) fn lightmap_for_bsp(
+    tags: &Tags,
+    scenario: &ScenarioModel,
+    structure: &StructureBspModel,
+    bsp: BspIndex,
+) -> Option<(TagKey, Arc<LightmapBsp>, LightmapValidity)> {
+    choose_lightmap(tags, scenario, structure, bsp, lightmap_sets(tags, scenario).as_ref())
+}
+
+fn choose_lightmap(
+    tags: &Tags,
+    scenario: &ScenarioModel,
+    structure: &StructureBspModel,
+    bsp: BspIndex,
+    sets: Option<&LightmapSets>,
+) -> Option<(TagKey, Arc<LightmapBsp>, LightmapValidity)> {
+    let row = scenario.bsps.get(usize::from(bsp))?;
+    let checked = |(tag, lightmap): (TagKey, Arc<LightmapBsp>)| {
+        let validity = lightmap_bsp_validity(structure, &lightmap);
+        (tag, lightmap, validity)
+    };
+    match scenario.game {
+        GameId::HaloCe => lightmap_form(tags, row.structure.as_ref()?).map(checked),
+        GameId::Halo2 => lightmap_form(tags, row.lightmap.as_ref()?).map(checked),
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+            let rule = tags.rules().scenario.lightmap;
+            let sets = sets?;
+            let fits = |set: &[Option<TagReference>]| {
+                let found = lightmap_in(tags, set, bsp, rule.by_bsp_field).map(checked);
+                found.filter(|(.., validity)| validity.any_valid(scenario.game))
+            };
+            fits(&sets.per_pixel).or_else(|| if rule.falls_back_to_per_vertex { fits(&sets.per_vertex) } else { None })
+        }
+    }
+}
+
+fn lightmap_form(tags: &Tags, tag: &TagReference) -> Option<(TagKey, Arc<LightmapBsp>)> {
+    let key = tags.noted(tags.key(tag))?;
+    Some((key, tags.noted(tags.runtime::<LightmapBsp>(tag, &()))?))
+}
+
+/// The `Lbsp` of `bsp` in one set: the one at the BSP's position. With
+/// `by_bsp_field` that one must name the BSP in its `bsp reference index`; when
+/// it does not, the first of the set that does is taken.
+fn lightmap_in(tags: &Tags, set: &[Option<TagReference>], bsp: BspIndex, by_bsp_field: bool) -> Option<(TagKey, Arc<LightmapBsp>)> {
+    let position = usize::from(bsp);
+    let names_it = |lightmap: &LightmapBsp| i32::from(lightmap.bsp_reference_index) == i32::from(bsp);
+    let own = set.get(position).and_then(Option::as_ref).and_then(|tag| lightmap_form(tags, tag));
+    if !by_bsp_field {
+        return own;
+    }
+    if own.as_ref().is_some_and(|(_, lightmap)| names_it(lightmap)) {
+        return own;
+    }
+    let others = set.iter().enumerate().filter(|(at, _)| *at != position).filter_map(|(_, tag)| tag.as_ref());
+    let named = others.filter_map(|tag| lightmap_form(tags, tag)).find(|(_, lightmap)| names_it(lightmap));
+    if named.is_some() {
+        return named;
+    }
+    if own.is_some() {
+        tags.note(format!("bsp {bsp}: its lightmap names another bsp reference index"));
+    }
+    own
+}
+
+/// The tags on which the answer of [`lightmap_for_bsp`] rests. When it is not
+/// the `Lbsp` at the BSP's position, each one of the sets had its part in it.
+fn lightmap_tags(
+    tags: &Tags,
+    scenario: &ScenarioModel,
+    bsp: BspIndex,
+    picked: Option<(&TagKey, &LightmapBsp)>,
+    sets: Option<&LightmapSets>,
+) -> Vec<TagReference> {
+    match scenario.game {
+        GameId::HaloCe => Vec::new(),
+        GameId::Halo2 => scenario.bsps.get(usize::from(bsp)).and_then(|row| row.lightmap.clone()).into_iter().collect(),
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => {
+            let mut out: Vec<TagReference> = scenario.settings.lightmap.clone().into_iter().collect();
+            let Some(sets) = sets else { return out };
+            let own = sets.per_pixel.get(usize::from(bsp)).and_then(Option::as_ref);
+            let rule = tags.rules().scenario.lightmap;
+            if !rule.by_bsp_field && !rule.falls_back_to_per_vertex {
+                out.extend(own.cloned());
+            } else if let Some(own) = own.filter(|own| {
+                picked.is_some_and(|(key, lightmap)| {
+                    (!rule.by_bsp_field || i32::from(lightmap.bsp_reference_index) == i32::from(bsp))
+                        && tags.key(*own).is_ok_and(|named| named == *key)
+                })
+            }) {
+                out.push(own.clone());
+            } else {
+                out.extend(sets.per_pixel.iter().chain(&sets.per_vertex).flatten().cloned());
+            }
+            out
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The level around the BSPs
+
+/// The portals of the active BSPs joined. From Halo 3 on with the zone set's
+/// PVS, which is brought up to date first: the graph takes its skies, audio
+/// clusters and door portals from it.
+pub(super) fn read_portals(tags: &Tags, scenario: &ScenarioModel, selection: BspSelection, bsps: &[Arc<LoadedBsp>], collision: &LevelCollision) -> PortalGraph {
+    let parts: Vec<(BspIndex, &StructureVisibility)> = bsps.iter().map(|bsp| (bsp.index, &*bsp.structure.parts.visibility)).collect();
+    let seams = scenario.settings.structure_seams.as_ref().and_then(|tag| tags.noted(tags.tag(tag)));
+    let pvs = match selection {
+        BspSelection::ZoneSet(zone_set) => scenario_zone_set_pvs_repair(scenario, zone_set, &parts, seams.as_deref(), collision),
+        BspSelection::SingleBsp(_) => None,
+    };
+    portal_graph(tags.rules().visibility, &parts, pvs.as_ref(), seams.as_deref())
+}
+
+/// Each active BSP's `scenario sky index` by cluster, for the attach pass.
+pub(super) fn cluster_skies(bsps: &[Arc<LoadedBsp>]) -> Vec<(BspIndex, Vec<Option<i16>>)> {
+    bsps.iter().map(|bsp| (bsp.index, bsp.structure.clusters.iter().map(|cluster| cluster.sky).collect())).collect()
+}
+
+/// Writes the bounding sphere of its definition into each placement of `slots`
+/// that the game's attach pass asks for one (T 0x140D23F40). Halo CE tests only
+/// scenery and light fixtures by it (S 0x7FE5D0), Halo 2 none. A definition
+/// that cannot be read leaves the position alone; the objects' own load notes
+/// it. Gives the definitions back, for whoever needs them next.
+pub(super) fn read_placement_bounds(tags: &Tags, scenario: &mut ScenarioModel, slots: &[PlacementSlot], threads: usize) -> Vec<Arc<ObjectDefinition>> {
+    let asks = |kind: ObjectType| match tags.rules().scenario.bounds {
+        PlacementBounds::None => false,
+        PlacementBounds::Halo1Statics => matches!(kind, ObjectType::Scenery | ObjectType::LightFixture),
+        PlacementBounds::ModelObjectData | PlacementBounds::ModelSphere => true,
+    };
+    // Each definition once, however often it is placed.
+    let mut numbers: HashMap<TagKey, usize> = HashMap::new();
+    let mut definitions: Vec<TagReference> = Vec::new();
+    let mut asked: Vec<(PlacementSlot, usize)> = Vec::new();
+    for &slot in slots {
+        let placement = &scenario.placements[slot];
+        let Some(definition) = placement.definition.as_ref().filter(|_| asks(placement.kind)) else { continue };
+        let Ok(key) = tags.key(definition) else { continue };
+        let number = *numbers.entry(key).or_insert_with(|| {
+            // Asked for by the scenario's spelling: a key's is folded.
+            definitions.push(definition.clone());
+            definitions.len() - 1
+        });
+        asked.push((slot, number));
+    }
+    let read = par_map(&definitions, threads, |definition| tags.runtime::<ObjectDefinition>(definition, &()).ok());
+    for (slot, number) in asked {
+        let bounds = read[number].as_ref().map(|definition| {
+            let [x, y, z] = definition.bounds.center;
+            (RealPoint3d { x, y, z }, definition.bounds.radius)
+        });
+        // A row that has it already stays shared with the level before.
+        if scenario.placements[slot].bounds != bounds {
+            scenario.placements.edit(slot).bounds = bounds;
+        }
+    }
+    read.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use blam_tags::tag_files::tag_files_sync::TagFileStamp;
+
+    use super::*;
+
+    fn key(index: BspIndex, version: TagVersion) -> BspKey {
+        let tag = TagReference { group: Some(u32::from_be_bytes(*b"sbsp")), path: r"levels\a\a".into() };
+        BspKey { game: GameId::HaloReach, index, named: [Some(tag.clone()), None, None, None], lightmap: None, tags: vec![(tag, version)] }
+    }
+
+    #[test]
+    fn a_bsp_is_the_same_while_its_tags_are() {
+        let edited = |revision| TagVersion::Document { id: 7, revision };
+        assert_eq!(key(1, edited(2)), key(1, edited(2)));
+        assert_ne!(key(1, edited(2)), key(1, edited(3)), "another state of an open document");
+        assert_ne!(key(1, edited(2)), key(2, edited(2)), "another row of the scenario");
+        // A tag that was missing and appears is a change like any other.
+        assert_eq!(key(1, TagVersion::Missing), key(1, TagVersion::Missing));
+        assert_ne!(key(1, TagVersion::Missing), key(1, edited(2)));
+        let unknown = key(1, TagVersion::File(TagFileStamp::unknown()));
+        assert_ne!(unknown, unknown.clone(), "a disk that did not answer says nothing");
+    }
 }

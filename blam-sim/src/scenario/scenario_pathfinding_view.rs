@@ -14,17 +14,15 @@
 //! (`navGraphData`, `navMediatorData`): \[U\] not decoded, its sizes and the
 //! plain records are.
 
-use blam_tags::TagStruct;
-use blam_tags::game::GameId;
+use blam_tags::game::{GameFamily, GameId};
 use blam_tags::math::{RealPoint3d, RealVector3d};
+use blam_tags::{TagLoadError, TagStruct};
 
-use crate::scenario::scenario::{PlacementSource, ScenarioError, tag_ref};
+use crate::scenario::scenario::{PlacementSource, ScenarioError};
 use crate::scenario::scenario_ai_shapes::{AiHint, Notes, read_pathfinding_tag_hints};
 use crate::scenario::scenario_constants::BspIndex;
-use blam_tags::game::GameFamily;
 use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::tag_files::BackendTags;
-use blam_tags_definitions::runtime::TagReference;
+use crate::tag_files::Tags;
 use crate::visibility::visibility_collection::PortalGraph;
 
 // ---------------------------------------------------------------------------
@@ -394,35 +392,38 @@ impl LevelPathfinding {
 /// Every BSP of the scenario (all of them, not only one zone set's): Halo 2
 /// to Reach from each BSP tag, or where that holds none the scenario's `ai
 /// pathfinding data[i]` (the kits' case); Halo 4 from the scenario's `ai pathfinding
-/// data` tag; Halo CE none.
-pub fn read_level_pathfinding(p: &BackendTags, scenario_path: &str) -> Result<LevelPathfinding, ScenarioError> {
-    let game = p.game();
-    let family = game.family().ok_or(ScenarioError::UnsupportedGame(game))?;
-    let tag = p.read_tag_shared("scenario", scenario_path)?;
+/// data` tag; Halo CE none. Opens every BSP tag of the scenario: for a worker.
+pub fn read_level_pathfinding(tags: &Tags, scenario_path: &str) -> Result<LevelPathfinding, ScenarioError> {
+    let tag = tags.tag((b"scnr", scenario_path))?;
     let root = tag.root();
+    let Some(game) = tags.game() else {
+        let why = "the game of its kit is not known".into();
+        return Err(ScenarioError::Tag(TagLoadError::NotUsable { file: format!("{scenario_path}.scenario"), why }));
+    };
+    let family = game.family().ok_or(ScenarioError::UnsupportedGame(game))?;
     let mut out = LevelPathfinding::default();
     match family {
         GameFamily::Halo1 => {}
         GameFamily::Halo4 => {
-            if let Some(r) = root.field("ai pathfinding data").and_then(|f| f.value()).and_then(tag_ref_of) {
-                match p.read_reference_shared(&r) {
+            if let Some(r) = root.reference("ai pathfinding data") {
+                match tags.tag(r) {
                     Ok(t) => out.navmesh = Some(read_navmesh_halo4(t.root(), game)),
-                    Err(e) => out.missing.push((r.path, e.to_string())),
+                    Err(TagLoadError::Cancelled) => return Err(ScenarioError::Tag(TagLoadError::Cancelled)),
+                    Err(e) => out.missing.push((r.name.to_owned(), e.to_string())),
                 }
             }
         }
         GameFamily::Halo2 | GameFamily::Halo3 | GameFamily::Reach => {
-            let refs: Vec<Option<TagReference>> = root
-                .field("structure bsps")
-                .and_then(|f| f.as_block())
-                .map(|b| b.iter().map(|e| e.field("structure bsp").and_then(|f| f.value()).and_then(tag_ref_of)).collect())
-                .unwrap_or_default();
-            for (i, r) in refs.into_iter().enumerate() {
-                let Some(r) = r else { continue };
-                let (own, import) = match p.read_reference_shared(&r) {
-                    Ok(t) => (read_pathfinding(t.root(), game), t.root().read_int_any("import info checksum").map(|v| v as u32 as i32)),
+            for (i, element) in root.elements("structure bsps").into_iter().enumerate() {
+                if tags.is_cancelled() {
+                    return Err(ScenarioError::Tag(TagLoadError::Cancelled));
+                }
+                let Some(r) = element.reference("structure bsp") else { continue };
+                let (own, import) = match tags.tag(r) {
+                    Ok(t) => (read_pathfinding(t.root(), game), import_checksum(t.root())),
+                    Err(TagLoadError::Cancelled) => return Err(ScenarioError::Tag(TagLoadError::Cancelled)),
                     Err(e) => {
-                        out.missing.push((r.path, e.to_string()));
+                        out.missing.push((r.name.to_owned(), e.to_string()));
                         (PathfindingView::default(), None)
                     }
                 };
@@ -441,13 +442,15 @@ pub fn read_level_pathfinding(p: &BackendTags, scenario_path: &str) -> Result<Le
             }
         }
     }
+    if tags.is_cancelled() {
+        return Err(ScenarioError::Tag(TagLoadError::Cancelled));
+    }
     Ok(out)
 }
 
-fn tag_ref_of(v: blam_tags::TagFieldData) -> Option<TagReference> {
-    let blam_tags::TagFieldData::TagReference(r) = v else { return None };
-    let (group, path) = r.group_tag_and_name?;
-    tag_ref(&blam_tags_definitions::runtime::TagReference { group: Some(group), path })
+/// The BSP's `import info checksum`; Halo 2's has none.
+fn import_checksum(bsp_root: TagStruct<'_>) -> Option<i32> {
+    bsp_root.read_int_any("import info checksum").map(|v| v as u32 as i32)
 }
 
 // ---------------------------------------------------------------------------
@@ -495,10 +498,9 @@ pub fn pvs_set_from_cluster(g: &PortalGraph, from: ClusterReference, doors_close
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scenario::scenario_ai_shapes::tests::kit;
-    use crate::scenario::scenario_pvs::zone_set_pvs_read;
-    use crate::scenario::scenario_zone_state::level_load;
     use crate::objects::object_placement::CreationOptions;
+    use crate::scenario::scenario_zone_state::{Level, LevelInputs};
+    use crate::tag_files::test_kits::kit;
 
     fn link(v: [u16; 2], left: Option<u16>, right: Option<u16>, forward: Option<u16>, reverse: Option<u16>) -> PathLink {
         PathLink { vertices: v, left, right, forward, reverse, ..Default::default() }
@@ -567,29 +569,22 @@ mod tests {
         let mut failures = Vec::new();
         let mut ran = 0;
         for (game, paths) in GATES {
-            let Some(k) = kit(game) else {
-                eprintln!("{}: kit unset, skipped", game.as_str());
-                continue;
-            };
+            let Some(kit) = kit(game) else { continue };
             for path in paths {
                 ran += 1;
-                let level = read_level_pathfinding(&k, path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+                let tags = kit.tags();
+                let level = read_level_pathfinding(&tags, path).unwrap_or_else(|e| panic!("{path}: {e:?}"));
                 for (p, why) in &level.missing {
                     failures.push(format!("{path}: {p}: {why}"));
                 }
-                let scenario = k.read_tag_shared("scenario", path).expect("scenario");
+                let scenario = tags.tag((b"scnr", *path)).expect("scenario");
                 let (mut matched, mut imports) = (Vec::new(), Vec::new());
-                let bsp_paths: Vec<String> = scenario
-                    .root()
-                    .field("structure bsps")
-                    .and_then(|f| f.as_block())
-                    .map(|b| b.iter().map(|e| e.field("structure bsp").and_then(|f| f.value()).and_then(tag_ref_of).map(|r| r.path).unwrap_or_default()).collect())
-                    .unwrap_or_default();
+                let bsp_elements = scenario.root().elements("structure bsps");
                 for (bsp, v) in &level.bsps {
                     let outlined: usize = v.sectors.iter().map(|s| s.outline.len()).sum();
                     // The scenario's copy is built for its BSP: the checksums agree.
-                    let sbsp = k.read_tag_shared("scenario_structure_bsp", &bsp_paths[*bsp as usize]).expect("sbsp");
-                    let import = sbsp.root().read_int_any("import info checksum").map(|v| v as u32 as i32);
+                    let sbsp = tags.tag(bsp_elements[*bsp as usize].reference("structure bsp").expect("a reference")).expect("sbsp");
+                    let import = import_checksum(sbsp.root());
                     eprintln!(
                         "{} {path} bsp {bsp}: {:?} {} sectors ({} broken), {} links ({} unchained), {} vertices, {} hints, {outlined} outline points; checksum {:?} / bsp {:?}{}",
                         game.as_str(),
@@ -622,7 +617,7 @@ mod tests {
                     }
                 }
                 // The copy for BSP i is built for BSP i: most checksums match,
-                // and **none matches its neighbour BSP's**.
+                // and **none matches its neighbor BSP's**.
                 // Halo 2's BSP has no `import info checksum` ([U] what its
                 // copies' checksum is of): the mapping is by index only there.
                 if level.bsps.iter().any(|(_, v)| !v.is_empty()) && imports.iter().any(Option::is_some) {
@@ -663,13 +658,10 @@ mod tests {
     /// (guardian) reads none**.
     #[test]
     fn a_level_without_ai_reads_no_pathfinding() {
-        let Some(k) = kit(GameId::Halo3) else {
-            eprintln!("BLAM_TEST_H3EK unset, skipped");
-            return;
-        };
-        let voi = read_level_pathfinding(&k, "levels\\solo\\040_voi\\040_voi").expect("040_voi");
+        let Some(kit) = kit(GameId::Halo3) else { return };
+        let voi = read_level_pathfinding(&kit.tags(), "levels\\solo\\040_voi\\040_voi").expect("040_voi");
         assert!(voi.bsps.iter().any(|(_, v)| !v.sectors.is_empty()));
-        let guardian = read_level_pathfinding(&k, "levels\\multi\\guardian\\guardian").expect("guardian");
+        let guardian = read_level_pathfinding(&kit.tags(), "levels\\multi\\guardian\\guardian").expect("guardian");
         assert!(guardian.is_empty(), "{:?}", guardian.bsps.iter().map(|(_, v)| v.sectors.len()).collect::<Vec<_>>());
     }
 
@@ -677,52 +669,31 @@ mod tests {
     /// game's (CE) reads none**.
     #[test]
     fn halo_ce_reads_no_sectors() {
-        let Some(k) = kit(GameId::HaloCe) else {
-            eprintln!("BLAM_TEST_HCEEK unset, skipped");
-            return;
-        };
-        let level = read_level_pathfinding(&k, "levels\\a10\\a10").expect("a10");
+        let Some(kit) = kit(GameId::HaloCe) else { return };
+        let level = read_level_pathfinding(&kit.tags(), "levels\\a10\\a10").expect("a10");
         assert!(level.is_empty() && level.bsps.is_empty() && level.navmesh.is_none());
     }
 
-    /// The PVS set from a cluster equals the zone set's stored bits for it,
-    /// read straight from the scenario; **another cluster's set differs**.
+    /// The PVS set from a cluster is the zone set's stored row for it;
+    /// **another cluster's set differs**.
     #[test]
     fn pvs_set_from_a_cluster_is_the_stored_row() {
-        let Some(k) = kit(GameId::Halo3) else {
-            eprintln!("BLAM_TEST_H3EK unset, skipped");
-            return;
-        };
+        let Some(kit) = kit(GameId::Halo3) else { return };
         let path = "levels\\solo\\040_voi\\040_voi";
-        let level = level_load(&k, path, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        let inputs = LevelInputs { scenario: path, selection: None, creation: CreationOptions::default(), previous: None, threads: 0 };
+        let level = Level::load(&kit.tags(), &inputs).unwrap_or_else(|e| panic!("{path}: {e}"));
         let g = &level.portals;
-        let scenario = k.read_tag_shared("scenario", path).expect("scenario");
-        let stored = zone_set_pvs_read(scenario.root(), GameId::Halo3);
-        let pvs = stored.iter().find(|p| p.mask == level.active).expect("a stored PVS for the active BSPs");
-        let slots: Vec<BspIndex> = (0..32u8).filter(|&b| pvs.mask.contains(b)).collect();
+        let pvs = level.scenario.zone_set_pvs.iter().find(|p| p.mask == level.active).expect("a stored PVS for the active BSPs");
         let mut sets = Vec::new();
         for b in &g.bsps {
-            let slot = slots.iter().position(|&s| s == b.index).expect("slot");
             for c in [0u16, (b.clusters.len() / 2) as u16] {
                 let from = ClusterReference { bsp: b.index, cluster: c };
                 let set = pvs_set_from_cluster(g, from, false).expect("a set");
                 assert_eq!(set.source, PvsSource::ZoneSet);
-                // Straight from the stored words.
-                let mut want = Vec::new();
-                for (ts, &tb) in slots.iter().enumerate() {
-                    let Some(bsp) = g.bsp(tb) else { continue };
-                    let words = &pvs.bsps[slot].cluster_pvs[c as usize][ts];
-                    for k in 0..bsp.clusters.len() as u16 {
-                        if words.get(k as usize / 32).is_some_and(|w| w & (1 << (k % 32)) != 0) {
-                            want.push(ClusterReference { bsp: tb, cluster: k });
-                        }
-                    }
-                }
-                assert_eq!(set.clusters, want, "{from:?}");
-                assert_eq!(Some(set.clusters.clone()), g.pvs_row(from));
-                let closed = pvs_set_from_cluster(g, from, true).expect("doors closed");
-                assert!(closed.clusters.iter().all(|c| set.clusters.contains(c)) || closed.clusters != set.clusters);
-                eprintln!("{from:?}: {} visible, {} with doors closed", set.clusters.len(), closed.clusters.len());
+                let stored = pvs.row(from).expect("a stored row");
+                assert_eq!(set.clusters, stored, "{from:?}");
+                assert_eq!(Some(stored), g.pvs_row(from));
+                assert!(pvs_set_from_cluster(g, from, true).is_some(), "{from:?}: no set with the doors closed");
                 sets.push(set);
             }
         }

@@ -1,24 +1,25 @@
 //! The CPU lightmap sampler (Ares `geometry/geometry_sampling.cpp`, MCC
-//! `halo3.dll` `c_geometry_sampler`). Package E-G.
+//! `halo3.dll` `c_geometry_sampler`), and what the samplers of all games
+//! share.
 //!
-//! A ray onto the level's structure finds a collision surface. The sbsp's
-//! `structure surface to triangle mapping` names that surface's render
-//! triangles; the one holding the hit gives the lightmap UV, and one lightmap
-//! texel (no filtering) decodes into four SH terms and a dominant light,
-//! rebuilt into nine. A bounce lobe from the hit material's albedo is added.
-//! Objects light from it (2-h3 §2.2) and so does the tools' decorator bake
-//! (§5.3).
+//! A ray onto the level's structure finds a collision surface. The structure's
+//! [`SurfaceTriangles`](crate::structures::structures::SurfaceTriangles) names
+//! that surface's drawn triangles; the one holding the hit
+//! ([`render_triangle_at`]) gives the lightmap UV, and one lightmap texel (no
+//! filtering) decodes into four SH terms and a dominant light, rebuilt into
+//! nine. A bounce lobe from the hit material's albedo is added. Objects light
+//! from it (2-h3 §2.2) and so does the tools' decorator bake (§5.3).
 //!
 //! Every rule cites the function it ports: Ares and G (`halo3.dll`)
 //! addresses from 2-h3 §2.1–2.3.
 //!
-//! # What is not modelled
+//! # What is not modeled
 //!
-//! - Objects are not in the level's collision, so a ray never hits a
-//!   scenery, machine or giant (`_collision_test_objects_*`, Ares `:466`):
-//!   such rays go on to the structure behind.
-//! - Instances flagged `render only` are left out of the level's collision
-//!   (E-C), where the sampler's flags include render-only BSPs.
+//! - The samplers get the level's hit only: rays that meet a scenery, machine
+//!   or giant (`_collision_test_objects_*`, Ares `:466`) are the object
+//!   lighting's.
+//! - Instances flagged `render only` are left out of the level's collision,
+//!   where the sampler's flags include render-only BSPs.
 //! - Albedo textures are sampled without their texture transforms
 //!   `[inferred]`.
 
@@ -26,28 +27,37 @@
 #![allow(clippy::needless_range_loop)]
 
 use std::collections::HashMap;
-use blam_tags::math::color_math::rgb_luminance_halo3;
+use std::sync::Arc;
 
 use blam_tags::bitmap::decode::decode_to_rgba8;
-use blam_tags::bitmap::{Bitmap, BitmapFormat, P8Palette, subresource_offset};
+use blam_tags::bitmap::level::decode_level;
+use blam_tags::bitmap::{BitmapFormat, BitmapHeader, P8Palette, PixelEncoding, StoredLevel};
 use blam_tags::game::GameId;
-use blam_tags::math::{RealMatrix4x3, RealPoint2d, RealPoint3d, RealVector3d};
-use blam_tags::render_method::{ParameterSource, RenderMethod, RenderMethodDefinition, RenderMethodOption, ResolvedRenderMethod, ResolvedValue};
-use blam_tags::{TagFile, TagStruct};
-
-use crate::geometry::geometry_definitions::{GeometrySource, LevelMesh};
+use blam_tags::math::color_math::rgb_luminance_halo3;
 use blam_tags::math::floating_point_tools::half_to_f32;
+use blam_tags::math::real_math::{cross, dot, minus, unit_or_unchanged};
+use blam_tags::math::{RealMatrix4x3, RealPoint3d, RealVector3d};
+use blam_tags::render_geometry::{GeometryPiece, RenderMeshView, VertexRange};
+use blam_tags::render_model::RenderMeshPart;
+use blam_tags::{Reads, TagBytes, TagKey, TagSkim, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
+
+use crate::geometry::geometry_definitions::{GeometrySource, LevelGeometry, MeshOwner};
+use crate::geometry::geometry_sampling_halo4::closest_render_triangle;
 use crate::geometry::lightprobe_definitions::{HalfSh9Probe, Sh9Rgb, StoredProbe};
-use crate::physics::collision_bsp::{CollisionLayout, CollisionTestFlags};
+use crate::objects::object_definitions::object_struct;
+use crate::physics::bsp2d::{project_point, projection_axis, projection_sign};
+use crate::physics::collision_bsp::CollisionTestFlags;
 use crate::physics::collision_instanced_geometry::to_local;
-use crate::physics::collisions::LevelHit;
+use crate::physics::collisions::{BspCollision, LevelHit};
+use crate::render_methods::render_method_forms::{BitmapUse, FinishedRenderMethod, MethodPlace};
+use crate::render_methods::render_method_types::Gen3Value;
+use crate::scenario::scenario::ScenarioModel;
 use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::scenario::scenario_lightmap::{AirProbe, LightmapBsp, LightmapKind, LightmapRecordKind, PerVertexBlock, PerVertexEncoding};
-use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
-use crate::structures::structures::{LightmappingPolicy, tag_ref_field};
-use crate::tag_files::BackendTags;
-use blam_tags_definitions::runtime::TagReference;
-use blam_tags::math::real_math::{cross, dot, minus, unit_or_unchanged};
+use crate::scenario::scenario_zone_state::{BspLightingInfo, Level};
+use crate::structures::structures::{LightmappingPolicy, StructureBspModel};
+use crate::tag_files::{TagAddress, TagLoadError, Tags};
 
 // ---------------------------------------------------------------- lighting state
 
@@ -94,7 +104,7 @@ impl Sh9Light {
     pub fn from_stored_probe(p: &StoredProbe) -> Option<Sh9Light> {
         match p {
             StoredProbe::Halo3(h) => Some(Sh9Light::from_half_probe(h)),
-            _ => None,
+            StoredProbe::Reach(_) | StoredProbe::Halo4(_) => None,
         }
     }
 
@@ -147,7 +157,7 @@ pub fn ravi_order_3(n: [f32; 3], c: &[f32; 9]) -> f32 {
         + (((x * x) - (y * y)) * c[8]) * 0.136_568_46
 }
 
-/// A directional light of colour `rgb` from `d` as nine terms a channel:
+/// A directional light of color `rgb` from `d` as nine terms a channel:
 /// `(π / 1.0625) · rgb · Y(d)` (`sh_eval_directional_light`, Ares
 /// `spherical_harmonics.cpp:500`; `cos_wt_int(3) = 1.0625`, and the engine's
 /// π is the float one ulp above `f32::consts::PI`).
@@ -222,7 +232,7 @@ pub fn reconstruct_quadratic_lightprobe_from_linear_and_intensity(sh: &mut Sh9Rg
 
 // ---------------------------------------------------------------- texels
 
-/// One image's top level, every layer, kept as stored (compressed), with a
+/// One level of an image, every layer, kept as stored (compressed), with a
 /// texel fetch that decodes only the block it needs: a level's lightmaps and
 /// albedo maps stay at their file size.
 #[derive(Debug, Clone)]
@@ -232,39 +242,58 @@ pub struct StoredTexels {
     pub height: u32,
     /// Layers of an array, slices of a volume, else 1.
     pub layers: u32,
-    /// Level 0 of each layer, one after another.
-    bytes: Vec<u8>,
+    /// The level of each layer, one after another.
+    bytes: TagBytes,
     layer_bytes: usize,
     palette: P8Palette,
 }
 
 impl StoredTexels {
-    /// Image `image` of a bitmap tag; `None` when it has no such image or its
-    /// pixels can't be read.
-    pub fn from_tag(tag: &TagFile, image: usize) -> Option<StoredTexels> {
-        let bitmap = Bitmap::new(tag).ok()?;
-        let palette = bitmap.p8_palette();
-        let img = bitmap.image(image)?;
-        let format = img.format().ok()?;
-        format.block_dims_and_size()?;
-        let (width, height) = (img.width(), img.height());
-        let levels = img.mipmap_levels();
-        let pixels = img.pixel_bytes().ok()?;
-        let layer_bytes = format.level_bytes(width, height) as usize;
-        let (layers, offsets): (u32, Vec<usize>) = if img.is_volume() {
-            // A volume's top level holds its slices one after another.
-            let d = img.depth();
-            (d, (0..d).map(|s| s as usize * layer_bytes).collect())
-        } else {
-            let n = img.layer_count();
-            let order = img.subresource_order();
-            (n, (0..n).map(|l| subresource_offset(format, width, height, levels, n, order, l, 0) as usize).collect())
+    /// The largest level of image `number` of a bitmap, a number past the last
+    /// image being the game's rule. What cannot be read is noted.
+    pub fn load<'a>(tags: &Tags, bitmap: impl Into<TagAddress<'a>>, number: u32) -> Option<StoredTexels> {
+        let bitmap = tags.noted(tags.key(bitmap))?;
+        let header = tags.noted(tags.runtime::<BitmapHeader>(&bitmap, &()))?;
+        let (image, _) = header.image(number, tags.rules().bitmaps.past_end)?;
+        Self::load_level(tags, &bitmap, header.levels(image).first()?)
+    }
+
+    /// One level of `bitmap`; its bytes alone are read.
+    pub(crate) fn load_level(tags: &Tags, bitmap: &TagKey, level: &StoredLevel) -> Option<StoredTexels> {
+        let texels = tags.read_data(&level.at).and_then(|bytes| {
+            Self::of_level(level, bytes).map_err(|why| TagLoadError::NotUsable { file: format!("{}.bitmap", bitmap.name), why: why.into() })
+        });
+        tags.noted(texels)
+    }
+
+    fn of_level(level: &StoredLevel, bytes: TagBytes) -> Result<StoredTexels, String> {
+        const TOO_SHORT: &str = "a level has fewer bytes than its size asks for";
+        let (width, height, palette) = (level.width, level.height, level.palette);
+        let layers = level.layers.max(1).saturating_mul(level.depth.max(1));
+        let (format, bytes) = match &level.encoding {
+            PixelEncoding::Plain => {
+                let one = level.format.level_bytes(width, height) as usize;
+                (level.format, side_by_side(bytes, one, layers as usize).ok_or(TOO_SHORT)?)
+            }
+            PixelEncoding::Tiled(tiling) => {
+                (level.format, TagBytes::of(tiling.linear_level(&bytes, level.level).map_err(|error| error.to_string())?))
+            }
+            // Made again from the artist's picture: there is no block of the
+            // stored format to keep.
+            PixelEncoding::Plate { .. } => {
+                let mut texels = decode_level(level, &bytes).map_err(|error| error.to_string())?.rgba;
+                texels.as_chunks_mut::<4>().0.iter_mut().for_each(|[red, _, blue, _]| std::mem::swap(red, blue));
+                (BitmapFormat::A8r8g8b8, TagBytes::of(texels))
+            }
         };
-        let mut bytes = Vec::with_capacity(layer_bytes * offsets.len());
-        for o in offsets {
-            bytes.extend_from_slice(pixels.get(o..o + layer_bytes)?);
-        }
-        Some(StoredTexels { format, width, height, layers, bytes, layer_bytes, palette })
+        Self::of_bytes(format, [width, height, layers], bytes, palette).ok_or_else(|| TOO_SHORT.to_owned())
+    }
+
+    /// `None`: a format without blocks to read, or too few bytes.
+    fn of_bytes(format: BitmapFormat, [width, height, layers]: [u32; 3], bytes: TagBytes, palette: P8Palette) -> Option<StoredTexels> {
+        format.block_dims_and_size()?;
+        let layer_bytes = format.level_bytes(width, height) as usize;
+        (bytes.len() >= layer_bytes.checked_mul(layers as usize)?).then_some(StoredTexels { format, width, height, layers, bytes, layer_bytes, palette })
     }
 
     /// Texel `(x, y)` of `layer`, RGBA in `[0, 1]`.
@@ -337,12 +366,7 @@ impl StoredTexels {
     /// Stored texels from raw level-0 bytes, `layers` layers one after
     /// another (tests build blocks by hand with it).
     pub fn from_raw(format: BitmapFormat, width: u32, height: u32, layers: u32, bytes: Vec<u8>) -> Option<StoredTexels> {
-        format.block_dims_and_size()?;
-        let layer_bytes = format.level_bytes(width, height) as usize;
-        if bytes.len() < layer_bytes * layers as usize {
-            return None;
-        }
-        Some(StoredTexels { format, width, height, layers, bytes, layer_bytes, palette: P8Palette::Halo2 })
+        Self::of_bytes(format, [width, height, layers], TagBytes::of(bytes), P8Palette::Halo2)
     }
 
     /// The one texel under `uv` (point sampling: the texel whose square holds
@@ -354,110 +378,387 @@ impl StoredTexels {
     }
 }
 
+/// The `layers` layers of one level without what an array with mips keeps
+/// between them: there each layer's whole chain stands together, so the layers
+/// of a level start equally far apart, the last ending where `bytes` end.
+fn side_by_side(bytes: TagBytes, layer_bytes: usize, layers: usize) -> Option<TagBytes> {
+    let apart = bytes.len().checked_sub(layer_bytes)?.checked_div(layers.checked_sub(1)?).unwrap_or(layer_bytes);
+    if apart == layer_bytes {
+        return Some(bytes.detached());
+    }
+    if apart < layer_bytes {
+        return None;
+    }
+    let mut out = Vec::with_capacity(layer_bytes * layers);
+    for layer in 0..layers {
+        out.extend_from_slice(bytes.get(layer * apart..layer * apart + layer_bytes)?);
+    }
+    Some(TagBytes::of(out))
+}
+
+// ---------------------------------------------------------------- a loaded BSP
+
+/// Everything a game's samplers hold of a loaded BSP. All `Arc`s of the
+/// level, made once and kept by the object lighting.
+#[derive(Clone)]
+pub struct SampledBsp {
+    pub index: BspIndex,
+    pub structure: Arc<StructureBspModel>,
+    pub geometry: LevelGeometry,
+    pub lightmap: Option<Arc<LightmapBsp>>,
+    /// The level's scenario: its skies, and what its flags say of the rays.
+    pub(crate) scenario: Arc<ScenarioModel>,
+    /// Its collision in the level, with the shapes of merged prefabs.
+    pub(crate) collision: Option<Arc<BspCollision>>,
+    pub(crate) lighting_info: BspLightingInfo,
+}
+
+impl std::fmt::Debug for SampledBsp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SampledBsp").field("index", &self.index).finish_non_exhaustive()
+    }
+}
+
+/// The level's loaded BSPs, for the `*_sampling_load` of its game.
+pub fn sampled_bsps(level: &Level) -> Vec<SampledBsp> {
+    level
+        .bsps
+        .iter()
+        .map(|bsp| SampledBsp {
+            index: bsp.index,
+            structure: Arc::clone(&bsp.structure),
+            geometry: bsp.geometry.clone(),
+            lightmap: bsp.lightmap.clone(),
+            scenario: Arc::clone(&level.scenario),
+            collision: level.collision.bsp(bsp.index).cloned(),
+            lighting_info: bsp.lighting_info.clone(),
+        })
+        .collect()
+}
+
+impl SampledBsp {
+    /// Mesh `mesh` for reading; a level's is one piece.
+    pub(crate) fn mesh(&self, mesh: u16) -> Option<RenderMeshView<'_>> {
+        self.geometry.mesh(usize::from(mesh))?.pieces.first().map(GeometryPiece::view)
+    }
+
+    /// The cluster that draws `mesh`.
+    fn cluster_of(&self, mesh: u16) -> Option<u16> {
+        match self.geometry.owners.get(usize::from(mesh))? {
+            MeshOwner::Cluster(cluster) => Some(*cluster).filter(|&cluster| usize::from(cluster) < self.structure.clusters.len()),
+            MeshOwner::InstanceDefinition(_) => None,
+        }
+    }
+
+    /// The lightmap coordinates an instance has for itself, two reals a
+    /// vertex. `None`: it has none.
+    pub(crate) fn instance_texcoords<'a>(&self, lightmap: &'a LightmapBsp, instance: usize) -> Option<&'a VertexRange> {
+        let stream = match SampleRules::of(self.structure.game).texcoords {
+            InstanceTexcoords::ByBlock => usize::from(self.structure.instances.get(instance)?.lightmap_texcoord_block?),
+            InstanceTexcoords::ByInstance => instance,
+            InstanceTexcoords::None => return None,
+        };
+        lightmap.per_instance_uvs.get(stream).filter(|texcoords| !texcoords.is_empty())
+    }
+
+    /// Halo 3's `use eldo-like objects lighting sampling`; ODST's is not read.
+    fn eldo_like(&self) -> bool {
+        self.structure.game == GameId::Halo3 && self.scenario.settings.flags.eldo_like_object_lighting
+    }
+}
+
+// ---------------------------------------------------------------- a hit's triangle
+
+/// Where the games part between a collision hit and the light there. What a
+/// lightmap texel or a vertex holds, and what lights a BSP without a lightmap,
+/// is in each game's own file: there also stands that Halo 3, ODST and Halo 4
+/// (0x140597890) blend a triangle's three vertices and Reach (0x1405287A0)
+/// takes the nearest alone.
+#[derive(Clone, Copy, Debug)]
+struct SampleRules {
+    material: MaterialRule,
+    texcoords: InstanceTexcoords,
+}
+
+/// `find_render_method_index_from_collision`: which part gives a surface its
+/// material when its triangles lie in several.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaterialRule {
+    /// The first triangle that lies in a part.
+    FirstTriangle,
+    /// The same, passing over parts without a material.
+    FirstTriangleWithMaterial,
+    /// The first part with a material that holds any of the triangles.
+    FirstPart,
+}
+
+/// Which of [`LightmapBsp::per_instance_uvs`] an instance has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstanceTexcoords {
+    /// Its `lightmap texcoord block index` names it.
+    ByBlock,
+    /// They are counted as the instances are.
+    ByInstance,
+    None,
+}
+
+impl SampleRules {
+    const fn of(game: GameId) -> Self {
+        let (material, texcoords) = match game {
+            // Their collision surfaces name no drawn triangles: a ray of
+            // theirs finds its triangle through the leaf it ends in.
+            GameId::HaloCe | GameId::Halo2 => (MaterialRule::FirstTriangle, InstanceTexcoords::None),
+            // H3 0x1404640A0.
+            GameId::Halo3 | GameId::Halo3Odst => (MaterialRule::FirstTriangleWithMaterial, InstanceTexcoords::ByBlock),
+            // Reach 0x1405275D0.
+            GameId::HaloReach | GameId::CampaignEvolved => (MaterialRule::FirstTriangle, InstanceTexcoords::ByInstance),
+            // H4 0x140597140.
+            GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => (MaterialRule::FirstPart, InstanceTexcoords::ByInstance),
+        };
+        Self { material, texcoords }
+    }
+}
+
+/// What a light ray meets on the level.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderTriangleHit {
+    pub bsp: BspIndex,
+    /// Its number in the BSP's [`LevelGeometry`].
+    pub mesh: u16,
+    pub instance: Option<u32>,
+    /// Its number in the mesh.
+    pub triangle: u32,
+    /// Of the triangle's three vertices.
+    pub weights: [f32; 3],
+    /// The part that draws the triangle, by its place in the mesh's piece.
+    pub part: Option<u16>,
+    /// The surface's structure material ([`render_method_of`]), which is not
+    /// always this part's.
+    pub material: Option<u16>,
+    /// In the world.
+    pub point: [f32; 3],
+    /// The vertices' normals blended, as they come out: not of unit length,
+    /// and in the instance's own space on an instance. The game's bounce light
+    /// reads them so (Ares `geometry_sampling.cpp:1076`).
+    pub normal: [f32; 3],
+}
+
+/// Which triangle of a collision surface a point is on, by the game's rule.
+/// `None` for Halo CE and Halo 2, whose surfaces name no triangles
+/// ([`crate::geometry::geometry_sampling_halo1::structure_test_vector`],
+/// [`crate::geometry::geometry_sampling_halo2::find_render_triangle`]).
+pub fn render_triangle_at(bsps: &[SampledBsp], hit: &LevelHit) -> Option<RenderTriangleHit> {
+    let bsp = bsps.iter().find(|bsp| bsp.index == hit.bsp)?;
+    sampled_triangle(bsp, hit, bsp.eldo_like()).map(|found| found.hit)
+}
+
+/// The part whose material a surface has. `triangles`: the surface's list, in
+/// its order.
+///
+/// Halo 3, ODST and Reach (H3 0x1404640A0, Reach 0x1405275D0): the first
+/// **triangle** that lies in a part gives it; in Halo 3 and ODST a part with
+/// material -1 does not end the search. Halo 4 and Halo 2 Anniversary (H4
+/// 0x140597140): the first **part**, in mesh order, that holds any of them and
+/// has a material.
+pub fn render_method_of(game: GameId, parts: &[RenderMeshPart], triangles: impl Iterator<Item = u32> + Clone) -> Option<u16> {
+    part_material(SampleRules::of(game).material, parts, triangles).flatten()
+}
+
+/// [`render_method_of`]; `Some(None)` where a part without a material ended the
+/// search.
+fn part_material(rule: MaterialRule, parts: &[RenderMeshPart], mut triangles: impl Iterator<Item = u32> + Clone) -> Option<Option<u16>> {
+    let material = |part: &RenderMeshPart| Some(part.material_index).filter(|&material| material != u16::MAX);
+    match rule {
+        MaterialRule::FirstTriangle => triangles.find_map(|triangle| parts.iter().find(|part| holds(part, triangle)).map(material)),
+        MaterialRule::FirstTriangleWithMaterial => {
+            triangles.find_map(|triangle| parts.iter().filter(|part| holds(part, triangle)).find_map(material)).map(Some)
+        }
+        MaterialRule::FirstPart => {
+            parts.iter().filter(|part| triangles.clone().any(|triangle| holds(part, triangle))).find_map(material).map(Some)
+        }
+    }
+}
+
+/// Whether `part` draws triangle `triangle` of its mesh.
+fn holds(part: &RenderMeshPart, triangle: u32) -> bool {
+    let index = triangle.checked_mul(3).and_then(|index| index.checked_sub(part.index_start));
+    index.is_some_and(|into| into < part.index_count)
+}
+
+/// A [`RenderTriangleHit`] with what a sampler reads there.
+#[derive(Clone, Copy)]
+pub(crate) struct SampledTriangle<'a> {
+    pub(crate) hit: RenderTriangleHit,
+    /// The cluster that draws it; `None` on an instance.
+    pub(crate) cluster: Option<u16>,
+    pub(crate) view: RenderMeshView<'a>,
+    /// The triangle's vertices.
+    pub(crate) vertices: [u32; 3],
+    /// How far inside the triangle the point is: about zero or above when it
+    /// lies in it.
+    pub(crate) margin: f32,
+}
+
+impl<'a> SampledTriangle<'a> {
+    /// A value of the three vertices at the point.
+    pub(crate) fn blend<const N: usize>(&self, value: impl Fn(u32) -> [f32; N]) -> [f32; N] {
+        blend_corners(self.vertices.map(value), self.hit.weights)
+    }
+
+    pub(crate) fn texcoord(&self) -> [f32; 2] {
+        self.blend(|vertex| self.view.texcoord(vertex))
+    }
+
+    /// The lightmap coordinates at the point: `own` where an instance has them
+    /// for itself, else the mesh's.
+    pub(crate) fn lightmap_texcoord(&self, own: Option<&VertexRange>) -> Option<[f32; 2]> {
+        let Some(own) = own else { return Some(self.blend(|vertex| self.view.lightmap_texcoord(vertex))) };
+        let [a, b, c] = self.vertices.map(|vertex| texcoord_at(own, vertex));
+        Some(blend_corners([a?, b?, c?], self.hit.weights))
+    }
+
+    /// The part that draws the triangle.
+    pub(crate) fn part(&self) -> Option<&'a RenderMeshPart> {
+        self.view.piece.parts.get(usize::from(self.hit.part?))
+    }
+}
+
+fn blend_corners<const N: usize>([a, b, c]: [[f32; N]; 3], [_, s, t]: [f32; 3]) -> [f32; N] {
+    std::array::from_fn(|k| shade(a[k], b[k], c[k], s, t))
+}
+
+/// Entry `vertex` of a stream of two reals a vertex.
+fn texcoord_at(texcoords: &VertexRange, vertex: u32) -> Option<[f32; 2]> {
+    let start = (vertex as usize).checked_mul(8)?;
+    match texcoords.bytes().get(start..start.checked_add(8)?)?.as_chunks::<4>().0 {
+        [u, v] => Some([f32::from_le_bytes(*u), f32::from_le_bytes(*v)]),
+        _ => None,
+    }
+}
+
+/// A triangle of a surface's list with the point in it.
+#[derive(Clone, Copy)]
+struct Picked {
+    mesh: u16,
+    triangle: u32,
+    margin: f32,
+    /// The weights of the second and the third vertex.
+    s: f32,
+    t: f32,
+}
+
+/// The drawn triangle under a collision hit, on the structure or an instance.
+/// `eldo`: an instance's is searched in its mesh
+/// ([`LevelSampling::eldo_instance_triangles`]).
+pub(crate) fn sampled_triangle<'a>(bsp: &'a SampledBsp, hit: &LevelHit, eldo: bool) -> Option<SampledTriangle<'a>> {
+    let structure = &*bsp.structure;
+    let surface = hit.surface as usize;
+    let (picked, material) = match hit.instance {
+        Some(instance) => {
+            let placed = structure.instances.get(usize::from(instance))?;
+            let definition = structure.definitions.get(usize::from(placed.definition?))?;
+            let mesh = definition.mesh?;
+            let view = bsp.mesh(mesh)?;
+            let (point, _) = to_local(&placed.transform, hit.point.to_array(), [0.0; 3]);
+            let point = point.to_array();
+            match &hit.havok {
+                // A Havok hit names its triangles itself.
+                Some(havok) => {
+                    let triangles = bsp.collision.as_ref().map_or(&[][..], |collision| collision.instances.havok.render_triangles(havok));
+                    let (triangle, s, t) = closest_render_triangle(view, triangles, point)?;
+                    let material = render_method_of(structure.game, &view.piece.parts, triangles.iter().map(|&triangle| u32::from(triangle)));
+                    (Picked { mesh, triangle, margin: 0.0, s, t }, material)
+                }
+                None if eldo => {
+                    let (triangle, margin, s, t) = eldo_instance_triangle(view, point)?;
+                    (Picked { mesh, triangle, margin, s, t }, None)
+                }
+                None => {
+                    let listed = definition.surfaces.of(surface);
+                    (best_triangle(bsp, listed, point)?, surface_material(bsp, listed))
+                }
+            }
+        }
+        None => {
+            let listed = structure.surfaces.of(surface);
+            (best_triangle(bsp, listed, hit.point.to_array())?, surface_material(bsp, listed))
+        }
+    };
+    let Picked { mesh, triangle, margin, s, t } = picked;
+    let view = bsp.mesh(mesh)?;
+    let vertices = vertices_of(view, triangle)?;
+    let weights = [(1.0 - s) - t, s, t];
+    let hit = RenderTriangleHit {
+        bsp: hit.bsp,
+        mesh,
+        instance: hit.instance.map(u32::from),
+        triangle,
+        weights,
+        part: view.part_of(triangle),
+        material,
+        point: hit.point.to_array(),
+        normal: blend_corners(vertices.map(|vertex| view.normal(vertex)), weights),
+    };
+    let cluster = if hit.instance.is_none() { bsp.cluster_of(mesh) } else { None };
+    Some(SampledTriangle { hit, cluster, view, vertices, margin })
+}
+
+/// The vertices of a triangle the mesh has.
+pub(crate) fn vertices_of(view: RenderMeshView<'_>, triangle: u32) -> Option<[u32; 3]> {
+    if triangle >= view.triangle_count() {
+        return None;
+    }
+    let vertices = view.triangle(triangle);
+    vertices.iter().all(|&vertex| vertex < view.vertex_count()).then_some(vertices)
+}
+
+/// The best triangle of a surface's list for `point` in the mesh's space: the
+/// first whose margin is above −1e-4, else the one with the largest (Ares
+/// `:223–258`, Reach 0x1405278F0).
+fn best_triangle(bsp: &SampledBsp, listed: &[(u16, u32)], point: [f32; 3]) -> Option<Picked> {
+    let mut best: Option<Picked> = None;
+    for &(mesh, triangle) in listed {
+        let Some(view) = bsp.mesh(mesh) else { continue };
+        let Some(vertices) = vertices_of(view, triangle) else { continue };
+        let [p0, p1, p2] = vertices.map(|vertex| view.position(vertex));
+        let (margin, s, t) = point_in_triangle3d(point, p0, p1, p2);
+        if best.is_none_or(|best| margin > best.margin) {
+            best = Some(Picked { mesh, triangle, margin, s, t });
+            if margin > -0.0001 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// [`render_method_of`] a list that can go through several clusters' meshes.
+fn surface_material(bsp: &SampledBsp, listed: &[(u16, u32)]) -> Option<u16> {
+    let rule = SampleRules::of(bsp.structure.game).material;
+    let runs = listed.chunk_by(|(mesh, _), (next, _)| mesh == next);
+    let mut materials = runs.filter_map(|run| {
+        let (mesh, _) = run.first()?;
+        part_material(rule, &bsp.mesh(*mesh)?.piece.parts, run.iter().map(|&(_, triangle)| triangle))
+    });
+    materials.next().flatten()
+}
+
 // ---------------------------------------------------------------- per-BSP data
 
-/// A collision BSP's `structure surfaces` and their `surface to triangle
-/// mapping`: per surface the run of render triangles it was built from. A
-/// mapping element is `(last index, section)`: the triangle's last index in
-/// its mesh's index buffer and, for the structure, the cluster whose mesh it
-/// is (Ares `structure_bsp_definitions.h:174–185`; the tag names the first
-/// field `triangle_index`).
-#[derive(Debug, Clone, Default)]
-pub struct SurfaceMapping {
-    pub surfaces: Vec<(u32, u32)>,
-    pub mappings: Vec<(u32, u16)>,
-}
-
-/// A Reach-layout `structure_surface_to_triangle_mapping` dword as `(last
-/// triangle index, section)`: the triangle from bits 12–31, the section
-/// from bits 0–11 (0xFFF none → 0xFFFF).
-pub fn unpack_surface_triangle_mapping(dword: u32) -> (u32, u16) {
-    let section = (dword & 0xFFF) as u16;
-    (dword >> 12, if section == 0xFFF { 0xFFFF } else { section })
-}
-
-/// Reach's remap of surface-to-triangle mappings onto the lightmap's
-/// imported geometry (`reach_tag_test` `0x14016D900`, called by
-/// `structure_bsp_connect_to_scenario_resources_locked` `0x140128A20` before
-/// the decorators are built): when the BSP's lightmap matches the structure's
-/// import checksum, has a `per mesh triangle mapping` and is not marked
-/// remapped, each mapping's triangle `t = (last + 1)/3 − 1` (unsigned) of
-/// mesh `m` becomes `last = 3·table[m][t] + 2`, the section kept; a mesh or
-/// triangle past the table is left alone ("lightmapper: invalid triangle
-/// index"). The imported geometry reorders each mesh's triangles, and the
-/// sampler reads its triangles (`scenario_structure_bsp_get_render_geometry`
-/// `0x14016D710`), so an unmapped `last` lands on another triangle.
-/// `mesh_of(section)` is the mesh a mapping's triangle belongs to. Returns
-/// how many mappings changed.
-pub fn remap_surface_triangles(mapping: &mut SurfaceMapping, mesh_of: impl Fn(u16) -> Option<usize>, table: &[Vec<u32>]) -> usize {
-    let mut changed = 0;
-    for (last, section) in &mut mapping.mappings {
-        let Some(mesh) = mesh_of(*section).and_then(|m| table.get(m)) else { continue };
-        let Some(t) = (last.wrapping_add(1) / 3).checked_sub(1) else { continue };
-        let Some(&imported) = mesh.get(t as usize) else { continue };
-        *last = imported.wrapping_mul(3).wrapping_add(2);
-        changed += 1;
-    }
-    changed
-}
-
-impl SurfaceMapping {
-    /// From `s`'s surfaces block (the large one when the collision is in the
-    /// large layout) and its mapping block.
-    fn read(s: &TagStruct<'_>, surfaces: &str, large_surfaces: &str, mappings: &str, large: bool) -> SurfaceMapping {
-        let block = |name: &str| s.field(name).and_then(|f| f.as_block()).filter(|b| !b.is_empty());
-        let (small, big) = (block(surfaces), block(large_surfaces));
-        let chosen = if large { big.or(small) } else { small.or(big) };
-        let read_u = |e: &TagStruct<'_>, name: &str, wide: bool| -> u32 {
-            let v = e.read_int_any(name).unwrap_or(0);
-            if wide { v.max(0) as u32 } else { u32::from(v as i16 as u16) }
-        };
-        let surfaces = chosen
-            .map(|b| {
-                let wide = b.element_size() >= 8;
-                b.iter()
-                    .map(|e| {
-                        (
-                            read_u(&e, "first_structure_surface_to_triangle_mapping_index", wide),
-                            read_u(&e, "structure_surface_to_triangle_mapping_count", wide),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mappings = block(mappings)
-            .map(|b| {
-                b.iter()
-                    .map(|e| match e.read_int_any("triangle_index") {
-                        Some(last) => (u32::from(last as i16 as u16), e.read_int_any("section_index").unwrap_or(-1) as i16 as u16),
-                        // Reach and later: one dword, the triangle in its high
-                        // 20 bits and the section in its low 12
-                        // (`convert_structure_surface_to_triangle_mapping_v1_to_v2`,
-                        // X `0x82FF3F20`: `triangle << 12 | section & 0xFFF`);
-                        // a section of 0xFFF is none.
-                        None => unpack_surface_triangle_mapping(e.read_int_any("manual byteswarp1").unwrap_or(-1) as u32),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        SurfaceMapping { surfaces, mappings }
-    }
-
-    /// The mapping run of collision surface `surface`.
-    pub fn triangles(&self, surface: u32) -> &[(u32, u16)] {
-        let Some(&(first, count)) = self.surfaces.get(surface as usize) else { return &[] };
-        let (a, b) = (first as usize, first as usize + count as usize);
-        self.mappings.get(a..b.min(self.mappings.len())).unwrap_or(&[])
-    }
-}
-
-/// One instance definition's sampling data.
-#[derive(Debug, Clone, Default)]
-pub struct InstanceDefinitionSampling {
-    pub mapping: SurfaceMapping,
-    /// The definition has a `render bsp`: its surfaces are not decalable
-    /// (Ares `decals.cpp:1336`).
-    pub has_render_bsp: bool,
+/// The first `N` integers that `R` wants, of every row of the block at `path`;
+/// −1 where a row has none.
+pub(crate) fn int_rows<R: Reads, const N: usize>(s: &TagStruct<'_>, path: &str) -> Vec<[i64; N]> {
+    let Some(block) = s.field_path(path).and_then(|field| field.as_block()).filter(|block| !block.is_empty()) else { return Vec::new() };
+    let plan = block.plan::<R>();
+    let columns: [_; N] = std::array::from_fn(|field| block.column(&plan, field));
+    let read = |row: usize, field: usize| match &columns[field] {
+        Some(column) => column.int(row),
+        None => {
+            let value = block.element(row).and_then(|row| row.planned(&plan, field)?.value()?.int_any());
+            value.map_or(-1, |value| value as i64)
+        }
+    };
+    (0..block.len()).map(|row| std::array::from_fn(|field| read(row, field))).collect()
 }
 
 /// A structure `collision materials` element.
@@ -470,7 +771,7 @@ pub struct CollisionMaterialInfo {
 
 /// What the sampler reads of a material's albedo (`sample_diffuse_textures`,
 /// Ares `:2114`): a terrain's blend map and up to four base maps, or one base
-/// map and its albedo colour. Indices are into [`LevelSampling::textures`].
+/// map and its albedo color. Indices are into [`LevelSampling::textures`].
 #[derive(Debug, Clone)]
 pub enum MaterialAlbedo {
     Single { base: Option<usize>, color: [f32; 3] },
@@ -484,7 +785,7 @@ pub enum MaterialAlbedo {
 #[derive(Debug, Clone, Default)]
 pub struct SkyLighting {
     pub probe: Option<Sh9Rgb>,
-    /// Direction and colour (`intensity × solid angle × 0.2`; the
+    /// Direction and color (`intensity × solid angle × 0.2`; the
     /// `g_render_light_intensity` factor taken as 1 `[inferred]`).
     pub sun: Option<([f32; 3], [f32; 3])>,
 }
@@ -496,21 +797,18 @@ impl SkyLighting {
     }
 }
 
-/// One active BSP's sampling data, read from its sbsp beside what the level
-/// already holds.
-#[derive(Debug, Clone, Default)]
+/// One loaded BSP with the pixels its samples read.
+#[derive(Debug, Clone)]
 pub struct BspSampling {
-    pub index: BspIndex,
-    pub structure: SurfaceMapping,
-    pub definitions: Vec<InstanceDefinitionSampling>,
-    pub collision_materials: Vec<CollisionMaterialInfo>,
+    pub level: SampledBsp,
     pub lightprobe: Option<StoredTexels>,
     pub intensity: Option<StoredTexels>,
     /// Per structure material.
     pub albedo: Vec<Option<MaterialAlbedo>>,
 }
 
-/// What the sampler reads beyond the [`Level`].
+/// What Halo 3's and ODST's samplers hold, and the surfaces' albedo Reach's
+/// reads.
 #[derive(Debug, Clone, Default)]
 pub struct LevelSampling {
     pub bsps: Vec<BspSampling>,
@@ -528,72 +826,26 @@ pub struct LevelSampling {
     /// not read.
     pub render_only_bsps: bool,
     /// Halo 3's `use eldo-like objects lighting sampling` is set: an
-    /// instance hit takes its triangle from a search of the instance mesh
-    /// ([`eldo_instance_triangle`]), not from the definition's surface to
-    /// triangle mapping (which such levels' instance definitions leave
-    /// empty), and no render method (`geometry_test_collision_result`
-    /// halo3.dll `0x180228CD0`, the branch at `0x18022910B`;
-    /// `find_render_method_index_from_collision` `0x1802286C0` returns NONE
-    /// for an instance under the flag).
+    /// instance hit takes its triangle from a search of the instance mesh,
+    /// not from the definition's surface to triangle mapping (which such
+    /// levels' instance definitions leave empty), and no render method
+    /// (`geometry_test_collision_result` halo3.dll `0x180228CD0`, the branch
+    /// at `0x18022910B`; `find_render_method_index_from_collision`
+    /// `0x1802286C0` returns NONE for an instance under the flag).
     pub eldo_instance_triangles: bool,
-    pub warnings: Vec<String>,
-}
-
-/// What [`level_sampling_load`] reads.
-#[derive(Debug, Clone, Copy)]
-pub struct SamplingOptions {
-    /// Read the materials' albedo maps for the bounce lobe. Without them
-    /// every structure sample's bounce is zero.
-    pub albedo: bool,
-}
-
-impl Default for SamplingOptions {
-    fn default() -> Self {
-        SamplingOptions { albedo: true }
-    }
 }
 
 impl LevelSampling {
     pub fn bsp(&self, index: BspIndex) -> Option<&BspSampling> {
-        self.bsps.iter().find(|b| b.index == index)
+        self.bsps.iter().find(|bsp| bsp.level.index == index)
     }
 }
 
-pub(crate) fn read_tag(p: &BackendTags, r: &TagReference, warnings: &mut Vec<String>) -> Option<std::sync::Arc<TagFile>> {
-    match p.read_reference_shared(r) {
-        Ok(t) => Some(t),
-        Err(e) => {
-            warnings.push(format!("{} {}: {e}", crate::tag_files::reference_group_name(r), r.path));
-            None
-        }
-    }
-}
-
-/// The object struct a definition embeds: `s` when it holds `model` and
-/// `bounding radius`, else its first struct field (`scenery` → `object`,
-/// `biped` → `unit` → `object`).
-pub fn object_struct(s: TagStruct<'_>, depth: u32) -> Option<TagStruct<'_>> {
-    if s.field("model").is_some() && s.field("bounding radius").is_some() {
-        return Some(s);
-    }
-    if depth >= 4 {
-        return None;
-    }
-    let inner = s.fields().find(|f| f.field_type() == blam_tags::tag_files::tag_fields::TagFieldType::Struct)?.as_struct()?;
-    object_struct(inner, depth + 1)
-}
-
-/// An object definition's model's render model, read through the provider.
-pub fn render_model_of(p: &BackendTags, definition: &TagReference, warnings: &mut Vec<String>) -> Option<std::sync::Arc<TagFile>> {
-    let model = {
-        let tag = read_tag(p, definition, warnings)?;
-        object_struct(tag.root(), 0).and_then(|o| tag_ref_field(&o, "model"))?
-    };
-    let render = {
-        let tag = read_tag(p, &model, warnings)?;
-        tag_ref_field(&tag.root(), "render model")?
-    };
-    read_tag(p, &render, warnings)
+/// The render model a sky's scenery shows, without its geometry.
+pub(crate) fn sky_render_model(tags: &Tags, sky: &TagReference) -> Option<TagSkim> {
+    let scenery = tags.noted(tags.tag(sky))?;
+    let model = tags.noted(tags.tag(object_struct(scenery.root(), 0)?.reference("model")?))?;
+    tags.noted(tags.skim(model.root().reference("render model")?))
 }
 
 /// A render model's `default lightprobe r/g/b` (nine of their coefficients).
@@ -609,176 +861,140 @@ pub fn render_model_default_lightprobe(root: &TagStruct<'_>) -> Option<Sh9Rgb> {
 }
 
 /// A sky's lighting from its scenery.
-fn sky_lighting(p: &BackendTags, sky: Option<&TagReference>, warnings: &mut Vec<String>) -> SkyLighting {
-    let Some(rm) = sky.and_then(|s| render_model_of(p, s, warnings)) else { return SkyLighting::default() };
-    let root = rm.root();
-    let sun = root.field("sky lights").and_then(|f| f.as_block()).and_then(|b| b.element(b.len().checked_sub(1)?)).map(|l| {
-        let d = l.read_vec3("direction");
-        let i = l.read_vec3("intensity");
-        let k = l.read_real("solid angle").unwrap_or(0.0) * 0.2;
-        ([d.i, d.j, d.k], [i.i * k, i.j * k, i.k * k])
+fn sky_lighting(tags: &Tags, sky: Option<&TagReference>) -> SkyLighting {
+    let Some(model) = sky.and_then(|sky| sky_render_model(tags, sky)) else { return SkyLighting::default() };
+    let root = model.root();
+    let sun = root.elements("sky lights").last().map(|light| {
+        let direction = light.read_vec3("direction").to_array();
+        let scale = light.read_real("solid angle").unwrap_or(0.0) * 0.2;
+        (direction, light.read_vec3("intensity").to_array().map(|channel| channel * scale))
     });
     SkyLighting { probe: render_model_default_lightprobe(&root), sun }
 }
 
-/// Everything the sampler reads beyond the [`Level`]: per active BSP the
-/// surface-to-triangle mappings, collision materials, the two lightmap
-/// bitmaps and the materials' albedo; per scenario sky its probe and sun.
-/// Each sbsp is read once and dropped.
-pub fn level_sampling_load(p: &BackendTags, level: &Level, options: SamplingOptions) -> LevelSampling {
-    let mut out = LevelSampling::default();
-    let mut warnings = Vec::new();
-    let mut texture_index: HashMap<(String, i16), Option<usize>> = HashMap::new();
-    let mut rmops: HashMap<String, Option<RenderMethodOption>> = HashMap::new();
-    for loaded in &level.bsps {
-        let Some(r) = level.scenario.bsps.get(loaded.index as usize).and_then(|b| b.structure.clone()) else { continue };
-        let Some(sbsp) = read_tag(p, &r, &mut warnings) else { continue };
-        let root = sbsp.root();
-        let large = level.collision.bsp(loaded.index).is_some_and(|c| c.structure.layout() == CollisionLayout::Large);
-        let structure = SurfaceMapping::read(&root, "structure surfaces", "large structure surfaces", "structure surface to triangle mapping", large);
-        let definitions: Vec<InstanceDefinitionSampling> = root
-            .field_path("resource interface/raw_resources[0]/raw_items/instanced geometries definitions")
-            .and_then(|f| f.as_block())
-            .map(|b| {
-                b.iter()
-                    .map(|d| InstanceDefinitionSampling {
-                        mapping: SurfaceMapping::read(&d, "surfaces", "large surfaces", "surface to triangle mapping", false),
-                        has_render_bsp: d.field("render bsp").and_then(|f| f.as_block()).is_some_and(|b| !b.is_empty()),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        // Reach, Halo 4 and H2AMP: onto the lightmap's imported geometry, as
-        // the BSP's connect remaps them ([`remap_surface_triangles`]; Halo 4
-        // `halo4_tag_test` `0x14018EFF0` and H2AMP `halo2a_tag_test`
-        // `0x14018A610` remap the structure's mappings only, Reach the
-        // instance definitions' too).
-        let (mut structure, mut definitions) = (structure, definitions);
-        let game = level.scenario.game;
-        if matches!(game, GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp)
-            && let Some(lightmap) = loaded.lightmap.as_ref().filter(|l| l.import_checksum == loaded.structure.import_checksum && !l.triangle_mapping.is_empty())
-            && !root.read_flag_names("flags").unwrap_or_default().iter().any(|(bit, _)| *bit == 1)
-        {
-            let clusters = &loaded.structure.clusters;
-            remap_surface_triangles(&mut structure, |section| clusters.get(usize::from(section)).and_then(|c| c.mesh).map(usize::from), &lightmap.triangle_mapping);
-            if game == GameId::HaloReach {
-                for (d, info) in definitions.iter_mut().zip(&loaded.structure.definitions) {
-                    remap_surface_triangles(&mut d.mapping, |_| info.mesh.map(usize::from), &lightmap.triangle_mapping);
-                }
+/// Everything the sampler reads beyond the forms it is given: per BSP the two
+/// lightmap bitmaps and the materials' albedo, per scenario sky its probe and
+/// sun.
+pub fn level_sampling_load(bsps: Vec<SampledBsp>, tags: &Tags) -> LevelSampling {
+    let Some(first) = bsps.first() else { return LevelSampling::default() };
+    let scenario = Arc::clone(&first.scenario);
+    let eldo = first.eldo_like();
+    let mut maps = DiffuseMaps { tags, textures: Vec::new(), places: HashMap::new() };
+    let bsps = bsps
+        .into_iter()
+        .map(|level| {
+            let (mut lightprobe, mut intensity) = (None, None);
+            if let Some(LightmapKind::Halo3Sh { lightprobe: probes, intensity: dominant, .. }) = level.lightmap.as_deref().map(|lightmap| &lightmap.kind) {
+                lightprobe = StoredTexels::load(tags, probes, 0);
+                intensity = StoredTexels::load(tags, dominant, 0);
             }
-        }
-        let collision_materials = root
-            .field("collision materials")
-            .and_then(|f| f.as_block())
-            .map(|b| {
-                b.iter()
-                    .map(|m| CollisionMaterialInfo {
-                        render_method: tag_ref_field(&m, "render method"),
-                        runtime_global_material: m.read_int_any("runtime global material index").unwrap_or(-1) as i16,
-                        seam_mapping: m.read_int_any("seam mapping index").and_then(|v| u16::try_from(v).ok()).filter(|&v| v != u16::MAX),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        drop(sbsp);
-
-        let (lightprobe, intensity) = match loaded.lightmap.as_ref().map(|l| &l.kind) {
-            Some(LightmapKind::Halo3Sh { lightprobe, intensity, .. }) => {
-                let a = read_tag(p, lightprobe, &mut warnings).and_then(|t| StoredTexels::from_tag(&t, 0));
-                let b = read_tag(p, intensity, &mut warnings).and_then(|t| StoredTexels::from_tag(&t, 0));
-                (a, b)
-            }
-            _ => (None, None),
-        };
-
-        let mut albedo = Vec::new();
-        if options.albedo {
-            for material in &loaded.structure.materials {
-                albedo.push(material_albedo(p, material, &mut out.textures, &mut texture_index, &mut rmops, &mut warnings));
-            }
-        }
-        out.bsps.push(BspSampling { index: loaded.index, structure, definitions, collision_materials, lightprobe, intensity, albedo });
+            let albedo = if surfaces_have_diffuse_maps(level.structure.game)
+                && (level.structure.game != GameId::HaloReach || level.lightmap.is_some())
+            {
+                maps.for_bsp(&level)
+            } else {
+                Vec::new()
+            };
+            BspSampling { level, lightprobe, intensity, albedo }
+        })
+        .collect();
+    let skies = if skies_have_probes(scenario.game) {
+        scenario.skies.iter().map(|sky| sky_lighting(tags, sky.sky.as_ref())).collect()
+    } else {
+        Vec::new()
+    };
+    LevelSampling {
+        bsps,
+        skies,
+        textures: maps.textures,
+        render_only_bsps: scenario.game == GameId::Halo3 && !eldo,
+        eldo_instance_triangles: eldo,
     }
-    for sky in &level.scenario.skies {
-        out.skies.push(sky_lighting(p, sky.sky.as_ref(), &mut warnings));
-    }
-    if level.scenario.game == GameId::Halo3 {
-        let eldo = read_tag(p, &TagReference { group: Some(u32::from_be_bytes(*b"scnr")), path: level.scenario.path.clone() }, &mut warnings)
-            .and_then(|t| t.root().read_flag_names("flags"))
-            .is_some_and(|f| f.iter().any(|(_, n)| n.contains("use eldo-like objects lighting sampling")));
-        out.render_only_bsps = !eldo;
-        out.eldo_instance_triangles = eldo;
-    }
-    out.warnings = warnings;
-    out
 }
 
-/// A render method's definition and its parameters resolved against the
-/// definition's options (the rmop defaults fill what it leaves unset),
-/// option tags read once through `rmops`.
-pub(crate) fn resolve_render_method(
-    p: &BackendTags,
-    rm: &RenderMethod,
-    rmops: &mut HashMap<String, Option<RenderMethodOption>>,
-) -> Option<(RenderMethodDefinition, ResolvedRenderMethod)> {
-    let rmdf = {
-        let tag = p.read_tag_shared("render_method_definition", &rm.definition_path).ok()?;
-        RenderMethodDefinition::from_tag(&tag).ok()?
-    };
-    let resolved = ResolvedRenderMethod::resolve(rm, &rmdf, |path| {
-        rmops
-            .entry(path.to_owned())
-            .or_insert_with(|| p.read_tag_shared("render_method_option", path).ok().and_then(|t| RenderMethodOption::from_tag(&t).ok()))
-            .clone()
-    });
-    Some((rmdf, resolved))
+/// Whether a sky's light is a probe of nine terms ([`SkyLighting`]). Reach's is
+/// a dual vMF, which its own sampler holds, and Halo 4 asks no sky.
+const fn skies_have_probes(game: GameId) -> bool {
+    match game {
+        GameId::Halo3 | GameId::Halo3Odst => true,
+        GameId::HaloCe
+        | GameId::Halo2
+        | GameId::HaloReach
+        | GameId::CampaignEvolved
+        | GameId::Halo4
+        | GameId::Halo2Amp
+        | GameId::Halo5 => false,
+    }
 }
 
-/// A material's albedo inputs through its render method's resolved
-/// parameters: `blend_map` with `base_map_m_0..3` (terrain), else `base_map`
-/// and `albedo_color` (what the postprocess's `_query_blend_map`,
-/// `_query_albedo_base_map_0..3` and `_query_albedo_color` name `[inferred:
-/// by parameter name]`).
-fn material_albedo(
-    p: &BackendTags,
-    material: &TagReference,
-    textures: &mut Vec<StoredTexels>,
-    index: &mut HashMap<(String, i16), Option<usize>>,
-    rmops: &mut HashMap<String, Option<RenderMethodOption>>,
-    warnings: &mut Vec<String>,
-) -> Option<MaterialAlbedo> {
-    let rm = {
-        let tag = p.read_reference_shared(material).ok()?;
-        RenderMethod::from_tag(&tag).ok()?
-    };
-    let (_, resolved) = resolve_render_method(p, &rm, rmops)?;
-    let mut bitmap = |name: &str| -> Option<usize> {
-        let binding = match &resolved.find(name)?.source {
-            ParameterSource::Inline(ResolvedValue::Bitmap(b)) => b,
-            _ => return None,
-        };
-        let key = (binding.bitmap_path.to_ascii_lowercase(), binding.bitmap_index);
-        if let Some(&slot) = index.get(&key) {
-            return slot;
-        }
-        let r = TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: binding.bitmap_path.clone() };
-        let slot = read_tag(p, &r, warnings).and_then(|t| StoredTexels::from_tag(&t, binding.bitmap_index.max(0) as usize)).map(|t| {
-            textures.push(t);
-            textures.len() - 1
-        });
-        index.insert(key, slot);
-        slot
-    };
-    if let Some(blend) = bitmap("blend_map") {
-        let bases = [bitmap("base_map_m_0"), bitmap("base_map_m_1"), bitmap("base_map_m_2"), bitmap("base_map_m_3")];
-        return Some(MaterialAlbedo::Blend { blend, bases });
+/// Whether `sample_diffuse_textures` reads a material's own maps by name. Halo
+/// 4 and Halo 2 Anniversary layer them by the material's properties
+/// ([`crate::geometry::material_albedo_halo4`]); the older two have a map of
+/// their shaders.
+const fn surfaces_have_diffuse_maps(game: GameId) -> bool {
+    match game {
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved => true,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => false,
     }
-    let base = bitmap("base_map");
-    let color = match resolved.find("albedo_color").map(|p| &p.source) {
-        Some(ParameterSource::Inline(ResolvedValue::Color(c))) => [c[0], c[1], c[2]],
-        _ => [1.0; 3],
-    };
-    Some(MaterialAlbedo::Single { base, color })
+}
+
+/// The albedo maps of a level's materials, each loaded once.
+struct DiffuseMaps<'a> {
+    tags: &'a Tags,
+    textures: Vec<StoredTexels>,
+    /// By bitmap and image: its place in `textures`, `None` for one that
+    /// cannot be read.
+    places: HashMap<(TagKey, u32), Option<usize>>,
+}
+
+impl DiffuseMaps<'_> {
+    /// A sampled material comes from a drawn part. Unreferenced palette
+    /// entries cannot return a color, so leave their slots empty.
+    fn for_bsp(&mut self, bsp: &SampledBsp) -> Vec<Option<MaterialAlbedo>> {
+        let meshes = std::iter::once(&bsp.geometry.drawn).chain(&bsp.geometry.prefabs).flat_map(|geometry| geometry.meshes.iter());
+        let parts = meshes.filter_map(|mesh| mesh.pieces.first()).flat_map(|piece| piece.parts.iter());
+        let mut used = vec![false; bsp.structure.materials.len()];
+        for part in parts.filter(|part| part.index_count != 0) {
+            if let Some(used) = used.get_mut(usize::from(part.material_index)) {
+                *used = true;
+            }
+        }
+        bsp.structure
+            .materials
+            .iter()
+            .zip(used)
+            .map(|(material, used)| if used && !self.tags.is_cancelled() { self.albedo(material) } else { None })
+            .collect()
+    }
+
+    /// The map a material binds as `name`.
+    fn bound(&mut self, material: &FinishedRenderMethod, name: &str) -> Option<usize> {
+        let bound = material.parameter(name)?.bitmap.as_ref()?;
+        let BitmapUse::Tag(bitmap) = &bound.bitmap else { return None };
+        let (tags, textures) = (self.tags, &mut self.textures);
+        *self.places.entry((bitmap.clone(), bound.image)).or_insert_with(|| {
+            textures.push(StoredTexels::load(tags, bitmap, bound.image)?);
+            Some(textures.len() - 1)
+        })
+    }
+
+    /// A material's albedo inputs: `blend_map` with `base_map_m_0..3`
+    /// (terrain), else `base_map` and `albedo_color` (what the postprocess's
+    /// `_query_blend_map`, `_query_albedo_base_map_0..3` and
+    /// `_query_albedo_color` name `[inferred: by parameter name]`).
+    fn albedo(&mut self, material: &TagReference) -> Option<MaterialAlbedo> {
+        let material = self.tags.noted(self.tags.runtime::<FinishedRenderMethod>(material, &MethodPlace::Tag))?;
+        if let Some(blend) = self.bound(&material, "blend_map") {
+            let bases = ["base_map_m_0", "base_map_m_1", "base_map_m_2", "base_map_m_3"].map(|name| self.bound(&material, name));
+            return Some(MaterialAlbedo::Blend { blend, bases });
+        }
+        let base = self.bound(&material, "base_map");
+        let color = match material.parameter("albedo_color").map(|parameter| (&parameter.value, parameter.animations.is_empty())) {
+            Some((Gen3Value::Floats([red, green, blue, _]), true)) => [*red, *green, *blue],
+            _ => [1.0; 3],
+        };
+        Some(MaterialAlbedo::Single { base, color })
+    }
 }
 
 // ---------------------------------------------------------------- the test
@@ -791,7 +1007,7 @@ pub struct GeometryTestResult {
     pub cluster: Option<u16>,
     pub surface: u32,
     pub point: RealPoint3d,
-    /// The structure material of the hit's part (`m_render_method_index`).
+    /// The structure material of the hit surface (`m_render_method_index`).
     pub material: Option<u16>,
     pub lightmap_uv: [f32; 2],
     pub surface_uv: [f32; 2],
@@ -820,12 +1036,10 @@ pub enum TestOutcome {
 /// `(epsilon, s, t)`, `s` and `t` the weights of `p1` and `p2`, `epsilon`
 /// above −1e-4 inside.
 pub fn point_in_triangle3d(point: [f32; 3], p0: [f32; 3], p1: [f32; 3], p2: [f32; 3]) -> (f32, f32, f32) {
-    use crate::physics::bsp2d::{project_point, projection_axis, projection_sign};
     const EPS: f32 = 0.0001;
-    use blam_tags::math::real_math::minus as sub;
-    let v3 = sub(point, p0);
-    let e0 = sub(p1, p0);
-    let e1 = sub(p2, p0);
+    let v3 = minus(point, p0);
+    let e0 = minus(p1, p0);
+    let e1 = minus(p2, p0);
     let n = cross(e0, e1);
     let axis = projection_axis(n);
     let sign = projection_sign(n, axis, false);
@@ -854,85 +1068,22 @@ pub fn shade(v0: f32, v1: f32, v2: f32, s: f32, t: f32) -> f32 {
     (v1 - v0) * s + v0 + (v2 - v0) * t
 }
 
-/// The vertex indices of the triangle whose last index is `last`.
-fn triangle(mesh: &LevelMesh, last: u32) -> Option<[usize; 3]> {
-    let l = last as usize;
-    let i = mesh.indices.get(l.checked_sub(2)?..=l)?;
-    let tri = [i[0] as usize, i[1] as usize, i[2] as usize];
-    tri.iter().all(|&v| v < mesh.vertices.len()).then_some(tri)
-}
-
-fn xyz(p: RealPoint3d) -> [f32; 3] {
-    [p.x, p.y, p.z]
-}
-
-/// The material of the part holding index `last`
-/// (`find_render_method_index_from_collision`, Ares `:392`).
-pub(crate) fn part_material(mesh: &LevelMesh, last: u32) -> Option<u16> {
-    let l = last;
-    mesh.parts.iter().find(|p| l >= p.index_start && l < p.index_start + p.index_count).map(|p| p.material_index)
-}
-
-/// One per-vertex probe: dominant intensity, then four terms a channel.
-fn per_vertex_probe(block: &PerVertexBlock, vertex: usize) -> Option<([f32; 3], [[f32; 4]; 3])> {
-    if block.encoding != PerVertexEncoding::Halo3Halves || block.stride < 15 {
+/// One per-vertex probe: dominant intensity, then the red, the green and the
+/// blue channel's four terms.
+fn per_vertex_probe(block: &PerVertexBlock, vertex: u32) -> Option<[f32; 15]> {
+    if block.encoding != PerVertexEncoding::Halo3Halves {
         return None;
     }
-    let s = block.stride as usize;
-    let w = block.halves.get(vertex * s..vertex * s + s)?;
-    let intensity = [half_to_f32(w[0]), half_to_f32(w[1]), half_to_f32(w[2])];
-    // Red, green and blue terms are the element's last twelve words, after
-    // the intensity and its pad.
-    let base = s - 12;
-    let mut terms = [[0.0f32; 4]; 3];
-    for c in 0..3 {
-        for t in 0..4 {
-            terms[c][t] = half_to_f32(w[base + c * 4 + t]);
-        }
-    }
-    Some((intensity, terms))
+    Some(block.words::<15>(vertex as usize)?.map(half_to_f32))
 }
 
-/// The triangle sample: lightmap UV, surface UV and normal, and the
-/// per-vertex or single probe (`geometry_test_triangle`, Ares `:1030`, G
-/// `0x18048D290`).
-#[allow(clippy::too_many_arguments)]
-fn test_triangle(
-    result: &mut GeometryTestResult,
-    mesh: &LevelMesh,
-    tri: [usize; 3],
-    s: f32,
-    t: f32,
-    lightmap_uvs: Option<&dyn Fn(usize) -> Option<[f32; 2]>>,
-    per_vertex: Option<&PerVertexBlock>,
-    single_probe: Option<Sh9Rgb>,
-) {
-    let v = tri.map(|i| mesh.vertices[i]);
-    if let Some(uvs) = lightmap_uvs
-        && let [Some(a), Some(b), Some(c)] = tri.map(uvs)
-    {
-        result.lightmap_uv = [shade(a[0], b[0], c[0], s, t), shade(a[1], b[1], c[1], s, t)];
-    }
-    result.surface_uv = [shade(v[0].texcoord.x, v[1].texcoord.x, v[2].texcoord.x, s, t), shade(v[0].texcoord.y, v[1].texcoord.y, v[2].texcoord.y, s, t)];
-    result.surface_normal = [
-        shade(v[0].normal.i, v[1].normal.i, v[2].normal.i, s, t),
-        shade(v[0].normal.j, v[1].normal.j, v[2].normal.j, s, t),
-        shade(v[0].normal.k, v[1].normal.k, v[2].normal.k, s, t),
-    ];
-    if let Some(block) = per_vertex
-        && let [Some(a), Some(b), Some(c)] = tri.map(|i| per_vertex_probe(block, i))
-    {
-        let mut intensity = [0.0f32; 3];
-        let mut terms = [[0.0f32; 4]; 3];
-        for k in 0..3 {
-            intensity[k] = shade(a.0[k], b.0[k], c.0[k], s, t);
-            for j in 0..4 {
-                terms[k][j] = shade(a.1[k][j], b.1[k][j], c.1[k][j], s, t);
-            }
-        }
-        result.per_vertex = Some((intensity, terms));
-    }
-    result.single_probe = single_probe;
+/// The three vertices' probes blended (`geometry_test_triangle`, Ares
+/// `:1030`, G `0x18048D290`).
+fn per_vertex_light(block: &PerVertexBlock, found: &SampledTriangle<'_>) -> Option<([f32; 3], [[f32; 4]; 3])> {
+    let [a, b, c] = found.vertices.map(|vertex| per_vertex_probe(block, vertex));
+    let blended = blend_corners([a?, b?, c?], found.hit.weights);
+    let terms = std::array::from_fn(|channel| std::array::from_fn(|term| blended[3 + channel * 4 + term]));
+    Some(([blended[0], blended[1], blended[2]], terms))
 }
 
 /// The instance triangle `geometry_test_collision_result` takes under `use
@@ -940,36 +1091,41 @@ fn test_triangle(
 /// triangle of every part of the instance mesh, in order, is tested by
 /// `0x18022A198` against `point` (the hit in the mesh's space); the last
 /// one that passes is kept, and the search stops at one whose plane lies
-/// under 0.001 from the point. A triangle passes when the point lies within
-/// its box grown by 0.1 on each axis (`0x180228C64`), its three vertex
-/// normals have z ≥ 0.7 (an upward face: `0.7 > z` rejects), the point lies
-/// within 0.1 of its plane and inside its three edges (`0x180229C30`), and
-/// its weights are not both zero (`0x180229F50`). Returns the triangle's
-/// last index.
-pub fn eldo_instance_triangle(mesh: &LevelMesh, point: [f32; 3]) -> Option<u32> {
+/// under 0.001 from the point. Returns the triangle's number and its place
+/// under the point as [`point_in_triangle3d`] gives it.
+fn eldo_instance_triangle(view: RenderMeshView<'_>, point: [f32; 3]) -> Option<(u32, f32, f32, f32)> {
     let mut found = None;
-    'parts: for part in &mesh.parts {
-        for first in (part.index_start..part.index_start + part.index_count).step_by(3) {
-            let Some(tri) = triangle(mesh, first + 2) else { continue };
-            let p = tri.map(|v| xyz(mesh.vertices[v].position));
-            let in_box = (0..3).all(|a| {
-                let (lo, hi) = (p[0][a].min(p[1][a]).min(p[2][a]), p[0][a].max(p[1][a]).max(p[2][a]));
-                point[a] >= lo - 0.1 && point[a] <= hi + 0.1
-            });
-            if !in_box || tri.iter().any(|&v| mesh.vertices[v].normal.k < 0.7) {
-                continue;
-            }
-            let Some(distance) = eldo_plane_distance_inside(point, p) else { continue };
-            let (_, s, t) = point_in_triangle3d(point, p[0], p[1], p[2]);
-            if s != 0.0 || t != 0.0 {
-                found = Some(first + 2);
-                if distance < 0.001 {
-                    break 'parts;
-                }
-            }
+    let triangles = view.piece.parts.iter().flat_map(|part| (part.index_start..part.index_start.saturating_add(part.index_count)).step_by(3));
+    for triangle in triangles.map(|index| index / 3) {
+        let Some(vertices) = vertices_of(view, triangle) else { continue };
+        let corners = vertices.map(|vertex| view.position(vertex));
+        let Some((distance, place)) = eldo_triangle_under(point, corners, || vertices.map(|vertex| view.normal(vertex)[2])) else { continue };
+        found = Some((triangle, place.0, place.1, place.2));
+        if distance < 0.001 {
+            break;
         }
     }
     found
+}
+
+/// `0x18022A198`: whether `point` lies on an upward triangle. It must lie
+/// within the triangle's box grown by 0.1 on each axis (`0x180228C64`), the
+/// three vertex normals must have z ≥ 0.7 (`0.7 > z` rejects), the point must
+/// lie within 0.1 of the plane and inside the three edges (`0x180229C30`), and
+/// its weights must not both be zero (`0x180229F50`). Returns the distance from
+/// the plane and [`point_in_triangle3d`]'s answer.
+fn eldo_triangle_under(point: [f32; 3], corners: [[f32; 3]; 3], up: impl FnOnce() -> [f32; 3]) -> Option<(f32, (f32, f32, f32))> {
+    let in_box = (0..3).all(|axis| {
+        let [a, b, c] = corners.map(|corner| corner[axis]);
+        point[axis] >= a.min(b).min(c) - 0.1 && point[axis] <= a.max(b).max(c) + 0.1
+    });
+    if !in_box || up().iter().any(|&z| z < 0.7) {
+        return None;
+    }
+    let distance = eldo_plane_distance_inside(point, corners)?;
+    let [p0, p1, p2] = corners;
+    let place = point_in_triangle3d(point, p0, p1, p2);
+    (place.1 != 0.0 || place.2 != 0.0).then_some((distance, place))
 }
 
 /// `0x180229C30`: the point's distance from the triangle's plane (unit
@@ -978,34 +1134,13 @@ pub fn eldo_instance_triangle(mesh: &LevelMesh, point: [f32; 3]) -> Option<u32> 
 /// `((p2 − p0) × n)·(q − p0)` and `(n × (p2 − p1))·(q − p1)` all ≥ 0; else
 /// `None`.
 fn eldo_plane_distance_inside(q: [f32; 3], p: [[f32; 3]; 3]) -> Option<f32> {
-    let sub = minus;
-    let (e1, e2, e3) = (sub(p[1], p[0]), sub(p[2], p[0]), sub(p[2], p[1]));
+    let (e1, e2, e3) = (minus(p[1], p[0]), minus(p[2], p[0]), minus(p[2], p[1]));
     let n = cross(e1, e2);
     let length = dot(n, n).sqrt();
     let n = if length > 0.0 { n.map(|c| c / length) } else { n };
-    let distance = dot(n, sub(q, p[0])).abs();
-    let inside = dot(cross(n, e1), sub(q, p[0])) >= 0.0 && dot(cross(e2, n), sub(q, p[0])) >= 0.0 && dot(cross(n, e3), sub(q, p[1])) >= 0.0;
+    let distance = dot(n, minus(q, p[0])).abs();
+    let inside = dot(cross(n, e1), minus(q, p[0])) >= 0.0 && dot(cross(e2, n), minus(q, p[0])) >= 0.0 && dot(cross(n, e3), minus(q, p[1])) >= 0.0;
     (distance <= 0.1 && inside).then_some(distance)
-}
-
-/// The best triangle of a surface's run for `point` in the mesh's space:
-/// the first whose error is above −1e-4, else the one with the largest error
-/// (Ares `:223–258`). Returns the run index, error and weights.
-fn best_triangle<'m>(runs: &[(u32, u16)], mesh_of: &dyn Fn(u16) -> Option<&'m LevelMesh>, point: [f32; 3]) -> Option<(usize, f32, f32, f32)> {
-    let mut best: Option<(usize, f32, f32, f32)> = None;
-    for (k, &(last, section)) in runs.iter().enumerate() {
-        let Some(mesh) = mesh_of(section) else { continue };
-        let Some(tri) = triangle(mesh, last) else { continue };
-        let p = tri.map(|i| xyz(mesh.vertices[i].position));
-        let (epsilon, s, t) = point_in_triangle3d(point, p[0], p[1], p[2]);
-        if best.is_none_or(|b| epsilon > b.1) {
-            best = Some((k, epsilon, s, t));
-            if epsilon > -0.0001 {
-                break;
-            }
-        }
-    }
-    best
 }
 
 /// Whether an instance has lighting samples (`instance_has_lighting_samples`,
@@ -1021,7 +1156,7 @@ fn instance_has_lighting_samples(lightmap: &LightmapBsp, instance: usize) -> boo
 
 /// The BSP draws its lightmap's geometry with lightmap data
 /// (`scenario_structure_bsp_has_valid_lightmap_geometry`).
-fn has_valid_lightmap_geometry(bsp: &LoadedBsp) -> bool {
+fn has_valid_lightmap_geometry(bsp: &SampledBsp) -> bool {
     bsp.lightmap.is_some() && bsp.geometry.source != GeometrySource::Structure
 }
 
@@ -1033,115 +1168,82 @@ pub fn geometry_test_flags(sampling: &LevelSampling) -> CollisionTestFlags {
     CollisionTestFlags::new(CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE | render_only)
 }
 
-/// `geometry_test_vector` (Ares `:466`, G `0x18048C300`) with
-/// `geometry_test_collision_result` (`:559`, `0x18048C620`): structure and
+/// `geometry_test_vector` (Ares `:466`, G `0x18048C300`): structure and
 /// instances, front faces, invisible surfaces ignored; the hit's triangle and
 /// its samples. `ignore_lightmap_samples` takes the triangle without the
 /// lightmap data.
 pub fn geometry_test_vector(level: &Level, sampling: &LevelSampling, start: RealPoint3d, v: RealVector3d, ignore_lightmap_samples: bool) -> TestOutcome {
     let Some(hit) = level.collision.test_vector(level.active, start, v, geometry_test_flags(sampling)) else { return TestOutcome::HitNothing };
-    let failed = if hit.instance.is_some() { TestOutcome::HitInstanceButFailed(hit) } else { TestOutcome::HitBspButFailed(hit) };
-    let Some(loaded) = level.bsps.iter().find(|b| b.index == hit.bsp) else { return failed };
-    let Some(bs) = sampling.bsp(hit.bsp) else { return failed };
-    let lightmap = loaded.lightmap.as_ref();
-    if lightmap.is_none() && !ignore_lightmap_samples {
-        return failed;
+    match geometry_test_collision_result(sampling, &hit, ignore_lightmap_samples) {
+        Some(result) => TestOutcome::Success(result),
+        None if hit.instance.is_some() => TestOutcome::HitInstanceButFailed(hit),
+        None => TestOutcome::HitBspButFailed(hit),
     }
-    let mut result = GeometryTestResult { bsp: hit.bsp, surface: hit.surface, point: hit.point, ..GeometryTestResult::default() };
-    let sbsp = &loaded.structure;
-    let meshes = &loaded.geometry.meshes;
-    match hit.instance {
-        Some(ii) => {
-            let i = ii as usize;
-            let Some(info) = sbsp.instances.get(i) else { return failed };
-            let Some(def) = info.definition else { return failed };
-            let Some(mesh) = sbsp.definitions.get(def as usize).and_then(|d| d.mesh).and_then(|m| meshes.get(m as usize)) else { return failed };
-            let Some(d) = bs.definitions.get(def as usize) else { return failed };
-            let mut uvs: Option<&[RealPoint2d]> = None;
-            let mut per_vertex = None;
-            let mut probe = None;
-            let mut ok = false;
-            if let Some(lm) = lightmap.filter(|_| !ignore_lightmap_samples) {
-                if !instance_has_lighting_samples(lm, i) {
-                    return failed;
-                }
-                let record = lm.instances.get(i);
-                match info.lightmapping_policy {
-                    LightmappingPolicy::PerPixelSeparate | LightmappingPolicy::PerPixelShared => {
-                        if let Some(u) = info.lightmap_texcoord_block.and_then(|b| lm.per_instance_uvs.get(b as usize)).filter(|u| !u.uvs.is_empty()) {
-                            uvs = Some(u.uvs.as_slice());
-                            result.has_per_pixel = true;
-                            ok = true;
-                        }
-                    }
-                    LightmappingPolicy::PerVertex => {
-                        if let Some(block) = record.and_then(|r| r.pervertex_block).and_then(|b| lm.per_vertex.get(b as usize)) {
-                            per_vertex = Some(block);
-                            ok = true;
-                        }
-                    }
-                    LightmappingPolicy::SingleProbe => {
-                        if let Some(p) = record.and_then(|r| r.probe_block).and_then(|b| lm.probes.get(b as usize)) {
-                            probe = Some(*p);
-                            ok = true;
-                        }
-                    }
-                    _ => {}
-                }
+}
+
+/// `geometry_test_collision_result` (Ares `:559`, `0x18048C620`): the hit's
+/// triangle, its lightmap and surface coordinates, and its per-vertex or
+/// single probe.
+fn geometry_test_collision_result(sampling: &LevelSampling, hit: &LevelHit, ignore_lightmap_samples: bool) -> Option<GeometryTestResult> {
+    let bsp = &sampling.bsp(hit.bsp)?.level;
+    let lightmap = if ignore_lightmap_samples { None } else { Some(bsp.lightmap.as_deref()?) };
+    let found = sampled_triangle(bsp, hit, sampling.eldo_instance_triangles)?;
+    let mut result = GeometryTestResult {
+        bsp: hit.bsp,
+        instance: hit.instance,
+        cluster: found.cluster,
+        surface: hit.surface,
+        point: hit.point,
+        material: found.hit.material,
+        surface_uv: found.texcoord(),
+        surface_normal: found.hit.normal,
+        epsilon: found.margin,
+        ..GeometryTestResult::default()
+    };
+    match (hit.instance, lightmap) {
+        (Some(instance), Some(lightmap)) => {
+            let instance = usize::from(instance);
+            if !instance_has_lighting_samples(lightmap, instance) {
+                return None;
             }
-            if !(ok || ignore_lightmap_samples) {
-                return failed;
+            let record = lightmap.instances.get(instance)?;
+            match bsp.structure.instances.get(instance)?.lightmapping_policy {
+                LightmappingPolicy::PerPixelSeparate | LightmappingPolicy::PerPixelShared => {
+                    let own = bsp.instance_texcoords(lightmap, instance)?;
+                    result.has_per_pixel = true;
+                    result.lightmap_uv = found.lightmap_texcoord(Some(own)).unwrap_or_default();
+                }
+                LightmappingPolicy::PerVertex => {
+                    let block = lightmap.per_vertex.get(usize::from(record.pervertex_block?))?;
+                    result.per_vertex = per_vertex_light(block, &found);
+                }
+                LightmappingPolicy::SingleProbe => {
+                    result.single_probe = Some(*lightmap.probes.get(usize::from(record.probe_block?))?);
+                }
+                LightmappingPolicy::PerPixel
+                | LightmappingPolicy::Exclude
+                | LightmappingPolicy::PerPixelAo
+                | LightmappingPolicy::PerVertexAo
+                | LightmappingPolicy::Other => return None,
             }
-            result.instance = Some(ii);
-            let (local, _) = to_local(&info.transform, xyz(hit.point), [0.0; 3]);
-            let (tri, epsilon, s, t) = if sampling.eldo_instance_triangles {
-                let Some(last) = eldo_instance_triangle(mesh, xyz(local)) else { return failed };
-                let Some(tri) = triangle(mesh, last) else { return failed };
-                let p = tri.map(|v| xyz(mesh.vertices[v].position));
-                let (epsilon, s, t) = point_in_triangle3d(xyz(local), p[0], p[1], p[2]);
-                (tri, epsilon, s, t)
-            } else {
-                let runs = d.mapping.triangles(hit.surface);
-                result.material = runs.iter().find_map(|&(last, _)| part_material(mesh, last));
-                let Some((k, epsilon, s, t)) = best_triangle(runs, &|_: u16| Some(mesh), xyz(local)) else { return failed };
-                let Some(tri) = triangle(mesh, runs[k].0) else { return failed };
-                (tri, epsilon, s, t)
-            };
-            result.epsilon = epsilon;
-            let lookup = |vi: usize| uvs.and_then(|u| u.get(vi)).map(|p| [p.x, p.y]);
-            let lookup: Option<&dyn Fn(usize) -> Option<[f32; 2]>> = if uvs.is_some() { Some(&lookup) } else { None };
-            test_triangle(&mut result, mesh, tri, s, t, lookup, per_vertex, probe);
-            TestOutcome::Success(result)
         }
-        None => {
-            let runs = bs.structure.triangles(hit.surface);
-            let mesh_of = |section: u16| sbsp.clusters.get(section as usize).and_then(|c| c.mesh).and_then(|m| meshes.get(m as usize));
-            result.material = runs.iter().find_map(|&(last, section)| mesh_of(section).and_then(|m| part_material(m, last)));
-            let Some((k, epsilon, s, t)) = best_triangle(runs, &mesh_of, xyz(hit.point)) else { return failed };
-            let (last, section) = runs[k];
-            let Some(mesh) = mesh_of(section) else { return failed };
-            let Some(tri) = triangle(mesh, last) else { return failed };
-            result.cluster = Some(section);
-            result.epsilon = epsilon;
+        (Some(_), None) => {}
+        (None, lightmap) => {
             // The cluster mesh's lightmap UV stream is in the lightmap's copy
             // of the geometry.
-            let has_uvs = loaded.geometry.source == GeometrySource::LightmapCopy;
-            result.has_per_pixel = has_uvs;
+            result.has_per_pixel = bsp.geometry.source == GeometrySource::LightmapCopy;
+            if result.has_per_pixel {
+                result.lightmap_uv = found.lightmap_texcoord(None).unwrap_or_default();
+            }
             // MCC's per-vertex cluster state (1-h3 §2.1): the cluster's
             // per-vertex block instead of the texels.
-            let per_vertex = lightmap.filter(|_| !ignore_lightmap_samples).and_then(|lm| {
-                lm.clusters
-                    .get(section as usize)
-                    .filter(|r| r.kind == LightmapRecordKind::PerVertex)
-                    .and_then(|r| r.pervertex_block)
-                    .and_then(|b| lm.per_vertex.get(b as usize))
+            result.per_vertex = lightmap.zip(found.cluster).and_then(|(lightmap, cluster)| {
+                let record = lightmap.clusters.get(usize::from(cluster)).filter(|record| record.kind == LightmapRecordKind::PerVertex)?;
+                per_vertex_light(lightmap.per_vertex.get(usize::from(record.pervertex_block?))?, &found)
             });
-            let lookup = |vi: usize| mesh.vertices.get(vi).map(|v| [v.lightmap_texcoord.x, v.lightmap_texcoord.y]);
-            let lookup: Option<&dyn Fn(usize) -> Option<[f32; 2]>> = if has_uvs { Some(&lookup) } else { None };
-            test_triangle(&mut result, mesh, tri, s, t, lookup, per_vertex, None);
-            TestOutcome::Success(result)
         }
     }
+    Some(result)
 }
 
 // ---------------------------------------------------------------- the sample
@@ -1224,7 +1326,7 @@ pub fn sample_lightprobe_textures(bs: &BspSampling, lightmap: &LightmapBsp, arra
 
 /// The hit material's albedo at the hit's UV (`sample_diffuse_textures`,
 /// Ares `:2114`): a terrain's base maps weighted by its blend map, else the
-/// base map × albedo colour; zero without a material.
+/// base map × albedo color; zero without a material.
 pub fn sample_diffuse_textures(bs: &BspSampling, textures: &[StoredTexels], material: Option<u16>, uv: [f32; 2]) -> [f32; 3] {
     let Some(albedo) = material.and_then(|m| bs.albedo.get(m as usize)).and_then(Option::as_ref) else { return [0.0; 3] };
     let fetch = |i: Option<usize>| i.and_then(|i| textures.get(i)).and_then(|t| t.texel_at(0, uv, true));
@@ -1279,7 +1381,7 @@ pub(crate) fn transform_normal(m: &RealMatrix4x3, n: [f32; 3]) -> [f32; 3] {
 /// single probe) and, when `diffuse`, its albedo with the bounce lobe.
 pub fn sample(level: &Level, sampling: &LevelSampling, start: RealPoint3d, v: RealVector3d, light_probe: bool, diffuse: bool) -> (SampleOutcome, GeometrySample) {
     let mut out = GeometrySample { light: Sh9Light::default_sample(), ..GeometrySample::default() };
-    if level.scenario.lightmap.is_none() {
+    if level.scenario.settings.lightmap.is_none() {
         return (SampleOutcome::NoLightmaps, out);
     }
     let result = match geometry_test_vector(level, sampling, start, v, false) {
@@ -1289,10 +1391,8 @@ pub fn sample(level: &Level, sampling: &LevelSampling, start: RealPoint3d, v: Re
     };
     out.point = result.point;
     out.test = Some(result);
-    let (Some(loaded), Some(bs)) = (level.bsps.iter().find(|b| b.index == result.bsp), sampling.bsp(result.bsp)) else {
-        return (SampleOutcome::HitButFailure, out);
-    };
-    let Some(lightmap) = loaded.lightmap.as_ref().filter(|_| has_valid_lightmap_geometry(loaded)) else {
+    let Some(bs) = sampling.bsp(result.bsp) else { return (SampleOutcome::HitButFailure, out) };
+    let Some(lightmap) = bs.level.lightmap.as_deref().filter(|_| has_valid_lightmap_geometry(&bs.level)) else {
         out.light = Sh9Light { contrast: 10.0, ..default_sky_lightprobe(sampling) };
         out.normal = [0.0, 0.0, 1.0];
         out.diffuse = [1.0; 3];
@@ -1309,7 +1409,7 @@ pub fn sample(level: &Level, sampling: &LevelSampling, start: RealPoint3d, v: Re
             lightmap.clusters.get(c as usize).map_or(-1, |r| r.lightprobe_texture_array_index)
         }
         (Some(i), _) => {
-            if let Some(info) = loaded.structure.instances.get(i as usize) {
+            if let Some(info) = bs.level.structure.instances.get(i as usize) {
                 out.normal = transform_normal(&info.transform, result.surface_normal);
             }
             lightmap.instances.get(i as usize).map_or(-1, |r| r.lightprobe_texture_array_index)
@@ -1366,7 +1466,7 @@ pub fn level_airprobes(level: &Level) -> impl Iterator<Item = &AirProbe> {
 /// zone set's BSPs, weighted `1 / max(d, 0.01)³` (`sample_air_probes`, Ares
 /// `:1312`, G `0x18022B8D4` ✓); contrast 10.
 pub fn sample_air_probes(level: &Level, zone_set_bsps: BspMask, point: RealPoint3d) -> Option<Sh9Light> {
-    level.scenario.lightmap.as_ref()?;
+    level.scenario.settings.lightmap.as_ref()?;
     let mut near: Vec<(f32, Sh9Light)> = Vec::with_capacity(6);
     let farthest = |near: &[(f32, Sh9Light)]| near.iter().enumerate().max_by(|x, y| x.1.0.total_cmp(&y.1.0)).map(|(i, _)| i);
     for a in level_airprobes(level) {
@@ -1410,72 +1510,71 @@ pub fn sample_air_probes(level: &Level, zone_set_bsps: BspMask, point: RealPoint
 mod tests {
     use super::*;
 
-    /// `eldo_instance_triangle` on a two-triangle floor quad and a wall: a
-    /// point just above the floor takes the floor triangle under it (the
-    /// third edge test is `(n × (p2 − p1))·(q − p1)`, halo3.dll
+    /// Which triangles the eldo search passes, on a two-triangle floor and a
+    /// wall standing on x = 0: the floor triangle under a point just above it
+    /// (the third edge test is `(n × (p2 − p1))·(q − p1)`, halo3.dll
     /// `0x180229C30`; with the factors swapped it rejects that triangle, the
-    /// control), and nothing is found above a face whose normals are under
-    /// 0.7 in z or farther than 0.1 from it.
+    /// control), none farther than 0.1 from it, and no face whose normals are
+    /// under 0.7 in z.
     #[test]
     fn the_eldo_search_takes_the_upward_triangle_under_the_point() {
-        let vertex = |x: f32, y: f32, z: f32, nz: f32| blam_tags::render_model::RenderVertex {
-            position: RealPoint3d { x, y, z },
-            normal: RealVector3d { i: (1.0 - nz * nz).sqrt(), j: 0.0, k: nz },
-            ..Default::default()
-        };
-        let mesh = blam_tags::render_model::RenderMesh {
-            vertices: vec![
-                vertex(0.0, 0.0, 0.0, 1.0),
-                vertex(1.0, 0.0, 0.0, 1.0),
-                vertex(0.0, 1.0, 0.0, 1.0),
-                vertex(1.0, 1.0, 0.0, 1.0),
-                vertex(0.0, 0.0, 1.0, 0.0),
-                vertex(0.0, 1.0, 1.0, 0.0),
-            ],
-            // The floor's two triangles, then a wall standing on x = 0.
-            indices: vec![0, 1, 2, 2, 1, 3, 0, 2, 4, 4, 2, 5],
-            parts: vec![blam_tags::render_model::RenderMeshPart {
-                material_index: 0,
-                index_start: 0,
-                index_count: 12,
-                part_type: blam_tags::render_model::GeometryPartType::OpaqueShadowCasting,
-                sort_position: None,
-                flags: Default::default(),
-            }],
-            ..Default::default()
-        };
-        let mesh = LevelMesh { mesh, ..Default::default() };
-        assert_eq!(eldo_instance_triangle(&mesh, [0.25, 0.25, 0.005]), Some(2), "the first floor triangle");
-        assert_eq!(eldo_instance_triangle(&mesh, [0.75, 0.75, 0.005]), Some(5), "the second floor triangle");
-        assert_eq!(eldo_instance_triangle(&mesh, [0.75, 0.75, 0.2]), None, "farther than 0.1 from the floor");
-        assert_eq!(eldo_instance_triangle(&mesh, [0.005, 0.5, 0.5]), None, "the wall's normals are not upward");
-        // Control: the third edge test with its factors swapped rejects the
-        // second floor triangle's interior.
-        let p = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]];
-        let q = [0.75, 0.75, 0.005];
-        assert!(eldo_plane_distance_inside(q, p).is_some());
-        use blam_tags::math::real_math::minus as sub;
-        let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
-        let swapped = cross(sub(p[2], p[1]), n);
-        let d = sub(q, p[1]);
-        assert!(swapped[0] * d[0] + swapped[1] * d[1] + swapped[2] * d[2] < 0.0, "control: the swapped test rejects it");
+        let first = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let second = [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]];
+        let wall = [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let passes = |point: [f32; 3], corners: [[f32; 3]; 3], up: f32| eldo_triangle_under(point, corners, || [up; 3]).is_some();
+        assert!(passes([0.25, 0.25, 0.005], first, 1.0) && !passes([0.25, 0.25, 0.005], second, 1.0));
+        assert!(passes([0.75, 0.75, 0.005], second, 1.0) && !passes([0.75, 0.75, 0.005], first, 1.0));
+        assert!(!passes([0.75, 0.75, 0.2], second, 1.0), "farther than 0.1 from the floor");
+        assert!(!passes([0.005, 0.5, 0.25], wall, 0.0), "the wall's normals are not upward");
+        assert!(passes([0.005, 0.5, 0.25], wall, 0.7), "control: only its normals reject the wall");
+
+        let point = [0.75, 0.75, 0.005];
+        let normal = cross(minus(second[1], second[0]), minus(second[2], second[0]));
+        let swapped = cross(minus(second[2], second[1]), normal);
+        assert!(dot(swapped, minus(point, second[1])) < 0.0, "control: the swapped test rejects it");
     }
 
-    /// Reach's mapping dword (`triangle << 12 | section`, X `0x82FF3F20`):
-    /// triangle 70000 (past 16 bits) of section 3, and a section of 0xFFF
-    /// as none. The control: the dword read as Halo 3's two shorts gives a
-    /// different triangle and section.
+    /// Triangle 5 is listed first and lies in the second part, triangle 0 in
+    /// the first: Halo 3 and Reach go by the list, Halo 4 by the parts. Where
+    /// the first triangle's part has no material, Reach stops there and Halo 3
+    /// goes on.
     #[test]
-    fn reach_surface_mappings_unpack_the_dword() {
-        let dword = (70_000u32 << 12) | 3;
-        assert_eq!(unpack_surface_triangle_mapping(dword), (70_000, 3));
-        assert_eq!(unpack_surface_triangle_mapping(5 << 12 | 0xFFF), (5, 0xFFFF));
-        let as_shorts = ((dword & 0xFFFF) as u16, (dword >> 16) as u16);
-        assert_ne!((u32::from(as_shorts.0), as_shorts.1), unpack_surface_triangle_mapping(dword));
+    fn the_games_pick_a_surface_material_in_their_own_order() {
+        let part = |material_index: u16, first: u32, count: u32| RenderMeshPart {
+            material_index,
+            index_start: 3 * first,
+            index_count: 3 * count,
+            part_type: blam_tags::render_model::GeometryPartType::OpaqueShadowCasting,
+            sort_position: None,
+            flags: Default::default(),
+        };
+        let parts = [part(7, 0, 4), part(9, 4, 4), part(u16::MAX, 8, 1)];
+        let material = |game: GameId, triangles: &[u32]| render_method_of(game, &parts, triangles.iter().copied());
+        assert_eq!(material(GameId::Halo3, &[5, 0]), Some(9));
+        assert_eq!(material(GameId::HaloReach, &[5, 0]), Some(9));
+        assert_eq!(material(GameId::Halo4, &[5, 0]), Some(7));
+
+        assert_eq!(material(GameId::Halo3Odst, &[8, 5]), Some(9));
+        assert_eq!(material(GameId::HaloReach, &[8, 5]), None);
+        assert_eq!(material(GameId::Halo2Amp, &[8, 5]), Some(9));
+        assert_eq!(material(GameId::Halo4, &[8]), None);
+    }
+
+    /// The layers of a level lie apart by the rest of a layer's mips.
+    #[test]
+    fn the_layers_of_an_array_with_mips_are_put_together() {
+        // Two layers of a 2×1 level, each with a 1×1 level after it.
+        let stored: Vec<u8> = [[1u8; 8], [2; 8]].concat();
+        let mut with_mips = stored.clone();
+        with_mips.splice(8..8, [9; 4]);
+        for bytes in [stored.clone(), with_mips] {
+            assert_eq!(side_by_side(TagBytes::of(bytes), 8, 2).as_deref(), Some(&stored[..]));
+        }
+        assert!(side_by_side(TagBytes::of(vec![0; 15]), 8, 2).is_none());
     }
 
     #[test]
-    fn a_directional_light_reads_back_its_direction_and_colour() {
+    fn a_directional_light_reads_back_its_direction_and_color() {
         let d = unit_or_unchanged([0.3, -0.5, 0.8]);
         let sh = sh_eval_directional_light(d, [2.0, 1.0, 0.5]);
         let (dir, intensity, contrast) = calculate_dominant_light_from_lightprobe(&sh);

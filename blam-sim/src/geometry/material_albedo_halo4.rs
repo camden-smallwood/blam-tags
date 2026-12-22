@@ -30,28 +30,35 @@
 //! Sampling a property (M `0x140BFBDB0`): its texture's constant
 //! (`(1, 1, 0, 0)` past the block's end) scales then offsets the texture
 //! coordinate. Image 0, mip 0 is point sampled (M `0x14053DC70`: texel
-//! `floor(size·uv)`, wrapped), then its curve applied to the colour (1 xRGB:
+//! `floor(size·uv)`, wrapped), then its curve applied to the color (1 xRGB:
 //! the largest of the four pieces `(c − a)/b`; 2 gamma 2.0: `c·|c|`; 5
 //! sRGB; else as stored).
 //!
 //! The albedo: with a `blend_map` sample, blended mode sums layers 4–6 ×
 //! the blend's r, g, b; otherwise layer 4, then layers 5–7 laid over it by
 //! the blend's r, g, b. Without one, `color_map` (white when it has none).
-//! Not a `material` (or no material): black.
+//! Not a `material` (or no material): black. So of a material's textures only
+//! these few are read: the blend and its layers, or the color map.
 
 // Channels and layers are indexed as the engine's loops index them.
 #![allow(clippy::needless_range_loop)]
 
 use std::collections::HashMap;
 
-use blam_tags::TagStruct;
+use blam_tags::bitmap::{BitmapCurve, BitmapHeader};
+use blam_tags::{TagKey, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
 
-use crate::geometry::geometry_sampling::{StoredTexels, read_tag};
+use crate::geometry::geometry_sampling::StoredTexels;
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_zone_state::Level;
-use crate::structures::structures::tag_ref_field;
-use crate::tag_files::BackendTags;
-use blam_tags_definitions::runtime::TagReference;
+use crate::tag_files::Tags;
+
+/// Runtime properties the albedo reads: the color map, the blend map and the
+/// first of the layers.
+const COLOR_MAP: usize = 0;
+const BLEND_MAP: usize = 2;
+const LAYER_0: usize = 4;
 
 /// The runtime property of a texture name (M `0x1427568C0`).
 pub fn runtime_property(name: &str) -> Option<usize> {
@@ -76,33 +83,33 @@ pub fn runtime_property(name: &str) -> Option<usize> {
     TABLE.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|&(_, p)| p)
 }
 
-/// A bitmap's `curve` applied to a colour channel (M `0x14053E649`).
-pub fn apply_curve(curve: u8, c: f32) -> f32 {
+/// A bitmap's `curve` applied to a color channel (M `0x14053E649`).
+pub fn apply_curve(curve: BitmapCurve, c: f32) -> f32 {
     match curve {
-        1 => {
+        BitmapCurve::XrgbGamma2 => {
             let a = (c - 0.0) / 4.000_039;
             let b = (c - 0.124_994_12) / 2.000_031_5;
             let d = (c - 0.250_003_5) / 1.000_015_7;
             let e = (c - 0.499_992_16) / 0.500_007_8;
             a.max(b).max(d).max(e)
         }
-        2 => c * c.abs(),
-        5 => {
+        BitmapCurve::Gamma2 => c * c.abs(),
+        BitmapCurve::Srgb => {
             if c <= 0.04045 {
                 c / 12.92
             } else {
                 ((c + 0.055) / 1.055).powf(2.4)
             }
         }
-        _ => c,
+        BitmapCurve::Unknown | BitmapCurve::Linear | BitmapCurve::OffsetLog => c,
     }
 }
 
 /// One postprocess texture.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AlbedoTexture {
-    /// Index into [`Halo4AlbedoSet::textures`] (`None`: the bitmap would
-    /// not read).
+    /// Index into [`Halo4AlbedoSet::textures`]. `None`: the albedo does not
+    /// read this property, or the bitmap would not read.
     pub texels: Option<usize>,
     pub constant: usize,
 }
@@ -123,92 +130,106 @@ pub struct Halo4AlbedoSet {
     /// Per BSP, per structure material (`None`: not a material, or it
     /// would not read).
     pub bsps: Vec<(BspIndex, Vec<Option<Halo4MaterialAlbedo>>)>,
-    /// Decoded bitmaps and their image 0's curve.
-    pub textures: Vec<(StoredTexels, u8)>,
-    pub warnings: Vec<String>,
+    /// The largest level of the bitmaps' image 0, and its curve.
+    pub textures: Vec<(StoredTexels, BitmapCurve)>,
 }
 
-struct Parameter {
-    name: String,
+struct Parameter<'a> {
+    name: &'a str,
     kind: i64,
-    bitmap: Option<TagReference>,
-    bitmap_path: Option<String>,
+    bitmap: Option<&'a str>,
+    bitmap_path: &'a str,
     transform: [f32; 4],
-    functions: usize,
+    has_functions: bool,
     register_index: u8,
     register_set: i64,
 }
 
-fn parameters(root: &TagStruct<'_>) -> Vec<Parameter> {
-    let Some(block) = root.field("material parameters").and_then(|f| f.as_block()) else { return Vec::new() };
-    block
-        .iter()
-        .map(|e| {
-            let v = e.read_vec3("vector");
-            Parameter {
-                name: e.read_string_id("parameter name").unwrap_or_default(),
-                kind: e.field("parameter type").and_then(|f| f.enum_index()).unwrap_or(-1),
-                bitmap: tag_ref_field(&e, "bitmap").filter(|r| !r.path.is_empty()),
-                bitmap_path: e.read_string_id("bitmap path"),
-                transform: [e.read_real("real").unwrap_or(0.0), v.i, v.j, v.k],
-                functions: e.field("function parameters").and_then(|f| f.as_block()).map_or(0, |b| b.len()),
-                register_index: e.read_int_any("register index").unwrap_or(0) as u8,
-                register_set: e.field("register set").and_then(|f| f.enum_index()).unwrap_or(0),
-            }
-        })
-        .collect()
+fn parameters<'a>(root: &TagStruct<'a>) -> Vec<Parameter<'a>> {
+    let read = |e: TagStruct<'a>| {
+        let v = e.read_vec3("vector");
+        Parameter {
+            name: e.string_id("parameter name"),
+            kind: e.field("parameter type").and_then(|f| f.enum_index()).unwrap_or(-1),
+            bitmap: e.reference("bitmap").map(|bitmap| bitmap.name),
+            bitmap_path: e.string_id("bitmap path"),
+            transform: [e.real("real"), v.i, v.j, v.k],
+            has_functions: e.field("function parameters").and_then(|f| f.as_block()).is_some_and(|b| !b.is_empty()),
+            register_index: e.int("register index") as u8,
+            register_set: e.field("register set").and_then(|f| f.enum_index()).unwrap_or(0),
+        }
+    };
+    root.elements("material parameters").into_iter().map(read).collect()
+}
+
+fn is_bitmap(tags: &Tags, path: &str) -> bool {
+    !path.is_empty() && tags.exists((b"bitm", path))
 }
 
 /// `bitmap path` to a bitmap tag (M `0x140C973E0`): as written, then with
 /// its extensions cut, then the file name under the default bitmaps.
-fn bitmap_from_path(p: &BackendTags, path: &str) -> Option<TagReference> {
-    let exists = |p: &BackendTags, path: &str| p.read_tag_shared("bitmap", path).is_ok();
-    let cut = |s: &str| -> String {
-        let mut s = s.to_string();
-        while let Some(i) = s.rfind('.') {
-            s.truncate(i);
-        }
-        s
-    };
+fn bitmap_from_path(tags: &Tags, path: &str) -> Option<String> {
+    let cut = |path: &str| path.split('.').next().unwrap_or_default().to_owned();
     let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    let tries = [path.to_string(), cut(path), cut(&format!("shaders\\default_bitmaps\\bitmaps\\{file}"))];
-    tries.into_iter().find(|t| !t.is_empty() && exists(p, t)).map(|path| TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path })
+    let tries = [path.to_owned(), cut(path), cut(&format!("shaders\\default_bitmaps\\bitmaps\\{file}"))];
+    tries.into_iter().find(|path| is_bitmap(tags, path))
+}
+
+/// The bitmap a texture parameter of the shader binds. `chosen`: the
+/// material's own parameter of that name, else the shader's.
+fn bitmap_of(tags: &Tags, chosen: &Parameter<'_>, shader: &Parameter<'_>) -> String {
+    let own = chosen.bitmap.filter(|bitmap| is_bitmap(tags, bitmap)).map(str::to_owned);
+    own.or_else(|| bitmap_from_path(tags, chosen.bitmap_path))
+        .or_else(|| bitmap_from_path(tags, shader.bitmap_path))
+        .unwrap_or_else(|| "shaders\\default_bitmaps\\bitmaps\\color_white".to_owned())
+}
+
+/// The textures of a level's materials, each loaded once.
+struct Textures<'a> {
+    tags: &'a Tags,
+    loaded: Vec<(StoredTexels, BitmapCurve)>,
+    /// A bitmap's place in `loaded`, `None` for one that would not read.
+    places: HashMap<TagKey, Option<usize>>,
+}
+
+impl Textures<'_> {
+    fn place(&mut self, bitmap: &str) -> Option<usize> {
+        let bitmap = self.tags.noted(self.tags.key((b"bitm", bitmap)))?;
+        if let Some(&place) = self.places.get(&bitmap) {
+            return place;
+        }
+        let place = self.load(&bitmap).map(|texture| {
+            self.loaded.push(texture);
+            self.loaded.len() - 1
+        });
+        self.places.insert(bitmap, place);
+        place
+    }
+
+    fn load(&self, bitmap: &TagKey) -> Option<(StoredTexels, BitmapCurve)> {
+        let header = self.tags.noted(self.tags.runtime::<BitmapHeader>(bitmap, &()))?;
+        let level = header.levels(0).into_iter().next()?;
+        Some((StoredTexels::load_level(self.tags, bitmap, &level)?, level.curve))
+    }
 }
 
 /// A material's postprocess, as far as the albedo reads it. `None` when the
 /// reference is not a `material` or does not read.
-pub fn material_albedo_load(
-    p: &BackendTags,
-    material: &TagReference,
-    textures: &mut Vec<(StoredTexels, u8)>,
-    texture_index: &mut HashMap<String, Option<usize>>,
-    warnings: &mut Vec<String>,
-) -> Option<Halo4MaterialAlbedo> {
-    if material.group != Some(u32::from_be_bytes(*b"mat ")) {
+fn material_albedo_load(tags: &Tags, material: &TagKey, textures: &mut Textures<'_>) -> Option<Halo4MaterialAlbedo> {
+    if material.group != u32::from_be_bytes(*b"mat ") {
         return None;
     }
-    let tag = read_tag(p, material, warnings)?;
-    let root = tag.root();
-    let own = parameters(&root);
-    let shader_ref = tag_ref_field(&root, "material shader")?;
-    drop(tag);
-    let shader_tag = read_tag(p, &shader_ref, warnings)?;
-    let shader = parameters(&shader_tag.root());
-    drop(shader_tag);
+    let material = tags.noted(tags.tag(material))?;
+    let own = parameters(&material.root());
+    let shader = tags.noted(tags.tag(material.root().reference("material shader")?))?;
+    let shader = parameters(&shader.root());
 
     let mut out = Halo4MaterialAlbedo::default();
+    let mut bitmaps: [Option<String>; 12] = Default::default();
     for kind in 0..5 {
         for sp in shader.iter().filter(|s| s.kind == kind) {
-            let mp = own.iter().find(|m| m.name == sp.name);
-            let chosen = mp.unwrap_or(sp);
+            let chosen = own.iter().find(|m| m.name == sp.name).unwrap_or(sp);
             if kind == 0 {
-                let bitmap = chosen
-                    .bitmap
-                    .clone()
-                    .filter(|r| p.read_tag_shared("bitmap", &r.path).is_ok())
-                    .or_else(|| chosen.bitmap_path.as_deref().and_then(|b| bitmap_from_path(p, b)))
-                    .or_else(|| sp.bitmap_path.as_deref().and_then(|b| bitmap_from_path(p, b)))
-                    .unwrap_or_else(|| TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: "shaders\\default_bitmaps\\bitmaps\\color_white".into() });
                 let mut constant = usize::from(sp.register_index & 31);
                 if sp.register_set >= 4 {
                     constant = constant.wrapping_sub(9) & 31;
@@ -217,24 +238,11 @@ pub fn material_albedo_load(
                         out.constants.resize(constant + 1, [0.0; 4]);
                     }
                     let t = &chosen.transform;
-                    out.constants[constant] = if chosen.functions > 0 || t[0].abs() < 1e-4 || t[1].abs() < 1e-4 { sp.transform } else { *t };
+                    out.constants[constant] = if chosen.has_functions || t[0].abs() < 1e-4 || t[1].abs() < 1e-4 { sp.transform } else { *t };
                 }
-                let key = bitmap.path.to_ascii_lowercase();
-                let texels = *texture_index.entry(key).or_insert_with(|| {
-                    let t = read_tag(p, &bitmap, warnings)?;
-                    let curve = t
-                        .root()
-                        .field("bitmaps")
-                        .and_then(|f| f.as_block())
-                        .and_then(|b| b.element(0))
-                        .and_then(|e| e.field("curve").and_then(|f| f.enum_index()))
-                        .unwrap_or(0) as u8;
-                    let s = StoredTexels::from_tag(&t, 0)?;
-                    textures.push((s, curve));
-                    Some(textures.len() - 1)
-                });
-                if let Some(prop) = runtime_property(&sp.name) {
-                    out.properties[prop] = Some(AlbedoTexture { texels, constant });
+                if let Some(property) = runtime_property(sp.name) {
+                    out.properties[property] = Some(AlbedoTexture { texels: None, constant });
+                    bitmaps[property] = Some(bitmap_of(tags, chosen, sp));
                 }
             }
             // `UpdateRelatedPostprocessProperties`: the layer blend mode.
@@ -247,31 +255,38 @@ pub fn material_albedo_load(
             }
         }
     }
+    let mut load = |property: usize| {
+        let place = bitmaps[property].as_deref().and_then(|bitmap| textures.place(bitmap));
+        if let Some(texture) = &mut out.properties[property] {
+            texture.texels = place;
+        }
+        place.is_some()
+    };
+    if load(BLEND_MAP) {
+        for layer in LAYER_0..=LAYER_0 + 3 {
+            load(layer);
+        }
+    } else {
+        load(COLOR_MAP);
+    }
     Some(out)
 }
 
 /// Every active BSP's materials.
-pub fn halo4_albedo_load(p: &BackendTags, level: &Level) -> Halo4AlbedoSet {
-    let mut out = Halo4AlbedoSet::default();
-    let mut index: HashMap<String, Option<usize>> = HashMap::new();
-    let mut cache: HashMap<String, Option<Halo4MaterialAlbedo>> = HashMap::new();
-    for b in &level.bsps {
-        let mut list = Vec::with_capacity(b.structure.materials.len());
-        for m in &b.structure.materials {
-            let key = format!("{}:{}", crate::tag_files::reference_group_name(m), m.path.to_ascii_lowercase());
-            let a = match cache.get(&key) {
-                Some(a) => a.clone(),
-                None => {
-                    let a = material_albedo_load(p, m, &mut out.textures, &mut index, &mut out.warnings);
-                    cache.insert(key, a.clone());
-                    a
-                }
-            };
-            list.push(a);
+pub fn halo4_albedo_load(tags: &Tags, level: &Level) -> Halo4AlbedoSet {
+    let mut textures = Textures { tags, loaded: Vec::new(), places: HashMap::new() };
+    let mut materials: HashMap<TagKey, Option<Halo4MaterialAlbedo>> = HashMap::new();
+    let mut albedo = |material: &TagReference| {
+        let material = tags.noted(tags.key(material))?;
+        if let Some(albedo) = materials.get(&material) {
+            return albedo.clone();
         }
-        out.bsps.push((b.index, list));
-    }
-    out
+        let albedo = material_albedo_load(tags, &material, &mut textures);
+        materials.insert(material, albedo.clone());
+        albedo
+    };
+    let bsps = level.bsps.iter().map(|bsp| (bsp.index, bsp.structure.materials.iter().map(&mut albedo).collect())).collect();
+    Halo4AlbedoSet { bsps, textures: textures.loaded }
 }
 
 impl Halo4AlbedoSet {
@@ -281,7 +296,7 @@ impl Halo4AlbedoSet {
 
     /// `s_material_postprocess_definition::sample_texture`: property
     /// `prop`'s texel at `uv` as `[r, g, b, a]`, the curve applied to the
-    /// colour.
+    /// color.
     pub fn sample_texture(&self, m: &Halo4MaterialAlbedo, prop: usize, uv: [f32; 2]) -> Option<[f32; 4]> {
         let t = m.properties.get(prop).copied().flatten()?;
         let (texels, curve) = self.textures.get(t.texels?)?;
@@ -296,11 +311,11 @@ impl Halo4AlbedoSet {
     pub fn albedo(&self, bsp: BspIndex, material: Option<u16>, uv: [f32; 2]) -> [f32; 3] {
         let Some(m) = material.and_then(|i| self.material(bsp, i)) else { return [0.0; 3] };
         let rgb = |c: [f32; 4]| [c[0], c[1], c[2]];
-        match self.sample_texture(m, 2, uv) {
+        match self.sample_texture(m, BLEND_MAP, uv) {
             Some(blend) if m.layer_blend_mode == 1 => {
                 let mut sum = [0.0f32; 3];
                 for i in 0..3 {
-                    if let Some(c) = self.sample_texture(m, 4 + i, uv) {
+                    if let Some(c) = self.sample_texture(m, LAYER_0 + i, uv) {
                         for k in 0..3 {
                             sum[k] += c[k] * blend[i];
                         }
@@ -309,9 +324,9 @@ impl Halo4AlbedoSet {
                 sum
             }
             Some(blend) => {
-                let mut acc = self.sample_texture(m, 4, uv).map_or([0.0; 3], rgb);
+                let mut acc = self.sample_texture(m, LAYER_0, uv).map_or([0.0; 3], rgb);
                 for i in 0..3 {
-                    if let Some(c) = self.sample_texture(m, 5 + i, uv) {
+                    if let Some(c) = self.sample_texture(m, LAYER_0 + 1 + i, uv) {
                         let w = blend[i];
                         for k in 0..3 {
                             acc[k] = c[k] * w + acc[k] * (1.0 - w);
@@ -320,7 +335,7 @@ impl Halo4AlbedoSet {
                 }
                 acc
             }
-            None => self.sample_texture(m, 0, uv).map_or([1.0; 3], rgb),
+            None => self.sample_texture(m, COLOR_MAP, uv).map_or([1.0; 3], rgb),
         }
     }
 }
@@ -331,12 +346,12 @@ mod tests {
 
     #[test]
     fn curves() {
-        assert_eq!(apply_curve(3, 0.5), 0.5);
-        assert_eq!(apply_curve(2, 0.5), 0.25);
-        assert!((apply_curve(5, 0.5) - 0.214_041).abs() < 1e-5);
+        assert_eq!(apply_curve(BitmapCurve::Linear, 0.5), 0.5);
+        assert_eq!(apply_curve(BitmapCurve::Gamma2, 0.5), 0.25);
+        assert!((apply_curve(BitmapCurve::Srgb, 0.5) - 0.214_041).abs() < 1e-5);
         // xRGB: the steepest piece wins near 1.
-        assert!((apply_curve(1, 1.0) - 1.0).abs() < 1e-3);
-        assert!(apply_curve(1, 0.1) < 0.1);
+        assert!((apply_curve(BitmapCurve::XrgbGamma2, 1.0) - 1.0).abs() < 1e-3);
+        assert!(apply_curve(BitmapCurve::XrgbGamma2, 0.1) < 0.1);
     }
 
     #[test]

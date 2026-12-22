@@ -2,15 +2,15 @@
 //! the per-vertex probe buffers tool packs at cache build, each cluster's and
 //! instance's lighting attributes, the probes' four lighting vectors, and the
 //! analytical light a record names (1-reach §2.5, §3.2–3.7; 3-reach §4.4,
-//! §6). Package R-E.
+//! §6).
 //!
-//! The records themselves are E-B's ([`LightmapBsp`]); this file turns them
-//! into what a draw binds:
+//! The records themselves are [`LightmapBsp`]'s; this file turns them into
+//! what a draw binds:
 //!
 //! - per BSP: the direction (DXN) and intensity (3-layer DXT5) bitmaps and
 //!   `perpixel compression scalar` (`render_method_submit_set_bsp`, X
 //!   `0x826daa68`, M `0x140818970`);
-//! - per `bsp per-vertex data` block: the 6-byte-a-probe buffer tool builds
+//! - per `bsp per-vertex data` block: the 6-byte-a-probe light tool packs
 //!   (`postprocess_per_vertex_lightmap_data`, T `0x140B1CF80`, faux
 //!   `scenario/scenario_lightmap_definitions.cpp:81-138`) with its half
 //!   `hdr scale`; loose tags hold only the unpacked `converted lightprobe`
@@ -25,23 +25,25 @@
 //! gives the Halo 3 shape of these functions; Reach's own bodies (the reports'
 //! X / M reads) are what is ported.
 
-use blam_tags::TagFile;
-use blam_tags::math::floating_point_tools::f32_to_half;
-use blam_tags::bitmap::Bitmap;
+use blam_tags::TagStruct;
+use blam_tags::bitmap::BitmapHeader;
+use blam_tags::math::floating_point_tools::{f32_to_half, half_to_f32};
+use blam_tags::math::real_math::unit_unless_under_1e_4;
+use blam_tags::render_geometry::{GeometryBuffer, RenderGeometry};
+use blam_tags_definitions::runtime::TagReference;
 
 use crate::geometry::geometry_sampling::StoredTexels;
-use blam_tags::math::floating_point_tools::half_to_f32;
 use crate::geometry::lightprobe_definitions::{DualVmfProbe, StoredProbe};
 use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, LightmapRecord, PerVertexBlock, PerVertexEncoding};
-use blam_tags_definitions::runtime::TagReference;
-use blam_tags::math::real_math::unit_unless_under_1e_4;
+use crate::structures::structure_lighting_info_reach::{AnalyticalLightIndex, build_max_light_unique_id};
+use crate::tag_files::Tags;
 
 /// The four lighting vectors a dual-vMF sample is (`vmf terms[16]`, the
 /// constants `sample_lightprobe_texture` fills, 1-reach §3.3, §3.5):
-/// `[0]` lobe-0 direction and analytical (sun) mask, `[1]` lobe-0 colour and
+/// `[0]` lobe-0 direction and analytical (sun) mask, `[1]` lobe-0 color and
 /// bandwidth, `[2]` `(0, 0, 0, 1)` for structure (the per-vertex vertex
-/// shader puts the normal there), `[3]` lobe-1 (ambient) colour and 0.
+/// shader puts the normal there), `[3]` lobe-1 (ambient) color and 0.
 pub type VmfTerms = [[f32; 4]; 4];
 
 /// The analytical light index that names sky 0's sun (1-reach §3.6).
@@ -60,7 +62,7 @@ pub fn vmf_terms_from_halves(h: &[u16; 16]) -> VmfTerms {
 pub fn reach_probe(p: &StoredProbe) -> Option<(VmfTerms, i32)> {
     match p {
         StoredProbe::Reach(DualVmfProbe { vmf, analytical_light_index }) => Some((vmf_terms_from_halves(vmf), *analytical_light_index)),
-        _ => None,
+        StoredProbe::Halo3(_) | StoredProbe::Halo4(_) => None,
     }
 }
 
@@ -87,8 +89,8 @@ pub fn decode_dual_vmf_texel(mask: [f32; 4], tex: [[f32; 4]; 3], scale: f32) -> 
 }
 
 /// `dual_vmf_diffuse` (kit HLSL `shared/spherical_harmonics`; 1-reach
-/// §3.3): `(table(dot(dir0, n)·0.5 + 0.5, bandwidth).a · colour0 + 0.25 ·
-/// colour1) / π`. `table` is `rasterizer\diffusetable`; without it the
+/// §3.3): `(table(dot(dir0, n)·0.5 + 0.5, bandwidth).a · color0 + 0.25 ·
+/// color1) / π`. `table` is `rasterizer\diffusetable`; without it the
 /// clamped cosine stands in for the table's lobe `[inferred]`.
 pub fn dual_vmf_diffuse(t: &VmfTerms, n: [f32; 3], table: Option<&StoredTexels>) -> [f32; 3] {
     let d = t[0][0] * n[0] + t[0][1] * n[1] + t[0][2] * n[2];
@@ -107,23 +109,23 @@ pub fn dual_vmf_diffuse(t: &VmfTerms, n: [f32; 3], table: Option<&StoredTexels>)
 /// once (`s0/s`, `s1/s`), then the lobes times them; the carried light `a =
 /// (c0 + c1 + c2) · m`; the share `k = m`, or `a / (s + a)` when `s + a >
 /// 1e-4` and that is not above `m`; the lobes' direction and the blended
-/// direction each through the game's normaliser
-/// ([`unit_unless_under_1e_4`]); the colour `lobes · (1 − k) + k · c`.
-/// Returns `(k, direction, colour)`; `k` is written into `terms[11]`.
-pub fn construct_analytical_light_from_dualvmf(t: &VmfTerms, light_direction: [f32; 3], light_colour: [f32; 3]) -> (f32, [f32; 3], [f32; 3]) {
+/// direction each through the game's normalizer
+/// ([`unit_unless_under_1e_4`]); the color `lobes · (1 − k) + k · c`.
+/// Returns `(k, direction, color)`; `k` is written into `terms[11]`.
+pub fn construct_analytical_light_from_dualvmf(t: &VmfTerms, light_direction: [f32; 3], light_color: [f32; 3]) -> (f32, [f32; 3], [f32; 3]) {
     let mask = t[0][3];
     let [first, second] = [t[1], t[3]].map(|lobe| lobe[0] + lobe[1] + lobe[2]);
     let total = (first + second).max(0.00001);
     let (first, second) = (first / total, second / total);
-    let carried = (light_colour[0] + light_colour[1] + light_colour[2]) * mask;
+    let carried = (light_color[0] + light_color[1] + light_color[2]) * mask;
     let mut share = mask;
     if total + carried > 0.0001 && carried / (total + carried) <= mask {
         share = carried / (total + carried);
     }
     let lobes = unit_unless_under_1e_4(std::array::from_fn(|axis| t[0][axis] * first + t[2][axis] * second));
     let direction = unit_unless_under_1e_4(std::array::from_fn(|axis| light_direction[axis] * share + lobes[axis] * (1.0 - share)));
-    let colour = std::array::from_fn(|channel| (t[1][channel] * first + t[3][channel] * second) * (1.0 - share) + light_colour[channel] * share);
-    (share, direction, colour)
+    let color = std::array::from_fn(|channel| (t[1][channel] * first + t[3][channel] * second) * (1.0 - share) + light_color[channel] * share);
+    (share, direction, color)
 }
 
 // ---------------------------------------------------------------- per vertex
@@ -146,57 +148,73 @@ pub fn pack_converted_lightprobe(p: &[u16; 9]) -> (u32, u16) {
     (packed, (c2 | c3) as u16)
 }
 
-/// A per-vertex block as the `lightmap_per_vertex_lightprobe` buffer: 6
-/// bytes a probe at `6·i`, `ceil(1.5·N)` 4-byte elements; `hdr_scale` is the
-/// half the run-time record holds, read back.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct PerVertexBuffer {
-    pub bytes: Vec<u8>,
-    pub probes: usize,
-    pub hdr_scale: f32,
+/// The light of a BSP's vertices as one `lightmap_per_vertex_lightprobe`
+/// buffer: 6 bytes a probe, probe `i` of the buffer at byte `6 * i`. Each
+/// block starts at an even probe, so its bytes start on a whole word.
+///
+/// The shader finds a probe at `int(i * 1.5)` with `i` a float: exact below
+/// 2^24 probes.
+#[derive(Clone, Debug)]
+pub struct ReachVertexLight {
+    pub data: GeometryBuffer,
+    /// The first probe of each block, then the end of the last one. A block
+    /// that has no light of its own is empty.
+    pub starts: Box<[u32]>,
+    /// By block: the half that the run-time record holds, read back.
+    pub hdr_scales: Box<[f32]>,
 }
 
-/// The buffer tool builds for a block (`postprocess_per_vertex_lightmap_data`):
-/// `None` for a block with no `converted lightprobe` (a per-pixel cluster's
-/// block holds only `full lightprobe data`; tool gives it buffer NONE and
-/// the draw binds nothing, 3-reach §4.4).
-pub fn per_vertex_buffer(block: &PerVertexBlock) -> Option<PerVertexBuffer> {
-    if block.encoding != PerVertexEncoding::ReachConverted || block.stride < 9 {
-        return None;
+impl ReachVertexLight {
+    /// The six bytes of a block's probe. `None` past the block.
+    pub fn probe(&self, block: usize, probe: usize) -> Option<[u8; 6]> {
+        let (start, end) = (*self.starts.get(block)? as usize, *self.starts.get(block + 1)? as usize);
+        let at = 6 * start.checked_add(probe).filter(|at| *at < end)?;
+        self.data.bytes().get(at..at + 6)?.try_into().ok()
     }
-    let n = block.vertex_count();
-    if n == 0 {
-        return None;
-    }
-    let elements = (n as f32 * 1.5).ceil() as usize;
-    let mut bytes = vec![0u8; elements * 4];
-    let s = block.stride as usize;
-    for i in 0..n {
-        let w = &block.halves[i * s..i * s + 9];
-        let p: [u16; 9] = std::array::from_fn(|k| w[k]);
-        let (dword, word) = pack_converted_lightprobe(&p);
-        bytes[6 * i..6 * i + 4].copy_from_slice(&dword.to_le_bytes());
-        bytes[6 * i + 4..6 * i + 6].copy_from_slice(&word.to_le_bytes());
-    }
-    Some(PerVertexBuffer { bytes, probes: n, hdr_scale: half_to_f32(f32_to_half(block.hdr_scale)) })
 }
 
-/// The six bytes of probe `i` as the vertex shader fetches them (`fetch_stream`,
-/// kit HLSL `templated/lightmap_sampling`; 3-reach §4.4): `p = int(i·1.5)`,
-/// `Load2(p·4)`; even `i` takes bytes 0–5 of the eight, odd `i` bytes 2–7.
-pub fn fetch_per_vertex_bytes(bytes: &[u8], i: usize) -> Option<[u8; 6]> {
-    let p = (i as f32 * 1.5) as usize;
-    let load = bytes.get(p * 4..p * 4 + 8)?;
-    let from = if i.is_multiple_of(2) { 0 } else { 2 };
-    Some(std::array::from_fn(|k| load[from + k]))
+/// The hdr scale of a block that tool packs for the vertices. `None` for one
+/// with no `converted lightprobe`: a per-pixel cluster's block holds only
+/// `full lightprobe data`; tool gives it buffer NONE and the draw binds
+/// nothing (3-reach §4.4).
+fn packed_block_scale(block: &PerVertexBlock) -> Option<f32> {
+    let packed = block.encoding == PerVertexEncoding::ReachConverted && block.stride >= 9 && block.vertex_count() > 0;
+    packed.then(|| half_to_f32(f32_to_half(block.hdr_scale)))
+}
+
+/// Every block's probes as tool packs them
+/// (`postprocess_per_vertex_lightmap_data`), one block behind the other.
+/// `None`: no vertex of the BSP has light of its own.
+pub fn reach_vertex_light(lightmap: &LightmapBsp) -> Option<ReachVertexLight> {
+    let blocks = &lightmap.per_vertex;
+    let mut data = Vec::new();
+    let mut starts = vec![0];
+    let mut hdr_scales = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let scale = packed_block_scale(block);
+        if scale.is_some() {
+            data.reserve(6 * block.vertex_count().next_multiple_of(2));
+            for probe in (0..block.vertex_count()).filter_map(|vertex| block.words(vertex)) {
+                let (dword, word) = pack_converted_lightprobe(&probe);
+                data.extend_from_slice(&dword.to_le_bytes());
+                data.extend_from_slice(&word.to_le_bytes());
+            }
+            data.resize(data.len().next_multiple_of(12), 0);
+        }
+        starts.push((data.len() / 6) as u32);
+        hdr_scales.push(scale.unwrap_or(0.0));
+    }
+    (!data.is_empty()).then(|| ReachVertexLight { data: data.into(), starts: starts.into(), hdr_scales: hdr_scales.into() })
 }
 
 /// `decompress_per_vertex_lighting_data` (kit HLSL; 1-reach §3.4) for six
 /// probe bytes: direction from `g_direction_lut[B0 & 0x7F]`, mask
-/// `(m/3)²`, ambient `(c/31)²·hdr`, lobe-0 colour `(c/255)²·hdr`,
+/// `(m/3)²`, ambient `(c/31)²·hdr`, lobe-0 color `(c/255)²·hdr`,
 /// bandwidth 1. `[2]` is left `(0, 0, 0, 1)` (the vertex shader writes the
-/// normal there).
-pub fn decompress_per_vertex(b: [u8; 6], lut: &[[f32; 3]], hdr_scale: f32) -> VmfTerms {
+/// normal there). The light samples of objects decode the same bytes by
+/// another rule: `per_vertex_sample_terms` in `geometry_sampling_reach`.
+#[cfg(test)]
+pub(crate) fn decompress_per_vertex(b: [u8; 6], lut: &[[f32; 3]], hdr_scale: f32) -> VmfTerms {
     let dword = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
     let word = u16::from_le_bytes([b[4], b[5]]);
     let dir = lut.get((dword & 0x7F) as usize).copied().unwrap_or([0.0, 0.0, 1.0]);
@@ -232,12 +250,11 @@ pub fn direction_lut_from_bytes(bytes: &[u8]) -> Vec<[f32; 3]> {
         .collect()
 }
 
-/// The direction LUT from its bitmap tag (image 0, level 0).
-pub fn direction_lut_read(tag: &TagFile) -> Option<Vec<[f32; 3]>> {
-    let bitmap = Bitmap::new(tag).ok()?;
-    let image = bitmap.image(0)?;
-    let pixels = image.pixel_bytes().ok()?;
-    let n = (image.width() * image.height()) as usize;
+/// The direction LUT from its bitmap (image 0, level 0).
+pub fn direction_lut_read(tags: &Tags, header: &BitmapHeader) -> Option<Vec<[f32; 3]>> {
+    let level = header.levels(0).into_iter().next()?;
+    let pixels = tags.noted(tags.read_data(&level.at))?;
+    let n = level.width as usize * level.height as usize;
     let lut = direction_lut_from_bytes(pixels.get(..n * 8)?);
     (!lut.is_empty()).then_some(lut)
 }
@@ -246,6 +263,70 @@ pub fn direction_lut_read(tag: &TagFile) -> Option<Vec<[f32; 3]>> {
 pub const DIRECTION_LUT: &str = "rasterizer\\direction_lut_1002";
 /// `g_sample_vmf_diffuse`'s tag path.
 pub const DIFFUSE_TABLE: &str = "rasterizer\\diffusetable";
+
+// ---------------------------------------------------------------- light ids
+
+/// A scenario lightmap's `uber light bsp index remapping`: a level that uses
+/// another level's lightmap with fewer BSPs (`ff10_prototype` that of m10)
+/// has the lamps the lightmap names under other BSP numbers.
+///
+/// Sapien renumbers the light ids of every `Lbsp` when it loads the scenario
+/// lightmap (`0x140647E50`, `0x140649F20`): instances, probes, air, scenery
+/// and machine probes, and the subparts of the drawn meshes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UberLightBsps([BspIndex; 16]);
+
+impl UberLightBsps {
+    /// `None`: the lightmap was made for its level, as nearly all are.
+    pub fn read(sldt: &TagStruct<'_>) -> Option<Self> {
+        let mapping = sldt.field_path("uber light bsp index remapping[0]/bsp mapping")?.as_array()?;
+        let mut bsps = std::array::from_fn(|bsp| bsp as BspIndex);
+        for (bsp, entry) in bsps.iter_mut().zip(mapping.iter()) {
+            *bsp = entry.int("new index") as BspIndex;
+        }
+        Some(Self(bsps))
+    }
+
+    /// A light id under this level's BSP numbers. No light, a sky's sun and a
+    /// BSP past the table stay as they are.
+    pub fn light(&self, id: i32) -> i32 {
+        match AnalyticalLightIndex::from_raw(id) {
+            AnalyticalLightIndex::None | AnalyticalLightIndex::Sky(_) => id,
+            AnalyticalLightIndex::Uber { bsp, instance } => match self.0.get(usize::from(bsp)) {
+                Some(&bsp) => build_max_light_unique_id(bsp, instance),
+                None => id,
+            },
+        }
+    }
+
+    pub fn lightmap(&self, lightmap: &LightmapBsp) -> LightmapBsp {
+        let mut lightmap = lightmap.clone();
+        for record in lightmap.clusters.iter_mut().chain(&mut lightmap.instances) {
+            record.analytical_light_index = self.light(record.analytical_light_index);
+        }
+        let objects = lightmap.scenery_probes.iter_mut().chain(&mut lightmap.machine_probes);
+        let of_objects = objects.flat_map(|object| object.probe.iter_mut().chain(object.positioned.iter_mut().map(|(_, probe)| probe)));
+        let of_air = lightmap.airprobes.iter_mut().filter_map(|air| air.probe.as_mut());
+        for probe in lightmap.stored_probes.iter_mut().chain(of_air).chain(of_objects) {
+            match probe {
+                StoredProbe::Reach(probe) => probe.analytical_light_index = self.light(probe.analytical_light_index),
+                StoredProbe::Halo3(_) | StoredProbe::Halo4(_) => {}
+            }
+        }
+        lightmap
+    }
+
+    /// The `Lbsp`'s drawn meshes. The vertices stay shared.
+    pub fn geometry(&self, drawn: &RenderGeometry) -> RenderGeometry {
+        let mut drawn = drawn.clone();
+        for piece in drawn.meshes.iter_mut().flat_map(|mesh| mesh.pieces.iter_mut()) {
+            for light in piece.subpart_lights.iter_mut() {
+                *light = self.light(*light);
+            }
+        }
+        drawn
+    }
+}
 
 // ---------------------------------------------------------------- records
 
@@ -285,8 +366,9 @@ pub struct ReachBspLighting {
     /// reference`, `perpixel compression scalar`; `None` for a per-vertex
     /// only lightmap (m10_000) or no lightmap.
     pub per_pixel: Option<(TagReference, TagReference, f32)>,
-    /// Per `bsp per-vertex data` block.
-    pub per_vertex: Vec<Option<PerVertexBuffer>>,
+    /// Every `bsp per-vertex data` block; `None` when none has light for its
+    /// vertices.
+    pub per_vertex: Option<ReachVertexLight>,
     /// Per cluster.
     pub clusters: Vec<Option<ClusterPerVertex>>,
     /// Per instance and the analytical light for that path (0 = none).
@@ -319,11 +401,13 @@ pub fn reach_bsp_lighting(bsp: BspIndex, lightmap: Option<&LightmapBsp>, instanc
         return ReachBspLighting { bsp, instances: vec![(ReachInstanceLighting::Default, 0); instance_count], ..ReachBspLighting::default() };
     };
     let per_pixel = match &lm.kind {
-        LightmapKind::ReachDualVmf { a, b, scale } if !a.path.is_empty() && !b.path.is_empty() => Some((a.clone(), b.clone(), *scale)),
-        _ => None,
+        LightmapKind::ReachDualVmf { a, b, scale } => {
+            (!a.path.is_empty() && !b.path.is_empty()).then(|| (a.clone(), b.clone(), *scale))
+        }
+        LightmapKind::Halo1Pages { .. } | LightmapKind::Halo2 { .. } | LightmapKind::Halo3Sh { .. } | LightmapKind::Halo4Vmf { .. } => None,
     };
-    let per_vertex: Vec<Option<PerVertexBuffer>> = lm.per_vertex.iter().map(per_vertex_buffer).collect();
-    let buffer = |b: Option<u16>| b.and_then(|b| per_vertex.get(usize::from(b))?.as_ref().map(|x| (b, x.hdr_scale)));
+    let scales: Vec<Option<f32>> = lm.per_vertex.iter().map(packed_block_scale).collect();
+    let buffer = |b: Option<u16>| b.and_then(|b| Some((b, (*scales.get(usize::from(b))?)?)));
     let clusters = lm
         .clusters
         .iter()
@@ -332,25 +416,26 @@ pub fn reach_bsp_lighting(bsp: BspIndex, lightmap: Option<&LightmapBsp>, instanc
     let instances = (0..instance_count)
         .map(|i| {
             let Some(r) = lm.instances.get(i) else { return (ReachInstanceLighting::Default, 0) };
-            let has_uvs = lm.per_instance_uvs.get(i).is_some_and(|u| !u.uvs.is_empty());
-            instance_light(r, &per_vertex, &lm.stored_probes, has_uvs)
+            let has_uvs = lm.per_instance_uvs.get(i).is_some_and(|uvs| !uvs.is_empty());
+            instance_path(r, &scales, &lm.stored_probes, has_uvs)
         })
         .collect();
-    ReachBspLighting { bsp, per_pixel, per_vertex, clusters, instances }
+    ReachBspLighting { bsp, per_pixel, per_vertex: reach_vertex_light(lm), clusters, instances }
 }
 
 /// Sapien `0x140B67CA0`: after a valid per-vertex index, an absent or
 /// invalid buffer goes straight to the default sky. Only the branch with
 /// no in-range index considers a probe and then the instance's UV stream.
-fn instance_light(
+/// `per_vertex`: the hdr scale of each block that has a buffer.
+fn instance_path(
     record: &LightmapRecord,
-    per_vertex: &[Option<PerVertexBuffer>],
+    per_vertex: &[Option<f32>],
     probes: &[StoredProbe],
     has_uvs: bool,
 ) -> (ReachInstanceLighting, i32) {
-    if let Some((block, buffer)) = record.pervertex_block.and_then(|block| Some((block, per_vertex.get(usize::from(block))?))) {
-        return match buffer {
-            Some(buffer) => (ReachInstanceLighting::PerVertex { block, hdr_scale: buffer.hdr_scale }, record.analytical_light_index),
+    if let Some((block, scale)) = record.pervertex_block.and_then(|block| Some((block, *per_vertex.get(usize::from(block))?))) {
+        return match scale {
+            Some(hdr_scale) => (ReachInstanceLighting::PerVertex { block, hdr_scale }, record.analytical_light_index),
             None => (ReachInstanceLighting::Default, 0),
         };
     }
@@ -379,7 +464,7 @@ pub struct ReachSkyLighting {
 }
 
 /// [`ReachSkyLighting`] from a sky's render model root.
-pub fn reach_sky_lighting(render_model: &blam_tags::TagStruct<'_>) -> ReachSkyLighting {
+pub fn reach_sky_lighting(render_model: &TagStruct<'_>) -> ReachSkyLighting {
     let reals = |name: &str, member: &str| -> Vec<f32> {
         render_model.field(name).and_then(|f| f.as_array()).map(|a| a.iter().map(|e| e.read_real(member).unwrap_or(0.0)).collect()).unwrap_or_default()
     };
@@ -392,7 +477,14 @@ pub fn reach_sky_lighting(render_model: &blam_tags::TagStruct<'_>) -> ReachSkyLi
 
 #[cfg(test)]
 mod tests {
+    use blam_tags::render_geometry::{
+        GeometryMeshFlags, GeometryParams, LevelVertexLayout, MeshFault, MeshLighting, MeshPlan, MeshReader, MeshWriter, TexcoordRounding, VertexIn,
+        build_render_geometry,
+    };
+    use blam_tags::render_model::{MeshVertexType, RenderMeshSubpart};
+
     use super::*;
+    use crate::scenario::scenario_lightmap::{AirProbe, ObjectProbe};
 
     #[test]
     fn a_structure_probe_uses_its_own_analytical_light_and_baked_mask() {
@@ -401,7 +493,7 @@ mod tests {
         source.vmf[4] = f32_to_half(0.75);
         source.vmf[11] = f32_to_half(0.5);
         let record = LightmapRecord { probe_block: Some(0), analytical_light_index: 0x10001, ..LightmapRecord::default() };
-        let (with_light, light) = instance_light(&record, &[], &[StoredProbe::Reach(source)], true);
+        let (with_light, light) = instance_path(&record, &[], &[StoredProbe::Reach(source)], true);
         let ReachInstanceLighting::Probe { probe, terms } = with_light else { panic!("the probe wins over the UV stream") };
         assert_eq!(probe, 0);
         assert_eq!(light, SKY_ANALYTICAL_LIGHT);
@@ -409,7 +501,7 @@ mod tests {
 
         // The instance still names a light; only the probe's zero matters.
         source.analytical_light_index = 0;
-        let (without_light, light) = instance_light(&record, &[], &[StoredProbe::Reach(source)], true);
+        let (without_light, light) = instance_path(&record, &[], &[StoredProbe::Reach(source)], true);
         let ReachInstanceLighting::Probe { terms, .. } = without_light else { panic!("an unlit probe still supplies its lobes") };
         assert_eq!(light, 0);
         assert_eq!((terms[0][3], terms[1][0], terms[2][3]), (0.0, 0.75, 0.0));
@@ -419,12 +511,11 @@ mod tests {
     fn a_missing_buffer_for_an_in_range_pervertex_block_uses_the_default_sky() {
         let mut record = LightmapRecord { pervertex_block: Some(0), probe_block: Some(0), analytical_light_index: 42, ..LightmapRecord::default() };
         let probe = StoredProbe::Reach(DualVmfProbe::default());
-        let stream = Some(PerVertexBuffer { hdr_scale: 2.0, ..PerVertexBuffer::default() });
-        assert_eq!(instance_light(&record, &[stream], &[probe], true), (ReachInstanceLighting::PerVertex { block: 0, hdr_scale: 2.0 }, 42));
-        assert_eq!(instance_light(&record, &[None], &[probe], true), (ReachInstanceLighting::Default, 0));
+        assert_eq!(instance_path(&record, &[Some(2.0)], &[probe], true), (ReachInstanceLighting::PerVertex { block: 0, hdr_scale: 2.0 }, 42));
+        assert_eq!(instance_path(&record, &[None], &[probe], true), (ReachInstanceLighting::Default, 0));
         record.pervertex_block = Some(1);
-        assert!(matches!(instance_light(&record, &[None], &[probe], true), (ReachInstanceLighting::Probe { probe: 0, .. }, 0)));
-        assert_eq!(instance_light(&record, &[None], &[], true), (ReachInstanceLighting::PerPixel, 42));
+        assert!(matches!(instance_path(&record, &[None], &[probe], true), (ReachInstanceLighting::Probe { probe: 0, .. }, 0)));
+        assert_eq!(instance_path(&record, &[None], &[], true), (ReachInstanceLighting::PerPixel, 42));
     }
 
     #[test]
@@ -458,30 +549,124 @@ mod tests {
         assert_eq!(dword >> 24, 127);
     }
 
-    #[test]
-    fn the_shader_fetch_reads_the_six_bytes_tool_wrote() {
-        // Five probes with distinct bytes, laid out 6 bytes apart.
-        let block = PerVertexBlock {
-            halves: (0..5u16).flat_map(|i| [i, 1000 * i, 2000 * i, 3000 * i, 4000 * i, 5000 * i, 6000 * i, 7000 * i, 0]).collect(),
+    /// A per-vertex block of `probes`, each with other values.
+    fn converted_block(probes: u16, hdr_scale: f32) -> PerVertexBlock {
+        let words = (0..probes).flat_map(|i| [i, 1000 * i, 2000 * i, 3000 * i, 4000 * i, 5000 * i, 6000 * i, 7000 * i, 0]);
+        PerVertexBlock {
+            halves: words.flat_map(u16::to_le_bytes).collect::<Vec<u8>>().into(),
             stride: 9,
             encoding: PerVertexEncoding::ReachConverted,
-            hdr_scale: 3.0,
+            hdr_scale,
             ..PerVertexBlock::default()
-        };
-        let buf = per_vertex_buffer(&block).unwrap();
-        assert_eq!(buf.bytes.len(), 8 * 4); // ceil(7.5) elements
-        for i in 0..5 {
-            assert_eq!(fetch_per_vertex_bytes(&buf.bytes, i).unwrap()[..], buf.bytes[6 * i..6 * i + 6]);
         }
-        // The disagreeing reading: odd probes taken from bytes 0–5 of the
-        // load land on the wrong probe.
-        let wrong = |i: usize| {
-            let p = (i as f32 * 1.5) as usize;
-            buf.bytes[p * 4..p * 4 + 6].to_vec()
+    }
+
+    fn lightmap(per_vertex: Vec<PerVertexBlock>) -> LightmapBsp {
+        let kind = LightmapKind::ReachDualVmf { a: TagReference::default(), b: TagReference::default(), scale: 1.0 };
+        LightmapBsp { per_vertex, ..LightmapBsp::empty(kind) }
+    }
+
+    /// `fetch_stream` (kit HLSL `templated/lightmap_sampling`; 3-reach §4.4)
+    /// finds probe `i` of the whole buffer: `p = int(i * 1.5)`, `Load2(p *
+    /// 4)`; an even `i` takes bytes 0 to 5 of the eight, an odd one 2 to 7.
+    #[test]
+    fn the_shader_fetch_reads_the_six_bytes_tool_wrote() {
+        // An odd count, a block that has no buffer, and one behind both.
+        let full = PerVertexBlock { encoding: PerVertexEncoding::ReachFull, ..converted_block(4, 1.0) };
+        let light = reach_vertex_light(&lightmap(vec![converted_block(5, 3.0), full.clone(), converted_block(2, 0.5)])).unwrap();
+        assert_eq!((&*light.starts, &*light.hdr_scales), (&[0, 6, 6, 8][..], &[3.0, 0.0, 0.5][..]));
+        let load = |i: usize, odd_from: usize| {
+            let at = (i as f32 * 1.5) as usize * 4 + if i.is_multiple_of(2) { 0 } else { odd_from };
+            light.data.bytes()[at..at + 6].to_vec()
         };
-        assert_ne!(wrong(1), buf.bytes[6..12].to_vec());
-        // A block of full probes only builds no buffer.
-        assert!(per_vertex_buffer(&PerVertexBlock { encoding: PerVertexEncoding::ReachFull, ..block }).is_none());
+        for (block, start, count) in [(0, 0, 5), (2, 6, 2)] {
+            for probe in 0..count {
+                assert_eq!(load(start + probe, 2), light.probe(block, probe).unwrap());
+            }
+        }
+        // An odd probe read from byte 0 of its load is another one.
+        assert_ne!(load(1, 0), light.probe(0, 1).unwrap());
+        assert_eq!((light.probe(1, 0), light.probe(2, 2)), (None, None));
+        // Blocks of full probes only build no buffer.
+        assert!(reach_vertex_light(&lightmap(vec![full])).is_none());
+    }
+
+    /// The BSP part alone changes; no light, a sky's sun and a BSP past the
+    /// table stay (`0x140649F20`).
+    #[test]
+    fn a_borrowed_lightmap_names_its_lamps_by_the_levels_bsps() {
+        let mut bsps = std::array::from_fn(|bsp| bsp as BspIndex);
+        bsps[2] = 1;
+        let map = UberLightBsps(bsps);
+        let lamp = build_max_light_unique_id(2, 7);
+        assert_eq!(map.light(lamp), build_max_light_unique_id(1, 7));
+        for stays in [0, -1, SKY_ANALYTICAL_LIGHT | 3, build_max_light_unique_id(0, 7), build_max_light_unique_id(20, 7)] {
+            assert_eq!(map.light(stays), stays);
+        }
+        let probe = StoredProbe::Reach(DualVmfProbe { analytical_light_index: lamp, ..DualVmfProbe::default() });
+        let record = LightmapRecord { analytical_light_index: lamp, ..LightmapRecord::default() };
+        let source = LightmapBsp {
+            clusters: vec![record.clone()],
+            instances: vec![record],
+            stored_probes: vec![probe.clone()],
+            airprobes: vec![AirProbe { probe: Some(probe.clone()), ..AirProbe::default() }],
+            scenery_probes: vec![ObjectProbe { probe: Some(probe.clone()), ..ObjectProbe::default() }],
+            machine_probes: vec![ObjectProbe { positioned: vec![(Default::default(), probe)], ..ObjectProbe::default() }],
+            ..lightmap(Vec::new())
+        };
+        let lightmap = map.lightmap(&source);
+        let mapped = build_max_light_unique_id(1, 7);
+        let probe = StoredProbe::Reach(DualVmfProbe { analytical_light_index: mapped, ..DualVmfProbe::default() });
+        assert_eq!(source.clusters[0].analytical_light_index, lamp);
+        assert_eq!(lightmap.clusters[0].analytical_light_index, mapped);
+        assert_eq!(lightmap.instances[0].analytical_light_index, mapped);
+        assert_eq!(&lightmap.stored_probes, &[probe.clone()]);
+        assert_eq!(lightmap.airprobes[0].probe.as_ref(), Some(&probe));
+        assert_eq!(lightmap.scenery_probes[0].probe.as_ref(), Some(&probe));
+        assert_eq!(lightmap.machine_probes[0].positioned[0].1, probe);
+
+        struct Mesh([i32; 3]);
+        impl MeshReader for Mesh {
+            fn mesh_count(&self) -> usize {
+                1
+            }
+
+            fn plan(&self, _: usize) -> Option<MeshPlan> {
+                Some(MeshPlan {
+                    vertex_type: MeshVertexType::default(),
+                    layout: LevelVertexLayout::ReachWorld,
+                    texcoord: TexcoordRounding::Half,
+                    lighting: MeshLighting::Probe,
+                    flags: GeometryMeshFlags::default(),
+                    rigid_node: None,
+                    vertices: 3,
+                    streams: Vec::new(),
+                    parts: Vec::new(),
+                    subparts: (0..3)
+                        .map(|triangle| RenderMeshSubpart { index_start: triangle * 3, index_count: 3, part_index: 0 })
+                        .collect(),
+                    subpart_lights: self.0.to_vec(),
+                    node_maps: Vec::new(),
+                })
+            }
+
+            fn write(&self, _: usize, out: &mut MeshWriter<'_>) -> Result<(), MeshFault> {
+                for index in 0..3 {
+                    out.vertex(index, &VertexIn::default());
+                }
+                out.indices(vec![0, 1, 2, 0, 1, 2, 0, 1, 2]);
+                Ok(())
+            }
+        }
+        let original = [lamp, 0, SKY_ANALYTICAL_LIGHT | 3];
+        let drawn = build_render_geometry(&Mesh(original), &GeometryParams::level(), 1, &|note| panic!("{note}")).unwrap();
+        let remapped = map.geometry(&drawn);
+        let source = &drawn.meshes[0].pieces[0];
+        let piece = &remapped.meshes[0].pieces[0];
+        assert_eq!(&*source.subpart_lights, &original);
+        assert_eq!(&*piece.subpart_lights, &[mapped, 0, SKY_ANALYTICAL_LIGHT | 3]);
+        assert_eq!(source.vertices.buffer.id(), piece.vertices.buffer.id());
+        assert_eq!(source.indices.buffer.id(), piece.indices.buffer.id());
     }
 
     #[test]
@@ -497,7 +682,7 @@ mod tests {
         assert!(dim[1][0] < 0.002);
     }
 
-    /// The game's normaliser (`sub_18001FCFC`, `ida_q_reach.md` §1): a
+    /// The game's normalizer (`sub_18001FCFC`, `ida_q_reach.md` §1): a
     /// direction shorter than 1e-4 is kept as it is, where the old public
     /// copy divided anything above 0; a longer one is multiplied by the
     /// reciprocal of its length.
