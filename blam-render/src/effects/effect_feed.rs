@@ -722,6 +722,18 @@ impl FrameFeature<Halo2Game> for EffectLayer {
         });
     }
 
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
+        // An emitter outside the opening view may have no live particles
+        // until the camera approaches it. Include every loaded material.
+        let terms = Arc::new(Halo2Game::effect_terms(cx));
+        for (route, slot) in [(DrawSlot::Solid, Halo2Slot::Particles), (DrawSlot::Transparent, Halo2Slot::Transparents)] {
+            if let Some(batch) = warm_effect_batch(&cx.input.view, terms.clone(), self.instances_in(route)) {
+                crate::gpu_particle::contrail_gpu::halo2_beam_static_stages(cx, &batch, out);
+                out.push(slot, color_stage(cx.world.assets.game, route, batch));
+            }
+        }
+    }
+
     fn images(&self, _cx: &FrameContext<'_>, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
         self.images(visit);
     }
