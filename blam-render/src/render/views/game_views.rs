@@ -71,6 +71,8 @@ pub struct MirrorView {
     /// nearer.
     pub far: f32,
     pub visible: VisibleLevel,
+    /// Reflected portal volumes, including the mirror's own near plane.
+    pub lighting_visibility: Option<Arc<blam_sim::visibility::visibility_portal_traversal_halo1::CeVisibility>>,
     pub surfaces: Arc<SurfaceRuns>,
     pub objects: ObjectView,
     pub fog: Halo1ViewFog,
@@ -81,6 +83,7 @@ pub struct Halo1ViewState {
     pub objects: ObjectView,
     pub surfaces: Option<Arc<SurfaceRuns>>,
     pub light: CeLightViewState,
+    pub(crate) reflected_visibility: Option<Arc<blam_sim::visibility::visibility_portal_traversal_halo1::CeVisibility>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -94,6 +97,8 @@ pub struct Halo2View {
     pub fog: Arc<H2FogView>,
     pub planar: PlanarFogSplit,
     pub patchy: H2PatchyView,
+    /// Bump environment registers left by the ocean grid for later draws.
+    pub carried_bumpenv: Option<[[f32; 4]; 3]>,
     pub weather: H2WeatherView,
     pub lights: H2LightsView,
     pub shadows: H2ShadowsView,

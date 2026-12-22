@@ -20,7 +20,7 @@ use blam_tags::math::real_math::{checked_unit_or_unchanged, length, plus};
 use blam_tags::render_geometry::{
     GeometryMeshFlags, LevelVertexLayout, MeshFault, MeshLighting, MeshPlan, MeshReader, MeshWriter, TexcoordRounding, VertexIn, VertexStream,
 };
-use blam_tags::render_model::{GeometryPartType, MeshPartFlags, MeshVertexType, RenderMeshPart, SortingPosition};
+use blam_tags::render_model::{CePartLinks, GeometryPartType, MeshPartFlags, MeshVertexType, RenderMeshPart, SortingPosition};
 use blam_tags::{Reads, TagStruct, Want};
 
 use crate::geometry::render_geometry::Rows;
@@ -415,7 +415,7 @@ impl ModelMeshes<'_> {
                 index_count: out.indices.len() as u32 - index_start,
                 part_type: GeometryPartType::OpaqueNonShadowing,
                 sort_position: Some(part_sort_position(part, vertices)),
-                flags: MeshPartFlags::default(),
+                flags: MeshPartFlags { ce_links: CePartLinks::read(part), ..MeshPartFlags::default() },
             });
             out.node_maps.push(if self.has_local_nodes { part_local_nodes(part) } else { Arc::default() });
             first += vertices.len() as u32;

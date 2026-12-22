@@ -677,7 +677,7 @@ fn halo4_light<'a>(
             _ => BakedLight::None,
         },
         Halo4Entry::StaticPerVertex | Halo4Entry::StaticPerVertexAo => BakedLight::PerVertex {
-            block: u32::from(record.pervertex_block.unwrap_or(0)), offset: record.pervertex_offset as u32,
+            block: u32::from(record.pervertex_block.unwrap_or(0)), offset: record.pervertex_offset.max(0) as u32,
         },
         Halo4Entry::StaticPerPixel | Halo4Entry::StaticPerPixelHybridRefinement | Halo4Entry::StaticPerPixelAnalytic
         | Halo4Entry::StaticPerPixelAnalyticHybridRefinement | Halo4Entry::StaticPerPixelFloatingShadow
@@ -824,7 +824,7 @@ fn surface_inputs(
         }
         GameId::Halo4 | GameId::Halo2Amp => {
             if let Some(assembly) = level.assembly.halo4().and_then(|halo4| halo4.bsp(bsp.index)) {
-                inputs = SurfaceInputs::halo4(cx, &assembly.lighting);
+                inputs = super::render_structure_halo4::surface_inputs(cx, &assembly.lighting);
             }
             Some(if cx.game == GameId::Halo2Amp { &Gen3Rules::H2A } else { &Gen3Rules::HALO4 })
         }
@@ -1005,6 +1005,24 @@ fn point3d([x, y, z]: [f32; 3]) -> RealPoint3d {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn halo4_vertex_ao_uses_the_instance_texel_offset_without_uvs() {
+        use blam_sim::scenario::scenario_lightmap_halo4::Halo4InstanceLighting;
+
+        let record = Halo4InstanceLighting {
+            entry: Halo4Entry::StaticPerVertexAo,
+            analytical_light_index: -1,
+            pervertex_offset: 1025,
+            pervertex_block: Some(1),
+            probe: None,
+            has_uvs: false,
+        };
+        let baked = BakedLight::Probe { probe: 0 };
+        assert!(matches!(halo4_light(record, baked, None, 0), BakedLight::PerVertex { block: 1, offset: 1025 }));
+        let invalid = Halo4InstanceLighting { pervertex_offset: -1, ..record };
+        assert!(matches!(halo4_light(invalid, baked, None, 0), BakedLight::PerVertex { block: 1, offset: 0 }));
+    }
 
     #[test]
     fn clock_uses_authored_owners_and_tag_part_number_after_filtering() {

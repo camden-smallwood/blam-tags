@@ -96,6 +96,7 @@ pub struct H2FlaresView {
 
 #[derive(Default)]
 pub struct H2WeatherView {
+    pub halo2: crate::render::render_weather_halo2::Halo2WeatherFrame,
     pub feeds: Vec<WeatherDraw>,
     pub wind: [f32; 3],
 }
@@ -272,6 +273,8 @@ pub struct H4ShadowsView {
 pub struct H4FogView {
     pub fog: FogView,
     pub functions: Option<Arc<FogTables>>,
+    /// Patchy fog, volume fog and shafts from the same atmosphere weights.
+    pub extras: blam_sim::sky_atm::patchy_fog_halo4::Halo4FogExtrasBlend,
 }
 
 #[derive(Default)]

@@ -439,19 +439,21 @@ pub struct InstanceFlagsByName {
     /// Halo 4 family (`exclude from cinema`, bit 12): skipped during a
     /// cinematic (the same loops: `cinematic && flags & 0x1000`).
     pub exclude_from_cinema: bool,
+    /// Halo 4 family: bit 13 at +54, read by the four-point object light
+    /// sampler (Halo 4 Sapien `0x1405996D2`).
+    pub disallow_object_lighting_samples: bool,
 }
 
 /// The bits that hold [`InstanceFlagsByName`]'s options in one tag's instance
 /// `flags`: they move between the games, and an option the game does not have
-/// has none. A prefab's flags are merged as bits and named afterwards, by the
-/// same six names.
+/// has none. A prefab's flags are merged as bits and named afterwards.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct InstanceFlagBits([Option<u32>; 6]);
+pub(super) struct InstanceFlagBits([Option<u32>; 7]);
 
 impl InstanceFlagBits {
     /// In the order [`Self::named`] takes them.
-    const NAMES: [&'static str; 6] =
-        ["not for render", "render only", "collidable", "not in lightprobes", "cinema only", "exclude from cinema"];
+    const NAMES: [&'static str; 7] =
+        ["not for render", "render only", "collidable", "not in lightprobes", "cinema only", "exclude from cinema", "disallow object lighting samples"];
 
     pub(super) fn of(flags: Option<TagField<'_>>) -> Self {
         Self(Self::NAMES.map(|name| flags.as_ref().and_then(|flags| flags.option_index(name))))
@@ -459,9 +461,9 @@ impl InstanceFlagBits {
 
     /// `bits` by option name.
     pub(super) fn named(&self, bits: u64) -> InstanceFlagsByName {
-        let [not_for_render, render_only, collidable, not_in_lightprobes, cinema_only, exclude_from_cinema] =
+        let [not_for_render, render_only, collidable, not_in_lightprobes, cinema_only, exclude_from_cinema, disallow_object_lighting_samples] =
             self.0.map(|bit| bit.is_some_and(|bit| bits.checked_shr(bit).is_some_and(|bits| bits & 1 == 1)));
-        InstanceFlagsByName { not_for_render, render_only, collidable, not_in_lightprobes, cinema_only, exclude_from_cinema }
+        InstanceFlagsByName { not_for_render, render_only, collidable, not_in_lightprobes, cinema_only, exclude_from_cinema, disallow_object_lighting_samples }
     }
 }
 

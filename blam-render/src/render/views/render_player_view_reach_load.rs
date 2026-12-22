@@ -196,7 +196,7 @@ struct Effects(EffectFeatures);
 
 impl LayerOutput for Effects {
     fn rebase(&mut self, at: SceneBase) {
-        let EffectFeatures { particles, trails, cheap, distortion } = &mut self.0;
+        let EffectFeatures { particles, trails, cheap, distortion, .. } = &mut self.0;
         if let Some(particles) = particles {
             particles.rebase(at);
         }

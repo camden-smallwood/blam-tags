@@ -333,6 +333,11 @@ pub struct Halo4Sample {
     pub render_triangle: Option<u32>,
     pub texcoord: [f32; 2],
     pub material: Option<u16>,
+    /// The instance hit by this geometry sample, when there is one.
+    pub hit_instance: Option<u16>,
+    /// The sampled instance disallows object lighting samples. The
+    /// four-point sampler uses this when choosing between its hits.
+    pub disallowed_instance: bool,
     /// +228: the surface albedo (`sample_diffuse_textures`), black until
     /// sampled.
     pub albedo: [f32; 3],
@@ -357,6 +362,8 @@ impl Halo4Sample {
             render_triangle: None,
             texcoord: [0.0; 2],
             material: None,
+            hit_instance: None,
+            disallowed_instance: false,
             albedo: [0.0; 3],
         }
     }
@@ -616,8 +623,10 @@ pub fn halo4_sample(level: &Level, mappings: &LevelSampling, sampling: &Halo4Sam
     };
     let vmf = match hit.instance {
         Some(instance) => {
+            out.hit_instance = Some(instance);
             let instance = usize::from(instance);
             let (Some(info), Some(binding)) = (bsp.structure.instances.get(instance), bs.lighting.instances.get(instance)) else { return failed };
+            out.disallowed_instance = info.flags.disallow_object_lighting_samples;
             out.render_triangle = Some(3 * found.hit.triangle + 2);
             out.material = found.hit.material;
             out.texcoord = found.texcoord();
