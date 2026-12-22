@@ -18,6 +18,7 @@ use blam_sim::scenario::scenario_lightmap::{
     structure_instance_light,
 };
 use blam_sim::scenario::scenario_lightmap_halo4::{Halo4Entry, SUN_ANALYTICAL_LIGHT, uvs_of};
+use blam_sim::scenario::scenario_lightmap_reach::ReachBspLighting;
 use blam_sim::scenario::scenario_zone_state::{BspLightingInfo, LoadedBsp, LoadedLevel};
 use blam_sim::structures::instance_collector::CollectorRules;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
@@ -48,6 +49,7 @@ use crate::render_methods::material_pass_rules::Gen3Rules;
 use crate::render_methods::render_method_submit::{MaterialEntry, MaterialId, StorageData};
 
 use super::render_structure_halo2::{H2StructureRules, halo2_lightmap_pages, halo2_sort_point};
+use super::render_structure_reach::{reach_cluster_light, reach_instance_light};
 pub use super::render_structure_halo3::{ClusterParts, Halo3StructureRules};
 /// The tag row a scene slot came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,7 +228,7 @@ struct Placement<'a> {
     fade: FadeRange,
     sky: bool,
     probe: Option<u32>,
-    reach_lighting: Option<(bool, bool)>,
+    reach_lighting: Option<&'a ReachBspLighting>,
 }
 
 impl Placement<'_> {
@@ -355,10 +357,7 @@ impl<R: StructureRules> StructureDresser<R> {
             cx.cancel.check()?;
             let pick = PickId::instance(sink.base.instance + sink.scene.instances.len() as u32);
             for plan in planned {
-                let mut streams = self.rules.streams(&plan.piece);
-                if game == GameId::HaloReach && plan.piece.light_kind != LightKind::PerPixel {
-                    streams.retain(|stream| stream.kind != Some(VertexStream::ReachLightmapUv));
-                }
+                let streams = self.rules.streams(&plan.piece);
                 let key = mesh_key(placement, &plan, &streams);
                 let cached = shared.entry(key).or_insert_with(|| {
                     let (parts, rows) = dressed_parts(&self.rules, placement, &plan, &ids, sink, &mut bounds_by_piece);
@@ -427,7 +426,7 @@ fn collect_placements<'a>(
     let index = bsp.index;
     let assembled = level.assembly.bsp(index);
     let reach = level.assembly.reach().and_then(|reach| reach.bsp(index));
-    let reach_lighting = reach.map(|bsp| (bsp.lighting.per_pixel.is_some(), bsp.lighting.per_vertex.is_some()));
+    let reach_lighting = reach.map(|bsp| &bsp.lighting);
     let halo4 = level.assembly.halo4().and_then(|halo4| halo4.bsp(index));
     let halo4_samples = halo4.map(|h4| blam_sim::cubemaps::cubemap_reach::instance_cubemap_samples(level, bsp, &h4.cubemaps));
     let find_mesh = |mesh: u16| bsp.geometry.mesh(usize::from(mesh));
@@ -585,14 +584,24 @@ fn plan_pieces<'a>(
             BakedLight::PerVertex { block, .. } => packed.get(&(bsp.index, block, geometry.vertex_count)),
             BakedLight::None | BakedLight::PerPixel { .. } | BakedLight::Probe { .. } => None,
         };
+        let reach_instance = match placement.owner {
+            Owner::Instance(instance) if game == GameId::HaloReach => {
+                let coordinates = lightmap.map_or(&[][..], |lightmap| lightmap.per_instance_uvs.as_slice());
+                placement.reach_lighting.map(|lighting| reach_instance_light(lighting, coordinates, instance, geometry.vertex_count))
+            }
+            _ => None,
+        };
         for (at, part) in geometry.parts.iter().enumerate() {
             if !renderable(game, part) || part.index_start.checked_add(part.index_count).is_none_or(|end| end > geometry.indices.count) {
                 continue;
             }
             let shader = bsp.structure.materials.get(usize::from(part.material_index));
-            let mut light = match placement.owner {
-                Owner::Cluster(cluster) => cluster_part_light(placement, cluster, part, shader, baked),
-                Owner::Instance(_) => baked,
+            let mut light = match (game, placement.owner) {
+                (GameId::HaloReach, Owner::Cluster(cluster)) => placement.reach_lighting
+                    .map_or(BakedLight::None, |lighting| reach_cluster_light(lighting, cluster, part, shader, baked)),
+                (GameId::HaloReach, Owner::Instance(_)) => reach_instance.unwrap_or(BakedLight::None),
+                (_, Owner::Cluster(cluster)) => cluster_part_light(placement, cluster, part, shader, baked),
+                (_, Owner::Instance(_)) => baked,
             };
             let mut halo4_entry = None;
             if let Some((index, record)) = h4 {
@@ -603,14 +612,6 @@ fn plan_pieces<'a>(
                 light = match light {
                     BakedLight::PerVertex { .. } if halo3_light.is_none() => BakedLight::None,
                     BakedLight::PerPixel { uvs: Some(uvs), .. } if uvs.len / 8 != geometry.vertex_count => BakedLight::None,
-                    _ => light,
-                };
-            }
-            if game == GameId::HaloReach {
-                let (pixel, vertex) = placement.reach_lighting.unwrap_or_default();
-                light = match light {
-                    BakedLight::PerPixel { .. } if !pixel => BakedLight::None,
-                    BakedLight::PerVertex { .. } if !vertex => BakedLight::None,
                     _ => light,
                 };
             }

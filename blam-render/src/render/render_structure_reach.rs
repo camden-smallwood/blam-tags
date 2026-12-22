@@ -30,11 +30,13 @@ use blam_sim::render_methods::render_method_forms::MethodPlace;
 use blam_sim::scenario::scenario_constants::BspIndex;
 use blam_sim::scenario::scenario_level_assembly_reach::{AnalyticalLight, ReachLevelAssembly};
 use blam_sim::scenario::scenario_lightmap::BakedLight;
-use blam_sim::scenario::scenario_lightmap_reach::{ReachInstanceLighting, ReachSkyLighting, ReachVertexLight};
+use blam_sim::scenario::scenario_lightmap_reach::{ReachBspLighting, ReachInstanceLighting, ReachSkyLighting, ReachVertexLight};
 use blam_sim::scenario::scenario_sky::{REACH_BUILTIN_LIGHT, structure_sky_index};
 use blam_sim::scenario::scenario_zone_state::LoadedLevel;
 use blam_sim::structures::structure_lighting_info_reach::{AnalyticalLightIndex, SKY_ANALYTICAL_LIGHT};
 use blam_tags::render_geometry::{BufferId, GeometryPiece, VertexRange, VertexStream};
+use blam_tags::render_model::RenderMeshPart;
+use blam_tags_definitions::runtime::TagReference;
 
 use crate::main::preview_load::{LoadCx, LoadError};
 use crate::render::render_instance::{Instance, InstanceLighting};
@@ -74,6 +76,7 @@ pub fn reach_structure(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Structur
 
 /// `shader_water`: the water's own passes draw it.
 const WATER_GROUP: u32 = u32::from_be_bytes(*b"rmw ");
+const FOLIAGE_GROUP: u32 = u32::from_be_bytes(*b"rmfl");
 
 /// The structure rules of Reach. Only [`reach_structure`] makes them: the
 /// dresser's rows are not finished without the two steps after it.
@@ -87,7 +90,7 @@ impl StructureRules for ReachStructureRules<'_> {
         if request.shader.is_none() || request.shader.group == Some(WATER_GROUP) {
             return None;
         }
-        let place = StructurePlace { light: self.light(request.bsp, request.light), bsp: request.bsp };
+        let place = StructurePlace { light: request.light, bsp: request.bsp };
         // As in a model, the key of the shader is the caller's to put in: no rule
         // set has the tags to name one.
         Some(SurfaceKey { shader: None, at: MethodPlace::Tag, place: place.number() })
@@ -98,15 +101,13 @@ impl StructureRules for ReachStructureRules<'_> {
         surface_material(cx, key, REACH_STRUCTURE, place.light, PrtKind::None, inputs)
     }
 
-    /// The lightmap's coordinates: an instance's own ones over the vertices it
-    /// shares, a cluster's always, because its record may name its vertices'
-    /// light for some parts while the others read the lightmap.
+    /// Per-pixel instances bind their placed UV stream; clusters bind the
+    /// mesh's stream. The other lighting entries have no lightmap coordinates.
     fn streams(&self, piece: &StructurePiece<'_>) -> Vec<StreamDesc> {
-        let of_the_mesh = piece.geometry.stream(VertexStream::ReachLightmapUv);
-        let coordinates = match piece.light {
-            BakedLight::PerPixel { uvs, .. } => uvs.and_then(|uvs| packed_uvs(uvs, piece.geometry.vertex_count)).or_else(|| of_the_mesh.cloned()),
-            BakedLight::None | BakedLight::PerVertex { .. } | BakedLight::Probe { .. } if piece.instance.is_none() => of_the_mesh.cloned(),
-            BakedLight::None | BakedLight::PerVertex { .. } | BakedLight::Probe { .. } => return Vec::new(),
+        let BakedLight::PerPixel { uvs, .. } = piece.light else { return Vec::new() };
+        let coordinates = match piece.instance {
+            Some(_) => uvs.and_then(|uvs| packed_uvs(uvs, piece.geometry.vertex_count)),
+            None => piece.geometry.stream(VertexStream::ReachLightmapUv).cloned(),
         };
         vec![StreamDesc::of(VertexStream::ReachLightmapUv, coordinates)]
     }
@@ -151,17 +152,43 @@ fn packed_uvs(uvs: &VertexRange, vertices: u32) -> Option<VertexRange> {
     Some(bytes.into())
 }
 
-impl ReachStructureRules<'_> {
-    /// The light a part asked for, or the default where the BSP's lightmap has
-    /// none of that kind (m10_000's has only the vertices').
-    fn light(self, bsp: BspIndex, asked: LightKind) -> LightKind {
-        let lighting = self.level.and_then(|level| level.bsp(bsp)).map(|assembly| &assembly.lighting);
-        let there = match asked {
-            LightKind::PerPixel => lighting.is_some_and(|lighting| lighting.per_pixel.is_some()),
-            LightKind::PerVertex => lighting.is_some_and(|lighting| lighting.per_vertex.is_some()),
-            LightKind::None | LightKind::Probe => true,
-        };
-        if there { asked } else { LightKind::None }
+/// Foliage bypasses the lightmap. A part flagged for vertex light uses a
+/// built block of its own cluster; otherwise it takes the BSP's pixel maps.
+pub(super) fn reach_cluster_light<'a>(
+    lighting: &ReachBspLighting, cluster: u16, part: &RenderMeshPart, shader: Option<&TagReference>, baked: BakedLight<'a>,
+) -> BakedLight<'a> {
+    if shader.is_some_and(|shader| shader.group == Some(FOLIAGE_GROUP)) {
+        return BakedLight::None;
+    }
+    if part.flags.per_vertex_lightmap_part
+        && let Some(binding) = lighting.clusters.get(usize::from(cluster)).copied().flatten()
+    {
+        return BakedLight::PerVertex { block: u32::from(binding.block), offset: binding.offset as u32 };
+    }
+    if lighting.per_pixel.is_none() {
+        return BakedLight::None;
+    }
+    match baked {
+        BakedLight::PerPixel { .. } => baked,
+        _ => BakedLight::PerPixel { page: 0, uvs: None },
+    }
+}
+
+/// The instance's selected lighting path and its stream both belong to its
+/// placement index in the BSP. Mesh-local coordinates are for clusters.
+pub(super) fn reach_instance_light<'a>(
+    lighting: &ReachBspLighting, coordinates: &'a [VertexRange], instance: u16, vertices: u32,
+) -> BakedLight<'a> {
+    let at = usize::from(instance);
+    match lighting.instances.get(at) {
+        Some((ReachInstanceLighting::PerVertex { block, .. }, _)) => BakedLight::PerVertex { block: u32::from(*block), offset: 0 },
+        Some((ReachInstanceLighting::Probe { probe, .. }, _)) => BakedLight::Probe { probe: u32::from(*probe) },
+        Some((ReachInstanceLighting::PerPixel, _)) if lighting.per_pixel.is_some() => {
+            let Some(uvs) = coordinates.get(at).filter(|uvs| vertices != 0 && vertices.checked_mul(8) == Some(uvs.len))
+            else { return BakedLight::None };
+            BakedLight::PerPixel { page: 0, uvs: Some(uvs) }
+        }
+        _ => BakedLight::None,
     }
 }
 
@@ -422,10 +449,10 @@ pub fn reach_piece_lights(cx: &LoadCx<'_>, scene: &Scene, origins: &SceneOrigins
             InstanceOrigin::Instance { bsp, index } => {
                 let lights = BspLights::of(level, assembly, bsp);
                 let record = assembly.bsp(bsp).and_then(|assembly| assembly.lighting.instances.get(usize::from(index)));
-                let (probe, id) = match record {
-                    Some((ReachInstanceLighting::Probe { terms, .. }, id)) => (Some(*terms), *id),
-                    Some((ReachInstanceLighting::PerVertex { .. } | ReachInstanceLighting::PerPixel, id)) => (None, *id),
-                    Some((ReachInstanceLighting::Default, _)) | None => (None, lights.own),
+                let (probe, id) = match (row.lighting, record) {
+                    (InstanceLighting::Probe(_), Some((ReachInstanceLighting::Probe { terms, .. }, id))) => (Some(*terms), *id),
+                    (InstanceLighting::PerVertex { .. } | InstanceLighting::PerPixel { .. }, Some((_, id))) => (None, *id),
+                    _ => (None, lights.own),
                 };
                 lights.row(probe, id)
             }
@@ -547,6 +574,21 @@ mod tests {
         let packed = packed_uvs(&raw, 2).expect("two UV pairs");
         assert_eq!(packed.bytes(), &[0, 0, 255, 127, 255, 255, 255, 255]);
         assert!(packed_uvs(&raw, 1).is_none());
+    }
+
+    #[test]
+    fn per_pixel_instances_require_coordinates_from_their_own_placement() {
+        let lighting = ReachBspLighting {
+            per_pixel: Some((TagReference::default(), TagReference::default(), 2.0)),
+            instances: vec![(ReachInstanceLighting::PerPixel, 0); 3],
+            ..Default::default()
+        };
+        let coordinates = [vec![0; 16].into(), vec![1; 16].into(), vec![2; 8].into()];
+        let BakedLight::PerPixel { uvs: Some(selected), .. } = reach_instance_light(&lighting, &coordinates, 1, 2) else {
+            panic!("the second placement has coordinates for both vertices");
+        };
+        assert!(std::ptr::eq(selected, &coordinates[1]));
+        assert!(matches!(reach_instance_light(&lighting, &coordinates, 2, 2), BakedLight::None));
     }
 
     /// Two suns; sky 1's lobes are its own, sky 0 has none.
