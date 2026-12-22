@@ -1,94 +1,41 @@
-//! The shared ring of cheap particles: stepping, spawning and building vertices.
+//! The ring every cheap particle lives in: stepping, spawning and building
+//! vertices.
 
-use crate::game::game_clock::SimClock;
-use crate::game::game_clock::frame_steps;
-use crate::game::game_clock::resume_point;
-use crate::effects::particles::rules::PRE_ROLL;
-use crate::effects::particles::sim::SimFrame;
-use crate::math::random_math::Random;
+use blam_tags::math::real_math::{clamped_unit, cross, dot, length, minus, plus, scaled};
+
 use super::cheap_particle_emitters::{
-    CheapEmitterAt, CheapParticle, CheapSubmission, illumination, packed_lighting, spawn_count,
-    spawn_input, spawn_transforms, turned_up,
+    CheapEmitterDefinition, CheapParticle, CheapSubmission, illumination, packed_lighting, spawn_transforms,
 };
 use super::cheap_particle_type_library::{CheapLibrary, turbulence_of};
-use super::{
-    COLOR0, EMPTY, EffectOnsets, FADE, FunctionValues, MOST_EMITTERS, MOST_PARTICLES,
-    MOST_SHADER_STEP, PHYSICS, RENDER, ViewFrame, clamped_unit, cross, dot,
-    frac, minus, object_value, sign,
-};
-use std::sync::Arc;
+use super::{COLLISION, COLOR0, EMPTY, FADE, MOST_PARTICLES, MOST_SHADER_STEP, PHYSICS, RENDER, frac, sign};
+use crate::effects::surroundings::{SurfaceTest, Surroundings};
+use crate::math::random_math::Random;
+use crate::objects::object_placement::ObjectKinds;
+use crate::render::render_view::ViewFrame;
 
-/// The pool every emitter writes, as the card holds it.
-pub struct CheapField {
-    pub clock: SimClock,
-    pub particles: Vec<CheapParticle>,
-    /// `spawn_offset`.
-    pub cursor: usize,
-    /// One generator per emitter, seeded so a held pose repeats; the game's
-    /// is the local seed [inferred: preview convention].
-    random: Vec<Random>,
-    /// Each kind of turbulence's `(u, v)` phase.
-    pub phases: Vec<[f32; 2]>,
-    /// Per-step working lists, kept so a frame's steps reuse them rather
-    /// than allocate their own; empty between steps and not part of the
-    /// field's state.
-    scratch: CheapScratch,
-    /// Present only while the field belongs to a [`SparseCheapField`].
-    sparse: Option<Box<SparseSlots>>,
-}
-
-/// A field that indexes live slots for updates and drawing. It owns the ring
-/// so the slot index cannot fall out of sync with edits.
-#[derive(Debug)]
-pub struct SparseCheapField(CheapField);
-
-impl std::ops::Deref for SparseCheapField {
-    type Target = CheapField;
-
-    fn deref(&self) -> &CheapField {
-        &self.0
-    }
-}
-
-impl SparseCheapField {
-    /// Compare with a dense field on the same running simulation. Rebuild
-    /// from current ages only when the benchmark changes paths.
-    #[cfg(feature = "test-support")]
-    pub fn use_dense_for_test(&mut self, dense: bool) {
-        if dense {
-            self.0.sparse = None;
-        } else if self.0.sparse.is_none() {
-            self.0.index_slots();
-        }
-    }
-
-    /// Return the field with direct mutable access to its particle vector.
-    pub fn into_dense(mut self) -> CheapField {
-        self.0.sparse = None;
-        self.0
-    }
-
-    /// [`CheapField::advance`] with sparse updates.
-    pub fn advance<'v>(
-        &mut self,
-        emitters: &[CheapEmitterAt],
-        shown: &[bool],
-        values: impl Fn(u8) -> Option<&'v FunctionValues>,
-        onsets: &mut EffectOnsets,
-        to: SimFrame<'_>,
-    ) {
-        self.0.advance(emitters, shown, values, onsets, to);
-    }
-}
-
-/// Draw includes both boundaries and NaN, none of which take an update.
+/// The pool every emitter writes, as the card holds it. Its slots are there
+/// from the first particle on.
 #[derive(Default)]
-struct SparseSlots {
+pub(super) struct CheapField {
+    particles: Vec<CheapParticle>,
+    /// `spawn_offset`.
+    cursor: usize,
+    /// Each kind of turbulence's `(u, v)` phase.
+    phases: Vec<[f32; 2]>,
+    /// Each kind of turbulence's `(du_dp, dv_dp, phase)`, for one step.
+    transforms: Vec<[f32; 4]>,
+    slots: LiveSlots,
+}
+
+/// The slots an update and a draw have to look at. Draw includes both
+/// boundaries and NaN, none of which take an update.
+#[derive(Default)]
+struct LiveSlots {
     update: SlotBits,
     draw: SlotBits,
 }
 
-impl SparseSlots {
+impl LiveSlots {
     #[allow(clippy::neg_cmp_op_on_partial_ord, reason = "the draw rejects only greater ages, keeping NaN")]
     fn write(&mut self, slot: usize, age: f32) {
         let age = age.abs();
@@ -140,6 +87,10 @@ impl SlotBits {
         })
     }
 
+    fn is_empty(&self) -> bool {
+        self.occupied == [0; OCCUPIED_WORDS]
+    }
+
     fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         Self::word_indices(self.occupied).flat_map(|index| {
             set_bits(self.words[index]).map(move |bit| index * WORD_BITS + bit)
@@ -173,37 +124,6 @@ fn set_bits(mut word: u64) -> impl Iterator<Item = usize> {
     })
 }
 
-/// [`CheapField::advance`]'s and [`CheapField::update`]'s working lists.
-#[derive(Default)]
-struct CheapScratch {
-    /// Each emitter's onset, by the frame's clock.
-    onsets: Vec<f32>,
-    /// The emitters a step submitted, by index, and where.
-    submitted: Vec<(usize, CheapSubmission)>,
-    /// Each kind of turbulence's `(du_dp, dv_dp, phase)` for a step.
-    transforms: Vec<[f32; 4]>,
-}
-
-/// The field's state, as a derived `Debug` would print it: the scratch
-/// lists are left out, so the G-sim gate reads the same lines.
-impl std::fmt::Debug for CheapField {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CheapField")
-            .field("clock", &self.clock)
-            .field("particles", &self.particles)
-            .field("cursor", &self.cursor)
-            .field("random", &self.random)
-            .field("phases", &self.phases)
-            .finish()
-    }
-}
-
-impl Default for CheapField {
-    fn default() -> Self {
-        Self::fresh(0)
-    }
-}
-
 /// A cheap particle's quad corner, in world space.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CheapVertex {
@@ -214,118 +134,17 @@ pub struct CheapVertex {
 }
 
 impl CheapField {
-    pub fn fresh(emitters: usize) -> Self {
-        Self {
-            clock: SimClock::default(),
-            particles: vec![EMPTY; MOST_PARTICLES],
-            cursor: 0,
-            random: (0..emitters)
-                .map(|at| Random((at as u32 + 1).wrapping_mul(977)))
-                .collect(),
-            phases: Vec::new(),
-            scratch: CheapScratch::default(),
-            sparse: None,
-        }
+    /// Every slot empty, spawning from the first.
+    pub fn clear(&mut self) {
+        self.particles.clear();
+        self.cursor = 0;
+        self.phases.clear();
+        self.slots = LiveSlots::default();
     }
 
-    /// Index this field's particles for sparse updates and draws. A vector
-    /// grown past the ring capacity is still visited in full, using dense
-    /// iteration until the next reset restores the ring.
-    pub fn into_sparse(mut self) -> SparseCheapField {
-        self.index_slots();
-        SparseCheapField(self)
-    }
-
-    fn index_slots(&mut self) {
-        let mut sparse = Box::<SparseSlots>::default();
-        if self.particles.len() <= MOST_PARTICLES {
-            for (slot, particle) in self.particles.iter().enumerate() {
-                sparse.write(slot, particle.age);
-            }
-        }
-        self.sparse = Some(sparse);
-    }
-
-    /// Run to `to.time` a frame at a time, as `c_player_view::render` (the 360's
-    /// 0x82729774) does: the emitters alive submitted (`shown` leaves out
-    /// those under hidden regions), then `s_cheap_particle_system::update`'s
-    /// `update_particles` and `spawn_particles`. A new field starts a
-    /// pre-roll short, so a held pose has particles in flight, and belongs
-    /// to `to.load` from then on: the next frame of the same load carries on
-    /// from it rather than starting again.
-    pub fn advance<'v>(
-        &mut self,
-        emitters: &[CheapEmitterAt],
-        shown: &[bool],
-        values: impl Fn(u8) -> Option<&'v FunctionValues>,
-        onsets: &mut EffectOnsets,
-        to: SimFrame<'_>,
-    ) {
-        let SimFrame { bones, eye, time, load } = to;
-        if self.clock.needs_reset(time, load) {
-            let mut sparse = self.sparse.take();
-            if let Some(slots) = &mut sparse {
-                **slots = SparseSlots::default();
-            }
-            *self = Self::fresh(emitters.len());
-            self.sparse = sparse;
-            self.clock = SimClock::starting_at(time - PRE_ROLL, load);
-        }
-        let (Some(now), Some(first)) = (self.clock.last(), emitters.first()) else {
-            return;
-        };
-        // Every emitter runs by the global library ([`CheapLibrary`]).
-        let library = Arc::clone(first.library());
-        let mut now = resume_point(now, time, PRE_ROLL);
-        // Borrowed, per emitter: the frame owns these maps and outlives the step.
-        let scopes: Vec<Option<&FunctionValues>> =
-            emitters.iter().map(|at| values(at.object)).collect();
-        // By the frame's clock, which the steps trail.
-        let mut onset_of = std::mem::take(&mut self.scratch.onsets);
-        onset_of.clear();
-        onset_of.extend(
-            emitters
-                .iter()
-                .zip(&scopes)
-                .map(|(at, scope)| onsets.of(at.object, &at.scale_by, *scope, time)),
-        );
-        let mut submitted = std::mem::take(&mut self.scratch.submitted);
-        for dt in frame_steps(now, time) {
-            now += dt;
-            submitted.clear();
-            for (index, at) in emitters.iter().enumerate() {
-                if !shown.get(index).copied().unwrap_or(true) {
-                    continue;
-                }
-                let Some(mut submission) =
-                    at.submission(scopes[index], bones, eye, now, onset_of[index])
-                else {
-                    continue;
-                };
-                if submitted.len() >= MOST_EMITTERS {
-                    continue;
-                }
-                if at.definition.rotate_up {
-                    submission.up = turned_up(submission.forward, &mut self.random[index]);
-                }
-                submitted.push((index, submission));
-            }
-            self.update(&library, dt);
-            for &(index, submission) in &submitted {
-                self.spawn(
-                    &emitters[index],
-                    &submission,
-                    scopes[index],
-                    now,
-                    dt,
-                    index,
-                );
-            }
-        }
-        submitted.clear();
-        self.scratch.submitted = submitted;
-        self.scratch.onsets = onset_of;
-        self.clock.record(time);
+    /// Whether there is nothing to draw.
+    pub fn is_empty(&self) -> bool {
+        self.slots.draw.is_empty()
     }
 
     /// `update_particles` (Reach: the 360's 0x82DB3790; Halo 4: the 360's
@@ -333,109 +152,74 @@ impl CheapField {
     /// turbulence's phase moves by the frame, and every live particle ages
     /// and, unless at rest, moves by drag, gravity and its type's turbulence
     /// (which moves its place, not its velocity), at the shaders' step.
-    pub fn update(&mut self, library: &CheapLibrary, dt: f32) {
+    pub fn update(&mut self, library: &CheapLibrary, around: &dyn Surroundings, dt: f32) {
         self.phases.resize(library.turbulence.len(), [0.0; 2]);
-        let transforms = &mut self.scratch.transforms;
-        transforms.clear();
-        transforms.extend(library.turbulence.iter().zip(&mut self.phases).map(
-            |(turbulence, phase)| {
-                let [du_dt, dv_dt, du_dp, dv_dp] = turbulence.rates;
-                *phase = [frac(phase[0] + du_dt * dt), frac(phase[1] + dv_dt * dt)];
-                [du_dp, dv_dp, phase[0], phase[1]]
-            },
-        ));
+        self.transforms.clear();
+        self.transforms.extend(library.turbulence.iter().zip(&mut self.phases).map(|(turbulence, phase)| {
+            let [du_dt, dv_dt, du_dp, dv_dp] = turbulence.rates;
+            *phase = [frac(phase[0] + du_dt * dt), frac(phase[1] + dv_dt * dt)];
+            [du_dp, dv_dp, phase[0], phase[1]]
+        }));
         let dt = dt.min(MOST_SHADER_STEP);
-        if self.particles.len() <= MOST_PARTICLES && let Some(slots) = &mut self.sparse {
-            let SparseSlots { update, draw } = &mut **slots;
-            let particles = &mut self.particles;
-            update.retain(|index| {
-                let particle = &mut particles[index];
-                update_particle(particle, index, library, transforms, dt);
-                let age = particle.age.abs();
-                if age < 1.0 {
-                    return true;
-                }
-                if age > 1.0 {
-                    draw.set(index, false);
-                }
-                false
-            });
-        } else {
-            for (index, particle) in self.particles.iter_mut().enumerate() {
-                if particle.age.abs() < 1.0 {
-                    update_particle(particle, index, library, transforms, dt);
-                }
+        let Self { particles, transforms, slots: LiveSlots { update, draw }, .. } = self;
+        update.retain(|index| {
+            let particle = &mut particles[index];
+            update_particle(particle, index, library, transforms, around, dt);
+            let age = particle.age.abs();
+            if age < 1.0 {
+                return true;
             }
-        }
+            if age > 1.0 {
+                draw.set(index, false);
+            }
+            false
+        });
     }
 
-    /// `s_emitter::spawn` (the 360's 0x82DB2F68) and `s_particle_buffers::spawn`
-    /// (0x82DB35E8): how many this frame, from the spawn rate at the game
-    /// time (or what the input names) and a fresh roll for its range, then
-    /// each at the next ring slot, over whatever was there.
+    /// `s_particle_buffers::spawn` (the 360's 0x82DB35E8): `count` particles of
+    /// an emitter submitted as `at`, each at the next ring slot, over whatever
+    /// was there.
     pub fn spawn(
         &mut self,
-        at: &CheapEmitterAt,
-        submission: &CheapSubmission,
-        values: Option<&FunctionValues>,
-        time: f32,
+        library: &CheapLibrary,
+        definition: &CheapEmitterDefinition,
+        at: &CheapSubmission,
+        count: usize,
         dt: f32,
-        index: usize,
+        random: &mut Random,
     ) {
-        let definition = &*at.definition;
-        let random = &mut self.random[index];
-        let input = if at.objectless {
-            crate::effects::particles::rules::particle_game_time(true, time)
-        } else {
-            spawn_input(&definition.input, values, time, submission.scale)
-        };
-        let rolled = random.next();
-        let range = if definition.range.is_empty() || at.objectless {
-            rolled
-        } else {
-            object_value(values, &definition.range)
-        };
-        let rate = definition.spawn_rate.evaluate(input, range);
-        let count = spawn_count(rate, dt, submission.scale, random.range(0.0, 1.0 - 1e-4));
         if count == 0 {
             return;
         }
+        self.particles.resize(MOST_PARTICLES, EMPTY);
         let transforms = spawn_transforms(random, definition.correlate);
         let lighting = packed_lighting(definition.lighting, at.intensity);
-        let shader_dt = dt.min(MOST_SHADER_STEP);
-        for _ in 0..count {
-            let slot = self.cursor;
-            let particle =
-                definition.spawn_particle(submission, &transforms, lighting, slot, shader_dt);
+        let dt = dt.min(MOST_SHADER_STEP);
+        // Every spawn uses its physical slot and the same transforms. After
+        // a full turn further writes to the same slot are identical.
+        let end = (self.cursor + count % MOST_PARTICLES) % MOST_PARTICLES;
+        for offset in 0..count.min(MOST_PARTICLES) {
+            let slot = (self.cursor + offset) % MOST_PARTICLES;
+            let particle = definition.spawn_particle(library, at, &transforms, lighting, slot, dt);
             self.particles[slot] = particle;
-            if let Some(sparse) = &mut self.sparse {
-                sparse.write(slot, particle.age);
-            }
-            self.cursor = (slot + 1) % MOST_PARTICLES;
+            self.slots.write(slot, particle.age);
         }
+        self.cursor = end;
     }
 
     /// `cheap_particles_render.hlsl`'s quads in ring-slot order, as two
-    /// triangles each: facing along the velocity, stretched by its speed, or
-    /// the screen; coloured by the type's colour, its fade and the packed
-    /// lighting. There is no fog to scatter in.
-    pub fn vertices(&self, library: &CheapLibrary, view: &ViewFrame) -> Vec<CheapVertex> {
-        let mut vertices = Vec::new();
-        self.each_vertex(library, view, |vertex| vertices.push(vertex));
-        vertices
-    }
-
-    /// [`CheapField::vertices`], each handed to `emit` in order: the draw
-    /// builds its stream straight into a buffer it keeps between frames, as
-    /// the field can hold tens of thousands of corners.
-    pub fn each_vertex(&self, library: &CheapLibrary, view: &ViewFrame, mut emit: impl FnMut(CheapVertex)) {
-        self.each_draw_particle(|index, particle| {
+    /// triangles each, put after what `out` holds: facing along the velocity,
+    /// stretched by its speed, or the screen; colored by the type's color, its
+    /// fade and the packed lighting. There is no fog to scatter in.
+    pub fn vertices(&self, library: &CheapLibrary, view: &ViewFrame, out: &mut Vec<CheapVertex>) {
+        for index in self.slots.draw.iter() {
+            let particle = &self.particles[index];
             let [kind, lighting, dx, dy] = particle.parameters;
             let Some(found) = library
                 .type_index(i32::from(kind))
                 .and_then(|kind| library.types.get(kind))
             else {
-                return;
+                continue;
             };
             let [_, size, stretch_factor, y_scale] = found.rows[RENDER];
             // Halo 4's lies between `size`'s bounds, by a cheap hash of the
@@ -456,7 +240,7 @@ impl CheapField {
             let basis = if y_scale > 0.0 {
                 // Unguarded in the shader: at rest the quad is NaN.
                 if speed == 0.0 {
-                    return;
+                    continue;
                 }
                 let stretch = (stretch_factor * speed).max(1.0) / speed;
                 let along = velocity.map(|axis| axis * stretch);
@@ -490,24 +274,7 @@ impl CheapField {
                 }
             };
             let corners = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]].map(corner);
-            for at in [0, 1, 2, 2, 1, 3] {
-                emit(corners[at]);
-            }
-        });
-    }
-
-    fn each_draw_particle(&self, mut draw: impl FnMut(usize, &CheapParticle)) {
-        if self.particles.len() <= MOST_PARTICLES && let Some(slots) = &self.sparse {
-            for index in slots.draw.iter() {
-                draw(index, &self.particles[index]);
-            }
-        } else {
-            for (index, particle) in self.particles.iter().enumerate() {
-                if particle.age.abs() > 1.0 {
-                    continue;
-                }
-                draw(index, particle);
-            }
+            out.extend([0, 1, 2, 2, 1, 3].map(|at| corners[at]));
         }
     }
 }
@@ -515,13 +282,7 @@ impl CheapField {
 /// `update.hlsl`'s `update_particle` for a live particle at ring slot
 /// `index`, with each kind of turbulence's `(du_dp, dv_dp, phase)` and the
 /// shaders' `dt`.
-pub fn update_particle(
-    particle: &mut CheapParticle,
-    index: usize,
-    library: &CheapLibrary,
-    transforms: &[[f32; 4]],
-    dt: f32,
-) {
+fn update_particle(particle: &mut CheapParticle, index: usize, library: &CheapLibrary, transforms: &[[f32; 4]], around: &dyn Surroundings, dt: f32) {
     let kind = library
         .type_index(i32::from(particle.parameters[0]))
         .unwrap_or(usize::MAX);
@@ -533,7 +294,10 @@ pub fn update_particle(
     };
     let gravity = -gravity;
     particle.age += sign(particle.age) * particle.delta_age * dt;
+    // Where it rests it stays, for what it met does not move: the game asks
+    // the depth buffer again every frame.
     if particle.age >= 0.0 {
+        let from = particle.position;
         // The library's `turbulence` on the sampler the shader calls
         // `velocity_texture`, point sampled [inferred: MCC's filter mode 2
         // was not mapped].
@@ -549,13 +313,51 @@ pub fn update_particle(
         for axis in 0..3 {
             particle.velocity[axis] += (pull[axis] - particle.velocity[axis] * drag) * dt;
         }
+        collide(particle, from, kind, library, around, dt);
     }
-    // Here the game projects the particle into the screen and collides it
-    // with the depth and normal buffers (`_surface_depth_stencil`,
-    // `_surface_normal_biased`): a bounce by `elasticity`, rest, a kill on
-    // leaving the surface and the type's `change type` all happen only
-    // there. The preview has no such buffers to read back and leaves it out
-    // (cheap particle spec §4.1–4.2, open item 1).
+}
+
+/// How slow a bounce leaves a particle at rest.
+const REST_SPEED: f32 = 0.2;
+/// How fast one that leaves a surface from behind dies, so that it does not
+/// come out of the ground.
+const LEAVING_SPEED: f32 = 0.1;
+/// The preview cast represents the level depth here. In particular, an effect
+/// must not collide with the object that carries it.
+const COLLISION_TEST: SurfaceTest = SurfaceTest {
+    structure: true, media: false, objects: ObjectKinds::NONE, layer: None, ignore: None, two_sided: true,
+};
+
+/// The update shader's collision (`cheap_particles_update.fx`) of a particle
+/// of type `kind` that moved here from `from`. The game compares its depth on
+/// the screen with the depth buffer: it meets a surface when it is up to twice
+/// the type's `depth_range` behind it. Without a screen to look at, the step
+/// itself is cast at the structure, seen or not.
+fn collide(particle: &mut CheapParticle, from: [f32; 3], kind: usize, library: &CheapLibrary, around: &dyn Surroundings, dt: f32) {
+    let collision = library.row(kind, COLLISION);
+    let range = if library.turbulence_per_type { collision[0] } else { library.row(kind, PHYSICS)[3] };
+    if range <= 0.0 {
+        return;
+    }
+    let Some(hit) = around.first_hit(from, minus(particle.position, from), &COLLISION_TEST) else {
+        return;
+    };
+    if dot(hit.normal, minus(hit.point, particle.position)).abs() > 2.0 * range {
+        return;
+    }
+    particle.position = hit.point;
+    let along = dot(hit.normal, particle.velocity);
+    if along > LEAVING_SPEED {
+        particle.age = 2.0;
+        return;
+    }
+    let [_, elasticity, _, change] = collision;
+    particle.velocity = scaled(minus(particle.velocity, scaled(hit.normal, 2.0 * along)), elasticity);
+    particle.position = plus(particle.position, scaled(particle.velocity, 0.5 * dt));
+    if length(particle.velocity) < REST_SPEED {
+        particle.age = -particle.age;
+    }
+    particle.parameters[0] = (change as i32 - library.type_offset).clamp(-128, 127) as i8;
 }
 
 #[cfg(test)]

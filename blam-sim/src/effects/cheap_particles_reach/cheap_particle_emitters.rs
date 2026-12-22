@@ -1,81 +1,67 @@
-//! Cheap particle emitters: the emitter tag, its spawn maths, the definitions and their markers on an object.
+//! Cheap particle emitters: the tag as `postprocess` leaves it, and the maths
+//! of a spawn.
 
-use crate::models::render_model_markers::RenderModelPreviewMarker;
-use crate::tag_files::tag_loader::TagLoader;
-use crate::effects::particles::rules::particle_game_time;
-use crate::math::random_math::Random;
-use crate::render::render_view::PartFollow;
+use std::sync::{Arc, LazyLock};
+
+use blam_tags::math::real_math::{clamped_unit, cross, dot};
+use blam_tags::tag_function::FunctionType;
+use blam_tags::{TagFunction, TagLoadError, TagReferenceAt, TagStruct};
+
 use super::cheap_particle_type_library::{CheapLibrary, CheapTexels};
-use super::{
-    ALPHA, CHEAP_PARTICLE_EMITTER, CORRELATE, DEFAULT_POSITION, DEFAULT_VELOCITY, EffectTimes,
-    FunctionValues, MarkerFrame, NORMALIZE, PHYSICS, POSITION_LOCAL, ROTATE_UP, VELOCITY_LOCAL,
-    attached, clamped_unit, cross, dot, for_each_attached_part, frac, has_flag, object_value,
-    part_frame, read_part_placement, tag_function_at,
-};
-use blam_tags::{TagFile, TagFunction, TagStruct};
-use std::collections::HashMap;
-use std::sync::Arc;
+use super::{PHYSICS, frac};
+use crate::game::game_clock::{TimeWrap, game_time_input};
+use crate::math::function_definitions::{clamped_function, tag_function_at};
+use crate::math::random_math::Random;
+use crate::objects::object_functions::names::{FunctionName, FunctionsAt};
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+
+/// `s_emitter::spawn`'s string id 440: the spawn rate reads the emitter's
+/// scale.
+static ALPHA: LazyLock<FunctionName> = LazyLock::new(|| FunctionName::of("alpha"));
+
+/// `postprocess`'s textures for an emitter that names none.
+const DEFAULT_POSITION: &str = "shaders\\default_bitmaps\\bitmaps\\random_in_sphere";
+const DEFAULT_VELOCITY: &str = "shaders\\default_bitmaps\\bitmaps\\random_in_sphere_center_biased";
 
 /// A `cheap_particle_emitter` as its tag has it, before `postprocess`.
-#[derive(Debug, Clone)]
-pub struct CheapEmitterTag {
-    pub version: i64,
-    pub spawn_rate: f32,
-    pub function: Option<Arc<TagFunction>>,
+struct CheapEmitterTag {
+    version: i64,
+    spawn_rate: f32,
+    function: Option<TagFunction>,
     /// `distance fade start` and `end`.
-    pub fade: [f32; 2],
-    pub types: [String; 4],
-    pub weights: [f32; 4],
-    pub lifetime: [f32; 2],
-    pub position_scale: f32,
-    pub position_flatten: f32,
-    pub directionality: [f32; 2],
-    pub speed: [f32; 2],
-    pub subframe: [f32; 2],
-    pub rotation_randomness: f32,
-    pub scale_modifier: f32,
+    fade: [f32; 2],
+    types: [String; 4],
+    weights: [f32; 4],
+    lifetime: [f32; 2],
+    position_scale: f32,
+    position_flatten: f32,
+    directionality: [f32; 2],
+    speed: [f32; 2],
+    subframe: [f32; 2],
+    rotation_randomness: f32,
+    scale_modifier: f32,
     /// `lighting contrast`, `offset`, `min` and `max`.
-    pub lighting: [f32; 4],
+    lighting: [f32; 4],
 }
 
 impl CheapEmitterTag {
     fn read(root: TagStruct<'_>) -> Self {
-        let real = |name: &str| root.read_real(name).unwrap_or(0.0);
-        let bounds = |name: &str| {
-            let bounds = root.read_real_bounds(name);
-            [bounds.lower, bounds.upper]
-        };
-        let function = root
-            .descend("spawnrate")
-            .and_then(|holder| tag_function_at(&holder, "Mapping"))
-            .map(Arc::new);
         Self {
-            version: root
-                .read_int_any("version")
-                .map_or(0, |version| version as i64),
-            spawn_rate: real("spawn rate"),
-            function,
-            fade: [real("distance fade start"), real("distance fade end")],
-            types: std::array::from_fn(|at| {
-                root.read_string_id(&format!("type {at}"))
-                    .unwrap_or_default()
-            }),
-            weights: std::array::from_fn(|at| real(&format!("weight {at}"))),
-            lifetime: bounds("lifetime"),
-            position_scale: real("position scale"),
-            position_flatten: real("position flatten"),
-            directionality: bounds("directionality"),
-            speed: bounds("speed scale"),
-            subframe: bounds("subframe offset"),
-            rotation_randomness: real("rotation randomness"),
-            scale_modifier: real("particle scale modifier"),
-            lighting: [
-                "lighting contrast",
-                "lighting offset",
-                "lighting min",
-                "lighting max",
-            ]
-            .map(real),
+            version: root.int("version"),
+            spawn_rate: root.real("spawn rate"),
+            function: root.descend("spawnrate").and_then(|holder| tag_function_at(&holder, "Mapping")),
+            fade: ["distance fade start", "distance fade end"].map(|name| root.real(name)),
+            types: ["type 0", "type 1", "type 2", "type 3"].map(|name| root.string_id(name).to_owned()),
+            weights: ["weight 0", "weight 1", "weight 2", "weight 3"].map(|name| root.real(name)),
+            lifetime: root.bounds("lifetime"),
+            position_scale: root.real("position scale"),
+            position_flatten: root.real("position flatten"),
+            directionality: root.bounds("directionality"),
+            speed: root.bounds("speed scale"),
+            subframe: root.bounds("subframe offset"),
+            rotation_randomness: root.real("rotation randomness"),
+            scale_modifier: root.real("particle scale modifier"),
+            lighting: ["lighting contrast", "lighting offset", "lighting min", "lighting max"].map(|name| root.real(name)),
         }
     }
 
@@ -83,10 +69,11 @@ impl CheapEmitterTag {
     /// 0x140DDB990): version 0 fades from 5 to 20 and spawns at a constant
     /// `spawn rate`; up to 1 takes lighting contrast 1, offset 0 and −11 to
     /// 11; up to 2 no rotation randomness and a scale modifier of 1.
-    pub fn upgraded(mut self) -> Self {
+    fn upgraded(mut self) -> Self {
         if self.version <= 0 {
             self.fade = [5.0, 20.0];
-            self.function = constant_function(self.spawn_rate).map(Arc::new);
+            // What tool's `c_function_definition_editor` makes of a constant.
+            self.function = clamped_function(FunctionType::Constant, self.spawn_rate);
         }
         if self.version <= 1 {
             self.lighting = [1.0, 0.0, -11.0, 11.0];
@@ -95,7 +82,6 @@ impl CheapEmitterTag {
             self.rotation_randomness = 0.0;
             self.scale_modifier = 1.0;
         }
-        self.version = self.version.max(3);
         self
     }
 
@@ -103,7 +89,7 @@ impl CheapEmitterTag {
     /// `names`.
     /// `type_offset` is what the game takes off the first type step (Halo
     /// 4's 128).
-    pub fn spawn_parameters(&self, names: &[String], type_offset: i32) -> [[f32; 4]; 5] {
+    fn spawn_parameters(&self, names: &[String], type_offset: i32) -> [[f32; 4]; 5] {
         let modifier = self.scale_modifier.clamp(0.0, 2.0) * 4.0 * 127.0 / 2.0;
         let inverse = |lifetime: f32| (if lifetime <= 0.0001 { 0.0001 } else { lifetime }).recip();
         let [directionality, speed, subframe] = [self.directionality, self.speed, self.subframe];
@@ -138,32 +124,23 @@ impl CheapEmitterTag {
     }
 }
 
-/// What tool's `c_function_definition_editor` makes of a constant: function
-/// type 1, clamped to `value` at both ends.
-pub fn constant_function(value: f32) -> Option<TagFunction> {
-    crate::math::function_definitions::clamped_function(
-        blam_tags::tag_function::FunctionType::Constant,
-        value,
-    )
-}
-
 /// `postprocess`'s distance fade: the scale and bias `calculate_LOD_scale`
 /// (the 360's 0x832B4E68) reads, whole at the nearer bound and nothing at
 /// the farther, whichever field holds which.
-pub fn distance_fade([start, end]: [f32; 2]) -> [f32; 2] {
+fn distance_fade([start, end]: [f32; 2]) -> [f32; 2] {
     let range = (end - start).abs();
     let scale = -1.0 / if range <= 0.001 { 0.001 } else { range };
     let farther = if start <= end { end } else { start };
     [scale, -farther * scale]
 }
 
-pub fn lod_scale([scale, bias]: [f32; 2], distance: f32) -> f32 {
+pub(super) fn lod_scale([scale, bias]: [f32; 2], distance: f32) -> f32 {
     (distance * scale + bias).clamp(0.0, 1.0)
 }
 
 /// `add_emitter`'s distance from the camera (MCC 0x1403E7E66..0x1403E7EB6):
 /// a Manhattan one.
-pub fn manhattan(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(super) fn manhattan(a: [f32; 3], b: [f32; 3]) -> f32 {
     (0..3).map(|axis| (a[axis] - b[axis]).abs()).sum()
 }
 
@@ -171,7 +148,7 @@ pub fn manhattan(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// threshold and its index step from the last found. The weight a found
 /// type adds is the one before it, found or not; with no weight at all,
 /// type 0 takes all of it.
-pub fn type_thresholds(
+fn type_thresholds(
     mut indices: [Option<usize>; 4],
     mut weights: [f32; 4],
     type_offset: i32,
@@ -207,7 +184,7 @@ pub fn type_thresholds(
 /// `setup_emitter_spawn_state` (the 360's 0x82DB3308, MCC sub_1403E8F80):
 /// the exposure, raised to `lighting min`, then held at `lighting max`, as
 /// `spawn_position.w`.
-pub fn packed_lighting([contrast, offset, low, high]: [f32; 4], intensity: f32) -> f32 {
+pub(super) fn packed_lighting([contrast, offset, low, high]: [f32; 4], intensity: f32) -> f32 {
     let mut exposure = intensity.log2() * contrast + offset;
     if exposure < low {
         exposure = low;
@@ -221,25 +198,25 @@ pub fn packed_lighting([contrast, offset, low, high]: [f32; 4], intensity: f32) 
 /// `PackSByte4` (`packed_vector.hlsl`), as MCC stores a particle's
 /// parameters: held to −128..127 and truncated, so a lighting of 128 or more
 /// is 127.
-pub fn pack_sbyte4(values: [f32; 4]) -> [i8; 4] {
+fn pack_sbyte4(values: [f32; 4]) -> [i8; 4] {
     values.map(|value| value.clamp(-128.0, 127.0) as i32 as i8)
 }
 
 /// `cheap_particles_render.hlsl`'s illumination of a packed lighting.
-pub fn illumination(lighting: i8) -> f32 {
+pub(super) fn illumination(lighting: i8) -> f32 {
     (f32::from(lighting) * (22.0 / 256.0) - 11.0).exp2()
 }
 
 /// `s_emitter::spawn`'s count: by the frame and the scale, rounded down
 /// after `roll`, `real_random_range(0, 1 − 1e-4)`.
-pub fn spawn_count(rate: f32, dt: f32, scale: f32, roll: f32) -> usize {
+pub(super) fn spawn_count(rate: f32, dt: f32, scale: f32, roll: f32) -> usize {
     (rate * dt * scale + roll).floor().max(0.0) as usize
 }
 
 /// `generate_random_texture_transform` (the 360's 0x82DB3190, MCC
 /// sub_1403E8810): a scale in ±[1, 2)/64 for each of u and v, and an
 /// offset, from the generator's draws in the game's order.
-pub fn texture_transform(random: &mut Random) -> [f32; 4] {
+fn texture_transform(random: &mut Random) -> [f32; 4] {
     let scale = |random: &mut Random| {
         let flip = (1 - 3 * (random.bits() & 1) as i32) as f32;
         (flip + random.next()) * 0.015625
@@ -253,7 +230,7 @@ pub fn texture_transform(random: &mut Random) -> [f32; 4] {
 /// position and velocity transforms, each rolled anew, but with `correlate
 /// position and velocity` the velocity's is the position's, so both read
 /// the same texel.
-pub fn spawn_transforms(random: &mut Random, correlate: bool) -> [[f32; 4]; 3] {
+pub(super) fn spawn_transforms(random: &mut Random, correlate: bool) -> [[f32; 4]; 3] {
     let random_transform = texture_transform(random);
     let position = texture_transform(random);
     let velocity = if correlate {
@@ -264,26 +241,10 @@ pub fn spawn_transforms(random: &mut Random, correlate: bool) -> [[f32; 4]; 3] {
     [random_transform, position, velocity]
 }
 
-/// `s_emitter::spawn`'s input to the spawn rate: the game time, or with an
-/// input variable the object's function of that name, `alpha` (440) the
-/// emitter's scale.
-pub fn spawn_input(
-    variable: &str,
-    values: Option<&FunctionValues>,
-    time: f32,
-    scale: f32,
-) -> f32 {
-    match variable {
-        "" => particle_game_time(true, time),
-        ALPHA => scale,
-        name => object_value(values, name),
-    }
-}
-
 /// `add_emitter`'s `randomly rotate emitter about up vector`: a new up of
 /// `forward` across a fresh random direction, every frame. Sic: not
 /// normalized after, in either build.
-pub fn turned_up(forward: [f32; 3], random: &mut Random) -> [f32; 3] {
+pub(super) fn turned_up(forward: [f32; 3], random: &mut Random) -> [f32; 3] {
     let turn = clamped_unit(std::array::from_fn(|_| random.range(-1.0, 1.0)));
     cross(forward, turn)
 }
@@ -292,7 +253,7 @@ pub fn turned_up(forward: [f32; 3], random: &mut Random) -> [f32; 3] {
 /// the packed `particle_parameters` (type, lighting, rotation and scale).
 /// MCC keeps velocity and the age's rate as halves, which changes little.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CheapParticle {
+pub(super) struct CheapParticle {
     pub position: [f32; 3],
     /// From 0 to 1 over its life; below 0 at rest, the sign the flag.
     pub age: f32,
@@ -301,8 +262,9 @@ pub struct CheapParticle {
     pub parameters: [i8; 4],
 }
 
-/// A `cheap_particle_emitter` as `postprocess` leaves it.
-#[derive(Debug)]
+/// A `cheap_particle_emitter` as `postprocess` leaves it. What it runs by is
+/// the world's one library, not its own ([`CheapLibrary::global`]).
+#[derive(Debug, Clone)]
 pub struct CheapEmitterDefinition {
     pub correlate: bool,
     pub position_local: bool,
@@ -311,81 +273,83 @@ pub struct CheapEmitterDefinition {
     pub rotate_up: bool,
     pub spawn_rate: Arc<TagFunction>,
     /// `spawnrate`'s `Input Variable` and `Range Variable`.
-    pub input: String,
-    pub range: String,
+    pub input: FunctionName,
+    pub range: FunctionName,
     /// `distance fade start` and `end`, as scale and bias.
     pub lod: [f32; 2],
     pub parameters: [[f32; 4]; 5],
     pub lighting: [f32; 4],
     pub position: Arc<CheapTexels>,
     pub velocity: Arc<CheapTexels>,
-    /// What it runs by: the global library ([`CheapLibrary::global`]), or
-    /// its own where no rasterizer globals name one.
-    pub library: Arc<CheapLibrary>,
 }
 
-impl CheapEmitterDefinition {
-    fn read(
-        reader: &TagLoader,
-        path: &str,
-        global: Option<&Arc<CheapLibrary>>,
-        libraries: &mut HashMap<String, Option<Arc<CheapLibrary>>>,
-        maps: &mut HashMap<String, Option<Arc<CheapTexels>>>,
-    ) -> Option<Self> {
-        let tag = reader.load(path, "cheap_particle_emitter", *b"cpem").ok()?;
+impl RuntimeTag for CheapEmitterDefinition {
+    type Params = ();
+    const LAYER: u8 = layer::EFFECT_PART;
+
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
         let root = tag.root();
         let emitter = CheapEmitterTag::read(root).upgraded();
-        let library_path = root
-            .read_tag_ref_path("global type library")
-            .filter(|path| !path.is_empty())?;
         // Its spawn parameters name types of the library it names, which
         // tool's postprocess numbers them by; the game runs them by the
         // global one, which every kit emitter names anyway.
-        let own = CheapLibrary::cached(reader, &library_path, libraries)?;
-        let library = global.cloned().unwrap_or_else(|| Arc::clone(&own));
-        let mut map = |field: &str, default: &str| {
-            let path = root
-                .read_tag_ref_path(field)
-                .filter(|path| !path.is_empty())
-                .unwrap_or_else(|| default.to_owned());
-            maps.entry(path.to_ascii_lowercase())
-                .or_insert_with(|| CheapTexels::read(reader, &path).map(Arc::new))
-                .clone()
+        let library = cx.runtime::<CheapLibrary>(root.reference("global type library").ok_or(TagLoadError::NoReference)?, &())?;
+        let map = |field: &str, default: &str| {
+            let default = TagReferenceAt { group: u32::from_be_bytes(*b"bitm"), name: default };
+            cx.runtime::<CheapTexels>(root.reference(field).unwrap_or(default), &())
         };
-        let (position, velocity) = (
-            map("position texture", DEFAULT_POSITION)?,
-            map("velocity texture", DEFAULT_VELOCITY)?,
-        );
-        let flagged = |wanted: &str| has_flag(root, "flags", wanted);
-        let spawnrate = root.descend("spawnrate");
-        let variable = |name: &str| {
-            spawnrate
-                .and_then(|holder| holder.read_string_id(name))
-                .unwrap_or_default()
-        };
-        Some(Self {
-            correlate: flagged(CORRELATE),
-            position_local: flagged(POSITION_LOCAL),
-            velocity_local: flagged(VELOCITY_LOCAL),
-            normalize: flagged(NORMALIZE),
-            rotate_up: flagged(ROTATE_UP),
-            spawn_rate: emitter.function.clone()?,
+        let spawn_rate = root.descend("spawnrate");
+        let variable = |name: &str| FunctionName::of(spawn_rate.map_or("", |holder| holder.string_id(name)));
+        Ok(Self {
+            correlate: root.has_flag("flags", "correlate position and velocity"),
+            position_local: root.has_flag("flags", "position texture in local space"),
+            velocity_local: root.has_flag("flags", "velocity texture in local space"),
+            normalize: root.has_flag("flags", "normalize velocity before scaling"),
+            rotate_up: root.has_flag("flags", "randomly rotate emitter about up vector"),
             input: variable("Input Variable"),
             range: variable("Range Variable"),
             lod: distance_fade(emitter.fade),
-            parameters: emitter.spawn_parameters(&own.names, own.type_offset),
+            parameters: emitter.spawn_parameters(&library.names, library.type_offset),
             lighting: emitter.lighting,
-            position,
-            velocity,
-            library,
+            position: map("position texture", DEFAULT_POSITION)?,
+            velocity: map("velocity texture", DEFAULT_VELOCITY)?,
+            spawn_rate: Arc::new(emitter.function.ok_or_else(|| TagLoadError::NotUsable {
+                file: format!("{}.cheap_particle_emitter", cx.key().name),
+                why: "its spawn rate holds no function".into(),
+            })?),
         })
     }
 
+    fn heap_bytes(&self) -> usize {
+        size_of::<TagFunction>()
+    }
+}
+
+impl CheapEmitterDefinition {
+    /// How many particles a step of `dt` makes: `s_emitter::spawn`
+    /// (the 360's 0x82DB2F68), by the spawn rate at its input and a roll for
+    /// its range. The input is the game time, or what the emitter names: a
+    /// function of its object, `alpha` the emitter's own scale. Without an
+    /// object (`functions` none) it is the time and the roll whatever is named
+    /// (MCC 0x1403839A0 reads names only off an object).
+    pub(super) fn spawns(&self, functions: Option<FunctionsAt<'_>>, scale: f32, time: f64, dt: f32, random: &mut Random) -> usize {
+        let value = |name: FunctionName| functions.filter(|_| !name.is_none()).map(|functions| functions.get(name).or_zero());
+        let input = if functions.is_some() && self.input == *ALPHA { Some(scale) } else { value(self.input) };
+        let input = input.unwrap_or_else(|| game_time_input(TimeWrap::Seconds7200, time));
+        // Rolled whether it is read or not.
+        let rolled = random.next();
+        let rate = self.spawn_rate.evaluate(input, value(self.range).unwrap_or(rolled));
+        spawn_count(rate, dt, scale, random.range(0.0, 1.0 - 1e-4))
+    }
+
     /// `cheap_particles_spawn.hlsl`'s `spawn_particle` at ring slot `index`,
-    /// for an emitter submitted as `at`, with the frame's random, position
-    /// and velocity transforms, `lighting` packed, and the shaders' `dt`.
-    pub fn spawn_particle(
+    /// for an emitter submitted as `at`, by the types and random numbers of
+    /// `library`, with the frame's random, position and velocity transforms,
+    /// `lighting` packed, and the shaders' `dt`.
+    pub(super) fn spawn_particle(
         &self,
+        library: &CheapLibrary,
         at: &CheapSubmission,
         transforms: &[[f32; 4]; 3],
         lighting: f32,
@@ -393,7 +357,6 @@ impl CheapEmitterDefinition {
         dt: f32,
     ) -> CheapParticle {
         let [placement, speeds, times, thresholds, steps] = self.parameters;
-        let library = &self.library;
         let (up, forward) = (at.up, at.forward);
         let left = cross(up, forward);
         // `mul(random, transform)`: rows up, left, forward and nothing.
@@ -464,168 +427,12 @@ impl CheapEmitterDefinition {
 
 /// Where an emitter is submitted this frame, as `add_emitter` keeps it.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CheapSubmission {
+pub(super) struct CheapSubmission {
     pub position: [f32; 3],
     pub forward: [f32; 3],
     pub up: [f32; 3],
     /// The effect's scale by the distance fade.
     pub scale: f32,
-}
-
-/// A cheap particle emitter at a marker of the object an effect is attached
-/// to.
-#[derive(Debug, Clone)]
-pub struct CheapEmitterAt {
-    pub object: u8,
-    pub node: usize,
-    pub position: [f32; 3],
-    pub forward: [f32; 3],
-    pub up: [f32; 3],
-    pub only_under: Option<(String, String)>,
-    pub scale_by: String,
-    pub secondary_by: String,
-    /// `A scales values` and `B scales values` take `type-specific scale`.
-    pub scaled: bool,
-    pub b_scaled: bool,
-    pub times: Arc<EffectTimes>,
-    pub event: usize,
-    pub definition: Arc<CheapEmitterDefinition>,
-    /// How it follows its node: `use parent position but world orientation`
-    /// keeps its forward and up still, as the particle systems' are, and on
-    /// a Reach object's own marker moves it by the node's origin alone.
-    pub follow: PartFollow,
-    /// The intensity `effects_submit_cheap_attachments` (the 360's
-    /// 0x82EA9570) passes: its effect lightprobe's `get_intensity`, which in
-    /// a level is its object's sample (REACH-FX-AUDIT); 1 with none. An
-    /// effect has a probe where an emitter `requires_lighting_sample`
-    /// (`s_effect_scrubber::build_flags` 0x83082A30); one that does not packs
-    /// the same lighting whatever the intensity.
+    /// What its particles are lit by.
     pub intensity: f32,
-    /// [`ParticleRules::cheap_needs_event_duration`](crate::effects::particles::ParticleRules).
-    pub needs_duration: bool,
-    /// On no object (Halo 4: a `structure_meta` flag's effect): the spawn's
-    /// function input is the render time and its range the roll, whatever
-    /// the emitter names (MCC 0x1403839A0 reads names only off an object).
-    pub objectless: bool,
 }
-
-/// The cheap particle emitters an object's attached effects run, one at each
-/// marker of a part's location.
-pub fn read_reach_cheap_emitters(
-    reader: &TagLoader,
-    object: &TagFile,
-    owner: u8,
-    markers: &[RenderModelPreviewMarker],
-    frame: impl Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize),
-) -> Vec<CheapEmitterAt> {
-    let mut emitters = Vec::new();
-    let (mut definitions, mut libraries, mut maps) =
-        (HashMap::new(), HashMap::new(), HashMap::new());
-    // Read with the first cheap part: an object without one reads no globals.
-    let mut global = None;
-    for_each_attached_part(reader, object, |part| {
-        if part.group != CHEAP_PARTICLE_EMITTER {
-            return;
-        }
-        let global = global
-            .get_or_insert_with(|| CheapLibrary::global(reader, &mut libraries))
-            .clone();
-        let definition = definitions
-            .entry(part.path.to_ascii_lowercase())
-            .or_insert_with(|| {
-                CheapEmitterDefinition::read(reader, &part.path, global.as_ref(), &mut libraries, &mut maps)
-                    .map(Arc::new)
-            })
-            .clone();
-        let Some(definition) = definition else {
-            return;
-        };
-        let (offset, yaw, pitch) = read_part_placement(part.part);
-        for marker in &part.effect.locations(markers, &part.marker, &frame) {
-            let (place, node) = frame(marker);
-            let (place, node, follow) = part.placed(place, node);
-            let place = part_frame(&place, offset, yaw, pitch);
-            emitters.push(CheapEmitterAt {
-                object: owner,
-                node,
-                position: place.position,
-                forward: place.axes[0],
-                up: place.axes[2],
-                only_under: marker.only_under.clone(),
-                scale_by: part.effect.scale_by.clone(),
-                secondary_by: part.effect.secondary_by.clone(),
-                scaled: part.scaled,
-                b_scaled: part.b_scaled,
-                times: Arc::clone(&part.times),
-                event: part.event,
-                definition: Arc::clone(&definition),
-                follow,
-                intensity: super::NO_PROBE_INTENSITY,
-                needs_duration: reader.rules().particles.cheap_needs_event_duration,
-                objectless: false,
-            });
-        }
-    });
-    emitters
-}
-
-impl CheapEmitterAt {
-    /// The functions it reads off its object: its effect's scales and its
-    /// spawn rate's inputs.
-    pub fn scale_names(&self) -> [&str; 4] {
-        [
-            &self.scale_by,
-            &self.secondary_by,
-            &self.definition.input,
-            &self.definition.range,
-        ]
-    }
-
-    pub fn library(&self) -> &Arc<CheapLibrary> {
-        &self.definition.library
-    }
-
-    /// `effects_submit_cheap_attachments` and `add_emitter` at `time`: none
-    /// unless its event is in its duration (one of no length never is) and
-    /// its effect is on, at `effect_scale` of `type-specific scale` by the
-    /// distance fade from `eye`, and none at no scale. Its up is turned in
-    /// `add_emitter` once it has room.
-    pub fn submission(
-        &self,
-        values: Option<&FunctionValues>,
-        bones: Option<&[[f32; 4]]>,
-        eye: [f32; 3],
-        time: f32,
-        onset: f32,
-    ) -> Option<CheapSubmission> {
-        self.times.age(self.event, time - onset)?;
-        if self.needs_duration
-            && !self
-                .times
-                .duration(self.event)
-                .is_some_and(|duration| duration > 0.0)
-        {
-            return None;
-        }
-        // `attachments_update` runs the effect while its function is on.
-        let effect_a = object_value(values, &self.scale_by);
-        if effect_a <= 0.0 {
-            return None;
-        }
-        let effect_b = object_value(values, &self.secondary_by);
-        let scale = (if self.scaled { effect_a } else { 1.0 })
-            * (if self.b_scaled { effect_b } else { 1.0 });
-        let posed = |direction| self.follow.pose(self.node, self.position, direction, bones);
-        let (position, forward) = posed(self.forward);
-        let (_, up) = posed(self.up);
-        let scale = scale * lod_scale(self.definition.lod, manhattan(position, eye));
-        (scale > 0.0).then_some(CheapSubmission {
-            position,
-            forward,
-            up,
-            scale,
-        })
-    }
-}
-
-attached!(CheapEmitterAt);

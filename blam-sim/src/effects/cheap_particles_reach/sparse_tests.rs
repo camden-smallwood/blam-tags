@@ -1,9 +1,12 @@
+use std::sync::Arc;
+
+use blam_tags::tag_function::FunctionType;
+
 use super::*;
-use crate::effects::cheap_particles_reach::{
-    CheapEmitterDefinition, CheapTexels, CheapTurbulence, CheapType,
-};
-use crate::effects::effects::{EffectTimes, EventTime};
-use blam_tags::BlobFunction;
+use crate::effects::cheap_particles_reach::{CheapTexels, CheapTurbulence, CheapType};
+use crate::effects::surroundings::GridSurroundings;
+use crate::math::function_definitions::clamped_function;
+use crate::objects::object_functions::names::FunctionName;
 
 const VIEW: ViewFrame = ViewFrame {
     eye: [1.0, 2.0, 3.0],
@@ -12,8 +15,11 @@ const VIEW: ViewFrame = ViewFrame {
     up: [0.0, 0.0, 1.0],
 };
 
+/// A floor no particle of these tests falls to.
+const DEEP: GridSurroundings = GridSurroundings { floor: -1.0e6 };
+
 fn library(halo4: bool) -> CheapLibrary {
-    let texels = CheapTexels {
+    let texels = Arc::new(CheapTexels {
         width: 2,
         height: 2,
         texels: vec![
@@ -22,7 +28,7 @@ fn library(halo4: bool) -> CheapLibrary {
             [0.75, 1.0, 0.25, 0.5],
             [1.0, 0.25, 0.5, 0.75],
         ],
-    };
+    });
     CheapLibrary {
         names: vec!["test".into()],
         types: vec![CheapType {
@@ -35,204 +41,195 @@ fn library(halo4: bool) -> CheapLibrary {
             ],
             texture: 3,
         }],
-        random: texels.clone(),
-        turbulence: vec![CheapTurbulence {
-            texels,
-            rates: [0.125, -0.75, 0.125, -0.21875],
-            centered: halo4,
-        }],
+        random: Arc::clone(&texels),
+        turbulence: vec![CheapTurbulence { texels, rates: [0.125, -0.75, 0.125, -0.21875], centered: halo4 }],
         render: None,
         turbulence_per_type: halo4,
         type_offset: if halo4 { 128 } else { 0 },
     }
 }
 
-fn emitter(library: Arc<CheapLibrary>) -> CheapEmitterAt {
-    let texels = Arc::new(library.random.clone());
-    CheapEmitterAt {
-        object: 0,
-        node: 0,
-        position: [3.0, -4.0, 2.0],
-        forward: [1.0, 0.0, 0.0],
-        up: [0.0, 0.0, 1.0],
-        only_under: None,
-        scale_by: String::new(),
-        secondary_by: String::new(),
-        scaled: false,
-        b_scaled: false,
-        times: Arc::new(EffectTimes {
-            events: vec![EventTime::of([0.0; 2], [4.0; 2])],
-            loop_start: 0,
-            parallel: true,
-            once: false,
-            offset: 0.0,
-            rolls: None,
-        }),
-        event: 0,
-        definition: Arc::new(CheapEmitterDefinition {
-            correlate: false,
-            position_local: true,
-            velocity_local: true,
-            normalize: false,
-            rotate_up: true,
-            spawn_rate: Arc::new(BlobFunction::new_constant(3104.0).into()),
-            input: String::new(),
-            range: String::new(),
-            lod: [0.0, 1.0],
-            parameters: [
-                [1.0, 0.25, 0.5, 63.0],
-                [0.25, 0.5, 1.0, 2.0],
-                [0.25, 0.5, 16.0, 4.0],
-                [0.0; 4],
-                [-(library.type_offset as f32), 0.0, 0.0, 0.0],
-            ],
-            lighting: [1.0, 0.0, -11.0, 11.0],
-            position: Arc::clone(&texels),
-            velocity: texels,
-            library,
-        }),
-        follow: Default::default(),
-        intensity: 1.0,
-        needs_duration: true,
-        objectless: false,
+fn emitter(library: &CheapLibrary) -> CheapEmitterDefinition {
+    CheapEmitterDefinition {
+        correlate: false,
+        position_local: true,
+        velocity_local: true,
+        normalize: false,
+        rotate_up: false,
+        spawn_rate: Arc::new(clamped_function(FunctionType::Constant, 1.0).expect("a constant")),
+        input: FunctionName::NONE,
+        range: FunctionName::NONE,
+        lod: [0.0, 1.0],
+        parameters: [
+            [1.0, 0.25, 0.5, 63.0],
+            [0.25, 0.5, 1.0, 2.0],
+            [0.25, 0.5, 16.0, 4.0],
+            [0.0; 4],
+            [-(library.type_offset as f32), 0.0, 0.0, 0.0],
+        ],
+        lighting: [1.0, 0.0, -11.0, 11.0],
+        position: Arc::clone(&library.random),
+        velocity: Arc::clone(&library.random),
     }
 }
 
-fn float_bits(value: f32) -> u32 {
-    if value.is_nan() { f32::NAN.to_bits() } else { value.to_bits() }
+const AT: CheapSubmission =
+    CheapSubmission { position: [3.0, -4.0, 2.0], forward: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], scale: 1.0, intensity: 1.0 };
+
+/// A field with its slots.
+fn field() -> CheapField {
+    CheapField { particles: vec![EMPTY; MOST_PARTICLES], ..CheapField::default() }
 }
 
-fn draw_slots(field: &CheapField) -> Vec<usize> {
-    let mut slots = Vec::new();
-    field.each_draw_particle(|index, _| slots.push(index));
-    slots
+fn put(field: &mut CheapField, slot: usize, particle: CheapParticle) {
+    field.particles[slot] = particle;
+    field.slots.write(slot, particle.age);
 }
 
-fn assert_same(dense: &CheapField, sparse: &CheapField, library: &CheapLibrary) {
-    assert_eq!(dense.clock, sparse.clock);
-    assert_eq!(dense.cursor, sparse.cursor);
-    assert_eq!(dense.phases.len(), sparse.phases.len());
-    for (a, b) in dense.phases.iter().zip(&sparse.phases) {
-        assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+fn bits(particle: &CheapParticle) -> ([u32; 3], u32, [u32; 3], u32, [i8; 4]) {
+    let float = |value: f32| if value.is_nan() { f32::NAN.to_bits() } else { value.to_bits() };
+    (particle.position.map(float), float(particle.age), particle.velocity.map(float), float(particle.delta_age), particle.parameters)
+}
+
+/// One update that looks at every slot, as the card's does, with the
+/// transforms the field worked out for the same step.
+fn update_all(particles: &mut [CheapParticle], transforms: &[[f32; 4]], library: &CheapLibrary, dt: f32) {
+    for (index, particle) in particles.iter_mut().enumerate() {
+        if particle.age.abs() < 1.0 {
+            update_particle(particle, index, library, transforms, &DEEP, dt.min(MOST_SHADER_STEP));
+        }
     }
-    assert_eq!(dense.random, sparse.random);
-    assert_eq!(dense.particles.len(), sparse.particles.len());
-    let particle_bits = |p: CheapParticle| {
-        (p.position.map(float_bits), float_bits(p.age), p.velocity.map(float_bits),
-         float_bits(p.delta_age), p.parameters)
-    };
-    for (index, (&dense, &sparse)) in dense.particles.iter().zip(&sparse.particles).enumerate() {
-        assert_eq!(particle_bits(dense), particle_bits(sparse), "ring slot {index}");
-    }
-    assert_eq!(draw_slots(dense), draw_slots(sparse));
-    let vertex_bits = |vertex: CheapVertex| {
-        (vertex.place.map(float_bits), vertex.texcoord.map(float_bits), vertex.color.map(float_bits))
-    };
-    assert!(dense.vertices(library, &VIEW).into_iter().map(vertex_bits)
-        .eq(sparse.vertices(library, &VIEW).into_iter().map(vertex_bits)));
 }
 
+fn assert_same(field: &CheapField, every: &[CheapParticle], library: &CheapLibrary) {
+    for (index, (one, other)) in field.particles.iter().zip(every).enumerate() {
+        assert_eq!(bits(one), bits(other), "ring slot {index}");
+    }
+    let drawn: Vec<usize> = every.iter().enumerate().filter(|(_, particle)| particle.age.is_nan() || particle.age.abs() <= 1.0).map(|(slot, _)| slot).collect();
+    assert_eq!(field.slots.draw.iter().collect::<Vec<_>>(), drawn);
+    let mut vertices = Vec::new();
+    field.vertices(library, &VIEW, &mut vertices);
+    assert_eq!(vertices.len(), drawn.len() * 6);
+}
+
+/// The slots looked at are the ones that live: ages at both bounds and those
+/// that are no number are drawn and never moved.
 #[test]
-fn sparse_age_tests_and_manual_edits_match_dense() {
+fn only_the_slots_that_live_are_looked_at() {
     let library = library(true);
-    let seed_field = || {
-        let mut field = CheapField::fresh(0);
-        for (slot, age, delta_age) in [
-            (0, 0.5, 1.0),
-            (1, -0.5, 1.0),
-            (63, 1.0, 5.0),
-            (64, -1.0, 5.0),
-            (65, f32::NAN, 5.0),
-            (4095, 0.25, f32::NAN),
-            (4096, 0.75, 1.0),
-            (4097, -0.75, 1.0),
-            (6000, f32::INFINITY, 5.0),
-            (MOST_PARTICLES - 1, -0.0, 1.0),
-        ] {
-            field.particles[slot] = CheapParticle {
-                position: [slot as f32, 0.0, 0.0],
-                age,
-                delta_age,
-                parameters: [i8::MIN, 1, 63, 0],
-                ..EMPTY
-            };
-        }
-        field
-    };
-    let mut dense = seed_field();
-    let mut sparse = seed_field().into_sparse();
-    assert_same(&dense, &sparse, &library);
-    for dt in [2.0, -0.125, f32::NAN] {
-        dense.update(&library, dt);
-        sparse.0.update(&library, dt);
-        assert_same(&dense, &sparse, &library);
-        assert_eq!(draw_slots(&sparse), [0, 1, 63, 64, 65, 4095, MOST_PARTICLES - 1]);
-        assert_eq!(sparse.vertices(&library, &VIEW).len(), 7 * 6);
-        assert_eq!(sparse.particles[0].age, 1.0);
-        assert_eq!(sparse.particles[1].age, -1.0);
-        assert!(sparse.particles[4095].age.is_nan());
+    let mut field = field();
+    let slots = [
+        (0, 0.5, 1.0),
+        (1, -0.5, 1.0),
+        (63, 1.0, 5.0),
+        (64, -1.0, 5.0),
+        (65, f32::NAN, 5.0),
+        (4095, 0.25, f32::NAN),
+        (4096, 0.75, 1.0),
+        (4097, -0.75, 1.0),
+        (6000, f32::INFINITY, 5.0),
+        (MOST_PARTICLES - 1, -0.0, 1.0),
+    ];
+    for (slot, age, delta_age) in slots {
+        let particle = CheapParticle { position: [slot as f32, 0.0, 0.0], age, delta_age, parameters: [i8::MIN, 1, 63, 0], ..EMPTY };
+        put(&mut field, slot, particle);
     }
+    let mut every = field.particles.clone();
+    assert_same(&field, &every, &library);
+    for dt in [2.0, -0.125, f32::NAN] {
+        field.update(&library, &DEEP, dt);
+        update_all(&mut every, &field.transforms, &library, dt);
+        assert_same(&field, &every, &library);
+        assert_eq!(field.slots.draw.iter().collect::<Vec<_>>(), [0, 1, 63, 64, 65, 4095, MOST_PARTICLES - 1]);
+        assert_eq!((field.particles[0].age, field.particles[1].age), (1.0, -1.0));
+        assert!(field.particles[4095].age.is_nan());
+    }
+}
 
-    let mut edited = sparse.into_dense();
-    edited.particles.swap(0, 4096);
-    edited.particles[0].age = 0.125;
-    edited.particles[64] = EMPTY;
-    dense.particles.clone_from(&edited.particles);
-    let mut sparse = edited.into_sparse();
-    dense.update(&library, 0.25);
-    sparse.0.update(&library, 0.25);
-    assert_same(&dense, &sparse, &library);
-    assert_eq!(draw_slots(&sparse), [0, 1, 63, 65, 4095, 4096, MOST_PARTICLES - 1]);
+/// The ring goes round and writes over whatever is there, what lived its time
+/// is gone from the picture, and a cleared field has nothing.
+#[test]
+fn the_ring_goes_round_and_what_is_dead_goes() {
+    const DT: f32 = 1.0 / 64.0;
+    const EACH: usize = 48;
+    for halo4 in [false, true] {
+        let library = library(halo4);
+        let emitter = emitter(&library);
+        let mut field = CheapField::default();
+        assert!(field.is_empty());
+        let mut random = Random(977);
+        for _ in 0..200 {
+            field.update(&library, &DEEP, DT);
+            field.spawn(&library, &emitter, &AT, EACH, DT, &mut random);
+            let every = field.particles.clone();
+            assert_same(&field, &every, &library);
+        }
+        assert_eq!(field.cursor, 200 * EACH % MOST_PARTICLES);
+        let (mut every, mut steps) = (field.particles.clone(), 0);
+        while !field.is_empty() {
+            field.update(&library, &DEEP, DT);
+            update_all(&mut every, &field.transforms, &library, DT);
+            assert_same(&field, &every, &library);
+            steps += 1;
+        }
+        // Each lives a 17th to a 20th of a second.
+        assert!((3..=5).contains(&steps), "{steps} steps");
+        field.spawn(&library, &emitter, &AT, 1, DT, &mut random);
+        assert!(!field.is_empty());
+        field.clear();
+        assert!(field.is_empty() && field.cursor == 0);
+    }
+}
 
-    let mut edited = sparse.into_dense();
-    edited.particles.push(edited.particles[0]);
-    dense.particles.clone_from(&edited.particles);
-    let mut sparse = edited.into_sparse();
-    dense.update(&library, 0.125);
-    sparse.0.update(&library, 0.125);
-    assert_same(&dense, &sparse, &library);
-    assert_eq!(draw_slots(&sparse).last(), Some(&MOST_PARTICLES));
+/// A particle that falls on the floor bounces, or rests on it and stays there,
+/// and one whose type has no `depth_range` falls through.
+#[test]
+fn a_particle_lands_on_the_floor() {
+    assert!(COLLISION_TEST.structure);
+    assert!(!COLLISION_TEST.media);
+    assert_eq!(COLLISION_TEST.objects, ObjectKinds::NONE, "the emitting object cannot catch its own particles");
+    let floor = GridSurroundings::default();
+    let falling = |range: f32, elasticity: f32| {
+        let mut library = library(true);
+        library.turbulence.clear();
+        library.types[0].rows[PHYSICS] = [0.0; 4];
+        library.types[0].rows[COLLISION] = [range, elasticity, 0.0, 0.0];
+        let mut field = field();
+        let particle = CheapParticle { position: [0.0, 0.0, 0.01], age: 0.01, velocity: [0.0, 0.0, -1.0], delta_age: 0.5, parameters: [i8::MIN, 0, 63, 0] };
+        put(&mut field, 0, particle);
+        for _ in 0..3 {
+            field.update(&library, &floor, 1.0 / 60.0);
+        }
+        field.particles[0]
+    };
+    let bounced = falling(1.0, 0.5);
+    assert!(bounced.velocity[2] > 0.0 && bounced.position[2] > 0.0 && bounced.age > 0.0, "{bounced:?}");
+    let rests = falling(1.0, 0.0);
+    assert!(rests.age < 0.0 && rests.position[2].abs() < 1e-5, "{rests:?}");
+    let through = falling(0.0, 0.5);
+    assert!(through.position[2] < 0.0 && through.velocity[2] == -1.0, "{through:?}");
 }
 
 #[test]
-fn sparse_advance_matches_dense_through_wrap_expiry_and_resets() {
-    for halo4 in [false, true] {
-        let library = Arc::new(library(halo4));
-        let emitters = [emitter(Arc::clone(&library))];
-        let start = || {
-            let mut field = CheapField::fresh(1);
-            field.clock = SimClock::starting_at(0.0, 1);
-            field.cursor = MOST_PARTICLES - 2;
-            field.particles[MOST_PARTICLES - 1] = CheapParticle {
-                age: 1.0,
-                parameters: [(-library.type_offset) as i8, 1, 63, 0],
-                ..EMPTY
-            };
-            field
-        };
-        let mut dense = start();
-        let mut sparse = start().into_sparse();
-        let (mut dense_onsets, mut sparse_onsets) = (EffectOnsets::default(), EffectOnsets::default());
-        let mut advance = |time, load, shown| {
-            let frame = SimFrame { bones: None, eye: VIEW.eye, time, load };
-            dense.advance(&emitters, &[shown], |_| None, &mut dense_onsets, frame);
-            sparse.advance(&emitters, &[shown], |_| None, &mut sparse_onsets, frame);
-            assert_same(&dense, &sparse, &library);
-            (sparse.cursor, draw_slots(&sparse).len())
-        };
-        let (first_cursor, first_live) = advance(1.0 / 64.0, 1, true);
-        assert!((46..=47).contains(&first_cursor));
-        assert_eq!(first_live, first_cursor + 2);
-        // Continue long enough to overwrite every slot, with varying view dt.
-        for step in 2..=180 {
-            let offset = if step % 2 == 0 { 0.25 } else { 0.0 };
-            advance((step as f32 + offset) / 64.0, 1, true);
-        }
-        let (cursor, live) = advance(3.0, 1, false);
-        assert!((400..first_cursor + 600).contains(&cursor), "second wrap");
-        assert_eq!(live, 0, "expired particles disappear after hiding the emitter");
-        assert!(advance(1.0, 1, true).1 > 0, "rewind and pre-roll");
-        assert_eq!(advance(1.0, 2, false), (0, 0), "a different load clears the field");
-        assert!(advance(1.03125, 2, true).1 > 0);
-    }
+fn an_oversized_submission_advances_the_shared_ring_only_by_its_remainder() {
+    let library = Arc::new(library(true));
+    let emitter = emitter(&library);
+    let mut world = super::super::CheapParticleWorld {
+        library: Some(Arc::clone(&library)),
+        ..Default::default()
+    };
+    let mut random = Random(39);
+    let mut vertices = Vec::new();
+    let view = super::super::View::default();
+    world.vertices(&view, &mut vertices);
+    assert!(vertices.is_empty());
+
+    world.field.spawn(&library, &emitter, &AT, MOST_PARTICLES * 2 + 3, 1.0 / 60.0, &mut random);
+    let next = CheapSubmission { position: [30.0, 40.0, 20.0], ..AT };
+    world.field.spawn(&library, &emitter, &next, 1, 1.0 / 60.0, &mut random);
+    assert_eq!(world.field.cursor, 4);
+    assert!(world.field.particles[3].position[0] > 20.0);
+    assert!(world.field.particles[4].position[0] < 10.0);
+    world.vertices(&view, &mut vertices);
+    assert_eq!(vertices.len(), MOST_PARTICLES * 6);
 }

@@ -1,49 +1,52 @@
-//! Halo 3's area screen effects: what an effect does to the whole picture while
-//! the camera is near it. `screen_effect_sample` folds all of them into one set
-//! of settings, which the final composite applies before the tone curve.
+//! Area screen effects: what an effect does to the whole picture while the
+//! camera is near it. `screen_effect_sample` folds all that live, and the
+//! scenario's global one, into one set of settings, the full-screen shaders to
+//! draw and, from Halo 4 on, a color grading lookup.
+//!
+//! What Halo 4 and Halo 2 Anniversary do of their own is in
+//! [`screen_effect_halo4`].
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use blam_tags::math::matrix_math::Rows;
-use blam_tags::math::matrix_math::rows4_scaling;
-use blam_tags::math::matrix_math::rows_product;
+use blam_tags::game::GameId;
+use blam_tags::math::matrix_math::{Rows, rows_product, rows4_scaling};
+use blam_tags::math::real_math::{dot, length, minus};
+use blam_tags::{TagFunction, TagLoadError, TagReferenceAt, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
 
-use blam_tags::{TagFile, TagFunction, TagStruct};
-
-use crate::tag_files::tag_fields::elements;
-use crate::tag_files::tag_fields::has_flag;
-use crate::tag_files::tag_fields::has_flag_labelled;
-use crate::math::function_definitions::tag_function_at;
-use crate::render::render_view::{PartFollow, PlacementTurn};
-use crate::render::render_view::ViewFrame;
-use crate::effects::effects::EffectOnsets;
-use crate::effects::effects::EffectTimes;
-use crate::effects::effects::for_each_attached_part;
-use crate::effects::effects::part_frame;
-use crate::effects::effects::read_part_placement;
-use crate::objects::object_functions::FunctionValues;
-use crate::models::render_model_markers::RenderModelPreviewMarker;
-use crate::tag_files::tag_loader::TagLoader;
-use crate::objects::object_markers::MarkerFrame;
+use crate::effects::effect_rules::ScreenStarts;
+use crate::effects::effect_world::{PartKey, WorldStep};
+use crate::effects::effects::definition::{EffectDefinition, EffectPartKind};
+use crate::effects::effects::placement::PlaceAt;
+use crate::effects::effects::started::{RunId, StartedEffect, StartedEffects};
+use crate::effects::effects::times::ONE_TICK;
+use crate::effects::screen_effect_halo4;
+use crate::game::game_rules::GameRules;
+use crate::math::function_definitions::{NamedFunction, tag_function_at};
+use crate::objects::object_attachments::Carried;
+use crate::objects::object_functions::names::{FunctionName, FunctionsAt};
+use crate::objects::object_placement::ObjectIndex;
+use crate::render::render_view::{View, view_frame_of};
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
 /// `build_saturation_matrix`'s weights.
-pub const LUMINANCE: [f32; 3] = [0.212_656, 0.715_158, 0.072_185_6];
+const LUMINANCE: [f32; 3] = [0.212_656, 0.715_158, 0.072_185_6];
 /// `set_hue_saturaton_and_color_filters`' `scale`.
-pub const CONTRAST_SCALE: f32 = 10.0;
+const CONTRAST_SCALE: f32 = 10.0;
 
-/// `render_postprocess_blur`'s `flt`s, as ODST has them.
-pub const BLUR_OFFSET: f32 = -0.5;
-pub const BLUR_FLOOR: f32 = 0.35;
-pub const BLUR_BLEND: f32 = 300.0;
+/// `render_postprocess_blur`'s factor, and the steps its blend constant has.
+const BLUR_BLEND: f32 = 300.0;
+const BLUR_STEPS: f32 = 255.0;
 /// `shader_count`'s limit in `s_screen_effect_shader_sample_result`.
-pub const MOST_SCREEN_SHADERS: usize = 8;
+const MOST_SCREEN_SHADERS: usize = 8;
 
 /// What `evaluate_falloff` gives a function for its range.
-pub const FALLOFF_RANGE: f32 = 0.5;
+const FALLOFF_RANGE: f32 = 0.5;
 /// `k_real_epsilon` (halo3.dll's `0.000099999997` in `screen_effect_sample`).
-pub const REAL_EPSILON: f32 = 1.0e-4;
+const REAL_EPSILON: f32 = 1.0e-4;
 
-pub type Matrix = Rows<4>;
+type Matrix = Rows<4>;
 
 /// `s_screen_effect_settings`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,6 +75,9 @@ pub struct Gen3ScreenSettings {
     pub fov: [f32; 2],
     /// ODST's `vision mode`.
     pub vision: f32,
+    /// Full-screen edge treatment and CHUD fade, where authored.
+    pub tron: f32,
+    pub hud_fade: f32,
     /// ODST's `motion suck`: on a definition its amount, and on what is sampled
     /// the way the view seems to have moved.
     pub suck: f32,
@@ -100,6 +106,8 @@ impl Default for Gen3ScreenSettings {
             blur: [0.0; 2],
             fov: [0.0; 2],
             vision: 0.0,
+            tron: 0.0,
+            hud_fade: 0.0,
             suck: 0.0,
             suck_toward: [0.0; 3],
         }
@@ -145,6 +153,8 @@ impl Gen3ScreenSettings {
             most(&mut self.fov[axis], other.fov[axis]);
         }
         most(&mut self.vision, other.vision);
+        most(&mut self.tron, other.tron);
+        most(&mut self.hud_fade, other.hud_fade);
         // Unlike all the rest, this one adds up.
         let length = toward.iter().map(|axis| axis * axis).sum::<f32>().sqrt();
         let unit = if length >= 0.0001 {
@@ -179,18 +189,14 @@ impl Gen3ScreenSettings {
         (self.suck_toward != [0.0; 3]).then_some(self.suck_toward)
     }
 
-    /// `c_player_view::render_postprocess_blur`: the blurred copy's spread by
-    /// axis, and how much of it covers the picture. None with neither blur on.
-    pub fn blur(&self) -> Option<([f32; 2], f32)> {
+    /// `c_player_view::render_postprocess_blur`: how much of the blurred copy
+    /// covers the picture, `min(300 · blur, 255)` in whole steps of 1/255. None
+    /// with neither blur on. The kernel is fixed: ODST works out a spread from
+    /// both blurs and then never reads it (0x1408CBD40).
+    pub fn blur(&self) -> Option<f32> {
         let [horizontal, vertical] = self.blur;
-        if horizontal <= 0.0 && vertical <= 0.0 {
-            return None;
-        }
-        let spread = self.blur.map(|blur| (blur + BLUR_OFFSET).max(BLUR_FLOOR));
-        Some((
-            spread,
-            (horizontal.max(vertical) * BLUR_BLEND / 255.0).clamp(0.0, 1.0),
-        ))
+        let steps = (horizontal.max(vertical) * BLUR_BLEND).min(BLUR_STEPS).floor();
+        (steps > 0.0).then(|| steps / BLUR_STEPS)
     }
 
     /// How much wider the view is than the preview's lens, by
@@ -206,7 +212,7 @@ impl Gen3ScreenSettings {
     }
 
     /// `set_hue_saturaton_and_color_filters`, for a color on the left of it.
-    pub fn color_matrix(&self) -> Matrix {
+    pub fn color_matrix(&self) -> Rows<4> {
         if (Self { color_replace: [0.0; 3], ..*self }) == Self::default() {
             return identity();
         }
@@ -255,49 +261,12 @@ impl Gen3ScreenSettings {
     }
 }
 
-/// Halo 4's `s_single_screen_effect_definition` camera settings (its +108,
-/// what `screen_effect_sample` hands `accumulate_settings`, MCC
-/// halo4_tag_test 0x1403BCC70): Reach's terms, its `motion suck` the sum of
-/// `motion suck` and `bloom buffer motion suck` (0x1403BCC70 adds both
-/// along the way to the effect). Its `fov in` / `fov out` are the update
-/// thread's (0x1403BE440), not this sample's, so they stay 0. The grading
-/// lookup is sampled separately; `tron` has no field here.
-pub fn read_h4_screen_settings(element: TagStruct<'_>) -> Gen3ScreenSettings {
-    let real = |name: &str| element.read_real(name).unwrap_or(0.0);
-    let color = |name: &str| {
-        let color = element.read_rgb(name);
-        [color.red, color.green, color.blue]
-    };
-    Gen3ScreenSettings {
-        exposure_boost: real("exposure boost"),
-        exposure_deboost: real("exposure deboost"),
-        hue_left: real("hue left"),
-        hue_right: real("hue right"),
-        saturate: real("saturation"),
-        desaturate: real("desaturation"),
-        contrast_enhance: real("contrast enhance"),
-        gamma_enhance: real("gamma enhance"),
-        gamma_reduce: real("gamma reduce"),
-        bright_noise: real("bright noise"),
-        dark_noise: real("dark noise"),
-        color_filter: color("color filter"),
-        color_floor: color("color floor"),
-        color_replace: color("color replace"),
-        color_replace_strength: real("color replace strength"),
-        blur: [real("horizontal blur"), real("vertical blur")],
-        fov: [0.0; 2],
-        vision: real("vision mode"),
-        suck: real("motion suck") + real("bloom buffer motion suck"),
-        suck_toward: [0.0; 3],
-    }
-}
-
-pub fn identity() -> Matrix {
+fn identity() -> Matrix {
     rows4_scaling([1.0; 3])
 }
 
 /// `build_saturation_matrix`.
-pub fn saturation_matrix(saturation: f32) -> Matrix {
+fn saturation_matrix(saturation: f32) -> Matrix {
     let rest = 1.0 - saturation;
     let [red, green, blue] = LUMINANCE.map(|weight| rest * weight);
     [
@@ -308,7 +277,7 @@ pub fn saturation_matrix(saturation: f32) -> Matrix {
     ]
 }
 
-pub fn x_rotation(sin: f32, cos: f32) -> Matrix {
+fn x_rotation(sin: f32, cos: f32) -> Matrix {
     [
         [1.0, 0.0, 0.0, 0.0],
         [0.0, cos, sin, 0.0],
@@ -317,7 +286,7 @@ pub fn x_rotation(sin: f32, cos: f32) -> Matrix {
     ]
 }
 
-pub fn y_rotation(sin: f32, cos: f32) -> Matrix {
+fn y_rotation(sin: f32, cos: f32) -> Matrix {
     [
         [cos, 0.0, -sin, 0.0],
         [0.0, 1.0, 0.0, 0.0],
@@ -326,7 +295,7 @@ pub fn y_rotation(sin: f32, cos: f32) -> Matrix {
     ]
 }
 
-pub fn z_rotation(sin: f32, cos: f32) -> Matrix {
+fn z_rotation(sin: f32, cos: f32) -> Matrix {
     [
         [cos, sin, 0.0, 0.0],
         [-sin, cos, 0.0, 0.0],
@@ -335,7 +304,7 @@ pub fn z_rotation(sin: f32, cos: f32) -> Matrix {
     ]
 }
 
-pub fn z_shear(x: f32, y: f32) -> Matrix {
+fn z_shear(x: f32, y: f32) -> Matrix {
     [
         [1.0, 0.0, x, 0.0],
         [0.0, 1.0, y, 0.0],
@@ -345,7 +314,7 @@ pub fn z_shear(x: f32, y: f32) -> Matrix {
 }
 
 /// `build_hue_matrix`: a turn about the grey axis that keeps luminance.
-pub fn hue_matrix(hue: f32) -> Matrix {
+fn hue_matrix(hue: f32) -> Matrix {
     let root = 2f32.sqrt().recip();
     let (y_sin, y_cos) = (-(3f32.sqrt().recip()), 2f32.sqrt() / 3f32.sqrt());
     let tilted = rows_product(x_rotation(root, root), y_rotation(y_sin, y_cos));
@@ -358,41 +327,6 @@ pub fn hue_matrix(hue: f32) -> Matrix {
     result = rows_product(result, z_shear(-shear_x, -shear_y));
     result = rows_product(result, y_rotation(-y_sin, y_cos));
     rows_product(result, x_rotation(-root, root))
-}
-
-/// `s_single_screen_effect_definition`.
-#[derive(Debug, Clone)]
-pub struct Gen3ScreenDefinition {
-    pub settings: Gen3ScreenSettings,
-    pub radius: f32,
-    /// ODST's. `postprocess` has it follow the last when they play in turn.
-    pub delay: f32,
-    /// Reach's `screen_effect_is_visible` waits past even a delay of 0.
-    pub strict_delay: bool,
-    pub lifetime: f32,
-    pub outside_radius: bool,
-    /// ODST's `disable camera falloffs`: neither distance nor angle counts.
-    pub no_camera_falloffs: bool,
-    pub distance_falloff: Option<TagFunction>,
-    pub time_falloff: Option<TagFunction>,
-    pub angle_falloff: Option<TagFunction>,
-    pub object_falloff: Option<Gen3ObjectFalloff>,
-    /// Its tag was last saved before `object falloff` existed.
-    pub predates_object_falloff: bool,
-    /// ODST's `shader effect`, with its `render layer` and `sort order`.
-    pub shader: Option<Gen3ScreenShaderRef>,
-}
-
-/// A definition's `shader effect`, as each frame's [`Gen3ScreenShader`] takes
-/// it: the path, shared with it, its `render layer` and `sort order`, and the
-/// preview material it draws with, which [`add_screen_shader_materials`]
-/// records, so a frame never looks the material up by path.
-#[derive(Debug, Clone)]
-pub struct Gen3ScreenShaderRef {
-    pub path: Arc<str>,
-    pub layer: ScreenLayer,
-    pub order: i32,
-    pub material: Option<usize>,
 }
 
 /// `render layer`: where `render_screen_shaders` draws a `shader_screen`.
@@ -410,787 +344,976 @@ pub enum ScreenLayer {
 }
 
 impl ScreenLayer {
-    pub fn read(root: TagStruct<'_>) -> Self {
-        match root.read_enum_option("render layer").as_deref() {
-            Some("post-UI") => Self::PostUi,
-            Some("pre-transparents") => Self::PreTransparents,
+    fn read(root: TagStruct<'_>) -> Self {
+        match &*root.option("render layer") {
+            "post-UI" => Self::PostUi,
+            "pre-transparents" => Self::PreTransparents,
             _ => Self::PreUi,
         }
     }
 }
 
-/// A `shader_screen` to draw this frame, at this much of its effect.
+/// An element's `shader effect`: a `shader_screen` with its `render layer` and
+/// `sort order`. Halo 4's is a `material`, which has neither.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreenShaderRef {
+    pub shader: TagReference,
+    pub layer: ScreenLayer,
+    pub order: i32,
+}
+
+/// A full-screen shader to draw this frame, at this much of its effect.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gen3ScreenShader {
-    pub path: Arc<str>,
-    /// The preview material it draws with ([`add_screen_shader_materials`]).
-    pub material: Option<usize>,
+    pub shader: TagReference,
     pub alpha: f32,
     pub layer: ScreenLayer,
     pub order: i32,
 }
 
-impl Gen3ScreenShader {
-    /// Drawn at the end of the frame. Nothing the preview loads uses Reach's
-    /// pre-transparents layer (only night vision and the sniper's zoom, from
-    /// a unit's or weapon's `screen effects`), so it has no pass of its own
-    /// and is left out rather than drawn over everything.
-    pub fn at_frame_end(&self) -> bool {
-        self.layer != ScreenLayer::PreTransparents
-    }
-}
-
 /// `s_screen_effect_shader_sample_result::accumulate_settings`: ahead of the
-/// first that sorts at or past it, and no more than the game keeps.
-pub fn insert_shader(shaders: &mut Vec<Gen3ScreenShader>, shader: Gen3ScreenShader) {
+/// first that sorts at or past it, and no more than the game keeps. One that
+/// two effects ask for is there twice.
+fn insert_shader(shaders: &mut Vec<Gen3ScreenShader>, shader: &ScreenShaderRef, alpha: f32) {
     if shaders.len() >= MOST_SCREEN_SHADERS {
         return;
     }
-    let before = shaders
-        .iter()
-        .position(|known| (known.layer, known.order) >= (shader.layer, shader.order));
-    shaders.insert(before.unwrap_or(shaders.len()), shader);
+    let before = shaders.iter().position(|known| (known.layer, known.order) >= (shader.layer, shader.order));
+    let ScreenShaderRef { shader, layer, order } = shader.clone();
+    shaders.insert(before.unwrap_or(shaders.len()), Gen3ScreenShader { shader, alpha, layer, order });
 }
 
-/// ODST's `screen_effect_scalar_object_function_struct`.
+/// `flags`' options by their labels, the later name first. An older game may
+/// lack one, or call it by the older name.
+const DEBUG_DISABLE: &[&str] = &["debug disable"];
+const OUTSIDE_RADIUS: &[&str] = &["allow effect outside radius"];
+const UNATTACHED: &[&str] = &["unattached"];
+const FIRST_PERSON: &[&str] = &["first person", "first person only"];
+const THIRD_PERSON: &[&str] = &["third person", "third person only"];
+const NO_CAMERA_FALLOFFS: &[&str] = &["disable camera falloffs", "cinematic"];
+const ONLY_ATTACHED_OBJECT: &[&str] = &["only affects attached object"];
+const PRECISELY_ONE: &str = "draw precisely one";
+const INSTANT: &[&str] = &["instant duration"];
+/// `global flags`' options.
+const IN_TURN: &[&str] = &["play sequentially - ignore delay settings"];
+const ONE_PER_OBJECT: &[&str] = &["force max one per object"];
+
+/// Whether `field` has an option of one of these names, and set.
+fn flagged(holder: TagStruct<'_>, field: &str, labels: &[&str]) -> bool {
+    let Some(field) = holder.field(field) else { return false };
+    labels.iter().any(|label| field.flag(label).is_some_and(|flag| flag.is_set()))
+}
+
+pub(super) fn owned(at: TagReferenceAt<'_>) -> TagReference {
+    TagReference { group: Some(at.group), path: at.name.to_owned() }
+}
+
+/// An `area_screen_effect` as `postprocess` leaves it.
 #[derive(Debug, Clone)]
-pub struct Gen3ObjectFalloff {
-    pub input: String,
-    pub range: String,
-    pub mapping: TagFunction,
+pub struct ScreenEffectDefinition {
+    pub tag: TagReference,
+    /// All its elements, but in Halo 4 and Halo 2 Anniversary only those that
+    /// do something to the picture.
+    pub effects: Vec<ScreenEffectElement>,
+    /// `force max one per object`.
+    pub(crate) one_per_object: bool,
 }
 
-impl Gen3ScreenDefinition {
-    /// `screen_effect_is_active`, for a viewer of what it hangs on.
-    /// Reach's (`is_visible`, the 360's 0x83033AB0) is strict on the delay
-    /// with no exception for none.
-    pub fn active(&self, age: f32) -> bool {
-        let begun = (self.delay == 0.0 && !self.strict_delay) || age > self.delay;
-        self.lifetime <= 0.0 || (begun && age <= self.delay + self.lifetime)
+/// `s_single_screen_effect_definition`.
+#[derive(Debug, Clone)]
+pub struct ScreenEffectElement {
+    pub settings: Gen3ScreenSettings,
+    /// `color grading look-up-texture`, Halo 4 and Halo 2 Anniversary.
+    pub grading: Option<TagReference>,
+    /// `maximum distance`.
+    pub radius: f32,
+    /// Its own, or the end of the element before where they play in turn.
+    pub delay: f32,
+    /// From Reach on `is_visible` waits past even a delay of 0.
+    pub strict_delay: bool,
+    /// 0: as long as what made it runs.
+    pub lifetime: f32,
+    /// `instant duration`: its lifetime is one tick.
+    pub instant: bool,
+    pub debug_disable: bool,
+    pub outside_radius: bool,
+    /// `disable camera falloffs`: neither distance nor angle counts.
+    pub no_camera_falloffs: bool,
+    pub unattached: bool,
+    pub first_person: bool,
+    pub third_person: bool,
+    pub only_attached_object: bool,
+    /// One like it shows once in a picture, however many live.
+    pub precisely_one: bool,
+    pub distance_falloff: Option<TagFunction>,
+    pub time_falloff: Option<TagFunction>,
+    pub angle_falloff: Option<TagFunction>,
+    /// Without an object this factor is not evaluated.
+    pub object_falloff: Option<NamedFunction>,
+    /// The tag was last saved before `object falloff` existed.
+    pub predates_object_falloff: bool,
+    pub shader: Option<ScreenShaderRef>,
+}
+
+impl RuntimeTag for ScreenEffectDefinition {
+    type Params = ();
+    const LAYER: u8 = layer::EFFECT_PART;
+
+    /// `s_area_screen_effect_definition::postprocess`: played in turn, each
+    /// starts as the last ends, whatever its own `delay` says.
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        let root = tag.root();
+        let in_turn = flagged(root, "global flags", IN_TURN);
+        let halo4 = screen_effect_halo4::is_its(cx.game());
+        let mut start = 0.0;
+        let mut effects = Vec::new();
+        for element in root.elements("screen effects") {
+            let delay = if in_turn { start } else { element.real("delay") };
+            start += if halo4 { element.real("lifetime").max(0.0) } else { element.real("lifetime") };
+            if !halo4 || screen_effect_halo4::renders(element) {
+                effects.push(ScreenEffectElement::read(cx, element, delay, halo4));
+            }
+        }
+        Ok(Self {
+            tag: TagReference { group: Some(cx.key().group), path: cx.key().name.to_string() },
+            effects,
+            one_per_object: flagged(root, "global flags", ONE_PER_OBJECT),
+        })
     }
 
-    /// `evaluate_falloff`.
-    pub fn falloff(
-        &self,
-        distance: f32,
-        angle: f32,
-        time: f32,
-        values: Option<&FunctionValues>,
-    ) -> f32 {
-        if !self.outside_radius && !self.no_camera_falloffs && distance > self.radius {
+    fn heap_bytes(&self) -> usize {
+        self.effects.capacity() * size_of::<ScreenEffectElement>()
+    }
+}
+
+impl ScreenEffectDefinition {
+    /// How long after it is made one shows anything at most, in seconds;
+    /// infinite where an element has no lifetime.
+    fn longest(&self) -> f64 {
+        let ends = self.effects.iter().map(|element| if element.life() > 0.0 { element.delay + element.life() } else { f32::INFINITY });
+        f64::from(ends.fold(0.0, f32::max))
+    }
+}
+
+impl ScreenEffectElement {
+    fn read(cx: &BuildContext<'_>, element: TagStruct<'_>, delay: f32, halo4: bool) -> Self {
+        let set = |labels: &[&str]| flagged(element, "flags", labels);
+        let falloff = |name: &str| tag_function_at(&element.descend(name)?, "Mapping");
+        let least = |value: f32, least: f32| if halo4 { value.max(least) } else { value };
+        Self {
+            settings: read_settings(element, halo4),
+            grading: if halo4 { screen_effect_halo4::read_grading(cx, element) } else { None },
+            // Halo 4's element postprocess has floors (0x1403BC540).
+            radius: least(element.real("maximum distance"), REAL_EPSILON),
+            delay: least(delay, 0.0),
+            strict_delay: halo4 || cx.rules().effects.screen_terms,
+            lifetime: least(element.real("lifetime"), 0.0),
+            instant: set(INSTANT),
+            debug_disable: set(DEBUG_DISABLE),
+            outside_radius: set(OUTSIDE_RADIUS),
+            no_camera_falloffs: set(NO_CAMERA_FALLOFFS),
+            unattached: set(UNATTACHED),
+            first_person: set(FIRST_PERSON),
+            third_person: set(THIRD_PERSON),
+            only_attached_object: set(ONLY_ATTACHED_OBJECT),
+            precisely_one: element.field("flags").is_some_and(|flags| {
+                // The layout appends editorial text to this option in some games.
+                flags.flag_names().any(|(_, name)| name.starts_with(PRECISELY_ONE))
+            }),
+            distance_falloff: falloff("distance falloff"),
+            time_falloff: falloff("time falloff"),
+            angle_falloff: falloff("angle falloff"),
+            object_falloff: NamedFunction::read(element, "object falloff"),
+            predates_object_falloff: element.descend("object falloff").is_none(),
+            shader: read_shader(cx, element),
+        }
+    }
+
+    /// The lifetime its tests take: a tick for `instant duration`.
+    fn life(&self) -> f32 {
+        if self.instant { ONE_TICK } else { self.lifetime }
+    }
+
+    /// `screen_effect_is_active` at `age`. From Reach on (`is_visible`, the
+    /// 360's 0x83033AB0, Halo 4 0x1403BD4B0) it is strict on the delay, with no
+    /// exception for none.
+    fn active(&self, age: f32) -> bool {
+        let life = self.life();
+        let begun = (self.delay == 0.0 && !self.strict_delay) || age > self.delay;
+        life <= 0.0 || (begun && age <= self.delay + life)
+    }
+
+    /// The camera's share of `evaluate_falloff` (Halo 4 0x1403BD2D0), for one
+    /// `distance` off that looks `angle` past it.
+    fn camera_falloff(&self, distance: f32, angle: f32) -> f32 {
+        if self.no_camera_falloffs {
+            return 1.0;
+        }
+        if !self.outside_radius && distance > self.radius {
             return 0.0;
         }
         let at = |function: &Option<TagFunction>, input: f32| {
-            function.as_ref().map_or(1.0, |function| {
-                function.evaluate(input.clamp(0.0, 1.0), FALLOFF_RANGE)
-            })
+            function.as_ref().map_or(1.0, |function| function.evaluate(input.clamp(0.0, 1.0), FALLOFF_RANGE))
         };
-        // `evaluate_falloff` (inlined in halo3.dll's `screen_effect_sample`,
-        // 0x1801C64E8; Ares `screen_effect.cpp:329-335`): with a lifetime
-        // over `k_real_epsilon` the time input is its share of it, clamped;
-        // without one it is the raw age in seconds, which the time falloff
-        // reads unclamped (a periodic one, 040's lightning, keeps cycling).
-        let timed = self.lifetime > REAL_EPSILON;
-        let time_input = if timed {
-            (time - self.delay) / self.lifetime
-        } else {
-            time
-        };
-        let time_falloff = if timed {
-            at(&self.time_falloff, time_input)
-        } else {
-            self.time_falloff.as_ref().map_or(1.0, |function| function.evaluate(time_input, FALLOFF_RANGE))
-        };
-        let camera = if self.no_camera_falloffs {
-            1.0
-        } else {
-            at(
-                &self.distance_falloff,
-                distance / self.radius.max(f32::EPSILON),
-            ) * at(&self.angle_falloff, angle / std::f32::consts::PI)
-        };
-        let object = self.object_falloff.as_ref().map_or(1.0, |falloff| {
-            let read = |name: &str| {
-                values
-                    .and_then(|values| values.get(name))
-                    .copied()
-                    .unwrap_or(0.0)
-            };
-            // With no input named, it reads how far through its life it is.
-            let input = if falloff.input.is_empty() {
-                time_input
-            } else {
-                read(&falloff.input)
-            };
-            let range = if falloff.range.is_empty() {
-                FALLOFF_RANGE
-            } else {
-                read(&falloff.range)
-            };
-            falloff.mapping.evaluate(input.clamp(0.0, 1.0), range)
-        });
-        camera * time_falloff * object
+        at(&self.distance_falloff, distance / self.radius.max(f32::EPSILON)) * at(&self.angle_falloff, angle / std::f32::consts::PI)
+    }
+
+    /// The rest of `evaluate_falloff`, at `age`. `object`: the functions of the
+    /// object it is on; on none there is no object factor.
+    fn falloff(&self, age: f32, object: Option<FunctionsAt<'_>>) -> f32 {
+        // Inlined in halo3.dll's `screen_effect_sample`, 0x1801C64E8 (Ares
+        // `screen_effect.cpp:329-335`): with a lifetime over `k_real_epsilon`
+        // the time input is its share of it, clamped; without one it is the raw
+        // age in seconds, which the time falloff reads unclamped (a periodic
+        // one, 040's lightning, keeps cycling).
+        let life = self.life();
+        let time = if life > REAL_EPSILON { ((age - self.delay) / life).clamp(0.0, 1.0) } else { age };
+        let falloff = self.time_falloff.as_ref().map_or(1.0, |function| function.evaluate(time, FALLOFF_RANGE));
+        let (Some(mapping), Some(object)) = (&self.object_falloff, object) else { return falloff };
+        let named = |name: FunctionName| (!name.is_none()).then(|| object.get(name).or_zero());
+        let input = named(mapping.input).unwrap_or(time).clamp(0.0, 1.0);
+        falloff * mapping.function.evaluate(input, named(mapping.range).unwrap_or(FALLOFF_RANGE))
+    }
+
+    /// Whether it still looks different after `age` as time passes and nothing
+    /// else does.
+    fn changes(&self, age: f32) -> bool {
+        let life = self.life();
+        if life > 0.0 {
+            return age <= self.delay + life;
+        }
+        self.time_falloff.as_ref().is_some_and(|function| !function.is_constant()) || self.object_falloff.as_ref().is_some_and(|mapping| !mapping.function.is_constant())
     }
 }
 
-/// `flags`' `unattached`, which Halo 3 lacks.
-pub const UNATTACHED: [&str; 1] = ["unattached"];
-/// `flags`' `first person`, Halo 3's `first person only`.
-pub const FIRST_PERSON: [&str; 2] = ["first person", "first person only"];
-/// `flags`' `third person`, Halo 3's `third person only`.
-pub const THIRD_PERSON: [&str; 2] = ["third person", "third person only"];
-/// `flags`' `disable camera falloffs`, which older layouts call `cinematic`.
-pub const NO_CAMERA_FALLOFFS: [&str; 2] = ["disable camera falloffs", "cinematic"];
-
-/// Whether an effect shows to a third person viewing what it hangs on: any
-/// of the three narrows it to those it names. `flagged` answers for an
-/// option under any of its labels.
-pub fn shows_in_third_person(flagged: impl Fn(&[&str]) -> bool) -> bool {
-    !(flagged(&UNATTACHED) || flagged(&FIRST_PERSON) || flagged(&THIRD_PERSON))
-        || flagged(&THIRD_PERSON)
+/// What it does at full strength. `fov in` and `fov out` are the update
+/// thread's in Halo 4 (0x1403BE440), which the camera of a preview does not
+/// follow; its `motion suck` is the sum of two (0x1403BCC70).
+fn read_settings(element: TagStruct<'_>, halo4: bool) -> Gen3ScreenSettings {
+    let real = |name: &str| element.real(name);
+    Gen3ScreenSettings {
+        exposure_boost: real("exposure boost"),
+        exposure_deboost: real("exposure deboost"),
+        hue_left: real("hue left"),
+        hue_right: real("hue right"),
+        saturate: real("saturation"),
+        desaturate: real("desaturation"),
+        contrast_enhance: real("contrast enhance"),
+        gamma_enhance: real("gamma enhance"),
+        gamma_reduce: real("gamma reduce"),
+        bright_noise: real("bright noise"),
+        dark_noise: real("dark noise"),
+        color_filter: element.rgb("color filter"),
+        color_floor: element.rgb("color floor"),
+        color_replace: element.rgb("color replace"),
+        color_replace_strength: real("color replace strength"),
+        blur: [real("horizontal blur"), real("vertical blur")],
+        fov: if halo4 { [0.0; 2] } else { [real("fov in"), real("fov out")] },
+        vision: real("vision mode"),
+        tron: real("tron"),
+        hud_fade: real("hud fade"),
+        suck: real("motion suck") + real("bloom buffer motion suck"),
+        suck_toward: [0.0; 3],
+    }
 }
 
-/// Reach's `is_visible` (the 360's 0x83033AB0) for a viewer who is nobody's
-/// unit: `render_object_is_third_person` (0x82752FC0) and its first person
-/// twin hold only for the viewer's own unit, so an effect naming a person
-/// shows only if it also names `unattached`.
-pub fn shows_to_no_unit(flagged: impl Fn(&[&str]) -> bool) -> bool {
-    !(flagged(&UNATTACHED) || flagged(&FIRST_PERSON) || flagged(&THIRD_PERSON))
-        || flagged(&UNATTACHED)
-}
-
-pub fn read_screen_shader(
-    reader: &TagLoader,
-    element: TagStruct<'_>,
-) -> Option<Gen3ScreenShaderRef> {
-    let path = element
-        .read_tag_ref_path("shader effect")
-        .filter(|path| !path.is_empty())?;
-    let tag = reader.load(&path, "shader_screen", *b"rmss").ok()?;
+fn read_shader(cx: &BuildContext<'_>, element: TagStruct<'_>) -> Option<ScreenShaderRef> {
+    let at = element.reference("shader effect")?;
+    if at.group != u32::from_be_bytes(*b"rmss") {
+        return cx.exists(at).then(|| ScreenShaderRef { shader: owned(at), layer: ScreenLayer::PreUi, order: 0 });
+    }
+    let tag = cx.noted(cx.tag(at))?;
     let root = tag.root();
-    let layer = ScreenLayer::read(root);
-    let order = i32::try_from(root.read_int_any("sort order").unwrap_or(0)).unwrap_or(0);
-    Some(Gen3ScreenShaderRef {
-        path: path.into(),
-        layer,
-        order,
-        material: None,
-    })
+    let order = i32::try_from(root.int("sort order")).unwrap_or(0);
+    Some(ScreenShaderRef { shader: owned(at), layer: ScreenLayer::read(root), order })
 }
 
-pub fn read_definition(
-    reader: &TagLoader,
-    element: TagStruct<'_>,
-    delay: f32,
-    global: bool,
-) -> Option<Gen3ScreenDefinition> {
-    let flagged = |labels: &[&str]| has_flag_labelled(element, "flags", labels);
-    let reach = reader.rules().screen_effect_terms;
-    // The preview's camera is a third person's, on nothing.
-    let shows = if reach {
-        shows_to_no_unit(flagged)
-    } else {
-        shows_in_third_person(flagged)
-    };
-    // The scenario's global screen effect takes its first definition whatever
-    // its flags say ([`read_global_screen_effect`]).
-    if !global && (has_flag(element, "flags", "debug disable") || !shows) {
-        return None;
+/// Who the game's `is_visible` takes the viewer for. The camera of a preview is
+/// nobody's unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Viewer {
+    /// Halo 3 and ODST: a third person looking at what the effect is on.
+    ThirdPerson,
+    /// Reach (the 360's 0x83033AB0): `render_object_is_third_person`
+    /// (0x82752FC0) and its first person twin hold only for the viewer's own
+    /// unit, so an effect naming a person shows only if it also names
+    /// `unattached`.
+    Nobody,
+    /// Halo 4 and Halo 2 Anniversary: by whether the effect is on an object
+    /// ([`screen_effect_halo4::sees`]).
+    ByObject,
+}
+
+impl Viewer {
+    fn of(game: GameId) -> Self {
+        match game {
+            GameId::HaloReach => Self::Nobody,
+            GameId::Halo4 | GameId::Halo2Amp => Self::ByObject,
+            GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => Self::ThirdPerson,
+        }
     }
-    let real = |name: &str| element.read_real(name).unwrap_or(0.0);
-    let reach_real = |name: &str| if reach { real(name) } else { 0.0 };
-    let color = |name: &str| {
-        let color = element.read_rgb(name);
-        [color.red, color.green, color.blue]
-    };
-    let falloff = |name: &str| {
-        element
-            .descend(name)
-            .and_then(|holder| tag_function_at(&holder, "Mapping"))
-    };
-    let object_falloff = element.descend("object falloff").and_then(|holder| {
-        Some(Gen3ObjectFalloff {
-            input: holder.read_string_id("Input Variable").unwrap_or_default(),
-            range: holder.read_string_id("Range Variable").unwrap_or_default(),
-            mapping: tag_function_at(&holder, "Mapping")?,
-        })
-    });
-    Some(Gen3ScreenDefinition {
-        settings: Gen3ScreenSettings {
-            exposure_boost: real("exposure boost"),
-            exposure_deboost: reach_real("exposure deboost"),
-            hue_left: real("hue left"),
-            hue_right: real("hue right"),
-            saturate: real("saturation"),
-            desaturate: real("desaturation"),
-            contrast_enhance: real("contrast enhance"),
-            gamma_enhance: real("gamma enhance"),
-            gamma_reduce: real("gamma reduce"),
-            bright_noise: reach_real("bright noise"),
-            dark_noise: reach_real("dark noise"),
-            color_filter: color("color filter"),
-            color_floor: color("color floor"),
-            color_replace: [0.0; 3],
-            color_replace_strength: 0.0,
-            blur: [real("horizontal blur"), real("vertical blur")],
-            fov: [real("fov in"), real("fov out")],
-            vision: real("vision mode"),
-            suck: real("motion suck"),
-            suck_toward: [0.0; 3],
-        },
-        radius: real("maximum distance"),
-        delay,
-        strict_delay: reach,
-        lifetime: real("lifetime"),
-        outside_radius: has_flag(element, "flags", "allow effect outside radius"),
-        no_camera_falloffs: flagged(&NO_CAMERA_FALLOFFS),
-        distance_falloff: falloff("distance falloff"),
-        time_falloff: falloff("time falloff"),
-        angle_falloff: falloff("angle falloff"),
-        object_falloff,
-        predates_object_falloff: element.descend("object falloff").is_none(),
-        shader: read_screen_shader(reader, element),
-    })
+
+    /// Whether the element's flags let it show. Any of the three narrows it to
+    /// those it names.
+    fn sees(self, element: &ScreenEffectElement, on_object: bool) -> bool {
+        if element.debug_disable {
+            return false;
+        }
+        if !(element.unattached || element.first_person || element.third_person) {
+            return true;
+        }
+        match self {
+            Self::ThirdPerson => element.third_person,
+            Self::Nobody => element.unattached,
+            Self::ByObject => screen_effect_halo4::sees(element, on_object),
+        }
+    }
 }
 
-/// `s_area_screen_effect_definition::postprocess`: played in turn, each starts
-/// as the last ends, whatever its own `delay` says.
-/// The scenario's `global screen effect` as `screen_effect_sample` starts
-/// from it (halo3.dll 0x1801C64E8, Ares `screen_effect.cpp:351-361`): the
-/// referenced tag's first definition accumulated at full strength, before
-/// any placed effect, every view, wherever the camera is (no falloff, no
-/// lifetime, no flag test). None when the scenario names none.
-pub fn read_global_screen_effect(reader: &TagLoader, scenario: TagStruct<'_>) -> Option<Gen3ScreenSettings> {
-    let path = scenario.read_tag_ref_path("global screen effect").filter(|path| !path.is_empty())?;
-    let tag = reader.load(&path, "area_screen_effect", *b"sefc").ok()?;
-    let first = elements(tag.root(), "screen effects").into_iter().next()?;
-    let definition = read_definition(reader, first, 0.0, true)?;
-    let mut settings = Gen3ScreenSettings::default();
-    settings.accumulate(&definition.settings, 1.0, [0.0; 3]);
-    Some(settings)
+/// `screen_effect_sample`'s result: what everything that lives comes to from
+/// one camera.
+#[derive(Debug, Clone, Default)]
+pub struct ScreenSample {
+    pub settings: Gen3ScreenSettings,
+    /// The full-screen shaders to draw, by layer and then by `sort order`.
+    pub shaders: Vec<Gen3ScreenShader>,
+    /// The color grading lookup that won, and its strength.
+    pub grading: Option<(TagReference, f32)>,
 }
 
-pub fn read_definitions(reader: &TagLoader, root: TagStruct<'_>) -> Vec<Gen3ScreenDefinition> {
-    let in_turn = has_flag(
-        root,
-        "global flags",
-        "play sequentially - ignore delay settings",
-    );
-    let mut start = 0.0;
-    let mut definitions = Vec::new();
-    for element in elements(root, "screen effects") {
-        let lifetime = element.read_real("lifetime").unwrap_or(0.0);
-        let delay = if in_turn {
-            start
-        } else {
-            element.read_real("delay").unwrap_or(0.0)
+impl ScreenSample {
+    /// `accumulate_settings`. In Halo 4 (0x1403BCC70) a lookup wins only at a
+    /// strictly greater strength, so that ties keep the earlier one.
+    fn add(&mut self, element: &ScreenEffectElement, strength: f32, toward: [f32; 3]) {
+        self.settings.accumulate(&element.settings, strength, toward);
+        if let Some(shader) = &element.shader {
+            insert_shader(&mut self.shaders, shader, strength);
+        }
+        let strength = strength.clamp(0.0, 1.0);
+        if let Some(lookup) = &element.grading
+            && strength > self.grading.as_ref().map_or(0.0, |(_, best)| *best)
+        {
+            self.grading = Some((lookup.clone(), strength));
+        }
+    }
+}
+
+/// When two begins are of one pass, though worked out at other moments.
+const SAME_PASS: f64 = 1e-4;
+/// This long before a pass begins, the one before it is the last.
+const BEFORE_PASS: f64 = 1e-3;
+/// How many `draw precisely one` elements a sample keeps apart (Halo 4
+/// 0x1403BDC50).
+const MOST_PRECISELY_ONE: usize = 8;
+
+/// What differs between the games in who starts and who shows.
+#[derive(Debug, Clone, Copy)]
+struct ScreenRules {
+    viewer: Viewer,
+    starts: ScreenStarts,
+    /// ODST's `screen_effect_evaluate_falloff`: on a live object it multiplies
+    /// by a function that nothing fills in for a tag older than the field, and
+    /// one with no data is 0. What is on no object never reads it.
+    needs_object_falloff: bool,
+}
+
+impl ScreenRules {
+    fn of(game: GameId) -> Self {
+        let effects = GameRules::of(Some(game)).effects;
+        Self { viewer: Viewer::of(game), starts: effects.screen_starts, needs_object_falloff: effects.screen_object_falloff }
+    }
+}
+
+/// `s_screen_effect_datum`: one that an event of a running effect made. It
+/// lives its own lifetime, not its event's.
+#[derive(Debug)]
+struct ScreenDatum {
+    key: PartKey,
+    definition: Arc<ScreenEffectDefinition>,
+    /// When the event began that made it, on the world's clock.
+    born: f64,
+    /// What it moves with; none for one that stays where it was made.
+    place: Option<PlaceAt>,
+    position: [f32; 3],
+    object: Option<ObjectIndex>,
+}
+
+impl ScreenDatum {
+    /// Whether it is still there: until its lifetime is over, and for one
+    /// without as long as its effect runs. An effect that is stopped takes it
+    /// along, one that is through its events does not.
+    fn lives(&self, started: &StartedEffects, time: f64) -> bool {
+        let (age, longest) = (time - self.born, self.definition.longest());
+        let run = started.get(RunId(self.key.run));
+        let ended = run.and_then(|run| run.ended).filter(|&ended| ended <= time);
+        age >= -SAME_PASS
+            && age <= longest
+            && !(ended.is_some() && run.is_some_and(stopped))
+            && (longest.is_finite() || (run.is_some() && ended.is_none()))
+    }
+
+    fn follow(&mut self, cx: &WorldStep<'_>) {
+        let Some(place) = &self.place else { return };
+        let frame = match place {
+            PlaceAt::Object(at) => cx.states.marker(at),
+            // Where it was last once its effect is forgotten.
+            PlaceAt::Host { .. } => match cx.started.get(RunId(self.key.run)) {
+                Some(run) => cx.started.frame(run, place, cx.states),
+                None => return,
+            },
         };
-        start += lifetime;
-        definitions.extend(read_definition(reader, element, delay, false));
+        self.position = origin(&frame);
     }
-    definitions
 }
 
-/// `screen_effect_evaluate_falloff`: on a live object ODST multiplies by a
-/// function that nothing fills in for a tag older than the field, and one with
-/// no data is 0. `on_new` only helps elements made since. Halo 3 has no such
-/// function, and what is on no object never reads it.
-pub fn shows_on_object(odst: bool, predates_object_falloff: bool, unattached: bool) -> bool {
-    !odst || !predates_object_falloff || unattached
+fn origin(frame: &[f32; 12]) -> [f32; 3] {
+    [frame[9], frame[10], frame[11]]
 }
 
-/// An `area_screen_effect` on an effect of an object.
-#[derive(Debug, Clone)]
-pub struct Gen3ScreenEffectAt {
-    pub object: u8,
-    pub node: usize,
-    pub position: [f32; 3],
-    /// How its place follows the node ([`PartFollow`]).
-    pub follow: PartFollow,
-    pub scale_by: String,
-    pub times: Arc<EffectTimes>,
-    pub event: usize,
-    /// Its effect's `do not re-use parts when looping`: every pass of its
-    /// event makes another screen effect, which lives out its own lifetime
-    /// beside the next ([`Self::instance_ages`]).
-    pub remade: bool,
-    pub definitions: Arc<Vec<Gen3ScreenDefinition>>,
+/// Whether `run` ended before it was through: by hand, or its function went
+/// off.
+fn stopped(run: &StartedEffect) -> bool {
+    run.ended.is_some_and(|ended| !run.times.is_over(ended - run.began + SAME_PASS))
 }
 
-impl Gen3ScreenEffectAt {
-    pub fn scale_name(&self) -> &str {
-        &self.scale_by
-    }
+/// Whether only the first pass of `event` makes a screen effect.
+/// `event_generate_parts` makes one only while the event is not
+/// `_event_running_already` (Ares `effects.cpp:6453`), a bit
+/// `effect_start_event` sets after the first pass unless the effect has `do not
+/// re-use parts when looping` (`effects.cpp:5542`) and `effect_set_event`
+/// clears only when the event moves to another block index.
+fn made_once(effect: &EffectDefinition, event: usize) -> bool {
+    let start = usize::from(effect.loop_start.unwrap_or(0));
+    let loops_to_itself = effect.flags.parallel_events || effect.events.len().saturating_sub(start) <= 1 || event < start;
+    effect.flags.reuse_parts && loops_to_itself
+}
 
-    /// Whether any of it turns on ODST's VISR.
-    pub fn turns_on_vision(&self) -> bool {
-        self.definitions
-            .iter()
-            .any(|definition| definition.settings.vision > 0.0)
-    }
-
-    /// Whether any of it pulls the view with the motion suck.
-    pub fn sucks(&self) -> bool {
-        self.definitions
-            .iter()
-            .any(|definition| definition.settings.suck != 0.0)
-    }
-
-    /// Whether any of it adds Reach's bright or dark noise.
-    pub fn adds_noise(&self) -> bool {
-        self.definitions.iter().any(|definition| {
-            definition
-                .settings
-                .noise()
-                .iter()
-                .any(|amount| *amount > 0.0)
-        })
-    }
-
-    /// The definitions of the `area_screen_effect` at `path` that blur, on
-    /// no node at `position` in object 0's space, its one event begun at 0
-    /// and running on: the harness's blur scene (`frame_cost_blur_space`),
-    /// which no object of the kits plays at rest.
-    #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
-    pub fn blurring_at(reader: &TagLoader, path: &str, position: [f32; 3]) -> Option<Self> {
-        let tag = reader.load(path, "area_screen_effect", *b"sefc").ok()?;
-        let mut definitions = read_definitions(reader, tag.root());
-        definitions.retain(|definition| definition.settings.blur.iter().any(|blur| *blur > 0.0));
-        (!definitions.is_empty()).then(|| Self {
-            object: 0,
-            node: 0,
-            position,
-            follow: PartFollow::Turned,
-            scale_by: String::new(),
-            times: Arc::new(EffectTimes::of_events(&[([0.0; 2], [1000.0; 2])], reader.rules().screen_effect_terms)),
-            event: 0,
-            remade: false,
-            definitions: Arc::new(definitions),
-        })
-    }
-
-    /// The definitions of the `area_screen_effect` at `path` that pull the
-    /// view with the motion suck, placed as [`Self::blurring_at`] places
-    /// its blurring ones.
-    #[cfg(all(any(test, feature = "test-support"), target_os = "macos"))]
-    pub fn sucking_at(reader: &TagLoader, path: &str, position: [f32; 3]) -> Option<Self> {
-        let tag = reader.load(path, "area_screen_effect", *b"sefc").ok()?;
-        let mut definitions = read_definitions(reader, tag.root());
-        definitions.retain(|definition| definition.settings.suck != 0.0);
-        (!definitions.is_empty()).then(|| Self {
-            object: 0,
-            node: 0,
-            position,
-            follow: PartFollow::Turned,
-            scale_by: String::new(),
-            times: Arc::new(EffectTimes::of_events(&[([0.0; 2], [1000.0; 2])], reader.rules().screen_effect_terms)),
-            event: 0,
-            remade: false,
-            definitions: Arc::new(definitions),
-        })
-    }
-
-    /// The same effect in the world of a still object `to_world` places
-    /// (a level's placement, unposed): its place carried to the world, so
-    /// a world view's distances are the game's (`screen_effect_sample`
-    /// measures from the effect's world place, whatever the object's scale).
-    /// A part that kept the world's axes when its effect was made is first
-    /// taken back through the placement's turn ([`PartFollow::placed_by`]).
-    pub fn placed_in_world(&self, to_world: &[f32; 12]) -> Self {
-        let placed = self.follow.placed_by(&PlacementTurn::of(to_world));
-        let position = placed.map_or(self.position, |placed| placed.point(self.position));
-        let place = self.follow.place(self.node, position, None);
-        Self {
-            node: 0,
-            position: blam_tags::math::matrix_math::transform_point(to_world, place),
-            follow: PartFollow::Turned,
-            ..self.clone()
+/// When the passes of an event began that came after the one at `before` and
+/// whose screen effect, which shows for `longest` seconds, can still live at
+/// `time`; in order. `since_begun`: seconds since the event last began.
+fn passes_since(since_begun: impl Fn(f64) -> Option<f64>, oldest: f64, before: Option<f64>, time: f64) -> Vec<f64> {
+    let mut begins = Vec::new();
+    let mut at = time;
+    while let Some(since) = since_begun(at) {
+        let begun = at - since;
+        let known = before.is_some_and(|before| begun < before + SAME_PASS);
+        if known || begun < oldest - SAME_PASS {
+            break;
         }
-    }
-
-    /// Its place unposed, in the space it is placed in.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn place(&self) -> [f32; 3] {
-        self.follow.place(self.node, self.position, None)
-    }
-
-    /// The most any of its definitions reaches (`maximum distance`).
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn reach(&self) -> f32 {
-        self.definitions.iter().map(|definition| definition.radius).fold(0.0, f32::max)
-    }
-
-    /// Its event's age at `time` from an onset of 0 (`since_begun`), each
-    /// definition's delay and lifetime, and whether each is active then:
-    /// for a test to say why a screen effect shows nothing.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn timing_at(&self, time: f32) -> (Vec<f32>, Vec<(f32, f32, bool)>) {
-        let ages = self.instance_ages(time);
-        let definitions = self.definitions.iter().map(|definition| (definition.delay, definition.lifetime, ages.iter().any(|&age| definition.active(age)))).collect();
-        (ages, definitions)
-    }
-
-    /// The ages at `time` of the screen effects its event has made that may
-    /// still be alive, newest first. `event_generate_parts` makes the screen
-    /// effect only while the event is not `_event_running_already` (Ares
-    /// `effects.cpp:6453`), a bit `effect_start_event` sets after the first
-    /// pass unless the effect has `do not re-use parts when looping`
-    /// (`effects.cpp:5542`) and `effect_set_event` clears only when the event
-    /// moves to another block index ([`EffectTimes::loops_back_to_itself`]).
-    /// Each made one then lives its own `lifetime` (`screen_effect_new`), so
-    /// a remade one overlaps the next pass's while its lifetime is the longer.
-    pub fn instance_ages(&self, time: f32) -> Vec<f32> {
-        let Some(newest) = self.times.since_begun(self.event, time) else {
-            return Vec::new();
-        };
-        if !self.remade && self.times.loops_back_to_itself(self.event) {
-            // Made once, on the first pass: its age since then.
-            let first = self
-                .times
-                .first_begins(self.event)
-                .and_then(|at| self.times.since_begun(self.event, at).map(|into| at - into));
-            return vec![first.map_or(newest, |begun| time - begun)];
+        let previous = begun - BEFORE_PASS;
+        if previous >= at {
+            break;
         }
-        // Remade every pass: the newest, then each earlier pass's while one
-        // of its definitions could still be alive (a lifetime of 0 lasts as
-        // long as its event, the newest alone).
-        let longest = self.definitions.iter().map(|definition| definition.delay + definition.lifetime).fold(0.0, f32::max);
-        let lasting = self.definitions.iter().any(|definition| definition.lifetime <= 0.0);
-        let mut ages = vec![newest];
-        if lasting {
-            return ages;
-        }
-        let mut begun = time - newest;
-        for _ in 0..64 {
-            // Just before that pass began, the one before it was under way.
-            let before = begun - 1.0e-3;
-            let Some(into) = self.times.since_begun(self.event, before) else { break };
-            let earlier = before - into;
-            if earlier >= begun || time - earlier > longest {
-                break;
+        begins.push(begun);
+        at = previous;
+    }
+    begins.reverse();
+    begins
+}
+
+/// One that lives, at one moment.
+struct LiveScreen<'a> {
+    definition: &'a Arc<ScreenEffectDefinition>,
+    age: f32,
+    position: [f32; 3],
+    /// The functions of the object it is on.
+    object: Option<FunctionsAt<'a>>,
+    /// It let go of that object when it was made.
+    detached: bool,
+}
+
+/// An element that shows to any camera near enough.
+#[derive(Debug)]
+struct ShownElement {
+    definition: Arc<ScreenEffectDefinition>,
+    element: usize,
+    position: [f32; 3],
+    /// All of its strength that no camera changes.
+    strength: f32,
+}
+
+impl LiveScreen<'_> {
+    /// Puts its elements that show now after what `shown` holds.
+    fn show(&self, rules: ScreenRules, shown: &mut Vec<ShownElement>) {
+        let on_object = self.object.is_some();
+        for (index, element) in self.definition.effects.iter().enumerate() {
+            let nothing_fed = rules.needs_object_falloff && element.predates_object_falloff && on_object && !self.detached;
+            if nothing_fed || !element.active(self.age) || !rules.viewer.sees(element, on_object) {
+                continue;
             }
-            ages.push(time - earlier);
-            begun = earlier;
+            let strength = element.falloff(self.age, self.object);
+            if strength != 0.0 {
+                shown.push(ShownElement { definition: Arc::clone(self.definition), element: index, position: self.position, strength });
+            }
         }
-        ages
-    }
-
-    /// The object functions its object falloffs read.
-    pub fn object_inputs(&self) -> impl Iterator<Item = &str> {
-        let falloffs = self
-            .definitions
-            .iter()
-            .filter_map(|definition| definition.object_falloff.as_ref());
-        falloffs
-            .flat_map(|falloff| [falloff.input.as_str(), falloff.range.as_str()])
-            .filter(|name| !name.is_empty())
     }
 }
 
-pub fn read_h3_screen_effects(
-    reader: &TagLoader,
-    object: &TagFile,
-    owner: u8,
-    markers: &[RenderModelPreviewMarker],
-    frame: impl Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize),
-) -> Vec<Gen3ScreenEffectAt> {
-    let mut effects = Vec::new();
-    let group = u32::from_be_bytes(*b"sefc");
-    for_each_attached_part(reader, object, |part| {
-        if part.group != group {
-            return;
+/// The area screen effects of a world, and the scenario's global one.
+pub struct ScreenEffectWorld {
+    rules: ScreenRules,
+    global: Option<Arc<ScreenEffectDefinition>>,
+    /// Those that objects hang on themselves.
+    carried: Vec<Carried<ScreenEffectDefinition>>,
+    /// When the pass of each part's event began that made one last.
+    made: BTreeMap<PartKey, f64>,
+    /// In the order they were made.
+    data: Vec<ScreenDatum>,
+    /// What shows since the last step.
+    showing: Vec<ShownElement>,
+    moves: bool,
+    last: Option<f64>,
+}
+
+impl Default for ScreenEffectWorld {
+    fn default() -> Self {
+        Self::new(Vec::new(), GameId::Halo3)
+    }
+}
+
+impl ScreenEffectWorld {
+    pub(crate) fn new(carried: Vec<Carried<ScreenEffectDefinition>>, game: GameId) -> Self {
+        Self {
+            rules: ScreenRules::of(game),
+            global: None,
+            carried,
+            made: BTreeMap::new(),
+            data: Vec::new(),
+            showing: Vec::new(),
+            moves: false,
+            last: None,
         }
-        let Ok(tag) = reader.load(&part.path, "area_screen_effect", *b"sefc") else {
-            return;
+    }
+
+    /// The scenario's `global screen effect`, which every picture starts from.
+    pub fn set_global(&mut self, effect: Option<Arc<ScreenEffectDefinition>>) {
+        self.global = effect;
+    }
+
+    /// The screen effects of `family` go, and those it hangs on itself now
+    /// come.
+    pub(crate) fn replace(&mut self, family: &[ObjectIndex], carried: Vec<Carried<ScreenEffectDefinition>>) {
+        self.carried.retain(|screen| !family.contains(&screen.at.object));
+        self.carried.extend(carried);
+        self.carried.sort_by_key(|screen| screen.at.object);
+        self.data.retain(|datum| datum.object.is_none_or(|object| !family.contains(&object)));
+        self.showing.clear();
+    }
+
+    pub(crate) fn step(&mut self, cx: &WorldStep<'_>) {
+        let (states, started, time) = (cx.states, cx.started, cx.moment.time);
+        if self.last.is_some_and(|last| last > time) {
+            self.data.clear();
+            self.made.clear();
+            self.last = None;
+        }
+        self.made.retain(|key, begun| *begun <= time && started.get(RunId(key.run)).is_some());
+        self.make(cx);
+        self.data.retain(|datum| datum.lives(started, time));
+        self.last = Some(time);
+        self.data.iter_mut().for_each(|datum| datum.follow(cx));
+
+        let Self { rules, carried, data, showing, moves, .. } = self;
+        showing.clear();
+        *moves = false;
+        let mut show = |live: LiveScreen<'_>| {
+            *moves |= live.definition.effects.iter().any(|element| {
+                rules.viewer.sees(element, live.object.is_some()) && element.changes(live.age)
+            });
+            live.show(*rules, showing);
         };
-        let odst = reader.rules().screen_object_falloff;
-        let mut definitions = read_definitions(reader, tag.root());
-        definitions.retain(|definition| {
-            shows_on_object(odst, definition.predates_object_falloff, part.unattached)
-        });
-        let definitions = Arc::new(definitions);
-        if definitions.is_empty() {
-            return;
+        for screen in carried.iter().filter(|screen| states.row(screen.at.object).shown) {
+            let now = states.now(screen);
+            if now.scales[0].or_zero() > 0.0 {
+                show(LiveScreen { definition: &screen.definition, age: now.age, position: origin(&now.frame), object: Some(now.functions), detached: false });
+            }
         }
-        let remade = reader
-            .load(&part.effect.path, "effect", *b"effe")
-            .is_ok_and(|effect| has_flag_labelled(effect.root(), "flags", &["do not re-use parts when looping"]));
-        // Placed as every other part is: `never attached to object` lets go
-        // of the node, and the part's own offset moves it.
-        let (offset, yaw, pitch) = read_part_placement(part.part);
-        for marker in &part.effect.locations(markers, &part.marker, &frame) {
-            let (place, node) = frame(marker);
-            let (place, node, follow) = part.placed(place, node);
-            let place = part_frame(&place, offset, yaw, pitch);
-            effects.push(Gen3ScreenEffectAt {
-                object: owner,
-                node,
-                position: place.position,
-                follow,
-                scale_by: part.effect.scale_by.clone(),
-                times: Arc::clone(&part.times),
-                event: part.event,
-                remade,
-                definitions: Arc::clone(&definitions),
+        // One of a hidden object ages on unseen.
+        for datum in data.iter().filter(|datum| datum.object.is_none_or(|object| states.row(object).shown)) {
+            show(LiveScreen {
+                definition: &datum.definition,
+                age: (time - datum.born) as f32,
+                position: datum.position,
+                object: datum.object.map(|object| states.functions(object)),
+                detached: datum.place.is_none(),
             });
         }
-    });
-    effects
-}
+    }
 
+    /// `screen_effect_new` for every event that began since the last step. At
+    /// the first one also for the passes before it that can still show.
+    fn make(&mut self, cx: &WorldStep<'_>) {
+        let (states, started, time) = (cx.states, cx.started, cx.moment.time);
+        let Self { rules, carried, made, data, last, .. } = self;
+        let mut pending = Vec::new();
+        for part in started.parts() {
+            let EffectPartKind::ScreenEffect(definition) = &part.part.kind else { continue };
+            let before = made.get(&part.key).copied();
+            let longest = definition.longest();
+            let through = part.run.ended.map_or(time, |ended| time.min(ended));
+            let begins: Vec<f64> = if !part.part.every_pass && made_once(&part.run.definition, part.event) {
+                let first = part.run.times.begins_at(part.event).map(|at| part.run.began + f64::from(at));
+                first.filter(|&born| before.is_none() && born <= through).into_iter().collect()
+            } else {
+                let oldest = if rules.starts == ScreenStarts::OnePerObject && definition.one_per_object {
+                    // Even an expired start may have blocked one that would
+                    // otherwise still be in the pool on the first frame.
+                    part.run.began
+                } else {
+                    let oldest = through - longest;
+                    last.map_or(oldest, |last| oldest.min(last)).max(part.run.began)
+                };
+                passes_since(|at| part.since_begun(at), oldest, before, through)
+            };
+            let Some(last) = begins.last() else { continue };
+            made.insert(part.key, *last);
+            let object = part.place.marker().map(|at| at.object);
+            let position = origin(&part.left.unwrap_or_else(|| started.frame(part.run, &part.place, states)));
+            for born in begins {
+                let place = part.left.is_none().then_some(part.place);
+                pending.push(ScreenDatum { key: part.key, definition: Arc::clone(definition), born, place, position, object });
+            }
+        }
+        // Effects can begin between rendered frames. In particular, a start
+        // blocked at its own timestamp stays blocked after the old one expires.
+        pending.sort_by(|a, b| a.born.total_cmp(&b.born).then_with(|| a.key.cmp(&b.key)));
+        for datum in pending {
+            let alone = rules.starts == ScreenStarts::OnePerObject && datum.definition.one_per_object && datum.object.is_some();
+            let hangs = |screen: &Carried<ScreenEffectDefinition>| {
+                Some(screen.at.object) == datum.object
+                    && screen.definition.tag == datum.definition.tag
+                    && states.now(screen).scales[0].or_zero() > 0.0
+            };
+            if alone && (has_live_start(data, &datum, started) || carried.iter().any(hangs)) {
+                continue;
+            }
+            data.push(datum);
+        }
+    }
 
-/// `screen_effect_sample`: what every running effect comes to from this camera.
-pub fn gen3_screen_settings<'a>(
-    effects: &[Gen3ScreenEffectAt],
-    values: impl Fn(u8) -> Option<&'a FunctionValues>,
-    onsets: &mut EffectOnsets,
-    bones: Option<&[[f32; 4]]>,
-    view: &ViewFrame,
-    time: f32,
-) -> (Gen3ScreenSettings, Vec<Gen3ScreenShader>) {
-    let mut settings = Gen3ScreenSettings::default();
-    let mut shaders = Vec::new();
-    for effect in effects {
-        let scope = values(effect.object);
-        let on = effect.scale_by.is_empty()
-            || scope
-                .and_then(|values| values.get(&effect.scale_by))
-                .is_some_and(|value| *value > 0.0);
-        let onset = onsets.of(effect.object, &effect.scale_by, scope, time);
-        if !on {
-            continue;
+    /// Whether nothing shows, wherever a camera is: a sample is then the
+    /// default one.
+    pub fn is_empty(&self) -> bool {
+        self.global.as_ref().is_none_or(|global| global.effects.is_empty()) && self.showing.is_empty()
+    }
+
+    /// Whether a view that stands still changes by them. The noise of one is
+    /// not counted: it is the picture's own.
+    pub fn moves(&self) -> bool {
+        self.moves
+    }
+
+    /// `screen_effect_sample`: everything that shows at this camera, the
+    /// scenario's global effect first.
+    pub fn sample(&self, view: &View) -> ScreenSample {
+        let mut sample = ScreenSample::default();
+        if let Some(global) = &self.global {
+            // At full strength wherever the camera is: no falloff, no lifetime
+            // and no flag counts. Up to Reach it is the first element alone
+            // (halo3.dll 0x1801C64E8, Ares `screen_effect.cpp:351-361`), from
+            // Halo 4 on each that renders (0x1403BD6B0).
+            let most = match self.rules.viewer {
+                Viewer::ThirdPerson | Viewer::Nobody => 1,
+                Viewer::ByObject => usize::MAX,
+            };
+            for element in global.effects.iter().take(most) {
+                sample.add(element, 1.0, [0.0; 3]);
+            }
         }
-        // It outlives its event: nothing ends it but its own lifetime, and
-        // each screen effect the event made counts ([`Gen3ScreenEffectAt::instance_ages`]).
-        let ages = effect.instance_ages(time - onset);
-        if ages.is_empty() {
-            continue;
-        }
-        let place = effect.follow.place(effect.node, effect.position, bones);
-        let to_effect: [f32; 3] = std::array::from_fn(|axis| place[axis] - view.eye[axis]);
-        let distance = (0..3)
-            .map(|axis| to_effect[axis] * to_effect[axis])
-            .sum::<f32>()
-            .sqrt();
-        let along = (0..3)
-            .map(|axis| to_effect[axis] * view.forward[axis])
-            .sum::<f32>();
-        let angle = (along / distance.max(f32::EPSILON)).clamp(-1.0, 1.0).acos();
-        for (definition, &age) in effect.definitions.iter().flat_map(|definition| ages.iter().map(move |age| (definition, age))) {
-            if definition.active(age) {
-                let falloff = definition.falloff(distance, angle, age, scope);
-                if falloff > 0.0 {
-                    settings.accumulate(&definition.settings, falloff, to_effect);
-                    if let Some(shader) = &definition.shader {
-                        let shader = Gen3ScreenShader {
-                            path: Arc::clone(&shader.path),
-                            material: shader.material,
-                            alpha: falloff,
-                            layer: shader.layer,
-                            order: shader.order,
-                        };
-                        insert_shader(&mut shaders, shader);
-                    }
+        let frame = view_frame_of(view);
+        let mut taken = Vec::new();
+        for shown in &self.showing {
+            let Some(element) = shown.definition.effects.get(shown.element) else { continue };
+            let key = (&shown.definition.tag, shown.element);
+            if element.precisely_one && taken.contains(&key) {
+                continue;
+            }
+            let toward = minus(shown.position, frame.eye);
+            let distance = length(toward);
+            let angle = (dot(toward, frame.forward) / distance.max(f32::EPSILON)).clamp(-1.0, 1.0).acos();
+            let strength = element.camera_falloff(distance, angle) * shown.strength;
+            if strength > 0.0 {
+                sample.add(element, strength, toward);
+                if element.precisely_one && taken.len() < MOST_PRECISELY_ONE {
+                    taken.push(key);
                 }
             }
         }
-    }
-    (settings, shaders)
-}
-
-
-/// Every `shader_screen` these can draw, as materials of no batch, which gives
-/// them the textures and passes of any other; each definition keeps the index
-/// of the one it draws with. The preview's materials only ever grow, so the
-/// index stays the one a frame would find by path (WP16a-36).
-pub fn add_screen_shader_materials(preview: &mut crate::models::models::LoadedRenderModel) {
-    let group = u32::from_be_bytes(*b"rmss");
-    let materials = &mut preview.materials;
-    // Effects at several markers share their definitions; each shared list is
-    // rebuilt once and shared again.
-    let mut rebuilt: Vec<(*const Vec<Gen3ScreenDefinition>, Arc<Vec<Gen3ScreenDefinition>>)> =
-        Vec::new();
-    for effect in &mut preview.gen3.screen_effects {
-        let unrecorded = |definition: &Gen3ScreenDefinition| {
-            definition
-                .shader
-                .as_ref()
-                .is_some_and(|shader| shader.material.is_none())
-        };
-        if !effect.definitions.iter().any(unrecorded) {
-            continue;
-        }
-        let key = Arc::as_ptr(&effect.definitions);
-        if let Some((_, done)) = rebuilt.iter().find(|(known, _)| *known == key) {
-            effect.definitions = Arc::clone(done);
-            continue;
-        }
-        let mut definitions = (*effect.definitions).clone();
-        for shader in definitions.iter_mut().filter_map(|definition| definition.shader.as_mut()) {
-            let present = |material: &crate::models::models::RenderModelMaterial| {
-                material.shader_group == group && *material.shader_path == *shader.path
-            };
-            let at = materials.iter().position(present).unwrap_or_else(|| {
-                materials.push(crate::models::models::RenderModelMaterial {
-                    shader_path: shader.path.to_string(),
-                    shader_group: group,
-                    ..Default::default()
-                });
-                materials.len() - 1
-            });
-            shader.material = Some(at);
-        }
-        effect.definitions = Arc::new(definitions);
-        rebuilt.push((key, Arc::clone(&effect.definitions)));
+        sample
     }
 }
 
-// ---------------------------------------------------------------------------
-// A level's screen effects (Halo 3's, which Reach's and Halo 4's level
-// screens build on): every placed object's, sampled from the view each frame
-// over the scenario's global one (`screen_effect_sample`).
-
-use std::sync::{Mutex, PoisonError};
-
-use crate::objects::object_functions::live::EffectValues;
-use crate::render::camera_fx_settings::{CameraFxValues, ScreenFx};
-use crate::render::render_view::View;
-use crate::render::render_view::view_frame_of;
-use crate::visibility::hidden_objects::HiddenObjects;
-
-/// One placed object's screen effects, in the world.
-pub struct LevelScreenPlacement {
-    pub effects: Vec<Gen3ScreenEffectAt>,
-    /// The object's function values (its own, owner 0).
-    pub values: Option<EffectValues>,
-    /// The object, by `Level::objects` index.
-    pub object: Option<u32>,
-}
-
-impl LevelScreenPlacement {
-    /// `effects` of an object `to_world` places, read in its space.
-    pub fn new(effects: &[Gen3ScreenEffectAt], to_world: &[f32; 12], values: Option<EffectValues>) -> Self {
-        Self { effects: effects.iter().map(|effect| effect.placed_in_world(to_world)).collect(), values, object: None }
-    }
-}
-
-/// A level's screen effects (module doc).
-pub struct Halo3LevelScreen {
-    /// The scenario's global screen effect, which every view starts from.
-    pub global: Option<Gen3ScreenSettings>,
-    pub placements: Vec<LevelScreenPlacement>,
-    /// Each placement's onsets, kept across views.
-    onsets: Mutex<Vec<EffectOnsets>>,
-    hidden: HiddenObjects,
-}
-
-impl Halo3LevelScreen {
-    /// None when no placement has any and the scenario names no global one.
-    pub fn new(placements: Vec<LevelScreenPlacement>, global: Option<Gen3ScreenSettings>) -> Option<Self> {
-        let placements: Vec<_> = placements.into_iter().filter(|placement| !placement.effects.is_empty()).collect();
-        if placements.is_empty() && global.is_none() {
-            return None;
-        }
-        let onsets = Mutex::new(vec![EffectOnsets::default(); placements.len()]);
-        Some(Self { global, placements, onsets, hidden: HiddenObjects::default() })
-    }
-
-    /// Leave out the effects of the objects `hidden` holds, as it stands at
-    /// each sample.
-    pub fn follow(&mut self, hidden: &HiddenObjects) {
-        self.hidden = hidden.clone();
-    }
-
-    /// `placements` with the global screen effect of the scenario at
-    /// `scenario` (its path) read through `reader`.
-    pub fn read(placements: Vec<LevelScreenPlacement>, reader: &TagLoader, scenario: &str) -> Option<Self> {
-        let global = reader
-            .load(scenario, "scenario", *b"scnr")
-            .ok()
-            .and_then(|tag| read_global_screen_effect(reader, tag.root()));
-        Self::new(placements, global)
-    }
-
-    /// How many effects it holds.
-    pub fn len(&self) -> usize {
-        self.placements.iter().map(|placement| placement.effects.len()).sum()
-    }
-
-    /// Whether it holds no placed effect (the global one alone).
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// `screen_effect_sample` from `view` at the level's clock `time`.
-    pub fn sample(&self, view: &View, time: f32) -> Gen3ScreenSettings {
-        let world = view_frame_of(view);
-        let mut onsets = self.onsets.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut settings = self.global.unwrap_or_default();
-        let hidden = self.hidden.current_created();
-        for (placement, onsets) in self.placements.iter().zip(onsets.iter_mut()) {
-            let current = placement.values.as_ref().map(|values| values.follow(onsets, time));
-            let values = |object: u8| current.as_deref().filter(|_| object == 0);
-            // A hidden object's onsets still run, so its effects are of the
-            // right age when it shows again.
-            let (sampled, _) = gen3_screen_settings(&placement.effects, values, onsets, None, &world, time);
-            if placement.object.is_none_or(|object| !hidden.contains(&object)) {
-                settings.merge(&sampled);
-            }
-        }
-        settings
-    }
-
-    /// `values` with what `view` sees of them at `time` ([`ScreenFx`]).
-    pub fn apply(&self, values: CameraFxValues, view: &View, time: f32) -> CameraFxValues {
-        CameraFxValues { screen: ScreenFx::from_settings(&self.sample(view, time)), ..values }
-    }
+/// `force max one per object` compares the tag index in the existing pool
+/// (Halo 4 Sapien 0x1406E3EC0), irrespective of which parent effect started it.
+fn has_live_start(data: &[ScreenDatum], next: &ScreenDatum, started: &StartedEffects) -> bool {
+    data.iter().any(|old| old.object == next.object
+        && old.definition.tag == next.definition.tag
+        && old.lives(started, next.born))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::objects::object_functions::live::blinking_test_level;
-    use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+    use blam_tags::tag_function::{BlobFunction, FunctionFlags, FunctionType};
 
-    /// A placed object's screen effect is made each time the scale that
-    /// starts it comes on, and ages from there: one that lives a fifth of a
-    /// second shows for as long after each start, in any order asked.
-    #[test]
-    fn a_level_screen_effect_follows_its_scale() {
-        let definition = Gen3ScreenDefinition {
-            settings: Gen3ScreenSettings { exposure_boost: 1.0, ..Default::default() },
-            radius: 1.0,
+    fn element() -> ScreenEffectElement {
+        ScreenEffectElement {
+            settings: Gen3ScreenSettings::default(),
+            grading: None,
+            radius: 3.0,
             delay: 0.0,
-            strict_delay: false,
-            lifetime: 0.2,
+            strict_delay: true,
+            lifetime: 0.0,
+            instant: false,
+            debug_disable: false,
             outside_radius: false,
             no_camera_falloffs: false,
+            unattached: false,
+            first_person: false,
+            third_person: false,
+            only_attached_object: false,
+            precisely_one: false,
             distance_falloff: None,
             time_falloff: None,
             angle_falloff: None,
             object_falloff: None,
             predates_object_falloff: false,
             shader: None,
-        };
-        let effect = Gen3ScreenEffectAt {
-            object: 0,
-            node: 0,
-            position: [0.0; 3],
-            follow: PartFollow::Turned,
-            scale_by: "blink".to_owned(),
-            times: Arc::new(EffectTimes::lasting()),
-            event: 0,
-            remade: false,
-            definitions: Arc::new(vec![definition]),
-        };
-        let objects = blinking_test_level();
-        let object = Arc::clone(objects.live.get(0).expect("its functions move"));
-        let values = EffectValues::following(object, &["blink".to_owned()]).expect("it comes on");
-        let placed = LevelScreenPlacement::new(&[effect], &IDENTITY_TRANSFORM, Some(values));
-        let screen = Halo3LevelScreen::new(vec![placed], None).expect("one is placed");
-        // The scale is on for the later half of every second.
-        for (time, boost) in [(2.25, 0.0), (2.6, 1.0), (2.9, 0.0), (3.25, 0.0), (3.6, 1.0), (2.6, 1.0)] {
-            assert_eq!(screen.sample(&View::default(), time).exposure_boost, boost, "at {time}");
         }
+    }
+
+    fn tag(group: &[u8; 4], path: &str) -> TagReference {
+        TagReference { group: Some(u32::from_be_bytes(*group)), path: path.to_owned() }
+    }
+
+    fn boosts(exposure_boost: f32) -> ScreenEffectElement {
+        ScreenEffectElement { settings: Gen3ScreenSettings { exposure_boost, ..Default::default() }, ..element() }
+    }
+
+    fn graded(path: &str, strength: f32) -> ScreenEffectElement {
+        let time_falloff = Some(TagFunction::Blob(BlobFunction::new_constant(strength)));
+        ScreenEffectElement { grading: Some(tag(b"bitm", path)), time_falloff, ..element() }
+    }
+
+    fn definition(effects: Vec<ScreenEffectElement>) -> Arc<ScreenEffectDefinition> {
+        Arc::new(ScreenEffectDefinition { tag: tag(b"sefc", r"levels\test\screen"), effects, one_per_object: false })
+    }
+
+    /// `definition` 1 unit off the default view.
+    fn alive(definition: &Arc<ScreenEffectDefinition>, age: f32) -> LiveScreen<'_> {
+        LiveScreen { definition, age, position: [1.0, 0.0, 0.0], object: None, detached: false }
+    }
+
+    /// What the default view gets in `game` of `live`.
+    fn sampled(game: GameId, live: &[LiveScreen<'_>]) -> ScreenSample {
+        let mut world = ScreenEffectWorld::new(Vec::new(), game);
+        live.iter().for_each(|live| live.show(world.rules, &mut world.showing));
+        world.sample(&View::default())
+    }
+
+    fn lookup(sample: &ScreenSample) -> Option<(&str, f32)> {
+        sample.grading.as_ref().map(|(tag, strength)| (tag.path.as_str(), *strength))
+    }
+
+    /// The strongest lookup wins, the first of two alike, and one at nothing
+    /// never; the global effect's comes before all.
+    #[test]
+    fn a_lookup_wins_only_at_a_strictly_greater_strength() {
+        let placed = definition(vec![graded("weak", 0.25), graded("first", 0.75), graded("tied", 0.75), graded("inactive", 0.0)]);
+        assert_eq!(lookup(&sampled(GameId::Halo4, &[alive(&placed, 1.0)])), Some(("first", 0.75)));
+
+        let full = definition(vec![graded("placed_full", 1.0)]);
+        let mut world = ScreenEffectWorld::new(Vec::new(), GameId::Halo4);
+        assert!(world.is_empty());
+        alive(&full, 1.0).show(world.rules, &mut world.showing);
+        assert_eq!(lookup(&world.sample(&View::default())), Some(("placed_full", 1.0)));
+        // At full strength whatever its falloff says.
+        world.set_global(Some(definition(vec![element(), graded("global_first", 0.0), graded("global_later", 1.0)])));
+        assert!(!world.is_empty());
+        assert_eq!(lookup(&world.sample(&View::default())), Some(("global_first", 1.0)));
+    }
+
+    /// Up to Reach the global effect is its first element alone, wherever the
+    /// camera is and whatever its flags say; from Halo 4 on every one.
+    #[test]
+    fn the_global_effect_is_the_first_element_up_to_reach() {
+        let global = definition(vec![ScreenEffectElement { debug_disable: true, radius: 0.0, ..boosts(1.0) }, boosts(2.0)]);
+        for (game, boost) in [(GameId::Halo3, 1.0), (GameId::Halo3Odst, 1.0), (GameId::HaloReach, 1.0), (GameId::Halo4, 2.0), (GameId::Halo2Amp, 2.0)] {
+            let mut world = ScreenEffectWorld::new(Vec::new(), game);
+            world.set_global(Some(Arc::clone(&global)));
+            assert_eq!(world.sample(&View::default()).settings.exposure_boost, boost, "{game:?}");
+        }
+    }
+
+    #[test]
+    fn an_element_shows_in_its_window_alone() {
+        let timed = ScreenEffectElement { delay: 1.0, lifetime: 0.5, ..graded("timed", 0.75) };
+        let timed = definition(vec![ScreenEffectElement { settings: boosts(2.0).settings, ..timed }]);
+        let sample = |age| {
+            let sample = sampled(GameId::Halo4, &[alive(&timed, age)]);
+            (sample.settings.stops(), sample.grading.map(|(_, strength)| strength))
+        };
+        assert_eq!(sample(1.0), (0.0, None), "delay is exclusive");
+        assert_eq!(sample(1.25), (1.5, Some(0.75)));
+        assert_eq!(sample(1.5), (1.5, Some(0.75)), "end is inclusive");
+        assert_eq!(sample(1.51), (0.0, None));
+        assert_eq!(timed.longest(), 1.5);
+        let instant = ScreenEffectElement { instant: true, ..element() };
+        assert!(instant.active(ONE_TICK) && !instant.active(1.0), "instant duration lasts a tick");
+        // Before Reach one without a delay shows from its first moment.
+        let brief = ScreenEffectElement { lifetime: 0.5, ..element() };
+        assert!(!brief.active(0.0) && ScreenEffectElement { strict_delay: false, ..brief }.active(0.0));
+    }
+
+    /// Every pass that can still show makes one, including lifetime-zero
+    /// elements that live as long as their parent effect.
+    #[test]
+    fn each_pass_of_an_event_makes_one() {
+        let every_half = |at: f64| (at >= 0.0).then(|| at % 0.5);
+        let passes = |longest: f64, before: Option<f64>| -> Vec<i64> {
+            passes_since(every_half, 3.1 - longest, before, 3.1).into_iter().map(|begun| (begun * 10.0).round() as i64).collect()
+        };
+        assert_eq!(passes(1.2, None), [20, 25, 30]);
+        assert_eq!(passes(1.2, Some(2.5)), [30]);
+        assert!(passes(1.2, Some(3.0)).is_empty());
+        assert_eq!(passes(f64::INFINITY, Some(1.5)), [20, 25, 30]);
+        assert_eq!(passes_since(every_half, 0.0, None, 1.2).len(), 3);
+        assert_eq!(passes_since(every_half, 0.0, None, 40.1).len(), 81);
+    }
+
+    #[test]
+    fn one_per_object_checks_the_old_start_at_the_time_of_the_next() {
+        let started = StartedEffects::default();
+        let effect = || definition(vec![ScreenEffectElement { lifetime: 0.5, ..element() }]);
+        let datum = |run, born, object| ScreenDatum {
+            key: PartKey { run, slot: 0 },
+            definition: effect(),
+            born,
+            place: None,
+            position: [0.0; 3],
+            object: Some(ObjectIndex(object)),
+        };
+        let earlier = [datum(0, 1.0, 2)];
+        assert!(has_live_start(&earlier, &datum(1, 1.25, 2), &started));
+        assert!(!has_live_start(&earlier, &datum(1, 1.75, 2), &started));
+        assert!(!has_live_start(&earlier, &datum(1, 1.25, 3), &started));
+    }
+
+    /// `is_visible`'s person rule for a camera that is nobody's: Halo 3 and
+    /// ODST take it for a third person, Reach for none.
+    #[test]
+    fn who_sees_an_element_that_names_a_person() {
+        let plain = element();
+        let third = ScreenEffectElement { third_person: true, ..element() };
+        let first = ScreenEffectElement { first_person: true, ..element() };
+        let unattached = ScreenEffectElement { unattached: true, first_person: true, ..element() };
+        for on_object in [false, true] {
+            let sees = |game, element| Viewer::of(game).sees(element, on_object);
+            for game in [GameId::Halo3, GameId::Halo3Odst] {
+                assert_eq!([&plain, &third, &first, &unattached].map(|element| sees(game, element)), [true, true, false, false]);
+            }
+            assert_eq!([&plain, &third, &first, &unattached].map(|element| sees(GameId::HaloReach, element)), [true, false, false, true]);
+            assert!(!sees(GameId::Halo4, &ScreenEffectElement { debug_disable: true, ..element() }));
+        }
+    }
+
+    /// ODST: a tag older than `object falloff` shows nothing on a live object,
+    /// unless it let go of it.
+    #[test]
+    fn odst_hides_a_tag_older_than_the_object_falloff() {
+        let old = definition(vec![ScreenEffectElement { predates_object_falloff: true, ..boosts(1.0) }]);
+        let boost = |game, object, detached| sampled(game, &[LiveScreen { object, detached, ..alive(&old, 1.0) }]).settings.exposure_boost;
+        assert_eq!(boost(GameId::Halo3Odst, Some(FunctionsAt::EMPTY), false), 0.0);
+        assert_eq!(boost(GameId::Halo3Odst, Some(FunctionsAt::EMPTY), true), 1.0);
+        assert_eq!(boost(GameId::Halo3Odst, None, false), 1.0);
+        assert_eq!(boost(GameId::Halo3, Some(FunctionsAt::EMPTY), false), 1.0);
+    }
+
+    /// Nothing past the radius unless allowed.
+    #[test]
+    fn strength_stops_at_the_radius() {
+        let plain = element();
+        assert_eq!(plain.camera_falloff(2.0, 0.0), 1.0);
+        assert_eq!(plain.camera_falloff(3.5, 0.0), 0.0, "past the radius");
+        assert_eq!(ScreenEffectElement { outside_radius: true, ..element() }.camera_falloff(3.5, 0.0), 1.0);
+        assert_eq!(ScreenEffectElement { no_camera_falloffs: true, ..element() }.camera_falloff(3.5, 0.0), 1.0);
+    }
+
+    /// The range is 0.5 unless the object falloff names one; an input it does
+    /// not name is the age. On no object there is no object falloff.
+    #[test]
+    fn falloffs_use_half_range_except_for_a_named_one() {
+        let mut ranged = BlobFunction::new(FunctionType::Constant);
+        ranged.set_flag(FunctionFlags::RANGE, true);
+        ranged.set_clamp_range(0.0, 1.0);
+        let ranged = TagFunction::Blob(ranged);
+        let mut identity = BlobFunction::new(FunctionType::Identity);
+        identity.set_clamp_range(0.0, 1.0);
+        let identity = Arc::new(TagFunction::Blob(identity));
+        let [input, range] = ["screen effect input", "screen effect range"].map(FunctionName::of);
+        let falling = |object_falloff| ScreenEffectElement {
+            distance_falloff: Some(ranged.clone()),
+            time_falloff: Some(ranged.clone()),
+            angle_falloff: Some(ranged.clone()),
+            object_falloff,
+            ..element()
+        };
+        let by_range = falling(Some(NamedFunction { input: FunctionName::NONE, range, function: Arc::new(ranged.clone()) }));
+        assert_eq!(by_range.camera_falloff(1.0, 0.0), 0.25);
+        assert_eq!(by_range.falloff(0.25, None), 0.5);
+        assert_eq!(by_range.falloff(0.25, Some(FunctionsAt::fixed(&[(range, 0.75)]))), 0.375);
+        assert_eq!(by_range.falloff(0.25, Some(FunctionsAt::EMPTY)), 0.0, "a function that is off is 0");
+        let by_age = falling(Some(NamedFunction { input: FunctionName::NONE, range: FunctionName::NONE, function: Arc::clone(&identity) }));
+        assert_eq!(by_age.falloff(0.25, Some(FunctionsAt::EMPTY)), 0.125);
+        let by_input = falling(Some(NamedFunction { input, range: FunctionName::NONE, function: identity }));
+        assert_eq!(by_input.falloff(0.25, Some(FunctionsAt::fixed(&[(input, 0.75)]))), 0.375);
+    }
+
+    /// `draw precisely one` shows once however many live; the shaders of two
+    /// alike are both there, by layer and then by order, and no more than
+    /// eight.
+    #[test]
+    fn shaders_are_sorted_and_counted() {
+        let drawn = |path: &str, layer, order| ScreenEffectElement { shader: Some(ScreenShaderRef { shader: tag(b"rmss", path), layer, order }), ..element() };
+        let several = definition(vec![drawn("late", ScreenLayer::PostUi, 0), drawn("second", ScreenLayer::PreUi, 2), drawn("first", ScreenLayer::PreUi, 1)]);
+        let paths = |live: &[LiveScreen<'_>]| sampled(GameId::HaloReach, live).shaders.iter().map(|shader| shader.shader.path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&[alive(&several, 1.0)]), ["first", "second", "late"]);
+        assert_eq!(paths(&[alive(&several, 1.0), alive(&several, 2.0)]), ["first", "first", "second", "second", "late", "late"]);
+        let many: Vec<_> = (0..5).map(|_| alive(&several, 1.0)).collect();
+        assert_eq!(paths(&many).len(), MOST_SCREEN_SHADERS);
+        let once = definition(vec![ScreenEffectElement { precisely_one: true, ..drawn("once", ScreenLayer::PreUi, 0) }]);
+        assert_eq!(paths(&[alive(&once, 1.0), alive(&once, 2.0)]), ["once"]);
+        let disabled = definition(vec![ScreenEffectElement {
+            debug_disable: true,
+            ..drawn("disabled", ScreenLayer::PreTransparents, 0)
+        }]);
+        assert!(paths(&[alive(&disabled, 1.0)]).is_empty());
+    }
+
+    /// The blend constant goes in whole steps of 1/255, and none is no blur.
+    #[test]
+    fn the_blur_covers_in_whole_steps() {
+        let blur = |blur: [f32; 2]| Gen3ScreenSettings { blur, ..Default::default() }.blur();
+        assert_eq!(blur([0.0; 2]), None);
+        assert_eq!(blur([0.5, 0.25]), Some(150.0 / 255.0));
+        assert_eq!(blur([0.0, 1.0]), Some(1.0));
+    }
+
+    #[test]
+    fn color_replacement_uses_unclamped_mean_and_carries_clamped_weight() {
+        let mut sample = Gen3ScreenSettings::default();
+        let replace = |color_replace| Gen3ScreenSettings { color_replace, color_replace_strength: 1.0, ..Gen3ScreenSettings::default() };
+        sample.accumulate(&replace([1.0, 0.0, 0.0]), 0.5, [0.0; 3]);
+        assert_eq!(sample.color_replace, [1.0, 0.0, 0.0]);
+        let matrix = sample.color_matrix();
+        assert!((matrix[0][0] - 0.5).abs() < 1e-6);
+        assert!((matrix[3][0] - 0.5).abs() < 1e-6);
+
+        sample.accumulate(&replace([0.0, 1.0, 0.0]), 1.0, [0.0; 3]);
+        assert_eq!(sample.color_replace_strength, 1.0);
+        assert_eq!(sample.color_replace, [1.0 / 3.0, 2.0 / 3.0, 0.0]);
+        sample.accumulate(&replace([0.0, 0.0, 1.0]), 1.0, [0.0; 3]);
+        assert_eq!(sample.color_replace, [1.0 / 6.0, 1.0 / 3.0, 0.5]);
     }
 }
