@@ -37,8 +37,8 @@
 //! ~1.7 GB).
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::{File, Metadata};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::io::limits::count_within;
@@ -101,6 +101,7 @@ pub fn external_name_key(name: &str) -> u64 {
 #[derive(Debug)]
 pub struct Pck {
     path: PathBuf,
+    metadata: Metadata,
     /// Embedded soundbanks (`.bnk`) — carry the event graph and inline media.
     pub banks: Vec<PckEntry>,
     /// Streamed media (`.wem`) referenced by the banks' event graph.
@@ -116,6 +117,7 @@ impl Pck {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
         let mut file = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let metadata = file.metadata().map_err(|e| format!("stat pck: {e}"))?;
 
         let mut fixed = [0u8; 28];
         file.read_exact(&mut fixed)
@@ -143,7 +145,7 @@ impl Pck {
             ));
         }
         // Checked against the file before allocating: the sizes are its word.
-        let file_len = file.metadata().map_err(|e| format!("stat pck: {e}"))?.len();
+        let file_len = metadata.len();
         if 28 + sections_len as u64 > file_len {
             return Err(format!(
                 "AKPK section sizes ({sections_len}) run past the {file_len}-byte package"
@@ -160,6 +162,7 @@ impl Pck {
 
         Ok(Self {
             path,
+            metadata,
             banks,
             streams,
             externals,
@@ -174,7 +177,7 @@ impl Pck {
     /// Read `size` bytes at an absolute `offset` in the `.pck` (for embedded
     /// `.wem` slices whose location was computed from a bank's DIDX/DATA).
     pub fn read_range(&self, offset: u64, size: u64) -> Result<Vec<u8>, String> {
-        let mut file = File::open(&self.path).map_err(|e| format!("reopen pck: {e}"))?;
+        let mut file = self.file().map_err(|e| format!("reopen pck: {e}"))?;
         let file_len = file.metadata().map_err(|e| format!("stat pck: {e}"))?.len();
         if offset.checked_add(size).is_none_or(|end| end > file_len) {
             return Err(format!(
@@ -187,6 +190,28 @@ impl Pck {
         file.read_exact(&mut buf)
             .map_err(|e| format!("read: {e}"))?;
         Ok(buf)
+    }
+
+    /// The package file, opened for one reader: a handle has one seek
+    /// position, which two workers must not share.
+    pub fn file(&self) -> io::Result<File> {
+        let file = File::open(&self.path)?;
+        let now = file.metadata()?;
+        // The offsets in this index are only valid for the package it read.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (now.dev(), now.ino()) != (self.metadata.dev(), self.metadata.ino()) {
+                return Err(io::Error::other("package was replaced"));
+            }
+        }
+        if now.len() < self.metadata.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "package was truncated"));
+        }
+        if now.len() != self.metadata.len() || now.modified().ok() != self.metadata.modified().ok() {
+            return Err(io::Error::other("package was modified"));
+        }
+        Ok(file)
     }
 
     pub fn path(&self) -> &Path {

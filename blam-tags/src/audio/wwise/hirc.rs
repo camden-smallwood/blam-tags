@@ -12,7 +12,7 @@
 //! ```
 //!
 //! Objects are spread across hundreds of banks, so an index is built by
-//! merging every bank's HIRC (see [`HircIndex`] / [`super::WwiseBanks`]).
+//! merging every bank's HIRC (see [`HircIndex`]).
 //!
 //! Two object layouts are in play, reverse-engineered from the shipping banks
 //! of the games that use each — bank version 88 (Halo 4) and 150 (Campaign

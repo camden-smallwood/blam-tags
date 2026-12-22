@@ -12,9 +12,9 @@
 //!
 //! **Per title** ([`WorldReverb::set_game`]): the parameters first pass
 //! through the title's own conversion as the research measured it
-//! ([`title_parameters`], [`ReverbTuning::for_game`]): ODST's XAudio2
-//! parameter quantization, Halo 2's normalized room and reflections
-//! controls, and Reach's per-parameter slew of a retuned slot
+//! ([`ReverbRules`], [`title_parameters`], [`ReverbTuning::with_rules`]):
+//! ODST's XAudio2 parameter quantization, Halo 2's normalized room and
+//! reflections controls, and Reach's per-parameter slew of a retuned slot
 //! ([`slew_frequency_hz`], [`slew_level_db`]). These are parameter parity,
 //! not an emulation of the titles' reverb output.
 //!
@@ -43,6 +43,7 @@ use blam_tags::game::GameId;
 use super::bus::{Ramp, db_to_linear, ms_to_frames};
 use super::layout::OutputLayout;
 use crate::MIX_RATE;
+use crate::audio_rules::{AudioRules, ReverbRules};
 use crate::wwise::aux_reverb::{AuxReverb, AuxReverbParams};
 use crate::wwise::matrix_reverb::ReturnLayout;
 
@@ -153,20 +154,21 @@ fn unit(v: f32) -> f32 {
 /// A room's parameters as the title's backend receives them (research
 /// `acoustic-dsp.md` §3, `verify_dsp.py`):
 ///
-/// - **ODST** (`0x140788610` → `0x1407878F0`, the 57-byte XAudio2
-///   parameter structure; 37/37 environments): room, room HF, reflections
-///   and late-reverb levels truncated to hundredths of a dB; the
-///   reflections delay `trunc(clamp(ms, 1, 299))` ms; the late delay
+/// - **ODST** ([`ReverbRules::hundredths`]; `0x140788610` →
+///   `0x1407878F0`, the 57-byte XAudio2 parameter structure; 37/37
+///   environments): room, room HF, reflections and late-reverb levels
+///   truncated to hundredths of a dB; the reflections delay
+///   `trunc(clamp(ms, 1, 299))` ms; the late delay
 ///   `trunc(min(ms, 84))` ms (85 and up become 84); diffusion in fifteenths
 ///   (`trunc(15·d)`); density in percent; an HF ratio at or above one
 ///   multiplies the decay time (`decay · max(1, ratio)`: it moves the low
 ///   EQ, while a ratio below one moves the high EQ, the damping here). The
 ///   wet/dry mix starts at 100 % wet, which the room return already is.
 /// - Every other title passes them through unchanged (Halo 2's normalized
-///   levels are applied in [`ReverbTuning::for_game`]).
-pub fn title_parameters(room: &RoomParams, game: Option<GameId>) -> RoomParams {
+///   levels are applied in [`ReverbTuning::with_rules`]).
+pub fn title_parameters(room: &RoomParams, rules: &ReverbRules) -> RoomParams {
     let mut r = room.clone();
-    if game == Some(GameId::Halo3Odst) {
+    if rules.hundredths {
         let hundredths = |db: f32| if db.is_finite() { (db * 100.0).trunc() / 100.0 } else { db };
         r.room_db = hundredths(r.room_db);
         r.room_hf_db = hundredths(r.room_hf_db);
@@ -207,9 +209,9 @@ pub fn h2_reflections_control(reflections_db: f32) -> f32 {
 
 /// The room's level stages: early and late output gains, the room-HF shelf
 /// gain and its coefficient.
-fn level_stages(room_db: f32, room_hf_db: f32, reflections_db: f32, reverb_db: f32, hf_reference_hz: f32, game: Option<GameId>) -> (f32, f32, f32, f32) {
-    let (early, late) = if game == Some(GameId::Halo2) {
-        // The backend takes the two normalized controls (backend
+fn level_stages(room_db: f32, room_hf_db: f32, reflections_db: f32, reverb_db: f32, hf_reference_hz: f32, rules: &ReverbRules) -> (f32, f32, f32, f32) {
+    let (early, late) = if rules.normalized {
+        // Halo 2's backend takes the two normalized controls (backend
         // parameters, not sample gains: here applied as the room's linear
         // output level and the reflections' level, a labelled
         // approximation of the H2 backend).
@@ -226,13 +228,13 @@ fn level_stages(room_db: f32, room_hf_db: f32, reflections_db: f32, reverb_db: f
 impl ReverbTuning {
     /// The tuning of `room` with no title conversion.
     pub fn from_room(room: &RoomParams) -> Self {
-        Self::for_game(room, None)
+        Self::with_rules(room, &AudioRules::of(None).reverb)
     }
 
-    /// The tuning of `room` after `game`'s parameter conversion
+    /// The tuning of `room` after a title's parameter conversion
     /// ([`title_parameters`]; Halo 2's normalized levels).
-    pub fn for_game(room: &RoomParams, game: Option<GameId>) -> Self {
-        let room = &title_parameters(room, game);
+    pub fn with_rules(room: &RoomParams, rules: &ReverbRules) -> Self {
+        let room = &title_parameters(room, rules);
         let density = unit(room.density);
         let diffusion = unit(room.diffusion);
         let delay_scale = 0.6 + 0.4 * density;
@@ -249,7 +251,7 @@ impl ReverbTuning {
         let late_s = if room.reverb_delay_s.is_finite() { room.reverb_delay_s.clamp(0.0, 0.1) } else { 0.0 };
         let reflections_frames = ((reflections_s * MIX_RATE as f32) as usize).min(MAX_PREDELAY_FRAMES - 1);
         let late_frames = (((reflections_s + late_s) * MIX_RATE as f32) as usize).min(MAX_PREDELAY_FRAMES - 1);
-        let (early_gain, late_gain, hf_gain, hf_coefficient) = level_stages(room.room_db, room.room_hf_db, room.reflections_db, room.reverb_db, room.hf_reference_hz, game);
+        let (early_gain, late_gain, hf_gain, hf_coefficient) = level_stages(room.room_db, room.room_hf_db, room.reflections_db, room.reverb_db, room.hf_reference_hz, rules);
         ReverbTuning { comb_feedback, damp, allpass_feedback: 0.3 + 0.4 * diffusion, delay_scale, reflections_frames, late_frames, early_gain, late_gain, hf_gain, hf_coefficient }
     }
 }
@@ -323,8 +325,8 @@ pub struct Reverb {
     /// quietly the slot clears and stops processing.
     quiet: bool,
     pub runaway_resets: u64,
-    /// The title whose parameter conversion applies (`None`: none).
-    game: Option<GameId>,
+    /// The title's parameter conversion and slew.
+    rules: &'static ReverbRules,
     /// The room as last configured (before the title conversion).
     params: Option<RoomParams>,
     /// A Reach preset retune still moving toward its target.
@@ -350,7 +352,7 @@ impl Reverb {
     pub fn new() -> Self {
         let combs: [Vec<Comb>; 2] = [0usize, STEREO_SPREAD].map(|spread| COMB_TUNING.iter().map(|&n| Comb::new(scaled(n + spread, 1.0))).collect());
         let allpasses: [Vec<Allpass>; 2] = [0usize, STEREO_SPREAD].map(|spread| ALLPASS_TUNING.iter().map(|&n| Allpass::new(scaled(n + spread, 1.0))).collect());
-        Reverb { combs, allpasses, predelay: vec![[0.0; 2]; MAX_PREDELAY_FRAMES], write: 0, hf_state: [0.0; 2], tuning: None, input: Ramp::new(0.0), environment: None, quiet: true, runaway_resets: 0, game: None, params: None, slew: None, native: None, silent_run: 0, native_layout: ReturnLayout::Stereo }
+        Reverb { combs, allpasses, predelay: vec![[0.0; 2]; MAX_PREDELAY_FRAMES], write: 0, hf_state: [0.0; 2], tuning: None, input: Ramp::new(0.0), environment: None, quiet: true, runaway_resets: 0, rules: &AudioRules::of(None).reverb, params: None, slew: None, native: None, silent_run: 0, native_layout: ReturnLayout::Stereo }
     }
 
     /// Tune for `room`. A slot that is quiet starts from clean history; a
@@ -378,11 +380,11 @@ impl Reverb {
     /// (blam-sim `sound_environment_state`), which the session receives as
     /// stepped `SetRooms` values.
     pub fn configure(&mut self, room: &RoomParams) {
-        let mut tuning = ReverbTuning::for_game(room, self.game);
+        let mut tuning = ReverbTuning::with_rules(room, self.rules);
         let ringing = !self.quiet && self.tuning.is_some();
         let moving = self.slew.take();
         if ringing
-            && self.game == Some(GameId::HaloReach)
+            && self.rules.slews
             && room.transition_ms.is_finite()
             && room.transition_ms > 0.0
             && let Some(previous) = &self.params
@@ -390,7 +392,7 @@ impl Reverb {
             let slew = Slew { now: moving.map_or(slew_values(previous), |s| s.now), target: slew_values(room), seconds: room.transition_ms / 1000.0 };
             if slew.now.iter().all(|v| v.is_finite()) && slew.now != slew.target {
                 let [hf, room_db, room_hf_db, reflections_db, reverb_db] = slew.now;
-                (tuning.early_gain, tuning.late_gain, tuning.hf_gain, tuning.hf_coefficient) = level_stages(room_db, room_hf_db, reflections_db, reverb_db, hf, self.game);
+                (tuning.early_gain, tuning.late_gain, tuning.hf_gain, tuning.hf_coefficient) = level_stages(room_db, room_hf_db, reflections_db, reverb_db, hf, self.rules);
                 self.slew = Some(slew);
             }
         }
@@ -489,16 +491,17 @@ impl Reverb {
         self.native.as_ref().map(|n| n.params())
     }
 
-    /// The title whose parameter conversion applies to the next
-    /// [`Self::configure`] (the current preset is converted again).
-    pub fn set_game(&mut self, game: Option<GameId>) {
-        if self.game == game {
+    /// The title's rules from the next [`Self::configure`] (the current
+    /// preset is converted again). The rules already in force, the same row
+    /// of [`AudioRules::of`], leave a running slew alone.
+    pub fn set_rules(&mut self, rules: &'static ReverbRules) {
+        if std::ptr::eq(self.rules, rules) {
             return;
         }
-        self.game = game;
+        self.rules = rules;
         self.slew = None;
         if let (Some(room), Some(t)) = (self.params.clone(), self.tuning.as_mut()) {
-            *t = ReverbTuning::for_game(&room, game);
+            *t = ReverbTuning::with_rules(&room, rules);
         }
     }
 
@@ -548,7 +551,7 @@ impl Reverb {
             let done = slew.advance(frames);
             let [hf, room_db, room_hf_db, reflections_db, reverb_db] = slew.now;
             if let Some(t) = self.tuning.as_mut() {
-                (t.early_gain, t.late_gain, t.hf_gain, t.hf_coefficient) = level_stages(room_db, room_hf_db, reflections_db, reverb_db, hf, self.game);
+                (t.early_gain, t.late_gain, t.hf_gain, t.hf_coefficient) = level_stages(room_db, room_hf_db, reflections_db, reverb_db, hf, self.rules);
             }
             if done {
                 self.slew = None;
@@ -1055,8 +1058,8 @@ pub struct WorldReverb {
     own: Vec<Vec<f32>>,
     /// Which of [`Self::own`] were written this span.
     own_live: Vec<bool>,
-    /// The world's title ([`Self::set_game`]).
-    game: Option<GameId>,
+    /// The world's title's rules ([`Self::set_game`]).
+    rules: &'static ReverbRules,
     /// The layout the returns land on ([`Self::set_layout`]).
     layout: OutputLayout,
 }
@@ -1098,7 +1101,7 @@ impl WorldReverb {
             through: Ramp::new(0.0),
             own: vec![Vec::new(); slots + 1],
             own_live: vec![false; slots + 1],
-            game: None,
+            rules: &AudioRules::of(None).reverb,
             layout: OutputLayout::Stereo,
         }
     }
@@ -1137,7 +1140,7 @@ impl WorldReverb {
         let extra = unmatched.saturating_sub(free);
         for _ in 0..extra {
             let mut slot = Slot::new();
-            slot.reverb.set_game(self.game);
+            slot.reverb.set_rules(self.rules);
             slot.reverb.set_native_layout(native_layout(self.layout));
             slot.set_output(None, 0, self.layout);
             self.slots.push(slot);
@@ -1235,11 +1238,11 @@ impl WorldReverb {
     }
 
     /// The world's title: every slot converts its parameters as that title
-    /// does ([`title_parameters`], [`ReverbTuning::for_game`]).
+    /// does ([`title_parameters`], [`ReverbTuning::with_rules`]).
     pub fn set_game(&mut self, game: GameId) {
-        self.game = Some(game);
+        self.rules = &AudioRules::of(Some(game)).reverb;
         for slot in &mut self.slots {
-            slot.reverb.set_game(Some(game));
+            slot.reverb.set_rules(self.rules);
         }
     }
 
@@ -1360,7 +1363,7 @@ impl WorldReverb {
             // (h3-guardian-wet.md: the wet output matched the room buffers
             // times the native gains with zero error), so a new block
             // steps at the update. Other titles move over the step.
-            let lanes = if self.game == Some(GameId::Halo3) { 0 } else { frames.max(1) };
+            let lanes = if self.rules.steps_lanes { 0 } else { frames.max(1) };
             // Halo 2 is nondirectional: its environment update writes the
             // azimuth image (`0x44FFC0` → `0x430e40`, stored by `0x48F310`
             // in `sound_dsound_pc.cpp`), but nothing in the MCC build reads
@@ -1368,7 +1371,7 @@ impl WorldReverb {
             // (`AIL_set_digital_master_reverb(_levels)`) from the settings
             // and gains alone (research wave 9, g1:260). So its rooms are
             // heard all around whatever gains a slot carries.
-            let directional = if self.game == Some(GameId::Halo2) { [1.0; 4] } else { update.directional };
+            let directional = if self.rules.directional { update.directional } else { [1.0; 4] };
             slot.set_output(Some(directional), lanes, self.layout);
         }
         self.room = self.slots.iter().filter(|s| s.reverb.input.target() > 0.0).max_by(|a, b| a.reverb.input.target().total_cmp(&b.reverb.input.target())).and_then(|s| s.room.clone());
@@ -1531,6 +1534,10 @@ impl WorldReverb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rules_of(game: GameId) -> &'static ReverbRules {
+        &AudioRules::of(Some(game)).reverb
+    }
 
     fn room() -> RoomParams {
         RoomParams {
@@ -1797,7 +1804,7 @@ mod tests {
     #[test]
     fn odst_quantizes_like_its_backend() {
         let r = RoomParams { room_db: -12.3456, room_hf_db: -3.009, reflections_db: -0.999, reverb_db: 1.2345, reflections_delay_s: 0.0004, reverb_delay_s: 0.0909, diffusion: 0.99, density: 0.5, decay_hf_ratio: 1.5, decay_time_s: 2.0, ..room() };
-        let o = title_parameters(&r, Some(GameId::Halo3Odst));
+        let o = title_parameters(&r, rules_of(GameId::Halo3Odst));
         assert!((o.room_db + 12.34).abs() < 1e-5);
         assert!((o.room_hf_db + 3.0).abs() < 1e-5);
         assert!((o.reflections_db + 0.99).abs() < 1e-5);
@@ -1809,12 +1816,12 @@ mod tests {
         assert!((o.diffusion - 14.0 / 15.0).abs() < 1e-6);
         // A ratio at or above one multiplies the decay.
         assert!((o.decay_time_s - 3.0).abs() < 1e-6);
-        let p = title_parameters(&RoomParams { reflections_delay_s: 0.5, decay_hf_ratio: 0.5, ..r.clone() }, Some(GameId::Halo3Odst));
+        let p = title_parameters(&RoomParams { reflections_delay_s: 0.5, decay_hf_ratio: 0.5, ..r.clone() }, rules_of(GameId::Halo3Odst));
         assert!((p.reflections_delay_s - 0.299).abs() < 1e-7);
         assert!((p.decay_time_s - 2.0).abs() < 1e-6);
         // Other titles pass through.
-        assert_eq!(title_parameters(&r, Some(GameId::Halo3)), r);
-        assert_eq!(title_parameters(&r, None), r);
+        assert_eq!(title_parameters(&r, rules_of(GameId::Halo3)), r);
+        assert_eq!(title_parameters(&r, &AudioRules::of(None).reverb), r);
     }
 
     /// Halo 2's normalized controls (`0x48DB60`, `verify_classic_pas.py`).
@@ -1826,7 +1833,7 @@ mod tests {
         assert!((h2_reflections_control(-12.0) - 0.8).abs() < 1e-6);
         assert_eq!(h2_reflections_control(10.0), 1.0);
         let r = RoomParams { room_db: -10.0, reflections_db: -12.0, reverb_db: 0.0, ..room() };
-        let t = ReverbTuning::for_game(&r, Some(GameId::Halo2));
+        let t = ReverbTuning::with_rules(&r, rules_of(GameId::Halo2));
         assert!((t.early_gain - 0.9 * 0.8).abs() < 1e-5);
         assert!((t.late_gain - 0.9).abs() < 1e-5);
         // Without the title: the crate's dB mapping.
@@ -1863,7 +1870,7 @@ mod tests {
         let quiet = RoomParams { room_db: -64.0, transition_ms: 1000.0, ..named("a", 1000.0) };
         let loud = RoomParams { room_db: 0.0, ..quiet.clone() };
         let mut reach = Reverb::new();
-        reach.set_game(Some(GameId::HaloReach));
+        reach.set_rules(rules_of(GameId::HaloReach));
         reach.configure(&quiet);
         reach.input.set(1.0, 0);
         let mut send = vec![0.0f32; 2048];
@@ -1882,7 +1889,7 @@ mod tests {
         let half = reach.tuning.map(|t| t.late_gain).unwrap_or(0.0);
         assert!((half - db_to_linear(-32.0)).abs() < 1e-4, "{half}");
         let mut other = Reverb::new();
-        other.set_game(Some(GameId::Halo3));
+        other.set_rules(rules_of(GameId::Halo3));
         other.configure(&quiet);
         other.input.set(1.0, 0);
         other.process(&send, &mut out, 1024);
@@ -1898,7 +1905,7 @@ mod tests {
         let quiet = RoomParams { room_db: -64.0, transition_ms: 1000.0, ..named("a", 1000.0) };
         let loud = RoomParams { room_db: 0.0, ..quiet.clone() };
         let mut odst = Reverb::new();
-        odst.set_game(Some(GameId::Halo3Odst));
+        odst.set_rules(rules_of(GameId::Halo3Odst));
         odst.configure(&quiet);
         odst.input.set(1.0, 0);
         let mut send = vec![0.0f32; 2048];
@@ -1908,7 +1915,7 @@ mod tests {
         assert!(!odst.is_quiet(), "the slot rings");
         odst.configure(&loud);
         assert!(odst.slew.is_none());
-        let expected = ReverbTuning::for_game(&loud, Some(GameId::Halo3Odst)).late_gain;
+        let expected = ReverbTuning::with_rules(&loud, rules_of(GameId::Halo3Odst)).late_gain;
         assert!((odst.tuning.map(|t| t.late_gain).unwrap_or(0.0) - expected).abs() < 1e-6);
         assert!(!odst.is_quiet(), "the retune keeps the tail");
     }

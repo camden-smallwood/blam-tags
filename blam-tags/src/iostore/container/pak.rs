@@ -32,6 +32,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::Path;
 
 use super::oodle::{self, OodleCodec};
@@ -341,8 +342,7 @@ impl PakArchive {
 
     /// Decompressed size of `path` without reading its payload.
     pub fn uncompressed_len(&self, path: &str) -> Result<u64> {
-        let f = self.lookup(path)?;
-        Ok(decode_entry(&self.encoded, f.encoded_at)?.uncompressed_size)
+        Ok(self.entry(path)?.uncompressed_size)
     }
 
     fn lookup(&self, path: &str) -> Result<&PakFile> {
@@ -352,13 +352,25 @@ impl PakArchive {
             .ok_or_else(|| IoStoreError::NotFound(path.to_string()))
     }
 
+    fn entry(&self, path: &str) -> Result<PakEntry> {
+        decode_entry(&self.encoded, self.lookup(path)?.encoded_at)
+    }
+
     /// Read and decompress one file. `path` may be either the mounted path or
     /// the container-relative one.
     pub fn read(&mut self, path: &str) -> Result<Vec<u8>> {
-        let entry = {
-            let f = self.lookup(path)?;
-            decode_entry(&self.encoded, f.encoded_at)?
-        };
+        let entry = self.entry(path)?;
+        self.read_entry(&entry, 0..entry.uncompressed_size)
+    }
+
+    /// Bytes `range` of the unpacked file; only the compression blocks it
+    /// touches are read. An end past the file is an error.
+    pub fn read_range(&mut self, path: &str, range: Range<u64>) -> Result<Vec<u8>> {
+        let entry = self.entry(path)?;
+        self.read_entry(&entry, range)
+    }
+
+    fn read_entry(&mut self, entry: &PakEntry, range: Range<u64>) -> Result<Vec<u8>> {
         // Every size here is an index word, so the payload is checked against
         // the file before anything is allocated for it.
         let data_at = entry
@@ -369,61 +381,81 @@ impl PakArchive {
         if data_at.checked_add(entry.size).is_none_or(|end| end > file_len) {
             return Err(IoStoreError::Truncated("pak entry past end of file"));
         }
-        self.file.seek(SeekFrom::Start(data_at))?;
-        let mut raw = vec![0u8; entry.size as usize];
-        self.file.read_exact(&mut raw)?;
-
         if entry.method == 0 {
-            return Ok(raw);
+            check_range(entry, &range)?;
+            return read_at(&mut self.file, data_at + range.start, range.end - range.start);
         }
         let method = self
             .methods
             .get((entry.method as usize).wrapping_sub(1))
-            .ok_or(IoStoreError::Truncated("compression method index out of range"))?
-            .clone();
-        decode_blocks(&*self.codec, &method, &raw, &entry)
+            .ok_or(IoStoreError::Truncated("compression method index out of range"))?;
+        decode_blocks(&*self.codec, method, &mut self.file, data_at, entry, range)
     }
 }
 
-/// Decompress a compressed entry's blocks out of its payload `raw`.
-///
-/// The decoded size is the index's word and is not bounded by the payload, so
-/// buffers are reserved fallibly: a corrupt size is an error rather than an
-/// allocation failure that aborts. The blocks must produce exactly that size.
-fn decode_blocks(codec: &dyn OodleCodec, method: &str, raw: &[u8], entry: &PakEntry) -> Result<Vec<u8>> {
+fn check_range(entry: &PakEntry, range: &Range<u64>) -> Result<()> {
+    if range.start > range.end || range.end > entry.uncompressed_size {
+        return Err(IoStoreError::Truncated("pak range past the end of its file"));
+    }
+    Ok(())
+}
+
+/// An empty buffer with room for `len` bytes. The decoded sizes are the index's
+/// word and are not bounded by the payload, so it is reserved fallibly: a
+/// corrupt size is an error rather than an allocation failure that aborts.
+fn reserve(len: u64) -> Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    usize::try_from(len)
+        .ok()
+        .and_then(|len| buffer.try_reserve_exact(len).ok())
+        .ok_or(IoStoreError::Truncated("pak entry's decoded size cannot be allocated"))?;
+    Ok(buffer)
+}
+
+fn read_at(input: &mut (impl Read + Seek), at: u64, len: u64) -> Result<Vec<u8>> {
+    input.seek(SeekFrom::Start(at))?;
+    let mut bytes = reserve(len)?;
+    bytes.resize(len as usize, 0);
+    input.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Decompress bytes `range` of a compressed entry's file out of its payload,
+/// which begins at `data_at` of `input`: the blocks the range touches, read and
+/// decoded one after the other. The blocks together must produce exactly the
+/// entry's size.
+fn decode_blocks(codec: &dyn OodleCodec, method: &str, input: &mut (impl Read + Seek), data_at: u64, entry: &PakEntry, range: Range<u64>) -> Result<Vec<u8>> {
+    check_range(entry, &range)?;
     // Single-block entries encode no block size; the block covers the whole
     // payload, so the uncompressed length is the output size.
-    let block_out = if entry.block_size != 0 { entry.block_size as u64 } else { entry.uncompressed_size };
-    let reserve = |n: u64| -> Result<Vec<u8>> {
-        let mut buffer = Vec::new();
-        usize::try_from(n)
-            .ok()
-            .and_then(|n| buffer.try_reserve_exact(n).ok())
-            .ok_or(IoStoreError::Truncated("pak entry's decoded size cannot be allocated"))?;
-        Ok(buffer)
-    };
-
-    let mut out = reserve(entry.uncompressed_size)?;
-    let mut left = entry.uncompressed_size;
-    for &(start, size) in &entry.blocks {
-        if left == 0 {
-            return Err(IoStoreError::Truncated("pak entry has more blocks than its size covers"));
-        }
-        let end = start.checked_add(size).ok_or(IoStoreError::Truncated("pak block past payload"))?.min(entry.size);
-        let src = usize::try_from(start)
-            .ok()
-            .zip(usize::try_from(end).ok())
-            .and_then(|(start, end)| raw.get(start..end))
-            .ok_or(IoStoreError::Truncated("pak block past payload"))?;
-        let want = left.min(block_out);
-        let mut dst = reserve(want)?;
-        dst.resize(want as usize, 0);
-        decompress_block(codec, method, src, &mut dst)?;
-        out.extend_from_slice(&dst);
-        left -= want;
+    let block_len = if entry.block_size != 0 { u64::from(entry.block_size) } else { entry.uncompressed_size };
+    let expected = if block_len == 0 { 0 } else { entry.uncompressed_size.div_ceil(block_len) };
+    let found = entry.blocks.len() as u64;
+    if found > expected {
+        return Err(IoStoreError::Truncated("pak entry has more blocks than its size covers"));
     }
-    if left != 0 {
+    if found < expected {
         return Err(IoStoreError::Truncated("pak entry's blocks decode short of its size"));
+    }
+
+    let past_payload = || IoStoreError::Truncated("pak block past payload");
+    let mut out = reserve(range.end - range.start)?;
+    let mut block_from = 0u64;
+    for &(start, size) in &entry.blocks {
+        // The part of the unpacked file this block is.
+        let from = block_from;
+        let to = from.saturating_add(block_len).min(entry.uncompressed_size);
+        block_from = to;
+        if to <= range.start || from >= range.end {
+            continue;
+        }
+        let end = start.checked_add(size).ok_or_else(past_payload)?.min(entry.size);
+        let src = read_at(input, data_at + start, end.checked_sub(start).ok_or_else(past_payload)?)?;
+        let mut block = reserve(to - from)?;
+        block.resize((to - from) as usize, 0);
+        decompress_block(codec, method, &src, &mut block)?;
+        let wanted = (range.start.max(from) - from) as usize..(range.end.min(to) - from) as usize;
+        out.extend_from_slice(block.get(wanted).ok_or_else(past_payload)?);
     }
     Ok(out)
 }
@@ -525,18 +557,36 @@ impl PakSet {
         self.owner.contains_key(&pak_set_key(mounted_path))
     }
 
+    /// Decompressed file size in the winning container.
+    pub fn uncompressed_len(&self, mounted_path: &str) -> Result<u64> {
+        let (index, cooked) = self.owner.get(&pak_set_key(mounted_path))
+            .ok_or_else(|| IoStoreError::NotFound(mounted_path.to_owned()))?;
+        self.paks.get(*index)
+            .ok_or_else(|| IoStoreError::NotFound(mounted_path.to_owned()))?
+            .uncompressed_len(cooked)
+    }
+
+    /// The container that wins `mounted_path` (case-insensitive), and the path
+    /// as it spells it.
+    fn provider(&mut self, mounted_path: &str) -> Result<(&mut PakArchive, String)> {
+        let not_found = || IoStoreError::NotFound(mounted_path.to_string());
+        let (index, cooked) = self.owner.get(&pak_set_key(mounted_path)).cloned().ok_or_else(not_found)?;
+        let pak = self.paks.get_mut(index).ok_or_else(not_found)?;
+        Ok((pak, cooked))
+    }
+
     /// Read a file by mounted path (case-insensitive) from the container that
     /// wins it.
     pub fn read(&mut self, mounted_path: &str) -> Result<Vec<u8>> {
-        let (i, cooked) = self
-            .owner
-            .get(&pak_set_key(mounted_path))
-            .cloned()
-            .ok_or_else(|| IoStoreError::NotFound(mounted_path.to_string()))?;
-        self.paks
-            .get_mut(i)
-            .ok_or_else(|| IoStoreError::NotFound(mounted_path.to_string()))?
-            .read(&cooked)
+        let (pak, cooked) = self.provider(mounted_path)?;
+        pak.read(&cooked)
+    }
+
+    /// [`PakArchive::read_range`] of a file by mounted path, as [`Self::read`]
+    /// finds it.
+    pub fn read_range(&mut self, mounted_path: &str, range: Range<u64>) -> Result<Vec<u8>> {
+        let (pak, cooked) = self.provider(mounted_path)?;
+        pak.read_range(&cooked, range)
     }
 }
 
@@ -590,28 +640,84 @@ mod tests {
         PakEntry { offset: 0, size: raw.len() as u64, uncompressed_size, method: 1, block_size, blocks }
     }
 
+    /// The whole file of `entry`, whose payload is `raw`.
+    fn decode_whole(raw: &[u8], entry: &PakEntry) -> Result<Vec<u8>> {
+        decode_blocks(&*oodle::default_codec(), "zlib", &mut std::io::Cursor::new(raw), 0, entry, 0..entry.uncompressed_size)
+    }
+
+    /// A range of a file is that span of the whole file, wherever it lies
+    /// between the blocks, and no other block is touched.
+    #[test]
+    fn a_range_is_the_same_span_of_the_whole_file() {
+        let file: Vec<u8> = (0..10_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let packed: Vec<Vec<u8>> = file.chunks(4096).map(zlib).collect();
+        let sizes: Vec<u32> = packed.iter().map(|block| block.len() as u32).collect();
+        let stored_flags: u32 = (1 << 31) | (1 << 30);
+        let packed_flags: u32 = stored_flags | (1 << 29) | (1 << 23) | (3 << 6) | (4096 >> 11);
+        let stored_at = 7u32;
+        let packed_at = stored_at + entry_header_len(0, 0) as u32 + file.len() as u32;
+        let words = [stored_flags, stored_at, file.len() as u32, packed_flags, packed_at, file.len() as u32, sizes.iter().sum()];
+        let encoded: Vec<u8> = words.iter().chain(&sizes).flat_map(|word| word.to_le_bytes()).collect();
+
+        let mut bytes = vec![0u8; stored_at as usize + entry_header_len(0, 0) as usize];
+        bytes.extend_from_slice(&file);
+        bytes.resize(bytes.len() + entry_header_len(1, 3) as usize, 0);
+        let first_block = bytes.len();
+        bytes.extend(packed.concat());
+        let path = std::env::temp_dir().join(format!("blamtags_pak_range-{}.pak", std::process::id()));
+        let open = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).expect("write fixture");
+            let named = |name: &str, encoded_at| PakFile { path: name.to_owned(), mounted_path: name.to_owned(), encoded_at };
+            PakArchive {
+                file: File::open(&path).expect("open fixture"),
+                mount: String::new(),
+                methods: vec!["Zlib".to_owned()],
+                codec: oodle::default_codec(),
+                files: vec![named("stored", 0), named("packed", 12)],
+                by_path: HashMap::from([("stored".to_owned(), 0), ("packed".to_owned(), 1)]),
+                encoded: encoded.clone(),
+            }
+        };
+
+        let mut pak = open(&bytes);
+        for name in ["stored", "packed"] {
+            assert_eq!(pak.read(name).expect(name), file, "{name}");
+            for span in [0..1usize, 4000..4200, 4096..8192, 1..9_999, 9_999..10_000, 5..5, 10_000..10_000] {
+                let range = span.start as u64..span.end as u64;
+                assert_eq!(pak.read_range(name, range).expect(name), &file[span.clone()], "{name} {span:?}");
+            }
+            assert!(pak.read_range(name, 9_999..10_001).is_err(), "{name}: past the end");
+        }
+        drop(pak);
+
+        bytes[first_block..first_block + packed[0].len()].fill(0xFF);
+        let mut damaged = open(&bytes);
+        assert!(damaged.read("packed").is_err());
+        assert_eq!(damaged.read_range("packed", 4096..10_000).expect("the first block is not needed"), &file[4096..]);
+        drop(damaged);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn blocks_that_cover_less_than_the_entry_size_are_an_error_not_a_short_file() {
-        let codec = oodle::default_codec();
         let raw = zlib(&[1, 2, 3, 4]);
         let whole = entry(&raw, 4, 0, vec![(0, raw.len() as u64)]);
-        assert_eq!(decode_blocks(&*codec, "zlib", &raw, &whole).unwrap(), [1, 2, 3, 4]);
+        assert_eq!(decode_whole(&raw, &whole).unwrap(), [1, 2, 3, 4]);
         // Two blocks of four promised, one present.
         let short = entry(&raw, 8, 4, vec![(0, raw.len() as u64)]);
-        assert!(decode_blocks(&*codec, "zlib", &raw, &short).is_err());
+        assert!(decode_whole(&raw, &short).is_err());
         // A surplus block past the size is refused too.
         let surplus = entry(&raw, 4, 4, vec![(0, raw.len() as u64), (0, raw.len() as u64)]);
-        assert!(decode_blocks(&*codec, "zlib", &raw, &surplus).is_err());
+        assert!(decode_whole(&raw, &surplus).is_err());
     }
 
     #[test]
     fn a_decoded_size_that_cannot_be_allocated_is_an_error_not_an_abort() {
-        let codec = oodle::default_codec();
         let raw = zlib(&[1, 2, 3, 4]);
         let huge = entry(&raw, u64::MAX / 2, 0, vec![(0, raw.len() as u64)]);
-        assert!(decode_blocks(&*codec, "zlib", &raw, &huge).is_err());
+        assert!(decode_whole(&raw, &huge).is_err());
         let overflowing = entry(&raw, 4, 0, vec![(u64::MAX, 2)]);
-        assert!(decode_blocks(&*codec, "zlib", &raw, &overflowing).is_err());
+        assert!(decode_whole(&raw, &overflowing).is_err());
     }
 
     #[test]

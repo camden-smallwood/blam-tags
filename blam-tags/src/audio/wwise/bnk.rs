@@ -17,7 +17,12 @@
 //! Media-only banks carry `BKHD`+`DIDX`+`DATA` and no `HIRC`; the event graph
 //! lives in other banks. Streamed sounds have no DIDX entry — their bytes are
 //! loose `.wem` in `sfxstream.pck` instead. Resolution therefore spans every
-//! bank (see the parent module's `WwiseBanks`).
+//! bank.
+//!
+//! Nearly all of a bank is its `DATA`. [`Bnk`] holds a whole one;
+//! [`BankIndex`] reads the rest and says where each embedded file lies.
+
+use std::io::{Read, Seek, SeekFrom};
 
 use crate::io::slice::{bytes as bytes_at, f32_at, u16_at, u32_at};
 use crate::io::Endian::Le;
@@ -247,12 +252,105 @@ impl Bnk {
             .filter_map(move |e| self.didx_range(e).map(|r| (e.id, r.start, r.len())))
     }
 
-    /// All embedded `.wem` as `(id, bytes)` — used by the sweep/index build.
+    /// All embedded `.wem` as `(id, bytes)`.
     pub fn embedded_wems(&self) -> impl Iterator<Item = (u32, &[u8])> {
         self.didx
             .iter()
             .filter_map(move |e| Some((e.id, self.bytes.get(self.didx_range(e)?)?)))
     }
+}
+
+/// A bank without its `DATA`: header, `HIRC`, `STMG` and where each embedded
+/// file lies. Reading it costs seeks, not the bank.
+#[derive(Debug, Clone)]
+pub struct BankIndex {
+    /// Soundbank id from `BKHD` (matches the `.pck` bank entry id).
+    pub id: u32,
+    /// Bank format version from `BKHD`.
+    pub version: u32,
+    /// The `HIRC` chunk's body; empty for a bank of recordings alone.
+    pub hirc: Vec<u8>,
+    /// `STMG`, the Init bank's. `None` too when it does not read to its end.
+    pub settings: Option<GlobalSettings>,
+    /// `(id, offset in the bank, size)`. Entries that run past `DATA` are left
+    /// out.
+    pub embedded: Vec<(u32, u64, u32)>,
+}
+
+impl BankIndex {
+    /// Read the bank of `size` bytes that begins at `start` of `input`, by the
+    /// rules of [`Bnk::parse`].
+    pub fn read(input: &mut (impl Read + Seek), start: u64, size: u64) -> Result<Self, String> {
+        // Every size in a bank is the file's word: with the bank inside the
+        // input and each chunk inside the bank, none asks for more memory than
+        // the file has bytes.
+        let input_len = input.seek(SeekFrom::End(0)).map_err(|e| format!("seek: {e}"))?;
+        let bank_end = start
+            .checked_add(size)
+            .filter(|&end| end <= input_len)
+            .ok_or_else(|| format!("a bank of {size} bytes at {start} runs past the {input_len} bytes there are"))?;
+
+        let mut index = BankIndex { id: 0, version: 0, hirc: Vec::new(), settings: None, embedded: Vec::new() };
+        let mut didx = Vec::new();
+        let mut data = None;
+        let mut at = start;
+        while bank_end - at >= 8 {
+            input.seek(SeekFrom::Start(at)).map_err(|e| format!("seek: {e}"))?;
+            let header = read_body(input, 8)?;
+            let tag = bytes_at(&header, 0, 4)?;
+            let size = u32_at(&header, 4, Le)?;
+            let body = at + 8;
+            let Some(end) = body.checked_add(u64::from(size)).filter(|&end| end <= bank_end) else {
+                return Err(format!("bnk chunk {:?} at {} overruns ({size} bytes)", String::from_utf8_lossy(tag), at - start));
+            };
+            match tag {
+                b"BKHD" if size >= 8 => {
+                    let head = read_body(input, 8)?;
+                    index.version = u32_at(&head, 0, Le)?;
+                    index.id = u32_at(&head, 4, Le)?;
+                }
+                b"DIDX" => {
+                    for e in read_body(input, size)?.as_chunks::<12>().0 {
+                        didx.push(DidxEntry { id: u32_at(e, 0, Le)?, offset: u32_at(e, 4, Le)?, size: u32_at(e, 8, Le)? });
+                    }
+                }
+                b"DATA" => data = Some((body - start, end - start)),
+                b"HIRC" => index.hirc = read_body(input, size)?,
+                b"STMG" => {
+                    index.settings = GlobalSettings::parse(&read_body(input, size)?)
+                        .inspect_err(|error| log::warn!("[audio] bank {}: its global settings do not read: {error}", index.id))
+                        .ok();
+                }
+                _ => {}
+            }
+            at = end;
+        }
+
+        if index.version == 0 {
+            return Err("bnk has no BKHD chunk".into());
+        }
+        if let Some((from, to)) = data {
+            index.embedded = didx
+                .iter()
+                .filter_map(|e| {
+                    let offset = from.checked_add(u64::from(e.offset))?;
+                    let end = offset.checked_add(u64::from(e.size))?;
+                    (end <= to).then_some((e.id, offset, e.size))
+                })
+                .collect();
+        }
+        Ok(index)
+    }
+}
+
+/// The next `size` bytes of `input`.
+fn read_body(input: &mut impl Read, size: u32) -> Result<Vec<u8>, String> {
+    let size = size as usize;
+    let mut body = Vec::new();
+    body.try_reserve_exact(size).map_err(|error| format!("cannot allocate {size} bank bytes: {error}"))?;
+    body.resize(size, 0);
+    input.read_exact(&mut body).map_err(|e| format!("read: {e}"))?;
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -305,6 +403,40 @@ mod tests {
         let cut_in_didx = Bnk::parse(bytes[..16 + 8 + 4].to_vec()).expect_err("DIDX overruns");
         assert!(cut_in_didx.contains("overruns"), "{cut_in_didx}");
         assert_eq!(Bnk::parse(bytes).expect("whole bank").didx.len(), 2);
+    }
+
+    /// The index is what the whole bank says, wherever the bank lies.
+    #[test]
+    fn a_bank_index_is_the_bank_without_its_data() {
+        let mut settings = (-55.0f32).to_le_bytes().to_vec();
+        settings.extend_from_slice(&512u16.to_le_bytes());
+        for count in [0u32, 0, 1, 7] {
+            settings.extend_from_slice(&count.to_le_bytes());
+        }
+        settings.extend_from_slice(&1.5f32.to_le_bytes());
+        // The third entry runs past `DATA`.
+        let mut bank = synthetic_bank_bytes(&[(1, 0, 8), (2, 8, 8), (3, 12, 8)], 16);
+        for (tag, body) in [(b"HIRC", vec![0u8, 0, 0, 0, 9]), (b"STMG", settings)] {
+            bank.extend_from_slice(tag);
+            bank.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            bank.extend_from_slice(&body);
+        }
+        let whole = Bnk::parse(bank.clone()).expect("the whole bank");
+        for start in [0usize, 5] {
+            let mut package = vec![0xEE; start];
+            package.extend_from_slice(&bank);
+            package.extend_from_slice(b"HIRC\x01\0\0\0\0");
+            let index = BankIndex::read(&mut std::io::Cursor::new(&package), start as u64, bank.len() as u64).expect("the index");
+            assert_eq!((index.id, index.version), (whole.soundbank_id, whole.version));
+            assert_eq!(Some(&*index.hirc), whole.hirc_bytes());
+            assert_eq!(index.settings, whole.global_settings().map(|settings| settings.expect("reads")));
+            assert_eq!(index.settings.as_ref().and_then(|settings| settings.parameter_default(7)), Some(1.5));
+            let embedded: Vec<(u32, u64, u32)> = whole.embedded_locations().map(|(id, at, size)| (id, at as u64, size as u32)).collect();
+            assert_eq!(index.embedded, embedded);
+            assert_eq!(embedded.len(), 2);
+        }
+        let mut short = std::io::Cursor::new(&bank);
+        assert!(BankIndex::read(&mut short, 1, bank.len() as u64).is_err(), "a bank past the end of its package");
     }
 
     /// effect_chains.py's layout: threshold, voice limit, one group with a

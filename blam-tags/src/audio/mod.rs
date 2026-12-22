@@ -33,13 +33,13 @@ pub mod wwise;
 mod test_support;
 
 pub use banks::SoundBanks;
-pub use wwise::WwiseBanks;
+pub use wwise::wwise_languages;
 pub use classic::{
     decode_opus, decode_pcm, decode_xbox_adpcm, encode_opus, encode_opus_chunks, encode_pcm,
     encode_xbox_adpcm, H2_OPUS_CHUNK_PCM_BYTES, H2_OPUS_FRAME_SAMPLES,
 };
 pub use fsb5::{
-    fmod_bank_subsound_id_hash, fmod_pitch_range_folder, sound_leaf_name, Fsb5, SubSound,
+    fmod_bank_subsound_id_hash, fmod_pitch_range_folder, sound_leaf_name, Fsb5, FsbInfoRow, SubSound,
 };
 pub use vorbis::{
     decode_ogg_vorbis, decode_subsound, downmix_to_stereo, encode_ogg_vorbis, vorbis_to_wave_order,

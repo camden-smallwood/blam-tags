@@ -1,50 +1,50 @@
-//! The media service (spec §7): finds, reads and decodes recordings the
-//! plan registered, off the render path, and holds them in a bounded cache
-//! of immutable decoded clips that voices share (each voice keeps its own
-//! cursor).
+//! Media (spec §7): finding, reading and decoding the recordings a plan
+//! names, off the render path.
 //!
-//! [`decode`] uses `blam_tags::audio`, and [`cache`] holds the results:
-//! inline CE Ogg (`decode_ogg_vorbis`), H2 Opus (one stream across chunks,
-//! `decode_opus`), Xbox ADPCM (`decode_xbox_adpcm`), PCM (`decode_pcm`);
-//! FMOD subsounds through `SoundBanks` (open per tags root and language
-//! once, cached: the class selects the bank and a supplied ID must match.
-//! A name-only request also needs `allow_name_fallback`).
-//! Halo CE chained pieces: decoded as one chain whose joins are crosslapped
-//! (`ov_crosslap`, ce-vorbis.md); each CE Ogg clip keeps its lap state
-//! ([`Clip::vorbis_lap`]) for a queued continuation. Workers: `std::thread` with
-//! `std::sync::mpsc`; coalesce identical requests; every result carries its
-//! ticket; the cache evicts unpinned clips by byte budget; negative results
-//! are cached per source generation and retried after 100, 300, 1000 ms of
-//! service time, then only on `invalidate`. `deterministic` mode decodes
-//! synchronously inside `request` for offline renders and tests.
+//! - [`library`]: the process's one [`MediaLibrary`]. It has the decode
+//!   threads, the open banks and packages and the decoded clips, which are
+//!   immutable and shared (each voice keeps its own cursor), under one budget.
+//! - [`MediaService`]: one session's registry over it. It knows which
+//!   recordings the session's worlds named, what the session waits for, which
+//!   ones failed and when to try them again, and tells the worlds.
+//! - [`decode`]: the routes from a recording's source to a clip.
+//! - [`cache`]: which clips stay, and the retry schedule.
+//!
+//! Identical requests are one decode, whoever asks. A library without threads
+//! ([`MediaService::deterministic`]) decodes inside the request, for offline
+//! renders and tests.
 
 pub mod cache;
 pub mod decode;
+pub mod library;
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
 
 use blam_sim::sound::sound_commands::{PlaybackFeedback, SilenceReason};
 use blam_sim::sound::sound_ids::MediaId;
-use blam_sim::sound::sound_media::MediaRef;
+use blam_sim::sound::sound_media::PlannedMedia;
 use blam_tags::audio::vorbis::VorbisLap;
 
-use cache::ClipCache;
-use decode::BankCache;
+use cache::Misses;
+use library::{Answer, clip_key};
 
-/// A decoded recording: interleaved `f32` frames at the recording's own
+pub use library::{BanksState, ClipState, ForeignRead, LibraryConfig, MediaLibrary, Wake, WwiseLibrary};
+
+/// A decoded recording: interleaved 16-bit frames at the recording's own
 /// rate and channel count (never resampled or folded here).
 #[derive(Debug, Clone)]
 pub struct Clip {
+    /// The recording it was decoded for first. Others with the same content
+    /// share the clip.
     pub media: MediaId,
     pub channels: u16,
     pub sample_rate: u32,
     /// Valid frames (trimmed to the validated length).
     pub frames: u64,
-    pub samples: Arc<[f32]>,
+    /// Full scale is 32,768 ([`Clip::sample`]).
+    pub samples: Arc<[i16]>,
     /// `[start, end)` loop span from the recording, when it has one.
     pub loop_span: Option<(u64, u64)>,
     /// Where a decoder can restart (Wwise WEMs, from the Vorbis seek
@@ -65,12 +65,9 @@ pub struct Clip {
     /// incoming stream, and its tail as the outgoing one
     /// ([`Clip::crosslapped_head`]). `None` for other codecs.
     pub vorbis_lap: Option<Arc<VorbisLap>>,
-    /// The localized FMOD bank the clip was read from (its file stem:
-    /// `english`, `dialogue`, `german`), `None` for `sfx.fsb` and every
-    /// other source: [`MediaService::invalidate_language_bank`] drops only
-    /// these.
-    pub language_bank: Option<String>,
-    pub label: String,
+    /// The bank or package file the clip was read from; `None` for samples of
+    /// a tag, for a caller's own recording and where no file is known.
+    pub bank: Option<Arc<Path>>,
     /// Approximations or repairs applied while decoding.
     pub notes: Vec<String>,
 }
@@ -78,15 +75,18 @@ pub struct Clip {
 impl Clip {
     /// Bytes the clip holds in memory.
     pub fn bytes(&self) -> usize {
-        self.samples.len() * std::mem::size_of::<f32>()
+        self.samples.len() * size_of::<i16>()
     }
 
-    /// Sample `channel` of `frame`, `0` past the end.
+    /// Sample `channel` of `frame` in `-1.0..1.0`, `0` past the end.
     #[inline]
     pub fn sample(&self, frame: u64, channel: usize) -> f32 {
+        if frame >= self.frames {
+            return 0.0;
+        }
         let ch = usize::from(self.channels.max(1));
         let i = frame as usize * ch + channel.min(ch - 1);
-        self.samples.get(i).copied().unwrap_or(0.0)
+        self.samples.get(i).map_or(0.0, |&sample| level(sample))
     }
 
     /// The frame a decoder restarts at to reach `target` (an ordinary
@@ -144,9 +144,15 @@ impl Clip {
         }
         let ch = usize::from(self.channels.max(1));
         let frames = incoming.head_half_short.min(outgoing.half_short);
-        let mut head = self.samples.get(..(frames * ch).min(self.samples.len()))?.to_vec();
+        let mut head: Vec<f32> = self.samples.get(..(frames * ch).min(self.samples.len()))?.iter().map(|&sample| level(sample)).collect();
         blam_tags::audio::vorbis::crosslap_interleaved(&mut head, self.channels, incoming.head_half_short, outgoing).then_some(head)
     }
+}
+
+/// A 16-bit sample as the mixer takes it.
+#[inline]
+fn level(sample: i16) -> f32 {
+    f32::from(sample) / 32_768.0
 }
 
 /// Where a recording stands.
@@ -166,410 +172,337 @@ impl MediaState {
     }
 }
 
-/// The service's limits and timing.
-#[derive(Debug, Clone)]
-pub struct MediaConfig {
-    /// Decode worker threads (0: decode synchronously, deterministic).
-    pub workers: usize,
-    /// Decoded clip cache budget, bytes.
-    pub decoded_budget: usize,
-    /// Retry delays for an unavailable package, milliseconds of service time.
-    pub retry_ms: [u32; 3],
-}
-
-impl Default for MediaConfig {
-    fn default() -> Self {
-        MediaConfig { workers: 2, decoded_budget: 128 << 20, retry_ms: [100, 300, 1000] }
-    }
-}
-
-/// Counts for the snapshot.
+/// Counts for the snapshot: one session's ([`MediaService::stats`]) or the
+/// process's ([`MediaLibrary::stats`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MediaStats {
     pub registered: usize,
     pub ready: usize,
     pub pending: usize,
     pub failed: usize,
+    /// Bytes of the ready clips.
     pub cached_bytes: usize,
     pub pinned: usize,
+    /// Of the whole process: the budget is one.
     pub evictions: u64,
+    /// Reads asked for, whether they came to a clip or not.
     pub decodes: u64,
 }
 
-/// A decode job: its ticket and what to decode.
-type Job = (u64, Arc<MediaRef>);
-/// A finished job: its ticket, the recording, and the outcome.
-type Done = (u64, MediaId, Result<(Clip, decode::DecodeExtent), decode::DecodeError>);
-
-/// A change to the opened banks every bank cache applies before its next
-/// decode.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum BankEvent {
-    /// Reopen everything.
-    All,
-    /// Reopen one language's bank (`<language>.fsb`) and the sets holding
-    /// it; `sfx.fsb` and other languages stay open.
-    LanguageBank(String),
+/// A recording the session knows.
+struct Registered {
+    planned: PlannedMedia,
+    /// Its clip's name in the library.
+    key: u64,
+    /// The worlds heard that its clip is ready.
+    told: bool,
 }
 
-/// The bank changes so far, shared by the service and its workers; each
-/// cache remembers how many it applied.
-#[derive(Default)]
-struct BankEvents {
-    published: AtomicUsize,
-    log: Mutex<Vec<BankEvent>>,
+/// The last decode of a recording that came back short of its declared length.
+struct Short {
+    /// `(decoded, declared)` frames.
+    extent: (u64, u64),
+    /// The clip, until the voice that asked for it has it.
+    clip: Option<Arc<Clip>>,
 }
 
-impl BankEvents {
-    fn push(&self, event: BankEvent) {
-        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
-        log.push(event);
-        self.published.store(log.len(), Ordering::Release);
-    }
-
-    /// Apply to `banks` the events after the first `seen`.
-    fn apply(&self, banks: &mut BankCache, seen: &mut usize) {
-        if self.published.load(Ordering::Acquire) == *seen {
-            return;
-        }
-        let log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
-        for event in log.get(*seen..).unwrap_or_default() {
-            match event {
-                BankEvent::All => banks.clear(),
-                BankEvent::LanguageBank(language) => banks.invalidate_language_bank(language),
-            }
-        }
-        *seen = log.len();
-    }
+/// Voices that play a recording.
+struct Hold {
+    count: u32,
+    /// Holding the clip keeps it in the library.
+    clip: Option<Arc<Clip>>,
 }
 
-/// The decode threads: one job queue they share, one result queue back.
-struct Workers {
-    jobs: Option<Sender<Job>>,
-    done: Receiver<Done>,
-    handles: Vec<JoinHandle<()>>,
-}
-
-impl Workers {
-    /// Start `count` threads; `None` when none could start (the service
-    /// then decodes synchronously).
-    fn spawn(count: usize, bank_events: &Arc<BankEvents>) -> Option<Self> {
-        let (job_tx, job_rx) = mpsc::channel::<Job>();
-        let job_rx = Arc::new(Mutex::new(job_rx));
-        let (done_tx, done_rx) = mpsc::channel::<Done>();
-        let mut handles = Vec::with_capacity(count);
-        for index in 0..count {
-            let jobs = Arc::clone(&job_rx);
-            let done = done_tx.clone();
-            let events = Arc::clone(bank_events);
-            let spawned = std::thread::Builder::new()
-                .name(format!("blam-audio media {index}"))
-                .spawn(move || worker_loop(&jobs, &done, &events));
-            match spawned {
-                Ok(handle) => handles.push(handle),
-                Err(_) => break,
-            }
-        }
-        if handles.is_empty() {
-            return None;
-        }
-        Some(Workers { jobs: Some(job_tx), done: done_rx, handles })
-    }
-
-    /// Close the job queue and wait for every thread to finish its job.
-    fn shut_down(&mut self) {
-        self.jobs = None;
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
-        }
-    }
-}
-
-/// One decode thread: take a job, decode it with this thread's own bank
-/// cache, send the result; stop when the queue closes or nobody listens.
-fn worker_loop(jobs: &Mutex<Receiver<Job>>, done: &Sender<Done>, bank_events: &BankEvents) {
-    let mut banks = BankCache::new();
-    // A new cache has nothing open: earlier events have nothing to drop.
-    let mut seen = bank_events.published.load(Ordering::Acquire);
-    loop {
-        // The lock is held only while waiting for a job, never while
-        // decoding.
-        let job = {
-            let queue = jobs.lock().unwrap_or_else(PoisonError::into_inner);
-            queue.recv()
-        };
-        let Ok((ticket, media)) = job else { break };
-        bank_events.apply(&mut banks, &mut seen);
-        let result = decode_guarded(&media, &mut banks);
-        if done.send((ticket, media.id, result)).is_err() {
-            break;
-        }
-    }
-}
-
-/// [`decode::decode_with_extent`], with a decoder panic reported as corrupt
-/// data so a job never goes unanswered.
-fn decode_guarded(media: &MediaRef, banks: &mut BankCache) -> Result<(Clip, decode::DecodeExtent), decode::DecodeError> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode::decode_with_extent(media, banks)))
-        .unwrap_or_else(|_| Err((SilenceReason::CorruptData, format!("{}: the decoder panicked", media.label))))
-}
-
+/// One session's registry over the library: what is registered, held, waiting.
 /// See the module documentation.
 pub struct MediaService {
-    config: MediaConfig,
-    registry: HashMap<MediaId, Arc<MediaRef>>,
-    cache: ClipCache,
-    /// The ticket of the one job in flight per recording. A result whose
-    /// ticket is not here (invalidated meanwhile) is dropped.
+    library: MediaLibrary,
+    registry: HashMap<MediaId, Registered>,
+    /// What the library has still to answer, with the order asked in.
     in_flight: HashMap<MediaId, u64>,
-    next_ticket: u64,
-    /// `None`: decode synchronously in `request`.
-    workers: Option<Workers>,
-    /// What `invalidate` and `invalidate_language_bank` changed, for every
-    /// worker's bank cache.
-    bank_events: Arc<BankEvents>,
-    /// The synchronous path's banks.
-    banks: BankCache,
-    /// Synchronous completions, for the next `poll`.
+    next_order: u64,
+    misses: Misses,
+    /// [`MediaLibrary::changes`] when `misses` was last looked at.
+    changes: u64,
+    /// [`MediaLibrary::answered`] at the last [`Self::poll`].
+    answered: u64,
+    holds: HashMap<MediaId, Hold>,
+    /// Until a complete decode takes the place of the short one.
+    short: HashMap<MediaId, Short>,
+    /// What was answered inside a request, for the next `poll`.
     finished: Vec<PlaybackFeedback>,
     decodes: u64,
-    /// Decodes short of their declared length, played but not cached.
     short_reads: u64,
-    /// The last decode of each recording that came back short:
-    /// `(decoded, declared)` frames, until a complete decode replaces it
-    /// ([`Self::short_read`]).
-    short: HashMap<MediaId, (u64, u64)>,
+    /// Recordings a test keeps pending.
+    #[cfg(test)]
+    held_back: HashSet<MediaId>,
 }
 
 impl MediaService {
-    /// A service with `config.workers` decode threads.
-    pub fn new(config: MediaConfig) -> Self {
-        let bank_events = Arc::new(BankEvents::default());
-        let workers = if config.workers == 0 { None } else { Workers::spawn(config.workers, &bank_events) };
+    /// A registry over `library`, with nothing in it.
+    pub fn new(library: MediaLibrary) -> Self {
         MediaService {
-            cache: ClipCache::new(config.decoded_budget),
-            config,
             registry: HashMap::new(),
             in_flight: HashMap::new(),
-            next_ticket: 0,
-            workers,
-            bank_events,
-            banks: BankCache::new(),
+            next_order: 0,
+            misses: Misses::default(),
+            changes: library.changes(),
+            answered: library.answered(),
+            library,
+            holds: HashMap::new(),
+            short: HashMap::new(),
             finished: Vec::new(),
             decodes: 0,
             short_reads: 0,
-            short: HashMap::new(),
+            #[cfg(test)]
+            held_back: HashSet::new(),
         }
     }
 
-    /// A service that decodes synchronously in [`Self::request`]: offline
-    /// renders and tests.
+    /// A service that decodes synchronously in [`Self::request`], over a
+    /// library of its own: offline renders and tests.
     pub fn deterministic() -> Self {
-        Self::new(MediaConfig { workers: 0, ..MediaConfig::default() })
+        Self::new(MediaLibrary::new(LibraryConfig { workers: 0, ..LibraryConfig::default() }))
     }
 
     /// Whether requests decode synchronously (no worker threads): offline
     /// renders and tests. Other loads (Wwise banks) follow the same mode.
     pub fn is_synchronous(&self) -> bool {
-        self.workers.is_none()
+        self.library.is_synchronous()
+    }
+
+    /// The library, for the banks of the session's worlds.
+    pub(crate) fn library(&self) -> &MediaLibrary {
+        &self.library
     }
 
     /// Make a recording known (idempotent: the first registration of an id
-    /// stays; ids hash the stamp, so an edit registers a new id).
-    pub fn register(&mut self, media: Arc<MediaRef>) {
-        self.registry.entry(media.id).or_insert(media);
+    /// stays; ids hash the content, so an edit registers a new id).
+    pub fn register(&mut self, media: PlannedMedia) {
+        self.registry.entry(media.media.id).or_insert_with(|| Registered { key: clip_key(&media), planned: media, told: false });
     }
 
     /// The registered recording's marker chunk ends
     /// (`MediaRef::marker_chunk_ends`, fractions of its length); `None` for
-    /// an unregistered id.
+    /// an unregistered id and for a recording without any.
     pub fn marker_chunk_ends(&self, id: MediaId) -> Option<Arc<[f32]>> {
-        self.registry.get(&id).map(|m| Arc::clone(&m.marker_chunk_ends))
+        self.registry.get(&id).and_then(|known| known.planned.media.marker_chunk_ends.clone())
     }
 
     /// Ask for a recording: its state now, starting a read and decode if it
     /// is not ready or pending (coalesced). `now_ms` is service time, for
     /// retries.
     pub fn request(&mut self, id: MediaId, now_ms: u64) -> MediaState {
-        if let Some(clip) = self.cache.get(id) {
-            return MediaState::Ready(clip);
+        #[cfg(test)]
+        if self.held_back.contains(&id) {
+            return MediaState::Pending;
         }
         if self.in_flight.contains_key(&id) {
             return MediaState::Pending;
         }
-        if let Some(negative) = self.cache.negative(id)
-            && !self.cache.retry_due(id, now_ms)
-        {
-            return MediaState::Failed { reason: negative.reason, detail: negative.detail.clone() };
-        }
-        let Some(media) = self.registry.get(&id).map(Arc::clone) else {
+        self.notice_changes();
+        let Some(known) = self.registry.get_mut(&id) else {
             return MediaState::Unknown;
         };
-        self.next_ticket = self.next_ticket.wrapping_add(1);
-        let ticket = self.next_ticket;
+        if let Some(clip) = self.short.get(&id).and_then(|short| short.clip.clone()) {
+            return MediaState::Ready(clip);
+        }
+        if let Some(clip) = self.library.ready(known.key) {
+            // Another session may have had it decoded: the worlds of this one
+            // hear of it all the same.
+            if !std::mem::replace(&mut known.told, true) {
+                self.finished.push(ready(id, &clip));
+            }
+            return MediaState::Ready(clip);
+        }
+        known.told = false;
+        if let Some(miss) = self.misses.standing(id, now_ms) {
+            return MediaState::Failed { reason: miss.reason, detail: miss.detail.to_string() };
+        }
         self.decodes += 1;
-        if let Some(workers) = &self.workers
-            && let Some(jobs) = &workers.jobs
-            && jobs.send((ticket, Arc::clone(&media))).is_ok()
-        {
-            self.in_flight.insert(id, ticket);
+        let answer = self.library.ask_for_session(known.key, &known.planned, self.misses.get(id).is_some());
+        if matches!(answer, Answer::Pending) {
+            self.next_order += 1;
+            self.in_flight.insert(id, self.next_order);
             return MediaState::Pending;
         }
-        // Deterministic mode, or no worker is left to take the job.
-        let result = decode_guarded(&media, &mut self.banks);
         let mut out = Vec::with_capacity(1);
-        let state = self.complete(&media, result, now_ms, &mut out);
-        self.finished.extend(out);
+        let state = self.settle(id, answer, now_ms, &mut out);
+        self.finished.append(&mut out);
         state
     }
 
     /// A new owner (a request just admitted) wants `id`: when its miss's
     /// retry schedule is spent, let one more attempt start on the next
     /// [`Self::request`], at most once per the schedule's last delay
-    /// ([`ClipCache::rearm`]; research `h3-tail-rerequest.md`: a later owner
+    /// (`Misses::rearm`; research `h3-tail-rerequest.md`: a later owner
     /// rereads a zero or error tail instead of inheriting the old miss).
     /// Returns whether it re-armed.
     pub fn rearm_for_owner(&mut self, id: MediaId, now_ms: u64) -> bool {
-        if self.in_flight.contains_key(&id) {
-            return false;
-        }
-        let period = self.config.retry_ms.iter().copied().max().map_or(0, u64::from);
-        self.cache.rearm(id, now_ms, period)
+        !self.in_flight.contains_key(&id) && self.misses.rearm(id, now_ms)
     }
 
-    /// Store a finished decode and say so in `out`.
+    /// Take the library's answer and say so in `out`.
     ///
     /// A clip short of its declared length (a short read,
-    /// [`decode::DecodeExtent::short_of_declared`]) is handed to the
-    /// requester but not kept as a ready entry: a later request reads again
-    /// (research `h3-stream-retirement.md`: "a short read should not become
-    /// a reusable ready entry unless its valid extent and remainder policy
-    /// are explicit"; `h3-tail-rerequest.md`: H3's resident short tail
-    /// replayed 14,900 frames the original read never wrote to a later
-    /// owner).
-    fn complete(&mut self, media: &MediaRef, result: Result<(Clip, decode::DecodeExtent), decode::DecodeError>, now_ms: u64, out: &mut Vec<PlaybackFeedback>) -> MediaState {
-        match result {
-            Ok((mut clip, extent)) => {
-                // The clip answers for the id it was registered under.
-                clip.media = media.id;
-                let clip = Arc::new(clip);
-                out.push(PlaybackFeedback::MediaReady { media: media.id, frames: clip.frames, channels: clip.channels, sample_rate: clip.sample_rate });
-                match extent.short_of_declared() {
+    /// `decode::short_of_declared`) is handed to the requester but is no
+    /// ready entry: a later request reads again (research
+    /// `h3-stream-retirement.md`: "a short read should not become a reusable
+    /// ready entry unless its valid extent and remainder policy are
+    /// explicit"; `h3-tail-rerequest.md`: H3's resident short tail replayed
+    /// 14,900 frames the original read never wrote to a later owner).
+    fn settle(&mut self, id: MediaId, answer: Answer, now_ms: u64, out: &mut Vec<PlaybackFeedback>) -> MediaState {
+        match answer {
+            Answer::Pending => MediaState::Pending,
+            Answer::Ready { clip, short } => {
+                out.push(ready(id, &clip));
+                self.misses.remove(id);
+                match short {
                     None => {
-                        self.short.remove(&media.id);
-                        self.cache.insert(Arc::clone(&clip), &media.stamp);
+                        self.short.remove(&id);
+                        if let Some(known) = self.registry.get_mut(&id) {
+                            known.told = true;
+                        }
+                        // Held before it was there.
+                        if let Some(hold) = self.holds.get_mut(&id) {
+                            hold.clip = Some(Arc::clone(&clip));
+                        }
                     }
-                    Some(short) => {
+                    Some(extent) => {
                         self.short_reads += 1;
-                        self.short.insert(media.id, short);
+                        self.short.insert(id, Short { extent, clip: Some(Arc::clone(&clip)) });
                     }
                 }
                 MediaState::Ready(clip)
             }
-            Err((reason, detail)) => {
-                out.push(PlaybackFeedback::MediaFailed { media: media.id, reason, detail: detail.clone() });
-                self.cache.fail(media.id, &media.stamp, reason, detail.clone(), now_ms, &self.config.retry_ms);
-                MediaState::Failed { reason, detail }
+            Answer::Failed(reason, detail) => {
+                out.push(PlaybackFeedback::MediaFailed { media: id, reason, detail: detail.to_string() });
+                self.misses.fail(id, reason, Arc::clone(&detail), now_ms);
+                MediaState::Failed { reason, detail: detail.to_string() }
             }
+        }
+    }
+
+    /// Files changed since the misses were noted: they may be asked for again.
+    fn notice_changes(&mut self) {
+        let changes = self.library.changes();
+        if self.changes != changes {
+            self.changes = changes;
+            self.misses.clear();
         }
     }
 
     /// The state without starting anything. A recording registered but not
     /// requested (or evicted) reads as `Pending`: a request starts it.
     pub fn state(&self, id: MediaId) -> MediaState {
-        if let Some(clip) = self.cache.peek(id) {
-            return MediaState::Ready(Arc::clone(clip));
+        #[cfg(test)]
+        if self.held_back.contains(&id) {
+            return MediaState::Pending;
         }
         if self.in_flight.contains_key(&id) {
             return MediaState::Pending;
         }
-        if let Some(negative) = self.cache.negative(id) {
-            return MediaState::Failed { reason: negative.reason, detail: negative.detail.clone() };
+        let Some(known) = self.registry.get(&id) else {
+            return MediaState::Unknown;
+        };
+        let short = self.short.get(&id).and_then(|short| short.clip.clone());
+        if let Some(clip) = short.or_else(|| self.library.peek(known.key)) {
+            return MediaState::Ready(clip);
         }
-        if self.registry.contains_key(&id) { MediaState::Pending } else { MediaState::Unknown }
+        match self.misses.get(id) {
+            Some(miss) => MediaState::Failed { reason: miss.reason, detail: miss.detail.to_string() },
+            None => MediaState::Pending,
+        }
     }
 
-    /// Hold a clip in the cache while a voice uses it.
+    /// Hold a clip in the library while a voice uses it. The voice has taken
+    /// it: one that came back short is not there for the next.
     pub fn pin(&mut self, id: MediaId) {
-        self.cache.pin(id);
+        let short = self.short.get_mut(&id).and_then(|short| short.clip.take());
+        let clip = short.or_else(|| self.registry.get(&id).and_then(|known| self.library.ready(known.key)));
+        let hold = self.holds.entry(id).or_insert(Hold { count: 0, clip: None });
+        hold.count = hold.count.saturating_add(1);
+        // Its bank may have changed since the last hold: the newest counts.
+        if clip.is_some() {
+            hold.clip = clip;
+        }
     }
 
-    /// Release one hold (exactly once per `pin`; extra releases are counted
-    /// and ignored).
+    /// Release one hold (exactly once per `pin`; a release with none is
+    /// ignored). The last release lets the clip go if the library is over
+    /// budget.
     pub fn unpin(&mut self, id: MediaId) {
-        self.cache.unpin(id);
+        let Some(hold) = self.holds.get_mut(&id) else { return };
+        if hold.count > 1 {
+            hold.count -= 1;
+            return;
+        }
+        self.holds.remove(&id);
+        self.library.trim();
     }
 
-    /// Releases with no hold to release, so far.
-    pub fn extra_unpins(&self) -> u64 {
-        self.cache.extra_unpins()
-    }
-
-    /// Collect finished work as `MediaReady` / `MediaFailed`, in completion
-    /// order.
+    /// Collect finished work as `MediaReady` / `MediaFailed`, in the order it
+    /// was asked for.
     pub fn poll(&mut self, now_ms: u64, out: &mut Vec<PlaybackFeedback>) {
         out.append(&mut self.finished);
-        let Some(workers) = &self.workers else { return };
-        let arrived: Vec<Done> = workers.done.try_iter().collect();
-        for (ticket, id, result) in arrived {
-            if self.in_flight.get(&id) != Some(&ticket) {
-                // Invalidated (or superseded) while it decoded.
+        self.notice_changes();
+        let answered = self.library.answered();
+        if self.in_flight.is_empty() || self.answered == answered {
+            return;
+        }
+        self.answered = answered;
+        let mut waiting: Vec<(MediaId, u64)> = self.in_flight.iter().map(|(&id, &order)| (id, order)).collect();
+        waiting.sort_unstable_by_key(|&(_, order)| order);
+        for (id, _) in waiting {
+            let Some(known) = self.registry.get(&id) else {
+                self.in_flight.remove(&id);
+                continue;
+            };
+            if self.library.is_pending(known.key) {
+                continue;
+            }
+            let answer = self.library.ask_for_session(known.key, &known.planned, false);
+            if matches!(answer, Answer::Pending) {
+                // The clip is gone again already: it is on its way anew.
+                self.decodes += 1;
                 continue;
             }
             self.in_flight.remove(&id);
-            let Some(media) = self.registry.get(&id).map(Arc::clone) else { continue };
-            let _ = self.complete(&media, result, now_ms, out);
+            let _ = self.settle(id, answer, now_ms, out);
         }
     }
 
-    /// Forget positive and negative results of a source (a kit or tag
-    /// revision changed): anything whose stamp's `source` matches, and its
-    /// `tag` too when one is named. Jobs in flight for it are disowned (their
-    /// results are dropped) and every opened FMOD bank set is reopened on
-    /// next use.
-    pub fn invalidate(&mut self, source: &str, tag: Option<&str>) {
-        self.cache.invalidate(source, tag);
-        let registry = &self.registry;
-        self.in_flight.retain(|id, _| {
-            registry.get(id).is_none_or(|media| !(media.stamp.source == source && tag.is_none_or(|t| media.stamp.tag == t)))
-        });
-        self.bank_events.push(BankEvent::All);
-        self.banks.clear();
-    }
-
-    /// One language's FMOD bank changed on disk (`<language>.fsb` or its
-    /// `.fsb.info` beside `source`'s tags): forget the clips read from it,
-    /// the misses it might now answer, and the derived `.fsb.info` rows and
-    /// opened sets that hold it. Clips read from `sfx.fsb` and the open
-    /// `sfx.fsb` itself stay (odst-chunk-cache.md: a descriptor derived
-    /// from a replaced bank generation is invalidated with it; nothing
-    /// else is). FMOD jobs in flight for the source are disowned and
-    /// rerun on the next request.
-    pub fn invalidate_language_bank(&mut self, source: &str, language: &str) {
-        self.cache.invalidate_language_bank(source, language);
-        let registry = &self.registry;
-        self.in_flight.retain(|id, _| {
-            registry.get(id).is_none_or(|media| !(media.stamp.source == source && matches!(media.source, blam_sim::sound::sound_media::MediaSource::Fmod { .. })))
-        });
-        self.bank_events.push(BankEvent::LanguageBank(language.to_owned()));
-        self.banks.invalidate_language_bank(language);
+    /// The ids a retired world alone had registered: nobody asks for them any
+    /// more. What was only waited for is not decoded; clips stay in the
+    /// library while the budget lasts.
+    pub fn forget(&mut self, media: &[MediaId]) {
+        for id in media {
+            let known = self.registry.remove(id);
+            if self.in_flight.remove(id).is_some()
+                && let Some(known) = known
+            {
+                self.library.withdraw(known.key);
+            }
+            self.misses.remove(*id);
+            self.short.remove(id);
+        }
     }
 
     /// Tests: make `id` read as pending (a read that never completes) until
-    /// [`Self::invalidate`] or [`Self::release_hold`].
+    /// [`Self::release_hold`].
     #[cfg(test)]
     pub(crate) fn hold_pending(&mut self, id: MediaId) {
-        self.in_flight.insert(id, u64::MAX);
+        self.held_back.insert(id);
     }
 
     /// Tests: end a [`Self::hold_pending`].
     #[cfg(test)]
     pub(crate) fn release_hold(&mut self, id: MediaId) {
-        self.in_flight.remove(&id);
+        self.held_back.remove(&id);
     }
 
     /// Decodes that came back short of their declared length: handed to
-    /// their requester, not cached (h3-stream-retirement.md).
+    /// their requester, not kept (h3-stream-retirement.md).
     pub fn short_reads(&self) -> u64 {
         self.short_reads
     }
@@ -580,18 +513,22 @@ impl MediaService {
     /// [`SilenceReason::ShortRead`] (streaming.md #3: a short read keeps its
     /// own diagnostic, apart from a missing entry or a failed decode).
     pub fn short_read(&self, id: MediaId) -> Option<(u64, u64)> {
-        self.short.get(&id).copied()
+        self.short.get(&id).map(|short| short.extent)
     }
 
     pub fn stats(&self) -> MediaStats {
+        // Two recordings may share a clip.
+        let keys: HashSet<u64> = self.registry.values().map(|known| known.key).collect();
+        let (ready, cached_bytes) = self.library.count(&keys);
         MediaStats {
             registered: self.registry.len(),
-            ready: self.cache.len(),
+            ready,
             pending: self.in_flight.len(),
-            failed: self.cache.failed(),
-            cached_bytes: self.cache.bytes(),
-            pinned: self.cache.pinned(),
-            evictions: self.cache.evictions(),
+            // None of them stands once files changed.
+            failed: if self.changes == self.library.changes() { self.misses.len() } else { 0 },
+            cached_bytes,
+            pinned: self.holds.len(),
+            evictions: self.library.stats().evictions,
             decodes: self.decodes,
         }
     }
@@ -599,38 +536,66 @@ impl MediaService {
 
 impl Drop for MediaService {
     fn drop(&mut self) {
-        if let Some(mut workers) = self.workers.take() {
-            workers.shut_down();
-        }
+        let waiting: Vec<MediaId> = self.in_flight.keys().copied().collect();
+        self.forget(&waiting);
+        self.holds.clear();
+        self.library.trim();
     }
+}
+
+fn ready(media: MediaId, clip: &Clip) -> PlaybackFeedback {
+    PlaybackFeedback::MediaReady { media, frames: clip.frames, channels: clip.channels, sample_rate: clip.sample_rate }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
+    use blam_sim::sound::sound_media::{MediaRef, MediaSource};
+    use blam_tags::audio::DecodedPcm;
+
     use super::*;
-    use std::path::PathBuf;
-    use std::time::{Duration, Instant};
 
-    use blam_sim::sound::sound_media::MediaSource;
+    fn planned(media: MediaRef) -> PlannedMedia {
+        PlannedMedia { media: Arc::new(media), localized: None }
+    }
 
-    /// Poll until `want` feedback items arrived or ten seconds passed.
-    fn poll_until(service: &mut MediaService, want: usize) -> Vec<PlaybackFeedback> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut out = Vec::new();
-        while out.len() < want && Instant::now() < deadline {
-            service.poll(0, &mut out);
-            std::thread::sleep(Duration::from_millis(2));
+    fn tone(tag: &str, frames: u64) -> PlannedMedia {
+        planned(MediaRef::synthetic(tag, frames, 1, 48_000, 440.0))
+    }
+
+    /// A recording of a kit that is not there.
+    fn unavailable() -> PlannedMedia {
+        let mut media = MediaRef::synthetic("fmod", 1, 1, 48_000, 0.0);
+        media.source = MediaSource::Fmod {
+            tags_root: Arc::from(Path::new("/nonexistent/blam-audio-test/tags")),
+            subsound_id: Some(1),
+            key: Arc::from("loop"),
+            language: None,
+            allow_name_fallback: false,
+            audition: false,
+        };
+        planned(media)
+    }
+
+    /// Wait until the library's one thread has done everything asked for so
+    /// far.
+    fn wait(library: &MediaLibrary) {
+        let (done, is_done) = mpsc::channel();
+        let read: ForeignRead = Box::new(|| Ok(DecodedPcm { samples: vec![0], channels: 1, sample_rate: 48_000 }));
+        let wake: Wake = Arc::new(move || done.send(()).expect("the test listens"));
+        if matches!(library.clip_from(library.answered(), read, Some(&wake)), ClipState::Pending) {
+            is_done.recv().expect("woken");
         }
-        out
     }
 
     #[test]
     fn deterministic_request_decodes_once_and_reports_on_poll() {
         let mut service = MediaService::deterministic();
-        let media = Arc::new(MediaRef::synthetic("tone", 4_800, 2, 48_000, 440.0));
-        let id = media.id;
+        let media = planned(MediaRef::synthetic("tone", 4_800, 2, 48_000, 440.0));
+        let id = media.media.id;
         assert!(matches!(service.request(id, 0), MediaState::Unknown));
-        service.register(Arc::clone(&media));
+        service.register(media.clone());
         service.register(media);
         let MediaState::Ready(clip) = service.request(id, 0) else { panic!("not ready") };
         assert_eq!(clip.frames, 4_800);
@@ -643,63 +608,59 @@ mod tests {
         assert_eq!(stats.decodes, 1);
         assert_eq!(stats.registered, 1);
         assert_eq!(stats.ready, 1);
-        assert_eq!(stats.cached_bytes, 4_800 * 2 * 4);
+        assert_eq!(stats.cached_bytes, 4_800 * 2 * 2);
     }
 
     #[test]
     fn workers_coalesce_identical_requests() {
-        let mut service = MediaService::new(MediaConfig { workers: 2, ..MediaConfig::default() });
-        let media = Arc::new(MediaRef::synthetic("tone", 48_000, 1, 48_000, 440.0));
-        let id = media.id;
+        let library = MediaLibrary::new(LibraryConfig { workers: 1, ..LibraryConfig::default() });
+        let mut service = MediaService::new(library.clone());
+        let media = tone("tone", 48_000);
+        let id = media.media.id;
         service.register(media);
-        let first = service.request(id, 0);
-        let second = service.request(id, 0);
         // A synthetic decode may finish between the two calls, but only a
         // poll publishes it: both read as pending.
-        assert!(first.is_pending());
-        assert!(second.is_pending());
+        assert!(service.request(id, 0).is_pending());
+        wait(&library);
+        assert!(service.request(id, 0).is_pending());
         assert_eq!(service.stats().decodes, 1);
-        let out = poll_until(&mut service, 1);
-        assert_eq!(out.len(), 1);
-        assert!(matches!(out.first(), Some(PlaybackFeedback::MediaReady { .. })));
+        let mut out = Vec::new();
+        service.poll(0, &mut out);
+        assert!(matches!(out.as_slice(), [PlaybackFeedback::MediaReady { .. }]), "{out:?}");
         assert!(matches!(service.request(id, 0), MediaState::Ready(_)));
         assert_eq!(service.stats().decodes, 1);
     }
 
+    /// What one session had decoded another has at once, and its worlds hear
+    /// of it as if it had been decoded for them.
     #[test]
-    fn an_invalidated_job_is_dropped_and_rerun() {
-        let mut service = MediaService::new(MediaConfig { workers: 1, ..MediaConfig::default() });
-        let media = Arc::new(MediaRef::synthetic("tone", 48_000, 1, 48_000, 440.0));
-        let id = media.id;
-        service.register(media);
-        assert!(service.request(id, 0).is_pending());
-        service.invalidate("synthetic", None);
-        assert_eq!(service.stats().pending, 0);
-        assert!(service.request(id, 0).is_pending());
-        assert_eq!(service.stats().decodes, 2);
-        let mut out = poll_until(&mut service, 1);
-        // The first job's late result never shows.
-        std::thread::sleep(Duration::from_millis(50));
-        service.poll(0, &mut out);
-        assert_eq!(out.len(), 1);
-        assert!(matches!(service.state(id), MediaState::Ready(_)));
+    fn a_clip_of_another_session_is_ready_and_reported() {
+        let library = MediaLibrary::new(LibraryConfig { workers: 0, ..LibraryConfig::default() });
+        let (mut first, mut second) = (MediaService::new(library.clone()), MediaService::new(library.clone()));
+        let (a, b) = (tone("a", 480), tone("b", 480));
+        let (ia, ib) = (a.media.id, b.media.id);
+        first.register(a);
+        second.register(b);
+        assert!(matches!(first.request(ia, 0), MediaState::Ready(_)));
+        for _ in 0..2 {
+            assert!(matches!(second.request(ib, 0), MediaState::Ready(_)));
+        }
+        let mut out = Vec::new();
+        second.poll(0, &mut out);
+        assert!(matches!(out.as_slice(), [PlaybackFeedback::MediaReady { media, frames: 480, .. }] if *media == ib), "{out:?}");
+        assert_eq!(library.stats().decodes, 1);
+        // A retired world's recordings are unknown again; the clip stays.
+        first.forget(&[ia]);
+        assert!(matches!(first.state(ia), MediaState::Unknown));
+        assert!(matches!(second.state(ib), MediaState::Ready(_)));
     }
 
     #[test]
     fn an_unavailable_bank_is_retried_on_the_schedule() {
         let mut service = MediaService::deterministic();
-        let mut media = MediaRef::synthetic("fmod", 1, 1, 48_000, 0.0);
-        media.source = MediaSource::Fmod {
-            tags_root: PathBuf::from("/nonexistent/blam-audio-test/tags"),
-            subsound_id: Some(1),
-            key: "loop".to_owned(),
-            language: None,
-            allow_name_fallback: false,
-            localized: None,
-            audition: false,
-        };
-        let id = media.id;
-        service.register(Arc::new(media));
+        let media = unavailable();
+        let id = media.media.id;
+        service.register(media);
         let failed = |state: MediaState| matches!(state, MediaState::Failed { reason: SilenceReason::BankUnavailable, .. });
         assert!(failed(service.request(id, 0)));
         assert!(failed(service.request(id, 99)));
@@ -710,36 +671,40 @@ mod tests {
         assert!(failed(service.request(id, 400)));
         assert!(failed(service.request(id, 1_400)));
         assert_eq!(service.stats().decodes, 4);
-        // The schedule is spent: only an invalidation tries again.
+        // The schedule is spent: only a change of the files tries again.
         assert!(failed(service.request(id, 1_000_000)));
         assert_eq!(service.stats().decodes, 4);
         let mut out = Vec::new();
         service.poll(0, &mut out);
         assert_eq!(out.len(), 4);
         assert!(out.iter().all(|f| matches!(f, PlaybackFeedback::MediaFailed { reason: SilenceReason::BankUnavailable, .. })));
-        service.invalidate("synthetic", Some("fmod"));
+        service.library().files_changed(&[]);
         assert_eq!(service.stats().failed, 0);
         assert!(failed(service.request(id, 1_000_001)));
         assert_eq!(service.stats().decodes, 5);
     }
 
     /// h3-stream-retirement.md #2: a decode short of its declared length is
-    /// played by its requester but not cached; a later request reads again,
-    /// and a complete one is kept.
+    /// played by its requester but not kept; a later request reads again, and
+    /// a complete one is kept.
     #[test]
     fn a_short_read_is_not_a_ready_entry() {
         let mut service = MediaService::deterministic();
-        let media = Arc::new(MediaRef::synthetic("tail", 4, 1, 48_000, 440.0));
-        let id = media.id;
-        service.register(Arc::clone(&media));
-        let short = decode::DecodeExtent { decoded: 4, declared: Some(10), silent: false };
+        let media = tone("tail", 4);
+        let id = media.media.id;
+        service.register(media);
+        let short = Answer::Ready { clip: Arc::new(wem_clip(4, None, Vec::new())), short: Some((4, 10)) };
         let mut out = Vec::new();
-        let state = service.complete(&media, Ok((wem_clip(4, None, Vec::new()), short)), 0, &mut out);
-        assert!(matches!(state, MediaState::Ready(ref c) if c.frames == 4), "the requester plays it");
+        let state = service.settle(id, short, 0, &mut out);
+        assert!(matches!(state, MediaState::Ready(ref c) if c.frames == 4));
         assert!(matches!(out.as_slice(), [PlaybackFeedback::MediaReady { frames: 4, .. }]));
         assert_eq!(service.short_reads(), 1);
+        assert_eq!(service.stats().ready, 0, "not kept");
+        // Its requester may wait for others before it plays it.
+        assert!(matches!(service.request(id, 0), MediaState::Ready(_)));
+        assert_eq!(service.stats().decodes, 0);
+        service.pin(id);
         assert_eq!(service.short_read(id), Some((4, 10)), "the short extent is kept for the ShortRead report");
-        assert_eq!(service.stats().ready, 0, "not cached");
         assert!(matches!(service.request(id, 0), MediaState::Ready(_)), "a later request reads again");
         assert_eq!(service.stats().decodes, 1);
         assert_eq!(service.stats().ready, 1, "the complete read is kept");
@@ -751,18 +716,9 @@ mod tests {
     #[test]
     fn a_new_owner_retries_a_spent_miss() {
         let mut service = MediaService::deterministic();
-        let mut media = MediaRef::synthetic("fmod", 1, 1, 48_000, 0.0);
-        media.source = MediaSource::Fmod {
-            tags_root: PathBuf::from("/nonexistent/blam-audio-test/tags"),
-            subsound_id: Some(1),
-            key: "loop".to_owned(),
-            language: None,
-            allow_name_fallback: false,
-            localized: None,
-            audition: false,
-        };
-        let id = media.id;
-        service.register(Arc::new(media));
+        let media = unavailable();
+        let id = media.media.id;
+        service.register(media);
         for now in [0, 100, 400, 1_400] {
             let _ = service.request(id, now);
         }
@@ -776,118 +732,13 @@ mod tests {
         assert_eq!(service.stats().decodes, 5, "one attempt per re-arm");
     }
 
-    /// readiness-reach.md #8 (language-switch.md): a language handover
-    /// disowns the old bank's read in flight; its delayed result never
-    /// lands even though it reports, and the fresh read's does
-    /// (`[0, 1, 3]` accepted, the old packet 2 rejected).
-    #[test]
-    fn a_language_handover_rejects_the_old_read() {
-        let mut service = MediaService::new(MediaConfig { workers: 1, ..MediaConfig::default() });
-        let mut media = MediaRef::synthetic("line", 1, 1, 48_000, 0.0);
-        media.source = MediaSource::Fmod {
-            tags_root: PathBuf::from("/nonexistent/blam-audio-test/tags"),
-            subsound_id: Some(7),
-            key: "line".to_owned(),
-            language: Some("german".to_owned()),
-            allow_name_fallback: false,
-            localized: None,
-            audition: false,
-        };
-        let id = media.id;
-        service.register(Arc::new(media));
-        assert!(service.request(id, 0).is_pending());
-        service.invalidate_language_bank("synthetic", "german");
-        assert_eq!(service.stats().pending, 0, "the old read is disowned");
-        assert!(service.request(id, 0).is_pending());
-        assert_eq!(service.stats().decodes, 2);
-        let mut out = poll_until(&mut service, 1);
-        std::thread::sleep(Duration::from_millis(50));
-        service.poll(0, &mut out);
-        assert_eq!(out.len(), 1, "only the fresh read reports: {out:?}");
-        assert_eq!(service.stats().pending, 0);
-    }
-
-    /// readiness-reach.md #8 / language-switch.md step 5, deterministically:
-    /// a looping line submits packets 0 and 1 from the old (german) bank;
-    /// packet 2's read is in flight when the language hands over. The
-    /// replacement reads it again and lands as packet 3; then the old
-    /// worker resumes and publishes packet 2, reporting ready. With the
-    /// guard the submissions are exactly `[0, 1, 3]` (the native control
-    /// without it took `[0, 1, 3, 2]`). The worker queues are stand-ins
-    /// this test drives, so the order is fixed, not raced.
-    #[test]
-    fn a_language_handover_accepts_0_1_3_and_rejects_the_delayed_packet_2() {
-        let mut service = MediaService::deterministic();
-        // Stand-in workers: jobs go to a queue nobody serves; results are
-        // sent by hand with the ticket of the read they answer.
-        let (job_tx, _job_rx) = mpsc::channel::<Job>();
-        let (done_tx, done_rx) = mpsc::channel::<Done>();
-        service.workers = Some(Workers { jobs: Some(job_tx), done: done_rx, handles: Vec::new() });
-        let packet = |n: u64| -> Arc<MediaRef> {
-            let mut media = MediaRef::synthetic(&format!("line packet {n}"), 1, 1, 48_000, 0.0);
-            media.source = MediaSource::Fmod {
-                tags_root: PathBuf::from("/nonexistent/blam-audio-test/tags"),
-                subsound_id: Some(7),
-                key: format!("line packet {n}"),
-                language: Some("german".to_owned()),
-                allow_name_fallback: false,
-                localized: None,
-                audition: false,
-            };
-            Arc::new(media)
-        };
-        // A decoded packet; its frame count is its marker.
-        let decoded = |id: MediaId, marker: u64| -> Result<(Clip, decode::DecodeExtent), decode::DecodeError> {
-            let mut clip = wem_clip(100 + marker, None, Vec::new());
-            clip.media = id;
-            clip.language_bank = Some("german".to_owned());
-            Ok((clip, decode::DecodeExtent { decoded: 100 + marker, declared: None, silent: false }))
-        };
-        let (p0, p1, p2) = (packet(0), packet(1), packet(2));
-        for media in [&p0, &p1, &p2] {
-            service.register(Arc::clone(media));
-        }
-        let mut out = Vec::new();
-        // Packets 0 and 1 read and land under the old bank.
-        for (media, marker) in [(&p0, 0), (&p1, 1)] {
-            assert!(service.request(media.id, 0).is_pending());
-            let ticket = service.in_flight[&media.id];
-            done_tx.send((ticket, media.id, decoded(media.id, marker))).expect("queue open");
-            service.poll(0, &mut out);
-        }
-        // Packet 2's old read is in flight across the handover.
-        assert!(service.request(p2.id, 0).is_pending());
-        let old_ticket = service.in_flight[&p2.id];
-        service.invalidate_language_bank("synthetic", "german");
-        assert!(!service.in_flight.contains_key(&p2.id), "the old read is disowned");
-        // The replacement read lands first, as packet 3.
-        assert!(service.request(p2.id, 0).is_pending());
-        let new_ticket = service.in_flight[&p2.id];
-        assert_ne!(new_ticket, old_ticket);
-        done_tx.send((new_ticket, p2.id, decoded(p2.id, 3))).expect("queue open");
-        service.poll(0, &mut out);
-        // The old worker resumes and publishes packet 2 as ready.
-        done_tx.send((old_ticket, p2.id, decoded(p2.id, 2))).expect("queue open");
-        service.poll(0, &mut out);
-        let submitted: Vec<u64> = out
-            .iter()
-            .map(|f| match f {
-                PlaybackFeedback::MediaReady { frames, .. } => *frames - 100,
-                other => panic!("unexpected feedback {other:?}"),
-            })
-            .collect();
-        assert_eq!(submitted, vec![0, 1, 3]);
-        let MediaState::Ready(clip) = service.state(p2.id) else { panic!("packet 2's slot is not ready") };
-        assert_eq!(clip.frames, 103, "the replacement's data, not the stale packet's");
-        assert_eq!(service.stats().decodes, 4);
-    }
-
     #[test]
     fn pins_hold_clips_through_the_service() {
-        let mut service = MediaService::new(MediaConfig { workers: 0, decoded_budget: 400, ..MediaConfig::default() });
-        let a = Arc::new(MediaRef::synthetic("a", 100, 1, 48_000, 0.0));
-        let b = Arc::new(MediaRef::synthetic("b", 100, 1, 48_000, 0.0));
-        let (ia, ib) = (a.id, b.id);
+        let library = MediaLibrary::new(LibraryConfig { workers: 0, budget: 200 });
+        let mut service = MediaService::new(library);
+        // 200 bytes each, of different content.
+        let (a, b) = (tone("a", 100), planned(MediaRef::synthetic("b", 100, 1, 48_000, 880.0)));
+        let (ia, ib) = (a.media.id, b.media.id);
         service.register(a);
         service.register(b);
         service.pin(ia);
@@ -899,7 +750,7 @@ mod tests {
         assert_eq!(service.stats().ready, 1);
         assert!(matches!(service.state(ib), MediaState::Ready(_)));
         service.unpin(ia);
-        assert_eq!(service.extra_unpins(), 1);
+        assert_eq!(service.stats().pinned, 0);
     }
 
     fn wem_clip(frames: u64, anchors: Option<Vec<u64>>, markers: Vec<u64>) -> Clip {
@@ -908,14 +759,13 @@ mod tests {
             channels: 1,
             sample_rate: 48_000,
             frames,
-            samples: Arc::from(vec![0.0f32; frames as usize]),
+            samples: Arc::from(vec![0i16; frames as usize]),
             loop_span: None,
             seek_anchors: anchors.map(Arc::from),
             markers,
             reach_chunks: Vec::new(),
             vorbis_lap: None,
-            language_bank: None,
-            label: "wem".to_owned(),
+            bank: None,
             notes: Vec::new(),
         }
     }
@@ -950,27 +800,5 @@ mod tests {
         let reversed = wem_clip(200_000, None, vec![44_100, 0]);
         assert_eq!(reversed.nearest_marker(22_050), Some(44_100));
         assert_eq!(wem_clip(10, None, Vec::new()).nearest_marker(5), None);
-    }
-
-    /// A language bank change drops only what that bank answered; the
-    /// synchronous bank cache and the workers' see the same event.
-    #[test]
-    fn a_language_bank_invalidation_keeps_other_clips() {
-        let mut service = MediaService::deterministic();
-        let media = Arc::new(MediaRef::synthetic("tone", 480, 1, 48_000, 440.0));
-        let id = media.id;
-        service.register(media);
-        assert!(matches!(service.request(id, 0), MediaState::Ready(_)));
-        service.invalidate_language_bank("synthetic", "german");
-        assert!(matches!(service.state(id), MediaState::Ready(_)), "a clip from no language bank stays");
-        let events = BankEvents::default();
-        let mut banks = BankCache::new();
-        let mut seen = 0;
-        events.push(BankEvent::LanguageBank("german".to_owned()));
-        events.push(BankEvent::All);
-        events.apply(&mut banks, &mut seen);
-        assert_eq!(seen, 2);
-        events.apply(&mut banks, &mut seen);
-        assert_eq!(seen, 2);
     }
 }

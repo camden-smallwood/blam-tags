@@ -14,11 +14,13 @@
 //!
 //! This module builds bottom-up, one piece per submodule:
 //! - [`pck`]: AKPK `.pck` container reader.
-//! - [`bnk`]: Wwise SoundBank chunk parser (`BKHD`/`DIDX`/`DATA`/`HIRC`).
+//! - [`bnk`]: Wwise SoundBank chunk parser (`BKHD`/`DIDX`/`DATA`/`HIRC`), and
+//!   the index of a bank that leaves its audio on disk.
 //! - [`ww_vorbis`]: Wwise-Vorbis → standard Ogg reconstruction (ww2ogg port).
 //! - [`wem`]: `.wem` RIFF parse + decode to PCM.
 //! - [`fnv`]: Wwise name hashing (event name → id).
 //! - [`hirc`]: HIRC event-graph parse + event → media-source resolution.
+//! - [`banks`]: the languages a kit has packages for.
 
 pub mod banks;
 pub mod bnk;
@@ -29,8 +31,8 @@ pub mod pck;
 pub mod wem;
 pub mod ww_vorbis;
 
-pub use banks::WwiseBanks;
-pub use bnk::{Bnk, DidxEntry};
+pub use banks::wwise_languages;
+pub use bnk::{BankIndex, Bnk, DidxEntry};
 pub use fnv::hash_name;
 pub use hirc::{HircIndex, SoundSource};
 pub use pck::{Pck, PckEntry, PckExternal, external_key, external_name_key};

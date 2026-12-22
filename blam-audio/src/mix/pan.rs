@@ -6,7 +6,8 @@
 //! On the stereo reference output wider sources fold to stereo with fixed
 //! coefficients and no LFE ([`fold_coefficients`]). On quad, 5.1 and 7.1
 //! ([`route`], [`route_with`]) a mono spatial source pans over the layout's
-//! speakers by the title's law ([`PanLaw`]):
+//! speakers by the title's law ([`PanLaw`],
+//! [`AudioRules::pan`](crate::audio_rules::AudioRules::pan)):
 //!
 //! - **Halo 4, H2AMP (Wwise):** Wwise's own surround panner, read from the
 //!   statically linked middleware ([`wwise_speaker_gains`]): a tangent-law
@@ -57,7 +58,6 @@
 //!   center alone (`1`, or `0.7071` a side without a center speaker), or
 //!   one pair.
 use blam_sim::sound::sound_commands::VoiceSpatial;
-use blam_tags::game::GameId;
 
 use super::layout::{OutputLayout, Speaker};
 use crate::MAX_MIX_CHANNELS;
@@ -179,9 +179,10 @@ pub fn matrix(source_channels: u16, spatial: &VoiceSpatial) -> [f32; 2] {
     }
 }
 
-/// How a title pans a mono spatial source. The stereo reference uses
-/// [`matrix`] except for DirectSound; Wwise voices
-/// reach [`matrix`] through [`wwise_pan_direction`].
+/// How a title pans a mono spatial source; which title has which law is in
+/// [`AudioRules::pan`](crate::audio_rules::AudioRules::pan). The stereo
+/// reference uses [`matrix`] except for DirectSound; Wwise voices reach
+/// [`matrix`] through [`wwise_pan_direction`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PanLaw {
     /// Equal-power panning between the two ring speakers either side of
@@ -237,23 +238,6 @@ pub enum PanLaw {
     /// scales the rear pair (Wwise output slots 3 and 4:
     /// `crate::wwise::runtime::VoiceSpatialMix::rear_gain`).
     Wwise,
-}
-
-impl PanLaw {
-    /// The law of a title's classic voices. ODST's routine `0x14056F3A0`
-    /// has Halo 3's branch beside an exponential one, and which runs was
-    /// not traced (`spatial.md`), so ODST keeps equal power; Halo CE's law
-    /// is DirectSound's (see the module documentation).
-    pub fn for_game(game: Option<GameId>) -> Self {
-        match game {
-            Some(GameId::HaloCe) => PanLaw::DirectSound,
-            Some(GameId::Halo3) => PanLaw::Halo3Diagonal,
-            Some(GameId::Halo2) => PanLaw::Halo2Miles,
-            Some(GameId::HaloReach) => PanLaw::ReachX3dAudio,
-            Some(GameId::Halo4 | GameId::Halo2Amp) => PanLaw::Wwise,
-            _ => PanLaw::EqualPower,
-        }
-    }
 }
 
 /// What a voice's speaker routing reads beyond its direction and law. The
@@ -1277,12 +1261,14 @@ mod tests {
 
     #[test]
     fn titles_pick_their_laws_and_the_spread_reads_level_distance() {
-        assert_eq!(PanLaw::for_game(Some(GameId::Halo2)), PanLaw::Halo2Miles);
-        assert_eq!(PanLaw::for_game(Some(GameId::HaloReach)), PanLaw::ReachX3dAudio);
-        assert_eq!(PanLaw::for_game(Some(GameId::Halo3)), PanLaw::Halo3Diagonal);
-        assert_eq!(PanLaw::for_game(Some(GameId::Halo2Amp)), PanLaw::Wwise);
-        assert_eq!(PanLaw::for_game(Some(GameId::HaloCe)), PanLaw::DirectSound);
-        assert_eq!(PanLaw::for_game(Some(GameId::Halo3Odst)), PanLaw::EqualPower);
+        use blam_tags::game::GameId;
+        let law = |game: GameId| crate::audio_rules::AudioRules::of(Some(game)).pan;
+        assert_eq!(law(GameId::Halo2), PanLaw::Halo2Miles);
+        assert_eq!(law(GameId::HaloReach), PanLaw::ReachX3dAudio);
+        assert_eq!(law(GameId::Halo3), PanLaw::Halo3Diagonal);
+        assert_eq!(law(GameId::Halo2Amp), PanLaw::Wwise);
+        assert_eq!(law(GameId::HaloCe), PanLaw::DirectSound);
+        assert_eq!(law(GameId::Halo3Odst), PanLaw::EqualPower);
         assert!((horizontal_distance(10.0, [1.0, 0.0, 1.0]) - 10.0 * FOLD_K).abs() < 1e-5);
         assert_eq!(horizontal_distance(4.0, [0.0, 0.0, 0.0]), 4.0);
         assert_eq!(horizontal_distance(4.0, [0.0, 0.0, 1.0]), 0.0);

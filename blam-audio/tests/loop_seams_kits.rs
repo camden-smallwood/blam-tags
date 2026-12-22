@@ -6,34 +6,36 @@
 
 use std::sync::Arc;
 
-use blam_audio::media::{MediaConfig, MediaService};
+use blam_audio::media::{LibraryConfig, MediaLibrary, MediaService};
 use blam_audio::session::{AudioSession, SessionConfig};
 use blam_sim::game::world_clock::{StepEvents, WorldClock};
-use blam_sim::objects::object_placement::CreationOptions;
-use blam_sim::scenario::scenario_zone_state::level_load;
-use blam_sim::sound::sound_commands::{ListenerState, PlaybackFeedback, SoundOp};
+use blam_sim::objects::object_placement::{CreationOptions, ObjectInputs, level_objects};
+use blam_sim::scenario::scenario_zone_state::{Level, LevelInputs};
+use blam_sim::sound::sound_commands::{ListenerState, PlaybackFeedback, SoundOp, SoundSettings};
 use blam_sim::sound::sound_environment_definitions::listener_cluster;
 use blam_sim::sound::sound_ids::WorldId;
-use blam_sim::sound::sound_scene::{PrepareOptions, SceneInput, prepare_sound_scene};
+use blam_sim::sound::sound_scene::{SceneInput, prepare_sound_scene};
 use blam_sim::sound::sound_world::{SoundStep, SoundWorld};
-use blam_sim::tag_files::BackendTags;
+use blam_sim::tag_files::test_kits::kit;
 use blam_tags::game::GameId;
-use blam_tags::test_kits::{definitions_root, kit_tags};
 
 #[test]
 #[ignore = "needs the Reach kit; set BLAM_TEST_HREK"]
 fn reach_forge_halo_ambience_loops_without_gaps() {
-    let Some(tags) = kit_tags("BLAM_TEST_HREK") else { return };
     let game = GameId::HaloReach;
+    let Some(kit) = kit(game) else { return };
+    let tags = kit.tags();
     let scenario = "levels\\multi\\forge_halo\\forge_halo";
-    let kit = BackendTags::kit_folder(game, tags, definitions_root());
-    let level = level_load(&kit, scenario, None, &CreationOptions::default()).expect("loads");
-    let plan = prepare_sound_scene(&kit, SceneInput::Level(&level), &PrepareOptions::default()).expect("plan").plan;
+    let inputs = LevelInputs { scenario, selection: None, creation: CreationOptions::default(), previous: None, threads: 0 };
+    let level = Level::load(&tags, &inputs).expect("loads");
+    let objects = level_objects(&level, &ObjectInputs { cubemaps: &[], held_weapons: true }, &tags);
+    let scene = SceneInput { lineage: 1, objects: &objects, placed: &[], level: Some(&level), water: None };
+    let plan = prepare_sound_scene(&tags, &scene, &SoundSettings::default(), None).expect("plan");
     let at = [-66.86f32, -178.24, 7.56];
     let listener = ListenerState { position: at, ..ListenerState::default() };
     let cluster = listener_cluster(&level, at);
     let mut world = SoundWorld::new(WorldId { slot: 1, generation: 0 }, Arc::clone(&plan));
-    let mut session = AudioSession::new(SessionConfig::default(), MediaService::new(MediaConfig::default()));
+    let mut session = AudioSession::new(SessionConfig::default(), MediaService::new(MediaLibrary::new(LibraryConfig::default())));
     let mut clock = WorldClock::for_game(game);
     let events = StepEvents::default();
     let channels = session.output_layout().channels();
@@ -48,7 +50,7 @@ fn reach_forge_halo_ambience_loops_without_gaps() {
     let blocks = seconds * rate / block;
     for b in 0..blocks as u64 {
         let step = clock.advance_ticks(ticks_per_block);
-        let input = SoundStep { step, listener, listener_teleported: false, listener_cluster: cluster, owners: &[], removed: &[], skipped: &[], events: &events, weather: None, raining: None, underwater: None };
+        let input = SoundStep { plan: plan.id, step, listener, listener_teleported: false, listener_cluster: cluster, owners: &[], absent: &[], skipped: &[], events: &events, colliders: None, rain: 0.0, raining: None, underwater: None };
         let batch = world.advance(&input);
         for op in &batch.ops {
             match op {

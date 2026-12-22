@@ -44,26 +44,27 @@ use inserts::InsertGraph;
 use layout::OutputLayout;
 use reverb::WorldReverb;
 
+use crate::audio_rules::AudioRules;
+
 /// Channels of a room send buffer: always stereo, whatever the layout.
 pub const SEND_CHANNELS: usize = 2;
 
 /// Frames one master gain change moves over (the Wwise output block).
 pub const MASTER_RAMP_FRAMES: u64 = 1024;
 
-/// How far a master gain change has moved `i` frames into its block.
-/// Halo 4 (`control-pcm.md`, `verify_control_pcm.py`: the M10 master RTPC
-/// fade matched the submitted float samples within 3.4e-6, where a straight
+/// How far a master gain change has moved `i` frames into its block. In
+/// steps of four frames ([`AudioRules::master_ramp`]: Halo 4;
+/// `control-pcm.md`, `verify_control_pcm.py`: the M10 master RTPC fade
+/// matched the submitted float samples within 3.4e-6, where a straight
 /// `i / 1024` missed by 0.01625): `(2·⌊i/4⌋ + i mod 4) / 1024`. The block
-/// ends about halfway; the next block starts from the new value. Other
-/// titles: a straight line, `i / 1024`.
-pub fn master_ramp_fraction(game: Option<GameId>, i: u64) -> f32 {
+/// ends about halfway; the next block starts from the new value. Else a
+/// straight line, `i / 1024`.
+pub fn master_ramp_fraction(stepped: bool, i: u64) -> f32 {
     if i >= MASTER_RAMP_FRAMES {
         return 1.0;
     }
-    match game {
-        Some(GameId::Halo4) => (2 * (i / 4) + i % 4) as f32 / MASTER_RAMP_FRAMES as f32,
-        _ => i as f32 / MASTER_RAMP_FRAMES as f32,
-    }
+    let moved = if stepped { 2 * (i / 4) + i % 4 } else { i };
+    moved as f32 / MASTER_RAMP_FRAMES as f32
 }
 
 /// The world's master gain: a change moves from the value it had over one
@@ -75,12 +76,13 @@ pub struct MasterGain {
     to: f32,
     /// Frames since the change.
     elapsed: u64,
-    game: Option<GameId>,
+    /// [`AudioRules::master_ramp`].
+    stepped: bool,
 }
 
 impl MasterGain {
     pub fn new(value: f32) -> Self {
-        MasterGain { from: value, to: value, elapsed: MASTER_RAMP_FRAMES, game: None }
+        MasterGain { from: value, to: value, elapsed: MASTER_RAMP_FRAMES, stepped: false }
     }
 
     /// Move to `target` over the next block, from the value now.
@@ -101,7 +103,7 @@ impl MasterGain {
 
     /// The value `n` frames from now.
     pub fn value_after(&self, n: u64) -> f32 {
-        let f = master_ramp_fraction(self.game, self.elapsed.saturating_add(n));
+        let f = master_ramp_fraction(self.stepped, self.elapsed.saturating_add(n));
         self.from + (self.to - self.from) * f
     }
 
@@ -128,8 +130,6 @@ pub struct WorldMix {
     /// The Wwise bus mixers with inserts and the master chain (empty for
     /// the classic titles): see [`inserts`].
     pub inserts: InsertGraph,
-    /// The world's title (`None` until [`Self::set_game`]).
-    game: Option<GameId>,
     /// The output layout the buses, mixers and master carry.
     layout: OutputLayout,
     /// Per bus, the direct buffer (the layout's channels) and the room
@@ -157,7 +157,6 @@ impl WorldMix {
             reverb: WorldReverb::new(),
             master_gain: MasterGain::new(1.0),
             inserts: InsertGraph::default(),
-            game: None,
             bus_buffers: std::array::from_fn(|_| vec![0.0; n]),
             send_buffers: std::array::from_fn(|_| vec![0.0; n]),
             send_sum: vec![0.0; n],
@@ -167,18 +166,12 @@ impl WorldMix {
         }
     }
 
-    /// The world's title: its reverb parameter conversion and its master
-    /// ramp shape follow it. Without a call the crate's own mapping and a
+    /// The world's title: its rooms and its master ramp shape follow the
+    /// title's [`AudioRules`]. Without a call the crate's own mapping and a
     /// straight master ramp apply.
     pub fn set_game(&mut self, game: GameId) {
-        self.game = Some(game);
         self.reverb.set_game(game);
-        self.master_gain.game = Some(game);
-    }
-
-    /// The world's title, once set.
-    pub fn game(&self) -> Option<GameId> {
-        self.game
+        self.master_gain.stepped = AudioRules::of(Some(game)).master_ramp;
     }
 
     /// Mix onto `layout` from the next span: the buses, the mixers and the
@@ -407,10 +400,10 @@ mod tests {
     /// next starts at the target. Other titles: a straight line.
     #[test]
     fn halo4_master_ramp_follows_the_measured_shape() {
-        let f: Vec<f32> = (0..8).map(|i| master_ramp_fraction(Some(GameId::Halo4), i) * 1024.0).collect();
+        let f: Vec<f32> = (0..8).map(|i| master_ramp_fraction(true, i) * 1024.0).collect();
         assert_eq!(f, vec![0.0, 1.0, 2.0, 3.0, 2.0, 3.0, 4.0, 5.0]);
-        assert_eq!(master_ramp_fraction(Some(GameId::Halo4), 1023), 513.0 / 1024.0);
-        assert_eq!(master_ramp_fraction(None, 512), 0.5);
+        assert_eq!(master_ramp_fraction(true, 1023), 513.0 / 1024.0);
+        assert_eq!(master_ramp_fraction(false, 512), 0.5);
         let mut mix = WorldMix::new(1024);
         mix.set_game(GameId::Halo4);
         mix.set_master_gain(0.5);
@@ -418,7 +411,7 @@ mod tests {
         mix.bus_and_send(Bus::Scene).0.fill(1.0);
         let mut out = vec![0.0f32; 2048];
         mix.finish_span(&mut out, 1024);
-        let want = |i: u64| 1.0 - 0.5 * master_ramp_fraction(Some(GameId::Halo4), i);
+        let want = |i: u64| 1.0 - 0.5 * master_ramp_fraction(true, i);
         for i in [0usize, 5, 6, 700, 1023] {
             assert!((out[i * 2] - want(i as u64)).abs() < 1e-6);
         }

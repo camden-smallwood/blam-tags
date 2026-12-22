@@ -19,11 +19,15 @@
 //! the CRC32 that selects the shared codebook setup (see
 //! [`super::vorbis`]).
 //!
-//! A bank is hundreds of MB, so we parse only the header + name regions
-//! (~1 MB) up front and read each subsound's compressed bytes lazily.
+//! A bank is hundreds of MB, so we parse only the header + name regions and
+//! the `.fsb.info` sidecar up front (for the largest set of one language:
+//! 49,405 subsounds, 13.8 MB of sidecar) and read each subsound's compressed
+//! bytes lazily.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -92,9 +96,11 @@ pub struct Fsb5 {
 
 #[derive(Debug, Default)]
 struct InfoIndexes {
-    /// Manifest path → index (from `.fsb.info`), keyed by [`info_path_key`]:
-    /// lowercase, without the `data[_xx]\` prefix or the extension.
-    paths: HashMap<String, usize>,
+    /// Row `i` is of subsound `i`. Empty without a usable sidecar.
+    rows: Vec<FsbInfoRow>,
+    /// Hash of a manifest path ([`info_path_hash`]) → index. The paths
+    /// themselves would be most of an open bank's memory.
+    paths: HashMap<u64, usize>,
     /// `fmod bank subsound id hash` → index (from `.fsb.info`, offset 0 of each
     /// record). This is the engine's authoritative, collision-free permutation
     /// key — see [`fmod_bank_subsound_id_hash`].
@@ -112,6 +118,66 @@ pub(super) enum InfoStatus {
 
 const FSB_INFO_RECORD_BYTES: usize = 280;
 
+/// The most decoded bytes the H3, ODST and Reach stream caches read as one
+/// chunk.
+const STREAM_CHUNK_BYTES: u64 = 0xC0000;
+
+/// One row of `<bank>.fsb.info`: the header of its 280-byte record, `<6I`,
+/// before the 256-byte debug path. The file is read once, by [`Fsb5::open`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsbInfoRow {
+    /// `fmod bank subsound id hash` ([`fmod_bank_subsound_id_hash`]).
+    pub id: u32,
+    /// Decoded PCM bytes.
+    pub size: u32,
+    pub channels: u32,
+    /// Bytes per sample.
+    pub width: u32,
+    /// Loop start.
+    pub first: u32,
+    /// End hint, in frames.
+    pub last: u32,
+}
+
+impl FsbInfoRow {
+    fn read(record: &[u8; FSB_INFO_RECORD_BYTES]) -> Self {
+        // The record's length is its type: every word is there.
+        let word = |index: usize| u32_at(record, index * 4, Le).unwrap_or_default();
+        FsbInfoRow { id: word(0), size: word(1), channels: word(2), width: word(3), first: word(4), last: word(5) }
+    }
+
+    /// Bytes of one frame; 4 for a row without a format.
+    fn stride(&self) -> u64 {
+        match u64::from(self.channels) * u64::from(self.width) {
+            0 => 4,
+            stride => stride,
+        }
+    }
+
+    fn chunk_count(&self) -> u64 {
+        let bytes = if self.last != 0 { u64::from(self.last).saturating_mul(self.stride()) } else { u64::from(self.size) };
+        bytes.div_ceil(STREAM_CHUNK_BYTES)
+    }
+
+    /// The frames the game submits for this recording (H3 `0x180172824`,
+    /// ODST `0x14055B13C`, Reach `0x140257EBC` count the chunks; the worker
+    /// `0x14055D3E0` reads `min(size − offset, 0xC0000)` per chunk): the
+    /// stride is `channels × width` (4 when the row has none); the chunk
+    /// count comes from `last × stride` when the end hint is set, else from
+    /// `size`; the bytes submitted are `min(size, chunks × 0xC0000)`.
+    /// ODST's `old_mombasa_quiet` (hint 194,496 stereo frames, 847,060
+    /// bytes) submits one chunk, 196,608 frames, not its 211,765 decoded
+    /// ones; H3 (211,648) and Reach (211,764) count two and submit all
+    /// (`odst-submission.md`, `sync-pcm.md`). An end hint alone is never a
+    /// loop pair. `None` for a row with no size.
+    pub fn submitted_frames(&self) -> Option<u64> {
+        let size = u64::from(self.size);
+        if size == 0 {
+            return None;
+        }
+        Some(size.min(self.chunk_count().saturating_mul(STREAM_CHUNK_BYTES)) / self.stride())
+    }
+}
 
 fn channel_enum_to_count(e: u64) -> u32 {
     match e {
@@ -140,8 +206,8 @@ fn frequency_enum_to_hz(e: u64) -> u32 {
 }
 
 impl Fsb5 {
-    /// Parse the bank's directory (header + sample headers + names). Reads
-    /// ~1 MB regardless of total bank size; subsound data is read lazily by
+    /// Parse the bank's directory (header + sample headers + names) and its
+    /// `.fsb.info` sidecar. Subsound data is read lazily by
     /// [`Fsb5::read_subsound_data`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
@@ -308,8 +374,13 @@ impl Fsb5 {
     /// manifest (`sound\foo\bar` matches `data\sound\foo\bar.aif`, a localized
     /// `data_fr\…` record, or one with another or no extension).
     pub fn index_for_tag_path(&self, sound_rel: &str) -> Option<usize> {
-        let key = tag_ref_to_info_path(sound_rel);
-        self.info.paths.get(&key).copied()
+        self.info.paths.get(&info_path_hash(sound_rel)).copied()
+    }
+
+    /// The `.fsb.info` row of a subsound. `None` when the bank has no usable
+    /// sidecar.
+    pub fn info(&self, subsound: usize) -> Option<&FsbInfoRow> {
+        self.info.rows.get(subsound)
     }
 
     /// True if subsounds are FMOD-Vorbis (the only format we decode).
@@ -428,6 +499,13 @@ fn info_path_key(path: &str) -> String {
     rest.to_owned()
 }
 
+/// [`info_path_key`] of `path`, hashed.
+fn info_path_hash(path: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    info_path_key(path).hash(&mut hasher);
+    hasher.finish()
+}
+
 pub fn sound_leaf_name(rel: &str) -> String {
     rel.rsplit('\\')
         .next()
@@ -435,12 +513,13 @@ pub fn sound_leaf_name(rel: &str) -> String {
         .to_string()
 }
 
-/// Parse the `<bank>.fsb.info` sidecar into both lookup maps. Each 280-byte
-/// record is `record[i] ↔ subsound[i]`: a 24-byte header whose first `u32` is
+/// Parse the `<bank>.fsb.info` sidecar into its rows and both lookup maps.
+/// Each 280-byte record is `record[i] ↔ subsound[i]`: a 24-byte header
+/// ([`FsbInfoRow`]) whose first `u32` is
 /// the `fmod bank subsound id hash`, followed by the source path
 /// (`data\sound\...\<perm>.aif`, though localized banks use `data_xx\` and some
 /// records end in `.wav` or nothing; see [`info_path_key`]). Returns
-/// the path and ID indexes, and whether the sidecar was usable. A positional
+/// the rows and indexes, and whether the sidecar was usable. A positional
 /// mapping from a damaged file would resolve wrong sounds.
 fn load_info_indexes(
     info_path: &Path,
@@ -484,17 +563,17 @@ fn index_info_records(info: &[u8], subsounds: &[SubSound]) -> InfoIndexes {
     use std::collections::hash_map::Entry;
 
     let records = info.as_chunks::<FSB_INFO_RECORD_BYTES>().0;
+    let rows: Vec<FsbInfoRow> = records.iter().map(FsbInfoRow::read).collect();
     let mut indexes = InfoIndexes::default();
-    for (i, (record, subsound)) in records.iter().zip(subsounds).enumerate() {
-        let Ok(id) = u32_at(record, 0, Le) else { continue };
-        match indexes.ids.entry(id) {
+    for (i, ((record, row), subsound)) in records.iter().zip(&rows).zip(subsounds).enumerate() {
+        match indexes.ids.entry(row.id) {
             Entry::Occupied(first) => {
-                indexes.rejected_ids.insert(id, format!("rows {} and {i} both claim this ID", first.get()));
+                indexes.rejected_ids.insert(row.id, format!("rows {} and {i} both claim this ID", first.get()));
             }
             Entry::Vacant(entry) => {
                 entry.insert(i);
-                if let Err(reason) = check_info_record(record, subsound) {
-                    indexes.rejected_ids.insert(id, format!("row {i}: {reason}"));
+                if let Err(reason) = check_info_record(record, row, subsound) {
+                    indexes.rejected_ids.insert(row.id, format!("row {i}: {reason}"));
                 }
             }
         }
@@ -502,15 +581,15 @@ fn index_info_records(info: &[u8], subsounds: &[SubSound]) -> InfoIndexes {
     if !indexes.rejected_ids.is_empty() {
         indexes.ids.retain(|id, _| !indexes.rejected_ids.contains_key(id));
     }
-    for (i, record) in records.iter().enumerate() {
-        let Ok(id) = u32_at(record, 0, Le) else { continue };
-        if indexes.ids.get(&id) == Some(&i) {
+    for (i, (record, row)) in records.iter().zip(&rows).enumerate() {
+        if indexes.ids.get(&row.id) == Some(&i) {
             let path = info_record_path(record);
             if !path.is_empty() {
-                indexes.paths.insert(info_path_key(&path), i);
+                indexes.paths.insert(info_path_hash(&path), i);
             }
         }
     }
+    indexes.rows = rows;
     indexes
 }
 
@@ -522,7 +601,7 @@ fn info_record_path(record: &[u8; FSB_INFO_RECORD_BYTES]) -> std::borrow::Cow<'_
 /// Compare only the metadata present on both sides. If two rows have the
 /// same available name, channels and length, these checks cannot tell them
 /// apart.
-fn check_info_record(record: &[u8; FSB_INFO_RECORD_BYTES], subsound: &SubSound) -> Result<(), String> {
+fn check_info_record(record: &[u8; FSB_INFO_RECORD_BYTES], row: &FsbInfoRow, subsound: &SubSound) -> Result<(), String> {
     let path = info_record_path(record);
     let leaf = path.rsplit(['\\', '/']).next().unwrap_or_default();
     let stem = leaf.rsplit_once('.').map_or(leaf, |(stem, _)| stem);
@@ -532,9 +611,7 @@ fn check_info_record(record: &[u8; FSB_INFO_RECORD_BYTES], subsound: &SubSound) 
         return Err(format!("manifest leaf '{leaf}' does not match FSB name '{}'", subsound.name));
     }
 
-    let size = u32_at(record, 4, Le).unwrap_or_default();
-    let channels = u32_at(record, 8, Le).unwrap_or_default();
-    let width = u32_at(record, 12, Le).unwrap_or_default();
+    let FsbInfoRow { size, channels, width, .. } = *row;
     if channels != 0 && subsound.channels != 0 && channels != subsound.channels {
         return Err(format!("manifest declares {channels} channels, FSB declares {}", subsound.channels));
     }
@@ -807,10 +884,12 @@ pub(super) mod tests {
         let (matched, valid) = load_info_indexes(&path, &bank.subsounds[..2]);
         let _ = std::fs::remove_file(&path);
         let (_, missing) = load_info_indexes(&path, &bank.subsounds[..2]);
-        assert!(wrong.paths.is_empty() && wrong.ids.is_empty(), "a mismatched sidecar must index nothing");
+        assert!(wrong.rows.is_empty() && wrong.paths.is_empty() && wrong.ids.is_empty(), "a mismatched sidecar must index nothing");
         assert!(matches!(invalid, InfoStatus::Invalid(_)));
         assert_eq!(matched.ids.get(&0x1001), Some(&1));
         assert_eq!(matched.paths.len(), 2);
+        assert_eq!(matched.paths.get(&info_path_hash("sound\\A1")), Some(&1));
+        assert_eq!(matched.rows.iter().map(|row| row.id).collect::<Vec<_>>(), [0x1000, 0x1001]);
         assert_eq!(valid, InfoStatus::Valid);
         assert_eq!(missing, InfoStatus::Missing);
     }

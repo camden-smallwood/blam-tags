@@ -94,6 +94,7 @@ use super::containers::{Rand, RandomHistory, SequenceCursor, next_sequence, pick
 use super::curves::{Transition, evaluate, scaled};
 use super::dsp::{AttenuationOutputs, SLOT_SPREAD, amplitude_to_db, db_to_amplitude, envs_obstruction, envs_occlusion, evaluate_attenuation, max_radius, priority_at_distance};
 use super::graph::{LimitRule, PositioningRule, WwiseGraph};
+use crate::audio_rules::AudioRules;
 use crate::{BLOCK_FRAMES, MIX_RATE};
 
 /// A voice the runtime started; unique within a runtime.
@@ -732,9 +733,8 @@ pub struct WwiseRuntime {
     /// `g_player_wet_scalar` (H4 `0x14223EE24`): the aux prep's largest
     /// player wet, else 1 (`0x14034D1D0`); only the callback reads it.
     player_wet_scalar: f32,
-    /// The title is H2AMP: its callback also scales the user-defined aux
-    /// send (`0x1403496A0` multiplies slot 14 as well as slot 13).
-    h2amp: bool,
+    /// The title's rules ([`Self::set_game`]).
+    rules: &'static AudioRules,
     /// Duck rows by `(source bus, row)`.
     ducks: HashMap<(u32, usize), DuckState>,
     /// BypassFx state by target: the slot mask.
@@ -803,7 +803,7 @@ impl WwiseRuntime {
             emitter_state: HashMap::new(),
             aux_published: false,
             player_wet_scalar: 1.0,
-            h2amp: false,
+            rules: AudioRules::of(None),
             ducks: HashMap::new(),
             bypass: HashMap::new(),
             notices: VecDeque::new(),
@@ -952,7 +952,7 @@ impl WwiseRuntime {
     fn post_ready(graph: &WwiseGraph, event_id: u32) -> bool {
         let Some((bank, event)) = graph.event(event_id) else { return false };
         event.action_ids.iter().all(|&id| {
-            graph.find(id, Some(bank), HircObject::as_action).is_some_and(|(_, action)| action.target_id == 0 || !graph.copies(action.target_id).is_empty())
+            graph.find(id, Some(bank), HircObject::as_action).is_some_and(|(_, action)| action.target_id == 0 || graph.copies(action.target_id).next().is_some())
         })
     }
 
@@ -2928,11 +2928,9 @@ impl WwiseRuntime {
     }
 
     /// Name the title whose speaker-matrix callback runs (research wave 9,
-    /// g0:44): H2AMP's (`0x1403496A0`) scales the user-defined aux send as
-    /// well as the game-defined one; every other title runs H4's
-    /// (`0x14034C500`, game-defined only).
+    /// g0:44, [`AudioRules::h2amp`]).
     pub fn set_game(&mut self, game: GameId) {
-        self.h2amp = game == GameId::Halo2Amp;
+        self.rules = AudioRules::of(Some(game));
     }
 
     /// The aux prep's player wet scalar, `g_player_wet_scalar` (H4
@@ -3763,7 +3761,7 @@ impl WwiseRuntime {
                 let blocked = if state.obs_occ_set { self.obstruction.get(&v.emitter).map_or(0.0, |&(o, c)| o.max(c)) } else { 0.0 };
                 let f = (1.0 - blocked) * if state.player { self.player_wet_scalar } else { 1.0 };
                 attenuation.game_wet *= f;
-                if self.h2amp {
+                if self.rules.h2amp {
                     attenuation.user_wet *= f;
                 }
             }
@@ -3907,9 +3905,10 @@ struct VoiceStartPlan {
 /// media id, bank, location and loop treatment, so two Sounds sharing a WEM
 /// share one decoded clip (each voice keeps its own cursor).
 pub fn wem_media(packages: &Path, language: Option<&str>, file_id: u32, bank_id: Option<u32>, location: WemLocation, looping: bool) -> MediaRef {
-    let stamp = ResourceStamp { source: packages.display().to_string(), tag: format!("wem {file_id}"), revision: 0, language: language.map(str::to_owned), edition: None };
+    let language: Option<Arc<str>> = language.map(Arc::from);
+    let stamp = Arc::new(ResourceStamp { source: Arc::from(packages.to_string_lossy()), tag: Arc::from(format!("wem {file_id}")), language: language.clone(), edition: false });
     let mut h = StableHasher::default();
-    h.str("wwise").str(&stamp.source).str(language.unwrap_or("")).u64(u64::from(file_id)).u64(bank_id.map_or(u64::MAX, u64::from));
+    h.str("wwise").str(&stamp.source).str(language.as_deref().unwrap_or("")).u64(u64::from(file_id)).u64(bank_id.map_or(u64::MAX, u64::from));
     h.u64(match location {
         WemLocation::Embedded => 0,
         WemLocation::Streamed => 1,
@@ -3917,15 +3916,16 @@ pub fn wem_media(packages: &Path, language: Option<&str>, file_id: u32, bank_id:
         WemLocation::External => 3,
     })
     .u64(u64::from(looping));
+    let (content, place) = (h.finish(), (0, 0, 0));
     MediaRef {
-        id: MediaId(h.finish()),
-        source: MediaSource::Wem { packages: packages.to_path_buf(), language: language.map(str::to_owned), file_id, bank_id, location, looping },
+        id: MediaRef::id_of(&stamp, place, content),
         stamp,
-        label: format!("wem {file_id} ({location:?}{})", if looping { ", looping" } else { "" }),
-        pitch_range: 0,
-        permutation: 0,
-        marker_chunk_ends: Vec::new().into(),
-        reach_chunks: None,
+        source: MediaSource::Wem { packages: Arc::from(packages), language, file_id, bank_id, location, looping },
+        content,
+        sample_count: None,
+        marker_chunk_ends: None,
+        reach_chunks: Vec::new(),
+        place,
     }
 }
 

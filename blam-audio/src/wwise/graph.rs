@@ -7,22 +7,28 @@
 //! children) and fall back to the first copy in load order: the provenance
 //! `wwise-execution.md` asks to keep "even when object IDs repeat".
 //!
+//! A bank is read once ([`BankRecords`]) and shared by every graph it is part
+//! of: a graph is a list of banks and a table that says where each id is, so
+//! the graph of one more bank copies no record.
+//!
 //! Records come from blam-tags' [`HircRecords`] (checked, version-88-only
 //! layouts); tests insert [`HircObject`] values directly.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use blam_sim::sound::sound_commands::SilenceReason;
 use blam_sim::sound::sound_media::WemLocation;
 use blam_tags::audio::wwise::bnk::GlobalSettings;
-use blam_tags::audio::wwise::hash_name;
 use blam_tags::audio::wwise::hirc_records::{
     AdvancedSettings, Attenuation, BankSource, BelowThresholdBehavior, Bus, Codec, Event, HircObject, HircRecords, MediaLocation, NodeBaseParams, PluginType, Positioning3dMode, PropId, Props,
     SUPPORTED_BANK_VERSION, VirtualQueueBehavior,
 };
 
-use super::packages::{PackageError, WwisePackages};
+use super::packages::{PackageError, PackageSet, WwisePackages};
 
 /// The bank version Halo 4's middleware accepts: exactly 88. Its bank
 /// reader (`halo4_tag_test` `0x1413B19F0`) compares the BKHD version with
@@ -67,11 +73,81 @@ pub fn bank_version_accepted(version: u32) -> bool {
     version == H4_BANK_VERSION || version == H2AMP_BANK_VERSION
 }
 
-/// One copy of a record and its bank.
-#[derive(Debug, Clone)]
-pub struct GraphEntry {
-    pub bank_id: u32,
-    pub object: HircObject,
+/// What one bank gives a graph: its records, which recordings it holds and,
+/// for Init, the global settings. Read once; every graph with the bank in it
+/// shares it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BankRecords {
+    id: u32,
+    objects: Vec<HircObject>,
+    /// The recordings in the bank's own `DATA` (its `DIDX`), sorted by id.
+    embedded: Vec<u32>,
+    /// `STMG`, the Init bank's.
+    settings: Option<GlobalSettings>,
+    /// The version of a bank that is refused for it; it gives nothing else.
+    refused: Option<u32>,
+    /// What reading the records reported.
+    diagnostics: Vec<String>,
+    /// The packages it was read from.
+    packages: Arc<PackageSet>,
+}
+
+impl BankRecords {
+    /// Read bank `id` (the hash of its name) of `packages`: its records, not
+    /// its audio. A bank that is not version 88 is no error: it is refused
+    /// whole and says so in the graph ([`WwiseGraph::refused`]). A panic in
+    /// the bank reader is corrupt data and costs that bank only.
+    pub(crate) fn read_id(packages: &WwisePackages, id: u32) -> Result<Arc<BankRecords>, PackageError> {
+        std::panic::catch_unwind(AssertUnwindSafe(|| Self::read_records(packages, id)))
+            .unwrap_or_else(|_| Err((SilenceReason::CorruptData, format!("bank {id}: the bank reader panicked"))))
+            .map(Arc::new)
+    }
+
+    fn read_records(packages: &WwisePackages, id: u32) -> Result<BankRecords, PackageError> {
+        let index = packages.read_index(id)?;
+        let packages = packages.set();
+        if !bank_version_accepted(index.version) {
+            return Ok(BankRecords { id, refused: Some(index.version), packages, ..BankRecords::default() });
+        }
+        let mut records = HircRecords::new();
+        // A bank of recordings alone has no `HIRC`.
+        let diagnostics = if index.hirc.is_empty() { Vec::new() } else { records.add_bank(index.id, index.version, &index.hirc) };
+        let mut embedded: Vec<u32> = index.embedded.iter().map(|&(media, _, _)| media).collect();
+        embedded.sort_unstable();
+        embedded.dedup();
+        Ok(BankRecords {
+            id: index.id,
+            objects: records.entries().iter().map(|entry| entry.object.clone()).collect(),
+            embedded,
+            settings: index.settings,
+            refused: None,
+            diagnostics: diagnostics.iter().map(ToString::to_string).collect(),
+            packages,
+        })
+    }
+
+    /// Whether its `DATA` holds the recording `media`.
+    fn holds(&self, media: u32) -> bool {
+        self.embedded.binary_search(&media).is_ok()
+    }
+}
+
+/// Where one copy of a record is, and the next copy of the same id in load
+/// order.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    /// Position in [`WwiseGraph::banks`] and in that bank's records.
+    bank: u32,
+    record: u32,
+    /// Position in [`WwiseGraph::places`].
+    next: Option<u32>,
+}
+
+/// The first and the last [`Place`] of an id.
+#[derive(Debug, Clone, Copy)]
+struct Copies {
+    first: u32,
+    last: u32,
 }
 
 /// A node's instance limit as it resolves through its ancestry
@@ -119,24 +195,29 @@ pub struct EffectSlot {
     pub plugin_id: Option<u32>,
 }
 
-/// The bank name Init is requested by (kind 1, h2amp-mount.md step 3).
-pub const INIT_BANK: &str = "init";
-
 /// How deep an ancestry walk goes before it is called a cycle.
 const MAX_CHAIN: usize = 64;
 
 /// See the module documentation.
 #[derive(Debug, Clone, Default)]
 pub struct WwiseGraph {
-    objects: HashMap<u32, Vec<GraphEntry>>,
-    banks: Vec<u32>,
+    /// In the order they were asked for: of two banks with the same object
+    /// the first gives it.
+    banks: Vec<Arc<BankRecords>>,
+    /// The banks whose records are in, in load order, each once.
+    bank_ids: Vec<u32>,
+    /// Every record copy, in load order.
+    places: Vec<Place>,
+    by_id: HashMap<u32, Copies>,
+    /// The id of every bus copy, in load order.
+    buses: Vec<u32>,
+    /// [`Self::master_bus`], worked out once.
+    master: OnceLock<Option<u32>>,
     /// Banks refused for their version: `(bank, version)`.
     pub refused: Vec<(u32, u32)>,
     /// What loading reported (record diagnostics, skipped packages).
     pub diagnostics: Vec<String>,
-    /// Source id → banks whose `DIDX` holds it.
-    embedded: HashMap<u32, Vec<u32>>,
-    streamed: HashSet<u32>,
+    streamed: Arc<HashSet<u32>>,
     pub packages: PathBuf,
     pub language: Option<String>,
     /// The Init bank's `STMG` (state transitions, parameter defaults), from
@@ -146,164 +227,89 @@ pub struct WwiseGraph {
     /// the packages, the preview's fallback when no demand reached it).
     pub demanded: Option<Vec<String>>,
     /// Demanded banks no opened package holds, with where they were looked
-    /// for (reported as `BankUnavailable`: h2amp-mount.md #4).
+    /// for (reported as `BankUnavailable`: h2amp-mount.md #4), and what a
+    /// demand could not find out.
     pub missing: Vec<String>,
     /// A partial graph's demanded banks still loading, in request order
-    /// (empty for a complete graph): [`Self::load_demand_progress`].
+    /// (empty for a complete graph).
     pub pending: Vec<u32>,
 }
 
 impl WwiseGraph {
-    pub fn new(packages: PathBuf, language: Option<String>) -> Self {
+    pub(crate) fn new(packages: PathBuf, language: Option<String>) -> Self {
         WwiseGraph { packages, language, ..WwiseGraph::default() }
     }
 
-    /// Load every bank of the packages in `dir` (and the `language` folder).
-    /// Banks that are not version 88 are refused whole and listed in
-    /// [`Self::refused`]; when none is accepted the load fails
-    /// (`UnsupportedVersion` if some were refused, else `BankUnavailable`).
-    pub fn load(dir: &Path, language: Option<&str>) -> Result<Self, PackageError> {
-        Self::load_banks(dir, language, None)
-    }
-
-    /// Load the banks a level demands, by Wwise name (blam-tags
-    /// `scenario_bank_demand` and each sound's own bank), with Init first
-    /// whether or not it is named (map-loading.md: "Clearing the flag added
-    /// `init` first"). Only these banks are indexed, so an event in another
-    /// bank is not visible (map-loading.md "Keep package lookup, event
-    /// registration and game bank readiness separate"). A demanded bank no
-    /// package holds is listed in [`Self::missing`]; when none loads the
-    /// load fails `BankUnavailable` naming them.
-    pub fn load_demand(dir: &Path, language: Option<&str>, demand: &[String]) -> Result<Self, PackageError> {
-        Self::load_demand_progress(dir, language, demand, &mut |_| {})
-    }
-
-    /// [`Self::load_demand`], handing `progress` the graph of the banks
-    /// registered so far after each demanded bank with records, while more
-    /// remain (readiness per bank: h2amp-ready.md #1, h2amp-registration.md
-    /// #1; a post waits only for the banks its event needs). Each partial
-    /// graph lists the banks still to come in [`Self::pending`]; the
-    /// complete graph is the return value.
-    ///
-    /// When the package folder cannot be opened, the failure names every
-    /// demanded bank (each is a failed load, h2amp-mount.md step 4: all
-    /// eight rows reached `LoadFailed`) and the package files the title
-    /// expects there ([`super::packages::expected_package_files`]).
-    pub fn load_demand_progress(dir: &Path, language: Option<&str>, demand: &[String], progress: &mut dyn FnMut(WwiseGraph)) -> Result<Self, PackageError> {
-        let mut names: Vec<String> = vec![INIT_BANK.to_owned()];
-        for name in demand {
-            if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
-                names.push(name.clone());
-            }
-        }
-        let packages = WwisePackages::open(dir, language).map_err(|(reason, detail)| {
-            let banks = names.iter().map(|n| format!("`{n}` ({})", hash_name(n))).collect::<Vec<_>>().join(", ");
-            (reason, format!("{detail}; demanded banks not loaded: {banks}"))
-        })?;
-        let mut ids = Vec::new();
-        let mut missing = Vec::new();
-        for name in &names {
-            let id = hash_name(name);
-            if packages.has_bank(id) {
-                ids.push(id);
-            } else {
-                missing.push(format!("bank `{name}` ({id}) is in none of {}{}", packages.describe_opened(), packages.describe_absent_expected()));
-            }
-        }
-        let partial_names = names.clone();
-        let partial_missing = missing.clone();
-        let mut forward = |mut partial: WwiseGraph| {
-            partial.demanded = Some(partial_names.clone());
-            partial.missing.clone_from(&partial_missing);
-            progress(partial);
-        };
-        let mut graph = Self::from_packages(&packages, dir, language, Some(&ids), Some(&mut forward as &mut dyn FnMut(WwiseGraph))).map_err(|(reason, detail)| (reason, if missing.is_empty() { detail } else { format!("{detail}; {}", missing.join("; ")) }))?;
-        graph.demanded = Some(names);
-        graph.diagnostics.extend(missing.iter().cloned());
-        graph.missing = missing;
-        Ok(graph)
-    }
-
-    /// [`Self::load`], limited to the banks `only` names (tests).
-    pub fn load_banks(dir: &Path, language: Option<&str>, only: Option<&[u32]>) -> Result<Self, PackageError> {
-        let packages = WwisePackages::open(dir, language)?;
-        Self::from_packages(&packages, dir, language, only, None)
-    }
-
-    /// `progress`: called after each bank with records while banks remain,
-    /// with the graph of the banks so far ([`Self::load_demand_progress`]).
-    fn from_packages(packages: &WwisePackages, dir: &Path, language: Option<&str>, only: Option<&[u32]>, mut progress: Option<&mut dyn FnMut(WwiseGraph)>) -> Result<Self, PackageError> {
-        let mut graph = WwiseGraph::new(dir.to_path_buf(), language.map(str::to_owned));
-        graph.diagnostics.extend(packages.notes.iter().cloned());
-        graph.diagnostics.extend(packages.skipped.iter().cloned());
-        let mut records = HircRecords::new();
-        // The first bank read that failed, with its own reason (a short
-        // read, a failed seek, a rejected load: streaming.md #3).
-        let mut first_failure: Option<SilenceReason> = None;
-        // Demanded banks load in request order; the fallback in lookup
-        // order.
-        let order: Vec<u32> = match only {
-            Some(only) => only.iter().copied().filter(|id| packages.has_bank(*id)).collect(),
-            None => packages.bank_ids().to_vec(),
-        };
-        for (index, &bank) in order.iter().enumerate() {
-            let bnk = match packages.read_bank(bank) {
-                Ok(bnk) => bnk,
-                Err((reason, detail)) => {
-                    first_failure.get_or_insert(reason);
-                    graph.diagnostics.push(detail);
-                    continue;
-                }
-            };
-            if !bank_version_accepted(bnk.version) {
-                graph.refused.push((bank, bnk.version));
+    /// The graph of `banks`, which are in the order they were asked for. Only
+    /// these banks are indexed, so an event in another bank is not visible
+    /// (map-loading.md "Keep package lookup, event registration and game bank
+    /// readiness separate"). Whoever loads them says what is
+    /// [`missing`](Self::missing) and still [`pending`](Self::pending).
+    pub(crate) fn of(banks: Vec<Arc<BankRecords>>) -> WwiseGraph {
+        let packages = banks.first().map(|bank| Arc::clone(&bank.packages)).unwrap_or_default();
+        let mut graph = WwiseGraph::new(packages.dir.clone(), packages.language.clone());
+        graph.streamed = Arc::clone(&packages.streams);
+        graph.diagnostics.clone_from(&packages.notes);
+        let records = banks.iter().map(|bank| bank.objects.len()).sum();
+        graph.places.reserve(records);
+        graph.by_id.reserve(records);
+        for bank in banks {
+            graph.diagnostics.extend(bank.diagnostics.iter().cloned());
+            if let Some(version) = bank.refused {
+                graph.refused.push((bank.id, version));
                 continue;
             }
             if graph.settings.is_none() {
-                match bnk.global_settings() {
-                    Some(Ok(settings)) => graph.settings = Some(settings),
-                    Some(Err(e)) => graph.diagnostics.push(format!("bank {bank}: STMG: {e}")),
-                    None => {}
-                }
+                graph.settings.clone_from(&bank.settings);
             }
-            for (id, _, _) in bnk.embedded_locations() {
-                graph.add_embedded(id, bnk.soundbank_id);
-            }
-            if let Some(hirc) = bnk.hirc_bytes() {
-                for d in records.add_bank(bnk.soundbank_id, bnk.version, hirc) {
-                    graph.diagnostics.push(d.to_string());
-                }
-            } else if !graph.banks.contains(&bnk.soundbank_id) {
-                graph.banks.push(bnk.soundbank_id);
-            }
-            // The banks so far, published while more remain: a bank enters
-            // only once wholly registered (its records, media and STMG).
-            let rest = order.get(index + 1..).unwrap_or_default();
-            if let Some(progress) = progress.as_mut()
-                && !rest.is_empty()
-                && !records.entries().is_empty()
-            {
-                let mut partial = graph.clone();
-                for id in packages.stream_ids() {
-                    partial.streamed.insert(id);
-                }
-                partial.add_records(&records);
-                partial.pending = rest.to_vec();
-                progress(partial);
+            graph.add_id(bank.id);
+            graph.banks.push(Arc::clone(&bank));
+            for (record, object) in bank.objects.iter().enumerate() {
+                graph.add_place(graph.banks.len() - 1, record, object);
             }
         }
-        for id in packages.stream_ids() {
-            graph.streamed.insert(id);
+        // Here, on the thread that loads, not on the one that mixes.
+        graph.master_bus();
+        graph
+    }
+
+    fn add_id(&mut self, bank: u32) {
+        if !self.bank_ids.contains(&bank) {
+            self.bank_ids.push(bank);
         }
-        graph.add_records(&records);
-        graph.diagnostics.extend(graph.missing_dependencies());
-        if graph.objects.is_empty() {
-            return Err(match graph.refused.first() {
-                Some((bank, version)) => (SilenceReason::UnsupportedVersion, format!("{}: bank {bank} is version {version}; Halo 4 and H2AMP accept only version {H4_BANK_VERSION} (`0x1413B19F0` / `0x1413AF0A0`, result 64); no bank was read", dir.display())),
-                None => (first_failure.unwrap_or(SilenceReason::BankUnavailable), format!("{}: no bank with records ({})", dir.display(), packages.describe_opened())),
-            });
+    }
+
+    /// Put `object`, record `record` of the bank at `bank`, into the table.
+    fn add_place(&mut self, bank: usize, record: usize, object: &HircObject) {
+        // Neither count passes a bank's 32-bit size.
+        let here = self.places.len() as u32;
+        self.places.push(Place { bank: bank as u32, record: record as u32, next: None });
+        match self.by_id.entry(object.id()) {
+            Entry::Vacant(copies) => {
+                copies.insert(Copies { first: here, last: here });
+            }
+            Entry::Occupied(mut copies) => {
+                let last = std::mem::replace(&mut copies.get_mut().last, here);
+                if let Some(last) = self.places.get_mut(last as usize) {
+                    last.next = Some(here);
+                }
+            }
         }
-        Ok(graph)
+        if let Some(bus) = object.as_bus() {
+            self.buses.push(bus.id);
+        }
+    }
+
+    /// The position of bank `id`, added when it is not there (tests and
+    /// synthetic graphs).
+    fn bank_at(&mut self, id: u32) -> usize {
+        match self.banks.iter().position(|bank| bank.id == id) {
+            Some(at) => at,
+            None => {
+                self.banks.push(Arc::new(BankRecords { id, ..BankRecords::default() }));
+                self.banks.len() - 1
+            }
+        }
     }
 
     /// Why an event no loaded bank indexes may still exist: demanded banks
@@ -321,21 +327,21 @@ impl WwiseGraph {
     /// is in no loaded bank. One line each, sorted for a stable report.
     pub fn missing_dependencies(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if self.settings.is_none() && !self.objects.is_empty() {
+        if self.settings.is_none() && !self.is_empty() {
             out.push("no loaded bank has the Init settings (STMG): parameter defaults, state transitions and the volume threshold are unknown".to_owned());
         }
         let mut lines: Vec<String> = Vec::new();
-        for entries in self.objects.values() {
-            for entry in entries {
-                if let Some(bus) = entry.object.as_bus() {
+        for bank in &self.banks {
+            for object in &bank.objects {
+                if let Some(bus) = object.as_bus() {
                     if bus.parent_bus_id != 0 && self.bus(bus.parent_bus_id).is_none() {
-                        lines.push(format!("bus {} (bank {}): its parent bus {} is in no loaded bank (Init not loaded?)", bus.id, entry.bank_id, bus.parent_bus_id));
+                        lines.push(format!("bus {} (bank {}): its parent bus {} is in no loaded bank (Init not loaded?)", bus.id, bank.id, bus.parent_bus_id));
                     }
-                } else if let Some(node) = entry.object.node_base()
+                } else if let Some(node) = object.node_base()
                     && node.override_bus_id != 0
                     && self.bus(node.override_bus_id).is_none()
                 {
-                    lines.push(format!("node {} (bank {}): its output bus {} is in no loaded bank (Init not loaded?)", entry.object.id(), entry.bank_id, node.override_bus_id));
+                    lines.push(format!("node {} (bank {}): its output bus {} is in no loaded bank (Init not loaded?)", object.id(), bank.id, node.override_bus_id));
                 }
             }
         }
@@ -476,59 +482,63 @@ impl WwiseGraph {
         self.positioning(id).owner.and_then(|o| self.node(o)).and_then(|n| n.positioning.as_ref()).and_then(|p| p.three_d.as_ref()).is_some_and(|t| matches!(t.mode, Positioning3dMode::UserDefined(_)))
     }
 
-    /// Take every record copy of `records`, with its bank.
-    pub fn add_records(&mut self, records: &HircRecords) {
-        for &bank in records.banks() {
-            if !self.banks.contains(&bank) {
-                self.banks.push(bank);
-            }
-        }
-        for entry in records.entries() {
-            self.objects.entry(entry.object.id()).or_default().push(GraphEntry { bank_id: entry.bank_id, object: entry.object.clone() });
-        }
-    }
-
     /// Add one record copy (tests and synthetic graphs).
     pub fn insert(&mut self, bank_id: u32, object: HircObject) {
-        if !self.banks.contains(&bank_id) {
-            self.banks.push(bank_id);
-        }
-        self.objects.entry(object.id()).or_default().push(GraphEntry { bank_id, object });
+        self.add_id(bank_id);
+        let bank = self.bank_at(bank_id);
+        self.add_place(bank, self.banks[bank].objects.len(), &object);
+        Arc::make_mut(&mut self.banks[bank]).objects.push(object);
+        self.master = OnceLock::new();
     }
 
-    /// A bank's `DIDX` holds `source_id`.
+    /// A bank's `DIDX` holds `source_id` (tests and synthetic graphs).
     pub fn add_embedded(&mut self, source_id: u32, bank_id: u32) {
-        let banks = self.embedded.entry(source_id).or_default();
-        if !banks.contains(&bank_id) {
-            banks.push(bank_id);
+        let bank = self.bank_at(bank_id);
+        let embedded = &mut Arc::make_mut(&mut self.banks[bank]).embedded;
+        if let Err(at) = embedded.binary_search(&source_id) {
+            embedded.insert(at, source_id);
         }
     }
 
     /// A stream package holds the stream with file id `source_id` (the
-    /// AKPK stream table's id: a source's `file_id`, media88.md).
+    /// AKPK stream table's id: a source's `file_id`, media88.md; tests and
+    /// synthetic graphs).
     pub fn add_streamed(&mut self, source_id: u32) {
-        self.streamed.insert(source_id);
+        Arc::make_mut(&mut self.streamed).insert(source_id);
     }
 
     pub fn banks(&self) -> &[u32] {
-        &self.banks
+        &self.bank_ids
     }
 
+    /// Whether no bank gave a record.
     pub fn is_empty(&self) -> bool {
-        self.objects.is_empty()
+        self.places.is_empty()
     }
 
-    /// Every copy of an id, in load order.
-    pub fn copies(&self, id: u32) -> &[GraphEntry] {
-        self.objects.get(&id).map_or(&[], Vec::as_slice)
+    /// Every copy of an id with its bank, in load order.
+    pub(super) fn copies(&self, id: u32) -> impl Iterator<Item = (u32, &HircObject)> {
+        let mut next = self.by_id.get(&id).map(|copies| copies.first);
+        std::iter::from_fn(move || {
+            let place = self.places.get(next? as usize)?;
+            next = place.next;
+            let bank = self.banks.get(place.bank as usize)?;
+            Some((bank.id, bank.objects.get(place.record as usize)?))
+        })
     }
 
     /// The first copy of `id` that `pick` accepts, from `prefer` if it has
     /// one, else in load order; with its bank.
     pub fn find<'a, T: ?Sized>(&'a self, id: u32, prefer: Option<u32>, pick: impl Fn(&'a HircObject) -> Option<&'a T>) -> Option<(u32, &'a T)> {
-        let copies = self.copies(id);
-        let preferred = prefer.and_then(|bank| copies.iter().filter(|e| e.bank_id == bank).find_map(|e| pick(&e.object).map(|t| (e.bank_id, t))));
-        preferred.or_else(|| copies.iter().find_map(|e| pick(&e.object).map(|t| (e.bank_id, t))))
+        let mut first = None;
+        for (bank, object) in self.copies(id) {
+            let Some(found) = pick(object) else { continue };
+            if prefer.is_none_or(|prefer| prefer == bank) {
+                return Some((bank, found));
+            }
+            first = first.or(Some((bank, found)));
+        }
+        first
     }
 
     /// The first copy of `id` of any playable or structural kind (not an
@@ -555,7 +565,7 @@ impl WwiseGraph {
 
     /// Whether an unparsed copy of `id` exists (a record kept as bytes).
     pub fn has_unparsed(&self, id: u32) -> bool {
-        self.copies(id).iter().any(|e| matches!(e.object, HircObject::Unparsed(_)))
+        self.copies(id).any(|(_, object)| matches!(object, HircObject::Unparsed(_)))
     }
 
     /// Actor ancestors of a node, nearest first (not the node). Stops at 0,
@@ -633,10 +643,14 @@ impl WwiseGraph {
     /// the master parameter after the limiter"; the M10 master RTPC
     /// `2115185289` matched only with the master stage's measured ramp).
     pub fn master_bus(&self) -> Option<u32> {
+        *self.master.get_or_init(|| self.find_master_bus())
+    }
+
+    fn find_master_bus(&self) -> Option<u32> {
         let mut below: HashMap<u32, usize> = HashMap::new();
-        for entries in self.objects.values() {
-            let Some(bus) = entries.iter().find_map(|e| e.object.as_bus()) else { continue };
-            let chain = self.bus_chain(bus.id);
+        let mut seen = HashSet::new();
+        for bus in self.buses.iter().copied().filter(|bus| seen.insert(*bus)) {
+            let chain = self.bus_chain(bus);
             if let Some(&root) = chain.last()
                 && chain.len() > 1
                 && self.bus(root).is_some_and(|b| b.parent_bus_id == 0)
@@ -713,9 +727,8 @@ impl WwiseGraph {
             MediaLocation::Embedded { .. } => {
                 // media88.md #1: the source's `file_id` names the bank whose
                 // DIDX holds it; then the Sound's own bank; then any.
-                let banks = self.embedded.get(&id);
-                let bank = banks.and_then(|b| b.iter().copied().find(|&b| b == source.file_id).or_else(|| b.iter().copied().find(|&b| b == sound_bank)).or_else(|| b.first().copied()));
-                match bank {
+                let holder = |named: Option<u32>| self.banks.iter().find(|bank| named.is_none_or(|named| bank.id == named) && bank.holds(id)).map(|bank| bank.id);
+                match holder(Some(source.file_id)).or_else(|| holder(Some(sound_bank))).or_else(|| holder(None)) {
                     Some(bank) => Ok((WemLocation::Embedded, Some(bank))),
                     None => Err((SilenceReason::MissingMedia, format!("embedded WEM {id} is in no loaded bank's DIDX"))),
                 }
@@ -853,6 +866,54 @@ mod tests {
         }
         assert_eq!(graph.aux_bus_room(10).expect("a room").rtpcs, vec![binding]);
         assert!(graph.aux_bus_room(11).expect("a room").rtpcs.is_empty());
+    }
+
+    fn bank_of(id: u32, objects: Vec<HircObject>, embedded: &[u32]) -> Arc<BankRecords> {
+        Arc::new(BankRecords { id, objects, embedded: embedded.to_vec(), ..BankRecords::default() })
+    }
+
+    /// Of two banks with one object the first asked for gives it, and so it is
+    /// with a recording; the banks themselves are not copied.
+    #[test]
+    fn a_graph_shares_its_banks_in_the_order_asked_for() {
+        let late = bank_of(1, vec![sound_object(10, 100, 0, &[]), sound_object(11, 101, 0, &[])], &[500]);
+        let early = bank_of(2, vec![sound_object(10, 200, 0, &[])], &[500, 501]);
+        let first = WwiseGraph::of(vec![Arc::clone(&early)]);
+        let both = WwiseGraph::of(vec![Arc::clone(&early), Arc::clone(&late)]);
+        assert!(Arc::ptr_eq(&first.banks[0], &both.banks[0]));
+        assert_eq!(both.banks(), [2, 1]);
+        assert_eq!(both.copies(10).map(|(bank, _)| bank).collect::<Vec<_>>(), [2, 1]);
+        assert_eq!(both.find(10, None, HircObject::as_sound).map(|(bank, _)| bank), Some(2));
+        assert_eq!(both.find(10, Some(1), HircObject::as_sound).map(|(bank, _)| bank), Some(1));
+        assert!(first.find(11, None, HircObject::as_sound).is_none() && both.find(11, None, HircObject::as_sound).is_some());
+
+        let mut source = sound(10, 500, 0, &[]).source;
+        source.stream_type = blam_tags::audio::wwise::hirc_records::StreamType::Embedded;
+        source.file_id = 0;
+        assert_eq!(both.media_location(9, &source), Ok((WemLocation::Embedded, Some(2))), "neither names a bank: the first that holds it");
+        assert_eq!(both.media_location(1, &source), Ok((WemLocation::Embedded, Some(1))), "the sound's own bank holds it");
+        source.file_id = 2;
+        assert_eq!(both.media_location(1, &source), Ok((WemLocation::Embedded, Some(2))), "the source names its bank");
+    }
+
+    /// A bank refused for its version is named and gives nothing.
+    #[test]
+    fn a_refused_bank_gives_no_records() {
+        let refused = Arc::new(BankRecords { id: 3, refused: Some(65), ..BankRecords::default() });
+        let graph = WwiseGraph::of(vec![refused, bank_of(4, vec![sound_object(10, 100, 0, &[])], &[])]);
+        assert_eq!(graph.refused, [(3, 65)]);
+        assert_eq!(graph.banks(), [4]);
+        assert!(!graph.is_empty());
+    }
+
+    /// A record added to a graph after its master bus was asked for counts.
+    #[test]
+    fn the_master_bus_follows_an_added_bus() {
+        let mut graph = WwiseGraph::new(PathBuf::new(), None);
+        graph.insert(1, HircObject::Bus(bus(20, 0, 0.0)));
+        assert_eq!(graph.master_bus(), None, "a root with no bus below it");
+        graph.insert(1, HircObject::Bus(bus(21, 20, 0.0)));
+        assert_eq!(graph.master_bus(), Some(20));
     }
 
     #[test]

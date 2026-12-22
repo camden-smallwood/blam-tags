@@ -13,7 +13,11 @@
 //! ([`transport`]: a render thread fills a bounded single-producer,
 //! single-consumer ring that a device callback reads). [`replay`] records
 //! and replays the command/feedback trace; [`diagnostics`] explains every
-//! voice decision.
+//! voice decision, and [`audio_rules`] holds what differs between the
+//! games' mixers.
+//!
+//! Recordings, open banks and decode threads belong to the process, not to a
+//! session: a [`media::MediaLibrary`] that sessions and a clip player share.
 //!
 //! [`wwise`] interprets Halo 4 / H2AMP Wwise banks: posted events, their
 //! actions, containers, controls, limits and music, as middleware the
@@ -23,8 +27,10 @@
 //! 7.1; stereo by default), which a host picks from the endpoint's channel
 //! count.
 //!
-//! No UI, no device enumeration, no game rules.
+//! No UI, no device enumeration, and no say in what plays: that is
+//! `blam-sim`'s.
 
+pub mod audio_rules;
 pub mod diagnostics;
 pub mod media;
 pub mod mix;

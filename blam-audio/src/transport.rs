@@ -1,9 +1,14 @@
 //! The device side (spec §9 "Thread arrangement"): one render worker owns
 //! the [`AudioSession`], takes batches through a bounded ordered channel,
 //! renders blocks ahead into a single-producer, single-consumer ring, sends
-//! feedback back, and publishes snapshots at a lower rate. The device
-//! callback only calls [`AudioOutput::read`]: no locks, no allocation, no
-//! waiting; an underrun is zero-filled and counted.
+//! feedback back, and publishes snapshots of the worlds somebody looks at, at
+//! a lower rate. The device callback only calls [`AudioOutput::read`]: no
+//! locks, no allocation, no waiting; an underrun is zero-filled and counted.
+//!
+//! With no world to play and no device that reads, the worker sleeps until it
+//! is woken: every call that gives it something to do does that. With a world
+//! it looks again after [`TransportConfig::idle_wait_ms`], since recordings and
+//! banks arrive and retirements run out without a call.
 //!
 //! The ring is a fixed array of `AtomicU32` (the `f32` bits) with
 //! monotonically increasing read and write counters: the producer publishes
@@ -61,6 +66,7 @@
 //! so batches apply in the order they were sent.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -205,7 +211,7 @@ pub struct TransportConfig {
     pub command_capacity: usize,
     /// How often snapshots are published.
     pub snapshot_interval_ms: u64,
-    /// How long the worker sleeps when it has nothing to render.
+    /// How long the worker sleeps when it has a world and nothing to render.
     pub idle_wait_ms: u64,
 }
 
@@ -309,10 +315,8 @@ impl DeviceProgress {
 enum Command {
     Submit(SoundBatch),
     Retire { world: WorldId, fade_ms: f32 },
-    /// A kit, tag or package changed on disk (a remount).
-    Invalidate { source: String, tag: Option<String> },
-    /// A localized bank of a source changed (the language switched).
-    InvalidateLanguageBank { source: String, language: String },
+    /// Bank or package files changed on disk.
+    BanksChanged { files: Vec<PathBuf> },
     /// A world's title ([`AudioSession::set_world_game`]).
     SetWorldGame { world: WorldId, game: GameId },
     Shutdown,
@@ -408,18 +412,31 @@ impl AudioOutput {
     }
 }
 
+/// How long a world's snapshots are made after somebody last asked for one.
+const SNAPSHOT_WANTED: Duration = Duration::from_secs(1);
+
+/// A world somebody asked the snapshot of.
+struct Watched {
+    asked: Instant,
+    /// The last one published; `None` before the first and once the session
+    /// has no such world.
+    snapshot: Option<SoundSnapshot>,
+}
+
+type Snapshots = Arc<Mutex<HashMap<WorldId, Watched>>>;
+
 /// The control owner's handle to the render worker.
 pub struct AudioControl {
     commands: SyncSender<Command>,
-    /// Teardown and invalidation: unbounded, so the control side never
+    /// Teardown and changed files: unbounded, so the control side never
     /// waits for room (spec §9 "guaranteed teardown capacity"; research
     /// `callback-races.md`: keep waits off the render and UI threads). The
-    /// worker reads it after the batch channel, so a retirement follows the
-    /// batches sent before it.
+    /// worker carries it out after the batch channel, so a retirement follows
+    /// the batches sent before it.
     teardown: Sender<Command>,
     feedback: Receiver<PlaybackFeedback>,
     returned: Receiver<UnacceptedBatch>,
-    snapshots: Arc<Mutex<HashMap<WorldId, SoundSnapshot>>>,
+    snapshots: Snapshots,
     counters: Arc<Counters>,
     worker: Option<JoinHandle<AudioSession>>,
 }
@@ -454,22 +471,14 @@ impl AudioControl {
         sent
     }
 
-    /// A kit, tag or package changed on disk: the session forgets what it
-    /// decoded or failed from `source` (and `tag`, when named) and retries
-    /// terminal misses ([`AudioSession::invalidate_media`]). Never waits.
-    pub fn invalidate(&self, source: &str, tag: Option<&str>) -> bool {
-        let sent = self.teardown.send(Command::Invalidate { source: source.to_owned(), tag: tag.map(str::to_owned) }).is_ok();
-        self.wake();
-        sent
-    }
-
-    /// A localized bank of `source` changed (the user switched the
-    /// language): the session forgets only the clips decoded from that
-    /// bank ([`AudioSession::invalidate_language_bank`]). Goes through the
-    /// teardown lane like [`Self::invalidate`]: never waits; `false` only
-    /// when the worker has stopped.
-    pub fn invalidate_language_bank(&self, source: &str, language: &str) -> bool {
-        let sent = self.teardown.send(Command::InvalidateLanguageBank { source: source.to_owned(), language: language.to_owned() }).is_ok();
+    /// These bank or package files changed on disk; empty: any may have
+    /// ([`AudioSession::banks_changed`]). Tell the library first
+    /// ([`MediaLibrary::files_changed`](crate::media::MediaLibrary::files_changed)),
+    /// so that what the session asks for again comes from the new files. Goes
+    /// through the teardown lane: never waits; `false` only when the worker has
+    /// stopped.
+    pub fn banks_changed(&self, files: Vec<PathBuf>) -> bool {
+        let sent = self.teardown.send(Command::BanksChanged { files }).is_ok();
         self.wake();
         sent
     }
@@ -484,9 +493,16 @@ impl AudioControl {
         out.extend(self.returned.try_iter());
     }
 
-    /// The latest published snapshot of `world`.
+    /// The latest published snapshot of `world`. They are made while somebody
+    /// asks for them: the first call has none yet, and one that follows within
+    /// a second gets one that is at most
+    /// [`TransportConfig::snapshot_interval_ms`] old.
     pub fn snapshot(&self, world: WorldId) -> Option<SoundSnapshot> {
-        self.snapshots.lock().ok().and_then(|m| m.get(&world).cloned())
+        let asked = Instant::now();
+        let mut snapshots = self.snapshots.lock().ok()?;
+        let watched = snapshots.entry(world).or_insert(Watched { asked, snapshot: None });
+        watched.asked = asked;
+        watched.snapshot.clone()
     }
 
     /// Name a world's title ([`AudioSession::set_world_game`]): Halo CE's
@@ -561,7 +577,7 @@ struct Worker {
     teardown: Receiver<Command>,
     feedback: Sender<PlaybackFeedback>,
     returned: Sender<UnacceptedBatch>,
-    snapshots: Arc<Mutex<HashMap<WorldId, SoundSnapshot>>>,
+    snapshots: Snapshots,
     ring: Arc<Ring>,
     counters: Arc<Counters>,
     started: Instant,
@@ -649,8 +665,10 @@ impl Worker {
         let interval = Duration::from_millis(self.config.snapshot_interval_ms.max(1));
         let mut last_snapshot: Option<Instant> = None;
         loop {
-            // Batches first, then teardown: a retirement sent after a batch
-            // follows it.
+            // Teardown is taken off first and carried out last: whatever was
+            // sent before a retirement is in the other channel by then, so the
+            // retirement follows it.
+            let teardown: Vec<Command> = self.teardown.try_iter().collect();
             loop {
                 match self.commands.try_recv() {
                     Ok(command) => {
@@ -662,15 +680,9 @@ impl Worker {
                     Err(TryRecvError::Empty) => break,
                 }
             }
-            loop {
-                match self.teardown.try_recv() {
-                    Ok(command) => {
-                        if !self.carry_out(command) {
-                            return self.session;
-                        }
-                    }
-                    Err(TryRecvError::Disconnected) => return self.session,
-                    Err(TryRecvError::Empty) => break,
+            for command in teardown {
+                if !self.carry_out(command) {
+                    return self.session;
                 }
             }
             let now_ms = self.now_ms();
@@ -696,7 +708,14 @@ impl Worker {
                 self.publish();
                 last_snapshot = Some(Instant::now());
             }
-            if !rendered {
+            if rendered {
+                continue;
+            }
+            if self.session.worlds().is_empty() {
+                // Nobody will come by later to say that the last one is gone.
+                self.publish();
+                thread::park();
+            } else {
                 thread::park_timeout(Duration::from_millis(self.config.idle_wait_ms.max(1)));
             }
         }
@@ -724,19 +743,29 @@ impl Worker {
             }
             Command::SetWorldGame { world, game } => self.session.set_world_game(world, game),
             Command::Retire { world, fade_ms } => self.session.retire_world(world, fade_ms),
-            Command::Invalidate { source, tag } => self.session.invalidate_media(&source, tag.as_deref()),
-            Command::InvalidateLanguageBank { source, language } => self.session.invalidate_language_bank(&source, &language),
+            Command::BanksChanged { files } => self.session.banks_changed(&files),
             Command::Shutdown => return false,
         }
         true
     }
 
+    /// Make the snapshots somebody asked for lately, outside the lock: whoever
+    /// asks never waits for them.
     fn publish(&self) {
-        let worlds = self.session.worlds();
-        let fresh: Vec<(WorldId, SoundSnapshot)> = worlds.iter().filter_map(|&w| self.session.snapshot(w).map(|s| (w, s))).collect();
-        if let Ok(mut map) = self.snapshots.lock() {
-            map.clear();
-            map.extend(fresh);
+        let watched: Vec<WorldId> = match self.snapshots.lock() {
+            Ok(mut snapshots) => {
+                snapshots.retain(|_, watched| watched.asked.elapsed() < SNAPSHOT_WANTED);
+                snapshots.keys().copied().collect()
+            }
+            Err(_) => return,
+        };
+        let mut fresh: Vec<(WorldId, Option<SoundSnapshot>)> = watched.into_iter().map(|world| (world, self.session.snapshot(world))).collect();
+        if let Ok(mut snapshots) = self.snapshots.lock() {
+            for (world, snapshot) in &mut fresh {
+                if let Some(watched) = snapshots.get_mut(&*world) {
+                    std::mem::swap(&mut watched.snapshot, snapshot);
+                }
+            }
         }
     }
 }
@@ -755,7 +784,7 @@ pub fn spawn_render_thread(session: AudioSession, config: TransportConfig) -> (A
     // Nothing rendered yet: ring counter 0 is the session's current frame.
     counters.mix_origin.store(session.frame(), Ordering::Relaxed);
     counters.consumed_mix_frame.store(session.frame(), Ordering::Relaxed);
-    let snapshots = Arc::new(Mutex::new(HashMap::new()));
+    let snapshots = Snapshots::default();
     let (command_tx, command_rx) = mpsc::sync_channel(config.command_capacity.max(1));
     let (teardown_tx, teardown_rx) = mpsc::channel();
     let (feedback_tx, feedback_rx) = mpsc::channel();
@@ -859,7 +888,7 @@ mod tests {
         let (_ttx, trx) = mpsc::channel();
         let (ftx, _frx) = mpsc::channel();
         let (rtx, _rrx) = mpsc::channel();
-        let mut worker = Worker { session, config: TransportConfig::default(), commands: crx, teardown: trx, feedback: ftx, returned: rtx, snapshots: Arc::new(Mutex::new(HashMap::new())), ring: Arc::clone(&ring), counters: Arc::clone(&counters), started: Instant::now(), flushes_seen: 0, channels: 2, frames_written: 0 };
+        let mut worker = Worker { session, config: TransportConfig::default(), commands: crx, teardown: trx, feedback: ftx, returned: rtx, snapshots: Snapshots::default(), ring: Arc::clone(&ring), counters: Arc::clone(&counters), started: Instant::now(), flushes_seen: 0, channels: 2, frames_written: 0 };
         ring.push(&[0.0; 8]);
         let (n, at) = ring.discard_at();
         counters.last_flush_frames.store((n / 2) as u64, Ordering::Relaxed);
@@ -894,7 +923,7 @@ mod tests {
         let (ftx, _frx) = mpsc::channel();
         let (rtx, rrx) = mpsc::channel();
         let ring = Arc::new(Ring::new(64));
-        let mut worker = Worker { session, config: TransportConfig::default(), commands: crx, teardown: trx, feedback: ftx, returned: rtx, snapshots: Arc::new(Mutex::new(HashMap::new())), ring, counters: Arc::new(Counters::default()), started: Instant::now(), flushes_seen: 0, channels: 2, frames_written: 0 };
+        let mut worker = Worker { session, config: TransportConfig::default(), commands: crx, teardown: trx, feedback: ftx, returned: rtx, snapshots: Snapshots::default(), ring, counters: Arc::new(Counters::default()), started: Instant::now(), flushes_seen: 0, channels: 2, frames_written: 0 };
         let world = WorldId { slot: 1, generation: 0 };
         for sequence in 1..=32u64 {
             let mut batch = SoundBatch::new(world);
@@ -912,8 +941,8 @@ mod tests {
         assert!(rrx.try_iter().any(|r| r.reason == UnacceptedReason::Stale));
     }
 
-    /// Retiring and invalidating never wait, even with the batch channel
-    /// full.
+    /// Retiring and naming changed files never wait, even with the batch
+    /// channel full.
     #[test]
     fn teardown_does_not_wait_for_a_full_channel() {
         let session = AudioSession::new(crate::session::SessionConfig::default(), crate::media::MediaService::deterministic());
@@ -923,31 +952,56 @@ mod tests {
         // More teardown than the batch channel holds: none blocks.
         for _ in 0..64 {
             assert!(control.retire_world(world, 0.0));
-            assert!(control.invalidate("kit", None));
-            assert!(control.invalidate_language_bank("kit", "english"));
+            assert!(control.banks_changed(vec![PathBuf::from("fmod/pc/sfx.fsb")]));
         }
         assert!(control.shutdown().is_some());
     }
 
-    /// A language-bank invalidation reaches the worker and is carried out
-    /// (logged by the session for each world).
+    /// A worker with nothing to play sleeps without a timeout; whatever gives
+    /// it something to do wakes it.
     #[test]
-    fn a_language_bank_invalidation_reaches_the_worker() {
+    fn a_sleeping_worker_is_woken_by_every_command() {
+        let session = AudioSession::new(crate::session::SessionConfig::default(), crate::media::MediaService::deterministic());
+        let (control, output) = spawn_render_thread(session, TransportConfig { idle_wait_ms: 3_600_000, ..TransportConfig::default() });
+        let world = WorldId { slot: 1, generation: 0 };
+        let mut out = vec![0.0f32; BLOCK_FRAMES * MIX_CHANNELS];
+        // It has filled the ring and sleeps, or is about to.
+        for _ in 0..8 {
+            while output.ready_frames() < 2 * BLOCK_FRAMES {
+                thread::yield_now();
+            }
+            assert_eq!(output.read(&mut out), out.len());
+        }
+        assert!(control.banks_changed(Vec::new()));
+        assert!(control.set_world_game(world, GameId::HaloCe));
+        assert!(control.retire_world(world, 0.0));
+        let session = control.shutdown().expect("the worker ran to its end");
+        assert!(session.worlds().is_empty());
+    }
+
+    /// Only a world somebody asks for has its snapshot made.
+    #[test]
+    fn snapshots_are_made_for_who_asks() {
         let session = AudioSession::new(crate::session::SessionConfig::default(), crate::media::MediaService::deterministic());
         let (_ctx, crx) = mpsc::sync_channel(1);
         let (_ttx, trx) = mpsc::channel();
         let (ftx, _frx) = mpsc::channel();
         let (rtx, _rrx) = mpsc::channel();
-        let mut worker = Worker { session, config: TransportConfig::default(), commands: crx, teardown: trx, feedback: ftx, returned: rtx, snapshots: Arc::new(Mutex::new(HashMap::new())), ring: Arc::new(Ring::new(64)), counters: Arc::new(Counters::default()), started: Instant::now(), flushes_seen: 0, channels: 2, frames_written: 0 };
-        let world = WorldId { slot: 1, generation: 0 };
-        worker.session.set_world_game(world, GameId::HaloCe);
-        assert!(worker.carry_out(Command::InvalidateLanguageBank { source: "kit".into(), language: "english".into() }));
-        assert!(worker.session.log().iter().any(|e| e.decision == "language bank invalidated"));
-        // Through the control handle, on a running worker.
-        let session = AudioSession::new(crate::session::SessionConfig::default(), crate::media::MediaService::deterministic());
-        let (control, _output) = spawn_render_thread(session, TransportConfig::default());
-        assert!(control.invalidate_language_bank("kit", "english"));
-        assert!(control.shutdown().is_some());
+        let mut worker = Worker { session, config: TransportConfig::default(), commands: crx, teardown: trx, feedback: ftx, returned: rtx, snapshots: Snapshots::default(), ring: Arc::new(Ring::new(64)), counters: Arc::new(Counters::default()), started: Instant::now(), flushes_seen: 0, channels: 2, frames_written: 0 };
+        let (seen, unseen) = (WorldId { slot: 1, generation: 0 }, WorldId { slot: 2, generation: 0 });
+        worker.session.set_world_game(seen, GameId::HaloCe);
+        worker.session.set_world_game(unseen, GameId::HaloCe);
+        worker.publish();
+        assert!(worker.snapshots.lock().unwrap().is_empty());
+        worker.snapshots.lock().unwrap().insert(seen, Watched { asked: Instant::now(), snapshot: None });
+        worker.publish();
+        let published = |worker: &Worker, world: WorldId| worker.snapshots.lock().unwrap().get(&world).is_some_and(|watched| watched.snapshot.is_some());
+        assert!(published(&worker, seen));
+        assert!(!published(&worker, unseen));
+        // Nor is it there any longer when the world is gone.
+        worker.session.retire_world(seen, 0.0);
+        worker.publish();
+        assert!(!published(&worker, seen));
     }
 
     /// The callback maps its read counter to the session mix frame through
@@ -1006,7 +1060,7 @@ mod tests {
         let (_ttx, trx) = mpsc::channel();
         let (ftx, _frx) = mpsc::channel();
         let (rtx, _rrx) = mpsc::channel();
-        let mut worker = Worker { session, config: TransportConfig::default(), commands: crx, teardown: trx, feedback: ftx, returned: rtx, snapshots: Arc::new(Mutex::new(HashMap::new())), ring: Arc::clone(&ring), counters: Arc::clone(&counters), started: Instant::now(), flushes_seen: 0, channels: 2, frames_written: 0 };
+        let mut worker = Worker { session, config: TransportConfig::default(), commands: crx, teardown: trx, feedback: ftx, returned: rtx, snapshots: Snapshots::default(), ring: Arc::clone(&ring), counters: Arc::clone(&counters), started: Instant::now(), flushes_seen: 0, channels: 2, frames_written: 0 };
         let output = AudioOutput { ring: Arc::clone(&ring), counters: Arc::clone(&counters), seen_endpoint: AtomicU64::new(0), worker: thread::current(), channels: AtomicUsize::new(2), seen_switch: AtomicU64::new(0) };
         let mut scratch = [0.0f32; 4 * MIX_CHANNELS];
         worker.render_block(&mut scratch);
@@ -1043,7 +1097,7 @@ mod tests {
         let (_ttx, trx) = mpsc::channel();
         let (ftx, _frx) = mpsc::channel();
         let (rtx, _rrx) = mpsc::channel();
-        let mut worker = Worker { session, config: TransportConfig::default(), commands: crx, teardown: trx, feedback: ftx, returned: rtx, snapshots: Arc::new(Mutex::new(HashMap::new())), ring: Arc::clone(&ring), counters: Arc::clone(&counters), started: Instant::now(), flushes_seen: 0, channels: 2, frames_written: 0 };
+        let mut worker = Worker { session, config: TransportConfig::default(), commands: crx, teardown: trx, feedback: ftx, returned: rtx, snapshots: Snapshots::default(), ring: Arc::clone(&ring), counters: Arc::clone(&counters), started: Instant::now(), flushes_seen: 0, channels: 2, frames_written: 0 };
         let output = AudioOutput { ring: Arc::clone(&ring), counters: Arc::clone(&counters), seen_endpoint: AtomicU64::new(0), worker: thread::current(), channels: AtomicUsize::new(2), seen_switch: AtomicU64::new(0) };
         let consumed = || counters.consumed_mix_frame.load(Ordering::Relaxed);
         let mut scratch = [0.0f32; 4 * MAX_MIX_CHANNELS];

@@ -5,8 +5,10 @@
 //! stage (spec §8.2: verified algorithm, measured approximation, bypassed or
 //! missing input).
 //!
-//! Snapshots are built outside the device callback (spec §2.2
-//! `SoundSnapshot`: "Generated outside the callback").
+//! Snapshots are built on demand and outside the device callback (spec §2.2
+//! `SoundSnapshot`: "Generated outside the callback"): a session makes one when
+//! it is asked, the render worker only of a world somebody looks at
+//! ([`AudioControl::snapshot`](crate::transport::AudioControl::snapshot)).
 
 use std::collections::VecDeque;
 
@@ -272,6 +274,7 @@ pub struct SoundSnapshot {
     pub requests: Vec<RequestSnapshot>,
     /// This world's recent decisions, oldest first.
     pub events: Vec<DecisionEvent>,
+    /// The session's recordings, of all its worlds.
     pub media: MediaStats,
     pub dsp: Vec<DspCoverage>,
     pub time: TimeSnapshot,

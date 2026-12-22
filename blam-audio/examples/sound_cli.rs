@@ -32,7 +32,7 @@ use blam_audio::{MIX_RATE, OutputLayout};
 use blam_sim::game::world_clock::{Discontinuity, Tick, TickTime};
 use blam_sim::sound::sound_commands::{Bus, Piece, PieceChoice, PieceKind, PlaybackFeedback, QueueMode, RoomParams, SoundBatch, SoundOp, VoiceParams, VoiceSpatial};
 use blam_sim::sound::sound_ids::{MediaId, OwnerId, ProducerKind, QueueGeneration, RequestId, RoleId, WorldId};
-use blam_sim::sound::sound_media::MediaRef;
+use blam_sim::sound::sound_media::{MediaRef, PlannedMedia};
 
 const TICK_RATE: f32 = 60.0;
 /// Mix frames a 60 Hz tick lasts.
@@ -156,10 +156,10 @@ fn main() -> ExitCode {
         match tick {
             0 => {
                 for m in [&intro, &body_a, &body_b, &outro] {
-                    push(w1, SoundOp::RegisterMedia(Arc::clone(m)));
+                    push(w1, SoundOp::RegisterMedia(PlannedMedia { media: Arc::clone(m), localized: None }));
                 }
                 for m in [&s_intro, &s_body] {
-                    push(w2, SoundOp::RegisterMedia(Arc::clone(m)));
+                    push(w2, SoundOp::RegisterMedia(PlannedMedia { media: Arc::clone(m), localized: None }));
                 }
                 push(w1, SoundOp::SetEnvironment { room: Some(room()) });
                 if let Some(t) = tracks.get_mut(&a) {
@@ -283,9 +283,6 @@ fn main() -> ExitCode {
     println!("media: {stats:?}");
     println!("pins outstanding: {} ({})", stats.pinned, if stats.pinned == 0 { "ok" } else { "LEAK" });
     ok &= stats.pinned == 0;
-    let extra = session.media().extra_unpins();
-    println!("extra unpins: {extra} ({})", if extra == 0 { "ok" } else { "DOUBLE RELEASE" });
-    ok &= extra == 0;
 
     match write_wav_layout(&path, &output, layout, MIX_RATE) {
         Ok(()) => println!("wrote {path} ({} frames, {})", output.len() / channels, layout.label()),

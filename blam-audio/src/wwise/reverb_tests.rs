@@ -383,7 +383,8 @@ fn a_world_reverb_slot_with_an_effect_runs_the_plugin() {
 #[test]
 #[ignore = "needs the Halo 4 kit (and optionally H2AMP); set BLAM_TEST_H4EK / BLAM_TEST_H2AEK"]
 fn the_banks_aux_reverbs_render_the_native_returns() {
-    use super::graph::WwiseGraph;
+    use super::test_graph::kit_graph;
+    use blam_sim::sound::sound_banks::BankScope;
     use blam_tags::audio::wwise::hirc_records::HircObject;
     let check = |env: &str| -> Option<usize> {
         let tags = blam_tags::test_kits::kit_tags(env)?;
@@ -392,7 +393,7 @@ fn the_banks_aux_reverbs_render_the_native_returns() {
             blam_tags::test_kits::skip_missing(env, &dir);
             return None;
         }
-        let graph = WwiseGraph::load(&dir, None).unwrap_or_else(|(r, d)| panic!("{env}: {r:?}: {d}"));
+        let graph = kit_graph(&dir, None, BankScope::All);
         let mut found = 0;
         for &(plugin, id, hash) in &BANK_PRESETS {
             let fx = graph.find(id, None, |o| match o {

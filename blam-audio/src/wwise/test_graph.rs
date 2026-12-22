@@ -1,10 +1,51 @@
-//! Builders for synthetic HIRC records (unit tests only): a graph without a
-//! kit, record by record.
+//! Graphs for unit tests: builders for synthetic HIRC records, a graph
+//! without a kit, record by record; and a kit's own banks ([`kit_graph`]).
 
+use std::path::Path;
+use std::sync::Arc;
+
+use blam_sim::sound::sound_banks::{BankRequest, BankScope};
 use blam_tags::audio::wwise::hirc_records::{
     Action, ActionParams, ActorMixer, AdvancedSettings, AuxSends, BankSource, BelowThresholdBehavior, Bus, BusKind, CurveShape, Event, HircObject, LayerContainer, NodeBaseParams, NodeFx, PlayMode,
     PlaylistEntry, PropId, PropValue, Props, RandomMode, RandomSequenceContainer, Sound, StreamType, SwitchContainer, SwitchGroupType, SwitchPackage, TransitionMode, VirtualQueueBehavior,
 };
+
+use super::graph::{BankRecords, WwiseGraph};
+use super::packages::WwisePackages;
+
+/// The graph of the banks `scope` asks for out of the packages in `dir`, read
+/// here. A bank that cannot be read is named and left out.
+pub fn kit_graph(dir: &Path, language: Option<&str>, scope: BankScope) -> Arc<WwiseGraph> {
+    let packages = open_packages(dir, language, scope.clone());
+    let (ids, missing) = packages.requested(&scope);
+    for line in missing {
+        eprintln!("{line}");
+    }
+    read_graph(&packages, &ids)
+}
+
+/// The same of one bank, known by its id alone, without Init.
+pub fn kit_bank(dir: &Path, id: u32) -> Arc<WwiseGraph> {
+    read_graph(&open_packages(dir, None, BankScope::All), &[id])
+}
+
+fn open_packages(dir: &Path, language: Option<&str>, scope: BankScope) -> WwisePackages {
+    let request = BankRequest { packages: Arc::from(dir), language: language.map(Arc::from), scope, packs: None };
+    WwisePackages::open(&request).unwrap_or_else(|(reason, detail)| panic!("{reason:?}: {detail}"))
+}
+
+fn read_graph(packages: &WwisePackages, ids: &[u32]) -> Arc<WwiseGraph> {
+    let mut banks = Vec::new();
+    for &id in ids {
+        match BankRecords::read_id(packages, id) {
+            Ok(bank) => banks.push(bank),
+            Err((reason, detail)) => eprintln!("{reason:?}: {detail}"),
+        }
+    }
+    let graph = WwiseGraph::of(banks);
+    assert!(!graph.is_empty(), "no bank with records in {}", packages.describe_opened());
+    Arc::new(graph)
+}
 
 /// Wwise Vorbis (`0x00040001`).
 pub const VORBIS: u32 = 0x0004_0001;

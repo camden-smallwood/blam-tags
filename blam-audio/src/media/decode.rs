@@ -1,19 +1,20 @@
-//! Decoding a [`MediaRef`] into a [`Clip`] (spec §7.1): every route the
-//! plan can register, through `blam_tags::audio`'s decoders.
+//! Decoding a recording ([`PlannedMedia`]) into a [`Clip`] (spec §7.1): every
+//! route the plan can register, through `blam_tags::audio`'s decoders. Banks
+//! and packages come open from the
+//! [`MediaLibrary`](super::library::MediaLibrary); nothing here opens one.
 //!
-//! - **Inline** (Halo CE, Halo 2): the tag's bytes, per codec. Halo CE's
-//!   Ogg pieces are decoded as one chain with every join crosslapped as the
-//!   game's `ov_crosslap` does (ce-vorbis.md; blam-tags
+//! - **In the tag** (Halo CE, Halo 2): the samples' range of the tag, per
+//!   codec. Halo CE's Ogg pieces are decoded as one chain with every join
+//!   crosslapped as the game's `ov_crosslap` does (ce-vorbis.md; blam-tags
 //!   `decode_ogg_vorbis_chain`), and the clip keeps the lap state a queued
-//!   continuation needs; other chained codecs are joined; Halo 2's chunks are
-//!   one stream for Opus and decoded chunk by chunk for the other codecs
-//!   (Baboon `src/app/audio/mod.rs` `decode_inline_chunked`, issue #96).
+//!   continuation needs; other chained codecs are joined; Halo 2's chunks
+//!   are one stream for Opus and decoded chunk by chunk for the other
+//!   codecs.
 //! - **FMOD** (Halo 3, ODST, Reach): the subsound in the kit's banks, by the
 //!   engine's `fmod bank subsound id hash`, in the bank tree the sound's
 //!   class selects when the plan knows it (classic-language.md); the
-//!   leaf-name lookup only where the plan allows it (Baboon
-//!   `resolve_bank`). Scene clips end at the `.fsb.info` submitted length;
-//!   an audition keeps the whole subsound.
+//!   leaf-name lookup only where the plan allows it. Scene clips end at the
+//!   `.fsb.info` submitted length; an audition keeps the whole subsound.
 //! - **Wwise events**: not executed here; the session's Wwise runtime
 //!   resolves them (`wwise-execution.md`).
 //! - **Wwise WEMs** the runtime registered: an embedded source from its
@@ -23,274 +24,97 @@
 //!   end).
 //! - **Synthetic**: a deterministic sine for tests and replay fixtures.
 //!
-//! [`decode_with_extent`] also returns the [`DecodeExtent`]: a decode short
-//! of its declared length (not to be cached as ready) and one that decoded
-//! to all zeros (flagged in the notes).
+//! Every decoder gives 16-bit samples and the clip keeps them as they are;
+//! the mixer divides by 32,768 when it reads one ([`Clip::sample`]).
+//!
+//! A decode short of its declared length and one that is all zeros say so in
+//! the clip's notes, and the library does not keep the first kind.
 //!
 //! Nothing here panics on data: a malformed recording is an error carrying a
 //! [`SilenceReason`] and a detail line.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use blam_sim::sound::sound_commands::SilenceReason;
-use blam_sim::sound::sound_media::{InlineCodec, MediaRef, MediaSource, WemLocation};
-use blam_tags::audio::banks::{bank_files, BankRole};
+use blam_sim::sound::sound_ids::MediaId;
+use blam_sim::sound::sound_media::{InlineCodec, InlineSamples, MediaSource, PlannedMedia, WemLocation};
+use blam_tags::audio::DecodedPcm;
+use blam_tags::audio::banks::BankRole;
+use blam_tags::audio::fsb5::FsbInfoRow;
 use blam_tags::audio::vorbis::{decode_ogg_vorbis_chain, VorbisLap};
-use blam_tags::audio::wwise::Bnk;
 use blam_tags::audio::wwise::wem::decode_wem_media;
-use blam_tags::audio::{DecodedPcm, Fsb5, SoundBanks};
+use blam_tags::game::GameId;
 
 use super::Clip;
-use crate::wwise::WwisePackages;
+use super::library::MediaLibrary;
 
 /// Why a recording could not be decoded, and the detail for the trace.
 pub type DecodeError = (SilenceReason, String);
 
-/// A cached Wwise bank's key: its folder, language and bank id.
-type BankKey = (PathBuf, Option<String>, u32);
-
-/// The most samples (all channels) one clip may hold: 2^28 `f32`s, 1 GiB.
+/// The most samples (all channels) one clip may hold: 2^28 `i16`s, 512 MiB.
 /// A length past it is a corrupt header, not a recording.
 const MAX_SAMPLES: u64 = 1 << 28;
-
-/// FMOD banks opened per `(tags root, language)`, each once. Only sets that
-/// opened are kept: one that failed is opened again on the next decode, in
-/// case its files were put back (Baboon `AudioState::ensure_banks`). Each
-/// decode worker owns one, so no lock is held while a subsound decodes (a
-/// set's directory is ~1 MB per bank, `Fsb5::open`).
-#[derive(Default)]
-pub struct BankCache {
-    sets: HashMap<(PathBuf, Option<String>), Arc<SoundBanks>>,
-    /// Every bank file the sets opened, shared between them: a set for
-    /// another language reuses the open `sfx.fsb`.
-    files: HashMap<PathBuf, Arc<Fsb5>>,
-    /// Wwise packages per `(package folder, language)`.
-    wwise: HashMap<(PathBuf, Option<String>), Arc<WwisePackages>>,
-    /// The last Wwise bank read for embedded media: `(folder, language,
-    /// bank)` and the bank.
-    last_bank: Option<(BankKey, Arc<Bnk>)>,
-    /// Each FMOD bank's `.fsb.info` rows, read once (`None`: no usable
-    /// sidecar).
-    infos: HashMap<PathBuf, Option<Arc<Vec<FsbInfoRow>>>>,
-}
 
 /// The read size of the H3, ODST and Reach FMOD stream cache: one chunk is
 /// at most `0xC0000` bytes (research `loop-scheduler.md` "PCM boundaries",
 /// `sync-pcm.md`).
 pub const FSB_CHUNK_BYTES: u64 = 0xC0000;
 
-/// One 280-byte `.fsb.info` record's header: `<6I` then the 256-byte debug
-/// path (research `verify_loop_scheduler.py`: id, decoded bytes, channels,
-/// bytes per sample, loop start, end hint).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FsbInfoRow {
-    pub id: u32,
-    pub size: u32,
-    pub channels: u32,
-    pub width: u32,
-    pub first: u32,
-    pub last: u32,
+/// The chunks a Reach recording of `frames` frames is submitted in
+/// (`reach_tag_test` `0x1405B5DC0`): each starts at `index * (0xC0000 /
+/// stride)`. FMOD clears `can transition` on interior chunks and sets it on
+/// the last. `frames` is at most what the row submits, so the row's own count
+/// of chunks bounds nothing more.
+fn reach_chunks(row: &FsbInfoRow, frames: u64) -> Vec<(u64, bool)> {
+    let stride = match u64::from(row.channels) * u64::from(row.width) {
+        // A row with no format: four bytes a frame, as the submitted length
+        // takes it.
+        0 => 4,
+        stride => stride,
+    };
+    let step = FSB_CHUNK_BYTES / stride;
+    if step == 0 || row.size == 0 || frames == 0 {
+        return Vec::new();
+    }
+    let mut chunks: Vec<(u64, bool)> = (1u64..).map(|chunk| chunk * step).take_while(|&end| end < frames).map(|end| (end, false)).collect();
+    chunks.push((frames, true));
+    chunks
 }
 
-impl FsbInfoRow {
-    fn stride(&self) -> u64 {
-        match u64::from(self.channels) * u64::from(self.width) {
-            0 => 4,
-            n => n,
-        }
-    }
-
-    fn chunk_count(&self) -> u64 {
-        let bytes = if self.last != 0 { u64::from(self.last).saturating_mul(self.stride()) } else { u64::from(self.size) };
-        bytes.div_ceil(FSB_CHUNK_BYTES)
-    }
-
-    /// The frames the game submits for this recording (H3 `0x180172824`,
-    /// ODST `0x14055B13C`, Reach `0x140257EBC` count the chunks; the worker
-    /// `0x14055D3E0` reads `min(size − offset, 0xC0000)` per chunk): the
-    /// stride is `channels × width` (4 when the row has none); the chunk
-    /// count comes from `last × stride` when the end hint is set, else from
-    /// `size`; the bytes submitted are `min(size, chunks × 0xC0000)`.
-    /// ODST's `old_mombasa_quiet` (hint 194,496 stereo frames, 847,060
-    /// bytes) submits one chunk, 196,608 frames, not its 211,765 decoded
-    /// ones; H3 (211,648) and Reach (211,764) count two and submit all
-    /// (`odst-submission.md`, `sync-pcm.md`). An end hint alone is never a
-    /// loop pair. `None` for a row with no size.
-    pub fn submitted_frames(&self) -> Option<u64> {
-        let stride = self.stride();
-        let size = u64::from(self.size);
-        if size == 0 {
-            return None;
-        }
-        let chunks = self.chunk_count();
-        Some(size.min(chunks.saturating_mul(FSB_CHUNK_BYTES)) / stride)
-    }
-
-    /// `reach_tag_test` `0x1405B5DC0`: each decoded PCM chunk starts at
-    /// `index * (0xC0000 / stride)`. FMOD clears `can transition` on
-    /// interior chunks and sets it on the last.
-    fn reach_chunks(&self, frames: u64) -> Vec<(u64, bool)> {
-        let step = FSB_CHUNK_BYTES / self.stride();
-        if step == 0 || self.size == 0 || frames == 0 {
-            return Vec::new();
-        }
-        let mut chunks: Vec<_> = (1..self.chunk_count()).map(|i| i * step).take_while(|&end| end < frames).map(|end| (end, false)).collect();
-        chunks.push((frames, true));
-        chunks
-    }
+/// `(decoded, declared)` frames when a decode stopped short of the length the
+/// recording declares: a short read. h3-stream-retirement.md (H3
+/// `0x1800ac23c` leaves a short success resident while zero/error entries are
+/// evicted): such a clip must not become a reusable ready entry without an
+/// explicit valid extent.
+///
+/// `decoded` counts what the decoder produced, before any cut for playback (a
+/// looping WEM's body, an ODST submission). `declared` is an FMOD subsound's
+/// header sample count, a WEM's `vorb` count or `data` size; `None` where
+/// nothing is declared apart from the data (samples of a tag, whose stored
+/// count the game itself fills to; synthetic media).
+fn short_of_declared(decoded: u64, declared: Option<u64>) -> Option<(u64, u64)> {
+    declared.filter(|&declared| decoded < declared).map(|declared| (decoded, declared))
 }
 
-/// The rows of `<bank>.fsb.info` when it holds exactly one 280-byte record
-/// per subsound (anything else is another bank's sidecar).
-fn read_fsb_info(bank: &Path, subsounds: usize) -> Option<Vec<FsbInfoRow>> {
-    const RECORD: usize = 280;
-    let bytes = std::fs::read(bank.with_extension("fsb.info")).ok()?;
-    if bytes.len() % RECORD != 0 || bytes.len() / RECORD != subsounds {
-        return None;
-    }
-    let word = |r: &[u8], i: usize| r.get(i * 4..i * 4 + 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map_or(0, u32::from_le_bytes);
-    Some(
-        bytes
-            .as_chunks::<RECORD>()
-            .0
-            .iter()
-            .map(|r| FsbInfoRow { id: word(r, 0), size: word(r, 1), channels: word(r, 2), width: word(r, 3), first: word(r, 4), last: word(r, 5) })
-            .collect(),
-    )
+/// Decode `media` completely, here: for tools and an extractor that writes
+/// each recording once. See the module documentation for each route. Banks and
+/// packages are the library's open ones; the clip is not kept in it.
+pub fn decode(media: &PlannedMedia, library: &MediaLibrary) -> Result<Clip, DecodeError> {
+    decode_measured(media, library).map(|(clip, _)| clip)
 }
 
-impl BankCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The banks beside `tags_root` for `language` (`None`: the default set).
-    pub fn open(&mut self, tags_root: &Path, language: Option<&str>) -> Result<Arc<SoundBanks>, String> {
-        let key = (tags_root.to_path_buf(), language.map(str::to_owned));
-        if let Some(banks) = self.sets.get(&key) {
-            return Ok(Arc::clone(banks));
-        }
-        let files = &self.files;
-        let banks = Arc::new(SoundBanks::open_pc_language_reusing(tags_root, language, &mut |path| files.get(path).cloned())?);
-        for (path, bank, _) in banks.opened() {
-            self.files.entry(path.to_path_buf()).or_insert_with(|| Arc::clone(bank));
-        }
-        self.sets.insert(key, Arc::clone(&banks));
-        Ok(banks)
-    }
-
-    /// Forget `<language>.fsb`: the open file, its `.fsb.info` rows, and
-    /// every set that holds it or would open it. `sfx.fsb` and the other
-    /// languages' banks stay open (odst-chunk-cache.md: what a replaced
-    /// bank generation derived goes with it, and nothing else).
-    pub fn invalidate_language_bank(&mut self, language: &str) {
-        let file = format!("{language}.fsb");
-        let is_file = |path: &Path| path.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(&file));
-        self.files.retain(|path, _| !is_file(path));
-        self.infos.retain(|path, _| !is_file(path));
-        self.sets.retain(|(_, set_language), _| !bank_files(set_language.as_deref()).iter().any(|(name, _)| name.eq_ignore_ascii_case(&file)));
-    }
-
-    /// The Wwise packages in `dir` for `language`, opened once (a set that
-    /// failed is tried again next time).
-    pub fn wwise(&mut self, dir: &Path, language: Option<&str>) -> Result<Arc<WwisePackages>, DecodeError> {
-        let key = (dir.to_path_buf(), language.map(str::to_owned));
-        if let Some(p) = self.wwise.get(&key) {
-            return Ok(Arc::clone(p));
-        }
-        let packages = Arc::new(WwisePackages::open(dir, language)?);
-        self.wwise.insert(key, Arc::clone(&packages));
-        Ok(packages)
-    }
-
-    /// One bank of a Wwise package set (the last one read is kept: a bank's
-    /// embedded media tend to be asked for together).
-    fn wwise_bank(&mut self, dir: &Path, language: Option<&str>, bank: u32) -> Result<Arc<Bnk>, DecodeError> {
-        let key = (dir.to_path_buf(), language.map(str::to_owned), bank);
-        if let Some((k, b)) = &self.last_bank
-            && *k == key
-        {
-            return Ok(Arc::clone(b));
-        }
-        let packages = self.wwise(dir, language)?;
-        let bnk = Arc::new(packages.read_bank(bank)?);
-        self.last_bank = Some((key, Arc::clone(&bnk)));
-        Ok(bnk)
-    }
-
-    /// The `.fsb.info` row of subsound `sub` of the bank at `bank`.
-    fn info_row(&mut self, bank: &Path, subsounds: usize, sub: usize) -> Option<FsbInfoRow> {
-        let rows = self.infos.entry(bank.to_path_buf()).or_insert_with(|| read_fsb_info(bank, subsounds).map(Arc::new));
-        rows.as_ref().and_then(|r| r.get(sub).copied())
-    }
-
-    /// Drop every opened set (a kit changed on disk).
-    pub fn clear(&mut self) {
-        self.sets.clear();
-        self.files.clear();
-        self.wwise.clear();
-        self.last_bank = None;
-        self.infos.clear();
-    }
-
-    /// Opened sets.
-    pub fn len(&self) -> usize {
-        self.sets.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.sets.is_empty()
-    }
-}
-
-/// How much of its declared length a decode produced, beside the clip
-/// (which may be cut further: a looping WEM's body, an ODST submission).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DecodeExtent {
-    /// Frames the decoder produced, before any cut for playback.
-    pub decoded: u64,
-    /// The length the recording declares: an FMOD subsound's header sample
-    /// count, a WEM's `vorb` count or `data` size. `None` where nothing is
-    /// declared apart from the data (inline tags, whose stored count the
-    /// game itself fills to; synthetic media).
-    pub declared: Option<u64>,
-    /// Every decoded sample is zero (h2amp-voice.md #2: a source can advance
-    /// while returning silence, so cursor movement alone does not prove
-    /// playback). Never set for synthetic media.
-    pub silent: bool,
-}
-
-impl DecodeExtent {
-    /// `(decoded, declared)` when the decode stopped short of the declared
-    /// length: a short read. h3-stream-retirement.md (H3 `0x1800ac23c`
-    /// leaves a short success resident while zero/error entries are
-    /// evicted): such a clip must not become a reusable ready entry without
-    /// an explicit valid extent, so the cache should not keep it.
-    pub fn short_of_declared(&self) -> Option<(u64, u64)> {
-        self.declared.filter(|&declared| self.decoded < declared).map(|declared| (self.decoded, declared))
-    }
-}
-
-/// Decode `media` completely. See the module documentation for each route.
-pub fn decode(media: &MediaRef, banks: &mut BankCache) -> Result<Clip, DecodeError> {
-    decode_with_extent(media, banks).map(|(clip, _)| clip)
-}
-
-/// [`decode`], with the [`DecodeExtent`] the clip came from: whether it is
-/// short of its declared length (a clip to play but not to cache) and
-/// whether it decoded to silence. Both are also noted on the clip.
-pub fn decode_with_extent(media: &MediaRef, banks: &mut BankCache) -> Result<(Clip, DecodeExtent), DecodeError> {
-    let (mut clip, declared, decoded) = decode_route(media, banks)?;
-    if let Some(chunks) = &media.reach_chunks
+/// [`decode`], with [`short_of_declared`]: a clip to play but not to keep.
+pub(super) fn decode_measured(planned: &PlannedMedia, library: &MediaLibrary) -> Result<(Clip, Option<(u64, u64)>), DecodeError> {
+    let media = &planned.media;
+    let (mut clip, declared, decoded) = decode_route(planned, library)?;
+    if let Some(last) = media.reach_chunks.last()
         && clip.reach_chunks.is_empty()
     {
-        // Loose tags (or a bank without its manifest): the fixed-block PC
-        // codecs have equal frames per codec block. With neither source
-        // for the layout the only known boundary is the recording's end.
+        // A bank without its manifest: the fixed-block PC codecs have equal
+        // frames per codec block, so the tag's chunks keep their place.
         let mut previous = 0;
-        for chunk in chunks.iter() {
+        for chunk in &media.reach_chunks {
             let end = (f64::from(chunk.end) * clip.frames as f64).round() as u64;
             if end > previous && end < clip.frames {
                 clip.reach_chunks.push((end, chunk.can_transition));
@@ -298,78 +122,70 @@ pub fn decode_with_extent(media: &MediaRef, banks: &mut BankCache) -> Result<(Cl
             }
         }
         if clip.frames != 0 {
-            let can_transition = chunks.last().is_none_or(|chunk| chunk.can_transition);
-            clip.reach_chunks.push((clip.frames, can_transition));
+            clip.reach_chunks.push((clip.frames, last.can_transition));
         }
     }
-    let silent = !matches!(media.source, MediaSource::Synthetic { .. }) && clip.samples.iter().all(|&s| s == 0.0);
-    if silent {
-        clip.notes.push(format!("decoded to silence: all {decoded} frames are zero"));
-    }
-    let extent = DecodeExtent { decoded, declared, silent };
-    if let Some((decoded, declared)) = extent.short_of_declared() {
+    let short = short_of_declared(decoded, declared);
+    if let Some((decoded, declared)) = short {
         clip.notes.push(format!("short read: decoded {decoded} of the {declared} declared frames; not a reusable ready entry (h3-stream-retirement.md)"));
     }
-    Ok((clip, extent))
+    if !matches!(media.source, MediaSource::Synthetic { .. }) {
+        note_silence(&mut clip, decoded);
+    }
+    Ok((clip, short))
+}
+
+/// Say so when every sample is zero (h2amp-voice.md #2: a source can advance
+/// while returning silence, so cursor movement alone does not prove playback).
+fn note_silence(clip: &mut Clip, decoded: u64) {
+    if clip.samples.iter().all(|&s| s == 0) {
+        clip.notes.push(format!("decoded to silence: all {decoded} frames are zero"));
+    }
 }
 
 /// Each route of [`decode`]: the clip, the declared length when the
 /// recording states one, and the frames decoded before any playback cut.
-fn decode_route(media: &MediaRef, banks: &mut BankCache) -> Result<(Clip, Option<u64>, u64), DecodeError> {
+fn decode_route(planned: &PlannedMedia, library: &MediaLibrary) -> Result<(Clip, Option<u64>, u64), DecodeError> {
+    let media = &planned.media;
     let mut notes = Vec::new();
-    let mut declared = None;
-    let mut decoded = None;
-    let mut vorbis_lap = None;
-    let mut language_bank = None;
-    let mut reach_chunks = Vec::new();
-    let pcm = match &media.source {
-        MediaSource::Inline { codec, channels, sample_rate, bytes, pieces, chunks, stored_frames } => {
-            let (mut pcm, lap) = decode_inline_source(*codec, *channels, *sample_rate, bytes, pieces, chunks, &mut notes)?;
-            if let Some(stored) = stored_frames {
-                fit_to_stored_frames(&mut pcm, *stored, &mut notes);
-            }
-            vorbis_lap = lap.map(Arc::new);
-            pcm
+    match &media.source {
+        MediaSource::InTag { samples, codec, channels, sample_rate, stored_frames } => {
+            let layout = if samples.store.game() == Some(GameId::Halo2) { Pieces::Chunks } else { Pieces::Streams };
+            let clip = decode_inline(media.id, &samples.read()?, layout, *codec, *channels, *sample_rate, *stored_frames, notes)?;
+            let frames = clip.frames;
+            Ok((clip, None, frames))
         }
-        MediaSource::Fmod { tags_root, subsound_id, key, language, allow_name_fallback, localized, audition } => {
+        MediaSource::Fmod { tags_root, subsound_id, key, language, allow_name_fallback, audition } => {
             let request = FmodRequest {
                 tags_root,
                 subsound_id: *subsound_id,
                 key,
                 language: language.as_deref(),
                 allow_name_fallback: *allow_name_fallback,
-                localized: *localized,
+                localized: planned.localized,
                 audition: *audition,
             };
-            let fmod = decode_fmod(banks, &request, &mut notes)?;
-            language_bank = fmod.language_bank;
-            declared = fmod.declared;
-            decoded = Some(fmod.decoded);
-            if media.reach_chunks.is_some() && !*audition
-                && let Some(row) = fmod.row
+            let fmod = decode_fmod(library, &request, &mut notes)?;
+            let mut clip = clip_from_pcm(media.id, fmod.pcm, notes)?;
+            // Only Reach's recordings have chunks of their own; for those the
+            // bank's layout is the one that plays.
+            if !media.reach_chunks.is_empty()
+                && !*audition
+                && let Some(row) = &fmod.row
             {
-                reach_chunks = row.reach_chunks(fmod.pcm.frame_count() as u64);
+                clip.reach_chunks = reach_chunks(row, clip.frames);
             }
-            fmod.pcm
+            clip.bank = fmod.bank;
+            Ok((clip, fmod.declared, fmod.decoded))
         }
-        MediaSource::WwiseEvent { event, .. } => {
-            return Err((SilenceReason::UnsupportedVersion, format!("Wwise event `{event}`: Wwise execution: see wwise-execution.md")));
-        }
-        MediaSource::Wem { packages, language, file_id, bank_id, location, looping } => {
-            return decode_wem_source(media, banks, packages, language.as_deref(), *file_id, *bank_id, *location, *looping);
-        }
+        MediaSource::WwiseEvent { event, .. } => Err((SilenceReason::UnsupportedVersion, format!("Wwise event `{event}`: Wwise execution: see wwise-execution.md"))),
+        MediaSource::Wem { packages, language, file_id, bank_id, location, looping } => decode_wem_source(media.id, library, packages, language.as_deref(), *file_id, *bank_id, *location, *looping),
         MediaSource::Synthetic { frames, channels, sample_rate, hertz, amplitude } => {
-            let clip = synthesize(media, *frames, *channels, *sample_rate, *hertz, *amplitude)?;
+            let clip = synthesize(media.id, *frames, *channels, *sample_rate, *hertz, *amplitude)?;
             let frames = clip.frames;
-            return Ok((clip, None, frames));
+            Ok((clip, None, frames))
         }
-    };
-    let mut clip = clip_from_pcm(media, &pcm, notes)?;
-    clip.vorbis_lap = vorbis_lap;
-    clip.reach_chunks = reach_chunks;
-    clip.language_bank = language_bank;
-    let decoded = decoded.unwrap_or(clip.frames);
-    Ok((clip, declared, decoded))
+    }
 }
 
 /// A Wwise WEM: its bytes from the packages, decoded, its length validated
@@ -381,48 +197,48 @@ fn decode_route(media: &MediaRef, banks: &mut BankCache) -> Result<(Clip, Option
 /// both clips of a finite loop, `wwise::runtime` `sound_media`). Returns
 /// the clip, the WEM's declared length and the frames decoded.
 #[allow(clippy::too_many_arguments)]
-fn decode_wem_source(media: &MediaRef, banks: &mut BankCache, dir: &Path, language: Option<&str>, file_id: u32, bank_id: Option<u32>, location: WemLocation, looping: bool) -> Result<(Clip, Option<u64>, u64), DecodeError> {
-    let bytes = match location {
+fn decode_wem_source(id: MediaId, library: &MediaLibrary, dir: &Path, language: Option<&str>, file_id: u32, bank_id: Option<u32>, location: WemLocation, looping: bool) -> Result<(Clip, Option<u64>, u64), DecodeError> {
+    let packages = library.packages(dir, language)?;
+    let (bytes, package) = match location {
         WemLocation::Embedded => {
             let bank = bank_id.ok_or_else(|| (SilenceReason::MissingMedia, format!("embedded WEM {file_id} names no bank")))?;
-            let bnk = banks.wwise_bank(dir, language, bank)?;
-            bnk.embedded_wem(file_id).map(<[u8]>::to_vec).ok_or_else(|| (SilenceReason::MissingMedia, format!("bank {bank} has no embedded WEM {file_id} in its DATA")))?
+            (packages.read_embedded(bank, file_id)?, packages.bank_package(bank))
         }
         // A prefetched source's prefix and continuation are one file in
         // the stream package: read it whole. An id no mounted package lists
         // is `MissingPackageEntry`; a read cut short is `ShortRead`, a
         // failed seek `SeekFailed` (`WwisePackages::read_stream` /
         // `read_external`; streaming.md #3).
-        WemLocation::Streamed | WemLocation::Prefetch => banks.wwise(dir, language)?.read_stream(file_id)?,
+        WemLocation::Streamed | WemLocation::Prefetch => (packages.read_stream(file_id)?, packages.stream_package(file_id)),
         // An external source's bound file id: `%u.wem` in the packages'
-        // external table (external-tags.md #4–5), never the stream table.
-        WemLocation::External => banks.wwise(dir, language)?.read_external(file_id)?,
+        // external table (external-tags.md #4-5), never the stream table.
+        WemLocation::External => (packages.read_external(file_id)?, packages.external_package(file_id)),
     };
     let decoded = decode_wem_media(&bytes).map_err(|e| (SilenceReason::CorruptData, format!("WEM {file_id}: {e}")))?;
-    let declared = decoded.declared_frames;
-    let decoded_frames = decoded.pcm.frame_count() as u64;
-    let mut clip = clip_from_pcm(media, &decoded.pcm, decoded.notes)?;
-    clip.loop_span = decoded.loop_span.filter(|&(start, end)| start < end && end <= clip.frames);
+    drop(bytes);
+    let mut pcm = decoded.pcm;
+    let mut notes = decoded.notes;
+    let frames = pcm.frame_count() as u64;
+    let loop_span = decoded.loop_span.filter(|&(start, end)| start < end && end <= frames);
+    if looping
+        && let Some((_, end)) = loop_span
+        && end < frames
+    {
+        pcm.samples.truncate(usize::try_from(end).unwrap_or(usize::MAX).saturating_mul(usize::from(pcm.channels)));
+        notes.push(format!("looping: the clip ends at the loop end, frame {end} of {frames}"));
+    }
+    let mut clip = clip_from_pcm(id, pcm, notes)?;
+    clip.loop_span = loop_span;
     clip.seek_anchors = decoded.seek_anchors.map(Arc::from);
     clip.markers = decoded.markers;
-    if looping
-        && let Some((_, end)) = clip.loop_span
-        && end < clip.frames
-    {
-        let keep = usize::try_from(end).unwrap_or(usize::MAX).saturating_mul(usize::from(clip.channels.max(1)));
-        if let Some(trimmed) = clip.samples.get(..keep) {
-            clip.samples = Arc::from(trimmed);
-            clip.notes.push(format!("looping: the clip ends at the loop end, frame {end} of {}", clip.frames));
-            clip.frames = end;
-        }
-    }
-    Ok((clip, declared, decoded_frames))
+    clip.bank = package.map(Arc::from);
+    Ok((clip, decoded.declared_frames, frames))
 }
 
 /// A sine of `hertz` (`0`: silence) at `amplitude`, the same on every
 /// channel. The phase is computed from the frame index in `f64`, so every run
 /// writes the same samples.
-fn synthesize(media: &MediaRef, frames: u64, channels: u16, sample_rate: u32, hertz: f32, amplitude: f32) -> Result<Clip, DecodeError> {
+fn synthesize(id: MediaId, frames: u64, channels: u16, sample_rate: u32, hertz: f32, amplitude: f32) -> Result<Clip, DecodeError> {
     if channels == 0 {
         return Err((SilenceReason::CorruptData, "synthetic media with no channels".to_owned()));
     }
@@ -437,36 +253,23 @@ fn synthesize(media: &MediaRef, frames: u64, channels: u16, sample_rate: u32, he
     let ch = usize::from(channels);
     let mut samples = Vec::with_capacity(total);
     if hertz == 0.0 || !hertz.is_finite() || !amplitude.is_finite() {
-        samples.resize(total, 0.0f32);
+        samples.resize(total, 0i16);
     } else {
         let step = f64::from(hertz) / f64::from(sample_rate);
         for frame in 0..frames {
             let phase = (frame as f64 * step).fract() * std::f64::consts::TAU;
-            let value = (phase.sin() * f64::from(amplitude)) as f32;
+            // Saturates: a full scale peak is 32,767.
+            let value = (phase.sin() * f64::from(amplitude) * 32_768.0).round() as i16;
             for _ in 0..ch {
                 samples.push(value);
             }
         }
     }
-    Ok(Clip {
-        media: media.id,
-        channels,
-        sample_rate,
-        frames,
-        samples: Arc::from(samples),
-        loop_span: None,
-        seek_anchors: None,
-        markers: Vec::new(),
-        reach_chunks: Vec::new(),
-        vorbis_lap: None,
-        language_bank: None,
-        label: media.label.clone(),
-        notes: Vec::new(),
-    })
+    clip_from_pcm(id, DecodedPcm { samples, channels, sample_rate }, Vec::new())
 }
 
-/// One inline codec over one byte run (Baboon `decode_inline`).
-fn decode_inline(codec: InlineCodec, bytes: &[u8], channels: u16, sample_rate: u32) -> Result<DecodedPcm, String> {
+/// One inline codec over one run of bytes.
+fn decode_run(codec: InlineCodec, bytes: &[u8], channels: u16, sample_rate: u32) -> Result<DecodedPcm, String> {
     match codec {
         InlineCodec::OggVorbis => blam_tags::audio::decode_ogg_vorbis(bytes),
         InlineCodec::Opus => blam_tags::audio::decode_opus(bytes, channels),
@@ -492,100 +295,90 @@ fn join(acc: &mut Option<DecodedPcm>, next: DecodedPcm, what: &str) -> Result<()
     Ok(())
 }
 
-/// The inline route: each piece in play order (one for most sounds; a Halo
-/// CE chain otherwise), each piece split at the Halo 2 chunk offsets that
-/// fall inside it, except for Opus, whose chunks are slices of one
-/// continuous stream and decode as one (Baboon `decode_inline_chunked`: a
-/// decoder per chunk clicked at every boundary, issue #96). A chunk that
-/// will not decode is skipped and noted while the rest still play, as in
-/// Baboon; a whole piece that will not decode fails the recording.
+/// What the pieces of samples in a tag are to each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pieces {
+    /// Halo CE's chain of permutations, each a stream of its own.
+    Streams,
+    /// Halo 2's chunks of one language entry. Opus chunks are slices of one
+    /// stream and arrive here as one piece.
+    Chunks,
+}
+
+/// The route of samples in a tag: every piece, then the length the tag
+/// stores.
+#[allow(clippy::too_many_arguments)]
+fn decode_inline(id: MediaId, samples: &InlineSamples, layout: Pieces, codec: InlineCodec, channels: u16, sample_rate: u32, stored_frames: Option<u64>, mut notes: Vec<String>) -> Result<Clip, DecodeError> {
+    let (mut pcm, lap) = decode_pieces(samples, layout, codec, channels, sample_rate, &mut notes)?;
+    if let Some(stored) = stored_frames {
+        fit_to_stored_frames(&mut pcm, stored, &mut notes);
+    }
+    let mut clip = clip_from_pcm(id, pcm, notes)?;
+    clip.vorbis_lap = lap.map(Arc::new);
+    Ok(clip)
+}
+
+/// Each piece in play order, one for most sounds. One of several Halo 2
+/// chunks that will not decode is skipped and noted while the rest still
+/// play; any other piece that will not decode fails the recording.
 ///
-/// Halo CE's Ogg pieces (no chunks) decode as one crosslapped chain
+/// Halo CE's Ogg pieces decode as one crosslapped chain
 /// ([`decode_ogg_chain`]), with the lap state the clip keeps; if that
 /// fails the pieces are decoded one by one and joined, and the note says
 /// the joins were not crosslapped.
-fn decode_inline_source(
-    codec: InlineCodec,
-    channels: u16,
-    sample_rate: u32,
-    bytes: &[u8],
-    pieces: &[(usize, usize)],
-    chunks: &[usize],
-    notes: &mut Vec<String>,
-) -> Result<(DecodedPcm, Option<VorbisLap>), DecodeError> {
+fn decode_pieces(samples: &InlineSamples, layout: Pieces, codec: InlineCodec, channels: u16, sample_rate: u32, notes: &mut Vec<String>) -> Result<(DecodedPcm, Option<VorbisLap>), DecodeError> {
+    let corrupt = |detail: String| (SilenceReason::CorruptData, format!("{}: {detail}", codec.label()));
+    let InlineSamples { bytes, pieces: ends } = samples;
     if bytes.is_empty() {
         return Err((SilenceReason::MissingMedia, format!("{} permutation has no sample data", codec.label())));
     }
-    let whole = [(0usize, bytes.len())];
-    let pieces: &[(usize, usize)] = if pieces.is_empty() { &whole } else { pieces };
+    let mut pieces = Vec::with_capacity(ends.len());
+    let mut start = 0;
+    for (index, &end) in ends.iter().enumerate() {
+        pieces.push(bytes.get(start..end).ok_or_else(|| corrupt(format!("piece {index} spans bytes {start}..{end} of {}", bytes.len())))?);
+        start = end;
+    }
     let mut chain_error = None;
-    if matches!(codec, InlineCodec::OggVorbis) && chunks.is_empty() {
-        match decode_ogg_chain(bytes, pieces, notes) {
+    if codec == InlineCodec::OggVorbis && layout == Pieces::Streams {
+        match decode_ogg_chain(&pieces, notes) {
             Ok(Some(decoded)) => return Ok(decoded),
             Ok(None) => {}
             Err(error) => chain_error = Some(error),
         }
     }
     let mut acc: Option<DecodedPcm> = None;
-    let mut skipped_chunks = 0usize;
+    let mut skipped = 0usize;
     let mut first_error: Option<String> = None;
-    for (index, &(start, end)) in pieces.iter().enumerate() {
-        let piece = bytes
-            .get(start..end)
-            .ok_or_else(|| (SilenceReason::CorruptData, format!("piece {index} spans bytes {start}..{end} of {}", bytes.len())))?;
-        if piece.is_empty() {
-            continue;
-        }
-        // Chunk bounds inside this piece, relative to it.
-        let mut bounds: Vec<usize> = vec![0];
-        if !matches!(codec, InlineCodec::Opus) {
-            bounds.extend(chunks.iter().filter(|&&o| o > start && o < end).map(|&o| o - start));
-            bounds.sort_unstable();
-            bounds.dedup();
-        }
-        bounds.push(piece.len());
-        let split = bounds.len() > 2;
-        let mut piece_pcm: Option<DecodedPcm> = None;
-        let mut piece_error: Option<String> = None;
-        for w in bounds.windows(2) {
-            let (Some(&a), Some(&b)) = (w.first(), w.get(1)) else { continue };
-            let Some(run) = piece.get(a..b).filter(|r| !r.is_empty()) else { continue };
-            match decode_inline(codec, run, channels, sample_rate) {
-                Ok(pcm) => join(&mut piece_pcm, pcm, &format!("piece {index} at byte {}", start + a))?,
-                Err(error) => {
-                    if split {
-                        skipped_chunks += 1;
-                    }
-                    piece_error.get_or_insert(format!("piece {index} at byte {}: {error}", start + a));
+    for (index, piece) in pieces.iter().enumerate().filter(|(_, piece)| !piece.is_empty()) {
+        match decode_run(codec, piece, channels, sample_rate) {
+            Ok(pcm) => join(&mut acc, pcm, &format!("piece {index}"))?,
+            Err(error) => {
+                let detail = format!("piece {index}: {error}");
+                if layout == Pieces::Streams || pieces.len() == 1 {
+                    return Err(corrupt(detail));
                 }
+                skipped += 1;
+                first_error.get_or_insert(detail);
             }
-        }
-        match piece_pcm {
-            Some(pcm) => join(&mut acc, pcm, &format!("piece {index}"))?,
-            None => {
-                let detail = piece_error.unwrap_or_else(|| format!("piece {index} decoded to nothing"));
-                return Err((SilenceReason::CorruptData, format!("{}: {detail}", codec.label())));
-            }
-        }
-        if let Some(error) = piece_error {
-            first_error.get_or_insert(error);
         }
     }
-    let pcm = acc.ok_or_else(|| (SilenceReason::CorruptData, format!("{}: no decodable data", codec.label())))?;
-    if pieces.len() > 1 && matches!(codec, InlineCodec::OggVorbis) {
+    let Some(pcm) = acc else {
+        return Err(corrupt(first_error.unwrap_or_else(|| "no decodable data".to_owned())));
+    };
+    if pieces.len() > 1 && codec == InlineCodec::OggVorbis && layout == Pieces::Streams {
         // ce-vorbis.md: Halo CE continues a chained permutation with
         // ov_crosslap; this fallback joins the pieces without it.
         let why = chain_error.map(|error| format!(": {error}")).unwrap_or_default();
         notes.push(format!("{} chained pieces decoded independently and joined, not crosslapped as the game does{why}", pieces.len()));
     }
-    if skipped_chunks > 0 {
+    if skipped > 0 {
         let detail = first_error.unwrap_or_default();
-        notes.push(match skipped_chunks {
+        notes.push(match skipped {
             1 => format!("1 chunk could not be decoded and was skipped ({detail})"),
             n => format!("{n} chunks could not be decoded and were skipped (first: {detail})"),
         });
     }
-    if pcm.channels != channels && !matches!(codec, InlineCodec::OggVorbis) {
+    if pcm.channels != channels && codec != InlineCodec::OggVorbis {
         notes.push(format!("decoder reported {} channels, the tag {channels}", pcm.channels));
     }
     Ok((pcm, None))
@@ -598,18 +391,13 @@ fn decode_inline_source(
 /// or trimmed beyond each stream's own granule end. `Ok(None)` when a piece
 /// is empty (the caller's join path skips it); `Err` when the chain will not
 /// decode (the caller falls back to joining).
-fn decode_ogg_chain(bytes: &[u8], pieces: &[(usize, usize)], notes: &mut Vec<String>) -> Result<Option<(DecodedPcm, Option<VorbisLap>)>, String> {
-    let mut streams = Vec::with_capacity(pieces.len());
-    for (index, &(start, end)) in pieces.iter().enumerate() {
-        let piece = bytes.get(start..end).ok_or_else(|| format!("piece {index} spans bytes {start}..{end} of {}", bytes.len()))?;
-        if piece.is_empty() {
-            return Ok(None);
-        }
-        streams.push(piece);
+fn decode_ogg_chain(pieces: &[&[u8]], notes: &mut Vec<String>) -> Result<Option<(DecodedPcm, Option<VorbisLap>)>, String> {
+    if pieces.iter().any(|piece| piece.is_empty()) {
+        return Ok(None);
     }
-    let chain = decode_ogg_vorbis_chain(&streams)?;
+    let chain = decode_ogg_vorbis_chain(pieces)?;
     if chain.lapped_joins > 0 {
-        notes.push(format!("{} chained pieces crosslapped at {} join(s), as the game's ov_crosslap", streams.len(), chain.lapped_joins));
+        notes.push(format!("{} chained pieces crosslapped at {} join(s), as the game's ov_crosslap", pieces.len(), chain.lapped_joins));
     }
     for join in &chain.plain_joins {
         notes.push(format!("{join}; played without the crosslap"));
@@ -617,7 +405,8 @@ fn decode_ogg_chain(bytes: &[u8], pieces: &[(usize, usize)], notes: &mut Vec<Str
     Ok(Some((chain.pcm, Some(chain.lap))))
 }
 
-/// What [`decode_fmod`] is asked for (`MediaSource::Fmod`'s fields).
+/// What [`decode_fmod`] is asked for: `MediaSource::Fmod`'s fields and what the
+/// class table says.
 struct FmodRequest<'a> {
     tags_root: &'a Path,
     subsound_id: Option<u32>,
@@ -631,8 +420,8 @@ struct FmodRequest<'a> {
 /// What [`decode_fmod`] produced.
 struct FmodDecode {
     pcm: DecodedPcm,
-    /// The language bank's file stem, when the subsound came from one.
-    language_bank: Option<String>,
+    /// The bank file the subsound is in.
+    bank: Option<Arc<Path>>,
     /// The subsound header's sample count (`None` when zero).
     declared: Option<u64>,
     /// Frames decoded, before the `.fsb.info` submission cut.
@@ -667,12 +456,11 @@ fn check_manifest_length(row: &FsbInfoRow, num_samples: u32) -> Result<(), Strin
 /// a nonlocalized one `sfx.fsb`; a miss is not retried in the other tree,
 /// classic-language.md, language-route.md); by leaf name only when the plan
 /// allows it and there is no ID (never in scene mode, spec §7.1).
-/// Returns the PCM and, when it came from a language bank, that bank's
-/// file stem; a manifest row that disagrees with the subsound's length is
-/// corrupt data ([`check_manifest_length`]).
-fn decode_fmod(banks: &mut BankCache, request: &FmodRequest<'_>, notes: &mut Vec<String>) -> Result<FmodDecode, DecodeError> {
+/// A manifest row that disagrees with the subsound's length is corrupt data
+/// ([`check_manifest_length`]).
+fn decode_fmod(library: &MediaLibrary, request: &FmodRequest<'_>, notes: &mut Vec<String>) -> Result<FmodDecode, DecodeError> {
     let FmodRequest { tags_root, subsound_id, key, language, allow_name_fallback, localized, audition } = *request;
-    let set = banks.open(tags_root, language).map_err(|error| (SilenceReason::BankUnavailable, error))?;
+    let set = library.fmod(tags_root, language).map_err(|error| (SilenceReason::BankUnavailable, error))?;
     let role = localized.map(BankRole::of_class);
     if let Some(role) = role
         && !set.has_role(role)
@@ -699,7 +487,7 @@ fn decode_fmod(banks: &mut BankCache, request: &FmodRequest<'_>, notes: &mut Vec
     };
     let fsb = set.bank(bank);
     let num_samples = fsb.subsounds.get(sub).map_or(0, |s| s.num_samples);
-    let row = set.bank_paths().get(bank).and_then(|path| banks.info_row(path, fsb.subsounds.len(), sub));
+    let row = fsb.info(sub).copied();
     if let Some(row) = &row {
         check_manifest_length(row, num_samples).map_err(|error| (SilenceReason::CorruptData, format!("`{key}` (bank {bank} subsound {sub}): {error}")))?;
     }
@@ -710,12 +498,8 @@ fn decode_fmod(banks: &mut BankCache, request: &FmodRequest<'_>, notes: &mut Vec
     if !audition && let Some(frames) = row.and_then(|r| r.submitted_frames()) {
         cap_frames(&mut pcm, frames, notes);
     }
-    let language_bank = if set.role(bank) == Some(BankRole::Localized) {
-        set.bank_paths().get(bank).and_then(|path| path.file_stem()).map(|stem| stem.to_string_lossy().into_owned())
-    } else {
-        None
-    };
-    Ok(FmodDecode { pcm, language_bank, declared: (num_samples != 0).then_some(u64::from(num_samples)), decoded, row })
+    let bank = set.bank_paths().get(bank).map(|path| Arc::from(path.as_path()));
+    Ok(FmodDecode { pcm, bank, declared: (num_samples != 0).then_some(u64::from(num_samples)), decoded, row })
 }
 
 /// Check a decode against the length the tag stores and play exactly that
@@ -760,33 +544,33 @@ fn id_text(id: Option<u32>) -> String {
     }
 }
 
-/// Interleaved `i16` → interleaved `f32` in `[-1, 1)`, trimmed to whole
-/// frames, with its length checked.
-fn clip_from_pcm(media: &MediaRef, pcm: &DecodedPcm, mut notes: Vec<String>) -> Result<Clip, DecodeError> {
-    if pcm.channels == 0 {
+/// The clip of `pcm`: whole frames only, with its length checked.
+pub(super) fn clip_from_pcm(id: MediaId, pcm: DecodedPcm, mut notes: Vec<String>) -> Result<Clip, DecodeError> {
+    let DecodedPcm { mut samples, channels, sample_rate } = pcm;
+    if channels == 0 {
         return Err((SilenceReason::CorruptData, "decoded with no channels".to_owned()));
     }
-    if pcm.sample_rate == 0 {
+    if sample_rate == 0 {
         return Err((SilenceReason::CorruptData, "decoded at a 0 Hz sample rate".to_owned()));
     }
-    let ch = usize::from(pcm.channels);
-    let frames = pcm.samples.len() / ch;
+    let ch = usize::from(channels);
+    let frames = samples.len() / ch;
     if frames == 0 {
         return Err((SilenceReason::CorruptData, "decoded to no frames".to_owned()));
     }
-    let valid = frames
-        .checked_mul(ch)
-        .filter(|&n| n as u64 <= MAX_SAMPLES)
-        .ok_or_else(|| (SilenceReason::CorruptData, format!("decoded length out of range: {frames} frames × {ch} channels")))?;
-    let extra = pcm.samples.len().saturating_sub(valid);
+    let valid = frames * ch;
+    if valid as u64 > MAX_SAMPLES {
+        return Err((SilenceReason::CorruptData, format!("decoded length out of range: {frames} frames × {ch} channels")));
+    }
+    let extra = samples.len() - valid;
     if extra > 0 {
+        samples.truncate(valid);
         notes.push(format!("{extra} trailing samples past the last whole frame dropped"));
     }
-    let samples: Vec<f32> = pcm.samples.get(..valid).unwrap_or(&[]).iter().map(|&s| f32::from(s) / 32768.0).collect();
     Ok(Clip {
-        media: media.id,
-        channels: pcm.channels,
-        sample_rate: pcm.sample_rate,
+        media: id,
+        channels,
+        sample_rate,
         frames: frames as u64,
         samples: Arc::from(samples),
         loop_span: None,
@@ -794,8 +578,7 @@ fn clip_from_pcm(media: &MediaRef, pcm: &DecodedPcm, mut notes: Vec<String>) -> 
         markers: Vec::new(),
         reach_chunks: Vec::new(),
         vorbis_lap: None,
-        language_bank: None,
-        label: media.label.clone(),
+        bank: None,
         notes,
     })
 }
@@ -803,74 +586,63 @@ fn clip_from_pcm(media: &MediaRef, pcm: &DecodedPcm, mut notes: Vec<String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_sim::sound::sound_media::ResourceStamp;
+    use blam_sim::sound::sound_definitions::{SoundDefinition, SoundParams};
+    use blam_sim::sound::sound_media::MediaRef;
+    use blam_sim::tag_files::test_kits::kit;
 
-    fn inline(codec: InlineCodec, bytes: Vec<u8>, pieces: Vec<(usize, usize)>) -> MediaRef {
-        let stamp = ResourceStamp { source: "test".to_owned(), tag: "t".to_owned(), ..ResourceStamp::default() };
-        MediaRef {
-            id: MediaRef::id_of(&stamp, 0, 0, 0),
-            source: MediaSource::Inline {
-                codec,
-                channels: 2,
-                sample_rate: 44_100,
-                bytes: Arc::from(bytes),
-                pieces: Arc::from(pieces),
-                chunks: Arc::from(Vec::<usize>::new()),
-                stored_frames: None,
-            },
-            stamp,
-            label: "t".to_owned(),
-            pitch_range: 0,
-            permutation: 0,
-            marker_chunk_ends: Vec::new().into(),
-            reach_chunks: None,
-        }
+    use crate::media::library::LibraryConfig;
+
+    /// A library that decodes in the call and starts no thread.
+    fn library() -> MediaLibrary {
+        MediaLibrary::new(LibraryConfig { workers: 0, ..LibraryConfig::default() })
     }
+
+    fn planned(media: MediaRef) -> PlannedMedia {
+        PlannedMedia { media: Arc::new(media), localized: None }
+    }
+
+    /// Stereo samples in a tag at 44.1 kHz, their pieces ending at `ends`.
+    fn inline(codec: InlineCodec, layout: Pieces, bytes: Vec<u8>, ends: Vec<usize>, stored_frames: Option<u64>) -> Result<Clip, DecodeError> {
+        decode_inline(MediaId(1), &InlineSamples { bytes, pieces: ends }, layout, codec, 2, 44_100, stored_frames, Vec::new())
+    }
+
+    const PCM: InlineCodec = InlineCodec::Pcm { big_endian: false };
 
     #[test]
     fn synthetic_decodes_deterministically() {
-        let media = MediaRef::synthetic("tone", 480, 2, 48_000, 1_000.0);
-        let a = decode(&media, &mut BankCache::new()).unwrap();
-        let b = decode(&media, &mut BankCache::new()).unwrap();
+        let media = planned(MediaRef::synthetic("tone", 480, 2, 48_000, 1_000.0));
+        let a = decode(&media, &library()).unwrap();
+        let b = decode(&media, &library()).unwrap();
         assert_eq!(a.frames, 480);
         assert_eq!(a.channels, 2);
         assert_eq!(a.samples.len(), 960);
         assert_eq!(a.samples, b.samples);
         // A quarter period in (12 frames of a 48-frame period) is the peak.
-        assert!((a.sample(12, 0) - 0.25).abs() < 1e-6);
+        assert_eq!(a.sample(12, 0), 0.25);
         assert_eq!(a.sample(12, 0), a.sample(12, 1));
     }
 
     #[test]
     fn zero_hertz_is_silence() {
-        let media = MediaRef::synthetic("quiet", 100, 1, 48_000, 0.0);
-        let clip = decode(&media, &mut BankCache::new()).unwrap();
+        let clip = decode(&planned(MediaRef::synthetic("quiet", 100, 1, 48_000, 0.0)), &library()).unwrap();
         assert_eq!(clip.frames, 100);
-        assert!(clip.samples.iter().all(|&s| s == 0.0));
+        assert!(clip.samples.iter().all(|&s| s == 0));
+        assert!(clip.notes.is_empty(), "a silence that was asked for");
     }
 
     #[test]
     fn pcm_pieces_join_in_play_order() {
-        // Two pieces of one stereo frame each, little-endian, played second
-        // half first.
-        let bytes = vec![1, 0, 2, 0, 3, 0, 4, 0];
-        let media = inline(InlineCodec::Pcm { big_endian: false }, bytes, vec![(4, 8), (0, 4)]);
-        let clip = decode(&media, &mut BankCache::new()).unwrap();
+        // Two pieces of one stereo frame each, little-endian.
+        let clip = inline(PCM, Pieces::Streams, vec![1, 0, 2, 0, 3, 0, 4, 0], vec![4, 8], None).unwrap();
         assert_eq!(clip.frames, 2);
-        assert_eq!(clip.sample(0, 0), 3.0 / 32768.0);
-        assert_eq!(clip.sample(1, 1), 2.0 / 32768.0);
+        assert_eq!(*clip.samples, [1, 2, 3, 4]);
+        assert_eq!(clip.sample(0, 0), 1.0 / 32768.0);
+        assert_eq!(clip.sample(1, 1), 4.0 / 32768.0);
     }
 
     #[test]
     fn the_stored_length_cuts_or_fills_the_decode() {
-        let bytes = vec![1, 0, 2, 0, 3, 0, 4, 0];
-        let with_stored = |stored: Option<u64>| {
-            let mut media = inline(InlineCodec::Pcm { big_endian: false }, bytes.clone(), vec![(0, 8)]);
-            if let MediaSource::Inline { stored_frames, .. } = &mut media.source {
-                *stored_frames = stored;
-            }
-            decode(&media, &mut BankCache::new()).unwrap()
-        };
+        let with_stored = |stored: Option<u64>| inline(PCM, Pieces::Streams, vec![1, 0, 2, 0, 3, 0, 4, 0], vec![8], stored).unwrap();
         // Agreeing: untouched, no note.
         let same = with_stored(Some(2));
         assert_eq!(same.frames, 2);
@@ -889,24 +661,38 @@ mod tests {
 
     #[test]
     fn a_piece_past_the_bytes_is_corrupt_not_a_panic() {
-        let media = inline(InlineCodec::Pcm { big_endian: false }, vec![0; 4], vec![(0, 64)]);
-        let Err((reason, _)) = decode(&media, &mut BankCache::new()) else { panic!("decoded") };
+        let Err((reason, _)) = inline(PCM, Pieces::Streams, vec![0; 4], vec![64], None) else { panic!("decoded") };
         assert_eq!(reason, SilenceReason::CorruptData);
+    }
+
+    /// One bad chunk of a Halo 2 entry leaves a gap; one bad stream of a
+    /// Halo CE chain ends the recording, and so does an entry's only chunk.
+    #[test]
+    fn only_a_bad_chunk_among_others_is_skipped() {
+        let bad = b"not an Ogg stream".to_vec();
+        let mut bytes = ogg_tone(4_000, 440.0);
+        let first = bytes.len();
+        bytes.extend_from_slice(&bad);
+        let ends = vec![first, bytes.len()];
+        let clip = inline(InlineCodec::OggVorbis, Pieces::Chunks, bytes.clone(), ends.clone(), None).unwrap();
+        assert!(clip.notes.iter().any(|n| n.contains("1 chunk could not be decoded")), "{:?}", clip.notes);
+        assert!(inline(InlineCodec::OggVorbis, Pieces::Streams, bytes, ends, None).is_err());
+        assert!(inline(InlineCodec::OggVorbis, Pieces::Chunks, bad.clone(), vec![bad.len()], None).is_err());
     }
 
     #[test]
     fn wwise_is_unsupported_here() {
         let mut media = MediaRef::synthetic("w", 1, 1, 48_000, 0.0);
-        media.source = MediaSource::WwiseEvent { packages: PathBuf::new(), event: "play_x".to_owned(), event_id: 1, language: None };
-        let Err((reason, _)) = decode(&media, &mut BankCache::new()) else { panic!("decoded") };
+        media.source = MediaSource::WwiseEvent { packages: Arc::from(Path::new("")), event: Arc::from("play_x"), event_id: 1, language: None, external: None };
+        let Err((reason, _)) = decode(&planned(media), &library()) else { panic!("decoded") };
         assert_eq!(reason, SilenceReason::UnsupportedVersion);
     }
 
     #[test]
     fn missing_wwise_packages_are_unavailable() {
         let mut media = MediaRef::synthetic("w", 1, 1, 48_000, 0.0);
-        media.source = MediaSource::Wem { packages: PathBuf::from("/nonexistent/blam-audio-test/sound/pc"), language: None, file_id: 828_956_482, bank_id: None, location: WemLocation::Streamed, looping: true };
-        let Err((reason, _)) = decode(&media, &mut BankCache::new()) else { panic!("decoded") };
+        media.source = MediaSource::Wem { packages: Arc::from(Path::new("/nonexistent/blam-audio-test/sound/pc")), language: None, file_id: 828_956_482, bank_id: None, location: WemLocation::Streamed, looping: true };
+        let Err((reason, _)) = decode(&planned(media), &library()) else { panic!("decoded") };
         assert_eq!(reason, SilenceReason::BankUnavailable);
     }
 
@@ -937,33 +723,29 @@ mod tests {
         let row = FsbInfoRow { id: 0, size: (2 * FSB_CHUNK_BYTES + 400) as u32, channels: 2, width: 2, first: 0, last: 0 };
         let step = FSB_CHUNK_BYTES / 4;
         let end = row.submitted_frames().unwrap();
-        assert_eq!(row.reach_chunks(end), vec![(step, false), (2 * step, false), (2 * step + 100, true)]);
+        assert_eq!(reach_chunks(&row, end), vec![(step, false), (2 * step, false), (2 * step + 100, true)]);
 
         let row = FsbInfoRow { last: (step - 1) as u32, ..row };
-        assert_eq!(row.reach_chunks(row.submitted_frames().unwrap()), vec![(step, true)]);
+        assert_eq!(reach_chunks(&row, row.submitted_frames().unwrap()), vec![(step, true)]);
     }
 
+    /// reach-timing.md: the bank's chunk layout plays where the loose rows of
+    /// the permutation are empty.
     #[test]
     #[ignore = "needs Reach's Boneyard tags and sfx.fsb; set BLAM_TEST_HREK"]
     fn reach_boneyard_wind_uses_the_bank_chunk_layout_with_empty_loose_rows() {
-        use blam_sim::sound::looping_sound_definitions::read_looping_sound;
-        use blam_sim::sound::sound_definitions::{SoundReadOptions, read_sound_definition};
-        use blam_sim::tag_files::BackendTags;
-        use blam_tags::game::GameId;
-        use blam_tags::test_kits::{definitions_root, kit_tags};
+        use blam_sim::sound::looping_sound_definitions::LoopingSoundDefinition;
 
-        let Some(root) = kit_tags("BLAM_TEST_HREK") else { return };
-        let options = SoundReadOptions { tags_root: root.clone(), ..SoundReadOptions::default() };
-        let tags = BackendTags::kit_folder(GameId::HaloReach, root, definitions_root());
-        let looping = read_looping_sound(&tags, "sound\\levels\\solo\\m70\\boneyard_wind\\boneyard_wind").unwrap();
+        let Some(kit) = kit(GameId::HaloReach) else { return };
+        let tags = kit.tags();
+        let looping = tags.runtime::<LoopingSoundDefinition>(("sound_looping", "sound\\levels\\solo\\m70\\boneyard_wind\\boneyard_wind"), &()).unwrap();
         assert_eq!(looping.tracks.len(), 2);
-        let mut banks = BankCache::new();
+        let library = library();
         for track in &looping.tracks {
-            let sound = read_sound_definition(&tags, track.r#loop.as_deref().unwrap(), &options);
+            let sound = tags.runtime::<SoundDefinition>(("sound", track.r#loop.as_deref().unwrap()), &SoundParams::default()).unwrap();
             let first = sound.media.first().expect("the first loose permutation");
-            assert!(first.reach_chunks.as_ref().is_some_and(|chunks| chunks.is_empty()));
-            let clip = decode(first, &mut banks).unwrap();
-            // reach-timing.md: the first pair have 425,761 stereo frames.
+            let clip = decode(&PlannedMedia { media: Arc::clone(first), localized: None }, &library).unwrap();
+            // The first pair have 425,761 stereo frames.
             assert_eq!(clip.reach_chunks, vec![(196_608, false), (393_216, false), (425_761, true)]);
         }
     }
@@ -981,41 +763,41 @@ mod tests {
         assert_eq!(check_manifest_length(&row, 0), Ok(()));
     }
 
-    /// h3-stream-retirement.md / h2amp-voice.md: the extent says when a
-    /// decode is short of its declared length and when it is all zero.
+    /// h3-stream-retirement.md: only a decode short of a declared length is a
+    /// short read.
     #[test]
-    fn the_extent_flags_short_and_silent_decodes() {
-        let full = DecodeExtent { decoded: 10, declared: Some(10), silent: false };
-        assert_eq!(full.short_of_declared(), None);
-        assert_eq!(DecodeExtent { decoded: 4, ..full }.short_of_declared(), Some((4, 10)));
-        assert_eq!(DecodeExtent { declared: None, ..full }.short_of_declared(), None);
-        // A zero PCM tag decodes to silence and says so; a synthetic
-        // silence is intended and does not.
-        let (clip, extent) = decode_with_extent(&inline(InlineCodec::Pcm { big_endian: false }, vec![0; 8], Vec::new()), &mut BankCache::new()).unwrap();
-        assert!(extent.silent);
-        assert_eq!(extent.declared, None);
-        assert!(clip.notes.iter().any(|n| n.contains("decoded to silence")), "{:?}", clip.notes);
-        let (clip, extent) = decode_with_extent(&MediaRef::synthetic("quiet", 100, 1, 48_000, 0.0), &mut BankCache::new()).unwrap();
-        assert!(!extent.silent);
-        assert!(clip.notes.is_empty());
-        let (_, extent) = decode_with_extent(&inline(InlineCodec::Pcm { big_endian: false }, vec![1, 0, 2, 0], Vec::new()), &mut BankCache::new()).unwrap();
-        assert!(!extent.silent);
-        assert_eq!(extent.decoded, 1);
+    fn a_short_read_is_short_of_a_declared_length() {
+        assert_eq!(short_of_declared(10, Some(10)), None);
+        assert_eq!(short_of_declared(4, Some(10)), Some((4, 10)));
+        assert_eq!(short_of_declared(10, None), None);
+    }
+
+    /// h2amp-voice.md #2: a recording of zeros says so.
+    #[test]
+    fn a_silent_decode_is_noted() {
+        let noted = |bytes: Vec<u8>| {
+            let end = bytes.len();
+            let mut clip = inline(PCM, Pieces::Streams, bytes, vec![end], None).unwrap();
+            note_silence(&mut clip, 1);
+            clip.notes.iter().any(|n| n.contains("decoded to silence"))
+        };
+        assert!(noted(vec![0; 4]));
+        assert!(!noted(vec![1, 0, 2, 0]));
     }
 
     #[test]
     fn missing_banks_are_unavailable() {
         let mut media = MediaRef::synthetic("f", 1, 1, 48_000, 0.0);
         media.source = MediaSource::Fmod {
-            tags_root: PathBuf::from("/nonexistent/blam-audio-test/tags"),
+            tags_root: Arc::from(Path::new("/nonexistent/blam-audio-test/tags")),
             subsound_id: Some(7),
-            key: "loop".to_owned(),
+            key: Arc::from("loop"),
             language: None,
             allow_name_fallback: false,
-            localized: Some(true),
             audition: false,
         };
-        let Err((reason, _)) = decode(&media, &mut BankCache::new()) else { panic!("decoded") };
+        let media = PlannedMedia { localized: Some(true), ..planned(media) };
+        let Err((reason, _)) = decode(&media, &library()) else { panic!("decoded") };
         assert_eq!(reason, SilenceReason::BankUnavailable);
     }
 
@@ -1040,39 +822,27 @@ mod tests {
         let alone_b = blam_tags::audio::decode_ogg_vorbis(&b).unwrap();
         let mut bytes = a.clone();
         bytes.extend_from_slice(&b);
-        let chain = inline(InlineCodec::OggVorbis, bytes, vec![(0, a.len()), (a.len(), a.len() + b.len())]);
-        let clip = decode(&chain, &mut BankCache::new()).unwrap();
+        let ends = vec![a.len(), bytes.len()];
+        let clip = inline(InlineCodec::OggVorbis, Pieces::Streams, bytes, ends, None).unwrap();
         assert_eq!(clip.frames as usize, alone_a.frame_count() + alone_b.frame_count());
         assert!(clip.notes.iter().any(|n| n.contains("crosslapped at 1 join")), "{:?}", clip.notes);
         let lap = clip.vorbis_lap.as_deref().expect("lap state");
         assert!(lap.has_tail());
         // The same two recordings queued one after the other.
-        let first = decode(&inline(InlineCodec::OggVorbis, a, Vec::new()), &mut BankCache::new()).unwrap();
-        let second = decode(&inline(InlineCodec::OggVorbis, b.clone(), Vec::new()), &mut BankCache::new()).unwrap();
+        let whole = |bytes: &[u8]| inline(InlineCodec::OggVorbis, Pieces::Streams, bytes.to_vec(), vec![bytes.len()], None).unwrap();
+        let (first, second) = (whole(&a), whole(&b));
         let head = second.crosslapped_head(&first).expect("a crosslapped head");
         let split = alone_a.samples.len();
         assert_eq!(head.len(), lap.head_half_short.min(lap.half_short) * 2);
+        let level = |sample: i16| f32::from(sample) / 32768.0;
         for (i, h) in head.iter().enumerate() {
-            assert!((h - clip.samples[split + i]).abs() <= 2.0 / 32768.0, "sample {i}");
+            assert!((h - level(clip.samples[split + i])).abs() <= 2.0 / 32768.0, "sample {i}");
         }
-        assert_ne!(&head[..], &second.samples[..head.len()], "the overlap changes the head");
+        assert!(head.iter().zip(&*second.samples).any(|(&h, &s)| h != level(s)), "the overlap changes the head");
         // A clip with no lap state (another codec) is played as decoded.
-        let pcm = decode(&inline(InlineCodec::Pcm { big_endian: false }, vec![0; 8], Vec::new()), &mut BankCache::new()).unwrap();
+        let pcm = inline(PCM, Pieces::Streams, vec![0; 8], vec![8], None).unwrap();
         assert!(pcm.crosslapped_head(&first).is_none());
         assert!(second.crosslapped_head(&pcm).is_none());
-    }
-
-    /// A changed language bank drops its own `.fsb.info` rows and keeps
-    /// `sfx.fsb`'s.
-    #[test]
-    fn a_language_bank_change_keeps_the_sfx_rows() {
-        let mut banks = BankCache::new();
-        let row = FsbInfoRow { id: 1, size: 4, channels: 1, width: 2, first: 0, last: 0 };
-        banks.infos.insert(PathBuf::from("fmod/pc/German.fsb"), Some(Arc::new(vec![row])));
-        banks.infos.insert(PathBuf::from("fmod/pc/sfx.fsb"), Some(Arc::new(vec![row])));
-        banks.invalidate_language_bank("german");
-        assert!(!banks.infos.contains_key(Path::new("fmod/pc/German.fsb")));
-        assert!(banks.infos.contains_key(Path::new("fmod/pc/sfx.fsb")));
     }
 
     /// The Halo CE kit's `sound\music\battle1\in` (a30 `a30_03`): its
@@ -1082,20 +852,21 @@ mod tests {
     #[test]
     #[ignore = "needs the Halo CE kit; set BLAM_TEST_HCEEK"]
     fn ce_battle1_in_is_crosslapped() {
-        use blam_sim::sound::sound_definitions::{read_sound_definition, SoundReadOptions};
-        let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_HCEEK") else { return };
-        let backend = blam_sim::tag_files::BackendTags::kit_folder(blam_tags::game::GameId::HaloCe, tags.clone(), blam_tags::test_kits::definitions_root());
-        let options = SoundReadOptions { tags_root: tags, ..SoundReadOptions::default() };
-        let definition = read_sound_definition(&backend, "sound\\music\\battle1\\in", &options);
-        let media = definition
+        let Some(kit) = kit(GameId::HaloCe) else { return };
+        let definition = kit.tags().runtime::<SoundDefinition>(("sound", "sound\\music\\battle1\\in"), &SoundParams::default()).unwrap();
+        let (media, samples) = definition
             .media
             .iter()
-            .find(|m| matches!(&m.source, MediaSource::Inline { codec: InlineCodec::OggVorbis, pieces, .. } if pieces.len() > 1))
+            .find_map(|media| match &media.source {
+                MediaSource::InTag { samples, codec: InlineCodec::OggVorbis, .. } if samples.pieces.len() > 1 => Some((media, samples)),
+                _ => None,
+            })
             .unwrap_or_else(|| panic!("no chained Ogg permutation: {:?}", definition.notes));
-        let MediaSource::Inline { bytes, pieces, .. } = &media.source else { unreachable!() };
-        let clip = decode(media, &mut BankCache::new()).expect("decodes");
+        let InlineSamples { bytes, pieces } = samples.read().unwrap();
+        let clip = decode(&PlannedMedia { media: Arc::clone(media), localized: None }, &library()).expect("decodes");
         assert!(clip.notes.iter().any(|n| n.contains("crosslapped")), "{:?}", clip.notes);
-        let alone: Vec<DecodedPcm> = pieces.iter().map(|&(a, b)| blam_tags::audio::decode_ogg_vorbis(&bytes[a..b]).expect("piece")).collect();
+        let starts = std::iter::once(0).chain(pieces.iter().copied());
+        let alone: Vec<DecodedPcm> = starts.zip(&pieces).map(|(a, &b)| blam_tags::audio::decode_ogg_vorbis(&bytes[a..b]).expect("piece")).collect();
         let total: usize = alone.iter().map(DecodedPcm::frame_count).sum();
         assert_eq!(clip.frames as usize, total, "the crosslap keeps every frame");
         let ch = usize::from(clip.channels);
@@ -1120,28 +891,29 @@ mod tests {
     #[test]
     #[ignore = "needs the Reach kit; set BLAM_TEST_HREK"]
     fn reach_terminal_cursorr_is_exactly_9957_frames() {
-        use blam_sim::sound::sound_definitions::{read_sound_definition, SoundReadOptions};
-        let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_HREK") else { return };
-        let tag = tags.join("sound").join("device_machines").join("omaha").join("terminals_reach").join("right_bump.sound");
+        use blam_sim::tag_files::test_kits::{kit_root, skip_missing};
+
+        let Some(root) = kit_root(GameId::HaloReach) else { return };
+        let tag = root.join("sound").join("device_machines").join("omaha").join("terminals_reach").join("right_bump.sound");
         if !tag.is_file() {
-            blam_tags::test_kits::skip_missing("BLAM_TEST_HREK", &tag);
+            skip_missing("BLAM_TEST_HREK", &tag);
             return;
         }
-        let backend = blam_sim::tag_files::BackendTags::kit_folder(blam_tags::game::GameId::HaloReach, tags.clone(), blam_tags::test_kits::definitions_root());
-        let options = SoundReadOptions { tags_root: tags, ..SoundReadOptions::default() };
-        let definition = read_sound_definition(&backend, "sound\\device_machines\\omaha\\terminals_reach\\right_bump", &options);
+        let Some(kit) = kit(GameId::HaloReach) else { return };
+        let definition = kit.tags().runtime::<SoundDefinition>(("sound", "sound\\device_machines\\omaha\\terminals_reach\\right_bump"), &SoundParams::default()).unwrap();
+        let labels = || definition.media.iter().map(|media| media.label(Some(&definition))).collect::<Vec<_>>();
         let media = definition
             .media
             .iter()
-            .find(|m| m.label.contains("terminal_cursorr"))
-            .unwrap_or_else(|| panic!("no terminal_cursorr permutation: {:?} {:?}", definition.media.iter().map(|m| &m.label).collect::<Vec<_>>(), definition.notes));
+            .find(|media| media.label(Some(&definition)).contains("terminal_cursorr"))
+            .unwrap_or_else(|| panic!("no terminal_cursorr permutation: {:?} {:?}", labels(), definition.notes));
         assert!(matches!(&media.source, MediaSource::Fmod { audition: false, .. }), "{:?}", media.source);
-        let (clip, extent) = decode_with_extent(media, &mut BankCache::new()).expect("decodes");
+        let (clip, short) = decode_measured(&PlannedMedia { media: Arc::clone(media), localized: None }, &library()).expect("decodes");
         eprintln!("terminal_cursorr: {} frames, {} ch, {} Hz, notes {:?}", clip.frames, clip.channels, clip.sample_rate, clip.notes);
         assert_eq!(clip.channels, 2);
         assert_eq!(clip.frames, 9_957);
         assert_eq!(clip.samples.len(), 9_957 * 2, "no frames past the recording");
-        assert_eq!(extent.short_of_declared(), None);
-        assert!(clip.samples.iter().any(|&s| s != 0.0), "decoded audio, not silence");
+        assert_eq!(short, None);
+        assert!(clip.samples.iter().any(|&s| s != 0), "decoded audio, not silence");
     }
 }

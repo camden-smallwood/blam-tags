@@ -13,16 +13,15 @@ use std::sync::Arc;
 use blam_audio::media::MediaService;
 use blam_audio::session::{AudioSession, SessionConfig};
 use blam_sim::game::world_clock::{StepEvents, WorldClock};
-use blam_sim::objects::object_placement::CreationOptions;
-use blam_sim::scenario::scenario_zone_state::level_load;
-use blam_sim::sound::sound_commands::{ListenerState, PlaybackFeedback, SilenceReason};
+use blam_sim::objects::object_placement::{CreationOptions, ObjectInputs, level_objects};
+use blam_sim::scenario::scenario_zone_state::{Level, LevelInputs};
+use blam_sim::sound::sound_commands::{ListenerState, PlaybackFeedback, SilenceReason, SoundSettings};
 use blam_sim::sound::sound_environment_definitions::listener_cluster;
 use blam_sim::sound::sound_ids::WorldId;
-use blam_sim::sound::sound_scene::{PrepareOptions, SceneInput, prepare_sound_scene};
+use blam_sim::sound::sound_scene::{SceneInput, prepare_sound_scene};
 use blam_sim::sound::sound_world::{SoundStep, SoundWorld};
-use blam_sim::tag_files::BackendTags;
+use blam_sim::tag_files::test_kits::kit;
 use blam_tags::game::GameId;
-use blam_tags::test_kits::{definitions_root, kit_tags};
 
 /// What one run saw.
 #[derive(Debug, Default)]
@@ -38,11 +37,13 @@ struct Run {
     failures: Vec<(SilenceReason, String)>,
 }
 
-fn run(var: &str, game: GameId, scenario: &str, seconds: u64) -> Option<Run> {
-    let tags = kit_tags(var)?;
-    let kit = BackendTags::kit_folder(game, tags, definitions_root());
-    let level = level_load(&kit, scenario, None, &CreationOptions::default()).unwrap_or_else(|e| panic!("{scenario}: {e:?}"));
-    let plan = prepare_sound_scene(&kit, SceneInput::Level(&level), &PrepareOptions::default()).unwrap_or_else(|e| panic!("{scenario}: {e}")).plan;
+fn run(game: GameId, scenario: &str, seconds: u64) -> Option<Run> {
+    let tags = kit(game)?.tags();
+    let inputs = LevelInputs { scenario, selection: None, creation: CreationOptions::default(), previous: None, threads: 0 };
+    let level = Level::load(&tags, &inputs).unwrap_or_else(|e| panic!("{scenario}: {e}"));
+    let objects = level_objects(&level, &ObjectInputs { cubemaps: &[], held_weapons: true }, &tags);
+    let scene = SceneInput { lineage: 1, objects: &objects, placed: &[], level: Some(&level), water: None };
+    let plan = prepare_sound_scene(&tags, &scene, &SoundSettings::default(), None).unwrap_or_else(|e| panic!("{scenario}: {e}"));
     let mut out = Run { owners: plan.owners.len(), media: plan.media.len(), ..Run::default() };
     // Stand at the first owner with a loop (a sound scenery placement)
     // whose listener point lies inside a cluster, as a player always does:
@@ -74,7 +75,7 @@ fn run(var: &str, game: GameId, scenario: &str, seconds: u64) -> Option<Run> {
     let blocks = seconds * u64::from(blam_audio::MIX_RATE) / block as u64;
     for b in 0..blocks {
         let step = clock.advance_ticks(ticks_per_block);
-        let input = SoundStep { step, listener, listener_teleported: false, listener_cluster: cluster, owners: &[], removed: &[], skipped: &[], events: &events, weather: None, raining: None, underwater: None };
+        let input = SoundStep { plan: plan.id, step, listener, listener_teleported: false, listener_cluster: cluster, owners: &[], absent: &[], skipped: &[], events: &events, colliders: None, rain: 0.0, raining: None, underwater: None };
         let batch = world.advance(&input);
         if std::env::var_os("SCENE_KITS_DEBUG").is_some() && b < 3 {
             for op in &batch.ops {
@@ -168,7 +169,7 @@ fn check_wwise(run: &Run, scenario: &str) {
 #[test]
 #[ignore = "needs the Halo CE kit; set BLAM_TEST_HCEEK"]
 fn halo_ce_a10_sounds() {
-    if let Some(run) = run("BLAM_TEST_HCEEK", GameId::HaloCe, "levels\\a10\\a10", 6) {
+    if let Some(run) = run(GameId::HaloCe, "levels\\a10\\a10", 6) {
         check_classic(&run, "a10");
     }
 }
@@ -176,7 +177,7 @@ fn halo_ce_a10_sounds() {
 #[test]
 #[ignore = "needs the Halo 2 kit; set BLAM_TEST_H2EK"]
 fn halo_2_elongation_sounds() {
-    if let Some(run) = run("BLAM_TEST_H2EK", GameId::Halo2, "scenarios\\multi\\elongation\\elongation", 6) {
+    if let Some(run) = run(GameId::Halo2, "scenarios\\multi\\elongation\\elongation", 6) {
         check_classic(&run, "elongation");
     }
 }
@@ -184,7 +185,7 @@ fn halo_2_elongation_sounds() {
 #[test]
 #[ignore = "needs the Halo 3 kit; set BLAM_TEST_H3EK"]
 fn halo_3_guardian_sounds() {
-    if let Some(run) = run("BLAM_TEST_H3EK", GameId::Halo3, "levels\\multi\\guardian\\guardian", 6) {
+    if let Some(run) = run(GameId::Halo3, "levels\\multi\\guardian\\guardian", 6) {
         check_classic(&run, "guardian");
     }
 }
@@ -192,7 +193,7 @@ fn halo_3_guardian_sounds() {
 #[test]
 #[ignore = "needs the ODST kit; set BLAM_TEST_ODSTEK"]
 fn odst_sc100_sounds() {
-    if let Some(run) = run("BLAM_TEST_ODSTEK", GameId::Halo3Odst, "levels\\atlas\\sc100\\sc100", 6) {
+    if let Some(run) = run(GameId::Halo3Odst, "levels\\atlas\\sc100\\sc100", 6) {
         check_classic(&run, "sc100");
     }
 }
@@ -200,7 +201,7 @@ fn odst_sc100_sounds() {
 #[test]
 #[ignore = "needs the Reach kit; set BLAM_TEST_HREK"]
 fn reach_forge_halo_sounds() {
-    if let Some(run) = run("BLAM_TEST_HREK", GameId::HaloReach, "levels\\multi\\forge_halo\\forge_halo", 6) {
+    if let Some(run) = run(GameId::HaloReach, "levels\\multi\\forge_halo\\forge_halo", 6) {
         check_classic(&run, "forge_halo");
     }
 }
@@ -208,7 +209,7 @@ fn reach_forge_halo_sounds() {
 #[test]
 #[ignore = "needs the Halo 4 kit; set BLAM_TEST_H4EK"]
 fn halo_4_valhalla_sounds() {
-    if let Some(run) = run("BLAM_TEST_H4EK", GameId::Halo4, "levels\\firefight\\ff92_valhalla\\ff92_valhalla", 8) {
+    if let Some(run) = run(GameId::Halo4, "levels\\firefight\\ff92_valhalla\\ff92_valhalla", 8) {
         check_wwise(&run, "ff92_valhalla");
     }
 }
@@ -216,7 +217,7 @@ fn halo_4_valhalla_sounds() {
 #[test]
 #[ignore = "needs the Halo 2 Anniversary multiplayer kit with its sound packages; set BLAM_TEST_H2AEK"]
 fn halo_2_anniversary_relic_sounds() {
-    if let Some(run) = run("BLAM_TEST_H2AEK", GameId::Halo2Amp, "levels\\sway\\ca_relic\\ca_relic", 8) {
+    if let Some(run) = run(GameId::Halo2Amp, "levels\\sway\\ca_relic\\ca_relic", 8) {
         check_wwise(&run, "ca_relic");
     }
 }

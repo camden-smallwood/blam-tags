@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use super::wwise::bnk::Bnk;
+use super::wwise::bnk::BankIndex;
 use super::wwise::hirc::HircIndex;
 use super::wwise::pck::Pck;
 use super::DecodedPcm;
@@ -50,16 +50,13 @@ pub fn extracted_file(var: &str) -> Option<PathBuf> {
     }
 }
 
-/// The HIRC object graph of every bank in a package, finalized, as the
-/// runtime builds it.
+/// The HIRC object graph of every bank in a package, finalized.
 pub fn hirc_index(pck: &Pck) -> HircIndex {
     let mut index = HircIndex::new();
+    let mut file = pck.file().expect("open the package");
     for entry in &pck.banks {
-        let bytes = pck.read_entry(entry).expect("read bank");
-        let Ok(bnk) = Bnk::parse(bytes) else { continue };
-        if let Some(hirc) = bnk.hirc_bytes() {
-            index.add_hirc(hirc, bnk.version);
-        }
+        let Ok(bank) = BankIndex::read(&mut file, entry.offset, entry.size) else { continue };
+        index.add_hirc(&bank.hirc, bank.version);
     }
     index.finalize();
     index

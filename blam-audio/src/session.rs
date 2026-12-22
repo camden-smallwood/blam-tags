@@ -60,24 +60,30 @@
 //!   pieces of older generations. Feedback names the generation of the piece
 //!   it is about, so a successor is never confused with what it replaced.
 //! - **Wwise posts** (Halo 4 / H2AMP, `wwise-execution.md`). `LoadBanks`
-//!   starts loading a title's packages off the render path (one load per
-//!   packages and language, shared by worlds; retried after 100, 300 and
-//!   1,000 ms of service time, then only on a new `LoadBanks`). A
-//!   `PostEvent` is one request: its world's [`WwiseRuntime`] runs the
-//!   event's actions, and every voice they start is an internal request
-//!   whose feedback stays inside the session; the post gets `Admitted` and
-//!   exactly one `Ended` when its voices and delayed actions are done or it
-//!   is stopped. A post waits while its banks load (a one-shot up to its
+//!   names the packages, the language and the banks a world posts from; the
+//!   [`MediaLibrary`] reads each bank once for the process, off the render
+//!   path. The session asks it again 100, 300 and 1,000 ms of service time
+//!   after a read failed, then only on a new `LoadBanks`, and lets go of the
+//!   banks no world of its own names any more. A `PostEvent` is one request:
+//!   its world's [`WwiseRuntime`] runs the event's actions, and every voice
+//!   they start is an internal request whose feedback stays inside the
+//!   session; the post gets `Admitted` and exactly one `Ended` when its
+//!   voices and delayed actions are done or it is stopped. A post waits
+//!   while its banks load (a one-shot up to its
 //!   lateness budget, then `Expired`; a persistent post up to
 //!   [`WwiseConfig::bank_wait_ms`], then `TimedOut`). `Cancel` on a post is
-//!   the playing-id stop; `StopOwner` stops the owner's posts too. A
-//!   `LoadBanks` naming a scenario loads only the banks the level demands
-//!   (blam-tags `scenario_bank_demand` with the active zone set, then each
-//!   posted sound's `sound_bank_demand`, read on the loader's thread); a
-//!   post whose event is in a demanded bank no package holds ends
+//!   the playing-id stop; `StopOwner` stops the owner's posts too. A post
+//!   whose event is in a requested bank no package holds ends
 //!   `BankUnavailable` naming that bank. A voice's pending media ends it
 //!   only after the stall budget without progress (m10-post.md). The
 //!   master bus is the world's master gain (control-pcm.md).
+//! - **Retirement** ([`AudioSession::retire_world`]) is the one way a world
+//!   ends: its fade runs, its requests end `Retired`, its mixer is dropped
+//!   and the media it registered is forgotten, except what another world of
+//!   the session registered too. While nothing renders (no output device)
+//!   nobody hears the fade, so the world ends without it.
+//! - **Changed bank files** ([`AudioSession::banks_changed`]): voices that
+//!   play from them end, and loops start again from the new file.
 //! - **Synchronized tracks** ([`VoiceParams::sync_group`]): the members of
 //!   a group hold their first piece until every live member can start, then
 //!   start on one frame; a member that ends (cancelled, failed) leaves the
@@ -104,18 +110,20 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Weak};
 
 use blam_sim::game::world_clock::{Discontinuity, TickTime};
+use blam_sim::sound::sound_banks::{BankRequest, BankScope};
 use blam_sim::sound::sound_commands::{BatchScope, Bus, FadeCurve, ListenerState, Piece, PieceKind, PlaybackFeedback, QueueMode, SilenceReason, SoundBatch, SoundOp, VoiceParams, VoiceSpatial};
 use blam_sim::sound::sound_environment_definitions::FilterPairs;
 use blam_sim::sound::sound_ids::{MediaId, ProducerKind, QueueGeneration, RequestId, RoleId, WorldId};
+use blam_sim::sound::sound_media::{MediaRef, MediaSource, PlannedMedia};
 use blam_tags::audio::wwise::hirc_records::LoopCount;
 use blam_tags::game::GameId;
 
+use crate::audio_rules::AudioRules;
 use crate::diagnostics::{DecisionEvent, EventLog, GainStages, PieceSnapshot, RequestSnapshot, RequestStages, SoundSnapshot, StateCounts, TimeSnapshot, dsp_coverage_with_inserts};
-use crate::media::{MediaService, MediaState};
+use crate::media::{BanksState, MediaLibrary, MediaService, MediaState};
 use crate::mix::WorldMix;
 use crate::mix::bus::{Ramp, bus_label, db_to_linear, linear_to_db, ms_to_frames};
 use crate::media::Clip;
@@ -123,7 +131,7 @@ use crate::resample::Phase;
 use crate::scheduler::{Anchor, TimeMap};
 use crate::voice::{Controls, Envelope, PitchLimits, Voice};
 use crate::wwise::curves::Transition;
-use crate::wwise::{self, GraphLoad, PostReport, VoiceStart, WwiseConfig, WwiseGraph, WwiseOutput, WwiseRuntime};
+use crate::wwise::{self, PostReport, VoiceStart, WwiseConfig, WwiseGraph, WwiseOutput, WwiseRuntime};
 use crate::mix::SEND_CHANNELS;
 use crate::mix::layout::OutputLayout;
 use crate::mix::pan::{PanInputs, PanLaw, VoiceOutput};
@@ -212,8 +220,9 @@ pub enum Exhaustion {
     Virtualize,
 }
 
-/// A title's physical sources: what exhaustion does, and the per-encoding
-/// source counts where they were measured. The session's own render slots
+/// A title's physical sources ([`AudioRules::physical`]): what exhaustion
+/// does, and the per-encoding source counts where they were measured. The
+/// session's own render slots
 /// ([`SessionConfig::max_voices`]) are a host ceiling on top (spec §9:
 /// "Honor smaller title-specific pools ... record `HostBudget` distinctly
 /// from game rejection").
@@ -265,30 +274,6 @@ pub const H2_SOUND_SOURCES: usize = 384;
 pub const H2_PLATFORM_SOURCES: [usize; 4] = [128, 100, 28, usize::MAX];
 
 impl PhysicalPolicy {
-    /// The policy of `game` (`None`: a world whose title is not named keeps
-    /// the title-neutral host behavior).
-    ///
-    /// - Halo 3: the PC DLL's 44 / 44 / 21 / 14 sources (123; h3-capacity.md,
-    ///   the platform source builder `0x1801D95E0`); "five additional equal
-    ///   challengers, one per type, were refused with reason 7".
-    /// - ODST: retry, pools unmeasured (voice-onset.md).
-    /// - Halo 2: stop, with the tag-test build's 128 / 100 / 28 Miles
-    ///   sources for mono / stereo / quad ([`H2_PLATFORM_SOURCES`], init
-    ///   `0x48EE30`, search `0x42BAE0`) and its 384-datum sound pool
-    ///   ([`H2_SOUND_SOURCES`], [`Self::sources`]).
-    /// - Reach: stop, pools unmeasured (the tested ranges were fixture
-    ///   inputs, `[30, 33)`), so only its logical admission in blam-sim
-    ///   limits it; over the host slots it virtualizes.
-    pub fn of(game: Option<GameId>) -> Self {
-        match game {
-            Some(GameId::Halo3) => PhysicalPolicy { exhaustion: Exhaustion::Stop, pools: Some([44, 44, 21, 14]), sources: None },
-            Some(GameId::Halo3Odst) => PhysicalPolicy { exhaustion: Exhaustion::Retry, pools: None, sources: None },
-            Some(GameId::Halo2) => PhysicalPolicy { exhaustion: Exhaustion::Stop, pools: Some(H2_PLATFORM_SOURCES), sources: Some(H2_SOUND_SOURCES) },
-            Some(GameId::HaloReach) => PhysicalPolicy { exhaustion: Exhaustion::Stop, pools: None, sources: None },
-            _ => PhysicalPolicy { exhaustion: Exhaustion::Virtualize, pools: None, sources: None },
-        }
-    }
-
     /// The pool a recording of `channels` channels draws from (the platform
     /// format table's widths 1, 2, 4 and 6, h3-capacity.md); `None`: a
     /// layout with no pool of its own (only the host limits it).
@@ -830,6 +815,62 @@ impl Request {
             }
             None => report_unplayed(cx, self.id, [(voice.generation, voice.seq)]),
         }
+    }
+
+    /// Bank files changed ([`AudioSession::banks_changed`]): play no longer
+    /// from the old ones. A loop's voices end (over the title's stop ramp,
+    /// without one at once) and its queue goes on with the next piece, read
+    /// from the new file; any other request that plays from one ends
+    /// `Cancelled`. `stale` are the recordings that are read again. Returns
+    /// whether a voice of it was cut.
+    fn leave_banks(&mut self, cx: &mut Cx<'_>, changed: ChangedBanks<'_>, stale: &BTreeMap<MediaId, PlannedMedia>, frame: u64) -> bool {
+        if self.ended {
+            return false;
+        }
+        // A seam prepared into a recording that is read again is prepared
+        // anew from what the file holds now.
+        if self.queue.iter().any(|q| stale.contains_key(&q.piece.media)) {
+            self.carry = None;
+            self.continuation_head = None;
+            if let Some(v) = self.current.as_mut() {
+                v.clear_continuation();
+            }
+        }
+        if !self.current.iter().chain(&self.fading).any(|v| changed.made(v.clip())) {
+            return false;
+        }
+        if !self.params.persistent || self.end_reason.is_some() {
+            self.stop(cx, 0.0, SilenceReason::Cancelled, frame);
+            return true;
+        }
+        let (mut leaving, staying): (Vec<Voice>, Vec<Voice>) = std::mem::take(&mut self.fading).into_iter().partition(|v| changed.made(v.clip()));
+        self.fading = staying;
+        if let Some(v) = self.current.take() {
+            if changed.made(v.clip()) {
+                leaving.push(v);
+                self.carry = None;
+                self.continuation_head = None;
+                self.overlap_in = None;
+                self.body_fade_at_seam = None;
+                // Synchronized tracks wait for each other again, so their
+                // next pieces share a frame as their first ones did.
+                self.any_started &= self.params.sync_group.is_none();
+            } else {
+                self.current = Some(v);
+            }
+        }
+        let ramp = ms_to_frames(self.stop_ramp_ms);
+        for mut v in leaving {
+            if ramp == 0 || !v.has_started() {
+                self.retire_voice(cx, &v);
+                continue;
+            }
+            if !v.is_stopping() || v.remaining_frames(0.0) > ramp {
+                v.fade_out_with(ramp, FadeCurve::Linear);
+            }
+            self.fading.push(v);
+        }
+        true
     }
 
     fn drop_queue(&mut self, cx: &mut Cx<'_>) {
@@ -1392,9 +1433,15 @@ struct World {
     /// Requests that reported `Ended` (serials are never reused within a
     /// world generation).
     ended: HashMap<u64, EndedRequest>,
+    /// The recordings registered for the world, as they were planned: its
+    /// retirement forgets them, and a changed bank registers those from it
+    /// again.
+    media: BTreeMap<MediaId, PlannedMedia>,
     listener: ListenerState,
     paused: bool,
     retiring: bool,
+    /// When it was retired, in service time (ms).
+    retired_ms: u64,
     mix: WorldMix,
     /// The newest `(epoch, sequence)` taken.
     last_batch: Option<(u32, u64)>,
@@ -1407,6 +1454,8 @@ struct World {
     /// ([`AudioSession::set_world_game`]); `None` keeps the title-neutral
     /// timing and mix.
     game: Option<GameId>,
+    /// How the title's mixer differs from the others.
+    rules: &'static AudioRules,
     /// Halo CE: the mix frame its sound update's 33 ms scans count from
     /// (the last anchor or resume).
     scan_anchor: Option<u64>,
@@ -1461,13 +1510,13 @@ impl World {
 
     /// Where this world's voices render: its layout, and the pan law of a
     /// Wwise voice (`wwise`) or of the title's classic voices
-    /// ([`PanLaw::for_game`], a Wwise title's classic requests keeping
+    /// ([`AudioRules::pan`], a Wwise title's classic requests keeping
     /// equal power so their send is the stereo reference's).
     fn voice_output(&self, wwise: bool) -> VoiceOutput {
         let law = if wwise {
             PanLaw::Wwise
         } else {
-            match PanLaw::for_game(self.game) {
+            match self.rules.pan {
                 PanLaw::Wwise => PanLaw::EqualPower,
                 law => law,
             }
@@ -1499,9 +1548,11 @@ impl World {
             scheduled: Schedule::default(),
             requests: BTreeMap::new(),
             ended: HashMap::new(),
+            media: BTreeMap::new(),
             listener: ListenerState::default(),
             paused: false,
             retiring: false,
+            retired_ms: 0,
             mix: WorldMix::new(BLOCK_FRAMES),
             last_batch: None,
             late_ops: 0,
@@ -1510,9 +1561,16 @@ impl World {
             ended_count: 0,
             wwise: WwiseWorld::default(),
             game: None,
+            rules: AudioRules::of(None),
             scan_anchor: None,
             transmission: None,
         }
+    }
+
+    /// Register a recording the world plays.
+    fn register(&mut self, media: &mut MediaService, planned: PlannedMedia) {
+        media.register(planned.clone());
+        self.media.insert(planned.media.id, planned);
     }
 
     /// The serials of requests held this span for their synchronized
@@ -1696,7 +1754,7 @@ impl World {
                 let over_budget = self.requests.len() >= config.max_requests_per_world;
                 // The title's sound datum pool (Halo 2's 384, `datum_new`
                 // `0x4A2BB0`): full means refused, nothing displaced.
-                let pool_full = PhysicalPolicy::of(self.game).sources.is_some_and(|cap| self.requests.values().filter(|r| !r.ended).count() >= cap);
+                let pool_full = self.rules.physical.sources.is_some_and(|cap| self.requests.values().filter(|r| !r.ended).count() >= cap);
                 if expired || over_budget || pool_full || self.retiring {
                     let reason = if self.retiring {
                         SilenceReason::Retired
@@ -1733,10 +1791,8 @@ impl World {
                 let mut r = Request::new(request, role, voice, generation, pieces, at);
                 r.set_output(self.voice_output(false));
                 r.transmission = self.transmission;
-                r.body_fade_game = self.game.filter(|&game| r.params.persistent && matches!(game, GameId::HaloCe | GameId::Halo2));
-                if self.game == Some(GameId::Halo3) {
-                    r.stop_ramp_ms = H3_STOP_RAMP_MS;
-                }
+                r.body_fade_game = self.game.filter(|_| self.rules.body_fade && r.params.persistent);
+                r.stop_ramp_ms = self.rules.stop_ramp_ms;
                 r.scheduled_frame = i64::try_from(at).unwrap_or(i64::MAX).saturating_sub(i64::try_from(lateness).unwrap_or(i64::MAX));
                 cx.feedback.push(PlaybackFeedback::Admitted { request, frame: at });
                 cx.note(at, Some(request), "admitted", None);
@@ -1991,7 +2047,7 @@ impl World {
                 cx.note(at, None, if paused { "paused" } else { "resumed" }, None);
             }
             // Applied when the batch was taken in.
-            SoundOp::RegisterMedia(_) | SoundOp::Prefetch { .. } | SoundOp::SetListener(_) | SoundOp::LoadBanks { .. } => {}
+            SoundOp::RegisterMedia(_) | SoundOp::Prefetch { .. } | SoundOp::SetListener(_) | SoundOp::LoadBanks(_) => {}
         }
         self.collect_wwise(cx, at);
         self.collect_ended();
@@ -2327,8 +2383,10 @@ type AuxApplied = (Vec<(u32, f32)>, f32, Vec<(u32, Option<String>)>);
 #[derive(Debug, Default)]
 struct WwiseWorld {
     runtime: WwiseRuntime,
-    /// The packages this world loaded.
-    bank_key: Option<BankKey>,
+    /// The banks this world plays from: the request of its [`BankSet`].
+    banks: Option<Arc<BankRequest>>,
+    /// The [`BankSet::version`] the runtime last took.
+    banks_seen: u64,
     posts: BTreeMap<u64, WwisePost>,
     voices: BTreeMap<wwise::VoiceKey, WwiseVoice>,
     /// The aux buses whose rooms the world's reverb stands in for,
@@ -2356,9 +2414,10 @@ struct WwiseWorld {
     /// The master-bus level last handed to the world's master gain, dB
     /// (`WwiseRuntime::master_volume_db`).
     master_db: Option<f32>,
-    /// The graph the world's bus mixers were built from (its address; 0
-    /// none): a new graph starts fresh mixers.
-    mixer_graph: usize,
+    /// The graph the world's bus mixers were built from: a new graph starts
+    /// fresh mixers. Held weakly, so no later graph can lie at its address
+    /// and be taken for it.
+    mixer_graph: Weak<WwiseGraph>,
     /// Effect objects already noted with their coverage (once each).
     noted_fx: HashSet<u32>,
     /// The values the world's Meters last published, by game parameter.
@@ -2366,13 +2425,13 @@ struct WwiseWorld {
     /// Each room's effect RTPC bindings, by the room's environment
     /// (`AuxBusRoom::rtpcs`), as last published ([`World::wwise_aux_fx_rtpcs`]).
     aux_fx_rtpcs: Vec<(String, Vec<blam_tags::audio::wwise::hirc_records::Rtpc>)>,
-    /// The value each room's plug-in id last took, by environment and id:
+    /// The value each room's plug-in id last took, by environment, then id:
     /// a write happens when the value changes (the RTPC manager notifies
     /// only a changed value: meter-ducking.md §2), and again whenever the
     /// rooms are handed to the reverb or the layout changes (either may
     /// start a fresh instance from the block, as a new plug-in instance
     /// takes the subscription's current value).
-    aux_fx_written: HashMap<(String, u16), f32>,
+    aux_fx_written: HashMap<String, HashMap<u16, f32>>,
 }
 
 /// What a Meter's game parameter takes once when its last writer goes away:
@@ -2489,247 +2548,209 @@ pub fn cone_angle(spatial: &VoiceSpatial) -> Option<f32> {
     Some(cos.clamp(-1.0, 1.0).acos())
 }
 
-/// A loaded (or loading) bank set. With a scenario only the banks its
-/// level demands load, plus the banks of the sounds the world may post
-/// (computed with the load, off the render path); without one, every bank
-/// of the packages (a standalone object, or a host that loaded the graph
-/// itself).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct BankKey {
-    packages: PathBuf,
-    language: Option<String>,
-    scenario: Option<String>,
-    /// The scenario's active zone set (`zone sets` row): its cinematic
-    /// soundbank is demanded when its `cinematic zones` mask is nonzero.
-    zone_set: Option<u32>,
-    /// The tag paths of every Wwise sound the plan may post, lowercased,
-    /// sorted and deduplicated (the key is the set, not the order).
-    sounds: Vec<String>,
+/// What the media library last said about one bank request, for every world
+/// of the session that names it.
+struct BankSet {
+    request: Arc<BankRequest>,
+    state: BankSetState,
+    /// Another one with every change of `state`, never used twice in a
+    /// session: a world that took it has nothing to do.
+    version: u64,
+    /// Given by the host ([`AudioSession::install_wwise_graph`]): it serves
+    /// every request for its packages and language, and the library is not
+    /// asked about it.
+    installed: bool,
 }
 
-impl BankKey {
-    /// Whether `tag` (a tag path, `\` or `/`, with or without its
-    /// extension) is this set's scenario or one of its sounds.
-    fn names_tag(&self, tag: &str) -> bool {
-        let norm = |p: &str| {
-            let p = p.trim().replace('/', "\\").to_ascii_lowercase();
-            let stem = p.rsplit_once('.').filter(|(_, ext)| !ext.contains('\\')).map(|(stem, _)| stem.to_owned());
-            stem.unwrap_or(p)
-        };
-        let tag = norm(tag);
-        self.scenario.as_deref().is_some_and(|s| norm(s) == tag) || self.sounds.iter().any(|s| norm(s) == tag)
-    }
-}
-
-/// Where a bank set stands, session-wide (one load per key, shared by
-/// every world).
-#[derive(Debug)]
-enum BankLoad {
-    /// `attempts`: failed attempts before this one.
-    /// `partial`: the banks of the demand registered so far (readiness
-    /// per bank: `WwiseRuntime::set_partial_graph`).
-    Loading { rx: Receiver<LoadMessage>, attempts: u32, partial: Option<Arc<WwiseGraph>> },
+enum BankSetState {
+    /// `partial`: the graph of the banks read so far (readiness per bank:
+    /// `WwiseRuntime::set_partial_graph`). `attempts`: the reads that failed
+    /// before this one.
+    Loading { partial: Option<Arc<WwiseGraph>>, attempts: u32 },
     Ready(Arc<WwiseGraph>),
-    /// A remount reopens a loaded set: worlds keep `current` until the new
-    /// load lands, then move to it (valhalla-dual-loss.md #1: a package
-    /// change reloads the graph, never leaving the old one cached).
-    Reloading { rx: Receiver<LoadMessage>, current: Arc<WwiseGraph> },
-    /// Retried after 100, 300 and 1,000 ms of service time, then only on a
-    /// new `LoadBanks` (spec §7.2 editor policy; no game counterpart: the
-    /// game's banks come from its own packages, which do not go missing).
-    Failed { reason: SilenceReason, detail: String, at_ms: u64, attempts: u32 },
-}
-
-impl BankLoad {
-    /// The graph worlds use now: a ready one, or the one a reload replaces.
-    fn graph(&self) -> Option<&Arc<WwiseGraph>> {
-        match self {
-            BankLoad::Ready(g) | BankLoad::Reloading { current: g, .. } => Some(g),
-            _ => None,
-        }
-    }
-}
-
-/// The bank-set key for `LoadBanks`: the packages, the language, the
-/// scenario whose demand it loads (`None`: every bank), its zone set and
-/// the posted sounds. Init is always loaded with a demand
-/// (`WwiseGraph::load_demand`).
-fn wwise_bank_key(packages: PathBuf, language: Option<String>, scenario: Option<String>, zone_set: Option<u32>, sounds: &[String]) -> BankKey {
-    let mut sounds: Vec<String> = sounds.iter().map(|s| s.trim().replace('/', "\\").to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
-    sounds.sort();
-    sounds.dedup();
-    BankKey { packages, language, scenario, zone_set, sounds }
-}
-
-/// The tags folder of the kit whose packages are `packages`
-/// (`<kit>/sound/pc`, `blam_sim::sound::sound_media::wwise_package_dir`),
-/// or the `tags` ancestor of an absolute scenario path.
-fn tags_root_for(packages: &Path, scenario: &Path) -> PathBuf {
-    if scenario.is_absolute()
-        && let Some(root) = scenario.ancestors().find(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("tags")))
-    {
-        return root.to_path_buf();
-    }
-    packages.parent().and_then(Path::parent).unwrap_or(packages).join("tags")
-}
-
-/// `<tags_root>/<path>.<extension>` for a tag path (`\` or `/`), the
-/// extension kept when the path has one.
-fn tag_file(tags_root: &Path, path: &str, extension: &str) -> PathBuf {
-    let p = Path::new(path);
-    let mut file = if p.is_absolute() { p.to_path_buf() } else { tags_root.join(path.replace('\\', "/")) };
-    if file.extension().is_none() {
-        file.set_extension(extension);
-    }
-    file
-}
-
-/// The soundbank generator's starting state. The step is
-/// `1664525·seed + 1013904223` and the pick `(seed >> 16) mod count`
-/// (mission-recovery.md). The native seed has no fixed value to measure:
-/// the loader (`halo4_tag_test` `0x1406F9AE0`, `sound_banks_loader_wwise.cpp`
-/// line 723) steps the engine's shared non-deterministic `"random"` state
-/// (`0x1401E73E0` → `dword_1446D2A7C`), which is seeded once per process
-/// as `rand() ^ (QueryPerformanceCounter ms since first use + 60000) ^
-/// time64()` (`0x140075C80`, `0x140075DB0`) and is advanced by 140 other
-/// call sites before and between bank requests. The game's pick from a
-/// list with several alternatives therefore differs run to run. The preview
-/// starts from 0 [inferred]: deterministic, so every soundbank list's pick
-/// is reproducible run to run. One state is threaded through the
-/// scenario's requests and then the sounds', in request order, as the
-/// loader's single generator is. (H2AMP's loader was not traced.)
-const BANK_SEED: u32 = 0;
-
-/// The banks a scenario's level demands, by Wwise name, and the soundbank
-/// references that could not be read. See [`bank_demand`]; no zone set and
-/// no posted sounds.
-pub fn scenario_demand(packages: &Path, scenario: &str) -> (Vec<String>, Vec<String>) {
-    bank_demand(packages, scenario, None, &[])
-}
-
-/// The banks a level demands, by Wwise name, and the soundbank references
-/// that could not be read (blam-tags `scenario_bank_demand`: `sound
-/// globals`' Init, global, extra and campaign or multiplayer banks, the
-/// scenario's four slots, then the zone set's cinematic soundbank when its
-/// `cinematic zones` mask is nonzero; mission-recovery.md, h2amp-mount.md,
-/// map-loading.md: M10 zone 10 `cin_opening` requests
-/// `m10_cinematic_dialogue`, zone 0 nothing). Then each posted sound's own
-/// `Sound bank` (blam-tags `sound_bank_demand`), selected with the same
-/// generator; a sound naming none adds nothing (its event lives in a bank
-/// already demanded), a sound that cannot be read is listed. A
-/// `multiplayer` scenario `type` demands the multiplayer bank. `zone_set`
-/// is the active zone set's row (`None`: no zone set is active, as before
-/// the first switch); the seed is [`BANK_SEED`].
-pub fn bank_demand(packages: &Path, scenario: &str, zone_set: Option<u32>, sounds: &[String]) -> (Vec<String>, Vec<String>) {
-    let path = Path::new(scenario);
-    let tags_root = tags_root_for(packages, path);
-    let file = tag_file(&tags_root, scenario, "scenario");
-    let tag = match blam_tags::TagFile::read(&file) {
-        Ok(tag) => tag,
-        Err(e) => return (Vec::new(), vec![format!("{}: {e}", file.display())]),
-    };
-    let multiplayer = tag.root().field_ci("type").and_then(|f| f.value()).is_some_and(|v| match v {
-        blam_tags::TagFieldData::CharEnum { name: Some(n), .. } | blam_tags::TagFieldData::ShortEnum { name: Some(n), .. } | blam_tags::TagFieldData::LongEnum { name: Some(n), .. } => n.eq_ignore_ascii_case("multiplayer"),
-        _ => false,
-    });
-    // The scenario's requests advance the generator first; the sounds'
-    // continue from where they left it. `scenario_bank_demand` takes its
-    // seed by value, so its draws are replayed here: one per bank it kept
-    // (a repeated bank's draw is not seen). A preview choice with no game
-    // value to follow: the native generator is seeded from the clock
-    // ([`BANK_SEED`]), so the game's own pick differs run to run.
-    let zone = zone_set.and_then(|z| usize::try_from(z).ok());
-    let mut demand = blam_tags::audio::wwise::banks::scenario_bank_demand(&tags_root, &tag, zone, multiplayer, BANK_SEED);
-    let mut seed = BANK_SEED;
-    for _ in 0..demand.banks.len() {
-        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-    }
-    for sound in sounds {
-        let file = tag_file(&tags_root, sound, "sound");
-        match blam_tags::TagFile::read(&file) {
-            Ok(tag) => {
-                if let Some(bank) = blam_tags::audio::wwise::banks::sound_bank_demand(&tags_root, &tag, &mut seed) {
-                    demand.push(bank);
-                }
-            }
-            Err(e) => demand.unresolved.push(format!("{}: {e}", file.display())),
-        }
-    }
-    (demand.names(), demand.unresolved)
-}
-
-/// Load a bank set here: every bank, or the scenario's demand. Soundbank
-/// references that could not be read are listed with the banks no package
-/// holds, so a post that needed one ends `BankUnavailable` naming it.
-/// Without a scenario every bank of the packages loads (a superset of any
-/// sound's own bank, whichever alternative its soundbank list would pick),
-/// so the posted sounds narrow nothing there.
-fn load_key(key: &BankKey) -> GraphLoad {
-    load_key_progress(key, &mut |_| {})
-}
-
-/// What the bank loader thread sends: the graph of the demanded banks
-/// registered so far (any number, in order), then the result.
-#[derive(Debug)]
-enum LoadMessage {
-    Partial(Arc<WwiseGraph>),
-    Done(GraphLoad),
-}
-
-/// [`load_key`], handing `partial` the graph of a demand's banks after each
-/// one registers while more remain (`WwiseGraph::load_demand_progress`);
-/// loading every bank of the packages publishes nothing partial.
-fn load_key_progress(key: &BankKey, partial: &mut dyn FnMut(Arc<WwiseGraph>)) -> GraphLoad {
-    let BankKey { packages, language, scenario, zone_set, sounds } = key;
-    let Some(scenario) = scenario else { return wwise::load_now(packages, language.as_deref(), None) };
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let (names, unresolved) = bank_demand(packages, scenario, *zone_set, sounds);
-        let mut graph = WwiseGraph::load_demand_progress(packages, language.as_deref(), &names, &mut |g| partial(Arc::new(g))).map_err(|(reason, detail)| (reason, if unresolved.is_empty() { detail } else { format!("{detail}; {}", unresolved.join("; ")) }))?;
-        for u in unresolved {
-            graph.diagnostics.push(format!("demanded soundbank not readable: {u}"));
-            graph.missing.push(u);
-        }
-        Ok(Arc::new(graph))
-    }))
-    .unwrap_or_else(|_| Err((SilenceReason::CorruptData, format!("{}: the bank reader panicked", packages.display()))))
+    /// Asked for again after 100, 300 and 1,000 ms of service time, then only
+    /// on a new `LoadBanks` (spec §7.2 editor policy; no game counterpart:
+    /// the game's banks come from its own packages, which do not go missing).
+    Failed { reason: SilenceReason, detail: Arc<str>, at_ms: u64, attempts: u32 },
 }
 
 /// Retry delays for a failed bank load, milliseconds of service time.
 const BANK_RETRY_MS: [u64; 3] = [100, 300, 1_000];
 
-/// A load of `key` after `attempts` failed ones: here when the media
-/// service is synchronous (offline renders, tests), else on its own thread.
-fn start_load(key: &BankKey, synchronous: bool, attempts: u32, now_ms: u64) -> BankLoad {
-    let failed = |(reason, detail): (SilenceReason, String)| BankLoad::Failed { reason, detail, at_ms: now_ms, attempts: attempts.saturating_add(1) };
-    if synchronous {
-        return load_key(key).map_or_else(failed, BankLoad::Ready);
+impl BankSet {
+    /// A set nobody has asked for yet.
+    fn new(request: Arc<BankRequest>) -> Self {
+        BankSet { request, state: BankSetState::Loading { partial: None, attempts: 0 }, version: 0, installed: false }
     }
-    // The demand reads tags and the packages: both off the render path.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let job = {
-        let (key, tx) = (key.clone(), tx);
-        move || {
-            let progress = tx.clone();
-            let done = load_key_progress(&key, &mut |g| {
-                let _ = progress.send(LoadMessage::Partial(g));
-            });
-            let _ = tx.send(LoadMessage::Done(done));
+
+    /// Whether it answers `request`.
+    fn serves(&self, request: &Arc<BankRequest>) -> bool {
+        if self.installed {
+            return self.request.packages == request.packages && self.request.language == request.language;
         }
-    };
-    if std::thread::Builder::new().name("blam-audio wwise banks".to_owned()).spawn(job).is_err() {
-        return load_key(key).map_or_else(failed, BankLoad::Ready);
+        Arc::ptr_eq(&self.request, request) || self.request == *request
     }
-    BankLoad::Loading { rx, attempts, partial: None }
+
+    /// Whether it was read from packages among `changed`.
+    fn is_in(&self, changed: ChangedBanks<'_>) -> bool {
+        !self.installed && changed.touch(&self.request.packages)
+    }
+
+    /// Whether the library may have something new to say at `now_ms`.
+    fn is_due(&self, now_ms: u64) -> bool {
+        match &self.state {
+            BankSetState::Loading { .. } => true,
+            BankSetState::Ready(_) => false,
+            BankSetState::Failed { at_ms, attempts, .. } => {
+                let delay = usize::try_from(*attempts).ok().and_then(|a| a.checked_sub(1)).and_then(|i| BANK_RETRY_MS.get(i));
+                delay.is_some_and(|d| now_ms >= at_ms.saturating_add(*d))
+            }
+        }
+    }
+
+    /// Read everything again: the files changed.
+    fn start_over(&mut self, library: &MediaLibrary, versions: &mut u64, now_ms: u64) {
+        self.become_state(BankSetState::Loading { partial: None, attempts: 0 }, versions);
+        self.ask(library, versions, now_ms);
+    }
+
+    /// Ask the library and take its answer; a failed set is read again.
+    fn ask(&mut self, library: &MediaLibrary, versions: &mut u64, now_ms: u64) {
+        if self.installed {
+            return;
+        }
+        let attempts = match self.state {
+            BankSetState::Loading { attempts, .. } | BankSetState::Failed { attempts, .. } => attempts,
+            BankSetState::Ready(_) => 0,
+        };
+        let next = match library.banks(&self.request, None) {
+            BanksState::Loading(partial) => BankSetState::Loading { partial, attempts },
+            BanksState::Ready(banks) => BankSetState::Ready(banks.graph),
+            BanksState::Failed(reason, detail) => BankSetState::Failed { reason, detail, at_ms: now_ms, attempts: attempts.saturating_add(1) },
+        };
+        let unchanged = match (&self.state, &next) {
+            (BankSetState::Loading { partial: Some(old), .. }, BankSetState::Loading { partial: Some(new), .. }) => Arc::ptr_eq(old, new),
+            (BankSetState::Loading { partial: None, .. }, BankSetState::Loading { partial: None, .. }) => true,
+            _ => false,
+        };
+        // A set just made has no version yet.
+        if !unchanged || self.version == 0 {
+            self.become_state(next, versions);
+        }
+    }
+
+    fn become_state(&mut self, state: BankSetState, versions: &mut u64) {
+        *versions += 1;
+        self.version = *versions;
+        self.state = state;
+    }
 }
 
-/// Start the load of `key` unless it is loaded or loading; a failed one
-/// starts over (a new `LoadBanks` is the change that re-arms a spent retry
-/// schedule).
-fn ensure_load(banks: &mut HashMap<BankKey, BankLoad>, key: &BankKey, synchronous: bool, now_ms: u64) {
-    if matches!(banks.get(key), Some(BankLoad::Ready(_) | BankLoad::Loading { .. } | BankLoad::Reloading { .. })) {
-        return;
+/// The set that answers `request`, made when there is none and asked for
+/// when it is new or failed (a new `LoadBanks` starts a spent retry schedule
+/// over).
+fn demand_banks<'a>(sets: &'a mut Vec<BankSet>, versions: &mut u64, library: &MediaLibrary, request: &Arc<BankRequest>, now_ms: u64) -> &'a BankSet {
+    let known = sets.iter().position(|set| set.serves(request));
+    let index = known.unwrap_or_else(|| {
+        sets.push(BankSet::new(Arc::clone(request)));
+        sets.len() - 1
+    });
+    let set = &mut sets[index];
+    let failed = match &mut set.state {
+        BankSetState::Failed { attempts, .. } => {
+            *attempts = 0;
+            true
+        }
+        BankSetState::Loading { .. } | BankSetState::Ready(_) => false,
+    };
+    if known.is_none() || failed {
+        set.ask(library, versions, now_ms);
     }
-    banks.insert(key.clone(), start_load(key, synchronous, 0, now_ms));
+    set
+}
+
+/// Let go of the sets no world plays from any more.
+fn drop_unused_banks(sets: &mut Vec<BankSet>, worlds: &BTreeMap<WorldId, World>) {
+    sets.retain(|set| set.installed || worlds.values().any(|w| w.wwise.banks.as_ref().is_some_and(|banks| Arc::ptr_eq(banks, &set.request))));
+}
+
+impl WwiseWorld {
+    /// Bring the runtime up to date with what `set` holds.
+    fn use_banks(&mut self, set: &BankSet, frame: u64, outs: &mut Vec<WwiseOutput>) {
+        fn plays_from(runtime: &WwiseRuntime, graph: &Arc<WwiseGraph>) -> bool {
+            runtime.graph().is_some_and(|current| Arc::ptr_eq(current, graph))
+        }
+        let runtime = &mut self.runtime;
+        match &set.state {
+            BankSetState::Ready(graph) => {
+                if !runtime.banks_complete() || !plays_from(runtime, graph) {
+                    runtime.set_graph(Arc::clone(graph), frame, outs);
+                }
+            }
+            BankSetState::Loading { partial: Some(graph), .. } => {
+                runtime.set_partial_graph(Arc::clone(graph), frame, outs);
+                if !plays_from(runtime, graph) {
+                    // Refused while voices still play from the banks before
+                    // these: offered again once they have ended.
+                    return;
+                }
+            }
+            BankSetState::Loading { partial: None, .. } => runtime.banks_loading(),
+            // A world whose banks are all in keeps them; one waiting for
+            // this load (with or without some of its banks) fails its posts.
+            BankSetState::Failed { reason, detail, .. } => {
+                if !runtime.banks_complete() {
+                    runtime.bank_failed(*reason, detail, outs);
+                }
+            }
+        }
+        self.banks_seen = set.version;
+    }
+}
+
+/// The bank and package files named by one [`AudioSession::banks_changed`];
+/// none named: any may have changed.
+#[derive(Clone, Copy)]
+struct ChangedBanks<'a>(&'a [PathBuf]);
+
+impl ChangedBanks<'_> {
+    /// Whether a changed path is within the folder or names an ancestor.
+    fn touch(self, folder: &Path) -> bool {
+        self.0.is_empty() || self.0.iter().any(|file| path_below(file, folder).is_some() || path_below(folder, file).is_some())
+    }
+
+    /// Whether `clip` was made from one of them.
+    fn made(self, clip: &Clip) -> bool {
+        clip.bank.as_deref().is_some_and(|bank| self.0.is_empty() || self.0.iter().any(|file| is_bank_file(file, bank)))
+    }
+
+    /// Whether `media` has to be read again: `state` came from one of them,
+    /// or is not there yet and may be waiting for one.
+    fn stale(self, media: &MediaRef, state: &MediaState) -> bool {
+        let in_folder = match &media.source {
+            MediaSource::Fmod { tags_root, .. } => self.touch(&blam_tags::audio::fmod_bank_dir(tags_root)),
+            MediaSource::WwiseEvent { packages, .. } | MediaSource::Wem { packages, .. } => self.touch(packages),
+            MediaSource::InTag { .. } | MediaSource::Synthetic { .. } => false,
+        };
+        in_folder
+            && match state {
+                MediaState::Ready(clip) => clip.bank.is_none() || self.made(clip),
+                MediaState::Pending | MediaState::Failed { .. } | MediaState::Unknown => true,
+            }
+    }
+}
+
+/// What is left of `path` below `folder`, letter case aside (the kits live
+/// on a file system without it); `None` when it lies elsewhere.
+fn path_below<'a>(path: &'a Path, folder: &Path) -> Option<&'a Path> {
+    let mut rest = path.components();
+    folder.components().all(|part| rest.next().is_some_and(|own| own.as_os_str().eq_ignore_ascii_case(part.as_os_str()))).then(|| rest.as_path())
+}
+
+/// A notice can name a bank, its sidecar, or the directory that contained it.
+fn is_bank_file(file: &Path, bank: &Path) -> bool {
+    let of_list = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("info")).then(|| file.with_extension(""));
+    path_below(bank, of_list.as_deref().unwrap_or(file)).is_some()
 }
 
 impl World {
@@ -2745,11 +2766,9 @@ impl World {
                 }
                 WwiseOutput::Start(start) => {
                     let (params, post_gain) = self.wwise.posts.get(&start.playing.serial).map_or_else(|| (VoiceParams::default(), 1.0), |p| (p.params.clone(), p.control.value()));
-                    cx.media.register(Arc::clone(&start.media));
-                    let _ = cx.media.request(start.media.id, cx.now_ms);
-                    if let Some(outro) = &start.outro {
-                        cx.media.register(Arc::clone(outro));
-                        let _ = cx.media.request(outro.id, cx.now_ms);
+                    for media in std::iter::once(&start.media).chain(&start.outro) {
+                        self.register(cx.media, PlannedMedia { media: Arc::clone(media), localized: None });
+                        let _ = cx.media.request(media.id, cx.now_ms);
                     }
                     cx.note(frame, Some(start.playing), "wwise voice started", None);
                     let mut voice = WwiseVoice::new(&start, &params, frame);
@@ -2962,6 +2981,7 @@ impl World {
         {
             let inserts = &self.mix.inserts;
             let WwiseWorld { runtime, posts, voices, .. } = &mut self.wwise;
+            let unposted = VoiceParams::default();
             for v in voices.values_mut() {
                 if v.is_over() {
                     continue;
@@ -2971,9 +2991,9 @@ impl World {
                 }
                 let post = posts.get(&v.playing.serial);
                 let post_gain = post.map_or(1.0, |p| p.control.value());
-                let params = post.map_or_else(VoiceParams::default, |p| p.params.clone());
+                let params = post.map_or(&unposted, |p| &p.params);
                 let (mixer_db, return_db) = Self::wwise_mixer_db(runtime, inserts, v.mixer);
-                let (spatial, level, lpf, rear, pan) = wwise_voice_controls(runtime, v.key, v.request.role.owner, &params, post_gain, mixer_db, return_db, layout);
+                let (spatial, level, lpf, rear, pan) = wwise_voice_controls(runtime, v.key, v.request.role.owner, params, post_gain, mixer_db, return_db, layout);
                 v.request.rear_target = rear;
                 v.request.set_pan_inputs(pan);
                 if !v.primed {
@@ -3046,11 +3066,10 @@ impl World {
     /// with a new graph and is kept otherwise (master-effects.md: preserve
     /// it across a temporary bypass; start fresh when replacing the world).
     fn wwise_sync_mixers(&mut self, cx: &mut Cx<'_>, graph: &Arc<WwiseGraph>, at: u64) {
-        let key = Arc::as_ptr(graph) as usize;
-        if self.wwise.mixer_graph == key {
+        if std::ptr::eq(self.wwise.mixer_graph.as_ptr(), Arc::as_ptr(graph)) {
             return;
         }
-        self.wwise.mixer_graph = key;
+        self.wwise.mixer_graph = Arc::downgrade(graph);
         self.mix.inserts = crate::mix::inserts::InsertGraph::default();
         if let Some(master) = self.wwise.runtime.master_bus()
             && let Some(chain) = crate::mix::inserts::chain_for_bus(graph, master, MIX_RATE)
@@ -3072,10 +3091,9 @@ impl World {
     /// next; `InsertGraph::ensure_route`), the nearest returned.
     fn wwise_mixer_route(&mut self, cx: &mut Cx<'_>, voice: wwise::VoiceKey, at: u64) -> Option<usize> {
         let graph = self.wwise.runtime.graph().cloned()?;
-        if self.wwise.mixer_graph != Arc::as_ptr(&graph) as usize {
-            // Builds the master and re-routes; this voice is not yet listed.
-            self.wwise_sync_mixers(cx, &graph, at);
-        }
+        // For a new graph this builds the master and routes the voices again;
+        // this voice is not yet listed.
+        self.wwise_sync_mixers(cx, &graph, at);
         let (node, _) = self.wwise.runtime.voice_node(voice)?;
         let chain = graph.output_bus(node).map(|b| graph.bus_chain(b)).unwrap_or_default();
         let master = self.wwise.runtime.master_bus();
@@ -3176,14 +3194,13 @@ impl World {
                 continue;
             }
             for (id, value) in wwise.runtime.effect_rtpc_values(rtpcs) {
-                let key = (environment.clone(), id);
-                if wwise.aux_fx_written.get(&key).is_some_and(|v| v.to_bits() == value.to_bits()) {
+                if wwise.aux_fx_written.get(environment).and_then(|written| written.get(&id)).is_some_and(|v| v.to_bits() == value.to_bits()) {
                     continue;
                 }
                 // A room not yet in a slot (or whose slot runs no instance)
                 // takes it at the next tick it is.
                 if mix.reverb.set_native_param(environment, id, value) > 0 {
-                    wwise.aux_fx_written.insert(key, value);
+                    wwise.aux_fx_written.entry(environment.clone()).or_default().insert(id, value);
                 }
             }
         }
@@ -3455,6 +3472,11 @@ fn layout_note(layout: OutputLayout) -> &'static str {
     }
 }
 
+/// How long a retiring world waits for its fade while no block is rendered,
+/// service time (ms). The host renders ahead of its device by less than
+/// this, so a fade that is heard is never cut short.
+const RETIRE_IDLE_MS: u64 = 250;
+
 /// See the module documentation.
 pub struct AudioSession {
     config: SessionConfig,
@@ -3470,11 +3492,13 @@ pub struct AudioSession {
     now_ms: u64,
     order: u64,
     rank: Vec<(i32, WorldId, u64)>,
-    /// Wwise bank sets, loaded once per packages and language.
-    banks: HashMap<BankKey, BankLoad>,
-    /// Bank sets a host installed (`install_wwise_graph`): not read from
-    /// the packages, so a remount does not reload them.
-    installed: HashSet<BankKey>,
+    /// Service time of the last rendered block.
+    rendered_ms: u64,
+    /// The banks the session's worlds play from, those a host installed
+    /// first.
+    bank_sets: Vec<BankSet>,
+    /// The last [`BankSet::version`] given out.
+    bank_versions: u64,
     /// The mix frame of the next Wwise control tick: one per 1,024 mix
     /// frames whatever the render call's size, so output does not depend on
     /// the block size (`wwise-runtime.md` §2).
@@ -3489,7 +3513,7 @@ pub struct AudioSession {
 impl AudioSession {
     pub fn new(config: SessionConfig, media: MediaService) -> Self {
         let log = EventLog::new(config.event_log);
-        AudioSession { config, media, worlds: BTreeMap::new(), retired: HashSet::new(), incoming: VecDeque::new(), submitted: HashMap::new(), feedback: Vec::new(), log, frame: 0, now_ms: 0, order: 0, rank: Vec::new(), banks: HashMap::new(), installed: HashSet::new(), next_control: 0, control_ticks: 0, free_slots: 0 }
+        AudioSession { config, media, worlds: BTreeMap::new(), retired: HashSet::new(), incoming: VecDeque::new(), submitted: HashMap::new(), feedback: Vec::new(), log, frame: 0, now_ms: 0, order: 0, rank: Vec::new(), rendered_ms: 0, bank_sets: Vec::new(), bank_versions: 0, next_control: 0, control_ticks: 0, free_slots: 0 }
     }
 
     pub fn config(&self) -> &SessionConfig {
@@ -3533,9 +3557,22 @@ impl AudioSession {
     /// language)` (a host that loaded it elsewhere, tests); worlds that load
     /// these packages use it.
     pub fn install_wwise_graph(&mut self, packages: PathBuf, language: Option<String>, graph: Arc<WwiseGraph>) {
-        let key = wwise_bank_key(packages, language, None, None, &[]);
-        self.installed.insert(key.clone());
-        self.banks.insert(key, BankLoad::Ready(graph));
+        self.install_banks(packages, language, BankSetState::Ready(graph));
+    }
+
+    /// Answer every request for `(packages, language)` with `state` from now
+    /// on, without the library.
+    fn install_banks(&mut self, packages: PathBuf, language: Option<String>, state: BankSetState) {
+        let request = Arc::new(BankRequest { packages: packages.into(), language: language.map(Into::into), scope: BankScope::All, packs: None });
+        let mut set = BankSet { installed: true, ..BankSet::new(request) };
+        set.become_state(state, &mut self.bank_versions);
+        for w in self.worlds.values_mut() {
+            if w.wwise.banks.as_ref().is_some_and(|banks| set.serves(banks)) {
+                w.wwise.banks = Some(Arc::clone(&set.request));
+            }
+        }
+        self.bank_sets.retain(|known| !set.serves(&known.request));
+        self.bank_sets.insert(0, set);
     }
 
     /// Set a world's Wwise runtime configuration (replaces its runtime; use
@@ -3544,6 +3581,8 @@ impl AudioSession {
         let layout = self.config.output_layout;
         let w = self.worlds.entry(world).or_insert_with(|| World::with_layout(layout));
         w.wwise.runtime = WwiseRuntime::new(config);
+        // The new runtime has taken no banks yet.
+        w.wwise.banks_seen = 0;
         if let Some(game) = w.game {
             w.wwise.runtime.set_game(game);
         }
@@ -3557,6 +3596,7 @@ impl AudioSession {
         let layout = self.config.output_layout;
         let w = self.worlds.entry(world).or_insert_with(|| World::with_layout(layout));
         w.game = Some(game);
+        w.rules = AudioRules::of(Some(game));
         w.mix.set_game(game);
         w.wwise.runtime.set_game(game);
         // The title's pan law for the voices already there.
@@ -3645,15 +3685,22 @@ impl AudioSession {
     }
 
     /// Close a world: no new starts, its master fades out over `fade_ms`,
-    /// then every request ends `Retired` and the world (with its room tail)
-    /// is dropped. Other worlds are untouched (spec §3.2 rule 5).
+    /// then every request ends `Retired` and the world (with its room tail,
+    /// the recordings only it had registered and the banks only it played
+    /// from) is dropped. Other worlds are untouched (spec §3.2 rule 5).
+    ///
+    /// The fade moves with the rendered frames. While no block is rendered
+    /// nobody hears it, and the world ends without it.
     pub fn retire_world(&mut self, world: WorldId, fade_ms: f32) {
         // Take in what was submitted first, so its starts get their outcome.
         self.ingest_pending();
         let Self { worlds, media, feedback, log, now_ms, frame, retired, .. } = self;
         retired.insert(world);
         let Some(w) = worlds.get_mut(&world) else { return };
-        w.retiring = true;
+        if !w.retiring {
+            w.retiring = true;
+            w.retired_ms = *now_ms;
+        }
         w.mix.retire.set(0.0, ms_to_frames(fade_ms));
         let mut cx = Cx { media, feedback, log, world, now_ms: *now_ms };
         cx.note(*frame, None, "world retiring", Some(SilenceReason::Retired));
@@ -3681,16 +3728,26 @@ impl AudioSession {
         self.finish_retired();
     }
 
+    /// Drop the retiring worlds whose fade is over, or that nobody hears,
+    /// with everything the session held for them alone.
     fn finish_retired(&mut self) {
-        let Self { worlds, media, feedback, log, now_ms, frame, .. } = self;
-        let done: Vec<WorldId> = worlds.iter().filter(|(_, w)| w.retiring && (w.mix.is_retired() || w.mix.is_frozen())).map(|(&k, _)| k).collect();
+        let Self { worlds, media, feedback, log, now_ms, frame, submitted, rendered_ms, bank_sets, .. } = self;
+        let unheard = |w: &World| now_ms.saturating_sub(w.retired_ms.max(*rendered_ms)) > RETIRE_IDLE_MS;
+        let done: Vec<WorldId> = worlds.iter().filter(|(_, w)| w.retiring && (w.mix.is_retired() || w.mix.is_frozen() || unheard(w))).map(|(&k, _)| k).collect();
+        if done.is_empty() {
+            return;
+        }
         for id in done {
             if let Some(mut w) = worlds.remove(&id) {
                 let mut cx = Cx { media: &mut *media, feedback: &mut *feedback, log: &mut *log, world: id, now_ms: *now_ms };
                 w.retire_all(&mut cx, *frame);
                 cx.note(*frame, None, "world retired", Some(SilenceReason::Retired));
+                let own: Vec<MediaId> = w.media.keys().copied().filter(|media| !worlds.values().any(|other| other.media.contains_key(media))).collect();
+                cx.media.forget(&own);
             }
+            submitted.remove(&id);
         }
+        drop_unused_banks(bank_sets, worlds);
     }
 
     fn ingest_pending(&mut self) {
@@ -3702,7 +3759,7 @@ impl AudioSession {
     /// Take one batch in: map its times, apply the immediate ops and
     /// schedule the rest.
     fn ingest(&mut self, batch: SoundBatch) {
-        let Self { worlds, media, feedback, log, now_ms, frame, retired, config, order, banks, .. } = self;
+        let Self { worlds, media, feedback, log, now_ms, frame, retired, config, order, bank_sets, bank_versions, .. } = self;
         let id = batch.world;
         let mut cx = Cx { media, feedback, log, world: id, now_ms: *now_ms };
         if retired.contains(&id) {
@@ -3767,50 +3824,33 @@ impl AudioSession {
                 w.schedule(cursor, *order, SoundOp::Release { request, at: TickTime::at(batch.from), fade_ms: 0.0 });
             }
         }
+        let mut banks_moved = false;
         for op in batch.ops {
             match op {
-                SoundOp::RegisterMedia(m) => cx.media.register(m),
+                SoundOp::RegisterMedia(planned) => w.register(cx.media, planned),
                 SoundOp::Prefetch { media } => {
                     let _ = cx.media.request(media, cx.now_ms);
                 }
                 SoundOp::SetListener(l) => w.listener = l,
-                SoundOp::LoadBanks { packages, language, scenario, sounds, zone_set } => {
-                    // At once: posts later in this batch wait for it. A
-                    // scenario loads its level's demand (its zone set's
-                    // cinematic bank included) and the posted sounds' own
-                    // banks; none loads every bank of the packages.
-                    let key = wwise_bank_key(packages, language, scenario, zone_set, &sounds);
-                    ensure_load(banks, &key, cx.media.is_synchronous(), cx.now_ms);
-                    let changed = w.wwise.bank_key.as_ref() != Some(&key);
-                    w.wwise.bank_key = Some(key.clone());
-                    let mut outs = Vec::new();
-                    // A different bank set (language, packages, scenario,
-                    // zone set or sounds) whose graph is not in yet: the
-                    // old graph retires first (retirement.md #1,
-                    // streaming.md #5): new posts wait for the
-                    // replacement, playing voices keep the old one, whether
-                    // the replacement is still loading or has failed (a
-                    // failed set ends new posts, never the voices already
-                    // playing on the old graph).
-                    let replacement_ready = matches!(banks.get(&key), Some(BankLoad::Ready(_) | BankLoad::Reloading { .. }));
-                    if changed && !replacement_ready && w.wwise.runtime.graph().is_some() {
-                        w.wwise.runtime.unload_banks();
-                    }
-                    match banks.get(&key) {
-                        Some(load @ (BankLoad::Ready(_) | BankLoad::Reloading { .. })) => {
-                            if let Some(graph) = load.graph()
-                                && w.wwise.runtime.graph().is_none_or(|current| !Arc::ptr_eq(current, graph))
-                            {
-                                w.wwise.runtime.set_graph(Arc::clone(graph), *frame, &mut outs);
-                            }
+                SoundOp::LoadBanks(request) => {
+                    // At once: posts later in this batch wait for them.
+                    let set = demand_banks(bank_sets, bank_versions, cx.media.library(), &request, cx.now_ms);
+                    if !w.wwise.banks.as_ref().is_some_and(|banks| Arc::ptr_eq(banks, &set.request)) {
+                        w.wwise.banks = Some(Arc::clone(&set.request));
+                        banks_moved = true;
+                        // Other banks (language, packages, level, zone set or
+                        // sounds) whose graph is not in yet: the old graph
+                        // retires first (retirement.md #1, streaming.md #5):
+                        // new posts wait for the replacement, playing voices
+                        // keep the old one, whether the replacement is still
+                        // loading or has failed (failed banks end new posts,
+                        // never the voices already playing on the old graph).
+                        if !matches!(set.state, BankSetState::Ready(_)) && w.wwise.runtime.graph().is_some() {
+                            w.wwise.runtime.unload_banks();
                         }
-                        Some(BankLoad::Loading { partial, .. }) => match partial {
-                            Some(graph) if w.wwise.runtime.graph().is_none_or(|current| !Arc::ptr_eq(current, graph)) => w.wwise.runtime.set_partial_graph(Arc::clone(graph), *frame, &mut outs),
-                            _ => w.wwise.runtime.banks_loading(),
-                        },
-                        Some(BankLoad::Failed { reason, detail, .. }) => w.wwise.runtime.bank_failed(*reason, detail, &mut outs),
-                        None => {}
                     }
+                    let mut outs = Vec::new();
+                    w.wwise.use_banks(set, *frame, &mut outs);
                     cx.note(*frame, None, "wwise banks requested", None);
                     w.apply_wwise(&mut cx, outs, *frame);
                 }
@@ -3838,8 +3878,8 @@ impl AudioSession {
                     *order += 1;
                     // Halo CE takes starts in at its sound update's scans.
                     // Keep the batch's own times for the other ops.
-                    let at = match (&op, w.game, w.scan_anchor) {
-                        (SoundOp::Start { .. }, Some(GameId::HaloCe), Some(anchor)) => ce_scan_frame(anchor, own),
+                    let at = match (&op, w.rules.scan_frame, w.scan_anchor) {
+                        (SoundOp::Start { .. }, true, Some(anchor)) => ce_scan_frame(anchor, own),
                         (SoundOp::RestartHalo2BodyFade { at, .. }, _, _) => w.map.map(*at),
                         (SoundOp::ExpireWwiseRetry { at, .. }, _, _) => w.map.map(*at),
                         // Invalidate pending starts at the next render
@@ -3852,6 +3892,9 @@ impl AudioSession {
             }
         }
         w.map.end_batch(batch.to);
+        if banks_moved {
+            drop_unused_banks(bank_sets, worlds);
+        }
     }
 
     /// Apply every op due at or before frame `t` (late ones at `t`).
@@ -3993,87 +4036,28 @@ impl AudioSession {
         self.finish_retired();
     }
 
-    /// Collect finished bank loads, retry failed ones on their schedule and
-    /// bring every world's runtime up to date with its packages.
+    /// Ask the library for the banks still loading, and for failed ones on
+    /// their retry schedule.
     fn service_banks(&mut self, frame: u64) {
-        let now_ms = self.now_ms;
-        let synchronous = self.media.is_synchronous();
-        let keys: Vec<BankKey> = self.banks.keys().cloned().collect();
-        for key in &keys {
-            let Some(load) = self.banks.get_mut(key) else { continue };
-            let next = match load {
-                BankLoad::Loading { rx, attempts, partial } => {
-                    // Every message so far: the newest partial graph wins,
-                    // the result ends the load.
-                    let mut next = None;
-                    loop {
-                        match rx.try_recv() {
-                            Ok(LoadMessage::Partial(graph)) => *partial = Some(graph),
-                            Ok(LoadMessage::Done(Ok(graph))) => {
-                                next = Some(BankLoad::Ready(graph));
-                                break;
-                            }
-                            Ok(LoadMessage::Done(Err((reason, detail)))) => {
-                                next = Some(BankLoad::Failed { reason, detail, at_ms: now_ms, attempts: attempts.saturating_add(1) });
-                                break;
-                            }
-                            Err(TryRecvError::Empty) => break,
-                            Err(TryRecvError::Disconnected) => {
-                                next = Some(BankLoad::Failed { reason: SilenceReason::CorruptData, detail: format!("{}: the bank loader stopped", key.packages.display()), at_ms: now_ms, attempts: attempts.saturating_add(1) });
-                                break;
-                            }
-                        }
-                    }
-                    next
-                }
-                BankLoad::Failed { at_ms, attempts, .. } => {
-                    // One outstanding probe; retried after 100, 300 and
-                    // 1,000 ms, then left for a new `LoadBanks`.
-                    let delay = usize::try_from(*attempts).ok().and_then(|a| a.checked_sub(1)).and_then(|i| BANK_RETRY_MS.get(i)).copied();
-                    delay.filter(|d| now_ms >= at_ms.saturating_add(*d)).map(|_| start_load(key, synchronous, *attempts, now_ms))
-                }
-                // Worlds keep `current` until the reload is whole: its
-                // partial graphs are not applied.
-                BankLoad::Reloading { rx, current } => loop {
-                    match rx.try_recv() {
-                        Ok(LoadMessage::Partial(_)) => {}
-                        Ok(LoadMessage::Done(Ok(graph))) => break Some(BankLoad::Ready(graph)),
-                        // The remounted packages no longer load: the set
-                        // fails like a first load would (its retries follow).
-                        Ok(LoadMessage::Done(Err((reason, detail)))) => break Some(BankLoad::Failed { reason, detail, at_ms: now_ms, attempts: 1 }),
-                        Err(TryRecvError::Empty) => break None,
-                        Err(TryRecvError::Disconnected) => break Some(BankLoad::Ready(Arc::clone(current))),
-                    }
-                },
-                BankLoad::Ready(_) => None,
-            };
-            if let Some(next) = next {
-                *load = next;
-            }
+        let Self { media, now_ms, bank_sets, bank_versions, .. } = self;
+        for set in bank_sets.iter_mut().filter(|set| set.is_due(*now_ms)) {
+            set.ask(media.library(), bank_versions, *now_ms);
         }
-        let Self { worlds, media, feedback, log, now_ms, banks, .. } = self;
+        self.update_banks(frame);
+    }
+
+    /// Bring every world's runtime up to date with its banks.
+    fn update_banks(&mut self, frame: u64) {
+        let Self { worlds, media, feedback, log, now_ms, bank_sets, .. } = self;
         for (id, w) in worlds.iter_mut() {
-            let Some(key) = w.wwise.bank_key.clone() else { continue };
+            let Some(banks) = &w.wwise.banks else { continue };
+            let Some(set) = bank_sets.iter().find(|set| Arc::ptr_eq(&set.request, banks)) else { continue };
+            if w.wwise.banks_seen == set.version {
+                continue;
+            }
             let mut cx = Cx { media: &mut *media, feedback: &mut *feedback, log: &mut *log, world: *id, now_ms: *now_ms };
             let mut outs = Vec::new();
-            match banks.get(&key) {
-                Some(load @ (BankLoad::Ready(_) | BankLoad::Reloading { .. })) => {
-                    if let Some(graph) = load.graph()
-                        && w.wwise.runtime.graph().is_none_or(|current| !Arc::ptr_eq(current, graph))
-                    {
-                        w.wwise.runtime.set_graph(Arc::clone(graph), frame, &mut outs);
-                    }
-                }
-                Some(BankLoad::Loading { partial, .. }) => match partial {
-                    Some(graph) if w.wwise.runtime.graph().is_none_or(|current| !Arc::ptr_eq(current, graph)) => w.wwise.runtime.set_partial_graph(Arc::clone(graph), frame, &mut outs),
-                    _ => w.wwise.runtime.banks_loading(),
-                },
-                // A world still on an older complete graph (a failed
-                // reload) keeps it; one waiting on this load (with or
-                // without some of its banks) fails its posts.
-                Some(BankLoad::Failed { reason, detail, .. }) if !w.wwise.runtime.banks_complete() => w.wwise.runtime.bank_failed(*reason, detail, &mut outs),
-                Some(BankLoad::Failed { .. }) | None => {}
-            }
+            w.wwise.use_banks(set, frame, &mut outs);
             w.apply_wwise(&mut cx, outs, frame);
         }
     }
@@ -4105,7 +4089,7 @@ impl AudioSession {
         for (i, &(_, id, serial)) in rank.iter().enumerate() {
             let over = i >= budget;
             let Some(w) = worlds.get_mut(&id) else { continue };
-            let retry = PhysicalPolicy::of(w.game).exhaustion == Exhaustion::Retry;
+            let retry = w.rules.physical.exhaustion == Exhaustion::Retry;
             let Some(r) = w.requests.get_mut(&serial) else { continue };
             r.ranked = true;
             if over && retry && !r.any_started && r.current.is_none() {
@@ -4135,7 +4119,7 @@ impl AudioSession {
     /// A bound source is released when its request ends. Returns the
     /// requests held this span.
     fn bind_physical(w: &mut World, cx: &mut Cx<'_>, frame: u64) -> Vec<u64> {
-        let policy = PhysicalPolicy::of(w.game);
+        let policy = w.rules.physical;
         let Some(pools) = policy.pools else { return Vec::new() };
         let mut used = [0usize; 4];
         for i in w.requests.values().filter(|r| !r.ended).filter_map(|r| r.physical) {
@@ -4180,7 +4164,7 @@ impl AudioSession {
                 // Paused: voices and room keep their phase (spec §4.3).
                 continue;
             }
-            let retry = PhysicalPolicy::of(w.game).exhaustion == Exhaustion::Retry;
+            let retry = w.rules.physical.exhaustion == Exhaustion::Retry;
             let mut cx = Cx { media: &mut *media, feedback: &mut *feedback, log: &mut *log, world: *id, now_ms: *now_ms };
             w.mix.begin_span(n);
             let held = w.sync_holds(&mut cx, start);
@@ -4237,6 +4221,7 @@ impl AudioSession {
         for w in self.worlds.values_mut() {
             w.mix.ensure(frames);
         }
+        self.rendered_ms = self.now_ms;
         let block_start = self.frame;
         let block_end = block_start + frames as u64;
         if self.next_control <= block_start {
@@ -4293,56 +4278,63 @@ impl AudioSession {
         *next_control = next_control.saturating_add(step * (1 + frame.saturating_sub(*next_control) / step));
     }
 
-    /// A kit, tag or package changed on disk (a remount): forget what was
-    /// decoded or failed from `source` (and `tag`, when named), disown reads
-    /// in flight, reopen every bank set, and try failed Wwise package loads
-    /// again. A terminal miss is retried only through this (research
-    /// `valhalla-package.md`: activations kept hitting the old negative
-    /// cache until a remount invalidated it). Requests still holding their
-    /// place on pending media read again on their next render; requests that
-    /// already ended stay ended (the world reposts what it still wants), and
-    /// a playing voice keeps its decoded clip until it retires
-    /// (`valhalla-dual-loss.md`: retire against the original binding).
-    pub fn invalidate_media(&mut self, source: &str, tag: Option<&str>) {
-        self.media.invalidate(source, tag);
-        let synchronous = self.media.is_synchronous();
-        let now_ms = self.now_ms;
-        for (key, load) in self.banks.iter_mut() {
-            if self.installed.contains(key) {
-                continue;
+    /// Bank files changed: voices that play from them end, their loops start
+    /// again from the new file. `files` are FMOD banks (or the `.info` beside
+    /// one) and Wwise packages; none named means any may have changed.
+    ///
+    /// - A classic loop goes on with the next piece of its queue; a one-shot
+    ///   ends `Cancelled`.
+    /// - A Wwise package is one library with the others of its folder: the
+    ///   posts in flight end `Cancelled` and the world posts its loops
+    ///   again; those wait for the banks like any post.
+    ///
+    /// Everything else plays on untouched. The files belong to the
+    /// [`MediaLibrary`], which sessions share: the host tells it first
+    /// ([`MediaLibrary::files_changed`]), so what is asked for here is read
+    /// from the new ones.
+    pub fn banks_changed(&mut self, files: &[PathBuf]) {
+        let changed = ChangedBanks(files);
+        let frame = self.frame;
+        let Self { worlds, media, feedback, log, now_ms, bank_sets, bank_versions, .. } = self;
+        let stale: BTreeMap<MediaId, PlannedMedia> = worlds
+            .values()
+            .flat_map(|w| &w.media)
+            .filter(|&(&id, planned)| changed.stale(&planned.media, &media.state(id)))
+            .map(|(&id, planned)| (id, planned.clone()))
+            .collect();
+        for (id, w) in worlds.iter_mut() {
+            let mut cx = Cx { media: &mut *media, feedback: &mut *feedback, log: &mut *log, world: *id, now_ms: *now_ms };
+            let mut cut = false;
+            for r in w.requests.values_mut() {
+                cut |= r.leave_banks(&mut cx, changed, &stale, frame);
             }
-            match load {
-                BankLoad::Failed { .. } => *load = start_load(key, synchronous, 0, now_ms),
-                // A loaded set is reopened too on a remount (no tag named)
-                // or when the named tag is its scenario or one of its
-                // sounds (valhalla-dual-loss.md #1); worlds keep the
-                // current graph until the new one lands. Another tag's edit
-                // leaves the packages alone.
-                BankLoad::Ready(current) if tag.is_none_or(|t| key.names_tag(t)) => {
-                    let current = Arc::clone(current);
-                    *load = match start_load(key, synchronous, 0, now_ms) {
-                        BankLoad::Loading { rx, .. } => BankLoad::Reloading { rx, current },
-                        done => done,
-                    };
+            w.collect_ended();
+            let packages_changed = w.wwise.banks.as_ref().is_some_and(|banks| bank_sets.iter().any(|set| Arc::ptr_eq(&set.request, banks) && set.is_in(changed)));
+            if packages_changed {
+                // A post Wwise has not accepted yet waits on for the banks.
+                let playing: Vec<u64> = w.wwise.posts.iter().filter(|(_, post)| post.accepted).map(|(&serial, _)| serial).collect();
+                cut |= !playing.is_empty();
+                let mut outs = Vec::new();
+                for serial in playing {
+                    w.wwise.runtime.stop_playing(RequestId { world: *id, serial }, 0.0, frame, &mut outs);
                 }
-                BankLoad::Ready(_) | BankLoad::Loading { .. } | BankLoad::Reloading { .. } => {}
+                w.apply_wwise(&mut cx, outs, frame);
+                w.collect_wwise(&mut cx, frame);
+                w.wwise.runtime.unload_banks();
+            }
+            if cut {
+                cx.note(frame, None, "bank files changed: what played from them ended", None);
             }
         }
-        for id in self.worlds.keys() {
-            self.log.push(DecisionEvent { frame: self.frame, world: *id, request: None, decision: "media invalidated: terminal misses are retried", reason: None });
+        let ids: Vec<MediaId> = stale.keys().copied().collect();
+        media.forget(&ids);
+        for planned in stale.into_values() {
+            media.register(planned);
         }
-    }
-
-    /// A localized FMOD bank of `source` changed (the user switched the
-    /// language): forget only the clips decoded from that bank and the reads
-    /// of it in flight (`MediaService::invalidate_language_bank`); `sfx.fsb`
-    /// and every other source keep theirs. Playing voices keep their decoded
-    /// clips; the world reposts what it still wants.
-    pub fn invalidate_language_bank(&mut self, source: &str, language: &str) {
-        self.media.invalidate_language_bank(source, language);
-        for id in self.worlds.keys() {
-            self.log.push(DecisionEvent { frame: self.frame, world: *id, request: None, decision: "language bank invalidated", reason: None });
+        for set in bank_sets.iter_mut().filter(|set| set.is_in(changed)) {
+            set.start_over(media.library(), bank_versions, *now_ms);
         }
+        self.update_banks(frame);
     }
 
     /// Move the feedback gathered so far to `out`, in order.
@@ -4378,7 +4370,7 @@ impl AudioSession {
                     seq: v.seq,
                     kind: v.kind.label(),
                     media: v.media,
-                    media_label: v.clip().label.clone(),
+                    media_label: w.media.get(&v.media).map_or_else(|| v.media.to_string(), |planned| planned.media.label(None)),
                     source_position: v.source_position(),
                     source_frames: v.clip().frames,
                     started_frame: v.first_frame,
@@ -4415,7 +4407,7 @@ impl AudioSession {
             requests,
             events,
             media: self.media.stats(),
-            dsp: dsp_coverage_with_inserts(w.mix.reverb.room.is_some(), w.wwise.bank_key.is_some(), w.mix.inserts.coverage()),
+            dsp: dsp_coverage_with_inserts(w.mix.reverb.room.is_some(), w.wwise.banks.is_some(), w.mix.inserts.coverage()),
             time: TimeSnapshot { anchor_frame: w.map.anchor_frame(), anchor_tick: w.map.anchor_tick().0, anchors: w.map.anchors, slips: w.map.slips, late_ops: w.late_ops, expired: w.expired },
             runaway_resets: w.mix.reverb.runaway_resets,
             peak: w.mix.last_peak,
@@ -4435,17 +4427,67 @@ impl AudioSession {
     }
 }
 
+/// What the tests of this file and `session_wwise_tests.rs` hand a session.
+#[cfg(test)]
+mod test_ops {
+    use blam_sim::sound::sound_media::WemLocation;
+    use blam_tags::audio::wwise::hirc_records::HircObject;
+
+    use super::*;
+
+    pub(super) fn planned(media: &Arc<MediaRef>) -> PlannedMedia {
+        PlannedMedia { media: Arc::clone(media), localized: None }
+    }
+
+    pub(super) fn register(media: &Arc<MediaRef>) -> SoundOp {
+        SoundOp::RegisterMedia(planned(media))
+    }
+
+    pub(super) fn all_banks(packages: &Path, language: Option<&str>) -> Arc<BankRequest> {
+        Arc::new(BankRequest { packages: Arc::from(packages), language: language.map(Arc::from), scope: BankScope::All, packs: None })
+    }
+
+    pub(super) fn load_banks(packages: &Path) -> SoundOp {
+        SoundOp::LoadBanks(all_banks(packages, None))
+    }
+
+    /// The graph of one bank with `objects`; the files `streamed` lie beside
+    /// it.
+    pub(super) fn graph(packages: &Path, language: Option<&str>, objects: impl IntoIterator<Item = HircObject>, streamed: &[u32]) -> Arc<WwiseGraph> {
+        let mut graph = WwiseGraph::new(packages.to_path_buf(), language.map(str::to_owned));
+        for object in objects {
+            graph.insert(9, object);
+        }
+        for &file in streamed {
+            graph.add_streamed(file);
+        }
+        Arc::new(graph)
+    }
+
+    /// The id the runtime gives a file of the packages.
+    pub(super) fn wem_id(packages: &Path, language: Option<&str>, file: u32, location: WemLocation) -> MediaId {
+        wwise::wem_media(packages, language, file, None, location, false).id
+    }
+
+    /// A tone under the id of the streamed file `file`. Registered first, it
+    /// is what the runtime's voice plays.
+    pub(super) fn streamed_tone(packages: &Path, language: Option<&str>, file: u32, frames: u64) -> Arc<MediaRef> {
+        Arc::new(MediaRef { id: wem_id(packages, language, file, WemLocation::Streamed), ..MediaRef::synthetic("streamed tone", frames, 1, MIX_RATE, 220.0) })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use blam_sim::game::world_clock::{Discontinuity, StepEvent, StepEventKind, StepEvents, Tick, WorldClock};
+    use blam_sim::objects::object_placement::ObjectIndex;
     use blam_sim::sound::sound_commands::{FadeCurve, PieceChoice};
     use blam_sim::sound::sound_definitions::SoundEvents;
     use blam_sim::sound::sound_ids::{OwnerId, ProducerKind};
-    use blam_sim::sound::sound_media::MediaRef;
     use blam_sim::sound::sound_world::{SoundStep, SoundWorld};
 
+    use super::test_ops::{all_banks, graph, load_banks, planned, register, streamed_tone, wem_id};
     use super::*;
     use crate::MIX_CHANNELS;
 
@@ -4558,7 +4600,7 @@ mod tests {
         let a = rid(W1, 1);
         let behind = VoiceSpatial { spatialized: true, direction: [-1.0, 0.0, 0.0], ..VoiceSpatial::default() };
         let op = SoundOp::Start { request: a, role: role(W1, 1), at: TickTime::at(Tick(0)), voice: VoiceParams { persistent: true, spatial: behind, ..VoiceParams::default() }, generation: QueueGeneration(0), pieces: vec![piece(0, m.id, PieceKind::Loop)] };
-        assert!(s.submit(batch(W1, 1, 0, 1, vec![SoundOp::RegisterMedia(m), op])).is_ok());
+        assert!(s.submit(batch(W1, 1, 0, 1, vec![register(&m), op])).is_ok());
         let power = |s: &mut AudioSession, ch: usize, blocks: usize| {
             let mut out = vec![0.0f32; BLOCK_FRAMES * ch];
             let mut p = vec![0.0f64; ch];
@@ -4591,7 +4633,7 @@ mod tests {
         let mut s = session();
         assert_eq!(s.output_layout(), OutputLayout::Stereo);
         let a = rid(W1, 1);
-        assert!(s.submit(batch(W1, 1, 0, 1, vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop)], true)])).is_ok());
+        assert!(s.submit(batch(W1, 1, 0, 1, vec![register(&m), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop)], true)])).is_ok());
         let mut out = vec![0.0f32; BLOCK_FRAMES * 2];
         let mut equal = true;
         let mut heard = false;
@@ -4612,7 +4654,7 @@ mod tests {
         let mut s = session();
         let a = rid(W1, 1);
         let b = rid(W1, 2);
-        let ops = vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop)], true), start(b, role(W1, 2), 3, vec![piece(0, m.id, PieceKind::Loop)], true)];
+        let ops = vec![register(&m), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop)], true), start(b, role(W1, 2), 3, vec![piece(0, m.id, PieceKind::Loop)], true)];
         assert!(s.submit(batch(W1, 1, 0, 4, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 8, &mut fb);
@@ -4629,7 +4671,7 @@ mod tests {
         let m = media("loop", 1000);
         let mut s = session();
         let a = rid(W1, 1);
-        let ops = vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::In), piece(1, m.id, PieceKind::Loop)], true)];
+        let ops = vec![register(&m), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::In), piece(1, m.id, PieceKind::Loop)], true)];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 6, &mut fb);
@@ -4650,7 +4692,7 @@ mod tests {
         let out = media("out", 500);
         let mut s = session();
         let a = rid(W1, 1);
-        let ops = vec![SoundOp::RegisterMedia(m.clone()), SoundOp::RegisterMedia(out.clone()), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop), piece(1, m.id, PieceKind::Loop)], true)];
+        let ops = vec![register(&m), register(&out), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop), piece(1, m.id, PieceKind::Loop)], true)];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let ops = vec![
             SoundOp::Queue { request: a, generation: QueueGeneration(1), mode: QueueMode::AfterCurrent, pieces: vec![piece(2, out.id, PieceKind::Out)] },
@@ -4676,7 +4718,7 @@ mod tests {
         let m = media("one", 1000);
         let mut s = session();
         let a = rid(W1, 1);
-        let ops = vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Impulse)], false), SoundOp::Cancel { request: a, fade_ms: 50.0 }];
+        let ops = vec![register(&m), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Impulse)], false), SoundOp::Cancel { request: a, fade_ms: 50.0 }];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 4, &mut fb);
@@ -4691,11 +4733,11 @@ mod tests {
         let playing_media = media("playing and scheduled", 8192);
         let waiting_media = media("held recording", 1024);
         let mut s = session();
-        s.media_mut().register(waiting_media.clone());
+        s.media_mut().register(planned(&waiting_media));
         s.media_mut().hold_pending(waiting_media.id);
         let (playing, scheduled, waiting) = (rid(W1, 1), rid(W1, 2), rid(W1, 3));
         let ops = vec![
-            SoundOp::RegisterMedia(playing_media.clone()),
+            register(&playing_media),
             start(playing, role(W1, 1), 0, vec![piece(0, playing_media.id, PieceKind::Impulse)], false),
             start(waiting, role(W1, 1), 0, vec![piece(0, waiting_media.id, PieceKind::Impulse)], false),
             start(scheduled, role(W1, 1), 2, vec![piece(0, playing_media.id, PieceKind::Impulse)], false),
@@ -4745,7 +4787,7 @@ mod tests {
         let mut s = session();
         let (a, b, c) = (rid(W1, 1), rid(W1, 2), rid(W1, 3));
         let pieces = || vec![piece(0, m.id, PieceKind::Loop), piece(1, m.id, PieceKind::Loop)];
-        let ops = vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 7), 0, pieces(), true), start(b, role(W1, 7), 0, pieces(), true), start(c, role(W1, 8), 0, pieces(), true)];
+        let ops = vec![register(&m), start(a, role(W1, 7), 0, pieces(), true), start(b, role(W1, 7), 0, pieces(), true), start(c, role(W1, 8), 0, pieces(), true)];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 3, &mut fb);
@@ -4762,7 +4804,7 @@ mod tests {
         let m = media("loop", 3000);
         let mut s = session();
         let ids: Vec<RequestId> = (1..=4).map(|i| rid(W1, i)).collect();
-        let mut ops = vec![SoundOp::RegisterMedia(m.clone())];
+        let mut ops = vec![register(&m)];
         for (i, &r) in ids.iter().enumerate() {
             ops.push(start(r, role(W1, i as u32), 0, vec![piece(0, m.id, PieceKind::Loop), piece(1, m.id, PieceKind::Loop)], true));
         }
@@ -4786,7 +4828,6 @@ mod tests {
         }
         assert_eq!(ends(&fb, ids[3]), vec![SilenceReason::Retired]);
         assert_eq!(s.media().stats().pinned, 0);
-        assert_eq!(s.media().extra_unpins(), 0);
         // Every started piece was consumed exactly once.
         let starts = fb.iter().filter(|f| matches!(f, PlaybackFeedback::PieceStarted { .. })).count();
         let consumes = fb.iter().filter(|f| matches!(f, PlaybackFeedback::PieceConsumed { .. })).count();
@@ -4801,7 +4842,7 @@ mod tests {
         let (a, b) = (rid(W1, 1), rid(W1, 2));
         // The batch covers ticks 100..101; both starts are 30 ticks (500 ms)
         // before its start: late by more than 250 ms.
-        let ops = vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 70, vec![piece(0, m.id, PieceKind::Impulse)], false), start(b, role(W1, 2), 70, vec![piece(0, m.id, PieceKind::Loop)], true)];
+        let ops = vec![register(&m), start(a, role(W1, 1), 70, vec![piece(0, m.id, PieceKind::Impulse)], false), start(b, role(W1, 2), 70, vec![piece(0, m.id, PieceKind::Loop)], true)];
         assert!(s.submit(batch(W1, 1, 100, 101, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 2, &mut fb);
@@ -4815,7 +4856,7 @@ mod tests {
         let m = media("one", 100);
         let mut s = session();
         let (a, b) = (rid(W1, 1), rid(W1, 2));
-        assert!(s.submit(batch(W1, 1, 0, 1, vec![SoundOp::RegisterMedia(m.clone())])).is_ok());
+        assert!(s.submit(batch(W1, 1, 0, 1, vec![register(&m)])).is_ok());
         assert!(s.submit(batch(W1, 2, 1, 3, vec![start(a, role(W1, 1), 2, vec![piece(0, m.id, PieceKind::Impulse)], false)])).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 6, &mut fb);
@@ -4836,20 +4877,15 @@ mod tests {
     /// unknown event, a delayed Play cancelled by its playing id.
     #[test]
     fn wwise_posts_end_once_with_their_reason() {
-        use crate::wwise::WwiseGraph;
         use crate::wwise::test_graph::{event_object, play, sound_object};
 
         let packages = PathBuf::from("/nonexistent/blam-audio-test/sound/pc");
-        let mut graph = WwiseGraph::new(packages.clone(), None);
-        for o in [sound_object(100, 5, 0, &[]), play(50, 100, 0, 0), play(51, 100, 0, 500), event_object(1, &[50]), event_object(2, &[]), event_object(3, &[51])] {
-            graph.insert(9, o);
-        }
-        graph.add_streamed(5);
+        let objects = [sound_object(100, 5, 0, &[]), play(50, 100, 0, 0), play(51, 100, 0, 500), event_object(1, &[50]), event_object(2, &[]), event_object(3, &[51])];
         let mut s = session();
-        s.install_wwise_graph(packages.clone(), None, Arc::new(graph));
+        s.install_wwise_graph(packages.clone(), None, graph(&packages, None, objects, &[5]));
         let post = |request: RequestId, event_id: u32| SoundOp::PostEvent { request, role: role(W1, 1), at: TickTime::at(Tick(0)), event_id, event_name: String::new(), voice: VoiceParams { persistent: true, ..VoiceParams::default() }, external: None };
         let (a, b, c, d) = (rid(W1, 1), rid(W1, 2), rid(W1, 3), rid(W1, 4));
-        let ops = vec![SoundOp::LoadBanks { packages, language: None, scenario: None, sounds: Vec::new(), zone_set: None }, post(a, 1), post(b, 2), post(c, 99), post(d, 3)];
+        let ops = vec![load_banks(&packages), post(a, 1), post(b, 2), post(c, 99), post(d, 3)];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 4, &mut fb);
@@ -4875,52 +4911,67 @@ mod tests {
     }
 
     const WWISE_EFFECT_SOUND: &str = "sound\\test_voice";
+    const WWISE_EFFECT: &str = "fx\\test_voice";
+    const WWISE_EMITTER: ObjectIndex = ObjectIndex(0);
 
-    fn wwise_effect_world(tags_root: PathBuf, events: SoundEvents) -> SoundWorld {
+    /// One object whose effect plays one sound with `events`, out of
+    /// `packages`.
+    fn wwise_effect_world(packages: &Path, events: SoundEvents) -> SoundWorld {
         use blam_sim::sound::game_sound::EffectSound;
+        use blam_sim::sound::object_sounds::ObjectSounds;
         use blam_sim::sound::sound_definitions::SoundDefinition;
-        use blam_sim::sound::sound_scene::{OwnerLocator, PlannedOwner, SoundPlan};
+        use blam_sim::sound::sound_scene::{PlannedOwner, SoundPlan, SourceOwner};
+        use blam_tags::TagName;
 
-        let mut plan = SoundPlan::empty(GameId::Halo4);
-        plan.tags_root = tags_root;
         let mut sound = SoundDefinition::empty(WWISE_EFFECT_SOUND, GameId::Halo4);
         sound.events = events;
-        plan.effect_sounds.insert("fx\\test_voice".to_owned(), Arc::new(vec![EffectSound {
-            effect: "fx\\test_voice".to_owned(),
+        let mut effect = sound.source.clone();
+        effect.path = WWISE_EFFECT.to_owned();
+        let row = EffectSound {
+            effect: effect.clone(),
             event: 0,
             part: 0,
-            sound: sound.path.clone(),
+            sound: sound.source.clone(),
             looping: false,
             location: None,
             delay_s: (0.0, 0.0),
-            via: Vec::new(),
+            via: Arc::from([]),
             world_space: true,
             type_scales: [false; 2],
-        }]));
-        plan.insert_sound(Arc::new(sound));
-        plan.owners.push(PlannedOwner {
-            locator: OwnerLocator::Standalone { path: "objects\\test_emitter".to_owned() },
-            definition: None,
+        };
+        let mut plan = SoundPlan::empty(GameId::Halo4);
+        plan.banks = Some(all_banks(packages, None));
+        plan.effect_sounds.insert(TagName::new(WWISE_EFFECT), Arc::from([row]));
+        plan.sounds.insert(TagName::new(WWISE_EFFECT_SOUND), Arc::new(sound));
+        plan.owners.push(Arc::new(PlannedOwner {
+            owner: SourceOwner::Object(WWISE_EMITTER),
+            origin: None,
             kind: None,
-            name: None,
-            level_object: None,
-            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
-            attachments: Vec::new(),
-            sound_scenery: None,
-            animation_graph: None,
-            effects: Vec::new(),
-            device: None,
-            markers: Vec::new(),
-            node_zero: None,
-            markers_known: false,
-            parent_marker: None,
-            model: None,
-            variant: None,
-            material_effects: None,
-            top_level_for_aoe_damage: false,
+            definition: None,
+            parent: None,
             held: None,
-        });
+            name: None,
+            variant: None,
+            model: None,
+            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            markers: Vec::new(),
+            functions: Vec::new(),
+            attachments: Vec::new(),
+            sounds: Arc::new(ObjectSounds::default()),
+            rtpcs: Vec::new(),
+            sweeteners: Vec::new(),
+            sound_scenery: None,
+            effects: vec![effect],
+        }));
         SoundWorld::new(W1, Arc::new(plan))
+    }
+
+    /// The plan of `world` in another language.
+    fn in_language(world: &SoundWorld, packages: &Path, language: &str) -> Arc<blam_sim::sound::sound_scene::SoundPlan> {
+        let mut plan = world.plan().as_ref().clone();
+        plan.settings.language = Some(language.to_owned());
+        plan.banks = Some(all_banks(packages, Some(language)));
+        Arc::new(plan)
     }
 
     fn step_wwise_effect(world: &mut SoundWorld, clock: &mut WorldClock, fire: bool) -> SoundBatch {
@@ -4928,22 +4979,24 @@ mod tests {
         let mut events = StepEvents::default();
         if fire {
             events.push(StepEvent {
-                owner: 0,
-                child: Vec::new(),
+                owner: Some(WWISE_EMITTER),
                 at: TickTime::at(step.from),
-                kind: StepEventKind::EffectEventEntered { effect: "fx\\test_voice".to_owned(), event: 0, instance: 0 },
+                kind: StepEventKind::EffectEventEntered { effect: WWISE_EFFECT.to_owned(), event: 0, instance: 0 },
             });
         }
+        let plan = world.plan().id;
         world.advance(&SoundStep {
+            plan,
             step,
             listener: ListenerState::default(),
             listener_teleported: false,
             listener_cluster: Default::default(),
             owners: &[],
-            removed: &[],
+            absent: &[],
             skipped: &[],
             events: &events,
-            weather: None,
+            colliders: None,
+            rain: 0.0,
             raining: None,
             underwater: None,
         })
@@ -4953,39 +5006,25 @@ mod tests {
     /// their recordings until they end (retirement.md §1, streaming.md §5).
     #[test]
     fn wwise_scene_language_switch_keeps_the_old_voice_and_posts_on_the_new_graph() {
-        use blam_sim::sound::sound_media::{WemLocation, wwise_package_dir, wwise_short_id};
+        use blam_sim::sound::sound_media::wwise_short_id;
         use crate::wwise::test_graph::{event_object, play, sound_object};
 
-        let root = PathBuf::from("/nonexistent/blam-audio-test/language/tags");
-        let packages = wwise_package_dir(&root);
+        let packages = PathBuf::from("/nonexistent/blam-audio-test/language/sound/pc");
         let event = "play_test_voice";
-        let mut world = wwise_effect_world(root, SoundEvents { event: Some(event.to_owned()), ..SoundEvents::default() });
+        let mut world = wwise_effect_world(&packages, SoundEvents { event: Some(event.to_owned()), ..SoundEvents::default() });
         let mut s = session();
         s.set_world_game(W1, GameId::Halo4);
         let mut install = world.install(TickTime::at(Tick(0)));
-        let mut recordings = Vec::new();
-        let (ready, loading) = std::sync::mpsc::channel();
-        let mut replacement = None;
-        for (language, file_id) in [(None, 5), (Some("german"), 6)] {
-            let mut graph = WwiseGraph::new(packages.clone(), language.map(str::to_owned));
-            graph.insert(7, event_object(wwise_short_id(event), &[50]));
-            graph.insert(7, play(50, 100, 0, 0));
-            graph.insert(7, sound_object(100, file_id, 0, &[]));
-            graph.add_streamed(file_id);
-            let key = wwise_bank_key(packages.clone(), language.map(str::to_owned), None, None, &[WWISE_EFFECT_SOUND.to_owned()]);
-            let graph = Arc::new(graph);
-            if language.is_some() {
-                replacement = Some((key, graph));
-            } else {
-                s.banks.insert(key, BankLoad::Ready(graph));
-            }
-            let media_id = wwise::wem_media(&packages, language, file_id, None, WemLocation::Streamed, false).id;
-            install.push(SoundOp::RegisterMedia(Arc::new(MediaRef {
-                id: media_id,
-                ..MediaRef::synthetic(language.unwrap_or("default"), 24_000, 1, MIX_RATE, 220.0)
-            })));
-            recordings.push(media_id);
-        }
+        let voice_of = |language: Option<&str>, file: u32| {
+            let objects = [event_object(wwise_short_id(event), &[50]), play(50, 100, 0, 0), sound_object(100, file, 0, &[])];
+            (graph(&packages, language, objects, &[file]), streamed_tone(&packages, language, file, 24_000))
+        };
+        let (default, first) = voice_of(None, 5);
+        let (german, second) = voice_of(Some("german"), 6);
+        s.install_wwise_graph(packages.clone(), None, default);
+        s.install_banks(packages.clone(), Some("german".to_owned()), BankSetState::Loading { partial: None, attempts: 0 });
+        install.push(register(&first));
+        install.push(register(&second));
         assert!(s.submit(install).is_ok());
         let mut clock = WorldClock::new(60.0);
         assert!(s.submit(step_wwise_effect(&mut world, &mut clock, true)).is_ok());
@@ -4995,11 +5034,8 @@ mod tests {
         let [old] = before.as_slice() else { panic!("expected the original post: {before:?}") };
         assert!(s.worlds[&W1].wwise.posts[&old.playing.serial].started);
 
-        let (key, graph) = replacement.expect("the German graph");
-        s.banks.insert(key, BankLoad::Loading { rx: loading, attempts: 0, partial: None });
-        let mut new_plan = world.plan().as_ref().clone();
-        new_plan.settings.language = Some("german".to_owned());
-        assert!(s.submit(world.reconcile(Arc::new(new_plan))).is_ok());
+        let new_plan = in_language(&world, &packages, "german");
+        assert!(s.submit(world.reconcile(new_plan)).is_ok());
         assert!(s.submit(step_wwise_effect(&mut world, &mut clock, true)).is_ok());
         render(&mut s, 4, &mut feedback);
         let wwise = &s.worlds[&W1].wwise;
@@ -5007,14 +5043,14 @@ mod tests {
         assert!(wwise.posts[&old.playing.serial].started);
         assert!(ends(&feedback, old.playing).is_empty());
 
-        assert!(ready.send(LoadMessage::Done(Ok(graph))).is_ok());
+        s.install_wwise_graph(packages, Some("german".to_owned()), german);
         render(&mut s, 4, &mut feedback);
         let after = s.wwise_reports(W1);
         let [old, new] = after.as_slice() else { panic!("expected one post in each language: {after:?}") };
         assert!(s.worlds[&W1].wwise.posts[&old.playing.serial].started);
         assert!(s.worlds[&W1].wwise.posts[&new.playing.serial].started);
-        assert_eq!(old.voices.iter().map(|&(_, _, id)| id).collect::<Vec<_>>(), recordings[..1]);
-        assert_eq!(new.voices.iter().map(|&(_, _, id)| id).collect::<Vec<_>>(), recordings[1..]);
+        assert_eq!(old.voices.iter().map(|&(_, _, id)| id).collect::<Vec<_>>(), [first.id]);
+        assert_eq!(new.voices.iter().map(|&(_, _, id)| id).collect::<Vec<_>>(), [second.id]);
         render(&mut s, 28, &mut feedback);
         for report in [old, new] {
             assert_eq!(ends(&feedback, report.playing), vec![SilenceReason::NaturalEnd]);
@@ -5027,22 +5063,16 @@ mod tests {
     /// including `Admitted` before Wwise knows whether the post can run.
     #[test]
     fn delayed_wwise_retries_use_session_post_results_before_falling_back() {
-        use blam_sim::sound::sound_media::{WemLocation, wwise_package_dir, wwise_short_id};
+        use blam_sim::sound::sound_media::wwise_short_id;
         use crate::wwise::test_graph::{event_object, play, sound_object};
 
         const PRIMARY: &str = "play_test_primary";
         const FALLBACK: &str = "play_test_fallback";
-        let root = PathBuf::from("/nonexistent/blam-audio-test/delayed/tags");
-        let packages = wwise_package_dir(&root);
-        let bank_key = wwise_bank_key(packages.clone(), None, None, None, &[WWISE_EFFECT_SOUND.to_owned()]);
-        let mut graph = WwiseGraph::new(packages.clone(), None);
-        graph.insert(7, event_object(wwise_short_id(FALLBACK), &[50]));
-        graph.insert(7, play(50, 100, 0, 0));
-        graph.insert(7, sound_object(100, 5, 0, &[]));
-        graph.add_streamed(5);
+        let packages = PathBuf::from("/nonexistent/blam-audio-test/delayed/sound/pc");
+        let objects = || vec![event_object(wwise_short_id(FALLBACK), &[50]), play(50, 100, 0, 0), sound_object(100, 5, 0, &[])];
 
         for recovers in [false, true] {
-            let mut world = wwise_effect_world(root.clone(), SoundEvents {
+            let mut world = wwise_effect_world(&packages, SoundEvents {
                 event: Some(PRIMARY.to_owned()),
                 fallback_event: Some(FALLBACK.to_owned()),
                 delay_if_bank_missing: true,
@@ -5050,23 +5080,20 @@ mod tests {
             });
             let mut s = session();
             s.set_world_game(W1, GameId::Halo4);
-            s.banks.insert(bank_key.clone(), BankLoad::Ready(Arc::new(graph.clone())));
-            let media_id = wwise::wem_media(&packages, None, 5, None, WemLocation::Streamed, false).id;
+            s.install_wwise_graph(packages.clone(), None, graph(&packages, None, objects(), &[5]));
+            let recording = streamed_tone(&packages, None, 5, 2400);
             let mut install = world.install(TickTime::at(Tick(0)));
-            install.push(SoundOp::RegisterMedia(Arc::new(MediaRef {
-                id: media_id,
-                ..MediaRef::synthetic("fallback", 2400, 1, MIX_RATE, 220.0)
-            })));
+            install.push(register(&recording));
             assert!(s.submit(install).is_ok());
             let mut clock = WorldClock::new(60.0);
             let mut posts = Vec::new();
             let mut feedback = Vec::new();
             for update in 0..=70 {
                 if recovers && update == 10 {
-                    let mut replacement = graph.clone();
                     // A registered control-only event has no PCM to start.
-                    replacement.insert(7, event_object(wwise_short_id(PRIMARY), &[]));
-                    s.banks.insert(bank_key.clone(), BankLoad::Ready(Arc::new(replacement)));
+                    let mut replacement = objects();
+                    replacement.push(event_object(wwise_short_id(PRIMARY), &[]));
+                    s.install_wwise_graph(packages.clone(), None, graph(&packages, None, replacement, &[5]));
                 }
                 let batch = step_wwise_effect(&mut world, &mut clock, update == 0);
                 posts.extend(batch.ops.iter().filter_map(|op| match op {
@@ -5101,7 +5128,7 @@ mod tests {
             if recovers {
                 assert_eq!(ends(&feedback, last), vec![SilenceReason::EmptyEvent]);
             } else {
-                assert!(s.wwise_reports(W1).iter().any(|report| report.playing == last && report.voices.iter().any(|&(_, _, media)| media == media_id)));
+                assert!(s.wwise_reports(W1).iter().any(|report| report.playing == last && report.voices.iter().any(|&(_, _, media)| media == recording.id)));
                 assert_eq!(ends(&feedback, last), vec![SilenceReason::NaturalEnd]);
             }
         }
@@ -5110,7 +5137,7 @@ mod tests {
     #[test]
     fn delayed_wwise_expiry_arbitrates_before_late_feedback() {
         use crate::wwise::test_graph::{event_object, play, sound_object};
-        use blam_sim::sound::sound_media::{WemLocation, wwise_package_dir, wwise_short_id};
+        use blam_sim::sound::sound_media::wwise_short_id;
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Retry {
@@ -5130,14 +5157,12 @@ mod tests {
 
         let primary = "play_test_primary";
         let fallback = "play_test_fallback";
-        let root = PathBuf::from("/nonexistent/blam-audio-test/retry-expiry/tags");
-        let packages = wwise_package_dir(&root);
-        let key = |language| wwise_bank_key(packages.clone(), language, None, None, &[WWISE_EFFECT_SOUND.to_owned()]);
-        let language = Some("german".to_owned());
+        let packages = PathBuf::from("/nonexistent/blam-audio-test/retry-expiry/sound/pc");
+        let language = "german";
         let outcomes = [Retry::Waiting, Retry::WaitingWithoutFallback, Retry::AcceptedWithDelayedPlay, Retry::AcceptedAndEnded, Retry::Refused, Retry::Withdrawn];
         for outcome in outcomes {
             let mut world = wwise_effect_world(
-                root.clone(),
+                &packages,
                 SoundEvents {
                     event: Some(primary.to_owned()),
                     fallback_event: (outcome != Retry::WaitingWithoutFallback).then(|| fallback.to_owned()),
@@ -5147,30 +5172,24 @@ mod tests {
             );
             let mut session = AudioSession::new(SessionConfig { latency_frames: 0, ..SessionConfig::default() }, MediaService::deterministic());
             session.set_world_game(W1, GameId::Halo4);
-            session.banks.insert(key(None), BankLoad::Ready(Arc::new(WwiseGraph::new(packages.clone(), None))));
+            session.install_wwise_graph(packages.clone(), None, graph(&packages, None, [], &[]));
 
-            let mut graph = WwiseGraph::new(packages.clone(), language.clone());
-            let mut install = world.install(TickTime::at(Tick(0)));
-            for (target, file) in [(100, 5), (101, 6)] {
-                graph.insert(7, sound_object(target, file, 0, &[]));
-                graph.add_streamed(file);
-                let media_id = wwise::wem_media(&packages, language.as_deref(), file, None, WemLocation::Streamed, false).id;
-                install.push(SoundOp::RegisterMedia(Arc::new(MediaRef { id: media_id, ..MediaRef::synthetic("retry expiry", 2400, 1, MIX_RATE, 220.0) })));
-            }
-            graph.insert(7, event_object(wwise_short_id(fallback), &[50]));
-            graph.insert(7, play(50, 100, 0, 0));
+            let mut objects = vec![sound_object(100, 5, 0, &[]), sound_object(101, 6, 0, &[]), event_object(wwise_short_id(fallback), &[50]), play(50, 100, 0, 0)];
             match outcome {
-                Retry::AcceptedAndEnded => graph.insert(7, event_object(wwise_short_id(primary), &[])),
+                Retry::AcceptedAndEnded => objects.push(event_object(wwise_short_id(primary), &[])),
                 Retry::Refused => {}
                 _ => {
-                    graph.insert(7, event_object(wwise_short_id(primary), &[51]));
+                    objects.push(event_object(wwise_short_id(primary), &[51]));
                     let delay = if outcome == Retry::AcceptedWithDelayedPlay { 300 } else { 0 };
-                    graph.insert(7, play(51, 101, 0, delay));
+                    objects.push(play(51, 101, 0, delay));
                 }
             }
-            let (ready, loading) = std::sync::mpsc::channel();
-            let mut graph = Some(Arc::new(graph));
-            session.banks.insert(key(language.clone()), BankLoad::Loading { rx: loading, attempts: 0, partial: None });
+            let mut install = world.install(TickTime::at(Tick(0)));
+            for file in [5, 6] {
+                install.push(register(&streamed_tone(&packages, Some(language), file, 2400)));
+            }
+            let mut replacement = Some(graph(&packages, Some(language), objects, &[5, 6]));
+            session.install_banks(packages.clone(), Some(language.to_owned()), BankSetState::Loading { partial: None, attempts: 0 });
             assert!(session.submit(install).is_ok());
 
             let mut clock = WorldClock::new(60.0);
@@ -5180,9 +5199,8 @@ mod tests {
             let mut delivered = 0;
             for update in 0..=60 {
                 if update == 50 {
-                    let mut new_plan = world.plan().as_ref().clone();
-                    new_plan.settings.language.clone_from(&language);
-                    assert!(session.submit(world.reconcile(Arc::new(new_plan))).is_ok());
+                    let new_plan = in_language(&world, &packages, language);
+                    assert!(session.submit(world.reconcile(new_plan)).is_ok());
                 }
                 if update == 55 && !matches!(outcome, Retry::Waiting | Retry::WaitingWithoutFallback) {
                     if outcome == Retry::Withdrawn {
@@ -5193,7 +5211,7 @@ mod tests {
                         cancel.push(SoundOp::Cancel { request: retry.playing, fade_ms: 0.0 });
                         assert!(session.submit(cancel).is_ok());
                     }
-                    ready.send(LoadMessage::Done(Ok(graph.take().unwrap()))).unwrap();
+                    session.install_wwise_graph(packages.clone(), Some(language.to_owned()), replacement.take().unwrap());
                 }
                 let batch = step_wwise_effect(&mut world, &mut clock, update == 0);
                 expiry = expiry.or_else(|| {
@@ -5219,9 +5237,9 @@ mod tests {
             let frame = session.worlds[&W1].map.map(at) as u64;
             assert!(admitted(&feedback, retry));
 
-            if let Some(graph) = graph {
+            if let Some(replacement) = replacement {
                 // Both events would now resolve. Only the fallback survives.
-                ready.send(LoadMessage::Done(Ok(graph))).unwrap();
+                session.install_wwise_graph(packages.clone(), Some(language.to_owned()), replacement);
             }
             if outcome == Retry::AcceptedWithDelayedPlay {
                 let post = &session.worlds[&W1].wwise.posts[&retry.serial];
@@ -5262,9 +5280,8 @@ mod tests {
     /// not a failed registration or reason to try the sound's fallback.
     #[test]
     fn a_registered_external_event_with_missing_wem_ends_without_fallback() {
-        use blam_sim::sound::sound_definitions::{ExternalVoiceVariant, external_voice_file_id};
+        use blam_sim::sound::sound_definitions::{EXTERNAL_VOICE_COOKIE, ExternalVoiceVariant, external_voice_file_id};
         use blam_sim::sound::sound_media::{WemLocation, wwise_package_dir, wwise_short_id};
-        use blam_sim::sound::sound_world::EXTERNAL_VOICE_COOKIE;
         use blam_tags::audio::wwise::hirc_records::{HircObject, StreamType};
         use crate::wwise::test_graph::{event_object, play, sound};
 
@@ -5291,21 +5308,16 @@ mod tests {
             delay_if_bank_missing: true,
             ..SoundEvents::default()
         };
-        let mut graph = WwiseGraph::new(packages.clone(), None);
         let mut voice = sound(100, EXTERNAL_VOICE_COOKIE, 0, &[]);
         voice.source.plugin_id = 0x0008_0001;
         voice.source.stream_type = StreamType::Embedded;
-        graph.insert(7, HircObject::Sound(voice));
-        graph.insert(7, play(50, 100, 0, 0));
-        graph.insert(7, event_object(wwise_short_id(PRIMARY), &[50]));
-        graph.insert(7, event_object(wwise_short_id(FALLBACK), &[]));
+        let objects = [HircObject::Sound(voice), play(50, 100, 0, 0), event_object(wwise_short_id(PRIMARY), &[50]), event_object(wwise_short_id(FALLBACK), &[])];
 
-        let mut world = wwise_effect_world(root, events);
+        let mut world = wwise_effect_world(&packages, events);
         let mut s = session();
         s.set_world_game(W1, GameId::Halo4);
-        let media_id = wwise::wem_media(&packages, None, file_id, None, WemLocation::External, false).id;
-        let bank_key = wwise_bank_key(packages, None, None, None, &[WWISE_EFFECT_SOUND.to_owned()]);
-        s.banks.insert(bank_key, BankLoad::Ready(Arc::new(graph)));
+        let media_id = wem_id(&packages, None, file_id, WemLocation::External);
+        s.install_wwise_graph(packages.clone(), None, graph(&packages, None, objects, &[]));
         assert!(s.submit(world.install(TickTime::at(Tick(0)))).is_ok());
         let mut clock = WorldClock::new(60.0);
         let batch = step_wwise_effect(&mut world, &mut clock, true);
@@ -5333,24 +5345,18 @@ mod tests {
 
     #[test]
     fn cancel_unstarted_drops_a_wwise_delayed_post_and_preserves_a_playing_post() {
-        use blam_sim::sound::sound_media::WemLocation;
         use crate::wwise::test_graph::{event_object, play, sound_object};
 
         let packages = PathBuf::from("/nonexistent/blam-audio-test/cancel-unstarted/sound/pc");
-        let mut graph = WwiseGraph::new(packages.clone(), None);
-        for object in [sound_object(100, 5, 0, &[]), play(50, 100, 0, 0), play(51, 100, 0, 300), event_object(1, &[50]), event_object(2, &[51])] {
-            graph.insert(9, object);
-        }
-        graph.add_streamed(5);
-        let id = wwise::wem_media(&packages, None, 5, None, WemLocation::Streamed, false).id;
-        let recording = Arc::new(MediaRef { id, ..MediaRef::synthetic("playing post", 4800, 1, MIX_RATE, 220.0) });
+        let objects = [sound_object(100, 5, 0, &[]), play(50, 100, 0, 0), play(51, 100, 0, 300), event_object(1, &[50]), event_object(2, &[51])];
+        let recording = streamed_tone(&packages, None, 5, 4800);
         let mut s = session();
-        s.install_wwise_graph(packages.clone(), None, Arc::new(graph));
+        s.install_wwise_graph(packages.clone(), None, graph(&packages, None, objects, &[5]));
         let (playing, delayed, scheduled) = (rid(W1, 1), rid(W1, 2), rid(W1, 3));
         let post = |request, tick, event_id| SoundOp::PostEvent { request, role: role(W1, 1), at: TickTime::at(Tick(tick)), event_id, event_name: String::new(), voice: VoiceParams::default(), external: None };
         let ops = vec![
-            SoundOp::RegisterMedia(recording),
-            SoundOp::LoadBanks { packages, language: None, scenario: None, sounds: Vec::new(), zone_set: None },
+            register(&recording),
+            load_banks(&packages),
             post(playing, 0, 1),
             post(delayed, 0, 2),
             post(scheduled, 2, 1),
@@ -5396,7 +5402,7 @@ mod tests {
             voice.priority = 5;
         }
         let sb = start(b, role(W1, 2), 0, vec![piece(0, m2.id, PieceKind::Impulse)], false);
-        assert!(s.submit(batch(W1, 1, 0, 1, vec![SoundOp::RegisterMedia(m1.clone()), SoundOp::RegisterMedia(m2.clone()), sa, sb])).is_ok());
+        assert!(s.submit(batch(W1, 1, 0, 1, vec![register(&m1), register(&m2), sa, sb])).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 3, &mut fb);
         let stages = |s: &AudioSession, r: RequestId| s.snapshot(W1).and_then(|snap| snap.requests.iter().find(|q| q.request == r).map(|q| q.stages));
@@ -5432,8 +5438,8 @@ mod tests {
     fn a_pending_request_takes_no_slot_until_ready() {
         let (ma, mb) = (media("incumbent", 96_000), media("challenger", 96_000));
         let mut s = AudioSession::new(SessionConfig { max_voices: 1, ..SessionConfig::default() }, MediaService::deterministic());
-        s.media_mut().register(ma.clone());
-        s.media_mut().register(mb.clone());
+        s.media_mut().register(planned(&ma));
+        s.media_mut().register(planned(&mb));
         s.media_mut().hold_pending(mb.id);
         let (a, b) = (rid(W1, 1), rid(W1, 2));
         let sa = start(a, role(W1, 1), 0, vec![piece(0, ma.id, PieceKind::Impulse)], false);
@@ -5466,7 +5472,7 @@ mod tests {
         let m = media("one", 4_000);
         let mut s = session();
         let a = rid(W1, 1);
-        assert!(s.submit(batch(W1, 1, 0, 1, vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Impulse)], false)])).is_ok());
+        assert!(s.submit(batch(W1, 1, 0, 1, vec![register(&m), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Impulse)], false)])).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 4, &mut fb);
         let sub = submitted(&fb, a, 0);
@@ -5475,8 +5481,8 @@ mod tests {
 
         let (ma, mb) = (media("track a", 48_000), media("track b", 48_000));
         let mut s = session();
-        s.media_mut().register(ma.clone());
-        s.media_mut().register(mb.clone());
+        s.media_mut().register(planned(&ma));
+        s.media_mut().register(planned(&mb));
         s.media_mut().hold_pending(mb.id);
         let (a, b) = (rid(W1, 1), rid(W1, 2));
         let ops = vec![sync_start(a, role(W1, 1), vec![piece(0, ma.id, PieceKind::Loop)], 7), sync_start(b, role(W1, 1), vec![piece(0, mb.id, PieceKind::Loop)], 7)];
@@ -5501,7 +5507,7 @@ mod tests {
         let m = media("mono", 48_000);
         let mut s = session();
         s.set_world_game(W1, GameId::Halo3);
-        let mut ops = vec![SoundOp::RegisterMedia(m.clone())];
+        let mut ops = vec![register(&m)];
         for i in 1..=45u64 {
             ops.push(start(rid(W1, i), role(W1, i as u32), 0, vec![piece(0, m.id, PieceKind::Impulse)], true));
         }
@@ -5529,7 +5535,7 @@ mod tests {
                 s.set_world_game(W1, g);
             }
             let a = rid(W1, 1);
-            assert!(s.submit(batch(W1, 1, 0, 1, vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Impulse)], true)])).is_ok());
+            assert!(s.submit(batch(W1, 1, 0, 1, vec![register(&m), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Impulse)], true)])).is_ok());
             let mut fb = Vec::new();
             render(&mut s, 4, &mut fb);
             assert!(started(&fb, a, 0).is_some());
@@ -5553,7 +5559,7 @@ mod tests {
         let m = media("mono", 48_000);
         let mut s = session();
         s.set_world_game(W1, GameId::Halo3);
-        let mut ops = vec![SoundOp::RegisterMedia(m.clone())];
+        let mut ops = vec![register(&m)];
         for i in 1..=44u64 {
             ops.push(start(rid(W1, i), role(W1, i as u32), 0, vec![piece(0, m.id, PieceKind::Impulse)], true));
         }
@@ -5576,7 +5582,7 @@ mod tests {
         let m = media("mono", 48_000);
         let mut s = AudioSession::new(SessionConfig { event_log: 8_192, ..SessionConfig::default() }, MediaService::deterministic());
         s.set_world_game(W1, GameId::Halo2);
-        let mut ops = vec![SoundOp::RegisterMedia(m.clone())];
+        let mut ops = vec![register(&m)];
         let n = H2_SOUND_SOURCES as u64 + 1;
         for i in 1..=n {
             ops.push(start(rid(W1, i), role(W1, i as u32), 0, vec![piece(0, m.id, PieceKind::Impulse)], true));
@@ -5594,8 +5600,8 @@ mod tests {
         assert_eq!(refused, vec![n]);
         let limited = (1..=n).filter(|&i| ends(&fb, rid(W1, i)).contains(&SilenceReason::GameLimit)).count() as u64;
         assert_eq!(limited, n - H2_PLATFORM_SOURCES[0] as u64);
-        assert_eq!(PhysicalPolicy::of(Some(GameId::Halo2)).sources, Some(384));
-        assert_eq!(PhysicalPolicy::of(Some(GameId::Halo3)).sources, None);
+        assert_eq!(AudioRules::of(Some(GameId::Halo2)).physical.sources, Some(384));
+        assert_eq!(AudioRules::of(Some(GameId::Halo3)).physical.sources, None);
     }
 
     /// Halo 2's Miles sources (`0x48EE30`): 128 mono, 100 stereo and 28
@@ -5609,7 +5615,7 @@ mod tests {
         let quad = Arc::new(MediaRef::synthetic("quad", 48_000, 4, MIX_RATE, 440.0));
         let mut s = session();
         s.set_world_game(W1, GameId::Halo2);
-        let mut ops = vec![SoundOp::RegisterMedia(mono.clone()), SoundOp::RegisterMedia(stereo.clone()), SoundOp::RegisterMedia(quad.clone())];
+        let mut ops = vec![register(&mono), register(&stereo), register(&quad)];
         let mut serial = 0u64;
         let mut last = Vec::new();
         for (m, cap) in [(&mono, H2_PLATFORM_SOURCES[0]), (&stereo, H2_PLATFORM_SOURCES[1]), (&quad, H2_PLATFORM_SOURCES[2])] {
@@ -5625,7 +5631,7 @@ mod tests {
         let limited: Vec<u64> = (1..=serial).filter(|&i| ends(&fb, rid(W1, i)) == vec![SilenceReason::GameLimit]).collect();
         assert_eq!(limited, last);
         assert_eq!(last, vec![129, 230, 259]);
-        assert_eq!(PhysicalPolicy::of(Some(GameId::Halo2)).pools, Some([128, 100, 28, usize::MAX]));
+        assert_eq!(AudioRules::of(Some(GameId::Halo2)).physical.pools, Some([128, 100, 28, usize::MAX]));
         assert_eq!(PhysicalPolicy::pool_index(6).and_then(|i| H2_PLATFORM_SOURCES.get(i)), Some(&usize::MAX));
     }
 
@@ -5639,8 +5645,8 @@ mod tests {
         s.set_world_game(W1, GameId::Halo3Odst);
         let (a, b) = (rid(W1, 1), rid(W1, 2));
         let ops = vec![
-            SoundOp::RegisterMedia(ma.clone()),
-            SoundOp::RegisterMedia(mb.clone()),
+            register(&ma),
+            register(&mb),
             start(a, role(W1, 1), 0, vec![piece(0, ma.id, PieceKind::Impulse)], true),
             start(b, role(W1, 2), 0, vec![piece(0, mb.id, PieceKind::Impulse)], true),
         ];
@@ -5668,24 +5674,19 @@ mod tests {
     /// the complete set runs the rest.
     #[test]
     fn load_banks_retires_the_old_set_and_uses_banks_as_they_register() {
-        use crate::wwise::WwiseGraph;
         use crate::wwise::test_graph::event_object;
 
         let (old, new) = (PathBuf::from("/nonexistent/blam-audio-test/a/sound/pc"), PathBuf::from("/nonexistent/blam-audio-test/b/sound/pc"));
-        let mut a = WwiseGraph::new(old.clone(), None);
-        a.insert(9, event_object(1, &[]));
         let mut s = session();
-        s.install_wwise_graph(old.clone(), None, Arc::new(a));
+        s.install_wwise_graph(old.clone(), None, graph(&old, None, [event_object(1, &[])], &[]));
         let post = |request: RequestId, event_id: u32| SoundOp::PostEvent { request, role: role(W1, 1), at: TickTime::at(Tick(0)), event_id, event_name: String::new(), voice: VoiceParams { persistent: true, ..VoiceParams::default() }, external: None };
-        let load = |packages: PathBuf| SoundOp::LoadBanks { packages, language: None, scenario: None, sounds: Vec::new(), zone_set: None };
-        assert!(s.submit(batch(W1, 1, 0, 1, vec![load(old), post(rid(W1, 1), 1)])).is_ok());
+        assert!(s.submit(batch(W1, 1, 0, 1, vec![load_banks(&old), post(rid(W1, 1), 1)])).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 4, &mut fb);
         assert_eq!(ends(&fb, rid(W1, 1)), vec![SilenceReason::EmptyEvent]);
-        // The new set is loading on its thread.
-        let (tx, rx) = std::sync::mpsc::channel();
-        s.banks.insert(wwise_bank_key(new.clone(), None, None, None, &[]), BankLoad::Loading { rx, attempts: 0, partial: None });
-        assert!(s.submit(batch(W1, 2, 1, 2, vec![load(new.clone()), post(rid(W1, 2), 2), post(rid(W1, 3), 3)])).is_ok());
+        // The new banks are still being read.
+        s.install_banks(new.clone(), None, BankSetState::Loading { partial: None, attempts: 0 });
+        assert!(s.submit(batch(W1, 2, 1, 2, vec![load_banks(&new), post(rid(W1, 2), 2), post(rid(W1, 3), 3)])).is_ok());
         render(&mut s, 4, &mut fb);
         {
             let rt = &s.worlds.get(&W1).expect("world").wwise.runtime;
@@ -5694,18 +5695,14 @@ mod tests {
         }
         assert!(ends(&fb, rid(W1, 2)).is_empty());
         // Event 2's bank registers first: its post runs; event 3's waits.
-        let mut first = WwiseGraph::new(new, None);
-        first.insert(10, event_object(2, &[]));
-        first.pending = vec![11];
-        let mut whole = first.clone();
-        whole.insert(11, event_object(3, &[]));
-        whole.pending.clear();
-        assert!(tx.send(LoadMessage::Partial(Arc::new(first))).is_ok());
+        let first = graph(&new, None, [event_object(2, &[])], &[]);
+        let whole = graph(&new, None, [event_object(2, &[]), event_object(3, &[])], &[]);
+        s.install_banks(new.clone(), None, BankSetState::Loading { partial: Some(first), attempts: 0 });
         render(&mut s, 2, &mut fb);
         assert_eq!(ends(&fb, rid(W1, 2)), vec![SilenceReason::EmptyEvent]);
         assert!(ends(&fb, rid(W1, 3)).is_empty(), "an unindexed event waits for its bank");
         assert!(!s.worlds.get(&W1).expect("world").wwise.runtime.banks_complete());
-        assert!(tx.send(LoadMessage::Done(Ok(Arc::new(whole)))).is_ok());
+        s.install_wwise_graph(new, None, whole);
         render(&mut s, 2, &mut fb);
         assert_eq!(ends(&fb, rid(W1, 3)), vec![SilenceReason::EmptyEvent]);
         assert!(s.worlds.get(&W1).expect("world").wwise.runtime.banks_complete());
@@ -5716,22 +5713,18 @@ mod tests {
     /// failure, never running them on the old banks.
     #[test]
     fn load_banks_to_a_failed_set_does_not_post_on_the_old_one() {
-        use crate::wwise::WwiseGraph;
         use crate::wwise::test_graph::event_object;
 
         let (old, new) = (PathBuf::from("/nonexistent/blam-audio-test/c/sound/pc"), PathBuf::from("/nonexistent/blam-audio-test/d/sound/pc"));
-        let mut a = WwiseGraph::new(old.clone(), None);
-        a.insert(9, event_object(1, &[]));
         let mut s = session();
-        s.install_wwise_graph(old.clone(), None, Arc::new(a));
+        s.install_wwise_graph(old.clone(), None, graph(&old, None, [event_object(1, &[])], &[]));
         let post = |request: RequestId| SoundOp::PostEvent { request, role: role(W1, 1), at: TickTime::at(Tick(0)), event_id: 1, event_name: String::new(), voice: VoiceParams { persistent: true, ..VoiceParams::default() }, external: None };
-        let load = |packages: PathBuf| SoundOp::LoadBanks { packages, language: None, scenario: None, sounds: Vec::new(), zone_set: None };
-        assert!(s.submit(batch(W1, 1, 0, 1, vec![load(old), post(rid(W1, 1))])).is_ok());
+        assert!(s.submit(batch(W1, 1, 0, 1, vec![load_banks(&old), post(rid(W1, 1))])).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 4, &mut fb);
         assert_eq!(ends(&fb, rid(W1, 1)), vec![SilenceReason::EmptyEvent]);
-        // The new packages do not exist: the synchronous load fails.
-        assert!(s.submit(batch(W1, 2, 1, 2, vec![load(new), post(rid(W1, 2))])).is_ok());
+        // The new packages do not exist: a library that reads at once fails.
+        assert!(s.submit(batch(W1, 2, 1, 2, vec![load_banks(&new), post(rid(W1, 2))])).is_ok());
         render(&mut s, 4, &mut fb);
         assert_eq!(ends(&fb, rid(W1, 2)), vec![SilenceReason::BankUnavailable]);
         assert!(s.worlds.get(&W1).expect("world").wwise.runtime.graph().is_none());
@@ -5744,10 +5737,8 @@ mod tests {
     /// its end (wwise-runtime.md §2, `0x1414112D0`).
     #[test]
     fn a_crossfade_child_continues_from_the_reported_duration() {
-        use blam_sim::sound::sound_media::WemLocation;
         use blam_tags::audio::wwise::hirc_records::{HircObject, PlayMode, TransitionMode};
 
-        use crate::wwise::WwiseGraph;
         use crate::wwise::test_graph::{event_object, play, random_container, sound_object};
 
         let packages = PathBuf::from("/nonexistent/blam-audio-test/e/sound/pc");
@@ -5757,21 +5748,12 @@ mod tests {
         c.transition_mode = TransitionMode::CrossFadeAmplitude;
         c.transition_time_ms = 1000.0;
         c.loop_count = 1;
-        let mut g = WwiseGraph::new(packages.clone(), None);
-        for o in [HircObject::RandomSequence(c), sound_object(101, 1, 400, &[]), sound_object(102, 2, 400, &[]), play(10, 400, 0, 0), event_object(1, &[10])] {
-            g.insert(7, o);
-        }
-        g.add_streamed(1);
-        g.add_streamed(2);
+        let objects = [HircObject::RandomSequence(c), sound_object(101, 1, 400, &[]), sound_object(102, 2, 400, &[]), play(10, 400, 0, 0), event_object(1, &[10])];
         let mut s = session();
-        s.install_wwise_graph(packages.clone(), None, Arc::new(g));
-        // The children's recordings, decodable: 2 s each, under the ids the
-        // runtime gives them (registered first, so they win).
-        let mut ops = vec![SoundOp::LoadBanks { packages: packages.clone(), language: None, scenario: None, sounds: Vec::new(), zone_set: None }];
-        for (source, label) in [(1u32, "child one"), (2, "child two")] {
-            let id = wwise::wem_media(&packages, None, source, None, WemLocation::Streamed, false).id;
-            ops.insert(0, SoundOp::RegisterMedia(Arc::new(MediaRef { id, ..MediaRef::synthetic(label, 96_000, 1, MIX_RATE, 220.0) })));
-        }
+        s.install_wwise_graph(packages.clone(), None, graph(&packages, None, objects, &[1, 2]));
+        // The children's recordings, 2 s each.
+        let mut ops: Vec<SoundOp> = [1, 2].map(|file| register(&streamed_tone(&packages, None, file, 96_000))).into();
+        ops.push(load_banks(&packages));
         ops.push(SoundOp::PostEvent { request: rid(W1, 1), role: role(W1, 1), at: TickTime::at(Tick(0)), event_id: 1, event_name: String::new(), voice: VoiceParams { persistent: true, ..VoiceParams::default() }, external: None });
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let nodes = |s: &AudioSession| s.wwise_reports(W1).iter().flat_map(|r| r.voices.iter().map(|v| v.1)).collect::<Vec<u32>>();
@@ -5806,7 +5788,7 @@ mod tests {
         let m = media("one", 1000);
         let mut s = session();
         let a = rid(W1, 1);
-        assert!(s.submit(batch(W1, 1, 0, 1, vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 30, vec![piece(0, m.id, PieceKind::Impulse)], false)])).is_ok());
+        assert!(s.submit(batch(W1, 1, 0, 1, vec![register(&m), start(a, role(W1, 1), 30, vec![piece(0, m.id, PieceKind::Impulse)], false)])).is_ok());
         assert!(s.submit(batch(W1, 2, 1, 2, vec![SoundOp::Cancel { request: a, fade_ms: 0.0 }])).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 40, &mut fb);
@@ -5823,7 +5805,7 @@ mod tests {
         let m = media("one", 1000);
         let mut s = session();
         let (a, b) = (rid(W1, 1), rid(W1, 2));
-        let ops = vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 7), 30, vec![piece(0, m.id, PieceKind::Impulse)], false), start(b, role(W1, 8), 30, vec![piece(0, m.id, PieceKind::Impulse)], false)];
+        let ops = vec![register(&m), start(a, role(W1, 7), 30, vec![piece(0, m.id, PieceKind::Impulse)], false), start(b, role(W1, 8), 30, vec![piece(0, m.id, PieceKind::Impulse)], false)];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         assert!(s.submit(batch(W1, 2, 1, 2, vec![SoundOp::StopOwner { owner: owner(W1, 7), fade_ms: 0.0 }])).is_ok());
         let mut fb = Vec::new();
@@ -5841,7 +5823,7 @@ mod tests {
         let m = media("one", 1000);
         let mut s = session();
         let (a, b) = (rid(W1, 1), rid(W1, 2));
-        let ops = vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 30, vec![piece(0, m.id, PieceKind::Impulse)], false), start(b, role(W1, 2), 30, vec![piece(0, m.id, PieceKind::Loop)], true)];
+        let ops = vec![register(&m), start(a, role(W1, 1), 30, vec![piece(0, m.id, PieceKind::Impulse)], false), start(b, role(W1, 2), 30, vec![piece(0, m.id, PieceKind::Loop)], true)];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let mut seek = batch(W1, 2, 0, 1, Vec::new());
         seek.discontinuity = Some(Discontinuity::Seek);
@@ -5860,7 +5842,7 @@ mod tests {
     fn pending_one_shot_lateness_counts_from_its_scheduled_frame() {
         let m = media("one", 1000);
         let mut s = session();
-        s.media_mut().register(m.clone());
+        s.media_mut().register(planned(&m));
         s.media_mut().hold_pending(m.id);
         let a = rid(W1, 1);
         assert!(s.submit(batch(W1, 1, 10, 11, vec![start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Impulse)], false)])).is_ok());
@@ -5883,7 +5865,7 @@ mod tests {
     fn an_unbounded_one_shot_waits_for_its_media() {
         let m = media("one", 1000);
         let mut s = session();
-        s.media_mut().register(m.clone());
+        s.media_mut().register(planned(&m));
         s.media_mut().hold_pending(m.id);
         let a = rid(W1, 1);
         let mut op = start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Impulse)], false);
@@ -5905,7 +5887,7 @@ mod tests {
     fn a_stalled_stream_times_out() {
         let m = media("loop", 1000);
         let mut s = session();
-        s.media_mut().register(m.clone());
+        s.media_mut().register(planned(&m));
         s.media_mut().hold_pending(m.id);
         let a = rid(W1, 1);
         assert!(s.submit(batch(W1, 1, 0, 1, vec![start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop)], true)])).is_ok());
@@ -5924,7 +5906,7 @@ mod tests {
         let m = Arc::new(MediaRef::synthetic("loop44", 1000, 1, 44_100, 440.0));
         let mut s = session();
         let a = rid(W1, 1);
-        let ops = vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop), piece(1, m.id, PieceKind::Loop)], true)];
+        let ops = vec![register(&m), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop), piece(1, m.id, PieceKind::Loop)], true)];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 6, &mut fb);
@@ -5943,7 +5925,7 @@ mod tests {
         for mode in [QueueMode::Append, QueueMode::AfterCurrent] {
             let mut s = session();
             let ops = vec![
-                SoundOp::RegisterMedia(m.clone()),
+                register(&m),
                 start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop), piece(1, m.id, PieceKind::Loop)], true),
             ];
             s.submit(batch(W1, 1, 0, 1, ops)).unwrap();
@@ -5978,7 +5960,7 @@ mod tests {
         if let SoundOp::Start { voice, .. } = &mut op {
             voice.fade_curve = FadeCurve::ReachSqrt;
         }
-        assert!(s.submit(batch(W1, 1, 0, 1, vec![SoundOp::RegisterMedia(m), op])).is_ok());
+        assert!(s.submit(batch(W1, 1, 0, 1, vec![register(&m), op])).is_ok());
         assert!(s.submit(batch(W1, 2, 1, 4, vec![SoundOp::Release { request: a, at: TickTime::at(Tick(3)), fade_ms: 100.0 }])).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 12, &mut fb);
@@ -5987,23 +5969,147 @@ mod tests {
         assert_eq!(consumed(&fb, a, 0), Some(4448 + 4848 - 1));
     }
 
-    /// A remount retries terminal misses: the failed recording is
-    /// forgotten and read again.
+    /// A changed bank retries terminal misses: what failed to come from its
+    /// folder is forgotten and read again.
     #[test]
-    fn invalidation_forgets_terminal_misses() {
-        use blam_sim::sound::sound_media::MediaSource;
+    fn a_changed_bank_forgets_terminal_misses() {
         let mut m = MediaRef::synthetic("fmod", 1, 1, 48_000, 0.0);
-        m.source = MediaSource::Fmod { tags_root: PathBuf::from("/nonexistent/blam-audio-test/tags"), subsound_id: Some(1), key: "x".to_owned(), language: None, allow_name_fallback: false, localized: None, audition: false };
+        m.source = MediaSource::Fmod { tags_root: Arc::from(Path::new("/nonexistent/blam-audio-test/tags")), subsound_id: Some(1), key: Arc::from("x"), language: None, allow_name_fallback: false, audition: false };
         let m = Arc::new(m);
         let mut s = session();
         let a = rid(W1, 1);
-        assert!(s.submit(batch(W1, 1, 0, 1, vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop)], true)])).is_ok());
+        assert!(s.submit(batch(W1, 1, 0, 1, vec![register(&m), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop)], true)])).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 4, &mut fb);
         assert_eq!(ends(&fb, a), vec![SilenceReason::BankUnavailable]);
-        assert_eq!(s.media().stats().failed, 1);
-        s.invalidate_media("synthetic", None);
-        assert_eq!(s.media().stats().failed, 0);
+        assert!(matches!(s.media().state(m.id), MediaState::Failed { .. }));
+        // Another kit's bank is none of its business.
+        s.banks_changed(&[PathBuf::from("/nonexistent/another/fmod/pc/sfx.fsb")]);
+        assert!(matches!(s.media().state(m.id), MediaState::Failed { .. }));
+        let bank = [PathBuf::from("/nonexistent/blam-audio-test/fmod/pc/sfx.fsb")];
+        s.media().library().files_changed(&bank);
+        s.banks_changed(&bank);
+        assert!(!matches!(s.media().state(m.id), MediaState::Failed { .. } | MediaState::Unknown));
+    }
+
+    /// Give the voice `request` plays a recording made from `bank`.
+    fn play_from_bank(s: &mut AudioSession, request: RequestId, bank: &str) {
+        let r = s.worlds.get_mut(&W1).and_then(|w| w.requests.get_mut(&request.serial)).expect("a live request");
+        let playing = r.current.take().expect("a voice");
+        let mut clip = Clip::clone(playing.clip());
+        clip.bank = Some(Arc::from(Path::new(bank)));
+        r.current = Some(Voice::with_curve(&piece(playing.seq, playing.media, playing.kind), playing.generation, Arc::new(clip), r.params.fade_curve));
+    }
+
+    /// One changed bank ends what plays from it and nothing else: a loop
+    /// goes on with the next piece of its queue, a one-shot is over. The
+    /// `.info` beside a bank is part of it, and letter case does not count.
+    #[test]
+    fn a_changed_bank_ends_only_the_voices_from_it() {
+        const SFX: &str = "/kit/fmod/pc/sfx.fsb";
+        for changed in ["/kit/fmod/pc/sfx.fsb", "/Kit/FMOD/pc/sfx.fsb.info"] {
+            let m = media("tone", 48_000);
+            let mut s = session();
+            let (looping, one_shot, other) = (rid(W1, 1), rid(W1, 2), rid(W1, 3));
+            let body = || vec![piece(0, m.id, PieceKind::Loop), piece(1, m.id, PieceKind::Loop)];
+            let ops = vec![
+                register(&m),
+                start(looping, role(W1, 1), 0, body(), true),
+                start(one_shot, role(W1, 2), 0, vec![piece(0, m.id, PieceKind::Impulse)], false),
+                start(other, role(W1, 3), 0, body(), true),
+            ];
+            assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
+            let mut fb = Vec::new();
+            render(&mut s, 3, &mut fb);
+            play_from_bank(&mut s, looping, SFX);
+            play_from_bank(&mut s, one_shot, SFX);
+            play_from_bank(&mut s, other, "/kit/fmod/pc/english.fsb");
+            render(&mut s, 1, &mut fb);
+            let cut = s.frame();
+            s.banks_changed(&[PathBuf::from(changed)]);
+            render(&mut s, 1, &mut fb);
+            assert_eq!(consumed(&fb, looping, 0), Some(cut - 1), "{changed}");
+            assert_eq!(started(&fb, looping, 1), Some(cut), "{changed}");
+            assert!(ends(&fb, looping).is_empty());
+            assert_eq!(ends(&fb, one_shot), [SilenceReason::Cancelled]);
+            assert_eq!(consumed(&fb, other, 0), None, "{changed}: it plays from another bank");
+            assert!(ends(&fb, other).is_empty());
+            // Nothing named: any bank may have changed.
+            s.banks_changed(&[]);
+            render(&mut s, 1, &mut fb);
+            assert!(consumed(&fb, other, 0).is_some());
+        }
+    }
+
+    /// The packages of a folder are one library: a changed one ends the
+    /// posts in flight, so the world posts its loops again, and what is
+    /// posted after it runs on what the folder holds now (here nothing).
+    #[test]
+    fn a_changed_package_ends_its_posts_and_reads_the_banks_again() {
+        use crate::wwise::test_graph::{event_object, play, sound_object};
+
+        let packages = PathBuf::from("/nonexistent/blam-audio-test/changed/sound/pc");
+        let objects = [sound_object(100, 5, 0, &[]), play(50, 100, 0, 0), event_object(1, &[50])];
+        let mut s = session();
+        let mut set = BankSet::new(all_banks(&packages, None));
+        set.become_state(BankSetState::Ready(graph(&packages, None, objects, &[5])), &mut s.bank_versions);
+        s.bank_sets.push(set);
+        let post = |request: RequestId, tick: u64| SoundOp::PostEvent { request, role: role(W1, 1), at: TickTime::at(Tick(tick)), event_id: 1, event_name: String::new(), voice: VoiceParams { persistent: true, ..VoiceParams::default() }, external: None };
+        let (before, after) = (rid(W1, 1), rid(W1, 2));
+        let ops = vec![register(&streamed_tone(&packages, None, 5, 480_000)), load_banks(&packages), post(before, 0)];
+        assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
+        let mut fb = Vec::new();
+        render(&mut s, 4, &mut fb);
+        s.banks_changed(&[PathBuf::from("/nonexistent/blam-audio-test/other/sound/pc/sfxbank.pck")]);
+        render(&mut s, 1, &mut fb);
+        assert!(ends(&fb, before).is_empty(), "another folder's package");
+        s.banks_changed(&[packages.join("english").join("sfxbank.pck")]);
+        assert!(s.submit(batch(W1, 2, 1, 2, vec![post(after, 1)])).is_ok());
+        render(&mut s, 4, &mut fb);
+        assert_eq!(ends(&fb, before), [SilenceReason::Cancelled]);
+        assert_eq!(ends(&fb, after), [SilenceReason::BankUnavailable]);
+    }
+
+    /// A retired world leaves nothing behind: its recordings, except those
+    /// another world of the session registered too, and its banks.
+    #[test]
+    fn a_retired_world_takes_its_recordings_and_banks_with_it() {
+        const W2: WorldId = WorldId { slot: 2, generation: 0 };
+        let packages = PathBuf::from("/nonexistent/blam-audio-test/retired/sound/pc");
+        let (shared, own) = (media("shared", 48_000), media("own", 48_000));
+        let mut s = session();
+        let ops = vec![register(&shared), register(&own), load_banks(&packages), start(rid(W1, 1), role(W1, 1), 0, vec![piece(0, own.id, PieceKind::Loop)], true)];
+        assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
+        assert!(s.submit(batch(W2, 1, 0, 1, vec![register(&shared)])).is_ok());
+        let mut fb = Vec::new();
+        render(&mut s, 4, &mut fb);
+        assert_eq!(s.bank_sets.len(), 1);
+        s.retire_world(W1, 0.0);
+        assert!(matches!(s.media().state(own.id), MediaState::Unknown));
+        assert!(!matches!(s.media().state(shared.id), MediaState::Unknown));
+        assert!(s.bank_sets.is_empty());
+        assert_eq!(s.worlds(), [W2]);
+    }
+
+    /// Without an output device no block is rendered and no fade moves: the
+    /// world ends all the same.
+    #[test]
+    fn a_retired_world_ends_while_nothing_is_rendered() {
+        let m = media("loop", 48_000);
+        let mut s = session();
+        let a = rid(W1, 1);
+        assert!(s.submit(batch(W1, 1, 0, 1, vec![register(&m), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop)], true)])).is_ok());
+        let mut fb = Vec::new();
+        render(&mut s, 4, &mut fb);
+        let now = s.now_ms;
+        s.retire_world(W1, 120.0);
+        s.service(now + RETIRE_IDLE_MS);
+        assert_eq!(s.worlds(), [W1], "a device may still be taking the audio");
+        s.service(now + RETIRE_IDLE_MS + 1);
+        assert!(s.worlds().is_empty());
+        s.drain_feedback(&mut fb);
+        assert_eq!(ends(&fb, a), [SilenceReason::Retired]);
+        assert_eq!(s.media().stats().pinned, 0);
     }
 
     fn sync_start(request: RequestId, role: RoleId, pieces: Vec<Piece>, group: u32) -> SoundOp {
@@ -6016,8 +6122,8 @@ mod tests {
     fn synchronized_tracks_start_on_one_frame() {
         let (ma, mb) = (media("track a", 48_000), media("track b", 48_000));
         let mut s = session();
-        s.media_mut().register(ma.clone());
-        s.media_mut().register(mb.clone());
+        s.media_mut().register(planned(&ma));
+        s.media_mut().register(planned(&mb));
         s.media_mut().hold_pending(mb.id);
         let (a, b) = (rid(W1, 1), rid(W1, 2));
         let ops = vec![sync_start(a, role(W1, 1), vec![piece(0, ma.id, PieceKind::Loop)], 7), sync_start(b, role(W1, 1), vec![piece(0, mb.id, PieceKind::Loop)], 7)];
@@ -6038,8 +6144,8 @@ mod tests {
     fn a_cancelled_partner_leaves_the_group() {
         let (ma, mb) = (media("track a", 48_000), media("track b", 48_000));
         let mut s = session();
-        s.media_mut().register(ma.clone());
-        s.media_mut().register(mb.clone());
+        s.media_mut().register(planned(&ma));
+        s.media_mut().register(planned(&mb));
         s.media_mut().hold_pending(mb.id);
         let (a, b) = (rid(W1, 1), rid(W1, 2));
         let ops = vec![sync_start(a, role(W1, 1), vec![piece(0, ma.id, PieceKind::Loop)], 7), sync_start(b, role(W1, 1), vec![piece(0, mb.id, PieceKind::Loop)], 7)];
@@ -6066,7 +6172,7 @@ mod tests {
         let mut s = session();
         s.set_world_game(W1, GameId::HaloCe);
         let (a, b) = (rid(W1, 1), rid(W1, 2));
-        let ops = vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Impulse)], false), start(b, role(W1, 2), 2, vec![piece(0, m.id, PieceKind::Impulse)], false)];
+        let ops = vec![register(&m), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Impulse)], false), start(b, role(W1, 2), 2, vec![piece(0, m.id, PieceKind::Impulse)], false)];
         assert!(s.submit(batch(W1, 1, 0, 3, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 8, &mut fb);
@@ -6076,7 +6182,7 @@ mod tests {
         assert_eq!(started(&fb, b, 0), Some(2048 + 3168));
         // Another title starts on its tick.
         let mut s = session();
-        let ops = vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Impulse)], false)];
+        let ops = vec![register(&m), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Impulse)], false)];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 4, &mut fb);
@@ -6092,7 +6198,7 @@ mod tests {
         let mut entering = piece(0, recording.id, PieceKind::Loop);
         entering.fade_in_ms = 1000.0;
         let ops = vec![
-            SoundOp::RegisterMedia(recording.clone()),
+            register(&recording),
             start(a, role(W1, 1), 0, vec![entering], true),
             start(b, role(W1, 1), 15, vec![piece(0, recording.id, PieceKind::Loop)], true),
             SoundOp::CrossfadeHaloCePitch { request: b, outgoing: a },
@@ -6121,7 +6227,7 @@ mod tests {
         s.set_world_game(W1, GameId::HaloCe);
         let (intro, cancelled) = (rid(W1, 1), rid(W1, 2));
         let first = vec![
-            SoundOp::RegisterMedia(m.clone()),
+            register(&m),
             start(intro, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::In)], true),
             SoundOp::SetGain { request: intro, gain_db: -6.0, ramp_ms: 0.0, curve: None },
             SoundOp::Release { request: intro, at: TickTime::at(Tick(0)), fade_ms: 0.0 },
@@ -6157,18 +6263,11 @@ mod tests {
     /// and gain it was last given.
     #[test]
     fn a_delayed_one_shot_does_not_delay_a_listener_move_or_a_stop() {
-        use blam_sim::sound::sound_media::WemLocation;
         use crate::wwise::test_graph::{event_object, play, sound_object};
 
         let packages = PathBuf::from("/nonexistent/blam-audio-test/delayed-one-shot/sound/pc");
-        let mut graph = WwiseGraph::new(packages.clone(), None);
-        for object in [sound_object(100, 5, 0, &[]), play(50, 100, 0, 0), event_object(1, &[50])] {
-            graph.insert(9, object);
-        }
-        graph.add_streamed(5);
-        let graph = Arc::new(graph);
-        let id = wwise::wem_media(&packages, None, 5, None, WemLocation::Streamed, false).id;
-        let recording = Arc::new(MediaRef { id, ..MediaRef::synthetic("engine", 96_000, 1, MIX_RATE, 220.0) });
+        let graph = graph(&packages, None, [sound_object(100, 5, 0, &[]), play(50, 100, 0, 0), event_object(1, &[50])], &[5]);
+        let recording = streamed_tone(&packages, None, 5, 96_000);
         let moved = VoiceSpatial { distance: 528.0, gain: 0.25, ..VoiceSpatial::default() };
         for game in [GameId::HaloCe, GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
             let posts = matches!(game, GameId::Halo4 | GameId::Halo2Amp);
@@ -6183,10 +6282,10 @@ mod tests {
             let mut s = session();
             s.set_world_game(W1, game);
             let (engine, distant) = (rid(W1, 1), rid(W1, 2));
-            let mut first = vec![SoundOp::RegisterMedia(Arc::clone(&recording))];
+            let mut first = vec![register(&recording)];
             if posts {
                 s.install_wwise_graph(packages.clone(), None, Arc::clone(&graph));
-                first.push(SoundOp::LoadBanks { packages: packages.clone(), language: None, scenario: None, sounds: Vec::new(), zone_set: None });
+                first.push(load_banks(&packages));
             }
             first.push(begin(engine, 0, true));
             assert!(s.submit(batch(W1, 1, 0, 4, first)).is_ok());
@@ -6197,11 +6296,18 @@ mod tests {
             // One second of travel, then the rest of the same update.
             let later = vec![
                 begin(distant, 64, false),
-                SoundOp::SetSpatial { request: distant, spatial: moved },
-                SoundOp::SetGain { request: distant, gain_db: -6.0, ramp_ms: 0.0, curve: None },
+                SoundOp::SetSpatial { request: distant, spatial: VoiceSpatial::default() },
+                SoundOp::SetGain { request: distant, gain_db: -3.0, ramp_ms: 0.0, curve: None },
                 SoundOp::Cancel { request: engine, fade_ms: 0.0 },
             ];
-            assert!(s.submit(batch(W1, 2, 4, 5, later)).is_ok());
+            assert!(s.submit(batch(W1, 2, 4, 6, later)).is_ok());
+            // The next update overlaps the first; its later placement and
+            // gain must be the ones used when the delayed sound arrives.
+            let updates = vec![
+                SoundOp::SetSpatial { request: distant, spatial: moved },
+                SoundOp::SetGain { request: distant, gain_db: -6.0, ramp_ms: 0.0, curve: None },
+            ];
+            assert!(s.submit(batch(W1, 3, 5, 6, updates)).is_ok());
             render(&mut s, 5, &mut feedback);
             assert_eq!(ends(&feedback, engine), vec![SilenceReason::Cancelled], "{game:?}: stopped in its own update");
             assert!(!admitted(&feedback, distant), "{game:?}: still travelling");
@@ -6252,53 +6358,23 @@ mod tests {
         assert!((w.mix.reverb.pass_through() - 0.875).abs() < 1e-6, "the third bus returns too");
     }
 
-    /// A scenario's bank demand is read on the loader's side; a scenario
-    /// that cannot be read leaves nothing demanded and names itself.
-    #[test]
-    fn a_scenario_demand_names_what_it_could_not_read() {
-        let packages = PathBuf::from("/nonexistent/blam-audio-test/kit/sound/pc");
-        assert_eq!(tags_root_for(&packages, Path::new("levels\\m10\\m10")), PathBuf::from("/nonexistent/blam-audio-test/kit/tags"));
-        // An absolute scenario path on every platform (a leading `/` has no
-        // drive on Windows, so it is not absolute there).
-        let other_tags = std::env::temp_dir().join("other").join("kit").join("tags");
-        assert_eq!(tags_root_for(&packages, &other_tags.join("levels").join("m10").join("m10.scenario")), other_tags);
-        let (names, unresolved) = scenario_demand(&packages, "levels\\m10\\m10");
-        assert!(names.is_empty());
-        assert_eq!(unresolved.len(), 1);
-        assert!(unresolved[0].contains("m10.scenario"), "{unresolved:?}");
-        // A post of a world whose demanded load fails ends BankUnavailable.
-        let mut s = session();
-        let a = rid(W1, 1);
-        let post = SoundOp::PostEvent { request: a, role: role(W1, 1), at: TickTime::at(Tick(0)), event_id: 1, event_name: String::new(), voice: VoiceParams { persistent: true, ..VoiceParams::default() }, external: None };
-        let ops = vec![SoundOp::LoadBanks { packages, language: None, scenario: Some("levels\\m10\\m10".to_owned()), sounds: Vec::new(), zone_set: None }, post];
-        assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
-        let mut fb = Vec::new();
-        render(&mut s, 4, &mut fb);
-        assert_eq!(ends(&fb, a), vec![SilenceReason::BankUnavailable]);
-    }
-
     /// control-pcm.md: the master bus is the world's master stage. A post
     /// routed through a child of a −6.02 dB master leaves the voice's level
     /// at the child's and hands the master's level to the world's master
     /// gain at the control tick.
     #[test]
     fn the_wwise_master_bus_feeds_the_world_master_gain() {
-        use crate::wwise::WwiseGraph;
         use crate::wwise::test_graph::{bus, event_object, play, sound};
         use blam_tags::audio::wwise::hirc_records::HircObject;
 
         let packages = PathBuf::from("/nonexistent/blam-audio-test/sound/pc");
-        let mut graph = WwiseGraph::new(packages.clone(), None);
         let mut s100 = sound(100, 5, 0, &[]);
         s100.base.override_bus_id = 900;
-        for o in [HircObject::Bus(bus(1, 0, -6.0206)), HircObject::Bus(bus(900, 1, 0.0)), HircObject::Sound(s100), play(50, 100, 0, 0), event_object(1, &[50])] {
-            graph.insert(9, o);
-        }
-        graph.add_streamed(5);
+        let objects = [HircObject::Bus(bus(1, 0, -6.0206)), HircObject::Bus(bus(900, 1, 0.0)), HircObject::Sound(s100), play(50, 100, 0, 0), event_object(1, &[50])];
         let mut s = session();
-        s.install_wwise_graph(packages.clone(), None, Arc::new(graph));
+        s.install_wwise_graph(packages.clone(), None, graph(&packages, None, objects, &[5]));
         let post = SoundOp::PostEvent { request: rid(W1, 1), role: role(W1, 1), at: TickTime::at(Tick(0)), event_id: 1, event_name: String::new(), voice: VoiceParams { persistent: true, ..VoiceParams::default() }, external: None };
-        let ops = vec![SoundOp::LoadBanks { packages, language: None, scenario: None, sounds: Vec::new(), zone_set: None }, post];
+        let ops = vec![load_banks(&packages), post];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 4, &mut fb);
@@ -6306,51 +6382,6 @@ mod tests {
         assert_eq!(w.wwise.runtime.master_bus(), Some(1));
         assert!((w.mix.master_gain.target() - 0.5).abs() < 1e-3, "{}", w.mix.master_gain.target());
         assert!(w.wwise.master_db.is_some_and(|db| (db + 6.0206).abs() < 1e-3));
-    }
-
-    /// Contract 3: the bank key is the set of posted sounds (case, slash
-    /// and order do not make a new load) and carries the zone set; a remount
-    /// naming the scenario or one of the sounds reloads it, another tag does
-    /// not.
-    #[test]
-    fn the_bank_key_carries_zone_set_and_sound_set() {
-        let packages = PathBuf::from("/nonexistent/blam-audio-test/kit/sound/pc");
-        let a = wwise_bank_key(packages.clone(), None, Some("levels\\m10\\m10".into()), Some(10), &["sound/a/b".into(), "SOUND\\c".into(), "sound\\a\\b".into()]);
-        let b = wwise_bank_key(packages.clone(), None, Some("levels\\m10\\m10".into()), Some(10), &["sound\\c".into(), "sound\\a\\b".into()]);
-        assert_eq!(a, b);
-        assert_eq!(a.sounds, vec!["sound\\a\\b".to_owned(), "sound\\c".to_owned()]);
-        let zone0 = wwise_bank_key(packages, None, Some("levels\\m10\\m10".into()), Some(0), &["sound\\c".into(), "sound\\a\\b".into()]);
-        assert_ne!(a, zone0, "a zone change is a different demand (map-loading.md: zone 10 adds the cinematic bank)");
-        assert!(a.names_tag("levels/m10/m10.scenario"));
-        assert!(a.names_tag("sound\\A\\b.sound"));
-        assert!(!a.names_tag("sound\\d"));
-    }
-
-    /// A sound that cannot be read is listed with the scenario's own
-    /// failure, never guessed (mission-recovery.md `m30_music.soundbank`).
-    #[test]
-    fn an_unreadable_scenario_reports_before_any_sound() {
-        let packages = PathBuf::from("/nonexistent/blam-audio-test/kit/sound/pc");
-        let (names, unresolved) = bank_demand(&packages, "levels\\m10\\m10", Some(3), &["sound\\x".into()]);
-        assert!(names.is_empty());
-        assert_eq!(unresolved.len(), 1, "{unresolved:?}");
-        assert_eq!(tag_file(Path::new("/k/tags"), "sound\\x", "sound"), PathBuf::from("/k/tags/sound/x.sound"));
-        assert_eq!(tag_file(Path::new("/k/tags"), "sound\\x.sound", "sound"), PathBuf::from("/k/tags/sound/x.sound"));
-    }
-
-    /// map-loading.md / mission-recovery.md on the Halo 4 kit: M10's zone
-    /// 10 (`cin_opening`, mask 1) demands `m10_cinematic_dialogue`; zone 0
-    /// does not.
-    #[test]
-    #[ignore = "needs the Halo 4 kit; set BLAM_TEST_H4EK"]
-    fn m10_zone_ten_demands_its_cinematic_bank() {
-        let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_H4EK") else { return };
-        let packages = tags.parent().map_or_else(|| tags.clone(), Path::to_path_buf).join("sound").join("pc");
-        let scenario = "environments\\solo\\m10_crash\\m10_crash";
-        let has = |zone: Option<u32>| bank_demand(&packages, scenario, zone, &[]).0.iter().any(|n| n.eq_ignore_ascii_case("m10_cinematic_dialogue"));
-        assert!(has(Some(10)));
-        assert!(!has(Some(0)));
-        assert!(!has(None));
     }
 
     /// marked-seeks.md #4–#5: a normalized seek spans the finite repeats;
@@ -6381,7 +6412,7 @@ mod tests {
         let (long, m) = (media("loop", 480_000), media("one", 48_000));
         let mut s = session();
         let (a, b) = (rid(W1, 1), rid(W1, 2));
-        let ops = vec![SoundOp::RegisterMedia(long.clone()), SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 0, vec![piece(0, long.id, PieceKind::Loop)], true), start(b, role(W1, 2), 0, vec![piece(0, m.id, PieceKind::Impulse)], false)];
+        let ops = vec![register(&long), register(&m), start(a, role(W1, 1), 0, vec![piece(0, long.id, PieceKind::Loop)], true), start(b, role(W1, 2), 0, vec![piece(0, m.id, PieceKind::Impulse)], false)];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 6, &mut fb);
@@ -6411,7 +6442,7 @@ mod tests {
         let m = media("loop", 1000);
         let mut s = session();
         let a = rid(W1, 1);
-        let ops = vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop)], true)];
+        let ops = vec![register(&m), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop)], true)];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 6, &mut fb);
@@ -6437,7 +6468,7 @@ mod tests {
             if let SoundOp::Start { voice, .. } = &mut op {
                 voice.fade_curve = curve;
             }
-            assert!(s.submit(batch(W1, 1, 0, 1, vec![SoundOp::RegisterMedia(m.clone()), op])).is_ok());
+            assert!(s.submit(batch(W1, 1, 0, 1, vec![register(&m), op])).is_ok());
             assert!(s.submit(batch(W1, 2, 1, 2, vec![SoundOp::SetGain { request: a, gain_db: -96.0, ramp_ms: 1001.0, curve: None }])).is_ok());
             let mut fb = Vec::new();
             render(&mut s, 6, &mut fb);
@@ -6465,7 +6496,7 @@ mod tests {
         let a = rid(W1, 1);
         let entry = Piece { fade_in_ms: 100.0, ..piece(0, m.id, PieceKind::Loop) };
         let ops = vec![
-            SoundOp::RegisterMedia(m.clone()),
+            register(&m),
             start(a, role(W1, 1), 0, vec![entry, piece(1, m.id, PieceKind::Loop)], true),
             SoundOp::RestartHalo2BodyFade { request: a, at: TickTime::at(Tick(3)), fade_ms: 0.0 },
         ];
@@ -6496,7 +6527,7 @@ mod tests {
             body.start_frame = 1;
             let a = rid(W1, 1);
             let peer = rid(W1, 2);
-            let mut ops = vec![SoundOp::RegisterMedia(first), SoundOp::RegisterMedia(next)];
+            let mut ops = vec![register(&first), register(&next)];
             for (request, slot) in [(a, 1), (peer, 2)] {
                 let mut entry = entry.clone();
                 if request == a && last_refresh.is_some() {
@@ -6574,7 +6605,7 @@ mod tests {
             let body = rid(W1, 1);
             let intro = rid(W1, 2);
             let mut ops = vec![
-                SoundOp::RegisterMedia(m.clone()),
+                register(&m),
                 start(body, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop)], true),
                 start(intro, role(W1, 2), 0, vec![piece(0, m.id, PieceKind::In)], true),
                 SoundOp::Release { request: body, at: TickTime::at(Tick(2)), fade_ms: 0.0 },
@@ -6605,7 +6636,7 @@ mod tests {
             let recording = Arc::new(MediaRef::synthetic("halo2 zero fade", 4096, 1, MIX_RATE, 12_000.0));
             let a = rid(W1, 1);
             let p = Piece { start_frame: 1, ..piece(0, recording.id, PieceKind::Loop) };
-            let mut ops = vec![SoundOp::RegisterMedia(recording), start(a, role(W1, 1), 0, vec![p], true)];
+            let mut ops = vec![register(&recording), start(a, role(W1, 1), 0, vec![p], true)];
             if let Some(fade_ms) = fade_ms {
                 ops.push(SoundOp::RestartHalo2BodyFade { request: a, at: TickTime::at(Tick(10)), fade_ms });
             }
@@ -6645,7 +6676,7 @@ mod tests {
         let m = media("loop", 12_288);
         let mut s = session();
         let a = rid(W1, 1);
-        let ops = vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop), piece(1, m.id, PieceKind::Loop)], true)];
+        let ops = vec![register(&m), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop), piece(1, m.id, PieceKind::Loop)], true)];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 6, &mut fb);
@@ -6691,10 +6722,10 @@ mod tests {
         w.apply_wwise(&mut cx, outs, *frame);
     }
 
-    fn wwise_position(s: &AudioSession, voice: u64) -> Option<(String, u64)> {
+    fn wwise_position(s: &AudioSession, voice: u64) -> Option<(MediaId, u64)> {
         let v = s.worlds.get(&W1)?.wwise.voices.get(&voice)?;
         let playing = v.request.current.as_ref()?;
-        Some((playing.clip().label.clone(), playing.source_position()))
+        Some((playing.media, playing.source_position()))
     }
 
     /// marked-seeks.md #5: a finite loop's last lap is the whole recording
@@ -6708,10 +6739,10 @@ mod tests {
         wwise_outs(&mut s, vec![WwiseOutput::Start(wwise_start(1, &body, Some(&outro), LoopCount::Plays(3)))]);
         let mut fb = Vec::new();
         render(&mut s, 1, &mut fb);
-        assert_eq!(wwise_position(&s, 1).map(|(l, _)| l), Some("body".to_owned()));
+        assert_eq!(wwise_position(&s, 1).map(|(playing, _)| playing), Some(body.id));
         render(&mut s, 2, &mut fb);
         // 3,072 frames: two body laps (2,000) and 1,072 into the outro.
-        assert_eq!(wwise_position(&s, 1), Some(("outro".to_owned(), 1072)));
+        assert_eq!(wwise_position(&s, 1), Some((outro.id, 1072)));
         render(&mut s, 1, &mut fb);
         assert!(s.worlds.get(&W1).is_some_and(|w| w.wwise.voices.is_empty()));
     }
@@ -6747,7 +6778,7 @@ mod tests {
     fn a_pending_wwise_voice_waits_for_progress_not_lateness() {
         let body = media("body", 48_000);
         let mut s = session();
-        s.media_mut().register(body.clone());
+        s.media_mut().register(planned(&body));
         s.media_mut().hold_pending(body.id);
         wwise_outs(&mut s, vec![WwiseOutput::Start(wwise_start(1, &body, None, LoopCount::Plays(1)))]);
         let mut fb = Vec::new();
@@ -6760,7 +6791,7 @@ mod tests {
 
         let other = media("other", 48_000);
         let mut s = session();
-        s.media_mut().register(other.clone());
+        s.media_mut().register(planned(&other));
         s.media_mut().hold_pending(other.id);
         wwise_outs(&mut s, vec![WwiseOutput::Start(wwise_start(2, &other, None, LoopCount::Plays(1)))]);
         render(&mut s, 100, &mut fb);
@@ -6786,8 +6817,8 @@ mod tests {
         let body = media("body", 48_000);
         let stream = media("stream", 1000);
         let mut s = session();
-        s.media_mut().register(body.clone());
-        s.media_mut().register(stream.clone());
+        s.media_mut().register(planned(&body));
+        s.media_mut().register(planned(&stream));
         s.media_mut().hold_pending(body.id);
         s.media_mut().hold_pending(stream.id);
         wwise_outs(&mut s, vec![WwiseOutput::Start(wwise_start(1, &body, None, LoopCount::Plays(1)))]);
@@ -6821,7 +6852,7 @@ mod tests {
         if let SoundOp::Start { generation, .. } = &mut first {
             *generation = QueueGeneration(3);
         }
-        let ops = vec![SoundOp::RegisterMedia(m.clone()), first, SoundOp::Queue { request: a, generation: QueueGeneration(2), mode: QueueMode::Append, pieces: vec![piece(1, m.id, PieceKind::Loop)] }];
+        let ops = vec![register(&m), first, SoundOp::Queue { request: a, generation: QueueGeneration(2), mode: QueueMode::Append, pieces: vec![piece(1, m.id, PieceKind::Loop)] }];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 4, &mut fb);
@@ -6851,9 +6882,9 @@ mod tests {
         let mut s = session();
         let a = rid(W1, 1);
         let mut marked = MediaRef::synthetic("marked", 4096, 1, MIX_RATE, 440.0);
-        marked.marker_chunk_ends = vec![0.25, 1.0].into();
+        marked.marker_chunk_ends = Some(Arc::from([0.25, 1.0]));
         let m = Arc::new(marked);
-        let ops = vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Impulse)], false)];
+        let ops = vec![register(&m), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Impulse)], false)];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 8, &mut fb);
@@ -6873,7 +6904,7 @@ mod tests {
         // A recording with no marker chunk reports none.
         let mut s = session();
         let plain = media("plain", 4096);
-        let ops = vec![SoundOp::RegisterMedia(plain.clone()), start(a, role(W1, 1), 0, vec![piece(0, plain.id, PieceKind::Impulse)], false)];
+        let ops = vec![register(&plain), start(a, role(W1, 1), 0, vec![piece(0, plain.id, PieceKind::Impulse)], false)];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 8, &mut fb);
@@ -6889,18 +6920,18 @@ mod tests {
             s.set_world_game(W1, GameId::HaloReach);
             let a = rid(W1, 1);
             let mut recording = MediaRef::synthetic("multi", 256, 1, MIX_RATE / 2, 440.0);
-            recording.reach_chunks = Some(vec![
+            recording.reach_chunks = vec![
                 ReachChunk { end: 0.125, can_transition: false },
                 ReachChunk { end: 0.25, can_transition: false },
                 ReachChunk { end: 0.5, can_transition: true },
                 ReachChunk { end: 1.0, can_transition: true },
-            ].into());
-            recording.marker_chunk_ends = vec![0.5, 1.0].into();
-            let single = MediaRef { reach_chunks: Some(Arc::<[ReachChunk]>::from([])), ..MediaRef::synthetic("single", 256, 1, MIX_RATE, 440.0) };
+            ];
+            recording.marker_chunk_ends = Some(Arc::from([0.5, 1.0]));
+            let single = MediaRef { reach_chunks: vec![ReachChunk { end: 1.0, can_transition: true }], ..MediaRef::synthetic("single", 256, 1, MIX_RATE, 440.0) };
             let pitched = Piece { pitch_cents: pitch, ..piece(0, recording.id, PieceKind::Loop) };
             let last = piece(1, single.id, PieceKind::Out);
             let ops = vec![
-                SoundOp::RegisterMedia(Arc::new(recording)), SoundOp::RegisterMedia(Arc::new(single)),
+                register(&Arc::new(recording)), register(&Arc::new(single)),
                 start(a, role(W1, 1), 0, vec![pitched, last], true),
             ];
             assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
@@ -6946,11 +6977,11 @@ mod tests {
             let body_frames = 2 * block + 128;
             let recording = |label, frames, marked: &[f32]| {
                 let mut media = MediaRef::synthetic(label, frames, 1, MIX_RATE, 440.0);
-                media.marker_chunk_ends = Arc::from(marked);
-                media.reach_chunks = Some(marked.iter().copied()
+                media.marker_chunk_ends = Some(Arc::from(marked));
+                media.reach_chunks = marked.iter().copied()
                     .map(|end| ReachChunk { end, can_transition: true })
                     .chain([ReachChunk { end: 1.0, can_transition: false }])
-                    .collect::<Vec<_>>().into());
+                    .collect();
                 Arc::new(media)
             };
             let body = recording("marked body", body_frames, &[0.75]);
@@ -6958,9 +6989,9 @@ mod tests {
             let tail = media("queued tail", 128);
             let a = rid(W1, 1);
             let ops = vec![
-                SoundOp::RegisterMedia(body.clone()),
-                SoundOp::RegisterMedia(outro.clone()),
-                SoundOp::RegisterMedia(tail.clone()),
+                register(&body),
+                register(&outro),
+                register(&tail),
                 start(a, role(W1, 1), 0, vec![piece(0, body.id, PieceKind::Loop)], true),
             ];
             assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
@@ -7018,16 +7049,16 @@ mod tests {
         use blam_sim::sound::sound_media::ReachChunk;
 
         let mut s = AudioSession::new(SessionConfig { latency_frames: 0, ..SessionConfig::default() }, MediaService::deterministic());
-        let make = |label, chunks| Arc::new(MediaRef {
-            reach_chunks: Some(chunks),
+        let make = |label, can_transition| Arc::new(MediaRef {
+            reach_chunks: vec![ReachChunk { end: 1.0, can_transition }],
             ..MediaRef::synthetic(label, 8 * BLOCK_FRAMES as u64, 1, MIX_RATE, 440.0)
         });
-        let body = make("body", Arc::from([]));
-        let next = make("next", Arc::from([ReachChunk { end: 1.0, can_transition: false }]));
+        let body = make("body", true);
+        let next = make("next", false);
         let a = rid(W1, 1);
-        s.media_mut().register(next.clone());
+        s.media_mut().register(planned(&next));
         s.media_mut().hold_pending(next.id);
-        let ops = vec![SoundOp::RegisterMedia(body.clone()), start(a, role(W1, 1), 0, vec![piece(0, body.id, PieceKind::Loop)], true)];
+        let ops = vec![register(&body), start(a, role(W1, 1), 0, vec![piece(0, body.id, PieceKind::Loop)], true)];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 1, &mut fb);
@@ -7058,11 +7089,11 @@ mod tests {
 
         let mut s = AudioSession::new(SessionConfig { latency_frames: 0, ..SessionConfig::default() }, MediaService::deterministic());
         let mut recording = MediaRef::synthetic("rewound reach", 4 * BLOCK_FRAMES as u64, 1, MIX_RATE, 440.0);
-        recording.reach_chunks = Some([0.25, 0.5, 0.75, 1.0].map(|end| ReachChunk { end, can_transition: false }).to_vec().into());
-        recording.marker_chunk_ends = vec![0.25, 0.75].into();
+        recording.reach_chunks = [0.25, 0.5, 0.75, 1.0].map(|end| ReachChunk { end, can_transition: false }).into();
+        recording.marker_chunk_ends = Some(Arc::from([0.25, 0.75]));
         let a = rid(W1, 1);
         let p = piece(0, recording.id, PieceKind::Loop);
-        assert!(s.submit(batch(W1, 1, 0, 1, vec![SoundOp::RegisterMedia(Arc::new(recording)), start(a, role(W1, 1), 0, vec![p], true)])).is_ok());
+        assert!(s.submit(batch(W1, 1, 0, 1, vec![register(&Arc::new(recording)), start(a, role(W1, 1), 0, vec![p], true)])).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 2, &mut fb);
         assert!(fb.iter().any(|f| matches!(f, PlaybackFeedback::ReachChunkProgress { chunk: 2, resync: false, .. })));
@@ -7102,7 +7133,7 @@ mod tests {
         let (a, b) = (rid(W1, 1), rid(W1, 2));
         let m = media("loop", 48_000);
         let pairs = FilterPairs { obstruction: FilterPair { cutoff_hz: 593.75, gain_db: -1.125 }, occlusion: FilterPair { cutoff_hz: 500.0, gain_db: -1.875 } };
-        let ops = vec![SoundOp::RegisterMedia(m.clone()), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop)], true)];
+        let ops = vec![register(&m), start(a, role(W1, 1), 0, vec![piece(0, m.id, PieceKind::Loop)], true)];
         assert!(s.submit(batch(W1, 1, 0, 1, ops)).is_ok());
         let mut fb = Vec::new();
         render(&mut s, 2, &mut fb);
@@ -7131,7 +7162,6 @@ mod tests {
 /// game object apart from the owner's one-shots.
 #[cfg(test)]
 mod loop_emitter_tests {
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     use blam_sim::game::world_clock::Tick;
@@ -7146,7 +7176,7 @@ mod loop_emitter_tests {
 
     /// Event 1 plays Sound 101, whose volume follows `HEALTH` (−96 dB at 0,
     /// 0 dB at 1; unset adds nothing).
-    fn graph() -> Arc<WwiseGraph> {
+    fn health_graph() -> Arc<WwiseGraph> {
         let mut s = sound(101, 5, 0, &[]);
         s.base.rtpcs.push(Rtpc {
             game_parameter_id: HEALTH,
@@ -7155,12 +7185,7 @@ mod loop_emitter_tests {
             scaling: CurveScaling::None,
             points: vec![GraphPoint { from: 0.0, to: -96.0, interpolation: CurveShape::Linear }, GraphPoint { from: 1.0, to: 0.0, interpolation: CurveShape::Linear }],
         });
-        let mut g = WwiseGraph::new(PathBuf::from("/nonexistent/blam-audio-test/sound/pc"), None);
-        for o in [HircObject::Sound(s), play(50, 101, 0, 0), event_object(1, &[50])] {
-            g.insert(9, o);
-        }
-        g.add_streamed(5);
-        Arc::new(g)
+        test_ops::graph(Path::new("/nonexistent/blam-audio-test/sound/pc"), None, [HircObject::Sound(s), play(50, 101, 0, 0), event_object(1, &[50])], &[5])
     }
 
     fn post(serial: u64, owner: OwnerId, producer: ProducerKind) -> SoundOp {
@@ -7191,7 +7216,7 @@ mod loop_emitter_tests {
         let mut w = World::new();
         w.wwise.runtime.set_game(GameId::Halo2Amp);
         let mut outs = Vec::new();
-        w.wwise.runtime.set_graph(graph(), 0, &mut outs);
+        w.wwise.runtime.set_graph(health_graph(), 0, &mut outs);
         let (owner, alarm) = (OwnerId { world: W1, slot: 1, generation: 0 }, OwnerId { world: W1, slot: 2, generation: 0 });
         w.apply(&mut cx, &config, post(1, owner, ProducerKind::Unit), 0, 0, 0);
         w.apply(&mut cx, &config, post(2, alarm, ProducerKind::Attachment), 0, 0, 1);

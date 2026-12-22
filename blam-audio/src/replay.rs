@@ -11,6 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use blam_sim::sound::sound_banks::BankScope;
 use blam_sim::sound::sound_commands::{BatchScope, PlaybackFeedback, SoundBatch, SoundOp};
 use blam_sim::sound::sound_ids::StableHasher;
 
@@ -62,10 +63,10 @@ impl TraceOp {
     pub fn of(op: &SoundOp) -> Self {
         let mut t = TraceOp::default();
         match op {
-            SoundOp::RegisterMedia(m) => {
+            SoundOp::RegisterMedia(planned) => {
                 t.kind = "RegisterMedia".into();
-                t.media = vec![m.id.to_string()];
-                t.detail.clone_from(&m.label);
+                t.media = vec![planned.media.id.to_string()];
+                t.detail = planned.media.label(None);
             }
             SoundOp::Prefetch { media } => {
                 t.kind = "Prefetch".into();
@@ -201,10 +202,13 @@ impl TraceOp {
                 t.role = owner.as_ref().map(ToString::to_string);
                 t.detail = format!("parameter {parameter} = {value} over {ramp_ms} ms");
             }
-            SoundOp::LoadBanks { packages, language, scenario, sounds, zone_set } => {
+            SoundOp::LoadBanks(request) => {
                 t.kind = "LoadBanks".into();
-                let zone = zone_set.map_or_else(|| "no zone set".to_owned(), |z| format!("zone set {z}"));
-                t.detail = format!("{} ({}; {}; {zone}; {} sounds)", packages.display(), language.as_deref().unwrap_or("default language"), scenario.as_deref().unwrap_or("no scenario"), sounds.len());
+                let banks = match &request.scope {
+                    BankScope::All => "every bank".to_owned(),
+                    BankScope::Demand { banks, unresolved } => format!("{}; {} unresolved", banks.join(", "), unresolved.len()),
+                };
+                t.detail = format!("{} ({}; {banks})", request.packages.display(), request.language.as_deref().unwrap_or("default language"));
             }
         }
         t

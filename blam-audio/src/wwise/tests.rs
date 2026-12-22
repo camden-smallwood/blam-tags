@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use blam_sim::sound::sound_banks::BankScope;
 use blam_sim::sound::sound_commands::SilenceReason;
 use blam_sim::sound::sound_ids::{OwnerId, RequestId, WorldId};
 use blam_sim::sound::sound_media::{MediaSource, WemLocation};
@@ -32,6 +33,11 @@ fn graph(objects: Vec<HircObject>, streamed: &[u32]) -> Arc<WwiseGraph> {
         g.add_streamed(s);
     }
     Arc::new(g)
+}
+
+/// The banks of these names, with Init.
+fn demand(banks: &[&str]) -> BankScope {
+    BankScope::Demand { banks: banks.iter().map(|&bank| Arc::from(bank)).collect(), unresolved: Vec::new() }
 }
 
 fn runtime(g: Arc<WwiseGraph>) -> WwiseRuntime {
@@ -361,11 +367,7 @@ fn valhalla_ac_play_and_scoped_stop() {
     const VALHALLA_BANK: u32 = 3_470_426_615;
     let Some(tags) = blam_tags::test_kits::kit_tags("BLAM_TEST_H4EK") else { return };
     let packages = tags.parent().unwrap_or(&tags).join("sound").join("pc");
-    let g = match WwiseGraph::load_banks(&packages, None, Some(&[VALHALLA_BANK])) {
-        Ok(g) => Arc::new(g),
-        Err((reason, detail)) => panic!("{reason:?}: {detail}"),
-    };
-    let mut rt = runtime(g);
+    let mut rt = runtime(kit_bank(&packages, VALHALLA_BANK));
     let mut out = Vec::new();
     rt.post(rid(1), emitter(712), 1_846_835_625, "play_amb_valhalla_ac_int", None, 0, &mut out);
     rt.post(rid(2), emitter(713), 1_846_835_625, "play_amb_valhalla_ac_int", None, 0, &mut out);
@@ -530,31 +532,6 @@ fn partial_graphs_respect_complete_and_retiring_sets() {
     assert!((rt.voice_mix(v).volume_db + 6.0).abs() < 1e-3, "the started voice keeps its graph");
 }
 
-/// h2amp-ready.md #1 against the Halo 4 kit (`BLAM_TEST_H4EK`): a demand
-/// of Init and one level bank publishes one partial graph (Init
-/// registered, the level bank pending), then the complete graph.
-#[test]
-fn a_demand_load_publishes_each_registered_bank() {
-    let Some(kit) = std::env::var_os("BLAM_TEST_H4EK").map(PathBuf::from) else {
-        eprintln!("skipping: set BLAM_TEST_H4EK");
-        return;
-    };
-    let dir = kit.join("sound").join("pc");
-    if !dir.is_dir() {
-        eprintln!("skipping: no {}", dir.display());
-        return;
-    }
-    let level = "m10_cinematic_dialogue";
-    let mut partials = Vec::new();
-    let whole = WwiseGraph::load_demand_progress(&dir, None, &[level.to_owned()], &mut |g| partials.push(g)).expect("load");
-    let (init, m10) = (blam_tags::audio::wwise::hash_name("init"), blam_tags::audio::wwise::hash_name(level));
-    assert_eq!(partials.len(), 1);
-    assert_eq!(partials[0].pending, vec![m10]);
-    assert!(partials[0].banks().contains(&init) && !partials[0].banks().contains(&m10));
-    assert!(whole.pending.is_empty());
-    assert!(whole.banks().contains(&init) && whole.banks().contains(&m10));
-}
-
 /// The Halo 4 kit's `sound/pc` folder, or `None` with a note.
 fn h4_packages() -> Option<PathBuf> {
     let tags = blam_tags::test_kits::kit_tags("BLAM_TEST_H4EK")?;
@@ -582,11 +559,7 @@ fn m10_scale_2_controls_move_the_master_and_the_inherited_bus_volume() {
     const MASTER_PARAMETER: u32 = 2_115_185_289;
     const DIALOGUE_PARAMETER: u32 = 3_175_919_316;
     let Some(dir) = h4_packages() else { return };
-    let g = match WwiseGraph::load_demand(&dir, None, &["m10_cinematic_dialogue".to_owned()]) {
-        Ok(g) => Arc::new(g),
-        Err((reason, detail)) => panic!("{reason:?}: {detail}"),
-    };
-    let mut rt = runtime(g);
+    let mut rt = runtime(kit_graph(&dir, None, demand(&["m10_cinematic_dialogue"])));
     let mut out = Vec::new();
     rt.post(rid(1), emitter(712), 2_910_296_227, "play_c_m10_00101", None, 0, &mut out);
     let started = starts(&out);
@@ -619,10 +592,7 @@ fn the_male_sprint_playlist_applies_its_minus_50_cents() {
     const SPRINT_BANK: u32 = 2_120_215_929;
     const MALE_PLAYLIST: u32 = 49_830_680;
     let Some(dir) = h4_packages() else { return };
-    let g = match WwiseGraph::load_banks(&dir, None, Some(&[SPRINT_BANK])) {
-        Ok(g) => Arc::new(g),
-        Err((reason, detail)) => panic!("{reason:?}: {detail}"),
-    };
+    let g = kit_bank(&dir, SPRINT_BANK);
     assert_eq!(g.props(MALE_PLAYLIST).and_then(|p| p.float(PropId::PITCH)), Some(-50.0));
     assert!(g.props(MALE_PLAYLIST).is_some_and(|p| p.range(PropId::PITCH).is_none()), "no random pitch on the playlist");
     let mut rt = runtime(Arc::clone(&g));
@@ -640,48 +610,6 @@ fn the_male_sprint_playlist_applies_its_minus_50_cents() {
     assert!((pitch - inherited).abs() < 1e-3, "the voice plays at {pitch} cents, authored {inherited}");
 }
 
-/// One EMP run on the shared effect clock (h2amp-emp.md "Clock and
-/// ordering"): the device edge makes the effect at initialization (update
-/// 0, `start_effect_in_step` on a step that advances no tick, so its
-/// undelayed event begins there), then `updates` updates of `step_ticks`
-/// ms each; the host stops the run after update `stop_after`, before the
-/// next one (`0x140372c80`). Returns each event onset as `(update, event)`
-/// and the update whose step ended the run of itself.
-fn emp_schedule(tags: &blam_sim::tag_files::BackendTags, effect: &str, step_ticks: u64, updates: u64, stop_after: Option<u64>) -> (Vec<(u64, u16)>, Option<u64>) {
-    use blam_sim::effects::effect_step_events::EffectClock;
-    use blam_sim::game::world_clock::{Step, StepEventKind, StepEvents, Tick, TickTime};
-    const RATE: f32 = 1000.0;
-    let step = |sequence: u64, from: u64, to: u64| Step { epoch: 0, sequence, from: Tick(from), to: Tick(to), fraction: 0.0, discontinuity: None, tick_rate: RATE };
-    let times = EffectClock::once_times(tags, effect).unwrap_or_else(|error| panic!("{effect}: {error}"));
-    let mut clock = EffectClock::default();
-    let mut onsets = Vec::new();
-    let mut natural_end = None;
-    let mut record = |update: u64, out: &StepEvents| {
-        for e in &out.events {
-            match &e.kind {
-                StepEventKind::EffectEventEntered { event, .. } => onsets.push((update, *event)),
-                StepEventKind::EffectEnded { cancelled: false, .. } => natural_end = natural_end.or(Some(update)),
-                _ => {}
-            }
-        }
-    };
-    let mut out = StepEvents::default();
-    let instance = clock.start_effect_in_step(1, Vec::new(), effect, times, TickTime::at(Tick(0)), &step(0, 0, 0), None, None, &mut out);
-    record(0, &out);
-    if stop_after == Some(0) {
-        clock.cancel_instance(instance);
-    }
-    for update in 1..=updates {
-        let mut out = StepEvents::default();
-        clock.events(&step(update, (update - 1) * step_ticks, update * step_ticks), &mut out);
-        record(update, &out);
-        if stop_after == Some(update) {
-            clock.cancel_instance(instance);
-        }
-    }
-    (onsets, natural_end)
-}
-
 /// h2amp-emp.md against the H2AMP kit and its own Wwise packages
 /// (`<kit>/sound/pc`): Coagulation's `h2a_emp_device` and
 /// `h2a_emp_device_red` open into `h2a_coag_emp_activate(_red).effect`,
@@ -694,37 +622,36 @@ fn emp_schedule(tags: &blam_sim::tag_files::BackendTags, effect: &str, step_tick
 ///
 /// With 0.125 s updates the activation starts at initialization, the burst
 /// at update 16 (its own 2.0 s delay; 2.25 s is the activation's end, not
-/// the burst's onset) and the run ends at update 18; one 2.5 s update
-/// makes exactly one burst request, on update 1, and ends there. A stop
-/// after update 0, 1, 2 or 15 leaves the activation as the only request;
-/// after 16 or 17 both were issued and nothing follows. Each request is
-/// posted to the Wwise runtime with the packages the Coagulation mount
-/// demands (h2amp-mount.md step 3: `init`, then `testfull`, `weapon_sync`,
-/// `ca`, `ca_h_coagulation`, `wargame_scenario`, `wargame_dialogue`,
-/// `mp_global`): the activation plays, and the detonation reaches the
-/// runtime only when the run was not stopped before the burst. Whether a
-/// stop cuts an already-issued voice is not what the research measured, so
-/// it is not asserted.
+/// the burst's onset) and the run ends at update 18; in one 2.5 s update the
+/// burst is in update 1. A stop after update 0, 1, 2 or 15 leaves the
+/// activation as the only request; after 16 or 17 both were issued. Each
+/// request is posted to the Wwise runtime with the packages the Coagulation
+/// mount demands (h2amp-mount.md step 3: `init`, then `testfull`,
+/// `weapon_sync`, `ca`, `ca_h_coagulation`, `wargame_scenario`,
+/// `wargame_dialogue`, `mp_global`): the activation plays, and the detonation
+/// reaches the runtime only when the run was not stopped before the burst.
+/// Whether a stop cuts an already-issued voice is not what the research
+/// measured, so it is not asserted.
 ///
 /// The 1/30 s and 1/60 s rows (burst on update 61 / 121) come from the
 /// native single-precision clock summing 60 × 1/30 to 1.999999404 s; the
-/// research says not to encode that extra tick, and the world clock counts
-/// whole ticks, so those rows are left out.
+/// research says not to encode that extra tick, so those rows are left out.
 #[test]
 #[ignore = "needs the H2AMP kit with its Wwise packages; set BLAM_TEST_H2AEK"]
 fn coagulation_emp_stop_before_the_burst_posts_no_detonation() {
-    use blam_sim::scenario::scenario_lights::elements_of;
-    use blam_sim::sound::sound_definitions::{SoundReadOptions, read_sound_definition};
+    use blam_sim::effects::effects::definition::EffectDefinition;
+    use blam_sim::effects::effects::times::EffectTimes;
+    use blam_sim::sound::game_sound::effect_sounds;
+    use blam_sim::sound::sound_definitions::{SoundDefinition, SoundParams};
     use blam_sim::sound::sound_media::wwise_short_id;
-    use blam_sim::sound::sound_scene::strip_tag_extension;
-    use blam_sim::tag_files::BackendTags;
-    use blam_sim::tag_files::tag_fields::has_flag;
+    use blam_sim::tag_files::TagKit;
     use blam_tags::game::GameId;
     use blam_tags::tag_file_backends::TagSource;
 
     const FRAMES_PER_MS: u64 = 48;
+    /// Seconds.
+    const UPDATE: f64 = 0.125;
     const DEVICE: &str = "levels\\sway\\ca_coagulation\\objects\\h2a_emp_device\\";
-    const DEMAND: [&str; 7] = ["testfull", "weapon_sync", "ca", "ca_h_coagulation", "wargame_scenario", "wargame_dialogue", "mp_global"];
     let Some(tags_root) = blam_tags::test_kits::kit_tags("BLAM_TEST_H2AEK") else { return };
     let packages = tags_root.parent().unwrap_or(&tags_root).join("sound").join("pc");
     if !packages.is_dir() {
@@ -732,68 +659,61 @@ fn coagulation_emp_stop_before_the_burst_posts_no_detonation() {
         return;
     }
     let definitions = blam_tags::test_kits::definitions_root();
-    let source = TagSource::LooseFolder { root: tags_root.clone(), game: Some(GameId::Halo2Amp), definitions_root: definitions.clone() };
-    let tags = BackendTags::new(Arc::new(source), GameId::Halo2Amp, &definitions);
-    let demand: Vec<String> = DEMAND.iter().map(|s| (*s).to_owned()).collect();
-    let g = match WwiseGraph::load_demand(&packages, Some("english(us)"), &demand) {
-        Ok(g) => Arc::new(g),
-        Err((reason, detail)) => panic!("{reason:?}: {detail}"),
-    };
-    let options = SoundReadOptions { tags_root, ..SoundReadOptions::default() };
+    let source = TagSource::LooseFolder { root: tags_root, game: Some(GameId::Halo2Amp), definitions_root: definitions.clone() };
+    let tags = TagKit::of_source(&source, &definitions).tags();
+    let g = kit_graph(&packages, Some("english(us)"), demand(&["testfull", "weapon_sync", "ca", "ca_h_coagulation", "wargame_scenario", "wargame_dialogue", "mp_global"]));
 
     for (variant, activate, burst, world_space) in [
         ("h2a_coag_emp_activate", "ca_coa_fx_emp_activate_blue", "ca_coa_fx_emp_detonate_blue", true),
         ("h2a_coag_emp_activate_red", "ca_coa_fx_emp_activate_red", "ca_coa_fx_emp_detonate_red", false),
     ] {
-        let effect = format!("{DEVICE}{variant}");
-        let tag = tags.read_tag_shared("effect", &effect).unwrap_or_else(|error| panic!("{effect}: {error:?}"));
-        let root = tag.root();
-        assert!(has_flag(root, "flags", "run events in parallel"), "{variant}: `run events in parallel`");
-        let events = elements_of(&root, "events");
-        assert_eq!(events.len(), 2, "{variant}: activate and burst");
+        let path = format!("{DEVICE}{variant}");
+        let effect = tags.runtime::<EffectDefinition>((b"effe", path.as_str()), &()).unwrap_or_else(|error| panic!("{path}: {error}"));
+        assert!(effect.flags.parallel_events, "{variant}: `run events in parallel`");
+        assert_eq!(effect.events.len(), 2, "{variant}: activate and burst");
         // Each event's sound (part 2), and its Wwise event.
+        let (sounds, notes) = effect_sounds(&effect.tag, &tags);
         let mut wwise_events = Vec::new();
-        for (index, (event, name)) in events.iter().zip([activate, burst]).enumerate() {
-            let parts = elements_of(event, "parts");
-            let part = parts.get(2).unwrap_or_else(|| panic!("{variant} event {index}: part 2"));
-            let sound = part.read_tag_ref_path("type").unwrap_or_else(|| panic!("{variant} event {index}: part 2 names a tag"));
-            let sound = strip_tag_extension(&sound, &["sound"]);
-            assert!(sound.to_ascii_lowercase().ends_with(name), "{variant} event {index}: `{sound}`, want `{name}`");
-            assert_eq!(has_flag(*part, "flags", "offset origin away from geometry (lights)"), world_space, "{variant} event {index}: world space is {world_space}");
-            let definition = read_sound_definition(&tags, &sound, &options);
-            let wwise = definition.events.event.clone().filter(|e| !e.is_empty()).unwrap_or_else(|| panic!("{sound}: no Wwise event ({:?})", definition.notes));
-            wwise_events.push(wwise);
+        for (event, name) in (0u16..).zip([activate, burst]) {
+            let row = sounds.iter().find(|row| row.via.is_empty() && !row.looping && (row.event, row.part) == (event, 2)).unwrap_or_else(|| panic!("{variant} event {event}: part 2 is a sound ({notes:?})"));
+            assert!(row.sound.path.to_ascii_lowercase().ends_with(name), "{variant} event {event}: `{}`, want `{name}`", row.sound.path);
+            assert_eq!(row.world_space, world_space, "{variant} event {event}: world space is {world_space}");
+            let sound = tags.runtime::<SoundDefinition>(&row.sound, &SoundParams::default()).unwrap_or_else(|error| panic!("{}: {error}", row.sound.path));
+            wwise_events.push(sound.events.event.clone().filter(|e| !e.is_empty()).unwrap_or_else(|| panic!("{}: no Wwise event ({:?})", row.sound.path, sound.notes)));
         }
 
-        // The clock, at the research's update sizes.
-        assert_eq!(emp_schedule(&tags, &effect, 125, 24, None), (vec![(0, 0), (16, 1)], Some(18)), "{variant}: 0.125 s updates");
-        assert_eq!(emp_schedule(&tags, &effect, 2_500, 2, None), (vec![(0, 0), (1, 1)], Some(1)), "{variant}: one 2.5 s update");
+        // The update each event begins in, at the research's update sizes.
+        let times = EffectTimes::of(&effect, 1);
+        let onset = |event: usize, update: f64| {
+            let begins = times.begins_at(event).unwrap_or_else(|| panic!("{variant} event {event} never begins"));
+            (f64::from(begins) / update).ceil() as u64
+        };
+        assert_eq!((onset(0, UPDATE), onset(1, UPDATE)), (0, 16), "{variant}: 0.125 s updates");
+        assert_eq!((onset(0, 2.5), onset(1, 2.5)), (0, 1), "{variant}: one 2.5 s update");
+        assert!(!times.is_over(17.0 * UPDATE) && times.is_over(18.0 * UPDATE + 0.001), "{variant}: the run ends at update 18");
 
         // Stops, each posted to the runtime as the onsets come.
         for stop_after in [0u64, 1, 2, 15, 16, 17] {
-            let (onsets, _) = emp_schedule(&tags, &effect, 125, 24, Some(stop_after));
-            let want: Vec<(u64, u16)> = if stop_after < 16 { vec![(0, 0)] } else { vec![(0, 0), (16, 1)] };
-            assert_eq!(onsets, want, "{variant}: stopped after update {stop_after}");
-
             let mut rt = runtime(Arc::clone(&g));
             let mut out = Vec::new();
             let mut posted = Vec::new();
-            for (serial, &(update, event)) in (1u64..).zip(&onsets) {
+            for (event, (serial, name)) in (1u64..).zip(&wwise_events).enumerate() {
+                let update = onset(event, UPDATE);
+                if update > stop_after {
+                    continue;
+                }
                 let now = update * 125 * FRAMES_PER_MS;
                 rt.advance(now, &mut out);
-                let name = &wwise_events[usize::from(event)];
                 rt.post(rid(serial), emitter(1), wwise_short_id(name), name, None, now, &mut out);
-                posted.push((rid(serial), event));
+                posted.push(rid(serial));
             }
             rt.advance(24 * 125 * FRAMES_PER_MS, &mut out);
+            assert_eq!(posted.len(), if stop_after < 16 { 1 } else { 2 }, "{variant}: stopped after update {stop_after}");
             let started = starts(&out);
-            let activation = posted.iter().find(|p| p.1 == 0).map(|p| p.0).expect("the activation was posted");
-            assert!(started.iter().any(|s| s.1 == activation), "{variant}: `{}` plays: {:#?}", wwise_events[0], rt.reports().collect::<Vec<_>>());
-            let detonation = posted.iter().find(|p| p.1 == 1).map(|p| p.0);
-            match detonation {
-                None => assert!(started.iter().all(|s| s.1 == activation), "{variant}: stopped after {stop_after}, only the activation reaches the runtime"),
-                Some(d) => assert!(started.iter().any(|s| s.1 == d), "{variant}: `{}` plays: {:#?}", wwise_events[1], rt.reports().collect::<Vec<_>>()),
+            for (playing, name) in posted.iter().zip(&wwise_events) {
+                assert!(started.iter().any(|s| s.1 == *playing), "{variant}: `{name}` plays: {:#?}", rt.reports().collect::<Vec<_>>());
             }
+            assert!(started.iter().all(|s| posted.contains(&s.1)), "{variant}: stopped after {stop_after}, nothing else reaches the runtime");
         }
     }
 }

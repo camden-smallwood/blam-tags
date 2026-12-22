@@ -3,13 +3,14 @@
 //! mixer for each bus with effect slots, the master bus's chain runs on the
 //! world's mix, and each preset is noted once.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use blam_sim::game::world_clock::Tick;
 use blam_sim::sound::sound_ids::OwnerId;
 use blam_tags::audio::wwise::hirc_records::{FxObject, FxSlot, HircObject, NodeFx, fx_plugin};
 
+use super::test_ops::{graph, load_banks, register, streamed_tone};
 use super::*;
 use crate::MIX_CHANNELS;
 use crate::diagnostics::CoverageStatus;
@@ -35,7 +36,6 @@ fn fx(id: u32, plugin_id: u32, floats: &[f32], tail: &[u8]) -> HircObject {
 #[test]
 fn a_posted_voice_builds_its_bus_mixers_and_the_master_chain() {
     let packages = PathBuf::from("/nonexistent/blam-audio-test/sound/pc");
-    let mut graph = WwiseGraph::new(packages.clone(), None);
     let mut master = bus(1, 0, -4.0);
     master.fx = NodeFx {
         override_parent: false,
@@ -48,7 +48,7 @@ fn a_posted_voice_builds_its_bus_mixers_and_the_master_chain() {
     s100.base.override_bus_id = 900;
     let mut ml1_tail = Vec::new();
     ml1_tail.extend_from_slice(&3u32.to_le_bytes());
-    for o in [
+    let objects = [
         HircObject::Bus(master),
         HircObject::Bus(child),
         fx(77, fx_plugin::MCDSP_ML1, &[-0.1, 0.0, 30.0, 80.0], &ml1_tail),
@@ -57,16 +57,13 @@ fn a_posted_voice_builds_its_bus_mixers_and_the_master_chain() {
         HircObject::Sound(s100),
         play(50, 100, 0, 0),
         event_object(1, &[50]),
-    ] {
-        graph.insert(9, o);
-    }
-    graph.add_streamed(5);
+    ];
     let mut s = AudioSession::new(SessionConfig::default(), MediaService::deterministic());
-    s.install_wwise_graph(packages.clone(), None, Arc::new(graph));
+    s.install_wwise_graph(packages.clone(), None, graph(&packages, None, objects, &[5]));
     let owner = OwnerId { world: W1, slot: 1, generation: 0 };
     let role = RoleId { owner, producer: ProducerKind::Attachment, ordinal: 0, part: 0 };
     let post = SoundOp::PostEvent { request: RequestId { world: W1, serial: 1 }, role, at: TickTime::at(Tick(0)), event_id: 1, event_name: String::new(), voice: VoiceParams { persistent: true, ..VoiceParams::default() }, external: None };
-    let ops = vec![SoundOp::LoadBanks { packages, language: None, scenario: None, sounds: Vec::new(), zone_set: None }, post];
+    let ops = vec![load_banks(&packages), post];
     let batch = SoundBatch { world: W1, epoch: 0, sequence: 1, from: Tick(0), to: Tick(1), tick_rate: 60.0, discontinuity: None, scope: BatchScope::Delta, ops };
     assert!(s.submit(batch).is_ok());
     let mut out = vec![0.0f32; BLOCK_FRAMES * MIX_CHANNELS];
@@ -130,15 +127,10 @@ const CAVE: u32 = 419_791_304;
 
 /// One event (1) playing one streamed Sound on master bus 1.
 fn one_sound_graph() -> Arc<WwiseGraph> {
-    let packages = PathBuf::from("/nonexistent/blam-audio-test/sound/pc");
-    let mut graph = WwiseGraph::new(packages, None);
     let mut s100 = sound(100, 5, 0, &[]);
     s100.base.override_bus_id = 1;
-    for o in [HircObject::Bus(bus(1, 0, 0.0)), HircObject::Sound(s100), play(50, 100, 0, 0), event_object(1, &[50])] {
-        graph.insert(9, o);
-    }
-    graph.add_streamed(5);
-    Arc::new(graph)
+    let objects = [HircObject::Bus(bus(1, 0, 0.0)), HircObject::Sound(s100), play(50, 100, 0, 0), event_object(1, &[50])];
+    graph(Path::new("/nonexistent/blam-audio-test/sound/pc"), None, objects, &[5])
 }
 
 fn emitter_id(slot: u32) -> OwnerId {
@@ -267,30 +259,24 @@ fn each_voice_sends_at_its_own_emitters_levels() {
 /// exactly that 1,024-frame block, reaching the new value at its end.
 #[test]
 fn a_spatial_change_to_a_wwise_post_ramps_across_one_block() {
-    use blam_sim::sound::sound_media::{MediaRef, WemLocation};
+    use blam_tags::audio::wwise::hirc_records::{Positioning, Positioning3d, Positioning3dMode};
 
     let packages = PathBuf::from("/nonexistent/blam-audio-test/spatial/sound/pc");
-    let mut graph = WwiseGraph::new(packages.clone(), None);
-    use blam_tags::audio::wwise::hirc_records::{Positioning, Positioning3d, Positioning3dMode};
     // A 3D, game-positioned sound with no attenuation: the panner sees the
     // direction.
     let mut positioned = sound(100, 5, 0, &[]);
     positioned.base.positioning_bits = 1;
     positioned.base.positioning = Some(Positioning { panner_2d: Some(false), three_d: Some(Positioning3d { positioning_type: 1, attenuation_id: 0, spatialized: true, mode: Positioning3dMode::GameDefined { dynamic: true } }) });
-    for o in [HircObject::Sound(positioned), play(50, 100, 0, 0), event_object(1, &[50])] {
-        graph.insert(9, o);
-    }
-    graph.add_streamed(5);
+    let objects = [HircObject::Sound(positioned), play(50, 100, 0, 0), event_object(1, &[50])];
     let mut s = AudioSession::new(SessionConfig::default(), MediaService::deterministic());
-    s.install_wwise_graph(packages.clone(), None, Arc::new(graph));
-    let id = crate::wwise::wem_media(&packages, None, 5, None, WemLocation::Streamed, false).id;
-    let media = SoundOp::RegisterMedia(Arc::new(MediaRef { id, ..MediaRef::synthetic("tone", 480_000, 1, MIX_RATE, 220.0) }));
+    s.install_wwise_graph(packages.clone(), None, graph(&packages, None, objects, &[5]));
+    let media = register(&streamed_tone(&packages, None, 5, 480_000));
     let owner = OwnerId { world: W1, slot: 1, generation: 0 };
     let role = RoleId { owner, producer: ProducerKind::Attachment, ordinal: 0, part: 0 };
     let request = RequestId { world: W1, serial: 1 };
     let left = VoiceSpatial { direction: [std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2, 0.0], distance: 4.0, spatialized: true, ..VoiceSpatial::default() };
     let post = SoundOp::PostEvent { request, role, at: TickTime::at(Tick(0)), event_id: 1, event_name: String::new(), voice: VoiceParams { persistent: true, spatial: left, ..VoiceParams::default() }, external: None };
-    let ops = vec![media, SoundOp::LoadBanks { packages, language: None, scenario: None, sounds: Vec::new(), zone_set: None }, post];
+    let ops = vec![media, load_banks(&packages), post];
     let batch = |sequence: u64, ops: Vec<SoundOp>| SoundBatch { world: W1, epoch: 0, sequence, from: Tick(sequence - 1), to: Tick(sequence), tick_rate: 60.0, discontinuity: None, scope: BatchScope::Delta, ops };
     assert!(s.submit(batch(1, ops)).is_ok());
     let block = |s: &mut AudioSession| {
@@ -368,29 +354,23 @@ fn a_spatial_change_to_a_wwise_post_ramps_across_one_block() {
 /// fallback to the start: the voice plays on from where it was.
 #[test]
 fn a_seek_without_a_seek_table_fails_and_the_voice_plays_on() {
-    use blam_sim::sound::sound_media::{MediaRef, WemLocation};
     use blam_tags::audio::wwise::hirc_records::ActionParams;
 
     let packages = PathBuf::from("/nonexistent/blam-audio-test/seek/sound/pc");
-    let mut graph = WwiseGraph::new(packages.clone(), None);
     // Event 2 seeks sound 100 to 500 ms (`ActionKind::Seek` 0x1E, every
     // emitter's voices).
     let seek = ActionParams::Seek { relative_to_duration: false, base: 500.0, min: 0.0, max: 0.0, snap_to_nearest_marker: false, exceptions: Vec::new() };
-    for o in [HircObject::Sound(sound(100, 5, 0, &[])), play(50, 100, 0, 0), event_object(1, &[50]), crate::wwise::test_graph::action(60, 0x1E, 0x02, 100, &[], seek), event_object(2, &[60])] {
-        graph.insert(9, o);
-    }
-    graph.add_streamed(5);
+    let objects = [HircObject::Sound(sound(100, 5, 0, &[])), play(50, 100, 0, 0), event_object(1, &[50]), crate::wwise::test_graph::action(60, 0x1E, 0x02, 100, &[], seek), event_object(2, &[60])];
     let mut s = AudioSession::new(SessionConfig::default(), MediaService::deterministic());
-    s.install_wwise_graph(packages.clone(), None, Arc::new(graph));
+    s.install_wwise_graph(packages.clone(), None, graph(&packages, None, objects, &[5]));
     // A synthetic recording decodes with no seek table, as a Vorbis file
     // without one does.
-    let id = crate::wwise::wem_media(&packages, None, 5, None, WemLocation::Streamed, false).id;
-    let media = SoundOp::RegisterMedia(Arc::new(MediaRef { id, ..MediaRef::synthetic("tone", 480_000, 1, MIX_RATE, 220.0) }));
+    let media = register(&streamed_tone(&packages, None, 5, 480_000));
     let owner = OwnerId { world: W1, slot: 1, generation: 0 };
     let role = RoleId { owner, producer: ProducerKind::Attachment, ordinal: 0, part: 0 };
     let post = |serial: u64, event_id: u32| SoundOp::PostEvent { request: RequestId { world: W1, serial }, role, at: TickTime::at(Tick(0)), event_id, event_name: String::new(), voice: VoiceParams { persistent: true, ..VoiceParams::default() }, external: None };
     let batch = |sequence: u64, ops: Vec<SoundOp>| SoundBatch { world: W1, epoch: 0, sequence, from: Tick(sequence - 1), to: Tick(sequence), tick_rate: 60.0, discontinuity: None, scope: BatchScope::Delta, ops };
-    assert!(s.submit(batch(1, vec![media, SoundOp::LoadBanks { packages, language: None, scenario: None, sounds: Vec::new(), zone_set: None }, post(1, 1)])).is_ok());
+    assert!(s.submit(batch(1, vec![media, load_banks(&packages), post(1, 1)])).is_ok());
     let mut out = vec![0.0f32; BLOCK_FRAMES * MIX_CHANNELS];
     let mut block = |s: &mut AudioSession| {
         let ms = s.frame() * 1000 / u64::from(MIX_RATE);
@@ -433,21 +413,18 @@ fn rtpc_room_graph(p: u32) -> Arc<WwiseGraph> {
     let lin = |from: f32, to: f32| GraphPoint { from, to, interpolation: CurveShape::Linear };
     let binding = |id: u32, points: Vec<GraphPoint>| Rtpc { game_parameter_id: p, parameter: RtpcParameter(id), curve_id: id, scaling: CurveScaling::Db, points };
     let rtpcs = vec![binding(61, vec![lin(0.0, -0.5), lin(100.0, 0.0)]), binding(62, vec![lin(0.0, 0.0), lin(100.0, -0.75)])];
-    let mut graph = WwiseGraph::new(PathBuf::from("/nonexistent/blam-audio-test/sound/pc"), None);
     let share = |fx_id: u32| NodeFx { override_parent: false, bypass_bits: 0, effects: vec![FxSlot { index: 0, fx_id, is_share_set: true, is_rendered: false }] };
     let mut driven = bus(7, 0, 0.0);
     driven.fx = share(3_358_449_491);
     let mut plain = bus(8, 0, 0.0);
     plain.fx = share(9_001);
-    for o in [
+    let objects = [
         HircObject::Bus(driven),
         HircObject::Bus(plain),
         HircObject::FxShareSet(FxObject { id: 3_358_449_491, plugin_id: fx_plugin::ROOMVERB, params: block.clone(), media: Vec::new(), rtpcs }),
         HircObject::FxShareSet(FxObject { id: 9_001, plugin_id: fx_plugin::ROOMVERB, params: block, media: Vec::new(), rtpcs: Vec::new() }),
-    ] {
-        graph.insert(9, o);
-    }
-    Arc::new(graph)
+    ];
+    graph(Path::new("/nonexistent/blam-audio-test/sound/pc"), None, objects, &[])
 }
 
 /// A game-parameter change moves the RoomVerb's early (61) and late (62)
@@ -472,7 +449,7 @@ fn a_game_parameter_moves_the_roomverb_levels_through_its_rtpcs() {
     w.wwise.runtime.set_graph(graph, 0, &mut out);
     w.wwise_set_aux_sends(&mut cx, None, vec![(7, 1.0), (8, 0.5)], 0);
     assert!(w.mix.reverb.slot_holding(&driven.room.environment).is_some() && w.mix.reverb.slot_holding(&plain.room.environment).is_some());
-    let written = |w: &World, env: &str, id: u16| w.wwise.aux_fx_written.get(&(env.to_owned(), id)).copied();
+    let written = |w: &World, env: &str, id: u16| w.wwise.aux_fx_written.get(env).and_then(|written| written.get(&id)).copied();
     // Unset, no default: the block's levels stand.
     w.wwise_aux_fx_rtpcs();
     assert!(w.wwise.aux_fx_written.is_empty());
@@ -490,7 +467,7 @@ fn a_game_parameter_moves_the_roomverb_levels_through_its_rtpcs() {
     w.wwise_aux_fx_rtpcs();
     assert!(near(written(&w, &driven.room.environment, 61), 0.0));
     // No binding: no write.
-    assert!(w.wwise.aux_fx_written.keys().all(|(env, _)| env == &driven.room.environment));
+    assert!(w.wwise.aux_fx_written.keys().all(|env| env == &driven.room.environment));
     // Handing the rooms over again (a fresh instance may load the block)
     // writes the values again at the next tick.
     w.wwise_set_aux_sends(&mut cx, None, vec![(7, 0.5), (8, 1.0)], 0);

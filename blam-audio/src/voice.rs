@@ -1,6 +1,7 @@
 //! A voice renders one piece of a request (spec §3.2 "voice", §8.2): a
 //! cursor into an immutable shared clip (each voice its own: two requests
-//! of the same recording never share a position), resampling to the mix
+//! of the same recording never share a position; the clip keeps its 16-bit
+//! samples and [`Clip::sample`] reads them as `f32`), resampling to the mix
 //! rate with the piece's and the spatial pitch (clamped per title), a fade
 //! envelope in the title's shape ([`FadeCurve`]), the gain chain (piece ×
 //! control × spatial), the channel mapping ([`crate::mix::pan`]), the room
@@ -1589,14 +1590,49 @@ mod tests {
     use crate::MIX_CHANNELS;
     use blam_sim::sound::sound_commands::PieceChoice;
 
+    /// A sample as a clip stores it.
+    fn stored(sample: f32) -> i16 {
+        (sample * 32_768.0).round() as i16
+    }
+
+    /// A sample as a voice reads it back from a clip: a value of this grid
+    /// goes through [`samples_clip`] unchanged.
+    fn quantized(sample: f32) -> f32 {
+        f32::from(stored(sample)) / 32_768.0
+    }
+
+    fn samples_clip(samples: Vec<f32>, rate: u32, channels: u16) -> Arc<Clip> {
+        let frames = (samples.len() / usize::from(channels)) as u64;
+        Arc::new(Clip {
+            media: MediaId(1),
+            channels,
+            sample_rate: rate,
+            frames,
+            samples: samples.into_iter().map(stored).collect(),
+            loop_span: None,
+            seek_anchors: None,
+            markers: Vec::new(),
+            reach_chunks: Vec::new(),
+            vorbis_lap: None,
+            bank: None,
+            notes: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn a_voice_reads_the_pcm16_rails_without_changing_their_scale() {
+        let clip = samples_clip(vec![-1.0, 1.0], MIX_RATE, 2);
+        assert_eq!(sample_with_head(&clip, None, 0, 0), -1.0);
+        assert_eq!(sample_with_head(&clip, None, 0, 1), 32_767.0 / 32_768.0);
+        assert_eq!(sample_with_head(&clip, None, u64::MAX, 0), 0.0);
+    }
+
     fn clip(frames: u64, rate: u32) -> Arc<Clip> {
-        let samples: Vec<f32> = (0..frames).map(|i| ((i % 7) as f32) / 7.0).collect();
-        Arc::new(Clip { media: MediaId(1), channels: 1, sample_rate: rate, frames, samples: samples.into(), loop_span: None, seek_anchors: None, markers: Vec::new(), reach_chunks: Vec::new(), vorbis_lap: None, language_bank: None, label: "test".into(), notes: Vec::new() })
+        samples_clip((0..frames).map(|i| ((i % 7) as f32) / 7.0).collect(), rate, 1)
     }
 
     fn ramp_clip(frames: u64, rate: u32, offset: f32) -> Arc<Clip> {
-        let samples: Vec<f32> = (0..frames).map(|i| offset + i as f32 * 1.0e-3).collect();
-        Arc::new(Clip { media: MediaId(2), channels: 1, sample_rate: rate, frames, samples: samples.into(), loop_span: None, seek_anchors: None, markers: Vec::new(), reach_chunks: Vec::new(), vorbis_lap: None, language_bank: None, label: "ramp".into(), notes: Vec::new() })
+        samples_clip((0..frames).map(|i| offset + i as f32 * 1.0e-3).collect(), rate, 1)
     }
 
     fn piece() -> Piece {
@@ -1611,13 +1647,12 @@ mod tests {
     /// dry spatial gain and takes the wet control as a level above 1.
     #[test]
     fn an_apart_send_leaves_out_the_dry_spatial_gain() {
-        let dc = Arc::new(Clip { media: MediaId(9), channels: 1, sample_rate: MIX_RATE, frames: 4096, samples: vec![0.5f32; 4096].into(), loop_span: None, seek_anchors: None, markers: Vec::new(), reach_chunks: Vec::new(), vorbis_lap: None, language_bank: None, label: "dc".into(), notes: Vec::new() });
-        let piece = Piece { seq: 0, media: MediaId(9), kind: PieceKind::Impulse, gain_db: 0.0, pitch_cents: 0.0, fade_in_ms: 0.0, overlap_ms: 0.0, start_frame: 0, choice: Default::default() };
+        let dc = samples_clip(vec![0.5; 4096], MIX_RATE, 1);
         let mut c = controls();
         c.spatial.gain = 0.0;
         c.spatial.wet = 2.0;
         let run = |apart: bool| {
-            let mut v = Voice::new(&piece, QueueGeneration(0), Arc::clone(&dc));
+            let mut v = Voice::new(&piece(), QueueGeneration(0), Arc::clone(&dc));
             v.set_send_apart(apart);
             let (mut out, mut send) = (vec![0.0f32; 512], vec![0.0f32; 512]);
             v.render(&mut out, &mut send, 256, [&c, &c], true, 0);
@@ -1992,7 +2027,7 @@ mod tests {
     #[test]
     fn a_quad_voice_keeps_its_dry_lanes_on_51() {
         use crate::mix::pan::PanLaw;
-        let lanes = [0.1f32, 0.2, 0.3, 0.4];
+        let lanes = [0.125f32, 0.25, 0.375, 0.5];
         let c = samples_clip(lanes.iter().copied().cycle().take(4 * 256).collect(), MIX_RATE, 4);
         let mut v = Voice::new(&piece(), QueueGeneration(0), c);
         v.set_output(VoiceOutput { layout: OutputLayout::Surround51, law: PanLaw::EqualPower });
@@ -2032,7 +2067,7 @@ mod tests {
     /// settles and is skipped.
     #[test]
     fn a_filter_tail_rings_after_its_share_reaches_zero() {
-        let dc = Arc::new(Clip { media: MediaId(3), channels: 1, sample_rate: MIX_RATE, frames: 96_000, samples: vec![0.5f32; 96_000].into(), loop_span: None, seek_anchors: None, markers: Vec::new(), reach_chunks: Vec::new(), vorbis_lap: None, language_bank: None, label: "dc".into(), notes: Vec::new() });
+        let dc = samples_clip(vec![0.5; 96_000], MIX_RATE, 1);
         let mut v = Voice::new(&piece(), QueueGeneration(0), dc);
         let mut on = controls();
         on.spatial.obstruction = 1.0;
@@ -2062,7 +2097,7 @@ mod tests {
         assert_eq!(wet_filtered_share(0.3), 0.3);
         // A constant (DC) signal passes both filters at unity once they
         // settle: a fully obstructed source is filtered, never silenced.
-        let dc = Arc::new(Clip { media: MediaId(3), channels: 1, sample_rate: MIX_RATE, frames: 48_000, samples: vec![0.5f32; 48_000].into(), loop_span: None, seek_anchors: None, markers: Vec::new(), reach_chunks: Vec::new(), vorbis_lap: None, language_bank: None, label: "dc".into(), notes: Vec::new() });
+        let dc = samples_clip(vec![0.5; 48_000], MIX_RATE, 1);
         let mut v = Voice::new(&piece(), QueueGeneration(0), dc);
         let mut c = controls();
         c.spatial.obstruction = 1.0;
@@ -2106,7 +2141,7 @@ mod tests {
     #[test]
     fn transmission_filter_gains_scale_the_filtered_paths() {
         use blam_sim::sound::sound_environment_definitions::{FilterPair, FilterPairs};
-        let dc = Arc::new(Clip { media: MediaId(3), channels: 1, sample_rate: MIX_RATE, frames: 48_000, samples: vec![0.5f32; 48_000].into(), loop_span: None, seek_anchors: None, markers: Vec::new(), reach_chunks: Vec::new(), vorbis_lap: None, language_bank: None, label: "dc".into(), notes: Vec::new() });
+        let dc = samples_clip(vec![0.5; 48_000], MIX_RATE, 1);
         let mut c = controls();
         c.spatial.obstruction = 1.0;
         c.spatial.occlusion = 1.0;
@@ -2206,11 +2241,6 @@ mod tests {
         assert_eq!(v.remaining_frames(0.0), 1916);
     }
 
-    fn samples_clip(samples: Vec<f32>, rate: u32, channels: u16) -> Arc<Clip> {
-        let frames = (samples.len() / usize::from(channels)) as u64;
-        Arc::new(Clip { media: MediaId(4), channels, sample_rate: rate, frames, samples: samples.into(), loop_span: None, seek_anchors: None, markers: Vec::new(), reach_chunks: Vec::new(), vorbis_lap: None, language_bank: None, label: "samples".into(), notes: Vec::new() })
-    }
-
     fn wwise_voice(clip: Arc<Clip>) -> Voice {
         let mut v = Voice::new(&piece(), QueueGeneration(0), clip);
         v.set_pitch_limits(PitchLimits::WWISE);
@@ -2280,7 +2310,7 @@ mod tests {
     /// position advances 43,691 per output frame. The unity copy is exact.
     #[test]
     fn a_wwise_voice_interpolates_linearly_at_the_fixed_point_cursor() {
-        let src: Vec<f32> = (0..3_000).map(|i| ((i * 37 % 101) as f32 / 101.0) - 0.5).collect();
+        let src: Vec<f32> = (0..3_000).map(|i| quantized(((i * 37 % 101) as f32 / 101.0) - 0.5)).collect();
         let c = controls();
         let m = pan::matrix(1, &c.spatial)[0];
         let mut v = wwise_voice(samples_clip(src.clone(), 32_000, 1));
@@ -2384,7 +2414,7 @@ mod tests {
     /// (`wwise-dsp.md` §1 "Time behavior": 10 → 90 gave 20, 30, … 90).
     #[test]
     fn the_wwise_lpf_control_moves_in_eight_steps_per_block() {
-        let src: Vec<f32> = (0..4096).map(|i| ((i * 53 % 97) as f32 / 97.0) - 0.5).collect();
+        let src: Vec<f32> = (0..4096).map(|i| quantized(((i * 53 % 97) as f32 / 97.0) - 0.5)).collect();
         let c = controls();
         let m = pan::matrix(1, &c.spatial)[0];
         let mut send = vec![0.0f32; 2 * 1024];
@@ -2435,7 +2465,7 @@ mod tests {
     /// run in series, so a dry path under both is darker than under either.
     #[test]
     fn the_two_wwise_lpf_nodes_run_in_series() {
-        let src: Vec<f32> = (0..2048).map(|i| ((i * 53 % 97) as f32 / 97.0) - 0.5).collect();
+        let src: Vec<f32> = (0..2048).map(|i| quantized(((i * 53 % 97) as f32 / 97.0) - 0.5)).collect();
         let mut c = controls();
         c.spatial.wet = 1.0;
         let m = pan::matrix(1, &c.spatial)[0];
@@ -2502,9 +2532,9 @@ mod tests {
         let whole = ramp_clip(400, 44_100, 0.0);
         let first = Arc::new(Clip { frames: 200, samples: Arc::from(&whole.samples[..200]), ..(*whole).clone() });
         let mut raw = whole.samples[200..].to_vec();
-        raw[..20].fill(-5.0);
+        raw[..20].fill(i16::MIN);
         let second = Arc::new(Clip { frames: 200, samples: raw.into(), ..(*whole).clone() });
-        let head: Arc<[f32]> = Arc::from(&whole.samples[200..220]);
+        let head: Arc<[f32]> = (200..220).map(|frame| whole.sample(frame, 0)).collect();
         let mut reference = vec![0.0f32; 1024];
         let n = Voice::new(&piece(), QueueGeneration(0), Arc::clone(&whole)).render(&mut reference, &mut send, 400, [&c, &c], true, 0).frames;
         let mut seamed = vec![0.0f32; 1024];
