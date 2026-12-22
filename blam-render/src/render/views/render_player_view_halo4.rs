@@ -829,6 +829,8 @@ impl Transparents {
             return;
         }
         let sort = |id, tags, stipple| {
+            // Patchy fog compares against and samples this same depth.
+            // Keep it read-only in the sky sort too, which warms fog passes.
             let mut stage = transparents_stage(id, lit_targets(), TRANSPARENT_ENTRY);
             stage.stencil_reference = SURFACE_REFERENCE;
             if let StageKind::Draw(draw) = &mut stage.kind {
@@ -1195,8 +1197,13 @@ mod tests {
         stages.push(StageDesc { targets: picture(TargetId::BloomFull), ..StageDesc::clear(StageId::Clear) });
         read_earlier_pictures(&mut stages);
         for id in [StageId::SkyTransparents, StageId::Transparents] {
-            let reads = &stage(&stages, id).reads;
+            let sorted = stage(&stages, id);
+            assert_eq!(sorted.targets.depth, Some(TargetRef::Depth));
+            assert!(sorted.depth_read_only);
+            let reads = &sorted.reads;
             let times = |target| reads.iter().filter(|(read, _)| *read == target).count();
+            assert_eq!(times(TargetRef::Depth), 1);
+            assert!(reads.contains(&(TargetRef::Depth, Read::Material)));
             assert_eq!(times(TargetRef::Frame(TargetId::FogTable)), 1);
             assert_eq!(times(ALBEDO_TARGET), 1);
             assert_eq!(times(TargetRef::Frame(TargetId::BloomFull)), 0);

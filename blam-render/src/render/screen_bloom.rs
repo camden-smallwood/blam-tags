@@ -753,6 +753,14 @@ pub struct BloomChain {
     exposure: ScreenPass,
 }
 
+const POINT_TEXT: &str = r"
+fn point(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(t));
+    let pixel = vec2<i32>(floor(uv * vec2<f32>(size)));
+    return textureLoad(t, clamp(pixel, vec2<i32>(0), size - vec2<i32>(1)), 0);
+}
+";
+
 const HDR: TargetRef = TargetRef::Hdr;
 const HALF: TargetRef = TargetRef::Frame(TargetId::BloomHalf);
 /// Halo 3: the second halved picture. Reach: the quarter-size curve.
@@ -772,14 +780,19 @@ impl BloomChain {
 
     pub fn new(rules: &'static BloomRules) -> Self {
         let storage = storage_text(rules.stored_scale, rules.stored_most);
-        let add = |label, inputs, value: &str| {
+        let add = |label, with_shafts, value: &str| {
+            let (inputs, filter, fine_sample) = if with_shafts {
+                (3, POINT_TEXT, "point(input0, uv)")
+            } else {
+                (2, "", "bilinear(input0, uv)")
+            };
             let body = format!(
-                r"{storage}
+                r"{storage}{filter}
 @fragment
 fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
     let uv = frag.xy / rows[0].xy;
     let k = rows[1].rgb;
-    let fine = real(bilinear(input0, uv));
+    let fine = real({fine_sample});
     let coarse = real(bilinear(input1, uv));
     return stored({value});
 }}
@@ -792,9 +805,10 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
             BloomCurve::Halo3 { .. } | BloomCurve::Reach => "vec4<f32>(k * fine.rgb + coarse.rgb, 1.0)",
             BloomCurve::Halo4 => "vec4<f32>(k, dot(k, vec3<f32>(0.299, 0.587, 0.114))) * fine + coarse",
         };
-        // Pass 10.
+        // Explicit 10 entry 1 uses point, bilinear, point for the three
+        // inputs (Halo 4 0x140C4A100, H2A 0x1408BB3B0).
         let add_text = "vec4<f32>(k * fine.rgb * coarse.a + coarse.rgb, coarse.a)";
-        let shafts_text = "vec4<f32>(k * fine.rgb * coarse.a + coarse.rgb + bilinear(input2, uv).rgb, coarse.a)";
+        let shafts_text = "vec4<f32>(k * fine.rgb * coarse.a + coarse.rgb + point(input2, uv).rgb, coarse.a)";
         let [across, down] = blur_passes(rules.offsets, rules.stored_scale, rules.stored_most);
         Self {
             rules,
@@ -806,9 +820,9 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
             gaussian: ScreenPass::new("bloom gaussian", 1, 1, &format!("{storage}{}", gaussian_text(rules.gaussian))),
             across,
             down,
-            add_alpha1: add("bloom add alpha1", 2, add_alpha1),
-            add: add("bloom add", 2, add_text),
-            add_shafts: matches!(rules.curve, BloomCurve::Halo4).then(|| add("bloom add with shafts", 3, shafts_text)),
+            add_alpha1: add("bloom add alpha1", false, add_alpha1),
+            add: add("bloom add", false, add_text),
+            add_shafts: matches!(rules.curve, BloomCurve::Halo4).then(|| add("bloom add with shafts", true, shafts_text)),
             exposure: exposure_pass(rules),
         }
     }

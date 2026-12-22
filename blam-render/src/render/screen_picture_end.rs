@@ -492,7 +492,7 @@ impl FrameFeature<Halo4Game> for PictureEnd {
         }
         let grade = |i: usize| view.grading.tables.get(i).map(|(table, weight)| Grading::Table { table: table.clone(), weight: *weight });
         let [first, second] = [grade(0), grade(1)];
-        let shafts = self.game == GameId::Halo4 && view.shafts.is_some();
+        let shafts = view.shafts.is_some() && cx.input.layers.shown(Layer::Flares);
         let bloomed = self.bloom(cx, &view.camera_effects, first.as_ref().unwrap_or(&Grading::None), second.as_ref(), shafts, Halo4Slot::Bloom, out);
         if let Some(h4) = &self.h4 {
             let bloom_size = self.bloom.as_ref().filter(|_| bloomed).map(|chain| chain.small_size(cx.caps.size));

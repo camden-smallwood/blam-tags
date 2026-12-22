@@ -1,823 +1,501 @@
-//! Halo 4's volume fog on the wgpu renderer (G-H4e; 1-h4 §5.5): the
-//! instanced geometry whose `material_shader` carries `is_volume_fog` (flag
-//! bit 4; the kit's `explicit_shaders\effects\volume_fog`), drawn into the
-//! volume fog surface in stage 10, blurred, and applied as a queued
-//! transparent.
-//!
-//! Read in MCC (`halo4_tag_test`), the 360 (`midnight_tag_debug`) agreeing
-//! except where named:
-//!
-//! - **Queue** (`c_structure_renderer::render_instance_part` M `0x14088D060`):
-//!   a part whose shader has flag 4 is queued with flags 4, | 2 when the
-//!   camera is inside: its distance to the instance's world sphere centre is
-//!   at most radius + near (camera +92) and its distance to the instance's
-//!   world box at most the near (`sub_1400B3630`, the point-to-box test). The
-//!   nearest distance `max(0, d − r)` over the queued parts is kept.
-//! - **Stage 10** (`c_player_view::RenderFogVolumes` M `0x1408B5310`, X
-//!   `0x82968480`): only when the default atmosphere's volume fog intensity
-//!   (+348) is not 0 and a part was queued. Surface 57 (`volume_fog`,
-//!   R16G16_FLOAT, full size) cleared to 0; `vs_projectionScaleOffset` =
-//!   `(1/(f−n), −n/(f−n), 1/n, −(f−n)/(fn))` (reversed depth: `1/f`,
-//!   `(f−n)/(fn)`), so `1 / (z + d·w)` is the linear depth; the queued parts
-//!   drawn (`sub_1408F18B0(6, ..)`); then `copy(39 downsample_4x4_block,
-//!   57 → 58)` (the 360 copies with 29 `downsample_2x2`) and
-//!   `gaussian_blur_fixed(58, 59, 1, 1)` (11 across, 34 down, ×1).
-//! - **Each part** (`sub_14088E400`): `ps_material_generic_parameters[0]` =
-//!   `(max(0, d − r), d, d − r)`; when inside, pass 14 (entry 28
-//!   `volume_fog_stencil`: stencil mode 0x24, no cull, z off, no colour);
-//!   pass 15 (entry 29 `volume_fog_depth`: mode 0x25, no cull, z tested
-//!   read-only, RGB written, the material's blend: the bake makes every
-//!   volume-fog material additive); then `depth_overlap_fix`: mode 0x26, z
-//!   off, R written, explicit 25 entry 13 (`shadow_generate`:
-//!   `correct_fog_depth`, the scene depth's linear distance) over the
-//!   screen, still additive (`sub_1408BD080` sets no blend).
-//! - **Stencil** (`c_rasterizer_states::set_stencil_mode` M `0x140857E90`):
-//!   0x24 and 0x25 = always, pass → invert, reference / read / write 0x40;
-//!   0x26 = equal, pass → zero, all 0x40. So bit 6 ends set where an odd
-//!   number of the part's faces lie behind the scene (pass 14 counts every
-//!   face, pass 15 those in front): there the far side is hidden, and the
-//!   fix adds the scene's distance in its place.
-//! - **Apply** (`sub_1408B9020` M, X `render_volume_fog` `0x83AF4768`,
-//!   queued at the nearest distance): explicit 25 entry 0 (`_default`),
-//!   `ps_material_object_parameters[0]` = (the blended volume fog colour,
-//!   **intensity × 32**; the 360 does not scale), surface 58 clamped and
-//!   bilinear, alpha blend mode 3, RGB written, a full-screen quad; when the
-//!   nearest distance is above 0, z mode 1 with `vs_projectionScaleOffset.x`
-//!   its projected depth, else z off. `alpha = intensity · saturate(R − G)`
-//!   unclamped: past 1 the blend weighs the scene below 0 (MCC's R11G11B10F
-//!   accumulation clamps that at 0; the executor's RGBA16F keeps it).
-//!
-//! Here: the executor attaches the depth read-only to sample it, which
-//! stops stencil writes, so mode 0x26's zero is its own stage after the fix
-//! (a no-colour quad, always, pass → zero on bit 6: the same state after);
-//! a first such stage clears bit 6 and the surface. A part's visibility is
-//! its sphere against the frustum (the game's is the transparent queue's).
-//! The apply sorts among the transparents: `c_player_view::QueueVolumeFog`
-//! (`midnight_tag_debug.xex`, called from `c_player_view::render`) adds it
-//! to `c_transparency_renderer` at the render camera's position + forward ×
-//! the nearest part's distance, in the atmosphere globals' `Transparent
-//! sort layer` (invalid taken as normal), as `queue_patchy_fog` does with
-//! its fixed distance. Here on a quad of its own per depth mode
-//! ([`VolumeFogSorted`]), drawn by the sorted transparents from the frame's
-//! visible set. A still
-//! view holds one moment: nothing here reads time.
+//! Halo 4's instanced volume fog (`RenderFogVolumes`, `0x1408B5310`).
+//! The depth pass counts faces in stencil bit 6. A read-only overlap draw
+//! substitutes the scene depth for a hidden back face, then a second draw
+//! clears just bit 6, since the sampled depth/stencil attachment is read-only.
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{ops::Range, sync::Arc};
 
-use blam_sim::sky_atm::atmosphere_fog_halo4::Halo4Atmosphere;
-use blam_sim::sky_atm::patchy_fog_halo4::{Halo4PatchyFogLevel, Halo4VolumeFog, camera_inside, part_distances};
-use blam_tags::math::RealPoint3d;
+use blam_shade::interface::TextureKind;
+use blam_shade::shader_library::VertexType;
+use blam_shade::shader_library::engine_shaders::{HALO4_VOLUME_FOG, HALO4_VOLUME_FOG_SHADOW_GENERATE};
+use blam_shade::stage::ShaderStage;
+use blam_shade::uniform_writer::UniformValue;
+use blam_sim::camera::camera_rules::CameraRules;
+use blam_sim::render::render_view::{View, mat_vec};
+use blam_sim::render_methods::material_halo4::explicit_shader_path;
+use blam_sim::render_methods::render_method_forms::FinishedMaterial;
+use blam_sim::sky_atm::patchy_fog_halo4::{camera_inside, part_distances};
+use blam_tags::math::real_math::{Aabb, BoundingSphere, SphereTest, dot, sphere_test};
 
-use crate::decorators::decorators_halo4::{TechniqueRef, share_slot_samplers, translated_pass_by};
-use crate::sky_atm::atmosphere_fog_halo4::fog_layout;
-use crate::render::views::render_player_view_halo4::BILINEAR_CLAMP;
-use crate::render::views::render_player_view_halo4::H4Exposure;
-use crate::render::views::render_player_view_halo4::h4_level_frame_value;
-use crate::render_methods::render_method_submit_halo4::H4LevelGlobals;
-use crate::rasterizer::rasterizer_shader_definitions_halo4::H4Shaders;
-use crate::render_methods::render_method_submit::Gen3Material;
-use blam_sim::render_methods::render_method_types::Gen3Value;
-use blam_shade::shader_compiler::material_shader_halo4::ExplicitStage;
-use crate::rasterizer::rasterizer_shader_definitions_halo4::h4_explicit_path;
-use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use blam_sim::render::render_view::View;
-use crate::render::views::render_player_view::constant_texture;
-use crate::render_methods::render_method_submit::{MemberValue, write_member};
+use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
 use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey, StencilKey};
-use crate::rasterizer::{PassState, SamplerState, ShaderId};
-use blam_tags::math::real_math::Aabb;
-use blam_tags::math::real_math::BoundingSphere;
-use blam_tags::math::real_math::SphereTest;
-use blam_tags::math::real_math::sphere_test;
-use crate::render::render_transparents::ViewSorted;
-use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render_methods::render_method_submit::DrawContext;
-use crate::render::render_instance::DrawableTags;
-use crate::render_methods::render_method_submit::EntryName;
-use crate::render::render_instance::Instance;
-use crate::render_methods::render_method_submit::MaterialPasses;
-use crate::render_methods::render_method_submit::PassRef;
-use crate::render_methods::render_method_submit::VertexKind;
+use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
+use crate::rasterizer::rasterizer_wgsl::BILINEAR_WGSL;
+use crate::rasterizer::{PassState, SamplerState};
+use crate::render::render_frame_ids::{StageId, TargetId};
+use crate::render::render_frame_slots::Halo4Slot;
+use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, ViewContext};
+use crate::render::render_instance::{DrawableTags, PartChoice};
+use crate::render::render_layer_filter::Layer;
+use crate::render::render_mesh::{PartKind, SortPlane};
+use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_stages::{ClearValues, Content, DrawOrder, DrawOverrides, DrawStage, OverrideValue, PassFilter, Read, Select, StageDesc, StageParts, StageView, TargetDesc, TargetRef, TargetSet, TargetSize};
+use crate::render::render_structure::{InstanceOrigin, SceneOrigins};
+use crate::render::render_transparents::TRANSPARENT_ENTRY;
 use crate::render::render_visibility::VisibleSet;
-use crate::render::render_stages::TargetRef;
-use crate::render::{ClearValues, PassFilter, Select, StageDesc, StageKind, StageView, TargetDesc, TargetSet};
-use blam_shade::interface::WgpuInterface;
+use crate::render::views::game_views::{Halo4Game, Halo4View, Halo4ViewState};
+use crate::render_methods::gen3_entries::{VOLUME_FOG_DEPTH, VOLUME_FOG_STENCIL};
+use crate::render_methods::material_build::request_ahead;
+use crate::render_methods::render_method_submit::{DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialId, MaterialPasses, MaterialTexture, PassRef, VertexKind};
+use crate::render_methods::shader_pass::ShaderPass;
+use crate::sky_atm::atmosphere_fog_halo4::{engine_texture, fog_layout, screen_material, screen_row, screen_stage};
 
-/// `volume_fog`'s place in `rasterizer_globals.explicit shaders`.
-pub const VOLUME_FOG_EXPLICIT: usize = 25;
-/// Pass 14 / entry 28 and pass 15 / entry 29 on the parts' own materials.
-pub const VOLUME_FOG_STENCIL: EntryName = EntryName("halo4_volume_fog_stencil");
-pub const VOLUME_FOG_DEPTH: EntryName = EntryName("halo4_volume_fog_depth");
-/// Explicit 25 entry 13 (`depth_overlap_fix`).
-pub const VOLUME_FOG_FIX: EntryName = EntryName("halo4_volume_fog_fix");
-/// Explicit 25 entry 0, depth tested (nearest distance above 0) or not.
-pub const VOLUME_FOG_APPLY: EntryName = EntryName("halo4_volume_fog_apply");
-pub const VOLUME_FOG_APPLY_UNTESTED: EntryName = EntryName("halo4_volume_fog_apply_untested");
-/// The stencil bit modes 0x24–0x26 count in.
-pub const VOLUME_FOG_BIT: u32 = 0x40;
-/// MCC's scale of the intensity in the apply (`sub_1408B9020`); the 360's is 1.
-pub const MCC_INTENSITY_SCALE: f32 = 32.0;
-/// Surfaces 57–59's divisors.
-pub const VOLUME_FOG_DIVISORS: [u32; 3] = [1, 4, 4];
+const FIX: EntryName = EntryName("halo4_volume_fog_fix");
+const RESET: EntryName = EntryName("halo4_volume_fog_reset");
+const DOWNSAMPLE: EntryName = EntryName("halo4_volume_fog_downsample");
+const BLUR_ACROSS: EntryName = EntryName("halo4_volume_fog_blur_across");
+const BLUR_DOWN: EntryName = EntryName("halo4_volume_fog_blur_down");
+const STENCIL_BIT: u32 = 0x40;
+const FULL: TargetRef = TargetRef::Frame(TargetId::VolumeFogDepth);
+const SMALL: TargetRef = TargetRef::Frame(TargetId::VolumeFog);
+const SCRATCH: TargetRef = TargetRef::Frame(TargetId::VolumeFogScratch);
+const RGB: u8 = wgpu::ColorWrites::COLOR.bits() as u8;
 
-/// Surfaces 57, 58, 59 (`volume_fog`, `_small`, `_small_temp`: R16G16_FLOAT
-/// at 1/1, 1/4, 1/4), after `base`.
-pub fn volume_fog_targets() -> Vec<TargetDesc> {
-    let format = wgpu::TextureFormat::Rg16Float;
-    vec![
-        TargetDesc { name: "volume_fog", format, size: None },
-        TargetDesc::divided("volume_fog_small", format, VOLUME_FOG_DIVISORS[1]),
-        TargetDesc::divided("volume_fog_small_temp", format, VOLUME_FOG_DIVISORS[2]),
-    ]
+#[derive(Clone)]
+struct VolumePart {
+    instance: u32,
+    indices: Arc<[u16]>,
+    sphere: BoundingSphere,
+    bounds: Aabb,
+    part_bounds: Aabb,
+    registers: [[f32; 4]; 2],
 }
 
-/// A stencil state on both faces (the modes are two-sided alike).
+pub struct H4VolumeFog {
+    parts: Arc<[VolumePart]>,
+    fix: u32,
+    reset_and_blur: u32,
+}
+
+impl H4VolumeFog {
+    pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
+        Self::from_scene(cx, sink, None)
+    }
+
+    /// Volume parts are found after structure has been dressed and merged.
+    /// The authored sphere is used for distances; the placed bounds give
+    /// the overlap draw's conservative pixel rectangle.
+    pub fn from_scene(cx: &LoadCx<'_>, sink: &mut SceneSink, origins: Option<&SceneOrigins>) -> Result<Option<Self>, LoadError> {
+        let Some(level) = cx.level else { return Ok(None) };
+        if !cx.options.game_shaders || level.assembly.halo4().is_none() {
+            return Ok(None);
+        }
+        let mut parts = Vec::new();
+        for (slot, instance) in sink.scene.instances.iter().enumerate() {
+            if !instance.tags.intersects(DrawableTags::INSTANCE) {
+                continue;
+            }
+            let Some(mesh) = sink.scene.meshes.get(instance.mesh.0 as usize) else { continue };
+            let bounds = mesh.desc.bounds.transformed(&instance.transform);
+            let authored = origins.and_then(|origins| {
+                let InstanceOrigin::Instance { bsp, index } = *origins.instances.get(slot)? else { return None };
+                let model = &level.bsps.iter().find(|loaded| loaded.index == bsp)?.structure;
+                let placement = model.instances.get(usize::from(index))?;
+                let p = placement.world_sphere_center;
+                Some(BoundingSphere { center: [p.x, p.y, p.z], radius: placement.world_sphere_radius })
+            });
+            let sphere = authored.unwrap_or_else(|| mesh.local_sphere().transformed(&instance.transform));
+            for (part, desc) in mesh.desc.parts.iter().enumerate() {
+                let Ok(part) = u16::try_from(part) else { continue };
+                if !match &instance.parts {
+                    PartChoice::All => true,
+                    PartChoice::Some(parts) => parts.contains(&part),
+                    PartChoice::None => false,
+                } {
+                    continue;
+                }
+                let Some(material) = sink.scene.materials.get(desc.material.0 as usize) else { continue };
+                if material.passes.pass(VOLUME_FOG_DEPTH, VertexKind::World).is_none() {
+                    continue;
+                }
+                let registers = if let Some(origin) = &material.origin {
+                    let form = cx.tags.runtime::<FinishedMaterial>(&origin.shader, &origin.place)?;
+                    [form.submit.register(160), form.submit.register(161)]
+                } else {
+                    [[0.0; 4]; 2]
+                };
+                let part_bounds = origins.and_then(|source| source.part(instance.mesh, usize::from(part)))
+                    .and_then(|part| part.bounds).map_or(bounds, |bounds| bounds.transformed(&instance.transform));
+                parts.push(VolumePart { instance: slot as u32 + sink.base.instance, indices: Arc::from([part]), sphere, bounds, part_bounds, registers });
+            }
+        }
+        if parts.is_empty() {
+            return Ok(None);
+        }
+
+        let build = cx.materials()?;
+        let depth = engine_texture(build, HALO4_VOLUME_FOG_SHADOW_GENERATE, 0, &["depth_sampler", "depth_samplerTexture"])?;
+        let fix = ShaderPass::engine(build, HALO4_VOLUME_FOG_SHADOW_GENERATE, 0).map_err(LoadError::Failed)?
+            .entry(FIX).layout(fog_layout().id()).state(fix_state())
+            .texture(depth, MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp()));
+        let fix = screen_material(sink, fix)?;
+        let fix = screen_row(sink, &[fix], true, Layer::Fog);
+        let parts: Arc<[VolumePart]> = parts.into();
+
+        // The technique's screen vertex is needed: it carries the nearest
+        // part's projected depth, used to test the apply.
+        let volume_sampler = engine_texture(build, HALO4_VOLUME_FOG, 0, &["fog_volume_sampler", "fog_volume_samplerTexture"])?;
+        let shader = explicit_shader_path(cx.tags, 25, "explicit pixel shader").map_err(LoadError::Failed)?;
+        let apply_parts = Arc::clone(&parts);
+        let apply = ShaderPass::technique(build, &shader, "_default", VertexType::Screen).map_err(LoadError::Failed)?
+            .entry(TRANSPARENT_ENTRY).layout(fog_layout().id()).state(apply_state())
+            .texture(volume_sampler, MaterialTexture::frame(SMALL, SamplerState::bilinear_clamp()))
+            .draw_values(&["vs_projectionScaleOffset", "ps_material_object_parameters"], Arc::new(move |draw, slots| {
+                let Some(view) = draw.frame.game.halo4() else { return };
+                let nearest = view.volume_fog.parts.iter().filter_map(|&(index, _)| apply_parts.get(index as usize))
+                    .map(|part| part_distances(draw.view.position, &part.sphere)[0]).fold(f32::INFINITY, f32::min);
+                let mut projection = depth_constants(draw.view);
+                projection[0] = if nearest > 0.0 && nearest.is_finite() {
+                    let clip = mat_vec(&draw.view.projection, [0.0, 0.0, -nearest, 1.0]);
+                    clip[2] / clip[3]
+                } else {
+                    1.0
+                };
+                slots.set(0, UniformValue::Vec4(projection));
+                let fog = view.fog.extras.volume;
+                let [r, g, b] = fog.color;
+                // Sapien 0x1408B9020 submits the blended intensity times 32.
+                slots.set(1, UniformValue::Rows(&[[r, g, b, 32.0 * fog.intensity], [0.0; 4], [0.0; 4], [0.0; 4]]));
+            })).build().map_err(LoadError::Failed)?;
+        let apply = Arc::new(SortedVolume { apply, parts: Arc::clone(&parts) });
+        request_ahead(cx.sink, &*apply);
+        let apply = sink.material(MaterialEntry { passes: apply, origin: None, wants_scope_camera: false });
+        let sorted_row = screen_row(sink, &[apply], true, Layer::Fog);
+        let row = &mut sink.scene.instances[(sorted_row - sink.base.instance) as usize];
+        row.tags = DrawableTags::PATCHY_FOG.union(DrawableTags::SKY);
+        sink.scene.meshes[(row.mesh.0 - sink.base.mesh) as usize].desc.parts[0].kind = PartKind::Transparent;
+
+        let reset = ShaderPass::wgsl(
+            ShaderStage::wgsl("volume fog screen vertex", SCREEN_VERTEX, "vs_main"),
+            Some(ShaderStage::wgsl("volume fog stencil reset", "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }", "fs_main")),
+            &[],
+        ).entry(RESET).layout(screen_quad_layout().id()).state(reset_state());
+        let materials = [
+            screen_material(sink, reset)?,
+            blur_material(sink, DOWNSAMPLE, FULL, DOWNSAMPLE_TAPS)?,
+            blur_material(sink, BLUR_ACROSS, SMALL, ACROSS_TAPS)?,
+            blur_material(sink, BLUR_DOWN, SCRATCH, DOWN_TAPS)?,
+        ];
+        let reset_and_blur = screen_row(sink, &materials, false, Layer::Fog);
+        Ok(Some(Self { parts, fix, reset_and_blur }))
+    }
+
+    fn draw_parts(&self, view: &View, parts: impl IntoIterator<Item = (u32, [u32; 4])>, warm: bool, out: &mut StageList<Halo4Game>) {
+        let volume_targets = TargetSet { color: vec![FULL], depth: Some(TargetRef::Depth), inputs: Vec::new() };
+        let reset = |scissor| StageDesc {
+            targets: volume_targets.clone(),
+            scissor,
+            ..screen_stage(StageId::VolumeFogClear, view, self.reset_and_blur, RESET, Vec::new())
+        };
+        let slot = Halo4Slot::VolumeFogMap;
+        out.push(slot, StageDesc { clear: Some(ClearValues { color: Some([0.0; 4]), ..Default::default() }), ..reset(None) });
+        let near = CameraRules::HALO4.near;
+        for (index, scissor) in parts {
+            let Some(part) = self.parts.get(index as usize) else { continue };
+            let distances = part_distances(view.position, &part.sphere);
+            let mut values = projection_values(depth_constants(view));
+            values.push((None, "ps_material_generic_parameters", fog_parameter(distances)));
+            if warm || camera_inside(view.position, near, &part.sphere, &part.bounds) {
+                out.push(slot, part_draw(view, part, StageId::VolumeFogStencil, VOLUME_FOG_STENCIL, &volume_targets, values.clone()));
+            }
+            out.push(slot, part_draw(view, part, StageId::VolumeFogDepth, VOLUME_FOG_DEPTH, &volume_targets, values.clone()));
+            values.push((None, "user_parameter_160", OverrideValue::Vec4(part.registers[0])));
+            values.push((None, "user_parameter_161", OverrideValue::Vec4(part.registers[1])));
+            out.push(slot, StageDesc {
+                targets: volume_targets.clone(),
+                reads: vec![(TargetRef::Depth, Read::Material)],
+                scissor: Some(scissor),
+                depth_read_only: true,
+                stencil_reference: STENCIL_BIT,
+                ..screen_stage(StageId::VolumeFogOverlap, view, self.fix, FIX, values)
+            });
+            out.push(slot, reset(Some(scissor)));
+        }
+        for (entry, from, to) in [(DOWNSAMPLE, FULL, SMALL), (BLUR_ACROSS, SMALL, SCRATCH), (BLUR_DOWN, SCRATCH, SMALL)] {
+            out.push(slot, StageDesc {
+                targets: TargetSet { color: vec![to], ..Default::default() },
+                reads: vec![(from, Read::Material)],
+                content: Content::Overwrite,
+                ..screen_stage(StageId::VolumeFogBlur, view, self.reset_and_blur, entry, Vec::new())
+            });
+        }
+    }
+}
+
+impl LayerOutput for H4VolumeFog {
+    fn rebase(&mut self, at: SceneBase) {
+        self.fix += at.instance;
+        self.reset_and_blur += at.instance;
+        for part in Arc::make_mut(&mut self.parts) {
+            part.instance += at.instance;
+        }
+    }
+}
+
+impl FrameFeature<Halo4Game> for H4VolumeFog {
+    fn view(&self, cx: &ViewContext<'_>, _state: &mut Halo4ViewState, out: &mut Halo4View) {
+        if out.fog.extras.volume.intensity == 0.0 {
+            return;
+        }
+        let view = &cx.input.view;
+        for (index, _, scissor, inside) in visible_parts(&self.parts, view) {
+            out.volume_fog.camera_inside |= inside;
+            out.volume_fog.parts.push((index, scissor));
+        }
+    }
+
+    fn targets(&self, _cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
+        let format = wgpu::TextureFormat::Rg16Float;
+        out.extend([
+            TargetDesc::full(TargetId::VolumeFogDepth, format),
+            TargetDesc::divided(TargetId::VolumeFog, format, 4),
+            TargetDesc::divided(TargetId::VolumeFogScratch, format, 4),
+        ]);
+    }
+
+    fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) {
+        let Some(view) = cx.game.halo4() else { return };
+        if !view.volume_fog.parts.is_empty() {
+            self.draw_parts(&cx.input.view, view.volume_fog.parts.iter().copied(), false, out);
+        }
+    }
+
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) {
+        let view = &cx.input.view;
+        let rect = [0, 0, view.size[0], view.size[1]];
+        self.draw_parts(view, (0..self.parts.len()).map(|index| (index as u32, rect)), true, out);
+    }
+}
+
+struct SortedVolume {
+    apply: Arc<ShaderPass>,
+    parts: Arc<[VolumePart]>,
+}
+
+impl MaterialPasses for SortedVolume {
+    fn revision(&self) -> u64 { self.apply.revision() }
+    fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> { self.apply.pass(entry, vertex) }
+    fn facts(&self, entry: EntryName) -> EntryFacts { self.apply.facts(entry) }
+    fn bind(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) { self.apply.bind(entry, draw, out); }
+    fn bind_draw(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) { self.apply.bind_draw(entry, draw, out); }
+    fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) { self.apply.images(visit); }
+    fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) { self.apply.passes(visit); }
+
+    fn live_indices(&self, _entry: EntryName, draw: &DrawContext<'_>) -> Option<Range<u32>> {
+        let queued = draw.frame.game.halo4().is_some_and(|view| !view.volume_fog.parts.is_empty());
+        (draw.stage != StageId::Transparents || !queued).then_some(0..0)
+    }
+
+    fn view_sort(&self, view: &View) -> Option<([f32; 3], SortPlane)> {
+        // QueueVolumeFog places its plane at the nearest part (the call
+        // from Sapien 0x140C70460 for 0x140C732F0).
+        let distance = visible_parts(&self.parts, view).map(|(_, part, _, _)| part_distances(view.position, &part.sphere)[0])
+            .fold(f32::INFINITY, f32::min);
+        if !distance.is_finite() {
+            return None;
+        }
+        let point = std::array::from_fn(|axis| view.position[axis] + view.forward[axis] * distance);
+        let normal = view.forward.map(|value| -value);
+        Some((point, SortPlane { plane: [normal[0], normal[1], normal[2], dot(normal, point)], radius: distance }))
+    }
+}
+
+fn visible_parts<'a>(parts: &'a [VolumePart], view: &'a View) -> impl Iterator<Item = (u32, &'a VolumePart, [u32; 4], bool)> {
+    let frustum = view.frustum();
+    parts.iter().enumerate().filter_map(move |(index, part)| {
+        if sphere_test(&frustum, &part.sphere) == SphereTest::Outside {
+            return None;
+        }
+        let inside = camera_inside(view.position, CameraRules::HALO4.near, &part.sphere, &part.bounds);
+        Some((index as u32, part, part_scissor(view, &part.part_bounds, inside)?, inside))
+    })
+}
+
+/// Finite reversed perspective: for fixed camera Z, `depth = A / d + B`.
+/// Sapien's linear depth registers are `1 / (z + depth * w)` (H4-Q62).
+fn depth_constants(view: &View) -> [f32; 4] {
+    let a = view.projection[3][2] / -view.projection[2][3];
+    let b = view.projection[2][2] / view.projection[2][3];
+    let near = a / (1.0 - b);
+    let far = -a / b;
+    [1.0 / (far - near), -near / (far - near), -b / a, 1.0 / a]
+}
+
+fn projection_values(projection: [f32; 4]) -> Vec<(Option<u32>, &'static str, OverrideValue)> {
+    vec![(None, "vs_projectionScaleOffset", OverrideValue::Vec4(projection))]
+}
+
+fn fog_parameter(row: [f32; 4]) -> OverrideValue {
+    OverrideValue::Rows(Arc::from([row, [0.0; 4], [0.0; 4], [0.0; 4]]))
+}
+
+fn part_draw(view: &View, part: &VolumePart, id: StageId, entry: EntryName, targets: &TargetSet, values: Vec<(Option<u32>, &'static str, OverrideValue)>) -> StageDesc {
+    StageDesc {
+        targets: targets.clone(),
+        stencil_reference: STENCIL_BIT,
+        view: Some(Arc::new(StageView { view: *view, visible: Some(VisibleSet::new(vec![(part.instance, 1.0)], Vec::new())), viewport: None })),
+        ..StageDesc::draw(id, DrawStage {
+            select: Select { tags: DrawableTags::INSTANCE, pass: PassFilter::All },
+            entry,
+            order: DrawOrder::AsListed,
+            parts: Some(Arc::new(StageParts(vec![(part.instance, Arc::clone(&part.indices))]))),
+            overrides: Some(Arc::new(DrawOverrides { values, ..Default::default() })),
+            ..Default::default()
+        })
+    }
+}
+
+fn part_scissor(view: &View, bounds: &Aabb, inside: bool) -> Option<[u32; 4]> {
+    let [width, height] = view.size;
+    let full = [0, 0, width, height];
+    if inside || bounds.is_empty() {
+        return Some(full);
+    }
+    let mut min = [f32::INFINITY; 2];
+    let mut max = [f32::NEG_INFINITY; 2];
+    for corner in 0..8 {
+        let xyz = std::array::from_fn(|axis| if corner & (1 << axis) == 0 { bounds.min[axis] } else { bounds.max[axis] });
+        let [x, y, z, w] = view.clip(xyz);
+        // A bound touching the near plane can cover pixels outside the
+        // corner rectangle. The stencil and its reset must cover them too.
+        if w <= 0.0 || z >= w || ![x, y, z, w].into_iter().all(f32::is_finite) {
+            return Some(full);
+        }
+        for (axis, projected) in [x, y].into_iter().enumerate() {
+            let uv = projected / w * 0.5 + 0.5;
+            min[axis] = min[axis].min(uv);
+            max[axis] = max[axis].max(uv);
+        }
+    }
+    let [x, y] = std::array::from_fn(|i| (min[i] * view.size[i] as f32).floor().clamp(0.0, view.size[i] as f32) as u32);
+    let [right, bottom] = std::array::from_fn(|i| (max[i] * view.size[i] as f32).ceil().clamp(0.0, view.size[i] as f32) as u32);
+    (right > x && bottom > y).then(|| [x, y, right - x, bottom - y])
+}
+
 fn stencil(compare: wgpu::CompareFunction, pass_op: wgpu::StencilOperation, read_mask: u32, write_mask: u32) -> StencilKey {
     let face = wgpu::StencilFaceState { compare, fail_op: wgpu::StencilOperation::Keep, depth_fail_op: wgpu::StencilOperation::Keep, pass_op };
     StencilKey::new(&wgpu::StencilState { front: face, back: face, read_mask, write_mask })
 }
 
-/// Modes 0x24 / 0x25: always, pass → invert bit 6.
-pub fn invert_stencil() -> StencilKey {
-    stencil(wgpu::CompareFunction::Always, wgpu::StencilOperation::Invert, VOLUME_FOG_BIT, VOLUME_FOG_BIT)
+fn reset_state() -> PassState {
+    PassState {
+        depth_write: false,
+        depth_compare: CompareKey::new(wgpu::CompareFunction::Always),
+        stencil: stencil(wgpu::CompareFunction::Always, wgpu::StencilOperation::Zero, 0, STENCIL_BIT),
+        cull: CullKey::NONE, write_mask: [0; 4],
+        ..PassState::default()
+    }
 }
 
-/// Mode 0x26's test (equal on bit 6); its zero is [`clear_bit_state`]'s.
-pub fn fix_stencil() -> StencilKey {
-    stencil(wgpu::CompareFunction::Equal, wgpu::StencilOperation::Keep, VOLUME_FOG_BIT, 0)
-}
-
-fn additive() -> BlendKey {
+fn fix_state() -> PassState {
     let one = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
-    BlendKey::new(Some(wgpu::BlendState { color: one, alpha: one }))
-}
-
-const RGB: u8 = wgpu::ColorWrites::COLOR.bits() as u8;
-const RED: u8 = wgpu::ColorWrites::RED.bits() as u8;
-
-/// Pass 14: no cull, z off, no colour, mode 0x24.
-pub fn stencil_pass_state() -> PassState {
-    PassState { depth_write: false, depth_compare: CompareKey::new(wgpu::CompareFunction::Always), stencil: invert_stencil(), cull: CullKey::NONE, write_mask: [0; 4], ..PassState::default() }
-}
-
-/// Pass 15: no cull, z tested and not written, RGB added, mode 0x25.
-pub fn depth_pass_state() -> PassState {
-    PassState { blend: [additive(); 4], depth_write: false, stencil: invert_stencil(), cull: CullKey::NONE, write_mask: [RGB; 4], ..PassState::default() }
-}
-
-/// The overlap fix: z off, R added, mode 0x26's test.
-pub fn fix_state() -> PassState {
     PassState {
-        blend: [additive(); 4],
+        blend: [BlendKey::new(Some(wgpu::BlendState { color: one, alpha: one })); 4],
         depth_write: false,
         depth_compare: CompareKey::new(wgpu::CompareFunction::Always),
-        stencil: fix_stencil(),
-        cull: CullKey::NONE,
-        write_mask: [RED; 4],
+        stencil: stencil(wgpu::CompareFunction::Equal, wgpu::StencilOperation::Keep, STENCIL_BIT, 0),
+        cull: CullKey::NONE, write_mask: [wgpu::ColorWrites::RED.bits() as u8; 4],
         ..PassState::default()
     }
 }
 
-/// Mode 0x26's zero on its own: no colour, z off, always, pass → zero on
-/// bit 6 (after a fix every bit-6 pixel was drawn, so the state matches).
-pub fn clear_bit_state() -> PassState {
+fn apply_state() -> PassState {
+    let color = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
     PassState {
+        blend: [BlendKey::new(Some(wgpu::BlendState { color, alpha: color })); 4],
         depth_write: false,
-        depth_compare: CompareKey::new(wgpu::CompareFunction::Always),
-        stencil: stencil(wgpu::CompareFunction::Always, wgpu::StencilOperation::Zero, 0, VOLUME_FOG_BIT),
-        cull: CullKey::NONE,
-        write_mask: [0; 4],
+        depth_compare: CompareKey::new(wgpu::CompareFunction::GreaterEqual),
+        cull: CullKey::NONE, write_mask: [RGB; 4],
         ..PassState::default()
     }
 }
 
-/// The apply: alpha blend mode 3, RGB written, z tested (`tested`) or off.
-pub fn apply_state(tested: bool) -> PassState {
-    let colour = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
-    PassState {
-        blend: [BlendKey::new(Some(wgpu::BlendState { color: colour, alpha: colour })); 4],
-        depth_write: false,
-        depth_compare: if tested { PassState::default().depth_compare } else { CompareKey::new(wgpu::CompareFunction::Always) },
-        cull: CullKey::NONE,
-        write_mask: [RGB; 4],
-        ..PassState::default()
-    }
-}
+const SCREEN_VERTEX: &str = r"
+@vertex fn vs_main(@location(0) pos: vec2<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(pos, 0.0, 1.0);
+}";
 
-/// The view's near distance: depth is `near / view z` (the level view's
-/// reversed infinite projection, `P32`).
-pub fn view_near(view: &View) -> f32 {
-    let p32 = view.projection[3][2];
-    if p32.abs() > 1e-12 { p32 } else { 1.0 }
-}
+// Halo 4 0x1408B5310: copy 39 then gaussian_blur_fixed(58, 59, 1, 1).
+const DOWNSAMPLE_TAPS: &str = r"
+    return 0.25 * (bilinear(image, uv + vec2<f32>(-1.0, -1.0) * t)
+        + bilinear(image, uv + vec2<f32>(1.0, -1.0) * t)
+        + bilinear(image, uv + vec2<f32>(-1.0, 1.0) * t)
+        + bilinear(image, uv + vec2<f32>(1.0, 1.0) * t));";
+const ACROSS_TAPS: &str = r"
+    return (10.0 * bilinear(image, uv + vec2<f32>(-4.6, 0.5) * t)
+        + 120.0 * bilinear(image, uv + vec2<f32>(-2.8, 0.5) * t)
+        + 252.0 * bilinear(image, uv + vec2<f32>(-0.5, 0.5) * t)
+        + 120.0 * bilinear(image, uv + vec2<f32>(0.8, 0.5) * t)
+        + 10.0 * bilinear(image, uv + vec2<f32>(2.6, 0.5) * t)) / 512.0;";
+const DOWN_TAPS: &str = r"
+    return (10.0 * bilinear(image, uv + vec2<f32>(0.5, -4.1) * t)
+        + 120.0 * bilinear(image, uv + vec2<f32>(0.5, -2.3) * t)
+        + 252.0 * bilinear(image, uv + vec2<f32>(0.5, -0.5) * t)
+        + 120.0 * bilinear(image, uv + vec2<f32>(0.5, 1.3) * t)
+        + 10.0 * bilinear(image, uv + vec2<f32>(0.5, 3.1) * t)) / 512.0;";
 
-/// `vs_projectionScaleOffset` for the parts and the fix: `(1/(f−n),
-/// −n/(f−n))` and the reversed-depth `(1/f, (f−n)/(fn))` with no far plane,
-/// `(0, 0, 0, 1/n)`: `1 / (z + d·w)` is the view depth.
-pub fn depth_constants(view: &View) -> [f32; 4] {
-    [0.0, 0.0, 0.0, 1.0 / view_near(view)]
-}
-
-/// One volume-fog part's instance: its world sphere (the tag's), its world
-/// box (its mesh bounds placed), its fix's quad.
-#[derive(Debug, Clone)]
-pub struct H4VolumeFogPart {
-    pub instance: u32,
-    pub sphere: BoundingSphere,
-    pub bounds: Aabb,
-    pub fix_quad: u32,
-}
-
-/// The volume-fog materials' level globals: the parts' own constants, the
-/// rest from `inner`.
-pub struct H4VolumeFogGlobals {
-    pub inner: Arc<dyn H4LevelGlobals>,
-    /// By scene instance: its world sphere.
-    pub spheres: Arc<std::collections::HashMap<u32, BoundingSphere>>,
-}
-
-/// Whether `name` is the projection constant (`vs_projectionScaleOffset`,
-/// `k_vs_volume_fog_projection_scale_offset`).
-fn is_projection(name: &str) -> bool {
-    name.contains("projectionScaleOffset") || name.contains("projection_scale_offset")
-}
-
-impl H4LevelGlobals for H4VolumeFogGlobals {
-    fn global(&self, name: &str, view: &View, instance: Option<&Instance>) -> Option<Gen3Value> {
-        if is_projection(name) {
-            return Some(Gen3Value::Floats(depth_constants(view)));
-        }
-        if name.contains("material_generic_parameters")
-            && let Some(sphere) = instance.and_then(|i| self.spheres.get(&i.pick.0))
-        {
-            return Some(Gen3Value::FloatArray(vec![part_distances(view.position, sphere), [0.0; 4], [0.0; 4], [0.0; 4]]));
-        }
-        self.inner.global(name, view, instance)
-    }
-
-    fn texture(&self, name: &str, instance: Option<&Instance>) -> Option<MaterialTexture> {
-        self.inner.texture(name, instance)
-    }
-}
-
-/// One translated explicit 25 technique.
-struct ExplicitPass {
-    stages: Vec<ShaderStage>,
-    vertex: ShaderId,
-    fragment: ShaderId,
-    interface: Arc<WgpuInterface>,
-}
-
-fn explicit_pass(shaders: &mut H4Shaders, source: &blam_tags::tag_file_backends::TagSource, technique: &str) -> Result<ExplicitPass, String> {
-    let reader = crate::host::loader(shaders.host(), source);
-    let vertex_path = h4_explicit_path(&reader, VOLUME_FOG_EXPLICIT, ExplicitStage::Vertex)?;
-    let pixel_path = h4_explicit_path(&reader, VOLUME_FOG_EXPLICIT, ExplicitStage::Pixel)?;
-    let group = |name: &str| u32::from(name.contains("depth"));
-    let (stages, vertex, fragment, interface) =
-        translated_pass_by(shaders, &vertex_path, &pixel_path, TechniqueRef::Named(technique), ("screen", "screen"), &[], &group, "halo4 volume fog")?;
-    Ok(ExplicitPass { stages, vertex, fragment, interface })
-}
-
-impl ExplicitPass {
-    fn pass(&self, state: PassState) -> PassRef {
-        PassRef { vertex: self.vertex, fragment: Some(self.fragment), layout: fog_layout().id(), interface: Some(self.interface.clone()), state }
-    }
-
-    fn textures(&self, texture: &dyn Fn(&str) -> Option<MaterialTexture>) -> Vec<MaterialTexture> {
-        let mut bindings: Vec<_> = self.interface.textures.iter().collect();
-        bindings.sort_by_key(|binding| binding.binding);
-        let textures = bindings.iter().map(|binding| texture(&binding.name).unwrap_or_else(|| constant_texture(binding.kind, [255; 4]))).collect();
-        share_slot_samplers(&bindings, textures)
-    }
-
-    fn block(&self, value: &dyn Fn(&str) -> Option<Gen3Value>) -> Vec<u8> {
-        let Some(block) = self.interface.block.as_ref() else { return Vec::new() };
-        let mut bytes = vec![0u8; block.size as usize];
-        for member in &block.members {
-            if let Some(v) = value(&member.name) {
-                write_member(&mut bytes, member, &MemberValue::Value(v));
-            }
-        }
-        bytes
-    }
-}
-
-/// The overlap fix's translation, shared by every part.
-pub struct H4VolumeFogFixPass(ExplicitPass);
-
-impl H4VolumeFogFixPass {
-    /// Explicit 25's `shadow_generate` (`correct_fog_depth`).
-    pub fn new(shaders: &mut H4Shaders, source: &blam_tags::tag_file_backends::TagSource) -> Result<Self, String> {
-        explicit_pass(shaders, source, "shadow_generate").map(Self)
-    }
-}
-
-/// One part's overlap fix on its quad: the part's material values (its
-/// `distance_scale`: the constant buffer the part left bound) and sphere.
-pub struct H4VolumeFogFix {
-    shared: Arc<H4VolumeFogFixPass>,
-    pass: PassRef,
-    gen3: Arc<Gen3Material>,
-    sphere: BoundingSphere,
-    exposure: Arc<H4Exposure>,
-}
-
-impl H4VolumeFogFix {
-    pub fn new(shared: &Arc<H4VolumeFogFixPass>, gen3: Arc<Gen3Material>, sphere: BoundingSphere, exposure: Arc<H4Exposure>) -> Self {
-        Self { pass: shared.0.pass(fix_state()), shared: Arc::clone(shared), gen3, sphere, exposure }
-    }
-
-    /// The block for `view`.
-    pub fn block(&self, view: &View) -> Vec<u8> {
-        self.shared.0.block(&|name: &str| {
-            if is_projection(name) {
-                Some(Gen3Value::Floats(depth_constants(view)))
-            } else if name.contains("material_generic_parameters") {
-                Some(Gen3Value::FloatArray(vec![part_distances(view.position, &self.sphere), [0.0; 4], [0.0; 4], [0.0; 4]]))
-            } else {
-                self.gen3.values.get(name).cloned().or_else(|| h4_level_frame_value(&self.exposure, name))
-            }
+fn blur_material(sink: &mut SceneSink, entry: EntryName, source: TargetRef, taps: &str) -> Result<MaterialId, LoadError> {
+    let fragment = format!(r"
+@group(1) @binding(0) var image: texture_2d<f32>;
+struct Params {{ size: vec4<f32> }}
+@group(3) @binding(3) var<uniform> params: Params;
+{BILINEAR_WGSL}
+@fragment fn fs_main(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {{
+    let uv = pixel.xy / params.size.xy;
+    let t = 1.0 / vec2<f32>(textureDimensions(image));
+    {taps}
+}}");
+    let pass = ShaderPass::wgsl(
+        ShaderStage::wgsl("volume fog screen vertex", SCREEN_VERTEX, "vs_main"),
+        Some(ShaderStage::wgsl(entry.0, Arc::<str>::from(fragment), "fs_main")),
+        &[TextureKind::D2],
+    ).entry(entry).layout(screen_quad_layout().id())
+        .state(PassState {
+            depth_write: false, cull: CullKey::NONE,
+            write_mask: [wgpu::ColorWrites::ALL.bits() as u8; 4],
+            ..PassState::default()
         })
-    }
-}
-
-impl MaterialPasses for H4VolumeFogFix {
-    fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
-        let _ = vertex;
-        (entry == VOLUME_FOG_FIX).then(|| self.pass.clone())
-    }
-
-    /// The scene depth, point and clamped; white for the rest.
-    fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
-        let _ = draw;
-        if entry != VOLUME_FOG_FIX {
-            return Vec::new();
-        }
-        self.shared.0.textures(&|name: &str| name.contains("depth").then(|| MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp())))
-    }
-
-    fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
-        if entry == VOLUME_FOG_FIX { self.block(draw.view) } else { Vec::new() }
-    }
-
-    fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        self.shared.0.stages.iter().find(|stage| stage.id() == id).cloned()
-    }
-}
-
-/// This view's apply constants.
-#[derive(Debug, Clone, Copy, Default)]
-struct ApplyConstants {
-    fog: Halo4VolumeFog,
-    /// The nearest distance's projected depth (0: untested).
-    nearest_depth: f32,
-    inverse_near: f32,
-}
-
-/// The apply (explicit 25 `_default`) on the screen quad.
-pub struct H4VolumeFogApply {
-    explicit: ExplicitPass,
-    tested: PassRef,
-    untested: PassRef,
-    /// Surface 58's frame target index.
-    small: AtomicU32,
-    constants: Mutex<ApplyConstants>,
-}
-
-impl H4VolumeFogApply {
-    pub fn new(shaders: &mut H4Shaders, source: &blam_tags::tag_file_backends::TagSource) -> Result<Self, String> {
-        let explicit = explicit_pass(shaders, source, "_default")?;
-        Ok(Self { tested: explicit.pass(apply_state(true)), untested: explicit.pass(apply_state(false)), explicit, small: AtomicU32::new(0), constants: Mutex::new(ApplyConstants::default()) })
-    }
-
-    /// Surface 58 is frame target `index`.
-    pub fn set_small(&self, index: u32) {
-        self.small.store(index, Ordering::Relaxed);
-    }
-
-    fn set(&self, constants: ApplyConstants) {
-        *self.constants.lock().unwrap_or_else(PoisonError::into_inner) = constants;
-    }
-
-    /// The block: `ps_material_object_parameters[0]` = (colour, intensity ×
-    /// 32), `vs_projectionScaleOffset` = (nearest depth, 0, 0, 1/n).
-    pub fn block(&self) -> Vec<u8> {
-        let c = *self.constants.lock().unwrap_or_else(PoisonError::into_inner);
-        self.explicit.block(&|name: &str| {
-            if is_projection(name) {
-                Some(Gen3Value::Floats([c.nearest_depth, 0.0, 0.0, c.inverse_near]))
-            } else if name.contains("material_object_parameters") {
-                let [r, g, b] = c.fog.color;
-                Some(Gen3Value::FloatArray(vec![[r, g, b, c.fog.intensity * MCC_INTENSITY_SCALE], [0.0; 4], [0.0; 4], [0.0; 4]]))
-            } else {
-                None
-            }
-        })
-    }
-}
-
-impl MaterialPasses for H4VolumeFogApply {
-    fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
-        let _ = vertex;
-        if entry == VOLUME_FOG_APPLY {
-            Some(self.tested.clone())
-        } else if entry == VOLUME_FOG_APPLY_UNTESTED {
-            Some(self.untested.clone())
-        } else {
-            None
-        }
-    }
-
-    /// Surface 58, clamped and bilinear; white for the rest.
-    fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
-        let _ = draw;
-        if entry != VOLUME_FOG_APPLY && entry != VOLUME_FOG_APPLY_UNTESTED {
-            return Vec::new();
-        }
-        let small = TargetRef::Frame(self.small.load(Ordering::Relaxed));
-        self.explicit.textures(&|name: &str| (!name.contains("depth")).then(|| MaterialTexture::frame(small, BILINEAR_CLAMP)))
-    }
-
-    fn draw_uniforms(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<u8> {
-        let _ = draw;
-        if entry == VOLUME_FOG_APPLY || entry == VOLUME_FOG_APPLY_UNTESTED { self.block() } else { Vec::new() }
-    }
-
-    fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        self.explicit.stages.iter().find(|stage| stage.id() == id).cloned()
-    }
-}
-
-/// 39 `downsample_4x4_block`: four bilinear taps at ±1 source texels,
-/// averaged (`Sample2DOffset`), into the quarter surface.
-fn downsample_shader() -> ShaderStage {
-    let body = r#"    let t = texel(input0);
-    return 0.25 * (bilinear(input0, uv + vec2<f32>(-1.0, -1.0) * t) + bilinear(input0, uv + vec2<f32>(1.0, -1.0) * t)
-        + bilinear(input0, uv + vec2<f32>(-1.0, 1.0) * t) + bilinear(input0, uv + vec2<f32>(1.0, 1.0) * t));"#;
-    crate::render::screen_postprocess_halo4::pass_shader("halo4 volume fog downsample", VOLUME_FOG_DIVISORS[1], 1, body)
-}
-
-/// The full-screen shaders the post stages name.
-pub fn volume_fog_shaders() -> Vec<ShaderStage> {
-    vec![downsample_shader(), crate::render::screen_postprocess_halo4::horizontal_shader(VOLUME_FOG_DIVISORS[2]), crate::render::screen_postprocess_halo4::kernel5_shader(VOLUME_FOG_DIVISORS[1], [1.0; 4], false)]
-}
-
-/// Copy 39 then `gaussian_blur_fixed(58, 59, 1, 1)`: 57 → 58 → 59 → 58.
-pub fn post_stages(base: u32) -> Vec<StageDesc> {
-    let [downsample, across, down] = <[ShaderStage; 3]>::try_from(volume_fog_shaders()).unwrap_or_else(|_| unreachable!("three shaders"));
-    let at = |k: u32| TargetRef::Frame(base + k);
-    [("volume fog downsample", downsample, 0, 1), ("volume fog blur across", across, 1, 2), ("volume fog blur down", down, 2, 1)]
-        .into_iter()
-        .map(|(name, shader, from, to)| StageDesc {
-            name,
-            kind: StageKind::FullScreen(shader.id()),
-            // The scene last: each pass reads its target's size from it.
-            targets: TargetSet { color: vec![at(to)], depth: None, inputs: vec![at(from), TargetRef::Hdr] },
-            select: Select { tags: DrawableTags(0), pass: PassFilter::All },
-            ..StageDesc::default()
-        })
-        .collect()
-}
-
-/// One view's draws ([`H4VolumeFog::stages`]).
-#[derive(Debug, Clone, Default)]
-pub struct VolumeFogStages {
-    /// Stage 10: the clear, each part's passes, the downsample and blur.
-    pub volumes: Vec<StageDesc>,
-    /// The queued apply.
-    pub apply: Option<StageDesc>,
-    /// The parts drawn, and those with the camera inside.
-    pub parts: usize,
-    pub inside: usize,
-}
-
-/// The level's volume fog: its parts, the passes, the atmosphere it blends.
-pub struct H4VolumeFog {
-    pub parts: Vec<H4VolumeFogPart>,
-    pub apply: Arc<H4VolumeFogApply>,
-    pub apply_quad: u32,
-    pub level: Arc<Halo4PatchyFogLevel>,
-    pub atmosphere: Halo4Atmosphere,
-    pub atmosphere_index: Vec<(u8, Vec<Option<u16>>)>,
-    pub suns: crate::render::render_patchy_fog_halo4::BspSuns,
-    /// Surface 57's frame target index ([`Self::set_base`]).
-    base: AtomicU32,
-    /// The apply in the sorted transparents; `None` draws it as its own
-    /// stage ([`VolumeFogStages::apply`]).
-    pub sorted: Option<VolumeFogSorted>,
-}
-
-/// The apply's quads in the sorted transparents, z tested and not: each
-/// a transparent part tagged patchy fog (fog to the layers menu, skipped by
-/// the picker) whose material is the apply under a [`ViewSorted`] answering
-/// the sorted list's entry with [`VOLUME_FOG_APPLY`] or
-/// [`VOLUME_FOG_APPLY_UNTESTED`]; the view's shows one or neither.
-pub struct VolumeFogSorted {
-    pub tested_quad: u32,
-    pub untested_quad: u32,
-    pub tested: Arc<ViewSorted>,
-    pub untested: Arc<ViewSorted>,
-}
-
-impl VolumeFogSorted {
-    /// Show the apply for `view` at `nearest` (z tested when above 0), or
-    /// neither quad.
-    fn show(&self, view: &View, nearest: Option<f32>) {
-        let tested = nearest.is_some_and(|d| d > 0.0);
-        self.tested.set_shown(nearest.is_some() && tested);
-        self.untested.set_shown(nearest.is_some() && !tested);
-        if let Some(distance) = nearest {
-            self.tested.follow_at(view, distance.max(0.0));
-            self.untested.follow_at(view, distance.max(0.0));
-        }
-    }
-
-}
-
-impl H4VolumeFog {
-    pub fn new(
-        parts: Vec<H4VolumeFogPart>,
-        apply: Arc<H4VolumeFogApply>,
-        apply_quad: u32,
-        level: Arc<Halo4PatchyFogLevel>,
-        atmosphere: Halo4Atmosphere,
-        atmosphere_index: Vec<(u8, Vec<Option<u16>>)>,
-        suns: crate::render::render_patchy_fog_halo4::BspSuns,
-    ) -> Self {
-        Self { parts, apply, apply_quad, level, atmosphere, atmosphere_index, suns, base: AtomicU32::new(0), sorted: None }
-    }
-
-    /// Surfaces 57–59 are frame targets `base..base + 3`.
-    pub fn set_base(&self, base: u32) {
-        self.base.store(base, Ordering::Relaxed);
-        self.apply.set_small(base + 1);
-    }
-
-    pub fn base(&self) -> u32 {
-        self.base.load(Ordering::Relaxed)
-    }
-
-    /// The blended volume fog at the eye, in the camera cluster's palette.
-    pub fn blended(&self, view: &View, cluster: Option<(u8, u16)>) -> Halo4VolumeFog {
-        let entry = cluster.and_then(|(bsp, c)| self.atmosphere_index.iter().find(|(b, _)| *b == bsp).and_then(|(_, cs)| cs.get(usize::from(c)).copied().flatten()));
-        let sun = cluster.and_then(|(bsp, _)| self.suns.iter().find(|(b, _)| *b == bsp)).map(|(_, s)| *s);
-        let eye = RealPoint3d { x: view.position[0], y: view.position[1], z: view.position[2] };
-        self.level.sample(&self.atmosphere, entry, eye, sun).volume
-    }
-
-    /// `view`'s stages (module doc): none when the blended intensity is 0 or
-    /// no part is in view.
-    pub fn stages(&self, view: &View, cluster: Option<(u8, u16)>) -> VolumeFogStages {
-        if let Some(sorted) = &self.sorted {
-            sorted.show(view, None);
-        }
-        let fog = self.blended(view, cluster);
-        if fog.intensity == 0.0 {
-            return VolumeFogStages::default();
-        }
-        let frustum = view.frustum();
-        let near = view_near(view);
-        let seen: Vec<&H4VolumeFogPart> = self.parts.iter().filter(|p| sphere_test(&frustum, &p.sphere) != SphereTest::Outside).collect();
-        if seen.is_empty() {
-            return VolumeFogStages::default();
-        }
-        let nearest = seen.iter().map(|p| part_distances(view.position, &p.sphere)[0]).fold(f32::MAX, f32::min);
-        let tested = nearest > 0.0;
-        self.apply.set(ApplyConstants { fog, nearest_depth: if tested { near / nearest } else { 0.0 }, inverse_near: 1.0 / near });
-        let drawn: Vec<VolumeDraw> = seen
-            .iter()
-            .map(|p| VolumeDraw { instances: vec![p.instance], fix_quads: vec![p.fix_quad], inside: camera_inside(view.position, near, &p.sphere, &p.bounds) })
-            .collect();
-        let mut out = VolumeFogStages {
-            parts: drawn.len(),
-            inside: drawn.iter().filter(|draw| draw.inside).count(),
-            volumes: volume_stages(view, self.base(), self.apply_quad, &drawn),
-            apply: None,
-        };
-        if let Some(sorted) = &self.sorted {
-            sorted.show(view, Some(nearest));
-            return out;
-        }
-        out.apply = Some(apply_stage(view, self.apply_quad, tested));
-        out
-    }
-
-    /// Every pass of every part from inside and outside it, the apply z
-    /// tested and not where it is its own stage: for the loading pass, whose
-    /// camera may see no part, or stand where the blended fog is 0.
-    pub(crate) fn preload_stages(&self, view: &View) -> Vec<StageDesc> {
-        if self.parts.is_empty() {
-            return Vec::new();
-        }
-        let every = VolumeDraw {
-            instances: self.parts.iter().map(|part| part.instance).collect(),
-            fix_quads: self.parts.iter().map(|part| part.fix_quad).collect(),
-            inside: true,
-        };
-        let mut stages = volume_stages(view, self.base(), self.apply_quad, &[every]);
-        if self.sorted.is_none() {
-            stages.extend([true, false].map(|tested| apply_stage(view, self.apply_quad, tested)));
-        }
-        stages
-    }
-}
-
-/// Parts drawn together: one a view's draw, every one a loading pass's.
-struct VolumeDraw {
-    instances: Vec<u32>,
-    fix_quads: Vec<u32>,
-    /// The camera is inside: the stencil pass draws first.
-    inside: bool,
-}
-
-fn view_of(view: &View, instances: &[u32]) -> Option<Arc<StageView>> {
-    let visible = VisibleSet { instances: instances.iter().map(|&instance| (instance, 1.0)).collect(), objects: Vec::new() };
-    Some(Arc::new(StageView { view: *view, visible: Some(visible), viewport: None }))
-}
-
-/// Stage 10 for `draws` on the surfaces from frame target `base`: the clear,
-/// each one's passes, the downsample and blur.
-fn volume_stages(view: &View, base: u32, apply_quad: u32, draws: &[VolumeDraw]) -> Vec<StageDesc> {
-    let on_surface = TargetSet { color: vec![TargetRef::Frame(base)], depth: Some(TargetRef::Depth), inputs: Vec::new() };
-    let clear_bit = |name: &'static str, clear: Option<ClearValues>| StageDesc {
-        name,
-        kind: StageKind::Draw,
-        targets: on_surface.clone(),
-        clear,
-        select: Select { tags: DrawableTags::SCREEN, pass: PassFilter::All },
-        entry: VOLUME_FOG_APPLY_UNTESTED,
-        state_override: Some(clear_bit_state()),
-        view: view_of(view, &[apply_quad]),
-        ..StageDesc::default()
-    };
-    let part_pass = |name: &'static str, entry: EntryName, tags: DrawableTags, instances: &[u32]| StageDesc {
-        name,
-        kind: StageKind::Draw,
-        targets: on_surface.clone(),
-        select: Select { tags, pass: PassFilter::All },
-        entry,
-        stencil_reference: VOLUME_FOG_BIT,
-        view: view_of(view, instances),
-        ..StageDesc::default()
-    };
-    let mut out = vec![clear_bit("volume fog clear", Some(ClearValues { color: Some([0.0; 4]), depth: None, stencil: None }))];
-    for draw in draws {
-        if draw.inside {
-            out.push(part_pass("volume fog stencil", VOLUME_FOG_STENCIL, DrawableTags::INSTANCE, &draw.instances));
-        }
-        out.push(part_pass("volume fog depth", VOLUME_FOG_DEPTH, DrawableTags::INSTANCE, &draw.instances));
-        out.push(StageDesc { depth_read_only: true, ..part_pass("volume fog overlap fix", VOLUME_FOG_FIX, DrawableTags::SCREEN, &draw.fix_quads) });
-        out.push(clear_bit("volume fog stencil zero", None));
-    }
-    out.extend(post_stages(base));
-    out
-}
-
-/// The apply as its own stage (without [`VolumeFogSorted`]).
-fn apply_stage(view: &View, quad: u32, tested: bool) -> StageDesc {
-    StageDesc {
-        name: "volume fog apply",
-        kind: StageKind::Draw,
-        targets: TargetSet { color: vec![TargetRef::Hdr], depth: tested.then_some(TargetRef::Depth), inputs: Vec::new() },
-        select: Select { tags: DrawableTags::SCREEN, pass: PassFilter::All },
-        entry: if tested { VOLUME_FOG_APPLY } else { VOLUME_FOG_APPLY_UNTESTED },
-        depth_read_only: tested,
-        view: view_of(view, &[quad]),
-        ..StageDesc::default()
-    }
+        .texture("image", MaterialTexture::frame(source, SamplerState::point_clamp()))
+        .draw_values(&["params"], Arc::new(|draw, slots| {
+            let [w, h] = TargetSize::Divided(4).at(draw.view.size);
+            slots.set(0, UniformValue::Rows(&[[w as f32, h as f32, 0.0, 0.0]]));
+        }));
+    screen_material(sink, pass)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn kit_source(game: blam_tags::game::GameId) -> Option<blam_tags::tag_file_backends::TagSource> {
-            blam_tags::test_kits::game_kit_tags(game).map(|root| blam_tags::tag_file_backends::TagSource::LooseFolder { root, game: Some(game), definitions_root: blam_tags::test_kits::definitions_root() })
-        }
-    use blam_tags::game::GameId;
-    use blam_shade::hlsl::naga_check::naga_check;
+    use blam_sim::camera::flying_camera::FlyingCamera;
 
-    fn level_view() -> View {
-        blam_sim::camera::flying_camera::FlyingCamera { fov_y: 1.0, ..Default::default() }.view([640, 360])
-    }
-
-    /// `1 / (z + d·w)` with the constants gives the view depth back from the
-    /// stored depth; the control, the game's finite-far form with a far of
-    /// 1000, does not.
     #[test]
-    fn the_constants_read_the_view_depth() {
-        let view = level_view();
-        let [_, _, z, w] = depth_constants(&view);
-        let (p, f) = (view.position, view.forward);
-        for distance in [0.5f32, 7.0, 400.0] {
-            let clip = view.clip([p[0] + distance * f[0], p[1] + distance * f[1], p[2] + distance * f[2]]);
-            let d = clip[2] / clip[3];
-            assert!((1.0 / (z + d * w) - distance).abs() / distance < 1e-3, "{distance}");
-            let (n, far) = (view_near(&view), 1000.0f32);
-            let finite = 1.0 / (1.0 / far + d * (far - n) / (far * n));
-            if distance > 10.0 {
-                assert!((finite - distance).abs() / distance > 1e-3, "a finite far reads {finite} for {distance}");
-            }
+    fn volume_depth_uses_both_camera_planes() {
+        let rules = CameraRules::HALO4;
+        let view = FlyingCamera::default().view(&rules, [640, 360]);
+        let [scale, offset, z, w] = depth_constants(&view);
+        let far = rules.far.expect("the Halo 4 camera has a far plane");
+        assert!((1.0 / z - far).abs() < 0.01);
+        assert!((scale * far + offset - 1.0).abs() < 1e-6);
+        for distance in [rules.near, 0.5, 7.0, 400.0, far] {
+            let clip = mat_vec(&view.projection, [0.0, 0.0, -distance, 1.0]);
+            let linear = 1.0 / (z + clip[2] / clip[3] * w);
+            assert!((linear - distance).abs() / distance < 1e-4);
         }
     }
 
-    /// The stencil modes: 0x24/0x25 invert bit 6, 0x26 tests it, the zero
-    /// writes only bit 6; the depth pass adds RGB with the depth tested, the
-    /// stencil pass writes no colour and tests no depth, the fix writes R.
     #[test]
-    fn the_states_follow_the_modes() {
-        assert_ne!(invert_stencil(), fix_stencil());
-        assert_ne!(invert_stencil(), StencilKey::NONE);
-        assert_eq!(stencil_pass_state().write_mask, [0; 4]);
-        assert_eq!(depth_pass_state().write_mask, [RGB; 4]);
-        assert_eq!(fix_state().write_mask, [RED; 4]);
-        assert_eq!(depth_pass_state().depth_compare, PassState::default().depth_compare, "pass 15 tests the depth");
-        assert_ne!(stencil_pass_state().depth_compare, PassState::default().depth_compare, "pass 14 does not");
-        assert!(!depth_pass_state().depth_write && !fix_state().depth_write);
-        assert_eq!(depth_pass_state().blend, fix_state().blend, "the fix keeps the part's additive blend");
-        assert_ne!(apply_state(true).blend, depth_pass_state().blend);
-        assert_ne!(apply_state(true).depth_compare, apply_state(false).depth_compare);
-        assert_ne!(clear_bit_state().stencil, invert_stencil());
-    }
-
-    /// The loading pass asks for every part from inside it, in the targets
-    /// and states of a view's own draws.
-    #[test]
-    fn the_loading_pass_asks_for_every_part_and_pass() {
-        let view = level_view();
-        let draw = |ids: &[u32], inside| VolumeDraw { instances: ids.to_vec(), fix_quads: ids.iter().map(|id| id + 100).collect(), inside };
-        let live = volume_stages(&view, 10, 7, &[draw(&[1], false), draw(&[2], true)]);
-        assert_eq!(live.iter().map(|stage| stage.name).collect::<Vec<_>>(), [
-            "volume fog clear",
-            "volume fog depth", "volume fog overlap fix", "volume fog stencil zero",
-            "volume fog stencil", "volume fog depth", "volume fog overlap fix", "volume fog stencil zero",
-            "volume fog downsample", "volume fog blur across", "volume fog blur down",
-        ]);
-        let preload = volume_stages(&view, 10, 7, &[draw(&[1, 2], true)]);
-        let listed = |stage: &StageDesc| -> Vec<u32> {
-            let own = stage.view.as_ref().and_then(|own| own.visible.as_ref());
-            own.into_iter().flat_map(|visible| &visible.instances).map(|&(id, _)| id).collect()
-        };
-        for stage in &live {
-            let asked = preload.iter().find(|asked| asked.name == stage.name).unwrap_or_else(|| panic!("{} is not asked for", stage.name));
-            assert_eq!(
-                (asked.entry, &asked.targets, &asked.state_override, asked.depth_read_only, asked.select),
-                (stage.entry, &stage.targets, &stage.state_override, stage.depth_read_only, stage.select),
-                "{}", stage.name
-            );
-            let all = listed(asked);
-            assert!(listed(stage).iter().all(|id| all.contains(id)), "{}", stage.name);
-        }
-        for (tested, entry) in [(true, VOLUME_FOG_APPLY), (false, VOLUME_FOG_APPLY_UNTESTED)] {
-            let apply = apply_stage(&view, 7, tested);
-            assert_eq!((apply.entry, apply.targets.depth.is_some(), apply.depth_read_only), (entry, tested, tested));
-        }
-    }
-
-    /// The post stages read 57 into 58, blur through 59 and end in 58.
-    #[test]
-    fn the_post_stages_downsample_and_blur() {
-        let stages = post_stages(10);
-        let route: Vec<(TargetRef, TargetRef)> = stages.iter().map(|s| (s.targets.inputs[0], s.targets.color[0])).collect();
-        assert_eq!(route, vec![(TargetRef::Frame(10), TargetRef::Frame(11)), (TargetRef::Frame(11), TargetRef::Frame(12)), (TargetRef::Frame(12), TargetRef::Frame(11))]);
-        let targets = volume_fog_targets();
-        assert_eq!(targets.iter().map(|t| t.size_at([1280, 720])).collect::<Vec<_>>(), vec![[1280, 720], [320, 180], [320, 180]]);
-        for shader in volume_fog_shaders() {
-            let crate::rasterizer::rasterizer_shader_definitions::StageSource::Wgsl(text) = &shader.source else { panic!("a WGSL pass") };
-            naga::front::wgsl::parse_str(text).unwrap_or_else(|e| panic!("{}: {e}", shader.label));
-        }
-    }
-
-    /// With `BLAM_TEST_H4EK`: explicit 25 is the kit's `volume_fog`; its
-    /// apply and fix translate, link and validate, the apply's block holds
-    /// the object parameters and the fix samples a depth texture; the
-    /// apply writes intensity × 32 (the control: the authored intensity is
-    /// not what it writes).
-    #[test]
-    fn halo4_volume_fog_passes_validate_in_naga() {
-        let Some(source) = kit_source(GameId::Halo4) else {
-            eprintln!("halo4_volume_fog_passes_validate_in_naga: kit skipped (no Halo 4 kit)");
-            return;
-        };
-        let mut shaders = H4Shaders::new(&crate::host::test_host(), &source);
-        let apply = H4VolumeFogApply::new(&mut shaders, &source).unwrap_or_else(|e| panic!("apply: {e}"));
-        let fix = H4VolumeFogFixPass::new(&mut shaders, &source).unwrap_or_else(|e| panic!("fix: {e}"));
-        for (name, pass) in [("apply", &apply.explicit), ("fix", &fix.0)] {
-            let members: Vec<&str> = pass.interface.block.as_ref().map(|b| b.members.iter().map(|m| m.name.as_str()).collect()).unwrap_or_default();
-            let textures: Vec<&str> = pass.interface.textures.iter().map(|t| t.name.as_str()).collect();
-            eprintln!("NOTE volume fog {name}: members {members:?}, textures {textures:?}");
-            for stage in &pass.stages {
-                let crate::rasterizer::rasterizer_shader_definitions::StageSource::Glsl { source, fragment } = &stage.source else { continue };
-                let kind = if *fragment { blam_shade::hlsl::emit::Stage::Pixel } else { blam_shade::hlsl::emit::Stage::Vertex };
-                naga_check(source, kind).unwrap_or_else(|e| panic!("{name}: {e}"));
-            }
-        }
-        assert!(apply.explicit.interface.block.as_ref().is_some_and(|b| b.members.iter().any(|m| m.name.contains("material_object_parameters"))), "the apply reads the object parameters");
-        assert!(fix.0.interface.textures.iter().any(|t| t.name.contains("depth")), "the fix samples the depth");
-        apply.set(ApplyConstants { fog: Halo4VolumeFog { color: [0.25, 0.5, 0.75], intensity: 0.2 }, nearest_depth: 0.0, inverse_near: 1.0 });
-        let block = apply.block();
-        let floats: Vec<f32> = block.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-        assert!(floats.windows(4).any(|w| w == [0.25, 0.5, 0.75, 0.2 * 32.0]), "intensity × 32 beside the colour");
-        assert!(!floats.windows(4).any(|w| w == [0.25, 0.5, 0.75, 0.2]), "not the authored intensity");
+    fn overlap_is_scissored_except_at_the_near_plane() {
+        let view = FlyingCamera::default().view(&CameraRules::HALO4, [640, 360]);
+        let p = view.position;
+        let ahead = view.forward;
+        let center = std::array::from_fn(|i| p[i] + 20.0 * ahead[i]);
+        let bounds = Aabb { min: center.map(|a| a - 1.0), max: center.map(|a| a + 1.0) };
+        let [x, y, width, height] = part_scissor(&view, &bounds, false).expect("visible part");
+        assert!(x < 320 && x + width > 320 && y < 180 && y + height > 180);
+        assert!(width < 320 && height < 180);
+        let crossing = Aabb { min: p.map(|a| a - 1.0), max: p.map(|a| a + 1.0) };
+        assert_eq!(part_scissor(&view, &crossing, false), Some([0, 0, 640, 360]));
+        assert_eq!(part_scissor(&view, &bounds, true), Some([0, 0, 640, 360]));
     }
 }
