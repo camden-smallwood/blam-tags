@@ -19,6 +19,10 @@ pub struct GateReport {
     pub shown: bool,
     /// Frames asked for while it waited.
     pub frames: u32,
+    /// The renderer has finished preparing the world's other viewpoints.
+    pub warmed: bool,
+    /// The current camera has a stable exposure reading.
+    pub settled: bool,
     /// What the last waiting frame left out: draws and copies on their
     /// pipelines, full-screen stages on theirs, draws on their textures.
     pub pipelines: u32,
@@ -109,6 +113,8 @@ impl PresentGate {
         let shown = whole && warmed && settled;
         self.report = GateReport {
             shown,
+            warmed,
+            settled,
             frames: self.report.frames.saturating_add(u32::from(!shown)),
             pipelines: stats.waiting_pipelines,
             screens: stats.waiting_screens,
