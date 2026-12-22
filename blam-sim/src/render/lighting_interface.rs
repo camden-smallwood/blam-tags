@@ -185,11 +185,7 @@ pub fn per_vertex_attributes(block: &PerVertexBlock, vertex: usize) -> Option<[[
     if block.encoding != PerVertexEncoding::Halo3Halves {
         return None;
     }
-    let stride = usize::from(block.stride);
-    if stride < 15 {
-        return None;
-    }
-    let words = block.halves.get(vertex * stride..vertex * stride + 15)?;
+    let words = block.words::<15>(vertex)?;
     let v = |k: usize| half_to_f32(words[k]);
     let unorm = |rgb: [f32; 3]| encode_rgbe_signed_pc(rgb).map(|b| f32::from(b) / 255.0);
     let intensity = unorm([v(0), v(1), v(2)]);
@@ -279,6 +275,7 @@ mod tests {
         halves.push(0);
         halves.extend(values.iter().map(|v| to_half(-v)));
         halves.push(0);
+        let halves = blam_tags::render_geometry::GeometryBuffer::new(halves.into_iter().flat_map(u16::to_le_bytes).collect());
         let block = PerVertexBlock { halves, stride: 16, encoding: PerVertexEncoding::Halo3Halves, ..Default::default() };
         let attributes = per_vertex_attributes(&block, 0).expect("vertex 0");
         for (k, a) in attributes.iter().enumerate() {
@@ -337,6 +334,7 @@ mod tests {
         for k in [0, 1, 2, 3, 7, 11] {
             halves[k] = 0x3c00;
         }
+        let halves = blam_tags::render_geometry::GeometryBuffer::new(halves.into_iter().flat_map(u16::to_le_bytes).collect());
         let block = PerVertexBlock { halves, stride: 15, encoding: PerVertexEncoding::Halo3Halves, ..Default::default() };
         let attributes = per_vertex_attributes(&block, 0).expect("vertex 0");
         let direction = |attributes: &[[f32; 4]; 5]| -> [f32; 3] {

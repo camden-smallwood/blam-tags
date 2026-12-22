@@ -846,7 +846,7 @@ impl CameraFxTable {
         let cluster = palette.and_then(|index| self.palette.get(usize::from(index))).and_then(|(tag, _)| tag.as_deref());
         let tags = [cluster, self.scenario.as_deref(), self.default.as_deref()];
         choose_struct(tags.into_iter().flatten().filter_map(|tag| {
-            tag.h4.grading.as_ref().map(|param| Param::new(param.use_default, param.value.as_deref()))
+            tag.h4.grading.as_ref().map(|param| Param::new(param.use_default, param.value.as_ref()))
         })).flatten()
     }
 

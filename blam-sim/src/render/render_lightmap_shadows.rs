@@ -246,7 +246,8 @@ impl ShadowCasterRules {
             ShadowKind::Blob => true,
             ShadowKind::None | ShadowKind::Map | ShadowKind::Volume => return None,
         };
-        Some(Self { blob, bias: [0.0001, 1.414] })
+        use super::render_lightmap_shadows_halo4::{DEPTH_BIAS, SLOPE_BIAS};
+        Some(Self { blob, bias: [DEPTH_BIAS, SLOPE_BIAS] })
     }
 }
 

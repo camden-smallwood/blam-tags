@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use blam_sim::effects::cheap_particles_reach::CheapCollisionSurface;
-use blam_sim::render::render_view::View;
 
 use crate::rasterizer::Gpu;
 use crate::rasterizer::rasterizer_errors::create;

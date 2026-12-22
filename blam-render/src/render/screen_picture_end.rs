@@ -70,7 +70,7 @@ const STUDIO_COPY: TargetRef = TargetRef::Frame(TargetId::Composited);
 const BLUR: TargetRef = TargetRef::Frame(TargetId::Spare0);
 const BLUR_SCRATCH: TargetRef = TargetRef::Frame(TargetId::Spare1);
 const LATER_DARK: f32 = 8.0;
-const HALF_LENS: f32 = std::f32::consts::PI / 6.0;
+pub(crate) const HALF_LENS: f32 = std::f32::consts::PI / 6.0;
 
 /// The same display chain is present even while the Post layer is hidden.
 pub struct PictureEnd {

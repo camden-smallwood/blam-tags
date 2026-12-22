@@ -1500,7 +1500,7 @@ mod tests {
             state: PassState::opaque(),
             ..PipelineDesc::default()
         };
-        let writes_back = |desc| shades_its_depth(wgpu::Backend::Metal, desc);
+        let writes_back = |desc: &PipelineDesc| shades_its_depth(wgpu::Backend::Metal, desc);
         assert!(writes_back(&desc));
         assert!(!shades_its_depth(wgpu::Backend::Vulkan, &desc));
         desc.state.depth_write = false;

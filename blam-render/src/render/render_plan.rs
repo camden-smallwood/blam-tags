@@ -36,7 +36,6 @@ use crate::render::render_frame_graph::{GraphCaps, PlannedReads, target_sets};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_instance::{DrawableTags, Instance, PartChoice};
 use crate::render::render_mesh::{CePartLink, MeshDesc, MeshEntry, MeshId, PartKind, SortPlane};
-use crate::render::render_sky::SKY_SORT_OFFSET;
 use crate::render::render_sort::{SortKey, back_to_front_split};
 use crate::render::render_stages::{CopyWhen, DrawOrder, DrawStage, FrameDesc, StageDesc, StageKind, StippleMode, TargetRef, ViewIndices};
 use crate::render::render_visibility::VisibleSet;
@@ -61,10 +60,6 @@ const HALO1_IMMEDIATE: EntryName = EntryName("ce structure immediate");
 /// (tag_test `0x83D720`): shaders with `draw before water`, then water.
 const HALO1_DRAW_BEFORE_WATER: SortLayer = SortLayer(0);
 const HALO1_WATER: SortLayer = SortLayer(1);
-
-/// What the instances of a sky object are tagged. Other things of the sky, its
-/// patchy fog for one, have only the one tag and sort by their distance.
-const SKY_OBJECT: DrawableTags = DrawableTags::SKY.union(DrawableTags::OBJECT);
 
 /// The part flags an instance keeps in the high bits of the stencil when a
 /// stand-in or a single pass draws it (Reach's 160, the high half of Halo 4's
@@ -1321,8 +1316,7 @@ impl<'a> Planner<'a> {
             let (center, plane, offset) = match self.world.material(item.found.material).passes.view_sort(stage.view) {
                 Some((center, plane)) => (center, Some(plane), 0.0),
                 None => {
-                    let sky = if self.world.instance(item.found.slot).tags == SKY_OBJECT { SKY_SORT_OFFSET } else { 0.0 };
-                    (self.sort_center(&item.found), self.sort_plane(&item.found), item.sort.offset + self.farther(&item.found) + sky)
+                    (self.sort_center(&item.found), self.sort_plane(&item.found), item.sort.offset + self.farther(&item.found))
                 }
             };
             // A model's region order is no part of the key: see `order_regions`.
@@ -1818,7 +1812,7 @@ impl Emitter<'_> {
 
     /// Lets the last draw hold this one too, if that changes nothing.
     fn joined(&mut self, item: &Item<'_>, stencil: Option<u32>, indices: &PlannedIndices, stream: Option<&Range<u32>>) -> bool {
-        let Drawn { draws, instances, indices: own } = &mut self.out;
+        let Drawn { draws, instances, indices: own, .. } = &mut self.out;
         let Some(last) = draws.last_mut() else { return false };
         let (found, pass) = (&item.found, &item.answer.pass);
         if last.effect.is_some() || !Arc::ptr_eq(&last.pass, pass) || last.material != found.material || last.stencil != stencil || last.stream.as_ref() != stream {

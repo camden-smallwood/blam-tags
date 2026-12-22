@@ -173,8 +173,8 @@ impl PartFollow {
             Self::Turned => None,
             Self::Vector { up_in_world: true, .. } => Some(PartPlacement { turn: transposed(unturn), about: Some(([0.0; 3], 1.0)) }),
             Self::Vector { direction, up_in_world: false } => {
-                let at_rest = crate::effects::effects::vector_axes(direction);
-                let placed = crate::effects::effects::vector_axes(turn.unturn(direction));
+                let at_rest = crate::effects::effects::placement::vector_axes(direction);
+                let placed = crate::effects::effects::placement::vector_axes(turn.unturn(direction));
                 // `placed · at_restᵀ`, column by column.
                 let column = |k: usize| {
                     std::array::from_fn(|row| (0..3).map(|axis| placed[axis][row] * at_rest[axis][k]).sum())

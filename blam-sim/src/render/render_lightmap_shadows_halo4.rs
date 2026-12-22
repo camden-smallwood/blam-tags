@@ -1,14 +1,9 @@
 //! Halo 4 and Halo 2 Anniversary object and floating-shadow cameras.
 
-use blam_tags::TagStruct;
-use blam_tags::game::GameId;
 use blam_tags::math::real_math::{cross, dot, unit_above};
 
-use crate::objects::object_definitions::{LightmapShadowMode, ObjectShadow, ShadowKind};
-use crate::objects::object_placement::ObjectType;
-use crate::objects::placed_state::Life;
 use crate::render::rasterizer_performance_throttles::DistanceRange;
-use crate::render::render_lightmap_shadows::{ShadowBox, ShadowCasterRules};
+use crate::render::render_lightmap_shadows::ShadowBox;
 use crate::render::render_objects_static_lighting_halo4::Halo4ObjectLight;
 use crate::render::render_view::View;
 
@@ -20,25 +15,6 @@ pub const FADE: [f32; 2] = [2.0, -0.5];
 pub const DIRECT_FLOOR: f32 = 0.3;
 pub const DOWN: [f32; 3] = [0.0, 0.0, -1.0];
 pub const SHADOW_APPLY_SHADERS: [u16; 13] = [76, 79, 77, 78, 161, 162, 53, 84, 84, 87, 86, 181, 182];
-
-impl ShadowCasterRules {
-    pub fn halo4(kind: ObjectType, object: &TagStruct<'_>) -> Option<Self> {
-        let mut holder = *object;
-        while holder.field("lightmap shadow mode").is_none() {
-            holder = holder.fields_all().find_map(|field| field.as_struct())?;
-        }
-        let rule = ObjectShadow {
-            mode: LightmapShadowMode::read(&holder),
-            does_not_cast: holder.has_flag("flags", "does not cast shadow"),
-            caster: None,
-        };
-        match rule.kind(kind, false, Life::Alive, GameId::Halo4) {
-            ShadowKind::Lightmap => Some(Self { blob: false, bias: [DEPTH_BIAS, SLOPE_BIAS] }),
-            ShadowKind::Blob => Some(Self { blob: true, bias: [DEPTH_BIAS, SLOPE_BIAS] }),
-            ShadowKind::None | ShadowKind::Volume | ShadowKind::Map => None,
-        }
-    }
-}
 
 /// The game's mode number and active side. The backing surface is rounded
 /// separately; in particular, the blob uses 66 of its 72 texels.

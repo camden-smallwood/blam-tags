@@ -511,7 +511,7 @@ fn recipes(
         let window_lens = zoom_in_camera && input.layers.shown(Layer::Post);
         let mut frame = world.view_frame(&mut still, &input, &caps);
         if window_lens && let Some(screen) = screen_effect(&frame.game) {
-            let scale = screen.sample.settings.view_scale(crate::rasterizer::hlsl_constant_mapping_gen3::HALF_LENS);
+            let scale = screen.sample.settings.view_scale(crate::render::screen_picture_end::HALF_LENS);
             if scale != 1.0 {
                 scale_projection(&mut input.view, [scale.recip(); 2], [0.0; 2]);
                 frame = world.view_frame(&mut still, &input, &caps);

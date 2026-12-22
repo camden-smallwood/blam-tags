@@ -24,7 +24,8 @@ use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 pub struct TracerDefinition {
     pub tag: TagReference,
     pub tracers: Vec<TracerElement>,
-    pub(super) point_to_point: bool,
+    /// Selects the point-to-point vertex input instead of a historical trail.
+    pub point_to_point: bool,
 }
 
 impl RuntimeTag for TracerDefinition {

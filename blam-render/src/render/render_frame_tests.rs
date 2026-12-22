@@ -649,7 +649,7 @@ fn full_screen_blending_uses_the_current_input_texture() {
             ..cleared(color)
         };
         let blend = StageDesc {
-            state: Some(PassState { blend: BlendKey::new(Some(wgpu::BlendState::ALPHA_BLENDING)), ..solid() }),
+            state: Some(PassState { blend: [BlendKey::new(Some(wgpu::BlendState::ALPHA_BLENDING)); 4], ..solid() }),
             ..screen(StageId::Composite, &shader, None, vec![SOURCE], TargetRef::Ldr)
         };
         let stages = FrameDesc {

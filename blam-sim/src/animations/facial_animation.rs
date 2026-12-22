@@ -322,7 +322,7 @@ impl RuntimeTag for FacialModel {
         let root = tag.root();
         let render = root.reference("RenderModel").filter(|tag| tag.group == u32::from_be_bytes(*b"mode")).ok_or(TagLoadError::NoReference)?;
         let model = cx.tag(render)?;
-        let render = cx.key(render)?;
+        let render = crate::tag_files::Tags::key(cx, render)?;
         let model = model.root();
         let geometry = model.descend("render geometry").ok_or_else(|| TagLoadError::NotUsable {
             file: render.name.as_str().to_owned(), why: "the PCA render model has no geometry".into(),
@@ -421,8 +421,8 @@ impl<'a> PackedBuffers<'a> {
 }
 
 fn read_coefficients(bytes: &[u8], coefficients: &mut Vec<f32>) -> Option<()> {
-    for bytes in bytes.chunks_exact(4) {
-        let coefficient = f32::from_le_bytes(bytes.try_into().ok()?);
+    for &bytes in bytes.as_chunks::<4>().0 {
+        let coefficient = f32::from_le_bytes(bytes);
         if !coefficient.is_finite() {
             return None;
         }
@@ -469,7 +469,7 @@ impl FacialShapes {
                 std::array::from_fn(|i| {
                     // MCC's max-with-zero also maps a constant channel's
                     // 0 / 0 to zero. Its offset carries the channel's value.
-                    let unit = ((values[i] - offset[i]) / scale[i]).max(0.0).min(1.0);
+                    let unit = if scale[i] == 0.0 { 0.0 } else { ((values[i] - offset[i]) / scale[i]).clamp(0.0, 1.0) };
                     (unit * 65535.0).floor() as u16
                 })
             })
@@ -481,14 +481,14 @@ impl FacialShapes {
     /// only the bytes of this row's `vertex buffer index`, without a header.
     pub fn from_packed(mesh: &TagStruct<'_>, vertices: &[u8]) -> Option<Self> {
         let vertices_per_shape = mesh.index("vertices per shape").filter(|&count| count != 0)?;
-        let count = vertices.len() / PACKED_VERTEX_BYTES;
-        if count == 0 || vertices.len() % PACKED_VERTEX_BYTES != 0 || count % vertices_per_shape != 0 {
+        let (vertices, tail) = vertices.as_chunks::<PACKED_VERTEX_BYTES>();
+        if vertices.is_empty() || !tail.is_empty() || !vertices.len().is_multiple_of(vertices_per_shape) {
             return None;
         }
-        let record = |bytes: &[u8]| std::array::from_fn(|i| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]));
+        let record = |bytes: &[u8; PACKED_VERTEX_BYTES]| std::array::from_fn(|i| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]));
         let scale = mesh_channels(mesh, "position scale", "tension scale", "normal scale", "stretch scale");
         let offset = mesh_channels(mesh, "position offset", "tension offset", "normal offset", "stretch offset");
-        let records = vertices.chunks_exact(PACKED_VERTEX_BYTES).map(record).collect();
+        let records = vertices.iter().map(record).collect();
         Some(Self { vertices_per_shape, scale, offset, records })
     }
 
