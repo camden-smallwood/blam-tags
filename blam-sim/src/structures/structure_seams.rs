@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 
 use blam_tags::math::RealPoint3d;
+use blam_tags::TagStruct;
 
 use crate::scenario::scenario_constants::BspIndex;
 use crate::structures::structure_bsp_constants::ClusterReference;
@@ -48,6 +49,36 @@ pub struct SeamBspInput {
 pub struct SeamIdentifierInput {
     pub identifier: [i32; 4],
     pub clusters: Vec<(u16, RealPoint3d)>,
+}
+
+/// The two directions of the collision edge lookup in a Halo 3/ODST BSP.
+#[derive(Debug, Clone, Default)]
+pub struct CollisionSeamEdges {
+    /// By structure collision edge: `(seam index, edge index within the seam)`.
+    pub(crate) to_seam: Box<[[i16; 2]]>,
+    /// The `edge mapping` table in each of this BSP's `seam identifiers`.
+    pub(crate) to_structure: Box<[Box<[i32]>]>,
+}
+
+impl CollisionSeamEdges {
+    pub(crate) fn read(root: &TagStruct<'_>) -> Self {
+        let to_seam = root.field("edge to seam edge").and_then(|field| field.as_block()).map(|edges| {
+            edges.iter().map(|edge| {
+                ["seam_index", "seam_edge_index"].map(|name| edge.read_int_any(name).unwrap_or(-1) as i16)
+            }).collect()
+        }).unwrap_or_default();
+        let to_structure = root.elements("seam identifiers").iter().map(|seam| {
+            seam.field("edge mapping").and_then(|field| field.as_block()).map(|edges| {
+                edges.iter().map(|edge| edge.read_int_any("structure edge index").unwrap_or(-1) as i32).collect()
+            }).unwrap_or_default()
+        }).collect();
+        Self { to_seam, to_structure }
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        size_of_val(&*self.to_seam) + size_of_val(&*self.to_structure)
+            + self.to_structure.iter().map(|edges| size_of_val(&**edges)).sum::<usize>()
+    }
 }
 
 /// One seam slot at run time (`s_seam_mapping`).
@@ -83,6 +114,25 @@ pub struct SeamMap {
 }
 
 impl SeamMap {
+    /// Halo 3 `0x140618DB0` / ODST `0x1406A07D0`: use the source edge's seam
+    /// slot and row, then read the same row from the active partner BSP.
+    pub(crate) fn connected_collision_edge<'a>(
+        &self,
+        bsp: BspIndex,
+        edge: u32,
+        source: &CollisionSeamEdges,
+        edges_for: impl FnOnce(BspIndex) -> Option<&'a CollisionSeamEdges>,
+    ) -> Option<(BspIndex, usize)> {
+        let [seam, row] = *source.to_seam.get(edge as usize)?;
+        let seam = usize::try_from(seam).ok()?;
+        let row = usize::try_from(row).ok()?;
+        let [a, b] = self.seams.get(seam)?.bsps;
+        let (a, b) = (a?, b?);
+        let other = if bsp == a { b } else if bsp == b { a } else { return None };
+        let edge = *edges_for(other)?.to_structure.get(seam)?.get(row)?;
+        Some((other, usize::try_from(edge).ok()?))
+    }
+
     /// The seams between `bsps` (given in activation order, lowest index
     /// first), checked against the `stse` tag's identifiers when given.
     pub fn build(bsps: &[SeamBspInput], stse_identifiers: Option<&[[i32; 4]]>) -> SeamMap {

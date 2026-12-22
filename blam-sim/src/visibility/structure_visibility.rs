@@ -21,7 +21,7 @@ use crate::scenario::scenario_constants::BspIndex;
 use crate::scenario::scenario_pvs::ZoneSetPvs;
 use crate::structures::structure_instance_group_visibility_reach::InstanceGroupTree;
 use crate::structures::structure_parts::StructurePartContext;
-use crate::structures::structure_seams::{SeamBspInput, SeamIdentifierInput, SeamMap};
+use crate::structures::structure_seams::{CollisionSeamEdges, SeamBspInput, SeamIdentifierInput, SeamMap};
 use crate::tag_files::decode_block;
 use crate::visibility::visibility_collection::{
     BspPortals, ClusterPortals, ClusterPvs, Portal, PortalFlags, PortalGraph, VisibilityRules,
@@ -37,6 +37,8 @@ pub struct StructureVisibility {
     pub portals: BspPortals,
     /// Halo 3 onward.
     pub seams: Option<SeamBspInput>,
+    /// Halo 3 and ODST's authored collision edge mappings.
+    pub collision_seam_edges: CollisionSeamEdges,
     /// Reach.
     pub group_tree: Option<Arc<InstanceGroupTree>>,
     /// What the reader could not use (out-of-range portal clusters, planes).
@@ -60,6 +62,9 @@ impl StructureVisibility {
         }
         if family == GameFamily::Reach {
             out.group_tree = Some(Arc::new(InstanceGroupTree::read(root)));
+        }
+        if matches!(cx.game, GameId::Halo3 | GameId::Halo3Odst) {
+            out.collision_seam_edges = CollisionSeamEdges::read(root);
         }
         out
     }

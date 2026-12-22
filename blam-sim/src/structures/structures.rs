@@ -609,6 +609,7 @@ impl RuntimeTag for StructureBspModel {
             + size_of_val(&*self.meshes)
             + self.surfaces.heap_bytes()
             + self.parts.collision.heap_bytes()
+            + self.parts.visibility.collision_seam_edges.heap_bytes()
             + own
             + self.merge_inputs.heap_bytes()
     }

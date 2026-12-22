@@ -23,6 +23,8 @@
 //! (`build_mesh_fragment_recursive` `0x18039C2D0`, `build_projection`
 //! `0x18039E510`); a walk that never leaves the first polygon becomes the
 //! floating quad 0.001 above the plane (`build_floating_quad` `0x18039C010`).
+//! Halo 3 and ODST follow authored collision edges across active BSP seams
+//! (MCC Sapien `0x14043D9F0` and `0x1404436B0`, respectively).
 //!
 //! Random choices follow `c_decal_system::create_at_index` and
 //! `c_decal::create` (MCC halo3.dll `0x1801C0380`, `0x1801C1E5C`): the game's
@@ -47,6 +49,7 @@ use blam_tags::{TagLoadError, TagStruct};
 use blam_tags::math::real_math::{cross, dot, unit_or_unchanged};
 use blam_tags::math::real_math::{minus, plus_scaled, scaled};
 use blam_tags::math::matrix_math::quaternion_basis;
+use crate::geometry::geometry_sampling::CollisionMaterialInfo;
 use crate::physics::collision_bsp::{CollisionBspModel, CollisionSurface, CollisionTestFlags};
 use crate::physics::collision_instanced_geometry::{to_local, to_world};
 use crate::physics::collisions::LeafLocator;
@@ -55,6 +58,7 @@ use crate::scenario::scenario_constants::{BspIndex, BspMask};
 use crate::scenario::scenario_zone_state::{Level, LevelError};
 use crate::structures::cluster_partitions::structure_clusters_in_sphere;
 use crate::structures::structure_bsp_constants::ClusterReference;
+use crate::structures::structure_seams::{CollisionSeamEdges, SeamMap};
 pub use crate::structures::structure_runtime_decals_halo1::DecalSprite;
 use crate::tag_files::Tags;
 use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
@@ -384,6 +388,7 @@ impl Projection {
 /// on, the walk's origin and axis there.
 #[derive(Debug, Clone, Copy)]
 struct Fold {
+    bsp: BspIndex,
     surface: u32,
     normal: [f32; 3],
     origin: [f32; 3],
@@ -465,7 +470,13 @@ fn surface_normal(model: &CollisionBspModel, s: u32) -> Option<([f32; 3], f32)> 
 
 /// One edge of a surface's ring: the vertex it starts at and the surface on
 /// its other side (`c_collision_surface_edge_iterator`, Ares `decals.cpp:1662`).
-fn surface_ring(model: &CollisionBspModel, s: u32) -> Vec<(u32, i32)> {
+struct SurfaceEdge {
+    index: u32,
+    vertex: u32,
+    opposite: i32,
+}
+
+fn surface_ring(model: &CollisionBspModel, s: u32) -> Vec<SurfaceEdge> {
     let mut out = Vec::new();
     let Some(surface) = model.surfaces.get(s as usize) else { return out };
     let first = surface.first_edge;
@@ -473,9 +484,12 @@ fn surface_ring(model: &CollisionBspModel, s: u32) -> Vec<(u32, i32)> {
     for _ in 0..1024 {
         let Some(edge) = model.edges.get(e as usize) else { return Vec::new() };
         let reversed = edge.right_surface == s as i32;
+        if !reversed && edge.left_surface != s as i32 {
+            return Vec::new();
+        }
         let (vertex, opposite, next) =
             if reversed { (edge.end_vertex, edge.left_surface, edge.reverse_edge) } else { (edge.start_vertex, edge.right_surface, edge.forward_edge) };
-        out.push((vertex, opposite));
+        out.push(SurfaceEdge { index: e, vertex, opposite });
         if next == first {
             return out;
         }
@@ -540,6 +554,22 @@ struct Hit {
     point: [f32; 3],
 }
 
+#[derive(Clone, Copy)]
+struct DecalReceiver<'a> {
+    model: &'a CollisionBspModel,
+    materials: &'a [CollisionMaterialInfo],
+    /// Structure only. Instances follow their own collision BSP's edges.
+    seam_edges: Option<&'a CollisionSeamEdges>,
+}
+
+impl DecalReceiver<'_> {
+    fn material(&self, index: i16) -> Option<&CollisionMaterialInfo> {
+        self.materials.get(usize::try_from(index).ok()?)
+    }
+}
+
+type CollisionVertex = (BspIndex, u32);
+
 /// One decal's mesh fragment over the hit's surface and its neighbours
 /// (`c_decal::build_mesh_fragment` `0x18039CCC0` and
 /// `build_mesh_fragment_recursive` `0x18039C2D0`), in the space of the
@@ -558,7 +588,26 @@ fn build_mesh(
     limits: DecalLimits,
 ) -> Option<(Vec<DecalVertex>, Vec<u16>, bool)> {
     let (model, transform) = collision_model(level, hit)?;
-    let collision_materials = level.bsp(hit.bsp).map(|s| s.structure.collision_materials.as_slice()).unwrap_or(&[]);
+    let structure = level.bsp(hit.bsp).map(|bsp| &bsp.structure);
+    let initial_receiver = DecalReceiver {
+        model,
+        materials: structure.map_or(&[][..], |bsp| bsp.collision_materials.as_slice()),
+        seam_edges: structure.filter(|_| hit.instance.is_none()).map(|bsp| &bsp.parts.visibility.collision_seam_edges),
+    };
+    let receiver_for = |bsp| {
+        if bsp == hit.bsp {
+            return Some(initial_receiver);
+        }
+        if !level.active.contains(bsp) {
+            return None;
+        }
+        let structure = &level.bsp(bsp)?.structure;
+        Some(DecalReceiver {
+            model: &level.collision.bsp(bsp)?.structure,
+            materials: &structure.collision_materials,
+            seam_edges: Some(&structure.parts.visibility.collision_seam_edges),
+        })
+    };
     // The projection, origin and normal in the model's space.
     let mut desired = projection;
     let mut origin = hit.point;
@@ -580,12 +629,12 @@ fn build_mesh(
     }
     let cull_cos = decal.cull_angle.to_radians().cos();
     let clamp_cos = decal.clamp_angle.to_radians().cos();
-    let first = Fold { surface: hit.surface, normal, origin, axis };
+    let first = Fold { bsp: hit.bsp, surface: hit.surface, normal, origin, axis };
     let first_projection = build_projection(desired, &first, cull_cos, clamp_cos, left_handed)?;
 
     // The walk: (fold, its projection), growing as edges cross the tile.
     let mut work: Vec<(Fold, Projection)> = vec![(first, first_projection)];
-    let mut vertices: Vec<(u32, DecalVertex)> = Vec::new();
+    let mut vertices: Vec<(CollisionVertex, DecalVertex)> = Vec::new();
     let mut indices: Vec<u16> = Vec::new();
     let mut can_be_quad = allow_quad;
     let mut k = 0;
@@ -593,7 +642,8 @@ fn build_mesh(
         while k < work.len() {
             let (fold, proj) = work[k];
             k += 1;
-            let ring = surface_ring(model, fold.surface);
+            let receiver = receiver_for(fold.bsp)?;
+            let ring = surface_ring(receiver.model, fold.surface);
             if ring.len() < 3 {
                 continue;
             }
@@ -601,11 +651,11 @@ fn build_mesh(
             if start + ring.len() > usize::from(u16::MAX) {
                 return None;
             }
-            for &(v, _) in &ring {
-                let p = model.vertices.get(v as usize)?;
+            for edge in &ring {
+                let p = receiver.model.vertices.get(edge.vertex as usize)?;
                 let tp = proj.inverse_point([p.x, p.y, p.z]);
                 let texcoord = [tp[1] / (2.0 * texture_scale[0]) + 0.5, tp[2] / (2.0 * texture_scale[1]) + 0.5];
-                vertices.push((v, DecalVertex { position: *p, texcoord, normal: fold.normal, binormal: proj.up, ..DecalVertex::default() }));
+                vertices.push(((fold.bsp, edge.vertex), DecalVertex { position: *p, texcoord, normal: fold.normal, binormal: proj.up, ..DecalVertex::default() }));
             }
             // A secondary receiver is only useful if this polygon reaches the tile.
             if !primary && !polygon_reaches_tile(&vertices[start..]) {
@@ -624,18 +674,17 @@ fn build_mesh(
                 indices.push(last);
             }
             // Edges whose UV segment crosses the tile reach the neighbour.
-            let this_material = model.surfaces.get(fold.surface as usize).map_or(-1, |s| s.material);
-            for (e, &(_, opposite)) in ring.iter().enumerate() {
+            for (e, edge) in ring.iter().enumerate() {
                 let a = vertices[start + e].1;
                 let b = vertices[start + (e + 1) % n].1;
                 if !segment_crosses_unit_tile(a.texcoord, b.texcoord) {
                     continue;
                 }
                 can_be_quad = false;
-                let Some(next) = opposing_fold(model, collision_materials, hit.instance.is_some(), fold.surface, this_material, opposite, a.position, b.position, system.flags) else {
+                let Some(next) = opposing_fold(receiver, &fold, edge, [a.position, b.position], system.flags, &level.seams, receiver_for) else {
                     continue;
                 };
-                if work.iter().any(|(f, _)| f.surface == next.surface) {
+                if work.iter().any(|(f, _)| (f.bsp, f.surface) == (next.bsp, next.surface)) {
                     continue;
                 }
                 if let Some(p) = build_projection(proj, &next, cull_cos, clamp_cos, left_handed) {
@@ -662,10 +711,10 @@ fn build_mesh(
         }
         return Some((out, vec![0, 1, 2, 3], true));
     }
-    // The weld: the same collision vertex with UVs within 0.02 merge, their
-    // normals and binormals averaged (Ares `decals.cpp:3724`).
+    // The weld uses collision vertex identity within a BSP: vertices with
+    // UVs within 0.02 merge, their normals and binormals averaged.
     let mut welded: Vec<DecalVertex> = Vec::new();
-    let mut by_vertex = HashMap::<u32, Vec<usize>>::new();
+    let mut by_vertex = HashMap::<CollisionVertex, Vec<usize>>::new();
     let mut remap = Vec::with_capacity(vertices.len());
     for (v, dv) in &vertices {
         let candidates = by_vertex.entry(*v).or_default();
@@ -704,7 +753,7 @@ fn build_mesh(
     Some((out, indices, false))
 }
 
-fn polygon_reaches_tile(ring: &[(u32, DecalVertex)]) -> bool {
+fn polygon_reaches_tile(ring: &[(CollisionVertex, DecalVertex)]) -> bool {
     let mut above = false;
     let mut below = false;
     for i in 0..ring.len() {
@@ -734,44 +783,53 @@ fn tangent_frame(mut v: DecalVertex) -> DecalVertex {
 }
 
 /// The surface across an edge, when the walk may go there
-/// (`get_opposing_surface_fold`, Ares `decals.cpp:1700`): it must be
-/// decalable; not across a seam (that walk is not done here); the same
-/// global material under `restrict to single material`; the same plane under
-/// `force planar`.
-#[allow(clippy::too_many_arguments)]
-fn opposing_fold(
-    model: &CollisionBspModel,
-    collision_materials: &[crate::geometry::geometry_sampling::CollisionMaterialInfo],
-    instance: bool,
-    surface: u32,
-    material: i16,
-    opposite: i32,
-    start: RealPoint3d,
-    end: RealPoint3d,
+/// (`get_opposing_surface_fold`). At a seam material, use the mapped
+/// partner edge's first non-seam surface, testing left before right.
+fn opposing_fold<'a>(
+    receiver: DecalReceiver<'a>,
+    fold: &Fold,
+    edge: &SurfaceEdge,
+    [start, end]: [RealPoint3d; 2],
     flags: DecalSystemFlags,
+    seams: &SeamMap,
+    receiver_for: impl Fn(BspIndex) -> Option<DecalReceiver<'a>>,
 ) -> Option<Fold> {
-    let opposite = u32::try_from(opposite).ok()?;
-    let s = model.surfaces.get(opposite as usize)?;
+    let mut bsp = fold.bsp;
+    let mut opposite = u32::try_from(edge.opposite).ok()?;
+    let mut next = receiver;
+    let mut s = receiver.model.surfaces.get(opposite as usize)?;
     if s.material == -1 {
         return None;
     }
-    let global = |m: i16| usize::try_from(m).ok().and_then(|m| collision_materials.get(m)).map(|c| c.runtime_global_material);
-    if !instance && usize::try_from(s.material).ok().and_then(|m| collision_materials.get(m)).is_some_and(|c| c.seam_mapping.is_some()) {
+    if let Some(source) = receiver.seam_edges
+        && receiver.material(s.material).is_some_and(|material| material.seam_mapping.is_some())
+    {
+        let (other, mapped_edge) = seams.connected_collision_edge(bsp, edge.index, source, |bsp| receiver_for(bsp)?.seam_edges)?;
+        bsp = other;
+        next = receiver_for(bsp)?;
+        let edge = next.model.edges.get(mapped_edge)?;
+        (opposite, s) = [edge.left_surface, edge.right_surface].into_iter().find_map(|surface| {
+            let surface = u32::try_from(surface).ok()?;
+            let s = next.model.surfaces.get(surface as usize)?;
+            next.material(s.material)?.seam_mapping.is_none().then_some((surface, s))
+        })?;
+    }
+    if !decalable_surface(s) {
         return None;
     }
-    if !decalable_surface(s) || (flags.restrict_to_single_material && global(s.material) != global(material)) {
-        return None;
-    }
-    let (normal, _) = surface_normal(model, opposite)?;
-    if flags.force_planar {
-        let (this, _) = surface_normal(model, surface)?;
-        if (0..3).any(|k| (normal[k] - this[k]).abs() >= 0.0001) {
+    if flags.restrict_to_single_material {
+        let material = receiver.model.surfaces.get(fold.surface as usize)?.material;
+        if next.material(s.material).map(|m| m.runtime_global_material) != receiver.material(material).map(|m| m.runtime_global_material) {
             return None;
         }
     }
+    let (normal, _) = surface_normal(next.model, opposite)?;
+    if flags.force_planar && (0..3).any(|k| (normal[k] - fold.normal[k]).abs() >= 0.0001) {
+        return None;
+    }
     let a = [start.x, start.y, start.z];
     let axis = unit_or_unchanged([end.x - start.x, end.y - start.y, end.z - start.z]);
-    Some(Fold { surface: opposite, normal, origin: a, axis })
+    Some(Fold { bsp, surface: opposite, normal, origin: a, axis })
 }
 
 /// Load each referenced system once, then project the scenario decals onto collision.
@@ -1122,6 +1180,9 @@ fn hit_cluster(level: &Level, hit: &Hit, rd: &RuntimeDecal) -> Option<ClusterRef
 mod tests {
     use super::*;
     use blam_tags::bitmap::{BitmapSequence, BitmapSprite};
+    use blam_tags::math::RealPlane3d;
+    use crate::physics::collision_bsp::CollisionEdge;
+    use crate::structures::structure_seams::{SeamBspInput, SeamIdentifierInput};
 
     #[test]
     fn the_sprite_roll_prefers_manual_sequences_and_uses_the_window_aspect() {
@@ -1190,20 +1251,76 @@ mod tests {
     }
 
     #[test]
+    fn a_fold_follows_the_mapped_edge_on_an_active_bsp() {
+        let bsp = |bsp| SeamBspInput {
+            bsp,
+            seams: vec![SeamIdentifierInput { identifier: [1, 2, 3, 4], clusters: vec![(0, RealPoint3d::default())] }],
+            ..SeamBspInput::default()
+        };
+        let both_active = SeamMap::build(&[bsp(0), bsp(3)], None);
+        let only_source = SeamMap::build(&[bsp(0)], None);
+        let floor = CollisionSurface { plane: 0, material: 0, ..CollisionSurface::default() };
+        let seam = CollisionSurface { material: 1, ..floor };
+        let source_model = CollisionBspModel { surfaces: vec![floor, seam], ..CollisionBspModel::default() };
+        let target_model = CollisionBspModel {
+            planes: vec![RealPlane3d { i: 0.6, j: 0.0, k: 0.8, d: 0.0 }],
+            surfaces: vec![CollisionSurface { material: 2, ..floor }, seam, floor],
+            edges: vec![
+                CollisionEdge::default(),
+                CollisionEdge { left_surface: 2, right_surface: 1, ..CollisionEdge::default() },
+                CollisionEdge { left_surface: 1, right_surface: 0, ..CollisionEdge::default() },
+            ],
+            ..CollisionBspModel::default()
+        };
+        let source_edges = CollisionSeamEdges { to_seam: Box::new([[-1, -1], [0, 1]]), ..CollisionSeamEdges::default() };
+        let target_edges = CollisionSeamEdges { to_structure: Box::new([Box::<[i32]>::from([-1, 2])]), ..CollisionSeamEdges::default() };
+        let source_materials = [
+            CollisionMaterialInfo { runtime_global_material: 7, ..CollisionMaterialInfo::default() },
+            CollisionMaterialInfo { seam_mapping: Some(0), ..CollisionMaterialInfo::default() },
+        ];
+        let target_materials = [
+            CollisionMaterialInfo { runtime_global_material: 7, ..CollisionMaterialInfo::default() },
+            source_materials[1].clone(),
+            CollisionMaterialInfo { runtime_global_material: 9, ..CollisionMaterialInfo::default() },
+        ];
+        let source = DecalReceiver { model: &source_model, materials: &source_materials, seam_edges: Some(&source_edges) };
+        let target = DecalReceiver { model: &target_model, materials: &target_materials, seam_edges: Some(&target_edges) };
+        let fold = Fold { bsp: 0, surface: 0, normal: [0.0, 0.0, 1.0], origin: [0.0; 3], axis: [0.0, 1.0, 0.0] };
+        let edge = SurfaceEdge { index: 1, vertex: 0, opposite: 1 };
+        let ends = [arr_point([0.0, 2.0, 0.0]), arr_point([0.0, 3.0, 0.0])];
+        let walk = |seams: &SeamMap, flags| opposing_fold(source, &fold, &edge, ends, flags, seams, |bsp| (bsp == 3).then_some(target));
+
+        let next = walk(&both_active, DecalSystemFlags::default()).unwrap();
+        assert_eq!((next.bsp, next.surface), (3, 0));
+        assert_eq!(next.normal, [0.6, 0.0, 0.8]);
+        assert_eq!(next.origin, [0.0, 2.0, 0.0]);
+        assert_eq!(next.axis, [0.0, 1.0, 0.0]);
+        assert!(walk(&only_source, DecalSystemFlags::default()).is_none());
+        assert!(opposing_fold(source, &fold, &edge, ends, DecalSystemFlags::default(), &both_active, |_| None).is_none());
+        let same_material = DecalSystemFlags { restrict_to_single_material: true, ..DecalSystemFlags::default() };
+        assert!(walk(&both_active, same_material).is_none());
+        let mut matching_materials = target_materials.clone();
+        matching_materials[2].runtime_global_material = source_materials[0].runtime_global_material;
+        let matching_target = DecalReceiver { materials: &matching_materials, ..target };
+        assert!(opposing_fold(source, &fold, &edge, ends, same_material, &both_active, |_| Some(matching_target)).is_some());
+        assert!(walk(&both_active, DecalSystemFlags { force_planar: true, ..DecalSystemFlags::default() }).is_none());
+    }
+
+    #[test]
     fn a_surface_facing_the_projection_builds_and_one_past_the_cull_angle_does_not() {
         let m = Projection { forward: [0.0, 0.0, -1.0], left: [0.0, 1.0, 0.0], up: [1.0, 0.0, 0.0], position: [0.0; 3], scale: 1.0 };
-        let floor = Fold { surface: 0, normal: [0.0, 0.0, 1.0], origin: [0.0; 3], axis: [0.0, 1.0, 0.0] };
+        let floor = Fold { bsp: 0, surface: 0, normal: [0.0, 0.0, 1.0], origin: [0.0; 3], axis: [0.0, 1.0, 0.0] };
         let (cull, clamp) = (89f32.to_radians().cos(), 75f32.to_radians().cos());
         let p = build_projection(m, &floor, cull, clamp, false).unwrap();
         assert_eq!(p.forward, m.forward);
         // A wall at 80° folds the projection to the clamp angle.
         let n = [80f32.to_radians().sin(), 0.0, 80f32.to_radians().cos()];
-        let wall = Fold { surface: 1, normal: n, origin: [0.0; 3], axis: [0.0, 1.0, 0.0] };
+        let wall = Fold { bsp: 0, surface: 1, normal: n, origin: [0.0; 3], axis: [0.0, 1.0, 0.0] };
         let f = build_projection(m, &wall, cull, clamp, false).unwrap();
         let angle = (-dot(f.forward, n)).acos().to_degrees();
         assert!((angle - 75.0).abs() < 0.1, "{angle}");
         // The disagreeing case: a surface facing away is culled.
-        let away = Fold { surface: 2, normal: [0.0, 0.0, -1.0], origin: [0.0; 3], axis: [0.0, 1.0, 0.0] };
+        let away = Fold { bsp: 0, surface: 2, normal: [0.0, 0.0, -1.0], origin: [0.0; 3], axis: [0.0, 1.0, 0.0] };
         assert!(build_projection(m, &away, cull, clamp, false).is_none());
     }
 }
