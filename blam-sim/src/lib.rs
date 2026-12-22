@@ -1,11 +1,16 @@
 //! Deterministic simulation of Halo objects for every MCC game: Halo CE, Halo 2,
 //! Halo 3, ODST, Reach, Halo 4 and Halo 2 Anniversary.
 //!
-//! The crate starts as a single-object simulator for Baboon's model preview and
-//! grows into a world that holds many objects. It also reads a level, GPU-free,
-//! for Baboon's scenario preview: the scenario and its zone sets, structure
-//! and lightmap data, collision queries and the portal walk. It never writes a
-//! tag.
+//! It holds objects and the worlds they are in, for Baboon's model and scenario
+//! previews. It also reads a level, GPU-free: the scenario and its zone sets,
+//! structure and lightmap data, collision queries and the portal walk. It never
+//! writes a tag.
+//!
+//! Every tag is read through [`tag_files::Tags`], one job's reader over an open
+//! kit ([`tag_files::TagKit`]): as stored, or finished as the game finishes it
+//! when it loads one. What this crate keeps of a tag is a runtime form
+//! ([`tag_files::runtime_tag`]), made once and shared by all who ask for it,
+//! until something it was made from changes.
 //!
 //! Tag *metadata* is read only through the generated definitions
 //! (`blam-tags-definitions`), decoded per block where a tag is large
@@ -46,7 +51,8 @@
 //! - [`render_methods`]: shader and material tags resolved into descriptions.
 //! - [`bitmaps`]: bitmaps as stored, for a renderer to upload.
 //! - [`text`]: the compiled fonts interface text is written in.
-//! - [`tag_files`]: tags read and decoded on demand, kept for the world.
+//! - [`tag_files`]: the open kit, a job's reader, the games' load steps, and the
+//!   table of runtime forms.
 //!
 //! Where games behave alike, one implementation serves them; where game code
 //! differs, the difference lives beside it, named by game, and cites the

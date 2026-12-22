@@ -11,9 +11,10 @@
 //! ```
 //!
 //! The struct gets every field of every game that has it (an `Option` where
-//! only some do) and a `TagStructDecode` impl binding each field by its names
-//! in the decoding game; the enum gets its variants in definition order and a
-//! `TagOptionList` impl with each game's names and values.
+//! only some do) and a `TagStructDecode` impl whose `FIELDS` say how each game
+//! finds each field: its own name, then its old ones. The enum gets its variants
+//! in definition order and a `TagOptionList` impl with each game's names and
+//! values.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -78,6 +79,33 @@ fn game_variant(g: Game) -> Ident {
 fn games_pattern(mask: GameMask) -> Tokens {
     let games = mask.games().map(game_variant);
     quote! { #(::blam_tags_core::game::GameId::#games)|* }
+}
+
+/// One game's way to a field: the game, the names, the types, the list member.
+type GameBinding = (Game, Vec<String>, Vec<String>, u32);
+
+/// The field's entry of `TagStructDecode::FIELDS`. Games that agree share one
+/// binding; the first game's comes first, for a game none of them names.
+fn field_binding(label: &str, bindings: &[GameBinding]) -> Tokens {
+    let mut shared: Vec<(Vec<Game>, &GameBinding)> = Vec::new();
+    for binding in bindings {
+        match shared.iter_mut().find(|(_, b)| b.1 == binding.1 && b.2 == binding.2 && b.3 == binding.3) {
+            Some((games, _)) => games.push(binding.0),
+            None => shared.push((vec![binding.0], binding)),
+        }
+    }
+    let games = shared.iter().map(|(games, (_, names, types, member))| {
+        let games = games.iter().map(|g| game_variant(*g));
+        quote! {
+            crate::runtime::GameBinding {
+                games: &[#(::blam_tags_core::game::GameId::#games),*],
+                names: &[#(#names),*],
+                types: &[#(#types),*],
+                member: #member,
+            }
+        }
+    });
+    quote! { crate::runtime::FieldBinding { label: #label, games: &[#(#games),*] } }
 }
 
 fn type_path(module: &[String], name: &str) -> Tokens {
@@ -145,6 +173,7 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
     let vis = &item.vis;
     let doc = format!("{} Games: {}.", s.doc, s.games.describe());
     let mut fields = Vec::new();
+    let mut found = Vec::new();
     let mut inits = Vec::new();
     let mut encodes = Vec::new();
     // `#[tag(field = "ident", <game> = "name|name2")]` on the struct: that
@@ -211,7 +240,7 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
             units.push((field.clone(), unit));
         }
     }
-    for f in &s.fields {
+    for (number, f) in s.fields.iter().enumerate() {
         let ty = match units.iter().find(|(field, _)| *field == f.ident.trim_start_matches("r#")) {
             Some((_, unit)) => {
                 let unit = ident(unit);
@@ -226,8 +255,7 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
         let doc = &f.doc;
         fields.push(quote! { #[doc = #doc] pub #id: #ty, });
         let label = f.ident.trim_start_matches("r#");
-        // Per game: (names, types, list member).
-        let mut bindings: Vec<(Game, Vec<String>, Vec<String>, u32)> = Vec::new();
+        let mut bindings: Vec<GameBinding> = Vec::new();
         for b in &f.bindings {
             for g in b.games.games() {
                 bindings.push((g, b.names.clone(), b.types.clone(), b.list_member.unwrap_or(0)));
@@ -243,27 +271,7 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
                 }
             }
         }
-        let fallback = bindings.first().cloned();
-        let names_arm = |b: &(Game, Vec<String>, Vec<String>, u32)| {
-            let g = game_variant(b.0);
-            let names = &b.1;
-            quote! { ::blam_tags_core::game::GameId::#g => &[#(#names),*], }
-        };
-        let source_arms: Vec<Tokens> = bindings.iter().map(names_arm).collect();
-        let game_arms: Vec<Tokens> = bindings.iter().map(names_arm).collect();
-        let type_arms: Vec<Tokens> = bindings
-            .iter()
-            .map(|b| {
-                let g = game_variant(b.0);
-                let types = &b.2;
-                let member = b.3;
-                quote! { ::blam_tags_core::game::GameId::#g => (&[#(#types),*], #member), }
-            })
-            .collect();
-        let (fallback_names, fallback_types, fallback_member) = match &fallback {
-            Some(b) => (b.1.clone(), b.2.clone(), b.3),
-            None => (Vec::new(), Vec::new(), 0),
-        };
+        found.push(field_binding(label, &bindings));
         // The games whose shape has the field: its own, and any an override adds.
         let mut present = f.games.unwrap_or(s.games);
         for (field, g, _) in &overrides {
@@ -272,40 +280,21 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
             }
         }
         let present_pattern = games_pattern(present);
-        let decode = quote! {
-            {
-                let names: &'static [&'static str] = match cx.source {
-                    #(#source_arms)*
-                    _ => match cx.game { #(#game_arms)* _ => &[#(#fallback_names),*] },
-                };
-                let (types, member): (&'static [&'static str], u32) = match cx.game { #(#type_arms)* _ => (&[#(#fallback_types),*], #fallback_member) };
-                crate::runtime::decode_field(map, names, types, member, #label, path, cx)
-            }
-        };
+        let decode = quote! { crate::runtime::decode_field(map, #number, path, cx) };
         let value = if f.games.is_some() {
             quote! { match cx.game { #present_pattern => ::std::option::Option::Some(#decode), _ => ::std::option::Option::None } }
         } else {
             decode
         };
         inits.push(quote! { #id: #value, });
-        let encode_names: Vec<Tokens> = bindings.iter().map(names_arm).collect();
-        let member_arms: Vec<Tokens> = bindings
-            .iter()
-            .map(|b| {
-                let g = game_variant(b.0);
-                let member = b.3;
-                quote! { ::blam_tags_core::game::GameId::#g => #member, }
-            })
-            .collect();
         // Only what the target game's shape has: a field only some games have
         // is written for those (and any an override adds); every other field
         // belongs to every game its struct is reached in.
         let gate = if f.games.is_some() { quote! { ::std::matches!(cx.game, #present_pattern) } } else { quote! { true } };
         encodes.push(quote! {
             if #gate {
-                let names: &'static [&'static str] = match cx.game { #(#encode_names)* _ => &[#(#fallback_names),*] };
-                let member: u32 = match cx.game { #(#member_arms)* _ => #fallback_member };
-                crate::runtime::encode_field(s, slots, names, member, &self.#id, #label, path, cx);
+                let to = <Self as crate::runtime::TagStructDecode>::FIELDS[#number].in_game(cx.game);
+                crate::runtime::encode_field(s, slots, to.names, to.member, &self.#id, #label, path, cx);
             }
         });
     }
@@ -374,6 +363,8 @@ pub fn tag_definition(attr: TokenStream, item: TokenStream) -> TokenStream {
         #versioned
 
         impl crate::runtime::TagStructDecode for #name {
+            const FIELDS: &'static [crate::runtime::FieldBinding] = &[#(#found),*];
+
             fn decode_struct(s: ::blam_tags_core::TagStruct<'_>, path: &crate::runtime::Path<'_>, cx: &mut crate::runtime::DecodeContext) -> Self {
                 #upgrade
                 let map = crate::runtime::FieldMap::new::<Self>(s, cx);

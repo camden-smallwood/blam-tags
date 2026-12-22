@@ -1,12 +1,71 @@
 //! Reading a field's value as a Rust type, with tool's conversions between
 //! types of one base (`tag_field_fixup.cpp`): any integer or real to any other,
-//! any color to any color, short bounds to real bounds.
+//! an integer to a block index and back, any color to any color, short bounds
+//! to real bounds. [`fits`] says which types the game converts at all.
 
-use blam_tags_core::TagField;
-use blam_tags_core::tag_files::tag_fields::TagFieldData;
+use std::sync::Arc;
+
+use blam_tags_core::{TagField, TagFieldDefinition};
+use blam_tags_core::tag_files::old_names::{FieldOfToday, field_fit};
+use blam_tags_core::tag_files::tag_fields::{TagFieldData, TagFieldType};
 use blam_tags_core::math;
 
 use super::{DecodeContext, Path, TagDecode, absent, mismatched};
+
+/// The type a definitions JSON names (`real_point_3d`).
+pub(super) fn field_type(json: &str) -> TagFieldType {
+    match json {
+        "short_bounds" => TagFieldType::ShortIntegerBounds,
+        "tag_resource" => TagFieldType::PageableResource,
+        "tag_interop" => TagFieldType::ApiInterop,
+        "non_cache_runtime_value" => TagFieldType::NonCacheRuntimeValue,
+        same => TagFieldType::from_name(&same.replace('_', " ")),
+    }
+}
+
+/// Whether the game turns a value stored in `file` into `today`, the type its
+/// definitions give the field now ([`field_fit`], Reach `0x1409E0AC0`): a value
+/// that doesn't fit is zero. Options and block indices are matched by the
+/// decoder, by name and by type, and a container by its own fields.
+pub(super) fn fits(file: &TagFieldDefinition<'_>, today: &str) -> bool {
+    let (stored, today) = (file.field_type(), field_type(today));
+    if stored == today || is_container(stored) || is_container(today) || same_class(stored, today) {
+        return true;
+    }
+    field_fit(file, &FieldOfToday { field_type: today, options: Arc::from(Vec::new()), target: None }).is_some()
+}
+
+/// Everything that is not one plain value.
+fn is_container(ty: TagFieldType) -> bool {
+    use TagFieldType as T;
+    matches!(
+        ty,
+        T::Struct
+            | T::Block
+            | T::Array
+            | T::PageableResource
+            | T::ApiInterop
+            | T::VertexBuffer
+            | T::Pointer
+            | T::RealMatrix3x3
+            | T::NonCacheRuntimeValue
+            | T::Custom
+            | T::Unknown
+    )
+}
+
+/// Two enums, flags, block indices or block flags of any width.
+fn same_class(a: TagFieldType, b: TagFieldType) -> bool {
+    use TagFieldType as T;
+    let class = |ty: TagFieldType| match ty {
+        T::CharEnum | T::ShortEnum | T::LongEnum => Some(0),
+        T::ByteFlags | T::WordFlags | T::LongFlags => Some(1),
+        T::CharBlockIndex | T::ShortBlockIndex | T::LongBlockIndex | T::CustomCharBlockIndex | T::CustomShortBlockIndex | T::CustomLongBlockIndex => Some(2),
+        T::ByteBlockFlags | T::WordBlockFlags | T::LongBlockFlags => Some(3),
+        _ => None,
+    };
+    class(a).is_some() && class(a) == class(b)
+}
 
 /// Any integer-like value, widened, so a field one game stores narrower than
 /// another still decodes.
@@ -32,8 +91,8 @@ pub(crate) fn integer(data: &TagFieldData) -> Option<i64> {
         D::WordBlockFlags(v) => v as i64,
         D::LongBlockFlags(v) => v as i64,
         // Tool converts between integers and reals (`tag_field_fixup.cpp`,
-        // numeric), losing precision.
-        D::Real(v) | D::Angle(v) | D::RealFraction(v) | D::RealSlider(v) => v as i64,
+        // numeric), losing precision. An angle converts into nothing.
+        D::Real(v) | D::RealFraction(v) | D::RealSlider(v) => v as i64,
         _ => return None,
     })
 }

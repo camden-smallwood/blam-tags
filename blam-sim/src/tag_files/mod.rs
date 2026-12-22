@@ -1,327 +1,572 @@
-//! Tags for the simulation: read from a kit on demand, decoded once through
-//! their group's generated type (`blam_tags_definitions`), postprocessed as
-//! tool does on load, and kept. The
-//! simulation follows a definition's references through here and never parses
-//! a tag itself.
+//! Tags for everything in this crate and above it that reads them.
+//!
+//! - [`TagKit`]: one open kit. Whoever shows something for long (a page, the
+//!   level) keeps it.
+//! - [`Tags`]: one job's reader. Everything a job asks for it sees at one
+//!   version, open documents included, and it keeps the list of what it asked
+//!   for ([`Tags::finish`]).
+//!
+//! A tag exists in three states here:
+//!
+//! - **raw** ([`Tags::raw`]): as stored, shared by all who hold it, from the
+//!   core's table (`blam_tags`' `TagInstances`). For whoever wants to know what
+//!   is written there.
+//! - **finished** ([`Tags::tag`]): after the steps the game runs over a tag when
+//!   it loads one ([`load_steps`]). For whoever draws, plays or poses.
+//! - **runtime form** ([`Tags::runtime`], [`runtime_tag`]): what our code keeps
+//!   of a tag after reading it, made once and shared.
+//!
+//! The games' tools load in the same two halves: `tag_load_into_instance`
+//! reads the raw instance, and the group's postprocess procs run over it unless
+//! the load asked for `_load_tag_dont_postprocess_bit` (reach-tool_faux
+//! `tag_groups.cpp`).
+//!
+//! Nothing here changes a tag that somebody else may hold: to edit one, clone
+//! the [`TagFile`].
 //!
 //! Halo CE and Halo 2 tags carry no layout of their own, so theirs are read
-//! with their group's definitions; later games' tags read their own.
-//!
-//! Where tags come from is a [`BackendTags`]: it reads any
-//! store (a [`TagFilesBackend`], such as a kit's `tags` folder), through the
-//! store's instance table where the host keeps one, with the host's own
-//! copies of tags (unsaved edits) read in place of their files. Level readers take one directly and read
-//! each tag raw ([`BackendTags::read_tag_shared`]), decoding only
-//! the blocks they need ([`decode_block`], [`decode_struct_at`]) before
-//! dropping it: a parsed level tag is many times its file size.
-//! [`TagCache::forget`] drops a decoded tag the cache no longer needs to keep.
+//! with their group's definitions; later games' tags read their own. A big tag
+//! is many times its file size once it is parsed: a reader that needs a few
+//! blocks of one decodes only those ([`decode_block`], [`decode_struct_at`]) or
+//! asks for the tag without its payloads ([`Tags::skim`]).
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use std::sync::Arc;
-
-use blam_tags::tag_file_backends::TagSource;
-use blam_tags::tag_files::tag_groups::tag_group_loading_interceptor::LoadTagFlags;
-use blam_tags::tag_files::tag_groups::tag_instances::{LoadScope, TagInstances};
-use blam_tags::tag_files::{TagFileName, TagFilesBackend, TagFilesError};
-use blam_tags::{TagFile, TagStruct};
-use blam_tags::tag_files::tag_fields::format_group_tag;
 use blam_tags::game::GameId;
-use blam_tags_definitions::postprocess::{PostprocessReport, postprocess_group};
-use blam_tags_definitions::runtime::{DecodeContext, DecodeReport, Path as FieldPath, TagGroupValue, TagReference, TagStructDecode};
+use blam_tags::tag_file_backends::{KitLayout, TagSource, intern_group_name};
+use blam_tags::tag_files::TagFileName;
+use blam_tags::tag_files::tag_fields::format_group_tag;
 use blam_tags::tag_files::tag_group_table::TagGroupTable;
+use blam_tags::{
+    OpenTags, StoreId, TagBytes, TagDataAt, TagFile, TagHandle, TagInstances, TagInstancesPolicy, TagKey, TagReadList,
+    TagReferenceAt, TagReferenceData, TagSkim, TagStore, TagStruct, TagVersion, TagView,
+};
+use blam_tags_definitions::runtime::{DecodeContext, DecodeReport, Path as FieldPath, TagReference, TagStructDecode};
 
-use load_documents::{LoadDocuments, TagCopies};
+use crate::game::game_rules::GameRules;
+use kit_files::KitFiles;
+use load_steps::{LoadStepContext, Verdict};
+use runtime_tag::{Build, BuildContext, RuntimeTag, RuntimeTags, concerns_job};
 
-/// A tag decoded through its group's type.
-#[derive(Debug)]
-pub struct LoadedTag {
-    pub group: String,
-    /// The tag path, `\`-separated, without the group extension.
-    pub path: String,
-    pub value: Box<dyn TagGroupValue>,
-    /// What decoding couldn't bind (layout drift, unknown options…).
-    pub report: DecodeReport,
-    /// Tool's postprocess, run after decoding: what it filled in, and for
-    /// which groups this game has none ported yet.
-    pub postprocess: PostprocessReport,
+pub use blam_tags::TagLoadError;
+pub use kit_files::KitFile;
+
+pub mod runtime_tag;
+pub mod load_steps;
+pub mod kit_files;
+pub mod tag_fields;
+pub mod tag_options_halo1;
+pub mod object_load;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_kits;
+
+/// What tools and tests keep of raw tags and of forms, each: a quarter of a
+/// gigabyte.
+const TOOL_KEPT_BYTES: usize = 256 << 20;
+
+/// One open kit for everything that reads tags: cheap to clone, any thread,
+/// holds no raw tag. A page keeps this.
+#[derive(Clone)]
+pub struct TagKit(Arc<Kit>);
+
+#[derive(Clone)]
+struct Kit {
+    store: TagStore,
+    definitions_root: Arc<Path>,
+    forms: RuntimeTags,
+    folder: Option<Arc<Path>>,
+    rules: &'static GameRules,
+    /// The game's groups; empty when the game is not known.
+    groups: Arc<TagGroupTable>,
+    /// The groups a load step changes, their own or a parent's, sorted.
+    changed_groups: Arc<[u32]>,
 }
+
+impl TagKit {
+    /// `forms`: the process's one table (share it between kits; keys hold the
+    /// store).
+    pub fn new(store: TagStore, definitions_root: Arc<Path>, forms: RuntimeTags) -> Self {
+        let game = store.game();
+        let rules = GameRules::of(game);
+        let groups = game.map_or_else(Arc::default, |game| TagGroupTable::for_definitions(&definitions_root, game));
+        let with_steps: Vec<u32> = rules
+            .steps
+            .rows
+            .iter()
+            .filter(|step| matches!(step.verdict, Verdict::Tag(_)))
+            .map(|step| u32::from_be_bytes(step.group))
+            .collect();
+        let mut changed_groups = groups.expand(&with_steps);
+        changed_groups.sort_unstable();
+        let folder = kit_folder_of(&store);
+        Self(Arc::new(Kit { store, definitions_root, forms, folder, rules, groups, changed_groups: changed_groups.into() }))
+    }
+
+    /// For tools and tests: its own tables, no open documents.
+    pub fn of_source(source: &TagSource, definitions_root: &Path) -> Self {
+        let instances = TagInstances::new(TagInstancesPolicy { kept_bytes: TOOL_KEPT_BYTES });
+        let store = TagStore::new(Arc::new(source.clone()), instances, OpenTags::default());
+        Self::new(store, definitions_root.into(), RuntimeTags::new(TOOL_KEPT_BYTES))
+    }
+
+    /// "Show Unsaved Edits" off.
+    pub fn saved_only(&self) -> Self {
+        Self(Arc::new(Kit { store: self.0.store.saved_only(), ..Kit::clone(&self.0) }))
+    }
+
+    /// A new job: it sees the documents as they are open now.
+    pub fn tags(&self) -> Tags {
+        let job = Job { kit: self.clone(), view: self.0.store.view(), kit_files: KitFiles::default(), checked: Mutex::default() };
+        Tags { job: Arc::new(job), report: LoadReport::default(), build: None }
+    }
+
+    pub fn store(&self) -> &TagStore {
+        &self.0.store
+    }
+
+    pub fn forms(&self) -> &RuntimeTags {
+        &self.0.forms
+    }
+
+    pub fn game(&self) -> Option<GameId> {
+        self.0.store.game()
+    }
+
+    pub fn rules(&self) -> &'static GameRules {
+        self.0.rules
+    }
+
+    /// The folder with one folder per game.
+    pub fn definitions_root(&self) -> &Path {
+        &self.0.definitions_root
+    }
+
+    /// The kit folder (the parent of `tags`), for files that are not tags
+    /// (shader source, fonts). `None` for a single file or a package.
+    pub fn kit_folder(&self) -> Option<&Path> {
+        self.0.folder.as_deref()
+    }
+
+    /// [`Self::new`] finds it from the store; a host overrides it when the user
+    /// configured another.
+    pub fn with_kit_folder(self, folder: Option<Arc<Path>>) -> Self {
+        let store = self.0.store.clone().with_kit_folder(folder.clone());
+        Self(Arc::new(Kit { store, folder, ..Kit::clone(&self.0) }))
+    }
+
+    /// The bytes at `at`, if the tag is still the version they were found in,
+    /// also long after the job that found the place ([`TagStore::read_data`]).
+    pub fn read_data(&self, at: &TagDataAt) -> Result<TagBytes, TagLoadError> {
+        self.0.store.read_data(at)
+    }
+}
+
+/// The folder a kit's `tags` folder is in, for a store that keeps each tag in
+/// a file of its own below that folder.
+fn kit_folder_of(store: &TagStore) -> Option<Arc<Path>> {
+    let backend = store.backend();
+    let tags = backend.root_directory_path();
+    let file = backend.tag_file_path(&TagFileName::new(0, "tag", "tag"))?;
+    if !file.starts_with(tags) {
+        return None;
+    }
+    KitLayout::from_tags_folder(tags).map(|layout| layout.root.into())
+}
+
+/// One job's reader. `Clone + Send + Sync`; all clones share the view, the
+/// report and the read list.
+#[derive(Clone)]
+pub struct Tags {
+    job: Arc<Job>,
+    report: LoadReport,
+    /// The runtime form whose `build` asks through this.
+    build: Option<Arc<Build>>,
+}
+
+/// What all clones of a [`Tags`] share, those inside a `build` too.
+struct Job {
+    kit: TagKit,
+    view: TagView,
+    kit_files: KitFiles,
+    /// Which traces of runtime forms hold for this job, by their number.
+    checked: Mutex<HashMap<u64, bool>>,
+}
+
+impl Tags {
+    pub fn kit(&self) -> &TagKit {
+        &self.job.kit
+    }
+
+    pub fn view(&self) -> &TagView {
+        &self.job.view
+    }
+
+    pub fn game(&self) -> Option<GameId> {
+        self.kit().game()
+    }
+
+    pub fn rules(&self) -> &'static GameRules {
+        self.kit().rules()
+    }
+
+    /// The tag after the `Verdict::Tag` steps of its group and parents; the
+    /// default for every reader that draws or plays. What a `Verdict::Form` step
+    /// works out is **not** in it: that is in the form named by the table. The
+    /// document and the raw table are never written to; a group without `Tag`
+    /// steps costs nothing extra (same `Arc` as [`Self::raw`]).
+    pub fn tag<'a>(&self, tag: impl Into<TagAddress<'a>>) -> Result<LoadedTag, TagLoadError> {
+        self.finished(&self.name(tag.into())?)
+    }
+
+    /// The tag as stored.
+    pub fn raw<'a>(&self, tag: impl Into<TagAddress<'a>>) -> Result<TagHandle, TagLoadError> {
+        self.raw_named(&self.name(tag.into())?)
+    }
+
+    /// The runtime form, from the table or built now by this thread.
+    pub fn runtime<'a, T: RuntimeTag>(&self, tag: impl Into<TagAddress<'a>>, params: &T::Params) -> Result<Arc<T>, TagLoadError> {
+        self.kit().forms().ask(self, &self.name(tag.into())?, params)
+    }
+
+    /// Whether it is there, without parsing. Recorded: whoever asks depends on
+    /// the answer.
+    pub fn exists<'a>(&self, tag: impl Into<TagAddress<'a>>) -> bool {
+        let Ok(name) = self.name(tag.into()) else {
+            return false;
+        };
+        let version = self.view().version(&name);
+        let there = !matches!(version, TagVersion::Missing);
+        if let Some(build) = &self.build {
+            build.read_tag(&name, version);
+        }
+        there
+    }
+
+    /// The tag without its big payloads, each of which tells where it is
+    /// ([`Self::read_data`]). As stored: not for a group a load step changes.
+    pub fn skim<'a>(&self, tag: impl Into<TagAddress<'a>>) -> Result<TagSkim, TagLoadError> {
+        self.skim_named(&self.name(tag.into())?)
+    }
+
+    /// The bytes at `at`, if the tag is still the version they were found in.
+    pub fn read_data(&self, at: &TagDataAt) -> Result<TagBytes, TagLoadError> {
+        let read = if self.is_cancelled() { Err(TagLoadError::Cancelled) } else { self.kit().read_data(at) };
+        if let (Err(error), Some(build)) = (&read, &self.build)
+            && concerns_job(error)
+        {
+            build.spoil();
+        }
+        read
+    }
+
+    /// Asked between steps of a long job; the same flag as `view().cancel()`.
+    pub fn is_cancelled(&self) -> bool {
+        self.view().is_cancelled()
+    }
+
+    pub fn key<'a>(&self, tag: impl Into<TagAddress<'a>>) -> Result<TagKey, TagLoadError> {
+        Ok(TagKey::of(self.kit().store().id(), &self.name(tag.into())?))
+    }
+
+    /// The game's own name of a group ("fog " is `fog` in Halo CE); also the
+    /// file extension.
+    pub fn group_name(&self, group: u32) -> Option<Arc<str>> {
+        group_name(&self.kit().0.groups, group).map(intern_group_name)
+    }
+
+    /// `group` or one of its parents is `ancestor` in this game's group table.
+    pub fn group_is_a(&self, group: u32, ancestor: &[u8; 4]) -> bool {
+        self.kit().0.groups.is_a(group, u32::from_be_bytes(*ancestor))
+    }
+
+    pub fn note(&self, note: impl Into<Arc<str>>) {
+        self.report.note(note);
+    }
+
+    /// `Ok(x)` gives `Some(x)`; an error becomes a note, but for `NoReference`
+    /// and `Cancelled`.
+    pub fn noted<T>(&self, result: Result<T, TagLoadError>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(TagLoadError::NoReference | TagLoadError::Cancelled) => None,
+            Err(error) => {
+                self.note(error.to_string());
+                None
+            }
+        }
+    }
+
+    pub fn report(&self) -> &LoadReport {
+        &self.report
+    }
+
+    /// Everything the job asked for, with the versions it saw, and lets go of
+    /// the open documents. The job stays usable.
+    pub fn finish(&self) -> TagReadList {
+        // A `build` is one step of a job that goes on after it.
+        let mut read = if self.build.is_some() { self.view().read_list() } else { self.view().finish() };
+        self.job.kit_files.add_to(&mut read);
+        read
+    }
+
+    /// The tag's name as the store wants it.
+    fn name(&self, tag: TagAddress<'_>) -> Result<TagFileName, TagLoadError> {
+        debug_assert!(tag.store.is_none_or(|store| store == self.kit().store().id()), "a key of another kit: {}", tag.name);
+        tag.file_name(&self.kit().0.groups)
+    }
+
+    fn finished(&self, name: &TagFileName) -> Result<LoadedTag, TagLoadError> {
+        if self.kit().0.changed_groups.binary_search(&name.group_tag).is_ok() {
+            let form = self.kit().forms().ask::<FinishedTag>(self, name, &())?;
+            let key = TagKey::of(self.kit().store().id(), name);
+            return Ok(LoadedTag(TagHandle { tag: Arc::clone(&form.0), key, version: self.view().version(name) }));
+        }
+        let raw = self.raw_named(name)?;
+        if cfg!(debug_assertions) {
+            // Changes nothing here; it names the steps nobody does yet.
+            drop(self.run_steps(&raw));
+        }
+        Ok(LoadedTag(raw))
+    }
+
+    fn raw_named(&self, name: &TagFileName) -> Result<TagHandle, TagLoadError> {
+        let raw = self.view().load(name);
+        self.record(name, raw.as_ref().map(|raw| &raw.version));
+        raw
+    }
+
+    fn skim_named(&self, name: &TagFileName) -> Result<TagSkim, TagLoadError> {
+        debug_assert!(
+            self.kit().0.changed_groups.binary_search(&name.group_tag).is_err(),
+            "{}: its group has load steps, which a skim has not been through",
+            file_text(name),
+        );
+        let skim = self.view().skim(name);
+        self.record(name, skim.as_ref().map(TagSkim::version));
+        skim
+    }
+
+    /// Makes what was read an input of the form under construction, if there is
+    /// one. A tag that could not be read is one too: at the version it failed.
+    fn record(&self, name: &TagFileName, read: Result<&TagVersion, &TagLoadError>) {
+        let Some(build) = &self.build else {
+            return;
+        };
+        match read {
+            Ok(version) => build.read_tag(name, version.clone()),
+            Err(error) => {
+                if concerns_job(error) {
+                    build.spoil();
+                }
+                build.read_tag(name, self.view().version(name));
+            }
+        }
+    }
+
+    /// `raw` after its game's load steps.
+    fn run_steps(&self, raw: &TagHandle) -> Arc<TagFile> {
+        match self.game() {
+            Some(game) => {
+                let cx = LoadStepContext::new(game, self);
+                load_steps::run(self.rules().steps, &self.kit().0.groups, raw, &cx)
+            }
+            None => Arc::clone(&raw.tag),
+        }
+    }
+}
+
+/// A tag its game's load steps have changed. The one runtime form that is a
+/// whole tag: only small ones have such steps, and every reader of the group
+/// wants the same finished one.
+struct FinishedTag(Arc<TagFile>);
+
+impl RuntimeTag for FinishedTag {
+    type Params = ();
+    /// Below all others: every `build` may ask for a finished tag.
+    const LAYER: u8 = 0;
+
+    fn build(cx: &BuildContext<'_>, _params: &()) -> Result<Self, TagLoadError> {
+        let raw = cx.own_raw()?;
+        Ok(Self(cx.run_steps(&raw)))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.0.heap_size().data
+    }
+}
+
+/// Which tag: made with `into()` from a reference, a key, a file name or a pair
+/// of group and name. A name that ends in its own group's extension (some old
+/// tags write it) loses it here, once for all.
+pub struct TagAddress<'a> {
+    group: Group<'a>,
+    name: &'a str,
+    /// The store a [`TagKey`] names.
+    store: Option<StoreId>,
+}
+
+/// How an address names its group.
+enum Group<'a> {
+    /// The reference has none.
+    None,
+    Code(u32),
+    Name(&'a str),
+    /// Both; the game's own name for the code counts, if it has one.
+    CodeAndName(u32, &'a str),
+}
+
+impl<'a> TagAddress<'a> {
+    fn new(group: Group<'a>, name: &'a str) -> Self {
+        Self { group, name, store: None }
+    }
+
+    /// The tag's name as a store wants it: the group's code and its name in the
+    /// game of `groups`, the tag's name in the letter case it was given.
+    fn file_name(self, groups: &TagGroupTable) -> Result<TagFileName, TagLoadError> {
+        if self.name.is_empty() {
+            return Err(TagLoadError::NoReference);
+        }
+        let (code, group) = match self.group {
+            Group::None | Group::Code(u32::MAX) => return Err(TagLoadError::NoReference),
+            // Zero is no group: `TagKey::KIT_FILE`.
+            Group::Code(code) => match group_name(groups, code) {
+                Some(name) if code != TagKey::KIT_FILE => (code, name),
+                Some(_) | None => return Err(TagLoadError::UnknownGroup(format_group_tag(code))),
+            },
+            Group::Name(name) => match groups.group_named(name) {
+                Some(code) => (code, groups.name(code).unwrap_or(name)),
+                None => return Err(TagLoadError::UnknownGroup(name.to_owned())),
+            },
+            Group::CodeAndName(code, name) => (code, group_name(groups, code).unwrap_or(name)),
+        };
+        let name = blam_tags::paths::strip_extension_ignore_ascii_case(self.name, group);
+        Ok(TagFileName::new(code, group, name.replace('/', "\\")))
+    }
+}
+
+/// `group`'s name in the game of `groups`. Without a game there is no table; the
+/// name most games give it then, which is what the file of a tag opened by
+/// itself is called.
+fn group_name(groups: &TagGroupTable, group: u32) -> Option<&str> {
+    groups.name(group).or_else(|| {
+        let no_game = groups.groups().next().is_none();
+        if no_game { blam_tags::paths::group_tag_to_extension(group) } else { None }
+    })
+}
+
+/// Empty: [`TagLoadError::NoReference`] when it is used.
+impl<'a> From<&'a TagReference> for TagAddress<'a> {
+    fn from(tag: &'a TagReference) -> Self {
+        Self::new(tag.group.map_or(Group::None, Group::Code), &tag.path)
+    }
+}
+
+impl<'a> From<TagReferenceAt<'a>> for TagAddress<'a> {
+    fn from(tag: TagReferenceAt<'a>) -> Self {
+        Self::new(Group::Code(tag.group), tag.name)
+    }
+}
+
+impl<'a> From<&'a TagReferenceData> for TagAddress<'a> {
+    fn from(tag: &'a TagReferenceData) -> Self {
+        match &tag.group_tag_and_name {
+            Some((group, name)) => Self::new(Group::Code(*group), name),
+            None => Self::new(Group::None, ""),
+        }
+    }
+}
+
+/// `(b"hlmt", r"objects\x\y")`.
+impl<'a> From<(&'a [u8; 4], &'a str)> for TagAddress<'a> {
+    fn from((group, name): (&'a [u8; 4], &'a str)) -> Self {
+        Self::new(Group::Code(u32::from_be_bytes(*group)), name)
+    }
+}
+
+impl<'a> From<(u32, &'a str)> for TagAddress<'a> {
+    fn from((group, name): (u32, &'a str)) -> Self {
+        Self::new(Group::Code(group), name)
+    }
+}
+
+/// The group's name in the kit's game, which is the file extension, and the
+/// tag's.
+impl<'a> From<(&'a str, &'a str)> for TagAddress<'a> {
+    fn from((group, name): (&'a str, &'a str)) -> Self {
+        Self::new(Group::Name(group), name)
+    }
+}
+
+impl<'a> From<&'a TagKey> for TagAddress<'a> {
+    fn from(tag: &'a TagKey) -> Self {
+        Self { group: Group::Code(tag.group), name: tag.name.as_str(), store: Some(tag.store) }
+    }
+}
+
+impl<'a> From<&'a TagFileName> for TagAddress<'a> {
+    fn from(tag: &'a TagFileName) -> Self {
+        let group = match tag.group_tag {
+            0 => Group::Name(&tag.group_name),
+            code => Group::CodeAndName(code, &tag.group_name),
+        };
+        Self::new(group, &tag.name)
+    }
+}
+
+/// A finished tag. Only the load-step runner makes one, so a function that takes
+/// `&LoadedTag` cannot be given a raw tag.
+#[derive(Clone, Debug)]
+pub struct LoadedTag(TagHandle);
 
 impl LoadedTag {
-    /// The definition as its type, when it is one.
-    pub fn get<T: 'static>(&self) -> Option<&T> {
-        self.value.as_any().downcast_ref::<T>()
+    pub fn key(&self) -> &TagKey {
+        &self.0.key
+    }
+
+    /// The raw tag's version.
+    pub fn version(&self) -> &TagVersion {
+        &self.0.version
+    }
+
+    pub fn arc(&self) -> &Arc<TagFile> {
+        &self.0.tag
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TagLoadError {
-    /// No group with this tag (`weap`) in the game's definitions.
-    UnknownGroup(String),
-    NotFound(PathBuf),
-    Unreadable(PathBuf, String),
-    /// The game's definitions have no type for the group.
-    NoType(String),
-}
+impl std::ops::Deref for LoadedTag {
+    type Target = TagFile;
 
-impl std::fmt::Display for TagLoadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TagLoadError::UnknownGroup(g) => write!(f, "no tag group `{g}`"),
-            TagLoadError::NotFound(p) => write!(f, "{}: no such tag", p.display()),
-            TagLoadError::Unreadable(p, e) => write!(f, "{}: {e}", p.display()),
-            TagLoadError::NoType(g) => write!(f, "no definition type for group `{g}`"),
-        }
+    fn deref(&self) -> &TagFile {
+        &self.0.tag
     }
 }
 
-/// The name of a reference's group (`scenery` for `scen`) in the cross-game
-/// table ([`blam_tags::paths::group_tag_to_extension`]): empty for a
-/// reference with no group or a group no game names. For messages and keys;
-/// a read names the group through the store's own table
-/// ([`BackendTags::group_name`]).
-pub fn reference_group_name(reference: &TagReference) -> &'static str {
-    reference.group.and_then(blam_tags::paths::group_tag_to_extension).unwrap_or_default()
-}
+/// What one job wants to tell the user. Distinct texts, given back sorted, so
+/// ten workers give the same list as one.
+#[derive(Clone, Default)]
+pub struct LoadReport(Arc<Mutex<BTreeSet<Arc<str>>>>);
 
-/// One tag as a store or a host's copy answers a read of it.
-pub type TagRead = Result<Arc<TagFile>, TagLoadError>;
-
-/// Tags read raw out of a store (a [`TagFilesBackend`]: a kit's tags folder,
-/// or whatever store the host has), as the level readers read them; through
-/// the store's instance table when one is given, so a tag a load reads again
-/// is one parse.
-///
-/// Copies of tags the host holds (an editor's open documents, unsaved edits
-/// and all) can be given to read in place of their files
-/// ([`Self::with_document`]), and every read is recorded ([`Self::reads`]).
-pub struct BackendTags {
-    backend: Arc<dyn TagFilesBackend>,
-    game: GameId,
-    /// The game's groups: a group's name to its tag.
-    groups: Arc<TagGroupTable>,
-    /// The instance table to read through, and the load scope reads pin in.
-    instances: Option<(TagInstances, Option<LoadScope>)>,
-    /// The host's copies of tags and any pinned read failures, by group
-    /// name and `\` path (lower case).
-    documents: TagCopies,
-    /// The copies of the load this reads for, when another reader holds them
-    /// ([`Self::with_load_documents`]).
-    load_documents: Option<LoadDocuments>,
-    /// Every tag read, in order, as `group:path`: the load's record, for
-    /// notes and tests. A load reads on one thread, hence the `RefCell`.
-    reads: RefCell<Vec<String>>,
-}
-
-/// A tag path as [`BackendTags`] compares it: `\`-separated, lower case.
-pub fn normalize_tag_path(path: &str) -> String {
-    path.replace('/', "\\").to_ascii_lowercase()
-}
-
-impl BackendTags {
-    /// `game`'s tags in `backend`, naming groups from the game's definitions
-    /// under `definitions` (the folder holding each game's
-    /// `definitions/<game>/`).
-    pub fn new(backend: Arc<dyn TagFilesBackend>, game: GameId, definitions: &Path) -> Self {
-        let groups = TagGroupTable::for_definitions(definitions, game);
-        Self { backend, game, groups, instances: None, documents: HashMap::new(), load_documents: None, reads: RefCell::new(Vec::new()) }
+impl LoadReport {
+    pub fn note(&self, note: impl Into<Arc<str>>) {
+        lock(&self.0).insert(note.into());
     }
 
-    /// A kit's tags folder: `tags`, read with the layouts under
-    /// `definitions` (which read Halo CE and Halo 2 tags).
-    pub fn kit_folder(game: GameId, tags: impl Into<PathBuf>, definitions: impl Into<PathBuf>) -> Self {
-        let definitions = definitions.into();
-        let source = TagSource::LooseFolder { root: tags.into(), game: Some(game), definitions_root: definitions.clone() };
-        Self::new(Arc::new(source), game, &definitions)
-    }
-
-    /// No store at all: only the copies given with [`Self::with_document`]
-    /// read, and every other tag is missing. For reading one document
-    /// alone, with its references logged as missing.
-    pub fn documents_only(game: GameId) -> Self {
-        let groups = Arc::new(TagGroupTable::default());
-        Self { backend: Arc::new(NoTagFiles(game)), game, groups, instances: None, documents: HashMap::new(), load_documents: None, reads: RefCell::new(Vec::new()) }
-    }
-
-    /// Read through `instances`, pinning in `scope` (the load this is part
-    /// of, if any).
-    pub fn with_instances(mut self, instances: TagInstances, scope: Option<LoadScope>) -> Self {
-        self.instances = Some((instances, scope));
-        self
-    }
-
-    /// Read `group:path` from `tag` instead of the store: the host's copy (a
-    /// later copy of the same tag replaces an earlier one).
-    pub fn with_document(self, group: &str, path: &str, tag: TagFile) -> Self {
-        self.with_shared_document(group, path, Arc::new(tag))
-    }
-
-    /// [`Self::with_document`] for a host that already owns a shared tag.
-    pub fn with_shared_document(self, group: &str, path: &str, tag: Arc<TagFile>) -> Self {
-        self.with_document_read(group, path, Ok(tag))
-    }
-
-    /// Replay a captured failure at this key, including its original diagnostic.
-    #[doc(hidden)]
-    pub fn with_read_failure(self, group: &str, path: &str, error: TagLoadError) -> Self {
-        self.with_document_read(group, path, Err(error))
-    }
-
-    fn with_document_read(mut self, group: &str, path: &str, read: TagRead) -> Self {
-        self.documents.entry(group.to_owned()).or_default().insert(normalize_tag_path(path), read);
-        self
-    }
-
-    /// These copies for the load's other readers, held until
-    /// [`LoadDocuments::finish`].
-    pub fn share_documents(&self) -> LoadDocuments {
-        LoadDocuments::new(self.documents.clone())
-    }
-
-    /// Read the copies `documents` holds in place of the store, after this
-    /// reader's own ([`Self::share_documents`]).
-    pub fn with_load_documents(mut self, documents: LoadDocuments) -> Self {
-        self.load_documents = Some(documents);
-        self
-    }
-
-    /// The store read from.
-    pub fn backend(&self) -> &Arc<dyn TagFilesBackend> {
-        &self.backend
-    }
-
-    /// The store's folder: a kit's tags folder.
-    pub fn tags(&self) -> &Path {
-        self.backend.root_directory_path()
-    }
-
-    /// `group:path` as the store names it.
-    fn name(&self, group: &str, path: &str) -> TagFileName {
-        // A group the definitions do not name is still read by its name (its
-        // layout and extension): the tag is only for messages and Halo 5.
-        let group_tag = self.groups.group_named(group).unwrap_or(0);
-        TagFileName::new(group_tag, group, path.replace('/', "\\"))
-    }
-
-    /// The game whose tags this reads.
-    pub fn game(&self) -> GameId {
-        self.game
-    }
-
-    /// Every tag read so far, in order, as `group:path`.
-    pub fn reads(&self) -> Vec<String> {
-        self.reads.borrow().clone()
-    }
-
-    /// How many tags have been read so far.
-    pub fn read_count(&self) -> usize {
-        self.reads.borrow().len()
-    }
-
-    /// The reads so far ([`Self::reads`]), taken.
-    pub fn take_reads(&self) -> Vec<String> {
-        std::mem::take(&mut self.reads.borrow_mut())
-    }
-
-    /// The tag at `path` of `group` (the group's name, `scenario`), parsed
-    /// but not decoded: the caller's own copy, which a fresh read does not
-    /// keep in the instance table.
-    pub fn read_tag(&self, group: &str, path: &str) -> Result<TagFile, TagLoadError> {
-        self.load(group, path, LoadTagFlags::FOR_EDITOR).map(Arc::unwrap_or_clone)
-    }
-
-    /// [`Self::read_tag`] for a reader that only looks at the tag: the
-    /// instance table's shared tag, when reading through one, read and parsed
-    /// once per load however many readers ask, never copied; a host copy is
-    /// shared too. Without a table, a fresh read.
-    pub fn read_tag_shared(&self, group: &str, path: &str) -> Result<Arc<TagFile>, TagLoadError> {
-        self.load(group, path, LoadTagFlags::NONE)
-    }
-
-    /// The name of `reference`'s group in this game (`scenery` for `scen`;
-    /// Halo CE's `fog` for `fog `, where the cross-game table says
-    /// `planar_fog`), else as [`reference_group_name`] names it.
-    pub fn group_name(&self, reference: &TagReference) -> &str {
-        match reference.group.and_then(|group| self.groups.name(group)) {
-            Some(name) => name,
-            None => reference_group_name(reference),
-        }
-    }
-
-    /// [`Self::read_tag`] for the tag `reference` names, its group named
-    /// from its tag ([`Self::group_name`]).
-    pub fn read_reference(&self, reference: &TagReference) -> Result<TagFile, TagLoadError> {
-        self.read_tag(self.group_name(reference), &reference.path)
-    }
-
-    /// [`Self::read_tag_shared`] for the tag `reference` names.
-    pub fn read_reference_shared(&self, reference: &TagReference) -> Result<Arc<TagFile>, TagLoadError> {
-        self.read_tag_shared(self.group_name(reference), &reference.path)
-    }
-
-    fn load(&self, group: &str, path: &str, flags: LoadTagFlags) -> TagRead {
-        self.reads.borrow_mut().push(format!("{group}:{path}"));
-        if let Some(read) = self.documents.get(group).and_then(|paths| paths.get(&normalize_tag_path(path))) {
-            return read.clone();
-        }
-        if let Some(read) = self.load_documents.as_ref().and_then(|documents| documents.read(group, path)) {
-            return read;
-        }
-        let name = self.name(group, path);
-        let loaded = match &self.instances {
-            Some((instances, scope)) => instances.tag_load(&*self.backend, &name, flags, scope.as_ref()),
-            None => self.backend.load_from_backend(&name),
-        };
-        loaded.map_err(|error| {
-            let shown = self.backend.tag_file_path(&name).unwrap_or_else(|| PathBuf::from(format!("{path}.{group}")));
-            match error {
-                TagFilesError::NotFound(_) => TagLoadError::NotFound(shown),
-                TagFilesError::Unreadable(_) => {
-                    TagLoadError::Unreadable(shown, blam_tags::tag_files::tag_groups::tag_instances::error_chain_text(&error))
-                }
-            }
-        })
+    pub fn notes(&self) -> Vec<Arc<str>> {
+        lock(&self.0).iter().cloned().collect()
     }
 }
 
-/// A store with no tags ([`BackendTags::documents_only`]).
-struct NoTagFiles(GameId);
+/// What `mutex` holds. No form is built, compared or freed and no tag is read
+/// under a lock here, so a poisoned one is as good as any.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
-impl TagFilesBackend for NoTagFiles {
-    fn game(&self) -> Option<GameId> {
-        Some(self.0)
-    }
-
-    fn root_directory_path(&self) -> &Path {
-        Path::new("")
-    }
-
-    fn load_from_backend(&self, tag: &TagFileName) -> Result<Arc<TagFile>, TagFilesError> {
-        Err(TagFilesError::NotFound(format!("{}: no such tag", tag.normalized_name()).into()))
-    }
-
-    fn tag_file_exists(&self, _: &TagFileName) -> bool {
-        false
-    }
-
-    fn tag_file_read_only(&self, _: &TagFileName) -> bool {
-        true
-    }
-
-    fn tag_file_stamp(&self, _: &TagFileName) -> Option<blam_tags::tag_files::tag_files_sync::TagFileStamp> {
-        None
-    }
-
-    fn tag_file_path(&self, _: &TagFileName) -> Option<PathBuf> {
-        None
-    }
-
-    fn tag_file_name_from_path(&self, _: &Path) -> Option<TagFileName> {
-        None
-    }
+/// `name.extension`, as [`TagLoadError`] names a tag.
+fn file_text(tag: &TagFileName) -> String {
+    format!("{}.{}", tag.name, tag.group_name)
 }
 
 /// The struct at `path` under `root` (`structure/collision bsp[0]`, in
@@ -350,144 +595,90 @@ pub fn decode_block<T: TagStructDecode>(root: TagStruct<'_>, block: &str, game: 
     (values, cx.finish())
 }
 
-/// One game's tags, decoded through their group's type, postprocessed, and
-/// kept until forgotten: the postprocess stage over the raw instances.
-///
-/// The tools load a tag in two halves: `tag_load_into_instance` reads the raw
-/// instance (through the instance loaders and the tag files), and the
-/// group's postprocess procs run over it unless the load asked for
-/// `_load_tag_dont_postprocess_bit` (reach-tool_faux `tag_groups.cpp`,
-/// `tag_load_into_instance`). Here the raw half is [`BackendTags`] (through
-/// the store's [`TagInstances`] where the host keeps them, so a tag the
-/// level readers also read is one parse) loaded with
-/// [`LoadTagFlags::DONT_POSTPROCESS`], and this cache is the other half: it
-/// decodes the raw instance through its group's type and runs
-/// [`postprocess_group`] over the decoded value, which it keeps.
-pub struct TagCache {
-    game: GameId,
-    /// The raw instances' reader, which level readers share ([`Self::tags`]).
-    tags: BackendTags,
-    /// The folder holding each game's `definitions/<game>/`.
-    definitions: PathBuf,
-    /// The game's groups: a reference's group tag (`weap`) to its name (`weapon`).
-    groups: std::sync::Arc<TagGroupTable>,
-    loaded: HashMap<(String, String), Result<Rc<LoadedTag>, TagLoadError>>,
-}
-
-impl TagCache {
-    /// A kit's tags. `tags`: the kit's tags folder; `definitions`: the folder
-    /// holding each game's `definitions/<game>/`.
-    pub fn new(game: GameId, tags: impl Into<PathBuf>, definitions: impl Into<PathBuf>) -> Result<TagCache, String> {
-        let definitions = definitions.into();
-        let groups = TagGroupTable::for_definitions(&definitions, game);
-        if groups.groups().next().is_none() {
-            return Err(format!("{}: no tag groups for {}", definitions.display(), game.as_str()));
-        }
-        let tags = BackendTags::kit_folder(game, tags, definitions.clone());
-        Ok(TagCache { game, tags, definitions, groups, loaded: HashMap::new() })
-    }
-
-    /// Tags read through `tags`, with `definitions` (the folder holding each
-    /// game's `definitions/<game>/`) naming the groups references give by
-    /// tag. When the definitions can't be read, every reference's group is
-    /// reported unknown by [`Self::get`]; [`Self::load`] still works by name.
-    pub fn with_tags(tags: BackendTags, definitions: PathBuf) -> Self {
-        let game = tags.game();
-        let groups = TagGroupTable::for_definitions(&definitions, game);
-        TagCache { game, tags, definitions, groups, loaded: HashMap::new() }
-    }
-
-    pub fn game(&self) -> GameId {
-        self.game
-    }
-
-    /// The raw instances' reader, for a level reader sharing the cache's
-    /// store with the simulation.
-    pub fn tags(&self) -> &BackendTags {
-        &self.tags
-    }
-
-    /// The folder holding each game's `definitions/<game>/`.
-    pub fn definitions(&self) -> &Path {
-        &self.definitions
-    }
-
-    /// The tag a reference names; `None` for an empty reference.
-    pub fn get(&mut self, reference: &TagReference) -> Option<Result<Rc<LoadedTag>, TagLoadError>> {
-        let group = reference.group?;
-        if reference.path.is_empty() {
-            return None;
-        }
-        let Some(name) = self.groups.name(group).map(str::to_owned) else {
-            return Some(Err(TagLoadError::UnknownGroup(format_group_tag(group))));
-        };
-        Some(self.load(&name, &reference.path))
-    }
-
-    /// The tag at `path` (`objects\weapons\rifle\assault_rifle\assault_rifle`)
-    /// of `group` (`weapon`), decoded and kept.
-    pub fn load(&mut self, group: &str, path: &str) -> Result<Rc<LoadedTag>, TagLoadError> {
-        let key = (group.to_owned(), path.to_ascii_lowercase());
-        if let Some(found) = self.loaded.get(&key) {
-            return found.clone();
-        }
-        let result = self.load_transient(group, path).map(Rc::new);
-        self.loaded.insert(key, result.clone());
-        result
-    }
-
-    /// The tag decoded as [`Self::load`] does, but not kept: for a tag read
-    /// once (a level's BSPs), so the cache never holds it.
-    pub fn load_transient(&mut self, group: &str, path: &str) -> Result<LoadedTag, TagLoadError> {
-        let tag = self.tags.load(group, path, LoadTagFlags::DONT_POSTPROCESS)?;
-        let (mut value, report) =
-            blam_tags_definitions::decode_group(group, self.game, tag.root()).ok_or_else(|| TagLoadError::NoType(group.to_owned()))?;
-        let mut postprocess = PostprocessReport::default();
-        postprocess_group(group, self.game, &mut *value, &mut postprocess);
-        Ok(LoadedTag { group: group.to_owned(), path: path.to_owned(), value, report, postprocess })
-    }
-
-    /// Drop the kept tag at `path` of `group`, and a kept failure to read it;
-    /// the next [`Self::load`] reads it again. Holders of its `Rc` keep theirs.
-    pub fn forget(&mut self, group: &str, path: &str) {
-        self.loaded.remove(&(group.to_owned(), path.to_ascii_lowercase()));
-    }
-}
-
-pub mod load_documents;
-pub mod tag_fields;
-pub mod tag_loader;
-pub mod kit_files;
-pub mod lazy;
-pub mod extension;
-pub mod tag_options_halo1;
-pub mod object_load;
-pub mod tag_reads;
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_kits;
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_tags_definitions::scenario::scenario_definitions::{ScenarioStructureBspReference, ScenarioZoneSet};
+
+    const BITMAP: u32 = u32::from_be_bytes(*b"bitm");
+
+    fn groups(game: GameId) -> Arc<TagGroupTable> {
+        TagGroupTable::for_definitions(&test_kits::definitions_root(), game)
+    }
+
+    fn bitmap() -> TagFile {
+        TagFile::new(test_kits::definitions_root().join("halo3_mcc").join("bitmap.json")).expect("the bitmap definition loads")
+    }
 
     #[test]
-    fn frozen_read_replays_diagnostic_and_can_be_replaced_by_shared_document() {
-        let graph = Arc::new(TagFile::new(test_kits::definitions_root().join("halo2_mcc/model_animation_graph.json")).unwrap());
-        let group = "model_animation_graph";
-        let error = TagLoadError::Unreadable(PathBuf::from("parent.model_animation_graph"), "truncated data".to_owned());
-        let tags = BackendTags::documents_only(GameId::Halo2)
-            .with_shared_document(group, r"graphs\parent", Arc::clone(&graph))
-            .with_read_failure(group, "Graphs/Parent", error.clone());
-        assert_eq!(tags.read_tag_shared(group, r"graphs\Parent").unwrap_err(), error);
-        assert_eq!(tags.read_tag(group, "graphs/parent").unwrap_err(), error);
-        assert!(matches!(tags.read_tag_shared(group, "graphs/other"), Err(TagLoadError::NotFound(_))));
-        assert_eq!(tags.take_reads(), [
-            r"model_animation_graph:graphs\Parent",
-            "model_animation_graph:graphs/parent",
-            "model_animation_graph:graphs/other",
-        ]);
+    fn an_address_is_a_group_of_the_game_and_a_name_without_its_extension() {
+        let halo3 = groups(GameId::Halo3);
+        let expected = TagFileName::new(BITMAP, "bitmap", r"Objects\a");
+        let reference = TagReference { group: Some(BITMAP), path: r"Objects\a.bitmap".to_owned() };
+        assert_eq!(TagAddress::from(&reference).file_name(&halo3).unwrap(), expected);
+        assert_eq!(TagAddress::from((b"bitm", "Objects/a")).file_name(&halo3).unwrap(), expected);
+        assert_eq!(TagAddress::from(("bitmap", "Objects/a.BITMAP")).file_name(&halo3).unwrap(), expected);
+        assert_eq!(TagAddress::from(&expected).file_name(&halo3).unwrap(), expected);
+        // Only the group's own extension is one: names have dots.
+        assert_eq!(TagAddress::from((BITMAP, "a.model")).file_name(&halo3).unwrap().name, "a.model");
+        // The group's name is the game's own: most call this one `planar_fog`.
+        let fog = TagAddress::from((b"fog ", "a")).file_name(&groups(GameId::HaloCe)).unwrap();
+        assert_eq!(fog.group_name, "fog");
+    }
 
-        let tags = tags.with_shared_document(group, r"graphs\parent", Arc::clone(&graph));
-        assert!(Arc::ptr_eq(&graph, &tags.read_tag_shared(group, "GRAPHS/parent").unwrap()));
+    #[test]
+    fn an_empty_reference_and_an_unknown_group_are_two_errors() {
+        let halo3 = groups(GameId::Halo3);
+        let error = |address: TagAddress<'_>| address.file_name(&halo3).unwrap_err();
+        assert_eq!(error((&TagReference { group: None, path: String::new() }).into()), TagLoadError::NoReference);
+        assert_eq!(error((b"bitm", "").into()), TagLoadError::NoReference);
+        assert_eq!(error((u32::MAX, "a").into()), TagLoadError::NoReference);
+        assert_eq!(error(("no such group", "a").into()), TagLoadError::UnknownGroup("no such group".to_owned()));
+        assert!(matches!(error((TagKey::KIT_FILE, "a").into()), TagLoadError::UnknownGroup(_)));
+    }
+
+    /// One tag, however it is spelled, and missing ones are on the list too.
+    #[test]
+    fn a_job_lists_each_tag_it_asked_for_once() {
+        let kit = test_kits::documents(GameId::Halo3, vec![(b"bitm", r"a\b", bitmap())]);
+        let tags = kit.tags();
+        let raw = tags.raw((b"bitm", "A/B")).unwrap();
+        assert!(Arc::ptr_eq(&raw.tag, &tags.raw(("bitmap", r"a\b.bitmap")).unwrap().tag));
+        assert!(Arc::ptr_eq(&raw.tag, tags.tag(&raw.key).unwrap().arc()), "no step changes a bitmap");
+        assert!(!tags.exists((b"bitm", "missing")));
+        assert!(tags.noted(tags.raw((b"bitm", ""))).is_none());
+        assert!(tags.report().notes().is_empty(), "an empty reference is no problem");
+        assert!(tags.noted(tags.raw((b"bitm", "missing"))).is_none());
+        assert_eq!(tags.report().notes().len(), 1);
+        let read = tags.finish();
+        assert_eq!(read.len(), 2);
+        assert!(read.get(&raw.key).is_some_and(|version| version.same(&raw.version)));
+        assert!(read.get(&tags.key((b"bitm", "missing")).unwrap()).is_some_and(|version| matches!(version, TagVersion::Missing)));
+    }
+
+    #[test]
+    fn a_block_decodes_alone_and_matches_the_raw_block() {
+        let Some(kit) = test_kits::kit(GameId::Halo3) else {
+            return;
+        };
+        let tag = kit.tags().raw((b"scnr", r"levels\multi\guardian\guardian")).unwrap();
+        let root = tag.root();
+
+        let (zone_sets, _) = decode_block::<ScenarioZoneSet>(root, "zone sets", GameId::Halo3);
+        let (bsps, _) = decode_block::<ScenarioStructureBspReference>(root, "structure bsps", GameId::Halo3);
+        let raw = |block: &str| root.field_path(block).and_then(|field| field.as_block()).map_or(0, |block| block.len());
+        assert!(!zone_sets.is_empty() && !bsps.is_empty());
+        assert_eq!(zone_sets.len(), raw("zone sets"));
+        assert_eq!(bsps.len(), raw("structure bsps"));
+
+        // One element by path; past the block's end there is none.
+        assert!(decode_struct_at::<ScenarioZoneSet>(root, "zone sets[0]", GameId::Halo3).is_some());
+        let past = format!("zone sets[{}]", zone_sets.len());
+        assert!(decode_struct_at::<ScenarioZoneSet>(root, &past, GameId::Halo3).is_none());
+
+        // A block the tag lacks decodes to nothing and is reported missing.
+        let (none, report) = decode_block::<ScenarioZoneSet>(root, "no such block", GameId::Halo3);
+        assert!(none.is_empty());
+        assert_eq!(report.missing.get("no such block"), Some(&1));
     }
 }

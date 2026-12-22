@@ -1,14 +1,13 @@
 //! Tool's weapon postprocess (Halo 3 tool `0x140DB9470`) on every kit weapon:
 //! loose Halo 3 and ODST tags hold their barrels' runtime rates as 0, and
 //! after postprocessing every rate is `1/time` (30 for a time of 0) of its own
-//! time; Reach reports its weapon postprocess as not ported.
+//! time; Reach's weapon postprocess is not ported and says so.
 
 use std::path::{Path, PathBuf};
 
 use blam_tags_core::TagFile;
 use blam_tags_core::game::GameId;
 use blam_tags_definitions::items::weapon_definitions::WeaponDefinition;
-use blam_tags_definitions::postprocess::PostprocessReport;
 use blam_tags_definitions::runtime::{PerSecond, TagStructDecode};
 
 fn walk(root: &Path, out: &mut Vec<PathBuf>) {
@@ -70,9 +69,7 @@ fn halo1_weapon_postprocess_fills_the_trigger_rates() {
         for t in w.triggers.iter().flatten() {
             nonzero_on_disk += [t.runtime_illumination_recovery_time, t.runtime_ejection_port_recovery_time, t.runtime_rate_of_fire_acceleration_time].iter().filter(|v| v.get() != 0.0).count();
         }
-        let mut report = PostprocessReport::default();
-        w.postprocess(GameId::HaloCe, &mut report);
-        assert_eq!(report.applied, ["weapon: haloce tool sub_4A5930"]);
+        assert!(w.postprocess(GameId::HaloCe));
         for t in w.triggers.iter().flatten() {
             for (name, runtime, time) in [
                 ("illumination", t.runtime_illumination_recovery_time, t.illumination_recovery_time),
@@ -110,18 +107,13 @@ fn halo3_weapon_postprocess_fills_the_runtime_rates() {
             let Ok(tag) = TagFile::read(path) else { continue };
             let (mut w, _) = WeaponDefinition::decode_root(tag.root(), game);
             weapons += 1;
-            let mut report = PostprocessReport::default();
             if game == GameId::HaloReach {
-                w.postprocess(game, &mut report);
-                if report.not_ported.is_empty() {
-                    failures.push(format!("{env}: Reach weapon postprocess should report not ported"));
-                }
+                assert!(!w.postprocess(game));
                 continue;
             }
             // Loose tags: every runtime rate 0 (what makes the postprocess needed).
             nonzero_on_disk += rates(&w).iter().filter(|(_, r, _)| r.is_some_and(|r| r != 0.0)).count();
-            w.postprocess(game, &mut report);
-            assert_eq!(report.applied.len(), 1);
+            assert!(w.postprocess(game));
             for (name, runtime, time) in rates(&w) {
                 rates_checked += 1;
                 if runtime != Some(rate(time)) {

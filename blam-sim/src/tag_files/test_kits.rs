@@ -1,19 +1,23 @@
-//! Where the engine's kit tests find a game's editing kit, and a
-//! [`TagLoader`] over it: the kit's `tags` folder (by its `BLAM_TEST_*`
-//! variable, [`blam_tags::test_kits::game_kit_tags`]) as a loose source read
-//! with this repository's definitions. A kit that is not set up skips the
-//! test with a line naming the variable.
+//! Where the engine's tests get a [`TagKit`]: a game's editing kit
+//! ([`kit`]), its `tags` folder (by its `BLAM_TEST_*` variable,
+//! [`blam_tags::test_kits::game_kit_tags`]) read with this repository's
+//! definitions through the same tables as in the app; or tags made by the test
+//! ([`documents`]). A kit that is not set up skips the test with a line naming
+//! the variable.
 //!
 //! Hosts' own tests reach these with the `test-support` feature.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use blam_tags::game::GameId;
 use blam_tags::tag_file_backends::TagSource;
+use blam_tags::tag_files::{TagFileName, TagFilesBackend, TagFilesError};
+use blam_tags::{OpenTag, OpenTags, StoreId, TagFile, TagInstances, TagInstancesPolicy, TagStore, TagVersion};
 
-use crate::game::game_rules::SimRules;
-use crate::tag_files::tag_loader::TagLoader;
+use super::runtime_tag::RuntimeTags;
+use super::{TOOL_KEPT_BYTES, TagKit};
 
 pub use blam_tags::test_kits::{definitions_root, skip_missing};
 
@@ -44,15 +48,73 @@ pub fn kit_source_at(root: impl Into<PathBuf>, game: GameId) -> TagSource {
     TagSource::LooseFolder { root: root.into(), game: Some(game), definitions_root: definitions_root() }
 }
 
-/// A loader reading `source` with Game Shaders on, by its game's simulation
-/// rules ([`SimRules::of_game`]).
-pub fn kit_loader(source: &TagSource) -> TagLoader {
-    kit_loader_with(source, SimRules::of_game(source.game()), true)
+/// The game's editing kit with its own tables, or `None` (it says which variable
+/// to set).
+pub fn kit(game: GameId) -> Option<TagKit> {
+    Some(TagKit::of_source(&kit_source(game)?, &definitions_root()))
 }
 
-/// A loader reading `source` by `rules`, Game Shaders as `game_shaders` says.
-pub fn kit_loader_with(source: &TagSource, rules: &'static SimRules, game_shaders: bool) -> TagLoader {
-    TagLoader::new(Arc::new(source.clone()), definitions_root(), rules, game_shaders)
+/// A kit of documents only, for tests without files. Every other tag is missing.
+pub fn documents(game: GameId, tags: Vec<(&[u8; 4], &str, TagFile)>) -> TagKit {
+    let open = OpenTags::default();
+    let kit = documents_in(game, &open);
+    for (group, name, tag) in tags {
+        open_document(&kit, &open, group, name, tag);
+    }
+    kit
+}
+
+/// [`documents`] of whatever `open` holds, now or later.
+pub(crate) fn documents_in(game: GameId, open: &OpenTags) -> TagKit {
+    let instances = TagInstances::new(TagInstancesPolicy { kept_bytes: TOOL_KEPT_BYTES });
+    let store = TagStore::new(Arc::new(NoTagFiles(game)), instances, open.clone());
+    TagKit::new(store, definitions_root().into(), RuntimeTags::new(TOOL_KEPT_BYTES))
+}
+
+/// Opens `tag` in `kit`, or puts it in the place of the one that is open under
+/// this name: each time a version no job has seen.
+pub(crate) fn open_document(kit: &TagKit, open: &OpenTags, group: &[u8; 4], name: &str, tag: TagFile) {
+    static OPENED: AtomicU64 = AtomicU64::new(1);
+    let key = kit.tags().key((group, name)).unwrap_or_else(|error| panic!("{name}: {error}"));
+    let version = TagVersion::Document { id: OPENED.fetch_add(1, Ordering::Relaxed), revision: 0 };
+    open.set(key, OpenTag { tag: Arc::new(tag), version });
+}
+
+/// A store without a file.
+struct NoTagFiles(GameId);
+
+impl TagFilesBackend for NoTagFiles {
+    fn store_id(&self) -> StoreId {
+        StoreId::of(self.root_directory_path(), Some(self.0), None)
+    }
+
+    fn game(&self) -> Option<GameId> {
+        Some(self.0)
+    }
+
+    fn root_directory_path(&self) -> &Path {
+        Path::new("")
+    }
+
+    fn load_from_backend(&self, tag: &TagFileName) -> Result<Arc<TagFile>, TagFilesError> {
+        Err(TagFilesError::NotFound(format!("{}: no such tag", tag.name).into()))
+    }
+
+    fn tag_version(&self, _: &TagFileName) -> TagVersion {
+        TagVersion::Missing
+    }
+
+    fn tag_file_read_only(&self, _: &TagFileName) -> bool {
+        true
+    }
+
+    fn tag_file_path(&self, _: &TagFileName) -> Option<PathBuf> {
+        None
+    }
+
+    fn tag_file_name_from_path(&self, _: &Path) -> Option<TagFileName> {
+        None
+    }
 }
 
 /// Every tag under `folder`, inside the kit's `tags` folder `root`, whose

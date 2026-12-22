@@ -1,0 +1,75 @@
+//! Halo CE's load steps, with their addresses in its MCC Sapien.
+
+use super::{LoadSteps, ParentOrder, form, no_effect, tag};
+use crate::effects::effects::postprocess::effect_postprocess;
+
+pub(super) const STEPS: LoadSteps = LoadSteps {
+    rows: &[
+        // Objects, models, animation.
+        no_effect(b"mode", "geometries/parts", 0x59fa50, "clears the flag of a stripped part"),
+        form(b"mode", "", 0x59fa60, "ObjectModel: gbxmodel_postprocess; the shared normals in the mesh definition"),
+        no_effect(b"mod2", "geometries/parts", 0x59fa50, "clears the flag of a stripped part"),
+        form(b"mod2", "", 0x59fa60, "ObjectModel: gbxmodel_postprocess; the shared normals in the mesh definition"),
+        no_effect(b"bipd", "", 0x5a2440, "movement rates, the head and pelvis nodes, physics"),
+        form(b"phys", "", 0x5a28a0, "VehiclePhysics: physics_postprocess_halo1"),
+        form(b"obje", "", 0x5a32b0, "ObjectDefinition: object_postprocess"),
+        no_effect(b"coll", "", 0x5a55f0, "recharge times of the shield, checks"),
+        form(b"devi", "", 0x5a5750, "DeviceDefinition: times to rates"),
+        form(b"mach", "", 0x5a58c0, "DeviceDefinition: times to rates"),
+        form(b"lens", "reflections", 0x5a4040, "LensFlareDefinition: lens_flare_postprocess"),
+        form(b"lens", "", 0x5a4070, "LensFlareDefinition: lens_flare_postprocess"),
+        no_effect(b"jpt!", "", 0x5a7820, "defaults for scales and times of 0"),
+        no_effect(b"cdmg", "", 0x5a7890, "defaults for scales and times of 0"),
+        form(b"antr", "animations", 0x5a1b40, "ModelAnimationGraph: the frame size from the node flags"),
+        form(b"antr", "", 0x5a1970, "ModelAnimationGraph: model_animation_graph_postprocess"),
+        no_effect(b"unit", "", 0x5a23b0, "camera angles, aiming vectors, seat and node numbers"),
+        no_effect(b"vehi", "", 0x5a2810, "inverse times, physics"),
+        no_effect(b"weap", "", 0x5a3c60, "rates a tick, zoom, magazines, first-person references"),
+        form(b"ligh", "", 0x5a3e00, "LightDefinition: light_postprocess"),
+        form(b"ant!", "vertices", 0x5a4da0, "AntennaDefinition: antenna_postprocess"),
+        form(b"ant!", "", 0x5a4c40, "AntennaDefinition: antenna_postprocess"),
+        form(b"glw!", "", 0x5a50b0, "WidgetDefinition: widget_postprocess_halo1"),
+        form(b"mgs2", "", 0x5a50e0, "WidgetDefinition: widget_postprocess_halo1"),
+        form(b"elec", "", 0x5a52b0, "WidgetDefinition: widget_postprocess_halo1"),
+        no_effect(b"proj", "material responses", 0x5a5550, "rates a tick, speeds, responses to materials"),
+        no_effect(b"proj", "", 0x5a5590, "rates a tick, speeds, responses to materials"),
+        form(b"pphy", "", 0x5a5930, "PointPhysicsDefinition: point_physics_postprocess"),
+        // Effects and particles.
+        form(b"effe", "events/parts", 0x5a41a0, "effect_postprocess: part of the effect's own step"),
+        form(b"effe", "events/particles", 0x5a4110, "effect_postprocess: part of the effect's own step"),
+        tag(b"effe", "", 0x5a4230, effect_postprocess),
+        form(b"part", "", 0x5a4420, "CeParticleDefinition: particle_postprocess"),
+        form(b"rain", "", 0x5a5030, "WeatherSystemDefinition: fades in order, heights of 0 without a limit"),
+        form(b"cont", "", 0x5a3af0, "TrailDefinition: rate 0 to 30, flags by render type"),
+        form(b"pctl", "particle types/states", 0x5a54a0, "CeParticleSystemDefinition: radius multipliers 0 to 1"),
+        form(b"pctl", "particle types/particle states", 0x5a54c0, "CeParticleSystemDefinition: radius multipliers 0 to 1"),
+        form(b"pctl", "particle types", 0x5a5470, "CeParticleSystemDefinition: radius multipliers 0 to 1"),
+        form(b"deca", "", 0x5a7520, "Halo1DecalDefinition: decal_postprocess"),
+        // Materials and bitmaps.
+        form(b"bitm", "", 0x57c040, "BitmapHeader: bitmap_postprocess"),
+        form(b"shdr", "", 0x5a6780, "Halo1Shader: shader_postprocess_halo1"),
+        // Level.
+        no_effect(b"matg", "", 0x5a48f0, "player control and damage defaults"),
+        no_effect(b"sbsp", "lightmaps/materials", 0x56c1d0, "vertex buffers from the stored vertices"),
+        form(b"sbsp", "", 0x56c2e0, "StructureBspModel: grass without cells goes; the reference heights of the grass (0x5A9040)"),
+        form(b"scnr", "", 0x53f2b0, "ScenarioModel: scenario_postprocess"),
+        form(b"dobc", "", 0x5a9200, "Halo1DetailCollection: detail_object_collection_postprocess"),
+        form(b"sky ", "", 0x5a6da0, "Halo1Sky: sky_postprocess"),
+        form(b"fog ", "", 0x5a6df0, "FogDefinition: fog_postprocess_halo1"),
+        // HUD.
+        no_effect(b"wphi", "static elements/multitex overlay/effectors", 0x5a8070, "zeros invalid bounds on overlay effectors, which the HUD preview does not read"),
+        form(b"wphi", "", 0x5a7970, "HudDefinition: scales of 0 become 1, elements without a picture are off"),
+        form(b"grhi", "", 0x5a7d30, "HudDefinition: scales of 0 become 1, elements without a picture are off"),
+        form(b"unhi", "", 0x5a7e60, "HudDefinition: scales of 0 become 1, elements without a picture are off"),
+        no_effect(b"hudg", "waypoint arrows", 0x5a8130, "only checks whether the address of the row is non-null"),
+        // Sound.
+        form(b"snd!", "pitch ranges/permutations", 0x535460, "SoundDefinition: sound_postprocess"),
+        form(b"snd!", "pitch ranges", 0x535370, "SoundDefinition: sound_postprocess"),
+        form(b"snd!", "", 0x534d10, "SoundDefinition: sound_postprocess"),
+        form(b"lsnd", "tracks", 0x535880, "LoopingSoundDefinition: looping_sound_postprocess"),
+        form(b"lsnd", "detail sounds", 0x5358d0, "LoopingSoundDefinition: looping_sound_postprocess"),
+        form(b"lsnd", "", 0x5354b0, "LoopingSoundDefinition: looping_sound_postprocess"),
+        form(b"snde", "", 0x5337e0, "RoomDefinition: read_room and read_environment_specifics"),
+    ],
+    order: ParentOrder::OwnGroupFirst,
+};

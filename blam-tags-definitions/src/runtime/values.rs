@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::marker::PhantomData;
+use std::sync::OnceLock;
 
 use blam_tags_core::TagField;
 use blam_tags_core::tag_files::tag_fields::TagFieldData;
@@ -18,7 +19,7 @@ impl TagDecode for StringId {
         use TagFieldData as D;
         match field.value() {
             Some(D::StringId(s) | D::OldStringId(s)) => StringId(s.string),
-            Some(D::String(s)) => StringId(s),
+            Some(D::String(s) | D::LongString(s)) => StringId(s),
             Some(_) => mismatched(&field, path, cx),
             None => absent(&field, path, cx),
         }
@@ -234,6 +235,25 @@ pub trait TagOptionList: Copy + 'static {
     }
 }
 
+/// Which variant each option of a tag's own list is, matched by name on the
+/// first question and kept with the plan of the field's struct.
+#[derive(Debug, Default)]
+pub struct OptionPlan(OnceLock<Box<[Option<u32>]>>);
+
+impl OptionPlan {
+    /// The variant option (or bit) `value` of `field` is. A value past the
+    /// tag's list, or in a field without one, goes by position.
+    fn variant<E: TagOptionList>(&self, field: &TagField<'_>, member: u32, value: i64) -> Option<u32> {
+        let named = self.0.get_or_init(|| {
+            field.definition().option_names().enumerate().map(|(i, name)| E::resolve(member, Some(name), i as i64)).collect()
+        });
+        match usize::try_from(value).ok().and_then(|i| named.get(i)) {
+            Some(variant) => *variant,
+            None => E::resolve(member, None, value),
+        }
+    }
+}
+
 /// A generated option the concept enum it converts to has no variant for, by
 /// its display name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,27 +337,28 @@ impl<E: TagOptionList + fmt::Debug, S: EnumStorage> fmt::Debug for TagEnum<E, S>
 
 impl<E: TagOptionList, S: EnumStorage> TagDecode for TagEnum<E, S> {
     fn decode(field: TagField<'_>, member: u32, path: &Path<'_>, cx: &mut DecodeContext) -> Self {
-        use TagFieldData as D;
-        let (value, name) = match field.value() {
-            Some(D::CharEnum { value, name }) => (value as i64, name),
-            Some(D::ShortEnum { value, name }) => (value as i64, name),
-            Some(D::LongEnum { value, name }) => (value as i64, name),
-            Some(other) => match integer(&other) {
-                Some(v) => (v, None),
-                None => return mismatched(&field, path, cx),
+        Self::decode_planned(field, &OptionPlan::default(), member, path, cx)
+    }
+
+    fn decode_planned(field: TagField<'_>, options: &OptionPlan, member: u32, path: &Path<'_>, cx: &mut DecodeContext) -> Self {
+        let value = match field.enum_index() {
+            Some(value) => value,
+            None => match field.value() {
+                Some(other) => match integer(&other) {
+                    Some(value) => value,
+                    None => return mismatched(&field, path, cx),
+                },
+                None => return absent(&field, path, cx),
             },
-            None => return absent(&field, path, cx),
         };
-        match E::resolve(member, name.as_deref(), value) {
-            Some(v) => TagEnum { value: S::from_index(v as i64), options: PhantomData },
-            None => {
-                // Tool sets an enum whose option the list lacks to 0
-                // (`tag_field_fixup.cpp`): the variant that is this game's 0.
-                unknown_option(&field, &name.unwrap_or_else(|| value.to_string()), path, cx);
-                let zero = E::MEMBER_VALUES.get(member as usize).and_then(|v| v.first()).map(|v| *v as i64).unwrap_or(-1);
-                TagEnum { value: S::from_index(zero), options: PhantomData }
-            }
-        }
+        let variant = options.variant::<E>(&field, member, value).map(i64::from).unwrap_or_else(|| {
+            // Tool sets an enum whose option the list lacks to 0
+            // (`tag_field_fixup.cpp`): the variant that is this game's 0.
+            let name = field.enum_option().map_or_else(|| value.to_string(), str::to_owned);
+            unknown_option(&field, &name, path, cx);
+            E::MEMBER_VALUES.get(member as usize).and_then(|v| v.first()).map(|v| i64::from(*v)).unwrap_or(-1)
+        });
+        TagEnum { value: S::from_index(variant), options: PhantomData }
     }
 }
 
@@ -406,27 +427,31 @@ impl<E: TagOptionList + fmt::Debug, S: FlagStorage> fmt::Debug for TagFlags<E, S
 
 impl<E: TagOptionList, S: FlagStorage> TagDecode for TagFlags<E, S> {
     fn decode(field: TagField<'_>, member: u32, path: &Path<'_>, cx: &mut DecodeContext) -> Self {
-        use TagFieldData as D;
-        let (value, names): (u64, Vec<(u32, String)>) = match field.value() {
-            Some(D::ByteFlags { value, names }) => (value as u64, names),
-            Some(D::WordFlags { value, names }) => (value as u64, names),
-            Some(D::LongFlags { value, names }) => (value as u64, names),
-            Some(other) => match integer(&other) {
-                Some(v) => (v as u64, Vec::new()),
-                None => return mismatched(&field, path, cx),
+        Self::decode_planned(field, &OptionPlan::default(), member, path, cx)
+    }
+
+    fn decode_planned(field: TagField<'_>, options: &OptionPlan, member: u32, path: &Path<'_>, cx: &mut DecodeContext) -> Self {
+        let mut left = match field.flag_bits() {
+            Some(bits) => bits,
+            None => match field.value() {
+                Some(other) => match integer(&other) {
+                    Some(value) => value as u64,
+                    None => return mismatched(&field, path, cx),
+                },
+                None => return absent(&field, path, cx),
             },
-            None => return absent(&field, path, cx),
         };
         let mut out = Self::default();
-        for bit in 0..64u32 {
-            if value & (1 << bit) == 0 {
-                continue;
-            }
-            let name = names.iter().find(|(b, _)| *b == bit).map(|(_, n)| n.as_str());
-            match E::resolve(member, name, bit as i64) {
-                Some(v) => out.bits.set(v),
+        while left != 0 {
+            let bit = left.trailing_zeros();
+            left &= left - 1;
+            match options.variant::<E>(&field, member, i64::from(bit)) {
+                Some(variant) => out.bits.set(variant),
                 // Tool drops a bit the current list has no option for.
-                None => unknown_option(&field, &name.map(str::to_owned).unwrap_or_else(|| format!("bit {bit}")), path, cx),
+                None => {
+                    let name = field.flag_names().find(|(b, _)| *b == bit).map_or_else(|| format!("bit {bit}"), |(_, name)| name.to_owned());
+                    unknown_option(&field, &name, path, cx);
+                }
             }
         }
         out

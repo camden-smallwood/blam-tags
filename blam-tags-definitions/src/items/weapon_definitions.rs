@@ -73,8 +73,25 @@ fn rate(time: crate::runtime::Seconds) -> crate::runtime::PerSecond {
 }
 
 impl WeaponDefinition {
-    /// Tool's weapon postprocess. Ported for Halo 3 and ODST, from H3 MCC
-    /// tool `sub_140DB9470` (`docs/object-simulator-research/w2/h3/tool_weapon_postprocess.txt`):
+    /// Tool's weapon postprocess: what tool computes when it loads a weapon,
+    /// and so what the game reads, but loose tags don't hold. Decoding stays a
+    /// faithful copy of the tag; this is a separate step, as tool runs it after
+    /// loading and fixup (`tag_groups.cpp`). False: `game`'s isn't ported, and
+    /// the runtime fields stay as the tag holds them.
+    ///
+    /// Ported for Halo CE, Halo 3 and ODST.
+    pub fn postprocess(&mut self, game: ::blam_tags_core::game::GameId) -> bool {
+        use ::blam_tags_core::game::GameId;
+        match game {
+            GameId::HaloCe => self.postprocess_halo1(),
+            GameId::Halo3 | GameId::Halo3Odst => self.postprocess_halo3(),
+            GameId::Halo2 | GameId::Halo2Amp | GameId::HaloReach | GameId::Halo4 | GameId::Halo5 | GameId::CampaignEvolved => return false,
+        }
+        true
+    }
+
+    /// Halo 3 tool's weapon postprocess (`0x140DB9470`, ODST's too;
+    /// `docs/object-simulator-research/w2/h3/tool_weapon_postprocess.txt`):
     ///
     /// - each magazine: `rounds reloaded` below 0 becomes the loaded maximum;
     ///   the loaded maximum is at least 0; the total maximum at least the loaded
@@ -88,16 +105,7 @@ impl WeaponDefinition {
     /// Not applied: tool also defaults the active camo ding to 0.1 when 0, but
     /// at an offset the research mapped onto Ares' layout without confirming
     /// the field.
-    pub fn postprocess(&mut self, game: ::blam_tags_core::game::GameId, report: &mut crate::postprocess::PostprocessReport) {
-        if game == ::blam_tags_core::game::GameId::HaloCe {
-            self.postprocess_halo1(report);
-            return;
-        }
-        if !matches!(game, ::blam_tags_core::game::GameId::Halo3 | ::blam_tags_core::game::GameId::Halo3Odst) {
-            report.not_ported.push(format!("weapon: {}", game.as_str()));
-            return;
-        }
-        report.applied.push("weapon: halo3 tool 0x140DB9470".to_owned());
+    fn postprocess_halo3(&mut self) {
         for m in &mut self.magazines {
             if m.rounds_reloaded < 0 {
                 m.rounds_reloaded = m.rounds_loaded_maximum;
@@ -158,8 +166,7 @@ impl WeaponDefinition {
     /// `weapon_trigger_definition` (HCEX) though they hold rates — are
     /// [`rate_per_tick`] of the illumination, ejection port, rate of fire and
     /// error times.
-    fn postprocess_halo1(&mut self, report: &mut crate::postprocess::PostprocessReport) {
-        report.applied.push("weapon: haloce tool sub_4A5930".to_owned());
+    fn postprocess_halo1(&mut self) {
         for m in &mut self.magazines {
             if m.rounds_reloaded < 0 {
                 m.rounds_reloaded = m.rounds_loaded_maximum;

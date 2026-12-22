@@ -14,7 +14,6 @@
 //! ```
 
 pub mod new_procs;
-pub mod postprocess;
 pub mod runtime;
 pub mod upgrades;
 
