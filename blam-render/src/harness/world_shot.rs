@@ -367,7 +367,7 @@ fn opened<'a>(caches: &'a mut Option<ResourceCaches>, gpu: &Gpu) -> &'a mut Reso
     caches.get_or_insert_with(|| ResourceCaches::new(gpu, Budget::UNLIMITED))
 }
 
-fn new_view(world: &RenderWorld) -> ViewState {
+pub(crate) fn new_view(world: &RenderWorld) -> ViewState {
     ViewState::new(ViewId(1), OwnerId(1), world)
 }
 
@@ -405,7 +405,7 @@ pub(super) fn described(world: &RenderWorld, stages: &FrameDesc, view: &View) ->
 
 /// What the app tells the game's frame of this device; without one, of a device
 /// that can do only what every device can.
-fn graph_caps(world: &RenderWorld, size: [u32; 2]) -> GraphCaps {
+pub(crate) fn graph_caps(world: &RenderWorld, size: [u32; 2]) -> GraphCaps {
     graph_caps_for(RenderRules::of(world.assets.game).hdr, size)
 }
 

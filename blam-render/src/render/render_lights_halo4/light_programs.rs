@@ -55,6 +55,9 @@ pub struct LightProgram {
 }
 
 impl LightProgram {
+    /// A non-specular point light emitted by an effect.
+    pub(super) const POINT: Self = Self { physical: false, technique: 0 };
+
     const ENTRIES: [[EntryName; 16]; 2] = [
         [
             EntryName("lamp_artistic_0"), EntryName("lamp_artistic_1"), EntryName("lamp_artistic_2"), EntryName("lamp_artistic_3"),

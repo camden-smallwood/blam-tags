@@ -176,13 +176,21 @@ impl H4ScreenLights {
         });
     }
 
-    fn stage(&self, cx: &FrameContext<'_>, view: &Halo4View, chosen: &[ScreenLight], program: LightProgram, subtract: bool, matrix: &Rows<4>) -> StageDesc {
+    fn volume_stage(view: &View, chosen: &[ScreenLight], program: LightProgram, subtract: bool) -> StageDesc {
         let id = if subtract { StageId::ScreenLightsSubtract } else { StageId::ScreenLights };
         let targets = TargetSet { color: vec![TargetRef::Hdr], depth: Some(TargetRef::Depth), inputs: Vec::new() };
-        let mut stage = screen_light_stage(id, program.entry(), &cx.input.view, chosen, targets);
+        let mut stage = screen_light_stage(id, program.entry(), view, chosen, targets);
         // The draw planner cannot infer per-technique reads from the shared light material.
         stage.reads = [TargetRef::Depth, TargetRef::Frame(TargetId::Albedo), TargetRef::Frame(TargetId::Normal)]
             .into_iter().map(|target| (target, Read::Sample)).collect();
+        if let StageKind::Draw(draw) = &mut stage.kind {
+            draw.state_override = Some(screen_light_state(subtract));
+        }
+        stage
+    }
+
+    fn stage(&self, cx: &FrameContext<'_>, view: &Halo4View, chosen: &[ScreenLight], program: LightProgram, subtract: bool, matrix: &Rows<4>) -> StageDesc {
+        let mut stage = Self::volume_stage(&cx.input.view, chosen, program, subtract);
         let exposure = view_exposure(cx, view);
         let mut overrides = DrawOverrides::default();
         for chosen in chosen {
@@ -210,7 +218,6 @@ impl H4ScreenLights {
             overrides.values.push((instance, TRANSFORM, OverrideValue::Rows(Arc::new(transform))));
         }
         if let StageKind::Draw(draw) = &mut stage.kind {
-            draw.state_override = Some(screen_light_state(subtract));
             draw.overrides = Some(Arc::new(overrides));
         }
         stage
@@ -335,23 +342,21 @@ impl FrameFeature<Halo4Game> for H4ScreenLights {
 
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo4Game>) {
         self.stages(cx, out);
-        let Some(view) = cx.game.halo4() else { return };
         // The opening view's budget and frustum can exclude whole techniques.
         // Even a shadowed lamp can lose its casters and use its bare pass.
         let [width, height] = cx.input.view.size;
         let bounds = LightBounds { scissor: [0, 0, width, height], covered: 1.0 };
-        let matrix = pixel_to_camera(&cx.input.view);
-        let mut seen = std::collections::BTreeSet::new();
-        for (at, row) in self.lights.iter().enumerate() {
-            let program = row.program.shadowed(false);
-            let subtract = !adds(row.light.color);
-            if !seen.insert((program, subtract)) {
-                continue;
-            }
+        // Effect lights first exist after a simulation tick, but the editor
+        // prepares its frame at time zero. Use the pool's mesh directly.
+        let mut programs = std::collections::BTreeSet::from([(LightProgram::POINT, false, self.sphere)]);
+        for row in &self.lights {
             let instance = if row.light.spot { self.cone } else { self.sphere };
-            let light = ScreenLight { light: at as u32, instance, bounds, fade: 1.0, subtract, shadow: None };
+            programs.insert((row.program.shadowed(false), !adds(row.light.color), instance));
+        }
+        for (program, subtract, instance) in programs {
+            let light = ScreenLight { light: 0, instance, bounds, fade: 1.0, subtract, shadow: None };
             let slot = if subtract { Halo4Slot::LightsSubtract } else { Halo4Slot::ShadowedLights };
-            out.push(slot, self.stage(cx, view, &[light], program, subtract, &matrix));
+            out.push(slot, Self::volume_stage(&cx.input.view, &[light], program, subtract));
         }
     }
 

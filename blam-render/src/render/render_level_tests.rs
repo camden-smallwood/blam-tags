@@ -387,6 +387,18 @@ fn sanctuary_imposters_and_patchy_fog_keep_their_color() {
     assert_eq!(camera.position.to_array(), [0.0; 3]);
     assert_eq!((camera.yaw, camera.pitch), (0.0, 0.0));
     assert!(camera.speed > 0.0 && camera.speed <= 4.0);
+    {
+        use crate::harness::world_shot::{graph_caps, new_view};
+        use crate::render::render_stages::StageKind;
+
+        // The first simulation tick spawns a point light after the editor
+        // has already cached its warm frame.
+        let world = &shot.preview.world;
+        let input = shot.input(camera.view(GameRules::of(Some(game)).camera, SIZE));
+        let warm = world.warm_frame(&mut new_view(world), &input, &graph_caps(world, SIZE)).unwrap();
+        assert!(warm.frame.stages.stages.iter().any(|s| s.id == StageId::ScreenLights
+            && matches!(&s.kind, StageKind::Draw(draw) if draw.entry.0 == "lamp_artistic_0")));
+    }
     for note in &shot.preview.notes {
         assert!(!note.contains("imposters left out") && !note.contains("single-pass composite") && !note.starts_with("underwater:"), "{note}");
     }
