@@ -151,13 +151,12 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         found
     }
 
-    fn blur(&self, draw: &ShadowDraw, cx: &FrameContext<'_>) -> Vec<StageDesc> {
+    fn blur(&self, side: u32, key: Option<u64>) -> Vec<StageDesc> {
         let pairs = [(StageId::ShadowBlurAcross, CLASSIC_MAP, CLASSIC_SCRATCH), (StageId::ShadowBlurDown, CLASSIC_SCRATCH, CLASSIC_BLURRED)];
-        let key = projected_key(cx, draw);
         pairs.into_iter().enumerate().map(|(pass, (stage, source, target))| {
-            let kernel = halo2_shadow_blur_kernel(pass, draw.side);
+            let kernel = halo2_shadow_blur_kernel(pass, side);
             let mut stage = self.blur.draw(stage, &[source], target, &kernel);
-            stage.keep = Some(key);
+            stage.keep = key;
             stage
         }).collect()
     }
@@ -246,7 +245,7 @@ impl FrameFeature<Halo2Game> for Halo2Shadows {
     }
 
     fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
-        if cx.game.halo2().is_some_and(|view| !view.shadows.draws.is_empty()) {
+        if cx.input.all_clusters || cx.game.halo2().is_some_and(|view| !view.shadows.draws.is_empty()) {
             for id in [TargetId::ShadowMap, TargetId::ShadowMapBlur, TargetId::Spare0] {
                 out.push(TargetDesc::sized(id, CLASSIC_FORMAT, [HALO2_SHADOW_TARGET_SIDE; 2]));
             }
@@ -263,10 +262,42 @@ impl FrameFeature<Halo2Game> for Halo2Shadows {
                 state: generate_state(),
                 clear: ClearValues { color: Some([1.0; 4]), ..ClearValues::default() },
             },
-            blur: &|draw| self.blur(draw, cx),
+            blur: &|draw| self.blur(draw.side, Some(projected_key(cx, draw))),
             apply: &|draw| apply_projected(cx, draw),
         };
         crate::render::render_shadow_pass::shadow_stages(cx, &pass, &view.shadows.draws, &ShadowKeys::default(), Halo2Slot::Shadows, out);
+    }
+
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
+        // The opening camera may have no projected shadows, or only casters
+        // without a baked lighting stream. Warm every caster layout in the
+        // all-clusters recipe, independently of the live shadow budget.
+        if !cx.visible.set.instances.iter().any(|&(slot, _)| cx.world.instance(slot).tags.intersects(DrawableTags::SHADOW_CASTER)) {
+            return;
+        }
+        out.push(Halo2Slot::Shadows, StageDesc {
+            targets: TargetSet { color: vec![CLASSIC_MAP], ..TargetSet::default() },
+            clear: Some(ClearValues { color: Some([1.0; 4]), ..ClearValues::default() }),
+            ..StageDesc::draw(StageId::ShadowMap, DrawStage {
+                entry: crate::render::render_shadow_pass::SHADOW_GENERATE,
+                select: Select { tags: DrawableTags::SHADOW_CASTER, pass: PassFilter::All },
+                state_override: Some(generate_state()),
+                ..DrawStage::default()
+            })
+        });
+        for stage in self.blur(HALO2_SHADOW_TARGET_SIDE, None) {
+            out.push(Halo2Slot::Shadows, stage);
+        }
+        out.push(Halo2Slot::Shadows, StageDesc {
+            targets: TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
+            reads: vec![(CLASSIC_BLURRED, Read::Sample)],
+            depth_read_only: true,
+            ..StageDesc::draw(StageId::ShadowApply, DrawStage {
+                entry: layer_entry(Dx9Layer::ShadowApply),
+                select: Select { tags: DrawableTags::ALL, pass: PassFilter::Opaque },
+                ..DrawStage::default()
+            })
+        });
     }
 
     fn edited(&mut self, cx: &StepContext<'_>, edit: &EditReport) {
