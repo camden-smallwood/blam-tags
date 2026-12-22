@@ -277,6 +277,7 @@ fn infer_content_prefix(bases: &[&IoStoreArchive]) -> Option<String> {
 
 /// An opened IoStore container, backed by an mmap of its `.ucas`.
 pub struct IoStoreArchive {
+    stamp: crate::tag_files::tag_files_sync::TagFileStamp,
     /// The parsed `.utoc`, kept resident (tens of MB) for offset/block lookups.
     toc: Toc,
     /// Memory-mapped `.ucas` partition (may be tens of GB — never read whole).
@@ -361,6 +362,7 @@ impl IoStoreArchive {
         codec: Box<dyn OodleCodec>,
     ) -> Result<Self> {
         let utoc_path = utoc_path.as_ref();
+        let stamp = crate::tag_files::tag_files_sync::TagFileStamp::of_file(utoc_path)?;
         // One parser for every TOC this crate touches: it checks each section
         // fits inside the file, so the tables below are indexed directly.
         let toc = Toc::parse(std::fs::read(utoc_path)?)?;
@@ -387,6 +389,7 @@ impl IoStoreArchive {
         let ucas = unsafe { Mmap::map(&file)? };
 
         Ok(Self {
+            stamp,
             toc,
             ucas: Some(ucas),
             ucas_path,
@@ -395,6 +398,12 @@ impl IoStoreArchive {
             entries,
             by_path,
         })
+    }
+
+    /// Identity of the TOC when this archive was opened. A replacement on
+    /// disk must not change the identity of an existing mapping.
+    pub fn stamp(&self) -> &crate::tag_files::tag_files_sync::TagFileStamp {
+        &self.stamp
     }
 
     /// All files in the container's directory index.
@@ -685,6 +694,20 @@ impl IoStoreArchive {
             return Ok(Vec::new());
         }
         self.read_window(offset, want)
+    }
+
+    /// Read a chunk-relative byte range, decoding only the blocks it spans.
+    /// An invalid end could otherwise read from the next package.
+    pub fn read_range(&self, path: &str, range: std::ops::Range<u64>) -> Result<Vec<u8>> {
+        let (offset, length) = self.offset_length(self.chunk_index_for(path)?)?;
+        if range.start > range.end || range.end > length {
+            return Err(IoStoreError::Truncated("range outside chunk"));
+        }
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Both the base offset and the chunk length are 40-bit TOC fields.
+        self.read_window(offset + range.start, range.end - range.start)
     }
 
     /// Read and decompress a chunk by its TOC index.

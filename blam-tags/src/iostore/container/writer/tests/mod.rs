@@ -105,6 +105,33 @@ fn rewrite_test_directory_index(utoc: &std::path::Path, entries: &[Entry]) {
         .expect("rewrite test directory");
 }
 
+#[test]
+fn archive_ranges_are_chunk_relative_and_bounded_by_the_mounted_toc() {
+    use crate::tag_files::tag_files_sync::TagFileStamp;
+
+    let utoc = TempContainer::new("chunk_range", ".utoc");
+    let path = "Meteorite/Content/range.ubulk";
+    let bytes: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+    let mut writer = OverrideContainerWriter::new();
+    writer.add_chunk(make_chunk_id(1, 0, CHUNK_TYPE_BULK_DATA), vec![7; 11]);
+    writer.add_chunk(make_chunk_id(2, 0, CHUNK_TYPE_BULK_DATA), bytes.clone());
+    writer.add_chunk(make_chunk_id(3, 0, CHUNK_TYPE_BULK_DATA), vec![9; 11]);
+    writer.write(&utoc).unwrap();
+    rewrite_test_directory_index(&utoc, &[Entry { path: path.into(), chunk_index: 1 }]);
+    let archive = IoStoreArchive::open(&utoc).unwrap();
+    let stamp = TagFileStamp::of_file(&utoc).unwrap();
+    assert_eq!(archive.stamp(), &stamp);
+    assert_eq!(archive.read_range(path, 65_531..65_543).unwrap(), bytes[65_531..65_543]);
+    let end = bytes.len() as u64;
+    assert!(archive.read_range(path, end..end).unwrap().is_empty());
+    assert!(archive.read_range(path, end..end + 1).is_err());
+    assert!(archive.read_range(path, end..0).is_err());
+    assert!(archive.read_range("missing", 0..0).is_err());
+    add_test_perfect_hash_seed(&utoc, 1);
+    assert_ne!(TagFileStamp::of_file(&utoc).unwrap(), stamp);
+    assert_eq!(archive.stamp(), &stamp);
+}
+
 fn duplicate_fixture(
     name: &str,
     with_header: bool,
