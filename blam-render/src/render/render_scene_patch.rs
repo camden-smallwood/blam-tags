@@ -58,6 +58,7 @@ use crate::main::preview_load::{SceneBase, level_surroundings};
 use crate::objects::cloth::CLOTH;
 use crate::render::render_instance::{DrawableTags, Instance, InstanceHandle, InstanceTable, PartChoice, PickId, pick_kind};
 use crate::render::render_layer_filter::Layer;
+use crate::render::render_lightmap_shadows_halo4::sun::mark_floating_shadow_sources;
 use crate::render::render_mesh::MeshId;
 use crate::render::render_object_imposters::ImposterBuilder;
 use crate::render::render_object_layer::{ObjectLayer, ObjectSlots, complete_slots, place_object};
@@ -762,6 +763,9 @@ impl<R: ModelRules> LevelEditor<R> {
             let (hung, own): (Vec<u32>, Vec<u32>) = old.iter().partition(|&&slot| table.get(slot).tags.intersects(HUNG));
             let old_definition = shown.definition_of(object);
             let definition = plan.objects.definition_of(object);
+            if matches!(self.game, GameId::Halo4 | GameId::Halo2Amp) {
+                mark_floating_shadow_sources(job.tags, definition.map(Arc::as_ref), &mut fresh);
+            }
             let same_tag = old_definition.map(|definition| &definition.tag) == definition.map(|definition| &definition.tag);
             let same_definition = old_definition.zip(definition).is_some_and(|(old, new)| Arc::ptr_eq(old, new));
             let keep_imposter = layer != Layer::Sky

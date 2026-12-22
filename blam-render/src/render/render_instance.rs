@@ -145,6 +145,8 @@ impl DrawableTags {
     pub const SHIELD: DrawableTags = DrawableTags(1 << 30);
     /// The plain look's ground grid.
     pub const PLAIN_GRID: DrawableTags = DrawableTags(1 << 31);
+    /// Model rows eligible for Halo 4's independent floating sun map after edits.
+    pub const H4_FLOATING_SHADOW_SOURCE: DrawableTags = DrawableTags(1 << 32);
     /// What a level's rig adds only for its own stages: never drawn by the
     /// frame's stages, never picked.
     pub const RIG: DrawableTags =
@@ -152,7 +154,7 @@ impl DrawableTags {
     pub const ALL: DrawableTags = DrawableTags(u64::MAX);
     /// Every named bit: the test keeps them apart.
     #[cfg(any(test, feature = "test-support"))]
-    pub const NAMED: [DrawableTags; 32] = [
+    pub const NAMED: [DrawableTags; 33] = [
         Self::STRUCTURE,
         Self::INSTANCE,
         Self::SKY,
@@ -185,6 +187,7 @@ impl DrawableTags {
         Self::H4_CAMO,
         Self::SHIELD,
         Self::PLAIN_GRID,
+        Self::H4_FLOATING_SHADOW_SOURCE,
     ];
 
     pub const fn union(self, other: DrawableTags) -> DrawableTags {

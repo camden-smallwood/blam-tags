@@ -14,6 +14,7 @@ use blam_sim::objects::placed_state::Life;
 use blam_sim::render::rasterizer_performance_throttles::{DistanceRange, LevelThrottles};
 use blam_sim::render::render_lightmap_shadows::{ShadowBox, ShadowCandidate, choose_shadows, shadow_direction, shadow_radii};
 use blam_sim::render::render_lightmap_shadows_halo4::{FADE, MOST_PIXELS, SHADOW_APPLY_SHADERS, VSM, knockout, object_shadow_resolution, shadow_box};
+use blam_sim::tag_files::Tags;
 use blam_tags::game::GameId;
 use blam_tags::math::real_math::{BoundingSphere, SphereTest, dot, sphere_test};
 
@@ -105,8 +106,8 @@ struct ObjectFlags {
     floating: bool,
 }
 
-fn read_flags(cx: &LoadCx<'_>, definition: &ObjectDefinition) -> ObjectFlags {
-    let Some(tag) = cx.tags.noted(cx.tags.tag(&definition.tag)) else { return ObjectFlags::default() };
+fn read_flags(tags: &Tags, definition: &ObjectDefinition) -> ObjectFlags {
+    let Some(tag) = tags.noted(tags.tag(&definition.tag)) else { return ObjectFlags::default() };
     let root = tag.root();
     let mut holder = root;
     while holder.field("lightmap shadow mode").is_none() {
@@ -114,7 +115,7 @@ fn read_flags(cx: &LoadCx<'_>, definition: &ObjectDefinition) -> ObjectFlags {
         holder = parent;
     }
     let model = holder.reference("model").or_else(|| root.reference("model"));
-    let floating = model.and_then(|model| cx.tags.noted(cx.tags.tag(model)))
+    let floating = model.and_then(|model| tags.noted(tags.tag(model)))
         .is_some_and(|model| model.root().has_flag("flags", "should include model in floating shadow"));
     ObjectFlags {
         real_blob: holder.has_flag("flags", "never use imposter for shadow generation"),
@@ -463,7 +464,7 @@ impl H4ObjectShadows {
         let game = cx.known_game()?;
         let throttles = LevelThrottles::clone(&level.throttles);
         let bsps = level.scenario.bsps.iter().map(|bsp| (bsp.flags.make_all_shadows_blob, bsp.max_shadow_count_scale)).collect();
-        let flags = cx.states.objects().definitions.iter().map(|definition| read_flags(cx, definition)).collect();
+        let flags = cx.states.objects().definitions.iter().map(|definition| read_flags(cx.tags, definition)).collect();
         let casters = CasterSet::load(cx, sink, &H4Casters, false);
         let imposters = blob_meshes(sink, cx.states.len())?;
         let receiver = Receiver::load(sink, OBJECT_MAP)?;

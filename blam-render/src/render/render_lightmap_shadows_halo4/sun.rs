@@ -1,18 +1,21 @@
 //! Camera-local floating sun shadows for Halo 4 and Halo 2 Anniversary.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use blam_shade::engine_constants::DRAW_WGSL;
 use blam_shade::interface::TextureKind;
 use blam_shade::stage::ShaderStage;
+use blam_sim::objects::object_definitions::ObjectDefinition;
 use blam_sim::objects::object_placement::ObjectIndex;
+use blam_sim::objects::object_states::ObjectStates;
 use blam_sim::render::render_lightmap_shadows_halo4::{SLOPE_BIAS, SunCascades, sun_cascade};
 use blam_sim::render::render_view::{View, invert};
 use blam_sim::scenario::scenario::{FloatingShadowCascade, FloatingShadowSettings};
 use blam_sim::scenario::scenario_constants::BspIndex;
+use blam_sim::tag_files::Tags;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
-use blam_tags::math::real_math::{Aabb, SphereTest, dot, sphere_test, unit_above};
+use blam_tags::math::real_math::{Aabb, Plane, SphereTest, dot, sphere_test, unit_above};
 
 use crate::main::preview_load::{LoadCx, LoadError};
 use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
@@ -23,7 +26,7 @@ use crate::rasterizer::rasterizer_wgsl::{TO_CLIP_WGSL, WORLD_AT_WGSL};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::Halo4Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, StepContext, ViewContext};
-use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
+use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, InstanceTable, PartChoice, PickId};
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_mesh::{MeshDesc, MeshPart};
 use crate::render::render_scene_patch::EditReport;
@@ -43,6 +46,44 @@ use super::{DEPTH_FORMAT, H4Casters, MASK, read_flags};
 const MAP: TargetRef = TargetRef::Frame(TargetId::SunShadowMap);
 const SUN_AGREEMENT: f32 = 0.99;
 
+/// Decode on the edit worker using the same tag snapshot that built the rows.
+pub(crate) fn mark_floating_shadow_sources(tags: &Tags, definition: Option<&ObjectDefinition>, rows: &mut [Instance]) {
+    if rows.iter().any(|row| row.tags.intersects(DrawableTags::OBJECT))
+        && definition.is_some_and(|definition| read_flags(tags, definition).floating)
+    {
+        for row in rows.iter_mut().filter(|row| row.tags.intersects(DrawableTags::OBJECT)) {
+            row.tags = row.tags.union(DrawableTags::H4_FLOATING_SHADOW_SOURCE);
+        }
+    }
+}
+
+fn update_flagged(flagged: &mut BTreeSet<ObjectIndex>, instances: &InstanceTable, edit: &EditReport) {
+    for (object, slots) in &edit.placed {
+        if slots.near.iter().chain(&slots.far).any(|&(slot, _)| instances.get(slot).tags.intersects(DrawableTags::H4_FLOATING_SHADOW_SOURCE)) {
+            flagged.insert(*object);
+        } else {
+            flagged.remove(object);
+        }
+    }
+}
+
+fn shown_flagged<'a>(
+    flagged: &'a BTreeSet<ObjectIndex>,
+    states: &'a ObjectStates,
+    planes: Option<&'a [Plane]>,
+) -> impl Iterator<Item = ObjectIndex> + 'a {
+    flagged.iter().copied().filter(move |&object| {
+        if object.at() >= states.len() {
+            return false;
+        }
+        planes.is_none_or(|planes| {
+            // Deletion keeps the object's authored membership and caster slots.
+            let row = states.row(object);
+            row.shown && sphere_test(planes, &row.sphere) != SphereTest::Outside
+        })
+    })
+}
+
 struct BspShadow {
     index: BspIndex,
     /// The way sunlight travels.
@@ -55,7 +96,7 @@ struct BspShadow {
 pub struct H4SunShadows {
     bsps: Vec<BspShadow>,
     /// Only models marked for the independent floating map.
-    flagged: Vec<ObjectIndex>,
+    flagged: BTreeSet<ObjectIndex>,
     casters: CasterSet,
     excluded_slots: OnceLock<BTreeMap<BspIndex, Vec<u32>>>,
     apply: ScreenQuad,
@@ -115,7 +156,7 @@ impl H4SunShadows {
             return Ok(None);
         }
         let objects = cx.states.objects();
-        let flags: Vec<_> = objects.definitions.iter().map(|definition| read_flags(cx, definition).floating).collect();
+        let flags: Vec<_> = objects.definitions.iter().map(|definition| read_flags(cx.tags, definition).floating).collect();
         let flagged = objects.iter().filter_map(|(object, row)| {
             flags.get(row.definition? as usize).copied().unwrap_or(false).then_some(object)
         }).collect();
@@ -181,6 +222,7 @@ impl FrameFeature<Halo4Game> for H4SunShadows {
 
     fn edited(&mut self, cx: &StepContext<'_>, edit: &EditReport) {
         self.casters.edited(cx.world.instances, edit);
+        update_flagged(&mut self.flagged, cx.world.instances, edit);
     }
 }
 
@@ -197,14 +239,8 @@ impl H4SunShadows {
         for (&view, frustum) in cascades.views.iter().zip(frustums).rev() {
             let planes = view.frustum();
             let mut flagged = Vec::new();
-            for &object in &self.flagged {
-                let states = cx.world.objects;
-                if object.at() < states.len() {
-                    let row = states.row(object);
-                    if warm || row.shown && sphere_test(&planes, &row.sphere) != SphereTest::Outside {
-                        flagged.extend(self.casters.of_object(object).iter().copied().filter(|&slot| cx.input.shows(cx.world, slot)));
-                    }
-                }
+            for object in shown_flagged(&self.flagged, cx.world.objects, (!warm).then_some(planes.as_slice())) {
+                flagged.extend(self.casters.of_object(object).iter().copied().filter(|&slot| cx.input.shows(cx.world, slot)));
             }
             let individual: Vec<_> = agreeing.iter().filter_map(|bsp| excluded.get(&bsp.index)).flatten().copied()
                 .filter(|&slot| warm || sphere_test(&planes, &cx.world.sphere(slot)) != SphereTest::Outside).collect();
@@ -323,6 +359,101 @@ const POISSON = array<vec2<f32>, 12>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_sim::animations::clip_poses::ObjectClips;
+    use blam_sim::objects::object_placement::{LevelObjects, test_placed_object};
+    use blam_sim::tag_files::test_kits;
+    use blam_tags::game::GameId;
+    use blam_tags::{TagFieldData, TagFile, TagReferenceData};
+    use crate::render::render_mesh::MeshId;
+    use crate::render::render_object_layer::ObjectSlots;
+
+    fn floating_shadow_tags(game: GameId) -> Tags {
+        let directory = test_kits::definitions_root().join(game.as_str());
+        let scenery = |model: &str| {
+            let mut tag = TagFile::new(directory.join("scenery.json")).unwrap();
+            let reference = TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"hlmt"), model.to_owned())) };
+            tag.root_mut().field_path_mut("object/model").unwrap().set(TagFieldData::TagReference(reference)).unwrap();
+            tag
+        };
+        let mut flagged = TagFile::new(directory.join("model.json")).unwrap();
+        flagged.root_mut().field_mut("flags").unwrap().flag_mut("should include model in floating shadow").unwrap().set(true).unwrap();
+        let ordinary = TagFile::new(directory.join("model.json")).unwrap();
+        test_kits::documents(game, vec![
+            (b"hlmt", "flagged", flagged), (b"hlmt", "ordinary", ordinary),
+            (b"scen", "flagged", scenery("flagged")), (b"scen", "ordinary", scenery("ordinary")),
+        ]).tags()
+    }
+
+    #[test]
+    fn floating_casters_follow_add_replace_remove_and_undo_in_both_games() {
+        for game in [GameId::Halo4, GameId::Halo2Amp] {
+            let tags = floating_shadow_tags(game);
+            let flagged_definition = tags.runtime::<ObjectDefinition>((b"scen", "flagged"), &()).unwrap();
+            let ordinary_definition = tags.runtime::<ObjectDefinition>((b"scen", "ordinary"), &()).unwrap();
+            assert!(read_flags(&tags, &flagged_definition).floating);
+            assert!(!read_flags(&tags, &ordinary_definition).floating);
+            let row = |object, definition: &ObjectDefinition| {
+                let mut rows = [Instance {
+                    mesh: MeshId(0), transform: IDENTITY_TRANSFORM, lighting: InstanceLighting::None,
+                    cubemap: None, fade: Default::default(), cluster: None, tags: DrawableTags::OBJECT,
+                    pick: PickId::NONE, object: Some(object), parts: PartChoice::All, layer: Layer::Objects,
+                }];
+                mark_floating_shadow_sources(&tags, Some(definition), &mut rows);
+                let [row] = rows;
+                row
+            };
+            let placed = |object, slot| (object, ObjectSlots { near: vec![(slot, 0)], ..ObjectSlots::default() });
+            let replaced = ObjectIndex(0);
+            let added = ObjectIndex(1);
+            let restored = ObjectIndex(2);
+            let mut instances = InstanceTable::from_rows(vec![row(replaced, &ordinary_definition)]);
+            let mut membership = BTreeSet::new();
+            let mut casters = CasterSet::default();
+            let mut states = ObjectStates::new(Arc::new(LevelObjects {
+                game,
+                objects: (0..3).map(|index| {
+                    let mut row = test_placed_object(index, "", IDENTITY_TRANSFORM);
+                    row.root = ObjectIndex(index);
+                    row
+                }).collect(),
+                ..LevelObjects::default()
+            }), &ObjectClips::new(&tags));
+            let fresh = |objects: &[(ObjectIndex, &ObjectDefinition)]| objects.iter()
+                .filter_map(|&(object, definition)| read_flags(&tags, definition).floating.then_some(object))
+                .collect::<Vec<_>>();
+            let visible = |membership: &BTreeSet<ObjectIndex>, states: &ObjectStates| {
+                shown_flagged(membership, states, Some(&[])).collect::<Vec<_>>()
+            };
+            assert_eq!(visible(&membership, &states), fresh(&[(replaced, &ordinary_definition)]));
+
+            let slot = instances.push(row(added, &flagged_definition), &[]);
+            let edit = EditReport { added: slot..slot + 1, placed: vec![placed(added, slot)], ..EditReport::default() };
+            casters.edited(&instances, &edit);
+            update_flagged(&mut membership, &instances, &edit);
+            assert_eq!(casters.of_object(added), &[slot]);
+            assert_eq!(visible(&membership, &states), fresh(&[(replaced, &ordinary_definition), (added, &flagged_definition)]));
+
+            let edit = EditReport { rows: vec![0], placed: vec![placed(replaced, 0)], ..EditReport::default() };
+            for definition in [flagged_definition.as_ref(), ordinary_definition.as_ref()] {
+                instances.replace(0, row(replaced, definition));
+                update_flagged(&mut membership, &instances, &edit);
+                assert_eq!(visible(&membership, &states), fresh(&[(replaced, definition), (added, &flagged_definition)]));
+            }
+
+            states.set_shown(added, false);
+            let edit = EditReport { objects: vec![added], ..EditReport::default() };
+            update_flagged(&mut membership, &instances, &edit);
+            assert_eq!(casters.of_object(added), &[slot]);
+            assert_eq!(visible(&membership, &states), fresh(&[(replaced, &ordinary_definition)]));
+
+            let slot = instances.push(row(restored, &flagged_definition), &[]);
+            let edit = EditReport { added: slot..slot + 1, placed: vec![placed(restored, slot)], ..EditReport::default() };
+            casters.edited(&instances, &edit);
+            update_flagged(&mut membership, &instances, &edit);
+            assert_eq!(casters.of_object(restored), &[slot]);
+            assert_eq!(visible(&membership, &states), fresh(&[(replaced, &ordinary_definition), (restored, &flagged_definition)]));
+        }
+    }
 
     #[test]
     fn floating_shadows_follow_the_camera_bsps_authored_size() {
