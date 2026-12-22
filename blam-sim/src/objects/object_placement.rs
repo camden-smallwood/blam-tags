@@ -1075,6 +1075,13 @@ pub struct AttachedTo {
 }
 
 impl LevelObject {
+    /// Sound ranges and computed physics bounds replace the node-relative
+    /// sphere both at initial cluster assignment and in later pose updates.
+    pub(super) fn uses_stored_sphere(&self, definition: &ObjectDefinition) -> bool {
+        self.kind == ObjectType::SoundScenery
+            || (matches!(&definition.role, ObjectRole::Crate(Some(_))) && self.sphere != definition.bounds.world(&self.transform))
+    }
+
     pub fn random_numbers(&self) -> [f32; 4] {
         self.random_numbers
     }
@@ -2073,7 +2080,7 @@ impl<'a> ObjectPass<'a> {
             };
             let bsps = maker.map_or(object.bsps, |maker| maker.bsps);
             let (cluster, cubemap) = match self.level {
-                Some(level) if !is_sky => self.lies_in(level, object),
+                Some(level) if !is_sky => self.lies_in(level, ObjectIndex(at as u32), object),
                 Some(_) => (None, None),
                 None => maker.map_or((None, None), |maker| (maker.cluster, maker.cubemap)),
             };
@@ -2091,10 +2098,21 @@ impl<'a> ObjectPass<'a> {
 
     /// Use the same initial location as attached lights. For example, the
     /// New Mombasa bridge cars can have their sphere centers outside a leaf.
-    fn lies_in(&self, level: &Level, object: &LevelObject) -> (Option<ClusterReference>, Option<ObjectCubemap>) {
-        let owner = LightOwner { sphere: object.sphere, position: position_of(&object.transform) };
+    fn lies_in(&self, level: &Level, index: ObjectIndex, object: &LevelObject) -> (Option<ClusterReference>, Option<ObjectCubemap>) {
+        // The culling offset is relative to node zero. Using the placement
+        // matrix alone can put the initial contact in the room below the
+        // visible mesh (Guardian's respawn points). Keep the special sound
+        // and physics spheres, just as object_states::update_bounds does.
+        let sphere = match self.out.definition_of(index) {
+            Some(definition) if !object.uses_stored_sphere(definition) => {
+                let root = compose(&object.transform, &self.out.node_at_rest(index, 0));
+                definition.cull_bounds.world(&root)
+            }
+            _ => object.sphere,
+        };
+        let owner = LightOwner { sphere, position: position_of(&object.transform) };
         let Some(at) = super::light_locations::owner_cluster(level, &owner) else { return (None, None) };
-        let center = object.sphere.center;
+        let center = sphere.center;
         let lists = level.bsps.iter().position(|bsp| bsp.index == at.bsp).and_then(|bsp| self.inputs.cubemaps.get(bsp)).and_then(Option::as_ref);
         let nearest = lists.and_then(|lists| nearest_cluster_cubemap(lists, at.cluster, center));
         let cubemap = nearest.map(|(bitmap_index, scenario_cubemap)| ObjectCubemap { bsp: at.bsp, cluster: at.cluster, bitmap_index, scenario_cubemap });

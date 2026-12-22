@@ -379,6 +379,30 @@ fn construct_meters_down_from_its_initial_exposure() {
 }
 
 #[test]
+fn guardian_respawn_point_stays_visible_when_turning_in_the_doorway() {
+    let game = GameId::Halo3;
+    let Some(mut shot) = WorldShot::level(game, r"levels\multi\guardian\guardian", None) else { return };
+    let marker = {
+        let objects = shot.preview.world.objects.objects();
+        objects.iter().find_map(|(id, row)| {
+            ((row.transform[9] + 10.41732).abs() < 0.01 && (row.transform[10] + 7.41219).abs() < 0.01
+                && objects.definition_of(id).is_some_and(|def| def.tag.path.ends_with(r"\respawn_point"))).then_some(id)
+        }).expect("Guardian doorway respawn point")
+    };
+    for yaw in [2.05, 2.10, 2.15, 2.20, 2.25] {
+        let input = shot.input(view_at(game, [-7.95, -9.23, 18.95], yaw, -0.39, [2460, 1568]));
+        let frame = shot.frame(&input);
+        let world = &shot.preview.world;
+        assert_eq!(frame.visible.start.map(|at| at.cluster), Some(17));
+        assert_eq!(world.objects.row(marker).cluster, frame.visible.start);
+        assert!(frame.visible.set.instances.iter().any(|&(slot, _)| {
+            let row = world.instances.get(slot);
+            row.object == Some(marker) && row.tags == DrawableTags::OBJECT
+        }), "respawn point disappeared at yaw {yaw}");
+    }
+}
+
+#[test]
 fn halo_2_new_mombasa_bridge_surfaces_keep_their_shading() {
     let game = GameId::Halo2;
     let scenario = r"scenarios\solo\03b_newmombasa\03b_newmombasa";

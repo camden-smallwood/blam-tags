@@ -1917,9 +1917,7 @@ fn update_bounds(row: &mut ObjectState, object: &LevelObject, definition: Option
         if game == GameId::Halo2 {
             light.center = std::array::from_fn(|axis| cull.center[axis] + definition.light_receive_bounds.center[axis] - definition.cull_bounds.center[axis]);
         }
-        let uses_stored_sphere = object.kind == ObjectType::SoundScenery
-            || (matches!(&definition.role, ObjectRole::Crate(Some(_))) && object.sphere != definition.bounds.world(&object.transform));
-        (if uses_stored_sphere { moved() } else { cull }, light)
+        (if object.uses_stored_sphere(definition) { moved() } else { cull }, light)
     } else {
         let sphere = moved();
         (sphere, sphere)
