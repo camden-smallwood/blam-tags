@@ -223,10 +223,12 @@ fn imposter_state() -> PassState {
 
 /// The pass of a BSP's cards, or without `atlas` of all other imposters.
 pub(super) fn imposter_pass(cx: &MaterialBuild<'_>, atlas: Option<CardAtlas>) -> Result<Arc<ShaderPass>, String> {
-    let shader = if atlas.is_some() { REACH_RENDER_INSTANCE_IMPOSTER_ALBEDO } else { REACH_RENDER_INSTANCE_IMPOSTER };
-    instance_imposter_pass(cx, shader, ["Position_Compression_Scale", "Position_Compression_Offset"], atlas)?
-        .state(imposter_state())
-        .build()
+    let compression = ["Position_Compression_Scale", "Position_Compression_Offset"];
+    let pass = match atlas {
+        Some(atlas) => atlas.on(instance_imposter_pass(cx, REACH_RENDER_INSTANCE_IMPOSTER_ALBEDO, compression)?, "k_ps_texture_imposter_atlas"),
+        None => instance_imposter_pass(cx, REACH_RENDER_INSTANCE_IMPOSTER, compression)?,
+    };
+    pass.state(imposter_state()).build()
 }
 
 #[cfg(test)]

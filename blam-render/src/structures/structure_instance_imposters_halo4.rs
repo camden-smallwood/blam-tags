@@ -92,8 +92,12 @@ fn imposter_state() -> PassState {
 pub(super) fn imposter_pass(cx: &MaterialBuild<'_>, brightness: f32, atlas: Option<CardAtlas>) -> Result<Arc<ShaderPass>, String> {
     let compression = ["vs_mesh_position_compression_scale", "vs_mesh_position_compression_offset"];
     let pass = match atlas {
-        Some(atlas) => instance_imposter_pass(cx, HALO4_RENDER_INSTANCE_IMPOSTER_ALBEDO, compression, Some(atlas))?,
-        None => instance_imposter_pass(cx, HALO4_RENDER_INSTANCE_IMPOSTER, compression, None)?
+        // The DX11 PIXEL_TEXTURE_AND_SAMPLER macro appends `_texture` to the texture resource.
+        Some(atlas) => atlas.on(
+            instance_imposter_pass(cx, HALO4_RENDER_INSTANCE_IMPOSTER_ALBEDO, compression)?,
+            "k_ps_texture_imposter_atlas_texture",
+        ),
+        None => instance_imposter_pass(cx, HALO4_RENDER_INSTANCE_IMPOSTER, compression)?
             .value("brightness", UniformValue::Vec4([brightness + 1.0; 4])),
     };
     pass.state(imposter_state()).build()

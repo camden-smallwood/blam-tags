@@ -206,10 +206,9 @@ pub(super) struct CardAtlas {
 }
 
 impl CardAtlas {
-    /// The names are the same in every kit.
-    pub(super) fn on(self, pass: ShaderPass) -> ShaderPass {
+    pub(super) fn on(self, pass: ShaderPass, texture_name: &'static str) -> ShaderPass {
         let [x, y] = self.tile_scale;
-        pass.value("k_vs_atlas_tile_texcoord_scalar", UniformValue::Vec4([x, y, 0.0, 0.0])).texture("k_ps_texture_imposter_atlas", self.texture)
+        pass.value("k_vs_atlas_tile_texcoord_scalar", UniformValue::Vec4([x, y, 0.0, 0.0])).texture(texture_name, self.texture)
     }
 }
 
@@ -220,17 +219,12 @@ pub(super) fn instance_imposter_pass(
     cx: &MaterialBuild<'_>,
     shader: EngineShaderId,
     [scale, offset]: [&'static str; 2],
-    atlas: Option<CardAtlas>,
 ) -> Result<ShaderPass, String> {
-    let pass = ShaderPass::engine(cx, shader, 0)?
+    Ok(ShaderPass::engine(cx, shader, 0)?
         .entry(INSTANCE_IMPOSTER)
         .layout(imposter_layout().id())
         .value(scale, UniformValue::Vec4([1.0; 4]))
-        .value(offset, UniformValue::Vec4([0.0; 4]));
-    Ok(match atlas {
-        Some(atlas) => atlas.on(pass),
-        None => pass,
-    })
+        .value(offset, UniformValue::Vec4([0.0; 4])))
 }
 
 /// One placed imposter.
