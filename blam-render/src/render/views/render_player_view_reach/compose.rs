@@ -253,6 +253,15 @@ impl ReachFrame {
             }
         }
         let mut stages = list.finish();
+        // Blended sky and world materials sample the atmosphere table through
+        // a view extern. Without a table pass they use their empty texture.
+        if stages.iter().any(|stage| stage.id == StageId::FogTable) {
+            for stage in stages.iter_mut().filter(|stage| matches!(stage.id, StageId::SkyTransparents | StageId::Transparents)) {
+                stage.reads.push((TargetRef::Frame(TargetId::FogTable), Read::Sample));
+            }
+        } else {
+            targets.retain(|target| target.id != TargetId::FogTable);
+        }
         // The shadow feature clears the mask even when shadows are hidden.
         // Only recipes that include that feature bind it in the lit passes.
         if targets.iter().any(|target| target.id == TargetId::ShadowMask) {

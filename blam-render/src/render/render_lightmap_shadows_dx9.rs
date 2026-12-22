@@ -109,6 +109,9 @@ impl MaterialPasses for ShadowEntries {
     fn revision(&self) -> u64 { self.revision }
     fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> { self.for_entry(entry).pass(entry, vertex) }
     fn facts(&self, entry: EntryName) -> EntryFacts { self.for_entry(entry).facts(entry) }
+    fn frame_inputs(&self, entry: EntryName, visit: &mut dyn FnMut(TargetRef)) {
+        self.for_entry(entry).frame_inputs(entry, visit);
+    }
     fn bind(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) { self.for_entry(entry).bind(entry, draw, out); }
     fn bind_draw(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) { self.for_entry(entry).bind_draw(entry, draw, out); }
     fn live_indices(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<Range<u32>> { self.for_entry(entry).live_indices(entry, draw) }
