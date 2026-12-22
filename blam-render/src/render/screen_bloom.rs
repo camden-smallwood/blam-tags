@@ -721,6 +721,12 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {{
             sum += weight * vec3<f32>(log2(0.00001 + intensity), intensity, 1.0);
         }}
     }}
+    // A very short mini can put every tap in the weight bitmap's zero border.
+    // The center sample still measures the picture when there is no weight.
+    if (sum.z == 0.0) {{
+        let tap = real(bilinear(input0, vec2<f32>(0.5)));
+        return vec4<f32>(log2(0.00001 + {intensity}));
+    }}
     let mean = sum.xy / sum.z;
     return vec4<f32>(mix(mean.x, log2(0.00001 + mean.y), rows[0].x));
 }}

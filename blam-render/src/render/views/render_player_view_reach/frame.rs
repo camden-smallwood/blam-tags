@@ -27,7 +27,7 @@ use blam_sim::scenario::scenario_zone_state::LoadedLevel;
 use blam_sim::structures::structure_instance_group_visibility_reach::instance_draws_single_pass;
 use blam_tags::math::real_math::BoundingSphere;
 
-use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
+use crate::rasterizer::rasterizer_render_targets::{DEPTH_CLEAR, HDR_FORMAT};
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_stipple_reach::{SINGLE_PASS_BITS, WHOLE_LEVEL, fade_byte, pattern_stages};
 use crate::render::render_frame_ids::{StageId, TargetId};
@@ -49,7 +49,7 @@ use crate::render::render_stages::{
 use crate::render::render_structure::{InstanceOrigin, StructureLayer};
 use crate::render::render_transparents::{TRANSPARENT_ENTRY, transparents_stage};
 use crate::render::render_visibility::VisibleSet;
-use crate::render::render_world::{SimWorld, WorldKind, WorldRef};
+use crate::render::render_world::{SimWorld, WorldRef};
 use crate::render::views::game_views::{ReachGame, ReachView, ReachViewState};
 use crate::render_methods::gen3_entries::{ALBEDO, CAMO, CAMO_OPAQUE, DECAL, LIT, SINGLE_PASS, SINGLE_PASS_FAR, Z_PREPASS};
 use crate::render_methods::render_method_submit::{MaterialEntry, MaterialId, MaterialTexture, VertexKind};
@@ -460,15 +460,12 @@ fn clear(id: StageId, target: TargetRef, color: [f64; 4]) -> StageDesc {
 impl FrameFeature<ReachGame> for Surfaces {
     /// Sapien's surfaces 16 and 17 (`0x1423D2BF0`, `0x140B82960`): the first is
     /// sRGB for those who write and for those who read.
-    fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
+    fn targets(&self, _cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
         out.push(TargetDesc::full(TargetId::Albedo, wgpu::TextureFormat::Rgba8UnormSrgb));
         out.push(TargetDesc::full(TargetId::Normal, wgpu::TextureFormat::Rgb10a2Unorm));
         if self.camouflage.is_some() {
-            let format = match cx.world.assets.kind {
-                WorldKind::Level => wgpu::TextureFormat::Rg11b10Ufloat,
-                WorldKind::Object => wgpu::TextureFormat::Rgba16Float,
-            };
-            out.push(TargetDesc::full(TargetId::CamoLight, format));
+            // A full-view HDR copy takes the actual format of its source.
+            out.push(TargetDesc::full(TargetId::CamoLight, HDR_FORMAT));
         }
     }
 
@@ -672,7 +669,7 @@ fn push_camouflage(cx: &FrameContext<'_>, families: &[Camouflaged], out: &mut St
         out.push(ReachSlot::Transparents, StageDesc {
             view,
             targets: TargetSet { color: vec![TargetRef::Hdr], depth, inputs: Vec::new() },
-            reads: vec![(CAMO_SOURCE, Read::Material)],
+            reads: vec![(CAMO_SOURCE, Read::Sample)],
             depth_read_only: !family.draw.opaque,
             ..StageDesc::draw(StageId::Camo, DrawStage { select, entry, overrides, ..DrawStage::default() })
         });

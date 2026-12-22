@@ -248,10 +248,13 @@ impl WorldShot {
         let out = SceneTargets::for_frame(gpu, frame.view.size, &frame.stages);
         let packet = self.preview.world.packet(frame, None, &state);
         let (stats, texture) = draw_target_until_ready(gpu, &packet, opened(&mut self.caches, gpu), &out, target);
+        let Some(texture) = texture else {
+            assert!(stats.errors.is_empty(), "drawing {}: {}", target.name(), stats.errors.join("\n"));
+            panic!("the frame has no target {}", target.name());
+        };
         for why in &stats.errors {
             eprintln!("{}: {why}", target.name());
         }
-        let Some(texture) = texture else { panic!("the frame has no target {}", target.name()) };
         texels(gpu, &texture)
     }
 
@@ -261,25 +264,31 @@ impl WorldShot {
         let world = &self.preview.world;
         let caps = graph_caps(world, input.view.size);
         let mut state = new_view(world);
-        let mut stops = Vec::new();
+        let mut readings = Vec::new();
         for round in 0..SETTLE_ROUNDS {
             let frame = view_frame(world, &mut state, &at_app_frame(input, input.app_frame + round), &caps);
             if frame.exposure.settled {
                 return (state, frame);
             }
-            stops.push(frame.exposure.stops);
-            let out = SceneTargets::for_frame(gpu, frame.view.size, &frame.stages);
             let at = frame.exposure.stops;
+            let has_meter = frame.stages.targets.iter().any(|target| target.id == TargetId::Exposure);
+            let out = SceneTargets::for_frame(gpu, frame.view.size, &frame.stages);
             let packet = world.packet(frame, None, &state);
-            let (_, meter) = draw_target_until_ready(gpu, &packet, opened(&mut self.caches, gpu), &out, TargetId::Exposure);
-            // Without a meter the camera effects decide, which the next frame
-            // knows.
-            let intensity = meter.and_then(|meter| texels(gpu, &meter).first().copied());
-            if let Some(intensity) = intensity.filter(|intensity| intensity.is_finite()) {
-                state.feedback.write(|report| report.measured.push(Measured { intensity, at }));
-            }
+            let (stats, meter) = draw_target_until_ready(gpu, &packet, opened(&mut self.caches, gpu), &out, TargetId::Exposure);
+            assert!(stats.errors.is_empty(), "drawing exposure at {at} stops (round {}): {}", round + 1, stats.errors.join("\n"));
+            let Some(meter) = meter else {
+                assert!(!has_meter, "the frame declares an exposure target but did not draw it at {at} stops");
+                // Fixed exposure needs the first frame's camera effects, but
+                // has no meter to read.
+                readings.push((at, None));
+                continue;
+            };
+            let intensity = texels(gpu, &meter).first().copied().expect("the exposure target has no texels");
+            assert!(intensity.is_finite(), "the exposure target read {intensity} at {at} stops (round {})", round + 1);
+            readings.push((at, Some(intensity)));
+            state.feedback.write(|report| report.measured.push(Measured { intensity, at }));
         }
-        panic!("the exposure does not come to rest: {stops:?}");
+        panic!("the exposure does not come to rest (stops, intensity): {readings:?}");
     }
 
     /// The frames of one new view whose light meter reads each of `measured` in

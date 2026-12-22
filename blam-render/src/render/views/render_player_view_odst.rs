@@ -26,7 +26,7 @@ use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::Halo3Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList};
 use crate::render::render_instance::DrawableTags;
-use crate::render::render_stages::{DrawStage, Read, StageDesc, StageParts, StageView, StippleDraw, StippleMode, TargetDesc, TargetRef};
+use crate::render::render_stages::{DrawStage, StageDesc, StageParts, StageView, StippleDraw, StippleMode, TargetDesc, TargetRef};
 use crate::render::views::game_views::Halo3Game;
 use crate::render::views::render_player_view::{SURFACES, lit_stage, only};
 use crate::render::views::render_player_view_load::Halo3Load;
@@ -112,10 +112,6 @@ impl FrameFeature<Halo3Game> for LastPicture {
         out.push(Halo3Slot::HelpersOver, StageDesc::copy(StageId::FrameCopy, TargetRef::Ldr, LAST_PICTURE));
     }
 }
-
-/// What a material may sample beside the targets of its stage, where the frame
-/// has it.
-pub(super) const LAST_PICTURE_READ: (TargetRef, Read) = (LAST_PICTURE, Read::Material);
 
 #[cfg(test)]
 mod tests {

@@ -16,6 +16,7 @@ use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
 use crate::rasterizer::rasterizer_render_targets::LDR_FORMAT;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::rasterizer::rasterizer_states::{BlendKey, PassState};
+use crate::render::render_debug_structure::DebugColor;
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::{Halo1Slot, Halo2Slot, Halo3Slot, Halo4Slot, ReachSlot};
 use crate::render::render_game_frame::{FrameContext, FrameFeature, FrameGame, StageList, ViewContext};
@@ -33,7 +34,7 @@ pub use crate::render::screen_postprocess::ScreenShaders;
 use crate::render::screen_postprocess_halo4::H4Composite;
 use crate::render::screen_postprocess_reach::noise as reach_noise;
 use crate::render::views::game_views::{Halo1Game, Halo2Game, Halo3Game, Halo3View, Halo3ViewState, Halo4Game, Halo4View, Halo4ViewState, ReachGame, ReachView, ReachViewState};
-use crate::render::views::render_view_frame::GameView;
+use crate::render::views::render_view_frame::{GameView, ViewInput};
 use crate::render_methods::material_build::request_ahead;
 use crate::render_methods::render_method_submit::MaterialTexture;
 
@@ -338,6 +339,10 @@ impl PictureEnd {
     }
 }
 
+fn shows_post(input: &ViewInput) -> bool {
+    input.layers.shown(Layer::Post) && input.color.is_none_or(|color| color == DebugColor::Game)
+}
+
 fn meters(cx: &FrameContext<'_>) -> bool {
     if cx.input.studio.is_some() {
         return false;
@@ -391,9 +396,8 @@ impl FrameFeature<Halo2Game> for PictureEnd {
 impl FrameFeature<Halo3Game> for PictureEnd {
     fn view(&self, cx: &ViewContext<'_>, _: &mut Halo3ViewState, out: &mut Halo3View) {
         self.prepare::<Halo3Game>(cx, out);
-        if !cx.input.layers.shown(Layer::Post) {
-            // No exposure readback follows a plain resolve. Hold its current
-            // exposure and let the first-frame gate open.
+        if !shows_post(cx.input) {
+            // Plain resolves and debug colors have no meter.
             out.camera_effects.exposure.auto = false;
         }
     }
@@ -440,7 +444,7 @@ impl FrameFeature<Halo3Game> for PictureEnd {
 impl FrameFeature<ReachGame> for PictureEnd {
     fn view(&self, cx: &ViewContext<'_>, _: &mut ReachViewState, out: &mut ReachView) {
         self.prepare::<ReachGame>(cx, out);
-        if !cx.input.layers.shown(Layer::Post) {
+        if !shows_post(cx.input) {
             out.camera_effects.exposure.auto = false;
         }
     }
@@ -472,7 +476,7 @@ impl FrameFeature<ReachGame> for PictureEnd {
 impl FrameFeature<Halo4Game> for PictureEnd {
     fn view(&self, cx: &ViewContext<'_>, _: &mut Halo4ViewState, out: &mut Halo4View) {
         self.prepare::<Halo4Game>(cx, out);
-        if !cx.input.layers.shown(Layer::Post) {
+        if !shows_post(cx.input) {
             out.camera_effects.exposure.auto = false;
         }
     }

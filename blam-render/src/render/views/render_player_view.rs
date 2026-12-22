@@ -81,7 +81,7 @@ use crate::render::screen_postprocess::ScreenPass;
 use crate::render::views::game_views::{DefaultLight, Halo3Game, Halo3View, Halo3ViewState, ScopePicture, SunLight};
 use crate::render::views::render_plain_frame::plain_level_frame;
 use crate::render::views::render_player_view_load::is_odst;
-use crate::render::views::render_player_view_odst::{LAST_PICTURE_READ, LastPicture, lit_faded_stages, lit_faded_warm_stages, without_faded};
+use crate::render::views::render_player_view_odst::{LAST_PICTURE, LastPicture, lit_faded_stages, lit_faded_warm_stages, without_faded};
 use crate::render::views::render_view_frame::{ExposureValue, GameView, GameViewState};
 use crate::render::vision_mode_odst::Visr;
 use crate::render_methods::gen3_entries::{ALBEDO, CAMO, DECAL, LIT};
@@ -364,6 +364,14 @@ impl Halo3Frame {
             targets.push(TargetDesc::sized(TargetId::ScopeScreen, format, SCOPE_SIZE));
             shaders.push(SCOPE_PASS.stage().clone());
         }
+        if stages.iter().any(|stage| stage.id == StageId::BehindCopy && matches!(stage.kind, StageKind::Copy { to: BEHIND, .. })) {
+            let target = TargetDesc::full(TargetId::Behind, cx.caps.hdr);
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        let has_history = targets.iter().any(|target| target.id == TargetId::PreviousPicture);
+        surface_picture_reads(&mut stages, has_history);
         if !self.odst && stages.iter().any(|stage| stage.id == StageId::StipplePattern) {
             shaders.extend(pattern_shaders());
         }
@@ -522,9 +530,34 @@ impl GameFrame for Halo3Frame {
 // ---------------------------------------------------------------------------
 // The surfaces and the see-through parts
 
-/// Pictures of the frame that a material of any stage may sample. Only what a
-/// material in view reads is kept.
-const PICTURES: [(TargetRef, Read); 3] = [(SCOPE_SCREEN, Read::Material), LAST_PICTURE_READ, (BEHIND, Read::Material)];
+/// Scope and history are view externs, bound by the material at draw time.
+/// Keep their pixels for the surface stages that can bind them.
+fn surface_picture_reads(stages: &mut [StageDesc], has_history: bool) {
+    let mut scope_ready = false;
+    let mut behind_ready = false;
+    for stage in stages {
+        match (stage.id, &stage.kind) {
+            (StageId::ScopeScreen, StageKind::Clear | StageKind::FullScreen(_)) => scope_ready = true,
+            (_, StageKind::Copy { to: BEHIND, .. }) => behind_ready = true,
+            (
+                StageId::Albedo | StageId::ObjectAlbedoDecals | StageId::StaticLighting | StageId::StaticLightingFaded
+                | StageId::SkyTransparents | StageId::Transparents,
+                StageKind::Draw(_),
+            ) => {
+                if scope_ready {
+                    stage.reads.push((SCOPE_SCREEN, Read::Sample));
+                }
+                if has_history {
+                    stage.reads.push((LAST_PICTURE, Read::Sample));
+                }
+                if behind_ready && !stage.reads.iter().any(|(target, _)| *target == BEHIND) {
+                    stage.reads.push((BEHIND, Read::Material));
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 /// The passes of the structure, the objects and the sky.
 struct Surfaces {
@@ -557,7 +590,7 @@ pub(super) fn lit_stage(id: StageId, tags: DrawableTags, with: impl FnOnce(DrawS
     let surfaces = [(ALBEDO_TARGET, Read::Material), (NORMAL_TARGET, Read::Material)];
     StageDesc {
         targets: TargetSet { color: vec![TargetRef::Hdr, DARK_TARGET], depth: Some(TargetRef::Depth), inputs: Vec::new() },
-        reads: surfaces.into_iter().chain(PICTURES).collect(),
+        reads: surfaces.into(),
         depth_read_only: true,
         ..StageDesc::draw(id, draw)
     }
@@ -566,7 +599,7 @@ pub(super) fn lit_stage(id: StageId, tags: DrawableTags, with: impl FnOnce(DrawS
 /// Albedo and normal of opaque parts.
 fn albedo_stage(tags: DrawableTags, stencil_reference: u32, with: impl FnOnce(DrawStage) -> DrawStage) -> StageDesc {
     let draw = with(DrawStage { order: DrawOrder::ClusterTwoPass, ..opaque(tags, ALBEDO) });
-    StageDesc { targets: surface_targets(), reads: PICTURES.to_vec(), stencil_reference, ..StageDesc::draw(StageId::Albedo, draw) }
+    StageDesc { targets: surface_targets(), stencil_reference, ..StageDesc::draw(StageId::Albedo, draw) }
 }
 
 fn surface_targets() -> TargetSet {
@@ -622,7 +655,6 @@ impl Surfaces {
             Halo3Slot::ObjectAlbedoDecals,
             StageDesc {
                 targets: surface_targets(),
-                reads: PICTURES.to_vec(),
                 stencil_reference: OBJECT_BIT,
                 depth_read_only: true,
                 ..StageDesc::draw(
@@ -656,13 +688,6 @@ fn see_through_stage(id: StageId, tags: DrawableTags, view: Option<Arc<StageView
     let mut stage = transparents_stage(id, targets, TRANSPARENT_ENTRY);
     if let StageKind::Draw(draw) = &mut stage.kind {
         draw.select = Select { tags, pass: PassFilter::Transparent };
-    }
-    // Soft edges and patchy fog sample the depth they are tested against.
-    stage.depth_read_only = true;
-    for read in [(TargetRef::Depth, Read::Material)].into_iter().chain(PICTURES) {
-        if !stage.reads.iter().any(|(target, _)| *target == read.0) {
-            stage.reads.push(read);
-        }
     }
     stage.view = view;
     stage
@@ -712,19 +737,11 @@ impl FrameFeature<Halo3Game> for Surfaces {
     /// Halo 3 Sapien `0x141610F20`, ODST `0x1416F7790`: the tables of surfaces;
     /// only the second light differs. The lit picture is 8-bit sRGB in both
     /// (`0x140810950`, `0x14089AC90`).
-    fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
+    fn targets(&self, _cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
         use wgpu::TextureFormat::{Rgb10a2Unorm, Rgba8UnormSrgb};
         out.push(TargetDesc::full(TargetId::Albedo, Rgba8UnormSrgb));
         out.push(TargetDesc::full(TargetId::Normal, Rgb10a2Unorm));
         out.push(TargetDesc::full(TargetId::Dark, if self.odst { Rgb10a2Unorm } else { Rgba8UnormSrgb }));
-        let is_object = match cx.world.assets.kind {
-            WorldKind::Object => true,
-            WorldKind::Level => false,
-        };
-        // An object page has the switch for it, so its warm frame draws it.
-        if is_object || !camouflaged(cx).is_empty() {
-            out.push(TargetDesc::full(TargetId::Behind, cx.caps.hdr));
-        }
     }
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
@@ -844,7 +861,7 @@ fn camouflage_stages(view: Option<&Arc<StageView>>, is_whole: bool) -> Vec<Stage
     }
     stages.push(StageDesc {
         targets: TargetSet { color: vec![TargetRef::Hdr, DARK_TARGET], depth: Some(TargetRef::Depth), inputs: Vec::new() },
-        reads: vec![(BEHIND, Read::Material)],
+        reads: vec![(BEHIND, Read::Sample)],
         depth_read_only: true,
         ..StageDesc::draw(StageId::Camo, DrawStage { select: Select { tags: objects, pass: PassFilter::All }, entry: CAMO, ..DrawStage::default() })
     });
@@ -1073,6 +1090,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn surface_reads_follow_the_pictures_this_recipe_makes() {
+        let draw = || StageDesc::draw(StageId::Transparents, DrawStage::default());
+        let mut object = [draw()];
+        surface_picture_reads(&mut object, false);
+        assert!(object[0].reads.is_empty());
+
+        let mut scope = StageList::new();
+        push_scope_screen([576, 320], true, &mut scope);
+        let mut level = vec![draw()];
+        level.extend(scope.finish());
+        level.extend([draw(), behind_copy(), draw()]);
+        surface_picture_reads(&mut level, true);
+        assert_eq!(level[0].reads, [(LAST_PICTURE, Read::Sample)]);
+        assert_eq!(level[3].reads, [(SCOPE_SCREEN, Read::Sample), (LAST_PICTURE, Read::Sample)]);
+        assert_eq!(level[5].reads, [(SCOPE_SCREEN, Read::Sample), (LAST_PICTURE, Read::Sample), (BEHIND, Read::Material)]);
+    }
+
     /// The window has the shape of the picture whatever the view's is.
     #[test]
     fn a_scope_shows_the_middle_of_the_view() {
@@ -1121,6 +1156,6 @@ mod tests {
         assert_eq!(ids(true), [StageId::Albedo, StageId::Camo]);
         let stages = camouflage_stages(None, true);
         assert!(!stages[0].depth_read_only && stages[1].depth_read_only);
-        assert_eq!(stages[1].reads, [(BEHIND, Read::Material)]);
+        assert_eq!(stages[1].reads, [(BEHIND, Read::Sample)]);
     }
 }
