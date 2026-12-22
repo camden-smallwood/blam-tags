@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use blam_shade::interface::TextureKind;
 use blam_sim::animations::animation_pose::WeightRule;
-use blam_sim::models::models::{BatchOutline, LoadedRenderModel};
+use blam_sim::models::models::{BatchOutline, LoadedRenderModel, RenderModelBatch, RenderModelLayer};
 use blam_sim::models::render_models::render_model_geometry;
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::render_methods::material_resolve::slots::TextureSlot as SurfaceSlot;
@@ -34,8 +34,9 @@ use crate::render::render_game_frame::{ExposureRule, FrameContext, GameFrame, St
 use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
 use crate::render::render_layer_filter::{AvailableLayers, Layer, LevelLayers, hide_layers};
 use crate::render::render_mesh::{MeshDesc, MeshId, MeshPart, PartKind, SortPoint};
+use crate::render::render_object_model::place_instanced_preview;
 use crate::render::render_plain::{
-    BACKGROUND, DARK_WIRE, DEPTH, ENCODE, LINES, MATERIAL, PALETTE, PlainMaterial, SOLID, TEXTURED_DEPTH, WIRE, depth_state,
+    BACKGROUND, DARK_WIRE, DEPTH, ENCODE, LINES, MATERIAL, NativePlainPasses, PALETTE, PlainMaterial, SOLID, TEXTURED_DEPTH, WIRE, depth_state,
     level_layout, object_layout, opaque_state, transparent_state, wire_state,
 };
 use crate::render::render_scene::Scene;
@@ -291,6 +292,12 @@ impl<'a> Materials<'a> {
     }
 
     fn surface(&self, reference: Option<TagReferenceAt<'_>>, color: [f32; 4], level: bool, lines: bool) -> (MaterialEntry, PartKind) {
+        let (material, kind) = self.surface_material(reference, color, lines);
+        let material = if level { material.level() } else { material.object() };
+        (self.entry(material), kind)
+    }
+
+    fn surface_material(&self, reference: Option<TagReferenceAt<'_>>, color: [f32; 4], lines: bool) -> (PlainMaterial, PartKind) {
         let mut material = PlainMaterial::new(color);
         let mut kind = PartKind::Opaque;
         if !lines && let Some(reference) = reference {
@@ -311,12 +318,15 @@ impl<'a> Materials<'a> {
             let maps = [map(SurfaceSlot::Base), map(SurfaceSlot::AlphaTest), detail, mask, map(SurfaceSlot::Bump), map(SurfaceSlot::BumpDetail)];
             material = material.maps(maps, slots.detail);
         }
-        material = if level { material.level() } else { material.object() };
         if lines {
             material = material.lines();
         }
+        (material, kind)
+    }
+
+    fn entry(&self, material: PlainMaterial) -> MaterialEntry {
         material.images(&mut |texture, kind| self.cx.sink.texture(texture, kind));
-        (MaterialEntry { passes: Arc::new(material), origin: None, wants_scope_camera: false }, kind)
+        MaterialEntry { passes: Arc::new(material), origin: None, wants_scope_camera: false }
     }
 }
 
@@ -439,7 +449,7 @@ fn build_objects(cx: &LoadCx<'_>) -> Result<ScenePart, LoadError> {
     let skies: HashSet<_> = cx.level.into_iter().flat_map(|level| skies_of(&level.level, objects)).flat_map(|(_, objects)| objects).collect();
     let loose = cx.object.and_then(|loaded| loaded.mesh.as_deref());
     let mut definitions = HashMap::new();
-    for (index, placed) in objects.iter() {
+    for (index, _) in objects.iter() {
         cx.cancel.check()?;
         if index == ObjectIndex(0) && loose.is_some() {
             continue;
@@ -460,7 +470,7 @@ fn build_objects(cx: &LoadCx<'_>) -> Result<ScenePart, LoadError> {
             }
         };
         let state = cx.states.row(index);
-        let parts = model.build(&materials, &mut sink, &state.permutations, placed.instances, false);
+        let parts = model.build(&materials, &mut sink, &state.permutations, state.instances, false);
         let layer = if skies.contains(&index) { Layer::Sky } else { Layer::Objects };
         place(&mut sink, cx, index, parts, layer);
     }
@@ -469,10 +479,33 @@ fn build_objects(cx: &LoadCx<'_>) -> Result<ScenePart, LoadError> {
         let root_row = objects.get(root);
         let all = root_row.is_none_or(|_| objects.model_of(root).is_none());
         let permutations = root_row.map_or(&[][..], |_| cx.states.row(root).permutations.as_ref());
-        let instances = root_row.map_or(u128::MAX, |row| row.instances);
+        let instances = root_row.map_or(u128::MAX, |_| cx.states.row(root).instances);
         let mut model = BuiltModel::new(loose.clone());
         let parts = model.build(&materials, &mut sink, permutations, instances, all);
         place(&mut sink, cx, root, parts, Layer::Objects);
+        let owner = root_row.map(|_| root);
+        let transform = owner.map_or(IDENTITY_TRANSFORM, |object| cx.states.row(object).transform);
+        let mut passes = HashMap::new();
+        let mut entries = HashMap::new();
+        place_instanced_preview(&mut sink, loose, owner, &transform, |sink, source, mesh, batch| {
+            if !all && !matches!(batch.layer, RenderModelLayer::Render | RenderModelLayer::LodModel | RenderModelLayer::Imposter) {
+                return None;
+            }
+            if let Some((index, region)) = loose.regions.iter().enumerate().find(|(_, region)| region.name == batch.region_name) {
+                let choice = permutations.get(index).copied().unwrap_or(Some(0))?;
+                if region.permutations.get(usize::from(choice)).is_none_or(|name| *name != batch.permutation_name) {
+                    return None;
+                }
+            }
+            let layout = mesh.layout_id();
+            let native = passes.entry(layout).or_insert_with(|| Arc::new(NativePlainPasses::new(source.layout, layout)));
+            let lines = batch.outline == BatchOutline::Lines;
+            Some(*entries.entry((layout, batch.material_index, batch.flat_color, lines)).or_insert_with(|| {
+                let (reference, color) = preview_surface(&materials, loose, batch);
+                let (material, kind) = materials.surface_material(reference, color, lines);
+                (sink.material(materials.entry(material.native(Arc::clone(native)))), kind)
+            }))
+        });
     }
     Ok(sink.into_part(None))
 }
@@ -537,11 +570,7 @@ impl BuiltModel {
             }
             let index = batch.material_index;
             let (material, kind) = *self.materials.entry((index, batch.flat_color, lines)).or_insert_with(|| {
-                let shader = self.model.materials.get(usize::from(index)).filter(|shader| !shader.shader_path.is_empty() && materials.cx.game.is_some());
-                let reference = shader.map(|shader| TagReferenceAt { group: shader.shader_group, name: &shader.shader_path });
-                let color = batch.flat_color.map_or_else(|| material_color(u32::from(index)), |[r, g, b]| {
-                    [linear(f32::from(r) / 255.0), linear(f32::from(g) / 255.0), linear(f32::from(b) / 255.0), 1.0]
-                });
+                let (reference, color) = preview_surface(materials, &self.model, batch);
                 let (entry, kind) = materials.surface(reference, color, false, lines);
                 (sink.material(entry), kind)
             });
@@ -557,6 +586,16 @@ impl BuiltModel {
         self.choices.insert(chosen, mesh);
         mesh
     }
+}
+
+fn preview_surface<'a>(materials: &Materials<'_>, model: &'a LoadedRenderModel, batch: &RenderModelBatch) -> (Option<TagReferenceAt<'a>>, [f32; 4]) {
+    let index = batch.material_index;
+    let shader = model.materials.get(usize::from(index)).filter(|shader| !shader.shader_path.is_empty() && materials.cx.game.is_some());
+    let reference = shader.map(|shader| TagReferenceAt { group: shader.shader_group, name: &shader.shader_path });
+    let color = batch.flat_color.map_or_else(|| material_color(u32::from(index)), |[r, g, b]| {
+        [linear(f32::from(r) / 255.0), linear(f32::from(g) / 255.0), linear(f32::from(b) / 255.0), 1.0]
+    });
+    (reference, color)
 }
 
 fn push_vertex(bytes: &mut Vec<u8>, position: [f32; 3], normal: [f32; 3], uv: [f32; 2], tangent: [f32; 3], binormal: [f32; 3]) {
@@ -622,6 +661,53 @@ mod tests {
         assert_eq!(loaded.world.instances.len(), 1);
         assert!(matches!(loaded.world.game.new_view_state(), GameViewState::Halo4(_)));
         assert_plain_materials(&loaded.world);
+    }
+
+    #[test]
+    fn standalone_bsp_placements_share_native_buffers_beside_the_collision_batches() {
+        use blam_sim::models::models::{InstancedRenderMesh, RenderMeshPlacement};
+        use blam_tags::math::matrix_math::translation;
+        use blam_tags::math::real_math::IDENTITY3;
+        use blam_tags::render_geometry::{LevelVertexLayout, VertexRange};
+
+        let corners = [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let bounds = Aabb { min: [0.0; 3], max: [1.0, 1.0, 0.0] };
+        let vertices: Vec<u8> = corners.into_iter()
+            .flat_map(|position| position.into_iter().chain([0.0, 0.0, 1.0, 0.0, 0.0]))
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let vertices = VertexRange::from(vertices);
+        let native = InstancedRenderMesh {
+            layout: LevelVertexLayout::Plain,
+            vertices: vertices.clone(),
+            indices: vec![0u32, 1, 2].into(),
+            streams: Box::default(),
+            batches: vec![RenderModelBatch { index_count: 3, ..RenderModelBatch::default() }],
+            bounds,
+            placements: Arc::from([2.0, 4.0].map(|x| RenderMeshPlacement { transform: translation([x, 0.0, 0.0]), normal_axes: IDENTITY3 })),
+            source_piece: None,
+        };
+        let store = StoreId::of(std::path::Path::new("plain BSP test"), None, None);
+        let key = TagKey::kit_file(store, "test bsp");
+        let model = LoadedRenderModel {
+            vertices: corners.map(|position| RenderModelVertex { position, ..RenderModelVertex::default() }).into(),
+            indices: Arc::from([0, 1, 2]),
+            batches: vec![RenderModelBatch { index_count: 3, layer: RenderModelLayer::Collision, ..RenderModelBatch::default() }],
+            instanced_meshes: vec![native],
+            bounds_max: [5.0, 1.0, 0.0],
+            ..LoadedRenderModel::default()
+        };
+        let opened = PreviewLoad::mesh(key, Arc::new(model), &Cancel::default()).expect("standalone BSP");
+        let world = &opened.world;
+        let rows: Vec<_> = world.instances.iter().map(|(_, row)| row).collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(world.assets.meshes.len(), 2);
+        assert_eq!(rows[1].mesh, rows[2].mesh);
+        assert_ne!(rows[0].mesh, rows[1].mesh);
+        assert_eq!((rows[1].transform[9], rows[2].transform[9]), (2.0, 4.0));
+        let mesh = &world.assets.meshes[rows[1].mesh.0 as usize].desc;
+        assert_eq!(mesh.vertices.buffer.id(), vertices.buffer.id());
+        assert_plain_materials(world);
     }
 
     #[test]

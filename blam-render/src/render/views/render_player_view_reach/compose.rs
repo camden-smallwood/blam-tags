@@ -192,7 +192,7 @@ impl ReachFrame {
         list.push_some(Some(Layer::Fog), patchy_fog);
         list.push_some(Some(Layer::Objects), shields);
         list.push_some(Some(Layer::Objects), antennas);
-        if let Some(EffectFeatures { particles, trails, cheap, distortion }) = effects {
+        if let Some(EffectFeatures { particles, trails, cheap, distortion, .. }) = effects {
             list.push_some(Some(Layer::Particles), particles);
             list.push_some(Some(Layer::Particles), trails);
             list.push_some(Some(Layer::Particles), cheap);

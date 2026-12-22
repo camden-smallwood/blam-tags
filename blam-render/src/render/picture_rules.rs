@@ -121,7 +121,7 @@ impl PictureRules {
     pub const HALO4: Self = Self {
         bloom: Some(BloomRules::HALO4),
         sun_glow: None,
-        distortion: Some(SIGNED_DISTORTION),
+        distortion: Some(DistortionRules::HALO4),
         flares: FlareVisibilityRule { expected: ExpectedSamples::Halo4, ..AREA_FLARES },
         fxaa: Some(FxaaSource::Halo4),
         motion_blur: None,

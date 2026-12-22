@@ -54,7 +54,7 @@ use crate::render::render_frame_slots::ReachSlot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, StepContext, ViewContext};
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_layer_filter::Layer;
-use crate::render::render_light_patterns::{LightImage, LightPattern, RerenderLight, RerenderRules, rerender_stages, rerender_with_casters};
+use crate::render::render_light_patterns::{LightImage, LightPattern, REACH_RERENDER_MAP_SIDE, RerenderLight, RerenderRules, rerender_stages, rerender_with_casters};
 use crate::render::render_lights_screen::{InlineLights, LightBounds, LightVolume, ScreenLight, light_bounds};
 use crate::render::render_mesh::PartKind;
 use crate::render::render_receivers::{DrawAgain, ReceiverKinds, ReceiverQuery, draw_again};
@@ -67,9 +67,7 @@ use crate::render::views::game_views::{ReachGame, ReachView, ReachViewState};
 use crate::render_methods::gen3_entries::DYNAMIC_LIGHT;
 use crate::render_methods::render_method_submit::MaterialTexture;
 
-/// Side and near plane of a re-render light's map. The map shares the lamps'
-/// target where the world has lamps, and is then as large as it.
-const REDRAW_MAP_SIDE: u32 = 512;
+/// Near plane of a re-render light's map.
 const REDRAW_NEAR: f32 = 0.05;
 const MOST_CHEAP_LIGHTS: usize = LightRules::REACH.cheap_lights as usize;
 /// Volumes for lights that take no place of the cap (`never priority cull`) or
@@ -188,9 +186,8 @@ pub struct ReachLights {
     frusta: VolumePool,
     /// `None`: no light of the world casts.
     shadowed: Option<VolumePool>,
-    /// Side of the one map that lamps and re-render lights draw into; `None`:
-    /// the world has neither.
-    map_side: Option<u32>,
+    /// Side of the screen-space lamp map; `None` when no such lamp casts.
+    lamp_map_side: Option<u32>,
     /// Whether the world can have re-render lights.
     draws_again: bool,
 }
@@ -274,7 +271,7 @@ impl ReachLights {
             spheres,
             frusta,
             shadowed,
-            map_side: if casts { Some(lamp_side) } else { draws_again.then_some(REDRAW_MAP_SIDE) },
+            lamp_map_side: casts.then_some(lamp_side),
             draws_again,
         };
         lights.list(&cx.effects.lights);
@@ -331,7 +328,7 @@ impl ReachLights {
     fn shadow_of(&self, light: &RunningLight, lit: &ReachLitLight, away: f32) -> Option<LampShadow> {
         let tag = self.tags.get(&light.tag).filter(|tag| tag.casts && lit.frustum && !light.policy.no_shadow)?;
         let strength = shadow_strength(away, tag.shadow_cutoff)?;
-        let side = tag.details.as_ref().map_or(REDRAW_MAP_SIDE, |details| details.shadow_side(self.caps.high_shadow_quality));
+        let side = tag.details.as_ref().map_or(REACH_RERENDER_MAP_SIDE, |details| details.shadow_side(self.caps.high_shadow_quality));
         // The camera stands at the tip, as far behind the light as makes the
         // frustum as wide as the light is there.
         Some(LampShadow { strength, side, tip: distance(lit.position, lit.origin) })
@@ -544,8 +541,11 @@ impl FrameFeature<ReachGame> for ReachLights {
     }
 
     fn targets(&self, _cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
-        if let Some(side) = self.map_side {
+        if let Some(side) = self.lamp_map_side {
             out.push(TargetDesc::sized(TargetId::LightShadowMap, wgpu::TextureFormat::Depth32Float, [side; 2]));
+        }
+        if self.caps.shadows && self.caps.redrawn > 0 {
+            out.push(TargetDesc::sized(TargetId::RerenderShadowMap, wgpu::TextureFormat::Depth32Float, [REACH_RERENDER_MAP_SIDE; 2]));
         }
     }
 
@@ -678,7 +678,9 @@ impl ReachLights {
     /// The kit forces the compare's bias of these lights to 0
     /// (`default_dynamic_light_ps`).
     fn redraw_rules(&self) -> Option<RerenderRules> {
-        Some(RerenderRules { entry: DYNAMIC_LIGHT, cap: self.caps.redrawn, map_side: self.map_side?, near: REDRAW_NEAR, bias: 0.0 })
+        (self.caps.redrawn > 0).then_some(RerenderRules {
+            entry: DYNAMIC_LIGHT, cap: self.caps.redrawn, map_side: REACH_RERENDER_MAP_SIDE, near: REDRAW_NEAR, bias: 0.0,
+        })
     }
 
     fn push_redrawn(&self, cx: &FrameContext<'_>, lights: &[RerenderLight], out: &mut StageList<ReachGame>) {

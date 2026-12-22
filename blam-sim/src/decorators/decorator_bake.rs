@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use blam_tags::math::color_math::{linear_to_srgb, linear_to_srgb_odst, srgb_to_linear};
 use blam_tags::math::floating_point_tools::{encode_rgbe_halo3, encode_rgbe_odst, encode_rgbk_halo4};
-use blam_tags::math::matrix_math::quaternion_basis;
+use blam_tags::math::matrix_math::{frame, quaternion_basis};
 use blam_tags::math::real_math::{BoundingSphere, IDENTITY3, basis_apply, dot};
 use blam_tags::math::unit_vector_quantization::{pack_uhend3n, unpack_uhend3n};
 use blam_tags::math::{RealPoint3d, RealQuaternion};
@@ -446,6 +446,33 @@ pub(crate) struct Unpacked {
 }
 
 pub(crate) fn unpack_instance(encoding: InstanceEncoding, bytes: &[u8; 16], bounds_min: [f32; 3], bounds_size: [f32; 3]) -> Unpacked {
+    let (position, rotation, scale) = unpack_pose(encoding, bytes, bounds_min, bounds_size);
+    let tint = match encoding {
+        InstanceEncoding::Halo3 | InstanceEncoding::Odst => [12, 13, 14].map(|at| srgb_to_linear(f32::from(bytes[at]) / 255.0)),
+        // Reach Sapien `0x14050D860`, Halo 4 `0x1404FBF60`.
+        InstanceEncoding::Reach | InstanceEncoding::Halo4 => [12, 13, 14].map(|at| (f32::from(bytes[at]) / 255.0).powf(2.2)),
+    };
+    Unpacked { position, rotation, scale, tint, ground_tint: f32::from(bytes[15]) / 255.0 }
+}
+
+/// The rest transform of one packed placement, using the bounds it was baked
+/// against. Used for picking the current instance stream.
+pub fn instance_transform(
+    encoding: InstanceEncoding,
+    bytes: &[u8; 16],
+    bounds_min: [f32; 3],
+    bounds_size: [f32; 3],
+) -> Option<[f32; 12]> {
+    let (position, rotation, scale) = unpack_pose(encoding, bytes, bounds_min, bounds_size);
+    (scale > 0.0 && position.iter().all(|axis| axis.is_finite())).then(|| frame(quaternion_basis(rotation), position, scale))
+}
+
+fn unpack_pose(
+    encoding: InstanceEncoding,
+    bytes: &[u8; 16],
+    bounds_min: [f32; 3],
+    bounds_size: [f32; 3],
+) -> ([f32; 3], RealQuaternion, f32) {
     let word = |axis: usize| f32::from(u16::from_le_bytes([bytes[2 * axis], bytes[2 * axis + 1]]));
     let position = match encoding {
         InstanceEncoding::Halo3 | InstanceEncoding::Odst => {
@@ -464,18 +491,7 @@ pub(crate) fn unpack_instance(encoding: InstanceEncoding, bytes: &[u8; 16], boun
     };
     let root = largest_packed_scale(encoding).sqrt();
     let [i, j, k, w] = signed.map(|part| (f32::from(part) * root) / 127.0);
-    let tint = match encoding {
-        InstanceEncoding::Halo3 | InstanceEncoding::Odst => [12, 13, 14].map(|at| srgb_to_linear(f32::from(bytes[at]) / 255.0)),
-        // Reach Sapien `0x14050D860`, Halo 4 `0x1404FBF60`.
-        InstanceEncoding::Reach | InstanceEncoding::Halo4 => [12, 13, 14].map(|at| (f32::from(bytes[at]) / 255.0).powf(2.2)),
-    };
-    Unpacked {
-        position,
-        rotation: RealQuaternion { i, j, k, w },
-        scale: ((j * j + i * i) + k * k) + w * w,
-        tint,
-        ground_tint: f32::from(bytes[15]) / 255.0,
-    }
+    (position, RealQuaternion { i, j, k, w }, ((j * j + i * i) + k * k) + w * w)
 }
 
 /// The light in its place: the color over the tint, the sun byte in the
