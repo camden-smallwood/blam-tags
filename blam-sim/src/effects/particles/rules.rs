@@ -1,166 +1,133 @@
-//! The per-game particle rules and the rules the tool's postprocess bakes: rest, fades, controllers and update kinds.
+//! What each game's particles do differently, and what a game works out from a
+//! particle tag when it loads it: rest, fades, controllers, kinds of update.
 
-use crate::tag_files::tag_loader::TagLoader;
-use crate::effects::particles::emitter::Emitter;
-use crate::effects::particles::look::{Billboard, ParticleLook, ParticleMaterialReader};
+use crate::effects::particles::look::Billboard;
 use crate::effects::particles::property::{LodScaling, ParticleProperty};
-use crate::effects::particles::seeds::SeedAllocator;
-use crate::effects::particles::{dot, elements};
+use crate::tag_files::Tags;
 use blam_tags::TagStruct;
-use std::sync::Arc;
-
-/// Seconds run before the first frame, so a held pose has its particles.
-pub const PRE_ROLL: f32 = 6.0;
+use blam_tags::math::real_math::dot;
 
 /// `s_sprite_frame_list`'s room.
-pub const MOST_FRAMES: usize =
-    blam_tags::bitmap::GPU_PARTICLE_MOST_FRAMES;
+pub const MOST_FRAMES: usize = blam_tags::bitmap::GPU_PARTICLE_MOST_FRAMES;
 
-/// What each game's particles do differently, from the game once. Each rule
-/// holds for the games named on it.
+/// Seeds of a particle that properties read.
+pub const SEEDS: usize = 8;
+
+/// Seeds of a system that properties read.
+pub const SYSTEM_SEEDS: usize = 4;
+
+/// What the games' postprocesses take as nothing.
+pub const POSTPROCESS_EPSILON: f32 = 0.0001;
+
+/// What each game's particles do differently. Each rule holds for the games
+/// named on it.
 #[derive(Debug, Clone, Copy)]
 pub struct ParticleRules {
+    /// Halo 2: a system, its emitters and its particle are laid out in fields
+    /// of their own, and its LOD, its culling and its movements are Halo 2's.
+    pub halo2_layout: bool,
+    /// Halo 4, Halo 2 Anniversary: drawn through the particle's own `actual
+    /// material`; its `actual shader` is the deprecated render method's remains.
+    pub actual_material: bool,
+    /// Halo 4, Halo 2 Anniversary: an emitter's own terms past Reach's
+    /// ([`EmitterTerms`](crate::effects::particles::emitter_terms_halo4::EmitterTerms)),
+    /// and the `global force` movement.
+    pub emitter_terms: bool,
     /// Reach: a sprite system's options read their parameters through the
     /// resolver, with Reach's depth fade, warp, palette shift and plasma.
     pub later_render_method: bool,
-    /// Halo 4: drawn through the particle's own `actual material`; its
-    /// `actual shader` is the deprecated render method's remains.
-    pub read_material: Option<ParticleMaterialReader>,
-    /// Reach and Halo 4: `c_particle_definition::postprocess` (tool
-    /// 0x140DD6FA0) and `effect_postprocess` (0x140DD5070) seed the
-    /// properties, controllers first.
+    /// Reach on: `c_particle_definition::postprocess` (tool 0x140DD6FA0) and
+    /// `effect_postprocess` (0x140DD5070) seed the properties, controllers
+    /// first.
     pub postprocess_seeds: bool,
-    /// Reach and Halo 4: `uses cheap shader` draws `particle_render_fast.hlsl`.
+    /// ODST on: `uses cheap shader` draws `particle_render_fast.hlsl` (ODST
+    /// 0x1408BE9E2, where Halo 3's twin always passes 0).
     pub cheap_shader: bool,
-    /// Reach and Halo 4: the sprite adds its constant at illumination.
+    /// Reach on: the sprite adds its constant at illumination.
     pub adds_at_illum: bool,
-    /// Reach and Halo 4: the look's own game time, lighting, exposure and
-    /// shapes (stored as `ParticleLook::later_look`).
+    /// Reach on: the look's own game time, lighting, exposure and shapes
+    /// (stored as `ParticleLook::later_look`), and a near fade over at least a
+    /// hair.
     pub later_look: bool,
-    /// Reach and Halo 4: a card's acceleration lerps between its ends.
+    /// Reach on: a particle's acceleration goes straight from one end to the
+    /// other, on the card (Reach's `map_to_vector3d_range` has its turn
+    /// commented out; Halo 4's `ParticleMapToVector3dLerp`) and on the processor
+    /// (Reach 0x140966970, Halo 4 0x140A5DD40). Halo 3's and ODST's turns.
     pub card_lerps: bool,
-    /// Reach and Halo 4: `volume emitter particle velocities are random`.
+    /// Reach on: `volume emitter particle velocities are random`.
     pub random_volume_velocities: bool,
-    /// Reach and Halo 4: the emitter's `axis scale`.
+    /// Reach on: the emitter's `axis scale`.
     pub scales_axes: bool,
-    /// Halo 4: the reader of the emitter's own terms past Reach's.
-    pub read_emitter_terms:
-        Option<crate::effects::particles::emitter::EmitterTermsReader>,
-    /// Halo 2: a system's particle and emitters read as Halo 2 lays them
-    /// out, with its own LOD defaults.
-    pub own_system: Option<OwnParticleSystem>,
-    /// ODST and Reach (the 360's 0x82EE3C98): `initialize_particle` nudges
-    /// a still particle to a speed only where it faces its velocity; Halo 3
+    /// ODST and Reach (the 360's 0x82EE3C98): `initialize_particle` nudges a
+    /// still particle to a speed only where it faces its velocity; Halo 3
     /// nudges every one.
     pub only_facing_still_particles_move: bool,
     /// Halo 4: a cheap particle library binds its per-type turbulence, rows,
     /// sizes and exposure.
     pub cheap_turbulence_types: bool,
-    /// Halo 4: a cheap particle's type is kept less 128 in its signed byte,
-    /// so it reaches all 256 of the type texture (`postprocess`, the 360's
+    /// Halo 4: a cheap particle's type is kept less 128 in its signed byte, so
+    /// it reaches all 256 of the type texture (`postprocess`, the 360's
     /// 0x831EA4E0, takes 128 off the first spawn step; H4EK
     /// `cheap_particle_core.fxh` adds it back). Reach keeps the type as is.
     pub cheap_type_offset: i32,
-    /// Whether a cheap emitter's event must have a duration past 0 to
-    /// submit it (Reach's `effects_submit_cheap_attachments`). Halo 4's
-    /// `EffectsSubmitCheapAttachment` `cpem` case (MCC 0x14036B960) asks
-    /// nothing of the event's duration, unlike its `gldf` and `ligh` cases.
+    /// Whether a cheap emitter's event must have a duration past 0 to submit it
+    /// (Reach's `effects_submit_cheap_attachments`). Halo 4's
+    /// `EffectsSubmitCheapAttachment` `cpem` case (MCC 0x14036B960) asks nothing
+    /// of the event's duration, unlike its `gldf` and `ligh` cases.
     pub cheap_needs_event_duration: bool,
-    /// Halo 4: a swarm's parameter 5 avoids the world ahead, cast on this
-    /// Havok layer (27, `physical_projectile`: MCC Sapien 0x1406DDF80);
-    /// none where the swarm avoids nothing (Halo 3, ODST, Reach `[not
-    /// traced]`; Halo 2 reads its own, [`crate::effects::particles::movement::read_h2_flock`]).
+    /// Halo 3: parameter 5 casts against structure and instances directly
+    /// from the particle's stored coordinates (Sapien 0x1405C3B50).
+    pub swarm_avoidance_structure: bool,
+    /// Halo 4 and H2A: parameter 5 casts on Havok layer 27
+    /// (`physical_projectile`, Halo 4 Sapien 0x1406DDF80).
     pub swarm_avoidance_layer: Option<u8>,
-    /// Whether the effect postprocess bakes an event's duration that can be
-    /// 0 to a tick: Halo 3's and ODST's do, Halo 2 Anniversary MP's
-    /// (halo2a_tag_test `sub_1403ABE40`), and Reach's in its scrubber
-    /// (`s_effect_scrubber::build_flags`, the 360's 0x83082A30: both bounds
-    /// 1/30 s), though its `fix_events` is an empty loop (0x830844C8).
-    /// Halo 4's `fix_events` is empty too (0x831F68A8); its scrubber is not
-    /// traced. Halo 2's is kept baked, untraced.
-    pub bakes_event_durations: bool,
-    /// Halo 3, ODST and Reach: a system's seeds come from one stream of its
-    /// own, seeded from its effect's (`SystemSeeding::Stream`).
+    /// Halo 3 on: a system's seeds come from one stream of its own, seeded from
+    /// its effect's in the order of the block (`SystemSeeding::Stream`; Halo 4
+    /// 0x140656380, 0x1409B9490).
     pub system_streams: bool,
-    /// Halo 3, ODST and Reach: what else makes a system's
-    /// particles die when it is orphaned, besides its own `particles die when
-    /// effect ends`. `particles freeze when offscreen`:
-    /// `c_particle_system::create` (MCC halo3.dll 0x180222434; Ares
-    /// `particle_system.cpp:381`; ODST atlas_tag_test 0x1406D6120 alike) sets
-    /// the die-when-orphaned bit for either definition flag (`& 0x1001`). Its event's `particles die when effect
-    /// ends`: `event_create_particle_systems` (Ares `effects.cpp:4619`,
-    /// 4720). Reach's alike (the 360's `c_particle_system::create` 0x82ECE4D0,
-    /// `event_create_particle_systems` 0x82EB1AF0). Not traced in Halo 4.
+    /// Halo 3 on: what else makes a system's particles die when it is orphaned,
+    /// besides its own `particles die when effect ends`. Its `particles freeze
+    /// when offscreen`: `c_particle_system::create` (halo3.dll 0x180222434; ODST
+    /// atlas_tag_test 0x1406D6120; Reach, the 360's 0x82ECE4D0) sets the
+    /// die-when-orphaned bit for either flag (`& 0x1001`, Halo 4 `& 0x2001`).
+    /// Its event's `particles die when effect ends`:
+    /// `event_create_particle_systems` (Reach, the 360's 0x82EB1AF0; Halo 4
+    /// 0x140656743; Halo 2 Anniversary 0x1409B7A70).
     pub orphan_flags: bool,
-    /// Halo 3, ODST and Reach: an attached effect's events roll their delays
-    /// and durations, and its systems their seeds, from the effect's seed in
-    /// the game's order (`effects::rolls`); otherwise each bound's middle.
-    /// Reach's `effect_start` (the 360's 0x82EAB1D8), `effect_start_event`
-    /// (0x82EB1890), `effect_get_next_event_index` (0x82EB15B0) and
-    /// `effect_should_skip_event` (0x82EB75A0) are Halo 3's.
-    pub rolls_event_times: bool,
-    /// Reach: the effect postprocess' scrubber (`s_effect_scrubber`, the
-    /// 360's 0x83081FC8, called by `effect_postprocess`) deletes a part or a
-    /// particle system marked `disabled for debugging` (`scrub_event_parts`
-    /// 0x830824A0, `scrub_event_particle_systems` 0x83082758), so neither
-    /// draws from the effect's seed. Halo 3's and ODST's alike: MCC tool.exe
-    /// `effect_validate_events` 0x140A82D60 deletes disabled events and
-    /// systems (and invalid systems), `effect_validate_event_parts`
-    /// 0x140A82B20 disabled parts (ODST's 0x140AE9EE0, 0x140AE9CA0), from
-    /// `effect_postprocess`, which loose tags go through too.
-    pub scrubs_disabled: bool,
-    /// Reach: the scrubber moves a part whose location is none or blank to a
-    /// location named `up` (`effects::part_location`); Halo 3's deletes it.
-    pub relocates_unplaced_parts: bool,
-    /// Reach: the scrubber marks an effect that keeps a `jpt!`, `obje`,
-    /// `ligh` or `char` part "must be deterministic"
-    /// (`effect_part_deterministic`, the 360's `?effect_part_deterministic@@YA_NJ@Z`;
-    /// definition flag 9), and `effect_seed` (0x82EB0598) then gives every
-    /// draw made "potentially deterministic" (event delays, durations and
-    /// skips, the offset-origin radius) the game's global seed, leaving the
-    /// effect's own to its systems' and locations' seeds. Halo 3's tool
-    /// alike (MCC tool.exe `effect_validate_events` 0x140A82D60,
-    /// `effect_validate_event_parts` 0x140A82B20: flag 0x800, which
-    /// halo3.dll's `effect_real_random_range` 0x18014EAC0 reads), but for
-    /// `jpt!`, `obje` and `char` parts only ([`Self::deterministic_lights`]).
-    pub deterministic_parts: bool,
-    /// Reach: a `ligh` part makes its effect deterministic too (MCC tool.exe
-    /// `scrub_event_parts` 0x140DD62C0); Halo 3's tool leaves lights out.
-    pub deterministic_lights: bool,
-    /// Halo 3, ODST and Reach: an effect's draws (delays, durations, skips,
-    /// radii, location and system seeds) take a state's high 16 bits times
-    /// the `f32` 1/65535 rather than over 65535, and a seed of 1.0 wraps to
-    /// 0 (`effect_real_random_range`, MCC haloreach.dll 0x18011A850, halo3.dll
-    /// 0x18014EAC0, ODST atlas_tag_test 0x140498030;
-    /// `effects::rolls::DrawMap::Product`).
-    pub effect_draws_by_product: bool,
-    /// Reach: a GPU emitter draws its particles newest first
-    /// (`c_particle_emitter_gpu::allocate_particle`, the 360's 0x826C6B78,
-    /// fills each 16-particle row from its end and puts a new row at the
-    /// head; `render`, 0x826C79C8, draws the rows from the head, each from
-    /// `s_row::get_used_start`, 0x826C6B28), and oldest first under the
-    /// system's `render in spawn order` (flag 0x8000: rows appended at the
-    /// tail, slots from the start). No particle is sorted by depth.
+    /// Reach on: an emitter's particles are drawn newest first
+    /// (`c_particle_emitter_gpu::allocate_particle`, the 360's 0x826C6B78, fills
+    /// each 16-particle row from its end and puts a new row at the head;
+    /// `render`, 0x826C79C8, draws the rows from the head; Halo 4 0x140C65A70,
+    /// Halo 2 Anniversary 0x140C640D0), and oldest first under the system's
+    /// `render in spawn order`. No particle is sorted by depth.
     pub draws_newest_first: bool,
-    /// Reach: a collider tests only the particles the level's collision heap
+    /// Reach on: a collider tests only the particles the level's collision heap
     /// picked (`particles::collision_heap`), casting five frames ahead
     /// (`collide_particle`, the 360's 0x82EDE3B8), with Reach's parameter
-    /// defaults and flags.
+    /// defaults and flags, and a `wind` movement runs.
     pub collision_budget: bool,
-    /// Halo 3 and ODST: the effect postprocess works each emitter's
-    /// bounding radius out again at load, over the tag's `bounding radius
-    /// estimate` ([`crate::effects::particles::emitter::h3_emitter_bounding_radius`]).
-    pub recomputes_emitter_radius: bool,
-    /// How a system's LOD takes the throttle's `x_distance_lod_scale`
-    /// ([`LodScaling`]): Halo 3's MCC divides the band above `LOD in`.
+    /// How an emitter's bounding radius is worked out when it is loaded.
+    pub emitter_radius: EmitterRadius,
+    /// How an emitter's `relative direction` is blended.
+    pub direction: DirectionBlend,
+    /// How a system's LOD takes the throttle's `x_distance_lod_scale`.
     pub lod_scaling: LodScaling,
+    /// What a postprocess fills a system's LOD with.
+    pub lod_defaults: LodDefaults,
+    /// ODST: the near fade's range and cutoff go by the view's field of view
+    /// (0x1408BE76C); Halo 3's twin has a constant 1 there (0x1408316D3).
+    pub near_fade_by_view: bool,
+    /// How many particles a level keeps.
+    pub pool: ParticlePool,
 }
 
 impl ParticleRules {
-    /// A game's with none of its own.
-    pub const DEFAULT: Self = Self {
+    /// A game with none of its own: Campaign Evolved, Halo 5 and an unknown one.
+    pub const PLAIN: Self = Self {
+        halo2_layout: false,
+        actual_material: false,
+        emitter_terms: false,
         later_render_method: false,
-        read_material: None,
         postprocess_seeds: false,
         cheap_shader: false,
         adds_at_illum: false,
@@ -168,177 +135,238 @@ impl ParticleRules {
         card_lerps: false,
         random_volume_velocities: false,
         scales_axes: false,
-        read_emitter_terms: None,
-        own_system: None,
         only_facing_still_particles_move: false,
         cheap_turbulence_types: false,
         cheap_type_offset: 0,
         cheap_needs_event_duration: true,
+        swarm_avoidance_structure: false,
         swarm_avoidance_layer: None,
-        bakes_event_durations: true,
         system_streams: false,
         orphan_flags: false,
-        rolls_event_times: false,
-        scrubs_disabled: false,
-        relocates_unplaced_parts: false,
-        deterministic_parts: false,
-        deterministic_lights: false,
-        effect_draws_by_product: false,
         draws_newest_first: false,
         collision_budget: false,
-        recomputes_emitter_radius: false,
+        emitter_radius: EmitterRadius::Stored,
+        direction: DirectionBlend::Around,
         lod_scaling: LodScaling::Distance,
+        lod_defaults: LodDefaults::HALO3,
+        near_fade_by_view: false,
+        pool: ParticlePool::BY_EMITTER,
     };
+
+    /// Halo CE's effect particles have steppers of their own.
+    pub const HALO1: Self = Self::PLAIN;
+
+    pub const HALO2: Self = Self { halo2_layout: true, lod_defaults: LodDefaults::HALO2, ..Self::PLAIN };
+
+    pub const HALO3: Self = Self {
+        system_streams: true,
+        orphan_flags: true,
+        swarm_avoidance_structure: true,
+        // `effect_postprocess` (0x1405BFAF0) works every emitter's radius out
+        // again (`calc_bounding_radius`, 0x1406CC880).
+        emitter_radius: EmitterRadius::Worked { friction: FrictionParameter::Second, overridden: true },
+        // `calc_lod_amount` keeps `LOD in` and divides only the band above it by
+        // `x_distance_lod_scale` (halo3.dll 0x180225298, Sapien 0x1406CC9F0).
+        lod_scaling: LodScaling::Band,
+        pool: ParticlePool::PROCESSOR,
+        ..Self::PLAIN
+    };
+
+    pub const ODST: Self = Self {
+        cheap_shader: true,
+        only_facing_still_particles_move: true,
+        swarm_avoidance_structure: false,
+        // The whole distance, even with `lod same in splitscreen` (Sapien
+        // 0x140753A10, atlas_tag_test 0x14067F900).
+        lod_scaling: LodScaling::ScaledDistance,
+        lod_defaults: LodDefaults::ODST,
+        near_fade_by_view: true,
+        ..Self::HALO3
+    };
+
+    /// What Reach's particles and Halo 4's share.
+    const LATER: Self = Self {
+        postprocess_seeds: true,
+        cheap_shader: true,
+        adds_at_illum: true,
+        later_look: true,
+        card_lerps: true,
+        random_volume_velocities: true,
+        scales_axes: true,
+        system_streams: true,
+        orphan_flags: true,
+        draws_newest_first: true,
+        // Halo 4's X360 `s_particle_heap::insert` 0x831EBB50,
+        // `get_particle_priority` 0x82B2B178, `collide_particle` 0x82B0D148 and
+        // defaults 0x86DD4140 are Reach's.
+        collision_budget: true,
+        lod_defaults: LodDefaults::LATER,
+        ..Self::PLAIN
+    };
+
+    pub const REACH: Self = Self {
+        later_render_method: true,
+        only_facing_still_particles_move: true,
+        // 0x14063EBF0 through 0x14093CE20; `bounding radius override` is never
+        // read.
+        emitter_radius: EmitterRadius::Worked { friction: FrictionParameter::ById, overridden: false },
+        direction: DirectionBlend::Straight,
+        pool: ParticlePool::REACH,
+        ..Self::LATER
+    };
+
+    pub const HALO4: Self = Self {
+        actual_material: true,
+        emitter_terms: true,
+        cheap_turbulence_types: true,
+        cheap_type_offset: 128,
+        cheap_needs_event_duration: false,
+        swarm_avoidance_layer: Some(27),
+        emitter_radius: EmitterRadius::Scaled,
+        direction: DirectionBlend::Turns,
+        // `effect_globals` postprocess overwrites overall budgets from its
+        // table (H4 0x1406D9D10, H2A 0x1406D8400): 2,048 processor
+        // particles, 448 card rows of 16, and 576 queued spawns.
+        pool: ParticlePool::REACH,
+        ..Self::LATER
+    };
+
+    /// Halo 4's engine.
+    pub const H2A: Self = Self::HALO4;
 }
 
-/// A system's look and its emitters.
-pub type SystemParts = (Arc<ParticleLook>, Vec<Arc<Emitter>>);
-
-/// A game whose particle systems read their own way.
-#[derive(Debug, Clone, Copy)]
-pub struct OwnParticleSystem {
-    /// The system's look and emitters, from the system and its particle's
-    /// path.
-    pub read:
-        fn(&crate::tag_files::tag_loader::TagLoader, TagStruct<'_>, &str) -> Option<SystemParts>,
-    /// The postprocess' LOD: the raw four, whether it ignores the camera
-    /// mode, and the emitters' rates.
-    pub baked_lod:
-        fn([f32; 4], bool, &mut dyn Iterator<Item = f32>) -> [f32; 4],
+/// Which parameter of the `physics` movement slows a particle in the estimate
+/// of an emitter's radius.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrictionParameter {
+    /// Halo 3 and ODST: the second of the block, whatever its id
+    /// (0x1405C2D10).
+    Second,
+    /// Reach on: the one with id 1 (Reach 0x1406437B0).
+    ById,
 }
 
-/// `global_gravity_get`, in world units a second squared.
-pub const GRAVITY: f32 = 4.171_259_4;
+/// How an emitter's bounding radius is worked out when it is loaded
+/// ([`bounding_radius`](crate::effects::particles::emitter::bounding_radius)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmitterRadius {
+    /// The tag's `bounding radius estimate`.
+    Stored,
+    /// Worked out again, and with `overridden` a `bounding radius override`
+    /// that is not 0 stands in for it.
+    Worked { friction: FrictionParameter, overridden: bool },
+    /// Halo 4: worked out with the effect's size scale and the emitter's scale x
+    /// and y, then the override.
+    Scaled,
+}
 
-/// The most an emitter keeps alive, whatever its tag allows.
-pub const MOST_PARTICLES: usize = 512;
+/// How an emitter's `relative direction` runs between its two ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectionBlend {
+    /// Halo 2, Halo 3, ODST: two directions, turned from one to the other.
+    Around,
+    /// Reach (0x1409661E0): two directions, straight across and made a unit.
+    Straight,
+    /// Halo 4 (0x140A5D510): two pairs of yaw and pitch, a rotation of each
+    /// (0x140442B60), blended as rotations (0x140443750).
+    Turns,
+}
 
-pub const SEEDS: usize = 8;
+/// How many particles a level keeps, all its emitters together. From Halo 3 on
+/// an emitter has no limit of its own but its `particle max count`. What comes
+/// when a pool is full is not made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParticlePool {
+    /// Moved by the processor.
+    pub stepped: usize,
+    /// Moved by the card.
+    pub card: usize,
+    /// Made in one step.
+    pub made: usize,
+    /// Kept by one emitter.
+    pub emitter: usize,
+}
 
-pub const SYSTEM_SEEDS: usize = 4;
+impl ParticlePool {
+    /// Halo 2, whose pool was not read: an emitter alone is held to the 512 that
+    /// Halo 3 keeps, so that `persistent particle`s, which never die, end
+    /// somewhere.
+    pub(crate) const BY_EMITTER: Self = Self { stepped: usize::MAX, card: usize::MAX, made: usize::MAX, emitter: 512 };
 
-/// What a tool's particle system postprocess fills a LOD with: out and its
-/// feather where they are nothing, and whether a feather left at nothing
-/// becomes 1.
-#[derive(Debug, Clone, Copy)]
+    /// Halo 3's and ODST's `c_particle::k_max_particles`. How many particles
+    /// their cards keep was not read: the tag's `particle max count` holds them.
+    const PROCESSOR: Self = Self { stepped: 512, emitter: usize::MAX, ..Self::BY_EMITTER };
+
+    /// 448 rows of 16 on the card (0x140B8A270, 0x140B88180), 2,048 on the
+    /// processor, at most 576 made a frame (0x140B8AC70).
+    const REACH: Self = Self { stepped: 2_048, card: 7_168, made: 576, emitter: usize::MAX };
+}
+
+/// What a game's `c_particle_system_definition::postprocess` fills a system's
+/// LOD with.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LodDefaults {
+    /// `LOD out distance` and its feather where they are nothing.
     pub far: f32,
     pub feather_out: f32,
+    /// A system `independent of camera mode` gets `LOD in distance` and its
+    /// feather from how fast it emits.
+    pub near_by_rate: bool,
+    /// A feather left at nothing becomes 1.
     pub unset_feather_is_one: bool,
 }
 
-/// Halo 2's (`h2_baked_lod`).
-pub const H2_LOD: LodDefaults = LodDefaults {
-    far: 30.0,
-    feather_out: 10.0,
-    unset_feather_is_one: false,
-};
+impl LodDefaults {
+    pub const HALO2: Self = Self { far: 30.0, feather_out: 10.0, near_by_rate: true, unset_feather_is_one: false };
 
-/// Halo 3's and ODST's ([`baked_lod`]).
-pub const GEN3_LOD: LodDefaults = LodDefaults {
-    far: 20.0,
-    feather_out: 5.0,
-    unset_feather_is_one: true,
-};
+    /// 20 and 5 in both MCC tools (Halo 3 0x1407E4A30, ODST 0x140828DE0); the
+    /// tag's "defaults to 30.0 / 10.0" is Halo 2's text, carried over.
+    pub const HALO3: Self = Self { far: 20.0, feather_out: 5.0, near_by_rate: true, unset_feather_is_one: true };
 
-/// A particle system postprocess' LOD: in, out, feather in and feather out,
-/// with `defaults` for what is nothing. Only what ignores the camera mode
-/// gets the near pair, and that from how fast it emits.
-pub fn baked_lod_with(
-    raw: [f32; 4],
-    any_camera: bool,
-    rates: impl Iterator<Item = f32>,
-    defaults: LodDefaults,
-) -> [f32; 4] {
-    let empty = |value: f32| value.abs() < 0.0001;
-    let [mut near, mut far, mut feather_in, mut feather_out] = raw;
-    if empty(far) {
-        far = defaults.far;
-    }
-    if empty(feather_out) {
-        feather_out = defaults.feather_out;
-    }
-    if any_camera {
-        let busy = ((rates.map(|rate| rate / 30.0).sum::<f32>() - 2.0) / 3.0).clamp(0.0, 1.0);
-        if empty(near) {
-            near = busy * -0.1;
+    /// ODST (atlas_tag_test 0x14067F1D0) keeps the feathers the gates use apart
+    /// from their inverses, which `LodScaling::ScaledDistance` works out when it
+    /// evaluates a fade.
+    pub const ODST: Self = Self { unset_feather_is_one: false, ..Self::HALO3 };
+
+    /// Reach tool's `postprocess_block_proc` (0x140AE3220): nothing more,
+    /// whatever the camera mode. The feathers stay as authored, nothing
+    /// included: `calc_lod_amount` (the 360's 0x82EE59C8) tests `in + feather
+    /// in` with the raw one, and only multiplies by the inverse it bakes.
+    pub const LATER: Self = Self { far: 20.0, feather_out: 5.0, near_by_rate: false, unset_feather_is_one: false };
+
+    /// In, out, feather in and feather out, with these for what is nothing.
+    /// `rates` are the most each emitter emits a second.
+    pub fn baked(&self, raw: [f32; 4], any_camera: bool, rates: impl Iterator<Item = f32>) -> [f32; 4] {
+        let empty = |value: f32| value.abs() < POSTPROCESS_EPSILON;
+        let [mut near, mut far, mut feather_in, mut feather_out] = raw;
+        if empty(far) {
+            far = self.far;
         }
-        if empty(feather_in) {
-            feather_in = (1.0 - busy) + busy * 3.0;
+        if empty(feather_out) {
+            feather_out = self.feather_out;
         }
-    }
-    if !defaults.unset_feather_is_one {
-        return [near, far, feather_in, feather_out];
-    }
-    // Its inverses, which a feather of nothing leaves at 1.
-    let feather = |value: f32| if empty(value) { 1.0 } else { value };
-    [near, far, feather(feather_in), feather(feather_out)]
-}
-
-/// `c_particle_system_definition::postprocess`' LOD ([`GEN3_LOD`]). Out and
-/// its feather default to 20 and 5 in both MCC tools (Halo 3 0x1407E4A30,
-/// ODST 0x140828DE0); the tag's "defaults to 30.0 / 10.0" is Halo 2's text,
-/// carried over.
-pub fn baked_lod(
-    raw: [f32; 4],
-    any_camera: bool,
-    rates: impl Iterator<Item = f32>,
-) -> [f32; 4] {
-    baked_lod_with(raw, any_camera, rates, GEN3_LOD)
-}
-
-/// ODST's `c_particle_system_definition::postprocess` (atlas_tag_test
-/// `0x14067F1D0`) keeps the feather deltas used for the LOD gates separate
-/// from their inverses. `LodScaling::ScaledDistance` calculates the inverses
-/// when it evaluates a fade.
-pub(super) fn odst_baked_lod(raw: [f32; 4], any_camera: bool, rates: impl Iterator<Item = f32>) -> [f32; 4] {
-    baked_lod_with(raw, any_camera, rates, LodDefaults { unset_feather_is_one: false, ..GEN3_LOD })
-}
-
-/// What Reach tool's postprocesses take as nothing.
-pub const POSTPROCESS_EPSILON: f32 = 0.0001;
-
-/// Reach tool's `c_particle_system_definition::postprocess_block_proc`
-/// (0x140AE3220): out and its feather default to 20 and 5, and nothing more,
-/// whatever the camera mode. The feathers stay as authored, nothing included:
-/// `calc_lod_amount` (the 360's 0x82EE59C8) tests `in + feather in` with the
-/// raw one, and only multiplies by the inverse it bakes.
-pub fn later_baked_lod(raw: [f32; 4]) -> [f32; 4] {
-    let [near, far, feather_in, feather_out] = raw;
-    let or = |value: f32, default: f32| {
-        if value.abs() < POSTPROCESS_EPSILON {
-            default
-        } else {
-            value
+        if any_camera && self.near_by_rate {
+            let busy = ((rates.map(|rate| rate / 30.0).sum::<f32>() - 2.0) / 3.0).clamp(0.0, 1.0);
+            if empty(near) {
+                near = busy * -0.1;
+            }
+            if empty(feather_in) {
+                feather_in = (1.0 - busy) + busy * 3.0;
+            }
         }
-    };
-    [near, or(far, 20.0), feather_in, or(feather_out, 5.0)]
-}
-
-/// `1 / near fade range`, as it comes out on the card. Reach's postprocess
-/// takes it of `max(range, ε)`, so a range of nothing fades over a hair.
-pub fn near_fade_range(clamped: bool, range: f32) -> f32 {
-    if clamped {
-        range.max(POSTPROCESS_EPSILON).recip()
-    } else {
-        range.recip()
+        if !self.unset_feather_is_one {
+            return [near, far, feather_in, feather_out];
+        }
+        // Its inverses, which a feather of nothing leaves at 1.
+        let feather = |value: f32| if empty(value) { 1.0 } else { value };
+        [near, far, feather(feather_in), feather(feather_out)]
     }
 }
 
-/// Where MCC's Reach particle clock comes round, in seconds.
-const LATER_GAME_TIME_WRAP: f32 = 7200.0;
-
-/// The `game time` state at `time` seconds in. Halo 3's is the clock's
-/// fraction of a second. Reach's particles read `g_render_time+0x18`
-/// (`s_render_time::update`, the 360's 0x827477A8, MCC sub_14084E170), the
-/// frames' seconds summed whole; MCC converts its counter as a signed int, so
-/// it runs to 7200 s and comes round from -7200 s.
-pub fn particle_game_time(later_clock: bool, time: f32) -> f32 {
-    if later_clock {
-        (time + LATER_GAME_TIME_WRAP).rem_euclid(2.0 * LATER_GAME_TIME_WRAP) - LATER_GAME_TIME_WRAP
-    } else {
-        time.rem_euclid(1.0)
-    }
+/// Whether one of `options` is set, options that some games or older layouts do
+/// not have.
+pub(crate) fn any_flag(holder: TagStruct<'_>, field: &str, options: &[&str]) -> bool {
+    holder.field(field).is_some_and(|field| options.iter().any(|option| field.flag(option).is_some_and(|flag| flag.is_set())))
 }
 
 /// `frame_advance`: what has landed stops once it is this slow.
@@ -355,7 +383,7 @@ pub enum ParticleController {
     Physics,
     Collider,
     Flock,
-    /// Halo 2's `wind` (`sub_53FF00`).
+    /// Halo 2's `wind` (`sub_53FF00`), and Reach's and Halo 4's.
     Wind,
 }
 
@@ -382,8 +410,7 @@ pub fn particle_update(
     any_attachments: bool,
     movement_flagged: impl Fn(&str) -> bool,
 ) -> (ParticleUpdate, bool) {
-    let plain_movement =
-        !(collides(&movement_flagged) || movement_flagged("swarm") || movement_flagged("wind"));
+    let plain_movement = !(collides(&movement_flagged) || movement_flagged("swarm") || movement_flagged("wind"));
     if system_flagged("force cpu updating") {
         (ParticleUpdate::Cpu, false)
     } else if system_flagged("force gpu updating") {
@@ -395,16 +422,14 @@ pub fn particle_update(
     }
 }
 
-/// The movements a Halo 3 or ODST emitter runs: tool's `postprocess_internal`
+/// The movements an emitter runs from Halo 3 on: tool's `postprocess_internal`
 /// keeps one for each kind its own flags name (adding any the tag lacks) and
-/// sorts them by `sub_140A846A0`'s table: physics, wind, swarm, collider. The
-/// preview has no wind.
+/// sorts them by `sub_140A846A0`'s table: physics, wind, swarm, collider
+/// (Reach's `compare_controllers` table, the 360's 0x852716F8, then
+/// turbulence). A wind runs only where the emitter read one.
 pub fn flagged_controllers(flagged: impl Fn(&str) -> bool) -> Vec<ParticleController> {
     [
         (flagged("physics"), ParticleController::Physics),
-        // Run only where the emitter read a wind (Reach, Halo 4: the
-        // 360's `compare_controllers` table 0x852716F8 orders physics,
-        // wind, swarm, collider, turbulence).
         (flagged("wind"), ParticleController::Wind),
         (flagged("swarm"), ParticleController::Flock),
         (collides(&flagged), ParticleController::Collider),
@@ -414,7 +439,8 @@ pub fn flagged_controllers(flagged: impl Fn(&str) -> bool) -> Vec<ParticleContro
     .collect()
 }
 
-/// The movement flags that each add a collider.
+/// The movement flags that each add a collider (Halo 2 and 3 call water
+/// `media`).
 const COLLIDE_WITH: [&str; 6] = [
     "collide with structure",
     "collide with media",
@@ -424,76 +450,44 @@ const COLLIDE_WITH: [&str; 6] = [
     "collide with bipeds",
 ];
 
-/// Whether any of [`COLLIDE_WITH`] is set (Halo 2 and 3 call water `media`).
 fn collides(flagged: impl Fn(&str) -> bool) -> bool {
     COLLIDE_WITH.iter().any(|flag| flagged(flag))
 }
 
-/// One parameter of a flagged movement kind as tool leaves it
+/// One parameter of a flagged movement kind as the postprocess leaves it
 /// (`sub_140A84700`): the emitter's own, else its template's and on up the
-/// template chain (`sub_140A848F0`), else a constant 1.
-pub fn movement_parameter(
-    reader: &TagLoader,
-    movement: TagStruct<'_>,
-    kind: &str,
-    id: i128,
-    seeds: &mut SeedAllocator,
-) -> Option<ParticleProperty> {
-    movement_parameter_or(reader, movement, kind, id, 1.0, seeds)
+/// template chain (`sub_140A848F0`), else a constant 1. Its random inputs have
+/// no seeds yet
+/// ([`allocate_seeds`](crate::effects::particles::seeds::allocate_seeds)).
+pub fn movement_parameter(tags: &Tags, movement: TagStruct<'_>, kind: &str, id: i64) -> Option<ParticleProperty> {
+    movement_parameter_or(tags, movement, kind, id, 1.0)
 }
 
-/// [`movement_parameter`], with the constant tool fills in where it differs.
-pub fn movement_parameter_or(
-    reader: &TagLoader,
-    movement: TagStruct<'_>,
-    kind: &str,
-    id: i128,
-    default: f32,
-    seeds: &mut SeedAllocator,
-) -> Option<ParticleProperty> {
-    chained_parameter(reader, movement, kind, id, seeds, MOST_TEMPLATES)
-        .or_else(|| ParticleProperty::fixed(default))
+/// [`movement_parameter`], with the constant the game fills in where it differs.
+pub fn movement_parameter_or(tags: &Tags, movement: TagStruct<'_>, kind: &str, id: i64, default: f32) -> Option<ParticleProperty> {
+    chained_parameter(tags, movement, kind, id, MOST_TEMPLATES).or_else(|| ParticleProperty::fixed(default))
 }
 
 /// How deep a template chain is followed, against one that names itself.
 const MOST_TEMPLATES: usize = 8;
 
-fn chained_parameter(
-    reader: &TagLoader,
-    holder: TagStruct<'_>,
-    kind: &str,
-    id: i128,
-    seeds: &mut SeedAllocator,
-    depth: usize,
-) -> Option<ParticleProperty> {
-    let of_kind = |entry: &TagStruct<'_>| entry.read_enum_option("type").as_deref() == Some(kind);
-    let entry = elements(holder, "movements").into_iter().find(of_kind);
-    let parameters = entry
-        .map(|entry| elements(entry, "parameters"))
-        .unwrap_or_default();
-    if let Some(found) = parameters
-        .into_iter()
-        .find(|parameter| parameter.read_int_any("parameter id") == Some(id))
-    {
-        return ParticleProperty::named(found, "property", seeds);
+fn chained_parameter(tags: &Tags, holder: TagStruct<'_>, kind: &str, id: i64, depth: usize) -> Option<ParticleProperty> {
+    let entry = holder.elements("movements").into_iter().find(|entry| entry.option("type") == kind);
+    let parameters = entry.map(|entry| entry.elements("parameters")).unwrap_or_default();
+    if let Some(found) = parameters.into_iter().find(|parameter| parameter.int_or("parameter id", -1) == id) {
+        return found.descend("property").and_then(ParticleProperty::unallocated);
     }
-    let path = holder
-        .read_tag_ref_path("template")
-        .filter(|path| !path.is_empty() && depth > 0)?;
-    let template = reader.load(&path, "particle_physics", *b"pmov").ok()?;
-    chained_parameter(reader, template.root(), kind, id, seeds, depth - 1)
+    let template = holder.reference("template").filter(|_| depth > 0)?;
+    let template = tags.noted(tags.tag(template))?;
+    chained_parameter(tags, template.root(), kind, id, depth - 1)
 }
 
 /// A particle's physical rotation at birth, in turns: random with `random
 /// starting rotation`, else Halo 4's three-quarter turn for `bitmap authored
 /// vertically` (`c_particle_definition::initialize_particle`, the 360's
-/// 0x82AFA548; `particles.md` §1.3). Halo 4's shaders never read that flag,
-/// so this is its only quarter turn; Halo 3 and Reach turn at the draw instead.
-pub fn starting_rotation(
-    random_rotation: bool,
-    quarter_turn: bool,
-    random: impl FnOnce() -> f32,
-) -> f32 {
+/// 0x82AFA548). Halo 4's shaders never read that flag, so this is its only
+/// quarter turn; Halo 3 and Reach turn at the draw instead.
+pub fn starting_rotation(random_rotation: bool, quarter_turn: bool, random: impl FnOnce() -> f32) -> f32 {
     if random_rotation {
         random()
     } else if quarter_turn {
@@ -508,9 +502,23 @@ pub fn starting_rotation(
 /// [`ParticleRules::only_facing_still_particles_move`].
 pub fn still_particles_move(rules: &ParticleRules, billboard: Billboard) -> bool {
     use Billboard::{ScreenParallel, ScreenPerpendicular, VelocityHorizontal};
-    !rules.only_facing_still_particles_move
-        || matches!(
-            billboard,
-            ScreenParallel | ScreenPerpendicular | VelocityHorizontal
-        )
+    !rules.only_facing_still_particles_move || matches!(billboard, ScreenParallel | ScreenPerpendicular | VelocityHorizontal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Four postprocesses, one function: what is nothing is filled in, and only
+    /// Halo 2's, Halo 3's and ODST's look at the rate.
+    #[test]
+    fn a_lod_of_nothing_takes_its_games_defaults() {
+        let baked = |defaults: LodDefaults, any| defaults.baked([0.0; 4], any, [150.0].into_iter());
+        assert_eq!(baked(LodDefaults::HALO2, false), [0.0, 30.0, 0.0, 10.0]);
+        assert_eq!(baked(LodDefaults::HALO3, false), [0.0, 20.0, 1.0, 5.0]);
+        assert_eq!(baked(LodDefaults::ODST, false), [0.0, 20.0, 0.0, 5.0]);
+        assert_eq!(baked(LodDefaults::HALO3, true), [-0.1, 20.0, 3.0, 5.0]);
+        assert_eq!(baked(LodDefaults::LATER, true), [0.0, 20.0, 0.0, 5.0]);
+        assert_eq!(LodDefaults::HALO3.baked([2.0, 9.0, 0.5, 0.25], true, std::iter::empty()), [2.0, 9.0, 0.5, 0.25]);
+    }
 }

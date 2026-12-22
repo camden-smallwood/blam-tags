@@ -1,11 +1,17 @@
-//! Tool's `sky_atm_parameters` postprocess (Ares `sky_atm/atmosphere.cpp`,
-//! `sky_atm_definitions.h`): the defaults and clamps tool applies to a `skya`
-//! tag, and the four β vectors it bakes into every atmosphere setting.
+//! The air of a level at a point: which of its settings count there and how
+//! much ([`setting_weights`], every game's), what fog that makes for a view
+//! ([`fog_view`]), and the light of the skies ([`sky_lights`]). The math of Halo
+//! 3's and ODST's `sky_atm_parameters` is here too (Ares
+//! `sky_atm/atmosphere.cpp`, `sky_atm_definitions.h`); Reach's and Halo 4's fog
+//! have files of their own.
+//!
+//! # The tag's load step
 //!
 //! Loose kit tags hold zero β vectors in every setting (158 of 158 in the
 //! Halo 3 kit); the game reads them as baked and has no code to compute
 //! them (the precompute is absent from `halo3.dll`). So a level drawn from
-//! loose tags has to run this first.
+//! loose tags has to run tool's postprocess first: defaults, clamps, and the
+//! four β vectors of every setting. [`LevelAtmosphere`] is the tag after it.
 //!
 //! Ported from Halo 3 MCC `tool.exe`:
 //! - `c_sky_atm_parameters_postprocess` `0x140A86270`
@@ -17,11 +23,36 @@
 //! `0x140AF0040`, precompute reached from it) is the same function: every
 //! constant, clamp and offset matches.
 
-use blam_tags::math::RealVector3d;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+
+use blam_tags::TagLoadError;
+use blam_tags::game::GameId;
+use blam_tags::math::{RealPoint3d, RealVector3d};
+use blam_tags_definitions::runtime::{TagReference, TagStructDecode};
 use blam_tags_definitions::sky_atm::sky_atm_definitions::{AtmosphereSettingBlock, OldSoloFogParameters};
 
+use super::atmosphere_fog_halo4::{Halo4ScreenFogConstants, halo4_screen_fog_constants};
+use super::atmosphere_fog_reach::{Dumpling, ScreenFogConstants, precalculate_runtime_constants, screen_fog_lut_constants};
 use super::atmosphere_tables::{K_N2_1_AMPLITUDES, K_SPECTRUM};
+use super::patchy_fog::tag_reference;
 use super::sky_math::SpectralCurve;
+use crate::game::game_rules::GameRules;
+use crate::geometry::geometry_sampling::{Sh9Light, render_model_default_lightprobe};
+use crate::geometry::lightprobe_definitions::Sh9Rgb;
+use crate::render::camera_fx_settings::parameter_flag;
+use crate::render::lighting_interface::ProbeLighting;
+use crate::render::render_quads::GlobalSortLayer;
+use crate::scenario::scenario_constants::BspIndex;
+use crate::scenario::scenario_level_assembly::BspAssembly;
+use crate::scenario::scenario_rules::SettingBlend;
+use crate::scenario::scenario_settings::MapType;
+use crate::scenario::scenario_zone_state::{Level, LoadedLevel};
+use crate::structures::cluster_partitions::structure_clusters_in_sphere;
+use crate::structures::structure_bsp_constants::ClusterReference;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+use crate::tag_files::{LoadedTag, Tags};
+use crate::visibility::visibility_collection::{Portal, PortalGraph};
 
 /// A `sky_atm_parameters` tag, decoded (the generated name follows the
 /// group's oldest struct).
@@ -143,7 +174,14 @@ pub const SCATTERING_SCALE_FACTOR: f32 = 1000.0;
 /// each gathered into a 101-point curve over 300–800 nm and sampled per
 /// channel. The `k_25_spectrum` curve tool also builds is never sampled
 /// (`V = 4 > 3.9`), so it is left out.
+///
+/// Every setting of every tag takes the same curves: they are made once.
 pub fn scattering_curves() -> ScatteringCurves {
+    static CURVES: OnceLock<ScatteringCurves> = OnceLock::new();
+    *CURVES.get_or_init(sample_scattering_curves)
+}
+
+fn sample_scattering_curves() -> ScatteringCurves {
     let k_curve = SpectralCurve::new(300.0, 800.0, &K_SPECTRUM);
     let n2_1_curve = SpectralCurve::new(300.0, 800.0, &K_N2_1_AMPLITUDES);
     let mie_size = 0.01f32.powf(1.0);
@@ -210,12 +248,6 @@ pub fn precompute_scattering_coefficients(s: &mut AtmosphereSetting) {
     s.beta_p_theta_prefix = Some(vector(beta_p_theta));
 }
 
-use crate::render::camera_fx_settings::parameter_flag;
-use crate::structures::cluster_partitions::structure_clusters_in_sphere;
-use crate::structures::structure_bsp_constants::ClusterReference;
-use crate::visibility::visibility_collection::{Portal, PortalGraph};
-use blam_tags::math::RealPoint3d;
-
 /// `log2(e)`, which the constants carry (`k_log2_e`).
 pub const LOG2_E: f32 = std::f32::consts::LOG2_E;
 
@@ -280,8 +312,8 @@ impl AtmosphereValues {
     }
 }
 
-/// A level's `sky_atm_parameters`, the root fields the weights read and
-/// every setting.
+/// A `sky_atm_parameters` tag after its load step, as far as the fog, the
+/// patchy fog and the weather read it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LevelAtmosphere {
     /// `Cluster search radius` (R).
@@ -292,17 +324,60 @@ pub struct LevelAtmosphere {
     pub falloff_power: f32,
     pub lock_effects_to_nearest_cluster: bool,
     pub settings: Vec<AtmosphereValues>,
+    /// Each setting's `Weather effect`: what falls around the camera.
+    pub weather_effects: Vec<Option<TagReference>>,
+    /// `Fog Bitmap`: the texture of the patchy fog's sheets.
+    pub fog_bitmap: Option<TagReference>,
+    pub texture_repeat_rate: f32,
+    pub distance_between_sheets: f32,
+    pub depth_fade_factor: f32,
+    pub transparent_sort_distance: f32,
+    /// `Transparent sort layer`, as stored.
+    pub sort_layer: GlobalSortLayer,
+}
+
+impl RuntimeTag for LevelAtmosphere {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, _params: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        let root = tag.root();
+        // A kit whose game is not known is read by Halo 3's names.
+        let (mut parameters, _) = SkyAtmParameters::decode_root(root, cx.game().unwrap_or(GameId::Halo3));
+        sky_atm_parameters_postprocess(&mut parameters);
+        Ok(LevelAtmosphere {
+            weather_effects: root.elements("atmosphere settings").iter().map(|setting| tag_reference(setting, "Weather effect")).collect(),
+            fog_bitmap: tag_reference(&root, "Fog Bitmap"),
+            sort_layer: root.option("Transparent sort layer").parse().unwrap_or_default(),
+            ..LevelAtmosphere::of(&parameters)
+        })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let names: usize = self.weather_effects.iter().chain([&self.fog_bitmap]).flatten().map(|reference| reference.path.capacity()).sum();
+        names + self.settings.capacity() * size_of::<AtmosphereValues>() + self.weather_effects.capacity() * size_of::<Option<TagReference>>()
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
 }
 
 impl LevelAtmosphere {
-    /// From a tag already through `sky_atm_parameters_postprocess`.
-    pub fn from_tag(skya: &SkyAtmParameters) -> Self {
+    /// The numbers of a tag already through [`sky_atm_parameters_postprocess`].
+    fn of(skya: &SkyAtmParameters) -> Self {
         Self {
             search_radius: skya.cluster_search_radius.unwrap_or(25.0),
             falloff_start: skya.max_fog_distance,
             falloff_power: skya.distance_falloff_power,
             lock_effects_to_nearest_cluster: skya.flags.as_ref().is_some_and(|f| parameter_flag(f, "Lock Effects To Nearest Cluster")),
             settings: skya.atmosphere_settings.iter().map(AtmosphereValues::from_setting).collect(),
+            texture_repeat_rate: skya.texture_repeat_rate,
+            distance_between_sheets: skya.distance_between_sheets,
+            depth_fade_factor: skya.depth_fade_factor,
+            transparent_sort_distance: skya.transparent_sort_distance,
+            ..Self::default()
         }
     }
 
@@ -408,11 +483,260 @@ pub fn cluster_distances(g: &PortalGraph, start: ClusterReference, p: [f32; 3], 
 /// The clusters `compute_cluster_weights` blends from `start` with the eye
 /// at `eye`, each with its distance.
 pub fn clusters_around(g: &PortalGraph, start: ClusterReference, eye: [f32; 3], search_radius: f32) -> Vec<(ClusterReference, f32)> {
-    let centre = RealPoint3d { x: eye[0], y: eye[1], z: eye[2] };
-    let clusters = structure_clusters_in_sphere(g, start, centre, (search_radius * 3.0).max(20.0), MAX_BLENDED_CLUSTERS);
+    let center = RealPoint3d { x: eye[0], y: eye[1], z: eye[2] };
+    let clusters = structure_clusters_in_sphere(g, start, center, (search_radius * 3.0).max(20.0), MAX_BLENDED_CLUSTERS);
     let distances = cluster_distances(g, start, eye, &clusters);
     clusters.into_iter().zip(distances).collect()
 }
+
+/// What [`clusters_around`] found for one eye.
+struct Walk {
+    portals: Weak<PortalGraph>,
+    start: ClusterReference,
+    eye: [u32; 3],
+    radius: u32,
+    found: Arc<[(ClusterReference, f32)]>,
+}
+
+/// As many eyes as may look at levels at a time.
+const KEPT_WALKS: usize = 8;
+
+/// [`clusters_around`], walked once for as long as the eye stands still.
+fn clusters_around_kept(portals: &Arc<PortalGraph>, start: ClusterReference, eye: [f32; 3], search_radius: f32) -> Arc<[(ClusterReference, f32)]> {
+    // Newest at the end.
+    static WALKS: Mutex<VecDeque<Walk>> = Mutex::new(VecDeque::new());
+    let walks = || WALKS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (at, radius) = (eye.map(f32::to_bits), search_radius.to_bits());
+    // A graph that is held weakly keeps its address to itself.
+    let is_this = |walk: &Walk| std::ptr::eq(walk.portals.as_ptr(), Arc::as_ptr(portals)) && walk.start == start && walk.eye == at && walk.radius == radius;
+    if let Some(walk) = walks().iter().find(|walk| is_this(walk)) {
+        return Arc::clone(&walk.found);
+    }
+    let found: Arc<[(ClusterReference, f32)]> = clusters_around(portals, start, eye, search_radius).into();
+    let mut walks = walks();
+    walks.retain(|walk| walk.portals.strong_count() > 0);
+    if walks.len() >= KEPT_WALKS {
+        walks.pop_front();
+    }
+    walks.push_back(Walk { portals: Arc::downgrade(portals), start, eye: at, radius, found: Arc::clone(&found) });
+    found
+}
+
+// ---------------------------------------------------------------- the weights
+
+/// How much each setting counts at a point: `(row, weight)`, for fog, camera
+/// effects and weather alike.
+///
+/// - `atmosphere`: Halo 3's and ODST's `atmosphere settings`, the others' rows
+///   of the fog palette. A row past the palette stays in the list: it gives no
+///   fog, but its weight thins the others'.
+/// - `camera_fx`: rows of the camera effects palette, `None` where the cluster
+///   names none (the scenario's and the globals' settings then decide).
+/// - `weather`: Halo 3's and ODST's `atmosphere settings` (their `Weather
+///   effect`), Halo CE's and Reach's rows of the weather palette. In Halo 2 the
+///   number is no share but a distance: how far the eye is from the plane of the
+///   nearest portal to a neighbor with this weather, −1 in the weather itself.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SettingWeights {
+    pub atmosphere: Vec<(u16, f32)>,
+    pub camera_fx: Vec<(Option<u16>, f32)>,
+    pub weather: Vec<(u16, f32)>,
+}
+
+/// The weights at `at`, in `cluster`, from one walk.
+///
+/// - Halo CE, Halo 2: the cluster's own entries. The picture eases to them over
+///   time.
+/// - Halo 3, ODST: the clusters around the point, by their distance through the
+///   portals (`compute_cluster_weights`, S `0x14068CEF0`). A multiplayer level
+///   whose palette has at most one entry takes the camera's cluster alone.
+///   Weather follows the same weights, or the camera's cluster alone where the
+///   tag has `Lock Effects To Nearest Cluster` (S `0x14068C8B0`).
+/// - Reach, Halo 4, Halo 2 Anniversary (S `0x140BDBD10`, `0x140C980C0`,
+///   `0x140C35A60`): the fog volumes the point is in, then the cluster's entry
+///   for what they leave of 1, then row 0, all divided by the total. Reach's rain
+///   has volumes of its own; Halo 4 draws none.
+pub fn setting_weights(level: &LoadedLevel, at: [f32; 3], cluster: Option<ClusterReference>) -> SettingWeights {
+    let scenario = &level.scenario;
+    let fog_of = |c: ClusterReference| cluster_entry(level, c, |bsp| &bsp.atmosphere);
+    let weather_of = |c: ClusterReference| cluster_entry(level, c, |bsp| &bsp.weather);
+    let camera_fx_of = |c: ClusterReference| cluster_entry(level, c, |bsp| &bsp.camera_fx);
+    let mut out = SettingWeights { camera_fx: cluster.map(|c| (camera_fx_of(c), 1.0)).into_iter().collect(), ..SettingWeights::default() };
+    match GameRules::of(Some(scenario.game)).scenario.settings {
+        SettingBlend::Cluster => {
+            let Some(start) = cluster else { return out };
+            out.atmosphere = fog_of(start).map(|row| (row, 1.0)).into_iter().collect();
+            out.weather = match scenario.game {
+                GameId::Halo2 => neighbor_weather(&level.portals, start, at, weather_of),
+                GameId::HaloCe
+                | GameId::Halo3
+                | GameId::Halo3Odst
+                | GameId::HaloReach
+                | GameId::Halo4
+                | GameId::Halo2Amp
+                | GameId::CampaignEvolved
+                | GameId::Halo5 => weather_of(start).map(|row| (row, 1.0)).into_iter().collect(),
+            };
+        }
+        SettingBlend::Portals => {
+            let Some(start) = cluster else { return out };
+            let Some(atmosphere) = level.assembly.halo3().and_then(|own| own.atmosphere.as_ref()) else { return out };
+            let one_fog = scenario.settings.map_type == MapType::Multiplayer && scenario.cluster_palettes.atmosphere.len() <= 1;
+            let setting = |c: ClusterReference| fog_of(c).map(usize::from);
+            let weights = if one_fog {
+                cluster_weights(atmosphere, &[(setting(start), 0.0)])
+            } else {
+                let around = clusters_around_kept(&level.portals, start, at, atmosphere.search_radius);
+                out.camera_fx = camera_fx_weights(atmosphere, around.iter().map(|&(c, distance)| (camera_fx_of(c), distance)));
+                let clusters: Vec<(Option<usize>, f32)> = around.iter().map(|&(c, distance)| (setting(c), distance)).collect();
+                cluster_weights(atmosphere, &clusters)
+            };
+            out.atmosphere = weights.iter().zip(0u16..).filter(|&(&weight, _)| weight > 0.0).map(|(&weight, row)| (row, weight)).collect();
+            out.weather = if atmosphere.lock_effects_to_nearest_cluster {
+                fog_of(start).map(|row| (row, 1.0)).into_iter().collect()
+            } else {
+                out.atmosphere.clone()
+            };
+        }
+        SettingBlend::Dumplings => {
+            let own_fog = cluster.map(fog_of);
+            if let Some(own) = level.assembly.reach() {
+                out.atmosphere = volume_weights(&own.atmosphere.dumplings, at, own_fog);
+                out.weather = rain_weights(&own.atmosphere.weather_dumplings, at, scenario.acoustics.rain.len());
+            } else if let Some(own) = level.assembly.halo4() {
+                out.atmosphere = volume_weights(&own.atmosphere.dumplings, at, own_fog);
+            }
+        }
+    }
+    out
+}
+
+/// Missing camera rows select the scenario/global settings and blend as a
+/// separate entry. Several portal paths can lead to clusters with one row.
+fn camera_fx_weights(atmosphere: &LevelAtmosphere, clusters: impl Iterator<Item = (Option<u16>, f32)>) -> Vec<(Option<u16>, f32)> {
+    let mut weights: Vec<(Option<u16>, f32)> = Vec::new();
+    let mut total = 0.0;
+    for (row, distance) in clusters {
+        let weight = single_cluster_weight(distance, atmosphere.falloff_start, atmosphere.falloff_power, atmosphere.search_radius);
+        if weight > 0.0 {
+            total += weight;
+            match weights.iter_mut().find(|(other, _)| *other == row) {
+                Some((_, sum)) => *sum += weight,
+                None => weights.push((row, weight)),
+            }
+        }
+    }
+    for (_, weight) in &mut weights {
+        *weight /= total;
+    }
+    weights
+}
+
+/// A cluster's entry in one of its BSP's finished lists.
+fn cluster_entry(level: &LoadedLevel, cluster: ClusterReference, list: impl Fn(&BspAssembly) -> &Vec<Option<u16>>) -> Option<u16> {
+    list(level.assembly.bsp(cluster.bsp)?).get(usize::from(cluster.cluster)).copied().flatten()
+}
+
+/// Adds `weight` to the row `index`, a negative one (`None`) being row 0. A
+/// weight that is not positive adds nothing. Whether the palette has the row is
+/// for the blend to see.
+pub(crate) fn add_weight(out: &mut Vec<(u16, f32)>, index: Option<u16>, weight: f32) {
+    if weight.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+        return;
+    }
+    let row = index.unwrap_or(0);
+    match out.iter_mut().find(|(known, _)| *known == row) {
+        Some((_, sum)) => *sum += weight,
+        None => out.push((row, weight)),
+    }
+}
+
+/// The rule of Reach on: each volume the point is in, by how far inside; while
+/// the total is below 1 the entry of the point's cluster (`own`; `None` in no
+/// cluster) takes what is left; what is left then goes to row 0.
+fn volume_weights(volumes: &[Dumpling], at: [f32; 3], own: Option<Option<u16>>) -> Vec<(u16, f32)> {
+    let mut out = Vec::new();
+    let mut total = 0.0f32;
+    for volume in volumes {
+        let inside = volume.contains(at);
+        if inside > 0.0 {
+            total += inside;
+            add_weight(&mut out, volume.entry, inside);
+        }
+    }
+    if let Some(entry) = own.filter(|_| total < 1.0) {
+        let rest = 1.0 - total;
+        total += rest;
+        add_weight(&mut out, entry, rest);
+    }
+    share_of_total(out, total)
+}
+
+/// Reach's rain: the weather volumes the point is in, by their own inner and
+/// outer values. A volume with no row of the palette is passed over; what is
+/// left below 1 goes to row 0. Without a palette it never rains.
+fn rain_weights(volumes: &[Dumpling], at: [f32; 3], palette: usize) -> Vec<(u16, f32)> {
+    if palette == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut total = 0.0f32;
+    for volume in volumes {
+        let inside = volume.contains(at);
+        let Some(row) = volume.entry.filter(|&row| inside > 0.0 && usize::from(row) < palette) else { continue };
+        let weight = volume.weather_weight(inside);
+        if weight > 0.0 {
+            total += weight;
+            add_weight(&mut out, Some(row), weight);
+        }
+    }
+    share_of_total(out, total)
+}
+
+/// Gives row 0 what `total` lacks of 1, and divides by the total.
+fn share_of_total(mut out: Vec<(u16, f32)>, mut total: f32) -> Vec<(u16, f32)> {
+    if total < 1.0 {
+        let rest = 1.0 - total;
+        total += rest;
+        add_weight(&mut out, None, rest);
+    }
+    let total = total.max(0.0001);
+    out.iter_mut().for_each(|(_, weight)| *weight /= total);
+    out
+}
+
+/// Halo 2's weather at `eye` in the cluster `camera` (`render_weather`, M
+/// `0x6ABA80`): its own, and each neighbor's by the distance to the plane of
+/// the nearest portal between them. Weather further off is out of sight.
+fn neighbor_weather(g: &PortalGraph, camera: ClusterReference, eye: [f32; 3], weather_of: impl Fn(ClusterReference) -> Option<u16>) -> Vec<(u16, f32)> {
+    let mut out: Vec<(u16, f32)> = weather_of(camera).map(|row| (row, -1.0)).into_iter().collect();
+    let Some(bsp) = g.bsp(camera.bsp) else { return out };
+    let Some(cluster) = bsp.clusters.get(usize::from(camera.cluster)) else { return out };
+    for portal in cluster.portals.iter().filter_map(|&index| bsp.portals.get(usize::from(index))) {
+        let across = if portal.back == camera.cluster { portal.front } else { portal.back };
+        let Some(row) = weather_of(ClusterReference { bsp: camera.bsp, cluster: across }) else { continue };
+        let n = &portal.plane;
+        let distance = (n.i * eye[0] + n.j * eye[1] + n.k * eye[2] - n.d).abs();
+        match out.iter_mut().find(|(known, _)| *known == row) {
+            Some((_, nearest)) => *nearest = nearest.min(distance),
+            None => out.push((row, distance)),
+        }
+    }
+    out
+}
+
+/// `weights` as one number for each of the tag's settings.
+pub(super) fn dense_weights(atmosphere: &LevelAtmosphere, weights: &SettingWeights) -> Vec<f32> {
+    let mut dense = vec![0.0; atmosphere.settings.len()];
+    for &(row, weight) in &weights.atmosphere {
+        if let Some(slot) = dense.get_mut(usize::from(row)) {
+            *slot += weight;
+        }
+    }
+    dense
+}
+
+// ---------------------------------------------------------------- the settings
 
 /// The sun a setting blends in: `(intensity rgb, direction toward the sun)`.
 pub fn sun_parameters(setting: &AtmosphereValues, sky_sun: Option<([f32; 3], [f32; 3])>) -> ([f32; 3], [f32; 3]) {
@@ -534,7 +858,7 @@ pub fn atmosphere_constants(p: &WeightedAtmosphere) -> AtmosphereConstants {
 }
 
 /// One setting alone at weight 1: a render method's `use custom setting`
-/// (`set_atmosphere_constants_by_index`, D.3.4); past the block, disabled.
+/// (`set_atmosphere_constants_by_index`); past the block, disabled.
 pub fn custom_constants(atmosphere: &LevelAtmosphere, index: i32, sky_sun: Option<([f32; 3], [f32; 3])>) -> AtmosphereConstants {
     let Some(index) = usize::try_from(index).ok().filter(|i| *i < atmosphere.settings.len()) else {
         return DISABLED;
@@ -587,153 +911,72 @@ pub fn compute_scattering(c: &AtmosphereConstants, eye: [f32; 3], point: [f32; 3
     (extinction, inscatter)
 }
 
-#[cfg(any(test, feature = "test-support"))]
-use std::collections::HashMap;
+// ---------------------------------------------------------------- the view
 
-#[cfg(any(test, feature = "test-support"))]
-use crate::objects::object_placement::ObjectType;
-#[cfg(any(test, feature = "test-support"))]
-use crate::scenario::scenario_constants::BspMask;
-use crate::scenario::scenario_zone_state::Level;
-use blam_tags_definitions::runtime::TagReference;
-use crate::tag_files::BackendTags;
-use blam_tags::TagStruct;
-#[cfg(any(test, feature = "test-support"))]
-use blam_tags::math::RealEulerAngles3d;
-
-/// A tag reference field as a [`TagReference`] (the group's name from its tag).
-fn tag_ref(s: &TagStruct<'_>, name: &str) -> Option<TagReference> {
-    let (group, path) = s.read_tag_ref_with_group(name)?;
-    if path.is_empty() {
-        return None;
-    }
-    Some(TagReference { group: Some(group), path })
-}
-
-// ---------------------------------------------------------------- effect scenery
-
-/// What an attachment of an effect scenery starts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg(any(test, feature = "test-support"))]
-pub enum AttachmentKind {
-    Effect,
-    Light,
-    LensFlare,
-    LoopingSound,
-    Other,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl AttachmentKind {
-    #[cfg(any(test, feature = "test-support"))]
-    fn of(group: Option<u32>) -> Self {
-        match &group.map(u32::to_be_bytes).unwrap_or_default() {
-            b"effe" => Self::Effect,
-            b"ligh" => Self::Light,
-            b"lens" => Self::LensFlare,
-            b"lsnd" => Self::LoopingSound,
-            _ => Self::Other,
-        }
-    }
-}
-
-/// One attachment an effect scenery object starts at load.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg(any(test, feature = "test-support"))]
-pub struct SceneryAttachment {
-    /// The object's index in `Level::objects`.
-    pub object: u32,
-    pub kind: AttachmentKind,
-    pub tag: TagReference,
-    /// The marker it is attached at (empty: the object's origin).
-    pub marker: String,
-    /// The object's placement.
-    pub position: [f32; 3],
-    pub rotation: RealEulerAngles3d,
-    pub scale: f32,
-}
-
-/// Effect scenery's attachments, and what could not be read.
+/// The fog at a camera, for every game that fogs by atmosphere settings; empty
+/// for Halo CE and Halo 2, whose fog has its own records.
 #[derive(Debug, Clone, Default)]
-#[cfg(any(test, feature = "test-support"))]
-pub struct EffectScenery {
-    pub attachments: Vec<SceneryAttachment>,
-    pub warnings: Vec<String>,
+pub struct FogView {
+    /// Halo 3 and ODST: `v_atmosphere_constant_0..5` and `_extra`. Reach, Halo
+    /// 4 and Halo 2 Anniversary: the seven rows the screen fog and the
+    /// materials read, four that place a point in the table and three for the
+    /// fog light.
+    pub constants: AtmosphereConstants,
+    /// Reach: the table and its type.
+    pub screen: Option<ScreenFogConstants>,
+    /// Halo 4 and Halo 2 Anniversary.
+    pub halo4: Option<Halo4ScreenFogConstants>,
+    /// Whether there is any fog.
+    pub enabled: bool,
+    pub distance_bias: f32,
+    /// `(direction to the sun, color)` of the camera's BSP.
+    pub sun: Option<([f32; 3], [f32; 3])>,
 }
 
-#[cfg(any(test, feature = "test-support"))]
-impl EffectScenery {
-    /// How many attachments of `kind`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn count(&self, kind: AttachmentKind) -> usize {
-        self.attachments.iter().filter(|a| a.kind == kind).count()
+/// The fog of a view with these `weights`, the camera at `camera` in `bsp`.
+pub fn fog_view(level: &LoadedLevel, weights: &SettingWeights, camera: [f32; 3], bsp: Option<BspIndex>) -> FogView {
+    let sun = bsp.and_then(|bsp| level.assembly.bsp(bsp)).and_then(|bsp| bsp.sun);
+    let [_, _, height] = camera;
+    if let Some(own) = level.assembly.halo3() {
+        let Some(atmosphere) = own.atmosphere.as_ref() else {
+            return FogView { constants: DISABLED, sun, ..FogView::default() };
+        };
+        let blend = accumulate(atmosphere, &dense_weights(atmosphere, weights), sun.map(|(toward, color)| (color, toward)));
+        return FogView { constants: atmosphere_constants(&blend), enabled: blend.enabled, distance_bias: blend.distance_bias, sun, ..FogView::default() };
     }
-}
-
-/// An object definition's `attachments[]`: kind, tag and marker.
-#[cfg(any(test, feature = "test-support"))]
-pub fn object_attachments(root: &TagStruct<'_>) -> Vec<(AttachmentKind, TagReference, String)> {
-    let Some(block) = root.field("attachments").and_then(|f| f.as_block()) else {
-        return Vec::new();
-    };
-    block
-        .iter()
-        .filter_map(|a| {
-            let tag = tag_ref(&a, "type")?;
-            let marker = a.read_string_id("marker").unwrap_or_default();
-            Some((AttachmentKind::of(tag.group), tag, marker))
-        })
-        .collect()
-}
-
-/// The attachments every created effect scenery object starts (each
-/// definition read once).
-#[cfg(any(test, feature = "test-support"))]
-pub fn effect_scenery(level: &Level, p: &BackendTags) -> EffectScenery {
-    let mut out = EffectScenery::default();
-    let mut definitions: HashMap<String, Vec<(AttachmentKind, TagReference, String)>> = HashMap::new();
-    for (index, object) in level.objects.iter().enumerate() {
-        let Some(placement) = level.scenario.placements.get(object.placement as usize) else { continue };
-        if placement.kind != ObjectType::EffectScenery {
-            continue;
-        }
-        let Some(definition) = &placement.definition else { continue };
-        let key = definition.path.to_ascii_lowercase();
-        if !definitions.contains_key(&key) {
-            let attachments = match p.read_reference(definition) {
-                // The block is the object struct's (`scenery → object`), not the root's.
-                Ok(tag) => crate::geometry::geometry_sampling::object_struct(tag.root(), 0).map(|object| object_attachments(&object)).unwrap_or_default(),
-                Err(error) => {
-                    out.warnings.push(format!("effect scenery {}: {error:?}", definition.path));
-                    Vec::new()
-                }
-            };
-            definitions.insert(key.clone(), attachments);
-        }
-        for (kind, tag, marker) in &definitions[&key] {
-            out.attachments.push(SceneryAttachment {
-                object: index as u32,
-                kind: *kind,
-                tag: tag.clone(),
-                marker: marker.clone(),
-                position: [placement.position.x, placement.position.y, placement.position.z],
-                rotation: placement.rotation,
-                scale: placement.scale_or_one(),
-            });
-        }
+    if let Some(own) = level.assembly.reach() {
+        let Some(blend) = own.atmosphere.blend(&weights.atmosphere) else {
+            return FogView { sun, ..FogView::default() };
+        };
+        let screen = precalculate_runtime_constants(&blend);
+        let enabled = screen.fog_type != 0;
+        let constants = if enabled {
+            let [distances, heights, slopes, offsets] = screen_fog_lut_constants(&blend, height);
+            let [_, _, _, _, direction, color, falloff] = screen.vectors;
+            [distances, heights, slopes, offsets, direction, color, falloff]
+        } else {
+            AtmosphereConstants::default()
+        };
+        return FogView { constants, screen: Some(screen), enabled, distance_bias: blend.distance_bias, sun, ..FogView::default() };
     }
-    out
+    if let Some(own) = level.assembly.halo4() {
+        let blend = own.atmosphere.blend(&weights.atmosphere, height, sun.map(|(toward, color)| (toward.map(|c| -c), color)));
+        let screen = halo4_screen_fog_constants(&blend, height);
+        let [distances, heights, slopes, offsets] = screen.lut;
+        let [direction, color, falloff] = screen.fog_light.unwrap_or_default();
+        return FogView {
+            constants: [distances, heights, slopes, offsets, direction, color, falloff],
+            enabled: screen.fog_type >= 0,
+            halo4: Some(screen),
+            distance_bias: blend.distance_bias,
+            sun,
+            ..FogView::default()
+        };
+    }
+    FogView { sun, ..FogView::default() }
 }
 
 // ---------------------------------------------------------------- weather
-
-/// Each `atmosphere settings` element's `Weather effect`, by setting index.
-pub fn skya_weather_effects(skya: &TagStruct<'_>) -> Vec<Option<TagReference>> {
-    skya.field("atmosphere settings")
-        .and_then(|f| f.as_block())
-        .map(|b| b.iter().map(|s| tag_ref(&s, "Weather effect")).collect())
-        .unwrap_or_default()
-}
 
 /// One weather effect: started at the camera for an active setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -742,10 +985,9 @@ pub struct WeatherEffect {
     pub effect: TagReference,
 }
 
-/// The weather `change_pvs` creates: for the active clusters' settings
-/// (`active`, each cluster's setting where it has one, E-H's
-/// `atmosphere_settings`), one effect per distinct setting that has one, in
-/// the order first met.
+/// The weather `change_pvs` creates for the `active` settings (each cluster's,
+/// where it has one): one effect per distinct setting that has one, in the
+/// order first met.
 pub fn weather_effects(effects: &[Option<TagReference>], active: impl IntoIterator<Item = Option<u16>>) -> Vec<WeatherEffect> {
     let mut out: Vec<WeatherEffect> = Vec::new();
     for setting in active.into_iter().flatten() {
@@ -759,191 +1001,19 @@ pub fn weather_effects(effects: &[Option<TagReference>], active: impl IntoIterat
     out
 }
 
-// ---------------------------------------------------------------- flocks
+// ---------------------------------------------------------------- attachments
 
-/// A flock source (`flock_source_block`).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-#[cfg(any(test, feature = "test-support"))]
-pub struct FlockSource {
-    pub position: [f32; 3],
-    /// `starting yaw, pitch`, degrees.
-    pub yaw_pitch: [f32; 2],
-    pub radius: f32,
-    pub weight: f32,
+/// What a thing the level itself attaches starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttachmentKind {
+    Effect,
+    Light,
+    LensFlare,
+    LoopingSound,
+    Other,
 }
 
-/// A scenario `flocks[]` element, by field name.
-#[derive(Debug, Clone, Default, PartialEq)]
-#[cfg(any(test, feature = "test-support"))]
-pub struct Flock {
-    pub name: String,
-    /// The scenario BSP it belongs to.
-    pub bsp: Option<u16>,
-    pub not_initially_created: bool,
-    pub one_creature_per_source: bool,
-    pub sources: Vec<FlockSource>,
-    /// `creature palette[boid creature]`.
-    pub creature: Option<TagReference>,
-    pub boid_count: (i16, i16),
-    pub scale: (f32, f32),
-}
-
-/// The scenario's flocks.
-#[cfg(any(test, feature = "test-support"))]
-pub fn flocks_read(scenario: &TagStruct<'_>) -> Vec<Flock> {
-    let creatures: Vec<Option<TagReference>> = scenario
-        .field("creature palette")
-        .and_then(|f| f.as_block())
-        .map(|b| b.iter().map(|e| tag_ref(&e, "name")).collect())
-        .unwrap_or_default();
-    let Some(block) = scenario.field("flocks").and_then(|f| f.as_block()) else {
-        return Vec::new();
-    };
-    block
-        .iter()
-        .map(|f| {
-            let flags: Vec<String> = f.read_flag_names("flags").unwrap_or_default().into_iter().map(|(_, n)| n).collect();
-            let has = |name: &str| flags.iter().any(|n| n == name);
-            let sources = f
-                .field("sources")
-                .and_then(|s| s.as_block())
-                .map(|b| {
-                    b.iter()
-                        .map(|s| {
-                            let p = s.read_vec3("position");
-                            let angles = s.read_euler2d("starting yaw, pitch");
-                            FlockSource {
-                                position: [p.i, p.j, p.k],
-                                yaw_pitch: [angles.yaw, angles.pitch],
-                                radius: s.read_real("radius").unwrap_or(0.0),
-                                weight: s.read_real("weight").unwrap_or(0.0),
-                            }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let creature = usize::try_from(f.read_block_index("boid creature")).ok().and_then(|i| creatures.get(i).cloned().flatten());
-            let bsp = u16::try_from(f.read_block_index("bsp")).ok();
-            let count = f.read_short_bounds("boid count");
-            let scale = f.read_real_bounds("scale");
-            Flock {
-                name: f.read_string_id("flock name").unwrap_or_default(),
-                bsp,
-                not_initially_created: has("not initially created"),
-                one_creature_per_source: has("one creature per source"),
-                sources,
-                creature,
-                boid_count: (count.lower, count.upper),
-                scale: (scale.lower, scale.upper),
-            }
-        })
-        .collect()
-}
-
-/// A boid to place (as a creature object, B-7's path).
-#[derive(Debug, Clone, PartialEq)]
-#[cfg(any(test, feature = "test-support"))]
-pub struct BoidSpawn {
-    /// Its flock's index in the scenario's `flocks`.
-    pub flock: usize,
-    pub creature: TagReference,
-    pub position: [f32; 3],
-    /// Radians.
-    pub yaw: f32,
-    pub pitch: f32,
-    pub scale: f32,
-}
-
-/// xorshift64*: the flocks' generator.
-#[derive(Debug, Clone)]
-pub struct FlockRandom(u64);
-
-impl FlockRandom {
-    pub fn new(seed: u64) -> Self {
-        // SplitMix the seed so neighbouring seeds start apart; never zero.
-        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        Self((z ^ (z >> 31)) | 1)
-    }
-
-    /// Uniform in `[0, 1)`.
-    pub fn unit(&mut self) -> f32 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        let bits = self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40;
-        bits as f32 / (1u64 << 24) as f32
-    }
-
-    /// Uniform in `[lo, hi]` (either order).
-    pub fn between(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (hi - lo) * self.unit()
-    }
-}
-
-/// The settled boids of every flock created on `active` BSPs (module doc),
-/// seeded by `seed` and the flock's index.
-#[cfg(any(test, feature = "test-support"))]
-pub fn flock_boids(flocks: &[Flock], active: BspMask, seed: u64) -> Vec<BoidSpawn> {
-    let mut out = Vec::new();
-    for (index, flock) in flocks.iter().enumerate() {
-        let (Some(creature), Some(bsp)) = (&flock.creature, flock.bsp) else { continue };
-        let Ok(bsp) = u8::try_from(bsp) else { continue };
-        if flock.not_initially_created || !active.contains(bsp) || flock.sources.is_empty() {
-            continue;
-        }
-        let total: f32 = flock.sources.iter().map(|s| s.weight.max(0.0)).sum();
-        let count = if flock.one_creature_per_source {
-            flock.sources.len()
-        } else {
-            usize::try_from(flock.boid_count.1.max(flock.boid_count.0)).unwrap_or(0)
-        };
-        let mut random = FlockRandom::new(seed ^ (index as u64).wrapping_mul(0x0100_0000_01B3));
-        for boid in 0..count {
-            let source = if flock.one_creature_per_source {
-                &flock.sources[boid]
-            } else if total > 0.0 {
-                let mut pick = random.unit() * total;
-                flock.sources.iter().find(|s| {
-                    pick -= s.weight.max(0.0);
-                    pick < 0.0
-                }).unwrap_or(&flock.sources[flock.sources.len() - 1])
-            } else {
-                &flock.sources[(random.unit() * flock.sources.len() as f32) as usize % flock.sources.len()]
-            };
-            // A point inside the source's sphere: a direction and a cube-root radius.
-            let z = random.between(-1.0, 1.0);
-            let angle = random.unit() * std::f32::consts::TAU;
-            let r = source.radius.max(0.0) * random.unit().cbrt();
-            let planar = (1.0 - z * z).max(0.0).sqrt();
-            let position = [
-                source.position[0] + r * planar * angle.cos(),
-                source.position[1] + r * planar * angle.sin(),
-                source.position[2] + r * z,
-            ];
-            let (lo, hi) = flock.scale;
-            let scale = if lo <= 0.0 && hi <= 0.0 { 1.0 } else { random.between(lo, hi.max(lo)) };
-            out.push(BoidSpawn {
-                flock: index,
-                creature: creature.clone(),
-                position,
-                yaw: source.yaw_pitch[0].to_radians(),
-                pitch: source.yaw_pitch[1].to_radians(),
-                scale,
-            });
-        }
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------
-// A scenario sky's light: the parts' default lighting and the sun
-// (`get_sun_constants_from_sky`, Ares `atmosphere.cpp:353`)
-
-use crate::geometry::geometry_sampling::{Sh9Light, render_model_default_lightprobe, render_model_of};
-use crate::geometry::lightprobe_definitions::Sh9Rgb;
-use crate::render::lighting_interface::ProbeLighting;
+// ---------------------------------------------------------------- the skies
 
 /// What a scenario sky lights the level with.
 #[derive(Debug, Clone, Default)]
@@ -951,7 +1021,7 @@ pub struct SkyLight {
     /// The render model's default lightprobe.
     pub probe: Option<Sh9Rgb>,
     /// `(intensity, direction toward the sun)` from the last `sky lights`
-    /// element.
+    /// element (`get_sun_constants_from_sky`, Ares `atmosphere.cpp:353`).
     pub sun: Option<([f32; 3], [f32; 3])>,
 }
 
@@ -966,32 +1036,38 @@ impl SkyLight {
     }
 }
 
-/// Every scenario sky's light, read through `provider` (the sky scenery,
-/// its model, its render model); a sky that will not read lights nothing
-/// and leaves a warning.
-pub fn sky_lights(level: &Level, provider: &BackendTags, warnings: &mut Vec<String>) -> Vec<SkyLight> {
-    level
-        .scenario
-        .skies
-        .iter()
-        .map(|sky| {
-            let Some(render_model) = sky.sky.as_ref().and_then(|s| render_model_of(provider, s, warnings)) else {
-                return SkyLight::default();
-            };
-            let root = render_model.root();
-            let sun = root.field("sky lights").and_then(|f| f.as_block()).and_then(|b| b.element(b.len().checked_sub(1)?)).map(|l| {
-                let d = l.read_vec3("direction");
-                let i = l.read_vec3("intensity");
-                let k = l.read_real("solid angle").unwrap_or(0.0) * 0.2;
-                ([i.i * k, i.j * k, i.k * k], [d.i, d.j, d.k])
-            });
-            SkyLight { probe: render_model_default_lightprobe(&root), sun }
-        })
-        .collect()
+/// Every scenario sky's light, from its scenery's render model. A sky that will
+/// not read lights nothing and leaves a warning.
+pub fn sky_lights(level: &Level, tags: &Tags, warnings: &mut Vec<String>) -> Vec<SkyLight> {
+    let mut light = |scenery: &TagReference| {
+        let render_model = match sky_render_model(tags, scenery) {
+            Ok(render_model) => render_model,
+            Err(TagLoadError::NoReference | TagLoadError::Cancelled) => return None,
+            Err(error) => {
+                warnings.push(format!("sky {}: {error}", scenery.path));
+                return None;
+            }
+        };
+        let root = render_model.root();
+        let sun = root.elements("sky lights").last().map(|light| {
+            let (direction, intensity) = (light.read_vec3("direction"), light.read_vec3("intensity"));
+            let k = light.real("solid angle") * 0.2;
+            ([intensity.i * k, intensity.j * k, intensity.k * k], [direction.i, direction.j, direction.k])
+        });
+        Some(SkyLight { probe: render_model_default_lightprobe(&root), sun })
+    };
+    level.scenario.skies.iter().map(|sky| sky.sky.as_ref().and_then(&mut light).unwrap_or_default()).collect()
+}
+
+fn sky_render_model(tags: &Tags, scenery: &TagReference) -> Result<LoadedTag, TagLoadError> {
+    let scenery = tags.tag(scenery)?;
+    let object = scenery.root().holder_of("model").ok_or(TagLoadError::NoReference)?;
+    let model = tags.tag(object.reference("model").ok_or(TagLoadError::NoReference)?)?;
+    tags.tag(model.root().reference("render model").ok_or(TagLoadError::NoReference)?)
 }
 
 /// The sun the atmosphere uses with the camera in `camera_bsp`: the BSP's
-/// `default sky`'s (D.3.2), `None` where it has none (the caller's white
+/// `default sky`'s, `None` where it has none (the caller's white
 /// straight down).
 pub fn camera_bsp_sun(level: &Level, skies: &[SkyLight], camera_bsp: Option<u8>) -> Option<([f32; 3], [f32; 3])> {
     let bsp = level.scenario.bsps.get(usize::from(camera_bsp?))?;
@@ -1003,7 +1079,7 @@ mod tests {
     use super::*;
 
     /// The reference numbers of a double-precision Python port of the Ares
-    /// function (multipliers 1, no desaturation; research 1-h3 D.3.1). An
+    /// function (multipliers 1, no desaturation). An
     /// `f32` port agrees to a few parts in 10⁵.
     #[test]
     fn curves_match_the_reference_port() {
@@ -1038,8 +1114,8 @@ mod tests_scattering {
 
     use super::*;
 
-    /// Jungle's `light_haze` override sun, heading 240 and pitch 58
-    /// (D.3.2): the direction D.3.3's table prints for jungle[2].
+    /// Jungle's `light_haze` override sun, heading 240 and pitch 58: the
+    /// direction the game's constants hold there.
     #[test]
     fn the_override_sun_points_by_pitch_from_up_and_heading() {
         let s = AtmosphereValues { override_sun: true, pitch: 58.0, heading: 240.0, color: [1.0; 3], intensity: 1.0, ..Default::default() };
@@ -1081,7 +1157,7 @@ mod tests_scattering {
 
     /// The seven constants follow `set_constant`'s table: β × log2(e),
     /// `g + 1`, `(1 − g²) × β_p angular`, `2g` in the extra; guardian's
-    /// layout of values (D.3.3: c2.w 1.75, c3.w −10, c4.w 25, c5.w 100,
+    /// layout of values (c2.w 1.75, c3.w −10, c4.w 25, c5.w 100,
     /// extra 1.5).
     #[test]
     fn the_constants_follow_set_constant() {
@@ -1107,9 +1183,7 @@ mod tests_scattering {
         assert_eq!(custom_constants(&level, -1, None), DISABLED);
     }
 
-    /// The weights: full inside F, falling as a power to 0 at R; a cluster
-    /// without a setting dilutes the rest.
-    /// A portal in the plane x = 0, centred at the origin, radius 2,
+    /// A portal in the plane x = 0, centered at the origin, radius 2,
     /// between clusters 0 and 1 of BSP 0; cluster 2 has no portal.
     fn two_rooms() -> PortalGraph {
         use crate::visibility::visibility_collection::{BspPortals, ClusterPortals, PortalFlags};
@@ -1131,10 +1205,10 @@ mod tests_scattering {
     }
 
     /// `structure_distance_to_portal`: across the plane inside the disc,
-    /// to the rim outside it; the camera's cluster is 0 away, a neighbour
+    /// to the rim outside it; the camera's cluster is 0 away, a neighbor
     /// its portal's distance, a cluster with no portal unreachable
     /// (`f32::MAX`). Gathered through the portal the sphere reaches, the
-    /// blend then weighs the neighbour by its distance.
+    /// blend then weighs the neighbor by its distance.
     #[test]
     fn clusters_around_the_eye_are_measured_to_their_portals() {
         let g = two_rooms();
@@ -1158,6 +1232,33 @@ mod tests_scattering {
         assert!((w[0] - 1.0 / (1.0 + 22.0 / 25.0)).abs() < 1e-5 && w[1] > 0.4, "{w:?}");
     }
 
+    /// Halo 2's weather: the camera's own at −1, a neighbor's at the distance
+    /// to the portal's plane, the nearer of two that share a row.
+    #[test]
+    fn weather_next_door_counts_by_the_portal_plane() {
+        let g = two_rooms();
+        let camera = ClusterReference { bsp: 0, cluster: 0 };
+        let eye = [-3.0, 9.0, 0.0];
+        assert_eq!(neighbor_weather(&g, camera, eye, |c| Some(c.cluster + 4)), vec![(4, -1.0), (5, 3.0)]);
+        assert_eq!(neighbor_weather(&g, camera, eye, |_| Some(4)), vec![(4, -1.0)]);
+        assert!(neighbor_weather(&g, camera, eye, |_| None).is_empty());
+    }
+
+    /// The walk is kept while the eye and its cluster stay, and no longer than
+    /// its graph.
+    #[test]
+    fn a_still_eye_walks_the_portals_once() {
+        let (g, other) = (Arc::new(two_rooms()), Arc::new(two_rooms()));
+        let start = ClusterReference { bsp: 0, cluster: 0 };
+        let walk = |g: &Arc<PortalGraph>, x: f32| clusters_around_kept(g, start, [x, 0.0, 0.0], 25.0);
+        let first = walk(&g, -3.0);
+        assert!(Arc::ptr_eq(&first, &walk(&g, -3.0)));
+        assert!(!Arc::ptr_eq(&first, &walk(&g, -4.0)));
+        assert!(!Arc::ptr_eq(&first, &walk(&other, -3.0)));
+    }
+
+    /// The weights: full inside F, falling as a power to 0 at R; a cluster
+    /// without a setting dilutes the rest.
     #[test]
     fn cluster_weights_fall_off_and_dilute() {
         assert_eq!(single_cluster_weight(3.0, 5.0, 2.0, 25.0), 1.0);
@@ -1197,6 +1298,56 @@ mod tests_scattering {
 }
 
 #[cfg(test)]
+mod tests_volumes {
+
+    use super::*;
+    use crate::sky_atm::atmosphere_fog_reach::dumpling_postprocess;
+
+    /// Full within 1 of the origin, nothing past 3.
+    fn volume(entry: Option<u16>) -> Dumpling {
+        let square = |r: f32| [(-r, -r), (r, -r), (r, r), (-r, r)].map(|(x, y)| RealPoint3d { x, y, z: 0.0 }).to_vec();
+        let mut volume = Dumpling { inner: square(1.0), outer: square(3.0), height: 10.0, sink: 1.0, inner_value: 0.8, outer_value: 0.4, entry, ..Dumpling::default() };
+        dumpling_postprocess(&mut volume);
+        volume
+    }
+
+    const HALFWAY: [f32; 3] = [2.0, 0.0, 0.0];
+    const AWAY: [f32; 3] = [50.0, 0.0, 0.0];
+
+    #[test]
+    fn portal_camera_effects_blend_with_the_default_row() {
+        let atmosphere = LevelAtmosphere { falloff_start: 0.0, falloff_power: 1.0, search_radius: 8.0, ..LevelAtmosphere::default() };
+        let clusters = [(Some(2), 0.0), (None, 4.0), (Some(2), 4.0), (Some(3), 8.0)];
+        assert_eq!(camera_fx_weights(&atmosphere, clusters.into_iter()), [(Some(2), 0.75), (None, 0.25)]);
+    }
+
+    /// Volumes first, the cluster takes the rest, and row 0 only what is left
+    /// without a cluster; a negative index is row 0 in each step, a row past the
+    /// palette keeps its share.
+    #[test]
+    fn the_cluster_takes_what_the_volumes_leave() {
+        assert_eq!(volume_weights(&[volume(Some(2))], HALFWAY, Some(Some(1))), vec![(2, 0.5), (1, 0.5)]);
+        assert_eq!(volume_weights(&[volume(Some(2))], [0.0; 3], Some(Some(1))), vec![(2, 1.0)]);
+        assert_eq!(volume_weights(&[volume(Some(2))], HALFWAY, None), vec![(2, 0.5), (0, 0.5)]);
+        assert_eq!(volume_weights(&[volume(None)], HALFWAY, Some(Some(900))), vec![(0, 0.5), (900, 0.5)]);
+        assert_eq!(volume_weights(&[volume(Some(2))], AWAY, Some(None)), vec![(0, 1.0)]);
+        // Two volumes at once: more than 1 together, divided at the end.
+        assert_eq!(volume_weights(&[volume(Some(2)), volume(Some(3))], [0.0; 3], Some(Some(1))), vec![(2, 0.5), (3, 0.5)]);
+    }
+
+    #[test]
+    fn rain_has_its_own_values_and_needs_a_palette() {
+        let close = |got: Vec<(u16, f32)>, want: &[(u16, f32)]| {
+            assert!(got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && (g.1 - w.1).abs() < 1e-6), "{got:?} vs {want:?}");
+        };
+        close(rain_weights(&[volume(Some(1))], [0.0; 3], 2), &[(1, 0.8), (0, 0.2)]);
+        close(rain_weights(&[volume(Some(1))], HALFWAY, 2), &[(1, 0.6), (0, 0.4)]);
+        close(rain_weights(&[volume(Some(2)), volume(None)], [0.0; 3], 2), &[(0, 1.0)]);
+        assert!(rain_weights(&[volume(Some(1))], [0.0; 3], 0).is_empty());
+    }
+}
+
+#[cfg(test)]
 mod tests_weather {
 
     use super::*;
@@ -1212,103 +1363,5 @@ mod tests_weather {
         let weather = weather_effects(&effects, active);
         assert_eq!(weather, vec![WeatherEffect { setting: 2, effect: tag("snow") }, WeatherEffect { setting: 0, effect: tag("rain") }]);
         assert!(weather_effects(&effects, [Some(1), None]).is_empty(), "a setting without an effect starts none");
-    }
-
-    fn flock(bsp: u16, sources: Vec<FlockSource>) -> Flock {
-        Flock {
-            name: "gulls".into(),
-            bsp: Some(bsp),
-            sources,
-            creature: Some(TagReference { group: Some(u32::from_be_bytes(*b"crea")), path: "objects\\creatures\\gull".into() }),
-            boid_count: (4, 20),
-            scale: (0.8, 1.2),
-            ..Flock::default()
-        }
-    }
-
-    /// Boids: the maximum count, inside their source's radius, scaled inside
-    /// the bounds, all from the weighted sources (a zero-weight source gets
-    /// none), the same for the same seed and different for another; flocks
-    /// on inactive BSPs, or not initially created, spawn none.
-    #[test]
-    fn boids_settle_inside_their_sources_repeatably() {
-        let near = FlockSource { position: [10.0, 0.0, 5.0], yaw_pitch: [90.0, 0.0], radius: 3.0, weight: 1.0 };
-        let never = FlockSource { position: [500.0, 0.0, 0.0], yaw_pitch: [0.0, 0.0], radius: 1.0, weight: 0.0 };
-        let flocks = vec![
-            flock(0, vec![near, never]),
-            flock(1, vec![near]),
-            Flock { not_initially_created: true, ..flock(0, vec![near]) },
-        ];
-        let active = BspMask::single(0);
-        let boids = flock_boids(&flocks, active, 7);
-        assert_eq!(boids.len(), 20, "only the first flock: the second is on an inactive BSP, the third not created");
-        for boid in &boids {
-            let d: f32 = (0..3).map(|k| (boid.position[k] - near.position[k]).powi(2)).sum::<f32>().sqrt();
-            assert!(d <= 3.0 + 1e-4, "{boid:?}");
-            assert!((0.8..=1.2).contains(&boid.scale));
-            assert!((boid.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
-        }
-        assert_eq!(boids, flock_boids(&flocks, active, 7), "the same seed, the same flock");
-        assert_ne!(boids, flock_boids(&flocks, active, 8), "another seed, another flock");
-        let spread: f32 = boids.iter().map(|b| (b.position[0] - 10.0).abs()).fold(0.0, f32::max);
-        assert!(spread > 0.5, "boids are spread inside the radius, not stacked");
-        let one = Flock { one_creature_per_source: true, ..flock(0, vec![near, never]) };
-        assert_eq!(flock_boids(&[one], active, 1).len(), 2, "one creature per source");
-    }
-
-    #[test]
-    fn the_generator_is_uniform_enough() {
-        let mut random = FlockRandom::new(3);
-        let values: Vec<f32> = (0..10_000).map(|_| random.unit()).collect();
-        assert!(values.iter().all(|v| (0.0..1.0).contains(v)));
-        let mean = values.iter().sum::<f32>() / values.len() as f32;
-        assert!((mean - 0.5).abs() < 0.02, "{mean}");
-        let low = values.iter().filter(|&&v| v < 0.1).count();
-        assert!((800..1200).contains(&low), "{low}");
-    }
-}
-
-use crate::scenario::scenario_level_assembly::Halo3LevelAssembly;
-
-/// The weather `change_pvs` starts for the `active` clusters (each a slot in
-/// the assembly's BSPs and a cluster index), where `setting` gives a
-/// cluster's atmosphere setting index: one effect per distinct setting that
-/// has one, in the order first met.
-pub fn weather_for_clusters(setting: impl Fn(usize, u16) -> Option<u16>, effects: &[Option<TagReference>], active: &[(usize, u16)]) -> Vec<WeatherEffect> {
-    weather_effects(effects, active.iter().map(|&(bsp, cluster)| setting(bsp, cluster)))
-}
-
-/// [`weather_for_clusters`] over a Halo 3 or ODST assembly's per-cluster
-/// settings (E-H's `atmosphere_settings`).
-pub fn halo3_weather(assembly: &Halo3LevelAssembly, effects: &[Option<TagReference>], active: &[(usize, u16)]) -> Vec<WeatherEffect> {
-    let setting = |bsp: usize, cluster: u16| assembly.bsps.get(bsp).and_then(|b| b.atmosphere_settings.get(usize::from(cluster)).copied().flatten());
-    weather_for_clusters(setting, effects, active)
-}
-
-#[cfg(test)]
-mod weather_tests {
-    use super::*;
-
-    fn tag(path: &str) -> TagReference {
-        TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: path.into() }
-    }
-
-    /// Weather starts for the clusters the PVS holds whose setting has an
-    /// effect, once per setting, and for no other: a PVS of unweathered
-    /// clusters starts none, and a cluster outside the PVS adds nothing.
-    #[test]
-    fn weather_draws_where_the_active_clusters_say() {
-        // BSP slot 0: clusters 0 and 1 snow (setting 1), 2 clear (setting 0),
-        // 3 none; slot 1: cluster 0 rain (setting 2).
-        let settings: Vec<Vec<Option<u16>>> = vec![vec![Some(1), Some(1), Some(0), None], vec![Some(2)]];
-        let setting = |bsp: usize, cluster: u16| settings.get(bsp).and_then(|b| b.get(usize::from(cluster)).copied().flatten());
-        let effects = vec![None, Some(tag("snow")), Some(tag("rain"))];
-        let snow = weather_for_clusters(setting, &effects, &[(0, 0), (0, 1), (0, 2)]);
-        assert_eq!(snow, vec![WeatherEffect { setting: 1, effect: tag("snow") }], "two snowy clusters start one snow");
-        assert!(weather_for_clusters(setting, &effects, &[(0, 2), (0, 3)]).is_empty(), "clear clusters start nothing");
-        let both = weather_for_clusters(setting, &effects, &[(1, 0), (0, 3), (0, 1)]);
-        assert_eq!(both.len(), 2);
-        assert_eq!(both[0].effect, tag("rain"), "in the order first met");
-        assert!(weather_for_clusters(setting, &effects, &[(0, 9), (5, 0)]).is_empty(), "no such cluster, no weather");
     }
 }

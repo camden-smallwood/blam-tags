@@ -1,77 +1,132 @@
 //! Decorator sets: the grass, flowers and rocks a level scatters by the
 //! thousand (Ares `decorators/decorator_tag_definitions`).
 //!
-//! Halo 3, ODST, Reach and Halo 4 share one design. A set names a render
-//! model whose one mesh holds a subpart per decorator type, a texture that is
-//! its only material, and the explicit shader its `render shader` chooses.
-//! The game draws each type as one strip, instanced per placement.
+//! Halo 3 to Halo 2 Anniversary share one design. A set names a render model
+//! whose one mesh holds a subpart per plant, a texture that is its only
+//! material, and the explicit shader its `render shader` chooses. The game
+//! draws a plant as one strip, instanced per placement.
 //!
-//! A level bakes where its decorators stand and how they are lit, so a set on
-//! its own has neither: a set opened alone is laid out the way the game's
-//! brush does ([`super::decorator_placement_reach`]), from the ranges each
-//! type gives.
+//! [`DecoratorSetDefinition`] is the set as its load step leaves it, with what
+//! that step takes from the render models. A level's bake and its draw read it,
+//! and so does a set opened alone, which is laid out the way the game's brush
+//! lays one ([`super::decorator_placement_reach`]).
 //!
 //! Every flag and enum is read by its option name from the tag's own layout.
 //! Layouts add and drop options: the newer Halo 3 maps' sets have a third
 //! render flag, and Reach renamed every `render shader` option.
 
-pub mod read;
-pub mod shader;
+mod read;
+mod shader;
 
-pub use read::read_decorator_set;
 pub use shader::DecoratorShader;
 
-use super::decorator_lod_reach::DetailLevels;
-use super::decorator_placement::Placement;
-use super::decorator_placement_reach::Layout;
-use super::decorator_tag_definitions_halo2::Halo2Set;
-use crate::scenario::wind_definitions::WindDefinition;
-use crate::structures::detail_object_definitions_halo1::HaloCeCollection;
+use blam_tags_definitions::runtime::TagReference;
 
-/// A decorator set (`s_decorator_set`), as it is read and laid out.
-#[derive(Debug, Clone, Default)]
-pub struct DecoratorSet {
-    /// The shader `render shader` names; `None` for an option this build
-    /// does not know.
-    pub shader: Option<DecoratorShader>,
+use super::decorator_bake::InstancePlacement;
+
+/// A `decorator_set` of Halo 3, ODST, Reach, Halo 4 or Halo 2 Anniversary,
+/// finished as the game finishes it at load (`decorator_set_postprocess`:
+/// Halo 3 0x1407F07B0, ODST 0x14087AB80, Reach 0x140B196B0, Halo 4 0x140BE9CA0,
+/// Halo 2 Anniversary 0x140BE8E50). It has a type and a render model that
+/// loads, or it is not made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecoratorSetDefinition {
+    /// `render model`, from Reach on `Base`.
+    pub render_model: Option<TagReference>,
+    /// `Lod2` to `Lod4`, as the tag names them; none before Reach.
+    pub lod_models: [Option<TagReference>; 3],
+    pub texture: Option<TagReference>,
+    /// Finished levels, at most four, nearest first; a slot without a model
+    /// is left out. One in Halo 3 and ODST, whose range is the set's two
+    /// fades, and one without a range in Halo 2 Anniversary, whose draw knows
+    /// no levels.
+    pub levels: Vec<DecoratorLevel>,
+    /// Where the last of the four levels ends, 0 for never: Halo 4 culls a
+    /// block by it (0x140BED7A0) though the set may have fewer levels, and then
+    /// it is the number stored in the tag. Reach and Halo 4 alone have it.
+    pub block_cull_end: f32,
+    /// The mesh of each type, for one level after another: level times number
+    /// of types plus type. It is a subpart of the level's render model, and
+    /// for the nearest level an [`Self::instance_placements`] too. -1: the
+    /// model has no such mesh, and a placement of the type is left out.
+    pub type_meshes: Vec<i16>,
+    pub shader: DecoratorShader,
     /// `render two sided`: drawn with no culling.
     pub two_sided: bool,
-    /// `translucency A`, `B`, `C` and `translucency`, as the tag has them:
-    /// the shader's `translucency`, which its dynamic lights and sun read.
+    /// `dont sample light through geometry`.
+    pub no_light_through_geometry: bool,
+    /// Halo 4's `do not desaturate`: keep the sampled light's color.
+    pub do_not_desaturate: bool,
+    /// `light sampling pattern` is `hanging`: light is looked for from below.
+    pub hanging: bool,
+    /// `more strictly respect block size`: 31 blocks along a side instead of
+    /// 10.
+    pub cells_31: bool,
+    /// As stored; the bake holds it to its game's range.
+    pub cull_block_size: f32,
+    /// The shader's `translucency`: `translucency A`, `B` and `C`, which the
+    /// load step works out, and `translucency` itself.
     pub translucency: [f32; 4],
     /// `wavelength X`, `wavelength Y`, `wave speed` and `wave frequency`: the
-    /// wavy shader's `wave_flow`, as the tag has them.
+    /// wavy shader's `wave_flow`.
     pub wave: [f32; 4],
     /// `shaded dark` and `shaded bright`: the shaded shader's `contrast`.
     pub shaded: [f32; 2],
-    /// Halo 3's and ODST's `start fade` and `end fade`.
-    pub fade_range: Option<[f32; 2]>,
-    /// The wind it sways in: the globals' default.
-    pub wind: Option<std::sync::Arc<WindDefinition>>,
+    pub early_cull: f32,
+    /// How far the nearest model reaches from its origin: the length of the
+    /// largest magnitude on each axis of [`Self::bounds`].
+    pub radius: f32,
+    /// The nearest model's box, least corner first.
+    pub bounds: [[f32; 3]; 2],
+    /// Where each mesh of the nearest model sits in it.
+    pub instance_placements: Vec<InstancePlacement>,
+    /// How plants of the nearest level thin out with distance. `None`: whole
+    /// plants only.
+    pub decimation: Option<Decimation>,
+    /// Lights beside the baked one shine through the leaves by
+    /// [`Self::translucency`]: ODST on.
+    pub lobe_light: bool,
+    /// The names of [`Self::instance_placements`].
+    pub names: Vec<String>,
     pub types: Vec<DecoratorType>,
-    /// Each type's mesh, by type: the nearest level's. Shared, so a change
-    /// of layout copies the placements and not the geometry.
-    pub meshes: std::sync::Arc<[DecoratorMesh]>,
-    /// Reach's and Halo 4's further levels' meshes, by type, in the order
-    /// their slots name them: model `n` is `levels[n − 1]`.
-    pub levels: std::sync::Arc<[Vec<DecoratorMesh>]>,
-    /// Reach's and Halo 4's levels and how the game picks between them.
-    pub detail: Option<DetailLevels>,
-    /// The patch [`Self::placements`] fill.
-    pub layout: Layout,
-    /// A Halo 2 set's own: its classes, models and placements. Its types
-    /// are its permutations, which [`Self::types`] names alone.
-    pub halo2: Option<std::sync::Arc<Halo2Set>>,
-    /// A Halo CE detail object collection's own: its sprite plate and
-    /// instances. Its types are its own, which [`Self::types`] names.
-    pub halo_ce: Option<std::sync::Arc<HaloCeCollection>>,
-    /// Where the preview stands each decorator.
-    pub placements: Vec<Placement>,
+}
+
+/// How a set thins its plants, as stored: the shares of a plant drawn at a
+/// distance follow from it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Decimation {
+    /// `distance · scale + offset` is 1 at `decimation start` and 0 at
+    /// `decimation end`.
+    Reach { scale: f32, offset: f32 },
+    /// `decimation speed`, `decimation start distance`, and as `floor` a
+    /// hundredth of `decimate to`.
+    Halo4 { speed: f32, start_distance: f32, floor: f32 },
+}
+
+/// One level of detail of a set.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecoratorLevel {
+    /// The field that names its render model: 0 for
+    /// [`DecoratorSetDefinition::render_model`], 1 to 3 for
+    /// [`DecoratorSetDefinition::lod_models`].
+    pub model: Option<u8>,
+    pub lod: DecoratorLod,
+}
+
+/// Over what distances a level gives way to the next: `distance · scale +
+/// offset` is 1 at `start` and 0 at `end`, and the level draws while it is
+/// above 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DecoratorLod {
+    pub start: f32,
+    pub end: f32,
+    pub scale: f32,
+    pub offset: f32,
 }
 
 /// One `decorator types` element: which mesh it draws, and the ranges the
 /// brush picks each placement's look from.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DecoratorType {
     /// The render model instance placement its `mesh` names.
     pub mesh_name: String,
@@ -93,132 +148,71 @@ pub struct DecoratorType {
     pub placement_weight: Option<f32>,
 }
 
-/// One type's mesh: its subpart of the render model's decorator mesh, as the
-/// strip the game draws and as a triangle list.
-#[derive(Debug, Clone, Default)]
-pub struct DecoratorMesh {
-    pub positions: Vec<[f32; 3]>,
-    pub normals: Vec<[f32; 3]>,
-    pub texcoords: Vec<[f32; 2]>,
-    /// The strip, `u32::MAX` where it restarts.
-    pub strip: Vec<u32>,
-    pub indices: Vec<u32>,
+impl DecoratorSetDefinition {
+    /// The render model `level` draws.
+    pub fn level_model(&self, level: &DecoratorLevel) -> Option<&TagReference> {
+        match usize::from(level.model?).checked_sub(1) {
+            None => self.render_model.as_ref(),
+            Some(further) => self.lod_models.get(further)?.as_ref(),
+        }
+    }
+
+    /// The subpart type `kind` draws at level `level`, counted in
+    /// [`Self::levels`].
+    pub fn mesh(&self, level: usize, kind: usize) -> Option<usize> {
+        let types = self.types.len();
+        let at = level.checked_mul(types)?.checked_add(kind)?;
+        if kind < types { usize::try_from(*self.type_meshes.get(at)?).ok() } else { None }
+    }
+
+    /// Whether type `kind` has a mesh to draw.
+    pub fn draws(&self, kind: usize) -> bool {
+        self.mesh(0, kind).is_some()
+    }
 }
 
-impl DecoratorSet {
-    /// Model `model`'s meshes, by type: 0 the nearest.
-    pub fn level_meshes(&self, model: usize) -> Option<&[DecoratorMesh]> {
-        match model {
-            0 => Some(&self.meshes),
-            _ => self.levels.get(model - 1).map(Vec::as_slice),
-        }
-    }
+impl DecoratorLod {
+    /// A level that never gives way: Halo 4's choice takes an end of 0 for
+    /// none.
+    pub(super) const WHOLE: Self = Self { start: 0.0, end: 0.0, scale: 0.0, offset: 1.0 };
 
-    /// How many levels it has: 1 where the game has no others.
-    pub fn level_count(&self) -> usize {
-        1 + self.levels.len()
+    /// The range from `start` to `end`, with the scale and offset the load
+    /// step writes beside it.
+    pub(super) fn over(start: f32, end: f32) -> Self {
+        let scale = -1.0 / (end - start).max(0.0001);
+        Self { start, end, scale, offset: 1.0 - start * scale }
     }
+}
 
-    /// The level the layout draws whole: the Distance card's, within the
-    /// levels it has.
-    pub fn shown_level(&self) -> usize {
-        self.layout.level.min(self.level_count() - 1)
-    }
-
-    /// Whether its shader moves it on the clock: the wind's, or the waves'.
-    pub fn moves(&self) -> bool {
-        self.layout.sway && self.shader.is_some_and(DecoratorShader::moves)
-    }
-
-    /// How many of type `index` the patch stands.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn placed(&self, index: usize) -> usize {
-        if let Some(set) = &self.halo2 {
-            return set
-                .records
-                .iter()
-                .filter(|record| set.type_index(record.class, record.permutation) == index)
-                .count();
+#[cfg(test)]
+impl DecoratorSetDefinition {
+    /// A set of `types` with one level and no render model.
+    pub(crate) fn of_types(types: Vec<DecoratorType>) -> Self {
+        Self {
+            render_model: None,
+            lod_models: [const { None }; 3],
+            texture: None,
+            levels: vec![DecoratorLevel { model: Some(0), lod: DecoratorLod::default() }],
+            block_cull_end: 0.0,
+            type_meshes: vec![-1; types.len()],
+            shader: DecoratorShader::WindDynamicLights,
+            two_sided: false,
+            no_light_through_geometry: false,
+            do_not_desaturate: false,
+            hanging: false,
+            cells_31: false,
+            cull_block_size: 0.0,
+            translucency: [0.0; 4],
+            wave: [0.0; 4],
+            shaded: [0.0; 2],
+            early_cull: 0.0,
+            radius: 0.0,
+            bounds: [[0.0; 3]; 2],
+            instance_placements: Vec::new(),
+            decimation: None,
+            lobe_light: false,
+            names: Vec::new(),
+            types,
         }
-        if let Some(collection) = &self.halo_ce {
-            return collection
-                .instances
-                .iter()
-                .filter(|instance| instance.type_index == index)
-                .count();
-        }
-        self.placements
-            .iter()
-            .filter(|placement| placement.type_index == index)
-            .count()
-    }
-
-    /// `Self::placed` for every type, in one pass over the placements: a
-    /// card listing the types would otherwise walk them once per type.
-    pub fn placed_counts(&self) -> Vec<usize> {
-        let mut counts = vec![0usize; self.types.len()];
-        let types: Vec<usize> = if let Some(set) = &self.halo2 {
-            // Each class's first type, as `type_index` sums them.
-            let mut first = Vec::with_capacity(set.classes.len());
-            let mut sum = 0;
-            for class in &set.classes {
-                first.push(sum);
-                sum += class.permutations.len();
-            }
-            set.records
-                .iter()
-                .filter_map(|record| Some(first.get(record.class)? + record.permutation))
-                .collect()
-        } else if let Some(collection) = &self.halo_ce {
-            collection.instances.iter().map(|instance| instance.type_index).collect()
-        } else {
-            self.placements.iter().map(|placement| placement.type_index).collect()
-        };
-        for index in types {
-            if let Some(count) = counts.get_mut(index) {
-                *count += 1;
-            }
-        }
-        counts
-    }
-
-    /// How many the patch stands in all, from whichever game's placements
-    /// it keeps: Halo 2's records, Halo CE's instances or the later games'.
-    pub fn placed_total(&self) -> usize {
-        if let Some(set) = &self.halo2 {
-            return set.records.len();
-        }
-        if let Some(collection) = &self.halo_ce {
-            return collection.instances.len();
-        }
-        self.placements.len()
-    }
-
-    /// Whether type `index` has anything to draw.
-    pub fn draws_type(&self, index: usize) -> bool {
-        if let Some(set) = &self.halo2 {
-            return set.draws(index);
-        }
-        if let Some(collection) = &self.halo_ce {
-            return collection.draws(index);
-        }
-        self.meshes
-            .get(index)
-            .is_some_and(|mesh| !mesh.indices.is_empty())
-    }
-
-    /// The type a batch's region names (the bake's `type_name`).
-    ///
-    /// The name begins with the type's index, so that is read and checked
-    /// against the type it names: it runs per batch every frame, and building
-    /// each type's name to compare would allocate for every one.
-    pub fn type_of_region(&self, region: &str) -> Option<usize> {
-        let (number, mesh_name) = match region.split_once(": ") {
-            Some((number, mesh_name)) => (number, mesh_name),
-            None => (region, ""),
-        };
-        let index: usize = number.parse().ok()?;
-        let named = self.types.get(index)?;
-        (named.mesh_name == mesh_name).then_some(index)
     }
 }

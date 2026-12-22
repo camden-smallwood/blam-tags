@@ -1,7 +1,7 @@
 //! Halo 4's volumetric light shafts: the sun or fog light they stream from
 //! and the explicit 209 constants (`c_screen_postprocess::RenderLightShaftBuffer`
-//! M `0x1408BD370`, decompiled for package W1c; 1-h4 §5.6). The blended
-//! shaft values are [`Halo4FogExtrasBlend::shaft`] (`patchy_fog_halo4`).
+//! M `0x1408BD370`). The blended shaft values are [`Halo4FogExtrasBlend::shaft`]
+//! (`patchy_fog_halo4`).
 //!
 //! # The rule
 //!
@@ -9,12 +9,12 @@
 //! (+364, 1 after the tag load wherever any setting has a shaft) is at most
 //! 1e−4. The source: with no fog light weight (+80 ≤ 0), the camera BSP's
 //! baked sun (`sub_1408BCC80`: the `Lbsp` flag 0x200; else the first active
-//! BSP with one): direction `−Lbsp +36`, colour `shaft tint × Lbsp +48`;
-//! otherwise the blended fog light's direction (+240), colour the shaft tint,
+//! BSP with one): direction `−Lbsp +36`, color `shaft tint × Lbsp +48`;
+//! otherwise the blended fog light's direction (+240), color the shaft tint,
 //! times `+252 / +264` when +264 is above 0. Those lanes are normalized
 //! separately by the atmosphere blend; the shaft pass doesn't reapply
 //! either weight. Then: squared direction length and absolute luminance at
-//! least 1e−4, the decay non-zero, the direction normalised, `eye + direction`
+//! least 1e−4, the decay non-zero, the direction normalized, `eye + direction`
 //! in front of the camera and `facing = direction · forward > 0`.
 //!
 //! - extract (entry 0, accumulation → surface 47 at ½): `ps_scale.x` and
@@ -24,7 +24,7 @@
 //!   intensity in alpha") 47 → 48 at ¼;
 //! - expand (entry 1, 48 → 49 at ¼): `ps_screen_sun_pos` = the sun's screen
 //!   position over the window, `maximum screen distance`, `sample density`;
-//!   `ps_screen_sun_col` = `facing · colour`, the decay; `ps_screen_maximum_range`
+//!   `ps_screen_sun_col` = `facing · color`, the decay; `ps_screen_maximum_range`
 //!   = `(n, min(n, 64))` with `n = ceil(ln(1/256) / ln(decay))`, or
 //!   `(64, 64)` for a decay within 1e-4 of 1 or above.
 //!
@@ -44,8 +44,8 @@ pub struct Halo4LightShaftSource {
 }
 
 /// The source (module doc): `suns` are the active BSPs' baked suns
-/// (direction, intensity), the camera BSP's first. `None` when the shafts
-/// do not run: no shaft weight, no source, a zero colour or decay.
+/// (direction of travel, intensity), the camera BSP's first. `None` when the shafts
+/// do not run: no shaft weight, no source, a zero color or decay.
 pub fn halo4_light_shaft_source(blend: &Halo4FogExtrasBlend, suns: &[([f32; 3], [f32; 3])]) -> Option<Halo4LightShaftSource> {
     let shaft = &blend.shaft;
     if shaft.intensity.partial_cmp(&1e-4) != Some(std::cmp::Ordering::Greater) {
@@ -151,7 +151,7 @@ mod tests {
         assert!(!accepts(&fog), "native requires an ordered shaft weight");
     }
 
-    /// No fog light: the sun streams, its colour × the tint; with a fog
+    /// No fog light: the sun streams, its color × the tint; with a fog
     /// light its direction and the tint alone (the control: the sun's
     /// direction is not the fog light's).
     #[test]

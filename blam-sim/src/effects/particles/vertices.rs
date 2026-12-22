@@ -1,66 +1,25 @@
 //! CPU vertex building for Halo 2, Halo 3, ODST and Reach: billboards, frames and the per-system vertex pass.
 
-use crate::effects::particles::emitter::Emitter;
-use crate::effects::particles::look::{Billboard, ParticleLighting, ravi};
-use crate::effects::particles::property::ParticleState;
-use crate::effects::particles::shader::{ParticleCorner, ParticleDraw, frame_variant, particle_exposure};
-use crate::effects::particles::sim::{DrawCull, FieldWorld, RunTerms, RunningEmitter, emitter_frame, resting_state, resting_state_with_lod, unscaled_location_lod};
-use crate::effects::particles::system::ParticleSystem;
-use crate::effects::particles::{
-    FunctionValues, ViewFrame, clamped_unit, cross, dot, minus, probe_of_lighting,
-};
+use blam_tags::math::real_math::{basis_apply, clamped_unit, cross, dot, minus, plus};
 
-impl ParticleSystem {
-    /// A location's properties sampled directly from the view, without a
-    /// running field or a throttle.
-    pub fn location_state(
-        &self,
-        (origin, run): ([f32; 3], Option<RunTerms>),
-        values: Option<&FunctionValues>,
-        eye: [f32; 3],
-        time: f32,
-        onset: f32,
-    ) -> ParticleState {
-        resting_state(self, values, run, (origin, eye), time, time - onset)
-    }
-
-    /// `running`'s state over `location`, and its emitter's frame at
-    /// `(origin, axes)`: `calc_matrix`, or none for what already lies in the
-    /// world.
-    pub fn emitter_space(
-        &self,
-        emitter: &Emitter,
-        running: &RunningEmitter,
-        (origin, axes): ([f32; 3], [[f32; 3]; 3]),
-        location: ParticleState,
-    ) -> (ParticleState, [f32; 3], [[f32; 3]; 3]) {
-        let base = ParticleState {
-            // The emitter's frame reads them, as the step's does.
-            system_seeds: running.system_seeds,
-            ..location
-        };
-        let (offset, turned) = if self.world {
-            ([0.0; 3], blam_tags::math::real_math::IDENTITY3)
-        } else {
-            emitter_frame(emitter, origin, axes, &base)
-        };
-        (base, offset, turned)
-    }
-}
+use crate::effects::particles::look::{Billboard, ParticleLighting, h2_system_color, ravi};
+use crate::effects::particles::shader::{ParticleCorner, ParticleDraw, below_one, frame_variant, particle_exposure};
+use crate::effects::particles::sim::EmitterNow;
+use crate::effects::particles::system::ParticleSystemDefinition;
+use crate::render::render_exposure::probe_of_lighting;
+use crate::render::render_view::{ViewFrame, view_frame_of};
 
 /// `billboard_basis`. Its fixed axes (`float3(0, 0, 1)` and the like) are
-/// the world's, which `world` gives in the space the quads are built in.
+/// the world's, since these corners have already been transformed to world space.
 fn billboard(
     style: Billboard,
     place: [f32; 3],
     velocity: [f32; 3],
     local: [[f32; 3]; 3],
     view: &ViewFrame,
-    world: FieldWorld,
 ) -> [[f32; 3]; 2] {
     let eye: [f32; 3] = std::array::from_fn(|axis| place[axis] - view.eye[axis]);
-    let [world_x, world_y, world_z] =
-        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|axis| clamped_unit(world.turn(axis)));
+    let [world_x, world_y, world_z] = blam_tags::math::real_math::IDENTITY3;
     match style {
         Billboard::ScreenFacing => [view.right, view.up],
         Billboard::CameraFacing => {
@@ -99,6 +58,39 @@ fn billboard(
                 world_z
             };
             [along, clamped_unit(cross(other, along))]
+        }
+    }
+}
+
+/// Halo 2's model orientation (0x645A00), before applying the authored
+/// rotation around model Y or Z and the independent X/Y/Z scales.
+fn h2_model_basis(style: Billboard, velocity: [f32; 3], view: &ViewFrame) -> ([[f32; 3]; 3], [f32; 3]) {
+    const Y: [f32; 3] = [0.0, 1.0, 0.0];
+    const Z: [f32; 3] = [0.0, 0.0, 1.0];
+    match style {
+        Billboard::ScreenParallel | Billboard::ScreenPerpendicular => {
+            let up = clamped_unit(velocity);
+            let [x, y, z] = up;
+            // `sub_585030` crosses with the least-aligned world axis.
+            let forward = if x.abs() <= y.abs() && x.abs() <= z.abs() {
+                [0.0, z, -y]
+            } else if z.abs() < y.abs() {
+                [y, -x, 0.0]
+            } else {
+                [-z, 0.0, x]
+            };
+            let axis = if style == Billboard::ScreenParallel { Y } else { Z };
+            ([forward, cross(up, forward), up], axis)
+        }
+        Billboard::ScreenVertical | Billboard::ScreenHorizontal => {
+            let left = cross(Z, view.forward);
+            let axis = if style == Billboard::ScreenVertical { Y } else { Z };
+            ([cross(left, Z), left, Z], axis)
+        }
+        Billboard::ScreenFacing | Billboard::CameraFacing | Billboard::LocalVertical
+        | Billboard::LocalHorizontal | Billboard::World | Billboard::VelocityHorizontal => {
+            let forward = view.forward.map(|component| -component);
+            ([forward, cross(forward, view.up), view.up], Y)
         }
     }
 }
@@ -188,47 +180,27 @@ fn sprite_uv(frame: [f32; 4], uv: [f32; 2], scroll: [f32; 2], scale: f32) -> [f3
     ]
 }
 
-impl ParticleSystem {
-    /// An isolated location's quads using an unthrottled view. A running
-    /// field uses `ParticleField::vertices` to supply its own LOD.
-    /// `draw.bones` is not read: `(origin, axes)` already stands posed.
-    pub fn vertices_at(
+impl ParticleSystemDefinition {
+    /// The CPU corners from one emitter, in the game's spawn order and using
+    /// the same last-step state as the vertex shader's input records.
+    pub(super) fn emitter_vertices(
         &self,
-        running: &[RunningEmitter],
-        (origin, axes, run): ([f32; 3], [[f32; 3]; 3], Option<RunTerms>),
-        (draw, world): (ParticleDraw<'_>, FieldWorld),
-        cull: DrawCull<'_>,
+        now: &EmitterNow<'_>,
+        draw: &ParticleDraw<'_>,
         vertices: &mut Vec<ParticleCorner>,
     ) {
-        let lod = unscaled_location_lod(self, origin, draw.view.eye);
-        self.vertices_at_with_lod(running, (origin, axes, run), (draw, world), (cull, lod), vertices);
-    }
-
-    pub(super) fn vertices_at_with_lod(
-        &self,
-        running: &[RunningEmitter],
-        (origin, axes, run): ([f32; 3], [[f32; 3]; 3], Option<RunTerms>),
-        (draw, world): (ParticleDraw<'_>, FieldWorld),
-        (cull, lod): (DrawCull<'_>, f32),
-        vertices: &mut Vec<ParticleCorner>,
-    ) {
-        let ParticleDraw {
-            values,
-            view,
-            lighting,
-            time,
-            onset,
-            stops,
-            diffuse,
-            ..
-        } = draw;
         let system = self;
-        let look = &*system.look;
-        // Systems with their own material draw through it, from packed state.
-        if look.material.is_some() {
+        let look = &*self.look;
+        if system.rules.actual_material || look.frames.is_empty() {
             return;
         }
-        let light = particle_exposure(look.shader.blend, look.exposed, look.later_look, stops);
+        let EmitterNow { emitter, particles, state: base, frame: (offset, turned), time, surroundings, .. } = *now;
+        let view = &view_frame_of(draw.view);
+        let lighting = surroundings.as_ref().map_or(draw.lighting, |light| &light.probe);
+        let diffuse = surroundings.map_or([1.0; 3], |light| light.diffuse);
+        let ambient = surroundings.map_or([0.25; 3], |light| light.ambient);
+        let [near_range, near_cutoff] = self.near_fade(draw.view);
+        let light = particle_exposure(look.shader.blend, look.exposed, look.later_look, draw.exposure);
         let initial = match (look.tint_from_lightmap, look.later_look) {
             (false, _) => [1.0; 3],
             (true, false) => lightmap_tint(lighting),
@@ -238,7 +210,13 @@ impl ParticleSystem {
         // `initialize_particle` (Ares `particle_definitions.cpp:230`): `tint
         // from diffuse texture` multiplies the initial colour by the effect's
         // lighting sample's diffuse.
-        let initial = if look.tint_from_diffuse { std::array::from_fn(|k| initial[k] * diffuse[k]) } else { initial };
+        let initial = if system.rules.halo2_layout {
+            h2_system_color(look.h2_lighting, ambient, diffuse).map(|value| (2.0 * value).min(1.0))
+        } else if look.tint_from_diffuse {
+            std::array::from_fn(|k| initial[k] * diffuse[k])
+        } else {
+            initial
+        };
         let ambient = probe_of_lighting(lighting).ambient;
         // `particle_render_fast.hlsl`: no aspect, no blur, no quarter turn.
         let style = if look.cheap {
@@ -246,42 +224,29 @@ impl ParticleSystem {
         } else {
             look.billboard
         };
-        let location = resting_state_with_lod(system, values, run, lod, time, time - onset);
-        for (emitter, running) in system.emitters.iter().zip(running) {
-            let (base, offset, turned) = system.emitter_space(emitter, running, (origin, axes), location);
-            let at = if system.world { emitter_frame(emitter, origin, axes, &base).0 } else { offset };
-            if !crate::effects::particles::sim::emitter_drawn(system, emitter, at, cull) {
-                continue;
-            }
             // In the order the game draws them: Reach's GPU rows newest
             // first unless `render in spawn order` (`newest_first`).
-            let count = running.particles.len();
+            let count = particles.len();
             for at in 0..count {
-                let particle = &running.particles[if system.newest_first { count - 1 - at } else { at }];
+                let particle = &particles[if system.newest_first { count - 1 - at } else { at }];
                 // Hidden under the weather occlusion: `m_color.w` 0, dead to `default_vs`.
                 if particle.sheltered {
                     continue;
                 }
                 let state = particle.state(base);
-                let to_world = |vector: [f32; 3]| -> [f32; 3] {
-                    std::array::from_fn(|axis| (0..3).map(|at| turned[at][axis] * vector[at]).sum())
-                };
-                let place: [f32; 3] = {
-                    let moved = to_world(particle.position);
-                    std::array::from_fn(|axis| offset[axis] + moved[axis])
-                };
-                let velocity = to_world(particle.velocity);
+                let place = plus(offset, basis_apply(&turned, particle.position));
+                let velocity = basis_apply(&turned, particle.velocity);
                 let size = emitter.size.scalar(&state) * emitter.scale.scalar(&state);
                 let mut aspect = if look.cheap {
                     1.0
                 } else {
                     look.aspect.scalar(&state)
                 };
-                if let Some(stretch) = look.blur_aspect.filter(|_| !look.cheap) {
+                if let Some(stretch) = look.blur_aspect.filter(|_| !look.cheap && size != 0.0) {
                     // A baseline of 30, not the frame rate. The preview's observer is still.
                     aspect += dot(velocity, velocity).sqrt() * stretch / (30.0 * size);
                 }
-                let basis = billboard(style, place, velocity, turned, view, world);
+                let basis = billboard(style, place, velocity, turned, view);
                 let manual = emitter.rotation.scalar(&state).rem_euclid(1.0);
                 let turned_up = if look.vertical && !look.cheap {
                     0.25
@@ -298,7 +263,7 @@ impl ParticleSystem {
                 let color = look.color.color(&state);
                 let intensity = look.intensity.scalar(&state);
                 let mut alpha =
-                    (emitter.alpha.scalar(&state) * look.alpha.scalar(&state)).clamp(0.0, 1.0);
+                    (emitter.alpha.scalar(&state) * look.alpha.scalar(&state)).clamp(0.0, 1.0) * draw.fade;
                 // `default_vs`: wholly transparent is dead, whatever the blend.
                 if alpha == 0.0 {
                     continue;
@@ -361,7 +326,7 @@ impl ParticleSystem {
                 } else {
                     0.0
                 };
-                let scroll = emitter.scroll.map(|rate| rate * time);
+                let scroll = emitter.scroll.map(|rate| rate * time as f32);
                 let [from, to] = look.shader.uv_scale;
                 let uv_scale = |at: f32| (from + (to - from) * at / 2.0).recip();
                 let (first_scale, second_scale) = if look.shader.frame_blend {
@@ -369,12 +334,12 @@ impl ParticleSystem {
                 } else {
                     (1.0, 1.0)
                 };
-                let black = emitter.black_point.scalar(&state).clamp(0.0, 0.9999);
+                let black = below_one(emitter.black_point.scalar(&state));
                 // The cheap shader's `palette_v` is a literal half.
                 let palette = if look.cheap {
                     0.5
                 } else {
-                    look.palette.scalar(&state).clamp(0.0, 0.9999)
+                    below_one(look.palette.scalar(&state))
                 };
                 let [x, y, width, height] = corner;
                 let at_spot = |spot: [f32; 3],
@@ -391,11 +356,8 @@ impl ParticleSystem {
                     // cutoff or its override). A tall beam whose middle is
                     // inside the cutoff keeps its far corners. Halo 3's and
                     // ODST's shader; Reach's `[inferred]` the same.
-                    // H3-GATES' toggle (tests only): `BABOON_H3G_NEAR_MIDDLE`
-                    // takes the depth at the particle's middle, as before F15-LIFT.
-                    let depth_at = if cfg!(any(test, feature = "test-support")) && std::env::var_os("BABOON_H3G_NEAR_MIDDLE").is_some() { place } else { spot };
-                    let depth = dot(view.forward, minus(depth_at, view.eye));
-                    let near = system.near_range * (depth - system.near_cutoff);
+                    let depth = dot(view.forward, minus(spot, view.eye));
+                    let near = near_range * (depth - near_cutoff);
                     let mut faded = alpha * if near.is_nan() { 0.0 } else { near.clamp(0.0, 1.0) };
                     if let Some([range, cutoff]) = look.edge_fade {
                         let toward = clamped_unit(minus(spot, view.eye));
@@ -431,19 +393,28 @@ impl ParticleSystem {
                     }
                 };
                 if let Some(meshes) = &look.model {
-                    let angle = std::f32::consts::TAU * (particle.rotation + manual);
                     let variant = frame_variant(
                         frame_at,
                         meshes.len(),
                         look.one_shot,
                         look.backwards && particle.flip[2],
                     );
-                    let mesh = &meshes
-                        [variant.floor().rem_euclid(meshes.len() as f32) as usize % meshes.len()];
-                    let plane = [basis[0], basis[1], cross(basis[0], basis[1])];
-                    let plane = axis_rotation(particle.axis, angle).map(|row| -> [f32; 3] {
-                        std::array::from_fn(|axis| (0..3).map(|at| row[at] * plane[at][axis]).sum())
+                    let mesh = if look.halo2.is_some() {
+                        // Halo 2 `0x645A00` takes a model by the particle's number.
+                        &meshes[((particle.id >> 16) % meshes.len() as u64) as usize]
+                    } else {
+                        &meshes[variant.floor().rem_euclid(meshes.len() as f32) as usize % meshes.len()]
+                    };
+                    let scales = look.halo2.as_ref().map_or([aspect, 1.0, 1.0], |h2| {
+                        std::array::from_fn(|axis| h2.scale[axis].scalar(&state))
                     });
+                    let (plane, axis, turns) = if look.halo2.is_some() {
+                        let (plane, axis) = h2_model_basis(style, velocity, view);
+                        (plane, axis, manual)
+                    } else {
+                        ([basis[0], basis[1], cross(basis[0], basis[1])], particle.axis, particle.rotation + manual)
+                    };
+                    let plane = axis_rotation(axis, std::f32::consts::TAU * turns).map(|row| basis_apply(&plane, row));
                     let along = |vector: [f32; 3]| -> [f32; 3] {
                         std::array::from_fn(|axis| {
                             (0..3).map(|at| vector[at] * plane[at][axis]).sum()
@@ -459,18 +430,18 @@ impl ParticleSystem {
                             continue;
                         }
                         for vertex in triangle {
-                            let at = [
-                                vertex.position.x * aspect,
-                                vertex.position.y,
-                                vertex.position.z,
-                            ];
+                            let at = std::array::from_fn(|axis| vertex.position.to_array()[axis] * scales[axis]);
                             let moved = along(at);
                             let spot = std::array::from_fn(|axis| place[axis] + moved[axis] * size);
-                            let normal = clamped_unit(along([
-                                vertex.normal.i,
-                                vertex.normal.j,
-                                vertex.normal.k,
-                            ]));
+                            let normal = vertex.normal.to_array();
+                            let normal = if look.halo2.is_some() {
+                                std::array::from_fn(|axis| {
+                                    if scales[axis] == 0.0 { 0.0 } else { normal[axis] / scales[axis] }
+                                })
+                            } else {
+                                normal
+                            };
+                            let normal = clamped_unit(along(normal));
                             let lit = lit_by(normal);
                             let lean = [plane[0], plane[1]]
                                 .map(|side| side.map(|axis| axis * size * width));
@@ -513,7 +484,6 @@ impl ParticleSystem {
                     corner([0.0, 1.0]),
                 ];
                 vertices.extend([quad[0], quad[1], quad[2], quad[0], quad[2], quad[3]]);
-            }
         }
     }
 }

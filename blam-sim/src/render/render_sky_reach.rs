@@ -3,8 +3,8 @@
 
 use blam_tags::game::GameId;
 
-use crate::objects::object_definitions::Halo3ObjectModel;
-use crate::tag_files::BackendTags;
+use crate::objects::object_definitions::ObjectModel;
+use crate::tag_files::Tags;
 
 /// The part of the way from the camera to a camera-attached sky's root that
 /// its drawn root keeps: 0 on the camera, 1 where it was placed. `stored` is
@@ -32,24 +32,25 @@ pub fn drawn_sky_parallax(game: GameId, stored: f32, animated: bool) -> f32 {
     if accumulates && byte < u8::MAX { 0.0 } else { f32::from(byte) / 255.0 }
 }
 
-/// A sky's [`drawn_sky_parallax`] where its model sets `If sky attaches to
-/// camera` (by name, from the model tag's own layout), else `None`.
-pub fn sky_camera_parallax(provider: &BackendTags, scenery: &str) -> Option<f32> {
-    let tag = provider.read_tag("scenery", scenery).ok()?;
-    let model = tag.root().field("object").and_then(|f| f.as_struct())?.read_tag_ref_path("model")?;
-    let model = provider.read_tag("model", &model).ok()?;
+/// A sky's [`drawn_sky_parallax`] where the model of its scenery sets `If sky
+/// attaches to camera`, else `None`.
+pub fn sky_camera_parallax(tags: &Tags, scenery: &str) -> Option<f32> {
+    let sky = tags.tag((b"scen", scenery)).ok()?;
+    let model = tags.tag(sky.root().descend("object")?.reference("model")?).ok()?;
     let root = model.root();
-    let attached = root.read_flag_names("flags")?.iter().any(|(_, name)| name.starts_with("If sky attaches to camera"));
+    if !root.has_flag("flags", "If sky attaches to camera") {
+        return None;
+    }
     // Only a model with an animation graph can play a sky's animation.
-    let animated = root.read_tag_ref_path("animation").is_some_and(|graph| !graph.is_empty());
-    attached.then(|| drawn_sky_parallax(provider.game(), root.read_real("Sky parallax percent").unwrap_or(0.0), animated))
+    let animated = root.reference("animation").is_some();
+    Some(drawn_sky_parallax(tags.game()?, root.real("Sky parallax percent"), animated))
 }
 
 /// How a sky at the origin follows the camera, its parts and all that hangs on
 /// it alike: its root node's place and its [`sky_camera_parallax`]. `None` for
 /// one that does not.
-pub fn sky_follow(provider: &BackendTags, scenery: &str, model: &Halo3ObjectModel) -> Option<([f32; 3], f32)> {
-    let parallax = sky_camera_parallax(provider, scenery)?;
+pub fn sky_follow(tags: &Tags, scenery: &str, model: &ObjectModel) -> Option<([f32; 3], f32)> {
+    let parallax = sky_camera_parallax(tags, scenery)?;
     let root = model.nodes.first().map_or([0.0; 3], |node| node.bind_translation);
     Some((root, parallax))
 }

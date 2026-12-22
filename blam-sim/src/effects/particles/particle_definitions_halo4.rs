@@ -1,18 +1,23 @@
 //! What Halo 4's `c_particle_definition::postprocess` derives from a
 //! particle tag and its bitmap, before any draw: the runtime appearance bits
 //! it adds over the tag's, the sprite placement `postprocess_frame_animation`
-//! builds and the custom-vertex sets from the bitmap's tight bounds. The
-//! material half (which needs the material's compiled pass) is blam-render's
-//! `gpu_particle::particle_block_halo4`. See `docs/h4-preview-research/particles.md`.
+//! builds and the custom-vertex sets from the bitmap's tight bounds.
 
+use std::sync::Arc;
+
+use blam_tags::ParticleModelStrip;
 use blam_tags::TagStruct;
-use blam_tags::bitmap::BitmapDefinition;
+use blam_tags::bitmap::BitmapHeader;
+use blam_tags::render_method::AlphaBlendMode;
 
-use crate::effects::particles::{MOST_FRAMES, plate_aspect, sprite_corner, sprite_frame};
-use crate::tag_files::tag_fields::{elements, has_flag};
+use crate::effects::particles::look::{plate_aspect, sprite_corner, sprite_frame};
+use crate::effects::particles::rules::MOST_FRAMES;
+use crate::effects::particles::shader::SpriteShader;
+use crate::render_methods::render_method_types::Gen3Value;
+use crate::render_methods::surface_shader::SurfaceShader;
 
 /// The runtime appearance bits `c_particle_definition::postprocess` (X360
-/// 0x831F0A18) adds over the tag's (`particles.md` §2.4).
+/// 0x831F0A18) adds over the tag's.
 pub const LIGHTMAP_LIT: u32 = 0x8000;
 pub const DEPTH_FADE: u32 = 0x10000;
 pub const DISTORTION: u32 = 0x20000;
@@ -37,6 +42,68 @@ pub struct SpritePlacement {
     pub animated: bool,
 }
 
+/// The data read by the native particle material, independent of its GPU buffers.
+#[derive(Debug, Clone)]
+pub struct Halo4ParticleLook {
+    pub flags: [u32; 3],
+    pub billboard: u32,
+    pub sprite: [f32; 4],
+    pub sprites: Vec<[f32; 4]>,
+    pub custom_verts: [[[f32; 2]; 4]; 5],
+    pub tint_factor: f32,
+    pub model: Option<Arc<ParticleModelStrip>>,
+}
+
+impl Halo4ParticleLook {
+    pub(super) fn read(
+        root: TagStruct<'_>,
+        shader: &SpriteShader,
+        placement: SpritePlacement,
+        bitmap: Option<TagStruct<'_>>,
+        model: Option<Arc<ParticleModelStrip>>,
+    ) -> Option<Self> {
+        let SurfaceShader::Material(material) = &shader.material else { return None };
+        let number = |name, default| match material.parameter(name).map(|parameter| &parameter.value) {
+            Some(Gen3Value::Floats([value, ..])) => *value,
+            Some(Gen3Value::Integer(value)) => *value as f32,
+            Some(Gen3Value::FloatArray(_)) | None => default,
+        };
+        let mut main = root.int("main flags") as u32;
+        if root.elements("attachments").is_empty() {
+            main |= NO_ATTACHMENTS;
+        }
+        let mut appearance = root.int("appearance flags") as u32 & 0x3FFF;
+        let mut animation = root.int("animation flags") as u32;
+        for (flag, on) in [
+            (LIGHTMAP_LIT, number("LightingPerParticle", 0.0) != 0.0 || number("LightingSmooth", 0.0) != 0.0),
+            (DEPTH_FADE, number("DepthFadeRange", 0.5) >= 0.025),
+            (DISTORTION, shader.distortion.is_some()),
+            (PARTICLE_MODEL, model.is_some()),
+            (OPAQUE, shader.blend == AlphaBlendMode::Opaque),
+            (SPHERE_WARP, number("SphereWarpStrength", 0.0) > 0.01),
+            (NEW_SCHOOL_FRAMES, number("NewSchoolFrameIndex", 0.0) != 0.0),
+        ] {
+            if on {
+                appearance |= flag;
+            }
+        }
+        if !placement.animated {
+            animation |= STATIC_FRAME;
+        }
+        let mirrors = root.has_flag("appearance flags", "random u mirror") || root.has_flag("appearance flags", "random v mirror");
+        let bounded = !mirrors && matches!(shader.blend, AlphaBlendMode::Additive | AlphaBlendMode::AlphaBlend | AlphaBlendMode::AddSrcTimesSrcAlpha);
+        Some(Self {
+            flags: [main, appearance, animation],
+            billboard: root.int("particle billboard style").max(0) as u32,
+            sprite: placement.offset_and_scale,
+            sprites: placement.sprites,
+            custom_verts: bitmap.filter(|_| bounded).map_or([UNIT_QUAD; 5], custom_verts),
+            tint_factor: root.int("tint factor") as f32,
+            model,
+        })
+    }
+}
+
 /// `round_half_away` of `k · f`, kept within the sequence.
 fn sprite_index(count: usize, one_shot: bool, start: f32) -> usize {
     let k = if one_shot {
@@ -51,7 +118,7 @@ fn sprite_index(count: usize, one_shot: bool, start: f32) -> usize {
 }
 
 pub fn sprite_placement(
-    plate: Option<&BitmapDefinition>,
+    plate: Option<&BitmapHeader>,
     first: usize,
     start: f32,
     one_shot: bool,
@@ -99,11 +166,10 @@ pub fn sprite_placement(
 /// `SetMaterialRenderState`'s custom-vertex sets from the bitmap's tight
 /// bounds: twenty points across the five sets, or one set of four for all.
 pub fn custom_verts(bitmap: TagStruct<'_>) -> [[[f32; 2]; 4]; 5] {
-    let flag =
-        |option: &str| has_flag(bitmap, "Flags", option) || has_flag(bitmap, "flags", option);
-    let tight = flag("generate tight bounds");
-    let black_point = flag("generate black-point tight bounds");
-    let points: Vec<[f32; 2]> = elements(bitmap, "tight bounds")
+    let tight = bitmap.has_flag("Flags", "generate tight bounds");
+    let black_point = bitmap.has_flag("Flags", "generate black-point tight bounds");
+    let points: Vec<[f32; 2]> = bitmap
+        .elements("tight bounds")
         .into_iter()
         .map(|point| {
             let uv = point.read_point2d("uv");

@@ -1,14 +1,14 @@
 //! Halo 2's per-view fog: the cluster queue, the atmospheric gather over
 //! fog palette entries and skies, the planar fog of the camera's cluster, the
-//! sky and clear colour, and the bloom override (MCC `halo2_tag_test.exe`,
+//! sky and clear color, and the bloom override (MCC `halo2_tag_test.exe`,
 //! `scenario\scenario_fog.cpp`, `structures\structures.cpp`). No Ares
-//! counterpart. Package H2-E.
+//! counterpart. Addresses marked M are tool's, the others Sapien's.
 //!
 //! [`Halo2FogLevel::render_fog`] is `scenario_fog_compute_render_fog`
 //! (M `0x586F70`) for one camera:
 //!
 //! 1. the cluster queue (`scenario_fog_build_cluster_queue` M `0x5834F0`): a
-//!    flood from the camera's cluster through `cluster portals`; a neighbour
+//!    flood from the camera's cluster through `cluster portals`; a neighbor
 //!    enters with the camera's distance to the portal (to its plane inside
 //!    the portal's bounding circle, to its centroid outside it, M `0x529A70`)
 //!    when under 10 wu, and a cluster reached twice keeps the smaller
@@ -19,7 +19,7 @@
 //!    it adds "no fog"; the weight is `clamp01(1 − distance / spread)` with
 //!    the spread `≤ 0 → 1`, capped at 10 (no fog: `max(0, 1 − distance)`);
 //!    every slot (atmospheric, secondary, planar override, sky fog, patchy,
-//!    bloom) is accumulated (`scenario_fog_accumulate` M `0x581120`: colour,
+//!    bloom) is accumulated (`scenario_fog_accumulate` M `0x581120`: color,
 //!    density and distances times the weight, the weight summed, a "remaining"
 //!    product of `1 − w`) and finally divided by its weight sum when its
 //!    density sum is positive; the bloom override's amount is scaled by
@@ -30,30 +30,41 @@
 //!    take what the cones left (3-h2 §4.2);
 //! 4. the planar fog (`scenario_fog_gather_planar` M `0x583820`,
 //!    `scenario_fog_compute_planar` M `0x582AC0`, 3-h2 §2.1–2.2);
-//! 5. the sky (`structure_get_sky` M `0x529DB0`), the clear colour and the far
-//!    clip (1-h2 §5.3), and the mode (`render_fog_choose_mode` M `0x584C00`).
+//! 5. the sky (`structure_get_sky` M `0x529DB0`), the clear color and the far
+//!    clip (1-h2 §5.3), and the mode (`0x66BF90`), which deep under a planar
+//!    fog folds it into an atmospheric layer.
+//!
+//! Which palette entry a cluster takes is the scenario's cluster data's word
+//! ([`cluster_palettes`]): the loose sbsp holds -1.
 //!
 //! Not ported: palette `mixers` (they blend toward another entry by a
 //! scenario interpolator, which only scripts drive), the patchy fog's
-//! animation (3-h2 §2.5, a renderer's per-frame work), modes 4 and 5 (planar
-//! fog folded into the atmospheric slots when it covers the eye), the
-//! atmospheric–secondary blend (`render_fog` +284, its writer not read; 0).
+//! animation (3-h2 §2.5, a renderer's per-frame work), the
+//! atmospheric-secondary blend (`render_fog` +284, its writer not read; 0).
 
-// Colour channels are indexed as the engine's loops index them.
+// Color channels are indexed as the engine's loops index them.
 #![allow(clippy::needless_range_loop)]
 
-use blam_tags::TagStruct;
+use std::collections::BTreeMap;
+
+use blam_tags::{TagName, TagStruct};
 use blam_tags::tag_files::tag_fields::TagFieldData;
 use blam_tags::math::{RealPlane3d, RealPoint3d};
 
+use crate::scenario::scenario::{PlacementSource, ScenarioModel};
 use crate::scenario::scenario_constants::BspIndex;
-use crate::structures::structures::tag_ref_field;
-use crate::structures::structures_halo2::portal_indices;
+use crate::scenario::scenario_layers::Category;
+use crate::scenario::scenario_zone_state::{Level, LoadedBsp};
+use crate::structures::structure_cluster_palettes::cluster_palettes;
+use crate::structures::structures::{StructureClusterInfo, tag_ref_field};
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+use crate::tag_files::{TagLoadError, Tags};
+use crate::visibility::visibility_collection::Portal;
 use blam_tags_definitions::runtime::TagReference;
 
 // ---------------------------------------------------------------- tags
 
-/// A fog layer: colour, maximum density, start and opaque distance.
+/// A fog layer: color, maximum density, start and opaque distance.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FogLayer {
     pub color: [f32; 3],
@@ -146,7 +157,7 @@ pub struct Halo2Sky {
     pub fog_spread_distance: f32,
     pub atmospheric: Option<FogLayer>,
     pub secondary: Option<FogLayer>,
-    /// `sky fog[0]`: colour and density.
+    /// `sky fog[0]`: color and density.
     pub sky_fog: Option<([f32; 3], f32)>,
     pub patchy: Option<PatchyFog>,
     pub bloom: BloomOverride,
@@ -207,7 +218,7 @@ fn flag_set(s: &TagStruct<'_>, field: &str, prefix: &str) -> bool {
     s.read_flag_names(field).unwrap_or_default().iter().any(|(_, n)| n.to_ascii_lowercase().starts_with(prefix))
 }
 
-fn layer(s: &TagStruct<'_>, n: usize) -> FogLayer {
+fn fog_layer(s: &TagStruct<'_>, n: usize) -> FogLayer {
     FogLayer {
         color: nth_rgb(s, "color", n),
         max_density: nth_real(s, "maximum density", n),
@@ -235,13 +246,13 @@ fn patchy(s: &TagStruct<'_>, color: &str, density: &str, distance: &str) -> Patc
 
 /// The `atmospheric fog palette` of a scenario or of its cluster data
 /// resource.
-pub fn read_fog_palette(root: &TagStruct<'_>) -> Vec<FogPaletteEntry> {
+fn read_fog_palette(root: &TagStruct<'_>) -> Vec<FogPaletteEntry> {
     let Some(b) = root.field("atmospheric fog palette").and_then(|f| f.as_block()) else { return Vec::new() };
     b.iter()
         .map(|e| FogPaletteEntry {
             name: e.read_string_id("name"),
-            atmospheric: layer(&e, 0),
-            secondary: layer(&e, 1),
+            atmospheric: fog_layer(&e, 0),
+            secondary: fog_layer(&e, 1),
             spread_distance: e.read_real("spread distance").unwrap_or(0.0),
             planar_color: rgb_of(e.read_rgb("planar color")),
             planar_max_density: e.read_real("planar max density").unwrap_or(0.0),
@@ -263,7 +274,7 @@ pub fn read_fog_palette(root: &TagStruct<'_>) -> Vec<FogPaletteEntry> {
 
 fn light_cone(s: &TagStruct<'_>) -> LightFogCone {
     LightFogCone {
-        layer: layer(s, 0),
+        layer: fog_layer(s, 0),
         cone: bounds(s, "cone"),
         atmospheric_influence: s.read_real("atmospheric fog influence").unwrap_or(0.0),
         secondary_influence: s.read_real("secondary fog influence").unwrap_or(0.0),
@@ -318,8 +329,8 @@ impl Halo2Sky {
             movement_scale: movement,
             global_sky_rotation: root.read_real("global sky rotation").unwrap_or(0.0),
             fog_spread_distance: root.read_real("fog spread distance").unwrap_or(0.0),
-            atmospheric: first(root, "atmospheric fog").map(|e| layer(&e, 0)),
-            secondary: first(root, "secondary fog").map(|e| layer(&e, 0)),
+            atmospheric: first(root, "atmospheric fog").map(|e| fog_layer(&e, 0)),
+            secondary: first(root, "secondary fog").map(|e| fog_layer(&e, 0)),
             sky_fog: first(root, "sky fog").map(|e| (rgb_of(e.read_rgb("color")), e.read_real("density").unwrap_or(0.0))),
             patchy: first(root, "patchy fog").map(|e| patchy(&e, "color", "density", "distance")),
             bloom: bloom(root),
@@ -363,7 +374,7 @@ pub struct ClusterFog {
     pub visible_fog_plane: i8,
 }
 
-/// One `cluster portals` element.
+/// What the fog needs of a portal between two clusters.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FogPortal {
     pub back: i16,
@@ -391,132 +402,101 @@ pub struct Halo2FogBsp {
     pub fog_planes: Vec<FogPlane>,
     /// The BSP reference's `default sky` when `default sky enabled`.
     pub default_sky: Option<u16>,
-    /// Per cluster: the centre of its `bounds x/y/z` (sbsp cluster +96..+116),
-    /// which [`Halo2FogBsp::apply_cluster_data`] matches to the scenario's
-    /// stored cluster centroids.
-    pub centres: Vec<[f32; 3]>,
-}
-
-fn char_of(s: &TagStruct<'_>, name: &str) -> i8 {
-    s.read_int_any(name).map_or(-1, |v| v as i8)
+    /// One cluster mask per planar palette row used by this BSP.
+    pub planar_clusters: BTreeMap<u16, Vec<u64>>,
 }
 
 impl Halo2FogBsp {
-    /// The fog data of an sbsp, its portal planes from `planes` (the
-    /// collision BSP's).
-    pub fn read(index: BspIndex, root: &TagStruct<'_>, planes: &[RealPlane3d], default_sky: Option<u16>) -> Halo2FogBsp {
-        let mut out = Halo2FogBsp { index, default_sky, ..Halo2FogBsp::default() };
-        if let Some(b) = root.field("clusters").and_then(|f| f.as_block()) {
-            for c in b.iter() {
-                out.clusters.push(ClusterFog {
-                    sky: char_of(&c, "scenario sky index"),
-                    visible_sky: char_of(&c, "scenario visible sky index"),
-                    atmospheric_fog: char_of(&c, "scenario atmospheric fog index"),
-                    planar_fog_designator: char_of(&c, "planar fog designator"),
-                    visible_fog_plane: char_of(&c, "visible fog plane index"),
-                });
-                out.cluster_portals.push(portal_indices(&c));
-                let mid = |name: &str| {
-                    let (lo, hi) = bounds(&c, name);
-                    (lo + hi) * 0.5
-                };
-                out.centres.push([mid("bounds x"), mid("bounds y"), mid("bounds z")]);
+    fn read(scenario: &ScenarioModel, bsp: &LoadedBsp, tags: &Tags, planar_rows: &[u16]) -> Halo2FogBsp {
+        let stored = scenario.bsps.get(usize::from(bsp.index));
+        let fog = stored.and_then(|stored| tags.noted(tags.runtime::<StructureFog>(stored.structure.as_ref()?, &())));
+        let palettes = cluster_palettes(scenario, bsp.index, &bsp.structure.parts.palettes);
+        let sky = |sky: Option<i16>| sky.map_or(-1, |sky| sky as i8);
+        let cluster_fog = |(c, cluster): (usize, &StructureClusterInfo)| {
+            let (planar_fog_designator, visible_fog_plane) = fog.as_ref().and_then(|fog| fog.clusters.get(c)).copied().unwrap_or((-1, -1));
+            ClusterFog {
+                sky: sky(cluster.sky),
+                visible_sky: sky(cluster.visible_sky),
+                atmospheric_fog: palettes.clusters.get(c).and_then(|entry| entry.atmosphere).map_or(-1, |entry| entry as i8),
+                planar_fog_designator,
+                visible_fog_plane,
             }
-        }
-        if let Some(b) = root.field("cluster portals").and_then(|f| f.as_block()) {
-            for p in b.iter() {
-                let plane = p.read_int_any("plane index").and_then(|i| usize::try_from(i).ok()).and_then(|i| planes.get(i).copied()).unwrap_or_default();
-                let c = p.read_point3d("centroid");
-                out.portals.push(FogPortal {
-                    back: p.read_int_any("back cluster").unwrap_or(-1) as i16,
-                    front: p.read_int_any("front cluster").unwrap_or(-1) as i16,
-                    plane,
-                    centroid: [c.x, c.y, c.z],
-                    radius: p.read_real("bounding radius").unwrap_or(0.0),
-                });
-            }
-        }
-        if let Some(b) = root.field("fog planes").and_then(|f| f.as_block()) {
-            for p in b.iter() {
-                out.fog_planes.push(FogPlane { planar_fog: p.read_int_any("scenario planar fog index").unwrap_or(-1) as i16, plane: p.read_plane3d("plane") });
-            }
-        }
-        out
+        };
+        let portal = |portal: &Portal| FogPortal {
+            back: portal.back as i16,
+            front: portal.front as i16,
+            plane: portal.plane,
+            centroid: portal.centroid.to_array(),
+            radius: portal.radius,
+        };
+        let mut result = Halo2FogBsp {
+            index: bsp.index,
+            clusters: bsp.structure.clusters.iter().enumerate().map(cluster_fog).collect(),
+            cluster_portals: bsp.structure.clusters.iter().map(|cluster| cluster.portals.clone()).collect(),
+            portals: bsp.structure.parts.visibility.portals.portals.iter().map(portal).collect(),
+            fog_planes: fog.as_ref().map(|fog| fog.planes.clone()).unwrap_or_default(),
+            default_sky: stored.filter(|stored| stored.default_sky_enabled).and_then(|stored| stored.default_sky),
+            ..Halo2FogBsp::default()
+        };
+        result.index_planar_clusters(planar_rows);
+        result
     }
 
-    /// Sapien's copy of the scenario's `cluster data` into the loaded BSP's
-    /// clusters (`sub_5D2570`, the cluster loop after `invalid detail object
-    /// data in structure %s`): the loose sbsp keeps `scenario atmospheric fog
-    /// index` at −1 (every cluster of 03a's five BSPs), and the live value is
-    /// the scenario's (or its cluster data resource's) `cluster data[bsp]/
-    /// atmospheric fog properties[c]/type`, written as a byte into cluster
-    /// +123 beside weather (+130) and the two sound indices (+126, +128).
-    ///
-    /// The source cluster: when the stored data still fits the BSP
-    /// (`sub_5EB430` false: the stored `bsp checksum` and centroid count equal
-    /// the BSP's) the cluster's own index; else the stored centroid nearest
-    /// the cluster's bounds centre (squared distance, the first minimum).
-    /// A cluster with no source (no centroids, index out of range) takes −1.
-    /// `[inferred]`: the loose sbsp does not carry the runtime checksum (the
-    /// pad after `import info`), so "still fits" is read as the centroid count
-    /// equal and every centroid at its cluster's bounds centre (tool stores
-    /// exactly that centre).
-    pub fn apply_cluster_data(&mut self, data: &ClusterFogData) {
-        let n = data.centroids.len().min(data.atmospheric_fog.len());
-        let fits = data.centroids.len() == self.clusters.len()
-            && self.centres.len() == self.clusters.len()
-            && data.centroids.iter().zip(&self.centres).all(|(a, b)| (0..3).all(|k| (a[k] - b[k]).abs() <= 1e-3));
-        for c in 0..self.clusters.len() {
-            let source = if fits {
-                Some(c)
-            } else {
-                let centre = self.centres.get(c).copied().unwrap_or_default();
-                let mut best: Option<(usize, f32)> = None;
-                for (i, p) in data.centroids.iter().enumerate() {
-                    let d = (0..3).map(|k| (p[k] - centre[k]) * (p[k] - centre[k])).sum::<f32>();
-                    if best.is_none_or(|(_, b)| b > d) {
-                        best = Some((i, d));
-                    }
-                }
-                best.map(|(i, _)| i)
-            };
-            // The stored short's low byte, as the game's byte copy takes it.
-            self.clusters[c].atmospheric_fog = source.filter(|&i| i < n).map_or(-1, |i| data.atmospheric_fog[i] as i8);
+    fn index_planar_clusters(&mut self, planar_rows: &[u16]) {
+        self.planar_clusters.clear();
+        let words = self.clusters.len().div_ceil(64);
+        for (index, cluster) in self.clusters.iter().enumerate() {
+            if let Some(row) = fog_designator(cluster.planar_fog_designator, &self.fog_planes).0 {
+                let Some(&row) = planar_rows.get(usize::from(row)) else { continue };
+                let mask = self.planar_clusters.entry(row).or_insert_with(|| vec![0; words]);
+                mask[index / 64] |= 1 << (index % 64);
+            }
         }
     }
 }
 
-/// One `cluster data` element as the fog reads it (a scenario's, or its
-/// `scenario_cluster_data_resource`'s).
+/// The planar fogs of a BSP: what the other parts of it do not keep.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct ClusterFogData {
-    /// The `bsp` it was built for.
-    pub bsp: Option<TagReference>,
-    /// `cluster centroids[]/centroid`.
-    pub centroids: Vec<[f32; 3]>,
-    /// `atmospheric fog properties[]/type` (−1 is NONE).
-    pub atmospheric_fog: Vec<i16>,
+pub(super) struct StructureFog {
+    /// Per cluster: `planar fog designator` and `visible fog plane index`.
+    pub(super) clusters: Vec<(i8, i8)>,
+    pub(super) planes: Vec<FogPlane>,
 }
 
-/// The `cluster data` block of a scenario or its cluster data resource.
-pub fn read_cluster_fog_data(root: &TagStruct<'_>) -> Vec<ClusterFogData> {
-    let Some(b) = root.field("cluster data").and_then(|f| f.as_block()) else { return Vec::new() };
-    fn rows<'a>(e: &TagStruct<'a>, block: &str) -> Vec<TagStruct<'a>> {
-        e.field(block).and_then(|f| f.as_block()).map(|b| b.iter().collect()).unwrap_or_default()
+impl RuntimeTag for StructureFog {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own_skim()?;
+        let root = tag.root();
+        let cluster = |c: &TagStruct<'_>| (c.int_or("planar fog designator", -1) as i8, c.int_or("visible fog plane index", -1) as i8);
+        let plane = |p: &TagStruct<'_>| FogPlane { planar_fog: p.int_or("scenario planar fog index", -1) as i16, plane: p.read_plane3d("plane") };
+        Ok(Self { clusters: root.elements("clusters").iter().map(cluster).collect(), planes: root.elements("fog planes").iter().map(plane).collect() })
     }
-    b.iter()
-        .map(|e| ClusterFogData {
-            bsp: tag_ref_field(&e, "bsp"),
-            centroids: rows(&e, "cluster centroids")
-                .iter()
-                .map(|c| {
-                    let p = c.read_point3d("centroid");
-                    [p.x, p.y, p.z]
-                })
-                .collect(),
-            atmospheric_fog: rows(&e, "atmospheric fog properties").iter().map(|a| a.read_int_any("type").map_or(-1, |v| v as i16)).collect(),
-        })
-        .collect()
+
+    fn heap_bytes(&self) -> usize {
+        self.clusters.capacity() * size_of::<(i8, i8)>() + self.planes.capacity() * size_of::<FogPlane>()
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
+}
+
+/// What a cluster's `planar fog designator` names (`structure_cluster_in_
+/// planar_fog`, M `0x4C30C0`): a `planar fog palette` entry, with bit 7 that
+/// of a fog plane, whose plane comes with it. 0xFF is NONE.
+pub(super) fn fog_designator(designator: i8, planes: &[FogPlane]) -> (Option<u16>, Option<RealPlane3d>) {
+    let stored = designator as u8;
+    if stored == 0xFF {
+        return (None, None);
+    }
+    if stored & 0x80 == 0 {
+        return (Some(u16::from(stored)), None);
+    }
+    let plane = planes.get(usize::from(stored & 0x7F));
+    (plane.and_then(|plane| u16::try_from(plane.planar_fog).ok()), plane.map(|plane| plane.plane))
 }
 
 // ---------------------------------------------------------------- the gather
@@ -664,6 +644,8 @@ pub struct Halo2FogLevel {
     pub palette: Vec<FogPaletteEntry>,
     /// Per `planar fog palette` entry.
     pub planar_palette: Vec<Option<PlanarFog>>,
+    /// Palette rows that name one fog share the same cluster mask.
+    pub planar_rows: Vec<u16>,
     /// Per scenario sky.
     pub skies: Vec<Option<Halo2Sky>>,
     /// Scenario flag `always draw sky`.
@@ -679,12 +661,20 @@ pub enum FogMode {
     Atmospheric,
     SkyFogOnly,
     Planar,
+    /// Modes 4 and 5 (`0x66BF90`): deep under a planar fog. Its color,
+    /// density, start and distance stand in the atmospheric or the secondary
+    /// layer, and the whole frame is fogged by that; the planar fog itself is
+    /// off (density and eye density 0, blend 1).
+    PlanarAsAtmospheric,
+    PlanarAsSecondary,
 }
 
 /// The planar fog of a view.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlanarView {
     pub tag: Option<TagReference>,
+    /// The `planar fog palette` entry `tag` stands in.
+    pub planar: Option<u16>,
     pub plane: RealPlane3d,
     pub plane_valid: bool,
     /// `scenario_fog_gather_planar`'s result (M `0x583820`): the camera's
@@ -704,7 +694,8 @@ pub struct PlanarView {
     pub eye_distance: f32,
     pub eye_density: f32,
     pub min_distance: f32,
-    /// `(lower, upper)` after the fix-up (`(1023, 1024)` when unset).
+    /// The depths above the plane between which the atmospheric fog takes
+    /// over: an eighth of the end, and the end.
     pub atmospheric_depth: (f32, f32),
     pub atmospheric_planar_blend: f32,
 }
@@ -713,6 +704,9 @@ pub struct PlanarView {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Halo2RenderFog {
     pub mode: FogMode,
+    /// +276 (`0x66E6C0`): the sections in the planar fog draw it alone, and
+    /// the atmospheric fog comes from the full-screen pass.
+    pub planar_separate: bool,
     pub clear_color: [f32; 3],
     /// The scenario sky index drawn, if any.
     pub sky: Option<u16>,
@@ -722,7 +716,7 @@ pub struct Halo2RenderFog {
     pub view_max_distance: Option<f32>,
     pub atmospheric: FogLayer,
     pub secondary: FogLayer,
-    /// Premultiplied sky fog colour and its alpha.
+    /// Premultiplied sky fog color and its alpha.
     pub sky_fog_color: [f32; 3],
     pub sky_fog_alpha: f32,
     pub patchy: PatchyFog,
@@ -733,6 +727,54 @@ pub struct Halo2RenderFog {
     pub atmospheric_secondary_blend: f32,
     /// The queue the gather ran over.
     pub queue: Vec<(u16, f32)>,
+}
+
+impl Halo2RenderFog {
+    /// The full-screen atmospheric pass runs (`0xA9C350`): in the atmospheric
+    /// mode, with a planar fog folded into a layer, and beside a planar fog
+    /// that draws apart. It carries the sky fog's color; without it the sky
+    /// fog has a pass of its own ([`Self::draw_sky_fog`]).
+    pub fn screen_fog(&self) -> bool {
+        match self.mode {
+            FogMode::Atmospheric | FogMode::PlanarAsAtmospheric | FogMode::PlanarAsSecondary => true,
+            FogMode::Planar => self.planar_separate,
+            FogMode::None | FogMode::SkyFogOnly => false,
+        }
+    }
+
+    /// The mode of a view with a planar fog of some density (`0x66BF90`). The
+    /// eye deep in it and no atmospheric fog between: the planar fog takes the
+    /// place of a layer without density, or of one that starts beyond the
+    /// distance at which the planar fog hides everything.
+    fn planar_mode(&self) -> FogMode {
+        let planar = &self.planar;
+        if planar.eye_density < 1.0 || planar.atmospheric_planar_blend > 0.0 {
+            return FogMode::Planar;
+        }
+        let hidden = |layer: &FogLayer| planar.max_density >= 1.0 && layer.start >= planar.max_distance;
+        if self.atmospheric.max_density <= 0.0 {
+            FogMode::PlanarAsAtmospheric
+        } else if self.secondary.max_density <= 0.0 {
+            FogMode::PlanarAsSecondary
+        } else if hidden(&self.atmospheric) {
+            FogMode::PlanarAsAtmospheric
+        } else if hidden(&self.secondary) {
+            FogMode::PlanarAsSecondary
+        } else {
+            FogMode::Planar
+        }
+    }
+}
+
+impl PlanarView {
+    /// The planar fog as an atmospheric layer; the planar fog is off after it.
+    fn fold(&mut self) -> FogLayer {
+        let layer = FogLayer { color: self.color, max_density: self.max_density, start: self.min_distance, opaque: self.max_distance };
+        self.max_density = 0.0;
+        self.eye_density = 0.0;
+        self.atmospheric_planar_blend = 1.0;
+        layer
+    }
 }
 
 fn snap(v: f32) -> f32 {
@@ -746,8 +788,45 @@ fn snap(v: f32) -> f32 {
 }
 
 impl Halo2FogLevel {
+    /// The fog of the level's active BSPs. A tag that cannot be read leaves
+    /// its entry empty, with a note.
+    pub fn read(level: &Level, tags: &Tags) -> Halo2FogLevel {
+        let scenario = &level.scenario;
+        // The palette belongs to the tag that holds the clusters' data: the
+        // cluster data resource, or the scenario itself.
+        let owner = &scenario.owner(Category::ClusterData, None, PlacementSource::Scenario).key;
+        let palette = tags.noted(tags.tag(owner)).map(|tag| read_fog_palette(&tag.root())).unwrap_or_default();
+        let mixed = palette.iter().filter(|entry| entry.mixers > 0).count();
+        if mixed > 0 {
+            tags.note(format!("{mixed} fog palette entries have mixers: not applied (they follow script interpolators)"));
+        }
+        let planar_fog = |fog: &TagReference| tags.noted(tags.tag(fog)).map(|tag| PlanarFog::from_tag(fog, &tag.root()));
+        let sky = |sky: &TagReference| tags.noted(tags.tag(sky)).map(|tag| Halo2Sky::from_tag(sky, &tag.root()));
+        let planar_palette: Vec<_> = scenario.cluster_palettes.planar_fog.iter().map(|fog| fog.as_ref().and_then(planar_fog)).collect();
+        let planar_rows = planar_rows(&planar_palette);
+        let bsps = level.bsps.iter().map(|bsp| Halo2FogBsp::read(scenario, bsp, tags, &planar_rows)).collect();
+        Halo2FogLevel {
+            palette,
+            planar_palette,
+            planar_rows,
+            skies: scenario.skies.iter().map(|row| row.sky.as_ref().and_then(sky)).collect(),
+            always_draw_sky: scenario.settings.flags.always_draw_sky,
+            bsps,
+        }
+    }
+
     pub fn bsp(&self, index: BspIndex) -> Option<&Halo2FogBsp> {
         self.bsps.iter().find(|b| b.index == index)
+    }
+
+    /// `structure_cluster_in_planar_fog` (Sapien 0x5D5420) compares fog tag
+    /// datums. The cluster's mask is keyed by the canonical row of that tag.
+    pub fn in_planar_fog(&self, bsp: BspIndex, cluster: u16, planar: u16) -> bool {
+        let Some(planar) = self.planar_rows.get(usize::from(planar)) else { return false };
+        let cluster = usize::from(cluster);
+        self.bsp(bsp).and_then(|bsp| bsp.planar_clusters.get(planar))
+            .and_then(|mask| mask.get(cluster / 64))
+            .is_some_and(|word| *word & (1 << (cluster % 64)) != 0)
     }
 
     /// `scenario_fog_cluster_get_sky` (M `0x584E30`): the cluster's `scenario
@@ -921,11 +1000,11 @@ impl Halo2FogLevel {
         if out.immersion.disable_planar_fog {
             out.planar.max_density = 0.0;
         }
-        // The sky fog colour, premultiplied (tail of M `0x582AC0`).
+        // The sky fog color, premultiplied (tail of M `0x582AC0`).
         let density = sky_fog.max_density.clamp(0.0, 1.0);
         let (mut color, mut alpha) = (sky_fog.color.map(|c| (c * density).clamp(0.0, 1.0)), density);
         // The game's test is the eye density (M `0x582AC0` tail: `+268 >
-        // 0`), so the planar colour comes in by the eye's depth below the
+        // 0`), so the planar color comes in by the eye's depth below the
         // plane, not all at once when it crosses it.
         if out.planar.eye_density > 0.0 && out.planar.max_density > 0.0 {
             let p = (out.planar.eye_density * out.planar.max_density).clamp(0.0, 1.0);
@@ -938,7 +1017,7 @@ impl Halo2FogLevel {
         // The mode.
         let any_atmospheric = out.atmospheric.max_density > 0.0 || out.secondary.max_density > 0.0;
         out.mode = if out.planar.tag.is_some() && out.planar.max_density > 0.0 {
-            FogMode::Planar
+            out.planar_mode()
         } else if any_atmospheric {
             FogMode::Atmospheric
         } else if out.sky_fog_alpha > 0.0 {
@@ -946,39 +1025,48 @@ impl Halo2FogLevel {
         } else {
             FogMode::None
         };
+        match out.mode {
+            FogMode::PlanarAsAtmospheric => out.atmospheric = out.planar.fold(),
+            FogMode::PlanarAsSecondary => out.secondary = out.planar.fold(),
+            FogMode::Planar => {
+                let fog = out.planar.planar.and_then(|planar| self.planar_palette.get(usize::from(planar))).and_then(Option::as_ref);
+                out.planar_separate = RASTERIZER_FOG_PLANAR_SEPARATE_ENABLED
+                    && fog.is_some_and(|fog| fog.render_only_submerged_geometry)
+                    && out.planar.eye_density <= 0.0
+                    && out.planar.atmospheric_planar_blend <= 0.0;
+            }
+            FogMode::None | FogMode::Atmospheric | FogMode::SkyFogOnly => {}
+        }
 
-        // Sky, clear colour, far clip (1-h2 §4.2, §5.3).
+        // Sky, clear color, far clip (0x66E300; 1-h2 §4.2, §5.3): the fog's
+        // color is behind the frame only where no sky is drawn.
         out.sky = self.visible_sky(camera_cluster);
         let sky = out.sky.and_then(|s| self.skies.get(usize::from(s))).and_then(Option::as_ref);
+        let (d1, d2) = (out.atmospheric.max_density, out.secondary.max_density);
         if sky.is_some() {
             if out.sky_fog_alpha >= 1.0 {
                 out.clear_color = out.sky_fog_color;
-                out.draw_sky = false;
             } else {
                 out.draw_sky = true;
-                out.draw_sky_fog = out.sky_fog_alpha > 0.0;
+                out.draw_sky_fog = out.sky_fog_alpha > 0.0 && !out.screen_fog();
             }
+        } else if out.mode != FogMode::Planar && (d1 >= 1.0 || d2 >= 1.0) {
+            // Two layers mix as they do in the full-screen pass.
+            let a = out.atmospheric_secondary_blend;
+            let wa = (1.0 - (1.0 - a) * d2) * d1;
+            let ws = (1.0 - a * d1) * d2;
+            out.clear_color = [0, 1, 2].map(|k| (out.atmospheric.color[k] * wa + out.secondary.color[k] * ws).clamp(0.0, 1.0));
+            out.view_max_distance = Some(match (d1 >= 1.0, d2 >= 1.0) {
+                (true, true) => out.atmospheric.opaque.max(out.secondary.opaque),
+                (true, false) => out.atmospheric.opaque,
+                (false, _) => out.secondary.opaque,
+            });
         }
-        // `render_player_window` (0x69EAD0) overwrites the clear colour with
+        // `render_player_window` (0x69EAD0) overwrites the clear color with
         // the sky's own (`structure_get_sky` 0x529DB0, flags 0x20) after
-        // `scenario_fog_compute_render_fog` (0x586F70) set it: the sky's wins.
+        // `scenario_fog_compute_render_fog` set it: the sky's wins.
         if let Some(s) = sky.filter(|s| s.use_clear_color) {
             out.clear_color = s.clear_color;
-        } else if out.mode != FogMode::Planar {
-            let (d1, d2) = (out.atmospheric.max_density, out.secondary.max_density);
-            if d1 >= 1.0 && d2 >= 1.0 {
-                let a = out.atmospheric_secondary_blend;
-                let wa = (1.0 - (1.0 - a) * d2) * d1;
-                let ws = (1.0 - a * d1) * d2;
-                out.clear_color = [0, 1, 2].map(|k| (out.atmospheric.color[k] * wa + out.secondary.color[k] * ws).clamp(0.0, 1.0));
-                out.view_max_distance = Some(out.atmospheric.opaque.max(out.secondary.opaque));
-            } else if d1 >= 1.0 {
-                out.clear_color = out.atmospheric.color;
-                out.view_max_distance = Some(out.atmospheric.opaque);
-            } else if d2 >= 1.0 {
-                out.clear_color = out.secondary.color;
-                out.view_max_distance = Some(out.secondary.opaque);
-            }
         }
         out
     }
@@ -1011,6 +1099,7 @@ impl Halo2FogLevel {
             }
             if !t.do_not_render && (!t.do_not_render_unless_submerged || v.submerged) {
                 v.tag = Some(t.tag.clone());
+                v.planar = tag_index.and_then(|index| u16::try_from(index).ok());
                 v.color = t.color;
                 v.max_density = t.max_density;
                 v.max_distance = t.opaque_distance;
@@ -1039,23 +1128,16 @@ impl Halo2FogLevel {
         v.eye_density = if v.immersed { 1.0 } else { snap((-d / v.max_depth.max(1e-4)).clamp(0.0, 1.0)) };
         v.min_distance = -(d.max(0.0) * v.eye_offset_scale / v.max_distance.max(1e-4)) + amount * ov.start;
         // Below the plane in a cluster that is not in this fog: on the plane.
-        let in_fog = c.planar_fog_designator != -1
-            && tag_index.is_some_and(|ti| {
-                let named = if (c.planar_fog_designator as u8) & 0x80 == 0 {
-                    Some((c.planar_fog_designator as u8 & 0x7F) as usize)
-                } else {
-                    b.fog_planes.get((c.planar_fog_designator as u8 & 0x7F) as usize).and_then(|p| usize::try_from(p.planar_fog).ok())
-                };
-                named == Some(ti)
-            });
+        let in_fog = tag_index.is_some() && fog_designator(c.planar_fog_designator, &b.fog_planes).0.map(usize::from) == tag_index;
         if d < 0.0 && !in_fog && !v.immersed {
             v.eye_distance = 0.0;
             v.eye_density = 0.0;
             v.min_distance = 0.0;
         }
-        let (mut lo, mut hi) = if v.atmospheric_depth.1 > v.atmospheric_depth.0 { v.atmospheric_depth } else { (1023.0, 1024.0) };
-        lo = lo.max(0.0);
-        hi = hi.max(lo + 1e-4);
+        // 0x668650 (0x6688A7..0x6688F9) keeps the end alone and starts at an
+        // eighth of it. A pair the tag leaves unset is (1023, 1024) before.
+        let end = if v.atmospheric_depth.1 > v.atmospheric_depth.0 { v.atmospheric_depth.1.max(1e-4) } else { 1024.0 };
+        let (lo, hi) = (end * 0.125, end);
         v.atmospheric_depth = (lo, hi);
         v.atmospheric_planar_blend = if fog.atmospheric.max_density <= 0.0 && fog.secondary.max_density <= 0.0 {
             0.0
@@ -1064,6 +1146,14 @@ impl Halo2FogLevel {
         };
         v
     }
+}
+
+/// The first palette row naming each fog, comparing tag identity once at load.
+fn planar_rows(palette: &[Option<PlanarFog>]) -> Vec<u16> {
+    let mut known = BTreeMap::new();
+    (0..=u16::MAX).zip(palette).map(|(row, fog)| {
+        fog.as_ref().map_or(row, |fog| *known.entry((fog.tag.group, TagName::new(&fog.tag.path))).or_insert(row))
+    }).collect()
 }
 
 /// Bloom's threshold and brightness for a view (`rasterizer_postprocess_
@@ -1088,16 +1178,16 @@ pub fn gamma(o: &BloomOverride) -> f32 {
     if g < 0.1 { 1.0 } else { g }
 }
 
-// The planar fog layer's section flags (from Baboon's next/level/halo2_compose).
+// The planar fog layer's section flags.
 
-/// `objects` (instance, the clusters listing it) for the planar fog `tag`
+/// `objects` (instance, the clusters listing it) for the planar fog palette row
 /// (`None`: no cluster is in it). Objects take the structure's flags
 /// (`visibility_collection_get_section_flags`, Sapien `0x673E70`, called
 /// for objects by `0x6732C0`), their `0x400` set when any cluster listing
 /// them is in this fog (the object walk `0x6746F0`, from `0x671700`, ORs
 /// `0x400` per cluster by `structure_cluster_in_planar_fog`).
-pub fn planar_split_instances(fog: &Halo2FogLevel, tag: Option<&str>, flags: PlanarFlags, structure: &[(u32, BspIndex, u16)], objects: &[(u32, Vec<(BspIndex, u16)>)]) -> [Vec<u32>; 3] {
-    let in_fog = |bsp: BspIndex, cluster: u16| tag.is_some_and(|tag| cluster_in_planar_fog(fog, bsp, cluster, tag));
+pub fn planar_split_instances(fog: &Halo2FogLevel, planar: Option<u16>, flags: PlanarFlags, structure: &[(u32, BspIndex, u16)], objects: &[(u32, Vec<(BspIndex, u16)>)]) -> [Vec<u32>; 3] {
+    let in_fog = |bsp: BspIndex, cluster: u16| planar.is_some_and(|row| fog.in_planar_fog(bsp, cluster, row));
     let structure = structure.iter().map(|&(instance, bsp, cluster)| (instance, in_fog(bsp, cluster)));
     let objects = objects.iter().map(|(instance, clusters)| (*instance, clusters.iter().any(|&(bsp, cluster)| in_fog(bsp, cluster))));
     let mut out = [Vec::new(), Vec::new(), Vec::new()];
@@ -1109,9 +1199,9 @@ pub fn planar_split_instances(fog: &Halo2FogLevel, tag: Option<&str>, flags: Pla
     out
 }
 
-/// `rasterizer_fog_planar_separate_enabled` (`byte_EB9FFA`): 1 in the
-/// image, a console global nothing else writes.
-pub const RASTERIZER_FOG_PLANAR_SEPARATE_ENABLED: bool = true;
+/// `rasterizer_fog_planar_separate_enabled` (`0xF8DEAA`): 1 in the image, a
+/// console global nothing else writes.
+const RASTERIZER_FOG_PLANAR_SEPARATE_ENABLED: bool = true;
 
 /// The view's planar fog state the section flags read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1130,28 +1220,6 @@ impl PlanarFlags {
         }
         Some(if self.above && !inside && !self.extends { 1 } else { 0 })
     }
-}
-
-/// `structure_cluster_in_planar_fog` (M `0x4C30C0`, 3-h2-carryover §2.2):
-/// the cluster's `planar fog designator` is set and names the fog `path`
-/// (bit 7 clear: a planar fog palette index; set: `fog planes[designator &
-/// 0x7F]`'s palette index).
-pub fn cluster_in_planar_fog(fog: &Halo2FogLevel, bsp: BspIndex, cluster: u16, path: &str) -> bool {
-    let Some(b) = fog.bsp(bsp) else { return false };
-    let Some(c) = b.clusters.get(usize::from(cluster)) else { return false };
-    let designator = c.planar_fog_designator as u8;
-    if designator == 0xFF {
-        return false;
-    }
-    let palette = if designator & 0x80 != 0 {
-        match b.fog_planes.get(usize::from(designator & 0x7F)).map(|plane| plane.planar_fog) {
-            Some(index) if index >= 0 => index as usize,
-            _ => return false,
-        }
-    } else {
-        usize::from(designator)
-    };
-    fog.planar_palette.get(palette).and_then(Option::as_ref).is_some_and(|p| p.tag.path.eq_ignore_ascii_case(path))
 }
 
 /// The planar fog pass's vertex rows for `fog` seen from `camera` looking
@@ -1196,7 +1264,7 @@ mod tests {
             }],
             fog_planes: Vec::new(),
             default_sky: None,
-            centres: vec![[0.0; 3], [distance_portal_x * 2.0, 0.0, 0.0]],
+            planar_clusters: BTreeMap::new(),
         }
     }
 
@@ -1230,7 +1298,7 @@ mod tests {
         assert!((f.atmospheric.max_density - 1.25 / 1.5).abs() < 1e-5, "{:?}", f.atmospheric);
         assert_eq!(f.mode, FogMode::Atmospheric);
         // The same entry everywhere at density 1, no sky: opaque fog sets the
-        // clear colour and the far clip.
+        // clear color and the far clip.
         let mut b2 = bsp_two_clusters(4.0);
         b2.clusters[1].atmospheric_fog = 0;
         let level2 = Halo2FogLevel { palette: vec![entry(1.0)], bsps: vec![b2], ..Halo2FogLevel::default() };
@@ -1283,7 +1351,8 @@ mod tests {
     /// `scenario_fog_compute_planar` (M `0x582AC0`): only the gather's
     /// immersed result (designator, no plane) takes eye density 1; an eye
     /// below a valid plane takes clamp01(depth / opaque depth), and the sky
-    /// fog takes the planar colour by that density (`+268 > 0`).
+    /// fog takes the planar color by that density (`+268 > 0`). At density 1
+    /// the fog is an atmospheric layer (mode 4).
     #[test]
     fn an_eye_just_below_the_plane_takes_its_depth() {
         let level = planar_level(false);
@@ -1297,7 +1366,7 @@ mod tests {
         assert!((below.sky_fog_alpha - 0.01).abs() < 1e-4, "{}", below.sky_fog_alpha);
         // 18 below: opaque.
         let deep = level.render_fog(0, Some(0), at(-20.0), down);
-        assert_eq!((deep.planar.eye_density, deep.sky_fog_alpha), (1.0, 1.0));
+        assert_eq!((deep.mode, deep.sky_fog_alpha), (FogMode::PlanarAsAtmospheric, 1.0));
         // Above: no density, no sky fog.
         let above = level.render_fog(0, Some(0), at(1.0), down);
         assert!(!above.planar.submerged);
@@ -1305,7 +1374,80 @@ mod tests {
         // Control: designator-immersed (no plane) is density 1 at −max depth.
         let immersed = level.render_fog(0, Some(1), at(10.0), down);
         assert!(immersed.planar.immersed);
-        assert_eq!((immersed.planar.eye_density, immersed.planar.eye_distance, immersed.sky_fog_alpha), (1.0, -18.0, 1.0));
+        assert_eq!((immersed.mode, immersed.planar.eye_distance, immersed.sky_fog_alpha), (FogMode::PlanarAsAtmospheric, -18.0, 1.0));
+    }
+
+    /// 0x66BF90: the planar fog's values go to the layer without density, the
+    /// atmospheric one first, else to the one that starts behind it.
+    #[test]
+    fn a_deep_eye_folds_the_planar_fog_into_a_layer() {
+        let planar = PlanarView {
+            color: [0.1, 0.2, 0.3],
+            max_density: 1.0,
+            max_distance: 8.0,
+            min_distance: 0.5,
+            eye_density: 1.0,
+            ..PlanarView::default()
+        };
+        let layer = |max_density, start| FogLayer { max_density, start, ..FogLayer::default() };
+        let mode = |atmospheric, secondary, planar: PlanarView| Halo2RenderFog { atmospheric, secondary, planar, ..Halo2RenderFog::default() }.planar_mode();
+        assert_eq!(mode(layer(0.0, 0.0), layer(0.0, 0.0), planar.clone()), FogMode::PlanarAsAtmospheric);
+        assert_eq!(mode(layer(0.5, 0.0), layer(0.0, 0.0), planar.clone()), FogMode::PlanarAsSecondary);
+        assert_eq!(mode(layer(0.5, 9.0), layer(0.5, 0.0), planar.clone()), FogMode::PlanarAsAtmospheric);
+        assert_eq!(mode(layer(0.5, 0.0), layer(0.5, 9.0), planar.clone()), FogMode::PlanarAsSecondary);
+        assert_eq!(mode(layer(0.5, 0.0), layer(0.5, 0.0), planar.clone()), FogMode::Planar);
+        assert_eq!(mode(layer(0.0, 0.0), layer(0.0, 0.0), PlanarView { eye_density: 0.9, ..planar.clone() }), FogMode::Planar);
+        let mut folded = planar;
+        assert_eq!(folded.fold(), FogLayer { color: [0.1, 0.2, 0.3], max_density: 1.0, start: 0.5, opaque: 8.0 });
+        assert_eq!((folded.max_density, folded.eye_density, folded.atmospheric_planar_blend), (0.0, 0.0, 1.0));
+    }
+
+    /// 0x66E6C0 and 0xA9C350: above a fog that renders only submerged
+    /// geometry the full-screen pass brings the atmosphere, and the sky fog
+    /// has no pass of its own.
+    #[test]
+    fn a_planar_fog_of_submerged_geometry_draws_apart() {
+        let mut level = planar_level(false);
+        level.palette = vec![FogPaletteEntry { atmospheric: FogLayer { max_density: 0.5, opaque: 20.0, ..FogLayer::default() }, ..FogPaletteEntry::default() }];
+        level.bsps[0].clusters[0].atmospheric_fog = 0;
+        let view = |level: &Halo2FogLevel, z: f32| level.render_fog(0, Some(0), RealPoint3d { x: 0.0, y: 0.0, z }, [1.0, 0.0, 0.0]);
+        let whole = view(&level, 0.0);
+        assert_eq!((whole.mode, whole.planar_separate, whole.screen_fog()), (FogMode::Planar, false, false));
+        level.planar_palette[0].as_mut().expect("the fog").render_only_submerged_geometry = true;
+        let apart = view(&level, 0.0);
+        assert_eq!((apart.mode, apart.planar_separate, apart.screen_fog()), (FogMode::Planar, true, true));
+        assert!(!view(&level, -3.0).planar_separate, "below the plane");
+    }
+
+    /// 0x668650: the end of the tag's pair counts, the start is an eighth of
+    /// it; without a pair the planar fog keeps its place far above the plane.
+    #[test]
+    fn the_atmospheric_fog_takes_over_from_an_eighth_of_the_depth() {
+        let mut level = planar_level(false);
+        level.palette = vec![FogPaletteEntry { atmospheric: FogLayer { max_density: 0.5, ..FogLayer::default() }, ..FogPaletteEntry::default() }];
+        level.bsps[0].clusters[0].atmospheric_fog = 0;
+        // The plane is at -2.
+        let view = |level: &Halo2FogLevel, above: f32| level.render_fog(0, Some(0), RealPoint3d { x: 0.0, y: 0.0, z: above - 2.0 }, [1.0, 0.0, 0.0]).planar;
+        assert_eq!(view(&level, 60.0).atmospheric_planar_blend, 0.0);
+        level.planar_palette[0].as_mut().expect("the fog").atmospheric_planar_depth = (10.0, 50.0);
+        assert_eq!(view(&level, 6.0).atmospheric_depth, (6.25, 50.0));
+        assert_eq!(view(&level, 6.0).atmospheric_planar_blend, 0.0);
+        assert!((view(&level, 28.125).atmospheric_planar_blend - 0.5).abs() < 1e-4);
+    }
+
+    /// 0x66E300: opaque fog is behind the frame only where no sky is drawn.
+    #[test]
+    fn a_drawn_sky_leaves_the_clear_color_alone() {
+        let mut b = bsp_two_clusters(4.0);
+        let fog = FogPaletteEntry { atmospheric: FogLayer { color: [1.0, 0.5, 0.0], max_density: 1.0, start: 0.0, opaque: 20.0 }, ..FogPaletteEntry::default() };
+        for cluster in &mut b.clusters {
+            cluster.visible_sky = 0;
+        }
+        let sky = Halo2Sky { render_model: Some(TagReference::default()), ..Halo2Sky::default() };
+        let level = Halo2FogLevel { palette: vec![fog], skies: vec![Some(sky)], bsps: vec![b], ..Halo2FogLevel::default() };
+        let view = level.render_fog(0, Some(0), RealPoint3d::default(), [1.0, 0.0, 0.0]);
+        assert!(view.draw_sky);
+        assert_eq!((view.clear_color, view.view_max_distance), ([0.0; 3], None));
     }
 
     /// `do not render unless submerged` still reads the gather's test:
@@ -1335,24 +1477,39 @@ mod tests {
     /// control: with the eye below, both are 0).
     #[test]
     fn planar_fog_follows_the_section_flags() {
-        use crate::scenario::scenario_fog_halo2::{ClusterFog, FogPlane, Halo2FogBsp, PlanarFog};
-        use blam_tags_definitions::runtime::TagReference;
         let tag = TagReference { group: Some(u32::from_be_bytes(*b"fog ")), path: "fog\\deep".into() };
         let cluster = |designator: i8| ClusterFog { sky: -1, visible_sky: -1, atmospheric_fog: -1, planar_fog_designator: designator, visible_fog_plane: -1 };
-        let level = Halo2FogLevel {
-            planar_palette: vec![Some(PlanarFog { tag, ..PlanarFog::default() })],
+        let mut level = Halo2FogLevel {
+            planar_palette: vec![
+                Some(PlanarFog { tag, ..PlanarFog::default() }),
+                None,
+                Some(PlanarFog { tag: TagReference { group: Some(u32::from_be_bytes(*b"fog ")), path: "FOG/DEEP".into() }, ..PlanarFog::default() }),
+            ],
             bsps: vec![Halo2FogBsp {
                 index: 0,
-                clusters: vec![cluster(0), cluster(-1), cluster(0x80u8 as i8)],
+                clusters: (0..66).map(|index| cluster(match index {
+                    0 => 0,
+                    2 | 65 => 0x80u8 as i8,
+                    64 => 1,
+                    _ => -1,
+                })).collect(),
                 fog_planes: vec![FogPlane { planar_fog: 0, plane: Default::default() }],
                 ..Halo2FogBsp::default()
             }],
             ..Halo2FogLevel::default()
         };
-        assert!(cluster_in_planar_fog(&level, 0, 0, "FOG\\DEEP"));
-        assert!(!cluster_in_planar_fog(&level, 0, 1, "fog\\deep"));
-        assert!(cluster_in_planar_fog(&level, 0, 2, "fog\\deep"), "through fog plane 0");
-        assert!(!cluster_in_planar_fog(&level, 0, 0, "fog\\other"));
+        level.planar_rows = planar_rows(&level.planar_palette);
+        level.bsps[0].index_planar_clusters(&level.planar_rows);
+        assert!(level.in_planar_fog(0, 0, 0));
+        assert!(!level.in_planar_fog(0, 1, 0));
+        assert!(level.in_planar_fog(0, 2, 0), "through fog plane 0");
+        assert!(level.in_planar_fog(0, 2, 2), "the other row names the same fog tag");
+        assert!(!level.in_planar_fog(0, 0, 1));
+        assert!(level.in_planar_fog(0, 64, 1));
+        assert!(level.in_planar_fog(0, 65, 0));
+        assert!(!level.in_planar_fog(0, 64, 0));
+        assert!(!level.in_planar_fog(1, 65, 0));
+        assert!(!level.in_planar_fog(0, 128, 0));
         // The flags: outside and above → 1, inside → 0; eye below → 0 for
         // both (the control); separate mode → 2 inside, nothing outside.
         let plain = PlanarFlags { separate: false, above: true, extends: false };
@@ -1365,34 +1522,29 @@ mod tests {
         assert_eq!((separate.implementation(false), separate.implementation(true)), (None, Some(2)));
     }
 
-    /// Objects draw the planar fog layer as the structure does (06b's crates
-    /// stayed unfogged in planar fog mode): an object listed in a cluster in
-    /// the fog is inside (implementation 0 with the eye above), one listed
-    /// only outside takes implementation 1, one listed in both is inside, and
-    /// separate mode keeps only the inside one. The control: with no object
-    /// lists (the old split) no object instance is drawn by any
-    /// implementation, while the structure's split is unchanged.
+    /// Objects draw the planar fog layer as the structure does: an object
+    /// listed in a cluster in the fog is inside (implementation 0 with the eye
+    /// above), one listed only outside takes implementation 1, one listed in
+    /// both is inside, and separate mode keeps only the inside one.
     #[test]
     fn objects_take_the_planar_fog_layer_by_their_clusters() {
-        use crate::scenario::scenario_fog_halo2::{ClusterFog, Halo2FogBsp, PlanarFog};
-        use blam_tags_definitions::runtime::TagReference;
         let tag = TagReference { group: Some(u32::from_be_bytes(*b"fog ")), path: "fog\\deep".into() };
         let cluster = |designator: i8| ClusterFog { sky: -1, visible_sky: -1, atmospheric_fog: -1, planar_fog_designator: designator, visible_fog_plane: -1 };
-        let level = Halo2FogLevel {
+        let mut level = Halo2FogLevel {
             planar_palette: vec![Some(PlanarFog { tag, ..PlanarFog::default() })],
             bsps: vec![Halo2FogBsp { index: 0, clusters: vec![cluster(0), cluster(-1)], ..Halo2FogBsp::default() }],
             ..Halo2FogLevel::default()
         };
+        level.planar_rows = planar_rows(&level.planar_palette);
+        level.bsps[0].index_planar_clusters(&level.planar_rows);
         let structure = [(1, 0, 0), (2, 0, 1)];
         let objects = vec![(10, vec![(0, 0)]), (11, vec![(0, 1)]), (12, vec![(0, 1), (0, 0)])];
         let above = PlanarFlags { separate: false, above: true, extends: false };
-        let split = planar_split_instances(&level, Some("fog\\deep"), above, &structure, &objects);
+        let split = planar_split_instances(&level, Some(0), above, &structure, &objects);
         assert_eq!(split, [vec![1, 10, 12], vec![2, 11], vec![]]);
         let separate = PlanarFlags { separate: true, ..above };
-        assert_eq!(planar_split_instances(&level, Some("fog\\deep"), separate, &structure, &objects), [vec![], vec![], vec![1, 10, 12]]);
+        assert_eq!(planar_split_instances(&level, Some(0), separate, &structure, &objects), [vec![], vec![], vec![1, 10, 12]]);
         // No planar fog tag: nothing is inside.
         assert_eq!(planar_split_instances(&level, None, above, &structure, &objects), [vec![], vec![1, 2, 10, 11, 12], vec![]]);
-        // The control: without the object lists only the structure splits.
-        assert_eq!(planar_split_instances(&level, Some("fog\\deep"), above, &structure, &[]), [vec![1], vec![2], vec![]]);
     }
 }

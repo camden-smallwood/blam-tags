@@ -6,21 +6,17 @@
 //! Solid and Textured, they face the way that shader would turn them for an
 //! eye looking along +Y.
 
-use crate::models::render_models::{Overflow, VertexBase, expand_preview_bounds_local};
-use blam_tags::math::real_math::cross;
-use blam_tags::math::real_math::perpendicular;
-use crate::render_methods::render_method_definitions_halo2::H2MaterialLook;
-use crate::decorators::decorators_halo2::DecoratorSlot;
-use crate::models::models::LoadedRenderModel;
-use crate::models::models::RenderModelBatch;
-use crate::models::models::RenderModelMaterial;
-use crate::models::render_model_markers::RenderModelPreviewRegion;
-use crate::models::models::RenderModelVertex;
-use crate::decorators::decorator_set_model::{PERMUTATION, type_name};
-use crate::models::render_models_dx9::DecoratorStreamVertex;
-use crate::decorators::decorator_tag_definitions_halo2::{ClassKind, Halo2Set, Permutation, Plate, Sprite, WHOLE_IMAGE};
+use blam_tags::math::real_math::{cross, nonzero_unit, perpendicular};
+
+use super::DecoratorSlot;
 use super::placement::Record;
-use blam_tags::math::real_math::nonzero_unit;
+use crate::decorators::decorator_set_model::{PERMUTATION, type_name};
+use crate::decorators::decorator_tag_definitions_halo2::{ClassKind, Halo2Set, Permutation, Plate, Sprite, WHOLE_IMAGE};
+use crate::models::models::{LoadedRenderModel, RenderModelBatch, RenderModelMaterial, RenderModelVertex};
+use crate::models::render_model_markers::RenderModelPreviewRegion;
+use crate::models::render_models::PlainMesh;
+use crate::models::render_models_dx9::DecoratorStreamVertex;
+use crate::render_methods::render_method_definitions_halo2::H2MaterialLook;
 
 /// Shader references' group.
 const SHADER_GROUP: [u8; 4] = *b"shad";
@@ -44,23 +40,19 @@ pub fn halo_2_type_name(set: &Halo2Set, class: usize, permutation: usize) -> Str
     format!("{} / {}", class.name, class.permutations[permutation].name)
 }
 
-/// The light a model's placement keeps (`c203`), which a level's lightmap
-/// would give it: straight down, as the preview's default light.
-const MODEL_LIGHT: [f32; 3] = [0.0, 0.0, -1.0];
+/// A model placement's `c203` outside a level, where no lightmap gives one:
+/// its light straight down, as the preview's default light, and how much of a
+/// model's light is that direction's (`w`), from the placement's float between
+/// the set's least and most lighting scale. The kit's levels' placements keep
+/// about 0.96, which the defaults of 0.4 and 2 make this.
+pub const PREVIEW_MODEL_LIGHT: [f32; 4] = [0.0, 0.0, -1.0, 0.35];
 
-/// How much of a model's light is that direction's (`c203.w`), from its
-/// placement's float between the set's least and most lighting scale. The
-/// kit's levels' placements keep about 0.96, which the defaults of 0.4 and 2
-/// make this.
-const MODEL_ACCURACY: f32 = 0.35;
-
-/// A model placement's `c203` outside a level: [`MODEL_LIGHT`] and
-/// [`MODEL_ACCURACY`], as the preview's model bake sets it.
-pub const PREVIEW_MODEL_LIGHT: [f32; 4] = [MODEL_LIGHT[0], MODEL_LIGHT[1], MODEL_LIGHT[2], MODEL_ACCURACY];
-
-/// A placement's lightmap colour, which a level's lightmap gives it, at
+/// A placement's lightmap color, which a level's lightmap gives it, at
 /// the Lighting card's level of 1.
 const LIGHTMAP_COLOR: f32 = 0.5;
+
+/// A placement's own tint outside a level, where nothing sets one.
+const OWN_TINT: f32 = 1.0;
 
 /// The classification of its vertex shader a class draws through
 /// (`sub_94BB80`).
@@ -74,16 +66,13 @@ fn slot_of(kind: ClassKind) -> DecoratorSlot {
     }
 }
 
-/// A placement's colour (`sub_6AEF00`): between its permutation's two tints
+/// A placement's color (`sub_6AEF00`): between its permutation's two tints
 /// by its tint bits, times its own tint by the base map tint percentage,
-/// times its lightmap colour by the lightmap tint percentage, half where
-/// that is none. A level keeps a placement's own tint and lightmap colour;
-/// on its own its tint is white and its lightmap colour mid-grey, which the
+/// times its lightmap color by the lightmap tint percentage, half where
+/// that is none. A level keeps a placement's own tint and lightmap color;
+/// on its own its tint is white and its lightmap color mid-gray, which the
 /// decorator pixel shaders' doubling (`2 · T0 · D0`) leaves the texture's
-/// own colour.
-/// A placement's own tint outside a level, where nothing sets one.
-const OWN_TINT: f32 = 1.0;
-
+/// own color.
 pub fn placement_color(permutation: &Permutation, record: &Record, light: f32) -> [f32; 3] {
     let along = f32::from(record.tint) / 7.0;
     let [first, second] = permutation.tints;
@@ -98,7 +87,7 @@ pub fn placement_color(permutation: &Permutation, record: &Record, light: f32) -
     })
 }
 
-/// A colour as a vertex's `D3DCOLOR` holds it (`sub_4B7E50`): each channel
+/// A color as a vertex's `D3DCOLOR` holds it (`sub_4B7E50`): each channel
 /// cut to a byte, and no alpha. A tint over 1 holds at the brightest byte
 /// rather than wrapping round to a dark one.
 pub fn vertex_color(color: [f32; 3]) -> [f32; 4] {
@@ -106,122 +95,68 @@ pub fn vertex_color(color: [f32; 3]) -> [f32; 4] {
     [r, g, b, 0.0]
 }
 
-/// `set`'s records as a model: a region per permutation, a batch per
-/// permutation (per placement for a model, whose constants are its own),
-/// each drawn with its shader through its class's vertex shader.
+/// `set`'s records as a model: a region and a batch per permutation, each drawn
+/// with its shader through its class's vertex shader. Every vertex stands where
+/// its placement puts it; what the vertex shaders read beside it is
+/// [`LoadedRenderModel::decorator_stream`].
 pub fn bake_halo_2(set: &Halo2Set, light: f32) -> LoadedRenderModel {
-    let mut preview = LoadedRenderModel {
-        bounds_min: [f32::INFINITY; 3],
-        bounds_max: [f32::NEG_INFINITY; 3],
-        ..Default::default()
-    };
+    let mut plain = PlainMesh::new(LoadedRenderModel::default());
     // A shader drawn through more than one classification is a material for each.
     let mut materials: Vec<(usize, DecoratorSlot)> = Vec::new();
-    for (class_index, class) in set.classes.iter().enumerate() {
-        for (permutation_index, permutation) in class.permutations.iter().enumerate() {
-            let name = type_name(
-                set.type_index(class_index, permutation_index),
-                &halo_2_type_name(set, class_index, permutation_index),
-            );
-            preview.regions.push(RenderModelPreviewRegion {
-                name: name.clone(),
-                permutations: vec![PERMUTATION.to_owned()],
-            });
-            let (Some(kind), Some(shader)) = (
-                class.kind,
-                permutation.shader.filter(|&at| at < set.shaders.len()),
-            ) else {
-                continue;
-            };
-            let slot = slot_of(kind);
-            let material = materials
-                .iter()
-                .position(|&known| known == (shader, slot))
-                .unwrap_or_else(|| {
-                    materials.push((shader, slot));
-                    materials.len() - 1
-                }) as u16;
-            let plate = set.plates.get(shader).and_then(Option::as_ref);
-            let mut index_start = preview.indices.len() as u32;
-            let batch = |preview: &mut LoadedRenderModel, index_start: u32| {
-                let index_count = preview.indices.len() as u32 - index_start;
-                (index_count > 0).then(|| {
-                    preview.batches.push(RenderModelBatch {
-                        region_name: name.clone(),
-                        permutation_name: PERMUTATION.to_owned(),
-                        material_index: material,
-                        index_start,
-                        index_count,
-                        ..Default::default()
-                    });
-                    let at = preview.batches.len() - 1;
-                    if let Some(rate) = permutation.fade {
-                        preview.h2.decorator_fade.insert(at, rate);
-                    }
-                    at
-                })
-            };
-            for record in set.records.iter().filter(|record| {
-                record.class == class_index && record.permutation == permutation_index
-            }) {
-                let color = placement_color(permutation, record, light);
-                let mut built = Built::default();
-                match kind {
-                    ClassKind::Model => model(set, permutation, record, color, &mut built),
-                    ClassKind::FloatingDecal | ClassKind::ProjectedDecal => {
-                        decal(plate, permutation, record, color, &mut built)
-                    }
-                    ClassKind::ScreenFacingQuad
-                    | ClassKind::AxisRotatingQuad
-                    | ClassKind::CrossQuad => {
-                        quad(kind, plate, permutation, record, color, &mut built)
-                    }
+    for (type_index, (class_index, permutation_index)) in set.types().enumerate() {
+        let class = &set.classes[class_index];
+        let permutation = &class.permutations[permutation_index];
+        let name = type_name(type_index, &halo_2_type_name(set, class_index, permutation_index));
+        plain.model.regions.push(RenderModelPreviewRegion { name: name.clone(), permutations: vec![PERMUTATION.to_owned()] });
+        let (Some(kind), Some(shader)) = (class.kind, permutation.shader.filter(|&at| at < set.shaders.len())) else {
+            continue;
+        };
+        let plate = set.plates.get(shader).and_then(Option::as_ref);
+        let mut built = Built::default();
+        for record in set.records.iter().filter(|record| record.class == class_index && record.permutation == permutation_index) {
+            let color = placement_color(permutation, record, light);
+            match kind {
+                ClassKind::Model => model(set, permutation, record, color, &mut built),
+                ClassKind::FloatingDecal | ClassKind::ProjectedDecal => decal(plate, permutation, record, color, &mut built),
+                ClassKind::ScreenFacingQuad | ClassKind::AxisRotatingQuad | ClassKind::CrossQuad => {
+                    quad(kind, plate, permutation, record, color, &mut built)
                 }
-                built.append(&mut preview);
-                if kind == ClassKind::Model {
-                    if let Some(at) = batch(&mut preview, index_start) {
-                        let [r, g, b] = color;
-                        let [x, y, z] = MODEL_LIGHT;
-                        preview.h2.decorator_rigid.insert(
-                            at,
-                            [
-                                [x, y, z, MODEL_ACCURACY],
-                                // Its vertices are placed already: the matrix is none.
-                                [1.0, 0.0, 0.0, 0.0],
-                                [0.0, 1.0, 0.0, 0.0],
-                                [0.0, 0.0, 1.0, 0.0],
-                                [r, g, b, 1.0],
-                            ],
-                        );
-                    }
-                    index_start = preview.indices.len() as u32;
-                }
-            }
-            if kind != ClassKind::Model {
-                batch(&mut preview, index_start);
             }
         }
+        let slot = slot_of(kind);
+        let material = materials.iter().position(|&known| known == (shader, slot)).unwrap_or_else(|| {
+            materials.push((shader, slot));
+            materials.len() - 1
+        });
+        built.append(
+            &mut plain,
+            RenderModelBatch {
+                region_name: name,
+                permutation_name: PERMUTATION.to_owned(),
+                material_index: material as u16,
+                ..Default::default()
+            },
+        );
     }
-    preview.materials = materials
+    plain.model.materials = materials
         .into_iter()
         .map(|(shader, slot)| RenderModelMaterial {
             shader_path: set.shaders[shader].clone(),
             shader_group: u32::from_be_bytes(SHADER_GROUP),
-            h2: H2MaterialLook {
-                decorator: Some(slot),
-                ..Default::default()
-            },
+            h2: H2MaterialLook { decorator: Some(slot), ..Default::default() },
             ..Default::default()
         })
         .collect();
-    preview
+    plain.finish()
 }
 
-/// One placement's vertices and triangles, before they join the model.
+/// One permutation's placements, before they join the model.
 #[derive(Default)]
 struct Built {
     vertices: Vec<RenderModelVertex>,
+    /// One for each of `vertices`.
     stream: Vec<DecoratorStreamVertex>,
+    /// Triangles of `vertices`.
     indices: Vec<u32>,
 }
 
@@ -264,26 +199,11 @@ impl Built {
         (self.vertices.len() - 1) as u32
     }
 
-    fn append(self, preview: &mut LoadedRenderModel) {
-        let Some(base) = VertexBase::of(
-            preview.vertices.len(),
-            self.vertices.len(),
-            Overflow::RefusesAppend,
-        ) else {
-            return;
-        };
-        for vertex in &self.vertices {
-            expand_preview_bounds_local(
-                &mut preview.bounds_min,
-                &mut preview.bounds_max,
-                vertex.position,
-            );
+    fn append(self, plain: &mut PlainMesh, batch: RenderModelBatch) {
+        if let Some(base) = plain.push_vertices(self.vertices.into_iter()) {
+            plain.model.decorator_stream.extend(self.stream);
+            plain.push_batch(base, self.indices.as_chunks::<3>().0.iter().copied(), batch);
         }
-        preview.vertices.extend(self.vertices);
-        preview.decorator_stream.extend(self.stream);
-        preview
-            .indices
-            .extend(self.indices.iter().map(|&index| base.offset(index)));
     }
 }
 
@@ -496,3 +416,24 @@ fn decal(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decorators::decorator_tag_definitions_halo2::Class;
+
+    /// All of a permutation's placements are one batch, with a stream vertex
+    /// for each vertex; a type without a shader is a region with nothing in it.
+    #[test]
+    fn a_permutation_is_one_batch() {
+        let permutation = |shader| Permutation { shader, ..Default::default() };
+        let class = Class { kind: Some(ClassKind::CrossQuad), permutations: vec![permutation(None), permutation(Some(0))], ..Default::default() };
+        let record = |permutation| Record { class: 0, permutation, yaw: 0, tint: 0, scale: 0, normal: [8, 8, 15], cell: [0; 3], place: [0; 3] };
+        let set = Halo2Set { shaders: vec!["a\\b".to_owned()], classes: vec![class], records: [0, 1, 1, 1].map(record).into(), ..Default::default() };
+        let model = bake_halo_2(&set, 1.0);
+        assert_eq!((model.regions.len(), model.materials.len(), model.batches.len()), (2, 1, 1));
+        // Two planes of four corners a placement, each drawn from both sides.
+        assert_eq!((model.vertices.len(), model.decorator_stream.len()), (3 * 8, 3 * 8));
+        assert_eq!((model.batches[0].index_start, model.batches[0].index_count), (0, 3 * 24));
+        assert!(model.indices.iter().all(|&index| (index as usize) < model.vertices.len()));
+    }
+}

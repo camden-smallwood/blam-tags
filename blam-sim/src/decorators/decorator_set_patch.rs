@@ -1,24 +1,27 @@
 //! A decorator set opened on its own: its types stood on a patch of ground
-//! by the brush's layout, baked as one model. No Ares counterpart (Sapien
-//! shows a set only placed in a level); the set's reading, layout and bake
-//! are the engine's (`decorator_tag_definitions`, `decorator_placement_reach`,
-//! `decorator_set_model`, and Halo 2's and Halo CE's beside them).
-
-use std::sync::Arc;
+//! by the brush's layout, for the game's draw as the level's bake packs them
+//! ([`decorator_patch`]), for the plain one as one model. No Ares counterpart
+//! (Sapien shows a set only placed in a level); the set's form, layout and
+//! bakes are the engine's (`decorator_tag_definitions`,
+//! `decorator_placement_reach`, `decorator_bake`, `decorator_set_model`, and
+//! Halo 2's and Halo CE's beside them).
 
 use blam_tags::TagFile;
+use blam_tags::game::Game;
+use blam_tags_definitions::runtime::TagReference;
 
-use crate::decorators::decorator_placement_reach::{Layout, scatter};
-use crate::decorators::decorator_set_model::bake_placements;
-use crate::decorators::decorator_tag_definitions::{DecoratorSet, DecoratorType, read_decorator_set};
-use crate::decorators::decorator_tag_definitions_halo2::read_halo_2_set;
-use crate::decorators::decorators_halo2::geometry::{bake_halo_2, halo_2_type_name};
-use crate::decorators::decorators_halo2::placement::scatter_halo_2;
-use crate::models::models::{LoadedObject, RenderModelMaterial};
-use crate::structures::detail_object_definitions_halo1::read_halo_ce_collection;
+use super::decorator_bake::{PlacedDecorators, PlacedSet, baked_light, decorator_patch_bake};
+use super::decorator_placement_reach::{Layout, scatter};
+use super::decorator_set_model::bake_placements;
+use super::decorator_tag_definitions::DecoratorSetDefinition;
+use super::decorator_tag_definitions_halo2::Halo2Set;
+use super::decorators_halo2::geometry::bake_halo_2;
+use super::decorators_halo2::placement::scatter_halo_2;
+use crate::models::models::{LoadedObject, LoadedRenderModel, RenderModelMaterial};
+use crate::structures::detail_object_definitions_halo1::HaloCeCollection;
 use crate::structures::detail_object_tool_handler_halo1::scatter_halo_ce;
 use crate::structures::structure_detail_objects_halo1::bake_halo_ce;
-use crate::tag_files::tag_loader::TagLoader;
+use crate::tag_files::{TagLoadError, Tags};
 
 /// The group a decorator set is drawn as its own material by: its `texture`
 /// is the only one it has.
@@ -31,65 +34,35 @@ pub const DETAIL_OBJECT_COLLECTION_GROUP: [u8; 4] = *b"dobc";
 /// Halo 2's decorator set, whose permutations draw through `shad`s of its own.
 pub const HALO_2_DECORATOR_SET_GROUP: [u8; 4] = *b"DECR";
 
+/// The set `tag` stood by `layout`, as the level's bake packs a set's plants:
+/// one BSP, one cluster. Every level of the set stays, as a level or none is
+/// chosen while drawing. A set that does not read leaves a note and draws
+/// nothing.
+pub fn decorator_patch(tag: &TagReference, layout: Layout, tags: &Tags) -> PlacedDecorators {
+    let definition = tags.noted(tags.runtime::<DecoratorSetDefinition>(tag, &()));
+    let placements = definition.as_deref().map(|set| scatter(set, layout)).unwrap_or_default();
+    let light = baked_light().map(|channel| channel * layout.light);
+    decorator_patch_bake(PlacedSet { tag: Some(tag.clone()), definition }, &placements, tags.rules().decorators, light)
+}
+
 /// A `.decorator_set` at `path` (`reference` as another tag names it, which
-/// its material names), laid out by `layout`.
-pub fn decorator_set_object(
-    tag: &TagFile,
-    path: &str,
-    reference: &str,
-    reader: Option<&TagLoader>,
-    layout: Layout,
-) -> Result<LoadedObject, String> {
-    let mut notes = Vec::new();
-    let mut set = read_decorator_set(tag, reader, &mut notes)?;
-    set.layout = layout;
-    set.placements = scatter(&set, layout);
-    let material = RenderModelMaterial {
-        shader_path: reference.to_owned(),
-        shader_group: u32::from_be_bytes(DECORATOR_SET_GROUP),
-        ..Default::default()
+/// its material names), laid out by `layout`: its plain model.
+pub fn decorator_set_object(tag: &TagFile, path: &str, reference: &str, tags: &Tags, layout: Layout) -> Result<LoadedObject, String> {
+    let plain = || {
+        let set = tags.runtime::<DecoratorSetDefinition>((&DECORATOR_SET_GROUP, path), &())?;
+        let level = layout.level.min(set.levels.len().saturating_sub(1));
+        bake_placements(&set, &scatter(&set, layout), level, own_material(reference, DECORATOR_SET_GROUP), tags)
     };
-    let mut model = bake_placements(&set, material);
-    if model.batches.is_empty() {
-        return Err("This decorator set's types have no geometry to draw.".to_owned());
-    }
-    model.decorators = Some(Arc::new(set));
-    let mut object = LoadedObject::new(path.to_owned(), model, Vec::new());
-    object.notes = notes;
-    Ok(object)
+    object(tag, (&DECORATOR_SET_GROUP, path), plain(), "This decorator set's types have no geometry to draw.", tags)
 }
 
 /// A Halo 2 `.decorator_set` at `path`, laid out by `layout`.
-pub fn halo_2_decorator_set_object(
-    tag: &TagFile,
-    path: &str,
-    reader: Option<&TagLoader>,
-    layout: Layout,
-) -> Result<LoadedObject, String> {
-    let mut notes = Vec::new();
-    let mut halo2 = read_halo_2_set(tag, reader, &mut notes)?;
-    halo2.records = scatter_halo_2(&halo2, layout);
-    let types = halo2
-        .types()
-        .map(|(class, permutation)| DecoratorType {
-            mesh_name: halo_2_type_name(&halo2, class, permutation),
-            placement_weight: Some(halo2.classes[class].permutations[permutation].distribution_weight),
-            ..Default::default()
-        })
-        .collect();
-    let mut model = bake_halo_2(&halo2, layout.light);
-    if model.batches.is_empty() {
-        return Err("This decorator set's permutations have nothing to draw.".to_owned());
-    }
-    model.decorators = Some(Arc::new(DecoratorSet {
-        types,
-        layout,
-        halo2: Some(Arc::new(halo2)),
-        ..Default::default()
-    }));
-    let mut object = LoadedObject::new(path.to_owned(), model, Vec::new());
-    object.notes = notes;
-    Ok(object)
+pub fn halo_2_decorator_set_object(tag: &TagFile, path: &str, tags: &Tags, layout: Layout) -> Result<LoadedObject, String> {
+    let plain = tags.runtime::<Halo2Set>((&HALO_2_DECORATOR_SET_GROUP, path), &()).map(|set| {
+        let records = scatter_halo_2(&set, layout);
+        bake_halo_2(&Halo2Set { records, ..(*set).clone() }, layout.light)
+    });
+    object(tag, (&HALO_2_DECORATOR_SET_GROUP, path), plain, "This decorator set's permutations have nothing to draw.", tags)
 }
 
 /// A Halo CE `.detail_object_collection` at `path` (`reference` as another
@@ -98,30 +71,71 @@ pub fn detail_object_collection_object(
     tag: &TagFile,
     path: &str,
     reference: &str,
-    reader: Option<&TagLoader>,
+    tags: &Tags,
     layout: Layout,
 ) -> Result<LoadedObject, String> {
-    let mut collection = read_halo_ce_collection(tag, reader)?;
-    collection.instances = scatter_halo_ce(&collection, layout);
-    let material = RenderModelMaterial {
-        shader_path: reference.to_owned(),
-        shader_group: u32::from_be_bytes(DETAIL_OBJECT_COLLECTION_GROUP),
-        ..Default::default()
-    };
-    let types = collection
-        .types
-        .iter()
-        .map(|kind| DecoratorType { mesh_name: kind.name.clone(), ..Default::default() })
-        .collect();
-    let mut model = bake_halo_ce(&collection, material);
-    if model.batches.is_empty() {
-        return Err("This detail object collection's types have no sprites to draw.".to_owned());
+    let plain = tags.runtime::<HaloCeCollection>((&DETAIL_OBJECT_COLLECTION_GROUP, path), &()).map(|collection| {
+        let instances = scatter_halo_ce(&collection, layout);
+        let stood = HaloCeCollection { instances, ..(*collection).clone() };
+        bake_halo_ce(&stood, own_material(reference, DETAIL_OBJECT_COLLECTION_GROUP))
+    });
+    object(tag, (&DETAIL_OBJECT_COLLECTION_GROUP, path), plain, "This detail object collection's types have no sprites to draw.", tags)
+}
+
+/// The material of growth that is drawn with the one texture its tag names.
+fn own_material(reference: &str, group: [u8; 4]) -> RenderModelMaterial {
+    RenderModelMaterial { shader_path: reference.to_owned(), shader_group: u32::from_be_bytes(group), ..Default::default() }
+}
+
+/// The object `plain` is, for the opened tag at `address`; `nothing` is said of
+/// a model without a batch.
+fn object(
+    tag: &TagFile,
+    address: (&[u8; 4], &str),
+    plain: Result<LoadedRenderModel, TagLoadError>,
+    nothing: &str,
+    tags: &Tags,
+) -> Result<LoadedObject, String> {
+    let plain = plain.map_err(|error| error.to_string())?;
+    if plain.batches.is_empty() {
+        return Err(nothing.to_owned());
     }
-    model.decorators = Some(Arc::new(DecoratorSet {
-        types,
-        layout,
-        halo_ce: Some(Arc::new(collection)),
-        ..Default::default()
-    }));
-    Ok(LoadedObject::new(path.to_owned(), model, Vec::new()))
+    let key = tags.key(address).map_err(|error| error.to_string())?;
+    let model = LoadedRenderModel { game: tags.game(), generation: Some(Game::of(tag)), ..plain };
+    Ok(LoadedObject::of_mesh(&key, model))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::decorators::decorator_bake::InstancePlacement;
+    use crate::decorators::decorator_rules::DecoratorRules;
+    use crate::decorators::decorator_tag_definitions::DecoratorType;
+
+    #[test]
+    fn an_open_set_packs_the_resolved_mesh_and_omits_missing_types() {
+        let mut set = DecoratorSetDefinition::of_types(vec![DecoratorType::default(); 2]);
+        set.type_meshes = vec![1, -1];
+        set.instance_placements = vec![InstancePlacement { position: [0.0; 3], scale: 1.0 }; 2];
+        let definition = Arc::new(set);
+        let layout = Layout { count: 12, size: 0.0, ..Layout::default() };
+        let plants = scatter(&definition, layout);
+        let count = plants.iter().filter(|plant| plant.type_index == 0).count();
+        assert!(count > 0 && count < plants.len());
+        let patch = decorator_patch_bake(
+            PlacedSet { tag: None, definition: Some(definition.clone()) },
+            &plants,
+            &DecoratorRules::HALO3,
+            [1.0; 3],
+        );
+        assert!(Arc::ptr_eq(patch.sets[0].definition.as_ref().expect("set form"), &definition));
+        assert_eq!(patch.bsps.len(), 1);
+        let baked = &patch.bsps[0].sets[0];
+        assert_eq!(baked.blocks.len(), 1);
+        assert_eq!(baked.blocks[0].mesh_starts, [0, 0]);
+        assert_eq!(baked.instances.len(), count * 16);
+        assert!(baked.instances.chunks_exact(16).all(|plant| plant[7] == 1));
+    }
 }

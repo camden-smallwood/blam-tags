@@ -1,417 +1,417 @@
-//! Halo 2's weather particles on the wgpu renderer (W9b): `render_weather`
-//! (M `0x6ABA80`, `render_scene` step 19) drawing each system of the view's
-//! weather palette entries through the kit's own weather blobs (H2-X's
-//! translator), fed by the engine's still field
-//! (`blam_sim::render::render_weather_halo2`, whose module doc holds the
-//! rules and the divergences).
-//!
-//! - **Pixel side**: rain (`type` 2) the shared vertex colour blob
-//!   (`shared.vertex_color`, `out = COLOR0`), every other type
-//!   `weather.tinted` (`t3 × COLOR0`, the `sprites` bitmap bound to stage 3,
-//!   here to every texture place the translation declares).
-//! - **Vertex side** (written here; the game's weather vertex shader
-//!   `sub_9108A0` was not reduced): each corner's world position through the
-//!   view, its texture coordinate in every `TEXCOORDn`, its colour in
-//!   `COLOR0`. The corners are worked out on the CPU per draw from the view
-//!   (`WeatherLive::corners`) and read from a storage buffer by
-//!   `vertex_index`, as the particles' are; the mesh is a placeholder of as
-//!   many indices.
-//! - **Particles kept between frames** (`M 0x6ACD90`): the still field is
-//!   placed in the world from the first view that draws it, then each draw
-//!   advances it to the scene's clock (`constants.view.time`; standing still
-//!   with Animate off) and wraps it into the view box around that draw's
-//!   camera (`WeatherLive`). Turning the camera leaves the flakes in the
-//!   world; with time they fall. `[deviation]`: one field per material, so
-//!   two views drawing the same scene share (and re-wrap) it.
-//! - **State**: SRCALPHA / INVSRCALPHA, depth LESSEQUAL (reversed:
-//!   `GreaterEqual`), no depth write, nothing culled. The alpha test (> 0)
-//!   changes nothing under that blend with no depth write.
-//! - **Stage**: `h2 weather` right before `h2 transparent`
-//!   ([`weather_stage_at`]), drawing only the instances of the systems the
-//!   view's clusters name (`Halo2Part` sets them and their weights).
-
+//! Halo 2 weather: palette entries in visibility order, each with its plates
+//! before the particles. Weather lives in the view, and billboards expand on
+//! the GPU from one record per particle.
 
 mod plates;
-pub use plates::*;
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock};
 
-use blam_sim::render::render_weather_halo2::{TagWind, WeatherCamera, WeatherLive, WeatherParticle, WeatherParticleSystem, WindModel, weather_fade};
-
-use crate::render::render_structure_halo2::bitmap_texture;
-use crate::render::screen_postprocess_halo2::H2ScreenStage;
-use crate::render::screen_postprocess_halo2::screen_stage;
-use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use crate::rasterizer::rasterizer_shader_definitions::StageSource;
-use blam_sim::render::render_view::View;
-use crate::rasterizer::rasterizer_states::BlendKey;
-use crate::rasterizer::rasterizer_states::CompareKey;
-use crate::rasterizer::rasterizer_states::CullKey;
-use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
-use crate::rasterizer::rasterizer_states::PassState;
-use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
-use crate::rasterizer::rasterizer_states::ShaderId;
-use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render_methods::render_method_submit::StorageData;
-use crate::render_methods::render_method_submit::DrawContext;
-use crate::render_methods::render_method_submit::EntryName;
-use crate::render_methods::render_method_submit::MaterialPasses;
-use crate::render_methods::render_method_submit::PassRef;
-use crate::render_methods::render_method_submit::VertexKind;
-use crate::render::render_visibility::VisibleSet;
-use crate::render::render_stages::DrawOrder;
-use crate::render::render_stages::FrameDesc;
-use crate::render::render_stages::PassFilter;
-use crate::render::render_stages::Select;
-use crate::render::render_stages::StageDesc;
-use crate::render::render_stages::StageKind;
-use crate::render::render_stages::StageView;
-use crate::render::render_stages::TargetRef;
-use crate::render::render_stages::TargetSet;
 use blam_shade::dxbc::{Library, Role};
-use blam_shade::interface::{Attribute, StorageBinding, UniformBlock, ValueType};
-use blam_tags::tag_file_backends::TagSource;
+use blam_shade::interface::TextureKind;
+use blam_shade::stage::ShaderStage;
+use blam_sim::effects::surroundings::WindUse;
+use blam_sim::render::render_weather_halo2::{
+    PlateCamera, PlateFrame, PlateLive, TagWind, WeatherBackgroundPlate, WeatherCamera, WeatherLive,
+    WeatherParticleSystem, WeatherQuad, WeatherSystem, halo2_weather_system_load, weather_cluster_weights, weather_fade,
+};
+use blam_sim::render::render_view::{View, view_frame_of};
+use blam_sim::render_methods::render_method_forms::DefaultImage;
+use blam_sim::scenario::scenario_constants::BspIndex;
+use blam_sim::scenario::scenario_zone_state::Level;
+use blam_sim::sky_atm::weather_shelter::WeatherShelter;
+use blam_sim::structures::structure_cluster_palettes::{cluster_palettes, weather_polyhedra_near};
+use blam_tags::game::GameId;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+use blam_tags::math::real_math::Aabb;
 
-/// The weather stage's entry.
-pub const WEATHER_ENTRY: EntryName = EntryName("h2 weather");
+use crate::effects::weather::WeatherDraw;
+use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
+use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
+use crate::render::render_frame_ids::{StageId, TargetId};
+use crate::render::render_frame_slots::Halo2Slot;
+use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, ViewContext};
+use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
+use crate::render::render_layer_filter::Layer;
+use crate::render::render_mesh::{MeshDesc, MeshPart};
+use crate::render::render_quad_batches::{QuadList, QuadRecord, quad_indices};
+use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_stages::{DrawOverrides, DrawStage, PassFilter, Select, StageDesc, StageView, TargetRef};
+use crate::render::render_visibility::VisibleSet;
+use crate::render::screen_postprocess_halo2::{BlobQuad, BlobRecipe, BlobVertex, H2BlobMaterial, into_picture, pixel_rows, screen_state, view_planes};
+use crate::render::views::game_views::{Halo2Game, Halo2View, Halo2ViewState};
+use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, StorageData};
 
-/// Floats per corner in the storage buffer: position 3, texture
-/// coordinate 2, colour 4.
-pub const CORNER_FLOATS: usize = 9;
+const WEATHER: EntryName = EntryName("h2 weather");
+const EMPTY_RECORD: [u8; size_of::<QuadRecord>()] = [0; size_of::<QuadRecord>()];
+static EMPTY_WEATHER: LazyLock<StorageData> = LazyLock::new(|| StorageData::new(Arc::from(EMPTY_RECORD.as_slice())));
 
-/// The sprites' sampler `[inferred: render_weather sets no sampler state
-/// for stage 3; trilinear, wrapped]`.
-pub const SPRITE_SAMPLER: SamplerState = SamplerState { address: [wgpu::AddressMode::Repeat; 3], filter: Filter::Trilinear, anisotropy: 1, border: None, lod: [None; 2] };
-
-/// Each drawn palette entry's weight this view (`render_weather`'s `v53`),
-/// set by the level each frame and read by the systems' draws; and each
-/// entry's one wind (`TagWind`: the game steps the tag's wind model once a
-/// frame, then its plates and particle systems read it).
 #[derive(Default)]
-pub struct H2WeatherShared {
-    weights: Mutex<HashMap<usize, f32>>,
-    winds: Mutex<HashMap<usize, TagWind>>,
+pub struct Halo2WeatherState {
+    wind: Vec<Option<TagWind>>,
+    plates: Vec<Option<PlateLive>>,
+    particles: Vec<Option<WeatherLive>>,
 }
 
-impl H2WeatherShared {
-    pub fn set(&self, weights: &[(usize, f32)]) {
-        let mut held = self.weights.lock().unwrap_or_else(PoisonError::into_inner);
-        held.clear();
-        held.extend(weights.iter().copied());
-    }
+#[derive(Default)]
+pub struct Halo2WeatherFrame {
+    /// Pairs with `H2WeatherView::feeds`, which keeps palette traversal order.
+    draws: Vec<WeatherPart>,
+    plates: Vec<Option<PlateFrame>>,
+    particles: Vec<Option<StorageData>>,
+}
 
-    pub fn weight(&self, palette: usize) -> Option<f32> {
-        self.weights.lock().unwrap_or_else(PoisonError::into_inner).get(&palette).copied()
-    }
-
-    /// Palette entry `palette`'s wind at clock `time` (`None`: no time
-    /// passes), its tag's `model` set up on the first read: stepped once
-    /// per clock value, whichever of the tag's plates and systems reads it
-    /// first.
-    pub fn wind(&self, palette: usize, model: &WindModel, time: Option<f32>) -> [f32; 3] {
-        let mut winds = self.winds.lock().unwrap_or_else(PoisonError::into_inner);
-        winds.entry(palette).or_insert_with(|| TagWind::new(model, 0x5717_0000 ^ palette as u32)).at(time)
+impl Halo2WeatherFrame {
+    fn plate(&self, id: usize) -> Option<&PlateFrame> {
+        self.plates.get(id)?.as_ref()
     }
 }
 
-/// The pass state (module doc).
-pub fn weather_state() -> PassState {
+#[derive(Clone, Copy)]
+enum WeatherPart {
+    Plate(usize),
+    Particles(usize),
+}
+
+struct Plate {
+    definition: WeatherBackgroundPlate,
+    quad: BlobQuad,
+}
+
+struct Particles {
+    definition: WeatherParticleSystem,
+    slot: u32,
+}
+
+struct Palette {
+    fade_radius: f32,
+    plate_ids: std::ops::Range<usize>,
+    particle_ids: std::ops::Range<usize>,
+}
+
+pub struct Halo2Weather {
+    level: Level,
+    clusters: Vec<(BspIndex, Vec<Option<usize>>)>,
+    palette: Vec<Option<Palette>>,
+    plates: Vec<Plate>,
+    particles: Vec<Particles>,
+    shelter: WeatherShelter,
+}
+
+impl Halo2Weather {
+    pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
+        let Some(loaded) = cx.level else { return Ok(None) };
+        let level = &loaded.level;
+        let palette_rows = &level.scenario.cluster_palettes.weather;
+        if palette_rows.is_empty() {
+            return Ok(None);
+        }
+        let Some(library) = H2BlobMaterial::library(cx) else { return Ok(None) };
+        let clusters: Vec<_> = level.bsps.iter().map(|bsp| {
+            let rows = cluster_palettes(&level.scenario, bsp.index, &bsp.structure.parts.palettes);
+            (bsp.index, rows.clusters.into_iter().map(|row| row.source.and(row.weather).map(|entry| entry as usize)).collect::<Vec<_>>())
+        }).collect();
+        let mut plates = Vec::new();
+        let mut particles = Vec::new();
+        let mut palette = Vec::new();
+        for (i, row) in palette_rows.iter().enumerate() {
+            let used = clusters.iter().any(|(_, rows)| rows.contains(&Some(i)));
+            let system = row.particle_system.as_ref().filter(|_| used).and_then(|tag| cx.tags.noted(halo2_weather_system_load(cx.tags, tag)));
+            let Some(WeatherSystem { systems, background_plates, fade_radius, .. }) = system else { palette.push(None); continue };
+            let first_plate = plates.len();
+            for definition in background_plates {
+                match plates::material(cx, &library, &definition, plates.len())? {
+                    Ok(material) => plates.push(Plate { definition, quad: BlobQuad::new(sink, Layer::Weather, vec![material]) }),
+                    Err(why) => cx.note(why),
+                }
+            }
+            let first_particles = particles.len();
+            for definition in systems.into_iter().filter(|system| system.max_particles > 0) {
+                match particle_slot(cx, sink, &library, &definition, particles.len())? {
+                    Ok(slot) => particles.push(Particles { definition, slot }),
+                    Err(why) => cx.note(why),
+                }
+            }
+            palette.push(Some(Palette { fade_radius, plate_ids: first_plate..plates.len(), particle_ids: first_particles..particles.len() }));
+        }
+        if plates.is_empty() && particles.is_empty() {
+            return Ok(None);
+        }
+        let mut bounds = Aabb::EMPTY;
+        for bsp in &level.bsps {
+            let [min, max] = bsp.structure.world_bounds;
+            for axis in 0..3 {
+                bounds.min[axis] = bounds.min[axis].min(min[axis]);
+                bounds.max[axis] = bounds.max[axis].max(max[axis]);
+            }
+        }
+        let shelter = WeatherShelter::build(&level.collision, bounds, 512);
+        Ok(Some(Self { level: level.clone(), clusters, palette, plates, particles, shelter }))
+    }
+
+    fn stage(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>, part: WeatherPart, count: u32) {
+        let view = &cx.input.view;
+        let stage = match part {
+            WeatherPart::Plate(id) => self.plates[id].quad.stage(
+                StageId::WeatherPlates, plates::ENTRY, view, crate::render::screen_postprocess_halo2::into_color(TargetRef::Ldr),
+                &[TargetRef::Frame(TargetId::DepthAsColor)],
+            ),
+            WeatherPart::Particles(id) => {
+                let slot = self.particles[id].slot;
+                let visible = VisibleSet::new(vec![(slot, 1.0)], Vec::new());
+                let overrides = DrawOverrides { indices: vec![(slot, 0, 0..count * 6)], ..DrawOverrides::default() };
+                let draw = DrawStage {
+                    select: Select { tags: DrawableTags::SCREEN, pass: PassFilter::All },
+                    entry: WEATHER,
+                    overrides: Some(Arc::new(overrides)),
+                    ..DrawStage::default()
+                };
+                StageDesc {
+                    targets: into_picture(),
+                    depth_read_only: true,
+                    view: Some(Arc::new(StageView { view: *view, visible: Some(visible), viewport: None })),
+                    ..StageDesc::draw(StageId::Weather, draw)
+                }
+            }
+        };
+        out.push(Halo2Slot::Weather, stage);
+    }
+}
+
+impl LayerOutput for Halo2Weather {
+    fn rebase(&mut self, at: SceneBase) {
+        for plate in &mut self.plates {
+            plate.quad.rebase(at);
+        }
+        for particles in &mut self.particles {
+            particles.slot += at.instance;
+        }
+    }
+}
+
+impl FrameFeature<Halo2Game> for Halo2Weather {
+    fn view(&self, cx: &ViewContext<'_>, state: &mut Halo2ViewState, out: &mut Halo2View) {
+        let Some(visible) = cx.visible.filter(|visible| !visible.outside) else { return };
+        let Some(at) = visible.start else { return };
+        let weather_of = |cluster: blam_sim::structures::structure_bsp_constants::ClusterReference| {
+            self.clusters.iter().find(|(bsp, _)| *bsp == cluster.bsp)?.1.get(usize::from(cluster.cluster)).copied().flatten()
+        };
+        let camera = WeatherCamera::of(&cx.input.view);
+        let plate_camera = PlateCamera::of(&camera, view_planes(&cx.input.view)[1]);
+        let weights = weather_cluster_weights(&self.level.portals, at, camera.position, &visible.clusters, &weather_of);
+        let state = &mut state.light.weather.halo2;
+        state.wind.resize_with(self.palette.len(), || None);
+        state.plates.resize_with(self.plates.len(), || None);
+        state.particles.resize_with(self.particles.len(), || None);
+        let frame = &mut out.weather.halo2;
+        frame.plates.resize_with(self.plates.len(), || None);
+        frame.particles.resize_with(self.particles.len(), || None);
+        let all = self.level.bsp(at.bsp).map_or(&[][..], |bsp| &bsp.structure.parts.palettes.weather_polyhedra);
+        out.weather.wind = self.level.wind.at(Some(at), camera.position, cx.time, WindUse::default());
+        for (palette_id, distance) in weights {
+            let Some(palette) = self.palette.get(palette_id).and_then(Option::as_ref) else { continue };
+            let weight = weather_fade(distance, palette.fade_radius);
+            if weight <= 0.0 {
+                continue;
+            }
+            let model = palette.plate_ids.clone().next().map(|id| &self.plates[id].definition.wind.model)
+                .or_else(|| palette.particle_ids.clone().next().map(|id| &self.particles[id].definition.wind.model));
+            let Some(model) = model else { continue };
+            let seed = 0x5717_0000 ^ palette_id as u32;
+            let tag_wind = state.wind[palette_id].get_or_insert_with(|| TagWind::new(model, seed)).at(cx.time);
+            let cluster = visible.clusters.iter().copied().find(|&cluster| weather_of(cluster) == Some(palette_id));
+            let level_wind = self.level.wind.at(cluster, camera.position, cx.time, WindUse::default());
+            let wind = std::array::from_fn(|axis| tag_wind[axis] + level_wind[axis]);
+            for id in palette.plate_ids.clone() {
+                let definition = &self.plates[id].definition;
+                let live = state.plates[id].get_or_insert_with(|| PlateLive::new(definition, 0x91A7_E000 ^ id as u32));
+                frame.plates[id] = Some(live.frame(definition, &plate_camera, cx.time, wind));
+                frame.draws.push(WeatherPart::Plate(id));
+                out.weather.feeds.push(WeatherDraw::System { set: id as u32, weight });
+            }
+            for id in palette.particle_ids.clone() {
+                let definition = &self.particles[id].definition;
+                let side = definition.view_box.into_iter().fold(0.0f32, f32::max);
+                let dry: Vec<_> = weather_polyhedra_near(all, GameId::Halo2, camera.position, side).into_iter().map(|id| &all[id as usize]).collect();
+                let live = state.particles[id].get_or_insert_with(|| WeatherLive::new(definition, &camera, 0x11FE_0000 ^ ((palette_id as u32) << 8) ^ definition.max_particles));
+                live.advance_with_shelter(definition, cx.time, &camera, wind, &dry, &self.shelter);
+                let records: Vec<_> = live.quads(definition, &camera, distance, palette.fade_radius).map(quad_record).collect();
+                if records.is_empty() {
+                    continue;
+                }
+                frame.particles[id] = Some(StorageData::new(Arc::from(bytemuck::cast_slice::<QuadRecord, u8>(&records))));
+                let mut list = QuadList::default();
+                list.records = records;
+                frame.draws.push(WeatherPart::Particles(id));
+                out.weather.feeds.push(WeatherDraw::Quads { feed: Arc::new(list), weight });
+            }
+        }
+    }
+
+    fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
+        let Some(view) = cx.game.halo2() else { return };
+        for (&part, feed) in view.weather.halo2.draws.iter().zip(&view.weather.feeds) {
+            let count = match feed {
+                WeatherDraw::Quads { feed, .. } => feed.records.len() as u32,
+                WeatherDraw::System { .. } => 1,
+                WeatherDraw::Rain { .. } => continue,
+            };
+            self.stage(cx, out, part, count);
+        }
+    }
+
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
+        for palette in self.palette.iter().flatten() {
+            for id in palette.plate_ids.clone() {
+                self.stage(cx, out, WeatherPart::Plate(id), 1);
+            }
+            for id in palette.particle_ids.clone() {
+                self.stage(cx, out, WeatherPart::Particles(id), 1);
+            }
+        }
+    }
+}
+
+fn particle_slot(cx: &LoadCx<'_>, sink: &mut SceneSink, library: &Library, system: &WeatherParticleSystem, id: usize) -> Result<Result<u32, String>, LoadError> {
+    let role = if system.kind.streaks() { Role::VertexColor } else { Role::WeatherTinted };
+    if !system.kind.streaks() && system.sprites.is_none() {
+        return Ok(Err("Halo 2 weather: a sprite system has no sprites bitmap".to_owned()));
+    }
+    let image = cx.materials()?.textures.bitmap(cx.tags, system.sprites.as_ref(), DefaultImage::White, TextureKind::D2, SamplerState::wrap());
     let over = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
-    PassState {
-        blend: [BlendKey::new(Some(wgpu::BlendState { color: over, alpha: over })); 4],
-        depth_write: false,
-        depth_compare: CompareKey::new(wgpu::CompareFunction::GreaterEqual),
-        cull: CullKey::NONE,
-        write_mask: [wgpu::ColorWrites::ALL.bits() as u8; 4],
-        ..PassState::default()
+    let material = H2BlobMaterial::with_storage(library, role, BlobRecipe {
+        entry: WEATHER,
+        vertex: BlobVertex::Own { stage: weather_vertex, rows: 7, layout: placeholder_layout().id(), attributes: Vec::new() },
+        state: screen_state(crate::rasterizer::rasterizer_states::BlendKey::new(Some(wgpu::BlendState {
+            color: over,
+            alpha: over,
+        })), wgpu::CompareFunction::GreaterEqual),
+        blend_constant: None,
+        texture: &|_| image.clone(),
+        constants: &[],
+        values: Arc::new(|draw, rows| {
+            let camera = view_frame_of(draw.view);
+            let vector = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
+            rows.vertex(0, &draw.view.view_projection());
+            rows.vertex(4, &[vector(camera.right), vector(camera.up), vector(camera.forward)]);
+        }),
+    }, Arc::new(move |draw| {
+        draw.frame.game.halo2().and_then(|view| view.weather.halo2.particles.get(id)?.clone()).unwrap_or_else(|| EMPTY_WEATHER.clone())
+    }));
+    let material = match material { Ok(material) => material, Err(why) => return Ok(Err(why)) };
+    let material = sink.material(MaterialEntry { passes: material, origin: None, wants_scope_camera: false });
+    let indices: Vec<_> = quad_indices(0..system.max_particles).collect();
+    let part = MeshPart::new(0, indices.len() as u32, material);
+    let mesh = sink.mesh(MeshDesc::new(placeholder_layout(), vec![0u8; 16], indices, vec![part], Aabb::default()));
+    Ok(Ok(sink.instance(Instance {
+        mesh,
+        transform: IDENTITY_TRANSFORM,
+        lighting: InstanceLighting::None,
+        cubemap: None,
+        fade: Default::default(),
+        cluster: None,
+        tags: DrawableTags::SCREEN,
+        pick: PickId::NONE,
+        object: None,
+        parts: PartChoice::All,
+        layer: Layer::Weather,
+    })))
+}
+
+fn quad_record(quad: WeatherQuad) -> QuadRecord {
+    let white = |alpha| [1.0, 1.0, 1.0, alpha];
+    let (center, half, alpha, axis, kind) = match quad {
+        WeatherQuad::Sprite { center, half, alpha } => (center, [half; 2], [alpha; 2], [0.0; 3], QuadRecord::FACING),
+        WeatherQuad::Streak { head, tail, half, alpha } => {
+            let center = std::array::from_fn(|k| (head[k] + tail[k]) * 0.5);
+            let axis = std::array::from_fn(|k| head[k] - tail[k]);
+            let length = blam_tags::math::real_math::length(axis);
+            (center, [half, length * 0.5], [alpha[1], alpha[0]], axis, QuadRecord::STREAK | QuadRecord::TWO_ENDS)
+        }
+    };
+    QuadRecord {
+        center, half, axis, kind, rotation: 0.0, registration: [0.0; 2], uv: [0.0, 0.0, 1.0, 1.0],
+        color: white(alpha[0]), tint: white(alpha[1]),
     }
 }
 
-/// The blob a system draws with (module doc).
-pub fn weather_role(system: &WeatherParticleSystem) -> Role {
-    if system.kind.streaks() { Role::VertexColor } else { Role::WeatherTinted }
-}
-
-/// The vertex stage for a pixel shader of `rows` `cb0` rows: its block is
-/// those rows, then the view-projection; the corners come from storage.
-pub fn weather_vertex_stage(rows: u32) -> ShaderStage {
-    let pad = if rows > 0 { format!("    pixel_rows: array<vec4<f32>, {rows}>,\n") } else { String::new() };
+fn weather_vertex(rows: u32) -> Arc<ShaderStage> {
+    let pad = pixel_rows(rows);
     let mut outputs = String::new();
     let mut writes = String::new();
     for n in 0..8 {
         let _ = writeln!(outputs, "    @location({}) tc{n}: vec4<f32>,", 3 + n);
         let _ = writeln!(writes, "    out.tc{n} = vec4<f32>(uv, 0.0, 1.0);");
     }
-    let source = format!(
-        r#"struct WeatherBlock {{
+    // QuadRecord's fields have the same 96-byte layout as the shared quad program.
+    let source = format!(r"struct WeatherBlock {{
 {pad}    view_projection: mat4x4<f32>,
+    right: vec4<f32>,
+    up: vec4<f32>,
+    forward: vec4<f32>,
 }}
-@group(0) @binding(0) var<uniform> weather: WeatherBlock;
-@group(2) @binding(0) var<storage, read> corners: array<f32>;
-
+@group(3) @binding(3) var<uniform> weather: WeatherBlock;
+struct QuadRecord {{
+    center: vec3<f32>, rotation: f32,
+    half: vec2<f32>, registration: vec2<f32>,
+    uv: vec4<f32>, color: vec4<f32>, tint: vec4<f32>,
+    axis: vec3<f32>, kind: u32,
+}}
+@group(2) @binding(0) var<storage, read> quads: array<QuadRecord>;
 struct VsOut {{
     @builtin(position) position: vec4<f32>,
     @location(1) color0: vec4<f32>,
     @location(2) color1: vec4<f32>,
 {outputs}}}
-
+fn unit_or_zero(v: vec3<f32>) -> vec3<f32> {{
+    return v / max(length(v), 0.0001);
+}}
 @vertex
 fn vs_h2_weather(@builtin(vertex_index) index: u32) -> VsOut {{
-    var out: VsOut;
-    let base = index * {CORNER_FLOATS}u;
-    let position = vec3<f32>(corners[base], corners[base + 1u], corners[base + 2u]);
-    let uv = vec2<f32>(corners[base + 3u], corners[base + 4u]);
-    var clip = weather.view_projection * vec4<f32>(position, 1.0);
+    let quad = quads[index / 4u];
+    let corner = vec2<f32>(f32(index & 1u), f32((index >> 1u) & 1u));
+    let offset = (corner * 2.0 - vec2<f32>(1.0)) * quad.half;
+    var across = weather.right.xyz;
+    var up = weather.up.xyz;
+    if ((quad.kind & 15u) == {streak}u) {{
+        up = unit_or_zero(quad.axis);
+        across = unit_or_zero(cross(up, weather.forward.xyz));
+    }}
+    var clip = weather.view_projection * vec4<f32>(quad.center + across * offset.x + up * offset.y, 1.0);
     clip.y = -clip.y;
+    let uv = mix(quad.uv.xw, quad.uv.zy, corner);
+    var out: VsOut;
     out.position = clip;
-    out.color0 = vec4<f32>(corners[base + 5u], corners[base + 6u], corners[base + 7u], corners[base + 8u]);
+    out.color0 = select(quad.color, quad.tint, (quad.kind & {two_ends}u) != 0u && corner.y > 0.0);
     out.color1 = vec4<f32>(1.0);
 {writes}    return out;
 }}
-"#
-    );
-    ShaderStage { label: "halo 2 weather vertex", source: StageSource::Wgsl(Arc::from(source)), entry: "vs_h2_weather".to_owned() }
-}
-
-/// The view's camera as the field's corners want it.
-pub fn weather_camera(view: &View) -> WeatherCamera {
-    let m = &view.view;
-    let p11 = view.projection[1][1];
-    WeatherCamera {
-        position: view.position,
-        forward: view.forward,
-        up: [m[0][1], m[1][1], m[2][1]],
-        pixel_scale: p11 * view.size[1] as f32 * 0.5,
-        height: view.size[1] as f32,
-        frustum_height: if p11 != 0.0 { 2.0 / p11 } else { 2.0 },
-    }
-}
-
-/// `corners` as the storage buffer's floats, padded with transparent
-/// corners at the origin to `capacity` corners.
-pub fn corner_bytes(corners: &[blam_sim::render::render_weather_halo2::WeatherCorner], capacity: usize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(capacity * CORNER_FLOATS * 4);
-    for corner in corners.iter().take(capacity) {
-        for value in corner.position.iter().chain(&corner.uv).chain(&corner.color) {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-    }
-    bytes.resize(capacity * CORNER_FLOATS * 4, 0);
-    bytes
-}
-
-/// One weather particle system of one palette entry as a material.
-pub struct H2WeatherMaterial {
-    palette: usize,
-    system: WeatherParticleSystem,
-    field: Arc<[WeatherParticle]>,
-    /// The particles as the game keeps them, placed on the first draw.
-    live: Mutex<Option<WeatherLive>>,
-    fade_radius: f32,
-    stage: H2ScreenStage,
-    vertex: ShaderStage,
-    pass_ref: PassRef,
-    textures: Vec<MaterialTexture>,
-    shared: Arc<H2WeatherShared>,
-}
-
-impl H2WeatherMaterial {
-    /// `system` of palette entry `palette` (its tag's `fade_radius`), its
-    /// still `field`, from `library`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        library: &Library,
-        source: &TagSource,
-        palette: usize,
-        system: WeatherParticleSystem,
-        field: Arc<[WeatherParticle]>,
-        fade_radius: f32,
-        shared: Arc<H2WeatherShared>,
-    ) -> Result<Self, String> {
-        let role = weather_role(&system);
-        let stage = screen_stage(library, role)?;
-        let rows = stage.rows as usize * 16;
-        let vertex = weather_vertex_stage(stage.rows);
-        let mut interface = (*stage.interface).clone();
-        interface.block = Some(UniformBlock { size: (rows + 64) as u32, members: Vec::new() });
-        interface.attributes = vec![Attribute { semantic: "POSITION0".to_owned(), location: 0, ty: ValueType::Float }];
-        interface.buffers = vec![StorageBinding { name: "corners".to_owned(), binding: 0 }];
-        let pass_ref = PassRef {
-            vertex: vertex.id(),
-            fragment: Some(stage.fragment.id()),
-            layout: crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout().id(),
-            interface: Some(Arc::new(interface)),
-            state: weather_state(),
-        };
-        let sprite = system.sprites.as_ref().map(|r| bitmap_texture(source, &r.path, 0, SPRITE_SAMPLER));
-        let textures = stage.texture_slots.iter().filter_map(|_| sprite.clone()).collect::<Vec<_>>();
-        if textures.len() != stage.texture_slots.len() {
-            return Err(format!("{}: a sprite system with no sprites bitmap", role.name()));
-        }
-        Ok(Self { palette, system, field, live: Mutex::new(None), fade_radius, stage, vertex, pass_ref, textures, shared })
-    }
-
-    /// Corners its placeholder holds: six a particle.
-    pub fn capacity(&self) -> u32 {
-        (self.system.max_particles as usize * 6) as u32
-    }
-
-    /// The live field's seed (`[deviation]`: the mass and turbulence the
-    /// still field does not keep are drawn again from it).
-    fn live_seed(&self) -> u32 {
-        0x11FE_0000 ^ ((self.palette as u32) << 8) ^ self.system.max_particles
-    }
-
-    /// The corners one draw from `view` at clock `time` reads, at the
-    /// entry's weight: the live field advanced to `time` and wrapped around
-    /// the view's camera (module doc).
-    pub fn corners(&self, view: &View, time: f32) -> Vec<u8> {
-        let fade = self.shared.weight(self.palette).map_or(1.0, |weight| weather_fade(weight, self.fade_radius));
-        let camera = weather_camera(view);
-        let blowing = self.shared.wind(self.palette, &self.system.wind.model, Some(time));
-        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        let live = live.get_or_insert_with(|| WeatherLive::place(&self.system, &self.field, &camera, self.live_seed()));
-        live.advance(&self.system, time, &camera, blowing);
-        corner_bytes(&live.corners(&self.system, &camera, fade), self.capacity() as usize)
-    }
-
-    /// The block for one draw: `cb0` (no constants: zero) then the
-    /// view-projection.
-    pub fn block_for(&self, view: &View) -> Vec<u8> {
-        let mut bytes = vec![0u8; self.stage.rows as usize * 16];
-        for value in view.view_projection().iter().flatten() {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        bytes
-    }
-}
-
-impl MaterialPasses for H2WeatherMaterial {
-    fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
-        let _ = vertex;
-        (entry == WEATHER_ENTRY).then(|| self.pass_ref.clone())
-    }
-
-    fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
-        if entry == WEATHER_ENTRY { self.textures.clone() } else { Vec::new() }
-    }
-
-    fn draw_block(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<Vec<u8>> {
-        (entry == WEATHER_ENTRY).then(|| self.block_for(draw.view))
-    }
-
-    fn draw_storage(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<StorageData> {
-        if entry != WEATHER_ENTRY {
-            return Vec::new();
-        }
-        // An entry no cluster in view names is only loaded ahead: its field
-        // is placed around the camera that first draws it.
-        let corners = match self.shared.weight(self.palette) {
-            Some(_) => self.corners(draw.view, draw.scene.constants.view.time),
-            None => corner_bytes(&[], self.capacity() as usize),
-        };
-        vec![StorageData::new(Arc::from(corners))]
-    }
-
-    fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        [&self.vertex, &self.stage.fragment].into_iter().find(|stage| stage.id() == id).cloned()
-    }
-}
-
-/// Insert the `h2 weather` stage right before `h2 transparent` (step 19),
-/// drawing `instances` alone; false (and nothing added) without either.
-pub fn weather_stage_at(frame: &mut FrameDesc, view: View, instances: Vec<u32>) -> bool {
-    let Some(at) = frame.stages.iter().position(|stage| stage.name == "h2 transparent") else { return false };
-    if instances.is_empty() {
-        return false;
-    }
-    let visible = VisibleSet { instances: instances.into_iter().map(|i| (i, 1.0)).collect(), objects: Vec::new() };
-    frame.stages.insert(at, StageDesc {
-        name: "h2 weather",
-        kind: StageKind::Draw,
-        targets: TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
-        select: Select { tags: crate::render::screen_postprocess_halo2::H2_SCREEN, pass: PassFilter::All },
-        entry: WEATHER_ENTRY,
-        order: DrawOrder::StateSorted,
-        view: Some(Arc::new(StageView { view, visible: Some(visible), viewport: None })),
-        depth_read_only: true,
-        ..StageDesc::default()
-    });
-    true
+", streak = QuadRecord::STREAK, two_ends = QuadRecord::TWO_ENDS);
+    ShaderStage::wgsl("halo 2 weather vertex", source, "vs_h2_weather")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_sim::render::render_weather_halo2::{WeatherCorner, WeatherKind};
 
-    /// The storage holds exactly `capacity` corners, the drawn ones first;
-    /// the padding is transparent (the control: a corner past the capacity
-    /// is dropped, not written over the next buffer).
     #[test]
-    fn corners_pack_to_the_capacity() {
-        let corner = WeatherCorner { position: [1.0, 2.0, 3.0], uv: [0.5, 0.25], color: [1.0, 1.0, 1.0, 0.5] };
-        let bytes = corner_bytes(&[corner; 3], 6);
-        assert_eq!(bytes.len(), 6 * CORNER_FLOATS * 4);
-        let float = |i: usize| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
-        assert_eq!((float(0), float(3), float(8)), (1.0, 0.5, 0.5));
-        assert_eq!(float(3 * CORNER_FLOATS + 8), 0.0, "padding alpha 0");
-        assert_eq!(corner_bytes(&[corner; 8], 6).len(), 6 * CORNER_FLOATS * 4);
+    fn a_streak_keeps_its_endpoints_and_alphas_in_one_quad() {
+        let record = quad_record(WeatherQuad::Streak { head: [1.0, 2.0, 4.0], tail: [1.0, 2.0, 0.0], half: 0.25, alpha: [1.0, 0.25] });
+        assert_eq!(record.center, [1.0, 2.0, 2.0]);
+        assert_eq!(record.half, [0.25, 2.0]);
+        assert_eq!(record.axis, [0.0, 0.0, 4.0]);
+        assert_eq!((record.tint[3], record.color[3]), (1.0, 0.25));
     }
 
-    /// The camera the corners use is the view's: up orthogonal to forward,
-    /// the pixel scale `P₁₁·h/2`; rain picks the vertex colour blob and
-    /// snow the tinted one (the control: they differ).
     #[test]
-    fn the_camera_and_the_roles_follow_the_view_and_the_type() {
-        let view = blam_sim::camera::flying_camera::FlyingCamera::default().view([640, 480]);
-        let camera = weather_camera(&view);
-        use blam_tags::math::real_math::dot;
-        assert!(dot(camera.forward, camera.up).abs() < 1e-5 && (dot(camera.up, camera.up) - 1.0).abs() < 1e-4);
-        assert!((camera.pixel_scale - view.projection[1][1] * 240.0).abs() < 1e-3);
-        assert!((camera.frustum_height * view.projection[1][1] - 2.0).abs() < 1e-5);
-        let rain = WeatherParticleSystem { kind: WeatherKind::Rain, ..WeatherParticleSystem::default() };
-        let snow = WeatherParticleSystem { kind: WeatherKind::Snow, ..WeatherParticleSystem::default() };
-        assert_eq!(weather_role(&rain), Role::VertexColor);
-        assert_eq!(weather_role(&snow), Role::WeatherTinted);
-    }
-
-    /// The vertex stage parses and validates in naga with a pixel block of
-    /// any size (the control: a block of 0 rows declares no pad member).
-    #[test]
-    fn the_vertex_stage_validates() {
+    fn translated_weather_uses_the_draw_block_and_one_record_per_quad() {
+        use blam_shade::stage::StageSource;
         for rows in [0, 3] {
-            let stage = weather_vertex_stage(rows);
-            let StageSource::Wgsl(text) = &stage.source else { unreachable!() };
-            assert_eq!(text.contains("pixel_rows"), rows > 0);
+            let stage = weather_vertex(rows);
+            let StageSource::Wgsl(text) = stage.source() else { panic!("WGSL") };
             let module = naga::front::wgsl::parse_str(text).unwrap_or_else(|error| panic!("{}", error.emit_to_string(text)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("valid");
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("valid vertex stage");
         }
-    }
-
-    /// One palette entry, one wind: two of its systems (or plates) reading
-    /// it in a frame get the same wind, stepped once (the control: the old
-    /// per-copy stepping, each its own state and generator, diverges); a
-    /// clock standing still reads it again unchanged.
-    #[test]
-    fn a_tags_systems_share_its_wind() {
-        use blam_sim::render::render_weather_halo2::WindState;
-        let model = WindModel { primary: [0.0, 180.0, 10.0], primary_rate: 1.0, primary_min_strength: 1.0, gust: [10.0; 3], gust_direction_rate: 1.0, gust_strength_rate: 1.0, gust_cone_angle: 0.5 };
-        let shared = H2WeatherShared::default();
-        let mut seen = Vec::new();
-        for k in 0..10 {
-            let t = Some(k as f32 / 30.0);
-            let system = shared.wind(2, &model, t);
-            let plate = shared.wind(2, &model, t);
-            assert_eq!(system, plate, "frame {k}");
-            seen.push(system);
-        }
-        assert!(seen.windows(2).any(|w| w[0] != w[1]));
-        assert_eq!(shared.wind(2, &model, None), seen[9]);
-        let (mut ra, mut rb) = (blam_sim::math::random_math::Random(1), blam_sim::math::random_math::Random(2));
-        let (mut a, mut b) = (WindState::new(&model, &mut ra), WindState::new(&model, &mut rb));
-        assert!((0..10).any(|_| a.step(1.0 / 30.0, &mut ra) != b.step(1.0 / 30.0, &mut rb)), "the control: per-copy winds diverge");
     }
 }

@@ -1,180 +1,150 @@
-//! Reading a Halo 2 decorator set, its shaders' sprite plates too.
+//! Reading a Halo 2 decorator set, its shaders' sprite plates too, and
+//! finishing it as its load step does.
 
-use crate::tag_files::tag_fields::elements;
-use crate::tag_files::tag_fields::has_flag;
-use crate::tag_files::tag_loader::TagLoader;
-use crate::decorators::decorator_tag_definitions::read::unsigned_short;
+use blam_tags::TagStruct;
+use blam_tags::bitmap::BitmapHeader;
+use blam_tags_definitions::runtime::TagReference;
+
 use super::{Class, ClassKind, Halo2Set, Permutation, Plate, RawVertex, Sprite};
-use blam_tags::bitmap::BitmapDefinition;
-use blam_tags::{TagFieldData, TagFile, TagStruct};
+use crate::decorators::decorators_halo2::placement::{Record, lighting_terms};
+use crate::tag_files::TagLoadError;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
-/// The set `tag`; `notes` gains what the preview shows without, and why.
-pub fn read_halo_2_set(
-    tag: &TagFile,
-    reader: Option<&TagLoader>,
-    notes: &mut Vec<String>,
-) -> Result<Halo2Set, String> {
-    let root = tag.root();
-    let shaders: Vec<String> = elements(root, "shaders")
-        .iter()
-        .map(|element| {
-            element
-                .read_tag_ref_path("shader")
-                .map(|path| path.trim().to_owned())
-                .unwrap_or_default()
+impl RuntimeTag for Halo2Set {
+    type Params = ();
+    const LAYER: u8 = layer::GEOMETRY;
+
+    fn build(cx: &BuildContext<'_>, _params: &()) -> Result<Self, TagLoadError> {
+        let file = format!("{}.decorator_set", cx.key().name);
+        let tag = cx.own()?;
+        let root = tag.root();
+        let classes: Vec<Class> = root.elements("classes").iter().map(|element| read_class(element, &file, cx)).collect();
+        if classes.iter().all(|class| class.permutations.is_empty()) {
+            return Err(TagLoadError::NotUsable { file, why: "it has no permutations".into() });
+        }
+        let shader_elements = root.elements("shaders");
+        let shaders = shader_elements.iter().map(|element| element.reference("shader"));
+        let ranges = root.elements("models");
+        // Shorts in the tag, starts and counts into a buffer of `u16`s; so are
+        // the indices themselves.
+        let range = |model: &TagStruct<'_>| {
+            let start = usize::from(model.int("index start") as u16);
+            start..start + usize::from(model.int("index count") as u16)
+        };
+        Ok(Self {
+            plates: shaders.clone().map(|shader| read_plate(&reference(shader?), cx)).collect(),
+            shaders: shaders.map(|shader| shader.map(|shader| shader.name.to_owned()).unwrap_or_default()).collect(),
+            classes,
+            models: ranges.iter().map(range).collect(),
+            vertices: root.elements("raw vertices").iter().map(read_vertex).collect(),
+            indices: root.elements("indices").iter().map(|index| u32::from(index.int("index") as u16)).collect(),
+            light_terms: lighting_terms(root.real("lighting min scale"), root.real("lighting max scale")),
+            records: Vec::new(),
         })
-        .collect();
-    let classes: Vec<Class> = elements(root, "classes")
-        .iter()
-        .map(|element| read_class(*element, notes))
-        .collect();
-    if classes.iter().all(|class| class.permutations.is_empty()) {
-        return Err("This decorator set has no permutations.".to_owned());
     }
-    let models = elements(root, "models")
-        .iter()
-        .map(|model| {
-            // Shorts in the tag, starts and counts into a `u16` buffer.
-            let start = unsigned_short(model.read_int_any("index start").unwrap_or(0));
-            let count = unsigned_short(model.read_int_any("index count").unwrap_or(0));
-            start..start + count
-        })
-        .collect();
-    let vertices = elements(root, "raw vertices")
-        .iter()
-        .map(|vertex| read_vertex(*vertex))
-        .collect::<Vec<_>>();
-    let indices = elements(root, "indices")
-        .iter()
-        // `short_integer`s, read unsigned as an index buffer of `u16`s is.
-        .map(|index| index.read_int_any("index").unwrap_or(0) as u16 as u32)
-        .collect::<Vec<_>>();
-    let plates = shaders
-        .iter()
-        .map(|shader| reader.and_then(|reader| read_plate(reader, shader)))
-        .collect();
-    Ok(Halo2Set {
-        shaders,
-        plates,
-        classes,
-        models,
-        vertices: vertices.into(),
-        indices: indices.into(),
-        records: Vec::new(),
+
+    fn heap_bytes(&self) -> usize {
+        let shaders: usize = self.shaders.iter().map(|path| size_of::<String>() + path.capacity()).sum();
+        let plate = |plate: &Plate| -> usize {
+            plate.sequences.iter().map(|sprites| size_of::<Vec<Sprite>>() + sprites.capacity() * size_of::<Sprite>()).sum()
+        };
+        let plates: usize = self.plates.iter().map(|at| size_of::<Option<Plate>>() + at.as_ref().map_or(0, plate)).sum();
+        let class = |class: &Class| -> usize {
+            let names: usize = class.permutations.iter().map(|permutation| permutation.name.capacity()).sum();
+            size_of::<Class>() + class.name.capacity() + names + class.permutations.capacity() * size_of::<Permutation>()
+        };
+        shaders
+            + plates
+            + self.classes.iter().map(class).sum::<usize>()
+            + self.models.capacity() * size_of::<std::ops::Range<usize>>()
+            + size_of_val(&*self.vertices)
+            + size_of_val(&*self.indices)
+            + self.records.capacity() * size_of::<Record>()
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
+}
+
+fn reference(at: blam_tags::TagReferenceAt<'_>) -> TagReference {
+    TagReference { group: Some(at.group), path: at.name.to_owned() }
+}
+
+fn read_class(element: &TagStruct<'_>, file: &str, cx: &BuildContext<'_>) -> Class {
+    let name = element.string_id("name").to_owned();
+    let kind_name = element.option("type");
+    let kind = ClassKind::from_option_name(&kind_name);
+    if kind.is_none() {
+        cx.note(format!("{file}: class \"{name}\" has the type \"{kind_name}\", which the game does not know, so it draws nothing"));
+    }
+    Class { name, kind, permutations: element.elements("permutations").iter().map(read_permutation).collect() }
+}
+
+/// A permutation, its scale finished as its load step (0x80C0B0) does: a bound
+/// of 0 is 1.
+fn read_permutation(element: &TagStruct<'_>) -> Permutation {
+    Permutation {
+        name: element.string_id("name").to_owned(),
+        shader: element.index("shader"),
+        align_to_normal: element.has_flag("flags", "align to normal"),
+        index: usize::try_from(element.int("index")).unwrap_or(0),
+        distribution_weight: element.int("distribution weight").max(0) as f32,
+        scale: finished_scale(element.bounds("scale")),
+        tints: ["tint 1", "tint 2"].map(|name| element.rgb(name)),
+        base_map_tint: element.real("base map tint percentage").clamp(0.0, 1.0),
+        lightmap_tint: element.real("lightmap tint percentage").clamp(0.0, 1.0),
+        fade: match &*element.option("fade distance") {
+            "close" => Some(0.375),
+            "medium" => Some(0.1875),
+            "far" => Some(0.125),
+            _ => None,
+        },
+    }
+}
+
+fn finished_scale(stored: [f32; 2]) -> [f32; 2] {
+    stored.map(|bound| if bound == 0.0 { 1.0 } else { bound })
+}
+
+fn read_vertex(element: &TagStruct<'_>) -> RawVertex {
+    let vector = |name: &str| {
+        let vector = element.read_vec3(name);
+        [vector.i, vector.j, vector.k]
+    };
+    let position = element.read_point3d("position");
+    let texcoord = element.read_point2d("texcoord");
+    RawVertex {
+        position: [position.x, position.y, position.z],
+        normal: vector("normal"),
+        tangent: vector("tangent"),
+        binormal: vector("binormal"),
+        texcoord: [texcoord.x, texcoord.y],
+    }
+}
+
+/// The sprites of the base map that `shader`'s `parameters` name. `None`, with
+/// a note, where one of the two tags does not load.
+fn read_plate(shader: &TagReference, cx: &BuildContext<'_>) -> Option<Plate> {
+    let shader = cx.noted(cx.tag(shader))?;
+    let parameters = shader.root().elements("parameters");
+    let base_map = parameters.iter().find(|parameter| parameter.string_id("name") == "base_map")?;
+    let bitmap = cx.noted(cx.runtime::<BitmapHeader>(&reference(base_map.reference("bitmap")?), &()))?;
+    let sprite = |sprite: &blam_tags::bitmap::BitmapSprite| Sprite { bounds: sprite.rect(), registration: sprite.registration_point };
+    Some(Plate {
+        sequences: bitmap.sequences.iter().map(|sequence| sequence.sprites.iter().map(sprite).collect()).collect(),
+        size: bitmap.images.first().map_or([0.0; 2], |image| [f32::from(image.width), f32::from(image.height)]),
     })
 }
 
-fn read_class(element: TagStruct<'_>, notes: &mut Vec<String>) -> Class {
-    let name = element.read_string_id("name").unwrap_or_default();
-    let kind_name = element.read_enum_option("type").unwrap_or_default();
-    let kind = ClassKind::from_option_name(&kind_name);
-    if kind.is_none() {
-        notes.push(format!(
-            "Class \"{name}\" is a \"{kind_name}\", which this build does not know."
-        ));
-    }
-    Class {
-        name,
-        kind,
-        permutations: elements(element, "permutations")
-            .iter()
-            .map(|permutation| read_permutation(*permutation))
-            .collect(),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn read_permutation(element: TagStruct<'_>) -> Permutation {
-    let scale = match element.field("scale").and_then(|field| field.value()) {
-        Some(TagFieldData::RealBounds(bounds)) => [bounds.lower, bounds.upper],
-        _ => [0.0; 2],
-    };
-    Permutation {
-        name: element.read_string_id("name").unwrap_or_default(),
-        shader: usize::try_from(element.read_int_any("shader").unwrap_or(-1)).ok(),
-        align_to_normal: has_flag(element, "flags", "align to normal"),
-        index: element.read_int_any("index").unwrap_or(0).max(0) as usize,
-        distribution_weight: element
-            .read_int_any("distribution weight")
-            .unwrap_or(0)
-            .max(0) as f32,
-        scale,
-        tints: ["tint 1", "tint 2"].map(|name| pixel_color(element, name)),
-        base_map_tint: element
-            .read_real("base map tint percentage")
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0),
-        lightmap_tint: element
-            .read_real("lightmap tint percentage")
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0),
-        fade: element
-            .read_enum_option("fade distance")
-            .and_then(|name| match name.as_str() {
-                "close" => Some(0.375),
-                "medium" => Some(0.1875),
-                "far" => Some(0.125),
-                _ => None,
-            }),
+    #[test]
+    fn a_scale_bound_of_nothing_is_one() {
+        assert_eq!(finished_scale([0.0, 0.0]), [1.0, 1.0]);
+        assert_eq!(finished_scale([0.5, 0.0]), [0.5, 1.0]);
+        assert_eq!(finished_scale([0.5, 2.0]), [0.5, 2.0]);
     }
-}
-
-/// An `rgb_color`, a pixel32 (`pixel32_to_real_rgb_color`).
-fn pixel_color(element: TagStruct<'_>, name: &str) -> [f32; 3] {
-    match element.field(name).and_then(|field| field.value()) {
-        Some(TagFieldData::RgbColor(color)) => {
-            [16, 8, 0].map(|shift| ((color.0 >> shift) & 0xFF) as f32 / 255.0)
-        }
-        _ => [0.0; 3],
-    }
-}
-
-fn read_vertex(element: TagStruct<'_>) -> RawVertex {
-    let three = |name: &str| match element.field(name).and_then(|field| field.value()) {
-        Some(TagFieldData::RealPoint3d(point)) => [point.x, point.y, point.z],
-        Some(TagFieldData::RealVector3d(vector)) => [vector.i, vector.j, vector.k],
-        _ => [0.0; 3],
-    };
-    let texcoord = match element.field("texcoord").and_then(|field| field.value()) {
-        Some(TagFieldData::RealPoint2d(point)) => [point.x, point.y],
-        _ => [0.0; 2],
-    };
-    RawVertex {
-        position: three("position"),
-        normal: three("normal"),
-        tangent: three("tangent"),
-        binormal: three("binormal"),
-        texcoord,
-    }
-}
-
-/// The sprites of the base map `shader`'s `parameters` name.
-fn read_plate(reader: &TagLoader, shader: &str) -> Option<Plate> {
-    let shader = reader.load(shader, "shader", *b"shad").ok()?;
-    let parameters = elements(shader.root(), "parameters");
-    let path = parameters
-        .iter()
-        .find(|parameter| parameter.read_string_id("name").as_deref() == Some("base_map"))?
-        .read_tag_ref_path("bitmap")
-        .map(|path| path.trim().to_owned())
-        .filter(|path| !path.is_empty())?;
-    let bitmap = reader.load(&path, "bitmap", *b"bitm").ok()?;
-    let definition = BitmapDefinition::from_tag(&bitmap);
-    let size = definition.images.first().map_or([0.0; 2], |image| {
-        [f32::from(image.width), f32::from(image.height)]
-    });
-    let sequences = definition
-        .sequences
-        .iter()
-        .map(|sequence| {
-            sequence
-                .sprites
-                .iter()
-                .map(|sprite| Sprite {
-                    bounds: sprite.rect(),
-                    registration: sprite.registration_point,
-                })
-                .collect()
-        })
-        .collect();
-    Some(Plate { sequences, size })
 }

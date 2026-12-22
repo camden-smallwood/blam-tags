@@ -1,94 +1,32 @@
-//! The sprite shader that particles, strips, leaves and tracers share, read from its render method, and the sprite vertex.
+//! The sprite shader that particles, strips, volumes, leaves and tracers share,
+//! made from the finished form of their render method or material, and the
+//! corner of a quad.
 
+use blam_tags::TagStruct;
+use blam_tags::material::shader_flags;
+use blam_tags::render_method::{AlphaBlendMode, BitmapAddressMode, BitmapFilterMode};
+
+use crate::bitmaps::bitmap_images::{LodBias, Sampler};
 use crate::effects::particles::look::{AlbedoConstants, ParticleAlbedo, ParticleLighting};
-use crate::effects::particles::{
-    FIXED_EXPOSURE, FunctionValues, Gen3Bitmap, AlphaBlendMode, Sampler, dot, elements, stops_alt_exposure,
-    stops_exposure, tag_function_at, ViewFrame,
-};
-use blam_tags::render_method::{
-    BitmapAddressMode, BitmapFilterMode, ParameterSource, ResolvedRenderMethod, ResolvedValue,
-};
-use blam_tags::{TagFieldData, TagStruct};
-use blam_tags::bitmap::SamplerKind;
-use crate::bitmaps::bitmap_images::read_gen3_bitmap;
-use crate::render_methods::render_method_types::{read_gen3_definition, read_resolved_map, resolve_embedded_method};
-use crate::tag_files::tag_loader::TagLoader;
-use crate::render::render_blend::RenderMethodDefinitionBlend;
+use crate::render::camera_fx_settings::ExposureStops;
+use blam_tags::render_method::GlobalSortLayer;
+use crate::render::render_view::View;
 use crate::render_methods::render_method_definitions::{
-    BlendModeOption, DepthFadeOption, ParticleLightingOption, ParticleSelfIllumination, RenderMethodCategory as Category,
-    RenderMethodOptions, RenderTargetsOption, SpecializedRendering, WarpOption,
+    BlendModeOption, DepthFadeOption, OnOff, ParticleLightingOption, ParticleSelfIllumination,
+    RenderMethodCategory as Category, RenderMethodOptionName, RenderTargetsOption, SpecializedRendering, WarpOption,
 };
+use crate::render_methods::render_method_forms::{BitmapUse, FinishedMaterial, FinishedRenderMethod, MethodBitmap, MethodPlace};
+use crate::render_methods::render_method_types::Gen3Value;
+use crate::render_methods::surface_shader::{SurfaceShader, embedded_shader};
+use crate::tag_files::runtime_tag::BuildContext;
 
-/// `map_to_vector3d_range` (`function_fx.hlsl`), as the kit's PC source
-/// computes it in single precision: the cosine of the ends' `safe_normalize`
-/// (`v · rsqrt(v·v)`, zero for a zero vector), held under `1 − 1e-5`
-/// (`_1_minus_epsilon`), then `(sin((1−t)a)·from + sin(t·a)·to) / sin(a)`,
-/// unnormalized. Ends that normalize to exactly opposite ways
-/// ((0, 0, 0.1) and its negative: the cosine is −1) leave no sine and give
-/// NaN, as the shader's 0/0 does; ends whose rounding stops just short of −1
-/// (s3d_turf's steam self-acceleration, (0.05, 0.05, 0.05) to its negative:
-/// −0.99999994) are finite, the turn's limit `from · cos(tπ)` within single
-/// precision's cancellation. `rsqrt` is one instruction with one rounding
-/// (D3D `rsq`, the PC branch of `utilities_fx`'s `safe_normalize`; MCC runs
-/// `c_particle_emitter_gpu`'s update on the GPU), so it is taken as the
-/// correctly rounded reciprocal root, worked in double and rounded once
-/// `[inferred: a GPU's own rsq may round otherwise; the game shows the
-/// steam, so its cosine is not below −1]`. Rounding twice (`1 / sqrt` in
-/// single precision, then the multiply) gives −1.0000002 for the steam's
-/// ends, a NaN sine and no steam (F15 H3-TURF).
-pub fn slerped([from, to]: [[f32; 3]; 2], t: f32) -> [f32; 3] {
-    let unit = |v: [f32; 3]| {
-        let length = dot(v, v);
-        if length > 0.0 {
-            let inverse = (1.0 / f64::from(length).sqrt()) as f32;
-            v.map(|axis| axis * inverse)
-        } else {
-            [0.0; 3]
-        }
-    };
-    const ONE_MINUS_EPSILON: f32 = 1.0 - 0.00001;
-    let cos = dot(unit(from), unit(to)).min(ONE_MINUS_EPSILON);
-    let sin = (1.0 - cos * cos).sqrt();
-    let angle = cos.acos();
-    let (near, far) = (((1.0 - t) * angle).sin(), (t * angle).sin());
-    std::array::from_fn(|axis| (near * from[axis] + far * to[axis]) / sin)
-}
-
-/// A point, a vector, or a radius and angles, whichever a property has.
-/// A radius and angles (`s_editable_vector3d`'s editing format) become the
-/// vector the tool's field proc makes of them, radius × the angles'
-/// direction (MCC Reach tool 0x140E64FE0, Halo 3 tool 0x140AA28F0:
-/// `vector3d_from_euler_angles2d` scaled by the radius), so a radius of 0 is
-/// no vector: forge_halo's falls mist, from pitch π to radius 0, was given
-/// two opposite unit ends and drew NaN.
-pub fn read_ends(property: TagStruct<'_>) -> [[f32; 3]; 2] {
-    let end = |name: &str| -> [f32; 3] {
-        if let Some(angled) = property.descend(name) {
-            let angles = angled.read_euler2d("Euler angles");
-            return editable_vector(angled.read_real("Radius").unwrap_or(0.0), angles.yaw, angles.pitch);
-        }
-        match property.field(name).and_then(|field| field.value()) {
-            Some(TagFieldData::RealPoint3d(point)) => [point.x, point.y, point.z],
-            Some(TagFieldData::RealVector3d(vector)) => [vector.i, vector.j, vector.k],
-            Some(TagFieldData::RealPoint2d(point)) => [point.x, point.y, 0.0],
-            Some(TagFieldData::RealVector2d(vector)) => [vector.i, vector.j, 0.0],
-            _ => [0.0; 3],
-        }
-    };
-    [end("Starting interpolant"), end("Ending interpolant")]
-}
-
-/// `s_editable_vector3d`'s editing format as the tool's field proc turns it
-/// into the vector ([`read_ends`]): `radius` × `vector3d_from_euler_angles2d`.
-pub fn editable_vector(radius: f32, yaw: f32, pitch: f32) -> [f32; 3] {
-    let (sin_yaw, cos_yaw) = yaw.sin_cos();
-    let (sin_pitch, cos_pitch) = pitch.sin_cos();
-    [cos_yaw * cos_pitch, sin_yaw * cos_pitch, sin_pitch].map(|axis| axis * radius)
-}
-
-/// What particles, beams and contrails ask of a shader alike.
-#[derive(Debug)]
+/// What a sprite of any kind is shaded by: a particle's, a beam's, a contrail's,
+/// a light volume's, a tracer's, a leaf's.
+#[derive(Debug, Clone)]
 pub struct SpriteShader {
+    /// The finished shader itself, for the games that draw with the kit's own:
+    /// Halo 4 and Halo 2 Anniversary.
+    pub material: SurfaceShader,
     pub albedo: ParticleAlbedo,
     pub blend: AlphaBlendMode,
     pub black_point: bool,
@@ -96,10 +34,10 @@ pub struct SpriteShader {
     /// `depth_fade_range`, with the `depth_fade` option on.
     pub depth_fade: Option<f32>,
     pub add: [f32; 3],
-    /// Reach's: `add` is at `V_ILLUM_EXPOSURE` (`default_vs`).
+    /// Reach's: `add` is at Reach's `V_ILLUM_EXPOSURE` (`default_vs`).
     pub add_at_illum: bool,
     /// Reach's beams: `sample_diffuse` takes a `particle_alpha` of 1
-    /// (`effects__beam.hlsl` l.373–458), not the vertex's alpha.
+    /// (`effects__beam.hlsl` l.373-458), not the vertex's alpha.
     pub unit_particle_alpha: bool,
     /// `alpha_test.hlsl`: under a half of alpha it is gone, and otherwise
     /// solid, writing depth like anything opaque.
@@ -107,20 +45,18 @@ pub struct SpriteShader {
     /// Whether the pixel is lit, as `per_pixel_ravi_order_3` is.
     pub lit_pixels: bool,
     /// `sort layer`: `transparent_layer_and_z_sort_proc` goes by this first.
-    pub sort_layer: crate::render::render_quads::GlobalSortLayer,
+    pub sort_layer: GlobalSortLayer,
     /// `distortion_scale`, for what bends the scene instead of covering it.
     pub distortion: Option<f32>,
     pub lighting: ParticleLighting,
     /// `starting_uv_scale` and `ending_uv_scale`.
     pub uv_scale: [f32; 2],
-    pub base_map: Option<Gen3Bitmap>,
-    pub alpha_map: Option<Gen3Bitmap>,
-    pub palette_map: Option<Gen3Bitmap>,
-    /// `base_map2`, which only `palettized_plasma` reads.
-    pub second_map: Option<Gen3Bitmap>,
-    /// `base_map`'s, `alpha_map`'s, `palette`'s and `base_map2`'s, as baked.
-    pub samplers: [Option<Sampler>; 4],
     pub constants: AlbedoConstants,
+    /// Base, alpha, palette and second (`base_map2`, which only
+    /// `palettized_plasma` reads). `None`: the shader reads no such map. A
+    /// material has its first bitmap alone, which holds the sprites
+    /// (`postprocess_frame_animation`).
+    pub maps: [Option<MethodBitmap>; 4],
     /// Reach's `per_pixel_smooth`: `contrast_scale` and `contrast_offset`.
     pub contrast: [f32; 2],
     /// Reach's `warp` `sphere`: `sphere_warp_scale`.
@@ -130,10 +66,12 @@ pub struct SpriteShader {
     /// Reach's plasmas read `base_map2` at the second sprite
     /// (`particle_render.hlsl`'s `texcoord_sprite1`), not the first.
     pub plasma_second_sprite: bool,
-    /// Halo 3's and ODST's `fog` option `on`: each vertex's colour is dimmed
-    /// by the atmosphere's extinction from the eye and gains its in-scatter
-    /// (`particle_render.hlsl`'s `compute_scattering(Camera_Position,
-    /// position)`).
+    /// The atmosphere dims each vertex's color from the eye and adds its light.
+    /// Halo 3's and ODST's `fog` option `on` (`particle_render.hlsl`'s
+    /// `compute_scattering(Camera_Position, position)`); Halo 4's and Halo 2
+    /// Anniversary's every blended material but one with `disable atmosphere
+    /// fog` (S 0x140C661F0, 0x140C35000; the flag is the load step's,
+    /// 0x140BFB78C).
     pub fog: bool,
     /// Reach's `fog` option `on`: the same in the vertex shader, from the
     /// level's fog table (`get_atmosphere_fog_optimized_LUT`), under
@@ -143,40 +81,159 @@ pub struct SpriteShader {
     /// no output for the dark target, so bloom and the exposure meter never
     /// see it (`particle_render.hlsl`'s `LDR_ONLY`).
     pub ldr_only: bool,
-    /// The base, alpha, palette and second maps' sampler LOD bias: Reach's
-    /// particles submit through `render_method_submit` (Reach tool
-    /// 0x1411D40D0 → 0x14119AE20 → 0x14119C7E0, which packs each texture's
-    /// mode), mode 10 unless the shader sharpens the map; none for Halo 3
-    /// and ODST.
-    pub lod_bias: [crate::bitmaps::bitmap_images::LodBias; 4],
+}
+
+/// The sprite's maps, in [`SpriteShader::maps`]' order.
+const SPRITE_MAPS: [&str; 4] = ["base_map", "alpha_map", "palette", "base_map2"];
+
+/// The option of `category` that `method` chose, where the category has it.
+fn chosen<O: RenderMethodOptionName>(method: &FinishedRenderMethod, category: Category) -> Option<O> {
+    O::named(method.option(category.name())?)
+}
+
+fn is_on(method: &FinishedRenderMethod, category: Category) -> bool {
+    chosen::<OnOff>(method, category) == Some(OnOff::On)
+}
+
+/// A number of `method` at rest; `missing` where none of its options has it.
+fn real_of(method: &FinishedRenderMethod, name: &str, missing: f32) -> f32 {
+    match method.parameter(name).map(|parameter| &parameter.value) {
+        Some(Gen3Value::Floats([first, ..])) => *first,
+        Some(Gen3Value::Integer(number)) => *number as f32,
+        Some(Gen3Value::FloatArray(_)) | None => missing,
+    }
+}
+
+/// The four lanes of a color, or of a bitmap's transform (scale, then offset).
+fn lanes_of(method: &FinishedRenderMethod, name: &str) -> Option<[f32; 4]> {
+    match &method.parameter(name)?.value {
+        Gen3Value::Floats(lanes) => Some(*lanes),
+        Gen3Value::Integer(_) | Gen3Value::FloatArray(_) => None,
+    }
+}
+
+fn color_of(method: &FinishedRenderMethod, name: &str) -> Option<[f32; 3]> {
+    lanes_of(method, name).map(|[red, green, blue, _]| [red, green, blue])
+}
+
+fn albedo_constants(method: &FinishedRenderMethod) -> AlbedoConstants {
+    let transform = |name: &str| lanes_of(method, name).unwrap_or([1.0, 1.0, 0.0, 0.0]);
+    AlbedoConstants {
+        tint: color_of(method, "tint_color").unwrap_or([1.0; 3]),
+        modulation: real_of(method, "modulation_factor", 0.0),
+        alpha_modulation: real_of(method, "alpha_modulation_factor", 0.0),
+        base_xform: transform("base_map"),
+        second_xform: transform("base_map2"),
+    }
 }
 
 impl SpriteShader {
-    /// The constant self-illumination added: `self_illum_color *
-    /// V_ILLUM_EXPOSURE` (`particle_render.hlsl`; Halo 3's kit defines
-    /// `V_ILLUM_EXPOSURE` as `v_alt_exposure.g` too,
-    /// `hlsl_constant_persist.fx`), at the area screen effects' exposure
-    /// `stops` where it is Reach's, and at the object preview's fixed
-    /// `v_alt_exposure.y` where it is Halo 3's.
-    pub fn add(&self, stops: f32) -> [f32; 3] {
-        let exposure = if self.add_at_illum {
-            stops_alt_exposure(stops)[1]
-        } else if cfg!(any(test, feature = "test-support")) && std::env::var_os("BABOON_P2_ILLUM_UNSCALED").is_some() {
-            // GL-P2's toggle (tests only): the add as it was before H3-FX round 4.
-            1.0
-        } else {
-            FIXED_EXPOSURE
+    /// The render method or material `shader`, which stands at `place` in the
+    /// tag that is being built. None for one that names no definition, and for
+    /// one that could not be finished, which is noted.
+    pub fn read(cx: &BuildContext<'_>, shader: TagStruct<'_>, place: &MethodPlace) -> Option<Self> {
+        shader.reference("definition").or_else(|| shader.reference("material shader"))?;
+        let finished = embedded_shader(cx, cx.key(), place);
+        let read = match &finished {
+            // Without its definition a render method has no options, so nothing
+            // says how it draws.
+            SurfaceShader::Method(method) if method.options.is_empty() => return None,
+            SurfaceShader::Method(method) => Self::of_method(method, cx.rules().particles.later_render_method),
+            SurfaceShader::Material(material) => Self::of_material(material),
+            SurfaceShader::Halo1(_) | SurfaceShader::Halo2(_) | SurfaceShader::Failed { .. } => return None,
         };
-        self.add.map(|channel| channel * exposure)
+        Some(Self { material: finished, ..read })
     }
 
-    /// [`Self::add`] at a view's `V_ILLUM_EXPOSURE` (a level's camera fx),
-    /// for Halo 3's; Reach's keeps its area screen effects' `stops`.
-    pub fn add_at(&self, stops: f32, illum: Option<f32>) -> [f32; 3] {
-        match illum {
-            Some(illum) if !self.add_at_illum => self.add.map(|channel| channel * illum),
-            _ => self.add(stops),
+    /// A render method, by its options' names. `reach`: Reach's own reading of
+    /// the options it shares with Halo 3 and ODST.
+    fn of_method(method: &FinishedRenderMethod, reach: bool) -> Self {
+        let depth_fade = chosen::<DepthFadeOption>(method, Category::DepthFade);
+        // `compute_depth_fade`: Reach's `low_res` is `on` on DirectX 11, its
+        // four taps being the 360's alone, and `palette_shift` fades as `on` does.
+        let fades = match depth_fade {
+            Some(DepthFadeOption::On) => true,
+            Some(DepthFadeOption::LowRes | DepthFadeOption::PaletteShift) => reach,
+            Some(DepthFadeOption::Off | DepthFadeOption::Biased) | None => false,
+        };
+        let opaque = chosen::<BlendModeOption>(method, Category::BlendMode) == Some(BlendModeOption::Opaque);
+        let glows = chosen::<ParticleSelfIllumination>(method, Category::SelfIllumination) == Some(ParticleSelfIllumination::ConstantColor);
+        let lighting = chosen::<ParticleLightingOption>(method, Category::Lighting);
+        let distorts = chosen::<SpecializedRendering>(method, Category::SpecializedRendering);
+        let albedo = ParticleAlbedo::named(method.option(Category::Albedo.name()).unwrap_or_default());
+        let fogged = is_on(method, Category::Fog);
+        Self {
+            albedo,
+            black_point: is_on(method, Category::BlackPoint),
+            frame_blend: is_on(method, Category::FrameBlend),
+            depth_fade: (fades && !opaque).then(|| real_of(method, "depth_fade_range", 1.0).max(1e-4)),
+            add: color_of(method, "self_illum_color").filter(|_| glows).unwrap_or([0.0; 3]),
+            lit_pixels: lighting == Some(ParticleLightingOption::PerPixelRaviOrder3),
+            sort_layer: method.sort_layer,
+            distortion: distorts
+                .is_some_and(SpecializedRendering::is_distortion)
+                .then(|| real_of(method, "distortion_scale", 1.0)),
+            lighting: match lighting {
+                Some(ParticleLightingOption::PerVertexRaviOrder0) => ParticleLighting::Ambient,
+                Some(ParticleLightingOption::PerPixelRaviOrder3) => ParticleLighting::Directional,
+                Some(ParticleLightingOption::PerVertexAmbient) => ParticleLighting::PerVertexAmbient,
+                Some(ParticleLightingOption::PerPixelSmooth) => ParticleLighting::PerPixelSmooth,
+                // `smoke_lighting` draws normals into the low-res transparency
+                // buffer, and `lit_particle_overdraw_apply.hlsl` lights that in
+                // a pass of its own, whose compositing was not read: it draws
+                // unlit.
+                Some(ParticleLightingOption::SmokeLighting | ParticleLightingOption::None) | None => ParticleLighting::None,
+            },
+            uv_scale: ["starting_uv_scale", "ending_uv_scale"].map(|name| real_of(method, name, 1.0)),
+            constants: albedo_constants(method),
+            maps: SPRITE_MAPS.map(|name| method.parameter(name)?.bitmap.clone()),
+            contrast: ["contrast_scale", "contrast_offset"].map(|name| real_of(method, name, 0.5)),
+            sphere_warp: (reach && chosen::<WarpOption>(method, Category::Warp) == Some(WarpOption::Sphere))
+                .then(|| real_of(method, "sphere_warp_scale", 0.41)),
+            palette_shift: (reach && depth_fade == Some(DepthFadeOption::PaletteShift))
+                .then(|| real_of(method, "palette_shift_amount", 0.5)),
+            plasma_second_sprite: reach && matches!(albedo, ParticleAlbedo::PalettePlasma | ParticleAlbedo::Palette2dPlasma),
+            fog: fogged && !reach,
+            reach_fog: fogged && reach,
+            ldr_only: chosen::<RenderTargetsOption>(method, Category::RenderTargets) == Some(RenderTargetsOption::LdrOnly),
+            ..Self::plain(method.blend)
         }
+    }
+
+    /// A material, which draws by its own shader: what the renderer asks about
+    /// it without that.
+    fn of_material(material: &FinishedMaterial) -> Self {
+        // The bitmaps come first, in the postprocess's order.
+        let first = material.parameters.iter().find_map(|parameter| parameter.bitmap.clone());
+        Self {
+            sort_layer: material.submit.sort_layer(),
+            fog: material.submit.takes_atmosphere_fog(),
+            distortion: (material.shader_flags & shader_flags::IS_DISTORTION != 0).then(|| {
+                match material.parameter("DistortionScale").map(|parameter| &parameter.value) {
+                    Some(Gen3Value::Floats([value, ..])) => *value,
+                    Some(Gen3Value::Integer(value)) => *value as f32,
+                    Some(Gen3Value::FloatArray(_)) | None => 1.0,
+                }
+            }),
+            alpha_test: material.shader_flags & shader_flags::IS_ALPHA_CLIP != 0,
+            maps: [first, None, None, None],
+            ..Self::plain(material.submit.alpha_blend_mode())
+        }
+    }
+
+    /// Whether the atmosphere's fog reaches it at all; which fog is the game's
+    /// ([`Self::fog`], [`Self::reach_fog`]).
+    pub fn takes_atmosphere_fog(&self) -> bool {
+        self.fog || self.reach_fog
+    }
+
+    /// The constant self-illumination added at a view's exposure:
+    /// `self_illum_color * V_ILLUM_EXPOSURE` (`particle_render.hlsl`; Halo 3's
+    /// kit defines `V_ILLUM_EXPOSURE` as `v_alt_exposure.g` too,
+    /// `hlsl_constant_persist.fx`).
+    pub fn add(&self, exposure: ExposureStops) -> [f32; 3] {
+        let [_, illum] = vertex_exposures(exposure, self.add_at_illum);
+        self.add.map(|channel| channel * illum)
     }
 
     /// Reach's `per_pixel_smooth` contrast, when its pixels are lit so.
@@ -184,9 +241,11 @@ impl SpriteShader {
         (self.lighting == ParticleLighting::PerPixelSmooth).then_some(self.contrast)
     }
 
-    /// What a leaf draws with: only a map, cut out at half its alpha.
+    /// One with nothing chosen and no shader tag behind it, for what is drawn
+    /// with a map alone.
     pub fn plain(blend: AlphaBlendMode) -> Self {
         Self {
+            material: SurfaceShader::Failed { shader: None, why: "it is drawn without a shader tag".into() },
             albedo: ParticleAlbedo::Diffuse,
             blend,
             black_point: false,
@@ -197,16 +256,12 @@ impl SpriteShader {
             unit_particle_alpha: false,
             alpha_test: false,
             lit_pixels: false,
-            sort_layer: crate::render::render_quads::GlobalSortLayer::Normal,
+            sort_layer: GlobalSortLayer::Normal,
             distortion: None,
             lighting: ParticleLighting::None,
             uv_scale: [1.0; 2],
-            base_map: None,
-            alpha_map: None,
-            palette_map: None,
-            second_map: None,
-            samplers: [None; 4],
             constants: AlbedoConstants::default(),
+            maps: [const { None }; 4],
             contrast: [0.0; 2],
             sphere_warp: None,
             palette_shift: None,
@@ -214,23 +269,13 @@ impl SpriteShader {
             fog: false,
             reach_fog: false,
             ldr_only: false,
-            lod_bias: [crate::bitmaps::bitmap_images::LodBias::NONE; 4],
         }
     }
 
-    pub fn alpha_tested(blend: AlphaBlendMode, base_map: Gen3Bitmap) -> Self {
-        // `leaf_system_render_opaque` binds its plate clamped and bilinear.
-        let plate = Sampler {
-            address: [BitmapAddressMode::Clamp; 2],
-            filter: BitmapFilterMode::Bilinear,
-            mips: [None; 2],
-        };
-        Self {
-            alpha_test: true,
-            base_map: Some(base_map),
-            samplers: [Some(plate), None, None, None],
-            ..Self::plain(blend)
-        }
+    /// What a leaf draws with: `plate` cut out at half its alpha.
+    /// `leaf_system_render_opaque` binds it clamped and bilinear.
+    pub fn alpha_tested(blend: AlphaBlendMode, plate: BitmapUse) -> Self {
+        Self { alpha_test: true, maps: [Some(clamped_plate(plate)), None, None, None], ..Self::plain(blend) }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -239,111 +284,34 @@ impl SpriteShader {
     }
 }
 
-/// `sort layer`, by option name: what is unset is `normal`.
-pub fn gen3_sort_layer(shader: TagStruct<'_>) -> crate::render::render_quads::GlobalSortLayer {
-    match shader.read_enum_option("sort layer").as_deref() {
-        Some("pre-pass") => crate::render::render_quads::GlobalSortLayer::PrePass,
-        Some("post-pass") => crate::render::render_quads::GlobalSortLayer::PostPass,
-        _ => crate::render::render_quads::GlobalSortLayer::Normal,
+/// A plate's first image, clamped and bilinear.
+pub(crate) fn clamped_plate(bitmap: BitmapUse) -> MethodBitmap {
+    MethodBitmap {
+        bitmap,
+        image: 0,
+        sampler: Sampler {
+            address: [BitmapAddressMode::Clamp; 2],
+            address_w: BitmapAddressMode::Clamp,
+            filter: BitmapFilterMode::Bilinear,
+            mips: [None; 2],
+        },
+        lod_bias: LodBias::NONE,
     }
 }
 
-
-
-
-/// A resolved parameter's value, when the resolver bakes one in.
-pub fn inline_value(resolved: Option<&ResolvedRenderMethod>, name: &str) -> Option<ResolvedValue> {
-    let ParameterSource::Inline(value) = &resolved?.find(name)?.source else {
-        return None;
-    };
-    Some(value.clone())
-}
-
-pub fn inline_real(
-    resolved: Option<&ResolvedRenderMethod>,
-    name: &str,
-) -> Option<f32> {
-    match inline_value(resolved, name)? {
-        ResolvedValue::Real(real) => Some(real),
-        _ => None,
+/// The sprite index, with the final frame reserved for the end of a one-shot.
+pub fn frame_variant(input: f32, count: usize, one_shot: bool, backwards: bool) -> f32 {
+    if count <= 1 {
+        return 0.0;
     }
+    let span = (if one_shot { count - 1 } else { count }) as f32;
+    let variant = span * input;
+    if backwards { span - variant } else { variant }
 }
 
-pub fn parameter<'a>(shader: TagStruct<'a>, name: &str) -> Option<TagStruct<'a>> {
-    let parameters = elements(shader, "parameters");
-    parameters
-        .into_iter()
-        .find(|parameter| parameter.read_string_id("parameter name").as_deref() == Some(name))
-}
-
-/// The function of the shader's parameter `name`'s first animator, at rest
-/// (input and range 0): how a Halo 3 sprite shader's authored value reads.
-pub fn parameter_at_rest(shader: TagStruct<'_>, name: &str) -> Option<f32> {
-    first_animator(shader, name).map(|function| function.evaluate(0.0, 0.0))
-}
-
-/// [`parameter_at_rest`] for a colour parameter.
-pub fn color_at_rest(shader: TagStruct<'_>, name: &str) -> Option<[f32; 3]> {
-    let color = first_animator(shader, name)?.evaluate_color(0.0, 0.0);
-    Some([color.red, color.green, color.blue])
-}
-
-pub fn first_animator(shader: TagStruct<'_>, name: &str) -> Option<blam_tags::TagFunction> {
-    let found = parameter(shader, name)?;
-    let animated = elements(found, "animated parameters").first().copied()?;
-    tag_function_at(&animated, "function")
-}
-
-
-
-/// A map's `_xform`, its scale then its offset, from its animators at rest.
-pub fn sprite_xform(shader: TagStruct<'_>, name: &str) -> [f32; 4] {
-    let mut xform = [1.0, 1.0, 0.0, 0.0];
-    let Some(found) = parameter(shader, name) else {
-        return xform;
-    };
-    for animated in elements(found, "animated parameters") {
-        let Some(function) = tag_function_at(&animated, "function") else {
-            continue;
-        };
-        let value = function.evaluate(0.0, 0.0);
-        match animated.read_enum_option("type").as_deref() {
-            Some("scale uniform") => xform[..2].fill(value),
-            Some("scale x") => xform[0] = value,
-            Some("scale y") => xform[1] = value,
-            Some("translation x") => xform[2] = value,
-            Some("translation y") => xform[3] = value,
-            _ => {}
-        }
-    }
-    xform
-}
-
-pub fn read_albedo_constants(
-    shader: TagStruct<'_>,
-    resolved: Option<&ResolvedRenderMethod>,
-    later_render_method: bool,
-) -> AlbedoConstants {
-    let real = |name: &str| inline_real(resolved, name).unwrap_or(0.0);
-    let tint = match inline_value(resolved, "tint_color") {
-        // The resolved slots are R, G, B, A (the constant-buffer order).
-        Some(ResolvedValue::Color([red, green, blue, _])) => [red, green, blue],
-        _ => [1.0; 3],
-    };
-    // `albedo_palettized_plasma.render_method_option`'s, which Reach's 2d
-    // plasma shares.
-    let alpha_modulation = if later_render_method {
-        inline_real(resolved, "alpha_modulation_factor").unwrap_or(0.1)
-    } else {
-        real("alpha_modulation_factor")
-    };
-    AlbedoConstants {
-        tint,
-        modulation: real("modulation_factor"),
-        alpha_modulation,
-        base_xform: sprite_xform(shader, "base_map"),
-        second_xform: sprite_xform(shader, "base_map2"),
-    }
+/// Halo 3 `particle_update_hlsl.hlsl_include:230–231`: keep `frac` at the last row even after packing.
+pub(super) fn below_one(value: f32) -> f32 {
+    value.clamp(0.0, 1.0) * (1.0 - 0.002)
 }
 
 /// One corner of a quad, as the particle program reads it.
@@ -368,233 +336,65 @@ pub struct ParticleCorner {
     pub add: [f32; 3],
 }
 
-/// What a particle system's or a strip's vertices are drawn from this frame:
-/// the object's function values and bones, the view, Halo 3's lighting
-/// constants, the time, the effect's onset and the area screen effects'
-/// exposure `stops`.
+/// What a particle system's or a strip's corners are drawn by in one view.
 #[derive(Clone, Copy)]
 pub struct ParticleDraw<'a> {
-    pub values: Option<&'a FunctionValues>,
-    pub bones: Option<&'a [[f32; 4]]>,
-    pub view: &'a ViewFrame,
+    pub view: &'a View,
+    /// The ten lighting constants of the effect's sample: Halo 3's and ODST's
+    /// `ravi_constants`, a later game's packed light probe
+    /// ([`pack_probe_lighting`](crate::render::render_exposure::pack_probe_lighting)).
     pub lighting: &'a [[f32; 4]; 10],
-    pub time: f32,
-    pub onset: f32,
-    pub stops: f32,
-    /// The effect's lighting sample's diffuse (`effect_lightprobe_get_diffuse_tint`),
-    /// which `tint from diffuse texture` multiplies a particle by: the
-    /// object's lighting sample's (blam-sim `ObjectLight::diffuse`), as an
-    /// effect that samples its lightprobe adopts its object's sample (Ares
-    /// `effects.cpp:6741`); an object with no level around it has the
-    /// default sample's 0. `[inferred]` The effect's `samples diffuse
-    /// texture` bit (11, `effect_create_lighting_samples` `:6696`) is set
-    /// by no tag field (the tool's): a particle with the tint is taken to
-    /// set it; without it the default sample's 0 would stand.
-    pub diffuse: [f32; 3],
+    /// The view's exposure, an area screen effect's stops in it.
+    pub exposure: ExposureStops,
+    /// Over the whole system's alpha, 1 for one that stands.
+    pub fade: f32,
 }
 
-/// `default_vs`' exposure: none for a multiply, nor for Halo 2, whose colours
-/// are what shows. Halo 3's at its own; Reach's additives at
-/// `V_ILLUM_EXPOSURE` (`v_alt_exposure.y`) and the rest at `v_exposure.x`,
-/// at the area screen effects' `stops`. Beams and contrails take the same
-/// (`effects__beam.hlsl` and `effects__contrail_render.hlsl`, l.258–269).
-pub fn particle_exposure(
-    blend: AlphaBlendMode,
-    exposed: bool,
-    reach_exposure_stops: bool,
-    stops: f32,
-) -> f32 {
+/// Halo 3's and ODST's `get_render_exposure` divides `2^stops` by this white
+/// point.
+const HALO3_WHITE_POINT: f32 = 1.493_801_6;
+
+/// The vertex shader's `v_exposure.x` and `V_ILLUM_EXPOSURE`
+/// (`v_alt_exposure.y`) in a view. `reach`: Reach's, which hold the lit target
+/// eight times down; else Halo 3's and ODST's.
+fn vertex_exposures(exposure: ExposureStops, reach: bool) -> [f32; 2] {
+    if reach {
+        return [exposure.exposure()[0], exposure.alt_exposure()[1]];
+    }
+    let lit = exposure.stops.exp2() / HALO3_WHITE_POINT;
+    [lit, lit * exposure.alt_exposure()[0]]
+}
+
+/// `default_vs`' exposure: none for a multiply, nor for Halo 2, whose colors
+/// are what shows (`exposed`). Additives stand at `V_ILLUM_EXPOSURE`
+/// (`BLEND_MODE_SELF_ILLUM`) and the rest at `v_exposure.x`, `own_terms` with
+/// Reach's values. Beams and contrails take the same (`effects__beam.hlsl` and
+/// `effects__contrail_render.hlsl`, l.258-269).
+pub fn particle_exposure(blend: AlphaBlendMode, exposed: bool, own_terms: bool, exposure: ExposureStops) -> f32 {
     if blend == AlphaBlendMode::Multiply || !exposed {
-        1.0
-    } else if !reach_exposure_stops {
-        FIXED_EXPOSURE
-    } else if matches!(blend, AlphaBlendMode::Additive | AlphaBlendMode::AddSrcTimesSrcAlpha) {
-        stops_alt_exposure(stops)[1]
-    } else {
-        stops_exposure(stops)[0]
+        return 1.0;
     }
+    let [lit, illum] = vertex_exposures(exposure, own_terms);
+    if matches!(blend, AlphaBlendMode::Additive | AlphaBlendMode::AddSrcTimesSrcAlpha) { illum } else { lit }
 }
 
-/// `compute_variant`.
-pub fn frame_variant(input: f32, count: usize, one_shot: bool, backwards: bool) -> f32 {
-    if count <= 1 {
-        return 0.0;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saturated_palette_does_not_wrap_at_one_after_packing() {
+        let packed = (below_one(1.5) * 1023.0).round() / 1023.0;
+        assert!(packed > 0.99 && packed < 1.0);
+        assert_eq!(below_one(-0.5), 0.0);
+        assert_eq!(below_one(0.5), 0.5 * below_one(1.0));
     }
-    let count = (if one_shot { count - 1 } else { count }) as f32;
-    let variant = count * input;
-    if backwards { count - variant } else { variant }
-}
 
-/// A sprite system's `actual shader?`, by its options' names. Reach's options
-/// (`shaders\particle.render_method_definition`) read their parameters
-/// through the resolver, falling to what their option tags default them to.
-pub fn read_sprite_shader(
-    loader: &TagLoader,
-    shader: TagStruct<'_>,
-) -> Option<SpriteShader> {
-    let definition = shader
-        .read_tag_ref_path("definition")
-        .filter(|path| !path.is_empty())?;
-    let definition = read_gen3_definition(loader, &definition)?;
-    let options: Vec<usize> = elements(shader, "options")
-        .iter()
-        .map(|option| option.read_int_any("short").unwrap_or(0).max(0) as usize)
-        .collect();
-    let chosen = RenderMethodOptions::new(&definition, &options);
-    let reach_method = loader.rules().particles.later_render_method;
-    let resolved = resolve_embedded_method(loader, shader);
-    let resolved_real =
-        |name: &str, default: f32| inline_real(resolved.as_ref(), name).unwrap_or(default);
-    // Reach reads `self_illum_color`, `distortion_scale` and the uv scales
-    // through the resolver like its other parameters, so an unauthored one
-    // takes its option tag's default (`specialized_rendering_distortion`'s
-    // `distortion_scale` is 2) and a reference shader's value applies;
-    // Halo 3 reads the shader's own parameters.
-    let at_rest_or_resolved = |name: &str, default: f32| {
-        if reach_method {
-            resolved_real(name, default)
-        } else {
-            parameter_at_rest(shader, name).unwrap_or(default)
-        }
-    };
-    let add = chosen
-        .is(Category::SelfIllumination, ParticleSelfIllumination::ConstantColor)
-        .then_some(shader)
-        .and_then(|shader| {
-            if reach_method {
-                match inline_value(resolved.as_ref(), "self_illum_color") {
-                    Some(ResolvedValue::Color([red, green, blue, _])) => Some([red, green, blue]),
-                    _ => None,
-                }
-            } else {
-                color_at_rest(shader, "self_illum_color")
-            }
-        })
-        .unwrap_or([0.0; 3]);
-    let ([base_map, alpha_map, palette_map, second_map], samplers) =
-        read_maps(loader, shader, resolved.as_ref());
-    let depth_fade = chosen.get::<DepthFadeOption>(Category::DepthFade);
-    // `compute_depth_fade`: Reach's `low_res` is `on` on DirectX 11, its
-    // four taps being the 360's alone, and `palette_shift` fades as `on` does.
-    let fades = if reach_method {
-        matches!(
-            depth_fade,
-            Some(DepthFadeOption::On | DepthFadeOption::LowRes | DepthFadeOption::PaletteShift)
-        )
-    } else {
-        depth_fade == Some(DepthFadeOption::On)
-    };
-    let albedo = ParticleAlbedo::named(chosen.name(Category::Albedo).unwrap_or_default());
-    Some(SpriteShader {
-        albedo,
-        blend: definition.blend(&options),
-        black_point: chosen.on(Category::BlackPoint),
-        frame_blend: chosen.on(Category::FrameBlend),
-        depth_fade: (fades && !chosen.is(Category::BlendMode, BlendModeOption::Opaque)).then(|| {
-            let range = if reach_method {
-                resolved_real("depth_fade_range", 0.1)
-            } else {
-                parameter_at_rest(shader, "depth_fade_range").unwrap_or(1.0)
-            };
-            range.max(1e-4)
-        }),
-        add,
-        add_at_illum: false,
-        unit_particle_alpha: false,
-        alpha_test: false,
-        lit_pixels: chosen.is(Category::Lighting, ParticleLightingOption::PerPixelRaviOrder3),
-        sort_layer: gen3_sort_layer(shader),
-        distortion: chosen
-            .get::<SpecializedRendering>(Category::SpecializedRendering)
-            .is_some_and(SpecializedRendering::is_distortion)
-            .then(|| at_rest_or_resolved("distortion_scale", 1.0)),
-        lighting: match chosen.get(Category::Lighting) {
-            Some(ParticleLightingOption::PerVertexRaviOrder0) => ParticleLighting::Ambient,
-            Some(ParticleLightingOption::PerPixelRaviOrder3) => ParticleLighting::Directional,
-            Some(ParticleLightingOption::PerVertexAmbient) => ParticleLighting::PerVertexAmbient,
-            Some(ParticleLightingOption::PerPixelSmooth) => ParticleLighting::PerPixelSmooth,
-            // `smoke_lighting` draws normals into the low-res transparency
-            // buffer, and `lit_particle_overdraw_apply.hlsl` lights that in a
-            // pass of its own, whose compositing was not read: it draws unlit.
-            _ => ParticleLighting::None,
-        },
-        uv_scale: ["starting_uv_scale", "ending_uv_scale"]
-            .map(|name| at_rest_or_resolved(name, 1.0)),
-        base_map,
-        alpha_map,
-        palette_map,
-        second_map,
-        samplers,
-        constants: read_albedo_constants(shader, resolved.as_ref(), reach_method),
-        // `smooth_lighting.render_method_option`'s defaults.
-        contrast: [
-            resolved_real("contrast_scale", 0.5),
-            resolved_real("contrast_offset", 0.5),
-        ],
-        // `warp_sphere.render_method_option`'s default.
-        sphere_warp: (reach_method && chosen.is(Category::Warp, WarpOption::Sphere))
-            .then(|| resolved_real("sphere_warp_scale", 0.41)),
-        // `depth_fade_palette_shift.render_method_option`'s default.
-        palette_shift: (reach_method && depth_fade == Some(DepthFadeOption::PaletteShift))
-            .then(|| resolved_real("palette_shift_amount", 0.5)),
-        plasma_second_sprite: reach_method
-            && matches!(
-                albedo,
-                ParticleAlbedo::PalettePlasma | ParticleAlbedo::Palette2dPlasma
-            ),
-        // Reach's particle `fog` was not read: only Halo 3's and ODST's.
-        fog: !reach_method && chosen.on(Category::Fog),
-        reach_fog: reach_method && chosen.on(Category::Fog),
-        ldr_only: chosen.is(Category::RenderTargets, RenderTargetsOption::LdrOnly),
-        lod_bias: if reach_method {
-            SPRITE_MAPS.map(|name| reach_sprite_lod_bias(loader, shader, resolved.as_ref(), name))
-        } else {
-            [crate::bitmaps::bitmap_images::LodBias::NONE; 4]
-        },
-    })
-}
-
-/// The sprite's maps, in [`SpriteShader::samplers`]' order.
-const SPRITE_MAPS: [&str; 4] = ["base_map", "alpha_map", "palette", "base_map2"];
-
-/// Reach's LOD bias for the sprite map `name`: the shader's own parameter's
-/// flags and sharpen mode when it names a bitmap, the bound bitmap's usage
-/// (`reach_lod_bias_with`).
-fn reach_sprite_lod_bias(loader: &TagLoader, shader: TagStruct<'_>, resolved: Option<&ResolvedRenderMethod>, name: &str) -> crate::bitmaps::bitmap_images::LodBias {
-    let own = parameter(shader, name).filter(|own| own.read_tag_ref_path("bitmap").is_some_and(|path| !path.is_empty())).map(|own| {
-        (own.read_int_any("bitmap flags").unwrap_or(0) as i16, own.read_int_any("bitmap sharpen mode").unwrap_or(0) as i16)
-    });
-    let bound = match resolved.and_then(|resolved| resolved.find(name)).map(|found| &found.source) {
-        Some(ParameterSource::Inline(ResolvedValue::Bitmap(binding))) => binding.bitmap_path.clone(),
-        _ => String::new(),
-    };
-    crate::bitmaps::bitmap_images::reach_lod_bias_with(loader, own, &bound)
-}
-
-fn read_map(loader: &TagLoader, shader: TagStruct<'_>, name: &str) -> Option<Gen3Bitmap> {
-    let path = parameter(shader, name)?
-        .read_tag_ref_path("bitmap")
-        .filter(|path| !path.is_empty())?;
-    read_gen3_bitmap(loader, &path, 0, SamplerKind::Texture2D)
-}
-
-/// A sprite shader's maps, and the sampler each is baked with, from its
-/// `resolved` method. Failing to resolve leaves what it authored, on the
-/// preview's default sampler.
-fn read_maps(
-    loader: &TagLoader,
-    shader: TagStruct<'_>,
-    resolved: Option<&ResolvedRenderMethod>,
-) -> ([Option<Gen3Bitmap>; 4], [Option<Sampler>; 4]) {
-    const MAPS: [&str; 4] = SPRITE_MAPS;
-    let Some(resolved) = resolved else {
-        return (MAPS.map(|name| read_map(loader, shader, name)), [None; 4]);
-    };
-    let (mut bitmaps, mut samplers) = ([const { None }; 4], [None; 4]);
-    for (at, name) in MAPS.into_iter().enumerate() {
-        if let Some((bitmap, sampler)) = read_resolved_map(loader, resolved, name) {
-            (bitmaps[at], samplers[at]) = (Some(bitmap), Some(sampler));
-        }
+    #[test]
+    fn a_one_shot_selects_its_last_frame_in_both_directions() {
+        assert_eq!(frame_variant(1.0, 4, true, false), 3.0);
+        assert_eq!(frame_variant(0.0, 4, true, true), 3.0);
+        assert_eq!(frame_variant(0.5, 4, true, false), 1.5);
+        assert_eq!(frame_variant(1.0, 1, true, true), 0.0);
     }
-    (bitmaps, samplers)
 }

@@ -1,24 +1,27 @@
-//! Halo 2's wind (H2-FX-AUDIT), as `wind.cpp` and the particles' `wind`
-//! movement read it (MCC `halo2_tag_test.exe`, names as that database gives
-//! them):
+//! Halo CE's and Halo 2's wind, as `wind.cpp` and the particles' `wind`
+//! movement read it (addresses of MCC `halo2_tag_test.exe`, names as that
+//! database gives them; Halo CE's `halo_tag_test.exe` runs the same code at
+//! the addresses in brackets):
 //!
-//! - **The state** (`sub_4BBAB0`, once a tick for each weather palette entry
-//!   with a `wind`): three phases each step ±0.01 by a coin (magnitude in
-//!   `[0, 1]`, then pitch, then yaw in `[−1, 1]`); the speed is the wind's
-//!   `velocity` bounds at the magnitude phase; the direction is the entry's
-//!   `wind direction` as yaw and pitch, each moved by half its `variation
-//!   area` times its phase; the velocity is that direction times the entry's
-//!   `wind magnitude` times the speed. A tick counter runs beside them.
-//! - **The variance table** (`wind_build_variance_table`): three groups of
-//!   64 vectors, every eighth a direction drawn from the engine's 1026-entry
-//!   direction table (`sub_467630`) and the seven between each pair a
-//!   cubic through the four keys about them (`sub_4BB900`, Newton's form,
-//!   step 1), wrapping.
-//! - **A point's wind** (`wind_get_velocity` 0x4BB5C0): each of three axes
-//!   looks up `round(|8 · (p_k + c_k · rate · ticks)|) mod 64` in its group
-//!   (`c = (0.1, 0.2, 0.07)`, `rate` the wind's `local variation rate`), the
-//!   three summed; the wind is `velocity · (1 − weight) + sum · speed ·
-//!   weight / 3` (`weight` the `local variation weight`); with flag 2 times
+//! - **The state** (`sub_4BBAB0` [`wind_update` 0x5E6140], one step for each
+//!   weather palette entry with a `wind`): three phases each step ±0.01 by a
+//!   coin (magnitude in `[0, 1]`, then pitch, then yaw in `[−1, 1]`); the
+//!   speed is the wind's `velocity` bounds at the magnitude phase; the
+//!   direction is the entry's `wind direction` as yaw and pitch, each moved
+//!   by half its `variation area` times its phase; the velocity is that
+//!   direction times the entry's `wind magnitude` times the speed. A step
+//!   counter runs beside them.
+//! - **The variance table** (`wind_build_variance_table` [0x5E6920]): three
+//!   groups of 64 vectors, every eighth a direction drawn from the engine's
+//!   1026-entry direction table (`sub_467630` [0x534900]) and the seven
+//!   between each pair a cubic through the four keys about them
+//!   (`sub_4BB900` [0x5E6B90], Newton's form, step 1), wrapping.
+//! - **A point's wind** (`wind_get_velocity` 0x4BB5C0 [0x5E66E0]): each of
+//!   three axes looks up `round(|8 · (p_k + c_k · rate · steps)|) mod 64` in
+//!   its group (half to even; `c = (0.1, 0.2, 0.07)`, `rate` the wind's
+//!   `local variation rate`), the three summed; the wind is `velocity ·
+//!   (1 − weight) + sum · speed · weight / 3` (`weight` the `local variation
+//!   weight`, 0 in the first term for a simple wind); a damped one times
 //!   `1 − damping`.
 //! - **The particles' movement** (`sub_53FF00`, the fourth case of
 //!   `sub_53DE50`): `k = (noise(game time + rate · dt) − 0.5) · dt`, with
@@ -28,18 +31,22 @@
 //!
 //! The key directions are the engine's own table's (copied below), picked as
 //! `sub_467630` picks them. Stand-in (said so): the game draws the coins and
-//! the table picks from its shared random stream, which a still cannot know;
-//! a stream of the level's own stands in, as for the effects' event timing.
+//! the table picks from its shared random stream, which a preview cannot
+//! know; a stream of the level's own stands in, as for the effects' event
+//! timing.
 
-use std::sync::Mutex;
+use std::sync::{PoisonError, RwLock};
 
+use crate::effects::surroundings::WindUse;
 use crate::math::random_math::Random;
+use crate::tag_files::TagLoadError;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
 /// The periodic function of type 10 (`sub_4CD550`'s table, the bytes at
 /// `0xE4DE98 + 10 × 1024` in MCC `halo2_tag_test.exe`'s `.data`, SHA-1
 /// `7ade85a3b7cf3b318ab36ef905ec4d1599dc2c90`), copied by the owner's
 /// decision.
-pub const PERIODIC_NOISE: [u8; 1024] = [
+const PERIODIC_NOISE: [u8; 1024] = [
     165, 163, 146, 125, 116, 123, 133, 142, 151, 163, 163, 134, 83, 43, 40, 66, 87, 81, 68, 71, 88, 87, 58, 32, 50, 110, 163, 168, 139, 122, 139, 160,
     148, 114, 104, 139, 181, 178, 128, 80, 80, 112, 129, 112, 94, 113, 158, 182, 164, 133, 135, 174, 212, 215, 193, 183, 198, 214, 202, 170, 148, 150, 160, 153,
     130, 110, 109, 118, 121, 117, 113, 114, 118, 121, 127, 139, 153, 158, 154, 149, 148, 142, 122, 98, 93, 110, 125, 112, 76, 47, 47, 60, 59, 43, 45, 82,
@@ -345,7 +352,7 @@ fn table_direction(random: &mut Random) -> [f32; 3] {
 }
 
 /// `periodic_function_evaluate(10, t)` (`sub_4CD550`): the table read at
-/// `t · 36.57143` (wrapping at 1024), linear between neighbours, over 255.
+/// `t · 36.57143` (wrapping at 1024), linear between neighbors, over 255.
 pub fn periodic_noise(t: f32) -> f32 {
     let x = (t * 36.571_43).rem_euclid(1024.0);
     let fraction = x.rem_euclid(1.0);
@@ -355,32 +362,58 @@ pub fn periodic_noise(t: f32) -> f32 {
     (1.0 - fraction) * low + high * fraction
 }
 
-/// A `wind` tag's fields.
+/// A `wind` tag's fields; Halo CE and Halo 2 lay it out alike.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct WindDefinition {
-    pub velocity: [f32; 2],
+pub(super) struct WindDefinition {
+    velocity: [f32; 2],
     /// `variation area`: yaw and pitch, radians.
-    pub variation: [f32; 2],
-    pub local_weight: f32,
-    pub local_rate: f32,
-    pub damping: f32,
+    variation: [f32; 2],
+    local_weight: f32,
+    local_rate: f32,
+    damping: f32,
+}
+
+impl RuntimeTag for WindDefinition {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        let root = tag.root();
+        let area = root.read_euler2d("variation area");
+        Ok(Self {
+            velocity: root.bounds("velocity"),
+            variation: [area.yaw, area.pitch],
+            local_weight: root.real("local variation weight"),
+            local_rate: root.real("local variation rate"),
+            damping: root.real("damping"),
+        })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        0
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
+    }
 }
 
 /// A weather palette entry's wind.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct WindEntry {
-    pub definition: WindDefinition,
-    pub direction: [f32; 3],
-    pub magnitude: f32,
+pub(super) struct WindEntry {
+    pub(super) definition: WindDefinition,
+    pub(super) direction: [f32; 3],
+    pub(super) magnitude: f32,
 }
 
 /// One entry's state (module doc).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct WindState {
+struct WindState {
     /// Magnitude, yaw and pitch phases.
-    pub phase: [f32; 3],
-    pub speed: f32,
-    pub velocity: [f32; 3],
+    phase: [f32; 3],
+    speed: f32,
+    velocity: [f32; 3],
 }
 
 /// A coin of the stand-in stream: ±0.01 (`(2 · (seed >> 16)) >> 16`).
@@ -390,7 +423,7 @@ fn coin(random: &mut Random) -> f32 {
 
 impl WindState {
     /// `sub_4BBAB0` for one entry.
-    pub fn tick(&mut self, entry: &WindEntry, random: &mut Random) {
+    fn tick(&mut self, entry: &WindEntry, random: &mut Random) {
         let d = &entry.definition;
         self.phase[0] = (self.phase[0] + coin(random)).clamp(0.0, 1.0);
         self.phase[2] = (self.phase[2] + coin(random)).clamp(-1.0, 1.0);
@@ -415,11 +448,11 @@ fn newton_cubic(p: [f32; 4], t0: f32, h: f32, t: f32) -> f32 {
 
 /// The variance table: 3 groups of 64 vectors (module doc).
 #[derive(Debug, Clone)]
-pub struct VarianceTable(pub [[f32; 3]; 192]);
+struct VarianceTable([[f32; 3]; 192]);
 
 impl VarianceTable {
     /// `wind_build_variance_table`, its keys drawn from `random`.
-    pub fn build(random: &mut Random) -> Self {
+    fn build(random: &mut Random) -> Self {
         let mut table = [[0.0f32; 3]; 192];
         for key in 0..8 {
             for group in 0..3 {
@@ -440,11 +473,11 @@ impl VarianceTable {
     }
 }
 
-/// `wind_get_velocity` at `point` for an entry in `state`, `ticks` ticks
-/// into the level, with its flags (1: no local variation; 2: damped).
-pub fn wind_velocity(entry: &WindEntry, state: &WindState, table: &VarianceTable, ticks: u32, point: [f32; 3], flags: u32) -> [f32; 3] {
+/// `wind_get_velocity` at `point` for an entry in `state`, `ticks` steps
+/// into the level.
+fn wind_velocity(entry: &WindEntry, state: &WindState, table: &VarianceTable, ticks: u32, point: [f32; 3], use_: WindUse) -> [f32; 3] {
     let d = &entry.definition;
-    let weight = if flags & 1 != 0 { 0.0 } else { d.local_weight };
+    let weight = if use_.simple { 0.0 } else { d.local_weight };
     let share = state.speed * d.local_weight / 3.0;
     const OFFSETS: [f32; 3] = [0.1, 0.2, 0.07];
     let mut sum = [0.0f32; 3];
@@ -457,69 +490,112 @@ pub fn wind_velocity(entry: &WindEntry, state: &WindState, table: &VarianceTable
         }
     }
     let mut out: [f32; 3] = std::array::from_fn(|c| state.velocity[c] * (1.0 - weight) + sum[c] * share);
-    if flags & 2 != 0 {
+    if use_.damped {
         out = out.map(|v| v * (1.0 - d.damping));
     }
     out
 }
 
-/// The game's ticks a second, which the state steps once each: MCC's 60
-/// (`game_rules::MCC_TICK_RATE`; halo2_tag_test `game_options_new`
-/// `0x46A5C0`).
-const TICKS_PER_SECOND: f32 = crate::game::game_rules::MCC_TICK_RATE;
+/// Steps of the state a second. The game steps once per drawn frame while
+/// its clock runs (`wind_update` is called outside the tick test, Halo CE
+/// 0x4BDFC8); a fixed step keeps the wind of a moment the same for every
+/// view that asks for it.
+const STEPS_PER_SECOND: f64 = 30.0;
 
-/// A level's winds: each weather palette entry's (or none), the variance
-/// table and each entry's state run from the level's start, stepped on as
-/// the clock asks (back to the start when it goes back).
+/// The latest steps that are kept: a view whose clock is behind another's by
+/// no more than these reads its own moment, one further behind the oldest.
+const KEPT_STEPS: usize = 64;
+
+/// The most steps one ask works off (an hour): past it the counter jumps, as
+/// one state of a random walk stands for any other.
+const LONGEST_CATCH_UP: u32 = 108_000;
+
+/// The states of every entry at the latest steps.
 #[derive(Debug)]
-pub struct H2Wind {
-    entries: Vec<Option<WindEntry>>,
-    table: VarianceTable,
-    seed: u32,
-    run: Mutex<(u32, Vec<WindState>, Random)>,
+struct WindRun {
+    /// The newest step.
+    ticks: u32,
+    /// Row `step % KEPT_STEPS`: a state per entry. Zero before the first
+    /// step, as the game's states are when a level starts.
+    kept: Vec<WindState>,
+    random: Random,
 }
 
-impl H2Wind {
-    pub fn new(entries: Vec<Option<WindEntry>>, seed: u32) -> Self {
-        let mut random = Random(seed);
-        let table = VarianceTable::build(&mut random);
-        let states = vec![WindState::default(); entries.len()];
-        Self { entries, table, seed, run: Mutex::new((0, states, random)) }
+impl WindRun {
+    /// Entry `palette`'s state at `ticks` or the nearest step that is kept,
+    /// and that step.
+    fn state(&self, entries: usize, palette: usize, ticks: u32) -> (WindState, u32) {
+        let step = ticks.clamp(self.ticks.saturating_sub(KEPT_STEPS as u32 - 1), self.ticks);
+        (self.kept[step as usize % KEPT_STEPS * entries + palette], step)
     }
 
-    /// Whether any entry has a wind.
-    pub fn any(&self) -> bool {
-        self.entries.iter().any(Option::is_some)
-    }
-
-    /// Palette entry `palette`'s wind at `point` (the world) at `time`
-    /// seconds into the level, as a particle reads it (flags 8: neither
-    /// undamped nor local-free).
-    pub fn at(&self, palette: usize, point: [f32; 3], time: f32) -> [f32; 3] {
-        let Some(Some(entry)) = self.entries.get(palette) else { return [0.0; 3] };
-        let ticks = (time.max(0.0) * TICKS_PER_SECOND) as u32;
-        let mut run = self.run.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if run.0 > ticks {
-            let mut random = Random(self.seed);
-            let _ = VarianceTable::build(&mut random);
-            *run = (0, vec![WindState::default(); self.entries.len()], random);
-        }
-        while run.0 < ticks {
-            let (_, states, random) = &mut *run;
-            for (state, entry) in states.iter_mut().zip(&self.entries) {
+    fn advance(&mut self, entries: &[Option<WindEntry>], ticks: u32) {
+        let row = |step: u32| {
+            let at = step as usize % KEPT_STEPS * entries.len();
+            at..at + entries.len()
+        };
+        let mut states = self.kept[row(self.ticks)].to_vec();
+        self.ticks = self.ticks.max(ticks.saturating_sub(LONGEST_CATCH_UP));
+        while self.ticks < ticks {
+            for (state, entry) in states.iter_mut().zip(entries) {
                 if let Some(entry) = entry {
-                    state.tick(entry, random);
+                    state.tick(entry, &mut self.random);
                 }
             }
-            run.0 += 1;
+            self.ticks += 1;
+            self.kept[row(self.ticks)].copy_from_slice(&states);
         }
-        wind_velocity(entry, &run.1[palette], &self.table, run.0, point, 8)
+    }
+}
+
+/// The winds of a level's weather palette: each entry's (or none), the
+/// variance table, and the states, stepped on from the level's start as
+/// clocks ask and never back.
+#[derive(Debug)]
+pub(super) struct PaletteWinds {
+    entries: Vec<Option<WindEntry>>,
+    table: VarianceTable,
+    run: RwLock<WindRun>,
+}
+
+impl PaletteWinds {
+    /// `None`: no entry has a wind.
+    pub(super) fn new(entries: Vec<Option<WindEntry>>, seed: u32) -> Option<Self> {
+        if entries.iter().all(Option::is_none) {
+            return None;
+        }
+        let mut random = Random(seed);
+        let table = VarianceTable::build(&mut random);
+        let kept = vec![WindState::default(); entries.len() * KEPT_STEPS];
+        Some(Self { entries, table, run: RwLock::new(WindRun { ticks: 0, kept, random }) })
+    }
+
+    /// Entry `palette`'s wind at `point` (the world) at `time` seconds into
+    /// the level. An entry without a wind: zero.
+    pub(super) fn at(&self, palette: usize, point: [f32; 3], time: f64, use_: WindUse) -> [f32; 3] {
+        let Some(Some(entry)) = self.entries.get(palette) else { return [0.0; 3] };
+        let ticks = (time.max(0.0) * STEPS_PER_SECOND) as u32;
+        let (state, step) = self.state(palette, ticks);
+        wind_velocity(entry, &state, &self.table, step, point, use_)
+    }
+
+    fn state(&self, palette: usize, ticks: u32) -> (WindState, u32) {
+        let count = self.entries.len();
+        {
+            let run = self.run.read().unwrap_or_else(PoisonError::into_inner);
+            if ticks <= run.ticks {
+                return run.state(count, palette, ticks);
+            }
+        }
+        let mut run = self.run.write().unwrap_or_else(PoisonError::into_inner);
+        run.advance(&self.entries, ticks);
+        run.state(count, palette, ticks)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::scenario::wind_halo2::*;
+    use super::*;
 
     /// The table reads as `sub_4CD550` reads it: whole steps land on a byte,
     /// halfway between two the mean; it wraps at 1024 steps. Control: the
@@ -581,21 +657,43 @@ mod tests {
         assert!((state.speed - 1.0 - 2.0 * state.phase[0]).abs() < 1e-6);
         assert!((state.velocity[0] - 2.0 * state.speed).abs() < 1e-5 && state.velocity[1].abs() < 1e-6);
         let sum: [f32; 3] = std::array::from_fn(|c| (0..3).map(|g| table.0[g * 64][c]).sum());
-        // Flag 1 keeps the whole state velocity; the table's share is the
-        // weight's still (`wind_get_velocity` scales it by the definition's
-        // weight whatever the flag).
-        let free = wind_velocity(&entry, &state, &table, 0, [0.0; 3], 1);
+        // A simple wind keeps the whole state velocity; the table's share is
+        // the weight's still (`wind_get_velocity` scales it by the
+        // definition's weight whatever the flag).
+        let simple = WindUse { simple: true, damped: false };
+        let free = wind_velocity(&entry, &state, &table, 0, [0.0; 3], simple);
         for c in 0..3 {
-            assert!((free[c] - state.velocity[c] - sum[c] * state.speed / 3.0).abs() < 1e-5, "flag 1: the state's whole");
+            assert!((free[c] - state.velocity[c] - sum[c] * state.speed / 3.0).abs() < 1e-5, "simple: the state's whole");
         }
-        let local = wind_velocity(&entry, &state, &table, 0, [0.0; 3], 8);
+        let local = wind_velocity(&entry, &state, &table, 0, [0.0; 3], WindUse::default());
         for c in 0..3 {
             assert!((local[c] - sum[c] * state.speed / 3.0).abs() < 1e-5, "full weight: the table's");
         }
-        let damped = wind_velocity(&entry, &state, &table, 0, [0.0; 3], 2 | 8);
+        let damped = wind_velocity(&entry, &state, &table, 0, [0.0; 3], WindUse { simple: false, damped: true });
         assert!((damped[0] - local[0] * 0.5).abs() < 1e-5);
-        let wind = H2Wind::new(vec![None, Some(entry)], 3);
-        assert_eq!(wind.at(0, [0.0; 3], 5.0), [0.0; 3], "control: no wind");
-        assert!(wind.any() && wind.at(1, [0.0; 3], 5.0) != [0.0; 3]);
+        let wind = PaletteWinds::new(vec![None, Some(entry)], 3).expect("an entry with a wind");
+        assert_eq!(wind.at(0, [0.0; 3], 5.0, WindUse::default()), [0.0; 3], "control: no wind");
+        assert_ne!(wind.at(1, [0.0; 3], 5.0, WindUse::default()), [0.0; 3]);
+        assert!(PaletteWinds::new(vec![None, None], 3).is_none());
+    }
+
+    /// A clock behind another reads its own moment while the steps between
+    /// them are kept, and the oldest kept one past that; the wind of the
+    /// clock ahead does not change by it.
+    #[test]
+    fn a_clock_behind_reads_the_kept_steps() {
+        let entry = WindEntry {
+            definition: WindDefinition { velocity: [1.0, 3.0], variation: [1.0; 2], local_weight: 0.0, local_rate: 0.0, damping: 0.0 },
+            direction: [1.0, 0.0, 0.0],
+            magnitude: 1.0,
+        };
+        let at = |wind: &PaletteWinds, step: u32| wind.at(0, [0.0; 3], (f64::from(step) + 0.5) / STEPS_PER_SECOND, WindUse::default());
+        let alone = PaletteWinds::new(vec![Some(entry)], 3).expect("a wind");
+        let walked: Vec<[f32; 3]> = (0..=200).map(|step| at(&alone, step)).collect();
+        let shared = PaletteWinds::new(vec![Some(entry)], 3).expect("a wind");
+        assert_eq!(at(&shared, 200), walked[200]);
+        assert_eq!(at(&shared, 150), walked[150], "kept");
+        assert_eq!(at(&shared, 10), walked[137], "the oldest kept");
+        assert_eq!(at(&shared, 200), walked[200]);
     }
 }

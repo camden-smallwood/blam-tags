@@ -5,22 +5,25 @@
 //! 0x83a71e28) give each placement a random hover along the ground's normal,
 //! motion in the type's wind range, a spin about the up axis when the type
 //! rotates at random, a tilt in its range about a random level axis, a scale
-//! in its range, a random mix of its three colours and a ground tint in its
+//! in its range, a random mix of its three colors and a ground tint in its
 //! range. Halo 3's placement is Sapien's, which no database here holds, and
 //! its placements in the kit's levels land within the same ranges. The
 //! ground here is flat, so aligning to its normal changes nothing, nor does
 //! `rotate x axis down`, which turns the model's x down the ground's slope.
 //! Reach's and Halo 4's `align random` turns up to a random direction.
 
+use std::collections::HashMap;
+
 use blam_tags::math::real_math::cross;
-use crate::math::random_math::Random;
+
 use super::decorator_placement::Placement;
-use super::decorator_tag_definitions::DecoratorSet;
+use super::decorator_tag_definitions::DecoratorSetDefinition;
+use crate::math::random_math::Random;
 
 /// What the patch is filled with, and how its stand-ins for a level draw it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Layout {
-    /// The patch's edge, in world units, centred on the origin.
+    /// The patch's edge, in world units, centered on the origin.
     pub size: f32,
     /// How many decorators it tries to stand.
     pub count: usize,
@@ -58,11 +61,9 @@ const TRIES: usize = 30;
 /// The spots each type has taken, filed by a grid of its own spacing, so a
 /// candidate is checked against the nine cells around it rather than every
 /// placement of its type: anything nearer than the spacing is in one of them.
-/// Answers exactly what checking them all answered, so a seed lays the same
-/// patch; it was O(count²) per type, run in the panel's draw.
 #[derive(Default)]
 struct Spacing {
-    cells: std::collections::HashMap<(usize, i64, i64), Vec<[f32; 2]>>,
+    cells: HashMap<(usize, i64, i64), Vec<[f32; 2]>>,
 }
 
 impl Spacing {
@@ -100,7 +101,10 @@ impl Spacing {
 /// The placements `layout` asks for: each a type picked by its placement
 /// weight (evenly where the types have none), kept `minimum distance between
 /// decorators` from the others of its type.
-pub fn scatter(set: &DecoratorSet, layout: Layout) -> Vec<Placement> {
+pub fn scatter(set: &DecoratorSetDefinition, layout: Layout) -> Vec<Placement> {
+    if set.types.is_empty() {
+        return Vec::new();
+    }
     let weights: Vec<f32> = set
         .types
         .iter()
@@ -162,7 +166,7 @@ fn pick(weights: &[f32], total: f32, random: &mut Random) -> usize {
     if total <= 0.0 {
         return 0;
     }
-    let mut left = random.next() * total;
+    let mut left = random.unit() * total;
     for (index, weight) in weights.iter().enumerate() {
         if left < *weight {
             return index;
@@ -175,9 +179,9 @@ fn pick(weights: &[f32], total: f32, random: &mut Random) -> usize {
         .unwrap_or(0)
 }
 
-/// A random point between three colours, each mix as likely as another.
+/// A random point between three colors, each mix as likely as another.
 fn mix(colors: [[f32; 3]; 3], random: &mut Random) -> [f32; 3] {
-    let (mut u, mut v) = (random.next(), random.next());
+    let (mut u, mut v) = (random.unit(), random.unit());
     if u + v > 1.0 {
         (u, v) = (1.0 - u, 1.0 - v);
     }
@@ -252,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mix_of_three_colours_stays_between_them() {
+    fn a_mix_of_three_colors_stays_between_them() {
         let mut random = Random(7);
         let colors = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         for _ in 0..1000 {
@@ -300,10 +304,7 @@ mod tests {
             placement_weight: Some(weight),
             ..Default::default()
         };
-        let set = DecoratorSet {
-            types: vec![kind(3.0, 0.5), kind(1.0, 0.0), kind(0.0, 0.0)],
-            ..Default::default()
-        };
+        let set = DecoratorSetDefinition::of_types(vec![kind(3.0, 0.5), kind(1.0, 0.0), kind(0.0, 0.0)]);
         let layout = Layout {
             size: 20.0,
             count: 400,

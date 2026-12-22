@@ -1,62 +1,13 @@
-//! Ares `gpu_particle/particle_block` for Halo 4: a particle tag drawn
-//! through its material (`H4ParticleRender`: what the `actual material` and
-//! its bitmap give the draw), each live particle packed as
-//! `pack_particle_state` packs it for the vertex shader to unpack, and an
-//! emitter's packed draw. The level's particle layer is [`level`], the object
-//! view's feed [`object`]. What the postprocess derives without the material
-//! is blam-sim's (`effects::particles::particle_definitions_halo4`). See
-//! `docs/h4-preview-research/particles.md`.
+//! Halo 4 and H2A particle rendering: native particle/model buffers and the
+//! feature that draws the same simulation in levels and object previews.
 
-use blam_sim::effects::particles::LiveEmitter;
+mod level;
+pub use level::H4Particles;
+
 use blam_sim::effects::particles::LiveParticle;
-use blam_sim::effects::particles::ParticleMaterial;
-use blam_sim::effects::particles::particle_definitions_halo4::{
-    DEPTH_FADE, DISTORTION, LIGHTMAP_LIT, NEW_SCHOOL_FRAMES, NO_ATTACHMENTS, OPAQUE, PARTICLE_MODEL, SPHERE_WARP,
-    STATIC_FRAME, UNIT_QUAD, custom_verts, sprite_placement,
-};
-use blam_sim::math::function_definitions::tag_function_at;
-use blam_sim::tag_files::tag_fields::elements;
-use blam_sim::tag_files::tag_fields::has_flag;
-use blam_tags::TagStruct;
-use blam_tags::bitmap::BitmapDefinition;
-use blam_tags::render_method::AlphaBlendMode;
+use blam_tags::math::unit_vector_quantization::pack_dec3n;
 
 use crate::gpu_particle::common_gpu::{pack_argb8, pack_half2, pack_ushort2n};
-use blam_tags::math::unit_vector_quantization::pack_dec3n;
-use crate::render_methods::render_method_submit_halo4::H4EffectMaterial;
-use crate::render_methods::render_method_submit_halo4::resolve_h4_effect_material;
-
-pub mod level;
-pub mod object;
-// The level's and the object view's feeds are this module's (names_final's
-// `particle_block_halo4`), kept in their own files for size.
-pub use level::*;
-pub use object::*;
-
-/// A particle tag's draw: its material and what the game derives from the
-/// tag and its first bitmap at load.
-#[derive(Debug)]
-pub struct H4ParticleRender {
-    pub material: H4EffectMaterial,
-    /// `vsRenderState.flags_main_appearance_animation`.
-    pub flags: [u32; 3],
-    pub billboard: u32,
-    /// The postprocessed curvature.
-    pub curvature: f32,
-    /// `1 / angle fade range`, and its cutoff, in radians.
-    pub edge_fade: [f32; 2],
-    /// `vs_sprite_offset_and_scale`.
-    pub sprite: [f32; 4],
-    /// `vs_sprite_list_count_and_max.x`, and `vs_sprite_list_sprites`.
-    pub sprite_count: f32,
-    pub sprites: Vec<[f32; 4]>,
-    /// `customVerts`: five sets of four corners.
-    pub custom_verts: [[[f32; 2]; 4]; 5],
-    /// `psTintFactor.x`.
-    pub tint_factor: f32,
-    /// What a particle model draws: its strip, variants and compression.
-    pub model: Option<H4ParticleModel>,
-}
 
 /// The most variants `vsMeshVariantList` holds (`k_maxMeshVariants`).
 const MOST_MESH_VARIANTS: usize = 15;
@@ -65,7 +16,7 @@ const MOST_MESH_VARIANTS: usize = 15;
 /// `mesh_vertices`, `vsMeshVariantList`, and the compression that turns
 /// its unsigned-normalized words back into tag space.
 #[derive(Debug)]
-pub struct H4ParticleModel {
+struct H4ParticleModel {
     /// Five words a vertex: position as ushort4n (w unused), texcoord as
     /// ushort2n, normal as half4 (w 0).
     pub vertices: Vec<[u32; 5]>,
@@ -174,175 +125,8 @@ impl H4ParticleModel {
     }
 }
 
-impl H4ParticleRender {
-    pub fn appearance(&self) -> u32 {
-        self.flags[1]
-    }
-
-    /// `psDepthFadeEnabled`, `psSphereWarpEnabled`, `psNewSchoolFrameIndex`.
-    pub fn pixel_bools(&self) -> [bool; 3] {
-        let appearance = self.appearance();
-        [
-            appearance & DEPTH_FADE != 0,
-            appearance & SPHERE_WARP != 0,
-            appearance & NEW_SCHOOL_FRAMES != 0,
-        ]
-    }
-}
-
-/// `c_particle_definition::postprocess` and `postprocess_frame_animation`
-/// (X360 0x831F1FE0) for the particle at `root`.
-/// [`read_h4_particle_render`], as the particle reader's table holds it.
-pub fn read_h4_particle_material(
-    loader: &blam_sim::tag_files::tag_loader::TagLoader,
-    root: TagStruct<'_>,
-    model: Option<&blam_tags::ParticleModelStrip>,
-) -> Result<std::sync::Arc<dyn ParticleMaterial>, String> {
-    // The material resolves through the preview's resolve caches, which
-    // the loader the simulation hands back keeps as its host state.
-    let reader = loader;
-    Ok(std::sync::Arc::new(read_h4_particle_render(
-        reader, root, model,
-    )?))
-}
-
-impl ParticleMaterial for H4ParticleRender {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    /// Halo 4 starts a vertical particle a quarter turn round.
-    fn turns_vertical_a_quarter(&self) -> bool {
-        true
-    }
-}
-
-pub fn read_h4_particle_render(
-    reader: &blam_sim::tag_files::tag_loader::TagLoader,
-    root: TagStruct<'_>,
-    model: Option<&blam_tags::ParticleModelStrip>,
-) -> Result<H4ParticleRender, String> {
-    let has_model = model.is_some();
-    let material = root
-        .descend("actual material?")
-        .ok_or("no actual material")?;
-    let material = blam_tags::material::Material::from_struct(&material);
-    let pass = if has_model {
-        "particle_model"
-    } else {
-        "particle"
-    };
-    let material = resolve_h4_effect_material(reader, &material, pass)?;
-    let int = |name: &str| root.read_int_any(name).unwrap_or(0) as u32;
-    let mut main = int("main flags");
-    if elements(root, "attachments").is_empty() {
-        main |= NO_ATTACHMENTS;
-    }
-    let mut appearance = int("appearance flags") & 0x3FFF;
-    if material.flag("LightingPerParticle") || material.flag("LightingSmooth") {
-        appearance |= LIGHTMAP_LIT;
-    }
-    if material.real("DepthFadeRange").unwrap_or(0.5) >= 0.025 {
-        appearance |= DEPTH_FADE;
-    }
-    if material.pass.pixel.contains("psDistortionScreenConstants") {
-        appearance |= DISTORTION;
-    }
-    if has_model {
-        appearance |= PARTICLE_MODEL;
-    }
-    if material.blend_mode == AlphaBlendMode::Opaque {
-        appearance |= OPAQUE;
-    }
-    if material.real("SphereWarpStrength").unwrap_or(0.0) > 0.01 {
-        appearance |= SPHERE_WARP;
-    }
-    if material.flag("NewSchoolFrameIndex") {
-        appearance |= NEW_SCHOOL_FRAMES;
-    }
-    let mut animation = int("animation flags");
-    let one_shot = has_flag(root, "animation flags", "frame animation one shot");
-    let function = |name: &str| {
-        root.descend(name)
-            .and_then(|holder| tag_function_at(&holder, "Mapping"))
-    };
-    let frame_index = function("frame index");
-    let rate = function("animation rate");
-    let start = frame_index
-        .as_ref()
-        .map_or(0.0, |function| function.evaluate(0.0, 0.0));
-    let changes = frame_index
-        .as_ref()
-        .is_some_and(|function| function.as_constant().is_none())
-        || rate
-            .as_ref()
-            .is_some_and(|function| function.as_constant().is_none_or(|value| value != 0.0));
-    let first = root
-        .read_int_any("first sequence index")
-        .unwrap_or(0)
-        .max(0) as usize;
-    let offset = root.read_point2d("center offset");
-    let bitmap = material
-        .first_bitmap
-        .as_deref()
-        .and_then(|path| reader.load(path, "bitmap", *b"bitm").ok());
-    let plate = bitmap.as_deref().map(BitmapDefinition::from_tag);
-    let placement = sprite_placement(
-        plate.as_ref(),
-        first,
-        start,
-        one_shot,
-        changes,
-        [offset.x, offset.y],
-    );
-    if !placement.animated {
-        animation |= STATIC_FRAME;
-    }
-    let tags_mirror = has_flag(root, "appearance flags", "random u mirror")
-        || has_flag(root, "appearance flags", "random v mirror");
-    let bounded = matches!(
-        material.blend_mode,
-        AlphaBlendMode::Additive
-            | AlphaBlendMode::AlphaBlend
-            | AlphaBlendMode::AddSrcTimesSrcAlpha
-    ) && !tags_mirror;
-    let custom_verts = if bounded {
-        bitmap
-            .as_ref()
-            .map_or([UNIT_QUAD; 5], |tag| custom_verts(tag.root()))
-    } else {
-        [UNIT_QUAD; 5]
-    };
-    let real = |name: &str| root.read_real(name).unwrap_or(0.0);
-    let range = real("angle fade range");
-    let range = if range < 1e-4 { 30.0 } else { range };
-    Ok(H4ParticleRender {
-        flags: [main, appearance, animation],
-        billboard: root
-            .read_int_any("particle billboard style")
-            .unwrap_or(0)
-            .max(0) as u32,
-        curvature: (1.0 - 1e-4) * real("curvature").clamp(0.0, 1.0),
-        edge_fade: [
-            1.0 / range.to_radians(),
-            real("angle fade cutoff").to_radians(),
-        ],
-        sprite: placement.offset_and_scale,
-        sprite_count: placement.sprites.len().max(1) as f32,
-        sprites: placement.sprites,
-        custom_verts,
-        // Tags whose layout predates it read 0: modulate.
-        tint_factor: root.read_int_any("tint factor").unwrap_or(0) as f32,
-        material,
-        model: match model {
-            Some(strip) => Some(H4ParticleModel::of(strip).ok_or("an empty particle model")?),
-            None => None,
-        },
-    })
-}
-
 /// `pack_particle_state`: the twenty words of `s_raw_particle_state`.
-pub fn pack_particle_state(state: &LiveParticle) -> [u32; 20] {
+pub(super) fn pack_particle_state(state: &LiveParticle) -> [u32; 20] {
     let [x, y, z] = state.position.map(f32::to_bits);
     let [vx, vy, vz] = state.velocity;
     [
@@ -370,7 +154,7 @@ pub fn pack_particle_state(state: &LiveParticle) -> [u32; 20] {
 }
 
 /// The `customVerts` registers: two corners to a `float4`, ten of them.
-pub fn custom_vert_registers(sets: &[[[f32; 2]; 4]; 5]) -> [[f32; 4]; 10] {
+pub(super) fn custom_vert_registers(sets: &[[[f32; 2]; 4]; 5]) -> [[f32; 4]; 10] {
     std::array::from_fn(|register| {
         let set = &sets[register / 2];
         let [a, b] = if register % 2 == 0 {
@@ -382,35 +166,10 @@ pub fn custom_vert_registers(sets: &[[[f32; 2]; 4]; 5]) -> [[f32; 4]; 10] {
     })
 }
 
-/// One Halo 4 emitter's draw: its particles packed as the card holds them,
-/// and the matrix from their space to the world.
-#[derive(Debug, Clone)]
-pub struct H4EmitterDraw {
-    /// `vs_emitter_to_world_matrix`: forward, left, up and position.
-    pub to_world: [[f32; 3]; 4],
-    pub states: Vec<[u32; 20]>,
-    /// `near fade range` and its cutoff.
-    pub near: [f32; 2],
-    /// `psBlackOrWhitePointEnabled`.
-    pub black_or_white: bool,
-}
-
-impl H4EmitterDraw {
-    /// An emitter's live particles, each packed as `pack_particle_state`
-    /// writes it.
-    pub fn packed(live: &LiveEmitter) -> Self {
-        Self {
-            to_world: live.to_world,
-            states: live.particles.iter().map(pack_particle_state).collect(),
-            near: live.near,
-            black_or_white: live.black_or_white,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_sim::effects::particles::particle_definitions_halo4::UNIT_QUAD;
 
     /// The equipment icon's words at rest (`particles.md` §5): black and
     /// white points (0, 1, 0) → 0x0007FC00, white with alpha → 0xFFFFFFFF,

@@ -1,5 +1,5 @@
-//! Reach's particle collision budget (REACH-FX-AUDIT): one heap for the
-//! whole level, which decides the few particles a frame's colliders test.
+//! Reach's particle collision budget: one heap for the whole level, which
+//! decides the few particles a step's colliders test.
 //!
 //! `update_particles_collider` (the 360's 0x82EDF348) scores every
 //! particle its collider moves with `get_particle_priority` (0x82EDFCE0)
@@ -8,94 +8,113 @@
 //! highest. The next frame `c_particle_system::frame_advance_all`
 //! (0x82ECF880) flags those (particle flag 0x20) and clears the heap; only a
 //! flagged particle runs `collide_particle` (0x82EDE3B8). The score reads
-//! the render camera, so each view of a level keeps a heap of its own, and
-//! every set of the level steps in lockstep with it
-//! (`next::effects::systems::advance_sets_lockstep`), so every particle's
-//! score is in before a frame picks.
+//! the render camera; with several views a particle has the best score of any.
 //!
-//! A particle is keyed by its field's load and its own id.
+//! A particle is keyed by its emitter's number in the world and its own id. What
+//! the heap keeps depends on the scores and keys alone, not on the order they
+//! come in, so emitters may be stepped side by side.
 
-use std::collections::HashSet;
-use std::sync::Mutex;
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use blam_tags::math::real_math::{clamped_unit, dot, length, minus};
+
+use crate::render::render_view::View;
 
 /// `s_particle_heap`'s room: `insert` keeps 7.
-pub const HEAP_SIZE: usize = 7;
+const HEAP_SIZE: usize = 7;
 
 /// `get_particle_priority`'s multipliers (0x85271644–0x8527164C): ×10 for a
 /// particle due to hit within the frame, ×0.01 for one not due to hit
 /// within it, or one that found nothing ahead longer than a frame ago.
-pub const COLLISION_PRIORITY_INCREASE: f32 = 10.0;
-pub const NO_COLLISION_PRIORITY_REDUCTION: f32 = 0.01;
+const COLLISION_PRIORITY_INCREASE: f32 = 10.0;
+const NO_COLLISION_PRIORITY_REDUCTION: f32 = 0.01;
 
-/// The render camera a frame scores by, in the world.
+/// A particle: its emitter's number and its own.
+pub(crate) type HeapKey = (u64, u64);
+
+/// A view as a step scores by it.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct HeapCamera {
-    pub position: [f32; 3],
-    pub forward: [f32; 3],
+struct Eye {
+    position: [f32; 3],
+    forward: [f32; 3],
     /// `render_camera::vertical_field_of_view` (radians).
-    pub vertical_fov: f32,
+    vertical_fov: f32,
     /// `render_camera::field_of_view_scale`.
-    pub fov_scale: f32,
+    fov_scale: f32,
+}
+
+impl From<&View> for Eye {
+    fn from(view: &View) -> Self {
+        Self {
+            position: view.position,
+            forward: view.forward,
+            vertical_fov: 2.0 * view.projection[1][1].recip().atan(),
+            fov_scale: view.fov_scale,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 struct HeapState {
-    /// This frame's best, highest first: `(score, key)`.
-    best: Vec<(f32, (u64, u64))>,
-    /// Last frame's picks: flagged to collide this frame.
-    picked: HashSet<(u64, u64)>,
-    camera: Option<HeapCamera>,
+    /// This step's best, highest first.
+    best: Vec<(f32, HeapKey)>,
+    /// The last step's: they collide in this one.
+    picked: BTreeSet<HeapKey>,
+    /// Whether anything was scored since the step began.
+    scored: bool,
+    eyes: Vec<Eye>,
 }
 
-/// One view's collision heap.
+/// One world's collision heap.
 #[derive(Debug, Default)]
-pub struct CollisionHeap {
+pub struct ParticleHeap {
     state: Mutex<HeapState>,
 }
 
-impl CollisionHeap {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HeapState> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+impl ParticleHeap {
+    fn lock(&self) -> MutexGuard<'_, HeapState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `frame_advance_all`'s start: last frame's heap becomes this frame's
-    /// picks, and the heap empties; `camera` scores this frame.
-    pub fn begin_frame(&self, camera: HeapCamera) {
+    /// `frame_advance_all`'s start: the last step's best become this one's
+    /// picks, the heap empties, and `eyes` score. Of two calls with nothing
+    /// scored between them the second only takes the eyes.
+    pub(crate) fn begin_step(&self, eyes: &[View]) {
         let mut state = self.lock();
-        state.picked = state.best.drain(..).map(|(_, key)| key).collect();
-        state.camera = Some(camera);
+        if std::mem::take(&mut state.scored) {
+            state.picked = state.best.drain(..).map(|(_, key)| key).collect();
+        }
+        state.eyes.clear();
+        state.eyes.extend(eyes.iter().map(Eye::from));
     }
 
-    /// The camera this frame scores by.
-    pub fn camera(&self) -> Option<HeapCamera> {
-        self.lock().camera
-    }
-
-    /// Whether particle `key` was picked to collide this frame.
-    pub fn picked(&self, key: (u64, u64)) -> bool {
+    /// Whether particle `key` was picked to collide in this step.
+    pub(crate) fn picked(&self, key: HeapKey) -> bool {
         self.lock().picked.contains(&key)
     }
 
-    /// `s_particle_heap::insert`: kept while among the [`HEAP_SIZE`] best (a
-    /// score must beat the worst kept to enter a full heap).
-    pub fn insert(&self, score: f32, key: (u64, u64)) {
+    /// Scores a particle at `position` in the world (its other terms are
+    /// [`particle_priority`]'s), and keeps it while it is among the best. With no
+    /// eye nothing scores.
+    pub(crate) fn score(&self, key: HeapKey, position: [f32; 3], wait: f32, params: &[f32; 9], dt: f32) {
         let mut state = self.lock();
-        if state.best.len() >= HEAP_SIZE {
-            let worst = state.best.last().map_or(f32::MIN, |(score, _)| *score);
-            if score <= worst {
-                return;
-            }
-            state.best.pop();
+        let scores = state.eyes.iter().map(|eye| particle_priority(position, wait, params, eye, dt));
+        let Some(score) = scores.max_by(f32::total_cmp) else { return };
+        state.scored = true;
+        // `s_particle_heap::insert`; two of one score go by their keys.
+        let at = state.best.partition_point(|kept| better(kept, &(score, key)) == Ordering::Less);
+        if at < HEAP_SIZE {
+            state.best.insert(at, (score, key));
+            state.best.truncate(HEAP_SIZE);
         }
-        let at = state.best.partition_point(|(kept, _)| *kept >= score);
-        state.best.insert(at, (score, key));
     }
+}
 
-    /// This frame's best so far, highest first (for tests).
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn best(&self) -> Vec<(u64, u64)> {
-        self.lock().best.iter().map(|(_, key)| *key).collect()
-    }
+/// The higher score first.
+fn better(a: &(f32, HeapKey), b: &(f32, HeapKey)) -> Ordering {
+    b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
 }
 
 /// `get_particle_priority` for a particle at `position` (world) whose
@@ -104,19 +123,17 @@ impl CollisionHeap {
 /// parameters `params` (2: base, 3: off-view factor, 5 and 6: the distance
 /// ramp's near and far), its base `1` (`+26`, 1 at spawn), and the frame's
 /// `dt`. 0 where the ramp's far is not past its near.
-pub fn particle_priority(position: [f32; 3], wait: f32, params: &[f32; 9], camera: &HeapCamera, dt: f32) -> f32 {
-    let mut score = params[2] * 1.0;
+fn particle_priority(position: [f32; 3], wait: f32, params: &[f32; 9], eye: &Eye, dt: f32) -> f32 {
+    let mut score = params[2];
     let (near, far) = (params[5], params[6]);
     if far <= near {
         return score;
     }
-    let to = [position[0] - camera.position[0], position[1] - camera.position[1], position[2] - camera.position[2]];
-    let distance = (to[0] * to[0] + to[1] * to[1] + to[2] * to[2]).sqrt();
-    let unit = if distance > 0.0 { to.map(|axis| axis / distance) } else { [0.0; 3] };
-    let ramp = ((far - distance * camera.fov_scale) / (far - near)).clamp(0.0, 1.0);
+    let to = minus(position, eye.position);
+    let ramp = ((far - length(to) * eye.fov_scale) / (far - near)).clamp(0.0, 1.0);
     score *= ramp;
-    let facing = unit[0] * camera.forward[0] + unit[1] * camera.forward[1] + unit[2] * camera.forward[2];
-    let in_view = (camera.vertical_fov * 0.5).cos() * 0.7;
+    let facing = dot(clamped_unit(to), eye.forward);
+    let in_view = (eye.vertical_fov * 0.5).cos() * 0.7;
     score *= if facing >= in_view { 1.0 } else { params[3] };
     if wait > 0.0 {
         score *= if wait <= dt { COLLISION_PRIORITY_INCREASE } else { NO_COLLISION_PRIORITY_REDUCTION };
@@ -128,43 +145,47 @@ pub fn particle_priority(position: [f32; 3], wait: f32, params: &[f32; 9], camer
 
 #[cfg(test)]
 mod tests {
-    use crate::effects::particles::collision_heap::*;
+    use super::*;
 
-    fn camera() -> HeapCamera {
-        HeapCamera { position: [0.0; 3], forward: [1.0, 0.0, 0.0], vertical_fov: 1.0, fov_scale: 1.0 }
+    const EYE: Eye = Eye { position: [0.0; 3], forward: [1.0, 0.0, 0.0], vertical_fov: 1.0, fov_scale: 1.0 };
+    /// The defaults: base 1, nothing off view, near 0, far 10.
+    const PARAMS: [f32; 9] = [0.0, 1.0, 1.0, 0.0, 0.7, 0.0, 10.0, 0.0, 2.0];
+    const STEP: f32 = 1.0 / 30.0;
+
+    fn heap() -> ParticleHeap {
+        let heap = ParticleHeap::default();
+        heap.lock().eyes.push(EYE);
+        heap
     }
 
-    /// The heap keeps the 7 best; an 8th that does not beat the worst stays
-    /// out, one that does pushes the worst out. Next frame the 7 are the
-    /// picks and the heap is empty. Control: a key never inserted is not picked.
+    /// The heap keeps the 7 best, in whatever order they come; they collide in
+    /// the next step, and in the one after nothing does that was not scored
+    /// again.
     #[test]
-    fn the_heap_keeps_seven_and_they_collide_next_frame() {
-        let heap = CollisionHeap::default();
-        heap.begin_frame(camera());
-        for at in 0..8u64 {
-            heap.insert(at as f32 + 1.0, (0, at));
-        }
-        let best = heap.best();
-        assert_eq!(best.len(), HEAP_SIZE);
-        assert!(!best.contains(&(0, 0)), "the lowest of eight is out");
-        heap.insert(0.5, (1, 99));
-        assert!(!heap.best().contains(&(1, 99)), "below the worst: out");
-        heap.begin_frame(camera());
-        assert!((1..8).all(|at| heap.picked((0, at))));
-        assert!(!heap.picked((0, 0)) && !heap.picked((1, 99)), "the control: never kept, never picked");
-        assert!(heap.best().is_empty());
+    fn the_seven_best_collide_in_the_next_step_whatever_their_order() {
+        let ahead = |at: u64| [at as f32 + 1.0, 0.0, 0.0];
+        let picks = |order: &mut dyn Iterator<Item = u64>| {
+            let heap = heap();
+            for at in order {
+                heap.score((0, at), ahead(at), 0.0, &PARAMS, STEP);
+            }
+            heap.begin_step(&[]);
+            heap.begin_step(&[]);
+            let picked: Vec<u64> = (0..9).filter(|at| heap.picked((0, *at))).collect();
+            picked
+        };
+        assert_eq!(picks(&mut (0..9)), [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(picks(&mut (0..9).rev()), [0, 1, 2, 3, 4, 5, 6]);
     }
 
-    /// The defaults (2: 1, 3: 0, near 0, far 10): a particle 5 ahead in view
-    /// scores 0.5, one due to hit within the frame ×10, one behind the
-    /// camera 0 (off-view factor 0). Control: one at the far distance scores 0.
+    /// A particle 5 ahead in view scores 0.5, one due to hit within the step ten
+    /// times that, one behind the eye and one at the far distance nothing.
     #[test]
     fn priority_ramps_with_distance_view_and_the_hit_ahead() {
-        let params = [0.0, 1.0, 1.0, 0.0, 0.7, 0.0, 10.0, 0.0, 2.0];
-        let dt = 1.0 / 30.0;
-        assert!((particle_priority([5.0, 0.0, 0.0], 0.0, &params, &camera(), dt) - 0.5).abs() < 1e-6);
-        assert!((particle_priority([5.0, 0.0, 0.0], 0.01, &params, &camera(), dt) - 5.0).abs() < 1e-5);
-        assert_eq!(particle_priority([-5.0, 0.0, 0.0], 0.0, &params, &camera(), dt), 0.0);
-        assert_eq!(particle_priority([10.0, 0.0, 0.0], 0.0, &params, &camera(), dt), 0.0, "the control: at the far end");
+        let score = |x: f32, wait: f32| particle_priority([x, 0.0, 0.0], wait, &PARAMS, &EYE, STEP);
+        assert!((score(5.0, 0.0) - 0.5).abs() < 1e-6);
+        assert!((score(5.0, 0.01) - 5.0).abs() < 1e-5);
+        assert_eq!(score(-5.0, 0.0), 0.0);
+        assert_eq!(score(10.0, 0.0), 0.0);
     }
 }

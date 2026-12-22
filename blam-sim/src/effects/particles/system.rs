@@ -1,65 +1,60 @@
-//! Particle systems: their parts, the strips they carry, and reading them off an effect.
+//! Particle systems as their effect's tag holds them, after the load's own step:
+//! what they draw, how they emit, what their particles start and when a view
+//! sees them.
 
-use crate::models::render_model_markers::RenderModelPreviewMarker;
-use crate::tag_files::tag_loader::TagLoader;
-use crate::effects::particles::emitter::{Emitter, ParticleTrigger, read_emitter};
-use crate::effects::particles::look::{ParticleLook, read_look};
-use crate::effects::particles::rules::{baked_lod, later_baked_lod, near_fade_range};
-use crate::effects::particles::sim::{Synchronized, SystemSeeding, location, system_seed_from, system_stream};
-use crate::math::random_math::Random;
-use crate::render::render_view::{PartFollow, PlacementTurn};
-use crate::effects::particles::{
-    EffectTimes, Gen3StripAt, LodScaling, MarkerFrame, OpenEffect, ViewFrame, attached, dot, elements,
-    for_each_attached_effect, has_flag, has_flag_labelled, part_runs_by, read_carried_strips,
-};
-use blam_tags::{TagFile, TagStruct};
 use std::sync::Arc;
 
-/// A system in an event of an attached effect, at a marker.
+use blam_tags::TagStruct;
+use blam_tags_definitions::runtime::TagReference;
+
+use crate::effects::effects::times::ONE_TICK;
+use crate::effects::particles::emitter::{Emitter, EmitterScales, ParticleTrigger, particle_radius};
+use crate::effects::particles::look::ParticleLook;
+use crate::effects::particles::property::LodScaling;
+use crate::effects::particles::rules::{POSTPROCESS_EPSILON, ParticleRules, ParticleUpdate, any_flag};
+use crate::effects::particles::sim::SystemSeeding;
+use crate::effects::particles_halo2::read_h2_system_parts;
+use crate::effects::sort_bias::SortBias;
+use crate::effects::trail_world::TrailDefinition;
+use crate::render::render_view::View;
+use crate::tag_files::Tags;
+
+/// A `particle system` of an effect's event, or one of Halo 2's `attached
+/// particle systems`, as `c_particle_system_definition::postprocess` leaves it.
+/// It knows no place, no owner and no seed.
 #[derive(Debug, Clone)]
-pub struct ParticleSystem {
-    pub node: usize,
-    pub position: [f32; 3],
-    pub axes: [[f32; 3]; 3],
-    only_under: Option<(String, String)>,
-    pub object: u8,
-    pub scale_by: String,
-    pub secondary_by: String,
-    pub sort_bias: f32,
-    /// `coordinate system`: particles left where they were made.
-    pub world: bool,
-    pub location_seed: f32,
-    pub near_range: f32,
-    pub near_cutoff: f32,
-    /// `far fade range` and `far fade cutoff` as the postprocess leaves
-    /// them ([`far_fade`]).
-    pub far_fade: [f32; 2],
-    pub times: Arc<EffectTimes>,
-    pub event: usize,
+pub struct ParticleSystemDefinition {
     pub look: Arc<ParticleLook>,
     pub emitters: Vec<Arc<Emitter>>,
-    /// What its particles start: how far along the list each system lies.
-    pub attached: Vec<(ParticleTrigger, usize)>,
-    /// Started by a particle, at the particle: nothing of its own runs it.
-    pub child: bool,
-    /// How it follows its node: `use parent position but world orientation`
-    /// keeps its axes still ([`PartFollow`]).
-    pub follow: PartFollow,
-    /// Contrails its particles start, each following the particle.
-    pub carried: Vec<Arc<Gen3StripAt>>,
-    pub hidden: bool,
-    /// `expensive visibility` (Halo 2: `sub_815E80` tests the location's
-    /// sphere against the whole view, `sub_8B06F0`, not its cluster).
-    pub expensive_visibility: bool,
-    /// Its particles drawn newest first ([`crate::effects::particles::ParticleRules::draws_newest_first`]
-    /// without `render in spawn order`).
-    pub newest_first: bool,
-    pub die_with_effect: bool,
+    /// What its particles start, and when.
+    pub children: Vec<(ParticleTrigger, Arc<ParticleSystemDefinition>)>,
+    /// The contrails that follow its particles.
+    pub carried: Vec<Arc<TrailDefinition>>,
+    /// `coordinate system`: particles left where they were made.
+    pub world: bool,
+    pub sort: SortBias,
+    /// The near fade: one over its range, and where it starts
+    /// ([`Self::near_fade`]).
+    pub near_range: f32,
+    pub near_cutoff: f32,
+    /// `far fade range` and `far fade cutoff` ([`far_fade`]).
+    pub far_fade: [f32; 2],
+    /// In, out, feather in, feather out; none where its level of detail is 1
+    /// wherever the camera is.
     pub lod: Option<[f32; 4]>,
-    /// How its LOD takes the throttle's distance scale ([`crate::effects::particles::ParticleRules::lod_scaling`]).
+    /// How it takes the throttle's distance scale.
     pub lod_scaling: LodScaling,
     /// How its random seeds are drawn.
     pub seeding: SystemSeeding,
+    /// What it does off the screen.
+    pub offscreen: Offscreen,
+    /// `expensive visibility`: drawn wherever the view sees it, not by its
+    /// cluster (Halo 2, `sub_815E80`).
+    pub expensive_visibility: bool,
+    /// Its particles drawn newest first ([`ParticleRules::draws_newest_first`]
+    /// without `render in spawn order`).
+    pub newest_first: bool,
+    pub die_with_effect: bool,
     /// Started by `effect_new_weather` ([`Self::weather`]).
     pub weather: bool,
     /// A weather system's tile (`c_particle_emitter_gpu::frame_advance`:
@@ -71,8 +66,77 @@ pub struct ParticleSystem {
     /// under the geometry seen from above (`c_particle_emitter_gpu::
     /// frame_advance`'s `collision`).
     pub gpu_occlusion: bool,
-    /// What it does off the screen ([`Offscreen`]).
-    pub offscreen: Offscreen,
+    /// Its game's rules.
+    pub(crate) rules: &'static ParticleRules,
+    /// `don't render system`: it still runs, for what its particles start.
+    pub(crate) hidden: bool,
+    /// Halo 4's `use world orientation` (flag bit 15, 0x140A5D77E): it stands at
+    /// its marker along the world's axes.
+    pub(crate) world_axes: bool,
+    /// When it runs, for one a particle starts.
+    pub(crate) play: ChildPlay,
+}
+
+/// When a system that a particle starts runs, in seconds since. Its effect plays
+/// through once.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ChildPlay {
+    /// Where its event begins, and how long that lasts.
+    begins: f32,
+    duration: f32,
+    /// Where the effect is through.
+    pub over: f32,
+}
+
+impl ChildPlay {
+    /// One that the particle times (Halo 2's `attached particle systems`).
+    pub const LASTING: Self = Self { begins: 0.0, duration: f32::MAX, over: f32::MAX };
+
+    /// Of each event of `effect`, each bound's middle where the tag gives two:
+    /// what a particle starts takes no rolls.
+    fn of_events(effect: TagStruct<'_>, events: &[TagStruct<'_>]) -> Vec<Self> {
+        let lengths: Vec<[f32; 2]> = events
+            .iter()
+            .map(|event| {
+                let middle = |name: &str| {
+                    let [lower, upper] = event.bounds(name);
+                    (lower + upper) * 0.5
+                };
+                let duration = middle("duration bounds");
+                [middle("delay bounds"), if duration > 0.0 { duration } else { ONE_TICK }]
+            })
+            .collect();
+        let whole = lengths.iter().map(|[delay, duration]| delay + duration);
+        if any_flag(effect, "flags", &["run events in parallel"]) {
+            let over = whole.fold(0.0, f32::max);
+            return lengths.iter().map(|&[begins, duration]| Self { begins, duration, over }).collect();
+        }
+        let over = whole.sum();
+        let mut before = 0.0;
+        lengths
+            .iter()
+            .map(|&[delay, duration]| {
+                let begins = before + delay;
+                before = begins + duration;
+                Self { begins, duration, over }
+            })
+            .collect()
+    }
+
+    /// The event's age `since` its start, 0 to 1, or none while it does not run.
+    /// One that came and went within the step of `dt` is seen half a tick in: a
+    /// step can be longer than an event.
+    pub fn age(&self, since: f32, dt: f32) -> Option<f32> {
+        let inside = if (self.begins..self.begins + self.duration).contains(&since) {
+            since - self.begins
+        } else if since - dt < self.begins && self.begins <= since {
+            ONE_TICK * 0.5
+        } else {
+            return None;
+        };
+        // An event of a tick is seen at 0.
+        Some(if self.duration <= ONE_TICK { 0.0 } else { (inside / self.duration).min(1.0) })
+    }
 }
 
 /// A system's off-screen flags, as `c_particle_location::pulse` and
@@ -82,7 +146,8 @@ pub struct ParticleSystem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Offscreen {
     /// `particles continue as usual when offscreen` (bit 1): it pulses off
-    /// the screen.
+    /// the screen. In Halo 2, `cinematics`: its particles stay off the screen,
+    /// which others lose after a frame (0x7F04B0, 0x7EE770).
     pub continues: bool,
     /// `particles freeze when offscreen` (bit 0): off the screen it neither
     /// advances nor releases.
@@ -97,15 +162,35 @@ pub struct Offscreen {
     /// Halo 3 and ODST MCC do not read it (respectively [`LodScaling::Band`]
     /// and [`LodScaling::ScaledDistance`]).
     pub lod_unscaled: bool,
-    /// Whether the gen3 pulse rule releases its particles at all (false for
-    /// Halo 2's own systems, which no gen3 rule reaches).
+    /// Whether the pulse rule of Halo 3 on releases its particles at all (false
+    /// for Halo 2's systems, which it never reaches).
     pub releases: bool,
 }
 
+/// A system's `lod always 1.0`, and what older layouts label it.
+const LOD_ALWAYS_ONE: [&str; 3] = ["lod always 1.0", "ignore lod (render always)", "lod always 1"];
+
+/// A system's `particles freeze when offscreen` (bit 0).
+const FREEZE_WHEN_OFFSCREEN: &str = "particles freeze when offscreen";
+
+/// A system's `particles die when effect ends`, and its older label.
+const DIE_WITH_EFFECT: [&str; 2] = ["particles die when effect ends", "die when orphaned"];
+
+/// An event's `particles die when effect ends`, and its other label.
+const EVENT_DIE_WITH_EFFECT: [&str; 2] = ["particles die when effect ends", "particles die when event ends"];
+
 impl Offscreen {
-    /// Never culled or released: a system no gen3 visibility test reaches
-    /// (Halo 2's own systems).
-    pub const UNCULLED: Self = Self { continues: true, freezes: false, ignores_throttles: true, lod_unscaled: true, releases: false };
+    fn read(system: TagStruct<'_>, rules: &ParticleRules) -> Self {
+        let flagged = |option: &str| any_flag(system, "flags", &[option]);
+        Self {
+            // Halo 2 tests bit 1 of its own flags.
+            continues: flagged(if rules.halo2_layout { "cinematics" } else { "particles continue as usual when offscreen" }),
+            freezes: !rules.halo2_layout && flagged(FREEZE_WHEN_OFFSCREEN),
+            ignores_throttles: rules.halo2_layout || flagged("continue when offscreen ignores .performance_throttles tag"),
+            lod_unscaled: rules.halo2_layout || flagged("lod same in splitscreen"),
+            releases: !rules.halo2_layout,
+        }
+    }
 }
 
 /// A system's `far fade range` and `far fade cutoff` as Halo 4's
@@ -113,266 +198,174 @@ impl Offscreen {
 /// leaves them for `SetMaterialRenderState`'s
 /// `vsRenderState.fade.farRange_farCutoff`: the range at least 1e-4, a
 /// cutoff under 1e-4 taken as 10000 (no fade).
-pub fn far_fade(range: f32, cutoff: f32) -> [f32; 2] {
+fn far_fade(range: f32, cutoff: f32) -> [f32; 2] {
     #[allow(clippy::excessive_precision, reason = "the float as the engine binary stores it")]
     const EPSILON: f32 = 0.000_099_999_997;
     [range.max(EPSILON), if cutoff < EPSILON { 10_000.0 } else { cutoff }]
 }
 
-/// What a tag's `particle system` holds, wherever it ends up.
-#[derive(Clone)]
-pub struct ParticleSystemParts {
-    /// `don't render system`: it still runs, for what its particles start.
-    hidden: bool,
-    expensive_visibility: bool,
-    /// Its particles drawn newest first (Reach, unless `render in spawn
-    /// order`: [`crate::effects::particles::ParticleRules::draws_newest_first`]).
-    pub newest_first: bool,
-    /// `particles die when effect ends`.
-    pub die_with_effect: bool,
-    lod: Option<[f32; 4]>,
-    lod_scaling: LodScaling,
-    /// Reach's `use synchronized random seed` ([`Synchronized`]).
-    synchronized: bool,
-    sort_bias: f32,
-    world: bool,
-    near_range: f32,
-    near_cutoff: f32,
-    far_fade: [f32; 2],
-    /// `gpu occlusion (weather only)` (`_particle_system_gpu_occlusion`, bit 13).
-    gpu_occlusion: bool,
-    offscreen: Offscreen,
-    look: Arc<ParticleLook>,
-    pub emitters: Vec<Arc<Emitter>>,
+/// What a postprocess leaves of a size scale: under 1e-4 is taken as 1
+/// (`c_particle_system_definition::postprocess_block_proc` of a system's `size
+/// scale`, Halo 4's `effect_postprocess` of an effect's `global size scale`).
+fn size_scale(holder: TagStruct<'_>, field: &str) -> f32 {
+    let scale = holder.real_or(field, 1.0);
+    if scale < POSTPROCESS_EPSILON { 1.0 } else { scale }
 }
 
-/// A system's `lod always 1.0`, and what older layouts label it.
-const LOD_ALWAYS_ONE: [&str; 3] = [
-    "lod always 1.0",
-    "ignore lod (render always)",
-    "lod always 1",
-];
-
-/// A system's `particles freeze when offscreen` (bit 0).
-pub const FREEZE_WHEN_OFFSCREEN: &str = "particles freeze when offscreen";
-
-/// A system's `particles die when effect ends`, and its older label.
-pub const DIE_WITH_EFFECT: [&str; 2] = ["particles die when effect ends", "die when orphaned"];
-
-/// What a postprocess leaves of a size scale: under 1e-4 is taken as 1.
-/// Halo 4's `effect_postprocess` (X 0x831F5C58) does this to an effect's
-/// `global size scale`, `c_particle_system_definition::postprocess_block_proc`
-/// to a system's `size scale`.
-pub fn postprocessed_size_scale(value: f32) -> f32 {
-    if value < 1e-4 { 1.0 } else { value }
+/// Whether a system or a part that a particle's effect holds is made: in the
+/// open air, in third person, with violence. A particle knows nothing of water,
+/// and the load deleted what is `disabled for debugging` where its game does.
+fn is_made(element: TagStruct<'_>, environment: &str, violence: &str) -> bool {
+    matches!(&*element.option(environment), "" | "any environment" | "air only")
+        && element.option(violence) != "nonviolent mode only"
+        && element.option("camera mode") != "only in first person"
+        && !any_flag(element, "flags", &["disabled for debugging"])
 }
 
-/// An effect's own share of its systems' size scale: its `global size
-/// scale` as `effect_postprocess` leaves it, times the effect's creation
-/// scale, which is 1 for every effect Baboon starts (`effect_creation_data_
-/// initialize`, X, sets it to 1 and neither the scenario flags'
-/// `EffectsSpawnScenarioEffects` nor an attachment's start changes it).
-/// Halo 4's `effect_datum::GetSizeScale` (X 0x82F119F0). 1 for a layout
-/// without the field (before Halo 4).
-pub fn effect_size_scale(effect: TagStruct<'_>) -> f32 {
-    effect
-        .read_real("global size scale")
-        .map_or(1.0, postprocessed_size_scale)
-}
-
-/// The system's parts; `effect_size` is its effect's share of the size
-/// scale ([`effect_size_scale`]): `c_particle_system::GetSizeScale` (X
-/// 0x834ED3A8) multiplies it by the system's own `size scale`.
-pub fn read_system_parts(
-    reader: &TagLoader,
-    system: TagStruct<'_>,
-    effect_size: f32,
-) -> Option<ParticleSystemParts> {
-    let flagged = |wanted: &str| has_flag(system, "flags", wanted);
-    if !part_runs_by(system, "environment", "disposition") {
-        return None;
+impl ParticleSystemDefinition {
+    /// `system` of an effect's `event`. `effect_size`: the effect's finished
+    /// `global size scale`, 1 before Halo 4 (`effect_datum::GetSizeScale`, X
+    /// 0x82F119F0; its creation scale is 1 for every effect of a level or a
+    /// preview). None without a particle or an emitter that reads.
+    pub(crate) fn read(system: TagStruct<'_>, event: TagStruct<'_>, effect_size: f32, tags: &Tags) -> Option<Self> {
+        let deepest = tags.rules().effects.deepest;
+        Self::read_at(tags, system, Some(event), effect_size, ChildPlay::LASTING, deepest)
     }
-    let path = system
-        .read_tag_ref_path("particle")
-        .filter(|path| !path.is_empty())?;
-    let own = reader.rules().particles.own_system;
-    let (look, emitters): (Arc<ParticleLook>, Vec<_>) = if let Some(own) = own {
-        (own.read)(reader, system, &path)?
-    } else {
-        let look = read_look(reader, &path).map(Arc::new)?;
-        // `GetSizeScale`: the effect's share times the system's own, each
-        // as its postprocess leaves it.
-        let size_scale = postprocessed_size_scale(system.read_real("size scale").unwrap_or(1.0)) * effect_size;
-        // Halo 3's and ODST's emitters size their bounding radius by the
-        // particle's (`effect_postprocess`).
-        let particle_radius = if reader.rules().particles.recomputes_emitter_radius {
-            crate::effects::particles::emitter::h3_particle_radius(reader, &path)
-        } else {
-            std::f32::consts::FRAC_1_SQRT_2
-        };
-        let read = |emitter: &TagStruct<'_>| {
-            read_emitter(reader, *emitter, flagged, &look, (size_scale, effect_size, particle_radius)).map(Arc::new)
-        };
-        let emitters = elements(system, "emitters")
-            .iter()
-            .filter_map(read)
-            .collect();
-        (look, emitters)
-    };
-    if emitters.is_empty() {
-        return None;
-    }
-    let real = |field: &str| system.read_real(field).unwrap_or(0.0);
-    let lod_scaling = reader.rules().particles.lod_scaling;
-    let cutoff = if flagged("override near fade (use with caution)") {
-        real("near fade override")
-    } else {
-        real("near fade cutoff")
-    };
-    Some(ParticleSystemParts {
-        hidden: flagged("don't render system"),
-        expensive_visibility: flagged("expensive visibility"),
-        newest_first: reader.rules().particles.draws_newest_first && !flagged("render in spawn order"),
-        die_with_effect: has_flag_labelled(system, "flags", &DIE_WITH_EFFECT)
-            || (reader.rules().particles.orphan_flags
-                && flagged(FREEZE_WHEN_OFFSCREEN)),
-        lod: {
-            let raw = [
-                real("LOD in distance"),
-                real("LOD out distance"),
-                real("LOD feather in delta"),
-                real("LOD feather out delta"),
-            ];
-            let any_camera = system
-                .field("camera mode")
-                .is_some_and(|field| field.enum_is("independent of camera mode"));
-            let mut rates = emitters.iter().map(|emitter| emitter.rate.most());
-            if let Some(own) = own {
-                Some((own.baked_lod)(raw, any_camera, &mut rates))
-            } else if !has_flag_labelled(system, "flags", &LOD_ALWAYS_ONE) {
-                Some(if lod_scaling == LodScaling::ScaledDistance {
-                    super::rules::odst_baked_lod(raw, any_camera, rates)
-                } else if look.later_look {
-                    later_baked_lod(raw)
-                } else {
-                    baked_lod(raw, any_camera, rates)
-                })
-            } else {
-                None
-            }
-        },
-        lod_scaling,
-        synchronized: flagged("use synchronized random seed"),
-        sort_bias: system.read_int_any("sort bias").unwrap_or(0) as f32,
-        world: system.read_enum_option("coordinate system").as_deref() == Some("world"),
-        near_range: near_fade_range(look.later_look, real("near fade range")),
-        near_cutoff: cutoff,
-        far_fade: far_fade(real("far fade range"), real("far fade cutoff")),
-        gpu_occlusion: flagged("gpu occlusion (weather only)"),
-        offscreen: if own.is_some() {
-            Offscreen::UNCULLED
-        } else {
-            Offscreen {
-                continues: flagged("particles continue as usual when offscreen"),
-                freezes: flagged(FREEZE_WHEN_OFFSCREEN),
-                ignores_throttles: flagged("continue when offscreen ignores .performance_throttles tag"),
-                lod_unscaled: flagged("lod same in splitscreen"),
-                releases: true,
-            }
-        },
-        look,
-        emitters,
-    })
-}
 
-impl ParticleSystemParts {
-    /// With its event's `particles die when effect ends` (event flag bit 1,
-    /// `_effect_event_definition_particles_die_when_orphaned_bit`):
-    /// `event_create_particle_systems` (Ares `effects.cpp:4619`) passes it to
-    /// every system the event makes, which `event_create_particle_system`
-    /// sets as the system's die-when-orphaned (`effects.cpp:4720`).
-    /// Only where the game's rules say so ([`crate::effects::particles::ParticleRules::orphan_flags`]).
-    pub fn dying_with(mut self, reader: &TagLoader, event: TagStruct<'_>) -> Self {
-        if reader.rules().particles.orphan_flags {
-            self.die_with_effect |= has_flag_labelled(event, "flags", &EVENT_DIE_WITH_EFFECT);
+    /// `deeper`: how many effects may still start one inside another.
+    fn read_at(tags: &Tags, system: TagStruct<'_>, event: Option<TagStruct<'_>>, effect_size: f32, play: ChildPlay, deeper: u8) -> Option<Self> {
+        let rules = tags.rules().particles;
+        let (look, emitters) = if rules.halo2_layout {
+            read_h2_system_parts(tags, system)?
+        } else {
+            let look = tags.noted(tags.runtime::<ParticleLook>(system.reference("particle")?, &()))?;
+            // `c_particle_system::GetSizeScale` (X 0x834ED3A8).
+            let scales = EmitterScales {
+                effect: effect_size,
+                system: size_scale(system, "size scale") * effect_size,
+                particle: particle_radius(&look),
+            };
+            let emitters = system.elements("emitters");
+            let emitters: Vec<_> =
+                emitters.into_iter().filter_map(|emitter| Emitter::read(tags, rules, (system, emitter), &look, scales)).map(Arc::new).collect();
+            (look, emitters)
+        };
+        if emitters.is_empty() {
+            return None;
         }
-        self
+        let (children, carried) = Self::started_by(tags, &look, deeper);
+        let flagged = |options: &[&str]| any_flag(system, "flags", options);
+        let lod = (rules.halo2_layout || !flagged(&LOD_ALWAYS_ONE)).then(|| {
+            let raw = ["LOD in distance", "LOD out distance", "LOD feather in delta", "LOD feather out delta"].map(|field| system.real(field));
+            let any_camera = system.option("camera mode") == "independent of camera mode";
+            rules.lod_defaults.baked(raw, any_camera, emitters.iter().map(|emitter| emitter.rate.most()))
+        });
+        let near_range = system.real("near fade range");
+        Some(Self {
+            children,
+            carried,
+            world: system.option("coordinate system") == "world",
+            sort: SortBias::steps(i32::try_from(system.int("sort bias")).unwrap_or(0)),
+            // Reach's postprocess takes it of `max(range, ε)`, so a range of
+            // nothing fades over a hair.
+            near_range: if rules.later_look { near_range.max(POSTPROCESS_EPSILON) } else { near_range }.recip(),
+            near_cutoff: system.real(if flagged(&["override near fade (use with caution)"]) { "near fade override" } else { "near fade cutoff" }),
+            far_fade: far_fade(system.real("far fade range"), system.real("far fade cutoff")),
+            lod,
+            lod_scaling: rules.lod_scaling,
+            seeding: if rules.system_streams {
+                SystemSeeding::Stream { synchronized: flagged(&["use synchronized random seed"]) }
+            } else {
+                SystemSeeding::Indexed
+            },
+            offscreen: Offscreen::read(system, rules),
+            expensive_visibility: flagged(&["expensive visibility"]),
+            newest_first: rules.draws_newest_first && !flagged(&["render in spawn order"]),
+            die_with_effect: flagged(&DIE_WITH_EFFECT)
+                || rules.orphan_flags && (flagged(&[FREEZE_WHEN_OFFSCREEN]) || event.is_some_and(|event| any_flag(event, "flags", &EVENT_DIE_WITH_EFFECT))),
+            weather: false,
+            tile: None,
+            gpu_occlusion: flagged(&["gpu occlusion (weather only)"]),
+            rules,
+            hidden: flagged(&["don't render system"]),
+            world_axes: flagged(&["use world orientation"]),
+            play,
+            look,
+            emitters,
+        })
     }
-}
 
-/// An event's `particles die when effect ends`, and its other label.
-pub const EVENT_DIE_WITH_EFFECT: [&str; 2] = ["particles die when effect ends", "particles die when event ends"];
+    /// The systems and the contrails that `look`'s particles start. The effects
+    /// are read as tags: an effect's form holds none of another effect.
+    #[allow(clippy::type_complexity, reason = "the two lists of a definition")]
+    fn started_by(tags: &Tags, look: &ParticleLook, deeper: u8) -> (Vec<(ParticleTrigger, Arc<Self>)>, Vec<Arc<TrailDefinition>>) {
+        let (mut children, mut carried) = (Vec::new(), Vec::new());
+        let Some(deeper) = deeper.checked_sub(1) else { return (children, carried) };
+        // Reach works out where such an effect would start and hands it to a
+        // function that does nothing (Sapien 0x140929CF0, 0x1405C1420).
+        if tags.rules().effects.particles_run_effects {
+            for (trigger, effect) in &look.attachments {
+                Self::started_by_effect(tags, (*trigger, effect), deeper, &mut children, &mut carried);
+            }
+        }
+        if let Some(particle) = look.carried_systems.as_ref().and_then(|particle| tags.noted(tags.tag(particle))) {
+            for system in particle.root().elements("attached particle systems") {
+                if is_made(system, "environment", "disposition")
+                    && let Some(child) = Self::read_at(tags, system, None, 1.0, ChildPlay::LASTING, deeper)
+                {
+                    children.push((ParticleTrigger::Carried, Arc::new(child)));
+                }
+            }
+        }
+        (children, carried)
+    }
 
-/// The systems of the effects a look's particles start, and their events.
-fn read_attached_parts(
-    reader: &TagLoader,
-    look: &ParticleLook,
-) -> Vec<(
-    ParticleTrigger,
-    ParticleSystemParts,
-    Arc<EffectTimes>,
-    usize,
-)> {
-    let mut parts = Vec::new();
-    for (trigger, path) in &look.attachments {
-        let Ok(effect) = reader.load(path, "effect", *b"effe") else {
-            continue;
-        };
-        let baked = reader.rules().particles.bakes_event_durations;
-        let scrubbed = reader.rules().particles.scrubs_disabled;
-        let times = Arc::new(EffectTimes::read_scrubbed(effect.root(), baked, scrubbed));
-        // The started effect's own share [its creation scale, which a
-        // particle's attachment might set, is not traced: 1].
-        let effect_size = effect_size_scale(effect.root());
-        for (at, event) in crate::effects::effects::effect_events(effect.root(), scrubbed).into_iter().enumerate() {
-            for system in elements(event, "particle systems") {
-                if let Some(read) = read_system_parts(reader, system, effect_size) {
-                    parts.push((*trigger, read.dying_with(reader, event), Arc::clone(&times), at));
+    fn started_by_effect(
+        tags: &Tags,
+        (trigger, effect): (ParticleTrigger, &TagReference),
+        deeper: u8,
+        children: &mut Vec<(ParticleTrigger, Arc<Self>)>,
+        carried: &mut Vec<Arc<TrailDefinition>>,
+    ) {
+        let Some(effect) = tags.noted(tags.tag(effect)) else { return };
+        let root = effect.root();
+        let events = root.elements("events");
+        let effect_size = size_scale(root, "global size scale");
+        for (event, play) in events.iter().zip(ChildPlay::of_events(root, &events)) {
+            for system in event.elements("particle systems") {
+                if is_made(system, "environment", "disposition")
+                    && let Some(child) = Self::read_at(tags, system, Some(*event), effect_size, play, deeper)
+                {
+                    children.push((trigger, Arc::new(child)));
+                }
+            }
+            // A contrail follows a particle from its birth on.
+            if trigger != ParticleTrigger::Birth {
+                continue;
+            }
+            for part in event.elements("parts") {
+                let Some(contrail) = part.reference("type").filter(|kind| kind.group == u32::from_be_bytes(*b"cntl")) else { continue };
+                if is_made(part, "create in", "violence mode") {
+                    carried.extend(tags.noted(tags.runtime::<TrailDefinition>(contrail, &())));
                 }
             }
         }
     }
-    let carried = look.carried_systems.as_ref();
-    if let Some(tag) = carried.and_then(|path| reader.load(path, "particle", *b"prt3").ok()) {
-        let lasting = Arc::new(EffectTimes::lasting());
-        for system in elements(tag.root(), "attached particle systems") {
-            // [Which effect's share these take is not traced: none.]
-            if let Some(read) = read_system_parts(reader, system, 1.0) {
-                parts.push((ParticleTrigger::Carried, read, Arc::clone(&lasting), 0));
-            }
+
+    /// `definition` and everything that its particles, and theirs, start.
+    pub fn with_children(definition: &Arc<Self>) -> Vec<&Arc<Self>> {
+        let mut all = vec![definition];
+        let mut at = 0;
+        while let Some(next) = all.get(at).copied() {
+            all.extend(next.children.iter().map(|(_, child)| child));
+            at += 1;
         }
-    }
-    parts
-}
-
-/// The contrails these systems' particles start, each once: a system at many
-/// markers shares its own.
-pub fn carried_strips(
-    systems: &[Arc<ParticleSystem>],
-) -> Vec<Arc<Gen3StripAt>> {
-    let mut strips: Vec<Arc<Gen3StripAt>> = Vec::new();
-    for strip in systems.iter().flat_map(|system| &system.carried) {
-        if !strips.iter().any(|known| Arc::ptr_eq(known, strip)) {
-            strips.push(Arc::clone(strip));
-        }
-    }
-    strips
-}
-
-impl ParticleSystem {
-    /// Itself on an object placed with `turn`, if it kept the world's axes
-    /// when its effect was made ([`PartFollow::placed_by`]); none if it
-    /// turns with its object.
-    pub fn placed_by(&self, turn: &PlacementTurn) -> Option<Self> {
-        let placed = self.follow.placed_by(turn)?;
-        let axes = self.axes.map(|axis| placed.direction(axis));
-        Some(Self { position: placed.point(self.position), axes, ..self.clone() })
+        all
     }
 
-    /// `expensive visibility`: drawn wherever the view sees it, not by its
-    /// cluster (Halo 2, `sub_815E80`).
-    pub fn expensive_visibility(&self) -> bool {
-        self.expensive_visibility
+    /// Whether all its particles are moved by the card in the game.
+    pub fn runs_on_gpu(&self) -> bool {
+        self.emitters.iter().all(|emitter| emitter.update == ParticleUpdate::Gpu)
     }
 
     /// A weather effect's system (`effect_new_weather` sets
@@ -395,11 +388,6 @@ impl ParticleSystem {
         self
     }
 
-    /// `coordinate system` world: its particles stay where they were made.
-    pub fn is_world(&self) -> bool {
-        self.world
-    }
-
     /// Whether, started as weather, its particles hide under the geometry
     /// seen from above (`gpu occlusion (weather only)`; the game tests only
     /// a weather system's: `get_is_weather() && get_gpu_occlusion()`).
@@ -407,315 +395,57 @@ impl ParticleSystem {
         self.weather && self.gpu_occlusion
     }
 
-    /// Its weather tile's near and far distances ([`Self::weather`]), for a
-    /// world system started as weather.
-    pub fn weather_tile(&self) -> Option<[f32; 2]> {
-        self.tile
+    /// The near fade as `view` draws it: alpha times `saturate(range · (depth −
+    /// cutoff))`. ODST multiplies both by one over the observer's scale
+    /// (0x1408BE76C); Halo 3's twin has a constant 1 there (0x1408316D3).
+    pub(crate) fn near_fade(&self, view: &View) -> [f32; 2] {
+        let by = if self.rules.near_fade_by_view { view.observer_scale.max(0.0001).recip() } else { 1.0 };
+        [self.near_range * by, self.near_cutoff * by]
     }
 
-    /// Its baked level of detail (in, out, feather in, feather out:
-    /// `calc_lod_amount`'s four, `lod_amount`), or `None` for a level of
-    /// detail of 1 wherever the camera is.
-    pub fn lod_band(&self) -> Option<[f32; 4]> {
-        self.lod
-    }
-
-    /// The system with level of detail `lod`, for a test.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn with_lod(mut self, lod: Option<[f32; 4]>) -> Self {
-        self.lod = lod;
-        self
-    }
-
-    /// `parts` placed at a marker (its frame, node and the marker itself),
-    /// on `owner`, run by `times`' event, as a child system is: no scale or
-    /// children of its own, not world oriented, carrying nothing. A parent
-    /// system overrides those.
-    fn placed(
-        parts: ParticleSystemParts,
-        (place, node, marker): (&MarkerFrame, usize, &RenderModelPreviewMarker),
-        owner: u8,
-        (times, event): (Arc<EffectTimes>, usize),
-        location_seed: f32,
-    ) -> Self {
-        Self {
-            node,
-            position: place.position,
-            axes: place.axes,
-            only_under: marker.only_under.clone(),
-            object: owner,
-            scale_by: String::new(),
-            secondary_by: String::new(),
-            sort_bias: parts.sort_bias,
-            world: parts.world,
-            location_seed,
-            near_range: parts.near_range,
-            near_cutoff: parts.near_cutoff,
-            far_fade: parts.far_fade,
-            times,
-            event,
-            look: parts.look,
-            emitters: parts.emitters,
-            attached: Vec::new(),
-            child: true,
-            follow: PartFollow::Turned,
-            carried: Vec::new(),
-            hidden: parts.hidden,
-            expensive_visibility: parts.expensive_visibility,
-            newest_first: parts.newest_first,
-            die_with_effect: parts.die_with_effect,
-            lod: parts.lod,
-            lod_scaling: parts.lod_scaling,
-            seeding: SystemSeeding::Indexed,
-            weather: false,
-            tile: None,
-            gpu_occlusion: parts.gpu_occlusion,
-            offscreen: parts.offscreen,
-        }
-    }
-
-    /// Its emitters' largest culling radius (`calc_bounding_radius`, the
-    /// sphere `c_particle_emitter::submit` tests), for tests and probes.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn largest_bounding_radius(&self) -> f32 {
-        self.emitters.iter().map(|emitter| emitter.bounding_radius).fold(0.0, f32::max)
-    }
-
-    pub fn scale_name(&self) -> &str {
-        &self.scale_by
-    }
-
-    pub fn scale_names(&self) -> [&str; 2] {
-        [&self.scale_by, &self.secondary_by]
-    }
-
-    /// When its event next begins a pass after `from`, by `to` (seconds
-    /// since its onset), half a tick in ([`EffectTimes::begins_within`]).
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn next_pass(&self, from: f32, to: f32) -> Option<f32> {
-        self.times.begins_within(self.event, from, to)
-    }
-
-    /// Seconds since its event's current pass began, at `time`, while it runs.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn into_pass(&self, time: f32) -> Option<f32> {
-        self.times.elapsed(self.event, time)
-    }
-
-    /// Started by a particle of the system before it (a list keeps a
-    /// system's children right after it).
-    pub fn is_child(&self) -> bool {
-        self.child
+    /// `calc_lod_amount` from `at` for one view, the distance times the
+    /// observer's own scale (Halo 2 0x784510, Halo 3 0x1406E45D0, ODST
+    /// 0x1406E2F20, Reach 0x140932D90, Halo 4 0x1409C0890). `distance_scale` is the
+    /// throttle's `x_distance_lod_scale`. A view draws where it is above 0; what
+    /// properties read is the last step's, the greatest of all its views.
+    pub(crate) fn lod_from(&self, at: [f32; 3], view: &View, distance_scale: f32) -> f32 {
+        let distance = blam_tags::math::real_math::distance(at, view.position) * view.observer_scale;
+        self.lod_scaling.lod_amount(self.lod, distance, distance_scale, self.offscreen.lod_unscaled)
     }
 }
-
-/// Where a system of an effect that is, or is not, `use parent position but
-/// world orientation` stands at `place`, and how it follows the node. On a
-/// marker that carries its node's bind (a Reach object's own), laid out as
-/// `effect_get_part_to_world` (Reach 0x82ea9258) lays it, about the node's
-/// origin with no turn ([`MarkerFrame::unturned`]); without one (an attached
-/// object's, mapped rigidly onto the parent's node) at the marker, its axes
-/// the marker's, kept still. One that is not follows as its `location` does
-/// ([`crate::effects::effects::ObjectEffect::location_follow`]).
-fn world_oriented_place(
-    place: MarkerFrame,
-    world_oriented: bool,
-    location: PartFollow,
-) -> (MarkerFrame, PartFollow) {
-    if !world_oriented {
-        return (place, location);
-    }
-    match place.unturned() {
-        Some((unturned, anchor)) => (
-            unturned,
-            PartFollow::World {
-                anchor: Some(anchor),
-            },
-        ),
-        None => (place, PartFollow::World { anchor: None }),
-    }
-}
-
-/// The systems of an object's attached effects, one at each marker of a location.
-pub fn read_particles(
-    reader: &TagLoader,
-    object: &TagFile,
-    owner: u8,
-    markers: &[RenderModelPreviewMarker],
-    frame: impl Fn(&RenderModelPreviewMarker) -> (MarkerFrame, usize),
-) -> Vec<ParticleSystem> {
-    let mut systems = Vec::new();
-    for_each_attached_effect(reader, object, |open| {
-        let OpenEffect {
-            effect: object_effect,
-            root,
-            world_oriented,
-            ..
-        } = *open;
-        let times = &open.times;
-        // The effect's own stream (`effect_seed`): its `fixed random seed`
-        // where it sets one, else a value of this play's, here the path's.
-        let streams = reader.rules().particles.system_streams;
-        let effect_seed = crate::effects::effects::effect_seed(root, &object_effect.path);
-        let mut effect_stream = Random(effect_seed);
-        // Its share of every system's size scale (`effect_datum::GetSizeScale`).
-        let effect_size = effect_size_scale(root);
-        for (at, event) in open.events() {
-            for (index, system) in elements(event, "particle systems").into_iter().enumerate() {
-                // Each system of the event draws its seed in block order; where
-                // the events are rolled, as the game draws it among their times
-                // and parts (`effects::rolls`).
-                let in_order = system_seed_from(&mut effect_stream);
-                let system_seed = times.system_seed(at, index).unwrap_or(in_order);
-                let Some(location) = open.location(system, "location") else {
-                    continue;
-                };
-                let name = object_effect.marker_of(location);
-                let Some(parts) = read_system_parts(reader, system, effect_size) else {
-                    continue;
-                };
-                let parts = parts.dying_with(reader, event);
-                let children = read_attached_parts(reader, &parts.look);
-                let carried: Vec<_> = parts
-                    .look
-                    .attachments
-                    .iter()
-                    .filter(|(trigger, _)| *trigger == ParticleTrigger::Birth)
-                    .flat_map(|(_, path)| read_carried_strips(reader, path))
-                    .map(Arc::new)
-                    .collect();
-                // The same children at every marker.
-                let attached: Vec<_> = children
-                    .iter()
-                    .enumerate()
-                    .map(|(at, child)| (child.0, at + 1))
-                    .collect();
-                let placed = object_effect.locations(markers, &name, &frame);
-                let synchronized = parts
-                    .synchronized
-                    .then(|| Synchronized::of_effect(effect_seed));
-                for (location, marker) in placed.iter().enumerate() {
-                    let (place, node) = frame(marker);
-                    let (own, follow) = world_oriented_place(place, world_oriented, object_effect.location_follow(&name));
-                    let parts = parts.clone();
-                    // Each marker is one of the system's locations.
-                    let (location_seed, seeding) = if streams {
-                        let location = location as u32;
-                        let (_, location_seed, _) = system_stream(system_seed, location);
-                        let seeding = SystemSeeding::Stream {
-                            system_seed,
-                            location,
-                            locations: placed.len() as u32,
-                            synchronized,
-                        };
-                        (location_seed, seeding)
-                    } else {
-                        let location_seed = (systems.len() as f32 * 0.618_034).fract();
-                        (location_seed, SystemSeeding::Indexed)
-                    };
-                    systems.push(ParticleSystem {
-                        seeding,
-                        scale_by: object_effect.scale_by.clone(),
-                        secondary_by: object_effect.secondary_by.clone(),
-                        attached: attached.clone(),
-                        child: false,
-                        follow,
-                        carried: carried.clone(),
-                        ..ParticleSystem::placed(
-                            parts,
-                            (&own, node, marker),
-                            owner,
-                            (Arc::clone(times), at),
-                            location_seed,
-                        )
-                    });
-                    for (_, parts, times, event) in &children {
-                        let location_seed = (systems.len() as f32 * 0.618_034).fract();
-                        systems.push(ParticleSystem {
-                                seeding: if streams {
-                                SystemSeeding::StreamPerRun {
-                                    synchronized: parts.synchronized,
-                                }
-                            } else {
-                                SystemSeeding::Indexed
-                            },
-                            ..ParticleSystem::placed(
-                                parts.clone(),
-                                (&place, node, marker),
-                                owner,
-                                (Arc::clone(times), *event),
-                                location_seed,
-                            )
-                        });
-                    }
-                }
-            }
-        }
-    });
-    systems
-}
-
-impl ParticleSystem {
-    /// Its sort position, nudged by its tag: `add_element`'s `sort_bias`.
-    pub fn distance(&self, bones: Option<&[[f32; 4]]>, view: &ViewFrame) -> f32 {
-        let (origin, _) = location(self, bones);
-        let eye: [f32; 3] = std::array::from_fn(|axis| origin[axis] - view.eye[axis]);
-        dot(view.forward, eye) - self.sort_bias * 0.05
-    }
-}
-
-attached!(ParticleSystem);
 
 #[cfg(any(test, feature = "test-support"))]
-impl ParticleSystem {
-    /// A system at `object`, scaled by `scale_by`, running `emitters`: the shape a test steps
-    /// without reading a tag. See [`ParticleLook::for_test`] for what it leaves unconfigured.
-    pub fn for_test(
-        object: u8,
-        scale_by: &str,
-        emitters: Vec<Arc<Emitter>>,
-    ) -> Self {
+impl ParticleSystemDefinition {
+    /// A system of `emitters` in the world with nothing else set, which draws
+    /// nothing worth seeing: what a test steps without a tag.
+    pub fn for_test(rules: &'static ParticleRules, emitters: Vec<Emitter>) -> Self {
         Self {
-            node: 0,
-            position: [0.0; 3],
-            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            only_under: None,
-            object,
-            scale_by: scale_by.to_owned(),
-            secondary_by: String::new(),
-            sort_bias: 0.0,
-            world: false,
-            location_seed: 0.0,
-            near_range: 0.0,
+            look: Arc::new(ParticleLook::for_test()),
+            emitters: emitters.into_iter().map(Arc::new).collect(),
+            children: Vec::new(),
+            carried: Vec::new(),
+            world: true,
+            sort: SortBias::default(),
+            near_range: 1.0,
             near_cutoff: 0.0,
             far_fade: far_fade(0.0, 0.0),
-            times: Arc::new(EffectTimes::of_events(
-                &[([0.0; 2], [100.0; 2])],
-                true,
-            )),
-            event: 0,
-            look: Arc::new(ParticleLook::for_test()),
-            emitters,
-            attached: Vec::new(),
-            child: false,
-            follow: PartFollow::Turned,
-            carried: Vec::new(),
-            hidden: false,
-            expensive_visibility: false,
-            newest_first: false,
-            die_with_effect: false,
             lod: None,
-            lod_scaling: LodScaling::Distance,
-            seeding: SystemSeeding::Indexed,
+            lod_scaling: rules.lod_scaling,
+            seeding: if rules.system_streams { SystemSeeding::Stream { synchronized: false } } else { SystemSeeding::Indexed },
+            offscreen: Offscreen { continues: false, freezes: false, ignores_throttles: false, lod_unscaled: false, releases: !rules.halo2_layout },
+            expensive_visibility: false,
+            newest_first: rules.draws_newest_first,
+            die_with_effect: false,
             weather: false,
             tile: None,
             gpu_occlusion: false,
-            offscreen: Offscreen::UNCULLED,
+            rules,
+            hidden: false,
+            world_axes: false,
+            play: ChildPlay::LASTING,
         }
     }
 }
 
 #[cfg(test)]
 mod odst_lod_tests;
-
-

@@ -1,5 +1,5 @@
 //! Halo 4's `global force` movement and an emitter's attractors and
-//! repulsors (H4-FX-2).
+//! repulsors.
 //!
 //! An emitter's `particle attractor/repulsor` block holds its own global
 //! forces (`ParticleEmitterGlobalForce`: an `EffectGlobalForceDefinition`, an
@@ -30,11 +30,11 @@
 //!   self-acceleration.
 
 use crate::effects::particles::property::{ParticleProperty, ParticleState};
-use crate::effects::particles::rules::movement_parameter;
-use crate::effects::particles::seeds::SeedAllocator;
-use crate::tag_files::tag_fields::{elements, has_flag};
-use crate::tag_files::tag_loader::TagLoader;
+use crate::effects::particles::rules::{any_flag, movement_parameter};
+use crate::effects::particles::seeds::{SeedRule, allocate_seeds};
+use crate::tag_files::Tags;
 use blam_tags::TagStruct;
+use blam_tags::math::real_math::{basis_apply, length, plus};
 
 /// One of an emitter's own forces, as its tag holds it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,47 +57,46 @@ pub struct PlacedForce {
 }
 
 /// An emitter's `global force` movement and its own forces.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ParticleGlobalForce {
     /// Parameter 0, the force's multiplier.
     pub parameter: ParticleProperty,
     pub forces: Vec<EmitterForce>,
 }
 
-/// Its `global force` movement, when its flags name one, with the
-/// emitter's own forces (none moves nothing: the kit's levels have no
-/// `EffectGlobalForceInstance`s).
-pub fn read_global_force(
-    reader: &TagLoader,
-    emitter: TagStruct<'_>,
-    flagged: impl Fn(&str) -> bool,
-    seeds: &mut SeedAllocator,
-) -> Option<ParticleGlobalForce> {
-    let movement = emitter.descend("particle movement").filter(|_| flagged("global force"))?;
-    let forces: Vec<EmitterForce> = elements(emitter, "particle attractor/repulsor")
-        .into_iter()
-        .map(|element| {
-            let force = element.descend("global force");
-            let real = |name: &str| force.and_then(|force| force.read_real(name)).unwrap_or(0.0);
-            let vector = |name: &str| {
-                let v = element.read_vec3(name);
-                [v.i, v.j, v.k]
-            };
-            EmitterForce {
-                cylinder: force.is_some_and(|force| has_flag(force, "flags", "is infinitely long cylinder")),
-                strength: real("force strength"),
-                falloff_begin: real("sphere falloff begin"),
-                falloff_end: real("sphere falloff end"),
-                offset: vector("offset"),
-                direction: vector("direction (for cylinder forces)"),
-            }
-        })
-        .collect();
-    let parameter = movement_parameter(reader, movement, "global force", 0, seeds)?;
-    Some(ParticleGlobalForce { parameter, forces })
-}
-
 impl ParticleGlobalForce {
+    /// An emitter's `global force` movement, when its flags name one, with the
+    /// emitter's own forces (none moves nothing: the kit's levels have no
+    /// `EffectGlobalForceInstance`s), and the states its parameter took seeds of
+    /// with a mask of its own.
+    pub(crate) fn read(tags: &Tags, emitter: TagStruct<'_>) -> Option<(Self, u32)> {
+        let movement = emitter.descend("particle movement")?;
+        if !any_flag(movement, "flags", &["global force"]) {
+            return None;
+        }
+        // The block's name holds a `/`, which a field path would split at.
+        let block = emitter.field("particle attractor/repulsor").and_then(|field| field.as_block());
+        let forces = block
+            .iter()
+            .flat_map(|block| block.iter())
+            .map(|element| {
+                let force = element.descend("global force");
+                let real = |name: &str| force.map_or(0.0, |force| force.real(name));
+                EmitterForce {
+                    cylinder: force.is_some_and(|force| any_flag(force, "flags", &["is infinitely long cylinder"])),
+                    strength: real("force strength"),
+                    falloff_begin: real("sphere falloff begin"),
+                    falloff_end: real("sphere falloff end"),
+                    offset: element.read_vec3("offset").to_array(),
+                    direction: element.read_vec3("direction (for cylinder forces)").to_array(),
+                }
+            })
+            .collect();
+        let mut parameter = movement_parameter(tags, movement, "global force", 0)?;
+        let taken = allocate_seeds(&mut [&mut parameter], SeedRule::HighestFreeEach, 0);
+        Some((Self { parameter, forces }, taken))
+    }
+
     /// Its forces placed by the emitter's frame (`at`, `axes` rows; a local
     /// system passes none: the offsets stand as they are), the direction
     /// made a unit (forward when it has none).
@@ -107,15 +106,11 @@ impl ParticleGlobalForce {
             .take(4)
             .map(|force| {
                 let (position, direction) = match frame {
-                    Some((at, axes)) => {
-                        let turn = |v: [f32; 3]| -> [f32; 3] { std::array::from_fn(|k| (0..3).map(|row| axes[row][k] * v[row]).sum()) };
-                        let turned = turn(force.offset);
-                        (std::array::from_fn(|k| at[k] + turned[k]), turn(force.direction))
-                    }
+                    Some((at, axes)) => (plus(at, basis_apply(&axes, force.offset)), basis_apply(&axes, force.direction)),
                     None => (force.offset, force.direction),
                 };
-                let length = direction.iter().map(|x| x * x).sum::<f32>().sqrt();
-                let direction = if length > 1e-4 { direction.map(|x| x / length) } else { [1.0, 0.0, 0.0] };
+                let long = length(direction);
+                let direction = if long > 1e-4 { direction.map(|x| x / long) } else { [1.0, 0.0, 0.0] };
                 PlacedForce { position, direction, force: *force }
             })
             .collect()
@@ -189,7 +184,7 @@ impl ParticleGlobalForce {
 
 #[cfg(test)]
 mod tests {
-    use crate::effects::particles::global_force::*;
+    use super::*;
 
     fn sphere(strength: f32, begin: f32, end: f32) -> EmitterForce {
         EmitterForce { cylinder: false, strength, falloff_begin: begin, falloff_end: end, offset: [0.0; 3], direction: [0.0; 3] }

@@ -1,510 +1,401 @@
-//! Halo 2's patchy fog on the wgpu renderer (W9): `rasterizer_patchy_fog_draw`
-//! (M `0x934AD0`) as two full-screen passes through the kit's own compiled
-//! fog shaders (H2-X's translator, roles `FogPatchyLayers*` and
-//! `FogPatchyComposite*`), fed by the engine's animation
-//! (`blam_sim::render::render_patchy_fog_halo2`).
-//!
-//! 1. **Layers** (`rasterizer_patchy_fog_layers_setup` M `0x9361F0`): shader
-//!    6, or 7 under `separate layer depths`, into target 19
-//!    ([`PATCHY_LAYERS_TARGET`], half the back buffer). The quad covers
-//!    clip x ∈ [−1, 0], y ∈ [0, 1] (texcoord callback M `0x9360D0`, index 0:
-//!    `(c.x − 1, 1 − c.y)`): the top-left quarter, here the stage's
-//!    viewport. Stage `i` binds noise map image `layers[i].frame` (wrap,
-//!    linear, no mips), its coordinate the layer's two rows
-//!    ([`PatchyFogLayers::texcoord`]); `layers[4]` = each layer's constant.
-//!    No blend, colour write RGBA, no depth.
-//! 2. **Composite** (`rasterizer_patchy_fog_composite_setup` M `0x9350B0`):
-//!    shader 1, or 3 under `separate layer depths`, over the picture with the
-//!    fog's premultiplied blend (`BLENDFACTOR` / `INVSRCALPHA`, factor
-//!    `0x00FFFFFF`); `t0` = `target_z` (point, clamp), `t2` = target 19
-//!    (linear, clamp); `layer_depths` = clamp01 of each layer's depth
-//!    fraction, `patchy_color` = (colour, 1), `min_density`/`max_density` =
-//!    clamp01 of the density bounds; coordinates (callback M `0x934FA0`):
-//!    TEXCOORD0 the screen UV, TEXCOORD1 `(z_far/(far−near), 0,
-//!    −near/(far−near))` (range floored at 1e-4), TEXCOORD2 the half-texel
-//!    UV × 0.5 (the quarter the layers drew).
-//!
-//! The animation runs once per (time, camera): whichever pass draws first
-//! in a frame updates the shared state ([`H2PatchyShared::layers`]), the
-//! other reads the same layers. `render_scene` draws the passes at step 17
-//! when the tag sorts behind transparents, else at step 24
-//! (`halo2_compose` places the stages).
-//!
-//! Divergence: the noise map's stored mips are bound and the sampler is
-//! bilinear, where the game samples level 0 alone (mip filter none).
+//! Halo 2 atmospheric, sky and patchy fog. The translated pixel shaders share
+//! the view's depth-as-color target with weather plates.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
-use blam_sim::render::render_patchy_fog_halo2::{Frame, PatchyFogDefinition, PatchyFogLayers, PatchyFogState, PatchyFogView};
-use blam_sim::scenario::scenario_fog_halo2::PatchyFog;
-
-use crate::render::render_structure_halo2::bitmap_texture;
-use crate::render::views::render_player_view_halo2::Z_TARGET;
-use crate::render::views::render_player_view_halo2::fog_blend;
-use crate::render::screen_postprocess_halo2::H2ScreenStage;
-use crate::render::screen_postprocess_halo2::LINEAR_CLAMP;
-use crate::render::screen_postprocess_halo2::ScreenCoord;
-use crate::render::screen_postprocess_halo2::ScreenVertex;
-use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
-use crate::render::screen_postprocess_halo2::screen_stage;
-use crate::render::screen_postprocess_halo2::screen_state;
-use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use blam_sim::render::render_view::View;
-use crate::rasterizer::rasterizer_states::BlendKey;
-use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
-use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
-use crate::rasterizer::rasterizer_states::ShaderId;
-use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render_methods::render_method_submit::DrawContext;
-use crate::render_methods::render_method_submit::EntryName;
-use crate::render_methods::render_method_submit::MaterialPasses;
-use crate::render_methods::render_method_submit::PassRef;
-use crate::render_methods::render_method_submit::VertexKind;
-use crate::render::render_stages::TargetRef;
 use blam_shade::dxbc::{Library, Role};
-use blam_tags::tag_file_backends::TagSource;
+use blam_shade::interface::TextureKind;
+use blam_sim::render::render_patchy_fog_halo2::{PatchyFogDefinition, PatchyFogView, halo2_patchy_fog_load, patchy_fog_draws, render_patchy_fog};
+use blam_sim::render::render_view::{View, view_frame_of};
+use blam_sim::render_methods::render_method_forms::BitmapUse;
+use blam_sim::scenario::scenario_fog_halo2::{Halo2FogLevel, Halo2RenderFog, PatchyFog, fog_rows};
+use blam_sim::scenario::scenario_level_assembly::LevelAssembly;
+use blam_sim::structures::structure_bsp_constants::ClusterReference;
+use blam_tags::math::RealPoint3d;
 
-/// Target 19 (`target_active_camo`, the patchy layers) in the level frame's
-/// target list: after the water reflection's 8.
-pub const PATCHY_LAYERS_INDEX: usize = 9;
-pub const PATCHY_LAYERS_TARGET: TargetRef = TargetRef::Frame(PATCHY_LAYERS_INDEX as u32);
+use crate::cache::texture_table::TextureTable;
+use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::rasterizer::rasterizer_sampler_state_cache::{Filter, SamplerState};
+use crate::rasterizer::rasterizer_states::BlendKey;
+use crate::render::render_frame_ids::{StageId, TargetId};
+use crate::render::render_frame_slots::Halo2Slot;
+use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, ViewContext};
+use crate::render::render_layer_filter::Layer;
+use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_stages::{Content, DrawOverrides, StageDesc, StageKind, TargetDesc, TargetRef, TextureSlot};
+use crate::render::render_view_features::{H2FogView, H2ScreenFog};
+use crate::render::screen_postprocess_halo2::{
+    BlobQuad, BlobRecipe, BlobVertex, H2BlobMaterial, ScreenCoord, ScreenVertex, TARGET_FORMAT,
+    depth_digits, gradient_texture, into_color, into_picture, screen_state, view_planes,
+};
+use crate::render::views::game_views::{Halo2Game, Halo2View, Halo2ViewState};
+use crate::render_methods::render_method_submit::{DrawContext, EntryName, MaterialPasses, MaterialTexture};
 
-/// The four stages' entries: the layers and the composite, each in its
-/// union and separate form.
-pub const LAYERS_UNION: EntryName = EntryName("h2 patchy fog layers");
-pub const LAYERS_SEPARATE: EntryName = EntryName("h2 patchy fog layers separate");
-pub const COMPOSITE_UNION: EntryName = EntryName("h2 patchy fog");
-pub const COMPOSITE_SEPARATE: EntryName = EntryName("h2 patchy fog separate");
+const DEPTH_DIGITS: TargetRef = TargetRef::Frame(TargetId::DepthAsColor);
+const PATCHY_LAYERS: TargetRef = TargetRef::Frame(TargetId::PatchyColor);
+const ATMOSPHERE: EntryName = EntryName("h2 atmospheric fog");
+const SKY: EntryName = EntryName("h2 sky fog");
+const NOISE_SAMPLER: SamplerState = SamplerState { filter: Filter::Bilinear, ..SamplerState::wrap() };
 
-/// Each pass's role and entry (`rasterizer_fog_set_pixel_shader(n)`: 6/7
-/// layers, 1/3 composite; 2, 4 and 5 are never selected, both
-/// `render_scene` calls pass (1, 1)).
-pub const PATCHY_PASSES: [(Role, EntryName); 4] = [
-    (Role::FogPatchyLayersUnion, LAYERS_UNION),
-    (Role::FogPatchyLayersSeparate, LAYERS_SEPARATE),
-    (Role::FogPatchyComposite, COMPOSITE_UNION),
-    (Role::FogPatchyCompositeLayerDepths, COMPOSITE_SEPARATE),
+const PATCHY_PASSES: [[(Role, EntryName); 2]; 2] = [
+    [(Role::FogPatchyLayersUnion, EntryName("h2 patchy fog layers")), (Role::FogPatchyComposite, EntryName("h2 patchy fog"))],
+    [(Role::FogPatchyLayersSeparate, EntryName("h2 patchy fog layers separate")), (Role::FogPatchyCompositeLayerDepths, EntryName("h2 patchy fog separate"))],
 ];
 
-/// The two entries a view draws with, by the tag's `separate layer depths`.
-pub fn patchy_entries(separate: bool) -> (EntryName, EntryName) {
-    if separate { (LAYERS_SEPARATE, COMPOSITE_SEPARATE) } else { (LAYERS_UNION, COMPOSITE_UNION) }
+pub(super) fn fog_blend() -> (BlendKey, [f64; 4]) {
+    let over = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Constant,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    };
+    (BlendKey::new(Some(wgpu::BlendState { color: over, alpha: over })), [1.0, 1.0, 1.0, 0.0])
 }
 
-/// Target 19's size for a `scene`-sized frame (half the back buffer), and
-/// the layer pass's viewport in it (its top-left quarter).
-pub fn layers_size(scene: [u32; 2]) -> ([u32; 2], [u32; 4]) {
-    let size = [(scene[0] / 2).max(1), (scene[1] / 2).max(1)];
+pub(super) fn view_fog(cx: &ViewContext<'_>, assembly: &LevelAssembly) -> Option<Halo2RenderFog> {
+    fog_at(assembly, cx.visible?.start?, &cx.input.view)
+}
+
+pub(super) fn fog_at(assembly: &LevelAssembly, cluster: ClusterReference, view: &View) -> Option<Halo2RenderFog> {
+    let level = assembly.halo2()?;
+    let [x, y, z] = view.position;
+    Some(level.fog.render_fog(cluster.bsp, Some(cluster.cluster), RealPoint3d { x, y, z }, view.forward))
+}
+
+fn layers_size([width, height]: [u32; 2]) -> ([u32; 2], [u32; 4]) {
+    let size = [(width / 2).max(1), (height / 2).max(1)];
     (size, [0, 0, (size[0] / 2).max(1), (size[1] / 2).max(1)])
 }
 
-/// The noise maps' sampler (`rasterizer_patchy_fog_layers_setup`: address
-/// wrap, linear).
-pub const NOISE_SAMPLER: SamplerState = SamplerState { address: [wgpu::AddressMode::Repeat; 3], filter: Filter::Bilinear, anisotropy: 1, border: None, lod: [None; 2] };
-
-/// What one view draws: the tag and `render_fog`'s patchy values.
-#[derive(Debug, Clone)]
-pub struct H2PatchyView {
-    pub definition: Arc<PatchyFogDefinition>,
-    pub fog: PatchyFog,
-    pub z_far: f32,
-}
-
-#[derive(Default)]
-struct PatchyInner {
-    view: Option<H2PatchyView>,
-    state: PatchyFogState,
-    /// The (time, eye, forward) bits the layers were last updated for.
-    key: Option<[u32; 7]>,
-    layers: PatchyFogLayers,
-}
-
-/// The view's patchy fog and the window's animation, shared by the passes.
-#[derive(Default)]
-pub struct H2PatchyShared {
-    inner: Mutex<PatchyInner>,
-}
-
-/// The camera the game's update takes for `view`: the view's
-/// `world_to_view` (`render_projection` +0, Sapien `0x1CFB8C0`), whose
-/// view space is x right, y up, z back, the same as the view matrix here
-/// (`look_along`'s rows right, up, −forward): its columns as the frame's
-/// three axes, its translation the position. The update's `R` is then the
-/// frame's turn in view space (its angle the camera's roll). This was the
-/// camera-to-world frame (forward, left, up, the eye), which made `R` the
-/// turn in world space: a yaw turned the noise (colossus' window haze
-/// turning as the camera turned) and the zoom and strafe read world axes.
-pub fn camera_frame(view: &View) -> Frame {
-    let m = &view.view;
-    Frame { forward: [m[0][0], m[0][1], m[0][2]], left: [m[1][0], m[1][1], m[1][2]], up: [m[2][0], m[2][1], m[2][2]], position: [m[3][0], m[3][1], m[3][2]] }
-}
-
-/// The render camera's `z_near` the update reads (`render_camera` +0x40,
-/// Sapien `0x1CFB818`): the player view's is `rasterizer_near_clip_distance`
-/// (Sapien `0xF8DB3C`, 0.06; the camera build at `0x802E84` takes it). The
-/// strafe scales by it over the frustum's tangent (`projection_bounds`,
-/// unit distance), so a near of 1 made every turn and move drag the noise
-/// 1/0.06 ≈ 17 times the game's (06b_floodzone's haze racing as the view
-/// pitched).
-pub const H2_PLAYER_Z_NEAR: f32 = 0.06;
-
-/// The update's inputs for `view` at `time` with `render_fog`'s distance
-/// bounds: the frustum's right edge over the near distance is `1/P₀₀`, its
-/// height over its width `P₀₀/P₁₁`.
-pub fn patchy_view(view: &View, time: f32, fog: &PatchyFog) -> PatchyFogView {
+fn patchy_view(view: &View, time: f32, bounds: (f32, f32)) -> PatchyFogView {
     let (p00, p11) = (view.projection[0][0], view.projection[1][1]);
     PatchyFogView {
-        camera: camera_frame(view),
+        camera: view_frame_of(view),
         forward_z: view.forward[2],
         time,
-        z_near: H2_PLAYER_Z_NEAR,
+        z_near: view_planes(view)[0],
         frustum_right: if p00 != 0.0 { 1.0 / p00 } else { 1.0 },
         aspect: if p11 != 0.0 { p00 / p11 } else { 1.0 },
-        near: fog.distance.0,
-        far: fog.distance.1,
+        near: bounds.0,
+        far: bounds.1,
     }
 }
 
-impl H2PatchyShared {
-    /// This frame's tag and values (`None`: nothing draws).
-    pub fn set_view(&self, view: Option<H2PatchyView>) {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.view = view;
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used only by the macOS-only tests"))]
-    pub fn view(&self) -> Option<H2PatchyView> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).view.clone()
-    }
-
-    /// The layers for `view` at `time`, updating the animation the first
-    /// time this (time, camera) asks.
-    pub fn layers(&self, view: &View, time: f32) -> Option<(H2PatchyView, PatchyFogLayers)> {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let current = inner.view.clone()?;
-        let p = view.position;
-        let f = view.forward;
-        let key = [time.to_bits(), p[0].to_bits(), p[1].to_bits(), p[2].to_bits(), f[0].to_bits(), f[1].to_bits(), f[2].to_bits()];
-        if inner.key != Some(key) {
-            let input = patchy_view(view, time, &current.fog);
-            inner.layers = inner.state.update(&current.definition, &input);
-            inner.key = Some(key);
-        }
-        Some((current, inner.layers))
-    }
-}
-
-/// Which pass a material is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PatchyPass {
-    Layers,
-    Composite,
-}
-
-/// One patchy fog pass (module doc): the kit's shader with the engine's
-/// values per draw.
-pub struct H2PatchyMaterial {
-    entry: EntryName,
-    pass: PatchyPass,
-    stage: H2ScreenStage,
-    pass_ref: PassRef,
-    shared: Arc<H2PatchyShared>,
-    source: TagSource,
-    /// Every image the level's patchy fogs can put in a layer.
-    noise: Arc<[MaterialTexture]>,
-}
-
-impl H2PatchyMaterial {
-    /// `role`'s pass from `library`, drawn for `entry`.
-    pub fn new(library: &Library, role: Role, entry: EntryName, shared: Arc<H2PatchyShared>, source: TagSource, noise: Arc<[MaterialTexture]>) -> Result<Self, String> {
-        let stage = screen_stage(library, role)?;
-        let pass = match role {
-            Role::FogPatchyLayersUnion | Role::FogPatchyLayersSeparate => PatchyPass::Layers,
-            Role::FogPatchyComposite | Role::FogPatchyCompositeLayerDepths => PatchyPass::Composite,
-            other => return Err(format!("{}: not a patchy fog pass", other.name())),
-        };
-        let state = match pass {
-            PatchyPass::Layers => screen_state(BlendKey::NONE, wgpu::CompareFunction::Always),
-            PatchyPass::Composite => screen_state(fog_blend().0, wgpu::CompareFunction::Always),
-        };
-        let pass_ref = PassRef { vertex: stage.vertex.id(), fragment: Some(stage.fragment.id()), layout: screen_quad_layout().id(), interface: Some(stage.interface.clone()), state };
-        Ok(Self { entry, pass, stage, pass_ref, shared, source, noise })
-    }
-
-    /// The block for one draw: `cb0` then the vertex side.
-    pub fn block(&self, view: &View, time: f32) -> Option<Vec<u8>> {
-        let (current, layers) = self.shared.layers(view, time)?;
-        let rows = self.stage.rows as usize * 16;
-        let mut vertex = ScreenVertex::default();
-        let constants: Vec<(&str, Vec<f32>)> = match self.pass {
-            PatchyPass::Layers => {
-                for (i, coord) in vertex.coords.iter_mut().take(4).enumerate() {
-                    let (a, b, k) = layers.texcoord(i);
-                    *coord = ScreenCoord { a: [a[0], a[1], 0.0], b: [b[0], b[1], 0.0], k: [k[0], k[1], 0.0] };
-                }
-                vec![("layers", layers.layers.iter().flat_map(|l| l.constant).collect())]
-            }
-            PatchyPass::Composite => {
-                vertex = composite_vertex(&current.fog, current.z_far, view.size);
-                let [r, g, b] = current.fog.color;
-                let mut list = vec![
-                    ("patchy_color", vec![r, g, b, 1.0]),
-                    ("min_density", vec![current.fog.density.0.clamp(0.0, 1.0)]),
-                    ("max_density", vec![current.fog.density.1.clamp(0.0, 1.0)]),
-                ];
-                if self.stage.role == Role::FogPatchyCompositeLayerDepths {
-                    list.push(("layer_depths", layers.layer_depths().to_vec()));
-                }
-                list
-            }
-        };
-        let values: Vec<(&str, &[f32])> = constants.iter().map(|(name, floats)| (*name, floats.as_slice())).collect();
-        let mut bytes = match &self.stage.constants {
-            Some(cb) => cb.pack(rows, &values).ok()?,
-            None => Vec::new(),
-        };
-        bytes.resize(rows, 0);
-        bytes.extend(vertex.bytes());
-        Some(bytes)
-    }
-
-    /// The textures one draw binds, by place (`texture_slots` order).
-    fn textures_for(&self, layers: Option<&(H2PatchyView, PatchyFogLayers)>) -> Vec<MaterialTexture> {
-        let point = SamplerState::point_clamp();
-        self.stage
-            .texture_slots
-            .iter()
-            .map(|&slot| match self.pass {
-                PatchyPass::Composite if slot == 0 => MaterialTexture::frame(Z_TARGET, point),
-                PatchyPass::Composite => MaterialTexture::frame(PATCHY_LAYERS_TARGET, LINEAR_CLAMP),
-                PatchyPass::Layers => {
-                    let noise = layers.and_then(|(view, l)| view.definition.noise_map.as_ref().map(|map| (map.path.clone(), l.layers[slot as usize % 4].frame)));
-                    let (path, frame) = noise.unwrap_or_else(|| ("rasterizer\\patchy_fog".to_owned(), 0));
-                    bitmap_texture(&self.source, &path, frame, NOISE_SAMPLER)
-                }
-            })
-            .collect()
-    }
-}
-
-/// The composite's coordinates for a `size`d picture (module doc).
-pub fn composite_vertex(fog: &PatchyFog, z_far: f32, size: [u32; 2]) -> ScreenVertex {
-    let (near, far) = fog.distance;
+fn distance_coord([near, far]: [f32; 2], z_far: f32) -> ScreenCoord {
     let range = (far - near).max(1e-4);
+    ScreenCoord::constant([z_far / range, 0.0, -near / range])
+}
+
+fn composite_vertex(fog: &PatchyFog, z_far: f32, size: [u32; 2]) -> ScreenVertex {
     let mut vertex = ScreenVertex::default();
-    vertex.coords[1] = ScreenCoord::constant([z_far / range, 0.0, -near / range]);
-    let half = ScreenCoord::half_texel(size[0], size[1]);
+    vertex.coords[1] = distance_coord([fog.distance.0, fog.distance.1], z_far);
+    let half = ScreenCoord::half_texel(size);
     vertex.coords[2] = ScreenCoord { a: half.a.map(|x| x * 0.5), b: half.b.map(|x| x * 0.5), k: half.k.map(|x| x * 0.5) };
     vertex
 }
 
-impl MaterialPasses for H2PatchyMaterial {
-    /// A layer steps through its noise map's images, and another cluster's
-    /// fog has a map of its own.
-    fn animated_images(&self, visit: &mut dyn FnMut(MaterialTexture, blam_shade::interface::TextureKind)) {
-        if self.pass == PatchyPass::Layers {
-            for image in self.noise.iter() {
-                visit(image.clone(), blam_shade::interface::TextureKind::D2);
+fn screen_fog(fog: &Halo2RenderFog, sky: bool) -> H2ScreenFog {
+    H2ScreenFog {
+        color: fog.atmospheric.color,
+        density: fog.atmospheric.max_density,
+        distance: [fog.atmospheric.start, fog.atmospheric.opaque],
+        secondary_color: fog.secondary.color,
+        secondary_density: fog.secondary.max_density,
+        secondary_distance: [fog.secondary.start, fog.secondary.opaque],
+        sky_color: if sky { fog.sky_fog_color } else { [0.0; 3] },
+        sky_alpha: if sky { fog.sky_fog_alpha } else { 0.0 },
+    }
+}
+
+fn layer_color(color: [f32; 3], density: f32) -> [f32; 4] {
+    let [r, g, b] = color.map(|channel| (channel * density).clamp(0.0, 1.0));
+    [r, g, b, density.clamp(0.0, 1.0)]
+}
+
+fn sky_color(fog: &H2ScreenFog) -> [f32; 4] {
+    let [r, g, b] = fog.sky_color.map(|channel| channel.clamp(0.0, 1.0));
+    [r, g, b, fog.sky_alpha.clamp(0.0, 1.0)]
+}
+
+struct Noise {
+    definition: PatchyFogDefinition,
+    images: Vec<MaterialTexture>,
+}
+
+pub struct Halo2Fog {
+    assembly: Arc<LevelAssembly>,
+    quad: Option<BlobQuad>,
+    noise: Vec<Noise>,
+    atmosphere: bool,
+    sky: bool,
+    patchy: [Option<[Option<u32>; 4]>; 2],
+}
+
+impl Halo2Fog {
+    pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
+        let Some(assembly) = cx.level.map(|level| &level.assembly) else { return Ok(None) };
+        let Some(level) = assembly.halo2() else { return Ok(None) };
+        let textures = cx.materials()?.textures;
+        let noise = load_noise(cx, &level.fog, textures);
+        let mut feature = Self { assembly: Arc::clone(assembly), quad: None, noise, atmosphere: false, sky: false, patchy: [None; 2] };
+        if let Some(library) = H2BlobMaterial::library(cx) {
+            let mut passes = Vec::new();
+            feature.atmosphere = add(cx, &mut passes, atmosphere_material(&library, textures, false)).is_some();
+            feature.sky = add(cx, &mut passes, atmosphere_material(&library, textures, true)).is_some();
+            if let Some(fallback) = feature.noise.first().and_then(|noise| noise.images.first()) {
+                for (i, roles) in PATCHY_PASSES.into_iter().enumerate() {
+                    let [layers, composite] = roles;
+                    let layers = add(cx, &mut passes, patchy_material(&library, layers, fallback, false, i != 0));
+                    let composite = add(cx, &mut passes, patchy_material(&library, composite, fallback, true, i != 0));
+                    if let (Some(layers), Some(_)) = (layers, composite) {
+                        feature.patchy[i] = Some(std::array::from_fn(|slot| layers.texture_index(slot as u32)));
+                    }
+                }
+            }
+            if !passes.is_empty() {
+                feature.quad = Some(BlobQuad::new(sink, Layer::Fog, passes));
             }
         }
+        Ok(Some(feature))
     }
 
-    fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
-        let _ = vertex;
-        (entry == self.entry).then(|| self.pass_ref.clone())
+    fn noise_for(&self, fog: &PatchyFog) -> Option<&Noise> {
+        let tag = fog.tag.as_ref()?;
+        self.noise.iter().find(|noise| noise.definition.tag.path.eq_ignore_ascii_case(&tag.path))
     }
 
-    fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
-        if entry == self.entry { self.textures_for(None) } else { Vec::new() }
-    }
-
-    fn draw_textures(&self, entry: EntryName, draw: &DrawContext<'_>) -> Vec<MaterialTexture> {
-        if entry != self.entry {
-            return Vec::new();
+    fn atmospheric_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>, warm: bool) {
+        let (Some(quad), Some(view)) = (&self.quad, cx.game.halo2()) else { return };
+        if self.atmosphere && (warm || view.fog.screen.is_some()) {
+            let stage = quad.stage(StageId::AtmosphericFog, ATMOSPHERE, &cx.input.view, into_color(TargetRef::Ldr), &[DEPTH_DIGITS]);
+            out.push(Halo2Slot::AtmosphericFog, stage);
         }
-        let layers = self.shared.layers(draw.view, draw.scene.constants.view.time);
-        self.textures_for(layers.as_ref())
-    }
-
-    fn draw_block(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<Vec<u8>> {
-        if entry != self.entry {
-            return None;
+        if self.sky && (warm || view.sky.is_some() && view.fog.render.as_ref().is_some_and(|fog| fog.draw_sky_fog)) {
+            let stage = quad.stage(StageId::FogScreen, SKY, &cx.input.view, into_picture(), &[]);
+            out.push(Halo2Slot::AtmosphericFog, StageDesc { depth_read_only: true, ..stage });
         }
-        // Nothing to draw (no view set): a zero block keeps the layout.
-        Some(self.block(draw.view, draw.scene.constants.view.time).unwrap_or_else(|| vec![0; self.stage.block_size()]))
     }
 
-    fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        [&self.stage.vertex, &self.stage.fragment].into_iter().find(|stage| stage.id() == id).cloned()
-    }
-
-    fn blend_constant(&self, entry: EntryName) -> Option<[f64; 4]> {
-        (entry == self.entry && self.pass == PatchyPass::Composite).then(|| fog_blend().1)
+    fn patchy_stages(&self, view: &View, out: &mut StageList<Halo2Game>, slot: Halo2Slot, kind: usize, images: Option<&[MaterialTexture; 4]>) {
+        let (Some(quad), Some(bindings)) = (&self.quad, self.patchy[kind]) else { return };
+        let [(_, layers), (_, composite)] = PATCHY_PASSES[kind];
+        let (_, viewport) = layers_size(view.size);
+        let mut stage = quad.stage_within(StageId::PatchyFogLayers, layers, view, Some(viewport), into_color(PATCHY_LAYERS), &[]);
+        if let (Some(images), StageKind::Draw(draw)) = (images, &mut stage.kind) {
+            let textures = bindings.into_iter().zip(images).filter_map(|(binding, image)| Some((None, TextureSlot::Index(binding?), image.clone()))).collect();
+            draw.overrides = Some(Arc::new(DrawOverrides { textures, ..DrawOverrides::default() }));
+        }
+        out.push(slot, StageDesc { content: Content::Overwrite, ..stage });
+        out.push(slot, quad.stage(StageId::PatchyFog, composite, view, into_color(TargetRef::Ldr), &[DEPTH_DIGITS, PATCHY_LAYERS]));
     }
 }
 
-/// Every image of `definition`'s noise map.
-fn noise_images<'a>(source: &'a TagSource, definition: &'a PatchyFogDefinition) -> impl Iterator<Item = MaterialTexture> + 'a {
-    let images = 0..definition.noise_images;
-    definition.noise_map.iter().flat_map(move |map| images.clone().map(move |image| bitmap_texture(source, &map.path, image, NOISE_SAMPLER)))
-}
-
-/// Every patchy pass from `library` sharing `shared`, for a level whose fog
-/// can name `definitions`; the roles the kit did not supply, with why.
-pub fn patchy_materials<'a>(
-    library: &Library,
-    shared: &Arc<H2PatchyShared>,
-    source: &TagSource,
-    definitions: impl IntoIterator<Item = &'a Arc<PatchyFogDefinition>>,
-) -> (Vec<Arc<H2PatchyMaterial>>, Vec<String>) {
-    let noise: Arc<[MaterialTexture]> = definitions.into_iter().flat_map(|definition| noise_images(source, definition)).collect();
-    let (mut built, mut missing) = (Vec::new(), Vec::new());
-    for (role, entry) in PATCHY_PASSES {
-        match H2PatchyMaterial::new(library, role, entry, Arc::clone(shared), source.clone(), Arc::clone(&noise)) {
-            Ok(material) => built.push(Arc::new(material)),
-            Err(why) => missing.push(why),
+impl LayerOutput for Halo2Fog {
+    fn rebase(&mut self, at: SceneBase) {
+        if let Some(quad) = &mut self.quad {
+            quad.rebase(at);
         }
     }
-    (built, missing)
+}
+
+impl FrameFeature<Halo2Game> for Halo2Fog {
+    fn view(&self, cx: &ViewContext<'_>, state: &mut Halo2ViewState, out: &mut Halo2View) {
+        let (Some(mut fog), Some(level)) = (view_fog(cx, &self.assembly), self.assembly.halo2()) else { return };
+        let view = &cx.input.view;
+        let layer = fog_rows(&fog, view.position, view.forward);
+        let eye = (-fog.planar.eye_distance / fog.planar.max_depth.max(1e-4)).clamp(0.0, 1.0);
+        let [primary, _, planar_distance, planar_depth] = layer;
+        let atmosphere = [primary, planar_depth, planar_distance, [eye, 0.0, fog.atmospheric.max_density, fog.planar.max_density]];
+        let screen = fog.screen_fog().then(|| screen_fog(&fog, out.sky.is_some()));
+        fog.patchy = render_patchy_fog(&fog, &level.fog);
+        if let Some(noise) = self.noise_for(&fog.patchy).filter(|noise| patchy_fog_draws(&fog.patchy) && self.patchy[usize::from(noise.definition.separate_layer_depths)].is_some()) {
+            out.patchy.layers = Some(Arc::new(state.light.patchy.update(&noise.definition, &patchy_view(view, cx.time as f32, fog.patchy.distance))));
+            out.patchy.below_plane = noise.definition.sort_behind_transparents;
+        }
+        out.fog = Arc::new(H2FogView {
+            atmosphere,
+            layer,
+            z_far: view_planes(view)[1],
+            sky_alpha: if out.sky.is_some() { fog.sky_fog_alpha } else { 0.0 },
+            screen,
+            render: Some(Arc::new(fog)),
+        });
+    }
+
+    fn targets(&self, cx: &FrameContext<'_>, targets: &mut Vec<TargetDesc>) {
+        if self.patchy.iter().any(Option::is_some) {
+            targets.push(TargetDesc::sized(TargetId::PatchyColor, TARGET_FORMAT, layers_size(cx.input.view.size).0));
+        }
+    }
+
+    fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
+        self.atmospheric_stages(cx, out, false);
+        let Some(view) = cx.game.halo2() else { return };
+        let Some(layers) = &view.patchy.layers else { return };
+        let Some(noise) = view.fog.render.as_ref().and_then(|fog| self.noise_for(&fog.patchy)) else { return };
+        let images = layers.layers.map(|layer| noise.images[layer.frame % noise.images.len()].clone());
+        let slot = if view.patchy.below_plane { Halo2Slot::PatchyFogEarly } else { Halo2Slot::PatchyFog };
+        self.patchy_stages(&cx.input.view, out, slot, usize::from(noise.definition.separate_layer_depths), Some(&images));
+    }
+
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
+        self.atmospheric_stages(cx, out, true);
+        for kind in 0..PATCHY_PASSES.len() {
+            self.patchy_stages(&cx.input.view, out, Halo2Slot::PatchyFog, kind, None);
+        }
+    }
+
+    fn images(&self, _: &FrameContext<'_>, visit: &mut dyn FnMut(MaterialTexture, TextureKind)) {
+        for image in self.noise.iter().flat_map(|noise| &noise.images) {
+            visit(image.clone(), TextureKind::D2);
+        }
+    }
+}
+
+fn load_noise(cx: &LoadCx<'_>, fog: &Halo2FogLevel, textures: &TextureTable) -> Vec<Noise> {
+    let mut noise: Vec<Noise> = Vec::new();
+    let atmospheric = fog.palette.iter().filter_map(|row| row.patchy.tag.as_ref());
+    let skies = fog.skies.iter().flatten().filter_map(|sky| sky.patchy.as_ref()?.tag.as_ref());
+    let planar = fog.planar_palette.iter().flatten().filter_map(|row| row.patchy.as_ref()?.0.tag.as_ref());
+    for tag in atmospheric.chain(skies).chain(planar) {
+        if noise.iter().any(|noise| noise.definition.tag.path.eq_ignore_ascii_case(&tag.path)) {
+            continue;
+        }
+        let Some(definition) = cx.tags.noted(halo2_patchy_fog_load(cx.tags, tag)) else { continue };
+        let map = definition.noise_map.as_ref().and_then(|reference| cx.tags.key(reference).ok())
+            .or_else(|| cx.tags.key((b"bitm", r"rasterizer\patchy_fog")).ok());
+        let images = map.map(|key| {
+            let bitmap = BitmapUse::Tag(key);
+            (0..definition.noise_images.max(1) as u32).filter_map(|image| textures.get(cx.tags, &bitmap, image, TextureKind::D2, NOISE_SAMPLER)).collect::<Vec<_>>()
+        }).unwrap_or_default();
+        if !images.is_empty() {
+            noise.push(Noise { definition, images });
+        }
+    }
+    noise
+}
+
+fn add(cx: &LoadCx<'_>, passes: &mut Vec<Arc<dyn MaterialPasses>>, material: Result<Arc<H2BlobMaterial>, String>) -> Option<Arc<H2BlobMaterial>> {
+    match material {
+        Ok(material) => {
+            passes.push(material.clone());
+            Some(material)
+        }
+        Err(why) => {
+            cx.note(why);
+            None
+        }
+    }
+}
+
+fn atmosphere_material(library: &Library, textures: &TextureTable, sky: bool) -> Result<Arc<H2BlobMaterial>, String> {
+    let (blend, constant) = fog_blend();
+    let (role, entry, compare, constants): (_, _, _, &[_]) = if sky {
+        (Role::FogSky, SKY, wgpu::CompareFunction::GreaterEqual, &["fog_sky_color"])
+    } else {
+        (Role::FogAtmospheric, ATMOSPHERE, wgpu::CompareFunction::Always, &["fog_atmospheric_color", "fog_atmospheric_secondary_color", "fog_sky_color"])
+    };
+    H2BlobMaterial::new(library, role, BlobRecipe {
+        entry,
+        vertex: BlobVertex::Screen,
+        state: screen_state(blend, compare),
+        blend_constant: Some(constant),
+        texture: &|slot| if slot == 0 { depth_digits() } else { gradient_texture(textures) },
+        constants,
+        values: Arc::new(move |draw, rows| {
+            let Some(view) = draw.frame.game.halo2() else { return };
+            if sky {
+                if let Some(fog) = &view.fog.render {
+                    rows.constant(0, &sky_color(&screen_fog(fog, true)));
+                }
+                rows.screen(&ScreenVertex::default());
+            } else if let Some(fog) = &view.fog.screen {
+                rows.constant(0, &layer_color(fog.color, fog.density));
+                rows.constant(1, &layer_color(fog.secondary_color, fog.secondary_density));
+                rows.constant(2, &sky_color(fog));
+                let mut vertex = ScreenVertex::default();
+                vertex.coords[1] = distance_coord(fog.distance, view.fog.z_far);
+                vertex.coords[2] = distance_coord(fog.secondary_distance, view.fog.z_far);
+                vertex.coords[3] = ScreenCoord::half_texel(draw.view.size);
+                rows.screen(&vertex);
+            }
+        }),
+    })
+}
+
+fn patchy_material(library: &Library, (role, entry): (Role, EntryName), noise: &MaterialTexture, composite: bool, separate: bool) -> Result<Arc<H2BlobMaterial>, String> {
+    let (blend, constant) = fog_blend();
+    let constants: &[_] = match (composite, separate) {
+        (false, _) => &["layers"],
+        (true, false) => &["patchy_color", "min_density", "max_density"],
+        (true, true) => &["patchy_color", "min_density", "max_density", "layer_depths"],
+    };
+    H2BlobMaterial::new(library, role, BlobRecipe {
+        entry,
+        vertex: BlobVertex::Screen,
+        state: screen_state(if composite { blend } else { BlendKey::NONE }, wgpu::CompareFunction::Always),
+        blend_constant: composite.then_some(constant),
+        texture: &|slot| match (composite, slot) {
+            (false, _) => noise.clone(),
+            (true, 0) => depth_digits(),
+            (true, _) => MaterialTexture::frame(PATCHY_LAYERS, SamplerState::LINEAR_CLAMP),
+        },
+        constants,
+        values: Arc::new(move |draw: &DrawContext<'_>, rows| {
+            let Some(view) = draw.frame.game.halo2() else { return };
+            let (Some(fog), Some(layers)) = (&view.fog.render, &view.patchy.layers) else { return };
+            let fog = &fog.patchy;
+            if composite {
+                let [r, g, b] = fog.color;
+                rows.constant(0, &[r, g, b, 1.0]);
+                rows.constant(1, &[fog.density.0.clamp(0.0, 1.0)]);
+                rows.constant(2, &[fog.density.1.clamp(0.0, 1.0)]);
+                if separate {
+                    rows.constant(3, &layers.layer_depths());
+                }
+                rows.screen(&composite_vertex(fog, view.fog.z_far, draw.view.size));
+            } else {
+                let mut vertex = ScreenVertex::default();
+                for (i, coord) in vertex.coords.iter_mut().take(4).enumerate() {
+                    let (a, b, k) = layers.texcoord(i);
+                    *coord = ScreenCoord { a: [a[0], a[1], 0.0], b: [b[0], b[1], 0.0], k: [k[0], k[1], 0.0] };
+                }
+                rows.constant(0, layers.layers.map(|layer| layer.constant).as_flattened());
+                rows.screen(&vertex);
+            }
+        }),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blam_sim::camera::camera_rules::CameraRules;
     use blam_sim::camera::flying_camera::FlyingCamera;
+    use blam_sim::render::render_patchy_fog_halo2::PatchyFogState;
 
-    /// Target 19 is half the picture and the layers draw its top-left
-    /// quarter, which the composite's coordinate (half-texel UV × 0.5)
-    /// reads back: at the far corner it lands at half the target.
     #[test]
-    fn the_layers_draw_the_quarter_the_composite_reads() {
-        let (size, viewport) = layers_size([1280, 720]);
-        assert_eq!((size, viewport), ([640, 360], [0, 0, 320, 180]));
+    fn composite_samples_the_drawn_quarter_and_the_views_depth_range() {
+        assert_eq!(layers_size([1280, 720]), ([640, 360], [0, 0, 320, 180]));
         let fog = PatchyFog { distance: (10.0, 110.0), ..PatchyFog::default() };
         let vertex = composite_vertex(&fog, 1024.0, [1280, 720]);
-        let far = vertex.coords[2].at([1.0, 1.0]);
-        assert!((far[0] - (0.5 + 0.25 / 1280.0)).abs() < 1e-6 && (far[1] - (0.5 + 0.25 / 720.0)).abs() < 1e-6, "{far:?}");
-        // TEXCOORD1 maps the distance bounds to 0..1 of z_far's depth.
+        let uv = vertex.coords[2].at([1.0, 1.0]);
+        assert!((uv[0] - (0.5 + 0.25 / 1280.0)).abs() < 1e-6);
         let depth = vertex.coords[1].at([0.3, 0.6]);
-        assert!(((60.0 / 1024.0) * depth[0] + depth[2] - 0.5).abs() < 1e-6, "{depth:?}");
-        // The control: an empty range floors at 1e-4.
-        let empty = composite_vertex(&PatchyFog { distance: (5.0, 5.0), ..PatchyFog::default() }, 1024.0, [64, 64]);
-        assert_eq!(empty.coords[1].k[0], 1024.0 / 1e-4);
+        assert!(((60.0 / 1024.0) * depth[0] + depth[2] - 0.5).abs() < 1e-6);
     }
 
-    /// The camera is the view's `world_to_view`: the eye goes to the
-    /// origin, the view's forward to −z, its right to +x; the update's
-    /// noise angle stays put through a yaw (the colossus haze) and the
-    /// world forward's z feeds `k`. The must-fail control: the old
-    /// camera-to-world frame (forward, left, up, the eye) turned the noise
-    /// by the yaw.
     #[test]
-    fn the_camera_is_the_views_world_to_view() {
-        use blam_sim::render::render_patchy_fog_halo2::PatchyFogDefinition;
-        // Level: a yaw about world up is then a turn about the view's y.
-        // (Pitched, a yaw does tilt the right axis, by `atan(sin θ · sin p
-        // / cos θ)`, in the game as here.)
+    fn a_level_yaw_does_not_rotate_patchy_noise() {
         let camera = FlyingCamera { pitch: 0.0, ..FlyingCamera::default() };
-        let view = camera.view([640, 480]);
-        let frame = camera_frame(&view);
-        let eye = frame.point(view.position);
-        assert!(eye.iter().all(|v| v.abs() < 1e-3), "the eye goes to the origin: {eye:?}");
-        let ahead = frame.vector(view.forward);
-        assert!((ahead[2] + 1.0).abs() < 1e-5, "forward is −z in view space: {ahead:?}");
-        let input = patchy_view(&view, 2.0, &PatchyFog { distance: (1.0, 9.0), ..PatchyFog::default() });
-        assert!((input.aspect - 480.0 / 640.0).abs() < 1e-4, "{}", input.aspect);
-        assert_eq!(input.forward_z, view.forward[2]);
-        let definition = PatchyFogDefinition { rotation_multiplier: 1.0, noise_images: 1, ..PatchyFogDefinition::default() };
-        let fog = PatchyFog { distance: (2.0, 40.0), ..PatchyFog::default() };
-        let turned = FlyingCamera { yaw: camera.yaw + 0.4, ..camera }.view([640, 480]);
-        let angle_after = |old: bool| {
-            let mut state = PatchyFogState::default();
-            let at = |v: &View| {
-                let mut input = patchy_view(v, 0.0, &fog);
-                if old {
-                    let m = &v.view;
-                    let right = [m[0][0], m[1][0], m[2][0]];
-                    input.camera = Frame { forward: v.forward, left: right.map(|x| -x), up: [m[0][1], m[1][1], m[2][1]], position: v.position };
-                }
-                input
-            };
-            state.update(&definition, &at(&view));
-            state.update(&definition, &at(&turned));
-            state.angle
-        };
-        let ours = angle_after(false);
-        assert!(ours.abs() < 1e-4, "a yaw leaves the noise's angle: {ours}");
-        let old = angle_after(true);
-        assert!(old.abs() > 0.1, "control: the old frame turned it with the yaw: {old}");
-    }
-
-    /// A pitch sweep drags the noise as the game's strafe does: the layer
-    /// offsets move by `R·(0, 0, −d)` × `0.5 · z_near / (far · tan) · (noise
-    /// map scale / 2) · 35`, with the game's z_near 0.06. Split into 60 or
-    /// 30 steps (a 60 fps view or the game's 30 Hz ticks) the sweep moves
-    /// the offsets the same, so the repaint rate is not what races. The
-    /// must-fail control is the old z_near 1, 1/0.06 times the drag.
-    #[test]
-    fn a_pitch_sweep_drags_the_noise_as_the_game() {
-        use blam_sim::render::render_patchy_fog_halo2::PatchyFogDefinition;
-        let definition = PatchyFogDefinition { noise_map_scale: 2.0, strafing_multiplier: 1.0, noise_images: 1, noise_vertical_scale_forward: 1.0, noise_vertical_scale_up: 1.0, ..PatchyFogDefinition::default() };
-        let fog = PatchyFog { distance: (2.0, 42.0), ..PatchyFog::default() };
-        let sweep = |steps: usize, z_near: Option<f32>| {
-            let mut state = PatchyFogState::default();
-            let mut first = None;
-            for i in 0..=steps {
-                let view = FlyingCamera { pitch: 0.3 * i as f32 / steps as f32, ..FlyingCamera::default() }.view([640, 480]);
-                let mut input = patchy_view(&view, 0.0, &fog);
-                if let Some(near) = z_near {
-                    input.z_near = near;
-                }
-                state.update(&definition, &input);
-                first.get_or_insert(state.offsets);
-            }
-            let first = first.unwrap();
-            (0..4).map(|l| (state.offsets[l][1] - first[l][1]).abs()).fold(0.0f32, f32::max)
-        };
-        let at_60 = sweep(60, None);
-        let at_30 = sweep(30, None);
-        // The game's drag bound (a layer no deeper than far, 42): the
-        // turn's steps move (0, 0, −d) by d·Σ sin(step) ≤ d·0.3 along y.
-        let view = FlyingCamera::default().view([640, 480]);
-        let tan = 1.0 / view.projection[0][0];
-        let per_unit = 0.5 * H2_PLAYER_Z_NEAR / (42.0 * tan) * (2.0 * 0.5) * 35.0;
-        let most = 42.0 * 0.3 * per_unit;
-        println!("pitch 0.3: 60 steps {at_60}, 30 steps {at_30}, the game's bound {most}");
-        assert!(at_60 > 0.0 && at_60 <= most * 1.01, "{at_60} against {most}");
-        assert!((at_60 - at_30).abs() < 0.02 * at_60, "the step rate does not change the drag: {at_60} {at_30}");
-        let old = sweep(60, Some(1.0));
-        assert!((old / at_60 - 1.0 / H2_PLAYER_Z_NEAR).abs() < 0.5, "control: a near of 1 drags {} times as far", old / at_60);
-    }
-
-    /// The shared state updates once per (time, camera): asking twice gives
-    /// the same layers; a later time animates them (the control).
-    #[test]
-    fn the_animation_runs_once_per_view() {
-        let definition = PatchyFogDefinition { noise_map_scale: 2.0, noise_images: 5, animation_period: 10.0, strafing_multiplier: 1.0, zoom_multiplier: 1.0, ..PatchyFogDefinition::default() };
-        let shared = H2PatchyShared::default();
-        assert!(shared.layers(&FlyingCamera::default().view([64, 64]), 0.0).is_none(), "no view, nothing draws");
-        shared.set_view(Some(H2PatchyView { definition: Arc::new(definition), fog: PatchyFog { density: (0.1, 0.8), distance: (2.0, 40.0), ..PatchyFog::default() }, z_far: 1024.0 }));
-        let view = FlyingCamera::default().view([64, 64]);
-        let first = shared.layers(&view, 1.0).unwrap().1;
-        assert_eq!(shared.layers(&view, 1.0).unwrap().1, first);
-        let later = shared.layers(&view, 4.0).unwrap().1;
-        assert_ne!(later.layers.map(|l| l.constant), first.layers.map(|l| l.constant));
-    }
-
-    /// Every image a layer can show is listed under the key a draw binds it
-    /// by; a tag with no noise map has none.
-    #[test]
-    fn the_noise_images_are_the_ones_the_layers_step_through() {
-        let source = TagSource::LooseFolder { root: Default::default(), game: None, definitions_root: Default::default() };
-        let map = blam_tags_definitions::runtime::TagReference { group: Some(u32::from_be_bytes(*b"bitm")), path: "fog\\noise".to_owned() };
-        let definition = PatchyFogDefinition { noise_map: Some(map), noise_images: 3, ..PatchyFogDefinition::default() };
-        let listed: Vec<_> = noise_images(&source, &definition).map(|image| image.key).collect();
-        let bound: Vec<_> = (0..3).map(|frame| bitmap_texture(&source, "fog\\noise", frame, NOISE_SAMPLER).key).collect();
-        assert_eq!(listed, bound);
-        assert_eq!(noise_images(&source, &PatchyFogDefinition { noise_images: 3, ..PatchyFogDefinition::default() }).count(), 0);
+        let turned = FlyingCamera { yaw: camera.yaw + 0.4, ..camera };
+        let def = PatchyFogDefinition { rotation_multiplier: 1.0, ..PatchyFogDefinition::default() };
+        let mut state = PatchyFogState::default();
+        for camera in [camera, turned] {
+            let view = camera.view(&CameraRules::HALO2, [640, 480]);
+            let input = patchy_view(&view, 0.0, (2.0, 40.0));
+            assert!((input.z_near - CameraRules::HALO2.near).abs() < 1e-5);
+            state.update(&def, &input);
+        }
+        assert!(state.angle.abs() < 1e-4);
     }
 }

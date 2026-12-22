@@ -1,11 +1,11 @@
 //! Halo 2's patchy fog: the `patchy_fog` tag, the per-window animation that
 //! turns it into four noise layers, and the planar fog's own patchy block
-//! (MCC `halo2_tag_test.exe`, `rasterizer\dx11\rasterizer_dx11_fog.cpp`;
-//! 3-h2-carryover §2.4–2.5). No Ares counterpart. Package W9.
+//! (MCC `halo2_tag_test.exe`, `rasterizer\dx11\rasterizer_dx11_fog.cpp`).
+//! No Ares counterpart.
 //!
 //! [`PatchyFogState::update`] is `rasterizer_patchy_fog_update`
-//! (M `0x9353F0`, read for this package) with its wind,
-//! `rasterizer_patchy_fog_update_wind` (M `0x936390`):
+//! (M `0x9353F0`) with its wind, `rasterizer_patchy_fog_update_wind`
+//! (M `0x936390`):
 //!
 //! 1. `k = cos(forward.z·π)·0.5 + 0.5` (the camera's world forward); the vertical scale is
 //!    `lerp(noise vertical scale up, … forward, k)` and the opacity scale
@@ -14,22 +14,21 @@
 //!    UV offset and remembers the camera;
 //! 3. the wind (when `wind velocity` upper > 0): direction and speed ease
 //!    toward a target by `wind acceleration weight`; when the period ends, a
-//!    new target direction `dir·(1 − p) + perp·(±p)`, normalised, with
-//!    `p = random^(1 − wind perpendicular weight)` (the exponent read in the
-//!    disassembly at `0x9365EF..0x93662F`: `1.0 − [def+0x48]`), a random
-//!    sign, a speed in `wind velocity` and a period in `wind period`. The
+//!    new target direction `dir·(1 − p) + perp·(±p)`, normalized, with
+//!    `p = random^(1 − wind perpendicular weight)` (the exponent at
+//!    `0x9365EF..0x93662F`: `1.0 − [def+0x48]`), a random sign, a speed in
+//!    `wind velocity` and a period in `wind period`. The
 //!    wind vector is `speed·dir`, z 0; `dt` = time − the last update's time
 //!    (the cleared state's last time is 0, so the first update's `dt` is the
 //!    window's whole time, as the game's);
 //! 4. `R = camera_now · W · camera_previous⁻¹` (each camera the view's
 //!    `world_to_view`, Sapien `0x1CFB8C0`: `R` is in view space), `W` the identity with its
-//!    translation `(wind constant velocity × 30 + wind) × dt`
-//!    (`[inferred]`: `W` is copied from a global matrix whose rotation was
-//!    not traced; the identity here);
+//!    translation `(wind constant velocity × 30 + wind) × dt` (`W` is copied
+//!    from a global matrix whose rotation was not traced; the identity here);
 //! 5. nothing more when far ≤ near (the layers keep their last values);
 //! 6. the rotation angle += `atan2(R·x̂) × rotation multiplier`;
 //! 7. the base depth fraction moves by `−zoom multiplier × R.z / spacing`,
-//!    its whole part moving the base layer (mod 4) and re-randomising the
+//!    its whole part moving the base layer (mod 4) and re-randomizing the
 //!    offset of the layer that wrapped;
 //! 8. each layer's noise frame: `x = count·phase[i] + time/period`, frame
 //!    `⌊x⌋ mod count`, blend `clamp01(frac x)` (period ≤ 0: frame `i mod
@@ -39,26 +38,27 @@
 //!    `R·(0, 0, −z)`, the layer's constant (the three frame weights and
 //!    `zn`) and its two UV rows.
 //!
-//! The game's random numbers come from its global seed; the preview runs
-//! its own generator (the game's LCG constants, its own seed), so the
-//! offsets and wind targets are the game's kind, not the game's values.
-//! `patchy_fog` has no postprocess (the group at M `0xE6A230` names none):
-//! the "0 defaults to 1" in its field names is the editor's, and a 0 is
-//! used as 0.
+//! The game's random numbers come from its global seed; each view here has a
+//! generator of its own with a seed of its own, so the offsets and wind targets
+//! are the game's kind, not the game's values.
+//!
+//! The load step of the tag's root block (Sapien `0x6CC280`) puts 1 in place of
+//! a 0 in nine fields ([`PatchyFogDefinition::from_tag`]); the draw reads what
+//! it left (`0xA9CD00`).
 
 use blam_tags::TagStruct;
-use blam_tags::tag_files::tag_fields::TagFieldData;
-
-use crate::scenario::scenario_fog_halo2::{Halo2FogLevel, Halo2RenderFog, PatchyFog};
-use crate::structures::structures::tag_ref_field;
-use crate::tag_files::BackendTags;
-use blam_tags_definitions::runtime::TagReference;
 use blam_tags::math::real_math::dot;
+use blam_tags_definitions::runtime::TagReference;
+
+use crate::math::random_math::Random;
+use crate::render::render_view::ViewFrame;
+use crate::scenario::scenario_fog_halo2::{Halo2FogLevel, Halo2RenderFog, PatchyFog};
+use crate::tag_files::{TagLoadError, Tags};
 
 /// The phases of the four layers' noise animation (M `0xD80880`).
-pub const LAYER_PHASES: [f32; 4] = [0.0, 0.7135, 0.3422, 0.5798];
+const LAYER_PHASES: [f32; 4] = [0.0, 0.7135, 0.3422, 0.5798];
 /// The strafing constant `dword_EBC7F8`.
-pub const STRAFE_SCALE: f32 = 35.0;
+const STRAFE_SCALE: f32 = 35.0;
 
 /// A `patchy_fog` tag.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -87,57 +87,58 @@ pub struct PatchyFogDefinition {
     pub wind_constant_velocity: [f32; 3],
 }
 
-fn bounds(s: &TagStruct<'_>, name: &str) -> (f32, f32) {
-    match s.field(name).and_then(|f| f.value()) {
-        Some(TagFieldData::RealBounds(b) | TagFieldData::FractionBounds(b)) => (b.lower, b.upper),
-        _ => (0.0, 0.0),
-    }
+fn reference(s: &TagStruct<'_>, name: &str) -> Option<TagReference> {
+    s.reference(name).map(|r| TagReference { group: Some(r.group), path: r.name.to_owned() })
 }
 
 impl PatchyFogDefinition {
-    /// The tag `r` whose root is `root`; `noise_images` is the noise map's
+    /// The tag `r` whose root is `root`, as its load step leaves it (Sapien
+    /// `0x6CC280`: exactly 0 becomes 1 in the multipliers, the noise's scales
+    /// and both ends of the wind's period). `noise_images` is the noise map's
     /// image count (the caller reads the bitmap).
     pub fn from_tag(r: &TagReference, root: &TagStruct<'_>, noise_images: usize) -> PatchyFogDefinition {
-        let flags = root.read_flag_names("flags").unwrap_or_default();
-        let flag = |name: &str| flags.iter().any(|(_, n)| n.eq_ignore_ascii_case(name));
-        let real = |name: &str| root.read_real(name).unwrap_or(0.0);
+        let or_one = |v: f32| if v == 0.0 { 1.0 } else { v };
+        let set = |name: &str| or_one(root.real(name));
+        let [slowest, fastest] = root.bounds("wind velocity");
+        let [shortest, longest] = root.bounds("wind period");
         PatchyFogDefinition {
             tag: r.clone(),
-            separate_layer_depths: flag("separate layer depths"),
-            sort_behind_transparents: flag("sort behind transparents"),
-            rotation_multiplier: real("rotation multiplier"),
-            strafing_multiplier: real("strafing multiplier"),
-            zoom_multiplier: real("zoom multiplier"),
-            noise_map_scale: real("noise map scale"),
-            noise_map: tag_ref_field(root, "noise map"),
+            separate_layer_depths: root.has_flag("flags", "separate layer depths"),
+            sort_behind_transparents: root.has_flag("flags", "sort behind transparents"),
+            rotation_multiplier: set("rotation multiplier"),
+            strafing_multiplier: set("strafing multiplier"),
+            zoom_multiplier: set("zoom multiplier"),
+            noise_map_scale: set("noise map scale"),
+            noise_map: reference(root, "noise map"),
             noise_images,
-            noise_vertical_scale_forward: real("noise vertical scale forward"),
-            noise_vertical_scale_up: real("noise vertical scale up"),
-            noise_opacity_scale_up: real("noise opacity scale up"),
-            animation_period: real("animation period"),
-            wind_velocity: bounds(root, "wind velocity"),
-            wind_period: bounds(root, "wind period"),
-            wind_acceleration_weight: real("wind acceleration weight"),
-            wind_perpendicular_weight: real("wind perpendicular weight"),
-            wind_constant_velocity: [real("wind constant velocity x"), real("wind constant velocity y"), real("wind constant velocity z")],
+            noise_vertical_scale_forward: set("noise vertical scale forward"),
+            noise_vertical_scale_up: set("noise vertical scale up"),
+            noise_opacity_scale_up: set("noise opacity scale up"),
+            animation_period: root.real("animation period"),
+            wind_velocity: (slowest, fastest),
+            wind_period: (or_one(shortest), or_one(longest)),
+            wind_acceleration_weight: root.real("wind acceleration weight"),
+            wind_perpendicular_weight: root.real("wind perpendicular weight"),
+            wind_constant_velocity: [root.real("wind constant velocity x"), root.real("wind constant velocity y"), root.real("wind constant velocity z")],
         }
     }
 }
 
-/// The `patchy_fog` tag `r` and its noise map's image count.
-pub fn halo2_patchy_fog_load(p: &BackendTags, r: &TagReference) -> Result<PatchyFogDefinition, String> {
-    let tag = p.read_tag_shared("patchy_fog", &r.path).map_err(|e| format!("patchy fog {}: {e}", r.path))?;
+/// The `patchy_fog` tag `r` and its noise map's image count. A noise map that
+/// cannot be read is a note and counts no images.
+pub fn halo2_patchy_fog_load(tags: &Tags, r: &TagReference) -> Result<PatchyFogDefinition, TagLoadError> {
+    let tag = tags.tag(r)?;
     let root = tag.root();
-    let images = tag_ref_field(&root, "noise map")
-        .and_then(|b| p.read_tag_shared("bitmap", &b.path).ok())
+    let images = reference(&root, "noise map")
+        .and_then(|map| tags.noted(tags.tag(&map)))
         .map_or(0, |bitmap| bitmap.root().field("bitmaps").and_then(|f| f.as_block()).map_or(0, |b| b.len()));
     Ok(PatchyFogDefinition::from_tag(r, &root, images))
 }
 
 /// The view's patchy fog with the planar fog's own block folded in
-/// (`scenario_fog_compute_planar` M `0x582AC0`, 3-h2-carryover §2.2): with
+/// (`scenario_fog_compute_planar` M `0x582AC0`): with
 /// `m = clamp(min depth fraction, 0, 0.9999)` and `t = clamp01((eye density
-/// − m)/(1 − m))`, when `t > 0` the colour, density and distance bounds
+/// − m)/(1 − m))`, when `t > 0` the color, density and distance bounds
 /// move toward the planar tag's block by `t`, and its patchy fog tag is
 /// used when the gather found none.
 pub fn render_patchy_fog(fog: &Halo2RenderFog, level: &Halo2FogLevel) -> PatchyFog {
@@ -168,11 +169,11 @@ pub fn patchy_fog_draws(p: &PatchyFog) -> bool {
 /// A Halo `real_matrix4x3` with scale 1: columns forward, left, up, then
 /// the position. `p' = forward·x + left·y + up·z + position`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Frame {
-    pub forward: [f32; 3],
-    pub left: [f32; 3],
-    pub up: [f32; 3],
-    pub position: [f32; 3],
+struct Frame {
+    forward: [f32; 3],
+    left: [f32; 3],
+    up: [f32; 3],
+    position: [f32; 3],
 }
 
 impl Default for Frame {
@@ -182,17 +183,26 @@ impl Default for Frame {
 }
 
 impl Frame {
-    pub fn vector(&self, v: [f32; 3]) -> [f32; 3] {
+    /// The view's `world_to_view` (`render_projection` +0, Sapien
+    /// `0x1CFB8C0`): the inverse of `view_to_world`, whose columns are the
+    /// camera's right, up and back, as Ares' `render_camera_build_projection`
+    /// builds it; Halo 2's weather moves `(0, 0, −d)` by `view_to_world` the
+    /// same way.
+    fn world_to_view(camera: &ViewFrame) -> Frame {
+        Frame { forward: camera.right, left: camera.up, up: camera.forward.map(|v| -v), position: camera.eye }.inverse()
+    }
+
+    fn vector(&self, v: [f32; 3]) -> [f32; 3] {
         [0, 1, 2].map(|k| self.forward[k] * v[0] + self.left[k] * v[1] + self.up[k] * v[2])
     }
 
-    pub fn point(&self, p: [f32; 3]) -> [f32; 3] {
+    fn point(&self, p: [f32; 3]) -> [f32; 3] {
         let v = self.vector(p);
         [0, 1, 2].map(|k| v[k] + self.position[k])
     }
 
     /// The inverse of an orthonormal frame.
-    pub fn inverse(&self) -> Frame {
+    fn inverse(&self) -> Frame {
         let rows = [self.forward, self.left, self.up];
         let forward = [rows[0][0], rows[1][0], rows[2][0]];
         let left = [rows[0][1], rows[1][1], rows[2][1]];
@@ -203,52 +213,25 @@ impl Frame {
     }
 
     /// `self · other`: `other` first, then `self` (`matrix4x3_multiply`).
-    pub fn then_after(&self, other: &Frame) -> Frame {
+    fn then_after(&self, other: &Frame) -> Frame {
         Frame { forward: self.vector(other.forward), left: self.vector(other.left), up: self.vector(other.up), position: self.point(other.position) }
     }
 }
 
-/// The game's generator constants; the preview's own seed (module doc).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PatchyRandom(pub u32);
-
-impl PatchyRandom {
-    fn step(&mut self) -> u32 {
-        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        self.0
-    }
-
-    /// A real in [0, 1).
-    pub fn real(&mut self) -> f32 {
-        (self.step() >> 8) as f32 / 16_777_216.0
-    }
-
-    /// `random_boolean`: the new seed's sign.
-    pub fn sign(&mut self) -> f32 {
-        if (self.step() as i32) >= 0 { 1.0 } else { -1.0 }
-    }
-
-    pub fn between(&mut self, (lower, upper): (f32, f32)) -> f32 {
-        lower + self.real() * (upper - lower)
-    }
-}
-
 /// What one view hands the update.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 pub struct PatchyFogView {
-    /// The view's `world_to_view` (`render_projection` +0, Sapien
-    /// `0x1CFB8C0`: the inverse of `view_to_world`, whose columns are the
-    /// camera's right, up and back, as Ares' `render_camera_build_projection`
-    /// builds it; Halo 2's weather moves `(0, 0, −d)` by `view_to_world` the
-    /// same way). The update's `R` is therefore the frame's turn and
-    /// movement in view space: its angle is the camera's roll, its z the
-    /// movement along the view.
-    pub camera: Frame,
+    /// Where the camera is and faces. The update turns with its
+    /// `world_to_view`, so its `R` is the frame's turn and movement in view
+    /// space: its angle is the camera's roll, its z the movement along the
+    /// view.
+    pub camera: ViewFrame,
     /// The camera's world forward z (`render_camera.forward.k`, Sapien
     /// `0x1CFB7EC`): the vertical and opacity scales' `k`.
     pub forward_z: f32,
     /// The window's time, seconds.
     pub time: f32,
+    /// The view's near plane.
     pub z_near: f32,
     /// The frustum's right edge at the near plane (`M 0x1B9C9EC`).
     pub frustum_right: f32,
@@ -315,14 +298,14 @@ pub struct PatchyWind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PatchyFogState {
     pub initialized: bool,
-    pub previous_camera: Frame,
+    previous_camera: Frame,
     pub base_layer: i32,
     pub angle: f32,
     pub base_z_fraction: f32,
     pub last_time: f32,
     pub offsets: [[f32; 2]; 4],
     pub wind: PatchyWind,
-    pub random: PatchyRandom,
+    pub random: Random,
     pub layers: PatchyFogLayers,
 }
 
@@ -337,7 +320,7 @@ impl Default for PatchyFogState {
             last_time: 0.0,
             offsets: [[0.0; 2]; 4],
             wind: PatchyWind::default(),
-            random: PatchyRandom(0x5EED_0F06),
+            random: Random(0x5EED_0F06),
             layers: PatchyFogLayers::default(),
         }
     }
@@ -360,16 +343,16 @@ impl PatchyFogState {
             w.direction = normalize2(mixed).unwrap_or([1.0, 0.0]);
             w.speed += (w.target_speed - w.speed) * a;
             if time - w.period_start >= w.period {
-                let p = self.random.real().powf(1.0 - def.wind_perpendicular_weight);
-                let sign = self.random.sign();
+                let p = self.random.unit().powf(1.0 - def.wind_perpendicular_weight);
+                let sign = if self.random.non_negative() { 1.0 } else { -1.0 };
                 let w = &mut self.wind;
                 // `sub_41E200`: the direction's perpendicular.
                 let perpendicular = [-w.direction[1], w.direction[0]];
                 let target = [w.direction[0] * (1.0 - p) + perpendicular[0] * sign * p, w.direction[1] * (1.0 - p) + perpendicular[1] * sign * p];
                 w.target_direction = normalize2(target).unwrap_or([1.0, 0.0]);
-                self.wind.target_speed = self.random.between(def.wind_velocity);
+                self.wind.target_speed = self.random.range(def.wind_velocity.0, def.wind_velocity.1);
                 self.wind.period_start = time;
-                self.wind.period = self.random.between(def.wind_period);
+                self.wind.period = self.random.range(def.wind_period.0, def.wind_period.1);
             }
         }
         let w = &self.wind;
@@ -379,7 +362,7 @@ impl PatchyFogState {
     /// One view's update (module doc); returns the layers (the last ones
     /// when far ≤ near, as the game keeps them).
     pub fn update(&mut self, def: &PatchyFogDefinition, view: &PatchyFogView) -> PatchyFogLayers {
-        let camera = view.camera;
+        let camera = Frame::world_to_view(&view.camera);
         let k = (view.forward_z * std::f32::consts::PI).cos() * 0.5 + 0.5;
         let vertical_scale = def.noise_vertical_scale_up * (1.0 - k) + def.noise_vertical_scale_forward * k;
         let opacity_scale = def.noise_opacity_scale_up * (1.0 - k) + k;
@@ -387,8 +370,8 @@ impl PatchyFogState {
             let random = self.random;
             *self = PatchyFogState { random, ..PatchyFogState::default() };
             for offset in &mut self.offsets {
-                let first = self.random.real();
-                let second = self.random.real();
+                let first = self.random.unit();
+                let second = self.random.unit();
                 *offset = [second, first];
             }
             self.previous_camera = camera;
@@ -415,12 +398,12 @@ impl PatchyFogState {
         self.base_layer = (self.base_layer - whole as i32).rem_euclid(4);
         if whole < 0.0 {
             let previous = (self.base_layer + 3).rem_euclid(4) as usize;
-            let first = self.random.real();
-            let second = self.random.real();
+            let first = self.random.unit();
+            let second = self.random.unit();
             self.offsets[previous] = [second, first];
         } else if whole > 0.0 {
-            let first = self.random.real();
-            let second = self.random.real();
+            let first = self.random.unit();
+            let second = self.random.unit();
             self.offsets[self.base_layer as usize] = [second, first];
         }
         if !(0.0..1.0).contains(&self.base_z_fraction) {

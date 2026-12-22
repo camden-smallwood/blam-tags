@@ -1,137 +1,103 @@
-//! Halo 2's full-screen passes that ship no source (fog, bloom, gamma), on
-//! the wgpu renderer (H2-B): the pixel shaders H2-X's translator finds in the
-//! user's kit executables (`core::dxbc`: `Library` by role, WGSL out),
-//! re-bound to the renderer's convention, with the engine's own full-screen
-//! vertex side written here.
+//! Halo 2's passes over the picture, and the pixel shaders the user's kit holds
+//! only in compiled form.
 //!
-//! - **Bindings.** The translator puts a shader's resources in one group; the
-//!   executor's standard layout keeps the block in group 0 (binding 0,
-//!   dynamic offset) and textures and samplers in group 1 (texture `k` at
-//!   `2k`, its sampler at `2k + 1`). [`remap`](blam_shade::interface::remap) moves each `t<n>` to the next
-//!   texture place in declaration order and each `s<n>` beside the texture of
-//!   its slot (else to a free place), and keeps `cb0` at group 0 binding 0.
-//!   A shader with another constant buffer, or more samplers than textures,
-//!   is refused.
-//! - **Vertex side** (`rasterizer_fullscreen_pass_draw` `M 0x945310`,
-//!   3-h2-carryover §1.4): four corners `c` in {0,1}², position
-//!   `(2c.x − 1, 1 − 2c.y, z, 1)`, white colours, and each texture
-//!   coordinate an affine function of the corner, `A·c.x + B·c.y + K`
-//!   ([`ScreenCoord`]): the screen UV, the half-texel UV, or a constant
-//!   (the fog's depth scale and offset). The vertex stage reads them past the
-//!   pixel shader's `cb0` rows in the same block, which [`H2ScreenMaterial`]
-//!   writes whole (`draw_block`).
-//! - **Draws.** A screen pass is a material on one part of the screen quad
-//!   ([`screen_quad`]), tagged [`H2_SCREEN`], drawn by a stage whose own
-//!   visible set names the quad (the quad is not culled with the scene).
+//! Fog, bloom, weather plates and decals of Halo 2 have no shader source in the
+//! kit: their Direct3D 11 blobs stand in its executables. `blam_shade::dxbc`
+//! finds them by [`Role`] and writes them as WGSL. [`H2BlobMaterial`] draws one
+//! with a vertex stage of ours.
 //!
-//! Halo 2's object frame's full-screen passes on the wgpu renderer
-//! (SW-H2b): the screen quad's alpha fills and the bloom, so the GL
-//! preview stays the pixel oracle of what they change.
+//! - **Bindings.** [`remap`] puts the shader's textures and samplers at the
+//!   standard places and its one constant buffer into the draw's block. What the
+//!   vertex stage needs of its own ([`BlobVertex`]) stands in the same block,
+//!   behind the shader's rows.
+//! - **Vertex side of a pass over the picture**
+//!   (`rasterizer_fullscreen_pass_draw`, M `0x945310`): four corners `c` in
+//!   {0, 1}, position `(2 c.x - 1, 1 - 2 c.y, z, 1)`, white colors, and each
+//!   texture coordinate an affine function of the corner, `a c.x + b c.y + k`
+//!   ([`ScreenCoord`]): the corner itself, half a texel beside it, or a constant
+//!   (the fog's scale and offset of the depth).
+//! - **Draws.** The passes of a feature are the parts of one [`BlobQuad`]. It
+//!   stands in the scene, and only the stages the quad makes list it.
 //!
-//! - **Alpha fills** ([`H2AlphaFill`]): the alpha-only clears the GL
-//!   preview makes over the picture, drawn as the screen quad with only
-//!   alpha written and no depth test: alpha to 1 after a masked gel light
-//!   (`draw_h2_gel_lights`: `color_mask(alpha)`, `clear(0, 0, 0, 1)`), and
-//!   alpha to 0 before the bloom layers (`draw_h2_bloom`: `clear(0, 0, 0,
-//!   0)` under the same mask).
-//! - **Bloom** ([`H2ObjectBloom`]): the level frame's chain
-//!   (`level_frame`, `rasterizer_postprocess_scene` M `0x90CCA0`), the kit's
-//!   own pixel shaders translated from its DXBC (`screen::screen_stage`):
-//!   resolve, threshold into `bloom_downsampled`, two copies down to
-//!   `bloom_primary`, four blurs, then the composite onto the picture. Its
-//!   values are the level's with no fog or sky override (`H2Bloom`'s
-//!   defaults: threshold 0.9, brightness 0.375, `rasterizer_postprocess_scene`
-//!   with no override, as `h2/bloom.rs` says a lone model takes), and the
-//!   self-illumination flag `F` on when the object has a bloom layer
-//!   (`selfibloomination`, template layer `bloom`) or its hologram bloom.
-//!   The composite writes colour only (`h2/bloom.rs` `add_state`: inverse
-//!   destination colour and one, alpha kept). The threshold and the
-//!   composite read at the scene's half-texel UV, the copies and the blurs
-//!   at the corner (S4-H2, `level_frame::bloom_vertex`, read in
-//!   `halo2_tag_test`).
+//! ## Bloom
 //!
-//! `[deviation: the GL preview's bloom (`h2/bloom.rs`) is its own GLSL, a
-//! quarter-size target and two nine-tap Gaussian blurs; this chain is the
-//! game's own (480, 240, 120 lines, four four-tap blurs). The gate against
-//! the GL preview shows how far apart the two are; the game's is the one
-//! ported, as the level's bloom.]`
+//! [`Halo2Bloom`] is `rasterizer_postprocess_scene` (M `0x90CCA0`), the same for
+//! a level and a lone object: the threshold reads the picture into a surface of
+//! 480 lines, two copies take it down to 240 and 120 lines, four blurs of four
+//! taps go back and forth between two surfaces of 120 lines, and the composite
+//! adds the last one to the picture. Before it stands render layer 17
+//! (`SELFIBLOOMINATION`): shaders with a `bloom` layer write a mask into the
+//! picture's alpha, which was cleared to 0, and the threshold takes that glow
+//! too.
+//!
+//! ## Depth as a color
+//!
+//! The fog and the weather plates do not read the depth buffer. The game's
+//! surface shaders write the distance as three digits of base 256 into a second
+//! target, white where nothing is drawn. It is bound for layers 1, 3 and 5 alone
+//! (`0x801E60`, `0x80213F`, `0xA90A10`): what is drawn later takes the fog of
+//! what lies behind it. Here a pass behind those layers makes the same picture
+//! from the depth buffer.
 
-use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex, PoisonError};
-use blam_tags::bitmap::SubresourceOrder;
-use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use crate::rasterizer::rasterizer_shader_definitions::StageSource;
-use crate::cache::texture_cache::OwnedTexture;
-use crate::cache::texture_cache::TextureKey;
-use crate::cache::texture_cache::TextureSource;
-use crate::rasterizer::rasterizer_states::BlendKey;
-use crate::rasterizer::rasterizer_states::CompareKey;
-use crate::rasterizer::rasterizer_states::CullKey;
-use crate::rasterizer::rasterizer_sampler_state_cache::Filter;
-use crate::rasterizer::rasterizer_states::PassState;
-use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
-use crate::rasterizer::rasterizer_states::ShaderId;
-use crate::rasterizer::rasterizer_textures::TextureKind;
-use blam_tags::math::real_math::Aabb;
-use crate::render_methods::render_method_submit::MaterialTexture;
-use crate::render_methods::render_method_submit::DrawContext;
-use crate::render::render_instance::DrawableTags;
-use crate::render_methods::render_method_submit::EntryName;
-use blam_sim::visibility::visibility_collection::FadeRange;
-use crate::render::render_instance::Instance;
-use crate::render::render_instance::InstanceLighting;
-use crate::render_methods::render_method_submit::MaterialId;
-use crate::render_methods::render_method_submit::MaterialPasses;
-use crate::render::render_mesh::MeshDesc;
-use crate::render::render_mesh::MeshId;
-use crate::render::render_mesh::MeshPart;
-use crate::render::render_mesh::PartKind;
-use crate::render_methods::render_method_submit::PassRef;
-use crate::render::render_instance::PickId;
-use crate::render_methods::render_method_submit::VertexKind;
-use blam_shade::dxbc::reflect::ConstantBuffer;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
+
+use blam_shade::dxbc::container::{Checksum, stored_checksum};
+use blam_shade::dxbc::scan::cached;
 use blam_shade::dxbc::{Library, Role};
+use blam_shade::engine_constants::{ConstantFamily, DRAW_WGSL};
 use blam_shade::interface::{
-    TRANSLATED_BINDINGS, remap,
-    Attribute, SamplerBinding, TextureBinding, TextureKind as InterfaceTextureKind, UniformBlock, ValueType, WgpuInterface, sampler_binding,
-    texture_binding,
+    Attribute, BlockLifetime, SamplerBinding, StorageBinding, TRANSLATED_BINDINGS, TextureBinding, TextureKind, UniformBlock, ValueType, WgpuInterface, remap,
+    sampler_binding, texture_binding,
 };
-use crate::render::views::render_player_view_halo2::BLOOM_DOWNSAMPLED;
-use crate::render::views::render_player_view_halo2::BLOOM_DOWNSAMPLED2;
-use crate::render::views::render_player_view_halo2::BLOOM_PRIMARY;
-use crate::render::views::render_player_view_halo2::BLOOM_SECONDARY;
-use crate::render::views::render_player_view_halo2::H2Bloom;
-use crate::render::views::render_player_view_halo2::RESOLVED_TARGET;
-use crate::render::views::render_player_view_halo2::bloom_size;
-use crate::render::views::render_player_view_halo2::bloom_vertex;
-use crate::render::views::render_player_view_halo2::blur_kernels;
-use crate::render::views::render_player_view_halo2::entries;
-use crate::render_methods::render_method_submit_halo2::H2_TARGET_FORMAT;
-use crate::rasterizer::rasterizer_shader_definitions_halo2::H2Stages;
-use blam_shade::link_dx9::link_translated;
+use blam_shade::stage::ShaderStage;
+use blam_shade::uniform_writer::UniformValue;
+use blam_sim::bitmaps::bitmap_images::{ImageTexels, MadeImage};
 use blam_sim::render::render_view::View;
+use blam_sim::scenario::scenario_fog_halo2::bloom_parameters;
+use blam_sim::scenario::scenario_level_assembly::LevelAssembly;
+use blam_sim::visibility::visibility_collection::FadeRange;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
+use blam_tags::math::real_math::Aabb;
+
+use crate::cache::texture_table::TextureTable;
+use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
+use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
+use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
+use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey, PassState, VertexLayoutId};
+use crate::rasterizer::rasterizer_vertex_definitions::screen_quad_layout;
+use crate::render::render_frame_ids::{StageId, TargetId};
+use crate::render::render_frame_slots::Halo2Slot;
+use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, ViewContext};
+use crate::render::render_instance::{DrawableTags, Instance, InstanceLighting, PartChoice, PickId};
+use crate::render::render_layer_filter::Layer;
+use crate::render::render_mesh::{MeshDesc, MeshPart};
+use crate::render::render_patchy_fog_halo2::view_fog;
+use crate::render::render_scene_sink::SceneSink;
+use crate::render::render_stages::{
+    Content, DrawOrder, DrawStage, PassFilter, Read, Select, StageDesc, StageView, TargetDesc, TargetRef, TargetSet,
+};
+use crate::render::render_studio::StudioInput;
+use crate::render::render_view_features::H2Bloom;
 use crate::render::render_visibility::VisibleSet;
-use crate::render::render_stages::TargetRef;
-use crate::render::render_stages::DrawOrder;
-use crate::render::render_stages::PassFilter;
-use crate::render::render_stages::Select;
-use crate::render::render_stages::StageDesc;
-use crate::render::render_stages::StageKind;
-use crate::render::render_stages::StageView;
-use crate::render::render_stages::TargetDesc;
-use crate::render::render_stages::TargetSet;
-use crate::render::render::HEADER_BYTES;
-use blam_tags::tag_file_backends::TagSource;
+use crate::render::render_world::WorldRef;
+use crate::render::views::game_views::{Halo2Game, Halo2View, Halo2ViewState};
+use crate::render::views::render_player_view_halo2::entries::{HOLOGRAM_BLOOM, SELFIBLOOMINATION};
+use crate::render_methods::render_method_submit::{
+    DrawContext, EntryFacts, EntryName, MaterialEntry, MaterialPasses, MaterialTexture, ObjectRows, Pass, PassRef, PassRows, Sharing, StorageData, VertexKind,
+    ViewVariant, next_revision,
+};
+use crate::render_methods::shader_pass::{DrawSlots, ShaderPass};
 
-/// The tag of the screen quad's instance ([`DrawableTags::SCREEN`]).
-pub const H2_SCREEN: DrawableTags = DrawableTags::SCREEN;
+// ---------------------------------------------------------------------------
+// A pass over the picture: its vertex side
 
-/// The texture coordinates a full-screen pass writes (`TEXCOORD0..7`).
-pub const SCREEN_COORDS: usize = 8;
+/// The texture coordinates a pass over the picture writes (`TEXCOORD0..7`).
+const SCREEN_COORDS: usize = 8;
 
-/// One texture coordinate of a full-screen pass: `a·c.x + b·c.y + k`, `w`
-/// 1, for the corner `c` in {0,1}².
+/// One texture coordinate of a pass over the picture: `a c.x + b c.y + k`, w 1,
+/// for the corner `c` in {0, 1}.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ScreenCoord {
     pub a: [f32; 3],
@@ -140,26 +106,22 @@ pub struct ScreenCoord {
 }
 
 impl ScreenCoord {
-    /// The "screen UV" (`M 0x9459E0`) of a full-viewport pass: the corner
-    /// itself, no half-texel offset.
+    /// The corner itself (M `0x9459E0`).
     pub const fn screen() -> Self {
         Self { a: [1.0, 0.0, 0.0], b: [0.0, 1.0, 0.0], k: [0.0; 3] }
     }
 
-    /// The "half-texel UV" (`M 0x9457A0`) of a `width`×`height` viewport.
-    pub fn half_texel(width: u32, height: u32) -> Self {
-        Self { a: [1.0, 0.0, 0.0], b: [0.0, 1.0, 0.0], k: [0.5 / width.max(1) as f32, 0.5 / height.max(1) as f32, 0.0] }
+    /// Half a texel of a surface beside the corner, as the game writes it (M
+    /// `0x9457A0`).
+    pub fn half_texel([width, height]: [u32; 2]) -> Self {
+        Self { k: [0.5 / width.max(1) as f32, 0.5 / height.max(1) as f32, 0.0], ..Self::screen() }
     }
 
-    /// The game's half-texel UV (`M 0x9457A0`: `corner + 0.5 / bounds`,
-    /// the bounds a `width`×`height` viewport) as this renderer's targets
-    /// hold it (S4-H2). The game's rows run top-down, so its `+½` texel in
-    /// v reaches half a row toward the picture's bottom; the targets here
-    /// keep GL's rows (bottom-up: every shader turns y, `camera/projection.rs`
-    /// finding 7) while a screen pass maps memory rows onto UV rows, so the
-    /// same half row toward the bottom is `−½` in v. u is unturned.
-    pub fn half_texel_turned(width: u32, height: u32) -> Self {
-        Self { a: [1.0, 0.0, 0.0], b: [0.0, 1.0, 0.0], k: [0.5 / width.max(1) as f32, -0.5 / height.max(1) as f32, 0.0] }
+    /// The same half texel in our surfaces. The game's rows run from the top
+    /// down, so its half row goes toward the bottom of the picture; ours begin
+    /// at the bottom, and the same half row is -0.5 in v.
+    pub fn half_texel_turned([width, height]: [u32; 2]) -> Self {
+        Self { k: [0.5 / width.max(1) as f32, -0.5 / height.max(1) as f32, 0.0], ..Self::screen() }
     }
 
     /// The same value at every corner.
@@ -167,71 +129,63 @@ impl ScreenCoord {
         Self { a: [0.0; 3], b: [0.0; 3], k }
     }
 
-    /// Its value at corner `c`.
     #[cfg(test)]
-    pub fn at(&self, c: [f32; 2]) -> [f32; 3] {
-        std::array::from_fn(|i| self.a[i] * c[0] + self.b[i] * c[1] + self.k[i])
+    pub(super) fn at(self, [x, y]: [f32; 2]) -> [f32; 3] {
+        std::array::from_fn(|axis| self.a[axis] * x + self.b[axis] * y + self.k[axis])
     }
 }
 
-/// The vertex side's values: the texture coordinates and the clip depth
-/// (`z = 1`, far, which reversed depth stores as 0).
+/// What the vertex stage of a pass over the picture reads.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScreenVertex {
     pub coords: [ScreenCoord; SCREEN_COORDS],
+    /// Where the pass is tested against the depth buffer: 0 is the far plane.
     pub depth: f32,
 }
 
 impl Default for ScreenVertex {
-    /// Every coordinate the screen UV, at the far plane.
+    /// Every coordinate the corner itself, at the far plane.
     fn default() -> Self {
         Self { coords: [ScreenCoord::screen(); SCREEN_COORDS], depth: 0.0 }
     }
 }
 
 impl ScreenVertex {
-    /// Bytes past the pixel shader's rows: 24 rows of coordinates, a row
-    /// holding the depth.
-    pub const BYTES: usize = (SCREEN_COORDS * 3 + 1) * 16;
+    /// Three rows for each coordinate, then one with the depth.
+    const ROWS: usize = SCREEN_COORDS * 3 + 1;
+    const BYTES: usize = Self::ROWS * 16;
 
-    /// The block's vertex-side bytes ([`Self::BYTES`]).
-    pub fn bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(Self::BYTES);
-        let mut row = |values: [f32; 3], w: f32| {
-            for value in values.into_iter().chain([w]) {
-                bytes.extend_from_slice(&value.to_le_bytes());
+    /// Rows `3 n`, `3 n + 1` and `3 n + 2` hold `a`, `b` and `k` of coordinate
+    /// `n`, row 24 the depth.
+    fn rows(&self) -> [[f32; 4]; Self::ROWS] {
+        let mut rows = [[0.0; 4]; Self::ROWS];
+        for (rows, coord) in rows.chunks_exact_mut(3).zip(&self.coords) {
+            for (row, [x, y, z]) in rows.iter_mut().zip([coord.a, coord.b, coord.k]) {
+                *row = [x, y, z, 0.0];
             }
-        };
-        for coord in &self.coords {
-            row(coord.a, 0.0);
-            row(coord.b, 0.0);
-            row(coord.k, 0.0);
         }
-        row([self.depth, 0.0, 0.0], 0.0);
-        bytes
+        rows[Self::ROWS - 1][0] = self.depth;
+        rows
     }
 }
 
-/// The vertex stage of a pass whose pixel shader reads `rows` rows of `cb0`
-/// (see the module doc): its block is those rows, then [`ScreenVertex`].
-pub fn screen_vertex_stage(rows: u32) -> ShaderStage {
-    let pad = if rows > 0 { format!("    pixel_rows: array<vec4<f32>, {rows}>,\n") } else { String::new() };
+/// The vertex stage before a pixel shader that reads `rows` rows of constants.
+/// Its block, at group 3 binding 3: the pixel shader's rows from byte 0,
+/// [`ScreenVertex::rows`] from byte `16 rows`.
+fn screen_vertex_stage(rows: u32) -> Arc<ShaderStage> {
+    let pixel_rows = pixel_rows(rows);
     let mut outputs = String::new();
     let mut writes = String::new();
     for n in 0..SCREEN_COORDS {
         let _ = writeln!(outputs, "    @location({}) tc{n}: vec4<f32>,", 3 + n);
-        let _ = writeln!(writes, "    out.tc{n} = coord({n}u, v.corner);");
+        let _ = writeln!(writes, "    out.tc{n} = coord({n}u, corner);");
     }
     let source = format!(
-        r#"struct ScreenBlock {{
-{pad}    coords: array<vec4<f32>, {coord_rows}>,
+        r"struct ScreenBlock {{
+{pixel_rows}    coords: array<vec4<f32>, {coord_rows}>,
     misc: vec4<f32>,
 }}
-@group(0) @binding(0) var<uniform> screen: ScreenBlock;
-
-struct VsIn {{
-    @location(0) corner: vec2<f32>,
-}}
+@group(3) @binding(3) var<uniform> screen: ScreenBlock;
 
 struct VsOut {{
     @builtin(position) position: vec4<f32>,
@@ -247,578 +201,1000 @@ fn coord(n: u32, c: vec2<f32>) -> vec4<f32> {{
 }}
 
 @vertex
-fn vs_h2_screen(v: VsIn) -> VsOut {{
+fn vs_h2_screen(@location(0) corner: vec2<f32>) -> VsOut {{
     var out: VsOut;
-    out.position = vec4<f32>(2.0 * v.corner.x - 1.0, 1.0 - 2.0 * v.corner.y, screen.misc.x, 1.0);
+    out.position = vec4<f32>(2.0 * corner.x - 1.0, 1.0 - 2.0 * corner.y, screen.misc.x, 1.0);
     out.color0 = vec4<f32>(1.0);
     out.color1 = vec4<f32>(1.0);
 {writes}    return out;
 }}
-"#,
+",
         coord_rows = SCREEN_COORDS * 3,
     );
-    ShaderStage { label: "halo 2 screen vertex", source: StageSource::Wgsl(Arc::from(source)), entry: "vs_h2_screen".to_owned() }
+    ShaderStage::wgsl("halo 2 screen vertex", source, "vs_h2_screen")
 }
 
-/// The four corners as two triangles, one part per material in
-/// `materials` (each its own pass, drawn by its own stage).
-pub fn screen_quad(materials: &[MaterialId]) -> MeshDesc {
-    let corners: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
-    let vertices: Vec<u8> = corners.iter().flatten().flat_map(|value| value.to_le_bytes()).collect();
-    let parts = materials
-        .iter()
-        .map(|material| MeshPart { index_start: 0, index_count: 6, material: *material, kind: PartKind::Opaque, sort: None })
-        .collect();
-    MeshDesc {
-        layout: screen_quad_layout(),
-        vertices: Arc::from(vertices),
-        indices: Arc::from([0u32, 1, 2, 2, 1, 3].as_slice()),
-        parts,
-        streams: Vec::new(),
-        bounds: Aabb { min: [0.0; 3], max: [1.0, 1.0, 0.0] },
+/// The first member of a vertex stage's block: the `rows` rows of the pixel
+/// shader behind it, which the vertex stage never reads. Empty without any.
+pub fn pixel_rows(rows: u32) -> String {
+    if rows > 0 { format!("    pixel_rows: array<vec4<f32>, {rows}>,\n") } else { String::new() }
+}
+
+/// The state of a pass over the picture: every channel, no depth written,
+/// nothing culled.
+pub fn screen_state(blend: BlendKey, compare: wgpu::CompareFunction) -> PassState {
+    PassState { depth_compare: CompareKey::new(compare), cull: CullKey::NONE, ..PassState::blended(blend) }
+}
+
+// ---------------------------------------------------------------------------
+// A kit shader as a material
+
+/// What stands before a kit pixel shader.
+pub enum BlobVertex {
+    /// The game's pass over the picture. It is drawn on a [`BlobQuad`] and takes
+    /// a [`ScreenVertex`] ([`BlobRows::screen`]).
+    Screen,
+    /// A stage of the caller's for meshes of its own.
+    Own {
+        /// The stage for a pixel shader of so many rows. Its block at group 3
+        /// binding 3 begins with [`pixel_rows`]. It gives the pixel shader the
+        /// colors at locations 1 and 2 and `TEXCOORDn` at location `3 + n`, all
+        /// of four floats.
+        stage: fn(u32) -> Arc<ShaderStage>,
+        /// The rows its block has behind the pixel shader's.
+        rows: u32,
+        layout: VertexLayoutId,
+        attributes: Vec<Attribute>,
+    },
+}
+
+/// Writes the values of one draw.
+pub type BlobValues = Arc<dyn Fn(&DrawContext<'_>, &mut BlobRows<'_>) + Send + Sync>;
+pub(super) type BlobStorage = Arc<dyn Fn(&DrawContext<'_>) -> StorageData + Send + Sync>;
+
+/// How a kit pixel shader is drawn.
+pub struct BlobRecipe<'a> {
+    pub entry: EntryName,
+    pub vertex: BlobVertex,
+    pub state: PassState,
+    pub blend_constant: Option<[f64; 4]>,
+    /// The picture of each slot `t<n>` that the shader samples.
+    pub texture: &'a dyn Fn(u32) -> MaterialTexture,
+    /// The shader's own names of the constants `values` writes, by place.
+    pub constants: &'a [&'a str],
+    pub values: BlobValues,
+}
+
+/// One pixel shader of the kit's executables, with a vertex stage of ours.
+pub struct H2BlobMaterial {
+    revision: u64,
+    entry: EntryName,
+    pass: PassRef,
+    /// In binding order.
+    textures: Vec<MaterialTexture>,
+    texture_slots: Vec<u32>,
+    blend_constant: Option<[f64; 4]>,
+    /// Bytes of the draw's block, and how many of them are the pixel shader's.
+    size: u32,
+    pixel_bytes: usize,
+    constants: Box<[ConstantPlace]>,
+    values: BlobValues,
+    storage: Option<BlobStorage>,
+}
+
+/// Where a constant stands in the pixel shader's rows.
+#[derive(Debug, Clone, Copy)]
+struct ConstantPlace {
+    offset: usize,
+    /// Floats in a row, and in the whole constant.
+    columns: usize,
+    floats: usize,
+}
+
+/// The block of one draw, to be filled. It starts as zeros.
+pub struct BlobRows<'a> {
+    constants: &'a [ConstantPlace],
+    pixel: &'a mut [u8],
+    vertex: &'a mut [u8],
+}
+
+impl BlobRows<'_> {
+    /// The floats of the recipe's constant `place`, each element of an array on
+    /// a row of its own.
+    pub fn constant(&mut self, place: usize, value: &[f32]) {
+        let Some(at) = self.constants.get(place) else { return };
+        for (i, value) in value.iter().take(at.floats).enumerate() {
+            let byte = at.offset + 16 * (i / at.columns) + 4 * (i % at.columns);
+            if let Some(bytes) = self.pixel.get_mut(byte..byte + 4) {
+                bytes.copy_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+
+    /// Rows of the vertex stage's part of the block, from its row `first` on.
+    pub fn vertex(&mut self, first: usize, rows: &[[f32; 4]]) {
+        let Some(bytes) = self.vertex.get_mut(first * 16..) else { return };
+        for (bytes, value) in bytes.chunks_exact_mut(4).zip(rows.as_flattened()) {
+            bytes.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    /// The whole of [`BlobVertex::Screen`]'s part.
+    pub fn screen(&mut self, vertex: &ScreenVertex) {
+        self.vertex(0, &vertex.rows());
     }
 }
 
-/// The screen quad's instance of mesh `mesh`, tagged [`H2_SCREEN`].
-pub fn screen_instance(mesh: MeshId) -> Instance {
-    Instance {
-        mesh,
-        transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
-        lighting: InstanceLighting::None,
-        cubemap: None,
-        fade: FadeRange::default(),
-        cluster: None,
-        tags: H2_SCREEN,
-        pick: PickId::NONE,
+/// A translated pixel shader, the same for every material that draws it.
+struct BlobShader {
+    fragment: Arc<ShaderStage>,
+    /// The slot `t<n>` of each texture, in binding order.
+    slots: Vec<u32>,
+    /// Rows of its constants that it reads, 0 for none.
+    rows: u32,
+    /// Name and place of each constant that is not a matrix.
+    constants: Vec<(String, ConstantPlace)>,
+}
+
+/// Every shader translated so far, by role and the blob's own checksum: two
+/// kits may hold different ones.
+type BlobShaderCell = Arc<OnceLock<Result<Arc<BlobShader>, String>>>;
+type BlobShaders = HashMap<(Role, Option<Checksum>), BlobShaderCell>;
+
+impl BlobShader {
+    fn of(library: &Library, role: Role) -> Result<Arc<Self>, String> {
+        static TRANSLATED: LazyLock<Mutex<BlobShaders>> = LazyLock::new(Mutex::default);
+        let key = (role, library.get(role).and_then(|found| stored_checksum(&found.bytes)));
+        let cell = Arc::clone(TRANSLATED.lock().unwrap_or_else(PoisonError::into_inner).entry(key).or_default());
+        cell.get_or_init(|| Self::translate(library, role).map(Arc::new).map_err(|why| format!("{}: {why}", role.name()))).clone()
+    }
+
+    fn translate(library: &Library, role: Role) -> Result<Self, String> {
+        let (shader, translation) = library.translate(role, &TRANSLATED_BINDINGS).map_err(|error| error.to_string())?;
+        if translation.entry != "ps_main" {
+            return Err("not a pixel shader".to_owned());
+        }
+        let (text, slots) = remap(&translation)?;
+        let rows = translation.constant_buffers.first().map_or(0, |buffer| buffer.rows);
+        let variables = shader.reflection.constant_buffer_at(0).map(|buffer| buffer.variables.as_slice()).unwrap_or_default();
+        let constants = variables.iter().filter(|variable| variable.class <= 1 && variable.rows <= 1).map(|variable| {
+            let columns = usize::from(variable.columns.max(1));
+            let place = ConstantPlace { offset: variable.offset as usize, columns, floats: columns * usize::from(variable.elements.max(1)) };
+            (variable.name.clone(), place)
+        });
+        Ok(Self { fragment: ShaderStage::wgsl(role.name(), text, "ps_main"), slots, rows, constants: constants.collect() })
     }
 }
 
-/// One full-screen role's stages, ready to draw.
-#[derive(Debug, Clone)]
-pub struct H2ScreenStage {
-    pub role: Role,
-    pub vertex: ShaderStage,
-    pub fragment: ShaderStage,
-    /// The texture slot (`t<n>`) of each texture place, in binding order.
-    pub texture_slots: Vec<u32>,
-    /// `cb0` rows the pixel shader reads (0 for none).
-    pub rows: u32,
-    /// `cb0` as reflection gives it, to write constants by name.
-    pub constants: Option<ConstantBuffer>,
-    pub interface: Arc<WgpuInterface>,
-}
+impl H2BlobMaterial {
+    pub(super) fn texture_index(&self, slot: u32) -> Option<u32> {
+        self.texture_slots.iter().position(|&known| known == slot).map(|index| index as u32)
+    }
 
-impl H2ScreenStage {
-    /// The block's bytes: `cb0` (rows × 16) then the vertex side's values.
-    pub fn block_size(&self) -> usize {
-        self.rows as usize * 16 + ScreenVertex::BYTES
+    /// The shaders of the kit that `cx` loads from. Without `halo2_tag_test.exe`
+    /// the user is told what is missing, once.
+    pub fn library(cx: &LoadCx<'_>) -> Option<Arc<Library>> {
+        let folder = cx.tags.kit().kit_folder().filter(|folder| folder.join("halo2_tag_test.exe").is_file());
+        if folder.is_none() {
+            cx.note("halo2_tag_test.exe is not beside the tags: Halo 2's fog, weather, decals and bloom are drawn with its shaders and are left out");
+        }
+        folder.map(cached)
+    }
+
+    /// The shader of `role`, drawn as `recipe` says. An error names the role.
+    pub fn new(library: &Library, role: Role, recipe: BlobRecipe<'_>) -> Result<Arc<Self>, String> {
+        Self::create(library, role, recipe, None)
+    }
+
+    pub(super) fn with_storage(library: &Library, role: Role, recipe: BlobRecipe<'_>, storage: BlobStorage) -> Result<Arc<Self>, String> {
+        Self::create(library, role, recipe, Some(storage))
+    }
+
+    fn create(library: &Library, role: Role, recipe: BlobRecipe<'_>, storage: Option<BlobStorage>) -> Result<Arc<Self>, String> {
+        let shader = BlobShader::of(library, role)?;
+        let constants = recipe.constants.iter().map(|name| {
+            let known = shader.constants.iter().find(|(known, _)| known == name);
+            known.map(|(_, place)| *place).ok_or_else(|| format!("{}: it has no constant `{name}`", role.name()))
+        });
+        let constants = constants.collect::<Result<Box<[_]>, _>>()?;
+        let (vertex, vertex_rows, layout, attributes) = match recipe.vertex {
+            BlobVertex::Screen => {
+                let corner = Attribute { semantic: "POSITION0".to_owned(), location: 0, ty: ValueType::Vec2 };
+                (screen_vertex_stage(shader.rows), ScreenVertex::ROWS as u32, screen_quad_layout().id(), vec![corner])
+            }
+            BlobVertex::Own { stage, rows, layout, attributes } => (stage(shader.rows), rows, layout, attributes),
+        };
+        let size = (shader.rows + vertex_rows) * 16;
+        let places = 0..shader.slots.len() as u32;
+        let mut interface = WgpuInterface {
+            textures: places
+                .clone()
+                .zip(&shader.slots)
+                .map(|(k, slot)| TextureBinding { name: format!("t{slot}"), kind: TextureKind::D2, binding: texture_binding(k), sampler_slot: k })
+                .collect(),
+            samplers: places.map(|k| SamplerBinding { slot: k, binding: sampler_binding(k) }).collect(),
+            attributes,
+            ..WgpuInterface::default()
+        };
+        interface.blocks[BlockLifetime::Draw as usize] = Some(UniformBlock { size, members: Vec::new() });
+        if storage.is_some() {
+            interface.buffers.push(StorageBinding { name: "quads".to_owned(), binding: 0 });
+        }
+        let pass = Pass {
+            vertex,
+            fragment: Some(Arc::clone(&shader.fragment)),
+            layout,
+            interface: Some(Arc::new(interface)),
+            state: recipe.state,
+            rows: PassRows { family: ConstantFamily::Dx9, object: ObjectRows::None },
+        };
+        Ok(Arc::new(Self {
+            revision: next_revision(),
+            entry: recipe.entry,
+            pass: Arc::new(pass),
+            textures: shader.slots.iter().map(|slot| (recipe.texture)(*slot)).collect(),
+            texture_slots: shader.slots.clone(),
+            blend_constant: recipe.blend_constant,
+            size,
+            pixel_bytes: shader.rows as usize * 16,
+            constants,
+            values: recipe.values,
+            storage,
+        }))
     }
 }
 
-/// `role`'s pixel shader from `library` as a screen stage, or why not.
-pub fn screen_stage(library: &Library, role: Role) -> Result<H2ScreenStage, String> {
-    let (shader, translation) = library.translate(role, &TRANSLATED_BINDINGS).map_err(|error| format!("{}: {error}", role.name()))?;
-    if translation.entry != "ps_main" {
-        return Err(format!("{}: not a pixel shader", role.name()));
+impl MaterialPasses for H2BlobMaterial {
+    fn revision(&self) -> u64 {
+        self.revision
     }
-    let (wgsl, texture_slots) = remap(&translation).map_err(|why| format!("{}: {why}", role.name()))?;
-    let rows = translation.constant_buffers.first().map_or(0, |cb| cb.rows);
-    let constants = shader.reflection.constant_buffer_at(0).cloned();
-    let interface = WgpuInterface {
-        block: Some(UniformBlock { size: (rows as usize * 16 + ScreenVertex::BYTES) as u32, members: Vec::new() }),
-        textures: texture_slots
-            .iter()
-            .enumerate()
-            .map(|(k, slot)| TextureBinding { name: format!("t{slot}"), kind: InterfaceTextureKind::D2, binding: texture_binding(k as u32), sampler_slot: k as u32 })
-            .collect(),
-        samplers: (0..texture_slots.len() as u32).map(|k| SamplerBinding { slot: k, binding: sampler_binding(k) }).collect(),
-        buffers: Vec::new(),
-        attributes: vec![Attribute { semantic: "POSITION0".to_owned(), location: 0, ty: ValueType::Vec2 }],
-        varyings: Vec::new(),
-    };
-    Ok(H2ScreenStage {
-        role,
-        vertex: screen_vertex_stage(rows),
-        fragment: ShaderStage { label: role.name(), source: StageSource::Wgsl(Arc::from(wgsl)), entry: "ps_main".to_owned() },
-        texture_slots,
-        rows,
-        constants,
-        interface: Arc::new(interface),
+
+    fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
+        (entry == self.entry).then(|| Arc::clone(&self.pass))
+    }
+
+    fn facts(&self, _entry: EntryName) -> EntryFacts {
+        EntryFacts { sharing: Sharing::Stage, animates: false, variant: ViewVariant::default(), copies_frame: None, instanced: false }
+    }
+
+    fn bind(&self, _entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
+        for (index, texture) in (0u32..).zip(&self.textures) {
+            out.texture(index, texture, TextureKind::D2);
+        }
+        if let Some(constant) = self.blend_constant {
+            out.blend_constant(constant);
+        }
+        if let Some(storage) = &self.storage {
+            out.storage(0, &storage(draw));
+        }
+    }
+
+    fn bind_draw(&self, _entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
+        out.block(BlockLifetime::Draw, self.size, &mut |bytes: &mut [u8]| {
+            let (pixel, vertex) = bytes.split_at_mut(self.pixel_bytes.min(bytes.len()));
+            (self.values)(draw, &mut BlobRows { constants: &self.constants, pixel, vertex });
+        });
+    }
+
+    fn images(&self, visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {
+        for texture in &self.textures {
+            visit(texture, TextureKind::D2);
+        }
+    }
+
+    fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {
+        visit(self.entry, VertexKind::World, &self.pass);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The quad
+
+/// The picture's four corners in the scene, one part for each pass of a
+/// feature. Every pass answers an entry of its own, and only the stages made
+/// here list the quad.
+#[derive(Debug)]
+pub struct BlobQuad {
+    slot: u32,
+}
+
+impl BlobQuad {
+    /// `passes` take the layout [`screen_quad_layout`]. `layer`: the feature's.
+    pub fn new(sink: &mut SceneSink, layer: Layer, passes: Vec<Arc<dyn MaterialPasses>>) -> Self {
+        let parts = passes.into_iter().map(|passes| {
+            let material = sink.material(MaterialEntry { passes, origin: None, wants_scope_camera: false });
+            MeshPart::new(0, 6, material)
+        });
+        let parts = parts.collect();
+        let corners: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        let vertices: Vec<u8> = corners.as_flattened().iter().flat_map(|value| value.to_le_bytes()).collect();
+        let bounds = Aabb { min: [0.0; 3], max: [1.0, 1.0, 0.0] };
+        let mesh = sink.mesh(MeshDesc::new(screen_quad_layout(), vertices, vec![0u32, 1, 2, 2, 1, 3], parts, bounds));
+        let slot = sink.instance(Instance {
+            mesh,
+            transform: IDENTITY_TRANSFORM,
+            lighting: InstanceLighting::None,
+            cubemap: None,
+            fade: FadeRange::default(),
+            cluster: None,
+            tags: DrawableTags::SCREEN,
+            pick: PickId::NONE,
+            object: None,
+            parts: PartChoice::All,
+            layer,
+        });
+        Self { slot }
+    }
+
+    /// The stage that draws the pass of `entry` into `targets`. `reads`: the
+    /// frame's targets its material samples.
+    pub fn stage(&self, id: StageId, entry: EntryName, view: &View, targets: TargetSet, reads: &[TargetRef]) -> StageDesc {
+        self.stage_within(id, entry, view, None, targets, reads)
+    }
+
+    /// [`Self::stage`] into the rectangle `viewport` of its targets.
+    pub fn stage_within(
+        &self,
+        id: StageId,
+        entry: EntryName,
+        view: &View,
+        viewport: Option<[u32; 4]>,
+        targets: TargetSet,
+        reads: &[TargetRef],
+    ) -> StageDesc {
+        let mut visible = VisibleSet::default();
+        visible.instances.push((self.slot, 1.0));
+        let view = View { size: viewport.map_or(view.size, |[_, _, width, height]| [width, height]), ..*view };
+        StageDesc {
+            targets,
+            reads: reads.iter().map(|&target| (target, Read::Material)).collect(),
+            view: Some(Arc::new(StageView { view, visible: Some(visible), viewport })),
+            ..StageDesc::draw(id, DrawStage { select: Select { tags: DrawableTags::SCREEN, pass: PassFilter::All }, entry, ..DrawStage::default() })
+        }
+    }
+}
+
+impl LayerOutput for BlobQuad {
+    fn rebase(&mut self, at: SceneBase) {
+        self.slot += at.instance;
+    }
+}
+
+/// One color target, no depth.
+pub(super) fn into_color(color: TargetRef) -> TargetSet {
+    TargetSet { color: vec![color], depth: None, inputs: Vec::new() }
+}
+
+/// The picture with its depth.
+pub(super) fn into_picture() -> TargetSet {
+    TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() }
+}
+
+/// Whether a part of what is in view answers `entry`.
+pub(super) fn in_view(world: WorldRef<'_>, visible: &VisibleSet, entry: EntryName, tags: DrawableTags) -> bool {
+    let kinds = [VertexKind::World, VertexKind::Rigid, VertexKind::Skinned];
+    visible.instances.iter().any(|&(slot, fade)| {
+        let instance = world.instance(slot);
+        if fade <= 0.0 || !instance.tags.intersects(tags) {
+            return false;
+        }
+        let parts = &world.mesh(instance.mesh).desc.parts;
+        let answers = |part: &MeshPart| {
+            part.index_count != 0 && world.assets.materials.get(part.material.0 as usize).is_some_and(|material| {
+                kinds.into_iter().any(|kind| material.passes.pass(entry, kind).is_some())
+            })
+        };
+        let chosen = visible.parts_of(slot).map(|parts| parts.as_ref()).or_else(|| match &instance.parts {
+            PartChoice::All => None,
+            PartChoice::Some(parts) => Some(parts.as_ref()),
+            PartChoice::None => Some(&[]),
+        });
+        match chosen {
+            Some(chosen) => chosen.iter().filter_map(|part| parts.get(usize::from(*part))).any(answers),
+            None => parts.iter().any(answers),
+        }
     })
 }
 
-/// A screen pass's state: no depth write, nothing culled, `blend` on the
-/// one target, depth tested by `compare` (`Always` for none).
-pub fn screen_state(blend: BlendKey, compare: wgpu::CompareFunction) -> PassState {
-    PassState {
-        blend: [blend; 4],
-        depth_write: false,
-        depth_compare: CompareKey::new(compare),
-        cull: CullKey::NONE,
-        write_mask: [wgpu::ColorWrites::ALL.bits() as u8; 4],
-        ..PassState::default()
-    }
-}
+// ---------------------------------------------------------------------------
+// Alpha fills
 
-/// A linear, clamped sampler (the fog's gradient, the bloom's sources).
-pub const LINEAR_CLAMP: SamplerState = SamplerState { address: [wgpu::AddressMode::ClampToEdge; 3], filter: Filter::Bilinear, anisotropy: 1, border: None, lod: [None; 2] };
-
-/// One full-screen pass as a material: its stage, its textures by place,
-/// and the block it draws with (see the module doc).
-pub struct H2ScreenMaterial {
-    entry: EntryName,
-    stage: H2ScreenStage,
-    pass_ref: PassRef,
-    textures: Vec<MaterialTexture>,
-    blend_constant: Option<[f64; 4]>,
-    block: Mutex<Vec<u8>>,
-}
-
-impl H2ScreenMaterial {
-    /// `stage` drawn for `entry` with `state`, sampling `textures` (by place:
-    /// the texture slots' order, [`H2ScreenStage::texture_slots`]).
-    pub fn new(stage: H2ScreenStage, entry: EntryName, state: PassState, textures: Vec<MaterialTexture>, blend_constant: Option<[f64; 4]>) -> Result<Self, String> {
-        if textures.len() != stage.texture_slots.len() {
-            return Err(format!("{}: {} textures for {} places", stage.role.name(), textures.len(), stage.texture_slots.len()));
-        }
-        let pass_ref = PassRef {
-            vertex: stage.vertex.id(),
-            fragment: Some(stage.fragment.id()),
-            layout: screen_quad_layout().id(),
-            interface: Some(stage.interface.clone()),
-            state,
-        };
-        let block = Mutex::new(vec![0; stage.block_size()]);
-        let material = Self { entry, stage, pass_ref, textures, blend_constant, block };
-        material.set(&[], &ScreenVertex::default())?;
-        Ok(material)
-    }
-
-    pub fn role(&self) -> Role {
-        self.stage.role
-    }
-
-    /// The pass's values: `cb0`'s constants by name (as reflection places
-    /// them; an unknown name is an error) and the vertex side's.
-    pub fn set(&self, constants: &[(&str, &[f32])], vertex: &ScreenVertex) -> Result<(), String> {
-        let rows = self.stage.rows as usize * 16;
-        let mut bytes = match &self.stage.constants {
-            Some(cb) => cb.pack(rows, constants).map_err(|error| format!("{}: {error}", self.stage.role.name()))?,
-            None if constants.is_empty() => Vec::new(),
-            None => return Err(format!("{}: constants given to a shader with none", self.stage.role.name())),
-        };
-        bytes.resize(rows, 0);
-        bytes.extend(vertex.bytes());
-        *self.block.lock().unwrap_or_else(PoisonError::into_inner) = bytes;
-        Ok(())
-    }
-
-    /// The block as last set (tests).
-    pub fn block_bytes(&self) -> Vec<u8> {
-        self.block.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-}
-
-impl MaterialPasses for H2ScreenMaterial {
-    fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
-        let _ = vertex;
-        (entry == self.entry).then(|| self.pass_ref.clone())
-    }
-
-    fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
-        if entry == self.entry { self.textures.clone() } else { Vec::new() }
-    }
-
-    /// The whole block: `cb0`, then the vertex side (no header).
-    fn draw_block(&self, entry: EntryName, draw: &DrawContext<'_>) -> Option<Vec<u8>> {
-        let _ = draw;
-        (entry == self.entry).then(|| self.block_bytes())
-    }
-
-    fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        [&self.stage.vertex, &self.stage.fragment].into_iter().find(|stage| stage.id() == id).cloned()
-    }
-
-    fn blend_constant(&self, entry: EntryName) -> Option<[f64; 4]> {
-        if entry == self.entry { self.blend_constant } else { None }
-    }
-}
-
-/// `S`, the 16-entry ramp of `rasterizer\gradients.bitmap` (3-h2-carryover
-/// §1.6, its processed pixel data): `255 × (1 − cos(π·i/15)) / 2`.
-pub const GRADIENT_RAMP: [u8; 16] = [0, 3, 11, 24, 42, 64, 88, 114, 141, 167, 191, 213, 231, 244, 252, 255];
-
-/// `gradients.bitmap` image 0 (`GLOBAL gradient separate`): `S(u)` in RGB,
-/// `S(v)` in alpha, 16×16, no mips.
-struct GradientSource;
-
-impl TextureSource for GradientSource {
-    fn load(&self) -> Result<OwnedTexture, String> {
-        let mut bytes = Vec::with_capacity(16 * 16 * 4);
-        for &t in &GRADIENT_RAMP {
-            for &s in &GRADIENT_RAMP {
-                bytes.extend_from_slice(&[s, s, s, t]);
-            }
-        }
-        Ok(OwnedTexture::Raw { format: wgpu::TextureFormat::Rgba8Unorm, kind: TextureKind::D2, width: 16, height: 16, mips: 1, order: SubresourceOrder::ChainMajor, bytes })
-    }
-}
-
-/// `GLOBAL gradient separate`, linear and clamped, as the atmospheric pass
-/// binds it at stage 2.
-pub fn gradient_texture() -> MaterialTexture {
-    MaterialTexture { key: TextureKey::new("<halo2 gradients 0>", 0), sampler: LINEAR_CLAMP, source: Arc::new(GradientSource) }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The vertex side's bytes: three rows a coordinate, the depth last; a
-    /// screen UV is the corner, a half texel adds half a texel.
-    #[test]
-    fn screen_coordinates_are_affine_in_the_corner() {
-        assert_eq!(ScreenCoord::screen().at([1.0, 0.0]), [1.0, 0.0, 0.0]);
-        let half = ScreenCoord::half_texel(100, 50).at([0.0, 1.0]);
-        assert!((half[0] - 0.005).abs() < 1e-7 && (half[1] - 1.01).abs() < 1e-6 && half[2] == 0.0, "{half:?}");
-        // S4-H2: the turned half texel moves u the same way and v the
-        // other (the control: the plain half texel's v).
-        let turned = ScreenCoord::half_texel_turned(100, 50).at([0.0, 1.0]);
-        assert!((turned[0] - 0.005).abs() < 1e-7 && (turned[1] - 0.99).abs() < 1e-6 && turned[2] == 0.0, "{turned:?}");
-        assert!((turned[1] - half[1]).abs() > 0.015);
-        assert_eq!(ScreenCoord::constant([2.0, 0.0, -0.5]).at([1.0, 1.0]), [2.0, 0.0, -0.5]);
-        let bytes = ScreenVertex { depth: 0.25, ..ScreenVertex::default() }.bytes();
-        assert_eq!(bytes.len(), ScreenVertex::BYTES);
-        let float = |at: usize| f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-        assert_eq!((float(0), float(16 + 4), float(SCREEN_COORDS * 48)), (1.0, 1.0, 0.25));
-    }
-
-    /// The vertex stage validates, with and without pixel rows ahead of its
-    /// own, and writes every coordinate at the translator's locations.
-    #[test]
-    fn the_screen_vertex_stage_validates() {
-        for rows in [0, 3] {
-            let StageSource::Wgsl(text) = screen_vertex_stage(rows).source else { panic!("WGSL") };
-            let module = naga::front::wgsl::parse_str(&text).unwrap_or_else(|error| panic!("{}\n{text}", error.emit_to_string(&text)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
-            assert!(text.contains("@location(3) tc0") && text.contains("@location(10) tc7"));
-            assert_eq!(text.contains("pixel_rows"), rows > 0);
-        }
-    }
-
-    /// The gradient is the ramp: 0 at the left texel, 255 at the right, the
-    /// alpha running down.
-    #[test]
-    fn the_gradient_holds_the_ramp() {
-        let OwnedTexture::Raw { bytes, .. } = GradientSource.load().unwrap() else { panic!("raw") };
-        assert_eq!((bytes[0], bytes[15 * 4], bytes[15 * 16 * 4 + 3]), (0, 255, 255));
-        assert_eq!(bytes[5 * 4 + 1], 64);
-    }
-
-    /// Every full-screen role the level frame draws translates from the
-    /// user's kit, re-binds, and validates with its vertex stage in naga.
-    #[test]
-    fn kit_screen_roles_bind_and_validate() {
-        let Some(root) = blam_tags::test_kits::game_kit_tags(blam_tags::game::GameId::Halo2).and_then(|tags| tags.parent().map(std::path::Path::to_path_buf)).filter(|root| root.join("halo2_tag_test.exe").is_file()) else {
-            eprintln!("kit_screen_roles_bind_and_validate: kit skipped (no Halo 2 kit executables)");
-            return;
-        };
-        let library = blam_shade::dxbc::scan::cached(&root);
-        let mut failures = Vec::new();
-        for role in crate::render::views::render_player_view_halo2::SCREEN_ROLES {
-            match screen_stage(&library, role) {
-                Ok(stage) => {
-                    let StageSource::Wgsl(text) = &stage.fragment.source else { unreachable!() };
-                    let checked = naga::front::wgsl::parse_str(text).map_err(|error| error.emit_to_string(text)).and_then(|module| {
-                        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-                            .validate(&module)
-                            .map(|_| ())
-                            .map_err(|error| format!("{error:?}"))
-                    });
-                    match checked {
-                        Ok(()) => eprintln!("NOTE {}: {} textures, {} rows", role.name(), stage.texture_slots.len(), stage.rows),
-                        Err(why) => failures.push(format!("{}: {why}", role.name())),
-                    }
-                }
-                Err(why) => failures.push(why),
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-}
-
-/// Alpha to 0 before the bloom layers.
+/// Alpha to 0: before the bloom layer, and before water without a shore.
 pub const ALPHA_CLEAR: EntryName = EntryName("h2 object alpha clear");
 /// Alpha to 1 after a masked gel light.
 pub const ALPHA_FILL: EntryName = EntryName("h2 object alpha fill");
 
-/// The screen quad's vertex (`screen::screen_quad_layout`: the corner in {0,1}²
-/// at location 0), through the translated link, as the water's alpha clear.
-const FILL_VERTEX: &str = "#version 410 core\nuniform vec4 c[208];\nin vec4 a_POSITION0;\nvoid main() {\n    gl_Position = vec4(a_POSITION0.xy * 2.0 - 1.0, 0.0, 1.0);\n}\n";
-
-/// The fill's colour, of which only alpha is written.
-fn fill_pixel(alpha: f32) -> String {
-    format!("#version 330\nout vec4 out_color;\nvec4 pixel_main() {{\n    return vec4(1.0, 1.0, 1.0, {alpha:?});\n}}\nvoid main() {{ out_color = pixel_main(); }}\n")
-}
-
-/// One alpha-only clear of the picture as the screen quad (see the module
-/// doc).
+/// Writes one value into the picture's alpha and leaves its color, over a
+/// [`BlobQuad`].
 pub struct H2AlphaFill {
+    revision: u64,
     entry: EntryName,
-    stages: H2Stages,
+    pass: PassRef,
 }
 
 impl H2AlphaFill {
     /// The fill to `alpha` drawn for `entry`.
     pub fn new(entry: EntryName, alpha: f32) -> Result<Self, String> {
-        Ok(Self { entry, stages: link_translated(FILL_VERTEX, &fill_pixel(alpha)).map(H2Stages::from)? })
+        let vertex = ShaderStage::wgsl("halo 2 alpha fill vertex", FILL_VERTEX, "vs_fill");
+        let fragment = ShaderStage::wgsl("halo 2 alpha fill", fill_pixel(alpha), "fs_fill");
+        let pass = Pass {
+            vertex,
+            fragment: Some(fragment),
+            layout: screen_quad_layout().id(),
+            interface: None,
+            state: Self::state(),
+            rows: PassRows { family: ConstantFamily::Plain, object: ObjectRows::None },
+        };
+        Ok(Self { revision: next_revision(), entry, pass: Arc::new(pass) })
     }
 
-    /// Alpha only, unblended, depth always and unwritten, no cull.
+    /// Alpha only, not blended, no depth, nothing culled.
     pub fn state() -> PassState {
-        PassState {
-            depth_write: false,
-            depth_compare: CompareKey::new(wgpu::CompareFunction::Always),
-            cull: CullKey::NONE,
-            write_mask: [wgpu::ColorWrites::ALPHA.bits() as u8, 0, 0, 0],
-            ..PassState::default()
-        }
+        PassState { write_mask: [wgpu::ColorWrites::ALPHA.bits() as u8, 0, 0, 0], ..screen_state(BlendKey::NONE, wgpu::CompareFunction::Always) }
     }
+}
+
+const FILL_VERTEX: &str = r"@vertex
+fn vs_fill(@location(0) corner: vec2<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(corner * 2.0 - vec2<f32>(1.0), 0.0, 1.0);
+}
+";
+
+fn fill_pixel(alpha: f32) -> String {
+    format!("@fragment\nfn fs_fill() -> @location(0) vec4<f32> {{\n    return vec4<f32>(1.0, 1.0, 1.0, {alpha:?});\n}}\n")
 }
 
 impl MaterialPasses for H2AlphaFill {
-    fn pass(&self, entry: EntryName, vertex: VertexKind) -> Option<PassRef> {
-        let _ = vertex;
-        (entry == self.entry).then(|| PassRef {
-            vertex: self.stages.vertex.id(),
-            fragment: Some(self.stages.fragment.id()),
-            layout: screen_quad_layout().id(),
-            interface: Some(self.stages.interface.clone()),
-            state: Self::state(),
-        })
+    fn revision(&self) -> u64 {
+        self.revision
     }
 
-    fn textures(&self, entry: EntryName) -> Vec<MaterialTexture> {
-        let _ = entry;
-        Vec::new()
+    fn pass(&self, entry: EntryName, _vertex: VertexKind) -> Option<PassRef> {
+        (entry == self.entry).then(|| Arc::clone(&self.pass))
     }
 
-    fn uniforms(&self, entry: EntryName) -> Vec<u8> {
-        if entry != self.entry {
-            return Vec::new();
-        }
-        let size = self.stages.interface.block.as_ref().map_or(0, |block| block.size as usize);
-        vec![0u8; size.saturating_sub(HEADER_BYTES)]
+    fn facts(&self, _entry: EntryName) -> EntryFacts {
+        EntryFacts { sharing: Sharing::Stage, animates: false, variant: ViewVariant::default(), copies_frame: None, instanced: false }
     }
 
-    fn stage(&self, id: ShaderId) -> Option<ShaderStage> {
-        [&self.stages.vertex, &self.stages.fragment].into_iter().find(|stage| stage.id() == id).cloned()
+    fn bind(&self, _entry: EntryName, _draw: &DrawContext<'_>, _out: &mut BindingWriter<'_>) {}
+
+    fn images(&self, _visit: &mut dyn FnMut(&MaterialTexture, TextureKind)) {}
+
+    fn passes(&self, visit: &mut dyn FnMut(EntryName, VertexKind, &PassRef)) {
+        visit(self.entry, VertexKind::World, &self.pass);
     }
 }
 
-/// The bloom's passes in stage order: each entry, its role, the target it
-/// draws into and the one it samples (`level_frame::h2_level_frame`'s, and
-/// `H2LevelScreens::new`'s sources).
-pub const BLOOM_PASSES: [(EntryName, Role, TargetRef, TargetRef); 8] = [
-    (entries::BLOOM_THRESHOLD, Role::BloomThreshold, BLOOM_DOWNSAMPLED, RESOLVED_TARGET),
-    (entries::BLOOM_COPY[0], Role::ScreenCopy, BLOOM_DOWNSAMPLED2, BLOOM_DOWNSAMPLED),
-    (entries::BLOOM_COPY[1], Role::ScreenCopy, BLOOM_PRIMARY, BLOOM_DOWNSAMPLED2),
-    (entries::BLOOM_BLUR[0], Role::BloomBlur4, BLOOM_SECONDARY, BLOOM_PRIMARY),
-    (entries::BLOOM_BLUR[1], Role::BloomBlur4, BLOOM_PRIMARY, BLOOM_SECONDARY),
-    (entries::BLOOM_BLUR[2], Role::BloomBlur4, BLOOM_SECONDARY, BLOOM_PRIMARY),
-    (entries::BLOOM_BLUR[3], Role::BloomBlur4, BLOOM_PRIMARY, BLOOM_SECONDARY),
-    (entries::BLOOM_COMPOSITE, Role::BloomComposite, TargetRef::Ldr, BLOOM_PRIMARY),
+// ---------------------------------------------------------------------------
+// Depth as a color
+
+const DEPTH_DIGITS: EntryName = EntryName("h2 depth digits");
+
+/// The distances along the camera's axis that the depth buffer holds as 1 and
+/// as 0: the view's near and far plane.
+pub(super) fn view_planes(view: &View) -> [f32; 2] {
+    let [a, b, c, d] = view.depth_to_distance();
+    [(a + b) / (c + d), a / c]
+}
+
+/// The picture of [`depth_digits_stage`] as the kit's shaders read it.
+pub(super) fn depth_digits() -> MaterialTexture {
+    MaterialTexture::frame(TargetRef::Frame(TargetId::DepthAsColor), SamplerState::point_clamp())
+}
+
+pub(super) fn depth_digits_target() -> TargetDesc {
+    TargetDesc::full(TargetId::DepthAsColor, TARGET_FORMAT)
+}
+
+/// The pass of [`depth_digits_stage`]: the distance over far less near
+/// (`0x801EE5`) as three digits, `r = floor(256 d) / 256`,
+/// `g = fract(floor(65536 d) / 256)`, `b = fract(floor(16777216 d) / 256)`.
+pub(super) fn depth_digits_pass() -> Result<Arc<ShaderPass>, String> {
+    let vertex = ShaderStage::wgsl("halo 2 depth digits vertex", format!("{DRAW_WGSL}{FILL_VERTEX}"), "vs_fill");
+    let fragment = ShaderStage::wgsl("halo 2 depth digits", format!("{DRAW_WGSL}{DIGITS_WGSL}"), "fs_digits");
+    ShaderPass::wgsl(vertex, Some(fragment), &[TextureKind::D2])
+        .entry(DEPTH_DIGITS)
+        .layout(screen_quad_layout().id())
+        .state(screen_state(BlendKey::NONE, wgpu::CompareFunction::Always))
+        .texture("scene_depth", MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp()))
+        .draw_values(
+            &["planes", "range"],
+            Arc::new(|draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>| {
+                let [near, far] = view_planes(draw.view);
+                slots.set(0, UniformValue::Vec4(draw.view.depth_to_distance()));
+                slots.set(1, UniformValue::Float((far - near).max(1e-4)));
+            }),
+        )
+        .build()
+}
+
+/// `Digits`: `planes` at byte 0, `range` at 16; 32 bytes.
+const DIGITS_WGSL: &str = r"
+struct Digits {
+    // View::depth_to_distance.
+    planes: vec4<f32>,
+    range: f32,
+}
+@group(3) @binding(3) var<uniform> digits: Digits;
+@group(1) @binding(0) var scene_depth: texture_depth_2d;
+
+@fragment
+fn fs_digits(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let depth = textureLoad(scene_depth, vec2<i32>(frag.xy), 0);
+    if (depth <= 0.0) {
+        return vec4<f32>(1.0);
+    }
+    let k = digits.planes;
+    let d = (k.x + k.y * depth) / (k.z + k.w * depth) / digits.range;
+    let r = floor(d * 256.0) / 256.0;
+    let g = fract(floor(d * 65536.0) / 256.0);
+    let b = fract(floor(d * 16777216.0) / 256.0);
+    return vec4<f32>(r, g, b, 1.0);
+}
+";
+
+/// The depth as three digits of a color. Push it into
+/// [`Halo2Slot::ObjectLightmap`], behind layers 1, 3 and 5. `quad` holds
+/// [`depth_digits_pass`].
+pub(super) fn depth_digits_stage(quad: &BlobQuad, view: &View) -> StageDesc {
+    let target = into_color(TargetRef::Frame(TargetId::DepthAsColor));
+    StageDesc { content: Content::Overwrite, ..quad.stage(StageId::DepthAsColor, DEPTH_DIGITS, view, target, &[TargetRef::Depth]) }
+}
+
+// ---------------------------------------------------------------------------
+// The gradient of the fog
+
+/// `rasterizer\gradients.bitmap`'s ramp: `255 (1 - cos(pi i / 15)) / 2`.
+const GRADIENT_RAMP: [u8; 16] = [0, 3, 11, 24, 42, 64, 88, 114, 141, 167, 191, 213, 231, 244, 252, 255];
+
+/// `GLOBAL gradient separate`, the first picture of that bitmap: the ramp of u
+/// in its color, of v in its alpha. Linear and clamped.
+pub(super) fn gradient_texture(textures: &TextureTable) -> MaterialTexture {
+    static GRADIENT: LazyLock<Arc<MadeImage>> = LazyLock::new(|| Arc::new(MadeImage::flat(16, 16, ImageTexels::Linear, gradient())));
+    textures.made(&GRADIENT, SamplerState::LINEAR_CLAMP)
+}
+
+fn gradient() -> Vec<u8> {
+    GRADIENT_RAMP.iter().flat_map(|&v| GRADIENT_RAMP.iter().flat_map(move |&u| [u, u, u, v])).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Bloom
+
+/// The format of Halo 2's surfaces.
+pub(super) const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+const BLOOM_THRESHOLD: EntryName = EntryName("h2 bloom threshold");
+const BLOOM_COPIES: [EntryName; 2] = [EntryName("h2 bloom copy 1"), EntryName("h2 bloom copy 2")];
+const BLOOM_BLURS: [EntryName; 4] =
+    [EntryName("h2 bloom blur 1"), EntryName("h2 bloom blur 2"), EntryName("h2 bloom blur 3"), EntryName("h2 bloom blur 4")];
+const BLOOM_COMPOSITE: EntryName = EntryName("h2 bloom composite");
+const BLOOM_SOURCES: [(EntryName, DrawableTags); 2] = [
+    (SELFIBLOOMINATION, DrawableTags::STRUCTURE.union(DrawableTags::INSTANCE).union(DrawableTags::OBJECT).union(DrawableTags::DECORATOR)),
+    (HOLOGRAM_BLOOM, DrawableTags::OBJECT),
 ];
 
-/// The composite's `dst + src·(1 − dst)` (`SRCBLEND = INVDESTCOLOR`,
-/// `DESTBLEND = ONE`), colour only.
-fn composite_state() -> PassState {
-    let component = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::OneMinusDst, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
-    let blend = BlendKey::new(Some(wgpu::BlendState { color: component, alpha: component }));
-    PassState { write_mask: [wgpu::ColorWrites::COLOR.bits() as u8, 0, 0, 0], ..screen_state(blend, wgpu::CompareFunction::Always) }
+/// Lines of the surfaces: the threshold's, the first copy's, and the two the
+/// blurs go between.
+const LINES: [u32; 3] = [480, 240, 120];
+
+/// What a pass of the chain does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BloomStep {
+    Threshold,
+    Copy,
+    /// With its number: each blur reaches farther than the one before.
+    Blur(i32),
+    Composite,
 }
 
-/// The kit's DXBC library beside `source`'s tags folder, when the kit has
-/// `halo2_tag_test.exe` (as `halo2_compose` finds it).
-pub fn kit_library(source: &TagSource) -> Option<Arc<Library>> {
-    let root = source.loose_root()?.parent()?;
-    root.join("halo2_tag_test.exe").is_file().then(|| blam_shade::dxbc::scan::cached(root))
+/// A pass of the chain: the surface it samples and the one it draws into.
+struct BloomPass {
+    id: StageId,
+    entry: EntryName,
+    step: BloomStep,
+    from: TargetRef,
+    to: TargetRef,
 }
 
-/// The object's bloom chain (see the module doc): one material per pass of
-/// [`BLOOM_PASSES`], in that order.
-pub struct H2ObjectBloom {
-    pub materials: Vec<Arc<H2ScreenMaterial>>,
-}
-
-impl H2ObjectBloom {
-    /// Every pass from `library`, or why one could not be made (the chain is
-    /// all or nothing).
-    pub fn new(library: &Library) -> Result<Self, String> {
-        let mut materials = Vec::with_capacity(BLOOM_PASSES.len());
-        for (entry, role, _, source) in BLOOM_PASSES {
-            let stage = screen_stage(library, role)?;
-            let state = if role == Role::BloomComposite { composite_state() } else { screen_state(BlendKey::NONE, wgpu::CompareFunction::Always) };
-            let textures = stage.texture_slots.iter().map(|_| MaterialTexture::frame(source, LINEAR_CLAMP)).collect();
-            materials.push(Arc::new(H2ScreenMaterial::new(stage, entry, state, textures, None)?));
-        }
-        Ok(Self { materials })
-    }
-
-    /// Every pass's values for a `scene`-sized frame (`H2LevelScreens::update`'s
-    /// bloom part), with `F` = `selfibloomination`.
-    pub fn update(&self, scene: [u32; 2], selfibloomination: bool) -> Result<(), String> {
-        let bloom = H2Bloom { selfibloomination, ..H2Bloom::default() };
-        let kernels = blur_kernels(bloom_size(scene, 120));
-        let screen = ScreenVertex::default();
-        let mut blur = 0;
-        for material in &self.materials {
-            match material.role() {
-                Role::BloomThreshold => {
-                    let (constants, offset) = bloom.threshold_constants(scene);
-                    material.set(&[("constants", &constants), ("tex_size", &offset)], &bloom_vertex(Role::BloomThreshold, scene))?;
-                }
-                Role::BloomBlur4 => {
-                    let kernel = kernels[blur.min(kernels.len() - 1)].as_flattened().to_vec();
-                    material.set(&[("filter_kernel", &kernel)], &screen)?;
-                    blur += 1;
-                }
-                Role::BloomComposite => {
-                    let (brightness, flag) = bloom.composite_constants();
-                    material.set(&[("brightness", &brightness), ("bloom_alpha_flag", &[flag])], &bloom_vertex(Role::BloomComposite, scene))?;
-                }
-                _ => material.set(&[], &screen)?,
-            }
-        }
-        Ok(())
-    }
-}
-
-/// The bloom's targets for a `scene`-sized frame, at the level frame's
-/// places 3 to 7 (resolved, then the four bloom targets), which the chain's
-/// materials sample.
-pub fn bloom_targets(scene: [u32; 2]) -> [TargetDesc; 5] {
-    let target = |name, size| TargetDesc { name, format: H2_TARGET_FORMAT, size };
+/// The chain in drawing order.
+fn bloom_passes() -> [BloomPass; 8] {
+    let [full, half, small, scratch] =
+        [TargetId::BloomFull, TargetId::BloomHalf, TargetId::BloomSmall, TargetId::BloomSmallScratch].map(TargetRef::Frame);
+    let pass = |id, entry, step, from, to| BloomPass { id, entry, step, from, to };
     [
-        target("resolved", None),
-        target("bloom downsampled", Some(bloom_size(scene, 480))),
-        target("bloom downsampled2", Some(bloom_size(scene, 240))),
-        target("bloom primary", Some(bloom_size(scene, 120))),
-        target("bloom secondary", Some(bloom_size(scene, 120))),
+        pass(StageId::BloomThreshold, BLOOM_THRESHOLD, BloomStep::Threshold, TargetRef::Ldr, full),
+        pass(StageId::BloomDown, BLOOM_COPIES[0], BloomStep::Copy, full, half),
+        pass(StageId::BloomDown, BLOOM_COPIES[1], BloomStep::Copy, half, small),
+        pass(StageId::BloomBlurAcross, BLOOM_BLURS[0], BloomStep::Blur(0), small, scratch),
+        pass(StageId::BloomBlurDown, BLOOM_BLURS[1], BloomStep::Blur(1), scratch, small),
+        pass(StageId::BloomBlurAcross, BLOOM_BLURS[2], BloomStep::Blur(2), small, scratch),
+        pass(StageId::BloomBlurDown, BLOOM_BLURS[3], BloomStep::Blur(3), scratch, small),
+        pass(StageId::BloomAdd, BLOOM_COMPOSITE, BloomStep::Composite, small, TargetRef::Ldr),
     ]
 }
 
-/// One screen-quad stage: `entry` drawn into `color`, no depth, from the
-/// quad's own visible set (`screen` the quad's instance).
-pub fn screen_pass(name: &'static str, entry: EntryName, color: TargetRef, view: &View, screen: u32) -> StageDesc {
-    StageDesc {
-        name,
-        kind: StageKind::Draw,
-        targets: TargetSet { color: vec![color], depth: None, inputs: Vec::new() },
-        select: Select { tags: H2_SCREEN, pass: PassFilter::All },
-        entry,
-        order: DrawOrder::StateSorted,
-        view: Some(Arc::new(StageView { view: *view, visible: Some(VisibleSet { instances: vec![(screen, 1.0)], objects: Vec::new() }), viewport: None })),
-        ..StageDesc::default()
+/// A bloom surface of `lines` lines, as wide for its height as the picture
+/// (`rasterizer_targets_allocate`, M `0x9464F0`), the width cut to a whole
+/// number.
+fn bloom_size([width, height]: [u32; 2], lines: u32) -> [u32; 2] {
+    let width = u64::from(lines) * u64::from(width) / u64::from(height.max(1));
+    [(width as u32).max(1), lines]
+}
+
+/// The threshold's `constants`, `(F, 0, 0.125, threshold)`, and `tex_size`, how
+/// far its taps stand apart: a quarter of the texels of a picture of this
+/// `size` that one texel of the smallest surface covers.
+fn threshold_constants(bloom: &H2Bloom, size: [u32; 2]) -> ([f32; 4], [f32; 2]) {
+    let small = bloom_size(size, LINES[2]);
+    let offset = |side: u32, small: u32| (side / small.max(1)) as f32 * 0.25 / side.max(1) as f32;
+    ([bloom.intensity[1], 0.0, 0.125, bloom.threshold], [offset(size[0], small[0]), offset(size[1], small[1])])
+}
+
+/// The composite's `brightness` and `bloom_alpha_flag`.
+fn composite_constants(bloom: &H2Bloom) -> ([f32; 4], [f32; 1]) {
+    let [brightness, mask] = bloom.intensity;
+    let [r, g, b] = bloom.tint.map(|tint| tint * brightness);
+    ([r, g, b, 1.0], [mask])
+}
+
+/// Four taps of blur `pass` on a surface of this `size`
+/// (`rasterizer_blur_target`, M `0x938F30`, mode 1): `(x, y, color weight, alpha
+/// weight)`, half a texel out and a quarter farther with each pass. The color is
+/// the mean of the taps, the alpha 1.4 times it.
+fn blur_kernel([width, height]: [u32; 2], pass: i32) -> [[f32; 4]; 4] {
+    let scale = 0.5 * 1.25f32.powi(pass);
+    let (dx, dy) = (scale / width.max(1) as f32, scale / height.max(1) as f32);
+    [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]].map(|[x, y]: [f32; 2]| [x * dx, y * dy, 0.25, 0.7])
+}
+
+/// The threshold and the composite are drawn by
+/// `rasterizer_fullscreen_pass_to_target` (M `0x944F70`) with the picture's
+/// bounds, whatever the size of their target, and read half a texel of the
+/// picture beside the corner. The copies (M `0x90C150`) and the blurs (M
+/// `0x945140`) read at the corner itself.
+fn beside_the_corner(size: [u32; 2]) -> ScreenVertex {
+    let mut vertex = ScreenVertex::default();
+    vertex.coords[0] = ScreenCoord::half_texel_turned(size);
+    vertex
+}
+
+fn bloom_of(draw: &DrawContext<'_>) -> H2Bloom {
+    draw.frame.game.halo2().map(|view| view.bloom).unwrap_or_default()
+}
+
+impl BloomStep {
+    fn role(self) -> Role {
+        match self {
+            Self::Threshold => Role::BloomThreshold,
+            Self::Copy => Role::ScreenCopy,
+            Self::Blur(_) => Role::BloomBlur4,
+            Self::Composite => Role::BloomComposite,
+        }
+    }
+
+    fn state(self) -> PassState {
+        match self {
+            Self::Threshold | Self::Copy | Self::Blur(_) => screen_state(BlendKey::NONE, wgpu::CompareFunction::Always),
+            Self::Composite => composite_state(),
+        }
+    }
+
+    fn constants(self) -> &'static [&'static str] {
+        match self {
+            Self::Threshold => &["constants", "tex_size"],
+            Self::Copy => &[],
+            Self::Blur(_) => &["filter_kernel"],
+            Self::Composite => &["brightness", "bloom_alpha_flag"],
+        }
+    }
+
+    /// The constants in the order of [`Self::constants`], and the vertex side.
+    fn values(self) -> BlobValues {
+        match self {
+            Self::Threshold => Arc::new(|draw: &DrawContext<'_>, out: &mut BlobRows<'_>| {
+                let (constants, taps) = threshold_constants(&bloom_of(draw), draw.view.size);
+                out.constant(0, &constants);
+                out.constant(1, &taps);
+                out.screen(&beside_the_corner(draw.view.size));
+            }),
+            Self::Copy => Arc::new(|_: &DrawContext<'_>, out: &mut BlobRows<'_>| out.screen(&ScreenVertex::default())),
+            Self::Blur(pass) => Arc::new(move |draw: &DrawContext<'_>, out: &mut BlobRows<'_>| {
+                out.constant(0, blur_kernel(bloom_size(draw.view.size, LINES[2]), pass).as_flattened());
+                out.screen(&ScreenVertex::default());
+            }),
+            Self::Composite => Arc::new(|draw: &DrawContext<'_>, out: &mut BlobRows<'_>| {
+                let (brightness, mask) = composite_constants(&bloom_of(draw));
+                out.constant(0, &brightness);
+                out.constant(1, &mask);
+                out.screen(&beside_the_corner(draw.view.size));
+            }),
+        }
     }
 }
 
-/// Whether `name` is one of the passes that build the bloom the chain's
-/// composite adds (every [`BLOOM_PASSES`] pass but the composite): what a
-/// snapshot builds once and holds (`effects::held_bloom`).
-pub fn is_bloom_build_stage(name: &str) -> bool {
-    BLOOM_PASSES[..BLOOM_PASSES.len() - 1].iter().any(|(entry, ..)| entry.0 == name)
+/// `target + source (1 - target)` into the color; the picture's alpha stays.
+fn composite_state() -> PassState {
+    let component =
+        wgpu::BlendComponent { src_factor: wgpu::BlendFactor::OneMinusDst, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+    let blend = BlendKey::new(Some(wgpu::BlendState { color: component, alpha: component }));
+    PassState { write_mask: [wgpu::ColorWrites::COLOR.bits() as u8; 4], ..screen_state(blend, wgpu::CompareFunction::Always) }
 }
 
-/// The chain's stages after the bloom layers: the resolve, then
-/// [`BLOOM_PASSES`] each into its target.
-pub fn bloom_chain_stages(view: &View, screen: u32) -> Vec<StageDesc> {
-    let mut stages = vec![StageDesc { name: "resolve", kind: StageKind::Copy { from: TargetRef::Ldr.index(), to: RESOLVED_TARGET.index() }, ..StageDesc::default() }];
-    stages.extend(BLOOM_PASSES.iter().map(|(entry, _, color, _)| screen_pass(entry.0, *entry, *color, view, screen)));
-    stages
+/// Halo 2's bloom of a level or a lone object, with the layer that feeds it.
+///
+/// [`H2Bloom`] of the view: `threshold`, `intensity` = the composite's
+/// brightness and 1 while something of layer 17 is in view, `tint` =
+/// white, `passes` = the blurs.
+pub struct Halo2Bloom {
+    quad: BlobQuad,
+    assembly: Option<Arc<LevelAssembly>>,
+}
+
+impl Halo2Bloom {
+    /// `None`: the kit does not have every shader of the chain.
+    pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
+        let Some(library) = H2BlobMaterial::library(cx) else { return Ok(None) };
+        match Self::materials(&library) {
+            Ok(passes) => Ok(Some(Self {
+                quad: BlobQuad::new(sink, Layer::Post, passes),
+                assembly: cx.level.map(|level| Arc::clone(&level.assembly)),
+            })),
+            Err(why) => {
+                cx.note(format!("Halo 2's bloom is left out: {why}"));
+                Ok(None)
+            }
+        }
+    }
+
+    fn materials(library: &Library) -> Result<Vec<Arc<dyn MaterialPasses>>, String> {
+        let mut passes: Vec<Arc<dyn MaterialPasses>> = vec![Arc::new(H2AlphaFill::new(ALPHA_CLEAR, 0.0)?)];
+        for BloomPass { entry, step, from, .. } in bloom_passes() {
+            let recipe = BlobRecipe {
+                entry,
+                vertex: BlobVertex::Screen,
+                state: step.state(),
+                blend_constant: None,
+                texture: &|_| MaterialTexture::frame(from, SamplerState::LINEAR_CLAMP),
+                constants: step.constants(),
+                values: step.values(),
+            };
+            passes.push(H2BlobMaterial::new(library, step.role(), recipe)?);
+        }
+        Ok(passes)
+    }
+
+    /// The bloom layer goes behind the late patchy fog and before the flares
+    /// (`0x801E60`): this feature is the last of the frame.
+    fn layer_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
+        let clear = self.quad.stage(StageId::BloomSource, ALPHA_CLEAR, &cx.input.view, into_color(TargetRef::Ldr), &[]);
+        out.push(Halo2Slot::PatchyFog, clear);
+        for (entry, tags) in BLOOM_SOURCES {
+            let layer = DrawStage {
+                select: Select { tags, pass: PassFilter::All },
+                entry,
+                order: DrawOrder::BackToFront,
+                ..DrawStage::default()
+            };
+            out.push(Halo2Slot::PatchyFog, StageDesc { targets: into_picture(), ..StageDesc::draw(StageId::BloomSource, layer) });
+        }
+    }
+
+    fn chain_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
+        for BloomPass { id, entry, from, to, .. } in bloom_passes() {
+            let content = if to == TargetRef::Ldr { Content::Keep } else { Content::Overwrite };
+            out.push(Halo2Slot::Bloom, StageDesc { content, ..self.quad.stage(id, entry, &cx.input.view, into_color(to), &[from]) });
+        }
+    }
+}
+
+/// The page of a lone object has a switch for it.
+fn wanted(studio: Option<&StudioInput>) -> bool {
+    studio.is_none_or(|studio| studio.switches.bloom)
+}
+
+impl FrameFeature<Halo2Game> for Halo2Bloom {
+    fn view(&self, cx: &ViewContext<'_>, _state: &mut Halo2ViewState, out: &mut Halo2View) {
+        // The fog's own record, or the same worked out again while fog is hidden.
+        let own = if out.fog.render.is_none() { self.assembly.as_deref().and_then(|assembly| view_fog(cx, assembly)) } else { None };
+        let fog = out.fog.render.as_deref().or(own.as_ref());
+        let (threshold, brightness) = bloom_parameters(&fog.map(|fog| fog.bloom).unwrap_or_default());
+        let mask = cx.visible.is_some_and(|visible| {
+            BLOOM_SOURCES.into_iter().any(|(entry, tags)| in_view(cx.world, &visible.set, entry, tags))
+        });
+        out.bloom = H2Bloom { threshold, intensity: [brightness, f32::from(u8::from(mask))], tint: [1.0; 3], passes: BLOOM_BLURS.len() as u8 };
+    }
+
+    fn targets(&self, cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
+        let sized = |id, lines| TargetDesc::sized(id, TARGET_FORMAT, bloom_size(cx.input.view.size, lines));
+        out.extend([
+            sized(TargetId::BloomFull, LINES[0]),
+            sized(TargetId::BloomHalf, LINES[1]),
+            sized(TargetId::BloomSmall, LINES[2]),
+            sized(TargetId::BloomSmallScratch, LINES[2]),
+        ]);
+    }
+
+    fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
+        if !wanted(cx.input.studio.as_deref()) {
+            return;
+        }
+        if cx.game.halo2().is_some_and(|view| view.bloom.intensity[1] > 0.0) {
+            self.layer_stages(cx, out);
+        }
+        self.chain_stages(cx, out);
+    }
+
+    fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo2Game>) {
+        self.layer_stages(cx, out);
+        self.chain_stages(cx, out);
+    }
+}
+
+impl LayerOutput for Halo2Bloom {
+    fn rebase(&mut self, at: SceneBase) {
+        self.quad.rebase(at);
+    }
 }
 
 #[cfg(test)]
-mod object_bloom_tests {
+mod tests {
     use super::*;
+    use blam_shade::stage::StageSource;
+    use blam_sim::render::render_view::{look_along, reversed_projection};
+    use blam_tags::game::GameId;
 
-    /// The fills link through the translated path and validate in naga,
-    /// write alpha alone with no depth test; each answers only its entry.
-    /// The control: the other entry has no pass.
+    fn validate(stage: &ShaderStage) {
+        let StageSource::Wgsl(text) = stage.source() else { panic!("{}: WGSL", stage.label()) };
+        let module = naga::front::wgsl::parse_str(text).unwrap_or_else(|error| panic!("{}\n{text}", error.emit_to_string(text)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{}: {error:?}", stage.label()));
+    }
+
+    /// Three rows a coordinate, the depth last. The turned half texel moves u
+    /// as the game's does and v the other way.
+    #[test]
+    fn the_vertex_side_is_affine_in_the_corner() {
+        let mut vertex = ScreenVertex { depth: 0.25, ..ScreenVertex::default() };
+        vertex.coords[1] = ScreenCoord::constant([2.0, 0.0, -0.5]);
+        vertex.coords[2] = ScreenCoord::half_texel([100, 50]);
+        vertex.coords[3] = ScreenCoord::half_texel_turned([100, 50]);
+        let rows = vertex.rows();
+        assert_eq!(rows[..3], [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0; 4]]);
+        assert_eq!(rows[3..6], [[0.0; 4], [0.0; 4], [2.0, 0.0, -0.5, 0.0]]);
+        assert_eq!((rows[8], rows[11]), ([0.005, 0.01, 0.0, 0.0], [0.005, -0.01, 0.0, 0.0]));
+        assert_eq!((rows.len() * 16, rows[24][0]), (ScreenVertex::BYTES, 0.25));
+    }
+
+    #[test]
+    fn our_own_stages_validate() {
+        for rows in [0, 3] {
+            let stage = screen_vertex_stage(rows);
+            validate(&stage);
+            let text = stage.source().text();
+            assert!(text.contains("@location(3) tc0") && text.contains("@location(10) tc7"));
+            assert_eq!(text.contains("pixel_rows"), rows > 0);
+        }
+        validate(&ShaderStage::wgsl("digits", format!("{DRAW_WGSL}{DIGITS_WGSL}"), "fs_digits"));
+        validate(&ShaderStage::wgsl("quad", format!("{DRAW_WGSL}{FILL_VERTEX}"), "vs_fill"));
+        assert!(depth_digits_pass().is_ok());
+    }
+
+    /// Alpha alone and no depth test; each answers only its own entry.
     #[test]
     fn alpha_fills_write_alpha_only() {
-        use crate::rasterizer::rasterizer_shader_definitions::StageSource;
-        for (entry, alpha) in [(ALPHA_CLEAR, 0.0), (ALPHA_FILL, 1.0)] {
-            let fill = H2AlphaFill::new(entry, alpha).unwrap_or_else(|why| panic!("{why}"));
-            for (stage, kind) in [(&fill.stages.vertex, blam_shade::hlsl::emit::Stage::Vertex), (&fill.stages.fragment, blam_shade::hlsl::emit::Stage::Pixel)] {
-                let StageSource::Glsl { source, .. } = &stage.source else { panic!("GLSL") };
-                blam_shade::hlsl::naga_check::naga_check(source, kind).unwrap_or_else(|why| panic!("{kind:?}: {why}"));
-            }
-            let StageSource::Glsl { source, .. } = &fill.stages.fragment.source else { panic!("GLSL") };
-            assert!(source.contains(&format!("{alpha:?})")), "{source}");
+        for (entry, other, alpha) in [(ALPHA_CLEAR, ALPHA_FILL, 0.0), (ALPHA_FILL, ALPHA_CLEAR, 1.0)] {
+            let fill = H2AlphaFill::new(entry, alpha).expect("our own text");
             let pass = fill.pass(entry, VertexKind::World).expect("its own entry");
-            assert_eq!(pass.state.write_mask[0], wgpu::ColorWrites::ALPHA.bits() as u8);
+            validate(&pass.vertex);
+            let fragment = pass.fragment.as_ref().expect("a fragment stage");
+            validate(fragment);
+            assert!(fragment.source().text().contains(&format!("{alpha:?})")));
+            assert_eq!(pass.state.write_mask, [wgpu::ColorWrites::ALPHA.bits() as u8, 0, 0, 0]);
             assert_eq!(pass.state.depth_compare.function(), wgpu::CompareFunction::Always);
-            let other = if entry == ALPHA_CLEAR { ALPHA_FILL } else { ALPHA_CLEAR };
             assert!(fill.pass(other, VertexKind::World).is_none());
         }
     }
 
-    /// The held bloom's chain is the passes that build the bloom, the last
-    /// of them writing what the composite reads; the composite and the
-    /// resolve are not in it (the control).
+    /// A constant's elements stand on rows of their own, and nothing is written
+    /// past what it holds.
     #[test]
-    fn the_bloom_build_is_every_pass_but_the_composite() {
-        let stages = bloom_chain_stages(&View { size: [64, 64], ..View::default() }, 1);
-        let built: Vec<&StageDesc> = stages.iter().filter(|stage| is_bloom_build_stage(stage.name)).collect();
-        assert_eq!(built.len(), BLOOM_PASSES.len() - 1);
-        assert_eq!(built.last().map(|stage| stage.targets.color.clone()), Some(vec![BLOOM_PASSES.last().unwrap().3]), "what the composite reads");
-        assert!(!is_bloom_build_stage(BLOOM_PASSES.last().unwrap().0.0), "the composite");
-        assert!(!is_bloom_build_stage("resolve"));
+    fn constants_take_the_places_of_the_shader() {
+        let constants = [ConstantPlace { offset: 16, columns: 3, floats: 6 }, ConstantPlace { offset: 4, columns: 1, floats: 1 }];
+        let (mut pixel, mut vertex) = ([0u8; 48], [0u8; 32]);
+        let mut rows = BlobRows { constants: &constants, pixel: &mut pixel, vertex: &mut vertex };
+        rows.constant(0, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        rows.constant(1, &[9.0, 8.0]);
+        rows.constant(2, &[5.0]);
+        rows.vertex(1, &[[1.0, 2.0, 3.0, 4.0]]);
+        let floats = |bytes: &[u8]| bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<_>>();
+        assert_eq!(floats(&pixel), [0.0, 9.0, 0.0, 0.0, 1.0, 2.0, 3.0, 0.0, 4.0, 5.0, 6.0, 0.0]);
+        assert_eq!(floats(&vertex), [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0]);
     }
 
-    /// The chain draws each pass into the target the level frame does, never
-    /// sampling what it draws into; the composite last, onto the picture,
-    /// writing colour only; the targets at the level's places with the
-    /// level's sizes. The control: the composite's state is not the plain
-    /// screen state.
     #[test]
-    fn the_chain_follows_the_level_frames() {
-        assert!(BLOOM_PASSES.iter().all(|(_, _, color, source)| color != source));
-        assert_eq!(BLOOM_PASSES.last().unwrap().2, TargetRef::Ldr);
-        let composite = composite_state();
-        assert_eq!(composite.write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8);
-        assert_ne!(composite, screen_state(BlendKey::NONE, wgpu::CompareFunction::Always));
-        let targets = bloom_targets([1280, 720]);
-        assert_eq!(targets[1].size, Some([853, 480]));
-        assert_eq!(targets[4].size, Some([213, 120]));
-        assert_eq!((RESOLVED_TARGET, BLOOM_SECONDARY), (TargetRef::Frame(3), TargetRef::Frame(7)), "the places the materials sample");
-        let view = View { size: [64, 64], ..View::default() };
-        let stages = bloom_chain_stages(&view, 1);
-        assert_eq!(stages.len(), 1 + BLOOM_PASSES.len());
-        assert!(matches!(stages[0].kind, StageKind::Copy { to, .. } if to == RESOLVED_TARGET.index()));
-        assert!(stages[1..].iter().all(|stage| stage.select.tags == H2_SCREEN && stage.targets.depth.is_none()));
+    fn a_view_knows_its_planes() {
+        let forward = [1.0, 0.0, 0.0];
+        let looking = look_along([3.0, 4.0, 5.0], forward, [0.0, 0.0, 1.0]);
+        let projection = reversed_projection(1.0, 1.5, 0.06, Some(1024.0));
+        let view = View { position: [3.0, 4.0, 5.0], view: looking, projection, forward, ..View::default() };
+        let [near, far] = view_planes(&view);
+        assert!((near - 0.06).abs() < 1e-3 && (far - 1024.0).abs() < 1.0, "{near} {far}");
     }
 
-    /// The kit's chain builds (all eight passes) and takes its values; the
-    /// control: an unknown constant name is an error.
-    #[cfg(any(target_os = "macos", windows))]
+    /// The ramp runs with u in the color and with v in the alpha.
     #[test]
-    fn kit_bloom_chain_builds() {
-        use blam_sim::tag_files::test_kits::kit_source;
-        use blam_tags::game::GameId;
-        let Some(source) = kit_source(GameId::Halo2) else {
-            eprintln!("kit_bloom_chain_builds: kit skipped (no Halo 2 kit)");
+    fn the_gradient_holds_the_ramp() {
+        let bytes = gradient();
+        assert_eq!((bytes.len(), bytes[0], bytes[15 * 4], bytes[15 * 16 * 4 + 3], bytes[5 * 4 + 1]), (1024, 0, 255, 255, 64));
+    }
+
+    /// No pass samples what it draws into, each reads what the one before it
+    /// wrote, and the last adds to the color of the picture.
+    #[test]
+    fn the_bloom_chain_ends_in_the_picture() {
+        let passes = bloom_passes();
+        assert!(passes.iter().all(|pass| pass.from != pass.to));
+        assert!(passes.windows(2).all(|pair| pair[0].to == pair[1].from));
+        assert_eq!((passes[0].from, passes[7].to), (TargetRef::Ldr, TargetRef::Ldr));
+        assert_eq!(composite_state().write_mask[0], wgpu::ColorWrites::COLOR.bits() as u8);
+        assert_eq!(LINES.map(|lines| bloom_size([1280, 720], lines)), [[853, 480], [426, 240], [213, 120]]);
+    }
+
+    /// The numbers of `rasterizer_postprocess_scene` without an override.
+    #[test]
+    fn the_bloom_constants_are_the_games() {
+        let (threshold, brightness) = bloom_parameters(&Default::default());
+        let bloom = H2Bloom { threshold, intensity: [brightness, 1.0], tint: [1.0; 3], passes: 4 };
+        let (constants, taps) = threshold_constants(&bloom, [1280, 720]);
+        assert_eq!(constants, [1.0, 0.0, 0.125, 0.9]);
+        // Six texels of the picture to one of 213 by 120.
+        assert_eq!(taps, [6.0 * 0.25 / 1280.0, 6.0 * 0.25 / 720.0]);
+        assert_eq!(composite_constants(&bloom), ([0.375, 0.375, 0.375, 1.0], [1.0]));
+        assert_eq!(blur_kernel([200, 100], 0)[0], [-0.0025, -0.005, 0.25, 0.7]);
+        assert!((blur_kernel([200, 100], 2)[3][0] - 0.0025 * 1.5625).abs() < 1e-7);
+    }
+
+    /// Every shader the passes over the picture use is found in the user's kit,
+    /// takes the standard places and validates.
+    #[test]
+    fn the_kits_shaders_bind_and_validate() {
+        let root = blam_tags::test_kits::game_kit_tags(GameId::Halo2).and_then(|tags| Some(tags.parent()?.to_path_buf()));
+        let Some(root) = root.filter(|root| root.join("halo2_tag_test.exe").is_file()) else {
+            eprintln!("the_kits_shaders_bind_and_validate: skipped (no Halo 2 kit executables)");
             return;
         };
-        let Some(library) = kit_library(&source) else {
-            eprintln!("kit_bloom_chain_builds: skipped (no halo2_tag_test.exe beside the kit's tags)");
-            return;
+        let library = cached(&root);
+        let roles = [
+            Role::FogAtmospheric,
+            Role::FogSky,
+            Role::FogPatchyLayersUnion,
+            Role::FogPatchyLayersSeparate,
+            Role::FogPatchyComposite,
+            Role::FogPatchyCompositeLayerDepths,
+            Role::WeatherRainSnow,
+            Role::BloomThreshold,
+            Role::ScreenCopy,
+            Role::BloomBlur4,
+            Role::BloomComposite,
+        ];
+        for role in roles {
+            let shader = BlobShader::of(&library, role).unwrap_or_else(|why| panic!("{why}"));
+            validate(&shader.fragment);
+            assert!(Arc::ptr_eq(&shader, &BlobShader::of(&library, role).expect("translated")), "translated once");
+        }
+        assert_eq!(Halo2Bloom::materials(&library).map(|passes| passes.len()), Ok(9));
+        let recipe = BlobRecipe {
+            entry: BLOOM_THRESHOLD,
+            vertex: BlobVertex::Screen,
+            state: BloomStep::Threshold.state(),
+            blend_constant: None,
+            texture: &|_| depth_digits(),
+            constants: &["no such constant"],
+            values: BloomStep::Copy.values(),
         };
-        let bloom = H2ObjectBloom::new(&library).unwrap_or_else(|why| panic!("{why}"));
-        assert_eq!(bloom.materials.len(), BLOOM_PASSES.len());
-        bloom.update([640, 480], true).unwrap();
-        eprintln!("NOTE halo 2 object bloom: {} passes", bloom.materials.len());
-        assert!(bloom.materials[0].set(&[("no such constant", &[1.0])], &ScreenVertex::default()).is_err());
+        assert!(H2BlobMaterial::new(&library, Role::BloomThreshold, recipe).is_err());
     }
 }

@@ -8,9 +8,10 @@
 //! - `compressed position`: the place within its 8-unit cell, 10 bits across
 //!   each way and 12 up.
 
-use crate::math::random_math::Random;
+use super::{Halo2Decorators, RawPlacement, rgb_of_word};
 use crate::decorators::decorator_placement_reach::Layout;
 use crate::decorators::decorator_tag_definitions_halo2::Halo2Set;
+use crate::math::random_math::Random;
 
 /// One placement, as its record's bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,9 +102,9 @@ pub fn scatter_halo_2(set: &Halo2Set, layout: Layout) -> Vec<Record> {
             Record {
                 class,
                 permutation,
-                yaw: (random.next() * 16.0).min(15.0) as u8,
-                tint: (random.next() * 8.0).min(7.0) as u8,
-                scale: (random.next() * 16.0).min(15.0) as u8,
+                yaw: (random.unit() * 16.0).min(15.0) as u8,
+                tint: (random.unit() * 8.0).min(7.0) as u8,
+                scale: (random.unit() * 16.0).min(15.0) as u8,
                 normal: FLAT,
                 cell,
                 place,
@@ -115,10 +116,10 @@ pub fn scatter_halo_2(set: &Halo2Set, layout: Layout) -> Vec<Record> {
 fn pick(choices: &[(usize, usize, f32)], total: f32, random: &mut Random) -> (usize, usize) {
     if total <= 0.0 {
         let (class, permutation, _) =
-            choices[(random.next() * choices.len() as f32) as usize % choices.len()];
+            choices[(random.unit() * choices.len() as f32) as usize % choices.len()];
         return (class, permutation);
     }
-    let mut left = random.next() * total;
+    let mut left = random.unit() * total;
     for &(class, permutation, weight) in choices {
         if left < weight {
             return (class, permutation);
@@ -137,18 +138,18 @@ fn pick(choices: &[(usize, usize, f32)], total: f32, random: &mut Random) -> (us
 // `halo2_tag_test`, `rasterizer_decorator_models_draw` M `0x94AE50`): word 0
 // class 0–2, permutation 3–8, yaw 9–12, tint 13–15, scale 16–19, normal
 // 20–31; word 1 the place in its 8 wu cell; words 2 and 3 the placement's own
-// tint and lightmap colours; word 4 the light direction; word 5 the light's
-// share. Moved from Baboon's next/games/halo2/decorators.
+// tint and lightmap colors; word 4 the light direction; word 5 the light's
+// share.
 
-/// The octree's least corner: the root's centre (`grid origin`) less its
+/// The octree's least corner: the root's center (`grid origin`) less its
 /// half-size. Every leaf's corner is this plus a whole number of cells.
-pub fn root_corner(decorators: &super::Halo2Decorators) -> [f32; 3] {
+pub fn root_corner(decorators: &Halo2Decorators) -> [f32; 3] {
     let half = decorators.root_half_size();
     decorators.grid_origin.map(|c| c - half)
 }
 
 /// `raw`, a placement of the leaf whose least corner is `corner`, as a [`Record`], its cell counted from `root` (`rasterizer_decorator_models_draw` M `0x94AE50`).
-pub fn placement_record(raw: &super::RawPlacement, corner: [f32; 3], root: [f32; 3]) -> Record {
+pub fn placement_record(raw: &RawPlacement, corner: [f32; 3], root: [f32; 3]) -> Record {
     let w0 = raw.internal;
     let w1 = raw.position;
     Record {
@@ -175,7 +176,7 @@ pub fn placement_colour(tints: [[f32; 3]; 2], base_map_tint: f32, lightmap_tint:
     let held = |v: f32| if v >= 0.0 { v.min(1.0) } else { 0.0 };
     let (b, l) = (held(base_map_tint), held(lightmap_tint));
     let t = f32::from(tint_bits) * 0.142_857_15;
-    let (tint, lightmap) = (super::rgb_of_word(own_tint), super::rgb_of_word(own_lightmap));
+    let (tint, lightmap) = (rgb_of_word(own_tint), rgb_of_word(own_lightmap));
     std::array::from_fn(|c| {
         let mixed = (1.0 - t) * tints[0][c] + tints[1][c] * t;
         let base = mixed * (tint[c] * b + (1.0 - b));
@@ -184,8 +185,8 @@ pub fn placement_colour(tints: [[f32; 3]; 2], base_map_tint: f32, lightmap_tint:
     })
 }
 
-/// `decorator_set_postprocess`: the set's `lighting min scale` and the
-/// reciprocal of its range (`rasterizer_decorator_models_draw` M `0x94AE50`).
+/// `decorator_set_postprocess` (`0x80BA00`): the set's `lighting min scale` and
+/// the reciprocal of its range, [`Halo2Set::light_terms`].
 pub fn lighting_terms(min: f32, max: f32) -> (f32, f32) {
     let min = if min.abs() < 1e-4 { DEFAULT_LIGHTING_MIN } else { min };
     let max = if max.abs() < 1e-4 { DEFAULT_LIGHTING_MAX } else { max };
@@ -224,7 +225,6 @@ pub fn model_transform(record: &Record, align_to_normal: bool, scale: f32, posit
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::RawPlacement;
 
     /// A record decodes as the game's `sub_6AFBB0` and `sub_6AFC50` do:
     /// flat ground's normal to its nearest steps, a place back within a
@@ -258,7 +258,7 @@ mod tests {
     fn records_decode_as_the_game_reads_them() {
         let internal = 5 | (9 << 3) | (7 << 9) | (6 << 13) | (15 << 16) | (8 << 20) | (8 << 24) | (15 << 28);
         let position = 1023 | (512 << 10) | (4095 << 20);
-        let raw = super::super::RawPlacement { internal, position, ..RawPlacement::default() };
+        let raw = RawPlacement { internal, position, ..RawPlacement::default() };
         let root = [-480.0, -480.0, -32.0];
         let record = placement_record(&raw, [-472.0, -480.0, -32.0], root);
         assert_eq!((record.class, record.permutation, record.yaw, record.tint, record.scale), (5, 9, 7, 6, 15));
@@ -279,7 +279,7 @@ mod tests {
     /// lightmap percentage of 0 gives ½ and 1 the own lightmap (the
     /// controls: each pair differs).
     #[test]
-    fn colours_follow_the_game() {
+    fn colors_follow_the_game() {
         let tints = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
         let white = 0x00FF_FFFF;
         let first = placement_colour(tints, 0.0, 0.0, 0, white, white);
@@ -311,7 +311,7 @@ mod tests {
     /// aligned to a level ground the up axis is the normal.
     #[test]
     fn model_rows_turn_by_the_yaw() {
-        let record = placement_record(&super::super::RawPlacement { internal: (8 << 20) | (8 << 24) | (15 << 28), ..RawPlacement::default() }, [0.0; 3], [0.0; 3]);
+        let record = placement_record(&RawPlacement { internal: (8 << 20) | (8 << 24) | (15 << 28), ..RawPlacement::default() }, [0.0; 3], [0.0; 3]);
         let t = model_transform(&Record { yaw: 0, ..record }, false, 2.0, [1.0, 2.0, 3.0]);
         assert_eq!(&t[..3], &[2.0, 0.0, 0.0]);
         assert_eq!(&t[9..], &[1.0, 2.0, 3.0]);

@@ -1,50 +1,23 @@
-//! Halo 2's particle systems: its `.particle` looks and emitters, read into
-//! the shared particle field's terms, and the LOD its tool bakes.
+//! Halo 2's sprite and model particle looks and their emitters.
 
-use blam_tags::bitmap::BitmapDefinition;
-use blam_tags::TagStruct;
-
-use crate::tag_files::tag_fields::elements;
-use crate::tag_files::tag_fields::has_flag;
-use blam_tags::render_method::AlphaBlendMode;
-use crate::effects::particles::AlbedoConstants;
-use crate::effects::particles::Billboard;
-use crate::effects::particles::EmissionShape;
-use crate::effects::particles::Emitter;
-use crate::effects::particles::MOST_FRAMES;
-use crate::effects::particles::ParticleAlbedo;
-use crate::effects::particles::ParticleAxis;
-use crate::effects::particles::ParticleController;
-use crate::effects::particles::ParticleLook;
-use crate::effects::particles::ParticleProperty;
-use crate::effects::particles::ParticleTrigger;
-use crate::effects::particles::ParticleUpdate;
-use crate::effects::particles::SeedAllocator;
-use crate::effects::particles::SpriteShader;
-use crate::effects::particles::plate_aspect;
-use crate::effects::particles::read_collider_of;
-use crate::effects::particles::read_h2_flock;
-use crate::effects::particles::read_movement;
-use crate::effects::particles::sprite_corner;
-use crate::effects::particles::sprite_frame;
-use crate::effects::particles::H2_LOD;
-use crate::effects::particles::baked_lod_with;
-use blam_tags::bitmap::SamplerKind;
 use std::sync::Arc;
 
-/// Halo 2 tool's particle system postprocess (`sub_80D2A0`), [`H2_LOD`]: out
-/// and its feather default to 30 and 10, and only a system shown in any
-/// camera mode gets the near pair, from how fast it emits. A feather left at
-/// nothing stays so: `calc_lod_amount` (tag_test `sub_5D7990`) tests `near +
-/// feather` with it, so there is no fade, and only multiplies by the inverse
-/// it bakes.
-pub fn h2_baked_lod(
-    raw: [f32; 4],
-    any_camera: bool,
-    rates: impl Iterator<Item = f32>,
-) -> [f32; 4] {
-    baked_lod_with(raw, any_camera, rates, H2_LOD)
-}
+use blam_tags::bitmap::BitmapHeader;
+use blam_tags::render_method::AlphaBlendMode;
+use blam_tags::{TagFile, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
+
+use crate::effects::particles::look::{Halo2Look, read_particle_mesh, unallocated_properties};
+use crate::effects::particles::shader::clamped_plate;
+use crate::effects::particles::{
+    AlbedoConstants, Billboard, EmissionShape, Emitter, MOST_FRAMES, ParticleAlbedo, ParticleAxis,
+    ParticleController, ParticleLook, ParticleMovements, ParticleProperty, ParticleTrigger, ParticleUpdate,
+    SeedRule, SpriteShader, allocate_seeds, plate_aspect, sprite_corner, sprite_frame,
+};
+use crate::render_methods::material_resolve::slots::TextureSlot;
+use crate::render_methods::render_method_forms::BitmapUse;
+use crate::render_methods::surface_shader::{SurfaceShader, surface_shader};
+use crate::tag_files::{Tags, runtime_tag::BuildContext};
 
 /// A Halo 2 `particle_physics`' movements as tool's postprocess leaves them
 /// (`sub_6A0E80`, MCC halo2_mcc_tool): one for each type the tag's own flags
@@ -52,7 +25,7 @@ pub fn h2_baked_lod(
 /// removed, sorted by type, which is the order `sub_53DE50` (halo2_tag_test)
 /// runs them in.
 pub fn h2_controllers(movement: TagStruct<'_>) -> Vec<ParticleController> {
-    let flagged = |name: &str| has_flag(movement, "flags", name);
+    let flagged = |name: &str| movement.has_flag("flags", name);
     let collides = ["collide with structure", "collide with media", "collide with scenery", "collide with vehicles", "collide with bipeds"]
         .into_iter()
         .any(flagged);
@@ -67,9 +40,38 @@ pub fn h2_controllers(movement: TagStruct<'_>) -> Vec<ParticleController> {
     .collect()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blam_tags::game::GameId;
+    use crate::effects::particles::ParticleState;
+    use crate::tag_files::test_kits::kit;
+
+    #[test]
+    fn sprite_postprocess_keeps_flash_point_visible() {
+        let Some(kit) = kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
+        let look = tags.runtime::<ParticleLook>((b"prt3", r"effects\generic\sparks\flash_point"), &())
+            .expect("the flash point particle reads");
+        assert_eq!(look.alpha.scalar(&ParticleState::default()), 1.0);
+    }
+
+    #[test]
+    fn alder_leaves_are_a_cached_model_look() {
+        let Some(kit) = kit(GameId::Halo2) else { return };
+        let tags = kit.tags();
+        let address = (b"PRTM", r"effects\particle_models\leaves\alder_leaves");
+        let look = tags.runtime::<ParticleLook>(address, &()).expect("the alder leaf model reads");
+        assert!(look.model.as_deref().is_some_and(|meshes| meshes.iter().any(|mesh| mesh.len() >= 3)));
+        assert!(matches!(look.material(), SurfaceShader::Halo2(_)));
+        let again = tags.runtime::<ParticleLook>(address, &()).expect("the cached model reads");
+        assert!(Arc::ptr_eq(&look, &again));
+    }
+}
+
 /// Halo 2's `sequences`: the sprites of `first`, on a plate of its own shape.
 pub fn read_h2_frames(
-    plate: &BitmapDefinition,
+    plate: &BitmapHeader,
     first: usize,
 ) -> (Vec<[f32; 4]>, [f32; 4]) {
     let sprites = plate
@@ -112,47 +114,40 @@ pub fn h2_particle_pass(template: &str) -> Option<(ParticleAlbedo, AlphaBlendMod
 }
 
 /// A Halo 2 system's look and emitters, for the particle reader's table.
-pub fn read_h2_system_parts(
-    reader: &crate::tag_files::tag_loader::TagLoader,
+pub(crate) fn read_h2_system_parts(
+    tags: &Tags,
     system: TagStruct<'_>,
-    path: &str,
 ) -> Option<(Arc<ParticleLook>, Vec<Arc<Emitter>>)> {
-    let flagged = |wanted: &str| has_flag(system, "flags", wanted);
-    let (look, scale, rotation) = read_h2_look(reader, path)?;
+    let flagged = |wanted: &str| system.has_flag("flags", wanted);
+    let look = tags.noted(tags.runtime::<ParticleLook>(system.reference("particle")?, &()))?;
+    let h2 = look.halo2.as_ref()?;
     let read = |emitter: &TagStruct<'_>| {
-        read_h2_emitter(reader, *emitter, scale.clone(), rotation.clone(), &flagged)
+        let scale = if look.model.is_some() { ParticleProperty::fixed(1.0)? } else { h2.scale[0].clone() };
+        read_h2_emitter(tags, *emitter, scale, h2.rotation.clone(), &flagged)
     };
-    Some((
-        Arc::new(look),
-        elements(system, "emitters")
-            .iter()
-            .filter_map(read)
-            .map(Arc::new)
-            .collect(),
-    ))
+    let emitters = system.elements("emitters").iter().filter_map(read).map(Arc::new).collect();
+    Some((look, emitters))
 }
 
-/// [`h2_baked_lod`], as the particle reader's table holds it.
-pub fn h2_baked_lod_of(
-    raw: [f32; 4],
-    any_camera: bool,
-    rates: &mut dyn Iterator<Item = f32>,
-) -> [f32; 4] {
-    h2_baked_lod(raw, any_camera, rates)
+fn attachment(root: TagStruct<'_>, field: &str) -> Option<TagReference> {
+    let reference = root.reference(field)?;
+    (reference.group == u32::from_be_bytes(*b"effe"))
+        .then(|| TagReference { group: Some(reference.group), path: reference.name.to_owned() })
 }
 
-/// A Halo 2 `.particle`, and the two properties of a quad that Halo 3 moved to
-/// its emitters.
-pub fn read_h2_look(
-    reader: &crate::tag_files::tag_loader::TagLoader,
-    path: &str,
-) -> Option<(ParticleLook, ParticleProperty, ParticleProperty)> {
-    let tag = reader.load(path, "particle", *b"prt3").ok()?;
+pub(crate) fn read_h2_look(cx: &BuildContext<'_>, tag: &TagFile) -> Option<ParticleLook> {
     let root = tag.root();
+    let carried_systems = (!root.elements("attached particle systems").is_empty()).then(|| TagReference {
+        group: Some(cx.key().group),
+        path: cx.file_name().name.to_string(),
+    });
+    if tag.header.group_tag == u32::from_be_bytes(*b"PRTM") {
+        return read_h2_model(cx, tag, carried_systems);
+    }
     let template = root.read_tag_ref_path("shader template")?;
     let (albedo, blend, alpha_test) =
         h2_particle_pass(template.trim_end_matches(".shader_template"))?;
-    let parameters = elements(root, "shader parameters");
+    let parameters = root.elements("shader parameters");
     let parameter = |name: &str| {
         parameters
             .iter()
@@ -164,16 +159,13 @@ pub fn read_h2_look(
     } else {
         "alpha_map_texture"
     };
-    let map = parameter(map_name)?
-        .read_tag_ref_path("bitmap")
-        .filter(|path| !path.is_empty())?;
-    let plate = reader.load(&map, "bitmap", *b"bitm").ok()?;
-    let flagged = |wanted: &str| has_flag(root, "flags", wanted);
+    let map = parameter(map_name)?.reference("bitmap")?;
+    let plate = cx.noted(cx.runtime::<BitmapHeader>(map, &()))?;
+    let flagged = |wanted: &str| root.has_flag("flags", wanted);
     let first = root
         .read_int_any("first sequence index")
         .unwrap_or(0)
         .max(0) as usize;
-    let plate = BitmapDefinition::from_tag(&plate);
     let (frames, corner) = read_h2_frames(&plate, first);
     // `sub_53CEA0`: `first + random % count`, held inside the bitmap's.
     let sequences = if flagged("select random sequence") {
@@ -200,28 +192,30 @@ pub fn read_h2_look(
         albedo,
         alpha_test,
         frame_blend: !flagged("disable frame blending"),
-        base_map: Some(reader.read_gen3_bitmap(&map, 0, SamplerKind::Texture2D)?),
+        distortion: distorts.then_some(modulation),
+        maps: [Some(clamped_plate(BitmapUse::Tag(cx.noted(Tags::key(cx, map))?))), None, None, None],
         constants: AlbedoConstants {
             modulation,
             ..Default::default()
         },
         ..SpriteShader::plain(blend)
     };
-    let mut seeds = SeedAllocator::default();
     let billboard = Billboard::named(
         &root
             .read_enum_option("particle billboard style")
             .unwrap_or_default(),
     );
-    let mut property = |name: &str| ParticleProperty::named(root, name, &mut seeds);
-    let (color, alpha, scale, rotation, frame) = (
+    let property = |name: &str| root.descend(name).and_then(ParticleProperty::unallocated);
+    let (mut color, mut alpha, mut scale, mut rotation, mut frame) = (
         property("color")?,
         property("alpha")?,
         property("scale")?,
         property("rotation")?,
         property("frame index")?,
     );
-    let look = ParticleLook {
+    alpha = alpha.one_where_nothing();
+    allocate_seeds(&mut [&mut color, &mut alpha, &mut scale, &mut rotation, &mut frame], SeedRule::InTurnHalo2, 0);
+    Some(ParticleLook {
         billboard,
         still_moves: false,
         flip_u: flagged("random u mirror"),
@@ -229,6 +223,7 @@ pub fn read_h2_look(
         random_rotation: false,
         intensity_fades: false,
         model: None,
+        model_radius: None,
         vertical: flagged("bitmap authored vertically"),
         dies_on_ground: flagged("dies on structure collision"),
         dies_in_media: false,
@@ -247,15 +242,11 @@ pub fn read_h2_look(
             ("collision effect", ParticleTrigger::Collision),
         ]
         .into_iter()
-        .filter_map(|(field, trigger)| {
-            let (group, path) = root.read_tag_ref_with_group(field)?;
-            (group == u32::from_be_bytes(*b"effe") && !path.is_empty()).then_some((trigger, path))
-        })
+        .filter_map(|(field, trigger)| Some((trigger, attachment(root, field)?)))
         .collect(),
         // Read only for Halo 3 and ODST: Halo 2's emitters are all on the processor.
         any_attachments: false,
-        carried_systems: (!elements(root, "attached particle systems").is_empty())
-            .then(|| path.to_owned()),
+        carried_systems,
         death_scaled_by_speed: true,
         edge_fade: None,
         blur_aspect: None,
@@ -273,38 +264,105 @@ pub fn read_h2_look(
         rate: ParticleProperty::fixed(0.0)?,
         palette: ParticleProperty::fixed(0.0)?,
         shader: Arc::new(shader),
-        material: None,
+        halo2: Some(Halo2Look { scale: [scale.clone(), scale.clone(), scale], rotation }),
+        halo4: None,
         exposed: false,
         later_look: false,
         cheap: false,
         used_states: 0,
+    })
+}
+
+fn read_h2_model(cx: &BuildContext<'_>, tag: &TagFile, carried_systems: Option<TagReference>) -> Option<ParticleLook> {
+    let root = tag.root();
+    let model = read_particle_mesh(tag).map_err(|error| cx.note(format!("{}: {error}", cx.key().name))).ok()?;
+    let material = surface_shader(cx, root.reference("shader"));
+    let SurfaceShader::Halo2(shader) = &material else { return None };
+    let transparent = shader.transparent();
+    let textures = material.slots();
+    let alpha_test = textures.get(TextureSlot::AlphaTest);
+    let base = textures.get(TextureSlot::Base).or(alpha_test).map(|slot| slot.map.clone());
+    let blend = if transparent { AlphaBlendMode::AlphaBlend } else { AlphaBlendMode::Opaque };
+    let shader = SpriteShader {
+        material,
+        alpha_test: alpha_test.is_some(),
+        maps: [base, None, None, None],
+        ..SpriteShader::plain(blend)
     };
-    Some((look, scale, rotation))
+    let [mut x, mut y, mut z, mut rotation] =
+        unallocated_properties(root, ["scale x", "scale y", "scale z", "rotation"])?;
+    allocate_seeds(&mut [&mut x, &mut y, &mut z, &mut rotation], SeedRule::InTurnHalo2, 0);
+    Some(ParticleLook {
+        billboard: Billboard::named(&root.option("orientation")),
+        still_moves: false,
+        flip_u: false,
+        flip_v: false,
+        random_rotation: false,
+        intensity_fades: false,
+        one_shot: false,
+        backwards: false,
+        attachments: [("death effect", ParticleTrigger::Death), ("collision effect", ParticleTrigger::Collision)]
+            .into_iter()
+            .filter_map(|(field, trigger)| Some((trigger, attachment(root, field)?)))
+            .collect(),
+        any_attachments: false,
+        carried_systems,
+        death_scaled_by_speed: false,
+        model: Some(model),
+        model_radius: None,
+        vertical: false,
+        dies_on_ground: root.has_flag("flags", "dies on structure collision"),
+        dies_in_media: false,
+        dies_at_rest: root.has_flag("flags", "dies at rest"),
+        tint_from_lightmap: false,
+        tint_from_diffuse: false,
+        h2_lighting: [false; 2],
+        double_sided: false,
+        edge_fade: None,
+        blur_aspect: None,
+        curvature: 0.0,
+        corner: [-1.0, -1.0, 2.0, 2.0],
+        frames: vec![[0.0, 0.0, 1.0, 1.0]],
+        sequences: Vec::new(),
+        aspect: ParticleProperty::fixed(1.0)?,
+        color: ParticleProperty::white(),
+        intensity: ParticleProperty::fixed(1.0)?,
+        alpha: ParticleProperty::fixed(1.0)?,
+        frame: ParticleProperty::fixed(0.0)?,
+        rate: ParticleProperty::fixed(0.0)?,
+        palette: ParticleProperty::fixed(0.0)?,
+        shader: Arc::new(shader),
+        halo2: Some(Halo2Look { scale: [x, y, z], rotation }),
+        halo4: None,
+        exposed: false,
+        later_look: false,
+        cheap: false,
+        used_states: 0,
+    })
 }
 
 /// A Halo 2 emitter: Halo 3's without what it added, its rates in ticks and
 /// degrees, and `size` and `rotation` scaled by the `.particle`'s.
-pub fn read_h2_emitter(
-    reader: &crate::tag_files::tag_loader::TagLoader,
+fn read_h2_emitter(
+    tags: &Tags,
     emitter: TagStruct<'_>,
     scale: ParticleProperty,
     rotation: ParticleProperty,
     flagged: &impl Fn(&str) -> bool,
 ) -> Option<Emitter> {
-    let mut seeds = SeedAllocator::default();
     let shape = EmissionShape::named(
         &emitter
             .read_enum_option("emission shape")
             .unwrap_or_default(),
     )?;
-    let mut property = |name: &str| ParticleProperty::named(emitter, name, &mut seeds);
-    let (radius, angle, rate, lifespan) = (
+    let property = |name: &str| emitter.descend(name).and_then(ParticleProperty::unallocated);
+    let (mut radius, mut angle, mut rate, mut lifespan) = (
         property("emission radius")?,
         property("emission angle")?,
         property("particle emission rate")?.scaled(30.0),
         property("particle lifespan")?,
     );
-    let (speed, rotation_rate, size, tint, alpha) = (
+    let (mut speed, mut rotation_rate, mut size, mut tint, mut alpha) = (
         property("particle velocity")?,
         property("particle angular velocity")?.scaled(1.0 / 360.0),
         property("particle size")?,
@@ -315,22 +373,14 @@ pub fn read_h2_emitter(
     let turn = emitter.read_euler2d("relative direction");
     let (sin_yaw, cos_yaw) = turn.yaw.sin_cos();
     let (sin_pitch, cos_pitch) = turn.pitch.sin_cos();
-    let movement = emitter
-        .read_tag_ref_path("particle physics")
-        .filter(|path| !path.is_empty())
-        .and_then(|path| reader.load(&path, "particle_physics", *b"pmov").ok());
-    let physics = movement
-        .as_ref()
-        .and_then(|tag| read_movement(reader, tag.root(), &mut seeds));
-    let collider = movement
-        .as_ref()
-        .and_then(|tag| read_collider_of(reader, tag.root(), &mut seeds));
-    let flock = movement
-        .as_ref()
-        .and_then(|tag| read_h2_flock(reader, tag.root(), &mut seeds));
-    let wind = movement
-        .as_ref()
-        .and_then(|tag| crate::effects::particles::read_h2_wind(reader, tag.root(), &mut seeds));
+    let movement = emitter.reference("particle physics").and_then(|tag| tags.noted(tags.tag(tag)));
+    let mut movements = movement.as_ref().map_or_else(ParticleMovements::default, |tag| {
+        ParticleMovements::read(tags, tag.root(), tags.rules().particles)
+    });
+    let mut seeded = vec![&mut radius, &mut angle, &mut rate, &mut lifespan, &mut speed, &mut rotation_rate, &mut size, &mut tint, &mut alpha];
+    seeded.extend(movements.in_halo2_order());
+    allocate_seeds(&mut seeded, SeedRule::InTurnHalo2, 0);
+    let ParticleMovements { physics, collider, flock, wind, turbulence } = movements;
     // As tool's postprocess leaves them (`h2_controllers`).
     let controllers = movement
         .as_ref()
@@ -390,7 +440,7 @@ pub fn read_h2_emitter(
         rotation_given: true,
         volume_random: false,
         axis_scale: [1.0; 3],
-        turbulence: None,
+        turbulence,
         global_force: None,
     })
 }

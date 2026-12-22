@@ -1,14 +1,16 @@
-//! Particle properties: the state inputs, a property function with its inputs and seeds, and level-of-detail amounts.
+//! Particle properties: the state inputs, a property's function with its inputs
+//! and the two ends it runs between, and how much of a system a distance leaves.
 
-use crate::effects::particles::rules::{SEEDS, SYSTEM_SEEDS};
-use crate::effects::particles::seeds::SeedAllocator;
-use crate::effects::particles::shader::{read_ends, slerped};
-use crate::effects::particles::tag_function_at;
-use blam_tags::{TagFunction, TagStruct};
 use std::sync::Arc;
 
-/// `game_state_type_enum`, by option name as `read_enum_option` gives it,
-/// with any `{alias}` already taken off.
+use blam_tags::math::real_math::{dot, length};
+use blam_tags::tag_function::{BlobFunction, FunctionType};
+use blam_tags::{TagFieldData, TagFunction, TagStruct};
+
+use crate::effects::particles::rules::{POSTPROCESS_EPSILON, SEEDS, SYSTEM_SEEDS};
+use crate::math::function_definitions::{clamped_function, tag_function_at};
+
+/// `game_state_type_enum`, by option name as [`TagStruct::option`] gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParticleInput {
     Age,
@@ -24,7 +26,9 @@ pub enum ParticleInput {
     EffectB,
     /// The particle's own rotation, as Halo 2 reads it. Halo 3 and ODST's
     /// `update_states_internal` write 0 here instead (MCC halo3.dll
-    /// 0x180221B18, ODST 0x1406D46B0), which [`SeedAllocator::counting`] keeps.
+    /// 0x180221B18, ODST 0x1406D46B0), which
+    /// [`allocate_seeds`](crate::effects::particles::seeds::allocate_seeds)
+    /// makes [`Self::Other`].
     Rotation,
     LocationSeed,
     /// Reach's `particle velocity`, 20: `get_state_value` reads
@@ -141,7 +145,8 @@ pub struct ParticleState {
 }
 
 /// `c_particle_system_definition::calc_lod_amount`: distances in, out, and how
-/// far each fades over. None for `lod always 1.0`.
+/// far each fades over. None for `lod always 1.0`. Light volumes and tracers
+/// have the same function (Reach's volumes, the 360's 0x82EC77D0).
 pub fn lod_amount(lod: Option<[f32; 4]>, distance: f32) -> f32 {
     lod_amount_with(lod, distance, |gap, feather| gap / feather)
 }
@@ -192,7 +197,7 @@ impl LodScaling {
             Self::ScaledDistance => lod_amount_with(lod, distance * scale, |gap, feather| {
                 // ODST postprocess stores 1 as the inverse of a tiny
                 // feather, without changing the distance used for the gate.
-                let inverse = if feather.abs() < super::rules::POSTPROCESS_EPSILON { 1.0 } else { feather.recip() };
+                let inverse = if feather.abs() < POSTPROCESS_EPSILON { 1.0 } else { feather.recip() };
                 gap * inverse
             }),
             Self::Band => {
@@ -206,7 +211,8 @@ impl LodScaling {
 }
 
 /// What a `c_editable_property_base` reads its inputs from: a game state's
-/// list (a particle's, or a beam's and contrail's), by option name.
+/// list (a particle's, or a beam's and contrail's), named by the tag and typed
+/// from the moment it is read.
 pub trait PropertyInput: Copy {
     type State;
     /// What a property with no input reads: 0.
@@ -239,6 +245,9 @@ pub struct EditableProperty<I> {
     pub adds: Option<bool>,
     pub modifier: I,
     pub function: Arc<TagFunction>,
+    /// `Starting interpolant` and `Ending interpolant`: a place, a direction or
+    /// a push. How it runs from one to the other is the reader's to say, by its
+    /// game's rules: [`Self::around`] or [`ParticleProperty::vector`].
     pub ends: [[f32; 3]; 2],
     /// What the game multiplies a value by on reading it: Halo 2's rates are
     /// a tick's, and its turns come in degrees. One elsewhere.
@@ -248,13 +257,95 @@ pub struct EditableProperty<I> {
 /// A particle's property ([`EditableProperty`]).
 pub type ParticleProperty = EditableProperty<ParticleInput>;
 
+/// The structs of an emitter whose load step moves opposite ends apart
+/// (Halo 3 0x140741770, ODST 0x1407D1E40): a push (`particle self-acceleration`)
+/// and a direction given as radius and angles (`relative direction`). Halo 4's
+/// and Halo 2 Anniversary's direction is a pair of rotations with a struct of
+/// its own (S 0x140A55B90 nudges the push alone).
+const NUDGED_STRUCTS: [&str; 2] =
+    ["particle_property_real_vector3d_struct_new", "particle_property_real_vector3d_spherical_struct_new"];
+
+/// What moves the second of two opposite ends sideways, of its own length.
+const NUDGE: f32 = 0.01;
+
+/// Cosine from which two ends count as opposite, the float as Sapien stores it.
+#[allow(clippy::excessive_precision, reason = "the float as the engine binary stores it")]
+const OPPOSITE: f32 = -0.999_899_98;
+
+/// The second end of a direction, moved aside where it lies opposite the first
+/// (Halo 3 Sapien 0x140741770 for an emitter's, 0x1405BDCB0 for a contrail's):
+/// by 0.01 of its length along x, or along y where the end runs more along x
+/// than y. Between exact opposites there is no one way around, so the turn of
+/// [`EditableProperty::around`] goes by this side.
+pub fn nudge_opposite_ends(start: [f32; 3], end: [f32; 3]) -> [f32; 3] {
+    let reach = length(end);
+    let mut nudged = end;
+    // An end of nothing has no way it points: 0 is not below 0.
+    if dot(start, end) < OPPOSITE * length(start) * reach {
+        let axis = usize::from(end[0].abs() > end[1].abs());
+        nudged[axis] += NUDGE * reach;
+    }
+    nudged
+}
+
+/// A property's two ends: points, vectors, or a radius and angles, whichever it
+/// has. A radius and angles (`s_editable_vector3d`'s editing format) become the
+/// vector the tool's field proc makes of them, radius times the angles'
+/// direction (MCC Reach tool 0x140E64FE0, Halo 3 tool 0x140AA28F0), so a radius
+/// of 0 is no vector.
+fn read_ends(property: TagStruct<'_>) -> [[f32; 3]; 2] {
+    let end = |name: &str| -> [f32; 3] {
+        if let Some(angled) = property.descend(name) {
+            let angles = angled.read_euler2d("Euler angles");
+            return editable_vector(angled.real("Radius"), angles.yaw, angles.pitch);
+        }
+        match property.field(name).and_then(|field| field.value()) {
+            Some(TagFieldData::RealPoint3d(point)) => point.to_array(),
+            Some(TagFieldData::RealVector3d(vector)) => vector.to_array(),
+            Some(TagFieldData::RealPoint2d(point)) => [point.x, point.y, 0.0],
+            Some(TagFieldData::RealVector2d(vector)) => [vector.i, vector.j, 0.0],
+            _ => [0.0; 3],
+        }
+    };
+    let [start, stop] = ["Starting interpolant", "Ending interpolant"].map(end);
+    let stop = if NUDGED_STRUCTS.contains(&property.name()) { nudge_opposite_ends(start, stop) } else { stop };
+    [start, stop]
+}
+
+/// `vector3d_from_euler_angles2d`, scaled by `radius`.
+fn editable_vector(radius: f32, yaw: f32, pitch: f32) -> [f32; 3] {
+    let (sin_yaw, cos_yaw) = yaw.sin_cos();
+    let (sin_pitch, cos_pitch) = pitch.sin_cos();
+    [cos_yaw * cos_pitch, sin_yaw * cos_pitch, sin_pitch].map(|axis| axis * radius)
+}
+
+/// `map_to_vector3d_range` (`function_fx.hlsl`): the cosine of the ends'
+/// `safe_normalize` (zero for a zero vector), held under `1 - 1e-5`
+/// (`_1_minus_epsilon`), then `(sin((1-t)a) from + sin(ta) to) / sin(a)`,
+/// unnormalized. The sine is never 0: the cosine is held away from 1, and what
+/// is a direction comes here with opposite ends moved apart
+/// ([`nudge_opposite_ends`]).
+fn slerped([from, to]: [[f32; 3]; 2], t: f32) -> [f32; 3] {
+    const ONE_MINUS_EPSILON: f32 = 1.0 - 0.00001;
+    let unit = |v: [f32; 3]| {
+        let length = length(v);
+        if length > 0.0 { v.map(|axis| axis / length) } else { [0.0; 3] }
+    };
+    let cos = dot(unit(from), unit(to)).min(ONE_MINUS_EPSILON);
+    let sin = (1.0 - cos * cos).sqrt();
+    let angle = cos.acos();
+    let (near, far) = (((1.0 - t) * angle).sin(), (t * angle).sin());
+    std::array::from_fn(|axis| (near * from[axis] + far * to[axis]) / sin)
+}
+
 impl<I: PropertyInput> EditableProperty<I> {
-    /// A property as its tag gives it, its randoms not yet given seeds.
+    /// A property as its tag gives it, the opposite ends of a direction moved
+    /// apart, its randoms not yet given seeds.
     pub fn unallocated(property: TagStruct<'_>) -> Option<Self> {
-        let input = |field: &str| I::named(&property.read_enum_option(field).unwrap_or_default());
-        let adds = match property.read_enum_option("Output Modifier").as_deref() {
-            Some("Plus") => Some(true),
-            Some("Times") => Some(false),
+        let input = |field: &str| I::named(&property.option(field));
+        let adds = match &*property.option("Output Modifier") {
+            "Plus" => Some(true),
+            "Times" => Some(false),
             _ => None,
         };
         let function = tag_function_at(&property, "Mapping")?;
@@ -272,8 +363,6 @@ impl<I: PropertyInput> EditableProperty<I> {
     /// `c_editable_property_base::set_to_default`: `value` whatever it reads,
     /// for what a tag has no property for.
     pub fn fixed(value: f32) -> Option<Self> {
-        use blam_tags::tag_function::FunctionType;
-        use crate::math::function_definitions::clamped_function;
         Some(Self {
             input: I::UNSET,
             range: I::UNSET,
@@ -290,9 +379,7 @@ impl<I: PropertyInput> EditableProperty<I> {
     }
 
     fn unscaled(&self, state: &I::State) -> f32 {
-        let value = self
-            .function
-            .evaluate(self.input.of(state), self.range.of(state));
+        let value = self.function.as_constant().unwrap_or_else(|| self.function.evaluate(self.input.of(state), self.range.of(state)));
         match self.adds {
             Some(true) => value + self.modifier.of(state),
             Some(false) => value * self.modifier.of(state),
@@ -308,9 +395,11 @@ impl<I: PropertyInput> EditableProperty<I> {
     }
 
     /// `get_interpolated_value` (`map_to_vector3d_range`) for what a
-    /// direction is: around, not across. Opposite ends have no way around,
-    /// and it divides by nothing as the shader does.
+    /// direction is: around, not across.
     pub fn around(&self, state: &I::State) -> [f32; 3] {
+        if self.ends == [[0.0; 3]; 2] {
+            return [0.0; 3];
+        }
         slerped(self.ends, self.scalar(state))
     }
 
@@ -328,40 +417,62 @@ impl<I: PropertyInput> EditableProperty<I> {
         self.samples().fold(f32::MIN, f32::max)
     }
 
+    /// The two ends of its function's range as the header stores them (its +4
+    /// and +8), without the property's own scale.
+    fn range_ends(&self) -> [f32; 2] {
+        match &*self.function {
+            TagFunction::Blob(blob) => [blob.header().clamp_range_min(), blob.header().clamp_range_max()],
+            TagFunction::H2(h2) => [h2.clamp_range_min(), h2.clamp_range_max()],
+        }
+    }
+
+    /// The ends of its range that count: the low one alone for a constant.
+    fn reached_ends(&self) -> [f32; 2] {
+        let [low, high] = self.range_ends();
+        [low, if self.function.is_constant() { low } else { high }]
+    }
+
     /// `get_max` as tool works it out (0x140E65CE0, the light volumes' and
     /// tracers' postprocess): the larger end of the function's range, its
     /// low end alone for a constant.
     pub fn range_most(&self) -> f32 {
-        let (low, high) = match &*self.function {
-            TagFunction::Blob(blob) => {
-                (blob.header().clamp_range_min(), blob.header().clamp_range_max())
-            }
-            TagFunction::H2(h2) => (h2.clamp_range_min(), h2.clamp_range_max()),
-        };
-        low.max(if self.function.is_constant() { low } else { high })
-    }
-
-    /// Halo 2's largest value of a property as `c_particle_location::
-    /// frame_advance` reads it for the location's bounding sphere (H2 MCC
-    /// tag_test `sub_5D7B60`, `sub_53CA00`): the larger of its mapping's two
-    /// range ends (`sub_5D0770`, `sub_5D0710`: the function header's +4 and
-    /// +8), with no rule for a constant, and not the property's own scale.
-    pub fn h2_range_ends_most(&self) -> f32 {
-        let (low, high) = match &*self.function {
-            TagFunction::Blob(blob) => (blob.header().clamp_range_min(), blob.header().clamp_range_max()),
-            TagFunction::H2(h2) => (h2.clamp_range_min(), h2.clamp_range_max()),
-        };
+        let [low, high] = self.reached_ends();
         low.max(high)
     }
 
     /// `get_min` (Halo 4 X 0x83828AC8): the smaller end of the function's
     /// range, its low end alone for a constant.
     pub fn range_least(&self) -> f32 {
-        let (low, high) = match &*self.function {
-            TagFunction::Blob(blob) => (blob.header().clamp_range_min(), blob.header().clamp_range_max()),
-            TagFunction::H2(h2) => (h2.clamp_range_min(), h2.clamp_range_max()),
-        };
-        low.min(if self.function.is_constant() { low } else { high })
+        let [low, high] = self.reached_ends();
+        low.min(high)
+    }
+
+    /// Halo 2's largest value of a property as `c_particle_location::
+    /// frame_advance` reads it for the location's bounding sphere (H2 MCC
+    /// tag_test `sub_5D7B60`, `sub_53CA00`): the larger of its mapping's two
+    /// range ends (`sub_5D0770`, `sub_5D0710`), with no rule for a constant.
+    pub fn h2_range_ends_most(&self) -> f32 {
+        let [low, high] = self.range_ends();
+        low.max(high)
+    }
+
+    /// With a constant 1 for a function whose range is 0 to 0, constant or not:
+    /// Halo 2's particle step does so to `alpha` (0x6C608B to 0x6C6112), which
+    /// would hide the particle for good.
+    pub(crate) fn one_where_nothing(self) -> Self {
+        if self.range_ends() == [0.0; 2] { self.always_one() } else { self }
+    }
+
+    /// With a constant 1 for an empty function, a constant whose range is 0 to
+    /// 0: what Halo 4 and Halo 2 Anniversary give the properties that must not
+    /// be nothing (S 0x140A568A0: a particle's and an emitter's alpha, an
+    /// emitter's emission rate).
+    pub(crate) fn one_where_empty(self) -> Self {
+        if self.function.is_constant() { self.one_where_nothing() } else { self }
+    }
+
+    fn always_one(self) -> Self {
+        Self { function: Arc::new(TagFunction::from(BlobFunction::new_constant(1.0))), ..self }
     }
 
     /// `get_max` over the mean of `get_min` and it, sampled. 1, no peak,
@@ -380,30 +491,33 @@ impl<I: PropertyInput> EditableProperty<I> {
 }
 
 impl ParticleProperty {
-    /// A property as its tag gives it, its inputs allocated as read: what
-    /// Halo 3's and Halo 2's postprocesses do, and Reach's controllers.
-    fn read(property: TagStruct<'_>, seeds: &mut SeedAllocator) -> Option<Self> {
-        let mut read = Self::unallocated(property)?;
-        read.allocate(seeds);
-        Some(read)
-    }
-
-    /// `c_editable_property_base`'s seeds: none for a constant; else its
-    /// input, its range (Reach's only when the function is ranged), and its
-    /// modifier when it has one.
-    pub fn allocate(&mut self, seeds: &mut SeedAllocator) {
-        if let Some(taken) = seeds.taken.as_mut().filter(|taken| taken.marks_each) {
-            taken.used |= self.used_states();
+    /// Halo 4 Sapien 0x140A565A0: replace forbidden inputs with state 21.
+    pub(crate) fn only_states(&mut self, allowed: u32) {
+        let constrain = |input: &mut ParticleInput| {
+            if input.state_bit() & !allowed != 0 {
+                *input = ParticleInput::Other;
+            }
+        };
+        if !self.function.is_constant() {
+            constrain(&mut self.input);
         }
-        if self.function.as_constant().is_some() {
-            return;
-        }
-        seeds.allocate(&mut self.input);
-        if seeds.taken.is_none() || self.function.is_ranged() {
-            seeds.allocate(&mut self.range);
+        if self.function.is_ranged() {
+            constrain(&mut self.range);
         }
         if self.adds.is_some() {
-            seeds.allocate(&mut self.modifier);
+            constrain(&mut self.modifier);
+        }
+    }
+
+    pub(crate) fn white() -> Self {
+        Self {
+            input: ParticleInput::Other,
+            range: ParticleInput::Other,
+            modifier: ParticleInput::Other,
+            adds: None,
+            function: Arc::new(TagFunction::from(BlobFunction::new_constant_color(0xFFFF_FFFF))),
+            ends: [[0.0; 3]; 2],
+            scale: 1.0,
         }
     }
 
@@ -441,14 +555,6 @@ impl ParticleProperty {
 
     pub fn scaled(self, scale: f32) -> Self {
         Self { scale, ..self }
-    }
-
-    pub fn named(
-        holder: TagStruct<'_>,
-        name: &str,
-        seeds: &mut SeedAllocator,
-    ) -> Option<Self> {
-        Self::read(holder.descend(name)?, seeds)
     }
 
     /// `get_interpolated_value` straight across its ends.
@@ -507,10 +613,10 @@ mod tests {
 
     #[test]
     fn odst_scales_the_whole_lod_distance_even_with_lod_same_in_splitscreen() {
+        use crate::game::game_rules::GameRules;
         use blam_tags::game::GameId;
-        use crate::game::game_rules::SimRules;
 
-        let scaling = SimRules::of_game(Some(GameId::Halo3Odst)).particles.lod_scaling;
+        let scaling = GameRules::of(Some(GameId::Halo3Odst)).particles.lod_scaling;
         let lod = Some([8.0, 24.0, 4.0, 4.0]);
         for unscaled in [false, true] {
             for (distance, expected) in [(4.0, 0.0), (5.0, 0.5), (6.0, 1.0), (11.0, 0.5), (12.0, 0.0)] {
@@ -522,14 +628,81 @@ mod tests {
 
     #[test]
     fn odst_uses_the_authored_near_gate_with_the_postprocessed_inverse_feather() {
-        use super::super::rules::odst_baked_lod;
+        use crate::effects::particles::rules::LodDefaults;
 
-        let lod = odst_baked_lod([0.0; 4], false, std::iter::empty());
+        let lod = LodDefaults::ODST.baked([0.0; 4], false, std::iter::empty());
         assert_eq!(lod, [0.0, 20.0, 0.0, 5.0]);
         assert_eq!(LodScaling::ScaledDistance.lod_amount(Some(lod), 0.125, 1.0, false), 1.0);
 
         let delta = 0.000_05;
-        let lod = odst_baked_lod([0.0, 20.0, delta, 5.0], false, std::iter::empty());
+        let lod = LodDefaults::ODST.baked([0.0, 20.0, delta, 5.0], false, std::iter::empty());
         assert_eq!(LodScaling::ScaledDistance.lod_amount(Some(lod), delta / 2.0, 1.0, false), delta / 2.0);
+    }
+
+    fn near(left: [f32; 3], right: [f32; 3]) -> bool {
+        left.iter().zip(right).all(|(left, right)| (left - right).abs() < 0.01)
+    }
+
+    /// `particle self-acceleration` of many emitters: two ends exactly
+    /// opposite, which the load moves apart, so the push turns through a side
+    /// rather than along one line (or 0 over 0).
+    #[test]
+    fn opposite_ends_are_moved_apart_and_turn_through_a_side() {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let up_and_down = nudge_opposite_ends([0.0, 0.0, 10.0], [0.0, 0.0, -10.0]);
+        assert!(near(up_and_down, [0.1, 0.0, -10.0]), "{up_and_down:?}");
+        let along_x = nudge_opposite_ends([1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]);
+        assert_eq!(along_x, [-1.0, 0.01, 0.0], "an end along x moves along y");
+        let middle = slerped([[1.0, 0.0, 0.0], along_x], 0.5);
+        assert!(near(middle, [0.0, 1.0, 0.0]), "{middle:?}");
+        // The controls: ends at a right angle, an end of nothing, and one a
+        // little out of line stay as they are.
+        for end in [[0.0, 1.0, 0.0], [0.0; 3], [-half, half, 0.0]] {
+            assert_eq!(nudge_opposite_ends([1.0, 0.0, 0.0], end), end);
+        }
+    }
+
+    /// `map_to_vector3d_range`: the ends themselves at 0 and 1, whatever their
+    /// lengths, and halfway around between.
+    #[test]
+    fn a_direction_goes_around() {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let ends = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        assert!(near(slerped(ends, 0.0), ends[0]) && near(slerped(ends, 1.0), ends[1]));
+        assert!(near(slerped(ends, 0.5), [half, half, 0.0]));
+        assert!(near(slerped([[0.0, 0.0, 2.0]; 2], 0.5), [0.0, 0.0, 2.0]));
+        // forge_halo's falls mist: from pitch 180 degrees to a radius of 0.
+        let mist = [editable_vector(1.0, 0.0, std::f32::consts::PI), editable_vector(0.0, 0.0, 0.0)];
+        assert!(near(slerped(mist, 0.0), [-1.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn halo4_resets_a_forbidden_modifier_without_discarding_the_mapping() {
+        let mut property = ParticleProperty::fixed(0.25).expect("a constant property");
+        property.adds = Some(true);
+        property.modifier = ParticleInput::Age;
+        let state = ParticleState { age: 0.5, ..ParticleState::default() };
+        assert_eq!(property.scalar(&state), 0.75);
+        property.only_states(0xFC21_7B0A);
+        assert_eq!(property.modifier, ParticleInput::Other);
+        assert_eq!(property.scalar(&state), 0.25);
+    }
+
+    /// `effects\generic\sparks\flash_point`: an alpha from 0 to 0 is 1. A
+    /// constant 0 is both games' case, a curve with that range Halo 2's alone.
+    #[test]
+    fn an_empty_function_is_one() {
+        let property = |function: BlobFunction| ParticleProperty {
+            function: Arc::new(TagFunction::from(function)),
+            ..ParticleProperty::fixed(0.0).expect("a constant property")
+        };
+        let read = |property: ParticleProperty| property.scalar(&ParticleState::default());
+        let empty = || property(BlobFunction::new_constant(0.0));
+        assert_eq!(read(empty().one_where_empty()), 1.0);
+        assert_eq!(read(empty().one_where_nothing()), 1.0);
+        assert_eq!(read(empty()), 0.0, "the control");
+        let half = || property(BlobFunction::new_constant(0.5));
+        assert_eq!(read(half().one_where_empty()), 0.5);
+        assert_eq!(read(half().one_where_nothing()), 0.5);
     }
 }

@@ -1,14 +1,18 @@
 //! A particle's look: billboard, albedo and lighting, its frames and mesh, and how it is read.
 
-use crate::tag_files::tag_loader::TagLoader;
 use crate::effects::particles::emitter::ParticleTrigger;
+use crate::effects::particles::particle_definitions_halo4::{Halo4ParticleLook, sprite_placement};
 use crate::effects::particles::property::ParticleProperty;
 use crate::effects::particles::rules::{MOST_FRAMES, still_particles_move};
-use crate::effects::particles::seeds::{ALLOCATED_STATES, SeedAllocator};
-use crate::effects::particles::shader::{SpriteShader, parameter};
-use crate::effects::particles::{AlphaBlendMode, elements, has_flag, tag_function_at};
-use blam_tags::bitmap::{BitmapDefinition, BitmapSprite};
+use crate::effects::particles::seeds::{SeedRule, allocate_seeds};
+use crate::effects::particles::shader::SpriteShader;
+use crate::render_methods::render_method_forms::{BitmapUse, MethodPlace};
+use crate::render_methods::surface_shader::SurfaceShader;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag};
+use crate::tag_files::TagLoadError;
+use blam_tags::bitmap::{BitmapHeader, BitmapSprite};
 use blam_tags::{TagFile, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
 use std::sync::Arc;
 
 /// `c_particle_definition`'s billboard styles, by option name.
@@ -98,29 +102,8 @@ impl ParticleAlbedo {
     }
 }
 
-/// What a game reads of a particle it draws through its own material, in
-/// place of quads: Halo 4's.
-pub trait ParticleMaterial: std::fmt::Debug + Send + Sync {
-    /// The material as itself, for its game's draw.
-    fn as_any(&self) -> &dyn std::any::Any;
-    /// Whether a vertical particle that doesn't start at a random rotation
-    /// starts a quarter turn round.
-    fn turns_vertical_a_quarter(&self) -> bool {
-        false
-    }
-}
-
-/// A game's reader of a particle's own material, from its tag's root and
-/// its model's strip.
-pub type ParticleMaterialReader =
-    fn(
-        &crate::tag_files::tag_loader::TagLoader,
-        TagStruct<'_>,
-        Option<&blam_tags::ParticleModelStrip>,
-    ) -> Result<Arc<dyn ParticleMaterial>, String>;
-
 /// A `.particle`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ParticleLook {
     /// `dies at rest`.
     pub dies_at_rest: bool,
@@ -134,16 +117,17 @@ pub struct ParticleLook {
     pub one_shot: bool,
     pub backwards: bool,
     /// `attachments`: effects its particles start, by what starts them.
-    pub attachments: Vec<(ParticleTrigger, String)>,
+    pub attachments: Vec<(ParticleTrigger, TagReference)>,
     /// Whether the tag lists any attachment at all, which is what keeps its
     /// emitters off the card (`c_particle_definition::postprocess`).
     pub any_attachments: bool,
     /// A Halo 2 particle with `attached particle systems`: its own tag.
-    pub carried_systems: Option<String>,
+    pub carried_systems: Option<TagReference>,
     /// Halo 2: `sub_61AE40` scales a death or collision effect by `speed - 0.5`.
     pub death_scaled_by_speed: bool,
     /// `s_mesh_variant_list`: what `Model` draws in place of a quad.
-    pub model: Option<Vec<Vec<blam_tags::ParticleVertex>>>,
+    pub model: Option<Arc<[Vec<blam_tags::ParticleVertex>]>>,
+    pub(crate) model_radius: Option<f32>,
     /// `bitmap authored vertically`: a quarter turn, for what is not a mesh.
     pub vertical: bool,
     /// `dies on structure collision`.
@@ -182,9 +166,8 @@ pub struct ParticleLook {
     pub rate: ParticleProperty,
     pub palette: ParticleProperty,
     pub shader: Arc<SpriteShader>,
-    /// The particle's own material, which its game draws from packed state,
-    /// not as quads.
-    pub material: Option<Arc<dyn ParticleMaterial>>,
+    pub(crate) halo2: Option<Halo2Look>,
+    pub halo4: Option<Halo4ParticleLook>,
     /// Halo 3's colours are light, and Halo 2's are what shows.
     pub exposed: bool,
     /// Reach's and Halo 4's own game time, lighting, exposure and shapes:
@@ -196,6 +179,18 @@ pub struct ParticleLook {
     /// properties read, seeds allocated included, which its emitters' seeds
     /// must go around. None for Halo 3's.
     pub used_states: u32,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Halo2Look {
+    pub scale: [ParticleProperty; 3],
+    pub rotation: ParticleProperty,
+}
+
+impl ParticleLook {
+    pub fn material(&self) -> &SurfaceShader {
+        &self.shader.material
+    }
 }
 
 /// The `lighting` option.
@@ -248,6 +243,9 @@ pub fn sprite_corner(
 ) -> [f32; 4] {
     let [left, right, top, bottom] = rect;
     let (width, height) = (right - left, bottom - top);
+    if width <= 0.0 || height <= 0.0 {
+        return [-plate_aspect, -1.0, 2.0 * plate_aspect, 2.0];
+    }
     let (mut scale_x, mut scale_y) = (1.0, 1.0);
     if width <= height {
         scale_x = width / height;
@@ -268,26 +266,6 @@ pub fn sprite_corner(
 
 /// `postprocess_frame_animation`: the quad from the first sequence's sprite at
 /// the starting frame, and the frames from `first + 1`'s, manual ones first.
-fn read_frames(
-    reader: &TagLoader,
-    shader: TagStruct<'_>,
-    first: usize,
-    offset: [f32; 2],
-    start: f32,
-    one_shot: bool,
-) -> (Vec<[f32; 4]>, [f32; 4]) {
-    let tag = parameter(shader, "base_map")
-        .and_then(|base| base.read_tag_ref_path("bitmap"))
-        .and_then(|path| reader.load(&path, "bitmap", *b"bitm").ok());
-    let Some(tag) = tag else {
-        return (
-            vec![[0.0, 0.0, 1.0, 1.0]],
-            sprite_corner([0.0, 1.0, 0.0, 1.0], [0.5, 0.5], offset, 1.0),
-        );
-    };
-    plate_frames(&tag, first, offset, start, one_shot)
-}
-
 /// The sprite a starting frame `start` (a fraction of `count`) lands on,
 /// wrapped into `0..len`. A negative start counts back from the end, so it is
 /// wrapped as a signed number rather than cast to a huge index first.
@@ -295,15 +273,14 @@ pub fn starting_sprite(count: usize, start: f32, len: usize) -> usize {
     ((count as f32 * start).floor() as i64).rem_euclid(len.max(1) as i64) as usize
 }
 
-/// [`read_frames`] from the plate itself.
+/// Registration and UV frames from the plate itself.
 pub fn plate_frames(
-    tag: &TagFile,
+    plate: &BitmapHeader,
     first: usize,
     offset: [f32; 2],
     start: f32,
     one_shot: bool,
 ) -> (Vec<[f32; 4]>, [f32; 4]) {
-    let plate = BitmapDefinition::from_tag(tag);
     let sequences = &plate.sequences;
     let (mut rect, mut center) = ([0.0, 1.0, 0.0, 1.0], [0.5, 0.5]);
     if let Some(sequence) = sequences.get(first % sequences.len().max(1)) {
@@ -313,8 +290,7 @@ pub fn plate_frames(
         } else {
             sprites.len()
         };
-        if count > 0 {
-            let sprite = &sprites[starting_sprite(count, start, sprites.len())];
+        if let Some(sprite) = sprites.get(starting_sprite(count, start, sprites.len())) {
             rect = sprite.rect();
             center = sprite.registration_point;
         }
@@ -331,7 +307,7 @@ pub fn plate_frames(
     } else {
         frames
     };
-    (frames, sprite_corner(rect, center, offset, plate_aspect(&plate)))
+    (frames, sprite_corner(rect, center, offset, plate_aspect(plate)))
 }
 
 /// A sprite as a frame list keeps it: left, top, width and height.
@@ -342,7 +318,7 @@ pub fn sprite_frame(sprite: &BitmapSprite) -> [f32; 4] {
 
 /// The shape of a plate's first image, width over height; one for a plate
 /// with no images or no height.
-pub fn plate_aspect(plate: &BitmapDefinition) -> f32 {
+pub fn plate_aspect(plate: &BitmapHeader) -> f32 {
     plate.images.first().map_or(1.0, |image| {
         if image.height == 0 {
             1.0
@@ -353,105 +329,106 @@ pub fn plate_aspect(plate: &BitmapDefinition) -> f32 {
 }
 
 /// A `particle_model`'s meshes, each a triangle list, or why there are none.
-fn read_particle_mesh(
-    reader: &TagLoader,
-    path: &str,
-) -> Result<Vec<Vec<blam_tags::ParticleVertex>>, String> {
-    let tag = reader
-        .load(path, "particle_model", *b"pmdf")
-        .map_err(|error| error.to_string())?;
+pub(crate) fn read_particle_mesh(tag: &TagFile) -> Result<Arc<[Vec<blam_tags::ParticleVertex>]>, String> {
     let meshes =
-        blam_tags::particle_model_meshes(&tag, "particle_model").map_err(|error| error.to_string())?;
+        blam_tags::particle_model_meshes(tag, "particle_model").map_err(|error| error.to_string())?;
     let triangles = |mesh: &blam_tags::ParticleObjectMesh| {
         mesh.indices
-            .iter()
-            .filter_map(|index| mesh.vertices.get(*index as usize).copied())
+            .chunks_exact(3)
+            .filter_map(|triangle| {
+                Some([
+                    *mesh.vertices.get(triangle[0] as usize)?,
+                    *mesh.vertices.get(triangle[1] as usize)?,
+                    *mesh.vertices.get(triangle[2] as usize)?,
+                ])
+            })
+            .flatten()
             .collect::<Vec<_>>()
     };
     let meshes: Vec<_> = meshes
         .iter()
         .map(triangles)
-        .filter(|mesh: &Vec<_>| !mesh.is_empty())
         .collect();
-    if meshes.is_empty() {
+    if meshes.iter().all(Vec::is_empty) {
         return Err("it has no triangles".to_owned());
     }
-    Ok(meshes)
+    Ok(meshes.into())
 }
 
-pub fn read_look(reader: &TagLoader, path: &str) -> Option<ParticleLook> {
-    let tag = reader.load(path, "particle", *b"prt3").ok()?;
-    let root = tag.root();
+impl RuntimeTag for ParticleLook {
+    type Params = ();
+    const LAYER: u8 = 34;
+
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        let look = if cx.rules().particles.halo2_layout {
+            crate::effects::particles_halo2::read_h2_look(cx, &tag)
+        } else {
+            particle_postprocess(cx, tag.root())
+        };
+        look.ok_or_else(|| TagLoadError::NotUsable {
+            file: format!("{}.{}", cx.key().name, cx.file_name().group_name),
+            why: "the particle has no usable look".into(),
+        })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.frames.capacity() * size_of::<[f32; 4]>()
+            + self.sequences.capacity() * size_of::<(Vec<[f32; 4]>, [f32; 4])>()
+            + self.sequences.iter().map(|(frames, _)| frames.capacity() * size_of::<[f32; 4]>()).sum::<usize>()
+            + self.model.as_deref().map_or(0, |meshes| {
+                std::mem::size_of_val(meshes)
+                    + meshes.iter().map(|mesh| mesh.capacity() * size_of::<blam_tags::ParticleVertex>()).sum::<usize>()
+            })
+            + self.halo4.as_ref().map_or(0, |native| {
+                native.sprites.capacity() * size_of::<[f32; 4]>()
+                    + native.model.as_ref().map_or(0, |model| {
+                        model.vertices.capacity() * size_of::<blam_tags::ParticleVertex>() + model.variants.capacity() * size_of::<(usize, usize)>()
+                    })
+            })
+    }
+}
+
+fn particle_postprocess(cx: &BuildContext<'_>, root: TagStruct<'_>) -> Option<ParticleLook> {
     // A model that will not read draws the particle as quads, said in the
     // panel's notes rather than dropping the system unexplained.
-    let model_path = root
-        .read_tag_ref_path("Model")
-        .filter(|model| !model.is_empty());
-    let model = model_path.as_deref().and_then(|model| {
-        read_particle_mesh(reader, model)
+    let rules = cx.rules().particles;
+    let model = root.reference("Model").and_then(|model| {
+        let tag = cx.noted(cx.tag(model))?;
+        let radius = model_radius(tag.root());
+        let decode = || -> Result<_, String> {
+            let meshes = read_particle_mesh(&tag)?;
+            let strip = if rules.actual_material {
+                let strip = blam_tags::particle_model_strip(&tag).map_err(|error| error.to_string())?;
+                Some(Arc::new(strip))
+            } else {
+                None
+            };
+            Ok((Some(meshes), radius, strip))
+        };
+        decode()
             .map_err(|error| {
-                reader.note(format!(
-                    "particle {path}: model {model} not read, drawn as quads: {error}"
-                ))
+                cx.note(format!("particle {}: model {} not read, drawn as quads: {error}", cx.key().name, tag.key().name))
             })
             .ok()
     });
-    let rules = reader.rules().particles;
-    let material = match rules.read_material {
-        Some(read_material) => {
-            // The GPU draws a model's strip whole, variant by variant; a
-            // model that did not read draws as quads, with no strip.
-            let strip = match model_path.as_deref().filter(|_| model.is_some()) {
-                Some(model_path) => {
-                    let strip = reader
-                        .load(model_path, "particle_model", *b"pmdf")
-                        .map_err(|error| error.to_string())
-                        .and_then(|tag| {
-                            blam_tags::particle_model_strip(&tag).map_err(|error| error.to_string())
-                        });
-                    match strip {
-                        Ok(strip) => Some(strip),
-                        Err(error) => {
-                            reader.note(format!(
-                                "particle {path}: model {model_path}'s strip not read: {error}"
-                            ));
-                            return None;
-                        }
-                    }
-                }
-                None => None,
-            };
-            match read_material(reader, root, strip.as_ref()) {
-                Ok(material) => Some(material),
-                Err(error) => {
-                    reader.note(format!("particle {path}: material not drawn: {error}"));
-                    return None;
-                }
-            }
-        }
-        None => None,
-    };
-    let shader = root.descend("actual shader?");
-    let flagged = |wanted: &str| has_flag(root, "appearance flags", wanted);
-    let animated = |wanted: &str| has_flag(root, "animation flags", wanted);
+    let (model, model_radius, model_strip) = model.unwrap_or_default();
+    let field = if rules.actual_material { "actual material?" } else { "actual shader?" };
+    let mut sprite_shader = SpriteShader::read(cx, root.descend(field)?, &MethodPlace::Embedded(field.into()))?;
+    let flagged = |wanted: &str| root.has_flag("appearance flags", wanted);
+    let animated = |wanted: &str| root.has_flag("animation flags", wanted);
     let first = root
         .read_int_any("first sequence index")
         .unwrap_or(0)
         .max(0) as usize;
     let offset = root.read_point2d("center offset");
-    let start = tag_function_at(&root.descend("frame index")?, "Mapping")
-        .map_or(0.0, |function| function.evaluate(0.0, 0.0));
     let one_shot = animated("frame animation one shot");
-    let (frames, corner) = match shader.filter(|_| rules.read_material.is_none()) {
-        Some(shader) => read_frames(reader, shader, first, [offset.x, offset.y], start, one_shot),
-        None => (vec![[0.0, 0.0, 1.0, 1.0]], [0.0, 0.0, 1.0, 1.0]),
-    };
     let billboard = Billboard::named(
         &root
             .read_enum_option("particle billboard style")
             .unwrap_or_default(),
     );
-    let cheap = rules.cheap_shader && has_flag(root, "main flags", "uses cheap shader");
+    let cheap = rules.cheap_shader && root.has_flag("main flags", "uses cheap shader");
     const PROPERTIES: [&str; 7] = [
         "aspect ratio",
         "color",
@@ -465,18 +442,35 @@ pub fn read_look(reader: &TagLoader, path: &str) -> Option<ParticleLook> {
     // Reach's `c_particle_definition::postprocess` (tool 0x140DD6FA0) takes
     // the mask of all seven before allocating them in this order. Its
     // attachments' scales come between, which the preview does not read.
-    let mut seeds = if rules.postprocess_seeds {
-        SeedAllocator::by_taken(used_states_of(&properties) & ALLOCATED_STATES)
+    if rules.actual_material {
+        properties[3] = properties[3].clone().one_where_empty();
+    }
+    let rule = if rules.postprocess_seeds {
+        SeedRule::HighestFree
     } else {
-        SeedAllocator::counting()
+        SeedRule::InTurn
     };
-    properties
-        .iter_mut()
-        .for_each(|property| property.allocate(&mut seeds));
+    let used_states = allocate_seeds(&mut properties.iter_mut().collect::<Vec<_>>(), rule, 0);
     let [aspect, color, intensity, alpha, frame, rate, palette] = properties;
-    let mut sprite_shader = match shader.filter(|_| rules.read_material.is_none()) {
-        Some(shader) => reader.read_sprite_shader(shader)?,
-        None => SpriteShader::plain(AlphaBlendMode::Additive),
+    let start = frame.function.evaluate(0.0, 0.0);
+    let offset = [offset.x, offset.y];
+    let plate_tag = sprite_shader.maps[0].as_ref().and_then(|map| match &map.bitmap {
+        BitmapUse::Tag(tag) => Some(tag),
+        BitmapUse::Missing(_) | BitmapUse::Empty(_) | BitmapUse::Extern(_) => None,
+    });
+    let plate = plate_tag.and_then(|tag| cx.noted(cx.runtime::<BitmapHeader>(tag, &())));
+    let (frames, corner, halo4) = if rules.actual_material {
+        let changes = frame.function.as_constant().is_none() || rate.function.as_constant() != Some(0.0);
+        let bitmap = plate_tag.and_then(|tag| cx.noted(cx.skim(tag)));
+        let placement = sprite_placement(plate.as_deref(), first, start, one_shot, changes, offset);
+        let native = Halo4ParticleLook::read(root, &sprite_shader, placement, bitmap.as_ref().map(|tag| tag.root()), model_strip)?;
+        (native.sprites.clone(), native.sprite, Some(native))
+    } else {
+        let (frames, corner) = plate.as_deref().map_or_else(
+            || (vec![[0.0, 0.0, 1.0, 1.0]], sprite_corner([0.0, 1.0, 0.0, 1.0], [0.5, 0.5], offset, 1.0)),
+            |plate| plate_frames(plate, first, offset, start, one_shot),
+        );
+        (frames, corner, None)
     };
     // `default_vs`: Reach's constant self-illumination is at `V_ILLUM_EXPOSURE`.
     sprite_shader.add_at_illum = rules.adds_at_illum;
@@ -495,15 +489,16 @@ pub fn read_look(reader: &TagLoader, path: &str) -> Option<ParticleLook> {
         random_rotation: flagged("random starting rotation"),
         intensity_fades: flagged("intensity affects alpha"),
         model,
+        model_radius,
         vertical: flagged("bitmap authored vertically"),
-        dies_on_ground: has_flag(root, "main flags", "dies on structure collision"),
-        dies_in_media: has_flag(root, "main flags", "dies in media"),
-        dies_at_rest: has_flag(root, "main flags", "dies at rest"),
+        dies_on_ground: root.has_flag("main flags", "dies on structure collision"),
+        dies_in_media: root.has_flag("main flags", "dies in media"),
+        dies_at_rest: root.has_flag("main flags", "dies at rest"),
         tint_from_lightmap: flagged("tint from lightmap"),
         tint_from_diffuse: flagged("tint from diffuse texture"),
         h2_lighting: [false; 2],
         double_sided: flagged("double-sided"),
-        attachments: elements(root, "attachments")
+        attachments: root.elements("attachments")
             .iter()
             .filter_map(|attachment| {
                 let trigger = match attachment.read_enum_option("trigger").as_deref() {
@@ -512,12 +507,12 @@ pub fn read_look(reader: &TagLoader, path: &str) -> Option<ParticleLook> {
                     Some("collision") => ParticleTrigger::Collision,
                     _ => return None,
                 };
-                let (group, path) = attachment.read_tag_ref_with_group("type")?;
-                (group == u32::from_be_bytes(*b"effe") && !path.is_empty())
-                    .then_some((trigger, path))
+                let reference = attachment.reference("type")?;
+                (reference.group == u32::from_be_bytes(*b"effe"))
+                    .then(|| (trigger, TagReference { group: Some(reference.group), path: reference.name.to_owned() }))
             })
             .collect(),
-        any_attachments: !elements(root, "attachments").is_empty(),
+        any_attachments: !root.elements("attachments").is_empty(),
         carried_systems: None,
         death_scaled_by_speed: false,
         edge_fade: flagged("fade when viewed edge-on").then(|| {
@@ -546,12 +541,20 @@ pub fn read_look(reader: &TagLoader, path: &str) -> Option<ParticleLook> {
         rate,
         palette,
         shader: Arc::new(sprite_shader),
-        material,
+        halo2: None,
+        halo4,
         exposed: true,
         later_look: rules.later_look,
         cheap,
-        used_states: seeds.used(),
+        used_states,
     })
+}
+
+/// Halo 4 Sapien 0x1406DB2F0 takes the greatest of the six stored bounds.
+fn model_radius(root: TagStruct<'_>) -> Option<f32> {
+    root.field_path("render geometry/compression info")?.as_block()?.element(0)?;
+    let bounds = blam_tags::geometry::read_compression_bounds(&root);
+    Some([bounds.px_min, bounds.px_max, bounds.py_min, bounds.py_max, bounds.pz_min, bounds.pz_max].into_iter().map(f32::abs).fold(0.0, f32::max))
 }
 
 /// `holder`'s properties of these names, none yet seeded; none if any is missing.
@@ -564,13 +567,6 @@ pub fn unallocated_properties<const N: usize>(
         .collect::<Option<Vec<_>>>()?
         .try_into()
         .ok()
-}
-
-/// What a definition's properties read, by Reach's state bits.
-pub fn used_states_of(properties: &[ParticleProperty]) -> u32 {
-    properties
-        .iter()
-        .fold(0, |used, property| used | property.used_states())
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -596,6 +592,7 @@ impl ParticleLook {
             carried_systems: None,
             death_scaled_by_speed: false,
             model: None,
+            model_radius: None,
             vertical: false,
             dies_on_ground: false,
             dies_in_media: false,
@@ -617,7 +614,8 @@ impl ParticleLook {
             rate: property(),
             palette: property(),
             shader: Arc::new(SpriteShader::blank()),
-            material: None,
+            halo2: None,
+            halo4: None,
             exposed: false,
             later_look: false,
             cheap: false,

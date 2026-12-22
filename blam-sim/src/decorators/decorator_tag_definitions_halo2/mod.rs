@@ -10,16 +10,15 @@
 //! its decorators as such records (`decorators_halo2::placement`) and builds
 //! them as the cache builder does.
 
-pub mod read;
-
-pub use read::read_halo_2_set;
+mod read;
 
 use super::decorators_halo2::placement::Record;
 
-/// A Halo 2 `decorator_set`, as its placements are built from.
-#[derive(Debug, Clone, Default)]
+/// A Halo 2 `decorator_set` as its placements are built from, finished as its
+/// load step (`0x80BA00`) leaves it.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Halo2Set {
-    /// The `shad` each `shaders` element names.
+    /// The `shad` each `shaders` element names, empty where it names none.
     pub shaders: Vec<String>,
     /// Each shader's base map's sprites, for the quads and decals that draw it.
     pub plates: Vec<Option<Plate>>,
@@ -29,7 +28,11 @@ pub struct Halo2Set {
     /// Shared with the set's every scatter, which changes only `records`.
     pub vertices: std::sync::Arc<[RawVertex]>,
     pub indices: std::sync::Arc<[u32]>,
-    /// Where the preview stands each decorator.
+    /// `lighting min scale`, and one over the way from it to `lighting max
+    /// scale`: what a model's own light is measured by
+    /// (`decorators_halo2::placement::model_light_row`).
+    pub light_terms: (f32, f32),
+    /// Where the preview stands each decorator. Empty in the set as read.
     pub records: Vec<Record>,
 }
 
@@ -64,10 +67,10 @@ impl Halo2Set {
 }
 
 /// One `classes` element: what its permutations draw as.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Class {
     pub name: String,
-    /// `None` for a `type` this build does not know.
+    /// `None` for a `type` the game does not know.
     pub kind: Option<ClassKind>,
     pub permutations: Vec<Permutation>,
 }
@@ -98,7 +101,7 @@ impl ClassKind {
 }
 
 /// One `permutations` element.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Permutation {
     pub name: String,
     /// Into the set's `shaders`.
@@ -108,6 +111,7 @@ pub struct Permutation {
     /// of its base map.
     pub index: usize,
     pub distribution_weight: f32,
+    /// The least and the most, a stored 0 being 1.
     pub scale: [f32; 2],
     /// `tint 1` and `tint 2`.
     pub tints: [[f32; 3]; 2],
@@ -117,12 +121,12 @@ pub struct Permutation {
     pub lightmap_tint: f32,
     /// `fade distance`'s rate, `c53.x` (`0xE979C4`): a decorator shrinks to
     /// nothing between `2 / k` and `3 / k` from the eye. `None` for an option
-    /// this build does not know, which does not fade.
+    /// the game does not know, which does not fade.
     pub fade: Option<f32>,
 }
 
 /// One `raw vertices` element.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RawVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
@@ -133,7 +137,7 @@ pub struct RawVertex {
 
 /// A base map's sprites, by sequence, and its first image's size, which
 /// sizes a quad.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plate {
     pub sequences: Vec<Vec<Sprite>>,
     pub size: [f32; 2],
@@ -148,7 +152,7 @@ pub struct Sprite {
 }
 
 /// A plate with no sprites, as the cache builder takes it: the whole
-/// image, registered at its centre.
+/// image, registered at its center.
 pub const WHOLE_IMAGE: Sprite = Sprite {
     bounds: [0.0, 1.0, 0.0, 1.0],
     registration: [0.5, 0.5],
