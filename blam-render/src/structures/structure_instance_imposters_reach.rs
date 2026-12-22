@@ -30,9 +30,8 @@
 //! (`wet_share`). `render_single_pass_lighting` (X
 //! `0x8272D250`) sets it with object type 0 right before
 //! `c_imposter_renderer::render` (type 1 is the decorators', set before
-//! them); the type only picks the dimming, so dry both are 1. A dry view's
-//! own values hold that already; in rain they are the structure's, and the
-//! imposters' stages lay theirs over them (`ImposterWetness`). The
+//! them); the type only picks the dimming, so dry both are 1. The imposter
+//! stages supply the coefficients in both dry and wet views (`ImposterWetness`). The
 //! kit's compiled pixel shaders (`rasterizer\shaders\render_instance_imposter`,
 //! both entries) are `o0.rgb = color · cb0[5].y` and nothing else: no
 //! `g_exposure`, no fog, no lighting of their own; the color is the tool's
@@ -180,18 +179,16 @@ fn imposter_wetness(exposure: f32, wet: f32) -> [f32; 4] {
 }
 
 /// What the stages of instance and object imposters lay over the view's values
-/// in rain (module doc). The last lists are kept: with another one a stage's
+/// in every view (module doc). The last lists are kept: with another one a stage's
 /// draws are bound again.
 #[derive(Default)]
 pub(crate) struct ImposterWetness(Mutex<Vec<([f32; 4], Arc<DrawOverrides>)>>);
 
 impl ImposterWetness {
-    /// `None`: it is dry, and the view's own values hold for the imposters.
+    /// Reach's explicit imposter shaders read this coefficient from the draw
+    /// block. They have no object row to supply its dry exposure.
     pub(crate) fn of(&self, rules: ImposterRules, cx: &FrameContext<'_>) -> Option<Arc<DrawOverrides>> {
         let wetness = &cx.game.reach().filter(|_| rules.wetness)?.wetness;
-        if wetness.amount <= 0.0 {
-            return None;
-        }
         // `g_exposure.r`: an eighth of the exposure.
         let exposure = if rules.exposure_stops { ReachGame::effect_terms(cx).exposure.stops.exp2() / 8.0 } else { 1.0 };
         Some(self.kept(imposter_wetness(exposure, wet_share(wetness))))

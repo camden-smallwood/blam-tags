@@ -475,6 +475,28 @@ fn halo_2_new_mombasa_bridge_surfaces_keep_their_shading() {
 }
 
 #[test]
+fn forge_dry_polygon_imposter_keeps_its_baked_color() {
+    let game = GameId::HaloReach;
+    let scenario = r"levels\multi\forge_halo\forge_halo";
+    let Some(mut shot) = WorldShot::level(game, scenario, None) else { return };
+    let input = shot.input(view_at(game, [-58.78, -133.49, 6.67], 1.47, -0.06, [2460, 1568]));
+    let picture = draw(&mut shot, &input, scenario);
+    // A patch inside rock 787 at full imposter distance, in top-down screen
+    // coordinates. The missing dry draw constant left only the fog color.
+    let pixels = picture.ldr.as_chunks::<4>().0;
+    let mut lit = 0;
+    for y in 725..730 {
+        for x in 1224..1229 {
+            let [r, g, b, _] = pixels[(1567 - y) * 2460 + x];
+            if [r, g, b].iter().all(|c| (85..225).contains(c)) {
+                lit += 1;
+            }
+        }
+    }
+    assert!(lit >= 18, "only {lit}/25 rock pixels retained their baked color");
+}
+
+#[test]
 fn forge_rocks_stay_visible_until_their_imposters_take_over() {
     use crate::render::render_structure::InstanceOrigin;
     let game = GameId::HaloReach;
