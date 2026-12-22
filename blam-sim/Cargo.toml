@@ -7,6 +7,8 @@ description = "Deterministic simulation of Halo objects for every MCC game, orga
 [dependencies]
 anyhow = "1"
 blam-tags = { path = "../blam-tags" }
+# Shader text: which files of a kit a tag's shaders are made from (no GPU).
+blam-shade = { path = "../blam-shade" }
 blam-tags-definitions = { path = "../blam-tags-definitions" }
 serde_json = "1"
 

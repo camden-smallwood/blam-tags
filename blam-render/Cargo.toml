@@ -9,8 +9,8 @@ blam-tags = { path = "../blam-tags" }
 blam-sim = { path = "../blam-sim" }
 blam-tags-definitions = { path = "../blam-tags-definitions" }
 blam-shade = { path = "../blam-shade" }
-wgpu = { version = "30", default-features = false, features = ["dx12", "glsl", "metal", "parking_lot", "static-dxc", "std", "vulkan", "wgsl"] }
-naga = { version = "=30.0.0", features = ["glsl-in", "wgsl-in", "msl-out", "spv-out", "hlsl-out", "wgsl-out"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["dx12", "glsl", "metal", "parking_lot", "static-dxc", "std", "vulkan", "wgsl"] }
+naga = { version = "=30.0.2", features = ["glsl-in", "wgsl-in", "msl-out", "spv-out", "hlsl-out", "wgsl-out"] }
 bytemuck = { version = "1", features = ["derive"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
@@ -19,6 +19,13 @@ serde_json = "1"
 sha2 = { version = "0.10", optional = true }
 # The shot harness writes its pictures (`harness::gates`, test-support).
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+
+# The graphics memory the system grants (`Budget::of`), in the versions wgpu-hal has.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-metal = "0.3.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dxgi"] }
 
 [features]
 # The shot harness and goldens, for this crate's tests and a host's.

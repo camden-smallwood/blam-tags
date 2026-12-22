@@ -9,22 +9,26 @@ blam-tags = { path = "../blam-tags" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 flate2 = "1"
+# The constant blocks handed to a shader are plain bytes.
+bytemuck = { version = "1", features = ["derive"] }
 # `test-support`: the naga check, for the tests of crates that build passes
 # from these translations (Baboon's, blam-render's).
-naga = { version = "=30.0.0", features = ["glsl-in", "wgsl-in", "msl-out", "spv-out", "hlsl-out", "wgsl-out"], optional = true }
+naga = { version = "=30.0.2", features = ["glsl-in", "wgsl-in", "msl-out", "spv-out", "hlsl-out", "wgsl-out"], optional = true }
 
 [features]
 # What a host's own tests reach across the crate line: the naga check and the
 # translation cache's test switches. Enable from `[dev-dependencies]` only.
-test-support = ["dep:naga"]
+test-support = ["naga"]
+# The naga check of a translated shader.
+naga = ["dep:naga"]
 
 [dev-dependencies]
 # Kit gating and scratch folders for the kit tests.
 blam-tags = { path = "../blam-tags", features = ["test-kits"] }
-naga = { version = "=30.0.0", features = ["glsl-in", "wgsl-in", "msl-out", "spv-out", "hlsl-out", "wgsl-out"] }
+naga = { version = "=30.0.2", features = ["glsl-in", "wgsl-in", "msl-out", "spv-out", "hlsl-out", "wgsl-out"] }
 # The DXBC translation drawn on a GPU against the interpreter (skipped
 # without an adapter), with Baboon's backends.
-wgpu = { version = "30", default-features = false, features = ["dx12", "glsl", "metal", "parking_lot", "static-dxc", "std", "vulkan", "wgsl"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["dx12", "glsl", "metal", "parking_lot", "static-dxc", "std", "vulkan", "wgsl"] }
 
 [lints]
 workspace = true

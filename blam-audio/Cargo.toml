@@ -12,6 +12,7 @@ serde_json = "1"
 
 [dev-dependencies]
 blam-tags = { path = "../blam-tags", features = ["audio", "test-kits"] }
+blam-sim = { path = "../blam-sim", features = ["test-support"] }
 
 [lints]
 workspace = true
