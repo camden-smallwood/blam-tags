@@ -95,6 +95,7 @@ pub(crate) struct MadeEffect {
     pub frame: [f32; 12],
     pub cluster: Option<ClusterReference>,
     pub at: f64,
+    pub impact: f32,
 }
 
 /// One place of a location.
@@ -760,7 +761,7 @@ impl Making<'_, '_> {
             standing(if location.marker.eq_ignore_ascii_case("gravity") { facing([0.0, 0.0, -1.0]) } else { along })
         });
         let cluster = particle.cluster;
-        self.made.push(MadeEffect { definition: Arc::clone(definition), frame: along, cluster, at: self.now });
+        self.made.push(MadeEffect { definition: Arc::clone(definition), frame: along, cluster, at: self.now, impact: scale });
         let number = *self.number;
         *self.number = number.wrapping_add(1);
         let object = particle.stream.object.map_or(u32::MAX, |object| object.0);

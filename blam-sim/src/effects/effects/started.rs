@@ -12,7 +12,7 @@
 //! it.
 //!
 //! What starts by itself besides: Halo CE's `creation effect`, the effects of
-//! a device's edges and of a shield, those a panel switches on by their
+//! a device's edges, a shield or a weapon shot, those a panel switches on by their
 //! function, the scenario's own, and an effect that a part of another names.
 //! Anything else is started by hand ([`StartedEffects::play`]).
 //!
@@ -24,7 +24,7 @@ use crate::devices::devices::{DeviceDefinition, DeviceRest};
 use crate::effects::effect_rules::EffectRules;
 use crate::effects::effect_world::{CarriedNow, PartKey};
 use crate::effects::effects::definition::{
-    CreateIn, EffectDefinition, EffectPart, EffectPartKind, EffectSetup, EffectTrigger, PartRun,
+    CreateIn, EffectDefinition, EffectPart, EffectPartKind, EffectSetup, EffectTrigger, EventEffect, PartRun,
 };
 use crate::effects::effects::placement::{MOST_MARKERS, ORIGIN, PlaceAt, Wearer, host_places, on_host, part_frame};
 use crate::effects::effects::projectiles::ProjectileDefinition;
@@ -35,11 +35,13 @@ use crate::game::game_rules::GameRules;
 use crate::game::world_clock::{
     DeviceMotionEdge, DevicePowerEdge, Discontinuity, StepEvent, StepEventKind, Tick, TickTime, device_motion_edge, device_power_edge,
 };
+use crate::items::weapons::WeaponDefinition;
 use crate::math::random_math::Random;
 use crate::objects::object_attachments::{Carried, CarriedSource, CarriedThings, Scales};
-use crate::objects::object_definitions::{AttachmentPolicy, ObjectAttachment, ObjectDefinition, ObjectModel, ObjectRole};
+use crate::objects::object_definitions::{AttachmentPolicy, ObjectAttachment, ObjectModel, ObjectRole};
 use crate::objects::object_functions::names::{FunctionName, FunctionValue, FunctionsAt};
 use crate::objects::object_functions::shield::{ShieldEvent, ShieldState};
+use crate::objects::object_functions::state::OnSpan;
 use crate::objects::object_markers::{Follow, MarkerAt};
 use crate::objects::object_placement::{LevelObjects, ObjectIndex, ObjectOrigin};
 use crate::objects::object_states::{ObjectMoment, ObjectStates};
@@ -133,6 +135,7 @@ const SHIELD_SLOTS: u32 = 4 << 16;
 const PLAYED_SLOT: u32 = 5 << 16;
 const FLIGHT_SLOTS: u32 = 6 << 16;
 const BODY_SLOT: u32 = 7 << 16;
+const WEAPON_SLOTS: u32 = 8 << 16;
 const PART_SLOTS: u32 = 1 << 31;
 
 /// [`EffectPart`] of [`StepEventKind::EffectStarted`] when the effect itself is
@@ -198,6 +201,8 @@ struct DeviceWatch {
     definition: Arc<DeviceDefinition>,
     motion: Vec<(DeviceMotionEdge, Arc<Opened>)>,
     power: Vec<(DevicePowerEdge, Arc<Opened>)>,
+    delay: Option<Arc<Opened>>,
+    reported_delay: Option<f64>,
     before: Option<DeviceRest>,
     velocity: f32,
     /// Its power rose in the last step, too: one rise is one edge.
@@ -208,10 +213,27 @@ struct DeviceWatch {
 #[derive(Debug, Clone)]
 struct ShieldWatch {
     object: ObjectIndex,
-    definition: Arc<ObjectDefinition>,
     /// By [`ShieldEvent`], with the marker each is made at.
     effects: [Option<(Arc<Opened>, MarkerAt, Arc<str>)>; 3],
     state: Option<ShieldState>,
+}
+
+#[derive(Debug, Clone)]
+struct WeaponCue {
+    opened: Arc<Opened>,
+    marker: Arc<str>,
+    trigger: EffectTrigger,
+    slot: u32,
+}
+
+#[derive(Debug, Clone)]
+struct WeaponWatch {
+    object: ObjectIndex,
+    host: ObjectIndex,
+    cues: Vec<WeaponCue>,
+    /// The producer can retain shots on the step boundary, including several
+    /// at the same time if more than one trigger fired.
+    reported: Option<(f64, usize)>,
 }
 
 /// What a new run is made from.
@@ -375,6 +397,7 @@ pub struct StartedEffects {
     hangers: Vec<Hanger>,
     devices: Vec<DeviceWatch>,
     shields: Vec<ShieldWatch>,
+    weapons: Vec<WeaponWatch>,
     placed: Vec<(u32, Arc<Opened>, PlacedEffect)>,
     /// By number.
     runs: Vec<Run>,
@@ -435,8 +458,16 @@ impl Range {
         TickTime::new(Tick(whole as u64), (ticks - whole) as f32)
     }
 
+    /// Commands and live inputs can change before the clock has advanced.
     fn holds(&self, time: f64) -> bool {
-        self.from < time && time <= self.to
+        self.from <= time && time <= self.to
+    }
+
+    /// A shot requested since the last game tick may only reach the object
+    /// row on this tick, after a frame that rendered with no tick.
+    fn holds_shot(&self, time: f64) -> bool {
+        let from = if self.jumped { self.from } else { self.from.min(self.ticks[0] / self.rate) };
+        from <= time && time <= self.to
     }
 }
 
@@ -448,9 +479,17 @@ fn is_effect(tag: &TagReference) -> bool {
     tag.group == Some(u32::from_be_bytes(*b"effe"))
 }
 
+fn same_effect(a: &TagReference, b: &TagReference) -> bool {
+    a.group == b.group && a.path.eq_ignore_ascii_case(&b.path)
+}
+
 /// The first marker of `name` on `object`, or its origin.
 fn marker_or_origin(objects: &LevelObjects, object: ObjectIndex, name: &str) -> MarkerAt {
     let permutations = objects.get(object).map(|object| &*object.permutations).unwrap_or_default();
+    find_marker_or_origin(objects, object, name, permutations)
+}
+
+fn find_marker_or_origin(objects: &LevelObjects, object: ObjectIndex, name: &str, permutations: &[Option<u16>]) -> MarkerAt {
     let without = ObjectModel::default();
     let model = objects.model_of(object).map_or(&without, |model| &**model);
     let found = model.find(object, name, permutations, &ORIGIN).into_iter().next();
@@ -600,11 +639,11 @@ impl StartedEffects {
             if let Some(opened) = definition.effects.created().and_then(|effect| self.open(effect, tags, done)) {
                 self.hangers.push(hanger(opened, "", FunctionName::NONE, EffectTrigger::Named, Hung::Creation, CREATION_SLOT));
             }
-            // In a level nobody fires a weapon or lands a blow; an object opened
-            // alone has a switch for each such effect.
+            // An opened object also exposes its event effects as manual
+            // switches, independent of shots or other object events.
             let alone = objects.get(made.root).is_some_and(|root| root.origin == ObjectOrigin::Opened);
-            let switched = if alone { definition.effects.events(tags) } else { Arc::from([]) };
-            for (slot, event) in (EVENT_SLOTS..).zip(switched.iter()) {
+            let named = if alone || matches!(&definition.role, ObjectRole::Weapon(_)) { definition.effects.events(tags) } else { Arc::from([]) };
+            for (slot, event) in (EVENT_SLOTS..).zip(named.iter()).filter(|_| alone) {
                 if let Some(opened) = self.open(&event.effect, tags, done) {
                     // `looping effect` and its like go on until they are
                     // switched off.
@@ -621,12 +660,15 @@ impl StartedEffects {
                 for (edge, effect) in &device.power_effects {
                     power.extend(self.open(effect, tags, done).map(|opened| (*edge, opened)));
                 }
+                let delay = device.delay_effect.as_ref().and_then(|effect| self.open(effect, tags, done));
                 self.devices.push(DeviceWatch {
                     object,
                     at: marker_or_origin(objects, object, ""),
                     definition: Arc::clone(device),
                     motion,
                     power,
+                    delay,
+                    reported_delay: None,
                     before: None,
                     velocity: 0.0,
                     rising: false,
@@ -636,12 +678,47 @@ impl StartedEffects {
                 let effects = [ShieldEvent::Depleted, ShieldEvent::Recharging, ShieldEvent::Precharge].map(|event| {
                     let effect = shield.effect(event)?;
                     let opened = self.open(effect, tags, done)?;
-                    let beside = switched.iter().find(|switch| switch.trigger == EffectTrigger::Shield(event) && key_of(&switch.effect) == key_of(effect));
+                    let beside = named.iter().find(|switch| switch.trigger == EffectTrigger::Shield(event) && same_effect(&switch.effect, effect));
                     let marker = beside.map(|switch| switch.marker.as_str()).unwrap_or_default();
                     Some((opened, marker_or_origin(objects, object, marker), Arc::from(marker)))
                 });
-                self.shields.push(ShieldWatch { object, definition: Arc::clone(definition), effects, state: None });
+                self.shields.push(ShieldWatch { object, effects, state: None });
             }
+            if let ObjectRole::Weapon(weapon) = &definition.role {
+                self.watch_weapon_tags(objects, object, weapon, &named, tags, done);
+            }
+        }
+    }
+
+    /// Open the tags selected by the shot producer, including effects that
+    /// only make a sound and have no preview switch.
+    fn watch_weapon_tags(
+        &mut self, objects: &LevelObjects, object: ObjectIndex, weapon: &WeaponDefinition,
+        named: &[EventEffect], tags: &Tags, done: &mut BTreeSet<String>,
+    ) {
+        let mut cues = Vec::<WeaponCue>::new();
+        for (barrel, authored) in (0..=u8::MAX).zip(&weapon.triggers) {
+            for (slot, (_, effect)) in (0..=u8::MAX).zip(&authored.effects) {
+                let Some(effect) = effect.as_ref().filter(|effect| is_effect(effect)) else { continue };
+                if cues.iter().any(|cue| same_effect(&cue.opened.definition.tag, effect)) {
+                    continue;
+                }
+                let Some(opened) = self.open(effect, tags, done) else { continue };
+                let info = named.iter().find(|event| {
+                    matches!(event.trigger, EffectTrigger::Fire { .. }) && same_effect(&event.effect, effect)
+                });
+                let trigger = info.map_or(EffectTrigger::Fire { barrel, slot }, |event| event.trigger);
+                let marker = info.map_or("", |event| event.marker.as_str()).into();
+                let slot = WEAPON_SLOTS + ((u32::from(barrel) << 8) | u32::from(slot));
+                cues.push(WeaponCue { opened, marker, trigger, slot });
+            }
+        }
+        if !cues.is_empty() {
+            // CE's model-less vehicle gun runs its effect on the vehicle's
+            // markers. A weapon extending its parent also uses the holder.
+            let on_parent = weapon.extension_of_parent || (objects.game == GameId::HaloCe && objects.model_of(object).is_none());
+            let host = objects.get(object).and_then(|row| row.parent).filter(|_| on_parent).unwrap_or(object);
+            self.weapons.push(WeaponWatch { object, host, cues, reported: None });
         }
     }
 
@@ -652,6 +729,7 @@ impl StartedEffects {
         self.hangers.retain(|hanger| !family.contains(&hanger.wearer));
         self.devices.retain(|device| !family.contains(&device.object));
         self.shields.retain(|shield| !family.contains(&shield.object));
+        self.weapons.retain(|weapon| !family.contains(&weapon.object));
         for run in &mut self.runs {
             if run.effect.owner.is_some_and(|owner| family.contains(&owner)) {
                 run.stop(at);
@@ -702,6 +780,7 @@ impl StartedEffects {
         self.hangers = hangers;
         self.watch_devices(states, moment, &range);
         self.watch_shields(states, &range);
+        self.watch_weapons(states, &range);
         self.report(states, &range);
         self.last = Some(range);
         self.runs.retain(|run| run.over.is_none_or(|over| range.to - over < KEPT));
@@ -750,9 +829,13 @@ impl StartedEffects {
         }
         for device in &mut self.devices {
             (device.before, device.velocity, device.rising) = (None, 0.0, false);
+            device.reported_delay = None;
         }
         for shield in &mut self.shields {
             shield.state = None;
+        }
+        for weapon in &mut self.weapons {
+            weapon.reported = None;
         }
         self.starts.clear();
         self.flights.clear();
@@ -985,7 +1068,7 @@ impl StartedEffects {
         let looping = match hanger.hung {
             Hung::Creation => {
                 if fresh {
-                    let began = if range.first { range.to - row.age } else { range.from };
+                    let began = if range.first { range.to - states.age(hanger.at.object) } else { range.from };
                     hanger.run = Some(self.start(hanger, began, false));
                 }
                 return;
@@ -995,18 +1078,25 @@ impl StartedEffects {
         };
         let value = states.function(hanger.at.object, hanger.scales.primary);
         let on = value.on || (hanger.hung == Hung::Attachment { forced: true } && value.value > 0.0);
+        // Start watching a named function before its first transition. The
+        // next ObjectFunctionState retains history for names already watched.
+        let span = if hanger.scales.primary.is_none() {
+            None
+        } else {
+            states.function_state(hanger.at.object).and_then(|state| state.last_on(hanger.scales.primary, range.to))
+        };
         if hanger.opened.definition.game == GameId::HaloCe && looping {
-            self.hold_halo1(hanger, on, fresh, states, range);
+            self.hold_halo1(hanger, on, fresh, states, range, span);
             return;
         }
         match (on, hanger.run) {
             (true, None) => {
-                let began = came_on(hanger, fresh, states, range);
+                let began = came_on(hanger, fresh, states, range, span);
                 hanger.run = Some(self.start(hanger, began, looping));
             }
             (false, Some(run)) => {
                 hanger.run = None;
-                self.stop(run, went_off(hanger, states, range));
+                self.stop(run, went_off(span, range));
             }
             (true, Some(_)) | (false, None) => {}
         }
@@ -1014,7 +1104,7 @@ impl StartedEffects {
 
     /// Halo CE's: one effect for the object's life, which its function sends
     /// past its loop and lets begin again.
-    fn hold_halo1(&mut self, hanger: &mut Hanger, on: bool, fresh: bool, states: &ObjectStates, range: &Range) {
+    fn hold_halo1(&mut self, hanger: &mut Hanger, on: bool, fresh: bool, states: &ObjectStates, range: &Range, span: Option<OnSpan>) {
         if hanger.gone {
             return;
         }
@@ -1022,7 +1112,7 @@ impl StartedEffects {
         let live = run.filter(|(_, _, ended)| ended.is_none());
         match (on, live) {
             (true, None) => {
-                let since = came_on(hanger, fresh, states, range);
+                let since = came_on(hanger, fresh, states, range, span);
                 let through = run.and_then(|(_, _, ended)| ended).unwrap_or(f64::NEG_INFINITY);
                 hanger.leaving = false;
                 hanger.run = Some(self.start(hanger, since.max(through), true));
@@ -1035,7 +1125,7 @@ impl StartedEffects {
                 }
             }
             (false, Some((id, began, _))) if !hanger.leaving => {
-                let off = went_off(hanger, states, range);
+                let off = went_off(span, range);
                 if hanger.opened.definition.flags.deleted_when_inactive {
                     self.stop(id, off);
                     hanger.gone = true;
@@ -1068,12 +1158,24 @@ impl StartedEffects {
     /// on them, with its position as their A scale and its power as their B
     /// (Halo 4 0x140F2C790, Halo 2 Anniversary 0x140F2BCB0).
     fn watch_devices(&mut self, states: &ObjectStates, moment: &ObjectMoment<'_>, range: &Range) {
-        if moment.dt <= 0.0 && !range.first {
-            return;
-        }
         let mut devices = std::mem::take(&mut self.devices);
         for device in &mut devices {
             let Some(now) = states.row(device.object).device else { continue };
+            let inputs = Some([now.position, now.power]);
+            let delay = states.device_delay_started(device.object).filter(|&at| {
+                range.holds(at) && device.reported_delay != Some(at)
+            });
+            if let Some(at) = delay {
+                device.reported_delay = Some(at);
+                self.found.push((at, StepEvent { owner: Some(device.object), at: range.at(at), kind: StepEventKind::DeviceDelayStarted }));
+                if let Some(opened) = &device.delay {
+                    let start = Start::once(opened, EffectHost::Object(device.at), EffectTrigger::Named, DEVICE_SLOTS + 32, at);
+                    self.begin(Start { inputs, ..start });
+                }
+            }
+            if moment.dt <= 0.0 && !range.first {
+                continue;
+            }
             // A gear turns in a circle; the way it goes is its power's.
             let velocity = |before: &DeviceRest| match device.definition.gear {
                 Some(gear) => gear.velocity(now.power),
@@ -1098,7 +1200,6 @@ impl StartedEffects {
             if power.is_some() {
                 event(StepEventKind::DevicePower { power: now.power });
             }
-            let inputs = Some([now.position, now.power]);
             for (slot, (edge, opened)) in (DEVICE_SLOTS..).zip(&device.motion) {
                 if motion == Some(*edge) {
                     let start = Start::once(opened, EffectHost::Object(device.at), EffectTrigger::Device(*edge), slot, range.from);
@@ -1119,32 +1220,53 @@ impl StartedEffects {
     /// the warning's when the shield comes to them.
     fn watch_shields(&mut self, states: &ObjectStates, range: &Range) {
         let mut shields = std::mem::take(&mut self.shields);
+        let earliest = if range.first || range.jumped { range.to - PRE_ROLL } else { range.from };
         for shield in &mut shields {
-            let play = states.row(shield.object).shield_play;
-            let Some((play, rules)) = play.zip(shield.definition.shield.as_ref()) else {
-                shield.state = None;
-                continue;
-            };
-            let game = GameRules::of(Some(shield.definition.game)).shields;
-            let mut made = Vec::new();
-            if shield.state.is_none_or(|state| state.play != play) {
-                shield.state = Some(ShieldState::new(play, rules, game));
-                made.push((play.kind, play.at));
-            }
-            let Some(state) = shield.state.as_mut() else { continue };
-            let before = [state.recharge_began, state.precharge_began];
-            state.step(range.to, rules, game);
-            // A play of the recharge is that very effect.
-            let recharge = state.recharge_began.filter(|_| before[0].is_none() && play.kind != ShieldEvent::Recharging);
-            made.extend(recharge.map(|at| (ShieldEvent::Recharging, at)));
-            made.extend(state.precharge_began.filter(|_| before[1].is_none()).map(|at| (ShieldEvent::Precharge, at)));
+            let now = states.shield_state(shield.object).copied().filter(|now| now.play.at <= range.to).map(|mut now| {
+                now.precharge_began = now.precharge_began.filter(|&at| at <= range.to);
+                now.recharge_began = now.recharge_began.filter(|&at| at <= range.to);
+                now
+            });
+            let before = std::mem::replace(&mut shield.state, now);
+            let Some(now) = now else { continue };
+            let before = before.filter(|before| before.play == now.play);
+            let made = [
+                (now.play.kind, before.is_none().then_some(now.play.at)),
+                (ShieldEvent::Precharge, now.precharge_began.filter(|&at| now.play.kind != ShieldEvent::Precharge
+                    && before.and_then(|before| before.precharge_began) != Some(at))),
+                (ShieldEvent::Recharging, now.recharge_began.filter(|&at| now.play.kind != ShieldEvent::Recharging
+                    && before.and_then(|before| before.recharge_began) != Some(at))),
+            ];
             for (event, at) in made {
+                let Some(at) = at.filter(|&at| earliest <= at) else { continue };
                 let Some((opened, place, marker)) = &shield.effects[event as usize] else { continue };
                 let start = Start::once(opened, EffectHost::Object(*place), EffectTrigger::Shield(event), SHIELD_SLOTS + event as u32, at);
                 self.begin(Start { marker: Arc::clone(marker), ..start });
             }
         }
         self.shields = shields;
+    }
+
+    fn watch_weapons(&mut self, states: &ObjectStates, range: &Range) {
+        let mut weapons = std::mem::take(&mut self.weapons);
+        for weapon in &mut weapons {
+            let object = weapon.object;
+            let shots = weapon.new_shots(states.weapon_effects(object), range);
+            for (at, effect) in shots {
+                let Some(cue) = weapon.cues.iter().find(|cue| same_effect(&cue.opened.definition.tag, effect)) else { continue };
+                let permutations = &states.row(weapon.host).permutations;
+                let marker = find_marker_or_origin(states.objects(), weapon.host, &cue.marker, permutations);
+                let [primary, secondary] = cue.opened.setup.scales;
+                let start = Start::once(&cue.opened, EffectHost::Object(marker), cue.trigger, cue.slot, *at);
+                self.begin(Start {
+                    owner: Some(object),
+                    marker: Arc::clone(&cue.marker),
+                    scales: Scales { primary, secondary },
+                    ..start
+                });
+            }
+        }
+        self.weapons = weapons;
     }
 
     /// Brings every run to the end of the step, those too that one of them
@@ -1218,7 +1340,7 @@ fn read_inputs(
 }
 
 /// When a hanger's function, on now, came on.
-fn came_on(hanger: &Hanger, fresh: bool, states: &ObjectStates, range: &Range) -> f64 {
+fn came_on(hanger: &Hanger, fresh: bool, states: &ObjectStates, range: &Range, span: Option<OnSpan>) -> f64 {
     let settled = range.to - PRE_ROLL;
     if matches!(hanger.hung, Hung::Switch { .. }) || (fresh && !range.first) {
         return if fresh && !range.first { range.from } else { range.to };
@@ -1227,21 +1349,39 @@ fn came_on(hanger: &Hanger, fresh: bool, states: &ObjectStates, range: &Range) -
     if name.is_none() {
         return if range.first { settled } else { range.from };
     }
-    let object = hanger.at.object;
-    let span = states.objects().get(object).and_then(|object| object.functions.last_on(name, range.to)).filter(|span| span.ends.is_none());
+    let span = span.filter(|span| span.ends.is_none());
     if !range.first {
         // One that a panel moved tells nothing of when.
         return span.map(|span| span.begins).filter(|&begins| range.holds(begins)).unwrap_or(range.to);
     }
-    let made = range.to - states.row(object).age;
+    let made = range.to - states.age(hanger.at.object);
     span.map(|span| span.begins).filter(|&begins| begins > made).map_or(settled, |begins| begins.max(settled))
 }
 
 /// When a hanger's function, off now, went off.
-fn went_off(hanger: &Hanger, states: &ObjectStates, range: &Range) -> f64 {
-    let object = states.objects().get(hanger.at.object);
-    let span = object.and_then(|object| object.functions.last_on(hanger.scales.primary, range.to));
+fn went_off(span: Option<OnSpan>, range: &Range) -> f64 {
     span.and_then(|span| span.ends).filter(|&ends| range.holds(ends)).unwrap_or(range.to)
+}
+
+impl WeaponWatch {
+    fn new_shots<'a>(&mut self, shots: &'a [(f64, TagReference)], range: &Range) -> Vec<&'a (f64, TagReference)> {
+        let previous = self.reported;
+        let mut shots: Vec<_> = shots.iter().filter(|(at, _)| {
+            range.holds_shot(*at) && previous.is_none_or(|(last, _)| last <= *at)
+        }).collect();
+        shots.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut duplicate = previous.map_or(0, |(_, count)| count);
+        shots.retain(|(at, _)| {
+            if previous.is_some_and(|(last, _)| last == *at) && duplicate > 0 {
+                duplicate -= 1;
+                return false;
+            }
+            let count = self.reported.filter(|(last, _)| *last == *at).map_or(1, |(_, count)| count + 1);
+            self.reported = Some((*at, count));
+            true
+        });
+        shots
+    }
 }
 
 fn frame_of(host: &EffectHost, place: &PlaceAt, flights: &BTreeMap<u32, [f32; 12]>, states: &ObjectStates) -> [f32; 12] {
@@ -1692,5 +1832,18 @@ mod tests {
         }
         assert_eq!(ended, 1);
         assert!(!started.moves());
+    }
+
+    #[test]
+    fn simultaneous_shots_are_delivered_once_even_when_the_row_keeps_them() {
+        let object = ObjectIndex(1);
+        let mut weapon = WeaponWatch { object, host: object, cues: Vec::new(), reported: None };
+        let range = Range { from: 10.01, to: 10.1, first: false, jumped: false, ticks: [300.0, 303.0], rate: 30.0 };
+        let shot = |at| (at, TagReference { group: Some(u32::from_be_bytes(*b"effe")), path: r"fx\shot".to_owned() });
+        let mut rows = vec![shot(10.0), shot(9.8), shot(10.0)];
+        assert_eq!(weapon.new_shots(&rows, &range).len(), 2, "both shots from the accepted ticks");
+        assert!(weapon.new_shots(&rows, &range).is_empty(), "a paused or repeated frame must not fire again");
+        rows.push(shot(10.0));
+        assert_eq!(weapon.new_shots(&rows, &range).len(), 1, "another shot at that time is distinct");
     }
 }

@@ -15,7 +15,7 @@
 use crate::bitmaps::bitmap_group_halo1::CeSecondaryMap;
 use crate::effects::effect_rules::EffectRules;
 use crate::effects::effect_world::{DecalRequest, PartKey, WorldStep};
-use crate::effects::effects::definition::{EffectPartKind, EffectTrigger};
+use crate::effects::effects::definition::EffectPartKind;
 use crate::effects::effects::started::{EffectHost, StartedEffects};
 use crate::effects::effects_halo1::sim::EffectParticles;
 use crate::effects::particle_systems_halo1::CeParticleSystemDefinition;
@@ -25,8 +25,7 @@ use crate::effects::surroundings::Surroundings;
 use crate::game::game_clock::{SimClock, StepPolicy};
 use crate::game::game_time_halo1::{PRE_ROLL, STEP};
 use crate::math::random_math_halo1::CeRandom;
-use crate::objects::object_attachments::{Carried, Scales};
-use crate::objects::object_functions::names::FunctionName;
+use crate::objects::object_attachments::Carried;
 use crate::objects::object_placement::{LevelObjects, ObjectIndex, ObjectOrigin};
 use crate::objects::widgets_halo1::{CeWidgets, WidgetDefinition};
 use crate::render::render_blend_halo1::FramebufferBlend;
@@ -285,7 +284,6 @@ impl ClassicEffectWorld {
     /// besides sprites and decals: their lights, sounds and trails, which
     /// belong to other worlds. After [`Self::step`].
     pub(crate) fn start_effects(&mut self, started: &mut StartedEffects) {
-        const UNSCALED: Scales = Scales { primary: FunctionName::NONE, secondary: FunctionName::NONE };
         for made in self.effects.take_made() {
             let others = made.definition.events.iter().flat_map(|event| &event.parts).any(|part| match &part.kind {
                 EffectPartKind::CeSystem(_) | EffectPartKind::Decal(_) | EffectPartKind::Other(_) => false,
@@ -309,7 +307,7 @@ impl ClassicEffectWorld {
             });
             if others {
                 let host = EffectHost::World { frame: made.frame, cluster: made.cluster };
-                let run = started.play(&made.definition.tag, host, EffectTrigger::Named, UNSCALED, made.at);
+                let run = started.play_particle(&made.definition.tag, host, made.impact, made.at);
                 self.effects.leave_out(run);
             }
         }

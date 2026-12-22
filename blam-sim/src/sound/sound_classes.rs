@@ -812,7 +812,7 @@ fn sound_classes_reference<'a>(sound_globals: Option<&TagStruct<'a>>, h2_remaste
 /// form of a `sound`, which may not ask for [`SoundTables`] (its layer is the
 /// lower one). `None` for a class or a table that is not there; the notes on
 /// it are the table's to give.
-fn read_class_row<T>(tags: &Tags, class: Option<u16>, read: impl FnOnce(&TagStruct<'_>) -> T) -> Result<Option<T>, TagLoadError> {
+fn read_class_row<T>(tags: &Tags, class: Option<u16>, read: impl FnOnce(u16, Option<TagStruct<'_>>) -> Option<T>) -> Result<Option<T>, TagLoadError> {
     let Some(class) = class else { return Ok(None) };
     let globals = match tags.tag(GLOBALS) {
         Ok(globals) => Some(globals),
@@ -826,20 +826,27 @@ fn read_class_row<T>(tags: &Tags, class: Option<u16>, read: impl FnOnce(&TagStru
     let reference = sound_classes_reference(sound_globals.as_ref(), false, &mut notes);
     let Some(tag) = noted_tag(tags, "sound_classes", reference, &mut notes)? else { return Ok(None) };
     let row = tag.root().block_containing("sound classes").and_then(|block| block.element(usize::from(class)));
-    Ok(row.map(|row| read(&row)))
+    Ok(read(class, row))
 }
 
 /// Whether Reach's class `class` keeps every language
 /// ([`SoundClass::keeps_every_language`]). False for a class that is not
 /// there.
 pub(crate) fn reach_class_keeps_every_language(tags: &Tags, class: Option<u16>) -> Result<bool, TagLoadError> {
-    Ok(read_class_row(tags, class, keeps_every_language)?.unwrap_or(false))
+    Ok(read_class_row(tags, class, |_, row| row.as_ref().map(keeps_every_language))?.unwrap_or(false))
 }
 
 /// [`SoundClass::multilingual`] of the class `class` of Halo 3, ODST and
 /// Reach, whose rows say it themselves.
 pub(crate) fn class_is_multilingual(tags: &Tags, class: Option<u16>) -> Result<Option<bool>, TagLoadError> {
-    read_class_row(tags, class, |row| flag(row, "internal flags", "multilingual"))
+    read_class_row(tags, class, |index, row| {
+        if tags.game() == Some(GameId::Halo3Odst)
+            && let Some(defaults) = ODST_CLASSES.get(usize::from(index)).copied().flatten()
+        {
+            return Some(defaults.internal & 0x80 != 0);
+        }
+        row.as_ref().map(|row| flag(row, "internal flags", "multilingual"))
+    })
 }
 
 /// [`SoundClass::keeps_every_language`] of a `sound classes` row.
@@ -872,6 +879,7 @@ fn read_tag_classes(tags: &Tags, sound_globals: Option<&TagStruct<'_>>, game: Ga
     // Halo 2: each row's `valid` bits as the tag stores them, for the load's
     // postprocess ([`halo2_postprocess_classes`]).
     let mut halo2_validity: Vec<Halo2RowValidity> = Vec::new();
+    let mut odst_validity = Vec::new();
     for (index, class) in block.iter().enumerate() {
         let distances = bounds(&class, "distance bounds").unwrap_or_else(|| (number_deep(&class, "minimum distance", 2).unwrap_or(0.0), number_deep(&class, "maximum distance", 2).unwrap_or(0.0)));
         // Reach on: the whole `distance parameters` struct, by name (absent
@@ -884,6 +892,9 @@ fn read_tag_classes(tags: &Tags, sound_globals: Option<&TagStruct<'_>>, game: Ga
         let postpone = class.field_ci("cache miss mode").is_some_and(|field| field.enum_is("postpone"));
         if game == GameId::Halo2 {
             halo2_validity.push(Halo2RowValidity { valid: internal("valid"), doppler_factor: internal("valid doppler factor"), obstruction_factor: internal("valid obstruction factor") });
+        }
+        if game == GameId::Halo3Odst {
+            odst_validity.push(class.field("internal flags").and_then(|field| field.flag_bits()).unwrap_or(0));
         }
         out.classes.push(SoundClass {
             index: u16::try_from(index).unwrap_or(u16::MAX),
@@ -973,10 +984,164 @@ fn read_tag_classes(tags: &Tags, sound_globals: Option<&TagStruct<'_>>, game: Ga
     if game == GameId::Halo2 {
         halo2_postprocess_classes(&mut out.classes, &halo2_validity);
     }
+    if game == GameId::Halo3Odst {
+        odst_postprocess_classes(&mut out.classes, &odst_validity);
+    }
     if game == GameId::Halo3 {
         halo3_postprocess_mix_values(&mut out.classes);
     }
     Ok(out)
+}
+
+// ---- ODST: its own executable defaults, not Halo 3's cache mix ----
+
+#[derive(Clone, Copy)]
+struct OdstClass {
+    name: &'static str,
+    limits: [u16; 2],
+    preemption: u32,
+    priority: i16,
+    postpone: bool,
+    distances: [f32; 2],
+    lower_gain: f32,
+    internal: u16,
+    /// Air reverb, underwater reverb, underwater direct path (dB). The
+    /// other propagation fields in the initializer are zero.
+    propagation: [f32; 3],
+    bind: u8,
+    suppress_third_person: bool,
+}
+
+const ODST_STANDARD: [f32; 3] = [-6.0206, 0.0, -3.0];
+const ODST_SPEECH: [f32; 3] = [-14.0, 0.0, -3.0];
+const ODST_DRY: [f32; 3] = [-64.0, -64.0, 0.0];
+const ODST_SAME: [f32; 3] = [-6.0206, -6.0206, 0.0];
+
+const fn odst(name: &'static str, limits: [u16; 2], preemption: u32, priority: i16, postpone: bool, distances: [f32; 2], lower_gain: f32, internal: u16, propagation: [f32; 3]) -> OdstClass {
+    OdstClass { name, limits, preemption, priority, postpone, distances, lower_gain, internal, propagation, bind: 0, suppress_third_person: false }
+}
+
+/// MCC Sapien initializes these rows at `0x14000C820` (and the common
+/// -6.0206 dB propagation tuple at `0x14000EA40`). The loader ignores all
+/// rows whose names contain `!`. Only fields the simulation consumes are
+/// represented here.
+const ODST_CLASSES: [Option<OdstClass>; 64] = [
+    Some(odst("projectile_impact", [6, 4], 100, 4, false, [1.4, 8.0], 0.0, 0, ODST_STANDARD)),
+    Some(odst("projectile_detonation", [4, 1], 200, 5, true, [1.0, 120.0], 0.0, 0, ODST_STANDARD)),
+    Some(odst("projectile_flyby", [6, 4], 100, 4, false, [1.4, 8.0], 0.0, 0, ODST_STANDARD)),
+    Some(odst("projectile_detonation_lod", [4, 1], 200, 5, true, [1.0, 120.0], 0.0, 0, ODST_STANDARD)),
+    Some(odst("weapon_fire", [8, 2], 0, 4, true, [4.0, 70.0], 0.0, 0, ODST_STANDARD)),
+    Some(odst("weapon_ready", [4, 1], 500, 4, true, [1.0, 9.0], 0.0, 8, ODST_STANDARD)),
+    Some(odst("weapon_reload", [8, 2], 500, 4, true, [1.0, 9.0], 0.0, 8, ODST_STANDARD)),
+    Some(odst("weapon_empty", [4, 1], 60, 4, true, [1.0, 9.0], 0.0, 0, ODST_STANDARD)),
+    Some(odst("weapon_charge", [4, 1], 500, 4, true, [1.0, 9.0], 0.0, 0, ODST_STANDARD)),
+    Some(odst("weapon_overheat", [4, 1], 500, 4, true, [1.0, 9.0], 0.0, 0, ODST_STANDARD)),
+    Some(odst("weapon_idle", [4, 1], 500, 4, true, [1.0, 9.0], 0.0, 8, ODST_STANDARD)),
+    Some(odst("weapon_melee", [4, 1], 500, 4, true, [1.0, 9.0], 0.0, 0, ODST_STANDARD)),
+    Some(odst("weapon_animation", [4, 1], 500, 4, true, [1.0, 9.0], 0.0, 8, ODST_STANDARD)),
+    Some(odst("object_impacts", [4, 1], 100, 3, true, [0.5, 3.0], -20.0, 0, ODST_STANDARD)),
+    Some(odst("particle_impacts", [4, 1], 100, 3, false, [0.5, 3.0], -20.0, 0, ODST_STANDARD)),
+    Some(odst("weapon_fire_lod", [4, 1], 1000, 3, false, [0.5, 3.0], -20.0, 0, ODST_STANDARD)),
+    None,
+    None,
+    Some(odst("unit_footsteps", [4, 1], 200, 3, false, [0.9, 10.0], 0.0, 0, ODST_STANDARD)),
+    Some(odst("unit_dialog", [4, 1], 100, 3, true, [3.0, 20.0], -20.0, 0x82, ODST_SPEECH)),
+    Some(odst("unit_animation", [8, 2], 500, 4, true, [1.0, 9.0], 0.0, 8, ODST_STANDARD)),
+    None,
+    Some(odst("vehicle_collision", [4, 2], 400, 3, false, [1.4, 8.0], 0.0, 0, ODST_STANDARD)),
+    Some(odst("vehicle_engine", [8, 3], 100, 3, true, [1.4, 8.0], 0.0, 0, ODST_SPEECH)),
+    Some(odst("vehicle_animation", [10, 2], 500, 4, true, [1.0, 9.0], 0.0, 8, ODST_STANDARD)),
+    Some(odst("vehicle_engine_lod", [8, 3], 100, 3, true, [1.4, 8.0], 0.0, 0, ODST_SPEECH)),
+    Some(odst("device_door", [4, 1], 100, 2, true, [0.9, 5.0], 0.0, 0, ODST_STANDARD)),
+    None,
+    Some(odst("device_machinery", [4, 1], 100, 1, true, [0.9, 5.0], 0.0, 0, ODST_STANDARD)),
+    Some(odst("device_stationary", [4, 1], 100, 1, true, [0.9, 5.0], 0.0, 0, ODST_STANDARD)),
+    None,
+    None,
+    Some(odst("music", [4, 4], 100, 2, true, [0.9, 5.0], -20.0, 4, ODST_DRY)),
+    Some(odst("ambient_nature", [4, 1], 100, 1, true, [0.9, 5.0], -20.0, 0, ODST_DRY)),
+    Some(odst("ambient_machinery", [4, 1], 100, 1, true, [0.9, 5.0], -20.0, 0, ODST_DRY)),
+    Some(odst("ambient_stationary", [4, 1], 100, 1, true, [0.5, 3.0], -20.0, 0x20, ODST_DRY)),
+    Some(odst("huge_ass", [4, 1], 100, 1, true, [100.0, 300.0], 0.0, 0, ODST_SAME)),
+    Some(odst("object_looping", [4, 1], 100, 3, true, [0.5, 3.0], -20.0, 0, ODST_STANDARD)),
+    Some(odst("cinematic_music", [4, 4], 100, 2, true, [0.9, 5.0], -20.0, 4, ODST_DRY)),
+    None,
+    None,
+    Some(odst("ambient_flock", [4, 1], 100, 1, true, [0.9, 5.0], -20.0, 0, ODST_DRY)),
+    Some(odst("no_pad", [4, 1], 100, 1, true, [0.9, 5.0], 0.0, 0, ODST_STANDARD)),
+    Some(odst("no_pad_stationary", [4, 1], 100, 1, true, [0.9, 5.0], 0.0, 0, ODST_STANDARD)),
+    Some(odst("arg", [4, 4], 100, 6, true, [3.0, 20.0], -20.0, 0x86, ODST_SPEECH)),
+    Some(odst("cortana_mission", [4, 4], 100, 6, true, [3.0, 20.0], -20.0, 0x86, ODST_DRY)),
+    Some(odst("cortana_gravemind_channel", [4, 4], 100, 5, true, [3.0, 20.0], -20.0, 0x86, ODST_DRY)),
+    Some(odst("mission_dialog", [4, 4], 100, 6, true, [3.0, 20.0], -20.0, 0x86, ODST_SPEECH)),
+    Some(odst("cinematic_dialog", [4, 4], 100, 6, true, [3.0, 20.0], -20.0, 0x86, ODST_SPEECH)),
+    Some(odst("scripted_cinematic_foley", [4, 4], 100, 2, true, [0.9, 5.0], -20.0, 4, ODST_DRY)),
+    Some(odst("game_event", [4, 1], 100, 5, true, [3.0, 20.0], 0.0, 0, ODST_SAME)),
+    Some(odst("ui", [4, 1], 100, 5, true, [3.0, 20.0], 0.0, 0, ODST_SAME)),
+    Some(odst("test", [16, 16], 100, 0, true, [1.0, 1000.0], 0.0, 0, ODST_SAME)),
+    Some(odst("multilingual_test", [16, 16], 100, 0, true, [1.0, 1000.0], 0.0, 0x80, ODST_SAME)),
+    Some(odst("ambient_nature_details", [4, 1], 100, 1, false, [0.9, 5.0], -20.0, 0, ODST_DRY)),
+    Some(odst("ambient_machinery_details", [4, 1], 100, 1, false, [0.9, 5.0], -20.0, 0, ODST_DRY)),
+    Some(OdstClass { bind: 2, ..odst("inside_surround_tail", [4, 1], 200, 5, true, [8.0, 120.0], 0.0, 0, ODST_STANDARD) }),
+    Some(OdstClass { bind: 1, ..odst("outside_surround_tail", [4, 1], 200, 5, true, [8.0, 120.0], 0.0, 0, ODST_STANDARD) }),
+    Some(odst("vehicle_detonation", [4, 1], 200, 5, true, [8.0, 120.0], 0.0, 0, ODST_STANDARD)),
+    Some(odst("ambient_detonation", [4, 1], 200, 5, false, [8.0, 120.0], 0.0, 0, ODST_STANDARD)),
+    Some(OdstClass { bind: 2, suppress_third_person: true, ..odst("first_person_inside", [1, 1], 200, 5, true, [8.0, 120.0], 0.0, 0, ODST_STANDARD) }),
+    Some(OdstClass { bind: 1, suppress_third_person: true, ..odst("first_person_outside", [1, 1], 200, 5, true, [8.0, 120.0], 0.0, 0, ODST_STANDARD) }),
+    Some(OdstClass { suppress_third_person: true, ..odst("first_person_anywhere", [1, 1], 200, 5, true, [8.0, 120.0], 0.0, 0, ODST_STANDARD) }),
+    Some(odst("ui_pda", [4, 1], 100, 5, true, [3.0, 20.0], 0.0, 0, [0.0; 3])),
+];
+
+/// MCC Sapien `0x140512240` → `0x140513350`: a named invalid row takes
+/// the initializer's whole row. For valid rows only unvalidated inputs
+/// get defaults. The executable supplies the semantic internal flags.
+fn odst_postprocess_classes(classes: &mut Vec<SoundClass>, validity: &[u64]) {
+    let stored = classes.len();
+    classes.resize_with(ODST_CLASSES.len(), || SoundClass::unlimited(0, "", 0.0, 0.0));
+    for (index, (class, defaults)) in classes.iter_mut().zip(ODST_CLASSES).enumerate() {
+        if index >= stored {
+            class.index = index as u16;
+            class.doppler_factor = 0.0;
+            class.transmission_multiplier = 0.0;
+        }
+        let Some(defaults) = defaults else { continue };
+        let stored_bits = validity.get(index).copied().unwrap_or(0);
+        let valid = stored_bits & 1 != 0;
+        let bits = if valid { stored_bits } else { u64::from(defaults.internal) };
+        if !valid {
+            let [minimum, maximum] = defaults.distances;
+            *class = SoundClass::unlimited(index as u16, defaults.name, minimum, maximum);
+            [class.max_sounds_per_tag, class.max_sounds_per_object] = defaults.limits;
+            class.preemption_time_ms = defaults.preemption;
+            class.priority = defaults.priority;
+            class.cache_miss_mode = if defaults.postpone { CacheMissMode::Postpone } else { CacheMissMode::Discard };
+            class.gain_lower_db = defaults.lower_gain;
+            class.room_gain_db = defaults.propagation[0];
+            class.doppler_factor = 0.0;
+            class.odst_gate.bind_outside = defaults.bind & 1 != 0;
+            class.odst_gate.bind_inside = defaults.bind & 2 != 0;
+        }
+        if bits & 0x20 == 0 {
+            class.doppler_factor = if defaults.internal & 2 != 0 { 0.0 } else { 1.0 };
+        }
+        if !valid || bits & 0x40 == 0 {
+            class.transmission_multiplier = 1.0;
+        }
+        if !valid || bits & 0x100 == 0 {
+            class.underwater_room_gain_db = defaults.propagation[1];
+            class.underwater_direct_gain_db = defaults.propagation[2];
+            class.underwater_base_obstruction = 0.0;
+            class.underwater_base_occlusion = 0.0;
+        }
+        if !valid || bits & 0x200 == 0 {
+            class.odst_gate.suppress_first_person = false;
+            class.odst_gate.suppress_third_person = defaults.suppress_third_person;
+        }
+        defaults.name.clone_into(&mut class.name);
+        class.is_speech = defaults.internal & 2 != 0;
+        class.stops_with_object = defaults.internal & 8 != 0;
+        class.multilingual = defaults.internal & 0x80 != 0;
+    }
 }
 
 // ---- Halo 2: the load's postprocess from the executable's table ----
@@ -1590,6 +1755,37 @@ mod tests {
         assert!(mission.is_speech && mission.multilingual);
         assert_eq!((mission.default_minimum_distance, mission.default_maximum_distance, mission.priority, mission.room_gain_db, mission.gain_lower_db), (3.0, 20.0, 6, -14.0, -20.0));
         assert!(at(20).stops_with_object && at(24).stops_with_object && !at(32).stops_with_object);
+    }
+
+    #[test]
+    fn odst_classes_apply_their_own_defaults_and_validity_bits() {
+        use blam_tags::{TagFieldData, TagFile};
+        let path = test_kits::definitions_root().join("halo3odst_mcc").join("sound_classes.json");
+        let mut tag = TagFile::new(&path).expect("ODST sound classes");
+        {
+            let mut root = tag.root_mut();
+            let mut field = root.field_mut("sound classes").expect("class block");
+            let mut block = field.as_block_mut().expect("class rows");
+            for _ in 0..20 {
+                block.add_element();
+            }
+            let mut speech = block.element_mut(19).expect("unit dialog");
+            assert_eq!(speech.set_flags("internal flags", &["valid", "valid underwater propagation"], true), 2);
+            speech.field_mut("underwater reverb gain").expect("room field").set(TagFieldData::Real(-8.0)).expect("a real");
+        }
+        let kit = test_kits::documents(GameId::Halo3Odst, vec![(b"sncl", SOUND_CLASSES_PATH, tag)]);
+        let tags = kit.tags();
+        let tables = tags.runtime::<SoundTables>(GLOBALS, &false).expect("the assembled class table");
+        assert_eq!(tables.classes.classes.len(), 64);
+        let class = |index| tables.classes.class(Some(index)).expect("a class row");
+        let fire = class(4);
+        assert_eq!((fire.default_minimum_distance, fire.default_maximum_distance, fire.gain_db), (4.0, 70.0, 0.0));
+        let speech = class(19);
+        assert!(speech.is_speech && speech.multilingual);
+        assert_eq!((speech.underwater_room_gain_db, speech.doppler_factor, speech.transmission_multiplier), (-8.0, 0.0, 1.0));
+        assert_eq!(class(35).doppler_factor, 0.0, "the built-in row validates its stored zero");
+        assert!(class(60).odst_gate.bind_inside && class(60).odst_gate.suppress_third_person);
+        assert_eq!(class_is_multilingual(&tags, Some(53)).expect("multilingual routing"), Some(true));
     }
 
     /// The globals of `definitions`, with a `materials` row for each of

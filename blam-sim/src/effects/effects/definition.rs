@@ -834,11 +834,12 @@ impl AttachedEffects {
 
 /// Where in an object's tag a reference stands.
 #[derive(Clone, Copy, Default)]
-struct Inside {
+struct Inside<'a> {
     /// The element of `barrels` (Halo CE: `triggers`).
     barrel: Option<u8>,
     /// The element of its `firing effects`.
     slot: Option<u8>,
+    barrel_marker: &'a str,
     equipment: bool,
 }
 
@@ -905,7 +906,7 @@ fn free_name(field: &str, path: &str, marker: &str, taken: &BTreeSet<String>) ->
 
 /// Every effect reference under `holder`, but for its `attachments`, which run
 /// by their functions.
-fn collect_event_effects(holder: TagStruct<'_>, inside: Inside, found: &mut Vec<NamedEffect>) {
+fn collect_event_effects<'a>(holder: TagStruct<'a>, inside: Inside<'a>, found: &mut Vec<NamedEffect>) {
     for field in holder.fields() {
         let name = field.clean_name();
         let name = &*name;
@@ -914,18 +915,20 @@ fn collect_event_effects(holder: TagStruct<'_>, inside: Inside, found: &mut Vec<
         }
         if field.field_type() == TagFieldType::TagReference {
             let effect = holder.reference(name).filter(|tag| tag.group == u32::from_be_bytes(EFFECT));
-            found.extend(effect.map(|tag| NamedEffect {
-                field: name.to_owned(),
-                tag: named(tag),
-                marker: marker_beside(holder, name),
-                trigger: trigger_of(name, inside),
+            found.extend(effect.map(|tag| {
+                let trigger = trigger_of(name, inside);
+                let mut marker = marker_beside(holder, name);
+                if marker.is_empty() && matches!(trigger, EffectTrigger::Fire { .. }) {
+                    marker = inside.barrel_marker.to_owned();
+                }
+                NamedEffect { field: name.to_owned(), tag: named(tag), marker, trigger }
             }));
         } else if let Some(child) = field.as_struct() {
             collect_event_effects(child, inside, found);
         } else if let Some(block) = field.as_block() {
             for (index, element) in (0..=u8::MAX).zip(block.iter()) {
                 let inside = match name {
-                    "barrels" | "triggers" => Inside { barrel: Some(index), ..inside },
+                    "barrels" | "triggers" => Inside { barrel: Some(index), barrel_marker: element.string_id("optional barrel marker name"), ..inside },
                     "firing effects" => Inside { slot: Some(index), ..inside },
                     _ => inside,
                 };
@@ -937,7 +940,7 @@ fn collect_event_effects(holder: TagStruct<'_>, inside: Inside, found: &mut Vec<
     }
 }
 
-fn trigger_of(field: &str, inside: Inside) -> EffectTrigger {
+fn trigger_of(field: &str, inside: Inside<'_>) -> EffectTrigger {
     match (field, inside.barrel, inside.slot) {
         ("firing effect", Some(barrel), Some(slot)) => EffectTrigger::Fire { barrel, slot },
         ("open (up)", ..) => EffectTrigger::Device(DeviceMotionEdge::OpeningStarted),
@@ -1036,7 +1039,7 @@ mod tests {
 
     #[test]
     fn a_firing_effect_knows_its_barrel() {
-        let inside = Inside { barrel: Some(1), slot: Some(2), equipment: false };
+        let inside = Inside { barrel: Some(1), slot: Some(2), ..Inside::default() };
         assert_eq!(trigger_of("firing effect", inside), EffectTrigger::Fire { barrel: 1, slot: 2 });
         assert_eq!(trigger_of("misfire effect", inside), EffectTrigger::Named);
         assert_eq!(trigger_of("activate effect", Inside { equipment: true, ..Inside::default() }), EffectTrigger::Equipment);
