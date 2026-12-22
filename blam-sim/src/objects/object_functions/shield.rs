@@ -1,9 +1,12 @@
-//! An object's shield through a play of its shield effects (OBJ-FX): the
-//! Effects card's collapse and recharge effects run the shield the way the
-//! game's damage does, so what reads the shield's state (`shield_vitality`,
-//! `shield_depleted`, `current_shield_damage`: the shield shell, its sounds
-//! and effects) sees the collapse and the recharge, and the recharge (and
-//! Reach's pre-recharge) plays its own effect when the game would.
+//! An object's shield through a play of its shield effects: playing the
+//! collapse or the recharge runs the shield the way the game's damage does, so
+//! what reads the shield's state (`shield_vitality`, `shield_depleted`,
+//! `current_shield_damage`: the shield shell, its sounds and effects) sees the
+//! collapse and the recharge, and the recharge (and Reach's pre-recharge)
+//! starts its own effect when the game would.
+//!
+//! The play is stepped with the object that has it ([`ShieldState::step`]): a
+//! frame costs the ticks since the last one, not those since the collapse.
 //!
 //! **Halo 3 and ODST** (MCC `halo3_dllcache_play.dll`, PDB-named, Ares'
 //! source), the model's `new damage info[0]/shield`:
@@ -66,7 +69,8 @@
 //! `current_shield_damage` from the object (+0x150), which the aftermath
 //! (0x14130E270) sets to `min(1, current + damage)` and the decay
 //! (0x141313880, from 0x141313530 with the depleted flag) holds at 0 while
-//! the shield is depleted.
+//! the shield is depleted. **Halo 2 Anniversary** is this engine and reads the
+//! same damage sections, not Halo 2's `new damage info`.
 //!
 //! **Halo 2** (MCC `halo2_tag_test.exe`, unnamed): Halo 3's run, from the
 //! same fields of `new damage info[0]` (beside the body's): the shield
@@ -79,7 +83,7 @@
 //! would take for the shields to fully recharge" (its field's own words).
 //!
 //! A play of the recharge effect starts the shield empty with its stun run
-//! out: the recharge begins at once (the effect is the press's).
+//! out: the recharge begins at once, and the effect is the one just played.
 //!
 //! Not modelled: difficulty's enemy recharge scale and multiplayer traits (a
 //! preview has neither: 1), the overcharge. Reach recharges a unit's sections
@@ -88,36 +92,55 @@
 
 use std::sync::Arc;
 
-use crate::objects::object_functions::FunctionInputs;
-use blam_tags::TagFunction;
+use blam_tags::game::GameId;
+use blam_tags::{TagFieldData, TagFunction, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
 
-/// The game's ticks a second: MCC's 60 for every game the shield runs for
-/// (Halo 2, Halo 3, ODST, Reach and Halo 4; `game_rules::MCC_TICK_RATE`).
-/// Each use is the tick rate's: the stun is `game_seconds_to_ticks_round`
-/// (Ares `damage.cpp:4205`), the recharge `game_tick_length · velocity`, the
-/// decay `1 / (game_tick_rate · time)`.
-const TICK_RATE: f32 = crate::game::game_rules::MCC_TICK_RATE;
-/// `k_current_damage_decay_time_default` (MCC H3 0x180F0E784).
-const CURRENT_DAMAGE_DECAY_TIME: f32 = 2.0;
-/// The most a play is run for, in ticks: past it the shield is long whole.
-const MOST_TICKS: u32 = TICK_RATE as u32 * 600;
+use crate::game::game_rules::{GameRules, HALO1_TICK_RATE, MCC_TICK_RATE};
+use crate::math::function_definitions::tag_function_at;
+use crate::objects::object_functions::names::FunctionName;
+use crate::objects::object_functions::read::FunctionInputs;
+use crate::tag_files::tag_fields::nth_field;
 
-/// The function names the game's shield state goes by.
-pub const SHIELD_VITALITY: &str = "shield_vitality";
-pub const ACTIVE_SHIELD_VITALITY: &str = "active_shield_vitality";
-pub const SHIELD_DEPLETED: &str = "shield_depleted";
-pub const CURRENT_SHIELD_DAMAGE: &str = "current_shield_damage";
+/// How a game runs its shields.
+#[derive(Debug, Clone, Copy)]
+pub struct ShieldRules {
+    /// Each use is the tick rate's: the stun is `game_seconds_to_ticks_round`
+    /// (Ares `damage.cpp:4205`), the recharge `game_tick_length · velocity`,
+    /// the decay `1 / (game_tick_rate · time)`.
+    pub tick_rate: f32,
+    /// `k_current_damage_decay_time_default` (MCC H3 0x180F0E784), seconds.
+    pub damage_decay_time: f32,
+    /// The most a play is run for, seconds: past it the shield is long whole.
+    pub most_play_seconds: f32,
+    /// Its shield is one of the `damage sections` of the model's `damage info`,
+    /// not of the `new damage info`.
+    pub reads_sections: bool,
+}
 
-/// Halo 3's event fields whose plays run the shield.
-const H3_DEPLETED_FIELD: &str = "shield depleted effect";
-const H3_RECHARGING_FIELD: &str = "shield recharging effect";
+impl ShieldRules {
+    /// Halo CE's shield is in its collision model; no play runs it.
+    pub const HALO1: Self = Self { tick_rate: HALO1_TICK_RATE, ..Self::HALO2 };
+    pub const HALO2: Self =
+        Self { tick_rate: MCC_TICK_RATE, damage_decay_time: 2.0, most_play_seconds: 600.0, reads_sections: false };
+    pub const HALO3: Self = Self::HALO2;
+    pub const ODST: Self = Self::HALO3;
+    pub const REACH: Self = Self { reads_sections: true, ..Self::HALO3 };
+    pub const HALO4: Self = Self::REACH;
+    pub const H2A: Self = Self::HALO4;
+    pub const PLAIN: Self = Self::HALO4;
 
-/// How a game runs its shield.
+    fn ticks_of(&self, seconds: f32) -> u32 {
+        (seconds * self.tick_rate).round().max(0.0) as u32
+    }
+}
+
+/// How a shield recharges.
 #[derive(Debug, Clone)]
 pub enum ShieldModel {
-    /// Halo 3's and ODST's.
+    /// Halo 2's, Halo 3's and ODST's.
     Halo3,
-    /// Reach's damage section.
+    /// A damage section, from Reach on.
     Reach {
         /// `pre recharge effect warn time`, seconds.
         warn: f32,
@@ -128,9 +151,38 @@ pub enum ShieldModel {
     },
 }
 
+/// The same curve, not one that works out the same.
+impl PartialEq for ShieldModel {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Halo3, Self::Halo3) => true,
+            (Self::Reach { warn, curve, fractions }, Self::Reach { warn: other_warn, curve: other_curve, fractions: other_fractions }) => {
+                let same_curve = match (curve, other_curve) {
+                    (Some(curve), Some(other)) => Arc::ptr_eq(curve, other),
+                    (None, None) => true,
+                    (Some(_), None) | (None, Some(_)) => false,
+                };
+                warn == other_warn && same_curve && fractions == other_fractions
+            }
+            (Self::Halo3, Self::Reach { .. }) | (Self::Reach { .. }, Self::Halo3) => false,
+        }
+    }
+}
+
+/// One of the effects a shield makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShieldEvent {
+    /// The shield collapses.
+    Depleted,
+    /// It begins to recharge.
+    Recharging,
+    /// From Reach on: a moment before it begins to.
+    Precharge,
+}
+
 /// What an object's model says of its shield.
-#[derive(Debug, Clone)]
-pub struct ShieldRules {
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectShieldRules {
     pub model: ShieldModel,
     /// The stun, seconds.
     pub stun: f32,
@@ -138,404 +190,345 @@ pub struct ShieldRules {
     pub recharge: f32,
     /// The recharge effect plays only from empty.
     pub only_when_empty: bool,
-    /// The name the collapse's effect plays under (`event_function_name`).
-    pub depleted_effect: Option<String>,
-    /// The name the recharge's effect plays under, which a collapse starts
-    /// when the shield begins to recharge.
-    pub recharging_effect: Option<String>,
-    /// Reach: the name the pre-recharge effect plays under.
-    pub precharge_effect: Option<String>,
-    /// The tag paths of the collapse's, the recharge's and the
-    /// pre-recharge's effects, by which [`Self::adopt_names`] finds the
-    /// names the object's effects list them under.
-    pub paths: [Option<String>; 3],
+    /// The effect of each [`ShieldEvent`], in its order.
+    pub effects: [Option<TagReference>; 3],
+    /// The tags those effects are made from, which name the effect among the
+    /// object's others: one that two fields name is listed there once.
+    pub impacts: [Option<TagReference>; 3],
 }
 
-impl ShieldRules {
-    /// The play an event function `name` makes at `at`, if it is one of
-    /// the shield's effects.
-    pub fn play_of(&self, name: &str, at: f32) -> Option<ShieldPlay> {
-        let kind = if self.depleted_effect.as_deref() == Some(name) {
-            ShieldPlayKind::Depleted
-        } else if self.recharging_effect.as_deref() == Some(name) {
-            ShieldPlayKind::Recharging
-        } else {
+fn effect(holder: &TagStruct<'_>, field: &str) -> Option<TagReference> {
+    let reference = holder.reference(field)?;
+    Some(TagReference { group: Some(reference.group), path: reference.name.to_owned() })
+}
+
+impl ObjectShieldRules {
+    /// Of `model`, the root of an object's `.model`; none where it has no
+    /// shield. Halo CE has no such tag.
+    pub fn read(model: &TagStruct<'_>, game: GameId) -> Option<Self> {
+        if game == GameId::HaloCe {
             return None;
-        };
-        Some(ShieldPlay { kind, at })
-    }
-
-    /// Each effect's name as the object's effects list it (`object_effects`:
-    /// `name_of(path)`), where one is listed: an effect two fields name at
-    /// one marker is listed once, under the first field's name (Reach's
-    /// orphaned `new damage info` comes before its live `damage info`, so
-    /// the section's `recharging effect` plays as `shield recharging
-    /// effect: ..`).
-    /// A name the list already holds (`listed`) is kept: Reach's collapse
-    /// is listed under its own section's field, at its own marker, beside
-    /// the orphan's.
-    pub fn adopt_names(&mut self, listed: &[String], name_of: impl Fn(&str) -> Option<String>) {
-        let [depleted, recharging, precharge] = self.paths.clone();
-        for (name, path) in [(&mut self.depleted_effect, depleted), (&mut self.recharging_effect, recharging), (&mut self.precharge_effect, precharge)] {
-            if name.as_ref().is_some_and(|name| listed.contains(name)) {
-                continue;
-            }
-            if let Some(found) = path.as_deref().and_then(&name_of) {
-                *name = Some(found);
-            }
         }
+        if GameRules::of(Some(game)).shields.reads_sections {
+            return Self::of_section(model);
+        }
+        let info = *model.elements("new damage info").first()?;
+        if game == GameId::Halo2 { Self::of_halo2(&info) } else { Self::of_halo3(&info) }
     }
 
-    /// How long a play runs before the shield is whole again, seconds.
-    pub fn settles_after(&self) -> f32 {
-        self.stun + self.recharge + 1.0
+    fn new(model: ShieldModel, times: [f32; 2], only_when_empty: bool, effects: [Option<TagReference>; 3]) -> Self {
+        let [stun, recharge] = times;
+        Self { model, stun, recharge, only_when_empty, impacts: effects.clone(), effects }
+    }
+
+    /// Halo 3's and ODST's `new damage info[0]/shield`.
+    fn of_halo3(info: &TagStruct<'_>) -> Option<Self> {
+        let shield = info.descend("shield").filter(|shield| shield.real("maximum shield vitality") > 0.0)?;
+        let effects = [effect(&shield, "shield depleted effect"), effect(&shield, "shield recharging effect"), None];
+        let only_when_empty = info.has_flag("flags", "shield recharge plays only when empty");
+        Some(Self::new(ShieldModel::Halo3, [shield.real("stun time"), shield.real("recharge time")], only_when_empty, effects))
+    }
+
+    /// Halo 2's `new damage info[0]`: its shield fields sit beside the body's
+    /// in one struct, so the shield's `stun time` and `recharge time` are the
+    /// second of each name (after `maximum shield vitality`). It makes the
+    /// recharging effect whenever its shield starts to charge.
+    fn of_halo2(info: &TagStruct<'_>) -> Option<Self> {
+        if info.real("maximum shield vitality") <= 0.0 {
+            return None;
+        }
+        let second = |name: &str| match nth_field(*info, name, 1).and_then(|field| field.value()) {
+            Some(TagFieldData::Real(value)) => value,
+            _ => 0.0,
+        };
+        let effects = [effect(info, "shield depleted effect"), effect(info, "shield recharging effect"), None];
+        Some(Self::new(ShieldModel::Halo3, [second("stun time"), second("recharge time")], false, effects))
+    }
+
+    /// The primary shield section of a `damage info`: the first with a
+    /// `shield material name`.
+    fn of_section(model: &TagStruct<'_>) -> Option<Self> {
+        let info = model.descend("damage info").filter(|info| info.real("maximum vitality") > 0.0)?;
+        let sections = info.elements("damage sections");
+        let section = sections.iter().find(|section| !section.string_id("shield material name").is_empty())?;
+        let curve = section.elements("recharge speed curve").first().and_then(|first| tag_function_at(first, "Mapping")).map(Arc::new);
+        let fractions = section.elements("recharge fractions").iter().map(|fraction| fraction.real("vitality percentage")).collect();
+        let responses = section.elements("instant responses");
+        let depleted = responses.iter().find_map(|response| effect(response, "transition effect (generic)"));
+        let effects = [depleted, effect(section, "recharging effect"), effect(section, "pre recharge effect")];
+        let model = ShieldModel::Reach { warn: section.real("pre recharge effect warn time"), curve, fractions };
+        let only_when_empty = section.has_flag("flags", "play recharge effect only when empty");
+        Some(Self::new(model, [section.real("stun time"), section.real("recharge time")], only_when_empty, effects))
+    }
+
+    /// The effect of `event`.
+    pub fn effect(&self, event: ShieldEvent) -> Option<&TagReference> {
+        self.effects[event as usize].as_ref()
     }
 }
 
-/// Which of the shield's effects was played.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShieldPlayKind {
-    Depleted,
-    Recharging,
-}
-
-/// A play of a shield effect: which, and at what time of the preview's clock.
+/// A play of a shield effect: which, and when on the world's clock. Of
+/// [`ShieldEvent::Precharge`], which runs nothing, the shield stays whole.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShieldPlay {
-    pub kind: ShieldPlayKind,
-    pub at: f32,
+    pub kind: ShieldEvent,
+    pub at: f64,
 }
 
-/// The shield `time` into a play.
+/// A shield as far as its play has run.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShieldState {
+    pub play: ShieldPlay,
     pub vitality: f32,
+    /// `current_shield_damage`.
     pub damage: f32,
-    /// The time the recharge made its effect, once it has.
-    pub recharge_began: Option<f32>,
-    /// Reach: the time the pre-recharge effect was made, once it has.
-    pub precharge_began: Option<f32>,
+    /// When the recharge made its effect, once it has.
+    pub recharge_began: Option<f64>,
+    /// From Reach on: when the pre-recharge effect was made, once it has.
+    pub precharge_began: Option<f64>,
+    /// Ticks run.
+    ticks: u32,
+    /// Ticks left of the stun.
+    stun: u32,
+    depleted: bool,
+    charging: bool,
+    /// The last tick left all as it was, so the next ones do.
+    still: bool,
 }
 
 impl ShieldState {
-    /// `shield_depleted`: the shield at 0.
-    pub fn depleted(&self) -> f32 {
-        if self.vitality == 0.0 { 1.0 } else { 0.0 }
+    /// `play` as it begins on an object of `rules`.
+    pub fn new(play: ShieldPlay, rules: &ObjectShieldRules, game: &ShieldRules) -> Self {
+        let (vitality, damage, stun) = match play.kind {
+            ShieldEvent::Depleted => (0.0, 1.0, game.ticks_of(rules.stun)),
+            ShieldEvent::Recharging => (0.0, 0.0, 0),
+            ShieldEvent::Precharge => (1.0, 0.0, 0),
+        };
+        Self {
+            play,
+            vitality,
+            damage,
+            recharge_began: None,
+            precharge_began: None,
+            ticks: 0,
+            stun,
+            depleted: vitality == 0.0,
+            charging: false,
+            still: false,
+        }
     }
-}
 
-fn ticks_of(seconds: f32) -> u32 {
-    (seconds * TICK_RATE).round().max(0.0) as u32
-}
+    /// Run it on to `time`, ticked as the game ticks it. A clock set back
+    /// begins it again.
+    pub fn step(&mut self, time: f64, rules: &ObjectShieldRules, game: &ShieldRules) {
+        let rate = f64::from(game.tick_rate);
+        // A time made from a count of ticks can come back a hair short of it.
+        let ticks = ((time - self.play.at) * rate + 1e-6).max(0.0) as u32;
+        if ticks < self.ticks {
+            *self = Self::new(self.play, rules, game);
+        }
+        for tick in self.ticks..ticks.min((game.most_play_seconds * game.tick_rate) as u32) {
+            if self.still {
+                break;
+            }
+            let before = *self;
+            self.tick(self.play.at + f64::from(tick + 1) / rate, rules, game);
+            self.still = *self == before;
+        }
+        self.ticks = ticks;
+    }
 
-/// The shield `time` into `play` under `rules`, ticked as the game ticks it
-/// (module doc).
-pub fn shield_state(rules: &ShieldRules, play: &ShieldPlay, time: f32) -> ShieldState {
-    let velocity = if rules.recharge > 0.0001 { 1.0 / rules.recharge } else { 0.0 };
-    let (mut vitality, mut damage, mut stun, mut depleted) = match play.kind {
-        ShieldPlayKind::Depleted => (0.0f32, 1.0f32, ticks_of(rules.stun), true),
-        ShieldPlayKind::Recharging => (0.0, 0.0, 0, true),
-    };
-    let mut charging = false;
-    let (mut recharge_began, mut precharge_began) = (None, None);
-    let ticks = (((time - play.at) * TICK_RATE).floor().max(0.0) as u32).min(MOST_TICKS);
-    for tick in 1..=ticks {
-        let now = play.at + tick as f32 / TICK_RATE;
+    /// The next tick, whose time is `now`.
+    fn tick(&mut self, now: f64, rules: &ObjectShieldRules, game: &ShieldRules) {
+        let velocity = if rules.recharge > 0.0001 { 1.0 / rules.recharge } else { 0.0 };
         match &rules.model {
             ShieldModel::Halo3 => {
-                if charging || vitality < 1.0 {
-                    if stun == 0 {
-                        let amount = velocity / TICK_RATE;
-                        if amount > 0.0 {
-                            depleted = false;
-                            if !charging && (vitality == 0.0 || !rules.only_when_empty) && recharge_began.is_none() {
-                                recharge_began = Some(now);
-                            }
-                        }
-                        (vitality, charging) = gain(vitality, amount);
+                if self.charging || self.vitality < 1.0 {
+                    if self.stun == 0 {
+                        self.charge(velocity / game.tick_rate, now, rules);
                     } else {
-                        stun -= 1;
-                        charging = false;
+                        self.stun -= 1;
+                        self.charging = false;
                     }
                 }
-                if damage > 0.0 {
-                    damage = (damage - 1.0 / (TICK_RATE * CURRENT_DAMAGE_DECAY_TIME)).max(0.0);
+                if self.damage > 0.0 {
+                    self.damage = (self.damage - 1.0 / (game.tick_rate * game.damage_decay_time)).max(0.0);
                 }
-                if depleted {
-                    damage = 0.0;
+                if self.depleted {
+                    self.damage = 0.0;
                 }
             }
             ShieldModel::Reach { warn, curve, fractions } => {
-                if depleted {
-                    damage = 0.0;
+                if self.depleted {
+                    self.damage = 0.0;
                 }
-                let target = fractions.iter().copied().rfind(|fraction| *fraction >= vitality).unwrap_or(0.0);
-                if !charging && target <= vitality {
-                    continue;
+                let target = fractions.iter().copied().rfind(|fraction| *fraction >= self.vitality).unwrap_or(0.0);
+                if !self.charging && target <= self.vitality {
+                    return;
                 }
-                if stun != 0 {
-                    stun -= 1;
-                    if vitality == 0.0 && stun == ticks_of(*warn) && precharge_began.is_none() {
-                        precharge_began = Some(now);
+                if self.stun != 0 {
+                    self.stun -= 1;
+                    if self.vitality == 0.0 && self.stun == game.ticks_of(*warn) && self.precharge_began.is_none() {
+                        self.precharge_began = Some(now);
                     }
-                    charging = false;
-                    continue;
+                    self.charging = false;
+                    return;
                 }
-                let scale = curve.as_ref().map_or(1.0, |curve| curve.evaluate(vitality, 0.0));
-                let amount = velocity * scale / TICK_RATE;
-                if amount > 0.0 {
-                    depleted = false;
-                    if !charging && (vitality == 0.0 || !rules.only_when_empty) && recharge_began.is_none() {
-                        recharge_began = Some(now);
-                    }
-                }
-                (vitality, charging) = gain(vitality, amount);
+                let scale = curve.as_ref().map_or(1.0, |curve| curve.evaluate(self.vitality, 0.0));
+                self.charge(velocity * scale / game.tick_rate, now, rules);
             }
         }
     }
-    ShieldState { vitality, damage, recharge_began, precharge_began }
-}
 
-/// `vitality` after a gain of `amount` toward 1: where it is and whether it
-/// is still charging.
-fn gain(vitality: f32, amount: f32) -> (f32, bool) {
-    let next = vitality + amount;
-    if next >= 1.0 {
-        (1.0, false)
-    } else if amount <= 0.0 {
-        (next.max(0.0), false)
-    } else {
-        (next, true)
+    /// Gain `amount` toward 1.
+    fn charge(&mut self, amount: f32, now: f64, rules: &ObjectShieldRules) {
+        if amount > 0.0 {
+            self.depleted = false;
+            if !self.charging && (self.vitality == 0.0 || !rules.only_when_empty) && self.recharge_began.is_none() {
+                self.recharge_began = Some(now);
+            }
+        }
+        let next = self.vitality + amount;
+        (self.vitality, self.charging) = if next >= 1.0 {
+            (1.0, false)
+        } else {
+            (next.max(0.0), amount > 0.0)
+        };
     }
-}
 
-/// `set` with the shield's state `time` into `play` (on the object of
-/// `geometry_id`) written over it: what the frame's functions read. A
-/// collapse's recharge starts the recharge's effect (off until it begins,
-/// then on), and Reach's stun its pre-recharge effect, as the game makes
-/// them.
-pub fn with_shield(set: &FunctionInputs, geometry_id: u64, rules: &ShieldRules, play: &ShieldPlay, time: f32) -> FunctionInputs {
-    let state = shield_state(rules, play, time);
-    let mut set = set.clone();
-    set.insert(geometry_id, SHIELD_VITALITY, state.vitality);
-    set.insert(geometry_id, SHIELD_DEPLETED, state.depleted());
-    set.insert(geometry_id, CURRENT_SHIELD_DAMAGE, state.damage);
-    if matches!(rules.model, ShieldModel::Reach { .. }) {
-        set.insert(geometry_id, ACTIVE_SHIELD_VITALITY, state.vitality);
-        if let Some(name) = &rules.precharge_effect {
-            set.insert(geometry_id, name.as_str(), if state.precharge_began.is_some() { 1.0 } else { 0.0 });
+    /// Whether another [`Self::step`] can change it. A shield with nothing to
+    /// recharge toward stays empty, and stands still so.
+    pub fn moves(&self) -> bool {
+        !self.still
+    }
+
+    /// Whether the shield is as it was before the play, which is then over.
+    pub fn is_over(&self) -> bool {
+        self.still && self.vitality == 1.0 && self.damage == 0.0
+    }
+
+    /// Write what the object's functions read of the shield over `inputs`.
+    pub fn write(&self, inputs: &mut FunctionInputs, game: &ShieldRules) {
+        inputs.set(FunctionName::SHIELD_VITALITY, Some(self.vitality));
+        inputs.set(FunctionName::SHIELD_DEPLETED, Some(f32::from(u8::from(self.vitality == 0.0))));
+        inputs.set(FunctionName::CURRENT_SHIELD_DAMAGE, Some(self.damage));
+        if game.reads_sections {
+            inputs.set(FunctionName::ACTIVE_SHIELD_VITALITY, Some(self.vitality));
         }
     }
-    if play.kind == ShieldPlayKind::Depleted
-        && let Some(name) = &rules.recharging_effect
-    {
-        set.insert(geometry_id, name.as_str(), if state.recharge_began.is_some() { 1.0 } else { 0.0 });
-    }
-    set
-}
-
-/// The name an effect reference `field` of `holder` plays under, if it names one.
-fn effect_name(holder: blam_tags::TagStruct<'_>, field: &str) -> Option<String> {
-    effect_path(holder, field).map(|path| crate::effects::effects::event_function_name(field, &path))
-}
-
-/// The tag path an effect reference `field` of `holder` names.
-fn effect_path(holder: blam_tags::TagStruct<'_>, field: &str) -> Option<String> {
-    holder.read_tag_ref_with_group(field).filter(|(_, path)| !path.is_empty()).map(|(_, path)| path)
-}
-
-/// Halo 3's and ODST's shield rules of an object's `model` (`new damage
-/// info[0]/shield`), where it has a shield.
-pub fn read_halo3_shield_rules(model: &blam_tags::TagFile) -> Option<ShieldRules> {
-    use crate::tag_files::tag_fields::{elements, has_flag};
-    let info = elements(model.root(), "new damage info").into_iter().next()?;
-    let shield = info.field("shield")?.as_struct()?;
-    if shield.read_real("maximum shield vitality").unwrap_or(0.0) <= 0.0 {
-        return None;
-    }
-    Some(ShieldRules {
-        model: ShieldModel::Halo3,
-        stun: shield.read_real("stun time").unwrap_or(0.0),
-        recharge: shield.read_real("recharge time").unwrap_or(0.0),
-        only_when_empty: has_flag(info, "flags", "shield recharge plays only when empty"),
-        depleted_effect: effect_name(shield, H3_DEPLETED_FIELD),
-        recharging_effect: effect_name(shield, H3_RECHARGING_FIELD),
-        precharge_effect: None,
-        paths: [effect_path(shield, H3_DEPLETED_FIELD), effect_path(shield, H3_RECHARGING_FIELD), None],
-    })
-}
-
-/// Halo 2's shield rules of an object's `model` (`new damage info[0]`): its
-/// shield fields sit beside the body's in one struct, so the shield's `stun
-/// time` and `recharge time` are the second of each name (after `maximum
-/// shield vitality`). Halo 2 makes the recharging effect whenever its shield
-/// starts to charge (no `only when empty`).
-pub fn read_halo2_shield_rules(model: &blam_tags::TagFile) -> Option<ShieldRules> {
-    use crate::tag_files::tag_fields::{elements, nth_field};
-    let info = elements(model.root(), "new damage info").into_iter().next()?;
-    if info.read_real("maximum shield vitality").unwrap_or(0.0) <= 0.0 {
-        return None;
-    }
-    let second = |name: &str| match nth_field(info, name, 1).and_then(|field| field.value()) {
-        Some(blam_tags::TagFieldData::Real(value)) => value,
-        _ => 0.0,
-    };
-    Some(ShieldRules {
-        model: ShieldModel::Halo3,
-        stun: second("stun time"),
-        recharge: second("recharge time"),
-        only_when_empty: false,
-        depleted_effect: effect_name(info, H3_DEPLETED_FIELD),
-        recharging_effect: effect_name(info, H3_RECHARGING_FIELD),
-        precharge_effect: None,
-        paths: [effect_path(info, H3_DEPLETED_FIELD), effect_path(info, H3_RECHARGING_FIELD), None],
-    })
-}
-
-/// Reach's shield rules of an object's `model` (`damage info`): its primary
-/// shield section, the first with a `shield material name`.
-pub fn read_reach_shield_rules(model: &blam_tags::TagFile) -> Option<ShieldRules> {
-    use crate::tag_files::tag_fields::{elements, has_flag};
-    use crate::math::function_definitions::tag_function_at;
-    let info = model.root().field("damage info")?.as_struct()?;
-    if info.read_real("maximum vitality").unwrap_or(0.0) <= 0.0 {
-        return None;
-    }
-    let section = elements(info, "damage sections")
-        .into_iter()
-        .find(|section| section.read_string_id("shield material name").is_some_and(|name| !name.is_empty()))?;
-    let curve = elements(section, "recharge speed curve").into_iter().next().and_then(|first| tag_function_at(&first, "Mapping")).map(Arc::new);
-    let fractions = elements(section, "recharge fractions").into_iter().filter_map(|element| element.read_real("vitality percentage")).collect();
-    let depleted_path = elements(section, "instant responses").into_iter().find_map(|response| effect_path(response, "transition effect (generic)"));
-    let depleted_effect = depleted_path.as_deref().map(|path| crate::effects::effects::event_function_name("transition effect (generic)", path));
-    Some(ShieldRules {
-        model: ShieldModel::Reach { warn: section.read_real("pre recharge effect warn time").unwrap_or(0.0), curve, fractions },
-        stun: section.read_real("stun time").unwrap_or(0.0),
-        recharge: section.read_real("recharge time").unwrap_or(0.0),
-        only_when_empty: has_flag(section, "flags", "play recharge effect only when empty"),
-        depleted_effect,
-        recharging_effect: effect_name(section, "recharging effect"),
-        precharge_effect: effect_name(section, "pre recharge effect"),
-        paths: [depleted_path, effect_path(section, "recharging effect"), effect_path(section, "pre recharge effect")],
-    })
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::objects::object_functions::shield::*;
+    use super::*;
+
+    const HALO3: &ShieldRules = &ShieldRules::HALO3;
+    const REACH: &ShieldRules = &ShieldRules::REACH;
 
     /// The H3 chief's (`masterchief.model`: stun 5 s, recharge 2 s).
-    fn chief() -> ShieldRules {
-        ShieldRules {
-            model: ShieldModel::Halo3,
-            stun: 5.0,
-            recharge: 2.0,
-            only_when_empty: false,
-            depleted_effect: Some("shield depleted effect: shield_collapse".to_owned()),
-            recharging_effect: Some("shield recharging effect: shield_recharge".to_owned()),
-            precharge_effect: None,
-            paths: [None, None, None],
-        }
+    fn chief() -> ObjectShieldRules {
+        ObjectShieldRules::new(ShieldModel::Halo3, [5.0, 2.0], false, [None, None, None])
     }
 
     /// Reach's spartan's shield section (`spartans.model` `damage info`
     /// section 2: stun 6 s, recharge 3 s, fractions [1], warn 0.065 s).
-    fn spartan() -> ShieldRules {
-        ShieldRules {
-            model: ShieldModel::Reach { warn: 0.065, curve: None, fractions: vec![1.0] },
-            stun: 6.0,
-            recharge: 3.0,
-            only_when_empty: true,
-            depleted_effect: Some("transition effect (generic): shield_collapse".to_owned()),
-            recharging_effect: Some("recharging effect: shield_recharge".to_owned()),
-            precharge_effect: Some("pre recharge effect: shield_precharge".to_owned()),
-            paths: [None, None, None],
+    fn spartan(fractions: Vec<f32>) -> ObjectShieldRules {
+        ObjectShieldRules::new(ShieldModel::Reach { warn: 0.065, curve: None, fractions }, [6.0, 3.0], true, [None, None, None])
+    }
+
+    fn after(kind: ShieldEvent, seconds: f64, rules: &ObjectShieldRules, game: &ShieldRules) -> ShieldState {
+        let mut state = ShieldState::new(ShieldPlay { kind, at: 10.0 }, rules, game);
+        state.step(10.0 + seconds, rules, game);
+        state
+    }
+
+    fn depleted(state: &ShieldState, game: &ShieldRules) -> Option<f32> {
+        let mut inputs = FunctionInputs::default();
+        state.write(&mut inputs, game);
+        inputs.get(FunctionName::SHIELD_DEPLETED)
+    }
+
+    /// A collapse: the shield empty and depleted through the stun (300 ticks
+    /// at 60 a second), the damage 1 at the hit and 0 from the first tick (a
+    /// depleted shield's damage is cleared each decay); the recharge then
+    /// begins on tick 301, making the recharging effect, and fills in 2 s.
+    #[test]
+    fn a_collapse_stuns_then_recharges_as_the_game_ticks() {
+        let at = |seconds: f64| after(ShieldEvent::Depleted, seconds, &chief(), HALO3);
+        let shown = |state: &ShieldState| (state.vitality, state.damage, depleted(state, HALO3), state.recharge_began);
+        assert_eq!(shown(&at(0.0)), (0.0, 1.0, Some(1.0), None));
+        assert_eq!(shown(&at(4.9)), (0.0, 0.0, Some(1.0), None), "stunned");
+        let began = at(5.5);
+        let start = began.recharge_began.expect("the recharge began");
+        assert!((start - (10.0 + 301.0 / 60.0)).abs() < 1e-6, "on tick 301: {start}");
+        assert!(began.vitality > 0.0 && depleted(&began, HALO3) == Some(0.0));
+        assert_eq!(at(7.2).vitality, 1.0, "full in the recharge time");
+        let half = at(301.0 / 60.0 + 1.0).vitality;
+        assert!((half - 0.5).abs() < 0.02, "half in half the time: {half}");
+    }
+
+    /// Stepped frame by frame it comes to what one long step does, a clock
+    /// set back begins it again, and once the shield is whole nothing is left
+    /// to step.
+    #[test]
+    fn steps_of_any_length_come_to_the_same() {
+        for (rules, game) in [(chief(), HALO3), (spartan(vec![1.0]), REACH)] {
+            let play = ShieldPlay { kind: ShieldEvent::Depleted, at: 10.0 };
+            let mut stepped = ShieldState::new(play, &rules, game);
+            for frame in 0..=620u32 {
+                stepped.step(10.0 + f64::from(frame) / 100.0, &rules, game);
+            }
+            assert_eq!(stepped, after(ShieldEvent::Depleted, 6.2, &rules, game));
+            assert!(stepped.moves() && !stepped.is_over());
+            stepped.step(11.0, &rules, game);
+            assert_eq!(stepped, after(ShieldEvent::Depleted, 1.0, &rules, game));
+            stepped.step(25.0, &rules, game);
+            assert!(!stepped.moves() && stepped.is_over());
         }
     }
 
-    /// A collapse: the shield empty and depleted through the stun (300
-    /// ticks at 60 a second), the damage 1 at the hit and 0 from the first
-    /// tick (a depleted shield's damage is cleared each decay); the recharge
-    /// then begins on tick 301, making the recharging effect, and fills in 2 s.
-    /// The control: before the stun ends nothing recharges.
     #[test]
-    fn a_collapse_stuns_then_recharges_as_the_game_ticks() {
-        let play = ShieldPlay { kind: ShieldPlayKind::Depleted, at: 10.0 };
-        let at = |seconds: f32| shield_state(&chief(), &play, 10.0 + seconds);
-        let hit = at(0.0);
-        assert_eq!((hit.vitality, hit.damage, hit.depleted(), hit.recharge_began), (0.0, 1.0, 1.0, None));
-        let stunned = at(4.9);
-        assert_eq!((stunned.vitality, stunned.damage, stunned.depleted(), stunned.recharge_began), (0.0, 0.0, 1.0, None), "control: stunned");
-        let began = at(5.5);
-        let start = began.recharge_began.expect("the recharge began");
-        assert!((start - (10.0 + 301.0 / 60.0)).abs() < 1e-4, "on tick 301: {start}");
-        assert!(began.vitality > 0.0 && began.depleted() == 0.0);
-        let full = at(5.0 + 2.0 + 0.2);
-        assert_eq!(full.vitality, 1.0, "full in the recharge time");
-        let half = at(301.0 / 60.0 + 1.0);
-        assert!((half.vitality - 0.5).abs() < 0.02, "half in half the time: {}", half.vitality);
+    fn a_played_recharge_begins_at_once() {
+        let state = after(ShieldEvent::Recharging, 0.5, &chief(), HALO3);
+        assert!(state.vitality > 0.2 && state.recharge_began.is_some_and(|began| began < 10.1));
+        let precharge = after(ShieldEvent::Precharge, 0.5, &spartan(vec![1.0]), REACH);
+        assert_eq!((precharge.vitality, precharge.is_over()), (1.0, true));
     }
 
-    /// A played recharge starts at once, with the effect the press's: no
-    /// function of its own is written; the collapse writes the recharging
-    /// effect's, off until the recharge begins. The control: a name that is
-    /// not a shield effect's makes no play.
-    #[test]
-    fn the_shields_functions_follow_the_play() {
-        let rules = chief();
-        let recharge = rules.play_of("shield recharging effect: shield_recharge", 0.0).expect("a recharge play");
-        let set = with_shield(&FunctionInputs::new(), 7, &rules, &recharge, 0.5);
-        assert!(set.get(7, SHIELD_VITALITY).unwrap() > 0.2);
-        assert_eq!(set.get(7, "shield recharging effect: shield_recharge"), None);
-        let collapse = rules.play_of("shield depleted effect: shield_collapse", 0.0).expect("a collapse play");
-        let before = with_shield(&FunctionInputs::new(), 7, &rules, &collapse, 1.0);
-        assert_eq!(before.get(7, "shield recharging effect: shield_recharge"), Some(0.0));
-        assert_eq!(before.get(7, SHIELD_DEPLETED), Some(1.0));
-        let after = with_shield(&FunctionInputs::new(), 7, &rules, &collapse, 5.5);
-        assert_eq!(after.get(7, "shield recharging effect: shield_recharge"), Some(1.0));
-        assert_eq!(rules.play_of("area damage effect: blood_aoe_human_masterchief", 2.0), None, "control");
-    }
-
-    /// `shield recharge plays only when empty`: a collapse always recharges
-    /// from empty, so the effect plays with the flag as without it.
+    /// The flag holds the effect back for a shield that is not empty; a
+    /// collapse always recharges from empty.
     #[test]
     fn only_when_empty_holds_the_effect_for_an_empty_shield() {
-        let collapse = ShieldPlay { kind: ShieldPlayKind::Depleted, at: 0.0 };
-        let flagged = ShieldRules { only_when_empty: true, ..chief() };
-        assert!(shield_state(&flagged, &collapse, 6.0).recharge_began.is_some(), "from empty it plays");
-        assert!(shield_state(&chief(), &collapse, 6.0).recharge_began.is_some(), "control");
+        let flagged = ObjectShieldRules { only_when_empty: true, ..chief() };
+        for rules in [flagged, chief()] {
+            assert!(after(ShieldEvent::Depleted, 6.0, &rules, HALO3).recharge_began.is_some());
+        }
     }
 
     /// Reach's section: the stun (360 ticks at 60 a second) counts down with
     /// the section empty, the pre-recharge effect made on the tick the stun
-    /// reaches the warn time's 4 ticks (tick 356), the recharge on tick 361 at 1/3 a
-    /// second, making the recharging effect, full 3 s later; the depleted
-    /// shield's damage cleared from the first tick. The controls: a section
-    /// whose fractions all sit below it does not start recharging, and a
-    /// recharge curve of 0.5 halves the speed.
+    /// reaches the warn time's 4 ticks (tick 356), the recharge on tick 361 at
+    /// 1/3 a second, making the recharging effect, full 3 s later. A section
+    /// whose fractions all sit below it does not start recharging.
     #[test]
     fn a_reach_shield_section_stuns_warns_and_recharges() {
-        let rules = spartan();
-        let play = rules.play_of("transition effect (generic): shield_collapse", 0.0).expect("the collapse");
-        let at = |seconds: f32| shield_state(&rules, &play, seconds);
-        let hit = at(0.0);
-        assert_eq!((hit.vitality, hit.damage, hit.depleted()), (0.0, 1.0, 1.0));
+        let at = |seconds: f64| after(ShieldEvent::Depleted, seconds, &spartan(vec![1.0]), REACH);
+        assert_eq!((at(0.0).vitality, at(0.0).damage), (0.0, 1.0));
         let stunned = at(5.0);
         assert_eq!((stunned.vitality, stunned.damage, stunned.precharge_began, stunned.recharge_began), (0.0, 0.0, None, None));
         let warned = at(6.0);
-        let warn = warned.precharge_began.expect("the pre-recharge effect");
-        assert!((warn - 356.0 / 60.0).abs() < 1e-4, "on tick 356: {warn}");
+        let warn = warned.precharge_began.expect("the pre-recharge effect") - 10.0;
+        assert!((warn - 356.0 / 60.0).abs() < 1e-6, "on tick 356: {warn}");
         assert_eq!(warned.recharge_began, None, "not yet recharging");
-        let began = at(6.2);
-        let start = began.recharge_began.expect("the recharge");
-        assert!((start - 361.0 / 60.0).abs() < 1e-4, "on tick 361: {start}");
+        let start = at(6.2).recharge_began.expect("the recharge") - 10.0;
+        assert!((start - 361.0 / 60.0).abs() < 1e-6, "on tick 361: {start}");
         assert_eq!(at(361.0 / 60.0 + 3.05).vitality, 1.0, "full in 3 s");
-        let half = at(360.0 / 60.0 + 1.5);
-        assert!((half.vitality - 0.5).abs() < 0.02, "half in 1.5 s: {}", half.vitality);
-        let low = ShieldRules { model: ShieldModel::Reach { warn: 0.065, curve: None, fractions: vec![] }, ..spartan() };
-        assert_eq!(shield_state(&low, &play, 8.0).vitality, 0.0, "control: no fraction to recharge toward");
-        let set = with_shield(&FunctionInputs::new(), 3, &rules, &play, 6.0);
-        assert_eq!(set.get(3, "pre recharge effect: shield_precharge"), Some(1.0));
-        assert_eq!(set.get(3, ACTIVE_SHIELD_VITALITY), Some(0.0));
+        let half = at(7.5).vitality;
+        assert!((half - 0.5).abs() < 0.02, "half in 1.5 s: {half}");
+        let low = after(ShieldEvent::Depleted, 8.0, &spartan(Vec::new()), REACH);
+        assert_eq!((low.vitality, low.moves(), low.is_over()), (0.0, false, false), "no fraction to recharge toward");
+        let mut inputs = FunctionInputs::default();
+        stunned.write(&mut inputs, REACH);
+        assert_eq!(inputs.get(FunctionName::ACTIVE_SHIELD_VITALITY), Some(0.0));
     }
 }

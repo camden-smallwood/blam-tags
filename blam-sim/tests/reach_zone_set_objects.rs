@@ -8,14 +8,14 @@
 //! absent from BSP 0's set, and the other way round. Kit from
 //! `BLAM_TEST_HREK`. Release only.
 
-use blam_sim::objects::object_placement::CreationOptions;
+mod visibility_common;
+
 use blam_sim::physics::collisions::BspPointQuery;
 use blam_sim::scenario::scenario_constants::BspMask;
 use blam_sim::scenario::scenario_zone_sets::BspSelection;
-use blam_sim::scenario::scenario_zone_state::{Level, level_load};
-use blam_sim::tag_files::BackendTags;
+use blam_sim::scenario::scenario_zone_state::Level;
 use blam_tags::game::GameId;
-use blam_tags::test_kits::{definitions_root, kit_tags};
+use visibility_common::{kit, level};
 
 const M20: &str = "levels\\solo\\m20\\m20";
 
@@ -30,12 +30,12 @@ fn created(level: &Level) -> Vec<u32> {
 
 #[test]
 fn reach_objects_of_an_unloaded_bsp_are_not_created() {
-    let Some(tags) = kit_tags("BLAM_TEST_HREK") else { return };
-    let k = BackendTags::kit_folder(GameId::HaloReach, tags, definitions_root());
-    let first = level_load(&k, M20, None, &CreationOptions::default()).expect("m20 loads");
+    let Some(kit) = kit(GameId::HaloReach) else { return };
+    let tags = kit.tags();
+    let first = level(&tags, M20, None);
     let (z0, z2) = (zone_set(&first, "zoneset_000"), zone_set(&first, "zoneset_002"));
-    let bsp0 = level_load(&k, M20, Some(BspSelection::ZoneSet(z0)), &CreationOptions::default()).expect("zoneset_000");
-    let bsp1 = level_load(&k, M20, Some(BspSelection::ZoneSet(z2)), &CreationOptions::default()).expect("zoneset_002");
+    let bsp0 = level(&tags, M20, Some(BspSelection::ZoneSet(z0)));
+    let bsp1 = level(&tags, M20, Some(BspSelection::ZoneSet(z2)));
     assert_eq!((bsp0.active, bsp1.active), (BspMask::single(0), BspMask::single(1)));
     let (in0, in1) = (created(&bsp0), created(&bsp1));
 

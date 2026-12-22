@@ -1,248 +1,300 @@
-//! A `point_physics` tag as its postprocess leaves it: what CE's particles
-//! and flags, and every game's antennas, move by.
+//! Point physics: how a point that is not a rigid body falls, floats, drifts
+//! with what flows around it and bounces. Halo CE's particles, particle
+//! systems, contrails, flags, antennas and weather, Halo 2's contrails and the
+//! later games' antennas all move by a `point_physics` tag and the one step
+//! here.
 
-use blam_tags::TagFile;
+use blam_tags::game::GameId;
+use blam_tags::math::real_math::dot;
 
-use crate::tag_files::tag_fields::has_flag;
+use crate::effects::surroundings::{SurfaceHit, SurfaceTest, Surroundings};
+use crate::objects::object_placement::ObjectKinds;
+use crate::tag_files::TagLoadError;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 
-/// `physics_constants_reset`: gravity, and air in a level without water.
-pub const GRAVITY: f32 = 4.171_259_4;
+/// What the load step makes of a density of 1 g/mL: the mass of a sphere of
+/// radius 1, `4/3 π` times the milliliters in a cubic world unit, in kilograms.
+const MASS_OF_DENSITY: f32 = 0.001 * 4.188_790_3 * 28_316_846.0;
 
-pub const AIR_MASS_OVER_RADIUS_CUBED: f32 = 0.0011 * MASS_OF_DENSITY;
+/// What the load step multiplies the tag's two medium frictions by.
+const FRICTION_SCALE: f32 = 10_000.0;
 
-/// What `point_physics` postprocess (`sub_525660`) makes of a density.
-pub const MASS_OF_DENSITY: f32 = 0.001 * 4.188_790_3 * 28_316_846.0;
+/// How often a step may be turned by what the point meets.
+const MOST_HITS: usize = 3;
 
-/// What a point lands on: a flat floor at `height` (an object preview), or
-/// a level's structure where `surface` is given.
-#[derive(Clone, Copy)]
-pub struct Ground<'a> {
-    pub height: f32,
-    pub surface: Option<&'a dyn crate::effects::particles::ParticleSurface>,
-    /// Whether a point is in water (`scenario_get_current`'s answer), where
-    /// a level gives it; else always air.
-    pub water: Option<&'a (dyn Fn([f32; 3]) -> bool + Send + Sync)>,
+/// How far off a surface a point is set down at most.
+const SURFACE_GAP: f32 = 0.005;
+
+/// How far up a surface has to face for a point to rest on it: the `z` of its
+/// normal (`particles_update`, 0x52C850).
+const REST_NORMAL: f32 = 0.8;
+
+/// `physics constants` of a game: Halo CE gravity 3.2087 (all of its families), later games 4.1712594; air density 0.0011.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhysicsConstants {
+    /// World units per second squared, downward.
+    pub gravity: f32,
+    /// Grams per milliliter.
+    pub air_density: f32,
+    pub water_density: f32,
 }
 
-/// A `point_physics`, as its postprocess leaves it.
-#[derive(Debug, Clone, Copy)]
-pub struct PointPhysics {
+impl PhysicsConstants {
+    /// Halo CE writes 0.0035651794 units per tick squared (0x3B69A5C9, written
+    /// at start-up 0x4BB85E and for a new map 0x4BD0AB), and
+    /// `point_physics_update` takes it times 30 × 30 (0x5A5B8F).
+    const HALO1: Self = Self { gravity: 0.003_565_179_4 * 30.0 * 30.0, air_density: 0.0011, water_density: 1.0 };
+    /// `physics_constants_reset` of the games from Halo 2 on.
+    const LATER: Self = Self { gravity: 4.171_259_4, ..Self::HALO1 };
+
+    pub fn of(game: GameId) -> &'static Self {
+        match game {
+            GameId::HaloCe => &Self::HALO1,
+            GameId::Halo2
+            | GameId::Halo2Amp
+            | GameId::Halo3
+            | GameId::Halo3Odst
+            | GameId::HaloReach
+            | GameId::Halo4
+            | GameId::CampaignEvolved
+            | GameId::Halo5 => &Self::LATER,
+        }
+    }
+
+    /// The mass of a sphere of radius 1 of `medium`.
+    fn medium_mass(&self, medium: Medium) -> f32 {
+        MASS_OF_DENSITY
+            * match medium {
+                Medium::Air => self.air_density,
+                Medium::Water => self.water_density,
+            }
+    }
+}
+
+/// A `point_physics` tag as its load step leaves it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointPhysicsDefinition {
+    /// The point's mass, over its radius cubed.
     pub mass_over_radius_cubed: f32,
+    /// The share of gravity that acts on it in air: -1 for something heavy, up
+    /// to 1 for something without weight; 0 with `no gravity`.
     pub air_buoyancy: f32,
+    pub water_buoyancy: f32,
     pub air_friction: f32,
+    pub water_friction: f32,
+    /// How much of its way along a surface a hit takes.
     pub surface_friction: f32,
+    /// How much of its way into a surface a hit gives back.
     pub elasticity: f32,
+    pub no_gravity: bool,
     pub collides_with_structure: bool,
+    /// Vehicles and scenery: `flamethrower particle collision`, Halo CE alone.
+    pub collides_with_objects: bool,
+    pub collides_with_water_surface: bool,
+    /// Which wind moves it, for [`Surroundings::wind`]'s `WindUse`.
+    pub simple_wind: bool,
+    pub damped_wind: bool,
 }
 
-impl PointPhysics {
-    pub fn read(tag: &TagFile) -> Self {
-        let root = tag.root();
-        let real = |name: &str| root.read_real(name).unwrap_or(0.0);
-        let set = |option: &str| has_flag(root, "flags", option);
-        Self::new(
-            real("density"),
-            set("no gravity"),
-            set("collides with structures"),
-            real("air friction"),
-            real("surface friction"),
-            real("elasticity"),
-        )
-    }
+/// What a point is in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Medium {
+    Air,
+    Water,
+}
 
-    /// What the postprocess makes of a tag's `density`, its `flags`' `no
-    /// gravity` and `collides with structures`, `air friction`, `surface
-    /// friction` and `elasticity`.
-    pub fn new(
-        density: f32,
-        no_gravity: bool,
-        collides_with_structure: bool,
-        air_friction: f32,
-        surface_friction: f32,
-        elasticity: f32,
-    ) -> Self {
-        Self {
-            mass_over_radius_cubed: density * MASS_OF_DENSITY,
-            air_buoyancy: if no_gravity {
-                0.0
-            } else {
-                1.0 - 2.0 * density / (density + 0.0011)
-            },
-            air_friction: air_friction * 10_000.0,
-            surface_friction,
-            elasticity,
-            collides_with_structure,
-        }
-    }
+/// What a step did to a point besides moving it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PointStep {
+    /// The last surface it touched, water's too.
+    pub hit: Option<SurfaceHit>,
+    /// It touched structure or an object: what kills a point that dies on
+    /// contact, and sets off its collision effect. Water does neither (0x5E5910
+    /// tests the two result bits, 4 and 8, apart).
+    pub died: bool,
+    /// The last surface it touched faces up, so it may come to rest there.
+    pub rested: bool,
+}
 
-    pub fn mass(&self, radius: f32) -> f32 {
-        self.mass_over_radius_cubed * radius * radius * radius
-    }
-
-    /// `point_physics_definition_interpolate`: the runtime values from one to
-    /// the other by `t`; the flags stay the first's.
-    pub fn lerp(&self, other: &Self, t: f32) -> Self {
-        let mix = |a: f32, b: f32| a * (1.0 - t) + b * t;
-        Self {
-            mass_over_radius_cubed: mix(self.mass_over_radius_cubed, other.mass_over_radius_cubed),
-            air_buoyancy: mix(self.air_buoyancy, other.air_buoyancy),
-            air_friction: mix(self.air_friction, other.air_friction),
-            surface_friction: mix(self.surface_friction, other.surface_friction),
-            elasticity: mix(self.elasticity, other.elasticity),
-            collides_with_structure: self.collides_with_structure,
-        }
-    }
-
-    /// The air friction tool leaves, scaled by 10000.
-    pub fn air_friction(&self) -> f32 {
-        self.air_friction
-    }
-
-    /// `point_physics_update` with a force on the point, which first moves its
-    /// velocity by the force over the mass of it and the air it displaces.
-    pub fn step_with_force(
-        &self,
-        place: &mut [f32; 3],
-        velocity: &mut [f32; 3],
-        force: [f32; 3],
-        radius: f32,
-        ground: f32,
-        dt: f32,
-    ) -> bool {
-        if dt == 0.0 {
-            return false;
-        }
-        let bulk =
-            (AIR_MASS_OVER_RADIUS_CUBED + self.mass_over_radius_cubed) * radius * radius * radius;
-        if bulk != 0.0 {
-            for (velocity, force) in velocity.iter_mut().zip(force) {
-                *velocity += force * (dt / bulk);
-            }
-        }
-        self.step(place, velocity, radius, ground, dt)
-    }
-
-    /// `point_physics_update` (MCC tag_test `0x826150`) over `ground`: the
-    /// level's structure where it has a surface (a Halo CE level), else the
-    /// preview's flat floor ([`Self::step`]). Against a surface, with
-    /// `structure collisions` set, each of up to three casts of what is
-    /// left of the step (`collision_test_vector` with front-facing surfaces
-    /// and structure: `0x21`; HCEX `_collision_test_*` bits) that hits
-    /// splits the velocity on the hit's normal
-    /// (`component_vectors_from_normal3d`): along it times one less the
-    /// contact friction, minus the part into it times the elasticity; the
-    /// point stands `min(radius, 0.005)` off the hit along the normal, and
-    /// the step left shrinks by the fraction it went. True where it
-    /// touched.
-    pub fn step_over(
+impl PointPhysicsDefinition {
+    /// Velocity is pulled toward `current`, never toward zero: `pull = clamp(friction r^2 dt / ((medium + particle) r^3), 0, 1)` (0x5A59D0). A hit on water
+    /// bounces or rests, it neither kills nor plays a collision effect. One step for every point of every game: world space.
+    ///
+    /// `current` is what flows at the point: the wind, in water the water's own
+    /// flow. Gravity acts first, then the pull, then the point moves. Each of
+    /// up to three casts of what is left of the step that meets something splits
+    /// the velocity on the surface's normal: along it, times one less the
+    /// surface friction; into it, turned back times the elasticity. The point
+    /// then stands just off the surface, and the time left shrinks by the share
+    /// of the way it went.
+    #[allow(clippy::too_many_arguments, reason = "one step, asked for by every family with its own state")]
+    pub fn update(
         &self,
         place: &mut [f32; 3],
         velocity: &mut [f32; 3],
         radius: f32,
-        ground: Ground<'_>,
+        medium: Medium,
+        current: [f32; 3],
+        around: &dyn Surroundings,
+        constants: &PhysicsConstants,
         dt: f32,
-    ) -> bool {
-        self.step_touching(place, velocity, radius, ground, dt).is_some()
-    }
-
-    /// [`Self::step_over`], giving the world `z` of the last surface's
-    /// normal it touched (1 for the flat floor): `particles_update` takes
-    /// a particle as resting only on one above 0.8 (MCC tag_test
-    /// `0x52C850`).
-    pub fn step_touching(
-        &self,
-        place: &mut [f32; 3],
-        velocity: &mut [f32; 3],
-        radius: f32,
-        ground: Ground<'_>,
-        dt: f32,
-    ) -> Option<f32> {
-        let Some(surface) = ground.surface else {
-            return self.step(place, velocity, radius, ground.height, dt).then_some(1.0);
+    ) -> PointStep {
+        let (buoyancy, friction) = match medium {
+            Medium::Air => (self.air_buoyancy, self.air_friction),
+            Medium::Water => (self.water_buoyancy, self.water_friction),
         };
-        self.drag(velocity, radius, dt);
-        let mut left = dt;
-        let mut touched = None;
-        for _ in 0..3 {
-            let step: [f32; 3] = std::array::from_fn(|axis| velocity[axis] * left);
-            let next: [f32; 3] = std::array::from_fn(|axis| place[axis] + step[axis]);
-            let hit = if self.collides_with_structure { surface.first_hit(*place, step) } else { None };
-            let Some(hit) = hit else {
-                *place = next;
-                return touched;
-            };
-            touched = Some(hit.world_up);
-            let length = (step[0] * step[0] + step[1] * step[1] + step[2] * step[2]).sqrt();
-            let gone: f32 = (0..3).map(|axis| (hit.point[axis] - place[axis]).powi(2)).sum::<f32>().sqrt();
-            let fraction = if length > 0.0 { (gone / length).clamp(0.0, 1.0) } else { 1.0 };
-            let n = hit.normal;
-            let into_length = velocity[0] * n[0] + velocity[1] * n[1] + velocity[2] * n[2];
-            let into: [f32; 3] = n.map(|axis| axis * into_length);
-            let along: [f32; 3] = std::array::from_fn(|axis| velocity[axis] - into[axis]);
-            *velocity = std::array::from_fn(|axis| (1.0 - self.surface_friction) * along[axis] - self.elasticity * into[axis]);
-            let off = radius.min(0.005);
-            *place = std::array::from_fn(|axis| hit.point[axis] + n[axis] * off);
-            left -= fraction * left;
-            if left == 0.0 {
-                break;
-            }
-        }
-        touched
-    }
-
-    /// Gravity and the air's drag on `velocity` over `dt`.
-    pub fn drag(&self, velocity: &mut [f32; 3], radius: f32, dt: f32) {
-        let bulk =
-            (AIR_MASS_OVER_RADIUS_CUBED + self.mass_over_radius_cubed) * radius * radius * radius;
-        let drag = self.air_friction * radius * radius;
-        velocity[2] += GRAVITY * self.air_buoyancy * dt;
-        let slowing = if bulk != 0.0 {
-            (dt / bulk * drag).clamp(0.0, 1.0)
+        velocity[2] += constants.gravity * buoyancy * dt;
+        let bulk = self.bulk(radius, medium, constants);
+        let drag = friction * radius * radius;
+        let pull = if bulk != 0.0 {
+            // A comparison, not `clamp`: what is not a number pulls nothing.
+            let pull = drag * (dt / bulk);
+            if pull >= 0.0 { pull.min(1.0) } else { 0.0 }
         } else if drag != 0.0 {
             1.0
         } else {
             0.0
         };
-        for component in velocity.iter_mut() {
-            *component -= *component * slowing;
+        for axis in 0..3 {
+            velocity[axis] += (current[axis] - velocity[axis]) * pull;
         }
-    }
 
-    /// `point_physics_update` in still air over a flat floor at `ground`: true
-    /// where it touched it, the only structure a preview has.
-    pub fn step(
-        &self,
-        place: &mut [f32; 3],
-        velocity: &mut [f32; 3],
-        radius: f32,
-        ground: f32,
-        dt: f32,
-    ) -> bool {
-        self.drag(velocity, radius, dt);
+        let mut done = PointStep::default();
+        let test = self.surface_test();
         let mut left = dt;
-        let mut touched = false;
-        for _ in 0..3 {
-            let next: [f32; 3] = std::array::from_fn(|axis| place[axis] + velocity[axis] * left);
-            if !self.collides_with_structure || next[2] >= ground || velocity[2] >= 0.0 {
-                *place = next;
-                return touched;
-            }
-            touched = true;
-            let t = ((place[2] - ground) / (place[2] - next[2])).clamp(0.0, 1.0);
-            let hit: [f32; 3] =
-                std::array::from_fn(|axis| place[axis] + (next[axis] - place[axis]) * t);
-            // `component_vectors_from_normal3d`: along the floor, and into it.
-            let into = velocity[2];
-            velocity[0] *= 1.0 - self.surface_friction;
-            velocity[1] *= 1.0 - self.surface_friction;
-            velocity[2] = -into * self.elasticity;
-            *place = [hit[0], hit[1], hit[2] + radius.min(0.005)];
-            left -= t * left;
-            if left == 0.0 {
+        for _ in 0..MOST_HITS {
+            let step = velocity.map(|axis| axis * left);
+            let hit = test.as_ref().and_then(|test| around.first_hit(*place, step, test));
+            let Some(hit) = hit else {
+                for axis in 0..3 {
+                    place[axis] += step[axis];
+                }
+                break;
+            };
+            let gone: [f32; 3] = std::array::from_fn(|axis| hit.point[axis] - place[axis]);
+            let whole = dot(step, step);
+            let share = if whole > 0.0 { (dot(gone, gone) / whole).sqrt().min(1.0) } else { 1.0 };
+            let into = dot(*velocity, hit.normal);
+            *velocity = std::array::from_fn(|axis| {
+                let into = hit.normal[axis] * into;
+                (1.0 - self.surface_friction) * (velocity[axis] - into) - self.elasticity * into
+            });
+            let off = radius.min(SURFACE_GAP);
+            *place = std::array::from_fn(|axis| hit.point[axis] + hit.normal[axis] * off);
+            done.died |= !hit.media;
+            done.rested = hit.normal[2] > REST_NORMAL;
+            done.hit = Some(hit);
+            left -= share * left;
+            if left <= 0.0 {
                 break;
             }
         }
-        touched
+        done
+    }
+
+    /// What `force` does to the velocity over `dt`: it moves the point and the
+    /// medium it takes along (`flag_update` pushes each point of a flag so
+    /// before its step).
+    pub fn push(&self, velocity: &mut [f32; 3], force: [f32; 3], radius: f32, medium: Medium, constants: &PhysicsConstants, dt: f32) {
+        let bulk = self.bulk(radius, medium, constants);
+        if bulk != 0.0 {
+            for (velocity, force) in velocity.iter_mut().zip(force) {
+                *velocity += force * (dt / bulk);
+            }
+        }
+    }
+
+    /// The point's own mass at `radius`.
+    pub fn mass(&self, radius: f32) -> f32 {
+        self.mass_over_radius_cubed * radius * radius * radius
+    }
+
+    /// `point_physics_definition_interpolate` (HCEX 0x836E06C0): the finished
+    /// values from this one to `other` by `t`; the flags stay this one's.
+    pub fn lerp(&self, other: &Self, t: f32) -> Self {
+        let mix = |a: f32, b: f32| a * (1.0 - t) + b * t;
+        Self {
+            mass_over_radius_cubed: mix(self.mass_over_radius_cubed, other.mass_over_radius_cubed),
+            air_buoyancy: mix(self.air_buoyancy, other.air_buoyancy),
+            water_buoyancy: mix(self.water_buoyancy, other.water_buoyancy),
+            air_friction: mix(self.air_friction, other.air_friction),
+            water_friction: mix(self.water_friction, other.water_friction),
+            surface_friction: mix(self.surface_friction, other.surface_friction),
+            elasticity: mix(self.elasticity, other.elasticity),
+            ..self.clone()
+        }
+    }
+
+    /// The mass that moves: the point's and that of as much of the medium.
+    fn bulk(&self, radius: f32, medium: Medium, constants: &PhysicsConstants) -> f32 {
+        (constants.medium_mass(medium) + self.mass_over_radius_cubed) * radius * radius * radius
+    }
+
+    /// What a step is tested against, by the tag's flags (0x5A5C3B): vehicles
+    /// and scenery (`| 0x80 | 0x4200`), structure (`| 0x20`), the water's
+    /// surface (`| 0x40`). `None`: nothing, so nothing is cast.
+    fn surface_test(&self) -> Option<SurfaceTest> {
+        let objects = if self.collides_with_objects { ObjectKinds::VEHICLES.union(ObjectKinds::SCENERY) } else { ObjectKinds::NONE };
+        let test = SurfaceTest {
+            structure: self.collides_with_structure,
+            media: self.collides_with_water_surface,
+            objects,
+            layer: None,
+            ignore: None,
+            two_sided: false,
+        };
+        (test.structure || test.media || !objects.is_empty()).then_some(test)
+    }
+
+    /// `point_physics_postprocess` (Halo CE 0x5A5930, Halo 2 0x6C9D70, Halo 3
+    /// 0x1405C4D50, ODST 0x14064B070, Reach 0x140646560, Halo 4 0x1406DFD50,
+    /// Halo 2 Anniversary 0x1406DE440): turns the stored density and frictions,
+    /// which are in the three fields already, into what a step reads.
+    fn point_physics_postprocess(&mut self, density: f32, constants: &PhysicsConstants) {
+        let buoyancy = |medium: f32| if self.no_gravity { 0.0 } else { 1.0 - 2.0 * density / (density + medium) };
+        (self.air_buoyancy, self.water_buoyancy) = (buoyancy(constants.air_density), buoyancy(constants.water_density));
+        self.mass_over_radius_cubed = density * MASS_OF_DENSITY;
+        self.air_friction *= FRICTION_SCALE;
+        self.water_friction *= FRICTION_SCALE;
+    }
+}
+
+impl RuntimeTag for PointPhysicsDefinition {
+    type Params = ();
+    const LAYER: u8 = layer::LEAF;
+
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        let root = tag.root();
+        let set = |option: &str| root.has_flag("flags", option);
+        let game = cx.game();
+        let mut physics = Self {
+            mass_over_radius_cubed: 0.0,
+            air_buoyancy: 0.0,
+            water_buoyancy: 0.0,
+            air_friction: root.real("air friction"),
+            water_friction: root.real("water friction"),
+            surface_friction: root.real("surface friction"),
+            elasticity: root.real("elasticity"),
+            no_gravity: set("no gravity"),
+            collides_with_structure: set("collides with structures"),
+            // The later games' tags have no such option.
+            collides_with_objects: game == Some(GameId::HaloCe) && set("flamethrower particle collision"),
+            collides_with_water_surface: set("collides with water surface"),
+            simple_wind: set("uses simple wind"),
+            damped_wind: set("uses damped wind"),
+        };
+        let constants = game.map_or(&PhysicsConstants::LATER, PhysicsConstants::of);
+        physics.point_physics_postprocess(root.real("density"), constants);
+        Ok(physics)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        0
+    }
+
+    fn same(&self, old: &Self) -> bool {
+        self == old
     }
 }
 

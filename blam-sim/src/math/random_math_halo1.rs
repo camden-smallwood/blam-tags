@@ -11,6 +11,7 @@
 use crate::math::random_math::high_bits;
 use crate::math::random_math::high16_times_inverse_65535;
 use crate::math::random_math::lcg_step;
+use crate::math::random_math::Random;
 use std::sync::LazyLock;
 
 /// `seed_random` and the draws made from it.
@@ -20,6 +21,18 @@ pub struct CeRandom(pub u32);
 impl CeRandom {
     pub fn seeded(seed: u32) -> Self {
         Self(seed)
+    }
+
+    /// The stream the effects of placed object `placement` draw from; with
+    /// `deterministic` its second one, for effects the load step marks `must be
+    /// deterministic`.
+    ///
+    /// The game has two streams for all effects of a map (0x4D3A70 chooses
+    /// 0x5275010 or 0x5275014, 0x4D3AD0 draws), and gives an effect no seed of
+    /// its own, so two copies of one effect are never in step. One pair for each
+    /// object keeps that and stays the same from run to run.
+    pub fn for_object(placement: u32, deterministic: bool) -> Self {
+        Self(Random::seeded(&[placement, u32::from(deterministic)]).0)
     }
 
     /// The seed the `at`th of a field's running items starts from: its
@@ -239,6 +252,18 @@ mod tests {
             let length = direction.iter().map(|axis| axis * axis).sum::<f32>().sqrt();
             assert!((length - 1.0).abs() < 1e-5, "{direction:?}");
         }
+    }
+
+    /// Two objects with the same effect do not play in step, and neither do an
+    /// object's two streams.
+    #[test]
+    fn each_object_has_two_streams_of_its_own() {
+        let first: Vec<u32> = (0..32)
+            .flat_map(|placement| [CeRandom::for_object(placement, false), CeRandom::for_object(placement, true)])
+            .map(|mut random| random.bits() << 16 | random.bits())
+            .collect();
+        let different: std::collections::HashSet<u32> = first.iter().copied().collect();
+        assert_eq!(different.len(), first.len());
     }
 
     #[test]

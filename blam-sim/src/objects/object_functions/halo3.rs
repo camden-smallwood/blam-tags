@@ -1,103 +1,214 @@
-//! Halo 3's and ODST's function exporters: what each object type's
-//! `*_compute_function_value` gives a placed object at rest, and the values
-//! one placement differs by.
+//! What each type of object exports to its functions, from Halo 2 on, and what
+//! a model's damage info makes of the vitalities.
 //!
 //! `object_get_function_value` (Ares `objects/objects.cpp:4022`; MCC
-//! `halo3.dll` `sub_1803463B0`, read for this package and the same) asks, in
-//! order: a script's value, `""`/`one` (1, on), `zero` (0, off), the type's
-//! exporters (`object_type_compute_function_value`, `object_types.cpp:1726`:
-//! each part of the type in turn, the object's first), the first function of
-//! the name, and, for an object created with a parent (a model variant's
-//! child), the parent; else 0 and off. An exporter's value is clamped to
-//! [0, 1] and on when above 0.
+//! `halo3.dll` `sub_1803463B0`) asks the type's exporters before any function
+//! of the tag (`object_type_compute_function_value`, `object_types.cpp:1726`:
+//! each part of the type in turn, the object's first). An exporter's value is
+//! clamped to [0, 1] and on when above 0.
 //!
 //! Reach and Halo 4 ask in the same order (the 360's symbolled builds:
 //! Reach `object_get_function_value` 0x82B4B2C0, Halo 4 0x82A92870, which
 //! asks its `function switches` after the functions, before the parent) and
 //! hash `random_constant` the same way; their object parts claim names of
-//! their own ([`Halo3TypeExports::game`]: Reach `object_compute_function_value`
-//! 0x82B52C00, Halo 4 0x82BD95E0). Their unit parts gate the seat powers as
+//! their own (Reach `object_compute_function_value` 0x82B52C00, Halo 4
+//! 0x82BD95E0). Their unit parts gate the seat powers as
 //! Halo 3's does (Reach `unit_compute_function_value` 0x82BA2670, Halo 4
 //! 0x82A7B660: claimed only with the seat's power-valid bit) and their
 //! device parts read as Halo 3's (Reach `device_compute_function_value`
 //! 0x82C30C88). Their other type parts keep Halo 3's tables: every name
 //! they claim reads 0 at rest in either game, so a name one claims and the
 //! other does not differs only for an object whose own function block
-//! makes it.
+//! makes it. Halo 2's parts are in
+//! [`function_exports_halo2`](crate::objects::function_exports_halo2).
 //!
 //! "At rest" is an object just placed and settled: alive, undamaged, nobody
 //! in it or holding it, devices where their groups leave them, a few seconds
 //! of game time gone (an equipment's `age` has run out).
 
-use crate::items::equipment::{EquipmentCharge, mine_death, mine_timeout};
-use crate::objects::object_functions::read::{FunctionValues, TypeExporter};
-use crate::tag_files::tag_fields::{elements, object_block};
-use crate::math::random_math::{high16_over_65535, lcg_step};
-use blam_tags::TagFile;
-use blam_tags::game::GameFamily;
+use std::sync::{Arc, LazyLock};
 
-/// The game seconds an object has stood at rest when the level is still:
-/// the still's moment ([`STILL_TIME`](crate::game::game_time::STILL_TIME)).
-const REST_SECONDS: f32 = crate::game::game_time::STILL_TIME;
+use blam_tags::TagStruct;
+use blam_tags::game::GameId;
 
-/// Which of the type parts an object's exporters run through: the object's
-/// part always comes first (`object_types.cpp`, each type's
-/// `part_definitions`).
+use crate::game::game_time::STILL_TIME;
+use crate::objects::function_exports_halo2;
+use crate::objects::object_functions::names::FunctionName;
+use crate::objects::object_functions::read::FunctionInputs;
+#[cfg(any(test, feature = "test-support"))]
+use crate::objects::object_functions::read::{FunctionFlags, NamedObjectFunctions, ObjectFunction, ObjectFunctions};
+use crate::objects::object_functions::state::mine_death;
+use crate::objects::object_placement::ObjectType;
+
+/// One part of a type: the names its exporter claims, with what an object at
+/// rest gives each.
+pub(crate) type ExportTable = &'static [(&'static str, f32)];
+
+/// Whose exporters an object's type runs through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Halo3Kind {
-    Biped,
-    Vehicle,
-    Weapon,
-    Equipment,
-    /// A machine, control or light fixture: the device part.
-    Device,
-    /// A terminal: the device part, then its own, whose names (string ids
-    /// 1002–1012) are not read here.
-    Terminal,
-    Creature,
-    /// A giant: the unit part; its own `giant_compute_function_value`
-    /// claims its buckling only while above 0, which it is not at rest.
-    Giant,
-    /// Scenery, crates, effect and sound scenery: the object part alone
-    /// (`crate_compute_function_value` and `machine_compute_function_value`
-    /// claim nothing).
-    Plain,
+enum Exporters {
+    Halo2,
+    Halo3,
+    Reach,
+    Halo4,
 }
 
-impl Halo3Kind {
-    fn of_group(group: u32) -> Self {
-        match &group.to_be_bytes() {
-            b"bipd" => Self::Biped,
-            b"vehi" => Self::Vehicle,
-            b"weap" => Self::Weapon,
-            b"eqip" => Self::Equipment,
-            b"mach" | b"ctrl" => Self::Device,
-            b"term" => Self::Terminal,
-            b"crea" => Self::Creature,
-            b"gint" => Self::Giant,
-            _ => Self::Plain,
+impl Exporters {
+    /// Campaign Evolved's tags are Reach's and Halo 5's come closest to Halo
+    /// 4's; neither engine's exporters were read.
+    fn of(game: GameId) -> Self {
+        match game {
+            // Halo CE's functions have no names to export.
+            GameId::HaloCe | GameId::Halo3 | GameId::Halo3Odst => Self::Halo3,
+            GameId::Halo2 => Self::Halo2,
+            GameId::HaloReach | GameId::CampaignEvolved => Self::Reach,
+            GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => Self::Halo4,
         }
     }
 
-    fn is_unit(self) -> bool {
-        matches!(self, Self::Biped | Self::Vehicle | Self::Giant)
+    /// The parts of `kind`, in the order the game asks them
+    /// (`object_types.cpp`, each type's `part_definitions`).
+    ///
+    /// Scenery, crates, effect and sound scenery have the object part alone
+    /// (`crate_compute_function_value` and `machine_compute_function_value`
+    /// claim nothing). A terminal's own part (string ids 1002 to 1012) and a
+    /// giant's (its buckling, claimed only above 0) are not followed.
+    fn parts(self, kind: ObjectType) -> Vec<ExportTable> {
+        let object = match self {
+            Self::Halo2 => return function_exports_halo2::parts(kind).to_vec(),
+            Self::Halo3 => OBJECT_REST,
+            Self::Reach => REACH_OBJECT_REST,
+            Self::Halo4 => HALO4_OBJECT_REST,
+        };
+        let mut parts = vec![object];
+        if is_unit(kind) {
+            parts.push(UNIT_REST);
+        }
+        if self == Self::Halo4 && matches!(kind, ObjectType::Weapon | ObjectType::Equipment) {
+            parts.push(HALO4_ITEM_REST);
+        }
+        match kind {
+            ObjectType::Biped => {
+                parts.push(BIPED_REST);
+                if self != Self::Halo3 {
+                    parts.push(REACH_BIPED_EXTRA);
+                }
+            }
+            ObjectType::Vehicle => parts.push(VEHICLE_REST),
+            ObjectType::Weapon => parts.push(WEAPON_REST),
+            ObjectType::Equipment => {
+                parts.push(EQUIPMENT_REST);
+                match self {
+                    Self::Reach => parts.push(REACH_EQUIPMENT_EXTRA),
+                    Self::Halo4 => parts.push(HALO4_EQUIPMENT_EXTRA),
+                    Self::Halo2 | Self::Halo3 => {}
+                }
+            }
+            ObjectType::Creature => parts.push(CREATURE_REST),
+            ObjectType::Machine | ObjectType::Control | ObjectType::Terminal => parts.push(DEVICE_REST),
+            ObjectType::Scenery
+            | ObjectType::SoundScenery
+            | ObjectType::Crate
+            | ObjectType::Giant
+            | ObjectType::EffectScenery
+            | ObjectType::LightFixture
+            | ObjectType::ArgDevice
+            | ObjectType::Dispenser
+            | ObjectType::Spawner
+            | ObjectType::Garbage
+            | ObjectType::Projectile
+            | ObjectType::Placeholder => {}
+        }
+        parts
     }
 
-    fn is_device(self) -> bool {
-        matches!(self, Self::Device | Self::Terminal)
+    /// Every name some type of the game exports, by number.
+    fn known(self) -> &'static [FunctionName] {
+        const KINDS: [ObjectType; 12] = [
+            ObjectType::Biped,
+            ObjectType::Vehicle,
+            ObjectType::Weapon,
+            ObjectType::Equipment,
+            ObjectType::Scenery,
+            ObjectType::Machine,
+            ObjectType::Control,
+            ObjectType::Terminal,
+            ObjectType::Creature,
+            ObjectType::Giant,
+            ObjectType::LightFixture,
+            ObjectType::Projectile,
+        ];
+        fn found(exporters: Exporters) -> Box<[FunctionName]> {
+            let parts = KINDS.into_iter().flat_map(|kind| exporters.parts(kind)).flat_map(|part| part.iter());
+            let mut names: Vec<FunctionName> = parts.map(|(name, _)| FunctionName::of(name)).collect();
+            names.extend(SEAT_POWERS.map(FunctionName::of));
+            if exporters != Exporters::Halo2 {
+                names.push(FunctionName::DEATH);
+            }
+            names.sort_unstable_by_key(|name| name.number());
+            names.dedup();
+            names.into()
+        }
+        static HALO2: LazyLock<Box<[FunctionName]>> = LazyLock::new(|| found(Exporters::Halo2));
+        static HALO3: LazyLock<Box<[FunctionName]>> = LazyLock::new(|| found(Exporters::Halo3));
+        static REACH: LazyLock<Box<[FunctionName]>> = LazyLock::new(|| found(Exporters::Reach));
+        static HALO4: LazyLock<Box<[FunctionName]>> = LazyLock::new(|| found(Exporters::Halo4));
+        match self {
+            Self::Halo2 => &HALO2,
+            Self::Halo3 => &HALO3,
+            Self::Reach => &REACH,
+            Self::Halo4 => &HALO4,
+        }
     }
 }
+
+fn is_unit(kind: ObjectType) -> bool {
+    matches!(kind, ObjectType::Biped | ObjectType::Vehicle | ObjectType::Giant)
+}
+
+/// The type of an object by the root struct of its tag, whose name begins with
+/// its group's (`vehicle_group`, `device_machine_struct_definition`).
+fn kind_of(object: &TagStruct<'_>) -> ObjectType {
+    const KINDS: [(&str, ObjectType); 19] = [
+        ("biped", ObjectType::Biped),
+        ("vehicle", ObjectType::Vehicle),
+        ("weapon", ObjectType::Weapon),
+        ("equipment", ObjectType::Equipment),
+        ("scenery", ObjectType::Scenery),
+        ("device_machine", ObjectType::Machine),
+        ("device_control", ObjectType::Control),
+        ("device_terminal", ObjectType::Terminal),
+        ("device_light_fixture", ObjectType::LightFixture),
+        ("device_arg_device", ObjectType::ArgDevice),
+        ("device_dispenser", ObjectType::Dispenser),
+        ("sound_scenery", ObjectType::SoundScenery),
+        ("effect_scenery", ObjectType::EffectScenery),
+        ("crate", ObjectType::Crate),
+        ("creature", ObjectType::Creature),
+        ("giant", ObjectType::Giant),
+        ("garbage", ObjectType::Garbage),
+        ("projectile", ObjectType::Projectile),
+        ("spawner", ObjectType::Spawner),
+    ];
+    let name = object.name();
+    // The object part alone for a struct that is none of them.
+    KINDS.iter().find(|(group, _)| name.starts_with(group)).map_or(ObjectType::Placeholder, |(_, kind)| *kind)
+}
+
+/// `driver_seat_power` and `gunner_seat_power`: 0 with nobody in the seat, and
+/// claimed only by a unit with that many `powered seats`.
+const SEAT_POWERS: [&str; 2] = ["driver_seat_power", "gunner_seat_power"];
 
 /// `object_compute_function_value` (Ares `objects.cpp:5507`): every name it
 /// claims, with its value at rest. The vitalities, `shield_depleted`,
 /// `variant` and `random_constant` are the object's own
-/// ([`Halo3TypeExports::idle`], [`halo3_rest_inputs`]).
-/// Not followed: `compass` (the placement's facing against the scenario's
-/// north), the wall-clock `time_*` and `holiday`, the game engine's
-/// `oddball_effect`, `mp_goal_active` and teleporter values (no game engine
-/// runs: 0), `flashlights_allowed` (0, as `game_flashlight_magnitude` gives
-/// with the flashlight not allowed).
-const OBJECT_REST: &[(&str, f32)] = &[
+/// ([`TypeExports::value`], [`FunctionInputs::at_rest`]), and so are `compass`
+/// ([`FunctionInputs::set_compass`]) and the PC's `time_*` and `holiday`
+/// ([`FunctionInputs::set_wall_clock`]). The game engine's `oddball_effect`,
+/// `mp_goal_active` and teleporter values are 0 (no game engine runs), and so
+/// is `flashlights_allowed`, as `game_flashlight_magnitude` gives with the
+/// flashlight not allowed.
+const OBJECT_REST: ExportTable = &[
     ("zero", 0.0),
     ("one", 1.0),
     ("current_body_damage", 0.0),
@@ -144,8 +255,8 @@ const OBJECT_REST: &[(&str, f32)] = &[
 /// object's own), `cinematic_in_progress`, `in_phantom`,
 /// `impending_reinforcement`, `rain_intensity` (the weather's, read 0 [no
 /// weather runs]) and the animation functions (no animation plays at
-/// rest). `compass` is not followed (0, as Halo 3's).
-const REACH_OBJECT_REST: &[(&str, f32)] = &[
+/// rest).
+const REACH_OBJECT_REST: ExportTable = &[
     ("zero", 0.0),
     ("one", 1.0),
     ("current_body_damage", 0.0),
@@ -198,12 +309,12 @@ const REACH_OBJECT_REST: &[(&str, f32)] = &[
 /// its constant string-id table): Reach's, less the game engine's
 /// `oddball_effect` and `mp_goal_active` (Halo 4's engine values take
 /// their place), with `age` for every object (seconds since its creation
-/// over 5: [`Halo3TypeExports::own`]), the dissolve and Megalo values (no
+/// over 5: [`RestFacts::own`]), the dissolve and Megalo values (no
 /// dissolve, no Megalo script at rest), `language_over_50` (the visual
 /// language's index over 50: 0, English), the clocks `time`, `render_time`
 /// and `parent_time` (not followed: 0) and `self_illum_intensity` (the
 /// object's self-illumination controller's, none at rest).
-const HALO4_OBJECT_REST: &[(&str, f32)] = &[
+const HALO4_OBJECT_REST: ExportTable = &[
     ("zero", 0.0),
     ("one", 1.0),
     ("dissolving_amount", 0.0),
@@ -274,16 +385,16 @@ const HALO4_OBJECT_REST: &[(&str, f32)] = &[
 /// Reach's and Halo 4's biped parts also claim `jetpack_exhaust` (1 while
 /// the gravity scale is under 1: 0 at rest) and `flight_animation_mode`
 /// (Reach `biped_compute_function_value` 0x82C04760).
-const REACH_BIPED_EXTRA: &[(&str, f32)] = &[("jetpack_exhaust", 0.0), ("flight_animation_mode", 0.0)];
+const REACH_BIPED_EXTRA: ExportTable = &[("jetpack_exhaust", 0.0), ("flight_animation_mode", 0.0)];
 
 /// `unit_compute_function_value` (Ares `units/units.cpp:952`) for a unit
 /// nobody controls. `driver_seat_power` and `gunner_seat_power` it claims
 /// only for a unit with that many `powered seats` (`unit_new` sets
-/// `seat_power_valid_flags`), so they are not here ([`Halo3TypeExports`]).
+/// `seat_power_valid_flags`), so they are not here ([`SEAT_POWERS`]).
 /// `weapon_illumination`, `barrel_spin` and `barrel_spin_rate` it passes to
 /// a weapon in hand, and no initial weapon is created; the emblem names
 /// need a player or the UI shell.
-const UNIT_REST: &[(&str, f32)] = &[
+const UNIT_REST: ExportTable = &[
     ("crouch", 0.0),
     ("active_camouflage", 0.0),
     ("emp_disabled", 0.0),
@@ -296,7 +407,8 @@ const UNIT_REST: &[(&str, f32)] = &[
     ("can_blink", 1.0),
     ("driver_seat_occupied", 0.0),
     ("gunner_seat_occupied", 0.0),
-    // `unit_get_open_amount`: 1 unless opening or closing.
+    // `unit_get_open_amount`: 1 unless opening or closing. A placed vehicle
+    // brings its own two ([`FunctionInputs::at_rest`]).
     ("unit_open", 1.0),
     ("unit_closed", 0.0),
     ("vertical_thrust", 0.0),
@@ -305,7 +417,7 @@ const UNIT_REST: &[(&str, f32)] = &[
 /// `biped_compute_function_value` (Ares `units/bipeds.cpp:768`): `flight`
 /// and `combat_status` it always claims. `stunned` only while stunned, and
 /// `flying_speed` only for a biped that flies (not followed: not claimed).
-const BIPED_REST: &[(&str, f32)] = &[("flight", 0.0), ("combat_status", 0.0)];
+const BIPED_REST: ExportTable = &[("flight", 0.0), ("combat_status", 0.0)];
 
 /// `vehicle_compute_function_value` (Ares `units/vehicles.cpp:869`), after
 /// its physics type's own (`c_vehicle_type_*::compute_function_value`): all
@@ -315,7 +427,7 @@ const BIPED_REST: &[(&str, f32)] = &[("flight", 0.0), ("combat_status", 0.0)];
 /// `anti_gravity_engine_position` runs with the game clock and a hornet's
 /// `gear_position` starts where its physics leaves it, both read 0
 /// (not followed). `boost` the unit part claims first.
-const VEHICLE_REST: &[(&str, f32)] = &[
+const VEHICLE_REST: ExportTable = &[
     ("mean_antigrav", 0.0),
     ("jump", 0.0),
     ("wingtip_contrail", 0.0),
@@ -353,8 +465,8 @@ const VEHICLE_REST: &[(&str, f32)] = &[
 /// `weapon_compute_function_value` (Ares `items/weapons.cpp:1827`) for a
 /// weapon lying where it was placed: unpowered (`weapon_new` leaves
 /// `current_power` 0), cold, not fired, not in a hand nor stowed, age 0, so
-/// `turned_on`. Its ammunition is the magazines' ([`Halo3TypeExports`]).
-const WEAPON_REST: &[(&str, f32)] = &[
+/// `turned_on`. Its ammunition is the magazines' ([`RestFacts::own`]).
+const WEAPON_REST: ExportTable = &[
     ("ready", 0.0),
     ("overheated", 0.0),
     ("power", 0.0),
@@ -397,27 +509,26 @@ const WEAPON_REST: &[(&str, f32)] = &[
 
 /// `equipment_compute_function_value` (Ares `items/equipment.cpp:460`):
 /// `age` is the seconds since creation over the birth period, run out at
-/// rest. `death` only a proximity mine claims
-/// ([`Halo3TypeExports::mine_timeout`]).
-const EQUIPMENT_REST: &[(&str, f32)] = &[("age", 1.0)];
+/// rest. `death` only a proximity mine claims.
+const EQUIPMENT_REST: ExportTable = &[("age", 1.0)];
 
 /// What Reach's exporter adds (Sapien 0x14112B2A0): the equipment's own
-/// ([`Halo3TypeExports::charge`]).
-const REACH_EQUIPMENT_EXTRA: &[(&str, f32)] = &[("on", 0.0), ("energy", 0.0), ("energy_burned", 0.0)];
+/// ([`RestFacts::energy`]).
+const REACH_EQUIPMENT_EXTRA: ExportTable = &[("on", 0.0), ("energy", 0.0), ("energy_burned", 0.0)];
 
 /// Halo 4's and H2A's (H4 Sapien 0x141273670, H2A Sapien 0x1412529D0):
 /// Reach's and the height of a jet pack nobody wears.
-const HALO4_EQUIPMENT_EXTRA: &[(&str, f32)] = &[("on", 0.0), ("energy", 0.0), ("energy_burned", 0.0), ("jetpack_height", 0.0)];
+const HALO4_EQUIPMENT_EXTRA: ExportTable = &[("on", 0.0), ("energy", 0.0), ("energy_burned", 0.0), ("jetpack_height", 0.0)];
 
 /// Halo 4's and H2A's item part (H4 Sapien 0x141280910, H2A Sapien
 /// 0x141281450): 1 while a unit's inventory holds it.
-const HALO4_ITEM_REST: &[(&str, f32)] = &[("in_inventory", 0.0)];
+const HALO4_ITEM_REST: ExportTable = &[("in_inventory", 0.0)];
 
 /// `device_compute_function_value` (Ares `devices/devices.cpp:439`) for a
 /// device standing still at its groups' values: `position`, `power`,
-/// `locked` and `loop` follow them ([`halo3_rest_inputs`]); these are what
+/// `locked` and `loop` follow them ([`FunctionInputs::at_rest`]); these are what
 /// a placement with neither `initially open` nor `initially off` gives.
-const DEVICE_REST: &[(&str, f32)] = &[
+const DEVICE_REST: ExportTable = &[
     ("position", 0.0),
     ("power", 1.0),
     ("change_in_power", 0.0),
@@ -428,74 +539,201 @@ const DEVICE_REST: &[(&str, f32)] = &[
 ];
 
 /// `creature_compute_function_value` (Ares `creatures/creatures.cpp:323`).
-const CREATURE_REST: &[(&str, f32)] = &[("shooting", 0.0)];
+const CREATURE_REST: ExportTable = &[("shooting", 0.0)];
 
-/// What a Halo 3 or ODST object's type exports at rest: its parts' tables
-/// and what of its definition and model decides the rest.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Halo3TypeExports {
-    /// Whose object part comes first: a gen3 family's (Halo 3 and ODST's
-    /// `OBJECT_REST`, Reach's `REACH_OBJECT_REST`, Halo 4's
-    /// `HALO4_OBJECT_REST`).
-    pub game: GameFamily,
-    pub kind: Halo3Kind,
-    /// The model's damage info has a body / a shield
-    /// (`object_initialize_vitality`, Ares `damage.cpp:636`).
-    pub has_body: bool,
-    pub has_shield: bool,
+/// What an object's type exports to its functions, all games from Halo 2 on.
+#[derive(Debug, Clone)]
+pub struct TypeExports {
+    pub game: GameId,
+    pub kind: ObjectType,
+    pub damage: DamageExports,
+    /// Every name its parts claim with the value at rest, by the name's
+    /// number; of a name two parts claim, the first's.
+    rest: Arc<[(FunctionName, f32)]>,
+}
+
+/// What of a definition decides the exports beside its type.
+#[derive(Debug, Clone, Copy, Default)]
+struct RestFacts {
     /// The model's variants.
-    pub variants: usize,
+    variants: usize,
     /// The unit's `powered seats`.
-    pub powered_seats: usize,
+    powered_seats: usize,
     /// A weapon's first two magazines: rounds loaded at creation
     /// (`weapon_new`: `min(rounds total initial, rounds loaded maximum)`)
     /// and the maximum.
-    pub magazines: [Option<(i32, i32)>; 2],
+    magazines: [Option<(i32, i32)>; 2],
     /// An equipment's proximity mine: its `self destruct time`.
-    pub mine_timeout: Option<f32>,
-    /// From Reach on, an equipment's energy lying where it was placed.
-    pub charge: Option<EquipmentCharge>,
+    mine_timeout: Option<f32>,
+    /// From Reach on, the energy that equipment nobody used holds.
+    energy: f32,
 }
 
-/// The damage state a gen3 game's object exporter reads. From Reach on, the
-/// primary shield and the last eligible active shield can be different
-/// sections.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(crate) struct DamageExports {
-    pub(crate) body: bool,
-    pub(crate) shield: bool,
-    pub(crate) shield_capacity: bool,
-    pub(crate) active_shield: bool,
-    pub(crate) active_shield_after_death: bool,
-    pub(crate) cannot_die: bool,
+impl RestFacts {
+    fn read(object: &TagStruct<'_>, model: Option<&TagStruct<'_>>, exporters: Exporters) -> Self {
+        let magazines = object.holder_of("magazines").map(|holder| holder.elements("magazines")).unwrap_or_default();
+        let magazine = |index: usize| {
+            let magazine = magazines.get(index)?;
+            let maximum = magazine.int("rounds loaded maximum") as i32;
+            Some(((magazine.int("rounds total initial") as i32).min(maximum), maximum))
+        };
+        // Reach equipment is created full (Sapien 0x14112C480), Halo 4's at
+        // its `initial energy` (Sapien 0x141274150).
+        let created = if exporters == Exporters::Reach { 1.0 } else { object.real("initial energy") };
+        // An ability holds the mine's fields from Halo 4 on.
+        let abilities = object.elements("abilities");
+        let mine = std::iter::once(object).chain(&abilities).find_map(|holder| holder.elements("proximity mine").into_iter().next());
+        Self {
+            variants: model.map_or(0, |model| model.elements("variants").len()),
+            powered_seats: object.holder_of("powered seats").map_or(0, |holder| holder.elements("powered seats").len()),
+            magazines: [magazine(0), magazine(1)],
+            mine_timeout: mine.map(|mine| mine.real("self destruct time")),
+            energy: (created + object.real("inactive energy rate") * STILL_TIME).clamp(0.0, 1.0),
+        }
+    }
+
+    /// What `name` reads at rest where that is not the table's constant.
+    fn own(&self, name: &str, kind: ObjectType, exporters: Exporters) -> Option<f32> {
+        // `variant_index` 0: `(0 + 1) / count`.
+        if name == "variant" && self.variants > 0 {
+            return Some(1.0 / self.variants as f32);
+        }
+        // Halo 2's weapon part reads new and full (`sub_8A0000`).
+        if exporters == Exporters::Halo2 {
+            return None;
+        }
+        let ammunition = |magazine: Option<(i32, i32)>| match magazine {
+            Some((loaded, maximum)) if maximum != 0 => loaded as f32 / maximum as f32,
+            _ => 0.0,
+        };
+        let digit = |divisor: i32| self.magazines[0].map_or(0.0, |(loaded, _)| (loaded / divisor).rem_euclid(10) as f32 * 0.1);
+        let weapon = kind == ObjectType::Weapon;
+        Some(match name {
+            // Halo 4's object part: seconds since creation over 5. Its
+            // equipment's `age` is this one: the object part answers first.
+            "age" if exporters == Exporters::Halo4 => STILL_TIME / 5.0,
+            // Reach's `weapon_compute_function_value` (reach_tag_test
+            // 0x140DEC1B0, string id 474): `turned_on` is 1 only while the
+            // weapon is in a unit's inventory (`sub_140E26470`: item state
+            // 1, `inventory_unit_index` set), not holstered and done turning
+            // on; a weapon lying where it was placed reads 0 (Halo 3's
+            // `weapon_compute_function_value` gives it 1).
+            "turned_on" if weapon && exporters == Exporters::Reach => 0.0,
+            "primary_ammunition" if weapon => ammunition(self.magazines[0]),
+            "secondary_ammunition" if weapon => ammunition(self.magazines[1]),
+            "primary_ammunition_ones" if weapon => digit(1),
+            "primary_ammunition_tens" if weapon => digit(10),
+            "energy" if kind == ObjectType::Equipment => self.energy,
+            _ => return None,
+        })
+    }
+}
+
+impl TypeExports {
+    pub(super) fn read(object: &TagStruct<'_>, model: Option<&TagStruct<'_>>, game: GameId) -> Self {
+        let facts = RestFacts::read(object, model, Exporters::of(game));
+        Self::new(game, kind_of(object), DamageExports::read(game, model), &facts)
+    }
+
+    fn new(game: GameId, kind: ObjectType, damage: DamageExports, facts: &RestFacts) -> Self {
+        let exporters = Exporters::of(game);
+        let mut rest: Vec<(FunctionName, f32)> = Vec::new();
+        for (name, constant) in exporters.parts(kind).into_iter().flat_map(|part| part.iter()) {
+            let value = damage.at_rest(name, exporters).or_else(|| facts.own(name, kind, exporters)).unwrap_or(*constant);
+            rest.push((FunctionName::of(name), value.clamp(0.0, 1.0)));
+        }
+        if is_unit(kind) && exporters != Exporters::Halo2 {
+            rest.extend(SEAT_POWERS.iter().take(facts.powered_seats).map(|name| (FunctionName::of(name), 0.0)));
+        }
+        if let Some(timeout) = facts.mine_timeout.filter(|_| kind == ObjectType::Equipment) {
+            rest.push((FunctionName::DEATH, mine_death(timeout, STILL_TIME)));
+        }
+        // Stable, so the first part's stays the first of a name.
+        rest.sort_by_key(|(name, _)| name.number());
+        rest.dedup_by_key(|(name, _)| *name);
+        Self { game, kind, damage, rest: rest.into() }
+    }
+
+    fn at_rest(&self, name: FunctionName) -> Option<f32> {
+        let at = self.rest.binary_search_by_key(&name.number(), |(held, _)| held.number()).ok()?;
+        Some(self.rest[at].1)
+    }
+
+    /// Whether an exporter of the type answers `name`.
+    pub(crate) fn claims(&self, name: FunctionName) -> bool {
+        self.at_rest(name).is_some()
+    }
+
+    /// Whether another type of the game, or another definition of this one,
+    /// exports `name` and this does not.
+    pub(super) fn forbids(&self, name: FunctionName) -> bool {
+        let known = Exporters::of(self.game).known();
+        !self.claims(name) && known.binary_search_by_key(&name.number(), |held| held.number()).is_ok()
+    }
+
+    /// What the type exports for `name` with `inputs` set; none for a name it
+    /// does not claim. The shield's other names follow its vitality, and all
+    /// of them the object's death.
+    pub(super) fn value(&self, name: FunctionName, inputs: &FunctionInputs) -> Option<f32> {
+        let rest = self.at_rest(name)?;
+        if let Some(value) = inputs.get(name) {
+            return Some(value);
+        }
+        let alive = inputs.get(FunctionName::ALIVE).is_none_or(|alive| alive > 0.0);
+        let shield = || inputs.get(FunctionName::SHIELD_VITALITY);
+        Some(match name {
+            FunctionName::SHIELD_DEPLETED => {
+                let left = shield().unwrap_or(f32::from(u8::from(alive && self.damage.shield)));
+                let empty = left == 0.0 && (self.damage.shield_capacity || self.game == GameId::Halo2);
+                f32::from(u8::from(empty))
+            }
+            FunctionName::ACTIVE_SHIELD_VITALITY if !alive => f32::from(u8::from(self.damage.active_shield_after_death)),
+            FunctionName::ACTIVE_SHIELD_VITALITY if self.damage.active_shield => shield().unwrap_or(rest),
+            FunctionName::BODY_VITALITY | FunctionName::SHIELD_VITALITY if !alive => 0.0,
+            _ => rest,
+        })
+    }
+}
+
+/// The damage state an object's exporter reads. From Reach on, the primary
+/// shield and the last eligible active shield can be different sections.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DamageExports {
+    /// The model's damage info has a body and a shield
+    /// (`object_initialize_vitality`, Ares `damage.cpp:636`).
+    pub body: bool,
+    pub shield: bool,
+    /// The shield has a maximum above 0, whether or not it is switched on.
+    pub shield_capacity: bool,
+    pub active_shield: bool,
+    pub active_shield_after_death: bool,
+    pub cannot_die: bool,
 }
 
 impl DamageExports {
-    /// Halo 3 and ODST read `new damage info`; Reach, Halo 4 and H2A read the
-    /// inline `damage info` and leave the older block alone.
-    pub(crate) fn read(game: GameFamily, model: Option<&TagFile>) -> Self {
+    /// Halo 2, Halo 3 and ODST read `new damage info`; Reach, Halo 4 and H2A
+    /// read the inline `damage info` and leave the older block alone. `model`
+    /// is the root of a `.model`; Halo CE has none.
+    pub(crate) fn read(game: GameId, model: Option<&TagStruct<'_>>) -> Self {
         let Some(model) = model else {
             return Self::default();
         };
-        match game {
-            GameFamily::Reach | GameFamily::Halo4 => Self::of_sections(model),
-            GameFamily::Halo1 | GameFamily::Halo2 | GameFamily::Halo3 => Self::of_body_and_shield(model),
+        match Exporters::of(game) {
+            Exporters::Reach | Exporters::Halo4 => Self::of_sections(model),
+            Exporters::Halo2 | Exporters::Halo3 => Self::of_body_and_shield(model),
         }
     }
 
     /// `object_initialize_vitality` (Ares `damage.cpp:636`): one maximum for
     /// the body and one for the shield. Depletion takes both, and asks no
-    /// flag first (H3 Sapien 0x14099AE00, ODST Sapien 0x140A3A960).
-    fn of_body_and_shield(model: &TagFile) -> Self {
-        let damage = elements(model.root(), "new damage info").first().copied();
-        let has_vitality = |field: &str, holder: &str| {
-            damage
-                .and_then(|damage| damage.read_real(field).or_else(|| damage.descend(holder).and_then(|s| s.read_real(field))))
-                .is_some_and(|maximum| maximum > 0.0)
-        };
-        let shield = has_vitality("maximum shield vitality", "shield");
+    /// flag first (H3 Sapien 0x14099AE00, ODST Sapien 0x140A3A960). Halo 2
+    /// keeps the two beside each other, the later two in a struct each.
+    fn of_body_and_shield(model: &TagStruct<'_>) -> Self {
+        let damage = model.elements("new damage info").first().copied();
+        let has = |field: &str| damage.and_then(|damage| damage.holder_of(field)).is_some_and(|holder| holder.real(field) > 0.0);
+        let shield = has("maximum shield vitality");
         Self {
-            body: has_vitality("maximum vitality", "body"),
+            body: has("maximum vitality"),
             shield,
             shield_capacity: shield,
             active_shield: shield,
@@ -513,244 +751,60 @@ impl DamageExports {
     /// accessor (0x84BCA690). Creation (0x84B43360, 0x84B38F48) initializes
     /// every section to one, disables `starts inactive` sections, then writes
     /// the primary body and shield to one only for positive initial capacity.
-    fn of_sections(model: &TagFile) -> Self {
-        use crate::tag_files::tag_fields::has_flag;
-
-        let Some(info) = model.root().descend("damage info") else {
+    fn of_sections(model: &TagStruct<'_>) -> Self {
+        let Some(info) = model.descend("damage info").filter(|info| info.real("maximum vitality") > 0.0) else {
             return Self::default();
         };
-        let maximum = info.read_real("maximum vitality").unwrap_or(0.0);
-        if maximum.is_nan() || maximum <= 0.0 {
-            return Self::default();
-        }
-        let sections = elements(info, "damage sections");
-        let has_material = |section: blam_tags::TagStruct<'_>| {
-            section.read_string_id("shield material name").is_some_and(|name| !name.is_empty())
-        };
-        let has_capacity = |section: blam_tags::TagStruct<'_>| {
-            section.read_real("vitality percentage").unwrap_or(0.0) > 0.0
-        };
-        let enabled = |section| !has_flag(section, "flags", "starts inactive");
-        let primary = sections.iter().position(|&section| has_material(section));
-        let shield_capacity = primary.is_some_and(|i| has_capacity(sections[i]));
-        let is_active_shield = |section| has_material(section) && has_capacity(section) && enabled(section);
+        let sections = info.elements("damage sections");
+        let has_material = |section: &TagStruct<'_>| !section.string_id("shield material name").is_empty();
+        let has_capacity = |section: &TagStruct<'_>| section.real("vitality percentage") > 0.0;
+        let enabled = |section: &TagStruct<'_>| !section.has_flag("flags", "starts inactive");
+        let primary = sections.iter().position(has_material);
+        let shield = primary.and_then(|at| sections.get(at)).filter(|section| has_capacity(section));
+        let is_active_shield = |section: &TagStruct<'_>| has_material(section) && has_capacity(section) && enabled(section);
         Self {
-            body: sections.first().copied().is_some_and(has_capacity),
-            shield: shield_capacity && primary.is_some_and(|i| enabled(sections[i])),
-            shield_capacity,
-            active_shield: sections.iter().copied().any(is_active_shield),
+            body: sections.first().is_some_and(has_capacity),
+            shield: shield.is_some_and(enabled),
+            shield_capacity: shield.is_some(),
+            active_shield: sections.iter().any(is_active_shield),
             // Body depletion also clears the primary shield and the sections
             // flagged to take full damage when the object dies (H4 360
             // 0x84B259F0, Reach Sapien 0x141169B40).
-            active_shield_after_death: sections.iter().copied().enumerate().any(|(i, section)| {
-                i != 0 && Some(i) != primary && is_active_shield(section)
-                    && !has_flag(section, "flags", "takes full dmg when object dies")
+            active_shield_after_death: sections.iter().enumerate().any(|(at, section)| {
+                at != 0 && Some(at) != primary && is_active_shield(section) && !section.has_flag("flags", "takes full dmg when object dies")
             }),
-            cannot_die: has_flag(info, "flags", "cannot die from damage"),
+            cannot_die: info.has_flag("flags", "cannot die from damage"),
         }
     }
 
-    pub(crate) fn value(self, name: &str, alive: bool) -> Option<f32> {
+    /// The vitality names while the object lives.
+    fn at_rest(self, name: &str, exporters: Exporters) -> Option<f32> {
         let on = match name {
-            "alive" => alive,
-            "body_vitality" => alive && self.body,
-            "shield_vitality" => alive && self.shield,
-            "active_shield_vitality" if alive => self.active_shield,
-            "active_shield_vitality" => self.active_shield_after_death,
+            "body_vitality" => self.body,
+            "shield_vitality" => self.shield,
+            "active_shield_vitality" => self.active_shield,
             // H4 360 0x82BD95E0, string 0x2AF, and Reach Sapien 0x1410797D0:
-            // no capacity means no depletion.
-            "shield_depleted" => self.shield_capacity && !(alive && self.shield),
+            // no capacity means no depletion. Halo 2 (`sub_86A360`) reads a
+            // shield that is not there as an empty one.
+            "shield_depleted" => !self.shield && (self.shield_capacity || exporters == Exporters::Halo2),
             _ => return None,
         };
         Some(f32::from(u8::from(on)))
     }
-}
 
-impl Halo3TypeExports {
-    /// For `object` of `game` (its group decides the parts) and its `model`.
-    pub fn of(game: GameFamily, object: &TagFile, model: Option<&TagFile>) -> Self {
-        Self::with_damage(game, object, model, DamageExports::read(game, model))
-    }
-
-    fn with_damage(game: GameFamily, object: &TagFile, model: Option<&TagFile>, damage: DamageExports) -> Self {
-        let kind = Halo3Kind::of_group(object.header.group_tag);
-        let powered_seats = object_block(object, "powered seats").map_or(0, |holder| elements(holder, "powered seats").len());
-        let magazines = object_block(object, "magazines").map(|holder| elements(holder, "magazines")).unwrap_or_default();
-        let magazine = |index: usize| {
-            let magazine = magazines.get(index)?;
-            let maximum = magazine.read_int_any("rounds loaded maximum").unwrap_or(0) as i32;
-            let initial = magazine.read_int_any("rounds total initial").unwrap_or(0) as i32;
-            Some((initial.min(maximum), maximum))
-        };
-        Self {
-            game,
-            kind,
-            has_body: damage.body,
-            has_shield: damage.shield,
-            variants: model.map_or(0, |model| elements(model.root(), "variants").len()),
-            powered_seats,
-            magazines: [magazine(0), magazine(1)],
-            mine_timeout: (kind == Halo3Kind::Equipment).then(|| mine_timeout(object)).flatten(),
-            charge: (kind == Halo3Kind::Equipment).then(|| EquipmentCharge::of_loose(game, object, REST_SECONDS)).flatten(),
-        }
-    }
-
-    fn tables(&self) -> Vec<&'static [(&'static str, f32)]> {
-        let mut tables = vec![match self.game {
-            GameFamily::Reach => REACH_OBJECT_REST,
-            GameFamily::Halo4 => HALO4_OBJECT_REST,
-            GameFamily::Halo3 | GameFamily::Halo1 | GameFamily::Halo2 => OBJECT_REST,
-        }];
-        if self.kind.is_unit() {
-            tables.push(UNIT_REST);
-        }
-        if self.game == GameFamily::Halo4 && matches!(self.kind, Halo3Kind::Weapon | Halo3Kind::Equipment) {
-            tables.push(HALO4_ITEM_REST);
-        }
-        match self.kind {
-            Halo3Kind::Biped => {
-                tables.push(BIPED_REST);
-                if self.game != GameFamily::Halo3 {
-                    tables.push(REACH_BIPED_EXTRA);
-                }
-            }
-            Halo3Kind::Vehicle => tables.push(VEHICLE_REST),
-            Halo3Kind::Weapon => tables.push(WEAPON_REST),
-            Halo3Kind::Equipment => {
-                tables.push(EQUIPMENT_REST);
-                match self.game {
-                    GameFamily::Reach => tables.push(REACH_EQUIPMENT_EXTRA),
-                    GameFamily::Halo4 => tables.push(HALO4_EQUIPMENT_EXTRA),
-                    GameFamily::Halo3 | GameFamily::Halo1 | GameFamily::Halo2 => {}
-                }
-            }
-            Halo3Kind::Creature => tables.push(CREATURE_REST),
-            _ => {}
-        }
-        if self.kind.is_device() {
-            tables.push(DEVICE_REST);
-        }
-        tables
-    }
-
-    /// What the object's own state gives a name its tables hold, where it
-    /// is not the table's constant.
-    fn own(&self, name: &str) -> Option<f32> {
-        let flag = |on: bool| f32::from(u8::from(on));
-        let ammunition = |magazine: Option<(i32, i32)>| match magazine {
-            Some((loaded, maximum)) if maximum != 0 => (loaded as f32 / maximum as f32).clamp(0.0, 1.0),
-            _ => 0.0,
-        };
-        let primary_rounds = self.magazines[0].map(|(loaded, _)| loaded);
-        Some(match name {
-            "body_vitality" => flag(self.has_body),
-            "shield_vitality" | "active_shield_vitality" => flag(self.has_shield),
-            // Halo 4's object part: seconds since creation over 5. Its
-            // equipment's `age` is this one: the object part answers first.
-            "age" if self.game == GameFamily::Halo4 => REST_SECONDS / 5.0,
-            // `variant_index` 0: `(0 + 1) / count`.
-            "variant" if self.variants > 0 => 1.0 / self.variants as f32,
-            // Reach's `weapon_compute_function_value` (reach_tag_test
-            // 0x140DEC1B0, string id 474): `turned_on` is 1 only while the
-            // weapon is in a unit's inventory (`sub_140E26470`: item state
-            // 1, `inventory_unit_index` set), not holstered and done turning
-            // on; a weapon lying where it was placed reads 0 (Halo 3's
-            // `weapon_compute_function_value` gives it 1).
-            "turned_on" if self.kind == Halo3Kind::Weapon && self.game == GameFamily::Reach => 0.0,
-            "primary_ammunition" if self.kind == Halo3Kind::Weapon => ammunition(self.magazines[0]),
-            "secondary_ammunition" if self.kind == Halo3Kind::Weapon => ammunition(self.magazines[1]),
-            "primary_ammunition_ones" if self.kind == Halo3Kind::Weapon => primary_rounds.map_or(0.0, |r| r.rem_euclid(10) as f32 * 0.1),
-            "primary_ammunition_tens" if self.kind == Halo3Kind::Weapon => primary_rounds.map_or(0.0, |r| (r / 10).rem_euclid(10) as f32 * 0.1),
-            "on" => self.charge?.on,
-            "energy" => self.charge?.energy,
-            "energy_burned" => self.charge?.burned,
+    /// What the names that follow the vitality read of loose equipment, while
+    /// it lives or once it is depleted; none for any other name.
+    pub(super) fn value(self, name: FunctionName, alive: bool) -> Option<f32> {
+        let on = match name {
+            FunctionName::ALIVE => alive,
+            FunctionName::BODY_VITALITY => alive && self.body,
+            FunctionName::SHIELD_VITALITY => alive && self.shield,
+            FunctionName::ACTIVE_SHIELD_VITALITY if alive => self.active_shield,
+            FunctionName::ACTIVE_SHIELD_VITALITY => self.active_shield_after_death,
+            FunctionName::SHIELD_DEPLETED => self.shield_capacity && !(alive && self.shield),
             _ => return None,
-        })
-    }
-}
-
-impl TypeExporter for Halo3TypeExports {
-    fn idle(&self, name: &str) -> Option<f32> {
-        if self.kind.is_unit() {
-            let seat = match name {
-                "driver_seat_power" => Some(0),
-                "gunner_seat_power" => Some(1),
-                _ => None,
-            };
-            if let Some(seat) = seat {
-                // Nobody in it: unpowered, and claimed only for a seat the
-                // unit powers.
-                return (seat < self.powered_seats).then_some(0.0);
-            }
-        }
-        if name == "death"
-            && let Some(timeout) = self.mine_timeout
-        {
-            return Some(mine_death(timeout, REST_SECONDS));
-        }
-        let claimed = self.tables().into_iter().flat_map(|table| table.iter()).find(|(export, _)| *export == name)?;
-        Some(self.own(name).unwrap_or(claimed.1).clamp(0.0, 1.0))
-    }
-}
-
-/// A device's rest state, as [`halo3_rest_inputs`] reads it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DeviceRestValues {
-    pub position: f32,
-    pub power: f32,
-}
-
-/// What one placed object answers differently from its definition's other
-/// objects at rest: `random_constant` (`((1664525 · object + 1013904223)
-/// >> 16) / 65535`; the game hashes the object's datum handle, which the
-/// preview has not got, so `object` stands in), `variant`
-/// (`(variant_index + 1) / variants`, clamped), and a device's `position`,
-/// `power`, `locked` (`power == 0`; a machine's own locks are not read) and
-/// `loop` (`position <= 0.9`).
-pub fn halo3_rest_inputs(object: u32, variant: Option<(usize, usize)>, device: Option<DeviceRestValues>) -> FunctionValues {
-    let mut inputs = FunctionValues::new();
-    inputs.insert("random_constant".to_owned(), high16_over_65535(lcg_step(object)));
-    if let Some((index, count)) = variant
-        && count > 0
-    {
-        inputs.insert("variant".to_owned(), ((index + 1).min(count) as f32 / count as f32).clamp(0.0, 1.0));
-    }
-    if let Some(device) = device {
-        inputs.insert("position".to_owned(), device.position.clamp(0.0, 1.0));
-        inputs.insert("power".to_owned(), device.power.clamp(0.0, 1.0));
-        inputs.insert("locked".to_owned(), f32::from(u8::from(device.power == 0.0)));
-        inputs.insert("loop".to_owned(), f32::from(u8::from(device.position <= 0.9)));
-    }
-    inputs
-}
-
-/// `object`'s functions with `game`'s exporters at rest, or none for a tag
-/// with no `functions` block. `model` is the object's, for its damage info
-/// and variants.
-pub fn read_gen3_object_functions(game: GameFamily, object: &TagFile, model: Option<&TagFile>) -> Option<crate::objects::object_functions::ObjectFunctions> {
-    let mut functions = crate::objects::object_functions::read_object_functions(object, model)?;
-    functions.rules = crate::objects::object_functions::FunctionRules::FirstOfNameAnswers;
-    let damage = DamageExports::read(game, model);
-    functions.exports = Some(std::sync::Arc::new(Gen3TypeExports {
-        common: Halo3TypeExports::with_damage(game, object, model, damage),
-        damage,
-    }));
-    Some(functions)
-}
-
-/// The damage state refines the common gen3 rest values, for the names the
-/// game claims. Standalone users can still construct the public common
-/// exporter as before.
-#[derive(Debug)]
-struct Gen3TypeExports {
-    common: Halo3TypeExports,
-    damage: DamageExports,
-}
-
-impl TypeExporter for Gen3TypeExports {
-    fn idle(&self, name: &str) -> Option<f32> {
-        let rest = self.common.idle(name)?;
-        Some(self.damage.value(name, true).unwrap_or(rest))
+        };
+        Some(f32::from(u8::from(on)))
     }
 }
 
@@ -759,8 +813,9 @@ impl TypeExporter for Gen3TypeExports {
 /// The table's bytes keep it to within 0.004 of that, so it starts as far
 /// past its wrap: at a whole second it has always begun again.
 #[cfg(any(test, feature = "test-support"))]
-pub fn blink_test_function(functions: &mut crate::objects::object_functions::ObjectFunctions, at: usize) {
+pub fn blink_test_function(functions: &mut ObjectFunctions, at: usize) {
     use blam_tags::tag_function::{FunctionEncoding, FunctionType, H2Function, h2::PERIODIC_FUNCTION_NAMES};
+    let ObjectFunctions::Named(functions) = functions else { panic!("a Halo CE object's functions have no names") };
     let slide = PERIODIC_FUNCTION_NAMES.iter().position(|name| *name == "slide").expect("a slide");
     let mut function = H2Function::new(FunctionType::Periodic);
     function.set_function_index(0, slide as u8).expect("a periodic function");
@@ -769,47 +824,131 @@ pub fn blink_test_function(functions: &mut crate::objects::object_functions::Obj
     function.set_clamp_range(0.0, 1.0).expect("a scalar function");
     let parsed = blam_tags::TagFunction::parse_encoded(FunctionEncoding::H2, &function.to_bytes()).expect("a slide parses");
     let function = &mut functions.functions[at];
-    function.function = std::sync::Arc::new(parsed);
+    function.function = Arc::new(parsed);
     function.min_value = 0.5;
 }
 
-/// For tests outside this module: an object of group `group` (its powered
-/// seats `powered_seats`, one variant) whose functions are each
-/// `(import, export, constant)`, a constant curve of its import.
+/// For tests: a Halo 3 object of group `group` (its powered seats
+/// `powered_seats`, one variant, a body and no shield) whose functions are
+/// each `(import, export, constant)`, a constant curve of its import.
 #[cfg(any(test, feature = "test-support"))]
-pub fn halo3_test_functions(group: [u8; 4], powered_seats: usize, functions: &[(&str, &str, f32)]) -> crate::objects::object_functions::ObjectFunctions {
-    use crate::objects::object_functions::read::{FunctionFlags, ObjectFunction};
-    let constant = |value: f32| {
-        let function = blam_tags::tag_function::H2Function::new_constant(value);
-        let encoding = blam_tags::tag_function::FunctionEncoding::H2;
-        std::sync::Arc::new(blam_tags::TagFunction::parse_encoded(encoding, &function.to_bytes()).expect("a constant parses"))
+pub fn halo3_test_functions(group: [u8; 4], powered_seats: usize, functions: &[(&str, &str, f32)]) -> ObjectFunctions {
+    let kind = match &group {
+        b"bipd" => ObjectType::Biped,
+        b"vehi" => ObjectType::Vehicle,
+        b"weap" => ObjectType::Weapon,
+        b"eqip" => ObjectType::Equipment,
+        b"mach" => ObjectType::Machine,
+        b"ctrl" => ObjectType::Control,
+        b"term" => ObjectType::Terminal,
+        b"crea" => ObjectType::Creature,
+        b"gint" => ObjectType::Giant,
+        _ => ObjectType::Scenery,
     };
-    crate::objects::object_functions::ObjectFunctions {
-        functions: functions
-            .iter()
-            .map(|(import, export, value)| ObjectFunction {
-                flags: FunctionFlags::default(),
-                import: (*import).to_owned(),
-                export: (*export).to_owned(),
-                turn_off_with: String::new(),
-                range: String::new(),
-                min_value: 0.0,
-                function: constant(*value),
-                scale_by: String::new(),
-            })
-            .collect(),
-        switches: Vec::new(),
-        rules: crate::objects::object_functions::FunctionRules::FirstOfNameAnswers,
-        exports: Some(std::sync::Arc::new(Halo3TypeExports {
-            game: GameFamily::Halo3,
-            kind: Halo3Kind::of_group(u32::from_be_bytes(group)),
-            has_body: true,
-            has_shield: false,
-            variants: 1,
-            powered_seats,
-            magazines: [None, None],
-            mine_timeout: None,
-            charge: None,
-        })),
+    let functions = functions.iter().map(|(import, export, value)| test_function(import, export, *value)).collect();
+    ObjectFunctions::Named(NamedObjectFunctions::new(functions, Vec::new(), Some(test_exports(GameId::Halo3, kind, powered_seats))))
+}
+
+/// For tests: `export` as the constant `value`, whatever its `import` reads.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn test_function(import: &str, export: &str, value: f32) -> ObjectFunction {
+    let function = blam_tags::tag_function::H2Function::new_constant(value);
+    let encoding = blam_tags::tag_function::FunctionEncoding::H2;
+    ObjectFunction {
+        flags: FunctionFlags::default(),
+        import: FunctionName::of(import),
+        export: FunctionName::of(export),
+        turn_off_with: FunctionName::NONE,
+        range: FunctionName::NONE,
+        min_value: 0.0,
+        function: Arc::new(blam_tags::TagFunction::parse_encoded(encoding, &function.to_bytes()).expect("a constant parses")),
+        scale_by: FunctionName::NONE,
+    }
+}
+
+/// For tests: the exports of a `kind` with a body, no shield and one variant.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn test_exports(game: GameId, kind: ObjectType, powered_seats: usize) -> TypeExports {
+    let damage = DamageExports { body: true, ..DamageExports::default() };
+    TypeExports::new(game, kind, damage, &RestFacts { variants: 1, powered_seats, ..RestFacts::default() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::object_placement::ObjectIndex;
+    use crate::objects::placed_state::{Life, PlacedState};
+
+    fn read(exports: &TypeExports, name: &str, inputs: &FunctionInputs) -> Option<f32> {
+        exports.value(FunctionName::of(name), inputs)
+    }
+
+    #[test]
+    fn the_root_struct_says_the_type() {
+        let games = ["halo2_mcc", "halo3_mcc", "halo3odst_mcc", "haloreach_mcc", "halo4_mcc", "halo2amp_mcc"];
+        let groups = [
+            ("biped", ObjectType::Biped),
+            ("vehicle", ObjectType::Vehicle),
+            ("weapon", ObjectType::Weapon),
+            ("equipment", ObjectType::Equipment),
+            ("device_machine", ObjectType::Machine),
+            ("device_control", ObjectType::Control),
+            ("scenery", ObjectType::Scenery),
+            ("sound_scenery", ObjectType::SoundScenery),
+            ("crate", ObjectType::Crate),
+            ("creature", ObjectType::Creature),
+            ("projectile", ObjectType::Projectile),
+        ];
+        for game in games {
+            for (group, kind) in groups {
+                let definition = blam_tags::test_kits::definitions_root().join(game).join(format!("{group}.json"));
+                let tag = blam_tags::TagFile::new(&definition).expect("a definition");
+                assert_eq!(kind_of(&tag.root()), kind, "{game} {group}: {}", tag.root().name());
+            }
+        }
+    }
+
+    #[test]
+    fn a_seat_powers_only_a_unit_that_has_it() {
+        let inputs = FunctionInputs::default();
+        let [none, one] = [0, 1].map(|seats| test_exports(GameId::Halo3, ObjectType::Vehicle, seats));
+        assert_eq!([read(&none, "driver_seat_power", &inputs), read(&one, "driver_seat_power", &inputs)], [None, Some(0.0)]);
+        assert_eq!(read(&one, "gunner_seat_power", &inputs), None);
+        assert!(one.forbids(FunctionName::of("gunner_seat_power")) && !one.forbids(FunctionName::of("driver_seat_power")));
+        assert!(!one.forbids(FunctionName::of("a_name_of_no_game")));
+    }
+
+    #[test]
+    fn the_dead_have_no_vitality() {
+        let damage = DamageExports { body: true, shield: true, shield_capacity: true, active_shield: true, ..DamageExports::default() };
+        for game in [GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
+            let exports = TypeExports::new(game, ObjectType::Biped, damage, &RestFacts::default());
+            let at_rest = |life| {
+                let placed = PlacedState { life, ..PlacedState::default() };
+                FunctionInputs::at_rest(ObjectIndex(0), ObjectType::Biped, placed, None, None, game)
+            };
+            let names = ["alive", "can_blink", "body_vitality", "shield_vitality", "shield_depleted"];
+            let values = |life| names.map(|name| read(&exports, name, &at_rest(life)));
+            assert_eq!(values(Life::Alive), [Some(1.0), Some(1.0), Some(1.0), Some(1.0), Some(0.0)], "{game:?}");
+            assert_eq!(values(Life::PlacedDead), [Some(0.0), Some(0.0), Some(0.0), Some(0.0), Some(1.0)], "{game:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_shield_is_an_empty_one_in_halo_2_alone() {
+        let inputs = FunctionInputs::default();
+        let depleted = |game| read(&test_exports(game, ObjectType::Biped, 0), "shield_depleted", &inputs);
+        assert_eq!([GameId::Halo2, GameId::Halo3, GameId::HaloReach].map(depleted), [Some(1.0), Some(0.0), Some(0.0)]);
+    }
+
+    #[test]
+    fn a_weapon_on_the_ground_is_turned_on_but_in_reach() {
+        let inputs = FunctionInputs::default();
+        let facts = RestFacts { magazines: [Some((32, 64)), None], ..RestFacts::default() };
+        let read = |game, name| read(&TypeExports::new(game, ObjectType::Weapon, DamageExports::default(), &facts), name, &inputs);
+        assert_eq!([GameId::Halo3, GameId::HaloReach, GameId::Halo4].map(|game| read(game, "turned_on")), [Some(1.0), Some(0.0), Some(1.0)]);
+        assert_eq!([read(GameId::Halo3, "primary_ammunition"), read(GameId::Halo2, "primary_ammunition")], [Some(0.5), Some(1.0)]);
+        let [ones, tens] = ["primary_ammunition_ones", "primary_ammunition_tens"].map(|name| read(GameId::Halo3, name).unwrap_or(-1.0));
+        assert!((ones - 0.2).abs() < 1e-6 && (tens - 0.3).abs() < 1e-6, "{ones} {tens}");
     }
 }

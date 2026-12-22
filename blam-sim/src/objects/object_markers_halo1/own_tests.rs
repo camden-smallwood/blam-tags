@@ -1,57 +1,15 @@
 //! Tests of `crate::objects::object_markers_halo1`.
 
-// The imports the module these tests were written in had.
-use crate::objects::object_markers::MarkerFrame;
-use crate::models::render_model_markers::ModelRegionSelection;
-use crate::models::render_model_markers::RenderModelPreviewMarker;
-use crate::models::render_model_markers::RenderModelPreviewRegion;
-use std::collections::HashMap;
+use crate::objects::object_definitions::{ModelMarker, ObjectModel};
+use crate::objects::object_markers::{MarkerFallback, MarkerRule, MarkerUse};
+use crate::objects::object_markers_halo1::in_search_order;
+use crate::objects::object_placement::ObjectIndex;
+use blam_tags::game::GameId;
+use blam_tags::math::matrix_math::{IDENTITY_TRANSFORM, translation};
 
-use crate::objects::object_markers_halo1::*;
-
-fn marker(
-    name: &str,
-    region: &str,
-    permutation: &str,
-    node: i16,
-    x: f32,
-) -> RenderModelPreviewMarker {
-    RenderModelPreviewMarker {
-        name: name.to_owned(),
-        node_index: node,
-        position: [x, 0.0, 0.0],
-        axes: MarkerFrame::ORIGIN.axes,
-        scale: 1.0,
-        only_under: Some((region.to_owned(), permutation.to_owned())),
-    }
-}
-
-fn regions() -> Vec<RenderModelPreviewRegion> {
-    vec![
-        RenderModelPreviewRegion {
-            name: "body".into(),
-            permutations: vec!["base".into(), "damaged".into()],
-        },
-        RenderModelPreviewRegion {
-            name: "arm".into(),
-            permutations: vec!["base".into()],
-        },
-    ]
-}
-
-fn picks(body: &str) -> HashMap<String, ModelRegionSelection> {
-    [("body", body), ("arm", "base")]
-        .into_iter()
-        .map(|(region, permutation)| {
-            (
-                region.to_owned(),
-                ModelRegionSelection {
-                    enabled: true,
-                    permutation: permutation.to_owned(),
-                },
-            )
-        })
-        .collect()
+fn marker(name: &str, region: u16, permutation: u16, node: u16, x: f32) -> ModelMarker {
+    let place = translation([x, 0.0, 0.0]);
+    ModelMarker { group: name.to_owned(), region: Some(region), permutation: Some(permutation), node, frame: place, local: place }
 }
 
 /// `model_get_marker_by_name`: only the shown permutation's, the lowest
@@ -59,66 +17,28 @@ fn picks(body: &str) -> HashMap<String, ModelRegionSelection> {
 /// them in; the name matched in any case.
 #[test]
 fn a_name_finds_the_shown_permutations_markers_in_the_tools_order() {
-    let markers = [
-        marker("Light", "arm", "base", 0, 4.0),
-        marker("light", "body", "damaged", 0, 3.0),
-        marker("light", "body", "base", 2, 2.0),
-        marker("light", "body", "base", 1, 1.0),
-    ];
-    let at = |body: &str, most: usize| {
-        CeObjectMarkers::of_markers(&markers, &regions(), &picks(body), CeMarker::ORIGIN)
-            .get("LIGHT", most)
-            .found()
-            .iter()
-            .map(|marker| marker.position[0])
-            .collect::<Vec<_>>()
+    // Region 0 has two permutations, region 1 one.
+    let mut markers =
+        vec![marker("Light", 1, 0, 0, 4.0), marker("light", 0, 1, 0, 3.0), marker("light", 0, 0, 2, 2.0), marker("light", 0, 0, 1, 1.0)];
+    in_search_order(&mut markers);
+    let model = ObjectModel { markers, ..Default::default() };
+    let at = |shown: u16, most: u8| {
+        let rule = MarkerRule { empty: MarkerFallback::Origin, missing: MarkerFallback::None, most };
+        let found = model.find(ObjectIndex(0), "LIGHT", &[Some(shown), Some(0)], &rule);
+        found.iter().map(|at| at.local[9]).collect::<Vec<_>>()
     };
-    assert_eq!(at("base", 8), [1.0, 2.0, 4.0]);
-    assert_eq!(at("damaged", 8), [3.0, 4.0]);
-    assert_eq!(at("base", 1), [1.0], "asked for one, the first");
-    // Given no regions, every permutation's.
-    let every = CeObjectMarkers::of_every_permutation(&markers, &regions(), CeMarker::ORIGIN);
-    let every: Vec<_> = every.get("light", 8).found().iter().map(|marker| marker.position[0]).collect();
-    assert_eq!(every, [1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(at(0, 8), [1.0, 2.0, 4.0]);
+    assert_eq!(at(1, 8), [3.0, 4.0]);
+    assert_eq!(at(0, 1), [1.0], "asked for one, the first");
 }
 
 /// `object_get_marker_by_name`: no name is the origin, found; a missing
-/// name finds nothing but leaves the origin in the first slot.
+/// name finds nothing.
 #[test]
 fn no_name_is_the_origin_and_a_missing_one_finds_nothing() {
-    let origin = CeMarker {
-        node: 3,
-        position: [5.0, 6.0, 7.0],
-        axes: MarkerFrame::ORIGIN.axes,
-        scale: 1.0,
-    };
-    let markers = CeObjectMarkers::none(origin);
-    let empty = markers.get("", 8);
-    assert_eq!(empty.found(), [origin]);
-    let missing = markers.get("gun", 8);
-    assert!(missing.found().is_empty());
-    assert_eq!(missing.first(), origin);
-}
-
-/// A load records the picks of regions a pick could move a marker in,
-/// and a pick there no longer matches it.
-#[test]
-fn only_a_pick_that_moves_a_marker_is_recorded() {
-    let markers = [marker("light", "body", "base", 0, 1.0)];
-    let loaded = marker_picks(&markers, &regions(), &picks("base"));
-    assert_eq!(loaded, [("body".to_owned(), Some("base".to_owned()))]);
-    assert!(picks_match(&loaded, &picks("base")));
-    assert!(!picks_match(&loaded, &picks("damaged")));
-}
-
-/// Unticking a region of one permutation hides its markers as well, so
-/// the load records it and the untick no longer matches.
-#[test]
-fn unticking_a_one_permutation_region_with_markers_no_longer_matches() {
-    let markers = [marker("light", "arm", "base", 0, 1.0)];
-    let loaded = marker_picks(&markers, &regions(), &picks("base"));
-    assert_eq!(loaded, [("arm".to_owned(), Some("base".to_owned()))]);
-    let mut unticked = picks("base");
-    unticked.get_mut("arm").unwrap().enabled = false;
-    assert!(!picks_match(&loaded, &unticked));
+    let find = |name: &str| ObjectModel::default().find(ObjectIndex(0), name, &[], MarkerRule::of(GameId::HaloCe, MarkerUse::Trail));
+    let origin = find("");
+    assert_eq!(origin.len(), 1);
+    assert_eq!((origin[0].marker, origin[0].node, origin[0].local), (None, 0, IDENTITY_TRANSFORM));
+    assert!(find("gun").is_empty());
 }

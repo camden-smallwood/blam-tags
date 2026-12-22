@@ -3,6 +3,8 @@
 //! and whether they divide or multiply, and so in the last bit of what comes
 //! out.
 
+use blam_tags::math::real_math::{checked_unit, cross};
+
 /// One step of the generator every game uses.
 pub fn lcg_step(state: u32) -> u32 {
     state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
@@ -57,25 +59,48 @@ pub fn indexed_seeds<const N: usize>(index: usize) -> [f32; N] {
     })
 }
 
-/// `real_internal_random_range`'s generator, seeded so a preview repeats.
+/// `real_internal_random_range`'s generator, seeded so a preview repeats. One
+/// for the games from Halo 2 on; Halo CE's draws are
+/// [`CeRandom`](crate::math::random_math_halo1::CeRandom)'s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Random(pub u32);
 
 impl Random {
-    #[allow(clippy::should_implement_trait, reason = "the engine generator's step, not an iterator")]
-    pub fn next(&mut self) -> f32 {
+    /// A generator of its own for whatever `parts` name (a placement, an
+    /// attachment, a marker): the same numbers in the same order start the same
+    /// one, any other an unrelated one. The game draws these seeds from its
+    /// global generator, whose state at that moment nobody can know.
+    pub fn seeded(parts: &[u32]) -> Self {
+        let mut state = 0x9E37_79B9u32;
+        for part in parts {
+            state = (state ^ part).wrapping_mul(0x7FEB_352D);
+            state ^= state >> 15;
+            state = state.wrapping_mul(0x846C_A68B);
+            state ^= state >> 16;
+        }
+        Self(state)
+    }
+
+    /// The next state's high 16 bits over 65535: `[0, 1]`.
+    pub fn unit(&mut self) -> f32 {
         self.0 = lcg_step(self.0);
         high16_over_65535(self.0)
     }
 
-    /// `_random`: the next state's high 16 bits, which [`Self::next`] scales.
+    /// [`Self::unit`], as the readers of levels, fog and decorators call it.
+    #[allow(clippy::should_implement_trait, reason = "the engine generator's step, not an iterator")]
+    pub fn next(&mut self) -> f32 {
+        self.unit()
+    }
+
+    /// `_random`: the next state's high 16 bits, which [`Self::unit`] scales.
     pub fn bits(&mut self) -> u32 {
         self.0 = lcg_step(self.0);
         high_bits(self.0)
     }
 
     pub fn range(&mut self, low: f32, high: f32) -> f32 {
-        low + (high - low) * self.next()
+        low + (high - low) * self.unit()
     }
 
     /// Halo 3's `_real_random_range`: the next state's high 16 bits *times*
@@ -113,9 +138,27 @@ impl Random {
         }
     }
 
+    /// One of `count` things, evenly: the next state's high 16 bits times
+    /// `count`, shifted down 16, in `[0, count)`. 0 for none.
+    pub fn index(&mut self, count: usize) -> usize {
+        ((count as u64 * u64::from(self.bits())) >> 16) as usize
+    }
+
     /// A direction picked evenly over the sphere ([`random_direction3d`]).
     pub fn direction(&mut self) -> [f32; 3] {
-        random_direction3d(|| self.next())
+        random_direction3d(|| self.unit())
+    }
+
+    /// A direction up to `angle` off `forward` (a unit vector), any way round
+    /// it: how far off is one draw, which way round the next, both even
+    /// (`random_vector3d_in_cone`). With an `angle` of 0 it is `forward`, and
+    /// both numbers are drawn all the same.
+    pub fn in_cone(&mut self, forward: [f32; 3], angle: f32) -> [f32; 3] {
+        let (sin, cos) = (angle * self.unit()).sin_cos();
+        let (turn_sin, turn_cos) = (self.unit() * std::f32::consts::TAU).sin_cos();
+        let side = checked_unit(cross(forward, [0.0, 0.0, 1.0])).unwrap_or([0.0, 1.0, 0.0]);
+        let lift = cross(side, forward);
+        std::array::from_fn(|axis| forward[axis] * cos + (side[axis] * turn_cos + lift[axis] * turn_sin) * sin)
     }
 }
 
@@ -153,6 +196,39 @@ mod tests {
             let expected = [ring * around.cos(), ring * around.sin(), z];
             assert_eq!(shared.direction().map(f32::to_bits), expected.map(f32::to_bits), "seed {seed}");
         }
+    }
+
+    /// Whatever its width, a cone's directions are unit and inside it, straight
+    /// up too, where the cross with the world's up gives no side.
+    #[test]
+    fn a_cone_holds_its_directions() {
+        for forward in [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.6, 0.0, 0.8]] {
+            let mut random = Random::seeded(&[1, 2, 3]);
+            for _ in 0..200 {
+                let to: [f32; 3] = random.in_cone(forward, 0.4);
+                let along: f32 = (0..3).map(|axis| to[axis] * forward[axis]).sum();
+                let length: f32 = to.iter().map(|axis| axis * axis).sum::<f32>().sqrt();
+                assert!((length - 1.0).abs() < 1e-4, "{to:?}");
+                assert!(along >= 0.4f32.cos() - 1e-4, "{to:?} around {forward:?}");
+            }
+            assert_eq!(random.in_cone(forward, 0.0), forward);
+        }
+    }
+
+    /// Neighbors get unrelated numbers, and the order of the parts counts.
+    #[test]
+    fn seeds_of_neighbors_do_not_meet() {
+        let mut seen = std::collections::HashSet::new();
+        for placement in 0..64 {
+            for attachment in 0..16 {
+                assert!(seen.insert(Random::seeded(&[placement, attachment, 0]).0));
+            }
+        }
+        assert_ne!(Random::seeded(&[1, 2]), Random::seeded(&[2, 1]));
+        for seed in 0..2000 {
+            assert!(Random(seed).index(3) < 3);
+        }
+        assert_eq!(Random(5).index(0), 0);
     }
 
     #[test]

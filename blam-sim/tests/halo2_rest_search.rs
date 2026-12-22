@@ -1,32 +1,42 @@
-//! G-H2d's rest search gate (`object_rest_pose_halo2::halo2_rest_search`,
-//! MCC Sapien's `animation_search_path_iterator`) on the kit's graphs:
+//! The search for an action in Halo 2's animation graphs
+//! (`AnimationGraphChain::find_action`, MCC Sapien's
+//! `animation_search_path_iterator` `0x7CB820`), on the kit:
 //!
-//! - an unarmed elite or grunt at rest holds `combat:unarmed:any:idle`
-//!   (both kit graphs have it; an earlier reading that they lacked it was
-//!   never run and was wrong);
-//! - the control: the elite armed with a rifle (`combat:rifle:any`) and the
-//!   grunt with a fuel rod (`missile`) find one.
+//! - an unarmed elite or grunt finds `combat:unarmed:any:idle`;
+//! - so does a weapon type its graph does not know;
+//! - the elite armed with a rifle and the grunt with a fuel rod (`missile`)
+//!   find an idle too, and an action nobody has is not found.
 //!
 //! Kit from `BLAM_TEST_H2EK` (root) through `blam_tags::test_kits`. Release
 //! only.
 
-use blam_sim::objects::object_rest_pose_halo2::{halo2_graph_entries, halo2_rest_search};
-use blam_sim::tag_files::BackendTags;
+use blam_sim::animations::model_animations::{AnimationGraphChain, ClipRef};
+use blam_sim::tag_files::TagKit;
 use blam_tags::game::GameId;
+use blam_tags::tag_file_backends::TagSource;
 use blam_tags::test_kits::{definitions_root, kit_tags};
+
+/// The clip that stands under these very names in the object's own graph.
+fn stored(chain: &AnimationGraphChain, [mode, class, kind, action]: [&str; 4]) -> Option<ClipRef> {
+    let mode = chain.graphs[0].modes.iter().find(|entry| entry.label == mode)?;
+    let class = mode.weapon_classes.iter().find(|entry| entry.label == class)?;
+    let kind = class.weapon_types.iter().find(|entry| entry.label == kind)?;
+    let action = kind.sets.iter().flat_map(|set| &set.actions).find(|entry| entry.label == action)?;
+    Some(ClipRef { graph: 0, clip: u16::try_from(action.animation.index).ok()? })
+}
 
 #[test]
 fn unarmed_elites_and_grunts_hold_the_unarmed_idle() {
-    let Some(tags) = kit_tags("BLAM_TEST_H2EK") else { return };
-    let kit = BackendTags::kit_folder(GameId::Halo2, tags, definitions_root());
+    let Some(root) = kit_tags("BLAM_TEST_H2EK") else { return };
+    let source = TagSource::LooseFolder { root, game: Some(GameId::Halo2), definitions_root: definitions_root() };
+    let tags = TagKit::of_source(&source, &definitions_root()).tags();
     for (graph, armed) in [("objects\\characters\\elite\\elite", "rifle"), ("objects\\characters\\grunt\\grunt", "missile")] {
-        let file = kit.read_tag("model_animation_graph", graph).unwrap_or_else(|e| panic!("{graph}: {e}"));
-        let entries = halo2_graph_entries(file.root());
-        let unarmed = halo2_rest_search(&entries, "combat", "unarmed", "any", "idle");
-        let with_weapon = halo2_rest_search(&entries, "combat", armed, "any", "idle");
-        eprintln!("{graph}: {} entries; unarmed idle {unarmed:?}; {armed} idle {with_weapon:?}", entries.len());
-        assert!(entries.len() > 10, "{graph}: the graph's modes were read");
-        assert_eq!(unarmed, Some(("combat".to_owned(), "unarmed".to_owned(), "any".to_owned())), "{graph}: an unarmed unit holds combat:unarmed:any:idle");
-        assert!(with_weapon.is_some(), "{graph}: the {armed} control finds no idle");
+        let chain = tags.runtime::<AnimationGraphChain>((b"jmad", graph), &()).unwrap_or_else(|error| panic!("{graph}: {error}"));
+        let unarmed = stored(&chain, ["combat", "unarmed", "any", "idle"]);
+        assert!(unarmed.is_some(), "{graph} has combat:unarmed:any:idle");
+        assert_eq!(chain.find_action("combat", "unarmed", "any", "idle"), unarmed, "{graph}");
+        assert_eq!(chain.find_action("combat", "unarmed", "no_such_type", "idle"), unarmed, "{graph}: `any` stands in for the type");
+        assert!(chain.find_action("combat", armed, "any", "idle").is_some(), "{graph}: the idle with a {armed}");
+        assert_eq!(chain.find_action("combat", "unarmed", "any", "no_such_action"), None, "{graph}");
     }
 }

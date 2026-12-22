@@ -1,255 +1,225 @@
-//! Tests of `object_functions_halo1` (moved from Baboon's ce/functions).
+//! Tests of [`object_functions_halo1`](super).
 
+use std::sync::Arc;
 
-// The imports the module these tests were written in had.
-use crate::objects::object_functions::ChangePermutation;
-use crate::tag_files::tag_options_halo1::PeriodicFunction;
-use crate::tag_files::tag_options_halo1::TransitionFunction;
+use blam_tags::TagOptions;
 
-use crate::objects::object_functions::object_functions_halo1::*;
-
-use ce_test_function as function;
 use PeriodicFunction::{One, Slide, Spark};
 
-/// Values with the object's inputs at `inputs` and no outputs yet.
-fn inputs(inputs: [f32; 4]) -> SourceValues {
-    SourceValues {
-        inputs,
-        outputs: [0.0; 4],
+use super::*;
+use crate::objects::object_functions::read::ObjectFunctions;
+use crate::objects::object_functions::state::{ObjectFunctionState, OnSpan};
+use crate::objects::object_placement::ObjectIndex;
+
+/// A definition with these functions, whose `A in` to `D in` are `alive`,
+/// `power`, `position` and nothing.
+fn definition(functions: Vec<CeObjectFunction>) -> CeObjectFunctions {
+    let inputs = ["alive", "power", "position", "none"].map(CeFunctionSource::of);
+    let mut functions = functions.into_iter();
+    CeObjectFunctions::new(inputs, [1.0, 1.0, 0.0, 0.0], std::array::from_fn(|_| functions.next()))
+}
+
+/// Object 0 of that definition with `A in` to `C in` at `inputs`.
+fn object(functions: Vec<CeObjectFunction>, inputs: [f32; 3]) -> ObjectFunctionState {
+    ObjectFunctionState::new(Some(Arc::new(ObjectFunctions::Ce(definition(functions)))), set(inputs), ObjectIndex(0))
+}
+
+fn set(values: [f32; 3]) -> FunctionInputs {
+    let mut inputs = FunctionInputs::default();
+    for (name, value) in ["alive", "power", "position"].into_iter().zip(values) {
+        inputs.set(FunctionName::of(name), Some(value));
     }
+    inputs
+}
+
+fn output(state: &ObjectFunctionState, slot: usize, time: f64) -> f32 {
+    state.value_at(FunctionName::HALO1_OUTPUTS[slot], time).value
+}
+
+/// `function`'s value for `A in` at `input`, `time` seconds in.
+fn evaluate(function: &CeObjectFunction, input: f32, time: f64) -> f32 {
+    let inputs = [input, 0.0, 0.0, 0.0];
+    function.evaluate(Values { inputs: &inputs, outputs: &[FunctionValue::OFF; 4] }, time).value
+}
+
+/// Its input as it is.
+fn through() -> CeObjectFunction {
+    CeObjectFunction { scale_function_by: ReadsFrom::Input(0), ..test_function(One) }
 }
 
 #[test]
 fn a_source_option_names_an_input_or_an_output() {
-    assert_eq!(Source::of(SourceOption::None), Source::None);
-    assert_eq!(Source::of(SourceOption::AIn), Source::In(0));
-    assert_eq!(Source::of(SourceOption::DIn), Source::In(3));
-    assert_eq!(Source::of(SourceOption::AOut), Source::Out(0));
-    assert_eq!(Source::of(SourceOption::DOut), Source::Out(3));
+    assert_eq!(ReadsFrom::of(SourceOption::None), ReadsFrom::Nothing);
+    assert_eq!([SourceOption::AIn, SourceOption::DIn].map(ReadsFrom::of), [ReadsFrom::Input(0), ReadsFrom::Input(3)]);
+    assert_eq!([SourceOption::AOut, SourceOption::DOut].map(ReadsFrom::of), [ReadsFrom::Output(0), ReadsFrom::Output(3)]);
+}
+
+/// Every name an `A in` can list in any type is one the crate knows, so that
+/// none is taken for `none`.
+#[test]
+fn every_export_a_type_lists_has_a_name() {
+    let definitions = blam_tags::test_kits::definitions_root().join("haloce_mcc");
+    let groups = ["biped", "vehicle", "weapon", "equipment", "garbage", "projectile", "scenery", "device_machine", "device_control"];
+    for group in groups {
+        let tag = TagFile::new(definitions.join(format!("{group}.json"))).expect(group);
+        for level in struct_chain(&tag).expect(group) {
+            let Some(TagOptions::Enum { names, .. }) = level.field("A in").and_then(|field| field.options()) else { continue };
+            for option in names.into_iter().filter(|option| *option != "none") {
+                assert!(CeFunctionSource::of(option).name().is_some(), "{group}: {option}");
+            }
+        }
+    }
+    assert_eq!(CeFunctionSource::of("none"), CeFunctionSource(None));
+    assert_eq!(CeFunctionSource::of("body vitality").name(), Some(FunctionName::BODY_VITALITY));
 }
 
 #[test]
 fn a_shield_glow_rests_at_nothing_and_rises_with_its_input() {
-    let glow = CeFunction {
-        scale_function_by: Source::In(0),
-        map_to: TransitionFunction::VeryEarly,
-        ..function(One)
-    };
-    let objects = CeObjectFunctions {
-        functions: vec![glow],
-        ..Default::default()
-    };
-    assert_eq!(objects.outputs(&[0.0; 4], 3.0)[0], 0.0);
+    let glow = CeObjectFunction { map_to: TransitionFunction::VeryEarly, ..through() };
+    assert_eq!(evaluate(&glow, 0.0, 3.0), 0.0);
     // `transition_function_evaluate` reads a byte table: within a step of it.
-    assert!(
-        (objects.outputs(&[0.5, 0.0, 0.0, 0.0], 3.0)[0] - 0.5f32.powf(0.25)).abs()
-            < 1.0 / 255.0
-    );
+    assert!((evaluate(&glow, 0.5, 3.0) - 0.5f32.powf(0.25)).abs() < 1.0 / 255.0);
 }
 
 #[test]
 fn a_function_goes_off_at_its_lower_bound_or_with_the_one_it_names() {
-    let input = CeFunction {
-        scale_function_by: Source::In(0),
-        ..function(One)
+    let lasting = CeObjectFunction { always_active: true, ..through() };
+    let follower = CeObjectFunction { turn_off_with: Some(0), ..test_function(One) };
+    let functions = || vec![through(), lasting.clone(), follower.clone()];
+    let on = |input: f32| {
+        let object = object(functions(), [input, 0.0, 0.0]);
+        FunctionName::HALO1_OUTPUTS.map(|name| object.value_at(name, 0.0).on)
     };
-    let lasting = CeFunction {
-        always_active: true,
-        ..input.clone()
-    };
-    let follower = CeFunction {
-        turn_off_with: Some(0),
-        ..function(One)
-    };
-    let objects = CeObjectFunctions {
-        functions: vec![input, lasting, follower],
-        ..Default::default()
-    };
-    let (_, rested) = objects.outputs_active(&[0.0; 4], 0.0);
-    assert_eq!(rested, [false, true, false, false]);
-    let (_, raised) = objects.outputs_active(&[0.5, 0.0, 0.0, 0.0], 0.0);
-    assert_eq!(raised, [true, true, true, false]);
-    assert_eq!(objects.inputs_reaching([false, false, true, false]), [true, false, false, false],
-        "the follower's activity depends on the input even though its magnitude is constant");
+    assert_eq!([on(0.0), on(0.5)], [[false, true, false, false], [true, true, true, false]]);
+    let followed = definition(functions()).reaching([false, false, true, false]);
+    assert_eq!(followed.0, [true, false, false, false], "the follower's value never changes, whether it is on does");
 }
 
 #[test]
 fn a_sawtooth_wraps_at_one_over_one_less_than_its_count() {
-    let values = inputs([0.7, 0.0, 0.0, 0.0]);
-    let input = CeFunction {
-        scale_function_by: Source::In(0),
-        ..function(One)
-    };
-    let three = CeFunction {
-        sawtooth: 3,
-        ..input.clone()
-    };
-    assert!((three.evaluate(&values, 0.0) - 0.2).abs() < 1e-5);
+    let three = CeObjectFunction { sawtooth: 3, ..through() };
+    assert!((evaluate(&three, 0.7, 0.0) - 0.2).abs() < 1e-5);
     // One tooth is no sawtooth at all.
-    let one = CeFunction {
-        sawtooth: 1,
-        ..input
-    };
-    assert!((one.evaluate(&values, 0.0) - 0.7).abs() < 1e-5);
+    let one = CeObjectFunction { sawtooth: 1, ..through() };
+    assert!((evaluate(&one, 0.7, 0.0) - 0.7).abs() < 1e-5);
 }
 
 #[test]
 fn a_later_function_can_read_an_earlier_output() {
-    let first = CeFunction {
-        scale_function_by: Source::In(0),
-        ..function(One)
-    };
-    let second = CeFunction {
-        scale_function_by: Source::Out(0),
-        invert: true,
-        ..function(One)
-    };
-    let objects = CeObjectFunctions {
-        functions: vec![first, second],
-        ..Default::default()
-    };
-    assert_eq!(objects.outputs(&[1.0, 0.0, 0.0, 0.0], 0.0)[..2], [1.0, 0.0]);
+    let second = CeObjectFunction { scale_function_by: ReadsFrom::Output(0), invert: true, ..test_function(One) };
+    let object = object(vec![through(), second], [1.0, 0.0, 0.0]);
+    assert_eq!([output(&object, 0, 0.0), output(&object, 1, 0.0)], [1.0, 0.0]);
 }
 
 #[test]
 fn square_steps_and_normalized_bounds_shape_the_value() {
-    let values = inputs([0.7, 0.0, 0.0, 0.0]);
-    let input = CeFunction {
-        scale_function_by: Source::In(0),
-        ..function(One)
-    };
-    let square = CeFunction {
-        square_threshold: 0.5,
-        ..input.clone()
-    };
-    assert_eq!(square.evaluate(&values, 0.0), 1.0);
-    let steps = CeFunction {
-        steps: 3,
-        ..input.clone()
-    };
-    assert_eq!(steps.evaluate(&values, 0.0), 1.0);
-    let normalized = CeFunction {
-        bounds_mode: BoundsMode::ClipAndNormalize,
-        bounds: [0.5, 1.0],
-        ..input
-    };
-    assert!((normalized.evaluate(&values, 0.0) - 0.4).abs() < 1e-5);
+    let square = CeObjectFunction { square_threshold: 0.5, ..through() };
+    assert_eq!(evaluate(&square, 0.7, 0.0), 1.0);
+    let steps = CeObjectFunction { steps: 3, ..through() };
+    assert_eq!(evaluate(&steps, 0.7, 0.0), 1.0);
+    let normalized = CeObjectFunction { bounds_mode: BoundsMode::ClipAndNormalize, bounds: [0.5, 1.0], ..through() };
+    assert!((evaluate(&normalized, 0.7, 0.0) - 0.4).abs() < 1e-5);
 }
 
 /// The crewman's `blinking`, as an Xbox map bakes it: bounds 0.8 to 1 that
 /// normalize, so its spark only shows at the top of each cycle.
 #[test]
 fn a_blink_rests_shut_off_and_peaks_at_one() {
-    let blink = CeFunction {
-        scale_function_by: Source::In(0),
+    let blink = CeObjectFunction {
+        scale_function_by: ReadsFrom::Input(0),
         bounds_mode: BoundsMode::ClipAndNormalize,
         bounds: [0.8, 1.0],
-        ..function(Spark)
+        ..test_function(Spark)
     };
-    let values = inputs([1.0, 0.0, 0.0, 0.0]);
-    assert_eq!(blink.evaluate(&values, 0.0), 0.0);
-    let top = (0..4000)
-        .map(|step| blink.evaluate(&values, step as f32 * 0.01))
-        .fold(0.0, f32::max);
+    assert_eq!(evaluate(&blink, 1.0, 0.0), 0.0);
+    let top = (0..4000).map(|step| evaluate(&blink, 1.0, f64::from(step) * 0.01)).fold(0.0, f32::max);
     assert!(top > 0.9, "{top}");
 }
 
+/// Added once as the object is made and once each tick after, wrapping at 1;
+/// any moment can be asked, in any order.
 #[test]
 fn an_additive_function_wraps_as_its_ticks_add_up() {
-    let values = inputs([0.25, 0.0, 0.0, 0.0]);
-    let adding = CeFunction {
-        additive: true,
-        scale_function_by: Source::In(0),
-        ..function(One)
-    };
-    assert!((adding.output(&values, 1.0 / 30.0).0 - 0.25).abs() < 1e-4);
-    assert!((adding.output(&values, 3.0 / 30.0).0 - 0.75).abs() < 1e-4);
-    assert!(adding.output(&values, 5.0 / 30.0).0 < 0.26);
-    assert!(
-        CeFunction {
-            additive: true,
-            ..function(One)
-        }
-        .moves()
-    );
+    let adding = CeObjectFunction { additive: true, ..through() };
+    let object = object(vec![adding], [0.25, 0.0, 0.0]);
+    let after = |ticks: u32| output(&object, 0, f64::from(ticks) / 30.0);
+    assert_eq!([0, 2, 3, 4, 1, 108_002].map(after), [0.25, 0.75, 0.0, 0.25, 0.5, 0.75]);
+    assert!(object.moves(FunctionName::A_OUT));
 }
 
+/// What an additive function came to stays when its input changes.
 #[test]
-fn inputs_set_on_one_object_do_not_carry_to_another() {
-    let objects = CeObjectFunctions {
-        inputs: [1.0, 0.0, 0.0, 0.0],
-        ..Default::default()
-    };
-    let set = CeFunctionInputs::from([((7, 0), [0.25; 4])]);
-    assert_eq!(objects.inputs_for(&set, (7, 0)), [0.25; 4]);
-    assert_eq!(objects.inputs_for(&set, (8, 0)), [1.0, 0.0, 0.0, 0.0]);
-    assert_eq!(objects.inputs_for(&set, (7, 1)), [1.0, 0.0, 0.0, 0.0]);
+fn an_additive_function_keeps_its_sum() {
+    let adding = CeObjectFunction { additive: true, ..through() };
+    let raised = object(vec![adding], [0.25, 0.0, 0.0]);
+    let rested = raised.with_inputs(set([0.0; 3]), 2.0 / 30.0);
+    assert_eq!([0.1, 7.0].map(|time| output(&rested, 0, time)), [0.75, 0.75]);
+    assert!(!rested.moves(FunctionName::A_OUT));
+    let again = rested.with_inputs(set([0.125, 0.0, 0.0]), 10.0);
+    assert_eq!(output(&again, 0, 10.0 + 1.0 / 30.0), 0.875);
 }
 
+/// One that adds what another function runs through is summed tick by tick,
+/// the same for one long look as for many short ones.
 #[test]
-fn an_input_reaches_a_read_output_through_another_output() {
-    let first = CeFunction {
-        scale_function_by: Source::In(1),
-        ..function(One)
-    };
-    let second = CeFunction {
-        add: Source::Out(0),
-        ..function(One)
-    };
-    let third = CeFunction {
-        scale_result_by: Source::In(2),
-        ..function(One)
-    };
-    let objects = CeObjectFunctions {
-        functions: vec![first, second, third],
-        ..Default::default()
-    };
-    assert_eq!(
-        objects.inputs_reaching([false, true, false, false]),
-        [false, true, false, false]
-    );
-    assert_eq!(
-        objects.inputs_reaching([false, false, true, false]),
-        [false, false, true, false]
-    );
-    assert_eq!(objects.inputs_reaching([false; 4]), [false; 4]);
-}
-
-#[test]
-fn only_a_running_function_moves() {
-    let objects = CeObjectFunctions {
-        functions: vec![function(One)],
-        ..Default::default()
-    };
-    assert!(!objects.move_at_rest());
-    let objects = CeObjectFunctions {
-        functions: vec![function(Slide)],
-        ..Default::default()
-    };
-    assert!(objects.move_at_rest());
-}
-
-fn permutation(weight: f32, lower: [f32; 3], upper: [f32; 3]) -> ChangePermutation {
-    ChangePermutation {
-        weight,
-        lower,
-        upper,
-        variant: String::new(),
+fn an_additive_function_can_add_what_moves() {
+    let adding = || vec![
+        test_function(Slide),
+        CeObjectFunction { additive: true, scale_function_by: ReadsFrom::Output(0), scale_by: 0.125, ..test_function(One) },
+    ];
+    let functions = definition(adding());
+    let mut outputs = [FunctionValue::OFF; 4];
+    let ticks: Vec<f32> = (0..100u32)
+        .map(|tick| {
+            functions.tick(&[0.0; 4], f64::from(tick) / 30.0, &mut outputs);
+            outputs[1].value
+        })
+        .collect();
+    let object = object(adding(), [0.0; 3]);
+    for tick in [99usize, 3, 31, 60, 29, 0] {
+        assert_eq!(output(&object, 1, tick as f64 / 30.0), ticks[tick], "tick {tick}");
     }
 }
 
 #[test]
-fn a_ce_object_at_the_origin_picks_by_channel() {
-    let red = [1.0, 0.0, 0.0];
-    let blue = [0.0, 0.0, 1.0];
-    let list = [permutation(0.3, red, red), permutation(0.7, blue, blue)];
-    // Channel 0 hashes to 0, and 1 to 0.129: both inside the first share.
-    assert_eq!(ce_change_color(&list, 0), red);
-    assert_eq!(ce_change_color(&list, 1), red);
-    // Channel 3 hashes to 0.387, into the second.
-    assert_eq!(ce_change_color(&list, 3), blue);
-    assert_eq!(ce_change_color(&[], 3), [1.0; 3]);
-    // No weights shares evenly: 0.387 is the first of two.
-    let even = [permutation(0.0, red, red), permutation(0.0, blue, blue)];
-    assert_eq!(ce_change_color(&even, 3), red);
+fn like_objects_run_out_of_step() {
+    let functions = Arc::new(ObjectFunctions::Ce(definition(vec![test_function(Slide)])));
+    let of = |index: u32| ObjectFunctionState::new(Some(Arc::clone(&functions)), FunctionInputs::default(), ObjectIndex(index));
+    // 57 ticks are 1.9 periods.
+    assert!((output(&of(1), 0, 0.0) - output(&of(0), 0, 1.9)).abs() < 1e-5);
+    assert!((output(&of(1), 0, 0.0) - output(&of(0), 0, 0.0)).abs() > 0.1);
+}
+
+#[test]
+fn an_input_reaches_a_read_output_through_another_output() {
+    let first = CeObjectFunction { scale_function_by: ReadsFrom::Input(1), ..test_function(One) };
+    let second = CeObjectFunction { add: ReadsFrom::Output(0), ..test_function(One) };
+    let third = CeObjectFunction { scale_result_by: ReadsFrom::Input(2), ..test_function(One) };
+    let functions = definition(vec![first, second, third]);
+    assert_eq!(functions.reaching([false, true, false, false]).0, [false, true, false, false]);
+    assert_eq!(functions.reaching([false, false, true, false]).0, [false, false, true, false]);
+    assert_eq!(functions.reaching([false; 4]).0, [false; 4]);
+    assert_eq!(functions.imports(), [FunctionName::POWER, FunctionName::POSITION]);
+    assert_eq!(functions.made(), &FunctionName::HALO1_OUTPUTS[..3]);
+}
+
+#[test]
+fn only_a_running_function_moves() {
+    let moves = |function: CeObjectFunction, input: f32| object(vec![function], [input, 0.0, 0.0]).moves(FunctionName::A_OUT);
+    assert_eq!([moves(test_function(One), 1.0), moves(test_function(Slide), 1.0)], [false, true]);
+    let scaled = || CeObjectFunction { scale_function_by: ReadsFrom::Input(0), ..test_function(Slide) };
+    assert_eq!([moves(scaled(), 0.0), moves(scaled(), 1.0)], [false, true], "scaled by nothing it stands");
+}
+
+/// The panel and others read what the type exports by its name, too; Halo CE
+/// asks no parent for any.
+#[test]
+fn an_export_is_read_by_name() {
+    let object = object(vec![through()], [1.0, 0.25, 0.0]);
+    let unset = ObjectFunctionState::new(object.functions().cloned(), FunctionInputs::default(), ObjectIndex(1));
+    let read = |state: &ObjectFunctionState, name: &str| state.value_at(FunctionName::of(name), 0.0).value;
+    assert_eq!([read(&object, "power"), read(&unset, "power"), read(&unset, "heat")], [0.25, 1.0, 0.0]);
+    let child = unset.child_of(Arc::new(object), 0.0);
+    assert_eq!([read(&child, "power"), read(&child, "B out")], [1.0, 0.0]);
+    assert_eq!(child.last_on(FunctionName::A_OUT, 1.0), Some(OnSpan { begins: 0.0, ends: None }));
 }

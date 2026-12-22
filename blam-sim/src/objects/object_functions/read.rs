@@ -1,214 +1,123 @@
-//! Reading an object's functions: their flags, clocks, switches and inputs.
+//! What a definition's functions are made of, read once as the definition is,
+//! and the numbers one object feeds them.
+//!
+//! From Halo 2 on an object's `functions` block turns the values its type
+//! exports into outputs that have a name. Halo CE has four outputs and no
+//! names ([`object_functions_halo1`](super::object_functions_halo1)).
 
-use crate::tag_files::tag_fields::{elements, has_flag, object_block};
+use std::sync::{Arc, LazyLock};
+
+use blam_tags::game::GameId;
+use blam_tags::tag_function::FunctionType;
+use blam_tags::tag_function::editor::TagFunctionEditor;
+use blam_tags::{TagFunction, TagStruct};
+
+use crate::devices::devices::DeviceRest;
+use crate::game::game_rules::GameRules;
 use crate::math::function_definitions::tag_function_at;
 use crate::math::random_math::{high16_over_65535, lcg_step};
-use blam_tags::{TagFile, TagFunction, TagStruct};
-use std::collections::HashMap;
-use std::sync::Arc;
+use crate::objects::object_functions::halo3::TypeExports;
+use crate::objects::object_functions::names::FunctionName;
+use crate::objects::object_functions::object_functions_halo1::CeObjectFunctions;
+use crate::objects::object_placement::{ObjectIndex, ObjectType};
+use crate::objects::placed_state::{Life, Opening, PlacedState};
 use crate::units::vehicle_type_human_jeep::JeepExports;
 
-/// What the panel has set, by object geometry and then input name: a lookup
-/// by name borrows it rather than building a key, which every slider, every
-/// frame, would otherwise do. Beside it, each geometry's live jeep sample.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct FunctionInputs(HashMap<u64, HashMap<String, f32>>, HashMap<u64, JeepExports>);
+/// The functions of one definition, shared by every object made from it.
+#[derive(Debug, Clone)]
+pub enum ObjectFunctions {
+    /// Halo CE's: the outputs `A out` to `D out`.
+    Ce(CeObjectFunctions),
+    Named(NamedObjectFunctions),
+}
 
-impl FunctionInputs {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// What is set of `name` for the object of `geometry_id`.
-    pub fn get(&self, geometry_id: u64, name: &str) -> Option<f32> {
-        self.manual(geometry_id, name).or_else(|| self.jeep(geometry_id)?.value(name))
-    }
-
-    pub(super) fn manual(&self, geometry_id: u64, name: &str) -> Option<f32> {
-        self.0.get(&geometry_id)?.get(name).copied()
-    }
-
-    /// Live root exports sit underneath the panel's manual overrides, one
-    /// sample per geometry: while a reload settles, the page before it still
-    /// draws from its own. [`Self::carry`] leaves them, since the new load's
-    /// engine has to be sampled again.
-    pub fn set_jeep(&mut self, geometry_id: u64, sample: Option<JeepExports>) {
-        match sample {
-            Some(sample) => {
-                self.1.insert(geometry_id, sample);
-            }
-            None => {
-                self.1.remove(&geometry_id);
-            }
+impl ObjectFunctions {
+    /// Of `object`, the **root** struct of an object's tag: its name says
+    /// which type's exports the functions read. `model` is the root of its
+    /// `.model`, whose damage info and variants some exports report. None for
+    /// a tag without a `functions` block; an empty block counts, since its
+    /// shaders can read what the type exports.
+    pub fn read(object: &TagStruct<'_>, model: Option<&TagStruct<'_>>, game: GameId) -> Option<Self> {
+        match game {
+            GameId::HaloCe => CeObjectFunctions::read(object).map(Self::Ce),
+            GameId::Halo2
+            | GameId::Halo3
+            | GameId::Halo3Odst
+            | GameId::HaloReach
+            | GameId::Halo4
+            | GameId::Halo2Amp
+            | GameId::CampaignEvolved
+            | GameId::Halo5 => NamedObjectFunctions::read(object, model, game).map(Self::Named),
         }
     }
 
-    /// The direct Wwise `fake_audio_speed` row reads the previous value
-    /// (tag_test: H4 0x140F2105A, H2AMP 0x140F1FF6C), before the speed update.
-    /// Authored curves were already evaluated on the current sample.
-    pub fn sound_value(&self, geometry_id: u64, name: &str, value: f32, active: bool) -> f32 {
-        if name == JeepExports::AUDIO_SPEED && !self.contains(geometry_id, name)
-            && let Some(jeep) = self.jeep(geometry_id).filter(|j| j.audio_speed.is_some())
-        {
-            return jeep.rtpc_audio_speed;
-        }
-        if active { value } else { f32::NAN }
+    /// Whether a function here makes `name` for what reads it: one of that
+    /// name, and none of the type's exporters claiming it first.
+    pub fn makes(&self, name: FunctionName) -> bool {
+        self.made().contains(&name)
     }
 
-    fn jeep(&self, geometry_id: u64) -> Option<JeepExports> {
-        self.1.get(&geometry_id).copied()
-    }
-
-    pub(super) fn forced_export(&self, geometry_id: u64) -> Option<&'static str> {
-        let sample = self.jeep(geometry_id)?;
-        (sample.force_active && !self.contains(geometry_id, JeepExports::POWER)).then_some(JeepExports::POWER)
-    }
-
-    pub fn get_mut(&mut self, geometry_id: u64, name: &str) -> Option<&mut f32> {
-        self.0.get_mut(&geometry_id)?.get_mut(name)
-    }
-
-    pub fn contains(&self, geometry_id: u64, name: &str) -> bool {
-        self.0.get(&geometry_id).is_some_and(|set| set.contains_key(name))
-    }
-
-    pub fn insert(&mut self, geometry_id: u64, name: impl Into<String>, value: f32) {
-        self.0.entry(geometry_id).or_default().insert(name.into(), value);
-    }
-
-    pub fn remove(&mut self, geometry_id: u64, name: &str) {
-        if let Some(names) = self.0.get_mut(&geometry_id) {
-            names.remove(name);
-            if names.is_empty() {
-                self.0.remove(&geometry_id);
-            }
+    /// Names it reads from outside (panel sliders): what a function reads, and
+    /// what scales, ranges or turns it off, unless another function here makes
+    /// that.
+    pub fn imports(&self) -> &[FunctionName] {
+        match self {
+            Self::Ce(functions) => functions.imports(),
+            Self::Named(functions) => &functions.names.imports,
         }
     }
 
-    /// Every input set, over every object.
-    #[cfg(any(test, feature = "test-support"))]
-    #[allow(clippy::len_without_is_empty, reason = "a count the tests read; nothing asks whether it is empty")]
-    pub fn len(&self) -> usize {
-        self.0.values().map(HashMap::len).sum()
-    }
-
-    /// The names set for the object of `geometry_id`.
-    pub fn names_of(&self, geometry_id: u64) -> impl Iterator<Item = &str> {
-        self.0.get(&geometry_id).into_iter().flat_map(|names| names.keys().map(String::as_str))
-    }
-
-    /// Keeps of the object of `geometry_id`'s inputs those `keep` names.
-    pub fn retain_of(&mut self, geometry_id: u64, mut keep: impl FnMut(&str) -> bool) {
-        if let Some(names) = self.0.get_mut(&geometry_id) {
-            names.retain(|name, _| keep(name));
-            if names.is_empty() {
-                self.0.remove(&geometry_id);
-            }
+    /// Names a function or a switch here makes, each once.
+    pub fn made(&self) -> &[FunctionName] {
+        match self {
+            Self::Ce(functions) => functions.made(),
+            Self::Named(functions) => &functions.names.made,
         }
     }
 
-    /// Keeps the inputs of the objects whose geometry `live` holds, and
-    /// drops every other object's: a load's geometry id is never drawn
-    /// again once its page is gone.
-    pub fn retain_objects(&mut self, live: &[u64]) {
-        self.0.retain(|geometry_id, _| live.contains(geometry_id));
-        self.1.retain(|geometry_id, _| live.contains(geometry_id));
-    }
-
-    /// Sets for the object of `to` what is set for `from`, by name, over
-    /// what `to` has of the same names.
-    pub fn carry(&mut self, from: u64, to: u64) {
-        if from == to {
-            return;
-        }
-        if let Some(names) = self.0.get(&from).cloned() {
-            self.0.entry(to).or_default().extend(names);
+    /// Whether anything a reader of `read` sees moves with time while nothing
+    /// else changes.
+    pub fn moves(&self, read: &[FunctionName], inputs: &FunctionInputs) -> bool {
+        match self {
+            Self::Ce(functions) => functions.moves(read, inputs),
+            Self::Named(functions) => read.iter().any(|name| functions.moves(*name, inputs, &|_| false)),
         }
     }
 }
 
-impl FromIterator<((u64, String), f32)> for FunctionInputs {
-    fn from_iter<I: IntoIterator<Item = ((u64, String), f32)>>(iter: I) -> Self {
-        let mut inputs = Self::new();
-        for ((geometry_id, name), value) in iter {
-            inputs.insert(geometry_id, name, value);
-        }
-        inputs
-    }
+/// An object's `functions` block, and what its type exports to it. Built by
+/// [`ObjectFunctions::read`] alone.
+#[derive(Debug, Clone)]
+pub struct NamedObjectFunctions {
+    pub functions: Vec<ObjectFunction>,
+    /// Halo 4's `function switches`; empty for every earlier game.
+    pub switches: Vec<FunctionSwitch>,
+    pub exports: Option<TypeExports>,
+    pub(super) names: NameLists,
 }
 
-/// Every name an object answers to this frame.
-pub type FunctionValues = HashMap<String, f32>;
-
-/// `object_get_function_value` of the object a model variant's child was
-/// created with, for a name the child does not answer: the value and
-/// whether it is on.
-pub type ParentValue<'a> = &'a dyn Fn(&str) -> (f32, bool);
-
-/// Extra state read by recursive function evaluation. A live type export
-/// may remain active at zero; it still passes through the tag's curve.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Evaluation<'a> {
-    pub cached: Option<&'a FunctionValues>,
-    pub forced: Option<&'a str>,
-    /// Who answers a name nothing on this object does. The evaluator reads
-    /// a function's import, range, `scale by` and `turn off with` through
-    /// the same get, so those ask up too (Halo 3 Sapien `0x14094B980`,
-    /// ODST `0x1409E6DD0`, Reach `0x14107FAD0`, Halo 4 `0x14120DE40`,
-    /// H2A `0x1411CA350`; Halo 2 tag_test `0x86ECD0` its `scale by` alone).
-    pub parent: Option<ParentValue<'a>>,
+/// [`ObjectFunctions::imports`] and [`ObjectFunctions::made`], found once.
+#[derive(Debug, Clone, Default)]
+pub(super) struct NameLists {
+    imports: Vec<FunctionName>,
+    pub(super) made: Vec<FunctionName>,
 }
 
-// How many function-value maps were copied out of a frame, per thread, under `cfg(test)`
-// only. The preview's steps read them by reference now (the audit's WP13a-03), so the answer
-// for a frame has to be zero, and this is what a test asserts does not move.
-#[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    static FUNCTION_VALUE_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub fn function_value_copies() -> usize {
-    FUNCTION_VALUE_COPIES.with(std::cell::Cell::get)
-}
-
-/// `Option::cloned`, counted under `cfg(test)` — the shape a step used to take on every
-/// frame: once per particle system, per emitter list, per strip field, keys allocated each
-/// time. Nothing on a draw path calls it (the GL preview's screen shader overlay, its one
-/// production caller, went with GL); the cheap step's test keeps it as the copy it compares
-/// a borrow against.
-#[cfg(any(test, feature = "test-support"))]
-pub fn copied_function_values(values: Option<&FunctionValues>) -> Option<FunctionValues> {
-    FUNCTION_VALUE_COPIES.with(|copies| copies.set(copies.get() + 1));
-    values.cloned()
-}
-
-/// What an object's type exports to its functions, where its game says
-/// (only Halo 2's are known).
-pub trait TypeExporter:
-    std::fmt::Debug + Send + Sync
-{
-    /// What an idle object of this type gives `name`, if an exporter claims it.
-    fn idle(&self, name: &str) -> Option<f32>;
-}
-
-/// `object_get_function_value_simple`: no name reads full, and a name the
-/// object does not answer, nothing.
-pub fn object_value(
-    values: Option<&FunctionValues>,
-    name: &str,
-) -> f32 {
-    if name.is_empty() || name == "one" {
-        return 1.0;
-    }
-    values
-        .and_then(|values| values.get(name))
-        .copied()
-        .unwrap_or(0.0)
+#[derive(Debug, Clone)]
+pub struct ObjectFunction {
+    pub flags: FunctionFlags,
+    pub import: FunctionName,
+    pub export: FunctionName,
+    pub turn_off_with: FunctionName,
+    /// Reach's `ranged interpolation name`: what feeds the curve's range.
+    pub range: FunctionName,
+    pub min_value: f32,
+    pub function: Arc<TagFunction>,
+    pub scale_by: FunctionName,
 }
 
 /// A function's `flags`, by option name.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FunctionFlags {
     pub invert: bool,
     /// `mapping does not controls active`: an inactive input passes through
@@ -225,274 +134,431 @@ pub struct FunctionFlags {
     pub turn_off_with_uses_magnitude: bool,
 }
 
-impl FunctionFlags {
-    fn read(entry: TagStruct<'_>) -> Self {
-        let set = |wanted: &str| has_flag(entry, "flags", wanted);
-        Self {
-            invert: set("invert"),
-            mapping_does_not_control_active: set("mapping does not controls active"),
-            always_active: set("always active"),
-            random_time_offset: set("random time offset"),
-            always_exports_value: set("always exports value"),
-            turn_off_with_uses_magnitude: set("turn off with uses magnitude"),
-        }
-    }
-}
-
-/// The time functions run on, and the seconds a `random time offset` one
-/// runs ahead for this object: `object_function_evaluate` hashes the object's
-/// handle, `((1664525 * object + 1013904223) >> 16) / 65535`. The preview's
-/// owner (0 the opened object) stands in for the handle.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Clock {
-    pub time: f32,
-    pub offset: f32,
-}
-
-impl Clock {
-    pub fn of(time: f32, owner: u8) -> Self {
-        Self {
-            time,
-            offset: high16_over_65535(lcg_step(u32::from(owner))),
-        }
-    }
-
-    /// For a level's object `object` (its index standing in for the
-    /// handle).
-    pub fn of_object(time: f32, object: u32) -> Self {
-        Self {
-            time,
-            offset: high16_over_65535(lcg_step(object)),
-        }
-    }
-}
-
-/// How far `scale by` can chain before it has to be a loop.
-pub const DEEPEST_CHAIN: usize = 8;
-
-#[derive(Debug, Clone)]
-pub struct ObjectFunction {
-    pub flags: FunctionFlags,
-    pub import: String,
-    pub export: String,
-    pub turn_off_with: String,
-    /// Reach's `ranged interpolation name`: what feeds the curve's range.
-    pub range: String,
-    pub min_value: f32,
-    pub function: Arc<TagFunction>,
-    pub scale_by: String,
-}
-
-/// Whose `object_get_function_value` an object answers by. They agree but for
-/// which function of a name answers and how `turn off with` is read.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum FunctionRules {
-    /// Halo 2's `sub_86F2F0` and `sub_86ECD0`: the last function of a name
-    /// stands, and `turn off with` reads what the type exports.
-    #[default]
-    LastOfNameStands,
-    /// Halo 3 (`halo3.dll` `sub_1803463B0`, `sub_180346118`) and Reach (the
-    /// 360's `object_get_function_value` 0x82b4b2c0 and
-    /// `object_function_get_function_value` 0x82b4b908): the first function
-    /// of a name answers, and `turn off with` is looked up in full. ODST's
-    /// are not read; it sits between two that agree.
-    FirstOfNameAnswers,
-}
-
 /// One of Halo 4's `function switches`: an export that answers with whichever
 /// of its functions the switch function's value falls between the bounds of.
 /// The 360's `ObjectFunctionSwitchDefinition::Evaluate` 0x84af0220.
 #[derive(Debug, Clone)]
 pub struct FunctionSwitch {
-    pub switch: String,
-    pub export: String,
+    pub switch: FunctionName,
+    pub export: FunctionName,
     /// `selection bounds`, inclusive at both ends, and the function picked.
-    pub cases: Vec<([f32; 2], String)>,
+    pub cases: Vec<([f32; 2], FunctionName)>,
 }
 
-impl FunctionSwitch {
-    /// The first case whose bounds hold the switch's value answers; with
-    /// none, the export is 0 and off.
-    pub fn evaluate(
-        &self,
-        owner: &ObjectFunctions,
-        inputs: &FunctionValues,
-        scripted: &FunctionValues,
-        clock: Clock,
-        depth: usize,
-    ) -> (f32, bool) {
-        self.evaluate_cached(owner, inputs, scripted, clock, depth, Evaluation::default())
+impl FunctionFlags {
+    fn read(entry: &TagStruct<'_>, game: GameId) -> Self {
+        let set = |wanted: &str| entry.has_flag("flags", wanted);
+        // Halo 2's list ends at `random time offset`.
+        let later = game != GameId::Halo2;
+        Self {
+            invert: set("invert"),
+            mapping_does_not_control_active: set("mapping does not controls active"),
+            always_active: set("always active"),
+            random_time_offset: set("random time offset"),
+            always_exports_value: later && set("always exports value"),
+            turn_off_with_uses_magnitude: later && set("turn off with uses magnitude"),
+        }
     }
+}
 
-    pub(crate) fn evaluate_cached(
-        &self,
-        owner: &ObjectFunctions,
-        inputs: &FunctionValues,
-        scripted: &FunctionValues,
-        clock: Clock,
-        depth: usize,
-        cached: Evaluation<'_>,
-    ) -> (f32, bool) {
-        let (switch, _) = owner.value_cached(&self.switch, inputs, scripted, clock, depth + 1, cached);
-        let picked = self
-            .cases
+impl NamedObjectFunctions {
+    fn read(object: &TagStruct<'_>, model: Option<&TagStruct<'_>>, game: GameId) -> Option<Self> {
+        let holder = object.holder_of("functions")?;
+        let functions = holder
+            .elements("functions")
             .iter()
-            .find(|([lower, upper], _)| *lower <= switch && switch <= *upper);
-        match picked {
-            Some((_, function)) => owner.value_cached(function, inputs, scripted, clock, depth + 1, cached),
-            None => (0.0, false),
-        }
-    }
-}
-
-/// An object's `functions` block, and what its type exports to it.
-#[derive(Debug, Clone, Default)]
-pub struct ObjectFunctions {
-    pub functions: Vec<ObjectFunction>,
-    /// Halo 4's `function switches`; empty for every earlier game.
-    pub switches: Vec<FunctionSwitch>,
-    pub rules: FunctionRules,
-    /// None for an object whose exporters are not known (Halo 3 and ODST),
-    /// which reads [`object_input`] instead.
-    pub exports: Option<Arc<dyn TypeExporter>>,
-}
-
-impl ObjectFunctions {
-    /// Whether it holds nothing: no functions, no switches and no exporter,
-    /// as an attached object without Game Shaders is given.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn is_empty(&self) -> bool {
-        self.functions.is_empty() && self.switches.is_empty() && self.exports.is_none()
-    }
-}
-
-/// `object`'s functions as the kit's `game` reads them: Halo 3's and ODST's
-/// with their exporters at rest ([`crate::objects::object_functions::halo3::Halo3TypeExports::game`], as the level's
-/// objects), every other game's with what [`read_object_functions`] knows.
-pub fn read_object_functions_for(
-    game: Option<blam_tags::game::GameId>,
-    object: &TagFile,
-    model: Option<&TagFile>,
-) -> Option<ObjectFunctions> {
-    use blam_tags::game::GameId;
-    match game {
-        Some(GameId::Halo3 | GameId::Halo3Odst) => {
-            super::read_gen3_object_functions(blam_tags::game::GameFamily::Halo3, object, model)
-        }
-        _ => read_object_functions(object, model),
-    }
-}
-
-/// An object's functions, or none on a tag with no such block. An empty block
-/// still counts: its shaders can read what the object's type exports. `model`
-/// is the object's, whose damage info and variants some exports report.
-pub fn read_object_functions(
-    object: &TagFile,
-    model: Option<&TagFile>,
-) -> Option<ObjectFunctions> {
-    let block = object_block(object, "functions")?;
-    let name = |entry: TagStruct<'_>, field: &str| entry.read_string_id(field).unwrap_or_default();
-    let functions: Vec<_> = elements(block, "functions")
-        .iter()
-        .filter_map(|entry| {
-            let entry = *entry;
-            Some(ObjectFunction {
-                flags: FunctionFlags::read(entry),
-                import: name(entry, "import name"),
-                export: name(entry, "export name"),
-                turn_off_with: name(entry, "turn off with"),
-                range: name(entry, "ranged interpolation name"),
-                min_value: entry.read_real("min value").unwrap_or(0.0),
-                function: Arc::new(tag_function_at(&entry, "default function")?),
-                scale_by: name(entry, "scale by"),
+            .filter_map(|entry| {
+                let name = |field: &str| FunctionName::of(entry.string_id(field));
+                Some(ObjectFunction {
+                    flags: FunctionFlags::read(entry, game),
+                    import: name("import name"),
+                    export: name("export name"),
+                    turn_off_with: name("turn off with"),
+                    range: name("ranged interpolation name"),
+                    min_value: entry.real("min value"),
+                    function: Arc::new(widened(tag_function_at(entry, "default function")?)),
+                    scale_by: name("scale by"),
+                })
             })
-        })
-        .collect();
-    let rules = function_rules(blam_tags::game::Game::of(object));
-    let switches = object_block(object, "function switches")
-        .map(|block| read_function_switches(block, &name))
-        .unwrap_or_default();
-    Some(ObjectFunctions {
-        functions,
-        switches,
-        rules,
-        exports: type_exports(object, model),
-    })
+            .collect();
+        let switches = object.holder_of("function switches").map(|holder| read_function_switches(&holder)).unwrap_or_default();
+        Some(Self::new(functions, switches, Some(TypeExports::read(object, model, game))))
+    }
+
+    pub(super) fn new(functions: Vec<ObjectFunction>, switches: Vec<FunctionSwitch>, exports: Option<TypeExports>) -> Self {
+        let mut found = Self { functions, switches, exports, names: NameLists::default() };
+        let made = found.find_made();
+        found.names.imports = found.find_imports(&made);
+        found.names.made = made;
+        found
+    }
+}
+
+/// What the games make of a `default function` as they load the tag: an
+/// `identity` one with a range of 0 to 0 gets a maximum of 1 (Sapien, Halo 2
+/// `0xA2F000`, Halo 3 `0x1409AB040`, ODST `0x140A4B250`, Reach `0x1410DE9B0`,
+/// Halo 4 `0x1412A6980`, Halo 2 Anniversary `0x1412A73A0`).
+fn widened(function: TagFunction) -> TagFunction {
+    let mut editor = TagFunctionEditor::from_function(function);
+    if editor.function_type() == FunctionType::Identity && editor.clamp_range() == Some((0.0, 0.0)) {
+        // Refused for a color function alone, which has no range to read.
+        let _ = editor.set_clamp_range(0.0, 1.0);
+    }
+    editor.into_function()
 }
 
 /// Halo 4's `function switches`. A case that picks its own switch's export is
 /// a loop the game turns to `zero` as it loads (the 360's
 /// `ObjectFunctionSwitchDefinition::Postprocess` 0x84af07a8).
-fn read_function_switches(
-    block: TagStruct<'_>,
-    name: &impl Fn(TagStruct<'_>, &str) -> String,
-) -> Vec<FunctionSwitch> {
-    elements(block, "function switches")
-        .iter()
-        .map(|entry| {
-            let export = name(*entry, "export name");
-            let cases = elements(*entry, "switched functions")
-                .iter()
-                .map(|case| {
-                    let bounds = match case
-                        .field("selection bounds")
-                        .and_then(|field| field.value())
-                    {
-                        Some(blam_tags::TagFieldData::RealBounds(bounds)) => {
-                            [bounds.lower, bounds.upper]
-                        }
-                        _ => [0.0; 2],
-                    };
-                    let function = name(*case, "function name");
-                    (
-                        bounds,
-                        if function == export {
-                            "zero".to_owned()
-                        } else {
-                            function
-                        },
-                    )
-                })
-                .collect();
-            FunctionSwitch {
-                switch: name(*entry, "switch function name"),
-                export,
-                cases,
-            }
-        })
-        .collect()
+fn read_function_switches(holder: &TagStruct<'_>) -> Vec<FunctionSwitch> {
+    let read = |entry: &TagStruct<'_>| {
+        let export = FunctionName::of(entry.string_id("export name"));
+        let case = |case: &TagStruct<'_>| {
+            let function = FunctionName::of(case.string_id("function name"));
+            (case.bounds("selection bounds"), if function == export { FunctionName::ZERO } else { function })
+        };
+        FunctionSwitch {
+            switch: FunctionName::of(entry.string_id("switch function name")),
+            export,
+            cases: entry.elements("switched functions").iter().map(case).collect(),
+        }
+    };
+    holder.elements("function switches").iter().map(read).collect()
 }
 
-/// What a whole, idle object reads for an input: full for what measures its
-/// condition, and otherwise the zero the game falls back on when nothing
-/// exports the name, which leaves boosts, hits and open doors off. A guess,
-/// for what has no object to ask: a Halo 2 object's functions answer from its
-/// type's exporters (`functions`), which Halo 3 and ODST's are not yet.
-pub fn object_input(name: &str) -> f32 {
-    match name {
-        "alive" | "body_vitality" | "device_power" | "electrical_power" | "health" | "one"
-        | "power" | "shield" | "shield_strength" | "shield_vitality" => 1.0,
-        _ => 0.0,
+/// `((1664525 * object + 1013904223) >> 16) / 65535`: an object's
+/// `random_constant`, and the seconds a function with `random time offset`
+/// runs ahead (Halo 2 exporter `0x9C7E20` and evaluator `0x9CC790`, the later
+/// games alike). The games hash the object's whole handle; its index stands
+/// in, so the values are spread as theirs but not the same.
+pub(super) fn object_share(object: ObjectIndex) -> f32 {
+    high16_over_65535(lcg_step(object.0))
+}
+
+/// Numbers an object's type exports and the panel overrides, by name.
+///
+/// A number set for a name that one of the object's functions makes is a
+/// script's (`object_set_function_variable`): it stands in for the function,
+/// unmapped and on.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FunctionInputs {
+    /// Sorted by name.
+    values: Vec<(FunctionName, f32)>,
+    /// `engine_power` is on even at 0: a jeep with a driver, standing still.
+    pub(super) engine_on: bool,
+    /// `fake_audio_speed` before the last tick, which the sound reads.
+    pub(super) audio_speed_before: Option<f32>,
+}
+
+impl FunctionInputs {
+    /// What one object gives its functions as it is made, in every game:
+    ///
+    /// - `random_constant`: `((1664525 * index + 1013904223) >> 16) / 65535`;
+    /// - `variant`: `(index + 1) / count` of its model `variant`;
+    /// - of a device its `position` and `power` and, past Halo CE, `locked`
+    ///   (`power` is 0; a machine's own locks are not read) and `loop`
+    ///   (`position` up to 0.9);
+    /// - of one placed dead `alive`, `body_vitality`, `shield_vitality` and
+    ///   `can_blink`, all 0 (Halo CE `0x549BB0`, `0x4A7726`, `0x5477C0`; Halo 3
+    ///   `units/units.cpp:1020` for the blink);
+    /// - of a vehicle `unit_open` and `unit_closed`, by
+    ///   [`VehicleRestRule`](crate::objects::object_rules::VehicleRestRule) and
+    ///   what its placement says. It stands open in Halo 2, Halo 3 and ODST and
+    ///   closed in Reach, Halo 4 and Halo 2 Anniversary. Halo CE has no such
+    ///   functions.
+    pub fn at_rest(
+        object: ObjectIndex,
+        kind: ObjectType,
+        placed: PlacedState,
+        variant: Option<(usize, usize)>,
+        device: Option<DeviceRest>,
+        game: GameId,
+    ) -> Self {
+        let mut inputs = Self::default();
+        inputs.set(FunctionName::RANDOM_CONSTANT, Some(object_share(object)));
+        if let Some((index, count)) = variant.filter(|(_, count)| *count > 0) {
+            inputs.set(FunctionName::VARIANT, Some((index + 1).min(count) as f32 / count as f32));
+        }
+        if let Some(device) = device {
+            inputs.set_device(&device, game);
+        }
+        if placed.life == Life::PlacedDead {
+            for name in [FunctionName::ALIVE, FunctionName::BODY_VITALITY, FunctionName::SHIELD_VITALITY, FunctionName::CAN_BLINK] {
+                inputs.set(name, Some(0.0));
+            }
+        }
+        if kind == ObjectType::Vehicle && game != GameId::HaloCe {
+            let open = match placed.opening {
+                Opening::AsDefined => GameRules::of(Some(game)).objects.vehicles.open_by_default,
+                Opening::Opened => true,
+                Opening::Closed => false,
+            };
+            inputs.set(FunctionName::UNIT_OPEN, Some(f32::from(u8::from(open))));
+            inputs.set(FunctionName::UNIT_CLOSED, Some(f32::from(u8::from(!open))));
+        }
+        inputs
+    }
+
+    /// What a device standing at `device` exports.
+    pub(crate) fn set_device(&mut self, device: &DeviceRest, game: GameId) {
+        self.set(FunctionName::POSITION, Some(device.position.clamp(0.0, 1.0)));
+        self.set(FunctionName::POWER, Some(device.power.clamp(0.0, 1.0)));
+        if game != GameId::HaloCe {
+            self.set(FunctionName::LOCKED, Some(f32::from(u8::from(device.power == 0.0))));
+            self.set(FunctionName::LOOP, Some(loop_at(device.position)));
+        }
+    }
+
+    /// What a jeep's engine exports for `sample`, or with none what it left
+    /// taken back. Whatever the panel sets goes over it, so set that after.
+    pub(crate) fn set_jeep(&mut self, sample: Option<&JeepExports>) {
+        for (export, name) in JEEP_EXPORTS.iter() {
+            self.set(*name, sample.and_then(|sample| sample.value(export)));
+        }
+        self.engine_on = sample.is_some_and(|sample| sample.force_active);
+        self.audio_speed_before = sample.filter(|sample| sample.audio_speed.is_some()).map(|sample| sample.rtpc_audio_speed);
+    }
+
+    /// `compass` of an object at `transform` in a scenario whose `local north`
+    /// is `local_north` radians: how far its heading is past north, over a full
+    /// turn, and 1 straight north. An object that points up or down has none
+    /// (Halo 3 Sapien `0x140947560`, `objects/objects.cpp:5588`).
+    pub fn set_compass(&mut self, transform: &[f32; 12], local_north: f32) {
+        let [forward, left, up] = [transform[0], transform[1], transform[2]];
+        let length = (forward * forward + left * left + up * up).sqrt();
+        if length <= 0.0 || (up / length).abs() >= 0.995 {
+            self.set(FunctionName::COMPASS, Some(0.0));
+            return;
+        }
+        let share = (left.atan2(forward) - local_north).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+        self.set(FunctionName::COMPASS, Some(if share <= 0.0 { 1.0 } else { share }));
+    }
+
+    /// The functions that read the PC's clock and calendar.
+    pub fn set_wall_clock(&mut self, now: &WallClock) {
+        self.set(FunctionName::TIME_HOURS, Some(f32::from(now.hour.clamp(1, 24) % 12) / 12.0));
+        self.set(FunctionName::TIME_MINUTES, Some(f32::from(now.minute.min(59)) / 60.0));
+        self.set(FunctionName::TIME_SECONDS, Some(f32::from(now.second.min(59)) / 60.0));
+        self.set(FunctionName::HOLIDAY, Some(now.holiday()));
+    }
+
+    pub fn get(&self, name: FunctionName) -> Option<f32> {
+        self.values.iter().find(|(held, _)| *held == name).map(|(_, value)| *value)
+    }
+
+    pub fn set(&mut self, name: FunctionName, value: Option<f32>) {
+        // A number of its own replaces the engine's whole export.
+        if name == FunctionName::ENGINE_POWER {
+            self.engine_on = false;
+        } else if name == FunctionName::FAKE_AUDIO_SPEED {
+            self.audio_speed_before = None;
+        }
+        let held = self.values.iter().position(|(held, _)| *held == name);
+        match (held, value) {
+            (Some(at), Some(value)) => self.values[at].1 = value,
+            (Some(at), None) => {
+                self.values.remove(at);
+            }
+            (None, Some(value)) => {
+                let at = self.values.partition_point(|(held, _)| held.as_str() < name.as_str());
+                self.values.insert(at, (name, value));
+            }
+            (None, None) => {}
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (FunctionName, f32)> {
+        self.values.iter().copied()
     }
 }
 
-/// What `object`'s type exports to its functions, where its game's
-/// exporters are known: Halo 2's.
-pub fn type_exports(
-    object: &TagFile,
-    model: Option<&TagFile>,
-) -> Option<std::sync::Arc<dyn TypeExporter>> {
-    let exports = crate::objects::function_exports_halo2::TypeExports::of(object, model)?;
-    Some(std::sync::Arc::new(exports))
+/// Everything a [`JeepExports`] has a value for.
+static JEEP_EXPORTS: LazyLock<[(&str, FunctionName); 9]> = LazyLock::new(|| {
+    [
+        JeepExports::CONTROL,
+        JeepExports::SEAT,
+        JeepExports::RPM,
+        JeepExports::POWER,
+        JeepExports::SPEED,
+        JeepExports::CRUISING,
+        JeepExports::AUDIO_SPEED,
+        JeepExports::ABS_THROTTLE,
+        JeepExports::IN_REVERSE,
+    ]
+    .map(|export| (export, FunctionName::of(export)))
+});
+
+/// A device's `loop`: 1 until its position is nearly at the end.
+pub(super) fn loop_at(position: f32) -> f32 {
+    f32::from(u8::from(position <= 0.9))
 }
 
-/// Whose `object_get_function_value` an object of `generation` answers by:
-/// Halo 2's, or the Halo 3 family's.
-pub fn function_rules(
-    generation: blam_tags::game::Game,
-) -> FunctionRules {
-    match generation {
-        blam_tags::game::Game::Halo2 => FunctionRules::LastOfNameStands,
-        _ => FunctionRules::FirstOfNameAnswers,
+/// The PC's local time, for [`FunctionInputs::set_wall_clock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WallClock {
+    /// 1 to 12.
+    pub month: u8,
+    /// 1 to 31.
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+
+impl WallClock {
+    /// `compute_holiday` (Halo 3 Sapien `0x140427A40`; `objects/objects.cpp:5451`
+    /// with `game/game.cpp:3188`): an eighth for each of eight days. The ninth
+    /// that the game knows, December 12, has no value.
+    fn holiday(self) -> f32 {
+        match (self.month, self.day) {
+            (1, 1) => 0.125,
+            (4, 22) => 0.25,
+            (5, 5) => 0.375,
+            (7, 4) => 0.5,
+            (7, 7) => 0.625,
+            (10, 31) => 0.75,
+            (11, 11) => 0.875,
+            (12, 25) => 1.0,
+            _ => 0.0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LATER: [GameId; 6] =
+        [GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
+
+    fn placed(life: Life, opening: Opening) -> PlacedState {
+        PlacedState { life, opening }
+    }
+
+    fn rest(kind: ObjectType, placed: PlacedState, game: GameId) -> FunctionInputs {
+        FunctionInputs::at_rest(ObjectIndex(3), kind, placed, Some((1, 4)), None, game)
+    }
+
+    #[test]
+    fn an_identity_with_no_range_runs_up_to_one() {
+        use blam_tags::tag_function::H2Function;
+        let ranged = |kind, max| {
+            let mut function = H2Function::new(kind);
+            function.set_clamp_range(0.0, max).expect("a scalar function");
+            TagFunctionEditor::from_function(widened(TagFunction::H2(function))).clamp_range()
+        };
+        assert_eq!(ranged(FunctionType::Identity, 0.0), Some((0.0, 1.0)));
+        assert_eq!(ranged(FunctionType::Identity, 0.5), Some((0.0, 0.5)));
+        assert_eq!(ranged(FunctionType::Constant, 0.0), Some((0.0, 0.0)));
+    }
+
+    #[test]
+    fn inputs_are_sorted_by_name_whatever_order_they_come_in() {
+        let mut inputs = FunctionInputs::default();
+        for (name, value) in [("zeta", 1.0), ("alpha", 2.0), ("mu", 3.0), ("alpha", 4.0)] {
+            inputs.set(FunctionName::of(name), Some(value));
+        }
+        inputs.set(FunctionName::of("mu"), None);
+        let listed: Vec<_> = inputs.iter().map(|(name, value)| (name.as_str(), value)).collect();
+        assert_eq!(listed, [("alpha", 4.0), ("zeta", 1.0)]);
+        assert_eq!(inputs.get(FunctionName::of("mu")), None);
+    }
+
+    #[test]
+    fn objects_differ_by_their_index_and_variant() {
+        let alive = PlacedState::default();
+        let at = |object| FunctionInputs::at_rest(ObjectIndex(object), ObjectType::Scenery, alive, Some((1, 4)), None, GameId::Halo2);
+        assert_eq!(at(3).get(FunctionName::VARIANT), Some(0.5));
+        assert_eq!(at(0).get(FunctionName::RANDOM_CONSTANT), Some((1_013_904_223u32 >> 16) as f32 / 65_535.0));
+        assert_ne!(at(3).get(FunctionName::RANDOM_CONSTANT), at(4).get(FunctionName::RANDOM_CONSTANT));
+    }
+
+    #[test]
+    fn a_vehicle_stands_open_up_to_odst_and_closed_from_reach_on() {
+        for game in LATER {
+            let early = matches!(game, GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst);
+            for (opening, open) in [(Opening::AsDefined, early), (Opening::Opened, true), (Opening::Closed, false)] {
+                let inputs = rest(ObjectType::Vehicle, placed(Life::Alive, opening), game);
+                let shown = [FunctionName::UNIT_OPEN, FunctionName::UNIT_CLOSED].map(|name| inputs.get(name));
+                assert_eq!(shown, if open { [Some(1.0), Some(0.0)] } else { [Some(0.0), Some(1.0)] }, "{game:?} {opening:?}");
+            }
+            assert_eq!(rest(ObjectType::Biped, placed(Life::Alive, Opening::Closed), game).get(FunctionName::UNIT_OPEN), None);
+        }
+    }
+
+    #[test]
+    fn a_corpse_neither_lives_nor_blinks() {
+        for game in LATER.into_iter().chain([GameId::HaloCe]) {
+            for (life, expected) in [(Life::PlacedDead, Some(0.0)), (Life::Alive, None)] {
+                let inputs = rest(ObjectType::Biped, placed(life, Opening::AsDefined), game);
+                for name in ["alive", "body vitality", "shield vitality", "can blink"] {
+                    assert_eq!(inputs.get(FunctionName::of(name)), expected, "{game:?} {name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_device_is_locked_without_power() {
+        let device = DeviceRest { position: 0.95, power: 0.0, reversed: false };
+        let inputs =
+            FunctionInputs::at_rest(ObjectIndex(0), ObjectType::Machine, PlacedState::default(), None, Some(device), GameId::Halo3);
+        let read = ["position", "power", "locked", "loop"].map(|name| inputs.get(FunctionName::of(name)));
+        assert_eq!(read, [Some(0.95), Some(0.0), Some(1.0), Some(0.0)]);
+    }
+
+    #[test]
+    fn a_compass_counts_the_turn_past_north() {
+        let facing = |heading: f32, north: f32| {
+            let mut transform = [0.0; 12];
+            [transform[0], transform[1]] = [heading.cos(), heading.sin()];
+            let mut inputs = FunctionInputs::default();
+            inputs.set_compass(&transform, north);
+            inputs.get(FunctionName::COMPASS).unwrap_or(-1.0)
+        };
+        assert_eq!(facing(0.0, 0.0), 1.0, "north itself");
+        assert!((facing(std::f32::consts::FRAC_PI_2, 0.0) - 0.25).abs() < 1e-5);
+        assert!((facing(0.0, std::f32::consts::FRAC_PI_2) - 0.75).abs() < 1e-5);
+        let mut inputs = FunctionInputs::default();
+        inputs.set_compass(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0);
+        assert_eq!(inputs.get(FunctionName::COMPASS), Some(0.0), "pointing up");
+    }
+
+    #[test]
+    fn the_calendar_has_eight_days_with_a_value() {
+        let on = |month, day| {
+            let mut inputs = FunctionInputs::default();
+            inputs.set_wall_clock(&WallClock { month, day, hour: 18, minute: 30, second: 0 });
+            ["holiday", "time_hours", "time_minutes"].map(|name| inputs.get(FunctionName::of(name)).unwrap_or(-1.0))
+        };
+        assert_eq!(on(12, 25), [1.0, 0.5, 0.5]);
+        assert_eq!([on(7, 7)[0], on(12, 12)[0], on(3, 3)[0]], [0.625, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn the_panel_replaces_what_a_jeep_exports() {
+        let sample = JeepExports {
+            controlled: true,
+            seat_power: 1.0,
+            rpm: 0.5,
+            engine_power: 0.0,
+            force_active: true,
+            audio_speed: Some(0.4),
+            rtpc_audio_speed: 0.3,
+            speed_absolute: 0.0,
+            signed_throttle: None,
+            cruising: 0.0,
+        };
+        let mut inputs = FunctionInputs::default();
+        inputs.set_jeep(Some(&sample));
+        assert_eq!((inputs.engine_on, inputs.audio_speed_before), (true, Some(0.3)));
+        assert_eq!(inputs.get(FunctionName::of("engine_rpm")), Some(0.5));
+        assert_eq!(inputs.get(FunctionName::of("abs_throttle")), None);
+        let mut set = inputs.clone();
+        set.set(FunctionName::ENGINE_POWER, Some(0.0));
+        set.set(FunctionName::FAKE_AUDIO_SPEED, Some(0.9));
+        assert_eq!((set.engine_on, set.audio_speed_before), (false, None));
+        inputs.set_jeep(None);
+        assert_eq!(inputs, FunctionInputs::default());
     }
 }

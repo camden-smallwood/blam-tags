@@ -1,62 +1,17 @@
-//! Halo 2's function exporters: the exports each object type publishes to
-//! its functions.
+//! Halo 2's function exporters: the names each part of an object type claims,
+//! with what an idle object, just placed, gives each. MCC `halo2_tag_test`;
+//! the object one is `sub_86A360`, and every type asks it first
+//! (`sub_8D8EC0`). [`TypeExports`](crate::objects::object_functions::halo3::TypeExports)
+//! lays the model's own values over them.
 
-use crate::tag_files::tag_fields::elements;
-use crate::objects::object_functions::TypeExporter;
-use blam_tags::TagFile;
-
-/// The Halo 2 human jeep's engine export. A preview supplies angular
-/// velocity directly, independently of the controller and seat power.
-#[derive(Debug, Clone, Copy)]
-pub struct Halo2JeepEngine {
-    pub maximum_angular_velocity: f32,
-}
-
-impl Halo2JeepEngine {
-    /// MCC 0x88317C: a motion controller or the control flag makes this
-    /// export true. A zero RPM alone cannot say whether there is a driver.
-    pub const CONTROL: &'static str = "driver_seat_occupied";
-    pub const RPM: &'static str = "engine_rpm";
-
-    pub fn read(tag: &TagFile) -> Option<Self> {
-        if tag.header.group_tag != u32::from_be_bytes(*b"vehi")
-            || blam_tags::game::Game::of(tag) != blam_tags::game::Game::Halo2
-            || tag.root().read_enum_name("type").as_deref() != Some("human jeep")
-        {
-            return None;
-        }
-        let maximum_angular_velocity = tag.root().read_real("engine max angular velocity")?;
-        (maximum_angular_velocity.is_finite() && maximum_angular_velocity >= 0.0)
-            .then_some(Self { maximum_angular_velocity })
-    }
-
-    /// MCC 0x8D0F3E–0x8D0F6E: engine angular velocity divided by the
-    /// definition maximum, with a zero-denominator guard.
-    pub fn normalized_rpm(self, angular_velocity: f32) -> f32 {
-        if self.maximum_angular_velocity == 0.0 { 0.0 } else { angular_velocity / self.maximum_angular_velocity }
-    }
-}
-
-#[test]
-fn halo2_jeep_rpm_uses_the_definition_maximum() {
-    let engine = Halo2JeepEngine { maximum_angular_velocity: 7.75 };
-    assert_eq!(engine.normalized_rpm(0.0), 0.0);
-    assert_eq!(engine.normalized_rpm(3.875), 0.5);
-    assert_eq!(engine.normalized_rpm(7.75), 1.0);
-    assert_eq!(Halo2JeepEngine { maximum_angular_velocity: 0.0 }.normalized_rpm(1.0), 0.0);
-}
-
-/// One of Halo 2's function exporters: the names it claims, with what an idle
-/// object, just placed, gives each. MCC `halo2_tag_test`; the object one is
-/// `sub_86A360`, and every type asks it first.
-pub type ExportTable = &'static [(&'static str, f32)];
+use crate::objects::object_functions::halo3::ExportTable;
+use crate::objects::object_placement::ObjectType;
 
 /// Every object's exporter. `body_vitality`, `shield_vitality`,
-/// `shield_depleted` and `variant` depend on the model; see
-/// [`TypeExports::idle`]. `compass`, `random_constant`, the clock and the
-/// team, medic and holiday names depend on a game the preview has not got,
-/// and stay 0.
-pub const OBJECT_EXPORTS: ExportTable = &[
+/// `shield_depleted` and `variant` depend on the model, `random_constant` on
+/// the object's handle (`0x9C7E20`). `compass`, the clock and the team, medic
+/// and holiday names depend on a game that nothing here runs, and are 0.
+const OBJECT_EXPORTS: ExportTable = &[
     ("one", 1.0),
     ("zero", 0.0),
     ("morse_code", 1.0),
@@ -102,7 +57,7 @@ pub const OBJECT_EXPORTS: ExportTable = &[
 /// `illumination` it passes to the weapon held, and claims only with one in
 /// hand; the held weapon's own functions answer for it here.
 const UNIT_EXPORTS: ExportTable = &[
-    (Halo2JeepEngine::CONTROL, 0.0),
+    ("driver_seat_occupied", 0.0),
     ("gunner_seat_occupied", 0.0),
     ("driver_seat_power", 0.0),
     ("gunner_seat_power", 0.0),
@@ -115,6 +70,7 @@ const UNIT_EXPORTS: ExportTable = &[
     ("aiming_change", 0.0),
     ("horizontal_aiming_change", 0.0),
     ("boost", 0.0),
+    // A placed vehicle brings its own two (`FunctionInputs::at_rest`).
     ("unit_open", 1.0),
     ("unit_closed", 0.0),
 ];
@@ -157,7 +113,7 @@ const VEHICLE_EXPORTS: ExportTable = &[
     ("right_tread_position", 0.0),
     ("right_tread_velocity", 0.0),
     ("tread_grind", 0.0),
-    (Halo2JeepEngine::RPM, 0.0),
+    ("engine_rpm", 0.0),
     ("engine_power", 0.0),
     ("engine_hack", 0.0),
     ("jump", 0.0),
@@ -211,7 +167,7 @@ const PROJECTILE_EXPORTS: ExportTable = &[
 
 /// A device's (machine, control, light fixture), `sub_8A83F0`, as one placed
 /// with neither `initially off` nor `initially open` would be.
-pub const DEVICE_EXPORTS: ExportTable = &[
+const DEVICE_EXPORTS: ExportTable = &[
     ("power", 1.0),
     ("position", 0.0),
     ("change_in_power", 0.0),
@@ -221,71 +177,26 @@ pub const DEVICE_EXPORTS: ExportTable = &[
     ("locked", 0.0),
 ];
 
-/// What a Halo 2 object's type exports to its functions: its exporters, in
-/// the order `sub_8D8EC0` asks them, and what of its model decides the
-/// vitality and variant names.
-#[derive(Debug, Clone, Copy)]
-pub struct TypeExports {
-    pub tables: &'static [ExportTable],
-    pub has_body: bool,
-    pub has_shield: bool,
-    pub variants: usize,
-}
-
-impl TypeExports {
-    /// For a Halo 2 `object` previewing `model`; none for another game.
-    pub fn of(
-        object: &TagFile,
-        model: Option<&TagFile>,
-    ) -> Option<Self> {
-        if blam_tags::game::Game::of(object) != blam_tags::game::Game::Halo2 {
-            return None;
-        }
-        let tables: &'static [ExportTable] = match &object.header.group_tag.to_be_bytes() {
-            b"bipd" => &[OBJECT_EXPORTS, UNIT_EXPORTS, BIPED_EXPORTS],
-            b"vehi" => &[OBJECT_EXPORTS, UNIT_EXPORTS, VEHICLE_EXPORTS],
-            b"weap" => &[OBJECT_EXPORTS, WEAPON_EXPORTS],
-            b"proj" => &[OBJECT_EXPORTS, PROJECTILE_EXPORTS],
-            b"mach" | b"ctrl" | b"lifi" => &[OBJECT_EXPORTS, DEVICE_EXPORTS],
-            _ => &[OBJECT_EXPORTS],
-        };
-        let damage =
-            model.and_then(|model| elements(model.root(), "new damage info").first().copied());
-        let vitality = |field: &str| {
-            damage
-                .and_then(|damage| damage.read_real(field))
-                .unwrap_or(0.0)
-        };
-        Some(Self {
-            tables,
-            has_body: vitality("maximum vitality") > 0.0,
-            has_shield: vitality("maximum shield vitality") > 0.0,
-            variants: model.map_or(0, |model| elements(model.root(), "variants").len()),
-        })
-    }
-}
-
-impl TypeExporter for TypeExports {
-    /// What an idle object of this type gives `name`, if an exporter claims it.
-    /// The vitalities are full where the model has them; the variant is its
-    /// first of `variants`, `(index + 1) / count`.
-    fn idle(&self, name: &str) -> Option<f32> {
-        let model_says = match name {
-            "body_vitality" => Some(f32::from(u8::from(self.has_body))),
-            "shield_vitality" => Some(f32::from(u8::from(self.has_shield))),
-            "shield_depleted" => Some(f32::from(u8::from(!self.has_shield))),
-            "variant" => Some(if self.variants > 0 {
-                1.0 / self.variants as f32
-            } else {
-                0.0
-            }),
-            _ => None,
-        };
-        let claimed = self
-            .tables
-            .iter()
-            .flat_map(|table| table.iter())
-            .find(|(export, _)| *export == name);
-        claimed.map(|(_, idle)| model_says.unwrap_or(*idle))
+/// The parts of `kind`, in the order `sub_8D8EC0` asks them.
+pub(crate) fn parts(kind: ObjectType) -> &'static [ExportTable] {
+    match kind {
+        ObjectType::Biped => &[OBJECT_EXPORTS, UNIT_EXPORTS, BIPED_EXPORTS],
+        ObjectType::Vehicle => &[OBJECT_EXPORTS, UNIT_EXPORTS, VEHICLE_EXPORTS],
+        ObjectType::Weapon => &[OBJECT_EXPORTS, WEAPON_EXPORTS],
+        ObjectType::Projectile => &[OBJECT_EXPORTS, PROJECTILE_EXPORTS],
+        ObjectType::Machine | ObjectType::Control | ObjectType::LightFixture => &[OBJECT_EXPORTS, DEVICE_EXPORTS],
+        ObjectType::Equipment
+        | ObjectType::Scenery
+        | ObjectType::Terminal
+        | ObjectType::SoundScenery
+        | ObjectType::Crate
+        | ObjectType::Creature
+        | ObjectType::Giant
+        | ObjectType::EffectScenery
+        | ObjectType::ArgDevice
+        | ObjectType::Dispenser
+        | ObjectType::Spawner
+        | ObjectType::Garbage
+        | ObjectType::Placeholder => &[OBJECT_EXPORTS],
     }
 }

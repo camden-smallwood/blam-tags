@@ -1,625 +1,1337 @@
-//! An object definition and its model as the level's objects use them:
-//! the variants and their children, change colours, attachments, fade
-//! distances, the lightmap shadow mode, a crate's physics, and the render
-//! model's regions, markers and skeleton (Ares `objects/object_definitions`,
-//! `models/models.cpp`; read once per tag by [`ObjectTables`]). Halo 3's
-//! shape, which Reach and Halo 4 share (their differences are flags on the
-//! definition: [`Halo3ObjectDefinition::unknown_variant_takes_default`],
-//! [`Halo3ObjectModel::missing_marker_gives_none`],
-//! [`Halo3ObjectDefinition::reach_fade`]).
+//! What one object definition gives its objects, in every game: its model with
+//! regions, markers and skeleton, its variants and their children, its spheres
+//! and distances, what it carries, how it is lit and what shadow it casts (Ares
+//! `objects/object_definitions`, `models/models.cpp`). Read once for each state
+//! of its tag and shared by level and object preview.
+//!
+//! The load steps `object_postprocess` and `model_postprocess` run here, each
+//! part where its value is made: the spheres in
+//! [`object_bounds`](crate::objects::object_bounds), the distances in
+//! [`object_distances`](crate::objects::object_distances), the imposter of
+//! Reach and later in `object_definitions_reach.rs`. Nobody applies a game's
+//! default or factor to a value of the definition again.
 
-use std::collections::HashMap;
+use std::sync::Arc;
 
-use blam_tags::math::RealPoint3d;
-use blam_tags::{RenderModel, TagStruct};
-
-use crate::geometry::geometry_sampling::object_struct;
+use blam_tags::game::GameId;
 use blam_tags::math::matrix_math::{IDENTITY_TRANSFORM, compose, frame};
-use crate::models::models::{ModelVariant, read_model_variants};
+use blam_tags::math::real_math::Aabb;
+use blam_tags::math::{RealPoint3d, RealQuaternion, RealVector3d};
+use blam_tags::tag_files::tag_fields::TagFieldType;
+use blam_tags::{RenderModel, TagLoadError, TagReferenceAt, TagStruct};
+use blam_tags_definitions::runtime::TagReference;
+
+use crate::devices::devices::DeviceDefinition;
+use crate::effects::cheap_particles_reach::CheapEmitterDefinition;
+use crate::effects::effects::definition::AttachedEffects;
+use crate::effects::effects::projectiles::ProjectileDefinition;
+use crate::effects::screen_effect::ScreenEffectDefinition;
+use crate::game::game_rules::GameRules;
+use crate::items::equipment::EquipmentDefinition;
+use crate::items::weapons::WeaponDefinition;
+use crate::math::random_math::Random;
+use crate::models::imposter_models_reach::ImposterGeometry;
+use crate::models::model_definitions::read_region_sort;
+use crate::models::model_definitions_halo2::{OverlayShader, read_overlay_shaders};
+use crate::models::models::{ModelVariant, VariantChoice, VariantRegion, VariantRoll, read_model_variants, read_variant_instances};
 use crate::models::render_model_markers::RenderModelPreviewNode;
 use crate::models::render_models::{node_world_transforms, skeleton_nodes};
-use crate::objects::object_functions::ObjectFunctions;
-use crate::render::render_objects_static_lighting::LightmapShadowMode;
-use crate::tag_files::BackendTags;
-use blam_tags_definitions::runtime::TagReference;
-#[allow(unused_imports, reason = "doc links")]
-use crate::objects::object_placement::LevelObjects;
+use crate::objects::antennas::AntennaDefinition;
+use crate::objects::cloth::ClothDefinition;
+use crate::objects::damage_reach::ShieldImpactRule;
+use crate::objects::light_definitions::LightDefinition;
+use crate::objects::object_bounds::{BoundsUse, ObjectBounds};
+use crate::objects::object_change_colors::ChangeColors;
+use crate::objects::object_distances::ObjectDistances;
+use crate::objects::object_functions::names::FunctionName;
+use crate::objects::object_functions::read::ObjectFunctions;
+use crate::objects::object_functions::shield::ObjectShieldRules;
+use crate::objects::object_lighting_flags::ObjectLightingFlags;
+use crate::objects::object_markers_halo1::in_search_order;
+use crate::objects::object_placement::ObjectType;
+use crate::objects::object_rules::VariantRule;
+use crate::objects::object_types::object_type_from_group_tag;
+use crate::objects::placed_state::Life;
+use crate::objects::widgets_halo1::WidgetDefinition;
+use crate::objects::{object_definitions_halo1, object_definitions_reach};
+use crate::physics::havok_broadphase_halo3::{PhysicsModel, VariantPermutation, read_first_variant_region, read_physics_model};
+use crate::render::render_lightmap_shadows::ShadowCasterRules;
+use crate::tag_files::LoadedTag;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
+use crate::units::units::UnitDefinition;
 
-/// One `object_change_color_initial_permutation` (32 bytes in a Halo 2
-/// tag): what [`initial_change_color`](crate::objects::object_change_colors::initial_change_color) picks among.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct InitialPermutation {
-    pub weight: f32,
-    pub lower: [f32; 3],
-    pub upper: [f32; 3],
-    /// Empty: any variant may use it.
-    pub variant: String,
+//================================================================================
+// The definition
+//================================================================================
+
+/// What one object definition gives its objects. It holds no tag, no index into
+/// a table and nothing of a placement.
+///
+/// A `.model` has one too, for whoever opens it alone: a
+/// [`Placeholder`](ObjectType::Placeholder) with what the model itself says and
+/// nothing of an object's tag.
+#[derive(Debug, Clone)]
+pub struct ObjectDefinition {
+    pub tag: TagReference,
+    pub game: GameId,
+    pub kind: ObjectType,
+    /// What it draws. `None`: the tag names no model, or the model did not
+    /// load, which the load report says.
+    pub model: Option<Arc<ObjectModel>>,
+    /// Drawn in place of `model` far away.
+    pub far_model: Option<FarModel>,
+    /// Halo 2: the shaders that `model` is drawn again with, in the game's
+    /// order.
+    pub overlays: Vec<OverlayShader>,
+    pub distances: ObjectDistances,
+    /// The sphere of a placement, and that of its lighting. Equal in every
+    /// game but Halo CE, which carries lighting's by the model's first node.
+    pub bounds: ObjectBounds,
+    pub lighting_bounds: ObjectBounds,
+    /// The sphere a view tests, around the first node.
+    pub cull_bounds: ObjectBounds,
+    /// The sphere a moving light tests.
+    pub light_receive_bounds: ObjectBounds,
+    pub default_variant: String,
+    /// In the tag's order, what they take from their parents merged in, every
+    /// permutation with its probability. Empty in Halo CE, where a variant is
+    /// the number a permutation's name ends in.
+    pub variants: Vec<ModelVariant>,
+    /// Whether a variant name the model lacks takes `default_variant`; else
+    /// such an object has no variant.
+    pub unknown_variant_takes_default: bool,
+    /// The model's block `region sort`: region names in drawing order. Empty:
+    /// none.
+    pub region_sort: Arc<[String]>,
+    /// For each of `variants`, the render model's instances that its instance
+    /// group chooses.
+    pub variant_instances: Vec<u128>,
+    /// For each of `variants`, the objects it creates with its own.
+    pub variant_objects: Vec<Vec<VariantObject>>,
+    pub change_colors: ChangeColors,
+    pub attachments: Vec<ObjectAttachment>,
+    pub functions: Option<Arc<ObjectFunctions>>,
+    pub shadow: ObjectShadow,
+    pub lighting: ObjectLightingFlags,
+    pub collision: Option<TagReference>,
+    pub physics: Option<TagReference>,
+    pub cloths: Vec<Arc<ClothDefinition>>,
+    pub antennas: Vec<Arc<AntennaDefinition>>,
+    /// Halo CE's glows, light volumes and lightnings.
+    pub widgets: Vec<Arc<WidgetDefinition>>,
+    pub shield: Option<ObjectShieldRules>,
+    pub shield_impact: ShieldImpactRule,
+    /// Halo CE: the regions of `model` that go with the shield.
+    pub shield_regions: Vec<u16>,
+    pub camo: Option<CamoRules>,
+    /// What only one type of object has.
+    pub role: ObjectRole,
+    /// Worked out when somebody asks: most objects of a level start none.
+    pub effects: AttachedEffects,
+    /// What [`Self::carried_function_names`] gives.
+    pub function_names: Vec<FunctionName>,
 }
 
-/// One `attachments` element.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ObjectAttachment {
-    pub kind: TagReference,
-    pub marker: String,
-    /// `change color`: `None` for `none`, else the change colour's index.
-    pub change_color: Option<usize>,
-    /// `primary scale`: the object function that scales it (empty: none,
-    /// which reads 1). [`LevelObjects::function_at_rest`] reads it: an
-    /// effect starts while it is on (`attachments_update`, Ares
-    /// `objects.cpp:10586`), a light's intensity is scaled by its value
-    /// (`light_update`, `lights.cpp:2170`).
-    pub primary_scale: String,
+/// What only one type of object has.
+#[derive(Debug, Clone)]
+pub enum ObjectRole {
+    Plain,
+    Unit(Arc<UnitDefinition>),
+    Weapon(Arc<WeaponDefinition>),
+    Equipment(Arc<EquipmentDefinition>),
+    Device(Arc<DeviceDefinition>),
+    Projectile(Arc<ProjectileDefinition>),
+    /// With its physics where it is a Halo 3 or ODST crate that stores no
+    /// radius: such a crate's sphere is worked out for each placement.
+    Crate(Option<Arc<CratePhysics>>),
 }
 
+/// The model of an object far away.
+#[derive(Debug, Clone)]
+pub struct FarModel {
+    pub model: Arc<ObjectModel>,
+    pub kind: FarModelKind,
+}
 
-/// One `model_variant_object`: a child object the variant creates with its
-/// object, attached at `parent marker` by its `child marker`.
+#[derive(Debug, Clone)]
+pub enum FarModelKind {
+    /// Halo 3 and ODST: another render model.
+    LodRenderModel,
+    /// Reach and later: a mesh with its look baked into the vertices. The nodes
+    /// of its [`FarModel::model`] are those its vertices name.
+    Imposter(Arc<ImposterGeometry>),
+}
+
+/// An object that a variant creates with its own (`model_variant_object`),
+/// `child_marker` on `parent_marker`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VariantObject {
     pub parent_marker: String,
     pub child_marker: String,
-    /// Empty: the child's `default model variant`.
+    /// Empty: the child's own default.
     pub child_variant: String,
     pub child: TagReference,
 }
 
-/// A child object a model variant created (`object_create_children`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VariantChild {
-    /// Its index in [`LevelObjects::objects`].
-    pub object: u32,
-    pub parent: u32,
-    /// Its element of the parent's variant's `objects` (the game's
-    /// `child_variant_index`).
-    pub variant_object: u16,
-}
-
-/// What a definition gives its objects.
-#[derive(Clone, Default)]
-pub struct Halo3ObjectDefinition {
-    pub tag: TagReference,
-    /// An index into [`LevelObjects::models`].
-    pub model: Option<u32>,
-    pub bounding_radius: f32,
-    pub bounding_offset: [f32; 3],
-    pub default_variant: String,
-    pub variants: Vec<ModelVariant>,
-    /// The model's `begin fade distance` and `disappear distance` (Reach's
-    /// after `model_postprocess_lod`: [`reach_model_lod_postprocess`](crate::render::render_objects_reach::reach_model_lod_postprocess)).
-    pub fade: (f32, f32),
-    /// `fade` follows Reach's object fade ([`reach_object_fade`](crate::render::render_objects_reach::reach_object_fade)), not Halo
-    /// 3's.
-    pub reach_fade: bool,
-    /// Reach's model distances and imposter policy, which
-    /// [`reach_compute_lod_and_alpha`](crate::render::render_objects_reach::reach_compute_lod_and_alpha)
-    /// turns into the object's alphas; none for the other games.
-    pub reach_lod: Option<crate::render::render_objects_reach::ReachModelLod>,
-    /// Reach: the model's `imposter model` path (`hlmt +0x40`), where set.
-    pub imposter_model: Option<String>,
-    /// Per model variant (tag order, [`Self::variant_index`]'s), the render
-    /// model's instance placements its instance group chooses
-    /// ([`read_variant_instances`](crate::models::models::read_variant_instances),
-    /// by [`Halo3ObjectModel::instance_names`]).
-    pub variant_instances: Vec<u128>,
-    /// A name the model lacks retries with the `default model variant`
-    /// (Reach and Halo 4); Halo 3 leaves it none.
-    pub unknown_variant_takes_default: bool,
-    /// The model's `reduce to L1`: the shadow fade distance.
-    pub reduce_to_l1: f32,
-    pub lightmap_shadow_mode: LightmapShadowMode,
-    pub does_not_cast_shadow: bool,
-    /// Per change colour, its initial permutations.
-    pub change_colors: Vec<Vec<InitialPermutation>>,
-    /// Whether a placement picks among [`Self::change_colors`] by its
-    /// position, as Halo 3's `object_set_initial_change_colors` does
-    /// ([`initial_change_color`](crate::objects::object_change_colors::initial_change_color); Halo 3 and ODST). Else each colour's first
-    /// fitting permutation's lower bound.
-    pub seeded_change_colors: bool,
-    pub attachments: Vec<ObjectAttachment>,
-    /// The model's `variants`, in tag order: each name and its `objects`.
-    pub variant_objects: Vec<(String, Vec<VariantObject>)>,
-    /// Its `functions` with its game's exporters (the gen3 games; none for
-    /// another game, and for a tag with no such block), which
-    /// [`LevelObjects::function_at_rest`] evaluates.
-    pub functions: Option<std::sync::Arc<ObjectFunctions>>,
-    /// The loose gen3 equipment definition for the level clock.
-    pub placed_equipment: Option<crate::items::equipment::PlacedEquipment>,
-    /// Whether a `cloth` hangs from it (a widget or an attachment of that
-    /// type): its placements get the cloth's mesh of their own
-    /// (the renderer meshes it per placement).
-    pub cloth: bool,
-    /// A Halo 3 / ODST crate storing no bounding radius: its model's physics
-    /// model, for the physics bounding sphere (`object_placement::crate_physics_spheres`).
-    pub crate_physics: Option<std::sync::Arc<CratePhysics>>,
-}
-
-/// A crate's physics model and its model's first variant's regions (the
-/// permutation sort's records, `0x140A7AE40`), by region name.
+/// A crate's physics model and, by region name, what its model's first variant
+/// says of the region (the records of the permutation sort, `0x140A7AE40`).
 #[derive(Debug, Clone, Default)]
 pub struct CratePhysics {
-    pub model: crate::physics::havok_broadphase_halo3::PhysicsModel,
-    pub first_variant: Vec<(String, Option<Vec<crate::physics::havok_broadphase_halo3::VariantPermutation>>)>,
+    pub model: PhysicsModel,
+    pub first_variant: Vec<(String, Option<Vec<VariantPermutation>>)>,
 }
 
-impl Halo3ObjectDefinition {
-    /// The model variant `name` picks (`object_lookup_variant_index_from_name`,
-    /// Ares `objects.cpp:3804` → `model_find_variant_by_name`,
-    /// `models.cpp:141`): an empty name takes the `default model variant`;
-    /// still empty, the first variant if there is one; else the variant of
-    /// that name. When the model lacks it: none in Halo 3; Reach and Halo 4
-    /// try the `default model variant` again
-    /// ([`Self::unknown_variant_takes_default`]: H4 X
-    /// `object_definition_lookup_variant_index_from_name`, Reach M
-    /// `reach_tag_test` 0x140D44CD0 / `object_choose_variant` 0x140D3F070, a
-    /// NONE for a non-empty name repeats `model_find_variant_by_name`
-    /// (0x140460280) with the default).
-    ///
-    /// The rule is [`crate::models::models::choose_variant_index`], the one
-    /// the drawing's [`crate::models::models::object_variant`] takes too,
-    /// over the model's variant names in tag order (`variant_objects`, else
-    /// `variants` when only those were read: both are the model's
-    /// `variants` block).
-    pub fn variant_index(&self, name: &str) -> Option<usize> {
-        let names: Vec<&str> = if self.variant_objects.is_empty() {
-            self.variants.iter().map(|v| v.name.as_str()).collect()
-        } else {
-            self.variant_objects.iter().map(|(n, _)| n.as_str()).collect()
+/// One entry of an object's `attachments`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectAttachment {
+    /// In the tag's block, entries without a tag counted.
+    pub index: u16,
+    pub tag: TagReference,
+    /// The marker's name without the comment that follows it in some of Halo
+    /// 2's tags; empty is a name of its own kind (`MarkerRule`).
+    pub marker: String,
+    pub primary_scale: FunctionName,
+    pub secondary_scale: FunctionName,
+    /// Which change color tints it.
+    pub change_color: Option<u8>,
+    /// Reach on, `force always on`: it is there whether its function is active
+    /// or not.
+    pub force_on: bool,
+    pub policy: AttachmentPolicy,
+}
+
+/// When an attachment is there at all. No game's `attachments` say it: a
+/// light's own tag does (`always on for weapon`), and who hangs the light
+/// fills it in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AttachmentPolicy {
+    pub always_on_for_weapon: bool,
+    pub campaign_only: bool,
+    pub multiplayer_only: bool,
+}
+
+/// Whose camouflage an object wears and which function says how much of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CamoRules {
+    /// The tag with the look, where that is not in the object's shaders.
+    pub tag: Option<TagReference>,
+    pub amount: FunctionName,
+}
+
+impl CamoRules {
+    fn of(game: GameId) -> Self {
+        let in_globals = match game {
+            GameId::HaloCe | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => true,
+            GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => false,
         };
-        crate::models::models::choose_variant_index(names, name, &self.default_variant, self.unknown_variant_takes_default)
+        let globals = || TagReference { group: Some(u32::from_be_bytes(*b"matg")), path: r"globals\globals".to_owned() };
+        Self { tag: in_globals.then(globals), amount: FunctionName::of("active_camouflage") }
+    }
+}
+
+impl ObjectDefinition {
+    /// The variant `name` picks (`object_lookup_variant_index_from_name`, Ares
+    /// `objects.cpp:3804`, Halo 2 0x9C76D0; `model_find_variant_by_name`, Halo
+    /// 2 0x61E300, Reach 0x140460280): an empty name takes `default_variant`,
+    /// and if that is empty too the first variant; any other name its variant.
+    /// A name the model lacks is no variant, or `default_variant` (Reach
+    /// 0x140D44CD0).
+    pub fn variant_index(&self, name: &str) -> Option<usize> {
+        let find = |name: &str| {
+            if name.is_empty() {
+                (!self.variants.is_empty()).then_some(0)
+            } else {
+                self.variants.iter().position(|variant| variant.name.eq_ignore_ascii_case(name))
+            }
+        };
+        let wanted = if name.is_empty() { self.default_variant.as_str() } else { name };
+        find(wanted).or_else(|| {
+            let again = self.unknown_variant_takes_default && !wanted.is_empty();
+            again.then(|| find(&self.default_variant)).flatten()
+        })
     }
 
-    /// The variant `name` picks ([`Self::variant_index`]): the one whose
-    /// regions `model_select_initial_permutation` reads. An empty name with
-    /// an empty `default model variant` is the model's first variant, not
-    /// none (Halo 4 X `object_definition_lookup_variant_index_from_name` →
-    /// `model_find_variant_by_name` 0x8325BB30: `variants.count > 0` → 0).
     pub fn variant(&self, name: &str) -> Option<&ModelVariant> {
-        self.variant_index(name).and_then(|index| self.variants.get(index))
+        self.variants.get(self.variant_index(name)?)
     }
 
-    /// The name of the variant `name` picks, empty for none: what a change
-    /// colour's initial permutations match (Ares `objects.cpp:6042`, the
-    /// object's `variant_index` → its model variant's name).
-    pub fn variant_name(&self, name: &str) -> String {
-        self.variant(name).map(|v| v.name.clone()).unwrap_or_default()
+    /// The name of the variant that `name` picks, empty for none: what a change
+    /// color's permutations are for (Ares `objects.cpp:6042`).
+    pub fn variant_name(&self, name: &str) -> &str {
+        self.variant(name).map_or("", |variant| variant.name.as_str())
     }
 
-    /// The child objects variant `name` creates.
+    /// The objects that the variant `name` picks creates.
     pub fn variant_children(&self, name: &str) -> &[VariantObject] {
-        self.variant_index(name).and_then(|v| self.variant_objects.get(v)).map_or(&[], |(_, objects)| objects.as_slice())
+        self.variant_index(name).and_then(|index| self.variant_objects.get(index)).map_or(&[], Vec::as_slice)
+    }
+
+    /// Every function that something of this definition reads by its name:
+    /// attachments, the lights, screen effects and particle emitters among
+    /// them, change colors and camouflage. Each once, in that order.
+    pub fn carried_function_names(&self) -> &[FunctionName] {
+        &self.function_names
+    }
+
+    /// What an object that draws `drawn` draws once its shield is gone, as that
+    /// of a unit placed dead is: the second permutation of each of
+    /// `shield_regions` (Sapien 0x5477C0, 0x5AB370).
+    pub fn without_shield(&self, drawn: Arc<[Option<u16>]>) -> Arc<[Option<u16>]> {
+        if self.shield_regions.is_empty() {
+            return drawn;
+        }
+        (0u16..).zip(drawn.iter()).map(|(region, drawn)| if self.shield_regions.contains(&region) { Some(1) } else { *drawn }).collect()
     }
 }
 
-/// A render model's regions and markers, as the level's objects use them.
-#[derive(Debug, Clone, Default)]
-pub struct Halo3ObjectModel {
-    /// The render model's path.
-    pub render_model: String,
-    /// The model's `lod_render_model`.
-    pub lod_render_model: Option<String>,
-    /// Each region's name and its permutations' names, in render-model order.
-    pub regions: Vec<(String, Vec<String>)>,
-    pub markers: Vec<ModelMarker>,
-    /// Reach and Halo 4: `internal_object_get_markers_by_string_id` (Reach X
-    /// 0x82B45B00) returns no marker for a missing name; Halo 3's returns the
-    /// root node.
-    pub missing_marker_gives_none: bool,
-    /// The render model's `instance placements` names, in tag order: what
-    /// an instance group's members match (`read_variant_instances`).
-    pub instance_names: Vec<String>,
-    /// The render model's skeleton (parent-local defaults and inverse
-    /// binds), for a stored pose ([`stored_pose_rows`](crate::objects::object_rest_pose::stored_pose_rows)).
-    pub nodes: Vec<RenderModelPreviewNode>,
+/// The struct in a definition's tag that holds what every object has: the root
+/// itself, or the first struct in it, and so on.
+pub fn object_struct(s: TagStruct<'_>, depth: u32) -> Option<TagStruct<'_>> {
+    if s.field("model").is_some() && s.field("bounding radius").is_some() {
+        return Some(s);
+    }
+    if depth >= 4 {
+        return None;
+    }
+    let inner = s.fields().find(|field| field.field_type() == TagFieldType::Struct)?.as_struct()?;
+    object_struct(inner, depth + 1)
 }
 
-/// A marker in the default pose.
+//================================================================================
+// Reading it
+//================================================================================
+
+fn named(at: TagReferenceAt<'_>) -> TagReference {
+    TagReference { group: Some(at.group), path: at.name.to_owned() }
+}
+
+fn own_reference(cx: &BuildContext<'_>) -> TagReference {
+    TagReference { group: Some(cx.key().group), path: cx.key().name.to_string() }
+}
+
+/// The tag being built is not what it should be.
+fn unusable(cx: &BuildContext<'_>, why: impl Into<Arc<str>>) -> TagLoadError {
+    let group = cx.group_name(cx.key().group);
+    TagLoadError::NotUsable { file: format!("{}.{}", cx.key().name, group.as_deref().unwrap_or("object")), why: why.into() }
+}
+
+/// An object's `.model`. Halo CE has none: there the object names its render
+/// model itself.
+struct ModelTag(Option<LoadedTag>);
+
+impl ModelTag {
+    fn read(cx: &BuildContext<'_>, object: &TagStruct<'_>, game: GameId) -> Self {
+        if game == GameId::HaloCe {
+            return Self(None);
+        }
+        Self(object.reference("model").and_then(|at| cx.noted(cx.tag(at))))
+    }
+
+    fn root(&self) -> Option<TagStruct<'_>> {
+        self.0.as_ref().map(|tag| tag.root())
+    }
+}
+
+impl RuntimeTag for ObjectDefinition {
+    type Params = ();
+    const LAYER: u8 = layer::OBJECT;
+
+    fn build(cx: &BuildContext<'_>, (): &()) -> Result<Self, TagLoadError> {
+        let game = cx.game().ok_or_else(|| unusable(cx, "the kit's game is not known"))?;
+        let own = cx.own()?;
+        let root = own.root();
+        // What a `.model` lacks of an object's fields reads as not set.
+        let (kind, object, model_tag) = if cx.key().group == u32::from_be_bytes(*b"hlmt") {
+            (ObjectType::Placeholder, root, ModelTag(Some(own.clone())))
+        } else {
+            let kind = object_type_from_group_tag(game, cx.key().group.to_be_bytes())
+                .ok_or_else(|| unusable(cx, "the game has no objects of this group"))?;
+            let object = object_struct(root, 0).ok_or_else(|| unusable(cx, "it holds no object"))?;
+            (kind, object, ModelTag::read(cx, &object, game))
+        };
+        let model_root = model_tag.root();
+        let model_root = model_root.as_ref();
+
+        let render_model = match game {
+            GameId::HaloCe => object.reference("model"),
+            GameId::Halo2
+            | GameId::Halo2Amp
+            | GameId::Halo3
+            | GameId::Halo3Odst
+            | GameId::HaloReach
+            | GameId::Halo4
+            | GameId::CampaignEvolved
+            | GameId::Halo5 => model_root.and_then(|model| model.reference("render model")),
+        };
+        let model = render_model.and_then(|at| cx.noted(cx.runtime::<ObjectModel>(at, &())));
+        let shown = model.as_deref();
+        let bounds = |use_: BoundsUse| ObjectBounds::read_with_model(&object, shown, model_root, game, use_);
+
+        let far_model = read_far_model(cx, model_root, shown, game);
+        let distances = read_distances(cx, render_model, model_root, shown, game);
+        let distances = if far_model.is_some() { distances } else { distances.without_far_model() };
+
+        // Halo CE's objects name what the later games' models do.
+        let (collision, physics) = if game == GameId::HaloCe {
+            (object.reference("collision model").map(named), object.reference("physics").map(named))
+        } else {
+            // `physics model` in Halo 2, `physics_model` since.
+            let physics = |model: &TagStruct<'_>| model.reference("physics_model").or_else(|| model.reference("physics model")).map(named);
+            let collision = |model: &TagStruct<'_>| model.reference("collision model").map(named);
+            (model_root.and_then(collision), model_root.and_then(physics))
+        };
+
+        let mut lighting = ObjectLightingFlags::read(&root, &object, model_root, kind, game);
+        if game == GameId::Halo2Amp && kind == ObjectType::Weapon {
+            lighting.own_lightprobe = render_model.is_some_and(|at| names_own_lightprobe(cx, at));
+        }
+        let mut shield_regions = Vec::new();
+        if game == GameId::HaloCe
+            && let (Some(collision), Some(model)) = (&collision, shown)
+            && let Some(tag) = cx.noted(cx.tag(collision))
+        {
+            shield_regions = object_definitions_halo1::shield_regions(&tag.root(), model);
+        }
+
+        let hung = Hung::read(cx, &object, game);
+        let attachments = read_attachments(&object, game);
+        let change_colors = ChangeColors::read(&root, game);
+        let camo = shown.map(|_| CamoRules::of(game));
+        let function_names = function_names(cx, &attachments, &change_colors, camo.as_ref());
+        let tag = own_reference(cx);
+
+        Ok(Self {
+            game,
+            kind,
+            far_model,
+            overlays: match (game, model_root) {
+                (GameId::Halo2, Some(model)) => read_overlay_shaders(model),
+                _ => Vec::new(),
+            },
+            distances,
+            bounds: bounds(BoundsUse::Placement),
+            lighting_bounds: bounds(BoundsUse::Lighting),
+            cull_bounds: bounds(BoundsUse::Culling),
+            light_receive_bounds: bounds(BoundsUse::DynamicLight),
+            default_variant: object.string_id("default model variant").to_owned(),
+            variants: model_tag.0.as_ref().map_or_else(Vec::new, |tag| read_model_variants(tag)),
+            unknown_variant_takes_default: match game {
+                GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5 => true,
+                GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst => false,
+            },
+            region_sort: model_root.map_or_else(Arc::default, read_region_sort),
+            variant_instances: match (&model_tag.0, shown) {
+                (Some(tag), Some(model)) if !model.instance_names.is_empty() => {
+                    read_variant_instances(tag, &model.instance_names, GameRules::of(Some(game)).objects.none_instance_takes_all)
+                }
+                _ => Vec::new(),
+            },
+            variant_objects: model_root.map_or_else(Vec::new, read_variant_objects),
+            change_colors,
+            attachments,
+            functions: ObjectFunctions::read(&root, model_root, game).map(Arc::new),
+            shadow: ObjectShadow::read(kind, &root, &object, model_root, game),
+            lighting,
+            collision,
+            physics,
+            cloths: hung.cloths,
+            antennas: hung.antennas,
+            widgets: hung.widgets,
+            shield: model_root.and_then(|model| ObjectShieldRules::read(model, game)),
+            shield_impact: ShieldImpactRule::read(kind, model_root),
+            shield_regions,
+            camo,
+            role: read_role(cx, &own, &object, model_root, kind, game),
+            effects: AttachedEffects::of(tag.clone(), root),
+            function_names,
+            tag,
+            model,
+        })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let texts: usize = self.attachments.iter().map(|attachment| attachment.tag.path.len() + attachment.marker.len()).sum();
+        let choices = |region: &VariantRegion| size_of::<VariantRegion>() + size_of_val(region.choices.as_slice());
+        let variants: usize = self.variants.iter().flat_map(|variant| &variant.regions).map(choices).sum();
+        let children: usize = self.variant_objects.iter().map(|objects| size_of_val(objects.as_slice())).sum();
+        texts
+            + variants
+            + children
+            + size_of_val(self.attachments.as_slice())
+            + size_of_val(self.variants.as_slice())
+            + size_of_val(self.variant_instances.as_slice())
+            + size_of_val(self.change_colors.initial.as_slice())
+    }
+}
+
+/// What the game shows of the object far away. An object without a render model
+/// has nothing it could take the place of.
+fn read_far_model(cx: &BuildContext<'_>, model_root: Option<&TagStruct<'_>>, model: Option<&ObjectModel>, game: GameId) -> Option<FarModel> {
+    let (model_root, model) = (model_root?, model?);
+    match game {
+        GameId::Halo3 | GameId::Halo3Odst => {
+            let at = model_root.reference("lod_render_model")?;
+            let model = cx.noted(cx.runtime::<ObjectModel>(at, &()))?;
+            Some(FarModel { model, kind: FarModelKind::LodRenderModel })
+        }
+        GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => object_definitions_reach::read_far_imposter(cx, model_root, model),
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
+    }
+}
+
+/// Halo CE has the distances in the render model, the later games in the
+/// `.model`.
+fn read_distances(
+    cx: &BuildContext<'_>,
+    render_model: Option<TagReferenceAt<'_>>,
+    model_root: Option<&TagStruct<'_>>,
+    model: Option<&ObjectModel>,
+    game: GameId,
+) -> ObjectDistances {
+    let sphere = ObjectBounds::of_compression_bounds(model);
+    if game == GameId::HaloCe {
+        // A model that didn't load is noted already.
+        let gbxmodel = render_model.filter(|_| model.is_some()).and_then(|at| cx.tag(at).ok());
+        return gbxmodel.map_or(ObjectDistances::None, |tag| ObjectDistances::read(&tag.root(), &sphere, game));
+    }
+    model_root.map_or(ObjectDistances::None, |root| ObjectDistances::read(root, &sphere, game))
+}
+
+fn read_attachments(object: &TagStruct<'_>, game: GameId) -> Vec<ObjectAttachment> {
+    let read = |(index, element): (u16, TagStruct<'_>)| {
+        let scale = |field: &str| match game {
+            // One of the four outputs, `A out` to `D out`.
+            GameId::HaloCe => match &*element.option(field) {
+                "none" => FunctionName::NONE,
+                output => FunctionName::of(output),
+            },
+            GameId::Halo2
+            | GameId::Halo2Amp
+            | GameId::Halo3
+            | GameId::Halo3Odst
+            | GameId::HaloReach
+            | GameId::Halo4
+            | GameId::CampaignEvolved
+            | GameId::Halo5 => FunctionName::of(element.string_id(field)),
+        };
+        let marker = element.string_id("marker");
+        Some(ObjectAttachment {
+            index,
+            tag: named(element.reference("type")?),
+            marker: marker.split_once(" #").map_or(marker, |(name, _)| name).to_owned(),
+            primary_scale: scale("primary scale"),
+            secondary_scale: scale("secondary scale"),
+            change_color: change_color_of(&element.option("change color")),
+            force_on: element.has_flag("flags", "force always on"),
+            policy: AttachmentPolicy::default(),
+        })
+    };
+    (0u16..).zip(object.elements("attachments")).filter_map(read).collect()
+}
+
+/// The change color an attachment's option names: Halo CE's letters or the
+/// later games' words.
+fn change_color_of(option: &str) -> Option<u8> {
+    match option {
+        "A" | "primary" => Some(0),
+        "B" | "secondary" => Some(1),
+        "C" | "tertiary" => Some(2),
+        "D" | "quaternary" => Some(3),
+        _ => None,
+    }
+}
+
+/// What hangs from an object and moves by itself.
+#[derive(Default)]
+struct Hung {
+    cloths: Vec<Arc<ClothDefinition>>,
+    antennas: Vec<Arc<AntennaDefinition>>,
+    widgets: Vec<Arc<WidgetDefinition>>,
+}
+
+impl Hung {
+    /// The `widgets` of an object, and its attachments that are cloth. The
+    /// widget groups without an arm are read by who runs them (Halo 2 `tdtl`,
+    /// Halo 3 `lswd`) or run in no game.
+    fn read(cx: &BuildContext<'_>, object: &TagStruct<'_>, game: GameId) -> Self {
+        let mut hung = Self::default();
+        let field = if game == GameId::HaloCe { "reference" } else { "type" };
+        for at in object.elements("widgets").iter().filter_map(|widget| widget.reference(field)) {
+            match &at.group.to_be_bytes() {
+                b"clwd" | b"flag" => hung.cloths.extend(cx.noted(cx.runtime::<ClothDefinition>(at, &()))),
+                b"ant!" => hung.antennas.extend(cx.noted(cx.runtime::<AntennaDefinition>(at, &()))),
+                b"glw!" | b"mgs2" | b"elec" => hung.widgets.extend(cx.noted(cx.runtime::<WidgetDefinition>(at, &()))),
+                _ => {}
+            }
+        }
+        for at in object.elements("attachments").iter().filter_map(|attachment| attachment.reference("type")) {
+            if at.group == u32::from_be_bytes(*b"clwd") {
+                hung.cloths.extend(cx.noted(cx.runtime::<ClothDefinition>(at, &())));
+            }
+        }
+        hung
+    }
+}
+
+fn read_variant_objects(model: &TagStruct<'_>) -> Vec<Vec<VariantObject>> {
+    let object = |object: &TagStruct<'_>| {
+        Some(VariantObject {
+            parent_marker: object.string_id("parent marker").to_owned(),
+            child_marker: object.string_id("child marker").to_owned(),
+            child_variant: object.string_id("child variant name").to_owned(),
+            child: named(object.reference("child object")?),
+        })
+    };
+    model.elements("variants").iter().map(|variant| variant.elements("objects").iter().filter_map(object).collect()).collect()
+}
+
+fn read_role(
+    cx: &BuildContext<'_>,
+    own: &LoadedTag,
+    object: &TagStruct<'_>,
+    model: Option<&TagStruct<'_>>,
+    kind: ObjectType,
+    game: GameId,
+) -> ObjectRole {
+    let root = own.root();
+    match kind {
+        ObjectType::Biped | ObjectType::Vehicle | ObjectType::Giant => {
+            ObjectRole::Unit(Arc::new(UnitDefinition::read(own, model, kind, game, cx)))
+        }
+        ObjectType::Weapon => ObjectRole::Weapon(Arc::new(WeaponDefinition::read(&root, game))),
+        ObjectType::Equipment => {
+            EquipmentDefinition::read(&root, model, game).map_or(ObjectRole::Plain, |equipment| ObjectRole::Equipment(Arc::new(equipment)))
+        }
+        ObjectType::Machine
+        | ObjectType::Control
+        | ObjectType::Terminal
+        | ObjectType::LightFixture
+        | ObjectType::ArgDevice
+        | ObjectType::Dispenser => ObjectRole::Device(Arc::new(DeviceDefinition::read(&root, kind, game))),
+        // A projectile's flight is a form of its own, which effects ask for too.
+        ObjectType::Projectile => {
+            cx.noted(cx.runtime::<ProjectileDefinition>(cx.key(), &())).map_or(ObjectRole::Plain, ObjectRole::Projectile)
+        }
+        ObjectType::Crate => ObjectRole::Crate(read_crate_physics(cx, object, model, game)),
+        ObjectType::Scenery
+        | ObjectType::SoundScenery
+        | ObjectType::Creature
+        | ObjectType::EffectScenery
+        | ObjectType::Spawner
+        | ObjectType::Garbage
+        | ObjectType::Placeholder => ObjectRole::Plain,
+    }
+}
+
+/// The physics a crate's sphere is made of where its tag stores no radius
+/// (`calculate_physics_bounding_sphere`, Halo 3 Sapien 0x1404E6AF0).
+fn read_crate_physics(cx: &BuildContext<'_>, object: &TagStruct<'_>, model: Option<&TagStruct<'_>>, game: GameId) -> Option<Arc<CratePhysics>> {
+    let asks = match game {
+        GameId::Halo3 | GameId::Halo3Odst => object.real("bounding radius") <= 0.0,
+        GameId::HaloCe
+        | GameId::Halo2
+        | GameId::Halo2Amp
+        | GameId::HaloReach
+        | GameId::Halo4
+        | GameId::CampaignEvolved
+        | GameId::Halo5 => false,
+    };
+    let model = model.filter(|_| asks)?;
+    let tag = cx.noted(cx.tag(model.reference("physics_model")?))?;
+    let physics = read_physics_model(&tag.root());
+    let first_variant = physics.regions.iter().map(|(name, _)| (name.clone(), read_first_variant_region(model, name))).collect();
+    Some(Arc::new(CratePhysics { model: physics, first_variant }))
+}
+
+/// Whether one of the materials a weapon's render model lists asks for a light
+/// probe of the weapon's own. The game looks at the parts the weapon draws.
+fn names_own_lightprobe(cx: &BuildContext<'_>, render_model: TagReferenceAt<'_>) -> bool {
+    let Some(tag) = cx.noted(cx.tag(render_model)) else { return false };
+    let materials = tag.root().elements("materials");
+    let mut materials = materials.iter().filter_map(|material| material.reference("render method"));
+    materials.any(|at| {
+        at.group == u32::from_be_bytes(*b"mat ")
+            && cx.noted(cx.tag(at)).is_some_and(|material| material.root().has_flag("flags", "allways own lightprobe (weapons only)"))
+    })
+}
+
+/// [`ObjectDefinition::carried_function_names`]. An attached tag that didn't
+/// load is noted by who hangs it.
+fn function_names(cx: &BuildContext<'_>, attachments: &[ObjectAttachment], colors: &ChangeColors, camo: Option<&CamoRules>) -> Vec<FunctionName> {
+    let mut names = Vec::new();
+    for attachment in attachments {
+        names.extend([attachment.primary_scale, attachment.secondary_scale]);
+        let tag = &attachment.tag;
+        match tag.group.map(u32::to_be_bytes).as_ref() {
+            Some(b"ligh") => {
+                if let Ok(light) = cx.runtime::<LightDefinition>(tag, &()) {
+                    names.extend(light.function_names().iter().copied());
+                }
+            }
+            Some(b"sefc") => {
+                if let Ok(screen) = cx.runtime::<ScreenEffectDefinition>(tag, &()) {
+                    let falloffs = screen.effects.iter().filter_map(|effect| effect.object_falloff.as_ref());
+                    names.extend(falloffs.flat_map(|falloff| [falloff.input, falloff.range]));
+                }
+            }
+            Some(b"cpem") => {
+                if let Ok(emitter) = cx.runtime::<CheapEmitterDefinition>(tag, &()) {
+                    names.extend([emitter.input, emitter.range]);
+                }
+            }
+            _ => {}
+        }
+    }
+    names.extend(colors.functions.iter().flatten().flat_map(|function| [function.scale_by, function.darken_by]));
+    names.extend(camo.map(|camo| camo.amount));
+    let mut once: Vec<FunctionName> = Vec::with_capacity(names.len());
+    for name in names {
+        if !name.is_none() && !once.contains(&name) {
+            once.push(name);
+        }
+    }
+    once
+}
+
+//================================================================================
+// Its shadow
+//================================================================================
+
+/// An object's `lightmap shadow mode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LightmapShadowMode {
+    /// By the object's type.
+    #[default]
+    Default,
+    Never,
+    Always,
+    /// Since Halo 3: always, and soft.
+    Blur,
+}
+
+impl LightmapShadowMode {
+    pub fn read(object: &TagStruct<'_>) -> Self {
+        match &*object.option("lightmap shadow mode") {
+            "never" => Self::Never,
+            "always" => Self::Always,
+            "blur" => Self::Blur,
+            _ => Self::Default,
+        }
+    }
+}
+
+/// What an object's tag says of its shadow.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjectShadow {
+    pub mode: LightmapShadowMode,
+    pub does_not_cast: bool,
+    /// Reach, Halo 4 and Halo 2 Anniversary.
+    pub caster: Option<ShadowCasterRules>,
+}
+
+/// How an object's shadow is made. What a BSP's flags and a light's own rules
+/// say comes on top where it is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowKind {
+    None,
+    /// No map: the model's `occlusion spheres` darken the ground around them,
+    /// drawn as one volume (mode `blur`; Halo 3 Sapien 0x140828760, Reach X
+    /// 0x82737810).
+    Volume,
+    /// Halo CE's and Halo 2's map of the object laid on the ground; in Halo 4
+    /// and Halo 2 Anniversary the object is only in the maps of the sun and of
+    /// moving lights.
+    Map,
+    /// A map along the direction of the light that the lightmap gives the
+    /// object. In Halo 4 and Halo 2 Anniversary it is in the sun's maps and
+    /// those of moving lights too.
+    Lightmap,
+    /// Halo 4, Halo 2 Anniversary: such a map, small and from the imposter.
+    Blob,
+}
+
+impl ObjectShadow {
+    /// `root` and `model`: the root structs of the object's tag and its
+    /// `.model`; `object`: the object struct in the first.
+    fn read(kind: ObjectType, root: &TagStruct<'_>, object: &TagStruct<'_>, model: Option<&TagStruct<'_>>, game: GameId) -> Self {
+        let caster = match game {
+            GameId::HaloCe => return object_definitions_halo1::shadow(object, kind),
+            GameId::HaloReach => ShadowCasterRules::reach(kind, root, model),
+            GameId::Halo4 | GameId::Halo2Amp => ShadowCasterRules::halo4(kind, root),
+            GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => None,
+        };
+        Self { mode: LightmapShadowMode::read(object), does_not_cast: object.has_flag("flags", "does not cast shadow"), caster }
+    }
+
+    /// The shadow of an object of the type `object` (Halo 2 Sapien 0x81AA90;
+    /// `render_object_has_lightmap_shadow`, Ares
+    /// `render_objects_static_lighting.cpp:645`, Reach haloreach.dll
+    /// 0x18046F9C4; Halo 4 Sapien 0x140BD48B0). What hangs on another object is
+    /// in the shadow of its root and has none of its own.
+    pub fn kind(&self, object: ObjectType, has_parent: bool, life: Life, game: GameId) -> ShadowKind {
+        let dead_biped = object == ObjectType::Biped && life == Life::PlacedDead;
+        if self.does_not_cast || has_parent || (dead_biped && !GameRules::of(Some(game)).objects.dead.biped_shadow) {
+            return ShadowKind::None;
+        }
+        match self.mode {
+            LightmapShadowMode::Default => shadow_by_type(object, game),
+            LightmapShadowMode::Never => ShadowKind::None,
+            LightmapShadowMode::Always | LightmapShadowMode::Blur => match game {
+                GameId::HaloCe | GameId::Halo2 => ShadowKind::Map,
+                GameId::Halo2Amp
+                | GameId::Halo3
+                | GameId::Halo3Odst
+                | GameId::HaloReach
+                | GameId::Halo4
+                | GameId::CampaignEvolved
+                | GameId::Halo5
+                    if matches!(object, ObjectType::Equipment | ObjectType::Projectile | ObjectType::SoundScenery) =>
+                {
+                    ShadowKind::None
+                }
+                GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved if self.mode == LightmapShadowMode::Blur => {
+                    ShadowKind::Volume
+                }
+                GameId::Halo2Amp
+                | GameId::Halo3
+                | GameId::Halo3Odst
+                | GameId::HaloReach
+                | GameId::Halo4
+                | GameId::CampaignEvolved
+                | GameId::Halo5 => ShadowKind::Lightmap,
+            },
+        }
+    }
+}
+
+/// The shadow of an object whose tag leaves it to its type.
+fn shadow_by_type(object: ObjectType, game: GameId) -> ShadowKind {
+    let moves = matches!(object, ObjectType::Biped | ObjectType::Vehicle);
+    match game {
+        GameId::HaloCe | GameId::Halo2 if moves => ShadowKind::Map,
+        GameId::Halo3 | GameId::Halo3Odst if moves || object == ObjectType::Weapon => ShadowKind::Lightmap,
+        GameId::HaloReach | GameId::CampaignEvolved if moves => ShadowKind::Lightmap,
+        GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 if moves => ShadowKind::Lightmap,
+        GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 if matches!(object, ObjectType::Weapon | ObjectType::Crate) => ShadowKind::Blob,
+        GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 if object == ObjectType::Machine => ShadowKind::Map,
+        GameId::HaloCe
+        | GameId::Halo2
+        | GameId::Halo2Amp
+        | GameId::Halo3
+        | GameId::Halo3Odst
+        | GameId::HaloReach
+        | GameId::Halo4
+        | GameId::CampaignEvolved
+        | GameId::Halo5 => ShadowKind::None,
+    }
+}
+
+//================================================================================
+// Its model
+//================================================================================
+
+/// A render model as objects use it: what can be shown, where things hang and
+/// what moves it. Kept under the render model's own tag, so objects that share
+/// one share this; the triangles are `RenderGeometry`'s.
+#[derive(Debug, Clone, Default)]
+pub struct ObjectModel {
+    pub render_model: TagReference,
+    pub regions: Vec<ModelRegion>,
+    /// In the order the game searches them.
+    pub markers: Vec<ModelMarker>,
+    /// The scale of each of `markers`, which is not in its frames. Halo CE's
+    /// have none.
+    pub marker_scales: Vec<f32>,
+    /// The names of the `instance placements`, in the tag's order, by which a
+    /// variant's instance group chooses.
+    pub instance_names: Vec<String>,
+    /// Parents before children.
+    pub nodes: Arc<[RenderModelPreviewNode]>,
+    /// Authored child and sibling indices in `nodes` order. Collision model
+    /// compatibility compares these links as stored, including sibling order.
+    pub node_links: Arc<[ModelNodeLinks]>,
+    /// The first of the geometry's `compression info`, since Halo 3.
+    pub compression_bounds: Option<Aabb>,
+    /// Whose rules choose its permutations.
+    pub game: Option<GameId>,
+    /// Halo CE: the permutations flagged `cannot be chosen randomly`, by region
+    /// and permutation.
+    pub not_random: Vec<(u16, u16)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelNodeLinks {
+    pub first_child: i16,
+    pub next_sibling: i16,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelRegion {
+    pub name: String,
+    pub permutations: Vec<ModelPermutation>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelPermutation {
+    pub name: String,
+    /// What it draws, -1 for nothing: in Halo CE and Halo 2 the geometry or
+    /// section of each detail level, the coarsest first as the tag has them;
+    /// later its one mesh.
+    pub sections: Vec<i16>,
+}
+
+/// A marker at the default pose.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelMarker {
+    /// The name that markers are asked for by.
     pub group: String,
-    /// The region and permutation it belongs to; `None` for any.
+    /// The region and permutation it belongs to; `None`: any.
     pub region: Option<u16>,
     pub permutation: Option<u16>,
-    /// Object space.
+    pub node: u16,
+    /// In the object's space.
     pub frame: [f32; 12],
+    /// In the node's space.
+    pub local: [f32; 12],
 }
 
-impl Halo3ObjectModel {
-    /// The frame of the marker `name` under `regions` (object space): the
-    /// first of its group that belongs to no region, or to a region that
-    /// draws its permutation (`render_model_get_markers_by_group_index`).
-    /// An empty name is the object's origin, and so is a name that finds no
-    /// marker (Halo 3's root-node fallback; none for Reach and Halo 4,
-    /// [`Self::missing_marker_gives_none`]).
-    pub fn marker(&self, name: &str, permutations: &[Option<u16>]) -> Option<[f32; 12]> {
-        if name.is_empty() {
-            return Some(IDENTITY_TRANSFORM);
+/// The fields of a permutation that say what it draws.
+fn section_fields(game: Option<GameId>) -> &'static [&'static str] {
+    match game {
+        Some(GameId::HaloCe) => &["super low", "low", "medium", "high", "super high"],
+        Some(GameId::Halo2) => {
+            &["L1 section index", "L2 section index", "L3 section index", "L4 section index", "L5 section index", "L6 section index"]
         }
-        self.drawn_markers(name, permutations)
-            .next()
-            .map(|m| m.frame)
-            // No marker of that name: Halo 3's root node, one marker
-            // (`internal_object_get_markers_by_string_id`, Ares
-            // `objects.cpp:2911`, `marker_count == 0`); none for Reach and Halo 4.
-            .or((!self.missing_marker_gives_none).then_some(IDENTITY_TRANSFORM))
+        Some(
+            GameId::Halo2Amp
+            | GameId::Halo3
+            | GameId::Halo3Odst
+            | GameId::HaloReach
+            | GameId::Halo4
+            | GameId::CampaignEvolved
+            | GameId::Halo5,
+        )
+        | None => &["mesh index"],
+    }
+}
+
+impl RuntimeTag for ObjectModel {
+    type Params = ();
+    const LAYER: u8 = layer::MODEL;
+
+    fn build(cx: &BuildContext<'_>, (): &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        let root = tag.root();
+        let read = RenderModel::from_tag(&tag).map_err(|error| unusable(cx, error.to_string()))?;
+        let game = cx.game();
+
+        let permutation = |permutation: &TagStruct<'_>| ModelPermutation {
+            name: permutation.string_id("name").to_owned(),
+            sections: section_fields(game).iter().map(|field| i16::try_from(permutation.int_or(field, -1)).unwrap_or(-1)).collect(),
+        };
+        let region = |region: &TagStruct<'_>| ModelRegion {
+            name: region.string_id("name").to_owned(),
+            permutations: region.elements("permutations").iter().map(permutation).collect(),
+        };
+        let bounds = root.elements("render geometry/compression info").first().map(|info| {
+            // The names lie: the first point is x0 x1 y0, the second y1 z0 z1.
+            let [x0, x1, y0] = info.read_point3d("position bounds 0").to_array();
+            let [y1, z0, z1] = info.read_point3d("position bounds 1").to_array();
+            Aabb { min: [x0, y0, z0], max: [x1, y1, z1] }
+        });
+        let in_halo1 = game == Some(GameId::HaloCe);
+        let (mut markers, mut marker_scales) = read_markers(&read);
+        if in_halo1 {
+            in_search_order(&mut markers);
+            marker_scales = Vec::new();
+        }
+        Ok(Self {
+            render_model: own_reference(cx),
+            regions: root.elements("regions").iter().map(region).collect(),
+            markers,
+            marker_scales,
+            instance_names: read.instance_placements.iter().map(|placement| placement.name.clone()).collect(),
+            nodes: skeleton_nodes(&read.nodes).into(),
+            node_links: read.nodes.iter().map(|node| ModelNodeLinks {
+                first_child: node.first_child_node,
+                next_sibling: node.next_sibling_node,
+            }).collect(),
+            compression_bounds: bounds,
+            game,
+            not_random: if in_halo1 { object_definitions_halo1::never_random(&root) } else { Vec::new() },
+        })
     }
 
-    /// Every marker called `name` the object draws under `permutations`, in
-    /// tag order: those of no region, and those of a region that draws their
-    /// permutation. The engine's lookup gives this count to its caller beside
-    /// the root node it fills in for a missing name (H3 Sapien 0x140944640),
-    /// so lights and lens flares, which ask for the count, take none there.
-    pub fn drawn_markers<'a>(&'a self, name: &'a str, permutations: &'a [Option<u16>]) -> impl Iterator<Item = &'a ModelMarker> {
-        self.markers
-            .iter()
-            .filter(move |m| !name.is_empty() && m.group.eq_ignore_ascii_case(name))
-            .filter(move |m| match m.region {
-                Some(region) => {
-                    let drawn = permutations.get(usize::from(region)).copied().flatten();
-                    drawn.is_some() && (m.permutation.is_none() || drawn == m.permutation)
-                }
-                None => true,
-            })
-    }
-
-    /// Which permutation each region draws under `variant` (by render-model
-    /// region; `None`: nothing), as the object viewer chooses: the variant's own if the render
-    /// model has it, nothing if it names one the model lacks or hides the
-    /// region, else the first permutation not starting with `~`.
-    pub fn region_permutations(&self, variant: Option<&ModelVariant>) -> Vec<Option<u16>> {
-        self
+    fn heap_bytes(&self) -> usize {
+        let regions: usize = self
             .regions
             .iter()
-            .map(|(region, names)| {
-                let index = |name: &str| names.iter().position(|n| n == name).map(|i| i as u16);
-                match variant.and_then(|v| v.regions.get(region)) {
-                    Some(name) => index(name),
-                    None if variant.is_some_and(|v| v.hidden_regions.contains(region)) => None,
-                    None => names
-                        .iter()
-                        .position(|n| !n.starts_with('~'))
-                        .or_else(|| (!names.is_empty()).then_some(0))
-                        .map(|i| i as u16),
+            .flat_map(|region| &region.permutations)
+            .map(|permutation| size_of::<ModelPermutation>() + permutation.name.len() + size_of_val(permutation.sections.as_slice()))
+            .sum();
+        let names: usize = self.instance_names.iter().map(|name| size_of::<String>() + name.len()).sum();
+        regions + names + size_of_val(self.markers.as_slice()) + size_of_val(&*self.nodes) + size_of_val(&*self.node_links)
+    }
+
+    /// Of a render model most edits are to its materials and its geometry, and
+    /// neither is here.
+    fn same(&self, old: &Self) -> bool {
+        fn values(node: &RenderModelPreviewNode) -> (&str, i16, [f32; 4], [f32; 3], [[f32; 4]; 3]) {
+            (node.name.as_str(), node.parent, node.bind_rotation, node.bind_translation, node.inverse_bind)
+        }
+        self.render_model == old.render_model
+            && self.regions == old.regions
+            && self.markers == old.markers
+            && self.marker_scales == old.marker_scales
+            && self.instance_names == old.instance_names
+            && self.compression_bounds == old.compression_bounds
+            && self.game == old.game
+            && self.not_random == old.not_random
+            && self.node_links == old.node_links
+            && self.nodes.iter().map(values).eq(old.nodes.iter().map(values))
+    }
+}
+
+/// The markers of a render model in the tag's order, and their scales.
+fn read_markers(model: &RenderModel) -> (Vec<ModelMarker>, Vec<f32>) {
+    let nodes: Vec<[f32; 12]> = node_world_transforms(&model.nodes).into_iter().map(|(turn, at)| quaternion_frame(turn, at)).collect();
+    let mut markers = Vec::new();
+    let mut scales = Vec::new();
+    for group in &model.marker_groups {
+        for marker in &group.markers {
+            // Halo CE's load step makes a marker of no node one of node 0
+            // (`gbxmodel_postprocess`, 0x59FA60); the later games' always have
+            // one.
+            let node = u16::try_from(marker.node_index).unwrap_or(0);
+            let local = quaternion_frame(marker.rotation, marker.translation);
+            let place = nodes.get(usize::from(node)).unwrap_or(&IDENTITY_TRANSFORM);
+            markers.push(ModelMarker {
+                group: group.name.clone(),
+                region: u16::try_from(marker.region_index).ok(),
+                permutation: u16::try_from(marker.permutation_index).ok(),
+                node,
+                frame: compose(place, &local),
+                local,
+            });
+            scales.push(marker.scale);
+        }
+    }
+    (markers, scales)
+}
+
+/// The frame of a turn and a place.
+fn quaternion_frame(turn: RealQuaternion, at: RealPoint3d) -> [f32; 12] {
+    let turn = turn.normalized();
+    let axis = |i: f32, j: f32, k: f32| (turn * RealVector3d { i, j, k }).to_array();
+    frame([axis(1.0, 0.0, 0.0), axis(0.0, 1.0, 0.0), axis(0.0, 0.0, 1.0)], at.to_array(), 1.0)
+}
+
+impl ObjectModel {
+    /// Which permutation of each region an object draws whose variant is
+    /// `variant` and whose roll is `roll`; `None`: nothing of the region.
+    ///
+    /// `object_choose_random_region_permutations` (Halo 2 Sapien 0x61EF80, Halo
+    /// 3 0x1404704D0, ODST 0x1405273E0, Reach 0x1405B4070), region by region in
+    /// the model's order: one of the permutations the variant lists for the
+    /// region, by their weights; one of all that don't start with `~` where it
+    /// lists none, each as likely. Halo CE's variant is a number
+    /// (`object_definitions_halo1.rs`), which `variant` has as its name.
+    pub fn region_permutations(&self, variant: Option<&ModelVariant>, roll: VariantRoll) -> Arc<[Option<u16>]> {
+        let mut random = match roll {
+            VariantRoll::Likeliest => None,
+            VariantRoll::Seeded(seed) => Some(Random::seeded(&[seed])),
+        };
+        let states = match GameRules::of(self.game).objects.variants {
+            VariantRule::ByNumber => {
+                let number = variant.and_then(|variant| variant.name.trim().parse().ok()).unwrap_or(0);
+                return object_definitions_halo1::region_permutations(self, number, random);
+            }
+            VariantRule::Weighted => StartingState::MayLose,
+            VariantRule::ChosenState => StartingState::AlwaysOne,
+        };
+        self.regions
+            .iter()
+            .map(|region| {
+                let listed = variant.and_then(|variant| variant.region(&region.name));
+                match listed.filter(|listed| !listed.choices.is_empty()) {
+                    Some(listed) => region.position(chosen(&listed.choices, states, &mut random)?),
+                    None => region.any(&mut random),
                 }
             })
             .collect()
     }
-}
 
-/// A `tag_reference` field as a [`TagReference`] (group name, path without
-/// extension); `None` when empty.
-pub fn tag_ref(s: &TagStruct<'_>, name: &str) -> Option<TagReference> {
-    let (group, path) = s.read_tag_ref_with_group(name)?;
-    if path.is_empty() {
-        return None;
-    }
-    let name = blam_tags::paths::group_tag_to_extension(group)?;
-    let path = match path.rsplit_once('.') {
-        Some((stem, extension)) if extension.eq_ignore_ascii_case(name) => stem.to_owned(),
-        _ => path,
-    };
-    Some(TagReference { group: Some(group), path })
-}
-
-/// Whether flags field `field` has the option `name` set (comments after
-/// `#` ignored).
-pub fn has_flag(s: &TagStruct<'_>, field: &str, name: &str) -> bool {
-    s.read_flag_names(field)
-        .unwrap_or_default()
-        .iter()
-        .any(|(_, n)| n.split('#').next().is_some_and(|n| n.trim() == name))
-}
-
-/// Every element of block `name`.
-pub fn elements<'a>(s: &TagStruct<'a>, name: &str) -> Vec<TagStruct<'a>> {
-    s.field(name)
-        .and_then(|f| f.as_block())
-        .map(|b| (0..b.len()).filter_map(|i| b.element(i)).collect())
-        .unwrap_or_default()
-}
-
-fn rgb(s: &TagStruct<'_>, name: &str) -> [f32; 3] {
-    let c = s.read_rgb(name);
-    [c.red, c.green, c.blue]
-}
-
-/// Definitions and models read once each, by path.
-#[derive(Default)]
-pub struct ObjectTables {
-    pub definitions: Vec<Halo3ObjectDefinition>,
-    pub(crate) by_definition: HashMap<TagReference, Option<u32>>,
-    pub models: Vec<Halo3ObjectModel>,
-    pub(crate) by_render_model: HashMap<String, Option<u32>>,
-    pub warnings: Vec<String>,
-}
-
-impl ObjectTables {
-    /// The tables of a level already built: its definitions and models
-    /// keep their indices (the first of a tag listed twice answers, as the
-    /// first read did), and only a tag it lacks is read.
-    pub fn seeded(seed: &LevelObjects) -> Self {
-        let mut by_definition = HashMap::new();
-        for (index, definition) in seed.definitions.iter().enumerate() {
-            by_definition.entry(definition.tag.clone()).or_insert(Some(index as u32));
-        }
-        let mut by_render_model = HashMap::new();
-        for (index, model) in seed.models.iter().enumerate() {
-            by_render_model.entry(model.render_model.clone()).or_insert(Some(index as u32));
-        }
-        Self { definitions: seed.definitions.clone(), by_definition, models: seed.models.clone(), by_render_model, warnings: Vec::new() }
-    }
-
-    pub fn read(&mut self, p: &BackendTags, r: &TagReference) -> Option<blam_tags::TagFile> {
-        match p.read_reference(r) {
-            Ok(tag) => Some(tag),
-            Err(error) => {
-                self.warnings.push(format!("{} {}: {error}", crate::tag_files::reference_group_name(r), r.path));
-                None
-            }
-        }
-    }
-
-    /// The definition at `r`, read on first use.
-    pub fn definition(&mut self, p: &BackendTags, r: &TagReference) -> Option<u32> {
-        if let Some(&known) = self.by_definition.get(r) {
-            return known;
-        }
-        let read = self.read_definition(p, r);
-        let index = read.map(|d| {
-            self.definitions.push(d);
-            (self.definitions.len() - 1) as u32
-        });
-        self.by_definition.insert(r.clone(), index);
-        index
-    }
-
-    fn read_definition(&mut self, p: &BackendTags, r: &TagReference) -> Option<Halo3ObjectDefinition> {
-        let tag = self.read(p, r)?;
-        let root = tag.root();
-        let Some(object) = object_struct(root, 0) else {
-            self.warnings.push(format!("{} {}: no object struct", crate::tag_files::reference_group_name(r), r.path));
-            return None;
-        };
-        // Reach's and Halo 4's loaders fill a radius <= 0 (and the offset) from
-        // the model's runtime sphere (`object_postprocess`, Reach X 0x82CADB08,
-        // M 0x140D88C20).
-        let stored_radius = object.read_real("bounding radius").unwrap_or(0.0);
-        let (offset, bounding_radius) = if matches!(p.game(), blam_tags::game::GameId::HaloReach | blam_tags::game::GameId::Halo4 | blam_tags::game::GameId::Halo2Amp) {
-            crate::objects::object_definitions_reach::object_postprocess_bounding_sphere(p, &object)
-        } else {
-            // Halo 3's object postprocess (H3 MCC Sapien `0x1409AB180`): a
-            // radius <= 0 takes the model's `model object data[0]` (radius,
-            // and the offset through the render model's node-0 inverse);
-            // kit crates such as riverworld's antennae mast store 0, which
-            // left them a zero sphere and so no lightmap shadow (H3-TOWERSHADOW).
-            let stored = (object.read_point3d("bounding offset"), object.read_real("bounding radius").unwrap_or(0.0));
-            let filled = if stored.1 <= 0.0 && matches!(p.game(), blam_tags::game::GameId::Halo3 | blam_tags::game::GameId::Halo3Odst) {
-                crate::scenario::scenario_zone_state::halo3_model_object_bounds(p, &object).unwrap_or(stored)
-            } else {
-                stored
-            };
-            (filled.0, filled.1.max(0.0))
-        };
-        let mut out = Halo3ObjectDefinition {
-            tag: r.clone(),
-            bounding_radius,
-            bounding_offset: offset.to_array(),
-            default_variant: object.read_string_id("default model variant").unwrap_or_default(),
-            unknown_variant_takes_default: matches!(p.game(), blam_tags::game::GameId::HaloReach | blam_tags::game::GameId::Halo4 | blam_tags::game::GameId::Halo2Amp),
-            seeded_change_colors: matches!(p.game(), blam_tags::game::GameId::Halo3 | blam_tags::game::GameId::Halo3Odst),
-            lightmap_shadow_mode: LightmapShadowMode::read(&object),
-            does_not_cast_shadow: has_flag(&object, "flags", "does not cast shadow"),
-            ..Halo3ObjectDefinition::default()
-        };
-        out.change_colors = elements(&object, "change colors")
-            .iter()
-            .map(|color| {
-                elements(color, "initial permutations")
-                    .iter()
-                    .map(|e| InitialPermutation {
-                        weight: e.read_real("weight").unwrap_or(0.0),
-                        lower: rgb(e, "color lower bound"),
-                        upper: rgb(e, "color upper bound"),
-                        variant: e.read_string_id("variant name").unwrap_or_default(),
-                    })
-                    .collect()
-            })
-            .collect();
-        out.attachments = elements(&object, "attachments")
-            .iter()
-            .filter_map(|e| {
-                Some(ObjectAttachment {
-                    kind: tag_ref(e, "type")?,
-                    marker: e.read_string_id("marker").unwrap_or_default(),
-                    change_color: match e.read_enum_option("change color").as_deref() {
-                        Some("primary") => Some(0),
-                        Some("secondary") => Some(1),
-                        Some("tertiary") => Some(2),
-                        Some("quaternary") => Some(3),
-                        _ => None,
-                    },
-                    primary_scale: e.read_string_id("primary scale").or_else(|| e.read_enum_option("primary scale")).unwrap_or_default(),
-                })
-            })
-            .collect();
-        out.cloth = elements(&object, "widgets")
-            .iter()
-            .chain(&elements(&object, "attachments"))
-            .any(|e| tag_ref(e, "type").is_some_and(|kind| kind.group == Some(u32::from_be_bytes(*b"clwd"))));
-        let model = tag_ref(&object, "model");
-        let model_tag = model.as_ref().and_then(|model| self.read(p, model));
-        // Each gen3 family's exporters at rest (`Halo3TypeExports::game`):
-        // Reach and Halo 4 ask `object_get_function_value` in Halo 3's order.
-        if let Some(game) = p.game().family().filter(|family| !family.is_dx9()) {
-            out.functions = crate::objects::object_functions::read_gen3_object_functions(game, &tag, model_tag.as_ref()).map(std::sync::Arc::new);
-            out.placed_equipment = crate::items::equipment::PlacedEquipment::read(game, &tag, model_tag.as_ref());
-        }
-        drop(tag);
-        if let Some(model_tag) = model_tag {
-            let m = model_tag.root();
-            out.fade = (m.read_real("begin fade distance").unwrap_or(0.0), m.read_real("disappear distance").unwrap_or(0.0));
-            if p.game() == blam_tags::game::GameId::HaloReach {
-                let radius = model.as_ref().map_or(0.0, |model| crate::objects::object_definitions_reach::model_runtime_bounding_sphere(p, &model.path).1);
-                // A render model is taken to have meshes once it is named
-                // (`sub_18024A9F0` also asks for its mesh count) [inferred].
-                let render_model = m.read_tag_ref_path("render model").is_some_and(|path| !path.trim().is_empty());
-                let lod = crate::render::render_objects_reach::ReachModelLod::read(m, radius, render_model);
-                out.fade = (lod.begin, lod.disappear);
-                out.reach_lod = Some(lod);
-                out.reach_fade = true;
-            }
-            out.reduce_to_l1 = m.read_real("reduce to L1").unwrap_or(0.0);
-            out.variants = read_model_variants(&model_tag);
-            out.variant_objects = elements(&m, "variants")
-                .iter()
-                .map(|v| {
-                    let objects = elements(v, "objects")
-                        .iter()
-                        .filter_map(|o| {
-                            Some(VariantObject {
-                                parent_marker: o.read_string_id("parent marker").unwrap_or_default(),
-                                child_marker: o.read_string_id("child marker").unwrap_or_default(),
-                                child_variant: o.read_string_id("child variant name").unwrap_or_default(),
-                                child: tag_ref(o, "child object")?,
-                            })
-                        })
-                        .collect();
-                    (v.read_string_id("name").unwrap_or_default(), objects)
-                })
-                .collect();
-            // `calculate_physics_bounding_sphere` (S `0x1404E6AF0`) applies to
-            // a crate whose definition stores no radius.
-            if r.group == Some(u32::from_be_bytes(*b"bloc")) && stored_radius <= 0.0 && matches!(p.game(), blam_tags::game::GameId::Halo3 | blam_tags::game::GameId::Halo3Odst)
-                && let Some(physics) = tag_ref(&m, "physics_model").and_then(|r| self.read(p, &r))
-            {
-                let model = crate::physics::havok_broadphase_halo3::read_physics_model(&physics.root());
-                let first_variant = model.regions.iter().map(|(name, _)| (name.clone(), crate::physics::havok_broadphase_halo3::read_first_variant_region(&m, name))).collect();
-                out.crate_physics = Some(std::sync::Arc::new(CratePhysics { model, first_variant }));
-            }
-            let render = tag_ref(&m, "render model");
-            let lod = tag_ref(&m, "lod_render_model").map(|r| r.path);
-            if p.game() == blam_tags::game::GameId::HaloReach {
-                out.imposter_model = m.read_tag_ref_path("imposter model").map(|path| path.trim().to_owned()).filter(|path| !path.is_empty());
-            }
-            if let Some(render) = render {
-                out.model = self.model(p, &render, lod);
-            }
-            let names = out.model.and_then(|index| self.models.get(index as usize)).map(|model| model.instance_names.as_slice()).unwrap_or_default();
-            if !names.is_empty() {
-                out.variant_instances = crate::models::models::read_variant_instances(&model_tag, names, crate::game::game_rules::LoadRules::of_game(Some(p.game())).none_instance_takes_all);
-            }
-            drop(model_tag);
-        }
-        Some(out)
-    }
-
-    /// The render model at `r`, read on first use.
-    fn model(&mut self, p: &BackendTags, r: &TagReference, lod: Option<String>) -> Option<u32> {
-        if let Some(&known) = self.by_render_model.get(&r.path) {
-            return known;
-        }
-        // Halo 3 and ODST's mesh builder reads this same render model after
-        // placement. Keep the read-only parse in the level's load scope.
-        let decoded = if matches!(p.game(), blam_tags::game::GameId::Halo3 | blam_tags::game::GameId::Halo3Odst) {
-            match p.read_reference_shared(r) {
-                Ok(tag) => Some(RenderModel::from_tag(&tag)),
-                Err(error) => {
-                    self.warnings.push(format!("{} {}: {error}", crate::tag_files::reference_group_name(r), r.path));
-                    None
-                }
-            }
-        } else {
-            self.read(p, r).map(|tag| RenderModel::from_tag(&tag))
-        };
-        let index = decoded.and_then(|model| match model {
-            Ok(model) => {
-                self.models.push(object_model(&model, &r.path, lod));
-                self.models.last_mut().expect("pushed").missing_marker_gives_none = matches!(p.game(), blam_tags::game::GameId::HaloReach | blam_tags::game::GameId::Halo4 | blam_tags::game::GameId::Halo2Amp);
-                Some((self.models.len() - 1) as u32)
-            }
-            Err(error) => {
-                self.warnings.push(format!("render_model {}: {error:?}", r.path));
-                None
-            }
-        });
-        self.by_render_model.insert(r.path.clone(), index);
-        index
-    }
-}
-
-/// One object definition and its render model, read alone (a sky's scenery,
-/// for its attachments and markers); the definition's `model` index is
-/// cleared, as the model comes beside it. Read failures land in `warnings`.
-pub fn halo3_object_definition(p: &BackendTags, r: &TagReference, warnings: &mut Vec<String>) -> Option<(Halo3ObjectDefinition, Option<Halo3ObjectModel>)> {
-    let mut tables = ObjectTables::default();
-    let index = tables.definition(p, r);
-    warnings.append(&mut tables.warnings);
-    let mut definition = tables.definitions.into_iter().nth(index? as usize)?;
-    let model = definition.model.take().and_then(|m| tables.models.into_iter().nth(m as usize));
-    Some((definition, model))
-}
-
-/// A render model's regions and default-pose markers.
-fn object_model(model: &RenderModel, path: &str, lod: Option<String>) -> Halo3ObjectModel {
-    let nodes = node_world_transforms(&model.nodes);
-    let node_frame = |node: i16| -> [f32; 12] {
-        usize::try_from(node)
-            .ok()
-            .and_then(|n| nodes.get(n))
-            .map_or(IDENTITY_TRANSFORM, |(q, t)| quaternion_frame(*q, *t))
-    };
-    let markers = model
-        .marker_groups
-        .iter()
-        .flat_map(|group| {
-            group.markers.iter().map(|m| ModelMarker {
-                group: group.name.clone(),
-                region: u16::try_from(m.region_index).ok(),
-                permutation: u16::try_from(m.permutation_index).ok(),
-                frame: compose(&node_frame(m.node_index), &quaternion_frame(m.rotation, m.translation)),
-            })
+    /// Every marker called `name`, whatever its letter case, that an object
+    /// draws whose regions show `permutations`, in search order: those of no
+    /// region, and those of a region that shows their permutation
+    /// (`render_model_get_markers_by_group_index`). With its place in
+    /// `markers`. None for an empty name; what that means is `MarkerRule`'s.
+    pub fn drawn_markers<'a>(&'a self, name: &'a str, permutations: &'a [Option<u16>]) -> impl Iterator<Item = (u16, &'a ModelMarker)> {
+        let numbered = self.markers.iter().enumerate().filter_map(|(index, marker)| Some((u16::try_from(index).ok()?, marker)));
+        numbered.filter(move |(_, marker)| !name.is_empty() && marker.group.eq_ignore_ascii_case(name)).filter(move |(_, marker)| {
+            let Some(region) = marker.region else { return true };
+            let drawn = permutations.get(usize::from(region)).copied().flatten();
+            drawn.is_some() && (marker.permutation.is_none() || drawn == marker.permutation)
         })
+    }
+
+    /// The scale of the marker at `index` in `markers`, 1 for a place that is
+    /// no marker: what Halo 2 sizes a flare or a light volume by where its tag
+    /// asks for it.
+    pub fn marker_scale(&self, index: Option<u16>) -> f32 {
+        index.and_then(|index| self.marker_scales.get(usize::from(index))).copied().unwrap_or(1.0)
+    }
+}
+
+/// What a permutation's `states` do when it is chosen.
+#[derive(Clone, Copy)]
+enum StartingState {
+    /// It takes one by their probabilities and stays itself for the rest.
+    MayLose,
+    /// One of those with a probability, always.
+    AlwaysOne,
+}
+
+/// The name of what one of a region's `choices` draws. `None`: nothing.
+fn chosen<'v>(choices: &'v [VariantChoice], states: StartingState, random: &mut Option<Random>) -> Option<&'v str> {
+    let choice = &choices[weighted(choices.iter().map(|choice| choice.probability), random)];
+    let own = choice.permutation.as_deref();
+    let likely: Vec<&(Option<String>, f32)> = choice
+        .states
+        .iter()
+        // Reach's load step removes a state without a name.
+        .filter(|(name, probability)| *probability > 0.0 && (name.is_some() || matches!(states, StartingState::MayLose)))
         .collect();
-    Halo3ObjectModel {
-        render_model: path.to_owned(),
-        lod_render_model: lod,
-        regions: model
-            .regions
-            .iter()
-            .map(|r| (r.name.clone(), r.permutations.iter().map(|p| p.name.clone()).collect()))
-            .collect(),
-        markers,
-        missing_marker_gives_none: false,
-        instance_names: model.instance_placements.iter().map(|placement| placement.name.clone()).collect(),
-        nodes: skeleton_nodes(&model.nodes),
+    if likely.is_empty() {
+        return own;
+    }
+    let state = match (states, random.as_mut()) {
+        (StartingState::MayLose, Some(random)) => {
+            let number = random.unit();
+            let mut reached = 0.0f32;
+            likely.iter().position(|(_, probability)| {
+                reached += probability;
+                reached > number
+            })
+        }
+        (StartingState::AlwaysOne, _) | (StartingState::MayLose, None) => {
+            Some(weighted(likely.iter().map(|(_, probability)| *probability), random))
+        }
+    };
+    state.map_or(own, |state| likely[state].0.as_deref())
+}
+
+/// The first of `weights` at which their running sum reaches a random share of
+/// it (Halo 2 Sapien 0x61EF80, Halo 3 0x140470AA0); one alone draws no number.
+/// Without `random` the largest, the first of equals. 0 for none.
+fn weighted(weights: impl Iterator<Item = f32>, random: &mut Option<Random>) -> usize {
+    let weights: Vec<f32> = weights.map(|weight| if weight.is_finite() { weight.max(0.0) } else { 0.0 }).collect();
+    if weights.len() <= 1 {
+        return 0;
+    }
+    let Some(random) = random else {
+        let largest = weights.iter().copied().fold(0.0, f32::max);
+        return weights.iter().position(|weight| *weight == largest).unwrap_or(0);
+    };
+    let share = random.unit() * weights.iter().sum::<f32>();
+    let mut reached = 0.0f32;
+    let at = weights.iter().position(|weight| {
+        reached += weight;
+        reached >= share
+    });
+    // The running sum may round to less than the whole.
+    at.unwrap_or(weights.len() - 1)
+}
+
+impl ModelRegion {
+    fn position(&self, name: &str) -> Option<u16> {
+        let at = self.permutations.iter().position(|permutation| permutation.name.eq_ignore_ascii_case(name))?;
+        u16::try_from(at).ok()
+    }
+
+    /// What the region draws where no variant says it: one of its permutations
+    /// whose name doesn't start with `~`, or the first where all do.
+    fn any(&self, random: &mut Option<Random>) -> Option<u16> {
+        let open: Vec<u16> =
+            (0u16..).zip(&self.permutations).filter(|(_, permutation)| !permutation.name.starts_with('~')).map(|(index, _)| index).collect();
+        let at = weighted(open.iter().map(|_| 1.0), random);
+        open.get(at).copied().or_else(|| (!self.permutations.is_empty()).then_some(0))
     }
 }
 
-/// A quaternion and translation as a frame, turning the unit axes as the
-/// object viewer does (`transform_preview_marker_axes`: `q · axis`).
-fn quaternion_frame(q: blam_tags::math::RealQuaternion, t: RealPoint3d) -> [f32; 12] {
-    use blam_tags::math::RealVector3d;
-    let q = q.normalized();
-    let axis = |i: f32, j: f32, k: f32| (q * RealVector3d { i, j, k }).to_array();
-    frame([axis(1.0, 0.0, 0.0), axis(0.0, 1.0, 0.0), axis(0.0, 0.0, 1.0)], t.to_array(), 1.0)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// An object of `game` that attaches `effect` and nothing else: the object
-/// definition from the game's schema under `definitions`, one `attachments`
-/// element whose type is the effect, at no marker, under no function.
-pub fn stand_in_object(definitions: &std::path::Path, game: blam_tags::game::GameId, effect: &str) -> Result<blam_tags::TagFile, String> {
-    use blam_tags::{TagFieldData, TagFile, TagReferenceData};
-    let schema = definitions.join(game.as_str()).join("object.json");
-    let mut tag = TagFile::new(&schema).map_err(|error| format!("{}: {error}", schema.display()))?;
-    {
-        let mut root = tag.root_mut();
-        let mut field = root.field_mut("attachments").ok_or("the object definition has no attachments")?;
-        let mut block = field.as_block_mut().ok_or("the object's attachments are not a block")?;
-        block.add_element();
+    fn region(name: &str, permutations: &[&str]) -> ModelRegion {
+        let permutation = |name: &&str| ModelPermutation { name: (*name).to_owned(), sections: Vec::new() };
+        ModelRegion { name: name.to_owned(), permutations: permutations.iter().map(permutation).collect() }
     }
-    tag.root_mut()
-        .field_path_mut("attachments[0]/type")
-        .ok_or("an attachment has no type")?
-        .set(TagFieldData::TagReference(TagReferenceData { group_tag_and_name: Some((u32::from_be_bytes(*b"effe"), effect.to_owned())) }))
-        .map_err(|_| "the attachment's type would not take the effect".to_owned())?;
-    Ok(tag)
+
+    fn model(game: GameId, regions: Vec<ModelRegion>) -> ObjectModel {
+        ObjectModel { regions, game: Some(game), ..ObjectModel::default() }
+    }
+
+    #[test]
+    fn topology_only_edits_replace_the_runtime_model() {
+        let model = ObjectModel {
+            node_links: Arc::from([
+                ModelNodeLinks { first_child: 1, next_sibling: -1 },
+                ModelNodeLinks { first_child: -1, next_sibling: -1 },
+            ]),
+            nodes: vec![RenderModelPreviewNode::default(); 2].into(),
+            ..ObjectModel::default()
+        };
+        let mut changed = model.clone();
+        assert!(changed.same(&model));
+        Arc::make_mut(&mut changed.node_links)[0].first_child = -1;
+        assert!(!changed.same(&model));
+    }
+
+    fn choice(name: Option<&str>, probability: f32, states: &[(&str, f32)]) -> VariantChoice {
+        let states = states.iter().map(|(name, probability)| (Some((*name).to_owned()), *probability)).collect();
+        VariantChoice { permutation: name.map(str::to_owned), probability, states }
+    }
+
+    fn variant(region: &str, choices: Vec<VariantChoice>) -> ModelVariant {
+        let region = VariantRegion { name: region.to_owned(), choices, sort: 0.0 };
+        ModelVariant { regions: vec![region], ..ModelVariant::default() }
+    }
+
+    /// How often each permutation of the model's one region comes out of 2,000
+    /// rolls, and how often none.
+    fn counts(model: &ObjectModel, variant: Option<&ModelVariant>) -> (Vec<u32>, u32) {
+        let mut out = vec![0; model.regions[0].permutations.len()];
+        let mut nothing = 0;
+        for seed in 0..2_000 {
+            match model.region_permutations(variant, VariantRoll::Seeded(seed))[0] {
+                Some(drawn) => out[usize::from(drawn)] += 1,
+                None => nothing += 1,
+            }
+        }
+        (out, nothing)
+    }
+
+    /// A region that the variant lists draws one of its choices by weight, and
+    /// nothing where the choice names nothing or what the model lacks. Opened
+    /// alone the likeliest, the first of equals.
+    #[test]
+    fn a_listed_region_rolls_by_weight() {
+        let model = model(GameId::Halo3, vec![region("Head", &["base", "helmet", "bald"])]);
+        let marine = variant("head", vec![choice(Some("helmet"), 0.75, &[]), choice(Some("bald"), 0.25, &[])]);
+        let (drawn, nothing) = counts(&model, Some(&marine));
+        assert_eq!((drawn[0], nothing), (0, 0));
+        assert!((1_350..1_650).contains(&drawn[1]), "{drawn:?}");
+        assert_eq!(model.region_permutations(Some(&marine), VariantRoll::Likeliest)[..], [Some(1)]);
+        let even = variant("head", vec![choice(Some("bald"), 0.5, &[]), choice(Some("helmet"), 0.5, &[])]);
+        assert_eq!(model.region_permutations(Some(&even), VariantRoll::Likeliest)[..], [Some(2)]);
+        for none in [None, Some("cap")] {
+            let bare = variant("head", vec![choice(none, 1.0, &[])]);
+            assert_eq!(model.region_permutations(Some(&bare), VariantRoll::Seeded(4))[..], [None]);
+        }
+    }
+
+    /// A region that the variant leaves out, or lists without choices, rolls
+    /// over all that don't start with `~`; one alone needs no roll, and where
+    /// all are hidden it is the first.
+    #[test]
+    fn an_unlisted_region_rolls_over_what_is_not_hidden() {
+        for game in [GameId::Halo2, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4] {
+            let doorway = model(game, vec![region("doorway", &["~hidden", "clear", "blocked"])]);
+            for variant in [None, Some(variant("body", Vec::new())), Some(variant("doorway", Vec::new()))] {
+                let (drawn, nothing) = counts(&doorway, variant.as_ref());
+                assert_eq!((drawn[0], nothing), (0, 0), "{game:?}");
+                assert!(drawn[1] > 800 && drawn[2] > 800, "{game:?}: {drawn:?}");
+            }
+            assert_eq!(doorway.region_permutations(None, VariantRoll::Likeliest)[..], [Some(1)]);
+            let hidden = model(game, vec![region("doorway", &["~a", "~b"]), region("empty", &[])]);
+            assert_eq!(hidden.region_permutations(None, VariantRoll::Seeded(9))[..], [Some(0), None]);
+        }
+    }
+
+    /// Up to ODST a state may lose its roll; from Reach on a permutation with
+    /// likely states always takes one of them.
+    #[test]
+    fn a_state_may_lose_before_reach() {
+        let states = [("off", 0.0), ("lit", 0.25)];
+        let lamp = variant("lamp", vec![choice(Some("base"), 1.0, &states)]);
+        let drawn = |game| counts(&model(game, vec![region("lamp", &["base", "off", "lit"])]), Some(&lamp)).0;
+        let halo3 = drawn(GameId::Halo3);
+        assert_eq!(halo3[1], 0);
+        assert!((400..600).contains(&halo3[2]), "{halo3:?}");
+        assert_eq!(drawn(GameId::HaloReach), [0, 0, 2_000]);
+    }
+
+    /// Halo 2 keeps the weights as stored and takes the first where all are 0.
+    #[test]
+    fn weights_of_nothing_take_the_first() {
+        let model = model(GameId::Halo2, vec![region("body", &["a", "b"])]);
+        let variant = variant("body", vec![choice(Some("b"), 0.0, &[]), choice(Some("a"), 0.0, &[])]);
+        assert_eq!(counts(&model, Some(&variant)).0, [0, 2_000]);
+    }
+
+    /// A marker of a region is there only while the region shows its
+    /// permutation; one of no region always.
+    #[test]
+    fn a_marker_goes_with_its_permutation() {
+        let marker = |region, permutation| ModelMarker {
+            group: "Muzzle".to_owned(),
+            region,
+            permutation,
+            node: 0,
+            frame: IDENTITY_TRANSFORM,
+            local: IDENTITY_TRANSFORM,
+        };
+        let markers = vec![marker(None, None), marker(Some(0), Some(1)), marker(Some(0), None), marker(Some(1), Some(0))];
+        let model = ObjectModel { markers, ..ObjectModel::default() };
+        let found = |name: &str, permutations: &[Option<u16>]| -> Vec<u16> {
+            model.drawn_markers(name, permutations).map(|(index, _)| index).collect()
+        };
+        assert_eq!(found("muzzle", &[Some(1), None]), [0, 1, 2]);
+        assert_eq!(found("muzzle", &[Some(0), Some(0)]), [0, 2, 3]);
+        assert_eq!(found("muzzle", &[None, None]), [0]);
+        assert!(found("", &[Some(1), None]).is_empty());
+    }
+
+    fn shadow(mode: LightmapShadowMode) -> ObjectShadow {
+        ObjectShadow { mode, does_not_cast: false, caster: None }
+    }
+
+    /// The type decides under `default`; each game has its own list.
+    #[test]
+    fn each_game_has_its_own_casters() {
+        use ShadowKind::{Blob, Lightmap, Map, None};
+
+        let kinds = |game| {
+            [ObjectType::Biped, ObjectType::Weapon, ObjectType::Crate, ObjectType::Machine, ObjectType::Scenery]
+                .map(|kind| shadow(LightmapShadowMode::Default).kind(kind, false, Life::Alive, game))
+        };
+        assert_eq!(kinds(GameId::Halo2), [Map, None, None, None, None]);
+        assert_eq!(kinds(GameId::Halo3), [Lightmap, Lightmap, None, None, None]);
+        assert_eq!(kinds(GameId::HaloReach), [Lightmap, None, None, None, None]);
+        assert_eq!(kinds(GameId::Halo4), [Lightmap, Blob, Blob, Map, None]);
+        assert_eq!(kinds(GameId::Halo2Amp), kinds(GameId::Halo4));
+    }
+
+    /// `does not cast shadow` goes before the mode, a child has no shadow of its
+    /// own, a biped placed dead none in Halo 2 and Halo 3, and no mode gives a
+    /// thrown thing one since Halo 3.
+    #[test]
+    fn what_never_casts() {
+        let always = shadow(LightmapShadowMode::Always);
+        let kind = |shadow: ObjectShadow, object, has_parent, life, game| shadow.kind(object, has_parent, life, game);
+        let teleporter = ObjectShadow { does_not_cast: true, ..always };
+        assert_eq!(kind(teleporter, ObjectType::Scenery, false, Life::Alive, GameId::Halo2), ShadowKind::None);
+        assert_eq!(kind(always, ObjectType::Scenery, false, Life::Alive, GameId::Halo2), ShadowKind::Map);
+        assert_eq!(kind(always, ObjectType::Scenery, true, Life::Alive, GameId::Halo3), ShadowKind::None);
+        for game in [GameId::Halo2, GameId::Halo3, GameId::Halo3Odst] {
+            assert_eq!(kind(always, ObjectType::Biped, false, Life::PlacedDead, game), ShadowKind::None, "{game:?}");
+            assert_ne!(kind(always, ObjectType::Vehicle, false, Life::PlacedDead, game), ShadowKind::None, "{game:?}");
+        }
+        assert_ne!(kind(always, ObjectType::Biped, false, Life::PlacedDead, GameId::HaloReach), ShadowKind::None);
+        assert_eq!(kind(always, ObjectType::Equipment, false, Life::Alive, GameId::Halo4), ShadowKind::None);
+        let blur = shadow(LightmapShadowMode::Blur);
+        assert_eq!(kind(blur, ObjectType::Giant, false, Life::Alive, GameId::Halo3), ShadowKind::Volume);
+        assert_eq!(kind(blur, ObjectType::Giant, false, Life::Alive, GameId::Halo4), ShadowKind::Lightmap);
+    }
 }

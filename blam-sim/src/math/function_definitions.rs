@@ -5,11 +5,14 @@ use std::sync::Arc;
 
 use blam_tags::{TagFunction, TagStruct};
 
-/// `Input Variable`, `Range Variable` and `Mapping` under one field.
+use crate::objects::object_functions::names::FunctionName;
+
+/// `Input Variable`, `Range Variable` and `Mapping` under one field. An empty
+/// name is [`FunctionName::NONE`].
 #[derive(Debug, Clone)]
 pub struct NamedFunction {
-    pub input: String,
-    pub range: String,
+    pub input: FunctionName,
+    pub range: FunctionName,
     pub function: Arc<TagFunction>,
 }
 
@@ -18,8 +21,8 @@ impl NamedFunction {
     pub fn read(root: TagStruct<'_>, name: &str) -> Option<Self> {
         let holder = root.descend(name)?;
         Some(Self {
-            input: holder.read_string_id("Input Variable").unwrap_or_default(),
-            range: holder.read_string_id("Range Variable").unwrap_or_default(),
+            input: FunctionName::of(holder.string_id("Input Variable")),
+            range: FunctionName::of(holder.string_id("Range Variable")),
             function: Arc::new(tag_function_at(&holder, "Mapping")?),
         })
     }
@@ -60,7 +63,7 @@ fn laid_out_function(mapping: TagStruct<'_>) -> Option<TagFunction> {
     // stop short of the last two slots.
     let mut bytes = mapping.raw().to_vec();
     bytes.resize(blam_tags::tag_function::h2::HEADER_SIZE, 0);
-    for value in crate::tag_files::tag_fields::elements(mapping, "Values") {
+    for value in mapping.elements("Values") {
         bytes.extend(value.read_real("Value")?.to_le_bytes());
     }
     blam_tags::TagFunction::parse_encoded(blam_tags::FunctionEncoding::H2, &bytes).ok()

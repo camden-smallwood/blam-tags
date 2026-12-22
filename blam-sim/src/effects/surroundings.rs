@@ -1,0 +1,457 @@
+//! What a simulation touches: the surfaces, water, wind, light and roofs
+//! around a point, in world space.
+//!
+//! Particles, trails, leaves, cloth, antennas, projectiles and flags ask one
+//! [`Surroundings`] and know nothing of levels. A level answers with
+//! [`LevelSurroundings`], which knows which of these questions each game asks of
+//! what; an object opened alone stands on a [`GridSurroundings`].
+
+use std::sync::{Arc, LazyLock, OnceLock};
+
+use blam_tags::game::GameId;
+use blam_tags::math::real_math::{Aabb, length};
+use blam_tags::math::{RealPoint3d, RealVector3d};
+
+use crate::objects::light_locations::{LightListing, LightSearch};
+use crate::objects::object_placement::{ObjectIndex, ObjectKinds};
+use crate::objects::object_states::ObjectLight;
+use crate::physics::collision_bsp::CollisionTestFlags;
+use crate::physics::collisions::{LevelCollision, LevelHit, ObjectColliders, ObjectHit, level_unobstructed_point};
+use crate::physics::havok_environment_halo4::LAYER_PARTICLE;
+use crate::physics::point_physics::Medium;
+use crate::physics::water_physics::WaterVolumes;
+use crate::render::render_objects_static_lighting::studio_light;
+use crate::scenario::scenario_constants::BspIndex;
+use crate::scenario::scenario_zone_state::Level;
+use crate::sky_atm::weather_shelter::WeatherShelter;
+use crate::structures::structure_bsp_constants::ClusterReference;
+use crate::tag_files::Tags;
+
+/// The world around a point, world space, for everything that is simulated. Implemented by [`LevelSurroundings`] (level, all games) and
+/// [`GridSurroundings`] (object preview: a floor at the lower of 0 and the model's lowest point). No `None` anywhere: a preview has air, no wind.
+pub trait Surroundings: Send + Sync + std::fmt::Debug {
+    /// The nearest thing of `test` on the way from `from` over `step`.
+    fn first_hit(&self, from: [f32; 3], step: [f32; 3], test: &SurfaceTest) -> Option<SurfaceHit>;
+    /// Move the center of a sphere clear of nearby level geometry.
+    fn unobstructed_point(&self, point: [f32; 3], _radius: f32) -> [f32; 3] {
+        point
+    }
+    /// What a point moves in at `at`: what its drag and buoyancy go by, and
+    /// what kills it that dies in air or in water.
+    fn medium(&self, at: [f32; 3]) -> Medium;
+    /// The flow of the water at `at`, zero outside one and where water stands. Who moves a point adds
+    /// [`Self::wind`] to it: Halo CE's water has no flow of its own, the wind moves a point there too.
+    fn current(&self, at: [f32; 3]) -> [f32; 3];
+    /// The game's wind at `at`: LEVEL's `LevelWind::at(cluster, point, time, use_)` in every game. Its state and its variance table are LEVEL's.
+    fn wind(&self, at: [f32; 3], time: f64, use_: WindUse) -> [f32; 3];
+    fn cluster(&self, at: [f32; 3]) -> Option<ClusterReference>;
+    /// Light a particle is made with (Halo CE diffuse and ambient; Halo 2 lightmap; later an air probe).
+    fn light(&self, at: [f32; 3]) -> SurroundingLight;
+    /// Roof between `at` and the sky along the weather direction.
+    fn sheltered(&self, at: [f32; 3]) -> bool;
+    /// Where a light is listed: its cluster by the game's rule and every cluster its bounds reach from there. `None`: nowhere (never drawn), and in a preview, which has no clusters.
+    fn light_listing(&self, search: &LightSearch) -> Option<LightListing>;
+    /// Whether `at` is under water: what a part that is only made in air, or
+    /// only in water, asks. [`Self::medium`]'s answer but in Halo CE, whose
+    /// water slows a point only where a weather palette entry gives it a
+    /// current (0x8719D0 against 0x5E65B0).
+    fn underwater(&self, at: [f32; 3]) -> bool {
+        self.medium(at) == Medium::Water
+    }
+}
+
+/// Flags 3 and 4 of Halo CE's `point physics`; both false elsewhere.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WindUse {
+    /// Without the wind's local variation.
+    pub simple: bool,
+    /// Slowed by the wind's damping.
+    pub damped: bool,
+}
+
+/// What a cast meets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceTest {
+    /// The BSPs and their instanced geometry.
+    pub structure: bool,
+    /// The surface of water.
+    pub media: bool,
+    pub objects: ObjectKinds,
+    /// The Havok layer the ray belongs to, where the game casts through Havok
+    /// (Halo 4 and Halo 2 Anniversary: a swarm's 27). `None`: a particle's.
+    pub layer: Option<u8>,
+    /// The object the ray passes through: whose effect it is.
+    pub ignore: Option<ObjectIndex>,
+    /// Surfaces count from behind, too.
+    pub two_sided: bool,
+}
+
+/// What a simulation meets, whatever it is made of; `From<&LevelHit>` and `From<&ObjectHit>` fill it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceHit {
+    pub point: [f32; 3],
+    /// Unit, in the world.
+    pub normal: [f32; 3],
+    /// How far from the start. A `From` cannot know how long the cast was and
+    /// gives the fraction of it; [`Surroundings::first_hit`] gives world units.
+    pub distance: f32,
+    pub bsp: Option<BspIndex>,
+    pub instance: Option<u16>,
+    pub object: Option<ObjectIndex>,
+    /// The surface in the BSP's collision, or in the instance's definition's;
+    /// -1 where there is none.
+    pub surface: i32,
+    /// Halo 4 and Halo 2 Anniversary: the triangle of the Havok shape.
+    pub triangle: Option<u32>,
+    pub weights: [f32; 3],
+    /// The surface's index among the BSP's collision materials.
+    pub material: Option<u16>,
+    /// The surface of water.
+    pub media: bool,
+}
+
+impl SurfaceHit {
+    /// A hit on nothing with a number: a floor, a water's surface.
+    fn plain(point: [f32; 3], normal: [f32; 3], distance: f32) -> Self {
+        Self {
+            point,
+            normal,
+            distance,
+            bsp: None,
+            instance: None,
+            object: None,
+            surface: -1,
+            triangle: None,
+            weights: [0.0; 3],
+            material: None,
+            media: false,
+        }
+    }
+}
+
+impl From<&LevelHit> for SurfaceHit {
+    fn from(hit: &LevelHit) -> Self {
+        let point = [hit.point.x, hit.point.y, hit.point.z];
+        let normal = [hit.normal.i, hit.normal.j, hit.normal.k];
+        Self {
+            bsp: Some(hit.bsp),
+            instance: hit.instance,
+            surface: i32::try_from(hit.surface).unwrap_or(-1),
+            triangle: hit.havok.as_ref().map(|havok| havok.triangle),
+            material: hit.havok.as_ref().map(|havok| havok.material),
+            ..Self::plain(point, normal, hit.t)
+        }
+    }
+}
+
+impl From<&ObjectHit> for SurfaceHit {
+    fn from(hit: &ObjectHit) -> Self {
+        Self { object: Some(hit.object), ..Self::plain(hit.point, hit.normal, hit.t) }
+    }
+}
+
+/// The light at a point, for whatever is lit where it is made: Halo CE and 2
+/// read `diffuse` and `ambient`, the later games `probe`, the ten constants a
+/// particle's shader takes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurroundingLight {
+    pub diffuse: [f32; 3],
+    pub ambient: [f32; 3],
+    pub probe: [[f32; 4]; 10],
+}
+
+/// Light at a point in the open; implemented beside each game's object lighting.
+pub trait PointLightSampler: Send + Sync + std::fmt::Debug {
+    fn at(&self, point: [f32; 3]) -> SurroundingLight;
+}
+
+/// How a game casts a particle's ray through a level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CastRules {
+    /// Bits of [`CollisionTestFlags`].
+    flags: u32,
+    /// Water is a plane of the cluster's fog and one cast with the structure:
+    /// the nearest counts. Else it is asked where no structure was met.
+    fog_water: bool,
+}
+
+impl CastRules {
+    fn of(game: Option<GameId>) -> Self {
+        match game {
+            // Halo CE `point_physics_update` (0x5A59D0): `0x21`, front faces and
+            // structure; invisible surfaces are met. Halo 2's collider
+            // (0x53DF20) hands 0x503440 the same.
+            Some(GameId::HaloCe | GameId::Halo2) => Self { flags: CollisionTestFlags::FRONT_FACING, fog_water: true },
+            // `0x4809` (`collision_test_flags_build`): front faces, invisible
+            // surfaces skipped; `water_physics_test_vector` after it.
+            Some(GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp | GameId::CampaignEvolved | GameId::Halo5) | None => {
+                Self { flags: CollisionTestFlags::FRONT_FACING | CollisionTestFlags::IGNORE_INVISIBLE, fog_water: false }
+            }
+        }
+    }
+}
+
+/// A level's surroundings. Everything is shared: a clone is a few counts.
+#[derive(Clone)]
+pub struct LevelSurroundings {
+    level: Arc<Level>,
+    casts: CastRules,
+    collision: Arc<LevelCollision>,
+    water: Arc<WaterVolumes>,
+    objects: Arc<dyn ObjectColliders>,
+    light: Arc<dyn PointLightSampler>,
+    /// Built by whoever asks first: most levels have no weather, and in most of
+    /// the others nobody asks on the CPU.
+    shelter: Arc<OnceLock<WeatherShelter>>,
+}
+
+impl std::fmt::Debug for LevelSurroundings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("LevelSurroundings").field("scenario", &self.level.scenario.path).field("casts", &self.casts).finish_non_exhaustive()
+    }
+}
+
+/// Cells a side of the map of roofs at most, and at least; between them a cell
+/// is one world unit.
+const SHELTER_CELLS: (f32, f32) = (32.0, 512.0);
+
+impl LevelSurroundings {
+    /// `light`: the game's sampler, `ObjectLighter::points`. The BSPs are those of the level's zone set.
+    pub fn new(level: &Level, collision: Arc<LevelCollision>, water: Arc<WaterVolumes>, objects: Arc<dyn ObjectColliders>, light: Arc<dyn PointLightSampler>, tags: &Tags) -> Self {
+        Self { level: Arc::new(level.clone()), casts: CastRules::of(tags.game()), collision, water, objects, light, shelter: Arc::default() }
+    }
+
+    /// The same level with its objects somewhere else, after an edit.
+    pub fn with_objects(&self, objects: Arc<dyn ObjectColliders>) -> Self {
+        Self { objects, ..self.clone() }
+    }
+
+    /// Structure and water, whichever the game lets count. `distance` is the
+    /// fraction of the step.
+    fn level_hit(&self, from: [f32; 3], step: [f32; 3], test: &SurfaceTest) -> Option<SurfaceHit> {
+        let solid = if test.structure { self.structure_hit(from, step, test) } else { None };
+        if !test.media {
+            return solid;
+        }
+        if self.casts.fog_water {
+            return match (solid, self.fog_water_hit(from, step)) {
+                (Some(solid), Some(water)) => Some(if water.distance < solid.distance { water } else { solid }),
+                (solid, water) => solid.or(water),
+            };
+        }
+        solid.or_else(|| {
+            let hit = self.water.test_vector(from, step)?;
+            Some(SurfaceHit { media: true, ..SurfaceHit::plain(hit.point, hit.normal, hit.t) })
+        })
+    }
+
+    fn structure_hit(&self, from: [f32; 3], step: [f32; 3], test: &SurfaceTest) -> Option<SurfaceHit> {
+        let back = if test.two_sided { CollisionTestFlags::BACK_FACING } else { 0 };
+        // Only where the level's collision is Havok's does a ray have a layer.
+        let layer = self.collision.havok_filter.is_some().then(|| test.layer.unwrap_or(LAYER_PARTICLE));
+        let hit = self.collision.test_vector_layer(
+            self.level.active,
+            RealPoint3d { x: from[0], y: from[1], z: from[2] },
+            RealVector3d { i: step[0], j: step[1], k: step[2] },
+            CollisionTestFlags::new(self.casts.flags | back),
+            layer,
+        )?;
+        let found = SurfaceHit::from(&hit);
+        Some(SurfaceHit { material: found.material.or_else(|| self.material_of(&hit)), ..found })
+    }
+
+    /// The collision material of a surface of the structure or of an instance.
+    fn material_of(&self, hit: &LevelHit) -> Option<u16> {
+        let bsp = self.collision.bsp(hit.bsp)?;
+        let surface = hit.surface as usize;
+        let material = match hit.instance {
+            None => bsp.structure.surfaces.get(surface)?.material,
+            Some(instance) => {
+                let instances = &bsp.instances.instances;
+                let at = instances.binary_search_by_key(&instance, |instance| instance.instance).ok()?;
+                let definition = bsp.instances.definitions.get(usize::from(instances[at].definition))?.as_ref()?;
+                definition.surfaces.get(surface)?.material
+            }
+        };
+        u16::try_from(material).ok()
+    }
+
+    /// The water planes of the clusters the two ends of the step are in
+    /// (Halo 2 0x503440: those of the clusters the ray passes).
+    fn fog_water_hit(&self, from: [f32; 3], step: [f32; 3]) -> Option<SurfaceHit> {
+        let start = self.cluster(from);
+        let end = self.cluster(std::array::from_fn(|axis| from[axis] + step[axis])).filter(|&end| Some(end) != start);
+        let mut nearest: Option<(f32, [f32; 3])> = None;
+        for cluster in [start, end].into_iter().flatten() {
+            if let Some((t, normal)) = self.level.media.first_hit(cluster, from, step)
+                && nearest.is_none_or(|(best, _)| t < best)
+            {
+                nearest = Some((t, normal));
+            }
+        }
+        let (t, normal) = nearest?;
+        let point = std::array::from_fn(|axis| from[axis] + step[axis] * t);
+        Some(SurfaceHit { media: true, ..SurfaceHit::plain(point, normal, t) })
+    }
+
+    fn shelter(&self) -> &WeatherShelter {
+        self.shelter.get_or_init(|| {
+            let bounds = self.level.bsps.iter().fold(Aabb::EMPTY, |all, bsp| {
+                let [min, max] = bsp.structure.world_bounds;
+                all.union(Aabb { min, max })
+            });
+            let longest = (bounds.max[0] - bounds.min[0]).max(bounds.max[1] - bounds.min[1]);
+            let cells = longest.ceil().clamp(SHELTER_CELLS.0, SHELTER_CELLS.1);
+            WeatherShelter::build(&self.collision, bounds, cells as u32)
+        })
+    }
+}
+
+/// The nearer of what a cast met in the level and among the objects; the level
+/// at the same distance (`collision_test_vector` keeps the smallest fraction,
+/// the level is asked first).
+fn nearer(level: Option<SurfaceHit>, object: Option<SurfaceHit>) -> Option<SurfaceHit> {
+    match (level, object) {
+        (Some(level), Some(object)) => Some(if level.distance <= object.distance { level } else { object }),
+        (level, object) => level.or(object),
+    }
+}
+
+impl Surroundings for LevelSurroundings {
+    fn first_hit(&self, from: [f32; 3], step: [f32; 3], test: &SurfaceTest) -> Option<SurfaceHit> {
+        let level = if test.structure || test.media { self.level_hit(from, step, test) } else { None };
+        let object = if test.objects.is_empty() { None } else { self.objects.test_vector_ignoring(from, step, test.objects, test.ignore) };
+        let hit = nearer(level, object.as_ref().map(SurfaceHit::from))?;
+        Some(SurfaceHit { distance: hit.distance * length(step), ..hit })
+    }
+
+    fn unobstructed_point(&self, point: [f32; 3], radius: f32) -> [f32; 3] {
+        level_unobstructed_point(&self.collision, self.level.active, point, radius).0
+    }
+
+    fn medium(&self, at: [f32; 3]) -> Medium {
+        let wet = if self.casts.fog_water { self.level.media.water_current(self.cluster(at), at) } else { self.water.test_point(at).is_some() };
+        if wet { Medium::Water } else { Medium::Air }
+    }
+
+    fn current(&self, at: [f32; 3]) -> [f32; 3] {
+        // Fog that is water has no flow of its own.
+        if self.casts.fog_water {
+            return [0.0; 3];
+        }
+        self.water.test_point(at).and_then(|volume| self.water.instances.get(volume)).map_or([0.0; 3], |volume| volume.velocity)
+    }
+
+    fn wind(&self, at: [f32; 3], time: f64, use_: WindUse) -> [f32; 3] {
+        self.level.wind.at(self.cluster(at), at, time, use_)
+    }
+
+    fn cluster(&self, at: [f32; 3]) -> Option<ClusterReference> {
+        self.level.cluster_at(at)
+    }
+
+    fn light(&self, at: [f32; 3]) -> SurroundingLight {
+        self.light.at(at)
+    }
+
+    fn sheltered(&self, at: [f32; 3]) -> bool {
+        self.shelter().covered(at)
+    }
+
+    fn light_listing(&self, search: &LightSearch) -> Option<LightListing> {
+        LightListing::of_level(&self.level, search)
+    }
+
+    fn underwater(&self, at: [f32; 3]) -> bool {
+        if self.casts.fog_water { self.level.media.in_water(self.cluster(at), at) } else { self.water.test_point(at).is_some() }
+    }
+}
+
+/// Object preview: a floor, air, no wind, no clusters, the games' default light.
+#[derive(Debug, Clone, Default)]
+pub struct GridSurroundings {
+    /// The height of the floor.
+    pub floor: f32,
+}
+
+/// What Halo CE and 2 light a particle with where no level gives a light.
+const PREVIEW_LIGHT: [f32; 3] = [0.5; 3];
+
+/// `c_geometry_sampler`'s default sample, as the constants of the games from
+/// Halo 3 on. The later ones, whose particles read their probe otherwise, take
+/// their own default for it.
+static PREVIEW_PROBE: LazyLock<[[f32; 4]; 10]> = LazyLock::new(|| match studio_light(GameId::Halo3, 0.0) {
+    ObjectLight::Halo3(light) => light.constants,
+    ObjectLight::None | ObjectLight::Halo1(_) | ObjectLight::Halo2(_) | ObjectLight::Reach(_) | ObjectLight::Halo4(_) => [[0.0; 4]; 10],
+});
+
+impl Surroundings for GridSurroundings {
+    /// The floor is structure, met from above. What already is below it and
+    /// falls on stays where it is.
+    fn first_hit(&self, from: [f32; 3], step: [f32; 3], test: &SurfaceTest) -> Option<SurfaceHit> {
+        if !test.structure || step[2] >= 0.0 || from[2] + step[2] >= self.floor {
+            return None;
+        }
+        let t = ((self.floor - from[2]) / step[2]).clamp(0.0, 1.0);
+        let point = std::array::from_fn(|axis| from[axis] + step[axis] * t);
+        Some(SurfaceHit::plain(point, [0.0, 0.0, 1.0], t * length(step)))
+    }
+
+    fn medium(&self, _: [f32; 3]) -> Medium {
+        Medium::Air
+    }
+
+    fn current(&self, _: [f32; 3]) -> [f32; 3] {
+        [0.0; 3]
+    }
+
+    fn wind(&self, _: [f32; 3], _: f64, _: WindUse) -> [f32; 3] {
+        [0.0; 3]
+    }
+
+    fn cluster(&self, _: [f32; 3]) -> Option<ClusterReference> {
+        None
+    }
+
+    fn light(&self, _: [f32; 3]) -> SurroundingLight {
+        SurroundingLight { diffuse: PREVIEW_LIGHT, ambient: PREVIEW_LIGHT, probe: *PREVIEW_PROBE }
+    }
+
+    fn sheltered(&self, _: [f32; 3]) -> bool {
+        false
+    }
+
+    fn light_listing(&self, _: &LightSearch) -> Option<LightListing> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STRUCTURE: SurfaceTest = SurfaceTest { structure: true, media: false, objects: ObjectKinds::NONE, layer: None, ignore: None, two_sided: false };
+
+    #[test]
+    fn a_previews_floor_is_met_from_above_alone() {
+        let grid = GridSurroundings { floor: -1.0 };
+        let hit = grid.first_hit([1.0, 0.0, 1.0], [0.0, 0.0, -4.0], &STRUCTURE);
+        assert_eq!(hit.map(|hit| (hit.point, hit.normal, hit.distance)), Some(([1.0, 0.0, -1.0], [0.0, 0.0, 1.0], 2.0)));
+        assert_eq!(grid.first_hit([0.0, 0.0, 1.0], [0.0, 0.0, -1.5], &STRUCTURE), None, "short of it");
+        assert_eq!(grid.first_hit([0.0, 0.0, -2.0], [0.0, 0.0, 4.0], &STRUCTURE), None, "from below");
+        assert_eq!(grid.first_hit([0.0, 0.0, 1.0], [0.0, 0.0, -4.0], &SurfaceTest { structure: false, ..STRUCTURE }), None);
+        let below = grid.first_hit([0.0, 0.0, -2.0], [0.0, 0.0, -1.0], &STRUCTURE);
+        assert_eq!(below.map(|hit| hit.point), Some([0.0, 0.0, -2.0]));
+    }
+
+    /// The nearer hit counts, the level's at the same distance.
+    #[test]
+    fn the_level_wins_a_tie_with_an_object() {
+        let at = |distance: f32, object: Option<u32>| SurfaceHit { object: object.map(ObjectIndex), ..SurfaceHit::plain([0.0; 3], [0.0, 0.0, 1.0], distance) };
+        let object_of = |hit: Option<SurfaceHit>| hit.map(|hit| hit.object);
+        assert_eq!(object_of(nearer(Some(at(0.5, None)), Some(at(0.5, Some(3))))), Some(None));
+        assert_eq!(object_of(nearer(Some(at(0.5, None)), Some(at(0.4, Some(3))))), Some(Some(ObjectIndex(3))));
+        assert_eq!(object_of(nearer(None, Some(at(0.9, Some(3))))), Some(Some(ObjectIndex(3))));
+        assert_eq!(nearer(None, None), None);
+    }
+}

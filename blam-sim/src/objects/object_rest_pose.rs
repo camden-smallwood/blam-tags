@@ -1,310 +1,669 @@
-//! The pose a placed object rests in: the node orientations Sapien stored
-//! with its placement, where the game keeps them
-//! (`object_load_scenario_placement_matrices`, Ares `objects.cpp:8130`), and
-//! the action a placed-dead biped without one freezes in. Halo 2's rest
-//! poses are [`object_rest_pose_halo2`](super::object_rest_pose_halo2).
+//! What a placed object plays without being told: its idle, a device's
+//! position and power, a parked vehicle's hatch and suspension, a corpse's
+//! frozen clip, and the pose Sapien stored with a placement.
+//!
+//! # The base
+//!
+//! - **Every object with a graph** is given the goal `combat:unarmed:any:idle`
+//!   with every name falling back to `any` (Halo 2 `0x9CE8B0` → `0x7487A0`,
+//!   Halo 3 `0x14094F080` → `0x1404BF830`, Reach `0x141084BD0` →
+//!   `0x140577DF0`, Halo 4 `0x141213410` → `0x1405EBA60`, H2A `0x1411CF980` →
+//!   `0x1405EC5E0`). Scenery also starts the clip called `idle`, which wins
+//!   (Halo 2 `0xA3E7D0`, Halo 3 `0x1409B32E0`, Reach `0x141132060`, Halo 4
+//!   `0x1412E1EE0`). A crate's clip is never stepped. In Halo CE only units,
+//!   scenery and devices play anything: scenery its first animation chain
+//!   (`0x65E350`), units the first animation of `stand` (`0x547940`,
+//!   `0x54CAB0`).
+//! - **Vehicles** by
+//!   [`VehicleRestRule`](crate::objects::object_rules::VehicleRestRule): Halo
+//!   2, 3 and ODST jump to the end of `opening`, or of `closing` when placed
+//!   closed (Halo 2 `0xA3A7C0` with `0x747AB0`, `0xA3AA10`; Halo 3
+//!   `0x14099E2C0` with `0x1404BFD90`; ODST `0x140AAC290`, `0x140A3DF10`);
+//!   from Reach on they sleep on the first frame of `idle` (`0x1410F7B90`,
+//!   `0x14108E9B0`; Halo 4 `0x14124E200`; H2A `0x14123EA50`).
+//! - **The dead** keep the pose stored with them. Without one, a biped of Halo
+//!   3 on dies before its first tick, on the first frame of its idle (Reach
+//!   `0x1410BC270`, Halo 4 `0x1411D4000`); Halo CE and Halo 2 stand their
+//!   death clip four frames before its end (Halo CE `0x5477C0`, `0x54F320`;
+//!   Halo 2 X `0x7DE20`, not read in MCC).
+//! - **Devices** play the position clip at their position and the power clip
+//!   over it (Halo CE `0x63CC40`, Halo 2 `0xA57490`, Reach `0x1411428E0`).
+//!
+//! # The overlays
+//!
+//! Halo 2, 3 and ODST lay the graph's `object overlays` over any object;
+//! from Reach on the overlay group of the base clip names function overlays.
+//! Vehicles add their suspension, and Halo 2's a few of their own
+//! ([`object_rest_pose_halo2`](super::object_rest_pose_halo2)).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use blam_tags::TagStruct;
+use blam_tags::animation::AnimationType;
+use blam_tags::animation::graph::{AnimationId, GraphMode, ModelAnimationGraph};
+use blam_tags::game::GameId;
+use blam_tags::math::matrix_math::Matrix4;
+use blam_tags::math::{RealPoint3d, RealQuaternion, RealVector3d};
 
-use crate::geometry::geometry_sampling::object_struct;
-use crate::models::render_model_markers::{RenderModelPreviewNode, skin_rows};
-use crate::objects::object_definitions::{Halo3ObjectDefinition, Halo3ObjectModel, elements, tag_ref};
-use crate::objects::object_placement::{LevelObject, ObjectType};
-use crate::scenario::scenario::ScenarioModel;
-use crate::tag_files::BackendTags;
-use blam_tags_definitions::runtime::TagReference;
+use crate::animations::clip_poses::ObjectClips;
+use crate::animations::model_animations::{AnimationGraphChain, ClipRef};
+use crate::devices::devices::GearRates;
+use crate::game::game_rules::GameRules;
+use crate::items::weapons::WeaponDefinition;
+use crate::math::random_math::Random;
+use crate::models::render_model_markers::RenderModelPreviewNode;
+use crate::objects::object_definitions::{ObjectDefinition, ObjectModel, ObjectRole};
+use crate::objects::object_functions::names::FunctionName;
+use crate::objects::object_placement::{LevelObject, ObjectOrigin, ObjectType};
+use crate::objects::object_rest_pose_halo2 as halo2;
+use crate::objects::object_rules::VehicleRestRule;
+use crate::objects::placed_state::{Life, Opening, PlacedState};
+use crate::scenario::scenario::{ScenarioModel, StoredPose};
+use crate::tag_files::Tags;
 
-/// A placement's `object data/node orientations` element: the pose Sapien
-/// stored for it (`store orientations`), as `object_load_scenario_placement_
-/// matrices` decodes it (Ares `objects.cpp:8130`, G `0x1807E6E10`).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct StoredNodeOrientations {
-    pub node_count: usize,
-    /// Per node: its stored parent-local rotation (`i, j, k, w`, each
-    /// `number / 32767`), when its bit is set.
-    pub rotations: Vec<Option<blam_tags::math::RealQuaternion>>,
-    /// Per node: its stored parent-local translation (each `number · 15 /
-    /// 32767`), when its bit (`node_count` on) is set.
-    pub translations: Vec<Option<blam_tags::math::RealVector3d>>,
+pub use crate::objects::object_rest_pose_halo2::rest_suspension;
+
+/// The mode of a unit nobody drives.
+const COMBAT: &str = "combat";
+/// The class of a unit that holds nothing.
+const UNARMED: &str = "unarmed";
+/// What every name of a graph's search falls back to.
+const ANY: &str = "any";
+
+/// What a placed object plays without being told: idle, device position,
+/// gear, suspension, stored pose. One entry per definition, shared.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestAnimation {
+    pub base: RestBase,
+    /// Over the base in this order, each at its place.
+    pub overlays: Vec<RestOverlay>,
 }
 
-impl StoredNodeOrientations {
-    /// The game's walk: node by node, a set rotation bit takes the next
-    /// four numbers, then a set translation bit the next three (bits
-    /// low-first in each byte, the rotation bits first). `None` when the
-    /// count is 0 or the bits or numbers run short.
-    pub fn decode(node_count: usize, bits: &[u8], numbers: &[i16]) -> Option<Self> {
-        use blam_tags::math::{RealQuaternion, RealVector3d};
-        if node_count == 0 {
-            return None;
+#[derive(Debug, Clone, PartialEq)]
+pub enum RestBase {
+    /// The model's default pose.
+    Default,
+    /// The pose stored with the placement
+    /// ([`LevelObject::pose`]). [`rest_animation`] knows no placement and
+    /// never gives it: whoever holds the object takes it where there is one.
+    Stored,
+    /// Runs from its first frame, all copies together. The clip heads its
+    /// chain of variations; whoever plays it rolls along
+    /// `GraphClip::{next, weight}`.
+    Idle(ClipRef),
+    /// One frame that stays.
+    Held { clip: ClipRef, frame: HeldFrame },
+    /// The position clip at the device's position, then the power clip over
+    /// it at its power.
+    Device { position: Option<ClipRef>, power: Option<ClipRef>, gear: Option<GearRates> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldFrame {
+    First,
+    Last,
+    /// This many frames before the clip's frame count, not before its first:
+    /// a dead unit of Halo CE and Halo 2.
+    FromEnd(u16),
+}
+
+impl HeldFrame {
+    /// The frame it is in a clip of `frames` frames.
+    pub fn of(self, frames: u16) -> u16 {
+        match self {
+            Self::First => 0,
+            Self::Last => frames.saturating_sub(1),
+            Self::FromEnd(count) => frames.saturating_sub(count.max(1)),
         }
-        let bit = |index: usize| bits.get(index >> 3).map(|byte| byte & (1 << (index & 7)) != 0);
-        let (mut rotations, mut translations) = (Vec::with_capacity(node_count), Vec::with_capacity(node_count));
-        let mut next = 0;
-        let mut take = |count: usize| -> Option<Vec<f32>> {
-            let slice = numbers.get(next..next + count)?;
-            next += count;
-            Some(slice.iter().map(|&n| f32::from(n) / f32::from(i16::MAX)).collect())
-        };
-        for node in 0..node_count {
-            rotations.push(if bit(node)? {
-                let q = take(4)?;
-                Some(RealQuaternion { i: q[0], j: q[1], k: q[2], w: q[3] })
-            } else {
-                None
-            });
-            translations.push(if bit(node + node_count)? {
-                let t = take(3)?;
-                Some(RealVector3d { i: t[0] * 15.0, j: t[1] * 15.0, k: t[2] * 15.0 })
-            } else {
-                None
-            });
+    }
+}
+
+/// Laid additively: rotation = pose x delta, translation = pose + delta,
+/// scale = pose x delta, each delta by the weight, cut to 0..1; 0.0001 or
+/// less: skipped (Reach `0x14056FEE0`, Halo 4 `0x1405E3CA0`). A name the
+/// object does not have is 0, so the weight is 0 too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestOverlay {
+    pub clip: ClipRef,
+    pub drive: OverlayDrive,
+    /// `blend weight object function`; `NONE`: 1.
+    pub weight: FunctionName,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OverlayDrive {
+    /// A fixed ratio of the clip: a wheel on the ground. [`rest_animation`]
+    /// gives it hanging free, at 0; [`rest_suspension`] has the ratio of an
+    /// object that stands somewhere.
+    Fixed(f32),
+    /// `frame ratio object function` and `object overlays` by frame:
+    /// `clamp(value x (frames - 1), 0, frames - 0.0001)`, blended.
+    /// `strict_looping`: a value above `(frames - 1) / frames` loses that much
+    /// first, so the last and the first frame are never blended. An unknown
+    /// name is 0: the first frame.
+    Ratio { function: FunctionName, strict_looping: bool },
+    /// `playback speed object function`: runs on by `max(value, 0.0001)` clip
+    /// seconds a second and loops. With neither name in the tag the function
+    /// is `FunctionName::NONE`, which is 1: speed 1. Stands at frame 0 on a
+    /// vehicle that sleeps.
+    Speed { function: FunctionName, strict_looping: bool },
+}
+
+/// What an object of `definition` plays at rest, with nothing in its hands.
+/// `chain`: its animation graphs.
+pub fn rest_animation(definition: &ObjectDefinition, chain: Option<&AnimationGraphChain>, placed: PlacedState) -> RestAnimation {
+    armed_rest_animation(definition, chain, placed, None)
+}
+
+/// [`rest_animation`] of a unit that holds `held`: its idle is that of the
+/// weapon's class and label (`unit_animation_update`, Halo 2 S `0xA2E070`).
+pub fn armed_rest_animation(
+    definition: &ObjectDefinition,
+    chain: Option<&AnimationGraphChain>,
+    placed: PlacedState,
+    held: Option<&WeaponDefinition>,
+) -> RestAnimation {
+    let Some(chain) = chain else {
+        return RestAnimation { base: RestBase::Default, overlays: Vec::new() };
+    };
+    let base = rest_base(definition, chain, placed, held);
+    let overlays = rest_overlays(definition, chain, &base);
+    RestAnimation { base, overlays }
+}
+
+fn rest_base(definition: &ObjectDefinition, chain: &AnimationGraphChain, placed: PlacedState, held: Option<&WeaponDefinition>) -> RestBase {
+    let dead = placed.life == Life::PlacedDead;
+    match definition.kind {
+        ObjectType::Biped if dead => dead_biped(definition, chain),
+        ObjectType::Biped => armed_idle(definition, chain, held).map_or(RestBase::Default, RestBase::Idle),
+        ObjectType::Vehicle => {
+            let death = if dead { death_clip(definition.game, chain) } else { None };
+            death.unwrap_or_else(|| vehicle(definition, chain, placed.opening, held))
         }
-        Some(Self { node_count, rotations, translations })
-    }
-
-    /// The element's first `node orientations` entry (the game reads
-    /// element 0 only).
-    pub fn read(object_data: &TagStruct<'_>) -> Option<Self> {
-        let entry = object_data.field("node orientations")?.as_block()?.element(0)?;
-        let node_count = usize::try_from(entry.read_int_any("node count")?).ok()?;
-        let bits: Vec<u8> = elements(&entry, "bit vector").iter().map(|e| e.read_int_any("data").unwrap_or(0) as u8).collect();
-        let numbers: Vec<i16> = elements(&entry, "orientations").iter().map(|e| e.read_int_any("number").unwrap_or(0) as i16).collect();
-        Self::decode(node_count, &bits, &numbers)
+        ObjectType::Scenery => idle(chain, definition.kind).map_or(RestBase::Default, RestBase::Idle),
+        ObjectType::Giant | ObjectType::Creature | ObjectType::Equipment => {
+            let clip = if definition.game == GameId::HaloCe { None } else { idle(chain, definition.kind) };
+            clip.map_or(RestBase::Default, RestBase::Idle)
+        }
+        ObjectType::Machine
+        | ObjectType::Control
+        | ObjectType::Terminal
+        | ObjectType::LightFixture
+        | ObjectType::ArgDevice
+        | ObjectType::Dispenser => device(definition, chain),
+        ObjectType::Crate
+        | ObjectType::Weapon
+        | ObjectType::SoundScenery
+        | ObjectType::EffectScenery
+        | ObjectType::Spawner
+        | ObjectType::Garbage
+        | ObjectType::Projectile
+        | ObjectType::Placeholder => {
+            let clip = if definition.game == GameId::HaloCe { None } else { idle(chain, definition.kind) };
+            clip.map_or(RestBase::Default, |clip| RestBase::Held { clip, frame: HeldFrame::First })
+        }
     }
 }
 
-/// The skinning rows (object space, three a node) of `nodes` posed by
-/// `stored`: each node's stored rotation and translation, else its default
-/// (`node->default_rotation`, `default_translation`), at scale 1, chained
-/// to its parent (`matrix4x3_apply_orientation`; the root's onto the
-/// object's world matrix, which the draw's transform applies). `None` when
-/// the counts differ (the game loads nothing then).
-pub fn stored_pose_rows(nodes: &[RenderModelPreviewNode], stored: &StoredNodeOrientations) -> Option<Vec<[f32; 4]>> {
-    use blam_tags::math::{RealQuaternion, RealVector3d};
-    if stored.node_count != nodes.len() {
-        return None;
-    }
-    Some(skin_rows(nodes, |index, node| {
-        let [i, j, k, w] = node.bind_rotation;
-        let [x, y, z] = node.bind_translation;
-        let rotation = stored.rotations[index].unwrap_or(RealQuaternion { i, j, k, w });
-        let translation = stored.translations[index].unwrap_or(RealVector3d { i: x, j: y, k: z });
-        (rotation, translation, 1.0)
-    }))
+/// The generator whose next draw is 0, which picks the head of a chain of
+/// variations.
+const HEAD: Random = Random(0x25D6_0FE5);
+
+/// The head of the idle that an object of `kind` plays.
+fn idle(chain: &AnimationGraphChain, kind: ObjectType) -> Option<ClipRef> {
+    chain.idle(kind, &mut { HEAD })
 }
 
-/// Which placements keep the pose stored with them (`object_new` loads it
-/// for every unparented scenario object whose block holds one,
-/// `object_load_scenario_placement_matrices`, Ares `objects.cpp:8130`; what
-/// keeps it is whether anything recomputes the node matrices before the
-/// object is seen):
-///
-/// - a biped placed `dead` (`unit_place`, Ares `units.cpp:402`: it dies on
-///   creation, `created_dead`; `unit_die_submit` finishes its relaxation at
-///   once and `biped_relaxation_finish` freezes its node orientations). Its
-///   placement's full rotation stands: `biped_fix_transform` (Ares
-///   `bipeds.cpp:1740`) keeps a dead biped's up. A live unit's motor system
-///   animates it (`motor_system.cpp:559` sets it moving), so it keeps none;
-/// - a crate or weapon: nothing of theirs recomputes the matrices; only a
-///   move does (`object_move`, for an object `requires motion`), and
-///   physics then slams them from the rigid bodies made of this pose;
-/// - scenery, unless its idle animation plays: `scenery_animation_start_idle`
-///   starts the graph's `idle`, and `scenery_update` (Ares `scenery.cpp:238`)
-///   moves it every tick when that animation has more than one frame;
-/// - equipment without an animation graph (`equipment_update` moves an
-///   animating one, `equipment.cpp:270`).
-///
-/// No other type keeps one (none of the H3 and ODST levels stores one for
-/// another type but a live vehicle). `None`: keeps none; else the
-/// placements' scenario block and its resource block.
-///
-/// Reach and Halo 4 load the pose the same way (`reach_tag_test`
-/// `0x140D4A0E0`, `halo4_tag_test` `0x140E46FF0`; `object_new` skips its own
-/// node computation when it loaded one, Reach `0x140D4B280`, H4
-/// `0x140E48050`), and their dead bipeds freeze it (`biped_died` asks an
-/// immediate death whose relaxation finish freezes the orientations, Reach
-/// `0x140E797C0`, H4 `0x140FD8B40` → `0x140FA9E40`; `biped_fix_transform`
-/// keeps a dead biped's up). Crates and weapons keep it as in Halo 3.
-/// Scenery: Reach's `scenery_new` starts the graph's `idle` (found as
-/// [`idle_frame_count`] finds it) and its update moves it while that clip
-/// has more than one frame (`0x140E38DB0` → `0x140E38480`, `0x140E39A80`);
-/// Halo 4's scenery starts no idle and has no update (its type table,
-/// `0x1425D9950`), so it always keeps it. Equipment without a graph keeps it
-/// in every game ([`keeps_stored_pose_with_graph`]).
-pub fn stored_pose_block(game: blam_tags::game::GameId, kind: ObjectType, dead: bool) -> Option<(&'static str, &'static str)> {
-    use blam_tags::game::GameId;
-    if !matches!(game, GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp) {
-        return None;
+/// The idle of a unit that holds `held`. Halo CE's unit stands in its first
+/// animation whatever it holds.
+fn armed_idle(definition: &ObjectDefinition, chain: &AnimationGraphChain, held: Option<&WeaponDefinition>) -> Option<ClipRef> {
+    let armed = held.filter(|_| definition.game != GameId::HaloCe).and_then(|weapon| {
+        let class = if weapon.class.is_empty() { UNARMED } else { &weapon.class };
+        let label = if weapon.label.is_empty() { ANY } else { &weapon.label };
+        chain.find_action(COMBAT, class, label, "idle")
+    });
+    armed.or_else(|| idle(chain, definition.kind))
+}
+
+/// A biped placed dead without a stored pose.
+fn dead_biped(definition: &ObjectDefinition, chain: &AnimationGraphChain) -> RestBase {
+    match definition.game {
+        // Without a death clip it keeps the pose it lived in.
+        GameId::HaloCe => death_clip(definition.game, chain)
+            .or_else(|| idle(chain, definition.kind).map(RestBase::Idle))
+            .unwrap_or(RestBase::Default),
+        GameId::Halo2 => death_clip(definition.game, chain).unwrap_or(RestBase::Default),
+        GameId::Halo2Amp
+        | GameId::Halo3
+        | GameId::Halo3Odst
+        | GameId::HaloReach
+        | GameId::Halo4
+        | GameId::CampaignEvolved
+        | GameId::Halo5 => {
+            idle(chain, definition.kind).map_or(RestBase::Default, |clip| RestBase::Held { clip, frame: HeldFrame::First })
+        }
     }
-    Some(match kind {
-        ObjectType::Biped if dead => ("bipeds", "bipeds"),
-        ObjectType::Crate => ("crates", "crates"),
-        ObjectType::Weapon => ("weapons", "weapons"),
-        ObjectType::Scenery => ("scenery", "scenerys"),
-        ObjectType::Equipment => ("equipment", "equipments"),
-        _ => return None,
+}
+
+/// The names of Halo CE's clip for a death by a blow from behind that did not
+/// hit the head, the one `unit_place` asks for (`UNIT DAMAGE` slot 121 =
+/// region 0 + 11 x (direction 3 + 4 x severity 2)), then what the graphs put
+/// in that slot where they have no such clip.
+const HALO1_DEATHS: [&str; 4] = ["s-kill back gut", "s-kill front gut", "h-kill back gut", "h-kill front gut"];
+
+/// The clip a dead unit of Halo CE or Halo 2 lies in. Later games freeze it
+/// where it stood.
+fn death_clip(game: GameId, chain: &AnimationGraphChain) -> Option<RestBase> {
+    let clip = match game {
+        GameId::HaloCe => halo1_death(chain).or_else(|| HALO1_DEATHS.iter().find_map(|name| named(chain, name))),
+        GameId::Halo2 => chain.find_action(COMBAT, UNARMED, ANY, "landing_dead"),
+        GameId::Halo2Amp
+        | GameId::Halo3
+        | GameId::Halo3Odst
+        | GameId::HaloReach
+        | GameId::Halo4
+        | GameId::CampaignEvolved
+        | GameId::Halo5 => None,
+    }?;
+    Some(RestBase::Held { clip, frame: HeldFrame::FromEnd(4) })
+}
+
+fn halo1_death(chain: &AnimationGraphChain) -> Option<ClipRef> {
+    chain.graphs.iter().enumerate().find_map(|(graph, own)| {
+        let mode = own.modes.iter().find(|mode| mode.label == ANY)?;
+        let class = mode.weapon_classes.iter().find(|class| class.label == ANY)?;
+        let kind = class.weapon_types.iter().find(|kind| kind.label == ANY)?;
+        let set = kind.sets.iter().find(|set| set.label == ANY)?;
+        let hit = set.damage.iter().find(|hit| hit.label == "s-kill")?;
+        chain.resolve(graph, *hit.directions.get(3)?.first()?)
     })
 }
 
-/// Whether a scenery or equipment object of `game` keeps its stored pose
-/// ([`stored_pose_block`]); `graph`: none when its model has no animation
-/// graph, else whether that graph's `idle` plays ([`idle_frame_count`] above
-/// 1). Without a graph nothing animates it. Scenery: Halo 3, ODST and Reach
-/// start the idle and move it while that clip plays; Halo 4 starts none.
-/// Equipment with a graph: Halo 3's `equipment_update` moves an animating
-/// one; Reach's and Halo 4's are not traced, so it keeps none.
-pub fn keeps_stored_pose_with_graph(game: blam_tags::game::GameId, kind: ObjectType, graph: Option<bool>) -> bool {
-    use blam_tags::game::GameId;
-    match (game, kind, graph) {
-        (_, _, None) => true,
-        (GameId::Halo4 | GameId::Halo2Amp, ObjectType::Scenery, Some(_)) => true,
-        (GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach, ObjectType::Scenery, Some(idle_plays)) => !idle_plays,
-        _ => false,
+/// A parked vehicle, by its game's rule.
+fn vehicle(definition: &ObjectDefinition, chain: &AnimationGraphChain, opening: Opening, held: Option<&WeaponDefinition>) -> RestBase {
+    let rule = GameRules::of(Some(definition.game)).objects.vehicles;
+    if let Some(action) = parked_hatch(rule, opening)
+        && let Some(clip) = chain.find_action(COMBAT, UNARMED, ANY, action)
+    {
+        return RestBase::Held { clip, frame: HeldFrame::Last };
+    }
+    match armed_idle(definition, chain, held) {
+        Some(clip) if rule.idle_sleeps => RestBase::Held { clip, frame: HeldFrame::First },
+        Some(clip) => RestBase::Idle(clip),
+        None => RestBase::Default,
     }
 }
 
-/// The animation graph of `definition`'s model, if it has one.
-fn definition_animation_graph(p: &BackendTags, definition: &TagReference) -> Option<blam_tags::TagFile> {
-    let tag = p.read_reference(definition).ok()?;
-    let model = object_struct(tag.root(), 0).and_then(|object| tag_ref(&object, "model"))?;
-    let model = p.read_reference(&model).ok()?;
-    let graph = tag_ref(&model.root(), "animation")?;
-    p.read_reference(&graph).ok()
+fn parked_hatch(rule: VehicleRestRule, opening: Opening) -> Option<&'static str> {
+    let open = match opening {
+        Opening::AsDefined => rule.open_by_default,
+        Opening::Closed => false,
+        Opening::Opened => true,
+    };
+    if open { rule.opening_clip.then_some("opening") } else { rule.closing_clip.then_some("closing") }
 }
 
-/// The frame count of the `idle` animation `find_animation` finds from
-/// `graph`: the graph's own animations by name, then each graph it inherits
-/// in turn (`c_model_animation_graph::find_animation`, Ares
-/// `animation_definitions.cpp:1392`; Reach `reach_tag_test` `0x14017D780`,
-/// the same walk over the inheritance list, which the kit tags leave to the
-/// `parent animation graph` chain the object preview follows). `None`: no
-/// `idle` anywhere on the chain.
-pub fn idle_frame_count(p: &BackendTags, graph: blam_tags::TagFile) -> Option<i64> {
-    let mut seen: Vec<String> = Vec::new();
-    let mut current = Some(graph);
-    while let Some(tag) = current.take() {
-        let animation = blam_tags::Animation::new(&tag).ok()?;
-        if let Some(group) = animation.iter().find(|group| group.name.as_deref() == Some("idle")) {
-            return Some(i64::from(group.frame_count));
+/// A device's clips. Halo 4 and H2A look the position up by three ways: the
+/// clip called `position`, then the state `position`, then the overlay
+/// `position` (Halo 4 `0x1412BE330`, H2A `0x1412BCE00`), both under `any` all
+/// the way down; the clips behind the last two may have any name.
+fn device(definition: &ObjectDefinition, chain: &AnimationGraphChain) -> RestBase {
+    let (position, power) = match definition.game {
+        // Slots 0 and 1 of the graph's `devices`, which go by these names.
+        GameId::HaloCe => (named(chain, "device position"), named(chain, "device power")),
+        GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved => {
+            (chain.find("device:position"), chain.find("device:power"))
         }
-        let parent = animation.parent()?.to_owned();
-        if seen.iter().any(|known| known.eq_ignore_ascii_case(&parent)) {
-            return None;
+        GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => {
+            let position = chain
+                .find("position")
+                .or_else(|| chain.find_action(ANY, ANY, ANY, "position"))
+                .or_else(|| find_overlay(chain, [ANY; 3], "position"));
+            (position, chain.find("device:power"))
         }
-        seen.push(parent.clone());
-        current = p.read_tag("model_animation_graph", &parent).ok();
+    };
+    if position.is_none() && power.is_none() {
+        return RestBase::Default;
     }
-    None
+    let gear = match &definition.role {
+        ObjectRole::Device(device) => device.gear,
+        ObjectRole::Plain
+        | ObjectRole::Unit(_)
+        | ObjectRole::Weapon(_)
+        | ObjectRole::Equipment(_)
+        | ObjectRole::Projectile(_)
+        | ObjectRole::Crate(_) => None,
+    };
+    RestBase::Device { position, power, gear }
 }
 
-/// Each placement's stored pose, where the game keeps it
-/// ([`stored_pose_block`]), read from the tag the placement came from and
-/// matched by `object id/unique id`.
-pub(crate) fn stored_poses(m: &ScenarioModel, objects: &mut [LevelObject], definitions: &[Halo3ObjectDefinition], models: &[Halo3ObjectModel], p: &BackendTags, warnings: &mut Vec<String>) {
-    use crate::scenario::scenario::PlacementSource;
-    let game = p.game();
-    // Per definition: whether it keeps its stored pose.
-    let mut animated: HashMap<TagReference, bool> = HashMap::new();
-    let mut by_source: Vec<(PlacementSource, Vec<usize>)> = Vec::new();
-    for (index, object) in objects.iter().enumerate() {
-        let Some(placement) = m.placements.get(object.placement as usize) else { continue };
-        if stored_pose_block(game, object.kind, placement.flags.dead).is_none() || object.parent.is_some() || placement.parent.is_some() || object.model.is_none() {
+fn rest_overlays(definition: &ObjectDefinition, chain: &AnimationGraphChain, base: &RestBase) -> Vec<RestOverlay> {
+    let vehicle = definition.kind == ObjectType::Vehicle;
+    let mut overlays = Vec::new();
+    match definition.game {
+        GameId::HaloCe => {}
+        GameId::Halo2 => {
+            object_overlays(chain, &mut overlays);
+            if vehicle {
+                overlays.extend(halo2::vehicle_overlays(chain));
+                overlays.extend(halo2::hanging_suspension(chain));
+                overlays.extend(halo2::seat_overlays(chain));
+            }
+        }
+        GameId::Halo3 | GameId::Halo3Odst => {
+            object_overlays(chain, &mut overlays);
+            if vehicle {
+                overlays.extend(halo2::hanging_suspension(chain));
+            }
+        }
+        GameId::HaloReach | GameId::CampaignEvolved | GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => {
+            match base {
+                RestBase::Idle(clip) | RestBase::Held { clip, .. } => function_overlays(definition.game, chain, *clip, &mut overlays),
+                RestBase::Default | RestBase::Stored | RestBase::Device { .. } => {}
+            }
+            if vehicle {
+                overlays.extend(halo2::hanging_suspension(chain));
+            }
+        }
+    }
+    overlays
+}
+
+/// The graph's `object overlays`: by frame, or by scale, which runs the clip
+/// on and weighs it by the function.
+fn object_overlays(chain: &AnimationGraphChain, out: &mut Vec<RestOverlay>) {
+    for (graph, overlay) in own_then_inherited(chain, |graph| graph.object_overlays.as_slice(), |overlay| &overlay.label) {
+        let Some(clip) = clip_of(chain, graph, overlay.animation) else { continue };
+        let function = FunctionName::of(&overlay.function);
+        let weight = FunctionName::of(&overlay.weight_function);
+        out.push(if overlay.by_frame {
+            RestOverlay { clip, drive: OverlayDrive::Ratio { function, strict_looping: false }, weight }
+        } else {
+            RestOverlay {
+                clip,
+                drive: OverlayDrive::Speed { function: FunctionName::NONE, strict_looping: false },
+                weight: if weight.is_none() { function } else { weight },
+            }
+        });
+    }
+}
+
+/// The function overlays that the overlay group of `base` names, in the order
+/// of a stack (Reach `0x14056FEE0`; Halo 4 `0x1405E3CA0`, `0x1413228E0`):
+/// those by speed and those whose clip has events, then those by frame ratio,
+/// then replacements, each kind in the group's order. Reach lays one by speed
+/// without events in the second round.
+fn function_overlays(game: GameId, chain: &AnimationGraphChain, base: ClipRef, out: &mut Vec<RestOverlay>) {
+    let Some((at, group)) = chain.overlay_group(base) else { return };
+    let at = usize::from(at);
+    let Some(graph) = chain.graphs.get(at) else { return };
+    let Some(group) = graph.overlay_groups.get(usize::from(group)) else { return };
+    let speed_goes_first = match game {
+        GameId::HaloReach | GameId::CampaignEvolved => false,
+        GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => true,
+        GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst => return,
+    };
+    let mut found: Vec<(u8, RestOverlay)> = Vec::with_capacity(group.functions.len());
+    for &index in &group.functions {
+        let Some(overlay) = graph.function_overlays.get(usize::from(index)) else { continue };
+        let Some(clip) = clip_of(chain, at, overlay.animation) else { continue };
+        let strict_looping = overlay.strict_looping;
+        // With both named the frame ratio wins; with neither it runs at 1.
+        let by_ratio = !overlay.frame_ratio.is_empty();
+        let drive = if by_ratio {
+            OverlayDrive::Ratio { function: FunctionName::of(&overlay.frame_ratio), strict_looping }
+        } else {
+            OverlayDrive::Speed { function: FunctionName::of(&overlay.playback_speed), strict_looping }
+        };
+        let played = chain.clip(clip);
+        let round = match played.kind {
+            AnimationType::Replacement => 2,
+            AnimationType::Base | AnimationType::Overlay => {
+                u8::from(!(played.has_events || (speed_goes_first && !by_ratio)))
+            }
+        };
+        found.push((round, RestOverlay { clip, drive, weight: FunctionName::of(&overlay.blend_weight) }));
+    }
+    found.sort_by_key(|(round, _)| *round);
+    out.extend(found.into_iter().map(|(_, overlay)| overlay));
+}
+
+/// The clip that `id`, standing in graph `graph` of the chain, names: -1 is
+/// that graph, other numbers count the graphs it inherits.
+pub(super) fn clip_of(chain: &AnimationGraphChain, graph: usize, id: AnimationId) -> Option<ClipRef> {
+    chain.resolve(graph, id)
+}
+
+/// A list that every graph of the chain has: the object's own elements, then
+/// those of the graphs it inherits whose name was not there yet. With the
+/// number of the graph an element stands in.
+pub(super) fn own_then_inherited<'a, T>(
+    chain: &'a AnimationGraphChain,
+    list: impl Fn(&'a ModelAnimationGraph) -> &'a [T],
+    label: impl Fn(&'a T) -> &'a str,
+) -> Vec<(usize, &'a T)> {
+    let mut found: Vec<(usize, &'a T)> = Vec::new();
+    for (at, graph) in chain.graphs.iter().enumerate() {
+        let before = found.len();
+        for element in list(graph) {
+            if !found[..before].iter().any(|&(_, known)| label(known) == label(element)) {
+                found.push((at, element));
+            }
+        }
+    }
+    found
+}
+
+/// The overlay `overlay` under `[mode, class, type]`, by the search actions
+/// take (Halo 2 S `0x7CB820`, `0x6889D0`): `any` for the type, for the class,
+/// for both, then the four again with `any` for the mode; the object's own
+/// graph first.
+pub(super) fn find_overlay(chain: &AnimationGraphChain, names: [&str; 3], overlay: &str) -> Option<ClipRef> {
+    chain.graphs.iter().enumerate().find_map(|(at, graph)| clip_of(chain, at, overlay_under(&graph.modes, names, overlay)?))
+}
+
+fn overlay_under(modes: &[GraphMode], [mode, class, kind]: [&str; 3], overlay: &str) -> Option<AnimationId> {
+    (0..8u8).find_map(|step| {
+        let mode = if step & 4 == 0 { mode } else { ANY };
+        let class = if step & 2 == 0 { class } else { ANY };
+        let kind = if step & 1 == 0 { kind } else { ANY };
+        let mode = modes.iter().find(|entry| entry.label == mode)?;
+        let class = mode.weapon_classes.iter().find(|entry| entry.label == class)?;
+        let kind = class.weapon_types.iter().find(|entry| entry.label == kind)?;
+        let set = kind.sets.iter().find(|entry| entry.label == ANY)?;
+        set.overlays.iter().find(|entry| entry.label == overlay).map(|entry| entry.animation)
+    })
+}
+
+/// A Halo CE clip by its name, what follows a `%` aside.
+fn named(chain: &AnimationGraphChain, name: &str) -> Option<ClipRef> {
+    chain.graphs.iter().enumerate().find_map(|(at, graph)| {
+        let clip = graph.clips.iter().position(|clip| clip.name.split('%').next() == Some(name))?;
+        Some(ClipRef { graph: u8::try_from(at).ok()?, clip: u16::try_from(clip).ok()? })
+    })
+}
+
+/// The pose stored with each placement, on the objects that keep it.
+///
+/// `object_new` loads it for every scenario object without a parent whose
+/// placement has one (`object_load_scenario_placement_matrices`, Ares
+/// `objects.cpp:8130`, G `0x1807E6E10`; Reach `0x140D4A0E0`, Halo 4
+/// `0x140E46FF0`; Halo CE and Halo 2 have none). It stays where nothing works
+/// the nodes out again before the object is seen:
+///
+/// - a dead biped: it dies as it is made and its nodes freeze
+///   (`biped_relaxation_finish`; Reach `0x140E797C0`, Halo 4 `0x140FD8B40` →
+///   `0x140FA9E40`), while a living one is animated;
+/// - a crate or a weapon: only a move works theirs out, and physics then
+///   starts from this pose;
+/// - scenery, unless its idle has more than one frame (`scenery_update`, Ares
+///   `scenery.cpp:238`; Reach `0x140E39A80`);
+/// - equipment without an animation graph (`equipment.cpp:270`).
+pub(crate) fn stored_poses(
+    m: &ScenarioModel,
+    objects: &mut [LevelObject],
+    definitions: &[Arc<ObjectDefinition>],
+    models: &[Arc<ObjectModel>],
+    tags: &Tags,
+    warnings: &mut Vec<String>,
+) {
+    match m.game {
+        GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => return,
+        GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => {}
+    }
+    let clips = ObjectClips::new(tags);
+    // By definition: whether nothing animates it.
+    let mut still: HashMap<u32, bool> = HashMap::new();
+    for object in objects.iter_mut().filter(|object| object.parent.is_none()) {
+        let ObjectOrigin::Placed { placement, .. } = object.origin else { continue };
+        let Some(placement) = m.placements.get(placement as usize).filter(|placement| placement.parent.is_none()) else { continue };
+        let Some(stored) = &placement.stored_pose else { continue };
+        let Some(model) = object.model.and_then(|model| models.get(model as usize)) else { continue };
+        let keeps = match object.kind {
+            ObjectType::Biped => object.placed.life == Life::PlacedDead,
+            ObjectType::Crate | ObjectType::Weapon => true,
+            ObjectType::Scenery | ObjectType::Equipment => {
+                let Some(index) = object.definition else { continue };
+                let Some(definition) = definitions.get(index as usize) else { continue };
+                *still.entry(index).or_insert_with(|| stands_still(definition, &clips))
+            }
+            ObjectType::Vehicle
+            | ObjectType::Machine
+            | ObjectType::Control
+            | ObjectType::Terminal
+            | ObjectType::SoundScenery
+            | ObjectType::Creature
+            | ObjectType::Giant
+            | ObjectType::EffectScenery
+            | ObjectType::LightFixture
+            | ObjectType::ArgDevice
+            | ObjectType::Dispenser
+            | ObjectType::Spawner
+            | ObjectType::Garbage
+            | ObjectType::Projectile
+            | ObjectType::Placeholder => false,
+        };
+        if !keeps {
             continue;
         }
-        if matches!(object.kind, ObjectType::Scenery | ObjectType::Equipment) {
-            let Some(definition) = object.definition.and_then(|d| definitions.get(d as usize)) else { continue };
-            let kind = object.kind;
-            let keeps = *animated.entry(definition.tag.clone()).or_insert_with(|| match definition_animation_graph(p, &definition.tag) {
-                Some(graph) => {
-                    let plays = idle_frame_count(p, graph).is_some_and(|frames| frames > 1);
-                    keeps_stored_pose_with_graph(game, kind, Some(plays))
-                }
-                None => keeps_stored_pose_with_graph(game, kind, None),
-            });
-            if !keeps {
-                continue;
-            }
-        }
-        match by_source.iter_mut().find(|(source, _)| *source == placement.source) {
-            Some((_, list)) => list.push(index),
-            None => by_source.push((placement.source, vec![index])),
-        }
-    }
-    for (source, indices) in by_source {
-        let (group, path, resource) = match source {
-            PlacementSource::Scenario => ("scenario".to_owned(), m.path.clone(), false),
-            PlacementSource::Merged(k) => match m.merges.sources.get(k as usize) {
-                Some(s) => (s.group.clone(), s.path.clone(), s.group != "scenario"),
-                None => continue,
-            },
-        };
-        let tag = match p.read_tag(&group, &path) {
-            Ok(tag) => tag,
-            Err(error) => {
-                warnings.push(format!("stored poses: {group} {path}: {error}"));
-                continue;
-            }
-        };
-        let root = tag.root();
-        for index in indices {
-            let placement = &m.placements[objects[index].placement as usize];
-            let Some((scenario_block, resource_block)) = stored_pose_block(game, objects[index].kind, placement.flags.dead) else { continue };
-            let block_name = if resource { resource_block } else { scenario_block };
-            let Some(object_data) = root
-                .field(block_name)
-                .and_then(|f| f.as_block())
-                .and_then(|b| b.element(placement.block_index as usize))
-                .and_then(|e| e.field("object data"))
-                .and_then(|f| f.as_struct())
-            else {
-                continue;
-            };
-            let unique_id = object_data.field("object id").and_then(|f| f.as_struct()).and_then(|id| id.read_int_any("unique id"));
-            if unique_id.map(|v| v as u32) != Some(placement.unique_id) {
-                warnings.push(format!("stored poses: {block_name} {} of {path} is not the placement read (unique id)", placement.block_index));
-                continue;
-            }
-            let Some(stored) = StoredNodeOrientations::read(&object_data) else { continue };
-            let Some(model) = objects[index].model.and_then(|model| models.get(model as usize)) else { continue };
-            match stored_pose_rows(&model.nodes, &stored) {
-                Some(rows) => objects[index].pose = Some(Arc::from(rows)),
-                None => warnings.push(format!(
-                    "stored poses: {block_name} {} of {path} stores {} nodes, its model has {}",
-                    placement.block_index,
-                    stored.node_count,
-                    model.nodes.len()
-                )),
-            }
+        object.pose = stored_pose_rows(&model.nodes, stored);
+        if object.pose.is_none() {
+            warnings.push(format!(
+                "stored pose of {:?} {}: it is for {} nodes, the model has {}",
+                placement.kind,
+                placement.block_index,
+                stored.node_count,
+                model.nodes.len()
+            ));
         }
     }
 }
 
-
-/// The action a placed-dead biped with no stored pose freezes in: `unit_new`
-/// sets mode and state `default:default` at 0 s (`units.cpp:546`,
-/// `_allow_default_state`), which `internal_determine_goal_state`
-/// (`animation_manager.cpp:1295`) makes `combat:unarmed:any:idle` and
-/// `c_model_animation_graph::find_action` (`animation_definitions.cpp:946`,
-/// `c_animation_search_path_iterator`: the type, the class, then the mode
-/// falling back to `any`) finds; `object_new` computes the nodes from it, and
-/// `unit_place` kills the unit, whose relaxation finish freezes them (see
-/// [`stored_pose_block`]). Frame 0.
-pub fn halo3_dead_rest_clip() -> crate::objects::object_rest_pose_halo2::Halo2RestPose {
-    use crate::objects::object_rest_pose_halo2::{Halo2RestClip, Halo2RestFrame, Halo2RestPose};
-    Halo2RestPose {
-        clip: Halo2RestClip::UnitAction { mode: "combat".to_owned(), class: "unarmed".to_owned(), kind: "any".to_owned(), action: "idle" },
-        frame: Halo2RestFrame::First,
-    }
+/// Whether scenery or equipment of `definition` is never animated.
+fn stands_still(definition: &ObjectDefinition, clips: &ObjectClips) -> bool {
+    let Some(chain) = clips.chain(definition) else { return true };
+    definition.kind == ObjectType::Scenery && idle(&chain, definition.kind).is_none_or(|clip| chain.clip(clip).frame_count <= 1)
 }
 
-/// Whether `object` (of a level of `game`) is a placed-dead biped the stored
-/// pose left unposed: it rests in [`halo3_dead_rest_clip`] (Halo 3 and ODST).
-/// `placed_dead`: its placement's `dead` flag, with no parent named.
-pub fn takes_dead_rest_pose(game: blam_tags::game::GameId, placed_dead: bool, object: &LevelObject) -> bool {
-    use blam_tags::game::GameId;
-    matches!(game, GameId::Halo3 | GameId::Halo3Odst) && placed_dead && object.kind == ObjectType::Biped && object.pose.is_none() && object.parent.is_none() && object.model.is_some()
+/// The skinning rows (object space, three a node) of `nodes` in the pose
+/// `stored`: a node it does not name keeps its default rotation or place;
+/// scale 1. `None` when it is for another number of nodes; the game loads
+/// nothing then.
+fn stored_pose_rows(nodes: &[RenderModelPreviewNode], stored: &StoredPose) -> Option<Arc<[[f32; 4]]>> {
+    if usize::from(stored.node_count) != nodes.len() {
+        return None;
+    }
+    let mut local: Vec<(RealQuaternion, RealVector3d)> = nodes
+        .iter()
+        .map(|node| {
+            let [i, j, k, w] = node.bind_rotation;
+            let [x, y, z] = node.bind_translation;
+            (RealQuaternion { i, j, k, w }, RealVector3d { i: x, j: y, k: z })
+        })
+        .collect();
+    for &(node, rotation) in &stored.nodes {
+        if let Some(local) = local.get_mut(usize::from(node)) {
+            local.0 = rotation;
+        }
+    }
+    for &(node, translation) in &stored.translations {
+        if let Some(local) = local.get_mut(usize::from(node)) {
+            local.1 = translation;
+        }
+    }
+    // A model lists a parent before its children.
+    let mut worlds: Vec<(RealQuaternion, RealVector3d)> = Vec::with_capacity(nodes.len());
+    let mut rows = Vec::with_capacity(nodes.len() * 3);
+    for (node, (rotation, translation)) in nodes.iter().zip(local) {
+        let parent = usize::try_from(node.parent).ok().and_then(|parent| worlds.get(parent)).copied();
+        let (rotation, translation) = match parent {
+            Some((turn, place)) => ((turn * rotation).normalized(), place + turn * translation),
+            None => (rotation, translation),
+        };
+        worlds.push((rotation, translation));
+        let world = Matrix4::from_loc_rot_scale(RealPoint3d { x: translation.i, y: translation.j, z: translation.k }, rotation, 1.0);
+        let [a, b, c] = node.inverse_bind;
+        let skin = world * Matrix4 { m: [a, b, c, [0.0, 0.0, 0.0, 1.0]] };
+        rows.extend([skin.m[0], skin.m[1], skin.m[2]]);
+    }
+    Some(rows.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_frames_fall_inside_the_clip() {
+        assert_eq!(HeldFrame::First.of(30), 0);
+        assert_eq!(HeldFrame::Last.of(31), 30);
+        assert_eq!(HeldFrame::Last.of(0), 0);
+        assert_eq!(HeldFrame::FromEnd(4).of(37), 33);
+        assert_eq!(HeldFrame::FromEnd(4).of(3), 0, "a short clip starts at 0");
+        assert_eq!(HeldFrame::FromEnd(0).of(10), 9, "never past the last frame");
+    }
+
+    #[test]
+    fn early_vehicles_choose_hatch_clips_and_later_vehicles_keep_idle() {
+        let games = [GameId::Halo2, GameId::Halo3, GameId::Halo3Odst, GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp];
+        let opening = [Opening::AsDefined, Opening::Closed, Opening::Opened];
+        for (index, game) in games.into_iter().enumerate() {
+            let rule = GameRules::of(Some(game)).objects.vehicles;
+            let later = index >= 3;
+            let expected = if later { [None; 3] } else { [Some("opening"), Some("closing"), Some("opening")] };
+            assert_eq!(opening.map(|placed| parked_hatch(rule, placed)), expected, "{game:?}");
+            assert_eq!(rule.idle_sleeps, later, "{game:?}");
+        }
+    }
+
+    /// The generator [`HEAD`] draws 0 first.
+    #[test]
+    fn the_head_of_a_chain_is_drawn() {
+        assert_eq!({ HEAD }.unit(), 0.0);
+    }
+
+    fn node(name: &str, parent: i16, place: [f32; 3], inverse_place: [f32; 3]) -> RenderModelPreviewNode {
+        let [x, y, z] = inverse_place;
+        RenderModelPreviewNode {
+            name: name.to_owned(),
+            parent,
+            bind_rotation: [0.0, 0.0, 0.0, 1.0],
+            bind_translation: place,
+            inverse_bind: [[1.0, 0.0, 0.0, x], [0.0, 1.0, 0.0, y], [0.0, 0.0, 1.0, z]],
+        }
+    }
+
+    /// A node the pose does not name stands in its default place under its
+    /// parent; a named one takes its own. A pose for another number of nodes
+    /// is none.
+    #[test]
+    fn a_stored_pose_moves_the_nodes_it_names() {
+        let nodes = [node("root", -1, [0.0; 3], [0.0; 3]), node("arm", 0, [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0])];
+        let stored = StoredPose { nodes: Vec::new(), translations: vec![(0, RealVector3d { i: 0.0, j: 0.0, k: 2.0 })], node_count: 2 };
+        let rows = stored_pose_rows(&nodes, &stored).expect("two nodes");
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[5], [0.0, 0.0, 1.0, 2.0], "the arm goes with the root");
+        assert_eq!(rows[3], [1.0, 0.0, 0.0, 0.0]);
+        assert!(stored_pose_rows(&nodes[..1], &stored).is_none());
+    }
 }

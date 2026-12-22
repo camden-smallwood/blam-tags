@@ -11,19 +11,21 @@
 //!
 //! Kits from `BLAM_TEST_H2AEK` and `BLAM_TEST_HREK`. Release only.
 
+mod visibility_common;
+
+use std::sync::Arc;
+
+use blam_sim::devices::devices::{device_position, placed_device_rest};
+use blam_sim::objects::object_definitions::{ObjectDefinition, ObjectRole};
 use blam_sim::objects::object_placement::{CreationOptions, GameEngine, GameModeFilter};
-use blam_sim::scenario::scenario::Symmetry;
-use blam_sim::scenario::scenario_zone_state::{Level, level_load};
-use blam_sim::tag_files::BackendTags;
+use blam_sim::scenario::scenario::{Placement, ScenarioModel, Symmetry};
+use blam_sim::scenario::scenario_zone_state::{Level, LevelInputs};
+use blam_sim::tag_files::Tags;
 use blam_tags::game::GameId;
-use blam_tags::test_kits::{definitions_root, kit_tags};
+use visibility_common::{inputs, kit};
 
-fn kit(var: &str, game: GameId) -> Option<BackendTags> {
-    kit_tags(var).map(|tags| BackendTags::kit_folder(game, tags, definitions_root()))
-}
-
-fn load(k: &BackendTags, path: &str, o: &CreationOptions) -> Level {
-    level_load(k, path, None, o).unwrap_or_else(|e| panic!("{path}: {e:?}"))
+fn load(tags: &Tags, path: &str, o: &CreationOptions) -> Level {
+    Level::load(tags, &LevelInputs { creation: o.clone(), ..inputs(path, None) }).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
 /// The placements `level` created, by placement index.
@@ -31,22 +33,20 @@ fn created(level: &Level) -> Vec<u32> {
     level.objects.iter().map(|c| c.placement).collect()
 }
 
+/// The placements that `is` holds for.
+fn placements_where(level: &Level, is: impl Fn(&Placement) -> bool) -> Vec<u32> {
+    level.scenario.placements.living().filter(|(_, p)| is(p)).map(|(slot, _)| slot.0).collect()
+}
+
 /// The placements whose definition's path (no extension) ends in `suffix`.
 fn placements_of(level: &Level, suffix: &str) -> Vec<u32> {
     let suffix = suffix.to_ascii_lowercase();
-    (0..level.scenario.placements.len() as u32)
-        .filter(|&i| level.scenario.placements[i as usize].definition.as_ref().is_some_and(|d| d.path.to_ascii_lowercase().ends_with(&suffix)))
-        .collect()
+    placements_where(level, |p| p.definition.as_ref().is_some_and(|d| d.path.to_ascii_lowercase().ends_with(&suffix)))
 }
 
 /// The placements with `symmetry`.
 fn with_symmetry(level: &Level, symmetry: Symmetry) -> Vec<u32> {
-    (0..level.scenario.placements.len() as u32)
-        .filter(|&i| {
-            let p = &level.scenario.placements[i as usize];
-            p.definition.is_some() && p.multiplayer.as_ref().is_some_and(|mp| mp.symmetry == symmetry)
-        })
-        .collect()
+    placements_where(level, |p| p.definition.is_some() && p.multiplayer.as_ref().is_some_and(|mp| mp.symmetry == symmetry))
 }
 
 /// A custom game whose script asks for no label.
@@ -54,7 +54,8 @@ const CUSTOM_GAME: GameModeFilter = GameModeFilter { engine: GameEngine::Megalo,
 
 #[test]
 fn relic_ricochet_goals_exist_in_sapien_not_in_a_game_that_does_not_ask() {
-    let Some(k) = kit("BLAM_TEST_H2AEK", GameId::Halo2Amp) else { return };
+    let Some(kit) = kit(GameId::Halo2Amp) else { return };
+    let k = kit.tags();
     const RELIC: &str = "levels\\sway\\ca_relic\\ca_relic";
     let sapien = load(&k, RELIC, &CreationOptions::default());
     let goals = placements_of(&sapien, "objects\\multi\\models\\storm_mp_circle\\storm_mp_circle");
@@ -78,7 +79,7 @@ fn relic_ricochet_goals_exist_in_sapien_not_in_a_game_that_does_not_ask() {
 /// Sapien's symmetric campaign game: `asymmetric` placements absent,
 /// `symmetric` ones present (those created at all: compared with a load
 /// that keeps both).
-fn sapien_keeps_the_symmetric_placements(k: &BackendTags, path: &str) {
+fn sapien_keeps_the_symmetric_placements(k: &Tags, path: &str) {
     let sapien = load(k, path, &CreationOptions::default());
     let both = load(k, path, &CreationOptions { game_mode: Some(GameModeFilter { engine: GameEngine::Forge, symmetric: false, show_megalo_props: true }), ..CreationOptions::default() });
     let (made, made_both) = (created(&sapien), created(&both));
@@ -98,7 +99,8 @@ fn sapien_keeps_the_symmetric_placements(k: &BackendTags, path: &str) {
 
 #[test]
 fn h2amp_sapien_drops_asymmetric_placements() {
-    let Some(k) = kit("BLAM_TEST_H2AEK", GameId::Halo2Amp) else { return };
+    let Some(kit) = kit(GameId::Halo2Amp) else { return };
+    let k = kit.tags();
     sapien_keeps_the_symmetric_placements(&k, "levels\\sway\\ca_ascension\\ca_ascension");
 }
 
@@ -107,38 +109,41 @@ fn h2amp_sapien_drops_asymmetric_placements() {
 /// otherwise unused single-player group fields name valid groups.
 #[test]
 fn ascension_editor_creates_the_shield_and_gives_the_tower_private_groups() {
-    use blam_sim::devices::devices::{device_position, device_rest};
-
-    let Some(kit) = kit("BLAM_TEST_H2AEK", GameId::Halo2Amp) else { return };
-    let level = load(&kit, r"levels\sway\ca_ascension\ca_ascension", &CreationOptions::default());
+    let Some(kit) = kit(GameId::Halo2Amp) else { return };
+    let tags = kit.tags();
+    let level = load(&tags, r"levels\sway\ca_ascension\ca_ascension", &CreationOptions::default());
     let shield = placements_of(&level, "mp_ca_ascension_dome_shield");
     let tower = placements_of(&level, "mp_ca_sway_center_tower_device");
     let ([shield], [tower]) = (shield.as_slice(), tower.as_slice()) else { panic!("expected one shield and one tower") };
     assert!(level.scenario.placements[*shield as usize].multiplayer.as_ref().unwrap().not_initially_placed);
     assert!(created(&level).contains(shield));
-    let placed = level.objects.iter().find(|item| item.placement == *tower).expect("tower created");
-    let mut scenario = level.scenario.clone();
+    assert!(created(&level).contains(tower));
+    let mut scenario = ScenarioModel::clone(&level.scenario);
     let mut machine = scenario.placements[*tower as usize].clone();
-    let initial = device_rest(&scenario, &machine, placed.device_position).unwrap();
+    let definition = tags.runtime::<ObjectDefinition>(machine.definition.as_ref().unwrap(), &()).expect("the tower reads");
+    let ObjectRole::Device(device) = &definition.role else { panic!("the tower is a device") };
+    let initial = placed_device_rest(&scenario, &machine, device).unwrap();
     assert_eq!((initial.power, initial.position), (1.0, 0.0));
 
     // The kit ships both indices unset. Give the same placement explicit
     // groups whose values disagree with its flags, entirely in memory.
-    let device = machine.device.as_mut().unwrap();
-    device.power_group = Some(0);
-    device.position_group = Some(1);
-    scenario.device_groups[0].initial_value = 0.0;
-    scenario.device_groups[1].initial_value = 0.75;
+    let placed = machine.device.as_mut().unwrap();
+    placed.power_group = Some(0);
+    placed.position_group = Some(1);
+    let groups = Arc::make_mut(&mut scenario.device_groups);
+    groups[0].initial_value = 0.0;
+    groups[1].initial_value = 0.75;
     assert_eq!(device_position(&scenario, &machine), Some(0.0));
-    assert_eq!(device_rest(&scenario, &machine, None), Some(initial));
+    assert_eq!(placed_device_rest(&scenario, &machine, device), Some(initial));
     scenario.game = GameId::Halo4;
-    let grouped = device_rest(&scenario, &machine, None).unwrap();
+    let grouped = placed_device_rest(&scenario, &machine, device).unwrap();
     assert_eq!((grouped.power, grouped.position), (0.0, 0.75), "Halo 4 uses the placement's groups");
 }
 
 #[test]
 fn reach_sapien_keeps_megalo_props_and_drops_asymmetric_placements() {
-    let Some(k) = kit("BLAM_TEST_HREK", GameId::HaloReach) else { return };
+    let Some(kit) = kit(GameId::HaloReach) else { return };
+    let k = kit.tags();
     const SWORD: &str = "levels\\multi\\20_sword_slayer\\20_sword_slayer";
     sapien_keeps_the_symmetric_placements(&k, SWORD);
 

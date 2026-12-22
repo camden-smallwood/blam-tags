@@ -124,15 +124,17 @@ impl CollisionModel {
     }
 
     /// Whether an object that draws `render` can be collided with through
-    /// this model: as many nodes with the same parents, and a render region
-    /// for the name of every region here. Node names are not compared. The
-    /// games compare each node's first child and next sibling too; the
-    /// render nodes kept here have only the parent, and in no kit from Halo 3
-    /// to Halo 2 Anniversary do the links of two models differ whose parents
-    /// are the same.
+    /// this model: equal node counts and all three authored links at each
+    /// index, plus a render region for every collision region. The load step
+    /// compares links without comparing node names (Halo 2 `0x6BC9F0`).
     pub fn fits(&self, render: &ObjectModel) -> bool {
         let same_nodes = self.nodes.len() == render.nodes.len()
-            && self.nodes.iter().zip(render.nodes.iter()).all(|(own, other)| own.parent == u16::try_from(other.parent).ok());
+            && render.node_links.len() == render.nodes.len()
+            && self.nodes.iter().zip(render.nodes.iter().zip(render.node_links.iter())).all(|(own, (node, links))| {
+                own.parent == node_link(node.parent)
+                    && own.first_child == node_link(links.first_child)
+                    && own.sibling == node_link(links.next_sibling)
+            });
         same_nodes && self.regions.iter().all(|own| render.regions.iter().any(|region| region.name.eq_ignore_ascii_case(&own.name)))
     }
 
@@ -164,7 +166,7 @@ pub(super) fn note_left_out(cx: &BuildContext<'_>, error: &CollisionError) {
 
 /// A node's fields in every game: `name` and its three links.
 pub(super) fn read_nodes(root: TagStruct<'_>) -> Vec<CollisionNode> {
-    let link = |node: &TagStruct<'_>, name: &str| node.index(name).and_then(|index| u16::try_from(index).ok());
+    let link = |node: &TagStruct<'_>, name: &str| node_link(node.read_block_index(name));
     root.elements("nodes")
         .iter()
         .map(|node| CollisionNode {
@@ -174,6 +176,11 @@ pub(super) fn read_nodes(root: TagStruct<'_>) -> Vec<CollisionNode> {
             sibling: link(node, "next sibling node"),
         })
         .collect()
+}
+
+/// The comparison is of the stored words; only `-1` is NONE.
+fn node_link(index: i16) -> Option<u16> {
+    (index != -1).then_some(index as u16)
 }
 
 /// A `collision_model` from Halo 2 on: `regions[]/permutations[]/bsps[]`,
@@ -426,7 +433,7 @@ impl PlacedObject {
 mod tests {
     use super::*;
     use crate::models::render_model_markers::RenderModelPreviewNode;
-    use crate::objects::object_definitions::{ModelPermutation, ModelRegion};
+    use crate::objects::object_definitions::{ModelNodeLinks, ModelPermutation, ModelRegion};
     use crate::physics::collision_bsp::tests::floor;
 
     /// The kinds hold their types' bits (control: a vehicle is no scenery).
@@ -453,6 +460,7 @@ mod tests {
         ObjectModel {
             regions: regions.iter().map(|(name, permutations)| ModelRegion { name: (*name).to_owned(), permutations: permutations.iter().map(permutation).collect() }).collect(),
             nodes: parents.iter().map(|&parent| node(parent)).collect(),
+            node_links: parents.iter().map(|_| ModelNodeLinks { first_child: -1, next_sibling: -1 }).collect(),
             ..ObjectModel::default()
         }
     }
@@ -494,6 +502,27 @@ mod tests {
         assert!(!collision().fits(&render(regions, &[-1, 0, 0])), "a node more");
         assert!(!collision().fits(&render(regions, &[-1, -1])), "another parent");
         assert!(!collision().fits(&render(&regions[..1], &[-1, 0])), "no region `turret`");
+    }
+
+    #[test]
+    fn collision_compares_authored_links_but_ignores_node_names() {
+        let collision = CollisionModel::assembled(Vec::new(), Vec::new(), vec![
+            CollisionNode { name: "root".into(), parent: None, first_child: Some(1), sibling: None },
+            CollisionNode { name: "left".into(), parent: Some(0), first_child: None, sibling: Some(2) },
+            CollisionNode { name: "right".into(), parent: Some(0), first_child: None, sibling: None },
+        ]);
+        let mut render = render(&[], &[-1, 0, 0]);
+        render.node_links = Arc::from([
+            ModelNodeLinks { first_child: 1, next_sibling: -1 },
+            ModelNodeLinks { first_child: -1, next_sibling: 2 },
+            ModelNodeLinks { first_child: -1, next_sibling: -1 },
+        ]);
+        assert!(collision.fits(&render), "render node names are empty");
+        let mut wrong_child = render.clone();
+        Arc::make_mut(&mut wrong_child.node_links)[0].first_child = 2;
+        assert!(!collision.fits(&wrong_child), "same parents, different first child");
+        Arc::make_mut(&mut render.node_links)[1].next_sibling = -1;
+        assert!(!collision.fits(&render), "same parents, different sibling");
     }
 
     /// Two floors at one height under different objects: the later object is

@@ -3,10 +3,11 @@
 //!
 //! A preview hands the clock the host time that passed since its last
 //! frame; the clock turns it into whole game ticks at the game's rate
-//! ([`game_tick_rate`](crate::game::game_rules::game_tick_rate): Halo CE 30,
-//! every MCC game after it 60), keeps the remainder for the next frame, and
-//! caps a long gap at the host's hitch limit so a stalled pane never replays
-//! seconds of simulation at once. Each call returns a [`Step`]: the half-open
+//! ([`TimeRules::tick_rate`](crate::game::game_time::TimeRules::tick_rate):
+//! Halo CE 30, every MCC game after it 60), keeps the remainder for the next
+//! frame, and takes from a long gap no more than the game does in one frame
+//! ([`WorldClock::accept_frame`]), so a stalled pane never replays seconds of
+//! simulation at once. Each call returns a [`Step`]: the half-open
 //! tick range `[from, to)` the world advances over, with the fraction into
 //! the next tick a renderer interpolates by.
 //!
@@ -20,6 +21,11 @@
 //! and the sound read the same list, so an onset has one evaluation.
 
 use std::fmt;
+
+use blam_tags::game::GameId;
+
+use crate::game::game_rules::GameRules;
+use crate::objects::object_placement::ObjectIndex;
 
 /// A tick count since the world started. Ticks are the game's own (60 Hz
 /// for MCC Halo 2 on, 30 Hz for Halo CE).
@@ -130,10 +136,37 @@ impl Step {
     }
 }
 
+/// The most a game takes from one long frame; the rest is dropped and the world
+/// goes on where it stopped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FrameCap {
+    /// The frame's time is cut before it becomes ticks: Halo CE, two ticks of
+    /// 1/30 s (0x4D7D90).
+    Seconds(f64),
+    /// The ticks are cut, the part of a tick is kept. At normal game speed two:
+    /// Halo 3 0x140402550 and ODST 0x1404642A0 (`trunc(2 · clamp(game speed, 1,
+    /// 5) + 0.5)`), Reach 0x140419260, Halo 4 0x14045C0A0, Halo 2 Anniversary
+    /// 0x14045A520. Halo 2 three, 0x5D6F60.
+    Ticks(u64),
+}
+
+impl FrameCap {
+    fn for_game(game: GameId) -> Self {
+        match game {
+            GameId::HaloCe => Self::Seconds(2.0 / 30.0),
+            GameId::Halo2 => Self::Ticks(3),
+            GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => Self::Ticks(2),
+            // Not read: what the later games do.
+            GameId::CampaignEvolved | GameId::Halo5 => Self::Ticks(2),
+        }
+    }
+}
+
 /// The world's tick clock. See the module documentation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WorldClock {
     tick_rate: f32,
+    cap: FrameCap,
     /// The next tick to simulate.
     now: Tick,
     /// Host seconds carried into the next step, `< 1 / tick_rate`.
@@ -153,15 +186,25 @@ impl Default for WorldClock {
 }
 
 impl WorldClock {
-    /// A clock at tick zero for a game ticking `tick_rate` times a second
-    /// (take it from [`game_tick_rate`](crate::game::game_rules::game_tick_rate)).
+    /// A clock at tick zero for a game ticking `tick_rate` times a second, two
+    /// ticks a frame at most. For a known game: [`Self::for_game`].
     pub fn new(tick_rate: f32) -> Self {
-        Self { tick_rate: if tick_rate > 0.0 { tick_rate } else { 30.0 }, now: Tick::ZERO, carry: 0.0, epoch: 0, sequence: 0, pending: Some(Discontinuity::Start), paused: false }
+        Self {
+            tick_rate: if tick_rate > 0.0 { tick_rate } else { 30.0 },
+            cap: FrameCap::Ticks(2),
+            now: Tick::ZERO,
+            carry: 0.0,
+            epoch: 0,
+            sequence: 0,
+            pending: Some(Discontinuity::Start),
+            paused: false,
+        }
     }
 
-    /// A clock for `game`, at its tick rate (30 for a game without one).
-    pub fn for_game(game: blam_tags::game::GameId) -> Self {
-        Self::new(crate::game::game_rules::game_tick_rate(game).unwrap_or(crate::game::game_time::AUTHORED_TICK_RATE))
+    /// A clock for `game`, at its tick rate (30 for a game without one) and
+    /// with its cap on a long frame.
+    pub fn for_game(game: GameId) -> Self {
+        Self { cap: FrameCap::for_game(game), ..Self::new(GameRules::of(Some(game)).time.tick_rate) }
     }
 
     pub fn tick_rate(&self) -> f32 {
@@ -191,26 +234,48 @@ impl WorldClock {
         self.paused
     }
 
-    /// Accept `elapsed` host seconds, at most `cap` of them (the preview's
-    /// hitch limit: 0.25 s in the scenario preview, 0.1 s in the object
-    /// preview); the rest is dropped and the step says
-    /// [`Discontinuity::Hitch`]. While paused, a step that advances nothing.
+    /// Accept `elapsed` host seconds, at most `cap` of them (a host's own
+    /// limit); the rest is dropped and the step says [`Discontinuity::Hitch`].
+    /// While paused, a step that advances nothing.
     pub fn accept(&mut self, elapsed: f64, cap: f64) -> Step {
+        let cap = if cap > 0.0 { cap } else { f64::INFINITY };
+        self.take(elapsed, cap, u64::MAX)
+    }
+
+    /// Accept one rendered frame of `elapsed` seconds as the game does: at most
+    /// two ticks of it, Halo 2 three; the rest is dropped, the step says
+    /// [`Discontinuity::Hitch`] and the world goes on where it stopped. While
+    /// paused, a step that advances nothing.
+    pub fn accept_frame(&mut self, elapsed: f64) -> Step {
+        match self.cap {
+            FrameCap::Seconds(cap) => self.take(elapsed, cap, u64::MAX),
+            FrameCap::Ticks(most) => self.take(elapsed, f64::INFINITY, most),
+        }
+    }
+
+    /// The step over `elapsed` seconds, of which at most `seconds` count and at
+    /// most `ticks` whole ticks run.
+    fn take(&mut self, elapsed: f64, seconds: f64, ticks: u64) -> Step {
         let mut discontinuity = self.pending.take();
         if self.paused {
             return self.step(self.now, self.now, discontinuity);
         }
         let mut elapsed = if elapsed.is_finite() { elapsed.max(0.0) } else { 0.0 };
-        if cap > 0.0 && elapsed > cap {
-            elapsed = cap;
+        if elapsed > seconds {
+            elapsed = seconds;
             discontinuity.get_or_insert(Discontinuity::Hitch);
         }
         let period = 1.0 / f64::from(self.tick_rate);
         let total = self.carry + elapsed;
         let whole = (total / period).floor().max(0.0);
         self.carry = (total - whole * period).max(0.0);
+        let mut run = whole as u64;
+        if run > ticks {
+            run = ticks;
+            discontinuity.get_or_insert(Discontinuity::Hitch);
+        }
         let from = self.now;
-        self.now = from.plus(whole as u64);
+        self.now = from.plus(run);
         self.step(from, self.now, discontinuity)
     }
 
@@ -265,8 +330,8 @@ pub enum StepEventKind {
     /// An effect was created (its first update ran). `effect` is the
     /// effect tag; `part` and `event` the authored indices that started.
     /// `instance` names this run of the effect among the reporter's live
-    /// effects (the [`EffectClock`](crate::effects::effect_step_events::EffectClock)
-    /// entry): the sound world keys an effect's loop slots and pending
+    /// effects (see [`StartedEffects::events`](crate::effects::effects::started::StartedEffects::events)):
+    /// the sound world keys an effect's loop slots and pending
     /// one-shots by it, so two attachments of one effect on one owner stay
     /// apart (effect-producers.md, "Persistent loop ownership").
     ///
@@ -290,8 +355,7 @@ pub enum StepEventKind {
     EffectStarted { effect: String, event: u16, part: u16, instance: u32, scale: Option<f32>, power: Option<f32>, marker: Option<String> },
     /// A running effect run's A scale changed: its attachment's primary
     /// scale function moved after the run started (the host's function
-    /// values, overrides included;
-    /// [`crate::effects::effect_step_events::EffectClock::set_scales`]).
+    /// values, overrides included).
     /// The game reads the effect's A each update (Ares
     /// `effect_update_attached_sound`: an event-bound loop's scale is
     /// `effect->scale_a`), so the run's event-bound loop slots follow it.
@@ -432,12 +496,9 @@ pub enum AnimationCueTable {
 /// One thing that happened during a step, and when.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepEvent {
-    /// The owner it happened to (the host's owner index: a level object's
-    /// `Level::objects` index, `0` for a standalone root).
-    pub owner: u32,
-    /// The owner's child path when it happened to an attached child
-    /// (attachment slot ordinals from the root); empty for the owner itself.
-    pub child: Vec<u16>,
+    /// The object it happened to; an attached child is an object of its own.
+    /// `None`: an effect the scenario places, which hangs on no object.
+    pub owner: Option<ObjectIndex>,
     pub at: TickTime,
     pub kind: StepEventKind,
 }
@@ -541,6 +602,38 @@ mod tests {
         let step = clock.accept(3.0, 0.25);
         assert_eq!(step.ticks(), 15);
         assert_eq!(step.discontinuity, Some(Discontinuity::Hitch));
+    }
+
+    /// A frame of half a second in each game: Halo CE and the games from Halo 3
+    /// on take two ticks, Halo 2 three. The later games keep the part of a tick
+    /// the whole frame leaves, Halo CE that of the time it takes.
+    #[test]
+    fn a_long_frame_gives_no_more_than_the_games_ticks() {
+        for (game, most) in [
+            (GameId::HaloCe, 2),
+            (GameId::Halo2, 3),
+            (GameId::Halo3, 2),
+            (GameId::Halo3Odst, 2),
+            (GameId::HaloReach, 2),
+            (GameId::Halo4, 2),
+            (GameId::Halo2Amp, 2),
+        ] {
+            let mut clock = WorldClock::for_game(game);
+            clock.accept_frame(0.0);
+            let whole = clock.accept_frame(1.0 / f64::from(clock.tick_rate()) + 0.000_1);
+            assert_eq!((whole.ticks(), whole.discontinuity), (1, None), "{game:?}");
+            let long = clock.accept_frame(0.5);
+            assert_eq!((long.ticks(), long.discontinuity), (most, Some(Discontinuity::Hitch)), "{game:?}");
+            assert_eq!(clock.now(), Tick(1 + most), "{game:?}");
+            assert!(long.fraction < 0.05, "{game:?}: {}", long.fraction);
+            clock.set_paused(true);
+            assert_eq!(clock.accept_frame(0.5).ticks(), 0);
+        }
+        let mut clock = WorldClock::for_game(GameId::Halo3);
+        clock.accept_frame(0.0);
+        let step = clock.accept_frame(10.5 / 60.0);
+        assert_eq!(step.ticks(), 2);
+        assert!((step.fraction - 0.5).abs() < 1e-3, "the part of a tick stays: {}", step.fraction);
     }
 
     #[test]

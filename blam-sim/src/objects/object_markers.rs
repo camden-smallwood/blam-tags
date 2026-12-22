@@ -1,251 +1,228 @@
-//! A marker as a rigid frame, and how a point or direction of one object
-//! lands on another's marker.
+//! Where things hang on an object: a marker of its model, or its own place,
+//! held by a node so that it follows the pose. Every game asks its objects one
+//! question, "which markers of this name does the object draw" (Halo CE's
+//! `object_get_marker_by_name`, later `object_get_markers_by_string_id`), and
+//! every reader of the answer has its own rule for an empty name, for a name
+//! the model lacks and for how many markers it takes. The question is
+//! [`ObjectModel::find`]; the rules are data, one row per [`MarkerUse`] and
+//! game.
 
-use crate::models::render_model_markers::RenderModelPreviewMarker;
-use crate::models::render_model_markers::RenderModelPreviewNode;
+use crate::game::game_rules::GameRules;
+use crate::objects::object_definitions::ObjectModel;
+use crate::objects::object_placement::ObjectIndex;
+use blam_tags::game::GameId;
+use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 
-/// A marker as a rigid transform: its three axes, then its position.
+/// A place on an object that follows its pose.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MarkerFrame {
-    pub axes: [[f32; 3]; 3],
-    pub position: [f32; 3],
-    pub node: i16,
-    /// The marker as its node holds it, where that is known: a Reach object's
-    /// own markers ([`own_marker_frame_on`]). None on an attached object,
-    /// whose markers the rigid attach maps onto the parent's node.
-    pub bind: Option<NodeBind>,
+pub struct MarkerAt {
+    pub object: ObjectIndex,
+    /// Index in `ObjectModel::markers`; `None`: a root or an origin.
+    pub marker: Option<u16>,
+    pub node: u16,
+    /// In the node's space.
+    pub local: [f32; 12],
+    pub follow: Follow,
 }
 
-/// A marker as its node holds it, at the bind pose: the node's origin in the
-/// object's space, and the marker's place and axes in the node's own frame.
-/// What a `use parent position but world orientation` part is placed by:
-/// Reach's `effect_get_node_matrix` (the 360's 0x82eb7100) takes the node's
-/// world position alone, no turn and scale 1, and `effect_get_part_to_world`
-/// (0x82ea9258) lays the location's node-local frame on that.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct NodeBind {
-    pub origin: [f32; 3],
-    pub local_position: [f32; 3],
-    pub local_axes: [[f32; 3]; 3],
+/// What of its node a place follows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Follow {
+    /// Place and turn: a marker as the object's own things use it.
+    #[default]
+    Node,
+    /// An effect location's `use parent position but world orientation`: the
+    /// node gives its position alone, no turn and scale 1, and the marker's
+    /// `local` place and axes are laid on that as if the node stood along the
+    /// world's axes (`effect_get_node_matrix`: halo3.dll 0x180154CE0, Reach
+    /// 360 0x82EB7100, Halo 4 Sapien 0x14064D2E0, Halo 2 Anniversary
+    /// 0x14064B1C0).
+    NodePosition,
+    /// An effect location's `use world orientation`: the marker's place as it
+    /// is posed, with the world's axes in place of its own (Halo 4 Sapien
+    /// 0x140A5D510, Halo 2 Anniversary 0x140A5C05E).
+    WorldPosition,
 }
 
-impl NodeBind {
-    /// The marker at `position` with `axes` (object space) on a node whose
-    /// bind pose `inverse_bind` takes object space into: the node's origin
-    /// is what it takes to zero.
-    fn of(inverse_bind: &[[f32; 4]; 3], position: [f32; 3], axes: [[f32; 3]; 3]) -> Self {
-        let turn = |vector: [f32; 3]| -> [f32; 3] {
-            std::array::from_fn(|row| (0..3).map(|at| inverse_bind[row][at] * vector[at]).sum())
+/// What a marker name means to one kind of reader in one game
+/// (`GameRules::objects`, its `markers`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkerRule {
+    /// For an empty name.
+    pub empty: MarkerFallback,
+    /// For a name no drawn marker has.
+    pub missing: MarkerFallback,
+    /// At most so many markers of a name.
+    pub most: u8,
+}
+
+/// The one place a reader gets where no marker answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerFallback {
+    /// None: the thing isn't there.
+    None,
+    /// The object's own origin, held by node 0 as the default pose has it.
+    Origin,
+    /// Node 0 itself, posed: of the object that owns the thing, so a variant
+    /// child's own and never its parent's (Halo 2 0x9C5970, Halo 3
+    /// 0x140944640, ODST 0x1409DF950).
+    Root,
+}
+
+/// Who asks for a marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerUse {
+    Trail,
+    Light,
+    Flare,
+    Particles,
+    Child,
+    EffectLocation,
+    Sound,
+    Antenna,
+    Cloth,
+}
+
+impl MarkerRule {
+    pub fn of(game: GameId, use_: MarkerUse) -> &'static MarkerRule {
+        &GameRules::of(Some(game)).objects.markers.rows[use_ as usize]
+    }
+}
+
+impl ObjectModel {
+    /// The places `object`, which draws `permutations` of this model, gives
+    /// for `name` (letter case aside) under `rule`: its markers in the game's
+    /// search order, or the rule's fallback. A marker of a permutation the
+    /// object doesn't draw is not there. An object without a model asks an
+    /// empty `ObjectModel` and gets the fallbacks.
+    pub fn find(
+        &self,
+        object: ObjectIndex,
+        name: &str,
+        permutations: &[Option<u16>],
+        rule: &MarkerRule,
+    ) -> Vec<MarkerAt> {
+        // A marker without a name is nobody's answer to an empty name.
+        let fallback = if name.is_empty() {
+            rule.empty
+        } else {
+            let found: Vec<MarkerAt> = self
+                .drawn_markers(name, permutations)
+                .take(usize::from(rule.most))
+                .map(|(index, marker)| MarkerAt {
+                    object,
+                    marker: Some(index),
+                    node: marker.node,
+                    local: marker.local,
+                    follow: Follow::Node,
+                })
+                .collect();
+            if !found.is_empty() {
+                return found;
+            }
+            rule.missing
         };
-        let turned = turn(position);
-        // The rows are a rotation's, so its inverse is its transpose.
-        let origin = std::array::from_fn(|axis| {
-            -(0..3).map(|row| inverse_bind[row][axis] * inverse_bind[row][3]).sum::<f32>()
-        });
-        Self {
-            origin,
-            local_position: std::array::from_fn(|row| turned[row] + inverse_bind[row][3]),
-            local_axes: axes.map(turn),
-        }
-    }
-}
-
-impl MarkerFrame {
-    pub const ORIGIN: Self = Self {
-        axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        position: [0.0; 3],
-        node: 0,
-        bind: None,
-    };
-
-    /// The frame a `use parent position but world orientation` part is laid
-    /// out in, and the point that follows the node: the marker's node-local
-    /// place and axes set on the node's bind origin, unturned, with that
-    /// origin. Posed, the anchor goes where the node does and the rest keeps
-    /// its offset from it ([`crate::render::render_view::PartFollow`]). None without a bind.
-    pub fn unturned(&self) -> Option<(Self, [f32; 3])> {
-        let bind = self.bind?;
-        let frame = Self {
-            axes: bind.local_axes,
-            position: std::array::from_fn(|axis| bind.origin[axis] + bind.local_position[axis]),
-            node: self.node,
-            bind: None,
+        let local = match fallback {
+            MarkerFallback::None => return Vec::new(),
+            MarkerFallback::Origin => self.origin_on_node_zero(),
+            MarkerFallback::Root => IDENTITY_TRANSFORM,
         };
-        Some((frame, bind.origin))
+        vec![MarkerAt { object, marker: None, node: 0, local, follow: Follow::Node }]
     }
 
-    /// A quarter turn about up, set off along x, on node 3: a frame the
-    /// attaching tests can tell from the origin.
-    #[cfg(any(test, feature = "test-support"))]
-    pub const TURNED_FOR_TEST: Self = Self {
-        axes: [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
-        position: [2.0, 0.0, 0.0],
-        node: 3,
-        bind: None,
-    };
-
-    /// `object_get_marker_by_name` among `markers`: no name, or none found,
-    /// is the origin.
-    pub fn find(markers: &[RenderModelPreviewMarker], name: &str) -> Self {
-        markers
-            .iter()
-            .find(|marker| !name.is_empty() && marker.name.eq_ignore_ascii_case(name))
-            .map_or(Self::ORIGIN, |marker| Self {
-                axes: marker.axes,
-                position: marker.position,
-                node: marker.node_index.max(0),
-                bind: None,
-            })
-    }
-
-    /// A direction in this frame's axes, in the space the frame sits in.
-    fn rotate(&self, value: [f32; 3]) -> [f32; 3] {
-        std::array::from_fn(|axis| {
-            (0..3)
-                .map(|index| self.axes[index][axis] * value[index])
-                .sum()
+    /// The object's origin in the space of node 0 at the default pose: what
+    /// the node's inverse bind takes the origin's frame to.
+    fn origin_on_node_zero(&self) -> [f32; 12] {
+        self.nodes.first().map_or(IDENTITY_TRANSFORM, |node| {
+            let rows = &node.inverse_bind;
+            std::array::from_fn(|at| rows[at % 3][at / 3])
         })
     }
-
-    /// `rotate`'s inverse: axes are unit and square to each other.
-    fn unrotate(&self, value: [f32; 3]) -> [f32; 3] {
-        std::array::from_fn(|index| {
-            (0..3)
-                .map(|axis| self.axes[index][axis] * value[axis])
-                .sum()
-        })
-    }
-}
-
-/// The markers of `markers` called `name`, letter case aside. An empty name
-/// matches a marker of no name, as the attachment, antenna, cloth and strip
-/// readers have always matched; [`MarkerFrame::find`] and the readers that
-/// take no name as the origin skip an empty name themselves.
-pub fn markers_named<'a>(
-    markers: &'a [RenderModelPreviewMarker],
-    name: &'a str,
-) -> impl Iterator<Item = &'a RenderModelPreviewMarker> {
-    markers
-        .iter()
-        .filter(move |marker| marker.name.eq_ignore_ascii_case(name))
-}
-
-/// Where a point of the child goes when its `child` marker meets `parent`.
-pub fn attach_point(
-    parent: &MarkerFrame,
-    child: &MarkerFrame,
-    point: [f32; 3],
-) -> [f32; 3] {
-    let local = child.unrotate(std::array::from_fn(|axis| {
-        point[axis] - child.position[axis]
-    }));
-    let turned = parent.rotate(local);
-    std::array::from_fn(|axis| turned[axis] + parent.position[axis])
-}
-
-pub fn attach_vector(
-    parent: &MarkerFrame,
-    child: &MarkerFrame,
-    vector: [f32; 3],
-) -> [f32; 3] {
-    parent.rotate(child.unrotate(vector))
-}
-
-/// Where a marker of the opened object puts what is attached to it.
-pub fn own_marker_frame(
-    marker: &RenderModelPreviewMarker,
-) -> (MarkerFrame, usize) {
-    let place = MarkerFrame {
-        axes: marker.axes,
-        position: marker.position,
-        node: marker.node_index,
-        bind: None,
-    };
-    (place, marker.node_index.max(0) as usize)
-}
-
-/// [`own_marker_frame`], with the marker as its node of `nodes` holds it
-/// ([`NodeBind`]): Reach's own markers, which a world-oriented effect part
-/// is placed by. A marker on no node, or on one `nodes` lacks, has none.
-pub fn own_marker_frame_on(
-    marker: &RenderModelPreviewMarker,
-    nodes: &[RenderModelPreviewNode],
-) -> (MarkerFrame, usize) {
-    let (mut place, node) = own_marker_frame(marker);
-    place.bind = usize::try_from(marker.node_index)
-        .ok()
-        .and_then(|index| nodes.get(index))
-        .map(|bound| NodeBind::of(&bound.inverse_bind, marker.position, marker.axes));
-    (place, node)
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::models::render_model_markers::RenderModelPreviewMarker;
-    use crate::objects::object_markers::{MarkerFrame, attach_point, attach_vector, own_marker_frame_on};
+    use super::*;
+    use crate::models::render_model_markers::RenderModelPreviewNode;
+    use crate::objects::object_definitions::ModelMarker;
+    use blam_tags::math::matrix_math::translation;
 
-    #[test]
-    fn a_grip_lands_on_the_hand_with_its_axes() {
-        let child = MarkerFrame {
-            position: [0.0, 0.0, 1.0],
-            ..MarkerFrame::ORIGIN
-        };
-        assert_eq!(
-            attach_point(&MarkerFrame::TURNED_FOR_TEST, &child, [0.0, 0.0, 1.0]),
-            [2.0, 0.0, 0.0]
-        );
-        assert_eq!(
-            attach_point(&MarkerFrame::TURNED_FOR_TEST, &child, [1.0, 0.0, 1.0]),
-            [2.0, 1.0, 0.0]
-        );
-        assert_eq!(
-            attach_vector(&MarkerFrame::TURNED_FOR_TEST, &child, [1.0, 0.0, 0.0]),
-            [0.0, 1.0, 0.0]
-        );
+    fn marker(name: &str, permutation: Option<u16>, node: u16, x: f32) -> ModelMarker {
+        ModelMarker {
+            group: name.to_owned(),
+            region: permutation.map(|_| 0),
+            permutation,
+            node,
+            frame: translation([x, 0.0, 0.0]),
+            local: translation([x, 0.0, 0.0]),
+        }
     }
 
-    #[test]
-    fn no_marker_name_is_the_origin() {
-        let markers = vec![RenderModelPreviewMarker {
-            name: "Gun".to_owned(),
-            node_index: 2,
-            position: [1.0, 2.0, 3.0],
-            scale: 1.0,
-            axes: MarkerFrame::ORIGIN.axes,
-            only_under: None,
-        }];
-        assert_eq!(MarkerFrame::find(&markers, ""), MarkerFrame::ORIGIN);
-        assert_eq!(MarkerFrame::find(&markers, "missing"), MarkerFrame::ORIGIN);
-        assert_eq!(MarkerFrame::find(&markers, "gun").node, 2);
-    }
-
-    /// WP19-a-S4-03: a marker on a node turned a quarter about up, at x 1,
-    /// two along the node's own y: unturned, it is two along the object's y
-    /// from the node's origin, with the node-local axes, and the origin is
-    /// what follows the node.
-    #[test]
-    fn an_own_marker_is_unturned_about_its_node_origin() {
-        let node = crate::models::render_model_markers::RenderModelPreviewNode {
-            inverse_bind: [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.0]],
+    fn model(markers: Vec<ModelMarker>) -> ObjectModel {
+        // Node 0 stands one unit above the object's origin.
+        let node = RenderModelPreviewNode {
+            inverse_bind: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, -1.0]],
             ..Default::default()
         };
-        let marker = RenderModelPreviewMarker {
-            name: "fx".to_owned(),
-            node_index: 0,
-            position: [-1.0, 0.0, 0.0],
-            scale: 1.0,
-            axes: [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
-            only_under: None,
-        };
-        let (place, _) = own_marker_frame_on(&marker, std::slice::from_ref(&node));
-        let (unturned, anchor) = place.unturned().expect("a node holds it");
-        assert_eq!(anchor, [1.0, 0.0, 0.0]);
-        assert_eq!(unturned.position, [1.0, 2.0, 0.0]);
-        assert_eq!(unturned.axes, MarkerFrame::ORIGIN.axes);
-        // On no node, or past the nodes there are, none.
-        let loose = RenderModelPreviewMarker { node_index: -1, ..marker.clone() };
-        assert!(own_marker_frame_on(&loose, &[node]).0.unturned().is_none());
-        assert!(own_marker_frame_on(&marker, &[]).0.unturned().is_none());
+        ObjectModel { markers, nodes: vec![node].into(), ..Default::default() }
     }
 
+    const OBJECT: ObjectIndex = ObjectIndex(7);
+
+    /// `object_get_markers_by_string_id` in Halo 2: a name the model lacks is
+    /// nothing, an empty one is node 0, and each reader stops at its count.
+    #[test]
+    fn halo2_readers_take_their_own_number_of_markers() {
+        let ten = model((0..10).map(|at| marker("Exhaust", None, 2, at as f32)).collect());
+        let count = |name: &str, use_| ten.find(OBJECT, name, &[], MarkerRule::of(GameId::Halo2, use_)).len();
+        for use_ in [MarkerUse::Trail, MarkerUse::Light, MarkerUse::Flare] {
+            assert_eq!(count("barrel", use_), 0, "{use_:?}");
+            assert_eq!(count("", use_), 1, "{use_:?}");
+        }
+        assert_eq!(count("exhaust", MarkerUse::Trail), 4);
+        assert_eq!(count("exhaust", MarkerUse::Light), 1);
+        assert_eq!(count("exhaust", MarkerUse::Flare), 10);
+    }
+
+    /// A variant child of Halo 2, Halo 3 and ODST hangs on node 0 where the
+    /// parent lacks its marker; Reach and later make no such child.
+    #[test]
+    fn a_missing_marker_is_the_root_for_a_halo_3_child_and_nothing_for_reachs() {
+        let model = model(vec![marker("gun", None, 3, 1.0)]);
+        let child = |game, name: &str| model.find(OBJECT, name, &[], MarkerRule::of(game, MarkerUse::Child));
+        let root = MarkerAt { object: OBJECT, marker: None, node: 0, local: IDENTITY_TRANSFORM, follow: Follow::Node };
+        for game in [GameId::Halo2, GameId::Halo3, GameId::Halo3Odst] {
+            assert_eq!(child(game, "turret"), [root], "{game:?}");
+        }
+        for game in [GameId::HaloReach, GameId::Halo4, GameId::Halo2Amp] {
+            assert!(child(game, "turret").is_empty(), "{game:?}");
+        }
+        let found = child(GameId::Halo3, "GUN");
+        assert_eq!((found[0].marker, found[0].node, found[0].local[9]), (Some(0), 3, 1.0));
+    }
+
+    /// Only what the object draws: a marker of another permutation is not
+    /// there, one of no region always is. Its index is the model's.
+    #[test]
+    fn a_marker_of_a_hidden_permutation_is_not_there() {
+        let model = model(vec![marker("lamp", Some(0), 1, 1.0), marker("lamp", Some(1), 1, 2.0), marker("lamp", None, 1, 3.0)]);
+        let all = MarkerRule { empty: MarkerFallback::None, missing: MarkerFallback::None, most: 16 };
+        let at = |drawn: Option<u16>| -> Vec<Option<u16>> {
+            model.find(OBJECT, "lamp", &[drawn], &all).iter().map(|found| found.marker).collect()
+        };
+        assert_eq!(at(Some(1)), [Some(1), Some(2)]);
+        assert_eq!(at(None), [Some(2)]);
+        assert!(model.find(OBJECT, "", &[None], &all).is_empty());
+    }
+
+    /// The origin and the root are two places where node 0 doesn't stand at
+    /// the object's origin.
+    #[test]
+    fn the_origin_is_held_by_node_zero() {
+        let rule = MarkerRule { empty: MarkerFallback::Origin, missing: MarkerFallback::Root, most: 1 };
+        let model = model(Vec::new());
+        assert_eq!(model.find(OBJECT, "", &[], &rule)[0].local, translation([0.0, 0.0, -1.0]));
+        assert_eq!(model.find(OBJECT, "lamp", &[], &rule)[0].local, IDENTITY_TRANSFORM);
+        assert_eq!(ObjectModel::default().find(OBJECT, "", &[], &rule)[0].local, IDENTITY_TRANSFORM);
+    }
 }

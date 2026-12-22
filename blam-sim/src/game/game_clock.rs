@@ -1,155 +1,236 @@
-//! The clock frame-advanced simulations step by: how a frame's gap becomes
-//! steps, and where a simulation picks up after a stall.
+//! The clock a simulation steps by: how a frame's time becomes steps, and
+//! where a simulation picks up after a stall, a scrub or a new load.
+//!
+//! The world's own clock is [`WorldClock`](crate::game::world_clock::WorldClock);
+//! each family of effects keeps a [`SimClock`] beside its state and a
+//! [`StepPolicy`] beside its rules.
 
-/// How far a frame can trail the last before the gap counts as a stall (a
-/// hidden pane, a long load) and is skipped rather than replayed tick by tick.
-const MOST_FRAME_GAP: f32 = 1.0;
+/// One tick of the games from Halo 2 on, in seconds.
+const TICK: f64 = 1.0 / 60.0;
 
-/// Where a simulation at `now` picks up to reach `time`: no further back than
-/// its own `rollback` (what a reset steps through to settle) and one frame
-/// gap, so a stall never makes one frame simulate minutes.
-pub fn resume_point(now: f32, time: f32, rollback: f32) -> f32 {
-    now.max(time - rollback - MOST_FRAME_GAP)
+/// The longest gap that is stepped through. A longer one is a stall (a hidden
+/// pane, a long load) and is skipped, so that no frame simulates minutes.
+const LONGEST_GAP: f64 = 1.0;
+
+/// What a sum of tick lengths may be short of a whole tick by rounding, in
+/// ticks.
+const TICK_SLACK: f64 = 1e-4;
+
+/// How a family turns frame time into steps (a constant beside the family).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StepPolicy {
+    /// Once per rendered frame by its length, at most two ticks of 1/60 s; a longer gap runs as frames of 1/60 s, a gap over 1 s is
+    /// skipped. Halo 2 on: particles, trails, widgets; Halo CE: `pctl`, wind, fog screen.
+    ///
+    /// The games advance these once per rendered frame, by that frame's time
+    /// (`game_frame`, `effects_frame_advance`), which `game_time_update` holds
+    /// to two ticks.
+    PerFrame,
+    /// Whole ticks of 1/`rate` s owed since the last step, at most `most` a frame (Halo CE effects, contrails, widgets: 30, 2).
+    ///
+    /// The part of a tick that is left stays owed: [`SimClock::last`] stands on
+    /// the last tick, and `(time - last) * rate` is how far the frame is into
+    /// the next one.
+    OwedTicks { rate: f32, most: u32 },
 }
 
-/// The longest frame a frame-advanced simulation takes in one step: Halo 3
-/// and ODST's two 60 Hz ticks (`game_time_update` caps a frame's `game_dt` at
-/// them), the shortest cap of the games.
-const MOST_FRAME_STEP: f32 = 1.0 / 30.0;
-
-/// How long each frame of a longer gap is: a reset's pre-roll, which no game
-/// has, or a stall `resume_point` let through.
-const PRE_ROLL_FRAME: f32 = 1.0 / 60.0;
-
-/// The steps a frame-advanced simulation takes from `last` to `time`. Every
-/// game advances its particles, contrails and most widgets once per rendered frame,
-/// by that frame's time (`game_frame`, `effects_frame_advance`): a preview
-/// frame is one step of its own length, and a longer gap runs as
-/// [`PRE_ROLL_FRAME`]s.
-pub fn frame_steps(
-    last: f32,
-    time: f32,
-) -> impl Iterator<Item = f32> {
-    let gap = time - last;
-    let count = if gap <= 0.0 {
-        0
-    } else if gap <= MOST_FRAME_STEP {
-        1
-    } else {
-        (gap / PRE_ROLL_FRAME).ceil() as usize
-    };
-    std::iter::repeat_n(gap / count.max(1) as f32, count)
-}
-
-/// When a frame-advanced simulation last ran to, none before its first frame,
-/// and the load it ran for. Every simulation starts again when it has never
-/// run, the preview's time went back (a scrub, a replay) or it last ran for
-/// another load (a `ModelPreviewData::geometry_id`, minted per load), picks up
-/// at [`resume_point`] and records the frame's time once it has stepped
-/// there. Keyed on the load, not the length of what it runs: a list swapped
-/// for another of the same length starts again too.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+/// A simulation's own time. All times are the world clock's (`f64`, never wrapped).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SimClock {
-    last: Option<f32>,
+    /// Where the last step ended; `None` before the first frame.
+    last: Option<f64>,
+    /// The load it runs for. Compared rather than the length of what it runs:
+    /// a list swapped for another of the same length starts again too.
     load: u64,
 }
 
 impl SimClock {
-    /// A clock for `load` that last ran to `at`: a simulation that starts
-    /// settled, or with its pre-roll still to step.
-    pub const fn starting_at(at: f32, load: u64) -> Self {
-        Self { last: Some(at), load }
-    }
-
-    /// Whether a simulation must start again to reach `time` for `load`: it
-    /// has never run, `time` is behind where it last ran to, or it ran for
-    /// another load. It belongs to `load` from here on, so the caller starts
-    /// it again when this says so.
-    pub fn needs_reset(&mut self, time: f32, load: u64) -> bool {
-        let stale = self.last.is_none_or(|last| time < last) || self.load != load;
+    /// Runs `step(end_time, dt)` as `policy` says. First call, time going back or another `load`: calls `reset` and starts `pre_roll`
+    /// seconds before `time` (particles 6, Halo 2 contrails 4, flags 5, everything else 0). Returns whether anything ran.
+    ///
+    /// A `reset` counts as something that ran, also when no step follows it. A
+    /// pre-roll is stepped through whole, whatever the policy's most; on any
+    /// other frame what is owed beyond that is dropped, the latest is run. Of a
+    /// stall only the last second is run, and of a tick family's the last
+    /// `most` ticks. A `time` that is not a number runs nothing.
+    pub fn advance(&mut self, time: f64, load: u64, policy: &StepPolicy, pre_roll: f32, reset: &mut dyn FnMut(), step: &mut dyn FnMut(f64, f32)) -> bool {
+        if !time.is_finite() {
+            return false;
+        }
+        let kept = self.last.filter(|&last| self.load == load && time >= last);
         self.load = load;
-        stale
+        let fresh = kept.is_none();
+        let last = match kept {
+            Some(last) => last,
+            None => {
+                reset();
+                time - f64::from(pre_roll.max(0.0))
+            }
+        };
+        let stepped = match *policy {
+            StepPolicy::PerFrame => {
+                let from = if fresh { last } else { last.max(time - LONGEST_GAP) };
+                self.last = Some(time);
+                per_frame(from, time, step)
+            }
+            StepPolicy::OwedTicks { rate, most } => {
+                let rate = f64::from(rate.max(1.0));
+                let owed = ((time - last) * rate + TICK_SLACK).floor().max(0.0);
+                let run = if fresh { owed } else { owed.min(f64::from(most)) };
+                // Ticks count from `last`, not from the end: the grid of the
+                // ticks does not move when some of them are dropped.
+                self.last = Some(last + owed / rate);
+                let first = (owed - run) as u64 + 1;
+                for tick in first..=owed as u64 {
+                    step(last + tick as f64 / rate, (1.0 / rate) as f32);
+                }
+                run > 0.0
+            }
+        };
+        fresh || stepped
     }
 
-    /// Start again from `at`: the frame's time, or that less a pre-roll.
-    pub fn start(&mut self, at: f32) {
-        self.last = Some(at);
-    }
-
-    /// Where it last ran to.
-    pub fn last(self) -> Option<f32> {
+    /// Where it last ran to, `None` before its first frame.
+    pub fn last(self) -> Option<f64> {
         self.last
     }
+}
 
-    /// Record that it ran to `time`.
-    pub fn record(&mut self, time: f32) {
-        self.last = Some(time);
+/// The steps from `from` to `time`: one of the gap's own length up to two
+/// ticks, else frames of one tick, evened out so that the last ends at `time`.
+fn per_frame(from: f64, time: f64, step: &mut dyn FnMut(f64, f32)) -> bool {
+    let gap = time - from;
+    if gap <= 0.0 {
+        return false;
     }
-
-    /// Where it picks up to reach `time`, no further back than `rollback`
-    /// ([`resume_point`]); `time` itself before its first frame.
-    pub fn resume(self, time: f32, rollback: f32) -> f32 {
-        resume_point(self.last.unwrap_or(time), time, rollback)
+    let ticks = gap / TICK;
+    // A little over two ticks is a frame at 30 a second whose length wobbles,
+    // not one that needs three steps.
+    let count = if ticks <= 2.0 + TICK_SLACK { 1 } else { ticks.round() as u64 };
+    let dt = gap / count as f64;
+    for index in 1..count {
+        step(from + dt * index as f64, dt as f32);
     }
+    step(time, dt as f32);
+    true
+}
 
-    /// The time since it last ran, none before its first frame, recording
-    /// `time`: for a simulation that steps once a frame by the frame's gap.
-    pub fn gap(&mut self, time: f32) -> f32 {
-        let gap = time - self.last.unwrap_or(time);
-        self.last = Some(time);
-        gap
+/// How a function input named `game time` counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeWrap {
+    /// The fraction of the second, +12 of the clock: light volumes, tracers,
+    /// trails and beams (Reach 0x1409656C0, 0x14092DF60; Halo 4 0x140A5C890,
+    /// 0x140A5CD60).
+    Fraction,
+    /// Seconds, wrapped at 7,200 to -7,200, +24 of the clock: particles, screen
+    /// effects, lens flares, cheap emitters, cheap lights, materials (Reach
+    /// 0x1409293B0, 0x140B92DE0, 0x140B95CB0; Halo 4 0x1409B60E0, 0x140C2AC80).
+    Seconds7200,
+}
+
+/// `game time` at `time`, as the clock the games step once per rendered frame
+/// gives it (Reach 0x140B87330, the clock 0x145596FF8; Halo 4 0x140C769F0).
+/// Worked out in `f64`, so that it does not coarsen as a level runs on.
+pub fn game_time_input(wrap: TimeWrap, time: f64) -> f32 {
+    if !time.is_finite() {
+        return 0.0;
+    }
+    match wrap {
+        // Rounding to `f32` may reach 1, which is the next second's 0.
+        TimeWrap::Fraction => {
+            let part = (time - time.floor()) as f32;
+            if part < 1.0 { part } else { 0.0 }
+        }
+        TimeWrap::Seconds7200 => ((time + 7200.0).rem_euclid(14_400.0) - 7200.0) as f32,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::game::game_clock::*;
+    use super::*;
 
-    /// A simulation steps through an ordinary frame and its own reset rollback,
-    /// but a stall picks up just short of the frame instead of replaying it.
-    #[test]
-    fn a_stalled_simulation_skips_rather_than_replays() {
-        assert_eq!(resume_point(10.0, 10.02, 0.0), 10.0, "an ordinary frame");
-        assert_eq!(resume_point(4.0, 10.0, 6.0), 4.0, "a reset's own rollback");
-        let resumed = resume_point(10.0, 610.0, 6.0);
-        assert!(
-            (603.0..610.0).contains(&resumed),
-            "ten minutes behind: {resumed}"
-        );
+    /// What a call did: whether it reset, and the steps it ran.
+    fn ran(clock: &mut SimClock, time: f64, load: u64, policy: StepPolicy, pre_roll: f32) -> (bool, Vec<(f64, f32)>) {
+        let (mut reset, mut steps) = (false, Vec::new());
+        let any = clock.advance(time, load, &policy, pre_roll, &mut || reset = true, &mut |end, dt| steps.push((end, dt)));
+        assert_eq!(any, reset || !steps.is_empty());
+        (reset, steps)
     }
 
-    /// A frame is one step of its own length, up to Halo 3's cap of two ticks; a
-    /// longer gap runs as 60 Hz frames that add up to it, and no gap runs none.
-    #[test]
-    fn a_frame_is_one_step_and_a_longer_gap_is_many() {
-        let steps = |last: f32, time: f32| frame_steps(last, time).collect::<Vec<_>>();
-        assert_eq!(steps(10.0, 10.0), [] as [f32; 0], "no time");
-        assert_eq!(steps(10.0, 9.0), [] as [f32; 0], "time going back");
-        assert_eq!(steps(0.0, 0.25 / 30.0), [0.25 / 30.0], "a 120 fps frame");
-        assert_eq!(steps(0.0, 1.0 / 30.0), [1.0 / 30.0], "the longest one step");
-        let gap = steps(0.0, 1.0);
-        assert_eq!(gap.len(), 60, "a second's gap");
-        assert!((gap.iter().sum::<f32>() - 1.0).abs() < 1e-5);
-        assert!(gap.iter().all(|step| (step - 1.0 / 60.0).abs() < 1e-6));
+    fn length(steps: &[(f64, f32)]) -> f32 {
+        steps.iter().map(|(_, dt)| dt).sum()
     }
 
-    /// A clock restarts before its first frame, when time goes back and when
-    /// the load it ran for is another, and otherwise picks up where it was.
+    /// A clock restarts before its first frame, when time goes back and for
+    /// another load, and otherwise picks up where it was.
     #[test]
-    fn a_sim_clock_restarts_only_when_new_behind_or_another_load() {
+    fn a_clock_restarts_only_when_new_behind_or_for_another_load() {
         let mut clock = SimClock::default();
-        assert!(clock.needs_reset(0.0, 1), "never run");
-        assert_eq!(clock.resume(5.0, 4.0), 5.0, "nothing before the first frame");
-        clock.start(5.0 - 4.0);
-        assert!(!clock.needs_reset(5.0, 1));
-        assert_eq!(clock.resume(5.0, 4.0), 1.0, "a reset's pre-roll");
-        clock.record(5.0);
-        assert!(clock.needs_reset(4.9, 1), "time went back");
-        assert!((clock.gap(5.25) - 0.25).abs() < 1e-6);
-        assert_eq!(clock.last(), Some(5.25));
-        assert!(clock.needs_reset(5.5, 2), "another load, however long its list");
-        assert!(!clock.needs_reset(5.5, 2), "it belongs to that load now");
-        assert!(!SimClock::starting_at(1.0, 3).needs_reset(2.0, 3), "started settled");
-        assert_eq!(SimClock::default().gap(3.0), 0.0, "no gap before the first frame");
+        let (reset, steps) = ran(&mut clock, 5.0, 1, StepPolicy::PerFrame, 4.0);
+        assert!(reset, "never run");
+        assert_eq!(steps.len(), 240, "the whole pre-roll, in ticks");
+        assert!((length(&steps) - 4.0).abs() < 1e-3);
+        assert_eq!(clock.last(), Some(5.0));
+        assert_eq!(ran(&mut clock, 5.0, 1, StepPolicy::PerFrame, 4.0), (false, Vec::new()), "no time passed");
+        assert!(ran(&mut clock, 4.9, 1, StepPolicy::PerFrame, 0.0).0, "time went back");
+        assert!(ran(&mut clock, 5.0, 2, StepPolicy::PerFrame, 0.0).0, "another load");
+        assert!(!ran(&mut clock, 5.1, 2, StepPolicy::PerFrame, 0.0).0, "it belongs to that load now");
+        assert_eq!(ran(&mut clock, f64::NAN, 2, StepPolicy::PerFrame, 0.0), (false, Vec::new()));
+        assert_eq!(clock.last(), Some(5.1));
+    }
+
+    /// A frame is one step of its own length up to two ticks; a longer gap runs
+    /// as ticks that add up to it; of a stall only the last second runs.
+    #[test]
+    fn a_frame_is_one_step_a_longer_gap_is_many_and_a_stall_is_skipped() {
+        let mut clock = SimClock::default();
+        ran(&mut clock, 100.0, 1, StepPolicy::PerFrame, 0.0);
+        let mut now = 100.0;
+        for frame in [1.0 / 144.0, 1.0 / 60.0, 1.0 / 30.0, 0.033_33] {
+            now += frame;
+            let (_, steps) = ran(&mut clock, now, 1, StepPolicy::PerFrame, 0.0);
+            assert_eq!(steps.len(), 1, "a frame of {frame}");
+            assert!((f64::from(steps[0].1) - frame).abs() < 1e-6);
+            assert_eq!(steps[0].0, now);
+        }
+        now += 0.5;
+        let (_, steps) = ran(&mut clock, now, 1, StepPolicy::PerFrame, 0.0);
+        assert_eq!(steps.len(), 30);
+        assert!((length(&steps) - 0.5).abs() < 1e-4);
+        assert_eq!(steps.last().map(|step| step.0), Some(now));
+        now += 600.0;
+        let (reset, steps) = ran(&mut clock, now, 1, StepPolicy::PerFrame, 6.0);
+        assert!(!reset);
+        assert_eq!(steps.len(), 60, "ten minutes behind");
+    }
+
+    /// Halo CE's ticks: none on a frame shorter than one, never more than two,
+    /// and the part of a tick left over is not lost.
+    #[test]
+    fn owed_ticks_keep_their_part_and_their_most() {
+        let policy = StepPolicy::OwedTicks { rate: 30.0, most: 2 };
+        let mut clock = SimClock::default();
+        assert_eq!(ran(&mut clock, 1.0, 1, policy, 0.0), (true, Vec::new()));
+        let mut count = 0;
+        for frame in 1..=144 {
+            count += ran(&mut clock, 1.0 + f64::from(frame) / 144.0, 1, policy, 0.0).1.len();
+        }
+        assert_eq!(count, 30, "one second, whatever the frame rate");
+        let (_, steps) = ran(&mut clock, 2.0 + 10.5 / 30.0, 1, policy, 0.0);
+        assert_eq!(steps.len(), 2, "ten ticks owed");
+        assert!((steps[1].0 - (2.0 + 10.0 / 30.0)).abs() < 1e-3);
+        let part = (2.0 + 10.5 / 30.0 - clock.last().unwrap_or(0.0)) * 30.0;
+        assert!((part - 0.5).abs() < 1e-3, "half a tick into the next: {part}");
+        let (_, steps) = ran(&mut clock, 9.0, 2, policy, 5.0);
+        assert_eq!(steps.len(), 150, "a pre-roll is whole");
+    }
+
+    #[test]
+    fn game_time_wraps_as_each_reader_counts_it() {
+        assert!((game_time_input(TimeWrap::Fraction, 100_000.25) - 0.25).abs() < 1e-6);
+        assert_eq!(game_time_input(TimeWrap::Fraction, 1.0 - 1e-12), 0.0);
+        assert_eq!(game_time_input(TimeWrap::Seconds7200, 12.5), 12.5);
+        assert_eq!(game_time_input(TimeWrap::Seconds7200, 7200.0), -7200.0);
+        assert_eq!(game_time_input(TimeWrap::Seconds7200, 14_401.0), 1.0);
     }
 }

@@ -26,6 +26,7 @@
 //! no table read and reads Halo 4's.
 
 use blam_tags::game::GameId;
+use blam_tags_definitions::runtime::TagReference;
 
 use crate::objects::object_placement::ObjectType;
 
@@ -105,6 +106,12 @@ pub fn object_group_tag(game: GameId, group: &str) -> Option<[u8; 4]> {
 /// The type of `game` whose group is named `group`.
 pub fn object_type_of_group(game: GameId, group: &str) -> Option<ObjectType> {
     object_type_definitions(game).iter().find(|d| d.group_name == group).map(|d| d.object_type)
+}
+
+/// The type of the object `tag` names; `None` for a reference to no object of
+/// the game.
+pub fn object_type_of_tag(game: GameId, tag: &TagReference) -> Option<ObjectType> {
+    object_type_from_group_tag(game, tag.group?.to_be_bytes())
 }
 
 #[cfg(test)]
