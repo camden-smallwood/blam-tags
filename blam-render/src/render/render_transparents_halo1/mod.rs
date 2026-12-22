@@ -253,7 +253,7 @@ impl CeRipplePicture {
                 return first;
             }
         }
-        if cx.input.layers.shown(Layer::Structure)
+        if cx.input.layers.shown(Layer::Structure) && cx.input.layers.shown(Layer::Water)
             && let Some(surfaces) = &view.surfaces
         {
             for &(slot, part, _) in &surfaces.indices(TRANSPARENT_WATER).runs {

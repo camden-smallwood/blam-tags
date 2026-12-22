@@ -108,7 +108,9 @@ impl GameLoad for Halo1Load {
         features.push(Some(Layer::Lights), lights);
         features.push(Some(Layer::Structure), surfaces.as_ref().map(|_| CeReflections));
         features.push(Some(Layer::Fog), surfaces.as_ref().map(|_| CeStructureFog));
-        features.push(Some(Layer::Water), outputs.take::<CeRipplePicture>(RIPPLES));
+        // Sky and model shaders also consume the ripple chain when the
+        // structure's water pass is hidden. Its source follows visibility.
+        features.push(None, outputs.take::<CeRipplePicture>(RIPPLES));
         features.push(Some(Layer::Water), Some(CeWater));
         features.push(Some(Layer::Objects), shields);
         features.push(Some(Layer::Objects), outputs.take::<EffectLayer>(ANTENNAS));
