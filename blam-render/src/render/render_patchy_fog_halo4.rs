@@ -201,7 +201,10 @@ fn proj_to_world_relative(view: &View) -> Option<[f32; 16]> {
             column[axis] -= eye * column[3];
         }
     }
-    Some(std::array::from_fn(|i| matrix[i / 4][i % 4]))
+    // patchy_prepass_vs multiplies the clip row by the transpose of this
+    // uniform. Upload rows, as for the atmospheric fog inverse. Otherwise
+    // reconstructed w varies across the quad and splits the fog diagonally.
+    Some(std::array::from_fn(|i| matrix[i % 4][i / 4]))
 }
 
 fn patchy_values(c: &PatchyConstants) -> Vec<(Option<u32>, &'static str, OverrideValue)> {
@@ -237,10 +240,24 @@ mod tests {
     #[test]
     fn projective_sheet_coordinates_are_relative_to_each_eye() {
         let rules = blam_sim::camera::camera_rules::CameraRules::HALO4;
-        let view = blam_sim::camera::flying_camera::FlyingCamera::default().view(&rules, [640, 360]);
+        let view = blam_sim::camera::flying_camera::FlyingCamera {
+            position: blam_tags::math::RealPoint3d { x: -28.06, y: 11.70, z: 18.84 },
+            yaw: -1.21, pitch: 0.30, ..Default::default()
+        }.view(&rules, [640, 360]);
         let inverse = proj_to_world_relative(&view).expect("perspective camera");
         let z = view.projection[3][2] - view.projection[2][2];
-        let center: [f32; 4] = std::array::from_fn(|axis| inverse[8 + axis] * z + inverse[12 + axis]);
+        let project = |x, y| -> [f32; 4] {
+            std::array::from_fn(|axis| {
+                let row = &inverse[axis * 4..];
+                row[0] * x + row[1] * y + row[2] * z + row[3]
+            })
+        };
+        let center = project(0.0, 0.0);
+        for x in [-1.0, 1.0] {
+            for y in [-1.0, 1.0] {
+                assert!((project(x, y)[3] - 1.0).abs() < 0.0001);
+            }
+        }
         for (value, forward) in center[..3].iter().zip(view.forward) {
             assert!((value / center[3] - forward).abs() < 0.0001);
         }
