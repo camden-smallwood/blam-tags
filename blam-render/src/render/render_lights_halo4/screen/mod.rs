@@ -122,14 +122,14 @@ impl H4ScreenLights {
             forward_limit: None,
             forward_spots: Vec::new(),
         };
-        feature.update(0.0, cx.effects);
+        feature.update(0.0, None, cx.effects);
         Ok(Some(feature))
     }
 
     /// The forward rerender belongs to the same ordered list as screen lights.
     pub fn set_forward(&mut self, forward: &H4ForwardLights, effects: &EffectWorld) {
         self.forward_limit = Some(forward.limit);
-        self.update(0.0, effects);
+        self.update(0.0, None, effects);
     }
 
     /// After layer merge, the shared caster table has its final slot IDs.
@@ -149,7 +149,7 @@ impl H4ScreenLights {
         Ok(())
     }
 
-    fn update(&mut self, seconds: f64, effects: &EffectWorld) {
+    fn update(&mut self, seconds: f64, eye: Option<[f32; 3]>, effects: &EffectWorld) {
         self.lights.clear();
         self.kinds.clear();
         let lights = &mut self.lights;
@@ -158,7 +158,7 @@ impl H4ScreenLights {
         self.forward_spots.clear();
         let forward = &mut self.forward_spots;
         let draws_forward_lights = self.forward_limit.is_some();
-        self.list.step(seconds, effects, &mut |now| {
+        self.list.step(seconds, eye, effects, &mut |now| {
             if draws_forward(now.light) {
                 if !draws_forward_lights {
                     return None;
@@ -233,7 +233,7 @@ impl LayerOutput for H4ScreenLights {
 
 impl FrameFeature<Halo4Game> for H4ScreenLights {
     fn step(&mut self, cx: &StepContext<'_>, sim: &mut SimWorld) {
-        self.update(cx.moment.time, &sim.effects);
+        self.update(cx.moment.time, cx.views.first().map(|view| view.position), &sim.effects);
     }
 
     fn view(&self, cx: &ViewContext<'_>, state: &mut Halo4ViewState, out: &mut Halo4View) {

@@ -129,7 +129,11 @@ impl PictureEnd {
         let textures = cx.materials()?.textures.clone();
         let bloom = BloomRules::of(game).map(BloomChain::new);
         let fxaa = rules.fxaa.map(|source| FxaaPass::load(cx, sink, source)).transpose()?.flatten();
-        let motion = rules.motion_blur.map(|source| MotionBlurPass::load(cx, sink, source)).transpose()?.flatten();
+        // Halo 3 Sapien 0x140843E40 and ODST 0x1408CBF30 consult the
+        // selected throttle row before choosing the motion-blur shader.
+        let motion = rules.motion_blur
+            .filter(|_| !cx.level.is_some_and(|level| level.throttles.set.flags.disable_motion_blur))
+            .map(|source| MotionBlurPass::load(cx, sink, source)).transpose()?.flatten();
         let shafts = (game == GameId::Halo3 && !cx.level.is_some_and(|level| level.throttles.set.flags.disable_light_shafts))
             .then(ScreenShafts::new);
         let shaders = ScreenShaders::load(cx, sink)?;

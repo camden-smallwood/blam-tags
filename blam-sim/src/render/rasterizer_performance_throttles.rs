@@ -20,6 +20,8 @@ pub struct ThrottleSet {
     pub max_cpu_lights: Option<u16>,
     pub max_gpu_lights: Option<u16>,
     pub max_forward_lights: Option<u16>,
+    /// Halo 4/H2A's signed effect-light admission threshold; nonpositive disables it.
+    pub max_effect_lights: Option<i32>,
     pub effect_lod_scale: Option<f32>,
     pub object_lod_scale: Option<f32>,
     pub instance_lod_scale: Option<f32>,
@@ -35,6 +37,7 @@ pub struct ThrottleSet {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ThrottleFlags {
+    pub disable_motion_blur: bool,
     pub disable_fxaa: bool,
     pub disable_light_shafts: bool,
     pub disable_patchy_fog: bool,
@@ -56,6 +59,7 @@ impl ThrottleSet {
         let count = |name| row.read_int_any(name).and_then(|n| u16::try_from(n).ok());
         Self {
             flags: ThrottleFlags {
+                disable_motion_blur: flag("disable motion blur"),
                 disable_fxaa: flag("disable anti aliasing") || flag("disable fxaa"),
                 disable_light_shafts: flag("disable light shafts"),
                 disable_patchy_fog: flag("disable patchy fog"),
@@ -75,6 +79,7 @@ impl ThrottleSet {
             max_cpu_lights: count("max cpu dynamic lights"),
             max_gpu_lights: count("max gpu dynamic lights"),
             max_forward_lights: count("max forward dynamic lights"),
+            max_effect_lights: row.read_int_any("max effect lights (screenspace)").and_then(|n| i32::try_from(n).ok()),
             effect_lod_scale: real("effect lod distance scale"),
             object_lod_scale: real("object lod threshold modifier").or_else(|| real("object fade modifier")),
             instance_lod_scale: real("structure instance lod modifier").or_else(|| real("IO fade modifier")),

@@ -14,8 +14,11 @@
 //! (`structures::structure_lighting_info_halo4`, `objects::object_lights_halo4`,
 //! `render::render_lights_halo4`).
 
+use std::collections::BTreeMap;
+
 use blam_shade::interface::TextureKind;
 use blam_sim::effects::effect_world::{EffectWorld, PartKey};
+use blam_sim::effects::effects::started::RunId;
 use blam_sim::objects::light_definitions::{LightDefinition, LitLight};
 use blam_sim::objects::light_locations::{LightListing, LightPartition};
 use blam_sim::objects::light_world::{LightWorld, RunningLight};
@@ -30,7 +33,7 @@ use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::structures::structure_lighting_info_halo4::{Halo4DynamicLight, Halo4GoboTile};
 use blam_sim::visibility::visibility_collection::VisibilityRegion;
 use blam_sim::visibility::visibility_projections_and_volumes::{SphereTest, visibility_volume_test_sphere};
-use blam_tags::math::real_math::BoundingSphere;
+use blam_tags::math::real_math::{BoundingSphere, distance};
 use blam_tags_definitions::runtime::TagReference;
 
 use crate::main::preview_load::{LoadCx, LoadError};
@@ -111,6 +114,8 @@ struct LightList {
     /// Of a level, whose clusters list its lights. An object by itself is seen
     /// whole, with all of its lights.
     in_level: bool,
+    disable_object_attachment_lights: bool,
+    effect_light_cap: EffectLightCap,
     level: Vec<LevelRow>,
     /// As [`LightWorld::iter`] gives them.
     attached: Vec<AttachedRow>,
@@ -123,6 +128,32 @@ struct LightList {
     /// Places of the lights in no cluster's list.
     unlisted: Vec<u32>,
     shining: Vec<Shining>,
+}
+
+/// The effect carries the result of the cap check for its whole run, including
+/// events that have not started yet (H4 `0x14064E970`, H2A `0x14064C850`).
+struct EffectLightCap {
+    limit: Option<usize>,
+    /// Effect lights submitted in the last frame with a view.
+    submitted: usize,
+    blocked: BTreeMap<RunId, bool>,
+}
+
+impl EffectLightCap {
+    fn new(limit: Option<i32>) -> Self {
+        let limit = limit.filter(|&limit| limit > 0).map(|limit| limit as usize);
+        Self { limit, submitted: 0, blocked: BTreeMap::new() }
+    }
+
+    fn admit_new_runs(&mut self, runs: impl IntoIterator<Item = RunId>) {
+        let Some(limit) = self.limit else { return };
+        let blocked = self.submitted >= limit;
+        self.blocked = runs.into_iter().map(|id| (id, self.blocked.get(&id).copied().unwrap_or(blocked))).collect();
+    }
+
+    fn blocks(&self, run: RunId) -> bool {
+        self.blocked.get(&run).copied().unwrap_or(false)
+    }
 }
 
 /// A light of the level's lighting infos.
@@ -183,10 +214,13 @@ impl LightList {
                 gobos.add(build, gobo, definition.gobo_placement.tile);
             }
         }
+        let throttles = cx.level.map(|level| &level.throttles.set);
         Ok(Self {
             rules: RenderRules::of(cx.game).shadows.lights,
             gobos,
             in_level: cx.level.is_some(),
+            disable_object_attachment_lights: throttles.is_some_and(|set| set.flags.disable_object_attachment_lights),
+            effect_light_cap: EffectLightCap::new(throttles.and_then(|set| set.max_effect_lights)),
             level,
             attached: Vec::new(),
             revision: None,
@@ -228,8 +262,11 @@ impl LightList {
 
     /// The lights as they are at `seconds`. `take` keeps one that gives light
     /// under the next place, 0 the first, and answers with what it reaches.
-    fn step(&mut self, seconds: f64, effects: &EffectWorld, take: &mut dyn FnMut(LightNow<'_>) -> Option<LightVolume>) {
+    fn step(&mut self, seconds: f64, eye: Option<[f32; 3]>, effects: &EffectWorld, take: &mut dyn FnMut(LightNow<'_>) -> Option<LightVolume>) {
         self.relist(effects);
+        self.effect_light_cap.admit_new_runs(effects.started.iter().map(|run| run.id));
+        let count_eye = self.effect_light_cap.limit.and(eye);
+        let mut submitted = 0;
         self.places.clear();
         self.unlisted.clear();
         self.shining.clear();
@@ -249,9 +286,23 @@ impl LightList {
             self.places.push(place);
         }
         for (running, row) in effects.lights.iter().zip(&self.attached) {
+            if attachment_light_is_disabled(self.disable_object_attachment_lights, running.cheap, running.made_by_effect)
+                || running.made_by_effect && self.effect_light_cap.blocks(RunId(row.key.run))
+            {
+                self.places.push(None);
+                continue;
+            }
             let light = attached_now(running, &effects.lights);
             let gobo = row.gobo.and_then(|place| self.gobos.0.get(place));
             let place = light.and_then(|light| {
+                // MCC counts effect submissions before draw-list and view
+                // rejection, but after the cheap light's own camera fade
+                // (H4 `0x1406486C0`, H2A `0x1406465B0`).
+                if running.made_by_effect && count_eye.is_some_and(|eye| {
+                    !running.cheap || effects.lights.camera_fade(row.key, distance(light.position, eye)) > 0.0
+                }) {
+                    submitted += 1;
+                }
                 let volume = take(LightNow { light: &light, gobo, casts: !running.policy.no_shadow })?;
                 self.shining.push(Shining {
                     volume,
@@ -266,6 +317,9 @@ impl LightList {
                 self.unlisted.extend(place);
             }
             self.places.push(place.filter(|_| !row.unlisted));
+        }
+        if count_eye.is_some() {
+            self.effect_light_cap.submitted = submitted;
         }
     }
 
@@ -320,6 +374,12 @@ impl LightList {
         self.revision = None;
         self.attached.clear();
     }
+}
+
+/// Both games skip the `gldf` attachment group only (H4 `0x140C9B000`,
+/// H2A `0x140C9E280`). The effect submission path has its own throttle.
+fn attachment_light_is_disabled(disable_attachments: bool, cheap: bool, made_by_effect: bool) -> bool {
+    disable_attachments && cheap && !made_by_effect
 }
 
 impl AttachedRow {
@@ -408,6 +468,47 @@ fn view_exposure(cx: &FrameContext<'_>, view: &Halo4View) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachment_throttle_skips_only_cheap_object_attachments() {
+        assert!(!attachment_light_is_disabled(false, true, false));
+        assert!(attachment_light_is_disabled(true, true, false));
+        assert!(!attachment_light_is_disabled(true, false, false));
+        assert!(!attachment_light_is_disabled(true, true, true));
+        assert!(!attachment_light_is_disabled(true, false, true));
+    }
+
+    #[test]
+    fn effect_cap_latches_at_creation_even_if_the_light_starts_later() {
+        let [old, same_frame, blocked, later] = [RunId(0), RunId(1), RunId(2), RunId(3)];
+        let mut cap = EffectLightCap::new(Some(2));
+        cap.submitted = 1;
+        cap.admit_new_runs([old, same_frame]);
+        assert!(!cap.blocks(old));
+        assert!(!cap.blocks(same_frame));
+
+        cap.submitted = 2;
+        cap.admit_new_runs([old, same_frame, blocked]);
+        assert!(!cap.blocks(old));
+        assert!(!cap.blocks(same_frame));
+        assert!(cap.blocks(blocked));
+
+        cap.submitted = 0;
+        cap.admit_new_runs([blocked, later]);
+        assert!(cap.blocks(blocked));
+        assert!(!cap.blocks(later));
+        assert!(!cap.blocked.contains_key(&old));
+    }
+
+    #[test]
+    fn missing_or_nonpositive_effect_cap_does_not_block_new_runs() {
+        for limit in [None, Some(0), Some(-1)] {
+            let mut cap = EffectLightCap::new(limit);
+            cap.submitted = 500;
+            cap.admit_new_runs([RunId(0)]);
+            assert!(!cap.blocks(RunId(0)));
+        }
+    }
 
     #[test]
     fn the_placed_light_fade_starts_at_200_and_cuts_at_255() {

@@ -125,14 +125,14 @@ impl H4ForwardLights {
             return Ok(None);
         }
         let mut feature = Self { spots: Vec::new(), limit: cx.level.map_or(20, |level| level.throttles.forward_lights), list: LightList::load(cx)? };
-        feature.update(0.0, cx.effects);
+        feature.update(0.0, None, cx.effects);
         Ok(Some(feature))
     }
 
-    fn update(&mut self, seconds: f64, effects: &EffectWorld) {
+    fn update(&mut self, seconds: f64, eye: Option<[f32; 3]>, effects: &EffectWorld) {
         self.spots.clear();
         let spots = &mut self.spots;
-        self.list.step(seconds, effects, &mut |now| {
+        self.list.step(seconds, eye, effects, &mut |now| {
             let (spot, volume) = ForwardSpot::of(&now)?;
             spots.push(spot);
             Some(volume)
@@ -146,7 +146,7 @@ impl LayerOutput for H4ForwardLights {
 
 impl FrameFeature<Halo4Game> for H4ForwardLights {
     fn step(&mut self, cx: &StepContext<'_>, sim: &mut SimWorld) {
-        self.update(cx.moment.time, &sim.effects);
+        self.update(cx.moment.time, cx.views.first().map(|view| view.position), &sim.effects);
     }
 
     fn view(&self, cx: &ViewContext<'_>, state: &mut Halo4ViewState, out: &mut Halo4View) {
