@@ -56,18 +56,22 @@ fn cylinder_about(lines: &mut OverlayLines, base: [f32; 3], up: [f32; 3], height
 /// One sound scenery's distance volumes (Ares `render_debug_sound_at_point`):
 /// nothing without distances.
 pub fn radius_lines(lines: &mut OverlayLines, s: &SoundSceneryMarker) {
-    let Some((min, max)) = s.distance else { return };
+    draw_radii(lines, s.position, s.up, s.volume, s.distance);
+}
+
+fn draw_radii(lines: &mut OverlayLines, position: [f32; 3], up: [f32; 3], volume: SoundVolume, distance: Option<(f32, f32)>) {
+    let Some((min, max)) = distance else { return };
     for (radius, color) in [(min, MINIMUM_COLOR), (max, MAXIMUM_COLOR)] {
         if radius <= 0.0 {
             continue;
         }
-        match s.volume {
-            SoundVolume::Sphere => glyph_sphere(lines, s.position, radius, color),
-            SoundVolume::Cylinder { height } => cylinder_about(lines, s.position, s.up, height, radius, color),
+        match volume {
+            SoundVolume::Sphere => glyph_sphere(lines, position, radius, color),
+            SoundVolume::Cylinder { height } => cylinder_about(lines, position, up, height, radius, color),
             SoundVolume::Pill { height } => {
-                cylinder_about(lines, s.position, s.up, height, radius, color);
-                glyph_sphere(lines, s.position, radius, color);
-                glyph_sphere(lines, add(s.position, scale(s.up, height)), radius, color);
+                cylinder_about(lines, position, up, height, radius, color);
+                glyph_sphere(lines, position, radius, color);
+                glyph_sphere(lines, add(position, scale(up, height)), radius, color);
             }
         }
     }
@@ -139,47 +143,30 @@ pub fn part_out(data: &SoundData, part: Part, hidden: &dyn Fn(&SubjectRef) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_sim::objects::object_placement::ObjectType;
-    use blam_sim::scenario::scenario::PlacementSource;
-    use blam_sim::scenario::scenario_subjects::{ElementIndex, SubjectBlockId};
-    use blam_sim::sound::sound_scenery::DistanceSource;
     use blam_tags::math::real_math::{length, minus as sub};
 
     use crate::render::render_debug::CIRCLE_SEGMENTS;
-
-    fn scenery(volume: SoundVolume, distance: Option<(f32, f32)>) -> SoundSceneryMarker {
-        SoundSceneryMarker {
-            subject: SubjectRef::element(PlacementSource::Scenario, SubjectBlockId::Object(ObjectType::SoundScenery), ElementIndex::new(&[0])),
-            name: None,
-            definition: Some("sound\\test".to_owned()),
-            position: [0.0, 0.0, 1.0],
-            up: [0.0, 0.0, 1.0],
-            volume,
-            distance,
-            distance_source: distance.map(|_| DistanceSource::Definition),
-            override_bounds: None,
-            loops: Vec::new(),
-        }
-    }
 
     /// A sphere sound draws its minimum and maximum spheres at those radii
     /// (every vertex at one of the two distances); with no distances it
     /// draws none (the control).
     #[test]
     fn sound_radii_are_the_distances_and_none_without_them() {
+        let position = [0.0, 0.0, 1.0];
+        let up = [0.0, 0.0, 1.0];
         let mut lines = OverlayLines::default();
-        radius_lines(&mut lines, &scenery(SoundVolume::Sphere, Some((0.7, 8.0))));
+        draw_radii(&mut lines, position, up, SoundVolume::Sphere, Some((0.7, 8.0)));
         assert_eq!(lines.len(), 2 * 3 * CIRCLE_SEGMENTS);
         for v in &lines.vertices {
-            let d = length(sub(v.position, [0.0, 0.0, 1.0]));
+            let d = length(sub(v.position, position));
             assert!((d - 0.7).abs() < 1e-4 || (d - 8.0).abs() < 1e-4, "{d}");
         }
         let mut none = OverlayLines::default();
-        radius_lines(&mut none, &scenery(SoundVolume::Sphere, None));
+        draw_radii(&mut none, position, up, SoundVolume::Sphere, None);
         assert!(none.is_empty());
         // A cylinder's circles sit at its base and `height` up its axis.
         let mut cylinder = OverlayLines::default();
-        radius_lines(&mut cylinder, &scenery(SoundVolume::Cylinder { height: 3.0 }, Some((1.0, 2.0))));
+        draw_radii(&mut cylinder, position, up, SoundVolume::Cylinder { height: 3.0 }, Some((1.0, 2.0)));
         assert!(cylinder.vertices.iter().all(|v| (v.position[2] - 1.0).abs() < 1e-4 || (v.position[2] - 4.0).abs() < 1e-4 || v.position[2] > 1.0 && v.position[2] < 4.0));
     }
 }

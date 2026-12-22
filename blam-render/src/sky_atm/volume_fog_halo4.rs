@@ -125,7 +125,7 @@ impl H4VolumeFog {
         }
 
         let build = cx.materials()?;
-        let depth = engine_texture(build, HALO4_VOLUME_FOG_SHADOW_GENERATE, 0, &["depth_sampler", "depth_samplerTexture"])?;
+        let depth = engine_texture(build, HALO4_VOLUME_FOG_SHADOW_GENERATE, 0, &["depth_sampler", "depth_samplerTexture", "depth_sampler_texture"])?;
         let fix = ShaderPass::engine(build, HALO4_VOLUME_FOG_SHADOW_GENERATE, 0).map_err(LoadError::Failed)?
             .entry(FIX).layout(fog_layout().id()).state(fix_state())
             .texture(depth, MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp()));
@@ -135,7 +135,7 @@ impl H4VolumeFog {
 
         // The technique's screen vertex is needed: it carries the nearest
         // part's projected depth, used to test the apply.
-        let volume_sampler = engine_texture(build, HALO4_VOLUME_FOG, 0, &["fog_volume_sampler", "fog_volume_samplerTexture"])?;
+        let volume_sampler = engine_texture(build, HALO4_VOLUME_FOG, 0, &["fog_volume_sampler", "fog_volume_samplerTexture", "fog_volume_sampler_texture"])?;
         let shader = explicit_shader_path(cx.tags, 25, "explicit pixel shader").map_err(LoadError::Failed)?;
         let apply_parts = Arc::clone(&parts);
         let apply = ShaderPass::technique(build, &shader, "_default", VertexType::Screen).map_err(LoadError::Failed)?

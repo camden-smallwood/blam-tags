@@ -81,8 +81,8 @@ impl H4ScreenFog {
                 .entry(entry).layout(fog_layout().id()).state(fog_state(case < 4));
             if case >= 4 {
                 let binding = |names| engine_texture(build, HALO4_SCREEN_ATMOSPHERIC_FOG, case as u16, names);
-                let depth = binding(&["ps_depth_samplerTexture", "ps_depth_sampler"][..])?;
-                let table = binding(&["ps_atmosphere_fog_tableTexture", "ps_atmosphere_fog_table"][..])?;
+                let depth = binding(&["ps_depth_samplerTexture", "ps_depth_sampler_texture", "ps_depth_sampler"][..])?;
+                let table = binding(&["ps_atmosphere_fog_tableTexture", "ps_atmosphere_fog_table_texture", "ps_atmosphere_fog_table"][..])?;
                 pass = pass.texture(depth, MaterialTexture::frame(TargetRef::Depth, SamplerState::point_clamp()))
                     .texture(table, MaterialTexture::frame(TABLE, SamplerState::bilinear_clamp()));
             }
@@ -231,7 +231,10 @@ pub(crate) fn engine_texture(
 ) -> Result<&'static str, LoadError> {
     let interface = build.shaders.reflect(&PassRequest::Engine { shader, case }).map_err(|error| LoadError::Failed(fault_text(&error)))?;
     names.iter().copied().find(|name| named_texture(&interface, name).is_some())
-        .ok_or_else(|| LoadError::Failed(format!("{} case {case}: none of {names:?} is a texture", shader.row().file)))
+        .ok_or_else(|| {
+            let reflected: Vec<_> = interface.textures.iter().map(|binding| binding.name.as_str()).collect();
+            LoadError::Failed(format!("{} case {case}: expected one of {names:?}, found textures {reflected:?}", shader.row().file))
+        })
 }
 
 pub(crate) fn screen_material(sink: &mut SceneSink, pass: ShaderPass) -> Result<MaterialId, LoadError> {
@@ -251,7 +254,7 @@ pub(crate) fn screen_row(sink: &mut SceneSink, materials: &[MaterialId], kit_lay
         }
     }
     let parts = materials.iter().map(|&material| MeshPart::new(0, 6, material)).collect();
-    let mesh = sink.mesh(MeshDesc::new(layout, vertices, vec![0, 1, 2, 2, 1, 3], parts, Aabb { min: [-1.0, -1.0, 0.0], max: [1.0, 1.0, 0.0] }));
+    let mesh = sink.mesh(MeshDesc::new(layout, vertices, vec![0u32, 1, 2, 2, 1, 3], parts, Aabb { min: [-1.0, -1.0, 0.0], max: [1.0, 1.0, 0.0] }));
     sink.instance(Instance {
         mesh, transform: IDENTITY_TRANSFORM,
         lighting: InstanceLighting::None, cubemap: None, fade: FadeRange::default(), cluster: None,

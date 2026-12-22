@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use blam_shade::engine_constants::EngineConstant;
 use blam_shade::interface::TextureKind;
-use blam_sim::camera::flying_camera::{FLYING_CAMERA_FOV_Y, FlyingCamera};
+use blam_sim::camera::camera_rules::CameraRules;
+use blam_sim::camera::flying_camera::FlyingCamera;
 use blam_sim::cubemaps::cubemap::{instance_cubemap, structure_part_cubemap};
 use blam_sim::objects::object_placement::ObjectOrigin;
 use blam_sim::physics::collisions::LeafLocator;
@@ -21,7 +22,8 @@ use blam_sim::scenario::scenario_zone_state::{BspLightingInfo, LoadedBsp, Loaded
 use blam_sim::structures::instance_collector::CollectorRules;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_sim::structures::structure_lighting_info_halo4::{Halo4GoboTile, analytic_light_info};
-use blam_sim::structures::structures::{InstanceInfo, StructureBspModel};
+use blam_sim::structures::structure_instance_imposters_reach::POLICY_NEVER_OR_RAINBOW;
+use blam_sim::structures::structures::{ImposterPolicy, InstanceInfo, StructureBspModel};
 use blam_sim::visibility::visibility_collection::FadeRange;
 use blam_tags::game::GameId;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
@@ -276,9 +278,11 @@ struct DressedMeshKey {
     instanced: bool,
     light: LightKind,
     sources: Vec<(usize, usize)>,
-    streams: Vec<(Option<VertexStream>, Option<(BufferId, u32, u32)>)>,
+    streams: Vec<DressedStreamKey>,
     halo2_section: Option<u16>,
 }
+
+type DressedStreamKey = (Option<VertexStream>, Option<(BufferId, u32, u32)>);
 
 impl<R: StructureRules> StructureDresser<R> {
     pub fn dress(&mut self, cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<StructureLayer, LoadError> {
@@ -331,7 +335,7 @@ impl<R: StructureRules> StructureDresser<R> {
         let ids = library.build(cx, sink, |key| {
             let inputs = by_key.get(key).and_then(|bsp| inputs.get(bsp)).cloned().unwrap_or_default();
             if game == GameId::Halo2 {
-                H2StructureRules.materials(materials, key, inputs)
+                H2StructureRules.materials(materials, key, &inputs)
             } else {
                 self.rules.material(materials, key, inputs).into_iter().collect()
             }
@@ -483,7 +487,10 @@ fn collect_placements<'a>(
 fn fade_of(level: &LoadedLevel, bsp: &LoadedBsp, at: usize, info: &InstanceInfo) -> FadeRange {
     let built = bsp.imposters.as_ref().map(|imposters| &imposters.build);
     let distance = built.and_then(|built| *built.transition_distances.get(at)?);
-    let policy = built.and_then(|built| *built.policies.get(at)?).unwrap_or(info.imposter_policy.stored() as i8);
+    let keeps_instance = built.and_then(|built| *built.policies.get(at)?).map_or_else(
+        || matches!(info.imposter_policy, ImposterPolicy::Never) || info.imposter_policy == ImposterPolicy::Other(POLICY_NEVER_OR_RAINBOW as u8),
+        |policy| policy == POLICY_NEVER_OR_RAINBOW,
+    );
     let lod = structure_lod_modifier(level);
     match level.scenario.game {
         GameId::Halo3 | GameId::Halo3Odst => {
@@ -496,7 +503,7 @@ fn fade_of(level: &LoadedLevel, bsp: &LoadedBsp, at: usize, info: &InstanceInfo)
         }
         GameId::Halo4 | GameId::Halo2Amp => {
             let distance = distance.unwrap_or(info.imposter_transition_distance);
-            if bsp.structure.instance_imposters.is_some() && policy != 5 && distance > 0.0 {
+            if bsp.structure.instance_imposters.is_some() && !keeps_instance && distance > 0.0 {
                 FadeRange::transition_lod(distance, lod)
             } else {
                 FadeRange::default()
@@ -862,7 +869,7 @@ pub fn structure_piece_lights(cx: &LoadCx<'_>, scene: &Scene, origins: &SceneOri
         }
         GameId::HaloReach => (super::render_structure_reach::reach_piece_lights(cx, scene, origins), Vec::new(), sky_follows(cx, level, scene)),
         GameId::Halo4 | GameId::Halo2Amp => {
-            let (rows, bsps) = halo4_piece_lights(cx, level, origins);
+            let Halo4LightingRows { rows, bsps } = halo4_piece_lights(cx, level, origins);
             (rows, bsps, sky_follows(cx, level, scene))
         }
         GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => return PieceLights::default(),
@@ -897,11 +904,15 @@ fn sky_follows(cx: &LoadCx<'_>, level: &LoadedLevel, scene: &Scene) -> SkyFollow
     sky_slots(cx, level, scene).into_iter().filter_map(|(slot, sky)| Some((slot, *entries.get(&sky)?))).collect()
 }
 
-fn halo4_piece_lights(
-    cx: &LoadCx<'_>, level: &LoadedLevel, origins: &SceneOrigins,
-) -> (Vec<(u32, PieceLight)>, Vec<(BspIndex, Halo4BspLight)>) {
-    let Some(assembly) = level.assembly.halo4() else { return (Vec::new(), Vec::new()) };
-    let Ok(materials) = cx.materials() else { return (Vec::new(), Vec::new()) };
+#[derive(Default)]
+struct Halo4LightingRows {
+    rows: Vec<(u32, PieceLight)>,
+    bsps: Vec<(BspIndex, Halo4BspLight)>,
+}
+
+fn halo4_piece_lights(cx: &LoadCx<'_>, level: &LoadedLevel, origins: &SceneOrigins) -> Halo4LightingRows {
+    let Some(assembly) = level.assembly.halo4() else { return Halo4LightingRows::default() };
+    let Ok(materials) = cx.materials() else { return Halo4LightingRows::default() };
     let mut shared = HashMap::new();
     let mut bsps = Vec::new();
     for bsp in &level.bsps {
@@ -937,7 +948,7 @@ fn halo4_piece_lights(
         let lamp = (!floating_sun).then(|| analytic_light_info(record.analytical_light_index, Some(&shared.info), None)).flatten();
         Some((slot, PieceLight::Halo4(Halo4PieceLight { bsp, probe: record.probe, lamp, floating_sun })))
     }).collect();
-    (rows, bsps)
+    Halo4LightingRows { rows, bsps }
 }
 
 /// Use the first player start, or an overview when there is none.
@@ -981,7 +992,10 @@ pub fn transform_of(m: &RealMatrix4x3) -> [f32; 12] {
 pub fn aim_at_bounds(bounds: &Aabb) -> FlyingCamera {
     let centre = bounds.center();
     let radius = bounds.radius().max(1.0);
-    let distance = radius / (FLYING_CAMERA_FOV_Y * 0.5).sin();
+    // Use the narrowest default to frame the bounds, leaving the view to
+    // select the game's own field of view.
+    let fov_y = CameraRules::PLAIN.vertical_fov(CameraRules::PLAIN.field_of_view);
+    let distance = radius / (fov_y * 0.5).sin();
     // From the south-west, a little above.
     let (yaw, pitch) = (std::f32::consts::FRAC_PI_4, -0.35_f32);
     let (sy, cy) = yaw.sin_cos();
@@ -993,7 +1007,7 @@ pub fn aim_at_bounds(bounds: &Aabb) -> FlyingCamera {
         position: point3d(position),
         yaw: to[1].atan2(to[0]),
         pitch: (to[2] / length).clamp(-1.0, 1.0).asin(),
-        fov_y: FLYING_CAMERA_FOV_Y,
+        field_of_view: 0.0,
         speed: radius / 4.0,
     }
 }

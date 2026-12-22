@@ -52,6 +52,20 @@ impl CameraExposure {
     }
 }
 
+impl ExposureRule for CameraExposure {
+    fn update(&mut self, measured: &[Measured], _dt: f32, camera_effects: &GameView) -> ExposureValue {
+        let settings = self.settings(camera_effects);
+        let stops = self.meter.update(&settings, measured);
+        self.value(stops, true)
+    }
+
+    fn snap(&mut self, measured: &[Measured], camera_effects: &GameView) -> ExposureValue {
+        let settings = self.settings(camera_effects);
+        let (stops, settled) = self.meter.snap(&settings, measured);
+        self.value(stops, settled)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,19 +79,5 @@ mod tests {
         assert!(exposure.settled);
         assert_eq!(exposure.stops, H4_OBJECT_VIEW_STOPS);
         assert_eq!(exposure.value, H4_OBJECT_VIEW_STOPS.exp2() * WHITE_POINT_SCALE);
-    }
-}
-
-impl ExposureRule for CameraExposure {
-    fn update(&mut self, measured: &[Measured], _dt: f32, camera_effects: &GameView) -> ExposureValue {
-        let settings = self.settings(camera_effects);
-        let stops = self.meter.update(&settings, measured);
-        self.value(stops, true)
-    }
-
-    fn snap(&mut self, measured: &[Measured], camera_effects: &GameView) -> ExposureValue {
-        let settings = self.settings(camera_effects);
-        let (stops, settled) = self.meter.snap(&settings, measured);
-        self.value(stops, settled)
     }
 }

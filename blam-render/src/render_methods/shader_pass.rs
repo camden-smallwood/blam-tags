@@ -120,7 +120,7 @@ struct BoundTexture {
 
 enum Slot {
     Member(BlockLifetime, UniformMember),
-    Texture { index: u32, kind: TextureKind },
+    Texture(u32),
 }
 
 impl ShaderPass {
@@ -237,7 +237,7 @@ impl ShaderPass {
     /// Its textures are not known before a draw. One of the frame's targets is
     /// therefore given with [`Self::texture`] too, so that the frame knows the
     /// pass reads it.
-    pub fn draw_values(mut self, names: &'static [&'static str], write: Arc<dyn Fn(&DrawContext<'_>, &mut DrawSlots<'_>) + Send + Sync>) -> Self {
+    pub fn draw_values(mut self, names: &'static [&'static str], write: WriteDraw) -> Self {
         self.draw = Some(DrawValues { names, write });
         self
     }
@@ -338,7 +338,7 @@ impl Recipe {
         let slots = draw_names
             .iter()
             .map(|name| match named_texture(&interface, name) {
-                Some(binding) => Ok(Slot::Texture { index: texture_index(binding), kind: binding.kind }),
+                Some(binding) => Ok(Slot::Texture(texture_index(binding))),
                 None => own_member(&interface, name).map(|(lifetime, member)| Slot::Member(lifetime, member.clone())),
             })
             .collect::<Result<_, _>>()
@@ -384,8 +384,8 @@ impl DrawSlots<'_> {
     }
 
     pub fn texture(&mut self, slot: usize, texture: MaterialTexture) {
-        debug_assert!(matches!(self.slots.get(slot), Some(Slot::Texture { .. })), "slot {slot} is no texture");
-        if let (Some(Slot::Texture { index, .. }), Some(textures)) = (self.slots.get(slot), &mut self.textures) {
+        debug_assert!(matches!(self.slots.get(slot), Some(Slot::Texture(_))), "slot {slot} is no texture");
+        if let (Some(Slot::Texture(index)), Some(textures)) = (self.slots.get(slot), &mut self.textures) {
             textures.push((*index, texture));
         }
     }
@@ -401,7 +401,7 @@ impl MaterialPasses for ShaderPass {
     }
 
     fn facts(&self, entry: EntryName) -> EntryFacts {
-        let moves_binding = |slot: &Slot| matches!(slot, Slot::Texture { .. } | Slot::Member(BlockLifetime::Material, _));
+        let moves_binding = |slot: &Slot| matches!(slot, Slot::Texture(_) | Slot::Member(BlockLifetime::Material, _));
         let moves_block = |slot: &Slot| matches!(slot, Slot::Member(BlockLifetime::Material, _));
         let made = self.drawn(entry);
         EntryFacts {
@@ -416,7 +416,7 @@ impl MaterialPasses for ShaderPass {
     fn bind(&self, entry: EntryName, draw: &DrawContext<'_>, out: &mut BindingWriter<'_>) {
         let Some(made) = self.drawn(entry) else { return };
         let mut moving = Vec::new();
-        if let Some(values) = self.moving(made, |slot| matches!(slot, Slot::Texture { .. })) {
+        if let Some(values) = self.moving(made, |slot| matches!(slot, Slot::Texture(_))) {
             (values.write)(draw, &mut DrawSlots { slots: &made.slots, block: None, textures: Some(&mut moving) });
         }
         for bound in &made.textures {

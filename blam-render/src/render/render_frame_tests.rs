@@ -533,7 +533,7 @@ fn odst_stipple_pairs_overlapping_parts_in_one_render_pass() {
         assert!(stats.errors.is_empty(), "{:?}", stats.errors);
         assert_eq!((stats.passes, stats.draws), (1, 4), "two pairs in the stage's one pass");
         let picture = read_back_rgba8(gpu, &out.ldr);
-        assert!(picture.chunks_exact(4).all(|pixel| pixel == bytes(shown)), "{fades:?}: {:?}", pixel(&picture, CENTER));
+        assert!(picture.as_chunks::<4>().0.iter().all(|&pixel| pixel == bytes(shown)), "{fades:?}: {:?}", pixel(&picture, CENTER));
     }
 }
 
@@ -615,7 +615,7 @@ fn a_depth_copy_round_trips_the_written_depth_and_stencil() {
     };
 
     let (depth, stencil) = (read(draw(vec![], written), DepthOnly), read(draw(vec![], written), StencilOnly));
-    let drawn: Vec<bool> = depth.chunks_exact(4).map(|texel| texel.iter().any(|byte| *byte != 0)).collect();
+    let drawn: Vec<bool> = depth.as_chunks::<4>().0.iter().map(|texel| texel.iter().any(|byte| *byte != 0)).collect();
     assert!(drawn.contains(&true) && drawn.contains(&false));
     assert!(drawn.iter().zip(&stencil).all(|(drawn, stencil)| *stencil == if *drawn { 32 } else { 0 }));
 
@@ -847,7 +847,7 @@ fn a_frame_has_the_same_bytes_on_1_2_and_8_workers() {
         assert_eq!(stats.instances, u64::from(COUNT));
         (pane.picture(gpu), stats.draws, stats.triangles)
     });
-    let covered = drawn[0].0.chunks_exact(4).filter(|pixel| pixel[..3] != [0; 3]).count();
+    let covered = drawn[0].0.as_chunks::<4>().0.iter().filter(|pixel| pixel[..3] != [0; 3]).count();
     assert!(covered > 10_000, "the boxes cover {covered} pixels");
     for (workers, other) in [(2, &drawn[1]), (8, &drawn[2])] {
         assert!(*other == drawn[0], "{workers} workers draw another picture");

@@ -288,8 +288,8 @@ impl LevelVisibility {
     }
 
     /// The world sphere the tag stores for a placed structure instance.
-    fn stored_sphere(&self, origin: &InstanceOrigin) -> Option<BoundingSphere> {
-        match *origin {
+    fn stored_sphere(&self, origin: InstanceOrigin) -> Option<BoundingSphere> {
+        match origin {
             InstanceOrigin::Instance { bsp, index } => {
                 let (_, structure) = self.structures.iter().find(|(held, _)| *held == bsp)?;
                 let instance = structure.instances.get(usize::from(index))?;
@@ -487,7 +487,7 @@ impl RowIndex {
         }
         out.clusters.values_mut().for_each(ClusterRows::sort);
         if listed_only {
-            out.spheres = assets.origins.instances.iter().map(|origin| level.stored_sphere(origin)).collect();
+            out.spheres = assets.origins.instances.iter().map(|&origin| level.stored_sphere(origin)).collect();
         }
         out
     }
@@ -1212,7 +1212,7 @@ mod tests {
         };
         let objects = LevelObjects { game: GameId::Halo3, objects: vec![object], ..LevelObjects::default() };
         let tags = test_kits::documents(GameId::Halo3, Vec::new()).tags();
-        world.objects = Arc::new(ObjectStates::new(Arc::new(objects), ObjectClips::new(&tags)));
+        world.objects = Arc::new(ObjectStates::new(Arc::new(objects), &ObjectClips::new(&tags)));
         let level = level(&VisibilityRules::HALO3, door_tunnel(), doors);
         Arc::make_mut(&mut world.assets).visibility = Some(Arc::new(level));
         world

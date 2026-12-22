@@ -9,12 +9,11 @@ use blam_shade::uniform_writer::UniformValue;
 use blam_sim::objects::object_definitions::{ObjectDefinition, ShadowKind};
 use blam_sim::objects::object_distances::ObjectDistances;
 use blam_sim::objects::object_placement::{ObjectIndex, ObjectType};
-use blam_sim::objects::object_states::ObjectStates;
+use blam_sim::objects::object_states::{ObjectLight, ObjectStates};
 use blam_sim::objects::placed_state::Life;
 use blam_sim::render::rasterizer_performance_throttles::{DistanceRange, LevelThrottles};
 use blam_sim::render::render_lightmap_shadows::{ShadowBox, ShadowCandidate, choose_shadows, shadow_direction, shadow_radii};
 use blam_sim::render::render_lightmap_shadows_halo4::{FADE, MOST_PIXELS, SHADOW_APPLY_SHADERS, VSM, knockout, object_shadow_resolution, shadow_box};
-use blam_sim::render::render_objects_static_lighting::ObjectLight;
 use blam_tags::game::GameId;
 use blam_tags::math::real_math::{BoundingSphere, SphereTest, dot, sphere_test};
 
@@ -36,7 +35,7 @@ use crate::render::screen_postprocess::{SCREEN_QUAD, ScreenQuad, quad_pass, quad
 use crate::render::shadow_rules::ShadowRules;
 use crate::render::views::game_views::{Halo4Game, Halo4View, Halo4ViewState};
 use crate::render_methods::gen3_entries::{ALBEDO, LIT};
-use crate::render_methods::render_method_submit::{MaterialEntry, MaterialId, MaterialTexture};
+use crate::render_methods::render_method_submit::{MaterialEntry, MaterialTexture};
 use crate::render_methods::shader_pass::ShaderPass;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 
@@ -144,7 +143,7 @@ fn imposter_pass(desc: &crate::render::render_mesh::MeshDesc) -> Result<Arc<Shad
             let mesh = &draw.world.mesh(draw.mesh).desc;
             let pose = draw.world.object_of(draw.instance).and_then(|row| row.pose.as_deref());
             let mut rows = [[0.0; 4]; 3 * NODES];
-            for (node, output) in rows.chunks_exact_mut(3).enumerate() {
+            for (node, output) in rows.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 let placed = mesh.nodes.get(node).and_then(|&node| {
                     let first = 3 * usize::from(node);
                     pose?.get(first..first + 3)

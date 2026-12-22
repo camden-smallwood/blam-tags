@@ -322,7 +322,7 @@ impl FrameFeature<Halo2Game> for Halo2Lights {
                 let lamp = lamp?;
                 projector_camera(H2GelRows { apex: [x, y, z], rows }, lamp.side, lamp.near)
             });
-            let row = |[r, g, b]| OverrideValue::Vec4([r, g, b, 0.0]);
+            let row = |[r, g, b]: [f32; 3]| OverrideValue::Vec4([r, g, b, 0.0]);
             let mut overrides = DrawOverrides::default();
             overrides.values.extend([
                 (None, "u_light_position", row([x, y, z])),

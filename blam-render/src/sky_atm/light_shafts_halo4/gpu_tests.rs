@@ -60,5 +60,5 @@ fn zanzibar_shafts_run_only_in_the_view_that_faces_the_sun() {
     let [w, h] = TargetSize::Divided(4).at(size);
     assert_eq!(pixels.len(), (w * h * 4) as usize);
     assert!(pixels.iter().all(|value| (0.0..=1.0).contains(value)));
-    assert!(pixels.chunks_exact(4).any(|rgba| rgba[..3].iter().any(|value| *value > 0.0)));
+    assert!(pixels.as_chunks::<4>().0.iter().any(|rgba| rgba[..3].iter().any(|value| *value > 0.0)));
 }

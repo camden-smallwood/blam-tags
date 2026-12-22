@@ -587,8 +587,9 @@ fn write_rows(gpu: &Gpu, uploads: &mut UploadRing, ty: wgpu::BufferBindingType, 
         wgpu::BufferBindingType::Storage { .. } => RingUse::Storage,
     };
     let mut room = uploads.reserve(gpu, what, bytes)?;
-    for (to, value) in room.bytes_mut().chunks_exact_mut(4).zip(rows.as_flattened()) {
-        to.copy_from_slice(&value.to_le_bytes());
+    let (words, _) = room.bytes_mut().as_chunks_mut::<4>();
+    for (to, value) in words.iter_mut().zip(rows.as_flattened()) {
+        *to = value.to_le_bytes();
     }
     Ok(uploads.write_reserved(room))
 }

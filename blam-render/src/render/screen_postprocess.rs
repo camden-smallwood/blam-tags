@@ -707,7 +707,7 @@ mod tests {
         let slots = |list: &[Gen3ScreenShader]| shaders.chosen(list).iter().map(|quad| quad.slot).collect::<Vec<_>>();
         let [a, b] = ["a", "b"].map(|path| shader(path, ScreenLayer::PreUi, 1.0));
         assert_eq!(slots(&[a.clone(), b.clone(), a.clone()]), [3, 5, 3]);
-        assert_eq!(slots(&vec![a.clone(); 12]).len(), 8);
+        assert_eq!(slots(&vec![a; 12]).len(), 8);
         assert_eq!(slots(&[shader("a", ScreenLayer::PreUi, 0.0), shader("c", ScreenLayer::PostUi, 1.0), b]), [5]);
         assert!(slots(&[shader("a", ScreenLayer::PreTransparents, 1.0)]).is_empty());
     }

@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use blam_shade::interface::TextureKind;
-use blam_sim::render::render_layers_dx9::Dx9Layer;
 use blam_sim::render_methods::render_method_forms::{BitmapUse, ExternTexture, MethodPlace};
 use blam_sim::render_methods::surface_shader::{SurfaceShader, surface_shader};
 use blam_sim::scenario::scenario_lightmap::{BakedLight, LightmapBsp, LightmapKind, PerVertexBlock};
@@ -46,7 +45,7 @@ impl StructureRules for H2StructureRules {
     }
 
     fn material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey, inputs: SurfaceInputs) -> Option<MaterialEntry> {
-        self.materials(cx, key, inputs).into_iter().next()
+        self.materials(cx, key, &inputs).into_iter().next()
     }
 
     fn streams(&self, piece: &StructurePiece<'_>) -> Vec<StreamDesc> {
@@ -81,7 +80,7 @@ impl StructureRules for H2StructureRules {
 impl H2StructureRules {
     /// One material for each pass ordinal and draw queue. The opaque and
     /// transparent queues are separate even when a template draws in both.
-    pub(super) fn materials(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey, inputs: SurfaceInputs) -> Vec<MaterialEntry> {
+    pub(super) fn materials(self, cx: &MaterialBuild<'_>, key: &SurfaceKey, inputs: &SurfaceInputs) -> Vec<MaterialEntry> {
         let tag = key.shader.as_ref().map(|shader| TagReferenceAt { group: shader.group, name: shader.name.as_str() });
         let shader = surface_shader(cx.tags, tag);
         if !matches!(shader, SurfaceShader::Halo2(_)) {
@@ -135,8 +134,8 @@ fn lightmap_coordinates(piece: &GeometryPiece, uvs: &VertexRange) -> Option<Vert
         return None;
     }
     let mut bytes = light_stream_bytes(piece)?;
-    let stride = usize::from(VertexStream::Halo2Light.table().stride);
-    for (vertex, uv) in bytes.chunks_exact_mut(stride).zip(coordinates.chunks_exact(8)) {
+    let stride = VertexStream::Halo2Light.table().stride as usize;
+    for (vertex, uv) in bytes.chunks_exact_mut(stride).zip(coordinates.as_chunks::<8>().0) {
         vertex[..8].copy_from_slice(uv);
     }
     Some(bytes.into())
@@ -150,7 +149,7 @@ fn halo2_vertex_light(piece: &GeometryPiece, block: &PerVertexBlock, offset: u32
         return None;
     }
     let mut bytes = light_stream_bytes(piece)?;
-    let stride = usize::from(VertexStream::Halo2Light.table().stride);
+    let stride = VertexStream::Halo2Light.table().stride as usize;
     for (index, vertex) in bytes.chunks_exact_mut(stride).enumerate() {
         let Some(words) = block.words::<12>((offset as usize).checked_add(index)?) else { continue };
         apply_bucket(vertex, &words, block.has_color, block.has_incident_direction);
@@ -159,7 +158,7 @@ fn halo2_vertex_light(piece: &GeometryPiece, block: &PerVertexBlock, offset: u32
 }
 
 fn light_stream_bytes(piece: &GeometryPiece) -> Option<Vec<u8>> {
-    let stride = usize::from(VertexStream::Halo2Light.table().stride);
+    let stride = VertexStream::Halo2Light.table().stride as usize;
     let len = (piece.vertex_count as usize).checked_mul(stride)?;
     let bytes = piece.stream(VertexStream::Halo2Light).map(VertexRange::bytes);
     Some(bytes.filter(|bytes| bytes.len() == len).map_or_else(|| vec![0; len], <[u8]>::to_vec))
@@ -170,9 +169,9 @@ fn apply_bucket(vertex: &mut [u8], words: &[u16; 12], color: bool, incident: boo
     // (bytes 0..8), incident direction (8..20), and RGB (20..32).
     for (present, at, values) in [(color, 20, &words[..6]), (incident, 8, &words[6..])] {
         if present {
-            for (out, value) in vertex[at..at + 12].chunks_exact_mut(4).zip(values.chunks_exact(2)) {
-                let value = u32::from(value[0]) | (u32::from(value[1]) << 16);
-                out.copy_from_slice(&value.to_le_bytes());
+            for (out, &[lo, hi]) in vertex[at..at + 12].as_chunks_mut::<4>().0.iter_mut().zip(values.as_chunks::<2>().0) {
+                let value = u32::from(lo) | (u32::from(hi) << 16);
+                *out = value.to_le_bytes();
             }
         }
     }

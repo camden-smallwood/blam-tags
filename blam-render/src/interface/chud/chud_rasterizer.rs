@@ -30,8 +30,7 @@ use crate::cache::texture_cache::{Need, TextureKey, TextureLookup};
 use crate::cache::texture_table::TextureTable;
 use crate::rasterizer::rasterizer::Gpu;
 use crate::rasterizer::rasterizer_sampler_state_cache::{Filter, SamplerState};
-use crate::rasterizer::rasterizer_shader_definitions::CHUD_LAYOUT;
-use crate::rasterizer::rasterizer_states::{BlendKey, PassState, PipelineDesc, PipelineKey, PipelineLayoutKey, PipelineState, StandardLayoutId, TargetSetId, VertexBufferDesc};
+use crate::rasterizer::rasterizer_states::{BlendKey, PassState, PipelineDesc, PipelineKey, PipelineLayoutKey, PipelineState, StandardLayoutId, TargetSetId, VertexBufferDesc, VertexLayoutId};
 use crate::rasterizer::GpuTexture;
 use crate::render::views::render_view_frame::{OwnerId, ViewId};
 use crate::render_methods::render_method_submit::MaterialTexture;
@@ -39,6 +38,9 @@ use crate::render_methods::render_method_submit::MaterialTexture;
 /// The field of view, in radians, of the sphere Halo 3's shaders are given
 /// to draw a widget flat.
 const FLAT_SPHERE_FOV: f32 = 0.05;
+
+/// The HUD quad's vertex layout in the pipeline cache.
+const CHUD_LAYOUT: VertexLayoutId = VertexLayoutId(0x0316);
 
 /// A vertex: its position, its texture coordinate (held to the sprite's
 /// edge where an extended border stretches) and a colour, each a 4-vector
@@ -1185,7 +1187,7 @@ mod tests {
         let mut renderer = HudRenderer::new(&gpu);
         let [kept, old, new] = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]].map(|color| bitmap(2, color));
         let before = scene([kept.clone(), old.clone()]);
-        let after = scene([kept.clone(), new]);
+        let after = scene([kept, new]);
         let beside = scene([old]);
 
         prepare(&mut renderer, &gpu, &mut caches, frame(&before, 1, 10, 1));

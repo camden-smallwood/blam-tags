@@ -357,7 +357,7 @@ fn make_grid(cx: &LoadCx<'_>, sink: &mut SceneSink, bsp: BspIndex, definition: &
         Some((index, materials.textures.signed(cx.tags, Some(&bitmap), sampler_of(texture))))
     });
     let copy = inner.facts(source).copies_frame;
-    let water = WaterMaterial::new(inner, pass, definition.clone(), source)
+    let water = WaterMaterial::new(inner, &pass, definition.clone(), source)
         .map_err(|why| format!("{}: {why}", reference.path))?;
     let material = sink.material(MaterialEntry {
         passes: Arc::new(water),
@@ -407,7 +407,7 @@ struct WaterMaterial {
 }
 
 impl WaterMaterial {
-    fn new(inner: Arc<Dx9Material>, pass: PassRef, definition: Halo2WaterDefinition, source: EntryName) -> Result<Self, String> {
+    fn new(inner: Arc<Dx9Material>, pass: &Pass, definition: Halo2WaterDefinition, source: EntryName) -> Result<Self, String> {
         let block = pass.interface.as_deref().and_then(|interface| interface.block(BlockLifetime::Draw))
             .ok_or_else(|| "the water pass has no draw block".to_owned())?;
         let find = |name: &str| block.members.iter().find(|member| member.name == name);
@@ -426,7 +426,7 @@ impl WaterMaterial {
             fragment,
             layout: pass.layout,
             interface: pass.interface.clone(),
-            state: pass.state,
+            state: pass.state.clone(),
             rows: pass.rows,
         });
         Ok(Self { revision: next_revision(), inner, pass, source, definition, block_size, vertex_offset, pixel_offsets })
@@ -476,8 +476,8 @@ impl MaterialPasses for WaterMaterial {
 
 fn write_rows(bytes: &mut [u8], offset: usize, rows: &[[f32; 4]]) {
     if let Some(bytes) = bytes.get_mut(offset..offset + std::mem::size_of_val(rows)) {
-        for (bytes, value) in bytes.chunks_exact_mut(4).zip(rows.as_flattened()) {
-            bytes.copy_from_slice(&value.to_le_bytes());
+        for (bytes, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(rows.as_flattened()) {
+            *bytes = value.to_le_bytes();
         }
     }
 }

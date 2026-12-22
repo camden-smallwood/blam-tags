@@ -13,8 +13,8 @@ use blam_sim::render::render_view::{View, mat_vec};
 use blam_sim::render_methods::material_rules::MaterialRules;
 use blam_sim::render_methods::material_submit_halo4::H4ScreenMaterial;
 use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage, FinishedMaterial};
+use blam_sim::scenario::scenario_constants::BspIndex;
 use blam_sim::sky_atm::light_shafts_halo4::{halo4_light_shaft_constants, halo4_light_shaft_source};
-use blam_sim::structures::structure_bsp_constants::BspIndex;
 use blam_tags::bitmap::BitmapHeader;
 use blam_tags::game::GameId;
 
@@ -25,6 +25,7 @@ use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::Halo4Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, ViewContext};
 use crate::render::render_layer_filter::Layer;
+use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_stages::{ClearValues, OverrideValue, Read, StageDesc, StageKind, TargetDesc, TargetRef, TargetSet, TargetSize, TextureSlot};
 use crate::render::render_view_features::LightShaftView;
 use crate::render::views::game_views::{Halo4Game, Halo4View, Halo4ViewState};
@@ -47,10 +48,12 @@ struct Mask {
     binding: &'static str,
 }
 
+type SunDirectionAndColor = ([f32; 3], [f32; 3]);
+
 pub struct H4LightShafts {
     row: u32,
     game: GameId,
-    suns: Vec<(BspIndex, ([f32; 3], [f32; 3]))>,
+    suns: Vec<(BspIndex, SunDirectionAndColor)>,
     material: Arc<FinishedMaterial>,
     mask: Mask,
 }
@@ -64,7 +67,7 @@ impl H4LightShafts {
         }
         let build = cx.materials()?;
         let material = H4ScreenMaterial::load(cx.tags, 209).map_err(LoadError::Failed)?.material;
-        let binding = engine_texture(build, HALO4_LIGHT_SHAFTS, 1, &["mask_mapTexture", "mask_map"])?;
+        let binding = engine_texture(build, HALO4_LIGHT_SHAFTS, 1, &["mask_mapTexture", "mask_map_texture", "mask_map"])?;
         let parameter = material.parameter("mask_map");
         let bitmap = parameter.and_then(|p| p.bitmap.as_ref());
         let frame = parameter.and_then(|p| p.animations.iter().find(|animation| animation.writes == Gen3Animated::Frame)).cloned();
@@ -85,15 +88,18 @@ impl H4LightShafts {
             write_mask: [wgpu::ColorWrites::ALL.bits() as u8; 4],
             ..PassState::default()
         };
-        let pass = |shader, case, entry| ShaderPass::engine(build, shader, case).map(|pass| pass.entry(entry).state(state)).map_err(LoadError::Failed);
+        let pass = |shader, case, entry| ShaderPass::engine(build, shader, case).map(|pass| pass.entry(entry).state(state.clone())).map_err(LoadError::Failed);
         let bind = |pass: ShaderPass, shader, case, names, target, sampler| {
             engine_texture(build, shader, case, names).map(|name| pass.texture(name, MaterialTexture::frame(target, sampler)))
         };
         let bilinear = SamplerState::bilinear_clamp();
-        let extract = bind(pass(HALO4_LIGHT_SHAFTS, 0, EXTRACT)?, HALO4_LIGHT_SHAFTS, 0, &["source_sampler", "source_samplerTexture"], TargetRef::Hdr, bilinear)?;
-        let extract = bind(extract, HALO4_LIGHT_SHAFTS, 0, &["depth_sampler", "depth_samplerTexture"], TargetRef::Depth, SamplerState::point_clamp())?;
-        let down = bind(pass(HALO4_BLOOM_DOWNSAMPLE, 0, DOWN)?, HALO4_BLOOM_DOWNSAMPLE, 0, &["ps_surface_samplerTexture", "ps_surface_sampler"], HALF, bilinear)?;
-        let march = bind(pass(HALO4_LIGHT_SHAFTS, 1, MARCH)?, HALO4_LIGHT_SHAFTS, 1, &["source_sampler", "source_samplerTexture"], QUARTER, bilinear)?
+        let source = &["source_sampler", "source_samplerTexture", "source_sampler_texture"][..];
+        let depth = &["depth_sampler", "depth_samplerTexture", "depth_sampler_texture"][..];
+        let surface = &["ps_surface_samplerTexture", "ps_surface_sampler_texture", "ps_surface_sampler"][..];
+        let extract = bind(pass(HALO4_LIGHT_SHAFTS, 0, EXTRACT)?, HALO4_LIGHT_SHAFTS, 0, source, TargetRef::Hdr, bilinear)?;
+        let extract = bind(extract, HALO4_LIGHT_SHAFTS, 0, depth, TargetRef::Depth, SamplerState::point_clamp())?;
+        let down = bind(pass(HALO4_BLOOM_DOWNSAMPLE, 0, DOWN)?, HALO4_BLOOM_DOWNSAMPLE, 0, surface, HALF, bilinear)?;
+        let march = bind(pass(HALO4_LIGHT_SHAFTS, 1, MARCH)?, HALO4_LIGHT_SHAFTS, 1, source, QUARTER, bilinear)?
             .texture(mask.binding, mask.images[0].clone());
         let materials = [screen_material(sink, extract)?, screen_material(sink, down)?, screen_material(sink, march)?];
         let suns = level.assembly.bsps.iter().filter_map(|bsp| bsp.sun.map(|(toward, color)| (bsp.index, (toward.map(|axis| -axis), color)))).collect();

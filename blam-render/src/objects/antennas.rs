@@ -154,7 +154,7 @@ impl Pictures {
         for image in (0..=u16::MAX).take(header.images.len()) {
             let Some(texture) = build.textures.get(cx.tags, &bitmap, u32::from(image), TextureKind::D2, sampler) else { return };
             cx.sink.texture(&texture, TextureKind::D2);
-            materials.push((look.clone(), EffectMaterial::Quads(QuadSource { look: quads, image: texture, second: None })));
+            materials.push((look.clone(), EffectMaterial::Quads(Arc::new(QuadSource { look: quads, image: texture, second: None }))));
         }
         out.extend(materials);
         self.looks.push((look, header));

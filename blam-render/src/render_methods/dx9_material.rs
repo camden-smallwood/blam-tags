@@ -771,7 +771,7 @@ fn ce_extras(cx: &MaterialBuild<'_>, pass: &mut Dx9DrawPass) {
     match cx.tags.runtime::<CeActiveCamo>((b"matg", "globals\\globals"), &()) {
         Ok(camo) => {
             if camo.tint_edge_density && let PassRequest::Halo1 { entry, .. } = &mut pass.request {
-                *entry = "main_T0_P1".to_owned();
+                "main_T0_P1".clone_into(entry);
             }
             pass.texture_rows[0] = [camo.refraction / 320.0, camo.falloff, 0.0, 0.0];
             pass.texture_rows[1] = row4(camo.tint, 0.0);
@@ -1060,8 +1060,8 @@ pub(super) fn compile_rows(pass: &Dx9DrawPass, shader: &TranslatedPass) -> (Box<
                 }
             } else if member.name == "u_texture_rows" && fixed_texture_rows {
                 if lifetime == BlockLifetime::Material {
-                    for at in 0..(member.count as usize).min(DX9_TEXTURE_ROWS) {
-                        rows.push(Row { member: array_row(member, at), source: Dx9Source::Fixed(pass.texture_rows[at]), lifetime });
+                    for (at, &value) in pass.texture_rows.iter().take(member.count as usize).enumerate() {
+                        rows.push(Row { member: array_row(member, at), source: Dx9Source::Fixed(value), lifetime });
                     }
                 }
             } else if let Some(source) = vertex_source(pass, &member.name, lifetime) {
@@ -1294,7 +1294,7 @@ impl<'a> Moment<'a> {
     }
 
     fn ce_lighting(&self) -> [[f32; 4]; 5] {
-        let distant = |at| {
+        let distant = |at: usize| {
             if at < usize::from(self.ce_light.distant_light_count) {
                 self.ce_light.distant[at].color
             } else {
@@ -1608,7 +1608,7 @@ impl Dx9Material {
                             writer.write(member, UniformValue::Rows(pose));
                         } else {
                             let mut local = [[0.0; 4]; 192];
-                            let chunks = local.chunks_exact_mut(3);
+                            let (chunks, _) = local.as_chunks_mut::<3>();
                             for (node, rows) in mesh.desc.nodes.iter().zip(chunks) {
                                 let start = usize::from(*node) * 3;
                                 if let Some(from) = pose.get(start..start + 3) {

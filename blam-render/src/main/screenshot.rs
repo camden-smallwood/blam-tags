@@ -213,6 +213,7 @@ pub enum SnapshotBackground {
     Transparent,
 }
 
+#[derive(Clone, Copy)]
 pub struct SnapshotRequest {
     pub size: [u32; 2],
     pub background: SnapshotBackground,
@@ -276,7 +277,7 @@ struct StageCamera {
 }
 
 impl Snapshot {
-    pub fn start(world: &RenderWorld, state: &ViewState, input: &ViewInput, request: SnapshotRequest, caps: SnapshotCaps) -> Self {
+    pub fn start(world: &RenderWorld, state: &ViewState, input: &ViewInput, request: SnapshotRequest, caps: &SnapshotCaps) -> Self {
         let result = catch_unwind(AssertUnwindSafe(|| Capture::new(world, state, input, request, caps)))
             .unwrap_or_else(|panic| Err(format!("preparing the snapshot crashed: {}", panic_detail(&*panic))));
         Self { result }
@@ -311,7 +312,7 @@ impl Snapshot {
 }
 
 impl Capture {
-    fn new(world: &RenderWorld, state: &ViewState, input: &ViewInput, request: SnapshotRequest, caps: SnapshotCaps) -> Result<Self, String> {
+    fn new(world: &RenderWorld, state: &ViewState, input: &ViewInput, request: SnapshotRequest, caps: &SnapshotCaps) -> Result<Self, String> {
         // Signed edges leave room for the tile margin. Check the final image's
         // byte count before collecting tiles or preparing recipes.
         if request.size.iter().any(|&side| side == 0 || side > i32::MAX as u32 - TILE_LIMIT) {
@@ -322,7 +323,7 @@ impl Capture {
             .and_then(|pixels| pixels.checked_mul(4)).ok_or("the snapshot is too large to store")?;
         let mut rgba = Vec::new();
         rgba.try_reserve_exact(bytes).map_err(|err| format!("allocating the snapshot: {err}"))?;
-        let TilePlan { tiles, frames, whole } = plan_tiles(world, state, input, &request, &caps)?;
+        let TilePlan { tiles, frames, whole } = plan_tiles(world, state, input, &request, caps)?;
         rgba.resize(bytes, 0);
         Ok(Self {
             size, tiles, frames, whole, bloom: Vec::new(), matte: None, rgba,
@@ -694,7 +695,7 @@ fn record_tile(lent: &mut Lent<'_>, packet: &FramePacket, size: [u32; 2]) -> Res
     let (state, stats) = store.draw(&mut cx, packet, &packet.frame, &ViewOutput { ldr: ldr.clone(), size }, &mut encoders)
         .map_err(|errors| graph_errors(&errors))?;
     match state {
-        FrameState::Waiting(_) => return Ok(None),
+        FrameState::Waiting(..) => return Ok(None),
         FrameState::OutOfMemory(what) => return Err(format!("the GPU has no memory for {what}")),
         FrameState::Whole => {}
     }
@@ -734,8 +735,6 @@ impl std::fmt::Debug for BloomWindow {
 
 impl FrameHook for BloomWindow {
     fn record(&self, cx: &mut HookContext<'_>) -> Result<(), String> {
-        use wgpu::util::DeviceExt;
-
         let out = cx.texture(BLOOM).clone();
         let gpu = cx.gpu;
         let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -754,9 +753,7 @@ impl FrameHook for BloomWindow {
             }),
             multiview_mask: None, cache: None,
         });
-        let uniform = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("snapshot bloom window"), usage: wgpu::BufferUsages::UNIFORM, contents: bytemuck::bytes_of(&self.window),
-        });
+        let uniform = gpu.buffer_with_contents("snapshot bloom window", bytemuck::bytes_of(&self.window), wgpu::BufferUsages::UNIFORM);
         let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("snapshot bloom"), layout: &pipeline.get_bind_group_layout(0),
             entries: &[
@@ -909,7 +906,7 @@ mod tests {
             depth: wgpu::TextureFormat::Depth32Float, unorm16: true, packed_hdr: true,
             transient: false, uniform_limit: 65536,
         };
-        let wide = GraphCaps { hdr: wgpu::TextureFormat::Rgba16Float, packed_hdr: false, ..packed.clone() };
+        let wide = GraphCaps { hdr: wgpu::TextureFormat::Rgba16Float, packed_hdr: false, ..packed };
         let recipe = FrameDesc { hdr: HdrFormat::Packed, ..FrameDesc::default() };
         assert_eq!(
             recipe_bytes(&recipe, size, &wide, SnapshotBackground::Scene)

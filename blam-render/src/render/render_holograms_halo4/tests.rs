@@ -1,5 +1,6 @@
 use super::*;
 use super::bounds::{HologramCamera, hologram_screen, scaled_sphere};
+use blam_tags::math::matrix_math::{frame, scale_translation};
 
 #[test]
 fn the_scissor_starts_at_the_top_of_the_crop() {
@@ -22,10 +23,15 @@ fn the_sphere_follows_the_root_and_the_animations_scale() {
     let root = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0];
     let BoundingSphere { center, radius } = scaled_sphere([0.0, 0.0, 0.3], 0.35, &root, &root);
     assert!((center[2] - 1.3).abs() < 1e-6 && radius == 0.35);
-    let half = [0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 2.5];
-    let BoundingSphere { center, radius } = scaled_sphere([0.0, 0.0, 0.3], 0.35, &half, &half);
+    let moved = scale_translation(0.75, [0.0, 0.0, 2.5]);
+    let half = frame(
+        [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+        [0.0; 3],
+        0.5,
+    );
+    let BoundingSphere { center, radius } = scaled_sphere([0.0, 0.0, 0.3], 0.35, &moved, &half);
     assert!((radius - 0.175).abs() < 1e-6, "{radius}");
-    assert!((center[2] - (0.5 * 1.3 + 2.0)).abs() < 1e-5, "{center:?}");
+    assert!((center[2] - (2.5 + 0.75 * 0.3)).abs() < 1e-5, "{center:?}");
 }
 
 /// A sphere straight ahead, 10 away, 1 across, through a 90° lens on a

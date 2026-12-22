@@ -212,7 +212,7 @@ impl Level {
             stores: None,
         };
         let tags = documents(GameId::Halo3, Vec::new()).tags();
-        let objects = ObjectStates::new(Arc::new(LevelObjects::default()), ObjectClips::new(&tags));
+        let objects = ObjectStates::new(Arc::new(LevelObjects::default()), &ObjectClips::new(&tags));
         Self { id: WorldId::next(), assets, instances, objects }
     }
 

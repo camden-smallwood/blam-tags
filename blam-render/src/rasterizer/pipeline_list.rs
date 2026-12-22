@@ -720,7 +720,7 @@ mod tests {
         third.keep_list_in(&folder.0);
         let (started, wait_for_start) = std::sync::mpsc::channel();
         let (release, wait_for_release) = std::sync::mpsc::channel();
-        let hold = PipelineKey { bind_layout: PipelineLayoutKey::Unspecified, ..known.clone() };
+        let hold = PipelineKey { bind_layout: PipelineLayoutKey::Unspecified, ..known };
         let _ = third.get_or_request(&hold, move || {
             started.send(()).expect("the test is waiting for the worker");
             wait_for_release.recv().expect("the test released the worker");

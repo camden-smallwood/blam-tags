@@ -3,12 +3,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use blam_sim::geometry::water::{WaterPart, WaterPatchMesh, WaterRecords, WATER_PATCH_TABLE, displacement_reach, water_patch, water_records_halo3};
+use blam_sim::geometry::water::{WaterPatchMesh, WaterRecords, WATER_PATCH_TABLE, displacement_reach, water_patch, water_records_halo3};
 use blam_sim::physics::water_physics::{DEFAULT_UNDERWATER_FOG_COLOR, DEFAULT_UNDERWATER_MURKINESS, WaterVolumes};
 use blam_sim::render::render_view::{View, invert};
 use blam_sim::render_methods::render_method_forms::MethodPlace;
 use blam_sim::render_methods::surface_shader::surface_shader;
-use blam_sim::scenario::scenario_zone_state::LoadedLevel;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use blam_tags::TagReferenceAt;
 use blam_tags::game::GameId;
@@ -124,7 +123,7 @@ impl WaterFeature {
             let origin = cx.tags.key(slot).ok().map(|shader| MaterialOrigin { shader, place: MethodPlace::Tag });
             let (light, lighting, mut inputs) = reach::lighting(build, level, &part);
             let cube = if game == WaterGame::Reach { reach::cube(build, level, &part, &mut inputs) } else { None };
-            let parts = if game == WaterGame::Reach { reach::batches(part) } else { vec![part] };
+            let parts = if game == WaterGame::Reach { reach::batches(&part) } else { vec![part] };
             for part in parts {
                 if part.triangles.is_empty() { continue; }
                 let mut bounds = Aabb { min: part.bounds[0], max: part.bounds[1] };
@@ -307,7 +306,7 @@ impl WaterFeature {
             view: Some(Arc::clone(&visible)),
             depth_read_only: !reach,
             ..StageDesc::draw(StageId::Water, DrawStage {
-                select, entry: self.game.entry(), overrides: Some(Arc::new(values)), state_override: Some(state),
+                select, entry: self.game.entry(), overrides: Some(Arc::new(values)), state_override: Some(state.clone()),
                 parts: (!h4).then(|| Arc::new(StageParts(patch_parts))),
                 indices: indices.clone(), ..DrawStage::default()
             })
@@ -316,7 +315,7 @@ impl WaterFeature {
             let mut back = surface.clone();
             if let crate::render::render_stages::StageKind::Draw(draw) = &mut back.kind {
                 state.cull = if state.cull == CullKey::BACK { CullKey::FRONT } else { CullKey::BACK };
-                draw.state_override = Some(state);
+                draw.state_override = Some(state.clone());
             }
             stages.extend([surface, back]);
         } else {
@@ -472,7 +471,7 @@ pub(crate) fn quad(sink: &mut SceneSink, material: Arc<dyn MaterialPasses>, mesh
 
 pub(crate) fn quad_mesh(material: MaterialId) -> MeshDesc {
     // The explicit vertex stages index their own four strip corners.
-    MeshDesc::new(crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout(), vec![0u8; 16], vec![0, 1, 2, 2, 1, 3],
+    MeshDesc::new(crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout(), vec![0u8; 16], vec![0u32, 1, 2, 2, 1, 3],
         vec![MeshPart::new(0, 6, material)], Aabb { min: [-1.0, -1.0, 0.0], max: [1.0, 1.0, 0.0] })
 }
 

@@ -6,8 +6,8 @@
 //! `rasterizer_stipple_initialize` (halo3_sapien 0x140861210) runs right
 //! before `render_albedo`. It clears the stencil, then draws six full-screen
 //! quads through `stencil_stipple.hlsl`, each writing one stencil bit where
-//! its pattern has it (`PATTERN_PASSES`). Nothing here has touched the
-//! stencil since the frame's clear, so the six passes alone are drawn
+//! its pattern has it. Nothing here has touched the stencil since the
+//! frame's clear, so the six passes alone are drawn
 //! ([`pattern_stages`]). A frame whose visible parts are all whole leaves
 //! them out: a whole draw passes over a cleared stencil as it does over the
 //! dither.
@@ -37,10 +37,6 @@ use crate::rasterizer::rasterizer_stencil_modes::pattern_stage;
 use crate::render::render_frame_ids::StageId;
 use crate::render::render_stages::{DrawStage, FrameDesc, StageDesc, StageKind, TargetRef, TargetSet};
 use crate::render_methods::render_method_submit::EntryName;
-
-/// The pattern's quads, from stencil bit 0: each one's block size in pixels
-/// as a shift, and whether its bit is `x ^ y` or `y` alone.
-const PATTERN_PASSES: [(u32, bool); 6] = [(2, false), (2, true), (1, false), (1, true), (0, false), (0, true)];
 
 const PATTERN_WGSL: &str = r#"
 fn baboon_stipple_bit(p: vec4<f32>, block: u32, crossed: bool) -> bool {
@@ -175,6 +171,10 @@ mod tests {
     use crate::rasterizer::rasterizer_stipple_reach::stencil_test;
     use crate::render::render_stages::{FullScreenShader, StageView, StippleMode};
     use blam_sim::render::render_view::View;
+
+    /// The pattern's quads, from stencil bit 0: each one's block size in pixels
+    /// as a shift, and whether its bit is `x ^ y` or `y` alone.
+    const PATTERN_PASSES: [(u32, bool); 6] = [(2, false), (2, true), (1, false), (1, true), (0, false), (0, true)];
 
     /// The stencil the six passes leave on the 8×8 tile of a cleared surface,
     /// by their shaders' rule and their own stages.

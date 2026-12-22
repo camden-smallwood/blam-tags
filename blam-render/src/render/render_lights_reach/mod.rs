@@ -58,7 +58,7 @@ impl VolumePool {
 
     /// The instance of the `nth` thing of a view; `None`: there are more than
     /// were counted at load.
-    pub fn slot(&self, nth: usize) -> Option<u32> {
+    pub fn slot(self, nth: usize) -> Option<u32> {
         (nth < self.count as usize).then(|| self.first + nth as u32)
     }
 

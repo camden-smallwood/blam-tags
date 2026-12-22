@@ -199,8 +199,10 @@ impl FrameFeature<Halo4Game> for H4SunShadows {
             if !individual.is_empty() {
                 // These were left out of the merged Lbsp mesh precisely to
                 // retain their own material's cutout (Sapien 0x140C2FC30).
-                let mut visible = VisibleSet::default();
-                visible.instances = individual.into_iter().map(|slot| (slot, 1.0)).collect();
+                let visible = VisibleSet {
+                    instances: individual.into_iter().map(|slot| (slot, 1.0)).collect(),
+                    ..VisibleSet::default()
+                };
                 out.push(Halo4Slot::FloatingShadows, StageDesc {
                     targets: TargetSet { depth: Some(MAP), ..TargetSet::default() },
                     view: Some(Arc::new(StageView { view, visible: Some(visible), viewport: Some([0, 0, cascades.side, cascades.side]) })),

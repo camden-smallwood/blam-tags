@@ -200,7 +200,7 @@ impl ReachInstanceOrder {
             self.replace(world.instances, view, &mut instances, &collection);
         }
         let clusters = walk.region.clusters.iter().map(|reached| reached.cluster);
-        let instances = by_cluster(world.instances, instances, &collection.order, clusters);
+        let instances = by_cluster(world.instances, &instances, &collection.order, clusters);
         visible.set = VisibleSet::new(instances, std::mem::take(&mut visible.set.parts));
     }
 
@@ -280,7 +280,7 @@ impl ReachInstanceOrder {
 /// holds.
 fn by_cluster(
     rows: &InstanceTable,
-    visible: Vec<(u32, f32)>,
+    visible: &[(u32, f32)],
     collected: &[(ClusterReference, u32)],
     clusters: impl Iterator<Item = ClusterReference>,
 ) -> Vec<(u32, f32)> {
@@ -288,7 +288,7 @@ fn by_cluster(
     // Taken out as they are listed.
     let mut fades: Vec<Option<f32>> = vec![None; count];
     let mut structure: HashMap<ClusterReference, Vec<u32>> = HashMap::new();
-    for &(slot, fade) in &visible {
+    for &(slot, fade) in visible {
         let Some(known) = fades.get_mut(slot as usize) else { continue };
         *known = Some(fade);
         let row = rows.get(slot);
@@ -377,11 +377,11 @@ mod tests {
             row(DrawableTags::OBJECT, FIRST),
             row(DrawableTags::INSTANCE, SECOND),
         ]);
-        let visible = vec![(2, 0.5), (3, 1.0), (1, 0.25), (4, 0.4), (0, 1.0)];
+        let visible = [(2, 0.5), (3, 1.0), (1, 0.25), (4, 0.4), (0, 1.0)];
         // A piece belongs to the cluster that reached it first; one that is not
         // in view stays out.
         let collected = [(FIRST, 1), (SECOND, 1), (SECOND, 9)];
-        let arranged = by_cluster(&rows, visible, &collected, [FIRST, SECOND, FIRST].into_iter());
+        let arranged = by_cluster(&rows, &visible, &collected, [FIRST, SECOND, FIRST].into_iter());
         assert_eq!(arranged, [(1, 0.25), (0, 1.0), (2, 0.5), (3, 1.0), (4, 0.4)]);
     }
 

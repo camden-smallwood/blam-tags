@@ -169,7 +169,7 @@ impl GroupedBsp {
     /// BSP, or its volumes are not complete.
     fn collect(&self, region: &VisibilityRegion, view: &View) -> Option<Vec<u16>> {
         let reached = || region.clusters.iter().filter(|reached| reached.cluster.bsp == self.index);
-        if !reached().all(|reached| self.can_ask(region, reached)) {
+        if !reached().copied().all(|reached| self.can_ask(region, reached)) {
             return None;
         }
         // Spheres are asked by no distance, and the throttle's `disable decorator
@@ -187,8 +187,8 @@ impl GroupedBsp {
         Some(collector.finish().instances)
     }
 
-    fn can_ask(&self, region: &VisibilityRegion, reached: &VisibleCluster) -> bool {
-        let volumes = region.cluster_volumes(reached);
+    fn can_ask(&self, region: &VisibilityRegion, reached: VisibleCluster) -> bool {
+        let volumes = region.cluster_volumes(&reached);
         usize::from(reached.cluster.cluster) < self.structure.clusters.len()
             && !volumes.is_empty()
             && volumes.len() == usize::from(reached.volume_count)
@@ -307,8 +307,7 @@ mod tests {
             let everything: Vec<u32> = (0..u32::from(count)).collect();
             let cluster = StructureCluster { cluster: ClusterReference { bsp: BSP, cluster: 0 }, parts: Vec::new(), instances: everything.clone() };
             let pieces = InstanceVisibility::of([(BSP, &self.structure, &self.groups)].into_iter(), &origins, &[cluster]);
-            let mut set = VisibleSet::default();
-            set.instances = everything.iter().map(|slot| (*slot, 1.0)).collect();
+            let mut set = VisibleSet::new(everything.into_iter().map(|slot| (slot, 1.0)).collect(), Vec::new());
             pieces.arrange(&self.rows, region, &view(), &mut set);
             set.instances.iter().map(|(slot, _)| *slot).collect()
         }

@@ -47,7 +47,7 @@ impl FrameFeature<Halo4Game> for H4SelfShadow {
         }
         let root = ObjectIndex(0);
         let objects = cx.world.objects;
-        if objects.len() == 0 || !objects.row(root).shown {
+        if objects.is_empty() || !objects.row(root).shown {
             return;
         }
         let mut casters = Vec::new();

@@ -203,7 +203,7 @@ impl MaterialPasses for ParticleMaterial {
 
 /// Whether `look` bends the scene (a gen3 distortion, drawn by the
 /// distortion stage) rather than covering it.
-fn distorts(look: &SpriteShader) -> bool {
+pub(crate) fn distorts(look: &SpriteShader) -> bool {
     look.distortion.is_some() && look.albedo != ParticleAlbedo::FrameDistortion
 }
 

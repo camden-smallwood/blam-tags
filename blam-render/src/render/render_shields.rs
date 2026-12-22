@@ -246,7 +246,7 @@ impl ShieldPass {
             }
         }
         for (own, image, sampler) in &impact.textures {
-            let name = self.map_name(*own);
+            let name = self.map_name(own);
             // The procedural shader has fewer maps than the tag.
             if let Some(binding) = named_texture(interface, name) {
                 let sampler = baked_sampler(*sampler, None, 1.0);
@@ -264,7 +264,7 @@ impl ShieldPass {
     /// What the shader calls the map that the tag's form calls `own`.
     fn map_name(&self, own: &'static str) -> &'static str {
         match self.renamed.iter().find(|(_, tag)| *tag == own) {
-            Some((shader, _)) => *shader,
+            Some((shader, _)) => shader,
             None => texture_binding_name(own).1,
         }
     }
@@ -837,7 +837,7 @@ impl<'a> ShieldBuilder<'a> {
             if let Some(model) = &slots.model {
                 for (&(over, at), row) in slots.near.iter().zip(near_rows) {
                     let Some(cover) = self.covers.over(sink, model, at, &source) else { continue };
-                    let slot = sink.instance(shield_row(row.clone(), cover.mesh, object));
+                    let slot = sink.instance(shield_row(row, cover.mesh, object));
                     pieces.push(ShieldPiece { slot, over: Some(over), follows: cover.follows });
                 }
             }
@@ -845,8 +845,11 @@ impl<'a> ShieldBuilder<'a> {
                 && let Some(model) = &definition.model
             {
                 for cover in self.covers.over_hidden(sink, model, slots.model.as_deref(), &source) {
-                    let row = near_rows.first().cloned().unwrap_or_else(|| lone_row(cover.mesh, &states.row(object).transform));
-                    let slot = sink.instance(shield_row(row, cover.mesh, object));
+                    let row = near_rows.first().map_or_else(
+                        || lone_row(cover.mesh, object, &states.row(object).transform),
+                        |row| shield_row(row, cover.mesh, object),
+                    );
+                    let slot = sink.instance(row);
                     pieces.push(ShieldPiece { slot, over: None, follows: cover.follows });
                 }
             }
@@ -862,7 +865,7 @@ impl<'a> ShieldBuilder<'a> {
 enum Look {
     /// All of it is in the material and in the object's row.
     Kept,
-    Moving(ShieldValues),
+    Moving(Box<ShieldValues>),
 }
 
 /// A `shield_impact` part that runs on an object.
@@ -879,13 +882,13 @@ impl<R: ShieldDrawRules> ShieldLayer<R> {
     /// The shields of the objects in `objects`, one instance for each mesh that
     /// takes one. In `finish`, through [`SceneSink::over`]: its rows name the
     /// objects' meshes.
-    pub fn build<M: ModelRules>(cx: &LoadCx<'_>, sink: &mut SceneSink, rules: R, objects: &ObjectLayer<M>) -> Result<Self, LoadError> {
+    pub fn build<M: ModelRules>(cx: &LoadCx<'_>, sink: &mut SceneSink, rules: &R, objects: &ObjectLayer<M>) -> Result<Self, LoadError> {
         let game = cx.known_game()?;
         let level = &**cx.states.objects();
         let spec = objects.models.lock().unwrap_or_else(PoisonError::into_inner).rules.spec().clone();
         let mut builder = ShieldBuilder {
             sources: Sources::new(cx.tags, game, cx.carried, !cx.effects.runnable().shields.is_empty()),
-            covers: Covers::new(cx.materials()?, &rules as &dyn ShieldDrawRules, spec, None),
+            covers: Covers::new(cx.materials()?, rules as &dyn ShieldDrawRules, spec, None),
         };
         let mut draws = Vec::new();
         for (object, _) in level.iter() {
@@ -1052,11 +1055,11 @@ impl ShieldDraw {
             Source::Modifier(_) => Some(Look::Kept),
             // `shield_dynamic_quantities` is in the object's row.
             Source::Flash(rule, _) => rule.quantities(functions, time).map(|_| Look::Kept),
-            Source::Own(impact) => shield_values(impact, row, functions, time).map(Look::Moving),
+            Source::Own(impact) => shield_values(impact, row, functions, time).map(|values| Look::Moving(Box::new(values))),
             Source::Effect(impact) => {
                 // Of two runs with one tag the later one.
                 let run = running.iter().rev().find(|run| run.object == self.object && *run.tag == impact.tag)?;
-                effect_shield_values(impact, &run.shield, functions, time).map(Look::Moving)
+                effect_shield_values(impact, &run.shield, functions, time).map(|values| Look::Moving(Box::new(values)))
             }
         }
     }
@@ -1095,12 +1098,12 @@ fn part_point(run: &StartedEffect, part: &EffectPart, host: &MarkerAt, states: &
 
 /// `row` with a shield's mesh. It draws nothing outside the shields' stage,
 /// which lists its parts.
-fn shield_row(row: Instance, mesh: MeshId, object: ObjectIndex) -> Instance {
-    Instance { mesh, tags: DrawableTags::SHIELD, pick: PickId::NONE, object: Some(object), parts: PartChoice::None, ..row }
+fn shield_row(row: &Instance, mesh: MeshId, object: ObjectIndex) -> Instance {
+    Instance { mesh, tags: DrawableTags::SHIELD, pick: PickId::NONE, object: Some(object), parts: PartChoice::None, ..*row }
 }
 
 /// The row of an object that draws nothing but its shield.
-fn lone_row(mesh: MeshId, transform: &[f32; 12]) -> Instance {
+fn lone_row(mesh: MeshId, object: ObjectIndex, transform: &[f32; 12]) -> Instance {
     Instance {
         mesh,
         transform: *transform,
@@ -1110,7 +1113,7 @@ fn lone_row(mesh: MeshId, transform: &[f32; 12]) -> Instance {
         cluster: None,
         tags: DrawableTags::SHIELD,
         pick: PickId::NONE,
-        object: None,
+        object: Some(object),
         parts: PartChoice::None,
         layer: Layer::Objects,
     }

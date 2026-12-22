@@ -26,9 +26,9 @@ fn key(name: &str) -> TagKey {
     TagKey::kit_file(StoreId::of(Path::new("gen3 entries"), None, None), name)
 }
 
-fn method(group: &[u8; 4], decal: Option<DecalKind>, options: &[(&str, &str)]) -> SurfaceShader {
+fn method(group: [u8; 4], decal: Option<DecalKind>, options: &[(&str, &str)]) -> SurfaceShader {
     SurfaceShader::Method(Arc::new(FinishedRenderMethod {
-        method: RenderMethod { group_tag: u32::from_be_bytes(*group), ..RenderMethod::default() },
+        method: RenderMethod { group_tag: u32::from_be_bytes(group), ..RenderMethod::default() },
         definition: key("a definition"),
         options: options.iter().map(|(category, option)| (Box::from(*category), Box::from(*option))).collect(),
         parameters: Box::default(),
@@ -127,7 +127,7 @@ fn halo4_screen_techniques_keep_world_mesh_selection() {
 
 #[test]
 fn halo3_structure_draws_by_its_light() {
-    let form = method(b"rmsh", None, &[]);
+    let form = method(*b"rmsh", None, &[]);
     for vertex in [VertexKind::World, VertexKind::Rigid] {
         for list in [HALO3_STRUCTURE, ODST_STRUCTURE] {
             let light = |blend| shader_of(list, vertex, DYNAMIC_LIGHT, &case(&form, LightKind::PerPixel, PrtKind::None, blend));
@@ -150,7 +150,7 @@ fn halo3_structure_draws_by_its_light() {
 /// in opaque parts alone, Reach only the ambient kind.
 #[test]
 fn an_object_is_lit_by_what_its_mesh_has() {
-    let form = method(b"rmsh", None, &[]);
+    let form = method(*b"rmsh", None, &[]);
     let of = |list, entry, light, prt, blend| shader_of(list, VertexKind::Skinned, entry, &case(&form, light, prt, blend));
     for list in [HALO3_OBJECT, ODST_OBJECT, REACH_OBJECT] {
         assert_eq!(of(list, LIT, LightKind::PerVertex, PrtKind::Ambient, OPAQUE), Some("static_per_vertex_color"));
@@ -169,8 +169,8 @@ fn an_object_is_lit_by_what_its_mesh_has() {
 
 #[test]
 fn a_caster_with_holes_has_its_own_shadow_pass() {
-    let solid = method(b"rmsh", None, &[("alpha_test", "none")]);
-    let holes = method(b"rmsh", None, &[("alpha_test", "simple")]);
+    let solid = method(*b"rmsh", None, &[("alpha_test", "none")]);
+    let holes = method(*b"rmsh", None, &[("alpha_test", "simple")]);
     let shadow = |list, form| shader_of(list, VertexKind::Skinned, SHADOW_GENERATE, &case(form, LightKind::Probe, PrtKind::None, OPAQUE));
     assert_eq!((shadow(HALO3_OBJECT, &solid), shadow(HALO3_OBJECT, &holes)), (None, Some("shadow_generate")));
     assert_eq!((shadow(REACH_OBJECT, &solid), shadow(REACH_OBJECT, &holes)), (Some("albedo"), Some("shadow_generate")));
@@ -181,8 +181,8 @@ fn a_caster_with_holes_has_its_own_shadow_pass() {
 
 #[test]
 fn a_decal_draws_before_the_lights_or_after_them() {
-    let early = method(b"rmd ", Some(DecalKind::PreLighting), &[("bump_mapping", "standard"), ("specular", "modulate")]);
-    let late = method(b"rmd ", Some(DecalKind::PostLighting), &[("bump_mapping", "standard")]);
+    let early = method(*b"rmd ", Some(DecalKind::PreLighting), &[("bump_mapping", "standard"), ("specular", "modulate")]);
+    let late = method(*b"rmd ", Some(DecalKind::PostLighting), &[("bump_mapping", "standard")]);
     for list in [HALO3_DECAL, REACH_DECAL] {
         let of = |form| drawn(list, VertexKind::World, &case(form, LightKind::None, PrtKind::None, BLENDED));
         assert_eq!(of(&early), [(DECAL_ALBEDO_ENTRY, "default"), (DECAL_BUMP_ENTRY, "default")]);
@@ -199,24 +199,24 @@ fn a_decal_draws_before_the_lights_or_after_them() {
 /// `cannot render two pass` holds for every foliage part, near or far.
 #[test]
 fn reach_foliage_draws_in_one_pass_and_other_parts_in_two() {
-    let of = |group: &[u8; 4], vertex| {
+    let of = |group, vertex| {
         let form = method(group, None, &[]);
         let case = case(&form, LightKind::Probe, PrtKind::None, OPAQUE);
         [ALBEDO, LIT, SINGLE_PASS, SINGLE_PASS_FAR, Z_PREPASS].map(|entry| shader_of(REACH_STRUCTURE, vertex, entry, &case))
     };
     let twin = Some("single_pass_single_probe");
-    assert_eq!(of(b"rmfl", VertexKind::Rigid), [None, None, twin, None, None]);
-    assert_eq!(of(b"rmfl", VertexKind::World), [None, None, twin, None, None]);
-    assert_eq!(of(b"rmsh", VertexKind::Rigid), [Some("albedo"), Some("static_sh"), None, twin, Some("albedo")]);
-    assert_eq!(of(b"rmmx", VertexKind::World), [Some("albedo"), Some("static_sh"), None, None, Some("albedo")]);
-    assert_eq!(of(b"rmmx", VertexKind::Rigid)[4], None, "the instances' list of groups is shorter");
-    assert!(two_sided(ConstantFamily::Reach, &method(b"rmfl", None, &[])));
-    assert!(!two_sided(ConstantFamily::Reach, &method(b"rmd ", Some(DecalKind::PreLighting), &[])));
+    assert_eq!(of(*b"rmfl", VertexKind::Rigid), [None, None, twin, None, None]);
+    assert_eq!(of(*b"rmfl", VertexKind::World), [None, None, twin, None, None]);
+    assert_eq!(of(*b"rmsh", VertexKind::Rigid), [Some("albedo"), Some("static_sh"), None, twin, Some("albedo")]);
+    assert_eq!(of(*b"rmmx", VertexKind::World), [Some("albedo"), Some("static_sh"), None, None, Some("albedo")]);
+    assert_eq!(of(*b"rmmx", VertexKind::Rigid)[4], None, "the instances' list of groups is shorter");
+    assert!(two_sided(ConstantFamily::Reach, &method(*b"rmfl", None, &[])));
+    assert!(!two_sided(ConstantFamily::Reach, &method(*b"rmd ", Some(DecalKind::PreLighting), &[])));
 }
 
 #[test]
 fn reach_water_goes_by_its_light() {
-    let form = method(b"rmw ", None, &[]);
+    let form = method(*b"rmw ", None, &[]);
     let of = |light| drawn(REACH_WATER, VertexKind::World, &case(&form, light, PrtKind::None, OPAQUE));
     assert_eq!(of(LightKind::PerVertex), [(REACH_WATER_ENTRY, "single_pass_per_vertex")]);
     assert_eq!(of(LightKind::PerPixel), [(REACH_WATER_ENTRY, "single_pass_per_pixel")]);
@@ -224,7 +224,7 @@ fn reach_water_goes_by_its_light() {
 
 #[test]
 fn only_odst_marks_what_a_fading_part_keeps() {
-    let (part, decal) = (method(b"rmsh", None, &[]), method(b"rmd ", Some(DecalKind::PreLighting), &[]));
+    let (part, decal) = (method(*b"rmsh", None, &[]), method(*b"rmd ", Some(DecalKind::PreLighting), &[]));
     let of = |list, vertex, form, blend| shader_of(list, vertex, STIPPLE, &case(form, LightKind::Probe, PrtKind::None, blend));
     assert_eq!(of(ODST_OBJECT, VertexKind::Skinned, &part, OPAQUE), Some("stipple"));
     assert_eq!(of(ODST_STRUCTURE, VertexKind::Rigid, &part, OPAQUE), Some("stipple"));
@@ -384,7 +384,7 @@ fn a_halo4_part_has_the_stencil_reference_of_its_place() {
 
 #[test]
 fn a_form_has_everything_that_depends_on_the_surface() {
-    let form = method(b"rmd ", Some(DecalKind::PreLighting), &[("bump_mapping", "standard"), ("specular", "modulate")]);
+    let form = method(*b"rmd ", Some(DecalKind::PreLighting), &[("bump_mapping", "standard"), ("specular", "modulate")]);
     let case = case(&form, LightKind::None, PrtKind::None, BLENDED);
     let row = HALO3_DECAL.iter().find(|spec| (spec.when)(&case)).expect("a row");
     let made = EntryForm::of(GameId::Halo3, &Gen3Rules::HALO3, row, &case);
@@ -393,7 +393,7 @@ fn a_form_has_everything_that_depends_on_the_surface() {
     assert_eq!(made.layout, VertexLayout::of(LevelVertexLayout::World).id());
     assert_eq!(made.state.bias, DepthBiasKey::new(DECAL_FLOAT_BIAS, 0.5));
 
-    let foliage = method(b"rmfl", None, &[]);
+    let foliage = method(*b"rmfl", None, &[]);
     let case = EntryCase { two_sided: true, ..self::case(&foliage, LightKind::Probe, PrtKind::None, OPAQUE) };
     let row = REACH_STRUCTURE.iter().find(|spec| (spec.when)(&case)).expect("a row");
     assert_eq!(EntryForm::of(GameId::HaloReach, &Gen3Rules::REACH, row, &case).state.cull, CullKey::NONE);
@@ -404,7 +404,7 @@ fn a_form_has_everything_that_depends_on_the_surface() {
 fn a_specular_multiplier_is_a_byte() {
     assert_eq!(alpha_as_byte(0.5), [127.0 / 255.0; 4]);
     assert_eq!((alpha_as_byte(-1.0), alpha_as_byte(4.0)), ([0.0; 4], [1.0; 4]));
-    let SurfaceShader::Method(plain) = method(b"rmd ", Some(DecalKind::PreLighting), &[]) else { panic!("a method") };
+    let SurfaceShader::Method(plain) = method(*b"rmd ", Some(DecalKind::PreLighting), &[]) else { panic!("a method") };
     let parameter = FinishedParameter { name: "specular_multiplier".into(), value: Gen3Value::Floats([0.2; 4]), bitmap: None, animations: Box::default() };
     let dim = SurfaceShader::Method(Arc::new(FinishedRenderMethod { parameters: Box::new([parameter]), ..(*plain).clone() }));
     assert_eq!(specular_multiplier(&dim), [51.0 / 255.0; 4]);

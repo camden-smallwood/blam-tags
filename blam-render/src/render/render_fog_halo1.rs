@@ -195,24 +195,6 @@ impl CeFogScreen {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_fog_screen_block_only_weighs_active_layers() {
-        let frame = FogScreenFrame {
-            map_index: 1, xform_x: [[1.0; 4]; 4], xform_y: [[2.0; 4]; 4], weights: [[0.2, 0.3, 0.4]; 4],
-            bitmaps: [0; 4], layers: 2, color: [0.5; 3], gradient: [2.0, 6.0, 0.5], texture_falloff: true,
-        };
-        let view = View::default();
-        let rows = fog_rows(&view, &frame);
-        assert_eq!(rows[0..2], [view.depth_to_distance(), [2.0, 0.25, 0.5, 1.0]]);
-        assert_eq!(rows[10..14], [[0.2, 0.3, 0.4, 0.0], [0.2, 0.3, 0.4, 0.0], [0.0; 4], [0.0; 4]]);
-        assert_eq!(rows[14], [0.5, 0.5, 0.5, 1.0]);
-    }
-}
-
 impl LayerOutput for CeFogScreen {
     fn rebase(&mut self, at: SceneBase) {
         if let Some(instance) = &mut self.instance {
@@ -268,5 +250,23 @@ impl FrameFeature<Halo1Game> for CeFogScreen {
         for page in self.maps.iter().flatten() {
             visit(page.clone(), TextureKind::D2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fog_screen_block_only_weighs_active_layers() {
+        let frame = FogScreenFrame {
+            map_index: 1, xform_x: [[1.0; 4]; 4], xform_y: [[2.0; 4]; 4], weights: [[0.2, 0.3, 0.4]; 4],
+            bitmaps: [0; 4], layers: 2, color: [0.5; 3], gradient: [2.0, 6.0, 0.5], texture_falloff: true,
+        };
+        let view = View::default();
+        let rows = fog_rows(&view, &frame);
+        assert_eq!(rows[0..2], [view.depth_to_distance(), [2.0, 0.25, 0.5, 1.0]]);
+        assert_eq!(rows[10..14], [[0.2, 0.3, 0.4, 0.0], [0.2, 0.3, 0.4, 0.0], [0.0; 4], [0.0; 4]]);
+        assert_eq!(rows[14], [0.5, 0.5, 0.5, 1.0]);
     }
 }

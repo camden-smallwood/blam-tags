@@ -312,25 +312,25 @@ fn occludes_itself(tags: &Tags, object: &TagReference) -> bool {
 mod tests {
     use super::*;
 
-    fn tag(group: &[u8; 4], path: &str) -> TagReference {
-        TagReference { group: Some(u32::from_be_bytes(*group)), path: path.to_owned() }
+    fn tag(group: [u8; 4], path: &str) -> TagReference {
+        TagReference { group: Some(u32::from_be_bytes(group)), path: path.to_owned() }
     }
 
     fn rules(place: Dx9Place) -> CeModelRules {
         let known = [
-            (tag(b"schi", r"characters\cortana\shaders\glow"), ShaderUse { turns: 3, decal: false }),
-            (tag(b"schi", r"vehicles\banshee\shaders\marks"), ShaderUse { turns: 1, decal: true }),
+            (tag(*b"schi", r"characters\cortana\shaders\glow"), ShaderUse { turns: 3, decal: false }),
+            (tag(*b"schi", r"vehicles\banshee\shaders\marks"), ShaderUse { turns: 1, decal: true }),
         ];
         CeModelRules {
             place,
             shaders: known.iter().map(|(shader, found)| ((ShaderName::of(shader), 2), *found)).collect(),
-            self_occluding: vec![tag(b"mod2", r"characters\cortana\cortana")],
+            self_occluding: vec![tag(*b"mod2", r"characters\cortana\cortana")],
         }
     }
 
     fn asked(rules: &CeModelRules, model: &str, shader: &TagReference) -> Vec<(Surface, PartKind, PartRole)> {
         let shader_use = rules.shaders[&(ShaderName::of(shader), 2)];
-        let materials = rules.materials(&tag(b"mod2", model), shader_use, 2, PartKind::Transparent);
+        let materials = rules.materials(&tag(*b"mod2", model), shader_use, 2, PartKind::Transparent);
         materials.into_iter().map(|material| (Surface::from_place(material.key.place), material.kind, material.role)).collect()
     }
 
@@ -351,7 +351,7 @@ mod tests {
     /// of them counts as the part.
     #[test]
     fn a_part_draws_once_for_each_pass() {
-        let glow = tag(b"schi", r"Characters\Cortana\Shaders\Glow");
+        let glow = tag(*b"schi", r"Characters\Cortana\Shaders\Glow");
         let of = |turn, role| (Surface { permutation: 2, turn, depth: false }, PartKind::Transparent, role);
         let passes = [of(0, PartRole::Drawn), of(1, PartRole::Twin), of(2, PartRole::Twin)];
         assert_eq!(asked(&rules(Dx9Place::Object), r"characters\captain\captain", &glow), passes);
@@ -361,7 +361,7 @@ mod tests {
     /// Cortana's inner layers are hidden by her own depth.
     #[test]
     fn a_self_occluding_object_lays_its_depth_too() {
-        let glow = tag(b"schi", r"characters\cortana\shaders\glow");
+        let glow = tag(*b"schi", r"characters\cortana\shaders\glow");
         let found = asked(&rules(Dx9Place::Object), r"characters\cortana\cortana", &glow);
         let depth: Vec<bool> = found.iter().map(|(surface, ..)| surface.depth).collect();
         assert_eq!(depth, [false, false, false, true, true, true]);
@@ -371,7 +371,7 @@ mod tests {
     /// It keeps its place among the object's own parts.
     #[test]
     fn a_decal_is_not_sorted() {
-        let marks = tag(b"schi", r"vehicles\banshee\shaders\marks");
+        let marks = tag(*b"schi", r"vehicles\banshee\shaders\marks");
         for model in [r"vehicles\banshee\banshee", r"characters\cortana\cortana"] {
             let surface = Surface { permutation: 2, turn: 0, depth: false };
             assert_eq!(asked(&rules(Dx9Place::Object), model, &marks), [(surface, PartKind::Opaque, PartRole::Decal)]);

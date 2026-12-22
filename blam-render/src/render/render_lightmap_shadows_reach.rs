@@ -537,7 +537,8 @@ mod tests {
     #[test]
     fn the_shaders_are_valid() {
         assert_valid_box(APPLY_ROWS, &apply_text());
-        let source: &str = single_pass().stage().source().text();
+        let pass = single_pass();
+        let source: &str = pass.stage().source().text();
         let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
         let checked = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module);
         assert!(checked.is_ok(), "{checked:?}");

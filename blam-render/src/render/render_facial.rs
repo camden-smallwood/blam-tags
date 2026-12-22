@@ -32,7 +32,7 @@ fn deform(
     const POSITION: usize = 0;
     const NORMAL: usize = 16;
     const TANGENT: usize = 48;
-    if stride < TANGENT + 16 || base.len() % stride != 0 {
+    if stride < TANGENT + 16 || !base.len().is_multiple_of(stride) {
         return None;
     }
     let count = base.len() / stride;

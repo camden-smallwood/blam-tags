@@ -48,7 +48,7 @@ pub struct H4ScreenLight {
 }
 
 impl H4ScreenLight {
-    fn of(now: LightNow<'_>, shadows: Option<&H4LampShadows>) -> Option<(Self, LightVolume)> {
+    fn of(now: &LightNow<'_>, shadows: Option<&H4LampShadows>) -> Option<(Self, LightVolume)> {
         let light = screen_light(now.light)?;
         let volume = bounds::light_volume(&light)?;
         let gobo = now.gobo.filter(|_| light.spot).map(|gobo| (gobo_rows(now.light), gobo.texture.clone()));
@@ -127,7 +127,7 @@ impl H4ScreenLights {
     }
 
     /// The forward rerender belongs to the same ordered list as screen lights.
-    pub fn set_forward(&mut self, forward: H4ForwardLights, effects: &EffectWorld) {
+    pub fn set_forward(&mut self, forward: &H4ForwardLights, effects: &EffectWorld) {
         self.forward_limit = Some(forward.limit);
         self.update(0.0, effects);
     }
@@ -163,12 +163,12 @@ impl H4ScreenLights {
                 if !draws_forward_lights {
                     return None;
                 }
-                let (spot, volume) = ForwardSpot::of(now)?;
+                let (spot, volume) = ForwardSpot::of(&now)?;
                 kinds.push(LightKind::Forward(forward.len()));
                 forward.push(spot);
                 Some(volume)
             } else {
-                let (light, volume) = H4ScreenLight::of(now, lamps)?;
+                let (light, volume) = H4ScreenLight::of(&now, lamps)?;
                 kinds.push(LightKind::Screen(lights.len()));
                 lights.push(light);
                 Some(volume)

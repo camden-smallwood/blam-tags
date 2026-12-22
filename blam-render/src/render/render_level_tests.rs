@@ -1,7 +1,5 @@
 //! Kit render gates over the same worlds, cameras and renderer as the preview.
 
-use std::path::{Path, PathBuf};
-
 use blam_sim::camera::flying_camera::FlyingCamera;
 use blam_sim::game::game_rules::GameRules;
 use blam_sim::objects::object_placement::ObjectType;
@@ -23,19 +21,6 @@ const SIZE: [u32; 2] = [640, 360];
 const LSB: f32 = 1.0 / 255.0;
 const RIVERWORLD: &str = r"levels\multi\riverworld\riverworld";
 const M10: &str = r"levels\solo\m10\m10";
-
-// Kit discovery for tests that inspect the source files themselves.
-pub(crate) fn kit_tags(game: GameId) -> PathBuf {
-    blam_sim::tag_files::test_kits::kit_tags(game)
-}
-
-pub(crate) fn skip_missing_kit_file(game: &str, path: &Path) {
-    let game = match game {
-        "HaloReach" => GameId::HaloReach,
-        id => GameId::from_id(id).unwrap_or_else(|| panic!("unknown game id: {id}")),
-    };
-    gates::skip(game, &format!("{} is missing", path.display()));
-}
 
 struct LevelCase {
     game: GameId,

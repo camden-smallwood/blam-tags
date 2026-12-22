@@ -92,7 +92,7 @@ impl GameLoad for Halo1Load {
         let (shadows, lights, shields, sun) = SceneSink::over(scene, |sink| {
             let shadows = Halo1Shadows::load(cx, sink, surfaces.as_ref())?;
             let lights = Halo1Lights::load(cx, sink, surfaces.as_ref())?;
-            let shields = objects.as_ref().map(|objects| ShieldLayer::build(cx, sink, Halo1ShieldRules, objects)).transpose()?;
+            let shields = objects.as_ref().map(|objects| ShieldLayer::build(cx, sink, &Halo1ShieldRules, objects)).transpose()?;
             let sun = SunGlow::load(cx, sink)?;
             Ok((shadows, lights, shields, sun))
         })?;

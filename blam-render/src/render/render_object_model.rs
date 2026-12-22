@@ -573,13 +573,16 @@ struct Job<'a> {
     orders: Vec<(&'a RegionOrder, Vec<&'a WantedParts>)>,
 }
 
+/// A job index and the index of the requested order within that job.
+type RequestOrder = (usize, usize);
+
 impl<'a> Job<'a> {
     /// The jobs, by first mention, and for each request its job and the place of
     /// its order in there.
     fn of_requests(
         tags: &Tags,
         models: &'a [(&'a Arc<ObjectModel>, &'a RegionOrder, WantedParts)],
-    ) -> Result<(Vec<Self>, Vec<(usize, usize)>), TagLoadError> {
+    ) -> Result<(Vec<Self>, Vec<RequestOrder>), TagLoadError> {
         let mut jobs: Vec<Self> = Vec::new();
         let mut places = HashMap::new();
         let mut asked = Vec::with_capacity(models.len());
@@ -1548,7 +1551,10 @@ fn model_ao_pieces(
         let raw = tag.root().elements("render geometry/per mesh temporary");
         let Some(raw) = raw.get(index) else { return Ok(Vec::new()) };
         let rows = raw.elements("raw vertices");
-        let uv: Option<Vec<_>> = rows.iter().map(|vertex| vertex.read_point2d("lightmap texcoord")).collect();
+        let uv: Option<Vec<_>> = rows.iter().map(|vertex| match vertex.field("lightmap texcoord")?.value()? {
+            blam_tags::TagFieldData::RealPoint2d(point) => Some(point),
+            _ => None,
+        }).collect();
         let Some(uv) = uv.filter(|uv| !uv.is_empty()) else { return Ok(Vec::new()) };
         Some(uv)
     } else {

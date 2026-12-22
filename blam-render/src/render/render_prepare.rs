@@ -521,8 +521,8 @@ impl Rows {
         let Some(first) = placed.first().map(|placed| placed.slot) else { return 0..0 };
         let count = placed.len() as u32;
         let in_order = (first..).zip(placed).all(|(slot, placed)| placed.slot == slot);
-        if in_order && placed.iter().all(|placed| self.fits(call, placed, material)) {
-            for placed in placed {
+        if in_order && placed.iter().copied().all(|placed| self.fits(call, placed, material)) {
+            for &placed in placed {
                 self.take(call, placed, material, &row);
             }
             return first..first + count;
@@ -546,13 +546,13 @@ impl Rows {
     }
 
     /// Whether the instance's own row can hold what this draw wants in it.
-    fn fits(&self, call: u64, placed: &DrawInstance, material: Option<u32>) -> bool {
+    fn fits(&self, call: u64, placed: DrawInstance, material: Option<u32>) -> bool {
         let (taken, named) = self.taken[placed.slot as usize];
         let row = &self.held[placed.slot as usize];
         taken != call || (row.fade.to_bits() == placed.fade.to_bits() && material.is_none_or(|material| !named || row.material == material))
     }
 
-    fn take(&mut self, call: u64, placed: &DrawInstance, material: Option<u32>, row: &impl Fn(u32) -> InstanceRow) {
+    fn take(&mut self, call: u64, placed: DrawInstance, material: Option<u32>, row: &impl Fn(u32) -> InstanceRow) {
         let slot = placed.slot as usize;
         let (taken, named) = self.taken[slot];
         let held = self.held[slot];

@@ -291,7 +291,7 @@ impl Halo3Frame {
 
         // These name rows of other layers, so they come after the merge.
         let shields = match &objects {
-            Some(objects) => Some(SceneSink::over(scene, |sink| ShieldLayer::build(cx, sink, Halo3ShieldRules { odst }, objects))?),
+            Some(objects) => Some(SceneSink::over(scene, |sink| ShieldLayer::build(cx, sink, &Halo3ShieldRules { odst }, objects))?),
             None => None,
         };
         let shadows = SceneSink::over(scene, |sink| Halo3Shadows::load(cx, sink))?;
@@ -496,7 +496,7 @@ impl GameFrame for Halo3Frame {
     }
 
     fn new_view_state(&self) -> GameViewState {
-        GameViewState::Halo3(Box::new(Halo3ViewState::default()))
+        GameViewState::Halo3(Box::default())
     }
 
     fn editor(&self) -> Option<Arc<dyn WorldEditor>> {

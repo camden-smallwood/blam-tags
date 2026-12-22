@@ -104,7 +104,7 @@ fn replay(row: &Recorded<'_>, old: &Path, out: &Path, defaults: bool) -> Result<
     let mut over_eight = 0u64;
     let mut maximum = 0u8;
     let mut total = 0u64;
-    for ((pixel, old), rgba) in rendered.pixels_mut().zip(reference.pixels()).zip(picture.ldr.chunks_exact(4)) {
+    for ((pixel, old), rgba) in rendered.pixels_mut().zip(reference.pixels()).zip(picture.ldr.as_chunks::<4>().0) {
         pixel.0.copy_from_slice(&rgba[..3]);
         let mut delta = 0;
         for (a, b) in pixel.0.into_iter().zip(old.0) {

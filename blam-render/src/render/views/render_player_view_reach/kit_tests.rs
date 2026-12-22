@@ -124,12 +124,12 @@ fn changed(a: &Picture, b: &Picture, limit: u32) -> usize {
     pixels(a, area).into_iter().zip(pixels(b, area)).filter(differ).count()
 }
 
-fn brightness(texel: &[u8; 3]) -> u32 {
-    texel.iter().copied().map(u32::from).sum()
+fn brightness(texel: [u8; 3]) -> u32 {
+    texel.into_iter().map(u32::from).sum()
 }
 
 fn mean_brightness(texels: &[[u8; 3]]) -> f32 {
-    texels.iter().map(brightness).sum::<u32>() as f32 / texels.len().max(1) as f32
+    texels.iter().copied().map(brightness).sum::<u32>() as f32 / texels.len().max(1) as f32
 }
 
 // ---------------------------------------------------------------------------
@@ -263,7 +263,7 @@ fn a_near_card_leaves_the_far_pines_lit() {
 #[test]
 fn pines_have_a_lit_and_a_dark_side() {
     let Some(shot) = forge_halo() else { return };
-    let level = shot.preview.level.clone().expect("a level");
+    let level = shot.preview.level.as_deref().expect("a level");
     let bsp = level.level.bsp(0).expect("BSP 0");
     let lightmap = bsp.lightmap.as_deref().expect("BSP 0 has a lightmap");
     let light = reach_vertex_light(lightmap).expect("light by vertex");
@@ -322,7 +322,7 @@ fn a_shadowed_floor_is_darker_than_sunlit_sand() {
 #[test]
 fn the_direction_map_keeps_its_visibility() {
     let Some(shot) = forge_halo() else { return };
-    let level = shot.preview.level.clone().expect("a level");
+    let level = shot.preview.level.as_deref().expect("a level");
     let lightmap = level.level.bsp(0).and_then(|bsp| bsp.lightmap.clone()).expect("BSP 0 has a lightmap");
     let Some(kit) = test_kits::kit(GameId::HaloReach) else { return };
     let tags = kit.tags();
@@ -360,13 +360,13 @@ fn blended_parts_take_the_fog() {
     let dark: Vec<_> = pixels(&foggy, area)
         .into_iter()
         .zip(pixels(&bare, area))
-        .filter(|(fog, bare)| brightness(bare) < 400 && brightness(fog).abs_diff(brightness(bare)) > 24)
+        .filter(|(fog, bare)| brightness(*bare) < 400 && brightness(*fog).abs_diff(brightness(*bare)) > 24)
         .collect();
-    let brighter = dark.iter().filter(|(fog, bare)| brightness(fog) > brightness(bare)).count();
+    let brighter = dark.iter().filter(|(fog, bare)| brightness(*fog) > brightness(*bare)).count();
     assert!(dark.len() > 150 && brighter * 10 > dark.len() * 8, "{brighter} of {} dark pixels are brighter in the fog", dark.len());
     // The upper quarter is sky and clouds.
     let sky = [0, 0, area[2], area[3] / 4];
-    let kept = pixels(&foggy, sky).into_iter().zip(pixels(&bare, sky)).filter(|(fog, bare)| brightness(fog).abs_diff(brightness(bare)) <= 24).count();
+    let kept = pixels(&foggy, sky).into_iter().zip(pixels(&bare, sky)).filter(|(fog, bare)| brightness(*fog).abs_diff(brightness(*bare)) <= 24).count();
     assert!(kept * 2 > area[2] * (area[3] / 4), "{kept} pixels of the sky keep their color");
 }
 
@@ -430,7 +430,7 @@ fn spray_draws_over_the_sky() {
         let (with, bare) = (draw(&mut shot, &shown), draw(&mut shot, &bare));
         // The upper half is where the falls stand against the sky.
         let upper = [0, 0, FORGE[0] as usize, FORGE[1] as usize / 2];
-        let spray = pixels(&with, upper).into_iter().zip(pixels(&bare, upper)).filter(|(a, b)| brightness(a).abs_diff(brightness(b)) > 24).count();
+        let spray = pixels(&with, upper).into_iter().zip(pixels(&bare, upper)).filter(|(a, b)| brightness(*a).abs_diff(brightness(*b)) > 24).count();
         assert!(spray > 100, "{pose:?}: {spray} pixels of spray");
     }
 }

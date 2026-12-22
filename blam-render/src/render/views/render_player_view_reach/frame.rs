@@ -734,7 +734,7 @@ mod tests {
     #[test]
     fn the_sky_sorts_before_everything_else() {
         let mut list = StageList::new();
-        Transparents::push(true, &mut list);
+        Transparents::push(true, None, &mut list);
         let stages = list.finish();
         let tags = |stage: &StageDesc| if let StageKind::Draw(draw) = &stage.kind { draw.select.tags } else { DrawableTags::default() };
         assert_eq!(stages.iter().map(|stage| stage.id).collect::<Vec<_>>(), [StageId::SkyTransparents, StageId::Transparents]);
@@ -746,7 +746,7 @@ mod tests {
     #[test]
     fn effects_stay_without_the_see_through_parts() {
         let mut list = StageList::new();
-        Transparents::push(false, &mut list);
+        Transparents::push(false, None, &mut list);
         let stages = list.finish();
         assert_eq!(stages.len(), 1);
         let StageKind::Draw(draw) = &stages[0].kind else { panic!("the sort is a draw stage") };

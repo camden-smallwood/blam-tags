@@ -170,22 +170,22 @@ fn srgb_picture(path: &Path) -> Result<RgbImage, String> {
 /// Whether an ICC profile is sRGB: its primaries, and its curve in the middle.
 fn is_srgb(profile: &[u8]) -> bool {
     /// sRGB's red, green and blue in XYZ, adapted to D50 as profiles have them.
-    const PRIMARIES: [(&[u8; 4], [f32; 3]); 3] =
-        [(b"rXYZ", [0.4361, 0.2225, 0.0139]), (b"gXYZ", [0.3851, 0.7169, 0.0971]), (b"bXYZ", [0.1431, 0.0606, 0.7141])];
-    let primaries = PRIMARIES.iter().all(|(name, wanted)| {
+    const PRIMARIES: [([u8; 4], [f32; 3]); 3] =
+        [(*b"rXYZ", [0.4361, 0.2225, 0.0139]), (*b"gXYZ", [0.3851, 0.7169, 0.0971]), (*b"bXYZ", [0.1431, 0.0606, 0.7141])];
+    let primaries = PRIMARIES.into_iter().all(|(name, wanted)| {
         profile_tag(profile, name).is_some_and(|tag| {
             wanted.iter().enumerate().all(|(axis, wanted)| fixed(tag, 8 + axis * 4).is_some_and(|value| (value - wanted).abs() < 0.003))
         })
     });
-    let curve = profile_tag(profile, b"rTRC").and_then(curve_in_the_middle);
+    let curve = profile_tag(profile, *b"rTRC").and_then(curve_in_the_middle);
     primaries && curve.is_some_and(|value| (value - srgb_to_linear(0.5)).abs() < 0.003)
 }
 
 /// The bytes of a profile's tag, from its type signature on.
-fn profile_tag<'a>(profile: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+fn profile_tag(profile: &[u8], name: [u8; 4]) -> Option<&[u8]> {
     const TABLE: usize = 128;
-    let entries = profile.get(TABLE + 4..)?.chunks_exact(12).take(word(profile, TABLE)? as usize);
-    let entry = entries.into_iter().find(|entry| entry[..4] == *name)?;
+    let (entries, _) = profile.get(TABLE + 4..)?.as_chunks::<12>();
+    let entry = entries.iter().take(word(profile, TABLE)? as usize).find(|entry| entry[..4] == name)?;
     let from = word(entry, 4)? as usize;
     profile.get(from..from.checked_add(word(entry, 8)? as usize)?)
 }

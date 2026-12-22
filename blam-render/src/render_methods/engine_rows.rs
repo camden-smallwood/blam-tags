@@ -268,6 +268,7 @@ pub fn write_view_row(family: ConstantFamily, variant: ViewVariant, view: &View,
 /// It is a row for each view because the simple lights, the exposure in the
 /// light rows and the light that follows the camera are the view's. Set
 /// `reach_inline` for Reach's blended surface entry.
+#[expect(clippy::too_many_arguments, reason = "the object row takes the pass, mesh, world and view inputs separately")]
 pub fn write_object_row(
     family: ConstantFamily,
     rows: ObjectRows,

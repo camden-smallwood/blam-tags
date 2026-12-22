@@ -10,6 +10,7 @@ use blam_sim::effects::particles::shader::SpriteShader;
 use blam_sim::objects::object_placement::ObjectIndex;
 use blam_sim::render::camera_fx_settings::ExposureStops;
 use blam_sim::render::render_view::View;
+use blam_sim::structures::cluster_partitions::engine_point;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
 use blam_tags::math::real_math::{Aabb, Plane, SphereTest, sphere_test};
 use blam_tags::render_method::GlobalSortLayer;
@@ -320,7 +321,7 @@ pub(crate) fn part_seen<D>(cx: &FrameContext<'_>, frustum: &[Plane], part: &Runn
         return false;
     }
     if let (Some(walk), Some(_)) = (&cx.visible.walk, part.cluster) {
-        return cx.visible.clusters.iter().any(|cluster| walk.region.test_sphere(*cluster, sphere.center.into(), sphere.radius));
+        return cx.visible.clusters.iter().any(|cluster| walk.region.test_sphere(*cluster, engine_point(sphere.center), sphere.radius));
     }
     true
 }

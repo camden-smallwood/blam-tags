@@ -107,7 +107,7 @@ impl GameLoad for Halo4Load {
             // Keep forward spots in the same additive/subtractive ordering
             // as screen lights. Both layers now have their final scene IDs.
             if let Some(spots) = forward.take() {
-                lights.set_forward(spots, cx.effects);
+                lights.set_forward(&spots, cx.effects);
             }
             lights.finish_casters(cx, scene)?;
         }
@@ -183,7 +183,7 @@ fn decorator_patch(cx: &LoadCx<'_>, tag: TagReference) -> PlacedDecorators {
     let definition = cx.tags.noted(cx.tags.runtime::<DecoratorSetDefinition>(&tag, &()));
     let placements = definition.as_deref().map(|set| scatter(set, *cx.decorators)).unwrap_or_default();
     let light = baked_light().map(|channel| channel * cx.decorators.light);
-    decorator_patch_bake(PlacedSet { tag: Some(tag), definition }, &placements, &cx.tags.rules().decorators, light)
+    decorator_patch_bake(PlacedSet { tag: Some(tag), definition }, &placements, cx.tags.rules().decorators, light)
 }
 
 fn decals(cx: &LoadCx<'_>) -> Result<ScenePart, LoadError> {

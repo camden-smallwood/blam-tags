@@ -620,12 +620,14 @@ impl Way {
     }
 }
 
+type WayKey = (wgpu::TextureFormat, bool);
+
 /// The ways of one device, by depth format and pace. One that failed for good
 /// is not tried again.
 #[derive(Default)]
 struct Ways {
     device: Option<u64>,
-    made: Vec<((wgpu::TextureFormat, bool), Result<Arc<Way>, String>)>,
+    made: Vec<(WayKey, Result<Arc<Way>, String>)>,
 }
 
 // ---------------------------------------------------------------------------

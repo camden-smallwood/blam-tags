@@ -26,7 +26,6 @@ use blam_shade::interface::{
     BlockLifetime, MAX_SAMPLERS, StorageBinding, TextureBinding, TextureKind, TextureOrigin, UniformBlock, UniformMember, WgpuInterface,
     texture_binding_name,
 };
-use blam_shade::shader_compiler::shader_include_gen3::SOFT_FADE_DEPTH;
 use blam_shade::shader_library::{PassRequest, PassResult, ShaderFault, ShaderFaultKind, TranslatedPass};
 use blam_shade::uniform_writer::{UniformValue, UniformWriter};
 use blam_sim::bitmaps::bitmap_images::LodBias;
@@ -972,9 +971,12 @@ impl Builder<'_> {
     fn slot(&mut self, spec: &EntrySpec, state: &PassState, binding: &TextureBinding) -> Slot {
         let parameter = self.surface.texture_parameter(&binding.name);
         let bitmap = parameter.and_then(|parameter| parameter.bitmap.as_ref());
+        let (origin, name) = texture_binding_name(&binding.name);
         // The soft fade's picture is the scene's depth unless the shader names
         // one of its own.
-        let soft_fade = binding.name == SOFT_FADE_DEPTH && bitmap.is_none_or(|bitmap| matches!(bitmap.bitmap, BitmapUse::Empty(_)));
+        let soft_fade = origin == TextureOrigin::UserParameter
+            && name == "depth_map"
+            && bitmap.is_none_or(|bitmap| matches!(bitmap.bitmap, BitmapUse::Empty(_)));
         if soft_fade {
             return self.role(spec, state, binding, ExternTexture::Depth, None, None);
         }
@@ -998,7 +1000,6 @@ impl Builder<'_> {
             }
             return own;
         }
-        let (origin, name) = texture_binding_name(&binding.name);
         if self.cx.game == GameId::Halo3Odst && name == "stipple_texture" && origin != TextureOrigin::UserParameter {
             let globals = self.cx.tags.noted(self.cx.tags.tag((b"rasg", r"globals\rasterizer_globals")));
             let path = globals.and_then(|globals| crate::rasterizer::rasterizer_stipple_odst::dither_bitmap_path(globals.root()));
@@ -1268,7 +1269,6 @@ static INPUT_NAMES: LazyLock<InputNames> = LazyLock::new(|| InputNames {
     render_time: FunctionName::of("render_time"),
 });
 
-/// Nobody: what a value is worked out for that is the same for everybody.
 // ------------------------------------------------------------ the engine's
 
 const CHANGE_COLORS: [EngineConstant; 4] = [

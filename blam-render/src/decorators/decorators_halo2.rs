@@ -265,8 +265,8 @@ fn view_axes(view: &View) -> ([f32; 3], [f32; 3], [f32; 3]) {
 
 fn write_bank_rows(bytes: &mut [u8], offset: usize, rows: &[[f32; 4]]) {
     if let Some(target) = bytes.get_mut(offset..offset + std::mem::size_of_val(rows)) {
-        for (slot, value) in target.chunks_exact_mut(4).zip(rows.as_flattened()) {
-            slot.copy_from_slice(&value.to_le_bytes());
+        for (slot, value) in target.as_chunks_mut::<4>().0.iter_mut().zip(rows.as_flattened()) {
+            *slot = value.to_le_bytes();
         }
     }
 }
@@ -861,8 +861,9 @@ mod tests {
     /// and up with their w; a model's rows at c203–c207.
     #[test]
     fn the_bank_shifts_the_view_by_the_corner() {
+        use blam_sim::camera::camera_rules::CameraRules;
         use blam_sim::camera::flying_camera::FlyingCamera;
-        let view = FlyingCamera { yaw: 0.4, pitch: -0.1, ..FlyingCamera::default() }.view([64, 64]);
+        let view = FlyingCamera { yaw: 0.4, pitch: -0.1, ..FlyingCamera::default() }.view(&CameraRules::HALO2, [64, 64]);
         let rows = [[0.0; 4]; blam_sim::render::render_globals_dx9::DX9_TEXTURE_ROWS];
         let corner = [100.0, -50.0, 8.0];
         let transform = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, corner[0], corner[1], corner[2]];

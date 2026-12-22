@@ -328,7 +328,7 @@ impl<'a> Shining<'a> {
 fn projection_rows(
     apex: [f32; 3], forward: [f32; 3], up: [f32; 3], skew: [f32; 3], scale: f32, aspect: f32, orthographic: bool,
 ) -> [[f32; 4]; 3] {
-    let axis = |v| [v[0], v[1], v[2], -dot(v, apex)];
+    let axis = |v: [f32; 3]| [v[0], v[1], v[2], -dot(v, apex)];
     let left = unit_or_unchanged(cross(up, forward));
     let up = unit_or_unchanged(cross(forward, left));
     let sheared = |across| plus_scaled(across, forward, -dot(across, skew));
@@ -381,8 +381,8 @@ impl FrameFeature<Halo3Game> for Halo3Lights {
             }
         }
         simple.count = records.rows.len() as u32;
-        for (destination, source) in simple.rows.chunks_exact_mut(5).zip(&records.rows) {
-            destination.copy_from_slice(source);
+        for (destination, source) in simple.rows.as_chunks_mut::<5>().0.iter_mut().zip(&records.rows) {
+            *destination = *source;
         }
         if let Some(visible) = cx.visible {
             let own = records.rows.len();

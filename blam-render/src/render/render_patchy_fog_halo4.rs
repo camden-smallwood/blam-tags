@@ -21,6 +21,7 @@ use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList, Vi
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_mesh::{PartKind, SortPlane};
+use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_sort::SortKey;
 use crate::render::render_stages::{Content, OverrideValue, StageDesc, TargetDesc, TargetRef, TargetSet};
 use crate::render::render_transparents::TRANSPARENT_ENTRY;
@@ -53,15 +54,25 @@ impl H4PatchyDraw {
             write_mask: [wgpu::ColorWrites::ALL.bits() as u8; 4],
             ..PassState::default()
         };
-        let noise_name = engine_texture(build, HALO4_PATCHY_FOG_ALBEDO, 0, &["k_ps_sampler_tex_noise", "k_ps_sampler_tex_noiseTexture"])?;
+        // PIXEL_TEXTURE_AND_SAMPLER in the MCC kits declares the actual
+        // texture with `_texture` after the combined sampler's HLSL name.
+        let noise_name = engine_texture(build, HALO4_PATCHY_FOG_ALBEDO, 0, &[
+            "k_ps_sampler_tex_noise_texture", "k_ps_sampler_tex_noise", "k_ps_sampler_tex_noiseTexture",
+        ])?;
         let prepass = ShaderPass::engine(build, HALO4_PATCHY_FOG_ALBEDO, 0).map_err(LoadError::Failed)?
-            .entry(SHEETS).layout(fog_layout().id()).state(state)
+            .entry(SHEETS).layout(fog_layout().id()).state(state.clone())
             .texture(noise_name, noise);
         let component = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::OneMinusSrcAlpha, dst_factor: wgpu::BlendFactor::SrcAlpha, operation: wgpu::BlendOperation::Add };
         let binding = |names| engine_texture(build, HALO4_PATCHY_FOG, 0, names);
-        let depth = binding(&["k_ps_sampler_tex_scene_depth", "k_ps_sampler_tex_scene_depthTexture"][..])?;
-        let optical = binding(&["k_ps_sampler_patchy_buffer0", "k_ps_sampler_patchy_buffer0Texture"][..])?;
-        let color = binding(&["k_ps_sampler_patchy_buffer1", "k_ps_sampler_patchy_buffer1Texture"][..])?;
+        let depth = binding(&[
+            "k_ps_sampler_tex_scene_depth_texture", "k_ps_sampler_tex_scene_depth", "k_ps_sampler_tex_scene_depthTexture",
+        ][..])?;
+        let optical = binding(&[
+            "k_ps_sampler_patchy_buffer0_texture", "k_ps_sampler_patchy_buffer0", "k_ps_sampler_patchy_buffer0Texture",
+        ][..])?;
+        let color = binding(&[
+            "k_ps_sampler_patchy_buffer1_texture", "k_ps_sampler_patchy_buffer1", "k_ps_sampler_patchy_buffer1Texture",
+        ][..])?;
         let apply = ShaderPass::engine(build, HALO4_PATCHY_FOG, 0).map_err(LoadError::Failed)?
             .entry(TRANSPARENT_ENTRY).layout(fog_layout().id()).state(PassState {
                 blend: [BlendKey::new(Some(wgpu::BlendState { color: component, alpha: component })); 4],

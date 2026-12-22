@@ -18,7 +18,8 @@ use blam_sim::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
 use blam_sim::tag_files::TagLoadError;
 use blam_tags::game::GameId;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
-use blam_tags::math::real_math::{Aabb, BoundingSphere, RealPoint3d, plane_distance};
+use blam_tags::math::RealPoint3d;
+use blam_tags::math::real_math::{Aabb, BoundingSphere, plane_distance};
 use blam_tags::render_geometry::{GeometryMeshes, GeometryParams, GeometryPiece, IndexRange, RenderGeometry, VertexRange};
 
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
@@ -36,7 +37,7 @@ use crate::render::views::game_views::{Halo3Game, Halo3View, Halo3ViewState, Hal
 use crate::render_methods::material_build::MaterialBuild;
 use crate::render_methods::render_method_submit::{MaterialEntry, MaterialId, MaterialTexture};
 
-use super::decorator_instances::{INSTANCE_BYTES, instance_layout, mesh_layout, placement_ranges, write_vertex};
+use super::decorator_instances::{instance_layout, mesh_layout, placement_ranges, write_vertex};
 pub(crate) use super::decorator_instances::PlacementSpace;
 use super::decorator_wind::DecoratorWind;
 use super::decorators::Halo3DecoratorPass;
@@ -86,6 +87,9 @@ struct PlantDraw {
     prefix: Option<Arc<[u32]>>,
 }
 
+type ClusterSuns = BTreeMap<(BspIndex, u16), SunLight>;
+type BspSuns = BTreeMap<BspIndex, ([f32; 4], [f32; 4])>;
+
 pub struct DecoratorLayer<P: DecoratorPass> {
     pub sets: Vec<DecoratorSetBuffers>,
     builder: Arc<SetBuilder<P>>,
@@ -93,8 +97,8 @@ pub struct DecoratorLayer<P: DecoratorPass> {
     wind: DecoratorWind,
     level_wind: Option<Arc<LevelWind>>,
     preview_wind: Option<Arc<Wind>>,
-    suns: BTreeMap<(BspIndex, u16), SunLight>,
-    bsp_suns: BTreeMap<BspIndex, ([f32; 4], [f32; 4])>,
+    suns: ClusterSuns,
+    bsp_suns: BspSuns,
 }
 
 pub trait DecoratorSets: Send + Sync {
@@ -187,9 +191,10 @@ impl<P: DecoratorPass> DecoratorLayer<P> {
         let h4_scale = lod_scale(self.throttle, tan);
         let pixel_scale = (tan * 1.718_672_9).max(0.001);
         let fov = view.fov_scale.max(0.001);
+        let lod_view = LodView { fov, throttle: self.throttle, h4_scale };
         let rule = self.builder.pass.lod_rule();
         let lit = page.is_some();
-        let mode = |inverted| match rule {
+        let mode = move |inverted| match rule {
             DecoratorLodRule::Halo3Fade => None,
             DecoratorLodRule::ReachEdge => Some(StippleMode::Reach { inverted }),
             DecoratorLodRule::Halo4Center => Some(StippleMode::Halo4 { inverted }),
@@ -210,7 +215,7 @@ impl<P: DecoratorPass> DecoratorLayer<P> {
                     let edge = (distance - sphere.radius).max(0.0);
                     let selected = page.and_then(|page| page.level).map(|level| usize::from(level).min(definition.levels.len().saturating_sub(1)));
                     let choice = selected.or((lit && rule == DecoratorLodRule::Halo3Fade).then_some(0)).map_or_else(
-                        || choose(rule, definition, &lods, distance, sphere.radius, fov, self.throttle, h4_scale),
+                        || choose(rule, definition, &lods, distance, sphere.radius, lod_view),
                         |level| Some((level, 1.0, false)),
                     );
                     let shares = match definition.decimation {
@@ -454,10 +459,24 @@ fn block_seen(cx: &FrameContext<'_>, sphere: &BoundingSphere, listed: &[ClusterR
             clusters.contains(&(cluster.bsp, cluster.cluster)) && walk.region.test_sphere(*cluster, RealPoint3d { x, y, z }, sphere.radius)
         });
     }
-    frustum.iter().all(|&plane| plane_distance(plane, sphere.center) <= sphere.radius)
+    frustum.iter().all(|plane| plane_distance(plane, sphere.center) <= sphere.radius)
 }
 
-fn choose(rule: DecoratorLodRule, set: &DecoratorSetDefinition, lods: &DecoratorLods, distance: f32, radius: f32, fov: f32, throttle: f32, h4_scale: f32) -> Option<(usize, f32, bool)> {
+#[derive(Clone, Copy)]
+struct LodView {
+    fov: f32,
+    throttle: f32,
+    h4_scale: f32,
+}
+
+fn choose(
+    rule: DecoratorLodRule,
+    set: &DecoratorSetDefinition,
+    lods: &DecoratorLods,
+    distance: f32,
+    radius: f32,
+    LodView { fov, throttle, h4_scale }: LodView,
+) -> Option<(usize, f32, bool)> {
     let last = set.levels.last()?.lod;
     match rule {
         DecoratorLodRule::Halo3Fade => (last.end <= 0.0 || distance <= decorator_cull_distance(last.end, radius, set.early_cull, throttle / fov))
@@ -478,7 +497,7 @@ fn choose(rule: DecoratorLodRule, set: &DecoratorSetDefinition, lods: &Decorator
     }
 }
 
-fn suns(cx: &LoadCx<'_>) -> (BTreeMap<(BspIndex, u16), SunLight>, BTreeMap<BspIndex, ([f32; 4], [f32; 4])>) {
+fn suns(cx: &LoadCx<'_>) -> (ClusterSuns, BspSuns) {
     let Some(level) = cx.level else { return Default::default() };
     let sky = |index: usize| {
         let (intensity, toward) = level.assembly.skies.get(index)?.sun?;

@@ -69,7 +69,7 @@ impl Halo3Weather {
     pub fn load(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<Option<Self>, LoadError> {
         let Some(game @ (GameId::Halo3 | GameId::Halo3Odst)) = cx.game else { return Ok(None) };
         let Some(level) = cx.level else { return Ok(None) };
-        let Some(atmosphere) = &level.assembly.atmosphere else { return Ok(None) };
+        let Some(atmosphere) = level.assembly.halo3().and_then(|own| own.atmosphere.as_deref()) else { return Ok(None) };
         let effects = cx.map(&atmosphere.weather_effects, |row| {
             Ok(row.as_ref().and_then(|tag| cx.tags.noted(cx.tags.runtime::<EffectDefinition>(tag, &()))))
         })?;
@@ -78,7 +78,7 @@ impl Halo3Weather {
         let mut needs_shelter = false;
         let build = cx.materials()?;
         let read = ParticleReads { depth: true, behind: false, fog: true };
-        for effect in effects.iter().flatten() {
+        for effect in effects.iter().filter_map(Option::as_deref) {
             let population = ParticleWorld::weather(effect, game);
             for definition in population.definitions() {
                 needs_shelter |= definition.weather_occluded();
@@ -119,7 +119,7 @@ impl Halo3Weather {
     fn snapshot(&self, population: &Population, cx: &ViewContext<'_>, fog: &Halo3View, weight: f32) -> Option<Arc<EffectStage>> {
         let terms = Arc::new(EffectViewTerms {
             exposure: ExposureStops { stops: cx.exposure.stops, ..Default::default() },
-            fog: ParticleFog::Halo3(fog.fog.clone()),
+            fog: ParticleFog::Halo3(fog.fog),
             scale: cx.input.view.observer_scale,
         });
         let view = EffectView { view: &cx.input.view, time: cx.time as f32, terms: &terms, sim: &population.sim, objects: cx.world.objects };
@@ -129,7 +129,7 @@ impl Halo3Weather {
             Some((DefinitionId::of(part.definition), instance))
         }).collect();
         let mut records = EffectRecords::default();
-        ParticleSetFeed::new(self.game).gather(&view, |part| instances.contains_key(&part.look), &mut records);
+        ParticleSetFeed::new(self.game).gather(&view, &|part| instances.contains_key(&part.look), &mut records);
         if records.draws.is_empty() {
             return None;
         }

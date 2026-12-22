@@ -144,6 +144,7 @@ fn packed_uvs(uvs: &VertexRange, vertices: u32) -> Option<VertexRange> {
         return None;
     }
     let bytes: Vec<_> = components.iter().flat_map(|component| {
+        #[allow(clippy::manual_clamp, reason = "max then min sends NaN to the lower bound; clamp would keep it NaN")]
         let value = f32::from_le_bytes(*component).max(0.0).min(1.0);
         ((value * 65_535.0).floor() as u16).to_le_bytes()
     }).collect();
@@ -153,7 +154,7 @@ fn packed_uvs(uvs: &VertexRange, vertices: u32) -> Option<VertexRange> {
 impl ReachStructureRules<'_> {
     /// The light a part asked for, or the default where the BSP's lightmap has
     /// none of that kind (m10_000's has only the vertices').
-    fn light(&self, bsp: BspIndex, asked: LightKind) -> LightKind {
+    fn light(self, bsp: BspIndex, asked: LightKind) -> LightKind {
         let lighting = self.level.and_then(|level| level.bsp(bsp)).map(|assembly| &assembly.lighting);
         let there = match asked {
             LightKind::PerPixel => lighting.is_some_and(|lighting| lighting.per_pixel.is_some()),
@@ -282,7 +283,7 @@ fn part_runs(part: Range<u32>, piece: &GeometryPiece, lights: &BspLights<'_>) ->
     let of_the_part = piece.subparts.iter().zip(&piece.subpart_lights).filter(|(subpart, _)| Some(subpart.part_index as usize) == stored);
     let named = of_the_part.map(|(subpart, light)| {
         let end = subpart.index_start.saturating_add(subpart.index_count);
-        (subpart.index_start..end, lights.subpart(i32::from(*light)))
+        (subpart.index_start..end, lights.subpart(*light))
     });
     runs(part.clone(), named, lights.own)
 }

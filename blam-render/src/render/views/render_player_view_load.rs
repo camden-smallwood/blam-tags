@@ -175,7 +175,6 @@ mod tests {
     use crate::harness::world_shot::WorldShot;
     use crate::render::render_layer_filter::Layer;
     use blam_sim::game::game_rules::GameRules;
-    use blam_sim::render::render_cameras::{default_horizontal_fov_degrees, game_vertical_fov};
 
     #[test]
     fn both_games_share_the_level_and_object_recipes() {
@@ -201,8 +200,8 @@ mod tests {
         camera.position.x = 81.73;
         camera.position.y = -144.22;
         camera.position.z = 3.91;
-        camera.fov_y = game_vertical_fov(game, default_horizontal_fov_degrees(game), size[0] as f32 / size[1] as f32);
         let rules = GameRules::of(Some(game)).camera;
+        camera.field_of_view = rules.field_of_view;
         let mut particle_pixels = |yaw, pitch| {
             camera.yaw = yaw;
             camera.pitch = pitch;
@@ -210,7 +209,7 @@ mod tests {
             let with = shot.draw(&input);
             input.layers = input.layers.without(Layer::Particles);
             let without = shot.draw(&input);
-            with.ldr.chunks_exact(4).zip(without.ldr.chunks_exact(4)).filter(|(a, b)| {
+            with.ldr.as_chunks::<4>().0.iter().zip(without.ldr.as_chunks::<4>().0).filter(|(a, b)| {
                 a[..3].iter().zip(&b[..3]).map(|(&a, &b)| u32::from(a.abs_diff(b))).sum::<u32>() > 30
             }).count()
         };

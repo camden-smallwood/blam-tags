@@ -533,7 +533,7 @@ fn quads_mesh(count: u32, material: MaterialId) -> MeshDesc {
 fn place(sink: &mut SceneSink, rules: &SunGlowRules, game: GameId, glow: &MaterialTexture) -> Result<Slots, String> {
     let shaders = &*SHADERS;
     let target = |target| MaterialTexture::frame(target, SamplerState::LINEAR_CLAMP);
-    let sun: Arc<dyn Fn(&DrawContext<'_>, &mut DrawSlots<'_>) + Send + Sync> = Arc::new(|draw, slots| {
+    let sun = Arc::new(|draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>| {
         if let Some((_, _, OverrideValue::Rows(rows))) = draw.overrides.and_then(|overrides| overrides.values.first()) {
             slots.set(0, UniformValue::Rows(rows));
         }
@@ -541,7 +541,7 @@ fn place(sink: &mut SceneSink, rules: &SunGlowRules, game: GameId, glow: &Materi
     let pass = |vertex: &Arc<ShaderStage>, fragment: &Arc<ShaderStage>, textures: &'static [TextureKind], state: PassState| {
         ShaderPass::wgsl(Arc::clone(vertex), Some(Arc::clone(fragment)), textures).entry(SUN_GLOW).layout(placeholder_layout().id()).state(state)
     };
-    let of_sun = |pass: ShaderPass| pass.draw_values(&[SUN_ROWS], Arc::clone(&sun));
+    let of_sun = |pass: ShaderPass| pass.draw_values(&[SUN_ROWS], sun.clone());
 
     let mask = of_sun(pass(&shaders.mask_corners, &shaders.mask, &[TextureKind::D2], mask_state())).texture("glow", glow.clone()).build()?;
     let counts = MaterialTexture::frame(COUNTS, SamplerState::point_clamp());

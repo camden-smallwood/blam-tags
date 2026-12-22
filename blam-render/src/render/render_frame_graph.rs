@@ -288,7 +288,7 @@ impl FrameGraph {
             written |= stage.writes();
             stages.push(stage);
         }
-        let outputs = recipe.outputs(out, written);
+        let outputs = recipe.outputs(*out, written);
         if !recipe.errors.is_empty() {
             return Err(recipe.errors);
         }
@@ -471,7 +471,7 @@ impl Recipe<'_> {
     }
 
     /// What must hold its content when the frame is through.
-    fn outputs(&mut self, out: &FrameOutputs, written: Targets) -> Targets {
+    fn outputs(&mut self, out: FrameOutputs, written: Targets) -> Targets {
         let mut outputs = bit(LDR);
         for (wanted, id) in [(out.hdr, TargetRef::Hdr), (out.depth, TargetRef::Depth)] {
             if let Some(t) = self.number(id).filter(|&t| wanted && written & bit(t) != 0) {
@@ -1468,8 +1468,8 @@ mod tests {
     }
 
     /// A pooled texture holds another picture's rest: the first use that
-    /// neither clears nor covers it starts from zero, also when the stage
-    /// that would have written it has no draws.
+    /// neither clears nor covers it starts from zero. An empty draw keeps
+    /// its explicit clear; without that clear it would have no output.
     #[test]
     fn a_first_use_without_a_clear_starts_from_zero() {
         let first = compile(&frame(Vec::new(), vec![draw(&[TargetRef::Ldr], Some(TargetRef::Depth))]));
@@ -1477,7 +1477,7 @@ mod tests {
         assert_eq!(pass.color[0].load, LoadOp::Clear(wgpu::Color::TRANSPARENT));
         assert_eq!(pass.depth.as_ref().map(|depth| (depth.depth.load, depth.stencil.load)), Some((LoadOp::Clear(DEPTH_CLEAR), LoadOp::Clear(0))));
 
-        let frame = frame(vec![whole(TargetId::Behind)], vec![draw(&[BEHIND], None), overwrites(full_screen(&[TargetRef::Ldr], &[BEHIND]))]);
+        let frame = frame(vec![whole(TargetId::Behind)], vec![cleared(draw(&[BEHIND], None)), overwrites(full_screen(&[TargetRef::Ldr], &[BEHIND]))]);
         let compiled = compile_as(&frame, &empty(&[0]), &caps());
         let passes = passes(&compiled);
         assert_eq!(passes.len(), 2);

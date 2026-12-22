@@ -236,7 +236,7 @@ impl PreviewLoad {
     /// device, no worker; `level`, `object`, `LevelAssets::stores` and
     /// `LevelAssets::game` are `None`. `key` names it for the caches, in a
     /// group of its own.
-    pub fn mesh(key: TagKey, model: Arc<LoadedRenderModel>, cancel: &Cancel) -> Result<LoadedPreview, LoadError> {
+    pub fn mesh(key: &TagKey, model: Arc<LoadedRenderModel>, cancel: &Cancel) -> Result<LoadedPreview, LoadError> {
         let services = LoadServices {
             // Nothing is read from it.
             kit: TagKit::of_source(&TagSource::SingleFile { path: PathBuf::new() }, Path::new("")),
@@ -247,9 +247,9 @@ impl PreviewLoad {
             pool: LoadPool::single(),
         };
         Job::run(services, |job| {
-            let object = LoadedObject::of_mesh(&key, Arc::unwrap_or_clone(model));
+            let object = LoadedObject::of_mesh(key, Arc::unwrap_or_clone(model));
             let options = LoadOptions { game_shaders: false, ..LoadOptions::default() };
-            let world = job.world(Subject::Object(&object), None, &options, &Layout::default(), None)?;
+            let world = job.world(Subject::Object(&object), None, options, &Layout::default(), None)?;
             Ok(job.preview(world, None, None, None, true))
         })
     }
@@ -436,7 +436,7 @@ impl Job {
         self.steps.extend(level.steps.iter().map(|&(step, milliseconds)| (step, milliseconds_long(milliseconds))));
 
         let stores = self.stores(PassStore::default(), level.throttles.anisotropy_level());
-        let world = self.world(Subject::Level(&level), self.tags.game(), &options, &Layout::default(), Some(stores))?;
+        let world = self.world(Subject::Level(&level), self.tags.game(), options, &Layout::default(), Some(stores))?;
         self.progress.starts("placements");
         let index = PlacementIndex::build(&level, WorldRef { assets: &world.assets, instances: &world.instances, objects: &world.objects });
         self.steps.end("placements");
@@ -445,18 +445,19 @@ impl Job {
 
     fn object(&mut self, request: ObjectRequest, held: Option<&LoadedObject>, passes: PassStore) -> Result<LoadedPreview, LoadError> {
         self.progress.starts("reading the object");
-        let object = self.open(&request, held)?;
+        let (options, decorators) = (request.options, request.decorators);
+        let object = self.open(request, held)?;
         self.steps.end("object");
         self.cancel.check()?;
 
         let stores = self.stores(passes, 1.0);
-        let world = self.world(Subject::Object(&object), self.tags.game(), &request.options, &request.decorators, Some(stores))?;
+        let world = self.world(Subject::Object(&object), self.tags.game(), options, &decorators, Some(stores))?;
         // Only the game's editor knows whether its layers left something out.
         let complete = world.game.editor().is_none();
         Ok(self.preview(world, None, Some(Arc::new(object)), None, complete))
     }
 
-    fn open(&self, request: &ObjectRequest, held: Option<&LoadedObject>) -> Result<LoadedObject, LoadError> {
+    fn open(&self, request: ObjectRequest, held: Option<&LoadedObject>) -> Result<LoadedObject, LoadError> {
         let tags = &self.tags;
         let reference = TagReference { group: Some(request.tag.group), path: request.tag.name.as_str().to_owned() };
         let path = reference.path.as_str();
@@ -472,7 +473,7 @@ impl Job {
             return patch.map_err(LoadError::Failed);
         }
 
-        let settings = ObjectLoadSettings { game_shaders: request.options.game_shaders, ..request.settings.clone() };
+        let settings = ObjectLoadSettings { game_shaders: request.options.game_shaders, ..request.settings };
         let mut object = match held {
             Some(held) => load_held(held, &settings, tags)?,
             None => load_object(&reference, &settings, tags)?,
@@ -503,7 +504,7 @@ impl Job {
             Subject::Level(level) => {
                 let objects = &level.objects;
                 let lit = || {
-                    let mut states = ObjectStates::new(Arc::clone(objects), ObjectClips::new(tags));
+                    let mut states = ObjectStates::new(Arc::clone(objects), &ObjectClips::new(tags));
                     if let Some(ce) = level.assembly.halo1() {
                         for (object, row) in objects.iter() {
                             if let ObjectOrigin::Sky { index } = row.origin
@@ -537,7 +538,7 @@ impl Job {
             }
             Subject::Object(object) => {
                 let objects = &object.objects;
-                let states = ObjectStates::new(Arc::clone(objects), object.clips.clone());
+                let states = ObjectStates::new(Arc::clone(objects), &object.clips);
                 if !effects {
                     return Ok(Things { states, carried: Arc::default(), effects: EffectWorld::default() });
                 }
@@ -557,7 +558,7 @@ impl Job {
         &mut self,
         subject: Subject<'_>,
         game: Option<GameId>,
-        options: &LoadOptions,
+        options: LoadOptions,
         decorators: &Layout,
         stores: Option<MaterialStores>,
     ) -> Result<RenderWorld, LoadError> {
@@ -577,7 +578,7 @@ impl Job {
             game,
             kind: subject.kind(),
             tags: &self.tags,
-            options,
+            options: &options,
             level: subject.level(),
             object: subject.object(),
             decorators,
@@ -783,7 +784,7 @@ impl LoadCx<'_> {
     /// layer's own.
     pub fn output<T: LayerOutput>(&self, layer: &str) -> Option<&T> {
         // An answer for any other layer would depend on which was ready first.
-        if !self.needs.iter().any(|need| *need == layer) {
+        if !self.needs.contains(&layer) {
             return None;
         }
         let slot = self.layers.iter().find(|slot| slot.spec.name == layer)?;
@@ -1209,7 +1210,7 @@ mod tests {
         let tags = kit.tags();
         let pool = LoadPool::with_threads(threads);
         let (carried, effects) = (CarriedThings::default(), EffectWorld::default());
-        let states = ObjectStates::new(Arc::default(), ObjectClips::new(&tags));
+        let states = ObjectStates::new(Arc::default(), &ObjectClips::new(&tags));
         let progress = LoadProgress::default();
         let cx = LoadCx {
             game: None,

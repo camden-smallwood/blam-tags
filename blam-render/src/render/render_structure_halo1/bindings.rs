@@ -17,7 +17,7 @@ impl LightRows {
         let color = |index: usize| {
             if index < usize::from(light.distant_light_count) { light.distant[index].color } else { [0.0; 3] }
         };
-        let vector = |[x, y, z]| [x, y, z, 0.0];
+        let vector = |[x, y, z]: [f32; 3]| [x, y, z, 0.0];
         Self {
             direct: vector(light.distant[0].direction),
             rows: [

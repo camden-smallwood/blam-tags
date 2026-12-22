@@ -374,8 +374,9 @@ fn threshold(color: vec3<f32>) -> vec4<f32> {
 
 /// ODST's compiled shader (`rasterizer\shaders\downsample_4x4_block_bloom`, both
 /// of its blobs) undoes the storage of the dark target after the four taps are
-/// summed: four straight pieces that meet at 256, 512 and 1024 / 1023, then a
-/// square. The kit's source squares each tap instead; the blob is what runs.
+/// summed: four straight pieces with breaks at (256, 512, 1024) / 1023, then
+/// a square. The first two joins are continuous; the third jumps up. The
+/// kit's source squares each tap instead; the blob is what runs.
 const ODST_DECODE_TEXT: &str = r"
 fn odst_decode(s: f32) -> f32 {
     var f = 0.12536764 * s + 0.5019608;
@@ -512,6 +513,8 @@ const TABLE_ROWS: usize = 2 * (16usize * 16 * 16).div_ceil(12);
 /// The most rows a uniform block holds on every device (64 KiB).
 const UNIFORM_ROWS: usize = 4096;
 
+type PackedGradingTable = (Weak<GradingTable>, Arc<[[f32; 4]]>);
+
 /// Halo 4's curve (159) in the form its packed light target asks for: the
 /// self-illumination is a ramp on the color, since that target has no alpha
 /// (0x14277DC64, H2A 0x1427820D4 always choose it).
@@ -523,7 +526,7 @@ struct Halo4Source {
     tables: ScreenPass,
     large: ScreenPass,
     /// The alphas of the tables in use, as rows. A table is packed once.
-    packed: Mutex<Vec<(Weak<GradingTable>, Arc<[[f32; 4]]>)>>,
+    packed: Mutex<Vec<PackedGradingTable>>,
 }
 
 impl Halo4Source {
@@ -1124,14 +1127,17 @@ mod tests {
         assert!(packed_alpha([0, 3, 3], &alpha).is_none());
     }
 
-    /// ODST's decode in Rust: the four pieces meet, and a sum of 4 gives 1.
+    /// Both MCC blobs jump from about 0.502 to 0.627 before squaring at the third breakpoint.
     #[test]
-    fn the_pieces_of_odsts_decode_meet() {
+    fn odst_decode_has_the_mcc_breakpoints() {
         let piece = |slope: f32, offset: f32| move |s: f32| slope * s + offset;
         let pieces = [piece(1.002_941_1, 0.0), piece(0.501_470_57, 0.125_490_2), piece(0.250_735_28, 0.250_980_4), piece(0.125_367_64, 0.501_960_8)];
-        for (pair, at) in pieces.windows(2).zip([0.250_244_38, 0.500_488_76, 1.000_977_5]) {
+        for (pair, at) in pieces.windows(2).zip([0.250_244_38, 0.500_488_76]) {
             assert!((pair[0](at) - pair[1](at)).abs() < 1e-3, "at {at}");
         }
+        let last_break = 1.000_977_5;
+        assert!((pieces[2](last_break) - 0.501_960_8).abs() < 1e-4);
+        assert!((pieces[3](last_break) - 0.627_451).abs() < 1e-4);
         assert!((pieces[3](4.0) - 1.003_43).abs() < 1e-4);
     }
 

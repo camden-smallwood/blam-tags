@@ -51,6 +51,7 @@ struct Face {
     bounds: Aabb,
 }
 
+#[expect(clippy::too_many_arguments, reason = "the water patch shares the caller's load and material contexts and needs the surface's material inputs")]
 pub(super) fn surface(
     cx: &LoadCx<'_>, build: &MaterialBuild<'_>, sink: &mut SceneSink, part: &WaterPart, shader: &SurfaceShader,
     origin: Option<MaterialOrigin>, light: LightKind, mut inputs: SurfaceInputs,
@@ -72,7 +73,7 @@ pub(super) fn surface(
     }
     // The geometry packer describes the engine's s_water_render_vertex_out.
     // It writes corners by triples; the dense grid has 45 vertices per face.
-    let patch = WaterPart { triangles: vertices.chunks_exact(3).map(|chunk| [chunk[0], chunk[1], chunk[2]]).collect(), ..part.clone() };
+    let patch = WaterPart { triangles: Arc::from(vertices.as_chunks::<3>().0), ..part.clone() };
     let records = water_corners_halo4(&patch);
     let count = u32::try_from(indices.len()).ok()?;
     let vertex_count = u32::try_from(records.data.bytes().len() / records.table.stride as usize).ok()?;

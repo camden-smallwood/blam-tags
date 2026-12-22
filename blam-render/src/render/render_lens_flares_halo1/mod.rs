@@ -57,7 +57,7 @@ impl CeLevelFlares {
                 }
             }
             for (marker, clusters) in bsp.lens_flare_markers.iter().zip(clusters) {
-                let Some(Some(tag)) = bsp.lens_flares.get(usize::from(marker.lens_flare)) else { continue };
+                let Some(tag) = bsp.lens_flares.get(usize::from(marker.lens_flare)).filter(|tag| !tag.is_none()) else { continue };
                 let Some(definition) = tags.noted(tags.runtime::<LensFlareDefinition>(tag, &())) else { continue };
                 let input = FlareInput { position: marker.position, forward: marker.direction, ..white(0.0) };
                 flares.push(definition, input, FlareListing::Clusters(clusters.into()), Place::Structure);

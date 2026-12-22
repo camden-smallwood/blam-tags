@@ -47,8 +47,7 @@ use crate::render::render_layer_filter::Layer;
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::views::game_views::Halo1Game;
 use crate::render_methods::material_build::{MaterialBuild, fault_text};
-use crate::render_methods::render_method_submit::{EntryFacts, ObjectRows, Pass, Sharing, ViewVariant, next_revision};
-use blam_sim::tag_files::tag_fields::elements;
+use crate::render_methods::render_method_submit::{EntryFacts, MaterialId, ObjectRows, Pass, Sharing, ViewVariant, next_revision};
 use blam_sim::structures::structure_detail_objects_halo1::{camera_cell, cell_drawn};
 use crate::rasterizer::rasterizer_states::BlendKey;
 use crate::rasterizer::rasterizer_states::CompareKey;
@@ -177,15 +176,15 @@ fn read_plate(tags: &Tags, reference: &TagReference) -> Result<SpritePlate, Stri
     let tag = tags.tag(reference).map_err(|error| error.to_string())?;
     let root = tag.root();
     let mut plate = SpritePlate { sprites: Vec::new(), sequence_pages: Vec::new(), page_sizes: Vec::new() };
-    for sequence in elements(root, "sequences") {
-        let sprites = elements(sequence, "sprites");
+    for sequence in root.elements("sequences") {
+        let sprites = sequence.elements("sprites");
         plate.sequence_pages.push(sprites.first().and_then(|s| s.read_int_any("bitmap index")).map_or(0, |i| usize::try_from(i).unwrap_or(0)));
         for sprite in sprites {
             let r = |name: &str| sprite.read_real(name).unwrap_or(0.0);
             plate.sprites.push([r("left"), r("top"), r("right") - r("left"), r("bottom") - r("top")]);
         }
     }
-    for bitmap in elements(root, "bitmaps") {
+    for bitmap in root.elements("bitmaps") {
         let size = |name: &str| bitmap.read_int_any(name).unwrap_or(0) as f32;
         plate.page_sizes.push([size("width"), size("height")]);
     }
@@ -242,8 +241,8 @@ impl MaterialPasses for CeDetailMaterial {
                 .chain([[right[0], right[1], right[2], 0.0], [up[0], up[1], up[2], 0.0]]);
             for (offset, values) in self.camera_offsets.into_iter().zip(rows) {
                 if let Some(row) = bytes.get_mut(offset..offset + 16) {
-                    for (word, value) in row.chunks_exact_mut(4).zip(values) {
-                        word.copy_from_slice(&value.to_le_bytes());
+                    for (word, value) in row.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                        *word = value.to_le_bytes();
                     }
                 }
             }

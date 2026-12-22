@@ -1136,7 +1136,7 @@ impl HostedView {
         };
         match state {
             FrameState::Whole => {}
-            FrameState::Waiting(_) => return Tried::Waiting(stats),
+            FrameState::Waiting(..) => return Tried::Waiting(stats),
             FrameState::OutOfMemory(what) => return Tried::NoMemory(what),
         }
         if encoders.is_empty() {

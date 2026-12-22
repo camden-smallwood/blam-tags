@@ -8,9 +8,9 @@ fn a_bucket_replaces_only_the_section_channels_it_has() {
     let color = [0.75, -0.0, 1.0];
     let incident = [-0.25, 2.0, -1.0];
     let mut words = [0u16; 12];
-    for (out, value) in words.chunks_exact_mut(2).zip(color.into_iter().chain(incident)) {
+    for (out, value) in words.as_chunks_mut::<2>().0.iter_mut().zip(color.into_iter().chain(incident)) {
         let bits = f32::to_bits(value);
-        out.copy_from_slice(&[bits as u16, (bits >> 16) as u16]);
+        *out = [bits as u16, (bits >> 16) as u16];
     }
 
     apply_bucket(&mut vertex, &words, true, false);

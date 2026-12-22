@@ -479,11 +479,10 @@ pub fn build_scene(sources: &HudSources<'_>, settings: &SceneSettings<'_>) -> Hu
     });
     let moving = motion.animate
         && laid_out.iter().any(|quad| {
-            hud.collections[quad.collection].widgets[quad.widget]
-                .base
-                .active_animation
+            let base = &hud.collections[quad.collection].widgets[quad.widget].base;
+            base.active_animation
                 .as_ref()
-                .is_some_and(|animation| still_moving(animation, motion.clock))
+                .is_some_and(|animation| still_moving(animation, &base.active_animation_input, motion.clock))
         });
     let mut quads = Vec::with_capacity(laid_out.len());
     let no_render = Render::default();

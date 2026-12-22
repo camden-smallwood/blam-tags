@@ -363,8 +363,11 @@ struct Placer<'a> {
     layer: Layer,
     /// By model and choice: what the objects that look alike share. Only looked
     /// up, never walked.
-    looks: HashMap<(usize, Arc<[Option<u16>]>, u128), Look>,
+    looks: HashMap<LookKey, Look>,
 }
+
+/// Mesh list address, region permutations, and instance mask.
+type LookKey = (usize, Arc<[Option<u16>]>, u128);
 
 /// The meshes an object gets an instance of, with what each shows at rest, and
 /// what they show at every level.
@@ -972,8 +975,10 @@ mod tests {
             row.show(&forms, &WHOLE, || 1.0, |slot| &rest[slot as usize], &mut out);
             (out.instances, out.parts.into_iter().map(|(slot, parts)| (slot, parts.to_vec())).collect::<Vec<_>>())
         };
-        assert_eq!(showing(1), (vec![(0, 1.0)], vec![(0, vec![0])]));
+        assert_eq!(rest, [PartChoice::Some(Arc::from([0]))]);
+        assert_eq!(showing(1), (vec![(0, 1.0)], Vec::new()), "the instance already shows part 0");
         assert_eq!(showing(2), (vec![(0, 1.0)], vec![(0, vec![1])]));
+        assert_eq!(showing(3), (vec![(0, 1.0)], vec![(0, vec![0, 1])]));
         assert!(showing(0).0.is_empty());
     }
 

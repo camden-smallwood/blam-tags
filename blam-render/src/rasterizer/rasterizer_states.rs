@@ -1558,7 +1558,7 @@ mod tests {
         assert_eq!((fifth.blend[3], fifth.write_mask), (alpha, [none, none, none, all]), "the fifth target takes the fourth's state");
         assert_eq!((fifth.depth_write, fifth.bias, fifth.stencil), (false, DepthBiasKey::NONE, StencilKey::NONE));
 
-        let equivalent = PipelineKey { state: PassState { blend: [BlendKey::NONE; 4], stencil: StencilKey::NONE, ..state.clone() }, ..raw.clone() };
+        let equivalent = PipelineKey { state: PassState { blend: [BlendKey::NONE; 4], stencil: StencilKey::NONE, ..state }, ..raw };
         assert_eq!(raw.for_targets(&[], None), equivalent.for_targets(&[], None));
 
         let masked = PassState { write_mask: [0; 4], stencil: StencilKey::new(&wgpu::StencilState::default()), ..state };
@@ -1661,8 +1661,8 @@ mod tests {
         let Some(gpu) = crate::harness::device::gpu_for("equal_pipelines_are_built_once") else { return };
         let cache = PipelineCache::new(gpu, 1);
         let key = test_key(1);
-        let same = PipelineKey { state: PassState { blend: [BlendKey::alpha(); 4], ..key.state.clone() }, ..key.clone() };
-        let other = PipelineKey { state: PassState { cull: CullKey::NONE, ..key.state.clone() }, ..key.clone() };
+        let same = PipelineKey { state: PassState { blend: [BlendKey::alpha(); 4], ..key.state }, ..key };
+        let other = PipelineKey { state: PassState { cull: CullKey::NONE, ..key.state }, ..key };
         let ready = |key: &PipelineKey| match cache.get_blocking(key, depth_only) {
             PipelineState::Ready(pipeline) => pipeline,
             state => panic!("{state:?}"),

@@ -259,8 +259,8 @@ impl PictureEnd {
     }
 
     fn bloom<G: FeatureGame>(
-        &self, cx: &FrameContext<'_>, values: &CameraFxValues, grade: &Grading, blend: Option<&Grading>,
-        shafts: bool, slot: G::Slot, out: &mut StageList<G>,
+        &self, cx: &FrameContext<'_>, view: BloomView<'_>, values: &CameraFxValues, grade: &Grading,
+        slot: G::Slot, out: &mut StageList<G>,
     ) -> bool {
         let Some(chain) = &self.bloom else { return false };
         let Some(rules) = BloomRules::of(self.game) else { return false };
@@ -275,7 +275,7 @@ impl PictureEnd {
         let show = cx.input.studio.as_ref().is_none_or(|studio| studio.switches.bloom);
         let exposure = meters(cx).then_some(values.exposure_sensitivity);
         if show || exposure.is_some() {
-            chain.stages_with_exposure(BloomView { size: cx.caps.size, shafts, blend }, &settings, Some(grade), exposure, slot, out);
+            chain.stages_with_exposure(view, &settings, Some(grade), exposure, slot, out);
         }
         show
     }
@@ -420,7 +420,8 @@ impl FrameFeature<Halo3Game> for PictureEnd {
         let grading = self.grade(&view.camera_effects.grading);
         let weight = view.camera_effects.grading_weight.clamp(0.0, 1.0);
         let from = if weight < 1.0 { self.grade(&view.camera_effects.grading_from) } else { Grading::None };
-        let bloom = self.bloom(cx, &view.camera_effects, &grading, None, false, Halo3Slot::Bloom, out);
+        let bloom_view = BloomView { size: cx.caps.size, shafts: false, blend: None };
+        let bloom = self.bloom(cx, bloom_view, &view.camera_effects, &grading, Halo3Slot::Bloom, out);
         let shafts = self.shafts.as_ref().zip(shafts_in(&view.camera_effects));
         let target = if shafts.is_some() { SHAFTS_SOURCE } else { TargetRef::Ldr };
         if let Some(stage) = self.composite(&cx.input.view, screen, [&from, &grading], weight, bloom, target) {
@@ -456,7 +457,8 @@ impl FrameFeature<ReachGame> for PictureEnd {
         }
         let Some(view) = cx.game.reach() else { return };
         let screen = &view.screen;
-        let bloom = self.bloom(cx, &view.camera_effects, &Grading::None, None, false, ReachSlot::Bloom, out);
+        let bloom_view = BloomView { size: cx.caps.size, shafts: false, blend: None };
+        let bloom = self.bloom(cx, bloom_view, &view.camera_effects, &Grading::None, ReachSlot::Bloom, out);
         if let Some(stage) = self.composite(&cx.input.view, screen, [&Grading::None; 2], 1.0, bloom, TargetRef::Ldr) {
             out.push(ReachSlot::Composite, stage);
         }
@@ -493,7 +495,8 @@ impl FrameFeature<Halo4Game> for PictureEnd {
         let grade = |i: usize| view.grading.tables.get(i).map(|(table, weight)| Grading::Table { table: table.clone(), weight: *weight });
         let [first, second] = [grade(0), grade(1)];
         let shafts = view.shafts.is_some() && cx.input.layers.shown(Layer::Flares);
-        let bloomed = self.bloom(cx, &view.camera_effects, first.as_ref().unwrap_or(&Grading::None), second.as_ref(), shafts, Halo4Slot::Bloom, out);
+        let bloom_view = BloomView { size: cx.caps.size, shafts, blend: second.as_ref() };
+        let bloomed = self.bloom(cx, bloom_view, &view.camera_effects, first.as_ref().unwrap_or(&Grading::None), Halo4Slot::Bloom, out);
         if let Some(h4) = &self.h4 {
             let bloom_size = self.bloom.as_ref().filter(|_| bloomed).map(|chain| chain.small_size(cx.caps.size));
             let source = h4.inputs(cx.caps.size, bloom_size, zoom, out);
@@ -657,8 +660,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let curve = 1.5 * c - 0.5 * c * c * c;
         var toned = grade_color(grade, grade_sampler, rows[5].y, curve);
         if rows[5].z < 1.0 {
-            let from = grade_color(old_grade, old_grade_sampler, rows[5].x, curve);
-            toned = mix(from, toned, rows[5].z);
+            let previous = grade_color(old_grade, old_grade_sampler, rows[5].x, curve);
+            toned = mix(previous, toned, rows[5].z);
         }
         luma = sqrt(dot(toned, vec3<f32>(0.299, 0.587, 0.114)));
         color = encode(toned);

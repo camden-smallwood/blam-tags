@@ -230,16 +230,16 @@ impl ModelRules for H4ModelRules {
     }
 
     fn material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey) -> Option<MaterialEntry> {
-        self.material_with_ao(cx, key, None)
+        Self::material_with_ao(cx, key, None)
     }
 
     fn lightmapped_material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey, lightmap: &ModelAoPiece) -> Option<MaterialEntry> {
-        self.material_with_ao(cx, key, Some(lightmap))
+        Self::material_with_ao(cx, key, Some(lightmap))
     }
 }
 
 impl H4ModelRules {
-    fn requests_with_ao(&self, part: &PartRequest<'_>, ao: Option<Halo4Entry>, uv: bool) -> Vec<PartMaterial> {
+    fn requests_with_ao(self, part: &PartRequest<'_>, ao: Option<Halo4Entry>, uv: bool) -> Vec<PartMaterial> {
         let slot = part.shader.and_then(|shader| Some(TagReferenceAt { group: shader.group?, name: &shader.path }));
         let shader = surface_shader(part.tags, slot);
         let Some(surface) = H4Surface::of(&shader) else { return Vec::new() };
@@ -257,7 +257,7 @@ impl H4ModelRules {
             .collect()
     }
 
-    fn material_with_ao(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey, lightmap: Option<&ModelAoPiece>) -> Option<MaterialEntry> {
+    fn material_with_ao(cx: &MaterialBuild<'_>, key: &SurfaceKey, lightmap: Option<&ModelAoPiece>) -> Option<MaterialEntry> {
         let shader = keyed_shader(cx, key);
         H4Surface::of(&shader)?;
         let ObjectPlace { list, prt, uv, ao } = ObjectPlace::from_number(key.place);
@@ -354,7 +354,7 @@ impl TextureSource for RemappedVertexAo {
             height: self.count.div_ceil(AO_WIDTH).max(1),
             layers: 1,
             mips: 1,
-            parts: vec![0..bytes.len()],
+            parts: std::iter::once(0..bytes.len()).collect(),
             bytes: TextureBytes::Owned(bytes),
         })
     }
@@ -372,7 +372,8 @@ impl TextureSource for RemappedVertexAo {
 fn copy_vertex_ao(pixels: &[u8], [width, height]: [u32; 2], offset: u32, count: u32, vertices: Option<&[u32]>) -> Vec<u8> {
     let rows = count.div_ceil(AO_WIDTH).max(1);
     let mut bytes = vec![0; AO_WIDTH as usize * rows as usize * 4];
-    for (local, target) in (0..count).zip(bytes.chunks_exact_mut(4)) {
+    let (texels, _) = bytes.as_chunks_mut::<4>();
+    for (local, target) in (0..count).zip(texels) {
         let vertex = vertices.map_or(Some(local), |vertices| vertices.get(local as usize).copied());
         let Some(texel) = vertex.filter(|&vertex| vertex != u32::MAX).and_then(|vertex| vertex.checked_add(offset)) else { continue };
         let (x, y) = (texel % AO_WIDTH, texel / AO_WIDTH);

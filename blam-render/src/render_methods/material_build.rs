@@ -171,7 +171,7 @@ fn slots_by(states: &[SamplerState], equal: impl Fn(SamplerState, SamplerState) 
 fn normalized(state: SamplerState) -> SamplerState {
     let anisotropy = match state.filter {
         Filter::Anisotropic => state.anisotropy,
-        Filter::Point | Filter::Bilinear | Filter::Trilinear | Filter::TrilinearCrisp => 1,
+        Filter::Point | Filter::PointMinified | Filter::Bilinear | Filter::Trilinear | Filter::TrilinearCrisp => 1,
     };
     SamplerState { anisotropy, ..state }
 }
@@ -179,7 +179,7 @@ fn normalized(state: SamplerState) -> SamplerState {
 fn without_anisotropy(state: SamplerState) -> SamplerState {
     let filter = match state.filter {
         Filter::Anisotropic => Filter::Trilinear,
-        filter @ (Filter::Point | Filter::Bilinear | Filter::Trilinear | Filter::TrilinearCrisp) => filter,
+        Filter::Point | Filter::PointMinified | Filter::Bilinear | Filter::Trilinear | Filter::TrilinearCrisp => state.filter,
     };
     SamplerState { filter, anisotropy: 1, ..state }
 }
@@ -340,7 +340,7 @@ impl LightmapPages {
         for (reference, (role, kind, sampler)) in bsp.textures.iter().zip(slots).skip(first) {
             if !reference.is_none()
                 && let Some(key) = cx.tags.noted(cx.tags.key(reference))
-                && let Some(image) = lightmap_image(cx, key, kind, sampler)
+                && let Some(image) = lightmap_image(cx, &key, kind, sampler)
             {
                 page.push((role, image));
             }
@@ -351,9 +351,9 @@ impl LightmapPages {
 
 /// A failed image lookup is a null binding. `TextureTable` can supply a
 /// generic opaque fallback for malformed bitmaps, which is not a lightmap.
-fn lightmap_image(cx: &MaterialBuild<'_>, key: TagKey, kind: TextureKind, sampler: SamplerState) -> Option<MaterialTexture> {
+fn lightmap_image(cx: &MaterialBuild<'_>, key: &TagKey, kind: TextureKind, sampler: SamplerState) -> Option<MaterialTexture> {
     let image = cx.textures.get(cx.tags, &BitmapUse::Tag(key.clone()), 0, kind, sampler)?;
-    (image.key.tag() == Some(&key)).then_some(image)
+    (image.key.tag() == Some(key)).then_some(image)
 }
 
 pub(crate) fn sharpen_falloff(cx: &MaterialBuild<'_>) -> Option<MaterialTexture> {
@@ -361,5 +361,5 @@ pub(crate) fn sharpen_falloff(cx: &MaterialBuild<'_>) -> Option<MaterialTexture>
     let textures = globals.root().elements("material textures");
     let path = textures.first()?.reference("material textures")?;
     let key = cx.tags.noted(cx.tags.key(path))?;
-    lightmap_image(cx, key, TextureKind::D2, SamplerState::bilinear_clamp())
+    lightmap_image(cx, &key, TextureKind::D2, SamplerState::bilinear_clamp())
 }

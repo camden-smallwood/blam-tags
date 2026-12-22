@@ -27,7 +27,7 @@ use std::sync::Arc;
 use blam_sim::structures::structure_runtime_decals_halo1::Halo1DecalMesh;
 
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
-use crate::effects::effect_feed::{EffectStage, EffectStageDraw, EffectViewTerms};
+use crate::effects::effect_feed::{EffectStage, EffectStageDraw};
 use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
 use crate::render::render_frame_ids::StageId;
 use crate::render::render_frame_slots::Halo1Slot;
@@ -260,8 +260,8 @@ impl MaterialPasses for CeDecalMaterial {
         let values = [matrix[0], matrix[1], matrix[2], matrix[3], [0.0; 4], [0.0; 4], decal_branch(self.blend),
             [decal_alpha_reference(self.layer, density), 0.0, 0.0, 0.0]];
         out.block(BlockLifetime::Draw, 128, &mut |bytes| {
-            for (word, value) in bytes.chunks_exact_mut(4).zip(values.as_flattened()) {
-                word.copy_from_slice(&value.to_le_bytes());
+            for (word, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values.as_flattened()) {
+                *word = value.to_le_bytes();
             }
         });
     }
@@ -329,7 +329,8 @@ impl CeDecalLayer {
         let live = CeLiveDecals::new(keys, Vec::new(), Arc::new(CeDecalCache::game(&assembly.decals.meshes)));
         let mut live_slots = Vec::new();
         let bounds = level.bsps.iter().fold(Aabb::EMPTY, |bounds, bsp| {
-            bounds.union(Aabb { min: bsp.structure.bounds.map(|axis| axis.lower), max: bsp.structure.bounds.map(|axis| axis.upper) })
+            let [min, max] = bsp.structure.world_bounds;
+            bounds.union(Aabb { min, max })
         });
         let live_vertices = VertexRange::from(vec![0u8; 12]);
         let live_indices = IndexRange::from(vec![0u32, 1, 2]);

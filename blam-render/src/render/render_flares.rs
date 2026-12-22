@@ -20,8 +20,9 @@ use blam_sim::render::render_view::View;
 use blam_sim::render_methods::render_method_forms::BitmapUse;
 use blam_sim::visibility::visibility_collection::FadeRange;
 use blam_tags::game::GameId;
+use blam_tags::math::RealPoint3d;
 use blam_tags::math::matrix_math::IDENTITY_TRANSFORM;
-use blam_tags::math::real_math::{BoundingSphere, RealPoint3d, SphereTest, sphere_test};
+use blam_tags::math::real_math::{BoundingSphere, SphereTest, sphere_test};
 
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
 use crate::rasterizer::rasterizer_occlusion_queries::{FlareCounter, FlareCurveRead, FlarePace, FlarePatch, FlareQuery, shares_target, shown_share};
@@ -101,7 +102,7 @@ impl FlareVisibilityRule {
         Self { expected, least, test }
     }
 
-    fn samples(&self, patch: &FlarePatch, view: &View) -> f32 {
+    fn samples(self, patch: &FlarePatch, view: &View) -> f32 {
         let Some([x, y]) = patch.half_sides(view.size) else { return 1.0 };
         let area = patch.area(view.size);
         match self.expected {
@@ -117,7 +118,7 @@ impl FlareVisibilityRule {
         }
     }
 
-    fn fewest(&self, game: GameId) -> f32 {
+    fn fewest(game: GameId) -> f32 {
         match game {
             GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp => 10.0,
             GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::CampaignEvolved | GameId::Halo5 => 1.0,
@@ -332,13 +333,13 @@ impl FlareFeature {
         };
         if let (Some(visible), Some(level)) = (cx.visible, &self.level) {
             for (index, placed) in level.flares().iter().enumerate() {
-                if placed.listing.listed(view, visible, sky) {
-                    if let Some(mut input) = level.input(index, view, cx.time) {
-                        if self.game == GameId::Halo2 && matches!(placed.listing, FlareListing::Sky(_)) {
-                            input.age = sky_fade;
-                        }
-                        add(&placed.flare, input);
+                if placed.listing.listed(view, visible, sky)
+                    && let Some(mut input) = level.input(index, view, cx.time)
+                {
+                    if self.game == GameId::Halo2 && matches!(placed.listing, FlareListing::Sky(_)) {
+                        input.age = sky_fade;
                     }
+                    add(&placed.flare, input);
                 }
             }
         }
@@ -447,7 +448,7 @@ impl FlareFeature {
                     key: (draw.key, index as u8),
                     patch: *patch,
                     expected: draw.rule.samples(patch, view),
-                    fewest: draw.rule.fewest(self.game),
+                    fewest: FlareVisibilityRule::fewest(self.game),
                     least: draw.rule.least,
                     pace: draw.pace,
                 });
@@ -516,7 +517,7 @@ macro_rules! feature {
     ($game:ty, $view:ty, $state:ty, $slot:path, $sky_fade:expr) => {
         impl FrameFeature<$game> for FlareFeature {
             fn view(&self, cx: &ViewContext<'_>, _state: &mut $state, out: &mut $view) {
-                let flares = self.view_of::<$game>(cx, out, out.sky, ($sky_fade)(out));
+                let flares = self.view_of::<$game>(cx, out, out.sky, ($sky_fade)(&*out));
                 *<$game as FeatureGame>::flares_mut(out) = flares;
             }
 

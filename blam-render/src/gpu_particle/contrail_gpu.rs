@@ -199,7 +199,7 @@ pub(crate) fn classic_trail_looks(build: &MaterialBuild<'_>, definition: &Arc<Tr
     (0..image_count.min(usize::from(u16::MAX) + 1) as u32).map(|image| {
         let image = build.textures.get(build.tags, &bitmap, image, TextureKind::D2, sampler)
             .unwrap_or_else(|| TextureTable::constant(TextureKind::D2, [0; 4], sampler));
-        (id.clone(), EffectMaterial::Quads(QuadSource { look, image, second: None }))
+        (id.clone(), EffectMaterial::Quads(Arc::new(QuadSource { look, image, second: None })))
     }).collect()
 }
 

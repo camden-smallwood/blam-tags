@@ -35,7 +35,7 @@ use crate::render::render_visibility::VisibleSet;
 use crate::render::render_volume_meshes::screen_mesh;
 use crate::render::views::game_views::Halo1Game;
 use crate::render_methods::dx9_material::CE_CARRIED_MAX_LOD;
-use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialSort};
+use crate::render_methods::render_method_submit::{EntryName, MaterialEntry};
 use crate::render_methods::render_method_submit_halo1::{TRANSPARENT, TRANSPARENT_WATER};
 use crate::render_methods::shader_pass::ShaderPass;
 
@@ -151,7 +151,7 @@ impl CeRipplePicture {
             .entry(RIPPLE_ENTRY).layout(position_layout().id()).state(state);
         let mut first_image = None;
         for (name, ripple) in MAPS.into_iter().zip(water.ripples) {
-            if let Some(image) = textures.get(cx.tags, &water.ripple_maps, ripple.image as u16 as u32, TextureKind::D2, SamplerState::wrap()) {
+            if let Some(image) = textures.get(cx.tags, &water.ripple_maps, u32::from(ripple.image), TextureKind::D2, SamplerState::wrap()) {
                 if name == MAPS[0] {
                     first_image = Some(image.clone());
                 }

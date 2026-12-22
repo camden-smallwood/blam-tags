@@ -15,7 +15,7 @@ use blam_sim::render::render_weather_halo2::{
     PlateCamera, PlateFrame, PlateLive, TagWind, WeatherBackgroundPlate, WeatherCamera, WeatherLive,
     WeatherParticleSystem, WeatherQuad, WeatherSystem, halo2_weather_system_load, weather_cluster_weights, weather_fade,
 };
-use blam_sim::render::render_view::{View, view_frame_of};
+use blam_sim::render::render_view::view_frame_of;
 use blam_sim::render_methods::render_method_forms::DefaultImage;
 use blam_sim::scenario::scenario_constants::BspIndex;
 use blam_sim::scenario::scenario_zone_state::Level;

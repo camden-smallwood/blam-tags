@@ -205,10 +205,12 @@ pub fn rerender_stages<G: FeatureGame>(cx: &FrameContext<'_>, lights: &[Rerender
     }
     let mut possible = Vec::new();
     if lights.iter().any(|light| light.shadow.is_some()) {
-        possible.extend(cx.world.instances.iter().filter_map(|(slot, row)| {
-            (row.tags.intersects(DrawableTags::SHADOW_CASTER) && cx.world.object_of(slot).is_none_or(|object| object.shown))
-                .then(|| (slot, row.object.is_some(), cx.world.sphere(slot)))
-        }));
+        possible.extend(cx.world.instances.iter()
+            .filter(|&(slot, row)| {
+                row.tags.intersects(DrawableTags::SHADOW_CASTER)
+                    && cx.world.object_of(slot).is_none_or(|object| object.shown)
+            })
+            .map(|(slot, row)| (slot, row.object.is_some(), cx.world.sphere(slot))));
     }
     rerender_with_casters(cx, lights, rules, slot, out, |light, view, slots| {
         let planes = view.frustum();
@@ -239,8 +241,7 @@ pub(crate) fn rerender_with_casters<G: FeatureGame>(
                 map = Some(TargetRef::Frame(map_target(cx)));
             }
         }
-        let mut visible = VisibleSet::default();
-        visible.instances = light.receivers.instances.clone();
+        let visible = VisibleSet::new(light.receivers.instances.clone(), Vec::new());
         let mut color = vec![TargetRef::Hdr];
         if halo3 {
             color.push(TargetRef::Frame(TargetId::Dark));

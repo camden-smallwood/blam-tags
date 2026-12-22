@@ -12,6 +12,7 @@ use blam_sim::objects::object_states::ObjectStates;
 use blam_sim::render::camera_fx_settings::ExposureStops;
 use blam_sim::render::render_view::View;
 use blam_sim::sky_atm::{atmosphere::AtmosphereConstants, atmosphere_fog_halo4::FogTables};
+use blam_sim::structures::cluster_partitions::engine_point;
 use blam_sim::structures::structure_bsp_constants::ClusterReference;
 use blam_tags::game::GameId;
 use blam_tags::math::real_math::{BoundingSphere, SphereTest, sphere_test};
@@ -32,7 +33,7 @@ use crate::render::render_transparents::{TRANSPARENT_ENTRY, transparents_stage};
 use crate::render::render_view_features::FeatureGame;
 use crate::render::render_world::SimWorld;
 use crate::render::views::game_views::{Halo1Game, Halo2Game, Halo3Game, Halo4Game, ReachGame};
-use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialPasses, MaterialSort, MaterialTexture, SortLayer, StorageData};
+use crate::render_methods::render_method_submit::{MaterialEntry, MaterialPasses, MaterialSort, MaterialTexture, SortLayer, StorageData};
 
 use super::particle_emitter::{ParticleViewConstants, SOLID_PARTICLE_ENTRY};
 use super::particle_emitter_material::ParticleMaterial;
@@ -237,7 +238,7 @@ impl Hash for DefinitionId {
 #[derive(Clone)]
 pub enum EffectMaterial {
     Particles(Arc<ParticleMaterial>),
-    Quads(QuadSource),
+    Quads(Arc<QuadSource>),
     Halo2Beam(Arc<crate::gpu_particle::contrail_gpu::H2BeamMaterial>),
 }
 
@@ -392,7 +393,7 @@ impl EffectLayer {
             }
             if let (Some(walk), Some(bounds), Some(_)) = (&cx.visible.walk, part.bounds, part.cluster) {
                 // A sphere can cross a portal even if its own cluster is absent.
-                return cx.visible.clusters.iter().any(|cluster| walk.region.test_sphere(*cluster, bounds.center.into(), bounds.radius));
+                return cx.visible.clusters.iter().any(|cluster| walk.region.test_sphere(*cluster, engine_point(bounds.center), bounds.radius));
             }
             true
         };
@@ -501,6 +502,13 @@ impl EffectLayer {
                 StageDesc {
                     targets,
                     ..StageDesc::draw(StageId::SolidParticles, DrawStage { entry: SOLID_PARTICLE_ENTRY, order: DrawOrder::FrontToBack, ..DrawStage::default() })
+                }
+            } else if game == Some(GameId::Halo2) {
+                // Halo 2 effects test depth in the sorted queue. Their distortion
+                // shaders sample the picture copy, with no scene-depth lookup.
+                StageDesc {
+                    targets,
+                    ..StageDesc::draw(StageId::Transparents, DrawStage { entry: TRANSPARENT_ENTRY, ..DrawStage::default() })
                 }
             } else {
                 transparents_stage(StageId::Transparents, targets, TRANSPARENT_ENTRY)

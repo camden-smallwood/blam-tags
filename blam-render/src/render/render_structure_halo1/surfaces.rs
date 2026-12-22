@@ -375,7 +375,6 @@ mod tests {
     use blam_sim::visibility::visibility_collection::{VisibilityRegion, VisibleCluster};
     use blam_sim::visibility::visibility_projections_and_volumes::{VisibilityProjection, VisibilityVolume};
     use blam_tags::math::{RealPoint3d, RealRectangle2d, RealVector3d};
-    use crate::render::render_stages::OverrideValue;
 
     #[test]
     fn flags_use_only_reached_clusters_and_the_bsps_surface_list_mode() {

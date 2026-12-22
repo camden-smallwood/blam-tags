@@ -276,7 +276,7 @@ impl LayerOutput for Halo3Shadows {
     }
 }
 
-fn apply_stage(cx: &FrameContext<'_>, boxes: &ShadowBoxes, draw: &ShadowDraw, map: Option<TargetRef>, capsules: &[[[f32; 4]; 2]]) -> StageDesc {
+fn apply_stage(cx: &FrameContext<'_>, boxes: ShadowBoxes, draw: &ShadowDraw, map: Option<TargetRef>, capsules: &[[[f32; 4]; 2]]) -> StageDesc {
     let view = &cx.input.view;
     let mut rows = box_rows(view, &draw.bounds, draw.side);
     let fog = cx.game.halo3().map(|view| &view.fog);
@@ -301,7 +301,7 @@ fn apply_stage(cx: &FrameContext<'_>, boxes: &ShadowBoxes, draw: &ShadowDraw, ma
     }
 }
 
-fn map_stages(cx: &FrameContext<'_>, boxes: &ShadowBoxes, map: TargetId, draws: &[ShadowDraw], out: &mut StageList<Halo3Game>) {
+fn map_stages(cx: &FrameContext<'_>, boxes: ShadowBoxes, map: TargetId, draws: &[ShadowDraw], out: &mut StageList<Halo3Game>) {
     let pass = ShadowPass {
         map,
         format: SHADOW_MAP_FORMAT,
@@ -417,18 +417,18 @@ impl FrameFeature<Halo3Game> for Halo3Shadows {
         let Some(view) = cx.game.halo3() else { return };
         for (index, draw) in view.shadows.draws.iter().enumerate() {
             match draw.mode {
-                ShadowMode::Compare(_) => map_stages(cx, &self.boxes, TargetId::ShadowMap, std::slice::from_ref(draw), out),
+                ShadowMode::Compare(_) => map_stages(cx, self.boxes, TargetId::ShadowMap, std::slice::from_ref(draw), out),
                 ShadowMode::Projected => {
                     let start = draw.slot as usize;
                     let end = view.shadows.draws[index + 1..].iter().find(|draw| draw.mode == ShadowMode::Projected)
                         .map_or(view.shadows.capsules.len(), |draw| draw.slot as usize);
                     let Some(capsules) = view.shadows.capsules.get(start..end) else { continue };
-                    out.push(Halo3Slot::Shadows, apply_stage(cx, &self.boxes, draw, None, capsules));
+                    out.push(Halo3Slot::Shadows, apply_stage(cx, self.boxes, draw, None, capsules));
                 }
                 ShadowMode::Variance { .. } => continue,
             }
             if self.game == GameId::Halo3 {
-                push_stencil(cx, &self.boxes, draw, out);
+                push_stencil(cx, self.boxes, draw, out);
             }
         }
     }
@@ -446,12 +446,12 @@ impl FrameFeature<Halo3Game> for Halo3Shadows {
             object: Some(object), slot: 0, view: bounds.camera(MAP_SIDE), side: MAP_SIDE, bounds, alpha: 1.0,
             mode: ShadowMode::Compare(ShadowFilter::Point), casters,
         };
-        map_stages(cx, &self.boxes, TargetId::ShadowMap, std::slice::from_ref(&draw), out);
+        map_stages(cx, self.boxes, TargetId::ShadowMap, std::slice::from_ref(&draw), out);
         if !self.capsules.is_empty() {
-            out.push(Halo3Slot::Shadows, apply_stage(cx, &self.boxes, &draw, None, &[]));
+            out.push(Halo3Slot::Shadows, apply_stage(cx, self.boxes, &draw, None, &[]));
         }
         if self.game == GameId::Halo3 {
-            push_stencil(cx, &self.boxes, &draw, out);
+            push_stencil(cx, self.boxes, &draw, out);
         }
     }
 
@@ -473,7 +473,7 @@ impl Halo3ShadowsView {
     }
 }
 
-fn push_stencil(cx: &FrameContext<'_>, boxes: &ShadowBoxes, draw: &ShadowDraw, out: &mut StageList<Halo3Game>) {
+fn push_stencil(cx: &FrameContext<'_>, boxes: ShadowBoxes, draw: &ShadowDraw, out: &mut StageList<Halo3Game>) {
     let view = &cx.input.view;
     let mut rows = box_rows(view, &draw.bounds, draw.side);
     rows.resize(APPLY_ROWS, [0.0; 4]);
@@ -559,12 +559,12 @@ impl FrameFeature<Halo3Game> for Halo3SelfShadow {
 
     fn stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
         if let Some(view) = cx.game.halo3() {
-            map_stages(cx, &self.boxes, TargetId::SelfShadowMap, &view.shadows.draws, out);
+            map_stages(cx, self.boxes, TargetId::SelfShadowMap, &view.shadows.draws, out);
         }
     }
 
     fn warm_stages(&self, cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
-        map_stages(cx, &self.boxes, TargetId::SelfShadowMap, &self.draws(cx.world), out);
+        map_stages(cx, self.boxes, TargetId::SelfShadowMap, &self.draws(cx.world), out);
     }
 
     fn edited(&mut self, cx: &StepContext<'_>, edit: &EditReport) {

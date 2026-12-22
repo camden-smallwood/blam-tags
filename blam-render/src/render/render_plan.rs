@@ -61,6 +61,10 @@ const HALO1_IMMEDIATE: EntryName = EntryName("ce structure immediate");
 const HALO1_DRAW_BEFORE_WATER: SortLayer = SortLayer(0);
 const HALO1_WATER: SortLayer = SortLayer(1);
 
+/// A mixed transparent list puts the sky model behind the world. Fog is
+/// also tagged SKY but keeps its distance.
+const SKY_SORT_OFFSET: f32 = 100_000.0;
+
 /// The part flags an instance keeps in the high bits of the stencil when a
 /// stand-in or a single pass draws it (Reach's 160, the high half of Halo 4's
 /// 0xAF).
@@ -1316,7 +1320,9 @@ impl<'a> Planner<'a> {
             let (center, plane, offset) = match self.world.material(item.found.material).passes.view_sort(stage.view) {
                 Some((center, plane)) => (center, Some(plane), 0.0),
                 None => {
-                    (self.sort_center(&item.found), self.sort_plane(&item.found), item.sort.offset + self.farther(&item.found))
+                    let tags = self.world.instance(item.found.slot).tags;
+                    let sky = if tags == DrawableTags::SKY.union(DrawableTags::OBJECT) { SKY_SORT_OFFSET } else { 0.0 };
+                    (self.sort_center(&item.found), self.sort_plane(&item.found), item.sort.offset + self.farther(&item.found) + sky)
                 }
             };
             // A model's region order is no part of the key: see `order_regions`.

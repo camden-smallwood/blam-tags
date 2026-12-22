@@ -37,7 +37,7 @@ use crate::render::render_studio::Backdrop;
 use crate::render::render_transparents_halo1::RIPPLE_TARGET;
 use crate::render::render_visibility::{VisibleLevel, WalkLimit, walk_level};
 use crate::render::render_world::{SimWorld, WorldRef};
-use crate::render::views::game_views::{Halo1Game, Halo1View, Halo1ViewState, MirrorView};
+use crate::render::views::game_views::{Halo1Game, Halo1View, MirrorView};
 use crate::render::views::render_plain_frame::plain_level_frame;
 use crate::render::views::render_view_frame::{ExposureValue, GameView, GameViewState};
 use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialTexture};
@@ -302,8 +302,7 @@ impl GameFrame for Halo1Frame {
     }
 
     fn view(&self, cx: &ViewContext<'_>, visible: &VisibleLevel, state: &mut GameViewState, _exposure: ExposureValue) -> GameView {
-        let mut out = Halo1View::default();
-        out.color_correction = self.color_correction.is_some();
+        let mut out = Halo1View { color_correction: self.color_correction.is_some(), ..Halo1View::default() };
         if let Some(state) = state.halo1_mut() {
             out.objects = state.objects.clone();
             if cx.input.layers.shown(Layer::Structure) {

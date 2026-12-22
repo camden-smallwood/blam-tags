@@ -46,7 +46,7 @@ pub(super) fn triangle(material: MaterialId) -> MeshDesc {
         .into_iter().flatten().flat_map(f32::to_le_bytes).collect();
     let mut part = MeshPart::new(0, 3, material);
     part.kind = PartKind::Transparent;
-    MeshDesc::new(position_layout(), vertices, vec![0, 1, 2], vec![part], Aabb { min: [-1.0; 3], max: [1.0; 3] })
+    MeshDesc::new(position_layout(), vertices, vec![0u32, 1, 2], vec![part], Aabb { min: [-1.0; 3], max: [1.0; 3] })
 }
 
 pub(super) fn passes(noise: MaterialTexture) -> Result<(Arc<ShaderPass>, Arc<ShaderPass>), String> {
@@ -57,7 +57,7 @@ pub(super) fn passes(noise: MaterialTexture) -> Result<(Arc<ShaderPass>, Arc<Sha
     let blend = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::OneMinusSrcAlpha, dst_factor: wgpu::BlendFactor::SrcAlpha, operation: wgpu::BlendOperation::Add };
     let apply_state = PassState {
         blend: [BlendKey::new(Some(wgpu::BlendState { color: blend, alpha: blend })); 4],
-        write_mask: [wgpu::ColorWrites::COLOR.bits() as u8; 4], ..state.clone()
+        write_mask: [wgpu::ColorWrites::COLOR.bits() as u8; 4], ..state
     };
     let vertex = ShaderStage::new("reach patchy fog vertex", StageSource::Wgsl(Arc::from(VERTEX)), "vs_patchy");
     let fragment = |label, text, entry| {

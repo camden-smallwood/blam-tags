@@ -44,7 +44,7 @@ impl UnderwaterPass {
                     if anniversary {
                         // ca_under_water.fx has six corners in vertex-ID order.
                         mesh.vertices = vec![0u8; 24].into();
-                        mesh.indices = vec![0, 1, 2, 3, 4, 5].into();
+                        mesh.indices = vec![0u32, 1, 2, 3, 4, 5].into();
                         mesh.parts = vec![MeshPart::new(0, 6, id)];
                     }
                     mesh

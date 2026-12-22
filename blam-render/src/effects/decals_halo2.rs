@@ -61,7 +61,7 @@ use crate::render::render_visibility::VisibleSet;
 use crate::render::render_world::SimWorld;
 use crate::render::screen_postprocess_halo2::{BlobRecipe, BlobVertex, H2BlobMaterial};
 use crate::render::views::game_views::Halo2Game;
-use blam_shade::stage::{ShaderStage, StageSource};
+use blam_shade::stage::ShaderStage;
 use crate::rasterizer::rasterizer_dynamic_buffer::BindingWriter;
 use crate::rasterizer::rasterizer_vertex_definitions::placeholder_layout;
 use crate::render_methods::dx9_material::Dx9Rules;
@@ -400,7 +400,8 @@ impl LiveLayer {
         let vertices = VertexRange::from(vec![0u8; LIVE_CORNERS as usize * 4]);
         let indices = IndexRange::from((0..LIVE_CORNERS).collect::<Vec<_>>());
         let bounds = level.bsps.iter().fold(Aabb::EMPTY, |bounds, bsp| {
-            bounds.union(Aabb { min: bsp.structure.bounds.map(|axis| axis.lower), max: bsp.structure.bounds.map(|axis| axis.upper) })
+            let [min, max] = bsp.structure.world_bounds;
+            bounds.union(Aabb { min, max })
         });
         for name in names {
             let definition = &definitions[name];
@@ -540,6 +541,8 @@ impl MaterialPasses for LiveMaterial {
 
 #[cfg(test)]
 mod tests {
+    use blam_shade::stage::StageSource;
+
     use super::*;
 
     /// Each layer's blob, scalar and stage follow the table; the multiply
@@ -575,7 +578,7 @@ mod tests {
             let StageSource::Wgsl(text) = stage.source() else { panic!("WGSL") };
             assert!(text.contains("@location(10) tc7") && text.contains("out.color0 = decal.color;"));
             assert!(text.contains("decal.window.z < decal.window.x"), "an effect decal's window");
-            let module = naga::front::wgsl::parse_str(&text).unwrap();
+            let module = naga::front::wgsl::parse_str(text).unwrap();
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
         }
         let live = live_vertex_stage(1);

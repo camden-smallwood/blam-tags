@@ -52,7 +52,7 @@ fn quad(material: MaterialId, strip: bool) -> MeshDesc {
 pub(crate) fn screen_quad_mesh(material: MaterialId) -> MeshDesc {
     let vertices: Vec<_> = [[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
         .iter().flatten().flat_map(|f| f.to_le_bytes()).collect();
-    MeshDesc::new(screen_quad_layout(), vertices, vec![0, 1, 2, 2, 1, 3], vec![MeshPart::new(0, 6, material)], Aabb { min: [-1.0; 3], max: [1.0; 3] })
+    MeshDesc::new(screen_quad_layout(), vertices, vec![0u32, 1, 2, 2, 1, 3], vec![MeshPart::new(0, 6, material)], Aabb { min: [-1.0; 3], max: [1.0; 3] })
 }
 
 /// The kit shader multiplies row vectors by the matrix's transpose. Its

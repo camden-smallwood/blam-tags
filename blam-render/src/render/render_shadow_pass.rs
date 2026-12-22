@@ -10,6 +10,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -430,7 +431,7 @@ fn turn_too(desc: &mut MeshDesc, both: &[bool]) {
         let start = indices.len();
         indices.extend_from_slice(run);
         if *both {
-            indices.extend(run.chunks_exact(3).flat_map(|corners| [corners[0], corners[2], corners[1]]));
+            indices.extend(run.as_chunks::<3>().0.iter().flat_map(|&[a, b, c]| [a, c, b]));
         }
         (part.index_start, part.index_count) = (start as u32, (indices.len() - start) as u32);
     }
@@ -489,7 +490,8 @@ fn solid_caster_wgsl(rule: Option<WeightRule>, color: Option<&str>) -> String {
     let (inputs, placed) = match rule {
         None => (String::new(), "position"),
         Some(rule) => {
-            text += &format!(
+            let _ = write!(
+                text,
                 r"
 // Three rows a node.
 @group(3) @binding(3) var<uniform> caster_nodes: array<vec4<f32>, {NODE_ROWS}>;
@@ -512,7 +514,8 @@ fn posed(position: vec3<f32>, nodes: vec4<f32>, stored: vec4<f32>) -> vec3<f32> 
             (inputs, "posed(position, nodes, weights)")
         }
     };
-    text += &format!(
+    let _ = write!(
+        text,
         r"
 @vertex fn vs_caster(@location({position}) position: vec3<f32>, {inputs}@builtin(instance_index) at: u32) -> @builtin(position) vec4<f32> {{
     return to_clip(view.view_projection * vec4<f32>(world_position(instances[at], {placed}), 1.0));
@@ -520,7 +523,7 @@ fn posed(position: vec3<f32>, nodes: vec4<f32>, stored: vec4<f32>) -> vec3<f32> 
 "
     );
     if let Some(color) = color {
-        text += &format!("@fragment fn fs_caster() -> @location(0) vec4<f32> {{ return vec4<f32>({color}); }}\n");
+        let _ = writeln!(text, "@fragment fn fs_caster() -> @location(0) vec4<f32> {{ return vec4<f32>({color}); }}");
     }
     text
 }
@@ -545,7 +548,7 @@ fn node_rows(draw: &DrawContext<'_>) -> [[f32; 4]; NODE_ROWS] {
     let mut rows = [[0.0; 4]; NODE_ROWS];
     let pose = draw.world.object_of(draw.instance).and_then(|object| object.pose.as_deref());
     let nodes = &draw.world.mesh(draw.mesh).desc.nodes;
-    for (slot, own) in rows.chunks_exact_mut(3).enumerate() {
+    for (slot, own) in rows.as_chunks_mut::<3>().0.iter_mut().enumerate() {
         let first = nodes.get(slot).filter(|node| **node != u16::MAX).map(|node| 3 * usize::from(*node));
         let placed = first.and_then(|first| pose?.get(first..first + 3));
         own.copy_from_slice(placed.unwrap_or(&REST));
@@ -748,8 +751,7 @@ impl CasterMap<'_> {
         let parts = shown_parts(cx, self.casters);
         let mut keep = DefaultHasher::new();
         (key, &parts).hash(&mut keep);
-        let mut visible = VisibleSet::default();
-        visible.instances = parts.iter().map(|(slot, _)| (*slot, 1.0)).collect();
+        let visible = VisibleSet::new(parts.iter().map(|(slot, _)| (*slot, 1.0)).collect(), Vec::new());
         let map = TargetRef::Frame(self.map);
         let is_depth = self.format.is_depth_stencil_format();
         StageDesc {
@@ -922,8 +924,8 @@ fn shadow_lit(p: vec2<f32>, depth: f32, side: f32) -> f32 {
     return select(0.0, 1.0, textureLoad(SHADOW_TEXTURE, texel, 0).r <= depth);
 }
 
-fn percentage_closer(p: vec2<f32>, depth: f32, side: f32, filter: u32) -> f32 {
-    switch filter {
+fn percentage_closer(p: vec2<f32>, depth: f32, side: f32, filter_mode: u32) -> f32 {
+    switch filter_mode {
         case 1u: {
             let b = fract(p);
             let x = array<f32, 3>(1.0 - b.x, 1.0, b.x);
@@ -1064,15 +1066,14 @@ impl ShadowBoxes {
     }
 
     /// `view` with the box as all it shows, for every box of a frame.
-    pub(crate) fn seen_from(&self, view: &View) -> Arc<StageView> {
-        let mut visible = VisibleSet::default();
-        visible.instances = vec![(self.slot, 1.0)];
+    pub(crate) fn seen_from(self, view: &View) -> Arc<StageView> {
+        let visible = VisibleSet::new(vec![(self.slot, 1.0)], Vec::new());
         Arc::new(StageView { view: *view, visible: Some(visible), viewport: None })
     }
 
     /// The box of `rows` ([`box_rows`] and the pass's own) drawn `ways`,
     /// ascending; the caller gives its targets and says what it reads.
-    pub(crate) fn stage(&self, view: &Arc<StageView>, ways: &[u16], rows: Vec<[f32; 4]>) -> StageDesc {
+    pub(crate) fn stage(self, view: &Arc<StageView>, ways: &[u16], rows: Vec<[f32; 4]>) -> StageDesc {
         StageDesc {
             view: Some(Arc::clone(view)),
             ..StageDesc::draw(

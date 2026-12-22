@@ -26,7 +26,7 @@ use blam_tags::{TagLoadError, TagReferenceAt};
 use crate::cache::texture_table::TextureTable;
 use crate::main::preview_load::{GameLoad, LayerOutputs, LayerSpec, LoadCx, LoadError, ScenePart};
 use crate::rasterizer::rasterizer_states::CullKey;
-use crate::rasterizer::DEPTH_CLEAR;
+use crate::rasterizer::{DEPTH_CLEAR, PassState};
 use crate::render::render_debug::{overlay_stages, overlay_target};
 use crate::render::render_debug_structure::{DebugColor, material_color};
 use crate::render::render_frame_ids::StageId;
@@ -53,7 +53,7 @@ use crate::render::render_visibility::{VisibleLevel, WalkLimit, walk_level};
 use crate::render::render_world::{SimWorld, WorldKind};
 use crate::render::views::render_view_frame::{ExposureValue, GameView, GameViewState};
 use crate::render_methods::material_build::baked_sampler;
-use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialPasses, MaterialTexture};
+use crate::render_methods::render_method_submit::{EntryName, MaterialEntry, MaterialId, MaterialPasses, MaterialTexture};
 
 pub(crate) struct PlainLoad;
 pub(crate) static PLAIN_LOAD: PlainLoad = PlainLoad;
@@ -209,17 +209,18 @@ fn picture(cx: &FrameContext<'_>, entry: EntryName, mode: RenderMode, warm: bool
     let entries = if warm { &[MATERIAL, SOLID][..] } else if mode.uses_textures() { &[MATERIAL] } else { std::slice::from_ref(&entry) };
     let layers = if warm { LevelLayers::ALL_ON } else { cx.input.layers };
     let cull = if studio.is_some_and(|studio| !studio.switches.back_faces) { CullKey::BACK } else { CullKey::NONE };
+    let with_cull = |state| Some(PassState { cull, ..state });
     let depth = TargetSet { depth: Some(TargetRef::Depth), ..TargetSet::default() };
     let light = TargetSet { color: vec![TargetRef::Hdr], ..depth.clone() };
     let mut stages = Vec::new();
     let overlays = overlay_stages(cx, TargetRef::Hdr);
     let depth_entry = if entries.contains(&MATERIAL) { TEXTURED_DEPTH } else { DEPTH };
-    let mut prepass = draw(StageId::PlainDepth, depth_entry, PassFilter::Opaque, DrawOrder::FrontToBack, depth, Some(depth_state()), cull, None);
+    let mut prepass = draw(StageId::PlainDepth, depth_entry, PassFilter::Opaque, DrawOrder::FrontToBack, depth, with_cull(depth_state()), None);
     prepass.clear = Some(ClearValues { depth: Some(DEPTH_CLEAR), ..ClearValues::default() });
     stages.push(prepass);
     if warm && depth_entry == TEXTURED_DEPTH {
         let targets = TargetSet { depth: Some(TargetRef::Depth), ..TargetSet::default() };
-        stages.push(draw(StageId::PlainDepth, DEPTH, PassFilter::Opaque, DrawOrder::FrontToBack, targets, Some(depth_state()), cull, None));
+        stages.push(draw(StageId::PlainDepth, DEPTH, PassFilter::Opaque, DrawOrder::FrontToBack, targets, with_cull(depth_state()), None));
     }
     stages.push(StageDesc {
         targets: TargetSet { depth: None, ..light.clone() },
@@ -229,28 +230,28 @@ fn picture(cx: &FrameContext<'_>, entry: EntryName, mode: RenderMode, warm: bool
     let palette = (entry == PALETTE).then(|| palette_override(cx)).flatten();
     if mode.draws_shading() {
         for &entry in entries {
-            stages.push(draw(StageId::PlainOpaque, entry, PassFilter::Opaque, DrawOrder::StateSorted, light.clone(), Some(opaque_state()), cull, palette.clone()));
+            stages.push(draw(StageId::PlainOpaque, entry, PassFilter::Opaque, DrawOrder::StateSorted, light.clone(), with_cull(opaque_state()), palette.clone()));
         }
     }
     stages.extend(overlays.under);
     if layers.shown(Layer::Transparents) && mode.draws_shading() {
         for kind in [PartKind::TransparentAsDecal, PartKind::Transparent, PartKind::ShadowedTransparent] {
             for &entry in entries {
-                stages.push(draw(StageId::PlainTransparents, entry, PassFilter::Only(kind), DrawOrder::BackToFront, light.clone(), Some(transparent_state()), cull, palette.clone()));
+                stages.push(draw(StageId::PlainTransparents, entry, PassFilter::Only(kind), DrawOrder::BackToFront, light.clone(), with_cull(transparent_state()), palette.clone()));
             }
         }
     }
     if mode.draws_wireframe() {
         let pass = if layers.shown(Layer::Transparents) { PassFilter::All } else { PassFilter::Opaque };
         if warm || !dark_wire {
-            stages.push(draw(StageId::Wireframe, WIRE, pass, DrawOrder::StateSorted, light.clone(), Some(wire_state()), cull, None));
+            stages.push(draw(StageId::Wireframe, WIRE, pass, DrawOrder::StateSorted, light.clone(), with_cull(wire_state()), None));
         }
         if warm || dark_wire {
-            stages.push(draw(StageId::Wireframe, DARK_WIRE, pass, DrawOrder::StateSorted, light.clone(), Some(wire_state()), cull, None));
+            stages.push(draw(StageId::Wireframe, DARK_WIRE, pass, DrawOrder::StateSorted, light.clone(), with_cull(wire_state()), None));
         }
     }
     if cx.world.assets.kind == WorldKind::Object {
-        stages.push(draw(StageId::Wireframe, LINES, PassFilter::Opaque, DrawOrder::StateSorted, light, None, CullKey::NONE, None));
+        stages.push(draw(StageId::Wireframe, LINES, PassFilter::Opaque, DrawOrder::StateSorted, light, None, None));
     }
     stages.push(StageDesc {
         targets: TargetSet { color: vec![TargetRef::Ldr], depth: None, inputs: vec![TargetRef::Hdr] },
@@ -262,11 +263,10 @@ fn picture(cx: &FrameContext<'_>, entry: EntryName, mode: RenderMode, warm: bool
 }
 
 fn draw(
-    id: StageId, entry: EntryName, pass: PassFilter, order: DrawOrder, targets: TargetSet, state: Option<crate::rasterizer::PassState>,
-    cull: CullKey, overrides: Option<Arc<DrawOverrides>>,
+    id: StageId, entry: EntryName, pass: PassFilter, order: DrawOrder, targets: TargetSet, state_override: Option<PassState>,
+    overrides: Option<Arc<DrawOverrides>>,
 ) -> StageDesc {
     let tags = DrawableTags::STRUCTURE.union(DrawableTags::INSTANCE).union(DrawableTags::OBJECT).union(DrawableTags::SKY);
-    let state_override = state.map(|state| crate::rasterizer::PassState { cull, ..state });
     StageDesc { targets, ..StageDesc::draw(id, DrawStage { select: Select { tags, pass }, entry, order, state_override, overrides, ..DrawStage::default() }) }
 }
 
@@ -386,7 +386,8 @@ fn build_structure(cx: &LoadCx<'_>) -> Result<ScenePart, LoadError> {
                 let cluster = ClusterReference { bsp: bsp.index, cluster };
                 let mut slots = StructureCluster { cluster, parts: Vec::new(), instances: Vec::new() };
                 let layer = if source.flags.is_the_sky { Layer::Sky } else { Layer::Structure };
-                for mesh in source.mesh.into_iter().flat_map(|number| meshes(number, &mut sink, &mut origins)) {
+                let cluster_meshes = source.mesh.map_or_else(Vec::new, |number| meshes(number, &mut sink, &mut origins));
+                for mesh in cluster_meshes {
                     let mut row = instance(mesh, layer, IDENTITY_TRANSFORM);
                     row.cluster = Some((cluster.bsp, cluster.cluster));
                     row.pick = PickId::instance(sink.scene.instances.len() as u32);
@@ -525,12 +526,15 @@ fn place(sink: &mut SceneSink, cx: &LoadCx<'_>, index: ObjectIndex, mesh: Option
     sink.instance(row);
 }
 
+/// Material index, flat color, and whether the batch draws lines.
+type BatchMaterialKey = (u16, Option<[u8; 3]>, bool);
+
 struct BuiltModel {
     model: LoadedRenderModel,
     vertices: blam_tags::render_geometry::VertexRange,
     indices: blam_tags::render_geometry::IndexRange,
     nodes: Arc<[u16]>,
-    materials: HashMap<(u16, Option<[u8; 3]>, bool), (crate::render_methods::render_method_submit::MaterialId, PartKind)>,
+    materials: HashMap<BatchMaterialKey, (MaterialId, PartKind)>,
     choices: HashMap<Vec<u32>, Option<MeshId>>,
 }
 
@@ -656,7 +660,7 @@ mod tests {
             bounds_max: [1.0, 1.0, 0.0],
             ..LoadedRenderModel::default()
         };
-        let loaded = PreviewLoad::mesh(key, Arc::new(model), &Cancel::default()).expect("standalone triangle");
+        let loaded = PreviewLoad::mesh(&key, Arc::new(model), &Cancel::default()).expect("standalone triangle");
         assert!(loaded.level.is_none() && loaded.object.is_none() && loaded.world.assets.stores.is_none());
         assert_eq!(loaded.world.instances.len(), 1);
         assert!(matches!(loaded.world.game.new_view_state(), GameViewState::Halo4(_)));
@@ -697,7 +701,7 @@ mod tests {
             bounds_max: [5.0, 1.0, 0.0],
             ..LoadedRenderModel::default()
         };
-        let opened = PreviewLoad::mesh(key, Arc::new(model), &Cancel::default()).expect("standalone BSP");
+        let opened = PreviewLoad::mesh(&key, Arc::new(model), &Cancel::default()).expect("standalone BSP");
         let world = &opened.world;
         let rows: Vec<_> = world.instances.iter().map(|(_, row)| row).collect();
         assert_eq!(rows.len(), 3);

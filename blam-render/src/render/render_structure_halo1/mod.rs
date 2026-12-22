@@ -216,7 +216,7 @@ fn plain_fallback(
         .value("color", UniformValue::Vec4([gray, gray, gray, alpha]))
         .value("flags", UniformValue::Vec4([f32::from(u8::from(bitmap.is_some())), 0.0, 0.0, 0.0]))
         .value("uv", UniformValue::Vec4([1.0; 4]))
-        .value("light", UniformValue::Vec4([0.3713907, 0.2785430, 0.8854377, 1.0]))
+        .value("light", UniformValue::Vec4([0.3713907, 0.278_543, 0.8854377, 1.0]))
         .storage("bones", EMPTY_BONES.clone());
     if let Some(bitmap) = bitmap {
         pass = pass.texture("t0", bitmap);

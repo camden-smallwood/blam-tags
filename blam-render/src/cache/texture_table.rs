@@ -485,7 +485,7 @@ impl StoredBitmap {
 
     /// An Xbox 360 image as a PC tag would store it, and where each level of
     /// each layer lies in that, `[layer][level]`.
-    fn untiled(&self, tiling: &XenonTiling, levels: &[StoredLevel]) -> Result<(TagBytes, Vec<Vec<Range<usize>>>), TextureFault> {
+    fn untiled(&self, tiling: &XenonTiling, levels: &[StoredLevel]) -> Result<(TagBytes, Vec<LevelRanges>), TextureFault> {
         let mut bytes = Vec::new();
         let layers = levels.first().map_or(1, |level| level.layers.max(1)) as usize;
         let mut places = vec![Vec::new(); layers];
@@ -574,11 +574,14 @@ fn layer_bytes(level: &StoredLevel) -> usize {
     level.format.level_bytes(level.width, level.height) as usize * level.depth.max(1) as usize
 }
 
+/// Byte ranges for the mip levels of one face or layer.
+type LevelRanges = Vec<Range<usize>>;
+
 /// Where each level of each face or layer of an image lies in the image's own
 /// bytes, `[layer][level]`. A level is given as the bytes of one layer and the
 /// length from the first byte of its first layer to the last byte of its last
 /// ([`StoredLevel::at`]).
-fn places(layers: usize, levels: impl Iterator<Item = (usize, usize)>) -> Vec<Vec<Range<usize>>> {
+fn places(layers: usize, levels: impl Iterator<Item = (usize, usize)>) -> Vec<LevelRanges> {
     let mut places = vec![Vec::new(); layers];
     let mut start = 0;
     for (one, whole) in levels {
@@ -595,7 +598,7 @@ fn places(layers: usize, levels: impl Iterator<Item = (usize, usize)>) -> Vec<Ve
 }
 
 /// The places of the stored `layers`, one layer's levels after the other's.
-fn of_layers(places: &[Vec<Range<usize>>], layers: &[u32]) -> Vec<Range<usize>> {
+fn of_layers(places: &[LevelRanges], layers: &[u32]) -> Vec<Range<usize>> {
     layers.iter().filter_map(|layer| places.get(*layer as usize)).flatten().cloned().collect()
 }
 

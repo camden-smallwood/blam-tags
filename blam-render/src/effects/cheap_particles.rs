@@ -80,10 +80,10 @@ impl CheapParticles {
         // world's library address can be reused without reusing its texture.
         let texture = build.textures.bitmap(cx.tags, Some(&image.bitmap), DefaultImage::Black, TextureKind::D2Array, sampler);
         build.sink.texture(&texture, TextureKind::D2Array);
-        static PROGRAM: LazyLock<[Arc<ShaderStage>; 2]> = LazyLock::new(|| [
-            ShaderStage::wgsl("cheap particles", format!("{DRAW_WGSL}{SHADER}"), "cheap_vs"),
-            ShaderStage::wgsl("cheap particles", SHADER, "cheap_fs"),
-        ]);
+        static PROGRAM: LazyLock<[Arc<ShaderStage>; 2]> = LazyLock::new(|| {
+            let source: Arc<str> = format!("{DRAW_WGSL}{SHADER}").into();
+            ["cheap_vs", "cheap_fs"].map(|entry| ShaderStage::wgsl("cheap particles", source.clone(), entry))
+        });
         let pass = ShaderPass::wgsl(PROGRAM[0].clone(), Some(PROGRAM[1].clone()), &[TextureKind::D2Array])
             .entry(ENTRY)
             .layout(placeholder_layout().id())
@@ -174,6 +174,15 @@ impl FrameFeature<Halo4Game> for CheapParticles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_particle_entries_share_the_view_declaration() {
+        let text = format!("{DRAW_WGSL}{SHADER}");
+        let module = naga::front::wgsl::parse_str(&text).unwrap_or_else(|error| panic!("{}", error.emit_to_string(&text)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module).unwrap();
+        assert!(["cheap_vs", "cheap_fs"].iter().all(|&name| module.entry_points.iter().any(|entry| entry.name == name)));
+    }
 
     #[test]
     fn the_texture_layer_is_in_the_third_component_of_the_second_row() {

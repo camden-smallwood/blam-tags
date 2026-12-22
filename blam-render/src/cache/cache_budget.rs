@@ -456,10 +456,8 @@ impl ResourceCaches {
     pub fn trim(&mut self) {
         let room = self.budget.limit_bytes.saturating_sub(self.targets.saturating_add(self.buffers));
         let trimmed = give_together(&mut self.textures, &mut self.meshes, room);
-        if self.pipelines.lacked_memory() {
-            if !self.free_for_retry() && trimmed.bytes > 0 {
-                self.pipelines.retry_without_memory();
-            }
+        if self.pipelines.lacked_memory() && !self.free_for_retry() && trimmed.bytes > 0 {
+            self.pipelines.retry_without_memory();
         }
     }
 

@@ -502,7 +502,7 @@ static WHITE: LazyLock<MaterialTexture> =
 static NO_CLUSTER_COLORS: LazyLock<MaterialTexture> =
     LazyLock::new(|| TextureTable::constant(TextureKind::D2, [0; 4], SamplerState::wrap()));
 
-fn make_passes(layout: VertexLayoutId, vertex: Arc<ShaderStage>) -> [(EntryName, PassRef); FRAGMENTS.len()] {
+fn make_passes(layout: VertexLayoutId, vertex: &Arc<ShaderStage>) -> [(EntryName, PassRef); FRAGMENTS.len()] {
     FRAGMENTS.map(|(entry, fragment)| {
         let state = match entry {
             DEPTH | TEXTURED_DEPTH => depth_state(),
@@ -516,7 +516,7 @@ fn make_passes(layout: VertexLayoutId, vertex: Arc<ShaderStage>) -> [(EntryName,
         };
         let fragment = Some(ShaderStage::wgsl("plain", PLAIN_WGSL, fragment));
         (entry, Arc::new(Pass {
-            vertex: Arc::clone(&vertex),
+            vertex: Arc::clone(vertex),
             fragment,
             layout,
             interface: None,
@@ -527,11 +527,11 @@ fn make_passes(layout: VertexLayoutId, vertex: Arc<ShaderStage>) -> [(EntryName,
 }
 
 static PASSES: LazyLock<[(EntryName, PassRef); FRAGMENTS.len()]> =
-    LazyLock::new(|| make_passes(VertexLayout::plain().id(), ShaderStage::wgsl("plain", PLAIN_WGSL, "vs_main")));
+    LazyLock::new(|| make_passes(VertexLayout::plain().id(), &ShaderStage::wgsl("plain", PLAIN_WGSL, "vs_main")));
 static LEVEL_PASSES: LazyLock<[(EntryName, PassRef); FRAGMENTS.len()]> =
-    LazyLock::new(|| make_passes(level_layout().id(), ShaderStage::wgsl("plain level", PLAIN_WGSL, "vs_level")));
+    LazyLock::new(|| make_passes(level_layout().id(), &ShaderStage::wgsl("plain level", PLAIN_WGSL, "vs_level")));
 static OBJECT_PASSES: LazyLock<[(EntryName, PassRef); FRAGMENTS.len()]> =
-    LazyLock::new(|| make_passes(object_layout().id(), ShaderStage::wgsl("plain object", PLAIN_WGSL, "vs_object")));
+    LazyLock::new(|| make_passes(object_layout().id(), &ShaderStage::wgsl("plain object", PLAIN_WGSL, "vs_object")));
 
 /// Plain passes over a standalone BSP's native (unconverted) vertex streams.
 #[derive(Debug)]
@@ -545,7 +545,7 @@ impl NativePlainPasses {
             LevelVertexLayout::ReachWorld | LevelVertexLayout::ReachSkinned => "vs_native_reach",
             LevelVertexLayout::Halo4World | LevelVertexLayout::Halo4Skinned => "vs_native_halo4",
         };
-        Self(make_passes(id, ShaderStage::wgsl("plain native mesh", PLAIN_WGSL, vertex)))
+        Self(make_passes(id, &ShaderStage::wgsl("plain native mesh", PLAIN_WGSL, vertex)))
     }
 }
 
@@ -672,8 +672,8 @@ impl MaterialPasses for PlainMaterial {
                 };
                 let detail = [function, f32::from(self.detail.mask), f32::from(u8::from(self.detail.xbox_channel_order)), has(&self.other_maps[2])];
                 let values = self.color.into_iter().chain(self.scales.into_iter().flatten()).chain(flags).chain(detail);
-                for (slot, value) in bytes.chunks_exact_mut(4).zip(values) {
-                    slot.copy_from_slice(&value.to_le_bytes());
+                for (slot, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                    *slot = value.to_le_bytes();
                 }
             });
         }
@@ -684,7 +684,7 @@ impl MaterialPasses for PlainMaterial {
             return;
         }
         out.block(BlockLifetime::Draw, 80, &mut |bytes| {
-            let direction = draw.frame.studio_light.unwrap_or([0.3713907, 0.2785430, 0.8854377]);
+            let direction = draw.frame.studio_light.unwrap_or([0.3713907, 0.278_543, 0.8854377]);
             let [x, y, z] = direction;
             let enabled = if direction == [0.0; 3] { 0.0 } else { 1.0 };
             let index = if entry == PALETTE {
@@ -694,16 +694,16 @@ impl MaterialPasses for PlainMaterial {
             };
             let studio = draw.world.assets.kind == WorldKind::Object && draw.frame.studio_light.is_none();
             let flags = [x, y, z, enabled, index, f32::from(u8::from(studio)), 0.0, 0.0];
-            for (slot, value) in bytes[..32].chunks_exact_mut(4).zip(flags) {
-                slot.copy_from_slice(&value.to_le_bytes());
+            for (slot, value) in bytes[..32].as_chunks_mut::<4>().0.iter_mut().zip(flags) {
+                *slot = value.to_le_bytes();
             }
             if studio {
                 let axes = draw.view.view[..3].iter().flat_map(|&[x, y, z, _]| {
                     let [x, y, z] = unit_or_unchanged([x, y, z]);
                     [x, y, z, 0.0]
                 });
-                for (slot, value) in bytes[32..].chunks_exact_mut(4).zip(axes) {
-                    slot.copy_from_slice(&value.to_le_bytes());
+                for (slot, value) in bytes[32..].as_chunks_mut::<4>().0.iter_mut().zip(axes) {
+                    *slot = value.to_le_bytes();
                 }
             }
         });
@@ -785,8 +785,8 @@ impl TextureSource for PaletteImage {
         let width = self.0.len().clamp(1, 1024);
         let height = self.0.len().div_ceil(width).max(1);
         let mut bytes = vec![0; width * height * 4];
-        for (texel, color) in bytes.chunks_exact_mut(4).zip(self.0.iter()) {
-            texel.copy_from_slice(color);
+        for (texel, color) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(self.0.iter()) {
+            *texel = *color;
         }
         let len = bytes.len();
         Ok(TextureLevels {
@@ -797,7 +797,7 @@ impl TextureSource for PaletteImage {
             layers: 1,
             mips: 1,
             bytes: TextureBytes::Owned(bytes),
-            parts: vec![0..len],
+            parts: std::iter::once(0..len).collect(),
         })
     }
 

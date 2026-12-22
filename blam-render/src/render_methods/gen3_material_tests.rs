@@ -51,8 +51,8 @@ impl Bench {
         Some(Self { game, tags, stores })
     }
 
-    fn method(&self, group: &[u8; 4], name: &str) -> FinishedRenderMethod {
-        let form = self.tags.runtime::<FinishedRenderMethod>((group, name), &MethodPlace::Tag);
+    fn method(&self, group: [u8; 4], name: &str) -> FinishedRenderMethod {
+        let form = self.tags.runtime::<FinishedRenderMethod>((&group, name), &MethodPlace::Tag);
         FinishedRenderMethod::clone(&form.unwrap_or_else(|error| panic!("{name}: {error}")))
     }
 
@@ -111,7 +111,7 @@ fn method_games() -> impl Iterator<Item = (Bench, FinishedRenderMethod, &'static
         [(GameId::Halo3, EQUIPMENT, HALO3_OBJECT), (GameId::Halo3Odst, EQUIPMENT, ODST_OBJECT), (GameId::HaloReach, SPARTAN, REACH_OBJECT)];
     games.into_iter().filter_map(|(game, name, entries)| {
         let bench = Bench::of(game)?;
-        let method = bench.method(b"rmsh", name);
+        let method = bench.method(*b"rmsh", name);
         Some((bench, method, entries))
     })
 }
@@ -222,7 +222,7 @@ fn a_shader_picks_its_fog() {
 fn a_marking_draws_once() {
     for (game, entries) in [(GameId::Halo3, HALO3_OBJECT), (GameId::Halo3Odst, ODST_OBJECT)] {
         let Some(bench) = Bench::of(game) else { continue };
-        let method = bench.method(b"rmd ", r"objects\characters\marine\shaders\chest_death_decal");
+        let method = bench.method(*b"rmd ", r"objects\characters\marine\shaders\chest_death_decal");
         let material = bench.made(&surface(&method), entries);
         let late = method.option("render_pass") == Some("post_lighting");
         let decal = material.pass(DECAL, VertexKind::Skinned);
@@ -235,7 +235,7 @@ fn a_marking_draws_once() {
 #[test]
 fn refreshing_a_placed_decal_keeps_its_own_atlas_page() {
     let Some(bench) = Bench::of(GameId::Halo3) else { return };
-    let method = bench.method(b"rmd ", r"objects\characters\marine\shaders\chest_death_decal");
+    let method = bench.method(*b"rmd ", r"objects\characters\marine\shaders\chest_death_decal");
     let (name, authored) = ["alpha_map", "base_map"].into_iter().find_map(|name| {
         let bitmap = method.parameter(name)?.bitmap.as_ref()?;
         let BitmapUse::Tag(key) = &bitmap.bitmap else { return None };

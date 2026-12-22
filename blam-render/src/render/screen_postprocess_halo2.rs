@@ -153,13 +153,14 @@ impl Default for ScreenVertex {
 impl ScreenVertex {
     /// Three rows for each coordinate, then one with the depth.
     const ROWS: usize = SCREEN_COORDS * 3 + 1;
+    #[cfg(test)]
     const BYTES: usize = Self::ROWS * 16;
 
     /// Rows `3 n`, `3 n + 1` and `3 n + 2` hold `a`, `b` and `k` of coordinate
     /// `n`, row 24 the depth.
     fn rows(&self) -> [[f32; 4]; Self::ROWS] {
         let mut rows = [[0.0; 4]; Self::ROWS];
-        for (rows, coord) in rows.chunks_exact_mut(3).zip(&self.coords) {
+        for (rows, coord) in rows.as_chunks_mut::<3>().0.iter_mut().zip(&self.coords) {
             for (row, [x, y, z]) in rows.iter_mut().zip([coord.a, coord.b, coord.k]) {
                 *row = [x, y, z, 0.0];
             }
@@ -314,8 +315,8 @@ impl BlobRows<'_> {
     /// Rows of the vertex stage's part of the block, from its row `first` on.
     pub fn vertex(&mut self, first: usize, rows: &[[f32; 4]]) {
         let Some(bytes) = self.vertex.get_mut(first * 16..) else { return };
-        for (bytes, value) in bytes.chunks_exact_mut(4).zip(rows.as_flattened()) {
-            bytes.copy_from_slice(&value.to_le_bytes());
+        for (bytes, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(rows.as_flattened()) {
+            *bytes = value.to_le_bytes();
         }
     }
 
@@ -1109,7 +1110,7 @@ mod tests {
         rows.constant(1, &[9.0, 8.0]);
         rows.constant(2, &[5.0]);
         rows.vertex(1, &[[1.0, 2.0, 3.0, 4.0]]);
-        let floats = |bytes: &[u8]| bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<_>>();
+        let floats = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect::<Vec<_>>();
         assert_eq!(floats(&pixel), [0.0, 9.0, 0.0, 0.0, 1.0, 2.0, 3.0, 0.0, 4.0, 5.0, 6.0, 0.0]);
         assert_eq!(floats(&vertex), [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0]);
     }

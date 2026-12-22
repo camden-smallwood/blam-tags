@@ -73,7 +73,7 @@ pub(super) fn tessellates(shader: &SurfaceShader, light: LightKind) -> bool {
 
 /// Keep adjacent triangles together to limit draws, with real bounds for each group.
 /// Every visible triangle still uses the fixed 15-segment patch.
-pub(super) fn batches(part: WaterPart) -> Vec<WaterPart> {
+pub(super) fn batches(part: &WaterPart) -> Vec<WaterPart> {
     const TRIANGLES_PER_BATCH: usize = 32;
     part.triangles.chunks(TRIANGLES_PER_BATCH).map(|triangles| {
         let bounds = Aabb::from_points(triangles.iter().flatten().map(|corner| corner.position));

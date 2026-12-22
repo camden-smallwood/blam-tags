@@ -90,7 +90,7 @@ impl FrameHook for Capture {
             return Ok(());
         }
         let Some(bytes) = u64::from(width).checked_mul(u64::from(height)).and_then(|n| n.checked_mul(TEXEL_BYTES)) else { return Ok(()) };
-        if bytes > u64::from(gpu.limits.max_storage_buffer_binding_size) || bytes > gpu.limits.max_buffer_size {
+        if bytes > gpu.limits.max_storage_buffer_binding_size || bytes > gpu.limits.max_buffer_size {
             return Ok(());
         }
         let _ = gpu.device.poll(wgpu::PollType::Poll);

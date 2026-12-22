@@ -53,8 +53,8 @@ const PARTICLE_DISTORTION: &str = "GLOBAL particle distortion";
 /// The two rows of `rasterizer\gradients`, as images 0 and 1 of the tag.
 const GRADIENTS: [&str; 2] = ["GLOBAL gradient separate", "GLOBAL gradient product"];
 const GRADIENT_BITMAP: &str = "rasterizer\\gradients";
+/// Extern that reads the lightmap's intensity image.
 const LIGHTMAP: &str = "LIGHTMAP";
-/// What a surface without a lightmap page of its own reads there.
 
 pub(super) fn draw_pass(pass: &Dx9Pass, layer: Dx9Layer, place: Dx9Place) -> Dx9DrawPass {
     let kind = match place {
@@ -320,7 +320,7 @@ pub(crate) fn fill_template(draw: &mut Dx9DrawPass, shader: &TranslatedPass, tag
         fill_vertex(draw, &pass, uses, tags);
     }
     fill_constants(draw, &pass, &shader.registers, tags.rules().materials.pixel_constants, tags);
-    for sampler in &*shader.samplers {
+    for &sampler in &*shader.samplers {
         let texture = draw_texture(draw, &pass, sampler, tags)?;
         draw.textures.push(texture);
     }
@@ -392,18 +392,18 @@ fn kind_of(kind: SamplerKind) -> TextureKind {
 /// one.
 fn bitmap_use(tags: &Tags, path: &str, kind: TextureKind) -> BitmapUse {
     if path.is_empty() {
-        return tags.rules().materials.empty_map.of(kind, tags);
+        return tags.rules().materials.empty.of(kind, tags);
     }
     match tags.key((b"bitm", path)) {
         Ok(key) if tags.exists(&key) => BitmapUse::Tag(key),
         Ok(key) => BitmapUse::Missing(key),
-        Err(_) => tags.rules().materials.empty_map.of(kind, tags),
+        Err(_) => tags.rules().materials.empty.of(kind, tags),
     }
 }
 
 /// What one texture unit of `pass` is bound to, with the states the pass sets
 /// for it (0x83C3C0).
-fn draw_texture(draw: &mut Dx9DrawPass, pass: &Dx9Pass, sampler: &SamplerBinding, tags: &Tags) -> Result<Dx9DrawTexture, String> {
+fn draw_texture(draw: &mut Dx9DrawPass, pass: &Dx9Pass, sampler: SamplerBinding, tags: &Tags) -> Result<Dx9DrawTexture, String> {
     let kind = kind_of(sampler.kind);
     let stage = pass.textures.get(sampler.slot as usize);
     let bitmap = |path: &str| Dx9TextureSource::Bitmap { bitmap: bitmap_use(tags, path, kind), image: 0 };

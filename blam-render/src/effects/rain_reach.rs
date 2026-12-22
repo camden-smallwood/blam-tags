@@ -18,7 +18,6 @@ use blam_tags::TagStruct;
 use blam_tags::game::GameId;
 use blam_tags::math::real_math::length;
 use blam_tags_definitions::runtime::TagReference;
-use wgpu::util::DeviceExt;
 
 use crate::cache::texture_cache::{TextureKey, TextureLevels, TextureShape};
 use crate::main::preview_load::{LayerOutput, LoadCx, LoadError, SceneBase};
@@ -586,29 +585,31 @@ impl RainGpu {
     }
 }
 
-fn pipeline(
-    gpu: &Gpu, label: &str, shader: &str, vertex: &str, fragment: Option<&str>,
-    buffers: &[wgpu::VertexBufferLayout<'_>], colors: &[Option<wgpu::ColorTargetState>],
-    depth: Option<(wgpu::TextureFormat, bool, wgpu::CompareFunction)>, topology: wgpu::PrimitiveTopology,
-) -> wgpu::RenderPipeline {
+struct RainPipeline<'a> {
+    label: &'a str,
+    shader: &'a str,
+    vertex: &'a str,
+    buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
+    fragment: Option<(&'a str, &'a [Option<wgpu::ColorTargetState>])>,
+    depth: Option<(wgpu::TextureFormat, bool, wgpu::CompareFunction)>,
+    topology: wgpu::PrimitiveTopology,
+}
+
+fn pipeline(gpu: &Gpu, desc: &RainPipeline<'_>) -> wgpu::RenderPipeline {
     let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label), source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader)),
+        label: Some(desc.label), source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(desc.shader)),
     });
     gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
+        label: Some(desc.label),
         layout: None,
-        vertex: wgpu::VertexState { module: &module, entry_point: Some(vertex), buffers, compilation_options: Default::default() },
-        fragment: fragment.map(|entry| wgpu::FragmentState { module: &module, entry_point: Some(entry), targets: colors, compilation_options: Default::default() }),
-        primitive: wgpu::PrimitiveState { topology, ..Default::default() },
-        depth_stencil: depth.map(|(format, write, compare)| wgpu::DepthStencilState {
+        vertex: wgpu::VertexState { module: &module, entry_point: Some(desc.vertex), buffers: desc.buffers, compilation_options: Default::default() },
+        fragment: desc.fragment.map(|(entry, targets)| wgpu::FragmentState { module: &module, entry_point: Some(entry), targets, compilation_options: Default::default() }),
+        primitive: wgpu::PrimitiveState { topology: desc.topology, ..Default::default() },
+        depth_stencil: desc.depth.map(|(format, write, compare)| wgpu::DepthStencilState {
             format, depth_write_enabled: Some(write), depth_compare: Some(compare), stencil: Default::default(), bias: Default::default(),
         }),
         multisample: Default::default(), multiview_mask: None, cache: None,
     })
-}
-
-fn buffer(gpu: &Gpu, label: &str, bytes: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
-    gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage })
 }
 
 fn bind(gpu: &Gpu, layout: &wgpu::BindGroupLayout, resources: &[wgpu::BindingResource<'_>]) -> wgpu::BindGroup {
@@ -633,10 +634,15 @@ impl FrameHook for ShelterPass {
         let target = cx.texture(SHELTER_TARGET).view.clone();
         let gpu = cx.gpu;
         let cache = cx.cached(|_| RainGpu::default());
-        let blit = cache.shelter_blit.get_or_insert_with(|| pipeline(
-            gpu, "rain shelter blit", SHELTER_BLIT_WGSL, "triangle", Some("blit"), &[], &[],
-            Some((SHELTER_FORMAT, true, wgpu::CompareFunction::Always)), wgpu::PrimitiveTopology::TriangleList,
-        )).clone();
+        let blit = cache.shelter_blit.get_or_insert_with(|| pipeline(gpu, &RainPipeline {
+            label: "rain shelter blit",
+            shader: SHELTER_BLIT_WGSL,
+            vertex: "triangle",
+            buffers: &[],
+            fragment: Some(("blit", &[])),
+            depth: Some((SHELTER_FORMAT, true, wgpu::CompareFunction::Always)),
+            topology: wgpu::PrimitiveTopology::TriangleList,
+        })).clone();
         let bounds = self.box_row.map(f32::to_bits);
         let refresh = cache.covered.as_ref().is_none_or(|covered| covered.bounds != bounds || !Arc::ptr_eq(&covered.mesh, &self.blockers));
         let (map, rebuild) = if refresh {
@@ -656,20 +662,29 @@ impl FrameHook for ShelterPass {
             (covered.depth.clone(), false)
         };
         let rebuild_draw = if rebuild {
-            let pass = cache.shelter.get_or_insert_with(|| pipeline(
-                gpu, "rain shelter", SHELTER_WGSL, "shelter", None,
-                &[wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] }],
-                &[], Some((SHELTER_FORMAT, true, wgpu::CompareFunction::LessEqual)), wgpu::PrimitiveTopology::TriangleList,
-            )).clone();
+            let pass = cache.shelter.get_or_insert_with(|| pipeline(gpu, &RainPipeline {
+                label: "rain shelter",
+                shader: SHELTER_WGSL,
+                vertex: "shelter",
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 12,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                })],
+                fragment: None,
+                depth: Some((SHELTER_FORMAT, true, wgpu::CompareFunction::LessEqual)),
+                topology: wgpu::PrimitiveTopology::TriangleList,
+            })).clone();
             let vertices = if self.blockers.is_empty() {
                 None
             } else {
                 if cache.blockers.as_ref().is_none_or(|(vertices, _)| !Arc::ptr_eq(vertices, &self.blockers)) {
-                    cache.blockers = Some((self.blockers.clone(), buffer(gpu, "rain blockers", bytemuck::cast_slice(&self.blockers), wgpu::BufferUsages::VERTEX)));
+                    let vertices = gpu.buffer_with_contents("rain blockers", bytemuck::cast_slice(&self.blockers), wgpu::BufferUsages::VERTEX);
+                    cache.blockers = Some((self.blockers.clone(), vertices));
                 }
                 cache.blockers.as_ref().map(|(_, vertices)| vertices.clone())
             };
-            let row = buffer(gpu, "rain shelter box", bytemuck::bytes_of(&self.box_row), wgpu::BufferUsages::UNIFORM);
+            let row = gpu.buffer_with_contents("rain shelter box", bytemuck::bytes_of(&self.box_row), wgpu::BufferUsages::UNIFORM);
             let group = bind(gpu, &pass.get_bind_group_layout(0), &[row.as_entire_binding()]);
             Some((pass, vertices, group))
         } else {
@@ -732,19 +747,27 @@ impl FrameHook for DropPass {
                     alpha: wgpu::BlendComponent::REPLACE,
                 })
             };
-            pipeline(gpu, "rain drops", &[DROP_ROWS_WGSL, DROPS_WGSL].concat(), "drop", Some(entry), &[],
-                &[Some(wgpu::ColorTargetState { format: color.format, blend: Some(blend), write_mask: wgpu::ColorWrites::COLOR })],
-                Some((depth.format, false, crate::rasterizer::DEPTH_COMPARE)), wgpu::PrimitiveTopology::TriangleStrip)
+            pipeline(gpu, &RainPipeline {
+                label: "rain drops",
+                shader: &[DROP_ROWS_WGSL, DROPS_WGSL].concat(),
+                vertex: "drop",
+                buffers: &[],
+                fragment: Some((entry, &[Some(wgpu::ColorTargetState {
+                    format: color.format, blend: Some(blend), write_mask: wgpu::ColorWrites::COLOR,
+                })])),
+                depth: Some((depth.format, false, crate::rasterizer::DEPTH_COMPARE)),
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+            })
         }).clone();
         let mut rows = [[0.0; 4]; 13];
         rows[..4].copy_from_slice(&matrix);
         rows[4..12].copy_from_slice(&self.constants);
         rows[12] = depth_to_distance;
-        let uniform = buffer(gpu, "rain drop rows", bytemuck::bytes_of(&rows), wgpu::BufferUsages::UNIFORM);
+        let uniform = gpu.buffer_with_contents("rain drop rows", bytemuck::bytes_of(&rows), wgpu::BufferUsages::UNIFORM);
         if cache.drop_life.as_ref().is_none_or(|life| life.world != world || time < life.time || app_frame.saturating_sub(life.app_frame) > 1) {
             cache.drop_life = Some(DropLife {
                 world, app_frame, time,
-                buffer: buffer(gpu, "rain drop life", bytemuck::cast_slice(&vec![0u32; self.count as usize]), wgpu::BufferUsages::STORAGE),
+                buffer: gpu.buffer_with_contents("rain drop life", bytemuck::cast_slice(&vec![0u32; self.count as usize]), wgpu::BufferUsages::STORAGE),
             });
         }
         let Some(life) = &mut cache.drop_life else { return Ok(()) };
@@ -993,8 +1016,8 @@ impl FrameHook for SplashPass {
             state.previous = None;
             state.hits = None;
         }
-        let hits = state.hits.get_or_insert_with(|| buffer(
-            gpu, "rain surface hits", bytemuck::cast_slice(&[[0.0f32; 8]; SPLASH_COUNT as usize]), wgpu::BufferUsages::STORAGE,
+        let hits = state.hits.get_or_insert_with(|| gpu.buffer_with_contents(
+            "rain surface hits", bytemuck::cast_slice(&[[0.0f32; 8]; SPLASH_COUNT as usize]), wgpu::BufferUsages::STORAGE,
         )).clone();
         let previous = state.previous.clone();
         let update = shelter.as_ref().zip(previous.as_ref()).filter(|_| state.last != Some((world, app_frame))).map(|(shelter, (previous, camera))| {
@@ -1010,7 +1033,7 @@ impl FrameHook for SplashPass {
             let eye = [camera.position[0], camera.position[1], camera.position[2], 0.0];
             let mut update_rows = Vec::from(camera.relative_world());
             update_rows.extend([eye, self.rows[0], self.rows[1], self.rows[3], self.shelter]);
-            let uniform = buffer(gpu, "rain hit rows", bytemuck::cast_slice(&update_rows), wgpu::BufferUsages::UNIFORM);
+            let uniform = gpu.buffer_with_contents("rain hit rows", bytemuck::cast_slice(&update_rows), wgpu::BufferUsages::UNIFORM);
             let last_depth = previous.create_view(&Default::default());
             let group = bind(gpu, &pipeline.get_bind_group_layout(0), &[
                 uniform.as_entire_binding(), hits.as_entire_binding(), wgpu::BindingResource::TextureView(&last_depth),
@@ -1023,16 +1046,30 @@ impl FrameHook for SplashPass {
             let blend = if self.ring { wgpu::BlendState::ALPHA_BLENDING } else {
                 wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add }, alpha: wgpu::BlendComponent::REPLACE }
             };
-            pipeline(gpu, "rain on surfaces", &[HIT_WGSL, SPLASH_WGSL].concat(), entry, Some(fragment), &[],
-                &[Some(wgpu::ColorTargetState { format: color.format, blend: Some(blend), write_mask: wgpu::ColorWrites::COLOR })],
-                Some((depth.format, false, crate::rasterizer::DEPTH_COMPARE)), wgpu::PrimitiveTopology::TriangleStrip)
+            pipeline(gpu, &RainPipeline {
+                label: "rain on surfaces",
+                shader: &[HIT_WGSL, SPLASH_WGSL].concat(),
+                vertex: entry,
+                buffers: &[],
+                fragment: Some((fragment, &[Some(wgpu::ColorTargetState {
+                    format: color.format, blend: Some(blend), write_mask: wgpu::ColorWrites::COLOR,
+                })])),
+                depth: Some((depth.format, false, crate::rasterizer::DEPTH_COMPARE)),
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+            })
         }).clone();
         let capture = (!self.ring).then(|| {
-            let pipeline = state.capture.get_or_insert_with(|| pipeline(
-                gpu, "rain previous depth", CAPTURE_DEPTH_WGSL, "fullscreen", Some("depth_pixel"), &[],
-                &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R32Float, blend: None, write_mask: wgpu::ColorWrites::RED })],
-                None, wgpu::PrimitiveTopology::TriangleList,
-            )).clone();
+            let pipeline = state.capture.get_or_insert_with(|| pipeline(gpu, &RainPipeline {
+                label: "rain previous depth",
+                shader: CAPTURE_DEPTH_WGSL,
+                vertex: "fullscreen",
+                buffers: &[],
+                fragment: Some(("depth_pixel", &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R32Float, blend: None, write_mask: wgpu::ColorWrites::RED,
+                })])),
+                depth: None,
+                topology: wgpu::PrimitiveTopology::TriangleList,
+            })).clone();
             let size = wgpu::Extent3d { width: depth.size[0], height: depth.size[1], depth_or_array_layers: 1 };
             let target = state.previous.as_ref().filter(|(texture, _)| texture.size() == size).map_or_else(|| {
                 gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -1058,7 +1095,7 @@ impl FrameHook for SplashPass {
         let mut rows = Vec::from(matrix);
         rows.extend(self.rows);
         rows.push([right[0], right[1], right[2], 0.0]);
-        let uniform = buffer(gpu, "rain surface rows", bytemuck::cast_slice(&rows), wgpu::BufferUsages::UNIFORM);
+        let uniform = gpu.buffer_with_contents("rain surface rows", bytemuck::cast_slice(&rows), wgpu::BufferUsages::UNIFORM);
         let sampler = image_sampler(gpu);
         let layout = pass.get_bind_group_layout(0);
         let mut resources = vec![uniform.as_entire_binding(), hits.as_entire_binding()];

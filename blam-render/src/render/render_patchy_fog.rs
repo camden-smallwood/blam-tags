@@ -32,7 +32,7 @@ use crate::render::render_patchy_fog_halo4::H4PatchyDraw;
 use crate::render::render_patchy_fog_reach::{self as reach, PATCHY_PREPASS};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_sort::SortKey;
-use crate::render::render_stages::{DrawStage, PassFilter, Select, StageDesc, TargetDesc, TargetRef, TargetSet};
+use crate::render::render_stages::{TargetDesc, TargetRef};
 use crate::render::render_transparents::TRANSPARENT_ENTRY;
 use crate::render::render_view_features::PatchyFogView;
 use crate::render::views::game_views::{Halo3Game, Halo3View, Halo3ViewState, Halo4Game, Halo4View, Halo4ViewState, ReachGame, ReachView, ReachViewState};
@@ -226,7 +226,7 @@ fn halo3_quad(material: MaterialId) -> MeshDesc {
         .into_iter().flat_map(|[x, y]| [x, y, 1.0, 1.0, x, y]).flat_map(f32::to_le_bytes).collect();
     let mut part = MeshPart::new(0, 6, material);
     part.kind = PartKind::Transparent;
-    MeshDesc::new(halo3_layout(), vertices, vec![0, 1, 2, 0, 2, 3], vec![part], Aabb { min: [-1.0, -1.0, 1.0], max: [1.0; 3] })
+    MeshDesc::new(halo3_layout(), vertices, vec![0u32, 1, 2, 0, 2, 3], vec![part], Aabb { min: [-1.0, -1.0, 1.0], max: [1.0; 3] })
 }
 
 fn world(view: &View) -> Mat4 {
@@ -289,7 +289,7 @@ mod tests {
         let camera = GameRules::of(Some(GameId::Halo3)).camera;
         let view = blam_sim::camera::flying_camera::FlyingCamera::default().view(camera, [1200, 720]).with_planes(near, Some(far));
         let [x, y, z, w] = halo3_inverse_z(view.depth_to_distance());
-        let distance = |depth| (x * depth + z) / -(y * depth + w);
+        let distance = |depth: f32| (x * depth + z) / -(y * depth + w);
         assert!((distance(1.0) - near).abs() < f32::EPSILON);
         assert!((distance(0.0) - far).abs() < 0.01);
     }

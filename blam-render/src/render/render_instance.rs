@@ -257,7 +257,7 @@ struct Row {
     instance: Instance,
     /// The mesh's sphere under the instance's transform.
     sphere: BoundingSphere,
-    /// [`InstanceTable::revision`] when it last changed.
+    /// The table revision when this row last changed.
     revision: u64,
     generation: u32,
     live: bool,
@@ -332,7 +332,7 @@ impl InstanceTable {
         let slot = self.len;
         let row = Row { sphere: placed_sphere(&self.spheres, &instance), instance, revision: self.revision, generation: 0, live: true };
         match self.blocks.last_mut() {
-            Some(block) if slot % BLOCK_ROWS != 0 => Arc::make_mut(block).push(row),
+            Some(block) if !slot.is_multiple_of(BLOCK_ROWS) => Arc::make_mut(block).push(row),
             _ => {
                 let mut block = Vec::with_capacity(BLOCK_ROWS);
                 block.push(row);
@@ -470,11 +470,12 @@ impl InstanceTable {
     }
 
     /// Goes up with every change.
-    pub(crate) fn revision(&self) -> u64 {
+    #[cfg(test)]
+    fn revision(&self) -> u64 {
         self.revision
     }
 
-    /// [`Self::revision`] when the row in `slot` last changed: rows above the
+    /// The table revision when the row in `slot` last changed: rows above the
     /// number a reader last saw are the ones to write again.
     pub(crate) fn row_revision(&self, slot: u32) -> u64 {
         self.row(slot).revision

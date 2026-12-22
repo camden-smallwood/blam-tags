@@ -32,7 +32,7 @@ pub fn effect_features(cx: &LoadCx<'_>, sink: &mut SceneSink) -> Result<EffectFe
     let build = cx.materials()?;
     let runnable = cx.effects.runnable();
     let reads = ParticleReads {
-        depth: game != GameId::HaloCe,
+        depth: !matches!(game, GameId::HaloCe | GameId::Halo2),
         behind: game == GameId::Halo2,
         fog: matches!(game, GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::Halo4 | GameId::Halo2Amp),
     };

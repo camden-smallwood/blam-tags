@@ -487,8 +487,7 @@ impl Recording<'_> {
         }
         let draws = self.draws_of(stage, size);
         let late = tests.and_then(|tests| tests.late_choice(self.plan, stage, desc, &self.frame.view, draws.len()));
-        for index in range.start..range.end.min(draws.len()) {
-            let draw = &draws[index];
+        for (index, draw) in draws.iter().enumerate().take(range.end).skip(range.start) {
             if late.as_ref().is_some_and(|late| !late(index)) {
                 continue;
             }

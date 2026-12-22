@@ -3,7 +3,7 @@
 
 use blam_sim::render::render_view::{View, view_frame_of};
 use blam_tags::math::matrix_math::transform_point;
-use blam_tags::math::real_math::BoundingSphere;
+use blam_tags::math::real_math::{BoundingSphere, length};
 
 /// `g_hologramBoundsScale` and `g_hologramBoundsExpand`'s defaults.
 const BOUNDS_SCALE: f32 = 1.0;
@@ -174,6 +174,8 @@ pub(super) fn scaled_sphere(
     scaled_node: &[f32; 12],
 ) -> BoundingSphere {
     let center = transform_point(root, offset);
-    let scale = [0, 4, 8].map(|axis| scaled_node[axis].powi(2)).into_iter().sum::<f32>().sqrt();
+    // The first basis axis of the column-major node frame carries the scale.
+    let &[x, y, z, ..] = scaled_node;
+    let scale = length([x, y, z]);
     BoundingSphere { center, radius: radius * scale }
 }

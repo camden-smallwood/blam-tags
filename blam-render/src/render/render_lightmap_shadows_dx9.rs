@@ -26,7 +26,7 @@ use crate::render::render_instance::DrawableTags;
 use crate::render::render_mesh::{MeshDesc, PartKind, SortPlane};
 use crate::render::render_scene_sink::SceneSink;
 use crate::render::render_shadow_pass::SHADOW_GENERATE;
-use crate::render::render_stages::{OverrideValue, TargetRef};
+use crate::render::render_stages::TargetRef;
 use crate::render_methods::dressed::Dressed;
 use crate::render_methods::dx9_material::{Dx9Material, layer_entry};
 use crate::render_methods::material_build::{MaterialBuild, request_ahead};
@@ -218,7 +218,7 @@ fn pose_rows(draw: &DrawContext<'_>) -> [[f32; 4]; POSE_ROWS] {
     let pose = draw.world.object_of(draw.instance).and_then(|object| object.pose.as_deref());
     let nodes = &draw.world.mesh(draw.mesh).desc.nodes;
     let mut rows = [[0.0; 4]; POSE_ROWS];
-    for (node, target) in rows.chunks_exact_mut(3).enumerate() {
+    for (node, target) in rows.as_chunks_mut::<3>().0.iter_mut().enumerate() {
         let offset = nodes.get(node).filter(|&&index| index != u16::MAX).map(|&index| usize::from(index) * 3);
         target.copy_from_slice(offset.and_then(|offset| pose?.get(offset..offset + 3)).unwrap_or(&IDENTITY));
     }
@@ -252,10 +252,10 @@ impl Programs {
         let blend = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Dst, dst_factor: wgpu::BlendFactor::Zero, operation: wgpu::BlendOperation::Add };
         let test = PassState { depth_write: false, depth_compare: CompareKey::new(wgpu::CompareFunction::Equal), cull: CullKey::NONE, ..PassState::opaque() };
         let rgb = (wgpu::ColorWrites::RED | wgpu::ColorWrites::GREEN | wgpu::ColorWrites::BLUE).bits() as u8;
-        let (studio_map, studio_mask) = dx9_shadow_passes(layout, posed, vertex.clone(), test.clone())?;
+        let (studio_map, studio_mask) = dx9_shadow_passes(layout, posed, vertex.clone(), &test)?;
         let projected = ShaderPass::wgsl(vertex.clone(), Some(ShaderStage::wgsl("halo 2 projected shadow", PROJECTED_WGSL, "fs_shadow")), &[TextureKind::D2, TextureKind::D2])
             .entry(layer_entry(Dx9Layer::ShadowApply)).layout(layout)
-            .state(PassState { write_mask: [rgb, 0, 0, 0], blend: [BlendKey::new(Some(wgpu::BlendState { color: blend, alpha: blend })); 4], ..test.clone() })
+            .state(PassState { write_mask: [rgb, 0, 0, 0], blend: [BlendKey::new(Some(wgpu::BlendState { color: blend, alpha: blend })); 4], ..test })
             .texture("map", MaterialTexture::frame(PROJECTED_MAP, SamplerState::LINEAR_CLAMP)).texture("near", near);
         let projected_names: &'static [&str] = if posed { &["u_shadow", "shadow_fade", "nodes"] } else { &["u_shadow", "shadow_fade"] };
         let projected = projected.draw_values(projected_names, Arc::new(move |draw, slots| {
@@ -268,7 +268,7 @@ impl Programs {
             let kinds: &'static [TextureKind] = if shadowed { &[TextureKind::D2, TextureKind::D2] } else { &[TextureKind::D2] };
             let mut pass = ShaderPass::wgsl(vertex.clone(), Some(ShaderStage::wgsl("halo 2 projected light mask", source, "fs_mask")), kinds)
                 .entry(entry).layout(layout)
-                .state(PassState { write_mask: [wgpu::ColorWrites::ALPHA.bits() as u8, 0, 0, 0], ..test.clone() })
+                .state(PassState { write_mask: [wgpu::ColorWrites::ALPHA.bits() as u8, 0, 0, 0], ..test })
                 .texture("gel", TextureTable::constant(TextureKind::D2, [255; 4], SamplerState::LINEAR_CLAMP));
             if shadowed {
                 pass = pass.texture("lamp_map", MaterialTexture::frame(LAMP_MAP, SamplerState::point_clamp()));
@@ -298,14 +298,14 @@ impl Programs {
 }
 
 fn dx9_shadow_passes(
-    layout: VertexLayoutId, posed: bool, vertex: Arc<ShaderStage>, test: PassState,
+    layout: VertexLayoutId, posed: bool, vertex: Arc<ShaderStage>, test: &PassState,
 ) -> Result<(Arc<ShaderPass>, Arc<ShaderPass>), String> {
     let studio = ShaderStage::wgsl("halo 2 preview shadow map", vertex_source(posed, true), "vs_receiver");
     let map = ShaderPass::wgsl(studio, None, &[]).entry(layer_entry(Dx9Layer::ShadowCaster)).layout(layout).state(PassState::depth_only());
     let mask = format!("{STUDIO_BLOCK}{STUDIO_MASK_WGSL}").replace("SHADOW_BIAS", &SHADOW_BIAS.to_string());
     let mask = ShaderPass::wgsl(vertex, Some(ShaderStage::wgsl("halo 2 preview shadow mask", mask, "fs_studio_mask")), &[TextureKind::D2])
         .entry(layer_entry(Dx9Layer::ShadowMask)).layout(layout)
-        .state(PassState { write_mask: [0; 4], stencil: crate::render_methods::render_method_submit_halo2::stencil_mark(), ..test })
+        .state(PassState { write_mask: [0; 4], stencil: crate::render_methods::render_method_submit_halo2::stencil_mark(), ..*test })
         .texture("u_shadow_map", MaterialTexture::frame(TargetRef::Frame(TargetId::SelfShadowMap), SamplerState::point_clamp()));
     let names: &'static [&str] = if posed { &["u_shadow_matrix", "nodes"] } else { &["u_shadow_matrix"] };
     let bind = Arc::new(move |draw: &DrawContext<'_>, slots: &mut DrawSlots<'_>| {

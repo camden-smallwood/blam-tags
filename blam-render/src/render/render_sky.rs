@@ -95,8 +95,7 @@ mod tests {
     fn the_view_keeps_only_its_visible_sky() {
         let skies = [(0, vec![2, 3]), (1, vec![5, 6])];
         let kept = |walked: &[(u32, f32)], skies: &[(u16, Vec<u32>)], sky: Option<u16>| {
-            let mut visible = VisibleSet::default();
-            visible.instances = walked.to_vec();
+            let mut visible = VisibleSet::new(walked.to_vec(), Vec::new());
             keep_visible_sky(&mut visible, skies, sky);
             visible.instances
         };

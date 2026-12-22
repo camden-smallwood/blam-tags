@@ -30,7 +30,6 @@
 //!   shader's `sprite`.
 
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::sync::Arc;
 
 use blam_sim::render_methods::render_method_forms::MethodPlace;
@@ -226,7 +225,10 @@ pub(super) fn embedded_decal(
     }
 }
 
-fn decal_key(mesh: &DecalMesh) -> (u16, u16, Option<u32>) {
+/// The decal system and index, plus its optional sprite image.
+type DecalKey = (u16, u16, Option<u32>);
+
+fn decal_key(mesh: &DecalMesh) -> DecalKey {
     let image = (mesh.sprite.right > mesh.sprite.left && mesh.sprite.bottom > mesh.sprite.top)
         .then(|| u32::try_from(mesh.sprite.bitmap_index).ok()).flatten();
     (mesh.system, mesh.decal, image)
@@ -532,13 +534,13 @@ impl DecalPasses {
     }
 }
 
-/// One material for each decal of a system that is placed, by (system, decal).
+/// One material for each placed decal and sprite image of a system.
 fn decal_materials<R: DecalRules>(
     cx: &LoadCx<'_>,
     sink: &mut SceneSink,
     rules: &R,
     placed: &PlacedDecals,
-) -> Result<HashMap<(u16, u16, Option<u32>), DecalMaterial>, LoadError> {
+) -> Result<HashMap<DecalKey, DecalMaterial>, LoadError> {
     if placed.meshes.is_empty() {
         return Ok(HashMap::new());
     }
@@ -752,12 +754,12 @@ mod tests {
         assert!(!Halo3DecalRules { odst: true }.needs_vision_mode(&DecalSystemDefinition::default()));
     }
 
-    /// One triangle and, over a join, a second one that starts at an odd place:
-    /// both keep their winding.
+    /// Degenerate joins don't reset strip parity: the next triangle starts at
+    /// index 5, so its first two indices are swapped.
     #[test]
     fn a_strip_becomes_its_triangles() {
         assert_eq!(strip_triangles(&[0, 1, 2, 3]), [0, 1, 2, 2, 1, 3]);
-        assert_eq!(strip_triangles(&[0, 1, 2, 2, 3, 3, 4, 5]), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(strip_triangles(&[0, 1, 2, 2, 3, 3, 4, 5]), [0, 1, 2, 4, 3, 5]);
         assert!(strip_triangles(&[0, 1]).is_empty());
     }
 

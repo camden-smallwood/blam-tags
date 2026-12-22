@@ -56,7 +56,7 @@ impl SortKey {
     }
 
     /// The elements that sort among each other by distance and planes.
-    fn group(&self) -> (SortLayer, u8) {
+    fn group(self) -> (SortLayer, u8) {
         (self.layer, self.region)
     }
 }

@@ -23,6 +23,7 @@ use blam_sim::render_methods::render_method_forms::{BitmapUse, DefaultImage};
 use blam_sim::render_methods::render_method_options_halo1::{ChicagoFunction, FirstMapType};
 use blam_sim::render_methods::render_state_dx9::Dx9DepthBias;
 use blam_sim::tag_files::tag_options_halo1::FadeMode;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 /// `cf_TransparentDecalZBiasValue` and its slope (0x9F8F28 and 0x9F8F24), as
@@ -55,7 +56,7 @@ pub(super) fn transparent_passes(shader: &Halo1Shader, image: u32, place: Dx9Pla
         }
         Dx9Place::Object => {
             if let Halo1Shader::Plasma(plasma) = shader {
-                passes.iter_mut().for_each(|pass| special::draw_as_hologram(pass, plasma));
+                passes.iter_mut().for_each(|pass| special::draw_as_hologram(pass, &plasma.plasma));
             } else if occludes_itself(shader) {
                 let depths: Vec<Dx9DrawPass> = passes.iter().cloned().map(occlusion_pass).collect();
                 passes.extend(depths);
@@ -382,7 +383,7 @@ fn generic_pass(shader: &Halo1GenericShader, image: u32) -> Dx9DrawPass {
 
     let mut function = String::new();
     for (index, stage) in stages.iter().enumerate() {
-        function += &format!("#define S{index}_CONFIGURATION {stage}\n");
+        let _ = writeln!(function, "#define S{index}_CONFIGURATION {stage}");
     }
     if transparent.first_map.is_cube() {
         function += "#define FIRST_MAP_IS_CUBE 1\n";

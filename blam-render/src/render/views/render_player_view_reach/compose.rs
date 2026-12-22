@@ -49,7 +49,7 @@ use crate::render::render_visibility_reach::ReachInstanceOrder;
 use crate::render::render_water::WaterFeature;
 use crate::render::render_world::{SimWorld, WorldKind};
 use crate::render::screen_picture_end::PictureEnd;
-use crate::render::views::game_views::{ReachGame, ReachView, ReachViewState};
+use crate::render::views::game_views::{ReachGame, ReachView};
 use crate::render::views::render_plain_frame::plain_level_frame;
 use crate::render::views::render_view_frame::{ExposureValue, GameView, GameViewState};
 use crate::render_methods::render_method_submit::MaterialTexture;
@@ -143,7 +143,7 @@ impl ReachFrame {
 
         // These name rows of other layers, so they come after the merge.
         let shields = match &objects {
-            Some(objects) => Some(SceneSink::over(scene, |sink| ShieldLayer::build(cx, sink, ReachShieldRules, objects))?),
+            Some(objects) => Some(SceneSink::over(scene, |sink| ShieldLayer::build(cx, sink, &ReachShieldRules, objects))?),
             None => None,
         };
         let shadows = SceneSink::over(scene, |sink| ReachShadows::load(cx, sink))?;
@@ -378,7 +378,7 @@ impl GameFrame for ReachFrame {
     }
 
     fn new_view_state(&self) -> GameViewState {
-        GameViewState::Reach(Box::new(ReachViewState::default()))
+        GameViewState::Reach(Box::default())
     }
 
     fn editor(&self) -> Option<Arc<dyn WorldEditor>> {

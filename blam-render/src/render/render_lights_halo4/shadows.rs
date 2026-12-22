@@ -207,7 +207,7 @@ impl H4LampShadows {
             let reached = objects.iter().filter(|(_, sphere)| sphere_test(&lamp.planes, sphere) != SphereTest::Outside);
             casters.extend(reached.flat_map(|(object, _)| set.of_object(*object)));
         }
-        (!casters.is_empty()).then(|| ShadowDraw {
+        (!casters.is_empty()).then_some(ShadowDraw {
             object: None,
             slot: 0,
             view: lamp.view,

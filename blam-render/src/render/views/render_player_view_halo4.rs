@@ -91,7 +91,7 @@ use crate::render::render_water::WaterFeature;
 use crate::render::render_world::SimWorld;
 use crate::render::screen_picture_end::PictureEnd;
 use crate::render::screen_postprocess_halo4::h2a_gbuffer_clears;
-use crate::render::views::game_views::{Halo4Game, Halo4View, Halo4ViewState};
+use crate::render::views::game_views::{Halo4Game, Halo4View};
 use crate::render::views::render_plain_frame::plain_level_frame;
 use crate::render::views::render_view_frame::{ExposureValue, GameView, GameViewState};
 use crate::render_methods::gen3_entries::{ALBEDO, ALBEDO_AS_DECAL, LIT, SHADOWED_TRANSPARENT};
@@ -260,7 +260,7 @@ impl Halo4Frame {
 
         // These name rows of other layers, so they come after the merge.
         let shields = match &objects {
-            Some(objects) => Some(SceneSink::over(scene, |sink| ShieldLayer::build(cx, sink, Halo4ShieldRules, objects))?),
+            Some(objects) => Some(SceneSink::over(scene, |sink| ShieldLayer::build(cx, sink, &Halo4ShieldRules, objects))?),
             None => None,
         };
         let sun_shadows = SceneSink::over(scene, |sink| H4SunShadows::load(cx, sink))?;
@@ -523,7 +523,7 @@ impl GameFrame for Halo4Frame {
     }
 
     fn new_view_state(&self) -> GameViewState {
-        GameViewState::Halo4(Box::new(Halo4ViewState::default()))
+        GameViewState::Halo4(Box::default())
     }
 
     fn editor(&self) -> Option<Arc<dyn WorldEditor>> {
@@ -669,11 +669,11 @@ struct Surfaces {
 impl Surfaces {
     fn push(&self, stipple: Option<StippleDraw>, out: &mut StageList<Halo4Game>) {
         let clear = |color, depth, stencil| Some(ClearValues { color: Some(color), depth, stencil });
-        let opaque = |entry| DrawStage {
+        let opaque = |entry, stipple| DrawStage {
             select: Select { tags: SCENE, pass: PassFilter::Opaque },
             entry,
             order: DrawOrder::StateSorted,
-            stipple: stipple.clone(),
+            stipple,
             ..DrawStage::default()
         };
         let mut targets = surface_targets();
@@ -706,7 +706,7 @@ impl Surfaces {
             StageDesc {
                 targets: surface_targets(),
                 stencil_reference: SURFACE_REFERENCE,
-                ..StageDesc::draw(StageId::Albedo, opaque(ALBEDO))
+                ..StageDesc::draw(StageId::Albedo, opaque(ALBEDO, stipple.clone()))
             },
         );
         out.push(
@@ -725,7 +725,7 @@ impl Surfaces {
                 clear: clear(self.lit_clear, None, None),
                 stencil_reference: SURFACE_REFERENCE,
                 depth_read_only: true,
-                ..StageDesc::draw(StageId::StaticLighting, opaque(LIT))
+                ..StageDesc::draw(StageId::StaticLighting, opaque(LIT, stipple))
             },
         );
     }

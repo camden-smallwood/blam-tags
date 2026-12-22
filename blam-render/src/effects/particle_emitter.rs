@@ -32,7 +32,7 @@ impl ParticleViewConstants {
     pub(crate) fn new(view: &View) -> Self {
         let camera = blam_sim::render::render_view::view_frame_of(view);
         let [inverse_width, inverse_height, pixels_per_unit] = screen_constants(view);
-        let with = |[x, y, z], w| [x, y, z, w];
+        let with = |[x, y, z]: [f32; 3], w| [x, y, z, w];
         Self {
             depth: view.depth_to_distance(),
             axes: [with(camera.right, pixels_per_unit), with(camera.up, inverse_width), with(camera.forward, inverse_height)],
@@ -71,7 +71,7 @@ pub(crate) fn particle_look_rows(
     rows[7] = [flag(shader.plasma_second_sprite), flag(shader.unit_particle_alpha), scale, offset];
     static LIGHTING: LazyLock<[[f32; 4]; 10]> = LazyLock::new(super::particle_system::default_probe_lighting);
     let probe = probe_of_lighting(&LIGHTING);
-    let with = |[x, y, z], w| [x, y, z, w];
+    let with = |[x, y, z]: [f32; 3], w| [x, y, z, w];
     rows[9] = with(probe.direction, 0.0);
     rows[10] = with(probe.bright, 0.0);
     rows[11] = with(probe.dark, 0.0);
@@ -155,7 +155,7 @@ pub(crate) fn particle_rows(
         }
         if let Some(lighting) = &particle.lighting {
             let light = probe_of_lighting(lighting);
-            let row = |[x, y, z]| [x, y, z, 0.0];
+            let row = |[x, y, z]: [f32; 3]| [x, y, z, 0.0];
             rows[9..12].copy_from_slice(&[row(light.direction), row(light.bright), row(light.dark)]);
             rows[25..35].copy_from_slice(lighting);
             if shader.lighting == ParticleLighting::PerVertexAmbient {
@@ -180,7 +180,7 @@ pub(crate) fn effect_stages(sprites: bool, blend: bool, depth: bool, dark: bool)
         };
         let common = program(true, true);
         let sprite = ShaderStage::wgsl("particle billboards", common.clone(), "vs_billboard");
-        let corner = ShaderStage::wgsl("particle corners", common.clone(), "vs_explicit");
+        let corner = ShaderStage::wgsl("particle corners", common, "vs_explicit");
         let fragments = std::array::from_fn(|blend| std::array::from_fn(|depth| std::array::from_fn(|dark| {
             // The depth-free entry never statically binds a depth texture.
             let mut source = program(depth != 0, blend != 0);
@@ -789,7 +789,7 @@ mod tests {
     fn reach_full_resolution_does_not_light_smoke() {
         let mut shader = SpriteShader::plain(AlphaBlendMode::AlphaBlend);
         shader.lit_pixels = true;
-        let rows = |shader| particle_look_rows(shader, None, GameId::HaloReach, ParticleReads::default());
+        let rows = |shader: &SpriteShader| particle_look_rows(shader, None, GameId::HaloReach, ParticleReads::default());
         assert_eq!(rows(&shader)[0][3], 0.0, "SmokeLighting decodes to None");
         shader.lighting = ParticleLighting::Directional;
         assert_eq!(rows(&shader)[0][3], 1.0, "ordinary per-pixel lighting survives");

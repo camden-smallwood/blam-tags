@@ -184,7 +184,9 @@ impl FrameFeature<Halo1Game> for Halo1Shadows {
             let indices = self.walls.receivers(&shadow_volume(&matrix), view.surfaces.as_deref(), &mut ReceiverGather::default()).indices;
             StageDesc {
                 targets: TargetSet { color: vec![TargetRef::Ldr], depth: Some(TargetRef::Depth), inputs: Vec::new() },
-                reads: vec![(BLUR, Read::Material)],
+                // The receiver entry always samples the blurred map at s0.
+                // The draw plan cannot infer reads from multi-entry materials.
+                reads: vec![(BLUR, Read::Sample)],
                 depth_read_only: true,
                 ..StageDesc::draw(StageId::ShadowApply, DrawStage {
                     entry: material.entry(),

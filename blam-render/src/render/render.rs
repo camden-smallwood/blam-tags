@@ -163,8 +163,9 @@ pub(crate) struct ViewOutput {
 pub(crate) enum FrameState {
     /// The whole picture is recorded.
     Whole,
-    /// Nothing is recorded; what is pending, for the gate.
-    Waiting(Pending),
+    /// Nothing is recorded while resources are pending. Still-frame tests
+    /// track the pending counts to tell whether a retry is making progress.
+    Waiting(#[cfg(any(test, feature = "test-support"))] Pending),
     /// Nothing is recorded; what found no memory.
     OutOfMemory(String),
 }
@@ -287,6 +288,7 @@ impl FrameStore {
     /// Distinct live upload, retained draw, query and timing buffers. The
     /// same upload may be referenced by several stages' kept bind groups.
     pub(crate) fn buffer_bytes(&self) -> u64 {
+        #[allow(clippy::mutable_key_type, reason = "wgpu hashes and compares buffer handles by identity, independent of mutable GPU state")]
         let mut buffers = HashSet::new();
         let warm = self.warming.left.iter().flat_map(|work| work.uploads.buffers().chain(work.draws.buffers()));
         self.uploads.buffers().chain(self.draws.buffers()).chain(self.screens.buffers())
@@ -408,7 +410,11 @@ impl FrameStore {
         }
         if pending != Pending::default() {
             stats.picture_held = true;
-            return Ok((FrameState::Waiting(pending), stats));
+            let state = FrameState::Waiting(
+                #[cfg(any(test, feature = "test-support"))]
+                pending,
+            );
+            return Ok((state, stats));
         }
 
         let started = Instant::now();

@@ -15,6 +15,7 @@ use blam_sim::effects::tag_image::TagImage;
 use blam_sim::render::render_exposure::H3_RENDER_EXPOSURE;
 use blam_sim::render_methods::render_method_forms::BitmapUse;
 use blam_sim::sky_atm::atmosphere::compute_scattering;
+use blam_sim::structures::cluster_partitions::engine_point;
 use blam_tags::game::GameId;
 use blam_tags::math::real_math::plane_distance;
 use blam_tags::render_method::AlphaBlendMode;
@@ -188,7 +189,7 @@ fn classic_look(build: &MaterialBuild<'_>, image: Option<&TagImage>, blend: Alph
         let key = build.tags.key(&image.bitmap).ok()?;
         build.textures.get(build.tags, &BitmapUse::Tag(key), image.image, TextureKind::D2, sampler)
     }).unwrap_or_else(|| TextureTable::constant(TextureKind::D2, [0; 4], sampler));
-    EffectMaterial::Quads(QuadSource { look: QuadLook::Widget(blend), image, second: None })
+    EffectMaterial::Quads(Arc::new(QuadSource { look: QuadLook::Widget(blend), image, second: None }))
 }
 
 const FOG_TABLE: TargetRef = TargetRef::Frame(TargetId::FogTable);
@@ -372,7 +373,7 @@ impl VolumeMaterials {
                     && part.bounds.is_none_or(|sphere| frustum.iter().all(|plane| plane_distance(plane, sphere.center) >= -sphere.radius))
                     && match (&cx.visible.walk, part.cluster, part.bounds) {
                         (Some(walk), Some(_), Some(sphere)) => cx.visible.clusters.iter().any(|cluster| {
-                            walk.region.test_sphere(*cluster, sphere.center.into(), sphere.radius)
+                            walk.region.test_sphere(*cluster, engine_point(sphere.center), sphere.radius)
                         }),
                         (Some(_), Some(cluster), None) => cx.visible.clusters.contains(&cluster),
                         _ => true,

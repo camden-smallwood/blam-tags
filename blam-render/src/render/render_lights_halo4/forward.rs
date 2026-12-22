@@ -35,7 +35,7 @@ pub(super) struct ForwardSpot {
 }
 
 impl ForwardSpot {
-    pub(super) fn of(now: LightNow<'_>) -> Option<(Self, LightVolume)> {
+    pub(super) fn of(now: &LightNow<'_>) -> Option<(Self, LightVolume)> {
         if !draws_forward(now.light) || now.light.colour.iter().any(|channel| !channel.is_finite()) {
             return None;
         }
@@ -84,7 +84,7 @@ impl ForwardSpot {
         overrides.values.push((None, "ps_dynamic_lights", OverrideValue::Rows(Arc::new(self.spot.registers(fade)))));
         overrides.values.push((None, "ps_dynamic_light_shadowing", OverrideValue::Int(0)));
         overrides.values.push((None, "ps_dynamic_light_gobo", OverrideValue::Int(i32::from(self.gobo.is_some()))));
-        if let Some((gobo, texture)) = self.spot.gobo.as_ref().zip(&self.gobo) {
+        if let Some((gobo, texture)) = self.spot.gobo.as_ref().zip(self.gobo.as_ref()) {
             let rotation = std::array::from_fn(|i| if i % 4 == 3 { 0.0 } else { gobo.rows[i % 4][i / 4] });
             overrides.values.push((None, "ps_dynamic_light_gobo_rotation", OverrideValue::Matrix(rotation)));
             overrides.textures.push((None, TextureSlot::Name(GOBO), texture.clone()));
@@ -133,7 +133,7 @@ impl H4ForwardLights {
         self.spots.clear();
         let spots = &mut self.spots;
         self.list.step(seconds, effects, &mut |now| {
-            let (spot, volume) = ForwardSpot::of(now)?;
+            let (spot, volume) = ForwardSpot::of(&now)?;
             spots.push(spot);
             Some(volume)
         });

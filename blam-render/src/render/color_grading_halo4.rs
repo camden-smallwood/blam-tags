@@ -125,7 +125,7 @@ fn read_table(tags: &Tags, textures: &TextureTable, reference: &TagReference) ->
     for slice in 0..size[2] {
         let stored = image.volume_level_bytes(0, slice).ok()?;
         let rgba = decode_to_rgba8(format, size[0], size[1], stored, bitmap.p8_palette()).ok()?;
-        alpha.extend(rgba.chunks_exact(4).map(|rgba| rgba[3]));
+        alpha.extend(rgba.as_chunks::<4>().0.iter().map(|rgba| rgba[3]));
     }
     let texture = textures.bitmap(tags, Some(reference), DefaultImage::Black, TextureKind::D3, SamplerState::LINEAR_CLAMP);
     let (scale, mut offset) = h4_grading_scale_offset(size.map(|side| side as usize));

@@ -133,7 +133,10 @@ impl ObjectMaterial {
 fn skinned_layout<const N: usize>(streams: [(bool, VertexStream); N]) -> VertexLayoutId {
     use blam_tags::render_geometry::LevelVertexLayout;
 
-    let streams: Vec<_> = streams.into_iter().filter_map(|(present, kind)| present.then(|| StreamDesc::of(kind, None))).collect();
+    let streams: Vec<_> = streams.into_iter()
+        .filter(|(present, _)| *present)
+        .map(|(_, kind)| StreamDesc::of(kind, None))
+        .collect();
     layout_id_with(&VertexLayout::of(LevelVertexLayout::Skinned), &streams)
 }
 

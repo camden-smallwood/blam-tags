@@ -289,9 +289,9 @@ impl RenderWorld {
             state.restart(self);
         }
         state.overlay = Arc::clone(&input.overlay);
-        state.labels = input.labels.clone();
+        state.labels.clone_from(&input.labels);
         if state.broken.is_none() {
-            state.broken = self.broken.clone();
+            state.broken.clone_from(&self.broken);
         }
         if state.broken.is_none() {
             match catch_unwind(AssertUnwindSafe(|| self.make_frame(state, input, caps))) {
@@ -696,7 +696,7 @@ impl RenderWorld {
             origins: Arc::default(),
             stores: None,
         };
-        let states = ObjectStates::new(Arc::new(objects), ObjectClips::new(&tags));
+        let states = ObjectStates::new(Arc::new(objects), &ObjectClips::new(&tags));
         let frame = Box::new(test_frame::BareFrame { game, stages });
         Self::new(assets, InstanceTable::from_rows(scene.instances), states, EffectWorld::default(), frame)
     }
