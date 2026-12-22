@@ -33,6 +33,23 @@ impl PlaybackClock {
         self.frames_at(clip.frames, clip.loop_frame, time)
     }
 
+    /// Retain the fractional frame for the PCA track's independent frame
+    /// count. Its high endpoint at a wrapping boundary is frame zero
+    /// (Halo 4 MCC Sapien 0x1406A2520).
+    pub(super) fn facial_frame(self, clip: &ClipPose, time: f64) -> Option<(f32, bool)> {
+        let ticks = finite(time * f64::from(AUTHORED_TICK_RATE)).max(0.0);
+        match self {
+            Self::Once => Some((ticks.min(f64::from(clip.frames.saturating_sub(1))) as f32, false)),
+            Self::Loop if clip.frames != 0 => {
+                let count = f64::from(clip.frames);
+                let start = f64::from(clip.loop_frame.min(clip.frames - 1));
+                let frame = if ticks >= count { start + (ticks - count).rem_euclid(count - start) } else { ticks };
+                Some((frame as f32, true))
+            }
+            Self::Loop | Self::WholeTicks { .. } | Self::SkyOverlay { .. } | Self::Ratio(_) | Self::Gear { .. } => None,
+        }
+    }
+
     fn frames_at(self, frames: u16, loop_frame: u16, time: f64) -> (u16, u16, f32) {
         if frames <= 1 {
             return (0, 0, 0.0);

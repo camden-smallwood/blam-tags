@@ -11,8 +11,8 @@ use blam_tags::math::real_math::{BoundingSphere, length, minus};
 
 use crate::animations::animation_ik::weapon::WeaponIk;
 use crate::animations::animation_pose::{NodeMap, PosedSkeleton, RootMovement, SkeletonCache, pose_skeleton};
-use crate::animations::blend_screens_reach::screens;
 use crate::animations::clip_poses::{ClipPlay, ClipPose, ObjectClips, OverlayPlay, PlaybackClock};
+use crate::animations::facial_animation::FacialSample;
 use crate::animations::model_animations::{AnimationGraphChain, ClipRef};
 use crate::devices::devices::{DeviceDefinition, DeviceRest, GearRates};
 use crate::effects::effect_world::CarriedNow;
@@ -68,6 +68,8 @@ pub struct ObjectState {
     pub cluster: Option<ClusterReference>,
     pub light_sphere: BoundingSphere,
     pub pose: Option<Arc<[[f32; 4]]>>,
+    /// Sampled pre-skinning morphs, sorted by original render-mesh index.
+    pub facial: Arc<[FacialSample]>,
     pub change_colors: [[f32; 3]; 4],
     pub permutations: Arc<[Option<u16>]>,
     pub instances: u128,
@@ -248,6 +250,7 @@ fn row_at_rest(
         cluster: object.cluster,
         light_sphere: object.sphere,
         pose: object.pose.clone(),
+        facial: Arc::default(),
         change_colors: object.change_colors,
         permutations: object.permutations.clone(),
         instances: object.instances,
@@ -366,6 +369,14 @@ impl ObjectStates {
 
     pub fn revision(&self, object: ObjectIndex) -> u64 {
         self.row(object).revision
+    }
+
+    /// The current face of an original render mesh. Resolve this before the
+    /// renderer's section split, vertex duplication, and skinning.
+    pub fn facial_sample(&self, object: ObjectIndex, mesh_index: usize) -> Option<&FacialSample> {
+        let face = &self.rows.get(object.at())?.facial;
+        let index = face.binary_search_by_key(&mesh_index, |sample| sample.mesh_index).ok()?;
+        face.get(index)
     }
 
     pub fn time(&self) -> f64 {
@@ -575,7 +586,12 @@ impl ObjectStates {
         }
         let animator = placed.filter(|placed| *placed != self.row(object).placed).map(|placed| {
             self.row(object).animator.as_ref().and_then(|old| {
-                prepare_with_chain(&self.objects, object, placed, Arc::clone(&old.chain), None, |id| old.samples.get(&id).map(|sample| sample.clip.clone()))
+                let mut next = prepare_with_chain(&self.objects, object, placed, Arc::clone(&old.chain), None, |id| old.samples.get(&id).map(|sample| sample.clip.clone()))?;
+                if let Some(next) = Arc::get_mut(&mut next) {
+                    next.screen_layers.clone_from(&old.screen_layers);
+                    next.held_layers.clone_from(&old.held_layers);
+                }
+                Some(next)
             })
         });
         let row = &mut Arc::make_mut(&mut self.rows)[object.at()];
@@ -1139,7 +1155,7 @@ struct Animator {
     idle_sleeps: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct HeldLayers {
     overlays: Vec<OverlayPlay>,
     ik: Vec<WeaponIk>,
@@ -1267,30 +1283,26 @@ fn prepare_with_chain(
     let overlays: Vec<_> = rest.overlays.iter().filter_map(|overlay| {
         Some(PreparedOverlay { id: overlay.clip, sample: sample(overlay.clip)?, drive: overlay.drive, weight: overlay.weight })
     }).collect();
-    let mut screen_layers = HashMap::new();
-    for &base in &base_clips {
-        let Some((owner, group)) = chain.overlay_group(base) else { continue };
-        let Some(graph) = chain.graphs.get(usize::from(owner)) else { continue };
-        let layers: Vec<_> = screens(graph, usize::from(group)).into_iter().filter_map(|screen| {
-            let mut clip = sample(ClipRef { graph: owner, clip: screen.animation })?;
-            if let Some(mask) = screen.mask {
-                clip.nodes = Arc::new(clip.nodes.masked(&mask));
-            }
-            Some(OverlayPlay { clip: clip.clip, nodes: clip.nodes, clock: PlaybackClock::Ratio(0.0), weight: screen.weight, screen: Some([0.0; 2]) })
-        }).collect();
-        if !layers.is_empty() {
-            screen_layers.insert(base, layers);
-        }
-    }
     let mut held_layers = HashMap::new();
-    if let Some(clips) = clips
-        && let Some(holds) = unit_with_weapons(objects, object, &chain)
-    {
+    let mut screen_layers = HashMap::new();
+    if let Some(clips) = clips {
+        let holds = unit_with_weapons(objects, object, &chain);
         for base in base_clips {
-            if let Ok(play) = holds.play(clips, &chain, base, None, None)
-                && (!play.overlays.is_empty() || !play.weapon_ik.is_empty())
-            {
-                held_layers.insert(base, HeldLayers { overlays: play.overlays, ik: play.weapon_ik });
+            if let Some(play) = holds.as_ref().and_then(|holds| holds.play(clips, &chain, base, None, None).ok()) {
+                // UnitHolds already gets these from ObjectClips. Separate
+                // them here so the object-function stack lays them once.
+                let (screens, overlays): (Vec<_>, Vec<_>) = play.overlays.into_iter().partition(|overlay| overlay.screen.is_some());
+                if !screens.is_empty() {
+                    screen_layers.insert(base, screens);
+                }
+                if !overlays.is_empty() || !play.weapon_ik.is_empty() {
+                    held_layers.insert(base, HeldLayers { overlays, ik: play.weapon_ik });
+                }
+            } else {
+                let screens = clips.blend_screens(&chain, base, &model.nodes);
+                if !screens.is_empty() {
+                    screen_layers.insert(base, screens);
+                }
             }
         }
     }
@@ -1328,7 +1340,7 @@ fn bind_sample(model: &ObjectModel) -> Sample {
     Sample {
         clip: Arc::new(ClipPose {
             nodes: model.nodes.len() as u16, frames: 1, loop_frame: 0, transforms,
-            movement: RootMovement::default(), solvers: Vec::new(), offsets: None,
+            movement: RootMovement::default(), solvers: Vec::new(), offsets: None, facial: None,
         }),
         nodes: Arc::new(NodeMap { to: None, z_scale: 1.0, root_only: false }),
     }
@@ -1405,18 +1417,27 @@ fn pose_now(
     if let ObjectAnimation::AsPlaced = &row.animation {
         if let Some(sky) = &row.sky {
             row.pose = Some(sky.bones_at(time));
+            clear_face(row);
             return;
         }
         if let Some(stored) = &object.pose {
             row.pose = Some(Arc::clone(stored));
+            clear_face(row);
             return;
         }
     }
     match &row.animation {
-        ObjectAnimation::Rows(rows) => row.pose = Some(Arc::clone(rows)),
-        ObjectAnimation::DefaultPose => row.pose = None,
+        ObjectAnimation::Rows(rows) => {
+            row.pose = Some(Arc::clone(rows));
+            clear_face(row);
+        }
+        ObjectAnimation::DefaultPose => {
+            row.pose = None;
+            clear_face(row);
+        }
         ObjectAnimation::Clip(play) => {
             if row.clips_dirty {
+                let face = play.facial_samples();
                 if let Some(model) = model {
                     let mut posed = PosedSkeleton::default();
                     let own;
@@ -1430,11 +1451,13 @@ fn pose_now(
                     pose_skeleton(skeleton, play, &mut posed);
                     row.pose = Some(posed.rows.into());
                 }
+                set_face(row, face);
             }
         }
         ObjectAnimation::AsPlaced => {
             let Some(animator) = row.animator.clone() else {
                 row.pose = None;
+                clear_face(row);
                 return;
             };
             let age = (time - row.created).max(0.0);
@@ -1464,6 +1487,7 @@ fn pose_now(
             };
             let Some((sample, clock, clip_time, base_id)) = base else {
                 row.pose = None;
+                clear_face(row);
                 return;
             };
             let functions = FunctionsAt::of_row(&row.watched, &row.functions, time);
@@ -1498,6 +1522,7 @@ fn pose_now(
                 }
             }
             play.overlays.extend(screens.into_iter().flatten().cloned());
+            set_face(row, play.facial_samples());
             let stamp = if play.overlays.is_empty() && play.weapon_ik.is_empty() && play.muted.is_empty() {
                 let (a, b, blend) = clock.at(&sample.clip, clip_time);
                 Some(PoseStamp {
@@ -1528,13 +1553,27 @@ fn pose_now(
     }
 }
 
+fn set_face(row: &mut ObjectState, sampled: Vec<FacialSample>) {
+    if row.facial.as_ref() != sampled.as_slice() {
+        row.facial = sampled.into();
+        row.revision += 1;
+    }
+}
+
+fn clear_face(row: &mut ObjectState) {
+    if !row.facial.is_empty() {
+        row.facial = Arc::default();
+        row.revision += 1;
+    }
+}
+
 fn early_overlay(animator: &Animator, overlay: &PreparedOverlay, game: GameId) -> bool {
     let clip = animator.chain.clip(overlay.id);
     let speed_goes_first = match game {
         GameId::HaloCe | GameId::Halo2 | GameId::Halo3 | GameId::Halo3Odst | GameId::HaloReach | GameId::CampaignEvolved => false,
         GameId::Halo4 | GameId::Halo2Amp | GameId::Halo5 => true,
     };
-    clip.kind != AnimationType::Replacement
+    !matches!(overlay.drive, OverlayDrive::Fixed(_)) && clip.kind != AnimationType::Replacement
         && (clip.has_events || (speed_goes_first && matches!(overlay.drive, OverlayDrive::Speed { .. })))
 }
 

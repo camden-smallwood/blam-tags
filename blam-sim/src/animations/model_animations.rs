@@ -7,9 +7,10 @@ use std::sync::Arc;
 use blam_tags::animation::{AnimationId, GraphAction, GraphClip, GraphMode, GraphObjectOverlay, GraphSet,
     GraphSuspension, GraphWeaponClass, GraphWeaponType, ModelAnimationGraph, Skeleton};
 use blam_tags::game::GameId;
-use blam_tags::{JmaKind, TagLoadError};
+use blam_tags::{JmaKind, TagKey, TagLoadError};
 
 use super::animation_data_halo1;
+use super::facial_animation::{FacialClip, FacialModel};
 pub use super::animation_playback::PreviewAnimationEntry;
 use super::animation_pose::NodeMap;
 use crate::math::random_math::Random;
@@ -41,6 +42,8 @@ pub struct AnimationGraphChain {
     groups: Arc<HashMap<ClipRef, (u8, u16)>>,
     translation_scales: Arc<[f32]>,
     bound_maps: Arc<[Arc<NodeMap>]>,
+    facial: Arc<[Option<Arc<FacialModel>>]>,
+    bound_render: Option<TagKey>,
     pub(super) model_nodes: Arc<[RenderModelPreviewNode]>,
     pub(super) ce_model_checksum: Option<i32>,
 }
@@ -85,6 +88,7 @@ impl RuntimeTag for AnimationGraphChain {
         let mut seen = HashSet::from([cx.key().clone()]);
         let mut graphs = vec![first];
         let mut depths = vec![0];
+        let mut facial = vec![facial_of(cx, cx.key(), game)?];
         let mut maps = vec![GraphInheritance { remap: None, z_scale: 1.0, root_only: false }];
         let mut root_only = false;
         for depth in 1..=MAX_PARENTS {
@@ -118,13 +122,16 @@ impl RuntimeTag for AnimationGraphChain {
                 1.0
             };
             maps.push(GraphInheritance { remap, z_scale: if z_scale.is_finite() { z_scale } else { 1.0 }, root_only: scales_root && root_only });
+            facial.push(facial_of(cx, &key, game)?);
             graphs.push(graph);
             depths.push(depth);
         }
         if depths.last() == Some(&MAX_PARENTS) && parent.is_some() {
             cx.note("animation graph has more than eight parents");
         }
-        Ok(Self::of(game, graphs, depths, maps))
+        let mut chain = Self::of(game, graphs, depths, maps);
+        chain.facial = facial.into();
+        Ok(chain)
     }
 
     fn heap_bytes(&self) -> usize {
@@ -133,6 +140,28 @@ impl RuntimeTag for AnimationGraphChain {
             + self.listed.len() * size_of::<ClipRef>()
             + self.groups.capacity() * size_of::<(ClipRef, (u8, u16))>()
             + self.merged.as_ref().map_or(0, |merged| mode_bytes(&merged.modes))
+    }
+}
+
+fn facial_of(cx: &BuildContext<'_>, owner: &TagKey, game: GameId) -> Result<Option<Arc<FacialModel>>, TagLoadError> {
+    if game != GameId::Halo4 {
+        return Ok(None);
+    }
+    // Resolve the PCA reference from the graph that owns the animation
+    // (Halo 4 MCC Sapien 0x14063D690), even on a merged child chain.
+    let graph = cx.skim(owner)?;
+    let root = graph.root();
+    let Some(pca) = root.holder_of("pca animation").and_then(|holder| holder.reference("pca animation"))
+        .filter(|tag| tag.group == u32::from_be_bytes(*b"pcaa")) else {
+        return Ok(None);
+    };
+    match cx.runtime::<FacialModel>(pca, &()) {
+        Ok(face) => Ok(Some(face)),
+        Err(error @ (TagLoadError::Changed { .. } | TagLoadError::Cancelled)) => Err(error),
+        Err(error) => {
+            cx.note(error.to_string());
+            Ok(None)
+        }
     }
 }
 
@@ -181,7 +210,7 @@ impl AnimationGraphChain {
         let mut chain = Self {
             graphs, game, inheritance: maps.into(), depths: depths.into(),
             names: Arc::new(names), listed: listed.into(), merged: None, groups: Arc::default(),
-            translation_scales, bound_maps: Arc::default(),
+            translation_scales, bound_maps: Arc::default(), facial: Arc::default(), bound_render: None,
             model_nodes: Arc::default(), ce_model_checksum: None,
         };
         if merges(game) {
@@ -335,13 +364,34 @@ impl AnimationGraphChain {
         self.bound_maps = (0..self.graphs.len()).map(|index| self.node_map(index as u8, &self.model_nodes)).collect();
     }
 
+    pub(super) fn bind_render(&mut self, render: TagKey) {
+        self.bound_render = Some(render);
+    }
+
+    /// The matched facial tracks of this clip's owning graph, if its PCA tag
+    /// names the same render model as this binding.
+    pub fn facial_clip(&self, clip: ClipRef) -> Option<Arc<FacialClip>> {
+        let model = self.facial.get(usize::from(clip.graph))?.as_ref()?;
+        if self.bound_render.as_ref()? != &model.render {
+            return None;
+        }
+        model.clip(&self.get(clip)?.name)
+    }
+
     pub(super) fn same_binding(&self, old: &Self) -> bool {
         self.game == old.game
             && self.depths == old.depths
             && self.ce_model_checksum == old.ce_model_checksum
+            && self.bound_render == old.bound_render
             && Arc::ptr_eq(&self.model_nodes, &old.model_nodes)
             && self.graphs.len() == old.graphs.len()
             && self.graphs.iter().zip(&old.graphs).all(|(current, old)| Arc::ptr_eq(current, old))
+            && self.facial.len() == old.facial.len()
+            && self.facial.iter().zip(&old.facial).all(|(current, old)| match (current, old) {
+                (Some(current), Some(old)) => Arc::ptr_eq(current, old),
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => false,
+            })
     }
 
     pub(crate) fn modes(&self) -> &[GraphMode] {

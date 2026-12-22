@@ -16,6 +16,7 @@ use super::animation_ik::solve::{PoseSolver, read_pose_solvers};
 use super::animation_ik::weapon::WeaponIk;
 use super::animation_pose::{NodeMap, PosedSkeleton, RootMovement, SkeletonCache, finite_transform, matrix_of_columns, orientation_of, pose_skeleton};
 use super::blend_screens_reach;
+use super::facial_animation::{FacialClip, FacialSample, combine_samples};
 use super::model_animations::{AnimationGraphChain, ClipRef};
 use super::skeleton_pose::LocalPose;
 use crate::models::render_model_markers::RenderModelPreviewNode;
@@ -199,6 +200,9 @@ fn bind<'a>(
     let Some(model) = cx.noted(cx.runtime::<ObjectModel>(render, &())) else { return Ok(chain) };
     let mut bound = (*chain).clone();
     bound.bind_model(Arc::clone(&model.nodes));
+    if bound.game() == GameId::Halo4 {
+        bound.bind_render(cx.key(render)?);
+    }
     if bound.game() == GameId::HaloCe {
         let tag = cx.skim(render)?;
         bound.ce_model_checksum = tag.root().read_int_any("node list checksum").and_then(|sum| i32::try_from(sum).ok());
@@ -215,6 +219,7 @@ pub struct ClipPose {
     pub movement: RootMovement,
     pub solvers: Vec<Arc<dyn PoseSolver>>,
     pub offsets: Option<ObjectSpaceOffsets>,
+    pub facial: Option<Arc<FacialClip>>,
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +233,28 @@ pub struct ClipPlay {
     pub root_movement: bool,
     pub weapon_ik: Vec<WeaponIk>,
     pub hand_pose: Option<Arc<LocalPose>>,
+}
+
+impl ClipPlay {
+    /// Sample the time-indexed facial tracks in the same order as the pose
+    /// layers. Aims are blend-space inputs, not time-indexed facial tracks.
+    pub fn facial_samples(&self) -> Vec<FacialSample> {
+        let mut samples = Vec::new();
+        let mut submit = |clip: &ClipPose, clock: PlaybackClock, weight| {
+            if let Some(face) = &clip.facial {
+                let sample = match clock.facial_frame(clip, self.time) {
+                    Some((frame, wrap)) => face.sample(frame, weight, wrap),
+                    None => face.sample_between(clock.at(clip, self.time), weight),
+                };
+                combine_samples(&mut samples, sample);
+            }
+        };
+        submit(&self.clip, self.clock, 1.0);
+        for overlay in self.overlays.iter().filter(|overlay| overlay.screen.is_none()) {
+            submit(&overlay.clip, overlay.clock, overlay.weight);
+        }
+        samples
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -443,6 +470,7 @@ fn build(clips: &ObjectClips, chain: &Arc<AnimationGraphChain>, clip: ClipRef) -
         movement,
         solvers,
         offsets,
+        facial: chain.facial_clip(clip),
     });
     if let Some(base) = offset_base {
         let selected = standalone_object_space(&skeleton, base, &clip);
@@ -474,7 +502,7 @@ fn standalone_object_space(skeleton: &Skeleton, base: Vec<RealOrientation>, clip
     let mut play = ClipPlay {
         clip: Arc::new(ClipPose {
             frames: 1, nodes: clip.nodes, loop_frame: 0, transforms: base.into_boxed_slice(),
-            movement: RootMovement::default(), solvers: Vec::new(), offsets: None,
+            movement: RootMovement::default(), solvers: Vec::new(), offsets: None, facial: None,
         }),
         nodes: Arc::clone(&same),
         clock: PlaybackClock::Once,
@@ -586,6 +614,7 @@ mod tests {
                 nodes: [2].into(),
                 frames: [translated(0.0, 0.5), translated(0.0, 1.0)].into(),
             }),
+            facial: None,
         });
         let base = vec![RealOrientation::IDENTITY, translated(1.0, 0.0), translated(1.0, 0.0)];
         let values = standalone_object_space(&skeleton, base, &layer);
