@@ -440,6 +440,41 @@ fn halo_2_new_mombasa_bridge_surfaces_keep_their_shading() {
 }
 
 #[test]
+fn forge_rocks_stay_visible_until_their_imposters_take_over() {
+    use crate::render::render_structure::InstanceOrigin;
+    let game = GameId::HaloReach;
+    let Some(mut shot) = WorldShot::level(game, r"levels\multi\forge_halo\forge_halo", None) else { return };
+    // Three rocks in group 243. The group used to disappear together
+    // 2.57 units into this move, before any of these pieces began fading.
+    let rocks = [298, 299, 787].map(|index| {
+        shot.preview.world.assets.origins.instances.iter()
+            .position(|origin| matches!(origin, InstanceOrigin::Instance { bsp: 0, index: n } if *n == index))
+            .expect("Forge rock placement") as u32
+    });
+    let mut mixed = false;
+    let mut distant = false;
+    for d in [0.0, 1.0, 2.0, 2.57, 4.0, 6.0, 9.0, 18.0, 26.0, 28.0, 30.0, 32.0, 28.0, 2.57, 0.0] {
+        let eye = [-53.84 - 0.04 * d, -102.49 - d, 7.72];
+        let input = shot.input(view_at(game, eye, 1.532, -0.04, [2460, 1568]));
+        let frame = shot.frame(&input);
+        for slot in rocks.into_iter().take(if d < 18.0 { 3 } else { 2 }) {
+            assert!(frame.visible.set.contains(slot), "rock slot {slot} missing at {eye:?}");
+        }
+        let mesh = frame.visible.set.instances.iter().find(|(slot, _)| *slot == rocks[2]).map_or(0.0, |pair| pair.1);
+        let world = &shot.preview.world;
+        let imposter = frame.game.reach().unwrap().imposters.instances.iter().find_map(|&(slot, alpha)| {
+            let mesh = &world.assets.meshes[world.instances.get(slot).mesh.0 as usize];
+            let [x, y, z] = mesh.desc.bounds.sphere().center;
+            ((x + 52.04).abs() < 0.1 && (y + 65.63).abs() < 0.1 && (z - 4.62).abs() < 0.1).then_some(alpha)
+        }).unwrap_or_default();
+        assert!((mesh + imposter - 1.0).abs() <= LSB, "rock 787 at {eye:?}: mesh {mesh}, imposter {imposter}");
+        mixed |= mesh > 0.0 && imposter > 0.0;
+        distant |= imposter == 1.0;
+    }
+    assert!(mixed && distant, "the crossing must exercise both the fade and the full imposter");
+}
+
+#[test]
 fn reach_forge_shore_keeps_its_lighting_across_headings() {
     let game = GameId::HaloReach;
     let scenario = r"levels\multi\forge_halo\forge_halo";

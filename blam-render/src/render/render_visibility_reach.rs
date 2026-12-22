@@ -30,7 +30,7 @@ use blam_tags::math::RealPlane3d;
 use blam_tags::math::real_math::BoundingSphere;
 
 use crate::render::render_instance::{DrawableTags, InstanceTable};
-use crate::render::render_structure::{InstanceOrigin, SceneOrigins, transform_of};
+use crate::render::render_structure::{InstanceOrigin, SceneOrigins, structure_lod_modifier, transform_of};
 use crate::render::render_visibility::{VisibleLevel, VisibleSet};
 use crate::render::render_world::WorldRef;
 
@@ -162,7 +162,9 @@ impl ReachInstanceOrder {
     pub fn load(level: &LoadedLevel, origins: &SceneOrigins) -> Self {
         let mut out = Self {
             bsps: level.bsps.iter().filter_map(|bsp| BspGroups::new(bsp)).collect(),
-            lod: level.throttles.set.instance_lod_scale.unwrap_or(1.0),
+            // The collector drops whole groups when their stand-ins take
+            // over. Use the same MCC quality scale as the meshes and imposters.
+            lod: structure_lod_modifier(level),
             placed: vec![None; origins.instances.len()],
             ..Self::default()
         };
