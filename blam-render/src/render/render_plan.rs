@@ -1128,13 +1128,21 @@ impl<'a> Planner<'a> {
     /// `None`: the material has no pass here, or one for other vertices.
     fn item<'p>(&self, passes: &'p ResolvedPasses, stage: &Stage<'_>, found: &[Found], at: usize) -> Option<Item<'p>> {
         let found = found[at];
-        if !self.warm && self.world.instance(found.slot).tags.intersects(DrawableTags::PATCHY_FOG)
-            && let Some(patchy) = self.frame.game.halo3().map(|view| &view.patchy).or_else(|| self.frame.game.reach().map(|view| &view.patchy))
-            && (stage.desc.id == StageId::SkyTransparents || stage.desc.id == StageId::Transparents && patchy.sort.is_none())
-        {
-            // Its sky tag is for visibility. An inactive sheet must not
-            // partition the transparent list before its empty draw is dropped.
-            return None;
+        if self.world.instance(found.slot).tags.intersects(DrawableTags::PATCHY_FOG) {
+            // The sky tag only keeps the sheet visible. Even during warm-up
+            // the sky sort precedes Halo 4's optical depth and color passes.
+            if stage.desc.id == StageId::SkyTransparents {
+                return None;
+            }
+            if !self.warm && stage.desc.id == StageId::Transparents {
+                let game = &self.frame.game;
+                let queued = game.halo3().is_some_and(|v| v.patchy.sort.is_some())
+                    || game.reach().is_some_and(|v| v.patchy.sort.is_some())
+                    || game.halo4().is_some_and(|v| v.patchy.sort.is_some());
+                if !queued {
+                    return None;
+                }
+            }
         }
         let (kinds, layout) = self.asked_with(passes, &found);
         let find = |question| passes.find(found.material, question, kinds, layout);

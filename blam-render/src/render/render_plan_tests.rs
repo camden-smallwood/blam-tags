@@ -328,6 +328,18 @@ fn a_sky_objects_parts_sort_behind_the_rest() {
     }
 }
 
+#[test]
+fn patchy_fog_warms_only_after_its_sheets_are_available() {
+    let fog = tagged(DrawableTags::SKY.union(DrawableTags::PATCHY_FOG), 0, 10.0);
+    let level = Level::new(GameId::Halo2Amp, [glass()], vec![mesh(0, PartKind::Transparent)], vec![fog]);
+    let sky = StageDesc::draw(StageId::SkyTransparents, stage(DrawOrder::BackToFront));
+    let mut frame = level.frame(vec![sky, described(stage(DrawOrder::BackToFront))], level.all());
+    frame.game = GameView::Halo4(Box::default());
+    let warm = level.plan_of(&frame, true, &mut ResolvedPasses::new(), 1);
+    assert!(drawn(&warm, 0).is_empty());
+    assert_eq!(drawn(&warm, 1), [(0, 0)]);
+}
+
 /// 010_jungle's waterfall pool and its splash: a sheet below the eye in two
 /// parts, each with its plane, and an emitter (a point) above it whose distance
 /// lies between theirs. The planes put the emitter after the whole sheet, as it
