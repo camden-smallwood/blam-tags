@@ -143,6 +143,81 @@ pub struct H2PassTexture {
     pub address: Option<[Dx9Address; 3]>,
     /// 1 without a filter state.
     pub anisotropy: u16,
+    pub sampler: H2Sampler,
+}
+
+/// Sampler state from the Halo 2 shader compiler (MCC 0x83C3C0).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct H2Sampler {
+    pub address: [Dx9Address; 3],
+    pub border_axes: [bool; 3],
+    pub border_argb: u32,
+    /// D3D filter indices in magnification, minification, mip order.
+    pub filters: [u8; 3],
+}
+
+/// Compiler defaults by the texture stage's `source extern` (0xD8E5E4):
+/// address followed by mag/min/mip. Zero address means use the stage default.
+const EXTERN_SAMPLERS: [[u8; 4]; 28] = [
+    [0, 2, 2, 2], [3, 2, 2, 2], [3, 1, 1, 0], [3, 2, 2, 0],
+    [3, 1, 1, 0], [3, 2, 2, 0], [3, 2, 2, 0], [3, 1, 1, 0],
+    [4, 2, 2, 0], [4, 2, 2, 2], [4, 2, 2, 2], [3, 2, 2, 2],
+    [4, 2, 2, 2], [4, 2, 2, 0], [3, 2, 2, 0], [3, 2, 2, 0],
+    [3, 2, 2, 0], [3, 2, 2, 0], [4, 2, 2, 0], [3, 2, 2, 0],
+    [3, 2, 2, 0], [0, 2, 2, 2], [0, 2, 2, 2], [3, 2, 2, 0],
+    [3, 2, 2, 0], [3, 2, 2, 0], [0, 2, 2, 2], [0, 2, 2, 2],
+];
+
+fn read_sampler(texture: &TagStruct<'_>) -> H2Sampler {
+    let extern_index = texture.read_int_any("source extern").and_then(|index| usize::try_from(index).ok()).unwrap_or(0);
+    let [extern_address, mag, min, mip] = EXTERN_SAMPLERS.get(extern_index).copied().unwrap_or(EXTERN_SAMPLERS[0]);
+    let default_address = if extern_index == 0 && texture.string_id("source parameter").is_empty() {
+        3
+    } else {
+        extern_address.max(1)
+    };
+    let axes = match texture.read_int_any("mode") {
+        Some(0 | 5..=8 | 11 | 14) => 2,
+        Some(1 | 2 | 9 | 12 | 13 | 15..=17) => 3,
+        _ => 0,
+    };
+    let mut address = [default_address; 3];
+    if let Some(state) = texture.descend("address state[0]") {
+        for (address, field) in address[..axes].iter_mut().zip(["U address mode", "V address mode", "W address mode"]) {
+            *address = match state.read_int_any(field) {
+                Some(0) => 1,
+                Some(1) => 2,
+                Some(2 | 4) => 3,
+                Some(3) => 4,
+                _ => default_address,
+            };
+        }
+    }
+    let mut filters = [mag, min, mip];
+    if let Some(state) = texture.descend("filter state[0]") {
+        for (axis, field) in ["mag filter", "min filter", "mip filter"].into_iter().enumerate() {
+            filters[axis] = match state.read_int_any(field) {
+                Some(1) => 1,
+                Some(3) if axis != 0 => 3,
+                Some(2..=5) => 2,
+                _ => filters[axis],
+            };
+        }
+    }
+    let border_argb = texture.descend("misc state[0]")
+        .and_then(|state| state.field("border color")?.value())
+        .and_then(|value| match value { TagFieldData::ArgbColor(color) => Some(color.0), _ => None })
+        .unwrap_or(0);
+    H2Sampler {
+        address: address.map(|mode| match mode {
+            1 => Dx9Address::Wrap,
+            2 => Dx9Address::Mirror,
+            _ => Dx9Address::Clamp,
+        }),
+        border_axes: address.map(|mode| mode == 4),
+        border_argb,
+        filters,
+    }
 }
 
 /// An enum option that names an extern; `None` for `none`.
@@ -166,6 +241,7 @@ fn read_texture(texture: TagStruct<'_>) -> H2PassTexture {
         source_extern: extern_option(texture),
         address,
         anisotropy: if anisotropic { ANISOTROPY } else { 1 },
+        sampler: read_sampler(&texture),
     }
 }
 
@@ -266,6 +342,7 @@ impl H2ShaderPass {
                 },
                 address: texture.address,
                 anisotropy: texture.anisotropy,
+                sampler: Some(texture.sampler),
             })
             .collect();
         Some(Dx9Pass {

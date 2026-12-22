@@ -191,15 +191,14 @@ pub struct Dx9PassTexture {
     pub parameter: String,
     pub mode: String,
     pub value: Dx9ParameterValue,
-    /// The stage's `address state[0]` U, V, W, when the pass has one and
-    /// every mode is one read here. MCC sets the sampler's
-    /// `AddressU/V/W` from it for every stage of the pass
-    /// (`rasterizer_dx11_shader_submit_new.cpp`, halo2_mcc_tool
-    /// `sub_B1AB70` → `sub_B23320(stage, 1..3, …)`).
+    /// The stage's authored wrap/mirror/clamp modes, used by the special
+    /// water submit path.
     pub address: Option<[Dx9Address; 3]>,
     /// 8 where the stage's `min filter` is `anisotropic` (Sapien 0x83C3C0),
     /// else 1.
     pub anisotropy: u16,
+    /// MCC's compiled DX9 sampler state for the ordinary pass submitter.
+    pub sampler: Option<passes::H2Sampler>,
 }
 
 /// The shader's own choices that its passes' pixel shaders switch on: the

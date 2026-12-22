@@ -38,6 +38,8 @@ pub struct Dx9DrawTexture {
     pub address: Option<[Dx9Address; 3]>,
     /// 8 where the pass asks for it, else 1.
     pub anisotropy: u16,
+    /// Border-addressed axes and the ARGB border color authored by Halo 2.
+    pub halo2_border: Option<([bool; 3], u32)>,
 }
 
 /// What a pass's texture unit is bound to: a bitmap, or what the engine puts
@@ -74,7 +76,7 @@ impl Dx9DrawTexture {
 
     /// `source`, trilinear.
     pub fn of(slot: u32, kind: TextureKind, source: Dx9TextureSource) -> Self {
-        Self { slot, kind, source, filter: Filter::Trilinear, address: None, anisotropy: 1 }
+        Self { slot, kind, source, filter: Filter::Trilinear, address: None, anisotropy: 1, halo2_border: None }
     }
 }
 

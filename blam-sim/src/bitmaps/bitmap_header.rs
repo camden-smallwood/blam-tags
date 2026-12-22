@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use blam_tags::bitmap::level::{ThumbnailImage, decode_level, downscale_rgba};
 use blam_tags::bitmap::{
-    BitmapFault, BitmapFormat, BitmapHeader, BitmapImageDef, BitmapSequence, BitmapSprite, BitmapType, BitmapUsageOverride, PixelEncoding,
+    BitmapDataFlags, BitmapFault, BitmapFormat, BitmapHeader, BitmapImageDef, BitmapSequence, BitmapSprite, BitmapType, BitmapUsageOverride, PixelEncoding,
     PixelId, StoredLevel, StoredPixels,
 };
 use blam_tags::game::GameId;
@@ -138,8 +138,8 @@ fn bitmap_postprocess(header: &mut BitmapHeader, game: Option<GameId>, root: &Ta
                 header.sequences.clear();
             }
             finish_sequences(&mut header.sequences, group);
-            finish_images(&mut header.images, group);
             read_from_color_plate(header, group, root);
+            finish_halo2_images(&mut header.images, group);
         }
         Some(
             GameId::Halo2Amp
@@ -169,9 +169,8 @@ fn finish_sequences(sequences: &mut Vec<BitmapSequence>, group: GroupType) {
     }
 }
 
-/// `interface bitmaps` are marked linear (Halo 2 0x61C8D8), and the texture
-/// maker gives a linear picture its largest level only (Halo CE 0x716C70, Halo
-/// 2 0xA959A0).
+/// The Halo CE texture maker gives interface bitmaps their largest level only
+/// (0x716C70).
 fn finish_images(images: &mut [BitmapImageDef], group: GroupType) {
     if group != GroupType::Interface {
         return;
@@ -180,6 +179,27 @@ fn finish_images(images: &mut [BitmapImageDef], group: GroupType) {
         if image.bitmap_type.get() == BitmapType::TwoDimensional {
             image.mipmap_count_excluding_highest = 0;
         }
+    }
+}
+
+/// MCC marks interface bitmaps linear (0x61C8D8) and caps the stored mip count
+/// before creating each texture (0xA79E60 -> 0xA959A0). Halo 2's cubes and
+/// volumes store whole levels in order, so this does not move the kept levels.
+fn finish_halo2_images(images: &mut [BitmapImageDef], group: GroupType) {
+    for image in images {
+        if group == GroupType::Interface {
+            image.flags.set(BitmapDataFlags::Linear, true);
+        }
+        let [width, height, depth] = [u32::from(image.width), u32::from(image.height), u32::from(image.depth).max(1)];
+        let limit = if image.flags.contains(BitmapDataFlags::Linear)
+            || ![width, height, depth].into_iter().all(u32::is_power_of_two)
+        {
+            0
+        } else {
+            let divisor = if matches!(image.format, Some(BitmapFormat::Dxt1 | BitmapFormat::Dxt3 | BitmapFormat::Dxt5)) { 4 } else { 1 };
+            (width / divisor).max(height / divisor).max(depth).ilog2() as i8
+        };
+        image.mipmap_count_excluding_highest = image.mipmap_count_excluding_highest.clamp(0, limit);
     }
 }
 
@@ -318,6 +338,29 @@ mod tests {
         assert_eq!(mips(GroupType::Interface), 0);
         assert_eq!(mips(GroupType::Sprites), 5, "control");
         assert_eq!(mips(GroupType::Textures), 5, "control");
+    }
+
+    #[test]
+    fn halo2_only_keeps_levels_the_texture_can_upload() {
+        let make = |width, height, depth, format, mips, linear| BitmapImageDef {
+            width, height, depth, format: Some(format), mipmap_count_excluding_highest: mips,
+            flags: if linear { blam_tags::typed_enums::Flags::from_slice(&[BitmapDataFlags::Linear]) } else { Default::default() },
+            ..Default::default()
+        };
+        let mut images = [
+            make(128, 32, 1, BitmapFormat::Dxt5, 7, false),
+            make(128, 32, 1, BitmapFormat::Dxt5, 3, false),
+            make(36, 32, 1, BitmapFormat::Dxt5, 3, false),
+            make(128, 32, 1, BitmapFormat::Dxt5, 3, true),
+            make(2, 1, 1, BitmapFormat::Dxt5, 3, false),
+            make(4, 8, 16, BitmapFormat::Dxt5, 7, false),
+            make(4, 8, 3, BitmapFormat::A8r8g8b8, 4, false),
+            make(8, 8, 1, BitmapFormat::A8r8g8b8, 4, false),
+        ];
+        finish_halo2_images(&mut images, GroupType::Textures);
+        assert_eq!(images.each_ref().map(|image| image.mipmap_count_excluding_highest), [5, 3, 0, 0, 0, 4, 0, 3]);
+        finish_halo2_images(&mut images, GroupType::Interface);
+        assert!(images.iter().all(|image| image.flags.contains(BitmapDataFlags::Linear) && image.mipmap_count_excluding_highest == 0));
     }
 
     #[test]

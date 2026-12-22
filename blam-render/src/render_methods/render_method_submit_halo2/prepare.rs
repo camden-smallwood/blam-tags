@@ -422,6 +422,16 @@ fn draw_texture(draw: &mut Dx9DrawPass, pass: &Dx9Pass, sampler: SamplerBinding,
         Some((_, Dx9ParameterValue::Extern(name))) => extern_picture(draw, pass, name, &bitmap)?,
         Some((_, Dx9ParameterValue::Value(_) | Dx9ParameterValue::Color(_) | Dx9ParameterValue::Missing)) | None => bitmap(""),
     };
+    if let Some(state) = stage.and_then(|stage| stage.sampler) {
+        let filter = h2_filter(state.filters);
+        return Ok(Dx9DrawTexture {
+            filter,
+            address: Some(state.address),
+            anisotropy: if filter == Filter::Anisotropic { 8 } else { 1 },
+            halo2_border: state.border_axes.contains(&true).then_some((state.border_axes, state.border_argb)),
+            ..Dx9DrawTexture::of(sampler.slot, kind, source)
+        });
+    }
     let anisotropy = stage.map_or(1, |stage| stage.anisotropy);
     let filter = match &source {
         // The engine's own pictures have one level.
@@ -440,6 +450,20 @@ fn draw_texture(draw: &mut Dx9DrawPass, pass: &Dx9Pass, sampler: SamplerBinding,
         }
     };
     Ok(Dx9DrawTexture { filter, address: stage.and_then(|stage| stage.address), anisotropy, ..Dx9DrawTexture::of(sampler.slot, kind, source) })
+}
+
+/// MCC maps either point or "none" to the nearest DX11 mip/filter bit
+/// (0xA8EEB0). An anisotropic min or mip selects its full anisotropic filter.
+/// The kit's ordinary stages use the combinations representable by `Filter`.
+fn h2_filter([mag, min, mip]: [u8; 3]) -> Filter {
+    match (mag > 1, min > 1, mip > 1) {
+        _ if min == 3 || mip == 3 => Filter::Anisotropic,
+        (false, false, _) => Filter::Point,
+        (true, false, _) => Filter::PointMinified,
+        (false, true, true) => Filter::TrilinearCrisp,
+        (_, true, true) => Filter::Trilinear,
+        (_, true, false) => Filter::Bilinear,
+    }
 }
 
 /// The picture the engine puts in a stage by its extern's name.
@@ -498,6 +522,15 @@ fn copy_of_the_frame(name: &str) -> Option<CopyWhen> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_stage_filters_match_the_mcc_sampler_bits() {
+        assert_eq!(h2_filter([1, 1, 0]), Filter::Point);
+        assert_eq!(h2_filter([1, 1, 1]), Filter::Point);
+        assert_eq!(h2_filter([2, 2, 0]), Filter::Bilinear);
+        assert_eq!(h2_filter([2, 2, 2]), Filter::Trilinear);
+        assert_eq!(h2_filter([2, 3, 2]), Filter::Anisotropic);
+    }
 
     #[test]
     fn water_reflection_uses_the_view_target_without_a_scene_copy() {

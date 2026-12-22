@@ -575,8 +575,8 @@ pub enum BitmapGroupFlags {
     #[strum(serialize = "can be sampled")] CanBeSampled = 6,
 }
 
-/// `bitmap_data` tag flags — Ares `e_bitmap_flags` bits 0-2
-/// (`k_tag_bitmap_flags_count`; bits 3+ are runtime-only, not authored).
+/// `bitmap_data` flags used by the runtime. The classic tags also store the
+/// linear-layout flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq,
          num_derive::FromPrimitive, num_derive::ToPrimitive,
          strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
@@ -586,6 +586,7 @@ pub enum BitmapDataFlags {
     #[strum(serialize = "power of two dimensions")] PowerOfTwo = 0,
     #[strum(serialize = "compressed")] Compressed = 1,
     #[strum(serialize = "swap axes")] SwapAxes = 2,
+    #[strum(serialize = "linear")] Linear = 4,
 }
 
 /// `bitmap_data::more_flags` — Xbox-360 layout markers (`bitmap_more_flags_definition`).

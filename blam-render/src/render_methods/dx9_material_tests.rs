@@ -40,6 +40,16 @@ fn halo2_volume_address_keeps_w_and_filter_anisotropy() {
 }
 
 #[test]
+fn halo2_ordinary_samplers_keep_the_border_axes_and_argb_color() {
+    let mut texture = Dx9DrawTexture::of(0, TextureKind::D2, Dx9TextureSource::FrameCopy);
+    texture.address = Some([Dx9Address::Clamp, Dx9Address::Mirror, Dx9Address::Wrap]);
+    texture.halo2_border = Some(([true, false, false], 0x00FF0080));
+    let bound = sampler(&Dx9Rules::HALO2, &texture);
+    assert_eq!(bound.address, [wgpu::AddressMode::ClampToBorder, wgpu::AddressMode::MirrorRepeat, wgpu::AddressMode::Repeat]);
+    assert_eq!(bound.border, Some([1.0, 0.0, 128.0 / 255.0, 0.0]));
+}
+
+#[test]
 fn halo1_point_filter_never_inherits_anisotropy_or_a_water_mip_limit() {
     let mut texture = Dx9DrawTexture::of(0, TextureKind::D2, Dx9TextureSource::FrameCopy);
     texture.filter = Filter::Point;

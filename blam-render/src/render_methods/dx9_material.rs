@@ -180,12 +180,24 @@ fn anisotropy(texture: &Dx9DrawTexture) -> u16 {
 
 pub(super) fn sampler(rules: &Dx9Rules, texture: &Dx9DrawTexture) -> SamplerState {
     let address = if texture.kind == TextureKind::Cube { [Dx9Address::Clamp; 3] } else { (rules.address)(texture) };
+    let mut address = address.map(|mode| match mode {
+        Dx9Address::Wrap => wgpu::AddressMode::Repeat,
+        Dx9Address::Mirror => wgpu::AddressMode::MirrorRepeat,
+        Dx9Address::Clamp => wgpu::AddressMode::ClampToEdge,
+    });
+    let mut border = None;
+    if texture.kind != TextureKind::Cube && let Some((axes, argb)) = texture.halo2_border {
+        for (axis, uses_border) in address.iter_mut().zip(axes) {
+            if uses_border {
+                *axis = wgpu::AddressMode::ClampToBorder;
+            }
+        }
+        let [a, r, g, b] = argb.to_be_bytes();
+        border = Some([r, g, b, a].map(|byte| f32::from(byte) / 255.0));
+    }
     SamplerState {
-        address: address.map(|mode| match mode {
-            Dx9Address::Wrap => wgpu::AddressMode::Repeat,
-            Dx9Address::Mirror => wgpu::AddressMode::MirrorRepeat,
-            Dx9Address::Clamp => wgpu::AddressMode::ClampToEdge,
-        }),
+        address,
+        border,
         filter: texture.filter,
         anisotropy: (rules.anisotropy)(texture),
         ..SamplerState::wrap()
