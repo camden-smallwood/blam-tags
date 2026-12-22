@@ -3279,8 +3279,9 @@ pub fn scenario_object(tags: &Tags, scenario: &ScenarioModel, selection: &[usize
     Ok(LoadedObject::of_mesh(&scenario.layers[0].key, whole.finish()))
 }
 
-/// Appends `bsp`, with materials of its own. `false`: its vertices or its
-/// materials no longer fit their numbers, and nothing was added.
+/// Appends a plain BSP mesh. `structure_bsp_geometry` has already baked its
+/// instance placements into the vertices. `false`: its vertices or materials
+/// no longer fit their numbers, and nothing was added.
 fn append_bsp(whole: &mut PlainMesh, bsp: LoadedRenderModel) -> bool {
     let materials = whole.model.materials.len();
     let Some(first_material) = u16::try_from(materials + bsp.materials.len()).ok().and(u16::try_from(materials).ok()) else { return false };
@@ -3293,6 +3294,7 @@ fn append_bsp(whole: &mut PlainMesh, bsp: LoadedRenderModel) -> bool {
     }
     whole.model.materials.extend(bsp.materials);
     whole.model.errors.extend(bsp.errors);
+    whole.model.error_sources.extend(bsp.error_sources);
     whole.model.regions.extend(bsp.regions);
     true
 }

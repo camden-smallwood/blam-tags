@@ -818,7 +818,8 @@ fn vs_flare(@builtin(vertex_index) index: u32) -> QuadOut {
     } else if (later) {
         middle.z = 0.0;
     }
-    if (share <= 0.0 || middle.w <= 0.0 || any(q.reach == vec2<f32>(0.0))) {
+    let lit = select(share, outer, (q.kind & OUTER_ONLY) != 0u);
+    if (lit <= 0.0 || middle.w <= 0.0 || any(q.reach == vec2<f32>(0.0))) {
         return hidden_corner();
     }
     let corner = corner_of(index);
@@ -830,7 +831,6 @@ fn vs_flare(@builtin(vertex_index) index: u32) -> QuadOut {
     if ((q.kind & GROWS_AGAIN) != 0u) {
         offset *= share;
     }
-    let lit = select(share, outer, (q.kind & OUTER_ONLY) != 0u);
     var out: QuadOut;
     out.clip = middle + vec4<f32>(offset, 0.0, 0.0);
     out.position = to_clip(out.clip);

@@ -88,7 +88,7 @@ impl Halo2LevelFlares {
             let Some(flare) = definition.flare().cloned() else { continue };
             let Some(listing) = LightListing::of_level(level, &light.search) else { continue };
             // A light that is dark at the start still flashes later.
-            let input = light_input(light, halo2_light(&definition).and_then(|own| own.flare_color_in_level(0.0)).unwrap_or([0.0; 3]));
+            let input = light_input(light, halo2_light(&definition).and_then(|own| own.flare_color_in_level(light, 0.0)).unwrap_or([0.0; 3]));
             let shining = ShiningLight { placed, definition };
             self.add(flare, input, light.cluster, FlareListing::Light(listing), Some(shining));
         }
@@ -122,7 +122,7 @@ impl Halo2LevelFlares {
         let Some(ShiningLight { placed, definition }) = self.lights.get(at)? else { return Some(seen_from(flare, eye)) };
         let light = self.assembly.lights.lights.get(*placed)?;
         let own = halo2_light(definition)?;
-        let color = own.flare_color_in_level(time)?;
+        let color = own.flare_color_in_level(light, time)?;
         let left = own.lit_in_level(light, time).map_or(1.0, |lit| own.fade(&lit, eye));
         (left > LEAST_LEFT).then(|| light_input(light, color))
     }
