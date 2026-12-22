@@ -50,7 +50,7 @@ use crate::effects::effect_scenery::EffectFeatures;
 use crate::main::preview_load::{LoadCx, LoadError};
 use crate::rasterizer::rasterizer_render_targets::DEPTH_CLEAR;
 use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
-use crate::rasterizer::rasterizer_states::{BlendKey, CompareKey, CullKey, PassState};
+use crate::rasterizer::rasterizer_states::{CompareKey, CullKey, PassState};
 use crate::rasterizer::rasterizer_stencil_modes::{StencilMode, pattern_state};
 use crate::rasterizer::rasterizer_vertex_definitions::{VertexFormat, VertexLayout, attribute};
 use crate::render::camera_fx_settings::CameraExposure;
@@ -1046,7 +1046,10 @@ fn composite_state() -> PassState {
         depth_compare: CompareKey::new(wgpu::CompareFunction::Always),
         stencil: StencilMode::Halo4(25).key(),
         cull: CullKey::NONE,
-        ..PassState::blended(BlendKey::alpha())
+        // Explicit 144 writes unpacked RGBk with alpha zero. Stencil mode
+        // 25 selects the single-pass pixels; replace the accumulation there.
+        write_mask: [wgpu::ColorWrites::ALL.bits() as u8; 4],
+        ..PassState::default()
     }
 }
 
@@ -1260,7 +1263,7 @@ mod tests {
     fn the_composite_only_draws_over_what_was_lit_in_one_pass() {
         let state = composite_state();
         assert!(!state.depth_write);
-        assert_eq!(state.blend[0], BlendKey::alpha());
+        assert!(state.blend[0].state().is_none());
         assert_eq!(state.stencil, StencilMode::Halo4(25).key());
     }
 }
