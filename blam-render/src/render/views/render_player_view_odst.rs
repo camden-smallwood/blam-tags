@@ -1,339 +1,131 @@
-//! An ODST level's frame: Halo 3's (`halo3_frame`; ODST's
-//! `c_player_view::render`, `0x140936930`, keeps Halo 3's stage order, 1-odst
-//! section 4.1) with ODST's differences put in:
+//! What Halo 3: ODST puts into Halo 3's frame, and [`ODST_LOAD`].
 //!
-//! - the `stipple` fade around the albedo and static lighting stages
-//!   ([`stipple::insert_stipple_stages`](crate::rasterizer::rasterizer_stipple_odst::insert_stipple_stages)), the fade pass being on from the
-//!   view's start to the end of static lighting;
-//! - the dark target in ODST's format, `R10G10B10A2`, and its own bloom
-//!   threshold over it;
-//! - no SSAO after albedo (the Halo 3 frame draws none);
-//! - camera fx with the vision overlay and no palette bloom override
-//!   ([`camera_fx::odst_camera_fx_values`](blam_sim::render::camera_fx_settings_odst::odst_camera_fx_values), per view through
-//!   [`odst_view_camera_fx`]);
-//! - VISR last, in the HUD stage after the post chain ([`visr::insert_visr`](crate::render::vision_mode_odst::insert_visr)).
+//! `c_player_view::render` (ODST Sapien `0x140936930`) keeps Halo 3's order
+//! (`0x1407EA350`), so both games are one [`Halo3Frame`]. What is here:
+//!
+//! - A fading part is a pair of draws, not a test against a pattern over the
+//!   screen ([`rasterizer_stipple_odst`]), and the static lighting has to make
+//!   its pairs in a stage that may write the depth ([`lit_faded_stages`]).
+//! - A shader can show the last finished picture ([`LastPicture`]).
+//!
+//! The rest of the difference is `odst: bool` in the rules of the features:
+//! no ambient occlusion, no light shafts, the VISR behind everything.
+//!
+//! [`Halo3Frame`]: crate::render::views::render_player_view::Halo3Frame
+//! [`rasterizer_stipple_odst`]: crate::rasterizer::rasterizer_stipple_odst
 
-use blam_sim::structures::structure_bsp_constants::ClusterReference;
+use std::collections::HashSet;
+use std::sync::Arc;
 
-use blam_sim::render::camera_fx_settings_odst::odst_camera_fx_values;
-use crate::rasterizer::rasterizer_stipple_odst::StippleSets;
-use crate::rasterizer::rasterizer_stipple_odst::insert_stipple_stages;
-use crate::render::vision_mode_odst::VisrOverlay;
-use crate::render::vision_mode_odst::insert_visr;
-use crate::rasterizer::rasterizer_shader_definitions::ShaderStage;
-use blam_sim::render::render_view::View;
-use crate::render::screen_postprocess::PostChain;
-use blam_sim::render::camera_fx_settings::{CameraFxLayer, CameraFxValues};
-use crate::render::views::render_player_view::DARK_TARGET;
-use crate::render::views::render_player_view::Halo3LevelState;
-use crate::render::views::render_player_view::Halo3Slot;
-use crate::render::views::render_player_view::halo3_frame;
-use crate::render::render_stages::FrameDesc;
-use crate::render::render_stages::StageDesc;
-use crate::render::render_stages::TargetRef;
-#[cfg(test)]
-use crate::render::screen_postprocess::PostChainOf as _;
+use blam_sim::render_methods::surface_shader::{SurfaceShader, embedded_shader};
+use blam_sim::render_methods::render_method_forms::{BitmapUse, ExternTexture};
+use blam_sim::tag_files::Tags;
 
-/// What ODST adds to a frame for one view.
-#[derive(Default)]
-pub struct OdstFrameExtras<'a> {
-    /// The view the frame is drawn from (the fade's and VISR's stages are
-    /// made for it); `None` adds nothing.
-    pub view: Option<&'a View>,
-    /// The frame's visible set split by fade.
-    pub stipple: Option<&'a StippleSets>,
-    /// VISR, when the preview shows it.
-    pub visr: Option<&'a VisrOverlay>,
+use crate::rasterizer::rasterizer_render_targets::LDR_FORMAT;
+use crate::render::render_frame_ids::{StageId, TargetId};
+use crate::render::render_frame_slots::Halo3Slot;
+use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList};
+use crate::render::render_instance::DrawableTags;
+use crate::render::render_stages::{DrawStage, Read, StageDesc, StageParts, StageView, StippleDraw, StippleMode, TargetDesc, TargetRef};
+use crate::render::views::game_views::Halo3Game;
+use crate::render::views::render_player_view::{SURFACES, lit_stage, only};
+use crate::render::views::render_player_view_load::Halo3Load;
+use crate::render_methods::render_method_submit::MaterialEntry;
+
+/// The loader of Halo 3: ODST.
+pub static ODST_LOAD: Halo3Load = Halo3Load;
+
+/// The finished picture of the frame before.
+pub(super) const LAST_PICTURE: TargetRef = TargetRef::Frame(TargetId::PreviousPicture);
+
+/// The bytes of a stage over the depth of the albedo: of a part that fades it
+/// draws nothing.
+///
+/// Its own draw used up the mark of its pair, so a fading object shows none of
+/// its decals (`0x1408D26C0`), and the light needs a pair of its own.
+pub(super) fn without_faded(fades: &[(u32, u8)]) -> Option<StippleDraw> {
+    (!fades.is_empty()).then(|| StippleDraw { mode: StippleMode::OdstPairs, bytes: fades.iter().map(|(slot, _)| (*slot, 0)).collect() })
 }
 
-/// What [`odst_frame`] added.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct OdstFrameAdded {
-    pub stipple_stages: usize,
-    pub visr: bool,
+/// The light on what fades (`render_instance_mesh_part`, `0x1409403D0`; an
+/// object `0x1408D2880`), behind the light on everything else.
+///
+/// The first draw of a pair marks its pixels in the stencil, so these stages
+/// attach the depth to write, and hold nothing but the parts that need it.
+pub(super) fn lit_faded_stages(cx: &FrameContext<'_>, fades: &Arc<[(u32, u8)]>, hidden: Option<&Arc<StageParts>>) -> Vec<StageDesc> {
+    let faded: Vec<(u32, f32)> =
+        cx.visible.set.instances.iter().copied().filter(|(slot, _)| fades.binary_search_by_key(slot, |(slot, _)| *slot).is_ok()).collect();
+    let kinds = faded.iter().fold(DrawableTags::default(), |tags, (slot, _)| tags.union(cx.world.instance(*slot).tags));
+    let view = only(cx, faded);
+    let stages = SURFACES.into_iter().filter(|(tags, _)| tags.intersects(kinds));
+    stages.map(|surface| faded_stage(surface, fades.clone(), hidden.cloned(), Some(view.clone()))).collect()
 }
 
-/// The ODST level frame: [`halo3_frame`] of `post`, `layers` and
-/// `layer_shaders`, with `extras` put in.
-pub fn odst_frame(post: &PostChain, layers: &[(Halo3Slot, StageDesc)], layer_shaders: &[ShaderStage], extras: &OdstFrameExtras<'_>) -> (FrameDesc, OdstFrameAdded) {
-    // ODST's own bloom threshold (its compiled shader's decode of the taps'
-    // sum: `halo3::camera_fx::threshold_stage`), with Halo 3's constants.
-    let odst_post = crate::render::screen_postprocess::PostChain {
-        threshold: crate::render::screen_postprocess::odst_threshold(&post.threshold),
-        ..post.clone()
-    };
-    let mut frame = halo3_frame(&odst_post, layers, layer_shaders);
-    // Surface 16 of ODST's table (Sapien 0x1416F7790): linear, where Halo 3's
-    // is sRGB. The main target is 8-bit sRGB in both (`FrameDesc::hdr_format`).
-    if let TargetRef::Frame(dark) = DARK_TARGET
-        && let Some(target) = frame.targets.get_mut(dark as usize)
-    {
-        target.format = wgpu::TextureFormat::Rgb10a2Unorm;
+/// [`lit_faded_stages`] of a warm frame: everything, as if it faded.
+pub(super) fn lit_faded_warm_stages() -> Vec<StageDesc> {
+    SURFACES.into_iter().map(|surface| faded_stage(surface, Arc::from([]), None, None)).collect()
+}
+
+fn faded_stage(surface: (DrawableTags, u32), bytes: Arc<[(u32, u8)]>, parts: Option<Arc<StageParts>>, view: Option<Arc<StageView>>) -> StageDesc {
+    let stipple = Some(StippleDraw { mode: StippleMode::OdstPairs, bytes });
+    let (tags, stencil_reference) = surface;
+    StageDesc { depth_read_only: false, stencil_reference, view, ..lit_stage(StageId::StaticLightingFaded, tags, |draw| DrawStage { stipple, parts, ..draw }) }
+}
+
+/// The last finished picture, for the materials that show it: a bitmap whose
+/// `bitmap extern RTT mode` is `Screen` (bound by `0x1408A6C50` from the
+/// display's surface, `0x1408CD4B0`, `0x14089B6D0`). The concrete of the Data
+/// Hive with `data_conc_ao_ext` is one.
+///
+/// The picture is copied when all of the frame has been drawn. The first frame
+/// of a view finds it black.
+pub(super) struct LastPicture;
+
+impl LastPicture {
+    /// `None`: none of `materials` shows it. A copy of every frame would be
+    /// kept for nothing.
+    pub fn of(tags: &Tags, materials: &[MaterialEntry]) -> Option<Self> {
+        let mut seen = HashSet::new();
+        let mut shaders = materials.iter().filter_map(|material| material.origin.as_ref()).filter(|origin| seen.insert(*origin));
+        shaders.any(|origin| shows_last_picture(&embedded_shader(tags, &origin.shader, &origin.place))).then_some(Self)
     }
-    let mut added = OdstFrameAdded::default();
-    if let Some(view) = extras.view {
-        if let Some(sets) = extras.stipple {
-            added.stipple_stages = insert_stipple_stages(&mut frame, view, sets);
+}
+
+fn shows_last_picture(shader: &SurfaceShader) -> bool {
+    match shader {
+        SurfaceShader::Method(form) => {
+            form.parameters.iter().filter_map(|parameter| parameter.bitmap.as_ref()).any(|bitmap| {
+                matches!(bitmap.bitmap, BitmapUse::Extern(ExternTexture::SceneCopy))
+            })
         }
-        if let Some(visr) = extras.visr {
-            added.visr = insert_visr(&mut frame, view, visr);
-        }
+        SurfaceShader::Material(_) | SurfaceShader::Halo1(_) | SurfaceShader::Halo2(_) | SurfaceShader::Failed { .. } => false,
     }
-    (frame, added)
 }
 
-/// The camera fx a view of an ODST level holds (`setup_camera_fx_parameters`):
-/// the camera cluster's palette entry and tag, the scenario's and the
-/// default tag from `state` (as `Halo3LevelState::view_for` reads them),
-/// with `overlay` (the vision mode's `camera fx overlay`, `Some` while VISR
-/// is on) first and ODST's palette rule. An auto level keeps the exposure
-/// its meter holds (`c_exposure::m_exposure`, as `Halo3LevelState::view_at`
-/// carries it): the tag's values alone would put the view back at the
-/// starting target each time the camera moved (the walk runs then), so the
-/// bloom threshold and light scales a moving camera's frames are built with
-/// differed from a still one's (EXPOSURE-MOVE, sc110).
-pub fn odst_view_camera_fx(state: &Halo3LevelState, camera: Option<ClusterReference>, overlay: Option<&CameraFxLayer>) -> CameraFxValues {
-    let palette = camera
-        .and_then(|c| state.clusters.iter().find(|(bsp, _)| *bsp == c.bsp).map(|(_, s)| (s, usize::from(c.cluster))))
-        .and_then(|(s, c)| s.camera_fx.get(c).copied().flatten())
-        .and_then(|p| state.camera_fx.palette.get(usize::from(p)));
-    let mut values = odst_camera_fx_values(
-        overlay,
-        palette.and_then(|(_, layer)| layer.as_ref()),
-        state.camera_fx.scenario.as_ref(),
-        state.camera_fx.default.as_ref(),
-        palette.map(|(o, _)| o),
-    );
-    if values.exposure.auto {
-        values.metered = state.metered_exposure();
+impl FrameFeature<Halo3Game> for LastPicture {
+    fn targets(&self, _cx: &FrameContext<'_>, out: &mut Vec<TargetDesc>) {
+        out.push(TargetDesc::full(TargetId::PreviousPicture, LDR_FORMAT));
     }
-    values
+
+    /// After VISR, blur and the helpers, which are part of the picture.
+    fn stages(&self, _cx: &FrameContext<'_>, out: &mut StageList<Halo3Game>) {
+        out.push(Halo3Slot::HelpersOver, StageDesc::copy(StageId::FrameCopy, TargetRef::Ldr, LAST_PICTURE));
+    }
 }
+
+/// What a material may sample beside the targets of its stage, where the frame
+/// has it.
+pub(super) const LAST_PICTURE_READ: (TargetRef, Read) = (LAST_PICTURE, Read::Material);
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blam_sim::render::render_view::{DepthConvention, look_along, reversed_infinite_projection};
-    use blam_sim::render::camera_fx_settings::{Exposure, PaletteOverride, Param};
-    use crate::render::views::render_player_view::ClusterSelections;
-    use crate::render::render_visibility::VisibleSet;
 
-    fn view() -> View {
-        let position = [0.0, 0.0, 0.0];
-        let forward = [1.0, 0.0, 0.0];
-        View {
-            position,
-            view: look_along(position, forward, [0.0, 0.0, 1.0]),
-            projection: reversed_infinite_projection(1.2, 16.0 / 9.0, 0.05),
-            size: [320, 180],
-            forward,
-            depth: DepthConvention::Direct,
-        }
-    }
-
-    /// With nothing to add the frame is Halo 3's (the control); with a
-    /// faded instance and VISR it gains the four fade stages around
-    /// Halo 3's albedo and static lighting and VISR after the composite.
     #[test]
-    fn the_odst_frame_is_halo3_s_with_its_differences() {
-        let post = CameraFxValues::default().post_chain();
-        let (plain, none) = odst_frame(&post, &[], &[], &OdstFrameExtras::default());
-        let halo3 = halo3_frame(&post, &[], &[]);
-        assert_eq!(none, OdstFrameAdded::default());
-        assert_eq!(plain.stages.iter().map(|s| s.name).collect::<Vec<_>>(), halo3.stages.iter().map(|s| s.name).collect::<Vec<_>>());
-        let v = view();
-        let sets = StippleSets::split(&VisibleSet { instances: vec![(0, 1.0), (1, 0.4)], objects: vec![] });
-        let visr = VisrOverlay::still(blam_sim::scenario::scenario_level_assembly_odst::VisionMode::default());
-        let (frame, added) = odst_frame(&post, &[], &[], &OdstFrameExtras { view: Some(&v), stipple: Some(&sets), visr: Some(&visr) });
-        assert_eq!(added, OdstFrameAdded { stipple_stages: 4, visr: true });
-        assert_eq!(frame.stages.len(), halo3.stages.len() + 5);
-        let names: Vec<_> = frame.stages.iter().map(|s| s.name).collect();
-        let at = |name: &str| names.iter().position(|n| *n == name).unwrap_or_else(|| panic!("{name} in {names:?}"));
-        assert!(at("odst stipple (albedo)") < at("halo3 albedo") && at("halo3 albedo") < at("odst albedo (faded)"));
-        assert!(at("odst static lighting (faded)") < at("halo3 composite"));
-        assert!(frame.stages[at("halo3 static lighting")].depth_read_only);
-        assert!(!frame.stages[at("odst static lighting (faded)")].depth_read_only, "the pair writes stencil");
-        assert_eq!(names.last(), Some(&"odst visr"));
-        assert_eq!(frame.stages.last().unwrap().kind.full_screen_shader(), Some(frame.shaders.last().unwrap().id()));
-        assert_eq!(frame.shaders.len(), halo3.shaders.len() + 1);
+    fn the_whole_pass_skips_every_slot_that_needs_a_pair() {
+        assert!(without_faded(&[]).is_none());
+        let stipple = without_faded(&[(1, 0), (13, 127), (59, 254)]).expect("faded slots");
+        assert_eq!(stipple.mode, StippleMode::OdstPairs);
+        assert_eq!(&*stipple.bytes, &[(1, 0), (13, 0), (59, 0)]);
     }
-
-    fn layer(stops: f32) -> CameraFxLayer {
-        let mut l = CameraFxLayer::engine_defaults();
-        l.exposure = Param::new(false, Exposure { auto: false, stops, min: -6.0, max: 6.0, brightness: 0.0, blend_speed: 0.05, delay: 0.5 });
-        l
-    }
-
-    /// The camera cluster's palette entry is found as Halo 3 finds it; the
-    /// overlay beats it while VISR is on.
-    #[test]
-    fn a_view_takes_its_cluster_palette_then_the_overlay() {
-        let mut state = Halo3LevelState::default();
-        state.clusters.push((0, ClusterSelections { atmosphere: vec![None, None], camera_fx: vec![None, Some(0)] }));
-        state.camera_fx.palette.push((PaletteOverride::default(), Some(layer(3.0))));
-        state.camera_fx.default = Some(layer(0.0));
-        let camera = Some(ClusterReference { bsp: 0, cluster: 1 });
-        assert_eq!(odst_view_camera_fx(&state, camera, None).exposure.stops, 3.0);
-        assert_eq!(odst_view_camera_fx(&state, Some(ClusterReference { bsp: 0, cluster: 0 }), None).exposure.stops, 0.0, "the control: no palette entry");
-        assert_eq!(odst_view_camera_fx(&state, camera, Some(&layer(-2.0))).exposure.stops, -2.0);
-    }
-
-    /// An auto level's view keeps its metered exposure through
-    /// `odst_view_camera_fx` (what the walk sets each time the camera
-    /// moves): the stops it holds are the meter's, not the starting target.
-    /// The control: a fixed level carries no metered value.
-    #[test]
-    fn a_view_keeps_the_metered_exposure_of_an_auto_level() {
-        let mut state = Halo3LevelState::default();
-        let mut auto = layer(1.0);
-        auto.exposure.value.auto = true;
-        state.camera_fx.default = Some(auto);
-        state.set_camera_fx(odst_view_camera_fx(&state, None, None));
-        // Four surfaces two stops under the target brightness: the meter
-        // moves off the starting 1 stop.
-        state.meter_exposure(&[-2.0; 4]);
-        let metered = state.metered_exposure().expect("metered");
-        assert!((metered - 1.0).abs() > 1e-4, "the meter moved ({metered})");
-        let walked = odst_view_camera_fx(&state, None, None);
-        assert_eq!(walked.metered, Some(metered));
-        assert_eq!(walked.stops(), metered);
-        assert_eq!(CameraFxValues { metered: None, ..walked }.stops(), 1.0, "without it, the starting target");
-        state.camera_fx.default = Some(layer(1.0));
-        assert_eq!(odst_view_camera_fx(&state, None, None).metered, None, "control: a fixed level");
-    }
-
-    /// EXPOSURE-MOVE: sc110 at the user's camera through the level view's
-    /// frame path (the panel's order: the walk when the camera moved,
-    /// `advance_level`, `layered_frame`, then the host's meter step), for
-    /// the same number of frames with the camera still and turning to and
-    /// fro. The meter is fed the surface of a view `L` under its exposure
-    /// (`L + e`, settling 1.5 stops off the starting target). Every frame
-    /// of the two is built at the same exposure and bloom threshold (the
-    /// threshold stage's constants). The control: the values the walk left
-    /// before (the tag's alone, the meter's exposure dropped) differ from
-    /// the still view's by over a tenth of a stop by the end.
-    #[test]
-    fn kit_odst_sc110_moving_and_still_views_build_the_same_exposure_and_bloom() {
-        use blam_sim::camera::flying_camera::FlyingCamera;
-        use crate::render::render_layer_filter::LevelLayers;
-        use crate::render::render_layer_filter::layered_frame;
-        use crate::render::render_layer_filter::visible_level_layered;
-        use crate::render::render_debug_structure::DebugColour;
-        use crate::render::render::LevelMoment;
-        use crate::render::render::advance_level;
-        use crate::main::main_game::LevelRequest;
-        use crate::main::main_game::load_level;
-        use blam_tags::game::GameId;
-        use blam_sim::visibility::visibility_collection::CameraClusterState;
-        use blam_tags::math::RealPoint3d;
-        let game = GameId::Halo3Odst;
-        let tags = blam_tags::test_kits::game_kit_tags(game).unwrap_or_default();
-        let scenario = r"levels\atlas\sc110\sc110";
-        let file = tags.join("levels/atlas/sc110/sc110.scenario");
-        if !file.exists() {
-            blam_tags::test_kits::skip_missing(blam_tags::test_kits::kit_var(game).unwrap_or("a kit"), &file);
-            return;
-        }
-        const SIZE: [u32; 2] = [1280, 720];
-        // Odd: the last frame is at the base camera in both runs.
-        const FRAMES: usize = 121;
-        let base = FlyingCamera { position: RealPoint3d { x: -227.48, y: -623.49, z: 17.99 }, yaw: 0.6, pitch: 0.0, fov_y: 1.2, speed: 14.0 };
-        // Per frame: the stops the frame was built at, its threshold
-        // constants, and the stops without the meter's value.
-        let run = |moving: bool| -> Vec<(f32, Vec<[f32; 4]>, f32)> {
-            let loaded = load_level(LevelRequest { host: crate::host::test_host(),
-                tags_root: tags.clone(),
-                kit_root: None,
-                game,
-                definitions_root: blam_tags::test_kits::definitions_root(),
-                scenario: scenario.to_owned(),
-                document: None,
-                selection: None,
-            })
-            .expect("sc110 loads");
-            let halo3 = loaded.scene.halo3.as_ref().expect("a Halo 3 frame");
-            let mut clusters = CameraClusterState::default();
-            let mut target = None;
-            let mut out = Vec::with_capacity(FRAMES);
-            for k in 0..FRAMES {
-                let camera = if moving && k % 2 == 1 { FlyingCamera { yaw: base.yaw + 0.002, ..base } } else { base };
-                // The panel walks when its key (the camera) changes.
-                if moving || k == 0 {
-                    visible_level_layered(&loaded.level, &loaded.scene, &camera, SIZE, false, &mut clusters, LevelLayers::ALL_ON);
-                }
-                advance_level(&loaded.scene, &camera, SIZE, LevelMoment { time: (k + 1) as f32 / 60.0, dt: 1.0 / 60.0 });
-                let frame = layered_frame(&loaded.scene, DebugColour::Game, LevelLayers::ALL_ON);
-                let fx = halo3.state.view().camera_fx;
-                assert!(fx.exposure.auto, "sc110 at the user's camera meters its exposure");
-                let threshold = frame
-                    .stages
-                    .iter()
-                    .find(|s| s.name == "halo3 bloom threshold")
-                    .and_then(|s| s.kind.full_screen_constants())
-                    .expect("the frame's bloom threshold")
-                    .to_vec();
-                out.push((fx.stops(), threshold, CameraFxValues { metered: None, ..fx }.stops()));
-                // The host's prepare: the meter steps on what came back.
-                let x = fx.exposure;
-                let settle_at = *target.get_or_insert_with(|| {
-                    let up = (x.stops + 1.5).clamp(x.min.min(x.max), x.max.max(x.min));
-                    if (up - x.stops).abs() > 0.5 { up } else { x.stops - 1.5 }
-                });
-                let drawn_at = halo3.state.metered_exposure().unwrap_or(fx.stops());
-                halo3.state.meter_exposure(&[x.brightness - settle_at + drawn_at]);
-            }
-            out
-        };
-        let still = run(false);
-        let moving = run(true);
-        let close = |a: f32, b: f32| (a - b).abs() <= 1e-4 * a.abs().max(b.abs()).max(1.0);
-        for (k, (s, m)) in still.iter().zip(&moving).enumerate() {
-            assert!(close(s.0, m.0), "frame {k}: built at {} stops moving, {} still", m.0, s.0);
-            let same = s.1.len() == m.1.len() && s.1.iter().flatten().zip(m.1.iter().flatten()).all(|(a, b)| close(*a, *b));
-            assert!(same, "frame {k}: bloom threshold {:?} moving, {:?} still", m.1, s.1);
-        }
-        let (last_still, last_moving) = (&still[FRAMES - 1], &moving[FRAMES - 1]);
-        println!(
-            "sc110: after {FRAMES} frames still {} stops (threshold {:?}), moving {} stops (threshold {:?}); the walk's old values {} stops",
-            last_still.0, last_still.1, last_moving.0, last_moving.1, last_moving.2
-        );
-        assert!((last_moving.2 - last_still.0).abs() > 0.1, "control: the old walk's values differ from the still view ({} vs {})", last_moving.2, last_still.0);
-    }
-
-    /// ODST's bloom threshold follows its compiled shader (H4-EXPOSURE
-    /// §8): the four taps' sum through the piecewise map, squared, × 128,
-    /// no ¼. The ODST frame draws it with Halo 3's constants; Halo 3's frame
-    /// keeps its own (the control). The decode agrees with Halo 3's `S/4` at
-    /// the segment ends and departs from it in between and in the dim
-    /// (the must-disagree case: `S` 0.1 reads 0.01, Halo 3's 0.025).
-    #[test]
-    fn odst_threshold_decodes_the_taps_sum() {
-        use crate::rasterizer::rasterizer_shader_definitions::StageSource;
-        use crate::render::screen_postprocess::odst_threshold_decode;
-        use blam_sim::render::camera_fx_settings::CameraFxValues;
-        use crate::render::views::render_player_view::halo3_frame;
-        let decode = odst_threshold_decode;
-        assert!((decode(0.25) - 0.0625).abs() < 2e-3 && (decode(1.0) - 0.252).abs() < 2e-3, "{} {}", decode(0.25), decode(1.0));
-        assert!((decode(4.0) - 1.0).abs() < 1e-2, "{}", decode(4.0));
-        assert!((decode(0.1) - 0.01).abs() < 1e-3 && (decode(0.1) - 0.1 / 4.0).abs() > 0.01, "dim: {}", decode(0.1));
-        assert!((decode(2.0) - 0.5666).abs() < 1e-3, "{}", decode(2.0));
-        let post = CameraFxValues::default().post_chain();
-        let (odst, _) = odst_frame(&post, &[], &[], &OdstFrameExtras { view: None, stipple: None, visr: None });
-        let halo3 = halo3_frame(&post, &[], &[]);
-        let threshold = |frame: &crate::render::render_stages::FrameDesc| frame.stages.iter().find(|s| s.name == "halo3 bloom threshold").expect("a threshold").clone();
-        let (o, h) = (threshold(&odst), threshold(&halo3));
-        assert_ne!(o.kind.full_screen_shader(), h.kind.full_screen_shader(), "ODST draws its own threshold");
-        assert_eq!(o.kind.full_screen_constants(), h.kind.full_screen_constants(), "with Halo 3's constants");
-        let source = |frame: &crate::render::render_stages::FrameDesc, id| {
-            frame.shaders.iter().find(|s| Some(s.id()) == id).map(|s| match &s.source {
-                StageSource::Wgsl(w) => w.to_string(),
-                _ => String::new(),
-            })
-        };
-        let odst_source = source(&odst, o.kind.full_screen_shader()).expect("the ODST threshold's shader is registered");
-        assert!(odst_source.contains("odst_decode") && !source(&halo3, h.kind.full_screen_shader()).unwrap_or_default().contains("odst_decode"));
-        let module = naga::front::wgsl::parse_str(&odst_source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&odst_source)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("valid");
-    }
-
 }

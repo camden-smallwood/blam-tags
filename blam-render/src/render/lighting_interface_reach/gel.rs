@@ -1,141 +1,116 @@
-//! Reach's analytical light gel: a sky light's cloud shadow, its textures
-//! for the GPU; which sky a light reads and `p_analytical_gel_xform` are the
-//! engine's (`blam_sim::render::lighting_interface_reach::{gel_sky, gel_xform}`).
+//! Reach's clouds: the shadow of the scenario's drifting cloud pictures on
+//! everything a sky light or a decorator's sun lights. Which sky a light reads
+//! and its transform are the engine's
+//! (`blam_sim::render::lighting_interface_reach::{gel_sky, gel_xform}`).
 
 use std::sync::Arc;
 
+use blam_shade::interface::TextureKind;
+use blam_sim::game::game_clock::{TimeWrap, game_time_input};
+use blam_sim::render::lighting_interface_reach::gel_xform;
+use blam_sim::render_methods::render_method_forms::DefaultImage;
+
+use crate::main::preview_load::{LoadCx, LoadError};
+use crate::rasterizer::rasterizer_sampler_state_cache::SamplerState;
 use crate::render_methods::render_method_submit::MaterialTexture;
 
-/// A level's gel: each scenario sky's cloud texture and `skies[0]`'s
-/// cloud scale, speed and direction (degrees).
-#[derive(Clone, Default)]
+/// The clouds of the scenario's skies at one time.
+#[derive(Debug, Clone)]
 pub struct ReachGel {
-    pub textures: Vec<Option<MaterialTexture>>,
+    /// The cloud picture by sky. A sky light's own is that of
+    /// `gel_sky(id, count)`; `None` is white.
+    pub images: Arc<[Option<MaterialTexture>]>,
+    /// World units a picture covers, the first sky's for every sky.
     pub scale: f32,
     pub speed: f32,
+    /// Degrees.
     pub direction: f32,
-}
-
-impl std::fmt::Debug for ReachGel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReachGel")
-            .field("textures", &self.textures.iter().map(Option::is_some).collect::<Vec<_>>())
-            .field("scale", &self.scale)
-            .field("speed", &self.speed)
-            .field("direction", &self.direction)
-            .finish()
-    }
+    /// Seconds of the view, wrapped after four hours.
+    pub time: f32,
+    /// The decorators' `v_cloud_motion`: `(0, 1 / s, cos a * time * speed / s,
+    /// sin a * time * speed / s)` with `s = max(scale, 1)` and `a` the
+    /// direction in radians. All 0 while the first sky has no picture: the game
+    /// then leaves the row alone (`0x140B1D450`, `0x140BD28B0`).
+    pub motion: [f32; 4],
 }
 
 impl ReachGel {
-    /// The gel texture a light of sky `sky` binds, if that sky has one.
-    pub fn texture(&self, sky: u8) -> Option<&MaterialTexture> {
-        self.textures.get(usize::from(sky)).and_then(Option::as_ref)
+    /// The clouds of the load's level at time 0; `None` without a level or
+    /// without a sky in its scenario.
+    pub fn load(cx: &LoadCx<'_>) -> Result<Option<Self>, LoadError> {
+        let Some(level) = cx.level else { return Ok(None) };
+        let skies = &level.scenario.skies;
+        if skies.is_empty() {
+            return Ok(None);
+        }
+        let textures = cx.materials()?.textures;
+        let images = skies
+            .iter()
+            .map(|sky| {
+                let texture = sky.cloud.as_ref()?.texture.as_ref().filter(|texture| !texture.is_none())?;
+                Some(textures.bitmap(cx.tags, Some(texture), DefaultImage::White, TextureKind::D2, SamplerState::wrap()))
+            })
+            .collect();
+        let first = skies.first().and_then(|sky| sky.cloud.as_ref());
+        let [scale, speed, direction] = first.map_or([1.0, 0.0, 0.0], |cloud| [cloud.scale, cloud.speed, cloud.direction]);
+        Ok(Some(Self { images, scale, speed, direction, time: 0.0, motion: [0.0; 4] }.at(0.0)))
+    }
+
+    /// The same clouds at `seconds` of the view's clock.
+    pub fn at(&self, seconds: f64) -> Self {
+        let time = game_time_input(TimeWrap::Seconds7200, seconds);
+        let motion = if self.image(0).is_some() { cloud_motion(self.scale, self.speed, self.direction, time) } else { [0.0; 4] };
+        Self { time, motion, ..self.clone() }
+    }
+
+    pub fn image(&self, sky: u8) -> Option<&MaterialTexture> {
+        self.images.get(usize::from(sky)).and_then(Option::as_ref)
+    }
+
+    /// `p_analytical_gel_xform` for a light toward `toward`.
+    pub fn rows(&self, toward: [f32; 3]) -> [[f32; 4]; 3] {
+        gel_xform(self.scale, self.speed, self.direction, toward, self.time)
     }
 }
 
-/// The level's gel from its scenario's `skies`: each sky's `cloud texture`
-/// (image 0, wrapped, trilinear), `skies[0]`'s scale, speed, direction
-/// (scale 1, speed 0, direction 0 without skies).
-pub fn reach_gel_load(host: &crate::host::Host, source: &blam_tags::tag_file_backends::TagSource, scenario: &blam_tags::TagFile, warnings: &mut Vec<String>) -> Arc<ReachGel> {
-    use blam_sim::bitmaps::bitmap_images::read_gen3_bitmap;
-    use blam_tags::bitmap::SamplerKind;
-    let root = scenario.root();
-    let mut out = ReachGel { scale: 1.0, ..ReachGel::default() };
-    let Some(skies) = root.field("skies").and_then(|f| f.as_block()) else { return Arc::new(out) };
-    let reader = crate::host::loader(host, source);
-    for (k, sky) in skies.iter().enumerate() {
-        if k == 0 {
-            out.scale = sky.read_real("cloud scale").unwrap_or(0.0);
-            out.speed = sky.read_real("cloud speed").unwrap_or(0.0);
-            out.direction = sky.read_real("cloud direction").unwrap_or(0.0);
-        }
-        let texture = sky.read_tag_ref_with_group("cloud texture").map(|(_, path)| path).filter(|p| !p.is_empty()).and_then(|path| {
-            let path = path.strip_suffix(".bitmap").unwrap_or(&path).to_owned();
-            match read_gen3_bitmap(&reader, &path, 0, SamplerKind::Texture2D) {
-                Some((image, _, _)) => Some(crate::render_methods::render_method_submit_halo2::image_texture(
-                    &image,
-                    blam_shade::interface::TextureKind::D2,
-                    crate::rasterizer::rasterizer_sampler_state_cache::SamplerState::wrap(),
-                )),
-                None => {
-                    warnings.push(format!("sky {k}: cloud texture {path} did not decode"));
-                    None
-                }
-            }
-        });
-        out.textures.push(texture);
-    }
-    Arc::new(out)
+/// `v_cloud_motion` (`0x140BD2800`). The game never writes x, and no shader
+/// reads it.
+fn cloud_motion(scale: f32, speed: f32, direction: f32, time: f32) -> [f32; 4] {
+    let per_unit = 1.0 / scale.max(1.0);
+    let (sin, cos) = direction.to_radians().sin_cos();
+    let way = time * speed * per_unit;
+    [0.0, per_unit, cos * way, sin * way]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// With the Reach kit: m50's sky names a cloud texture, which decodes
-    /// (the gel its sky lights bind); forge_halo's names none, so its
-    /// draws keep the white default (the control).
-    #[test]
-    fn m50_has_a_cloud_gel_and_forge_halo_none() {
-        use blam_tags::game::GameId;
-        let tags = blam_tags::test_kits::game_kit_tags(GameId::HaloReach).unwrap_or_default();
-        let definitions = blam_tags::test_kits::definitions_root();
-        let source = blam_tags::tag_file_backends::TagSource::LooseFolder { root: tags.clone(), game: Some(GameId::HaloReach), definitions_root: definitions.clone() };
-        let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, &definitions);
-        let load = |scenario: &str| -> Option<Arc<ReachGel>> {
-            let file = tags.join(format!("{}.scenario", scenario.replace('\\', "/")));
-            if !file.exists() {
-                blam_tags::test_kits::skip_missing("BLAM_TEST_HREK", &file);
-                return None;
-            }
-            let tag = provider.read_tag("scenario", scenario).expect(scenario);
-            let mut warnings = Vec::new();
-            let gel = reach_gel_load(&crate::host::test_host(), &source, &tag, &mut warnings);
-            println!("{scenario}: {gel:?} {warnings:?}");
-            assert!(warnings.is_empty(), "{scenario}: {warnings:?}");
-            Some(gel)
-        };
-        let Some(m50) = load("levels\\solo\\m50\\m50") else { return };
-        assert!(m50.textures.iter().any(Option::is_some), "m50's sky has a cloud texture");
-        let Some(forge) = load("levels\\multi\\forge_halo\\forge_halo") else { return };
-        assert!(forge.textures.iter().all(Option::is_none), "control: forge_halo's skies name no cloud texture");
+    fn gel(images: Vec<Option<MaterialTexture>>) -> ReachGel {
+        ReachGel { images: images.into(), scale: 40.0, speed: 2.0, direction: 90.0, time: 0.0, motion: [0.0; 4] }
     }
 
-    /// With the Reach kit: the object imposters bind the cloud texture
-    /// `render_object_imposters_begin` binds (`sub_18025AC70`, M
-    /// haloreach.dll): m50's `skies[0]` `cloud texture`, read from the
-    /// tag; forge_halo, whose sky names none, the white default (the
-    /// control). The DX11 passes do not sample it (the translated
-    /// interfaces declare no `k_ps_texture_cloud`).
+    /// The decorators' row and the materials' transform drift alike: the same
+    /// scale, and the same way at the same time.
     #[test]
-    fn the_object_imposters_bind_the_first_skys_cloud_texture() {
-        use blam_tags::game::GameId;
-        use crate::render::render_objects_reach::imposters::ReachObjectImposters;
-        let tags = blam_tags::test_kits::game_kit_tags(GameId::HaloReach).unwrap_or_default();
-        let definitions = blam_tags::test_kits::definitions_root();
-        let source = blam_tags::tag_file_backends::TagSource::LooseFolder { root: tags.clone(), game: Some(GameId::HaloReach), definitions_root: definitions.clone() };
-        let provider = blam_sim::tag_files::BackendTags::kit_folder(GameId::HaloReach, &tags, &definitions);
-        let file = tags.join("levels/solo/m50/m50.scenario");
-        if !file.exists() {
-            blam_tags::test_kits::skip_missing("BLAM_TEST_HREK", &file);
-            return;
-        }
-        for (scenario, named) in [("levels\\solo\\m50\\m50", true), ("levels\\multi\\forge_halo\\forge_halo", false)] {
-            let tag = provider.read_tag("scenario", scenario).expect(scenario);
-            let first = tag.root().field("skies").and_then(|f| f.as_block()).and_then(|skies| skies.element(0)).and_then(|sky| sky.read_tag_ref_with_group("cloud texture")).map(|(_, path)| path).filter(|path| !path.is_empty());
-            println!("{scenario}: skies[0] cloud texture {first:?}");
-            assert_eq!(first.is_some(), named, "{scenario}: its first sky's cloud texture");
-            let mut warnings = Vec::new();
-            let gel = reach_gel_load(&crate::host::test_host(), &source, &tag, &mut warnings);
-            let imposters = ReachObjectImposters::default();
-            assert!(imposters.cloud_texture().is_none(), "white before the level's gel is set");
-            imposters.set_gel(&gel);
-            let bound = imposters.cloud_texture().map(|t| t.key);
-            assert_eq!(bound.is_some(), named, "{scenario}: the tag's texture, or the white default");
-            // The texture bound is the level gel's decode of that sky's
-            // `cloud texture` (`reach_gel_load`, `skies[k]` in order).
-            assert_eq!(bound, gel.texture(0).map(|t| t.key.clone()), "{scenario}: skies[0]'s cloud texture is bound");
-        }
+    fn decorators_and_materials_drift_alike() {
+        let time = 30.0;
+        let motion = cloud_motion(40.0, 2.0, 90.0, time);
+        let rows = gel_xform(40.0, 2.0, 90.0, [0.0, 0.0, 1.0], time);
+        assert_eq!(motion[1], rows[0][0]);
+        assert!((motion[2] - rows[0][3]).abs() < 1e-5 && (motion[3] - rows[1][3]).abs() < 1e-5, "{motion:?} {rows:?}");
+        assert!((motion[3] - 1.5).abs() < 1e-5, "60 units along y of 40 a picture: {motion:?}");
+    }
+
+    /// Without a picture on the first sky the row stays 0, and the clock starts
+    /// again after four hours.
+    #[test]
+    fn the_first_sky_without_clouds_moves_nothing() {
+        let no_clouds = gel(vec![None]);
+        let later = no_clouds.at(14_405.0);
+        assert_eq!(later.motion, [0.0; 4]);
+        assert_eq!(later.time, 5.0);
+        assert_eq!(no_clouds.at(7205.0).time, -7195.0);
+        assert!(later.image(0).is_none() && later.image(9).is_none());
     }
 }

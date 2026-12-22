@@ -1,22 +1,54 @@
-//! Ares `render/views/`: the view (`c_view`) and its draws, the views a frame renders (the player's view of a level,
-//! its ODST and Reach variants, an object's view), the object viewer, and the present gate.
+//! Ares `render/views/`: the view (`c_view`), what one view of each game works
+//! out, the five game frames with their loaders, the plain look, and the
+//! present gate.
+//!
+//! A level and a lone object of one game have the same frame and the same
+//! loader. [`game_load`] is the one place that turns a game into its loader.
 
-pub mod object_view;
-pub mod object_view_halo1;
-pub mod object_view_halo2;
-pub mod object_view_halo4;
-pub mod object_view_reach;
-pub mod render_object_view;
-pub mod render_object_view_draws;
+use blam_tags::game::GameId;
+
+use crate::main::preview_load::GameLoad;
+
+pub mod game_views;
+pub mod render_plain_frame;
 pub mod render_player_view;
 pub mod render_player_view_halo1;
+pub mod render_player_view_halo1_load;
 pub mod render_player_view_halo2;
-mod render_player_view_halo2_preload;
+pub mod render_player_view_halo2_load;
 pub mod render_player_view_halo4;
+pub mod render_player_view_halo4_load;
+pub mod render_player_view_load;
 pub mod render_player_view_odst;
-mod render_player_view_preload;
 pub mod render_player_view_reach;
+pub mod render_player_view_reach_load;
 pub mod render_view;
+pub mod render_view_frame;
 pub mod render_view_present;
-#[cfg(test)]
-mod riverworld_cannon_tests;
+
+/// How a preview is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Look {
+    /// As the game draws it.
+    Game,
+    /// Without the game's shaders.
+    Plain,
+}
+
+/// The loader of a game's worlds. `game` `None`: a tag of no known game. That,
+/// Campaign Evolved and Halo 5 have no frame of their own and get the plain
+/// one, whatever `look` says.
+pub fn game_load(game: Option<GameId>, look: Look) -> &'static dyn GameLoad {
+    let plain = &render_plain_frame::PLAIN_LOAD;
+    let Some(game) = game else { return plain };
+    match (look, game) {
+        (Look::Plain, _) | (Look::Game, GameId::CampaignEvolved | GameId::Halo5) => plain,
+        (Look::Game, GameId::HaloCe) => &render_player_view_halo1_load::HALO1_LOAD,
+        (Look::Game, GameId::Halo2) => &render_player_view_halo2_load::HALO2_LOAD,
+        (Look::Game, GameId::Halo3) => &render_player_view_load::HALO3_LOAD,
+        (Look::Game, GameId::Halo3Odst) => &render_player_view_odst::ODST_LOAD,
+        (Look::Game, GameId::HaloReach) => &render_player_view_reach_load::REACH_LOAD,
+        (Look::Game, GameId::Halo4) => &render_player_view_halo4_load::HALO4_LOAD,
+        (Look::Game, GameId::Halo2Amp) => &render_player_view_halo4_load::H2A_LOAD,
+    }
+}

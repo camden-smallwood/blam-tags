@@ -1,57 +1,61 @@
-//! Halo 3's leaf systems: a few leaves let go near a point, fall, flutter and
-//! tumble on the wind that moves cloth. Nothing here touches a level.
+//! Halo 3's and ODST's leaf systems (the widget `leaf_system`): a few leaves
+//! let go near a marker of an object, fall, flutter and tumble on the wind that
+//! moves cloth. `leaf_system_update` (Sapien 0x1409DF910, 0x1409DE6E0) runs
+//! once per rendered frame, `leaf_system_render_opaque` (0x1409DEFA0) draws
+//! them lit by their object's light sample (0x140814A70).
+//!
+//! [`LeavesDefinition`] is the tag, [`LeavesWorld`] every system that runs, in
+//! a level and in the preview of one object alike.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use blam_tags::TagFile;
-use blam_tags::bitmap::BitmapDefinition;
-
-use crate::objects::cloth::SharedWind;
-use crate::objects::cloth::away_from_pole;
-use crate::objects::cloth::turned_about;
-use crate::tag_files::tag_fields::elements;
-use crate::tag_files::tag_fields::object_block;
-use crate::effects::effects::marker_name;
-use crate::render::render_exposure::H3_RENDER_EXPOSURE as FIXED_EXPOSURE;
+use blam_tags::bitmap::BitmapHeader;
+use blam_tags::math::real_math::{BoundingSphere, cross, dot, rotate_about, unit_or_unchanged};
 use blam_tags::render_method::AlphaBlendMode;
-use crate::effects::particles::ParticleCorner;
-use crate::effects::particles::SpriteShader;
-use crate::models::render_model_markers::RenderModelPreviewMarker;
-use crate::game::game_clock::SimClock;
-use crate::game::game_clock::frame_steps;
-use crate::tag_files::tag_loader::TagLoader;
-use blam_tags::math::real_math::cross;
-use blam_tags::math::real_math::dot;
-use blam_tags::math::real_math::unit_or_unchanged;
-use crate::math::random_math::high16_over_65536;
-use crate::math::random_math::lcg_step;
-use blam_tags::bitmap::SamplerKind;
+
+use crate::effects::effect_world::{PartKey, RunningPart, WorldStep};
+use crate::effects::particles::shader::{ParticleCorner, SpriteShader};
+use crate::effects::surroundings::{Surroundings, WindUse};
+use crate::game::game_clock::{SimClock, StepPolicy};
+use crate::game::game_rules::MCC_TICK_RATE;
+use crate::math::random_math::Random;
+use crate::objects::object_attachments::Carried;
+use crate::objects::object_placement::ObjectIndex;
+use crate::objects::object_states::{ObjectLight, ObjectStates};
+use crate::render_methods::render_method_forms::BitmapUse;
+use crate::tag_files::runtime_tag::{BuildContext, RuntimeTag};
+use crate::tag_files::{TagLoadError, Tags};
 
 /// `k_maximum_leaves_per_system`.
-pub const MOST_LEAVES: usize = 64;
-/// `game_tick_rate()`, MCC's 60 for Halo 3 and ODST.
-pub const TICK_RATE: f32 = crate::game::game_rules::MCC_TICK_RATE;
+const MOST_LEAVES: usize = 64;
+/// `game_tick_rate()`.
+const TICK_RATE: f32 = MCC_TICK_RATE;
 /// `game_tick_length()`, the most of a frame `leaf_system_update` steps by.
-pub const TICK: f32 = 1.0 / TICK_RATE;
+const TICK: f32 = 1.0 / TICK_RATE;
+/// The least of a frame it steps by.
+const SHORTEST_STEP: f32 = 0.0001;
 /// `leaf_system_update_physics`' constants.
-pub const MOST_WIND: f32 = 0.0087;
-pub const WIND_EXCLUSION: f32 = 150.0 * std::f32::consts::PI / 180.0;
-pub const WIND_FRICTION: f32 = 5.0;
-pub const PENDULUM_SLOWDOWN: f32 = 0.2;
+const MOST_WIND: f32 = 0.0087;
+const WIND_EXCLUSION: f32 = 150.0 * std::f32::consts::PI / 180.0;
+const WIND_FRICTION: f32 = 5.0;
+const PENDULUM_SLOWDOWN: f32 = 0.2;
 /// `k_real_epsilon`, and `_valid_real_epsilon` for a turn worth making.
-pub const EPSILON: f32 = 0.0001;
-pub const SMALLEST_TURN: f32 = 0.001;
-pub const TURNS_PER_SECOND: f32 = 0.003;
+const EPSILON: f32 = 0.0001;
+const SMALLEST_TURN: f32 = 0.001;
+const TURNS_PER_SECOND: f32 = 0.003;
 /// `C0_constant_scale`: from a light probe's first term to a color.
-pub const PROBE_CONSTANT: f32 = 0.282_095;
+const PROBE_CONSTANT: f32 = 0.282_095;
 /// `leaf_system_render_opaque`'s `width_to_depth_multiplier`.
-pub const DEPTH_OF_WIDTH: f32 = 0.15;
+const DEPTH_OF_WIDTH: f32 = 0.15;
+/// The size of a leaf whose type gives no `geometry scale`.
+const SMALL_LEAF: f32 = 0.02;
 /// How long a new system runs before it shows, at most: leaves come slowly.
-pub const MOST_SETTLE: f32 = 60.0;
+const MOST_SETTLE: f32 = 60.0;
 
-pub const STOPS: [f32; 4] = [-1.0, -0.34, 0.32, 1.0];
+const STOPS: [f32; 4] = [-1.0, -0.34, 0.32, 1.0];
 /// `k_verts`: a rough disc in y and z.
-pub const VERTICES: [[f32; 2]; 12] = [
+const VERTICES: [[f32; 2]; 12] = [
     [STOPS[1], STOPS[0]],
     [STOPS[2], STOPS[0]],
     [STOPS[0], STOPS[1]],
@@ -66,7 +70,7 @@ pub const VERTICES: [[f32; 2]; 12] = [
     [STOPS[2], STOPS[3]],
 ];
 /// `k_indices`.
-pub const TRIANGLES: [[usize; 3]; 14] = [
+const TRIANGLES: [[usize; 3]; 14] = [
     [0, 2, 3],
     [3, 1, 0],
     [3, 4, 1],
@@ -83,9 +87,26 @@ pub const TRIANGLES: [[usize; 3]; 14] = [
     [11, 9, 8],
 ];
 
+fn turned_about(vector: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
+    let (sin, cos) = angle.sin_cos();
+    rotate_about(vector, axis, sin, cos)
+}
+
+/// `real_vector3d_exclude_from_pole_by_angle` in `leaf_system_update_physics`.
+fn leaf_wind_direction(force: [f32; 3]) -> [f32; 3] {
+    let toward = unit_or_unchanged(force);
+    let angle = toward[2].clamp(-1.0, 1.0).acos();
+    if angle >= WIND_EXCLUSION {
+        return force;
+    }
+    let axis = unit_or_unchanged(cross([0.0, 0.0, 1.0], toward));
+    let strength = dot(force, force).sqrt();
+    unit_or_unchanged(turned_about(toward, axis, WIND_EXCLUSION - angle)).map(|component| component * strength)
+}
+
 /// `matrix3x3_to_quaternion`, normalized, as `c_short_quaternion` stores it.
 /// A leaf's orientation lives only here between ticks, always a true rotation.
-pub fn packed(axes: [[f32; 3]; 3]) -> [i16; 4] {
+fn packed(axes: [[f32; 3]; 3]) -> [i16; 4] {
     let m: [f32; 9] = std::array::from_fn(|at| axes[at / 3][at % 3]);
     let trace = m[0] + m[4] + m[8];
     let mut q = [0.0; 4];
@@ -114,13 +135,13 @@ pub fn packed(axes: [[f32; 3]; 3]) -> [i16; 4] {
     words_of(q)
 }
 
-pub fn words_of(q: [f32; 4]) -> [i16; 4] {
+fn words_of(q: [f32; 4]) -> [i16; 4] {
     let length = q.iter().map(|part| part * part).sum::<f32>().sqrt();
     q.map(|part| (part / length * 32767.0) as i16)
 }
 
 /// `c_short_quaternion::get_real_matrix4x3`: `quaternion_to_matrix3x3`'s axes.
-pub fn unpacked(words: [i16; 4]) -> [[f32; 3]; 3] {
+fn unpacked(words: [i16; 4]) -> [[f32; 3]; 3] {
     let [x, y, z, w] = words.map(|word| f32::from(word) / 32767.0);
     let length = x * x + y * y + z * z + w * w;
     let scale = if length <= EPSILON { 0.0 } else { 2.0 / length };
@@ -144,7 +165,7 @@ pub fn unpacked(words: [i16; 4]) -> [[f32; 3]; 3] {
 }
 
 /// `normals_interpolate`.
-pub fn normals_between(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+fn normals_between(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     let angle = dot(a, b).clamp(-1.0, 1.0).acos();
     let (from, axis, by) = if t <= 0.5 {
         (a, cross(a, b), angle * t)
@@ -161,7 +182,7 @@ pub fn normals_between(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 
 /// `matrix4x3_multiply(orientation, rotation)`, for a rotation about a world
 /// axis: its turn is taken in the orientation's own terms, as the game's is.
-pub fn multiplied(axes: [[f32; 3]; 3], axis: [f32; 3], angle: f32) -> [[f32; 3]; 3] {
+fn multiplied(axes: [[f32; 3]; 3], axis: [f32; 3], angle: f32) -> [[f32; 3]; 3] {
     const BASIS: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     BASIS.map(|column| {
         let turned = turned_about(column, axis, angle);
@@ -169,6 +190,7 @@ pub fn multiplied(axes: [[f32; 3]; 3], axis: [f32; 3], angle: f32) -> [[f32; 3];
     })
 }
 
+/// One of a system's `leaf types`.
 #[derive(Debug, Clone)]
 pub struct LeafType {
     pub frequency: f32,
@@ -182,246 +204,185 @@ pub struct LeafType {
     pub tumble: f32,
     pub rotation: f32,
     pub starting_velocity: f32,
+    /// `air friction XY and Z`.
     pub friction: [f32; 2],
     /// `left`, `right`, `top` and `bottom` of its sprite.
     pub bounds: [f32; 4],
-    /// Which of the system's `looks` its sprite's image is.
+    /// Which of [`LeavesDefinition::looks`] its sprite is cut from.
     pub image: usize,
 }
 
-/// A `leaf_system`, at its object.
+/// A `leaf_system` tag.
 #[derive(Debug)]
-pub struct H3LeavesAt {
-    pub origin: [f32; 3],
+pub struct LeavesDefinition {
+    /// Seconds between two leaves, at least and at most.
     pub emission_rate: [f32; 2],
     pub lifetime: f32,
+    /// `wind min/max`; both 0 bound nothing.
     pub wind_range: [f32; 2],
     pub wind_scale: f32,
     pub time_scale: f32,
+    /// `emissions sphere radius`.
     pub sphere: f32,
+    /// `movement cylinder radius`: a box, in fact, as far to every side.
     pub cylinder: f32,
     pub types: Vec<LeafType>,
     /// One look per distinct image the types' sprites are cut from:
-    /// `leaf_system_render_opaque` (halo3.dll 0x180893500; Ares
-    /// `objects/widgets/leaf_system.cpp` 446-497) rebinds sampler 0 to the
-    /// leaf type's own sprite image whenever the type changes. `None` where
-    /// that image is missing from the plate.
+    /// `leaf_system_render_opaque` rebinds sampler 0 to the leaf type's own
+    /// sprite image whenever the type changes (Ares
+    /// `objects/widgets/leaf_system.cpp` 446-497). `None` where the plate has no
+    /// such image: its leaves draw nothing.
     pub looks: Vec<Option<Arc<SpriteShader>>>,
 }
 
-impl H3LeavesAt {
-    pub fn looks(&self) -> &[Option<Arc<SpriteShader>>] {
-        &self.looks
-    }
+impl RuntimeTag for LeavesDefinition {
+    type Params = ();
+    /// Above the bitmap header it asks for and below what hangs it on objects.
+    const LAYER: u8 = 34;
 
-    pub fn origin(&self) -> [f32; 3] {
-        self.origin
-    }
-
-    /// `c_word_quantized_position::set_real_point3d`, in `movement_bounding_box`.
-    pub fn word_position(&self, place: [f32; 3]) -> [u16; 3] {
-        let span = self.cylinder * 2.0;
-        std::array::from_fn(|axis| {
-            let low = self.origin[axis] - self.cylinder;
-            if span > 0.0 {
-                (((place[axis] - low) / span).clamp(0.0, 1.0) * 65535.0) as u16
-            } else {
-                0
+    fn build(cx: &BuildContext<'_>, _: &()) -> Result<Self, TagLoadError> {
+        let tag = cx.own()?;
+        let root = tag.root();
+        let plate = root.reference("bitmap sprite plate");
+        let (key, header) = match plate {
+            Some(plate) => (Some(Tags::key(cx, plate)?), Some(cx.runtime::<BitmapHeader>(plate, &())?)),
+            None => (None, None),
+        };
+        // `bitmap sprite index` counts in the plate's first sequence.
+        let sprites = header.as_deref().and_then(|header| header.sequences.first()).map_or(&[][..], |sequence| &sequence.sprites[..]);
+        // The distinct images the types' sprites are on, in first-use order.
+        let mut images: Vec<u16> = Vec::new();
+        let types = root.elements("leaf types").into_iter().map(|leaf| {
+            // An index outside the sequence draws the first image whole.
+            let sprite = usize::try_from(leaf.int("bitmap sprite index")).ok().and_then(|index| sprites.get(index));
+            let (number, bounds) = sprite.map_or((0, [0.0, 1.0, 0.0, 1.0]), |sprite| (sprite.bitmap_index.max(0) as u16, sprite.rect()));
+            let image = images.iter().position(|&known| known == number).unwrap_or_else(|| {
+                images.push(number);
+                images.len() - 1
+            });
+            LeafType {
+                frequency: leaf.real("frequency"),
+                mass: leaf.real("mass"),
+                scale: leaf.bounds("geometry scale"),
+                flitteriness: leaf.real("flitteriness"),
+                swing: leaf.real("flitteriness swing arm length"),
+                flutter_scale: leaf.real("flitteriness scale"),
+                flutter_speed: leaf.real("flitteriness speed"),
+                flutter_phase: leaf.real("flitteriness leaves phase"),
+                tumble: leaf.real("tumble scale"),
+                rotation: leaf.real("rotation scale"),
+                starting_velocity: leaf.real("starting velocity"),
+                friction: leaf.bounds("air friction XY and Z"),
+                bounds,
+                image,
             }
+        });
+        let types: Vec<LeafType> = types.collect();
+        let looks = images.iter().map(|&number| {
+            let there = header.as_deref().is_some_and(|header| usize::from(number) < header.images.len());
+            let plate = key.as_ref().filter(|_| there)?;
+            let mut look = SpriteShader::alpha_tested(AlphaBlendMode::AlphaBlend, BitmapUse::Tag(plate.clone()));
+            for map in look.maps.iter_mut().flatten() {
+                map.image = u32::from(number);
+            }
+            Some(Arc::new(look))
+        });
+        Ok(Self {
+            emission_rate: root.bounds("emission rate"),
+            lifetime: root.real("lifetime"),
+            wind_range: root.bounds("wind min/max"),
+            wind_scale: root.real("wind scale"),
+            time_scale: root.real("time scale"),
+            sphere: root.real("emissions sphere radius"),
+            cylinder: root.real("movement cylinder radius"),
+            types,
+            looks: looks.collect(),
+        })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.types.capacity() * size_of::<LeafType>()
+            + self.looks.capacity() * size_of::<Option<Arc<SpriteShader>>>()
+            + self.looks.iter().flatten().count() * size_of::<SpriteShader>()
+    }
+}
+
+impl LeavesDefinition {
+    /// How far a corner of the largest leaf is from its place, at most.
+    fn largest_leaf(&self) -> f32 {
+        let (y, z) = (STOPS[3], STOPS[1]);
+        let corner = (y * y + z * z + DEPTH_OF_WIDTH * DEPTH_OF_WIDTH).sqrt();
+        self.types.iter().map(|leaf| leaf.scale[0].max(leaf.scale[1])).fold(SMALL_LEAF, f32::max) * corner
+    }
+}
+
+/// `movement_bounding_box`: the box the leaves of a system stay in, which goes
+/// where their marker goes. A leaf's place is three words of it.
+#[derive(Debug, Clone, Copy)]
+struct LeafBox {
+    middle: [f32; 3],
+    half: f32,
+}
+
+impl LeafBox {
+    /// `c_word_quantized_position::set_real_point3d`.
+    fn word_position(&self, place: [f32; 3]) -> [u16; 3] {
+        let span = self.half * 2.0;
+        std::array::from_fn(|axis| {
+            let low = self.middle[axis] - self.half;
+            if span > 0.0 { (((place[axis] - low) / span).clamp(0.0, 1.0) * 65535.0) as u16 } else { 0 }
         })
     }
 
     /// `c_word_quantized_position::get_real_point3d`.
-    pub fn place_of(&self, words: [u16; 3]) -> [f32; 3] {
-        let span = self.cylinder * 2.0;
+    fn place_of(&self, words: [u16; 3]) -> [f32; 3] {
+        let span = self.half * 2.0;
         std::array::from_fn(|axis| {
-            let low = self.origin[axis] - self.cylinder;
-            if span > 0.0 {
-                f32::from(words[axis]) / 65535.0 * span + low
-            } else {
-                low
-            }
+            let low = self.middle[axis] - self.half;
+            if span > 0.0 { f32::from(words[axis]) / 65535.0 * span + low } else { low }
         })
     }
-
-    /// Opposite corners around where leaves let go.
-    pub fn emission_corners(&self) -> [[f32; 3]; 2] {
-        let corner = |side: f32| std::array::from_fn(|axis| self.origin[axis] + side * self.sphere);
-        [corner(-1.0), corner(1.0)]
-    }
 }
 
-/// A leaf plate's sprites, its first sequence's: each one's image and its
-/// left, right, top and bottom.
-pub fn leaf_plate_sprites(bitmap: &TagFile) -> Vec<(i16, [f32; 4])> {
-    BitmapDefinition::from_tag(bitmap)
-        .sequences
-        .first()
-        .map_or(Vec::new(), |sequence| {
-            sequence
-                .sprites
-                .iter()
-                .map(|sprite| (sprite.bitmap_index, sprite.rect()))
-                .collect()
-        })
+#[derive(Debug, Clone, Copy)]
+struct Leaf {
+    /// Words of the [`LeafBox`].
+    position: [u16; 3],
+    orientation: [i16; 4],
+    /// Index in [`LeavesDefinition::types`].
+    kind: usize,
+    normal: [f32; 3],
+    pendulum: [f32; 3],
+    velocity: [f32; 3],
+    age: f32,
+    rotation: u16,
 }
 
-/// What an object's `leaf_system`s come to: at their marker, or the middle of
-/// the object as `object_get_bounding_sphere` has it.
-pub fn read_h3_leaves(
-    reader: &TagLoader,
-    object: &TagFile,
-    markers: &[RenderModelPreviewMarker],
-    middle: [f32; 3],
-) -> Vec<H3LeavesAt> {
-    let group = u32::from_be_bytes(*b"lswd");
-    let widgets =
-        object_block(object, "widgets").map_or(Vec::new(), |holder| elements(holder, "widgets"));
-    let mut systems = Vec::new();
-    for widget in widgets {
-        let Some((found, path)) = widget.read_tag_ref_with_group("type") else {
-            continue;
-        };
-        if found != group || path.is_empty() {
-            continue;
-        }
-        let Ok(tag) = reader.load(&path, "leaf_system", *b"lswd") else {
-            continue;
-        };
-        let root = tag.root();
-        let Some(plate) = root
-            .read_tag_ref_path("bitmap sprite plate")
-            .filter(|path| !path.is_empty())
-        else {
-            continue;
-        };
-        let bitmap = reader.load(&plate, "bitmap", *b"bitm").ok();
-        let sprites = bitmap.as_deref().map_or(Vec::new(), leaf_plate_sprites);
-        // The distinct images the types' sprites sit on, in first-use order.
-        let mut images: Vec<i16> = Vec::new();
-        let types: Vec<LeafType> = elements(root, "leaf types")
-            .iter()
-            .map(|leaf| {
-                let real = |name: &str| leaf.read_real(name).unwrap_or(0.0);
-                // A sprite index outside the first sequence draws image 0
-                // whole, as the game's does.
-                let sprite = leaf
-                    .read_int_any("bitmap sprite index")
-                    .and_then(|index| usize::try_from(index).ok())
-                    .and_then(|index| sprites.get(index));
-                let (bitmap_index, bounds) = sprite
-                    .map_or((0, [0.0, 1.0, 0.0, 1.0]), |(index, bounds)| {
-                        ((*index).max(0), *bounds)
-                    });
-                let image = images
-                    .iter()
-                    .position(|&known| known == bitmap_index)
-                    .unwrap_or_else(|| {
-                        images.push(bitmap_index);
-                        images.len() - 1
-                    });
-                let scale = leaf.read_real_bounds("geometry scale");
-                let friction = match leaf
-                    .field("air friction XY and Z")
-                    .and_then(|field| field.value())
-                {
-                    Some(blam_tags::TagFieldData::FractionBounds(bounds)) => {
-                        [bounds.lower, bounds.upper]
-                    }
-                    _ => [0.0; 2],
-                };
-                LeafType {
-                    frequency: real("frequency"),
-                    mass: real("mass"),
-                    scale: [scale.lower, scale.upper],
-                    flitteriness: real("flitteriness"),
-                    swing: real("flitteriness swing arm length"),
-                    flutter_scale: real("flitteriness scale"),
-                    flutter_speed: real("flitteriness speed"),
-                    flutter_phase: real("flitteriness leaves phase"),
-                    tumble: real("tumble scale"),
-                    rotation: real("rotation scale"),
-                    starting_velocity: real("starting velocity"),
-                    friction,
-                    bounds,
-                    image,
-                }
-            })
-            .collect();
-        // An image past the plate's last is missing (the game clamps the
-        // index to the image count, one past the end), and so is any that
-        // will not load: its types draw nothing.
-        let looks: Vec<Option<Arc<SpriteShader>>> = images
-            .iter()
-            .map(|&index| {
-                reader.read_gen3_bitmap(&plate, index, SamplerKind::Texture2D)
-                    .map(|map| Arc::new(SpriteShader::alpha_tested(AlphaBlendMode::AlphaBlend, map)))
-            })
-            .collect();
-        if looks.iter().all(Option::is_none) {
-            continue;
-        }
-        let name = marker_name(root, "marker attach name");
-        let marker = markers
-            .iter()
-            .find(|marker| !name.is_empty() && marker.name.eq_ignore_ascii_case(&name));
-        let real = |name: &str| root.read_real(name).unwrap_or(0.0);
-        let bounds = |name: &str| {
-            let bounds = root.read_real_bounds(name);
-            [bounds.lower, bounds.upper]
-        };
-        systems.push(H3LeavesAt {
-            origin: marker.map_or(middle, |marker| marker.position),
-            emission_rate: bounds("emission rate"),
-            lifetime: real("lifetime"),
-            wind_range: bounds("wind min/max"),
-            wind_scale: real("wind scale"),
-            time_scale: real("time scale"),
-            sphere: real("emissions sphere radius"),
-            cylinder: real("movement cylinder radius"),
-            types,
-            looks,
-        });
-    }
-    systems
-}
-
+/// The leaves of one system.
 #[derive(Debug, Clone)]
-pub struct Leaf {
-    pub position: [u16; 3],
-    pub orientation: [i16; 4],
-    pub kind: usize,
-    pub normal: [f32; 3],
-    pub pendulum: [f32; 3],
-    pub velocity: [f32; 3],
-    pub age: f32,
-    pub rotation: u16,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct RunningLeaves {
-    pub leaves: Vec<Option<Leaf>>,
-    pub next_emission: f32,
-    pub alive: f32,
-    pub random: u32,
+struct RunningLeaves {
+    leaves: [Option<Leaf>; MOST_LEAVES],
+    /// Seconds to the next leaf.
+    next_emission: f32,
+    alive: f32,
+    random: Random,
 }
 
 impl RunningLeaves {
-    #[allow(clippy::should_implement_trait, reason = "the engine generator's step, not an iterator")]
-    pub fn next(&mut self) -> f32 {
-        self.random = lcg_step(self.random);
-        high16_over_65536(self.random)
+    fn new(random: Random) -> Self {
+        Self { leaves: [None; MOST_LEAVES], next_emission: 0.0, alive: 0.0, random }
     }
 
-    pub fn direction(&mut self) -> [f32; 3] {
-        let z = self.next() * 2.0 - 1.0;
-        let (sin, cos) = (self.next() * std::f32::consts::TAU).sin_cos();
-        let flat = (1.0 - z * z).max(0.0).sqrt();
-        [flat * cos, flat * sin, z]
+    /// One rendered frame of `frame` seconds.
+    fn step(&mut self, system: &LeavesDefinition, at: &LeafBox, wind: [f32; 3], frame: f32) {
+        let dt = frame.clamp(SHORTEST_STEP, TICK);
+        self.emit(system, at, dt);
+        self.update(system, at, wind, dt);
+        self.clean_up(system, dt);
     }
 
     /// `leaf_system_emit`.
-    pub fn emit(&mut self, system: &H3LeavesAt, dt: f32) {
+    fn emit(&mut self, system: &LeavesDefinition, at: &LeafBox, dt: f32) {
         self.next_emission -= dt;
         let total: f32 = system.types.iter().map(|kind| kind.frequency).sum();
         if self.next_emission > 0.0 || total <= 0.0 {
@@ -430,27 +391,27 @@ impl RunningLeaves {
         let Some(slot) = self.leaves.iter().position(Option::is_none) else {
             return;
         };
-        let offset = self.direction();
-        let reach = system.sphere * self.next();
-        let place = std::array::from_fn(|axis| system.origin[axis] + offset[axis] * reach);
-        let normal = self.direction();
+        let offset = self.random.direction();
+        let reach = system.sphere * self.random.unit();
+        let place = std::array::from_fn(|axis| at.middle[axis] + offset[axis] * reach);
+        let normal = self.random.direction();
         let pendulum = unit_or_unchanged(cross(normal, [0.0, 0.0, 1.0]));
-        let mut pick = self.next() * total;
+        let mut pick = self.random.unit() * total;
         let mut kind = 0;
-        for (at, leaf) in system.types.iter().enumerate() {
+        for (index, leaf) in system.types.iter().enumerate() {
             if pick < leaf.frequency {
-                kind = at;
+                kind = index;
                 break;
             }
             pick -= leaf.frequency;
         }
         let leaf_type = &system.types[kind];
-        let mut velocity = self.direction();
+        let mut velocity = self.random.direction();
         velocity[2] -= leaf_type.mass.max(0.0);
         velocity[2] = -velocity[2].abs();
         let velocity = unit_or_unchanged(velocity).map(|axis| axis * leaf_type.starting_velocity);
         self.leaves[slot] = Some(Leaf {
-            position: system.word_position(place),
+            position: at.word_position(place),
             orientation: [0, 0, 0, i16::MAX],
             kind,
             normal,
@@ -460,11 +421,11 @@ impl RunningLeaves {
             rotation: 0,
         });
         let [low, high] = system.emission_rate;
-        self.next_emission = self.next() * (high - low) + low;
+        self.next_emission = self.random.range(low, high);
     }
 
     /// `leaf_system_update_physics`.
-    pub fn update(&mut self, system: &H3LeavesAt, wind: [f32; 3], frame: f32) {
+    fn update(&mut self, system: &LeavesDefinition, at: &LeafBox, wind: [f32; 3], frame: f32) {
         let dt = frame * system.time_scale * frame * TICK_RATE;
         self.alive += dt;
         if dt <= 0.0 {
@@ -481,20 +442,16 @@ impl RunningLeaves {
             strength
         };
         let force = force.map(|axis| axis * dt * strength * 30.0);
-        let force = away_from_pole([0.0, 0.0, 1.0], WIND_EXCLUSION, force);
+        let force = leaf_wind_direction(force);
         let share = (strength / (system.wind_scale * MOST_WIND).max(EPSILON)).clamp(0.0, 1.0);
         let alive = self.alive;
         for (index, slot) in self.leaves.iter_mut().enumerate() {
             let Some(leaf) = slot else {
                 continue;
             };
-            // The kind was the system's when the leaf fell; a system swapped
-            // under it since may have fewer.
-            let Some(kind) = system.types.get(leaf.kind) else {
-                continue;
-            };
+            let kind = &system.types[leaf.kind];
             let mut axes = unpacked(leaf.orientation);
-            let place = system.place_of(leaf.position);
+            let place = at.place_of(leaf.position);
             let facing = unit_or_unchanged(leaf.velocity);
             // `velocity_scale` is still last tick's when the tumble reads it.
             let speed = dot(leaf.velocity, leaf.velocity).sqrt();
@@ -572,12 +529,12 @@ impl RunningLeaves {
             }
             let moved =
                 std::array::from_fn(|axis| place[axis] + leaf.velocity[axis] * dt + drift[axis]);
-            leaf.position = system.word_position(moved);
+            leaf.position = at.word_position(moved);
         }
     }
 
     /// `leaf_system_cleanup`.
-    pub fn clean_up(&mut self, system: &H3LeavesAt, dt: f32) {
+    fn clean_up(&mut self, system: &LeavesDefinition, dt: f32) {
         for slot in &mut self.leaves {
             if let Some(leaf) = slot {
                 leaf.age += dt;
@@ -589,128 +546,183 @@ impl RunningLeaves {
     }
 }
 
-/// What a slot keeps of its leaves from frame to frame.
-#[derive(Debug, Clone, Default)]
-pub struct H3LeafField {
-    pub wind: SharedWind,
-    pub clock: SimClock,
-    /// The game's time, in seconds, that the wind's clock reads.
-    pub seconds: f32,
-    pub running: Vec<RunningLeaves>,
+/// One system on its object.
+struct LeafRun {
+    carried: Carried<LeavesDefinition>,
+    seed: Random,
+    at: LeafBox,
+    /// `None` until the next step makes them, which settles them first.
+    leaves: Option<RunningLeaves>,
 }
 
-impl H3LeafField {
-    pub fn advance(&mut self, systems: &[Arc<H3LeavesAt>], time: f32, load: u64) {
-        if self.clock.needs_reset(time, load) {
-            self.running = (0..systems.len())
-                .map(|at| RunningLeaves {
-                    leaves: vec![None; MOST_LEAVES],
-                    random: at as u32 * 977 + 1,
-                    ..Default::default()
-                })
-                .collect();
-            let settle = systems
-                .iter()
-                .map(|system| system.lifetime)
-                .fold(0.0, f32::max)
-                .min(MOST_SETTLE);
-            self.clock.start(time - settle);
-        }
-        // `widgets_update` runs `leaf_system_update` each frame, by the frame's time.
-        let now = self.clock.resume(time, MOST_SETTLE);
-        for step in frame_steps(now, time) {
-            let dt = step.clamp(0.0001, TICK);
-            self.seconds += step;
-            // `cloth_update_wind`'s clock counts the 30-a-second ticks it was authored at.
-            let wind = self.wind.step(self.seconds * 30.0);
-            for (system, running) in systems.iter().zip(&mut self.running) {
-                running.emit(system, dt);
-                running.update(system, wind, dt);
-                running.clean_up(system, dt);
-            }
-        }
-        self.clock.record(time);
+/// All running leaf systems of a world.
+#[derive(Default)]
+pub struct LeavesWorld {
+    runs: BTreeMap<PartKey, LeafRun>,
+    clock: SimClock,
+    /// The objects as of the last step, while anything runs: what the leaves
+    /// are lit by.
+    states: Option<ObjectStates>,
+}
+
+impl LeavesWorld {
+    /// With the systems the objects carry.
+    pub(crate) fn new(carried: Vec<Carried<LeavesDefinition>>) -> Self {
+        let mut world = Self::default();
+        world.hang(carried);
+        world
     }
 
-    /// `leaf_system_render_opaque`'s triangles for the leaves whose type's
-    /// sprite sits on `look`'s image.
-    pub fn vertices(
-        &self,
-        index: usize,
-        system: &H3LeavesAt,
-        lighting: &[[f32; 4]; 10],
-        look: usize,
-    ) -> Vec<ParticleCorner> {
-        let mut vertices = Vec::new();
-        let Some(running) = self.running.get(index) else {
-            return vertices;
+    /// The systems on `family` end, and those it carries now start.
+    pub(crate) fn replace(&mut self, family: &[ObjectIndex], carried: Vec<Carried<LeavesDefinition>>) {
+        self.runs.retain(|_, run| !family.contains(&run.carried.at.object));
+        self.hang(carried);
+    }
+
+    fn hang(&mut self, carried: Vec<Carried<LeavesDefinition>>) {
+        let mut slots: BTreeMap<ObjectIndex, u32> = BTreeMap::new();
+        for leaves in carried {
+            let object = leaves.at.object;
+            let slot = slots.entry(object).or_default();
+            let key = PartKey { run: object.0, slot: *slot };
+            *slot += 1;
+            // From its object and its number there: an edit of one object
+            // changes no other's leaves.
+            let seed = Random::seeded(&[key.run, key.slot]);
+            let at = LeafBox { middle: [0.0; 3], half: leaves.definition.cylinder };
+            self.runs.insert(key, LeafRun { carried: leaves, seed, at, leaves: None });
+        }
+    }
+
+    pub(crate) fn step(&mut self, cx: &WorldStep<'_>) {
+        let time = cx.moment.time;
+        if !time.is_finite() {
+            return;
+        }
+        if self.clock.last().is_some_and(|last| time < last) {
+            for run in self.runs.values_mut() {
+                run.leaves = None;
+            }
+        }
+        for run in self.runs.values_mut() {
+            let frame = cx.states.marker(&run.carried.at);
+            run.at.middle = [frame[9], frame[10], frame[11]];
+        }
+        let runs = &mut self.runs;
+        self.clock.advance(time, 0, &StepPolicy::PerFrame, 0.0, &mut || {}, &mut |time, dt| {
+            for LeafRun { carried, at, leaves, .. } in runs.values_mut() {
+                if let Some(leaves) = leaves {
+                    let wind = cx.around.wind(at.middle, time, WindUse::default());
+                    leaves.step(&carried.definition, at, wind, dt);
+                }
+            }
+        });
+        self.settle(cx.around, time);
+        self.states = (!self.runs.is_empty()).then(|| cx.states.clone());
+    }
+
+    /// Runs what is new until its first leaves have come down: they come
+    /// slowly, and a view does not open on an empty sky. Use the current
+    /// wind without advancing the level's clock.
+    fn settle(&mut self, around: &dyn Surroundings, time: f64) {
+        for run in self.runs.values_mut().filter(|run| run.leaves.is_none()) {
+            let definition = &run.carried.definition;
+            let seconds = definition.lifetime.min(MOST_SETTLE);
+            let wind = around.wind(run.at.middle, time, WindUse::default());
+            let mut leaves = RunningLeaves::new(run.seed);
+            for _ in 0..(seconds * TICK_RATE) as u32 {
+                leaves.step(definition, &run.at, wind, TICK);
+            }
+            run.leaves = Some(leaves);
+        }
+    }
+
+    /// Whether a view that stands still shows anything of them that changes.
+    pub fn moves(&self) -> bool {
+        self.parts().next().is_some()
+    }
+
+    /// The systems of every object that is shown, by key.
+    pub fn parts(&self) -> impl Iterator<Item = RunningPart<'_, LeavesDefinition>> {
+        self.states.iter().flat_map(move |states| {
+            self.runs.iter().filter_map(move |(key, run)| {
+                let row = states.row(run.carried.at.object);
+                let definition = &run.carried.definition;
+                row.shown.then(|| RunningPart {
+                    key: *key,
+                    definition,
+                    now: states.now(&run.carried),
+                    cluster: row.cluster,
+                    bounds: BoundingSphere { center: run.at.middle, radius: run.at.half * 3f32.sqrt() + definition.largest_leaf() },
+                })
+            })
+        })
+    }
+
+    /// The triangles of part `key`'s leaves whose sprite is on the image of
+    /// `look` (an index in [`LeavesDefinition::looks`]), put after what `out`
+    /// holds. Their color is the object's light as it falls: whoever draws them
+    /// exposes it for the view, as an alpha-blended particle's.
+    pub fn vertices(&self, key: PartKey, look: usize, out: &mut Vec<ParticleCorner>) {
+        let Some((run, states)) = self.runs.get(&key).zip(self.states.as_ref()) else { return };
+        let Some(leaves) = &run.leaves else { return };
+        let light = match &states.row(run.carried.at.object).light {
+            ObjectLight::Halo3(light) => light.constants[0],
+            // Only Halo 3 and ODST have leaves; without a sample they are dark.
+            ObjectLight::None | ObjectLight::Halo1(_) | ObjectLight::Halo2(_) | ObjectLight::Reach(_) | ObjectLight::Halo4(_) => [0.0; 4],
         };
-        let [red, green, blue] =
-            [0, 1, 2].map(|channel| lighting[0][channel] * PROBE_CONSTANT * FIXED_EXPOSURE);
-        for (at, leaf) in running.leaves.iter().enumerate() {
+        leaves.vertices(&run.carried.definition, &run.at, light, look, out);
+    }
+}
+
+impl RunningLeaves {
+    /// `leaf_system_render_opaque`'s triangles; `light`: the first term of the
+    /// light sample.
+    fn vertices(&self, system: &LeavesDefinition, at: &LeafBox, light: [f32; 4], look: usize, out: &mut Vec<ParticleCorner>) {
+        let [red, green, blue] = [0, 1, 2].map(|channel| light[channel] * PROBE_CONSTANT);
+        for (index, leaf) in self.leaves.iter().enumerate() {
             let Some(leaf) = leaf else {
                 continue;
             };
-            // The kind was the system's when the leaf fell; a system swapped
-            // under it since may have fewer.
-            let Some(kind) = system.types.get(leaf.kind) else {
-                continue;
-            };
+            let kind = &system.types[leaf.kind];
             if kind.image != look {
                 continue;
             }
             let axes = unpacked(leaf.orientation);
-            let place = system.place_of(leaf.position);
-            let mut random = (at as u32).wrapping_mul(2_362_187);
-            let mut next = || {
-                random = lcg_step(random);
-                high16_over_65536(random)
-            };
+            let place = at.place_of(leaf.position);
+            // A leaf's shape is its slot's, the same in every frame.
+            let mut random = Random((index as u32).wrapping_mul(2_362_187));
             let [low, high] = kind.scale;
-            let size = if low != 0.0 && high != 0.0 {
-                low + next() * (high - low)
-            } else {
-                0.02
-            };
-            // An array, mapped in order so the random draws come as before.
+            let size = if low != 0.0 && high != 0.0 { random.range(low, high) } else { SMALL_LEAF };
+            // An array, mapped in order: one draw for each corner of the disc.
             let places: [[f32; 3]; VERTICES.len()] = VERTICES.map(|[y, z]| {
-                let depth = (next() * 2.0 - 1.0) * size * DEPTH_OF_WIDTH;
-                std::array::from_fn(|axis| {
-                    place[axis]
-                        + axes[0][axis] * depth
-                        + axes[1][axis] * y * size
-                        + axes[2][axis] * z * size
-                })
+                let depth = random.range(-1.0, 1.0) * size * DEPTH_OF_WIDTH;
+                std::array::from_fn(|axis| place[axis] + axes[0][axis] * depth + axes[1][axis] * y * size + axes[2][axis] * z * size)
             });
             let [left, right, top, bottom] = kind.bounds;
             for corner in TRIANGLES.iter().flatten() {
                 let [y, z] = VERTICES[*corner];
-                let uv = [
-                    (right - left) * (y + 1.0) * 0.5 + left,
-                    (bottom - top) * (z + 1.0) * 0.5 + top,
-                ];
-                vertices.push(ParticleCorner {
+                let uv = [(right - left) * (y + 1.0) * 0.5 + left, (bottom - top) * (z + 1.0) * 0.5 + top];
+                out.push(ParticleCorner {
                     place: places[*corner],
                     sprite: uv,
                     next_sprite: uv,
                     billboard: uv,
                     color: [red, green, blue, 1.0],
                     normal: axes[0],
-                    ..Default::default()
+                    ..ParticleCorner::default()
                 });
             }
         }
-        vertices
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::effects::leaves_halo3::*;
+    use super::*;
 
-    fn system() -> H3LeavesAt {
-        H3LeavesAt {
-            origin: [0.0, 0.0, 10.0],
+    fn system() -> LeavesDefinition {
+        LeavesDefinition {
             emission_rate: [0.1, 0.1],
             lifetime: 4.0,
             wind_range: [0.0, 0.0],
@@ -738,78 +750,67 @@ mod tests {
         }
     }
 
-    /// A fresh field brought to time 0, which replays its pre-roll.
-    fn run(system: &Arc<H3LeavesAt>) -> H3LeafField {
-        let mut field = H3LeafField::default();
-        field.advance(std::slice::from_ref(system), 0.0, 0);
-        field
+    fn box_of(system: &LeavesDefinition) -> LeafBox {
+        LeafBox { middle: [0.0, 0.0, 10.0], half: system.cylinder }
+    }
+
+    fn fresh() -> RunningLeaves {
+        RunningLeaves::new(Random(1))
+    }
+
+    /// The leaves of `system` after as long as it settles.
+    fn run(system: &LeavesDefinition) -> RunningLeaves {
+        let mut running = fresh();
+        for _ in 0..(system.lifetime * TICK_RATE) as u32 {
+            running.step(system, &box_of(system), [0.002, 0.001, 0.001], TICK);
+        }
+        running
     }
 
     #[test]
     fn leaves_let_go_near_their_point_and_fall() {
-        let system = Arc::new(system());
-        let field = run(&system);
-        let leaves: Vec<_> = field.running[0].leaves.iter().flatten().collect();
+        let system = system();
+        let running = run(&system);
+        let leaves: Vec<_> = running.leaves.iter().flatten().collect();
         assert!(!leaves.is_empty());
-        assert!(
-            leaves
-                .iter()
-                .any(|leaf| system.place_of(leaf.position)[2] < 10.0),
-            "they have been falling a while"
-        );
+        assert!(leaves.iter().any(|leaf| box_of(&system).place_of(leaf.position)[2] < 10.0), "they have been falling a while");
     }
 
     #[test]
     fn a_leaf_goes_when_its_lifetime_is_up() {
         let mut system = system();
         system.emission_rate = [1000.0, 1000.0];
-        let mut running = RunningLeaves {
-            leaves: vec![None; MOST_LEAVES],
-            random: 1,
-            ..Default::default()
-        };
-        running.emit(&system, TICK);
+        let at = box_of(&system);
+        let mut running = fresh();
+        running.emit(&system, &at, TICK);
         assert_eq!(running.leaves.iter().flatten().count(), 1);
-        running.emit(&system, TICK);
-        assert_eq!(
-            running.leaves.iter().flatten().count(),
-            1,
-            "the next waits its turn"
-        );
+        running.emit(&system, &at, TICK);
+        assert_eq!(running.leaves.iter().flatten().count(), 1, "the next waits its turn");
         running.clean_up(&system, 3.9);
         assert_eq!(running.leaves.iter().flatten().count(), 1);
         running.clean_up(&system, 0.2);
         assert_eq!(running.leaves.iter().flatten().count(), 0);
     }
 
-    /// Any word lands inside the cylinder, so being inside proves nothing:
-    /// what shows the physics ran is a leaf come down to its floor.
+    /// Any word lands inside the box, so being inside proves nothing: what
+    /// shows the physics ran is a leaf come down to its floor.
     #[test]
-    fn leaves_fall_to_the_floor_of_a_small_cylinder() {
+    fn leaves_fall_to_the_floor_of_a_small_box() {
         let mut system = system();
         system.cylinder = 0.5;
-        let system = Arc::new(system);
-        let field = run(&system);
-        let leaves: Vec<_> = field.running[0].leaves.iter().flatten().collect();
-        assert!(!leaves.is_empty());
-        assert!(
-            leaves.iter().any(|leaf| leaf.position[2] == 0),
-            "no leaf reached the floor in the pre-roll"
-        );
+        let running = run(&system);
+        assert!(running.leaves.iter().flatten().any(|leaf| leaf.position[2] == 0), "no leaf reached the floor");
     }
 
     fn fall_after(friction: f32, ticks: usize) -> f32 {
         let mut system = system();
         system.cylinder = f32::MAX / 2.0;
         system.types[0].friction[1] = friction;
-        let mut running = RunningLeaves {
-            leaves: vec![None; MOST_LEAVES],
-            random: 1,
-            ..Default::default()
-        };
-        running.emit(&system, TICK);
-        (0..ticks).for_each(|_| running.update(&system, [0.0; 3], TICK));
-        running.leaves[0].as_ref().unwrap().velocity[2]
+        let at = box_of(&system);
+        let mut running = fresh();
+        running.emit(&system, &at, TICK);
+        (0..ticks).for_each(|_| running.update(&system, &at, [0.0; 3], TICK));
+        running.leaves[0].map_or(0.0, |leaf| leaf.velocity[2])
     }
 
     #[test]
@@ -819,11 +820,16 @@ mod tests {
         assert!((fall_after(0.5, 300) - fall_after(0.5, 150)).abs() < 1e-3);
     }
 
+    /// The box goes with the marker and takes its leaves along.
     #[test]
-    fn the_emission_corners_surround_the_sphere_at_the_origin() {
-        let [low, high] = system().emission_corners();
-        assert_eq!(low, [-1.0, -1.0, 9.0]);
-        assert_eq!(high, [1.0, 1.0, 11.0]);
+    fn leaves_move_with_their_marker() {
+        let system = system();
+        let running = run(&system);
+        let there = LeafBox { middle: [5.0, 0.0, 10.0], ..box_of(&system) };
+        for leaf in running.leaves.iter().flatten() {
+            let (from, to) = (box_of(&system).place_of(leaf.position), there.place_of(leaf.position));
+            assert!((to[0] - from[0] - 5.0).abs() < 1e-3 && (to[2] - from[2]).abs() < 1e-3);
+        }
     }
 
     #[test]
@@ -832,18 +838,14 @@ mod tests {
         system.emission_rate = [1.0, 2.0];
         system.lifetime = 35.0;
         system.sphere = 3.0;
-        let system = Arc::new(system);
-        let mut field = H3LeafField::default();
-        field.advance(std::slice::from_ref(&system), 0.0, 0);
-        for tick in 0..1200 {
-            field.advance(std::slice::from_ref(&system), (tick + 1) as f32 * TICK, 0);
-            for leaf in field.running[0].leaves.iter().flatten() {
+        let at = box_of(&system);
+        let mut running = fresh();
+        for tick in 0..2400 {
+            running.step(&system, &at, [0.002, 0.001, 0.001], TICK);
+            for leaf in running.leaves.iter().flatten() {
                 let axes = unpacked(leaf.orientation);
                 for axis in axes {
-                    assert!(
-                        (dot(axis, axis) - 1.0).abs() < 1e-3,
-                        "tick {tick}: {axes:?}"
-                    );
+                    assert!((dot(axis, axis) - 1.0).abs() < 1e-3, "tick {tick}: {axes:?}");
                 }
                 assert!(dot(axes[0], axes[1]).abs() < 1e-3, "tick {tick}: {axes:?}");
             }
@@ -861,54 +863,43 @@ mod tests {
             (unit_or_unchanged([1.0, 2.0, 3.0]), 2.5),
         ];
         for (axis, angle) in turns {
-            let axes = multiplied(
-                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                axis,
-                angle,
-            );
+            let axes = multiplied([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], axis, angle);
             let back = unpacked(packed(axes));
             for (got, want) in back.iter().flatten().zip(axes.iter().flatten()) {
-                assert!(
-                    (got - want).abs() < 1e-3,
-                    "{axis:?} {angle}: {back:?} {axes:?}"
-                );
+                assert!((got - want).abs() < 1e-3, "{axis:?} {angle}: {back:?} {axes:?}");
             }
         }
     }
 
     #[test]
     fn a_skewed_matrix_comes_back_a_rotation() {
-        let back = unpacked(packed([
-            [1.0, 0.02, 0.0],
-            [0.0, 1.0, 0.03],
-            [0.01, 0.0, 1.0],
-        ]));
+        let back = unpacked(packed([[1.0, 0.02, 0.0], [0.0, 1.0, 0.03], [0.01, 0.0, 1.0]]));
         assert!((dot(back[0], back[0]) - 1.0).abs() < 1e-3);
         assert!(dot(back[0], back[1]).abs() < 1e-3);
     }
 
     #[test]
     fn a_position_is_held_to_the_box_and_truncates_to_a_word() {
-        let system = system();
-        assert_eq!(system.word_position([0.0, 0.0, -500.0])[2], 0);
-        assert_eq!(system.word_position([0.0, 0.0, 500.0])[2], u16::MAX);
-        let place = system.place_of(system.word_position([1.23456, -3.0, 10.0]));
+        let at = box_of(&system());
+        assert_eq!(at.word_position([0.0, 0.0, -500.0])[2], 0);
+        assert_eq!(at.word_position([0.0, 0.0, 500.0])[2], u16::MAX);
+        let place = at.place_of(at.word_position([1.23456, -3.0, 10.0]));
         assert!(place[0] <= 1.23456 && 1.23456 - place[0] < 40.0 / 65535.0);
     }
 
     #[test]
-    fn a_leaf_is_fourteen_triangles_of_its_sprite() {
-        let system = Arc::new(system());
-        let field = run(&system);
-        let count = field.running[0].leaves.iter().flatten().count();
-        let lighting = [[1.0; 4]; 10];
-        let drawn = field.vertices(0, &system, &lighting, 0);
+    fn a_leaf_is_fourteen_triangles_of_its_sprite_and_stays_in_bounds() {
+        let system = system();
+        let running = run(&system);
+        let count = running.leaves.iter().flatten().count();
+        let at = box_of(&system);
+        let mut drawn = Vec::new();
+        running.vertices(&system, &at, [1.0; 4], 0, &mut drawn);
         assert_eq!(drawn.len(), count * 14 * 3);
-        assert!(
-            drawn
-                .iter()
-                .all(|vertex| vertex.sprite.iter().all(|uv| (0.0..=1.0).contains(uv)))
-        );
+        assert!(drawn.iter().all(|corner| corner.sprite.iter().all(|uv| (0.0..=1.0).contains(uv))));
+        assert!(drawn.iter().all(|corner| corner.color == [PROBE_CONSTANT, PROBE_CONSTANT, PROBE_CONSTANT, 1.0]));
+        let reach = at.half + system.largest_leaf();
+        assert!(drawn.iter().all(|corner| (0..3).all(|axis| (corner.place[axis] - at.middle[axis]).abs() <= reach)));
     }
 
     #[test]
@@ -918,20 +909,12 @@ mod tests {
         second.image = 1;
         system.types.push(second);
         system.looks.push(Some(Arc::new(SpriteShader::blank())));
-        let system = Arc::new(system);
-        let field = run(&system);
-        let lighting = [[1.0; 4]; 10];
-        let of_kind = |kind: usize| {
-            field.running[0]
-                .leaves
-                .iter()
-                .flatten()
-                .filter(|leaf| leaf.kind == kind)
-                .count()
-        };
-        assert!(of_kind(0) + of_kind(1) > 0, "the pre-roll lets leaves go");
+        let running = run(&system);
+        let of_kind = |kind: usize| running.leaves.iter().flatten().filter(|leaf| leaf.kind == kind).count();
+        assert!(of_kind(0) > 0 && of_kind(1) > 0, "both kinds fell");
         for look in 0..2 {
-            let drawn = field.vertices(0, &system, &lighting, look);
+            let mut drawn = Vec::new();
+            running.vertices(&system, &box_of(&system), [1.0; 4], look, &mut drawn);
             assert_eq!(drawn.len(), of_kind(look) * 14 * 3, "look {look}");
         }
     }
@@ -940,19 +923,12 @@ mod tests {
     fn halfway_between_normals_lies_between_them() {
         let middle = normals_between([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.5);
         assert!((middle[0] - middle[1]).abs() < 1e-5 && (dot(middle, middle) - 1.0).abs() < 1e-5);
-        assert_eq!(
-            normals_between([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.25),
-            [1.0, 0.0, 0.0]
-        );
+        assert_eq!(normals_between([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.25), [1.0, 0.0, 0.0]);
     }
 
     #[test]
     fn a_turned_orientation_stays_square() {
-        let axes = multiplied(
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            unit_or_unchanged([1.0, 2.0, 3.0]),
-            0.7,
-        );
+        let axes = multiplied([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], unit_or_unchanged([1.0, 2.0, 3.0]), 0.7);
         assert!((dot(axes[0], axes[0]) - 1.0).abs() < 1e-5);
         assert!(dot(axes[0], axes[1]).abs() < 1e-5);
     }
