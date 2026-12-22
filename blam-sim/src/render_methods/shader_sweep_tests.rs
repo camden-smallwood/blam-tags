@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use blam_shade::hlsl::emit::Stage;
 use blam_shade::hlsl::naga_check::{block_disagreement, naga_check};
 use blam_shade::shader_compiler::shader_include_gen3::include_tag;
+use blam_shade::shader_library::source_patches::HALO3_WATER_SHADING;
 use blam_shade::shader_library::{
     AlphaCompare, AlphaTest, EngineShaderId, Gen3Dialect, Halo1Vertex, Halo2Vertex, PassRequest, SOURCE_PATCHES, ShaderFaultKind, ShaderFile,
     ShaderLibrary, ShaderLibraryConfig, ShaderSession, ShaderSources, TranslatedPass, VertexType,
@@ -385,9 +386,13 @@ fn sweep_engine_shaders(sweep: &mut Sweep, dialect: Gen3Dialect, found: &mut Has
 
 /// Every change we make to the games' source still finds its text, as often as
 /// its row says.
-fn sweep_patches(sweep: &mut Sweep, root: &Path, dialect: Gen3Dialect) {
+fn sweep_patches(sweep: &mut Sweep, root: &Path, game: GameId, dialect: Gen3Dialect) {
     let tags = sweep.kit.tags();
-    let rows: Vec<_> = SOURCE_PATCHES.iter().filter(|row| row.dialect == dialect && !row.anchor.is_empty()).collect();
+    let rows: Vec<_> = SOURCE_PATCHES.iter()
+        .filter(|row| row.dialect == dialect && !row.anchor.is_empty())
+        // ODST shares the dialect and final return, but has no early depth return.
+        .filter(|row| game != GameId::Halo3Odst || row.file != HALO3_WATER_SHADING)
+        .collect();
     let mut files_changed = vec![0_usize; rows.len()];
     let group = if dialect == Gen3Dialect::Halo4 { "material_shader" } else { "hlsl_include" };
     for name in tags_under(root, &root.join("shaders"), group) {
@@ -527,7 +532,7 @@ fn every_shader_of_the_kit_translates() {
             GameId::HaloCe | GameId::Halo2 | GameId::CampaignEvolved | GameId::Halo5 => None,
         };
         if let Some(dialect) = dialect {
-            sweep_patches(&mut sweep, &root, dialect);
+            sweep_patches(&mut sweep, &root, game, dialect);
             sweep_engine_shaders(&mut sweep, dialect, &mut found);
             match dialect {
                 Gen3Dialect::Halo3 | Gen3Dialect::Reach => sweep_methods(&mut sweep, &root, dialect, limit),

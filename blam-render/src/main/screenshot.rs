@@ -16,7 +16,7 @@ use blam_sim::render::render_view::View;
 
 use crate::main::load_pool::panic_detail;
 use crate::rasterizer::rasterizer_errors::{CreateError, create};
-use crate::rasterizer::rasterizer_render_targets::{DEPTH_FORMAT, HDR_FORMAT, LDR_FORMAT, hdr_target_format};
+use crate::rasterizer::rasterizer_render_targets::LDR_FORMAT;
 use crate::rasterizer::{Gpu, GpuTexture};
 use crate::render::render::{DrawCx, FrameState, FrameStore, ViewOutput};
 use crate::render::render_frame_graph::{GraphCaps, texture_bytes};
@@ -24,8 +24,7 @@ use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_game_frame::FrameContext;
 use crate::render::render_layer_filter::Layer;
 use crate::render::render_record::{finish, make_target};
-use crate::render::render_rules::RenderRules;
-use crate::render::render_stages::{Content, FrameHook, HdrFormat, HookContext, Read, StageDesc, StageView, TargetRef};
+use crate::render::render_stages::{Content, FrameDesc, FrameHook, HdrFormat, HookContext, Read, StageDesc, StageView, TargetRef};
 use crate::render::render_studio::Backdrop;
 use crate::render::render_target_pool::TargetPool;
 use crate::render::render_view_features::ScreenEffectView;
@@ -35,13 +34,8 @@ use crate::render::views::render_view_frame::{FramePacket, GameView, ViewInput, 
 
 
 /// The largest tile a snapshot draws, as GL's `TILE_LIMIT`.
-const TILE_LIMIT: i32 = 4096;
-
-/// The largest side a snapshot draws at once on `gpu`: its 2D texture
-/// limit, or [`TILE_LIMIT`]. A larger snapshot is drawn in tiles.
-fn snapshot_size_limit(gpu: &Gpu) -> i32 {
-    i32::try_from(gpu.limits.max_texture_dimension_2d).unwrap_or(i32::MAX).min(TILE_LIMIT)
-}
+const TILE_LIMIT: u32 = 4096;
+const MIN_TILE: u32 = 64;
 
 /// One tile of a snapshot, in pixels of the whole image from its
 /// bottom-left corner (as GL counts): what is drawn, margin and all, and the
@@ -224,6 +218,16 @@ pub struct SnapshotRequest {
     pub background: SnapshotBackground,
 }
 
+/// The active viewport's graph capabilities and room for a private tile.
+/// Taken at the shutter, when the world and the device's recipe still agree.
+pub struct SnapshotCaps {
+    pub(crate) graph: GraphCaps,
+    pub(crate) device: u64,
+    pub(crate) max_texture_side: u32,
+    pub(crate) max_buffer_bytes: u64,
+    pub(crate) tile_bytes: u64,
+}
+
 pub enum SnapshotProgress {
     Drawing { done: u32, total: u32 },
     Done { size: [u32; 2], rgba: Vec<u8> },
@@ -248,7 +252,13 @@ struct Capture {
     done: usize,
     app_frame: Option<u64>,
     accounted: Option<u64>,
-    device: Option<u64>,
+    device: u64,
+}
+
+struct TilePlan {
+    tiles: Vec<SnapshotTile>,
+    frames: BTreeMap<[u32; 2], Vec<Recipe>>,
+    whole: Option<Vec<Recipe>>,
 }
 
 struct Recipe {
@@ -266,8 +276,8 @@ struct StageCamera {
 }
 
 impl Snapshot {
-    pub fn start(world: &RenderWorld, state: &ViewState, input: &ViewInput, request: SnapshotRequest) -> Self {
-        let result = catch_unwind(AssertUnwindSafe(|| Capture::new(world, state, input, request)))
+    pub fn start(world: &RenderWorld, state: &ViewState, input: &ViewInput, request: SnapshotRequest, caps: SnapshotCaps) -> Self {
+        let result = catch_unwind(AssertUnwindSafe(|| Capture::new(world, state, input, request, caps)))
             .unwrap_or_else(|panic| Err(format!("preparing the snapshot crashed: {}", panic_detail(&*panic))));
         Self { result }
     }
@@ -301,10 +311,10 @@ impl Snapshot {
 }
 
 impl Capture {
-    fn new(world: &RenderWorld, state: &ViewState, input: &ViewInput, request: SnapshotRequest) -> Result<Self, String> {
+    fn new(world: &RenderWorld, state: &ViewState, input: &ViewInput, request: SnapshotRequest, caps: SnapshotCaps) -> Result<Self, String> {
         // Signed edges leave room for the tile margin. Check the final image's
         // byte count before collecting tiles or preparing recipes.
-        if request.size.iter().any(|&side| side == 0 || side > i32::MAX as u32 - TILE_LIMIT as u32) {
+        if request.size.iter().any(|&side| side == 0 || side > i32::MAX as u32 - TILE_LIMIT) {
             return Err("the snapshot dimensions are out of range".into());
         }
         let size = request.size.map(|side| side as i32);
@@ -312,31 +322,16 @@ impl Capture {
             .and_then(|pixels| pixels.checked_mul(4)).ok_or("the snapshot is too large to store")?;
         let mut rgba = Vec::new();
         rgba.try_reserve_exact(bytes).map_err(|err| format!("allocating the snapshot: {err}"))?;
-        let tiles = snapshot_tiles(size, TILE_LIMIT, 64)?;
-        let mut frames = BTreeMap::new();
-        let zoom_in_camera = tiles.len() > 1;
-        for tile in &tiles {
-            let size = drawn_size(tile);
-            if let std::collections::btree_map::Entry::Vacant(entry) = frames.entry(size) {
-                entry.insert(recipes(world, state, input, &request, size, zoom_in_camera)?);
-            }
-        }
-        let whole = if zoom_in_camera && frames.values().flatten().any(|recipe| recipe.held_bloom.is_some()) {
-            let max = request.size.into_iter().max().unwrap_or(1);
-            let small = request.size.map(|side| ((u64::from(side) * 1024 / u64::from(max)) as u32).max(1));
-            Some(recipes(world, state, input, &request, small, true)?)
-        } else {
-            None
-        };
+        let TilePlan { tiles, frames, whole } = plan_tiles(world, state, input, &request, &caps)?;
         rgba.resize(bytes, 0);
         Ok(Self {
             size, tiles, frames, whole, bloom: Vec::new(), matte: None, rgba,
-            readback: None, done: 0, app_frame: None, accounted: None, device: None,
+            readback: None, done: 0, app_frame: None, accounted: None, device: caps.device,
         })
     }
 
     fn advance(&mut self, lent: &mut Lent<'_>) -> Result<SnapshotProgress, String> {
-        if *self.device.get_or_insert(lent.gpu.id) != lent.gpu.id {
+        if self.device != lent.gpu.id {
             return Err("the graphics device changed while drawing the snapshot".into());
         }
         if let Some(copy) = &self.readback {
@@ -353,10 +348,6 @@ impl Capture {
             return Ok(self.progress());
         }
         self.app_frame = Some(lent.app_frame);
-        if drawn_size(&tile).into_iter().any(|side| side > snapshot_size_limit(lent.gpu) as u32) {
-            return Err("the snapshot tile exceeds this device's texture size limit".into());
-        }
-
         // The whole frame and tiles use private pools. Only the reduced bloom
         // and an outstanding map can survive to the next app frame.
         if let Some(whole) = &mut self.whole {
@@ -383,27 +374,117 @@ impl Capture {
     }
 }
 
+fn plan_tiles(
+    world: &RenderWorld, state: &ViewState, input: &ViewInput, request: &SnapshotRequest, caps: &SnapshotCaps,
+) -> Result<TilePlan, String> {
+    let mut limit = caps.max_texture_side.min(TILE_LIMIT);
+    while limit > 0 {
+        if let Some(plan) = plan_at_limit(world, state, input, request, caps, limit)? {
+            return Ok(plan);
+        }
+        if limit <= MIN_TILE {
+            break;
+        }
+        limit = (limit / 2).max(MIN_TILE);
+    }
+    Err("there is not enough room for a snapshot tile on the graphics device".into())
+}
+
+fn plan_at_limit(
+    world: &RenderWorld, state: &ViewState, input: &ViewInput, request: &SnapshotRequest, caps: &SnapshotCaps, limit: u32,
+) -> Result<Option<TilePlan>, String> {
+    let size = request.size.map(|side| side.min(limit));
+    if readback_bytes(size) > caps.max_buffer_bytes {
+        return Ok(None);
+    }
+    let extent = request.size.map(|side| side as i32);
+    let tiles = snapshot_tiles(extent, limit as i32, tile_margin(limit) as i32)?;
+    let tiled = tiles.len() > 1;
+    let mut frames = BTreeMap::new();
+    let mut peak = 0;
+    for tile in &tiles {
+        let size = drawn_size(tile);
+        if let std::collections::btree_map::Entry::Vacant(entry) = frames.entry(size) {
+            let programs = recipes(world, state, input, request, size, tiled, &caps.graph)?;
+            peak = peak.max(tile_bytes(&programs, &caps.graph, request.background));
+            if peak > caps.tile_bytes {
+                return Ok(None);
+            }
+            entry.insert(programs);
+        }
+    }
+    let whole = if tiled && frames.values().flatten().any(|recipe| recipe.held_bloom.is_some()) {
+        let longest = u64::from(request.size[0].max(request.size[1]));
+        let reduced_side = u64::from(limit.min(1024));
+        let small = request.size.map(|side| ((u64::from(side) * reduced_side / longest) as u32).max(1));
+        let programs = recipes(world, state, input, request, small, true, &caps.graph)?;
+        let retained_bloom = programs.iter().filter_map(|recipe| {
+            recipe.packet.frame.stages.targets.iter().find(|target| target.id == TargetId::BloomSmall)
+        }).map(|target| texture_bytes(target.format, target.size.at(small))).sum::<u64>();
+        let whole_peak = tile_bytes(&programs, &caps.graph, request.background);
+        if peak.max(whole_peak).saturating_add(retained_bloom) > caps.tile_bytes {
+            return Ok(None);
+        }
+        Some(programs)
+    } else {
+        None
+    };
+    Ok(Some(TilePlan { tiles, frames, whole }))
+}
+
+fn tile_margin(limit: u32) -> u32 {
+    (limit / 8).min(64).min(limit.saturating_sub(MIN_TILE) / 2)
+}
+
+/// A conservative estimate from the actual attachments of this recipe.
+/// Live texture and mesh caches are evictable; the snapshot needs its
+/// drawing surfaces, a row-aligned readback and, for a matte, three LDRs.
+fn tile_bytes(recipes: &[Recipe], caps: &GraphCaps, background: SnapshotBackground) -> u64 {
+    recipes.iter().map(|recipe| {
+        let frame = &recipe.packet.frame;
+        recipe_bytes(&frame.stages, frame.view.size, caps, background)
+    }).max().unwrap_or(0)
+}
+
+fn recipe_bytes(frame: &FrameDesc, size: [u32; 2], caps: &GraphCaps, background: SnapshotBackground) -> u64 {
+    let ldr = texture_bytes(LDR_FORMAT, size);
+    let sides = match background {
+        SnapshotBackground::Scene => 1,
+        SnapshotBackground::Transparent => 2,
+    };
+    let mut drawing = sides * ldr + texture_bytes(caps.depth, size);
+    if frame.hdr != HdrFormat::Unused {
+        drawing += texture_bytes(caps.hdr, size);
+    }
+    drawing += frame.targets.iter().map(|target| texture_bytes(target.format, target.size.at(size))).sum::<u64>();
+    let readback = readback_bytes(size) + match background {
+        SnapshotBackground::Scene => ldr,
+        SnapshotBackground::Transparent => 3 * ldr,
+    };
+    drawing.max(readback)
+}
+
+fn readback_stride(width: u32) -> u32 {
+    (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
+fn readback_bytes([width, height]: [u32; 2]) -> u64 {
+    u64::from(readback_stride(width)) * u64::from(height)
+}
+
 fn drawn_size(tile: &SnapshotTile) -> [u32; 2] {
     [tile.drawn[2] as u32, tile.drawn[3] as u32]
 }
 
 fn recipes(
     world: &RenderWorld, state: &ViewState, input: &ViewInput, request: &SnapshotRequest, size: [u32; 2], zoom_in_camera: bool,
+    caps: &GraphCaps,
 ) -> Result<Vec<Recipe>, String> {
     let backgrounds: &[Option<f32>] = match request.background {
         SnapshotBackground::Scene => &[None],
         SnapshotBackground::Transparent => &[Some(0.0), Some(1.0)],
     };
-    let hdr = match RenderRules::of(world.assets.game).hdr {
-        HdrFormat::Srgb8 => wgpu::TextureFormat::Rgba8UnormSrgb,
-        HdrFormat::Unused | HdrFormat::Wide | HdrFormat::Packed => HDR_FORMAT,
-    };
-    // The recipe is frozen before a device is borrowed. Its target dimensions
-    // are the output's; device-selected attachment formats are resolved below.
-    let caps = GraphCaps {
-        backend: wgpu::Backend::Noop, hdr, depth: DEPTH_FORMAT, size,
-        unorm16: false, packed_hdr: false, transient: false, uniform_limit: 65536,
-    };
+    let caps = GraphCaps { size, ..caps.clone() };
     backgrounds.iter().map(|&background| {
         let mut still = ViewState::new(state.id, state.owner, world);
         still.exposure = state.exposure.held();
@@ -567,19 +648,6 @@ fn render_tile(
             frame.stages.stages[at].view = Some(Arc::clone(&view));
         }
         frame.stages.stages[first].view = Some(view);
-    }
-    let hdr = hdr_target_format(lent.gpu, frame.stages.hdr);
-    let depth = crate::rasterizer::rasterizer_render_targets::depth_format(lent.gpu);
-    for target in &mut frame.stages.targets {
-        if target.id == TargetId::HelpersDepth {
-            target.format = depth;
-        } else if matches!(target.id, TargetId::Behind | TargetId::SecondCopy | TargetId::PostSource)
-            && target.format == HDR_FORMAT
-        {
-            target.format = hdr;
-        } else if target.id == TargetId::ScopeScreen && lent.gpu.unorm16_targets() {
-            target.format = wgpu::TextureFormat::Rg16Unorm;
-        }
     }
     let replaced = if let Some((at, held)) = &recipe.held_bloom {
         if capture {
@@ -747,9 +815,9 @@ impl TileReadback {
                 _ => return Err(CreateError::Invalid("the snapshot has no background layers".into())),
             };
             let [width, height, ..] = picture.size;
-            let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let stride = readback_stride(width);
             let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("snapshot read-back"), size: u64::from(stride) * u64::from(height),
+                label: Some("snapshot read-back"), size: readback_bytes([width, height]),
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
             });
             encoder.copy_texture_to_buffer(
@@ -825,6 +893,33 @@ mod tests {
         place_tile(&mut rgba, [3, 2], &tile, &padded, 256, true);
         assert_eq!(&rgba[4..12], &[9; 8]);
         assert_eq!(&rgba[16..24], &[7; 8]);
+    }
+
+    #[test]
+    fn cap_and_budget_apply_to_drawn_tiles_including_margins_and_padding() {
+        let limit = 256;
+        let tiles = snapshot_tiles([600, 300], limit, tile_margin(limit as u32) as i32).unwrap();
+        assert!(tiles.iter().all(|tile| drawn_size(tile).into_iter().all(|side| side <= limit as u32)));
+        assert_eq!(tile_margin(MIN_TILE), 0, "the smallest tile still has room for its inside");
+        assert_eq!(readback_bytes([65, 3]), 512 * 3);
+
+        let size = [256, 256];
+        let packed = GraphCaps {
+            backend: wgpu::Backend::Vulkan, size, hdr: wgpu::TextureFormat::Rg11b10Ufloat,
+            depth: wgpu::TextureFormat::Depth32Float, unorm16: true, packed_hdr: true,
+            transient: false, uniform_limit: 65536,
+        };
+        let wide = GraphCaps { hdr: wgpu::TextureFormat::Rgba16Float, packed_hdr: false, ..packed.clone() };
+        let recipe = FrameDesc { hdr: HdrFormat::Packed, ..FrameDesc::default() };
+        assert_eq!(
+            recipe_bytes(&recipe, size, &wide, SnapshotBackground::Scene)
+                - recipe_bytes(&recipe, size, &packed, SnapshotBackground::Scene),
+            4 * 256 * 256,
+        );
+        assert!(
+            recipe_bytes(&recipe, size, &packed, SnapshotBackground::Transparent)
+                > recipe_bytes(&recipe, size, &packed, SnapshotBackground::Scene),
+        );
     }
 
     #[test]

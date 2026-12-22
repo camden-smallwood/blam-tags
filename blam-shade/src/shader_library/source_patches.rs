@@ -33,6 +33,12 @@ pub struct SourcePatch {
 const FLOATING_SHADOW: &str = "lighting\\floating_shadow.fxh";
 const DYNAMIC_LIGHTING: &str = "entrypoints\\dynamic_lighting.fxh";
 
+/// Both games use this include name, but only Halo 3 has the early depth return.
+pub const HALO3_WATER_SHADING: &str = "water_shading.fx";
+const WATER_DEPTH_TEST: &str = "if (depth_water > INTERPOLATORS.position.z)";
+const WATER_SCENE_RETURN: &str = "return convert_to_render_target(scene_ldr_texture_color, true, true);";
+const WATER_FINAL_RETURN: &str = "return convert_to_render_target(float4(output_color, 1.0f), true, true);";
+
 pub static SOURCE_PATCHES: &[SourcePatch] = &[
     SourcePatch {
         dialect: Gen3Dialect::Halo4,
@@ -90,6 +96,37 @@ pub static SOURCE_PATCHES: &[SourcePatch] = &[
         replacement: "#define k_decorator_alpha_test_threshold 0.5f\n",
         count: 1,
     },
+    // Keep every lane in the quad running through the implicit-derivative
+    // samples after the depth test. Select the original result at the end,
+    // so the shoreline's mip choice no longer depends on divergent returns.
+    SourcePatch {
+        dialect: Gen3Dialect::Halo3,
+        file: HALO3_WATER_SHADING,
+        anchor: WATER_DEPTH_TEST,
+        replacement: "\n#define BABOON_WATER_DEPTH_SELECT 1\n\
+                      bool baboon_water_behind = (depth_water > INTERPOLATORS.position.z);\n\
+                      float4 baboon_water_scene_color = float4(0.0f, 0.0f, 0.0f, 0.0f);\n",
+        count: 1,
+    },
+    SourcePatch {
+        dialect: Gen3Dialect::Halo3,
+        file: HALO3_WATER_SHADING,
+        anchor: WATER_SCENE_RETURN,
+        replacement: "baboon_water_scene_color = scene_ldr_texture_color;",
+        count: 1,
+    },
+    SourcePatch {
+        dialect: Gen3Dialect::Halo3,
+        file: HALO3_WATER_SHADING,
+        anchor: WATER_FINAL_RETURN,
+        replacement: "\n#ifdef BABOON_WATER_DEPTH_SELECT\n\
+                      return convert_to_render_target(baboon_water_behind ? baboon_water_scene_color : float4(output_color, 1.0f), true, true);\n\
+                      #undef BABOON_WATER_DEPTH_SELECT\n\
+                      #else\n\
+                      return convert_to_render_target(float4(output_color, 1.0f), true, true);\n\
+                      #endif\n",
+        count: 1,
+    },
 ];
 
 impl SourcePatch {
@@ -121,6 +158,12 @@ pub(super) fn whole_file(dialect: Gen3Dialect, name: &str) -> Option<&'static st
 
 /// `source`, the text of `file`, as our passes compile it.
 pub(super) fn patched(file: &ShaderFile, source: Arc<SourceText>) -> Result<Arc<SourceText>, String> {
+    if let ShaderFile::Include(name) = file
+        && name.eq_ignore_ascii_case(&include_tag(Gen3Dialect::Halo3, HALO3_WATER_SHADING))
+        && !water_depth_select(&source.text)?
+    {
+        return Ok(source);
+    }
     let mut text = Cow::Borrowed(&*source.text);
     for patch in SOURCE_PATCHES.iter().filter(|patch| patch.is_of(file)) {
         let found = text.matches(patch.anchor).count();
@@ -137,6 +180,18 @@ pub(super) fn patched(file: &ShaderFile, source: Arc<SourceText>) -> Result<Arc<
         Cow::Owned(text) => Some(Arc::new(SourceText::of(&text))),
     };
     Ok(changed.unwrap_or(source))
+}
+
+/// The three changes are one rewrite. ODST and modified shaders that have
+/// neither early anchor keep their own final return unchanged.
+fn water_depth_select(text: &str) -> Result<bool, String> {
+    let depth = text.find(WATER_DEPTH_TEST);
+    let early = text.find(WATER_SCENE_RETURN);
+    match (depth, early, text.find(WATER_FINAL_RETURN)) {
+        (None, None, _) => Ok(false),
+        (Some(depth), Some(early), Some(last)) if depth < early && early < last => Ok(true),
+        _ => Err(format!("{HALO3_WATER_SHADING}: incomplete or out-of-order depth-select anchors")),
+    }
 }
 
 #[cfg(test)]
@@ -174,6 +229,55 @@ mod tests {
         let none = source("a mod's own");
         assert!(Arc::ptr_eq(&patched(&file, Arc::clone(&none)).unwrap(), &none));
         assert!(patched(&file, source(&format!("{line} {line}"))).is_err());
+    }
+
+    #[test]
+    fn halo3_water_keeps_sampling_before_selecting_the_original_result() {
+        use crate::hlsl::emit::{Stage, TranslateOptions, translate};
+        use crate::hlsl::parse::parse;
+        use crate::hlsl::pre::Preprocessor;
+
+        let file = ShaderFile::Include("shaders\\water_shading_fx".to_owned());
+        let shader = format!(
+            "Texture2D refraction; SamplerState linear_sampler;\n\
+             struct Interpolators {{ float4 position : SV_Position; float2 uv : TEXCOORD0; }};\n\
+             float4 convert_to_render_target(float4 color, bool a, bool b) {{ return color; }}\n\
+             float4 main_ps(Interpolators INTERPOLATORS) : SV_Target {{\n\
+             #ifndef OMIT_DEPTH_TEST\n\
+                 float depth_water = 0.5f;\n\
+                 {WATER_DEPTH_TEST} {{\n\
+                     float4 scene_ldr_texture_color = refraction.SampleLevel(linear_sampler, INTERPOLATORS.uv, 0.0f);\n\
+                     {WATER_SCENE_RETURN}\n\
+                 }}\n\
+             #endif\n\
+                 float3 output_color = refraction.Sample(linear_sampler, INTERPOLATORS.uv).rgb;\n\
+                 {WATER_FINAL_RETURN}\n\
+             }}"
+        );
+        let changed = patched(&file, source(&shader)).unwrap();
+        let emit = |defines: &[(&str, &str)]| {
+            let mut include = |_: &str, _: &str| None;
+            let tokens = Preprocessor::new(defines, &mut include).run(&changed.text).unwrap();
+            let program = parse(&tokens).unwrap();
+            translate(&program, "main_ps", Stage::Pixel, &TranslateOptions::default()).unwrap().source
+        };
+        let emitted = emit(&[]);
+        let sample = emitted.find("texture(").unwrap();
+        let select = emitted.find("? l_baboon_water_scene_color").unwrap();
+        assert!(sample < select);
+        assert_eq!(emitted.matches("return ").count(), 2, "one helper return and one pixel-function return");
+        assert!(!emit(&[("OMIT_DEPTH_TEST", "1")]).contains("baboon_water_"));
+    }
+
+    #[test]
+    fn odst_water_shared_return_is_unchanged_and_a_partial_rewrite_is_refused() {
+        let file = ShaderFile::Include("shaders\\water_shading_fx".to_owned());
+        let odst = source(WATER_FINAL_RETURN);
+        assert!(Arc::ptr_eq(&patched(&file, Arc::clone(&odst)).unwrap(), &odst));
+        let partial = source(&format!("{WATER_DEPTH_TEST} {{}}\n{WATER_FINAL_RETURN}"));
+        assert!(patched(&file, partial).is_err());
+        let reversed = source(&format!("{WATER_SCENE_RETURN}\n{WATER_DEPTH_TEST}\n{WATER_FINAL_RETURN}"));
+        assert!(patched(&file, reversed).is_err());
     }
 
     #[test]

@@ -34,6 +34,7 @@ use crate::cache::texture_cache::{Need, TextureCache};
 use crate::cache::ResourceCaches;
 use crate::interface::chud::chud_rasterizer::{HudFrame, HudRenderer, HudViewReport};
 use crate::main::load_pool::{LoadPool, Request, RequestQueue, RequestSink, panic_detail};
+use crate::main::screenshot::SnapshotCaps;
 use crate::rasterizer::rasterizer_errors::{CreateError, create};
 use crate::rasterizer::rasterizer_readback::ReadbackRing;
 use crate::rasterizer::rasterizer_render_targets::{LDR_FORMAT, hdr_target_format};
@@ -42,7 +43,7 @@ use crate::rasterizer::rasterizer_wgsl::SCREEN_TRIANGLE_WGSL;
 use crate::rasterizer::{Gpu, GpuTexture};
 use crate::render::render::{DrawCx, FrameState, FrameStats, FrameStore, ViewOutput};
 use crate::render::render_debug_label_occlusion::LabelProbe;
-use crate::render::render_frame_graph::{GraphError, texture_bytes};
+use crate::render::render_frame_graph::{GraphCaps, GraphError, texture_bytes};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_layer_filter::LevelLayers;
 use crate::render::render_mesh::MeshDesc;
@@ -230,8 +231,8 @@ impl ViewportResources {
     /// drawn. The app does not draw a still view: when memory runs over
     /// meanwhile, those are asked for one frame first.
     fn end_app_frame(&mut self) {
-        let targets = self.targets.held_bytes() + self.views.iter().map(HostedView::held_bytes).sum::<u64>();
-        self.caches.note_frame_bytes(targets + self.snapshot_targets, self.snapshot_buffers);
+        let (targets, buffers) = self.frame_bytes();
+        self.caches.note_frame_bytes(targets, buffers);
         let held = self.caches.held().total();
         self.trimmed = self.trimmed.min(held);
         let over = held > self.caches.budget.limit_bytes && held >= self.trimmed.saturating_add(TRIM_STEP);
@@ -250,6 +251,17 @@ impl ViewportResources {
             }
             self.wake();
         }
+    }
+
+    fn frame_bytes(&self) -> (u64, u64) {
+        let mut targets = self.targets.held_bytes() + self.snapshot_targets;
+        let mut buffers = self.snapshot_buffers + self.hud.as_ref().map_or(0, HudRenderer::buffer_bytes);
+        for view in &self.views {
+            let (view_targets, view_buffers) = view.frame_bytes();
+            targets += view_targets;
+            buffers += view_buffers;
+        }
+        (targets, buffers)
     }
 
     /// Notes what the panes are now, and takes from each what it no longer
@@ -691,6 +703,26 @@ impl ViewportResources {
         hdr_target_format(gpu, wanted)
     }
 
+    /// Largest texture side for a snapshot's output controls. A snapshot can
+    /// render its picture in smaller tiles even when the whole picture fits.
+    pub fn snapshot_max_side(&self) -> u32 {
+        self.gpu.limits.max_texture_dimension_2d
+    }
+
+    /// The same device and formats the live view draws with, and the room its
+    /// current budget leaves for a snapshot. Cached meshes and textures can
+    /// be evicted; the live frame surfaces and buffers cannot.
+    pub fn snapshot_caps(&self, hdr: HdrFormat) -> SnapshotCaps {
+        let (targets, buffers) = self.frame_bytes();
+        SnapshotCaps {
+            graph: GraphCaps::of(&self.gpu, Self::hdr_format(&self.gpu, hdr), [1; 2]),
+            device: self.gpu.id,
+            max_texture_side: self.snapshot_max_side(),
+            max_buffer_bytes: self.gpu.limits.max_buffer_size,
+            tile_bytes: self.caches.budget.limit_bytes.saturating_sub(targets.saturating_add(buffers)),
+        }
+    }
+
     /// Measure the GPU time of every stage from the next frame on
     /// (`FrameStats::stages`).
     pub fn measure_stages(&mut self, on: bool) {
@@ -992,8 +1024,11 @@ impl HostedView {
         std::mem::replace(&mut self.store, store)
     }
 
-    fn held_bytes(&self) -> u64 {
-        self.store.held_bytes() + self.picture.iter().chain(&self.held).chain(&self.spare).map(Picture::bytes).sum::<u64>()
+    fn frame_bytes(&self) -> (u64, u64) {
+        let stored_buffers = self.store.buffer_bytes();
+        let targets = self.store.held_bytes().saturating_sub(stored_buffers)
+            + self.picture.iter().chain(&self.held).chain(&self.spare).map(Picture::bytes).sum::<u64>();
+        (targets, stored_buffers + self.meter.buffer_bytes() + self.labels.buffer_bytes())
     }
 
     /// The picture the pane shows.
