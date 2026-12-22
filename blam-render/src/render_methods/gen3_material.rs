@@ -113,6 +113,9 @@ pub struct Gen3Material {
     light: LightKind,
     prt: PrtKind,
     inputs: SurfaceInputs,
+    /// A placement's atlas page. The shader read during refresh has only
+    /// the tag's authored image, so the page must travel with the material.
+    decal_image: Option<u32>,
 }
 
 /// One entry, ready: no name is looked up after this is built.
@@ -214,7 +217,15 @@ impl Gen3Material {
         prt: PrtKind,
         inputs: SurfaceInputs,
     ) -> Result<Arc<Self>, String> {
-        let material = Arc::new(Self::build(cx, shader, entries, light, prt, inputs)?);
+        let material = Arc::new(Self::build(cx, shader, entries, light, prt, inputs, None)?);
+        request_ahead(cx.sink, &*material);
+        Ok(material)
+    }
+
+    pub(crate) fn placed_decal(
+        cx: &MaterialBuild<'_>, shader: &SurfaceShader, entries: &'static [EntrySpec], image: Option<u32>,
+    ) -> Result<Arc<Self>, String> {
+        let material = Arc::new(Self::build(cx, shader, entries, LightKind::None, PrtKind::None, SurfaceInputs::default(), image)?);
         request_ahead(cx.sink, &*material);
         Ok(material)
     }
@@ -228,7 +239,7 @@ impl Gen3Material {
     ///
     /// [`Pass`]: crate::render_methods::render_method_submit::Pass
     pub fn again(&self, cx: &MaterialBuild<'_>, shader: &SurfaceShader) -> Result<(Arc<Self>, MaterialChange), String> {
-        let made = Self::build(cx, shader, self.specs, self.light, self.prt, self.inputs.clone())?;
+        let made = Self::build(cx, shader, self.specs, self.light, self.prt, self.inputs.clone(), self.decal_image)?;
         let change = made.change_from(self);
         Ok((Arc::new(made), change))
     }
@@ -254,7 +265,10 @@ impl Gen3Material {
         light: LightKind,
         prt: PrtKind,
         inputs: SurfaceInputs,
+        decal_image: Option<u32>,
     ) -> Result<Self, String> {
+        let selected = decal_image.map(|image| decal_atlas_page(cx, shader, image));
+        let shader = selected.as_ref().unwrap_or(shader);
         let rules = gen3_rules(cx.game)?;
         let surface = Surface::of(cx, shader)?;
         let case = EntryCase { form: shader, light, prt, two_sided: two_sided(rules.family, shader), blend: surface.blend() };
@@ -328,6 +342,7 @@ impl Gen3Material {
             light,
             prt,
             inputs,
+            decal_image,
         })
     }
 
@@ -359,6 +374,37 @@ impl Gen3Material {
         let (SurfaceShader::Material(new), SurfaceShader::Material(old)) = (&self.form, &old.form) else { return true };
         new.submit == old.submit
     }
+}
+
+/// Select the same bitmap used to pick the sprite when baking the placement:
+/// a readable alpha map before a base map, or the material's first bitmap.
+fn decal_atlas_page(cx: &MaterialBuild<'_>, shader: &SurfaceShader, image: u32) -> SurfaceShader {
+    let mut selected = shader.clone();
+    let (parameters, index) = match &mut selected {
+        SurfaceShader::Method(method) => {
+            let parameters = &mut Arc::make_mut(method).parameters;
+            let index = ["alpha_map", "base_map"].into_iter().find_map(|name| {
+                let index = parameters.iter().position(|parameter| parameter.name.as_ref() == name)?;
+                let bitmap = parameters[index].bitmap.as_ref()?;
+                let BitmapUse::Tag(key) = &bitmap.bitmap else { return None };
+                cx.tags.noted(cx.tags.runtime::<BitmapHeader>(key, &())).map(|_| index)
+            });
+            (parameters, index)
+        }
+        SurfaceShader::Material(material) => {
+            let parameters = &mut Arc::make_mut(material).parameters;
+            let index = parameters.iter().position(|parameter| parameter.bitmap.is_some());
+            (parameters, index)
+        }
+        SurfaceShader::Halo1(_) | SurfaceShader::Halo2(_) | SurfaceShader::Failed { .. } => return selected,
+    };
+    if let Some(parameter) = index.and_then(|index| parameters.get_mut(index))
+        && let Some(bitmap) = parameter.bitmap.as_mut()
+    {
+        bitmap.image = image;
+        parameter.animations = parameter.animations.iter().filter(|animation| animation.writes != Gen3Animated::Frame).cloned().collect();
+    }
+    selected
 }
 
 impl EntryPlan {

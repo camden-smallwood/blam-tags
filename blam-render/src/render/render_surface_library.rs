@@ -223,7 +223,7 @@ mod tests {
         assert_eq!(library.known(&key("b", 1)).map(|ids| ids.to_vec()), Some(vec![MaterialId(50)]));
 
         let changed = key("a", 1);
-        assert!(changed.shader.as_ref().is_some_and(|shader| library.forget(shader)));
+        assert!(library.forget_where(|key| key.shader == changed.shader));
         assert_eq!(library.known(&changed), None);
         assert_eq!(library.missing().len(), 1);
     }

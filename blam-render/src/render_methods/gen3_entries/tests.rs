@@ -263,6 +263,30 @@ fn a_halo4_object_draws_where_its_material_says() {
 }
 
 #[test]
+fn halo4_model_ao_is_a_skinned_static_lighting_pass() {
+    let opaque = material(Look::default());
+    let blended = material(Look { blend: BLENDED, ..Look::default() });
+    let opaque = case(&opaque, LightKind::Probe, PrtKind::Ambient, OPAQUE);
+    let blended = case(&blended, LightKind::Probe, PrtKind::Ambient, BLENDED);
+    for (entry, uv, technique) in [
+        (Halo4Entry::StaticPerPixelAo, true, "static_per_pixel_ao"),
+        (Halo4Entry::StaticPerVertexAo, false, "static_per_vertex_ao"),
+    ] {
+        let rows = halo4::object_entries(Some(entry), uv);
+        assert_eq!(shader_of(rows, VertexKind::Skinned, LIT, &opaque), Some(technique));
+        assert_eq!(shader_of(rows, VertexKind::Rigid, LIT, &opaque), None);
+        assert_eq!(shader_of(rows, VertexKind::Skinned, TRANSPARENT_ENTRY, &blended), Some("single_pass_single_probe"));
+        let fallback = halo4::object_entries(None, uv);
+        assert_eq!(shader_of(fallback, VertexKind::Skinned, LIT, &opaque), Some("static_probe"));
+        let layout = |rows: &[EntrySpec]| {
+            let spec = rows.iter().find(|spec| spec.entry == LIT).unwrap();
+            mesh_layout(spec.layout, opaque.light, opaque.prt)
+        };
+        assert_eq!(layout(rows), layout(fallback), "an excluded part has the same buffers");
+    }
+}
+
+#[test]
 fn a_hologram_draws_in_its_own_passes_alone() {
     let probe = "single_pass_single_probe";
     let hologram = |hologram, blend, sort_layer| halo4_object(Look { blend, hologram: Some(hologram), sort_layer, ..Look::default() });

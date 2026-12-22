@@ -288,10 +288,12 @@ enum MeshLayout {
     ReachWater,
     /// Corners from a buffer: Halo 4's water and effects.
     Placeholder,
+    /// Halo 4/H2A models carrying their own baked AO UVs.
+    Halo4SkinnedLightmap,
 }
 
 impl MeshLayout {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::World,
         Self::ReachWorld,
         Self::Halo4World,
@@ -301,6 +303,7 @@ impl MeshLayout {
         Self::Halo3Water,
         Self::ReachWater,
         Self::Placeholder,
+        Self::Halo4SkinnedLightmap,
     ];
 
     const fn id(self) -> VertexLayoutId {
@@ -329,6 +332,11 @@ pub fn mesh_layout(layout: VertexLayoutId, light: LightKind, prt: PrtKind) -> Ve
         MeshLayout::Skinned => (LevelVertexLayout::Skinned, object_stream(light, prt, Some(VertexStream::VertexColor))),
         MeshLayout::ReachSkinned => (LevelVertexLayout::ReachSkinned, object_stream(light, prt, Some(VertexStream::ReachVertexColor))),
         MeshLayout::Halo4Skinned => (LevelVertexLayout::Halo4Skinned, object_stream(light, prt, None)),
+        MeshLayout::Halo4SkinnedLightmap => {
+            let transfer = transfer_stream(prt).map(|stream| StreamDesc::of(stream, None));
+            let uv = StreamDesc::of(VertexStream::LightmapUv, None);
+            return layout_id_with(&VertexLayout::of(LevelVertexLayout::Halo4Skinned), transfer.iter().chain([&uv]));
+        }
         MeshLayout::Halo3Water => return water_layout(&WATER_PATCH_TABLE, water_records_halo3),
         MeshLayout::ReachWater => return water_layout(&REACH_WATER_PATCH_TABLE, water_records_reach),
         MeshLayout::Placeholder => return placeholder_layout().id(),

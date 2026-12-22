@@ -14,9 +14,8 @@
 //! | opaque | in albedo and lighting; `opaque_alpha_blend` again among the transparents, for the edge that its opaque draw clips away (S 0x140C28130) |
 //! | blended | among the transparents, or by its `Transparent Shadow Policy` in one of the two queues that shadows fall on (`add_transparent_mesh_part`, X360 0x83B211B0, M 0x1408F1B90) |
 //!
-//! An object is lit by its probe whatever its mesh says: policies 1 and 2 of a
-//! mesh are both entry 8, `static_probe` (S 0x140C2AA26 to 0x140C2AA34), and
-//! no shader source of the kits reads baked transfer data.
+//! An object takes its current probe. An admitted model lightmap can modulate
+//! it with the mesh's baked AO (MCC H4 0x140C7CF10, H2A 0x140C7B580).
 //!
 //! What the structure shares with it is [`H4Surface`] and [`queued`].
 
@@ -24,32 +23,38 @@ pub mod active_camo;
 pub mod shield_impact;
 
 use std::any::Any;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use blam_sim::render_methods::render_method_forms::{FinishedMaterial, MethodPlace};
+use blam_shade::interface::TextureKind;
+use blam_sim::render_methods::render_method_forms::{ExternTexture, FinishedMaterial, MethodPlace};
 use blam_sim::render_methods::surface_shader::{SurfaceShader, surface_shader};
+use blam_sim::scenario::scenario_lightmap::LightmapKind;
+use blam_sim::scenario::scenario_lightmap_halo4::{Halo4BspLighting, Halo4Entry, MINIMUM_DIRECT_UNDER_SHADOW};
 use blam_tags::TagReferenceAt;
+use blam_tags::bitmap::PixelId;
 use blam_tags::game::GameId;
 use blam_tags::material::{TransparentShadowPolicy, shader_flags};
 use blam_tags::render_method::AlphaBlendMode;
 
+use crate::cache::texture_cache::{TextureBytes, TextureFault, TextureKey, TextureLevels, TextureShape, TextureSource, TextureView};
 use crate::render::render_frame_ids::{StageId, TargetId};
 use crate::render::render_frame_slots::Halo4Slot;
 use crate::render::render_game_frame::{FrameContext, FrameFeature, StageList};
 use crate::render::render_instance::DrawableTags;
 use crate::render::render_mesh::PartKind;
-use crate::render::render_object_model::{ModelRules, ModelSpec, PartMaterial, PartRequest, PartRole, PrtKind};
+use crate::render::render_object_model::{ModelAoPiece, ModelRules, ModelSpec, PartMaterial, PartRequest, PartRole, PrtKind};
 use crate::render::render_stages::{DrawOrder, DrawStage, PassFilter, Select, StageDesc, TargetRef, TargetSet};
 use crate::render::render_structure::LightKind;
 use crate::render::render_surface_library::SurfaceKey;
 use crate::render::render_transparents::TRANSPARENT_ENTRY;
 use crate::render::views::game_views::Halo4Game;
 use crate::render_methods::dressed::{Dressed, EntryRest};
-use crate::render_methods::gen3_entries::{ALBEDO_DECAL, EntrySpec, FRINGE, H4_OBJECT, H4_SHADOW_POLICY};
+use crate::render_methods::gen3_entries::{ALBEDO_DECAL, EntrySpec, FRINGE, H4_SHADOW_POLICY, halo4};
 use crate::render_methods::gen3_material::Gen3Material;
 use crate::render_methods::material_build::{MaterialBuild, SurfaceInputs};
 use crate::render_methods::material_refresh::MaterialOrigin;
-use crate::render_methods::render_method_submit::{MaterialEntry, MaterialPasses};
+use crate::render_methods::render_method_submit::{MaterialEntry, MaterialPasses, MaterialTexture};
 
 // ------------------------------------------------- what a material says of a part
 
@@ -167,7 +172,19 @@ pub(super) fn queued(
     prt: PrtKind,
     inputs: SurfaceInputs,
 ) -> Result<Arc<dyn MaterialPasses>, String> {
-    match Gen3Material::new(cx, shader, H4_SHADOW_POLICY, light, prt, inputs.clone()) {
+    queued_with(cx, shader, own, H4_SHADOW_POLICY, light, prt, inputs)
+}
+
+fn queued_with(
+    cx: &MaterialBuild<'_>,
+    shader: &SurfaceShader,
+    own: &'static [EntrySpec],
+    queue: &'static [EntrySpec],
+    light: LightKind,
+    prt: PrtKind,
+    inputs: SurfaceInputs,
+) -> Result<Arc<dyn MaterialPasses>, String> {
+    match Gen3Material::new(cx, shader, queue, light, prt, inputs.clone()) {
         Ok(passes) => Ok(passes),
         Err(why) => {
             cx.tags.note(why);
@@ -205,32 +222,169 @@ impl ModelRules for H4ModelRules {
     }
 
     fn requests(&self, part: &PartRequest<'_>) -> Vec<PartMaterial> {
+        self.requests_with_ao(part, None, false)
+    }
+
+    fn lightmapped_requests(&self, part: &PartRequest<'_>, lightmap: &ModelAoPiece, excluded: bool) -> Vec<PartMaterial> {
+        self.requests_with_ao(part, (!excluded).then_some(lightmap.entry), lightmap.uv.is_some())
+    }
+
+    fn material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey) -> Option<MaterialEntry> {
+        self.material_with_ao(cx, key, None)
+    }
+
+    fn lightmapped_material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey, lightmap: &ModelAoPiece) -> Option<MaterialEntry> {
+        self.material_with_ao(cx, key, Some(lightmap))
+    }
+}
+
+impl H4ModelRules {
+    fn requests_with_ao(&self, part: &PartRequest<'_>, ao: Option<Halo4Entry>, uv: bool) -> Vec<PartMaterial> {
         let slot = part.shader.and_then(|shader| Some(TagReferenceAt { group: shader.group?, name: &shader.path }));
         let shader = surface_shader(part.tags, slot);
         let Some(surface) = H4Surface::of(&shader) else { return Vec::new() };
         let prt = PrtKind::of(self.game, part.mesh);
-        draws(Look::of(surface), part.part_kind)
+        let look = Look::of(surface);
+        draws(look, part.part_kind)
             .into_iter()
             .map(|Draw { list, kind, role }| {
                 // The builder puts the shader's key in.
-                let key = SurfaceKey { shader: None, at: MethodPlace::Tag, place: ObjectPlace { list, prt }.number() };
+                let takes_ao = matches!(look, Look::Other(Blending::Opaque { .. })) && list == EntryList::Own;
+                let ao = ao.filter(|_| takes_ao);
+                let key = SurfaceKey { shader: None, at: MethodPlace::Tag, place: ObjectPlace { list, prt, uv, ao }.number() };
                 PartMaterial { key, kind, role }
             })
             .collect()
     }
 
-    fn material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey) -> Option<MaterialEntry> {
+    fn material_with_ao(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey, lightmap: Option<&ModelAoPiece>) -> Option<MaterialEntry> {
         let shader = keyed_shader(cx, key);
         H4Surface::of(&shader)?;
-        let ObjectPlace { list, prt } = ObjectPlace::from_number(key.place);
-        let own = || Gen3Material::new(cx, &shader, H4_OBJECT, LightKind::Probe, prt, SurfaceInputs::default());
+        let ObjectPlace { list, prt, uv, ao } = ObjectPlace::from_number(key.place);
+        let entries = halo4::object_entries(ao, uv);
+        let inputs = match (lightmap, ao) {
+            (Some(lightmap), Some(entry)) => model_ao_inputs(cx, lightmap, entry),
+            _ => SurfaceInputs::default(),
+        };
+        let own = || Gen3Material::new(cx, &shader, entries, LightKind::Probe, prt, inputs.clone());
         let made: Result<Arc<dyn MaterialPasses>, String> = match list {
             EntryList::Own => own().map(|material| material as Arc<dyn MaterialPasses>),
-            EntryList::Queue => queued(cx, &shader, H4_OBJECT, LightKind::Probe, prt, SurfaceInputs::default()),
+            EntryList::Queue => queued_with(cx, &shader, entries, halo4::object_shadow_policy(uv), LightKind::Probe, prt, inputs.clone()),
             EntryList::SoftEdge => own().map(soft_edge),
         };
         material_entry(cx, key, made)
     }
+}
+
+fn model_ao_inputs(cx: &MaterialBuild<'_>, piece: &ModelAoPiece, entry: Halo4Entry) -> SurfaceInputs {
+    let LightmapKind::Halo4Vmf { textures } = &piece.map.kind else { return SurfaceInputs::default() };
+    let vertex = entry == Halo4Entry::StaticPerVertexAo;
+    let mut pages_textures = vec![Default::default(); 8];
+    // vmf.fxh: entries 36 and 37 only sample analytic and lite 565,
+    // respectively. The object row already supplies the model's current probe.
+    let slot = if vertex { 7 } else { 2 };
+    if let Some(reference) = textures.get(slot) {
+        pages_textures[slot] = reference.clone();
+    }
+    let info = Halo4BspLighting {
+        valid: true,
+        textures: pages_textures,
+        // VMFDiffuse still reads the minimum direct light in LM_PROBE_AO.
+        scale_constants: [1.0, MINIMUM_DIRECT_UNDER_SHADOW, 0.0, 0.0],
+        ..Halo4BspLighting::default()
+    };
+    let mut inputs = SurfaceInputs::halo4(cx, &info);
+    if vertex && (piece.offset != 0 || piece.source_vertices.is_some())
+        && let Some(pages) = inputs.lightmap.as_mut().and_then(Arc::get_mut)
+        && let Some((_, image)) = pages.pages.iter_mut().flatten().find(|(role, _)| *role == ExternTexture::VertexOcclusion)
+    {
+        *image = remapped_vertex_ao(image, piece);
+    }
+    inputs
+}
+
+const AO_WIDTH: u32 = 1024;
+
+/// Rebase the authored offset and preserve the original addresses after
+/// palette splitting, so the shader can use its piece-local SV_VertexID.
+fn remapped_vertex_ao(image: &MaterialTexture, piece: &ModelAoPiece) -> MaterialTexture {
+    let Some(tag) = image.key.tag() else { return image.clone() };
+    let mut hash = DefaultHasher::new();
+    "Halo 4 model vertex AO".hash(&mut hash);
+    image.key.hash(&mut hash);
+    piece.offset.hash(&mut hash);
+    piece.vertex_count.hash(&mut hash);
+    piece.source_vertices.hash(&mut hash);
+    MaterialTexture {
+        // Retain the bitmap dependency for material refresh.
+        key: TextureKey::of_bitmap(tag, PixelId(hash.finish()), 0, TextureView { kind: TextureKind::D2Array, signed: false, layer: None }),
+        sampler: image.sampler,
+        source: Arc::new(RemappedVertexAo {
+            image: Arc::clone(&image.source), offset: piece.offset, count: piece.vertex_count, vertices: piece.source_vertices.clone(),
+        }),
+    }
+}
+
+#[derive(Debug)]
+struct RemappedVertexAo {
+    image: Arc<dyn TextureSource>,
+    offset: u32,
+    count: u32,
+    vertices: Option<Arc<[u32]>>,
+}
+
+impl TextureSource for RemappedVertexAo {
+    fn load(&self) -> Result<TextureLevels, TextureFault> {
+        let source = self.image.load()?;
+        let invalid = || TextureFault::Unreadable("model AO needs a 32-bit color image".into());
+        if !matches!(
+            source.format,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb |
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        ) {
+            return Err(invalid());
+        }
+        let first = source.parts.first().ok_or_else(invalid)?.clone();
+        let pixels = source.bytes.get(first).ok_or_else(invalid)?;
+        let bytes = copy_vertex_ao(pixels, [source.width, source.height], self.offset, self.count, self.vertices.as_deref());
+        Ok(TextureLevels {
+            format: source.format,
+            shape: TextureShape::D2Array,
+            width: AO_WIDTH,
+            height: self.count.div_ceil(AO_WIDTH).max(1),
+            layers: 1,
+            mips: 1,
+            parts: vec![0..bytes.len()],
+            bytes: TextureBytes::Owned(bytes),
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        let width = AO_WIDTH as usize;
+        self.image.bytes().saturating_add((self.count as usize).div_ceil(width).max(1) * width * 4)
+    }
+
+    fn name(&self) -> Option<Arc<str>> {
+        self.image.name()
+    }
+}
+
+fn copy_vertex_ao(pixels: &[u8], [width, height]: [u32; 2], offset: u32, count: u32, vertices: Option<&[u32]>) -> Vec<u8> {
+    let rows = count.div_ceil(AO_WIDTH).max(1);
+    let mut bytes = vec![0; AO_WIDTH as usize * rows as usize * 4];
+    for (local, target) in (0..count).zip(bytes.chunks_exact_mut(4)) {
+        let vertex = vertices.map_or(Some(local), |vertices| vertices.get(local as usize).copied());
+        let Some(texel) = vertex.filter(|&vertex| vertex != u32::MAX).and_then(|vertex| vertex.checked_add(offset)) else { continue };
+        let (x, y) = (texel % AO_WIDTH, texel / AO_WIDTH);
+        if x >= width || y >= height {
+            continue;
+        }
+        let start = (y as usize * width as usize + x as usize) * 4;
+        if let Some(pixel) = pixels.get(start..start + 4) {
+            target.copy_from_slice(pixel);
+        }
+    }
+    bytes
 }
 
 /// What decides where a part of an object draws.
@@ -303,6 +457,8 @@ struct ObjectPlace {
     /// No shader reads the transfer data, but a mesh that has it has another
     /// vertex layout, and a pass is made for one layout.
     prt: PrtKind,
+    uv: bool,
+    ao: Option<Halo4Entry>,
 }
 
 impl ObjectPlace {
@@ -319,7 +475,12 @@ impl ObjectPlace {
             PrtKind::Quadratic => 3,
             PrtKind::Ambient => 4,
         };
-        list | (prt << 2)
+        let ao = match self.ao {
+            Some(Halo4Entry::StaticPerPixelAo) => 1,
+            Some(Halo4Entry::StaticPerVertexAo) => 2,
+            _ => 0,
+        };
+        list | (prt << 2) | (u32::from(self.uv) << 5) | (ao << 6)
     }
 
     /// Only [`Self::number`] makes the numbers.
@@ -329,14 +490,19 @@ impl ObjectPlace {
             2 => EntryList::SoftEdge,
             _ => EntryList::Own,
         };
-        let prt = match place >> 2 {
+        let prt = match (place >> 2) & 7 {
             1 => PrtKind::Halo2,
             2 => PrtKind::Linear,
             3 => PrtKind::Quadratic,
             4 => PrtKind::Ambient,
             _ => PrtKind::None,
         };
-        Self { list, prt }
+        let ao = match place >> 6 {
+            1 => Some(Halo4Entry::StaticPerPixelAo),
+            2 => Some(Halo4Entry::StaticPerVertexAo),
+            _ => None,
+        };
+        Self { list, prt, uv: place & (1 << 5) != 0, ao }
     }
 }
 
@@ -417,10 +583,30 @@ mod tests {
     fn a_place_names_its_list_and_its_layout() {
         for list in [EntryList::Own, EntryList::Queue, EntryList::SoftEdge] {
             for prt in [PrtKind::None, PrtKind::Halo2, PrtKind::Linear, PrtKind::Quadratic, PrtKind::Ambient] {
-                let place = ObjectPlace { list, prt };
-                assert_eq!(ObjectPlace::from_number(place.number()), place);
+                for (ao, uv) in [
+                    (None, false), (None, true),
+                    (Some(Halo4Entry::StaticPerPixelAo), true),
+                    (Some(Halo4Entry::StaticPerVertexAo), false),
+                ] {
+                    let place = ObjectPlace { list, prt, uv, ao };
+                    assert_eq!(ObjectPlace::from_number(place.number()), place);
+                }
             }
         }
+    }
+
+    #[test]
+    fn vertex_ao_uses_the_original_vertex_plus_the_record_offset() {
+        let height = 2;
+        let mut pixels = vec![0; (AO_WIDTH * height * 4) as usize];
+        let end = (AO_WIDTH * 4) as usize;
+        pixels[end - 4..end].copy_from_slice(&[1, 2, 3, 4]);
+        pixels[end..end + 4].copy_from_slice(&[5, 6, 7, 8]);
+
+        let adjacent = copy_vertex_ao(&pixels, [AO_WIDTH, height], AO_WIDTH - 1, 2, None);
+        assert_eq!(&adjacent[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let split = copy_vertex_ao(&pixels, [AO_WIDTH, height], AO_WIDTH - 1, 3, Some(&[1, u32::MAX, 0]));
+        assert_eq!(&split[..12], &[5, 6, 7, 8, 0, 0, 0, 0, 1, 2, 3, 4]);
     }
 
     #[test]

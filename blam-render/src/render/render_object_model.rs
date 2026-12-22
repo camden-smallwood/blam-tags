@@ -25,7 +25,7 @@ use blam_sim::models::models::{BatchOutline, InstancedRenderMesh, LoadedRenderMo
 use blam_sim::objects::object_definitions::{ModelRegion, ObjectDefinition, ObjectModel};
 use blam_sim::render_methods::surface_shader::{SurfaceShader, surface_shader};
 use blam_sim::scenario::par_map::par_map;
-use blam_sim::scenario::scenario_lightmap::LightmapBsp;
+use blam_sim::scenario::scenario_lightmap::{LightmapBsp, LightmapKind, LightmapRecord};
 use blam_sim::scenario::scenario_lightmap_halo4::Halo4Entry;
 use blam_sim::tag_files::Tags;
 use blam_sim::tag_files::runtime_tag::{BuildContext, RuntimeTag, layer};
@@ -369,13 +369,13 @@ pub trait ModelRules: Send + Sync + 'static {
     /// game's own stand-in (`shaders\invalid`, the test grid), never silence.
     fn material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey) -> Option<MaterialEntry>;
 
-    fn lightmapped_requests(&self, part: &PartRequest<'_>, lightmap: &ModelAoPiece, excluded: bool) -> Vec<PartMaterial> {
-        let _ = (lightmap, excluded);
+    /// The same part on a piece with model-owned AO; excluded parts may
+    /// still need to declare the piece's additional UV stream.
+    fn lightmapped_requests(&self, part: &PartRequest<'_>, _lightmap: &ModelAoPiece, _excluded: bool) -> Vec<PartMaterial> {
         self.requests(part)
     }
 
-    fn lightmapped_material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey, lightmap: &ModelAoPiece) -> Option<MaterialEntry> {
-        let _ = lightmap;
+    fn lightmapped_material(&self, cx: &MaterialBuild<'_>, key: &SurfaceKey, _lightmap: &ModelAoPiece) -> Option<MaterialEntry> {
         self.material(cx, key)
     }
 }
@@ -387,6 +387,7 @@ pub struct ModelAoPiece {
     pub map: Arc<LightmapBsp>,
     pub entry: Halo4Entry,
     pub offset: u32,
+    pub vertex_count: u32,
     pub source_vertices: Option<Arc<[u32]>>,
     pub uv: Option<blam_tags::render_geometry::VertexRange>,
 }
@@ -518,8 +519,7 @@ impl<R: ModelRules> ObjectModelBuilder<R> {
         let local_to = |key: &ModelSurfaceKey| key.scope.as_ref().is_some_and(|scope| &scope.model == tag || &scope.lightmap == tag);
         let mut had = self.models.remove(tag).is_some();
         self.models.retain(|_, model| {
-            let uses_lightmap = model.planned.values().flatten().flat_map(|piece| &piece.parts)
-                .any(|part| local_to(&part.surface));
+            let uses_lightmap = model.list.source.lightmap.as_ref().is_some_and(|source| &source.key == tag);
             had |= uses_lightmap;
             !uses_lightmap
         });
@@ -801,7 +801,7 @@ impl PlannedMesh {
             return None;
         }
         let mut mesh = MeshDesc::of_piece(piece, self.bounds, drawn);
-        mesh.facial = piece.source_vertices.as_ref().map(|source| super::render_facial::FacialGeometry {
+        mesh.facial = piece.source_vertices.as_ref().map(|source| super::render_mesh::FacialGeometry {
             mesh_index: self.mesh,
             source: source.clone(),
         });
@@ -981,7 +981,7 @@ struct ModelSource {
 
 #[derive(Debug, PartialEq)]
 struct ModelLightmapSource {
-    reference: TagReference,
+    key: TagKey,
     checksum: u32,
     excluded: Vec<Vec<bool>>,
     vertex_counts: Vec<usize>,
@@ -1029,19 +1029,20 @@ impl RuntimeTag for ModelSource {
         let lightmap = if matches!(game, Some(GameId::Halo4 | GameId::Halo2Amp))
             && let Some(reference) = root.reference("lightmap bsp data reference")
             && let Some(checksum) = root.read_int_any("runtime import info checksum")
+            && let Some(key) = usable(cx, Tags::key(cx, reference))?
         {
             let excluded = root.elements("render geometry/meshes").iter().map(|mesh| {
                 mesh.elements("parts").iter().map(|part| {
-                    part.read_flag_names("flags").is_some_and(|flags| {
-                        flags.iter().any(|(_, name)| name.eq_ignore_ascii_case("do not include in static lightmap"))
-                    })
+                    // "Do not include in static lightmap" (H4 0x140C7CF10,
+                    // H2A 0x140C7B580).
+                    part.field("part flags").and_then(|flags| flags.flag_bits()).is_none_or(|flags| flags & 0x800 != 0)
                 }).collect()
             }).collect();
             let vertex_counts = root.elements("render geometry/per mesh temporary").iter().map(|mesh| {
                 mesh.field("raw vertices").and_then(|field| field.as_block()).map_or(0, |block| block.len())
             }).collect();
             Some(ModelLightmapSource {
-                reference: TagReference { group: Some(reference.group), path: reference.name.to_owned() },
+                key,
                 checksum: checksum as u32,
                 excluded,
                 vertex_counts,
@@ -1099,7 +1100,11 @@ impl RuntimeTag for ModelSource {
         let shaders = self.materials.iter().filter_map(|material| material.shader.as_ref());
         let paths: usize = shaders.map(|shader| shader.path.capacity()).sum();
         let permutations: usize = self.permutations.iter().map(|region| size_of_val(&**region)).sum();
-        size_of_val(&*self.materials) + paths + size_of_val(&*self.permutations) + permutations + size_of_val(&*self.placements)
+        let lightmap = self.lightmap.as_ref().map_or(0, |lightmap| {
+            let flags: usize = lightmap.excluded.iter().map(|parts| size_of_val(&**parts)).sum();
+            size_of_val(&*lightmap.excluded) + flags + size_of_val(&*lightmap.vertex_counts)
+        });
+        size_of_val(&*self.materials) + paths + size_of_val(&*self.permutations) + permutations + size_of_val(&*self.placements) + lightmap
     }
 
     fn same(&self, old: &Self) -> bool {
@@ -1110,12 +1115,9 @@ impl RuntimeTag for ModelSource {
 impl ModelSource {
     fn lightmap(&self, tags: &Tags) -> Result<Option<(TagKey, Arc<LightmapBsp>)>, TagLoadError> {
         let Some(source) = &self.lightmap else { return Ok(None) };
-        if source.reference.is_none() {
-            return Ok(None);
-        }
-        let Some(key) = usable(tags, tags.key(&source.reference))? else { return Ok(None) };
-        let map = usable(tags, tags.runtime::<LightmapBsp>(&key, &()))?;
-        Ok(map.filter(|map| map.import_checksum == source.checksum).map(|map| (key, map)))
+        let map = usable(tags, tags.runtime::<LightmapBsp>(&source.key, &()))?;
+        let map = map.filter(|map| map.import_checksum == source.checksum && matches!(&map.kind, LightmapKind::Halo4Vmf { .. }));
+        Ok(map.map(|map| (source.key.clone(), map)))
     }
 
     fn permutation(&self, region: u8, permutation: u16) -> Option<&SourcePermutation> {
@@ -1519,18 +1521,11 @@ fn model_ao_pieces(
     source: &ModelLightmapSource,
 ) -> Result<Vec<Option<ModelAoPiece>>, TagLoadError> {
     let index = number as usize;
-    let Some(record) = map.instances.get(index) else { return Ok(Vec::new()) };
-    // MCC Sapien H4 0x140C7CF10 / 0x140C2A7F0, H2A 0x140C7B580 / 0x140C29980.
-    // An AO bit in either field qualifies the selected lighting mode.
-    if record.pervertex_block != Some(1) && record.lightprobe_texture_array_index != 1 {
+    if !source.excluded.get(index).is_some_and(|parts| parts.iter().any(|&excluded| !excluded)) {
         return Ok(Vec::new());
     }
-    let (entry, offset) = if record.pervertex_block.is_some() {
-        let Ok(offset) = u32::try_from(record.pervertex_offset) else { return Ok(Vec::new()) };
-        (Halo4Entry::StaticPerVertexAo, offset)
-    } else {
-        (Halo4Entry::StaticPerPixelAo, 0)
-    };
+    let Some(record) = map.instances.get(index) else { return Ok(Vec::new()) };
+    let Some((entry, offset)) = model_ao_mode(record) else { return Ok(Vec::new()) };
 
     let count = source.vertex_counts.get(index).copied().unwrap_or(0);
     let identity = matches!(&*mesh.pieces, [piece] if piece.vertex_count as usize == count);
@@ -1538,7 +1533,7 @@ fn model_ao_pieces(
         Vec::new()
     } else {
         let Ok(mesh_number) = u16::try_from(number) else { return Ok(Vec::new()) };
-        let params = GeometryParams { meshes: GeometryMeshes::Of(vec![mesh_number]), ..GeometryParams::level() };
+        let params = GeometryParams { meshes: GeometryMeshes::Of(Arc::from([mesh_number])), ..GeometryParams::level() };
         let raw = usable(tags, tags.runtime::<RenderGeometry>(model, &params))?;
         let Some(original) = raw.as_ref().and_then(|raw| raw.mesh(index)).and_then(|mesh| mesh.pieces.first()) else {
             return Ok(Vec::new());
@@ -1546,29 +1541,53 @@ fn model_ao_pieces(
         let Some(maps) = source_vertex_maps(mesh, original) else { return Ok(Vec::new()) };
         maps
     };
+    let original_uv = if entry == Halo4Entry::StaticPerPixelAo {
+        // The object submit binds the render model mesh's vertex buffer, not
+        // the scenario-instance UV block (MCC H4 0x140C4FEA0).
+        let Some(tag) = usable(tags, tags.tag(model))? else { return Ok(Vec::new()) };
+        let raw = tag.root().elements("render geometry/per mesh temporary");
+        let Some(raw) = raw.get(index) else { return Ok(Vec::new()) };
+        let rows = raw.elements("raw vertices");
+        let uv: Option<Vec<_>> = rows.iter().map(|vertex| vertex.read_point2d("lightmap texcoord")).collect();
+        let Some(uv) = uv.filter(|uv| !uv.is_empty()) else { return Ok(Vec::new()) };
+        Some(uv)
+    } else {
+        None
+    };
     let pieces = mesh.pieces.iter().enumerate().map(|(piece_index, piece)| {
         let source_vertices = maps.get(piece_index).cloned();
-        let uv = if entry == Halo4Entry::StaticPerPixelAo {
-            let uv = blam_sim::scenario::scenario_lightmap_halo4::uvs_of(map, index)?;
-            Some(match &source_vertices {
-                None if u64::from(uv.len) == u64::from(piece.vertex_count) * 8 => uv.clone(),
-                None => return None,
-                Some(vertices) => {
-                    let mut packed = Vec::with_capacity(vertices.len().saturating_mul(8));
-                    for &vertex in vertices.iter() {
-                        let first = (vertex as usize).checked_mul(8)?;
-                        let value = uv.bytes().get(first..first.checked_add(8)?);
-                        packed.extend_from_slice(if vertex == u32::MAX { &[0; 8] } else { value? });
-                    }
-                    packed.into()
-                }
-            })
+        let uv = if let Some(uv) = &original_uv {
+            let mut packed = Vec::with_capacity((piece.vertex_count as usize).saturating_mul(8));
+            for local in 0..piece.vertex_count {
+                let vertex = source_vertices.as_ref().map_or(local, |map| map[local as usize]);
+                let [x, y] = if vertex == u32::MAX { [0.0; 2] } else {
+                    let p = uv.get(vertex as usize)?;
+                    [p.x, p.y]
+                };
+                packed.extend_from_slice(&x.to_le_bytes());
+                packed.extend_from_slice(&y.to_le_bytes());
+            }
+            Some(packed.into())
         } else {
             None
         };
-        Some(ModelAoPiece { map: Arc::clone(map), entry, offset, source_vertices, uv })
+        Some(ModelAoPiece { map: Arc::clone(map), entry, offset, vertex_count: piece.vertex_count, source_vertices, uv })
     });
     Ok(pieces.collect())
+}
+
+/// An AO bit in either field qualifies the selected lighting mode. An
+/// admitted vertex block takes precedence over the pixel array index
+/// (MCC H4 0x140C7CF10 / 0x140C2A7F0, H2A 0x140C7B580 / 0x140C29980).
+fn model_ao_mode(record: &LightmapRecord) -> Option<(Halo4Entry, u32)> {
+    if record.pervertex_block != Some(1) && record.lightprobe_texture_array_index != 1 {
+        return None;
+    }
+    if record.pervertex_block.is_some() {
+        Some((Halo4Entry::StaticPerVertexAo, u32::try_from(record.pervertex_offset).ok()?))
+    } else {
+        Some((Halo4Entry::StaticPerPixelAo, 0))
+    }
 }
 
 /// The CE queue admits either positive link byte. Only the next byte creates an edge.
@@ -1888,8 +1907,39 @@ mod tests {
         Arc::new(build_render_geometry(reader, &GeometryParams::model(70, false), 1, &|note| panic!("{note}")).unwrap())
     }
 
+    #[test]
+    fn model_ao_uses_the_authored_record_not_the_bsp_instance_rule() {
+        let mut record = LightmapRecord { lightprobe_texture_array_index: 1, ..LightmapRecord::default() };
+        assert_eq!(model_ao_mode(&record), Some((Halo4Entry::StaticPerPixelAo, 0)));
+        record.pervertex_block = Some(0);
+        record.pervertex_offset = 1023;
+        assert_eq!(model_ao_mode(&record), Some((Halo4Entry::StaticPerVertexAo, 1023)));
+        record.lightprobe_texture_array_index = -1;
+        assert_eq!(model_ao_mode(&record), None);
+        record.pervertex_block = Some(1);
+        assert_eq!(model_ao_mode(&record), Some((Halo4Entry::StaticPerVertexAo, 1023)));
+        record.pervertex_offset = -1;
+        assert_eq!(model_ao_mode(&record), None);
+    }
+
+    #[test]
+    fn split_ao_pieces_keep_source_indices_for_each_run_of_the_same_part() {
+        let geometry = packed(&Triangles);
+        let mut mesh = geometry.mesh(1).unwrap().clone();
+        let mut original = mesh.pieces[0].clone();
+        original.indices = blam_tags::render_geometry::IndexRange::new(&[2, 0, 1, 1, 2, 0]);
+        let mut first = original.clone();
+        first.parts[0].index_count = 3;
+        first.indices = blam_tags::render_geometry::IndexRange::new(&[0, 1, 2]);
+        let second = first.clone();
+        mesh.pieces = Box::new([first, second]);
+        let maps = source_vertex_maps(&mesh, &original).unwrap();
+        assert_eq!(&*maps[0], &[2, 0, 1]);
+        assert_eq!(&*maps[1], &[1, 2, 0]);
+    }
+
     /// A model of two meshes with a glass part each, in region 0 and 1.
-    fn built(surface: &SurfaceKey) -> BuiltModel {
+    fn built(surface: &ModelSurfaceKey) -> BuiltModel {
         let geometry = packed(&Triangles);
         let planned = (0u8..2).map(|mesh| {
             let glass = PlannedPart {
@@ -1906,6 +1956,7 @@ mod tests {
                 mesh: usize::from(mesh),
                 piece: 0,
                 parts: vec![glass],
+                ao: None,
                 bounds: Aabb { min: [0.0; 3], max: [f32::from(mesh) + 1.0; 3] },
                 bytes: 10,
             };
@@ -1914,8 +1965,11 @@ mod tests {
         BuiltModel { planned: planned.collect(), ..BuiltModel::default() }
     }
 
-    fn glass(sink: &mut SceneSink) -> (SurfaceKey, SurfaceLibrary) {
-        let surface = SurfaceKey { shader: Some(key("glass")), at: MethodPlace::Tag, place: 0 };
+    fn glass(sink: &mut SceneSink) -> (ModelSurfaceKey, SurfaceLibrary<ModelSurfaceKey>) {
+        let surface = ModelSurfaceKey {
+            surface: SurfaceKey { shader: Some(key("glass")), at: MethodPlace::Tag, place: 0 },
+            scope: None,
+        };
         let mut library = SurfaceLibrary::default();
         library.add(sink, &surface, Some(test_material::entry(1)));
         (surface, library)

@@ -25,7 +25,7 @@ use crate::rasterizer::rasterizer_states::PassState;
 use crate::render::render_object_model::PrtKind;
 use crate::render::render_structure::LightKind;
 use crate::render::render_world::MaterialStores;
-use crate::render_methods::gen3_entries::{ALBEDO, DECAL, EntrySpec, H4_OBJECT, HALO3_OBJECT, LIT, ODST_OBJECT, REACH_OBJECT};
+use crate::render_methods::gen3_entries::{ALBEDO, DECAL, EntrySpec, H4_OBJECT, HALO3_DECAL, HALO3_OBJECT, LIT, ODST_OBJECT, REACH_OBJECT};
 use crate::render_methods::gen3_material::{Gen3Material, MaterialChange, engine_role, mask_unwritten_targets, names_texture, phase_mask, role_sampler};
 use crate::render_methods::material_build::{PassStore, SurfaceInputs};
 use crate::render_methods::render_method_submit::{EntryName, MaterialPasses, PassRef, VertexKind, ViewVariant};
@@ -229,6 +229,29 @@ fn a_marking_draws_once() {
         assert_eq!(decal.is_none(), late);
         assert!(decal.is_none_or(|pass| !pass.state.depth_write));
         assert!(material.pass(ALBEDO, VertexKind::Skinned).is_none());
+    }
+}
+
+#[test]
+fn refreshing_a_placed_decal_keeps_its_own_atlas_page() {
+    let Some(bench) = Bench::of(GameId::Halo3) else { return };
+    let method = bench.method(b"rmd ", r"objects\characters\marine\shaders\chest_death_decal");
+    let (name, authored) = ["alpha_map", "base_map"].into_iter().find_map(|name| {
+        let bitmap = method.parameter(name)?.bitmap.as_ref()?;
+        let BitmapUse::Tag(key) = &bitmap.bitmap else { return None };
+        bench.tags.runtime::<blam_tags::bitmap::BitmapHeader>(key, &()).ok()?;
+        Some((name, bitmap.image))
+    }).expect("the fixture has a readable decal map");
+    let session = bench.stores.session(&bench.tags);
+    let cx = bench.stores.build(bench.game, &bench.tags, &session);
+    let shader = surface(&method);
+    let refreshed = edited(&method, name, |parameter| parameter.bitmap.as_mut().unwrap().image = authored + 4);
+    for image in [authored + 1, authored + 2] {
+        let made = Gen3Material::placed_decal(&cx, &shader, HALO3_DECAL, Some(image)).expect("a placed decal pass");
+        let (again, change) = bench.again(&made, &refreshed);
+        let SurfaceShader::Method(rebuilt) = again.finished() else { panic!("a render method") };
+        assert_eq!(rebuilt.parameter(name).and_then(|parameter| parameter.bitmap.as_ref()).map(|bitmap| bitmap.image), Some(image));
+        assert_eq!(change, MaterialChange::None, "the authored page does not replace the baked page");
     }
 }
 

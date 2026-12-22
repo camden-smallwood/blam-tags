@@ -255,7 +255,9 @@ fn two_pass_per_vertex<const INSTANCE: bool>(case: &EntryCase<'_>) -> bool {
 ///
 /// Every caster draws its own `shadow_generate` (MCC 0x140896780: pass 3,
 /// entry 13 by 0x1408CE100).
-pub static H4_OBJECT: &[EntrySpec] = &[
+pub static H4_OBJECT: &[EntrySpec] = &OBJECT;
+
+const OBJECT: [EntrySpec; 14] = [
     object(ALBEDO, technique("albedo"), object_draws_albedo, StateRule::Opaque),
     object(LIT, technique("static_probe"), object_two_pass, StateRule::Lit),
     // Lit whole, and so with its depth.
@@ -272,6 +274,39 @@ pub static H4_OBJECT: &[EntrySpec] = &[
     CAMOUFLAGED,
     CAMOUFLAGED_DEPTH,
 ];
+
+static OBJECT_WITH_UV: &[EntrySpec] = &object_uv(OBJECT);
+static OBJECT_PIXEL_AO: &[EntrySpec] = &object_uv(joined::<15>(&[
+    &[object(LIT, technique("static_per_pixel_ao"), object_two_pass, StateRule::Lit)],
+    &OBJECT,
+]));
+static OBJECT_VERTEX_AO: &[EntrySpec] = &joined::<15>(&[
+    &[object(LIT, technique("static_per_vertex_ao"), object_two_pass, StateRule::Lit)],
+    &OBJECT,
+]);
+
+/// MCC H4 0x140C2A7F0 / H2A 0x140C29980: only static lighting keeps the AO
+/// entry. The sorted and shadowed transparent passes map it to their
+/// single-probe variants. All passes use the same layout for the mesh.
+pub(crate) fn object_entries(ao: Option<Halo4Entry>, uv: bool) -> &'static [EntrySpec] {
+    match ao {
+        Some(Halo4Entry::StaticPerPixelAo) => OBJECT_PIXEL_AO,
+        Some(Halo4Entry::StaticPerVertexAo) => OBJECT_VERTEX_AO,
+        _ if uv => OBJECT_WITH_UV,
+        _ => H4_OBJECT,
+    }
+}
+
+const fn object_uv<const N: usize>(mut rows: [EntrySpec; N]) -> [EntrySpec; N] {
+    let mut index = 0;
+    while index < N {
+        if matches!(rows[index].vertex, VertexKind::Skinned) {
+            rows[index].layout = MeshLayout::Halo4SkinnedLightmap.id();
+        }
+        index += 1;
+    }
+    rows
+}
 
 /// `render_object_callback` (MCC 0x140914160) asks for `active_camo` on the
 /// object's surfaces. Decal markings and fog volumes have dedicated passes.
@@ -351,8 +386,14 @@ fn hologram_post_bloom(case: &EntryCase<'_>) -> bool {
 ///   mask.
 ///
 /// An object's part has its camouflage here too.
-pub static H4_SHADOW_POLICY: &[EntrySpec] =
-    &joined::<10>(&[&shadow_policy(VertexKind::Rigid), &shadow_policy(VertexKind::Skinned), &[CAMOUFLAGED, CAMOUFLAGED_DEPTH]]);
+pub static H4_SHADOW_POLICY: &[EntrySpec] = &SHADOW_POLICY;
+const SHADOW_POLICY: [EntrySpec; 10] =
+    joined(&[&shadow_policy(VertexKind::Rigid), &shadow_policy(VertexKind::Skinned), &[CAMOUFLAGED, CAMOUFLAGED_DEPTH]]);
+static OBJECT_SHADOW_POLICY_WITH_UV: &[EntrySpec] = &object_uv(SHADOW_POLICY);
+
+pub(crate) fn object_shadow_policy(uv: bool) -> &'static [EntrySpec] {
+    if uv { OBJECT_SHADOW_POLICY_WITH_UV } else { H4_SHADOW_POLICY }
+}
 
 const fn shadow_policy(vertex: VertexKind) -> [EntrySpec; 4] {
     [
